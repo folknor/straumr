@@ -17,9 +17,9 @@ version of every affected crate.
 
 ## Getting started
 
-Pick the crate for your task and add it to `Cargo.toml`. Each crate README
-contains compiled code examples, and runnable examples live in each crate's
-`examples/` folder.
+Pick the crate for your task and add it to `Cargo.toml`. The code in the crate
+READMEs and the guides is compiled by the tests. For whole programs see
+[Runnable examples](#runnable-examples).
 
 **HTTPS client** - use `straumr-http` (HTTP/1.1 and HTTP/2; add
 [straumr-proxy](crates/straumr-proxy/README.md) for proxy discovery and tunnels,

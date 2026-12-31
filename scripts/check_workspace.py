@@ -140,12 +140,11 @@ def patience_errors(value):
 def version_errors(package):
     version = package["version"]
     dependency = re.compile(r"""\bstraumr-[\w-]+\s*=\s*(?:\{\s*version\s*=\s*)?["']([^"']+)["']""")
-    for path in [ROOT / "README.md", *(ROOT / "docs").rglob("*.md"),
-                 *(ROOT / "reference").rglob("*.md"), *(ROOT / "crates").rglob("*.md")]:
-        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+    for path, text in markdown_pages().items():
+        for number, line in enumerate(text.splitlines(), 1):
             for actual in dependency.findall(line):
                 if actual != version:
-                    yield f"{path.relative_to(ROOT)}:{number}: expected {version}, got {actual}"
+                    yield f"{path}:{number}: expected {version}, got {actual}"
     rust = package["rust-version"]
     promises = re.findall(r"Rust ([\d.]*\d)", (ROOT / "README.md").read_text(encoding="utf-8"))
     if not promises or set(promises) != {rust}:
@@ -154,6 +153,28 @@ def version_errors(package):
     release = (ROOT / "reference/releasing.md").read_text(encoding="utf-8")
     if not (ROOT / ".github/workflows" / workflow).is_file() or f"gh workflow run {workflow} " not in release:
         yield f"expected {workflow} in workflows and release instructions"
+
+
+def example_errors(pages, sources):
+    # An example goes stale without a word unless a doctest compiles it, so a page that has one
+    # is the documentation of some item.
+    compiled = {os.path.normpath(path.parent / name) for path, source in sources.items()
+                for name in re.findall(r'\bdoc\s*=\s*include_str!\("([^"]+)"\)', source)}
+    for path, text in pages.items():
+        if re.search(r"^ *(?:```|~~~)rust\b", text, re.M) and os.path.normpath(path) not in compiled:
+            yield f"{path}: no doctest compiles its examples, see crates/straumr-family-tests/src/lib.rs"
+
+
+def markdown_pages():
+    pages = [ROOT / "README.md"]
+    for folder in ("docs", "reference", "crates"):
+        pages.extend((ROOT / folder).rglob("*.md"))
+    return {page.relative_to(ROOT): page.read_text(encoding="utf-8") for page in sorted(pages)}
+
+
+def crate_roots(paths):
+    roots = (path.parent / "src/lib.rs" for path in sorted(paths))
+    return {root.relative_to(ROOT): root.read_text(encoding="utf-8") for root in roots if root.is_file()}
 
 
 def stage_errors(label, source):
@@ -418,6 +439,7 @@ def main():
     errors.extend(owner_errors(config, lambda path: (ROOT / path).read_text(encoding="utf-8")))
     errors.extend(leaf_errors(inventory))
     errors.extend(patience_errors(os.environ.get("STRAUMR_TEST_PATIENCE")))
+    errors.extend(example_errors(markdown_pages(), crate_roots(paths)))
     for filename in LICENSES:
         if not (ROOT / filename).is_file():
             errors.append(f"missing {filename}")

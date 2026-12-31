@@ -416,7 +416,7 @@ Every published crate sets either `#![forbid(unsafe_code)]` or
 `#![deny(unsafe_code)]` with narrow, module- or item-scoped
 `#[allow(unsafe_code)]` or `#[expect(unsafe_code, ...)]` exceptions.
 
-- **No `unsafe` (`#![forbid(unsafe_code)]`):** `straumr-http-core`,
+- **No `unsafe` (`#![forbid(unsafe_code)]`):** `straumr-diagnostics`, `straumr-http-core`,
   `straumr-http`, `straumr-ws`, `straumr-sftp`.
 - **`straumr-host` (`#![deny(unsafe_code)]`):** registration of a Linux
   process descriptor with Tokio (`src/process/watch.rs`) and Windows

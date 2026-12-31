@@ -46,16 +46,16 @@ So do not be timid:
 
 | Path | Role |
 |---|---|
-| `crates/straumr-family-tests` | Unpublished cross-crate integration tests |
+| `crates/straumr-family-tests` | Unpublished cross-crate integration tests, and the doctests of the examples in `docs/` |
 | `crates/straumr-crypto` | AEADs, digests, ECDH and ML-KEM, ECDSA, RSA and ML-DSA, randomness, constant time and wiping, keys and their DER |
 | `crates/straumr-tls` | TLS 1.2 + 1.3, X.509, trust roots, ureq connector |
-| `crates/straumr-server` | HTTP/1.1 server, web layer, TLS listener, test stub |
+| `crates/straumr-server` | HTTP/1.1 server, web layer that speaks HTTP/2 as well, TLS listener, test stub |
 | `crates/straumr-ws` | WebSocket client and server, and dialing |
 | `crates/straumr-http` | HTTP/1.1 and HTTP/2 client |
 | `crates/straumr-http-core` | Shared HTTP/1.1 and HTTP/2 grammar and sans-IO engines |
 | `crates/straumr-proxy` | proxy discovery and tunnels |
 | `crates/straumr-sftp` | SFTP client over the system `ssh` |
-| `crates/straumr-base` | What every crate shares and has once: what `Debug` shows of a foreign error, the printing of an error with its causes, what becomes of a panic that is stopped, locks that a panic does not poison and the check of the order in which they are taken, the wiping of memory, Base64, and the calendar |
+| `crates/straumr-base` | What every crate shares and has once: what `Debug` shows of a foreign error, the printing of an error with its causes, what becomes of a panic that is stopped, locks that a panic does not poison and the check of the order in which they are taken, limits that never wait, the numbers that connect events and errors, the wiping of memory, Base64, the calendar, and the Core Foundation bindings of macOS |
 | `crates/straumr-diagnostics` | Common view and delivery of each crate's own structured reports to an observer or the application logger |
 | `crates/straumr-host` | Named threads, process supervision and reaping |
 | `crates/straumr-test-support` | Unpublished helpers for isolated filesystems, host dependencies, socket peers and servers of them, heads of HTTP, closed ports, a manual clock, hang guards, the dates of test certificates, the diagnostics that one thread hears, allocation counts, a look at freed memory, hex and fixed streams of numbers in workspace tests |

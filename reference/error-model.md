@@ -726,7 +726,7 @@ The identifier of an unsupported extension is not printed either:
 
 ## What holds it
 
-`tests/errors.rs` in straumr-family-tests sends the same failures through the direct
+`tests/family/errors.rs` in straumr-family-tests sends the same failures through the direct
 connector, the proxy adapter and the WebSocket dialler, and pins kind, stage, evidence and
 cause. It reads every chain for text that is repeated or that quotes the URL, and has a TLS
 factory whose own words may be nowhere but in its error, and in a chain that is printed whole. And it puts an error that panics

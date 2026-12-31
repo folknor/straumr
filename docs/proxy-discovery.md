@@ -1046,7 +1046,7 @@ attempted only if the route list contains `Route::Direct`.
 Clones of `ProxyConnector` share a bounded memory of down proxies (up to 1,024
 entries). Each clone applies its own `with_down_ttl` (default 300 seconds) to
 move down proxies behind other proxies **within the same contiguous group of
-proxies**-never past a `Route::Direct`. As soon as a proxy answers, whatever it says,
+proxies**, and never past a `Route::Direct`. As soon as a proxy answers, whatever it says,
 it is no longer down.
 
 What is remembered is a preference and no verdict. It can be wrong: a proxy can be back, or slow
@@ -1174,7 +1174,7 @@ IPv4-mapped IPv6 form (`10.0.0.1` and `[::ffff:10.0.0.1]`) are the same host her
 without credentials masks later defaults for that address. The method returns
 a `Result` and rejects all headers, including `Proxy-Authorization`. Attach
 headers to an explicit route instead. Credentials
-go to the proxy only-never into the tunnel or to the origin-and never appear in
+go to the proxy only, never into the tunnel or to the origin, and never appear in
 `Display`, `Debug`, or errors.
 
 ### Basic

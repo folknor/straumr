@@ -90,6 +90,16 @@ class Checks(unittest.TestCase):
         ]}, "straumr-base": {}}
         self.assertEqual(len(list(workspace.leaf_errors(inventory))), 1)
 
+    def test_examples_of_pages_are_compiled(self):
+        root = {Path("crates/a/src/lib.rs"): '#[doc = include_str!("../../../docs/a.md")]\nmod a {}\n'
+                                             'const TEXT: &str = include_str!("../../../docs/b.md");'}
+        for name, text, wrong in [
+            ("docs/a.md", "```rust\n", 0), ("docs/b.md", "```rust\n", 1), ("docs/c.md", "  ```rust,no_run\n", 1),
+            ("docs/d.md", "```toml\n", 0),
+        ]:
+            with self.subTest(name=name):
+                self.assertEqual(len(list(workspace.example_errors({Path(name): text}, root))), wrong)
+
     def test_patience_of_the_environment(self):
         for value in (None, "1", "+5", "007", "4294967295", "0" * 9999 + "1"):
             with self.subTest(value=value):

@@ -209,7 +209,10 @@ it: `src/tuning.rs` in `straumr-http-core` and `straumr-server`, and in `straumr
 for the engines and `src/x509/limits.rs` and `src/tls/pki/limits.rs` for trust. WebSocket keeps its public and private choices in
 `src/tuning.rs`. `ws-tuning-owner` covers qualified durations, public declarations
 and literal reservation hints. HTTP client defaults live in `src/limits.rs` and
-`src/socket/tuning.rs` under `http-client-tuning-owner`. `http-core-tuning-owner`, `server-tuning-owner`,
+`src/socket/tuning.rs` under `http-client-tuning-owner`. `straumr-sftp` has `src/limits.rs` and the rule
+`sftp-limits-owner`, `straumr-proxy` and `straumr-time` have `src/tuning.rs` with `proxy-tuning-owner` and
+`time-tuning-owner`. In `straumr-crypto` the thresholds between kernels are in `src/tuning.rs` and the work on
+an RSA key in `src/rsa/work.rs`, by `crypto-kernel-tuning-owner` and `rsa-work-owner`. `http-core-tuning-owner`, `server-tuning-owner`,
 `tls-limits-owner` and `tls-trust-limits-owner` find a constant of a number or a time anywhere else in
 them, and `http-named-times`, `http-named-sizes` and `http-named-defaults` one without a name in the
 first two. What a format or a system gives stays where it is used, and is an exception in the rule.
@@ -330,6 +333,9 @@ The `workspace` script compares dependency examples with the family version and
 the README and CI toolchains with the minimum Rust version. It checks that the
 workflows agree on nextest, that each job outlasts its combined step budgets
 and that each nextest run has time to report after its global timeout.
+
+A page of Markdown with an example in Rust has to be the documentation of some item, so that a doctest
+compiles it. For the guides that is in the library of `straumr-family-tests`.
 
 It also checks dependency inheritance, production
 features that mention dev-only dependencies, that Tokio is optional in every published

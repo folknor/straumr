@@ -35,7 +35,7 @@
 //! they name is a source file of straumr's own, in the HTTP invariant report.
 //!
 //! What the crates here share about errors is in `straumr-base`.
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 
 mod event;
 #[doc(hidden)]

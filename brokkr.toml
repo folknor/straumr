@@ -509,12 +509,14 @@ message = "wipe with straumr_crypto::Zeroizing or straumr_base::wipe, or say wit
 
 # A secret here is in a type that wipes itself on drop: `BoxedUint`, `Limbs` or `Zeroizing`.
 # A wipe by hand reads as if to forget one were a leak, and a panic skips it. The kernels in
-# bignum/ifma.rs go by the contract of `cpu::wipe`.
+# bignum/ifma.rs go by the contract of `cpu::wipe`. The other files left out have the impls of
+# `Zeroize` for the arithmetic types, and arithmetic in fixed arrays on the stack.
 [[textlint]]
 name = "crypto-no-hand-wipe"
 pattern = '\bzeroize\('
 require_live_paths = true
-paths = ["crates/straumr-crypto/src/rsa/**/*.rs", "crates/straumr-crypto/src/bignum/boxed*.rs", "crates/straumr-crypto/src/bignum/inverse.rs", "crates/straumr-crypto/src/bignum/limbs.rs", "crates/straumr-crypto/src/mlkem/indcpa.rs", "crates/straumr-crypto/src/mlkem/kem.rs", "crates/straumr-crypto/src/ec/key.rs", "crates/straumr-crypto/src/ec/key/**/*.rs", "crates/straumr-crypto/src/ec/values.rs", "crates/straumr-crypto/src/ec/ecdsa.rs"]
+paths = ["crates/straumr-crypto/src/rsa/**/*.rs", "crates/straumr-crypto/src/bignum/**/*.rs", "crates/straumr-crypto/src/mlkem/**/*.rs", "crates/straumr-crypto/src/ec/*.rs", "crates/straumr-crypto/src/ec/key/**/*.rs"]
+exclude = ["crates/straumr-crypto/src/bignum/ifma.rs", "crates/straumr-crypto/src/bignum/montgomery.rs", "crates/straumr-crypto/src/bignum/safegcd.rs", "crates/straumr-crypto/src/mlkem/poly.rs", "crates/straumr-crypto/src/ec/weierstrass.rs", "crates/straumr-crypto/src/ec/x25519.rs"]
 region = "code"
 test_code = "skip"
 message = "hold the secret in BoxedUint, Limbs or Zeroizing, which wipe it on drop"
@@ -523,7 +525,8 @@ message = "hold the secret in BoxedUint, Limbs or Zeroizing, which wipe it on dr
 name = "bignum-limbs-owner"
 pattern = '\bVec(?:::)?<(?:Limb|u64)>|\bvec!\[\s*0(?:_?u64|\s+as\s+Limb)?\s*;'
 require_live_paths = true
-paths = ["crates/straumr-crypto/src/bignum/boxed*.rs", "crates/straumr-crypto/src/bignum/inverse.rs", "crates/straumr-crypto/src/bignum/ifma.rs"]
+paths = ["crates/straumr-crypto/src/bignum/**/*.rs"]
+exclude = ["crates/straumr-crypto/src/bignum/limbs.rs", "crates/straumr-crypto/src/bignum/prime.rs"]
 region = "code"
 test_code = "skip"
 message = "keep limbs in Limbs, which wipes itself on drop and cannot grow"
@@ -546,7 +549,8 @@ message = "use pem_encode_secret or pem_decode_secret, or the PEM writer of the 
 name = "private-key-readers-decode-secrets"
 pattern = '\b(?:pem|base64)_decode\b|\.decode(?:_as)?\('
 require_live_paths = true
-paths = ["crates/straumr-crypto/src/keys/private.rs", "crates/straumr-crypto/src/keys/formats.rs", "crates/straumr-crypto/src/keys/pkcs8.rs", "crates/straumr-crypto/src/keys/pbes2.rs", "crates/straumr-crypto/src/keys/pbes2/**/*.rs"]
+paths = ["crates/straumr-crypto/src/keys/**/*.rs"]
+exclude = ["crates/straumr-crypto/src/keys/public.rs"]
 region = "code"
 test_code = "skip"
 message = "use pem_decode_secret or base64_decode_secret"
@@ -1538,7 +1542,7 @@ message = "use straumr_http_core::status::PROXY_AUTHENTICATION_REQUIRED"
 name = "proxy-login-field-names"
 pattern = '(?i)proxy-auth(?:enticate|orization)'
 require_live_paths = true
-paths = ["crates/straumr-proxy/src/handshake/connect.rs", "crates/straumr-http/src/session/http1.rs"]
+paths = ["crates/straumr-proxy/src/**/*.rs", "crates/straumr-http/src/**/*.rs"]
 region = "string"
 test_code = "skip"
 message = "use the proxy field names in straumr_http_core::fields"
@@ -1668,15 +1672,17 @@ region = "code"
 test_code = "skip"
 message = "give the size a name in the tuning.rs of the crate, or except it here if a format gives it"
 
-# The defaults of settings are often small, so in the files that have them one digit counts too.
-# The exceptions are the first stream of a client, the trailers of a refused request, and the
-# code by which gzip says that it does not know the system.
+# The defaults of settings are often small, so in a field that is given its value one digit counts
+# too. The exceptions are the first stream of a client, the trailers of a refused request, the
+# code by which gzip says that it does not know the system, and the urgency that RFC 9218 gives a
+# request without one.
 [[textlint]]
 name = "http-named-defaults"
 pattern = '^\s+\w+: (?:(?:const \{ )?[\w:]+\()*[1-9][\d_]*\b'
-except = ['\bnext_stream: 1,', '\bsections: 1,', '\bgzip_os: 255,']
+except = ['\bnext_stream: 1,', '\bsections: 1,', '\bgzip_os: 255,', '\burgency: Urgency\(3\),']
 require_live_paths = true
-paths = ["crates/straumr-http-core/src/limits.rs", "crates/straumr-http-core/src/h2/conn/mod.rs", "crates/straumr-http-core/src/parse/interpret.rs", "crates/straumr-server/src/lib.rs", "crates/straumr-server/src/blocking.rs", "crates/straumr-server/src/web/drive.rs", "crates/straumr-server/src/web/blocking.rs", "crates/straumr-server/src/web/runtime.rs", "crates/straumr-server/src/web/multipart.rs", "crates/straumr-server/src/web/compress.rs", "crates/straumr-server/src/web/h2.rs"]
+paths = ["crates/straumr-http-core/src/**/*.rs", "crates/straumr-server/src/**/*.rs"]
+exclude = ["crates/straumr-http-core/src/tuning.rs", "crates/straumr-server/src/tuning.rs"]
 region = "code"
 test_code = "skip"
 message = "give the default a name in the tuning.rs of the crate"
@@ -1913,7 +1919,7 @@ name = "crypto-kernel-tuning-owner"
 pattern = '\bconst (?:W|WINDOW|MAX_TAIL|MIN_LEN|\w+_STRIPES_MIN|\w+_MIN_BLOCKS): usize = [0-9]|\b(?:len|quad_len|pair_len|blocks) (?:>|>=) [0-9]+'
 except = ['16 \* crate::tuning::GCTR_BLOCKS', 'if len >= 512 \{']
 require_live_paths = true
-paths = ["crates/straumr-crypto/src/cipher/cbc.rs","crates/straumr-crypto/src/cipher/gcm/mod.rs","crates/straumr-crypto/src/cipher/chacha20.rs","crates/straumr-crypto/src/cipher/chacha20/*.rs","crates/straumr-crypto/src/cipher/poly1305.rs","crates/straumr-crypto/src/cipher/poly1305/*.rs","crates/straumr-crypto/src/hash/sha512.rs"]
+paths = ["crates/straumr-crypto/src/cipher/**/*.rs", "crates/straumr-crypto/src/hash/**/*.rs"]
 region = "code"
 test_code = "skip"
 message = "declare independent dispatch thresholds and scratch windows in tuning.rs"
@@ -1923,7 +1929,8 @@ name = "rsa-work-owner"
 pattern = '\bconst (?:ROUNDS|WINDOWS?|PAIRS|REFRESH_INTERVAL|\w+_(?:LIMIT|ATTEMPTS|BOUND)):\s*(?:u32|u64|usize) = \d|for \w+ in 0\.\.\d+[ \{]'
 except = ['const (?:DRAW_LIMIT|DELTA_LIMIT|TRIAL_DIVISION_BOUND):']
 require_live_paths = true
-paths = ["crates/straumr-crypto/src/rsa/keygen.rs","crates/straumr-crypto/src/rsa/private_op.rs","crates/straumr-crypto/src/rsa/private_op/blinding.rs","crates/straumr-crypto/src/bignum/prime.rs"]
+paths = ["crates/straumr-crypto/src/rsa/**/*.rs", "crates/straumr-crypto/src/bignum/**/*.rs"]
+exclude = ["crates/straumr-crypto/src/rsa/work.rs", "crates/straumr-crypto/src/bignum/boxed_montgomery.rs", "crates/straumr-crypto/src/bignum/ifma.rs"]
 region = "code"
 test_code = "skip"
 message = "keep RSA work limits in rsa/work.rs and shared sampling choices beside the sampler"
