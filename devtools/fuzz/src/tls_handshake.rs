@@ -131,8 +131,8 @@ impl Subject {
 
 /// The server of an honest run.
 enum Server<'a> {
-    Ours(Connection),
-    Scripted(Scripted<'a>),
+    Ours(&'a mut Connection),
+    Scripted(&'a mut Scripted<'a>),
 }
 
 impl Server<'_> {
@@ -182,6 +182,7 @@ fn record(engine: &Engine, scenario: &Scenario) -> Recording {
     let client_config = setup.client(Some(&KEY_LOG));
     let server_config = setup.server(Some(&KEY_LOG)).build();
     let mut client = Connection::client(&client_config).unwrap();
+    let (mut scripted, mut ours);
     let mut server = if let Exchange::Short(curve) = setup.exchange {
         assert!(
             matches!(
@@ -192,9 +193,11 @@ fn record(engine: &Engine, scenario: &Scenario) -> Recording {
             ),
             "a server of ours that takes {curve:?} alone"
         );
-        Server::Scripted(Scripted::new(setup, curve))
+        scripted = Scripted::new(setup, curve);
+        Server::Scripted(&mut scripted)
     } else {
-        Server::Ours(Connection::server(server_config.as_ref().unwrap()))
+        ours = Connection::server(server_config.as_ref().unwrap());
+        Server::Ours(&mut ours)
     };
     let (mut said_client, mut said_server) = (Listener::to(true), Listener::to(false));
     let mut talk = Talk::default();
