@@ -120,6 +120,11 @@ fn run_certificate_verifier(
     verifier.verify(peer).map_err(VerifierError::verdict)
 }
 
+/// The one rule for the time a live verification checks validity at, in
+/// every engine: the pinned `verification_time` if there is one, else the
+/// configured clock. Neither is [`Error::NoVerificationTime`]: checking with no
+/// time would skip every notBefore, notAfter and OCSP freshness check, so it
+/// fails closed.
 fn verification_time(
     pinned: Option<&crate::x509::Time>,
     clock: &dyn crate::tls::WallClock,

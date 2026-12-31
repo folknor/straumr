@@ -149,6 +149,28 @@ class Checks(unittest.TestCase):
         client["features"]["extra"] = ["engine?/h2"]
         self.assertTrue(list(workspace.http1_errors(client, inventory)))
 
+    def test_fixtures_stay_out_of_published_builds(self):
+        pki = dict(name="straumr-pki", dependencies=[], features={"default": ["roots"], "roots": [], "test-support": []})
+        edge = dict(name=pki["name"], rename=None, kind=None, optional=False,
+                    uses_default_features=False, features=[])
+        for changed, features, wrong in [
+            ({}, {}, False),
+            (dict(features=["test-support"], kind="dev"), {}, False),
+            (dict(features=["test-support"]), {}, True),
+            (dict(features=["test-support"], kind="build"), {}, True),
+            ({}, {"system": ["straumr-pki/test-support"]}, True),
+            (dict(rename="certs", optional=True), {"system": ["dep:certs", "certs?/test-support"]}, True),
+        ]:
+            with self.subTest(changed=changed, features=features):
+                tls = dict(name="straumr-tls", dependencies=[dict(edge, **changed)], features=features)
+                # Through a sibling as well.
+                app = dict(name="app", features={}, dependencies=[
+                    dict(edge, name="straumr-tls", features=list(features))])
+                inventory = {p["name"]: p for p in (pki, tls, app)}
+                self.assertFalse(list(workspace.fixture_errors(pki, inventory)))
+                for pkg in (tls, app):
+                    self.assertEqual(bool(list(workspace.fixture_errors(pkg, inventory))), wrong)
+
     def test_variants_behind_a_feature_need_an_open_enum(self):
         gate = '    #[cfg(feature = "h2")]\n'
         plain = "pub enum Version {\n    Http1,\n    Http2,\n}\n"

@@ -258,8 +258,33 @@ fn anchored(roots: RootCertStore) -> Result<RootCertStore, EmptyRoots> {
 }
 
 impl Trust {
+    /// Authenticate the server as this machine would, in one line on every platform:
+    ///
+    /// ```no_run
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// use straumr_pki::SystemTrust;
+    /// use straumr_tls::tls::{ClientConfig, ClientPolicy, Trust};
+    /// let trust = Trust::system(&SystemTrust::new()?);
+    /// let config = ClientConfig::builder(ClientPolicy::public(), trust)
+    ///     .server_name("example.com").build()?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// To reach a server whose certificate is for another name, follow it with
+    /// [`dangerously_accept_invalid_hostnames`](Self::dangerously_accept_invalid_hostnames).
+    /// Everything else still counts, including what the machine trusts or distrusts for that
+    /// name in particular. On macOS this relies on the layout of the list of faults
+    /// Security.framework gives, which Apple does not document. A list that looks different is a
+    /// refusal.
+    ///
+    /// Where Windows or macOS decides, other settings about trust in the same configuration,
+    /// such as CRLs or a fixed time, make
+    /// [`ClientConfigBuilder::build`](super::ClientConfigBuilder::build) fail with
+    /// [`PlatformVerifierConflict`](super::ConfigError::PlatformVerifierConflict). So does a
+    /// policy that permits less on certificates than the public profile, such as the private
+    /// one: what the system knows of revocation and of its own trust lists cannot be held to it.
+    /// The rule for [`issuers`](super::ClientPolicy::issuers) is applied everywhere.
     #[cfg(feature = "system-trust")]
-    /// Use the machine's trust settings for server authentication.
     pub fn system(trust: &straumr_pki::SystemTrust) -> Self {
         match trust.verifier() {
             #[cfg(any(windows, target_os = "macos"))]

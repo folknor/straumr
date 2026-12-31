@@ -43,6 +43,14 @@ def http1_errors(pkg, inventory):
     yield from feature_errors(pkg, inventory, features, "h2")
 
 
+def fixture_errors(pkg, inventory):
+    # Among the fixtures is a platform verifier that accepts whatever it is shown. Cargo unites the
+    # features of a build, so no published crate may bring them into that of an application.
+    # Only tests ask for them, as a feature of a dev-dependency.
+    features = set(pkg["features"]) - {"test-support"}
+    yield from feature_errors(pkg, inventory, features, "test-support")
+
+
 def feature_errors(pkg, inventory, features, forbidden):
     # Resolve each consumer separately. Weak forwards can precede the edge
     # enabling their dependency, so retain them until that edge is visited.
@@ -57,8 +65,8 @@ def feature_errors(pkg, inventory, features, forbidden):
         if (name, feature) in seen:
             continue
         seen.add((name, feature))
-        if forbidden == "h2" and feature == "h2":
-            yield f"{pkg['name']}: enables {name}/h2 without asking for HTTP/2"
+        if forbidden != "tokio" and feature == forbidden:
+            yield f"{pkg['name']}: enables {name}/{feature} without being asked for it"
         current = inventory[name]
         entries = list(current["features"].get(feature, []))
         for dep in current["dependencies"]:
@@ -496,6 +504,7 @@ def main():
         if name in published_names:
             errors.extend(tokio_errors(inventory[name], inventory))
             errors.extend(http1_errors(inventory[name], inventory))
+            errors.extend(fixture_errors(inventory[name], inventory))
             names.update(own)
         normal = set()
         development = set()
