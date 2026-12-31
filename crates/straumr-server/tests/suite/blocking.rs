@@ -855,6 +855,12 @@ fn panic_and_invalid_output_are_observable_and_release_capacity() {
             })
             .unwrap()
     });
+    // It takes the one place, which the panic needs.
+    let first = rx.recv_timeout(patience()).unwrap();
+    assert!(
+        matches!(first, ListenerEvent::Listening { .. }),
+        "{first:?}"
+    );
     let mut c = connect(addr);
     c.write_all(GET).unwrap();
     assert!(matches!(

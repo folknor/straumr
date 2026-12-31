@@ -26,7 +26,7 @@ pub const PIN: Pin = Pin {
     revision: "5a527272010712a5f27ba70eaacb3cc3e72f30cd",
     sha256: "5251fb2c621b3d3e46fb2ed618ee4a93097751479eb2d234306d487d99fac540",
     instant: "2026-12-18T20:49:19+00:00",
-    excepted: "da63a130872e9f72b1d66b272f73b8a3f4bf143f59d3f91d3e0c97bdb667494d",
+    excepted: "5f796264c94a066e3a108a9aa8709bddd0ddc0389fb8db0f168fb0c52ada6c69",
 };
 
 impl Pin {
