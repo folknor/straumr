@@ -13,7 +13,7 @@ members = [
 # compares them.
 [workspace.dependencies]
 async-channel = "2.5.0"
-async-compression = { version = "0.4.55", default-features = false }
+async-compression = { version = "0.4.56", default-features = false }
 async-io = "2.7.0"
 async-lock = "3.5.0"
 async-net = "2.0.0"
