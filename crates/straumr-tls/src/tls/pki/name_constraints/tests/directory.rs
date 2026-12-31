@@ -254,6 +254,9 @@ fn nc_directory_name_preparation_failure_is_indeterminate() {
             assert!(dn_in_subtree(&org(base), &org(invalid), true));
         }
     }
+    // It could be meant for any value of its own type, and of no other.
+    let unit = raw_name(&[(oid::ORGANIZATIONAL_UNIT, tag::UTF8_STRING, "Corp")]);
+    assert!(!dn_in_subtree(&org("\u{e000}"), &unit, true));
     // SPACE followed by a combining mark belongs to the value.
     assert!(!dn_in_subtree(&org("a  \u{301}"), &org("a \u{301}"), true));
 }
