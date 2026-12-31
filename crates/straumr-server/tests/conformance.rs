@@ -528,6 +528,34 @@ const ROWS: &[Row] = &[
     Row { needs: Needs::WebBody, ..row("chunks are finished only at their end",
         &["POST /exact HTTP/1.1\nHost: a\nTransfer-Encoding: chunked\n\n1\nx\n0\n\nGET /text HTTP/1.1\nHost: a\n\n"],
         "HTTP/1.1 200 OK\ncontent-length: 1\nconnection: close\nDATE\n\nx", 1) },
+    // Here the content is a request itself, and another follows it. Neither may be answered.
+    Row { needs: Needs::HeadDecision, ..row("content that nobody has read is no request",
+        &["POST /early HTTP/1.1\nHost: a\nContent-Length: 31\n\nGET /text HTTP/1.1\nHost: a\n\nGET /text HTTP/1.1\nHost: a\n\n"],
+        "HTTP/1.1 403 Forbidden\ncontent-length: 2\nconnection: close\nDATE\n\nno", 1) },
+    Row { needs: Needs::HeadDecision, ..row("nor is that of a request without a route",
+        &["POST /missing HTTP/1.1\nHost: a\nContent-Length: 31\n\nGET /text HTTP/1.1\nHost: a\n\nGET /text HTTP/1.1\nHost: a\n\n"],
+        "HTTP/1.1 404 Not Found\ncontent-length: 0\nconnection: close\nDATE\n\n", 0) },
+    row("nor that of a request whose expectation is refused",
+        &["POST /echo HTTP/1.1\nHost: a\nExpect: odd\nContent-Length: 31\n\nGET /text HTTP/1.1\nHost: a\n\nGET /text HTTP/1.1\nHost: a\n\n"],
+        "HTTP/1.1 417 Expectation Failed\ncontent-length: 0\nconnection: close\nDATE\n\n", 0),
+    Row { needs: Needs::WebBody, ..row("nor what is over the limit of the route",
+        &["POST /echo HTTP/1.1\nHost: a\nContent-Length: 31\n\nGET /text HTTP/1.1\nHost: a\n\nGET /text HTTP/1.1\nHost: a\n\n"],
+        "HTTP/1.1 413 Content Too Large\ncontent-length: 0\nconnection: close\nDATE\n\n", 0) },
+    Row { needs: Needs::WebBody, ..row("nor the rest of what was read in part",
+        &["POST /exact HTTP/1.1\nHost: a\nContent-Length: 32\n\nxGET /text HTTP/1.1\nHost: a\n\nGET /text HTTP/1.1\nHost: a\n\n"],
+        "HTTP/1.1 200 OK\ncontent-length: 1\nconnection: close\nDATE\n\nx", 1) },
+    Row { needs: Needs::WebBody, failures: &[(Phase::Handler, ErrorKind::NotFound)], ..row("nor what a handler left that failed",
+        &["POST /fail-early HTTP/1.1\nHost: a\nContent-Length: 31\n\nGET /text HTTP/1.1\nHost: a\n\nGET /text HTTP/1.1\nHost: a\n\n"],
+        "HTTP/1.1 500 Internal Server Error\ncontent-length: 0\nconnection: close\nDATE\n\n", 1) },
+    Row { needs: Needs::WebBody, panics: Some(Phase::Handler), ..row("nor what a handler left that panicked",
+        &["POST /panic-early HTTP/1.1\nHost: a\nContent-Length: 31\n\nGET /text HTTP/1.1\nHost: a\n\nGET /text HTTP/1.1\nHost: a\n\n"], "", 1) },
+    Row { needs: Needs::WebBody, ..row("nor what a layer has put another request in the place of",
+        &["POST /swapped HTTP/1.1\nHost: a\nContent-Length: 31\n\nGET /text HTTP/1.1\nHost: a\n\nGET /text HTTP/1.1\nHost: a\n\n"],
+        "HTTP/1.1 200 OK\ncontent-length: 1\nconnection: close\nDATE\n\nx", 1) },
+    Row { needs: Needs::WebBody, ends: Some((Phase::Response, ErrorKind::Other)),
+        want: Want::Cut("HTTP/1.1 200 OK\ntransfer-encoding: chunked\nDATE\n\n3\nabc\n0\n\n"),
+        ..row("nothing is answered behind a reply that broke off",
+        &["GET /cut HTTP/1.1\nHost: a\n\nGET /text HTTP/1.1\nHost: a\n\n"], "", 1) },
     Row { needs: Needs::WebBody, failures: &[(Phase::Response, ErrorKind::InvalidInput)], ..row("an unread upload is not handed over",
         &["POST /switch-early HTTP/1.1\nHost: a\nConnection: upgrade\nUpgrade: demo\nTransfer-Encoding: chunked\n\n1\nx\n0\n\n"],
         INVALID, 1) },
@@ -1089,6 +1117,29 @@ fn app(row: &Row, calls: &Calls) -> App {
         panicked.fetch_add(1, Ordering::SeqCst);
         panic!("{}", PANIC)
     });
+    // There is room for a request in the content of these.
+    for path in ["/early", "/exact", "/fail-early", "/panic-early", "/swapped"] {
+        let calls = Arc::clone(calls);
+        let route = app.blocking_route(Method::POST, path, BodyLimit(64), move |req| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            match path {
+                "/early" => plain(&req.head()).unwrap().into(),
+                "/fail-early" => io::Error::from(ErrorKind::NotFound).into(),
+                "/panic-early" => panic!("{}", PANIC),
+                _ => {
+                    let mut byte = [0];
+                    req.body().blocking().read_exact(&mut byte).unwrap();
+                    Reply::from(Response::new(FinalStatus::OK).body(byte.to_vec()))
+                }
+            }
+        });
+        if path == "/swapped" {
+            route.layer(|_, next| {
+                let other = web::Request::build(Method::POST, "/").header("host", "a");
+                next.run(other.body("x").unwrap())
+            });
+        }
+    }
     let mut post = |path: &'static str, reply: fn(web::Request) -> Reply| {
         let calls = Arc::clone(calls);
         app.blocking_route(Method::POST, path, BodyLimit(LIMIT), move |req| {
@@ -1112,12 +1163,6 @@ fn app(row: &Row, calls: &Calls) -> App {
         Response::new(FinalStatus::OK)
             .body(body.unwrap_or_default())
             .into()
-    });
-    post("/early", |req| plain(&req.head()).unwrap().into());
-    post("/exact", |req| {
-        let mut byte = [0];
-        req.body().blocking().read_exact(&mut byte).unwrap();
-        Response::new(FinalStatus::OK).body(byte.to_vec()).into()
     });
     post("/switch-early", |req| {
         req.body().blocking().read_exact(&mut [0]).unwrap();
