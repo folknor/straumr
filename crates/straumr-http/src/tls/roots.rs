@@ -8,6 +8,7 @@
 //! What must not happen is that callers load one after the other. With a source that takes long
 //! to fail, such as a directory whose server is gone, the last of them would run out of time
 //! and never hear why. Callers share the outcome up to the limit on waiters for one load.
+use crate::telemetry::Event;
 use crate::{
     locks::RootsLock,
     offload::{self, Places, Sender, Shared},
@@ -16,7 +17,7 @@ use std::{
     io,
     sync::{Arc, LazyLock},
 };
-use straumr_diagnostics::{Event, report};
+use straumr_diagnostics::report;
 use straumr_tls::{RootsError, tls::RootCertStore};
 
 static PLACES: LazyLock<Arc<Places>> = LazyLock::new(|| Places::new(crate::socket::tuning::LOADS));
@@ -301,11 +302,7 @@ mod tests {
             let name = std::thread::current().name().map(str::to_owned);
             assert_eq!(
                 name.as_deref(),
-                Some(
-                    straumr_diagnostics::ThreadRole::Offload
-                        .thread_name()
-                        .as_ref()
-                )
+                Some(straumr_host::ThreadRole::Offload.thread_name().as_ref())
             );
             works()
         };
@@ -427,7 +424,7 @@ mod tests {
     );
 
     fn run_a_logger_can_need_the_roots_that_it_hears_of() {
-        use straumr_diagnostics::Event::TlsInstalledRootsSkipped;
+        use straumr_tls::telemetry::Event::TlsInstalledRootsSkipped;
         type Logger = Box<dyn FnOnce() + Send>;
         static LOGGER: Lock<Option<Logger>> = Lock::new(None);
         // The only observer of the unit tests.

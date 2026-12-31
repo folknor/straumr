@@ -35,7 +35,7 @@ use std::time::Duration;
 use std::time::Instant;
 use straumr_base::{RankedGuard, Signal};
 
-use straumr_diagnostics::process::{Next, ProcessEnd, Supervised, blocking};
+use straumr_host::process::{Next, ProcessEnd, Supervised, blocking};
 use straumr_time::{Clock, Deadline, Sleeper, SystemClock, Watched};
 
 use super::{Launch, Prepared, connect_expired};
@@ -54,7 +54,7 @@ use crate::ssh::{SshConfig, ValidatedSshConfig};
 use crate::transport::{Blocking, StepError, Transport, TransportEnd, checked_read, checked_write};
 use crate::{DownloadCheckpoint, DownloadOptions, SessionOptions, UploadCheckpoint, UploadOptions};
 
-use straumr_diagnostics::ThreadRole;
+use straumr_host::ThreadRole;
 // Names of a `NamedThread`. The sftp-idle bench counts the threads for stderr.
 #[cfg(test)]
 const READ_THREAD: &str = ThreadRole::Read.name();
@@ -154,7 +154,7 @@ impl State {
 
 struct Shared {
     /// The number of the session.
-    session: straumr_diagnostics::SessionId,
+    session: straumr_base::ids::SessionId,
     state: PipesLock<State>,
     changed: Signal,
 }
@@ -400,12 +400,12 @@ impl Shared {
     /// stops. A quiet session costs no wake-ups, however long a `ProxyCommand` descendant
     /// keeps stderr open, and one that goes on writing does not hold up the stop.
     fn collect(&self, mut stderr: Stderr, tail: &KnownLock<ProcessFailure>) {
-        use straumr_diagnostics::process::output::{CollectionStep, drain};
+        use straumr_host::process::output::{CollectionStep, drain};
         #[cfg(unix)]
         let read = |buf: &mut [u8]| self.attempt(|state| state.stop, || stderr.read_pipe(buf));
         // Windows anonymous pipes cannot be waited on beside a stop event.
         #[cfg(windows)]
-        let mut backoff = straumr_diagnostics::process::output::PipePoll::default();
+        let mut backoff = straumr_host::process::output::PipePoll::default();
         #[cfg(windows)]
         let read = |buf: &mut [u8]| loop {
             let read = self.attempt(|state| state.stop, || stderr.read(buf).map_err(Into::into))?;
@@ -465,7 +465,7 @@ type IoThreads<R, W> = (SyncSender<R>, SyncSender<(W, Option<ProcessEnd>)>);
 #[cfg(unix)]
 type Stderr = ChildPipe<std::process::ChildStderr>;
 #[cfg(windows)]
-type Stderr = straumr_diagnostics::process::ProcessStderr;
+type Stderr = straumr_host::process::ProcessStderr;
 
 struct Process {
     child: Supervised,
@@ -798,7 +798,7 @@ impl ProcessLink for Pipes {
         if let Some(interrupt) = self.interrupt.take() {
             // This is the caller's code and may block, so nobody waits for it.
             if give(&interrupt, ()).is_err() {
-                straumr_diagnostics::report!(straumr_diagnostics::Event::SftpWorkerLost {
+                straumr_diagnostics::report!(crate::telemetry::Event::SftpWorkerLost {
                     session: self.shared.session,
                     role: ThreadRole::Intr
                 });
@@ -971,7 +971,7 @@ fn spawn(role: ThreadRole, body: impl FnOnce() + Send + 'static) -> Result<()> {
         let place = WORKERS
             .take()
             .map_err(|full| Error::worker_capacity(role, full))?;
-        straumr_diagnostics::NamedThread::new(role).spawn(move || {
+        straumr_host::NamedThread::new(role).spawn(move || {
             let _place = place;
             body();
         })
@@ -1122,7 +1122,7 @@ impl Sftp {
         let (child, streams) = reaper
             .spawn(
                 &mut command,
-                straumr_diagnostics::ProcessOwner::SftpSession(session),
+                straumr_host::ProcessOwner::SftpSession(session),
                 None,
             )
             .map_err(|source| crate::process::spawn_error(source, program_choice))?;
@@ -1166,7 +1166,7 @@ impl Sftp {
         #[cfg(all(unix, not(target_os = "linux")))]
         drop(wake);
         #[cfg(windows)]
-        let stderr = stderr.map(straumr_diagnostics::process::ProcessStderr::from_child);
+        let stderr = stderr.map(straumr_host::process::ProcessStderr::from_child);
         if let (Some(collector), Some(stderr)) = (collector, stderr) {
             give(&collector, stderr)?;
         }
@@ -1203,13 +1203,13 @@ impl Sftp {
             let mut pipes = Pipes::new(clock, session);
             if let Some(interrupt) = interrupt {
                 pipes.interrupt = Some(worker(ThreadRole::Intr, move |()| {
-                    struct OnPanic(straumr_diagnostics::SessionId);
+                    struct OnPanic(straumr_base::ids::SessionId);
                     impl Drop for OnPanic {
                         fn drop(&mut self) {
                             if std::thread::panicking() {
                                 straumr_base::panics::contain(|| {
                                     straumr_diagnostics::report!(
-                                        straumr_diagnostics::Event::SftpWorkerLost {
+                                        crate::telemetry::Event::SftpWorkerLost {
                                             session: self.0,
                                             role: ThreadRole::Intr
                                         }

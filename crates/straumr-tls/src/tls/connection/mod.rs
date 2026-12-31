@@ -80,7 +80,7 @@ impl RngCore for ConfigRng {
 impl EntropySource for ConfigRng {
     fn try_fill(&self, dest: &mut [u8]) -> Result<(), straumr_crypto::rng::RngError> {
         self.0.try_fill(dest).inspect_err(|_| {
-            straumr_diagnostics::report!(straumr_diagnostics::Event::EntropyUnavailable);
+            straumr_diagnostics::report!(straumr_crypto::telemetry::Event::EntropyUnavailable);
         })
     }
 }
@@ -139,6 +139,20 @@ impl core::fmt::Debug for SignatureRequest {
     }
 }
 
+/// Facts both endpoints agree on when a handshake completes. The version is
+/// determined by the cipher suite. This carries no claim about trust.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Negotiated {
+    pub cipher_suite: SupportedCipherSuite,
+    pub group: NamedGroup,
+    pub retried: bool,
+}
+impl Negotiated {
+    pub fn version(self) -> ProtocolVersion {
+        self.cipher_suite.version()
+    }
+}
+
 /// What a completed handshake settled, from [`Connection::handshake_info`].
 ///
 /// It says nothing about trust: a configuration without certificate verification
@@ -146,9 +160,7 @@ impl core::fmt::Debug for SignatureRequest {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[non_exhaustive]
 pub struct HandshakeInfo {
-    cipher_suite: SupportedCipherSuite,
-    group: NamedGroup,
-    retried: bool,
+    pub negotiated: Negotiated,
     peer_signature_scheme: Option<SignatureScheme>,
 }
 impl HandshakeInfo {
@@ -159,42 +171,33 @@ impl HandshakeInfo {
         peer_signature_scheme: Option<SignatureScheme>,
     ) -> Self {
         Self {
-            cipher_suite,
-            group,
-            retried,
+            negotiated: Negotiated {
+                cipher_suite,
+                group,
+                retried,
+            },
             peer_signature_scheme,
         }
     }
     /// The protocol version of the agreed suite.
     pub fn version(self) -> ProtocolVersion {
-        self.cipher_suite.version()
+        self.negotiated.cipher_suite.version()
     }
     /// The cipher suite negotiated by both peers.
     pub fn cipher_suite(self) -> SupportedCipherSuite {
-        self.cipher_suite
+        self.negotiated.cipher_suite
     }
     /// The group of the key exchange.
     pub fn group(self) -> NamedGroup {
-        self.group
+        self.negotiated.group
     }
     /// Whether a HelloRetryRequest cost a round trip.
     pub fn retried(self) -> bool {
-        self.retried
+        self.negotiated.retried
     }
     /// The peer's handshake signature scheme, absent for an unauthenticated client.
     pub fn peer_signature_scheme(self) -> Option<SignatureScheme> {
         self.peer_signature_scheme
-    }
-
-    /// This in the numbers of the diagnostics. Nothing here tells of a handshake: whoever runs the
-    /// connection does, and says with it which connection that was.
-    pub fn diagnostic(&self) -> straumr_diagnostics::TlsHandshake {
-        straumr_diagnostics::TlsHandshake {
-            version: straumr_diagnostics::TlsVersionCode(self.version().as_u16()),
-            cipher_suite: straumr_diagnostics::TlsSuiteCode(self.cipher_suite.codepoint()),
-            group: straumr_diagnostics::TlsGroupCode(self.group.codepoint()),
-            retried: self.retried,
-        }
     }
 }
 

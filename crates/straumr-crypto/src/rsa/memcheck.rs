@@ -10,9 +10,9 @@ use crate::bignum::BoxedUint;
 use crate::cpu::levels::at_every_level;
 use crate::hash::Sha256;
 use crate::memcheck::{HiddenRng, all_hidden, check, hidden, released};
+use crate::telemetry::Event;
 use crate::zeroize::Zeroizing;
 use alloc::vec::Vec;
-use straumr_diagnostics::Event;
 use straumr_test_support::observed;
 
 fn rng() -> HiddenRng<impl crate::rng::CryptoRng> {

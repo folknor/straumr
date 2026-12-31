@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use ::tokio::runtime::Handle;
 use ::tokio::task::JoinHandle;
-use straumr_diagnostics::process::{End, Reaper, Streams, Supervised, settled};
+use straumr_host::process::{End, Reaper, Streams, Supervised, settled};
 
 use crate::error::StopFailure;
 use crate::locks::{ChildLock, KnownLock};
@@ -23,7 +23,7 @@ type Process = Arc<ChildLock<Option<Supervised>>>;
 pub(super) struct Child {
     process: Process,
     /// The number of the session.
-    session: straumr_diagnostics::SessionId,
+    session: straumr_base::ids::SessionId,
     runtime: Handle,
     watch: Option<JoinHandle<()>>,
 }
@@ -35,12 +35,12 @@ impl Child {
     pub(super) fn spawn(
         reaper: Reaper,
         mut command: Command,
-        session: straumr_diagnostics::SessionId,
+        session: straumr_base::ids::SessionId,
     ) -> io::Result<(Self, Streams)> {
         let runtime = Handle::try_current().map_err(io::Error::other)?;
         let (process, stdio) = reaper.spawn(
             &mut command,
-            straumr_diagnostics::ProcessOwner::SftpSession(session),
+            straumr_host::ProcessOwner::SftpSession(session),
             None,
         )?;
         let child = Self {
@@ -140,7 +140,7 @@ mod tests {
         process::ExitStatus,
         task::Poll,
     };
-    use straumr_diagnostics::process::asked;
+    use straumr_host::process::asked;
 
     use ::tokio::runtime::Builder;
     use rustix::io::Errno;
@@ -261,7 +261,7 @@ mod tests {
             assert!(matches!(child.observe(), Some(End::Lost(_))));
             drop(child);
         });
-        assert_eq!(told, []);
+        assert!(told.is_empty());
     }
 
     type Owned = ChildLock<Option<Supervised>>;
@@ -274,7 +274,7 @@ mod tests {
                 straumr_test_support::HostTool::Cat
                     .command()
                     .stdin(std::process::Stdio::piped()),
-                straumr_diagnostics::ProcessOwner::SftpSession(crate::session::next_id()),
+                straumr_host::ProcessOwner::SftpSession(crate::session::next_id()),
                 None,
             )
             .unwrap();

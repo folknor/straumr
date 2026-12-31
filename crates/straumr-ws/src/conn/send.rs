@@ -749,7 +749,7 @@ impl Writer {
             let queued = self.queue_close(Some(crate::CloseFrame { code, reason: "" }));
             // A mask failure already emits the connection's entropy event.
             if matches!(queued, Err(QueueError::Allocation)) {
-                crate::reports::Report::Cleanup(straumr_diagnostics::WsCleanup::CloseAllocation)
+                crate::reports::Report::Cleanup(crate::model::WsCleanup::CloseAllocation)
                     .send(self.connection());
             }
         }

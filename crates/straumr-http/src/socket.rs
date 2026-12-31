@@ -36,7 +36,7 @@ use std::{
     pin::Pin,
     task::{Context, Poll},
 };
-use straumr_diagnostics::ClientConnection;
+use straumr_base::ids::ClientConnection;
 
 /// Which reactor sockets belong to. There is no default: that would depend on the features
 /// that other crates in the build enable.

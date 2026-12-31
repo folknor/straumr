@@ -64,7 +64,7 @@ impl WriterPosition {
     }
 }
 
-pub(crate) use straumr_diagnostics::SessionId;
+pub(crate) use straumr_base::ids::SessionId;
 
 use crate::RequestId;
 
@@ -934,7 +934,7 @@ impl<M> Engine<M> {
         if operation == Op::Close
             && let Err(status) = &completion.outcome
         {
-            straumr_diagnostics::report!(straumr_diagnostics::Event::SftpCloseRefused {
+            straumr_diagnostics::report!(crate::telemetry::Event::SftpCloseRefused {
                 request: id,
                 status: status.code,
                 abandoned,

@@ -158,8 +158,8 @@ fn mldsa_direct_ocsp_authority_belongs_to_the_certificate() {
         policy: &policy,
     };
     let staple = Staple {
-        first: straumr_diagnostics::ChainIndex(0),
-        entry: straumr_diagnostics::OcspIndex(0),
+        first: crate::model::ChainIndex(0),
+        entry: crate::model::OcspIndex(0),
         response: Ok(response),
     };
     for cert in [&allowed, &restricted] {
@@ -822,7 +822,7 @@ fn delegated_responder_revocation_follows_crls_unless_nocheck() {
     for ocsp in [&checked, &exempt, &direct] {
         run(&CrlStore::new(), ocsp).unwrap();
         run(&clean, ocsp).unwrap();
-        use straumr_diagnostics::{CrlRejection, TlsCrl};
+        use crate::model::{CrlRejection, TlsCrl};
         for (crls, cause) in [
             (&stale, CrlRejection::OutsideValidity),
             (&forged, CrlRejection::InvalidSignature),
@@ -830,7 +830,7 @@ fn delegated_responder_revocation_follows_crls_unless_nocheck() {
             assert_eq!(
                 why(run(crls, ocsp)),
                 Fault::at(Reason::RevocationUndetermined, crate::tls::ChainIndex(0))
-                    .with_skips([(TlsCrl::Configured(straumr_diagnostics::CrlIndex(0)), cause)])
+                    .with_skips([(TlsCrl::Configured(crate::model::CrlIndex(0)), cause)])
             );
         }
     }

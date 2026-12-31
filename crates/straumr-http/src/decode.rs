@@ -12,7 +12,13 @@ use straumr_http_core::ContentCoding;
 
 mod gzip;
 
-use straumr_diagnostics::HttpCoding as DecoderKind;
+/// The content coding that a client was undoing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DecoderKind {
+    Gzip,
+    Brotli,
+    Zstd,
+}
 
 const fn decoder_for(c: ContentCoding) -> Option<DecoderKind> {
     match c {
@@ -122,7 +128,7 @@ impl ResponsePlan {
         self,
         head: &mut session::Head,
         source: Reader,
-        exchange: straumr_diagnostics::HttpExchange,
+        exchange: crate::model::HttpExchange,
         limit: DecodedBytes,
         wire: WireBytes,
         buffered: BufferedBytes,
@@ -152,11 +158,7 @@ impl ResponsePlan {
 }
 
 #[cfg(test)]
-fn reader(
-    headers: &mut HeaderMap,
-    source: Reader,
-    exchange: straumr_diagnostics::HttpExchange,
-) -> Reader {
+fn reader(headers: &mut HeaderMap, source: Reader, exchange: crate::model::HttpExchange) -> Reader {
     match coding(headers).ok().flatten() {
         Some(codec) => decode(headers, source, exchange, codec),
         None => source,
@@ -165,7 +167,7 @@ fn reader(
 fn decode(
     headers: &mut HeaderMap,
     source: Reader,
-    exchange: straumr_diagnostics::HttpExchange,
+    exchange: crate::model::HttpExchange,
     coding: DecoderKind,
 ) -> Reader {
     headers.remove(CONTENT_LENGTH);
@@ -239,7 +241,7 @@ fn local(error: Error) -> io::Error {
 fn classify(
     error: io::Error,
     coding: ContentCoding,
-    exchange: straumr_diagnostics::HttpExchange,
+    exchange: crate::model::HttpExchange,
 ) -> io::Error {
     // Brotli itself reports untagged I/O failures.
     let reason = match error.downcast::<Failure>() {
@@ -252,21 +254,16 @@ fn classify(
     report(exchange, reason);
     Error::new(crate::Reason::Decode(reason)).into()
 }
-fn report(exchange: straumr_diagnostics::HttpExchange, reason: DecodeError) {
-    use straumr_diagnostics::Event;
-    let (coding, cause) = reason.diagnostic();
-    let Some(coding) = decoder_for(coding) else {
-        return;
-    };
+fn report(exchange: crate::model::HttpExchange, reason: DecodeError) {
+    use crate::telemetry::Event;
     straumr_diagnostics::report!(Event::HttpDecodeRejected {
         exchange,
-        coding,
-        cause
+        cause: reason
     });
 }
 /// What a decoder says is replaced: its text is not ours to pass on.
 struct Decoded {
-    exchange: straumr_diagnostics::HttpExchange,
+    exchange: crate::model::HttpExchange,
     coding: DecoderKind,
     state: State,
 }
@@ -457,10 +454,10 @@ mod tests {
         }
         h
     }
-    fn connection() -> straumr_diagnostics::HttpExchange {
-        straumr_diagnostics::HttpExchange {
+    fn connection() -> crate::model::HttpExchange {
+        crate::model::HttpExchange {
             connection: ClientConnection::next(ClientPurpose::Application),
-            ordinal: straumr_diagnostics::RequestOrdinal::new(std::num::NonZeroU64::MIN),
+            ordinal: crate::model::RequestOrdinal::new(std::num::NonZeroU64::MIN),
             stream: None,
         }
     }

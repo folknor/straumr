@@ -172,8 +172,8 @@ pub fn transport_error(error: &io::Error) -> Option<&io::Error> {
 
 /// Whose failure the error of a TLS stream was, in the words of the diagnostics.
 #[doc(hidden)]
-pub fn failure_cause(error: &io::Error) -> straumr_diagnostics::TlsCause {
-    use straumr_diagnostics::TlsCause;
+pub fn failure_cause(error: &io::Error) -> crate::model::TlsCause {
+    use crate::model::TlsCause;
     match StreamFailure::of(error) {
         StreamFailure::Tls(error) | StreamFailure::Truncated(error) => {
             TlsCause::Tls(error.diagnostic())
@@ -294,7 +294,7 @@ mod tests {
 
     #[test]
     fn local_markers_belong_only_to_the_stream_that_created_them() {
-        use straumr_diagnostics::TlsCause;
+        use crate::model::TlsCause;
         assert_eq!(failure_cause(&Failure::Panicked.error()), TlsCause::Unknown);
         assert_eq!(failure_cause(&closed()), TlsCause::Closed);
         for error in [

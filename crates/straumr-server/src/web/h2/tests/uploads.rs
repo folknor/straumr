@@ -275,7 +275,7 @@ fn h2_a_reader_hears_of_a_failure_of_tls() {
     let forged = Failed::wire(io::Error::other(tls::Error::BadRecordMac));
     let over = conn.cut_off(&mut link, forged);
     let failed = over.result.unwrap_err();
-    let class = straumr_diagnostics::TlsFailure::RecordAuthentication;
+    let class = straumr_tls::model::TlsFailure::RecordAuthentication;
     assert_eq!(failed.cause, crate::FailureCause::Tls(class));
     let Some(BodyError::Io(lost)) = mail.state.failure() else {
         panic!("{:?}", mail.state.failure());

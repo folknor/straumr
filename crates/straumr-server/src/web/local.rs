@@ -37,19 +37,17 @@ struct PathLock {
 impl PathLock {
     fn take_or_report(
         socket: &Path,
-        binding: straumr_diagnostics::BindingId,
-        operation: straumr_diagnostics::PathOperation,
+        binding: straumr_base::ids::BindingId,
+        operation: crate::model::PathOperation,
     ) -> Option<Self> {
         Self::take(socket, PATH_LOCK_PATIENCE)
             .inspect_err(|error| {
                 // diagnostics only: this is for a path, before and after any server.
-                straumr_diagnostics::report!(
-                    straumr_diagnostics::Event::ServerPathLockUnavailable {
-                        binding,
-                        operation,
-                        kind: error.kind()
-                    }
-                );
+                straumr_diagnostics::report!(crate::telemetry::Event::ServerPathLockUnavailable {
+                    binding,
+                    operation,
+                    kind: error.kind()
+                });
             })
             .ok()
     }
@@ -124,13 +122,13 @@ impl FileId {
 }
 
 pub(super) struct SocketFile {
-    pub(super) binding: straumr_diagnostics::BindingId,
+    pub(super) binding: straumr_base::ids::BindingId,
     path: PathBuf,
     id: FileId,
 }
 impl SocketFile {
     /// `path` is absolute and just bound.
-    fn new(path: PathBuf, binding: straumr_diagnostics::BindingId) -> io::Result<Self> {
+    fn new(path: PathBuf, binding: straumr_base::ids::BindingId) -> io::Result<Self> {
         // If metadata lookup fails, ownership of the pathname cannot be
         // established. Unlinking here could remove a replacement.
         let id = identity(&path)?;
@@ -159,8 +157,8 @@ fn check_parent(path: &Path) -> io::Result<()> {
 pub(super) fn bind(path: PathBuf) -> io::Result<(std::os::unix::net::UnixListener, SocketFile)> {
     let path = std::path::absolute(path)?;
     check_parent(&path)?;
-    let binding = straumr_diagnostics::BindingId::next();
-    let lock = PathLock::take_or_report(&path, binding, straumr_diagnostics::PathOperation::Bind);
+    let binding = straumr_base::ids::BindingId::next();
+    let lock = PathLock::take_or_report(&path, binding, crate::model::PathOperation::Bind);
     if let Some(guard) = &lock {
         prepare(&path, guard)?;
     }
@@ -193,7 +191,7 @@ impl SocketFile {
             && let Some(lock) = PathLock::take_or_report(
                 &self.path,
                 self.binding,
-                straumr_diagnostics::PathOperation::Cleanup,
+                crate::model::PathOperation::Cleanup,
             )
             && self.ours()?
         {
@@ -214,9 +212,9 @@ impl Drop for SocketFile {
     }
 }
 
-pub(super) fn cleanup_failed(binding: straumr_diagnostics::BindingId, error: &io::Error) {
+pub(super) fn cleanup_failed(binding: straumr_base::ids::BindingId, error: &io::Error) {
     // diagnostics only: this is for a path, whether or not a server has served it.
-    straumr_diagnostics::report!(straumr_diagnostics::Event::ServerSocketCleanupFailed {
+    straumr_diagnostics::report!(crate::telemetry::Event::ServerSocketCleanupFailed {
         binding,
         kind: error.kind()
     });

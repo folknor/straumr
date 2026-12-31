@@ -3,11 +3,11 @@ use super::error::{CertificateReason, Fault, PathLimit};
 use super::revocation::{Pair, Staple};
 use super::search::SignatureWork;
 use super::{Judgement, Presentation};
+use crate::model::StapleRejection;
 use crate::signature_registry::SignaturePolicy;
 use crate::tls::{OcspCheckError, OcspCheckOptions};
 use crate::x509::{Error, OcspCertStatus, OcspError};
 use alloc::collections::BTreeMap;
-use straumr_diagnostics::StapleRejection;
 
 /// The checks of one judgement. All of them debit one allowance of signatures, and what they
 /// cannot make use of is told on one trail.

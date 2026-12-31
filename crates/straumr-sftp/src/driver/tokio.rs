@@ -695,7 +695,7 @@ impl Sftp {
             let stderr = if diagnostics.collects() {
                 // Tokio's Windows process stderr uses a blocking thread. Own
                 // the parent pipe directly so the reader can be cancelled.
-                let (reader, writer) = straumr_diagnostics::process::ProcessStderr::pair()
+                let (reader, writer) = straumr_host::process::ProcessStderr::pair()
                     .map_err(|e| PipeStage::Create(Stream::Stderr).error(e))?;
                 command.stderr(writer);
                 Some(stderr::Polled::new(reader))

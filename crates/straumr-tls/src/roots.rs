@@ -274,7 +274,7 @@ impl RootCertStore {
         });
         // Outside initialization so an application logger may request the roots.
         if initialized && !pair.1.skipped.is_empty() {
-            straumr_diagnostics::report!(straumr_diagnostics::Event::TlsBundledRootsSkipped {
+            straumr_diagnostics::report!(crate::telemetry::Event::TlsBundledRootsSkipped {
                 count: pair.1.skipped.len()
             });
         }
@@ -541,7 +541,7 @@ pub struct NativeRoots {
     /// Files and directories that were read, whether or not they held roots.
     sources: alloc::vec::Vec<std::path::PathBuf>,
     /// Counts by source and cause, including failures beyond the sample.
-    summary: straumr_diagnostics::TlsRootLoad,
+    summary: crate::model::TlsRootLoad,
     stopped: Option<LoadStop>,
     /// First 64 failures in encounter order.
     skipped: alloc::vec::Vec<Skipped>,
@@ -972,8 +972,8 @@ impl NativeRoots {
     pub fn stopped(&self) -> Option<&LoadStop> {
         self.stopped.as_ref()
     }
-    pub fn summary(&self) -> straumr_diagnostics::TlsRootLoad {
-        straumr_diagnostics::TlsRootLoad {
+    pub fn summary(&self) -> crate::model::TlsRootLoad {
+        crate::model::TlsRootLoad {
             aborted: self.stopped.is_some(),
             ..self.summary
         }

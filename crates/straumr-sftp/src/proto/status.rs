@@ -1,4 +1,4 @@
-pub use straumr_diagnostics::SftpStatusCode as StatusCode;
+pub use crate::model::SftpStatusCode as StatusCode;
 
 /// The outcome the server gives for a request.
 #[derive(Clone, PartialEq, Eq)]

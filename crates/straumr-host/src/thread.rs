@@ -43,7 +43,7 @@ impl NamedThread {
     }
 
     pub(crate) fn report_refusal(self, error: &io::Error) {
-        crate::report!(self.refusal(error));
+        straumr_diagnostics::report!(self.refusal(error));
     }
 
     pub(crate) fn refusal(self, error: &io::Error) -> crate::Event {
@@ -105,10 +105,11 @@ mod tests {
     #[test]
     fn a_refused_pump_keeps_its_full_identity() {
         let error = io::ErrorKind::PermissionDenied.into();
-        let event = NamedThread::new(ThreadRole::Http(crate::ConnectionId::MAX)).refusal(&error);
+        let id = crate::ConnectionId::next();
+        let event = NamedThread::new(ThreadRole::Http(id)).refusal(&error);
         assert_eq!(
             event.subject(),
-            Some(crate::EventSubject::Connection(crate::ConnectionId::MAX))
+            Some(straumr_diagnostics::EventSubject::Connection(id))
         );
         assert_eq!(
             NamedThread::new(ThreadRole::Timer)
@@ -212,11 +213,11 @@ mod tests {
         let greedy = NamedThread::new(crate::ThreadRole::Read).with_stack_size(1 << 60);
         let (dropped, drops) = mpsc::channel();
         let bomb = Bomb(dropped, 1);
-        let (started, events) = crate::gather(|| greedy.spawn(move || drop(bomb)));
+        let (started, events) = straumr_diagnostics::gather(|| greedy.spawn(move || drop(bomb)));
         let error = started.unwrap_err();
         assert!(error.raw_os_error().is_some(), "{error:?}");
         assert_eq!(drops.try_iter().count(), 2);
-        if crate::REPORTING {
+        if straumr_diagnostics::REPORTING {
             assert_eq!(
                 events,
                 [crate::Event::ThreadStartFailed {

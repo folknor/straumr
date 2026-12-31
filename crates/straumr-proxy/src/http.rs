@@ -1,4 +1,6 @@
 //! Routing and authentication for the HTTP client.
+use crate::model::ProxyOriginTlsFailure;
+use crate::telemetry::Event;
 use crate::{
     ConnectError, ConnectFailure as Failure, ConnectStep, DialStep, LookupError, ProxyConnector,
     RouteError, RouteStep, Target, TimeLimit, TlsPolicy,
@@ -12,7 +14,7 @@ use crate::{
     proxy::Route,
     unclaimed::Unclaimed,
 };
-use straumr_diagnostics::{Event, ProxyOriginTlsFailure, report};
+use straumr_diagnostics::report;
 use straumr_http::{
     Connect, ConnectError as HttpError, ConnectLimit, ConnectReason as Reason, Connector,
     ConnectorStage, OriginPlan, OriginSession, RouteId, Routed, Routing, TlsPeer, Transport,
@@ -486,7 +488,7 @@ mod tests {
     #[test]
     fn local_login_and_lookup_failures_keep_the_connection_as_their_source() {
         use std::error::Error as _;
-        use straumr_diagnostics::HttpFailure;
+        use straumr_http::model::HttpFailure;
 
         use std::io;
         let provider = Error::LoginProvider(Box::new(Failure::OriginTls {
@@ -650,8 +652,8 @@ mod tests {
             assert_eq!(error.stage(), stage);
         }
         for reply in [
-            SocksReply::V4(straumr_diagnostics::Socks4Reply::decode(91).unwrap_err()),
-            SocksReply::V5(straumr_diagnostics::Socks5Reply::decode(5).unwrap_err()),
+            SocksReply::V4(straumr_http::model::Socks4Reply::decode(91).unwrap_err()),
+            SocksReply::V5(straumr_http::model::Socks5Reply::decode(5).unwrap_err()),
         ] {
             let error = failed(Error::Socks(reply));
             let error = connector_error(error, Deadline::Never);

@@ -3,7 +3,7 @@ use super::*;
 
 pub(super) struct Plan {
     until: Until,
-    first: Option<(Deadline, straumr_diagnostics::WaitId)>,
+    first: Option<(Deadline, straumr_base::ids::WaitId)>,
 }
 impl Plan {
     pub(super) fn new(mut until: Until) -> Self {
@@ -15,7 +15,7 @@ impl Plan {
     pub(super) fn add(
         &mut self,
         end: Deadline,
-        mark: straumr_diagnostics::WaitId,
+        mark: straumr_base::ids::WaitId,
         transport: TransportTimeout,
         write: WritePolicy,
     ) {
@@ -52,8 +52,8 @@ impl Plan {
 #[test]
 fn an_outer_bound_wins_only_after_configured_and_given_ties() {
     let end = Deadline::At(crate::Reading::system());
-    let outer = straumr_diagnostics::WaitId::next();
-    let inner = straumr_diagnostics::WaitId::next();
+    let outer = straumr_base::ids::WaitId::next();
+    let inner = straumr_base::ids::WaitId::next();
     for (given, transport, owner) in [
         (Deadline::Never, TransportTimeout::Keep, None),
         (Deadline::Never, TransportTimeout::Ignore, Some(outer)),

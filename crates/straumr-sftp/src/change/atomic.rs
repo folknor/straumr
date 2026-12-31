@@ -181,7 +181,7 @@ impl Changes {
         let upload = record.id;
         self.upload_ended(record);
         if leftover != Leftover::None {
-            straumr_diagnostics::report!(straumr_diagnostics::Event::SftpUploadTemporaryRetained {
+            straumr_diagnostics::report!(crate::telemetry::Event::SftpUploadTemporaryRetained {
                 upload,
                 session,
                 confirmed: leftover == Leftover::Present
@@ -298,7 +298,7 @@ fn interrupted_rename_depends_on_the_last_possible_byte() {
         assert_eq!(record.id, ChangeId::default());
         assert_eq!(
             &*events,
-            &[straumr_diagnostics::Event::SftpUploadTemporaryRetained {
+            &[crate::telemetry::Event::SftpUploadTemporaryRetained {
                 session: wire.id(),
                 upload: record.id,
                 confirmed: !sent

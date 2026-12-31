@@ -599,3 +599,5 @@ mod tests {
         );
     }
 }
+
+pub mod telemetry;

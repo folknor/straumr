@@ -1,12 +1,14 @@
 //! The engine and policy can run inside a Tokio turn. Only this closed set
 //! of reports can be counted there and delivered when the outermost turn has returned the core.
 
+use crate::model::WsFailure;
+use crate::telemetry::Event;
 use crate::{PolicyRefusal, Role};
-use straumr_diagnostics::{ConnectionId, Event, WsFailure};
+use straumr_base::ids::ConnectionId;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Report {
-    Cleanup(straumr_diagnostics::WsCleanup),
+    Cleanup(crate::model::WsCleanup),
     PingAllocationFailed,
     Failed(Role, WsFailure),
     Refused(PolicyRefusal),
@@ -61,13 +63,6 @@ enum Notice {
 }
 
 impl Notice {
-    fn event(self) -> Event {
-        match self {
-            Self::Connected(id, report) => report.event(id),
-            Self::EntropyUnavailable => Event::EntropyUnavailable,
-        }
-    }
-
     fn send(self) {
         #[cfg(feature = "tokio")]
         if straumr_diagnostics::REPORTING && deferred::count(self) {
@@ -77,7 +72,12 @@ impl Notice {
     }
 
     fn deliver(self) {
-        straumr_diagnostics::report!(self.event());
+        match self {
+            Self::Connected(id, report) => straumr_diagnostics::report!(report.event(id)),
+            Self::EntropyUnavailable => {
+                straumr_diagnostics::report!(straumr_crypto::telemetry::Event::EntropyUnavailable);
+            }
+        }
     }
 }
 
@@ -93,7 +93,7 @@ mod deferred {
     #[cfg(test)]
     impl Reports {
         pub(crate) const ALL: &[Report] = &[
-            Report::Cleanup(straumr_diagnostics::WsCleanup::DrainLimit),
+            Report::Cleanup(crate::model::WsCleanup::DrainLimit),
             Report::PingAllocationFailed,
             Report::PongSuppressed,
             Report::CloseTimeout,
@@ -124,52 +124,7 @@ mod deferred {
         ];
     }
 
-    struct Pending {
-        kept: [Option<Notice>; KEPT],
-        len: usize,
-        debug: usize,
-        warnings: usize,
-    }
-
-    impl Default for Pending {
-        fn default() -> Self {
-            Self {
-                kept: [None; KEPT],
-                len: 0,
-                debug: 0,
-                warnings: 0,
-            }
-        }
-    }
-
-    impl Pending {
-        fn add(&mut self, notice: Notice) {
-            if let Some(slot) = self.kept.get_mut(self.len) {
-                *slot = Some(notice);
-                self.len += 1;
-                return;
-            }
-            let count = match notice.event().level() {
-                straumr_diagnostics::Level::Debug => &mut self.debug,
-                straumr_diagnostics::Level::Warn | straumr_diagnostics::Level::Error => {
-                    &mut self.warnings
-                }
-            };
-            *count = count.saturating_add(1);
-        }
-
-        fn deliver(self) {
-            for notice in self.kept.into_iter().flatten() {
-                notice.deliver();
-            }
-            if self.debug != 0 || self.warnings != 0 {
-                straumr_diagnostics::report!(Event::WsReportsOmitted {
-                    debug: self.debug,
-                    warnings: self.warnings
-                });
-            }
-        }
-    }
+    type Pending = straumr_diagnostics::queue::Inline<Notice, KEPT>;
 
     thread_local! {
         static PENDING: RefCell<Option<Pending>> = const { RefCell::new(None) };
@@ -178,7 +133,8 @@ mod deferred {
     pub(super) fn count(notice: Notice) -> bool {
         PENDING.with_borrow_mut(|pending| {
             let Some(pending) = pending else { return false };
-            pending.add(notice);
+            // budget: fixed: at most KEPT notices in fixed thread-local storage.
+            pending.push(notice);
             true
         })
     }
@@ -197,7 +153,7 @@ mod deferred {
                     if pending.is_some() {
                         return false;
                     }
-                    *pending = Some(Pending::default());
+                    *pending = Some(Pending::new("websocket"));
                     true
                 });
             Self {
@@ -210,7 +166,13 @@ mod deferred {
             if self.owner {
                 self.owner = false;
                 if let Some(pending) = PENDING.take() {
-                    pending.deliver();
+                    let (reports, loss) = pending.finish();
+                    for notice in reports {
+                        notice.deliver();
+                    }
+                    if let Some(loss) = loss {
+                        straumr_diagnostics::report!(loss);
+                    }
                 }
             }
         }
@@ -220,12 +182,12 @@ mod deferred {
         pub(crate) fn expect(&self, reports: &[Report]) {
             PENDING.with_borrow(|pending| {
                 let pending = pending.as_ref().unwrap();
-                let actual = pending.kept.iter().flatten().map(|notice| match notice {
+                let actual = pending.entries().map(|notice| match notice {
                     Notice::Connected(_, report) => Some(report),
                     Notice::EntropyUnavailable => None,
                 });
                 assert!(actual.eq(reports.iter().map(Some)));
-                assert_eq!((pending.debug, pending.warnings), (0, 0));
+                assert_eq!(pending.entries().count(), reports.len());
             });
         }
     }
@@ -248,13 +210,12 @@ mod deferred {
             Report::EntropyUnavailable.send(connection);
             turn.finish();
         });
+        assert_eq!(events.len(), 2);
         assert_eq!(
-            events,
-            [
-                Event::EntropyUnavailable,
-                Event::WsEntropyUnavailable { connection }
-            ]
+            events[0],
+            straumr_crypto::telemetry::Event::EntropyUnavailable
         );
+        assert_eq!(events[1], Event::WsEntropyUnavailable { connection });
     }
 
     #[cfg(test)]
@@ -295,9 +256,10 @@ mod deferred {
         }
         assert_eq!(
             events[KEPT],
-            Event::WsReportsOmitted {
-                debug: 1000,
-                warnings: 1
+            straumr_diagnostics::ReportsOmitted {
+                source: "websocket",
+                subject: None,
+                count: 1001
             }
         );
     }

@@ -30,7 +30,8 @@ use straumr_base::{
     panics::{Contained, discard},
     wakers::{CallerWaker, Together, handoff},
 };
-use straumr_diagnostics::{NamedThread, gather};
+use straumr_diagnostics::gather;
+use straumr_host::NamedThread;
 
 /// Runs `work` on a thread of its own, and a panic of it goes on here. An error is that of the
 /// thread, which did not start.
@@ -70,12 +71,10 @@ pub(crate) async fn run<T: Send + 'static>(
     // Somebody waits for it, so its events go where that one's go.
     let body = straumr_diagnostics::carry(body);
     // Without a thread the place and what `settle` has are given back here.
-    let all = Together::begin();
-    let (started, refusal) =
-        gather(|| NamedThread::new(straumr_diagnostics::ThreadRole::Offload).spawn(body));
-    drop(all);
-    refusal.deliver();
-    started?;
+    straumr_diagnostics::told_after(|| {
+        let _all = Together::begin();
+        NamedThread::new(straumr_host::ThreadRole::Offload).spawn(body)
+    })?;
     let mut result: Contained<thread::Result<T>> = done.take().await?;
     // Leave a harmless payload in the containment guard.
     let outcome = mem::replace(&mut *result, Err(Box::new(())));
@@ -609,7 +608,8 @@ mod tests {
     /// A logger that needs what this is for must not be asked while it is waited for.
     #[test]
     fn the_work_tells_where_its_caller_does() {
-        use straumr_diagnostics::{Event::RsaBlindingCacheBusy, gather, report};
+        use straumr_crypto::telemetry::Event::RsaBlindingCacheBusy;
+        use straumr_diagnostics::{gather, report};
         watched(patience(), || {
             let place = Places::new(1).try_take().unwrap();
             let work = || report!(RsaBlindingCacheBusy);

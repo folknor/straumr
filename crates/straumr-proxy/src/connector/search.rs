@@ -17,6 +17,8 @@ use super::{
     report::SelectionFailure,
     verdict::{Evidence, Reach, Standing, told},
 };
+use crate::model::ProxyRoute;
+use crate::telemetry::Event;
 use crate::{
     ConnectError, FailedRoute, Proxy, Route, RouteError as Error, Target,
     connector::network::Means,
@@ -29,7 +31,7 @@ use std::{
     task::{Context, Poll},
     time::Duration,
 };
-use straumr_diagnostics::{Event, ProxyRoute, report};
+use straumr_diagnostics::report;
 use straumr_time::{Alarm, Deadline};
 
 mod policy;

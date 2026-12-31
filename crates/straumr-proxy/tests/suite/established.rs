@@ -16,10 +16,10 @@ use std::{
     task::{Context, Poll},
     time::Duration,
 };
-use straumr_diagnostics::{
-    Event, EventSubject, Level, ProxyRoute, ProxyRouteFailure, ProxyScheme, TlsHandshake,
-};
+use straumr_diagnostics::{EventSubject, Level};
 use straumr_http::{BlockingClient, Config, Request};
+use straumr_proxy::model::{ProxyRoute, ProxyRouteFailure, ProxyScheme};
+use straumr_proxy::telemetry::Event;
 use straumr_proxy::{
     Dial, Dialling, Found, HttpConnector, Looking, Lookup, Network, NetworkStream, Proxy,
     ProxyConnector, Resolver, Route, RouteError as Error, RouteStep, Target, TlsPolicy,
@@ -29,6 +29,7 @@ use straumr_proxy::{
     },
 };
 use straumr_test_support::{HandClock, Peer, observe, observed, patience};
+use straumr_tls::tls::Negotiated;
 use support::*;
 
 const CONNECT_TIME: Duration = Duration::from_secs(10);
@@ -46,10 +47,12 @@ fn only(version: ProtocolVersion, trust: &TlsPolicy) -> TlsPolicy {
     trust.clone().with_client_policy(policy).unwrap()
 }
 /// Those with a handshake, all of which are about TLS with the proxy.
-fn with_proxy(events: &[Event]) -> Vec<(ProxyRoute, TlsHandshake)> {
-    let told = events.iter().filter(|event| event.handshake().is_some());
+fn with_proxy(events: &[straumr_diagnostics::Event]) -> Vec<(ProxyRoute, Negotiated)> {
+    let told = events
+        .iter()
+        .filter(|event| event.fact::<Negotiated>().is_some());
     told.map(|event| {
-        let &Event::ProxyTlsEstablished { route, handshake } = event else {
+        let Some(Event::ProxyTlsEstablished { route, handshake }) = event.get() else {
             panic!("{event:?}")
         };
         let subject = EventSubject::Connection(route.connection.id);
@@ -81,7 +84,7 @@ fn each_version_is_told_and_nothing_of_a_proxy_without_tls() {
         let [(route, handshake)] = with_proxy(&told)[..] else {
             panic!("{told:?}")
         };
-        assert_eq!(handshake.version.0, number);
+        assert_eq!(handshake.version().as_u16(), number);
         assert_eq!((route.position.index(), route.position.count()), (0, 1));
         assert_eq!(route.proxy, Some(ProxyScheme::Https));
     }
@@ -170,9 +173,14 @@ fn a_route_that_fails_has_told_of_a_handshake_that_did_not() {
         let target = Target::new("x", "o.test", 1).unwrap();
         let (tunnel, told) = observed(|| connector.connect_blocking(&target));
         assert!(tunnel.is_err());
-        let settled: Vec<_> = with_proxy(&told).iter().map(|(_, h)| h.version.0).collect();
+        let settled: Vec<_> = with_proxy(&told)
+            .iter()
+            .map(|(_, h)| h.version().as_u16())
+            .collect();
         assert_eq!(settled, versions, "{told:?}");
-        let failed = |event: &Event| matches!(event, Event::ProxyRouteFailed { .. });
+        let failed = |event: &straumr_diagnostics::Event| {
+            matches!(event.get(), Some(Event::ProxyRouteFailed { .. }))
+        };
         assert!(told.iter().any(failed), "{told:?}");
     }
 }
@@ -203,31 +211,35 @@ fn the_proxy_and_the_origin_are_told_apart() {
         .unwrap();
         let (response, mut told) = observed(|| client.send(Request::get(&url).unwrap()));
         assert_eq!(response.unwrap().text().unwrap(), "origin");
-        told.retain(|event| event.handshake().is_some());
+        told.retain(|event| event.fact::<Negotiated>().is_some());
         told
     };
     let told = run(
         outer.address(),
         format!("https://localhost:{}/", origin.port()),
     );
-    let [
-        Event::ProxyTlsEstablished { route, handshake },
-        Event::HttpTlsEstablished {
+    assert_eq!(told.len(), 2);
+    let (
+        Some(Event::ProxyTlsEstablished { route, handshake }),
+        Some(straumr_http::telemetry::Event::HttpTlsEstablished {
             connection,
             handshake: inner,
-        },
-    ] = told[..]
+        }),
+    ) = (told[0].get(), told[1].get())
     else {
         panic!("{told:?}")
     };
     assert_eq!(route.connection, connection);
-    assert_eq!((handshake.version.0, inner.version.0), (0x0303, 0x0304));
+    assert_eq!(
+        (handshake.version().as_u16(), inner.version().as_u16()),
+        (0x0303, 0x0304)
+    );
 
     let told = run(forwarding, format!("http://localhost:{}/", plain.port()));
     let [(_, handshake)] = with_proxy(&told)[..] else {
         panic!("{told:?}")
     };
-    assert_eq!(handshake.version.0, 0x0303);
+    assert_eq!(handshake.version().as_u16(), 0x0303);
 }
 
 /// A socket whose calls wait, so that the attempt is polled once and nothing comes between.
@@ -324,9 +336,9 @@ fn a_handshake_is_told_if_the_time_ends_with_it() {
             .with_timeout(straumr_time::Timeout::After(CONNECT_TIME));
         let told = Rc::new(RefCell::new(Vec::new()));
         let heard = Rc::clone(&told);
-        let observer = move |event| {
-            heard.borrow_mut().push(event);
-            if observer_is_slow && matches!(event, Event::ProxyTlsEstablished { .. }) {
+        let observer = move |event: straumr_diagnostics::Event| {
+            heard.borrow_mut().push(event.clone());
+            if observer_is_slow && matches!(event.get(), Some(Event::ProxyTlsEstablished { .. })) {
                 clock.advance(CONNECT_TIME);
             }
         };

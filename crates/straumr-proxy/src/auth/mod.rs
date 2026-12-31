@@ -268,7 +268,7 @@ fn draw(
     bytes: &mut [u8],
 ) -> std::result::Result<(), straumr_crypto::rng::RngError> {
     source.try_fill(bytes).inspect_err(|_| {
-        straumr_diagnostics::report!(straumr_diagnostics::Event::EntropyUnavailable);
+        straumr_diagnostics::report!(straumr_crypto::telemetry::Event::EntropyUnavailable);
     })
 }
 
@@ -320,10 +320,10 @@ mod tests {
 /// Always release the resource, including when diagnostics are disabled.
 /// A cleanup status cannot change the outcome of an exchange.
 #[cfg(any(windows, test))]
-fn release(operation: straumr_diagnostics::SspiCleanup, call: impl FnOnce() -> i32) {
+fn release(operation: crate::model::SspiCleanup, call: impl FnOnce() -> i32) {
     let status = call();
     if status != 0 {
-        straumr_diagnostics::report!(straumr_diagnostics::Event::ProxySspiCleanupFailed {
+        straumr_diagnostics::report!(crate::telemetry::Event::ProxySspiCleanupFailed {
             operation,
             status
         });
@@ -332,7 +332,8 @@ fn release(operation: straumr_diagnostics::SspiCleanup, call: impl FnOnce() -> i
 
 #[test]
 fn each_cleanup_runs_once_and_only_failures_are_reported() {
-    use straumr_diagnostics::{Event, SspiCleanup::*};
+    use crate::model::SspiCleanup::*;
+    use crate::telemetry::Event;
     for operation in [
         FreeContextBuffer,
         DeleteSecurityContext,

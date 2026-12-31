@@ -223,10 +223,13 @@ fn run_test_memory_per_connection_matches_formula() {
     // 7. Allocation failure fails the connection with 1011 instead of
     //    aborting the process (try_reserve on every reassembly growth).
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-    use straumr_diagnostics::{Event as Diagnostic, Level, WsFailure, WsRole};
+    use straumr_diagnostics::Level;
+    use straumr_ws::model::{WsFailure, WsRole};
+    use straumr_ws::telemetry::Event as Diagnostic;
     static PING_FAILURES: AtomicUsize = AtomicUsize::new(0);
     static FAILURES: AtomicUsize = AtomicUsize::new(0);
     straumr_diagnostics::set_observer(|event| {
+        let event = event.get::<Diagnostic>().unwrap();
         if matches!(event, Diagnostic::WsPingAllocationFailed { .. }) {
             PING_FAILURES.fetch_add(1, Relaxed);
             return;

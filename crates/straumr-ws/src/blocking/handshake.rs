@@ -166,10 +166,8 @@ fn accept_by<S: Punctual>(
                     if e.kind() == io::ErrorKind::Interrupted {
                         return Err(e);
                     }
-                    crate::reports::Report::Cleanup(straumr_diagnostics::WsCleanup::Goodbye(
-                        e.kind(),
-                    ))
-                    .send(phase_id);
+                    crate::reports::Report::Cleanup(crate::model::WsCleanup::Goodbye(e.kind()))
+                        .send(phase_id);
                 }
                 stream
                     .shut_output()

@@ -4,8 +4,8 @@ use super::*;
 #[cfg(feature = "tls")]
 #[test]
 fn a_refused_handshake_is_a_failure_of_tls() {
-    use straumr_diagnostics::TlsFailure;
     use straumr_server::tls::{Acceptor, Identity, straumr_tls::tls};
+    use straumr_tls::model::TlsFailure;
     let acceptor = Acceptor::new(Identity::self_signed(&["localhost"]).unwrap()).unwrap();
     // No TLS at all, and a client that has left.
     let greetings: [(&[u8], FailureCause); 2] = [

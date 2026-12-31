@@ -155,7 +155,7 @@ impl Forward {
     /// Waits for the turn. The task of the connection polls this, so nobody else has to.
     pub async fn admit(
         self,
-        route: straumr_diagnostics::ProxyRoute,
+        route: crate::model::ProxyRoute,
         routes: ProxyConnector,
         taken: Arc<Writing>,
     ) -> Result<Admitted> {
@@ -218,7 +218,7 @@ impl Admitted {
 pub(crate) enum Assessment {
     Passed,
     Challenged {
-        dispatch: straumr_diagnostics::ForwardDispatch,
+        dispatch: crate::model::ForwardDispatch,
         error: Error,
     },
 }
@@ -258,7 +258,7 @@ impl Forwarded {
         // A proxy that did not wait for the whole request says nothing about the
         // login in it.
         let whole = asked == Dispatch::Sent;
-        use straumr_diagnostics::{ForwardDispatch as Progress, ForwardLogin as Login};
+        use crate::model::{ForwardDispatch as Progress, ForwardLogin as Login};
         let challenged = |login, error| Assessment::Challenged {
             dispatch: match asked {
                 Dispatch::NotSent => Progress::NotSent,
@@ -359,7 +359,7 @@ mod tests {
 
     #[test]
     fn a_header_refusal_never_blocks_a_password() {
-        use straumr_diagnostics::{ForwardDispatch, ForwardLogin};
+        use crate::model::{ForwardDispatch, ForwardLogin};
         use straumr_http::Dispatch;
         use straumr_http_core::status::{OK, PROXY_AUTHENTICATION_REQUIRED};
         let routes = ProxyConnector::new(crate::Resolver::direct());

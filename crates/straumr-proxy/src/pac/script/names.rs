@@ -1,6 +1,7 @@
 //! The names that a script looks up. All of it is on the script's own thread but the
 //! lookups, which have one each: the system's resolver has no time limit.
 use super::{BUDGET, RUNTIME, Refused, Runtime, fell_short, limits, spend};
+use crate::model::ProxyPacShortage as Shortage;
 use crate::{
     WorkerFailure,
     work::aside::Completion,
@@ -12,7 +13,6 @@ use std::{
     net::IpAddr,
     sync::Arc,
 };
-use straumr_diagnostics::ProxyPacShortage as Shortage;
 use straumr_time::Cutoff;
 use straumr_time::Reading;
 

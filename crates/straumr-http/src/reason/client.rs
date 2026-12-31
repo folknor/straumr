@@ -105,30 +105,22 @@ reasons! {
     }
 }
 
-macro_rules! decoding {
-    ($( $(#[$doc:meta])* $kind:ident, )+ ; $( $(#[$why:meta])* $zstd:ident $({$($field:tt)*})?, )+) => {
-        /// Why decoding failed. A window limit accompanies
-        /// [`crate::LimitKind::DecoderWindow`]. Other reasons accompany [`crate::ErrorKind::Decode`].
-        #[non_exhaustive]
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-        pub enum DecodeError {
-            $($(#[$doc])* $kind(ContentCoding),)+
-            $($(#[$why])* $zstd $({$($field)*})?,)+
-        }
-
-        impl DecodeError {
-            pub(crate) fn diagnostic(self) -> (ContentCoding, straumr_diagnostics::HttpDecodeRejection) {
-                use straumr_diagnostics::HttpDecodeRejection as Cause;
-                match self {
-                    $(Self::$kind(coding) => (coding, Cause::$kind),)+
-                    $(Self::$zstd { .. } => (ContentCoding::Zstd, Cause::$zstd),)+
-                }
-            }
-        }
-    };
+/// Why decoding failed. A window limit accompanies
+/// [`crate::LimitKind::DecoderWindow`]. Other reasons accompany [`crate::ErrorKind::Decode`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecodeError {
+    /// It breaks the rules of its coding.
+    Corrupt(ContentCoding),
+    /// The message is complete and its content is not.
+    EndsEarly(ContentCoding),
+    /// Something follows the end of the content.
+    TrailingData(ContentCoding),
+    /// A Zstd dictionary was required.
+    DictionaryRequired,
+    /// The Zstd frame needs a larger window than the client allows.
+    Window { window_size: u64, limit: u64 },
 }
-straumr_diagnostics::http_decode_errors!(decoding);
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TextError {
     pub valid_up_to: usize,

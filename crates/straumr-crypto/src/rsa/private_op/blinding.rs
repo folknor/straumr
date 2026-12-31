@@ -178,7 +178,7 @@ impl BlindingCache {
         refresh: impl FnOnce() -> Result<Blinder, crate::rsa::SignError>,
     ) -> Result<Option<Blinder>, crate::rsa::SignError> {
         let Some(mut slot) = self.walk.try_lock() else {
-            straumr_diagnostics::report!(straumr_diagnostics::Event::RsaBlindingCacheBusy);
+            straumr_diagnostics::report!(crate::telemetry::Event::RsaBlindingCacheBusy);
             return Ok(None);
         };
         let old = slot.take();

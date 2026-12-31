@@ -1,5 +1,5 @@
 //! TLS errors and alerts.
-use straumr_diagnostics::{TlsFailure, TlsFailureClass, TlsFailureLimit};
+use crate::model::{TlsFailure, TlsFailureClass};
 
 /// Consequence of an error on a connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -265,13 +265,93 @@ macro_rules! driver_limits {
         impl TlsLimit {
             fn failure(self) -> (TlsFailure, AlertDescription) {
                 match self {
-                    $(Self::$name { .. } => (TlsFailure::Limit(TlsFailureLimit::$name), AlertDescription::$alert),)+
+                    $(Self::$name { .. } => (TlsFailure::Limit(self), AlertDescription::$alert),)+
                 }
             }
         }
     };
 }
-straumr_diagnostics::tls_limits!(driver_limits);
+driver_limits! {
+            /// The ClientHello exceeds its limit, including its handshake header. Maps to
+            /// `decode_error`.
+            ClientHello => DecodeError,
+            /// A client offering TLS 1.2 and 1.3 reached its input limit, record headers
+            /// included, before it could determine the version. Maps to
+            /// `decode_error`.
+            VersionSelection => DecodeError,
+            /// The list has too many extensions. Maps to `decode_error`.
+            Extensions => DecodeError,
+            /// The Certificate message of the peer says that it is longer than
+            /// [`ClientConfigBuilder::max_certificate_message`](super::ClientConfigBuilder::max_certificate_message)
+            /// or, at a server,
+            /// [`ClientAuth::max_certificate_message`](super::ClientAuth::max_certificate_message)
+            /// permits. A long chain with much stapled to it can be. Maps to `certificate_unknown`.
+            CertificateMessage(usize) => CertificateUnknown,
+            /// Another handshake message exceeds its limit, including its header. Maps
+            /// to `decode_error`.
+            HandshakeMessage => DecodeError,
+            /// The cookie extension of a HelloRetryRequest exceeds its size limit. Maps to
+            /// `illegal_parameter`.
+            RetryCookie => IllegalParameter,
+            /// A client offered early data, which is always declined, and more bytes followed in records
+            /// that do not open than are skipped for it. Maps to `bad_record_mac`.
+            EarlyDataSkip => BadRecordMac,
+            /// The same between a HelloRetryRequest and the second ClientHello, where nothing can be
+            /// opened yet. Maps to `unexpected_message`.
+            EarlyDataSkipAfterRetry => UnexpectedMessage,
+            /// Too many handshake messages, alerts, empty records and the like without
+            /// application data. Maps to `illegal_parameter`.
+            QuietMessages => IllegalParameter,
+            /// Too many empty application records with neither data nor a part of a handshake message
+            /// among them. An alert that ends nothing does not start the count again.
+            /// Maps to `illegal_parameter`.
+            EmptyApplicationRecords => IllegalParameter,
+            /// Too many `KeyUpdate`s in a run. One that comes behind another record under its key
+            /// starts a new run, and an answer to a request of ours does not count. Maps to
+            /// `illegal_parameter`.
+            ConsecutiveKeyUpdates => IllegalParameter,
+            /// A [`TlsStream`](crate::TlsStream) reached its read limit without receiving application data. The last record can be incomplete. No alert is sent.
+            QuietBytes => InternalError,
+            /// The next record would exceed the limit on uncollected plaintext. Maps to
+            /// `internal_error`.
+            UnreadPlaintext => InternalError,
+            /// The write key may not protect as many records as the call needs, and no `KeyUpdate` can
+            /// help. A refusal before sealing is reported as [`Error::WriteRefused`].
+            WriteKeyRecords(u64) => InternalError,
+            /// The sequence number for the records of the peer cannot go on without wrapping. Maps to
+            /// `internal_error`.
+            ReadKeyRecords => InternalError,
+            /// This side has sent every `KeyUpdate` that a connection may have (RFC 9846 §4.7.3).
+            SentKeyUpdates => InternalError,
+}
+
+impl TlsLimit {
+    pub(crate) const fn class(self) -> TlsFailureClass {
+        self.meaning().0
+    }
+    const fn meaning(self) -> (TlsFailureClass, Disposition) {
+        use Disposition::{Abandoned, Failed};
+        use TlsFailureClass::{Local, Peer};
+        match self {
+            Self::UnreadPlaintext
+            | Self::WriteKeyRecords(_)
+            | Self::ReadKeyRecords
+            | Self::SentKeyUpdates => (Local, Failed),
+            Self::ClientHello
+            | Self::VersionSelection
+            | Self::Extensions
+            | Self::CertificateMessage(_)
+            | Self::HandshakeMessage
+            | Self::RetryCookie
+            | Self::EarlyDataSkip
+            | Self::EarlyDataSkipAfterRetry
+            | Self::QuietMessages
+            | Self::EmptyApplicationRecords
+            | Self::ConsecutiveKeyUpdates => (Peer, Failed),
+            Self::QuietBytes => (Peer, Abandoned),
+        }
+    }
+}
 
 impl core::fmt::Display for TlsLimit {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -487,7 +567,7 @@ pub enum Error {
     /// the `source()`. Maps to `internal_error`.
     VerifierUnavailable(super::VerifierUnavailable),
     /// A local failure of the asynchronous driver. Maps to `internal_error`.
-    Worker(straumr_diagnostics::TlsWorkerFailure),
+    Worker(crate::model::TlsWorkerFailure),
     /// The peer signed the handshake under a scheme that is refused by this
     /// side's [`SignaturePolicy`](crate::signature_registry::SignaturePolicy).
     /// Nothing is said about its certificate. In TLS 1.2 an ECDSA scheme
@@ -739,24 +819,7 @@ impl Error {
         use TlsFailureClass::{Local, Peer, Truncated};
         match self {
             Self::Truncated => (Truncated, Abandoned),
-            Self::Limit(limit) => match limit {
-                TlsLimit::UnreadPlaintext
-                | TlsLimit::WriteKeyRecords(_)
-                | TlsLimit::ReadKeyRecords
-                | TlsLimit::SentKeyUpdates => (Local, Failed),
-                TlsLimit::ClientHello
-                | TlsLimit::VersionSelection
-                | TlsLimit::Extensions
-                | TlsLimit::CertificateMessage(_)
-                | TlsLimit::HandshakeMessage
-                | TlsLimit::RetryCookie
-                | TlsLimit::EarlyDataSkip
-                | TlsLimit::EarlyDataSkipAfterRetry
-                | TlsLimit::QuietMessages
-                | TlsLimit::EmptyApplicationRecords
-                | TlsLimit::ConsecutiveKeyUpdates => (Peer, Failed),
-                TlsLimit::QuietBytes => (Peer, Abandoned),
-            },
+            Self::Limit(limit) => limit.meaning(),
             Self::AlertReceived(alert) => (Peer, Disposition::Peer(*alert)),
             Self::OfferRefused(offer) => (Peer, Disposition::Peer(offer.alert())),
             Self::Certificate(_)
@@ -856,20 +919,14 @@ impl Error {
     /// failure is local whether the key signed directly or through a device.
     ///
     fn failure(&self) -> (TlsFailure, AlertDescription) {
+        use crate::model::TlsFailure as F;
         use AlertDescription as A;
-        use straumr_diagnostics::{TlsAlertCode, TlsFailure as F, TlsMismatch as M};
         let internal_error = |failure| (failure, A::InternalError);
         match self {
-            Self::AlertReceived(alert) => internal_error(F::PeerAlert(TlsAlertCode(alert.as_u8()))),
+            Self::AlertReceived(alert) => internal_error(F::PeerAlert(*alert)),
             Self::OfferRefused(refusal) => internal_error(F::OfferRefused {
-                alert: TlsAlertCode(refusal.alert().as_u8()),
-                retry: refusal.after_retry().map(|retry| match retry {
-                    RetryRequest::Cookie => straumr_diagnostics::TlsRetry::Cookie,
-                    RetryRequest::Group { group, cookie } => straumr_diagnostics::TlsRetry::Group {
-                        group: straumr_diagnostics::TlsGroupCode(group.codepoint()),
-                        cookie,
-                    },
-                }),
+                alert: refusal.alert(),
+                retry: refusal.after_retry(),
             }),
             Self::Certificate(refusal) => (
                 F::Certificate {
@@ -881,29 +938,17 @@ impl Error {
                 refusal.alert(),
             ),
             Self::CertificateRequired => (F::CertificateRequired, A::CertificateRequired),
-            Self::NothingInCommon(what) => (
-                F::NothingInCommon(match what {
-                    Mismatch::Group => M::Group,
-                    Mismatch::CipherSuite => M::CipherSuite,
-                    Mismatch::SignatureScheme => M::SignatureScheme,
-                    Mismatch::PskOnly => M::PskOnly,
-                }),
-                A::HandshakeFailure,
-            ),
-            Self::UnsupportedVersion(_) => (F::NothingInCommon(M::Version), A::ProtocolVersion),
-            Self::NoApplicationProtocol => {
-                (F::NothingInCommon(M::Protocol), A::NoApplicationProtocol)
+            Self::NothingInCommon(what) => (F::NothingInCommon(*what), A::HandshakeFailure),
+            Self::UnsupportedVersion(_) => (F::UnsupportedVersion, A::ProtocolVersion),
+            Self::NoApplicationProtocol => (F::NoApplicationProtocol, A::NoApplicationProtocol),
+            Self::ExtendedMasterSecretRequired => {
+                (F::ExtendedMasterSecretRequired, A::HandshakeFailure)
             }
-            Self::ExtendedMasterSecretRequired => (
-                F::NothingInCommon(M::ExtendedMasterSecret),
-                A::HandshakeFailure,
-            ),
             Self::InappropriateFallback => (F::InappropriateFallback, A::InappropriateFallback),
             Self::NotTls => (F::NotTls, A::UnexpectedMessage),
             Self::Protocol(fault) => {
                 let alert = fault.alert();
-                let code = TlsAlertCode(alert.as_u8());
-                (F::Protocol { alert: code }, alert)
+                (F::Protocol { alert }, alert)
             }
             Self::BadRecordMac => (F::RecordAuthentication, A::BadRecordMac),
             Self::PeerSignatureInvalid(_) => (F::PeerSignature, A::DecryptError),

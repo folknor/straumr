@@ -108,8 +108,8 @@ impl WsError {
     }
 
     // Transport deadlines have their own diagnostics in the driver.
-    pub(crate) const fn disposition(self) -> (CloseCode, Option<straumr_diagnostics::WsFailure>) {
-        use straumr_diagnostics::WsFailure as Cause;
+    pub(crate) const fn disposition(self) -> (CloseCode, Option<crate::model::WsFailure>) {
+        use crate::model::WsFailure as Cause;
         let (status, cause) = match self {
             Self::ReservedBits
             | Self::ReservedOpcode

@@ -2,7 +2,9 @@
 //! What is told of TLS that is set up.
 
 use std::{io::Write, net::TcpListener, sync::Arc, thread};
-use straumr_diagnostics::{Event, EventSubject, HttpProtocol, Level};
+use straumr_diagnostics::{EventSubject, Level};
+use straumr_http::model::HttpProtocol;
+use straumr_http::telemetry::Event;
 use straumr_http::{BlockingClient, Config, Direct, ProtocolPolicy, Request, TlsPolicy, TlsStream};
 use straumr_test_support::process_events;
 use straumr_test_support::{Peer, patience, read_head};
@@ -13,6 +15,11 @@ use straumr_tls::tls::{
 
 fn told() -> Vec<Event> {
     process_events::drain()
+        .iter()
+        // The untrusted handshake also reports its rejected TLS path.
+        .filter(|e| e.get::<straumr_tls::telemetry::Event>().is_none())
+        .map(|e| e.get().unwrap_or_else(|| panic!("{e:?}")))
+        .collect()
 }
 
 fn secure(policy: ServerPolicy) -> (ServerConfig, RootCertStore) {
@@ -98,7 +105,7 @@ fn run_a_connection_tells_once_what_its_tls_has_settled() {
         let established: Vec<_> = events
             .iter()
             .copied()
-            .filter(|event| event.handshake().is_some())
+            .filter(|event| matches!(event, Event::HttpTlsEstablished { .. }))
             .collect();
         let [
             event @ Event::HttpTlsEstablished {
@@ -109,9 +116,12 @@ fn run_a_connection_tells_once_what_its_tls_has_settled() {
         else {
             panic!("{established:?}")
         };
-        assert_eq!((handshake.version.0, handshake.retried), (version, retried));
+        assert_eq!(
+            (handshake.version().as_u16(), handshake.retried),
+            (version, retried)
+        );
         if retried {
-            assert_eq!(handshake.group.0, NamedGroup::X25519.codepoint());
+            assert_eq!(handshake.group.codepoint(), NamedGroup::X25519.codepoint());
         }
         assert_eq!(
             event.subject(),
@@ -132,7 +142,7 @@ fn run_a_connection_tells_once_what_its_tls_has_settled() {
                 retired,
                 Event::HttpConnectionRetired {
                     connection: of,
-                    protocol: straumr_diagnostics::HttpRetiredProtocol::Http1,
+                    protocol: straumr_http::model::HttpRetiredProtocol::Http1,
                     requests: 2,
                     ..
                 } if of == connection
@@ -146,7 +156,11 @@ fn run_a_connection_tells_once_what_its_tls_has_settled() {
 
     two_requests(ServerPolicy::public(), false);
     let events = told();
-    assert!(events.iter().all(|event| event.handshake().is_none()));
+    assert!(
+        events
+            .iter()
+            .all(|event| !matches!(event, Event::HttpTlsEstablished { .. }))
+    );
     assert!(
         events
             .iter()

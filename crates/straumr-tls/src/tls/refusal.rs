@@ -14,7 +14,7 @@ use straumr_base::Shown;
 #[derive(Clone)]
 pub struct CertificateError {
     detail: Arc<Detail>,
-    judgement: Option<straumr_diagnostics::JudgementId>,
+    judgement: Option<straumr_base::ids::JudgementId>,
 }
 
 impl PartialEq for CertificateError {
@@ -125,13 +125,13 @@ impl CertificateError {
     /// `TlsPeerRefused`, and for this and any other check there can be some that say more. `None`
     /// if nobody was listening for events of that level, and for a refusal that no check has
     /// returned yet.
-    pub fn judgement(&self) -> Option<straumr_diagnostics::JudgementId> {
+    pub fn judgement(&self) -> Option<straumr_base::ids::JudgementId> {
         self.judgement
     }
 
     /// The same refusal, as the outcome of this judgement and of no other. A verifier can
     /// give the one that it had from an earlier connection.
-    pub(crate) fn of_judgement(mut self, number: Option<straumr_diagnostics::JudgementId>) -> Self {
+    pub(crate) fn of_judgement(mut self, number: Option<straumr_base::ids::JudgementId>) -> Self {
         self.judgement = number;
         self
     }
@@ -520,7 +520,7 @@ mod tests {
             assert!(text.contains(&format!("certificate index {index}")));
             assert!(text.contains(&format!("OCSP entry index {entry}")));
             assert!(
-                matches!(error.diagnostic(), straumr_diagnostics::TlsFailure::Certificate { index: Some(i), ocsp_index: Some(j), .. } if (i.0,j.0) == (index,entry))
+                matches!(error.diagnostic(), crate::model::TlsFailure::Certificate { index: Some(i), ocsp_index: Some(j), .. } if (i.0,j.0) == (index,entry))
             );
         }
         assert!(

@@ -99,7 +99,7 @@ whatever it does within a call, is a `BoundedIo`.
 
 ## Features
 
-With no features enabled, `straumr-time` depends on `straumr-base` and
+With no features enabled, `straumr-time` depends on `straumr-base`, `straumr-host` and
 `straumr-diagnostics` directly.
 
 - `stream` adds stream coordination, timeout errors and loss observation.

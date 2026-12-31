@@ -411,4 +411,7 @@ straumr-base: decode_checked
 straumr-base: write_escaped
 
 = not: collects the output of a program of this machine, whatever it is
-straumr-diagnostics: bounded
+straumr-host: bounded
+
+= not: forwards a typed report to an application channel without reading its payload
+straumr-diagnostics: try_send

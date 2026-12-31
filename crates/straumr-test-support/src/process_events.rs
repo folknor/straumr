@@ -43,13 +43,14 @@ pub fn responding(
     });
     drop(slot);
     straumr_diagnostics::set_observer(move |event| {
-        if keep(event) {
+        let event = event.retain();
+        if keep(event.clone()) {
             let mut slot = LOG.lock().unwrap();
             if let Some(log) = slot.as_mut() {
                 if log.events.len() == CAP {
                     log.overflow = true;
                 } else {
-                    log.events.push(event);
+                    log.events.push(event.clone());
                 }
             }
         }
@@ -121,12 +122,14 @@ mod tests {
     fn check() {
         let guard = listen();
         assert!(crate::panic_text(|| drop(take())).contains("expected process events"));
-        std::thread::spawn(|| straumr_diagnostics::emit(Event::TimerFallback))
-            .join()
-            .unwrap();
-        assert_eq!(take(), [Event::TimerFallback]);
+        std::thread::spawn(|| {
+            straumr_diagnostics::emit(straumr_time::telemetry::Event::TimerFallback);
+        })
+        .join()
+        .unwrap();
+        assert_eq!(take(), [straumr_time::telemetry::Event::TimerFallback]);
         for _ in 0..=CAP {
-            straumr_diagnostics::emit(Event::TimerFallback);
+            straumr_diagnostics::emit(straumr_time::telemetry::Event::TimerFallback);
         }
         assert!(crate::panic_text(|| drop(snapshot())).contains("overflow"));
         assert!(crate::panic_text(|| drop(guard)).contains("overflow"));

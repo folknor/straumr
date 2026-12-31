@@ -870,7 +870,7 @@ mod tests {
         assert_eq!(reply.response().status(), 503);
         assert_eq!(
             reply.refusal().unwrap().diagnostic(),
-            straumr_diagnostics::ServerRefusal::PlaceTimerStopped
+            crate::model::ServerRefusal::PlaceTimerStopped
         );
         assert_eq!(clock.pending(), 0);
         drop(place);

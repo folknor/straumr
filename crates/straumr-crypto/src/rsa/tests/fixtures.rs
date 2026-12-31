@@ -7,9 +7,9 @@ use crate::bignum::prime::TrialDivision;
 use crate::bignum::test_support::inverse_oracle::inv_mod_boxed;
 use crate::ct::ConstantTimeLess;
 use crate::rng::CryptoRng;
+use crate::telemetry::Event;
 use alloc::{vec, vec::Vec};
 use core::sync::atomic::Ordering;
-use straumr_diagnostics::Event;
 use straumr_test_support::observed;
 
 /// Smallest modulus [`generate_fixture`] produces and [`RsaPrivateKey::from_crt_components`] accepts under the legacy policy:
@@ -142,7 +142,9 @@ pub(super) fn assert_crt(key: &RsaPrivateKey, c: &BoxedUint) -> BoxedUint {
 #[track_caller]
 pub(super) fn without_a_fault<T>(work: impl FnOnce() -> T) -> T {
     let (outcome, told) = observed(work);
-    let fault = told.iter().any(|e| matches!(e, Event::RsaFault { .. }));
+    let fault = told
+        .iter()
+        .any(|e| matches!(e.get(), Some(Event::RsaFault { .. })));
     assert!(!fault, "the CRT went wrong");
     outcome
 }

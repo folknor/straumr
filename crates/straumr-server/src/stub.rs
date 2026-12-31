@@ -26,6 +26,7 @@
 //! [Reply::disconnect] to close the socket before the final response, and add
 //! [Reply::reset] to end the connection with a TCP reset instead of a FIN.
 use crate::locks::{CallsLock, CountsLock};
+use crate::model::StubPhase;
 use crate::{
     BodyError, BodyPlan, OwnedRequestHead, Response, ServerConn,
     blocking::{
@@ -38,7 +39,6 @@ use crate::{
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::{io, net::SocketAddr, ops::ControlFlow, sync::Arc, thread, time::Duration};
 use straumr_base::panics::discard;
-use straumr_diagnostics::StubPhase;
 /// A complete request, including its decoded body.
 #[derive(Clone)]
 pub struct Call {
@@ -316,7 +316,7 @@ impl From<Response> for PendingReply {
 #[derive(Debug, Clone, Copy)]
 pub struct DeliveryFailure {
     pub phase: crate::Phase,
-    pub cause: straumr_diagnostics::ServerCause,
+    pub cause: crate::FailureCause,
     pub kind: io::ErrorKind,
 }
 
@@ -324,18 +324,18 @@ impl DeliveryFailure {
     fn of(current: crate::Phase, failed: &Failed) -> Self {
         Self {
             phase: failed.phase.unwrap_or(current),
-            cause: failed.cause.diagnostic(),
+            cause: failed.cause,
             kind: failed.error.kind(),
         }
     }
 
     fn report(
-        connection: straumr_diagnostics::ServerConnection,
+        connection: crate::model::ServerConnection,
         current: crate::Phase,
         failed: &Failed,
     ) -> Self {
         let failure = Self::of(current, failed);
-        straumr_diagnostics::report!(straumr_diagnostics::Event::ServerStubFailed {
+        straumr_diagnostics::report!(crate::telemetry::Event::ServerStubFailed {
             connection,
             phase: failure.phase,
             cause: failure.cause,
@@ -579,7 +579,7 @@ pub struct Stub {
     pub addr: SocketAddr,
     stop: ShutdownHandle,
     drain: straumr_time::Timeout,
-    worker: Option<straumr_diagnostics::ThreadHandle<io::Result<()>>>,
+    worker: Option<straumr_host::ThreadHandle<io::Result<()>>>,
     calls: Arc<CallLog>,
     counts: Arc<CountsLock<Counts>>,
 }
@@ -655,28 +655,28 @@ impl Stub {
             first_unmatched: None,
         }));
         let tracker = std::sync::Arc::<_>::clone(&counts);
-        let worker = straumr_diagnostics::NamedThread::new(straumr_diagnostics::ThreadRole::Stub)
-            .spawn(move || {
-            listener
-                .serve(move |slot, origin| {
-                    let driver = Driver::attached(config.clone(), origin.start, slot);
-                    let connection = driver.io.connection();
-                    let result = driver.drive(&mut slot.socket(), &|head, _| {
-                        let head = head.to_owned();
-                        let mut pending = Incomplete::start(&tracker);
-                        let rules = &rules;
-                        let log = &log;
-                        Decision::ReadBody(move |body, _: &Context<'_>| {
-                            Ok(pending.complete(connection, head, body, rules, log))
-                        })
-                    });
-                    if let Err(failed) = result {
-                        DeliveryFailure::report(connection, driver.io.current(), &failed);
-                    }
-                    || {}
-                })
-                .map(drop)
-        })?;
+        let worker =
+            straumr_host::NamedThread::new(straumr_host::ThreadRole::Stub).spawn(move || {
+                listener
+                    .serve(move |slot, origin| {
+                        let driver = Driver::attached(config.clone(), origin.start, slot);
+                        let connection = driver.io.connection();
+                        let result = driver.drive(&mut slot.socket(), &|head, _| {
+                            let head = head.to_owned();
+                            let mut pending = Incomplete::start(&tracker);
+                            let rules = &rules;
+                            let log = &log;
+                            Decision::ReadBody(move |body, _: &Context<'_>| {
+                                Ok(pending.complete(connection, head, body, rules, log))
+                            })
+                        });
+                        if let Err(failed) = result {
+                            DeliveryFailure::report(connection, driver.io.current(), &failed);
+                        }
+                        || {}
+                    })
+                    .map(drop)
+            })?;
         Ok(Self {
             addr,
             stop,
@@ -774,7 +774,7 @@ impl Finished {
 struct Shutdown {
     stop: ShutdownHandle,
     drain: straumr_time::Timeout,
-    worker: straumr_diagnostics::ThreadHandle<io::Result<()>>,
+    worker: straumr_host::ThreadHandle<io::Result<()>>,
     counts: Arc<CountsLock<Counts>>,
 }
 impl Shutdown {
@@ -800,7 +800,7 @@ impl Shutdown {
 
 enum Progress {
     Waiting(StubPhase),
-    Done(Finished),
+    Done(Box<Finished>),
 }
 
 /// Owns the outstanding shutdown. Dropping this waits and checks the
@@ -854,16 +854,14 @@ impl Stub {
         // changes and the final result fit even if nobody waits yet.
         let (give, take) = mpsc::sync_channel::<Shutdown>(1);
         let (send, receive) = mpsc::sync_channel(3);
-        match straumr_diagnostics::NamedThread::new(straumr_diagnostics::ThreadRole::Verify).spawn(
-            move || {
-                if let Ok(job) = take.recv() {
-                    let done = job.run(|phase| {
-                        drop(send.send(Progress::Waiting(phase)));
-                    });
-                    drop(send.send(Progress::Done(done)));
-                }
-            },
-        ) {
+        match straumr_host::NamedThread::new(straumr_host::ThreadRole::Verify).spawn(move || {
+            if let Ok(job) = take.recv() {
+                let done = job.run(|phase| {
+                    drop(send.send(Progress::Waiting(phase)));
+                });
+                drop(send.send(Progress::Done(Box::new(done))));
+            }
+        }) {
             Ok(_) => {
                 give.send(job).unwrap();
                 owner.progress = Some(receive);
@@ -881,7 +879,7 @@ impl Unfinished {
     fn warn(&mut self) {
         self.warned = true;
         self.active = self.stats.connections().open;
-        straumr_diagnostics::report!(straumr_diagnostics::Event::ServerStubWaiting {
+        straumr_diagnostics::report!(crate::telemetry::Event::ServerStubWaiting {
             server: self.stats.server(),
             phase: self.phase,
             active: self.active,
@@ -910,7 +908,7 @@ impl Unfinished {
                 Ok(Progress::Waiting(phase)) => self.phase = phase,
                 Ok(Progress::Done(done)) => {
                     self.progress = None;
-                    return Some(done);
+                    return Some(*done);
                 }
                 Err(RecvTimeoutError::Timeout)
                     // real-time: a bounded receive may end before the host watchdog.
@@ -997,7 +995,7 @@ impl<'a> Incomplete<'a> {
 
     fn complete(
         &mut self,
-        connection: straumr_diagnostics::ServerConnection,
+        connection: crate::model::ServerConnection,
         head: OwnedRequestHead,
         body: Result<Vec<u8>, BodyError>,
         rules: &[Rule],
@@ -1063,7 +1061,7 @@ impl<'a> Incomplete<'a> {
             }
         }
         if chosen.is_none() {
-            straumr_diagnostics::report!(straumr_diagnostics::Event::ServerStubUnmatched {
+            straumr_diagnostics::report!(crate::telemetry::Event::ServerStubUnmatched {
                 connection
             });
         }

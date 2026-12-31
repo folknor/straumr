@@ -36,6 +36,7 @@ packages = [
     "straumr-bench",
     "straumr-crypto",
     "straumr-diagnostics",
+    "straumr-host",
     "straumr-family-tests",
     "straumr-fuzz",
     "straumr-fuzz-engine",
@@ -57,7 +58,7 @@ packages = [
 features = [
     "straumr-bench/pac", "straumr-bench/observer",
     "straumr-crypto/legacy-digests",
-    "straumr-diagnostics/observer", "straumr-diagnostics/log", "straumr-diagnostics/process", "straumr-diagnostics/threads", "straumr-diagnostics/tokio",
+    "straumr-diagnostics/observer", "straumr-diagnostics/log", "straumr-host/process", "straumr-host/observer", "straumr-host/tokio",
     "straumr-http/blocking", "straumr-http/connector", "straumr-http/high-level-client", "straumr-http/webpki-roots",
     "straumr-http/native-roots", "straumr-http/system-trust",
     "straumr-http/tokio", "straumr-http/public-suffix",
@@ -97,6 +98,7 @@ packages = [
     "straumr-bench",
     "straumr-crypto",
     "straumr-diagnostics",
+    "straumr-host",
     "straumr-family-tests",
     "straumr-fuzz",
     "straumr-fuzz-engine",
@@ -118,7 +120,7 @@ packages = [
 features = [
     "straumr-bench/pac", "straumr-bench/observer",
     "straumr-crypto/legacy-digests",
-    "straumr-diagnostics/observer", "straumr-diagnostics/log", "straumr-diagnostics/process", "straumr-diagnostics/threads", "straumr-diagnostics/tokio",
+    "straumr-diagnostics/observer", "straumr-diagnostics/log", "straumr-host/process", "straumr-host/observer", "straumr-host/tokio",
     "straumr-http/blocking", "straumr-http/connector", "straumr-http/high-level-client", "straumr-http/webpki-roots",
     "straumr-http/native-roots", "straumr-http/system-trust",
     "straumr-http/tokio", "straumr-http/public-suffix",
@@ -147,7 +149,7 @@ env = { STRAUMR_NATIVE_BUILD = "1" }
 # Exercise reaper ownership and scheduling with event delivery compiled out.
 [[check]]
 name = "process-without-observer"
-packages = ["straumr-diagnostics"]
+packages = ["straumr-host"]
 lib_tests = true
 only = ["process::tests::"]
 
@@ -710,6 +712,7 @@ packages = [
     "straumr-base",
     "straumr-crypto",
     "straumr-diagnostics",
+    "straumr-host",
     "straumr-http",
     "straumr-http-core",
     "straumr-proxy",
@@ -723,7 +726,7 @@ features = [
     "blocking", "client", "compression", "connector", "dial", "dns", "extract", "files", "form", "futures-io",
     "high-level-client", "http-connector", "json", "legacy-digests", "log",
     "multipart", "native-roots", "observer", "pac", "process", "public-suffix", "socket", "stream", "stub",
-    "system-trust", "tcp", "threads", "tls", "tokio", "tokio-socket", "ureq", "web", "webpki-roots",
+    "system-trust", "tcp", "tls", "tokio", "tokio-socket", "ureq", "web", "webpki-roots",
 ]
 
 # The shape the script benches build (brokkr.d/benches.toml), with the CPU
@@ -764,6 +767,7 @@ packages = [
     "straumr-bench",
     "straumr-crypto",
     "straumr-diagnostics",
+    "straumr-host",
     "straumr-family-tests",
     "straumr-fuzz",
     "straumr-fuzz-engine",
@@ -785,7 +789,7 @@ packages = [
 features = [
     "straumr-bench/pac", "straumr-bench/observer",
     "straumr-crypto/legacy-digests",
-    "straumr-diagnostics/observer", "straumr-diagnostics/log", "straumr-diagnostics/process", "straumr-diagnostics/threads", "straumr-diagnostics/tokio",
+    "straumr-diagnostics/observer", "straumr-diagnostics/log", "straumr-host/process", "straumr-host/observer", "straumr-host/tokio",
     "straumr-http/blocking", "straumr-http/connector", "straumr-http/high-level-client", "straumr-http/webpki-roots",
     "straumr-http/native-roots", "straumr-http/system-trust",
     "straumr-http/tokio", "straumr-http/public-suffix",
@@ -832,6 +836,7 @@ packages = [
     "straumr-bench",
     "straumr-crypto",
     "straumr-diagnostics",
+    "straumr-host",
     "straumr-family-tests",
     "straumr-fuzz",
     "straumr-fuzz-engine",
@@ -853,7 +858,7 @@ packages = [
 features = [
     "straumr-bench/pac", "straumr-bench/observer",
     "straumr-crypto/legacy-digests",
-    "straumr-diagnostics/observer", "straumr-diagnostics/log", "straumr-diagnostics/process", "straumr-diagnostics/threads", "straumr-diagnostics/tokio",
+    "straumr-diagnostics/observer", "straumr-diagnostics/log", "straumr-host/process", "straumr-host/observer", "straumr-host/tokio",
     "straumr-http/blocking", "straumr-http/connector", "straumr-http/high-level-client", "straumr-http/webpki-roots",
     "straumr-http/native-roots", "straumr-http/system-trust",
     "straumr-http/tokio", "straumr-http/public-suffix",
@@ -1035,10 +1040,10 @@ name = "thread-start-owner"
 pattern = '\bthread::(?:Builder|spawn|scope)\b'
 require_live_paths = true
 paths = ["crates/*/src/**/*.rs"]
-exclude = ["crates/straumr-diagnostics/src/thread.rs", "crates/straumr-family-tests/src/**", "crates/straumr-test-*/src/**"]
+exclude = ["crates/straumr-host/src/thread.rs", "crates/straumr-family-tests/src/**", "crates/straumr-test-*/src/**"]
 region = "code"
 test_code = "skip"
-message = "start it with straumr_diagnostics::NamedThread, under a name that no other thread has"
+message = "start it with straumr_host::NamedThread, under a name that no other thread has"
 
 # One that somebody else has reaped must not be killed, and one that a kill does not end has to
 # be waited for and told of. The one place there has it right for every crate.
@@ -1047,10 +1052,10 @@ name = "process-kill-owner"
 pattern = '\bChild::kill\b|\.kill\(\)'
 require_live_paths = true
 paths = ["crates/*/src/**/*.rs"]
-exclude = ["crates/straumr-diagnostics/src/process/observation.rs", "crates/straumr-family-tests/src/**", "crates/straumr-test-*/src/**"]
+exclude = ["crates/straumr-host/src/process/observation.rs", "crates/straumr-family-tests/src/**", "crates/straumr-test-*/src/**"]
 region = "code"
 test_code = "skip"
-message = "end it with straumr_diagnostics::process::Supervised::stop"
+message = "end it with straumr_host::process::Supervised::stop"
 
 # What a panic was thrown with can panic too when it is dropped, and a catch that forgets
 # that ends the process or a connection of others. The four functions there have it right.

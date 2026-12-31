@@ -4,12 +4,12 @@
 //! tells them once it has let go.
 use crate::Event;
 
-#[cfg(feature = "observer")]
-pub(crate) use held::hold;
 #[cfg(all(feature = "observer", any(test, feature = "log")))]
 pub(crate) use held::is_open;
 #[cfg(feature = "observer")]
 pub use held::{carry, gather};
+#[cfg(feature = "observer")]
+pub(crate) use held::{hold, hold_with};
 
 /// Without dispatch there is nothing to gather.
 #[cfg(not(feature = "observer"))]
@@ -23,7 +23,14 @@ pub fn carry<T>(work: impl FnOnce() -> T) -> impl FnOnce() -> T {
     work
 }
 
-/// Up to 256 reports, the most recent additional warning or error, and an omission count.
+/// Deliver after all resources captured by the work have been released.
+pub fn told_after<T>(work: impl FnOnce() -> T) -> T {
+    let (result, events) = gather(work);
+    events.deliver();
+    result
+}
+
+/// Up to 256 reports and a count of excess reports.
 /// Forward before publishing a result and deliver any remainder after releasing resources.
 #[must_use]
 #[derive(Default, Debug)]
@@ -36,47 +43,19 @@ impl std::ops::Deref for PendingEvents {
     }
 }
 
-impl<const N: usize> PartialEq<[Event; N]> for PendingEvents {
-    fn eq(&self, other: &[Event; N]) -> bool {
+impl<T: crate::Report + Eq, const N: usize> PartialEq<[T; N]> for PendingEvents {
+    fn eq(&self, other: &[T; N]) -> bool {
         self.0 == other
     }
 }
 
 impl PendingEvents {
-    #[cfg(feature = "observer")]
-    fn push(&mut self, event: Event) {
-        const LIMIT: usize = 256;
-        let mut omitted = match self.0.last() {
-            Some(Event::ReportsOmitted { count }) => *count,
-            _ => 0,
-        };
-        if omitted != 0 {
-            self.0.pop();
-        }
-        if let Event::ReportsOmitted { count } = event {
-            omitted = omitted.saturating_add(count);
-        } else if self.0.len() < LIMIT {
-            self.0.push(event);
-        } else if event.level() == crate::Level::Debug {
-            omitted = omitted.saturating_add(1);
-        } else {
-            if self.0.len() > LIMIT {
-                self.0.pop();
-                omitted = omitted.saturating_add(1);
-            }
-            self.0.push(event);
-        }
-        if omitted != 0 {
-            self.0.push(Event::ReportsOmitted { count: omitted });
-        }
-    }
-
     /// Transfer the whole batch under one open-scope check.
     pub fn forward(self) -> Self {
         #[cfg(feature = "observer")]
         if held::visit(|events| {
             for event in &self.0 {
-                events.push(*event);
+                events.push(event.clone());
             }
         }) {
             return Self::default();
@@ -86,7 +65,7 @@ impl PendingEvents {
 
     /// Replay in order, including when nested inside another gathering scope.
     pub fn deliver(self) {
-        straumr_base::panics::to_each(self.0, crate::emit);
+        straumr_base::panics::to_each(self.0, |event| crate::dispatch(&event));
     }
 }
 
@@ -96,9 +75,27 @@ mod held {
     use crate::{Event, locks::GatheredLock};
     use std::{cell::RefCell, mem::ManuallyDrop, sync::Arc};
 
+    pub(super) struct Batch(crate::queue::Queue<Event>);
+    impl Batch {
+        pub(super) fn push(&mut self, event: Event) {
+            if let Some(loss) = event.get::<crate::ReportsOmitted>()
+                && loss.source == "gather"
+            {
+                self.0.omit(loss.count);
+            } else {
+                self.0.push(event);
+            }
+        }
+        fn finish(self) -> PendingEvents {
+            let (events, loss) = self.0.finish();
+            let mut events = Vec::from(events);
+            events.extend(loss.map(Event::new));
+            PendingEvents(events)
+        }
+    }
     struct Scope {
         /// `None` once the work is over.
-        events: GatheredLock<Option<PendingEvents>>,
+        events: GatheredLock<Option<Batch>>,
         /// The one that this began in. It gets what comes after the end of this.
         outer: Option<Arc<Self>>,
     }
@@ -143,7 +140,12 @@ mod held {
     struct Open(Arc<Scope>);
     impl Open {
         fn close(&self) -> PendingEvents {
-            self.0.events.lock().take().unwrap_or_default()
+            self.0
+                .events
+                .lock()
+                .take()
+                .map(Batch::finish)
+                .unwrap_or_default()
         }
     }
     impl Drop for Open {
@@ -161,7 +163,7 @@ mod held {
     /// others that can panic as well, which ends the process.
     pub fn gather<T>(work: impl FnOnce() -> T) -> (T, PendingEvents) {
         let open = Open(Arc::new(Scope {
-            events: GatheredLock::new(Some(PendingEvents::default())),
+            events: GatheredLock::new(Some(Batch(crate::queue::Queue::new("gather", 256)))),
             outer: current(),
         }));
         let result = {
@@ -187,8 +189,12 @@ mod held {
         }
     }
 
-    pub(crate) fn hold(event: Event) -> bool {
-        visit(|events| events.push(event))
+    pub(crate) fn hold(event: &Event) -> bool {
+        hold_with(|| event.clone())
+    }
+
+    pub(crate) fn hold_with(own: impl FnOnce() -> Event) -> bool {
+        visit(|events| events.push(own()))
     }
 
     #[cfg(any(test, feature = "log"))]
@@ -196,7 +202,7 @@ mod held {
         visit(|_| {})
     }
 
-    pub(super) fn visit(action: impl FnOnce(&mut PendingEvents)) -> bool {
+    pub(super) fn visit(action: impl FnOnce(&mut Batch)) -> bool {
         let mut next = current();
         while let Some(scope) = next {
             if let Some(events) = scope.events.lock().as_mut() {
@@ -212,9 +218,7 @@ mod held {
 #[cfg(all(test, feature = "observer"))]
 mod tests {
     use super::*;
-    use crate::Event::{
-        self, EntropyUnavailable as One, RsaBlindingCacheBusy as Two, TimerFallback as Three,
-    };
+    use crate::tests::Sample::{One, Three, Two};
     use std::{
         panic::{AssertUnwindSafe, catch_unwind},
         sync::mpsc,
@@ -268,7 +272,7 @@ mod tests {
             crate::report!(One);
         });
         assert_eq!(told, [Two, One]);
-        assert!(!is_open() && !hold(Three));
+        assert!(!is_open() && !hold(&Event::new(Three)));
     }
 
     /// As long as the work lasts, and after that where the work itself would tell. A thread
@@ -295,7 +299,7 @@ mod tests {
     }
 
     #[test]
-    fn nested_overflow_keeps_the_last_failure() {
+    fn nested_overflow_preserves_the_prefix_and_counts_every_loss() {
         let events = outer(|| {
             for _ in 0..1000 {
                 crate::report!(Two);
@@ -308,15 +312,29 @@ mod tests {
             });
             assert!(inner.forward().is_empty());
         });
-        assert_eq!(events.len(), 258);
-        assert_eq!(events[256..], [One, Event::ReportsOmitted { count: 1744 }]);
+        assert_eq!(events.len(), 257);
+        assert!(events[..256].iter().all(|event| *event == Two));
+        assert_eq!(
+            events[256],
+            crate::ReportsOmitted {
+                source: "gather",
+                subject: None,
+                count: 1745
+            }
+        );
     }
 
     #[test]
     fn what_nobody_gathers_comes_back() {
-        let told = outer(|| assert_eq!(PendingEvents(vec![Two, Three]).forward(), []));
+        let told = outer(|| {
+            assert!(
+                PendingEvents(vec![Event::new(Two), Event::new(Three)])
+                    .forward()
+                    .is_empty()
+            );
+        });
         assert_eq!(told, [Two, Three]);
-        assert_eq!(PendingEvents(vec![One]).forward(), [One]);
+        assert_eq!(PendingEvents(vec![Event::new(One)]).forward(), [One]);
     }
 
     /// A thread that serves others is back where it was, also after a panic.

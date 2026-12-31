@@ -36,7 +36,7 @@ pub(in crate::pac::script) fn search(
     runtime: &Runtime,
     tls: &TlsPolicy,
 ) -> Judged {
-    use straumr_diagnostics::{DiscoveryAction, DiscoveryStage as Stage};
+    use crate::model::{DiscoveryAction, DiscoveryStage as Stage};
     let mut generation = crate::pac::Generation::default();
     for found in candidates {
         let (candidate, loaded) = match found {

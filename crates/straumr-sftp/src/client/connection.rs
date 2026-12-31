@@ -425,7 +425,7 @@ impl<T: Transport> Connection<T> {
         self.life.close();
         // The observer is somebody else's code, and the process is stopped by now.
         if late {
-            straumr_diagnostics::report!(straumr_diagnostics::Event::SftpShutdownTimedOut {
+            straumr_diagnostics::report!(crate::telemetry::Event::SftpShutdownTimedOut {
                 session,
                 timeout: until
                     .left(start)

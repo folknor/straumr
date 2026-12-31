@@ -9,7 +9,9 @@ use std::{
         mpsc::{self, Receiver},
     },
 };
-use straumr_diagnostics::{Event, ServerPhase, set_observer};
+use straumr_diagnostics::set_observer;
+use straumr_server::model::ServerPhase;
+use straumr_server::telemetry::Event;
 use straumr_server::{
     BodyError, FailureCause, FinalStatus, ListenerEvent, Phase, Response, ServerStats,
     blocking::{self, Decision},
@@ -30,16 +32,22 @@ static TOLD: Mutex<Vec<(&str, u32)>> = Mutex::new(Vec::new());
 /// The server that is asked for that.
 static ASKED: Mutex<Option<ServerStats>> = Mutex::new(None);
 
-fn observe(event: Event) {
-    let what = match event {
-        Event::ThreadStartFailed {
-            role: straumr_diagnostics::ThreadRole::Worker,
-            ..
-        } => "thread",
-        Event::ServerFailed {
-            phase: ServerPhase::Spawn,
-            ..
-        } => "connection",
+fn observe(event: &straumr_diagnostics::EventRef<'_>) {
+    let what = match (event.get(), event.get()) {
+        (
+            Some(straumr_host::telemetry::Event::ThreadStartFailed {
+                role: straumr_host::ThreadRole::Worker,
+                ..
+            }),
+            _,
+        ) => "thread",
+        (
+            _,
+            Some(Event::ServerFailed {
+                phase: ServerPhase::Spawn,
+                ..
+            }),
+        ) => "connection",
         _ => return,
     };
     if let Some(stats) = &*ASKED.lock().unwrap() {
@@ -89,7 +97,7 @@ straumr_test_support::isolated_test!(
 
 fn run_a_connection_without_a_thread_is_told_of_while_it_has_its_place() {
     type Answer = Decision<fn(Result<Vec<u8>, BodyError>) -> Response>;
-    set_observer(observe).unwrap();
+    set_observer(|e| observe(&e)).unwrap();
 
     let (listener, addr) = loopback();
     let (tx, events) = mpsc::sync_channel(8);

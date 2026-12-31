@@ -1,6 +1,6 @@
 //! A request determines the executable, its arguments and its exit policy.
 use crate::SettingsHelper;
-use straumr_diagnostics::ProxyHelperQuery;
+use crate::model::ProxyHelperQuery;
 
 pub(super) const SCHEMA: &str = "org.gnome.system.proxy";
 

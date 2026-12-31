@@ -17,14 +17,14 @@ use crate::process::ProcessFailure;
 /// what is read can hold thousands of lines to look at.
 pub(super) async fn collect(stderr: impl AsyncRead + Unpin, tail: Arc<KnownLock<ProcessFailure>>) {
     let mut buf = [0; crate::limits::STDERR_BUFFER];
-    straumr_diagnostics::process::output::drain_async(stderr, &mut buf, |buf, read| {
+    straumr_host::process::output::drain_async(stderr, &mut buf, |buf, read| {
         crate::process::record(&tail, buf, read.map_err(Into::into))
     })
     .await;
 }
 
 #[cfg(any(windows, test))]
-pub(super) use straumr_diagnostics::process::output::Polled;
+pub(super) use straumr_host::process::output::Polled;
 
 #[cfg(test)]
 mod tests {

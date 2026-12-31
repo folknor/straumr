@@ -31,7 +31,8 @@ use std::{
     thread,
     time::Duration,
 };
-use straumr_diagnostics::{Event, ServerRefusal};
+use straumr_server::model::ServerRefusal;
+use straumr_server::telemetry::Event;
 use straumr_server::{
     Admission, BodyError, BodyLimit, Clocks, ConnectionError, EventSink, ExchangeConfig,
     FailureCause, FinalStatus, HeadErrors, HeadTimeouts, ListenerEvent, Method, Phase, RequestHead,
@@ -1596,6 +1597,9 @@ straumr_test_support::isolated_test!(
 
 fn run_every_driver_serves_the_same_exchange() {
     straumr_diagnostics::set_observer(|event| {
+        let Some(event) = event.get::<Event>() else {
+            return;
+        };
         let failure = match event {
             Event::ServerFailed { phase, kind, .. } => (phase, kind),
             // The stub's own name for a reply it cannot send.

@@ -5,9 +5,10 @@ use straumr_test_support::process_events;
 
 fn task_panics() -> usize {
     process_events::snapshot()
-        .into_iter()
+        .iter()
+        .filter_map(straumr_diagnostics::Event::get::<straumr_server::telemetry::Event>)
         .filter(|event| {
-            if let straumr_diagnostics::Event::ServerTaskPanicked { connection } = event {
+            if let straumr_server::telemetry::Event::ServerTaskPanicked { connection } = event {
                 assert!(connection.server.is_some() && connection.id.is_some());
                 assert_eq!(connection.listener.0, 0);
                 true
@@ -18,11 +19,12 @@ fn task_panics() -> usize {
         .count()
 }
 
-fn panics(listener: usize) -> Vec<(Option<ConnectionId>, straumr_diagnostics::ServerPhase)> {
+fn panics(listener: usize) -> Vec<(Option<ConnectionId>, straumr_server::model::ServerPhase)> {
     process_events::snapshot()
-        .into_iter()
+        .iter()
+        .filter_map(straumr_diagnostics::Event::get::<straumr_server::telemetry::Event>)
         .filter_map(|event| match event {
-            straumr_diagnostics::Event::ServerPanicked {
+            straumr_server::telemetry::Event::ServerPanicked {
                 connection, phase, ..
             } if connection.listener.0 == listener => Some((connection.id, phase)),
             _ => None,
@@ -82,7 +84,7 @@ straumr_test_support::isolated_test!(
 fn run_a_panic_is_reported_once_whenever_its_waiter_leaves() {
     let _capture = process_events::listen();
     use std::sync::{Mutex, mpsc};
-    use straumr_diagnostics::ServerPhase;
+    use straumr_server::model::ServerPhase;
     const LISTENER: usize = 454;
     static BOMB: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     /// Dropped with the panic nobody took.
@@ -280,7 +282,7 @@ async fn late_panic(listener: usize, len: Option<u64>) {
     assert_eq!(panics(listener), []);
     release.send(()).unwrap();
     eventually_async("the report", async || !panics(listener).is_empty()).await;
-    let response = straumr_diagnostics::ServerPhase::Response;
+    let response = straumr_server::model::ServerPhase::Response;
     assert_eq!(panics(listener), [(id, response)]);
 }
 
@@ -313,7 +315,7 @@ async fn run_handler_panic_reports_connection_identity() {
         .unwrap();
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
-    let handler = straumr_diagnostics::ServerPhase::Handler;
+    let handler = straumr_server::model::ServerPhase::Handler;
     let told = panics(LISTENER);
     assert!(
         matches!(told[..], [(Some(_), phase)] if phase == handler),

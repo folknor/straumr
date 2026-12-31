@@ -25,10 +25,12 @@ mod prepared;
 pub(crate) use prepared::Prepared;
 pub(crate) mod transfer;
 
+use crate::model::SftpEnd;
+use crate::telemetry::Event;
 use std::future::poll_fn;
 use std::task::{Context, Poll};
 use std::time::Duration;
-use straumr_diagnostics::{Event, SftpEnd, report};
+use straumr_diagnostics::report;
 
 use straumr_time::Deadline;
 
@@ -161,7 +163,7 @@ impl<T: Transport> Client<T> {
             .await
     }
 
-    pub(crate) fn id(&self) -> straumr_diagnostics::SessionId {
+    pub(crate) fn id(&self) -> straumr_base::ids::SessionId {
         self.connection.session.id()
     }
 

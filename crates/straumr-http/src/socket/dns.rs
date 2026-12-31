@@ -61,14 +61,12 @@ impl DnsPool {
         let place = self
             .0
             .take_reporting(|| {
-                straumr_diagnostics::report!(straumr_diagnostics::Event::HttpLookupQueued {
+                straumr_diagnostics::report!(crate::telemetry::Event::HttpLookupQueued {
                     connection
                 });
             })
             .await
-            .map_err(local_lookup(
-                straumr_diagnostics::SocketOperation::LookupAdmission,
-            ))?;
+            .map_err(local_lookup(crate::model::SocketOperation::LookupAdmission))?;
         let host = host.to_owned();
         Self::ask(place, observer.clone(), move || {
             straumr_time::dns::lookup(&host, port)
@@ -98,14 +96,10 @@ impl DnsPool {
         };
         let result = crate::offload::run(place, ask, |_| ()).await;
         drop(waiting);
-        result.map_err(local_lookup(
-            straumr_diagnostics::SocketOperation::LookupWorker,
-        ))?
+        result.map_err(local_lookup(crate::model::SocketOperation::LookupWorker))?
     }
 }
-fn local_lookup(
-    operation: straumr_diagnostics::SocketOperation,
-) -> impl FnOnce(io::Error) -> LookupError {
+fn local_lookup(operation: crate::model::SocketOperation) -> impl FnOnce(io::Error) -> LookupError {
     move |cause| {
         LookupError::Local(
             failure::Step {

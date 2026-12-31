@@ -1,30 +1,13 @@
 //! Bounded reporter mailbox and delivery outside the reaper.
 use super::*;
-#[derive(Default)]
+
 pub(super) struct Mail {
     pub(super) refused: Option<io::ErrorKind>,
-    pub(super) earlier: usize,
-    pub(super) late: usize,
-    pub(super) failed: usize,
-    pub(super) untold: VecDeque<Event>,
+    pub(super) untold: straumr_diagnostics::queue::Queue<Event>,
     /// Whether a thread is there that tells them.
     pub(super) telling: bool,
     /// The system had no thread for that, and is not asked again before this.
     pub(super) again: Option<Instant>,
-}
-
-impl Mail {
-    fn push(&mut self, event: Event, capacity: usize) {
-        if self.untold.len() == capacity {
-            let lost = match self.untold.pop_front() {
-                Some(Event::ProcessOutlivesKill { .. }) => &mut self.late,
-                Some(Event::ProcessStopFailed { .. }) => &mut self.failed,
-                _ => unreachable!("only process observations enter the mailbox"),
-            };
-            *lost = lost.saturating_add(1);
-        }
-        self.untold.push_back(event);
-    }
 }
 
 impl<P: Process + Send + 'static> Desk<P> {
@@ -36,15 +19,15 @@ impl<P: Process + Send + 'static> Desk<P> {
         now: Instant,
         spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> io::Result<()>,
     ) -> Option<Instant> {
-        if !crate::REPORTING {
+        if !straumr_diagnostics::REPORTING {
             return None;
         }
         let mut mail = self.mail.lock();
         for event in events {
-            mail.push(event, self.policy.capacity);
+            mail.untold.push(event);
         }
         let due = mail.again.is_none_or(|again| again <= now);
-        if due && !mail.telling && !mail.untold.is_empty() {
+        if due && !mail.telling && !mail.untold.entries().is_empty() {
             // Reserve before unlocking. The reporter may already have drained
             // the queue and released this reservation when spawn returns.
             mail.telling = true;
@@ -59,8 +42,10 @@ impl<P: Process + Send + 'static> Desk<P> {
             };
             mail = self.mail.lock();
             mail.telling = false;
-            if mail.refused.replace(error.kind()).is_some() {
-                mail.earlier = mail.earlier.saturating_add(1);
+            if mail.refused.is_some() {
+                mail.untold.omit(1);
+            } else {
+                mail.refused = Some(error.kind());
             }
             mail.again = Some(now + self.policy.reporter_retry);
         }
@@ -70,7 +55,7 @@ impl<P: Process + Send + 'static> Desk<P> {
     fn tell(&self) {
         loop {
             let mut mail = self.mail.lock();
-            let Some(event) = mail.untold.pop_front() else {
+            let Some(event) = mail.untold.pop() else {
                 // Under the same lock: what comes later gets a new thread.
                 mail.telling = false;
                 return;
@@ -78,21 +63,14 @@ impl<P: Process + Send + 'static> Desk<P> {
             // Take one observation too, so even continuous overflow cannot
             // keep the reporter busy with its own accounting.
             let refused = mail.refused.take();
-            let lost = (mail.earlier, mail.late, mail.failed);
-            (mail.earlier, mail.late, mail.failed) = (0, 0, 0);
+            let lost = mail.untold.take_loss();
             drop(mail);
-            contain(|| crate::emit(event));
+            contain(|| straumr_diagnostics::emit(event));
             if let Some(kind) = refused {
-                contain(|| crate::emit(REPORTER.refusal(&kind.into())));
+                contain(|| straumr_diagnostics::emit(REPORTER.refusal(&kind.into())));
             }
-            if lost != (0, 0, 0) {
-                contain(|| {
-                    crate::emit(Event::ProcessReportsDropped {
-                        reporter_refusals: lost.0,
-                        outlives_kill: lost.1,
-                        stop_failed: lost.2,
-                    });
-                });
+            if let Some(loss) = lost {
+                contain(|| straumr_diagnostics::emit(loss));
             }
         }
     }

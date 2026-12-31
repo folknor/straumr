@@ -565,8 +565,8 @@ fn first_write_failure_wins_over_later_input_failure() {
     }
     #[cfg(feature = "tokio")]
     {
+        use crate::model::WsFailure;
         use crate::{Role, reports::Report};
-        use straumr_diagnostics::WsFailure;
         reports.expect(&[
             Report::Failed(Role::Server, WsFailure::Protocol),
             Report::Failed(Role::Server, WsFailure::UnexpectedEof),

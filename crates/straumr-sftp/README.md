@@ -98,7 +98,7 @@ certificate, a server that has retired every key recorded for its host and port 
 refused as changed, also with `HostKeyPolicy::AcceptNew`.
 
 **Key exchange:** By default OpenSSH 10.1 and later warn if a connection has no post-quantum key
-exchange. That is an event of `straumr-diagnostics`, `SftpKeyExchangeWarned`. No
+exchange. The client reports `straumr_sftp::telemetry::Event::SftpKeyExchangeWarned`. No
 event proves nothing. To insist on such a key exchange, name the algorithms with
 `SshConfig::option("KexAlgorithms", ...)`.
 
@@ -231,7 +231,7 @@ rotation, quotas and any pipe reader. A full pipe can stall the child and
 descendants can keep writing after the session closes.
 
 On Linux both drivers try to watch a process descriptor during shutdown.
-`straumr_diagnostics::process::WatchFallback::count` distinguishes unavailable descriptors, resource limits
+`straumr_host::process::WatchFallback::count` distinguishes unavailable descriptors, resource limits
 and runtime registration or readiness failures. The Tokio fallback on Unix
 subscribes to the process-wide child signal facility and polls with backoff.
 

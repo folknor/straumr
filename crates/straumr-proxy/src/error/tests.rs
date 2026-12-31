@@ -85,7 +85,7 @@ fn reachability_for_route_selection_and_pac_fetches() {
         ),
         (
             H::Socks(SocksReply::V5(
-                straumr_diagnostics::Socks5Reply::decode(3).unwrap_err(),
+                straumr_http::model::Socks5Reply::decode(3).unwrap_err(),
             )),
             false,
         ),
@@ -410,7 +410,7 @@ fn a_reader_cannot_attribute_local_capacity_failures_to_the_settings() {
 
 #[test]
 fn a_login_failure_names_the_operation_and_ends_the_search() {
-    use straumr_diagnostics::ProxyRouteFailure as Cause;
+    use crate::model::ProxyRouteFailure as Cause;
     for (failure, cause) in [
         (H::AuthenticationRequired, Cause::AuthenticationRequired),
         (
@@ -435,7 +435,7 @@ fn a_login_failure_names_the_operation_and_ends_the_search() {
 
 #[test]
 fn a_target_and_an_invalid_setting_have_different_lookup_causes() {
-    use straumr_diagnostics::ProxyLookupFailure as Cause;
+    use crate::model::ProxyLookupFailure as Cause;
     for (input, cause) in [
         (InvalidInput::EmptyRouteList, Cause::EmptyRoutes),
         (InvalidInput::ProxyHost, Cause::InvalidSettings),
@@ -448,15 +448,15 @@ fn a_target_and_an_invalid_setting_have_different_lookup_causes() {
 #[test]
 fn a_refusal_keeps_its_code_in_both_reports() {
     use super::stage::HandshakeFault;
-    use straumr_diagnostics::ProxyRouteFailure as Cause;
+    use crate::model::ProxyRouteFailure as Cause;
     let status = straumr_http_core::status::BAD_GATEWAY;
     let (assessment, fault) = H::Refused { status }.assess();
     assert_eq!(
         assessment.cause,
-        Cause::HttpRefusal(straumr_diagnostics::HttpStatusCode(502))
+        Cause::HttpRefusal(crate::model::HttpStatusCode(502))
     );
     assert_eq!(fault, HandshakeFault::Refused(status));
-    let code = straumr_diagnostics::Socks5Reply::decode(3).unwrap_err();
+    let code = straumr_http::model::Socks5Reply::decode(3).unwrap_err();
     let reply = SocksReply::V5(code);
     let (assessment, fault) = H::Socks(reply).assess();
     assert_eq!(assessment.cause, Cause::Socks5Refusal(code));

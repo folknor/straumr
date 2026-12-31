@@ -44,7 +44,7 @@ impl Failures {
     }
 }
 
-pub(super) use straumr_diagnostics::AddressAttempt;
+pub(super) use crate::model::AddressAttempt;
 
 pub(super) async fn race<T>(
     connection: ClientConnection,
@@ -54,7 +54,7 @@ pub(super) async fn race<T>(
     observer: &DialWaitObserver,
     connect: impl Fn(SocketAddr, AddressAttempt) -> Attempt<T>,
 ) -> Result<T, DialError> {
-    let race = straumr_diagnostics::RaceId::next();
+    let race = straumr_base::ids::RaceId::next();
     let mut waiting = interleave(list.into_vec()).into_iter();
     let mut running: Vec<Attempt<T>> = Vec::new();
     let mut stagger: Option<Alarm> = None;
@@ -115,7 +115,7 @@ pub(super) async fn race<T>(
                 let at = AddressAttempt {
                     connection,
                     race,
-                    ordinal: straumr_diagnostics::AddressOrdinal::new(
+                    ordinal: crate::model::AddressOrdinal::new(
                         std::num::NonZeroUsize::new(started + 1).unwrap(),
                     ),
                 };
@@ -124,13 +124,11 @@ pub(super) async fn race<T>(
                 started += 1;
                 let first = started == 1;
                 if !first {
-                    straumr_diagnostics::report!(
-                        straumr_diagnostics::Event::HttpAlternateAddress {
-                            attempt: at,
-                            ipv6: addr.is_ipv6(),
-                            staggered
-                        }
-                    );
+                    straumr_diagnostics::report!(crate::telemetry::Event::HttpAlternateAddress {
+                        attempt: at,
+                        ipv6: addr.is_ipv6(),
+                        staggered
+                    });
                 }
                 let all_tried = waiting.len() == 0;
                 if (first || all_tried) && !failed.local() {

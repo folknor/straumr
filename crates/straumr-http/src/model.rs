@@ -1,52 +1,6 @@
-use crate::{Level, TlsCause};
-
-/// The content coding that a client was undoing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HttpCoding {
-    Gzip,
-    Brotli,
-    Zstd,
-}
-
-/// Decoding errors with their coding, then zstd-specific errors. Only
-/// the client needs the window sizes.
-#[doc(hidden)]
-#[macro_export]
-macro_rules! http_decode_errors {
-    ($emit:ident) => {
-        $emit! {
-            /// It breaks the rules of its coding.
-            Corrupt,
-            /// The message is complete and its content is not.
-            EndsEarly,
-            /// Something follows the end of the content.
-            TrailingData,
-            ;
-            /// It needs a dictionary, which the client does not have.
-            DictionaryRequired,
-            /// It needs a larger window than the client allows.
-            Window {
-                /// Required bytes.
-                window_size: u64,
-                /// Allowed bytes.
-                limit: u64,
-            },
-        }
-    };
-}
-
-macro_rules! rejection {
-    ($( $(#[$doc:meta])* $kind:ident, )+ ; $( $(#[$why:meta])* $zstd:ident $({$($field:tt)*})?, )+) => {
-        /// Why content could not be decoded.
-        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-        #[non_exhaustive]
-        pub enum HttpDecodeRejection {
-            $($(#[$doc])* $kind,)+
-            $($(#[$why])* $zstd,)+
-        }
-    };
-}
-http_decode_errors!(rejection);
+//! Types shared by http operations and their reports.
+use straumr_base::ids::*;
+use straumr_tls::model::TlsCause;
 
 /// A version of HTTP that a client speaks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -261,7 +215,7 @@ pub enum HttpFailure {
     /// A connection task unwound. No panic payload is included.
     TaskPanicked,
     /// TLS with the origin of this connection, which is the server of the script if the connection
-    /// is for [fetching one](crate::ClientPurpose::PacScript).
+    /// is for [fetching one](ClientPurpose::PacScript).
     OriginTls(TlsCause),
     /// TLS with the proxy.
     ProxyTls(TlsCause),
@@ -293,44 +247,6 @@ pub enum HttpFailure {
     Request,
 }
 
-impl HttpFailure {
-    /// Local resource and setup failures warn. TLS retains its own severity.
-    pub const fn level(self) -> Level {
-        self.diagnostic().0
-    }
-
-    /// As [`TlsFailure::judgement`](crate::TlsFailure::judgement).
-    pub const fn judgement(self) -> Option<crate::JudgementId> {
-        self.diagnostic().1
-    }
-
-    pub(crate) const fn diagnostic(self) -> (Level, Option<crate::JudgementId>) {
-        match self {
-            Self::OriginTls(cause) | Self::ProxyTls(cause) | Self::PacTls(cause) => {
-                cause.diagnostic()
-            }
-            Self::TaskPanicked => (Level::Error, None),
-            Self::TaskCancelled => (Level::Debug, None),
-            Self::Local(_) | Self::Socket(_) | Self::WorkerRefused(_) | Self::TlsSetup => {
-                (Level::Warn, None)
-            }
-            Self::Limit(_)
-            | Self::Proxy
-            | Self::Unreachable(_)
-            | Self::NoRoute(_)
-            | Self::Silent(_)
-            | Self::Timeout
-            | Self::PingTimeout
-            | Self::Transport(_)
-            | Self::Protocol
-            | Self::Truncated
-            | Self::Reset
-            | Self::GoAway
-            | Self::Request => (Level::Debug, None),
-        }
-    }
-}
-
 /// An HTTP/2 error code, including unrecognized wire values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct H2ErrorCode(pub u32);
@@ -345,24 +261,162 @@ pub enum HttpRetiredProtocol {
 /// One request in start order on a connection, retained through body decoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HttpExchange {
-    pub connection: crate::ClientConnection,
+    pub connection: ClientConnection,
     /// One-based, including replays and redirects.
-    pub ordinal: crate::RequestOrdinal,
+    pub ordinal: RequestOrdinal,
     /// The peer-visible HTTP/2 stream number.
-    pub stream: Option<crate::StreamId>,
-}
-
-#[test]
-fn task_termination_has_three_distinct_levels() {
-    assert_eq!(HttpFailure::TaskCancelled.level(), Level::Debug);
-    assert_eq!(HttpFailure::WorkerRefused(None).level(), Level::Warn);
-    assert_eq!(HttpFailure::TaskPanicked.level(), Level::Error);
+    pub stream: Option<straumr_base::StreamId>,
 }
 
 /// One address in one race. A rejected port and a later retry belong to the same attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AddressAttempt {
-    pub connection: crate::ClientConnection,
-    pub race: crate::RaceId,
-    pub ordinal: crate::AddressOrdinal,
+    pub connection: ClientConnection,
+    pub race: RaceId,
+    pub ordinal: AddressOrdinal,
 }
+/// Outcome of closing a client transport after all requests have settled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum HttpShutdown {
+    /// Finished all requested operations.
+    Complete,
+    /// Yielded the slot instead of waiting for a pending close.
+    Yielded,
+    /// The time allowance ended.
+    Expired,
+    /// Read the entire drain allowance.
+    DrainLimit,
+    /// A transport operation failed.
+    Failed(std::io::ErrorKind),
+}
+
+// What a SOCKS proxy answers when it does not connect. The two versions of the
+// protocol give the same numbers different meanings.
+use std::fmt;
+
+/// Why a SOCKS proxy did not connect, by the version it was asked in.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum SocksReply {
+    /// SOCKS 4 and 4a.
+    V4(Socks4Reply),
+    /// SOCKS 5, in answer to the request to connect.
+    V5(Socks5Reply),
+}
+
+impl SocksReply {
+    /// 4 or 5.
+    pub fn version(self) -> u8 {
+        match self {
+            Self::V4(_) => 4,
+            Self::V5(_) => 5,
+        }
+    }
+    /// The byte that the proxy sent.
+    pub fn code(self) -> u8 {
+        match self {
+            Self::V4(reply) => reply.code(),
+            Self::V5(reply) => reply.code(),
+        }
+    }
+}
+
+impl fmt::Display for SocksReply {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "SOCKS {} code {}", self.version(), self.code())?;
+        let meaning = match self {
+            Self::V4(reply) => reply.meaning(),
+            Self::V5(reply) => reply.meaning(),
+        };
+        meaning.map_or(Ok(()), |meaning| write!(f, ", {meaning}"))
+    }
+}
+
+/// The codes of one version, each with its meaning.
+macro_rules! replies {
+    ($(#[$meta:meta])* $name:ident ($success:literal) { $($(#[$vmeta:meta])* $variant:ident = $code:literal, $text:literal;)* }) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+        pub struct $name(u8);
+        impl $name {
+            $($(#[$vmeta])* pub const $variant: Self = Self($code);)*
+            /// Decode the status of a CONNECT request.
+            pub fn decode(code: u8) -> Result<(), Self> {
+                if code == $success { Ok(()) } else { Err(Self(code)) }
+            }
+            /// The byte that the proxy sent.
+            pub fn code(self) -> u8 { self.0 }
+            #[deny(unreachable_patterns)]
+            fn meaning(self) -> Option<&'static str> {
+                match self.0 {
+                    $success => unreachable!("success cannot be a refusal"),
+                    $($code => Some($text),)*
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+replies! {
+    /// A refusal over SOCKS 4. [`REJECTED`](Self::REJECTED) stands for nearly all of
+    /// them, whatever the reason.
+    Socks4Reply(90) {
+        REJECTED = 91, "request rejected or failed";
+        IDENT_UNAVAILABLE = 92, "no identd on this host";
+        IDENT_MISMATCH = 93, "identd names another user";
+    }
+}
+
+replies! {
+    /// A refusal over SOCKS 5, from RFC 1928.
+    Socks5Reply(0) {
+        GENERAL_FAILURE = 1, "general failure";
+        NOT_ALLOWED = 2, "not allowed by the rules";
+        NETWORK_UNREACHABLE = 3, "network unreachable";
+        HOST_UNREACHABLE = 4, "host unreachable";
+        CONNECTION_REFUSED = 5, "connection refused";
+        TTL_EXPIRED = 6, "TTL expired";
+        COMMAND_UNSUPPORTED = 7, "command not supported";
+        ADDRESS_TYPE_UNSUPPORTED = 8, "address type not supported";
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_code_means_what_its_version_says() {
+        for code in 0..=u8::MAX {
+            let four = Socks4Reply::decode(code);
+            let five = Socks5Reply::decode(code);
+            assert_eq!(four.is_ok(), code == 90);
+            assert_eq!(five.is_ok(), code == 0);
+            for (version, refusal, known) in [
+                (4, four.err().map(SocksReply::V4), (91..=93).contains(&code)),
+                (5, five.err().map(SocksReply::V5), (1..=8).contains(&code)),
+            ] {
+                if let Some(reply) = refusal {
+                    assert_eq!((reply.version(), reply.code()), (version, code));
+                    assert_eq!(reply.to_string().contains(','), known);
+                }
+            }
+        }
+        assert_eq!(Socks5Reply::decode(5), Err(Socks5Reply::CONNECTION_REFUSED));
+        assert_eq!(Socks4Reply::decode(91), Err(Socks4Reply::REJECTED));
+    }
+}
+
+straumr_base::positions!(
+    /// One-based position in a race between addresses.
+    AddressOrdinal: std::num::NonZeroUsize => usize
+);
+straumr_base::positions!(
+    /// One-based port selection attempt for one address.
+    PortAttempt: std::num::NonZeroUsize => usize
+);
+straumr_base::positions!(
+    /// One-based position of a request on its connection.
+    RequestOrdinal: std::num::NonZeroU64 => u64
+);

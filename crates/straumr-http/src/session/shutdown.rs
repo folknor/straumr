@@ -1,6 +1,6 @@
 //! Closing a retired transport never changes a request result.
 use super::*;
-use straumr_diagnostics::HttpShutdown as Outcome;
+use crate::model::HttpShutdown as Outcome;
 
 use crate::socket::tuning::SHUTDOWN_STEPS;
 
@@ -23,7 +23,7 @@ impl Shutdown {
             Self::Close { hurry } => (false, goodbye(io, slot, &s.cap, hurry, clock).await),
             Self::Farewell { bytes } => (true, farewell(&mut *s.wire, io, buf, clock, bytes).await),
         };
-        straumr_diagnostics::report!(straumr_diagnostics::Event::HttpTransportClosed {
+        straumr_diagnostics::report!(crate::telemetry::Event::HttpTransportClosed {
             connection: slot.connection(),
             farewell,
             outcome

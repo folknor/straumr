@@ -710,7 +710,7 @@ fn a_panic_ends_one_question() {
     let ask = |host: &str| {
         let target = Target::parse(&format!("http://{host}/")).unwrap();
         let (answer, events) = gather(|| script.find_proxy(&target));
-        assert_eq!(events, [], "no quarantine");
+        assert!(events.is_empty(), "no quarantine");
         answer
     };
     let is_gone = |answer| matches!(answer, Err(Error::Script(ScriptFailure::Engine)));

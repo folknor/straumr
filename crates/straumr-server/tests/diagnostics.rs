@@ -10,7 +10,8 @@ use std::{
     thread,
     time::Duration,
 };
-use straumr_diagnostics::{Event, ServerIdentityStage as Stage, ServerSecurity, ServerTransport};
+use straumr_server::model::{ServerIdentityStage as Stage, ServerSecurity, ServerTransport};
+use straumr_server::telemetry::Event;
 use straumr_server::{
     BodyError, BodyLimit, ConnectionId, FinalStatus, ListenerEvent, ListenerId, ListenerTransport,
     Method, Response, Security,
@@ -28,7 +29,7 @@ use straumr_tls::{
 fn seen<T>(of: impl Fn(Event) -> Option<T>) -> Vec<T> {
     process_events::snapshot()
         .into_iter()
-        .filter_map(of)
+        .filter_map(|e| of(e.get()?))
         .collect()
 }
 
@@ -68,7 +69,7 @@ fn on_threads(
     shared: &Arc<App>,
     first: usize,
 ) -> (
-    Option<straumr_diagnostics::ServerId>,
+    Option<straumr_base::ids::ServerId>,
     Vec<(u64, usize)>,
     [SocketAddr; 2],
 ) {
@@ -113,7 +114,7 @@ fn on_tokio(
     shared: &Arc<App>,
     first: usize,
 ) -> (
-    Option<straumr_diagnostics::ServerId>,
+    Option<straumr_base::ids::ServerId>,
     Vec<(u64, usize)>,
     [SocketAddr; 2],
 ) {
@@ -241,11 +242,18 @@ fn run_a_channel_that_is_full_is_told_to_the_diagnostics() {
     }
     assert_eq!(stop.stats().dropped_events(), 5);
     let server = stop.stats().server();
-    let told = seen(|event| match event {
-        Event::ServerEventsDropped { server: of, total } if of == server => Some(total),
-        _ => None,
-    });
-    assert_eq!(told, [1, 2, 4]);
+    let told: Vec<_> = process_events::snapshot()
+        .iter()
+        .filter_map(straumr_diagnostics::Event::get::<straumr_diagnostics::ReportsOmitted>)
+        .collect();
+    assert_eq!(
+        told,
+        [straumr_diagnostics::ReportsOmitted {
+            source: "listener",
+            subject: server.map(straumr_diagnostics::EventSubject::Server),
+            count: 1
+        }; 5]
+    );
     let panicked = seen(|event| match event {
         Event::ServerPanicked { connection, .. } if connection.server == server => {
             Some(connection.listener.0)
@@ -348,8 +356,15 @@ fn run_an_acceptor_that_logs_keys_says_so_once_for_each_identity() {
     let _capture = process_events::listen();
     // Nothing else in this binary logs keys.
     let told = || {
-        let logged = |event| matches!(event, Event::TlsKeyLogEnabled { .. });
-        seen(|event| logged(event).then_some(())).len()
+        process_events::snapshot()
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e.get(),
+                    Some(straumr_tls::telemetry::Event::TlsKeyLogEnabled { .. })
+                )
+            })
+            .count()
     };
     let identity = || Identity::self_signed(&[]).unwrap();
     let config = ServerConfig::builder(ServerPolicy::public(), identity());
@@ -397,6 +412,9 @@ fn run_a_clock_that_fails_is_no_failure_of_the_acceptor() {
         "the acceptor never consulted the clock"
     );
     // A known event proves the listener is live even when no age can be reported.
-    straumr_diagnostics::emit(Event::TimerFallback);
-    assert_eq!(process_events::take(), [Event::TimerFallback]);
+    straumr_diagnostics::emit(straumr_time::telemetry::Event::TimerFallback);
+    assert_eq!(
+        process_events::take(),
+        [straumr_time::telemetry::Event::TimerFallback]
+    );
 }

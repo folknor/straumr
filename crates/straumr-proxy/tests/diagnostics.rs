@@ -10,16 +10,19 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use straumr_diagnostics::{
-    ClientConnection, ClientPurpose, Event, HttpDialStage, HttpFailure, ProxyBypassList,
-    ProxyLookupFailure as Cause, ProxyOriginTlsFailure, ProxyRoute, ProxyRouteFailure, ProxyScheme,
-    ProxySettingsFailure, ProxySettingsNews, ProxySettingsOrigin, TlsCause, TlsFailure,
-    set_observer,
-};
+use straumr_base::ids::{ClientConnection, ClientPurpose};
+use straumr_diagnostics::set_observer;
+use straumr_http::model::{HttpDialStage, HttpFailure};
 use straumr_http::{BlockingClient, Config, Request};
+use straumr_proxy::model::{
+    ProxyBypassList, ProxyLookupFailure as Cause, ProxyOriginTlsFailure, ProxyRoute,
+    ProxyRouteFailure, ProxyScheme, ProxySettingsFailure, ProxySettingsNews, ProxySettingsOrigin,
+};
+use straumr_proxy::telemetry::Event;
 use straumr_proxy::{HttpConnector, Proxy, ProxyConnector, Resolver, Route, Target};
 use straumr_test_support::process_events;
 use straumr_test_support::{Peer, patience};
+use straumr_tls::model::{TlsCause, TlsFailure};
 use support::{head_so_far, serve};
 
 // The observer stands for an application logger, which may make a synchronous lookup from an
@@ -34,21 +37,27 @@ mod reentry {
     static DIRECT: AtomicBool = AtomicBool::new(false);
     static ANSWERED: AtomicBool = AtomicBool::new(false);
 
-    pub fn observe(event: Event) {
+    pub fn observe(event: &straumr_diagnostics::Event) {
         #[cfg(feature = "pac")]
-        if matches!(event, Event::ProxyPacWorkerQuarantined { .. }) {
+        if matches!(event.get(), Some(Event::ProxyPacWorkerQuarantined { .. })) {
             ask_the_script();
         }
         if matches!(
-            event,
-            Event::ProxyHelperMissing { .. }
-                | Event::ProxyHelperFailed { .. }
-                | Event::ProxyPacShortage { loading: true, .. }
-                | Event::HttpRedirect { .. }
-                | Event::ThreadStartFailed {
-                    role: straumr_diagnostics::ThreadRole::Aside,
-                    ..
-                }
+            event.get(),
+            Some(
+                Event::ProxyHelperMissing { .. }
+                    | Event::ProxyHelperFailed { .. }
+                    | Event::ProxyPacShortage { loading: true, .. }
+            )
+        ) || matches!(
+            event.get(),
+            Some(straumr_http::telemetry::Event::HttpRedirect { .. })
+        ) || matches!(
+            event.get(),
+            Some(straumr_host::telemetry::Event::ThreadStartFailed {
+                role: straumr_host::ThreadRole::Aside,
+                ..
+            })
         ) {
             let resolver = NEXT.lock().unwrap().take();
             if let Some(resolver) = resolver {
@@ -131,27 +140,31 @@ fn run_failures_before_and_after_route_attempts() {
     let _capture = process_events::responding(
         |event| {
             matches!(
-                event,
-                Event::ProxyLookupFailed { .. }
-                    | Event::ProxyHelperFailed { .. }
-                    | Event::ProxyHelperMissing { .. }
-                    | Event::ProxyPacShortage { .. }
-                    | Event::ProxyRouteFailed { .. }
-                    | Event::ProxyForward407 { .. }
-                    | Event::ProxyOriginTlsFailed { .. }
-                    | Event::ProxyAnsweredAgain { .. }
-                    | Event::ProxyBypassEntrySkipped { .. }
-                    | Event::ProxyFailedOver { .. }
-                    | Event::ProxyMarkedDown { .. }
-                    | Event::ProxySettingsRead { .. }
-                    | Event::ProxySettingsReadFailed { .. }
-                    | Event::ProxySilentForTarget { .. }
-                    | Event::HttpDialFailed { .. }
+                event.get(),
+                Some(
+                    Event::ProxyLookupFailed { .. }
+                        | Event::ProxyHelperFailed { .. }
+                        | Event::ProxyHelperMissing { .. }
+                        | Event::ProxyPacShortage { .. }
+                        | Event::ProxyRouteFailed { .. }
+                        | Event::ProxyForward407 { .. }
+                        | Event::ProxyOriginTlsFailed { .. }
+                        | Event::ProxyAnsweredAgain { .. }
+                        | Event::ProxyBypassEntrySkipped { .. }
+                        | Event::ProxyFailedOver { .. }
+                        | Event::ProxyMarkedDown { .. }
+                        | Event::ProxySettingsRead { .. }
+                        | Event::ProxySettingsReadFailed { .. }
+                        | Event::ProxySilentForTarget { .. }
+                )
+            ) || matches!(
+                event.get(),
+                Some(straumr_http::telemetry::Event::HttpDialFailed { .. })
             )
         },
         |_event| {
             #[cfg(all(unix, not(target_os = "macos")))]
-            reentry::observe(_event);
+            reentry::observe(&_event);
         },
     );
     let one = |expected| assert_eq!(process_events::drain(), [expected]);
@@ -207,7 +220,12 @@ fn run_failures_before_and_after_route_attempts() {
             cause: Cause::SettingsRead,
         });
     }
-    let all = process_events::drain;
+    let all = || {
+        process_events::drain()
+            .iter()
+            .map(|e| e.get::<Event>().unwrap())
+            .collect()
+    };
     settings_that_change(&target, all);
     entries_that_cannot_be_read(all);
     proxies_that_come_and_go(all);
@@ -225,9 +243,9 @@ fn run_failures_before_and_after_route_attempts() {
         });
     }
     #[cfg(all(feature = "pac", not(any(windows, target_os = "macos"))))]
-    shortages_of_a_script(&target, process_events::drain);
+    shortages_of_a_script(&target, all);
     #[cfg(all(unix, not(target_os = "macos")))]
-    helpers_without_an_answer(&target, process_events::drain);
+    helpers_without_an_answer(&target, all);
     let policy = straumr_proxy::TlsPolicy::custom(|_, _| Err(std::io::Error::other("private")));
     let c = client(HttpConnector::new(
         ProxyConnector::new(Resolver::direct()).with_origin_tls(policy),
@@ -235,11 +253,14 @@ fn run_failures_before_and_after_route_attempts() {
     assert!(c.send(Request::get("https://localhost/").unwrap()).is_err());
     // Nothing was tried, so the pool tells of its dial and the connector of nothing.
     let connection_number = connection();
-    one(Event::HttpDialFailed {
-        connection: connection_number,
-        stage: Some(HttpDialStage::Tls),
-        cause: HttpFailure::TlsSetup,
-    });
+    assert_eq!(
+        process_events::drain(),
+        [straumr_http::telemetry::Event::HttpDialFailed {
+            connection: connection_number,
+            stage: Some(HttpDialStage::Tls),
+            cause: HttpFailure::TlsSetup,
+        }]
+    );
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let origin = listener.local_addr().unwrap();
     let server = std::thread::spawn(move || ends_behind_the_hello(&listener));
@@ -251,21 +272,21 @@ fn run_failures_before_and_after_route_attempts() {
     let connection_number = connection();
     let cause = TlsCause::Tls(TlsFailure::Truncated);
     let told = [
-        Event::ProxyOriginTlsFailed {
+        straumr_diagnostics::Event::new(Event::ProxyOriginTlsFailed {
             route: ProxyRoute {
                 connection: connection_number,
-                position: straumr_diagnostics::RoutePosition::new(0, 1).unwrap(),
+                position: straumr_proxy::model::RoutePosition::new(0, 1).unwrap(),
                 proxy: None,
             },
             cause: ProxyOriginTlsFailure::Failed(cause),
-        },
-        Event::HttpDialFailed {
+        }),
+        straumr_diagnostics::Event::new(straumr_http::telemetry::Event::HttpDialFailed {
             connection: connection_number,
             stage: Some(HttpDialStage::Tls),
             cause: HttpFailure::OriginTls(cause),
-        },
+        }),
     ];
-    assert_eq!(all(), told);
+    assert_eq!(process_events::drain(), told);
     drop(c);
     straumr_test_support::joined("server", patience(), server);
     // What the dialler said gets through the connector's own error too.
@@ -276,16 +297,19 @@ fn run_failures_before_and_after_route_attempts() {
     let sent = c.send(Request::get("http://example.invalid/").unwrap());
     let number = sent.err().unwrap().connection().unwrap();
     let refused = std::io::ErrorKind::ConnectionRefused;
-    let told = all();
-    let failed = Event::HttpDialFailed {
+    let told = process_events::drain();
+    let failed = straumr_http::telemetry::Event::HttpDialFailed {
         connection: number,
         stage: Some(HttpDialStage::Dial),
         cause: HttpFailure::Unreachable(refused),
     };
-    assert_eq!(told.last(), Some(&failed));
+    assert_eq!(
+        told.last().and_then(straumr_diagnostics::Event::get),
+        Some(failed)
+    );
     assert!(told.iter().any(|event| matches!(
-        event,
-        Event::ProxyRouteFailed { route, cause: ProxyRouteFailure::ProxyUnreachable(kind) }
+        event.downcast_ref(),
+        Some(Event::ProxyRouteFailed { route, cause: ProxyRouteFailure::ProxyUnreachable(kind) })
             if route.connection == number && *kind == refused
     )));
     let proxy = serve(|mut peer| {
@@ -309,13 +333,13 @@ fn run_failures_before_and_after_route_attempts() {
         one(Event::ProxyForward407 {
             route: ProxyRoute {
                 connection: connection(),
-                position: straumr_diagnostics::RoutePosition::new(0, 1).unwrap(),
+                position: straumr_proxy::model::RoutePosition::new(0, 1).unwrap(),
                 proxy: Some(ProxyScheme::Http),
             },
-            dispatch: straumr_diagnostics::ForwardDispatch::Sent(if rejected {
-                straumr_diagnostics::ForwardLogin::Refused
+            dispatch: straumr_proxy::model::ForwardDispatch::Sent(if rejected {
+                straumr_proxy::model::ForwardLogin::Refused
             } else {
-                straumr_diagnostics::ForwardLogin::Anonymous
+                straumr_proxy::model::ForwardLogin::Anonymous
             }),
         });
         assert_eq!(routes.refusal_count(), usize::from(rejected));
@@ -370,20 +394,20 @@ fn settings_that_change(target: &Target, events: impl Fn() -> Vec<Event>) {
     let read = |news, some: bool| Event::ProxySettingsRead {
         news,
         state: if some {
-            straumr_diagnostics::ProxySettingsState::Configured {
+            straumr_proxy::model::ProxySettingsState::Configured {
                 origin: ProxySettingsOrigin::Gnome,
                 detect: false,
                 script: false,
                 proxies: true,
             }
         } else {
-            straumr_diagnostics::ProxySettingsState::Absent
+            straumr_proxy::model::ProxySettingsState::Absent
         },
     };
     let skipped = |index| Event::ProxyBypassEntrySkipped {
         list: ProxyBypassList::System(ProxySettingsOrigin::Gnome),
         reversed: false,
-        index: straumr_diagnostics::BypassIndex::new(index),
+        index: straumr_proxy::model::BypassIndex::new(index),
     };
     let kde = |kind: std::io::ErrorKind| {
         Err(Error::KdeSettings {
@@ -431,7 +455,7 @@ fn entries_that_cannot_be_read(events: impl Fn() -> Vec<Event>) {
     let skipped = |list, reversed| Event::ProxyBypassEntrySkipped {
         list,
         reversed,
-        index: straumr_diagnostics::BypassIndex::new(1),
+        index: straumr_proxy::model::BypassIndex::new(1),
     };
     let mut settings = straumr_proxy::SystemRules::new(Origin::Kde);
     settings.bypass = Bypass::parse("a.x,[bad", Dialect::KdeReversed);
@@ -464,7 +488,7 @@ fn entries_that_cannot_be_read(events: impl Fn() -> Vec<Event>) {
 
 /// In place of any other, for a comparison.
 static ONE: std::sync::LazyLock<ClientConnection> = std::sync::LazyLock::new(|| ClientConnection {
-    id: straumr_diagnostics::ConnectionId::next(),
+    id: straumr_base::ids::ConnectionId::next(),
     purpose: ClientPurpose::Application,
 });
 
@@ -603,7 +627,7 @@ fn proxies_that_come_and_go(events: impl Fn() -> Vec<Event>) {
     };
     let route = |index| ProxyRoute {
         connection: *ONE,
-        position: straumr_diagnostics::RoutePosition::new(index, 2).unwrap(),
+        position: straumr_proxy::model::RoutePosition::new(index, 2).unwrap(),
         proxy: Some(ProxyScheme::Http),
     };
     let (first, second) = (route(0), route(1));
@@ -691,7 +715,7 @@ fn proxies_that_come_and_go(events: impl Fn() -> Vec<Event>) {
 /// are told of, each load and each question by itself.
 #[cfg(all(feature = "pac", not(any(windows, target_os = "macos"))))]
 fn shortages_of_a_script(target: &Target, events: impl Fn() -> Vec<Event>) {
-    use straumr_diagnostics::ProxyPacShortage::WorkLimit;
+    use straumr_proxy::model::ProxyPacShortage::WorkLimit;
     let short = |loading| Event::ProxyPacShortage {
         loading,
         cause: WorkLimit,
@@ -739,7 +763,7 @@ fn normalize_helpers(mut events: Vec<Event>) -> Vec<Event> {
     for event in &mut events {
         if let Event::ProxyHelperFailed { pid, .. } = event {
             assert_ne!(pid.0, 0);
-            *pid = straumr_diagnostics::ProcessId(1);
+            *pid = straumr_host::ProcessId(1);
         }
         if let Event::ProxyHelperMissing { helper } | Event::ProxyHelperFailed { helper, .. } =
             event
@@ -755,7 +779,7 @@ fn normalize_helpers(mut events: Vec<Event>) -> Vec<Event> {
 #[cfg(all(unix, not(target_os = "macos")))]
 fn helpers_without_an_answer(target: &Target, events: impl Fn() -> Vec<Event>) {
     use std::os::unix::fs::PermissionsExt;
-    use straumr_diagnostics::ProxyHelperQuery::{GnomeSettings, NetworkManagerSettings};
+    use straumr_proxy::model::ProxyHelperQuery::{GnomeSettings, NetworkManagerSettings};
     let events = || normalize_helpers(events());
     let scratch = straumr_test_support::Scratch::new("helpers");
     let install = |name: &str, script: &str| {
@@ -776,21 +800,22 @@ fn helpers_without_an_answer(target: &Target, events: impl Fn() -> Vec<Event>) {
         // Once for each resolver, after what the programs have to do with.
         let read = Event::ProxySettingsRead {
             news: ProxySettingsNews::First,
-            state: straumr_diagnostics::ProxySettingsState::Absent,
+            state: straumr_proxy::model::ProxySettingsState::Absent,
         };
         assert_eq!(events.pop(), Some(read));
         events
     };
-    let failed = |query, code| Event::ProxyHelperFailed {
-        helper: straumr_diagnostics::HelperInvocation {
+    let failed = |query: straumr_proxy::model::ProxyHelperQuery, code| Event::ProxyHelperFailed {
+        exit: query.exit(Some(code)),
+        helper: straumr_proxy::model::HelperInvocation {
             query,
             number: *HELPER_NUMBER,
         },
-        pid: straumr_diagnostics::ProcessId(1),
+        pid: straumr_host::ProcessId(1),
         code,
     };
     let missing = |query| Event::ProxyHelperMissing {
-        helper: straumr_diagnostics::HelperInvocation {
+        helper: straumr_proxy::model::HelperInvocation {
             query,
             number: *HELPER_NUMBER,
         },
@@ -851,7 +876,7 @@ fn alone(test: &str, variables: &[(&str, &str)]) -> bool {
 #[cfg(all(feature = "pac", unix, not(target_os = "macos")))]
 #[test]
 fn a_logger_can_ask_for_what_was_refused_a_thread() {
-    use straumr_diagnostics::ProxyPacShortage::NameThread;
+    use straumr_proxy::model::ProxyPacShortage::NameThread;
     const TEST: &str = "a_logger_can_ask_for_what_was_refused_a_thread";
     // No thread can have a stack of this size. That of a script has a size of its own.
     let stack = (1_u64 << 62).to_string();
@@ -861,14 +886,19 @@ fn a_logger_can_ask_for_what_was_refused_a_thread() {
     let _capture = process_events::responding(
         |event| {
             // The one that keeps the time is refused as well, now and then.
-            !matches!(event, Event::TimerFallback)
-                && !matches!(event, Event::ThreadStartFailed { role, .. } if role != straumr_diagnostics::ThreadRole::Aside)
+            event != straumr_time::telemetry::Event::TimerFallback
+                && !matches!(event.get(), Some(straumr_host::telemetry::Event::ThreadStartFailed { role, .. }) if role != straumr_host::ThreadRole::Aside)
         },
-        reentry::observe,
+        |event| reentry::observe(&event),
     );
     let events = process_events::drain;
-    let refusals = |events: &[Event]| {
-        let refused = |event: &&Event| matches!(event, Event::ThreadStartFailed { .. });
+    let refusals = |events: &[straumr_diagnostics::Event]| {
+        let refused = |event: &&straumr_diagnostics::Event| {
+            matches!(
+                event.get(),
+                Some(straumr_host::telemetry::Event::ThreadStartFailed { .. })
+            )
+        };
         events.iter().filter(refused).count()
     };
     let target = Target::parse("https://example.test").unwrap();
@@ -904,7 +934,7 @@ fn a_logger_can_ask_for_what_was_refused_a_thread() {
 #[cfg(all(unix, not(target_os = "macos")))]
 #[test]
 fn a_reader_of_the_application_can_read_the_system() {
-    use straumr_diagnostics::ProxyHelperQuery::{GnomeSettings, NetworkManagerSettings};
+    use straumr_proxy::model::ProxyHelperQuery::{GnomeSettings, NetworkManagerSettings};
     use straumr_proxy::{SettingsSource, SystemSettings};
     const TEST: &str = "a_reader_of_the_application_can_read_the_system";
     // There is no helper in it.
@@ -913,28 +943,36 @@ fn a_reader_of_the_application_can_read_the_system() {
     if !alone(TEST, &[("PATH", path), ("XDG_CURRENT_DESKTOP", "GNOME")]) {
         return;
     }
-    let _capture = process_events::responding(|_| true, reentry::observe);
+    let _capture = process_events::responding(|_| true, |e| reentry::observe(&e));
     let resolver = Resolver::builder()
         .environment([] as [(&str, &str); 0])
         .settings(SettingsSource::reader(SystemSettings::read))
         .build();
     reentry::check(resolver, &Target::parse("https://example.test").unwrap());
     let missing = |query| Event::ProxyHelperMissing {
-        helper: straumr_diagnostics::HelperInvocation {
+        helper: straumr_proxy::model::HelperInvocation {
             query,
             number: *HELPER_NUMBER,
         },
     };
     let read = Event::ProxySettingsRead {
         news: ProxySettingsNews::First,
-        state: straumr_diagnostics::ProxySettingsState::Absent,
+        state: straumr_proxy::model::ProxySettingsState::Absent,
     };
     let expected = [
         missing(GnomeSettings),
         missing(NetworkManagerSettings),
         read,
     ];
-    assert_eq!(normalize_helpers(process_events::take()), expected);
+    assert_eq!(
+        normalize_helpers(
+            process_events::take()
+                .iter()
+                .map(|e| e.get().unwrap())
+                .collect()
+        ),
+        expected
+    );
     straumr_test_support::child::complete(TEST, "alone");
 }
 
@@ -952,7 +990,9 @@ fn a_logger_can_use_the_shared_connector_that_it_hears_of() {
     let asked = target.clone();
     set_observer(move |event| {
         let answer = ProxyConnector::shared().resolver().lookup(&asked);
-        events.send((event, answer.unwrap())).unwrap();
+        events
+            .send((event.get::<Event>().unwrap(), answer.unwrap()))
+            .unwrap();
     })
     .unwrap();
     let routes = ProxyConnector::shared().resolver().lookup(&target).unwrap();
@@ -960,7 +1000,7 @@ fn a_logger_can_use_the_shared_connector_that_it_hears_of() {
     let skipped = Event::ProxyBypassEntrySkipped {
         list: ProxyBypassList::Environment,
         reversed: false,
-        index: straumr_diagnostics::BypassIndex::new(1),
+        index: straumr_proxy::model::BypassIndex::new(1),
     };
     assert_eq!(told.try_iter().collect::<Vec<_>>(), [(skipped, routes)]);
     straumr_test_support::child::complete(TEST, "alone");
@@ -1054,5 +1094,5 @@ fn the_scripts_of_a_process_share_their_places() {
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-static HELPER_NUMBER: std::sync::LazyLock<straumr_diagnostics::HelperId> =
-    std::sync::LazyLock::new(straumr_diagnostics::HelperId::next);
+static HELPER_NUMBER: std::sync::LazyLock<straumr_base::ids::HelperId> =
+    std::sync::LazyLock::new(straumr_base::ids::HelperId::next);

@@ -1,10 +1,10 @@
 //! Why a certificate is refused, from the check that found it out to the
 //! public error: through branch selection and signature memoization.
+use crate::model::CrlRejection;
 use crate::signature_registry::SignatureRefusal;
 use crate::tls::OcspCheckError;
 use crate::x509::{KeyUsageBit, OcspError, UnsupportedExtension};
 use alloc::boxed::Box;
-use straumr_diagnostics::{CertificateRejection, CrlRejection};
 
 impl From<SignatureRefusal> for CrlRejection {
     fn from(reason: SignatureRefusal) -> Self {
@@ -66,13 +66,81 @@ pub enum PathLimit {
     Comparisons,
 }
 
-/// Why the peer's certificate was refused.
-///
-/// One verification can try several paths and find a fault in each. The reason
-/// is the gravest of them, not a complete list.
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum CertificateReason {
+// Most refusals are already safe to report whole. Declare those once. Only
+// recursive causes and fields that can retain peer data need a separate view.
+macro_rules! certificate_reasons {
+    ($($(#[$doc:meta])* $name:ident $(($field:ident: $ty:ty))?,)*) => {
+        /// Why the peer's certificate was refused.
+        ///
+        /// One verification can try several paths and find a fault in each. The reason
+        /// is the gravest of them, not a complete list.
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        #[non_exhaustive]
+        pub enum CertificateReason {
+            $($(#[$doc])* $name $(($ty))?,)*
+            /// It has a critical extension that this crate does not know or cannot process where the
+            /// certificate stands, or one with something in it that it does not know, such as a
+            /// policy qualifier or an `otherName`. The certificate need not have a defect.
+            UnsupportedCritical(UnsupportedExtension),
+            /// The peer sent a certificate with the name of the issuer looked for, and
+            /// that one cannot be used, for the reason given. The position is its own.
+            /// It has the right name and no more: it may not be the real issuer.
+            RejectedIssuerCandidate(Box<CertificateReason>),
+            /// An OCSP response stapled on it does not vouch for it.
+            OcspResponse(OcspRefusal),
+            /// The CRL the server stapled cannot be read: it is malformed, has more or
+            /// another kind of name than this crate reads, or has an
+            /// extension that this crate would have to act on and cannot. Any other
+            /// fault is reported instead of this one.
+            StapledCrl(crate::x509::CrlError),
+            /// A [`CertificateVerifier`](crate::tls::CertificateVerifier) refused it
+            /// and gave no closer reason than its
+            /// [alert](crate::tls::CertificateError::alert) and, if it is the one of
+            /// Windows or macOS, the code of the system.
+            Verifier {
+                /// The system's own code, as in its headers.
+                code: Option<crate::PlatformCode>,
+            },
+        }
+
+        /// A certificate refusal without peer-selected identifiers or recursive
+        /// errors. A rejected issuer is reported by its own cause at its position.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        #[non_exhaustive]
+        pub enum CertificateRejection {
+            $($name $(($ty))?,)*
+            UnsupportedCritical,
+            OcspResponse,
+            OcspCheck,
+            OcspResponder,
+            OcspUnknown,
+            OcspNoIssuer,
+            StapledCrl,
+            Verifier,
+        }
+
+        impl CertificateReason {
+            pub(crate) fn diagnostic(&self) -> CertificateRejection {
+                use CertificateRejection as Cause;
+                match self {
+                    $(Self::$name $(($field))? => Cause::$name $((*$field))?,)*
+                    Self::UnsupportedCritical(_) => Cause::UnsupportedCritical,
+                    Self::RejectedIssuerCandidate(reason) => reason.diagnostic(),
+                    Self::OcspResponse(why) => match why {
+                        OcspRefusal::Response(_) => Cause::OcspResponse,
+                        OcspRefusal::Check(_) => Cause::OcspCheck,
+                        OcspRefusal::Responder(_) => Cause::OcspResponder,
+                        OcspRefusal::StatusUnknown => Cause::OcspUnknown,
+                        OcspRefusal::NoIssuer => Cause::OcspNoIssuer,
+                    },
+                    Self::StapledCrl(_) => Cause::StapledCrl,
+                    Self::Verifier { .. } => Cause::Verifier,
+                }
+            }
+        }
+    };
+}
+certificate_reasons! {
     /// It is not a certificate this crate can read, or its public key is
     /// mathematically impossible. The cause is what was wrong with it, unless
     /// only the system knows. With
@@ -81,7 +149,7 @@ pub enum CertificateReason {
     /// [`DocumentLimit`](crate::x509::Error::DocumentLimit) or
     /// [`UnsupportedName`](crate::x509::Error::UnsupportedName) that is a limit of this
     /// crate and need not be a defect.
-    Malformed(Option<crate::x509::Error>),
+    Malformed(value: Option<crate::x509::Error>),
     /// Its serial number is zero. With a negative one it is
     /// [`Malformed`](Self::Malformed).
     InvalidSerial,
@@ -100,20 +168,12 @@ pub enum CertificateReason {
     /// a local trust anchor, even if the peer sent that too, or an issuer that
     /// Windows or macOS had from elsewhere.
     P256Issuer,
-    /// It has a critical extension that this crate does not know or cannot process where the
-    /// certificate stands, or one with something in it that it does not know, such as a
-    /// policy qualifier or an `otherName`. The certificate need not have a defect.
-    UnsupportedCritical(UnsupportedExtension),
-    /// The peer sent a certificate with the name of the issuer looked for, and
-    /// that one cannot be used, for the reason given. The position is its own.
-    /// It has the right name and no more: it may not be the real issuer.
-    RejectedIssuerCandidate(Box<CertificateReason>),
     /// It is used as an issuer and is not a CA.
     NotCa,
     /// Its key usage lacks this bit, which its place in the path needs.
-    MissingKeyUsage(KeyUsageBit),
+    MissingKeyUsage(value: KeyUsageBit),
     /// Its key usage has this bit, which its key or place in the path rules out.
-    ForbiddenKeyUsage(KeyUsageBit),
+    ForbiddenKeyUsage(value: KeyUsageBit),
     /// It is not meant for what it is used for. The built-in verification goes by
     /// the extended key usage, and a system need not say what it went by.
     Purpose,
@@ -130,7 +190,7 @@ pub enum CertificateReason {
     /// of the certificate that was one too many.
     PathLen,
     /// It has a name that an issuer above it may not certify.
-    NameConstraint(NameForm),
+    NameConstraint(value: NameForm),
     /// The path is not valid for any certificate policy, and must be.
     Policy,
     /// The path is longer than this crate follows.
@@ -151,15 +211,13 @@ pub enum CertificateReason {
     /// key of the issuer that was tried, and the cause has what the verification
     /// found. Not every algorithm tells a malformed signature from one by another key or over
     /// other data. A system or another verifier may give no cause.
-    InvalidSignature(Option<crate::x509::Error>),
+    InvalidSignature(value: Option<crate::x509::Error>),
     /// The verifier did not specify which end of validity was exceeded.
     OutsideValidity,
     /// The evaluation time precedes the validity period.
     NotYetValid,
     /// The evaluation time follows the validity period.
     Expired,
-    /// An OCSP response stapled on it does not vouch for it.
-    OcspResponse(OcspRefusal),
     /// It is revoked, says a CRL or a stapled OCSP response.
     Revoked,
     /// The path leads to no trust anchor.
@@ -168,26 +226,13 @@ pub enum CertificateReason {
     /// verification has not looked at its name then.
     SelfSigned,
     /// The verification took more work than it may.
-    Limit(PathLimit),
+    Limit(value: PathLimit),
     /// It is issued for another name than the one asked for. The built-in
     /// verification says so only of a certificate it trusts. With a platform
     /// verifier the name comes first, and nothing is said about trust.
     NameMismatch,
     /// The peer sent no certificate where it has to have one.
     Missing,
-    /// The CRL the server stapled cannot be read: it is malformed, has more or
-    /// another kind of name than this crate reads, or has an
-    /// extension that this crate would have to act on and cannot. Any other
-    /// fault is reported instead of this one.
-    StapledCrl(crate::x509::CrlError),
-    /// A [`CertificateVerifier`](crate::tls::CertificateVerifier) refused it
-    /// and gave no closer reason than its
-    /// [alert](crate::tls::CertificateError::alert) and, if it is the one of
-    /// Windows or macOS, the code of the system.
-    Verifier {
-        /// The system's own code, as in its headers.
-        code: Option<crate::PlatformCode>,
-    },
 }
 
 /// Why a stapled OCSP response does not vouch for its certificate.
@@ -428,70 +473,6 @@ impl CertificateReason {
             error => Self::Malformed(Some(error)),
         }
     }
-
-    pub(crate) fn diagnostic(&self) -> CertificateRejection {
-        use CertificateRejection as Cause;
-        match self {
-            Self::Malformed(cause) => Cause::Malformed(super::rule::named(cause.as_ref())),
-            Self::InvalidSerial => Cause::InvalidSerial,
-            Self::DisallowedKey => Cause::DisallowedKey,
-            Self::P256Issuer => Cause::P256Issuer,
-            // Events are printed, and nothing prints an identifier that the peer chose.
-            Self::UnsupportedCritical(_) => Cause::UnsupportedCritical,
-            // The position of the refusal is that of the candidate, so its own fault
-            // says more there than that it was tried as an issuer.
-            Self::RejectedIssuerCandidate(reason) => reason.diagnostic(),
-            Self::NotCa => Cause::NotCa,
-            Self::MissingKeyUsage(bit) => Cause::MissingKeyUsage(*bit as u8),
-            Self::ForbiddenKeyUsage(bit) => Cause::ForbiddenKeyUsage(*bit as u8),
-            Self::Purpose => Cause::Purpose,
-            Self::CaExtensionOnLeaf => Cause::CaExtensionOnLeaf,
-            Self::ExactAnchorRequired => Cause::ExactAnchorRequired,
-            Self::PathLen => Cause::PathLen,
-            Self::NameConstraint(form) => match form {
-                NameForm::MissingHost => Cause::MissingHost,
-                NameForm::Unsupported => Cause::UnsupportedNameForm,
-                NameForm::Dns => Cause::DnsConstraint,
-                NameForm::Ip => Cause::IpConstraint,
-                NameForm::Email => Cause::EmailConstraint,
-                NameForm::Uri => Cause::UriConstraint,
-                NameForm::Directory => Cause::DirectoryConstraint,
-            },
-            Self::Policy => Cause::Policy,
-            Self::PathDepth => Cause::PathDepthLimit,
-            Self::Distrusted => Cause::Distrusted,
-            Self::RevocationUndetermined => Cause::RevocationUndetermined,
-            Self::UnsupportedAlgorithm => Cause::UnsupportedAlgorithm,
-            Self::DisallowedAlgorithm => Cause::DisallowedAlgorithm,
-            Self::InvalidSignature(_) => Cause::InvalidSignature,
-            Self::Expired => Cause::Expired,
-            Self::NotYetValid => Cause::NotYetValid,
-            Self::OutsideValidity => Cause::OutsideValidity,
-            Self::OcspResponse(why) => match why {
-                OcspRefusal::Response(_) => Cause::OcspResponse,
-                OcspRefusal::Check(_) => Cause::OcspCheck,
-                OcspRefusal::Responder(_) => Cause::OcspResponder,
-                OcspRefusal::StatusUnknown => Cause::OcspUnknown,
-                OcspRefusal::NoIssuer => Cause::OcspNoIssuer,
-            },
-            Self::Revoked => Cause::Revoked,
-            Self::UnknownIssuer => Cause::UnknownIssuer,
-            Self::SelfSigned => Cause::SelfSigned,
-            Self::Limit(limit) => match limit {
-                PathLimit::CertificateCount => Cause::CertificateCountLimit,
-                PathLimit::CertificateBytes => Cause::CertificateSizeLimit,
-                PathLimit::ChainBytes => Cause::ChainSizeLimit,
-                PathLimit::Expansions => Cause::ExpansionLimit,
-                PathLimit::Signatures => Cause::SignatureLimit,
-                PathLimit::Closures => Cause::ClosureLimit,
-                PathLimit::Comparisons => Cause::ComparisonLimit,
-            },
-            Self::NameMismatch => Cause::NameMismatch,
-            Self::Missing => Cause::Missing,
-            Self::StapledCrl(_) => Cause::StapledCrl,
-            Self::Verifier { .. } => Cause::Verifier,
-        }
-    }
 }
 
 impl From<OcspCheckError> for CertificateReason {
@@ -516,13 +497,13 @@ pub(super) enum SignatureFault {
 /// A policy rejection includes refusals of the signing key.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CrlSkips {
-    details: alloc::vec::Vec<(straumr_diagnostics::TlsCrl, CrlRejection)>,
+    details: alloc::vec::Vec<(crate::model::TlsCrl, CrlRejection)>,
     omitted: usize,
 }
 
 impl CrlSkips {
     /// The first skipped lists and their reasons in evaluation order.
-    pub fn details(&self) -> &[(straumr_diagnostics::TlsCrl, CrlRejection)] {
+    pub fn details(&self) -> &[(crate::model::TlsCrl, CrlRejection)] {
         &self.details
     }
 
@@ -531,7 +512,7 @@ impl CrlSkips {
         self.omitted
     }
 
-    pub(super) fn record(&mut self, id: straumr_diagnostics::TlsCrl, reason: CrlRejection) {
+    pub(super) fn record(&mut self, id: crate::model::TlsCrl, reason: CrlRejection) {
         if self.details.len() < crate::x509::limits::DETAILS {
             self.details.push((id, reason));
         } else {
@@ -569,7 +550,7 @@ impl From<CertificateReason> for Fault {
 impl Fault {
     pub(crate) fn with_skips(
         mut self,
-        items: impl IntoIterator<Item = (straumr_diagnostics::TlsCrl, CrlRejection)>,
+        items: impl IntoIterator<Item = (crate::model::TlsCrl, CrlRejection)>,
     ) -> Self {
         let mut skips = CrlSkips::default();
         for (id, reason) in items {

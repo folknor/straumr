@@ -49,7 +49,7 @@ impl Launch {
 }
 
 fn connect_expired(
-    session: Option<straumr_diagnostics::SessionId>,
+    session: Option<straumr_base::ids::SessionId>,
     timeout: SessionTimeout,
 ) -> Error {
     Expired::Connect(timeout).error(session.map_or_else(Failure::default, Failure::of))

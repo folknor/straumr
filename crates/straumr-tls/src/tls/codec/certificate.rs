@@ -93,9 +93,7 @@ impl<'a> CertificateList<'a> {
                 return Err(certificates.breaks(FormRule::EmptyEntry));
             }
             // Not every kind of trust comes to the limits of a path, and all read the leaf.
-            meter.charge(der.len(), || {
-                Some(straumr_diagnostics::ChainIndex(entries.len()))
-            })?;
+            meter.charge(der.len(), || Some(crate::model::ChainIndex(entries.len())))?;
             let extensions = match format {
                 CertificateFormat::Tls12(_) => Vec::new(),
                 CertificateFormat::Tls13(Role::Server) => {

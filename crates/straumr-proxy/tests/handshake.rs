@@ -346,7 +346,7 @@ fn refusals() {
         // The rest of a refusal is often missing.
         let result = run("socks5h://p", [5, 0, 5, code]).0;
         assert!(
-            matches!(result, Err(Error::Socks(c)) if c == SocksReply::V5(straumr_diagnostics::Socks5Reply::decode(code).unwrap_err()))
+            matches!(result, Err(Error::Socks(c)) if c == SocksReply::V5(straumr_http::model::Socks5Reply::decode(code).unwrap_err()))
         );
     }
     assert!(matches!(

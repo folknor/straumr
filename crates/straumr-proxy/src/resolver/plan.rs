@@ -1,11 +1,11 @@
 //! The stages before manual routing. A live source has a stable set of possible
 //! engines for pooling, and an immutable plan for each successful read.
 use super::*;
+use crate::model::{DiscoveryAction as Action, DiscoveryCause as Why, DiscoveryStage as At};
 use crate::{
     Discovery, Origin, PacDiscovery, PacFailureCause,
     pac::{Generation, Program},
 };
-use straumr_diagnostics::{DiscoveryAction as Action, DiscoveryCause as Why, DiscoveryStage as At};
 
 pub(super) enum Plan {
     Fixed(std::result::Result<Vec<Route>, crate::InvalidInput>),

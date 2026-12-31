@@ -1,12 +1,12 @@
 //! The HTTP states of a session. All progress, including a partial write,
 //! a failed request and the refusal drain, lives here between attempts.
 use super::{Goodbye, HandBack, IoOperation, OutputOp, Request, Session, port::Input};
+use crate::model::WsCleanup;
 use crate::{
     AcceptPolicy, Accepted, ClientOpening, ClientOptions, Error, RequestRefusal,
     client::AnswerError, reports::Report,
 };
 use std::{convert::Infallible, io, time::Duration};
-use straumr_diagnostics::WsCleanup;
 use straumr_http_core::RefusalDrain;
 use straumr_time::{Deadline, LAST_ANSWER_TIME, Reading};
 
@@ -504,7 +504,7 @@ fn settings_refusal_stops_at_the_injected_allowance() {
         } else {
             assert_eq!(
                 events,
-                [straumr_diagnostics::Event::WsCleanupIncomplete {
+                [crate::telemetry::Event::WsCleanupIncomplete {
                     connection: id,
                     outcome: WsCleanup::DrainLimit
                 }]

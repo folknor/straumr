@@ -13,7 +13,7 @@ fn search(
 fn lease(url: String) -> Candidate {
     Candidate::fixture(
         WpadCandidate::Lease {
-            index: straumr_diagnostics::CandidateIndex::new(0),
+            index: crate::model::CandidateIndex::new(0),
         },
         url,
     )
@@ -21,7 +21,7 @@ fn lease(url: String) -> Candidate {
 fn guess(url: String) -> Candidate {
     Candidate::fixture(
         WpadCandidate::Guess {
-            index: straumr_diagnostics::CandidateIndex::new(0),
+            index: crate::model::CandidateIndex::new(0),
         },
         url,
     )
@@ -220,7 +220,7 @@ fn a_failed_answer_names_the_candidate_that_gave_the_script() {
     let cache = cache(Arc::clone(&clock));
     let target = Target::parse("https://example.test/").unwrap();
     let at = WpadCandidate::Guess {
-        index: straumr_diagnostics::CandidateIndex::new(2),
+        index: crate::model::CandidateIndex::new(2),
     };
     let runtime = cache.runtime.clone();
     let load = move |budget: &Cutoff| search([Ok(Candidate::fixture(at, url))], budget, &runtime);
@@ -291,7 +291,10 @@ fn the_first_candidate_that_is_not_absent_decides() {
         let (budget, runtime) = within(SCRIPT_TIME);
         let (judged, events) = gather(|| search(candidates, &budget, &runtime));
         // The HTTP client has its own to tell of the same.
-        let mut events = events.to_vec();
+        let mut events: Vec<Event> = events
+            .iter()
+            .filter_map(straumr_diagnostics::Event::get)
+            .collect();
         events.retain(|event| matches!(event, Event::ProxyDiscovery { .. }));
         assert_eq!(verdict(&judged.loaded), expected);
         if matches!(expected, "absent" | "script") {
@@ -300,7 +303,7 @@ fn the_first_candidate_that_is_not_absent_decides() {
             assert!(matches!(
                 events[..],
                 [Event::ProxyDiscovery {
-                    action: straumr_diagnostics::DiscoveryAction::Fail,
+                    action: crate::model::DiscoveryAction::Fail,
                     ..
                 }]
             ));

@@ -1,5 +1,6 @@
 use super::*;
 use crate::signature_registry::Use;
+use crate::tls::CertificateRejection;
 use crate::x509::Certificate;
 use crate::{
     test_util::{rsa_test_key_a, rsa_test_key_b},
@@ -7,7 +8,6 @@ use crate::{
     x509::{DistinguishedName, KeyUsageBit},
 };
 use straumr_crypto::keys::AnyPublicKey;
-use straumr_diagnostics::CertificateRejection;
 
 #[test]
 fn critical_extension_is_local_to_the_refusal() {
@@ -370,7 +370,7 @@ fn platform_positions_do_not_identify_peer_entries() {
     );
     assert_eq!(CandidateId::Platform(PathHeight(1)).position(), None);
     assert_eq!(
-        CandidateId::Presented(straumr_diagnostics::ChainIndex(1)).position(),
+        CandidateId::Presented(crate::model::ChainIndex(1)).position(),
         Some(crate::tls::ChainIndex(1))
     );
     assert_eq!(

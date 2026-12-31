@@ -291,7 +291,7 @@ An `io::Error` from anywhere else can hold any TLS error and proves nothing. `tl
 errors, for a stream and for whoever drives a `Connection`. There is no `From` for it, since a `?` would make one
 unnoticed.
 
-The kind of such an `io::Error` is chosen nowhere else, and goes by `TlsFailure::class` in straumr-diagnostics, which
+The kind of such an `io::Error` is chosen nowhere else, and goes by `tls::Error::class` in straumr-tls, which
 the ureq connector goes by too. The alert is chosen beside the `TlsFailure`, in one table in straumr-tls, and
 goes together with the class: a `Local` failure always has `internal_error`, whether an invariant broke, a signer
 failed or the application misused the API, so no alert blames the peer for this side. `Truncated` is an end that nobody had announced (`UnexpectedEof`). `Peer` is what
@@ -702,7 +702,7 @@ Certificates, requests for one, CRLs and OCSP responses of straumr-tls show the 
 their DER and none of it, and a name shows which attributes it has and not their values.
 The identifier of an unsupported extension is not printed either:
 `UnsupportedExtension` gives it to whoever asks. Any event can end up in a log line, so
-`CertificateRejection` of straumr-diagnostics leaves it out as well.
+`tls::CertificateRejection` of straumr-tls leaves it out as well.
 
 ## Decided against
 

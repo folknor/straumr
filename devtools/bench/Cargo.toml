@@ -58,6 +58,7 @@ webpki-root-certs.workspace = true
 straumr-test-support-unobserved.workspace = true
 # The evictions a server tells of, and how often an RSA key is in use already.
 straumr-diagnostics.workspace = true
+straumr-host.workspace = true
 
 # The load on the web servers: CPUs for each side.
 [target.'cfg(target_os = "linux")'.dependencies]

@@ -464,9 +464,10 @@ fn both_routes_remember_a_rejected_basic_login() {
 
 #[test]
 fn forwarded_digest_exhaustion_is_lifted_by_an_outstanding_success() {
-    use straumr_diagnostics::{Event, ForwardDispatch, ForwardLogin};
     use straumr_http::{Connector, Cutoff, Dispatch, Driver, OriginHost, Protocol};
     use straumr_http_core::status::{OK, PROXY_AUTHENTICATION_REQUIRED as REQUIRED};
+    use straumr_proxy::model::{ForwardDispatch, ForwardLogin};
+    use straumr_proxy::telemetry::Event;
     for responses in [false, true] {
         let (fake, _) = Fake::peers(|| Peer::new(OPEN));
         let clock = HandClock::new();
@@ -500,7 +501,8 @@ fn forwarded_digest_exhaustion_is_lifted_by_an_outstanding_success() {
         // Even a proven login cannot register two heads on the same stream.
         assert!(authorize(request(&mut b.route, &clock)).is_err());
         assert_eq!(challenge(&mut a.route).is_ok(), responses);
-        let (result, events) = straumr_test_support::observed(|| challenge(&mut a.route));
+        let (result, events) =
+            straumr_test_support::observed_as::<Event, _>(|| challenge(&mut a.route));
         if responses {
             result.unwrap();
         } else {

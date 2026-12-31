@@ -1,6 +1,6 @@
 //! Protocol offers and settled origin sessions.
 use super::*;
-pub use straumr_diagnostics::HttpProtocol as Protocol;
+pub use crate::model::HttpProtocol as Protocol;
 
 pub(super) trait Alpn: Sized {
     fn alpn(self) -> &'static [u8];

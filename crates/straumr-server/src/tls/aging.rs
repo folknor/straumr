@@ -1,8 +1,10 @@
 //! A certificate that is served out of its time. Clients see that and the server does not, so
 //! an operator hears of it here.
+use crate::model::ServerIdentityStage as Stage;
+use crate::telemetry::Event;
 use std::sync::atomic::{AtomicU8, Ordering};
 use straumr_base::panics::contain;
-use straumr_diagnostics::{Event, ServerIdentityStage as Stage, report};
+use straumr_diagnostics::report;
 use straumr_time::WallClock;
 use straumr_tls::x509::Validity;
 
@@ -28,7 +30,7 @@ impl Warning {
 /// Only the leaf counts. A certificate above it that is over can be one that clients do
 /// without, sent for the sake of old ones.
 pub(super) struct Aging {
-    pub(super) generation: straumr_diagnostics::IdentityGeneration,
+    pub(super) generation: straumr_base::ids::IdentityGeneration,
     validity: Validity,
     /// A bit for each [`Warning`]. The clock can be set, and go back.
     told: AtomicU8,
@@ -37,7 +39,7 @@ pub(super) struct Aging {
 impl Aging {
     pub fn of(validity: Validity) -> Self {
         Self {
-            generation: straumr_diagnostics::IdentityGeneration::next(),
+            generation: straumr_base::ids::IdentityGeneration::next(),
             validity,
             told: AtomicU8::new(0),
         }
@@ -116,10 +118,7 @@ mod tests {
             include_str!("../../../../docs/timeouts-and-errors.md")
                 .contains("less than a tenth of its time left")
         );
-        assert!(
-            include_str!("../../../straumr-diagnostics/src/server.rs")
-                .contains("Less than a tenth of it is left")
-        );
+        assert!(include_str!("../model.rs").contains("Less than a tenth of it is left"));
     }
 
     fn aging(from: u64, to: u64) -> Aging {

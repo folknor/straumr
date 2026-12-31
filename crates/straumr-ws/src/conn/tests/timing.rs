@@ -129,8 +129,8 @@ fn protocol_contract_complete_buffered_frames_do_not_time_out() {
     );
     #[cfg(feature = "tokio")]
     {
+        use crate::model::WsFailure;
         use crate::reports::Report;
-        use straumr_diagnostics::WsFailure;
         reports.expect(&[Report::Failed(Role::Server, WsFailure::MessageTimeout)]);
     }
 }

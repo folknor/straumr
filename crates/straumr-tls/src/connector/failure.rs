@@ -1,10 +1,10 @@
 //! What failed under ureq, said by whoever saw it and carried past ureq to the caller.
+use crate::model::TlsFailureClass;
 use crate::{StreamFailure, stream::transport_error, tls::Error};
 use alloc::boxed::Box;
 use core::fmt;
 use std::io;
 use straumr_base::Shown;
-use straumr_diagnostics::TlsFailureClass;
 
 /// The payload of every `ureq::Error::Other` that comes from this module.
 ///

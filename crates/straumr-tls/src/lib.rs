@@ -114,4 +114,9 @@ mod test_dates;
 #[path = "../../straumr-crypto/src/test_util.rs"]
 mod test_util;
 
-pub use straumr_diagnostics::{ExtraRootIndex, PlatformCode};
+pub use crate::model::ExtraRootIndex;
+pub use crate::model::PlatformCode;
+
+pub mod telemetry;
+
+pub mod model;

@@ -201,7 +201,7 @@ impl Server {
 
     /// Diagnostic numbers in the order of successful calls to `bind_unix`.
     #[cfg(unix)]
-    pub fn unix_bindings(&self) -> impl Iterator<Item = straumr_diagnostics::BindingId> + '_ {
+    pub fn unix_bindings(&self) -> impl Iterator<Item = straumr_base::ids::BindingId> + '_ {
         self.files.iter().map(|file| file.binding)
     }
 

@@ -130,7 +130,10 @@ fn told(work: impl FnOnce()) -> (bool, Vec<SftpEnd>) {
     let ((), events) = observed(work);
     let mut began = false;
     let mut ends = Vec::new();
-    for event in events {
+    for event in events
+        .iter()
+        .filter_map(straumr_diagnostics::Event::get::<Event>)
+    {
         match event {
             Event::SftpStarted { .. } => began = true,
             Event::SftpEnded { reason, .. } => ends.push(reason),

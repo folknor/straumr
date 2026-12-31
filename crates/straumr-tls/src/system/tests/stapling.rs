@@ -105,7 +105,7 @@ fn system_staples_veto_a_revoked_path() {
 /// signatures were checked.
 type Vetted = (
     Result<(), Fault>,
-    Vec<(usize, straumr_diagnostics::StapleRejection)>,
+    Vec<(usize, crate::model::StapleRejection)>,
     usize,
 );
 
@@ -119,7 +119,7 @@ fn vet_under(
     let name = crate::tls::ReferenceName::parse("server.example").unwrap();
     let path: Vec<_> = path.iter().map(|chain| chain.to_vec()).collect();
     let now = wall();
-    let ((verdict, spent), events) = observed(|| {
+    let ((verdict, spent), events) = observed_as::<crate::telemetry::Event, _>(|| {
         let with_status = chain.with_responses(ocsp);
         let peer = peer(&with_status, &name, false, Some(&now));
         let server = server(&peer);
@@ -221,7 +221,7 @@ fn the_staples_of_a_path_share_one_allowance() {
         assert_eq!(ask(32, 0, &last), (limit(), vec![], 64));
     }
     // What needs no signature is told as what it is.
-    let skipped = vec![(32, straumr_diagnostics::StapleRejection::Unsuccessful)];
+    let skipped = vec![(32, crate::model::StapleRejection::Unsuccessful)];
     assert_eq!(ask(32, 0, &[0x30, 3, 0x0a, 1, 3]), (Ok(()), skipped, 64));
 
     // One signature is left when the response has two certificates for its signer. The second
@@ -268,9 +268,9 @@ fn patched(der: &[u8], old: &[u8], new: &[u8]) -> Vec<u8> {
 /// not switch off the check.
 #[test]
 fn a_revocation_counts_below_an_issuer_that_only_the_platform_reads() {
+    use crate::model::StapleRejection as Cause;
     use crate::{signature_registry::AlgorithmId, x509::ResponseData};
     use straumr_crypto::mldsa;
-    use straumr_diagnostics::StapleRejection as Cause;
     let pki = Pki::new();
     let leaf = pki.leaf(&current(), oid::ID_KP_SERVER_AUTH);
     let now = wall();
@@ -390,8 +390,8 @@ fn a_revocation_counts_below_an_issuer_that_only_the_platform_reads() {
 /// somebody who listens learns of it, also about a server that is accepted.
 #[test]
 fn a_staple_that_is_passed_over_is_told() {
+    use crate::model::StapleRejection as Cause;
     use crate::x509::{OcspCertStatus, ResponseData};
-    use straumr_diagnostics::StapleRejection as Cause;
     let pki = Pki::new();
     let leaf = pki.leaf(&current(), oid::ID_KP_SERVER_AUTH);
     let other = pki.numbered_leaf(4, &current(), oid::ID_KP_SERVER_AUTH);
@@ -432,7 +432,7 @@ fn a_staple_that_is_passed_over_is_told() {
     let ocsp: Vec<_> = responses.into_iter().map(Some).collect();
     let sent = crate::tls::CertChain::new(vec![der(&leaf); ocsp.len()]).unwrap();
     let name = crate::tls::ReferenceName::parse("server.example").unwrap();
-    let (said, events) = observed(|| {
+    let (said, events) = observed_as::<crate::telemetry::Event, _>(|| {
         super::judge(
             &server(&peer(&sent.with_responses(&ocsp), &name, false, Some(&now))),
             // The second time around there is nothing new to tell.
@@ -455,9 +455,9 @@ fn a_staple_that_is_passed_over_is_told() {
     let expected = expected.map(|(index, cause)| Event::TlsStapleSkipped {
         judgement,
         search,
-        index: straumr_diagnostics::OcspIndex(index),
-        child_index: straumr_diagnostics::ChainIndex(0),
-        issuer: Some(straumr_diagnostics::IssuerOrdinal(0)),
+        index: crate::model::OcspIndex(index),
+        child_index: crate::model::ChainIndex(0),
+        issuer: Some(crate::model::IssuerOrdinal(0)),
         cause,
     });
     assert_eq!(events, expected.collect::<Vec<_>>());
@@ -479,8 +479,8 @@ fn a_staple_that_is_passed_over_is_told() {
 /// that signed it, does not hide a revocation. Whoever may sign is another matter.
 #[test]
 fn a_revocation_counts_beside_what_has_no_part_in_it() {
+    use crate::model::StapleRejection as Cause;
     use crate::x509::{Extension, ResponseData};
-    use straumr_diagnostics::StapleRejection as Cause;
     let pki = Pki::new();
     let leaf = pki.leaf(&current(), oid::ID_KP_SERVER_AUTH);
     let path = [leaf.to_der().to_vec(), pki.middle.to_der().to_vec()];
@@ -574,11 +574,11 @@ fn a_revocation_counts_beside_what_has_no_part_in_it() {
 /// certificate in it that cannot be read is another matter if somebody else signed.
 #[test]
 fn a_malformed_revocation_does_not_count_and_junk_beside_the_signer_does_no_harm() {
+    use crate::model::StapleRejection as Cause;
     use crate::x509::ResponseData;
     use straumr_crypto::der::{
         encode_bit_string, encode_context, encode_octet_string, encode_oid, encode_sequence,
     };
-    use straumr_diagnostics::StapleRejection as Cause;
     let pki = Pki::new();
     let leaf = pki.leaf(&current(), oid::ID_KP_SERVER_AUTH);
     let der = |c: &Certificate| c.to_der().to_vec();

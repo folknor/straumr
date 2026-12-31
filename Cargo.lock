@@ -1527,6 +1527,7 @@ dependencies = [
  "socket2",
  "straumr-crypto",
  "straumr-diagnostics",
+ "straumr-host",
  "straumr-http",
  "straumr-http-core",
  "straumr-proxy",
@@ -1555,11 +1556,7 @@ name = "straumr-diagnostics"
 version = "0.0.2"
 dependencies = [
  "log",
- "rustix",
  "straumr-base",
- "straumr-test-wait",
- "tokio",
- "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -1567,10 +1564,12 @@ name = "straumr-family-tests"
 version = "0.0.2"
 dependencies = [
  "futures-lite",
+ "log",
  "rustix",
  "straumr-base",
  "straumr-crypto",
  "straumr-diagnostics",
+ "straumr-host",
  "straumr-http",
  "straumr-http-core",
  "straumr-proxy",
@@ -1622,6 +1621,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "straumr-host"
+version = "0.0.2"
+dependencies = [
+ "rustix",
+ "straumr-base",
+ "straumr-diagnostics",
+ "straumr-test-wait",
+ "tokio",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
 name = "straumr-http"
 version = "0.0.2"
 dependencies = [
@@ -1645,6 +1656,7 @@ dependencies = [
  "straumr-base",
  "straumr-crypto",
  "straumr-diagnostics",
+ "straumr-host",
  "straumr-http-core",
  "straumr-test-support",
  "straumr-test-tls",
@@ -1687,6 +1699,7 @@ dependencies = [
  "straumr-base",
  "straumr-crypto",
  "straumr-diagnostics",
+ "straumr-host",
  "straumr-http",
  "straumr-http-core",
  "straumr-test-support",
@@ -1715,6 +1728,7 @@ dependencies = [
  "straumr-base",
  "straumr-crypto",
  "straumr-diagnostics",
+ "straumr-host",
  "straumr-http-core",
  "straumr-test-support",
  "straumr-test-tls",
@@ -1736,6 +1750,7 @@ dependencies = [
  "straumr-base",
  "straumr-crypto",
  "straumr-diagnostics",
+ "straumr-host",
  "straumr-test-support",
  "straumr-time",
  "tokio",
@@ -1757,7 +1772,9 @@ dependencies = [
  "mbrotli",
  "rustix",
  "socket2",
+ "straumr-base",
  "straumr-diagnostics",
+ "straumr-host",
  "straumr-test-wait",
  "straumr-time",
  "twox-hash",
@@ -1798,6 +1815,7 @@ dependencies = [
  "socket2",
  "straumr-base",
  "straumr-diagnostics",
+ "straumr-host",
  "straumr-test-wait",
  "tokio",
 ]
@@ -1816,6 +1834,7 @@ dependencies = [
  "straumr-base",
  "straumr-crypto",
  "straumr-diagnostics",
+ "straumr-host",
  "straumr-test-support",
  "straumr-test-tls",
  "straumr-time",

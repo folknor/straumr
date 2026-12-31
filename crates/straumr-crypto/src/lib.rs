@@ -149,3 +149,5 @@ fn kernel_report_has_unique_names() {
         assert!(report[..i].iter().all(|&(other, _)| other != name));
     }
 }
+
+pub mod telemetry;

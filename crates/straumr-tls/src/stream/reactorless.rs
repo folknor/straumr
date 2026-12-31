@@ -6,6 +6,7 @@
 //! a lock held, nor where its panic would take one of the threads along.
 use super::crew::Place;
 use crate::locks::PromisedLock;
+use crate::model::TlsWorkerFailure;
 use crate::tls::Error;
 use alloc::sync::Arc;
 use core::future::poll_fn;
@@ -16,7 +17,6 @@ use straumr_base::{
     panics::discard,
     wakers::{CallerWaker, wake_all},
 };
-use straumr_diagnostics::TlsWorkerFailure;
 
 /// What a thread has for a task, or a panic on its way there.
 type Outcome<T> = std::thread::Result<T>;
@@ -223,7 +223,7 @@ pub(super) mod tests {
     }
 
     fn assert_worker(error: Error, expected: TlsWorkerFailure) {
-        use straumr_diagnostics::{TlsCause, TlsFailure, TlsFailureClass};
+        use crate::model::{TlsCause, TlsFailure, TlsFailureClass};
         assert_eq!(error.alert(), crate::tls::AlertDescription::InternalError);
         let error = error.into_io();
         assert_eq!(Error::of(&error), Some(&Error::Worker(expected)));

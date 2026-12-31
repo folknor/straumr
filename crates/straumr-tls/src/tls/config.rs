@@ -21,6 +21,7 @@ pub(crate) use super::trust::NameCheck;
 use super::trust::{ClientAuth, ServerAuth, Trust};
 use super::version::ProtocolVersion;
 pub(crate) use super::version::Versions;
+use crate::model::TlsRole;
 use crate::tls::SupportedCipherSuite;
 use crate::x509::Time;
 use compile::{CompiledClient, ServerEngines};
@@ -30,7 +31,6 @@ pub use evidence::{
 };
 pub(crate) use evidence::{PeerRole, ServerEvidence};
 use straumr_crypto::rng::{EntropySource, OsRng};
-use straumr_diagnostics::TlsRole;
 use straumr_time::{SystemClock, WallClock};
 
 /// What a client and a server can both be told.
@@ -354,7 +354,7 @@ impl Common {
     /// anybody would notice.
     fn report_key_log(&self, role: TlsRole) {
         if self.key_log.is_some() {
-            straumr_diagnostics::report!(straumr_diagnostics::Event::TlsKeyLogEnabled { role });
+            straumr_diagnostics::report!(crate::telemetry::Event::TlsKeyLogEnabled { role });
         }
     }
 }

@@ -15,24 +15,22 @@ use std::{
 };
 
 use super::HelperEnvironment;
+use crate::model::HelperInvocation;
+use crate::telemetry::Event;
 use straumr_crypto::Zeroizing;
-use straumr_diagnostics::{
-    Event, HelperInvocation, ProcessOwner,
+use straumr_diagnostics::report;
+use straumr_host::{
+    ProcessOwner,
     process::{Cancellation, End, ReaperRefused, cancellation},
-    report,
 };
 use straumr_time::Cutoff;
 
-use straumr_base::{Capacity, Lease};
 #[cfg(all(test, unix))]
-use straumr_diagnostics::ProxyHelperQuery;
+use crate::model::ProxyHelperQuery;
+use straumr_base::{Capacity, Lease};
 static HELPERS: Capacity = Capacity::new(helper::READERS);
 
-pub(super) type Ended = (
-    Zeroizing<Vec<u8>>,
-    ExitStatus,
-    straumr_diagnostics::ProcessId,
-);
+pub(super) type Ended = (Zeroizing<Vec<u8>>, ExitStatus, straumr_host::ProcessId);
 pub(super) type Output = Result<Option<Ended>, Failure>;
 
 #[cfg(any(feature = "pac", not(target_os = "macos")))]
@@ -109,13 +107,19 @@ pub(crate) fn classify(
         report!(Event::ProxyHelperMissing { helper });
         return Ok(None);
     };
-    use straumr_diagnostics::ProxyHelperExit::*;
+    use crate::model::ProxyHelperExit::*;
     let code = status.code();
-    match helper.query.exit(code) {
+    let exit = helper.query.exit(code);
+    match exit {
         Success => {}
         Inactive | WarnedAbsence => {
             let code = code.expect("numbered absence");
-            report!(Event::ProxyHelperFailed { helper, pid, code });
+            report!(Event::ProxyHelperFailed {
+                helper,
+                pid,
+                code,
+                exit
+            });
             return Ok(None);
         }
         Vanished => {
@@ -166,10 +170,10 @@ fn supervise(
     // Held until the program is over and its output is read. Either can take longer than
     // this does.
 
-    let reaper = straumr_diagnostics::process::reaper().map_err(reaper_failure)?;
+    let reaper = straumr_host::process::reaper().map_err(reaper_failure)?;
     let (child, streams) = match reaper.spawn(
         &mut command,
-        ProcessOwner::ProxyHelper(helper),
+        ProcessOwner::ProxyHelper(helper.number),
         Some(Arc::clone(&slot)),
     ) {
         Ok(child) => child,
@@ -276,13 +280,13 @@ mod tests {
         straumr_test_support::watched(straumr_test_support::patience(), || {
             let helper = HelperInvocation::new(ProxyHelperQuery::GnomeSettings);
             let (writer, cancel) = cancellation();
-            let (child, _streams) = straumr_diagnostics::process::reaper()
+            let (child, _streams) = straumr_host::process::reaper()
                 .unwrap()
                 .spawn(
                     straumr_test_support::HostTool::Cat
                         .command()
                         .stdin(Stdio::piped()),
-                    ProcessOwner::ProxyHelper(helper),
+                    ProcessOwner::ProxyHelper(helper.number),
                     None,
                 )
                 .unwrap();

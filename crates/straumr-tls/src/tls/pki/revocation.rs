@@ -214,7 +214,7 @@ pub(super) fn check_revocation(
     let policy = rules.policy;
     let mut skips = super::CrlSkips::default();
     let mut usable = false;
-    use straumr_diagnostics::CrlRejection;
+    use crate::model::CrlRejection;
     for (id, crl, admission) in candidates {
         let mut skipped = |work: &mut super::search::SignatureWork, cause| {
             skips.record(id, cause);

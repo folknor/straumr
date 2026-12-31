@@ -1,5 +1,5 @@
 use std::{fmt, io, sync::Arc};
-use straumr_diagnostics::SocksReply;
+use straumr_http::model::SocksReply;
 use straumr_http::{SafeDebug, TlsPeer, socket::DialError};
 use straumr_http_core::{HttpRule, InvalidLimit, UsageError};
 use straumr_time::tcp::exhausted;

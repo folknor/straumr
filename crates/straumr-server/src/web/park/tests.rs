@@ -980,7 +980,8 @@ straumr_test_support::isolated_test!(
 );
 
 fn run_web_diagnostics_reach_the_observer() {
-    use straumr_diagnostics::{Event, set_observer};
+    use crate::telemetry::Event;
+    use straumr_diagnostics::set_observer;
     thread_local! {
         static EVENTS: std::cell::RefCell<Vec<Event>> =
             const { std::cell::RefCell::new(Vec::new()) };
@@ -988,6 +989,9 @@ fn run_web_diagnostics_reach_the_observer() {
             const { std::cell::Cell::new(None) };
     }
     set_observer(|event| {
+        let Some(event) = event.get::<Event>() else {
+            return;
+        };
         if matches!(
             event,
             Event::ServerHandlerSampling { .. } | Event::ServerPollRegistrationFailed { .. }
@@ -1021,7 +1025,7 @@ fn run_web_diagnostics_reach_the_observer() {
         poller.wait_failed(&mut waits, kind.into());
     }
     let server = None;
-    let connection = |id, listener| straumr_diagnostics::ServerConnection {
+    let connection = |id, listener| crate::model::ServerConnection {
         server,
         id,
         listener: crate::ListenerId(listener),
@@ -1051,7 +1055,7 @@ fn run_web_diagnostics_reach_the_observer() {
         crate::web::local::cleanup_failed(binding, &error);
         let mut events = expected;
         // Once to bind the path and once to remove it.
-        use straumr_diagnostics::PathOperation;
+        use crate::model::PathOperation;
         events.extend(
             [PathOperation::Bind, PathOperation::Cleanup].map(|operation| {
                 Event::ServerPathLockUnavailable {
@@ -1136,7 +1140,7 @@ fn run_web_diagnostics_reach_the_observer() {
                 .attach(crate::web::Body::empty(state));
             assert!(futures_lite::future::block_on(app.call(request)).timed_out());
             events.push(Event::ServerRequestTimeout {
-                connection: straumr_diagnostics::ServerConnection {
+                connection: crate::model::ServerConnection {
                     server,
                     ..connection(None, 2)
                 },
@@ -1157,7 +1161,7 @@ fn run_web_diagnostics_reach_the_observer() {
     let sink = crate::EventSink::new(tx);
     let next = sink.clone();
     RECOVER.set(Some(Box::new(move || next.handler_wait(Ok(())))));
-    sink.handler_wait(Err(straumr_diagnostics::HandlerWaitFailure::Descriptor));
+    sink.handler_wait(Err(crate::model::HandlerWaitFailure::Descriptor));
     assert!(matches!(
         rx.try_recv(),
         Ok(ListenerEvent::HandlerSampling { .. })

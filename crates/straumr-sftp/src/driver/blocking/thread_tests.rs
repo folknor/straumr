@@ -141,14 +141,14 @@ fn the_interrupt_is_called_however_few_threads_there_are_left() {
             let id = result.as_ref().unwrap_err().session().unwrap();
             let ended: Vec<_> = events
                 .iter()
-                .filter_map(|e| match e {
-                    straumr_diagnostics::Event::SftpEnded { session, reason } => {
+                .filter_map(|e| match e.downcast_ref::<crate::telemetry::Event>()? {
+                    crate::telemetry::Event::SftpEnded { session, reason } => {
                         Some((*session, *reason))
                     }
                     _ => None,
                 })
                 .collect();
-            assert_eq!(ended, [(id, straumr_diagnostics::SftpEnd::Local)]);
+            assert_eq!(ended, [(id, crate::model::SftpEnd::Local)]);
             assert!(
                 matches!(&result, Err(Error::WorkerSpawn { role, .. }) if role.name() == refused),
                 "{result:?}"

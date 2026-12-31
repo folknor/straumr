@@ -7,7 +7,8 @@ mod shell;
 use std::io::{self, ErrorKind};
 use std::pin::Pin;
 use std::task::{Context, Poll};
-use straumr_diagnostics::{Event, SftpEnd};
+use straumr_sftp::model::SftpEnd;
+use straumr_sftp::telemetry::Event;
 use straumr_sftp::{Error, PipeOp, RemotePath, SessionOptions, Sftp, Timeout};
 use straumr_test_support::process_events;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -41,6 +42,9 @@ impl AsyncRead for Broken {
 
 fn events() -> Vec<Event> {
     process_events::take()
+        .iter()
+        .map(|e| e.get().unwrap_or_else(|| panic!("{e:?}")))
+        .collect()
 }
 
 struct FailedInput(PipeOp);
@@ -310,7 +314,7 @@ fn run_both_drivers_report_session_and_pipe_events() {
             let events = events();
             let late = Event::SftpShutdownTimedOut { session, timeout };
             assert_eq!(events.iter().filter(|event| **event == late).count(), 1);
-            let killed = |event: &&Event| matches!(event, Event::SftpProcessStopRequested { session: whose, pid: straumr_diagnostics::ProcessId(1..) } if *whose == session);
+            let killed = |event: &&Event| matches!(event, Event::SftpProcessStopRequested { session: whose, pid: straumr_host::ProcessId(1..) } if *whose == session);
             assert_eq!(events.iter().filter(killed).count(), 1, "{events:?}");
         };
         let sftp = Sftp::from_command(stays(), options.clone()).unwrap();

@@ -1,10 +1,10 @@
 //! How the thread of a handler sleeps while it waits, and what can end that.
 use super::endpoint::{Bell, Endpoint, READABLE, timespec};
 use super::listener::{Events, Slot};
+use crate::model::HandlerWaitFailure as Failure;
 use crate::time::Deadline;
 use rustix::event::{PollFd, PollFlags, poll};
 use std::{sync::Arc, task::Waker, time::Instant};
-use straumr_diagnostics::HandlerWaitFailure as Failure;
 use straumr_time::{Alone, Clock, Sleeper, Timer};
 
 /// What has ended a rest. Each is a call to look again.

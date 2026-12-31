@@ -85,10 +85,10 @@ pub use crate::target::{OtherScheme, Target, TargetScheme};
 pub use crate::tls::{TlsPeer, TlsPolicy, TlsStream};
 pub use straumr_base::WithCauses;
 pub use straumr_crypto;
-/// What an [`HandshakeError::Socks`] says, by the version of the protocol.
-pub use straumr_diagnostics::{Socks4Reply, Socks5Reply, SocksReply};
 /// Which sockets a [`Dial`] is for.
 pub use straumr_http::Driver;
+/// What an [`HandshakeError::Socks`] says, by the version of the protocol.
+pub use straumr_http::model::{Socks4Reply, Socks5Reply, SocksReply};
 /// Whose failure an [`RouteError::Dial`] is.
 pub use straumr_http::socket::DialError;
 /// What a time limit or a clock given to this crate is made of.
@@ -102,3 +102,7 @@ pub use url::Url;
 
 #[cfg(feature = "pac")]
 pub use crate::tuning::{PacScriptTuning, PacTuning};
+
+pub mod telemetry;
+
+pub mod model;

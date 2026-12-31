@@ -2,11 +2,11 @@
 //! answer travels beside the error to whoever reports it: neither the kind of
 //! an error nor what is behind it tells the client's connection from a database
 //! of the application's.
+pub use crate::model::ServerPhase as Phase;
 use crate::time::{Budget, Halt, Transfer};
 use crate::{FinalStatus, HttpRule};
 use std::{error::Error, fmt, io, sync::Arc};
 use straumr_base::{Known, Shown};
-pub use straumr_diagnostics::ServerPhase as Phase;
 #[cfg(feature = "web")]
 use straumr_http_core::h2::conn::{ConnError, Rejection, ResetCause};
 use straumr_time::lasting;
@@ -519,7 +519,8 @@ pub enum FailureCause {
     Transport,
     /// TLS with the client failed, and how. The error beside it says it in full. A
     /// transport that was cut off is [`Transport`](Self::Transport).
-    Tls(straumr_diagnostics::TlsFailure),
+    #[cfg(feature = "tls")]
+    Tls(straumr_tls::model::TlsFailure),
     /// The application's own: the error of a handler, a reply that cannot be
     /// sent, or a reply's body whose source failed, had another length or was
     /// silent for too long. Whatever code that has taken the connection over
@@ -536,24 +537,6 @@ impl From<HttpRule> for FailureCause {
     }
 }
 impl FailureCause {
-    pub(crate) fn diagnostic(&self) -> straumr_diagnostics::ServerCause {
-        use straumr_diagnostics::ServerCause;
-        match self {
-            Self::Timeout => ServerCause::Timeout,
-            Self::Peer(HttpRule::OverLimit(_)) | Self::Limit => ServerCause::Limit,
-            Self::Peer(_) => ServerCause::Malformed,
-            #[cfg(feature = "web")]
-            Self::Http2(_) => ServerCause::Http2,
-            Self::Content => ServerCause::Content,
-            Self::Cancelled(_) => ServerCause::Cancelled,
-            Self::Transport => ServerCause::Transport,
-            Self::Tls(failure) => ServerCause::Tls(*failure),
-            Self::Application => ServerCause::Application,
-            Self::Internal => ServerCause::Internal,
-            Self::Invariant => ServerCause::Invariant,
-        }
-    }
-
     /// What an operation on the client's connection said.
     pub(crate) fn wire(error: &io::Error) -> Self {
         // The client may cancel a request, with whatever code.
@@ -615,8 +598,6 @@ impl fmt::Display for ConnectionError {
             Phase::Linger => "the connection was not closed properly",
             Phase::Connection => "the time of the connection was up",
             Phase::Upgrade => "the upgraded connection failed",
-            // `Phase` belongs to straumr-diagnostics and can grow there.
-            _ => "the connection failed",
         })
     }
 }
@@ -724,7 +705,7 @@ where
 /// conversion from an [`io::Error`] on purpose: each place that has one says
 /// where it comes from.
 #[cfg_attr(test, derive(Debug))]
-pub(crate) struct Failed(Report);
+pub(crate) struct Failed(Box<Report>);
 
 /// The read-only view of a failure. Only an origin can construct a Failed.
 #[cfg_attr(test, derive(Debug))]
@@ -775,11 +756,11 @@ impl Recorded {
         self.2.told()
     }
     pub fn restore(self) -> Failed {
-        Failed(Report {
+        Failed(Box::new(Report {
             phase: self.0,
             cause: self.1,
             error: self.2.map(Kept::into_error),
-        })
+        }))
     }
 }
 
@@ -795,12 +776,12 @@ impl Failed {
         Self::halt(cause, Halt::Lost(error))
     }
     fn halt(cause: FailureCause, error: Halt) -> Self {
-        Self(Report {
+        Self(Box::new(Report {
             phase: (cause == FailureCause::Cancelled(Cancelled::ConnectionDeadline))
                 .then_some(Phase::Connection),
             cause,
             error,
-        })
+        }))
     }
     /// From an operation on the client's connection.
     pub fn wire(error: io::Error) -> Self {
@@ -820,14 +801,12 @@ impl Failed {
     pub fn internal(error: io::Error) -> Self {
         Self::new(FailureCause::Internal, error)
     }
-    pub fn at(self, phase: Phase) -> Self {
+    pub fn at(mut self, phase: Phase) -> Self {
         if self.phase == Some(Phase::Connection) {
             return self;
         }
-        Self(Report {
-            phase: Some(phase),
-            ..self.0
-        })
+        self.0.phase = Some(phase);
+        self
     }
     /// Pin the phase in which this ended the connection. If its time was up,
     /// that is the phase, whatever it was doing.

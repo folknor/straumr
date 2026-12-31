@@ -20,10 +20,10 @@ fn refused() -> Error {
 #[test]
 fn a_failure_of_this_side_is_told_to_the_peer_as_an_internal_error() {
     use super::{ExporterFault, InternalFault, Mismatch, TlsLimit};
+    use crate::model::{TlsFailureClass as Class, TlsWorkerFailure};
     use crate::signature_registry::AlgorithmId;
     use crate::tls::{ProtocolFault, SignerFailure, VerifierUnavailable, VersionFault};
     use straumr_crypto::{mldsa, rng::RngError, rsa};
-    use straumr_diagnostics::{TlsFailureClass as Class, TlsWorkerFailure};
 
     let scheme = SignatureScheme::RSA_PSS_RSAE_SHA256;
     let all = [
@@ -180,15 +180,16 @@ fn an_alert_of_the_peer_is_marked_and_nothing_else_is() {
 #[test]
 fn the_diagnostics_tell_whose_failure_it_was() {
     use super::{InternalFault, Mismatch, TlsLimit};
+    use crate::model::TlsFailure as F;
+    use crate::tls::CertificateRejection;
     use crate::tls::SignerFailure;
-    use straumr_diagnostics::{
-        CertificateRejection, Level, TlsFailure as F, TlsFailureLimit, TlsMismatch,
-    };
+    use straumr_diagnostics::Level;
+
     let signer = Error::SignerFailed(SignerFailure::new(std::io::Error::other("no token")));
     for (error, expected, level) in [
         (
             Error::AlertReceived(A::UnknownCa),
-            F::PeerAlert(straumr_diagnostics::TlsAlertCode(48)),
+            F::PeerAlert(crate::tls::AlertDescription::UnknownCa),
             Level::Debug,
         ),
         (
@@ -203,17 +204,17 @@ fn the_diagnostics_tell_whose_failure_it_was() {
         ),
         (
             Error::NothingInCommon(Mismatch::Group),
-            F::NothingInCommon(TlsMismatch::Group),
+            F::NothingInCommon(Mismatch::Group),
             Level::Debug,
         ),
         (
             Error::NoApplicationProtocol,
-            F::NothingInCommon(TlsMismatch::Protocol),
+            F::NoApplicationProtocol,
             Level::Debug,
         ),
         (
             Error::Limit(TlsLimit::ClientHello),
-            F::Limit(TlsFailureLimit::ClientHello),
+            F::Limit(TlsLimit::ClientHello),
             Level::Debug,
         ),
         (Error::Truncated, F::Truncated, Level::Debug),
@@ -235,10 +236,11 @@ fn the_diagnostics_tell_whose_failure_it_was() {
 #[test]
 fn the_kind_of_an_io_error_blames_no_peer_for_this_side() {
     use super::Mismatch;
+    use crate::model::TlsFailureClass;
     use crate::tls::{SignerFailure, VerifierUnavailable};
     use std::io::ErrorKind::{InvalidData, Other, UnexpectedEof};
     use straumr_crypto::rng::RngError;
-    use straumr_diagnostics::{Level, TlsFailureClass};
+    use straumr_diagnostics::Level;
     for (error, kind) in [
         (Error::Truncated, UnexpectedEof),
         (Error::AlertReceived(A::CloseNotify), InvalidData),
@@ -285,7 +287,7 @@ fn unsupported_scheme_names_known_codes() {
 #[test]
 fn local_failures_keep_their_alerts() {
     use super::{ExporterFault as E, InternalFault as I};
-    use straumr_diagnostics::{TlsFailure, TlsFailureClass};
+    use crate::model::{TlsFailure, TlsFailureClass};
     for (error, code) in [
         (Error::Internal(I::HandshakeState), 80),
         (Error::Internal(I::RecordEpoch), 80),
@@ -536,8 +538,8 @@ fn descriptions_preserve_wire_codes() {
 #[test]
 fn refused_offers_keep_retry_and_first_share_details() {
     use super::{OfferRefused, RetryRequest};
+    use crate::model::TlsFailure;
     use crate::tls::{NamedGroup, Offer};
-    use straumr_diagnostics::{TlsFailure, TlsRetry};
     let group = NamedGroup::X25519;
     let refusal = |shares, retry| {
         Error::OfferRefused(OfferRefused::new(
@@ -567,11 +569,11 @@ fn refused_offers_keep_retry_and_first_share_details() {
     assert!(matches!(
         cookie.diagnostic(),
         TlsFailure::OfferRefused {
-            retry: Some(TlsRetry::Cookie),
+            retry: Some(crate::tls::RetryRequest::Cookie),
             ..
         }
     ));
     assert!(
-        matches!(requested.diagnostic(), TlsFailure::OfferRefused {retry: Some(TlsRetry::Group { group: code, cookie: true }),..} if code.0 == group.codepoint())
+        matches!(requested.diagnostic(), TlsFailure::OfferRefused {retry: Some(crate::tls::RetryRequest::Group { group: code, cookie: true }),..} if code == group)
     );
 }

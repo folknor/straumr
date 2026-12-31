@@ -126,6 +126,7 @@ defaults, explicitly keep `public-suffix` to block wildcards such as `*.co.uk`. 
 | [straumr-http-core](crates/straumr-http-core) | HTTP/1.1 and HTTP/2 grammar and sans-IO engines shared by the client and server |
 | [straumr-time](crates/straumr-time) | Timeout and deadline rules shared by the stack, plus a blocking timed socket |
 | [straumr-diagnostics](crates/straumr-diagnostics) | Structured events from the networking crates, for an observer or the `log` crate |
+| [straumr-host](crates/straumr-host) | Named threads, child process supervision and reaping |
 | [straumr-base](crates/straumr-base) | The printing of an error with its causes, and what else the other crates share |
 
 ## Guides

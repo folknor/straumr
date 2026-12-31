@@ -187,8 +187,8 @@ fn an_undated_stapled_crl_vouches_for_nobody() {
     let s = Stapling::new(b"undated-crl-ca");
     let undetermined = || {
         Fault::at(Reason::RevocationUndetermined, crate::tls::ChainIndex(0)).with_skips([(
-            straumr_diagnostics::TlsCrl::Stapled,
-            straumr_diagnostics::CrlRejection::MissingNextUpdate,
+            crate::model::TlsCrl::Stapled,
+            crate::model::CrlRejection::MissingNextUpdate,
         )])
     };
     let revoked = || Fault::at(Reason::Revoked, crate::tls::ChainIndex(0));

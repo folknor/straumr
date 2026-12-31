@@ -50,7 +50,7 @@ pub enum BypassProblem {
 #[derive(Clone, PartialEq, Eq)]
 pub struct SkippedBypass {
     /// Zero-based among nonblank entries, including unreadable ones and directives.
-    pub index: straumr_diagnostics::BypassIndex,
+    pub index: crate::model::BypassIndex,
     pub reason: BypassProblem,
     text: String,
 }
@@ -170,7 +170,7 @@ impl Bypass {
         {
             let Some(entry) = entry.map(str::trim) else {
                 list.skipped.push(SkippedBypass {
-                    index: straumr_diagnostics::BypassIndex::new(index),
+                    index: crate::model::BypassIndex::new(index),
                     reason: BypassProblem::Unreadable,
                     text: String::new(),
                 });
@@ -182,7 +182,7 @@ impl Bypass {
                 match parse(entry, dialect) {
                     Ok(rule) => list.rules.push(rule),
                     Err(reason) => list.skipped.push(SkippedBypass {
-                        index: straumr_diagnostics::BypassIndex::new(index),
+                        index: crate::model::BypassIndex::new(index),
                         text: entry.into(),
                         reason,
                     }),
@@ -198,17 +198,17 @@ impl Bypass {
         &self.skipped
     }
     /// For whoever takes the list into use. Whoever only reads one has [`Self::skipped`].
-    pub(crate) fn report_skipped(&self, list: straumr_diagnostics::ProxyBypassList) {
+    pub(crate) fn report_skipped(&self, list: crate::model::ProxyBypassList) {
         for event in self.skip_events(list) {
             straumr_diagnostics::report!(event);
         }
     }
     pub(crate) fn skip_events(
         &self,
-        list: straumr_diagnostics::ProxyBypassList,
-    ) -> impl Iterator<Item = straumr_diagnostics::Event> {
+        list: crate::model::ProxyBypassList,
+    ) -> impl Iterator<Item = crate::telemetry::Event> {
         self.skipped.iter().map(
-            move |entry| straumr_diagnostics::Event::ProxyBypassEntrySkipped {
+            move |entry| crate::telemetry::Event::ProxyBypassEntrySkipped {
                 list,
                 reversed: self.reversed,
                 index: entry.index,

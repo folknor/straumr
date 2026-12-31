@@ -168,7 +168,7 @@ pub enum Polled<T> {
     Closed,
 }
 
-pub(crate) type Id = straumr_diagnostics::ConnectionId;
+pub(crate) type Id = straumr_base::ids::ConnectionId;
 
 pub(crate) fn fresh_id() -> Id {
     Id::next()

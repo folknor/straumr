@@ -433,10 +433,10 @@ impl Capacity {
         self.last_word.upgrade().unwrap_or_default()
     }
     /// A request has begun. Returns its one-based ordinal.
-    pub(super) fn begun(&self) -> straumr_diagnostics::RequestOrdinal {
+    pub(super) fn begun(&self) -> crate::model::RequestOrdinal {
         let mut shared = self.lock();
         shared.requests += 1;
-        straumr_diagnostics::RequestOrdinal::new(shared.requests.try_into().unwrap())
+        crate::model::RequestOrdinal::new(shared.requests.try_into().unwrap())
     }
     /// Whether a request has begun.
     pub(super) fn served(&self) -> bool {
@@ -872,12 +872,12 @@ impl Line {
             earlier: None,
             failure: Error::invariant().diagnostic(),
         });
-        straumr_diagnostics::report!(straumr_diagnostics::Event::HttpConnectionRetired {
+        straumr_diagnostics::report!(crate::telemetry::Event::HttpConnectionRetired {
             connection: self.cap.connection,
             protocol: match self.protocol {
-                Protocol::Http1 => straumr_diagnostics::HttpRetiredProtocol::Http1,
-                Protocol::Http2 => straumr_diagnostics::HttpRetiredProtocol::Http2 {
-                    last_goaway: closed.code.map(straumr_diagnostics::H2ErrorCode),
+                Protocol::Http1 => crate::model::HttpRetiredProtocol::Http1,
+                Protocol::Http2 => crate::model::HttpRetiredProtocol::Http2 {
+                    last_goaway: closed.code.map(crate::model::H2ErrorCode),
                 },
             },
             requests: closed.requests,
@@ -904,7 +904,7 @@ impl Drop for Line {
         let gone = Error::new(crate::Reason::Local(kind));
         let ending = Ending {
             failure: if std::thread::panicking() {
-                straumr_diagnostics::HttpFailure::TaskPanicked
+                crate::model::HttpFailure::TaskPanicked
             } else {
                 gone.diagnostic()
             },

@@ -100,7 +100,7 @@ pub(super) fn check(key: &RsaPrivateKey, rng: &mut impl RngCore) -> Result<(), E
     if key.public.is_root(&m, &c) {
         Ok(())
     } else {
-        straumr_diagnostics::report!(straumr_diagnostics::Event::RsaFault { recovered: false });
+        straumr_diagnostics::report!(crate::telemetry::Event::RsaFault { recovered: false });
         Err(Error::SelfCheck)
     }
 }
@@ -162,7 +162,7 @@ pub(super) fn raw_private_checked(
             Err(super::SignError::SelfCheck)
         }
     });
-    straumr_diagnostics::report!(straumr_diagnostics::Event::RsaFault {
+    straumr_diagnostics::report!(crate::telemetry::Event::RsaFault {
         recovered: result.is_ok(),
     });
     result

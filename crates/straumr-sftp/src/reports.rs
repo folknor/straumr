@@ -10,9 +10,9 @@
 use std::task::{Context, Poll};
 
 use straumr_base::Signal;
+use straumr_base::ids::SessionId;
 #[cfg(feature = "tokio")]
 use straumr_base::wakers::{CallerWaker, wake_all};
-use straumr_diagnostics::SessionId;
 
 use crate::error::PipeFailure;
 use crate::locks::ReportsLock;
@@ -59,7 +59,7 @@ impl Report {
             .as_io()
             .and_then(straumr_time::ended_by)
             .map_or_else(|| source.kind(), std::io::Error::kind);
-        straumr_diagnostics::report!(straumr_diagnostics::Event::SftpPipeFailed {
+        straumr_diagnostics::report!(crate::telemetry::Event::SftpPipeFailed {
             session: self.session,
             op: self.failure.operation,
             kind,

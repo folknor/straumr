@@ -32,7 +32,7 @@ fn a_message_is_one_line_and_does_not_repeat_its_source() {
         },
         Error::WorkerSpawn {
             session: None,
-            role: straumr_diagnostics::ThreadRole::Read,
+            role: straumr_host::ThreadRole::Read,
             source: cause(),
         },
         Error::Local {

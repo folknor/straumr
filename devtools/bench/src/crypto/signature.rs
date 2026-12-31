@@ -31,7 +31,7 @@ use straumr_crypto::mldsa::{ParameterSet, PrivateKey as MlDsaPrivateKey};
 use straumr_crypto::rng::RngCore as _;
 use straumr_crypto::rng::{EntropySource, OsRng, RngError};
 use straumr_crypto::rsa::RsaPrivateKey;
-use straumr_diagnostics::Event;
+use straumr_diagnostics::EventRef;
 use straumr_tls::signature_registry::{Use, find_by_tls_scheme};
 use straumr_tls::tls::{
     HandshakeSigner as _, LocalSigner, ProtocolVersion, SignProgress, SigningKey,
@@ -157,8 +157,8 @@ fn slot(i: u64, of: usize) -> usize {
 /// another thread, and did without it.
 static BUSY: AtomicU64 = AtomicU64::new(0);
 
-fn count_busy(event: Event) {
-    if matches!(event, Event::RsaBlindingCacheBusy) {
+fn count_busy(event: &EventRef<'_>) {
+    if *event == straumr_crypto::telemetry::Event::RsaBlindingCacheBusy {
         BUSY.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -285,7 +285,7 @@ pub(super) fn signature(args: &mut Args, report: &mut Report, markers: &Markers)
     }
     let rsa = matches!(kind, Kind::Rsa);
     if rsa {
-        observe(count_busy)?;
+        observe(|e| count_busy(&e))?;
     }
     let signing = Signing::new(key)?;
     if signing.scheme.codepoint() != expected {

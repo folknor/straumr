@@ -2,8 +2,8 @@
 use super::*;
 use crate::Origin;
 #[cfg(all(feature = "pac", any(test, not(any(windows, target_os = "macos")))))]
-use straumr_diagnostics::DiscoveryStage;
-use straumr_diagnostics::{
+use crate::model::DiscoveryStage;
+use crate::model::{
     DiscoveryCause, ProxyLookupFailure as Lookup, ProxySettingsFailure as Failure,
     ProxySettingsOrigin,
 };
@@ -165,9 +165,7 @@ impl PacFailureCause {
                 Fetch::Location => Why::Location,
                 Fetch::Deadline => Why::Deadline,
                 Fetch::File(_) => Why::File,
-                Fetch::Status(code) => {
-                    Why::Status(straumr_diagnostics::HttpStatusCode(code.as_u16()))
-                }
+                Fetch::Status(code) => Why::Status(crate::model::HttpStatusCode(code.as_u16())),
                 Fetch::Redirect { .. } => Why::Redirect,
                 Fetch::ContentCoding | Fetch::TooLong => Why::Content,
                 Fetch::Http(_) => Why::Http,

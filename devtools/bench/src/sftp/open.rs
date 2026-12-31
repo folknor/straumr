@@ -26,9 +26,9 @@ use straumr_bench::procfs::threads_named;
 /// The thread of the blocking driver that reads the replies. Both this module
 /// and the idle workload check live counts before shutdown, so a driver that
 /// gives its threads other roles is noticed.
-const READER: straumr_diagnostics::ThreadRole = straumr_diagnostics::ThreadRole::Read;
+const READER: straumr_host::ThreadRole = straumr_host::ThreadRole::Read;
 /// And for the one that reads what the process says.
-pub(super) const WORKER: straumr_diagnostics::ThreadRole = straumr_diagnostics::ThreadRole::Stderr;
+pub(super) const WORKER: straumr_host::ThreadRole = straumr_host::ThreadRole::Stderr;
 
 /// Any error, as the instruments report it.
 pub(super) fn say(error: impl std::error::Error) -> Failure {

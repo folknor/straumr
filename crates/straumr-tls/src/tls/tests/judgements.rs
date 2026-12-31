@@ -1,6 +1,9 @@
 //! What the diagnostics say about a peer: that it was refused once and in the words of the
 //! error, and the details by the numbers of their judgement and search.
 use super::options::*;
+use crate::model::{CrlRejection, TlsCrl, TlsRole};
+use crate::telemetry::Event;
+use crate::tls::CertificateRejection as Cause;
 use crate::tls::pair::run;
 use crate::tls::refusal::expect::*;
 use crate::tls::{
@@ -11,8 +14,7 @@ use crate::tls::{
 };
 use crate::x509::CertSigner;
 use alloc::{sync::Arc, vec, vec::Vec};
-use straumr_diagnostics::{CertificateRejection as Cause, CrlRejection, Event, TlsCrl, TlsRole};
-use straumr_test_support::observed;
+use straumr_test_support::observed_as;
 
 const V12: ProtocolVersion = ProtocolVersion::TLSv1_2;
 const V13: ProtocolVersion = ProtocolVersion::TLSv1_3;
@@ -28,7 +30,7 @@ fn refused_once<'a>(events: &'a [Event], role: TlsRole, error: &Error) -> &'a [E
         judgement: number,
         role,
         cause: refusal.reason().diagnostic(),
-        alert: straumr_diagnostics::TlsAlertCode(refusal.alert().as_u8()),
+        alert: refusal.alert(),
         index: refusal.position(),
         ocsp_index: refusal.ocsp_position(),
     };
@@ -41,7 +43,7 @@ fn refused_once<'a>(events: &'a [Event], role: TlsRole, error: &Error) -> &'a [E
 }
 
 #[track_caller]
-fn judgement_of(event: &Event) -> straumr_diagnostics::JudgementId {
+fn judgement_of(event: &Event) -> straumr_base::ids::JudgementId {
     match *event {
         Event::TlsCertificateRejected { judgement, .. }
         | Event::TlsCrlSkipped { judgement, .. }
@@ -158,7 +160,8 @@ fn each_kind_of_refusal_of_a_server_is_told_once() {
             ),
         ];
         for (what, client, server, expected) in cases {
-            let ((result, _), events) = observed(|| connect(client, server));
+            let ((result, _), events) =
+                observed_as::<crate::telemetry::Event, _>(|| connect(client, server));
             let error = result.unwrap_err();
             refused_once(&events, TlsRole::Client, &error);
             let Some(Event::TlsPeerRefused { cause, .. }) = events.last() else {
@@ -171,7 +174,8 @@ fn each_kind_of_refusal_of_a_server_is_told_once() {
         let asked = good().certificate_verifier(says(VerifierError::unavailable("broken")));
         let internal = good().certificate_verifier(says(AlertDescription::InternalError));
         for (client, fails) in [(accepted, false), (asked, true), (internal, true)] {
-            let ((result, _), events) = observed(|| connect(client, &plain));
+            let ((result, _), events) =
+                observed_as::<crate::telemetry::Event, _>(|| connect(client, &plain));
             assert_eq!(result.is_err(), fails);
             assert_eq!(events, []);
         }
@@ -210,7 +214,7 @@ fn a_list_that_is_refused_unread_is_told_once() {
                 .identity(sent(false).clone())
                 .build()
                 .unwrap();
-            let (out, events) = observed(|| {
+            let (out, events) = observed_as::<crate::telemetry::Event, _>(|| {
                 let mut client = Connection::client(&client).unwrap();
                 run(&mut client, &mut Connection::server(&server))
             });
@@ -221,7 +225,10 @@ fn a_list_that_is_refused_unread_is_told_once() {
             };
             assert_eq!(refused_once(&events, refuses, &error), []);
             let refusal = error.certificate().unwrap();
-            assert_eq!(refusal.reason().diagnostic(), Cause::CertificateCountLimit);
+            assert_eq!(
+                refusal.reason().diagnostic(),
+                Cause::Limit(crate::tls::PathLimit::CertificateCount)
+            );
         }
     }
 }
@@ -230,13 +237,15 @@ fn a_list_that_is_refused_unread_is_told_once() {
 #[test]
 fn a_tls12_server_without_a_certificate_is_told() {
     use crate::tls::conn::peer::ServerCertificates;
-    let (result, events) = observed(|| ServerCertificates::tls12(&[0, 0, 0]));
+    let (result, events) =
+        observed_as::<crate::telemetry::Event, _>(|| ServerCertificates::tls12(&[0, 0, 0]));
     let error = result.err().unwrap();
     assert_eq!(refused_once(&events, TlsRole::Client, &error), []);
     let refusal = error.certificate().unwrap();
     assert_eq!(refusal.reason().diagnostic(), Cause::Missing);
     // What is no list is no certificate that was refused either.
-    let (result, events) = observed(|| ServerCertificates::tls12(&[0, 0]));
+    let (result, events) =
+        observed_as::<crate::telemetry::Event, _>(|| ServerCertificates::tls12(&[0, 0]));
     assert!(result.err().unwrap().certificate().is_none());
     assert_eq!(events, []);
 }
@@ -246,7 +255,8 @@ fn a_tls12_server_without_a_certificate_is_told() {
 fn an_unreadable_stapled_crl_is_told() {
     let s = Stapling::new(b"told-crl-ca");
     let server = s.server(Some(vec![0x30, 0]));
-    let ((result, _), events) = observed(|| connect(s.client(), &server));
+    let ((result, _), events) =
+        observed_as::<crate::telemetry::Event, _>(|| connect(s.client(), &server));
     refused_once(&events, TlsRole::Client, &result.unwrap_err());
     let Some(Event::TlsPeerRefused { cause, index, .. }) = events.last() else {
         unreachable!();
@@ -270,7 +280,7 @@ fn a_refused_client_is_told_by_the_server() {
             .identity(Identity::new(vec![theirs.clone()], their_key.clone()).unwrap())
             .build()
             .unwrap();
-        let (out, events) = observed(|| {
+        let (out, events) = observed_as::<crate::telemetry::Event, _>(|| {
             let mut client = Connection::client(&client).unwrap();
             run(&mut client, &mut Connection::server(&server))
         });
@@ -292,7 +302,8 @@ fn a_refusal_that_is_used_again_has_the_number_of_its_last_judgement() {
     let server = server_builder(V13, V13, vec![leaf], key).build().unwrap();
     let connect_to = |verifier| {
         let client = verifying_client(V13, V13, ca.roots()).certificate_verifier(verifier);
-        let ((result, _), events) = observed(|| connect(client, &server));
+        let ((result, _), events) =
+            observed_as::<crate::telemetry::Event, _>(|| connect(client, &server));
         let error = result.unwrap_err();
         refused_once(&events, TlsRole::Client, &error);
         error.certificate().unwrap().clone()
@@ -349,7 +360,7 @@ fn a_judgement_with_several_searches_keeps_them_apart() {
         (client(), judging.build().unwrap()),
     ] {
         let client = client.build().unwrap();
-        let (out, events) = observed(|| {
+        let (out, events) = observed_as::<crate::telemetry::Event, _>(|| {
             let mut client = Connection::client(&client).unwrap();
             run(&mut client, &mut Connection::server(&server))
         });
@@ -361,9 +372,9 @@ fn a_judgement_with_several_searches_keeps_them_apart() {
             Event::TlsCrlSkipped {
                 judgement,
                 search,
-                list: TlsCrl::Configured(straumr_diagnostics::CrlIndex(0)),
-                child_index: Some(straumr_diagnostics::ChainIndex(0)),
-                issuer: straumr_diagnostics::IssuerOrdinal(0),
+                list: TlsCrl::Configured(crate::model::CrlIndex(0)),
+                child_index: Some(crate::model::ChainIndex(0)),
+                issuer: crate::model::IssuerOrdinal(0),
                 cause: CrlRejection::OutsideValidity,
             } => (judgement, search),
             other => panic!("{other:?}"),
@@ -375,9 +386,9 @@ fn a_judgement_with_several_searches_keeps_them_apart() {
         let expected = Event::TlsPathRejected {
             judgement,
             search: first,
-            child_index: straumr_diagnostics::ChainIndex(0),
+            child_index: crate::model::ChainIndex(0),
             anchor: true,
-            issuer: straumr_diagnostics::IssuerOrdinal(0),
+            issuer: crate::model::IssuerOrdinal(0),
             cause: Cause::RevocationUndetermined,
         };
         assert_eq!(path, expected);
@@ -400,7 +411,8 @@ fn a_skipped_list_can_be_found() {
     let skipped = |store: CrlStore, stapled| {
         let client = s.client().crls(store);
         let server = s.server(Some(stapled));
-        let ((result, _), events) = observed(|| connect(client, &server));
+        let ((result, _), events) =
+            observed_as::<crate::telemetry::Event, _>(|| connect(client, &server));
         let events = events.into_iter().filter_map(|event| match event {
             Event::TlsCrlSkipped { list, cause, .. } => Some((list, cause)),
             _ => None,
@@ -410,14 +422,8 @@ fn a_skipped_list_can_be_found() {
     let expired = CrlRejection::OutsideValidity;
     let undated = CrlRejection::MissingNextUpdate;
     let own = [
-        (
-            TlsCrl::Configured(straumr_diagnostics::CrlIndex(0)),
-            expired,
-        ),
-        (
-            TlsCrl::Configured(straumr_diagnostics::CrlIndex(2)),
-            undated,
-        ),
+        (TlsCrl::Configured(crate::model::CrlIndex(0)), expired),
+        (TlsCrl::Configured(crate::model::CrlIndex(2)), undated),
     ];
     let all = [own[0], own[1], (TlsCrl::Stapled, undated)];
     assert_eq!(
@@ -439,10 +445,7 @@ fn a_skipped_list_can_be_found() {
         skipped(store, s.crl(9)),
         (
             true,
-            vec![(
-                TlsCrl::Configured(straumr_diagnostics::CrlIndex(1)),
-                undated
-            )]
+            vec![(TlsCrl::Configured(crate::model::CrlIndex(1)), undated)]
         )
     );
 }
@@ -462,8 +465,9 @@ fn a_long_chain_of_junk_does_not_hide_the_end() {
         .identity(Identity::unchecked(chain.clone(), key))
         .build()
         .unwrap();
-    let ((result, _), events) =
-        observed(|| connect(verifying_client(V13, V13, stranger()), &server));
+    let ((result, _), events) = observed_as::<crate::telemetry::Event, _>(|| {
+        connect(verifying_client(V13, V13, stranger()), &server)
+    });
     let details = refused_once(&events, TlsRole::Client, &result.unwrap_err());
     let (last, junk) = details.split_last().unwrap();
     assert!(matches!(last, Event::TlsDetailOmitted { .. }), "{last:?}");
@@ -472,9 +476,9 @@ fn a_long_chain_of_junk_does_not_hide_the_end() {
         let Event::TlsCertificateRejected { index, cause, .. } = *event else {
             panic!("{event:?}");
         };
-        let rule = straumr_diagnostics::CertificateFault::Der(
-            straumr_diagnostics::certificate::Der::Truncated,
-        );
+        let rule = Some(crate::x509::Error::Der(
+            straumr_crypto::der::Error::Truncated,
+        ));
         assert_eq!(
             (index, cause),
             (crate::tls::ChainIndex(at + 1), Cause::Malformed(rule))
@@ -485,7 +489,7 @@ fn a_long_chain_of_junk_does_not_hide_the_end() {
     for (roots, holds) in [(ca.roots(), true), (stranger(), false)] {
         let policy = CertificatePolicy::new(roots);
         let ask = || policy.verify_server_chain(&chain, &name, &now());
-        let (result, events) = observed(ask);
+        let (result, events) = observed_as::<crate::telemetry::Event, _>(ask);
         assert_eq!(events.len(), details.len());
         let number = judgement_of(&events[0]);
         assert!(events.iter().all(|event| judgement_of(event) == number));

@@ -821,7 +821,7 @@ impl App {
                 return reply;
             }
             // diagnostics only: the layer answers for it, and `Reply::timed_out` tells the others.
-            straumr_diagnostics::report!(straumr_diagnostics::Event::ServerRequestTimeout {
+            straumr_diagnostics::report!(crate::telemetry::Event::ServerRequestTimeout {
                 stream,
                 connection
             });
@@ -1334,12 +1334,12 @@ pub struct Local {
     // Drop the socket before releasing the path owner, including on cancellation.
     _release: std::sync::mpsc::Sender<()>,
     retired: async_channel::Receiver<()>,
-    binding: straumr_diagnostics::BindingId,
+    binding: straumr_base::ids::BindingId,
 }
 #[cfg(unix)]
 impl Local {
     /// Diagnostic number for path locking and cleanup.
-    pub fn binding(&self) -> straumr_diagnostics::BindingId {
+    pub fn binding(&self) -> straumr_base::ids::BindingId {
         self.binding
     }
 
@@ -1356,8 +1356,7 @@ impl Local {
             let (ready, bound) = tokio::sync::oneshot::channel();
             let (done, retired) = async_channel::bounded::<()>(1);
             let (release, wait) = std::sync::mpsc::channel();
-            let owner =
-                straumr_diagnostics::NamedThread::new(straumr_diagnostics::ThreadRole::Reaper);
+            let owner = straumr_host::NamedThread::new(straumr_host::ThreadRole::Reaper);
             drop(owner.spawn(move || {
                 let result = super::local::bind(path).and_then(|(listener, file)| {
                     if let Err(error) = listener.set_nonblocking(true) {

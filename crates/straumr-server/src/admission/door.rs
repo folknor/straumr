@@ -5,13 +5,13 @@ use super::{
     AcceptBackoff, AdmissionQueue,
     hall::{Driver, Hall, Seat},
 };
+use crate::model::AdmissionRejection as Reason;
 use crate::{
     Admission, EventSink, ListenerError, ListenerEvent, Peer, Streak, events::Failing,
     time::Deadline,
 };
 use std::{io, sync::Arc, time::Instant};
 use straumr_base::panics::contain;
-use straumr_diagnostics::AdmissionRejection as Reason;
 use straumr_time::Reading;
 
 /// Even a socket that never gets a place must be safe to close. A connection

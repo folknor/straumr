@@ -33,10 +33,10 @@
 
 use super::error::CertificateReason;
 
+use crate::model::{CrlRejection, TlsCrl};
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use straumr_diagnostics::{CrlRejection, TlsCrl};
 
 use crate::x509::{
     CertificateRevocationList, CrlError, CrlInspection, KeyUsage, KeyUsageBit, ParseBudget, Time,
@@ -62,7 +62,7 @@ pub struct CrlStore {
 struct Entries {
     crls: Vec<AdmittedList>,
     /// Indices into `crls` by the canonical name of the issuer, in insertion order.
-    by_issuer: BTreeMap<IssuerName, Vec<straumr_diagnostics::CrlIndex>>,
+    by_issuer: BTreeMap<IssuerName, Vec<crate::model::CrlIndex>>,
 }
 
 /// Only a numbered list with readable signature parameters gets an expiry.
@@ -440,7 +440,7 @@ impl CrlStore {
         by_issuer
             .entry(stored.issuer.clone())
             .or_default()
-            .push(straumr_diagnostics::CrlIndex(crls.len()));
+            .push(crate::model::CrlIndex(crls.len()));
         crls.push(stored);
     }
 
@@ -667,12 +667,12 @@ mod tests {
                 model
                     .entry(IssuerName::from(list.issuer()))
                     .or_default()
-                    .push(straumr_diagnostics::CrlIndex(index));
+                    .push(crate::model::CrlIndex(index));
             }
             assert_eq!(model, store.entries.by_issuer);
         }
         let (own, stapled) = (
-            |i| TlsCrl::Configured(straumr_diagnostics::CrlIndex(i)),
+            |i| TlsCrl::Configured(crate::model::CrlIndex(i)),
             TlsCrl::Stapled,
         );
         for (lists, staple, expected) in [

@@ -74,6 +74,7 @@ pub enum SftpEnd {
     HostKey,
     /// SSH reported a login refusal.
     Authentication,
+    /// A session deadline expired.
     TimedOut(SftpTimeout),
     /// The transport ended after opening.
     Transport,
@@ -89,16 +90,16 @@ pub enum SftpEnd {
 
 /// The outcome code in an SFTP status reply. Unknown codes retain their number.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub struct StatusCode(u32);
+pub struct SftpStatusCode(u32);
 
 macro_rules! codes {
     ($(#[$doc:meta] $name:ident = $number:literal,)*) => {
         #[allow(non_upper_case_globals)]
-        impl StatusCode {
+        impl SftpStatusCode {
             $(#[$doc] pub const $name: Self = Self($number);)*
         }
 
-        impl std::fmt::Debug for StatusCode {
+        impl std::fmt::Debug for SftpStatusCode {
             fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 match *self {
                     $(Self::$name => f.write_str(stringify!($name)),)*
@@ -130,7 +131,7 @@ codes! {
     OpUnsupported = 8,
 }
 
-impl StatusCode {
+impl SftpStatusCode {
     /// Decode a status code from its wire number.
     pub const fn from_raw(code: u32) -> Self {
         Self(code)

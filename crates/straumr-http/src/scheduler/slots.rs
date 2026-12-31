@@ -3,12 +3,12 @@ use crate::locks::SlotsLock;
 use crate::{session::Room, *};
 use std::future::poll_fn;
 use std::{sync::Arc, task::Poll};
+use straumr_base::ids::ConnectionId;
 use straumr_base::panics::discard;
 use straumr_base::{
     RankedGuard,
     wakers::{CallerWaker, handoff},
 };
-use straumr_diagnostics::ConnectionId;
 #[cfg(test)]
 use {
     crate::session::{Entry, connection},

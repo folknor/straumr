@@ -36,7 +36,7 @@ TRUST = "docs/tls-trust.md"
 TIMEOUTS = "docs/timeouts-and-errors.md"
 # How the guides word each limit, by its name in the code. `n` is the number, `plain` the same
 # without commas, `kib` and `size` are of bytes, and `hours` of seconds.
-EVENTS = "crates/straumr-diagnostics/src/event.rs"
+EVENTS = "crates/straumr-tls/src/telemetry.rs"
 ABANDONED = "crates/straumr-tls/tests/abandoned_checks.rs"
 ROOTS = "crates/straumr-tls/src/roots.rs"
 POLICY = "crates/straumr-tls/src/tls/policy.rs"

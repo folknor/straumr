@@ -21,7 +21,7 @@ pub(crate) const SEND_BUFFER: usize = 4 * 1024 * 1024;
 pub(crate) const STDERR_TAIL: usize = 16 * 1024;
 #[test]
 fn sftp_peer_waits_longer_than_a_session_pauses() {
-    assert!(straumr_test_support::HEIR_PAUSE >= 4 * straumr_diagnostics::process::Backoff::MAX);
+    assert!(straumr_test_support::HEIR_PAUSE >= 4 * straumr_host::process::Backoff::MAX);
 }
 /// The size of the buffer from which OpenSSH log.c do_log writes a line of its log, with
 /// everything in it escaped. So a longer line is none of those, and is not looked at.

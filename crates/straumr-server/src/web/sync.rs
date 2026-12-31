@@ -90,7 +90,7 @@ impl Workers {
 
 thread_local! {
     /// The innermost [`scoped`] call of this thread that is still running.
-    static SCOPE: Cell<Option<straumr_diagnostics::ScopeId>> = const { Cell::new(None) };
+    static SCOPE: Cell<Option<straumr_base::ids::ScopeId>> = const { Cell::new(None) };
 }
 /// Leave for a chain of layers to block: it holds on the thread of the
 /// [`scoped`] or [`lend`] call that gave it, until that call returns. Moved to
@@ -101,13 +101,13 @@ thread_local! {
 /// drives a runtime of its own right there, and has the rest of the chain
 /// spawned on that, holds up this runtime as any blocking call would.
 #[derive(Clone, Copy, Default)]
-pub(crate) struct Leave(Option<straumr_diagnostics::ScopeId>);
+pub(crate) struct Leave(Option<straumr_base::ids::ScopeId>);
 /// Only the executor owns the authority to enter this scope. It lends
 /// the proof to one poll, ending before a continuation can be scheduled.
 pub(crate) struct Scope(Leave);
 impl Scope {
     pub fn new() -> Self {
-        Self(Leave(Some(straumr_diagnostics::ScopeId::next())))
+        Self(Leave(Some(straumr_base::ids::ScopeId::next())))
     }
     pub fn enter<T>(&mut self, call: impl FnOnce() -> T) -> T {
         lend(self.0, call)
@@ -131,7 +131,7 @@ pub(crate) fn scoped<T>(call: impl FnOnce(Leave) -> T) -> T {
 /// Let this thread block for whoever has this leave. No other may have it at
 /// the same time.
 fn lend<T>(leave: Leave, call: impl FnOnce() -> T) -> T {
-    struct Restore(Option<straumr_diagnostics::ScopeId>, PhantomData<*const ()>);
+    struct Restore(Option<straumr_base::ids::ScopeId>, PhantomData<*const ()>);
     impl Drop for Restore {
         fn drop(&mut self) {
             SCOPE.set(self.0);

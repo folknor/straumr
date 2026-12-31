@@ -1,6 +1,6 @@
 //! Handshake polling and verifier jobs.
 use super::*;
-use straumr_diagnostics::TlsWorkerFailure;
+use crate::model::TlsWorkerFailure;
 
 /// The share of a turn that one poll of a handshake may take: how many steps it has begun or gone
 /// on with. Every poll has all of it, whatever the one before was waiting for.

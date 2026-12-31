@@ -44,7 +44,7 @@ fn reaped_without_another_thread() {
             .unwrap()
             .spawn(
                 &mut command,
-                straumr_diagnostics::ProcessOwner::SftpSession(pipes.shared.session),
+                straumr_host::ProcessOwner::SftpSession(pipes.shared.session),
                 None,
             )
             .unwrap();
@@ -124,7 +124,7 @@ fn pipes_of(
         .unwrap()
         .spawn(
             &mut command,
-            straumr_diagnostics::ProcessOwner::SftpSession(pipes.shared.session),
+            straumr_host::ProcessOwner::SftpSession(pipes.shared.session),
             None,
         )
         .unwrap();
@@ -253,7 +253,7 @@ fn an_earlier_stderr_error_survives_a_broken_input_pipe() {
     let process = pipes.process.as_ref().unwrap();
     assert_eq!(
         crate::process::record(&process.stderr, &[], Err(io::ErrorKind::Other.into()),),
-        straumr_diagnostics::process::output::CollectionStep::Stop
+        straumr_host::process::output::CollectionStep::Stop
     );
     let write = PipeFailure::untold(PipeOp::WriteInput, io::ErrorKind::BrokenPipe.into());
     pipes.shared.fail(Some(write), |_| {});

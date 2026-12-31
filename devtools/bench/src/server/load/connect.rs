@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use straumr_bench::figure::field;
-use straumr_diagnostics::Event;
+use straumr_diagnostics::{Event, EventRef};
 use straumr_server::web::App;
 use straumr_server::{BodyLimit, FinalStatus, ListenerEvent, Method, Response};
 
@@ -33,22 +33,30 @@ static EVICTED: AtomicU64 = AtomicU64::new(0);
 static TROUBLES: AtomicU64 = AtomicU64::new(0);
 static TROUBLE: OnceLock<Event> = OnceLock::new();
 
-fn hear(event: Event) {
-    match event {
-        Event::ServerEvicted { .. } => {
+fn hear(event: EventRef<'_>) {
+    use straumr_server::telemetry::Event as Server;
+    if event == straumr_crypto::telemetry::Event::RsaBlindingCacheBusy
+        || event
+            .get::<straumr_diagnostics::ReportsOmitted>()
+            .is_some_and(|r| r.source == "listener")
+    {
+        return;
+    }
+    match event.get() {
+        Some(Server::ServerEvicted { .. }) => {
             EVICTED.fetch_add(1, Relaxed);
         }
         // The last is of an RSA key that two handshakes have at once.
-        Event::ServerListening { .. }
-        | Event::ServerAccepted { .. }
-        | Event::ServerTlsEstablished { .. }
-        | Event::ServerEventsDropped { .. }
-        | Event::ServerStopping { forced: false, .. }
-        | Event::ServerDrained { survivors: 0, .. }
-        | Event::RsaBlindingCacheBusy => {}
-        trouble => {
+        Some(
+            Server::ServerListening { .. }
+            | Server::ServerAccepted { .. }
+            | Server::ServerTlsEstablished { .. }
+            | Server::ServerStopping { forced: false, .. }
+            | Server::ServerDrained { survivors: 0, .. },
+        ) => {}
+        _ => {
             TROUBLES.fetch_add(1, Relaxed);
-            let _first = TROUBLE.set(trouble);
+            let _first = TROUBLE.set(event.retain());
         }
     }
 }

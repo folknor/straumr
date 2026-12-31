@@ -21,7 +21,7 @@ use std::{
     net::SocketAddr,
     sync::{Arc, OnceLock, Weak},
 };
-use straumr_diagnostics::{Socks5Reply, SocksReply};
+use straumr_http::model::{Socks5Reply, SocksReply};
 use straumr_http::{DialContext, DialOptions};
 use straumr_time::{Clock, Cutoff};
 
@@ -76,7 +76,7 @@ impl Choice {
 #[derive(Clone)]
 pub(crate) struct Candidate<'a> {
     pub route: &'a Route,
-    position: straumr_diagnostics::RoutePosition,
+    position: crate::model::RoutePosition,
     choice: Choice,
     pub compares_tunnels: bool,
 }
@@ -95,8 +95,8 @@ impl<'a> Candidate<'a> {
                     Route::Direct => false,
                     Route::Proxy(p) => through(i, p, &choice),
                 };
-                let position = straumr_diagnostics::RoutePosition::new(i, routes.len())
-                    .expect("enumerated route");
+                let position =
+                    crate::model::RoutePosition::new(i, routes.len()).expect("enumerated route");
                 Self {
                     route,
                     choice,
@@ -106,11 +106,8 @@ impl<'a> Candidate<'a> {
             })
             .collect()
     }
-    fn place(
-        &self,
-        connection: straumr_diagnostics::ClientConnection,
-    ) -> straumr_diagnostics::ProxyRoute {
-        straumr_diagnostics::ProxyRoute {
+    fn place(&self, connection: straumr_base::ids::ClientConnection) -> crate::model::ProxyRoute {
+        crate::model::ProxyRoute {
             connection,
             position: self.position,
             proxy: match self.route {
@@ -325,27 +322,25 @@ impl<T> FirstTrust<T> {
                 Arc::clone(slot.get_or_insert_with(Default::default))
             };
             let mut original = None;
-            let mut events = straumr_diagnostics::PendingEvents::default();
-            let result = attempt.get_or_init(|| {
-                if self.value.get().is_some() {
-                    return Ok(());
-                }
-                let (made, told) = straumr_diagnostics::gather(&load);
-                events = told;
-                match made {
-                    Ok(value) => {
-                        drop(self.value.set(value));
-                        Ok(())
+            // A logger may need this connector itself. Publish first.
+            let result = straumr_diagnostics::told_after(|| {
+                attempt.get_or_init(|| {
+                    if self.value.get().is_some() {
+                        return Ok(());
                     }
-                    Err(error) => {
-                        let shared = copy_trust_error(&error);
-                        original = Some(error);
-                        Err(shared)
+                    match load() {
+                        Ok(value) => {
+                            drop(self.value.set(value));
+                            Ok(())
+                        }
+                        Err(error) => {
+                            let shared = copy_trust_error(&error);
+                            original = Some(error);
+                            Err(shared)
+                        }
                     }
-                }
+                })
             });
-            // A logger may need this connector itself.
-            events.deliver();
             if let Err(error) = result {
                 return Err(original.unwrap_or_else(|| copy_trust_error(error)));
             }
@@ -379,16 +374,14 @@ impl ProxyConnector {
     /// hands out clones of it.
     pub fn shared() -> Self {
         static SHARED: OnceLock<ProxyConnector> = OnceLock::new();
-        let mut events = straumr_diagnostics::PendingEvents::default();
-        let shared = SHARED.get_or_init(|| {
-            let make = || ProxyConnector::new(Resolver::default());
-            let (made, told) = straumr_diagnostics::gather(make);
-            events = told;
-            made
-        });
-        // Not in there: a logger can want this one for its lookup.
-        events.deliver();
-        shared.clone()
+        if let Some(shared) = SHARED.get() {
+            return shared.clone();
+        }
+        // A logger can want this one for its own lookup.
+        straumr_diagnostics::told_after(|| {
+            SHARED.get_or_init(|| ProxyConnector::new(Resolver::default()))
+        })
+        .clone()
     }
 
     /// The same as [`Self::shared`], with the trust of this machine for proxies, origins and
@@ -783,15 +776,13 @@ impl ProxyConnector {
         }
         // A losing route may own the next lookup permit or root load. Let the
         // search drop every such claim before a synchronous logger can join it.
-        let (tunnel, events) = straumr_diagnostics::gather(|| {
+        let tunnel = straumr_diagnostics::told_after(|| {
             future::block_on(self.tunnel(
                 target,
                 Driver::Blocking,
                 crate::StreamKind::BlockingSocket,
             ))
-        });
-        events.deliver();
-        let tunnel = tunnel?;
+        })?;
         let way = tunnel.way.clone();
         let blocking = tunnel.into_blocking();
         self.report(target, way.blocking(blocking))
@@ -853,7 +844,7 @@ impl ProxyConnector {
         target: &Target,
         end: &Cutoff,
         limit: TimeLimit,
-        connection: Option<straumr_diagnostics::ClientConnection>,
+        connection: Option<straumr_base::ids::ClientConnection>,
     ) -> Connected<Vec<Route>> {
         let lookup = async {
             self.resolver
@@ -895,7 +886,7 @@ impl ProxyConnector {
     /// `attempt` is what asks, if others can poll it while it has the turn.
     pub(crate) async fn admit(
         &self,
-        route: straumr_diagnostics::ProxyRoute,
+        route: crate::model::ProxyRoute,
         key: &Key,
         attempt: Option<Weak<dyn Helped>>,
     ) -> crate::HandshakeResult<Permit> {
@@ -939,17 +930,20 @@ mod tests {
     fn first_trust_waiter_shares_failure() {
         let shared = FirstTrust::<usize>::new();
         std::thread::scope(|scope| {
-            let first = scope.spawn(|| {
+            // Wait for the first caller to enter the initializer. Seeing the
+            // attempt in the slot alone does not establish who won get_or_init.
+            let (loading, started) = std::sync::mpsc::channel();
+            let shared = &shared;
+            let first = scope.spawn(move || {
                 shared.get(|| {
+                    loading.send(()).unwrap();
                     while Arc::strong_count(shared.attempt.lock().as_ref().unwrap()) < 3 {
                         std::thread::yield_now();
                     }
                     Err(straumr_tls::RootsError::NoSource.into())
                 })
             });
-            while shared.attempt.lock().is_none() {
-                std::thread::yield_now();
-            }
+            started.recv().unwrap();
             let second = shared.get(|| panic!("duplicate load"));
             for error in [second.unwrap_err(), first.join().unwrap().unwrap_err()] {
                 assert!(matches!(

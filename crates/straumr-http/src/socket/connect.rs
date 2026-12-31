@@ -7,7 +7,7 @@ use straumr_time::tcp::{Keepalive, no_family};
 #[cfg(feature = "tokio")]
 use tokio_util::compat::TokioAsyncReadCompatExt;
 
-use straumr_diagnostics::{SocketFailure, SocketOperation as Op};
+use crate::model::{SocketFailure, SocketOperation as Op};
 
 use super::{
     DialError,
@@ -119,9 +119,9 @@ async fn with_a_port<S, F: Future<Output = Result<S, Fault>>>(
                         kind: e.kind(),
                         cleanup: None,
                     });
-                    straumr_diagnostics::report!(straumr_diagnostics::Event::HttpPortRejected {
+                    straumr_diagnostics::report!(crate::telemetry::Event::HttpPortRejected {
                         attempt: at,
-                        port_attempt: straumr_diagnostics::PortAttempt::new(
+                        port_attempt: crate::model::PortAttempt::new(
                             std::num::NonZeroUsize::new(super::tuning::PORT_TRIES.get() - left)
                                 .unwrap()
                         ),
@@ -455,13 +455,11 @@ mod tests {
         ] {
             let mut made = 0;
             let at = crate::socket::AddressAttempt {
-                connection: straumr_diagnostics::ClientConnection::next(
+                connection: straumr_base::ids::ClientConnection::next(
                     crate::ClientPurpose::Application,
                 ),
-                race: straumr_diagnostics::RaceId::next(),
-                ordinal: straumr_diagnostics::AddressOrdinal::new(
-                    std::num::NonZeroUsize::new(2).unwrap(),
-                ),
+                race: straumr_base::ids::RaceId::next(),
+                ordinal: crate::model::AddressOrdinal::new(std::num::NonZeroUsize::new(2).unwrap()),
             };
             let (result, events) = straumr_diagnostics::gather(|| {
                 futures_lite::future::block_on(with_a_port(cutoff, at, || {
@@ -475,9 +473,9 @@ mod tests {
             for (index, event) in events.iter().enumerate() {
                 assert_eq!(
                     *event,
-                    straumr_diagnostics::Event::HttpPortRejected {
+                    crate::telemetry::Event::HttpPortRejected {
                         attempt: at,
-                        port_attempt: straumr_diagnostics::PortAttempt::new(
+                        port_attempt: crate::model::PortAttempt::new(
                             std::num::NonZeroUsize::new(index + 1).unwrap()
                         ),
                         failure: SocketFailure {

@@ -33,6 +33,7 @@ use super::{
     revocation::{IssuerView, Rules, Staple, check_revocation, check_staple},
     store::TrustAnchor,
 };
+use crate::model::{CrlRejection, TlsCrl};
 use crate::tls::pki::profile::CaRole;
 pub(in crate::tls) use crate::tls::pki::profile::ChainPurpose;
 use crate::x509::cert::{CaConstraints, CertFields, CertificateRef, ValidityCheck};
@@ -42,7 +43,6 @@ use crate::{
     x509::{CaStatus, NameConstraints, Time},
 };
 use alloc::{boxed::Box, vec::Vec};
-use straumr_diagnostics::{CrlRejection, TlsCrl};
 
 use super::Presentation;
 /// Reserve one position for the leaf below all intermediates.
@@ -297,7 +297,7 @@ impl SignatureWork {
         entry: crate::tls::OcspIndex,
         child_index: crate::tls::ChainIndex,
         issuer: Option<crate::SpkiSha256>,
-        cause: straumr_diagnostics::StapleRejection,
+        cause: crate::model::StapleRejection,
     ) {
         self.trail.staple_skipped(entry, child_index, issuer, cause);
     }

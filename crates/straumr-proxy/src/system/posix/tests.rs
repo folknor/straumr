@@ -36,7 +36,7 @@ fn desktop_helpers_share_one_cutoff_and_classify_exits_before_decoding() {
         Some((
             Zeroizing::new(bytes.to_vec()),
             ExitStatus::from_raw(code << 8),
-            straumr_diagnostics::ProcessId(1),
+            straumr_host::ProcessId(1),
         ))
     };
     type Call<'a> = (
@@ -54,7 +54,7 @@ fn desktop_helpers_share_one_cutoff_and_classify_exits_before_decoding() {
             assert_eq!(program, expected);
             assert_eq!(args, arguments);
             super::super::process::classify(
-                straumr_diagnostics::HelperInvocation::new(query.purpose()),
+                crate::model::HelperInvocation::new(query.purpose()),
                 Ok(output),
             )
         });
@@ -121,12 +121,17 @@ fn desktop_helpers_share_one_cutoff_and_classify_exits_before_decoding() {
     assert_eq!(code, 10);
     assert_eq!(
         events,
-        [straumr_diagnostics::Event::ProxyHelperFailed { helper, pid, code }]
+        [crate::telemetry::Event::ProxyHelperFailed {
+            helper,
+            pid,
+            code,
+            exit: crate::model::ProxyHelperExit::Vanished
+        }]
     );
     let signal = Some((
         Zeroizing::new(Vec::new()),
         ExitStatus::from_raw(9),
-        straumr_diagnostics::ProcessId(1),
+        straumr_host::ProcessId(1),
     ));
     assert!(matches!(
         query(vec![(Gsettings, &gnome, signal)]),
@@ -245,8 +250,8 @@ fn nmcli_is_started_no_more_than_the_profiles_need() {
 
 fn vanished() -> crate::SettingsProgramFailure {
     crate::SettingsProgramFailure::Vanished {
-        helper: straumr_diagnostics::HelperInvocation::new(Query::Active.purpose()),
-        pid: straumr_diagnostics::ProcessId(1),
+        helper: crate::model::HelperInvocation::new(Query::Active.purpose()),
+        pid: straumr_host::ProcessId(1),
         code: 10,
     }
 }

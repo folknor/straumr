@@ -2764,101 +2764,6 @@ Each is fine alone. Together they are what makes the blocking stack hard to foll
   (zero offered must report `None`) in the base crate. `Transfer::check` should be about buffers,
   and the signer's rule should live in `straumr-tls/src/stream/signing.rs`.
 
-## STR-319 - Break the cycle: events, host services, time
-
-*Hunter `foundation`; paths relative to `crates/`.*
-
-Today:
-
-```
-base <- diagnostics [events, gather, threads, processes] <- time [clock, waits, sockets, tcp, socks]
-```
-
-`process.rs` opens with the reason: "It is here since both crates that start some depend on this
-one". `thread.rs`: "Every crate with threads depends on this one, which has the event." Both are
-accidents of the graph. They cost:
-
-- the reaper keeps time by hand (`now: fn() -> Instant`, `Policy`, `saturating_duration_since`, a raw
-  `wait_timeout`, "real-time" comments), next to a crate that has `Deadline`, `Sleeper` and `Backoff`;
-- the timer thread's owner has to depend on the crate with X.509, SFTP and proxy vocabulary to
-  start one thread and send three events;
-- features named `threads`, `process`, `observer` and `log` on one crate, of which only the last
-  two are about diagnostics.
-
-Proposed:
-
-```
-base      errors, panics, wakers, foreign code, locks, wiping, base64, calendar, ids, Capacity
-events    the sink: observer, logger, gather/carry, Level, a small core vocabulary
-host      NamedThread, SystemClock and its keeper, the reaper         (base, events)
-time      Timeout, Deadline, Clock, Cutoff, Alarm, Timer, Sleeper     (base)
-stream    ask, loss, bounds, exchange, verdicts                       (base, time)
-socket    TimedSocket, Prepared, options, keepalive, Unix streams     (stream, host)
-```
-
-`time` becomes free of threads: `SystemClock::sleep_until` needs the keeper, so the *trait* stays in
-`time` and `SystemClock` moves to `host`. The reaper then uses `Deadline` and `Backoff`. A facade
-crate can keep the public names in one place if that is wanted.
-
-## STR-320 - `straumr-diagnostics` is the owner of domain decisions
-
-*Hunter `foundation`; paths relative to `crates/`.*
-
-The crate claims to hold words. Several "words" are the working types of other crates, by
-re-export, and carry behaviour that the program branches on:
-
-- `ProxyHelperQuery::exit(code) -> ProxyHelperExit`: the exit codes of `gsettings` and `nmcli`.
-  `straumr-proxy/src/system/process.rs`, `posix.rs` and `posix/network_manager.rs` decide the proxy
-  settings by it. Parsing the behaviour of a foreign program has no business in an event crate.
-- `ServerPhase::waits()`: whether an interruption abandons work. `straumr-server`
-  (`web/runtime.rs`, `web/blocking.rs`) decides by it whether a cancelled connection is a failure at
-  all. The server's `Phase` *is* this type.
-- `SftpPipeOp::is_transport()`: `straumr-sftp/src/error.rs` decides by it whether an error is
-  wrapped as final. `SftpTimeout` and `ProcessStopOp` are public parts of sftp's error type.
-- `HttpRetirement`, `ServerSecurity`, `ServerStreak`, `DrainReason`, `AdmissionRejection`: the domain
-  types of the client pool and the server under another crate's name.
-
-Others are mirrors with a hand-written projection: `TlsFailureLimit` for `TlsLimit`, `HttpLimit`
-for `LimitKind`, and the whole of `certificate.rs`, 340 lines, repeated by
-`straumr-tls/src/tls/pki/rule.rs`, whose macros exist only to copy names from one enum to its
-twin. The matches are exhaustive, so they do not drift silently, except where open crypto errors
-fall into `Other`. But each new certificate rule is written three times.
-
-And `subject.rs` is a 280-line match in the bottom crate over the internals of all others, in which
-the level and the subject of an event are decided far from its declaration in `event.rs`.
-Adding one event to SFTP edits two central files of a crate that TLS and crypto depend on.
-
-The right move is large: **each crate owns its events**. The core has
-
-```rust
-pub trait Report: Copy + Debug + 'static {
-    const COMPONENT: &'static str;
-    fn name(&self) -> &'static str;
-    fn level(&self) -> Level;
-    fn subject(&self) -> Option<EventSubject>;
-    fn judgement(&self) -> Option<JudgementId> { None }
-    fn handshake(&self) -> Option<TlsHandshake> { None }
-}
-```
-
-and an observer gets a `&dyn` view with the common fields and `downcast_ref` to `TlsEvent`,
-`HttpEvent`, `ServerEvent` and so on. The TLS event types carry `Fault` and `TlsLimit` themselves,
-so the mirrors go. `TlsFailure` moves to `straumr-tls`, on which its users depend anyway. What is lost is one
-exhaustive `enum Event`, which is `#[non_exhaustive]`, so that no application can match it
-exhaustively now.
-
-If that is too far, the smaller step still pays: level and subject go into the `events!`
-declaration beside the variant, and the behaviour listed above moves home, with the enums passed
-to the diagnostics as data only.
-
-*Hunter `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`, and `tests/` is that of the crate.*
-
-`ProxyHelperQuery::exit` in `crates/straumr-diagnostics/src/proxy.rs` decides which exit
-code of `nmcli` or `gsettings` means "no settings", and so whether traffic goes direct.
-That is discovery policy, in the crate that only reports, and `subject.rs` calls it again
-to pick a level. The proxy crate should classify and put the class into the event, which
-then derives its level from what it was told.
-
 ## STR-321 - `straumr-time` is four crates behind feature flags
 
 *Hunter `foundation`; paths relative to `crates/`.*
@@ -2911,15 +2816,6 @@ Coherent, small modules, well tested. Three remarks:
   `connector/bridge.rs`) uses the unranked `Lock` outside of tests, so `nothing_locked` cannot see
   those locks. Make `Lock` private to the crate and tests, or have a `unranked!` declaration that states why.
 
-## STR-323 - Deliver gathered events together with the work
-
-*Hunter `foundation`; paths relative to `crates/`.*
-
-`gather(work)` followed by `events.deliver()` is written out in several places, and
-`straumr-proxy/src/work.rs` has the name for it, `told_after`. It belongs beside `gather`, since
-forgetting the second half loses events silently (`#[must_use]` on `PendingEvents` does not help
-once it is in a tuple pattern).
-
 ## STR-324 - Tests of the foundation
 
 *Hunter `foundation`; paths relative to `crates/`.*
@@ -2933,13 +2829,6 @@ once it is in a tuple pattern).
   `../../../docs/timeouts-and-errors.md` with `include_str!`. Outside of the repository, as from
   the published package, the unit tests of both crates do not compile. A documentation check belongs in
   `straumr-family-tests`.
-
-## STR-325 - Leaked panic payloads are counted, and nobody hears of it
-
-*Hunter `foundation`; paths relative to `crates/`.*
-
-**`panics::retained_payloads`** counts payloads leaked on purpose. Nothing outside its tests reads it and no
-event tells of it, so a leak that repeats is invisible. Report it, or drop the counter.
 
 ## STR-326 - The cost of a sleep, and of sleeping without a timer thread
 

@@ -36,7 +36,7 @@ fn install() {
             // Not borrowed for the call, in which more can be told. None on a thread that is ending.
             let observer = CURRENT.try_with(|current| current.borrow().clone());
             if let Ok(Some(observer)) = observer {
-                observer(event);
+                observer(event.retain());
             }
         })
         .expect("this binary has an observer that hears all threads");
@@ -69,12 +69,30 @@ pub fn observed<T>(work: impl FnOnce() -> T) -> (T, Vec<Event>) {
     (outcome, events.take())
 }
 
+/// Assert that every report belongs to the expected component.
+pub fn observed_as<E: straumr_diagnostics::Report + Copy, T>(
+    work: impl FnOnce() -> T,
+) -> (T, Vec<E>) {
+    let (result, events) = observed(work);
+    (
+        result,
+        events
+            .iter()
+            .map(|e| e.get().unwrap_or_else(|| panic!("unexpected report {e:?}")))
+            .collect(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use straumr_diagnostics::{
-        Event::{EntropyUnavailable as One, RsaBlindingCacheBusy as Two, TimerFallback as Three},
-        report,
+    use straumr_diagnostics::report;
+    use straumr_time::telemetry::Event::{
+        TimerFallback as One, TimerKeeperExited as Two, TimerRecovered,
+    };
+    #[allow(non_upper_case_globals, reason = "the third test report")]
+    const Three: straumr_time::telemetry::Event = TimerRecovered {
+        after: std::time::Duration::ZERO,
     };
 
     #[test]
@@ -94,7 +112,7 @@ mod tests {
         });
         assert_eq!(told, [One, Three]);
         report!(One);
-        assert_eq!(observed(|| ()).1, []);
+        assert!(observed(|| ()).1.is_empty());
     }
 
     #[test]
@@ -119,9 +137,9 @@ mod tests {
             let last = Last;
             let heard = Rc::new(RefCell::new(Vec::new()));
             let seen = Rc::clone(&heard);
-            let observer = move |event| {
+            let observer = move |event: Event| {
                 let _held = &last;
-                seen.borrow_mut().push(event);
+                seen.borrow_mut().push(event.clone());
                 if event == One {
                     report!(Two);
                 }

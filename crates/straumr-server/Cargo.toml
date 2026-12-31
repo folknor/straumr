@@ -42,7 +42,8 @@ stub = []
 [dependencies]
 straumr-base.workspace = true
 straumr-crypto = { workspace = true, optional = true }
-straumr-diagnostics = { workspace = true, features = ["threads"] }
+straumr-diagnostics.workspace = true
+straumr-host.workspace = true
 straumr-http-core.workspace = true
 straumr-time = { workspace = true, features = ["socket", "tcp"] }
 straumr-tls = { workspace = true, optional = true }

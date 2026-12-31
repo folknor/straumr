@@ -69,7 +69,10 @@ mod goodbye;
 mod life;
 mod locks;
 mod pace;
-pub use straumr_diagnostics::{ConnectionId, DrainReason, ListenerId, StreamId};
+pub use crate::model::DrainReason;
+pub use crate::model::ListenerId;
+pub use straumr_base::StreamId;
+pub use straumr_base::ids::ConnectionId;
 /// How a server finished. The count is taken when the drain ends, before
 /// lingering work can leave or be cancelled by the runtime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -606,3 +609,7 @@ fn test_key(id: u64, listener: usize) -> ConnectionKey {
         listener: ListenerId(listener),
     }
 }
+
+pub mod telemetry;
+
+pub mod model;

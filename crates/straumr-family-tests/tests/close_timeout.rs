@@ -5,9 +5,9 @@ use std::{
     pin::{Pin, pin},
     task::{Context, Poll, Waker},
 };
-use straumr_diagnostics::Event;
 use straumr_test_support::HandClock;
 use straumr_test_support::process_events;
+use straumr_ws::telemetry::Event;
 use straumr_ws::{Connection, Keepalive, Millis, Role, State, blocking, tokio as asynchronous};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
@@ -159,7 +159,8 @@ straumr_test_support::isolated_test!(
 );
 
 fn run_a_close_timeout_is_reported_once_and_only_for_abandoned_output() {
-    let _capture = process_events::filtered(|event| matches!(event, Event::WsCloseTimeout { .. }));
+    let _capture =
+        process_events::filtered(|event| matches!(event.get(), Some(Event::WsCloseTimeout { .. })));
     for role in [Role::Server, Role::Client] {
         for room in [Room::Nothing, Room::UpToTheFlush, Room::Everything] {
             let expected = usize::from(room != Room::Everything);

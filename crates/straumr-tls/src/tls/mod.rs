@@ -34,6 +34,9 @@ pub(crate) mod trust;
 mod version;
 
 pub use crate::ident::{DnsName, ReferenceName, ReferenceNameError};
+pub use crate::model::TlsFailureClass;
+pub(crate) use crate::model::TlsRole as Role;
+pub use crate::model::{ChainIndex, OcspIndex};
 pub use codec::ExtensionType;
 pub(crate) use config::Versions;
 pub use config::{
@@ -44,7 +47,7 @@ pub use config::{
 };
 pub(crate) use connection::StreamStop;
 pub use connection::{
-    AlertOutcome, Connection, HandshakeInfo, Negotiation, SignatureRequest, Step,
+    AlertOutcome, Connection, HandshakeInfo, Negotiated, Negotiation, SignatureRequest, Step,
 };
 pub use crypto::SupportedCipherSuite;
 pub(crate) use error::{Alert, AlertLevel};
@@ -67,16 +70,15 @@ pub use keylog::{KeyLogMode, KeyLogRefusal, KeyLogStatus, WriterKeyLog, file_key
 pub use limits::{InvalidCertificateMessageLimit, InvalidRecordSizeLimit};
 pub use peek::{ClientHelloInfo, ClientHelloPeeker, OfferedName, RejectedHello, peek_client_hello};
 pub use pki::{
-    Admission, CertChain, CertificatePolicy, CertificateReason, CrlInputIndex, CrlLimits,
-    CrlRefreshError, CrlSkips, CrlStore, IssuerPolicy, NameForm, OcspRefusal, PathLimit,
-    PemBlockIndex, PemCrls, PemCrlsError, RootCertStore, StoreError, VerifiedPath, registry_suffix,
+    Admission, CertChain, CertificatePolicy, CertificateReason, CertificateRejection,
+    CrlInputIndex, CrlLimits, CrlRefreshError, CrlSkips, CrlStore, IssuerPolicy, NameForm,
+    OcspRefusal, PathLimit, PemBlockIndex, PemCrls, PemCrlsError, RootCertStore, StoreError,
+    VerifiedPath, registry_suffix,
 };
 pub use policy::{ClientPolicy, Offer, PolicySetting, PrivateAuthentication, ServerPolicy};
 pub use refusal::{CertificateError, VerifierError, VerifierUnavailable};
 pub use signer::{HandshakeSigner, Readiness, SignOp, SignProgress, SignerFailure};
 pub use signer::{LocalKeyRequired, LocalSigner};
-pub(crate) use straumr_diagnostics::TlsRole as Role;
-pub use straumr_diagnostics::{ChainIndex, OcspIndex, TlsFailureClass};
 pub use straumr_time::{SystemClock, WallClock};
 pub use trust::{ClientAuth, ClientAuthMode, EmptyRoots, Trust};
 pub(crate) use version::ContentType;

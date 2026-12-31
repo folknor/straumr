@@ -1,12 +1,12 @@
-#![cfg(feature = "log")]
-
 use std::sync::Mutex;
-use straumr_diagnostics::{
-    ClientConnection, ClientPurpose, Event, LOG_TARGET, Level, ProcessOwner, ProcessStopOp,
-    ProxyHelperQuery as Query, ProxyPacShortage as Shortage, ServerCause, ServerConnection,
-    ServerPhase, ServerStreak, SftpPipeOp, TlsFailure, TlsVerifierLimit, emit, enabled,
-    enabled_for, gather,
-};
+use straumr_base::ids::{ClientConnection, ClientPurpose};
+use straumr_diagnostics::{Event, LOG_TARGET, Level, emit, enabled, enabled_for, gather};
+use straumr_host::{ProcessOwner, ProcessStopOp};
+use straumr_proxy::model::{ProxyHelperQuery as Query, ProxyPacShortage as Shortage};
+use straumr_server::FailureCause;
+use straumr_server::model::{ServerConnection, ServerPhase, ServerStreak};
+use straumr_sftp::model::SftpPipeOp;
+use straumr_tls::model::{TlsFailure, TlsVerifierLimit};
 
 // Keep the process-wide logger separate from tests that install an observer.
 static MESSAGE: Mutex<String> = Mutex::new(String::new());
@@ -35,61 +35,72 @@ impl log::Log for OneLevel {
 fn each_event_level_can_enable_diagnostics() {
     static LOGGER: OneLevel = OneLevel(Mutex::new(None));
     log::set_logger(&LOGGER).unwrap();
-    let failed = |query, code| Event::ProxyHelperFailed {
-        helper: straumr_diagnostics::HelperInvocation {
-            query,
-            number: straumr_diagnostics::HelperId::next(),
-        },
-        pid: straumr_diagnostics::ProcessId(1),
-        code,
+    let failed = |query: Query, code| {
+        Event::new(straumr_proxy::telemetry::Event::ProxyHelperFailed {
+            exit: query.exit(Some(code)),
+            helper: straumr_proxy::model::HelperInvocation {
+                query,
+                number: straumr_base::ids::HelperId::next(),
+            },
+            pid: straumr_host::ProcessId(1),
+            code,
+        })
     };
-    let short = |cause| Event::ProxyPacShortage {
-        loading: false,
-        cause,
+    let short = |cause| {
+        Event::new(straumr_proxy::telemetry::Event::ProxyPacShortage {
+            loading: false,
+            cause,
+        })
     };
-    let session = straumr_diagnostics::SessionId::next();
-    let pipe = |op| Event::SftpPipeFailed {
-        session,
-        op,
-        kind: std::io::ErrorKind::BrokenPipe,
+    let session = straumr_base::ids::SessionId::next();
+    let pipe = |op| {
+        Event::new(straumr_sftp::telemetry::Event::SftpPipeFailed {
+            session,
+            op,
+            kind: std::io::ErrorKind::BrokenPipe,
+        })
     };
-    let server = Some(straumr_diagnostics::ServerId::next());
+    let server = Some(straumr_base::ids::ServerId::next());
     let connection = ServerConnection {
         server,
-        id: Some(straumr_diagnostics::ConnectionId::next()),
-        listener: straumr_diagnostics::ListenerId::default(),
+        id: Some(straumr_base::ids::ConnectionId::next()),
+        listener: straumr_server::model::ListenerId::default(),
     };
-    let handshake = |failure| Event::ServerFailed {
-        stream: None,
-        connection,
-        cause: ServerCause::Tls(failure),
-        phase: ServerPhase::Handshake,
-        kind: std::io::ErrorKind::InvalidData,
+    let handshake = |failure| {
+        Event::new(straumr_server::telemetry::Event::ServerFailed {
+            stream: None,
+            connection,
+            cause: FailureCause::Tls(failure),
+            phase: ServerPhase::Handshake,
+            kind: std::io::ErrorKind::InvalidData,
+        })
     };
-    let drained = |survivors| Event::ServerDrained {
-        server,
-        survivors,
-        reason: if survivors == 0 {
-            straumr_diagnostics::DrainReason::Clean
-        } else {
-            straumr_diagnostics::DrainReason::Expired
-        },
+    let drained = |survivors| {
+        Event::new(straumr_server::telemetry::Event::ServerDrained {
+            server,
+            survivors,
+            reason: if survivors == 0 {
+                straumr_server::model::DrainReason::Clean
+            } else {
+                straumr_server::model::DrainReason::Expired
+            },
+        })
     };
     let accepting = |fails| {
         let listener = connection.listener;
         if fails {
             let kind = std::io::ErrorKind::Other;
-            return Event::ServerAcceptRetry {
+            return Event::new(straumr_server::telemetry::Event::ServerAcceptRetry {
                 server,
                 listener,
                 kind,
-            };
+            });
         }
-        Event::ServerRecovered {
+        Event::new(straumr_server::telemetry::Event::ServerRecovered {
             server,
             from: ServerStreak::Accept { listener },
             since_first_failure: std::time::Duration::from_secs(1),
-        }
+        })
     };
     for (level, event) in [
         (log::Level::Debug, pipe(SftpPipeOp::ReadOutput)),
@@ -99,46 +110,43 @@ fn each_event_level_can_enable_diagnostics() {
         (log::Level::Warn, pipe(SftpPipeOp::Wait)),
         (
             log::Level::Warn,
-            Event::ProcessOutlivesKill {
+            Event::new(straumr_host::telemetry::Event::ProcessOutlivesKill {
                 refused: None,
-                owner: ProcessOwner::ProxyHelper(straumr_diagnostics::HelperInvocation {
-                    query: straumr_diagnostics::ProxyHelperQuery::GnomeSettings,
-                    number: straumr_diagnostics::HelperId::next(),
-                }),
-                pid: straumr_diagnostics::ProcessId(7),
+                owner: ProcessOwner::ProxyHelper(straumr_base::ids::HelperId::next()),
+                pid: straumr_host::ProcessId(7),
                 count: 1,
-            },
+            }),
         ),
         (
             log::Level::Warn,
-            Event::ProcessStopFailed {
+            Event::new(straumr_host::telemetry::Event::ProcessStopFailed {
                 owner: ProcessOwner::SftpSession(session),
-                pid: straumr_diagnostics::ProcessId(7),
+                pid: straumr_host::ProcessId(7),
                 op: ProcessStopOp::Kill,
                 kind: std::io::ErrorKind::PermissionDenied,
-            },
+            }),
         ),
         (
             log::Level::Debug,
-            Event::SftpShutdownTimedOut {
+            Event::new(straumr_sftp::telemetry::Event::SftpShutdownTimedOut {
                 session,
                 timeout: std::time::Duration::from_secs(5),
-            },
+            }),
         ),
         (
             log::Level::Warn,
-            Event::SftpUnsuccessfulExit {
+            Event::new(straumr_sftp::telemetry::Event::SftpUnsuccessfulExit {
                 session,
                 code: Some(7),
                 signal: None,
-            },
+            }),
         ),
         (
             log::Level::Warn,
-            Event::SftpWorkerLost {
+            Event::new(straumr_sftp::telemetry::Event::SftpWorkerLost {
                 session,
-                role: straumr_diagnostics::ThreadRole::Intr,
-            },
+                role: straumr_host::ThreadRole::Intr,
+            }),
         ),
         (log::Level::Warn, failed(Query::GnomeSettings, 8)),
         (log::Level::Warn, failed(Query::NetworkManagerLease, 1)),
@@ -146,32 +154,38 @@ fn each_event_level_can_enable_diagnostics() {
         (log::Level::Debug, failed(Query::NetworkManagerSettings, 8)),
         (log::Level::Warn, short(Shortage::NameTimeout)),
         (log::Level::Debug, short(Shortage::NamePending)),
-        (log::Level::Error, Event::ServerTaskPanicked { connection }),
+        (
+            log::Level::Error,
+            Event::new(straumr_server::telemetry::Event::ServerTaskPanicked { connection }),
+        ),
         (log::Level::Error, handshake(TlsFailure::OwnSignature)),
         (log::Level::Warn, handshake(TlsFailure::Signer)),
         (log::Level::Debug, handshake(TlsFailure::NotTls)),
         (
             log::Level::Error,
-            Event::HttpInvariant {
+            Event::new(straumr_http::telemetry::Event::HttpInvariant {
                 file: file!(),
                 line: line!(),
-            },
+            }),
         ),
-        (log::Level::Warn, Event::EntropyUnavailable),
         (
             log::Level::Warn,
-            Event::TlsVerifierLimitReached {
+            Event::new(straumr_crypto::telemetry::Event::EntropyUnavailable),
+        ),
+        (
+            log::Level::Warn,
+            Event::new(straumr_tls::telemetry::Event::TlsVerifierLimitReached {
                 limit: TlsVerifierLimit::Abandoned,
                 refused: 1,
                 since: None,
-            },
+            }),
         ),
         (
             log::Level::Debug,
-            Event::HttpGoAway {
+            Event::new(straumr_http::telemetry::Event::HttpGoAway {
                 connection: ClientConnection::next(ClientPurpose::Application),
-                code: straumr_diagnostics::H2ErrorCode(0),
-            },
+                code: straumr_http::model::H2ErrorCode(0),
+            }),
         ),
         (log::Level::Debug, drained(0)),
         (log::Level::Warn, drained(1)),
@@ -184,7 +198,7 @@ fn each_event_level_can_enable_diagnostics() {
         for other in [Level::Debug, Level::Warn, Level::Error] {
             assert_eq!(enabled_for(other), other == event.level(), "{level}");
         }
-        emit(event);
+        straumr_diagnostics::dispatch(&event);
         assert_eq!(LOGGER.0.lock().unwrap().take(), Some(level));
         // While events are gathered no code of the logger runs. It would want no other
         // level, which nobody finds out before it is told.
@@ -194,18 +208,18 @@ fn each_event_level_can_enable_diagnostics() {
             assert!(enabled_for(event.level()));
             assert!(enabled_for(Level::Error));
             assert_eq!(enabled_for(Level::Debug), level == log::Level::Debug);
-            emit(event);
+            straumr_diagnostics::dispatch(&event);
         });
         assert_eq!((asked(), &events[..]), (before, &[event][..]));
         assert!(LOGGER.0.lock().unwrap().is_none());
     }
     log::set_max_level(log::LevelFilter::Error);
-    emit(handshake(TlsFailure::Internal));
+    straumr_diagnostics::dispatch(&handshake(TlsFailure::Internal));
     assert!(MESSAGE.lock().unwrap().starts_with(&format!(
         "Connection({}) ServerFailed",
         connection.id.unwrap()
     )));
-    emit(Event::HttpInvariant {
+    emit(straumr_http::telemetry::Event::HttpInvariant {
         file: concat!("x\n", include_str!("log.rs")),
         line: 7,
     });
@@ -215,24 +229,27 @@ fn each_event_level_can_enable_diagnostics() {
     log::set_max_level(log::LevelFilter::Info);
     assert!(!enabled());
     log::set_max_level(log::LevelFilter::Warn);
-    assert!(Event::identity_enabled());
-    assert!(!Event::judgement_enabled());
+    assert!(straumr_server::telemetry::Event::identity_enabled());
+    assert!(!straumr_tls::telemetry::Event::judgement_enabled());
     log::set_max_level(log::LevelFilter::Debug);
-    assert!(Event::judgement_enabled());
-    assert!(!Event::identity_enabled());
+    assert!(straumr_tls::telemetry::Event::judgement_enabled());
+    assert!(!straumr_server::telemetry::Event::identity_enabled());
     straumr_diagnostics::set_observer(|event| {
-        if event == Event::EntropyUnavailable {
+        if event == straumr_crypto::telemetry::Event::EntropyUnavailable {
             panic!("observer");
         }
     })
     .unwrap();
     log::set_max_level(log::LevelFilter::Warn);
-    assert!(std::panic::catch_unwind(|| emit(Event::EntropyUnavailable)).is_err());
+    assert!(
+        std::panic::catch_unwind(|| emit(straumr_crypto::telemetry::Event::EntropyUnavailable))
+            .is_err()
+    );
     assert_eq!(LOGGER.0.lock().unwrap().take(), Some(log::Level::Warn));
     log::set_max_level(log::LevelFilter::Debug);
     let before = ASKED.load(std::sync::atomic::Ordering::SeqCst);
     assert!(enabled_for(Level::Warn));
     assert_eq!(ASKED.load(std::sync::atomic::Ordering::SeqCst), before);
-    emit(pipe(SftpPipeOp::ReadOutput));
+    straumr_diagnostics::dispatch(&pipe(SftpPipeOp::ReadOutput));
     assert_eq!(LOGGER.0.lock().unwrap().take(), Some(log::Level::Debug));
 }

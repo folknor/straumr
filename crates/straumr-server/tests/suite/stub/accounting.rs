@@ -206,6 +206,6 @@ fn stub_finish_reports_a_bad_stream_length_without_a_drop_panic() {
     assert_eq!(result.verification.deliveries.failed, 1);
     assert_eq!(
         result.verification.deliveries.first_failure.unwrap().cause,
-        straumr_diagnostics::ServerCause::Application
+        straumr_server::FailureCause::Application
     );
 }

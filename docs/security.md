@@ -67,6 +67,7 @@ limits.
   external `ssh` process performs SSH key exchange, authentication and
   encryption. This crate uses `straumr-crypto` for the random bytes in the names
   of temporary files.
+- **`straumr-host`** owns thread creation and child supervision for the family.
 - **`straumr-time` and `straumr-diagnostics`:** shared deadline/timeout rules
   and opt-in structured event reporting. Diagnostic events carry typed fields
   only (connection IDs, stages, counts, error kinds) and omit peer-provided
@@ -416,7 +417,7 @@ Every published crate sets either `#![forbid(unsafe_code)]` or
 
 - **No `unsafe` (`#![forbid(unsafe_code)]`):** `straumr-http-core`,
   `straumr-http`, `straumr-ws`, `straumr-sftp`.
-- **`straumr-diagnostics` (`#![deny(unsafe_code)]`):** registration of a Linux
+- **`straumr-host` (`#![deny(unsafe_code)]`):** registration of a Linux
   process descriptor with Tokio (`src/process/watch.rs`) and Windows
   `PeekNamedPipe` on child stderr (`src/process/windows_pipe.rs`).
 - **`straumr-time` (`#![deny(unsafe_code)]`)** uses Unix `getaddrinfo` and

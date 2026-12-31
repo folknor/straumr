@@ -6,7 +6,7 @@ use straumr_crypto::der::PemError;
 
 #[test]
 fn aborted_load_reports_all_skips_once() {
-    use straumr_diagnostics::Event::TlsInstalledRootsSkipped;
+    use crate::telemetry::Event::TlsInstalledRootsSkipped;
     use straumr_test_support::observed;
 
     let scratch = straumr_test_support::Scratch::new("aborted-roots");
@@ -22,7 +22,7 @@ fn aborted_load_reports_all_skips_once() {
         events,
         [TlsInstalledRootsSkipped {
             count: 1,
-            load: straumr_diagnostics::TlsRootLoad {
+            load: crate::model::TlsRootLoad {
                 unreadable: 1,
                 aborted: true,
                 ..Default::default()
@@ -46,7 +46,7 @@ fn aborted_load_reports_all_skips_once() {
         events,
         [TlsInstalledRootsSkipped {
             count: 2,
-            load: straumr_diagnostics::TlsRootLoad {
+            load: crate::model::TlsRootLoad {
                 bundle: 1,
                 unreadable: 1,
                 refused: 1,

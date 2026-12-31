@@ -41,8 +41,9 @@
 //! ```
 
 use super::limits::{KEY_LOG_BATCH_EXTRA, KEY_LOG_RETRIES};
+use crate::model::{KeyLogEnd, KeyLogFailure};
 use alloc::sync::Arc;
-use straumr_diagnostics::{KeyLogEnd, KeyLogFailure, KeyLogId};
+use straumr_base::ids::KeyLogId;
 
 #[cfg(windows)]
 mod windows;
@@ -177,7 +178,7 @@ pub struct KeyLogStatus {
 }
 
 fn report_failure(sink: KeyLogId, failure: KeyLogFailure) {
-    straumr_diagnostics::report!(straumr_diagnostics::Event::TlsKeyLogFailed { sink, failure });
+    straumr_diagnostics::report!(crate::telemetry::Event::TlsKeyLogFailed { sink, failure });
 }
 
 type Line = straumr_crypto::Zeroizing<alloc::string::String>;
@@ -608,7 +609,7 @@ mod tests {
             flush: error,
         };
         let limited = WriterKeyLog::bounded(Vec::<u8>::new(), 177);
-        let ((), events) = straumr_test_support::observed(|| {
+        let ((), events) = straumr_test_support::observed_as::<crate::telemetry::Event, _>(|| {
             let log = |target: &dyn KeyLog| {
                 target.log(KeyLogRecord {
                     random: &[0; 32],
@@ -629,7 +630,7 @@ mod tests {
         let exhausted = KeyLogFailure::Ended(KeyLogEnd::Exhausted);
         assert_eq!(limited.status().failure, Some(exhausted));
         assert_eq!(sink.status().dropped, 3);
-        let failed = straumr_diagnostics::Event::TlsKeyLogFailed {
+        let failed = crate::telemetry::Event::TlsKeyLogFailed {
             sink: id,
             failure: both,
         };
@@ -638,7 +639,7 @@ mod tests {
             [
                 failed,
                 failed,
-                straumr_diagnostics::Event::TlsKeyLogFailed {
+                crate::telemetry::Event::TlsKeyLogFailed {
                     sink: limited.status().sink,
                     failure: exhausted,
                 }
@@ -824,7 +825,7 @@ mod tests {
             }
         }
         let log = Arc::new_cyclic(|own| WriterKeyLog::new(Panics(alloc::sync::Weak::clone(own))));
-        let ((), events) = straumr_test_support::observed(|| {
+        let ((), events) = straumr_test_support::observed_as::<crate::telemetry::Event, _>(|| {
             assert!(std::panic::catch_unwind(|| log_one(&*log)).is_err());
             log_one(&*log);
         });
@@ -832,7 +833,7 @@ mod tests {
         assert_eq!(log.status().failure, Some(failure));
         assert_eq!(
             events,
-            [straumr_diagnostics::Event::TlsKeyLogFailed {
+            [crate::telemetry::Event::TlsKeyLogFailed {
                 sink: log.status().sink,
                 failure,
             }]
@@ -857,7 +858,8 @@ mod tests {
         let observed = Arc::clone(&log);
         let result = straumr_test_support::observe(
             move |event| {
-                if let straumr_diagnostics::Event::TlsKeyLogFailed { sink, failure } = event
+                if let Some(crate::telemetry::Event::TlsKeyLogFailed { sink, failure }) =
+                    event.get()
                     && sink == observed.status().sink
                     && failure == KeyLogFailure::Flush(std::io::ErrorKind::BrokenPipe)
                 {

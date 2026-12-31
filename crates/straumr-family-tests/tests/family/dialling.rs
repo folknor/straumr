@@ -285,11 +285,7 @@ fn lookups_and_roots_wait_for_no_pool_of_the_runtime() {
             let name = names.try_recv().unwrap();
             assert_eq!(
                 name.as_deref(),
-                Some(
-                    straumr_diagnostics::ThreadRole::Offload
-                        .thread_name()
-                        .as_ref()
-                )
+                Some(straumr_host::ThreadRole::Offload.thread_name().as_ref())
             );
         }
     });

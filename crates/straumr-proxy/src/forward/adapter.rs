@@ -1,5 +1,6 @@
 //! One login turn for each HTTP request on a forwarding connection.
 use super::{Admitted, Forward, Forwarded};
+use crate::telemetry::Event;
 use crate::{
     ConnectError, HandshakeError as Error, ProxyConnector, RouteStep, Target, TimeLimit,
     http::{connector_error, http_error},
@@ -10,7 +11,7 @@ use std::{
     sync::Arc,
     task::{Context, Poll},
 };
-use straumr_diagnostics::{Event, report};
+use straumr_diagnostics::report;
 use straumr_http::{
     ConnectError as HttpError, Dispatch, ForwardExchange, ForwardProxy, ForwardRequest, OriginHost,
     PreparedForward,

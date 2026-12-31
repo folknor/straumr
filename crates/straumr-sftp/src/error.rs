@@ -13,9 +13,8 @@ use crate::text::{ForeignText, WholeLine};
 
 pub use crate::proto::Op;
 
-pub use straumr_diagnostics::{
-    ProcessStopOp as StopOp, SftpPipeOp as PipeOp, SftpTimeout as Timeout,
-};
+pub use crate::model::{SftpPipeOp as PipeOp, SftpTimeout as Timeout};
+pub use straumr_host::ProcessStopOp as StopOp;
 
 /// An operation on the local source or sink of a transfer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -600,7 +599,7 @@ impl Expired {
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct Failure {
-    pub(crate) session: Option<straumr_diagnostics::SessionId>,
+    pub(crate) session: Option<straumr_base::ids::SessionId>,
     pub(crate) transport: Option<Box<PipeFailure>>,
     /// Evidence from a child, absent for a caller-supplied transport.
     pub process: Option<Box<crate::ProcessReport>>,
@@ -660,7 +659,7 @@ impl PipeFailure {
     /// Tell of a failure and keep it.
     #[cfg(feature = "tokio")]
     pub(crate) fn new(
-        session: straumr_diagnostics::SessionId,
+        session: straumr_base::ids::SessionId,
         operation: PipeOp,
         error: io::Error,
     ) -> Self {
@@ -770,7 +769,7 @@ impl Failure {
                 Ok(count) => rest = &rest[count..],
                 Err(error) => {
                     if let Some(session) = self.session() {
-                        straumr_diagnostics::report!(straumr_diagnostics::Event::SftpPipeFailed {
+                        straumr_diagnostics::report!(crate::telemetry::Event::SftpPipeFailed {
                             session,
                             op: PipeOp::WriteDiagnostics,
                             kind: error.kind()
@@ -824,7 +823,7 @@ impl Failure {
     }
 
     /// Nothing is known yet but whose failure it is.
-    pub(crate) fn of(session: straumr_diagnostics::SessionId) -> Self {
+    pub(crate) fn of(session: straumr_base::ids::SessionId) -> Self {
         Self {
             session: Some(session),
             ..Self::default()
@@ -832,7 +831,7 @@ impl Failure {
     }
 
     /// The number of the session that failed, as the diagnostic events about it have it.
-    pub fn session(&self) -> Option<straumr_diagnostics::SessionId> {
+    pub fn session(&self) -> Option<straumr_base::ids::SessionId> {
         self.session
     }
 
@@ -995,7 +994,7 @@ pub enum Error {
     /// program that was is left out, as is every value in [`InvalidConfig`].
     Spawn {
         /// Attempt that failed, when launched for a session.
-        session: Option<straumr_diagnostics::SessionId>,
+        session: Option<straumr_base::ids::SessionId>,
         /// Whether the crate chose the default SSH program.
         program_choice: crate::ProgramChoice,
         /// What the system said.
@@ -1005,7 +1004,7 @@ pub enum Error {
     /// requested that it be killed.
     Pipes {
         /// Attempt that failed, when launched for a session.
-        session: Option<straumr_diagnostics::SessionId>,
+        session: Option<straumr_base::ids::SessionId>,
         /// Setup step and stream involved.
         stage: crate::PipeStage,
         /// What the system said.
@@ -1014,18 +1013,18 @@ pub enum Error {
     /// All places for child processes or blocking workers are in use.
     WorkerCapacity {
         /// The role that needed a place. The reaper holds one per child.
-        role: straumr_diagnostics::ThreadRole,
+        role: straumr_host::ThreadRole,
         /// Number of places in the shared pool.
         limit: crate::model::WorkerLimit,
         /// The attempt that needed the place.
-        session: Option<straumr_diagnostics::SessionId>,
+        session: Option<straumr_base::ids::SessionId>,
     },
     /// A named SFTP driver thread could not be started.
     WorkerSpawn {
         /// Attempt that failed, when launched for a session.
-        session: Option<straumr_diagnostics::SessionId>,
+        session: Option<straumr_base::ids::SessionId>,
         /// Role of the driver thread.
-        role: straumr_diagnostics::ThreadRole,
+        role: straumr_host::ThreadRole,
         /// The thread creation error.
         source: IoCause,
     },
@@ -1070,7 +1069,7 @@ pub enum Error {
         violation: Violation,
         /// The number of the session, or `None` from a
         /// [`Decoder`](crate::proto::Decoder) that is in none.
-        session: Option<straumr_diagnostics::SessionId>,
+        session: Option<straumr_base::ids::SessionId>,
     },
     /// A directory listing contained an unsafe name.
     UnsafeName(RemotePath, ForeignText, PathFault),
@@ -1246,7 +1245,7 @@ impl Error {
     }
 
     pub(crate) fn worker_capacity(
-        role: straumr_diagnostics::ThreadRole,
+        role: straumr_host::ThreadRole,
         full: straumr_base::Full,
     ) -> Self {
         Self::WorkerCapacity {
@@ -1303,7 +1302,7 @@ impl Error {
     /// events about it have it. `None` for one that is about a single call or its arguments,
     /// that came before transport setup (including SSH settings resolution), or that only repeats that
     /// the session is over.
-    pub fn session(&self) -> Option<straumr_diagnostics::SessionId> {
+    pub fn session(&self) -> Option<straumr_base::ids::SessionId> {
         self.details().0
     }
 
@@ -1312,7 +1311,7 @@ impl Error {
     fn details(
         &self,
     ) -> (
-        Option<straumr_diagnostics::SessionId>,
+        Option<straumr_base::ids::SessionId>,
         Option<&(dyn std::error::Error + 'static)>,
     ) {
         use std::error::Error as _;
@@ -1367,7 +1366,7 @@ impl Error {
     }
 
     /// Say whose this is, if that was not known where it was made.
-    pub(crate) fn in_session(mut self, id: straumr_diagnostics::SessionId) -> Self {
+    pub(crate) fn in_session(mut self, id: straumr_base::ids::SessionId) -> Self {
         match &mut self {
             Self::Protocol { session, .. }
             | Self::WorkerCapacity { session, .. }
@@ -1434,7 +1433,7 @@ impl fmt::Display for Error {
             }
             Error::InvalidPath(text) => write!(f, "invalid remote path: {text}"),
             Error::WorkerCapacity { role, limit, .. } => {
-                let pool = if *role == straumr_diagnostics::ThreadRole::Reaper {
+                let pool = if *role == straumr_host::ThreadRole::Reaper {
                     "child process"
                 } else {
                     "blocking worker"
@@ -1769,7 +1768,7 @@ pub struct ErrorMetadata {
     /// Outer error.
     pub kind: ErrorKind,
     /// Attempt that failed.
-    pub session: Option<straumr_diagnostics::SessionId>,
+    pub session: Option<straumr_base::ids::SessionId>,
     /// Server refusal.
     pub status: Option<StatusCode>,
     dropped: Option<crate::change::DroppedCounts>,

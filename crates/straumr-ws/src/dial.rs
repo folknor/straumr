@@ -34,7 +34,7 @@ use crate::{
 #[derive(Debug)]
 pub struct DialFailure {
     /// Absent when the runtime or destination failed validation before context creation.
-    pub connection: Option<straumr_diagnostics::ConnectionId>,
+    pub connection: Option<straumr_base::ids::ConnectionId>,
     /// The operation that failed and its original error.
     pub reason: DialError,
 }

@@ -6,6 +6,13 @@ breaking: raise the requirements on all straumr crates together.
 
 ## Unreleased
 
+- Each crate now defines its own `telemetry::Event`. Observers receive a borrowed
+  `straumr_diagnostics::EventRef`. Use `get::<straumr_tls::telemetry::Event>()` for
+  a typed copy, or `retain()` for an owned event. TLS reports carry the original
+  certificate facts and handshake agreement. Full report queues keep the accepted
+  prefix and count new refusals in `ReportsOmitted`. Thread and child process
+  supervision moved to **straumr-host**.
+
 - **straumr-crypto** and **straumr-tls** now use `straumr_crypto::signature::SignatureAlgorithm` for signing,
   verification and DER. Fit it to a public key with `with_key` or a signing key with `with_signer`.
   Verification takes signature bytes wrapped in `Signature`. `SignaturePolicy::permits` judges the fitted pair,

@@ -322,7 +322,7 @@ mod tests {
 
     #[test]
     fn a_key_whose_crt_path_is_wrong_is_not_handed_out() {
-        use straumr_diagnostics::Event;
+        use crate::telemetry::Event;
         use straumr_test_support::observed;
 
         let mut key = crate::test_util::rsa_test_key_a();

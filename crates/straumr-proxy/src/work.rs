@@ -20,18 +20,11 @@ use std::{
 };
 use straumr_base::{Capacity, Permit};
 use straumr_base::{RankedGuard, panics::Contained};
-use straumr_diagnostics::NamedThread;
+use straumr_host::NamedThread;
 use straumr_time::{Clock, Cutoff};
 use straumr_time::{Remaining, Timeout};
 
-/// Runs `work` and lets go of all that it has, and only then reports what happened. A logger
-/// can ask for the very thing that `work` holds, and would wait for itself.
-pub(crate) fn told_after<T>(work: impl FnOnce() -> T) -> T {
-    let (result, events) = straumr_diagnostics::gather(work);
-    events.deliver();
-    result
-}
-
+use straumr_diagnostics::told_after;
 /// What all blocking work of this process is admitted by. A caller gets all that its work
 /// needs or nothing: whoever had a part of it and is not polled any more would keep that from
 /// the others.
@@ -463,7 +456,7 @@ async fn on_a_thread<A: Send + 'static>(
         let outcome = catch_unwind(AssertUnwindSafe(work));
         promise.change(|slot| **slot = Some(outcome));
     });
-    NamedThread::new(straumr_diagnostics::ThreadRole::Lookup).spawn(body)?;
+    NamedThread::new(straumr_host::ThreadRole::Lookup).spawn(body)?;
     let mut watch = done.watch();
     let outcome = std::future::poll_fn(|cx| {
         match watch.look(cx, |slot| slot.take().map_or(Continue(()), Break)) {
@@ -815,7 +808,7 @@ mod tests {
             claim.run_then(move |_| name(), told).await.unwrap();
         });
         let own = Some(
-            straumr_diagnostics::ThreadRole::Lookup
+            straumr_host::ThreadRole::Lookup
                 .thread_name()
                 .as_ref()
                 .to_owned(),
@@ -938,8 +931,8 @@ mod tests {
                 panic!("expected a refused thread")
             };
             assert!(error.raw_os_error().is_some(), "{error:?}");
-            let refusal = straumr_diagnostics::Event::ThreadStartFailed {
-                role: straumr_diagnostics::ThreadRole::Lookup,
+            let refusal = straumr_host::telemetry::Event::ThreadStartFailed {
+                role: straumr_host::ThreadRole::Lookup,
                 kind: error.kind(),
             };
             assert_eq!(events, [refusal]);

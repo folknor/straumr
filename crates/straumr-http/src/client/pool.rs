@@ -1,6 +1,7 @@
 //! Connection admission and reuse. The pool never runs a connector.
 use super::{dial::Driven, *};
 use crate::session::Retirement;
+use crate::telemetry::Event;
 use crate::{
     RouteId, WeakRouteId,
     locks::PoolLock,
@@ -11,7 +12,7 @@ use std::sync::{
     atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst},
 };
 use straumr_base::{RankedGuard, panics::discard, wakers::wake_all};
-use straumr_diagnostics::{Event, report};
+use straumr_diagnostics::report;
 use straumr_time::Reading;
 
 use crate::socket::tuning::{KNOWN_PATH_BYTES, KNOWN_PATHS, OFFER_TIME};

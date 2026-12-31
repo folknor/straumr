@@ -29,7 +29,8 @@ dns = ["tcp", "dep:libc", "dep:errno"]
 
 [dependencies]
 straumr-base.workspace = true
-straumr-diagnostics = { workspace = true, features = ["threads"] }
+straumr-diagnostics.workspace = true
+straumr-host.workspace = true
 socket2 = { workspace = true, optional = true }
 rustix = { workspace = true, optional = true, features = ["event", "net"] }
 tokio = { workspace = true, optional = true, features = ["rt", "time"] }

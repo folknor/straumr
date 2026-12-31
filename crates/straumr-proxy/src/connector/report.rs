@@ -1,6 +1,9 @@
 //! Selection can fail before the first route, or between attempts.
+use crate::model::ProxyLookupFailure as Cause;
+use crate::telemetry::Event;
 use crate::{ConnectError, ConnectFailure, FailedRoute, LookupError, TimeLimit};
-use straumr_diagnostics::{ClientConnection, Event, ProxyLookupFailure as Cause, report};
+use straumr_base::ids::ClientConnection;
+use straumr_diagnostics::report;
 
 pub(super) enum SelectionFailure {
     Lookup(LookupError),

@@ -44,7 +44,7 @@ struct Record {
 #[derive(Clone, Copy)]
 struct Begun {
     stream: Option<StreamId>,
-    ordinal: straumr_diagnostics::RequestOrdinal,
+    ordinal: crate::model::RequestOrdinal,
 }
 impl Record {
     /// Without a certain answer some of it may have been sent.
@@ -127,14 +127,14 @@ impl Progress {
     pub(in crate::session) fn begun(
         &self,
         stream: Option<StreamId>,
-        ordinal: straumr_diagnostics::RequestOrdinal,
+        ordinal: crate::model::RequestOrdinal,
     ) {
         self.lock().begun = Some(Begun { stream, ordinal });
     }
     /// Only called after the response head, which requires a committed request.
-    pub(crate) fn exchange(&self) -> straumr_diagnostics::HttpExchange {
+    pub(crate) fn exchange(&self) -> crate::model::HttpExchange {
         let begun = self.lock().begun.expect("response before request");
-        straumr_diagnostics::HttpExchange {
+        crate::model::HttpExchange {
             connection: self.connection,
             ordinal: begun.ordinal,
             stream: begun.stream,

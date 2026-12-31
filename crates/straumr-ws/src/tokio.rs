@@ -1221,9 +1221,9 @@ fn observer_can_access_the_other_half_after_a_turn() {
         static DROPPED: Cell<bool> = const { Cell::new(false) };
         static OTHER: RefCell<Option<Other>> =
             const { RefCell::new(None) };
-        static SEEN: RefCell<Vec<straumr_diagnostics::Event>> = const { RefCell::new(Vec::new()) };
+        static SEEN: RefCell<Vec<crate::telemetry::Event>> = const { RefCell::new(Vec::new()) };
     }
-    fn observe(event: straumr_diagnostics::Event) {
+    fn observe(event: crate::telemetry::Event) {
         OTHER.with_borrow(|slot| {
             if let Some(half) = slot {
                 assert!(half.0.unlocked());
@@ -1233,54 +1233,57 @@ fn observer_can_access_the_other_half_after_a_turn() {
         });
     }
 
-    straumr_test_support::observe(observe, || {
-        let runtime = ::tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()
-            .unwrap();
-        let _entered = runtime.enter();
-        let (stream, _peer) = ::tokio::io::duplex(64);
-        let conn = Connection::server()
-            .with_keepalive(Keepalive::new().with_idle_timeout(Duration::from_secs(60)));
-        let (mut recv, send) = WebSocket::from_upgraded_with_clock(
-            join(Nested(false), stream),
-            &[],
-            conn,
-            Arc::new(Inspect(TokioClock::current())),
-        )
-        .split();
-        OTHER.with(|slot| *slot.borrow_mut() = Some(send));
-        let mut cx = Context::from_waker(Waker::noop());
-        assert!(pin!(recv.recv()).poll(&mut cx).is_pending());
-        assert!(READS.get() >= 3);
-        assert!(matches!(
-            SEEN.take().as_slice(),
-            [straumr_diagnostics::Event::WsRefusalWriteFailed {
-                connection: _,
-                kind: io::ErrorKind::BrokenPipe,
-            }]
-        ));
-        assert!(!DROPPED.get());
-        let number = crate::conn::Id::next();
-        let ready = recv.access().receive(&mut cx, |_, _| {
+    straumr_test_support::observe(
+        |e| observe(e.get().unwrap()),
+        || {
+            let runtime = ::tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap();
+            let _entered = runtime.enter();
+            let (stream, _peer) = ::tokio::io::duplex(64);
+            let conn = Connection::server()
+                .with_keepalive(Keepalive::new().with_idle_timeout(Duration::from_secs(60)));
+            let (mut recv, send) = WebSocket::from_upgraded_with_clock(
+                join(Nested(false), stream),
+                &[],
+                conn,
+                Arc::new(Inspect(TokioClock::current())),
+            )
+            .split();
+            OTHER.with(|slot| *slot.borrow_mut() = Some(send));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(pin!(recv.recv()).poll(&mut cx).is_pending());
+            assert!(READS.get() >= 3);
+            assert!(matches!(
+                SEEN.take().as_slice(),
+                [crate::telemetry::Event::WsRefusalWriteFailed {
+                    connection: _,
+                    kind: io::ErrorKind::BrokenPipe,
+                }]
+            ));
+            assert!(!DROPPED.get());
+            let number = crate::conn::Id::next();
+            let ready = recv.access().receive(&mut cx, |_, _| {
+                for &report in Reports::ALL {
+                    report.send(number);
+                    let inner = Reports::begin();
+                    report.send(number);
+                    inner.finish();
+                }
+                SEEN.with_borrow(|seen| assert!(seen.is_empty()));
+                OTHER.with(|slot| assert!(slot.borrow().is_some()));
+                Poll::Ready(())
+            });
+            assert!(ready.is_ready());
+            assert!(DROPPED.get());
+            OTHER.take();
+            let seen = SEEN.take();
+            assert_eq!(seen.len(), Reports::ALL.len() * 2);
             for &report in Reports::ALL {
-                report.send(number);
-                let inner = Reports::begin();
-                report.send(number);
-                inner.finish();
+                let known = seen.iter().filter(|&&e| e == report.event(number));
+                assert_eq!(known.count(), 2);
             }
-            SEEN.with_borrow(|seen| assert!(seen.is_empty()));
-            OTHER.with(|slot| assert!(slot.borrow().is_some()));
-            Poll::Ready(())
-        });
-        assert!(ready.is_ready());
-        assert!(DROPPED.get());
-        OTHER.take();
-        let seen = SEEN.take();
-        assert_eq!(seen.len(), Reports::ALL.len() * 2);
-        for &report in Reports::ALL {
-            let known = seen.iter().filter(|&&e| e == report.event(number));
-            assert_eq!(known.count(), 2);
-        }
-    });
+        },
+    );
 }

@@ -1,7 +1,7 @@
 //! Shared dial failure attribution and wait observations.
 use super::LookupError;
+use crate::model::{SocketFailure, SocketOperation as Op};
 use std::{fmt, io, sync::Arc};
-use straumr_diagnostics::{SocketFailure, SocketOperation as Op};
 use straumr_time::tcp::{exhausted, no_family};
 pub(super) struct Step {
     pub(super) operation: Op,
@@ -185,8 +185,8 @@ impl DialError {
     }
     /// The same in the words of the diagnostics.
     #[doc(hidden)]
-    pub fn diagnostic(&self) -> straumr_diagnostics::HttpFailure {
-        use straumr_diagnostics::HttpFailure as Failure;
+    pub fn diagnostic(&self) -> crate::model::HttpFailure {
+        use crate::model::HttpFailure as Failure;
         match self {
             Self::Local(error) => self
                 .socket_failure()

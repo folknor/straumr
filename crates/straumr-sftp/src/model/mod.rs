@@ -478,3 +478,17 @@ impl StatVfs {
         )
     }
 }
+
+mod session;
+pub use session::{SftpEnd, SftpPipeOp, SftpStatusCode, SftpTimeout};
+
+straumr_base::positions!(
+    /// Zero-based change within an SFTP session. An upload keeps its opening change.
+    #[derive(Default)]
+    ChangeId: u64
+);
+straumr_base::positions!(
+    /// SFTP request number on the wire. Zero is a valid request.
+    #[derive(Default)]
+    RequestId: u32
+);

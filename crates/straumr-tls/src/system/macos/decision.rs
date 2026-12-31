@@ -1,16 +1,16 @@
 //! Pure decisions for Security.framework. OSStatus values from Apple's SecBase.h.
+use crate::model::{TlsSystemDetail as Detail, TlsSystemVerdict};
 use crate::system::machine::PlatformPath;
 use crate::system::{Extra, PlatformCall, PlatformError};
 use crate::tls::pki::Judgement;
 use crate::tls::{AlertDescription, CertificateError, CertificateReason, VerifierError};
 use crate::x509::Time;
 use alloc::vec::Vec;
-use straumr_diagnostics::{TlsSystemDetail as Detail, TlsSystemVerdict};
 
 const ITEM_NOT_FOUND: i32 = -25300;
 const NO_TRUST_SETTINGS: i32 = -25263;
 
-use straumr_diagnostics::TrustDomain::{self, Admin as ADMIN, System as SYSTEM, User as USER};
+use crate::model::TrustDomain::{self, Admin as ADMIN, System as SYSTEM, User as USER};
 
 // Application anchors take precedence over keychain policy. Leave the
 // decision to macOS on any trust setting or query failure in any domain.
@@ -410,7 +410,7 @@ mod tests {
                 ..stand_in(3, true)
             },
         ];
-        let (_, events) = straumr_test_support::observed(|| {
+        let (_, events) = straumr_test_support::observed_as::<crate::telemetry::Event, _>(|| {
             let given = anchors(
                 &extras,
                 &[4],
@@ -422,7 +422,7 @@ mod tests {
             .unwrap();
             assert!(given.is_empty());
         });
-        use straumr_diagnostics::Event::TlsSystemDetail;
+        use crate::telemetry::Event::TlsSystemDetail;
         assert!(matches!(
             events.as_slice(),
             [
@@ -714,8 +714,8 @@ mod tests {
     /// one takes the place of the first, and a call that failed is no answer.
     #[test]
     fn the_code_of_a_refusal_is_told() {
+        use crate::telemetry::Event;
         use Evaluation::{Not, Trusted};
-        use straumr_diagnostics::Event;
         let name = Not(Some(-67602));
         for (first, second, told) in [
             (Not(Some(-67818)), None, Some(Some(-67818))),
@@ -727,15 +727,16 @@ mod tests {
             (Not(Some(-108)), None, None),
             (Trusted, None, None),
         ] {
-            let (number, events) = straumr_test_support::observed(|| {
-                let judgement = Judgement::begin();
-                let said = verdict(judgement, first, true, || Ok(second), || None);
-                let Err(VerifierError::Refused(refusal)) = said else {
-                    return None;
-                };
-                let error = judgement.mark::<()>(Err(refusal.into())).unwrap_err();
-                error.certificate().and_then(CertificateError::judgement)
-            });
+            let (number, events) =
+                straumr_test_support::observed_as::<crate::telemetry::Event, _>(|| {
+                    let judgement = Judgement::begin();
+                    let said = verdict(judgement, first, true, || Ok(second), || None);
+                    let Err(VerifierError::Refused(refusal)) = said else {
+                        return None;
+                    };
+                    let error = judgement.mark::<()>(Err(refusal.into())).unwrap_err();
+                    error.certificate().and_then(CertificateError::judgement)
+                });
             let codes: Vec<_> = events
                 .iter()
                 .map(|event| match event {

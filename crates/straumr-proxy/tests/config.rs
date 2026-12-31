@@ -47,7 +47,7 @@ fn startup_inspection_is_redacted_and_only_reads_on_request() {
     assert!(!shown.contains("secret") && !shown.contains("private.example"));
     let issues = c.validate();
     assert!(issues.contains(&SkippedBypass {
-        source: straumr_diagnostics::ProxyBypassList::Environment,
+        source: straumr_proxy::model::ProxyBypassList::Environment,
         count: 1
     }));
     assert!(issues.contains(&ZeroTimeout(straumr_proxy::ConfigOption::Timeout)));
@@ -202,7 +202,7 @@ fn unconditional_and_conditional_settings() {
     assert_eq!(
         explicit.validate(),
         [SkippedBypass {
-            source: straumr_diagnostics::ProxyBypassList::Config,
+            source: straumr_proxy::model::ProxyBypassList::Config,
             count: 1
         }]
     );

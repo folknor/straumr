@@ -3,8 +3,8 @@
 //! forwards the same events to the application's logger. With neither
 //! feature, dispatch compiles away.
 //!
-//! Observer installation and number allocation are shared by callers linked
-//! to the same instance of this crate. Independently linked copies have
+//! Observer installation is shared by callers linked to the same instance of
+//! this crate. Number allocation is shared through `straumr-base`. Independently linked copies have
 //! independent registries and may issue overlapping numbers.
 //!
 //! # What an observer may do
@@ -32,83 +32,28 @@
 //!
 //! Events can include numeric protocol codes. They carry no peer-provided
 //! text, credentials, URLs, paths, message bodies, or raw errors. The one file
-//! they name is a source file of straumr's own, in [`Event::HttpInvariant`].
+//! they name is a source file of straumr's own, in the HTTP invariant report.
 //!
 //! What the crates here share about errors is in `straumr-base`.
 #![deny(unsafe_code)]
 
-pub mod certificate;
-mod client;
-mod ids;
-pub use ids::*;
-mod socks;
-pub use socks::{Socks4Reply, Socks5Reply, SocksReply};
-pub use straumr_base::StreamId;
+mod event;
+pub use event::{Event, EventRef, EventSubject, Level, Metadata, Report, line};
 mod gather;
-mod http;
-#[cfg(any(feature = "observer", feature = "process", test))]
+#[cfg(feature = "observer")]
 mod locks;
-mod model;
+pub use gather::{PendingEvents, carry, gather, told_after};
 #[doc(hidden)]
-#[cfg(any(feature = "process", test))]
-pub mod process;
-mod proxy;
-mod server;
-mod sftp;
-mod subject;
-#[cfg(any(feature = "threads", test))]
-mod thread;
-pub use certificate::CertificateFault;
-mod tls;
-mod tls_events;
-mod ws;
-use client::allocate;
-pub use client::{ClientConnection, ClientPurpose};
-#[doc(hidden)]
-pub use gather::{PendingEvents, carry, gather};
-pub use http::{
-    AddressAttempt, H2ErrorCode, HttpCoding, HttpConnectionEnd, HttpDecodeRejection, HttpDialStage,
-    HttpExchange, HttpFailure, HttpLimit, HttpProtocol, HttpRetiredProtocol, HttpRetirement,
-    SocketFailure, SocketOperation,
+pub use straumr_base::{
+    ids::{ClientConnection, JudgementId},
+    nothing_locked,
 };
-pub use model::{HelperInvocation, Level, ProcessOwner, ProcessStopOp, ThreadRole};
-pub use proxy::{
-    DiscoveryAction, DiscoveryCause, DiscoveryStage, ForwardDispatch, ForwardLogin, HttpStatusCode,
-    ProxyBypassList, ProxyHelperExit, ProxyHelperQuery, ProxyLimit, ProxyLookupFailure,
-    ProxyOriginTlsFailure, ProxyPacShortage, ProxyRoute, ProxyRouteFailure, ProxyScheme,
-    ProxySettingsFailure, ProxySettingsNews, ProxySettingsOrigin, ProxySettingsState,
-    ProxySourceProblem, RoutePosition, SspiCleanup,
-};
-pub use server::{
-    AdmissionRejection, DrainReason, HandlerWaitFailure, PathOperation, ServerCause,
-    ServerConnection, ServerIdentityStage, ServerPhase, ServerRefusal, ServerSecurity,
-    ServerStreak, ServerTransport, ServerWaitsFor, StubPhase,
-};
-pub use sftp::StatusCode as SftpStatusCode;
-pub use sftp::{SftpEnd, SftpPipeOp, SftpTimeout};
-#[doc(hidden)]
-pub use straumr_base::nothing_locked;
-pub use subject::EventSubject;
-#[cfg(any(feature = "threads", test))]
-#[doc(hidden)]
-pub use thread::{NamedThread, ThreadHandle};
-pub use tls::{
-    TlsAlertCode, TlsCause, TlsFailure, TlsFailureClass, TlsFailureLimit, TlsGroupCode,
-    TlsHandshake, TlsMismatch, TlsRetry, TlsSuiteCode, TlsVersionCode, TlsWorkerFailure,
-};
-pub use tls_events::{
-    CertificateRejection, CrlRejection, KeyLogEnd, KeyLogFailure, PlatformCode, ResponseRoute,
-    StapleRejection, TlsCrl, TlsRole, TlsRootLoad, TlsSystemDetail, TlsSystemVerdict,
-    TlsVerifierLimit, TrustDomain,
-};
-pub use ws::{WsCleanup, WsFailure, WsRefusal, WsRole};
+pub mod queue;
+pub use queue::ReportsOmitted;
 
 /// Whether this build includes event dispatch, for drivers that defer reports.
 #[doc(hidden)]
 pub const REPORTING: bool = cfg!(feature = "observer");
-
-mod event;
-pub use event::{Event, HttpShutdown};
 
 /// The one log target of the whole family, so that a single filter turns the
 /// diagnostics on and [`enabled`] asks the logger about all of them at once.
@@ -126,17 +71,6 @@ impl Level {
         }
     }
 }
-impl Event {
-    #[doc(hidden)]
-    pub fn identity_enabled() -> bool {
-        enabled_for(subject::IDENTITY)
-    }
-    #[doc(hidden)]
-    pub fn judgement_enabled() -> bool {
-        enabled_for(subject::JUDGEMENT)
-    }
-}
-
 /// Reports an event without evaluating its payload in builds without diagnostics.
 #[cfg(feature = "observer")]
 #[macro_export]
@@ -154,7 +88,7 @@ macro_rules! report {
     ($event:expr $(,)?) => {{
         $crate::nothing_locked();
         if false {
-            let _: $crate::Event = $event;
+            $crate::emit($event);
         }
     }};
 }
@@ -165,7 +99,7 @@ macro_rules! report {
 struct Readme;
 
 #[cfg(feature = "observer")]
-type Observer = Box<dyn Fn(Event) + Send + Sync>;
+type Observer = Box<dyn Fn(EventRef<'_>) + Send + Sync>;
 
 #[cfg(feature = "observer")]
 static OBSERVER: std::sync::OnceLock<Observer> = std::sync::OnceLock::new();
@@ -181,7 +115,7 @@ static OBSERVER: std::sync::OnceLock<Observer> = std::sync::OnceLock::new();
 /// sender is in there never finds that channel closed. One that comes too late is dropped at once.
 #[cfg(feature = "observer")]
 pub fn set_observer(
-    observer: impl Fn(Event) + Send + Sync + 'static,
+    observer: impl Fn(EventRef<'_>) + Send + Sync + 'static,
 ) -> Result<(), SetObserverError> {
     OBSERVER
         .set(Box::new(observer))
@@ -243,13 +177,33 @@ pub fn enabled_for(level: Level) -> bool {
 #[doc(hidden)]
 #[inline]
 #[track_caller]
-pub fn emit(event: Event) {
+pub fn emit(event: impl Report + Copy + Eq) {
+    nothing_locked();
+    #[cfg(feature = "observer")]
+    {
+        let view = EventRef::new(&event);
+        if !gather::hold_with(|| view.retain()) {
+            deliver(view);
+        }
+    }
+    #[cfg(not(feature = "observer"))]
+    let _ = event;
+}
+
+pub fn dispatch(event: &Event) {
     nothing_locked();
     #[cfg(feature = "observer")]
     if gather::hold(event) {
         return;
     }
     #[cfg(feature = "observer")]
+    deliver(event.borrow_event());
+    #[cfg(not(feature = "observer"))]
+    let _ = event;
+}
+
+#[cfg(feature = "observer")]
+fn deliver(event: EventRef<'_>) {
     straumr_base::panics::run_both(
         || {
             if let Some(observer) = OBSERVER.get() {
@@ -261,58 +215,47 @@ pub fn emit(event: Event) {
             log::log!(target: LOG_TARGET, event.level().of_log(), "{}", event.line());
         },
     );
-    #[cfg(not(feature = "observer"))]
-    let _ = event;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    pub mod sample {
+        use super::*;
+        events! {Sample{
+            One => Metadata::new(Level::Warn,None),
+            Two => Metadata::new(Level::Debug,None),
+            Three => Metadata::new(Level::Error,None),
+        }}
+    }
+    pub(super) use sample::Sample;
     #[test]
-    fn a_replay_keeps_the_level_of_the_first_failure() {
-        let connection = ClientConnection::next(ClientPurpose::Application);
-        let replay = |failure| Event::HttpReplay {
-            connection,
-            failure,
-        };
-        let tls = |failure| replay(HttpFailure::OriginTls(TlsCause::Tls(failure)));
-        assert_eq!(tls(TlsFailure::Internal).level(), Level::Error);
-        assert_eq!(tls(TlsFailure::Entropy).level(), Level::Warn);
-        assert_eq!(tls(TlsFailure::Truncated).level(), Level::Debug);
-        assert_eq!(replay(HttpFailure::Transport(None)).level(), Level::Debug);
-    }
-
-    /// There is one observer for the whole process. This is it for as long as the guard lives.
-    #[cfg(feature = "observer")]
-    pub(crate) fn observe(observer: fn(Event)) -> impl Drop {
-        use straumr_base::Lock;
-        static TURN: Lock<()> = Lock::new(());
-        static OBSERVER: Lock<fn(Event)> = Lock::new(|_| {});
-        struct Turn(#[expect(dead_code, reason = "held")] std::sync::MutexGuard<'static, ()>);
-        impl Drop for Turn {
-            fn drop(&mut self) {
-                *OBSERVER.lock() = |_| {};
-            }
+    fn common_view_keeps_the_typed_facts_and_metadata() {
+        let event = Sample::One;
+        assert_eq!(event.level(), Level::Warn);
+        assert_eq!(event.subject(), None);
+        assert_eq!(event.judgement(), None);
+        assert_eq!(event.client_connection(), None);
+        assert_eq!(event.line().to_string(), "One");
+        for report in [Sample::One, Sample::Two, Sample::Three] {
+            let event = Event::new(report);
+            let view = event.borrow_event();
+            assert_eq!(view.get(), Some(report));
+            assert_eq!(view.get::<ReportsOmitted>(), None);
+            assert_eq!(view.level(), report.level());
+            assert_eq!(view.retain(), event);
         }
-        let turn = TURN.lock();
-        *OBSERVER.lock() = observer;
-        let _already = set_observer(|event| {
-            let observer = *OBSERVER.lock();
-            observer(event);
-        });
-        Turn(turn)
     }
-
     #[cfg(feature = "observer")]
     #[test]
     fn observer_receives_structured_events() {
         use std::sync::Mutex;
         static SEEN: Mutex<Option<Event>> = Mutex::new(None);
-        let _observer = observe(|event| *SEEN.lock().unwrap() = Some(event));
-        let event = Event::TlsBundledRootsSkipped { count: 3 };
+        set_observer(|event| *SEEN.lock().unwrap() = Some(event.retain())).unwrap();
+        let event = Sample::One;
         report!(event);
-        assert_eq!(*SEEN.lock().unwrap(), Some(event));
+        assert_eq!(*SEEN.lock().unwrap(), Some(Event::new(event)));
         // A late one is dropped with what it holds.
         let held = std::sync::Arc::new(());
         let late = std::sync::Arc::clone(&held);
@@ -328,7 +271,7 @@ mod tests {
         let evaluated = Cell::new(false);
         report!({
             evaluated.set(true);
-            Event::RsaBlindingCacheBusy
+            Sample::Two
         });
         assert!(!evaluated.get());
     }

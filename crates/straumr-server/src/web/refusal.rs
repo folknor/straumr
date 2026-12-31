@@ -1,8 +1,8 @@
 //! Why the server has turned a request away that it had no room for.
 use super::{NoPlace, NoWorker, Reply, Whose};
+use crate::model::ServerRefusal;
 use crate::{BodyError, failure::shown};
 use std::{error::Error, fmt, io, sync::Arc};
-use straumr_diagnostics::ServerRefusal;
 
 /// What there was too little of for a request. It has got a 503 for that, or on HTTP/2 its
 /// stream was refused before the application saw it. A layer finds it in

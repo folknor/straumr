@@ -36,8 +36,8 @@ pub enum SettingsProgramFailure {
     Environment(InvalidInput),
     /// The profile disappeared between enumeration and a settings query.
     Vanished {
-        helper: straumr_diagnostics::HelperInvocation,
-        pid: straumr_diagnostics::ProcessId,
+        helper: crate::model::HelperInvocation,
+        pid: straumr_host::ProcessId,
         code: i32,
     },
     Spawn(io::Error),

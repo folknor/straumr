@@ -1,6 +1,8 @@
 //! The time of one attempt, what it waits on, and what is known of its proxy.
 use super::verdict::{Phase, Reach, Standing};
 use crate::locks::WaitingLock;
+use crate::model::ProxyRoute;
+use crate::telemetry::Event;
 use crate::{
     DialStep, DialTarget, Found, Network, NetworkStream, Proxy, RouteError as Error, RouteStep,
     Target, TimeLimit,
@@ -11,7 +13,7 @@ use crate::{
     socket::DialError,
 };
 use std::{io, sync::Arc, task::Poll, time::Duration};
-use straumr_diagnostics::{Event, ProxyRoute, report};
+use straumr_diagnostics::report;
 use straumr_http::socket::{Coverage, known_host};
 use straumr_time::Cutoff;
 use straumr_time::{Reading, Remaining};

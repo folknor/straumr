@@ -260,11 +260,9 @@ impl Threads {
         let (tx, rx) = mpsc::sync_channel(2);
         let pool = Arc::downgrade(&self.0);
         let host = self.0.host;
-        straumr_diagnostics::NamedThread::new(straumr_diagnostics::ThreadRole::Worker).spawn(
-            move || {
-                Self::work(&pool, id, &rx, host);
-            },
-        )?;
+        straumr_host::NamedThread::new(straumr_host::ThreadRole::Worker).spawn(move || {
+            Self::work(&pool, id, &rx, host);
+        })?;
         Ok(Worker {
             id,
             tx,

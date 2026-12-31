@@ -145,7 +145,8 @@ mod url;
 #[doc = include_str!("../README.md")]
 struct Readme;
 
-pub use straumr_diagnostics::{ConnectionId, WsRefusal as PolicyRefusal, WsRole as Role};
+pub use crate::model::{WsRefusal as PolicyRefusal, WsRole as Role};
+pub use straumr_base::ids::ConnectionId;
 
 /// HTTP types used by the handshake adapters.
 pub use straumr_http_core::{HttpRule, Method, RefusalStatus, Status};
@@ -226,3 +227,7 @@ mod tests {
         assert!(size <= 512, "size_of::<Connection>() = {size}");
     }
 }
+
+pub mod telemetry;
+
+pub mod model;

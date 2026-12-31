@@ -81,7 +81,7 @@ impl WallClock for SystemClock {
 }
 
 static TIMERS: Timers = Timers::new(|run| {
-    straumr_diagnostics::NamedThread::new(straumr_diagnostics::ThreadRole::Timer)
+    straumr_host::NamedThread::new(straumr_host::ThreadRole::Timer)
         .spawn(run)
         .map(drop)
 });
@@ -106,7 +106,7 @@ struct Timers {
     spawn: Spawn,
 }
 
-fn transition(event: straumr_diagnostics::Event) {
+fn transition(event: crate::telemetry::Event) {
     // Exit and refusal can be reported from Drop during unwind.
     straumr_base::panics::contain(|| straumr_diagnostics::report!(event));
 }
@@ -199,7 +199,7 @@ impl Timers {
                 drop(state);
                 wake_all(due.into_values());
                 if first {
-                    transition(straumr_diagnostics::Event::TimerFallback);
+                    transition(crate::telemetry::Event::TimerFallback);
                 }
             }
         }
@@ -226,7 +226,7 @@ impl Timers {
         drop(state);
         std::mem::forget(claim);
         if let Some(since) = fallback {
-            transition(straumr_diagnostics::Event::TimerRecovered {
+            transition(crate::telemetry::Event::TimerRecovered {
                 // real-time: Measure the outage of the system timer service.
                 after: since.elapsed(),
             });
@@ -245,7 +245,7 @@ impl Timers {
         let due = std::mem::take(&mut state.due);
         drop(state);
         wake_all(due.into_values());
-        transition(straumr_diagnostics::Event::TimerKeeperExited);
+        transition(crate::telemetry::Event::TimerKeeperExited);
     }
 
     /// The thread wakes whoever is due, then sleeps until the next one or a new one.

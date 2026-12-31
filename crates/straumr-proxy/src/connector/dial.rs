@@ -142,9 +142,9 @@ impl ProxyConnector {
                 seen.answered();
                 // Also if it is too late, or another route is used. This is about the proxy.
                 if let Some(info) = tls.connection().handshake_info() {
-                    straumr_diagnostics::report!(straumr_diagnostics::Event::ProxyTlsEstablished {
+                    straumr_diagnostics::report!(crate::telemetry::Event::ProxyTlsEstablished {
                         route: seen.place,
-                        handshake: info.diagnostic(),
+                        handshake: info.negotiated,
                     });
                 }
                 Ok(Unclaimed::new(Inner::Tls(Box::new(tls))))

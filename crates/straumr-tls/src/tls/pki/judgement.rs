@@ -4,11 +4,13 @@
 //! else is a detail on the way there. What a call returns to the application that made it is
 //! told by its result alone, so a [`CertificatePolicy`](super::CertificatePolicy) asked by
 //! itself gives details and no verdict.
+use crate::model::TlsRole;
+use crate::telemetry::Event;
 use crate::tls::Error;
 use crate::x509::limits::DETAILS;
 use alloc::vec::Vec;
-use straumr_diagnostics::{Event, TlsRole, report};
-use straumr_diagnostics::{JudgementId, SearchId};
+use straumr_base::ids::{JudgementId, SearchId};
+use straumr_diagnostics::report;
 
 /// One judgement of a peer, by the number in all the events about it. There is none if nobody
 /// listens as it begins, and then nothing about it is told or collected.
@@ -55,7 +57,7 @@ impl Finalizer {
                 judgement,
                 role,
                 cause: refusal.reason().diagnostic(),
-                alert: straumr_diagnostics::TlsAlertCode(refusal.alert().as_u8()),
+                alert: refusal.alert(),
                 index: refusal.position(),
                 ocsp_index: refusal.ocsp_position(),
             });
@@ -65,14 +67,14 @@ impl Finalizer {
 }
 #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
 impl Judgement {
-    pub(crate) fn detail(self, detail: straumr_diagnostics::TlsSystemDetail) {
+    pub(crate) fn detail(self, detail: crate::model::TlsSystemDetail) {
         if let Some(judgement) = self.0 {
             report!(Event::TlsSystemDetail { judgement, detail });
         }
     }
 
     /// What the system had said about a peer that is refused.
-    pub(crate) fn system(self, verdict: straumr_diagnostics::TlsSystemVerdict) {
+    pub(crate) fn system(self, verdict: crate::model::TlsSystemVerdict) {
         if let Some(judgement) = self.0 {
             report!(Event::TlsSystemVerdict { judgement, verdict });
         }
@@ -85,7 +87,8 @@ struct SearchContext {
     search: SearchId,
 }
 
-use straumr_diagnostics::{CertificateRejection, CrlRejection, TlsCrl};
+use crate::model::{CrlRejection, TlsCrl};
+use crate::tls::CertificateRejection;
 #[derive(Clone, Copy)]
 pub(super) enum SearchDetail {
     CertificateRejected {
@@ -132,7 +135,7 @@ impl Trail {
         index: crate::tls::OcspIndex,
         child_index: crate::tls::ChainIndex,
         issuer: Option<crate::SpkiSha256>,
-        cause: straumr_diagnostics::StapleRejection,
+        cause: crate::model::StapleRejection,
     ) {
         let Some(context) = self.open else { return };
         let detail = Event::TlsStapleSkipped {
@@ -160,8 +163,8 @@ impl Trail {
     }
 
     // At most one new issuer per distinct detail, including the first omitted one.
-    fn issuer(&mut self, key: Issuer) -> straumr_diagnostics::IssuerOrdinal {
-        straumr_diagnostics::IssuerOrdinal(
+    fn issuer(&mut self, key: Issuer) -> crate::model::IssuerOrdinal {
+        crate::model::IssuerOrdinal(
             self.issuers
                 .iter()
                 .position(|seen| seen == &key)
@@ -232,8 +235,8 @@ impl Trail {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use straumr_diagnostics::CertificateRejection as Cause;
-    use straumr_test_support::observed;
+    use crate::tls::CertificateRejection as Cause;
+    use straumr_test_support::observed_as;
 
     /// The position of the certificate and that of the response are two things, and what is
     /// no refusal is not told.
@@ -241,10 +244,10 @@ mod tests {
     fn the_end_is_told_in_the_words_of_the_error() {
         use crate::tls::pki::{CertificateReason, Fault};
         let fault = Fault {
-            ocsp_position: Some(straumr_diagnostics::OcspIndex(2)),
+            ocsp_position: Some(crate::model::OcspIndex(2)),
             ..Fault::at(CertificateReason::Revoked, crate::tls::ChainIndex(1))
         };
-        let ((), events) = observed(|| {
+        let ((), events) = observed_as::<crate::telemetry::Event, _>(|| {
             let (judgement, finish) = Judgement::handshake();
             let checked = judgement.mark::<()>(Err(fault.clone().into()));
             let told = finish.settle(TlsRole::Server, judgement.mark(checked));
@@ -275,7 +278,7 @@ mod tests {
             panic!("{events:?}");
         };
         assert_eq!(
-            (role, cause, alert.0),
+            (role, cause, alert.as_u8()),
             (TlsRole::Server, Cause::Revoked, 44)
         );
         assert_eq!((index.unwrap().0, ocsp_index.unwrap().0), (1, 2));
@@ -285,7 +288,7 @@ mod tests {
     #[test]
     fn without_a_listener_there_is_no_number_and_no_event() {
         use crate::tls::pki::CertificateReason;
-        let (told, events) = observed(|| {
+        let (told, events) = observed_as::<crate::telemetry::Event, _>(|| {
             let refusal = || Err(Error::Certificate(CertificateReason::Purpose.into()));
             let numbered = Judgement::begin().mark::<()>(refusal());
             assert!(
@@ -299,7 +302,7 @@ mod tests {
             );
             let silent = Judgement(None);
             Trail::new(silent).tell(SearchDetail::CertificateRejected {
-                index: straumr_diagnostics::ChainIndex(0),
+                index: crate::model::ChainIndex(0),
                 cause: Cause::Expired,
             });
             Finalizer(silent).settle(TlsRole::Client, numbered)
@@ -310,11 +313,11 @@ mod tests {
 
     #[test]
     fn distinct_issuers_survive_deduplication() {
-        let (_, events) = observed(|| {
+        let (_, events) = observed_as::<crate::telemetry::Event, _>(|| {
             let mut trail = Trail::new(Judgement::begin());
             for issuer in [[1; 32], [1; 32], [2; 32]] {
                 trail.tell(SearchDetail::PathRejected {
-                    child_index: straumr_diagnostics::ChainIndex(0),
+                    child_index: crate::model::ChainIndex(0),
                     issuer: crate::CertSha256::of_der(&issuer),
                     anchor: false,
                     cause: Cause::Expired,
@@ -325,11 +328,11 @@ mod tests {
             events[..],
             [
                 Event::TlsPathRejected {
-                    issuer: straumr_diagnostics::IssuerOrdinal(0),
+                    issuer: crate::model::IssuerOrdinal(0),
                     ..
                 },
                 Event::TlsPathRejected {
-                    issuer: straumr_diagnostics::IssuerOrdinal(1),
+                    issuer: crate::model::IssuerOrdinal(1),
                     ..
                 }
             ]
@@ -339,7 +342,7 @@ mod tests {
     /// Only something new uses up what may be told, and only something new is left out.
     #[test]
     fn a_search_tells_each_detail_once_and_not_too_many() {
-        let ((), events) = observed(|| {
+        let ((), events) = observed_as::<crate::telemetry::Event, _>(|| {
             let judgement = Judgement::begin();
             for _search in 0..2 {
                 let mut trail = Trail::new(judgement);
@@ -350,10 +353,10 @@ mod tests {
                     });
                 };
                 for index in (0..DETAILS).chain(0..DETAILS) {
-                    tell(straumr_diagnostics::ChainIndex(index));
+                    tell(crate::model::ChainIndex(index));
                 }
                 for index in [DETAILS, 0, DETAILS + 1] {
-                    tell(straumr_diagnostics::ChainIndex(index));
+                    tell(crate::model::ChainIndex(index));
                 }
             }
         });
@@ -369,7 +372,7 @@ mod tests {
                 let expected = Event::TlsCertificateRejected {
                     judgement,
                     search,
-                    index: straumr_diagnostics::ChainIndex(at),
+                    index: crate::model::ChainIndex(at),
                     cause: Cause::Expired,
                 };
                 assert_eq!(*detail, expected);

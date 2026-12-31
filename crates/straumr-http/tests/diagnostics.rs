@@ -6,10 +6,9 @@ use std::{
     net::{Shutdown, TcpListener},
     thread,
 };
-use straumr_diagnostics::{
-    ClientConnection, Event, HttpCoding as Coding, HttpDecodeRejection as Cause,
-};
+use straumr_base::ids::ClientConnection;
 use straumr_http::{BlockingClient, BlockingResponse, Config, ErrorKind, LimitKind, Request};
+use straumr_http::{ContentCoding as Coding, DecodeError as Cause, telemetry::Event};
 use straumr_test_support::process_events;
 use straumr_test_support::{Peer, patience, read_head};
 
@@ -53,32 +52,29 @@ straumr_test_support::isolated_test!(
 fn run_a_refused_coding_is_reported_once_with_its_reason() {
     let _capture = process_events::filtered(|event| {
         matches!(
-            event,
-            Event::HttpDecodeRejected { .. } | Event::HttpInvariant { .. }
+            event.get::<Event>(),
+            Some(Event::HttpDecodeRejected { .. } | Event::HttpInvariant { .. })
         )
     });
 
     let window = ErrorKind::Limit(LimitKind::DecoderWindow);
-    for (name, content, coding, cause, kind) in [
+    for (name, content, cause, kind) in [
         (
             "gzip",
             &b"no gzip in here at all"[..],
-            Coding::Gzip,
-            Cause::Corrupt,
+            Cause::Corrupt(Coding::Gzip),
             ErrorKind::Decode,
         ),
         (
             "gzip",
             b"\x1f",
-            Coding::Gzip,
-            Cause::EndsEarly,
+            Cause::EndsEarly(Coding::Gzip),
             ErrorKind::Decode,
         ),
         (
             "br",
             b"\x06x",
-            Coding::Brotli,
-            Cause::TrailingData,
+            Cause::TrailingData(Coding::Br),
             ErrorKind::Decode,
         ),
         // Zstd content is a series of frames, so a byte after one is the start of
@@ -86,36 +82,35 @@ fn run_a_refused_coding_is_reported_once_with_its_reason() {
         (
             "zstd",
             b"\x28\xb5\x2f\xfd\x20\0\x01\0\0x",
-            Coding::Zstd,
-            Cause::EndsEarly,
+            Cause::EndsEarly(Coding::Zstd),
             ErrorKind::Decode,
         ),
         // A frame that names a dictionary, and one with a window of 32 MiB.
         (
             "zstd",
             b"\x28\xb5\x2f\xfd\x21\x05\0\x01\0\0",
-            Coding::Zstd,
             Cause::DictionaryRequired,
             ErrorKind::Decode,
         ),
         (
             "zstd",
             b"\x28\xb5\x2f\xfd\0\x78\x01\0\0",
-            Coding::Zstd,
-            Cause::Window,
+            Cause::Window {
+                window_size: 32 << 20,
+                limit: 16 << 20,
+            },
             window,
         ),
     ] {
         let (refused, connection) = fetch(name, content).unwrap();
-        assert_eq!(refused, kind, "{coding:?} {cause:?}");
+        assert_eq!(refused, kind, "{cause:?}");
         let events = process_events::drain();
         let expected = [Event::HttpDecodeRejected {
-            exchange: straumr_diagnostics::HttpExchange {
+            exchange: straumr_http::model::HttpExchange {
                 connection,
-                ordinal: straumr_diagnostics::RequestOrdinal::new(std::num::NonZeroU64::MIN),
+                ordinal: straumr_http::model::RequestOrdinal::new(std::num::NonZeroU64::MIN),
                 stream: None,
             },
-            coding,
             cause,
         }];
         assert!(events == expected, "{events:?}, expected {expected:?}");

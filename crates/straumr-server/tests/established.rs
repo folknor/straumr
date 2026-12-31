@@ -9,9 +9,9 @@ use std::{
         atomic::{AtomicU64, Ordering::SeqCst},
     },
 };
-use straumr_diagnostics::{
-    Event, EventSubject, Level, ServerConnection, ServerPhase, TlsHandshake,
-};
+use straumr_diagnostics::{EventSubject, Level};
+use straumr_server::model::{ServerConnection, ServerPhase};
+use straumr_server::telemetry::Event;
 use straumr_server::{
     BodyError, BodyLimit, FinalStatus, Method, Response,
     blocking::{self, Decision},
@@ -21,6 +21,7 @@ use straumr_server::{
 use straumr_test_support::process_events;
 use straumr_test_support::{Peer, SkewedClock};
 use straumr_time::Clock;
+use straumr_tls::tls::Negotiated;
 use straumr_tls::{
     TlsStream,
     tls::{ClientPolicy, ClientTarget, Connection, NamedGroup, ProtocolVersion},
@@ -36,21 +37,21 @@ use support::{AnyStop, BEYOND, Running};
 fn seen<T>(of: impl Fn(Event) -> Option<T>) -> Vec<T> {
     process_events::snapshot()
         .into_iter()
-        .filter_map(of)
+        .filter_map(|e| of(e.get()?))
         .collect()
 }
-fn accepted(server: Option<straumr_diagnostics::ServerId>) -> Vec<ServerConnection> {
+fn accepted(server: Option<straumr_base::ids::ServerId>) -> Vec<ServerConnection> {
     seen(|event| match event {
         Event::ServerAccepted { connection } if connection.server == server => Some(connection),
         _ => None,
     })
 }
 /// Everything that any event says of a handshake of this server.
-fn established(
-    server: Option<straumr_diagnostics::ServerId>,
-) -> Vec<(ServerConnection, TlsHandshake)> {
+fn established(server: Option<straumr_base::ids::ServerId>) -> Vec<(ServerConnection, Negotiated)> {
     seen(|event| {
-        let handshake = event.handshake()?;
+        let Event::ServerTlsEstablished { handshake, .. } = event else {
+            return None;
+        };
         let Event::ServerTlsEstablished { connection, .. } = event else {
             panic!("{event:?}")
         };
@@ -73,14 +74,14 @@ enum Kind {
 }
 
 struct Served {
-    server: Option<straumr_diagnostics::ServerId>,
+    server: Option<straumr_base::ids::ServerId>,
     /// The second is that for HTTPS.
     plain: Option<SocketAddr>,
     secure: SocketAddr,
     running: Running<AnyStop>,
 }
 impl Served {
-    fn finish(self) -> Option<straumr_diagnostics::ServerId> {
+    fn finish(self) -> Option<straumr_base::ids::ServerId> {
         self.running.finish();
         self.server
     }
@@ -170,10 +171,10 @@ fn trusting(policy: ClientPolicy, identity: &Identity) -> ClientTarget {
 }
 
 /// Makes a request. What the client says that the handshake settled.
-fn ask(addr: SocketAddr, config: &ClientTarget) -> io::Result<TlsHandshake> {
+fn ask(addr: SocketAddr, config: &ClientTarget) -> io::Result<Negotiated> {
     let client = Connection::client(config).map_err(io::Error::other)?;
     let mut stream = TlsStream::new(Peer::loopback(addr), client)?;
-    let settled = stream.connection().handshake_info().unwrap().diagnostic();
+    let settled = stream.connection().handshake_info().unwrap().negotiated;
     exchange(&mut stream)?;
     Ok(settled)
 }
@@ -225,7 +226,10 @@ fn run_a_server_tells_once_what_the_tls_of_a_connection_has_settled() {
         ]
         .map(|(policy, version, retried)| {
             let settled = ask(running.secure, &trusting(policy, &identity)).unwrap();
-            assert_eq!((settled.version.0, settled.retried), (version, retried));
+            assert_eq!(
+                (settled.version().as_u16(), settled.retried),
+                (version, retried)
+            );
             settled
         });
         // This client does not go on.

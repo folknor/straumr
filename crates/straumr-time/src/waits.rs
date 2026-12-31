@@ -170,7 +170,7 @@ impl Silence {
 /// inherits the write's continuation, even when returned through another layer.
 #[derive(Clone, Debug)]
 pub(crate) struct Mark {
-    call: straumr_diagnostics::WaitId,
+    call: straumr_base::ids::WaitId,
     saved: Option<(Arc<()>, Way, Own)>,
 }
 
@@ -245,7 +245,7 @@ impl Own {
 struct Active {
     /// None if the call only goes on with what is kept.
     bound: Option<Bound>,
-    call: straumr_diagnostics::WaitId,
+    call: straumr_base::ids::WaitId,
     saved: Option<(Arc<()>, Way, Own)>,
 }
 
@@ -288,7 +288,7 @@ struct Active {
 #[derive(Default)]
 pub struct Operation {
     cutoff: Option<Cutoff>,
-    call: Option<straumr_diagnostics::WaitId>,
+    call: Option<straumr_base::ids::WaitId>,
     saved: Option<(Arc<()>, Way, Own)>,
 }
 
@@ -326,7 +326,7 @@ impl Operation {
         self.cutoff = bound.as_ref().map(|b| b.cutoff.clone());
         // Distinguish calls even across nested scopes and threads without
         // allocating a fresh reference count for every successful read.
-        let call = straumr_diagnostics::WaitId::next();
+        let call = straumr_base::ids::WaitId::next();
         let active = Active {
             bound,
             call,
@@ -435,7 +435,7 @@ pub struct Until {
 }
 
 impl Until {
-    fn marked(&self, call: straumr_diagnostics::WaitId) -> Mark {
+    fn marked(&self, call: straumr_base::ids::WaitId) -> Mark {
         Mark {
             call,
             saved: Some((std::sync::Arc::clone(&self.transport), self.way, self.own)),

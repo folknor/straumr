@@ -56,7 +56,8 @@ So do not be timid:
 | `crates/straumr-proxy` | proxy discovery and tunnels |
 | `crates/straumr-sftp` | SFTP client over the system `ssh` |
 | `crates/straumr-base` | What every crate shares and has once: what `Debug` shows of a foreign error, the printing of an error with its causes, what becomes of a panic that is stopped, locks that a panic does not poison and the check of the order in which they are taken, the wiping of memory, Base64, and the calendar |
-| `crates/straumr-diagnostics` | Structured events shared across crates, delivered to an observer or the application logger, the one way to start a thread, and to kill a process |
+| `crates/straumr-diagnostics` | Common view and delivery of each crate's own structured reports to an observer or the application logger |
+| `crates/straumr-host` | Named threads, process supervision and reaping |
 | `crates/straumr-test-support` | Unpublished helpers for isolated filesystems, host dependencies, socket peers and servers of them, heads of HTTP, closed ports, a manual clock, hang guards, the dates of test certificates, the diagnostics that one thread hears, allocation counts, a look at freed memory, hex and fixed streams of numbers in workspace tests |
 | `crates/straumr-test-http1` | Unpublished drivers of HTTP/1.1 connections and the reference parser that they are held to, for the tests of straumr-http-core and the fuzzers |
 | `crates/straumr-test-ws` | Unpublished WebSocket client with masks that are the same in every run, for the tests of straumr-ws and its fuzzers |

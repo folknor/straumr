@@ -271,7 +271,9 @@ impl Identity {
                     straumr_tls::x509::IssueError::Invalid(straumr_tls::x509::Error::Entropy(_))
                 ) {
                     // diagnostics only: no server has this identity yet.
-                    straumr_diagnostics::report!(straumr_diagnostics::Event::EntropyUnavailable);
+                    straumr_diagnostics::report!(
+                        straumr_crypto::telemetry::Event::EntropyUnavailable
+                    );
                 }
             })
             .map_err(invalid)?;
@@ -388,7 +390,7 @@ pub struct Snapshot(Arc<Offers>);
 
 impl Snapshot {
     /// Correlates `ServerIdentityAges` with this acceptor until its leaf changes.
-    pub fn identity_generation(&self) -> straumr_diagnostics::IdentityGeneration {
+    pub fn identity_generation(&self) -> straumr_base::ids::IdentityGeneration {
         self.0.aging.generation
     }
 

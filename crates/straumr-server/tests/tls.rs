@@ -765,8 +765,8 @@ fn waiting_for_a_slot() {
         let holder = connect(server.addr, trust(&id)).unwrap();
         eventually("the server's end of the handshake", || {
             let id = stats.server().expect("a running server has an identity");
-            straumr_test_support::process_events::snapshot().iter().any(|event| matches!(event,
-                straumr_diagnostics::Event::ServerTlsEstablished {connection, ..} if connection.server == Some(id)
+            straumr_test_support::process_events::snapshot().iter().filter_map(straumr_diagnostics::Event::get::<straumr_server::telemetry::Event>).any(|event| matches!(event,
+                straumr_server::telemetry::Event::ServerTlsEstablished {connection, ..} if connection.server == Some(id)
             ))
         });
         let waiting = tcp(server.addr);

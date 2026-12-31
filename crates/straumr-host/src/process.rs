@@ -19,7 +19,6 @@
 use crate::locks::{ArrivalsLock, MailLock};
 use crate::{Event, NamedThread, ProcessOwner, ProcessStopOp};
 use std::{
-    collections::VecDeque,
     io,
     process::{Child, ExitStatus},
     time::{Duration, Instant},
@@ -137,7 +136,7 @@ fn reserve_reaper(
     start: impl FnOnce() -> io::Result<()>,
 ) -> Result<Reaper, ReaperRefused> {
     let place = children.reserve().map_err(|full| {
-        crate::report!(Event::ProcessCapacity { limit: full.limit });
+        straumr_diagnostics::report!(Event::ProcessCapacity { limit: full.limit });
         ReaperRefused::Full(full)
     })?;
     start().map_err(ReaperRefused::Thread)?;
@@ -227,10 +226,7 @@ impl<P> Desk<P> {
             arrival: Signal::new(),
             mail: MailLock::new(Mail {
                 refused: None,
-                earlier: 0,
-                late: 0,
-                failed: 0,
-                untold: VecDeque::new(),
+                untold: straumr_diagnostics::queue::Queue::new("process", policy.capacity),
                 telling: false,
                 again: None,
             }),
@@ -319,7 +315,8 @@ impl<P: Process + Send + 'static> Desk<P> {
         mut now: impl FnMut() -> Instant,
         spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> io::Result<()>,
     ) -> Option<Instant> {
-        let events = observe_all::<{ crate::REPORTING }, _>(self.policy, waiting, &mut now);
+        let events =
+            observe_all::<{ straumr_diagnostics::REPORTING }, _>(self.policy, waiting, &mut now);
         let again = self.post(events, now(), spawn);
         waiting.iter().map(|one| one.next).chain(again).min()
     }
@@ -341,11 +338,16 @@ mod tests {
     };
     use straumr_test_wait::eventually;
 
-    const HELPER: ProcessOwner = ProcessOwner::ProxyHelper(crate::HelperInvocation {
-        query: crate::ProxyHelperQuery::GnomeSettings,
-        number: crate::HelperId::TEST,
-    });
-    const SESSION: ProcessOwner = ProcessOwner::SftpSession(crate::SessionId::TEST);
+    fn helper() -> ProcessOwner {
+        static ID: std::sync::LazyLock<crate::HelperId> =
+            std::sync::LazyLock::new(crate::HelperId::next);
+        ProcessOwner::ProxyHelper(*ID)
+    }
+    fn session() -> ProcessOwner {
+        static ID: std::sync::LazyLock<crate::SessionId> =
+            std::sync::LazyLock::new(crate::SessionId::next);
+        ProcessOwner::SftpSession(*ID)
+    }
     const PID: crate::ProcessId = crate::ProcessId(7);
 
     fn refused() -> io::Error {
@@ -439,7 +441,7 @@ mod tests {
         let script = Script::new(&[GONE]);
         let kills = std::sync::Arc::clone(&script.kills);
         assert!(matches!(
-            desk.stop(script, None, SESSION),
+            desk.stop(script, None, session()),
             Stopped::OwnershipLost(_)
         ));
         assert_eq!(kills.load(SeqCst), 0);
@@ -447,7 +449,7 @@ mod tests {
 
         // real-time: only a place to count from.
         let start = Instant::now();
-        let mut all = vec![waiting(&[UNKNOWN, GONE], HELPER, start)];
+        let mut all = vec![waiting(&[UNKNOWN, GONE], helper(), start)];
         assert!(observe_all::<false, _>(PRODUCTION, &mut all, || start).is_empty());
         assert_eq!(all.len(), 1);
         let next = all[0].next;
@@ -476,22 +478,21 @@ mod tests {
     fn stop(script: Script) -> (usize, bool, Vec<ProcessStopOp>) {
         let desk = Desk::new(PRODUCTION);
         let kills = Arc::clone(&script.kills);
-        let (stopped, events) = crate::gather(|| desk.stop(script, None, HELPER));
+        let (stopped, events) = straumr_diagnostics::gather(|| desk.stop(script, None, helper()));
         let ops: Vec<_> = events
             .iter()
-            .copied()
-            .map(|event| match event {
+            .map(|event| match event.get::<Event>().unwrap() {
                 Event::ProcessStopFailed {
-                    owner: HELPER,
+                    owner,
                     pid: PID,
                     op,
                     ..
-                } => op,
+                } if owner == helper() => op,
                 other => panic!("{other:?}"),
             })
             .collect();
         let attempted = stopped.attempted();
-        if crate::REPORTING {
+        if straumr_diagnostics::REPORTING {
             assert_eq!(
                 ops.first(),
                 stopped.first_failure().as_ref().map(|(op, _)| op)
@@ -534,7 +535,7 @@ mod tests {
             if let Event::ProcessStopFailed {
                 op: ProcessStopOp::Kill,
                 ..
-            } = event
+            } = event.get::<Event>().unwrap()
             {
                 // A failed assertion here would only be the panic that follows.
                 let arrivals = DESK.arrivals.try_lock();
@@ -542,7 +543,7 @@ mod tests {
                 panic!("the observer");
             }
         });
-        contain(|| drop(DESK.stop(script, None, SESSION)));
+        contain(|| drop(DESK.stop(script, None, session())));
         assert_eq!(HANDED.load(SeqCst), 1);
         assert_eq!(DESK.arrivals.lock().new.len(), 1);
     }
@@ -553,7 +554,10 @@ mod tests {
         let mut script = Script::new(&[INTERRUPTED, INTERRUPTED, RUNS]);
         script.kill = || Err(refused());
         let kills = std::sync::Arc::clone(&script.kills);
-        assert!(matches!(desk.stop(script, None, HELPER), Stopped::Deferred));
+        assert!(matches!(
+            desk.stop(script, None, helper()),
+            Stopped::Deferred
+        ));
         assert_eq!(kills.load(SeqCst), 0);
         let mut all = std::mem::take(&mut desk.arrivals.lock().new);
         let now = all[0].next;
@@ -574,7 +578,7 @@ mod tests {
         let script = Script::new(&[INTERRUPTED, INTERRUPTED, UNKNOWN, UNKNOWN, RUNS, ENDED]);
         let kills = Arc::clone(&script.kills);
         assert!(matches!(
-            desk.stop(script, None, SESSION),
+            desk.stop(script, None, session()),
             Stopped::Deferred
         ));
         let mut all = std::mem::take(&mut desk.arrivals.lock().new);
@@ -607,7 +611,7 @@ mod tests {
         let script = Script::new(&[INTERRUPTED, INTERRUPTED, INTERRUPTED, GONE]);
         let kills = Arc::clone(&script.kills);
         assert!(matches!(
-            desk.stop(script, None, SESSION),
+            desk.stop(script, None, session()),
             Stopped::Deferred
         ));
         let mut all = std::mem::take(&mut desk.arrivals.lock().new);
@@ -645,9 +649,9 @@ mod tests {
             count,
         };
         let mut all = vec![
-            waiting(&[RUNS], HELPER, start),
-            waiting(&[RUNS, RUNS, ENDED], SESSION, start),
-            waiting(&[RUNS], SESSION, start),
+            waiting(&[RUNS], helper(), start),
+            waiting(&[RUNS, RUNS, ENDED], session(), start),
+            waiting(&[RUNS], session(), start),
         ];
         assert_eq!(look_at_all(PRODUCTION, &mut all, || start), []);
         // Not before the next look is due.
@@ -657,18 +661,18 @@ mod tests {
             assert_eq!(one.next, start + PRODUCTION.first);
         }
         // One that is looked at after the others can have ended, and does not count.
-        all.push(waiting(&[ENDED], HELPER, start));
+        all.push(waiting(&[ENDED], helper(), start));
         assert_eq!(
             look_at_all(PRODUCTION, &mut all, || start + PRODUCTION.warn),
-            [late(HELPER, 3), late(SESSION, 3), late(SESSION, 3)]
+            [late(helper(), 3), late(session(), 3), late(session(), 3)]
         );
         let later = start + PRODUCTION.warn + PRODUCTION.ceiling;
         assert_eq!(look_at_all(PRODUCTION, &mut all, || later), []);
         assert_eq!(all.len(), 2, "the second has ended");
-        all.push(waiting(&[RUNS], HELPER, start));
+        all.push(waiting(&[RUNS], helper(), start));
         assert_eq!(
             look_at_all(PRODUCTION, &mut all, || later),
-            [late(HELPER, 3)]
+            [late(helper(), 3)]
         );
     }
 
@@ -676,7 +680,7 @@ mod tests {
     fn interrupts_and_ordinary_failures_both_back_off() {
         // real-time: only a place to count from.
         let start = Instant::now();
-        let mut all = vec![waiting(&[INTERRUPTED, ENDED], HELPER, start)];
+        let mut all = vec![waiting(&[INTERRUPTED, ENDED], helper(), start)];
         assert_eq!(
             look_at_all(PRODUCTION, &mut all, || start + PRODUCTION.warn),
             []
@@ -689,9 +693,9 @@ mod tests {
         );
         assert!(all.is_empty());
 
-        all.push(waiting(&[UNKNOWN, ENDED], SESSION, start));
+        all.push(waiting(&[UNKNOWN, ENDED], session(), start));
         let lost = Event::ProcessStopFailed {
-            owner: SESSION,
+            owner: session(),
             pid: PID,
             op: ProcessStopOp::Reap,
             kind: io::ErrorKind::PermissionDenied,
@@ -707,7 +711,7 @@ mod tests {
     fn a_process_is_looked_at_less_often_as_time_goes_by() {
         // real-time: only a place to count from.
         let start = Instant::now();
-        let mut all = vec![waiting(&[RUNS], HELPER, start)];
+        let mut all = vec![waiting(&[RUNS], helper(), start)];
         let (mut looks, mut told) = (Vec::new(), Vec::new());
         while looks.len() < 20 {
             let at = all[0].next;
@@ -725,14 +729,14 @@ mod tests {
         static ONE: Capacity = Capacity::new(1);
         let held = ONE.reserve().unwrap();
         let (refused, events) =
-            crate::gather(|| reserve_reaper(&ONE, || panic!("no thread needed")));
+            straumr_diagnostics::gather(|| reserve_reaper(&ONE, || panic!("no thread needed")));
         assert!(matches!(
             refused,
             Err(ReaperRefused::Full(Full { limit: 1 }))
         ));
-        if crate::REPORTING {
+        if straumr_diagnostics::REPORTING {
             assert_eq!(events, [Event::ProcessCapacity { limit: 1 }]);
-            assert_eq!(events[0].level(), crate::Level::Warn);
+            assert_eq!(events[0].level(), straumr_diagnostics::Level::Warn);
         }
         drop(held);
         assert!(matches!(
@@ -780,7 +784,7 @@ mod tests {
     fn a_failed_turn_keeps_ownership_for_the_next_pass() {
         static DESK: Desk<Script> = Desk::new(PRODUCTION);
         let now = Instant::now();
-        let mut all = vec![waiting(&[ENDED], HELPER, now)];
+        let mut all = vec![waiting(&[ENDED], helper(), now)];
         contain(|| {
             DESK.turn(&mut all, || panic!("turn"), |_| unreachable!());
         });
@@ -793,8 +797,8 @@ mod tests {
     #[cfg(feature = "observer")]
     fn a_reporter_can_finish_before_spawn_returns() {
         static DESK: Desk<Script> = Desk::new(PRODUCTION);
-        let event = Event::EntropyUnavailable;
-        let (next, events) = crate::gather(|| {
+        let event = Event::ProcessCapacity { limit: 1 };
+        let (next, events) = straumr_diagnostics::gather(|| {
             DESK.post(vec![event], Instant::now(), |run| {
                 assert!(DESK.mail.try_lock().is_some());
                 run();
@@ -814,12 +818,12 @@ mod tests {
         let start = Instant::now();
         let event = Event::ProcessOutlivesKill {
             refused: None,
-            owner: HELPER,
+            owner: helper(),
             pid: PID,
             count: 1,
         };
         let post = || DESK.post(vec![event], start, |_| Err(refused()));
-        let (again, immediate) = crate::gather(post);
+        let (again, immediate) = straumr_diagnostics::gather(post);
         assert!(immediate.is_empty());
         let mut again = again;
         for _ in 0..PRODUCTION.capacity {
@@ -831,28 +835,27 @@ mod tests {
             Ok(())
         });
         assert_eq!(next, None);
-        let ((), told) = crate::gather(run.unwrap());
+        let ((), told) = straumr_diagnostics::gather(run.unwrap());
         let failure = Event::ThreadStartFailed {
             role: crate::ThreadRole::Report,
             kind: io::ErrorKind::PermissionDenied,
         };
+        assert_eq!(told.len(), 3);
+        assert_eq!(told[0], event);
+        assert_eq!(told[1], failure);
         assert_eq!(
-            told,
-            [
-                event,
-                failure,
-                Event::ProcessReportsDropped {
-                    reporter_refusals: PRODUCTION.capacity,
-                    outlives_kill: 0,
-                    stop_failed: 0,
-                }
-            ]
+            told[2],
+            straumr_diagnostics::ReportsOmitted {
+                source: "process",
+                subject: None,
+                count: PRODUCTION.capacity
+            }
         );
     }
 
     #[test]
     #[cfg(feature = "observer")]
-    fn what_finds_no_thread_is_told_later_and_the_oldest_makes_room() {
+    fn what_finds_no_thread_is_told_later_and_the_oldest_stays() {
         static DESK: Desk<Script> = Desk::new(Policy {
             capacity: 4,
             reporter_retry: Duration::from_secs(2),
@@ -862,13 +865,13 @@ mod tests {
         let start = Instant::now();
         let late = |count| Event::ProcessOutlivesKill {
             refused: None,
-            owner: HELPER,
+            owner: helper(),
             pid: PID,
             count,
         };
         assert_eq!(DESK.post(Vec::new(), start, |_| unreachable!()), None);
         // The failed probe is retried before the reporter is due.
-        let mut all = vec![waiting(&[UNKNOWN, ENDED], SESSION, start)];
+        let mut all = vec![waiting(&[UNKNOWN, ENDED], session(), start)];
         let again = start + DESK.policy.reporter_retry;
         let turn = DESK.turn(&mut all, || start, |_| Err(refused()));
         let retry = start + PRODUCTION.first;
@@ -895,21 +898,25 @@ mod tests {
         // One is at it already.
         let many = (1..=DESK.policy.capacity + 1).map(late).collect();
         assert_eq!(DESK.post(many, again, |_| unreachable!()), None);
-        let ((), told) = crate::gather(run.unwrap());
+        let ((), told) = straumr_diagnostics::gather(run.unwrap());
         assert_eq!(told.len(), DESK.policy.capacity + 2);
         assert_eq!(told[1], REPORTER.refusal(&refused()));
         assert_eq!(
             told[2],
-            Event::ProcessReportsDropped {
-                reporter_refusals: 0,
-                outlives_kill: 2,
-                stop_failed: 1,
+            straumr_diagnostics::ReportsOmitted {
+                source: "process",
+                subject: None,
+                count: 3
             }
         );
-        assert_eq!(
-            (told[0], told[told.len() - 1]),
-            (late(2), late(DESK.policy.capacity + 1))
-        );
+        assert!(matches!(
+            told[0].get::<Event>(),
+            Some(Event::ProcessStopFailed {
+                op: ProcessStopOp::Reap,
+                ..
+            })
+        ));
+        assert_eq!(told[3..], [late(0), late(1), late(2)]);
         assert!(!DESK.mail.lock().telling);
     }
 
@@ -930,14 +937,17 @@ mod tests {
             let kept = POOL.reserve().unwrap();
             let free = std::sync::Arc::downgrade(&kept);
             assert!(
-                DESK.stop(Stuck(Arc::clone(&end)), Some((kept, None)), HELPER)
+                DESK.stop(Stuck(Arc::clone(&end)), Some((kept, None)), helper())
                     .attempted()
             );
             (end, free)
         };
         let closed = GATE.lock();
         let _observer = crate::tests::observe(|event| {
-            if matches!(event, Event::ProcessOutlivesKill { .. }) {
+            if matches!(
+                event.get::<Event>().unwrap(),
+                Event::ProcessOutlivesKill { .. }
+            ) {
                 if CALLS.fetch_add(1, SeqCst) == 0 {
                     panic!("the observer");
                 }
@@ -971,7 +981,7 @@ mod tests {
 fn settings_process_docs() {
     assert_eq!(PRODUCTION.warn, Duration::from_secs(5));
     for source in [
-        include_str!("event.rs"),
+        include_str!("telemetry.rs"),
         include_str!("../../../docs/timeouts-and-errors.md"),
     ] {
         assert!(source.contains("five seconds"));

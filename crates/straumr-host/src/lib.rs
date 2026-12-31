@@ -1,32 +1,14 @@
-//! Vocabulary shared by event components. No dispatch or runtime dependencies.
-use crate::{ProxyHelperQuery, SessionId};
-
-/// Severity of a diagnostic.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Level {
-    Debug,
-    Warn,
-    Error,
-}
-impl Level {
-    pub(crate) const ALL: &'static [Self] = &[Self::Debug, Self::Warn, Self::Error];
-}
-
-/// One launch attempt, stable across delayed reap reports and PID reuse.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct HelperInvocation {
-    pub query: ProxyHelperQuery,
-    pub number: crate::HelperId,
-}
-impl HelperInvocation {
-    pub fn new(query: ProxyHelperQuery) -> Self {
-        Self {
-            query,
-            number: crate::HelperId::next(),
-        }
-    }
-}
-
+//! Named threads and child process supervision.
+#![deny(unsafe_code)]
+mod thread;
+pub use thread::{NamedThread, ThreadHandle};
+#[cfg(any(test, feature = "process"))]
+mod locks;
+#[cfg(any(test, feature = "process"))]
+pub mod process;
+pub mod telemetry;
+use straumr_base::ids::{ConnectionId, HelperId, SessionId};
+use telemetry::Event;
 /// What a process was started for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -34,7 +16,7 @@ pub enum ProcessOwner {
     /// The SFTP session with this number, which mostly speaks through `ssh`.
     SftpSession(SessionId),
     /// Reading proxy settings, by a program such as `gsettings`.
-    ProxyHelper(HelperInvocation),
+    ProxyHelper(HelperId),
 }
 
 /// A step in ending a process.
@@ -71,7 +53,7 @@ macro_rules! roles {
     ($($role:ident => $name:literal),+) => {
         /// A process-wide thread role. Only HTTP pumps carry a connection number.
         #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-        pub enum ThreadRole { Http(crate::ConnectionId), $($role),+ }
+        pub enum ThreadRole { Http(ConnectionId), $($role),+ }
         impl ThreadRole {
             /// Prefix of numbered HTTP pump names.
             pub const HTTP_PREFIX: &'static str = concat!(prefix!(), "http-");
@@ -110,3 +92,32 @@ macro_rules! roles {
     }
 }
 roles!(Read=>"read",Write=>"write",Stderr=>"stderr",Intr=>"intr",Timer=>"timer",Reaper=>"reaper",Report=>"report",Stub=>"stub",Verify=>"verify",Worker=>"worker",Aside=>"aside",Lookup=>"lookup",Poll=>"poll",Pac=>"pac",Offload=>"offload",TlsJob=>"tls-job");
+
+#[cfg(all(feature = "observer", test))]
+mod tests {
+    use straumr_diagnostics::{Event, set_observer};
+    /// There is one observer for the whole process. This is it for as long as the guard lives.
+    #[cfg(feature = "observer")]
+    pub(crate) fn observe(observer: fn(Event)) -> impl Drop {
+        use straumr_base::Lock;
+        static TURN: Lock<()> = Lock::new(());
+        static OBSERVER: Lock<fn(Event)> = Lock::new(|_| {});
+        struct Turn(#[expect(dead_code, reason = "held")] std::sync::MutexGuard<'static, ()>);
+        impl Drop for Turn {
+            fn drop(&mut self) {
+                *OBSERVER.lock() = |_| {};
+            }
+        }
+        let turn = TURN.lock();
+        *OBSERVER.lock() = observer;
+        let _already = set_observer(|event| {
+            let observer = *OBSERVER.lock();
+            observer(event.retain());
+        });
+        Turn(turn)
+    }
+}
+
+/// Operating system process number. This can be reused after exit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ProcessId(pub u32);

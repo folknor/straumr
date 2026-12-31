@@ -439,7 +439,7 @@ impl Poller {
         let poller = Self::idle(threads, retry)?;
         let watching = std::sync::Arc::<_>::clone(&poller);
         let (closed, closing) = mpsc::channel();
-        straumr_diagnostics::NamedThread::new(straumr_diagnostics::ThreadRole::Poll)
+        straumr_host::NamedThread::new(straumr_host::ThreadRole::Poll)
             .spawn(move || watching.run(clock, closed))?;
         let watcher = Watcher {
             poller: Arc::clone(&poller),

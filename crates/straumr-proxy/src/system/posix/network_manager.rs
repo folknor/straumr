@@ -124,10 +124,11 @@ pub(super) fn active_proxy(
                 },
             ) => {
                 if attempts >= crate::tuning::NM_ATTEMPTS {
-                    straumr_diagnostics::report!(straumr_diagnostics::Event::ProxyHelperFailed {
+                    straumr_diagnostics::report!(crate::telemetry::Event::ProxyHelperFailed {
                         helper,
                         pid,
-                        code
+                        code,
+                        exit: crate::model::ProxyHelperExit::Vanished
                     });
                     return Err(error);
                 }

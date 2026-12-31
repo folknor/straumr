@@ -126,7 +126,7 @@ pub(super) fn told(error: Error, refusal: Option<Error>) -> Error {
 pub(super) mod cases {
     use super::*;
     use crate::{DialStep, DialTarget, RouteStep, TimeLimit};
-    use straumr_diagnostics::SocksReply;
+    use straumr_http::model::SocksReply;
 
     pub const WAITED: Duration = Duration::from_millis(700);
     pub fn timed_out() -> Error {
@@ -151,7 +151,7 @@ pub(super) mod cases {
     }
     pub fn socks(code: u8) -> Error {
         Error::Handshake(H::Socks(SocksReply::V5(
-            straumr_diagnostics::Socks5Reply::decode(code).unwrap_err(),
+            straumr_http::model::Socks5Reply::decode(code).unwrap_err(),
         )))
     }
     pub fn at(reach: Reach, phase: Phase) -> Standing {
@@ -211,7 +211,7 @@ mod tests {
             assert_eq!(standing.evidence(&mismatch), Evidence::Nothing);
             assert!(!standing.leaves_next(&Error::Handshake(H::Unsupported(ProviderScheme))));
             standing.refusal = Some(crate::SocksReply::V5(
-                straumr_diagnostics::Socks5Reply::decode(3).unwrap_err(),
+                straumr_http::model::Socks5Reply::decode(3).unwrap_err(),
             ));
             assert!(!standing.leaves_next(&mismatch));
         }
@@ -248,7 +248,7 @@ mod tests {
             ] {
                 let standing = Standing {
                     refusal: Some(crate::SocksReply::V5(
-                        straumr_diagnostics::Socks5Reply::decode(3).unwrap_err(),
+                        straumr_http::model::Socks5Reply::decode(3).unwrap_err(),
                     )),
                     ..at(reach, phase)
                 };

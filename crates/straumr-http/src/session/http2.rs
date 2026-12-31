@@ -317,9 +317,9 @@ impl Engine for H2Engine {
                 )
             }
             Event::GoAway { code } => {
-                straumr_diagnostics::report!(straumr_diagnostics::Event::HttpGoAway {
+                straumr_diagnostics::report!(crate::telemetry::Event::HttpGoAway {
                     connection: self.connection,
-                    code: straumr_diagnostics::H2ErrorCode(code.value()),
+                    code: crate::model::H2ErrorCode(code.value()),
                 });
                 Step::Retire(Retirement::GoAway)
             }

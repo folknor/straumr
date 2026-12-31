@@ -563,8 +563,8 @@ fn head_and_body_report_the_same_wire_limit() {
     );
     assert_eq!(body.cause(), FailureCause::from(peer));
     assert_eq!(
-        body.cause().diagnostic(),
-        straumr_diagnostics::ServerCause::Limit
+        body.cause(),
+        FailureCause::Peer(HttpRule::OverLimit(crate::OverLimit::CHUNK_DIGITS))
     );
     assert_ne!(body.cause(), BodyError::TooLarge.cause());
 }

@@ -18,7 +18,7 @@ use crate::{
     LookupError as Error, LookupResult as Result, Target,
     bypass::Prefix,
     glob::{Meter, glob_within},
-    work::{Turn, told_after},
+    work::Turn,
 };
 use boa_engine::{
     Context, JsArgs, JsError, JsObject, JsResult, JsString, JsValue, NativeFunction,
@@ -37,9 +37,11 @@ use std::{
 
 use crate::ScriptFailure;
 use crate::answer::{NoAnswer, answer};
+use crate::model::ProxyPacShortage as Shortage;
+use crate::telemetry::Event;
 use crate::tuning::pac as limits;
 use names::{NAMES, Names, Told, resolve, system::Found};
-use straumr_diagnostics::{Event, ProxyPacShortage as Shortage, gather, report};
+use straumr_diagnostics::{gather, report};
 use straumr_time::Cutoff;
 
 /// The date and time functions, which follow Chromium.
@@ -306,7 +308,7 @@ impl PacScript {
     ///
     /// Waiting for the calls before this one takes of its time too.
     pub fn find_proxy(&self, target: &Target) -> Result<String> {
-        told_after(|| {
+        straumr_diagnostics::told_after(|| {
             let _caller = self.callers.enter()?;
             let budget = Cutoff::after(Arc::clone(&self.clock), self.timeout);
             // Those calls have as much time each, and more can get in between.

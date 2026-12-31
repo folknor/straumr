@@ -298,14 +298,14 @@ pub fn needs_observer() -> Outcome {
 
 /// Has `observer` hear every event of this process from now on.
 #[cfg(feature = "observer")]
-pub fn observe(observer: fn(straumr_diagnostics::Event)) -> Outcome {
+pub fn observe(observer: fn(straumr_diagnostics::EventRef<'_>)) -> Outcome {
     straumr_diagnostics::set_observer(observer)
         .map_err(|_| "there is an observer already".to_owned())
 }
 
 /// Fails, see [`needs_observer`].
 #[cfg(not(feature = "observer"))]
-pub fn observe(_observer: fn(straumr_diagnostics::Event)) -> Outcome {
+pub fn observe(_observer: fn(straumr_diagnostics::EventRef<'_>)) -> Outcome {
     needs_observer()
 }
 

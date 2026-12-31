@@ -36,7 +36,7 @@ impl crate::tls::CertificateVerifier for SeenStaple {
         peer: &crate::tls::PeerCertificates<'_>,
     ) -> Result<(), crate::tls::VerifierError> {
         *self.0.lock().unwrap() = Some(
-            peer.ocsp_response(straumr_diagnostics::OcspIndex(0))
+            peer.ocsp_response(crate::model::OcspIndex(0))
                 .map(<[u8]>::to_vec),
         );
         Ok(())

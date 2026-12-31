@@ -35,6 +35,7 @@ pub mod proto;
 mod transport;
 mod types;
 
+pub use crate::model::{ChangeId, RequestId};
 pub use change::{DroppedChange, DroppedChanges, Mutation, Outcome, Placement, WriteProgress};
 pub use client::transfer::{
     ChangePolicy, DownloadCheckpoint, DownloadOptions, Durability, InterruptedUpload, Leftover,
@@ -65,10 +66,12 @@ pub use ssh::{
 pub use straumr_base::WithCauses;
 /// For `rng::EntropySource`, which [`SessionOptions::entropy`] takes.
 pub use straumr_crypto;
-pub use straumr_diagnostics::{ChangeId, ProcessId, RequestId};
+pub use straumr_host::ProcessId;
 pub use straumr_time::{Clock, Sleep};
 pub use text::ForeignText;
 pub use types::{
     ChunkSize, DirEntry, LimitNegotiation, SessionOptions, SessionTimeout, TransferLimits,
     TransferWindow,
 };
+
+pub mod telemetry;

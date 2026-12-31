@@ -45,7 +45,7 @@ fn refusal_before_silence(code: u8) {
     assert!(tried.len() == 2 && tried[0] != tried[1], "{tried:?}");
     // The refusal survives the silence, and direct is never tried.
     assert!(
-        matches!(e, straumr_proxy::RouteError::Handshake(straumr_proxy::HandshakeError::Socks(reply)) if reply == SocksReply::V5(straumr_diagnostics::Socks5Reply::decode(code).unwrap_err())),
+        matches!(e, straumr_proxy::RouteError::Handshake(straumr_proxy::HandshakeError::Socks(reply)) if reply == SocksReply::V5(straumr_http::model::Socks5Reply::decode(code).unwrap_err())),
         "{e:?}"
     );
 }
@@ -99,7 +99,7 @@ fn socks_skips_an_unsupported_family_without_spending_the_address_limit() {
             result.unwrap();
         } else {
             assert!(
-                matches!(why(result), straumr_proxy::RouteError::Handshake(straumr_proxy::HandshakeError::Socks(r)) if r == SocksReply::V5(straumr_diagnostics::Socks5Reply::decode(expected).unwrap_err()))
+                matches!(why(result), straumr_proxy::RouteError::Handshake(straumr_proxy::HandshakeError::Socks(r)) if r == SocksReply::V5(straumr_http::model::Socks5Reply::decode(expected).unwrap_err()))
             );
         }
         let v6 = "2001:db8::1"
@@ -180,35 +180,35 @@ fn a_socks_code_is_read_by_its_version() {
             "socks5",
             &[5, 0][..],
             3,
-            SocksReply::V5(straumr_diagnostics::Socks5Reply::decode(3).unwrap_err()),
+            SocksReply::V5(straumr_http::model::Socks5Reply::decode(3).unwrap_err()),
             2,
         ),
         (
             "socks5",
             &[5, 0],
             1,
-            SocksReply::V5(straumr_diagnostics::Socks5Reply::decode(1).unwrap_err()),
+            SocksReply::V5(straumr_http::model::Socks5Reply::decode(1).unwrap_err()),
             1,
         ),
         (
             "socks5",
             &[5, 0],
             91,
-            SocksReply::V5(straumr_diagnostics::Socks5Reply::decode(91).unwrap_err()),
+            SocksReply::V5(straumr_http::model::Socks5Reply::decode(91).unwrap_err()),
             1,
         ),
         (
             "socks4",
             &[],
             3,
-            SocksReply::V4(straumr_diagnostics::Socks4Reply::decode(3).unwrap_err()),
+            SocksReply::V4(straumr_http::model::Socks4Reply::decode(3).unwrap_err()),
             1,
         ),
         (
             "socks4",
             &[],
             91,
-            SocksReply::V4(straumr_diagnostics::Socks4Reply::decode(91).unwrap_err()),
+            SocksReply::V4(straumr_http::model::Socks4Reply::decode(91).unwrap_err()),
             1,
         ),
     ] {

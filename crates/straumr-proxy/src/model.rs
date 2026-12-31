@@ -1,4 +1,7 @@
-use crate::TlsCause;
+//! Types shared by proxy operations and their reports.
+use straumr_base::ids::*;
+use straumr_http::model::{SocketFailure, Socks4Reply, Socks5Reply};
+use straumr_tls::model::TlsCause;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HttpStatusCode(pub u16);
 
@@ -58,7 +61,7 @@ pub enum ForwardLogin {
 pub struct ProxyRoute {
     /// The connection that is opened, whichever route it takes in the end. An HTTP client and the
     /// diagnostics of whatever goes over it use the same number.
-    pub connection: crate::ClientConnection,
+    pub connection: ClientConnection,
     pub position: RoutePosition,
     /// `None` for a direct route.
     pub proxy: Option<ProxyScheme>,
@@ -314,7 +317,7 @@ pub enum ProxyRouteFailure {
     NoRoute(std::io::ErrorKind),
     /// This side could not make, set up or look up for a socket.
     LocalSocket(std::io::ErrorKind),
-    Socket(crate::SocketFailure),
+    Socket(SocketFailure),
     Io(std::io::ErrorKind),
     Timeout(ProxyLimit),
     ProxyTls(TlsCause),
@@ -337,8 +340,8 @@ pub enum ProxyRouteFailure {
     UnsupportedLogin,
     HttpRefusal(HttpStatusCode),
     /// The reply code of a SOCKS proxy, whose meaning depends on the version.
-    Socks4Refusal(crate::Socks4Reply),
-    Socks5Refusal(crate::Socks5Reply),
+    Socks4Refusal(Socks4Reply),
+    Socks5Refusal(Socks5Reply),
     Closed,
     Protocol,
     /// A target, a setting or a credential that cannot be used.
@@ -384,7 +387,7 @@ pub enum DiscoveryCause {
     Location,
     Deadline,
     File,
-    Status(crate::HttpStatusCode),
+    Status(HttpStatusCode),
     Redirect,
     Content,
     Http,
@@ -399,3 +402,30 @@ pub enum DiscoveryAction {
     UseManualSettings,
     Fail,
 }
+/// One launch attempt, stable across delayed reap reports and PID reuse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HelperInvocation {
+    pub query: ProxyHelperQuery,
+    pub number: HelperId,
+}
+impl HelperInvocation {
+    pub fn new(query: ProxyHelperQuery) -> Self {
+        Self {
+            query,
+            number: HelperId::next(),
+        }
+    }
+}
+
+straumr_base::positions!(
+    /// Zero-based position among nonempty bypass entries.
+    BypassIndex: usize
+);
+straumr_base::positions!(
+    /// Zero-based candidate within a WPAD source.
+    CandidateIndex: usize
+);
+straumr_base::positions!(
+    /// Zero-based position in a PAC result.
+    PacEntryIndex: usize
+);

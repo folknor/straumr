@@ -87,7 +87,7 @@ fn duplicates_share_a_position_and_keep_sparse_responses() {
     let evidence = [None, None, Some(alloc::vec![1])];
     let view = Presentation::fixture(&chain, &evidence).unwrap();
     let row = view.occurrences(&[3]).unwrap();
-    assert_eq!(row.first, straumr_diagnostics::ChainIndex(0));
+    assert_eq!(row.first, crate::model::ChainIndex(0));
     assert_eq!(row.responses, [(crate::tls::OcspIndex(2), &[1][..])]);
     let responses = view.staples(&[3]);
     assert_eq!(

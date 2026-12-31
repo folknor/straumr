@@ -41,7 +41,7 @@ impl<T: Transport> Client<T> {
                 .try_fill(dest)
                 .inspect_err(|_| {
                     straumr_diagnostics::report!(
-                        straumr_diagnostics::Event::SftpUploadEntropyUnavailable {
+                        crate::telemetry::Event::SftpUploadEntropyUnavailable {
                             session: self.connection.session.id()
                         }
                     );

@@ -1,6 +1,6 @@
 //! One judgement of a route, before considering the evidence of a reply.
 use super::*;
-use straumr_diagnostics::ProxyRouteFailure as Cause;
+use crate::model::ProxyRouteFailure as Cause;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Retry {
@@ -140,7 +140,7 @@ impl HandshakeError {
             Self::Protocol(_) => (exchange, Cause::Protocol, Final, Fault::Protocol),
             Self::Refused { status } => (
                 exchange,
-                Cause::HttpRefusal(straumr_diagnostics::HttpStatusCode(status.as_u16())),
+                Cause::HttpRefusal(crate::model::HttpStatusCode(status.as_u16())),
                 Final,
                 Fault::Refused(*status),
             ),

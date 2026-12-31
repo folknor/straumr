@@ -55,7 +55,7 @@ impl fmt::Display for RouteStep {
     }
 }
 
-pub use straumr_diagnostics::ProxyLimit as TimeLimit;
+pub use crate::model::ProxyLimit as TimeLimit;
 
 /// Why TLS to a proxy failed, by where the failure came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

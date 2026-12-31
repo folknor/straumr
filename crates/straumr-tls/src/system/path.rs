@@ -3,6 +3,7 @@
 //! that all of it is tested on any host.
 use super::machine::{PlatformPath, Server};
 use super::{PlatformError, staples};
+use crate::model::TlsSystemVerdict;
 use crate::signature_registry::{SignaturePolicy, SignatureRefusal};
 use crate::tls::pki::Collection;
 use crate::tls::pki::{TrustAnchor, supplied_path};
@@ -15,7 +16,6 @@ use alloc::vec::Vec;
 #[cfg(test)]
 use straumr_crypto::der::Reader;
 use straumr_crypto::keys::AnyPublicKey;
-use straumr_diagnostics::TlsSystemVerdict;
 
 /// Judges the path a platform accepted `server` on, as
 /// [`PathVerifier`](super::machine::PathVerifier) gives it.

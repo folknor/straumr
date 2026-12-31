@@ -337,7 +337,7 @@ pub(super) fn discover(
         }
         .map(|name| {
             if name.is_none() {
-                straumr_diagnostics::report!(straumr_diagnostics::Event::ProxyWpadHostUnknown);
+                straumr_diagnostics::report!(crate::telemetry::Event::ProxyWpadHostUnknown);
             }
             guesses(name.as_deref())
         })
@@ -350,7 +350,7 @@ fn in_order(
 ) -> impl Iterator<Item = Found> {
     fn each(
         read: impl FnOnce() -> Result<Vec<crate::SecretText>, WpadFailure>,
-        make: fn(straumr_diagnostics::CandidateIndex) -> WpadCandidate,
+        make: fn(crate::model::CandidateIndex) -> WpadCandidate,
     ) -> impl Iterator<Item = Found> {
         std::iter::once_with(read).flat_map(move |list| {
             let (list, failure) = match list {
@@ -361,7 +361,7 @@ fn in_order(
                 .enumerate()
                 .map(move |(index, url)| {
                     Ok(Candidate::new(
-                        make(straumr_diagnostics::CandidateIndex::new(index)),
+                        make(crate::model::CandidateIndex::new(index)),
                         &url,
                     ))
                 })
@@ -393,7 +393,7 @@ mod tests {
             (at, candidate.url().map(|s| s.to_string()))
         };
         let leased = |index| WpadCandidate::Lease {
-            index: straumr_diagnostics::CandidateIndex::new(index),
+            index: crate::model::CandidateIndex::new(index),
         };
         assert_eq!(next(), (leased(0), Some(lease.into())));
         // One that cannot be used has its place all the same.
@@ -408,7 +408,7 @@ mod tests {
                 next(),
                 (
                     WpadCandidate::Guess {
-                        index: straumr_diagnostics::CandidateIndex::new(index)
+                        index: crate::model::CandidateIndex::new(index)
                     },
                     Some(url)
                 )

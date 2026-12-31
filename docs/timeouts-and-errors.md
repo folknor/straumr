@@ -615,7 +615,7 @@ can name the account, host and key files. Use `error.metadata()` for a log witho
     The kind of the `io::Error` is `UnexpectedEof` if the connection was cut, `InvalidData` if it did not work
     out with this peer, and `Other` if this side could not do its part: a signer that failed, no randomness, no
     time, a verifier that could not check, or no thread for a verifier or a signer (`Error::Worker`, with a
-    `straumr_diagnostics::TlsWorkerFailure`). `tls::Error::into_io` makes the same of an error of
+    `straumr_tls::model::TlsWorkerFailure`). `tls::Error::into_io` makes the same of an error of
     your own `Connection`.
     Code that does not depend on `straumr-tls` can ask the payload with
     `straumr_base::SaidByPeer::marks`.
@@ -949,7 +949,7 @@ let (sender, events) = mpsc::sync_channel(1024);
 straumr_diagnostics::set_observer(move |event| {
     if event.level() != Level::Debug {
         // Without waiting: one that finds no room is lost.
-        let _ = sender.try_send(event);
+        let _ = sender.try_send(event.retain());
     }
 })
 .expect("the only observer");
@@ -977,6 +977,12 @@ The one exception is for an observer or logger that needs a proxy: a synchronous
 the logger waits for that. [Events of a lookup](proxy-discovery.md#events-of-a-lookup) says when
 those are told and what such a lookup can wait for.
 
+The observer receives a borrowed `straumr_diagnostics::EventRef`. Call `retain()` to own the event. Each emitting crate defines
+its own `telemetry::Event`. Use `get` to copy a report of the requested type, or
+`downcast_ref` to borrow it. A different producer gives `None`.
+For example, `event.get::<straumr_sftp::telemetry::Event>()` selects the SFTP
+reports. Thread and process reports come from `straumr_host::telemetry::Event`.
+
 `Event` values carry typed fields only (numbers of connections and sessions, stages, counts, numeric
 protocol codes, `io::ErrorKind`) and no peer-provided text, credentials, URLs,
 paths, message bodies, or raw errors. The one exception is `HttpInvariant`, which
@@ -986,8 +992,8 @@ place as its source, or what the protocol engine said.
 
 The parsers and engines of `straumr-http-core` report nothing. They return their errors, and
 whoever drives them decides about that. A server reports what a client got wrong as
-`ServerFailed`, with the phase and a `cause` such as `Malformed` or `Http2`, and has the exact
-rule in [its own events](#server-events-straumr-server). An HTTP client reports the end of a
+`ServerFailed`, with the same phase and `FailureCause` as in
+[its own events](#server-events-straumr-server), including the exact HTTP rule. An HTTP client reports the end of a
 connection as `HttpConnectionRetired`, with the kind of failure. A response that it refuses
 while an HTTP/2 connection goes on is only in the error of its request. A server that sends more HTTP/2
 frames than the client puts up with has reached a limit and need not have broken a rule: the error and the event
@@ -997,8 +1003,8 @@ A decoder rejection is also reported as `HttpDecodeRejected`, even though the ca
 receives the error. Its exchange gives the connection, the one-based request ordinal and
 the HTTP/2 stream where applicable. The decoder may reject bytes before framing ends.
 
-Process-wide observer installation and numbering assume one linked copy of
-`straumr-diagnostics`. Separate versions or independently linked libraries can
+Observer installation assumes one linked copy of `straumr-diagnostics` and
+number allocation one copy of `straumr-base`. Separate versions or independently linked libraries can
 have separate callbacks and overlapping counters.
 
 A `connection` in an event is a number that no other connection in that instance has, of a client or
@@ -1010,7 +1016,7 @@ so an error in a log leads to the events about it. A connector or `Network` of y
 
 `Event::subject()` identifies the most specific subject known to the event, such as a
 connection on a server. It returns `None` when there is no single numbered subject
-or its number is unknown (zero). Connections, SFTP sessions, certificate judgements
+or its number is unknown. Connections, SFTP sessions, certificate judgements
 and servers have separate number spaces. Keep the `EventSubject` variant with the
 number when grouping events. No event names a host.
 Keep the name beside the number if you need it.
@@ -1022,16 +1028,17 @@ also after a redirect, and `Application` for everything else. `Event::client_con
 connections, or the versions of TLS that your origins speak:
 
 ```rust
-use straumr_diagnostics::{ClientPurpose, Event};
+use straumr_diagnostics::Event;
+use straumr_http::{ClientPurpose, telemetry::Event as HttpEvent};
 
 /// The version of TLS with an origin of this application.
-fn version(event: Event) -> Option<u16> {
+fn version(event: &Event) -> Option<u16> {
     let connection = event.client_connection()?;
-    match event {
-        Event::HttpTlsEstablished { handshake, .. }
+    match event.get::<HttpEvent>()? {
+        HttpEvent::HttpTlsEstablished { handshake, .. }
             if connection.purpose == ClientPurpose::Application =>
         {
-            Some(handshake.version)
+            Some(handshake.version().as_u16())
         }
         _ => None,
     }
@@ -1049,7 +1056,7 @@ or gets a redirect that is not followed (`Response::redirect_refused`) has no ev
 those where you make the requests. And one connection that could not be made can give a `ProxyRouteFailed` for each route and one
 `HttpDialFailed`, and the sum of them counts nothing.
 
-TLS has the same words everywhere. `ServerFailed` has a `ServerCause::Tls`, and an `HttpFailure` an
+TLS has the same words everywhere. `ServerFailed` has a `FailureCause::Tls`, and an `HttpFailure` an
 `OriginTls`, `ProxyTls` or `PacTls`, with a `TlsFailure`. If the server of a PAC script is refused, the connection to it has an
 `HttpDialFailed` with `OriginTls` and the purpose `PacScript`, since that server is its origin, and the dial that needed the script one
 with `PacTls`. A `TlsFailure` is an alert of the peer, a refused certificate,
@@ -1063,6 +1070,14 @@ login capacity and entropy failures. Settings of the system that were read and c
 sense of are a `ProxySettingsRead` at warning level. Each affected connection reports its own failure,
 even when the underlying resource emitted a separate warning. Proxy and server invariant
 failures are errors. A proxy being marked down always warns.
+
+Each bounded queue keeps accepted reports in order and drops incoming reports
+while full. `event.get::<straumr_diagnostics::ReportsOmitted>()` gives the queue
+in `source` and the number lost since its previous notification in `count`.
+Counts saturate at `usize::MAX`. The internal queues report when they deliver
+again. The listener channel reports each refusal immediately. The sources are
+`gather` for a batch of up to 256, `resolver` for settings reads, `websocket`
+for a Tokio turn, `process` for the reaper and `listener` for the server channel.
 
 The log adapter prints `Event::line()`, at most 512 bytes with the subject first when
 known. An observer gets the complete event.
@@ -1146,7 +1161,7 @@ as well. For one that `straumr-ws` dialled it is that of the dial. Pass the `id`
 connection (`req.info().connection.id` in `straumr-server`) to `AcceptPolicy::upgrade`, and the events of the
 WebSocket go on under the number that the server's have. `None` there, and every opening on a stream of your own,
 gives a new number. The Tokio driver keeps the first 64 reports in a turn in order, including those of nested
-connections, and sends one `WsReportsOmitted` with debug and warning counts for the rest.
+connections, and sends one `ReportsOmitted` for the rest.
 `WsEntropyUnavailable` identifies a failed mask refill on a live connection.
 
 Some events say what no error does:
@@ -1178,10 +1193,10 @@ Some events say what no error does:
 - `ServerTlsEstablished`: the same for a client of a listener of `straumr-server`, with the numbers of the connection. A
   handshake that failed or was done too late has none.
 
-  `Event::handshake()` gives the `handshake` of any of these three. They say which version the two sides agreed on, so
+  `event.fact::<straumr_tls::tls::Negotiated>()` gives the `handshake` of any of these three. They say which version the two sides agreed on, so
   they show who still ends up with TLS 1.2. That can also be the highest version that this side was set to use. With TLS
   1.3 a client is done before it can hear that its certificate is refused, so a failure for that comes after the
-  event. For a handshake that you run yourself, `HandshakeInfo::diagnostic()` gives the same numbers, and with ureq
+  event. For a handshake that you run yourself, `HandshakeInfo::negotiated` gives the same facts, and with ureq
   `TlsConnector::on_handshake` says more.
 - `HttpOriginEvicted`: the pool had as many origins as `limits.origins` permits and forgot one. It has the
   count of `connections` that were there for it, and each that was open is also retired as
@@ -1241,11 +1256,11 @@ Some events say what no error does:
   effective `timeout`, the shorter of `shutdown_timeout` and the time left under the session
   deadline when that wait began. It logs at Debug since every request had its answer.
 - `ProcessOutlivesKill`, at `Warn`: a process is still there five seconds after its kill. Once for
-  each, with its `pid` and the `count` of all that are waited for and were seen to outlive theirs. At most 256 reports wait to be told, including late reap failures. When another arrives, the oldest is left out.
+  each, with its `pid` and the `count` of all that are waited for and were seen to outlive theirs. At most 256 reports wait to be told, including late reap failures. Further arrivals are counted until there is room.
 - `ProcessCapacity`, at `Warn`: no `ssh` and no settings helper was started, since as many processes as the
   `limit` are there or are still waited for after a kill. It comes for each refusal. The error of whoever
   wanted one is `Error::WorkerCapacity` in straumr-sftp and `WorkerFailure::Capacity` in straumr-proxy.
-- `ProcessReportsDropped` at `Warn` counts those omissions by kind and earlier refusals to
+- `ReportsOmitted` at `Warn` counts those omissions and earlier refusals to
   start the reporter. The latest refusal comes as `ThreadStartFailed`. Refusals take no
   queue space. Counts saturate and start over when the reporter takes them.
 - `ServerPathLockUnavailable`: a Unix socket was bound, or is about to be removed, without
@@ -1262,8 +1277,7 @@ Every server listener accepts a bounded `mpsc::SyncSender<ListenerEvent>` via
 those of the web layer inside `web::Resources`, and returns the connection-ending `ConnectionError` directly, never both).
 Sending is non-blocking (`try_send`): a slow or dropped receiver loses events
 without blocking the server, and `dropped_events()` (on `ServerStats` or `EventSink`) counts every
-event that found no room or no receiver. For a full channel the diagnostics have a `ServerEventsDropped` as well, at `Warn`: for
-the first event lost in that way, and then each time that their `total` has doubled. A
+event that found no room or no receiver. Each full-channel refusal sends a `ReportsOmitted` warning with the server as its subject. A
 receiver that is gone is not told of, since dropping it was the application's doing.
 
 Give each server a channel of its own. Events about a connection have its `id`, which no other
@@ -1332,7 +1346,7 @@ comes once the server has done the TLS handshake of a connection in time, before
 a handshake of the application's own, in the hook of `tcp_with` or with `Acceptor::accept`. Your code finds the same in
 `tls::Info::handshake`. `ServerRequestTimeout` comes from
 the layer of `App::request_timeout`, with the numbers of the server, the listener and the connection on which the request came,
-also if a layer has put another request in its place. A request made in the process has no server. `ServerEventsDropped` is above, and
+also if a layer has put another request in its place. A request made in the process has no server. `ReportsOmitted` is above, and
 `ServerIdentityAges` [below](#a-certificate-that-ages). `ServerPathLockUnavailable` and
 `ServerSocketCleanupFailed` are about a path, and `EntropyUnavailable` can come before there is a
 server.

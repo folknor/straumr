@@ -12,10 +12,11 @@ use std::{
     thread,
     time::Duration,
 };
-use straumr_diagnostics::{
-    Event, HttpConnectionEnd as End, HttpFailure, HttpLimit, HttpRetiredProtocol,
+use straumr_http::model::{
+    HttpConnectionEnd as End, HttpFailure, HttpLimit, HttpRetiredProtocol,
     HttpRetirement as Retirement,
 };
+use straumr_http::telemetry::Event;
 use straumr_http::{
     BlockingClient, BlockingResponse, Config, Connect, Connector, ErrorKind, NonZeroDuration,
     Protocol, ProtocolPolicy, Request, Target, Transport,
@@ -49,7 +50,7 @@ straumr_test_support::isolated_test!(
 
 fn run_a_connection_that_fails_while_idle_tells_why() {
     straumr_diagnostics::set_observer(|event| {
-        if matches!(event, Event::HttpConnectionRetired { .. })
+        if let Some(event @ Event::HttpConnectionRetired { .. }) = event.get()
             && let Some(events) = &*EVENTS.lock().unwrap()
         {
             // The test that waits for it may be gone.
@@ -140,7 +141,7 @@ fn run_a_connection_that_fails_while_idle_tells_why() {
         let expected = Event::HttpConnectionRetired {
             connection,
             protocol: HttpRetiredProtocol::Http2 {
-                last_goaway: code.map(straumr_diagnostics::H2ErrorCode),
+                last_goaway: code.map(straumr_http::model::H2ErrorCode),
             },
             requests: 1,
             end,

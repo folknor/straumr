@@ -124,7 +124,7 @@ fn spawn<T: Send + 'static>(
         let result = (!until.expired()).then(work);
         drop(tx.try_send(result));
     });
-    straumr_diagnostics::NamedThread::new(straumr_diagnostics::ThreadRole::Aside)
+    straumr_host::NamedThread::new(straumr_host::ThreadRole::Aside)
         .spawn(run)
         .map_err(|error| Unanswered::Worker(WorkerFailure::Start(error)))?;
     Ok(Underway(rx))
@@ -152,7 +152,7 @@ pub(crate) mod bounded {
         .finish(end)
     }
 
-    pub(crate) use straumr_diagnostics::process::output::Unread;
+    pub(crate) use straumr_host::process::output::Unread;
 
     /// Of a file that is open.
     impl From<Unread> for crate::FileFailure {
@@ -173,8 +173,7 @@ pub(crate) mod bounded {
         end: &Cutoff,
     ) -> Result<straumr_crypto::Zeroizing<Vec<u8>>, Unread> {
         let mut out = straumr_crypto::Zeroizing::new(vec![0; limit + 1]);
-        let len =
-            straumr_diagnostics::process::output::bounded(source, &mut out, || end.expired())?;
+        let len = straumr_host::process::output::bounded(source, &mut out, || end.expired())?;
         out.truncate(len);
         Ok(out)
     }

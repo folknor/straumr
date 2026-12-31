@@ -227,7 +227,7 @@ impl Logins {
     /// Wait for permission to send these credentials. `attempt` is what others can poll while it has the turn.
     pub async fn admit(
         &self,
-        route: straumr_diagnostics::ProxyRoute,
+        route: crate::model::ProxyRoute,
         key: &Key,
         max_backoff: straumr_time::Timeout,
         attempt: Option<Weak<dyn Helped>>,
@@ -347,7 +347,7 @@ impl Logins {
 /// Held for one route attempt. Dropping it while the proxy owes an answer to
 /// a password that never worked makes the next attempt wait longer.
 pub(crate) struct Permit {
-    route: straumr_diagnostics::ProxyRoute,
+    route: crate::model::ProxyRoute,
     /// That of the list. The permit of a forwarded request ends in the task
     /// of its connection.
     clock: Arc<dyn Clock>,
@@ -445,7 +445,7 @@ impl Permit {
             LoginVerdict::Refused => self.refused(),
             // The nonces know it already.
             LoginVerdict::Exhausted => {
-                straumr_diagnostics::report!(straumr_diagnostics::Event::ProxyLoginExhausted {
+                straumr_diagnostics::report!(crate::telemetry::Event::ProxyLoginExhausted {
                     route: self.route
                 });
             }
@@ -462,7 +462,7 @@ impl Permit {
     }
     fn refused(&self) {
         self.entry.login.change(|login| *login = Login::Refused);
-        straumr_diagnostics::report!(straumr_diagnostics::Event::ProxyPasswordRefused {
+        straumr_diagnostics::report!(crate::telemetry::Event::ProxyPasswordRefused {
             route: self.route
         });
     }
@@ -518,7 +518,8 @@ impl Drop for Permit {
                     .map_or(Pause::NoClock, |_| Pause::Armed(wait))
             })
         });
-        use straumr_diagnostics::{Event, report};
+        use crate::telemetry::Event;
+        use straumr_diagnostics::report;
         match paused {
             Some(Pause::Armed(wait)) if !wait.is_zero() => {
                 report!(Event::ProxyPasswordBackoff {
@@ -535,11 +536,12 @@ impl Drop for Permit {
 }
 
 #[cfg(test)]
-pub(crate) fn test_route() -> straumr_diagnostics::ProxyRoute {
-    use straumr_diagnostics::{ClientConnection, ClientPurpose, ProxyRoute, ProxyScheme};
+pub(crate) fn test_route() -> crate::model::ProxyRoute {
+    use crate::model::{ProxyRoute, ProxyScheme};
+    use straumr_base::ids::{ClientConnection, ClientPurpose};
     ProxyRoute {
         connection: ClientConnection::next(ClientPurpose::Application),
-        position: straumr_diagnostics::RoutePosition::new(0, 1).unwrap(),
+        position: crate::model::RoutePosition::new(0, 1).unwrap(),
         proxy: Some(ProxyScheme::Http),
     }
 }
@@ -867,16 +869,16 @@ mod tests {
         assert!(block_on(poll_once(&mut next)).is_none());
         fail.store(true, SeqCst);
         let (_, events) = straumr_test_support::observed(|| drop(permit));
-        use straumr_diagnostics::Event;
+        use crate::telemetry::Event;
         assert!(
             events
                 .iter()
-                .any(|e| matches!(e, Event::ProxyPasswordBackoffSkipped { .. }))
+                .any(|e| matches!(e.get(), Some(Event::ProxyPasswordBackoffSkipped { .. })))
         );
         assert!(
             !events
                 .iter()
-                .any(|e| matches!(e, Event::ProxyPasswordBackoff { .. }))
+                .any(|e| matches!(e.get(), Some(Event::ProxyPasswordBackoff { .. })))
         );
         assert!(matches!(block_on(poll_once(next)), Some(Ok(Some(_)))));
     }

@@ -11,6 +11,8 @@
 //! the checks, and refuses one more before it could be the next to hang.
 use super::reactorless::promise;
 use crate::locks::CrewLock;
+use crate::model::{TlsVerifierLimit, TlsWorkerFailure};
+use crate::telemetry::Event;
 use crate::tls::limits::scheduling::{
     ABANDONED_VERIFIER_THREADS, CREW_IDLE, CREW_THREADS, GUARANTEED_THREADS, IDLE_THREAD,
     WORKER_REFUSALS_QUIET,
@@ -24,7 +26,7 @@ use core::time::Duration;
 use std::io;
 use std::time::Instant;
 use straumr_base::RankedGuard;
-use straumr_diagnostics::{Event, TlsVerifierLimit, TlsWorkerFailure, report};
+use straumr_diagnostics::report;
 
 mod workers;
 use workers::{Hand, Job};

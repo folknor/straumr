@@ -18,8 +18,10 @@ use std::{
     thread,
 };
 
+#[cfg(test)]
 static RETAINED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+#[cfg(test)]
 /// Count of panic payloads deliberately retained after a destructor panicked.
 /// Dropping the next payload could repeat that indefinitely. Wraps at usize::MAX.
 #[must_use]
@@ -32,6 +34,7 @@ pub fn contain(work: impl FnOnce()) {
     if let Err(panic) = catch_unwind(AssertUnwindSafe(work))
         && let Err(again) = catch_unwind(AssertUnwindSafe(|| drop(panic)))
     {
+        #[cfg(test)]
         RETAINED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         mem::forget(again);
     }

@@ -11,8 +11,8 @@ use std::{
     },
 };
 use straumr_crypto::rng::{EntropySource, RngError, entropy_source};
-use straumr_diagnostics::Event;
 use straumr_http::{Body, Dispatch, Multipart, Request};
+use straumr_sftp::telemetry::Event;
 use straumr_sftp::{RemotePath, SessionOptions, Sftp, UploadOptions};
 use straumr_test_support::process_events;
 use straumr_tls::tls::{ClientConfig, ClientPolicy, Connection, RootCertStore, Trust};
@@ -55,9 +55,7 @@ impl Write for Requests {
 }
 
 /// The version is asked for with the one session, and nothing of the upload.
-fn upload(
-    source: &Arc<dyn EntropySource>,
-) -> (straumr_diagnostics::SessionId, straumr_sftp::Error) {
+fn upload(source: &Arc<dyn EntropySource>) -> (straumr_base::ids::SessionId, straumr_sftp::Error) {
     let (stop, stopped) = channel();
     let (ask, asked) = channel();
     let server = Server {
@@ -104,7 +102,10 @@ straumr_test_support::isolated_test!(
 
 fn exercise() {
     let _capture = process_events::filtered(|event| {
-        !matches!(event, Event::SftpStarted { .. } | Event::SftpEnded { .. })
+        !matches!(
+            event.get(),
+            Some(Event::SftpStarted { .. } | Event::SftpEnded { .. })
+        )
     });
     let told = process_events::drain;
 
@@ -135,20 +136,29 @@ fn exercise() {
     let opening = open().unwrap();
     assert!(String::from_utf8_lossy(opening.request()).contains(&key));
     hello(&source).unwrap();
-    assert_eq!(told(), []);
+    assert!(told().is_empty());
 
     // Making a form or a session draws nothing.
     dry.store(true, Ordering::Relaxed);
     let form = form();
-    assert_eq!(told(), []);
+    assert!(told().is_empty());
 
     let http = request().multipart(form).err().unwrap();
-    assert_eq!(told(), [Event::EntropyUnavailable]);
+    assert_eq!(
+        told(),
+        [straumr_crypto::telemetry::Event::EntropyUnavailable]
+    );
     assert_eq!(http.dispatch(), Some(Dispatch::NotSent));
     let nonce = open().err().unwrap();
-    assert_eq!(told(), [Event::EntropyUnavailable]);
+    assert_eq!(
+        told(),
+        [straumr_crypto::telemetry::Event::EntropyUnavailable]
+    );
     let masks = straumr_ws::Connection::try_client_with_entropy(Arc::clone(&source)).unwrap_err();
-    assert_eq!(told(), [Event::EntropyUnavailable]);
+    assert_eq!(
+        told(),
+        [straumr_crypto::telemetry::Event::EntropyUnavailable]
+    );
     assert_eq!(masks, RngError::Os(5));
     let (session, name) = upload(&source);
     assert_eq!(told(), [Event::SftpUploadEntropyUnavailable { session }]);
@@ -165,5 +175,8 @@ fn exercise() {
 
     let tls = hello(&source).err().unwrap();
     assert_eq!(tls, straumr_tls::tls::Error::Entropy(RngError::Os(5)));
-    assert_eq!(told(), [Event::EntropyUnavailable]);
+    assert_eq!(
+        told(),
+        [straumr_crypto::telemetry::Event::EntropyUnavailable]
+    );
 }

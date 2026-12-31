@@ -1,3 +1,4 @@
+//! Types shared by ws operations and their reports.
 /// The local WebSocket endpoint. Clients mask outgoing frames and servers
 /// require incoming frames to be masked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

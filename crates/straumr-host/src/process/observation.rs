@@ -169,7 +169,7 @@ impl<P: Process + Send + 'static> Desk<P> {
         };
         drop(kept);
         straumr_base::panics::to_each(stopped.failures(), |(op, error)| {
-            crate::report!(Event::ProcessStopFailed {
+            straumr_diagnostics::report!(Event::ProcessStopFailed {
                 owner,
                 pid,
                 op,

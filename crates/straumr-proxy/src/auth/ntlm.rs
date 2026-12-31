@@ -379,7 +379,7 @@ fn authenticate(
         })?,
         None => now
             .unwrap_or_else(|| {
-                straumr_diagnostics::report!(straumr_diagnostics::Event::ProxyClockUnavailable);
+                straumr_diagnostics::report!(crate::telemetry::Event::ProxyClockUnavailable);
                 filetime(std::time::Duration::ZERO)
             })
             .to_le_bytes(),
@@ -559,7 +559,7 @@ mod tests {
         let (_, events) = straumr_diagnostics::gather(|| {
             authenticate(&c, &spec_challenge(), [0xaa; 8], None).unwrap()
         });
-        assert_eq!(events, [straumr_diagnostics::Event::ProxyClockUnavailable]);
+        assert_eq!(events, [crate::telemetry::Event::ProxyClockUnavailable]);
         assert_eq!(filetime(std::time::Duration::MAX), u64::MAX);
         let lm_off = u32::from_le_bytes(m[16..20].try_into().unwrap()) as usize;
         assert_eq!(&m[lm_off..lm_off + 24], &[0; 24]);

@@ -11,23 +11,27 @@ which reports a bug in the HTTP client.
 ## Features
 
 The default build provides event types, subjects, levels and bounded formatting.
-It compiles out dispatch and excludes the thread launcher and process supervisor.
+Dispatch compiles away by default. Each producer defines its reports in
+its own `telemetry::Event`. Thread and process reports belong to `straumr-host`.
 
-- `threads` enables the shared thread launcher. Thread roles and startup
-  failure events remain available in the model for all builds.
-- `process` enables shared child supervision for SFTP and proxy discovery, including
-  Unix error handling and Linux process descriptors through `rustix`.
-  Reserve a reaper before spawning. The returned `Supervised` owns cleanup
-  even on setup failure. It remembers an exit, lost ownership or a wait
-  error, and never signals a child known to have exited or been reaped.
-  The two crates share the child limit and the reaper thread.
-- `tokio` adds asynchronous output draining and exit notification. Linux
-  uses a process descriptor when available. The Unix fallback listens for
-  child signals alongside a timer. Other platforms use the timer alone.
 - `observer` -- enables `set_observer`, which hands every event to one
   process-wide function or closure.
 - `log` -- forwards every event to the `log` crate with target `straumr`, using
   `Event::level` (`Debug`, `Warn`, or `Error`). Enables `observer`.
+
+## Reading a report
+
+The observer receives a borrowed `EventRef`. Call `event.retain()` to own an `Event` whose clones share its payload. Use
+`event.downcast_ref::<straumr_tls::telemetry::Event>()` to borrow a TLS
+report or `event.get::<straumr_http::telemetry::Event>()` to copy an HTTP
+report. Both return `None` for other producers. The common view exposes
+severity, subject, client connection and judgement without a downcast.
+`event.fact::<straumr_tls::tls::Negotiated>()` finds the handshake agreement
+in client, proxy and server reports.
+
+A bounded queue keeps the accepted reports in order. It refuses new reports
+while full and reports how many were omitted since the previous notification
+with `ReportsOmitted`. The source identifies the queue.
 
 ## Usage
 
@@ -53,7 +57,7 @@ let (sender, events) = mpsc::sync_channel(1024);
 straumr_diagnostics::set_observer(move |event| {
     if event.level() != Level::Debug {
         // Without waiting: one that finds no room is lost.
-        let _ = sender.try_send(event);
+        let _ = sender.try_send(event.retain());
     }
 })
 .expect("the only observer");

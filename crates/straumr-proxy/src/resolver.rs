@@ -1,5 +1,6 @@
 //! Which routes a target takes.
 use crate::input::{EnvironmentSnapshot, Variables, hold_variables};
+use crate::model::ProxyBypassList;
 use crate::{
     Bypass, Dialect, LookupError as Error, LookupResult as Result, ManualProxies, PacSource, Proxy,
     ProxySlot, Route, RouteSlot, SystemSettings, Target,
@@ -11,7 +12,6 @@ use crate::{
 };
 use futures_lite::future::block_on;
 use std::{ffi::OsString, fmt, sync::Arc};
-use straumr_diagnostics::ProxyBypassList;
 use straumr_time::Cutoff;
 
 use crate::tuning::VARIABLE_BYTES;

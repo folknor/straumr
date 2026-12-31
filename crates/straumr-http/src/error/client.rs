@@ -171,7 +171,7 @@ impl fmt::Debug for InvariantSite {
 
 impl InvariantSite {
     fn report(&self) {
-        straumr_diagnostics::report!(straumr_diagnostics::Event::HttpInvariant {
+        straumr_diagnostics::report!(crate::telemetry::Event::HttpInvariant {
             file: source_name(self.0.file()),
             line: self.0.line(),
         });
@@ -311,8 +311,8 @@ impl Error {
     }
 
     /// The end of the dial of this connection.
-    pub(crate) fn dial_failed(&self, connection: ClientConnection) -> straumr_diagnostics::Event {
-        straumr_diagnostics::Event::HttpDialFailed {
+    pub(crate) fn dial_failed(&self, connection: ClientConnection) -> crate::telemetry::Event {
+        crate::telemetry::Event::HttpDialFailed {
             connection,
             stage: self.connect_stage,
             cause: self.diagnostic(),

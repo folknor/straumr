@@ -91,10 +91,13 @@ fn told(answered: &Answered) -> std::result::Result<&str, &'static str> {
     }
 }
 fn causes(answered: &Answered) -> Vec<(bool, Shortage)> {
-    let seen = answered.events.iter().map(|event| match event {
-        Event::ProxyPacShortage { loading, cause } => (*loading, *cause),
-        other => panic!("{other:?}"),
-    });
+    let seen = answered
+        .events
+        .iter()
+        .map(|event| match event.downcast_ref::<Event>().unwrap() {
+            Event::ProxyPacShortage { loading, cause } => (*loading, *cause),
+            other => panic!("{other:?}"),
+        });
     seen.collect()
 }
 fn short() -> Vec<Shortage> {
@@ -377,11 +380,7 @@ fn a_lookup_that_never_began_is_asked_for_again() {
     let passed = AtomicBool::new(false);
     let clock = HandClock::asked(move |clock| {
         let lookup = std::thread::current().name()
-            == Some(
-                straumr_diagnostics::ThreadRole::Aside
-                    .thread_name()
-                    .as_ref(),
-            );
+            == Some(straumr_host::ThreadRole::Aside.thread_name().as_ref());
         if lookup && !passed.swap(true, SeqCst) {
             clock.advance(
                 PacScriptTuning::default()

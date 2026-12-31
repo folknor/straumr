@@ -19,9 +19,11 @@ tokio = ["straumr-test-wait/tokio"]
 zlib-rs.workspace = true
 
 [dependencies]
+straumr-base.workspace = true
 crc32fast.workspace = true
 twox-hash.workspace = true
 mbrotli.workspace = true
+straumr-host.workspace = true
 straumr-diagnostics.workspace = true
 # How a test waits. It is apart for the crates that this one is built on.
 straumr-test-wait.workspace = true

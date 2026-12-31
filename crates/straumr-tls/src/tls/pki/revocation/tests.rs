@@ -1,4 +1,5 @@
 use super::*;
+use crate::model::CrlRejection as Skip;
 use crate::test_util::{rsa_test_key_a, rsa_test_key_b};
 use crate::tls::pki::search::{ChainPurpose, Verifier};
 use crate::tls::pki::test_support::*;
@@ -6,13 +7,12 @@ use crate::tls::refusal::expect::*;
 use crate::x509::oid;
 use crate::x509::{Certificate, DistinguishedName, Time};
 use straumr_crypto::algorithm_oid;
-use straumr_diagnostics::CrlRejection as Skip;
 
 fn unknown_status(cause: Skip, count: usize) -> Fault {
     Fault::at(Reason::RevocationUndetermined, crate::tls::ChainIndex(0)).with_skips((0..count).map(
         |i| {
             (
-                straumr_diagnostics::TlsCrl::Configured(straumr_diagnostics::CrlIndex(i)),
+                crate::model::TlsCrl::Configured(crate::model::CrlIndex(i)),
                 cause,
             )
         },
@@ -130,6 +130,8 @@ fn crl_revokes_leaf_serial() {
 /// staple. A number wider than anybody may issue counts in full.
 #[test]
 fn a_crl_counts_by_its_number() {
+    use crate::model::CrlRejection;
+    use crate::telemetry::Event;
     use crate::tls::pki::{CrlStore, StapledCrl};
     use crate::x509::{
         CertSigner, CertificateRevocationList, CrlError, CrlNumber, Error, Extension,
@@ -138,8 +140,7 @@ fn a_crl_counts_by_its_number() {
     use straumr_crypto::der::{
         self, encode_bit_string, encode_context, encode_integer, encode_sequence, encode_tlv, tag,
     };
-    use straumr_diagnostics::{CrlRejection, Event};
-    use straumr_test_support::observed;
+    use straumr_test_support::observed_as;
     let ca_key = rsa_test_key_a();
     let signer = CertSigner::Rsa(&ca_key);
     let ca_name = DistinguishedName::common_name("CRL Test CA");
@@ -212,7 +213,8 @@ fn a_crl_counts_by_its_number() {
         crls.add(crl.clone()).unwrap();
         let (policy, time) = (policy(), &now);
         let search = Verifier::new(&store, &crls, time, &policy, ChainPurpose::Server);
-        let (verdict, events) = observed(|| search.verify(chain).err());
+        let (verdict, events) =
+            observed_as::<crate::telemetry::Event, _>(|| search.verify(chain).err());
         let skipped = events.into_iter().filter_map(|event| match event {
             Event::TlsCrlSkipped { cause, .. } => Some(cause),
             _ => None,
@@ -307,11 +309,9 @@ fn a_crl_counts_by_its_number() {
             let search = Verifier::new(&store, &crls, &now, &policy, ChainPurpose::Server)
                 .with_stapled_crl(Some(&staple));
             let expected = Fault::at(Reason::RevocationUndetermined, crate::tls::ChainIndex(0))
-                .with_skips([(
-                    straumr_diagnostics::TlsCrl::Stapled,
-                    Skip::MissingOrInvalidNumber,
-                )]);
-            let (verdict, events) = observed(|| search.verify(chain).err());
+                .with_skips([(crate::model::TlsCrl::Stapled, Skip::MissingOrInvalidNumber)]);
+            let (verdict, events) =
+                observed_as::<crate::telemetry::Event, _>(|| search.verify(chain).err());
             assert_eq!(verdict, Some(expected));
             let skipped = events.into_iter().filter_map(|event| match event {
                 Event::TlsCrlSkipped { cause, .. } => Some(cause),
@@ -1086,7 +1086,7 @@ fn a_crl_is_signed_with_what_the_policy_permits() {
                 let mut work = SignatureWork::new(crate::tls::pki::Judgement::begin());
                 let said = check_revocation(
                     (leaf.issuer(), &leaf.serial),
-                    Some(straumr_diagnostics::ChainIndex(0)),
+                    Some(crate::model::ChainIndex(0)),
                     &view,
                     &rules,
                     &mut work,

@@ -85,7 +85,7 @@ pub struct Secured<'a> {
 impl fmt::Debug for Secured<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Secured")
-            .field("handshake", &self.handshake.diagnostic())
+            .field("handshake", &self.handshake.negotiated)
             .finish_non_exhaustive()
     }
 }

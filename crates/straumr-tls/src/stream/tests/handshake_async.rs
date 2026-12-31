@@ -336,9 +336,7 @@ fn input_beside_a_signature_loses_neither() {
             Err(Error::SignerFailed(SignerFailure::new(io::Error::from(
                 ErrorKind::TimedOut,
             )))),
-            Err(Error::Worker(
-                straumr_diagnostics::TlsWorkerFailure::SignerWaits,
-            )),
+            Err(Error::Worker(crate::model::TlsWorkerFailure::SignerWaits)),
         ] {
             let (conn, pipe) = unsigned(Fault::Waits, false, blocks);
             let mut stream = parked(pipe, conn);

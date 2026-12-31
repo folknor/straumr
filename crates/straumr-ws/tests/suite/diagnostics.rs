@@ -2,9 +2,11 @@
 use crate::common;
 
 use std::time::Duration;
-use straumr_diagnostics::{Event, EventSubject, Level, WsFailure};
+use straumr_diagnostics::{EventSubject, Level};
 use straumr_http_core::{ServerConn, ServerEvent};
 use straumr_test_support::observed;
+use straumr_ws::model::WsFailure;
+use straumr_ws::telemetry::Event;
 use straumr_ws::{
     AcceptPolicy, CloseCode, Connection, Keepalive, Limits, Millis, PolicyRefusal, RequestRefusal,
     Role, ServerHandshake, WsError, accept,
@@ -71,7 +73,7 @@ fn each_refusal_of_a_policy_is_told_once() {
         panic!("missing head")
     };
     // The HTTP server's own.
-    let connection = straumr_diagnostics::ConnectionId::next();
+    let connection = straumr_base::ids::ConnectionId::next();
     let refused = tells(
         || strict.upgrade(&head, Some(connection)).unwrap_err(),
         |_| vec![Event::WsRefused { connection, cause }],

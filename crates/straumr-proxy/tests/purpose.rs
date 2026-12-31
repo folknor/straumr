@@ -16,7 +16,11 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use straumr_diagnostics::{ClientConnection, ClientPurpose, Event, EventSubject, HttpFailure};
+use straumr_base::ids::{ClientConnection, ClientPurpose};
+use straumr_diagnostics::Event;
+use straumr_diagnostics::EventSubject;
+use straumr_http::model::HttpFailure;
+use straumr_http::telemetry::Event as Http;
 use straumr_http::{BlockingClient, Config, Request};
 use straumr_proxy::{
     HttpConnector, ProxyConnector, Resolver, Route, SettingsSource, Target, TlsPolicy,
@@ -32,10 +36,10 @@ use support::*;
 const SCRIPT: &str = "function FindProxyForURL() { return 'DIRECT'; }";
 
 fn is_end(event: &Event) -> bool {
-    matches!(event, Event::HttpConnectionRetired { .. })
+    matches!(event.get(), Some(Http::HttpConnectionRetired { .. }))
 }
 fn is_failure(event: &Event) -> bool {
-    matches!(event, Event::HttpDialFailed { .. })
+    matches!(event.get(), Some(Http::HttpDialFailed { .. }))
 }
 /// All that is told until there are so many of the last kind that comes. The thread that tells of
 /// a lookup or of an end need not be this one.
@@ -130,25 +134,29 @@ fn each_handshake_says_whose_it_is() {
 
     let events = told(3, is_end);
     let settled = |version| {
-        let mut found = events.iter().filter_map(|event| match *event {
-            Event::HttpTlsEstablished {
-                connection,
-                handshake,
-            } if handshake.version.0 == version => {
-                is_about(event, connection);
-                Some(connection)
-            }
-            _ => None,
-        });
+        let mut found = events
+            .iter()
+            .filter_map(|event| match event.get::<Http>()? {
+                Http::HttpTlsEstablished {
+                    connection,
+                    handshake,
+                } if handshake.version().as_u16() == version => {
+                    is_about(event, connection);
+                    Some(connection)
+                }
+                _ => None,
+            });
         let one = found.next().unwrap();
         assert_eq!(found.next(), None);
         one
     };
     let (script, origin) = (settled(0x0303), settled(0x0304));
-    let handshakes = events.iter().filter(|event| event.handshake().is_some());
+    let handshakes = events
+        .iter()
+        .filter(|event| event.fact::<straumr_tls::tls::Negotiated>().is_some());
     assert_eq!(handshakes.count(), 2, "{events:?}");
-    let redirected = events.iter().find_map(|event| match *event {
-        Event::HttpRedirect { connection, .. } => {
+    let redirected = events.iter().find_map(|event| match event.get::<Http>()? {
+        Http::HttpRedirect { connection, .. } => {
             is_about(event, connection);
             Some(connection)
         }
@@ -160,12 +168,15 @@ fn each_handshake_says_whose_it_is() {
     // Each of the three opened once and ended once.
     let (mut opened, mut retired) = (Vec::new(), Vec::new());
     for event in &events {
-        match *event {
-            Event::HttpConnectionOpened { connection, .. } => {
+        let Some(http) = event.get::<Http>() else {
+            continue;
+        };
+        match http {
+            Http::HttpConnectionOpened { connection, .. } => {
                 is_about(event, connection);
                 opened.push(connection);
             }
-            Event::HttpConnectionRetired { connection, .. } => {
+            Http::HttpConnectionRetired { connection, .. } => {
                 is_about(event, connection);
                 retired.push(connection);
             }
@@ -194,8 +205,8 @@ fn a_refused_server_of_a_script() {
     let events = told(2, is_failure);
     let dials: Vec<_> = events
         .iter()
-        .filter_map(|event| match *event {
-            Event::HttpDialFailed {
+        .filter_map(|event| match event.get::<Http>()? {
+            Http::HttpDialFailed {
                 connection, cause, ..
             } => {
                 is_about(event, connection);
@@ -217,12 +228,15 @@ fn a_refused_server_of_a_script() {
     numbered(&[request], ClientPurpose::Application);
     // PAC uses the direct HTTP connector. Only the proxy connector reports routes.
     assert_eq!(origin, pac);
+    assert!(!events.iter().any(|event| matches!(
+        event.get(),
+        Some(straumr_proxy::telemetry::Event::ProxyOriginTlsFailed { .. })
+    )));
     assert!(
-        !events
+        events
             .iter()
-            .any(|event| matches!(event, Event::ProxyOriginTlsFailed { .. }))
+            .all(|event| { event.fact::<straumr_tls::tls::Negotiated>().is_none() })
     );
-    assert!(events.iter().all(|event| event.handshake().is_none()));
     // Each of the two errors that the application gets says it too.
     assert_eq!(error.connection(), Some(request));
     let mut cause = std::error::Error::source(&error);
@@ -246,8 +260,8 @@ fn a_script_that_nobody_serves() {
             .is_err()
     );
     let events = told(1, is_failure);
-    let failed = events.iter().find_map(|event| match *event {
-        Event::HttpDialFailed {
+    let failed = events.iter().find_map(|event| match event.get::<Http>()? {
+        Http::HttpDialFailed {
             connection,
             cause: HttpFailure::Unreachable(std::io::ErrorKind::ConnectionRefused),
             ..
@@ -261,11 +275,10 @@ fn a_script_that_nobody_serves() {
         &[failed.unwrap_or_else(|| panic!("{events:?}"))],
         ClientPurpose::PacScript,
     );
-    assert!(
-        !events
-            .iter()
-            .any(|event| matches!(event, Event::ProxyRouteFailed { .. }))
-    );
+    assert!(!events.iter().any(|event| matches!(
+        event.get(),
+        Some(straumr_proxy::telemetry::Event::ProxyRouteFailed { .. })
+    )));
 }
 
 /// It works for a lookup, whose events are gathered as those of a fetch are, and is the
@@ -286,8 +299,8 @@ fn a_client_in_a_reader_of_settings() {
     let routes = resolver.lookup(&Target::parse("https://o.test").unwrap());
     assert_eq!(routes.unwrap(), [Route::Direct]);
     let events = told(1, is_end);
-    let ended = events.iter().find_map(|event| match *event {
-        Event::HttpConnectionRetired { connection, .. } => Some(connection),
+    let ended = events.iter().find_map(|event| match event.get::<Http>()? {
+        Http::HttpConnectionRetired { connection, .. } => Some(connection),
         _ => None,
     });
     numbered(&[ended.unwrap()], ClientPurpose::Application);

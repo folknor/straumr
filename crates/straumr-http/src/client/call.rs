@@ -271,7 +271,7 @@ impl Client {
                     let Some(next) = again.filter(repeats) else {
                         return Err(error);
                     };
-                    straumr_diagnostics::report!(straumr_diagnostics::Event::HttpReplay {
+                    straumr_diagnostics::report!(crate::telemetry::Event::HttpReplay {
                         connection: progress.connection(),
                         failure: error.diagnostic()
                     });
@@ -294,7 +294,7 @@ impl Client {
                     origin,
                     cross_origin,
                 } => {
-                    straumr_diagnostics::report!(straumr_diagnostics::Event::HttpRedirect {
+                    straumr_diagnostics::report!(crate::telemetry::Event::HttpRedirect {
                         connection: progress.connection(),
                         cross_origin
                     });

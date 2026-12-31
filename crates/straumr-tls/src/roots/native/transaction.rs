@@ -46,7 +46,7 @@ pub(super) fn run(
         }
     }
     if out.skipped_count() != 0 || out.stopped.is_some() {
-        straumr_diagnostics::report!(straumr_diagnostics::Event::TlsInstalledRootsSkipped {
+        straumr_diagnostics::report!(crate::telemetry::Event::TlsInstalledRootsSkipped {
             count: out.skipped_count(),
             load: out.summary()
         });

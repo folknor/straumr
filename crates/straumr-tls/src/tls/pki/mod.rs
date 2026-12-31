@@ -119,6 +119,7 @@ mod policy;
 mod presentation;
 pub(crate) use presentation::Presentation;
 mod revocation;
+#[cfg(test)]
 mod rule;
 pub(super) mod search;
 mod store;
@@ -131,7 +132,9 @@ pub use crls::{
     CrlInputIndex, CrlLimits, CrlRefreshError, CrlStore, PemBlockIndex, PemCrls, PemCrlsError,
 };
 pub(crate) use error::Fault;
-pub use error::{CertificateReason, CrlSkips, NameForm, OcspRefusal, PathLimit, StoreError};
+pub use error::{
+    CertificateReason, CertificateRejection, CrlSkips, NameForm, OcspRefusal, PathLimit, StoreError,
+};
 pub use identity::registry_suffix;
 pub(crate) use issuers::ChainRules;
 pub use issuers::IssuerPolicy;

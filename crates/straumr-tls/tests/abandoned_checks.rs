@@ -7,9 +7,11 @@ use std::{
     sync::{Arc, Condvar, Mutex},
     time::{Duration, Instant},
 };
-use straumr_diagnostics::{CertificateRejection, Event, TlsRole, TlsVerifierLimit};
 use straumr_test_support::process_events;
 use straumr_test_support::{eventually_async, patience, watched};
+use straumr_tls::model::{TlsRole, TlsVerifierLimit};
+use straumr_tls::telemetry::Event;
+use straumr_tls::tls::CertificateRejection;
 use straumr_tls::{
     TlsStream, VerifierLimit,
     tls::{
@@ -231,7 +233,7 @@ async fn both_limits_hold(versions: [Ends; 2]) {
     for i in 0..LIMIT {
         versions[i % 2].abandon(&gate, i % 4 < 2, 1).await;
     }
-    assert_eq!(process_events::snapshot(), [], "nobody was refused");
+    assert!(process_events::snapshot().is_empty(), "nobody was refused");
     let first_refusal = Instant::now();
     let threads_at_limit = threads();
     assert!(
@@ -305,19 +307,22 @@ async fn both_limits_hold(versions: [Ends; 2]) {
         ..Gate::default()
     });
     ends.abandon(&gate, true, 1).await;
-    assert_eq!(process_events::snapshot(), []);
+    assert!(process_events::snapshot().is_empty());
     gate.release(1);
     // Its session has the last one, and is gone once there is no more to tell.
     while Arc::strong_count(&gate) > 1 {
         tokio::task::yield_now().await;
     }
-    let told = process_events::take();
+    let told: Vec<Event> = process_events::take()
+        .iter()
+        .map(|e| e.get().unwrap())
+        .collect();
     let refused = matches!(
         told[..],
         [Event::TlsPeerRefused {
             role: TlsRole::Client,
             cause: CertificateRejection::Verifier,
-            alert: straumr_diagnostics::TlsAlertCode(49),
+            alert: straumr_tls::tls::AlertDescription::AccessDenied,
             ..
         }]
     );
@@ -334,8 +339,8 @@ straumr_test_support::isolated_test!(
 fn run_abandoned_checks_have_a_limit() {
     let _capture = process_events::filtered(|event| {
         matches!(
-            event,
-            Event::TlsVerifierLimitReached { .. } | Event::TlsPeerRefused { .. }
+            event.get::<Event>(),
+            Some(Event::TlsVerifierLimitReached { .. } | Event::TlsPeerRefused { .. })
         )
     });
     watched(3 * patience(), || {

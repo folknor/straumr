@@ -14,7 +14,7 @@ use straumr_base::wakers::QuietWaker;
 use straumr_base::{nothing_locked, panics::Contained};
 use straumr_crypto::rng::{EntropySource, OsRng};
 #[cfg(feature = "blocking")]
-use straumr_diagnostics::{NamedThread, ThreadRole};
+use straumr_host::{NamedThread, ThreadRole};
 
 pub(crate) type Reader = Box<dyn AsyncRead + Unpin + Send>;
 
@@ -605,7 +605,7 @@ impl Multipart {
         self.entropy
             .try_fill(&mut salt)
             .inspect_err(|_| {
-                straumr_diagnostics::report!(straumr_diagnostics::Event::EntropyUnavailable);
+                straumr_diagnostics::report!(straumr_crypto::telemetry::Event::EntropyUnavailable);
             })
             .map_err(Unbuilt::Random)?;
         let boundary = format!("straumr-{:032x}", u128::from_le_bytes(salt));
@@ -879,7 +879,7 @@ mod tests {
             assert!(error.raw_os_error().is_some());
             assert_eq!(
                 events,
-                [straumr_diagnostics::Event::ThreadStartFailed {
+                [straumr_host::telemetry::Event::ThreadStartFailed {
                     role: ThreadRole::Read,
                     kind: error.kind()
                 }]
@@ -981,7 +981,7 @@ mod tests {
         assert!(error.body_failure().is_none());
         assert_eq!(
             error.diagnostic(),
-            straumr_diagnostics::HttpFailure::Local(Some(io::ErrorKind::QuotaExceeded))
+            crate::model::HttpFailure::Local(Some(io::ErrorKind::QuotaExceeded))
         );
         assert_eq!(io::Error::from(error).kind(), io::ErrorKind::QuotaExceeded);
         drop(queued);

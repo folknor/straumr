@@ -54,7 +54,7 @@ impl Conn {
 
     /// Whose events are told here, for the diagnostics.
     #[cfg(feature = "stub")]
-    pub(crate) fn connection(&self) -> straumr_diagnostics::ServerConnection {
+    pub(crate) fn connection(&self) -> crate::model::ServerConnection {
         self.life.whose().connection()
     }
     pub(super) fn id(&self) -> Option<crate::ConnectionId> {

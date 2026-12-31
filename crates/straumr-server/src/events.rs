@@ -9,6 +9,12 @@
 //! the application has kept.
 #[cfg(feature = "web")]
 use crate::exchange::UploadState;
+/// Between a listener and HTTP, in [`ListensOn`].
+pub use crate::model::ServerSecurity as Security;
+/// What a server has recovered from, in [`ListenerEvent::Recovered`].
+pub use crate::model::ServerStreak as Streak;
+/// What the server could not wait for, in [`ListenerEvent::PollWaitFailed`].
+pub use crate::model::ServerWaitsFor as WaitsFor;
 use crate::{
     BodyError, Peer, Phase,
     failure::{Failed, FailureCause, shown},
@@ -21,16 +27,10 @@ use std::{
     sync::{
         Arc, Weak,
         atomic::{AtomicU64, Ordering},
-        mpsc::{SyncSender, TrySendError},
+        mpsc::SyncSender,
     },
     time::{Duration, Instant},
 };
-/// Between a listener and HTTP, in [`ListensOn`].
-pub use straumr_diagnostics::ServerSecurity as Security;
-/// What a server has recovered from, in [`ListenerEvent::Recovered`].
-pub use straumr_diagnostics::ServerStreak as Streak;
-/// What the server could not wait for, in [`ListenerEvent::PollWaitFailed`].
-pub use straumr_diagnostics::ServerWaitsFor as WaitsFor;
 
 /// A running server failed and drained its connections. This is the direct
 /// payload of the returned [`io::Error`], with the same kind. Startup errors
@@ -93,9 +93,9 @@ pub struct ConnectionKey {
 impl ConnectionInfo {
     fn diagnostic(
         self,
-        server: Option<straumr_diagnostics::ServerId>,
-    ) -> straumr_diagnostics::ServerConnection {
-        straumr_diagnostics::ServerConnection {
+        server: Option<straumr_base::ids::ServerId>,
+    ) -> crate::model::ServerConnection {
+        crate::model::ServerConnection {
             server,
             id: self.id,
             listener: self.listener,
@@ -105,9 +105,9 @@ impl ConnectionInfo {
 impl ConnectionKey {
     fn diagnostic(
         self,
-        server: Option<straumr_diagnostics::ServerId>,
-    ) -> straumr_diagnostics::ServerConnection {
-        straumr_diagnostics::ServerConnection {
+        server: Option<straumr_base::ids::ServerId>,
+    ) -> crate::model::ServerConnection {
+        crate::model::ServerConnection {
             server,
             id: Some(self.id),
             listener: self.listener,
@@ -128,7 +128,7 @@ impl ConnectionKey {
 #[non_exhaustive]
 pub enum ListenerEvent {
     Rejected {
-        reason: straumr_diagnostics::AdmissionRejection,
+        reason: crate::model::AdmissionRejection,
         info: ConnectionInfo,
         total: u64,
     },
@@ -204,7 +204,7 @@ pub enum ListenerEvent {
     },
     /// The first fallback to periodic disconnect checks in a streak.
     HandlerSampling {
-        reason: straumr_diagnostics::HandlerWaitFailure,
+        reason: crate::model::HandlerWaitFailure,
         total: u64,
     },
     /// The system could not wait for these, and the server tries again after a pause.
@@ -289,12 +289,9 @@ impl ListenerTransport {
     }
 }
 impl ListensOn {
-    fn diagnostic(
-        &self,
-        server: Option<straumr_diagnostics::ServerId>,
-    ) -> straumr_diagnostics::Event {
-        use straumr_diagnostics::ServerTransport;
-        straumr_diagnostics::Event::ServerListening {
+    fn diagnostic(&self, server: Option<straumr_base::ids::ServerId>) -> crate::telemetry::Event {
+        use crate::model::ServerTransport;
+        crate::telemetry::Event::ServerListening {
             server,
             listener: self.listener,
             transport: match self.transport {
@@ -427,7 +424,7 @@ impl fmt::Debug for ListenerEvent {
 }
 impl ListenerEvent {
     /// Tell the process-wide diagnostics, for this server.
-    fn report(&self, server: Option<straumr_diagnostics::ServerId>) {
+    fn report(&self, server: Option<straumr_base::ids::ServerId>) {
         if let Self::Listening { listeners } = self {
             for on in listeners {
                 straumr_diagnostics::report!(on.diagnostic(server));
@@ -441,9 +438,9 @@ impl ListenerEvent {
     /// The one event that says the same, if there is one.
     fn diagnostic(
         &self,
-        server: Option<straumr_diagnostics::ServerId>,
-    ) -> Option<straumr_diagnostics::Event> {
-        use straumr_diagnostics::Event;
+        server: Option<straumr_base::ids::ServerId>,
+    ) -> Option<crate::telemetry::Event> {
+        use crate::telemetry::Event;
         Some(match self {
             // One for each listener, see `report`.
             Self::Listening { .. } => return None,
@@ -489,7 +486,7 @@ impl ListenerEvent {
             } => Event::ServerFailed {
                 stream: *stream,
                 connection: info.diagnostic(server),
-                cause: cause.diagnostic(),
+                cause: *cause,
                 phase: *phase,
                 kind: error.kind(),
             },
@@ -609,7 +606,7 @@ impl Failing {
 /// default is that of no server.
 #[derive(Default)]
 pub(crate) struct Counts {
-    server: Option<straumr_diagnostics::ServerId>,
+    server: Option<straumr_base::ids::ServerId>,
     pub rejected: AtomicU64,
     sampled: AtomicU64,
     sampling: crate::locks::RefusingLock<Failing>,
@@ -617,10 +614,7 @@ pub(crate) struct Counts {
     pub refused: AtomicU64,
     /// Events that got nowhere, for whatever reason.
     pub dropped: AtomicU64,
-    /// Those of them that found the channel full. This has to be a count of its own: a
-    /// receiver can leave between a send that finds no room and its counting, and others that
-    /// find nobody there would take the first number from it.
-    full: AtomicU64,
+
     /// Both numbers of [`Connections`] in one, so that they are of the same moment.
     connections: AtomicU64,
 }
@@ -643,11 +637,11 @@ impl Counts {
     /// Those of a server, which this gives its number.
     pub fn of_server() -> Self {
         Self {
-            server: Some(straumr_diagnostics::ServerId::next()),
+            server: Some(straumr_base::ids::ServerId::next()),
             ..Self::default()
         }
     }
-    pub fn server(&self) -> Option<straumr_diagnostics::ServerId> {
+    pub fn server(&self) -> Option<straumr_base::ids::ServerId> {
         self.server
     }
 }
@@ -679,7 +673,7 @@ impl ServerStats {
         Self(counts)
     }
     /// The number of this server in the process-wide diagnostics.
-    pub fn server(&self) -> Option<straumr_diagnostics::ServerId> {
+    pub fn server(&self) -> Option<straumr_base::ids::ServerId> {
         self.0.server()
     }
     /// How many connections there are now. This waits for nobody.
@@ -721,38 +715,30 @@ fn count(counter: &AtomicU64) -> u64 {
 }
 
 type Channel = SyncSender<ListenerEvent>;
-/// The channel was full, and it is time to say so.
+/// Delivery must wait until the caller releases its locks.
 #[must_use]
-pub(crate) struct Loss {
-    server: Option<straumr_diagnostics::ServerId>,
-    total: u64,
-}
+pub(crate) struct Loss(straumr_diagnostics::ReportsOmitted);
 impl Loss {
-    /// This can run a logger of the application's, so not under a lock.
     pub fn report(self) {
-        let Self { server, total } = self;
-        straumr_diagnostics::report!(straumr_diagnostics::Event::ServerEventsDropped {
-            server,
-            total
-        });
+        straumr_diagnostics::report!(self.0);
     }
 }
-/// A receiver that is slow or gone loses it. That it is slow is told for the first loss, and
-/// then each time that their number has doubled: whoever falls behind for good is told of it
-/// a few times and not with every event. That it is gone is the application's own doing, and
-/// told would be a warning at the end of nearly every server.
+/// Keep the accepted prefix. A closed receiver is counted in the server
+/// statistics but is the application's choice, not overflow.
 fn send(channel: &Channel, counts: Option<&Counts>, event: ListenerEvent) -> Option<Loss> {
-    let refused = channel.try_send(event).err()?;
-    let counts = counts?;
-    count(&counts.dropped);
-    let TrySendError::Full(_) = refused else {
-        return None;
+    use straumr_diagnostics::{
+        EventSubject,
+        queue::{self, Refusal},
     };
-    let total = count(&counts.full);
-    total.is_power_of_two().then_some(Loss {
-        server: counts.server,
-        total,
-    })
+    let subject = counts
+        .and_then(|counts| counts.server)
+        .map(EventSubject::Server);
+    let refused = queue::try_send(channel, event, "listener", subject).err()?;
+    count(&counts?.dropped);
+    match refused {
+        Refusal::Full(loss) => Some(Loss(loss)),
+        Refusal::Closed => None,
+    }
 }
 /// Where a driver of a single connection, such as
 /// [`blocking::serve_connection`](crate::blocking::serve_connection), reports
@@ -798,10 +784,7 @@ impl EventSink {
     pub fn refused(&self) -> u64 {
         self.counts.refused.load(Ordering::Relaxed)
     }
-    pub(crate) fn handler_wait(
-        &self,
-        outcome: Result<(), straumr_diagnostics::HandlerWaitFailure>,
-    ) {
+    pub(crate) fn handler_wait(&self, outcome: Result<(), crate::model::HandlerWaitFailure>) {
         let report = {
             let mut sampling = self.counts.sampling.lock();
             let attempt = match outcome {
@@ -826,11 +809,7 @@ impl EventSink {
         }
     }
     /// A peer that got no place on the server.
-    pub(crate) fn reject(
-        &self,
-        info: ConnectionInfo,
-        reason: straumr_diagnostics::AdmissionRejection,
-    ) {
+    pub(crate) fn reject(&self, info: ConnectionInfo, reason: crate::model::AdmissionRejection) {
         let total = count(&self.counts.rejected);
         self.emit(ListenerEvent::Rejected {
             reason,
@@ -842,7 +821,7 @@ impl EventSink {
     /// connection that nothing is wrong with, and in a channel with little room they would
     /// take that of the failures.
     pub(crate) fn accepted(&self, key: ConnectionKey) {
-        straumr_diagnostics::report!(straumr_diagnostics::Event::ServerAccepted {
+        straumr_diagnostics::report!(crate::telemetry::Event::ServerAccepted {
             connection: key.diagnostic(self.counts.server),
         });
     }
@@ -853,7 +832,7 @@ impl EventSink {
             return;
         }
         for key in victims {
-            straumr_diagnostics::report!(straumr_diagnostics::Event::ServerEvicted {
+            straumr_diagnostics::report!(crate::telemetry::Event::ServerEvicted {
                 connection: key.diagnostic(self.counts.server),
             });
         }
@@ -952,7 +931,7 @@ impl Whose {
         feature = "tls",
         all(feature = "web", feature = "tokio")
     ))]
-    pub fn connection(&self) -> straumr_diagnostics::ServerConnection {
+    pub fn connection(&self) -> crate::model::ServerConnection {
         let counts = self.events.counts.as_ref();
         self.info
             .diagnostic(counts.and_then(|counts| counts.server))
@@ -962,9 +941,9 @@ impl Whose {
     /// finds the same in the `Info` of the connection.
     #[cfg(feature = "tls")]
     pub fn secured(&self, info: &crate::tls::Info) {
-        straumr_diagnostics::report!(straumr_diagnostics::Event::ServerTlsEstablished {
+        straumr_diagnostics::report!(crate::telemetry::Event::ServerTlsEstablished {
             connection: self.connection(),
-            handshake: info.handshake.diagnostic(),
+            handshake: info.handshake.negotiated,
         });
     }
     pub fn failure(&self, phase: Phase, failed: Failed) {
@@ -1078,12 +1057,13 @@ fn dropped_events_counts_each_send_after_receiver_drop() {
 
 #[test]
 fn fatal_accept_keeps_listener_and_kind() {
-    use straumr_diagnostics::{Event, Level};
+    use crate::telemetry::Event;
+    use straumr_diagnostics::Level;
     let event = ListenerEvent::AcceptFailed {
         listener: crate::ListenerId(3),
         error: Arc::new(io::ErrorKind::InvalidInput.into()),
     };
-    let server = straumr_diagnostics::ServerId::next();
+    let server = straumr_base::ids::ServerId::next();
     let told = event.diagnostic(Some(server)).unwrap();
     assert!(matches!(
         told,
@@ -1098,7 +1078,7 @@ fn fatal_accept_keeps_listener_and_kind() {
 
 /// However many find nobody there first, a loss by a full channel is the first of its kind.
 #[test]
-fn a_full_channel_is_told_at_each_doubling_and_one_without_a_reader_never() {
+fn a_full_channel_is_told_for_each_loss_and_one_without_a_reader_never() {
     let counts = Counts::of_server();
     let (tx, rx) = std::sync::mpsc::sync_channel(0);
     let (gone, _) = std::sync::mpsc::sync_channel(1);
@@ -1107,12 +1087,17 @@ fn a_full_channel_is_told_at_each_doubling_and_one_without_a_reader_never() {
     for _ in 0..9 {
         assert!(send(&gone, Some(&counts), event()).is_none());
         if let Some(loss) = send(&tx, Some(&counts), event()) {
-            assert_eq!(loss.server, counts.server());
-            told.push(loss.total);
+            assert_eq!(
+                loss.0.subject,
+                counts
+                    .server()
+                    .map(straumr_diagnostics::EventSubject::Server)
+            );
+            told.push(loss.0.count);
         }
     }
     drop(rx);
-    assert_eq!(told, [1, 2, 4, 8]);
+    assert_eq!(told, [1; 9]);
     assert_eq!(counts.dropped.load(Ordering::Relaxed), 18);
 }
 
@@ -1160,8 +1145,8 @@ fn listener_address_failure_survives_projection() {
         security: Security::Plain,
     };
     assert!(
-        matches!(local.diagnostic(Some(straumr_diagnostics::ServerId::next())), straumr_diagnostics::Event::ServerListening {
-        transport: straumr_diagnostics::ServerTransport::Tcp { port: Err(k) }, ..
+        matches!(local.diagnostic(Some(straumr_base::ids::ServerId::next())), crate::telemetry::Event::ServerListening {
+        transport: crate::model::ServerTransport::Tcp { port: Err(k) }, ..
     } if k == kind)
     );
 }

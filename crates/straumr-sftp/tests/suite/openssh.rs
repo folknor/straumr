@@ -21,7 +21,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use common::{Scratch, pattern, quick};
-use straumr_diagnostics::{Event, SftpEnd};
+use straumr_sftp::model::SftpEnd;
+use straumr_sftp::telemetry::Event;
 use straumr_sftp::{
     Auth, Error, HostKeyPolicy, RequiredBy, SessionOptions, Setting, SettingFault as Fault, Sftp,
     SshConfig, SshConfigFile,
@@ -90,7 +91,7 @@ fn accepted_users_work_with_the_installed_ssh() {
 fn count(wanted: Event) -> usize {
     process_events::snapshot()
         .iter()
-        .filter(|&&event| event == wanted)
+        .filter(|event| **event == wanted)
         .count()
 }
 

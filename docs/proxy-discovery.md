@@ -375,7 +375,7 @@ its place after the caller gives up.
   refused (`Start`) and one that is gone without a result (`Stopped`). A helper program that does not end when
   it is killed keeps its place for as long as it can be waited for, and no lookup waits
   for that. The events
-  `ProcessStopFailed` and `ProcessOutlivesKill` of `straumr-diagnostics` tell of it. On macOS the limit of
+  `ProcessStopFailed` and `ProcessOutlivesKill` of `straumr-host` tell of it. On macOS the limit of
   256 concurrent CFNetwork evaluations is separate (`NativePacFailure::Worker`).
 - Boa has 64 script workers with 16 MiB of stack each and
   16 DNS workers. Without a script worker the load fails with
@@ -425,7 +425,7 @@ A missing helper, inactive NetworkManager (8) or exit 1 (which can mean
 a missing schema or message bus) counts as nothing to read. Other failures
 stop the read, with one retry for vanished NetworkManager profiles. A
 `gsettings` that fails can thus lead to a direct connection. The events
-`ProxyHelperMissing` and `ProxyHelperFailed` of `straumr-diagnostics` say so each time,
+`ProxyHelperMissing` and `ProxyHelperFailed` of `straumr-proxy` say so each time,
 with what was asked for, and the second with the exit code.
 They come [after the result](#events-of-a-lookup).
 
@@ -587,7 +587,7 @@ Windows (WinHTTP) and macOS (CFNetwork) fetch and run system PAC scripts and
 which embeds the Boa JavaScript engine. **The dependency on Boa is probably
 temporary.** Without `pac` on those platforms, a configured PAC script fails
 with `LookupError::MissingEngine`, and WPAD discovery counts as having found nothing,
-which `straumr-diagnostics` reports as `ProxyDiscovery` with cause `MissingEngine`.
+which the resolver reports as `ProxyDiscovery` with cause `MissingEngine`.
 The event identifies the search stage, candidate position if available, and the
 fallback action. Cached results share one report. An empty search is debug-level,
 and a missing engine or an unreachable script produces a warning.
@@ -1116,7 +1116,7 @@ parts, and nothing begins beside a silent route.
   reply, a malformed one and a refused login are the error themselves. A `socks4://` proxy is asked for the first IPv4 address alone, since its reply does
   not say why it refused. With `socks4a://` and `socks5h://` the proxy resolves the name.
 
-The events of `straumr-diagnostics` about this, each with the `ProxyRoute`:
+Each of these `straumr_proxy::telemetry::Event` variants carries the `ProxyRoute`.
 
 - `ProxyMarkedDown`, at `Warn`: a proxy is remembered as down, and why. It comes once for
   requests with about the same time for each route, and not for each that finds the same.

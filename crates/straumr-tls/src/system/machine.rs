@@ -68,13 +68,13 @@ impl<'a> Server<'a> {
     pub(super) fn import<T>(
         &self,
         index: crate::tls::ChainIndex,
-        route: straumr_diagnostics::ResponseRoute,
+        route: crate::model::ResponseRoute,
         importer: impl FnOnce(&[u8]) -> Result<Option<T>, VerifierError>,
     ) -> Result<Option<T>, VerifierError> {
         let result = importer(&self.chain.as_slice()[index.0])?;
         if result.is_none() {
             self.judgement
-                .detail(straumr_diagnostics::TlsSystemDetail::IntermediateOmitted {
+                .detail(crate::model::TlsSystemDetail::IntermediateOmitted {
                     index,
                     response: self
                         .ocsp_response(crate::tls::OcspIndex(index.0))

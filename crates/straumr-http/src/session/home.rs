@@ -76,7 +76,7 @@ impl Home {
     /// The caller may have been moved to another runtime since.
     pub(super) fn spawn(
         &self,
-        #[cfg(feature = "blocking")] id: straumr_diagnostics::ConnectionId,
+        #[cfg(feature = "blocking")] id: straumr_base::ids::ConnectionId,
         task: impl Future<Output = ()> + Send + 'static,
     ) -> Result<()> {
         match self {
@@ -85,7 +85,7 @@ impl Home {
                 // Whoever opens it waits for its first answer. Until that one gathers events
                 // no more, those of other requests on it wait as well.
                 let run = straumr_diagnostics::carry(|| futures_lite::future::block_on(task));
-                straumr_diagnostics::NamedThread::new(straumr_diagnostics::ThreadRole::Http(id))
+                straumr_host::NamedThread::new(straumr_host::ThreadRole::Http(id))
                     .spawn(run)
                     .map_err(Error::thread)?;
             }
@@ -158,7 +158,7 @@ mod tests {
             };
             home.spawn(
                 #[cfg(feature = "blocking")]
-                straumr_diagnostics::ConnectionId::next(),
+                straumr_base::ids::ConnectionId::next(),
                 task,
             )
             .unwrap();

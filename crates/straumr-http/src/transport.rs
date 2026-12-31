@@ -227,9 +227,9 @@ impl Target {
             return Err(error);
         }
         if let Some(info) = transport.origin_handshake() {
-            straumr_diagnostics::report!(straumr_diagnostics::Event::HttpTlsEstablished {
+            straumr_diagnostics::report!(crate::telemetry::Event::HttpTlsEstablished {
                 connection,
-                handshake: info.diagnostic(),
+                handshake: info.negotiated,
             });
         }
         Ok(transport)

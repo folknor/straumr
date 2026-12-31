@@ -256,8 +256,8 @@ fn protocol_contract_automatic_mask_failure_is_terminal() {
         assert!(matches!(conn.poll(), Ok(Event::Closed)));
         #[cfg(feature = "tokio")]
         {
+            use crate::model::WsFailure;
             use crate::reports::Report;
-            use straumr_diagnostics::WsFailure;
             reports.expect(&[
                 Report::EntropyUnavailable,
                 Report::Failed(Role::Client, WsFailure::ReplyMaskUnavailable),

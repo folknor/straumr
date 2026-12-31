@@ -46,7 +46,7 @@ use straumr_bench::procfs::threads_with_prefix;
 use straumr_http::{BlockingClient, ClientLimits, ErrorKind, IdlePool, NonZeroDuration, Request};
 
 /// The session pump's thread name, which counts live connections.
-const PUMP: &str = straumr_diagnostics::ThreadRole::HTTP_PREFIX;
+const PUMP: &str = straumr_host::ThreadRole::HTTP_PREFIX;
 
 /// Set `total_timeout` to the former periodic wake interval's lower bound.
 const TOTAL: Duration = Duration::from_secs(1);

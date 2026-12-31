@@ -51,11 +51,18 @@ fn no_first_shares_cost_a_retry_and_nothing_else() {
             (NamedGroup::Secp256r1, true)
         );
         // The numbers are those of the wire.
-        let told = info.diagnostic();
+        let told = info.negotiated;
         assert_eq!(
-            (told.version.0, told.group.0, told.retried),
+            (
+                told.version().as_u16(),
+                told.group.codepoint(),
+                told.retried
+            ),
             (0x0304, 23, true)
         );
-        assert_eq!(told.cipher_suite.0, info.cipher_suite().codepoint());
+        assert_eq!(
+            told.cipher_suite.codepoint(),
+            info.cipher_suite().codepoint()
+        );
     }
 }

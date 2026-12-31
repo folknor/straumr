@@ -7,8 +7,8 @@ use std::time::Duration;
 #[cfg(feature = "tokio")]
 use straumr_base::wakers::{CallerWaker, wake_all};
 use straumr_base::{RankedGuard, panics::run_both};
-use straumr_diagnostics::process::output::CollectionStep;
-use straumr_diagnostics::process::{End, Reaper, ReaperRefused, Supervised};
+use straumr_host::process::output::CollectionStep;
+use straumr_host::process::{End, Reaper, ReaperRefused, Supervised};
 
 use crate::ForeignText;
 use crate::error::{Failure, PipeFailure, PipeOp, StopFailure};
@@ -19,7 +19,7 @@ use crate::login::Login;
 use crate::login::Verdict;
 use crate::reports::Report;
 
-pub(crate) use straumr_diagnostics::ProcessId;
+pub(crate) use straumr_host::ProcessId;
 
 /// Both drivers freeze process evidence and the first I/O error before
 /// shutdown. Waking or killing a worker can itself produce a pipe failure.
@@ -181,7 +181,7 @@ pub(crate) struct ProcessFailure {
     #[cfg(all(test, unix, feature = "tokio"))]
     collected: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// The number of the session.
-    session: straumr_diagnostics::SessionId,
+    session: straumr_base::ids::SessionId,
     observation: Termination,
     collector: Option<Collector>,
     phase: Phase,
@@ -357,11 +357,13 @@ pub(crate) fn record(
             for event in events.into_iter().flatten() {
                 use crate::login::LoginEvent;
                 match event {
-                    LoginEvent::NewHostKey => straumr_diagnostics::report!(
-                        straumr_diagnostics::Event::SftpHostKeyAccepted { session }
-                    ),
+                    LoginEvent::NewHostKey => {
+                        straumr_diagnostics::report!(
+                            crate::telemetry::Event::SftpHostKeyAccepted { session }
+                        );
+                    }
                     LoginEvent::WeakKeyExchange => straumr_diagnostics::report!(
-                        straumr_diagnostics::Event::SftpKeyExchangeWarned { session }
+                        crate::telemetry::Event::SftpKeyExchangeWarned { session }
                     ),
                 }
             }
@@ -440,7 +442,7 @@ impl Default for ProcessFailure {
 
 impl ProcessFailure {
     /// Without a pipe there is no end of it to wait for.
-    pub(crate) fn new(session: straumr_diagnostics::SessionId, stderr: Stderr<Login>) -> Self {
+    pub(crate) fn new(session: straumr_base::ids::SessionId, stderr: Stderr<Login>) -> Self {
         let collector = match stderr {
             Stderr::Redirected => None,
             Stderr::Collect(login) => Some(Collector {
@@ -559,11 +561,11 @@ impl ProcessFailure {
 /// There is a thread that waits for the end of a process that was killed. Asked before one is
 /// started, so that ending a session needs no thread.
 pub(crate) fn reaper() -> crate::Result<Reaper> {
-    straumr_diagnostics::process::reaper().map_err(reaper_failure)
+    straumr_host::process::reaper().map_err(reaper_failure)
 }
 
 fn reaper_failure(reason: ReaperRefused) -> crate::Error {
-    let role = straumr_diagnostics::ThreadRole::Reaper;
+    let role = straumr_host::ThreadRole::Reaper;
     match reason {
         ReaperRefused::Full(full) => crate::Error::worker_capacity(role, full),
         ReaperRefused::Thread(source) => crate::Error::WorkerSpawn {
@@ -577,12 +579,12 @@ fn reaper_failure(reason: ReaperRefused) -> crate::Error {
 /// Kill the process unless it has ended, and have it reaped. Returns the first error.
 pub(crate) fn stop(
     child: Supervised,
-    session: straumr_diagnostics::SessionId,
+    session: straumr_base::ids::SessionId,
 ) -> Option<StopFailure> {
     let pid = child.id();
     let stopped = child.stop()?;
     if stopped.attempted() {
-        straumr_diagnostics::report!(straumr_diagnostics::Event::SftpProcessStopRequested {
+        straumr_diagnostics::report!(crate::telemetry::Event::SftpProcessStopRequested {
             session,
             pid
         });
@@ -662,14 +664,16 @@ impl PipeStage {
 #[cfg(test)]
 pub(crate) fn failed_ops(
     events: &[straumr_diagnostics::Event],
-) -> (Vec<PipeOp>, Vec<straumr_diagnostics::ProcessStopOp>) {
-    use straumr_diagnostics::Event;
+) -> (Vec<PipeOp>, Vec<straumr_host::ProcessStopOp>) {
+    use crate::telemetry::Event;
     let mut ops = (Vec::new(), Vec::new());
     for event in events {
-        match *event {
-            Event::SftpPipeFailed { op, .. } => ops.0.push(op),
-            Event::ProcessStopFailed { op, .. } => ops.1.push(op),
-            _ => {}
+        if let Some(Event::SftpPipeFailed { op, .. }) = event.get() {
+            ops.0.push(op);
+        } else if let Some(straumr_host::telemetry::Event::ProcessStopFailed { op, .. }) =
+            event.get()
+        {
+            ops.1.push(op);
         }
     }
     ops
@@ -701,7 +705,7 @@ mod tests {
     #[test]
     fn a_full_worker_pool_is_not_a_child_limit() {
         use straumr_base::Full;
-        use straumr_diagnostics::ThreadRole;
+        use straumr_host::ThreadRole;
         let error = crate::Error::worker_capacity(ThreadRole::Read, Full { limit: 3 });
         assert_eq!(error.to_string(), "all 3 blocking worker places in use");
         assert!(matches!(

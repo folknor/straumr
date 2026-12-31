@@ -15,12 +15,13 @@ all-features = true
 
 [features]
 default = []
-tokio = ["dep:tokio", "straumr-diagnostics/tokio", "straumr-time/tokio"]
+tokio = ["dep:tokio", "straumr-host/tokio", "straumr-time/tokio"]
 
 [dependencies]
 straumr-base.workspace = true
 straumr-crypto.workspace = true
-straumr-diagnostics = { workspace = true, features = ["process"] }
+straumr-diagnostics.workspace = true
+straumr-host = { workspace = true, features = ["process"] }
 straumr-time = { workspace = true, features = ["stream"] }
 tokio = { workspace = true, optional = true, features = ["rt", "time", "process", "signal", "io-util", "net", "fs", "sync"] }
 

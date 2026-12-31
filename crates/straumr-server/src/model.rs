@@ -1,15 +1,16 @@
-use crate::TlsFailure;
+//! Types shared by server operations and their reports.
+use straumr_base::ids::*;
 
 /// The connection that an event of a server is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ServerConnection {
     /// The server that has accepted it. Absent if the application did that itself.
-    pub server: Option<crate::ServerId>,
+    pub server: Option<ServerId>,
     /// Unique in the process, whichever server it is. One that the application has accepted has
     /// the number that it was given there.
-    pub id: Option<crate::ConnectionId>,
+    pub id: Option<ConnectionId>,
     /// The number of its listener, which the application can choose for each server.
-    pub listener: crate::ListenerId,
+    pub listener: ListenerId,
 }
 
 /// What a server listens on.
@@ -49,14 +50,14 @@ pub enum ServerWaitsFor {
 pub enum ServerStreak {
     /// Accepting on this listener.
     Accept {
-        listener: crate::ListenerId,
+        listener: ListenerId,
     },
     /// Waiting for these.
     Wait(ServerWaitsFor),
     Poller,
     Worker,
     Registration {
-        listener: crate::ListenerId,
+        listener: ListenerId,
         kind: std::io::ErrorKind,
         failures: u64,
     },
@@ -74,23 +75,6 @@ pub enum ServerIdentityStage {
     Ending,
     /// It is over.
     Expired,
-}
-
-/// The server's classification of a failure, without error payloads.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum ServerCause {
-    Timeout,
-    Malformed,
-    Http2,
-    Content,
-    Limit,
-    Cancelled,
-    Transport,
-    Tls(TlsFailure),
-    Application,
-    Internal,
-    Invariant,
 }
 
 /// What a server had too little of for a request.
@@ -197,4 +181,13 @@ pub enum DrainReason {
     Clean,
     Expired,
     Forced,
+}
+
+/// Zero-based listener number. A server can start at an application-chosen offset.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ListenerId(pub usize);
+impl std::fmt::Display for ListenerId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
 }

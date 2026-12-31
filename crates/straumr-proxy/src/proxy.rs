@@ -68,7 +68,7 @@ schemes! {
     Socks5h => "socks5h", Protocol::Socks5(Resolution::Remote);
 }
 
-impl From<Scheme> for straumr_diagnostics::ProxyScheme {
+impl From<Scheme> for crate::model::ProxyScheme {
     fn from(scheme: Scheme) -> Self {
         match scheme {
             Scheme::Http => Self::Http,

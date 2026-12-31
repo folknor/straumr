@@ -11,7 +11,7 @@ pub(crate) mod slots;
 pub(crate) use driver::{Calls, Claim, Permit, Permits, Waiter, Waiting};
 
 use crate::ClientConnection;
-use straumr_diagnostics::ConnectionId;
+use straumr_base::ids::ConnectionId;
 
 /// Client-wide part of admission. Queue positions belong to dials, including
 /// those driven by a helper. Each must be backed by an irreversible departure.

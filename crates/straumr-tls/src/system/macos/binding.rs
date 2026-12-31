@@ -285,7 +285,7 @@ fn without_the_name(
     trust: &Owned<Trust>,
     server: &Server<'_>,
 ) -> Result<Option<Evaluation>, VerifierError> {
-    use straumr_diagnostics::TlsSystemDetail;
+    use crate::model::TlsSystemDetail;
     let names = Names::new()?;
     let skipped = |detail| {
         server.judgement().detail(detail);
@@ -314,7 +314,7 @@ fn recorded(trust: &Owned<Trust>, server: &Server<'_>) -> Option<macos_decide::F
     if evidence.is_none() {
         server
             .judgement()
-            .detail(straumr_diagnostics::TlsSystemDetail::RefinementUnavailable);
+            .detail(crate::model::TlsSystemDetail::RefinementUnavailable);
     }
     evidence
 }
@@ -377,7 +377,7 @@ impl PathVerifier for Verifier {
         for index in 1..sent.len() {
             certs.extend(server.import(
                 crate::tls::ChainIndex(index),
-                straumr_diagnostics::ResponseRoute::Separately,
+                crate::model::ResponseRoute::Separately,
                 certificate,
             )?);
         }

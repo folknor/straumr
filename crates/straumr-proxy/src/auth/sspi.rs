@@ -1,5 +1,6 @@
 //! Negotiate and NTLM from the Windows security support provider.
 #![allow(unsafe_code)]
+use crate::model::SspiCleanup;
 use crate::system::wide;
 use crate::{
     Credentials, LoginToken, Proxy,
@@ -7,7 +8,6 @@ use crate::{
 };
 use std::{fmt, ptr};
 use straumr_crypto::Zeroizing;
-use straumr_diagnostics::SspiCleanup;
 use windows_sys::Win32::{
     Foundation::{SEC_E_LOGON_DENIED, SEC_E_OK, SEC_I_CONTINUE_NEEDED},
     Security::{Authentication::Identity::*, Credentials::SecHandle},

@@ -764,7 +764,8 @@ mod tests {
 
     #[test]
     fn factory_overrides_keep_one_key_log_announcement_per_build() {
-        use straumr_diagnostics::{Event, TlsRole};
+        use straumr_tls::model::TlsRole;
+        use straumr_tls::telemetry::Event;
         let policy = TlsPolicy::custom(|_, _| {
             ClientConfig::builder(ClientPolicy::public(), unchecked())
                 .key_log(Arc::new(straumr_tls::tls::WriterKeyLog::new(io::sink())))

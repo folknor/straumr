@@ -4,6 +4,7 @@
 //! dropped in reverse order: the chain, then the leaf, then the store.
 #![allow(unsafe_code)]
 
+use crate::model::TlsSystemVerdict;
 use crate::system::{
     Extra, PlatformCall, PlatformError,
     machine::{PathVerifier, PlatformPath, Server},
@@ -18,7 +19,6 @@ use core::{
     ptr::{self, NonNull},
     slice,
 };
-use straumr_diagnostics::TlsSystemVerdict;
 use windows_sys::Win32::{Foundation as error, Security::Cryptography::*};
 
 /// As Windows takes it.
@@ -108,7 +108,7 @@ fn check<'a>(server: &Server<'_>, extras: &'a [Extra]) -> Result<PlatformPath<'a
         // Servers send all sorts. What Windows cannot read cannot help.
         if let Some(cert) = server.import(
             crate::tls::ChainIndex(index),
-            straumr_diagnostics::ResponseRoute::WithEntry,
+            crate::model::ResponseRoute::WithEntry,
             |der| store.add(der),
         )? && let Some(response) = server.ocsp_response(crate::tls::OcspIndex(index))
         {

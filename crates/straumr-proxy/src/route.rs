@@ -33,7 +33,7 @@ pub(crate) struct Way {
     pub route: RouteTaken,
     /// The same for an event.
     #[cfg(feature = "http-connector")]
-    pub place: straumr_diagnostics::ProxyRoute,
+    pub place: crate::model::ProxyRoute,
     pub others: Arc<Vec<FailedRoute>>,
 }
 impl Way {

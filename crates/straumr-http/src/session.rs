@@ -1,5 +1,6 @@
 //! One owner of the wire. Body consumers only take bytes and return credit.
 use super::*;
+use crate::model::{HttpConnectionEnd, HttpFailure};
 use crate::{
     body::Reader,
     limits::{OUTPUT_HIGH_WATER, READ_BLOCK, UPLOAD_BLOCK},
@@ -19,7 +20,6 @@ use straumr_base::{
     panics::{Contained, discard, to_each},
     wakers::wake,
 };
-use straumr_diagnostics::{HttpConnectionEnd, HttpFailure};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Retirement {
     ReuseDisabled,
@@ -38,7 +38,7 @@ pub(crate) enum Retirement {
     AdmissionAbandoned,
     PeerClosed,
 }
-impl From<Retirement> for straumr_diagnostics::HttpRetirement {
+impl From<Retirement> for crate::model::HttpRetirement {
     fn from(reason: Retirement) -> Self {
         match reason {
             Retirement::ReuseDisabled => Self::ReuseDisabled,
@@ -1471,7 +1471,7 @@ fn launch<E: Engine>(
     let id = slot.connection().id;
     // The line tells the end from here on, whatever becomes of the task, and that can be
     // before this thread goes on.
-    straumr_diagnostics::report!(straumr_diagnostics::Event::HttpConnectionOpened {
+    straumr_diagnostics::report!(crate::telemetry::Event::HttpConnectionOpened {
         connection: slot.connection(),
         preferred: laid.preferred,
         protocol: E::PROTOCOL,

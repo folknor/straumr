@@ -58,7 +58,7 @@ pub(crate) struct AdmissionQueue<T> {
     joined: u64,
 }
 
-use straumr_diagnostics::AdmissionRejection;
+use crate::model::AdmissionRejection;
 impl<T> AdmissionQueue<T> {
     /// Both budgets count from acceptance, so whichever is shorter ends the
     /// wait, and the oldest waiter is always the next to expire.

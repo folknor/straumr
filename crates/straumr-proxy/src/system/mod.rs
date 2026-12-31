@@ -78,7 +78,7 @@ impl Origin {
     }
 }
 
-impl From<Origin> for straumr_diagnostics::ProxySettingsOrigin {
+impl From<Origin> for crate::model::ProxySettingsOrigin {
     fn from(origin: Origin) -> Self {
         match origin {
             Origin::Windows => Self::Windows,
@@ -210,7 +210,7 @@ impl SystemSettings {
     /// if the clock of the cutoff needs a runtime to go on.
     pub fn read(end: &Cutoff) -> Result<Option<Self>> {
         crate::work::check_blocking(end.clock().as_ref())?;
-        crate::work::told_after(|| Self::read_now(end))
+        straumr_diagnostics::told_after(|| Self::read_now(end))
     }
     fn read_now(end: &Cutoff) -> Result<Option<Self>> {
         #[cfg(windows)]

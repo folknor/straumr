@@ -8,8 +8,9 @@ use straumr_crypto::{
     rng::{EntropySource, OsRng, RngError},
     rsa::RsaPrivateKey,
 };
-use straumr_diagnostics::{Event, TlsRole};
 use straumr_test_support::observed;
+use straumr_tls::model::TlsRole;
+use straumr_tls::telemetry::Event;
 use straumr_tls::{
     signature_registry::SignatureScheme,
     tls::{
@@ -99,7 +100,10 @@ fn chain() -> Vec<Vec<u8>> {
 /// How many failed draws `work` tells, and that it tells nothing else.
 fn draws<T>(work: impl FnOnce() -> T) -> (T, usize) {
     let (outcome, events) = observed(work);
-    assert_eq!(events, vec![Event::EntropyUnavailable; events.len()]);
+    assert_eq!(
+        events,
+        vec![straumr_crypto::telemetry::Event::EntropyUnavailable; events.len()]
+    );
     (outcome, events.len())
 }
 
@@ -191,7 +195,7 @@ fn a_configuration_with_a_key_log_is_told_as_it_is_built() {
         let asked = ClientConfig::builder_without_trust(ClientPolicy::public());
         asked.key_log(Arc::new(Sink)).check().unwrap();
     });
-    assert_eq!(told, []);
+    assert!(told.is_empty());
     let ((), told) = observed(|| {
         let trust = Trust::dangerously_accept_invalid_certificates();
         let client = ClientConfig::builder(ClientPolicy::public(), trust);
@@ -225,7 +229,7 @@ fn installed_roots_that_cannot_be_read_are_told_with_their_number() {
         told,
         [Event::TlsInstalledRootsSkipped {
             count,
-            load: straumr_diagnostics::TlsRootLoad {
+            load: straumr_tls::model::TlsRootLoad {
                 refused: 2,
                 ..Default::default()
             }

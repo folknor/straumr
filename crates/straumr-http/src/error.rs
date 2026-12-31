@@ -1,15 +1,16 @@
+use crate::model::HttpFailure;
+use crate::model::SocksReply;
+pub use crate::model::{HttpDialStage as ConnectStage, HttpLimit as LimitKind};
 use crate::{StatusCode, socket::DialError, tls::TlsPeer};
 use std::{error::Error as StdError, fmt, io, sync::Arc};
-use straumr_base::{Shown, panics::Contained};
-use straumr_diagnostics::SocksReply;
 #[cfg(feature = "high-level-client")]
-use straumr_diagnostics::ClientConnection;
-pub use straumr_diagnostics::{HttpDialStage as ConnectStage, HttpLimit as LimitKind};
-use straumr_diagnostics::{HttpFailure, TlsCause};
+use straumr_base::ids::ClientConnection;
+use straumr_base::{Shown, panics::Contained};
 use straumr_http_core::h2;
 #[cfg(feature = "high-level-client")]
 use straumr_http_core::h2::{conn::PeerGoAway, frame::StreamId};
 use straumr_time::Deadline;
+use straumr_tls::model::TlsCause;
 use straumr_tls::tls;
 
 #[cfg(feature = "high-level-client")]

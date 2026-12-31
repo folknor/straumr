@@ -6,10 +6,13 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use straumr_diagnostics::{
-    ClientConnection, Event, EventSubject, HttpConnectionEnd, HttpDialStage as Stage, HttpFailure,
-    HttpProtocol, HttpRetirement as Retirement,
+use straumr_base::ids::ClientConnection;
+use straumr_diagnostics::EventSubject;
+use straumr_http::model::{
+    HttpConnectionEnd, HttpDialStage as Stage, HttpFailure, HttpProtocol,
+    HttpRetirement as Retirement,
 };
+use straumr_http::telemetry::Event;
 use straumr_http::{
     Client, Config, Connect, ConnectStage, Connector, ErrorKind, ProtocolPolicy, Request, Resolve,
     Resolver, Target, socket::DialError,
@@ -24,6 +27,9 @@ use tokio::{
 
 fn told() -> Vec<Event> {
     process_events::drain()
+        .iter()
+        .map(|e| e.get().unwrap_or_else(|| panic!("{e:?}")))
+        .collect()
 }
 
 fn client(change: impl FnOnce(&mut Config)) -> Client {
@@ -234,18 +240,18 @@ async fn an_origin_that_makes_room() {
             woken_within(patience(), both).await.unwrap();
             let retired = Event::HttpConnectionRetired {
                 connection: first,
-                protocol: straumr_diagnostics::HttpRetiredProtocol::Http1,
+                protocol: straumr_http::model::HttpRetiredProtocol::Http1,
                 requests: 1,
                 end: HttpConnectionEnd::Retired(Retirement::EvictedForOriginLimit),
             };
             let evicted = Event::HttpOriginEvicted {
-                purpose: straumr_diagnostics::ClientPurpose::Application,
+                purpose: straumr_base::ids::ClientPurpose::Application,
                 connections: 1,
             };
             let closed = Event::HttpTransportClosed {
                 connection: first,
                 farewell: false,
-                outcome: straumr_diagnostics::HttpShutdown::Complete,
+                outcome: straumr_http::model::HttpShutdown::Complete,
             };
             assert_eq!(events, [evicted, retired, closed]);
         } else {

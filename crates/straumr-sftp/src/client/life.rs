@@ -255,7 +255,7 @@ mod tests {
         });
         let ends: Vec<_> = events
             .into_iter()
-            .filter_map(|event| match event {
+            .filter_map(|event| match event.get::<Event>()? {
                 Event::SftpEnded { reason, .. } => Some(reason),
                 _ => None,
             })

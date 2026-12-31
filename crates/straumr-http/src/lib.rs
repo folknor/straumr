@@ -100,7 +100,7 @@ mod testing;
 mod transport;
 
 driver_items! {
-    pub use straumr_diagnostics::{ClientConnection, ClientPurpose};
+    pub use straumr_base::ids::{ClientConnection,ClientPurpose};
     pub use socket::{DialContext, DialOptions, Driver, Resolve, Resolver};
     pub use shown::SafeDebug;
     #[doc(hidden)]
@@ -163,3 +163,7 @@ driver_items! {
     };
     pub use reason::{AdmissionRule, BuildError, ContextError, UnixPathError};
 }
+
+pub mod telemetry;
+
+pub mod model;

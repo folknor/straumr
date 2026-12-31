@@ -3,6 +3,8 @@ use super::{
     machine::{CheckedTime, Machine, PathVerifier, PlatformPath, Server},
     windows::decision::{self as decide, Allowed, Answer, Report, code, trust},
 };
+use crate::model::TlsSystemVerdict;
+use crate::telemetry::Event;
 use crate::test_dates::validity;
 use crate::{
     tls::{
@@ -20,8 +22,7 @@ use straumr_crypto::{
     ec::{CurveId, EcdsaPrivateKey},
     rng::OsRng,
 };
-use straumr_diagnostics::{Event, TlsSystemVerdict};
-use straumr_test_support::observed;
+use straumr_test_support::observed_as;
 
 mod issuers;
 mod stapling;
@@ -1015,7 +1016,9 @@ fn a_fault_of_the_path_is_not_taken_for_a_self_signed_server() {
             .unwrap();
         let mut client = Connection::client(&client).unwrap();
         let mut server = Connection::server(&server);
-        let (out, events) = observed(|| crate::tls::pair::run(&mut client, &mut server));
+        let (out, events) = observed_as::<crate::telemetry::Event, _>(|| {
+            crate::tls::pair::run(&mut client, &mut server)
+        });
         assert_eq!(
             out.client,
             Err(Fault::at(reason, crate::tls::ChainIndex(0)).into())
@@ -1079,7 +1082,9 @@ fn system_trust_applies_the_rule_in_a_handshake() {
                 let mut client = Connection::client(&client).unwrap();
                 let mut server = Connection::server(&server);
                 assert!(client.verifier_blocks());
-                let (out, events) = observed(|| crate::tls::pair::run(&mut client, &mut server));
+                let (out, events) = observed_as::<crate::telemetry::Event, _>(|| {
+                    crate::tls::pair::run(&mut client, &mut server)
+                });
                 assert_eq!(out.client, expected, "{version:?}");
                 // Whoever looks into it learns that the machine had no objection.
                 match out.client {
@@ -1191,9 +1196,9 @@ fn omitted_intermediates_record_the_response_route() {
     let chain = crate::tls::CertChain::new(vec![vec![1], vec![2], vec![3]]).unwrap();
     let name = crate::tls::ReferenceName::parse("server.example").unwrap();
     let time = wall();
-    use straumr_diagnostics::ResponseRoute::{Separately, WithEntry};
+    use crate::model::ResponseRoute::{Separately, WithEntry};
     for separate in [WithEntry, Separately] {
-        let (_, events) = observed(|| {
+        let (_, events) = observed_as::<crate::telemetry::Event, _>(|| {
             let responses = [None, Some(vec![4])];
             let with_status = chain.with_responses(&responses);
             let peer = peer(&with_status, &name, false, Some(&time));
@@ -1212,7 +1217,7 @@ fn omitted_intermediates_record_the_response_route() {
             );
         });
         assert!(
-            matches!(events.as_slice(),[Event::TlsSystemDetail{detail:straumr_diagnostics::TlsSystemDetail::IntermediateOmitted{index:crate::tls::ChainIndex(1),response:Some(route)},..}] if *route==separate)
+            matches!(events.as_slice(),[Event::TlsSystemDetail{detail:crate::model::TlsSystemDetail::IntermediateOmitted{index:crate::tls::ChainIndex(1),response:Some(route)},..}] if *route==separate)
         );
     }
 }
