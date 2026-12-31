@@ -183,7 +183,7 @@ impl Record {
 #[derive(Clone)]
 pub(crate) struct Life(Arc<Connection>);
 struct Connection {
-    #[cfg(all(test, feature = "web"))]
+    #[cfg(all(test, feature = "h2"))]
     trial: Option<Trial>,
     limits: Limits,
     place: Tenure,
@@ -218,7 +218,7 @@ impl Life {
         Self(Arc::new(Connection {
             limits,
             place,
-            #[cfg(all(test, feature = "web"))]
+            #[cfg(all(test, feature = "h2"))]
             trial: None,
         }))
     }
@@ -273,7 +273,7 @@ impl Life {
         straumr_base::time::now(self.limits().clock().as_ref())
     }
     pub fn alive(&self) -> Result<(), Cancelled> {
-        #[cfg(all(test, feature = "web"))]
+        #[cfg(all(test, feature = "h2"))]
         if let Some(t) = &self.0.trial
             && t.expired.load(std::sync::atomic::Ordering::SeqCst)
         {
@@ -320,7 +320,7 @@ impl Life {
         }
     }
     pub fn stopping(&self) -> bool {
-        #[cfg(all(test, feature = "web"))]
+        #[cfg(all(test, feature = "h2"))]
         if let Some(t) = &self.0.trial {
             return t.stopped.load(std::sync::atomic::Ordering::SeqCst);
         }
@@ -331,9 +331,9 @@ impl Life {
             Tenure::Task { seat, .. } => seat.hall.stopped(),
         }
     }
-    #[cfg(feature = "web")]
+    #[cfg(any(feature = "h2", all(feature = "web", feature = "tokio")))]
     pub fn evicted(&self) -> bool {
-        #[cfg(all(test, feature = "web"))]
+        #[cfg(all(test, feature = "h2"))]
         if let Some(t) = &self.0.trial {
             return t.evicted.load(std::sync::atomic::Ordering::SeqCst);
         }
@@ -345,7 +345,7 @@ impl Life {
         }
     }
     pub fn woken(&self) -> bool {
-        #[cfg(all(test, feature = "web"))]
+        #[cfg(all(test, feature = "h2"))]
         if self.0.trial.is_some() {
             return self.stopping() || self.evicted();
         }
@@ -382,7 +382,7 @@ impl Life {
         }
     }
     fn change(&self, change: Change) -> Claim {
-        #[cfg(all(test, feature = "web"))]
+        #[cfg(all(test, feature = "h2"))]
         if let Some(t) = &self.0.trial {
             return t.change(change);
         }
@@ -419,6 +419,7 @@ impl Life {
     /// An additional HTTP/2 stream shares a busy place. Check the same
     /// registry under lock without changing the phase of the other streams.
     #[cfg(feature = "web")]
+    #[cfg(feature = "h2")]
     pub fn additional(&self) -> Claim {
         (!self.woken()).into()
     }
@@ -462,7 +463,7 @@ impl Life {
         if matches!(state.end, End::Settled(_)) {
             return;
         }
-        #[cfg(test)]
+        #[cfg(all(test, feature = "h2"))]
         if let Some(t) = &self.0.trial
             && t.listener
         {
@@ -541,9 +542,9 @@ impl Default for Life {
     }
 }
 
-#[cfg(all(test, feature = "web"))]
+#[cfg(all(test, feature = "h2"))]
 mod trial;
-#[cfg(all(test, feature = "web"))]
+#[cfg(all(test, feature = "h2"))]
 use trial::Trial;
 
 #[cfg(all(feature = "web", feature = "tokio"))]
@@ -563,4 +564,22 @@ impl Life {
             Unfinished::Over(reason) => Some(reason.into()),
         }
     }
+}
+
+#[cfg(feature = "web")]
+#[test]
+fn a_later_abort_cannot_change_what_ended_the_connection() {
+    let stop = ShutdownHandle::detached();
+    let clock = crate::clock::system();
+    let now = straumr_base::time::now(clock.as_ref());
+    let limits = Limits::listener(stop.clone(), Deadline::At(now), clock);
+    let ended = Cancelled::ConnectionDeadline;
+    assert_eq!(limits.sample(|| now).unwrap_err(), ended);
+    stop.abort();
+    assert_eq!(limits.deadline().unwrap_err(), ended);
+    assert_eq!(limits.reason(), ended);
+    assert_eq!(
+        limits.sample(|| panic!("the end is known")).unwrap_err(),
+        ended
+    );
 }

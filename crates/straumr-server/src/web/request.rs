@@ -3,10 +3,14 @@
 use super::decode::{self, Declaration, Decoder};
 use super::{Body, Config, NoValue, Params, RawPath, Threads, Values, Whose};
 use crate::{OwnedRequestHead, exchange::UploadState};
-use std::sync::{Arc, atomic::AtomicUsize};
+use std::sync::Arc;
+#[cfg(any(feature = "h2", test))]
+use std::sync::atomic::AtomicUsize;
 
+#[cfg_attr(not(any(test, feature = "h2")), derive(Clone, Copy))]
 pub(super) enum Mode {
     Sequential,
+    #[cfg(any(feature = "h2", test))]
     Duplex(Arc<AtomicUsize>),
 }
 
@@ -27,6 +31,7 @@ impl Connection<'_> {
         let total = self.cfg.budget(self.cfg.upload_total);
         let (state, busy) = match mode {
             Mode::Sequential => (UploadState::wire(framing, total, clock), None),
+            #[cfg(any(feature = "h2", test))]
             Mode::Duplex(busy) => (UploadState::duplex(framing, total, clock), Some(busy)),
         };
         let state = Arc::new(state);

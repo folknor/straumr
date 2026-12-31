@@ -4,7 +4,9 @@ pub(crate) const HEAD_TIMEOUT: std::time::Duration = std::time::Duration::from_s
 pub(crate) const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 pub(crate) const TOTAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 pub(crate) const CONTINUE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+#[cfg(feature = "h2")]
 pub(crate) const PING_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+#[cfg(feature = "h2")]
 pub(crate) const PING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 pub(crate) const IDLE_RETENTION: std::time::Duration = std::time::Duration::from_secs(60);
 pub(crate) const IDLE_PER_HOST: usize = 8;
@@ -28,6 +30,7 @@ pub(crate) const OUTPUT_HIGH_WATER: usize = 16 * 1024;
 /// The same depth on HTTP/2, where DATA has to fit with its frame header. Without room for
 /// that, each full block of an upload leaves a few bytes behind for a frame and a write of
 /// their own.
+#[cfg(feature = "h2")]
 pub(crate) const H2_OUTPUT_HIGH_WATER: usize = OUTPUT_HIGH_WATER + h2::frame::HEADER_LEN;
 /// Maximum decoded chunk and body budget probe.
 pub(crate) const CHUNK: usize = 16 * 1024;
@@ -49,6 +52,7 @@ pub(crate) const MAX_REQUEST_FIELDS: usize = 1024;
 pub(crate) const MAX_URL_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_REQUEST_FIELD_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_RESPONSE_HEAD_BYTES: usize = 64 * 1024;
+#[cfg(feature = "h2")]
 pub(crate) const MAX_H2_RESPONSE_HEADER_LIST_SIZE: u32 = 64 * 1024;
 /// Bound unread response body data in the HTTP/1.1 pipe: a budget of this client,
 /// independent of the flow control of HTTP/2.
@@ -74,12 +78,15 @@ macro_rules! quantities {
 }
 quantities! {
     PendingDialCount(usize), RequestFields(usize), RequestFieldBytes(usize),
-    ResponseHeadBytes(usize), ResponseFields(usize), H2ResponseHeaderListSize(u32),
-    StreamCount(u32), StreamWindow(u32), ConnectionWindow(u32), InterimCount(u16),
+    ResponseHeadBytes(usize), ResponseFields(usize), InterimCount(u16),
 }
 
 use crate::InvalidSetting;
-use straumr_http_core::{self as h1, h2};
+#[cfg(feature = "h2")]
+quantities! { H2ResponseHeaderListSize(u32), StreamCount(u32), StreamWindow(u32), ConnectionWindow(u32) }
+use straumr_http_core as h1;
+#[cfg(feature = "h2")]
+use straumr_http_core::h2;
 
 macro_rules! positive {
     ($($name:ident => $id:ident),+ $(,)?) => {$(
@@ -125,10 +132,14 @@ pub enum ClientSetting {
     ResponseHeadBytes,
     ResponseFields,
     Interim,
+    #[cfg(feature = "h2")]
     H2ResponseHeaderListSize,
     H1ReadAhead,
+    #[cfg(feature = "h2")]
     H2Streams,
+    #[cfg(feature = "h2")]
     H2StreamWindow,
+    #[cfg(feature = "h2")]
     H2ConnectionWindow,
     BufferedBody,
     Connections,
@@ -147,10 +158,14 @@ impl ClientSetting {
             Self::ResponseHeadBytes => "limits.response_head_bytes",
             Self::ResponseFields => "limits.response_fields",
             Self::Interim => "limits.interim",
+            #[cfg(feature = "h2")]
             Self::H2ResponseHeaderListSize => "limits.h2_response_header_list_size",
             Self::H1ReadAhead => "limits.h1_read_ahead",
+            #[cfg(feature = "h2")]
             Self::H2Streams => "limits.h2_streams",
+            #[cfg(feature = "h2")]
             Self::H2StreamWindow => "limits.h2_stream_window",
+            #[cfg(feature = "h2")]
             Self::H2ConnectionWindow => "limits.h2_connection_window",
             Self::BufferedBody => "limits.buffered_body",
             Self::Connections => "limits.connections",
@@ -168,6 +183,7 @@ impl ClientSetting {
 #[derive(Clone, Debug)]
 pub struct ClientLimits {
     h1: h1::Limits,
+    #[cfg(feature = "h2")]
     h2: h2::conn::ClientConfig,
     /// Origins a client keeps connections for. A request to one more takes the place of the
     /// origin that has not been asked for the longest, unless all of them are in use: then it is
@@ -211,6 +227,7 @@ impl ClientLimits {
     pub(crate) fn http1(&self) -> h1::Limits {
         self.h1
     }
+    #[cfg(feature = "h2")]
     pub(crate) fn http2(&self) -> h2::conn::ClientConfig {
         self.h2.message_limits(self.h1)
     }
@@ -249,12 +266,16 @@ impl ClientLimits {
     /// Default: 16.
     pub fn interim(&mut self, count: InterimCount) {
         self.h1 = self.h1.with_max_interim(count.0);
-        self.h2 = self.h2.max_interim(count.0);
+        #[cfg(feature = "h2")]
+        {
+            self.h2 = self.h2.max_interim(count.0);
+        }
     }
     /// Size of one HTTP/2 response head, counting 32 bytes for each field
     /// beside its name and value. The range is that of
     /// [`Config::try_max_header_list_size`](straumr_http_core::h2::conn::ClientConfig::try_max_header_list_size).
     /// Default: 64 KiB.
+    #[cfg(feature = "h2")]
     pub fn h2_response_header_list_size(
         &mut self,
         value: H2ResponseHeaderListSize,
@@ -266,6 +287,7 @@ impl ClientLimits {
     /// Requests at once on one HTTP/2 connection, if the peer allows as many,
     /// in 1..=2^32-1.
     /// Default: 32.
+    #[cfg(feature = "h2")]
     pub fn h2_streams(&mut self, value: StreamCount) -> Result<(), InvalidSetting> {
         let invalid = InvalidSetting::H2Streams;
         self.h2 = self
@@ -276,12 +298,14 @@ impl ClientLimits {
     }
     /// Initial HTTP/2 receive windows, each in 65,535..=2^31-1.
     /// Default: 65,535 bytes.
+    #[cfg(feature = "h2")]
     pub fn h2_stream_window(&mut self, value: StreamWindow) -> Result<(), InvalidSetting> {
         let invalid = InvalidSetting::H2StreamWindow;
         self.h2 = self.h2.try_stream_window(value.0).map_err(invalid)?;
         Ok(())
     }
     /// Default: 8 MiB.
+    #[cfg(feature = "h2")]
     pub fn h2_connection_window(&mut self, value: ConnectionWindow) -> Result<(), InvalidSetting> {
         let invalid = InvalidSetting::H2ConnectionWindow;
         self.h2 = self.h2.try_connection_window(value.0).map_err(invalid)?;
@@ -292,6 +316,7 @@ impl Default for ClientLimits {
     fn default() -> Self {
         let mut limits = Self {
             h1: h1::Limits::new().with_max_body(h1::BodyLimit(u64::MAX)),
+            #[cfg(feature = "h2")]
             h2: h2::conn::ClientConfig::new()
                 .try_max_output(u32::try_from(H2_OUTPUT_HIGH_WATER).unwrap())
                 .unwrap(),
@@ -313,20 +338,23 @@ impl Default for ClientLimits {
             ))
             .unwrap();
         limits.interim(InterimCount(straumr_http_core::Limits::new().max_interim()));
-        limits
-            .h2_response_header_list_size(H2ResponseHeaderListSize(
-                MAX_H2_RESPONSE_HEADER_LIST_SIZE,
-            ))
-            .unwrap();
-        limits.h2_streams(StreamCount(32)).unwrap();
-        limits
-            .h2_stream_window(StreamWindow(
-                straumr_http_core::h2::frame::INITIAL_WINDOW_SIZE,
-            ))
-            .unwrap();
-        limits
-            .h2_connection_window(ConnectionWindow(1 << 23))
-            .unwrap();
+        #[cfg(feature = "h2")]
+        {
+            limits
+                .h2_response_header_list_size(H2ResponseHeaderListSize(
+                    MAX_H2_RESPONSE_HEADER_LIST_SIZE,
+                ))
+                .unwrap();
+            limits.h2_streams(StreamCount(32)).unwrap();
+            limits
+                .h2_stream_window(StreamWindow(
+                    straumr_http_core::h2::frame::INITIAL_WINDOW_SIZE,
+                ))
+                .unwrap();
+            limits
+                .h2_connection_window(ConnectionWindow(1 << 23))
+                .unwrap();
+        }
         limits
     }
 }
@@ -341,15 +369,19 @@ impl ClientLimits {
     pub fn get_interim(&self) -> InterimCount {
         InterimCount(self.h1.max_interim())
     }
+    #[cfg(feature = "h2")]
     pub fn get_h2_response_header_list_size(&self) -> H2ResponseHeaderListSize {
         H2ResponseHeaderListSize(self.h2.get_max_header_list_size())
     }
+    #[cfg(feature = "h2")]
     pub fn get_h2_streams(&self) -> StreamCount {
         StreamCount(self.h2.get_max_concurrent_streams())
     }
+    #[cfg(feature = "h2")]
     pub fn get_h2_stream_window(&self) -> StreamWindow {
         StreamWindow(self.h2.get_stream_window())
     }
+    #[cfg(feature = "h2")]
     pub fn get_h2_connection_window(&self) -> ConnectionWindow {
         ConnectionWindow(self.h2.get_connection_window())
     }
@@ -363,11 +395,19 @@ mod tests {
     fn rejected_protocol_limits_are_atomic() {
         let mut limits = ClientLimits::default();
         limits.response_head_bytes(ResponseHeadBytes(128)).unwrap();
-        limits.h2_streams(StreamCount(8)).unwrap();
-        let before = (limits.http1(), limits.http2());
+        let before = limits.http1();
+        #[cfg(feature = "h2")]
+        let http2 = {
+            limits.h2_streams(StreamCount(8)).unwrap();
+            limits.http2()
+        };
         assert!(limits.response_head_bytes(ResponseHeadBytes(1)).is_err());
-        assert!(limits.h2_streams(StreamCount(0)).is_err());
-        assert_eq!((limits.http1(), limits.http2()), before);
+        #[cfg(feature = "h2")]
+        {
+            assert!(limits.h2_streams(StreamCount(0)).is_err());
+            assert_eq!(limits.http2(), http2);
+        }
+        assert_eq!(limits.http1(), before);
     }
 
     #[test]

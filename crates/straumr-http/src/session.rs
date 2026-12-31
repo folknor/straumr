@@ -25,8 +25,10 @@ pub(crate) enum Retirement {
     ReuseDisabled,
     Http1Reset,
     Http1NonPersistent,
+    #[cfg(any(test, feature = "h2"))]
     GoAway,
     StreamsExhausted,
+    #[cfg(feature = "h2")]
     ResetsSpent,
     OutputStalled,
     IdleTimeout,
@@ -44,8 +46,10 @@ impl From<Retirement> for crate::model::HttpRetirement {
             Retirement::ReuseDisabled => Self::ReuseDisabled,
             Retirement::Http1Reset => Self::Http1Reset,
             Retirement::Http1NonPersistent => Self::Http1NonPersistent,
+            #[cfg(any(test, feature = "h2"))]
             Retirement::GoAway => Self::GoAway,
             Retirement::StreamsExhausted => Self::StreamsExhausted,
+            #[cfg(feature = "h2")]
             Retirement::ResetsSpent => Self::ResetsSpent,
             Retirement::OutputStalled => Self::OutputStalled,
             Retirement::IdleTimeout => Self::IdleTimeout,
@@ -73,11 +77,13 @@ impl From<Retirement> for Stop {
 
 use straumr_base::time::Reading;
 use straumr_host::{Asked, LAST_ANSWER_TIME, ask_past_loss};
+#[cfg(feature = "h2")]
 use straumr_http_core::h2::{conn::PeerGoAway, frame::StreamId};
 
 use crate::socket::tuning::{FAREWELL_BYTES, FAREWELL_TIME, PUMP_STEPS_PER_POLL};
 mod home;
 mod http1;
+#[cfg(feature = "h2")]
 mod http2;
 
 mod shutdown;
@@ -99,9 +105,12 @@ pub(crate) use submission::{Prepared, Submission};
 
 pub(crate) struct SessionConfig {
     pub h1: straumr_http_core::Limits,
+    #[cfg(feature = "h2")]
     pub h2: straumr_http_core::h2::conn::ClientConfig,
     pub h1_read_ahead: crate::ReadAheadBytes,
+    #[cfg(feature = "h2")]
     pub ping_timeout: straumr_base::time::Timeout<NonZeroDuration>,
+    #[cfg(feature = "h2")]
     pub ping_interval: straumr_base::time::Timeout<NonZeroDuration>,
     pub head_timeout: straumr_base::time::Timeout,
     pub idle_timeout: straumr_base::time::Timeout,
@@ -117,6 +126,7 @@ enum Transmission {
         started: bool,
         last: bool,
     },
+    #[cfg(feature = "h2")]
     Multiplexed(straumr_http_core::h2::conn::RequestOutput),
 }
 struct WriteSpan {
@@ -128,6 +138,7 @@ impl WriteSpan {
     fn started(&self) -> bool {
         match &self.wire {
             Transmission::Serial { started, .. } => *started,
+            #[cfg(feature = "h2")]
             Transmission::Multiplexed(receipt) => receipt.started(),
         }
     }
@@ -143,6 +154,7 @@ impl WriteSpan {
     fn pending(&self) -> bool {
         match &self.wire {
             Transmission::Serial { tail, .. } => *tail > 0,
+            #[cfg(feature = "h2")]
             Transmission::Multiplexed(receipt) => receipt.pending(),
         }
     }
@@ -154,6 +166,7 @@ impl WriteSpan {
                 tail,
                 ..
             } => !started || *last && *tail > 0,
+            #[cfg(feature = "h2")]
             Transmission::Multiplexed(receipt) => receipt.unsettled(),
         }
     }
@@ -170,6 +183,7 @@ impl WriteSpan {
                 *tail = tail.saturating_sub(n);
                 *last && *tail == 0
             }
+            #[cfg(feature = "h2")]
             Transmission::Multiplexed(receipt) => receipt.complete(),
         };
         if complete && let Some(progress) = self.progress.take() {
@@ -345,12 +359,15 @@ impl<Upload: Copy> Exchange<Upload> {
         }
         self.expect.started();
         self.pos += n;
-        if let Transmission::Serial {
-            tail, last: queued, ..
-        } = &mut self.span.wire
-        {
-            *tail = wire.output().len();
-            *queued = last && n == len;
+        match &mut self.span.wire {
+            #[cfg(feature = "h2")]
+            Transmission::Multiplexed(_) => {}
+            Transmission::Serial {
+                tail, last: queued, ..
+            } => {
+                *tail = wire.output().len();
+                *queued = last && n == len;
+            }
         }
         if last && n == len {
             self.upload = None;
@@ -441,12 +458,17 @@ struct Backlog {
 #[derive(Clone, Copy)]
 struct PollInterval {
     asked: Reading,
+    #[cfg(feature = "h2")]
     now: Reading,
 }
 #[cfg(test)]
 impl PollInterval {
     fn at(now: Reading) -> Self {
-        Self { asked: now, now }
+        Self {
+            asked: now,
+            #[cfg(feature = "h2")]
+            now,
+        }
     }
 }
 
@@ -487,15 +509,20 @@ enum ExchangeEvent<'a> {
         end: bool,
     },
     End,
+    #[cfg(feature = "h2")]
     Rejected(Error),
+    #[cfg(feature = "h2")]
     Reset(Error),
     /// Only a peer reset or GOAWAY can give this assurance.
+    #[cfg(feature = "h2")]
     Unprocessed(Error),
 }
 
 enum Step<'a, K> {
     NeedInput,
+    #[cfg(feature = "h2")]
     Control,
+    #[cfg(feature = "h2")]
     Retire(Retirement),
     Exchange(K, ExchangeEvent<'a>),
 }
@@ -511,6 +538,7 @@ trait Engine: Send + 'static {
     fn serial(&mut self) -> Option<(Self::Key, &mut http1::H1Engine)> {
         None
     }
+    #[cfg(feature = "h2")]
     fn stream(_key: Self::Key) -> Option<StreamId> {
         None
     }
@@ -535,6 +563,7 @@ trait Engine: Send + 'static {
         Err(Error::new(crate::Reason::Truncated))
     }
     /// The last `GOAWAY` of the peer, if the engine still has it.
+    #[cfg(feature = "h2")]
     fn goaway(&self) -> Option<PeerGoAway> {
         None
     }
@@ -692,7 +721,12 @@ impl<E: Engine> Session<E> {
     }
     fn refresh(&self, retire: Option<Retirement>) {
         let wire = &self.wire;
-        self.cap.update(wire.limit(), wire.goaway(), retire);
+        self.cap.update(
+            wire.limit(),
+            #[cfg(feature = "h2")]
+            wire.goaway(),
+            retire,
+        );
     }
     /// The request that something was made ready for does not begin here. What others may wait
     /// for is let go of. This is not about one that has begun.
@@ -775,7 +809,11 @@ impl<E: Engine> Session<E> {
         if let Some((_, wire)) = self.wire.serial() {
             wire.committed(job.pipe().progress.reused());
         }
-        job.pipe().progress.begun(E::stream(key), ordinal);
+        job.pipe().progress.begun(
+            #[cfg(feature = "h2")]
+            E::stream(key),
+            ordinal,
+        );
         let head = self.wire.transmission(key, upload.is_some());
         self.active
             .insert(key, Exchange::new(job, upload, now, &self.cfg, head));
@@ -883,10 +921,12 @@ impl<E: Engine> Session<E> {
             };
             let (key, event) = match self.wire.poll(active.is_empty(), now, &mut seen)? {
                 Step::NeedInput => break,
+                #[cfg(feature = "h2")]
                 Step::Retire(reason) => {
                     self.refresh(Some(reason));
                     continue;
                 }
+                #[cfg(feature = "h2")]
                 Step::Control => {
                     self.update_capacity();
                     continue;
@@ -936,10 +976,12 @@ impl<E: Engine> Session<E> {
                     None
                 }
                 ExchangeEvent::End => None,
+                #[cfg(feature = "h2")]
                 ExchangeEvent::Rejected(error) | ExchangeEvent::Reset(error) => {
                     self.end(key, None, Err(error));
                     continue;
                 }
+                #[cfg(feature = "h2")]
                 ExchangeEvent::Unprocessed(error) => {
                     x.job.pipe().progress.refused();
                     self.end(key, None, Err(error));
@@ -1217,6 +1259,7 @@ impl<E: Engine> Session<E> {
         }
         self.tell_head(false);
         self.wire.consume(n, now);
+        #[cfg(feature = "h2")]
         for x in self.active.values_mut() {
             if matches!(x.span.wire, Transmission::Multiplexed(_)) {
                 x.span.advance(n);
@@ -1421,6 +1464,7 @@ pub(super) fn spawn(
         handed_over,
     };
     let forward = match transport.route {
+        #[cfg(feature = "h2")]
         TransportRoute::Origin(Protocol::Http2) => {
             let wire = http2::H2Engine::new(
                 &cfg,

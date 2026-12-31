@@ -6,6 +6,7 @@ use straumr_tls::model::TlsCause;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HttpProtocol {
     Http1,
+    #[cfg(feature = "h2")]
     Http2,
 }
 

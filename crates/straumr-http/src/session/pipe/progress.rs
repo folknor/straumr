@@ -35,6 +35,7 @@ struct Record {
     /// The peer gave its word that it did nothing with the request.
     refused: bool,
     /// The last `GOAWAY` on the connection when this was done with the wire.
+    #[cfg(feature = "h2")]
     goaway: Option<PeerGoAway>,
     /// When the pool lost the connection, if it had by then.
     retired: Option<Stamp>,
@@ -43,6 +44,7 @@ struct Record {
 }
 #[derive(Clone, Copy)]
 struct Begun {
+    #[cfg(feature = "h2")]
     stream: Option<StreamId>,
     ordinal: crate::model::RequestOrdinal,
 }
@@ -126,10 +128,14 @@ impl Progress {
     /// learns the stream.
     pub(in crate::session) fn begun(
         &self,
-        stream: Option<StreamId>,
+        #[cfg(feature = "h2")] stream: Option<StreamId>,
         ordinal: crate::model::RequestOrdinal,
     ) {
-        self.lock().begun = Some(Begun { stream, ordinal });
+        self.lock().begun = Some(Begun {
+            #[cfg(feature = "h2")]
+            stream,
+            ordinal,
+        });
     }
     /// Only called after the response head, which requires a committed request.
     pub(crate) fn exchange(&self) -> crate::model::HttpExchange {
@@ -137,6 +143,9 @@ impl Progress {
         crate::model::HttpExchange {
             connection: self.connection,
             ordinal: begun.ordinal,
+            #[cfg(not(feature = "h2"))]
+            stream: None,
+            #[cfg(feature = "h2")]
             stream: begun.stream,
         }
     }
@@ -144,13 +153,17 @@ impl Progress {
         self.lock().observation = Observation::Head;
     }
     #[cfg(test)]
+    #[cfg(feature = "h2")]
     pub(in crate::session) fn is_answered(&self) -> bool {
         self.lock().observation == Observation::Head
     }
     /// The exchange is done with the wire. What comes there later is not about it.
     pub(super) fn over(&self, connection: &Shared) {
         let mut record = self.lock();
-        record.goaway = connection.goaway;
+        #[cfg(feature = "h2")]
+        {
+            record.goaway = connection.goaway;
+        }
         record.retired = connection.retired;
         record.ended_without_input = connection.ended_without_input;
     }
@@ -168,6 +181,7 @@ impl Progress {
             retired: record.retired,
         }
     }
+    #[cfg(any(test, feature = "h2"))]
     pub(in crate::session) fn refused(&self) {
         self.lock().refused = true;
     }
@@ -185,15 +199,21 @@ impl Progress {
         Evidence {
             phase: match record.begun {
                 None => Phase::Reserved(connection),
-                Some(begun) => Phase::Begun {
+                Some(Begun {
+                    #[cfg(feature = "h2")]
+                    stream,
+                    ..
+                }) => Phase::Begun {
                     connection,
                     reused: self.reused,
-                    stream: begun.stream,
+                    #[cfg(feature = "h2")]
+                    stream,
                 },
             },
             dispatch: record.dispatch(),
             unprocessed: record.unprocessed(),
             redirected: false,
+            #[cfg(feature = "h2")]
             goaway: record.goaway,
             ended_without_input: record.ended_without_input,
         }

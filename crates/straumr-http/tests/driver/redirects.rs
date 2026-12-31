@@ -266,6 +266,7 @@ fn driver_a_failure_behind_a_redirect_is_about_the_whole_call() {
 /// The error of a request that was refused is no evidence about another one
 /// that it ends up in.
 #[test]
+#[cfg(feature = "h2")]
 fn driver_an_error_of_another_request_brings_no_evidence() {
     #[derive(Clone, Copy, PartialEq)]
     enum At {
@@ -429,6 +430,7 @@ fn driver_an_error_of_another_request_brings_no_evidence() {
 /// The dial that a redirect led to is shared, and what came before it is not.
 #[cfg(feature = "tokio")]
 #[test]
+#[cfg(feature = "h2")]
 fn tokio_a_shared_dial_failure_says_of_each_request_what_is_its_own() {
     use straumr_test_support::{join_woken, when_woken};
     #[derive(Default)]

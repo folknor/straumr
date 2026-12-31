@@ -50,6 +50,7 @@ pub(crate) enum Role {
 struct Policy {
     role: Role,
     hop: bool,
+    #[cfg(feature = "h2")]
     forbidden_h2: bool,
     forbidden_trailer: bool,
     reserved: Option<ReservedHeader>,
@@ -57,7 +58,9 @@ struct Policy {
 macro_rules! policies {
     ($(($name:expr, $role:ident, $hop:literal, $h2:literal, $trailer:literal, $reserved:expr)),* $(,)?) => {
         const POLICIES: &[(&str, Policy)] = &[$(($name, Policy {
-            role: Role::$role, hop: $hop, forbidden_h2: $h2, forbidden_trailer: $trailer, reserved: $reserved,
+            role: Role::$role, hop: $hop,
+            #[cfg(feature = "h2")]
+            forbidden_h2: $h2, forbidden_trailer: $trailer, reserved: $reserved,
         })),*];
     };
 }
@@ -106,6 +109,7 @@ fn policy(name: &[u8]) -> &'static Policy {
             &Policy {
                 role: Role::Other,
                 hop: false,
+                #[cfg(feature = "h2")]
                 forbidden_h2: false,
                 forbidden_trailer: false,
                 reserved: None,
@@ -264,6 +268,7 @@ pub fn is_standard_hop_by_hop(name: &[u8]) -> bool {
 /// HTTP and beside what `Connection` lists. The authority has a place of its
 /// own on the next hop, and `proxy-authorization` is the credential for this
 /// proxy (RFC 9110 section 11.7.2).
+#[cfg(any(feature = "client", feature = "h2"))]
 pub(crate) fn goes_onward(name: &[u8]) -> bool {
     let p = policy(name);
     !p.hop
@@ -280,6 +285,7 @@ pub fn is_h1_managed_field(name: &[u8]) -> bool {
 }
 
 /// Connection-specific fields forbidden by RFC 9113 section 8.2.2.
+#[cfg(feature = "h2")]
 pub fn is_h2_connection_specific(name: &[u8]) -> bool {
     policy(name).forbidden_h2
 }

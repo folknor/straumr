@@ -466,7 +466,11 @@ mod policy_tests {
     #[test]
     fn alpn_selection_follows_the_protocol_offer() {
         use super::negotiation::Alpn;
-        for protocol in [Protocol::Http1, Protocol::Http2] {
+        for protocol in [
+            Protocol::Http1,
+            #[cfg(feature = "h2")]
+            Protocol::Http2,
+        ] {
             assert_eq!(protocol.negotiated(None).unwrap(), Protocol::Http1);
             for &offered in protocol.offers() {
                 assert_eq!(protocol.negotiated(Some(offered.alpn())).unwrap(), offered);
@@ -479,6 +483,7 @@ mod policy_tests {
             assert!(format!("{:?}", crate::SafeDebug(&e)).contains("UnexpectedAlpn"));
         }
         assert!(Protocol::Http1.negotiated(Some(b"h2")).is_err());
+        #[cfg(feature = "h2")]
         assert_eq!(
             Protocol::Http2.offers(),
             &[Protocol::Http2, Protocol::Http1]
@@ -527,26 +532,31 @@ mod tests {
             future::block_on(plain.session(&policy)),
             Ok(OriginSession::Plain(Protocol::Http1))
         ));
-        for hop in [Hop::Plain, Hop::Opaque, Hop::ProxyTls] {
-            let transport = Transport::tunnel(
-                futures_lite::io::Cursor::new(Vec::<u8>::new()),
-                Protocol::Http2,
-                hop,
-            )
-            .wrap(|io| io);
-            assert_eq!(transport.protocol(), Protocol::Http2);
-            assert_eq!(
-                transport.tls_peer(),
-                (hop == Hop::ProxyTls).then_some(TlsPeer::Proxy)
-            );
-            assert!(transport.origin_handshake().is_none());
-            assert_eq!(
-                transport.into_parts().security.is_plain(),
-                hop == Hop::Plain
-            );
+        for protocol in [
+            Protocol::Http1,
+            #[cfg(feature = "h2")]
+            Protocol::Http2,
+        ] {
+            for hop in [Hop::Plain, Hop::Opaque, Hop::ProxyTls] {
+                let transport = Transport::tunnel(
+                    futures_lite::io::Cursor::new(Vec::<u8>::new()),
+                    protocol,
+                    hop,
+                )
+                .wrap(|io| io);
+                assert_eq!(transport.protocol(), protocol);
+                assert_eq!(
+                    transport.tls_peer(),
+                    (hop == Hop::ProxyTls).then_some(TlsPeer::Proxy)
+                );
+                assert!(transport.origin_handshake().is_none());
+                assert_eq!(
+                    transport.into_parts().security.is_plain(),
+                    hop == Hop::Plain
+                );
+            }
         }
     }
-
     #[test]
     fn connector_answers_are_checked_against_the_original_target() {
         struct Answer(fn() -> Transport);
@@ -577,22 +587,38 @@ mod tests {
         let opaque = Answer(|| Transport::tunnel(io(), Protocol::Http1, Hop::Opaque));
         let tls = Answer(|| Transport::origin_tls(io(), Protocol::Http1, None));
         let forward = Answer(|| Transport::forward(io(), Box::new(Proxy), Hop::Opaque));
+        #[cfg(feature = "h2")]
         let h2 = Answer(|| Transport::origin_tls(io(), Protocol::Http2, None));
 
-        for answer in [&plain, &proxy, &opaque, &tls, &forward, &h2] {
+        for answer in [
+            &plain,
+            &proxy,
+            &opaque,
+            &tls,
+            &forward,
+            #[cfg(feature = "h2")]
+            &h2,
+        ] {
             run(answer, http.clone()).unwrap();
         }
         for answer in [&plain, &proxy, &forward] {
             rejected(run(answer, https.clone()));
         }
-        for answer in [&opaque, &tls, &h2] {
+        for answer in [
+            &opaque,
+            &tls,
+            #[cfg(feature = "h2")]
+            &h2,
+        ] {
             run(answer, https.clone()).unwrap();
         }
         let mut upgrade = http.clone();
         upgrade.requirement = RouteRequirement::Tunnel;
+        #[cfg(feature = "h2")]
         rejected(run(&h2, upgrade.clone()));
         rejected(run(&forward, upgrade));
         rejected(future::block_on(http.connect_tunnel(&forward)));
+        #[cfg(feature = "h2")]
         rejected(future::block_on(https.clone().connect_tunnel(&h2)));
         let tunnel = future::block_on(https.connect_tunnel(&tls)).unwrap();
         assert_eq!(tunnel.security, Security::Origin(None));

@@ -22,15 +22,17 @@ pub enum InvalidSetting {
     NoListener,
     /// The last listener would have a number above [`usize::MAX`].
     ListenerNumbers,
-    /// The TLS configuration offers something else than `h2` and `http/1.1`.
+    /// The TLS configuration names a protocol this build cannot serve.
     UnknownProtocol,
     /// The TLS configuration does not offer `http/1.1`, which not every client and not
     /// every driver can do without.
     Http11Missing,
     /// The handshake has settled on HTTP/2, and `web::Config::http2` is off.
+    #[cfg(feature = "h2")]
     Http2Off,
     /// The handshake has settled on HTTP/2, and this driver speaks only HTTP/1.1,
     /// whatever the settings are.
+    #[cfg(feature = "h2")]
     Http2Unsupported,
 }
 impl InvalidSetting {
@@ -50,7 +52,9 @@ impl InvalidSetting {
             Self::NoListener => "listeners",
             Self::ListenerNumbers => "listener",
             Self::UnknownProtocol | Self::Http11Missing => "tls::ServerConfig::alpn_protocols",
+            #[cfg(feature = "h2")]
             Self::Http2Off => "web::Config::http2",
+            #[cfg(feature = "h2")]
             Self::Http2Unsupported => "web::ContextInfo::tls",
         }
     }
@@ -68,9 +72,13 @@ impl fmt::Display for InvalidSetting {
             Self::ListenerNumbers => {
                 "the number of the first listener leaves too few for the others"
             }
-            Self::UnknownProtocol => "this server only speaks h2 and http/1.1",
+            Self::UnknownProtocol => {
+                "the TLS configuration names an unsupported application protocol"
+            }
             Self::Http11Missing => "a TLS listener cannot leave out http/1.1",
+            #[cfg(feature = "h2")]
             Self::Http2Off => "HTTP/2 was agreed on with the client, and is off",
+            #[cfg(feature = "h2")]
             Self::Http2Unsupported => {
                 "HTTP/2 was agreed on with the client, and this driver does not speak it"
             }

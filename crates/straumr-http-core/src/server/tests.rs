@@ -1,5 +1,20 @@
 use super::*;
 
+// The http1 sweep requires this test so an accidental feature union fails the gate.
+#[cfg(not(feature = "h2"))]
+#[test]
+fn a_preface_is_refused_even_without_the_http2_engine() {
+    let mut conn = ServerConn::new();
+    let bytes = [
+        crate::H2_PREFACE.as_slice(),
+        b"GET / HTTP/1.1\r\nHost: a\r\n\r\n",
+    ]
+    .concat();
+    assert_eq!(conn.feed(&bytes), bytes.len());
+    assert!(matches!(conn.poll(), Err(HttpRule::Http2Preface)));
+    assert_eq!(conn.remaining_input(), bytes);
+}
+
 fn events(conn: &mut ServerConn) -> Vec<String> {
     let mut log = Vec::new();
     loop {

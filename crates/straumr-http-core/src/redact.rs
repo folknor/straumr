@@ -25,7 +25,9 @@ pub(crate) fn preview<T: fmt::Debug>(
     }
 }
 
+#[cfg(any(feature = "client", feature = "h2"))]
 pub(crate) struct Method<'a>(pub(crate) &'a crate::Method);
+#[cfg(any(feature = "client", feature = "h2"))]
 impl fmt::Debug for Method<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.0.as_str().len() > 64 {

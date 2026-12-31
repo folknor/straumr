@@ -300,7 +300,10 @@ fn run_an_acceptor_says_that_its_certificate_ages() {
         let wall: Arc<HandClock> = Arc::clone(&clock);
         config.clock(wall).build().unwrap()
     };
+    #[cfg(feature = "h2")]
     let both: &[&[u8]] = &[b"h2", b"http/1.1"];
+    #[cfg(not(feature = "h2"))]
+    let both: &[&[u8]] = &[b"http/1.1"];
     // A client that says nothing is one that the server would show it to.
     let handshake = |acceptor: &Acceptor| {
         let listener = TcpListener::loopback();
@@ -364,6 +367,7 @@ fn run_an_acceptor_that_logs_keys_says_so_once_for_each_identity() {
     };
     let identity = || Identity::self_signed(&[]).unwrap();
     let config = ServerConfig::builder(ServerPolicy::public(), identity());
+    #[cfg(feature = "h2")]
     let config = config.alpn(vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
     let config = config.key_log(Arc::new(Sink)).build().unwrap();
     assert_eq!(told(), 1);

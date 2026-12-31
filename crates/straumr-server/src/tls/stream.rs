@@ -574,7 +574,7 @@ impl Channel {
         match self.at_once(|tls| tls.read_immediate(buf)) {
             Call::Done(read) => Ok(ReadNow::Done {
                 count: read.count(),
-                #[cfg(feature = "web")]
+                #[cfg(feature = "h2")]
                 owes: self.tls.output_owed(),
             }),
             Call::Later { needs, reason } => Ok(ReadNow::Later(match needs {

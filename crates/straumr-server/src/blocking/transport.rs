@@ -701,7 +701,7 @@ impl Socket<Transport> {
             &io,
             slot,
             admission.handshake_timeout,
-            crate::exchange::Protocols::web(web.http2),
+            crate::exchange::Protocols::web(web),
         )?;
         Ok(Self {
             stream,
@@ -773,6 +773,7 @@ impl Socket<Transport> {
         op(&self.stream).map_err(|error| self.io.resolve(Halt::Lost(error)))
     }
     /// Read without waiting, including any input held by the driver.
+    #[cfg(feature = "h2")]
     pub fn read_at_once(&mut self, buf: &mut [u8]) -> Transfer<crate::time::Step<taken::ReadNow>> {
         if !self.ahead.rest().is_empty() && !buf.is_empty() {
             self.remaining()?;

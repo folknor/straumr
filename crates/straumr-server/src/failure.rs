@@ -8,7 +8,7 @@ use crate::{FinalStatus, HttpRule};
 use std::{error::Error, fmt, io, sync::Arc};
 use straumr_base::{Known, Shown};
 use straumr_host::lasting;
-#[cfg(feature = "web")]
+#[cfg(feature = "h2")]
 use straumr_http_core::h2::conn::{ConnError, Rejection, ResetCause};
 
 /// Why a request body could not be had. It is the direct payload of every
@@ -394,7 +394,7 @@ pub enum Cancelled {
     /// The callback's disconnect check failed without establishing departure.
     /// The listener gets the underlying failure.
     ProbeFailed(io::ErrorKind),
-    #[cfg(feature = "web")]
+    #[cfg(feature = "h2")]
     PeerReset(straumr_http_core::h2::ErrorCode),
     #[cfg(feature = "web")]
     MailboxClosed,
@@ -408,7 +408,7 @@ impl fmt::Display for Cancelled {
             Self::ConnectionDeadline => "the time of the connection is up",
             #[cfg(feature = "web")]
             Self::MailboxClosed => "the stream mailbox closed",
-            #[cfg(feature = "web")]
+            #[cfg(feature = "h2")]
             Self::PeerReset(_) => "the client reset the stream",
             Self::ProbeFailed(_) => "the disconnect check failed",
             Self::InputEnded | Self::PeerDisconnected(_) => "the client has left",
@@ -421,7 +421,7 @@ impl Cancelled {
         match self {
             Cancelled::ConnectionDeadline => io::ErrorKind::TimedOut,
             Cancelled::PeerDisconnected(kind) | Cancelled::ProbeFailed(kind) => kind,
-            #[cfg(feature = "web")]
+            #[cfg(feature = "h2")]
             Cancelled::PeerReset(_) => io::ErrorKind::ConnectionReset,
             #[cfg(feature = "web")]
             Cancelled::MailboxClosed => io::ErrorKind::BrokenPipe,
@@ -437,7 +437,7 @@ impl From<Cancelled> for io::Error {
 }
 
 /// What a client did wrong on an HTTP/2 connection, or too often.
-#[cfg(feature = "web")]
+#[cfg(feature = "h2")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum Http2Error {
@@ -457,7 +457,7 @@ pub enum Http2Error {
     /// can get there.
     ResetsSpent,
 }
-#[cfg(feature = "web")]
+#[cfg(feature = "h2")]
 impl fmt::Display for Http2Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
@@ -470,7 +470,7 @@ impl fmt::Display for Http2Error {
         })
     }
 }
-#[cfg(feature = "web")]
+#[cfg(feature = "h2")]
 impl Error for Http2Error
 where
     Self: Send + Sync + 'static,
@@ -484,13 +484,13 @@ where
         })
     }
 }
-#[cfg(feature = "web")]
+#[cfg(feature = "h2")]
 impl From<Http2Error> for io::Error {
     fn from(error: Http2Error) -> Self {
         Self::new(io::ErrorKind::InvalidData, error)
     }
 }
-#[cfg(feature = "web")]
+#[cfg(feature = "h2")]
 impl From<Http2Error> for Failed {
     fn from(error: Http2Error) -> Self {
         Self::new(FailureCause::Http2(error), error.into())
@@ -507,7 +507,7 @@ pub enum FailureCause {
     /// A wire limit, a violation of HTTP, or a premature end of input.
     Peer(HttpRule),
     /// The client broke HTTP/2, or a limit of it.
-    #[cfg(feature = "web")]
+    #[cfg(feature = "h2")]
     Http2(Http2Error),
     /// The client sent content that the handler cannot use, or declared it as such.
     Content,
@@ -540,11 +540,11 @@ impl FailureCause {
     /// What an operation on the client's connection said.
     pub(crate) fn wire(error: &io::Error) -> Self {
         // The client may cancel a request, with whatever code.
-        #[cfg(feature = "web")]
+        #[cfg(feature = "h2")]
         if let Some(ResetCause::Peer(code)) = error.get_ref().and_then(|e| e.downcast_ref()) {
             return Self::Cancelled(Cancelled::PeerReset(*code));
         }
-        #[cfg(feature = "web")]
+        #[cfg(feature = "h2")]
         if let Some(broken) = error.get_ref().and_then(|e| e.downcast_ref::<Http2Error>()) {
             return Self::Http2(*broken);
         }
@@ -839,7 +839,7 @@ impl Failed {
             FailureCause::Cancelled(
                 reason @ (Cancelled::PeerDisconnected(_) | Cancelled::InputEnded),
             ) => Some(reason.kind()),
-            #[cfg(feature = "web")]
+            #[cfg(feature = "h2")]
             FailureCause::Cancelled(reason @ Cancelled::PeerReset(_)) => Some(reason.kind()),
             FailureCause::Transport if !self.cut_short() => {
                 let Halt::Lost(error) = &self.error else {
@@ -1147,7 +1147,7 @@ ours! {
         crate::HandoffRefused,
         crate::InvalidSetting,
         crate::blocking::BufferedFinalRequired,
-        #[cfg(feature = "web")]
+        #[cfg(feature = "h2")]
         Http2Error,
         #[cfg(feature = "web")]
         Silent,
@@ -1193,7 +1193,7 @@ ours! {
         crate::tls::ReplaceError;
     below:
         crate::UsageError,
-        #[cfg(feature = "web")]
+        #[cfg(feature = "h2")]
         ResetCause,
         #[cfg(feature = "tls")]
         straumr_tls::tls::Error,

@@ -31,11 +31,24 @@ def tokio_errors(pkg, inventory):
             if not dep["optional"]:
                 yield f"{pkg['name']}: {alias} (tokio) must be optional"
 
+    yield from feature_errors(pkg, inventory, ["default"], "tokio")
+
+
+def http1_errors(pkg, inventory):
+    # Cargo features are additive. Activate every other knob at once, including
+    # optional drivers that can make a weak forward take effect.
+    features = set(pkg["features"]) - {"h2"}
+    if pkg["name"] == "straumr-http":
+        features.discard("default")
+    yield from feature_errors(pkg, inventory, features, "h2")
+
+
+def feature_errors(pkg, inventory, features, forbidden):
     # Resolve each consumer separately. Weak forwards can precede the edge
     # enabling their dependency, so retain them until that edge is visited.
     # The feature None stands for the package itself, whose mandatory dependencies
     # hold also where its default features are off.
-    pending = [(pkg["name"], "default"), (pkg["name"], None)]
+    pending = [(pkg["name"], f) for f in [None, *features]]
     enabled = set()
     waiting = {}
     seen = set()
@@ -44,6 +57,8 @@ def tokio_errors(pkg, inventory):
         if (name, feature) in seen:
             continue
         seen.add((name, feature))
+        if forbidden == "h2" and feature == "h2":
+            yield f"{pkg['name']}: enables {name}/h2 without asking for HTTP/2"
         current = inventory[name]
         entries = list(current["features"].get(feature, []))
         for dep in current["dependencies"]:
@@ -61,7 +76,7 @@ def tokio_errors(pkg, inventory):
                 if target.endswith("?") and key not in enabled:
                     waiting.setdefault(key, []).append((child, forwarded))
                     continue
-                if child == "tokio":
+                if forbidden == "tokio" and child == "tokio":
                     if dep["optional"]:
                         yield f"{pkg['name']}: {name}/{feature} enables tokio via {entry}"
                     continue
@@ -480,6 +495,7 @@ def main():
         features.update(f"{name}/{feature}" for feature in own)
         if name in published_names:
             errors.extend(tokio_errors(inventory[name], inventory))
+            errors.extend(http1_errors(inventory[name], inventory))
             names.update(own)
         normal = set()
         development = set()

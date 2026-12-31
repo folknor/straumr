@@ -14,9 +14,13 @@ pub enum InvalidSetting {
     UrlBytes,
     ResponseHeadBytes(InvalidLimit),
     ResponseFields(InvalidLimit),
+    #[cfg(feature = "h2")]
     H2ResponseHeaderListSize(InvalidLimit),
+    #[cfg(feature = "h2")]
     H2Streams(InvalidLimit),
+    #[cfg(feature = "h2")]
     H2StreamWindow(InvalidLimit),
+    #[cfg(feature = "h2")]
     H2ConnectionWindow(InvalidLimit),
     Host,
     Port,
@@ -33,9 +37,13 @@ impl InvalidSetting {
             Self::UrlBytes => ClientSetting::UrlBytes,
             Self::ResponseHeadBytes(_) => ClientSetting::ResponseHeadBytes,
             Self::ResponseFields(_) => ClientSetting::ResponseFields,
+            #[cfg(feature = "h2")]
             Self::H2ResponseHeaderListSize(_) => ClientSetting::H2ResponseHeaderListSize,
+            #[cfg(feature = "h2")]
             Self::H2Streams(_) => ClientSetting::H2Streams,
+            #[cfg(feature = "h2")]
             Self::H2StreamWindow(_) => ClientSetting::H2StreamWindow,
+            #[cfg(feature = "h2")]
             Self::H2ConnectionWindow(_) => ClientSetting::H2ConnectionWindow,
             Self::Host | Self::Port | Self::NonlocalPin => ClientSetting::Addresses,
             Self::ConnectorPolicy => ClientSetting::SchemePolicy,
@@ -46,9 +54,9 @@ impl InvalidSetting {
     }
     pub fn limit(&self) -> Option<&InvalidLimit> {
         match self {
-            Self::ResponseHeadBytes(why)
-            | Self::ResponseFields(why)
-            | Self::H2ResponseHeaderListSize(why)
+            Self::ResponseHeadBytes(why) | Self::ResponseFields(why) => Some(why),
+            #[cfg(feature = "h2")]
+            Self::H2ResponseHeaderListSize(why)
             | Self::H2Streams(why)
             | Self::H2StreamWindow(why)
             | Self::H2ConnectionWindow(why) => Some(why),

@@ -1,5 +1,5 @@
 //! HTTP server with a sans-IO engine and optional streaming handlers. The callback
-//! server speaks HTTP/1.1, and those of the web layer HTTP/2 as well.
+//! server speaks HTTP/1.1, and those of the web layer HTTP/2 as well with the `h2` feature.
 //!
 //! Feed bytes to [`straumr_http_core::ServerConn`] to drive HTTP without transport I/O. With
 //! [`blocking::Server`], the handler receives each validated head and decides
@@ -85,20 +85,22 @@ pub use events::{
     ListensOn, Security, ServerStats, Streak, WaitsFor,
 };
 pub use exchange::{BLOCK, HandoffRefused, HeadErrors};
+#[cfg(feature = "h2")]
+pub use failure::Http2Error;
 pub use failure::{
     BodyError, BodyFormat, Cancelled, ConnectionError, ContentError, DeclarationError,
     FailureCause, FieldError, Format, JsonPosition, ListenerError, ListenerOperation,
     MultipartLimit, MultipartProblem, Phase, UploadLimit,
 };
 #[cfg(feature = "web")]
-pub use failure::{DriverFault, Http2Error, Silent};
+pub use failure::{DriverFault, Silent};
 mod setting;
 pub use setting::InvalidSetting;
 mod stop;
 pub use stop::{StopSource, StopToken, Stopped};
 /// The HTTP/2 engine, for the limits of [`web::Http2`] and the reasons in an
 /// [`Http2Error`].
-#[cfg(feature = "web")]
+#[cfg(feature = "h2")]
 pub use straumr_http_core::h2;
 pub mod router;
 mod threads;

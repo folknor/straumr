@@ -1,7 +1,8 @@
 //! `Replay::StaleConnection` against servers that give up a connection without a word.
 #![cfg(all(feature = "high-level-client", feature = "blocking"))]
+#[cfg(feature = "h2")]
+use std::collections::HashSet;
 use std::{
-    collections::HashSet,
     io::{self, Read, Write},
     net::TcpListener,
     num::NonZeroUsize,
@@ -391,6 +392,7 @@ fn a_redirect_can_be_made_again_too() {
     origin.done(client, 1);
 }
 
+#[cfg(feature = "h2")]
 fn frame(kind: u8, flags: u8, id: u32, bytes: &[u8]) -> Vec<u8> {
     let mut data = u32::try_from(bytes.len()).unwrap().to_be_bytes()[1..].to_vec();
     data.extend_from_slice(&[kind, flags]);
@@ -399,6 +401,7 @@ fn frame(kind: u8, flags: u8, id: u32, bytes: &[u8]) -> Vec<u8> {
     data
 }
 /// The kind and the stream of the next frame.
+#[cfg(feature = "h2")]
 fn read_frame(s: &mut Peer) -> (u8, u32) {
     let mut h = [0; 9];
     s.read_exact(&mut h).unwrap();
@@ -406,10 +409,12 @@ fn read_frame(s: &mut Peer) -> (u8, u32) {
     s.read_exact(&mut b).unwrap();
     (h[3], u32::from_be_bytes([h[5], h[6], h[7], h[8]]))
 }
+#[cfg(feature = "h2")]
 fn preface(s: &mut Peer) {
     s.read_exact(&mut [0; 24]).unwrap();
     s.write_all(&frame(4, 0, 0, &[])).unwrap();
 }
+#[cfg(feature = "h2")]
 fn request(s: &mut Peer) -> u32 {
     loop {
         if let (1, stream) = read_frame(s) {
@@ -417,13 +422,16 @@ fn request(s: &mut Peer) -> u32 {
         }
     }
 }
+#[cfg(feature = "h2")]
 fn no_content(stream: u32) -> Vec<u8> {
     frame(1, 5, stream, b"\x89")
 }
+#[cfg(feature = "h2")]
 const H2: ProtocolPolicy = ProtocolPolicy::Http2PriorKnowledgeOnHttp;
 
 /// All streams go down with their connection, and share the next one.
 #[test]
+#[cfg(feature = "h2")]
 fn streams_lost_together_share_one_new_connection() {
     const CALLERS: usize = 24;
     let origin = Origin::new(vec![
@@ -466,6 +474,7 @@ fn streams_lost_together_share_one_new_connection() {
 /// The server's word that it did nothing with a request is enough for any method. A
 /// part of an answer takes only its own stream out.
 #[test]
+#[cfg(feature = "h2")]
 fn a_goaway_and_a_partial_answer_are_about_their_streams() {
     let origin = Origin::new(vec![
         Box::new(|s| {
@@ -532,6 +541,7 @@ fn runtime() -> tokio::runtime::Runtime {
 /// lost, and not when a caller heard of it.
 #[cfg(feature = "tokio")]
 #[test]
+#[cfg(feature = "h2")]
 fn a_caller_that_hears_late_of_a_loss_uses_the_connection_there_is() {
     let origin = Origin::new(vec![
         Box::new(|s| {

@@ -122,8 +122,10 @@ impl fmt::Debug for FieldLines {
 /// Fields whose names are in lowercase, as HTTP/2 sends them. Only this makes sure of that: a
 /// [`FieldLines`] has them as they were written.
 #[derive(Clone, Debug)]
+#[cfg(feature = "h2")]
 pub(crate) struct LowercaseFields(FieldLines);
 
+#[cfg(feature = "h2")]
 impl LowercaseFields {
     /// Room for so many `bytes` of lines, and `fields`. More than that is no error.
     pub(crate) fn with_capacity(bytes: usize, fields: usize) -> Self {

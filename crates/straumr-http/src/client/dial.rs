@@ -399,4 +399,5 @@ impl Drop for Dialing {
 }
 
 #[cfg(all(test, feature = "tokio"))]
+#[cfg(feature = "h2")]
 mod tests;

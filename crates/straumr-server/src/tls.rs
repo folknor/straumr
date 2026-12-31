@@ -22,7 +22,8 @@
 //! and under the server's handshake timeout. Handlers find the negotiated
 //! [`Info`] in `blocking::Context::tls` or `web::ContextInfo::tls`.
 //!
-//! With the configuration of [`Acceptor::new`] and [`Acceptor::private`] a web server answers ALPN with
+//! Without the `h2` feature only `http/1.1` is accepted in ALPN.
+//! With `h2` and the configuration of [`Acceptor::new`] and [`Acceptor::private`] a web server answers ALPN with
 //! `h2` if the client offers it, and else with `http/1.1`. With
 //! [`Acceptor::with_config`] and [`Acceptor::replace`] the ALPN list of the configuration decides, and `h2` has
 //! to be in it. In any case `h2` is for TLS 1.3 alone, and for as long as
@@ -293,13 +294,18 @@ impl Identity {
 /// What the handshake settled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Protocol {
+    #[cfg(feature = "h2")]
     Http2,
     Http11,
 }
 impl Protocol {
+    #[cfg(feature = "h2")]
     const PREFERRED: [Self; 2] = [Self::Http2, Self::Http11];
+    #[cfg(not(feature = "h2"))]
+    const PREFERRED: [Self; 1] = [Self::Http11];
     pub const fn alpn(self) -> &'static [u8] {
         match self {
+            #[cfg(feature = "h2")]
             Self::Http2 => straumr_tls::ALPN_H2,
             Self::Http11 => straumr_tls::ALPN_HTTP_11,
         }
@@ -323,6 +329,16 @@ impl Protocol {
 }
 
 use crate::exchange::Protocols;
+
+#[cfg(not(feature = "h2"))]
+#[test]
+fn only_http11_can_be_negotiated_without_h2() {
+    assert_eq!(Protocol::PREFERRED, [Protocol::Http11]);
+    assert_eq!(
+        Protocol::parse(straumr_tls::ALPN_H2),
+        Err(crate::InvalidSetting::UnknownProtocol)
+    );
+}
 
 #[test]
 fn alpn_names_are_closed_and_round_trip() {
@@ -489,7 +505,7 @@ impl Acceptor {
     }
 
     /// Serve with a policy and settings of your own, such as `ClientAuth`. The identity is
-    /// that of `config`. The ALPN protocols it names, best first, may be `h2` and
+    /// that of `config`. The ALPN protocols it names, best first, may be `h2` (with the feature) and
     /// `http/1.1`. An empty list offers only `http/1.1`. A nonempty list must
     /// include `http/1.1`, and any other name is an error. `h2` is chosen on TLS 1.3
     /// alone, and only by a driver that speaks HTTP/2 and has it turned on.
@@ -615,7 +631,7 @@ impl Acceptor {
         offers.look();
         Connection::server(match protocols {
             Protocols::Http1 => &offers.http1,
-            #[cfg(any(feature = "web", feature = "tokio"))]
+            #[cfg(feature = "h2")]
             Protocols::Both => &offers.all,
         })
     }
@@ -678,6 +694,7 @@ impl Acceptor {
     /// error. Without the [`Info`] the server takes the stream for cleartext, where
     /// HTTP/2 needs `Http2::prior_knowledge`.
     #[cfg(feature = "tokio")]
+    #[cfg(feature = "h2")]
     pub async fn accept_http2<S>(&self, io: S) -> io::Result<(straumr_tls::TlsStream<S>, Arc<Info>)>
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -1057,13 +1074,17 @@ mod tests {
         };
         let config = ServerConfig::builder(ServerPolicy::public(), generated());
         let config = config.build().unwrap();
-        let (h1, h2) = (b"http/1.1".to_vec(), b"h2".to_vec());
+        let h1 = b"http/1.1".to_vec();
+        #[cfg(feature = "h2")]
+        let h2 = b"h2".to_vec();
         let only = vec![h1.clone()];
         for given in [
             vec![],
             only.clone(),
             vec![h1.clone(), h1.clone()],
+            #[cfg(feature = "h2")]
             vec![h2.clone(), h1.clone()],
+            #[cfg(feature = "h2")]
             vec![h1, h2],
         ] {
             let all = if given.is_empty() { &only } else { &given };
@@ -1110,7 +1131,10 @@ mod tests {
         let ReplaceError::Invalid(error) = error else {
             panic!("{error:?}")
         };
+        #[cfg(feature = "h2")]
         let missing = crate::InvalidSetting::Http11Missing;
+        #[cfg(not(feature = "h2"))]
+        let missing = crate::InvalidSetting::UnknownProtocol;
         assert_eq!(crate::InvalidSetting::of(&error), Some(missing));
         assert!(Arc::ptr_eq(&before, &acceptor.offers()));
     }

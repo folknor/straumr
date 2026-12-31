@@ -1,10 +1,10 @@
 //! Deterministic boundaries and randomized payloads. No native fuzz runtime.
 use proptest::prelude::*;
-use straumr_http_core::{
-    self as h1,
-    h2::{conn, frame, hpack},
-};
+use straumr_http_core as h1;
+#[cfg(feature = "h2")]
+use straumr_http_core::h2::{conn, frame, hpack};
 
+#[cfg(feature = "h2")]
 fn engines(bytes: &[u8], split: usize) -> (usize, bool) {
     let mut client = conn::ClientConn::new(conn::Config::new());
     let mut events = 0;
@@ -23,6 +23,7 @@ fn engines(bytes: &[u8], split: usize) -> (usize, bool) {
 
 proptest! {
     #[test]
+    #[cfg(feature = "h2")]
     fn frames_fields_and_fragmentation(payload in prop::collection::vec(any::<u8>(),0..1024), kind in 0u8..20, flags in any::<u8>(), stream in 0u32..4, split in 1usize..32) {
         let mut bytes = u32::try_from(payload.len()).unwrap().to_be_bytes()[1..].to_vec();
         bytes.extend([kind,flags]);
@@ -50,6 +51,9 @@ proptest! {
         let _decode_result = decoder.decode(&payload,&mut fields);
         prop_assert!(decoder.table_size() <= 256);
         prop_assert!(fields.stored_prefix().map(|f|f.size()).sum::<usize>() <= 512);
+    }
+    #[test]
+    fn http1_fragments(payload in prop::collection::vec(any::<u8>(),0..1024)) {
         let mut chunks = h1::ChunkedDecoder::new(&h1::Limits::new());
         let _decode_result = chunks.decode(&payload,true);
         let mut scratch = [h1::FieldSpan::default();64];

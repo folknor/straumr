@@ -24,7 +24,7 @@ impl FailureCause {
                 }
                 Self::Invariant => Error,
                 Self::Internal | Self::Application => Warn,
-                #[cfg(feature = "web")]
+                #[cfg(feature = "h2")]
                 Self::Http2(_) => Debug,
                 Self::Timeout
                 | Self::Peer(_)

@@ -64,7 +64,9 @@ fn patient(protocol: Protocol, timeout: Timeout, clock: &Arc<Recorder>) -> Confi
             keepalive: Timeout::Off,
             ..Default::default()
         },
+        #[cfg(feature = "h2")]
         ping_interval: positive,
+        #[cfg(feature = "h2")]
         ping_timeout: positive,
         idle_pool: Some(IdlePool {
             timeout: positive,
@@ -100,6 +102,7 @@ fn late_h1_peer(clock: Arc<Recorder>) -> (String, thread::JoinHandle<()>) {
         assert_eq!(s.read(&mut [0]).unwrap(), 0);
     })
 }
+#[cfg(feature = "h2")]
 fn late_h2_peer(clock: Arc<Recorder>) -> (String, thread::JoinHandle<()>) {
     h2_peer(move |s| {
         clock.step();
@@ -113,7 +116,7 @@ fn late_h2_peer(clock: Arc<Recorder>) -> (String, thread::JoinHandle<()>) {
     })
 }
 fn first_request(protocol: Protocol, url: &str) -> Request {
-    if protocol == Protocol::Http2 {
+    if protocol != Protocol::Http1 {
         return Request::get(url).unwrap();
     }
     let mut request = Request::new(Method::POST, url)
@@ -125,12 +128,12 @@ fn first_request(protocol: Protocol, url: &str) -> Request {
 #[test]
 fn driver_timeouts_can_be_off_or_huge() {
     for timeout in PATIENT {
-        for protocol in [Protocol::Http1, Protocol::Http2] {
+        for &protocol in PROTOCOLS {
             let clock = Recorder::new(Driver::Blocking);
-            let (url, peer) = if protocol == Protocol::Http1 {
-                late_h1_peer(Arc::clone(&clock))
-            } else {
-                late_h2_peer(Arc::clone(&clock))
+            let (url, peer) = match protocol {
+                Protocol::Http1 => late_h1_peer(Arc::clone(&clock)),
+                #[cfg(feature = "h2")]
+                Protocol::Http2 => late_h2_peer(Arc::clone(&clock)),
             };
             let client = BlockingClient::try_new(patient(protocol, timeout, &clock)).unwrap();
             let mut request = first_request(protocol, &url);
@@ -155,12 +158,12 @@ fn tokio_timeouts_can_be_off_or_huge() {
         .build()
         .unwrap();
     for timeout in PATIENT {
-        for protocol in [Protocol::Http1, Protocol::Http2] {
+        for &protocol in PROTOCOLS {
             let clock = runtime.block_on(async { Recorder::new(Driver::Tokio) });
-            let (url, peer) = if protocol == Protocol::Http1 {
-                late_h1_peer(Arc::clone(&clock))
-            } else {
-                late_h2_peer(Arc::clone(&clock))
+            let (url, peer) = match protocol {
+                Protocol::Http1 => late_h1_peer(Arc::clone(&clock)),
+                #[cfg(feature = "h2")]
+                Protocol::Http2 => late_h2_peer(Arc::clone(&clock)),
             };
             runtime.block_on(async {
                 let client = Client::try_tokio(patient(protocol, timeout, &clock)).unwrap();
@@ -188,6 +191,7 @@ fn tokio_timeouts_can_be_off_or_huge() {
 /// All four count from one instant, which does not pass before each of them
 /// waits, for the dial or for whoever has it.
 #[test]
+#[cfg(feature = "h2")]
 fn driver_callers_share_a_dial_and_its_timeout() {
     // Wherever the dial can bring HTTP/2.
     for (protocol, url) in [
@@ -197,6 +201,7 @@ fn driver_callers_share_a_dial_and_its_timeout() {
         callers_share_a_dial(protocol, url);
     }
 }
+#[cfg(feature = "h2")]
 fn callers_share_a_dial(protocol: ProtocolPolicy, url: &str) {
     let never = Arc::new(Never(AtomicUsize::new(0)));
     let clock = HandClock::new();
@@ -237,6 +242,7 @@ fn callers_share_a_dial(protocol: ProtocolPolicy, url: &str) {
 /// The timeout of one request says nothing to another that has time left. One of
 /// a limit that the connector has itself does.
 #[test]
+#[cfg(feature = "h2")]
 fn driver_a_timeout_is_shared_only_if_it_is_the_connectors_own() {
     struct Slow {
         dials: AtomicUsize,
@@ -312,6 +318,7 @@ fn driver_a_timeout_is_shared_only_if_it_is_the_connectors_own() {
 /// A dial that fails when its request is out of time has still failed for whoever
 /// waits, and is the cause of that timeout.
 #[test]
+#[cfg(feature = "h2")]
 fn driver_a_failure_behind_the_total_is_shared_as_it_was() {
     struct Refused {
         clock: Arc<HandClock>,
@@ -390,6 +397,7 @@ fn driver_a_failure_behind_the_total_is_shared_as_it_was() {
 }
 /// The total timeout ends the request from outside, and still says where.
 #[test]
+#[cfg(feature = "h2")]
 fn driver_a_total_timeout_says_what_it_ended() {
     let never = Arc::new(Never(AtomicUsize::new(0)));
     let clock = HandClock::new();

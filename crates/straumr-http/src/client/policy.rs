@@ -554,6 +554,7 @@ mod tests {
             Kind::ConnectionClosed,
             Kind::Transport,
             Kind::Truncated,
+            #[cfg(feature = "h2")]
             Kind::GoAway(h2::ErrorCode::NO_ERROR),
             Kind::PingTimeout,
         ];
@@ -562,6 +563,7 @@ mod tests {
             Kind::OriginTls,
             Kind::Protocol,
             Kind::PoolFull(PoolLimit::Streams),
+            #[cfg(feature = "h2")]
             Kind::Reset(h2::ErrorCode::REFUSED_STREAM),
             Kind::Local(LocalKind::Task),
         ];
@@ -749,7 +751,7 @@ mod tests {
         cfg.limits.url_bytes = UrlBytes::new(URL.len()).unwrap();
         cfg.limits.request_fields = RequestFields(2);
         cfg.limits.request_field_bytes = RequestFieldBytes(
-            2 * h2::hpack::FIELD_OVERHEAD
+            2 * h1::FIELD_OVERHEAD
                 + "user-agent".len()
                 + "agent".len()
                 + "accept-encoding".len()
@@ -1048,7 +1050,10 @@ mod tests {
             let mut head = session::Head {
                 status: straumr_http_core::status::FOUND,
                 headers: HeaderMap::from_iter([(LOCATION, location)]),
+                #[cfg(feature = "h2")]
                 protocol: Protocol::Http2,
+                #[cfg(not(feature = "h2"))]
+                protocol: Protocol::Http1,
                 handshake: None,
             };
             let next = policy.next(

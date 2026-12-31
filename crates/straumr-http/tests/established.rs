@@ -1,3 +1,4 @@
+#![cfg(feature = "h2")]
 #![cfg(all(feature = "high-level-client", feature = "blocking"))]
 //! What is told of TLS that is set up.
 

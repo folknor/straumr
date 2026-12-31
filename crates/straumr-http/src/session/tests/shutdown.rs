@@ -4,6 +4,7 @@ use straumr_base::time::Timeout;
 /// The callers know at once. The peer is told after them and gets a moment to
 /// read it. A request whose caller was told that it was not sent is not sent.
 #[test]
+#[cfg(feature = "h2")]
 fn a_connection_that_fails_tells_the_peer_why() {
     // The first turn writes nothing, or everything, before the fault comes.
     for written in [false, true] {
@@ -40,6 +41,7 @@ fn a_connection_that_fails_tells_the_peer_why() {
 }
 
 #[test]
+#[cfg(feature = "h2")]
 fn a_goodbye_has_an_end() {
     let failed = |writes| {
         let (mut p, mut call) = pumped(h2, Timeout::Off, Body::empty());
@@ -80,6 +82,7 @@ fn a_goodbye_has_an_end() {
 
 /// A short first read leaves less than a block for the last one.
 #[test]
+#[cfg(feature = "h2")]
 fn farewell_reads_only_the_remaining_allowance() {
     let (mut p, mut call) = pumped(h2, Timeout::Off, Body::empty());
     p.push(&SETTINGS);
@@ -97,6 +100,7 @@ fn farewell_reads_only_the_remaining_allowance() {
 }
 
 #[test]
+#[cfg(feature = "h2")]
 fn farewell_stops_when_its_time_is_up_even_with_ready_io() {
     for stalled in [false, true] {
         let (mut p, mut call) = pumped(h2, Timeout::Off, Body::empty());
@@ -127,6 +131,7 @@ fn farewell_stops_when_its_time_is_up_even_with_ready_io() {
 }
 
 #[test]
+#[cfg(feature = "h2")]
 fn a_ping_timeout_is_told_to_the_peer() {
     let (mut p, mut call) = pumped(h2, Timeout::Off, Body::empty());
     p.push(&SETTINGS);
@@ -221,23 +226,26 @@ fn every_end_closes_a_transport_that_still_works() {
         call.answer().unwrap();
     }
 
-    // Nothing of it goes to a peer that has ended in the middle of a frame.
-    let (mut p, mut call) = pumped(h2, Timeout::Off, Body::empty());
-    p.push(&SETTINGS);
-    p.run();
-    p.push(&H2_HEAD[..4]);
-    p.push(b"");
-    let output = ended(p, 1, "cut off");
-    assert!(frames(&output).iter().all(|frame| frame.0 != 7));
-    assert_eq!(call.refusal(), ErrorKind::Truncated);
-    let (mut p, call) = pumped(h2, Timeout::Off, Body::empty());
-    p.push(&SETTINGS);
-    p.push(&[0, 0, 1, 1, 5, 0, 0, 0, 1, 0x89]);
-    p.run();
-    drop(call);
-    p.entry.capacity().drain(Retirement::PoolClosed);
-    let output = ended(p, 1, "HTTP/2 retired");
-    assert!(frames(&output).iter().all(|frame| frame.0 != 7));
+    #[cfg(feature = "h2")]
+    {
+        // Nothing of it goes to a peer that has ended in the middle of a frame.
+        let (mut p, mut call) = pumped(h2, Timeout::Off, Body::empty());
+        p.push(&SETTINGS);
+        p.run();
+        p.push(&H2_HEAD[..4]);
+        p.push(b"");
+        let output = ended(p, 1, "cut off");
+        assert!(frames(&output).iter().all(|frame| frame.0 != 7));
+        assert_eq!(call.refusal(), ErrorKind::Truncated);
+        let (mut p, call) = pumped(h2, Timeout::Off, Body::empty());
+        p.push(&SETTINGS);
+        p.push(&[0, 0, 1, 1, 5, 0, 0, 0, 1, 0x89]);
+        p.run();
+        drop(call);
+        p.entry.capacity().drain(Retirement::PoolClosed);
+        let output = ended(p, 1, "HTTP/2 retired");
+        assert!(frames(&output).iter().all(|frame| frame.0 != 7));
+    }
 }
 
 #[test]

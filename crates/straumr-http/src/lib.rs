@@ -130,11 +130,13 @@ driver_items! {
     pub use reason::{
         BodyMismatch, TextError, DecodeError, InvalidJson, InvalidSetting, JsonFault, ResumeError,
     };
+    #[cfg(feature = "h2")]
+    pub use limits::{ConnectionWindow, H2ResponseHeaderListSize, StreamCount, StreamWindow};
     pub use limits::{
-        BufferedBytes, ClientLimits, ClientSetting, ConnectionCount, ConnectionWindow,
+        BufferedBytes, ClientLimits, ClientSetting, ConnectionCount,
         ConnectionsPerHost, DecodedBytes, ResponseFields, ResponseHeadBytes,
-        H2ResponseHeaderListSize, InterimCount, OriginCount, PendingDialCount, ReadAheadBytes,
-        RequestFieldBytes, RequestFields, StreamCount, StreamWindow, UrlBytes, WireBytes,
+        InterimCount, OriginCount, PendingDialCount, ReadAheadBytes,
+        RequestFieldBytes, RequestFields, UrlBytes, WireBytes,
     };
     pub use error::{RequestBodyFailure, WireFailure};
     pub use request::*;

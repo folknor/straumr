@@ -1,14 +1,58 @@
 //! Budgets that bound what a peer can make a connection buffer or accept.
+#[cfg(feature = "h2")]
+use crate::h2::bounds;
 use crate::{
-    HttpRule,
-    h2::bounds,
+    HeaderField, HttpRule,
     tuning::{
-        self, BODY_WINDOW, CHUNK_EXTENSION_BYTES, CHUNK_LINE, HARD_CAP, INTERIM_BYTES, MAX_FIELDS,
-        MAX_PIPELINE_DEPTH, TRAILER_BYTES, TRAILER_FIELDS,
+        self, BODY_WINDOW, CHUNK_EXTENSION_BYTES, CHUNK_LINE, CONTROL_ROOM, COOKIE_JOIN,
+        FIELD_COST, HARD_CAP, INTERIM_BYTES, MAX_FIELDS, MAX_PIPELINE_DEPTH, TRAILER_BYTES,
+        TRAILER_FIELDS,
     },
 };
 
 pub(crate) mod section;
+impl Limits {
+    /// Default decoded storage reservation. Count the HPACK surcharge for
+    /// ordinary fields and split cookies separately. A second spelling of
+    /// the authority gets one field's room. The fixed reserve covers the
+    /// pseudo-field names, their indexing costs and protocol metadata.
+    pub(crate) const fn field_list_size(&self) -> u32 {
+        let per_field = crate::FIELD_OVERHEAD - FIELD_COST;
+        const PER_COOKIE: usize = crate::message::field_size(b"cookie".len(), 0) - COOKIE_JOIN;
+
+        let min_field = FIELD_COST + 1;
+        let section = lower(self.max_header_bytes(), self.max_head_bytes());
+        let line = lower(self.max_field_line(), section);
+        // The worst that fits into the bytes. A cookie costs more than another field and
+        // takes less of them, so there are as many of those as there can be.
+        let cookies = lower(self.max_headers(), line / COOKIE_JOIN);
+        let others = lower(
+            self.max_headers(),
+            (section - COOKIE_JOIN * cookies) / min_field,
+        );
+        // A host beside the authority is there twice, and written once.
+        let head =
+            self.max_head_bytes() + PER_COOKIE * cookies + per_field * others + line + CONTROL_ROOM;
+        // Cookies are not joined in trailers.
+        let trailers = self.max_trailer_bytes()
+            + per_field
+                * lower(
+                    self.max_trailer_fields(),
+                    self.max_trailer_bytes() / min_field,
+                );
+        let size = if head > trailers { head } else { trailers };
+        // The caps on each keep this far below the most there is.
+        if size > u32::MAX as usize {
+            u32::MAX
+        } else {
+            #[allow(clippy::cast_possible_truncation)] // Just checked.
+            {
+                size as u32
+            }
+        }
+    }
+}
+
 pub(crate) const fn lower(a: usize, b: usize) -> usize {
     if a < b { a } else { b }
 }
@@ -85,16 +129,16 @@ impl BodyLimit {
 // One row per setting, with zero or more peer refusals. The published
 // spelling is also the getter that supplies the effective HTTP/1 budget.
 macro_rules! settings {
-    ($($setting:ident $getter:ident {
-        $($(#[$doc:meta])* $kind:ident $status:ident $message:literal $(=> $(#[$cfg:meta])* $over:ident)?;)*
+    ($( $(#[$gate:meta])? $setting:ident $getter:ident {
+        $( $(#[$doc:meta])* $kind:ident $status:ident $message:literal $(=> $(#[$cfg:meta])* $over:ident)?;)*
     })*) => {
-        /// A setting of [`Limits`] or [`h2::conn::Config`](crate::h2::conn::Config).
+        /// A setting of [`Limits`] or `h2::conn::Config`.
         #[non_exhaustive]
         #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-        pub enum Setting { $($setting,)* }
+        pub enum Setting { $( $(#[$gate])? $setting,)* }
         impl std::fmt::Display for Setting {
             fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
-                f.write_str(match self { $(Self::$setting => stringify!($getter),)* })
+                f.write_str(match self { $( $(#[$gate])? Self::$setting => stringify!($getter),)* })
             }
         }
         /// What a peer can send too much of. Several reasons can refer to one setting.
@@ -185,18 +229,26 @@ settings! {
     }
     PipelineDepth pipeline_depth {
     }
+    #[cfg(feature = "h2")]
     ConcurrentStreams max_concurrent_streams {
     }
+    #[cfg(feature = "h2")]
     StreamWindow stream_window {
     }
+    #[cfg(feature = "h2")]
     ConnectionWindow connection_window {
     }
+    #[cfg(feature = "h2")]
     FrameSize max_frame_size {
     }
+    #[cfg(feature = "h2")]
     HeaderTableSize header_table_size {
     }
+    #[cfg(feature = "h2")]
     EncoderTableSize encoder_table_size {
     }
+    // Keep the decoded field limits in the shared diagnostic vocabulary. A client
+    // may see core built with more features than it requested.
     HeaderListSize max_header_list_size {
         /// HTTP/2: one decoded field section.
         HeaderListSize REQUEST_HEADER_FIELDS_TOO_LARGE "field section exceeds the configured limit";
@@ -204,10 +256,13 @@ settings! {
         /// together.
         InterimListSize BAD_REQUEST "field sections of interim responses together exceed the configured limit";
     }
+    #[cfg(feature = "h2")]
     HeaderBlock max_header_block {
     }
+    #[cfg(feature = "h2")]
     UnreadAnswers max_unread_answers {
     }
+    #[cfg(feature = "h2")]
     Output max_output {
     }
 }
@@ -253,6 +308,7 @@ impl OverLimit {
     }
 
     /// Over the list size of an HTTP/2 connection with one section.
+    #[cfg(feature = "h2")]
     pub(crate) const fn header_list(max: u32) -> Self {
         Self {
             limit: LimitKind::HeaderListSize,
@@ -261,6 +317,7 @@ impl OverLimit {
     }
 
     /// Over the same size with the sections of several informational responses.
+    #[cfg(feature = "h2")]
     pub(crate) const fn interim_lists(max: u32) -> Self {
         Self {
             limit: LimitKind::InterimListSize,
@@ -269,6 +326,7 @@ impl OverLimit {
     }
 
     /// Over the number of informational responses.
+    #[cfg(feature = "h2")]
     pub(crate) const fn interim(max: u16) -> Self {
         Self {
             limit: LimitKind::Interim,
@@ -292,7 +350,7 @@ impl std::fmt::Display for OverLimit {
 impl std::error::Error for OverLimit where Self: Send + Sync + 'static {}
 
 /// A setting outside its [range](Setting::bounds). Only a checked builder of
-/// [`Limits`] or [`h2::conn::Config`](crate::h2::conn::Config) makes one.
+/// [`Limits`] or `h2::conn::Config` makes one.
 ///
 /// ```compile_fail,E0639
 /// use straumr_http_core::{InvalidLimit, Setting};
@@ -329,6 +387,7 @@ impl Limits {
     /// HTTP/2 responses have no line delimiters. The whole section and
     /// HPACK budgets bound a single field. Requests retain their additional
     /// forwarding limits.
+    #[cfg(feature = "h2")]
     pub(crate) const fn response_sections(self) -> Self {
         Self {
             field_line: HARD_CAP,
@@ -901,6 +960,7 @@ impl Setting {
     pub const fn bounds(self) -> (u64, u64) {
         const CAP: u64 = HARD_CAP as u64;
         const FIELDS: u64 = MAX_FIELDS as u64;
+        #[cfg(feature = "h2")]
         const ANY: u64 = u32::MAX as u64;
         match self {
             // `HTTP/1.1 200` and two line ends.
@@ -934,12 +994,21 @@ impl Setting {
             Self::PipelineDepth => (1, MAX_PIPELINE_DEPTH as u64),
             // With none of these, no message could ever come, or the
             // acknowledgment of the first SETTINGS would end the connection.
+            #[cfg(feature = "h2")]
             Self::ConcurrentStreams | Self::UnreadAnswers => (1, ANY),
+            #[cfg(feature = "h2")]
             Self::HeaderBlock => bounds::BLOCK,
+            #[cfg(feature = "h2")]
             Self::StreamWindow | Self::ConnectionWindow => bounds::WINDOW,
+            #[cfg(feature = "h2")]
             Self::FrameSize => bounds::FRAME,
+            #[cfg(feature = "h2")]
             Self::HeaderTableSize | Self::EncoderTableSize => bounds::TABLE,
-            Self::HeaderListSize => bounds::LIST,
+            Self::HeaderListSize => (
+                HeaderField::new(b":status", b"200").size() as u64,
+                Limits::ceilings().field_list_size() as u64,
+            ),
+            #[cfg(feature = "h2")]
             Self::Output => bounds::OUTPUT,
         }
     }

@@ -113,7 +113,11 @@ fn driver_an_abandoned_response_makes_room_for_the_next_request() {
         }
         straumr_test_support::joined("the peer", patience(), t);
     }
+}
 
+#[cfg(feature = "h2")]
+#[test]
+fn driver_an_abandoned_stream_makes_room_for_the_next_request() {
     // HTTP/2 keeps the connection, and the stream's place is free.
     let (url, t) = h2_peer(|s| {
         for round in 0..200 {

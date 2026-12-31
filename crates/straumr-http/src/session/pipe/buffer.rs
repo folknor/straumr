@@ -122,6 +122,7 @@ impl Pipe {
         self.data.lock().done.is_some()
     }
     /// Somebody has panicked with the data of this one.
+    #[cfg(feature = "h2")]
     pub(in crate::session) fn poison(&self) {
         let panics = std::panic::AssertUnwindSafe(|| {
             let _data = self.data.lock();

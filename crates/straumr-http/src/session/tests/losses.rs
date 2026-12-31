@@ -53,17 +53,20 @@ fn an_answer_is_waited_for_after_a_read_that_found_a_loss() {
             assert!(p.done);
         }
     }
-    // A transport that never says anything else.
-    let (mut p, mut call) = pumped(h2, Timeout::Off, Body::empty());
-    p.run();
-    lose(&p);
-    p.put_off(usize::MAX);
-    for _ in 0..PUMP_STEPS_PER_POLL * 3 {
-        assert!(p.turn());
+    #[cfg(feature = "h2")]
+    {
+        // A transport that never says anything else.
+        let (mut p, mut call) = pumped(h2, Timeout::Off, Body::empty());
+        p.run();
+        lose(&p);
+        p.put_off(usize::MAX);
+        for _ in 0..PUMP_STEPS_PER_POLL * 3 {
+            assert!(p.turn());
+        }
+        p.script.0.lock().unwrap().now += LAST_ANSWER_TIME;
+        p.run();
+        is_the_loss(&call.answer().err().unwrap());
     }
-    p.script.0.lock().unwrap().now += LAST_ANSWER_TIME;
-    p.run();
-    is_the_loss(&call.answer().err().unwrap());
 }
 
 /// The answer comes in the very read that finds the loss, with its length or up to the end of the
@@ -155,6 +158,7 @@ fn a_connection_that_lost_its_output_is_retired_before_its_answer_is_told() {
 /// Nothing of the preface and the request, which wait to go out, is offered any more, and that the
 /// reads never say anything else does not put off the end.
 #[test]
+#[cfg(feature = "h2")]
 fn a_loss_beside_an_interrupted_read_counts() {
     let (mut p, mut call) = pumped(h2, Timeout::Off, Body::empty());
     lose(&p);
@@ -179,6 +183,7 @@ fn a_loss_beside_an_interrupted_read_counts() {
 
 /// One read ends an exchange whose upload is not over and another one, while a third waits.
 #[test]
+#[cfg(feature = "h2")]
 fn every_stream_knows_of_a_loss_that_came_beside_its_answer() {
     let (mut p, mut first) = pumped_with(h2, Timeout::Off, stuck(), |cfg| {
         cfg.limits.h2_streams(crate::StreamCount(3)).unwrap();

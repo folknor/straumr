@@ -27,6 +27,7 @@ straumr-tls = { workspace = true }
 socket2.workspace = true
 
 [features]
+h2 = ["web", "straumr-http-core/h2"]
 default = []
 web = ["dep:futures-lite", "dep:async-channel", "dep:straumr-crypto"]
 tokio = ["dep:tokio", "dep:tokio-util", "straumr-tls?/tokio", "straumr-host/tokio-socket"]

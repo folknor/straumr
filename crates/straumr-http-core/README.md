@@ -14,7 +14,7 @@ instead.
   status codes, versions, header and limit types, head parsing and message
   framing (RFC 9112), chunked bodies, HTTP dates, and sans-IO connection state
   machines.
-- **HTTP/2** (`h2` module): framing (`h2::frame`), HPACK (`h2::hpack`), and
+- **HTTP/2** (optional `h2` feature, independent of `client`): framing (`h2::frame`), HPACK (`h2::hpack`), and
   sans-IO client and server connection engines (`h2::conn`).
 
 ## Message heads
@@ -77,7 +77,7 @@ with `Response::upgrade_required(products)`. Inspect products with
 
 ## Driving HTTP/2
 
-Choose `ClientConfig` or `ServerConfig` in `h2::conn`. Ask `send_state` for
+Enable `h2`. Choose `ClientConfig` or `ServerConfig` in `h2::conn`. Ask `send_state` for
 DATA capacity and `output_full` before starting another field section.
 Call `consume_output` with the exact number of bytes the transport took.
 

@@ -108,6 +108,7 @@ fn tokio_socket_belongs_to_the_runtime_of_its_connection() {
 
 #[cfg(feature = "tokio")]
 #[test]
+#[cfg(feature = "h2")]
 fn driver_cancellation_releases_dial_and_task_loss_wakes_body() {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

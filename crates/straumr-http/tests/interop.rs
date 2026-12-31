@@ -1,3 +1,4 @@
+#![cfg(feature = "h2")]
 #![cfg(all(feature = "high-level-client", feature = "blocking"))]
 use serde_json::Value;
 use std::{

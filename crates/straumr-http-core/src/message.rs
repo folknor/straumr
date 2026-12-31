@@ -261,6 +261,7 @@ impl OutgoingBody {
         Ok(announcement)
     }
 
+    #[cfg(any(feature = "client", feature = "h2"))]
     pub(crate) fn announce_request(
         self,
         method: crate::method::Kind,
@@ -305,6 +306,7 @@ impl fmt::Debug for ResponseMessage<'_> {
     }
 }
 impl<'a> ResponseMessage<'a> {
+    #[cfg(any(feature = "client", feature = "h2"))]
     pub(crate) fn new(
         head: &'a [u8],
         fields: &'a [crate::FieldSpan],
@@ -527,5 +529,21 @@ impl<'a> ResponseMessage<'a> {
     /// ```
     pub fn end_to_end_headers(&self) -> impl Iterator<Item = (&'a str, &'a [u8])> + use<'a> {
         end_to_end(self.headers(), self.hop_by_hop())
+    }
+}
+
+/// The size RFC 7541 and RFC 9113 count for each field on top of its name
+/// and value.
+pub const FIELD_OVERHEAD: usize = 32;
+
+pub(crate) const fn field_size(name: usize, value: usize) -> usize {
+    name.saturating_add(value).saturating_add(FIELD_OVERHEAD)
+}
+
+impl HeaderField<'_> {
+    /// The size RFC 9113 counts for this field: name, value, and 32.
+    #[must_use]
+    pub const fn size(&self) -> usize {
+        field_size(self.name.len(), self.value.len())
     }
 }

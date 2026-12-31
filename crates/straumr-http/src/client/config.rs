@@ -51,7 +51,7 @@ pub enum Replay {
     /// - It closed, broke or did not answer an HTTP/2 ping, or the server's `GOAWAY`
     ///   left the request out: [`ErrorKind::ConnectionClosed`],
     ///   [`Transport`](ErrorKind::Transport), [`Truncated`](ErrorKind::Truncated),
-    ///   [`PingTimeout`](ErrorKind::PingTimeout) or [`GoAway`](ErrorKind::GoAway).
+    ///   [`PingTimeout`](ErrorKind::PingTimeout) or `GoAway`.
     /// - Nothing had come that is known to belong to an answer to this request, not even
     ///   a part of its head.
     /// - The method is idempotent (`GET`, `HEAD`, `OPTIONS`, `TRACE`, `PUT`, `DELETE`, `QUERY`),
@@ -97,6 +97,7 @@ pub enum ProtocolPolicy {
     Http1,
     /// Offer HTTP/2 and HTTP/1.1 to `https` servers by ALPN, and speak what they
     /// select, or HTTP/1.1 if they select nothing. Speak HTTP/1.1 to `http` servers.
+    #[cfg(feature = "h2")]
     NegotiateHttp2OverTls,
     /// Treat `https` servers as [`Self::NegotiateHttp2OverTls`] does, with the fallback to
     /// HTTP/1.1. Speak HTTP/2 to `http` servers without asking.
@@ -104,6 +105,7 @@ pub enum ProtocolPolicy {
     /// That goes for every `http` server that the client gets to, by a redirect too.
     /// Use this only if every one of them accepts that on its `http` port. That a server
     /// selects HTTP/2 over TLS does not tell.
+    #[cfg(feature = "h2")]
     Http2PriorKnowledgeOnHttp,
 }
 
@@ -111,9 +113,10 @@ impl ProtocolPolicy {
     /// For [`Target::preferred_protocol`](crate::Target::preferred_protocol).
     pub(super) fn preferred(self, scheme: straumr_http_core::Scheme) -> Protocol {
         match (self, scheme) {
-            (Self::Http1, _) | (Self::NegotiateHttp2OverTls, straumr_http_core::Scheme::Http) => {
-                Protocol::Http1
-            }
+            (Self::Http1, _) => Protocol::Http1,
+            #[cfg(feature = "h2")]
+            (Self::NegotiateHttp2OverTls, straumr_http_core::Scheme::Http) => Protocol::Http1,
+            #[cfg(feature = "h2")]
             (Self::NegotiateHttp2OverTls | Self::Http2PriorKnowledgeOnHttp, _) => Protocol::Http2,
         }
     }
@@ -184,10 +187,12 @@ pub struct Config {
     /// How long an HTTP/2 connection is silent before it is sent a `PING`. With
     /// [`straumr_base::time::Timeout::Off`] there are none.
     /// Default: 30 s.
+    #[cfg(feature = "h2")]
     pub ping_interval: Timeout<NonZeroDuration>,
     /// How long the answer to a `PING` may take. With [`straumr_base::time::Timeout::Off`] one is
     /// sent, and nothing ends the connection for want of an answer.
     /// Default: 10 s.
+    #[cfg(feature = "h2")]
     pub ping_timeout: Timeout<NonZeroDuration>,
     /// Idle connection retention. `None` disables reuse, while a timeout of
     /// [`straumr_base::time::Timeout::Off`] keeps connections for ever.
@@ -246,18 +251,19 @@ pub struct Config {
 }
 impl std::fmt::Debug for Config {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Config")
-            .field("limits", &self.limits)
+        let mut out = f.debug_struct("Config");
+        out.field("limits", &self.limits)
             .field("protocol", &self.protocol)
             .field("connect_timeout", &self.connect_timeout)
             .field("head_timeout", &self.head_timeout)
             .field("idle_timeout", &self.idle_timeout)
             .field("total_timeout", &self.total_timeout)
             .field("continue_timeout", &self.continue_timeout)
-            .field("dial", &self.dial)
-            .field("ping_interval", &self.ping_interval)
-            .field("ping_timeout", &self.ping_timeout)
-            .field("idle_pool", &self.idle_pool)
+            .field("dial", &self.dial);
+        #[cfg(feature = "h2")]
+        out.field("ping_interval", &self.ping_interval)
+            .field("ping_timeout", &self.ping_timeout);
+        out.field("idle_pool", &self.idle_pool)
             .field("max_connections_per_host", &self.max_connections_per_host)
             .field("redirects", &self.redirects)
             .field("replay", &self.replay)
@@ -359,9 +365,12 @@ impl From<&Config> for session::SessionConfig {
     fn from(c: &Config) -> Self {
         Self {
             h1: c.limits.http1(),
+            #[cfg(feature = "h2")]
             h2: c.limits.http2(),
             h1_read_ahead: c.limits.h1_read_ahead,
+            #[cfg(feature = "h2")]
             ping_timeout: c.ping_timeout,
+            #[cfg(feature = "h2")]
             ping_interval: c.ping_interval,
             head_timeout: c.head_timeout,
             idle_timeout: c.idle_timeout,
@@ -413,7 +422,9 @@ impl Default for Config {
             total_timeout: Timeout::After(defaults::TOTAL_TIMEOUT),
             continue_timeout: Timeout::After(defaults::CONTINUE_TIMEOUT),
             dial: DialOptions::default(),
+            #[cfg(feature = "h2")]
             ping_interval: Timeout::After(NonZeroDuration::new(defaults::PING_INTERVAL).unwrap()),
+            #[cfg(feature = "h2")]
             ping_timeout: Timeout::After(NonZeroDuration::new(defaults::PING_TIMEOUT).unwrap()),
             idle_pool: Some(IdlePool {
                 timeout: Timeout::After(NonZeroDuration::new(defaults::IDLE_RETENTION).unwrap()),

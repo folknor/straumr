@@ -508,12 +508,17 @@ impl Slot {
     /// From here on the connection never waits but on the poller, and says
     /// goodbye itself if the server stops or wants the place.
     #[cfg(feature = "web")]
+    #[cfg(feature = "h2")]
     pub fn never_waits(&self) {
         self.seat.update(|entry| entry.polite = true);
     }
 
     /// Whether another peer is to have the place. That peer waits for it.
-    #[cfg(any(feature = "tls", feature = "web"))]
+    #[cfg(any(
+        feature = "tls",
+        feature = "h2",
+        all(feature = "web", feature = "tokio")
+    ))]
     pub fn evicted(&self) -> bool {
         self.seat.evicted()
     }

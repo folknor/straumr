@@ -77,6 +77,7 @@ fn a_pooled_connection_that_fails_is_closed_to_the_next_request() {
 /// may have said why, behind other frames. Nothing else it does is worth more
 /// than the failure.
 #[test]
+#[cfg(feature = "h2")]
 fn a_failed_preface_waits_for_what_the_peer_said() {
     let mac = TlsError::BadRecordMac;
     for (input, ours, end) in [
@@ -134,6 +135,7 @@ fn a_failed_preface_waits_for_what_the_peer_said() {
 
 /// The first reason that they cannot begin is the reason of them all.
 #[test]
+#[cfg(feature = "h2")]
 fn a_failure_behind_a_goaway_is_nobodys_reason() {
     let (w, first) = wired(h2);
     w.entry.capacity().set_max(3);
@@ -159,6 +161,7 @@ fn a_failure_behind_a_goaway_is_nobodys_reason() {
 /// Whatever ends an exchange, it learns of the last `GOAWAY` that counts, and one
 /// that is over learns of none that comes later.
 #[test]
+#[cfg(feature = "h2")]
 fn every_end_has_the_last_goaway_before_it() {
     let goaway = |last, code| [0, 0, 8, 7, 0, 0, 0, 0, 0, 0, 0, 0, last, 0, 0, 0, code];
     let known = |call: &Call| evidence(call).goaway.map(|goaway| goaway.code.value());
@@ -276,15 +279,18 @@ fn requests_are_told_that_the_task_is_gone() {
     p.run();
     drop(p.pump);
     assert_eq!(call.refusal(), task);
-    let (w, first) = wired(h2);
-    let mut p = pump_of(w);
-    let mut parts = vec![SETTINGS.to_vec()];
-    parts.resize(PUMP_STEPS_PER_POLL + 2, PING.to_vec());
-    p.script.0.lock().unwrap().breaks = Some(parts);
-    assert!(p.turn());
-    drop(p.pump);
-    let error = told_late(first);
-    assert_eq!(source(&error).unwrap().kind(), ErrorKind::Transport);
+    #[cfg(feature = "h2")]
+    {
+        let (w, first) = wired(h2);
+        let mut p = pump_of(w);
+        let mut parts = vec![SETTINGS.to_vec()];
+        parts.resize(PUMP_STEPS_PER_POLL + 2, PING.to_vec());
+        p.script.0.lock().unwrap().breaks = Some(parts);
+        assert!(p.turn());
+        drop(p.pump);
+        let error = told_late(first);
+        assert_eq!(source(&error).unwrap().kind(), ErrorKind::Transport);
+    }
 }
 
 /// Our write fails because the server is gone, and the alert says why it is.
@@ -469,26 +475,30 @@ fn nobody_is_told_of_an_end_that_is_still_looked_for() {
         }
         assert_eq!(quiet_end(&progress), !left);
     }
-    // The client gives up the search before it gets to the end.
-    let (w, first) = wired(h2);
-    let progress = first.progress();
-    let mut p = pump_of(w);
-    p.script.0.lock().unwrap().breaks = Some(vec![Vec::new()]);
-    p.put_off(usize::MAX);
-    for _ in 0..PUMP_STEPS_PER_POLL {
-        assert!(p.turn());
+    #[cfg(feature = "h2")]
+    {
+        // The client gives up the search before it gets to the end.
+        let (w, first) = wired(h2);
+        let progress = first.progress();
+        let mut p = pump_of(w);
+        p.script.0.lock().unwrap().breaks = Some(vec![Vec::new()]);
+        p.put_off(usize::MAX);
+        for _ in 0..PUMP_STEPS_PER_POLL {
+            assert!(p.turn());
+        }
+        p.script.0.lock().unwrap().now += LAST_ANSWER_TIME;
+        p.run();
+        assert!(p.done);
+        assert!(!p.script.0.lock().unwrap().input.is_empty());
+        drop(told_late(first));
+        assert!(!quiet_end(&progress));
     }
-    p.script.0.lock().unwrap().now += LAST_ANSWER_TIME;
-    p.run();
-    assert!(p.done);
-    assert!(!p.script.0.lock().unwrap().input.is_empty());
-    drop(told_late(first));
-    assert!(!quiet_end(&progress));
 }
 
 /// The frames of the connection are input too, whichever stream they are for, and so are the
 /// answers to others.
 #[test]
+#[cfg(feature = "h2")]
 fn what_came_for_others_is_input() {
     for settings in [true, false] {
         let (mut p, mut call) = pumped(h2, Timeout::Off, Body::empty());

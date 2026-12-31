@@ -29,6 +29,7 @@ fn a_request_that_was_answered_early_does_not_go_out() {
 }
 
 #[test]
+#[cfg(feature = "h2")]
 fn a_stream_limit_lowered_after_the_reservation_is_a_full_pool() {
     let (mut w, first) = wired(h2);
     w.received(&SETTINGS).unwrap();
@@ -46,6 +47,7 @@ fn a_stream_limit_lowered_after_the_reservation_is_a_full_pool() {
 }
 
 #[test]
+#[cfg(feature = "h2")]
 fn multiplexed_uploads_track_each_request_past_the_preface() {
     let (mut w, first) = wired_with(h2, |cfg| {
         cfg.limits.h2_streams(crate::StreamCount(40)).unwrap();

@@ -49,6 +49,7 @@ fn an_expired_connection_says_goodbye_over_tls() {
     for (version, http2) in [
         (ProtocolVersion::TLSv1_2, false),
         (ProtocolVersion::TLSv1_3, false),
+        #[cfg(feature = "h2")]
         (ProtocolVersion::TLSv1_3, true),
     ] {
         let own = ServerCertificate::loopback(&["localhost"]);
@@ -72,16 +73,20 @@ fn an_expired_connection_says_goodbye_over_tls() {
         let client = BlockingClient::try_new(Config {
             connector: Arc::new(Direct(TlsPolicy::with_trust(own.trust()))),
             addresses: [("localhost", address)].try_into().unwrap(),
+            #[cfg(feature = "h2")]
             protocol: if http2 {
                 ProtocolPolicy::NegotiateHttp2OverTls
             } else {
                 ProtocolPolicy::Http1
             },
+            #[cfg(not(feature = "h2"))]
+            protocol: ProtocolPolicy::Http1,
             idle_pool: Some(IdlePool {
                 timeout: straumr_base::time::Timeout::After(NonZeroDuration::new(IDLE).unwrap()),
                 max_per_host: NonZeroUsize::MIN,
             }),
             // Nor does anything else happen on it meanwhile.
+            #[cfg(feature = "h2")]
             ping_interval: straumr_base::time::Timeout::Off,
             clock: Some(clock.handle()),
             ..Config::default()

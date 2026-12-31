@@ -34,6 +34,14 @@ Left out, on purpose:
   adapter in `straumr-diagnostics`, which `diagnostic-facade-owner` guards.
 
 The workspace check reads Cargo metadata for all targets, including optional dependencies.
+The workspace check follows production feature forwards for each published crate
+with every feature except `h2` enabled (also omitting the client's `default` bundle).
+None may turn on HTTP/2 in a dependency. The `http1` sweep runs the engines and
+both drivers without the dual-protocol tools that would unify features.
+It requires a test from each crate that only exists with HTTP/2 off.
+The `server-h2-http1-client` sweep also checks that enabling the engine through
+the server leaves a client without `h2` usable.
+
 Outside tests, `straumr-http-core` may use only `straumr-base` from the family, and base has
 no family dependencies. The `http-core-without-host` rule checks the full production and
 build graph for a path to host. Tests can use the shared manual clock and socket peers.

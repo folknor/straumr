@@ -14,8 +14,8 @@ use straumr_http::model::{
 };
 use straumr_http::telemetry::Event;
 use straumr_http::{
-    Client, Config, Connect, ConnectStage, Connector, ErrorKind, ProtocolPolicy, Request, Resolve,
-    Resolver, Target, socket::DialError,
+    Client, Config, Connect, ConnectStage, Connector, ErrorKind, Request, Resolve, Resolver,
+    Target, socket::DialError,
 };
 use straumr_test_support::process_events;
 use straumr_test_support::{ClosedPort, HandClock, join_woken, patience, woken_within};
@@ -51,6 +51,7 @@ straumr_test_support::isolated_test!(a_dial_is_told_by_the_number_that_its_calle
 async fn exercise() {
     let _capture = process_events::listen();
     every_address_refuses().await;
+    #[cfg(feature = "h2")]
     a_failure_that_two_share().await;
     a_dial_that_is_given_up().await;
     an_origin_that_makes_room().await;
@@ -113,11 +114,12 @@ fn failing() -> Arc<Fails> {
     })
 }
 
+#[cfg(feature = "h2")]
 async fn a_failure_that_two_share() {
     let connector = failing();
     let client = client(|config| {
         config.connector = Arc::<Fails>::clone(&connector);
-        config.protocol = ProtocolPolicy::Http2PriorKnowledgeOnHttp;
+        config.protocol = straumr_http::ProtocolPolicy::Http2PriorKnowledgeOnHttp;
     });
     let (one, two, ()) = join_woken!(
         client.send(get("http://a.test/1")),

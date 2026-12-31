@@ -111,6 +111,7 @@ pub(crate) fn request_cost(
     control_cost(limits, method.saturating_add(target).saturating_add(12))
 }
 
+#[cfg(feature = "h2")]
 pub(crate) fn response_cost(limits: &Limits) -> Result<usize, crate::OverLimit> {
     // Three digits and the minimum envelope of a status line.
     control_cost(limits, 14)

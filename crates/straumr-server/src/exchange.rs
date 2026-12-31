@@ -84,6 +84,7 @@ pub enum HandoffRefused {
     /// The request body was still open.
     UnreadBody,
     /// HTTP/2 does not hand off the connection.
+    #[cfg(feature = "h2")]
     Http2,
 }
 
@@ -108,6 +109,7 @@ impl std::fmt::Display for HandoffRefused {
             Self::Unexpected => "connection takeover requires a switching response",
             Self::WrongDriver => "connection takeover requires another driver",
             Self::UnreadBody => "connection takeover requires a fully read request",
+            #[cfg(feature = "h2")]
             Self::Http2 => "HTTP/2 does not support connection takeover",
         })
     }
@@ -148,17 +150,17 @@ pub(crate) enum HeadFailure {
 #[derive(Clone, Copy)]
 pub(crate) enum Protocols {
     Http1,
-    #[cfg(any(feature = "web", all(feature = "tls", feature = "tokio")))]
+    #[cfg(feature = "h2")]
     Both,
 }
 #[cfg(feature = "web")]
 impl Protocols {
-    pub fn web(http2: Option<crate::web::Http2>) -> Self {
-        if http2.is_some() {
-            Self::Both
-        } else {
-            Self::Http1
+    pub fn web(_config: &crate::web::Config) -> Self {
+        #[cfg(feature = "h2")]
+        if _config.http2.is_some() {
+            return Self::Both;
         }
+        Self::Http1
     }
 }
 
@@ -807,6 +809,7 @@ impl UploadState {
     }
     /// For an exchange whose two directions have nothing to do with each other:
     /// whoever has the body can go on reading while the answer is sent.
+    #[cfg(any(feature = "h2", test))]
     pub fn duplex(
         framing: impl Into<straumr_http_core::BodySize>,
         total: Deadline,
@@ -822,6 +825,7 @@ impl UploadState {
     pub fn left(&self) -> Option<u64> {
         self.flow().left
     }
+    #[cfg(feature = "h2")]
     pub fn total(&self) -> Deadline {
         self.total.as_ref().map_or(Deadline::Never, |time| time.end)
     }
@@ -1000,6 +1004,7 @@ impl UploadState {
         drop(flow);
         failure
     }
+    #[cfg(feature = "h2")]
     pub fn answered(&self) -> bool {
         self.flow().answered
     }
@@ -1107,6 +1112,7 @@ mod tests {
             Cancelled::InputEnded,
             Cancelled::PeerDisconnected(io::ErrorKind::ConnectionAborted),
             Cancelled::MailboxClosed,
+            #[cfg(feature = "h2")]
             Cancelled::PeerReset(straumr_http_core::h2::ErrorCode::CANCEL),
             Cancelled::Forced,
         ] {

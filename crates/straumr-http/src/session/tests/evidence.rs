@@ -4,6 +4,7 @@ use super::*;
 /// The caller has the answer and goes on, to the target of a redirect for
 /// one. The request was sent all the same.
 #[test]
+#[cfg(feature = "h2")]
 fn a_request_is_sent_with_its_last_byte_also_when_its_exchange_is_over() {
     let (mut w, first) = wired(h2);
     w.received(&SETTINGS).unwrap();
@@ -35,6 +36,7 @@ fn a_request_is_sent_with_its_last_byte_also_when_its_exchange_is_over() {
 fn give_up(call: &mut Call) {
     call.sending = Box::pin(std::future::pending());
 }
+#[cfg(feature = "h2")]
 fn endless() -> Body {
     Body::stream(Gated(Arc::default(), b""), None)
 }
@@ -42,6 +44,7 @@ fn endless() -> Body {
 /// Its HEADERS wait in the queue, and what is still to become of them is not known
 /// before the transport has taken them or the connection is over.
 #[test]
+#[cfg(feature = "h2")]
 fn a_request_given_up_before_it_began_learns_what_became_of_it() {
     fn write(p: &Pumped) {
         p.script.0.lock().unwrap().writes = true;
@@ -143,6 +146,7 @@ fn a_request_given_up_before_it_began_learns_what_became_of_it() {
 }
 
 #[test]
+#[cfg(feature = "h2")]
 fn a_request_begins_with_the_first_byte_of_its_own() {
     for (body, whole) in [(Body::bytes("abc"), true), (endless(), false)] {
         let (mut w, call, ahead) = departed(body);
@@ -180,6 +184,7 @@ fn a_request_begins_with_the_first_byte_of_its_own() {
 }
 /// A request that was given up with all of it in the queue, and how many bytes are
 /// before it.
+#[cfg(feature = "h2")]
 fn departed(body: Body) -> (Wired<http2::H2Engine>, Call, usize) {
     let (mut w, first) = wired(h2);
     let mut call = w.queue(first, Deadline::Never, body);
@@ -244,6 +249,7 @@ fn a_request_with_an_answer_is_never_unprocessed() {
 /// Whoever gave up on the answer still learns that the peer refused, or
 /// that there was a response, even if nothing of the request had gone out.
 #[test]
+#[cfg(feature = "h2")]
 fn what_is_known_of_a_request_does_not_wait_for_its_end() {
     // RST_STREAM with REFUSED_STREAM, and an interim head before it.
     let refusal = [0, 0, 4, 3, 0, 0, 0, 0, 1, 0, 0, 0, 7];

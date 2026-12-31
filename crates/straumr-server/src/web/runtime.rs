@@ -33,11 +33,13 @@
 //!     server.tcp(listener, stop).await
 //! }
 //! ```
+#[cfg(feature = "h2")]
+use super::h2;
+
 use super::{
     App, Config, ContextInfo, Handoff, Peer, Reader, Resources, Threads, Upgrade, Upgraded, Whose,
     ahead::Ahead,
     drive::{self, Wire},
-    h2,
     quiet::{Patience, Wait as QuietWait},
     reply::TokioTakeover,
 };
@@ -137,18 +139,24 @@ pub(super) fn evict_idle_connection() {
 /// to, whether its requests can have tasks of their own.
 trait Owner {
     type Handoff;
-    fn takes(upgrade: Upgrade) -> Result<Self::Handoff, Upgrade>;
+    fn takes(&self, upgrade: Upgrade) -> Result<Self::Handoff, Upgrade>;
+    #[cfg(feature = "h2")]
     fn shared(&self) -> Option<h2::Shared>;
 }
 /// That of a listener. It has nobody to give a state to.
-impl Owner for h2::Shared {
+#[cfg(feature = "h2")]
+use h2::Shared as ListenerOwner;
+#[cfg(not(feature = "h2"))]
+struct ListenerOwner;
+impl Owner for ListenerOwner {
     type Handoff = TokioTakeover;
-    fn takes(upgrade: Upgrade) -> Result<TokioTakeover, Upgrade> {
+    fn takes(&self, upgrade: Upgrade) -> Result<TokioTakeover, Upgrade> {
         match upgrade {
             Upgrade::Tokio(session) => Ok(session),
             other => Err(other),
         }
     }
+    #[cfg(feature = "h2")]
     fn shared(&self) -> Option<h2::Shared> {
         Some(self.clone())
     }
@@ -157,12 +165,13 @@ impl Owner for h2::Shared {
 struct Caller;
 impl Owner for Caller {
     type Handoff = Box<dyn Any + Send>;
-    fn takes(upgrade: Upgrade) -> Result<Self::Handoff, Upgrade> {
+    fn takes(&self, upgrade: Upgrade) -> Result<Self::Handoff, Upgrade> {
         match upgrade {
             Upgrade::State(state) => Ok(state),
             other => Err(other),
         }
     }
+    #[cfg(feature = "h2")]
     fn shared(&self) -> Option<h2::Shared> {
         None
     }
@@ -541,9 +550,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin, O: Owner> Wire for Socket<'_, S, O> {
         })
         .await
     }
+    #[cfg(feature = "h2")]
     fn multiplexes(&self) -> bool {
         true
     }
+    #[cfg(feature = "h2")]
     fn multiplex(self, start: h2::Start<'_>) -> impl Future<Output = Result<(), Failed>> {
         h2::serve(Line::new(self), start)
     }
@@ -551,7 +562,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin, O: Owner> Wire for Socket<'_, S, O> {
         Some(&mut self.inlet.ahead)
     }
     fn takes(&self, upgrade: Upgrade) -> Result<O::Handoff, Upgrade> {
-        O::takes(upgrade)
+        self.owner.takes(upgrade)
     }
 }
 impl<S: AsyncRead + AsyncWrite + Unpin, O> drive::Sources for Socket<'_, S, O> {
@@ -599,11 +610,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin, O> drive::Sources for Socket<'_, S, O> {
 }
 /// The socket of an HTTP/2 connection, with what it waits for besides. Waiters
 /// for a notification keep their place in the queue only while they live.
+#[cfg(feature = "h2")]
 struct Line<'p, S, O> {
     socket: Socket<'p, S, O>,
     evicted: Pin<Box<dyn Future<Output = ()> + Send>>,
     alarm: Alarm,
 }
+#[cfg(feature = "h2")]
 impl<'p, S, O> Line<'p, S, O> {
     fn new(socket: Socket<'p, S, O>) -> Self {
         let wake = Arc::clone(&socket.wake);
@@ -617,10 +630,12 @@ impl<'p, S, O> Line<'p, S, O> {
 }
 /// What is left of the line once HTTP/2 has let go of the stream. Work on the requests can go
 /// on, and has the place of the connection for as long.
+#[cfg(feature = "h2")]
 struct Ashore {
     stop: Stopped,
     alarm: Alarm,
 }
+#[cfg(feature = "h2")]
 impl h2::Stay for Ashore {
     fn poll_wait(&mut self, cx: &mut Context<'_>, end: Deadline) -> Poll<()> {
         self.alarm.poll_until(cx, end)
@@ -633,6 +648,7 @@ impl h2::Stay for Ashore {
 /// The connection has a bound of its own on how long it goes on. The budget of
 /// its task may be used up by a request that is polled before the socket, every
 /// time.
+#[cfg(feature = "h2")]
 fn unbudgeted<T>(
     cx: &mut Context<'_>,
     poll: impl FnMut(&mut Context<'_>) -> Poll<io::Result<T>>,
@@ -640,6 +656,7 @@ fn unbudgeted<T>(
     let polled = std::pin::pin!(tokio::task::unconstrained(poll_fn(poll))).poll(cx);
     straumr_host::poll_again(polled, cx).map(crate::time::step)
 }
+#[cfg(feature = "h2")]
 impl<S: AsyncRead + AsyncWrite + Unpin, O: Owner> h2::Stay for Line<'_, S, O> {
     fn poll_wait(&mut self, cx: &mut Context<'_>, end: Deadline) -> Poll<()> {
         self.alarm.poll_until(cx, end)
@@ -648,6 +665,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin, O: Owner> h2::Stay for Line<'_, S, O> {
         Pin::new(&mut self.socket.stop).poll(cx)
     }
 }
+#[cfg(feature = "h2")]
 impl<'p, S: AsyncRead + AsyncWrite + Unpin, O: Owner> h2::Link for Line<'p, S, O> {
     type Wire = Socket<'p, S, O>;
     type Left = Ashore;
@@ -1051,6 +1069,7 @@ impl Server {
         // the stop is told, also to workers that outlive the tasks. Then those go.
         let mut tasks = Tasks::default();
         // Closed once no request has a task any more.
+        #[cfg(feature = "h2")]
         let (alive, requests) = async_channel::bounded(1);
         let numbers = crate::admission::ListenerNumbers::new(self.listener, listeners.len())?;
         let on = numbers.iter().zip(&listeners);
@@ -1122,10 +1141,11 @@ impl Server {
                 clock: Arc::clone(&clock),
                 budget: self.admission.handshake_timeout,
                 #[cfg(feature = "tls")]
-                protocols: crate::exchange::Protocols::web(cfg.http2),
+                protocols: crate::exchange::Protocols::web(&cfg),
             };
             let accept = Arc::clone(&accept);
             let threads = Threads::clone(&threads);
+            #[cfg(feature = "h2")]
             let alive = alive.clone();
             let tcp = self.config.transport.tcp;
             tasks.spawn(whose.clone(), events, async move {
@@ -1167,7 +1187,10 @@ impl Server {
                             tcp: Below::of(beside),
                             life: life.clone(),
                             wake,
-                            owner: h2::Shared {
+                            #[cfg(not(feature = "h2"))]
+                            owner: ListenerOwner,
+                            #[cfg(feature = "h2")]
+                            owner: ListenerOwner {
                                 app: Arc::clone(&app),
                                 alive,
                             },
@@ -1232,7 +1255,9 @@ impl Server {
         while tasks.join_next().await {}
         // Those of HTTP/2 were told to end with their connections. Whoever waits
         // for the server may take away what they use.
+        #[cfg(feature = "h2")]
         drop(alive);
+        #[cfg(feature = "h2")]
         let _closed = requests.recv().await;
         // Path cleanup runs beside the drain. Waiting for it earlier could
         // delay aborting tasks whose drain budget is already spent.

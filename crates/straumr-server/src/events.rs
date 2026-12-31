@@ -929,6 +929,7 @@ pub(crate) struct Whose {
 }
 impl Whose {
     #[cfg(feature = "web")]
+    #[cfg(feature = "h2")]
     pub(crate) fn on_stream(&self, number: crate::StreamId) -> Self {
         Self {
             stream: Some(number),

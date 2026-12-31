@@ -326,7 +326,7 @@ impl DialTicket {
         let id = self.connection();
         self.replace(id)
     }
-    #[cfg(all(test, feature = "tokio"))]
+    #[cfg(all(test, feature = "tokio", feature = "h2"))]
     fn connected(
         self,
         transport: Transport,
@@ -336,7 +336,7 @@ impl DialTicket {
         let (slot, ticket) = self.split();
         ticket.ready(slot.grant()?).connected(transport, cfg, clock)
     }
-    #[cfg(all(test, feature = "tokio"))]
+    #[cfg(all(test, feature = "tokio", feature = "h2"))]
     fn failed(self, error: Error) -> Error {
         let (slot, ticket) = self.split();
         drop(slot);
@@ -821,4 +821,5 @@ enum Decision {
 }
 
 #[cfg(all(test, feature = "tokio"))]
+#[cfg(feature = "h2")]
 mod tests;

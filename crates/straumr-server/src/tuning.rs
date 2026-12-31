@@ -189,13 +189,17 @@ pub(crate) mod web {
 
     /// Bytes to have ready for the socket at once: four blocks, each with the header of its
     /// frame. Without room for those, the end of the last block would take a round of its own.
+    #[cfg(feature = "h2")]
     pub(crate) const OUTPUT: u32 = 4 * (16 * 1024 + 9);
+    #[cfg(feature = "h2")]
     const _: () = assert!(OUTPUT as usize == 4 * (super::BLOCK + crate::h2::frame::HEADER_LEN));
     /// How much is kept of the uploads that came in whole before their clients have
     /// cancelled them, for the handlers that go on. The engine has given their share
     /// of the connection's window back by then, so nothing else bounds them together.
+    #[cfg(feature = "h2")]
     /// One alone is always kept: the window of its stream has bounded it.
     pub(crate) const KEPT_UPLOADS: usize = 1024 * 1024;
+    #[cfg(feature = "h2")]
     /// How often one poll of the connection goes round before others get a turn.
     pub(crate) const ROUNDS: usize = 32;
 
@@ -304,4 +308,5 @@ pub(crate) const ZSTD_OUTPUT: usize = 16 * 1024;
     feature = "multipart",
     feature = "compression"
 ))]
+#[cfg(feature = "h2")]
 mod guide;

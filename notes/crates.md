@@ -21,7 +21,7 @@ The edges are direct dependencies of the published code. In brackets is the feat
 | `straumr-tls` | TLS 1.2 and 1.3, streams, the ureq connector as a feature | ~30.5k / 42.5k | base, diagnostics, host, crypto, pki | dial, http, proxy, ws [tls], server [tls] |
 | `straumr-http-core` | Grammar of HTTP and the sans-IO engines, HTTP/2 as the feature `h2` | 28k / 18.6k, without `h2` ~16.4k / 6k | base | dial, http, proxy, ws, server, web |
 | `straumr-dial` | From an origin to a connected, secured transport: lookup, race, TLS policy, connectors and what they agree on | ~5k / 3k | base, diagnostics, host, pki, tls, http-core | http, proxy, ws [dial] |
-| `straumr-http` | HTTP client | ~14.5k / 12k | base, diagnostics, host, tls, http-core with `h2`, dial | proxy [pac] |
+| `straumr-http` | HTTP client | ~14.5k / 12k | base, diagnostics, host, tls, http-core [h2], dial | proxy [pac] |
 | `straumr-proxy` | Proxy discovery, logins and tunnels | 25.5k / 13.3k | base, diagnostics, host, crypto, tls, http-core, dial; pki [pac, system-trust]; http [pac] | none |
 | `straumr-ws` | WebSocket engine and drivers | 20.9k / 5.1k | base, diagnostics, host, crypto, http-core; tls [tls]; dial [dial] | none |
 | `straumr-server` | Executes HTTP: listeners, admission, exchanges, TLS, bodies, workers, the callback server and the stub | ~30k / 16k | base, diagnostics, host, http-core, its `h2` as [h2]; crypto, pki, tls [tls] | web |
@@ -86,10 +86,11 @@ of `error`, `reason`, `model`, `telemetry` that is about connecting, and from `s
   would bring the HTTP client back.
 - TLS is always there in dial. All three users want it, and offers, evidence and connectors are made of it. The roots stay features.
 
-**http-core**: `h2/` (11.6k / 12.6k) becomes a feature. It is the only part that names `straumr_base::time`. `error.rs`, `limits.rs`, `tuning.rs` and
-`http_types.rs` name it from outside. http takes it always, server by a feature. ws, dial and proxy without `pac` do without.
-In a build that has the HTTP client too it is on for all, so the gate has to build the others alone. A server without it must not offer
-HTTP/2 in TLS either (`Protocol::PREFERRED`, `Acceptor::accept_http2`).
+**http-core**: `h2` now gates framing, HPACK and both engines. The client forwards it
+by default and the server opts in. The connector alone, ws and proxy need none of it.
+HTTP/1.1 still recognises the preface and refuses h2c. Field size accounting belongs
+to the shared message layer. The `http1` sweep tests both drivers in isolation from
+tools and test peers that ask for both protocols.
 
 **web** gets from `straumr-server` the application half of `web/` and `router.rs`. Server keeps the drivers, HTTP/2, `park`, `outbox`, `Threads`
 and the pools of workers. `Concurrency` and its queues are policy and go to web, which needs the
@@ -149,7 +150,7 @@ and scripts. `scripts/check_release.py`, `check_tls_evidence.py`, `check_vectors
 
 1. Done. Wiping and entropy to base, sftp off crypto.
 2. Done. Vocabulary of time to base, the rest into host, including DNS for now.
-3. Feature `h2` in http-core. The connector half of http names codes of HTTP/2 in `error.rs`, so ws and proxy gain only if that is cut here, or with step 5.
+3. Done. Feature `h2` in http-core and both drivers, including connector errors and ALPN.
 4. pki: divide registry, errors, telemetry and `Finalizer` inside of tls, then move.
 5. dial: divide `error`, `reason`, `model`, `telemetry` inside of http, then move, with DNS from host. ws and proxy change over.
 6. server and web: the service contract inside of the crate first, with the router and the application half on it. Then move.

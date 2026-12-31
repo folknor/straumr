@@ -696,7 +696,7 @@ impl App {
     /// Over HTTP/2 an upload whose call waits does not count against the window that
     /// all requests of its connection share, so that those that have places get
     /// theirs. It can take up as much memory as the window of its stream
-    /// (`stream_window` of [`Http2::limits`](super::Http2::limits)), and there are
+    /// (`stream_window` of `Http2::limits`), and there are
     /// never more of these than the limit has places and lets wait.
     ///
     /// Offloaded calls also count against [`max_workers`](Self::max_workers),

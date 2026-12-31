@@ -449,6 +449,7 @@ async fn a_client_that_takes_each_event_has_the_time_anew_for_the_next() {
 
 /// The time of the connection is up while nothing is asked of it, or while a head is on its way.
 #[tokio::test]
+#[cfg(feature = "h2")]
 async fn a_connection_that_expires_while_nothing_is_asked_has_not_failed() {
     use crate::FailureCause;
     use crate::h2::conn::{ClientConn, Config as Http2Config};
@@ -524,6 +525,7 @@ async fn a_connection_that_expires_while_nothing_is_asked_has_not_failed() {
 /// Two of them look at the clock, the read and whoever has the time of the whole connection. It does
 /// not matter which of their looks is the first that finds it up.
 #[tokio::test]
+#[cfg(feature = "h2")]
 async fn an_idle_connection_has_not_failed_whoever_finds_its_time_up() {
     use crate::h2::conn::{ClientConn, Config as Http2Config};
     let silent = ClientConn::new(Http2Config::default()).output().to_vec();
@@ -777,6 +779,7 @@ async fn no_request_is_served_once_the_stop_is_there() {
 /// Two requests come in one read, and the stop with the nth look at the clock after that. A
 /// request that the connection comes to later is refused, also behind one that it has taken.
 #[tokio::test]
+#[cfg(feature = "h2")]
 async fn no_http2_request_is_taken_once_the_stop_is_there() {
     use crate::{
         BodyLimit, FinalStatus, Method, Response,
@@ -914,6 +917,7 @@ fn a_stop_hides_no_deadline_but_that_of_a_wait() {
 /// The line of an HTTP/2 connection asks to be called again after an
 /// interruption, and passes none on.
 #[tokio::test]
+#[cfg(feature = "h2")]
 async fn an_interruption_is_no_error_to_http2() {
     use h2::Link as _;
     /// Every other call is interrupted.
@@ -992,6 +996,7 @@ async fn an_interruption_is_no_error_to_http2() {
 /// The clock wakes the line after selection under the registry lock and
 /// before the listener has called the selected connection's notification.
 #[tokio::test]
+#[cfg(feature = "h2")]
 async fn h2_eviction_is_visible_before_notification() {
     use h2::Link as _;
     let info = ContextInfo::default();

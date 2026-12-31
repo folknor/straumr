@@ -1224,6 +1224,7 @@ async fn a_unix_client_that_reads_no_more_is_found_without_any_timeout() {
     use straumr_server::{FailureCause, FinalStatus, ListenerEvent, Method, Phase};
     const PLAIN: &[u8] = b"GET /large HTTP/1.1\r\nHost: a\r\n\r\n";
     // With windows that never fill: of a stream by the settings, then of the connection.
+    #[cfg(feature = "h2")]
     const HTTP2: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\
         \0\0\x06\x04\0\0\0\0\0\0\x04\x7f\xff\xff\xff\
         \0\0\x04\x08\0\0\0\0\0\x7f\xff\0\0\
@@ -1233,6 +1234,7 @@ async fn a_unix_client_that_reads_no_more_is_found_without_any_timeout() {
     let upgrade = format!("{UPGRADE}\r\n");
     for (request, phase, cause) in [
         (PLAIN, Phase::Response, FailureCause::Transport),
+        #[cfg(feature = "h2")]
         (HTTP2, Phase::Response, FailureCause::Transport),
         (
             upgrade.as_bytes(),
@@ -1252,7 +1254,10 @@ async fn a_unix_client_that_reads_no_more_is_found_without_any_timeout() {
             });
             let (tx, events) = std::sync::mpsc::sync_channel(8);
             let mut server = Server::new(app).with_events(tx);
-            server.config.http2.as_mut().unwrap().prior_knowledge = true;
+            #[cfg(feature = "h2")]
+            {
+                server.config.http2.as_mut().unwrap().prior_knowledge = true;
+            }
             server.config.transport.write_timeout = straumr_base::time::Timeout::Off;
             server.config.transport.connection_timeout = straumr_base::time::Timeout::Off;
             let path = scratch.path().join("s.sock");

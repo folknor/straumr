@@ -1,10 +1,12 @@
 #[cfg(test)]
+#[cfg(feature = "h2")]
 mod defaults;
 pub(crate) mod dial;
 mod policy;
 mod repeat;
 use straumr_http_core as h1;
 #[cfg(test)]
+#[cfg(feature = "h2")]
 use straumr_http_core::h2;
 pub(crate) mod pool;
 
@@ -46,6 +48,7 @@ mod config;
 mod response;
 mod timing;
 #[cfg(all(test, feature = "tokio"))]
+#[cfg(feature = "h2")]
 use call::Connecting;
 pub(crate) use config::Settings;
 pub use config::{

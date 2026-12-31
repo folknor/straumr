@@ -1,5 +1,7 @@
 //! Conversion between borrowed wire fields and the owned HTTP API.
-use crate::{HeaderField, Headers, Status, h2::hpack::HeaderList};
+#[cfg(feature = "h2")]
+use crate::h2::hpack::HeaderList;
+use crate::{HeaderField, Headers, Status};
 use http::{
     HeaderMap, HeaderName, HeaderValue,
     header::{InvalidHeaderName, InvalidHeaderValue},
@@ -139,12 +141,14 @@ impl TryFrom<Headers<'_>> for HeaderMap {
 
 /// Copy regular fields only. The connection engine validates pseudo-fields
 /// separately and exposes their values on the corresponding event.
+#[cfg(feature = "h2")]
 impl TryFrom<crate::h2::hpack::CompleteSection<'_>> for HeaderMap {
     type Error = HeaderMapError;
     fn try_from(fields: crate::h2::hpack::CompleteSection<'_>) -> Result<Self, Self::Error> {
         collect(fields.iter())
     }
 }
+#[cfg(feature = "h2")]
 impl TryFrom<&HeaderList> for HeaderMap {
     type Error = HeaderMapError;
     fn try_from(fields: &HeaderList) -> Result<Self, Self::Error> {
@@ -175,6 +179,7 @@ mod tests {
         }
     }
     #[test]
+    #[cfg(feature = "h2")]
     fn map_errors_count_input_positions_including_pseudo_fields() {
         let mut fields = HeaderList::new(200);
         assert!(fields.push(HeaderField::new(b":status", b"200")));
@@ -184,6 +189,7 @@ mod tests {
         assert!(!format!("{err:?} {err}").contains("secret"));
     }
     #[test]
+    #[cfg(feature = "h2")]
     fn regular_fields_keep_order_and_sensitivity_and_never_truncate() {
         let mut list = HeaderList::new(256);
         assert!(list.push(HeaderField::new(b":status", b"200")));

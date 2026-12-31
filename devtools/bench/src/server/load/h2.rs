@@ -11,7 +11,7 @@ use std::task::Poll;
 use std::time::Instant;
 use straumr_http_core::H2_PREFACE;
 use straumr_http_core::h2::frame::INITIAL_HEADER_TABLE_SIZE;
-use straumr_http_core::h2::hpack::{Decoder, FIELD_OVERHEAD, HeaderList};
+use straumr_http_core::h2::hpack::{Decoder, HeaderList};
 use tokio::io::{AsyncWriteExt as _, ReadBuf};
 
 /// What a connection has for the replies: of one stream, and of all together. As
@@ -179,7 +179,7 @@ impl H2 {
         // even one of these entries is evicted, the next block is invalid.
         let table: usize = literal
             .iter()
-            .map(|(_, name, value)| FIELD_OVERHEAD + name.len() + value.len())
+            .map(|(_, name, value)| straumr_http_core::FIELD_OVERHEAD + name.len() + value.len())
             .sum();
         if table as u64 > u64::from(INITIAL_HEADER_TABLE_SIZE) {
             return Err(format!("request needs {table} bytes of HPACK table space"));

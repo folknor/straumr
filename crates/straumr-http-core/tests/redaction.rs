@@ -10,17 +10,20 @@
 //! The tests format the same thing twice, with two markers of one length in
 //! the same place. Whatever form a leak takes, the two outputs differ.
 
-use straumr_http_core::Scheme;
+#[cfg(feature = "h2")]
 use straumr_http_core::h2::{
+    ErrorCode,
     conn::{self, Event, RequestMarks, RequestParts},
     frame::{self, Frame, FrameType, StreamId},
     hpack::{Decoder, Encoder, HeaderList},
 };
 use straumr_http_core::{
-    ClientConn, ClientEvent, FieldSpan, FinalStatus, HeaderField, Limits, Method, OriginForm,
-    OutgoingBody, Request, Response, ResponseHeadRef, ServerConn, ServerEvent, h2::ErrorCode,
-    parse_request_head, parse_response_head,
+    ClientConn, ClientEvent, FieldSpan, FinalStatus, HeaderField, Limits, Method, OutgoingBody,
+    Request, Response, ResponseHeadRef, ServerConn, ServerEvent, parse_request_head,
+    parse_response_head,
 };
+#[cfg(feature = "h2")]
+use straumr_http_core::{OriginForm, Scheme};
 
 /// The same letters, so that Huffman coding gives them one length as well.
 const MARKS: [&str; 2] = ["Secret0189", "9810terceS"];
@@ -40,6 +43,7 @@ fn hidden(what: &str, show: impl Fn(&str) -> Vec<String>) {
     }
 }
 
+#[cfg(feature = "h2")]
 fn stream() -> StreamId {
     StreamId::new(1).unwrap()
 }
@@ -189,6 +193,7 @@ fn outgoing_messages_show_no_text() {
 /// Both ends of a connection at every step of an exchange, what they report,
 /// and the tables, which keep the values they have indexed.
 #[test]
+#[cfg(feature = "h2")]
 fn http2_connections_and_events_show_no_text() {
     hidden("exchange", |mark| {
         let mut shown = Vec::new();
@@ -268,6 +273,7 @@ fn http2_connections_and_events_show_no_text() {
 }
 
 #[test]
+#[cfg(feature = "h2")]
 fn hpack_shows_no_text() {
     hidden("hpack", |mark| {
         let mut encoder = Encoder::new(
@@ -305,11 +311,13 @@ fn hpack_shows_no_text() {
 }
 
 #[test]
+#[cfg(feature = "h2")]
 fn frames_show_no_payload() {
     hidden("frames", |mark| {
         let bytes = mark.as_bytes();
         let stream = stream();
         let settings = [0xff, 0xff, bytes[0], bytes[1], bytes[2], bytes[3]];
+        #[cfg(feature = "h2")]
         let settings = frame::Settings::from_payload(&settings).unwrap();
         let frames = [
             Frame::Data {
@@ -404,6 +412,11 @@ fn structure_names_and_lengths_are_shown() {
         format!("{:?}", HeaderField::new(b"a\nb", b"/q")),
         "<3 bytes>: <2 bytes>"
     );
+}
+
+#[cfg(feature = "h2")]
+#[test]
+fn frame_lengths_are_shown() {
     let data = Event::Data {
         stream: stream(),
         data: b"abc",
@@ -452,11 +465,14 @@ fn debug_bounds_lists_and_tokens() {
     let name = "x".repeat(4096);
     let fields = vec![(name.as_str(), &b"secret"[..]); 4096];
     let head = ResponseHeadRef::new(FinalStatus::OK, &fields, OutgoingBody::Empty);
+    #[cfg(feature = "h2")]
     let payload = [255, 255, 0xde, 0xad, 0xbe, 0xef].repeat(2000);
+    #[cfg(feature = "h2")]
     let settings = frame::Settings::from_payload(&payload).unwrap();
-    for text in both(&head)
-        .into_iter()
-        .chain(both(&settings))
+    let shown = both(&head).into_iter();
+    #[cfg(feature = "h2")]
+    let shown = shown.chain(both(&settings));
+    for text in shown
         .chain(both(&straumr_http_core::UpgradeHeadScan::default()))
         .chain(both(&HeaderField::sensitive(b"private-name", b"value")))
     {

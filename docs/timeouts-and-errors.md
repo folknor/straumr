@@ -4,6 +4,8 @@ Conventions shared across the straumr crates, and where they differ from other
 Rust networking stacks. For the full error contract that binds every crate, see
 [the error model](../reference/error-model.md).
 
+HTTP/2 settings and stream errors below require the `h2` feature of the crate in question.
+
 ## Setting a time limit
 
 Use `straumr_base::time::Timeout::Off` to turn a timer off. Every

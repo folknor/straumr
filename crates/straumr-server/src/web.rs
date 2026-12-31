@@ -3,8 +3,8 @@
 //! Unknown-length replies use chunked framing for HTTP/1.1. For HTTP/1.0
 //! the connection closes to mark the end of the body.
 //!
-//! The servers speak HTTP/2 with the clients that ask for it, on TLS 1.3 or by
-//! [`Http2::prior_knowledge`], and the application is the same. gRPC needs that, and
+//! With the `h2` feature the servers speak HTTP/2 with the clients that ask for it, on TLS 1.3 or by
+//! `Http2::prior_knowledge`, and the application is the same. gRPC needs that, and
 //! the trailers of [`Reply::trailers`].
 //!
 //! Set the route limit in bytes. For an upload, stream to temporary storage
@@ -89,7 +89,9 @@ use reply::{Producer, Reader, SyncReader, Upgrade};
 pub use routes::{CollectionLimits, Route, Routes};
 pub mod blocking;
 pub(crate) mod drive;
+#[cfg(feature = "h2")]
 mod h2;
+#[cfg(feature = "h2")]
 pub use h2::Http2;
 #[cfg(unix)]
 mod local;

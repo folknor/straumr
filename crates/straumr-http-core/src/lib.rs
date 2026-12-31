@@ -1,4 +1,4 @@
-//! HTTP/2 framing, HPACK and connection engines live in [`h2`].
+//! HTTP/2 framing, HPACK and connection engines require the `h2` feature.
 //!
 //! The HTTP/1.1 message layer straumr's server and client share, without
 //! I/O: the RFC 9110 field grammar, methods, status codes, versions, header
@@ -37,6 +37,7 @@
 //! ```
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "h2")]
 pub mod h2;
 
 /// Compiles the examples of the README.
@@ -66,7 +67,7 @@ mod memchr;
 mod message;
 pub use message::ContinueState;
 mod method;
-pub use message::{BodySize, HeaderField, OutgoingBody, ResponseMessage};
+pub use message::{BodySize, FIELD_OVERHEAD, HeaderField, OutgoingBody, ResponseMessage};
 mod out;
 mod parse;
 mod preface;

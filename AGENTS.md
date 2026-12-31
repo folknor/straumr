@@ -49,10 +49,10 @@ So do not be timid:
 | `crates/straumr-family-tests` | Unpublished cross-crate integration tests, and the doctests of the examples in `docs/` |
 | `crates/straumr-crypto` | AEADs, digests, ECDH and ML-KEM, ECDSA, RSA and ML-DSA, deterministic generators, constant time and vector register wiping, keys and their DER |
 | `crates/straumr-tls` | TLS 1.2 + 1.3, X.509, trust roots, ureq connector |
-| `crates/straumr-server` | HTTP/1.1 server, web layer that speaks HTTP/2 as well, TLS listener, test stub |
+| `crates/straumr-server` | HTTP/1.1 server, web layer with optional HTTP/2 (`h2`), TLS listener, test stub |
 | `crates/straumr-ws` | WebSocket client and server, and dialing |
-| `crates/straumr-http` | HTTP/1.1 and HTTP/2 client |
-| `crates/straumr-http-core` | Shared HTTP/1.1 and HTTP/2 grammar and sans-IO engines |
+| `crates/straumr-http` | HTTP/1.1 client with HTTP/2 (`h2` by default) |
+| `crates/straumr-http-core` | Shared HTTP grammar and sans-IO engines for HTTP/1.1 and optional HTTP/2 (`h2`) |
 | `crates/straumr-proxy` | proxy discovery and tunnels |
 | `crates/straumr-sftp` | SFTP client over the system `ssh` |
 | `crates/straumr-base` | What every crate shares and has once: what `Debug` shows of a foreign error, the printing of an error with its causes, what becomes of a panic that is stopped, locks that a panic does not poison and the check of the order in which they are taken, limits that never wait, the numbers that connect events and errors, the wiping of memory, operating system randomness, Base64, the calendar, clock traits, readings, deadlines and timeouts (`Timeout::Off` disables one), and the Core Foundation bindings of macOS |

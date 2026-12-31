@@ -19,14 +19,14 @@ straumr-crypto.workspace = true
 straumr-tls = { workspace = true, features = ["futures-io", "tokio"] }
 straumr-host = { workspace = true, features = ["stream"] }
 futures-io.workspace = true
-straumr-http-core = { workspace = true, features = ["client"] }
+straumr-http-core = { workspace = true, features = ["h2", "client"] }
 straumr-proxy.workspace = true
 straumr-sftp.workspace = true
-straumr-server = { workspace = true, features = ["compression", "form", "json", "multipart", "tokio"] }
+straumr-server = { workspace = true, features = ["h2", "compression", "form", "json", "multipart", "tokio"] }
 straumr-test-http1.workspace = true
 straumr-test-support.workspace = true
 zlib-rs.workspace = true
-straumr-http = { workspace = true, features = ["tokio", "high-level-client"] }
+straumr-http = { workspace = true, features = ["h2", "tokio", "high-level-client"] }
 tokio = { workspace = true, features = ["rt"] }
 futures-lite.workspace = true
 crc32fast.workspace = true

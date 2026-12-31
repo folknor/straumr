@@ -27,6 +27,7 @@ impl History {
     }
 
     #[cfg(test)]
+    #[cfg(feature = "h2")]
     pub(crate) fn after_redirect(progress: Arc<session::Progress>) -> Error {
         let mut call = Self::new(url::Origin::new_opaque());
         call.progress = Some(progress);

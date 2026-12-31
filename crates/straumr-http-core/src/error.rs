@@ -1,13 +1,11 @@
 //! HTTP rules and errors reported by parsers and writers.
-use crate::{
-    HeaderMapError, InvalidLimit, LimitKind, OverLimit,
-    fields::ReservedHeader,
-    h2::{
-        FrameError,
-        conn::{ConnError, Malformed, PeerGoAway, Rejection, ResetCause, SendError, StreamError},
-        hpack::HpackError,
-    },
+#[cfg(feature = "h2")]
+use crate::h2::{
+    FrameError,
+    conn::{ConnError, Malformed, PeerGoAway, Rejection, ResetCause, SendError, StreamError},
+    hpack::HpackError,
 };
+use crate::{HeaderMapError, InvalidLimit, LimitKind, OverLimit, fields::ReservedHeader};
 use std::{error::Error, fmt};
 use straumr_base::Known;
 
@@ -15,10 +13,15 @@ use straumr_base::Known;
 /// is in them is numbers and names of our own.
 #[doc(hidden)]
 pub fn known<'a>(error: &'a (dyn Error + 'static)) -> Option<Known<'a>> {
-    straumr_base::plain!(error;
-        HttpRule, OverLimit, ParseError, FieldRule, UsageError, ReservedHeader, HeaderMapError, InvalidLimit,
+    #[cfg(feature = "h2")]
+    if let Some(known) = straumr_base::plain!(error;
         ConnError, Malformed, PeerGoAway, Rejection, ResetCause, SendError, StreamError,
         FrameError, HpackError,
+    ) {
+        return Some(known);
+    }
+    straumr_base::plain!(error;
+        HttpRule, OverLimit, ParseError, FieldRule, UsageError, ReservedHeader, HeaderMapError, InvalidLimit,
     )
 }
 
@@ -440,6 +443,7 @@ pub enum InvalidState {
     AlreadyResponding,
     IncompleteUpgrade,
     /// HTTP/2 has no 101 and a successful CONNECT requires a tunnel.
+    #[cfg(feature = "h2")]
     Http2HandOff,
     UpgradeNeeds101Or426,
     MissingUpgrade,
@@ -459,6 +463,7 @@ impl fmt::Display for InvalidState {
             Self::NoRequest => "no request to respond to",
             Self::ConnectionGone => "the connection is closed or upgraded",
             Self::AlreadyResponding => "a response was already started",
+            #[cfg(feature = "h2")]
             Self::Http2HandOff => "HTTP/2 forbids 101 and requires a tunnel for successful CONNECT",
             Self::IncompleteUpgrade => "a switch needs a complete upgrade or CONNECT request",
             Self::MissingUpgrade => "status 101 or 426 requires an upgrade protocol",
@@ -626,6 +631,7 @@ mod tests {
         UsageError::InvalidState(InvalidState::ConnectionGone),
         UsageError::InvalidState(InvalidState::AlreadyResponding),
         UsageError::InvalidState(InvalidState::IncompleteUpgrade),
+        #[cfg(feature = "h2")]
         UsageError::InvalidState(InvalidState::Http2HandOff),
         UsageError::InvalidState(InvalidState::UpgradeNeeds101Or426),
         UsageError::InvalidState(InvalidState::InactiveResponse),

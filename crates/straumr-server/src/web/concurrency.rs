@@ -217,7 +217,7 @@ impl Concurrency {
     /// [`acquire`](Self::acquire) for synchronous code, which waits on its
     /// thread. That may not be the one that whoever has a place needs to go on.
     /// A request body that is kept meanwhile holds up the others of its HTTP/2
-    /// connection, see [`Http2`](super::Http2).
+    /// connection, see `Http2`.
     ///
     /// # Errors
     ///

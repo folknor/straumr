@@ -11,6 +11,15 @@ compiler comes first. After that each crate has what replaces what, and what els
 
 ### Behaviour to look at first
 
+**HTTP/2**
+
+- Enable `h2` on `straumr-server` to keep HTTP/2 on web listeners. It enables
+  `web`. Without it, TLS acceptors reject configurations that name `h2`.
+- `straumr-http` includes `h2` by default. Add it explicitly if disabling defaults
+  and using HTTP/2 policies, settings or stream errors. The default policy stays HTTP/1.1.
+- Direct users of `straumr-http-core::h2` need the `h2` feature. The field size
+  surcharge is now `straumr_http_core::FIELD_OVERHEAD`.
+
 **Timeouts**
 
 - `Duration::MAX` no longer turns a time limit off: every `Timeout::After` is finite. `Timeout::Off` is the one way to

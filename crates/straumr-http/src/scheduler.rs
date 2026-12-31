@@ -514,7 +514,7 @@ pub(crate) fn shares(
     preferred: crate::Protocol,
     live: impl Iterator<Item = crate::Protocol>,
 ) -> bool {
-    preferred == crate::Protocol::Http2 && !fell_back(live)
+    preferred != crate::Protocol::Http1 && !fell_back(live)
 }
 pub(crate) fn fell_back(mut live: impl Iterator<Item = crate::Protocol>) -> bool {
     live.any(|p| p == crate::Protocol::Http1)

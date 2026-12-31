@@ -146,14 +146,14 @@ fn owed(allowed: Duration, took: Duration) -> Duration {
     PAUSE.min(allowed).saturating_sub(took)
 }
 
-#[cfg(feature = "web")]
+#[cfg(any(feature = "h2", all(feature = "web", feature = "tokio")))]
 /// A pending link has arranged a wake. An interruption needs another turn now.
 pub(crate) enum Step<T> {
     Done(T),
     Interrupted,
 }
 
-#[cfg(feature = "web")]
+#[cfg(any(feature = "h2", all(feature = "web", feature = "tokio")))]
 pub(crate) fn step<T>(result: Result<T, impl Into<Halt>>) -> Transfer<Step<T>> {
     match result.map_err(Into::into) {
         Ok(t) => Ok(Step::Done(t)),

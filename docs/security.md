@@ -185,7 +185,9 @@ limits.
 ### HTTP/2 negotiation and limits
 See the [HTTP/2 engine defaults](timeouts-and-errors.md#straumr-http-core) for the limits shared by both roles.
 
-The web listeners in `straumr-server` enable HTTP/2 by default. Set
+The `h2` feature is on by default in `straumr-http` and off in `straumr-server`.
+Without it the HTTP drivers offer only `http/1.1` in ALPN and a server configuration
+naming `h2` is rejected. With it the web listeners enable HTTP/2 by default. Set
 `web::Config::http2` to `None` to disable it. The blocking helper
 `web::serve_connection` always speaks HTTP/1.1.
 

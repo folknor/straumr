@@ -76,11 +76,11 @@ fn upload(client: &straumr_http::BlockingClient) -> straumr_http::Result<()> {
 }
 ```
 
-Async HTTP/2 request with the optional `tokio` feature (requires a Tokio runtime
+Async HTTP/2 request with `tokio` and `h2` (requires a Tokio runtime
 with IO and time drivers enabled):
 
 ```rust,no_run
-# #[cfg(feature = "tokio")]
+# #[cfg(all(feature = "tokio", feature = "h2"))]
 async fn fetch() -> straumr_http::Result<()> {
     use straumr_http::{Client, Config, Method, ProtocolPolicy, Request};
     let client = Client::try_tokio(Config {
@@ -101,6 +101,7 @@ async fn fetch() -> straumr_http::Result<()> {
 
 | Feature | Default | What it enables |
 | --- | --- | --- |
+| `h2` | yes | HTTP/2 policies, ALPN, connection engine and stream errors |
 | `blocking` | yes | Blocking driver. With `high-level-client`, adds `BlockingClient`, `BlockingResponse`, and `Body::reader` |
 | `connector` | yes | Origin plans, routing, connection errors and transport adapters. Requires `blocking` or `tokio`. Enabled by `high-level-client` |
 | `high-level-client` | yes | Pooled client, request/response builders, JSON/form/multipart, decompression, and `resume`. Requires `blocking` or `tokio` |
@@ -112,6 +113,8 @@ async fn fetch() -> straumr_http::Result<()> {
 
 For a Tokio-only client, disable default features and enable
 `high-level-client`, `tokio`, `public-suffix`, and the root feature(s) you need.
+Add `h2` for HTTP/2. For a blocking HTTP/1.1 client with the usual trust settings,
+disable defaults and select `blocking`, `high-level-client`, `webpki-roots` and `public-suffix`.
 Either driver alone exposes the socket and TLS APIs. The sans-IO protocol
 engines live in `straumr-http-core`.
 
@@ -130,12 +133,13 @@ pinned to a remote address under `SchemePolicy::HttpsOrLoopback`.
 
 ```rust
 # fn settings() -> Result<(), Box<dyn std::error::Error>> {
-use straumr_http::{Config, ConnectionsPerHost, RequestFields, StreamCount};
+use straumr_http::{Config, ConnectionsPerHost, RequestFields};
 
 let mut cfg = Config::default();
 cfg.max_connections_per_host = ConnectionsPerHost::new(4)?;
 cfg.limits.request_fields = RequestFields(128);
-cfg.limits.h2_streams(StreamCount(8))?;
+# #[cfg(feature = "h2")]
+cfg.limits.h2_streams(straumr_http::StreamCount(8))?;
 cfg.addresses.insert("localhost", "127.0.0.1:8080".parse()?)?;
 # Ok(())
 # }

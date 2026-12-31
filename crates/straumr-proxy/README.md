@@ -11,6 +11,8 @@ SOCKS4/4a/5/5h, and TLS to `https` proxies, with an `HttpConnector` adapter for
 
 ## Quick start
 
+The proxy handshake and connector need only HTTP/1.1. Enable `h2` on `straumr-http` for HTTP/2 to the origin.
+
 With `straumr-http` (using the default `http-connector` feature):
 
 ```rust,no_run

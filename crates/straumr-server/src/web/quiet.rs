@@ -23,7 +23,7 @@ pub(crate) struct Patience {
 
 pub(crate) type Terms = Option<(Patience, Arc<dyn Clock>)>;
 impl Patience {
-    #[cfg(any(test, feature = "tokio"))]
+    #[cfg(any(all(test, feature = "h2"), feature = "tokio"))]
     pub fn terms(cfg: &Config) -> (Self, Arc<dyn Clock>) {
         (Self::of(cfg), Arc::clone(cfg.transport.clocks.clock()))
     }

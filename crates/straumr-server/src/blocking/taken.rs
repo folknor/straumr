@@ -29,7 +29,7 @@ pub(crate) enum Attempt<T> {
 pub(crate) enum ReadNow {
     Done {
         count: usize,
-        #[cfg(feature = "web")]
+        #[cfg(feature = "h2")]
         owes: bool,
     },
     Later(PollFlags),
@@ -45,7 +45,11 @@ impl ReadNow {
     #[cfg(feature = "web")]
     pub(crate) fn plain(n: Option<usize>) -> Self {
         match n {
-            Some(count) => Self::Done { count, owes: false },
+            Some(count) => Self::Done {
+                count,
+                #[cfg(feature = "h2")]
+                owes: false,
+            },
             None => Self::Later(READABLE),
         }
     }

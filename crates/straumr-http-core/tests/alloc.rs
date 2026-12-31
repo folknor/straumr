@@ -525,6 +525,7 @@ fn test_prepare_stored_head_allocates_nothing() {
 /// The head of a response on HTTP/2 is two blocks, one for its bytes and one for where they
 /// are, however many fields it has and in whatever case their names are.
 #[test]
+#[cfg(feature = "h2")]
 fn test_an_http_2_head_has_two_blocks() {
     use straumr_http_core::{FinalStatus, h2::conn::ResponseHead};
     let date = HttpDate::from_unix_seconds(1_700_000_000);
@@ -541,6 +542,7 @@ fn test_an_http_2_head_has_two_blocks() {
 }
 
 #[test]
+#[cfg(feature = "h2")]
 fn a_consumed_priority_leaves_no_allocation_after_idle_cleanup() {
     use straumr_http_core::h2::{
         conn::{
@@ -597,6 +599,7 @@ fn a_consumed_priority_leaves_no_allocation_after_idle_cleanup() {
 
 /// Nor does sending one take any, once the connection's own buffers are large enough.
 #[test]
+#[cfg(feature = "h2")]
 fn test_sending_an_http_2_head_allocates_nothing() {
     use straumr_http_core::{FinalStatus, h2::conn::ResponseHead};
     let (mut server, streams) = requests();
@@ -612,6 +615,7 @@ fn test_sending_an_http_2_head_allocates_nothing() {
     assert!(sent.is_ok());
     assert_eq!(m.allocations, 0, "{m:?}");
 }
+#[cfg(feature = "h2")]
 fn requests() -> (
     straumr_http_core::h2::conn::ServerConn,
     [straumr_http_core::h2::frame::StreamId; 4],

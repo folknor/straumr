@@ -56,7 +56,7 @@ windows-sys = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
-straumr-http = { workspace = true, features = ["high-level-client"] }
+straumr-http = { workspace = true, features = ["high-level-client", "h2"] }
 base64.workspace = true
 straumr-diagnostics = { workspace = true, features = ["observer"] }
 straumr-test-support.workspace = true

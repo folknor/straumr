@@ -21,6 +21,7 @@ mod disconnect;
 mod extract;
 mod failures;
 mod filter;
+#[cfg(feature = "h2")]
 mod http2;
 mod making_room;
 mod refusals;

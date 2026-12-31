@@ -38,11 +38,13 @@ fn a_foreign_error_says_nothing_about_a_request() {
             phase: Phase::Begun {
                 connection: ClientConnection::next(crate::ClientPurpose::Application),
                 reused: true,
+                #[cfg(feature = "h2")]
                 stream: None,
             },
             dispatch,
             unprocessed,
             redirected: false,
+            #[cfg(feature = "h2")]
             goaway: None,
             ended_without_input: false,
         };
@@ -73,6 +75,7 @@ fn a_foreign_error_says_nothing_about_a_request() {
 
 /// Only what ended a connection is said with it, and it is no part of a cause.
 #[test]
+#[cfg(feature = "h2")]
 fn a_goaway_is_told_beside_the_cause() {
     use straumr_http_core::h2::conn::ClientConn;
     let mut conn = ClientConn::new(h2::conn::Config::new());
@@ -234,7 +237,9 @@ fn a_request_that_could_not_be_made_was_not_sent() {
         assert_eq!(error.dispatch(), Some(Dispatch::NotSent), "{error:?}");
         assert!(error.unprocessed() && !error.redirected());
         assert_eq!(error.connection_reused(), None);
-        assert!(error.origin().is_none() && error.stream().is_none());
+        assert!(error.origin().is_none());
+        #[cfg(feature = "h2")]
+        assert!(error.stream().is_none());
         let source = error.source().and_then(|e| e.downcast_ref::<Why>());
         assert_eq!(source, why.as_ref());
     }

@@ -13,12 +13,14 @@ impl Alpn for Protocol {
     fn alpn(self) -> &'static [u8] {
         match self {
             Self::Http1 => straumr_tls::ALPN_HTTP_11,
+            #[cfg(feature = "h2")]
             Self::Http2 => straumr_tls::ALPN_H2,
         }
     }
     fn offers(self) -> &'static [Self] {
         match self {
             Self::Http1 => &[Self::Http1],
+            #[cfg(feature = "h2")]
             Self::Http2 => &[Self::Http2, Self::Http1],
         }
     }

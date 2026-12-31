@@ -62,7 +62,7 @@ features = [
     "straumr-http/blocking", "straumr-http/connector", "straumr-http/high-level-client", "straumr-http/webpki-roots",
     "straumr-http/native-roots", "straumr-http/system-trust",
     "straumr-http/tokio", "straumr-http/public-suffix",
-    "straumr-http-core/client",
+    "straumr-http-core/client", "straumr-http-core/h2", "straumr-http/h2", "straumr-server/h2",
     "straumr-proxy/http-connector", "straumr-proxy/tokio", "straumr-proxy/pac",
     "straumr-proxy/webpki-roots", "straumr-proxy/native-roots",
     "straumr-proxy/system-trust", "straumr-proxy/public-suffix",
@@ -124,7 +124,7 @@ features = [
     "straumr-http/blocking", "straumr-http/connector", "straumr-http/high-level-client", "straumr-http/webpki-roots",
     "straumr-http/native-roots", "straumr-http/system-trust",
     "straumr-http/tokio", "straumr-http/public-suffix",
-    "straumr-http-core/client",
+    "straumr-http-core/client", "straumr-http-core/h2", "straumr-http/h2", "straumr-server/h2",
     "straumr-proxy/http-connector", "straumr-proxy/tokio", "straumr-proxy/pac",
     "straumr-proxy/webpki-roots", "straumr-proxy/native-roots",
     "straumr-proxy/system-trust", "straumr-proxy/public-suffix",
@@ -145,6 +145,24 @@ features = [
 ]
 rustflags = ["-Ctarget-cpu=native"]
 env = { STRAUMR_NATIVE_BUILD = "1" }
+
+# Keep dual-protocol test peers and tools out of this feature graph.
+[[check]]
+name = "http1"
+required_tests = [
+    { binary = "straumr-http-core", test = "server::tests::a_preface_is_refused_even_without_the_http2_engine" },
+    { binary = "straumr-http", test = "tls::tests::h2_is_refused_before_the_tls_factory_sees_the_offer" },
+    { binary = "straumr-server", test = "tls::only_http11_can_be_negotiated_without_h2" },
+]
+packages = ["straumr-http-core", "straumr-http", "straumr-server"]
+no_default_features = true
+features = [
+    "straumr-http-core/client", "straumr-http/blocking", "straumr-http/tokio",
+    "straumr-http/high-level-client", "straumr-http/webpki-roots", "straumr-http/public-suffix",
+    "straumr-server/web", "straumr-server/tokio", "straumr-server/tls", "straumr-server/stub",
+    "straumr-server/compression", "straumr-server/json", "straumr-server/form",
+    "straumr-server/extract", "straumr-server/multipart", "straumr-server/files",
+]
 
 # Exercise reaper ownership and scheduling with event delivery compiled out.
 [[check]]
@@ -698,6 +716,14 @@ from = "straumr-http"
 forbid = ["async-compression", "mzstd", "serde_json", "serde_urlencoded"]
 kinds = ["normal", "build"]
 
+# A dual-protocol server can share core with an HTTP/1.1 client. The latter
+# must still compile with just its own policies and errors.
+[[lint_sweep]]
+name = "server-h2-http1-client"
+packages = ["straumr-server", "straumr-http"]
+features = ["straumr-server/h2", "straumr-http/high-level-client", "straumr-http/tokio"]
+no_default_features = true
+
 [[lint_sweep]]
 name = "server-web"
 packages = ["straumr-server"]
@@ -759,7 +785,7 @@ packages = [
 ]
 features = [
     "blocking", "client", "compression", "connector", "dial", "dns", "entropy", "extract", "files", "form", "futures-io",
-    "high-level-client", "http-connector", "json", "legacy-digests", "log",
+    "h2", "high-level-client", "http-connector", "json", "legacy-digests", "log",
     "multipart", "native-roots", "observer", "pac", "process", "public-suffix", "socket", "stream", "stub",
     "system-trust", "tcp", "tls", "tokio", "tokio-process", "tokio-socket", "ureq", "web", "webpki-roots",
 ]
@@ -828,7 +854,7 @@ features = [
     "straumr-http/blocking", "straumr-http/connector", "straumr-http/high-level-client", "straumr-http/webpki-roots",
     "straumr-http/native-roots", "straumr-http/system-trust",
     "straumr-http/tokio", "straumr-http/public-suffix",
-    "straumr-http-core/client",
+    "straumr-http-core/client", "straumr-http-core/h2", "straumr-http/h2", "straumr-server/h2",
     "straumr-proxy/http-connector", "straumr-proxy/tokio", "straumr-proxy/pac",
     "straumr-proxy/webpki-roots", "straumr-proxy/native-roots",
     "straumr-proxy/system-trust", "straumr-proxy/public-suffix",
@@ -897,7 +923,7 @@ features = [
     "straumr-http/blocking", "straumr-http/connector", "straumr-http/high-level-client", "straumr-http/webpki-roots",
     "straumr-http/native-roots", "straumr-http/system-trust",
     "straumr-http/tokio", "straumr-http/public-suffix",
-    "straumr-http-core/client",
+    "straumr-http-core/client", "straumr-http-core/h2", "straumr-http/h2", "straumr-server/h2",
     "straumr-proxy/http-connector", "straumr-proxy/tokio", "straumr-proxy/pac",
     "straumr-proxy/webpki-roots", "straumr-proxy/native-roots",
     "straumr-proxy/system-trust", "straumr-proxy/public-suffix",

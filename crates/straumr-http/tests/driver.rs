@@ -10,6 +10,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 use straumr_http::*;
+#[cfg(feature = "h2")]
 use straumr_http_core::h2;
 use straumr_test_support::{HandClock, Peer, patience, read_head};
 
@@ -19,6 +20,7 @@ mod bodies;
 mod deadlines;
 #[path = "driver/downloads.rs"]
 mod downloads;
+#[cfg(feature = "h2")]
 #[path = "driver/http2.rs"]
 mod http2;
 #[path = "driver/pool.rs"]
@@ -34,8 +36,14 @@ mod settings;
 #[path = "driver/unix.rs"]
 mod unix;
 
+const PROTOCOLS: &[Protocol] = &[
+    Protocol::Http1,
+    #[cfg(feature = "h2")]
+    Protocol::Http2,
+];
 const T: Duration = Duration::from_millis(70);
 /// Later than every deadline here that is on a clock moved by hand.
+#[cfg(feature = "h2")]
 const PAST_ALL: Duration = Duration::from_secs(3600);
 fn setup() -> Config {
     Config {
@@ -91,6 +99,7 @@ fn driver_hostile_framing() {
         let error =
             exchange(setup(), move |s| s.write_all(prefix.as_bytes()).unwrap()).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Truncated);
+        #[cfg(feature = "h2")]
         assert_eq!(error.stream(), None);
     }
     for response in [
@@ -169,6 +178,7 @@ fn driver_expect() {
 fn spoken(protocol: Protocol) -> ProtocolPolicy {
     match protocol {
         Protocol::Http1 => ProtocolPolicy::Http1,
+        #[cfg(feature = "h2")]
         Protocol::Http2 => ProtocolPolicy::Http2PriorKnowledgeOnHttp,
     }
 }
@@ -321,6 +331,7 @@ fn driver_policy() {
     }
 }
 
+#[cfg(feature = "h2")]
 fn frame(kind: u8, flags: u8, id: u32, bytes: &[u8]) -> Vec<u8> {
     let mut data = u32::try_from(bytes.len()).unwrap().to_be_bytes()[1..].to_vec();
     data.extend_from_slice(&[kind, flags]);
@@ -328,6 +339,7 @@ fn frame(kind: u8, flags: u8, id: u32, bytes: &[u8]) -> Vec<u8> {
     data.extend_from_slice(bytes);
     data
 }
+#[cfg(feature = "h2")]
 fn read_frame(s: &mut Peer) -> (u8, Vec<u8>) {
     let mut h = [0; 9];
     s.read_exact(&mut h).unwrap();
@@ -335,6 +347,7 @@ fn read_frame(s: &mut Peer) -> (u8, Vec<u8>) {
     s.read_exact(&mut b).unwrap();
     (h[3], b)
 }
+#[cfg(feature = "h2")]
 fn h2_peer(f: impl FnOnce(&mut Peer) + Send + 'static) -> (String, thread::JoinHandle<()>) {
     server(move |mut s| {
         let mut preface = [0; 24];
@@ -349,6 +362,7 @@ fn h2_peer(f: impl FnOnce(&mut Peer) + Send + 'static) -> (String, thread::JoinH
     clippy::unwrap_in_result,
     reason = "A malformed fixture request or a panicked peer must fail the test independently of HTTP/2 handling"
 )]
+#[cfg(feature = "h2")]
 fn h2_result(data: Vec<u8>) -> Result<Vec<u8>> {
     let (url, t) = h2_peer(move |s| {
         drop(s.write_all(&data));

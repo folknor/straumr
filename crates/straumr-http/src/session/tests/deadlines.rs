@@ -82,6 +82,7 @@ fn a_total_that_has_passed_is_the_reason_whatever_lies_ready() {
 
 /// The largest DATA frame every peer may send does not fit in one read.
 #[test]
+#[cfg(feature = "h2")]
 fn a_frame_that_takes_two_reads_is_ready_too() {
     let (mut p, mut call) = pumped(h2, Timeout::Off, Body::empty());
     p.push(&SETTINGS);
@@ -105,6 +106,7 @@ fn a_frame_that_takes_two_reads_is_ready_too() {
 }
 
 #[test]
+#[cfg(feature = "h2")]
 fn a_window_that_lies_ready_lets_the_upload_go_on() {
     for ready in [true, false] {
         let body = Body::bytes("abcdefg");
@@ -130,6 +132,7 @@ fn a_window_that_lies_ready_lets_the_upload_go_on() {
 /// The request may not become complete, and be acted on, after its caller
 /// is told that it took too long.
 #[test]
+#[cfg(feature = "h2")]
 fn a_request_without_an_answer_in_time_sends_no_more_of_its_body() {
     let body = Body::bytes("abcdefg");
     let (mut p, mut call) = pumped(h2, Timeout::Off, body);
@@ -144,6 +147,7 @@ fn a_request_without_an_answer_in_time_sends_no_more_of_its_body() {
 }
 
 #[test]
+#[cfg(feature = "h2")]
 fn an_answer_to_a_ping_that_lies_ready_counts() {
     for ready in [true, false] {
         let (mut p, mut call) = pumped(h2, Timeout::Off, Body::empty());
@@ -179,6 +183,7 @@ fn an_answer_to_a_ping_that_lies_ready_counts() {
 
 /// The pump is held up in the very read that frees the window.
 #[test]
+#[cfg(feature = "h2")]
 fn an_upload_does_not_go_on_past_the_total() {
     let body = Body::bytes("abcdefg");
     let (mut p, mut call) = pumped(h2, Duration::from_secs(5), body);
@@ -224,6 +229,7 @@ fn what_a_reader_gives_after_the_total_is_not_sent() {
 /// The time for the answer runs from when the ping is made, and again from
 /// when it is written, also if the step that does it was held up.
 #[test]
+#[cfg(feature = "h2")]
 fn a_new_ping_has_all_of_its_time() {
     let tick = Duration::from_millis(1);
     for written in [false, true] {
@@ -254,6 +260,7 @@ fn a_new_ping_has_all_of_its_time() {
 /// that, and stays unsent if it is not. The time can also run out during
 /// the step that finds the request.
 #[test]
+#[cfg(feature = "h2")]
 fn no_request_goes_out_behind_an_overdue_ping() {
     for (ready, stall) in [
         (true, Duration::ZERO),
@@ -311,6 +318,7 @@ fn what_a_flush_makes_ready_comes_before_the_verdict() {
 
 /// Others on the connection cannot keep a stream that stands still.
 #[test]
+#[cfg(feature = "h2")]
 fn the_verdict_comes_even_if_there_is_always_more_to_read() {
     let (mut p, mut call) = pumped(h2, Timeout::Off, Body::empty());
     p.push(&SETTINGS);
@@ -571,6 +579,7 @@ fn the_error_of_an_interruption_can_panic_as_it_is_dropped() {
 }
 
 #[test]
+#[cfg(feature = "h2")]
 fn a_ping_that_is_interrupted_does_not_put_off_its_limit() {
     let (mut p, mut call) = pumped(h2, Timeout::Off, Body::empty());
     p.push(&SETTINGS);
@@ -602,21 +611,24 @@ fn interrupted_reads_after_a_failed_write_are_no_silence_and_have_an_end() {
     p.run();
     assert_eq!(call.answer().unwrap().0.status.as_u16(), 413);
 
-    let (mut p, mut call) = pumped(h2, Timeout::Off, Body::empty());
-    p.script.0.lock().unwrap().breaks = Some(Vec::new());
-    p.interrupt(Interruptions {
-        read: usize::MAX,
-        ..Default::default()
-    });
-    for _ in 0..3 {
-        assert!(p.turn());
+    #[cfg(feature = "h2")]
+    {
+        let (mut p, mut call) = pumped(h2, Timeout::Off, Body::empty());
+        p.script.0.lock().unwrap().breaks = Some(Vec::new());
+        p.interrupt(Interruptions {
+            read: usize::MAX,
+            ..Default::default()
+        });
+        for _ in 0..3 {
+            assert!(p.turn());
+            assert_eq!(p.interrupted().read, PUMP_STEPS_PER_POLL);
+        }
+        assert!(p.script.0.lock().unwrap().broke);
+        p.script.0.lock().unwrap().now += LAST_ANSWER_TIME;
+        p.turn();
         assert_eq!(p.interrupted().read, PUMP_STEPS_PER_POLL);
+        assert_eq!(call.refusal(), ErrorKind::Transport);
+        p.run();
+        assert!(p.done);
     }
-    assert!(p.script.0.lock().unwrap().broke);
-    p.script.0.lock().unwrap().now += LAST_ANSWER_TIME;
-    p.turn();
-    assert_eq!(p.interrupted().read, PUMP_STEPS_PER_POLL);
-    assert_eq!(call.refusal(), ErrorKind::Transport);
-    p.run();
-    assert!(p.done);
 }

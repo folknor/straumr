@@ -18,8 +18,10 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+#[cfg(feature = "h2")]
+use straumr_server::EventSink;
 use straumr_server::{
-    BodyError, BodyLimit, EventSink, FailureCause, InvalidSetting, ListenerEvent, Phase, Response,
+    BodyError, BodyLimit, FailureCause, InvalidSetting, ListenerEvent, Phase, Response,
     ServerStats,
     blocking::{self, Decision},
     tls::{Acceptor, Identity, Info},
@@ -343,7 +345,9 @@ fn custom_alpn_respects_membership_and_server_order() {
     for (protocols, expected) in [
         (vec![], &h1),
         (vec![h1.clone()], &h1),
+        #[cfg(feature = "h2")]
         (vec![h1.clone(), h2.clone()], &h1),
+        #[cfg(feature = "h2")]
         (vec![h2.clone(), h1.clone()], &h2),
     ] {
         let allows_h2 = protocols.contains(&h2);
@@ -401,7 +405,7 @@ fn a_client_that_leaves_with_its_goodbye_has_not_failed() {
         let listening = events.recv_timeout(patience()).unwrap();
         assert!(matches!(listening, ListenerEvent::Listening { .. }));
         for (version, alpn) in [(TLSv1_2, &h1), (TLSv1_3, &h1), (TLSv1_3, &h2)] {
-            if kind == Kind::Blocking && alpn == &h2 {
+            if (!cfg!(feature = "h2") || kind == Kind::Blocking) && alpn == &h2 {
                 continue;
             }
             // Elsewhere a reset can take along what had come before it.
@@ -475,7 +479,7 @@ fn versions_names_alpn_and_clean_close() {
             )
             .unwrap();
             // The web servers speak HTTP/2, on TLS 1.3 alone.
-            let web = kind != Kind::Blocking && version == TLSv1_3;
+            let web = cfg!(feature = "h2") && kind != Kind::Blocking && version == TLSv1_3;
             let chosen = if web && alpn.contains(&h2) {
                 Some(&h2[..])
             } else {
@@ -1024,16 +1028,28 @@ fn identities_and_configuration() {
         made.err().map(|error| InvalidSetting::of(&error).unwrap())
     };
     assert_eq!(refused(&[b"http/1.1"]), None);
+    #[cfg(feature = "h2")]
     assert_eq!(refused(&[b"http/1.1", b"h2"]), None);
     // A client of TLS 1.2 would be left without any.
+    #[cfg(feature = "h2")]
     assert_eq!(refused(&[b"h2"]), Some(InvalidSetting::Http11Missing));
+    #[cfg(not(feature = "h2"))]
+    {
+        assert_eq!(
+            refused(&[b"http/1.1", b"h2"]),
+            Some(InvalidSetting::UnknownProtocol)
+        );
+        assert_eq!(refused(&[b"h2"]), Some(InvalidSetting::UnknownProtocol));
+    }
     let other = refused(&[b"http/1.1", b"other"]);
     assert_eq!(other, Some(InvalidSetting::UnknownProtocol));
     assert!(Identity::self_signed(&["not a name"]).is_err());
 }
 
 /// Nothing gets as far as this stream.
+#[cfg(feature = "h2")]
 struct Untouched;
+#[cfg(feature = "h2")]
 impl blocking::Stream for Untouched {
     fn read_within(
         &mut self,
@@ -1056,6 +1072,7 @@ impl blocking::Stream for Untouched {
 
 /// The caller has made the handshake, and the client keeps to what came of it.
 #[tokio::test(flavor = "current_thread")]
+#[cfg(feature = "h2")]
 async fn a_driver_without_http2_refuses_a_client_that_has_chosen_it() {
     let id = identity();
     let acceptor = Acceptor::new(id.clone()).unwrap();

@@ -79,7 +79,9 @@ fn driver_a_failed_body_never_reads_as_complete() {
             let source = std::error::Error::source(error);
             (
                 (error.kind(), error.dispatch(), error.redirected()),
-                (error.stream(), error.origin().cloned()),
+                #[cfg(feature = "h2")]
+                error.stream(),
+                error.origin().cloned(),
                 source.map(|cause| std::ptr::from_ref(cause).cast::<()>()),
             )
         };
@@ -216,6 +218,7 @@ fn empty_encoded_http1_needs_complete_framing() {
 }
 
 #[test]
+#[cfg(feature = "h2")]
 fn empty_encoded_http2_needs_end_stream() {
     for coding in ["gzip", "br", "zstd"] {
         // HPACK :status 200 and a literal with indexed name content-encoding (26).
@@ -287,7 +290,9 @@ fn driver_wire_limit_and_no_content_framing() {
         .unwrap();
         assert!(body.is_empty());
         // HPACK static index 9 is :status 204, index 28 is content-length.
+        #[cfg(feature = "h2")]
         let block = [0x89, 0x0f, 0x0d, 1, length];
+        #[cfg(feature = "h2")]
         assert!(h2_result(frame(1, 5, 1, &block)).unwrap().is_empty());
     }
     for fields in [
@@ -325,13 +330,14 @@ fn driver_wire_limit_and_no_content_framing() {
 
 #[test]
 fn early_success_preserves_status_and_reports_unsent_upload() {
-    for protocol in [Protocol::Http1, Protocol::Http2] {
+    for &protocol in PROTOCOLS {
         let (url, t) = match protocol {
             Protocol::Http1 => server(|mut s| {
                 head(&mut s);
                 s.write_all(b"HTTP/1.1 204 Empty\r\n\r\n").unwrap();
                 until_closed(&mut s);
             }),
+            #[cfg(feature = "h2")]
             Protocol::Http2 => h2_peer(|s| {
                 drop(s.write_all(&[frame(1, 5, 1, &[0x89]), frame(3, 0, 1, &[0; 4])].concat()));
                 until_closed(s);

@@ -146,6 +146,7 @@ pub struct Config {
     pub on_disconnect: OnDisconnect,
     /// HTTP/2, for the clients that want it. `None` leaves everybody with
     /// HTTP/1.1. [`serve_connection`] does so in any case.
+    #[cfg(feature = "h2")]
     pub http2: Option<Http2>,
 }
 impl Default for Config {
@@ -162,6 +163,7 @@ impl Default for Config {
                 Timeout::After(crate::NonZeroDuration::new(tuning::DEFAULT_HEARTBEAT).unwrap())
             },
             on_disconnect: OnDisconnect::Ignore,
+            #[cfg(feature = "h2")]
             http2: Some(Http2::default()),
         }
     }
@@ -288,10 +290,12 @@ pub(crate) trait Wire: Sources + Sized {
         }
     }
     /// Whether this driver can speak HTTP/2, with [`multiplex`](Self::multiplex).
+    #[cfg(feature = "h2")]
     fn multiplexes(&self) -> bool {
         false
     }
     /// Go on with HTTP/2 to the end of the connection.
+    #[cfg(feature = "h2")]
     async fn multiplex(self, _start: h2::Start<'_>) -> Result<(), Failed> {
         Err(InvalidSetting::Http2Unsupported.into())
     }
@@ -595,6 +599,7 @@ impl<S: Stream> Sources for &mut Socket<S> {
 mod memory;
 pub(super) use crate::exchange::BLOCK;
 #[cfg(test)]
+#[cfg(feature = "h2")]
 pub(super) use memory::memory_link;
 impl Config {
     pub(super) fn budget(&self, duration: impl Into<Timeout>) -> Deadline {
@@ -1439,20 +1444,29 @@ pub(crate) fn drive<W: Wire>(
     info.stop = w.life().token();
     info.clocks = cfg.transport.clocks.clone();
     let info = &*info;
+    #[cfg(feature = "h2")]
     let since = cfg.transport.clocks.now();
-    let http2 = cfg.http2.filter(|_| w.multiplexes());
-    #[cfg(feature = "tls")]
-    let (encrypted, chosen) = {
-        let tls = info.tls.as_deref();
-        let alpn = tls.and_then(|tls| tls.alpn);
-        (tls.is_some(), alpn == Some(crate::tls::Protocol::Http2))
-    };
-    #[cfg(not(feature = "tls"))]
-    let (encrypted, chosen) = (false, false);
     async move {
-        let (w, http2, input) = if chosen {
+        #[cfg(feature = "h2")]
+        let http2 = cfg.http2.filter(|_| w.multiplexes());
+        #[cfg(all(feature = "h2", feature = "tls"))]
+        let (encrypted, chosen) = {
+            let tls = info.tls.as_deref();
+            let alpn = tls.and_then(|tls| tls.alpn);
+            (tls.is_some(), alpn == Some(crate::tls::Protocol::Http2))
+        };
+        #[cfg(all(feature = "h2", not(feature = "tls")))]
+        let (encrypted, chosen) = (false, false);
+        let site = Site {
+            app,
+            cfg,
+            whose: &whose,
+        };
+        #[cfg(not(feature = "h2"))]
+        let next = http1(w, site, info, threads, None).await?;
+        #[cfg(feature = "h2")]
+        let next = if chosen {
             let Some(http2) = http2 else {
-                // Whoever made the handshake should not have offered it. No listener here does.
                 let refused = if w.multiplexes() {
                     InvalidSetting::Http2Off
                 } else {
@@ -1460,46 +1474,47 @@ pub(crate) fn drive<W: Wire>(
                 };
                 return Err(refused.into());
             };
-            (w, http2, Vec::new())
+            Next::Http2(w, http2, Vec::new())
         } else {
-            // A client that agreed on something else has to keep to it. The engine only
-            // looks for a preface where the connection begins.
-            let prior = http2.filter(|http2| http2.prior_knowledge && !encrypted);
-            let site = Site {
-                app,
-                cfg,
-                whose: &whose,
-            };
-            match Box::pin(http1(w, site, info, threads, prior)).await? {
-                Next::Over => return Ok(None),
-                Next::Handoff(w, leftover, handoff) => return Ok(Some((w, leftover, handoff))),
-                Next::Http2(w, http2, input) => (w, http2, input),
+            // A client that agreed on something else has to keep to it.
+            let prior = http2.filter(|h| h.prior_knowledge && !encrypted);
+            Box::pin(http1(w, site, info, threads, prior)).await?
+        };
+        match next {
+            Next::Over => Ok(None),
+            Next::Handoff(w, leftover, handoff) => Ok(Some((w, leftover, handoff))),
+            #[cfg(feature = "h2")]
+            Next::Http2(w, http2, input) => {
+                let start = h2::Start {
+                    terms: w.patience(),
+                    app,
+                    cfg: cfg.clone(),
+                    http2,
+                    info,
+                    threads,
+                    input,
+                    since,
+                };
+                Box::pin(w.multiplex(start)).await.map(|()| None)
             }
-        };
-        let start = h2::Start {
-            terms: w.patience(),
-            app,
-            cfg: cfg.clone(),
-            http2,
-            info,
-            threads,
-            input,
-            since,
-        };
-        Box::pin(w.multiplex(start)).await.map(|()| None)
+        }
     }
 }
 
 /// How HTTP/1.1 has ended on a connection.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "there is one for a connection, and it is taken apart at once"
+#[cfg_attr(
+    feature = "h2",
+    expect(
+        clippy::large_enum_variant,
+        reason = "there is one for a connection, and it is taken apart at once"
+    )
 )]
 enum Next<W: Wire> {
     Over,
     /// See [`drive`].
     Handoff(W, Vec<u8>, W::Handoff),
     /// The client has begun with HTTP/2, with these bytes.
+    #[cfg(feature = "h2")]
     Http2(W, Http2, Vec<u8>),
 }
 
@@ -1520,10 +1535,18 @@ fn leftover(w: &mut impl Wire, c: &ServerConn) -> Vec<u8> {
 }
 impl<W: Wire> crate::exchange::Serving for Http1<'_, W> {
     type End = Next<W>;
+    #[cfg(not(feature = "h2"))]
+    type Protocol = std::convert::Infallible;
+    #[cfg(not(feature = "h2"))]
+    fn preface(self, never: Self::Protocol, _: &ServerConn) -> Next<W> {
+        match never {}
+    }
+    #[cfg(feature = "h2")]
     type Protocol = Http2;
     fn life(&self) -> &Life {
         self.wire.life()
     }
+    #[cfg(feature = "h2")]
     fn preface(mut self, http2: Http2, c: &ServerConn) -> Next<W> {
         let input = leftover(&mut self.wire, c);
         Next::Http2(self.wire, http2, input)
@@ -1634,7 +1657,7 @@ fn http1<'a, W: Wire>(
     site: Site<'a>,
     info: &'a ContextInfo,
     threads: &'a Threads,
-    prior: Option<Http2>,
+    prior: Option<<Http1<'a, W> as crate::exchange::Serving>::Protocol>,
 ) -> impl Future<Output = Result<Next<W>, Failed>> {
     Exchange::drive(
         site.cfg.exchange,

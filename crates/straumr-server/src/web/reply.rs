@@ -327,6 +327,7 @@ impl Trailers {
 #[derive(Default)]
 pub(super) struct CheckedTrailers(Vec<(String, Vec<u8>)>);
 impl CheckedTrailers {
+    #[cfg(feature = "h2")]
     pub(super) fn nonempty(self) -> Option<Self> {
         (!self.0.is_empty()).then_some(self)
     }
@@ -689,6 +690,7 @@ impl Reply {
         let source = straumr_http_core::ResponseSource::built(&self.response, self.outgoing_body());
         (source, self.body.stream())
     }
+    #[cfg(feature = "h2")]
     pub(super) fn http2(
         &self,
         reply_to: crate::h2::conn::ReplyTo,
@@ -707,6 +709,7 @@ impl Reply {
             date,
         )
     }
+    #[cfg(any(feature = "h2", test))]
     pub(super) fn stream_mut(&mut self) -> Option<&mut Streamed> {
         self.body.stream()
     }
@@ -729,6 +732,7 @@ impl Reply {
             _ => None,
         }
     }
+    #[cfg(any(feature = "h2", test))]
     pub(super) fn into_body(self) -> ReplyBody {
         self.body
     }

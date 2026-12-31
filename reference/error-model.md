@@ -398,6 +398,10 @@ lacks a certificate.
 
 ## Limits and time
 
+The HTTP client and server each select HTTP/2 with their own `h2` feature.
+Cargo can enable it in the core through another dependency. The shared
+`LimitKind` vocabulary stays the same in either build.
+
 `Limit` and `PoolFull` name the limit that was reached, after its setting where it has one.
 In straumr-http-core that is an `OverLimit`, for both versions of HTTP. It is made by the limits
 that were in effect, and has the setting (`LimitKind`), its number and the status of a refusal. Its text

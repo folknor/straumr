@@ -14,9 +14,10 @@ exclude = ["/tests"]
 all-features = true
 
 [features]
+h2 = ["straumr-http-core?/h2"]
 connector = ["dep:http", "dep:url", "dep:self_cell"]
 high-level-client = ["connector", "dep:futures-util", "dep:bytes", "dep:async-compression", "dep:crc32fast", "dep:mzstd", "dep:zlib-rs", "dep:serde", "dep:serde_json", "dep:serde_urlencoded"]
-default = ["blocking", "high-level-client", "webpki-roots", "public-suffix"]
+default = ["h2", "blocking", "high-level-client", "webpki-roots", "public-suffix"]
 public-suffix = ["straumr-tls/public-suffix"]
 webpki-roots = ["straumr-tls/webpki-roots"]
 native-roots = ["straumr-tls/native-roots"]

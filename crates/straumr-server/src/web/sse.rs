@@ -342,8 +342,10 @@ impl AsyncRead for Events {
 /// Begins an event and never goes on, nor calls anybody.
 #[cfg(test)]
 #[derive(Default)]
+#[cfg(any(feature = "h2", feature = "tokio"))]
 pub(super) struct Unfinished(bool);
 #[cfg(test)]
+#[cfg(any(feature = "h2", feature = "tokio"))]
 impl AsyncRead for Unfinished {
     fn poll_read(
         mut self: Pin<&mut Self>,

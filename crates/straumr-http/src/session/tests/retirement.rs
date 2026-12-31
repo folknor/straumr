@@ -15,8 +15,11 @@ fn idle_eof_retires_both_protocols_without_a_goaway() {
     }
 
     check(wired(h1), b"HTTP/1.1 204 No Content\r\n\r\n");
-    let answer = [&SETTINGS[..], &[0, 0, 1, 1, 5, 0, 0, 0, 1, 0x89]].concat();
-    check(wired(h2), &answer);
+    #[cfg(feature = "h2")]
+    {
+        let answer = [&SETTINGS[..], &[0, 0, 1, 1, 5, 0, 0, 0, 1, 0x89]].concat();
+        check(wired(h2), &answer);
+    }
 }
 
 #[test]
@@ -252,6 +255,7 @@ fn an_abandoned_h1_exchange_retires_its_connection_there_and_then() {
 /// The place is free at once. Whoever gets it goes out only after the old
 /// stream has ended, for a peer that allows no more than one.
 #[test]
+#[cfg(feature = "h2")]
 fn an_abandoned_h2_stream_ends_before_the_next_begins() {
     let (mut w, first) = wired(h2);
     // SETTINGS_MAX_CONCURRENT_STREAMS = 1.
@@ -289,6 +293,7 @@ fn an_abandoned_h2_stream_ends_before_the_next_begins() {
 /// The reader of the exchange that is given up panics as it drops. The
 /// request that has its place goes out all the same.
 #[test]
+#[cfg(feature = "h2")]
 fn a_panic_ending_an_abandoned_exchange_loses_no_queued_request() {
     let (mut w, first) = wired(h2);
     drop(w.sent(first, body_bomb()));
@@ -304,6 +309,7 @@ fn a_panic_ending_an_abandoned_exchange_loses_no_queued_request() {
 
 /// Otherwise its last bytes would cost a frame and a write of their own, for each block.
 #[test]
+#[cfg(feature = "h2")]
 fn a_full_upload_block_goes_into_one_h2_frame() {
     let (mut w, first) = wired(h2);
     let _call = w.queue(
@@ -322,6 +328,7 @@ fn a_full_upload_block_goes_into_one_h2_frame() {
 
 /// The connection still has an exchange, and a peer that does not read.
 #[test]
+#[cfg(feature = "h2")]
 fn a_request_that_cannot_go_out_is_refused_behind_a_full_queue() {
     let (mut w, first) = wired(h2);
     w.entry.capacity().set_max(2);
@@ -349,6 +356,7 @@ fn a_request_that_cannot_go_out_is_refused_behind_a_full_queue() {
 /// The peer reads nothing, or a byte now and then, and sends enough to put
 /// off the pings. The request that waits has no total to end it.
 #[test]
+#[cfg(feature = "h2")]
 fn a_request_does_not_wait_forever_behind_a_full_queue() {
     for (drips, kind) in [
         (false, ErrorKind::IdleTimeout),
@@ -411,6 +419,7 @@ fn a_request_does_not_wait_forever_behind_a_full_queue() {
 /// A response comes in while the peer reads nothing. It is not cut off, and
 /// once there is room again no old time is held against the connection.
 #[test]
+#[cfg(feature = "h2")]
 fn a_full_queue_leaves_what_is_under_way_alone() {
     let (mut w, first) = wired(h2);
     let mut call = w.queue(
@@ -456,6 +465,7 @@ fn a_full_queue_leaves_what_is_under_way_alone() {
 }
 
 #[test]
+#[cfg(feature = "h2")]
 fn goaway_and_retirement_belong_to_the_connection_that_sent_the_request() {
     let (mut w, first) = wired(h2);
     let connection = w.work.slot.connection();
@@ -480,6 +490,7 @@ fn goaway_and_retirement_belong_to_the_connection_that_sent_the_request() {
 /// Whoever hears that the response was bad can send again at once, and is not to
 /// get this connection.
 #[test]
+#[cfg(feature = "h2")]
 fn a_connection_with_too_many_bad_responses_is_retired_before_the_caller_hears() {
     let (mut w, first) = wired(h2);
     w.received(&SETTINGS).unwrap();
@@ -501,6 +512,7 @@ fn a_connection_with_too_many_bad_responses_is_retired_before_the_caller_hears()
 }
 
 #[test]
+#[cfg(feature = "h2")]
 fn a_connection_that_can_open_no_more_streams_is_retired() {
     // The request that finds out is not told before the pool can know.
     let (mut w, first) = wired(h2);
@@ -523,7 +535,9 @@ fn a_connection_that_can_open_no_more_streams_is_retired() {
 }
 
 /// Takes one request and can never take another.
+#[cfg(feature = "h2")]
 struct Last(bool);
+#[cfg(feature = "h2")]
 impl Engine for Last {
     type Key = ();
     type Upload = ();

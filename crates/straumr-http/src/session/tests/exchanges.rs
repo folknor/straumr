@@ -232,6 +232,7 @@ fn the_connection_is_free_before_a_head_without_content_is_told() {
         ],
     );
     // SETTINGS, then HEADERS with END_STREAM and `:status: 204`.
+    #[cfg(feature = "h2")]
     check(
         h2,
         &[
@@ -244,6 +245,7 @@ fn the_connection_is_free_before_a_head_without_content_is_told() {
 /// Even a 204 can leave the peer's half of the stream open. Releasing
 /// it on the status alone would let the reader see EOF before END_STREAM.
 #[test]
+#[cfg(feature = "h2")]
 fn an_h2_head_without_content_can_still_leave_the_stream_open() {
     let (mut w, first) = wired(h2);
     let mut call = w.sent(first, Body::empty());
@@ -328,6 +330,7 @@ fn an_upload_goes_on_until_its_last_byte_is_written() {
 
 /// Neither for its own request nor for the one beside it.
 #[test]
+#[cfg(feature = "h2")]
 fn a_panic_with_the_data_of_a_stream_costs_nobody_the_connection() {
     let (mut w, first) = wired_with(h2, |cfg| {
         cfg.limits.h2_streams(crate::StreamCount(2)).unwrap();
@@ -353,6 +356,7 @@ fn a_panic_with_the_data_of_a_stream_costs_nobody_the_connection() {
 /// Whether it waits for its head or for its body. Nobody else has the waker, so it is
 /// dropped by whoever wakes it.
 #[test]
+#[cfg(feature = "h2")]
 fn a_task_whose_waker_panics_costs_nobody_the_connection() {
     let (mut w, first) = wired_with(h2, |cfg| {
         cfg.limits.h2_streams(crate::StreamCount(2)).unwrap();
@@ -393,6 +397,7 @@ fn a_task_whose_waker_panics_costs_nobody_the_connection() {
 
 /// The pump has the exchange still, and nothing of the caller's task.
 #[test]
+#[cfg(feature = "h2")]
 fn a_call_that_is_given_up_leaves_no_waker() {
     for answered in [false, true] {
         let (mut w, first) = wired(h2);
@@ -419,6 +424,7 @@ fn a_call_that_is_given_up_leaves_no_waker() {
 /// It fails as with an error, whatever it panicked with. Nothing goes out of what it had
 /// written by then.
 #[test]
+#[cfg(feature = "h2")]
 fn a_reader_that_panics_fails_its_own_request() {
     struct Panics(Arc<std::sync::atomic::AtomicUsize>);
     impl AsyncRead for Panics {
@@ -474,6 +480,7 @@ fn a_reader_that_panics_fails_its_own_request() {
 }
 
 #[test]
+#[cfg(feature = "h2")]
 fn h2_partial_data_keeps_only_its_own_exchange_alive() {
     let (mut w, first) = wired_with(h2, |cfg| {
         cfg.limits.h2_streams(crate::StreamCount(2)).unwrap();
@@ -505,6 +512,7 @@ fn h2_partial_data_keeps_only_its_own_exchange_alive() {
 }
 
 #[test]
+#[cfg(feature = "h2")]
 fn h2_head_writes_are_progress_even_before_the_upload_window_opens() {
     let (mut w, first) = wired(h2);
     // SETTINGS_INITIAL_WINDOW_SIZE = 0. Only HEADERS can go out.
@@ -534,6 +542,7 @@ fn h2_head_writes_are_progress_even_before_the_upload_window_opens() {
 }
 
 #[test]
+#[cfg(feature = "h2")]
 fn an_h2_upload_ends_with_its_last_byte_past_a_small_window() {
     let (mut w, first) = wired(h2);
     // SETTINGS_INITIAL_WINDOW_SIZE = 3, before the stream is opened.
@@ -571,6 +580,7 @@ fn an_h2_upload_ends_with_its_last_byte_past_a_small_window() {
 }
 
 #[test]
+#[cfg(feature = "h2")]
 fn a_refused_h2_upload_is_not_complete_when_its_queue_empties() {
     let (mut w, first) = wired(h2);
     w.received(&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 3])

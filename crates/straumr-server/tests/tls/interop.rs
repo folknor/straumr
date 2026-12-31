@@ -136,7 +136,7 @@ fn openssl_s_client() {
             exchange(&mut command, input, patience()).unwrap()
         };
         for (flag, version) in [("-tls1_2", "TLSv1_2"), ("-tls1_3", "TLSv1_3")] {
-            let web = kind != Kind::Blocking && flag == "-tls1_3";
+            let web = cfg!(feature = "h2") && kind != Kind::Blocking && flag == "-tls1_3";
             // It has no HTTP/2 to go on with, and is served what it says.
             let offer = if web { "http/1.1" } else { "h2,http/1.1" };
             let out = run(flag, offer, LAST);

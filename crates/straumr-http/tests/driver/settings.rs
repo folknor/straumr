@@ -21,11 +21,13 @@ fn a_keepalive_of_any_length_works() {
 #[test]
 fn driver_refuses_a_setting_that_no_request_can_work_with() {
     type Set = fn(&mut Config, usize) -> std::result::Result<(), InvalidSetting>;
+    #[cfg(feature = "h2")]
     fn narrow(n: usize) -> u32 {
         u32::try_from(n).unwrap()
     }
+    #[cfg(feature = "h2")]
     const WINDOW: usize = (1 << 31) - 1;
-    let cases: [(&str, Set, &[usize], &[usize]); 11] = [
+    let cases: &[(&str, Set, &[usize], &[usize])] = &[
         (
             "limits.origins",
             |c, n| {
@@ -77,6 +79,7 @@ fn driver_refuses_a_setting_that_no_request_can_work_with() {
             &[65_537],
             &[0, 65_536],
         ),
+        #[cfg(feature = "h2")]
         (
             "limits.h2_response_header_list_size",
             |c, n| {
@@ -86,12 +89,14 @@ fn driver_refuses_a_setting_that_no_request_can_work_with() {
             &[0, 41, 54_526_209],
             &[42, 16 << 20, 54_526_208],
         ),
+        #[cfg(feature = "h2")]
         (
             "limits.h2_streams",
             |c, n| c.limits.h2_streams(straumr_http::StreamCount(narrow(n))),
             &[0],
             &[1, u32::MAX as usize],
         ),
+        #[cfg(feature = "h2")]
         (
             "limits.h2_stream_window",
             |c, n| {
@@ -101,6 +106,7 @@ fn driver_refuses_a_setting_that_no_request_can_work_with() {
             &[65_534, WINDOW + 1],
             &[65_535, WINDOW],
         ),
+        #[cfg(feature = "h2")]
         (
             "limits.h2_connection_window",
             |c, n| {
@@ -120,8 +126,8 @@ fn driver_refuses_a_setting_that_no_request_can_work_with() {
             &[1],
         ),
     ];
-    for protocol in [Protocol::Http1, Protocol::Http2] {
-        for (name, set, refused, accepted) in &cases {
+    for &protocol in PROTOCOLS {
+        for (name, set, refused, accepted) in cases {
             let with = |n| {
                 let mut cfg = Config {
                     protocol: spoken(protocol),
@@ -253,6 +259,7 @@ fn driver_smallest_response_heads_fit() {
     }
 
     // `:status: 204`, and then `a: b` beside it.
+    #[cfg(feature = "h2")]
     for (block, fits) in [(&b"\x89"[..], true), (b"\x89\x00\x01a\x01b", false)] {
         let (url, peer) = h2_peer(move |s| {
             s.write_all(&frame(1, 5, 1, block)).unwrap();
@@ -323,6 +330,10 @@ fn driver_each_limit_of_a_response_head_has_its_name() {
         assert_eq!(error.kind(), ErrorKind::Limit(limit), "{error:?}");
         assert!(std::error::Error::source(&error).is_some());
     }
+}
+#[cfg(feature = "h2")]
+#[test]
+fn driver_http2_response_limits() {
     // `:status: 200` and a field that is indexed as often as it takes.
     let block = |n: usize| {
         let mut block = b"\x88\x40\x01a\x7f\x01".to_vec();

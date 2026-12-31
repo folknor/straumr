@@ -51,6 +51,7 @@ fn a_read_that_is_put_off_releases_no_body() {
 /// reader is ready at last changes nothing about the answer.
 #[test]
 fn an_answer_instead_of_a_100_is_not_lost_to_a_late_reader() {
+    #[cfg(feature = "h2")]
     const H2_BODY: [&[u8]; 3] = [
         &H2_HEAD,
         &[0, 0, 1, 0, 0, 0, 0, 0, 1, b'o'],
@@ -62,12 +63,21 @@ fn an_answer_instead_of_a_100_is_not_lost_to_a_late_reader() {
         let gates = [open(), open()];
         let body = |gate: &Arc<AtomicBool>| Body::stream(Gated(Arc::clone(gate), b"~~~"), None);
         let first = expecting(h1, body(&gates[0]));
+        #[cfg(feature = "h2")]
         let second = expecting(h2, body(&gates[1]));
-        for (((mut p, mut call), gate), parts) in [first, second]
-            .into_iter()
-            .zip(&gates)
-            .zip([h1_body, H2_BODY])
-        {
+        for (((mut p, mut call), gate), parts) in [
+            first,
+            #[cfg(feature = "h2")]
+            second,
+        ]
+        .into_iter()
+        .zip(&gates)
+        .zip([
+            h1_body,
+            #[cfg(feature = "h2")]
+            H2_BODY,
+        ]) {
+            #[cfg(feature = "h2")]
             if parts == H2_BODY {
                 p.push(&SETTINGS);
             }
@@ -98,6 +108,7 @@ fn an_answer_instead_of_a_100_is_not_lost_to_a_late_reader() {
 /// The time for a 100 is over and the body goes out. An early success after
 /// that does not stop it.
 #[test]
+#[cfg(feature = "h2")]
 fn an_upload_that_began_without_a_100_goes_on_beside_the_answer() {
     let gate = Arc::new(AtomicBool::new(false));
     let body = Body::stream(Gated(Arc::clone(&gate), b"~~~"), Some(3));
@@ -122,6 +133,7 @@ fn an_upload_that_began_without_a_100_goes_on_beside_the_answer() {
 /// Dropping the response inside the read puts cancellation between the
 /// pump's first check and the point where it could queue more DATA.
 #[test]
+#[cfg(feature = "h2")]
 fn a_cancelled_stream_does_not_queue_what_its_reader_returns() {
     struct Cancel(Arc<std::sync::Mutex<Option<Reader>>>);
     impl AsyncRead for Cancel {
@@ -189,6 +201,7 @@ fn an_upload_cut_short_by_a_dead_writer_says_so() {
 /// Whatever the readers do as they go, and whether the pump ends by itself or
 /// is taken down. What the exchanges are told is the first failure there was.
 #[test]
+#[cfg(feature = "h2")]
 fn readers_that_panic_cost_nobody_an_answer() {
     let bombs = || {
         let form = Multipart::new()
@@ -223,7 +236,12 @@ fn readers_that_panic_cost_nobody_an_answer() {
         cfg.limits.h2_streams(crate::StreamCount(2)).unwrap();
     });
     let second = w.entry.reserve(w.now).unwrap();
-    let calls = [first, second].map(|r| queued(r, Deadline::Never, bombs()));
+    let calls = [
+        first,
+        #[cfg(feature = "h2")]
+        second,
+    ]
+    .map(|r| queued(r, Deadline::Never, bombs()));
     let mut p = pump_of(w);
     p.push(&SETTINGS);
     p.run();

@@ -144,6 +144,7 @@ fn a_failed_write_gives_a_request_no_more_time() {
 
 /// The frames of the connection, and those for others, give a stream no more time.
 #[test]
+#[cfg(feature = "h2")]
 fn each_stream_waits_for_its_own_answer_after_a_failed_write() {
     let (mut p, mut first) = pumped_with(h2, Timeout::Off, Body::empty(), |cfg| {
         cfg.limits.h2_streams(crate::StreamCount(2)).unwrap();
@@ -331,6 +332,7 @@ fn an_answer_on_a_broken_connection_waits_for_its_reader() {
 
 /// Every stream gets what arrived for it.
 #[test]
+#[cfg(feature = "h2")]
 fn each_stream_of_a_broken_connection_ends_for_itself() {
     let (mut p, mut first) = pumped_with(h2, Timeout::Off, Body::bytes("abcdefg"), |cfg| {
         cfg.limits.h2_streams(crate::StreamCount(3)).unwrap();

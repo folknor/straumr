@@ -10,6 +10,8 @@ WebSocket (RFC 6455) for clients and servers in pure Rust: a sans-IO engine
 
 ## Features
 
+The handshake uses HTTP/1.1. Even `dial` leaves HTTP/2 off in its dependencies.
+
 | Feature | What it adds |
 | --- | --- |
 | `tokio` | `straumr_ws::tokio`, over any `AsyncRead + AsyncWrite`, with split halves for two tasks |

@@ -7,8 +7,10 @@ use std::{error::Error as StdError, fmt, io, sync::Arc};
 use straumr_base::ids::ClientConnection;
 use straumr_base::time::Deadline;
 use straumr_base::{Shown, panics::Contained};
+#[cfg(feature = "h2")]
 use straumr_http_core::h2;
 #[cfg(feature = "high-level-client")]
+#[cfg(feature = "h2")]
 use straumr_http_core::h2::{conn::PeerGoAway, frame::StreamId};
 use straumr_tls::model::TlsCause;
 use straumr_tls::tls;
@@ -171,8 +173,10 @@ pub enum ErrorKind {
     Json,
     /// The peer reset the HTTP/2 stream with this code. A reset of this side is
     /// [`Self::Protocol`].
+    #[cfg(feature = "h2")]
     Reset(h2::ErrorCode),
     /// The peer sent a `GOAWAY` with this code that left the stream out.
+    #[cfg(feature = "h2")]
     GoAway(h2::ErrorCode),
     /// An [`io::Error`] made into this type by `?`, whose payload is none that a
     /// `Response` gave as a reader. It is the source.
@@ -242,9 +246,9 @@ impl ErrorKind {
             | Self::Decode
             | Self::Text
             | Self::Resume
-            | Self::Json
-            | Self::Reset(_)
-            | Self::GoAway(_) => Party::Peer,
+            | Self::Json => Party::Peer,
+            #[cfg(feature = "h2")]
+            Self::Reset(_) | Self::GoAway(_) => Party::Peer,
         }
     }
     pub fn connection_loss(self) -> Option<ConnectionLoss> {
@@ -253,6 +257,7 @@ impl ErrorKind {
                 Some(ConnectionLoss::Transport)
             }
             Self::OriginTls | Self::ProxyTls => Some(ConnectionLoss::Tls),
+            #[cfg(feature = "h2")]
             Self::GoAway(_) => Some(ConnectionLoss::GoAway),
             Self::PingTimeout => Some(ConnectionLoss::Ping),
             _ => None,
@@ -285,7 +290,9 @@ impl ErrorKind {
             Self::Connect | Self::Transport | Self::Io => (Transport, None),
             Self::ConnectionClosed => (Transport, Some(Io::ConnectionAborted)),
             Self::Protocol => (Fallback(F::Protocol), Some(Io::InvalidData)),
+            #[cfg(feature = "h2")]
             Self::Reset(_) => (Fallback(F::Reset), Some(Io::ConnectionReset)),
+            #[cfg(feature = "h2")]
             Self::GoAway(_) => (Fallback(F::GoAway), Some(Io::ConnectionAborted)),
             Self::Invalid => (Fallback(F::Request), Some(Io::InvalidInput)),
             Self::PoolFull(_) => (Fallback(F::Request), Some(Io::QuotaExceeded)),
@@ -808,7 +815,9 @@ impl fmt::Display for ErrorKind {
             Self::Decode => "the body of the response cannot be decoded",
             Self::Resume => "the response does not fit the transfer being resumed",
             Self::Json => "the JSON of the response cannot be read",
+            #[cfg(feature = "h2")]
             Self::Reset(code) => return write!(f, "the server reset the stream ({code})"),
+            #[cfg(feature = "h2")]
             Self::GoAway(code) => {
                 return write!(f, "the server's GOAWAY excluded this stream ({code})");
             }
@@ -830,12 +839,12 @@ impl fmt::Display for Error {
             ) => write!(f, ", {stage}"),
             _ => Ok(()),
         }?;
-        #[cfg(not(feature = "high-level-client"))]
+        #[cfg(not(all(feature = "high-level-client", feature = "h2")))]
         {
             Ok(())
         }
         // Where the kind says that the connection ended, which can have come of it.
-        #[cfg(feature = "high-level-client")]
+        #[cfg(all(feature = "high-level-client", feature = "h2"))]
         match (self.kind().connection_loss(), self.peer_goaway()) {
             (
                 Some(ConnectionLoss::Transport | ConnectionLoss::Tls | ConnectionLoss::Ping),

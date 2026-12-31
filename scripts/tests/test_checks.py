@@ -127,6 +127,22 @@ class Checks(unittest.TestCase):
                     edges = [edge if len(edge) == 3 else (crate, *edge) for edge in edges]
                     self.assertEqual(rejected(rules[name], edges), wrong)
 
+    def test_http1_features_cannot_pull_in_h2(self):
+        core = dict(name="straumr-http-core", dependencies=[], features={"h2": []})
+        edge = dict(name=core["name"], rename="engine", kind=None, optional=True,
+                    uses_default_features=False, features=[])
+        client = dict(name="straumr-http", dependencies=[edge], features={
+            "default": ["driver", "h2"], "driver": ["dep:engine"], "h2": ["engine?/h2"]})
+        via = dict(edge, name=client["name"], rename=None, optional=False, features=["driver"])
+        consumer = dict(name="consumer", dependencies=[via], features={})
+        inventory = {p["name"]: p for p in (core, client, consumer)}
+        for pkg in inventory.values():
+            self.assertFalse(list(workspace.http1_errors(pkg, inventory)))
+        via["uses_default_features"] = True
+        self.assertTrue(list(workspace.http1_errors(consumer, inventory)))
+        client["features"]["extra"] = ["engine?/h2"]
+        self.assertTrue(list(workspace.http1_errors(client, inventory)))
+
     def test_engines_only_share_base(self):
         for name, kind, count in [("straumr-base", None, 0), ("straumr-diagnostics", None, 1),
                                   ("straumr-new", "build", 1), ("straumr-test-support", "dev", 0)]:

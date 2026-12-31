@@ -60,7 +60,7 @@ features enable `blocking`, `high-level-client`, `webpki-roots`, and
 # Blocking client (default features)
 straumr-http = "0.0.2"
 
-# Tokio-only client (keep `public-suffix` when disabling defaults)
+# Tokio client for HTTP/1.1 only (add "h2" for HTTP/2)
 straumr-http = { version = "0.0.2", default-features = false, features = ["high-level-client", "tokio", "webpki-roots", "public-suffix"] }
 ```
 
@@ -68,7 +68,7 @@ See the [straumr-http README](crates/straumr-http/README.md),
 [straumr-fetch.rs](crates/straumr-http/examples/straumr-fetch.rs), and
 [pooled_client.rs](crates/straumr-http/examples/pooled_client.rs).
 
-**HTTP server** - use `straumr-server` (HTTP/1.1, and HTTP/2 with `web`). All features are off by default (the
+**HTTP server** - use `straumr-server` (HTTP/1.1, and HTTP/2 with `h2`). All features are off by default (the
 default build gives the router and a minimal blocking callback server over plain
 HTTP). Enable `web` for routes, streaming, middleware, SSE, and upgrades; add
 `tls` for HTTPS and `tokio` for Tokio listeners:
@@ -77,8 +77,8 @@ HTTP). Enable `web` for routes, streaming, middleware, SSE, and upgrades; add
 # Plain HTTP web server on threads
 straumr-server = { version = "0.0.2", features = ["web"] }
 
-# With TLS (add "tokio" for Tokio listeners; "json", "files", "compression", etc. as needed)
-straumr-server = { version = "0.0.2", features = ["web", "tls"] }
+# With TLS and HTTP/2 (add "tokio" for Tokio listeners; "json", "files", "compression", etc. as needed)
+straumr-server = { version = "0.0.2", features = ["h2", "tls"] }
 ```
 
 See the [straumr-server README](crates/straumr-server/README.md),
@@ -211,7 +211,7 @@ Omit `--features FEATURES` when the example has no required features.
 | `https_get` | `straumr-tls` | `ureq,webpki-roots` | Fetches an optional HTTPS URL with ureq and Straumr TLS. |
 | `blocking_server` | `straumr-server` | `web` | Serves GET requests at `http://127.0.0.1:8080/`. |
 | `async_server` | `straumr-server` | `web,tokio` | Echoes WebSocket messages at `ws://127.0.0.1:8081/ws`. |
-| `straumr-fetch` | `straumr-http` | `blocking,high-level-client` | Streams a URL to stdout. Pass `--h2` before the URL to offer HTTP/2 over TLS. |
+| `straumr-fetch` | `straumr-http` | `blocking,high-level-client` | Streams a URL to stdout. With the default `h2` feature, pass `--h2` before the URL to offer HTTP/2 over TLS. |
 | `pooled_client` | `straumr-http` | `high-level-client,tokio,webpki-roots` | Fetches an optional URL twice with one client pool. |
 | `tls_server` | `straumr-server` | `tls` | Binds to `127.0.0.1:8443` and prints its self-signed certificate to stdout. Redirect stdout to `localhost.pem` and run `curl --cacert localhost.pem --resolve localhost:8443:127.0.0.1 https://localhost:8443/`. |
 | `ws_client` | `straumr-ws` | `dial` | Connects to the running `async_server` and reads an echo. |

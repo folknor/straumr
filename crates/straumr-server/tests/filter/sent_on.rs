@@ -3,6 +3,7 @@ use super::*;
 use futures_lite::AsyncRead;
 
 /// GET / over HTTP/2: the preface, empty SETTINGS and a HEADERS frame that ends the stream.
+#[cfg(feature = "h2")]
 const HTTP2: &[u8] =
     b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0\0\0\x06\x01\x05\0\0\0\x01\x82\x86\x84\x41\x01a";
 
@@ -81,13 +82,16 @@ fn a_writer_hears_why_a_body_has_failed_that_was_sent_on() {
             assert!(out.starts_with(b"HTTP/1.1 200 ") && out.ends_with(b"\r\n\r\n"));
             finish();
         }
-        let config = Config {
-            http2: Some(web::Http2::default().with_prior_knowledge(true)),
-            ..Config::default()
-        };
-        block_on(app(len, layer, &tx).exchange(HTTP2, config)).unwrap();
-        let error = told.recv_timeout(patience()).unwrap();
-        assert!(mismatched(&error), "{what} over HTTP/2: {error:?}");
+        #[cfg(feature = "h2")]
+        {
+            let config = Config {
+                http2: Some(web::Http2::default().with_prior_knowledge(true)),
+                ..Config::default()
+            };
+            block_on(app(len, layer, &tx).exchange(HTTP2, config)).unwrap();
+            let error = told.recv_timeout(patience()).unwrap();
+            assert!(mismatched(&error), "{what} over HTTP/2: {error:?}");
+        }
     }
 }
 

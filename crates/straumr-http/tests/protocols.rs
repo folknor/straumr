@@ -1,9 +1,10 @@
 //! Which version of HTTP a client asks for, and speaks, under each policy.
 #![cfg(all(feature = "high-level-client", feature = "blocking"))]
+#[cfg(feature = "h2")]
+use std::{io::Read, num::NonZeroUsize};
 use std::{
-    io::{self, Read, Write},
+    io::{self, Write},
     net::{SocketAddr, TcpListener},
-    num::NonZeroUsize,
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering::SeqCst},
@@ -31,6 +32,7 @@ fn secure(name: &str, alpn: &[&[u8]]) -> (ServerConfig, RootCertStore) {
         .unwrap();
     (config, own.roots())
 }
+#[cfg(feature = "h2")]
 fn frame(kind: u8, flags: u8, id: u32, bytes: &[u8]) -> Vec<u8> {
     let mut data = u32::try_from(bytes.len()).unwrap().to_be_bytes()[1..].to_vec();
     data.extend_from_slice(&[kind, flags]);
@@ -39,6 +41,7 @@ fn frame(kind: u8, flags: u8, id: u32, bytes: &[u8]) -> Vec<u8> {
     data
 }
 /// Answers the first request over HTTP/2 with this header block and no body.
+#[cfg(feature = "h2")]
 fn answer_h2(s: &mut (impl Read + Write), block: &[u8]) {
     let mut preface = [0; 24];
     s.read_exact(&mut preface).unwrap();
@@ -69,7 +72,12 @@ fn config(protocol: ProtocolPolicy) -> Config {
 #[test]
 fn an_http_server_is_spoken_to_in_http1_unless_http2_is_known() {
     for scheme_policy in [SchemePolicy::Any, SchemePolicy::HttpsOrLoopback] {
-        for policy in [ProtocolPolicy::Http1, ProtocolPolicy::NegotiateHttp2OverTls] {
+        let policies = [
+            ProtocolPolicy::Http1,
+            #[cfg(feature = "h2")]
+            ProtocolPolicy::NegotiateHttp2OverTls,
+        ];
+        for policy in policies {
             let (listener, address) = listen();
             let peer = thread::spawn(move || {
                 let mut s = Peer::accept(&listener, patience());
@@ -89,39 +97,46 @@ fn an_http_server_is_spoken_to_in_http1_unless_http2_is_known() {
             assert_eq!(response.text().unwrap(), "ok");
             straumr_test_support::joined("the peer", patience(), peer);
         }
-        let (listener, address) = listen();
-        let peer = thread::spawn(move || {
-            let mut s = Peer::accept(&listener, patience());
-            answer_h2(&mut s, b"\x88");
-            drop(io::copy(&mut s, &mut io::sink()));
-        });
-        let client = BlockingClient::try_new(Config {
-            scheme_policy,
-            ..config(ProtocolPolicy::Http2PriorKnowledgeOnHttp)
-        })
-        .unwrap();
-        let request = Request::get(&format!("http://{address}/")).unwrap();
-        assert_eq!(client.send(request).unwrap().protocol, Protocol::Http2);
-        drop(client);
-        straumr_test_support::joined("the peer", patience(), peer);
+        #[cfg(feature = "h2")]
+        {
+            let (listener, address) = listen();
+            let peer = thread::spawn(move || {
+                let mut s = Peer::accept(&listener, patience());
+                answer_h2(&mut s, b"\x88");
+                drop(io::copy(&mut s, &mut io::sink()));
+            });
+            let client = BlockingClient::try_new(Config {
+                scheme_policy,
+                ..config(ProtocolPolicy::Http2PriorKnowledgeOnHttp)
+            })
+            .unwrap();
+            let request = Request::get(&format!("http://{address}/")).unwrap();
+            assert_eq!(client.send(request).unwrap().protocol, Protocol::Http2);
+            drop(client);
+            straumr_test_support::joined("the peer", patience(), peer);
+        }
     }
 }
 
 #[test]
 fn an_https_server_selects_from_the_offer() {
     let h1 = &OFFER[1..];
-    let (http1, http2) = (Protocol::Http1, Protocol::Http2);
+    let http1 = Protocol::Http1;
+    #[cfg(feature = "h2")]
+    let http2 = Protocol::Http2;
     for (policy, offer, cases) in [
         (
             ProtocolPolicy::Http1,
             h1,
             [(&OFFER[..], http1), (h1, http1), (&[], http1)],
         ),
+        #[cfg(feature = "h2")]
         (
             ProtocolPolicy::NegotiateHttp2OverTls,
             &OFFER[..],
             [(&OFFER[..], http2), (h1, http1), (&[], http1)],
         ),
+        #[cfg(feature = "h2")]
         (
             ProtocolPolicy::Http2PriorKnowledgeOnHttp,
             &OFFER[..],
@@ -134,13 +149,15 @@ fn an_https_server_selects_from_the_offer() {
             let peer = thread::spawn(move || {
                 let socket = Peer::accept(&listener, patience());
                 let mut s = TlsStream::new(socket, Connection::server(&server)).unwrap();
-                if protocol == Protocol::Http2 {
-                    answer_h2(&mut s, b"\x88");
-                } else {
-                    assert!(head(&mut s).unwrap().starts_with("GET / HTTP/1.1\r\n"));
-                    s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
-                        .unwrap();
-                    s.flush().unwrap();
+                match protocol {
+                    #[cfg(feature = "h2")]
+                    Protocol::Http2 => answer_h2(&mut s, b"\x88"),
+                    Protocol::Http1 => {
+                        assert!(head(&mut s).unwrap().starts_with("GET / HTTP/1.1\r\n"));
+                        s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                            .unwrap();
+                        s.flush().unwrap();
+                    }
                 }
                 drop(io::copy(&mut s, &mut io::sink()));
             });
@@ -173,7 +190,9 @@ fn an_https_server_selects_from_the_offer() {
 }
 
 /// Every dial: where to, and what it was to ask for.
+#[cfg(feature = "h2")]
 struct Asked(Direct, Mutex<Vec<(String, Protocol)>>);
+#[cfg(feature = "h2")]
 impl Connector for Asked {
     fn connect(&self, target: Target) -> Connect<'_> {
         let host = target.origin.dial_host().to_owned();
@@ -188,6 +207,7 @@ impl Connector for Asked {
 /// One client on both sides of a redirect. It does not follow one from `https` to `http`,
 /// and dials for the request that the caller then makes of it as for any other.
 #[test]
+#[cfg(feature = "h2")]
 fn one_client_changes_the_version_with_the_scheme() {
     let (server, roots) = secure("secure.test", &OFFER);
     let plain = |answer: &'static str| {
@@ -288,7 +308,9 @@ fn requests_to_an_http_server_dial_at_once() {
     });
     let client = BlockingClient::try_new(Config {
         connector: Arc::new(Both(AtomicUsize::new(0))),
-        ..config(ProtocolPolicy::NegotiateHttp2OverTls)
+        #[cfg(feature = "h2")]
+        protocol: ProtocolPolicy::NegotiateHttp2OverTls,
+        ..config(ProtocolPolicy::Http1)
     })
     .unwrap();
     let url = format!("http://{address}/");

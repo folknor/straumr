@@ -14,6 +14,7 @@ exclude = ["/tests"]
 all-features = true
 
 [features]
+h2 = []
 default = []
 # The client side: `ClientConn`, `Request`, response heads and their parser.
 client = []

@@ -61,10 +61,13 @@ fn wired_with<E: Engine>(
         head_timeout: Timeout::After(HEAD),
         idle_timeout: Timeout::After(IDLE),
         continue_timeout: Timeout::After(CONTINUE),
+        #[cfg(feature = "h2")]
         ping_interval: Timeout::After(NonZeroDuration::new(PING_INTERVAL).unwrap()),
+        #[cfg(feature = "h2")]
         ping_timeout: Timeout::After(NonZeroDuration::new(PING_TIMEOUT).unwrap()),
         ..Config::default()
     };
+    #[cfg(feature = "h2")]
     cfg.limits.h2_streams(crate::StreamCount(1)).unwrap();
     configure(&mut cfg);
     let cfg = SessionConfig::from(&cfg);
@@ -90,6 +93,7 @@ fn wired_with<E: Engine>(
 fn h1(cfg: &SessionConfig, _: ClientConnection, _: Reading) -> http1::H1Engine {
     http1::H1Engine::new(cfg, None)
 }
+#[cfg(feature = "h2")]
 fn h2(cfg: &SessionConfig, connection: ClientConnection, now: Reading) -> http2::H2Engine {
     http2::H2Engine::new(cfg, connection, now)
 }
@@ -597,12 +601,18 @@ fn pump_of<E: Engine>(w: Wired<E>) -> Pumped {
 // Give each deadline its own instant, including on clocks with subsecond precision.
 const HEAD: Duration = Duration::from_secs(121);
 const IDLE: Duration = Duration::from_millis(30_250);
+#[cfg(feature = "h2")]
 const PING_INTERVAL: Duration = Duration::from_millis(31_500);
+#[cfg(feature = "h2")]
 const PING_TIMEOUT: Duration = Duration::from_millis(750);
 const CONTINUE: Duration = Duration::from_millis(375);
+#[cfg(feature = "h2")]
 pub(super) const PING: [u8; 17] = [0, 0, 8, 6, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8];
+#[cfg(feature = "h2")]
 pub(super) const SETTINGS: [u8; 9] = [0, 0, 0, 4, 0, 0, 0, 0, 0];
+#[cfg(feature = "h2")]
 const GOAWAY: [u8; 17] = [0, 0, 8, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+#[cfg(feature = "h2")]
 const H2_HEAD: [u8; 10] = [0, 0, 1, 1, 4, 0, 0, 0, 1, 0x88];
 fn take(reader: &mut Reader, n: usize) -> Result<Vec<u8>> {
     use futures_lite::AsyncReadExt;
@@ -620,6 +630,7 @@ fn source(error: &Error) -> Option<&Error> {
     std::error::Error::source(error)?.downcast_ref()
 }
 /// The type, flags and payload of every frame in the output behind the preface.
+#[cfg(feature = "h2")]
 fn frames(output: &[u8]) -> Vec<(u8, u8, Vec<u8>)> {
     let mut rest = output.strip_prefix(straumr_http_core::H2_PREFACE).unwrap();
     let mut frames = Vec::new();
@@ -633,6 +644,7 @@ fn frames(output: &[u8]) -> Vec<(u8, u8, Vec<u8>)> {
     frames
 }
 /// PING with a payload of one byte.
+#[cfg(feature = "h2")]
 const BAD: [u8; 10] = [0, 0, 1, 6, 0, 0, 0, 0, 0, 0];
 
 /// Gives its bytes once it is told to.
@@ -653,10 +665,12 @@ impl AsyncRead for Gated {
 #[test]
 fn impossible_transport_counts_end_both_session_pumps() {
     for writing in [false, true] {
-        for (mut pump, mut call) in [
+        let pumps = [
             pumped(h1, Timeout::Off, Body::empty()),
+            #[cfg(feature = "h2")]
             pumped(h2, Timeout::Off, Body::empty()),
-        ] {
+        ];
+        for (mut pump, mut call) in pumps {
             pump.script.0.lock().unwrap().excess = Some(writing);
             pump.search();
             assert!(call.answer().is_err());

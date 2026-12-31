@@ -6,7 +6,7 @@ independently audited and never will be. We do rudimentary fuzzing with
 fuzzers in this repository.
 
 A pure-Rust HTTP server built on the sans-IO core of `straumr-http-core`. The
-small server speaks HTTP/1.1, the `web` layer HTTP/1.1 and HTTP/2.
+small server speaks HTTP/1.1, the `web` layer HTTP/1.1 and optionally HTTP/2.
 The default build gives you the router and a small blocking callback server.
 Optional features add the `web` application layer (routing, streaming bodies,
 middleware, SSE, and upgrades on plain threads or Tokio), TLS, request/response
@@ -42,6 +42,7 @@ All features are off by default. `json`, `form`, `multipart`, `extract`,
 
 | Feature | Adds |
 |---|---|
+| `h2` | Enables `web` and adds HTTP/2 over TLS or by prior knowledge |
 | `web` | `web::App` with blocking and async handlers, and `web::blocking::Server` on plain threads |
 | `tokio` | Tokio driver support; enable `web` as well for `web::runtime::Server` |
 | `tls` | HTTPS over `straumr-tls` on any listener given a `tls::Acceptor` |
@@ -411,7 +412,7 @@ server.tls(listener, acceptor, stop).await?;
 # }
 ```
 
-The web servers offer HTTP/2 there, see below. Use `Identity::from_pem(chain, key)` for real certificates and
+With `h2` the web servers offer HTTP/2 there, see below. Use `Identity::from_pem(chain, key)` for real certificates and
 `acceptor.set_identity(identity)` to reload them while running. It also takes a
 `straumr_tls::tls::Identity` whose key is in a device, and a `ServerIdentity`
 with a stapled response. To renew a staple, or the CRLs and roots for client
@@ -427,7 +428,7 @@ certificates or custom policies. Handlers read negotiated TLS details from
 
 ## HTTP/2 and gRPC
 
-By default both web servers prefer `h2` over `http/1.1` in TLS 1.3. On TLS 1.2
+Enable the `h2` feature for this section. Both web servers then prefer `h2` over `http/1.1` in TLS 1.3. On TLS 1.2
 they offer only `http/1.1`. A client that omits ALPN gets HTTP/1.1. If it sends
 an ALPN list, the handshake needs a common protocol. For example, a client
 offering only `h2` cannot connect over TLS 1.2.

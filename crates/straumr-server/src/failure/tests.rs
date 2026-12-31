@@ -205,6 +205,7 @@ fn neither_a_timeout_nor_this_servers_own_end_is_a_departure() {
     }
     // What the client gave as its reason stays with it.
     #[cfg(feature = "web")]
+    #[cfg(feature = "h2")]
     {
         let cancel = ResetCause::Peer(straumr_http_core::h2::ErrorCode::CANCEL);
         let failed = departed(io::Error::other(cancel));
@@ -284,6 +285,7 @@ fn only_what_the_server_cannot_have_caused_outlives_its_call() {
 /// Whether or not the other side still has it.
 #[cfg(feature = "web")]
 #[test]
+#[cfg(feature = "h2")]
 fn a_kept_error_is_recognised_the_same_whoever_holds_it() {
     let cancel = ResetCause::Peer(straumr_http_core::h2::ErrorCode::CANCEL);
     let reset = |e: &io::Error| e.get_ref().and_then(|e| e.downcast_ref()).copied();
@@ -392,6 +394,7 @@ fn what_is_copied_is_the_payload_on_both_sides() {
     check(crate::HandoffRefused::Missing);
     check(crate::InvalidSetting::NoListener);
     check(crate::blocking::BufferedFinalRequired);
+    #[cfg(feature = "h2")]
     check(Http2Error::ResetsSpent);
     check(Silent);
     check(crate::web::NoWorker::Full);

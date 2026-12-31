@@ -72,12 +72,16 @@
 //! `drain_timeout`. Long replies and upgraded sessions see it through
 //! [`ContextInfo::stop`] and [`ContextInfo::wait_stop`]. What is left then
 //! has its socket shut. Running code cannot be interrupted otherwise.
+#[cfg(feature = "h2")]
+use super::h2;
+#[cfg(feature = "h2")]
+use crate::{blocking::transport::Conn, time::Step};
+
 use super::{
     App, Body, Config, ContextInfo, Reader, Reply, Upgrade, Upgraded,
     ahead::Ahead,
     body::Feed,
     drive::{Found, Sources, Wire, drive},
-    h2,
     outbox::{Outbox, Owner, Rest},
     park::{Interest, Poller, Reason, Times},
     reply::{Opening, Takeover},
@@ -85,7 +89,7 @@ use super::{
 pub use crate::events::ServeFailure;
 use crate::life::Life;
 use crate::time::Attempt as Probe;
-use crate::time::{Budget, Halt, Step, Transfer, Wait};
+use crate::time::{Budget, Halt, Transfer, Wait};
 use crate::tuning::web::VAIN_WAITS;
 use crate::{
     BodyError, InvalidSetting, ListenerEvent, Phase, ServerConn,
@@ -94,7 +98,7 @@ use crate::{
         endpoint::{self, Security},
         listener::{Events, Listen, Slot, Startup},
         taken::{Attempt, ReadNow, Taken},
-        transport::{Conn, Socket, Transport},
+        transport::{Socket, Transport},
     },
     exchange::{UploadNeed, UploadPump, UploadState, UploadStep, Waiting},
     failure::{Failed, departed},
@@ -753,6 +757,7 @@ impl Exec {
                 ask.is_some() || self.call.made.load(Ordering::Acquire),
                 "a wait that nobody has asked for"
             );
+            #[cfg(feature = "h2")]
             if matches!(ask, Some(Ask::Duplex { moved: true, .. })) {
                 self.crowd = Crowd::default();
             }
@@ -811,6 +816,7 @@ impl Exec {
                 }
                 _ if self.call.made.load(Ordering::Acquire) => continue,
                 Some(Ask::Application(interest)) => (interest, true),
+                #[cfg(feature = "h2")]
                 Some(Ask::Duplex {
                     input,
                     room,
@@ -1088,9 +1094,11 @@ impl Wire for Direct<'_> {
             other => Err(other),
         }
     }
+    #[cfg(feature = "h2")]
     fn multiplexes(&self) -> bool {
         true
     }
+    #[cfg(feature = "h2")]
     fn multiplex(self, start: h2::Start<'_>) -> impl Future<Output = Result<(), Failed>> {
         self.slot().never_waits();
         let line = Line {
@@ -1119,6 +1127,7 @@ impl Sources for Direct<'_> {
 /// The socket of an HTTP/2 connection. Nothing here waits, so the connection
 /// has its thread only while something moves. What was not ready in the last turn is what it
 /// parks for.
+#[cfg(feature = "h2")]
 struct Line<'d> {
     wire: Direct<'d>,
     input: bool,
@@ -1128,6 +1137,7 @@ struct Line<'d> {
     /// Something went either way since it last parked.
     moved: bool,
 }
+#[cfg(feature = "h2")]
 impl h2::Stay for Line<'_> {
     fn poll_wait(&mut self, _: &mut Context<'_>, end: Deadline) -> Poll<()> {
         if end.passed(self.wire.link.now()).unwrap_or(true) {
@@ -1150,6 +1160,7 @@ impl h2::Stay for Line<'_> {
         Poll::Pending
     }
 }
+#[cfg(feature = "h2")]
 impl Line<'_> {
     fn output<T>(&mut self, result: Transfer<Option<T>>) -> h2::Operation<T> {
         let Step::Done(done) = crate::time::step(result)? else {
@@ -1160,6 +1171,7 @@ impl Line<'_> {
         done.map_or(Poll::Pending, |t| Poll::Ready(Ok(Step::Done(t))))
     }
 }
+#[cfg(feature = "h2")]
 impl<'d> h2::Link for Line<'d> {
     type Wire = Direct<'d>;
     type Left = Ashore<'d>;
@@ -1216,11 +1228,13 @@ impl<'d> h2::Link for Line<'d> {
 }
 /// What is left of the line once the socket is shut. That is always ready, for whoever would
 /// ask, so nobody can.
+#[cfg(feature = "h2")]
 struct Ashore<'d> {
     io: Conn,
     cell: &'d ParkCell,
     told: bool,
 }
+#[cfg(feature = "h2")]
 impl h2::Stay for Ashore<'_> {
     fn poll_wait(&mut self, _: &mut Context<'_>, end: Deadline) -> Poll<()> {
         if end.passed(self.io.now()).unwrap_or(true) {

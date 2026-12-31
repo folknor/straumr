@@ -491,7 +491,11 @@ impl<D: Driver> Seat<D> {
             && state.places.holder(self.key.id).is_some_and(interruptible);
         (reads, reads && state.woken(self.key.id))
     }
-    #[cfg(any(feature = "web", feature = "tls"))]
+    #[cfg(any(
+        feature = "tls",
+        feature = "h2",
+        all(feature = "web", feature = "tokio")
+    ))]
     pub fn evicted(&self) -> bool {
         self.hall.lock().places.evicted(self.key.id)
     }
@@ -509,6 +513,7 @@ impl<D: Driver> Seat<D> {
         assert!(self.hall.lock().places.evict_now(self.key.id));
     }
     #[cfg(all(test, feature = "web", feature = "tokio"))]
+    #[cfg(feature = "h2")]
     pub fn mark_evicted(&self, demand: Option<Demand>, now: straumr_base::time::Reading) -> usize {
         self.hall.lock().places.evict(demand, 1, now).0.len()
     }

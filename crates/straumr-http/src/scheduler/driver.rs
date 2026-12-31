@@ -198,6 +198,7 @@ impl Waiting {
         self.lock().plan.last
     }
     #[cfg(all(test, feature = "tokio"))]
+    #[cfg(feature = "h2")]
     pub(crate) fn is_attended(&self) -> bool {
         self.lock().attendant.is_some()
     }

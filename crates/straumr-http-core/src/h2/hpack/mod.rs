@@ -96,13 +96,7 @@ impl Overflow for () {}
 use crate::HeaderField;
 use crate::h2::error::ErrorCode;
 
-/// The size RFC 7541 and RFC 9113 count for each field on top of its name
-/// and value.
-pub const FIELD_OVERHEAD: usize = 32;
-
-pub(crate) const fn field_size(name: usize, value: usize) -> usize {
-    name.saturating_add(value).saturating_add(FIELD_OVERHEAD)
-}
+use crate::{FIELD_OVERHEAD, message::field_size};
 
 /// A field block the decoder refused. Every one is a connection error of
 /// type `COMPRESSION_ERROR` (RFC 9113 section 4.3): the decoder's dynamic
@@ -165,14 +159,6 @@ impl fmt::Display for HpackError {
 }
 
 impl std::error::Error for HpackError where Self: Send + Sync + 'static {}
-
-impl HeaderField<'_> {
-    /// The size RFC 9113 counts for this field: name, value, and 32.
-    #[must_use]
-    pub const fn size(&self) -> usize {
-        field_size(self.name.len(), self.value.len())
-    }
-}
 
 /// A decoded field section, with a budget on its size.
 ///

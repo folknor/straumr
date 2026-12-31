@@ -30,6 +30,7 @@ pub(super) enum Ask {
     /// The application has no outstanding stop notification.
     Application(Interest),
     /// Both calls and notifications, independently of socket interest.
+    #[cfg(feature = "h2")]
     Duplex {
         input: bool,
         room: bool,

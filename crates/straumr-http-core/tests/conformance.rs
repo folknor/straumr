@@ -1108,6 +1108,7 @@ fn http_dates_match_the_calendar_reading() {
 }
 
 #[test]
+#[cfg(feature = "h2")]
 fn hpack_matches_the_independent_reading() {
     use straumr_http_core::{
         HeaderField,
@@ -1158,6 +1159,7 @@ fn hpack_matches_the_independent_reading() {
 }
 
 #[test]
+#[cfg(feature = "h2")]
 fn http2_frame_layout_agrees_for_full_width_streams() {
     use straumr_http_core::h2::frame::{self, Frame, StreamId};
     use straumr_test_support::http2 as wire;

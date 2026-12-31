@@ -36,6 +36,7 @@ impl io::Write for Limited {
     }
 }
 #[cfg(test)]
+#[cfg(feature = "h2")]
 pub(in crate::web) fn memory_link() -> impl h2::Link {
     Memory(&[], Vec::new(), Life::default())
 }
@@ -51,10 +52,12 @@ impl<W: io::Write + Send> Wire for Memory<'_, W> {
     fn life(&self) -> &Life {
         &self.2
     }
+    #[cfg(feature = "h2")]
     fn multiplexes(&self) -> bool {
         true
     }
     /// All of the input is there, and its end is nobody's departure.
+    #[cfg(feature = "h2")]
     async fn multiplex(self, mut start: h2::Start<'_>) -> Result<(), Failed> {
         start.cfg.on_disconnect = OnDisconnect::Ignore;
         h2::serve(self, start).await
@@ -82,6 +85,7 @@ impl<W: io::Write + Send> Wire for Memory<'_, W> {
         Ok(())
     }
 }
+#[cfg(feature = "h2")]
 impl<W: io::Write + Send> h2::Stay for Memory<'_, W> {
     fn poll_wait(&mut self, _: &mut task::Context<'_>, _: Deadline) -> Poll<()> {
         Poll::Pending
@@ -90,6 +94,7 @@ impl<W: io::Write + Send> h2::Stay for Memory<'_, W> {
         Poll::Pending
     }
 }
+#[cfg(feature = "h2")]
 impl<W: io::Write + Send> h2::Link for Memory<'_, W> {
     type Wire = Self;
     type Left = Self;
@@ -115,7 +120,7 @@ impl<W: io::Write + Send> h2::Link for Memory<'_, W> {
 impl App {
     /// Exercise the entire HTTP path in memory. Use only with finite replies:
     /// no source is silent for too long here, and none gets a heartbeat.
-    /// With [`Http2::prior_knowledge`] this is HTTP/2 if the input begins with it.
+    /// With `Http2::prior_knowledge` this is HTTP/2 if the input begins with it.
     /// The replies have to fit into the windows that the input opens, since
     /// nothing comes after it.
     /// Await it in a Tokio runtime if the handlers need one: workers find it

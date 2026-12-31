@@ -5,10 +5,10 @@
 //! counters are per thread.
 #![cfg(feature = "web")]
 
-#[cfg(feature = "tokio")]
+#[cfg(all(feature = "tokio", feature = "h2"))]
 #[path = "support/bind.rs"]
 mod bind;
-#[cfg(feature = "tokio")]
+#[cfg(all(feature = "tokio", feature = "h2"))]
 #[path = "support/dial.rs"]
 mod dial;
 use straumr_server::BLOCK;
@@ -216,6 +216,7 @@ mod drive {
     /// On HTTP/2 as well, also after a client that asks for nothing has said something.
     #[cfg(feature = "tokio")]
     #[test]
+    #[cfg(feature = "h2")]
     fn an_idle_http2_connection_has_let_go_of_its_buffers() {
         use futures_lite::future::poll_once;
         use straumr_http_core::{
@@ -314,6 +315,7 @@ mod drive {
     /// twice, or something rare that every connection has room for, is not seen anywhere else.
     #[cfg(feature = "tokio")]
     #[test]
+    #[cfg(feature = "h2")]
     fn connections_and_requests_of_the_tokio_server_are_small() {
         use crate::{bind::Loopback as _, dial::Dial as _};
         use straumr_http_core::{
