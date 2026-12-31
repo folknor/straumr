@@ -449,11 +449,13 @@ pub fn run(args: &mut Args) -> Outcome {
     args.finish()?;
     let tls = tls
         .map(|own| {
-            let alpn: &[u8] = if script.h2 {
-                straumr_tls::ALPN_H2
+            use straumr_http_core::HttpProtocol;
+            let protocol = if script.h2 {
+                HttpProtocol::Http2
             } else {
-                straumr_tls::ALPN_HTTP_11
+                HttpProtocol::Http1
             };
+            let alpn = protocol.alpn();
             ServerConfig::builder(ServerPolicy::public(), own)
                 .alpn(vec![alpn.to_vec()])
                 .build()

@@ -162,7 +162,7 @@ fn takeover_waits_over_tls_accumulate_until_all_is_taken() {
         let slot = Arc::new(Slot::register(socket.clone(), false, clock.handle()));
         let life = crate::life::Life::attached(&cfg.transport, clock.time(), &slot);
         let link = Link::open(&slot, crate::Admission::default(), life, cfg);
-        let link = link.map_err(Failed::into_error).unwrap();
+        let (link, _) = link.map_err(Failed::into_error).unwrap();
         // What it reads from here on is not looked into.
         (link, socket, connecting.join().unwrap().into_inner())
     });
@@ -676,7 +676,7 @@ fn a_taken_socket_tracks_the_write_allowance() {
     use straumr_base::time::Timeout;
     let (slot, _events, _peer) = admitted();
     let cfg = Config::default();
-    let link = Link::open(
+    let (link, _) = Link::open(
         &slot,
         crate::Admission::default(),
         Life::attached(&cfg.transport, cfg.transport.clocks.now(), &slot),

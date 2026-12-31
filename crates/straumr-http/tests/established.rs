@@ -4,7 +4,7 @@
 
 use std::{io::Write, net::TcpListener, sync::Arc, thread};
 use straumr_diagnostics::{EventSubject, Level};
-use straumr_dial::model::HttpProtocol;
+use straumr_dial::Protocol;
 use straumr_dial::{Direct, TlsPolicy, TlsStream};
 use straumr_http::telemetry::Event;
 use straumr_http::{BlockingClient, Config, ProtocolPolicy, Request};
@@ -150,8 +150,8 @@ fn run_a_connection_tells_once_what_its_tls_has_settled() {
         // Who falls back to HTTP/1.1, and how often a connection was used again.
         let opened = Event::HttpConnectionOpened {
             connection,
-            preferred: HttpProtocol::Http2,
-            protocol: HttpProtocol::Http1,
+            preferred: Protocol::Http2,
+            protocol: Protocol::Http1,
         };
         let is_opening = |event: &&Event| matches!(event, Event::HttpConnectionOpened { .. });
         let openings: Vec<_> = events.iter().filter(is_opening).collect();

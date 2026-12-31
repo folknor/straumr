@@ -89,7 +89,12 @@ async fn slow_reader_silence_and_truncation() {
             };
             let result = paused::within(
                 support::PROMPT,
-                runtime::serve_connection(s, &app, cfg, ContextInfo::default(), Default::default()),
+                runtime::serve_connection(
+                    runtime::Opening::new(cfg).cleartext(s),
+                    &app,
+                    ContextInfo::default(),
+                    Default::default(),
+                ),
             )
             .await
             .unwrap();
@@ -194,9 +199,9 @@ async fn idle_and_handshake_do_not_block_drain() {
         let task = tokio::spawn(Server::new(app).tcp_with(
             listener,
             async { rx.await.unwrap() },
-            |mut s| async move {
+            |mut s, opening: runtime::Opening| async move {
                 s.read_u8().await?;
-                Ok(s)
+                Ok(opening.cleartext(s))
             },
         ));
         let mut silent = TcpStream::dial(addr).await.unwrap();
@@ -285,9 +290,11 @@ async fn the_accept_hook_spends_the_handshake_budget() {
                 // Reset or closed, with nothing said.
                 assert_eq!(peer.read(&mut [0; 1]).await.unwrap_or(0), 0);
             },
-            move |_| {
+            move |_, _| {
                 count.fetch_add(1, Ordering::SeqCst);
-                std::future::ready(Err::<TcpStream, _>(std::io::ErrorKind::Other.into()))
+                std::future::ready(Err::<runtime::Opened<TcpStream>, _>(
+                    std::io::ErrorKind::Other.into(),
+                ))
             },
         );
         woken_within(patience(), serving).await.unwrap().unwrap();
@@ -396,7 +403,12 @@ async fn cancelled_demand_and_error_latch() {
         };
         paused::within(
             support::PROMPT,
-            runtime::serve_connection(s, &app, cfg, ContextInfo::default(), Default::default()),
+            runtime::serve_connection(
+                runtime::Opening::new(cfg).cleartext(s),
+                &app,
+                ContextInfo::default(),
+                Default::default(),
+            ),
         )
         .await
         .unwrap()
@@ -433,9 +445,14 @@ async fn separate_idle_timer() {
         ..Config::default()
     };
     let task = tokio::spawn(async move {
-        runtime::serve_connection(s, &app, cfg, ContextInfo::default(), Default::default())
-            .await
-            .unwrap()
+        runtime::serve_connection(
+            runtime::Opening::new(cfg).cleartext(s),
+            &app,
+            ContextInfo::default(),
+            Default::default(),
+        )
+        .await
+        .unwrap()
     });
     peer.write_all(GET).await.unwrap();
     let mut out = [0; 128];
@@ -476,9 +493,8 @@ async fn stalled_upload_never_fakes_eof() {
         let (mut peer, s) = tokio::io::duplex(1024);
         let task = tokio::spawn(async move {
             runtime::serve_connection(
-                s,
+                runtime::Opening::new(Config::default()).cleartext(s),
                 &app,
-                Config::default(),
                 ContextInfo::default(),
                 Default::default(),
             )
@@ -559,7 +575,12 @@ async fn request_budget_covers_upload_and_handler_but_not_subscription() {
             };
             paused::within(
                 support::PROMPT,
-                runtime::serve_connection(s, &app, cfg, ContextInfo::default(), Default::default()),
+                runtime::serve_connection(
+                    runtime::Opening::new(cfg).cleartext(s),
+                    &app,
+                    ContextInfo::default(),
+                    Default::default(),
+                ),
             )
             .await
             .unwrap()
@@ -690,9 +711,8 @@ async fn erroring_download_never_commits_the_final_block() {
             .await
             .unwrap();
         let result = runtime::serve_connection(
-            s,
+            runtime::Opening::new(Config::default()).cleartext(s),
             &app,
-            Config::default(),
             ContextInfo::default(),
             Default::default(),
         )
@@ -742,9 +762,8 @@ async fn zero_linger_still_finishes_the_response() {
     woken_within(
         support::PROMPT,
         runtime::serve_connection(
-            stream,
+            runtime::Opening::new(config).cleartext(stream),
             &app,
-            config,
             ContextInfo::default(),
             Default::default(),
         ),
@@ -777,10 +796,15 @@ async fn partial_head_timeout_uses_configured_presentation() {
         let (s, mut peer) = tokio::io::duplex(512);
         peer.write_all(b"GET /").await.unwrap();
         assert!(
-            runtime::serve_connection(s, &app, cfg, ContextInfo::default(), Default::default())
-                .await
-                .unwrap()
-                .is_none()
+            runtime::serve_connection(
+                runtime::Opening::new(cfg).cleartext(s),
+                &app,
+                ContextInfo::default(),
+                Default::default()
+            )
+            .await
+            .unwrap()
+            .is_none()
         );
         let mut out = String::new();
         peer.read_to_string(&mut out).await.unwrap();
@@ -1004,9 +1028,8 @@ async fn total_deadline_preempts_the_first_read() {
     let result = woken_within(
         support::PROMPT,
         runtime::serve_connection(
-            s,
+            runtime::Opening::new(cfg).cleartext(s),
             &App::default(),
-            cfg,
             ContextInfo::default(),
             Default::default(),
         ),
@@ -1058,9 +1081,8 @@ fn both_entries_go_by_the_clock_of_their_runtime() {
                     let (stream, _peer) = tokio::io::duplex(256);
                     let app = App::default();
                     let served = runtime::serve_connection(
-                        stream,
+                        runtime::Opening::new(config()).cleartext(stream),
                         &app,
-                        config(),
                         ContextInfo::default(),
                         Default::default(),
                     );
@@ -1138,7 +1160,9 @@ async fn an_evicted_peer_makes_room_whether_or_not_it_takes_the_goodbye() {
         assert_eq!(GOODBYES.load(std::sync::atomic::Ordering::SeqCst), 2);
     };
     server
-        .tcp_with(listener, peers, |socket| async { Ok(Stuck(socket)) })
+        .tcp_with(listener, peers, |socket, opening: runtime::Opening| async {
+            Ok(opening.cleartext(Stuck(socket)))
+        })
         .await
         .unwrap();
 }

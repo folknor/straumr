@@ -543,12 +543,12 @@ impl Transport {
         }
     }
 
-    /// With HTTP/2 on offer if the driver speaks it.
+    /// `best` is what the driver would rather speak.
     pub(super) fn open(
         conn: &Conn,
         slot: &Arc<Slot>,
         _handshake: straumr_base::time::Timeout,
-        _http2: crate::exchange::Protocols,
+        _best: crate::HttpProtocol,
     ) -> Result<Self, Failed> {
         #[cfg(feature = "tls")]
         if let endpoint::Security::Tls(acceptor) = slot.socket().security() {
@@ -557,7 +557,7 @@ impl Transport {
             conn.left(Wait(end, Budget::Handshake))?;
             let tcp = slot.tcp().ok_or(io::ErrorKind::Unsupported);
             let stream = crate::tls::stream::Channel::accept(
-                acceptor.connection(_http2),
+                acceptor.connection(_best),
                 tcp.map_err(|kind| Failed::internal(kind.into()))?,
                 Some(Arc::clone(slot)),
                 end.earlier(conn.life.limits().total())

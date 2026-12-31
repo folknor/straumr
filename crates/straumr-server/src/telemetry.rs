@@ -232,10 +232,11 @@ straumr_diagnostics::events! {Event {
     /// need not come to a request. A client certificate that was presented has passed the checks of
     /// the server by then.
     ///
-    /// A handshake that failed or came too late has no such event. Neither has one that the
-    /// application ran itself, in the hook of `tcp_with` for one. If it calls `Acceptor::accept`,
-    /// `accept_async` or `accept_http2` for that, `HandshakeInfo::negotiated` of `Info::handshake`
-    /// gives the same.
+    /// That includes the handshake of `Opening::accept_tls` in the hook of `tcp_with`, once the hook has
+    /// returned what came of it, in time and for the same connection. One that
+    /// failed or came too late has no such event. Neither has one that the application ran itself:
+    /// with another stack, or with `Acceptor::accept` or `accept_async`, where
+    /// `HandshakeInfo::negotiated` of `Info::handshake` gives the same.
     ServerTlsEstablished {
         connection: ServerConnection,
         handshake: straumr_tls::tls::Negotiated,

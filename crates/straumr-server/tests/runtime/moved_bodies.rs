@@ -343,9 +343,8 @@ async fn an_upload_ends_with_the_app_it_was_given_to_on_tokio() {
     };
     let serving = tokio::spawn(async move {
         let done = runtime::serve_connection(
-            stream,
+            runtime::Opening::new(config).cleartext(stream),
             &app,
-            config,
             ContextInfo::default(),
             Default::default(),
         )
@@ -414,9 +413,13 @@ async fn a_demand_does_not_outlive_the_app_the_upload_was_given_to() {
     .unwrap();
     let serving = tokio::spawn(async move {
         let info = ContextInfo::default();
-        let done =
-            runtime::serve_connection(stream, &app, Config::default(), info, Default::default())
-                .await;
+        let done = runtime::serve_connection(
+            runtime::Opening::new(Config::default()).cleartext(stream),
+            &app,
+            info,
+            Default::default(),
+        )
+        .await;
         done.map(drop)
     });
     // The inner app has replied by then, and all wait for the gate.

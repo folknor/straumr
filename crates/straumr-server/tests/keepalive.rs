@@ -14,7 +14,10 @@ use crate::bind::Loopback as _;
 mod dial;
 use crate::dial::Dial as _;
 use std::time::Duration;
-use straumr_server::web::{App, runtime::Server};
+use straumr_server::web::{
+    App,
+    runtime::{Opened, Opening, Server},
+};
 use tokio::net::{TcpListener, TcpStream};
 
 #[cfg(unix)]
@@ -97,9 +100,9 @@ async fn an_accepted_socket_has_the_keepalive_asked_for() {
         let serving = server.tcp_with(
             listener,
             std::future::pending(),
-            move |socket: TcpStream| {
+            move |socket: TcpStream, _| {
                 let _taken = tx.send(socket);
-                async { Err::<TcpStream, _>(std::io::ErrorKind::Other.into()) }
+                async { Err::<Opened<TcpStream>, _>(std::io::ErrorKind::Other.into()) }
             },
         );
         let accepting = async {
@@ -166,10 +169,16 @@ async fn only_the_paused_reply_clears_the_kernel_timer() {
         .await
         .unwrap();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let serving = Server::new(app).tcp_with(listener, std::future::pending(), move |socket| {
-        let (r, w) = socket.into_split();
-        std::future::ready(Ok(tokio::io::join(r, Watch(w, tx.clone()))))
-    });
+    let serving = Server::new(app).tcp_with(
+        listener,
+        std::future::pending(),
+        move |socket, opening: Opening| {
+            let (r, w) = socket.into_split();
+            std::future::ready(Ok(
+                opening.cleartext(tokio::io::join(r, Watch(w, tx.clone())))
+            ))
+        },
+    );
     let check = async {
         peer.write_all(b"GET /pause HTTP/1.1\r\nHost: a\r\n\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\nGET /long HTTP/1.1\r\nHost: a\r\n\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n")
             .await
@@ -271,7 +280,13 @@ async fn a_connection_has_one_descriptor() {
             match way {
                 Way::Tcp => server.tcp(listener, forever).await,
                 Way::Mixed => server.serve([Listener::Tcp(listener)], forever).await,
-                Way::Hook => server.tcp_with(listener, forever, async |s| Ok(s)).await,
+                Way::Hook => {
+                    server
+                        .tcp_with(listener, forever, async |s, opening: Opening| {
+                            Ok(opening.cleartext(s))
+                        })
+                        .await
+                }
             }
         };
         let check = async {
@@ -319,10 +334,14 @@ async fn the_end_of_a_paused_reply_keeps_the_kernel_timer_off() {
         .await
         .unwrap();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let serving = Server::new(app).tcp_with(listener, std::future::pending(), move |socket| {
-        let _sent = tx.send(socket2::SockRef::from(&socket).try_clone().unwrap());
-        std::future::ready(Ok(socket))
-    });
+    let serving = Server::new(app).tcp_with(
+        listener,
+        std::future::pending(),
+        move |socket, opening: Opening| {
+            let _sent = tx.send(socket2::SockRef::from(&socket).try_clone().unwrap());
+            std::future::ready(Ok(opening.cleartext(socket)))
+        },
+    );
     let check = async {
         peer.write_all(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
             .await

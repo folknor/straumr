@@ -69,8 +69,10 @@ enum Kind {
     Threads,
     Tokio,
     Mixed,
-    /// The application runs TLS itself.
+    /// The hook of the application has the server's opening do it.
     Hook,
+    /// The same with an opening that is not that of the connection.
+    Elsewhere,
 }
 
 struct Served {
@@ -134,7 +136,7 @@ fn start(kind: Kind, acceptor: Acceptor, clock: Option<Arc<dyn Clock>>) -> Serve
             let number = running.stop.stats().server();
             served(number, Some(on_plain), running.any())
         }
-        Kind::Tokio | Kind::Mixed | Kind::Hook => {
+        Kind::Tokio | Kind::Mixed | Kind::Hook | Kind::Elsewhere => {
             let mut server = runtime::Server::new(app);
             server.listener = straumr_server::ListenerId(FIRST);
             server.config.transport.clocks.monotonic = clock;
@@ -150,10 +152,15 @@ fn start(kind: Kind, acceptor: Acceptor, clock: Option<Arc<dyn Clock>>) -> Serve
                         ];
                         server.serve(listeners, stop).await
                     }
-                    Kind::Hook => {
-                        let accept = move |socket| {
+                    Kind::Hook | Kind::Elsewhere => {
+                        let accept = move |socket, opening: runtime::Opening| {
                             let acceptor = acceptor.clone();
-                            async move { Ok(acceptor.accept_async(socket).await?.0) }
+                            let opening = if kind == Kind::Elsewhere {
+                                runtime::Opening::new(web::Config::default())
+                            } else {
+                                opening
+                            };
+                            async move { opening.accept_tls(&acceptor, socket).await }
                         };
                         server.tcp_with(secure, stop, accept).await
                     }
@@ -245,12 +252,32 @@ fn run_a_server_tells_once_what_the_tls_of_a_connection_has_settled() {
         assert_eq!(connections.len(), 4, "{kind:?}");
         let listener = FIRST + usize::from(has_plain);
         assert!(connections.iter().all(|c| c.listener.0 == listener));
-        let expected: Vec<_> = match kind {
-            Kind::Hook => Vec::new(),
-            _ => connections.into_iter().zip(expected).collect(),
-        };
+        let expected: Vec<_> = connections.into_iter().zip(expected).collect();
         assert_eq!(established(server), expected, "{kind:?}");
     }
+    // TLS is done there, but for a connection that nobody serves.
+    let acceptor = Acceptor::new(identity.clone()).unwrap();
+    let running = start(Kind::Elsewhere, acceptor, None);
+    let client = trusting(ClientPolicy::public().tls13_only(), &identity);
+    ask(running.secure, &client).unwrap_err();
+    let server = running.finish();
+    assert_eq!(accepted(server).len(), 1);
+    // It is the application that is at fault, so TLS had done its part.
+    let failed = seen(|event| match event {
+        Event::ServerFailed {
+            connection,
+            phase,
+            cause,
+            ..
+        } if connection.server == server => Some((phase, cause)),
+        _ => None,
+    });
+    let expected = (
+        ServerPhase::Handshake,
+        straumr_server::FailureCause::Application,
+    );
+    assert_eq!(failed, [expected]);
+    assert_eq!(established(server), []);
 }
 
 // The time for the handshake runs out behind one look at the clock after another, the last one

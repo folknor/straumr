@@ -46,21 +46,22 @@ impl<W: io::Write + Send> Sources for Memory<'_, W> {
     }
     type Inline = Infallible;
 }
-impl<W: io::Write + Send> Wire for Memory<'_, W> {
+impl<'a, W: io::Write + Send> Wire for Memory<'a, W> {
+    type Http2 = &'a Http2;
     /// App::exchange returns bytes only.
     type Handoff = Infallible;
     fn life(&self) -> &Life {
         &self.2
     }
-    #[cfg(feature = "h2")]
-    fn multiplexes(&self) -> bool {
-        true
-    }
     /// All of the input is there, and its end is nobody's departure.
     #[cfg(feature = "h2")]
-    async fn multiplex(self, mut start: h2::Start<'_>) -> Result<(), Failed> {
+    async fn multiplex(self, http2: Self::Http2, mut start: h2::Start<'_>) -> Result<(), Failed> {
         start.cfg.on_disconnect = OnDisconnect::Ignore;
-        h2::serve(self, start).await
+        h2::serve(self, http2, start).await
+    }
+    #[cfg(not(feature = "h2"))]
+    async fn multiplex(self, never: Self::Http2) -> Result<(), Failed> {
+        match *never {}
     }
     fn takes(&self, upgrade: Upgrade) -> Result<Infallible, Upgrade> {
         Err(upgrade)
@@ -146,7 +147,8 @@ pub(crate) async fn exchange(
     let wire = Memory(input, sink, life.clone());
     let threads = Threads::shared();
     let mut info = ContextInfo::default();
-    let served = drive(wire, app, &config, &mut info, &threads).await;
+    let begin = Established::Cleartext.begin(&config);
+    let served = drive(wire, begin, app, &config, &mut info, &threads).await;
     if let Some(end) = life.result() {
         return end.map_err(|failed| failed.ended(life.current()));
     }

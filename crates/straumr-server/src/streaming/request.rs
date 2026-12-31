@@ -93,7 +93,7 @@ pub struct ContextInfo {
     /// the clocks of the transport. In a request made in the process, which no driver
     /// touches, what is set here counts.
     // Public for that request, and since a private field would keep callers from
-    // `ContextInfo { tls, ..ContextInfo::default() }`, which a driver of a stream of
+    // `ContextInfo { stop, ..ContextInfo::default() }`, which a driver of a stream of
     // one's own begins with.
     pub clocks: crate::Clocks,
     /// Use the listener to select a proxy trust policy. If servers sharing an
@@ -104,9 +104,12 @@ pub struct ContextInfo {
     /// give it the token of a [`StopSource`](crate::StopSource) of yours, which then ends the
     /// connection as well. The default is that nothing stops it.
     pub stop: crate::StopToken,
-    /// Set by the TLS listeners. With `tls::Acceptor::accept`, copy it from
-    /// the stream, and with `accept_async` or `accept_http2` from beside it. After
-    /// `accept_http2` the driver sees there whether the client has chosen HTTP/2.
+    /// What the TLS handshake of this server has settled. A serving driver replaces it with what
+    /// the stream came with: that of a listener, of `web::runtime::Opening::accept_tls` or of a
+    /// `tls::Stream`. What is set here counts only in a request made in the process.
+    ///
+    /// `None` is no word for cleartext. It also stands for TLS that somebody else has ended, before
+    /// the server or in a hook.
     #[cfg(feature = "tls")]
     pub tls: Option<Arc<crate::tls::Info>>,
 }

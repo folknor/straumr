@@ -28,7 +28,7 @@ use straumr_server::{
     web::{
         App, BodyWatch, Config, ContextInfo, OnDisconnect, Request,
         multipart::{HeaderBytes, Limits, Multipart, Part, PartCount},
-        runtime::serve_connection,
+        runtime::{Opening, serve_connection},
     },
 };
 use straumr_test_support::HandClock;
@@ -387,9 +387,8 @@ fn arrive(kind: &str, body: &[u8], cuts: &BTreeSet<usize>, length: usize, setup:
     };
     let info = ContextInfo::default();
     let mut serve = pin!(serve_connection(
-        line,
+        Opening::new(config).cleartext(line),
         &app,
-        config,
         info,
         EventSink::new(tx).into()
     ));

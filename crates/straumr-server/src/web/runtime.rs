@@ -33,7 +33,9 @@
 //!     server.tcp(listener, stop).await
 //! }
 //! ```
-pub use crate::streaming::runtime::{Listener, Listeners, ServeFailure, Stream, sse};
+pub use crate::streaming::runtime::{
+    Listener, Listeners, Opened, Opening, ServeFailure, Stream, sse,
+};
 #[cfg(unix)]
 pub use crate::streaming::runtime::{Local, UnixStream};
 
@@ -41,7 +43,7 @@ use super::{App, Config, ContextInfo, Handoff, Resources};
 use crate::{
     EventSink, InvalidSetting, ListenerEvent, Security, ServerStats,
     events::Counts,
-    streaming::runtime::{Accepted, Engine, Handshake, Ready},
+    streaming::runtime::{Accepted, Engine, Handshake},
 };
 use std::{
     io,
@@ -138,16 +140,20 @@ impl Server {
                 listeners.into(),
                 Security::Plain,
                 shutdown,
-                |s: TcpStream, _| async { Ok(Ready::from(s)) },
+                |s: TcpStream, handshake| async { Ok(handshake.cleartext(s)) },
             )
             .await
     }
-    /// Serve HTTP over what `accept` makes of each TCP connection.
+    /// Serve HTTP over what `accept` makes of each TCP connection. It gets the [`Opening`] of that
+    /// connection, and returns what this has made of the stream. A plain one is
+    /// `Ok(opening.cleartext(socket))`. That of another connection is
+    /// [`OpeningError::Elsewhere`](super::OpeningError::Elsewhere).
     ///
     /// The accept hook runs inside admission and may perform a TLS handshake.
     /// It must finish within `handshake_timeout`, and once `head_grace` is over
     /// its future can be dropped to make room for another peer. An error it returns is
-    /// reported as [`Application`](crate::FailureCause::Application), unless it
+    /// reported as [`Application`](crate::FailureCause::Application), unless it is a fault of this
+    /// server's in `Opening::accept_tls` or
     /// comes directly from a TLS stream of
     /// straumr-tls. That is taken for the stream it makes of this socket, so
     /// wrap the error of any other. Return a Unix socket as a `runtime::UnixStream`.
@@ -165,8 +171,8 @@ impl Server {
     ) -> io::Result<crate::DrainReport>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-        H: Fn(TcpStream) -> F + Send + Sync + 'static,
-        F: Future<Output = io::Result<S>> + Send,
+        H: Fn(TcpStream, Opening) -> F + Send + Sync + 'static,
+        F: Future<Output = io::Result<Opened<S>>> + Send,
     {
         let accept = Arc::new(accept);
         self.engine()
@@ -177,7 +183,11 @@ impl Server {
                 move |s, handshake: Handshake| {
                     let accept = Arc::clone(&accept);
                     // What the hook does before its future counts as well.
-                    async move { handshake.hook(async { accept(s).await }).await }
+                    async move {
+                        handshake
+                            .hook(async |opening| accept(s, opening).await)
+                            .await
+                    }
                 },
             )
             .await
@@ -212,7 +222,7 @@ impl Server {
                 listeners.into(),
                 Security::Plain,
                 shutdown,
-                |s: UnixStream, _| async { Ok(Ready::from(s)) },
+                |s: UnixStream, handshake| async { Ok(handshake.cleartext(s)) },
             )
             .await
     }
@@ -229,7 +239,12 @@ impl Server {
     }
 }
 
-/// Drive one stream of your own. Give it a Unix socket as a `runtime::UnixStream`, which finds
+/// Drive one stream of your own, with the settings of the [`Opening`] that it comes from. On TLS of
+/// this crate and on any other this speaks what the handshake has settled, HTTP/2 included.
+/// `ContextInfo::tls` is that of `Opening::accept_tls`, and `None` for any other opening, whatever
+/// `info` has there.
+///
+/// Give it a Unix socket as a `runtime::UnixStream`, which finds
 /// out if the client takes no more output and never will.
 ///
 /// If the application has answered with [`Reply::upgrade`](super::Reply::upgrade), the
@@ -247,13 +262,12 @@ impl Server {
 /// reply without a length to an HTTP/1.0 client needs that end, and has failed then in
 /// [`crate::Phase::Response`].
 pub async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
-    stream: S,
+    opened: Opened<S>,
     app: &App,
-    cfg: Config,
     info: ContextInfo,
     resources: Resources,
 ) -> Result<Option<Handoff<S>>, crate::ConnectionError> {
-    crate::streaming::runtime::serve_connection(stream, app, cfg, info, resources).await
+    crate::streaming::runtime::serve_connection(opened, app, info, resources).await
 }
 
 #[cfg(unix)]

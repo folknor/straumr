@@ -85,7 +85,15 @@ fn a_body_whose_thread_cannot_be_started_is_a_503() {
         ),
     );
     let mut info = ContextInfo::default();
-    block_on(drive(wire, &app, &Config::default(), &mut info, &threads)).unwrap();
+    block_on(drive(
+        wire,
+        Begin::Http1 { prior: None },
+        &app,
+        &Config::default(),
+        &mut info,
+        &threads,
+    ))
+    .unwrap();
     let out = String::from_utf8(bytes).unwrap();
     let statuses: Vec<_> = out.split("HTTP/1.1 ").skip(1).map(|r| &r[..3]).collect();
     assert_eq!(statuses, ["503", "503", "200", "503"], "{out}");
@@ -137,7 +145,14 @@ fn web_driver_a_yield_during_an_upload_is_the_bodys_if_it_is_wanted() {
         let wire = Memory(post, Vec::new(), observed.clone());
         let mut info = ContextInfo::default();
         let threads = Threads::shared();
-        let served = Box::pin(drive(wire, &app, &cfg, &mut info, &threads));
+        let served = Box::pin(drive(
+            wire,
+            Begin::Http1 { prior: None },
+            &app,
+            &cfg,
+            &mut info,
+            &threads,
+        ));
         assert!(block_on(futures_lite::future::poll_once(served)).is_none());
         assert_eq!(observed.current(), phase);
     }
@@ -319,7 +334,12 @@ async fn a_synchronous_reader_gets_what_has_arrived_in_one_go() {
             past: Arc::default(),
         };
         let own = (Config::default(), ContextInfo::default());
-        let served = runtime::serve_connection(stream, &app, own.0, own.1, Default::default());
+        let served = runtime::serve_connection(
+            runtime::Opening::new(own.0).cleartext(stream),
+            &app,
+            own.1,
+            Default::default(),
+        );
         tokio::select! {
             biased;
             read = reads.recv() => read.unwrap(),
@@ -357,7 +377,13 @@ async fn a_connection_that_fails_behind_some_of_an_upload_is_not_read_again() {
             ..Config::default()
         };
         let info = ContextInfo::default();
-        let served = runtime::serve_connection(stream, &app, cfg, info, Default::default()).await;
+        let served = runtime::serve_connection(
+            runtime::Opening::new(cfg).cleartext(stream),
+            &app,
+            info,
+            Default::default(),
+        )
+        .await;
         let Err(error) = served else {
             panic!("the upload was cut off");
         };

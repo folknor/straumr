@@ -63,8 +63,7 @@ required-features = ["tls"]
 
 [dev-dependencies]
 straumr-pki.workspace = true
-# Test rejection of a connector that returns an HTTP/2 transport.
-straumr-dial = { workspace = true, features = ["h2"] }
+straumr-dial.workspace = true
 straumr-diagnostics = { workspace = true, features = ["observer"] }
 straumr-test-support = { workspace = true, features = ["tokio"] }
 straumr-test-tls.workspace = true

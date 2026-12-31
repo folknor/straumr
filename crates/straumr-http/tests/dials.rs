@@ -8,9 +8,7 @@ use std::{
 };
 use straumr_base::ids::ClientConnection;
 use straumr_diagnostics::EventSubject;
-use straumr_dial::{
-    Connect, Connector, Resolve, Resolver, Target, model::HttpProtocol, socket::DialError,
-};
+use straumr_dial::{Connect, Connector, Protocol, Resolve, Resolver, Target, socket::DialError};
 use straumr_http::model::{
     HttpConnectionEnd, HttpDialStage as Stage, HttpFailure, HttpRetirement as Retirement,
 };
@@ -224,8 +222,8 @@ async fn an_origin_that_makes_room() {
         let at = events.iter().position(is_opened).unwrap();
         let Event::HttpConnectionOpened {
             connection,
-            preferred: HttpProtocol::Http1,
-            protocol: HttpProtocol::Http1,
+            preferred: Protocol::Http1,
+            protocol: Protocol::Http1,
         } = events.remove(at)
         else {
             panic!("HTTP/1.1 was asked for")

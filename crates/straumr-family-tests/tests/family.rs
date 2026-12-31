@@ -306,16 +306,12 @@ mod asynchronous {
         let task = tokio::spawn(async move {
             woken_within(patience(), async {
                 let socket = listener.accept().await.unwrap().0;
-                let (stream, tls) = acceptor.accept_http2(socket).await.unwrap();
-                let info = web::ContextInfo {
-                    tls: Some(tls),
-                    ..web::ContextInfo::default()
-                };
+                let opening = web::runtime::Opening::new(server_config());
+                let opened = opening.accept_tls(&acceptor, socket).await.unwrap();
                 if let Some((up, state)) = web::runtime::serve_connection(
-                    stream,
+                    opened,
                     &app(),
-                    server_config(),
-                    info,
+                    web::ContextInfo::default(),
                     Default::default(),
                 )
                 .await

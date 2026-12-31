@@ -5,6 +5,7 @@ use super::{
     Whose,
     ahead::Ahead,
     drive::{self, Wire},
+    established::{Established, Http2},
     quiet::{Patience, Wait as QuietWait},
     reply::TokioTakeover,
 };
@@ -260,9 +261,7 @@ async fn timed<T>(
 pub(crate) struct Handshake {
     clock: Arc<dyn Clock>,
     budget: straumr_base::time::Timeout,
-    /// Whether to offer HTTP/2.
-    #[cfg(feature = "tls")]
-    protocols: crate::exchange::Protocols,
+    opening: Opening,
 }
 impl Handshake {
     #[cfg(feature = "tls")]
@@ -270,45 +269,49 @@ impl Handshake {
         self,
         socket: TcpStream,
         acceptor: crate::tls::Acceptor,
-    ) -> Result<Ready<crate::tls::AsyncStream>, Failed> {
-        let protocols = self.protocols;
-        let opening = async {
-            let opened = acceptor.accept_any(socket, protocols).await;
+    ) -> Result<Opened<crate::tls::AsyncStream>, Failed> {
+        self.within(async |opening| {
+            let opened = opening.accept_tls(&acceptor, socket).await;
             opened.map_err(Failed::wire)
-        };
-        let (stream, info) = self.within(opening).await?;
-        Ok(Ready {
-            stream,
-            tls: Some(info),
         })
+        .await
+    }
+
+    /// Nothing is shaken here.
+    pub fn cleartext<S>(self, stream: S) -> Opened<S> {
+        self.opening.cleartext(stream)
     }
 
     /// The opening is the application's.
     pub async fn hook<S>(
         self,
-        opening: impl Future<Output = io::Result<S>>,
-    ) -> Result<Ready<S>, Failed> {
-        self.within(async { opening.await.map_err(hooked) })
+        open: impl AsyncFnOnce(Opening) -> io::Result<Opened<S>>,
+    ) -> Result<Opened<S>, Failed> {
+        self.within(async |opening| open(opening).await.map_err(hooked))
             .await
-            .map(Ready::from)
     }
 
     /// The opening says whose failure its own is. An error of its that looks
     /// like the end of this budget may be that of another.
     async fn within<T>(
         self,
-        opening: impl Future<Output = Result<T, Failed>>,
+        open: impl AsyncFnOnce(Opening) -> Result<T, Failed>,
     ) -> Result<T, Failed> {
-        let end = Deadline::after(straumr_base::time::now(self.clock.as_ref()), self.budget);
+        let Self {
+            clock,
+            budget,
+            opening,
+        } = self;
+        let end = Deadline::after(straumr_base::time::now(clock.as_ref()), budget);
         let in_time = || {
             left(
                 end,
-                straumr_base::time::now(self.clock.as_ref()),
+                straumr_base::time::now(clock.as_ref()),
                 Budget::Handshake,
             )
         };
         in_time()?;
-        let opened = within(&self.clock, end, opening).await;
+        let opened = within(&clock, end, open(opening)).await;
         let opened = opened.ok_or(Halt::Budget(Budget::Handshake))??;
         in_time()?;
         Ok(opened)
@@ -421,8 +424,9 @@ impl Inlet {
     }
 }
 
-impl<S: AsyncRead + AsyncWrite + Unpin, O: Owner> Wire for Socket<'_, S, O> {
+impl<'a, S: AsyncRead + AsyncWrite + Unpin, O: Owner> Wire for Socket<'a, S, O> {
     type Handoff = O::Handoff;
+    type Http2 = &'a Http2;
     fn life(&self) -> &Life {
         &self.life
     }
@@ -525,12 +529,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin, O: Owner> Wire for Socket<'_, S, O> {
         .await
     }
     #[cfg(feature = "h2")]
-    fn multiplexes(&self) -> bool {
-        true
+    fn multiplex(
+        self,
+        http2: Self::Http2,
+        start: h2::Start<'_>,
+    ) -> impl Future<Output = Result<(), Failed>> {
+        h2::serve(line::Line::new(self), http2, start)
     }
-    #[cfg(feature = "h2")]
-    fn multiplex(self, start: h2::Start<'_>) -> impl Future<Output = Result<(), Failed>> {
-        h2::serve(line::Line::new(self), start)
+    #[cfg(not(feature = "h2"))]
+    async fn multiplex(self, never: Self::Http2) -> Result<(), Failed> {
+        match *never {}
     }
     fn ahead(&mut self) -> Option<&mut Ahead> {
         Some(&mut self.inlet.ahead)
@@ -597,6 +605,7 @@ struct Host<'a, S, O> {
     tcp: Below<S>,
     owner: O,
     threads: &'a Threads,
+    known: &'a Established,
 }
 /// A connection that is to be handed over, if it is, with the other descriptor of a socket that
 /// is hidden in it.
@@ -619,8 +628,13 @@ fn connection<'a, S: AsyncRead + AsyncWrite + Unpin, O: Owner>(
         inlet: Inlet::default(),
     };
     let threads = host.threads;
+    #[cfg(feature = "tls")]
+    {
+        info.tls = host.known.tls().cloned();
+    }
+    let begin = host.known.begin(cfg);
     async move {
-        let served = drive::drive(wire, app, cfg, &mut info, threads).await?;
+        let served = drive::drive(wire, begin, app, cfg, &mut info, threads).await?;
         Ok(served.map(|(wire, leftover, handoff)| {
             let up = Upgraded {
                 stream: wire.stream,
@@ -637,13 +651,17 @@ fn own_clock(cfg: &mut Config) -> Arc<dyn Clock> {
     Arc::clone(clock.get_or_insert_with(|| Arc::new(TokioClock::current())))
 }
 pub(crate) async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
-    stream: S,
+    opened: Opened<S>,
     app: &dyn Service,
-    mut cfg: Config,
     info: ContextInfo,
     resources: Resources,
 ) -> Result<Option<Handoff<S>>, ConnectionError> {
     let Resources { threads, events } = resources;
+    let (stream, known, cfg) = opened
+        .of(None)
+        .map_err(|elsewhere| Failed::application(elsewhere.into()).ended(Phase::Setup))?;
+    let mut cfg = Arc::unwrap_or_clone(cfg);
+    // Not before: the opening can have been made outside of the runtime that serves it.
     own_clock(&mut cfg);
     let whose = Whose {
         events: events.weak(),
@@ -663,6 +681,7 @@ pub(crate) async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
             wake,
             owner: Caller,
             threads: &threads,
+            known: &known,
         };
         let task = std::pin::pin!(connection(stream, app, &cfg, info, host));
         bounded(&life, |_| false, task).await
@@ -691,9 +710,11 @@ pub(crate) async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
 #[cfg(feature = "h2")]
 mod line;
 mod listener;
+mod opening;
 pub(crate) use listener::Accepted;
 use listener::{Listen, Setup, next_accept};
 pub use listener::{Listener, Listeners};
+pub use opening::{Opened, Opening};
 mod stream;
 #[cfg(unix)]
 pub use straumr_host::UnixStream;
@@ -722,7 +743,7 @@ impl Engine {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
         H: Fn(L::Stream, Handshake) -> F + Send + Sync + 'static,
-        F: Future<Output = Result<Ready<S>, Failed>> + Send,
+        F: Future<Output = Result<Opened<S>, Failed>> + Send,
     {
         let Listeners(listeners) = listeners;
         self.admission
@@ -809,8 +830,7 @@ impl Engine {
             let handshake = Handshake {
                 clock: Arc::clone(&clock),
                 budget: self.admission.handshake_timeout,
-                #[cfg(feature = "tls")]
-                protocols: cfg.protocols(),
+                opening: Opening::admitted(key, &config),
             };
             let accept = Arc::clone(&accept);
             let threads = Threads::clone(&threads);
@@ -827,7 +847,7 @@ impl Engine {
                         let beside = setup.map_err(Failed::wire)?;
                         life.phase(Phase::Handshake);
                         // The hook goes no further once it is not wanted any more.
-                        let ready = tokio::select! {
+                        let opened = tokio::select! {
                             biased;
                             _ = stop.stopped() => return Ok(Ended::Cut),
                             _ = wake.notified() => return Ok(Ended::Cut),
@@ -843,15 +863,13 @@ impl Engine {
                             }
                             return Err(over.into());
                         }
+                        let (stream, known, _) = opened
+                            .of(Some(key))
+                            .map_err(|elsewhere| Failed::application(elsewhere.into()))?;
                         #[cfg(feature = "tls")]
-                        if let Some(info) = &ready.tls {
+                        if let Some(info) = known.tls() {
                             life.whose().secured(info);
                         }
-                        #[cfg(feature = "tls")]
-                        let info = ContextInfo {
-                            tls: ready.tls,
-                            ..info
-                        };
                         let host = Host {
                             tcp: Below::of(beside),
                             life: life.clone(),
@@ -864,9 +882,9 @@ impl Engine {
                                 },
                             },
                             threads: &threads,
+                            known: &known,
                         };
-                        let served =
-                            connection(ready.stream, app.as_ref(), &cfg, info, host).await?;
+                        let served = connection(stream, app.as_ref(), &cfg, info, host).await?;
                         if let Some((up, session, beside)) = served {
                             life.alive()?;
                             life.phase(Phase::Upgrade);
@@ -1011,28 +1029,15 @@ impl Tasks {
 /// What an accept hook returned.
 fn hooked(error: io::Error) -> Failed {
     #[cfg(feature = "tls")]
-    if !matches!(
-        straumr_tls::StreamFailure::of(&error),
-        straumr_tls::StreamFailure::Unmarked
-    ) {
+    if crate::tls::SelectionFault::is(&error)
+        || !matches!(
+            straumr_tls::StreamFailure::of(&error),
+            straumr_tls::StreamFailure::Unmarked
+        )
+    {
         return Failed::wire(error);
     }
     Failed::application(error)
-}
-/// An accepted stream, after any handshake.
-pub(crate) struct Ready<S> {
-    stream: S,
-    #[cfg(feature = "tls")]
-    tls: Option<Arc<crate::tls::Info>>,
-}
-impl<S> From<S> for Ready<S> {
-    fn from(stream: S) -> Self {
-        Self {
-            stream,
-            #[cfg(feature = "tls")]
-            tls: None,
-        }
-    }
 }
 /// A bounded pipe for an event stream. The producer can select on shutdown and
 /// may be quiet between two events: heartbeats are looked after, see

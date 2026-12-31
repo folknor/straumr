@@ -42,9 +42,8 @@ async fn rejects_undeliverable_handoffs_before_switching() {
         let (s, mut peer) = tokio::io::duplex(1024);
         peer.write_all(SWITCH).await.unwrap();
         let up = runtime::serve_connection(
-            s,
+            runtime::Opening::new(Config::default()).cleartext(s),
             &app,
-            Config::default(),
             ContextInfo::default(),
             Default::default(),
         )
@@ -79,9 +78,8 @@ async fn early_websocket_frame() {
     );
     peer.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n\x81\x81\x01\x02\x03\x04Y").await.unwrap();
     let (up, ()) = runtime::serve_connection(
-        s,
+        runtime::Opening::new(Config::default()).cleartext(s),
         &app,
-        Config::default(),
         ContextInfo::default(),
         Default::default(),
     )
@@ -218,7 +216,9 @@ async fn a_route_says_who_takes_its_connection_on_every_listener() {
                 server.serve(listeners, clients).await
             }
             2 => {
-                let hook = |socket| async { Ok(Hooked(socket)) };
+                let hook = |socket, opening: runtime::Opening| async {
+                    Ok(opening.cleartext(Hooked(socket)))
+                };
                 server.tcp_with(listener, clients, hook).await
             }
             #[cfg(unix)]
@@ -330,8 +330,12 @@ async fn what_a_takeover_holds_is_dropped_if_it_never_comes_about() {
         async { Reply::upgrade(demo(), permit) }
     });
     let info = ContextInfo::default();
-    let served =
-        runtime::serve_connection(stream, &app, Config::default(), info, Default::default());
+    let served = runtime::serve_connection(
+        runtime::Opening::new(Config::default()).cleartext(stream),
+        &app,
+        info,
+        Default::default(),
+    );
     assert!(served.await.is_err());
     assert_eq!(told.try_iter().collect::<Vec<_>>(), ["dropped"]);
 }

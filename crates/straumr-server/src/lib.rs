@@ -48,9 +48,9 @@ pub use straumr_base::time::{
 };
 pub use straumr_host::SystemClock;
 pub use straumr_http_core::{
-    AnswerHead, BodyFraming, BodyLimit, Bytes, FinalStatus, Handoff, Head, HttpRule, InvalidLimit,
-    LimitKind, Limits, Method, OverLimit, OwnedRequestHead, RefusalStatus, RequestHead,
-    RequestMessage, Response, Setting, UsageError, Version,
+    AnswerHead, BodyFraming, BodyLimit, Bytes, FinalStatus, Handoff, Head, HttpProtocol, HttpRule,
+    InvalidLimit, LimitKind, Limits, Method, OverLimit, OwnedRequestHead, RefusalStatus,
+    RequestHead, RequestMessage, Response, Setting, UsageError, Version,
 };
 use straumr_http_core::{BodyPlan, HttpDate, PreparedResponse, Progress, ServerConn, ServerEvent};
 #[cfg(feature = "web")]

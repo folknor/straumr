@@ -699,8 +699,12 @@ fn a_late_panic_of_a_worker_still_reaches_the_channel() {
         let info = ContextInfo::default();
         let serving = tokio::spawn(async move {
             let config = Config::default();
-            let done =
-                runtime::serve_connection(stream, &app, config, info, EventSink::new(tx).into());
+            let done = runtime::serve_connection(
+                runtime::Opening::new(config).cleartext(stream),
+                &app,
+                info,
+                EventSink::new(tx).into(),
+            );
             done.await.map(drop)
         });
         straumr_test_support::eventually_async("the handler", async || running.try_recv().is_ok())

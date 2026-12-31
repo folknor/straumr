@@ -71,6 +71,8 @@ pub use message::{BodySize, FIELD_OVERHEAD, HeaderField, OutgoingBody, ResponseM
 mod out;
 mod parse;
 mod preface;
+mod protocol;
+pub use protocol::HttpProtocol;
 mod raw;
 mod redact;
 pub use redact::Hidden;

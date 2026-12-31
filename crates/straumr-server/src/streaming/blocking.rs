@@ -5,6 +5,7 @@ use super::{
     ahead::Ahead,
     body::Feed,
     drive::{Found, Sources, Wire, drive},
+    established::Http2,
     outbox::{Outbox, Owner, Rest},
     park::{Interest, Poller, Reason, Times},
     reply::{Opening, Takeover},
@@ -194,15 +195,16 @@ impl Worker {
     }
 
     async fn run(&self, slot: &Arc<Slot>, life: &Life, cell: &ParkCell) -> Result<(), Failed> {
-        let link = Link::open(slot, self.admission, life.clone(), &self.config)?;
+        let (link, known) = Link::open(slot, self.admission, life.clone(), &self.config)?;
         let mut info = ContextInfo {
             #[cfg(feature = "tls")]
-            tls: link.stream.info().cloned(),
+            tls: known.tls().cloned(),
             ..ContextInfo::default()
         };
         let wire = Direct { link, cell };
         let done = drive(
             wire,
+            known.begin(&self.config),
             self.app.as_ref(),
             &self.config,
             &mut info,
@@ -765,8 +767,9 @@ enum Handoff {
 }
 /// The thread of the connection may block. Only [`Direct`] says so.
 struct InPlace(());
-impl Wire for Direct<'_> {
+impl<'a> Wire for Direct<'a> {
     const BLOCKING: bool = true;
+    type Http2 = &'a Http2;
     type Handoff = Handoff;
     fn life(&self) -> &Life {
         self.link.io.life()
@@ -914,13 +917,17 @@ impl Wire for Direct<'_> {
         }
     }
     #[cfg(feature = "h2")]
-    fn multiplexes(&self) -> bool {
-        true
-    }
-    #[cfg(feature = "h2")]
-    fn multiplex(self, start: h2::Start<'_>) -> impl Future<Output = Result<(), Failed>> {
+    fn multiplex(
+        self,
+        http2: Self::Http2,
+        start: h2::Start<'_>,
+    ) -> impl Future<Output = Result<(), Failed>> {
         self.slot().never_waits();
-        h2::serve(line::Line::new(self), start)
+        h2::serve(line::Line::new(self), http2, start)
+    }
+    #[cfg(not(feature = "h2"))]
+    async fn multiplex(self, never: Self::Http2) -> Result<(), Failed> {
+        match *never {}
     }
 }
 impl Sources for Direct<'_> {

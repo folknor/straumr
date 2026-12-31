@@ -119,8 +119,12 @@ fn get_seen(
                 return runtime.block_on(async {
                     stream.set_nonblocking(true).unwrap();
                     let stream = tokio::net::TcpStream::from_std(stream).unwrap();
-                    let served =
-                        runtime::serve_connection(stream, &app, config, info, events.into());
+                    let served = runtime::serve_connection(
+                        runtime::Opening::new(config).cleartext(stream),
+                        &app,
+                        info,
+                        events.into(),
+                    );
                     let ended = served.await.err();
                     ended.map(|ended| (ended.cause, ended.error.kind()))
                 });

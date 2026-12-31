@@ -1,13 +1,12 @@
 use super::{
     ahead::Ahead,
     blocks::{Block, Blocks, Owed},
+    established::Begin,
     producer::Outcome,
     quiet::{Patience, Wait as QuietWait},
     stage::{Stage, Started, furnish},
     *,
 };
-#[cfg(feature = "h2")]
-use crate::InvalidSetting;
 use crate::life::{Life, Limits};
 use crate::time::{Attempt, Budget, Halt, Transfer, Wait};
 use crate::tuning::streaming as tuning;
@@ -214,6 +213,8 @@ pub(crate) trait Wire: Sources + Sized {
     const BLOCKING: bool = false;
     /// What becomes of a connection that this driver can hand over.
     type Handoff;
+    /// What it needs to go on with HTTP/2, or [`Infallible`] if it does not speak that.
+    type Http2: Copy;
     fn life(&self) -> &Life;
     /// Zero is the end of the peer's input and nothing else. A driver that ends
     /// the wait for a head itself, to stop or to make room, says
@@ -288,16 +289,12 @@ pub(crate) trait Wire: Sources + Sized {
             sync::Leave::default()
         }
     }
-    /// Whether this driver can speak HTTP/2, with [`multiplex`](Self::multiplex).
-    #[cfg(feature = "h2")]
-    fn multiplexes(&self) -> bool {
-        false
-    }
     /// Go on with HTTP/2 to the end of the connection.
-    #[cfg(feature = "h2")]
-    async fn multiplex(self, _start: h2::Start<'_>) -> Result<(), Failed> {
-        Err(InvalidSetting::Http2Unsupported.into())
-    }
+    async fn multiplex(
+        self,
+        http2: Self::Http2,
+        #[cfg(feature = "h2")] start: h2::Start<'_>,
+    ) -> Result<(), Failed>;
     /// Take this kind of handoff, or give it back. Asked before
     /// committing a switching response.
     /// The HTTP engine separately checks the request and response headers.
@@ -350,8 +347,20 @@ pub(crate) fn serve_connection<S: Stream>(
         events: events.weak(),
         ..info.whose()
     };
+    // The stream can be anybody's, and this driver does not speak whatever it has agreed on.
+    #[cfg(feature = "tls")]
+    {
+        use straumr_http_core::HttpProtocol;
+        info.tls = stream.tls().cloned();
+        let settled = info.tls.as_ref().and_then(|tls| tls.alpn);
+        if settled.is_some_and(|protocol| !HttpProtocol::Http1.offer().contains(&protocol)) {
+            let unoffered = super::established::OpeningError::Unoffered;
+            return Err(Failed::application(unoffered.into()).ended(Phase::Setup));
+        }
+    }
     let mut wire = Link::new(stream, &cfg, whose, info.stop.clone());
-    let served = block_on(drive(&mut wire, app, &cfg, &mut info, &threads));
+    let begin = Begin::Http1 { prior: None };
+    let served = block_on(drive(&mut wire, begin, app, &cfg, &mut info, &threads));
     // Only a worker that is still busy may have something to report.
     drop(events);
     // The wire was only borrowed.
@@ -494,6 +503,14 @@ fn glance<S: Stream>(
 impl<S: Stream> Wire for &mut Link<S> {
     const BLOCKING: bool = true;
     type Handoff = Box<dyn Any + Send>;
+    type Http2 = Infallible;
+    async fn multiplex(
+        self,
+        never: Infallible,
+        #[cfg(feature = "h2")] _: h2::Start<'_>,
+    ) -> Result<(), Failed> {
+        match never {}
+    }
     fn takes(&self, upgrade: Upgrade) -> Result<Self::Handoff, Upgrade> {
         match upgrade {
             Upgrade::State(state) => Ok(state),
@@ -562,6 +579,7 @@ impl<S: Stream> Sources for &mut Link<S> {
     }
 }
 pub(crate) mod memory;
+use super::established::{Established, Http2};
 pub(super) use crate::exchange::BLOCK;
 #[cfg(test)]
 #[cfg(feature = "h2")]
@@ -1399,6 +1417,7 @@ type Served<W> = Result<Option<(W, Vec<u8>, <W as Wire>::Handoff)>, Failed>;
 /// is that of an `async fn`, and so some functions here return one instead.
 pub(super) fn drive<W: Wire>(
     w: W,
+    begin: Begin<W::Http2>,
     app: &dyn Service,
     cfg: &Config,
     info: &mut ContextInfo,
@@ -1412,81 +1431,45 @@ pub(super) fn drive<W: Wire>(
     #[cfg(feature = "h2")]
     let since = cfg.transport.clocks.now();
     async move {
-        #[cfg(feature = "h2")]
-        let http2 = cfg.http2.filter(|_| w.multiplexes());
-        #[cfg(all(feature = "h2", feature = "tls"))]
-        let (encrypted, chosen) = {
-            let tls = info.tls.as_deref();
-            let alpn = tls.and_then(|tls| tls.alpn);
-            (tls.is_some(), alpn == Some(crate::tls::Protocol::Http2))
-        };
-        #[cfg(all(feature = "h2", not(feature = "tls")))]
-        let (encrypted, chosen) = (false, false);
         let site = Site {
             app,
             cfg,
             whose: &whose,
         };
-        #[cfg(not(feature = "h2"))]
-        let next = http1(w, site, info, threads, None).await?;
-        #[cfg(feature = "h2")]
-        let next = if chosen {
-            let Some(http2) = http2 else {
-                // Whoever made the handshake should not have offered it. No listener here does.
-                let refused = if w.multiplexes() {
-                    InvalidSetting::Http2Off
-                } else {
-                    InvalidSetting::Http2Unsupported
-                };
-                return Err(refused.into());
-            };
-            Next::Http2(w, http2, Vec::new())
-        } else {
-            // A client that agreed on something else has to keep to it. The engine only
-            // looks for a preface where the connection begins.
-            let prior = http2.filter(|h| h.prior_knowledge && !encrypted);
-            Box::pin(http1(w, site, info, threads, prior)).await?
+        let next = match begin {
+            Begin::Http2(http2) => Next::Http2(w, http2, Vec::new()),
+            // The engine only looks for a preface where the connection begins.
+            Begin::Http1 { prior } => Box::pin(http1(w, site, info, threads, prior)).await?,
         };
         match next {
             Next::Over => Ok(None),
             Next::Handoff(w, leftover, handoff) => Ok(Some((w, leftover, handoff))),
+            #[cfg(not(feature = "h2"))]
+            Next::Http2(w, never, _input) => w.multiplex(never).await.map(|()| None),
             #[cfg(feature = "h2")]
             Next::Http2(w, http2, input) => {
                 let start = h2::Start {
                     terms: w.patience(),
                     app,
                     cfg: cfg.clone(),
-                    http2,
                     info,
                     threads,
                     input,
                     since,
                 };
-                Box::pin(w.multiplex(start)).await.map(|()| None)
+                Box::pin(w.multiplex(http2, start)).await.map(|()| None)
             }
         }
     }
 }
 
-/// Without the feature nobody can have the settings of HTTP/2, and so no connection goes on with it.
-#[cfg(not(feature = "h2"))]
-type Http2 = Infallible;
-
 /// How HTTP/1.1 has ended on a connection.
-#[cfg_attr(
-    feature = "h2",
-    expect(
-        clippy::large_enum_variant,
-        reason = "there is one for a connection, and it is taken apart at once"
-    )
-)]
 enum Next<W: Wire> {
     Over,
     /// See [`drive`].
     Handoff(W, Vec<u8>, W::Handoff),
     /// The client has begun with HTTP/2, with these bytes.
-    #[cfg(feature = "h2")]
-    Http2(W, Http2, Vec<u8>),
+    Http2(W, W::Http2, Vec<u8>),
 }
 
 struct Http1<'a, W> {
@@ -1506,16 +1489,11 @@ fn leftover(w: &mut impl Wire, c: &ServerConn) -> Vec<u8> {
 }
 impl<W: Wire> crate::exchange::Serving for Http1<'_, W> {
     type End = Next<W>;
-    type Protocol = Http2;
-    #[cfg(not(feature = "h2"))]
-    fn preface(self, never: Http2, _: &ServerConn) -> Next<W> {
-        match never {}
-    }
+    type Protocol = W::Http2;
     fn life(&self) -> &Life {
         self.wire.life()
     }
-    #[cfg(feature = "h2")]
-    fn preface(mut self, http2: Http2, c: &ServerConn) -> Next<W> {
+    fn preface(mut self, http2: W::Http2, c: &ServerConn) -> Next<W> {
         let input = leftover(&mut self.wire, c);
         Next::Http2(self.wire, http2, input)
     }
@@ -1625,7 +1603,7 @@ fn http1<'a, W: Wire>(
     site: Site<'a>,
     info: &'a ContextInfo,
     threads: &'a Threads,
-    prior: Option<Http2>,
+    prior: Option<W::Http2>,
 ) -> impl Future<Output = Result<Next<W>, Failed>> {
     Exchange::drive(
         site.cfg.exchange,
@@ -1718,13 +1696,3 @@ fn request<W: Wire>(
 
 #[cfg(test)]
 mod tests;
-
-impl Config {
-    pub(crate) fn protocols(&self) -> crate::exchange::Protocols {
-        #[cfg(feature = "h2")]
-        if self.http2.is_some() {
-            return crate::exchange::Protocols::Both;
-        }
-        crate::exchange::Protocols::Http1
-    }
-}

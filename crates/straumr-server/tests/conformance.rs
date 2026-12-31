@@ -1568,16 +1568,19 @@ fn run(row: &Row, driver: Driver, delivery: Delivery, calls: &Calls) -> Outcome 
                 let server = async {
                     if delivery == Drip {
                         let served = runtime::serve_connection(
-                            ByByte(stream),
+                            runtime::Opening::new(config).cleartext(ByByte(stream)),
                             &app,
-                            config,
                             info,
                             sink().into(),
                         );
                         served.await.map(|up| up.map(|(up, _)| up.leftover))
                     } else {
-                        let served =
-                            runtime::serve_connection(stream, &app, config, info, sink().into());
+                        let served = runtime::serve_connection(
+                            runtime::Opening::new(config).cleartext(stream),
+                            &app,
+                            info,
+                            sink().into(),
+                        );
                         served.await.map(|up| up.map(|(up, _)| up.leftover))
                     }
                 };

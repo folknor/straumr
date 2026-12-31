@@ -1,5 +1,5 @@
 //! Blocking TLS over a socket shared with the listener's registry.
-use super::Info;
+use super::{Info, Offered};
 use crate::{
     blocking::{
         self,
@@ -22,9 +22,7 @@ use straumr_host::{
     BoundedIo, TransportWaits,
     sockets::{at_once, write_failed},
 };
-use straumr_tls::{
-    Attempt as Call, Awaited, Needs, SignerInput, SignerWait, TlsStream, tls::Connection,
-};
+use straumr_tls::{Attempt as Call, Awaited, Needs, SignerInput, SignerWait, TlsStream};
 
 /// One TLS operation can take many socket operations, and a read can write.
 /// They share two deadlines, so a trickling peer gains nothing. A read that
@@ -386,13 +384,14 @@ pub struct Stream {
 
 impl Stream {
     pub(crate) fn accept(
-        conn: Connection,
+        offered: Offered,
         socket: Arc<TcpStream>,
         end: Deadline,
         clock: Arc<dyn Clock>,
     ) -> io::Result<Self> {
         Ok(Self {
-            channel: Channel::accept(conn, socket, None, end, clock).map_err(Halt::into_error)?,
+            channel: Channel::accept(offered, socket, None, end, clock)
+                .map_err(Halt::into_error)?,
             waits: TransportWaits::default(),
             timeouts: crate::tuning::StreamTimeouts::standalone(),
         })
@@ -455,7 +454,7 @@ fn room<T>(done: io::Result<Option<T>>) -> Transfer<Attempt<T>> {
 
 impl Channel {
     pub(crate) fn accept(
-        conn: Connection,
+        Offered { conn, best }: Offered,
         socket: Arc<TcpStream>,
         slot: Option<Arc<Slot>>,
         end: Deadline,
@@ -493,7 +492,7 @@ impl Channel {
             straumr_base::time::now(tls.get_ref().clock.as_ref()),
             Budget::Handshake,
         )?;
-        let info = Info::new(tls.connection())?;
+        let info = Info::new(tls.connection(), best)?;
         Ok(Self {
             tls,
             socket,
@@ -704,6 +703,9 @@ impl blocking::Stream for Stream {
     }
     fn finish_writing(&mut self, left: straumr_base::time::Remaining) -> io::Result<()> {
         self.channel.finish_writing(left)
+    }
+    fn tls(&self) -> Option<&Arc<Info>> {
+        Some(self.info())
     }
     fn end_at(&mut self, clock: &Arc<dyn Clock>, end: Deadline) {
         self.channel.end_at(clock, end);

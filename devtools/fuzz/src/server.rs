@@ -53,7 +53,7 @@ use straumr_server::{
     Response, StopSource,
     web::{
         App, Body, Config, ContextInfo, Http2, OnDisconnect, Reply, Request, Trailers,
-        runtime::serve_connection,
+        runtime::{Opening, serve_connection},
     },
 };
 use straumr_test_support::HandClock;
@@ -808,7 +808,12 @@ fn run(setup: &Setup, script: Script, peer: &mut dyn Peer) -> Outcome {
     let mut heard = 0;
     let served = {
         let stream = Link(Rc::clone(&line));
-        let serve = serve_connection(stream, &app, config, info, EventSink::new(tx).into());
+        let serve = serve_connection(
+            Opening::new(config).cleartext(stream),
+            &app,
+            info,
+            EventSink::new(tx).into(),
+        );
         let mut serve = pin!(serve);
         loop {
             straumr_fuzz_engine::turn();

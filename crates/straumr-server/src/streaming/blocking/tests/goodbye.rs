@@ -220,7 +220,7 @@ fn the_close_timeout_ends_a_goodbye_of_a_session_without_room() {
                     crate::life::Life::attached(&config.transport, clock.time(), &slot),
                     &config,
                 );
-                let link = link.map_err(Failed::into_error).unwrap();
+                let (link, _) = link.map_err(Failed::into_error).unwrap();
                 Stream::new(
                     link,
                     crate::tuning::StreamTimeouts {

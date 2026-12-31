@@ -405,14 +405,14 @@ fn an_upload_that_is_cut_off_names_what_was_waited_for() {
                 let listener = tokio::net::TcpListener::loopback();
                 let mut peer = connect(listener.local_addr().unwrap());
                 let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-                let accept = move |socket| {
+                let accept = move |socket, opening: runtime::Opening| {
                     let marks = marks.clone();
                     async move {
-                        Ok(Marked {
+                        Ok(opening.cleartext(Marked {
                             socket,
                             fault,
                             marks,
-                        })
+                        }))
                     }
                 };
                 let stopped = async move { stopped.await.unwrap() };

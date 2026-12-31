@@ -474,6 +474,9 @@ impl FailureCause {
         }
         #[cfg(feature = "tls")]
         {
+            if crate::tls::SelectionFault::is(error) {
+                return Self::Internal;
+            }
             if let straumr_tls::StreamFailure::Tls(error) = straumr_tls::StreamFailure::of(error) {
                 return Self::Tls(error.diagnostic());
             }

@@ -1119,50 +1119,189 @@ fn trailers_reach_a_client_of_http1() {
     });
 }
 
-/// The server hears nothing of what such a hook has agreed on.
+/// A hook that shakes hands itself speaks what came of it, and no more than its server does.
 #[test]
-fn a_hook_that_shakes_hands_itself_speaks_http1() {
-    let identity = Identity::self_signed(&["localhost"]).unwrap();
-    let acceptor = Acceptor::new(identity.clone()).unwrap();
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .unwrap();
-    runtime.block_on(async {
-        let listener = tokio::net::TcpListener::loopback();
-        let addr = listener.local_addr().unwrap();
-        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-        let accept = move |socket| {
-            let acceptor = acceptor.clone();
-            async move { Ok(acceptor.accept_async(socket).await?.0) }
-        };
-        let serving = tokio::spawn(runtime::Server::new(app()).tcp_with(
-            listener,
-            async { drop(stopped.await) },
-            accept,
-        ));
-        let answer = tokio::task::spawn_blocking(move || {
+fn a_hook_offers_what_its_server_speaks() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum By {
+        Opening,
+        /// With a stack of its own, which tells the server what the client has chosen.
+        Itself,
+    }
+    let prior = Http2::default().with_prior_knowledge(true);
+    let settings = [Some(Http2::default()), Some(prior), None];
+    let all = [By::Opening, By::Itself].map(|by| settings.map(|http2| (by, http2)));
+    for (by, http2) in all.into_iter().flatten() {
+        let on = http2.is_some();
+        let identity = Identity::self_signed(&["localhost"]).unwrap();
+        let acceptor = Acceptor::new(identity.clone()).unwrap();
+        let mut app = App::default();
+        app.route(Method::GET, "/", BodyLimit(0), |req| async move {
+            let known = req.info().tls.as_ref().map(|tls| tls.alpn);
+            Response::text(FinalStatus::OK, &format!("{known:?}"))
+        });
+        let mut server = runtime::Server::new(app);
+        // Prior knowledge is not for TLS, whoever has made it.
+        server.config.http2 = http2;
+        let (listener, addr) = support::loopback();
+        let running = Running::on_runtime(addr, move |stopped| async move {
+            let accept = move |socket, opening: runtime::Opening| {
+                let acceptor = acceptor.clone();
+                async move {
+                    if by == By::Opening {
+                        return opening.accept_tls(&acceptor, socket).await;
+                    }
+                    let names = opening.offer().iter().map(|p| p.alpn().to_vec());
+                    let now = acceptor.snapshot();
+                    let own = now.config().with_alpn(names.collect()).unwrap();
+                    let stream = TlsStream::new_async(socket, Connection::server(&own)).await?;
+                    let chosen = stream.connection().alpn_selected().map(<[u8]>::to_vec);
+                    opening.foreign_tls(stream, chosen.as_deref())
+                }
+            };
+            let listener = support::on_tokio(listener);
+            server.tcp_with(listener, stopped, accept).await
+        });
+        let connect = |alpn: &[&[u8]]| {
             let config = support::trusting(ClientPolicy::public().tls13_only(), &identity)
-                .alpn(vec![b"h2".to_vec(), b"http/1.1".to_vec()])
+                .alpn(alpn.iter().map(|name| name.to_vec()).collect())
                 .build()
                 .unwrap();
             let client = Connection::client(&config).unwrap();
-            let mut stream = TlsStream::new(Peer::loopback(addr), client).unwrap();
-            let chosen = stream.connection().alpn_selected().map(<[u8]>::to_vec);
-            assert_eq!(chosen.as_deref(), Some(&b"http/1.1"[..]));
-            stream
-                .write_all(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
-                .unwrap();
+            TlsStream::new(Peer::loopback(addr), client).unwrap()
+        };
+        let stream = connect(&[b"h2", b"http/1.1"]);
+        let chosen = stream.connection().alpn_selected().map(<[u8]>::to_vec);
+        let expected: &[u8] = if on { b"h2" } else { b"http/1.1" };
+        assert_eq!(chosen.as_deref(), Some(expected), "{by:?}");
+        let known = |protocol: &str| match by {
+            By::Opening if protocol.is_empty() => "Some(None)".to_owned(),
+            By::Opening => format!("Some(Some({protocol}))"),
+            By::Itself => "None".to_owned(),
+        };
+        if on {
+            let config = conn::ClientConfig::default().auto_release(true);
+            let mut client = Client::new(Box::new(stream), config);
+            client.scheme = Scheme::Https;
+            let get = client.get("/");
+            let got = client.wait(get);
+            assert_eq!(got.status, 200);
+            assert_eq!(got.body, known("Http2").as_bytes());
+        } else {
+            drop(stream);
+        }
+        // One that has settled on HTTP/1.1 is held to that, and so is one that asked for nothing.
+        let offers: [(&[&[u8]], &str); 2] = [(&[b"http/1.1"], "Http1"), (&[], "")];
+        for ((offer, named), (input, status)) in offers.into_iter().flat_map(|offer| {
+            [
+                (
+                    &b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"[..],
+                    "HTTP/1.1 200",
+                ),
+                (straumr_http_core::H2_PREFACE, "HTTP/1.1 505"),
+            ]
+            .map(|case| (offer, case))
+        }) {
+            let mut stream = connect(offer);
+            stream.write_all(input).unwrap();
             let mut answer = String::new();
             stream.read_to_string(&mut answer).unwrap();
-            answer
+            assert!(answer.starts_with(status), "{by:?} {on}: {answer}");
+            if status.ends_with("200") {
+                assert!(answer.ends_with(&known(named)), "{answer}");
+            }
+        }
+        running.finish();
+    }
+}
+
+/// Each would have the security and the limits of the other, and whoever looks at the peer of a
+/// request would find somebody else's certificate beside it.
+#[test]
+fn a_hook_cannot_swap_two_connections() {
+    use straumr_server::web::{
+        OpeningError,
+        runtime::{Opened, Opening, serve_connection},
+    };
+    use tokio::net::TcpStream;
+    for own in [false, true] {
+        let (tx, events) = mpsc::sync_channel(16);
+        let server = runtime::Server::new(app()).with_events(tx);
+        let (listener, addr) = support::loopback();
+        let kept = Arc::<Mutex<Option<Opened<TcpStream>>>>::default();
+        let of_hook = Arc::clone(&kept);
+        let running = Running::on_runtime(addr, move |stopped| async move {
+            let accept = move |socket, opening: Opening| {
+                let kept = Arc::clone(&of_hook);
+                async move {
+                    if own {
+                        return Ok(Opening::new(Config::default()).cleartext(socket));
+                    }
+                    let opened = opening.cleartext(socket);
+                    let before = kept.lock().unwrap().replace(opened);
+                    before.ok_or_else(|| io::ErrorKind::Other.into())
+                }
+            };
+            let listener = support::on_tokio(listener);
+            server.tcp_with(listener, stopped, accept).await
         });
-        let answer = answer.await.unwrap();
-        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
-        stop.send(()).unwrap();
-        serving.await.unwrap().unwrap();
-    });
+        let failed = || {
+            let ListenerEvent::Failure {
+                phase,
+                cause,
+                error,
+                ..
+            } = support::next(&events)
+            else {
+                panic!("it was served");
+            };
+            assert_eq!(
+                (phase, cause),
+                (Phase::Handshake, FailureCause::Application)
+            );
+            error
+        };
+        // Whose stream the refused opening had. The first of two is kept by the hook, which gives it for
+        // the other.
+        let mut refused = Peer::loopback(addr);
+        let _second = (!own).then(|| {
+            assert!(failed().get_ref().is_none(), "it has nobody to swap with");
+            Peer::loopback(addr)
+        });
+        let error = failed();
+        assert_eq!(
+            error.get_ref().and_then(|e| e.downcast_ref()),
+            Some(&OpeningError::Elsewhere)
+        );
+        match refused.read(&mut [0; 1]) {
+            Ok(0) => {}
+            Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {}
+            other => panic!("it is still open: {other:?}"),
+        }
+        running.finish();
+        // Nor can whoever drives a stream of its own have that of a listener.
+        let Some(opened) = kept.lock().unwrap().take() else {
+            assert!(own);
+            continue;
+        };
+        let ended = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(serve_connection(
+                opened,
+                &app(),
+                Default::default(),
+                Default::default(),
+            ))
+            .err()
+            .unwrap();
+        assert_eq!(ended.phase, Phase::Setup);
+        assert_eq!(
+            ended.error.get_ref().and_then(|e| e.downcast_ref()),
+            Some(&OpeningError::Elsewhere)
+        );
+    }
 }
 
 /// A client that shares no code with this server.

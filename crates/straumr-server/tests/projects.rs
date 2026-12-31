@@ -220,9 +220,8 @@ async fn gateway_upload_sizes() {
     };
     let (result, ()) = straumr_test_support::join_woken!(
         runtime::serve_connection(
-            s,
+            runtime::Opening::new(Config::default()).cleartext(s),
             &app,
-            Config::default(),
             ContextInfo::default(),
             Default::default()
         ),

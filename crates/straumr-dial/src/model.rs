@@ -2,15 +2,6 @@
 use straumr_base::ids::*;
 use straumr_tls::model::TlsCause;
 
-/// A version of HTTP that a client speaks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum HttpProtocol {
-    Http1,
-    #[cfg(feature = "h2")]
-    Http2,
-}
-
 /// Which operation on this host failed while dialing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]

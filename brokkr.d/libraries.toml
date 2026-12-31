@@ -54,14 +54,6 @@ no_default_features = true
 features = ["blocking"]
 
 [[lint_sweep]]
-name = "library-feature-h2"
-resolve = "alone"
-when = "off"
-packages = ["straumr-dial", "straumr-http", "straumr-http-core", "straumr-server"]
-no_default_features = true
-features = ["h2"]
-
-[[lint_sweep]]
 name = "library-feature-native-roots"
 resolve = "alone"
 when = "off"
@@ -156,6 +148,14 @@ when = "off"
 packages = ["straumr-host"]
 no_default_features = true
 features = ["tokio-socket"]
+
+[[lint_sweep]]
+name = "library-feature-h2"
+resolve = "alone"
+when = "off"
+packages = ["straumr-http", "straumr-http-core", "straumr-server"]
+no_default_features = true
+features = ["h2"]
 
 [[lint_sweep]]
 name = "library-feature-client"

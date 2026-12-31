@@ -594,7 +594,13 @@ fn whoever_drives_a_stream_hears_why_it_ended() {
         let stream = tokio::net::TcpStream::from_std(stream).unwrap();
         let info = straumr_server::web::ContextInfo::default();
         let events = straumr_server::EventSink::default();
-        runtime::serve_connection(stream, &app, config, info, events.into()).await
+        runtime::serve_connection(
+            runtime::Opening::new(config).cleartext(stream),
+            &app,
+            info,
+            events.into(),
+        )
+        .await
     });
     let ended = ended.err().unwrap();
     assert_eq!(ended.phase, Phase::Handler);

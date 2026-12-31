@@ -318,7 +318,12 @@ fn a_connection_of_ones_own_has_the_threads_it_is_given() {
     }
     let mut output = Vec::new();
     let stream = tokio::io::join(GET, &mut output);
-    let served = runtime::serve_connection(stream, &app, cfg, info, resources.clone());
+    let served = runtime::serve_connection(
+        runtime::Opening::new(cfg).cleartext(stream),
+        &app,
+        info,
+        resources.clone(),
+    );
     let runtime = Builder::new_current_thread().enable_all().build().unwrap();
     runtime.block_on(served).unwrap();
     assert!(output.ends_with(b"done"));

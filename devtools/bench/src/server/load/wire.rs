@@ -251,7 +251,12 @@ impl Target {
 }
 
 pub fn alpn(h2: bool) -> &'static [u8] {
-    if h2 { b"h2" } else { b"http/1.1" }
+    use straumr_http_core::HttpProtocol;
+    if h2 {
+        HttpProtocol::Http2.alpn()
+    } else {
+        HttpProtocol::Http1.alpn()
+    }
 }
 
 /// A connection in the version of the run.

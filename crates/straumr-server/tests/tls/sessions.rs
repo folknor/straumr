@@ -291,15 +291,11 @@ fn websocket_over_a_blocking_stream() {
         let stream = acceptor
             .accept(listener.accept().unwrap().0, patience())
             .unwrap();
-        let info = ContextInfo {
-            tls: Some(std::sync::Arc::<_>::clone(stream.info())),
-            ..ContextInfo::default()
-        };
         let (up, _) = web::serve_connection(
             stream,
             &app(),
             web::Config::default(),
-            info,
+            ContextInfo::default(),
             Default::default(),
         )
         .unwrap()
@@ -324,7 +320,7 @@ fn websocket_over_a_blocking_stream() {
     let mut ws = websocket(stream, "/ws");
     ws.send_text("hello").unwrap();
     assert_eq!(ws.read().unwrap().as_text(), Some("echo hello"));
-    ws.close(straumr_ws::CloseCode::NORMAL, "").unwrap();
+    ws.close(straumr_ws::CloseCode::NORMAL).unwrap();
     assert!(matches!(ws.read().unwrap(), straumr_ws::Message::Close(_)));
     straumr_test_support::joined("peer", patience(), peer);
     assert_eq!(ws.get_mut().read(&mut [0; 8]).unwrap(), 0);

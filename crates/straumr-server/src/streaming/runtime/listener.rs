@@ -1,5 +1,5 @@
 //! Socket selection and setup for the shared Tokio admission loop.
-use super::{Door, Failed, Handshake, Peer, Ready, Stream, TcpListener, TcpStream, Tokio, io};
+use super::{Door, Failed, Handshake, Opened, Peer, Stream, TcpListener, TcpStream, Tokio, io};
 #[cfg(unix)]
 use super::{Local, UnixStream};
 use crate::{ListenerTransport, ListensOn, Security};
@@ -143,21 +143,18 @@ impl Setup for Accepted {
 }
 
 impl Accepted {
-    pub async fn open(self, _handshake: Handshake) -> Result<Ready<Stream>, Failed> {
+    pub async fn open(self, handshake: Handshake) -> Result<Opened<Stream>, Failed> {
         let stream = match self {
             Self::Tcp(stream) => Stream::new(stream),
             #[cfg(feature = "tls")]
             Self::Tls(socket, acceptor) => {
-                let ready = _handshake.open_tls(socket, acceptor).await?;
-                return Ok(Ready {
-                    stream: Stream::new(ready.stream),
-                    tls: ready.tls,
-                });
+                let opened = handshake.open_tls(socket, acceptor).await?;
+                return Ok(opened.map(Stream::new));
             }
             #[cfg(unix)]
             Self::Unix(stream) => Stream::new(stream),
         };
-        Ok(Ready::from(stream))
+        Ok(handshake.cleartext(stream))
     }
 }
 

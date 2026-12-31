@@ -102,7 +102,10 @@ mod drive {
     #[test]
     fn a_connection_that_waits_has_let_go_of_its_buffers() {
         use futures_lite::future::poll_once;
-        use straumr_server::{FinalStatus, Method, web::runtime::serve_connection};
+        use straumr_server::{
+            FinalStatus, Method,
+            web::runtime::{Opening, serve_connection},
+        };
         use straumr_test_support::live_bytes as live;
         use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 
@@ -122,7 +125,12 @@ mod drive {
                 ..Config::default()
             };
             let serve = |stream| {
-                serve_connection(stream, &app, cfg(), Default::default(), Default::default())
+                serve_connection(
+                    Opening::new(cfg()).cleartext(stream),
+                    &app,
+                    Default::default(),
+                    Default::default(),
+                )
             };
             let check = async {
                 // The thread keeps the buffers of this one for the other.
@@ -167,7 +175,10 @@ mod drive {
     #[test]
     fn a_connection_that_waits_for_a_moment_gets_its_buffers_back() {
         use futures_lite::future::poll_once;
-        use straumr_server::{FinalStatus, Method, web::runtime::serve_connection};
+        use straumr_server::{
+            FinalStatus, Method,
+            web::runtime::{Opening, serve_connection},
+        };
         use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 
         static BODY: [u8; BLOCK] = [b'a'; BLOCK];
@@ -184,9 +195,8 @@ mod drive {
             let mut got = vec![0; 2 * BLOCK];
             let work = async {
                 let mut serving = std::pin::pin!(serve_connection(
-                    server,
+                    Opening::new(Config::default()).cleartext(server),
                     &app,
-                    Config::default(),
                     Default::default(),
                     Default::default()
                 ));
@@ -223,7 +233,11 @@ mod drive {
             Authority, OriginForm, Scheme,
             h2::conn::{ClientConn, Config as Engine, Probe, RequestMarks, RequestParts},
         };
-        use straumr_server::{FinalStatus, Method, web::Http2, web::runtime::serve_connection};
+        use straumr_server::{
+            FinalStatus, Method,
+            web::Http2,
+            web::runtime::{Opening, serve_connection},
+        };
         use straumr_test_support::live_bytes as live;
         use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 
@@ -244,9 +258,8 @@ mod drive {
         let check = async {
             let (mut peer, server) = duplex(8 * BLOCK);
             let mut serving = Box::pin(serve_connection(
-                server,
+                Opening::new(cfg).cleartext(server),
                 &app,
-                cfg,
                 Default::default(),
                 Default::default(),
             ));

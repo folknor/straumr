@@ -208,9 +208,8 @@ fn the_expired_budget_of_another_connection_is_a_failure_of_the_stream() {
                         .build()
                         .unwrap()
                         .block_on(runtime::serve_connection(
-                            relay,
+                            runtime::Opening::new(config).cleartext(relay),
                             &app,
-                            config,
                             info,
                             events.into(),
                         ))
@@ -262,9 +261,9 @@ fn the_callbacks_of_a_tokio_server_answer_for_themselves() {
                     "GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: demo\r\n\r\n";
                 ask(addr, wire.as_bytes(), false);
             });
-            let accept = move |socket| async move {
+            let accept = move |socket, opening: runtime::Opening| async move {
                 if !hook {
-                    return Ok(socket);
+                    return Ok(opening.cleartext(socket));
                 }
                 // The budget of something else it does meanwhile.
                 Err(spent())

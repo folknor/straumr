@@ -66,11 +66,12 @@ reports lookup waits, address attempts, trust loads and established TLS.
 
 - `blocking` (default) and `tokio` select socket drivers. Without one of them there
   are only the types of events.
-- `h2` permits an HTTP/2 offer. The caller selects the preferred protocol.
-  HTTP/1.1 remains the only offer for WebSocket upgrades.
 - `webpki-roots` and `public-suffix` are on by default. `native-roots` and
   `system-trust` are optional. Without a root source every TLS connection with the
   default policy fails before it is dialled. Give `TlsPolicy::with_trust` the trust then.
+
+The caller selects the preferred protocol, HTTP/2 included, and `RouteRequirement` says what it can use.
+Nothing here speaks either. HTTP/1.1 is the only offer for WebSocket upgrades.
 
 ## Guides
 

@@ -43,9 +43,8 @@ async fn cycle(stage: &mut &'static str) -> Result<(u64, u64), String> {
     let (tx, rx) = mpsc::sync_channel(16);
     let (mut io, other) = tokio::io::duplex(65536);
     let serving = runtime::serve_connection(
-        other,
+        runtime::Opening::new(cfg).cleartext(other),
         &app,
-        cfg,
         Default::default(),
         EventSink::new(tx).into(),
     );

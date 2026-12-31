@@ -10,11 +10,11 @@ fn a_partial_head_has_its_own_deadline_across_other_replies() {
     let since = Reading::system();
     let mut conn = Conn::new(
         &crate::life::Life::default(),
+        &Http2::default(),
         Start {
             terms: Some(crate::streaming::quiet::Patience::terms(&cfg)),
             app: &app,
             cfg: cfg.clone(),
-            http2: Http2::default(),
             info: &info,
             threads: &threads,
             input: Vec::new(),

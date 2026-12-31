@@ -448,8 +448,10 @@ to `None` to disable HTTP/2, or change its limits with the `try_*` setters of
 `Http2`, such as `try_max_concurrent_streams` for the requests that one
 connection may have open. Behind a proxy that speaks cleartext
 HTTP/2 to the server, turn on `Http2::prior_knowledge`. For a stream of your
-own, `web::runtime::serve_connection` can speak HTTP/2 (over TLS, after
-`Acceptor::accept_http2`), and `web::serve_connection` speaks only HTTP/1.1.
+own, `web::runtime::serve_connection` takes what a `web::runtime::Opening` makes of it: `accept_tls`
+offers HTTP/2 if both the configuration and the acceptor allow it, `foreign_tls` is for a handshake by another
+stack, and `cleartext` for the rest. The hook of `Server::tcp_with` gets such an opening
+for each connection. `web::serve_connection` speaks only HTTP/1.1.
 
 On HTTP/2, synchronous handlers, layers and body sources run on worker threads,
 on `web::blocking::Server` too. `App::max_workers` bounds them, but for the body of a reply

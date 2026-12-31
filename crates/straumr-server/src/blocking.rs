@@ -211,6 +211,13 @@ pub trait Stream {
     /// Half-close the write side. Called once, so this one waits for all of
     /// `left` if it has to. Reads must remain usable for lingering close.
     fn finish_writing(&mut self, left: straumr_base::time::Remaining) -> io::Result<()>;
+    /// What the TLS handshake of this stream has settled, which `web::serve_connection` gives to the
+    /// handlers. A stream that wraps a `tls::Stream` passes on what that says. `None` if there was
+    /// none, or if nothing is known of it.
+    #[cfg(feature = "tls")]
+    fn tls(&self) -> Option<&Arc<crate::tls::Info>> {
+        None
+    }
     /// When the next operation has to end, by this clock of the driver's. A stream of this
     /// crate that asks a clock goes on by that one, or an operation could wait for one that
     /// stands still while the driver's runs out.

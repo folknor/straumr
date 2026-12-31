@@ -507,8 +507,7 @@ fn a_shared_error_of_the_transport_says_what_happened() {
             let fails = Arc::new(Lock::new(None));
             let tcp = Fails(listener.accept().unwrap().0, Arc::clone(&fails));
             let mut stream =
-                TlsStream::new(tcp, acceptor.connection(crate::exchange::Protocols::Http1))
-                    .unwrap();
+                TlsStream::new(tcp, acceptor.connection(crate::HttpProtocol::Http1).conn).unwrap();
             let _peer = peer.join().unwrap();
             *fails.lock() = Some(error);
             stream.read(&mut [0]).unwrap_err()

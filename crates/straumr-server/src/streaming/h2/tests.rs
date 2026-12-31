@@ -188,11 +188,11 @@ fn conn<'a>(
 ) -> Conn<'a> {
     Conn::new(
         &crate::life::Life::default(),
+        &Http2::default(),
         Start {
             terms: Some(crate::streaming::quiet::Patience::terms(&cfg)),
             app,
             cfg,
-            http2: Http2::default(),
             info,
             threads,
             input: Vec::new(),
@@ -764,6 +764,10 @@ impl crate::streaming::drive::Sources for Script {
     type Inline = std::convert::Infallible;
 }
 impl Wire for Script {
+    type Http2 = std::convert::Infallible;
+    async fn multiplex(self, never: Self::Http2, _: Start<'_>) -> Result<(), Failed> {
+        match never {}
+    }
     type Handoff = std::convert::Infallible;
     fn takes(
         &self,

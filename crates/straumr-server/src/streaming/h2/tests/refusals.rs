@@ -20,11 +20,11 @@ fn a_431_also_needs_confirmation() {
     client.send_request(&parts, AfterHeaders::End).unwrap();
     let mut conn = Conn::new(
         &crate::life::Life::default(),
+        &Http2::default().try_max_header_list_size(64).unwrap(),
         Start {
             terms: Some(crate::streaming::quiet::Patience::terms(&Config::default())),
             app: &app,
             cfg: Config::default(),
-            http2: Http2::default().try_max_header_list_size(64).unwrap(),
             info: &info,
             threads: &threads,
             input: said(&mut client),
@@ -431,7 +431,7 @@ fn final_head_supersedes_a_pending_continue() {
     let stream = conn.streams.get_mut(&id).unwrap();
     stream.continue_due = true;
     stream.head = Some(
-        ResponseHead::new(
+        ReplyHead::new(
             conn.engine.reply_to(id).unwrap(),
             &Response::new(FinalStatus::OK),
             None,
@@ -506,7 +506,7 @@ fn an_oversized_reply_is_an_application_failure() {
     digest(&mut conn, &mut crate::streaming::drive::memory_link());
     let reply = Response::new(FinalStatus::OK).header("x", vec![b'a'; 300 * 1024]);
     conn.streams.get_mut(&id).unwrap().head =
-        Some(ResponseHead::new(conn.engine.reply_to(id).unwrap(), &reply, None).unwrap());
+        Some(ReplyHead::new(conn.engine.reply_to(id).unwrap(), &reply, None).unwrap());
     assert!(conn.fill());
     assert_eq!(
         read(&mut client, conn.engine.output()),
@@ -546,7 +546,7 @@ fn a_head_that_fills_the_output_leaves_its_trailers_for_the_next_turn() {
         .checked()
         .unwrap();
     let stream = conn.streams.get_mut(&id).unwrap();
-    stream.head = Some(ResponseHead::new(conn.engine.reply_to(id).unwrap(), &reply, None).unwrap());
+    stream.head = Some(ReplyHead::new(conn.engine.reply_to(id).unwrap(), &reply, None).unwrap());
     stream.end = Some(End::Whole(Some(trailers)));
     assert!(conn.fill());
     assert!(conn.engine.output_full());

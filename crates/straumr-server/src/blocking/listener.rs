@@ -728,7 +728,7 @@ impl Server {
                 &driver.io,
                 slot,
                 config.admission.handshake_timeout,
-                crate::exchange::Protocols::Http1,
+                crate::HttpProtocol::Http1,
             ) {
                 Ok(stream) => {
                     if let Err(failed) = driver.drive_with(&mut &stream, |s| Some(*s), &handler) {

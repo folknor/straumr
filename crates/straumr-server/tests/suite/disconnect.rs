@@ -102,7 +102,12 @@ fn in_memory(
     let (stream, peer) = tokio::io::duplex(room);
     let serving = tokio::spawn(async move {
         let info = ContextInfo::default();
-        let served = runtime::serve_connection(stream, &app, config, info, Default::default());
+        let served = runtime::serve_connection(
+            runtime::Opening::new(config).cleartext(stream),
+            &app,
+            info,
+            Default::default(),
+        );
         assert!(served.await.unwrap().is_none());
     });
     (peer, serving)
@@ -886,7 +891,12 @@ async fn upgraded_with_what_was_read_ahead() {
     let (stream, mut peer) = tokio::io::duplex(1024);
     let config = config(OnDisconnect::EndRequest);
     let info = ContextInfo::default();
-    let served = runtime::serve_connection(stream, &app, config, info, Default::default());
+    let served = runtime::serve_connection(
+        runtime::Opening::new(config).cleartext(stream),
+        &app,
+        info,
+        Default::default(),
+    );
     let client = async {
         peer.write_all(
             b"GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: demo\r\n\r\nab",
@@ -1098,9 +1108,10 @@ async fn leaves_tls_and_reads_no_answer() {
     let (near, far) = tokio::io::duplex(1 << 16);
     let near = Gate(near, Arc::clone(&full));
     let serving = async {
-        let (stream, _) = acceptor.accept_async(near).await.unwrap();
+        let opened = runtime::Opening::new(config).accept_tls(&acceptor, near);
+        let opened = opened.await.unwrap();
         let (info, events) = (ContextInfo::default(), EventSink::default());
-        runtime::serve_connection(stream, &app, config, info, events.into()).await
+        runtime::serve_connection(opened, &app, info, events.into()).await
     };
     let leaving = async {
         let client = Connection::client(&client).unwrap();

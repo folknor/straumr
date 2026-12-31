@@ -46,9 +46,9 @@ fn a_refused_handshake_is_a_failure_of_tls() {
                     let stopped = async { stopped.await.unwrap() };
                     let acceptor = acceptor.clone();
                     if hooked {
-                        let accept = move |socket| {
+                        let accept = move |socket, opening: runtime::Opening| {
                             let acceptor = acceptor.clone();
-                            async move { Ok(acceptor.accept_async(socket).await?.0) }
+                            async move { opening.accept_tls(&acceptor, socket).await }
                         };
                         let served = server.tcp_with(listener, stopped, accept);
                         served.await.unwrap();

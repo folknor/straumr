@@ -268,9 +268,13 @@ async fn late_panic(listener: usize, len: Option<u64>) {
     info.connection.id = id;
     info.connection.listener = ListenerId(listener);
     let serving = tokio::spawn(async move {
-        let done =
-            runtime::serve_connection(stream, &app, Config::default(), info, Default::default())
-                .await;
+        let done = runtime::serve_connection(
+            runtime::Opening::new(Config::default()).cleartext(stream),
+            &app,
+            info,
+            Default::default(),
+        )
+        .await;
         done.map(drop)
     });
     woken_within(patience(), running.recv())

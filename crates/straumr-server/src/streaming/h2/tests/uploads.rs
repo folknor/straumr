@@ -397,14 +397,14 @@ fn h2_an_adaptive_window_grows_with_an_upload() {
     for on in [false, true] {
         let mut conn = Conn::new(
             &crate::life::Life::default(),
+            &Http2::default()
+                .try_stream_window(65_535)
+                .unwrap()
+                .adaptive_window(on),
             Start {
                 terms: Some(crate::streaming::quiet::Patience::terms(&clocked())),
                 app: &app,
                 cfg: clocked(),
-                http2: Http2::default()
-                    .try_stream_window(65_535)
-                    .unwrap()
-                    .adaptive_window(on),
                 info: &info,
                 threads: &threads,
                 input: Vec::new(),

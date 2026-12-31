@@ -70,9 +70,9 @@ mod sync;
 pub use crate::streaming::Http2;
 pub use crate::streaming::{
     BlockingBody, Body, BodyFilter, BodyWatch, Concurrency, Config, ContextInfo, Handoff,
-    ManualQueueClock, MetadataOnly, NoPlace, NoValue, NoWorker, OnDisconnect, Peer, Place, Refusal,
-    Reply, Resources, SettledErrorTooLarge, Threads, Trailers, Upgraded, Values, Workers, field,
-    sse,
+    ManualQueueClock, MetadataOnly, NoPlace, NoValue, NoWorker, OnDisconnect, OpeningError, Peer,
+    Place, Refusal, Reply, Resources, SettledErrorTooLarge, Threads, Trailers, Upgraded, Values,
+    Workers, field, sse,
 };
 use crate::streaming::{Task, body};
 pub use app::{App, Next, RewriteError};
@@ -145,7 +145,8 @@ fn a_wait_for_the_stop_ends_by_the_clock_of_the_request() {
 /// that is sent, with the state that the reply had.
 ///
 /// An app with `App::request_timeout` fails at setup with an [`crate::InvalidSetting`]
-/// before the first read.
+/// before the first read. So does a stream whose [`tls`](crate::blocking::Stream) says that its handshake
+/// settled on HTTP/2, with an [`OpeningError`].
 ///
 /// A stop of [`ContextInfo::stop`] ends the connection between two requests, or with half a
 /// head. This looks for it before each read of a head, every

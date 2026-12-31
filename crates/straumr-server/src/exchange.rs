@@ -125,13 +125,6 @@ pub(crate) enum HeadFailure {
     Stalled,
 }
 
-/// Which protocols a driver can actually serve.
-#[derive(Clone, Copy)]
-pub(crate) enum Protocols {
-    Http1,
-    #[cfg(feature = "h2")]
-    Both,
-}
 impl HeadErrors {
     pub(crate) fn refusal(self, error: HttpRule) -> Response {
         match self {

@@ -7,8 +7,10 @@ pub use straumr_base::WithCauses;
 /// For `entropy::EntropySource`, which a `TlsPolicy` takes.
 pub use straumr_base::entropy;
 /// The schemes, authorities and status codes that stand in the contract of a connector.
-#[cfg(any(feature = "blocking", feature = "tokio"))]
 pub use straumr_http_core;
+/// What a connection speaks. A connector gives streams for either version, whoever asks and has to
+/// speak it: nothing here does.
+pub use straumr_http_core::HttpProtocol as Protocol;
 /// The roots and names that a `TlsPolicy` takes, and why roots cannot be used.
 pub use straumr_pki;
 pub use straumr_tls;
@@ -66,11 +68,11 @@ driver_items! {
     #[cfg(unix)]
     pub use transport::Unix;
     pub use transport::{
-        Connect, Connector, Direct, Duplex, ForwardExchange, ForwardProxy, ForwardRequest,
+        BeforeWrite, Connect, Connector, Direct, Duplex, ForwardExchange, ForwardProxy, ForwardRequest,
         Hop, InvalidOrigin, Negotiation, OriginHost, OriginPlan, OriginSession, PreparedForward,
-        Protocol, RouteId, RouteOrigin, RoutePath, RouteRequirement, Routed, Router, Routing,
+        RouteId, RouteOrigin, RoutePath, RouteRequirement, Routed, Router, Routing,
         Security, Target, Tcp, TlsOffer, Transport, TransportFailure, TransportParts,
-        TransportRoute, TunnelParts, WeakRouteId,
+        TransportRoute, TunnelParts, UnsentHead, WeakRouteId,
     };
     pub use url::Url;
     #[doc(hidden)]

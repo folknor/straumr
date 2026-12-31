@@ -463,12 +463,12 @@ fn an_accept_hook_makes_room() {
             served(&mut new);
             gone(&mut old);
         });
-        let accept = |socket: tokio::net::TcpStream| async {
+        let accept = |socket: tokio::net::TcpStream, opening: runtime::Opening| async {
             if CALLS.fetch_add(1, SeqCst) == 0 {
                 let _waits = Waits;
                 std::future::pending::<()>().await;
             }
-            Ok(socket)
+            Ok(opening.cleartext(socket))
         };
         let done = async { clients.await.unwrap() };
         server.tcp_with(listener, done, accept).await.unwrap();

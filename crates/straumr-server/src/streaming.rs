@@ -43,6 +43,7 @@ use reply::{Producer, Reader, SyncReader, Upgrade};
 pub use request::ContextInfo;
 pub mod blocking;
 pub(crate) mod drive;
+pub(crate) mod established;
 #[cfg(feature = "h2")]
 mod h2;
 #[cfg(feature = "h2")]
@@ -54,6 +55,7 @@ pub(crate) mod park;
 pub(crate) mod sync;
 mod values;
 pub use drive::{Config, Handoff, OnDisconnect, Resources, Upgraded};
+pub use established::OpeningError;
 pub use sync::{NoWorker, Workers};
 pub use values::{NoValue, Values};
 

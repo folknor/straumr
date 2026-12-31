@@ -69,8 +69,8 @@ use straumr_http_core::{
     h2::{
         ErrorCode,
         conn::{
-            BlockId, Event, OversizedHead, PriorityParams, Probe, Receiving, ReplyTo, RequestForm,
-            ResetCause, ResponseHead, ResponsePlan, SendError, SendProgress, SendState, ServerConn,
+            BlockId, Event, OversizedHead, PriorityParams, Probe, Receiving, ReplyHead, ReplyTo,
+            RequestForm, ResetCause, ResponsePlan, SendError, SendProgress, SendState, ServerConn,
             Urgency,
         },
         frame::StreamId,
@@ -107,9 +107,8 @@ use straumr_http_core::{
 pub struct Http2 {
     engine: crate::h2::conn::Config,
     /// Also speak HTTP/2 with a client that begins with that, without having
-    /// asked. This is for connections whose encryption the server knows nothing
-    /// of: cleartext, or a stream from the hook of a `tcp_with`.
-    /// On those of its own TLS listeners the handshake decides.
+    /// asked. This is for connections in cleartext, those of `Opening::cleartext` among them.
+    /// Where there was a TLS handshake, whoever made it, that decides.
     ///
     /// Off by default. To turn it on is to vouch for whoever is at the other end,
     /// a proxy for one: HTTP/2 asks more of a TLS connection than HTTP/1.1 does,
@@ -345,7 +344,6 @@ pub(crate) struct Start<'a> {
     pub terms: crate::streaming::quiet::Terms,
     pub app: &'a dyn Service,
     pub cfg: Config,
-    pub http2: Http2,
     pub info: &'a ContextInfo,
     pub threads: &'a Threads,
     /// What has been read already.
@@ -360,10 +358,11 @@ pub(crate) struct Start<'a> {
 /// an idle connection holds. This has them once.
 pub(super) fn serve<L: Link>(
     mut link: L,
+    http2: &Http2,
     start: Start<'_>,
 ) -> impl Future<Output = Result<(), Failed>> {
     let life = link.wire().life().clone();
-    let mut conn = Conn::new(&life, start);
+    let mut conn = Conn::new(&life, http2, start);
     #[cfg(feature = "tokio")]
     {
         conn.shared = link.shared();
@@ -467,7 +466,7 @@ struct Stream<'a> {
     expects: bool,
     continue_due: bool,
     urgency: Urgency,
-    head: Option<ResponseHead>,
+    head: Option<ReplyHead>,
     block: Vec<u8>,
     at: usize,
     end: Option<End>,
@@ -699,12 +698,11 @@ impl Drop for Conn<'_> {
 }
 
 impl<'a> Conn<'a> {
-    fn new(life: &crate::life::Life, start: Start<'a>) -> Self {
+    fn new(life: &crate::life::Life, http2: &Http2, start: Start<'a>) -> Self {
         let Start {
             terms,
             app,
             cfg,
-            http2,
             info,
             threads,
             input,
@@ -1480,18 +1478,19 @@ impl<'a> Conn<'a> {
         let before = stream.at;
         let sent = stream.send(&mut self.engine);
         self.starved.moved(stream.at - before);
+        let sent = sent.and_then(|ended| {
+            if ended {
+                // Nobody reads what is left of the request behind its reply.
+                self.engine.end_exchange(number).map_err(Some)?;
+            }
+            Ok(ended)
+        });
         match sent {
             Ok(false) => {
                 stream.refill();
                 return;
             }
-            Ok(true) => {
-                if !stream.complete {
-                    // It need not send the rest (RFC 9113 section 8.1).
-                    self.engine
-                        .reset(stream.reply_to.stream(), ErrorCode::NO_ERROR);
-                }
-            }
+            Ok(true) => {}
             Err(refused) => {
                 if let Some(error) = refused {
                     let failed = match error {
@@ -1515,6 +1514,7 @@ impl<'a> Conn<'a> {
                         | SendError::ContinueNeedsBody
                         | SendError::LengthExceeded
                         | SendError::PrematureEnd
+                        | SendError::Unfinished
                         | SendError::Closed
                         | SendError::Busy
                         | SendError::GoingAway => Failed::internal(io::Error::other(error)),

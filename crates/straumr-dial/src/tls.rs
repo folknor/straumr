@@ -236,7 +236,6 @@ impl TlsPolicy {
     /// protocols, before anything is dialled for it: whatever fails here is a
     /// setting that cannot be used, and no peer's fault.
     ///
-    /// An offer containing `h2` requires the `h2` feature.
     /// A factory chooses the configuration. The requested name always comes from the dialer.
     /// A factory may offer fewer protocols, or none. One that offers another is
     /// [`TlsSetupError::UnofferedProtocol`], whichever the server would have chosen. A client identity
@@ -244,10 +243,6 @@ impl TlsPolicy {
     /// [`TlsSetupError::ManualSigner`], since the
     /// drivers have nobody to ask. One with a `HandshakeSigner` is fine.
     pub async fn client(&self, name: &str, offer: &[&[u8]]) -> Result<TlsSession, TlsSetupError> {
-        #[cfg(not(feature = "h2"))]
-        if offer.contains(&straumr_tls::ALPN_H2) {
-            return Err(TlsSetupError::Http2Disabled);
-        }
         // A factory can fail with an error about the certificate of somebody else.
         let config = self.config(name, offer).await?;
         config
@@ -357,8 +352,6 @@ impl TlsPolicy {
 pub enum TlsSetupError {
     PolicyBesideFactory,
     TlsDisabled,
-    /// `h2` was to be offered by a build without the `h2` feature.
-    Http2Disabled,
     UnofferedProtocol,
     EmptyRoots(straumr_tls::tls::EmptyRoots),
     ManualSigner(straumr_tls::tls::ManualSigner),
@@ -383,7 +376,6 @@ impl fmt::Display for TlsSetupError {
                 "a client policy cannot be set beside a factory of TLS configurations"
             }
             Self::TlsDisabled => "this client makes no TLS connections",
-            Self::Http2Disabled => "offering h2 requires the h2 feature",
             Self::UnofferedProtocol => "the TLS configuration offers an unrequested protocol",
             Self::EmptyRoots(_) => "empty TLS trust store",
             Self::ManualSigner(_) => "TLS identity requires manual signing",
@@ -400,7 +392,6 @@ impl fmt::Debug for TlsSetupError {
         match self {
             Self::PolicyBesideFactory => f.write_str("PolicyBesideFactory"),
             Self::TlsDisabled => f.write_str("TlsDisabled"),
-            Self::Http2Disabled => f.write_str("Http2Disabled"),
             Self::UnofferedProtocol => f.write_str("UnofferedProtocol"),
             Self::Worker(e) | Self::Factory(e) => write!(f, "{self} ({:?})", e.kind()),
             Self::EmptyRoots(e) => e.fmt(f),
@@ -663,18 +654,6 @@ mod tests {
                     Some(&straumr_pki::ReferenceName::parse(name).unwrap())
                 );
             }
-        }
-    }
-
-    #[cfg(not(feature = "h2"))]
-    #[test]
-    fn h2_is_refused_before_the_tls_factory_sees_the_offer() {
-        let policy = TlsPolicy::custom(|_, _| panic!("unexpected TLS factory call"));
-        for offer in [&[b"h2".as_slice()][..], &[b"http/1.1", b"h2"]] {
-            assert!(matches!(
-                futures_lite::future::block_on(policy.client("a.test", offer)),
-                Err(TlsSetupError::Http2Disabled)
-            ));
         }
     }
 

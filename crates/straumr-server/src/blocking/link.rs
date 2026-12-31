@@ -5,11 +5,14 @@ use super::{
     taken,
     transport::{Conn, Transport},
 };
+#[cfg(feature = "tls")]
+use crate::streaming::established::Selected;
 use crate::{
     Cancelled,
     failure::Failed,
     goodbye::Goodbye,
     life::Life,
+    streaming::established::Established,
     time::{Attempt, Deadline, Halt, Transfer, Wait, attempt},
 };
 use std::{io, net::Shutdown, sync::Arc};
@@ -42,16 +45,24 @@ impl Link<Transport> {
         admission: crate::Admission,
         life: Life,
         cfg: &crate::streaming::Config,
-    ) -> Result<Self, Failed> {
+    ) -> Result<(Self, Established), Failed> {
         let io = Conn::new(cfg.transport.clone(), life);
-        let stream = Transport::open(&io, slot, admission.handshake_timeout, cfg.protocols())?;
-        Ok(Self {
+        let stream = Transport::open(&io, slot, admission.handshake_timeout, cfg.best())?;
+        let link = Self {
             stream,
             io,
             patience: crate::streaming::quiet::Patience::of(cfg),
             on_disconnect: cfg.on_disconnect,
             ahead: Default::default(),
-        })
+        };
+        #[cfg(feature = "tls")]
+        if let Some(info) = link.stream.info() {
+            let selected = Selected::of(cfg, info.alpn.map(crate::HttpProtocol::alpn))
+                .ok_or_else(|| Failed::wire(io::Error::other(crate::tls::SelectionFault)))?;
+            let known = Established::Tls(Arc::clone(info), selected);
+            return Ok((link, known));
+        }
+        Ok((link, Established::Cleartext))
     }
     pub fn slot(&self) -> &Slot {
         self.io.slot().expect("admitted connection")

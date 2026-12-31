@@ -34,7 +34,7 @@
 //! reported as [`std::io::ErrorKind::UnexpectedEof`], and a response this side
 //! had to abandon is never followed by the alert, so the client can tell. One of TLS 1.2
 //! that has said goodbye itself may get it all the same, as the answer to that.
-use crate::locks::OffersLock;
+use crate::{HttpProtocol, locks::OffersLock};
 use aging::Aging;
 use std::{error::Error, io, net::TcpStream, sync::Arc};
 use straumr_base::entropy::OsRng;
@@ -294,65 +294,60 @@ impl Identity {
     }
 }
 
-/// What the handshake settled.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum Protocol {
-    #[cfg(feature = "h2")]
-    Http2,
-    Http11,
-}
-impl Protocol {
-    #[cfg(feature = "h2")]
-    const PREFERRED: [Self; 2] = [Self::Http2, Self::Http11];
-    #[cfg(not(feature = "h2"))]
-    const PREFERRED: [Self; 1] = [Self::Http11];
-    pub const fn alpn(self) -> &'static [u8] {
-        match self {
-            #[cfg(feature = "h2")]
-            Self::Http2 => straumr_tls::ALPN_H2,
-            Self::Http11 => straumr_tls::ALPN_HTTP_11,
-        }
-    }
-    fn parse(name: &[u8]) -> Result<Self, crate::InvalidSetting> {
-        Self::PREFERRED
-            .into_iter()
-            .find(|p| p.alpn() == name)
-            .ok_or(crate::InvalidSetting::UnknownProtocol)
-    }
-    fn restricted(configured: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, crate::InvalidSetting> {
-        let mut http1 = configured.is_empty();
-        for name in configured {
-            http1 |= Self::parse(name)? == Self::Http11;
-        }
-        if !http1 {
-            return Err(crate::InvalidSetting::Http11Missing);
-        }
-        Ok(vec![Self::Http11.alpn().to_vec()])
-    }
+/// The best protocol that a server of this build speaks.
+const SPOKEN: HttpProtocol = if cfg!(feature = "h2") {
+    HttpProtocol::Http2
+} else {
+    HttpProtocol::Http1
+};
+
+fn names(protocols: &[HttpProtocol]) -> Vec<Vec<u8>> {
+    protocols.iter().map(|p| p.alpn().to_vec()).collect()
 }
 
-use crate::exchange::Protocols;
+/// The list of a driver that speaks HTTP/1.1 alone, of a `configured` one. That can name only
+/// what this build speaks.
+fn restricted(configured: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, crate::InvalidSetting> {
+    let mut http1 = configured.is_empty();
+    for name in configured {
+        let named = HttpProtocol::from_alpn(name)
+            .filter(|protocol| SPOKEN.offer().contains(protocol))
+            .ok_or(crate::InvalidSetting::UnknownProtocol)?;
+        http1 |= named == HttpProtocol::Http1;
+    }
+    if !http1 {
+        return Err(crate::InvalidSetting::Http11Missing);
+    }
+    Ok(names(HttpProtocol::Http1.offer()))
+}
 
 #[cfg(not(feature = "h2"))]
 #[test]
 fn only_http11_can_be_negotiated_without_h2() {
-    assert_eq!(Protocol::PREFERRED, [Protocol::Http11]);
+    assert_eq!(SPOKEN.offer(), [HttpProtocol::Http1]);
+    let both = names(HttpProtocol::Http2.offer());
     assert_eq!(
-        Protocol::parse(straumr_tls::ALPN_H2),
+        restricted(&both),
         Err(crate::InvalidSetting::UnknownProtocol)
     );
 }
 
-#[test]
-fn alpn_names_are_closed_and_round_trip() {
-    for protocol in Protocol::PREFERRED {
-        assert_eq!(Protocol::parse(protocol.alpn()), Ok(protocol));
+/// Our own side of the handshake has chosen a protocol that it did not offer. No peer can bring that
+/// about, nor a setting.
+#[derive(Debug)]
+pub(crate) struct SelectionFault;
+impl std::fmt::Display for SelectionFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TLS chose a protocol that this server did not offer")
     }
-    assert_eq!(
-        Protocol::parse(b"http/1.0"),
-        Err(crate::InvalidSetting::UnknownProtocol)
-    );
+}
+impl Error for SelectionFault where Self: Send + Sync + 'static {}
+impl SelectionFault {
+    pub(crate) fn is(error: &io::Error) -> bool {
+        error
+            .get_ref()
+            .is_some_and(<dyn Error + Send + Sync>::is::<Self>)
+    }
 }
 
 #[derive(Clone)]
@@ -361,8 +356,8 @@ pub struct Info {
     /// The host name the client asked for. Compare it with the Host header
     /// before relying on it: a client may send two different names.
     pub server_name: Option<tls::OfferedName>,
-    /// `h2` or `http/1.1`, or nothing if the client did not offer ALPN.
-    pub alpn: Option<Protocol>,
+    /// What ALPN has settled, or nothing if the client did not use it, which means HTTP/1.1.
+    pub alpn: Option<HttpProtocol>,
     /// The protocol version, the cipher suite, the group of the key exchange and
     /// whether this server asked for another key share, which costs a round trip.
     pub handshake: HandshakeInfo,
@@ -386,14 +381,18 @@ impl std::fmt::Debug for Info {
 }
 
 impl Info {
-    /// Require a completed handshake and a recognized selection, if any.
-    fn new(conn: &Connection) -> io::Result<Arc<Self>> {
+    /// Require a completed handshake, and that it has selected what was offered with `best`.
+    fn new(conn: &Connection, best: HttpProtocol) -> io::Result<Arc<Self>> {
         let handshake = conn
             .handshake_info()
             .ok_or_else(|| io::Error::other("the TLS handshake is not complete"))?;
+        let alpn = conn.alpn_selected().map(|name| {
+            HttpProtocol::negotiated(best.offer(), Some(name))
+                .ok_or_else(|| io::Error::other(SelectionFault))
+        });
         Ok(Arc::new(Self {
             server_name: conn.peer_server_name().cloned(),
-            alpn: conn.alpn_selected().map(Protocol::parse).transpose()?,
+            alpn: alpn.transpose()?,
             handshake,
             client_certificates: conn.peer_certificates().cloned(),
         }))
@@ -473,6 +472,13 @@ where
     }
 }
 
+/// A handshake that has yet to come, and the best protocol that it can settle on.
+pub(crate) struct Offered {
+    pub conn: Connection,
+    /// Of those in its configuration.
+    pub best: HttpProtocol,
+}
+
 /// One configuration for drivers of either kind. The two share all but their ALPN list.
 struct Offers {
     /// With HTTP/2, unless the application has left that out.
@@ -503,8 +509,7 @@ impl Acceptor {
     }
 
     fn under(policy: ServerPolicy, identity: Identity) -> io::Result<Self> {
-        let config = ServerConfig::builder(policy, identity.0)
-            .alpn(Protocol::PREFERRED.map(|p| p.alpn().to_vec()).to_vec());
+        let config = ServerConfig::builder(policy, identity.0).alpn(names(SPOKEN.offer()));
         Self::with_config(&config.build().map_err(invalid)?)
     }
 
@@ -628,16 +633,26 @@ impl Acceptor {
         Arc::clone(&self.0.lock())
     }
 
-    /// For a driver that speaks HTTP/2 or does not.
-    pub(crate) fn connection(&self, protocols: Protocols) -> Connection {
+    /// For a driver that speaks this protocol and those below it.
+    pub(crate) fn connection(&self, best: HttpProtocol) -> Offered {
         // Building the connection must not hold up a change.
         let offers = self.offers();
         offers.look();
-        Connection::server(match protocols {
-            Protocols::Http1 => &offers.http1,
-            #[cfg(feature = "h2")]
-            Protocols::Both => &offers.all,
-        })
+        let config = match best {
+            HttpProtocol::Http2 => &offers.all,
+            _ => &offers.http1,
+        };
+        // The application can have left out what the driver would speak.
+        let http2 = HttpProtocol::Http2;
+        let offers_http2 = config.alpn_protocols().iter().any(|p| p == http2.alpn());
+        Offered {
+            conn: Connection::server(config),
+            best: if offers_http2 {
+                http2
+            } else {
+                HttpProtocol::Http1
+            },
+        }
     }
 
     /// Perform the handshake on a socket within `budget`. The stream makes it
@@ -671,7 +686,7 @@ impl Acceptor {
         let end = crate::time::Deadline::after(straumr_base::time::now(clock.as_ref()), budget);
         let socket = crate::blocking::Socket::new(socket)?.release();
         Stream::accept(
-            self.connection(Protocols::Http1),
+            self.connection(HttpProtocol::Http1),
             Arc::new(socket),
             end,
             clock,
@@ -679,44 +694,30 @@ impl Acceptor {
     }
 
     /// Perform the handshake on any Tokio stream. Put a timeout around it. Only
-    /// `http/1.1` is offered, as with [`accept`](Self::accept), so this is also for the
-    /// hook of `web::runtime::Server::tcp_with`, which passes on the stream alone.
-    ///
+    /// `http/1.1` is offered, as with [`accept`](Self::accept). This is for a server of your own.
+    /// The Tokio server of `web` has `Opening::accept_tls`, also in the hook of
+    /// `web::runtime::Server::tcp_with`: that offers HTTP/2 as well, and the server is told what was
+    /// settled.
     #[cfg(feature = "tokio")]
     pub async fn accept_async<S>(&self, io: S) -> io::Result<(straumr_tls::TlsStream<S>, Arc<Info>)>
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     {
-        self.accept_any(io, Protocols::Http1).await
-    }
-
-    /// As [`accept_async`](Self::accept_async), and offer HTTP/2 too, unless the
-    /// configuration served now is [without](Self::with_config). This is for
-    /// `web::runtime::serve_connection`, which speaks what the client has chosen if
-    /// it is told: put the [`Info`] into `ContextInfo::tls`, and leave `Config::http2`
-    /// on. If that is off, a connection whose client has chosen HTTP/2 ends with an
-    /// error. Without the [`Info`] the server takes the stream for cleartext, where
-    /// HTTP/2 needs `Http2::prior_knowledge`.
-    #[cfg(feature = "tokio")]
-    #[cfg(feature = "h2")]
-    pub async fn accept_http2<S>(&self, io: S) -> io::Result<(straumr_tls::TlsStream<S>, Arc<Info>)>
-    where
-        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-    {
-        self.accept_any(io, Protocols::Both).await
+        self.shake_hands(io, HttpProtocol::Http1).await
     }
 
     #[cfg(feature = "tokio")]
-    pub(crate) async fn accept_any<S>(
+    pub(crate) async fn shake_hands<S>(
         &self,
         io: S,
-        protocols: Protocols,
+        best: HttpProtocol,
     ) -> io::Result<(straumr_tls::TlsStream<S>, Arc<Info>)>
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     {
-        let stream = straumr_tls::TlsStream::new_async(io, self.connection(protocols)).await?;
-        let info = Info::new(stream.connection())?;
+        let Offered { conn, best } = self.connection(best);
+        let stream = straumr_tls::TlsStream::new_async(io, conn).await?;
+        let info = Info::new(stream.connection(), best)?;
         Ok((stream, info))
     }
 }
@@ -730,7 +731,7 @@ impl Offers {
 /// `since` is what is served before.
 fn prepare(config: &ServerConfig, since: Option<&Offers>) -> io::Result<Arc<Offers>> {
     config.check_automatic_signing().map_err(invalid)?;
-    let http1 = Protocol::restricted(config.alpn_protocols())?;
+    let http1 = restricted(config.alpn_protocols())?;
     let http1 = config.with_alpn(http1).map_err(invalid)?;
     let all = if config.alpn_protocols().is_empty() {
         http1.clone()
@@ -1037,7 +1038,7 @@ mod tests {
             if let Some(identity) = identity {
                 config = config.identity(identity.clone().into());
             }
-            let mut near = acceptor.connection(Protocols::Http1);
+            let mut near = acceptor.connection(HttpProtocol::Http1).conn;
             let mut far = Connection::client(&config.build().unwrap()).unwrap();
             for _ in 0..4 {
                 near.feed(&far.pop()).unwrap();
@@ -1047,12 +1048,12 @@ mod tests {
             near
         };
         for version in [ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_3] {
-            let info = Info::new(&connect(version, None)).unwrap();
+            let info = Info::new(&connect(version, None), HttpProtocol::Http1).unwrap();
             assert!(info.client_certificates.is_none());
 
             let mut near = connect(version, Some(&client));
             let place = |conn: &Connection| conn.peer_certificates().unwrap().as_slice().as_ptr();
-            let info = Info::new(&near).unwrap();
+            let info = Info::new(&near, HttpProtocol::Http1).unwrap();
             let chain = info.client_certificates.as_ref().unwrap();
             assert_eq!(chain, client.0.chain());
             assert_eq!(chain.as_slice().as_ptr(), place(&near));
@@ -1063,6 +1064,87 @@ mod tests {
             assert_eq!(chain, client.0.chain());
             assert!(format!("{info:?}").contains("client_certificate_count: 1"));
         }
+    }
+
+    /// A stream of somebody's says so, and `web::serve_connection` speaks HTTP/1.1. Nothing is read.
+    #[cfg(feature = "h2")]
+    #[test]
+    fn a_blocking_driver_refuses_a_stream_that_has_agreed_on_http2() {
+        use crate::web::{App, OpeningError, serve_connection};
+        use straumr_base::time::Remaining;
+        use straumr_pki::RootCertStore;
+        use tls::{ClientConfig, ClientPolicy, Trust};
+        struct Says(Arc<Info>);
+        impl crate::blocking::Stream for Says {
+            fn read_within(
+                &mut self,
+                _: &mut [u8],
+                _: std::time::Duration,
+                _: Remaining,
+            ) -> io::Result<usize> {
+                unreachable!()
+            }
+            fn write_within(&mut self, _: &[u8], _: Remaining) -> io::Result<usize> {
+                unreachable!()
+            }
+            fn flush_within(&mut self, _: Remaining) -> io::Result<()> {
+                unreachable!()
+            }
+            fn finish_writing(&mut self, _: Remaining) -> io::Result<()> {
+                unreachable!()
+            }
+            fn tls(&self) -> Option<&Arc<Info>> {
+                Some(&self.0)
+            }
+        }
+        let own = generated();
+        let mut roots = RootCertStore::new();
+        roots.add_pem(&own.certificate_pem()).unwrap();
+        let trust = Trust::roots(roots).unwrap();
+        let client = ClientConfig::builder(ClientPolicy::public(), trust)
+            .server_name("localhost")
+            .alpn(names(HttpProtocol::Http2.offer()));
+        let mut far = Connection::client(&client.build().unwrap()).unwrap();
+        let Offered { mut conn, best } =
+            Acceptor::new(own).unwrap().connection(HttpProtocol::Http2);
+        for _ in 0..4 {
+            conn.feed(&far.pop()).unwrap();
+            far.feed(&conn.pop()).unwrap();
+        }
+        let info = Info::new(&conn, best).unwrap();
+        assert_eq!(info.alpn, Some(HttpProtocol::Http2));
+        let (app, cfg) = (App::default(), Default::default());
+        let served = serve_connection(
+            Says(info),
+            &app,
+            cfg,
+            Default::default(),
+            Default::default(),
+        );
+        let ended = served.err().unwrap();
+        let settled = (ended.phase, ended.cause);
+        assert_eq!(
+            settled,
+            (crate::Phase::Setup, crate::FailureCause::Application)
+        );
+        assert_eq!(
+            ended.error.get_ref().unwrap().downcast_ref(),
+            Some(&OpeningError::Unoffered)
+        );
+
+        // Our own side cannot have selected what it did not offer, and that is no fault of a peer's.
+        // An application that has left HTTP/2 out does not offer it, whatever its driver speaks.
+        let http1 = ServerConfig::builder(ServerPolicy::public(), generated());
+        let http1 = http1.alpn(names(HttpProtocol::Http1.offer())).build();
+        let http1 = Acceptor::with_config(&http1.unwrap()).unwrap();
+        let narrowed = http1.connection(HttpProtocol::Http2).best;
+        assert_eq!(narrowed, HttpProtocol::Http1);
+        let fault = Info::new(&conn, narrowed).err().unwrap();
+        assert!(SelectionFault::is(&fault));
+        assert_eq!(
+            crate::FailureCause::wire(&fault),
+            crate::FailureCause::Internal
+        );
     }
 
     /// Both offers of an acceptor are what it was given, but for their protocols.

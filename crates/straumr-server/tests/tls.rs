@@ -19,8 +19,6 @@ use std::{
     time::{Duration, Instant},
 };
 use straumr_pki::RootCertStore;
-#[cfg(feature = "h2")]
-use straumr_server::EventSink;
 use straumr_server::{
     BodyError, BodyLimit, FailureCause, InvalidSetting, ListenerEvent, Phase, Response,
     ServerStats,
@@ -79,7 +77,7 @@ fn describe(info: Option<&Info>) -> String {
         info.server_name.as_deref().unwrap_or("-"),
         String::from_utf8_lossy(
             info.alpn
-                .map(straumr_server::tls::Protocol::alpn)
+                .map(straumr_server::HttpProtocol::alpn)
                 .unwrap_or(b"-")
         ),
         info.client_certificates
@@ -168,7 +166,7 @@ fn echo_blocking(up: web::Upgraded<web::blocking::Stream>) -> io::Result<()> {
     };
     ws.send_text(&format!("echo {}", text.as_text().unwrap()))
         .unwrap();
-    ws.close(straumr_ws::CloseCode::NORMAL, "").unwrap();
+    ws.close(straumr_ws::CloseCode::NORMAL).unwrap();
     ws.finish().unwrap();
     ws.get_mut().close()
 }
@@ -295,7 +293,7 @@ async fn echo(up: web::Upgraded<runtime::Stream>) -> io::Result<()> {
     ws.send(format!("echo {}", text.as_text().unwrap()).as_str())
         .await
         .unwrap();
-    ws.close(straumr_ws::CloseCode::NORMAL, "").await.unwrap();
+    ws.close(straumr_ws::CloseCode::NORMAL).await.unwrap();
     ws.finish().await.unwrap();
     Ok(())
 }
@@ -1047,67 +1045,64 @@ fn identities_and_configuration() {
     assert!(Identity::self_signed(&["not a name"]).is_err());
 }
 
-/// Nothing gets as far as this stream.
-#[cfg(feature = "h2")]
-struct Untouched;
-#[cfg(feature = "h2")]
-impl blocking::Stream for Untouched {
-    fn read_within(
-        &mut self,
-        _: &mut [u8],
-        _: Duration,
-        _: straumr_base::time::Remaining,
-    ) -> io::Result<usize> {
-        unreachable!()
-    }
-    fn write_within(&mut self, _: &[u8], _: straumr_base::time::Remaining) -> io::Result<usize> {
-        unreachable!()
-    }
-    fn flush_within(&mut self, _: straumr_base::time::Remaining) -> io::Result<()> {
-        unreachable!()
-    }
-    fn finish_writing(&mut self, _: straumr_base::time::Remaining) -> io::Result<()> {
-        unreachable!()
-    }
-}
-
-/// The caller has made the handshake, and the client keeps to what came of it.
+/// What a driver would not speak is never agreed on, whoever makes the handshake.
 #[tokio::test(flavor = "current_thread")]
 #[cfg(feature = "h2")]
-async fn a_driver_without_http2_refuses_a_client_that_has_chosen_it() {
+async fn a_driver_offers_what_it_speaks() {
+    use straumr_server::{HttpProtocol, web::OpeningError};
     let id = identity();
     let acceptor = Acceptor::new(id.clone()).unwrap();
-    let offer = trust(&id).alpn(vec![b"h2".to_vec()]).build().unwrap();
-    let (near, far) = tokio::io::duplex(1 << 16);
-    let client = TlsStream::new_async(near, Connection::client(&offer).unwrap());
-    let (client, accepted) = straumr_test_support::join_woken!(client, acceptor.accept_http2(far));
-    let (_client, (stream, tls)) = (client.unwrap(), accepted.unwrap());
-    let info = ContextInfo {
-        tls: Some(tls),
-        ..ContextInfo::default()
-    };
-    let config = web::Config {
-        http2: None,
-        ..web::Config::default()
-    };
-    let (app, events) = (app(), EventSink::default());
-    let served =
-        runtime::serve_connection(stream, &app, config, info.clone(), events.clone().into());
-    let off = served.await.err().unwrap();
-    // One without it has nothing to turn on.
-    let config = web::Config::default();
-    let served = web::serve_connection(Untouched, &app, config, info, events.into());
-    let unsupported = served.err().unwrap();
-    for (ended, reason) in [
-        (off, InvalidSetting::Http2Off),
-        (unsupported, InvalidSetting::Http2Unsupported),
+    let both: &[&[u8]] = &[b"h2", b"http/1.1"];
+    for (on, offered, chosen) in [
+        (true, both, Some(Some(HttpProtocol::Http2))),
+        (true, &[], Some(None)),
+        (false, both, Some(Some(HttpProtocol::Http1))),
+        (false, &both[..1], None),
     ] {
-        assert_eq!(InvalidSetting::of(&ended.error), Some(reason));
-        assert_eq!(ended.cause, FailureCause::Application);
-        assert_eq!(ended.phase, Phase::Setup);
-        // It is not hidden from whoever prints it.
-        let printed = format!("{ended:?}");
-        assert!(printed.contains(&format!("{reason:?}")), "{printed}");
+        let config = || web::Config {
+            http2: on.then(web::Http2::default),
+            ..web::Config::default()
+        };
+        let offer = trust(&id).alpn(offered.iter().map(|name| name.to_vec()).collect());
+        let (near, far) = tokio::io::duplex(1 << 16);
+        let client =
+            TlsStream::new_async(near, Connection::client(&offer.build().unwrap()).unwrap());
+        let opening = runtime::Opening::new(config());
+        assert_eq!(opening.offer().contains(&HttpProtocol::Http2), on);
+        let accepting = opening.accept_tls(&acceptor, far);
+        let (client, accepted) = straumr_test_support::join_woken!(client, accepting);
+        let Some(chosen) = chosen else {
+            assert!(accepted.is_err());
+            let error = client.err().unwrap().into_io();
+            assert_eq!(
+                straumr_tls::tls::Error::of(&error).and_then(straumr_tls::tls::Error::peer_alert),
+                Some(straumr_tls::tls::AlertDescription::NoApplicationProtocol)
+            );
+            continue;
+        };
+        let (client, _served) = (client.unwrap(), accepted.unwrap());
+        let named = client.connection().alpn_selected();
+        assert_eq!(named, chosen.map(HttpProtocol::alpn));
+
+        // The same for somebody else's handshake, who has to say what that has chosen.
+        let foreign = |selected| {
+            let opened = runtime::Opening::new(config()).foreign_tls((), selected);
+            opened.map(drop).map_err(|error| {
+                assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+                *error.get_ref().unwrap().downcast_ref().unwrap()
+            })
+        };
+        assert_eq!(foreign(named), Ok(()));
+        assert_eq!(foreign(None), Ok(()));
+        for unknown in [&b""[..], b"h3", b"http/1.0"] {
+            assert_eq!(foreign(Some(unknown)), Err(OpeningError::Unoffered));
+        }
+        let http2 = if on {
+            Ok(())
+        } else {
+            Err(OpeningError::Unoffered)
+        };
+        assert_eq!(foreign(Some(b"h2")), http2);
     }
 }
 

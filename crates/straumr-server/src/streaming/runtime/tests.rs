@@ -57,9 +57,8 @@ async fn lingering_never_reads_past_eof() {
     let input = Input(b"GET / HTTP/1.1\r\n", false);
     let mut response = Vec::new();
     let upgrade = serve_connection(
-        tokio::io::join(input, &mut response),
+        Opening::new(Config::default()).cleartext(tokio::io::join(input, &mut response)),
         &App::default(),
-        Config::default(),
         ContextInfo::default(),
         Default::default(),
     )
@@ -166,7 +165,12 @@ async fn a_goodbye_that_fails_during_a_stop_is_no_failure() {
             };
             let (tx, events) = std::sync::mpsc::sync_channel(4);
             let sink = EventSink::new(tx);
-            let served = serve_connection(stream, &app, Config::default(), info, sink.into());
+            let served = serve_connection(
+                Opening::new(Config::default()).cleartext(stream),
+                &app,
+                info,
+                sink.into(),
+            );
             let ended = served.await.err().map(|ended| ended.phase);
             let expected = if input.is_empty() {
                 (!stop && !left).then_some(Phase::Linger)
@@ -201,7 +205,13 @@ async fn a_stop_excuses_what_goes_wrong_behind_the_goodbye() {
         config.transport.linger_timeout =
             straumr_base::time::Timeout::After(Duration::from_millis(20));
         let (tx, events) = std::sync::mpsc::sync_channel(4);
-        let served = serve_connection(stream, &app, config, info, EventSink::new(tx).into()).await;
+        let served = serve_connection(
+            Opening::new(config).cleartext(stream),
+            &app,
+            info,
+            EventSink::new(tx).into(),
+        )
+        .await;
         assert!(served.is_ok());
         let told: Vec<_> = events.try_iter().collect();
         if stop {
@@ -230,6 +240,7 @@ async fn a_reply_that_waits_for_its_end_is_not_over() {
             wake,
             owner: Caller,
             threads: &Threads::shared(),
+            known: &Established::Cleartext,
         };
         let stream = Gone {
             input,
@@ -280,7 +291,12 @@ async fn a_source_in_the_middle_of_an_event_is_polled_again_and_keeps_nobody() {
         ends: Arc::default(),
     };
     let (info, sink) = (ContextInfo::default(), EventSink::default());
-    let mut serving = std::pin::pin!(serve_connection(stream, &app, config, info, sink.into()));
+    let mut serving = std::pin::pin!(serve_connection(
+        Opening::new(config).cleartext(stream),
+        &app,
+        info,
+        sink.into()
+    ));
     let calls = Arc::new(sse::Calls::default());
     let waker = std::task::Waker::from(Arc::clone(&calls));
     for polls in 1..4 {
@@ -313,7 +329,12 @@ async fn a_source_that_is_gone_is_no_stop() {
         drop(source);
         let (stream, mut peer) = duplex(4096);
         let app = App::default();
-        let served = serve_connection(stream, &app, Config::default(), info, Default::default());
+        let served = serve_connection(
+            Opening::new(Config::default()).cleartext(stream),
+            &app,
+            info,
+            Default::default(),
+        );
         let client = async move {
             let mut response = Vec::new();
             if !stop {
@@ -355,9 +376,8 @@ async fn web_driver_expiry_inside_a_handler_prevents_output() {
     let mut output = Vec::new();
     let stream = tokio::io::join(&b"GET / HTTP/1.1\r\nHost: a\r\n\r\n"[..], &mut output);
     let failed = serve_connection(
-        stream,
+        Opening::new(cfg).cleartext(stream),
         &app,
-        cfg,
         ContextInfo::default(),
         Default::default(),
     )
@@ -396,9 +416,8 @@ async fn a_client_that_takes_each_event_has_the_time_anew_for_the_next() {
         .await
         .unwrap();
     let served = serve_connection(
-        stream,
+        Opening::new(cfg).cleartext(stream),
         &app,
-        cfg,
         ContextInfo::default(),
         Default::default(),
     );
@@ -489,7 +508,12 @@ async fn a_connection_that_expires_while_nothing_is_asked_has_not_failed() {
         let (stream, mut peer) = tokio::io::duplex(1 << 16);
         peer.write_all(&input).await.unwrap();
         let info = ContextInfo::default();
-        let served = serve_connection(stream, &app, cfg, info, Default::default());
+        let served = serve_connection(
+            Opening::new(cfg).cleartext(stream),
+            &app,
+            info,
+            Default::default(),
+        );
         let mut served = std::pin::pin!(served);
         for _ in 0..3 {
             assert!(poll_once(served.as_mut()).await.is_none());
@@ -536,7 +560,12 @@ async fn an_idle_connection_has_not_failed_whoever_finds_its_time_up() {
             peer.write_all(input).await.unwrap();
             let app = App::default();
             let info = ContextInfo::default();
-            let served = serve_connection(stream, &app, cfg, info, Default::default());
+            let served = serve_connection(
+                Opening::new(cfg).cleartext(stream),
+                &app,
+                info,
+                Default::default(),
+            );
             let mut served = std::pin::pin!(served);
             let mut ended = None;
             for _ in 0..200 {
@@ -587,7 +616,12 @@ async fn a_connection_that_expires_in_a_source_poll_is_neither_silent_nor_discon
         // A look behind the request would find EOF.
         let stream = tokio::io::join(&b"GET / HTTP/1.1\r\nHost: a\r\n\r\n"[..], tokio::io::sink());
         let info = ContextInfo::default();
-        let served = serve_connection(stream, &app, cfg, info, Default::default());
+        let served = serve_connection(
+            Opening::new(cfg).cleartext(stream),
+            &app,
+            info,
+            Default::default(),
+        );
         let failed = served.await.err().unwrap();
         assert_eq!(failed.phase, Phase::Connection);
         assert_eq!(
@@ -670,9 +704,8 @@ async fn web_driver_partial_writes_share_one_block_budget() {
         let mut output = Partial(0);
         let stream = tokio::io::join(&b"GET / HTTP/1.1\r\nHost: a\r\n\r\n"[..], &mut output);
         let failed = serve_connection(
-            stream,
+            Opening::new(cfg).cleartext(stream),
             &App::default(),
-            cfg,
             ContextInfo::default(),
             Default::default(),
         )
@@ -748,7 +781,13 @@ async fn no_request_is_served_once_the_stop_is_there() {
         let (tx, events) = std::sync::mpsc::sync_channel(4);
         let mut output = Vec::new();
         let stream = tokio::io::join(Input(input, asked), &mut output);
-        let served = serve_connection(stream, &app, cfg, info, EventSink::new(tx).into()).await;
+        let served = serve_connection(
+            Opening::new(cfg).cleartext(stream),
+            &app,
+            info,
+            EventSink::new(tx).into(),
+        )
+        .await;
         assert!(served.is_ok());
         assert!(ASKED.get().is_none(), "the stop never came");
         assert_eq!(!output.is_empty(), answered, "{asked}");
@@ -834,7 +873,13 @@ async fn no_http2_request_is_taken_once_the_stop_is_there() {
         client.consume_output(input.len());
         let mut output = Vec::new();
         let stream = tokio::io::join(Input(input, asked), &mut output);
-        let served = serve_connection(stream, &app, cfg, info, Default::default()).await;
+        let served = serve_connection(
+            Opening::new(cfg).cleartext(stream),
+            &app,
+            info,
+            Default::default(),
+        )
+        .await;
         assert!(served.is_ok());
         if ASKED.take().is_some() {
             break;
@@ -1255,9 +1300,9 @@ async fn what_the_application_gave_a_server_is_dropped_in_time() {
         let (tx, events) = std::sync::mpsc::sync_channel(16);
         let server = Server::new(app).with_events(tx);
         let bomb = Bomb(stop, Arc::clone(&hook_saw));
-        let serving = tokio::spawn(server.tcp_with(listener, shutdown, move |socket| {
+        let serving = tokio::spawn(server.tcp_with(listener, shutdown, move |socket, opening| {
             let _bomb = &bomb;
-            async { Ok::<_, io::Error>(socket) }
+            async { Ok::<_, io::Error>(opening.cleartext(socket)) }
         }));
         straumr_test_support::woken_within(straumr_test_support::patience(), is_ready)
             .await
