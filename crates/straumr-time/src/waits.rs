@@ -171,7 +171,15 @@ impl Silence {
 #[derive(Clone, Debug)]
 pub(crate) struct Mark {
     call: straumr_base::ids::WaitId,
-    saved: Option<(Arc<()>, Way, Own)>,
+    saved: Option<Kept>,
+}
+
+/// The ends that a call of one transport in one direction had when it was cut.
+#[derive(Clone, Debug)]
+struct Kept {
+    transport: Arc<()>,
+    way: Way,
+    own: Own,
 }
 
 /// Why an operation can continue with the time remaining on its original call.
@@ -246,7 +254,8 @@ struct Active {
     /// None if the call only goes on with what is kept.
     bound: Option<Bound>,
     call: straumr_base::ids::WaitId,
-    saved: Option<(Arc<()>, Way, Own)>,
+    /// Of the call that this one goes on with, each until the transport takes it.
+    saved: Vec<Kept>,
 }
 
 /// One read or one write of a driver, over as many calls of the transport as its timers
@@ -289,7 +298,11 @@ struct Active {
 pub struct Operation {
     cutoff: Option<Cutoff>,
     call: Option<straumr_base::ids::WaitId>,
-    saved: Option<(Arc<()>, Way, Own)>,
+    /// For the next call. One read of TLS can be cut in both directions: it goes on with a read,
+    /// and what it owes finds no room before that.
+    saved: Vec<Kept>,
+    /// What the latest call was given and no transport took. It counts if that call goes on.
+    unused: Vec<Kept>,
 }
 
 impl fmt::Debug for Operation {
@@ -313,13 +326,15 @@ impl Operation {
     /// During thread teardown the scope can be unavailable. Then this
     /// returns an error without invoking `work`.
     pub fn within<T>(&mut self, bound: Option<Bound>, work: impl FnOnce() -> T) -> io::Result<T> {
-        /// Takes the bound away, after a panic too.
-        struct Ends;
-        impl Drop for Ends {
+        /// Takes the bound away, after a panic too, and keeps what was not used.
+        struct Ends<'a>(&'a mut Vec<Kept>);
+        impl Drop for Ends<'_> {
             fn drop(&mut self) {
                 let active = BOUNDS.try_with(|all| all.borrow_mut().pop());
                 // The clock is somebody else's, and is dropped outside of the borrow.
-                drop(active);
+                if let Ok(Some(mut active)) = active {
+                    *self.0 = std::mem::take(&mut active.saved);
+                }
             }
         }
         self.call = None;
@@ -330,7 +345,7 @@ impl Operation {
         let active = Active {
             bound,
             call,
-            saved: self.saved.take(),
+            saved: std::mem::take(&mut self.saved),
         };
         if BOUNDS
             .try_with(|all| all.borrow_mut().push(active))
@@ -338,8 +353,9 @@ impl Operation {
         {
             return Err(io::Error::other("thread wait scope unavailable"));
         }
-        let _ends = Ends;
+        let ends = Ends(&mut self.unused);
         let done = work();
+        drop(ends);
         self.call = Some(call);
         Ok(done)
     }
@@ -393,7 +409,10 @@ impl Operation {
     }
 
     fn select(&mut self, error: &io::Error) {
-        self.saved = marked(error).and_then(|mark| mark.saved.clone());
+        // Whatever the error is of took its own from there, so there is one of each.
+        self.saved = std::mem::take(&mut self.unused);
+        self.saved
+            .extend(marked(error).and_then(|mark| mark.saved.clone()));
         self.call = None;
     }
 }
@@ -438,7 +457,11 @@ impl Until {
     fn marked(&self, call: straumr_base::ids::WaitId) -> Mark {
         Mark {
             call,
-            saved: Some((std::sync::Arc::clone(&self.transport), self.way, self.own)),
+            saved: Some(Kept {
+                transport: Arc::clone(&self.transport),
+                way: self.way,
+                own: self.own,
+            }),
         }
     }
 
@@ -606,12 +629,13 @@ impl TransportWaits {
         let bounds = BOUNDS.try_with(|all| {
             let mut all = all.borrow_mut();
             for active in all.iter_mut() {
-                if let Some((_, _, own)) = active
-                    .saved
-                    .take_if(|(waits, side, _)| *side == way && Arc::ptr_eq(waits, &self.0))
-                {
-                    until.own = until.own.min(own);
-                }
+                active.saved.retain(|kept| {
+                    let taken = kept.way == way && Arc::ptr_eq(&kept.transport, &self.0);
+                    if taken {
+                        until.own = until.own.min(kept.own);
+                    }
+                    !taken
+                });
             }
             all.len()
         });

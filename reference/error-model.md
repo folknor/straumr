@@ -160,7 +160,8 @@ own. If the bound was first, the `WouldBlock` carries a mark for that one use of
 `TlsStream`, and so does that of the read that a write without room leads to. Only the driver
 that set the bound knows the mark. `Operation::cut` distinguishes expiry from news of lost
 output without changing the operation. `Operation::resume` selects the saved transport,
-direction and deadlines of the returned error once. The driver then makes the call again,
+direction and deadlines of the returned error once, beside those that the call was to go on with and no
+transport took, as when TLS found no room for its output before it could read. The driver then makes the call again,
 which has what was left of the transport's own timeout. So a timeout without the mark is the
 transport's, and is the caller's to hear of. A transport that does not ask cannot be interrupted.
 

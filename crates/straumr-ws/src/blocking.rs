@@ -794,6 +794,45 @@ fn blocking_read_returns_after_a_turn_of_interruptions() {
     assert_eq!(ws.get_ref().0.0, straumr_time::Budget::LIMIT);
 }
 
+/// While its output is stuck too. The deferral needs no mark: it ends the call with its timeouts,
+/// and nothing in it makes the read again.
+#[test]
+fn a_deferral_between_both_directions_ends_the_call() {
+    struct Stuck(straumr_time::TransportWaits, usize);
+    impl Read for Stuck {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            self.1 += 1;
+            assert!(self.1 <= straumr_time::Budget::LIMIT);
+            Err(io::ErrorKind::Interrupted.into())
+        }
+    }
+    impl Write for Stuck {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(self.0.no_room())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    impl BoundedIo for Stuck {
+        fn bounded(&self) -> bool {
+            true
+        }
+    }
+    let stream = Stuck(straumr_time::TransportWaits::default(), 0);
+    let mut ws = WebSocket::from_upgraded(stream, &[], Connection::server());
+    ws.feed(Message::from("x")).unwrap();
+    for _ in 0..2 {
+        ws.get_mut().1 = 0;
+        let error = ws.read().unwrap_err();
+        assert_eq!(
+            error.interruption().map(|why| why.cause),
+            Some(crate::InterruptionCause::Deferred)
+        );
+        assert_eq!(ws.get_ref().1, straumr_time::Budget::LIMIT);
+    }
+}
+
 #[test]
 fn interrupted_output_yields_without_losing_the_frame() {
     use straumr_time::Budget;

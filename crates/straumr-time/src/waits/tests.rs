@@ -763,6 +763,39 @@ fn a_read_for_want_of_room_has_the_mark_of_the_write() {
     assert!(!write.resume(&error));
 }
 
+/// TLS sends before it reads. A read that goes on and is stopped by its output has not looked for
+/// input, so what was left of its timeout stays.
+#[test]
+fn a_read_that_its_output_cuts_keeps_its_own_end() {
+    let timed = Timed {
+        waits: TransportWaits::default(),
+        now: Rc::new(Cell::new(start_time())),
+        own: PACE * 5,
+    };
+    let begun = timed.now.get();
+    let mut read = Operation::default();
+    let error = read.within(Some(bound(PACE * 2)), || timed.read()).unwrap();
+    assert!(read.resume(&error));
+    for _ in 0..3 {
+        let error = read
+            .within(Some(bound(Duration::ZERO)), || {
+                let now = timed.now.get();
+                let clock = asked(now, move || now);
+                let until = timed.waits.until(Way::Write, Deadline::Never, &clock);
+                let no_room = timed.waits.no_room_by(&until);
+                without_waiting(&no_room, || timed.read()).unwrap()
+            })
+            .unwrap();
+        assert!(read.resume(&error));
+    }
+    let error = read.within(None, || timed.read()).unwrap();
+    assert!(!read.resume(&error));
+    assert_eq!(timed.now.get(), begun + PACE * 5);
+    // That was the end of it, and the next one begins anew.
+    drop(read.within(None, || timed.read()).unwrap());
+    assert_eq!(timed.now.get(), begun + PACE * 10);
+}
+
 /// The last step need not get as far as the transport.
 #[test]
 fn an_exchange_tells_which_end_it_was() {

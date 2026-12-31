@@ -261,6 +261,8 @@ breaking: raise the requirements on all straumr crates together.
   said only that the input had ended. A `TimedSocket` told it already.
 - **straumr-proxy**: `drive` ends the handshake for the same reason, with the error of the system. It gave `Progress::NotReady`. `Error::is_timeout` of
   **straumr-ws** is false for such an error.
+- **straumr-time**, **straumr-ws**: A blocking read that went on after a timer, and was then stopped by output that TLS still owed, keeps what was left of its
+  read timeout. It started over, so a peer that took nothing for a while could stretch it.
 - **straumr-time**: **Breaking change**: `foreign` and `discard_foreign` are gone. A waker that is cloned, called or dropped inside of a poll can no longer have that
   poll taken for one that was put off, or tell it of an output that another stream has lost. That held for some of the drivers only.
 - **straumr-tls**: Received data is wiped from memory: the buffers in which records are decrypted, and what a stream keeps until it is read. `docs/security.md` says where that ends.
