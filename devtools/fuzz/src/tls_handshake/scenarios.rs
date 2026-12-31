@@ -5,7 +5,7 @@ use std::sync::OnceLock;
 use straumr_tls::tls::{ProtocolVersion, SupportedCipherSuite as Suites};
 
 use super::Recording;
-use crate::tls_peers::{Exchange, Keys, Setup, Staple};
+use crate::tls_peers::{Exchange, Keys, Setup, Short, Staple};
 
 const V12: &[ProtocolVersion] = &[ProtocolVersion::TLSv1_2];
 const V13: &[ProtocolVersion] = &[ProtocolVersion::TLSv1_3];
@@ -162,6 +162,46 @@ pub(super) static CLIENT13: Engine = Engine {
                 "hybrid",
                 "ML-DSA",
             ],
+        },
+        Scenario {
+            name: "with X25519 alone",
+            setup: Setup {
+                exchange: Exchange::Short(Short::X25519),
+                ..Setup::of(V13)
+            },
+            completes: true,
+            reaches: &["complete", "data", "key update", "X25519"],
+        },
+        Scenario {
+            name: "with P-256 alone",
+            setup: Setup {
+                exchange: Exchange::Short(Short::P256),
+                suites: Some(&[Suites::Aes256GcmSha384]),
+                ..Setup::of(V13)
+            },
+            completes: true,
+            reaches: &["complete", "data", "key update", "P-256"],
+        },
+        Scenario {
+            name: "with X25519 alone after a retry",
+            setup: Setup {
+                exchange: Exchange::Short(Short::X25519),
+                retry: true,
+                suites: Some(&[Suites::Aes256GcmSha384]),
+                ..Setup::of(V13)
+            },
+            completes: true,
+            reaches: &["complete", "data", "key update", "retry", "X25519"],
+        },
+        Scenario {
+            name: "with P-256 alone after a retry",
+            setup: Setup {
+                exchange: Exchange::Short(Short::P256),
+                retry: true,
+                ..Setup::of(V13)
+            },
+            completes: true,
+            reaches: &["complete", "data", "key update", "retry", "P-256"],
         },
     ],
 };
@@ -381,6 +421,28 @@ pub(super) static CLIENT12: Engine = Engine {
             },
             completes: false,
             reaches: &["wrong certificate"],
+        },
+        // One that has had shares of the client for better groups, as public servers do.
+        Scenario {
+            name: "with X25519 alone",
+            setup: Setup {
+                exchange: Exchange::Short(Short::X25519),
+                client_versions: BOTH,
+                retry: true,
+                suites: Some(&[Suites::EcdheEcdsaAes256GcmSha384]),
+                ..Setup::of(V12)
+            },
+            completes: true,
+            reaches: &["complete", "data", "X25519"],
+        },
+        Scenario {
+            name: "with P-256 alone",
+            setup: Setup {
+                exchange: Exchange::Short(Short::P256),
+                ..Setup::of(V12)
+            },
+            completes: true,
+            reaches: &["complete", "data", "P-256"],
         },
     ],
 };

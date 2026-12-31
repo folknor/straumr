@@ -22,9 +22,10 @@ use straumr_pki::{
 use straumr_tls::{
     signature_registry::SignatureScheme,
     tls::{
-        CertificateMessageLimit, ClientAuth, ClientConfig, ClientPolicy, Identity, KeyLog,
-        NamedGroup, PrivateAuthentication, PrivateExchange, ProtocolVersion, RecordSizeLimit,
-        ServerConfig, ServerIdentity, ServerPolicy, SigningKey, SupportedCipherSuite, Trust,
+        CertificateMessageLimit, ClientAuth, ClientConfig, ClientPolicy, ClientTarget, Identity,
+        KeyLog, NamedGroup, PrivateAuthentication, PrivateExchange, ProtocolVersion,
+        RecordSizeLimit, ServerConfig, ServerConfigBuilder, ServerIdentity, ServerPolicy,
+        SigningKey, SupportedCipherSuite, Trust,
     },
 };
 
@@ -38,7 +39,7 @@ pub const SERVER_NAME: &str = "fuzz.example";
 pub const PROTOCOLS: [&[u8]; 2] = [b"one", b"two"];
 
 pub struct Peers {
-    pub client: straumr_tls::tls::ClientTarget,
+    pub client: ClientTarget,
     pub server: ServerConfig,
 }
 
@@ -216,6 +217,27 @@ pub enum Exchange {
     X25519MlKem768,
     /// In the private profile, as ML-DSA is.
     Secp384r1MlKem1024,
+    /// Our client still takes these from the servers of others. No server of ours does, so there
+    /// is no configuration of one, and only `tls_handshake` has a server that plays it.
+    Short(Short),
+}
+
+/// A curve of 256 bits without anything beside it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Short {
+    X25519,
+    P256,
+}
+
+impl Short {
+    pub const ALL: [Self; 2] = [Self::X25519, Self::P256];
+
+    fn group(self) -> NamedGroup {
+        match self {
+            Self::X25519 => NamedGroup::X25519,
+            Self::P256 => NamedGroup::Secp256r1,
+        }
+    }
 }
 
 /// What the server has to show for its certificate, if the client asks. Only that for P-256 has any.
@@ -247,7 +269,9 @@ pub struct Setup {
     pub server_versions: &'static [ProtocolVersion],
     /// That the server takes, best first. The client offers all.
     pub suites: Option<&'static [SupportedCipherSuite]>,
-    /// The server takes no group that the client has sent a key share for.
+    /// The server takes no group that the client has sent a key share for. With a [`Short`] curve
+    /// the client then permits all that it has. Otherwise it permits that curve alone, since it
+    /// sends no share for one beside a better group.
     pub retry: bool,
     /// The server asks for a certificate, and whether it insists on one.
     pub client_auth: Option<bool>,
@@ -259,6 +283,12 @@ pub struct Setup {
     /// The longest Certificate message that either end takes, if not the default.
     pub certificate_message: Option<usize>,
 }
+
+/// Of [`Exchange::Secp384r1MlKem1024`].
+const PRIVATE: (PrivateExchange, PrivateAuthentication) = (
+    PrivateExchange::Secp384r1MlKem1024,
+    PrivateAuthentication::MlDsa,
+);
 
 impl Setup {
     pub const fn of(versions: &'static [ProtocolVersion]) -> Self {
@@ -280,59 +310,76 @@ impl Setup {
     }
 
     pub fn build(&self) -> Peers {
-        self.build_with(None)
+        Peers {
+            client: self.client(None),
+            server: self.server(None).build().unwrap(),
+        }
     }
 
-    /// Both ends log to `keys`.
-    pub fn build_with(&self, keys: Option<&Arc<dyn KeyLog>>) -> Peers {
-        use NamedGroup::{Secp256r1, Secp384r1, X25519, X25519MlKem768};
-        let parties = self.keys.parties();
-        let protocols = || PROTOCOLS.map(<[u8]>::to_vec).to_vec();
+    fn certificate_limit(&self) -> Option<CertificateMessageLimit> {
         let limit = self.certificate_message;
-        let limit = limit.map(|bytes| CertificateMessageLimit::new(bytes).unwrap());
-        let record = self.record_size_limit;
-        let record = record.map(|bytes| RecordSizeLimit::new(bytes).unwrap());
+        limit.map(|bytes| CertificateMessageLimit::new(bytes).unwrap())
+    }
 
+    fn record_limit(&self) -> Option<RecordSizeLimit> {
+        let record = self.record_size_limit;
+        record.map(|bytes| RecordSizeLimit::new(bytes).unwrap())
+    }
+
+    /// The client, which logs to `keys`.
+    pub fn client(&self, keys: Option<&Arc<dyn KeyLog>>) -> ClientTarget {
+        use NamedGroup::{Secp256r1, Secp384r1, X25519};
+        let parties = self.keys.parties();
         // P-256 is for the curve of the certificates in TLS 1.2. A first hello has a share for
         // P-384 alone, and for a hybrid if there is one.
-        let private = (
-            PrivateExchange::Secp384r1MlKem1024,
-            PrivateAuthentication::MlDsa,
-        );
-        let (client_policy, server_policy) = match self.exchange {
+        let policy = match self.exchange {
             Exchange::Curve => {
                 let client =
                     ClientPolicy::public().key_exchange_groups(&[X25519, Secp384r1, Secp256r1]);
-                (
-                    if self.retry {
-                        client.first_shares(&[])
-                    } else {
-                        client
-                    },
-                    ServerPolicy::public().key_exchange_groups(&[Secp384r1]),
-                )
+                if self.retry {
+                    client.first_shares(&[])
+                } else {
+                    client
+                }
             }
-            Exchange::X25519MlKem768 => (
-                ClientPolicy::public(),
-                ServerPolicy::public().key_exchange_groups(&[X25519MlKem768]),
-            ),
-            Exchange::Secp384r1MlKem1024 => (
-                ClientPolicy::private_with(private.0, private.1),
-                ServerPolicy::private_with(private.0, private.1),
-            ),
+            Exchange::X25519MlKem768 => ClientPolicy::public(),
+            Exchange::Secp384r1MlKem1024 => ClientPolicy::private_with(PRIVATE.0, PRIVATE.1),
+            Exchange::Short(_) if self.retry => ClientPolicy::public(),
+            Exchange::Short(curve) => ClientPolicy::public().key_exchange_groups(&[curve.group()]),
         };
-        let policy = client_policy.versions(self.client_versions);
+        let policy = policy.versions(self.client_versions);
         let trust = Trust::roots(roots(&parties.ca)).unwrap();
         let mut client = ClientConfig::builder(policy, trust)
             .server_name(SERVER_NAME)
-            .alpn(protocols())
+            .alpn(PROTOCOLS.map(<[u8]>::to_vec).to_vec())
             .verification_time(now())
             .rng(Arc::new(Fixed(0x11)));
         if self.client_shows {
             client = client.identity(parties.client.identity(self.client_signs_elsewhere));
         }
+        if let Some(limit) = self.certificate_limit() {
+            client = client.max_certificate_message(limit);
+        }
+        if let Some(record) = self.record_limit() {
+            client = client.record_size_limit(record);
+        }
+        if let Some(keys) = keys {
+            client = client.key_log(Arc::clone(keys));
+        }
+        client.build().unwrap()
+    }
 
-        let mut policy = server_policy.versions(self.server_versions);
+    /// The server, which logs to `keys`. With a [`Short`] curve it cannot be built.
+    pub fn server(&self, keys: Option<&Arc<dyn KeyLog>>) -> ServerConfigBuilder {
+        let public = |group| ServerPolicy::public().key_exchange_groups(&[group]);
+        let parties = self.keys.parties();
+        let policy = match self.exchange {
+            Exchange::Curve => public(NamedGroup::Secp384r1),
+            Exchange::X25519MlKem768 => public(NamedGroup::X25519MlKem768),
+            Exchange::Secp384r1MlKem1024 => ServerPolicy::private_with(PRIVATE.0, PRIVATE.1),
+            Exchange::Short(curve) => public(curve.group()),
+        };
+        let mut policy = policy.versions(self.server_versions);
         if let Some(suites) = self.suites {
             policy = policy.cipher_suites(suites);
         }
@@ -341,7 +388,7 @@ impl Setup {
             own = own.stapled_ocsp_response(staple.der()).unwrap();
         }
         let mut server = ServerConfig::builder(policy, own)
-            .alpn(protocols())
+            .alpn(PROTOCOLS.map(<[u8]>::to_vec).to_vec())
             .verification_time(now())
             .rng(Arc::new(Fixed(0x22)));
         if let Some(required) = self.client_auth {
@@ -354,26 +401,18 @@ impl Setup {
                 },
             )
             .unwrap();
-            if let Some(limit) = limit {
+            if let Some(limit) = self.certificate_limit() {
                 auth = auth.max_certificate_message(limit);
             }
             server = server.client_auth(auth);
         }
 
-        if let Some(limit) = limit {
-            client = client.max_certificate_message(limit);
-        }
-        if let Some(record) = record {
-            client = client.record_size_limit(record);
+        if let Some(record) = self.record_limit() {
             server = server.record_size_limit(record);
         }
         if let Some(keys) = keys {
-            client = client.key_log(Arc::clone(keys));
             server = server.key_log(Arc::clone(keys));
         }
-        Peers {
-            client: client.build().unwrap(),
-            server: server.build().unwrap(),
-        }
+        server
     }
 }

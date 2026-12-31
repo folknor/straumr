@@ -1,6 +1,8 @@
 //! The handshakes of all four TLS engines, with a peer that departs from the protocol.
 //!
-//! For each [`Scenario`] an honest run of two connections of ours is recorded once. An input
+//! For each [`Scenario`] an honest run of two connections of ours is recorded once. Where the
+//! client exchanges keys by X25519 or P-256 alone, which no server of ours takes, the server is the
+//! one in [`server`], and the secrets are those that it works out too. An input
 //! names a scenario and says how the messages of the peer are changed: their bytes, their order,
 //! their records and what protects those. One fresh connection, the subject, is then told the
 //! result. It always says the same first message, since its entropy is fixed.
@@ -35,16 +37,21 @@
 
 mod scenarios;
 mod script;
+mod server;
 
 use std::sync::{Arc, LazyLock};
 
 use straumr_fuzz_engine::{Marks, Rng, Seed, Target, edit};
 use straumr_pki::CertChain;
-use straumr_tls::tls::{Connection, Error, KeyLog, ProtocolFault, ProtocolVersion};
+use straumr_tls::tls::{
+    ClientTarget, ConfigError, Connection, Error, KeyLog, PolicySetting, ProtocolFault,
+    ProtocolVersion, ServerConfig,
+};
 
 use self::scenarios::{CLIENT12, CLIENT13, Engine, SERVER12, SERVER13, Scenario};
 use self::script::{Change, Item, Own, Proof, Script, change};
-use crate::tls_peers::{Exchange, Keys, Parties, Party, Peers, Setup, Staple};
+use self::server::Scripted;
+use crate::tls_peers::{Exchange, Keys, Parties, Party, Setup, Short, Staple};
 use crate::tls_wire::{
     self as wire, ALERT, APPLICATION_DATA, CHANGE_CIPHER_SPEC, HANDSHAKE, Hello, Messages, Randoms,
     RecordKey, Secrets, Suite, kind,
@@ -95,7 +102,7 @@ static KEY_LOG: LazyLock<Arc<dyn KeyLog>> = LazyLock::new(|| Arc::new(Secrets));
 
 /// An honest run, as far as the peer of the subject said it.
 struct Recording {
-    peers: Peers,
+    subject: Subject,
     items: Vec<Item>,
     /// What the peer exports, if the handshake was complete for it.
     exported: Option<[u8; 32]>,
@@ -107,9 +114,53 @@ impl Engine {
     }
 }
 
+/// What the subject is made from.
+enum Subject {
+    Client(ClientTarget),
+    Server(ServerConfig),
+}
+
+impl Subject {
+    fn connect(&self) -> Connection {
+        match self {
+            Self::Client(client) => Connection::client(client).unwrap(),
+            Self::Server(server) => Connection::server(server),
+        }
+    }
+}
+
+/// The server of an honest run.
+enum Server<'a> {
+    Ours(Connection),
+    Scripted(Scripted<'a>),
+}
+
+impl Server<'_> {
+    /// What it says to `request`, which is in `talk` already. `None` if it refuses it.
+    fn answer(&mut self, request: &[u8], talk: &Talk, party: &Party) -> Option<Vec<u8>> {
+        match self {
+            Self::Ours(server) => {
+                server.feed(request).ok()?;
+                let _signed = sign(server, party);
+                Some(server.pop())
+            }
+            Self::Scripted(server) => Some(server.answer(talk)),
+        }
+    }
+
+    fn exported(&self, talk: &Talk) -> Option<[u8; 32]> {
+        match self {
+            Self::Ours(server) => exported(server),
+            Self::Scripted(_) => server::exported(talk),
+        }
+    }
+}
+
+const EXPORTED: &str = "EXPORTER-fuzz";
+
 fn exported(end: &Connection) -> Option<[u8; 32]> {
     let mut out = [0; 32];
-    end.tls_exporter(b"EXPORTER-fuzz", None, &mut out).ok()?;
+    end.tls_exporter(EXPORTED.as_bytes(), None, &mut out).ok()?;
     Some(out)
 }
 
@@ -126,10 +177,25 @@ fn sign(end: &mut Connection, party: &Party) -> bool {
 
 fn record(engine: &Engine, scenario: &Scenario) -> Recording {
     Secrets::forget();
-    let parties = scenario.setup.keys.parties();
-    let peers = scenario.setup.build_with(Some(&KEY_LOG));
-    let mut client = Connection::client(&peers.client).unwrap();
-    let mut server = Connection::server(&peers.server);
+    let setup = &scenario.setup;
+    let parties = setup.keys.parties();
+    let client_config = setup.client(Some(&KEY_LOG));
+    let server_config = setup.server(Some(&KEY_LOG)).build();
+    let mut client = Connection::client(&client_config).unwrap();
+    let mut server = if let Exchange::Short(curve) = setup.exchange {
+        assert!(
+            matches!(
+                &server_config,
+                Err(ConfigError::NotInProfile(PolicySetting::KeyExchangeGroups(
+                    _
+                )))
+            ),
+            "a server of ours that takes {curve:?} alone"
+        );
+        Server::Scripted(Scripted::new(setup, curve))
+    } else {
+        Server::Ours(Connection::server(server_config.as_ref().unwrap()))
+    };
     let (mut said_client, mut said_server) = (Listener::to(true), Listener::to(false));
     let mut talk = Talk::default();
     let mut items = Vec::new();
@@ -141,27 +207,36 @@ fn record(engine: &Engine, scenario: &Scenario) -> Recording {
         if !engine.client {
             items.extend(heard.into_iter().map(|said| Item::new(flight, said)));
         }
-        if request.is_empty() || server.feed(&request).is_err() {
+        if request.is_empty() {
             break;
         }
-        let _signed = sign(&mut server, &parties.server);
-        let answer = server.pop();
+        let Some(answer) = server.answer(&request, &talk, &parties.server) else {
+            break;
+        };
+        if answer.is_empty() {
+            break;
+        }
+        // The client logs the secrets by which it reads this, and a scripted server logs none.
+        let fed = client.feed(&answer);
         let heard = said_server.read(&answer, &mut talk);
         if engine.client {
             items.extend(heard.into_iter().map(|said| Item::new(flight, said)));
         }
-        if answer.is_empty() {
-            break;
-        }
-        if let Err(error) = client.feed(&answer) {
+        if let Err(error) = fed {
             assert!(!scenario.completes, "{error:?}");
             break;
         }
         let _signed = sign(&mut client, &parties.client);
         flight += 1;
     }
-    let peer = if engine.client { &server } else { &client };
-    let exported = scenario.completes.then(|| exported(peer).unwrap());
+    let exported = scenario.completes.then(|| {
+        let by_peer = if engine.client {
+            server.exported(&talk)
+        } else {
+            exported(&client)
+        };
+        by_peer.unwrap()
+    });
     // What a connection is for, and its end.
     let last = items.last().unwrap().flight;
     let mut then = vec![(APPLICATION_DATA, b"hello".to_vec())];
@@ -175,8 +250,13 @@ fn record(engine: &Engine, scenario: &Scenario) -> Recording {
         then.push((ALERT, vec![1, 0]));
     }
     items.extend(then.into_iter().map(|said| Item::new(last, said)));
+    let subject = if engine.client {
+        Subject::Client(client_config)
+    } else {
+        Subject::Server(server_config.unwrap())
+    };
     Recording {
-        peers,
+        subject,
         items,
         exported,
     }
@@ -552,15 +632,18 @@ struct Conversation<'a> {
     changed: bool,
     signed: bool,
     completed: bool,
+    /// The scripted server exchanged the keys on this curve, and its secrets are those of the
+    /// subject.
+    agreed: Option<Short>,
 }
 
 impl<'a> Conversation<'a> {
-    fn new(engine: &'a Engine, setup: &'a Setup, peers: &Peers, changed: bool) -> Self {
+    fn new(engine: &'a Engine, setup: &'a Setup, subject: &Subject, changed: bool) -> Self {
         Secrets::forget();
         let mut talk = Conversation {
             engine,
             setup,
-            subject: subject(engine, peers),
+            subject: subject.connect(),
             listener: Listener::to(engine.client),
             talk: Talk::default(),
             due: Level::Plain,
@@ -586,6 +669,7 @@ impl<'a> Conversation<'a> {
             changed,
             signed: false,
             completed: false,
+            agreed: None,
         };
         talk.listen();
         talk
@@ -1149,6 +1233,7 @@ impl<'a> Conversation<'a> {
         } else if !self.completed {
             self.completed = true;
             self.is_complete();
+            self.agreed = server::agreed(&self.talk);
         }
     }
 
@@ -1343,8 +1428,6 @@ impl<'a> Conversation<'a> {
 
     /// The server chose from what the client offered, and the subject says so.
     fn hellos_agree(&self) {
-        const EXTENDED_MASTER_SECRET: u16 = 23;
-        const SUPPORTED_VERSIONS: u16 = 43;
         let said = &self.talk.said;
         let is = |kind| move |(_, raw): &&(bool, Vec<u8>)| raw[0] == kind;
         let (_, client) = said.iter().rfind(is(kind::CLIENT_HELLO)).unwrap();
@@ -1356,12 +1439,12 @@ impl<'a> Conversation<'a> {
         assert_eq!(info.cipher_suite().codepoint(), server.suites[0]);
         assert_eq!(info.retried(), self.retried());
 
-        let offers13 = client.extension(SUPPORTED_VERSIONS);
+        let offers13 = client.extension(wire::SUPPORTED_VERSIONS);
         let offers13 = offers13.is_some_and(|list| {
             let (versions, _) = list.get(1..).unwrap_or_default().as_chunks::<2>();
             versions.contains(&[3, 4])
         });
-        let chosen = server.extension(SUPPORTED_VERSIONS);
+        let chosen = server.extension(wire::SUPPORTED_VERSIONS);
         if self.talk.is_tls13() {
             assert_eq!(info.version(), ProtocolVersion::TLSv1_3);
             assert!(offers13);
@@ -1372,7 +1455,7 @@ impl<'a> Conversation<'a> {
         assert_eq!(info.version(), ProtocolVersion::TLSv1_2);
         assert_eq!(chosen, None);
         assert!(!self.retried());
-        let bound = |hello: &Hello<'_>| hello.extension(EXTENDED_MASTER_SECRET).is_some();
+        let bound = |hello: &Hello<'_>| hello.extension(wire::EXTENDED_MASTER_SECRET).is_some();
         assert!(bound(&client) && bound(&server), "an unbound master secret");
         let lowered = matches!(&server.random[24..], b"DOWNGRD\0" | b"DOWNGRD\x01");
         assert!(!(offers13 && lowered), "somebody lowered the version");
@@ -1449,8 +1532,6 @@ impl<'a> Conversation<'a> {
         let reported = reported.map(straumr_tls::signature_registry::SignatureScheme::codepoint);
         assert_eq!(reported, shown.map(|_| self.scheme()));
 
-        const ALPN: u16 = 16;
-        const KEY_SHARE: u16 = 51;
         let last = |kind| {
             let mut said = self.talk.said.iter().rev();
             let found = said.find(|(client, raw)| !client && raw[0] == kind);
@@ -1458,7 +1539,7 @@ impl<'a> Conversation<'a> {
         };
         let hello = last(kind::SERVER_HELLO);
         let (chosen_in, group) = if self.talk.is_tls13() {
-            let share = wire::extension_of(hello, KEY_SHARE).unwrap();
+            let share = wire::extension_of(hello, wire::KEY_SHARE).unwrap();
             (last(kind::ENCRYPTED_EXTENSIONS), &share[..2])
         } else {
             // Behind the type for a named curve.
@@ -1466,16 +1547,8 @@ impl<'a> Conversation<'a> {
         };
         assert_eq!(info.group().codepoint().to_be_bytes(), group, "the group");
         // A list of one name, each with its length.
-        let chosen = wire::extension_of(chosen_in, ALPN).map(|list| &list[3..]);
+        let chosen = wire::extension_of(chosen_in, wire::ALPN).map(|list| &list[3..]);
         assert_eq!(self.subject.alpn_selected(), chosen, "the protocol");
-    }
-}
-
-fn subject(engine: &Engine, peers: &Peers) -> Connection {
-    if engine.client {
-        Connection::client(&peers.client).unwrap()
-    } else {
-        Connection::server(&peers.server)
     }
 }
 
@@ -1483,12 +1556,12 @@ fn subject(engine: &Engine, peers: &Peers) -> Connection {
 fn again(
     engine: &Engine,
     setup: &Setup,
-    peers: &Peers,
+    subject: &Subject,
     flights: &[Flight],
     mut cut: impl FnMut(usize) -> usize,
 ) -> End {
     Secrets::forget();
-    let mut subject = subject(engine, peers);
+    let mut subject = subject.connect();
     let mut output = vec![subject.pop()];
     for flight in flights {
         let mut rest = &flight.bytes[..];
@@ -1537,9 +1610,9 @@ fn run(engine: &Engine, data: &[u8], marks: &mut Marks) {
         script.apply(engine.tls13, change);
     }
 
-    let peers = &recording.peers;
+    let subject = &recording.subject;
     let changed = script.is_changed(&recording.items, engine.tls13);
-    let mut talk = Conversation::new(engine, &scenario.setup, peers, changed);
+    let mut talk = Conversation::new(engine, &scenario.setup, subject, changed);
     let error = talk.hold(&script.items);
     let output = std::mem::take(&mut talk.output);
     let first = End::of(&mut talk.subject, error.as_ref(), output);
@@ -1556,7 +1629,7 @@ fn run(engine: &Engine, data: &[u8], marks: &mut Marks) {
     // of it that a read brings without the end of that.
     let spans = engine.client && scenario.setup.client_versions.len() > 1;
     if !(spans && talk.undecided > LONGEST_HELLO) {
-        let whole = again(engine, &scenario.setup, peers, &talk.flights, |left| left);
+        let whole = again(engine, &scenario.setup, subject, &talk.flights, |left| left);
         // The answer to a KeyUpdate comes at the end of a read, and a failure comes before that.
         // An alert of the peer drops the answers that nobody has taken yet.
         let loose =
@@ -1564,7 +1637,7 @@ fn run(engine: &Engine, data: &[u8], marks: &mut Marks) {
         same(&first, &whole, loose, &talk);
         let most = [1, 3, 7, 40, 300, 3000, 20_000, 70_000][usize::from(pieces) % 8];
         let mut rng = Rng::from_seed(u64::from(u16::from_le_bytes(seed)));
-        let pieces = again(engine, &scenario.setup, peers, &talk.flights, |left| {
+        let pieces = again(engine, &scenario.setup, subject, &talk.flights, |left| {
             // Not more than a few thousand of them.
             1 + rng.below(most.max(left / 1000))
         });
@@ -1721,6 +1794,11 @@ fn reached(talk: &Conversation<'_>, end: &End, error: Option<&Error>, marks: &mu
             Keys::Rsa => marks.reached("RSA"),
             Keys::MlDsa => marks.reached("ML-DSA"),
         }
+        match talk.agreed {
+            None => {}
+            Some(Short::X25519) => marks.reached("X25519"),
+            Some(Short::P256) => marks.reached("P-256"),
+        }
         if talk.staple().is_some() {
             marks.reached("stapled");
         }
@@ -1735,7 +1813,7 @@ fn reached(talk: &Conversation<'_>, end: &End, error: Option<&Error>, marks: &mu
             marks.reached("own keys");
         }
         if talk.engine.tls13 {
-            if talk.setup.exchange != Exchange::Curve {
+            if let Exchange::X25519MlKem768 | Exchange::Secp384r1MlKem1024 = talk.setup.exchange {
                 marks.reached("hybrid");
             }
             if talk.retried() {
@@ -2071,6 +2149,7 @@ fn seeds(engine: &'static Engine) -> Vec<Seed> {
             &["complete", "data", "changed"]
         };
         seeds.push(Seed::new("a warning before the hello", input, reaches));
+        seeds.extend(bad_shares(engine));
     }
     if engine.client && engine.tls13 {
         let retry = position(engine, "after a retry");
@@ -2091,6 +2170,55 @@ fn seeds(engine: &'static Engine) -> Vec<Seed> {
         seeds.push(Seed::new("a lowered version", input, &["broken rule"]));
     }
     seeds
+}
+
+/// What a client has to refuse in the key share of a server with a curve of 256 bits alone, and one
+/// that it cannot tell from a good one. In TLS 1.2 they are signed all the same.
+fn bad_shares(engine: &'static Engine) -> Vec<Seed> {
+    let place = |scenario: u8, curve| {
+        let items = &engine.recording(usize::from(scenario)).items;
+        let share = server::share(curve);
+        let found = (0u8..).zip(items).find_map(|(item, said)| {
+            let at = said.raw.windows(share.len()).position(|it| it == share)?;
+            Some((item, u8::try_from(at).unwrap()))
+        });
+        found.unwrap()
+    };
+    let with = |name, scenario, changes: &[Change], reaches| {
+        let input = [&[scenario, 4, 7, 0][..], changes.as_flattened()].concat();
+        Seed::new(name, input, reaches)
+    };
+    let refused =
+        |name, scenario, changes: &[Change]| with(name, scenario, changes, &["broken rule"]);
+    let x25519 = position(engine, "with X25519 alone");
+    let (item, at) = place(x25519, Short::X25519);
+    let zeros: Vec<Change> = (at..at + 32)
+        .step_by(4)
+        .map(|at| [change::OVERWRITE, item, at, 0, 0, 0, 0, 0])
+        .collect();
+    // The number of the group is before the length of the share, which has two bytes in TLS 1.3.
+    let group = at - if engine.tls13 { 3 } else { 2 };
+    let other = [change::XOR, item, group, 0, 0x1D ^ 0x17, 0, 0, 0];
+    // Nobody here has the key for it, so the secrets are not compared and the curve is no mark.
+    let foreign = [change::XOR, item, at, 0, 1, 0, 0, 0];
+    let taken: &[_] = if engine.tls13 {
+        &["complete", "data", "key update", "changed"]
+    } else {
+        &["complete", "data", "changed"]
+    };
+    let p256 = position(engine, "with P-256 alone");
+    let (item, at) = place(p256, Short::P256);
+    let beside = [change::XOR, item, at + 64, 0, 1, 0, 0, 0];
+    vec![
+        with("another X25519 share", x25519, &[foreign], taken),
+        refused("an X25519 share of low order", x25519, &zeros),
+        refused(
+            "an X25519 share that is said to be on P-256",
+            x25519,
+            &[other],
+        ),
+        refused("a share that is not on P-256", p256, &[beside]),
+    ]
 }
 
 fn position(engine: &Engine, name: &str) -> u8 {

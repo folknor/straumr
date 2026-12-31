@@ -12,7 +12,8 @@
 //! ones are in [`http1`], those for heads that no connection reads in [`heads`], the encoder's in [`gzip`], that for the bodies of the HTTP client in [`bodies`], those for certificates and what is signed
 //! like one in [`x509`], for paths of certificates in [`path`] and for keys in [`keys`]. What a server reads for an
 //! application is in [`request`], and the answers to an upload in [`resume`]. The four
-//! handshakes of TLS are in [`tls_handshake`], and the stream over them in [`tls_stream`], one stream within another in
+//! handshakes of TLS are in [`tls_handshake`], with a scripted server for what our client takes and no
+//! server of ours does, and the stream over them in [`tls_stream`], one stream within another in
 //! [`tls_tunnel`], and the wait for a signer in [`tls_signer`]. A whole
 //! connection of the server is in [`server`], and the multipart forms that it reads in [`forms`].
 //! SFTP replies and the diagnostics of ssh are in [`sftp`].

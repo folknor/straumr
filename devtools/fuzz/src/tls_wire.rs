@@ -2,8 +2,9 @@
 //! straumr-tls, whose bytes are judged by this. The primitives are those of straumr-crypto.
 //!
 //! The secrets come from a key log. So this shows that a conversation is consistent with them,
-//! and not that they are right: that is for the test vectors and the OpenSSL peers in the
-//! tests of straumr-tls.
+//! and not that they are right. That is known only where the scripted server of
+//! [`tls_handshake`](crate::tls_handshake) exchanged the keys, which works them out by itself. For
+//! the other groups it is for the test vectors and the OpenSSL peers in the tests of straumr-tls.
 
 use std::cell::RefCell;
 
@@ -21,6 +22,10 @@ use crate::pq::fixture_drbg::FixtureDrbg;
 
 /// The extension with which a client asks for an OCSP response.
 pub const STATUS_REQUEST: u16 = 5;
+pub const ALPN: u16 = 16;
+pub const EXTENDED_MASTER_SECRET: u16 = 23;
+pub const SUPPORTED_VERSIONS: u16 = 43;
+pub const KEY_SHARE: u16 = 51;
 
 pub const CHANGE_CIPHER_SPEC: u8 = 20;
 pub const ALERT: u8 = 21;
@@ -45,7 +50,7 @@ pub mod kind {
 }
 
 /// RFC 8446 section 4.1.3.
-const RETRY_RANDOM: [u8; 32] = [
+pub const RETRY_RANDOM: [u8; 32] = [
     0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11, 0xBE, 0x1D, 0x8C, 0x02, 0x1E, 0x65, 0xB8, 0x91,
     0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB, 0x8C, 0x5E, 0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C,
 ];
@@ -55,6 +60,7 @@ pub const CLIENT_HANDSHAKE: &str = "CLIENT_HANDSHAKE_TRAFFIC_SECRET";
 pub const SERVER_HANDSHAKE: &str = "SERVER_HANDSHAKE_TRAFFIC_SECRET";
 pub const CLIENT_APPLICATION: &str = "CLIENT_TRAFFIC_SECRET_0";
 pub const SERVER_APPLICATION: &str = "SERVER_TRAFFIC_SECRET_0";
+pub const EXPORTER: &str = "EXPORTER_SECRET";
 
 /// The key log of the conversation in this thread.
 pub struct Secrets;
@@ -120,12 +126,17 @@ impl Hash {
 
     /// HKDF-Expand-Label (RFC 8446 section 7.1) with an empty context.
     fn expand_label(self, secret: &[u8], label: &str, len: usize) -> Vec<u8> {
+        self.expand_label_for(secret, label, &[], len)
+    }
+
+    fn expand_label_for(self, secret: &[u8], label: &str, context: &[u8], len: usize) -> Vec<u8> {
         let label = [b"tls13 ", label.as_bytes()].concat();
         let info = [
             &u16::try_from(len).unwrap().to_be_bytes()[..],
             &[u8::try_from(label.len()).unwrap()],
             &label,
-            &[0],
+            &[u8::try_from(context.len()).unwrap()],
+            context,
         ]
         .concat();
         // Nothing here is longer than one block of it.
@@ -146,6 +157,61 @@ impl Hash {
         }
         out.truncate(len);
         out
+    }
+
+    /// The secrets of TLS 1.3 without a key from before (RFC 8446 section 7.1), by their names in
+    /// a key log. `hello` and `finished` are the hashes of the transcript through that message of
+    /// the server. Without the second there are only those of the handshake.
+    pub fn schedule13(
+        self,
+        shared: &[u8],
+        hello: &[u8],
+        finished: Option<&[u8]>,
+    ) -> Vec<(&'static str, Vec<u8>)> {
+        let derive = |secret: &[u8], label, transcript: &[u8]| {
+            self.expand_label_for(secret, label, transcript, self.len())
+        };
+        let (none, zeros) = (self.of(&[]), vec![0; self.len()]);
+        let early = self.mac(&zeros, &[&zeros]);
+        let handshake = self.mac(&derive(&early, "derived", &none), &[shared]);
+        let mut out = vec![
+            (CLIENT_HANDSHAKE, derive(&handshake, "c hs traffic", hello)),
+            (SERVER_HANDSHAKE, derive(&handshake, "s hs traffic", hello)),
+        ];
+        if let Some(finished) = finished {
+            let master = self.mac(&derive(&handshake, "derived", &none), &[&zeros]);
+            out.extend([
+                (
+                    CLIENT_APPLICATION,
+                    derive(&master, "c ap traffic", finished),
+                ),
+                (
+                    SERVER_APPLICATION,
+                    derive(&master, "s ap traffic", finished),
+                ),
+                (EXPORTER, derive(&master, "exp master", finished)),
+            ]);
+        }
+        out
+    }
+
+    /// The master secret of TLS 1.2 that is bound to the messages through the key exchange of the
+    /// client, whose hash is `session` (RFC 7627 section 4).
+    pub fn master12(self, shared: &[u8], session: &[u8]) -> Vec<u8> {
+        self.prf(shared, b"extended master secret", session, 48)
+    }
+
+    /// 32 bytes for `label` without a context (RFC 8446 section 7.5).
+    pub fn exported13(self, exporter: &[u8], label: &str) -> Vec<u8> {
+        let none = self.of(&[]);
+        let secret = self.expand_label_for(exporter, label, &none, self.len());
+        self.expand_label_for(&secret, "exporter", &none, 32)
+    }
+
+    /// The same for TLS 1.2 (RFC 5705 section 4).
+    pub fn exported12(self, master: &[u8], label: &str, randoms: &Randoms) -> Vec<u8> {
+        let seed = [randoms.client, randoms.server].concat();
+        self.prf(master, label.as_bytes(), &seed, 32)
     }
 
     /// The secret that a KeyUpdate leads to.
@@ -458,6 +524,21 @@ pub fn extension_of(raw: &[u8], wanted: u16) -> Option<&[u8]> {
         return extension(&extensions(list)?, wanted);
     }
     Hello::read(raw)?.extension(wanted)
+}
+
+/// The key share of a client for `group`.
+pub fn share_of(raw: &[u8], group: u16) -> Option<&[u8]> {
+    let mut rest = extension_of(raw, KEY_SHARE)?;
+    let mut list = vector(&mut rest, 2)?;
+    while !list.is_empty() {
+        straumr_fuzz_engine::turn();
+        let of = number(&mut list, 2)?;
+        let share = vector(&mut list, 2)?;
+        if of == usize::from(group) {
+            return Some(share);
+        }
+    }
+    None
 }
 
 fn take<'a>(rest: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
