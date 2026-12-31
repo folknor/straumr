@@ -15,18 +15,16 @@ fn refused() -> Error {
     Error::OfferRefused(OfferRefused::new(A::CloseNotify, offer, None))
 }
 
-/// The diagnostics must agree with the TLS classification. An alert must not
-/// blame the peer for what the class lays to this side.
-#[test]
-fn a_failure_of_this_side_is_told_to_the_peer_as_an_internal_error() {
+/// One of each variant at least.
+fn every_error() -> alloc::vec::Vec<Error> {
     use super::{ExporterFault, InternalFault, Mismatch, TlsLimit};
-    use crate::model::{TlsFailureClass as Class, TlsWorkerFailure};
+    use crate::model::TlsWorkerFailure;
     use crate::signature_registry::AlgorithmId;
     use crate::tls::{ProtocolFault, SignerFailure, VerifierUnavailable, VersionFault};
     use straumr_crypto::{mldsa, rng::RngError, rsa};
 
     let scheme = SignatureScheme::RSA_PSS_RSAE_SHA256;
-    let all = [
+    vec![
         Error::Internal(InternalFault::HandshakeState),
         Error::Exporter(ExporterFault::Ended),
         Error::RsaSigning(rsa::SignError::BlindingExhausted),
@@ -73,7 +71,33 @@ fn a_failure_of_this_side_is_told_to_the_peer_as_an_internal_error() {
         Error::ExtendedMasterSecretRequired,
         Error::OutputBufferFull,
         Error::NotTls,
-    ];
+    ]
+}
+
+/// `WithCauses` prints each link, so none may have the text of the one before it.
+#[test]
+fn no_error_repeats_itself_as_its_cause() {
+    use crate::tls::{ConfigError, PeerCheckError, ReferenceNameError};
+    let config = ConfigError::InvalidServerName(ReferenceNameError::InvalidDns);
+    let check = PeerCheckError::Certificate(Reason::Expired.into());
+    let mut errors: alloc::vec::Vec<alloc::boxed::Box<dyn core::error::Error>> =
+        vec![config.into(), check.into()];
+    errors.extend(every_error().into_iter().map(Into::into));
+    for error in errors {
+        let mut link = &*error;
+        while let Some(cause) = link.source() {
+            assert_ne!(format!("{link}"), format!("{cause}"), "{error:?}");
+            link = cause;
+        }
+    }
+}
+
+/// The diagnostics must agree with the TLS classification. An alert must not
+/// blame the peer for what the class lays to this side.
+#[test]
+fn a_failure_of_this_side_is_told_to_the_peer_as_an_internal_error() {
+    use super::TlsLimit;
+    use crate::model::TlsFailureClass as Class;
     // Without a wildcard, so that a new variant is missed here. It belongs in the list above too.
     let place = |error: &Error| match error {
         Error::Internal(_) => 0,
@@ -114,7 +138,7 @@ fn a_failure_of_this_side_is_told_to_the_peer_as_an_internal_error() {
         Error::HandshakeCancelled => 35,
     };
     let mut seen = [false; 36];
-    for error in all {
+    for error in every_error() {
         seen[place(&error)] = true;
         assert_eq!(error.diagnostic().class(), error.class());
         let expected = match error.class() {

@@ -129,7 +129,7 @@ impl core::fmt::Display for ConfigError {
                     "TLS 1.2 CertificateStatus has {size} bytes, maximum {maximum}"
                 );
             }
-            ConfigError::InvalidServerName(reason) => return reason.fmt(f),
+            ConfigError::InvalidServerName(_) => "the server name cannot be used",
             ConfigError::NoUsableGroups => "no usable key-exchange group",
             ConfigError::NoUsableVersions => "no TLS version is left",
             ConfigError::NotInProfile(setting) => {

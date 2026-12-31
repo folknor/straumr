@@ -18,6 +18,11 @@ pub fn known<'a>(error: &'a (dyn Error + 'static)) -> Option<Known<'a>> {
         tls::ConfigError,
         tls::ReferenceNameError,
         tls::NotSigningKey,
+        tls::ManualSigner,
+        tls::LocalKeyRequired,
+        tls::IdentityError,
+        tls::EmptyRoots,
+        crate::model::TlsWorkerFailure,
         crate::signature_registry::UnknownAlgorithm,
         tls::KeyLogRefusal,
         tls::PemCrlsError,
@@ -66,8 +71,13 @@ fn configuration_and_verification_errors_keep_their_reasons() {
     let line = OperatorError::new(&config, known).to_string();
     assert!(line.ends_with(": InvalidDns"), "{line}");
 
-    let errors: [&dyn Error; 7] = [
+    let errors: [&dyn Error; 12] = [
         &tls::NotSigningKey,
+        &tls::ManualSigner,
+        &tls::LocalKeyRequired,
+        &tls::IdentityError::KeyMismatch,
+        &tls::EmptyRoots,
+        &crate::model::TlsWorkerFailure::Lost,
         &UnknownAlgorithm,
         &tls::KeyLogRefusal::Owner,
         &tls::PemCrlsError { skipped: vec![] },

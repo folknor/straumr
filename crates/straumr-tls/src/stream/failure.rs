@@ -156,6 +156,9 @@ pub(crate) fn known<'a>(error: &'a (dyn core::error::Error + 'static)) -> Option
     if let Some(TransportError(source)) = error.downcast_ref() {
         return Some(Known::Around("TransportError", source));
     }
+    if let Some(Wait(source)) = error.downcast_ref() {
+        return Some(Known::Around("SignerWait", source));
+    }
     Known::plain::<Panicked>(error).or_else(|| Known::plain::<Closed>(error))
 }
 

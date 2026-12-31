@@ -744,7 +744,6 @@ where
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Certificate(refusal) => refusal.source(),
-            Self::Worker(failure) => Some(failure),
             Self::VerifierUnavailable(cause) => cause.source(),
             Self::SignerFailed(failure) => failure.source(),
             Self::MlDsaSigning(cause) => Some(cause),

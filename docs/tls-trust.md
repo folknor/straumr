@@ -241,7 +241,8 @@ the sink and discards pending lines, which is an end like that of the allowance 
 `file_keylog` makes one that writes to a file whose permissions are for the effective user
 alone. On Unix it sets the mode of a file that is there already, and refuses one of another
 user. On Windows such a file has to have permissions like that before. Neither takes the file away
-from somebody who has it open. On other systems it fails with `KeyLogRefusal::UnsupportedPlatform`. A log through `WriterKeyLog::new` goes
+from somebody who has it open, and an access control list of macOS is not looked at: use a directory
+that gives none on. On other systems it fails with `KeyLogRefusal::UnsupportedPlatform`. A log through `WriterKeyLog::new` goes
 wherever its writer does, and nothing is checked.
 
 ### Variants of a configuration

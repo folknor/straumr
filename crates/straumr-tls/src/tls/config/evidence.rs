@@ -28,7 +28,8 @@ where
 {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
-            Self::Certificate(error) => Some(error),
+            // It shows the text of the refusal, so that is no link of its own.
+            Self::Certificate(error) => error.source(),
             Self::MissingServerName | Self::NoVerificationTime => None,
         }
     }
@@ -237,7 +238,7 @@ impl<'a> PeerCertificates<'a> {
     /// `None` when neither gives a time, which the built-in verification
     /// refuses with
     /// [`Error::NoVerificationTime`](crate::tls::Error::NoVerificationTime).
-    /// A peer check returns [PeerCheckError::NoVerificationTime]. A verifier should refuse too.
+    /// A peer check returns [PeerCheckError::NoVerificationTime]. A verifier should refuse too:
     /// another time in its place would be a second judgement.
     pub fn verification_time(&self) -> Option<&'a Time> {
         match self.role {
