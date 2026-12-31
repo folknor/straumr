@@ -405,6 +405,7 @@ impl Resolver {
             }
             Plan::System(_) => match self.settings_with(runner, &mut time).await? {
                 None => Ok(vec![Route::Direct]),
+                Some(snapshot) if snapshot.excepts(target) => Ok(vec![Route::Direct]),
                 Some(snapshot) => {
                     self.0
                         .execute(

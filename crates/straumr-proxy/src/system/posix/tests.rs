@@ -1324,6 +1324,47 @@ fn bypass_damage_stays_with_the_entry_when_framing_survives() {
     }
 }
 
+/// GLib applies the list in `auto` too, before the script. The script here cannot be read, so
+/// whoever asks it is refused.
+#[test]
+fn gnome_exceptions_hold_in_the_mode_auto() {
+    let read = |mode: &str| {
+        gnome(&format!(
+            "{SCHEMA} mode '{mode}'\n{SCHEMA} autoconfig-url broken\n\
+             {SCHEMA} ignore-hosts ['near.x', 'pc?.x', '10.0.0.0/8']"
+        ))
+        .unwrap()
+    };
+    let s = read("auto");
+    assert!(s.rules().unwrap().uses_pac());
+    let resolver = crate::Resolver::builder()
+        .environment([("", ""); 0])
+        .settings(s)
+        .build();
+    for (url, direct) in [
+        ("http://a.near.x/", true),
+        ("https://10.1.1.1/", true),
+        ("http://pc1.x/", false),
+        ("http://far.x/", false),
+    ] {
+        let routes = resolver.lookup(&Target::parse(url).unwrap());
+        assert_eq!(routes.is_ok(), direct, "{url}");
+        assert!(
+            routes.is_err() || routes.unwrap() == [Route::Direct],
+            "{url}"
+        );
+    }
+    let skipped = crate::ConfigIssue::SkippedSystemBypass {
+        origin: Origin::Gnome,
+        count: 1,
+    };
+    assert!(resolver.validate().contains(&skipped));
+    assert!(format!("{resolver:?}").contains("system_bypass: Bypass { rules: 2,"));
+    // Without a proxy the list means nothing, and nothing is told of it.
+    let none = read("none");
+    assert!(none.rules().unwrap().bypass.skipped().is_empty());
+}
+
 #[test]
 fn recovered_exceptions_do_not_override_a_refusal() {
     let gnome=gnome(&format!("{SCHEMA} mode 'manual'\n{SCHEMA}.http host broken\n{SCHEMA} ignore-hosts ['one.test', '*\\uZZZZ']")).unwrap();

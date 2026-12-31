@@ -30,9 +30,12 @@ has its own defaults.
 3. **Direct** (`Route::Direct`).
 
 The resolver checks `NO_PROXY` and implicit loopback exceptions before reading
-system settings. System exceptions apply only when selecting a manual proxy.
-For example, a host listed in Windows `ProxyOverride` can still go through a
-proxy chosen by PAC. A matching `NO_PROXY` entry skips PAC altogether.
+system settings. System exceptions apply only when selecting a manual proxy,
+except those of GNOME and MATE (`Origin::Gnome`), which come before automatic
+discovery and the PAC script too. For example, a host listed in Windows
+`ProxyOverride` can still go through a proxy chosen by PAC, and one listed in
+GNOME's `ignore-hosts` goes direct without the script being asked. A matching
+`NO_PROXY` entry skips PAC on every system.
 
 Malformed proxy settings fail closed for the targets they cover instead of
 silently going direct. Call `Resolver::invalid_environment_variables()` at
@@ -77,7 +80,7 @@ Start with `SystemRules::new(Origin::Application)`. Set `discovery` to
 `Discovery::Search` for automatic discovery and `pac` to `Some(PacSource::url(url))`
 or `Some(PacSource::inline(text))` for a named script. An invalid script keeps
 its place in the lookup order and fails when selected. The manual proxy slots
-and their bypass list come last. A reader can return `Ok(Some(rules.into()))`
+and their bypass list come last. With `Origin::Gnome` the bypass list comes first. A reader can return `Ok(Some(rules.into()))`
 or `Ok(Some(SystemSettings::Unreadable { origin, cause }))` when a selected
 source is unreadable. `Resolver::settings()` returns a shared `Arc<SystemSettings>`
 when a snapshot exists. Inspect it with `settings.rules()`.
@@ -240,7 +243,7 @@ The same rule applies to individual desktop exceptions, including KDE variables,
 GNOME strings with invalid escapes and macOS array items. When the boundaries
 of a GNOME list are lost, the entire list counts as one unreadable entry.
 An exception recovered from a damaged system list cannot override an unreadable
-proxy slot. Failures decoding a whole settings source still fail the read,
+proxy slot, nor, in GNOME's `auto` mode, a script setting that cannot be used. Failures decoding a whole settings source still fail the read,
 including an unpaired UTF-16 surrogate in Windows Internet Options.
 
 `Resolver::explicit` returns a `ConfigError` for a malformed proxy endpoint.
@@ -545,7 +548,10 @@ for every target: settings of two sources are never combined.
     So is a port that is 0, empty or too large, which GLib reads as some other port or
     as all of them, and a partial address such as `10.1`, which GLib compares with
     the end of the text of an address.
-  - The list applies to `manual` mode only. GLib also applies it in `auto` mode.
+  - The list applies in the modes `manual` and `auto`, as in GLib. In `auto` an
+    excepted host goes direct without discovery or the script being asked, also
+    when the script is missing or broken. A list that was set for `manual` counts
+    there too.
 - **KDE** (`[Proxy Settings]` in `kioslaverc`):
   - Reads `kioslaverc` from `XDG_CONFIG_DIRS` (default `/etc/xdg`, least
     important first) followed by `XDG_CONFIG_HOME` (or `$HOME/.config`).
@@ -1018,7 +1024,8 @@ It is so if the resolver:
   loopback. The settings can name a script the next time they are read, so this
   holds even while they name none. Settings given with
   `ResolverBuilder::settings` do not change, and count only if they have a
-  usable script or automatic discovery with an available engine.
+  usable script or automatic discovery with an available engine, and not for a
+  host that GNOME's exceptions in them name.
 
 That holds also on macOS, where CFNetwork does not show the path to the
 script: each path is looked up, and all of them have the same answer.

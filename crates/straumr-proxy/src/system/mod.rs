@@ -122,7 +122,9 @@ impl From<SystemRules> for SystemSettings {
         Self::Configured(Box::new(rules))
     }
 }
-/// Discovery runs first. The bypass applies only to manual proxies.
+/// Discovery runs first. The bypass applies only to manual proxies, except with
+/// [`Origin::Gnome`]: there it comes before discovery and the script too, and a
+/// host on it goes direct without either being asked, as in GLib.
 #[derive(Clone, PartialEq, Eq)]
 pub struct SystemRules {
     pub origin: Origin,
@@ -275,6 +277,31 @@ impl SystemRules {
             || RouteSlot::ALL
                 .iter()
                 .any(|&key| key != RouteSlot::Ftp && !self.proxies.get(key).is_unset())
+    }
+    /// Whether the target goes direct without discovery or the script being
+    /// asked. Only GNOME's exceptions are said to apply to those.
+    pub(crate) fn excepts_from_script(&self, target: &Target) -> bool {
+        let before_script = match self.origin {
+            Origin::Gnome => self.uses_pac(),
+            Origin::Windows
+            | Origin::MacOs
+            | Origin::Kde
+            | Origin::NetworkManager
+            | Origin::Application => false,
+        };
+        // As for a manual proxy: what is left of a damaged list does not turn a
+        // refusal into a direct connection.
+        let refused = matches!(
+            self.pac,
+            Some(
+                crate::PacSource::Unreadable
+                    | crate::PacSource::InvalidLocation
+                    | crate::PacSource::TooLong
+            )
+        );
+        before_script
+            && !(refused && self.bypass.damaged())
+            && (self.bypass).in_context(target, crate::bypass::Context::AlreadyApplied)
     }
     pub(crate) fn after_environment(&self, target: &Target) -> Result<Vec<Route>> {
         self.proxies

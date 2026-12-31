@@ -117,7 +117,8 @@ pub(super) fn gsettings(values: &Values) -> Option<SystemSettings> {
         return None;
     }
     let mut s = crate::SystemRules::new(Origin::Gnome);
-    match text(SCHEMA, "mode").unwrap_or_default().as_str() {
+    let mode = text(SCHEMA, "mode").unwrap_or_default();
+    match mode.as_str() {
         "none" => {}
         "auto" => {
             let url = text(SCHEMA, "autoconfig-url");
@@ -196,17 +197,20 @@ pub(super) fn gsettings(values: &Values) -> Option<SystemSettings> {
             if s.proxies.fallback.is_unset() && same == "true" {
                 s.proxies.fallback.clone_from(&s.proxies.http);
             }
-            s.bypass = match strings(raw(SCHEMA, "ignore-hosts").unwrap_or("[]")) {
-                Some(ignored) => Bypass::native(
-                    ignored
-                        .iter()
-                        .map(|value| value.as_ref().map(|v| v.as_str())),
-                    s.origin.dialect(),
-                ),
-                None => Bypass::native([None], s.origin.dialect()),
-            };
         }
         _ => return Some(SystemSettings::unreadable(Origin::Gnome)),
+    }
+    // GLib applies the list in both modes, in `auto` before the script.
+    if mode.as_str() != "none" {
+        s.bypass = match strings(raw(SCHEMA, "ignore-hosts").unwrap_or("[]")) {
+            Some(ignored) => Bypass::native(
+                ignored
+                    .iter()
+                    .map(|value| value.as_ref().map(|v| v.as_str())),
+                s.origin.dialect(),
+            ),
+            None => Bypass::native([None], s.origin.dialect()),
+        };
     }
     Some(s.into())
 }

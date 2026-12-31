@@ -88,6 +88,10 @@ impl Snapshot {
             stages,
         })
     }
+    /// Whether the target goes direct before any stage is asked.
+    pub fn excepts(&self, target: &Target) -> bool {
+        (self.settings.rules()).is_ok_and(|rules| rules.excepts_from_script(target))
+    }
 }
 
 #[derive(Debug)]
@@ -219,9 +223,17 @@ impl Usage {
     }
 }
 impl Plan {
+    /// None if the target goes direct whatever a script or a later read says.
+    /// The exceptions of settings that are read again can change, so those are
+    /// left to the lookup.
     pub fn for_target(&self, target: &Target) -> Option<&Self> {
         match self {
-            Self::System(system) if system.bypass.matches(target) => None,
+            Self::System(system)
+                if system.bypass.matches(target)
+                    || system.given().is_some_and(|s| s.excepts(target)) =>
+            {
+                None
+            }
             _ => Some(self),
         }
     }

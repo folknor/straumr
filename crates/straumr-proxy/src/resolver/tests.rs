@@ -674,6 +674,77 @@ fn only_a_script_makes_the_route_depend_on_the_path() {
     }
 }
 
+/// A script that cannot be used fails whoever asks it, so a direct route says that it was
+/// not asked. Other settings keep their exceptions to the manual proxies.
+#[test]
+fn only_the_exceptions_of_gnome_come_before_the_script() {
+    let near = Target::parse("http://a.near.x/").unwrap();
+    let far = Target::parse("http://far.x/").unwrap();
+    let whole = || Bypass::parse("near.x", Dialect::GSettings);
+    let damaged = || Bypass::native([Some("near.x"), None], Dialect::GSettings);
+    for (origin, bypass, direct) in [
+        (Origin::Gnome, whole(), true),
+        // What is left of a list does not lift a refusal.
+        (Origin::Gnome, damaged(), false),
+        (Origin::Windows, whole(), false),
+        (Origin::MacOs, whole(), false),
+        (Origin::Kde, whole(), false),
+        (Origin::NetworkManager, whole(), false),
+        (Origin::Application, whole(), false),
+    ] {
+        for pac in [PacSource::Unreadable, PacSource::InvalidLocation] {
+            let mut rules = crate::SystemRules::new(origin);
+            rules.pac = Some(pac);
+            rules.bypass = bypass.clone();
+            let settings = SystemSettings::from(rules);
+            let read = settings.clone();
+            for source in [
+                SettingsSource::Fixed(settings),
+                SettingsSource::reader(move |_| Ok(Some(read.clone()))),
+            ] {
+                let case = format!("{origin:?} {bypass:?} {}", source.name());
+                let resolver = Resolver::builder()
+                    .environment([("", ""); 0])
+                    .settings(source)
+                    .build();
+                let routes = resolver.lookup(&near);
+                assert_eq!(routes.is_ok(), direct, "{case}");
+                if direct {
+                    assert_eq!(show(routes), "direct", "{case}");
+                }
+                assert!(resolver.lookup(&far).is_err(), "{case}");
+            }
+        }
+    }
+}
+
+/// The route of an excepted host is the same for all paths, but only settings that stay as
+/// they are say so for good.
+#[cfg(feature = "http-connector")]
+#[test]
+fn an_exception_of_gnome_does_not_depend_on_the_path() {
+    let mut rules = crate::SystemRules::new(Origin::Gnome);
+    rules.pac = Some(PacSource::url("http://w/p"));
+    rules.bypass = Bypass::parse("near.x", Dialect::GSettings);
+    let read = SystemSettings::from(rules.clone());
+    let script = cfg!(any(windows, target_os = "macos", feature = "pac"));
+    for (source, near) in [
+        (SettingsSource::from(rules), false),
+        (
+            SettingsSource::reader(move |_| Ok(Some(read.clone()))),
+            script,
+        ),
+    ] {
+        let resolver = Resolver::builder()
+            .environment([("", ""); 0])
+            .settings(source)
+            .build();
+        let ask = |url| resolver.path_dependent(&url::Url::parse(url).unwrap());
+        assert_eq!(ask("http://near.x/a"), near);
+        assert_eq!(ask("http://far.x/a"), script);
+    }
+}
+
 #[test]
 fn explicit_config() {
     let config = ProxyConfig {
