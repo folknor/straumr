@@ -3,11 +3,18 @@ use super::*;
 /// The groups that a client takes, best first.
 fn client_groups(policy: Policy, version: ProtocolVersion) -> &'static [NamedGroup] {
     match (policy, version) {
-        (Hybrid | PrivateX25519, _) => &[X25519MlKem768],
+        (Hybrid, _) => &[X25519MlKem768, Secp384r1MlKem1024],
+        (PrivateX25519, _) => &[X25519MlKem768],
         (Private, _) => &[Secp384r1MlKem1024],
-        (NoExchange | NoCurve256, TLSv1_3) => &[X25519MlKem768, Secp384r1],
+        (NoExchange | NoCurve256, TLSv1_3) => &[X25519MlKem768, Secp384r1MlKem1024, Secp384r1],
         (NoExchange | NoCurve256, _) => &[Secp384r1],
-        (_, TLSv1_3) => &[X25519MlKem768, Secp384r1, X25519, Secp256r1],
+        (_, TLSv1_3) => &[
+            X25519MlKem768,
+            Secp384r1MlKem1024,
+            Secp384r1,
+            X25519,
+            Secp256r1,
+        ],
         _ => &[Secp384r1, X25519, Secp256r1],
     }
 }
@@ -52,7 +59,7 @@ fn a_key_exchange_has_a_group_of_the_profile() {
                     .versions(&[version])
                     .with_groups(&[group]);
                 let one = server(one, identity.clone()).build().unwrap();
-                let shared = matches!(group, X25519MlKem768 | Secp384r1MlKem1024 | Secp384r1);
+                let shared = matches!(group, X25519MlKem768 | Secp384r1) || policy == Private;
                 let taken = client_groups(policy, version).contains(&group);
                 judge(&ours, &one, taken, version == TLSv1_3 && !shared);
 
@@ -62,8 +69,13 @@ fn a_key_exchange_has_a_group_of_the_profile() {
                     .versions(&[version])
                     .with_groups(&[group]);
                 let one = client(one, &roots).build().unwrap();
-                // No server takes P-256, on purpose: see `NamedGroup::SERVER`.
-                judge(&one, &ours, taken && group != Secp256r1, false);
+                // No server takes standalone 256-bit curves, on purpose: see `NamedGroup::SERVER`.
+                judge(
+                    &one,
+                    &ours,
+                    taken && !matches!(group, Secp256r1 | X25519),
+                    false,
+                );
             }
         }
     }
@@ -121,7 +133,11 @@ fn a_server_cannot_choose_another_group() {
                         versions.len() > 1,
                         "{what}"
                     );
-                    assert!(!said.contains(&Wire::numbered(0x11ed)), "{what}");
+                    assert_eq!(
+                        said.contains(&Wire::numbered(0x11ed)),
+                        versions.len() > 1,
+                        "{what}"
+                    );
                     let kind = if policy == NoAuth { Rsa } else { P384 };
                     let party = Party::new("leaf", kind);
                     let public = ServerPolicy::public().versions(&[version]);
@@ -188,10 +204,7 @@ fn a_server_asks_for_the_best_group_of_its_profile() {
         let server = server(policy.server(&[TLSv1_3]), own).build().unwrap();
         for shares in [&[Secp384r1][..], &[]] {
             let best = client_groups(policy, TLSv1_3)[0];
-            let mut sparing = ClientPolicy::public().first_shares(shares);
-            if policy == Private {
-                sparing = sparing.with_groups(&[best, Secp384r1]);
-            }
+            let sparing = ClientPolicy::public().first_shares(shares);
             let mut client = Connection::client(&client(sparing, &roots).build().unwrap()).unwrap();
             let out = run(&mut client, &mut Connection::server(&server));
             assert_eq!((out.client, out.server), (Ok(()), Ok(())));

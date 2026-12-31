@@ -43,9 +43,10 @@ pub enum ConfigError {
     /// The policy leaves no cipher suite for the versions it permits, or for a server none
     /// of the kind that its key needs.
     NoUsableCipherSuites,
-    /// `h2` is among the ALPN protocols of a client that offers TLS 1.2 without what HTTP/2
-    /// demands there (RFC 9113 section 9.2.2): P-256 for the key exchange, and
+    /// `h2` is among the ALPN protocols of a client that offers TLS 1.2 without both
+    /// a supported baseline curve and
     /// `TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256`.
+    /// We accept P-384 in place of P-256, departing from RFC 9113 section 9.2.2.
     /// Choose a policy that offers both in TLS 1.2, use a TLS 1.3-only
     /// policy, or omit `h2`.
     Http2Baseline(Http2Baseline),
@@ -156,13 +157,13 @@ impl core::fmt::Display for ConfigError {
             ConfigError::NoUsableCipherSuites => "the policy leaves no usable cipher suite",
             ConfigError::Http2Baseline(missing) => match missing {
                 Http2Baseline::Both => {
-                    "offering h2 with TLS 1.2 requires P-256 and TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"
+                    "offering h2 with TLS 1.2 requires P-256 or P-384 and TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"
                 }
-                Http2Baseline::P256 => {
-                    "the h2 baseline for TLS 1.2 requires P-256 and TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, missing P-256"
+                Http2Baseline::Curve => {
+                    "the h2 baseline for TLS 1.2 requires P-256 or P-384 and TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, missing both curves"
                 }
                 Http2Baseline::Suite => {
-                    "the h2 baseline for TLS 1.2 requires P-256 and TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, missing the cipher suite"
+                    "the h2 baseline for TLS 1.2 requires P-256 or P-384 and TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, missing the cipher suite"
                 }
             },
             ConfigError::NameRequired => "verification requires a reference name",
@@ -220,7 +221,7 @@ where
 /// Which parts of the HTTP/2 baseline are missing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Http2Baseline {
-    P256,
+    Curve,
     Suite,
     Both,
 }

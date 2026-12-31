@@ -98,7 +98,12 @@ fn a_server_serves_what_its_identity_can_sign() {
         ),
         // Its own groups say nothing of its certificate.
         (public().no_256_bit_authentication(), &p384, both()),
-        (public().key_exchange_groups(&[X25519]), &p384, both()),
+        (public().key_exchange_groups(&[Secp384r1]), &p384, both()),
+        (
+            public().key_exchange_groups(&[X25519]),
+            &p384,
+            Err(beyond(PolicySetting::KeyExchangeGroups(X25519))),
+        ),
         (public().hybrid_only(), &p384, new()),
         // Suites of the other kind are none in TLS 1.2.
         (public().cipher_suites(&[of_rsa]), &rsa(), old()),

@@ -1,5 +1,10 @@
 # straumr
 
+**Security review** - We have made no attempt at formal verification
+(machine-checked proofs in Lean, for example). The code has never been
+independently audited and never will be. We do rudimentary fuzzing with
+fuzzers in this repository. Coverage varies by crate.
+
 Straumr is a pure-Rust networking stack with sans-IO protocol cores and
 blocking and Tokio drivers. It has no C/C++ dependencies and no `-sys` crates
 wrapping C. Choose the crates and features your application needs.
@@ -14,6 +19,28 @@ raise the versions in your `Cargo.toml` with every release. From `0.1.0` on, `ca
 takes the patch releases of a minor version. To change nothing else in the lockfile, name all the straumr
 packages in it in one command. After a security fix, look in `Cargo.lock` for the fixed
 version of every affected crate.
+
+## Moving away from elliptic curves
+
+On 2026-12-30 ODNI, ONCD, NSA, CISA and NIST urged rapid migration off prime-field
+curves other than P-384 and P-521. NIST deprecates P-256 and Ed25519 now and
+disallows new protection with them after 2027-12-31. We read its rules as
+already excluding plain X25519 while allowing it alongside ML-KEM. P-384 is
+an interim choice. NIST deprecates it after 2028-12-31 and plans a general
+ban on quantum-vulnerable public-key algorithms after 2032-12-31.
+
+Straumr's public TLS client and server prefer X25519MLKEM768, then
+SecP384r1MLKEM1024, then P-384. The client sends the larger hybrid share
+only on retry by default. Only the client also offers plain X25519 and P-256.
+Calling `ClientPolicy::public().no_256_bit_key_exchange()` removes both and
+costs access to github.com, ghcr.io and directory.peppol.eu in our
+2026-12-31 tests. All three refused both hybrids and P-384 together.
+
+Without a hybrid, a later break of the curve could expose recorded traffic.
+Use `hybrid_only()` to require ML-KEM. This leaves signatures unchanged.
+Both public profiles still allow P-256 signatures. Private authentication
+defaults to P-384. Choose ML-DSA for new private trust anchors needed beyond
+2028. See [transition dates and primary sources](docs/crypto-transition.md).
 
 ## Getting started
 

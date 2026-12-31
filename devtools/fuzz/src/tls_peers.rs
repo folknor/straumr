@@ -209,7 +209,7 @@ impl EntropySource for Fixed {
 /// Which key exchange both ends agree on.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Exchange {
-    /// P-384, or X25519 after a retry.
+    /// P-384, optionally after a retry.
     Curve,
     X25519MlKem768,
     /// In the private profile, as ML-DSA is.
@@ -299,10 +299,15 @@ impl Setup {
         );
         let (client_policy, server_policy) = match self.exchange {
             Exchange::Curve => {
-                let group = if self.retry { X25519 } else { Secp384r1 };
+                let client =
+                    ClientPolicy::public().key_exchange_groups(&[X25519, Secp384r1, Secp256r1]);
                 (
-                    ClientPolicy::public().key_exchange_groups(&[X25519, Secp384r1, Secp256r1]),
-                    ServerPolicy::public().key_exchange_groups(&[group]),
+                    if self.retry {
+                        client.first_shares(&[])
+                    } else {
+                        client
+                    },
+                    ServerPolicy::public().key_exchange_groups(&[Secp384r1]),
                 )
             }
             Exchange::X25519MlKem768 => (

@@ -122,7 +122,15 @@ fn a_policy_means_the_same_in_both_versions() {
                 .policy(|p| p.with_groups(&[NamedGroup::X25519, NamedGroup::Secp256r1]))
                 .policy(|p| p.with_signatures(policy.clone()));
             let fine = (Ok(()), Ok(()));
-            assert_eq!(connect(client, ends.server(v)), fine, "{id} {v:?}");
+            assert_eq!(
+                connect(
+                    client,
+                    ends.server(v)
+                        .policy(|p| p.with_groups(&[NamedGroup::X25519]))
+                ),
+                fine,
+                "{id} {v:?}"
+            );
             let server = ends.server(v);
             assert_eq!(asking_under(&ends, v, policy, server), fine, "{id} {v:?}");
         }

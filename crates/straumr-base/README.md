@@ -1,5 +1,10 @@
 # straumr-base
 
+**Security review** - We have made no attempt at formal verification
+(machine-checked proofs in Lean, for example). The code has never been
+independently audited and never will be. We do rudimentary fuzzing with
+fuzzers in this repository. No fuzzer targets this crate directly.
+
 What every crate of the straumr networking stack does with errors, panics and locks, how it
 wipes memory, its Base64 and calendar, and the numbers that connect events and errors, with no
 dependencies. `unsafe` code is in the wiping and in the Core Foundation bindings for macOS. The crate opens

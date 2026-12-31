@@ -899,7 +899,7 @@ fn ureq_failures_of_others_are_not_the_connections() {
 #[test]
 fn ureq_reports_a_retry_on_another_port() {
     let (url, roots, _, task) = peer(|listener, cfg| {
-        let policy = ServerPolicy::public().key_exchange_groups(&[NamedGroup::X25519]);
+        let policy = ServerPolicy::public().key_exchange_groups(&[NamedGroup::Secp384r1MlKem1024]);
         let classic = ServerConfig::builder(policy, cfg.identity().clone());
         ok_peer(listener, &classic.build().unwrap());
     });
@@ -909,7 +909,12 @@ fn ureq_reports_a_retry_on_another_port() {
     straumr_test_support::joined("the task", patience(), task);
     assert_eq!(
         *seen.lock().unwrap(),
-        [("localhost".to_owned(), port(&url), NamedGroup::X25519, true)]
+        [(
+            "localhost".to_owned(),
+            port(&url),
+            NamedGroup::Secp384r1MlKem1024,
+            true
+        )]
     );
 }
 

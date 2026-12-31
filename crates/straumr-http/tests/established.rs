@@ -78,7 +78,7 @@ straumr_test_support::isolated_test!(
 
 fn run_a_connection_tells_once_what_its_tls_has_settled() {
     let _capture = process_events::listen();
-    let retry = || ServerPolicy::public().key_exchange_groups(&[NamedGroup::X25519]);
+    let retry = || ServerPolicy::public().key_exchange_groups(&[NamedGroup::Secp384r1MlKem1024]);
     let mut numbers = Vec::new();
     for (policy, version, retried) in [
         (
@@ -121,7 +121,10 @@ fn run_a_connection_tells_once_what_its_tls_has_settled() {
             (version, retried)
         );
         if retried {
-            assert_eq!(handshake.group.codepoint(), NamedGroup::X25519.codepoint());
+            assert_eq!(
+                handshake.group.codepoint(),
+                NamedGroup::Secp384r1MlKem1024.codepoint()
+            );
         }
         assert_eq!(
             event.subject(),

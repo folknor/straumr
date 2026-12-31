@@ -349,7 +349,10 @@ fn default_server_after_ch(
     Result<(), Error>,
 ) {
     let rng = crate::test_util::drbg(b"default-server", b"nonce");
-    let mut server = ServerConnection::new(test_server_config(), rng);
+    let mut server = ServerConnection::new(
+        test_server_config().with_groups(crate::tls::NamedGroup::SERVER.to_vec()),
+        rng,
+    );
     let raw = forged_hello(groups, shares).encode();
     let res = server.handle_handshake_for_test(&raw);
     (server, res)
@@ -455,7 +458,12 @@ fn the_best_common_group_wins_shared_or_not() {
             G::SECP384R1,
             false,
         ),
-        (&[GREASE, G::X25519], &[G::X25519], G::X25519, false),
+        (
+            &[GREASE, G::SECP384R1],
+            &[G::SECP384R1],
+            G::SECP384R1,
+            false,
+        ),
         // The best one is not shared, and others are.
         (&[HYBRID, G::X25519], &[G::X25519], HYBRID, true),
         (
@@ -471,8 +479,18 @@ fn the_best_common_group_wins_shared_or_not() {
             true,
         ),
         // A share for a group that this server does not use.
-        (&[G::SECP256R1, G::X25519], &[G::SECP256R1], G::X25519, true),
-        (&[G::X25519], &[], G::X25519, true),
+        (
+            &[G::SECP256R1, G::SECP384R1],
+            &[G::SECP256R1],
+            G::SECP384R1,
+            true,
+        ),
+        (
+            &[G::SECP384R1MLKEM1024, G::SECP384R1],
+            &[G::SECP384R1],
+            G::SECP384R1MLKEM1024,
+            true,
+        ),
     ] {
         let shares: Vec<_> = shared.iter().map(|&g| valid_share(g)).collect();
         let (server, result) = default_server_after_ch(supported, &shares);
@@ -551,7 +569,7 @@ fn a_bad_share_for_the_best_group_ends_the_handshake() {
 
 /// A client without a group of ours cannot be served (`handshake_failure`,
 /// RFC 8446 §4.1.1), with or without a retry. By default that includes one
-/// that has only P-256.
+/// limited to standalone X25519 and P-256.
 #[test]
 fn default_server_refuses_clients_without_a_common_group() {
     let p256 = [valid_share(GroupCode::SECP256R1)];
@@ -559,6 +577,8 @@ fn default_server_refuses_clients_without_a_common_group() {
         (GroupCode::numbered(0x0a0a), &[][..]),
         (GroupCode::SECP256R1, &[]),
         (GroupCode::SECP256R1, &p256),
+        (GroupCode::X25519, &[]),
+        (GroupCode::X25519, &[valid_share(GroupCode::X25519)]),
     ] {
         let (server, res) = default_server_after_ch(&[group], shares);
         assert_eq!(res, Err(Error::NothingInCommon(Mismatch::Group)));

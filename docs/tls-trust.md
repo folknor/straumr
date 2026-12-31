@@ -630,8 +630,10 @@ still share the signature budget with path validation.
 
 ### Restricting P-256 certificate authorities
 
-Chrome and Firefox stop accepting certificate authorities with P-256 keys in
-public chains on 2027-03-15. `tls::IssuerPolicy` enforces this rule for every
+Chrome and Firefox have [announced changes for 2027-03-15](crypto-transition.md)
+affecting P-256 authorities in public chains. A P-256 leaf key alone does
+not trigger those changes. `tls::IssuerPolicy::refuse_p256()` rejects P-256
+issuer keys in every
 chain (including private roots and client certificates). The default is
 `IssuerPolicy::accept_p256()`. The project owner decides when to change it.
 

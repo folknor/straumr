@@ -290,7 +290,7 @@ fn scenario(code: u16, suite: &str, group: &str, kind: &str, scheme: &str, case:
     }
     .versions(&[v])
     .cipher_suites(&[id(code)]);
-    let no_group = target == NamedGroup::Secp256r1;
+    let no_group = matches!(target, NamedGroup::Secp256r1 | NamedGroup::X25519);
     let server_policy = if no_group {
         server_policy
     } else {
@@ -475,7 +475,7 @@ fn scenario(code: u16, suite: &str, group: &str, kind: &str, scheme: &str, case:
         }
         let handshake = TlsStream::new(socket, conn);
         // No handshake is signed with PKCS#1 and SHA-512 or with P-521, whoever is the
-        // server, and ours has no P-256 for the key exchange.
+        // server, and ours has neither X25519 nor P-256 for the key exchange.
         let no_scheme = scheme == "rsa_pkcs1_sha512" || kind == "p521";
         if no_scheme || (server && no_group) {
             let error = handshake.expect_err("nothing in common");
@@ -684,7 +684,7 @@ fn openssl_extended() {
         scenario(
             0xc02f,
             "ECDHE-RSA-AES128-GCM-SHA256",
-            "X25519",
+            "secp384r1",
             "rsa",
             scheme,
             Case::Mutual,
@@ -694,7 +694,7 @@ fn openssl_extended() {
         scenario(
             0xc02f,
             "ECDHE-RSA-AES128-GCM-SHA256",
-            "X25519",
+            "secp384r1",
             "rsa",
             "rsa_pkcs1_sha256",
             case,
@@ -920,13 +920,13 @@ fn openssl_clients_with_a_psk_get_a_full_handshake() {
     // What the session allows, and well below what is skipped.
     fs::write(dir.join("early.txt"), vec![b'e'; 12_000]).unwrap();
 
-    let client = |addr: std::net::SocketAddr, more: &[&str]| {
+    let client = |addr: std::net::SocketAddr, groups: &str, more: &[&str]| {
         let mut cmd = openssl.command();
         cmd.current_dir(dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .args(["s_client", "-connect", &addr.to_string()])
-            .args(["-tls1_3", "-groups", "X25519:secp384r1", "-quiet"])
+            .args(["-tls1_3", "-groups", groups, "-quiet"])
             .args(["-servername", "localhost", "-verify_hostname", "localhost"])
             .args(["-CAfile", "cert.pem", "-verify_return_error"])
             .args(more);
@@ -951,7 +951,7 @@ fn openssl_clients_with_a_psk_get_a_full_handshake() {
             .args(["-max_early_data", "16384"]);
         let mut issuer = Peer(cmd.spawn().unwrap());
         let addr = accept_addr(&mut issuer);
-        let mut peer = client(addr, &["-sess_out", "session.pem"]);
+        let mut peer = client(addr, "X25519:secp384r1", &["-sess_out", "session.pem"]);
         peer.0.stdin.as_mut().unwrap().write_all(b"gnip\n").unwrap();
         assert_eq!(first_line(&mut peer), "ping\n");
     }
@@ -962,7 +962,12 @@ fn openssl_clients_with_a_psk_get_a_full_handshake() {
     for (offer, sends_early) in [(psk, false), (early, true)] {
         for retry in [false, true] {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let mut peer = client(listener.local_addr().unwrap(), offer);
+            let groups = if retry {
+                "X25519:secp384r1"
+            } else {
+                "secp384r1"
+            };
+            let mut peer = client(listener.local_addr().unwrap(), groups, offer);
             peer.0.stdin.as_mut().unwrap().write_all(b"gnip\n").unwrap();
             let socket = bound(listener.accept().unwrap().0);
             let offered = offered_extensions(&socket);
@@ -972,14 +977,9 @@ fn openssl_clients_with_a_psk_get_a_full_handshake() {
                 wait_for_early_data(&socket);
             }
 
-            // The peer shares X25519 and supports P-384 as well.
             let policy = ServerPolicy::public()
                 .tls13_only()
-                .key_exchange_groups(&[if retry {
-                    NamedGroup::Secp384r1
-                } else {
-                    NamedGroup::X25519
-                }]);
+                .key_exchange_groups(&[NamedGroup::Secp384r1]);
             let identity = Identity::new(vec![cert.to_der().to_vec()], key.clone()).unwrap();
             let builder = ServerConfig::builder(policy, identity);
             let conn = Connection::server(&builder.build().unwrap());

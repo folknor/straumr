@@ -24,10 +24,11 @@ use straumr_crypto::ec::CurveId;
 /// Authentication at both ends of a private connection, including issuers
 /// and revocation evidence. ML-DSA includes the 44, 65 and 87 parameter sets.
 ///
-/// P-384 is the default as long as it can be trusted for longer than it takes to replace the
-/// keys and anchors that are deployed. A signature that can be forged one day does not
-/// open what was recorded before, so this can change later than the key exchange. It has to
-/// change before a forgery is possible, and not after. Whoever wants ML-DSA today says so.
+/// For new trust anchors needed beyond 2028, choose [`Self::MlDsa`].
+/// P-384 remains the default until composite signatures are interoperable,
+/// replacement time reaches an applicable deadline, or credible published
+/// results put 384-bit curves below about 120 bits of security.
+/// See the [transition guide](https://github.com/folknor/straumr/blob/main/docs/crypto-transition.md#private-authentication).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PrivateAuthentication {
@@ -427,7 +428,7 @@ pub(crate) struct Resolved<P> {
 /// ```
 /// use straumr_tls::tls::{ClientPolicy, NamedGroup, ProtocolVersion};
 /// let offer = ClientPolicy::public().hybrid_only().offer().unwrap();
-/// assert_eq!(offer.groups, [NamedGroup::X25519MlKem768]);
+/// assert_eq!(offer.groups, [NamedGroup::X25519MlKem768, NamedGroup::Secp384r1MlKem1024]);
 /// // TLS 1.2 has no such group.
 /// assert_eq!(offer.versions(), [ProtocolVersion::TLSv1_3]);
 /// ```
@@ -438,15 +439,15 @@ impl ClientPolicy {
     /// For servers of others. It permits what real ones need, and prefers the best.
     ///
     /// - TLS 1.3 and 1.2, with every suite of this crate.
-    /// - Key exchange with X25519MLKEM768, P-384, X25519 and P-256, best first. The server
+    /// - Key exchange with X25519MLKEM768, SecP384r1MLKEM1024, P-384, X25519 and P-256, best first. The server
     ///   decides, so this does not keep anybody from the last two. The first hello has keys
-    ///   for the first two.
+    ///   for X25519MLKEM768 and P-384.
     /// - Signatures as in [`SignaturePolicy::modern`]: RSA from 2048 bits, P-256 and
     ///   P-384, and on certificates P-521 too.
     /// - Issuers as in [`IssuerPolicy::default`].
     ///
-    /// X25519 and P-256 stay for as long as servers that programs need have nothing better, and
-    /// there is no reason to hold either for broken. There is no date for that. Whoever can do without says
+    /// We keep standalone X25519 and P-256 for public servers that refused an
+    /// offer without them, including github.com on 2026-12-31. To exclude them use
     /// [`no_256_bit_key_exchange`](Self::no_256_bit_key_exchange) or
     /// [`hybrid_only`](Self::hybrid_only). There is no wider profile, for mail servers either.
     pub fn public() -> Self {
@@ -457,8 +458,7 @@ impl ClientPolicy {
     /// P-384 certificates throughout, as in [`SignaturePolicy::private`].
     ///
     /// No key exchange and no signature rests on a 256-bit curve, nor the exchange on ML-KEM
-    /// alone. The public profile does not have this group, so the two do not connect, not even
-    /// with [`hybrid_only`](Self::hybrid_only). For a server that has X25519MLKEM768 and not this
+    /// alone. A public server also supports this hybrid. For a server that has X25519MLKEM768 and not this
     /// one, choose [`PrivateExchange::X25519MlKem768`] in [`private_with`](Self::private_with).
     pub fn private() -> Self {
         Self(Requested::new(Profile::PRIVATE))
@@ -502,7 +502,8 @@ impl ClientPolicy {
     }
 
     /// Permits no key exchange that rests on a 256-bit curve alone: neither X25519 nor
-    /// P-256. A hybrid with X25519 stays.
+    /// P-256. A hybrid with X25519 stays. With HTTP/2 and TLS 1.2, P-384 takes
+    /// the place of P-256 in departure from RFC 9113 section 9.2.2.
     pub fn no_256_bit_key_exchange(mut self) -> Self {
         self.0.keep_groups(|group| !group.is_256_bit_curve());
         self
@@ -551,7 +552,7 @@ impl ClientPolicy {
     /// Shares a key in the first hello for no other groups than these. With none, every
     /// server of TLS 1.3 has to ask for one, which costs a round trip.
     ///
-    /// By default these are the hybrids and P-384 as far as they are permitted, or the
+    /// By default these are the first permitted hybrid and P-384 if permitted, or the
     /// first group if none of those are. Any other is
     /// [`NotInProfile`](ConfigError::NotInProfile): a server may take whatever share it gets,
     /// so one for X25519 would invite it to use that where it could do better. This is judged
@@ -622,9 +623,9 @@ impl ServerPolicy {
     /// For clients of others.
     ///
     /// - TLS 1.3 and 1.2, with every suite of this crate.
-    /// - Key exchange with X25519MLKEM768, P-384 and X25519. The server decides: it takes the
+    /// - Key exchange with X25519MLKEM768, SecP384r1MLKEM1024 and P-384. The server decides: it takes the
     ///   first that the client has, and asks for a key share if there is none for it. A
-    ///   client that has only P-256 is refused in both versions. That is on purpose, and in
+    ///   client limited to standalone X25519 and P-256 is refused in both versions. That is on purpose, and in
     ///   TLS 1.3 departs from RFC 9846 section 9.1.
     /// - Signatures as in [`SignaturePolicy::modern`], so its own key can be RSA from 2048
     ///   bits, P-256 or P-384.
@@ -638,7 +639,7 @@ impl ServerPolicy {
     /// own, and only a leaf that it trusts as itself has none. The issuers of such a leaf
     /// need not be sent.
     ///
-    /// No client with the public profile has this group. For clients that have
+    /// A public client sends this share on retry. For clients that have
     /// X25519MLKEM768 and not this one, choose [`PrivateExchange::X25519MlKem768`] in
     /// [`private_with`](Self::private_with).
     pub fn private() -> Self {

@@ -1114,12 +1114,12 @@ fn the_exact_terms_of_each_server_profile() {
     let public = |suites| {
         (
             (
-                vec![0x11ec, 0x18, 0x1d],
+                vec![0x11ec, 0x11ed, 0x18],
                 new(),
                 asked(&[0x0403, 0x0503]),
                 everything(),
             ),
-            Some((vec![0x18, 0x1d], suites, old_schemes(), vec![])),
+            Some((vec![0x18], suites, old_schemes(), vec![])),
         )
     };
     assert_eq!(of(ServerPolicy::public(), P384), public(of_ecdsa()));
@@ -1131,12 +1131,12 @@ fn the_exact_terms_of_each_server_profile() {
         of(ServerPolicy::public().no_256_bit_authentication(), P384),
         (
             (
-                vec![0x11ec, 0x18, 0x1d],
+                vec![0x11ec, 0x11ed, 0x18],
                 new(),
                 asked(&[0x0503]),
                 certificates(&[0x0503, 0x0603]),
             ),
-            Some((vec![0x18, 0x1d], of_ecdsa(), old_schemes(), vec![])),
+            Some((vec![0x18], of_ecdsa(), old_schemes(), vec![])),
         )
     );
     // Who issues is another question than who signs a handshake.
@@ -1227,10 +1227,6 @@ fn an_impossible_narrowing_builds_nothing() {
                     beyond(PolicySetting::KeyExchangeGroups(X25519MlKem768)),
                 ),
                 (
-                    public().key_exchange_groups(&[Secp384r1MlKem1024]),
-                    beyond(PolicySetting::KeyExchangeGroups(Secp384r1MlKem1024)),
-                ),
-                (
                     private().versions(&[TLSv1_3, TLSv1_2]),
                     beyond(PolicySetting::Versions(TLSv1_2)),
                 ),
@@ -1258,14 +1254,12 @@ fn an_impossible_narrowing_builds_nothing() {
                 ),
                 (
                     public()
-                        .key_exchange_groups(&[X25519])
+                        .key_exchange_groups(&[X25519MlKem768])
                         .key_exchange_groups(&[Secp384r1]),
                     Some(E::NoUsableGroups),
                 ),
                 (
-                    public()
-                        .key_exchange_groups(&[X25519])
-                        .no_256_bit_key_exchange(),
+                    public().key_exchange_groups(&[Secp384r1]).hybrid_only(),
                     Some(E::NoUsableGroups),
                 ),
                 (
@@ -1315,6 +1309,14 @@ fn an_impossible_narrowing_builds_nothing() {
     };
     assert_eq!(build(stuck.clone()), Some(E::NoUsableSignatureSchemes));
     assert_eq!(build(stuck.no_256_bit_key_exchange()), None);
+    assert_eq!(
+        build(
+            ClientPolicy::public()
+                .key_exchange_groups(&[X25519])
+                .no_256_bit_key_exchange()
+        ),
+        Some(E::NoUsableGroups)
+    );
     // Nor does a client share a key for a group that would only invite a worse choice.
     let other = || ClientPolicy::private_with(Exchange::X25519MlKem768, Auth::P384);
     for (policy, permitted, group) in [

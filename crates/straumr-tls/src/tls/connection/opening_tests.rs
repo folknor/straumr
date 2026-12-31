@@ -41,7 +41,12 @@ fn server_config(versions: &[ProtocolVersion]) -> ServerConfig {
     )
     .unwrap();
     let identity = Identity::new(vec![cert.to_der().to_vec()], SigningKey::Ecdsa(key)).unwrap();
-    let config = ServerConfig::builder(ServerPolicy::public().versions(versions), identity);
+    let config = ServerConfig::builder(
+        ServerPolicy::public()
+            .versions(versions)
+            .with_groups(&crate::tls::NamedGroup::CLIENT),
+        identity,
+    );
     config.build().unwrap()
 }
 

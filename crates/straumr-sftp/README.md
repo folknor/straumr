@@ -1,5 +1,10 @@
 # straumr-sftp
 
+**Security review** - We have made no attempt at formal verification
+(machine-checked proofs in Lean, for example). The code has never been
+independently audited and never will be. We do rudimentary fuzzing with
+fuzzers in this repository.
+
 An SFTP version 3 client that runs over the system's `ssh` binary, with a
 sans-I/O core and blocking and Tokio drivers. The external `ssh` process performs
 SSH key exchange, authentication and encryption. This crate uses `straumr-crypto`

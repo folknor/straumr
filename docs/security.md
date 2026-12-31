@@ -82,7 +82,7 @@ limits.
   `ServerPolicy::public()` for general peers or `private()` / `private_with()`
   when you control both ends (`private()` requires TLS 1.3, key exchange with
   `SecP384r1MLKEM1024`, and P-384 authentication). Both public policies
-  allow `X25519MLKEM768`. To use that hybrid or ML-DSA in a private profile,
+  allow both hybrids. See [the transition guide](crypto-transition.md). To use that hybrid or ML-DSA in a private profile,
   choose `private_with()`. Settings must stay within the chosen profile.
   Repeated calls to `issuers` use the last rule. TLS 1.2 requires Extended
   Master Secret (EMS) by default. Failed connections erase their secrets,
@@ -541,10 +541,11 @@ These stay as they are:
 - **TLS offer fingerprinting and 256-bit key exchange (`straumr-tls`):**
   without an explicit cipher-suite list, default suite order reflects whether
   the CPU has hardware AES-GCM instructions, which an observer can distinguish.
-  `ClientPolicy::public()` prefers `X25519MLKEM768` and `P-384`, but still
-  allows 256-bit key exchange (`X25519`, `P-256`) unless narrowed with
-  `no_256_bit_key_exchange()` or `hybrid_only()`. `ServerPolicy::public()` allows
-  `X25519` and refuses clients that have only `P-256`.
+  Both public roles prefer X25519MLKEM768, SecP384r1MLKEM1024 and P-384 in
+  that order. Only the client also permits standalone X25519 and P-256.
+  Use `no_256_bit_key_exchange()` to exclude them or `hybrid_only()` to
+  prevent recorded traffic from relying on a curve alone. Neither setting
+  changes signature policy.
 - **Faults while signing (`straumr-crypto`, `straumr-tls`):** of the built-in
   signing primitives, only RSA checks its result with the public key before it
   returns it. A faulty RSA private operation can expose the private key. TLS

@@ -1,11 +1,38 @@
 # straumr-tls
 
+**Security review** - We have made no attempt at formal verification
+(machine-checked proofs in Lean, for example). The code has never been
+independently audited and never will be. We do rudimentary fuzzing with
+fuzzers in this repository.
+
 Pure-Rust TLS 1.2 and 1.3 client and server with X.509 certificate path
 validation and a sans-I/O core. Both roles are always available.
 
 Every connection performs a full handshake and verifies the peer's certificate
 afresh: there is no session resumption, no pre-shared keys, no early data, no
 raw public keys, and no Ed25519 certificates.
+
+## Moving away from elliptic curves
+
+On 2026-12-30 ODNI, ONCD, NSA, CISA and NIST urged rapid migration off prime-field
+curves other than P-384 and P-521. NIST deprecates P-256 and Ed25519 now and
+disallows new protection with them after 2027-12-31. We read its rules as
+already excluding plain X25519 while allowing it alongside ML-KEM. P-384 is
+an interim choice. NIST deprecates it after 2028-12-31 and plans a general
+ban on quantum-vulnerable public-key algorithms after 2032-12-31.
+
+Straumr's public TLS client and server prefer X25519MLKEM768, then
+SecP384r1MLKEM1024, then P-384. The client sends the larger hybrid share
+only on retry by default. Only the client also offers plain X25519 and P-256.
+Calling `ClientPolicy::public().no_256_bit_key_exchange()` removes both and
+costs access to github.com, ghcr.io and directory.peppol.eu in our
+2026-12-31 tests. All three refused both hybrids and P-384 together.
+
+Without a hybrid, a later break of the curve could expose recorded traffic.
+Use `hybrid_only()` to require ML-KEM. This leaves signatures unchanged.
+Both public profiles still allow P-256 signatures. Private authentication
+defaults to P-384. Choose ML-DSA for new private trust anchors needed beyond
+2028. See [transition dates and primary sources](https://github.com/folknor/straumr/blob/main/docs/crypto-transition.md).
 
 ## Quick start
 
@@ -109,15 +136,18 @@ Key verification rules:
 A policy controls permitted TLS versions, key-exchange groups, cipher suites,
 and signature schemes. Start from `public()` for general peers or `private()`
 where you control both ends (`private()` requires TLS 1.3, key exchange with
-`SecP384r1MLKEM1024`, and P-384 certificates). A `public()` end and a `private()`
-one do not connect. Policies can only be narrowed, never widened:
+`SecP384r1MLKEM1024`, and P-384 certificates). Both public roles support that
+hybrid too. Policies can only be narrowed, never widened:
 
 ```rust
 use straumr_tls::tls::ClientPolicy;
 
-let policy = ClientPolicy::public().tls13_only().no_256_bit_key_exchange();
+let policy = ClientPolicy::public().no_256_bit_key_exchange();
 println!("{:?}", policy.offer().unwrap());
 ```
+
+With HTTP/2 over TLS 1.2 this client substitutes P-384 for P-256, a deliberate
+departure from RFC 9113 section 9.2.2. The required RSA suite stays.
 
 For private TLS 1.3 deployments with ML-DSA authentication (or `P384OrMlDsa`
 during migration), or with a peer that has `X25519MLKEM768` and not
@@ -132,17 +162,7 @@ let client = ClientPolicy::private_with(exchange, auth);
 let server = ServerPolicy::private_with(exchange, auth);
 ```
 
-In two places these profiles differ from where OpenSSH is going:
-
-- **X25519 on servers.** OpenSSH has announced that its next server turns off
-  elliptic-curve Diffie-Hellman below 384 bits by default, over growing uncertainty about
-  classical cryptography. `ServerPolicy::public()` keeps X25519 by itself, as its last
-  choice, until there is good reason to hold it for broken: a public TLS server
-  does not know its clients. `no_256_bit_key_exchange` removes it, and leaves the
-  hybrid with ML-KEM.
-- **Composite signatures.** OpenSSH combines ML-DSA with a classical signature,
-  which holds as long as either half does. TLS has no code points for such a
-  combination, so `PrivateAuthentication::MlDsa` rests on ML-DSA alone.
+`PrivateAuthentication::MlDsa` relies on ML-DSA alone.
 
 See [HANDSHAKE.md](HANDSHAKE.md) for the exact cipher suites, key-exchange
 groups, signature rules, STARTTLS guidance, TLS 1.2 Extended Master Secret

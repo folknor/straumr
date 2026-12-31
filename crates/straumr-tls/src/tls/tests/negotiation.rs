@@ -321,7 +321,13 @@ fn default_hellos_have_exactly_these_groups_and_shares() {
     use NamedGroup::{Secp256r1, Secp384r1, X25519, X25519MlKem768};
     let first =
         |config: &crate::tls::ClientTarget| offered(&Connection::client(config).unwrap().pop());
-    let all = alloc::vec![X25519MlKem768, Secp384r1, X25519, Secp256r1];
+    let all = alloc::vec![
+        X25519MlKem768,
+        NamedGroup::Secp384r1MlKem1024,
+        Secp384r1,
+        X25519,
+        Secp256r1
+    ];
     let shares = Some(alloc::vec![X25519MlKem768, Secp384r1]);
     assert_eq!(first(&tls13_client_cfg()), (all.clone(), shares.clone()));
     assert_eq!(first(&auto_client_cfg()), (all, shares));

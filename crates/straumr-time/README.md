@@ -1,5 +1,10 @@
 # straumr-time
 
+**Security review** - We have made no attempt at formal verification
+(machine-checked proofs in Lean, for example). The code has never been
+independently audited and never will be. We do rudimentary fuzzing with
+fuzzers in this repository. No fuzzer targets this crate directly.
+
 Timeout and deadline rules shared by the straumr networking stack.
 
 - Use `Timeout::Off` to disable a limit. `Timeout::After(span)` sets a finite

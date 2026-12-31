@@ -60,7 +60,6 @@ const GROUPS: &[(&str, Option<NamedGroup>)] = &[
     ("default", None),
     ("x25519mlkem768", Some(NamedGroup::X25519MlKem768)),
     ("p384", Some(NamedGroup::Secp384r1)),
-    ("x25519", Some(NamedGroup::X25519)),
     ("secp384r1mlkem1024", Some(NamedGroup::Secp384r1MlKem1024)),
 ];
 
@@ -183,7 +182,7 @@ struct Setting<'a> {
 }
 
 impl Setting<'_> {
-    /// ML-DSA and SecP384r1MLKEM1024 are for private policies alone.
+    /// Measure the larger hybrid under the private policy, also used for ML-DSA.
     fn private(&self) -> Option<(PrivateExchange, PrivateAuthentication)> {
         let mldsa = matches!(self.server.key, SigningKey::MlDsa(_));
         let large = self.group == Some(NamedGroup::Secp384r1MlKem1024);

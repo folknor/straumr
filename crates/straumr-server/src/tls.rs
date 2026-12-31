@@ -473,8 +473,8 @@ impl Acceptor {
     /// For clients of our own alone: [`ServerPolicy::private`], so TLS 1.3 with
     /// SecP384r1MLKEM1024. `identity` needs a P-384 key, which [`Identity::self_signed`] has.
     /// The clients need that group and have to accept such a key.
-    /// [`ClientPolicy::private`](straumr_tls::tls::ClientPolicy::private) does. The public profile
-    /// has no group in common with this one. For clients that have X25519MLKEM768 and not this
+    /// [`ClientPolicy::private`](straumr_tls::tls::ClientPolicy::private) does. Public clients
+    /// send the share after a retry. For clients that have X25519MLKEM768 and not this
     /// group, build a [`ServerConfig`] with [`ServerPolicy::private_with`] for
     /// [`with_config`](Self::with_config).
     pub fn private(identity: Identity) -> io::Result<Self> {

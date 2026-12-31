@@ -27,8 +27,13 @@ compiler comes first. After that each crate has what replaces what, and what els
 
 **Refusals and what is trusted**
 
+- Public TLS servers refuse plain X25519 in both versions. Public clients keep X25519 and P-256 for web compatibility.
+  Both roles now prefer SecP384r1MLKEM1024 second, after X25519MLKEM768. The default public client sends its share on retry.
+- HTTP/2 clients offering TLS 1.2 can use `no_256_bit_key_exchange()`. We allow P-384 in place of P-256,
+  departing from RFC 9113 section 9.2.2. `Http2Baseline::Curve` replaces `Http2Baseline::P256`.
+
 - **straumr-tls**, **straumr-server**: The private profiles (`ClientPolicy::private`, `ServerPolicy::private`, `Acceptor::private`) use
-  SecP384r1MLKEM1024 and not X25519MLKEM768. An end with `private()` connects neither to one with the public profile nor to `private()` of
+  SecP384r1MLKEM1024 and not X25519MLKEM768. Both public roles now support the private hybrid. For peers on `private()` of
   0.0.2: update both together, or choose `PrivateExchange::X25519MlKem768` in `private_with`.
 - **straumr-tls**: A CRL without a `cRLNumber`, or with signature parameters that cannot be read, is refused when it is added. A name constraint for an
   IPv4-mapped IPv6 network is refused in certificates and roots. CRLs beside `Trust::dangerously_accept_invalid_certificates` are a `ConfigError`.

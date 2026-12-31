@@ -289,12 +289,12 @@ impl ServerPlan {
 
 #[cfg(test)]
 impl ServerPlan {
-    /// That of the default groups and of every suite, whatever the key is, for tests of a
+    /// Includes X25519 for tests with a non-public peer and every suite for a
     /// single engine.
-    pub(crate) fn of_defaults(versions: Versions) -> Self {
+    pub(crate) fn for_engine_tests(versions: Versions) -> Self {
         Self {
             versions,
-            groups: NamedGroup::SERVER.to_vec(),
+            groups: [NamedGroup::SERVER.as_slice(), &[NamedGroup::X25519]].concat(),
             suites: versions
                 .each()
                 .iter()
@@ -360,7 +360,7 @@ mod tests {
     const P384: u16 = 0x0503;
     const PSS: [u16; 6] = [0x0804, 0x0805, 0x0806, 0x0809, 0x080a, 0x080b];
     const PKCS1: [u16; 2] = [0x0401, 0x0501];
-    const PUBLIC: &[NamedGroup] = &[X25519MlKem768, Secp384r1, X25519, Secp256r1];
+    const PUBLIC: &[NamedGroup] = &NamedGroup::CLIENT;
 
     /// PUBLIC without P-256 for authentication.
     fn no_p256() -> SignaturePolicy {

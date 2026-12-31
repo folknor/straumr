@@ -455,7 +455,7 @@ fn unchecked_certificates_are_held_to_the_policy_all_the_same() {
 #[test]
 fn h2_is_offered_only_where_it_can_be_spoken() {
     let public = ClientPolicy::public;
-    let refused = Some(ConfigError::Http2Baseline(crate::tls::Http2Baseline::P256));
+    let refused = Some(ConfigError::Http2Baseline(crate::tls::Http2Baseline::Curve));
     let suite = Some(ConfigError::Http2Baseline(crate::tls::Http2Baseline::Suite));
     let build = |policy: &ClientPolicy, protocols: &[&[u8]], identity: Option<Identity>| {
         let protocols = protocols.iter().map(|p| p.to_vec()).collect();
@@ -466,7 +466,7 @@ fn h2_is_offered_only_where_it_can_be_spoken() {
         }
         client.build().err()
     };
-    let only12 = public().versions(&[TLSv1_2]).no_256_bit_key_exchange();
+    let only12 = public().versions(&[TLSv1_2]).key_exchange_groups(&[X25519]);
     let error = build(&only12, &[b"h2"], None).unwrap();
     assert_eq!(Some(error.clone()), refused);
     let report = format!("{error}");
@@ -482,7 +482,11 @@ fn h2_is_offered_only_where_it_can_be_spoken() {
     ]);
     for (policy, expected) in [
         (public(), None),
-        (public().no_256_bit_key_exchange(), refused.clone()),
+        (public().no_256_bit_key_exchange(), None),
+        (
+            public().versions(&[TLSv1_2]).no_256_bit_key_exchange(),
+            None,
+        ),
         (public().no_256_bit_key_exchange().tls13_only(), None),
         (public().hybrid_only(), None),
         (other_suite.clone(), suite.clone()),
@@ -741,9 +745,8 @@ fn private_ends_meet() {
     let public = ClientPolicy::public;
     let other = PrivateExchange::X25519MlKem768;
     for policy in [
-        public(),
         public().key_exchange_groups(&[Secp384r1, X25519]),
-        public().hybrid_only(),
+        public().key_exchange_groups(&[X25519MlKem768]),
         ClientPolicy::private_with(other, PrivateAuthentication::P384),
     ] {
         let theirs = trusting(policy, &server).build().unwrap();
@@ -831,10 +834,13 @@ fn a_refusal_of_the_offer_says_what_was_offered() {
             serve(public_server(), &rsa()),
             Mismatch::SignatureScheme,
         ),
-        // The two profiles have no group in common.
+        // The server has excluded the private hybrid.
         (
             ClientPolicy::private(),
-            serve(public_server(), &p384),
+            serve(
+                public_server().key_exchange_groups(&[X25519MlKem768]),
+                &p384,
+            ),
             Mismatch::Group,
         ),
     ] {
@@ -927,7 +933,7 @@ fn the_offer_is_blamed_only_before_the_servers_hello() {
 
         if versions.contains(&TLSv1_3) {
             let (mut client, hello) = start();
-            let policy = ServerPolicy::public().key_exchange_groups(&[X25519]);
+            let policy = ServerPolicy::public().key_exchange_groups(&[Secp384r1MlKem1024]);
             let mut server = server(policy.tls13_only());
             server.feed(&hello).unwrap();
             let mut retry = server.pop();
@@ -939,7 +945,7 @@ fn the_offer_is_blamed_only_before_the_servers_hello() {
             assert_eq!(
                 refusal.after_retry(),
                 Some(RetryRequest::Group {
-                    group: X25519,
+                    group: Secp384r1MlKem1024,
                     cookie: false
                 })
             );
@@ -954,14 +960,14 @@ fn the_offer_is_blamed_only_before_the_servers_hello() {
 #[test]
 fn tls12_and_tls13_withhold_alpn_when_the_server_cannot_answer() {
     let protocols = || vec![b"http/1.1".to_vec()];
-    let policy = ServerPolicy::public().key_exchange_groups(&[X25519]);
+    let policy = ServerPolicy::public();
     let config = ServerConfig::builder(policy, ecdsa(CurveId::P384))
         .alpn(protocols())
         .build()
         .unwrap();
     for version in [TLSv1_2, TLSv1_3] {
         let offer = unverifying_client(version, version)
-            .policy(|p| p.key_exchange_groups(&[Secp384r1]))
+            .policy(|p| p.key_exchange_groups(&[X25519]))
             .alpn(protocols())
             .build()
             .unwrap();
@@ -986,7 +992,7 @@ fn tls12_and_tls13_report_alpn_with_the_servers_answer() {
     for version in [TLSv1_2, TLSv1_3] {
         let policy = ServerPolicy::public()
             .versions(&[version])
-            .key_exchange_groups(&[X25519]);
+            .key_exchange_groups(&[Secp384r1MlKem1024, Secp384r1]);
         let config = ServerConfig::builder(policy, ecdsa(CurveId::P384))
             .alpn(protocols())
             .build()

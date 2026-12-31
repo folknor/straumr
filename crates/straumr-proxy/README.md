@@ -1,5 +1,10 @@
 # straumr-proxy
 
+**Security review** - We have made no attempt at formal verification
+(machine-checked proofs in Lean, for example). The code has never been
+independently audited and never will be. We do rudimentary fuzzing with
+fuzzers in this repository.
+
 Pure-Rust proxy discovery, `NO_PROXY` matching, and tunneling: HTTP `CONNECT`,
 SOCKS4/4a/5/5h, and TLS to `https` proxies, with an `HttpConnector` adapter for
 `straumr-http` and a sans-IO `Handshake`.

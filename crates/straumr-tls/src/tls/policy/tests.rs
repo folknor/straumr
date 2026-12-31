@@ -58,7 +58,7 @@ fn the_exact_offer_of_each_profile() {
         of(ClientPolicy::public()),
         (
             vec![0x0304, 0x0303],
-            vec![0x11ec, 0x18, 0x1d, 0x17],
+            vec![0x11ec, 0x11ed, 0x18, 0x1d, 0x17],
             vec![0x11ec, 0x18],
             [&[0x1301, 0x1302, 0x1303], &old[..]].concat(),
             [&[0x0403, 0x0503], &PSS[..], &[0x0401, 0x0501]].concat(),
@@ -359,7 +359,7 @@ fn narrowings_intersect_in_any_order() {
         (
             ClientPolicy::public(),
             &[0x0304, 0x0303][..],
-            &[0x11ec, 0x18, 0x1d, 0x17][..],
+            &[0x11ec, 0x11ed, 0x18, 0x1d, 0x17][..],
             &ALL[..],
         ),
         (ClientPolicy::private(), &[0x0304], &[0x11ed], &ALL[..3]),

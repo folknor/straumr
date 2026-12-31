@@ -75,7 +75,7 @@ impl ServerConfig12 {
     #[cfg(test)]
     pub(crate) fn from_key(cert_chain: Vec<Vec<u8>>, key: SigningKey) -> Self {
         let identity = crate::tls::opts::EngineIdentity::from_key(cert_chain, key);
-        let mut plan = ServerPlan::of_defaults(crate::tls::Versions::Tls12);
+        let mut plan = ServerPlan::for_engine_tests(crate::tls::Versions::Tls12);
         let kind = identity.signing.tls12.as_ref().map(|cap| cap.source);
         plan.suites.retain(|suite| suite.authentication() == kind);
         Self::new(Arc::default(), Arc::new(identity), &plan)

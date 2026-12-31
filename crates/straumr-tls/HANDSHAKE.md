@@ -201,7 +201,8 @@ client offering ALPN must offer a protocol the server can select.
 
 HTTP/2 has demands of its own on TLS 1.2
 ([RFC 9113 section 9.2.2](https://www.rfc-editor.org/rfc/rfc9113.html#section-9.2.2)).
-A client that offers `h2` and TLS 1.2 without P-256 or without
+We depart from the RFC by allowing P-384 in place of P-256. A client that
+offers `h2` and TLS 1.2 without either curve or without
 `TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256` fails at `build` with `Http2Baseline`. A server
 chooses `h2` in TLS 1.3 alone. In TLS 1.2 it takes another protocol of its
 nonempty list or sends `no_application_protocol` if none match. A client
@@ -276,8 +277,8 @@ for authentication count. Unused certificates cannot invalidate a permitted path
 
 | | Client | Server |
 | --- | --- | --- |
-| TLS 1.3 | X25519MLKEM768, P-384, X25519, P-256 | X25519MLKEM768, P-384, X25519 |
-| TLS 1.2 | P-384, X25519, P-256 | P-384, X25519 |
+| TLS 1.3 | X25519MLKEM768, SecP384r1MLKEM1024, P-384, X25519, P-256 | X25519MLKEM768, SecP384r1MLKEM1024, P-384 |
+| TLS 1.2 | P-384, X25519, P-256 | P-384 |
 
 These are the groups of the public profile, best first. `ClientPolicy::private()` and
 `ServerPolicy::private()` use SecP384r1MLKEM1024 alone. To use X25519MLKEM768 alone, choose
@@ -287,12 +288,11 @@ is `PrivateExchange::Secp384r1MlKem1024`. Each permits one hybrid. There is no f
 A hybrid protects as long as one of its halves does. P-384 is what the private profile trusts
 for signatures as well. If a curve of 256 bits gives no protection, X25519MLKEM768 rests on
 ML-KEM-768 alone, and that is why it is not the default. It is for peers that do not have the
-other one, and takes less work and 994 bytes less for the two shares. The public profile has no
-SecP384r1MLKEM1024, so an end with `private()` and one with `public()` have no key exchange in
-common, even with `hybrid_only`. An end that is to go private before the other one does needs
-X25519MLKEM768. Neither choice is that of
-[the draft of a CNSA 2.0 profile](https://datatracker.ietf.org/doc/draft-becker-cnsa2-tls-profile/),
-which has ML-KEM-1024 alone.
+other one, and takes less work and 994 bytes less for the two shares. Both hybrids are in
+the public profile. A private client sends its single share immediately. A
+public client can reach a private server after a retry for SecP384r1MLKEM1024
+if authentication also agrees. For new trust anchors needed beyond 2028 use
+ML-DSA. See [when to change private authentication](https://github.com/folknor/straumr/blob/main/docs/crypto-transition.md#private-authentication).
 
 `key_exchange_groups`, `hybrid_only` and `no_256_bit_key_exchange` can only remove groups
 from the starting choice. The order stays.
@@ -315,24 +315,18 @@ share that cannot be read, or is empty, is `decode_error`.
   key share if the client sent none for that group, even if it has one for a worse
   group. So a client that supports P-384 and shares only X25519 pays a round trip.
 * A public client can only prefer. Its first hello has key shares for X25519MLKEM768 and
-  P-384, and none for X25519 and P-256, since a server may take any share it gets. A
-  server that wants one of these asks for it and gets it. `ClientPolicy::first_shares`
-  leaves out some of what is shared.
-* A public server refuses a client that has only P-256, in both versions, and no setting
-  changes that. In TLS 1.3 this departs from
-  [RFC 9846 section 9.1](https://www.rfc-editor.org/rfc/rfc9846.html#section-9.1), which
-  requires P-256 where no application profile says otherwise. X25519 alone is no stronger if
-  curves of 256 bits are in doubt. But such a curve alone is here only as far as peers need one,
-  and we know of no client in use that could agree on P-256 alone. If one turns up, P-256 can
-  become the last choice of TLS 1.3.
+  P-384. Deferring SecP384r1MLKEM1024 saves 1665 bytes of key material.
+  A server can request any offered group without a share, including X25519 or
+  P-256. `ClientPolicy::first_shares` can omit more shares.
+* A public server refuses standalone X25519 and P-256 in both versions. Omitting
+  P-256 in TLS 1.3 departs from
+  [RFC 9846 section 9.1](https://www.rfc-editor.org/rfc/rfc9846.html#section-9.1).
 * In TLS 1.2 the signature of the server does not cover the client's list. So its order of
   preference is no protection by itself if a group that both ends have can be broken during the
   handshake, and each group counts that the handshake can otherwise use.
-* The public defaults do not rule out a key exchange over a curve of 256 bits alone: a
-  server without the hybrid and P-384 gets one. Check the group where that
-  matters, or narrow the policy with `no_256_bit_key_exchange`. X25519 and P-256 have no
-  date at which they go. Each stays while servers that programs need have nothing better, and
-  goes once there is good reason to hold it for broken, whatever that costs.
+* The client keeps X25519 and P-256 for sites that refused an offer without
+  them. Use `no_256_bit_key_exchange` where possible. P-384 alone still leaves
+  recorded traffic exposed if that curve falls. Use `hybrid_only` to require ML-KEM.
 * There is no profile below the public one, for mail between servers either. Whether a
   mail that cannot be sent that way goes in plaintext is for the application to say.
 * In TLS 1.2 the client's list limits the curves of certificates as well. That is

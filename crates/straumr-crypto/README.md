@@ -1,5 +1,10 @@
 # straumr-crypto
 
+**Security review** - We have made no attempt at formal verification
+(machine-checked proofs in Lean, for example). The code has never been
+independently audited and never will be. We do rudimentary fuzzing with
+fuzzers in this repository.
+
 Pure-Rust cryptography of the straumr networking stack, with no C and no
 assembly files. `straumr-tls` builds TLS and X.509 on it, and it can be used
 alone.
@@ -9,9 +14,31 @@ secret. What is allowed, and whom to trust, is for the caller to decide.
 Versions, cipher suites, signature policies and certificates are in
 [`straumr-tls`](https://github.com/folknor/straumr/blob/main/crates/straumr-tls/README.md).
 
-**There has been no outside audit.** See
+See
 [Security](https://github.com/folknor/straumr/blob/main/docs/security.md) for
 what is tested and what is not.
+
+## Moving away from elliptic curves
+
+On 2026-12-30 ODNI, ONCD, NSA, CISA and NIST urged rapid migration off prime-field
+curves other than P-384 and P-521. NIST deprecates P-256 and Ed25519 now and
+disallows new protection with them after 2027-12-31. We read its rules as
+already excluding plain X25519 while allowing it alongside ML-KEM. P-384 is
+an interim choice. NIST deprecates it after 2028-12-31 and plans a general
+ban on quantum-vulnerable public-key algorithms after 2032-12-31.
+
+Straumr's public TLS client and server prefer X25519MLKEM768, then
+SecP384r1MLKEM1024, then P-384. The client sends the larger hybrid share
+only on retry by default. Only the client also offers plain X25519 and P-256.
+Calling `ClientPolicy::public().no_256_bit_key_exchange()` removes both and
+costs access to github.com, ghcr.io and directory.peppol.eu in our
+2026-12-31 tests. All three refused both hybrids and P-384 together.
+
+Without a hybrid, a later break of the curve could expose recorded traffic.
+Use `hybrid_only()` to require ML-KEM. This leaves signatures unchanged.
+Both public profiles still allow P-256 signatures. Private authentication
+defaults to P-384. Choose ML-DSA for new private trust anchors needed beyond
+2028. See [transition dates and primary sources](https://github.com/folknor/straumr/blob/main/docs/crypto-transition.md).
 
 ## What is here
 

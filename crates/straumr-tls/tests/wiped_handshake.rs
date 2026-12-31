@@ -11,7 +11,9 @@ use straumr_crypto::{
     ec::X25519PrivateKey,
     hash::{Sha256, sha256},
     kdf::{Salt, hkdf_extract},
-    mlkem::{KeySeeds, MlKem768DecapsKey, MlKem1024DecapsKey, SeedMaterial},
+    mlkem::{
+        EncapsulationRandomness, KeySeeds, MlKem768DecapsKey, MlKem1024DecapsKey, SeedMaterial,
+    },
     rng::{EntropySource, RngError},
 };
 use straumr_test_support::freed::{Freed, search};
@@ -44,11 +46,15 @@ impl EntropySource for Script {
 }
 
 // The handshake secret itself is never logged. Recompute the SHA-256
-// schedule up to that point from the two scripted X25519 keys.
+// schedule up to that point from the scripted X25519 keys and ML-KEM draws.
 fn handshake_secret() -> Vec<u8> {
     let client = X25519PrivateKey::from_bytes(&[CLIENT.0; 32]);
     let server = X25519PrivateKey::from_bytes(&[SERVER.0; 32]);
     let shared = client.diffie_hellman(&server.public_key()).unwrap();
+    let seeds = KeySeeds::import(SeedMaterial { d: &D, z: &Z });
+    let (_, ek) = MlKem768DecapsKey::from_seeds(&seeds);
+    let (_, kem) = ek.encapsulate_deterministic(EncapsulationRandomness(&[SERVER.0; 32]));
+    let shared = [&kem[..], &shared[..]].concat();
     let early = hkdf_extract::<Sha256>(Salt(&[0; 32]), &[0; 32]);
     let mut info = b"\x00\x20\x0dtls13 derived\x20".to_vec();
     info.extend_from_slice(&sha256(&[]));
@@ -81,7 +87,7 @@ fn exercise() {
             TLSv1_3,
             ClientPolicy::public()
                 .tls13_only()
-                .key_exchange_groups(&[NamedGroup::X25519])
+                .key_exchange_groups(&[NamedGroup::X25519MlKem768])
                 .cipher_suites(&[SupportedCipherSuite::Aes128GcmSha256]),
             5,
         ),
@@ -104,7 +110,7 @@ fn exercise() {
             assert_eq!(client.negotiated_version(), Some(version));
             assert_eq!(server.negotiated_version(), Some(version));
             if version == TLSv1_3 {
-                assert_eq!(client.negotiated_group(), Some(NamedGroup::X25519));
+                assert_eq!(client.negotiated_group(), Some(NamedGroup::X25519MlKem768));
                 assert_eq!(
                     client.negotiated_cipher_suite(),
                     Some(SupportedCipherSuite::Aes128GcmSha256)

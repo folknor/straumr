@@ -1,5 +1,10 @@
 # straumr-http-core
 
+**Security review** - We have made no attempt at formal verification
+(machine-checked proofs in Lean, for example). The code has never been
+independently audited and never will be. We do rudimentary fuzzing with
+fuzzers in this repository.
+
 Pure-Rust, sans-IO HTTP/1.1 and HTTP/2 protocol engines shared by `straumr-http`
 and `straumr-server`, with no `unsafe` code. If you want a ready-to-use HTTP
 client or server with I/O drivers, use `straumr-http` or `straumr-server`

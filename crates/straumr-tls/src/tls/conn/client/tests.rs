@@ -309,6 +309,7 @@ fn client_hello_is_well_formed() {
         ext::parse_supported_groups(sg, Message::ClientHello).unwrap(),
         [
             GroupCode::X25519MLKEM768,
+            GroupCode::SECP384R1MLKEM1024,
             GroupCode::SECP384R1,
             GroupCode::X25519,
             GroupCode::SECP256R1

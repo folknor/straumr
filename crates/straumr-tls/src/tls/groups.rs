@@ -98,16 +98,14 @@ group_rows!(groups);
 /// Each private policy starts with exactly one hybrid. Narrowing a policy
 /// cannot switch to the other one or permit a fallback.
 ///
-/// ML-KEM-1024 alone, as draft-becker-cnsa2-tls-profile has it, is not here: a private
-/// connection does not rest on ML-KEM alone.
+/// Each choice pairs ML-KEM with a curve.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PrivateExchange {
     /// For a peer that does not have the other, and for the least work. If a 256-bit curve
     /// gives no protection any more, the secret rests on ML-KEM-768 alone.
     X25519MlKem768,
-    /// The default. Its curve is P-384, which the private profile trusts for signatures too. Even
-    /// if 256-bit curves give no protection any more, both halves still count.
+    /// The default combines ML-KEM-1024 with P-384, also the private signature default.
     Secp384r1MlKem1024,
 }
 
@@ -131,21 +129,22 @@ impl NamedGroup {
     /// P-256 is here for TLS 1.2, where this list also limits the curves of
     /// certificates: without it a server that has only a P-256 certificate
     /// cannot be reached.
-    pub(crate) const CLIENT: [Self; 4] = [
-        Self::X25519MlKem768,
-        Self::Secp384r1,
+    pub(crate) const CLIENT: [Self; 5] = [
+        Self::SERVER[0],
+        Self::SERVER[1],
+        Self::SERVER[2],
         Self::X25519,
         Self::Secp256r1,
     ];
 
-    /// What a server accepts by default, best first. It does without P-256 on purpose, in
-    /// both versions, although RFC 9846 section 9.1 requires it in TLS 1.3 where no profile says
-    /// otherwise. X25519 alone is no stronger if 256-bit curves are in doubt. But of those there is
-    /// to be no more than peers need, and we know of no client in use that could agree on
-    /// P-256 alone. If one turns up, P-256 can come last in TLS 1.3. In TLS 1.2 that
-    /// is worse, since there the signature of the server does not cover the client's list. Its own
-    /// certificate may still have a P-256 key: that is up to the list of the client.
-    pub(crate) const SERVER: [Self; 3] = [Self::X25519MlKem768, Self::Secp384r1, Self::X25519];
+    /// Both public roles prefer the same hybrids and P-384. The server refuses
+    /// standalone 256-bit curves even in TLS 1.2, where its signature does not
+    /// cover the client's list. Certificate keys follow the client's offer.
+    pub(crate) const SERVER: [Self; 3] = [
+        Self::X25519MlKem768,
+        Self::Secp384r1MlKem1024,
+        Self::Secp384r1,
+    ];
 
     /// Whether the secret rests on ML-KEM as well as on a curve.
     pub(crate) const fn is_hybrid(self) -> bool {
@@ -158,12 +157,6 @@ impl NamedGroup {
             Self::X25519 | Self::Secp256r1 => true,
             Self::X25519MlKem768 | Self::Secp384r1MlKem1024 | Self::Secp384r1 => false,
         }
-    }
-
-    /// Whether a client shares a key for the group in its first hello without
-    /// being told to, if it offers it at all.
-    const fn shared_by_default(self) -> bool {
-        !self.is_256_bit_curve()
     }
 
     /// Whether TLS 1.2 has the group.
@@ -194,12 +187,14 @@ impl NamedGroup {
 /// shares for by default, in the order of the offer (RFC 8446 section 4.2.8). A policy can
 /// leave some of them out.
 ///
-/// These are the hybrids and P-384. A server
-/// may take any share it gets, so one for a standalone 256-bit curve would invite
-/// it to use that curve. Only an offer without any of them shares its first
-/// group.
+/// Defer the larger hybrid to a retry when we already send the smaller one.
+/// Never invite selection of a standalone 256-bit curve beside a stronger group.
 pub(crate) fn first_shares(offer: &[NamedGroup]) -> Vec<NamedGroup> {
-    let mut shares = filtered(offer, NamedGroup::shared_by_default);
+    use NamedGroup::{Secp384r1MlKem1024, X25519MlKem768};
+    let defer_large = offer.contains(&X25519MlKem768);
+    let mut shares = filtered(offer, |g| {
+        !g.is_256_bit_curve() && !(defer_large && g == Secp384r1MlKem1024)
+    });
     if shares.is_empty() {
         shares.extend(offer.first());
     }
@@ -261,12 +256,21 @@ mod tests {
     #[test]
     fn each_role_has_its_own_defaults() {
         let client = NamedGroup::CLIENT;
-        assert_eq!(client, [X25519MlKem768, Secp384r1, X25519, Secp256r1]);
-        assert_eq!(first_shares(&client), client[..2]);
+        assert_eq!(
+            client,
+            [
+                X25519MlKem768,
+                Secp384r1MlKem1024,
+                Secp384r1,
+                X25519,
+                Secp256r1
+            ]
+        );
+        assert_eq!(first_shares(&client), [X25519MlKem768, Secp384r1]);
         assert_eq!(in_tls12(&client), [Secp384r1, X25519, Secp256r1]);
         let server = NamedGroup::SERVER;
-        assert_eq!(server, [X25519MlKem768, Secp384r1, X25519]);
-        assert_eq!(in_tls12(&server), [Secp384r1, X25519]);
+        assert_eq!(server, [X25519MlKem768, Secp384r1MlKem1024, Secp384r1]);
+        assert_eq!(in_tls12(&server), [Secp384r1]);
     }
 
     /// Every way to order any of the groups.
@@ -296,6 +300,9 @@ mod tests {
             let preferred = [X25519MlKem768, Secp384r1MlKem1024, Secp384r1];
             let mut expected = offer.clone();
             expected.retain(|group| preferred.contains(group));
+            if expected.contains(&X25519MlKem768) {
+                expected.retain(|g| *g != Secp384r1MlKem1024);
+            }
             if expected.is_empty() {
                 expected.push(offer[0]);
             }

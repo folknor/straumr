@@ -1,5 +1,10 @@
 # straumr-ws
 
+**Security review** - We have made no attempt at formal verification
+(machine-checked proofs in Lean, for example). The code has never been
+independently audited and never will be. We do rudimentary fuzzing with
+fuzzers in this repository.
+
 WebSocket (RFC 6455) for clients and servers in pure Rust: a sans-IO engine
 (`Connection`), a blocking driver over `BoundedIo`, and a Tokio driver.
 

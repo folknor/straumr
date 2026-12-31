@@ -131,13 +131,14 @@ impl AlpnName {
         mut groups: impl Iterator<Item = NamedGroup>,
         mut suites: impl Iterator<Item = SupportedCipherSuite>,
     ) -> Result<(), ConfigError> {
-        let missing_p256 = !groups.any(|g| g == NamedGroup::Secp256r1);
+        let missing_curve =
+            !groups.any(|g| matches!(g, NamedGroup::Secp256r1 | NamedGroup::Secp384r1));
         let baseline = SupportedCipherSuite::EcdheRsaAes128GcmSha256;
         let missing_suite = !suites.any(|s| s == baseline);
         Err(ConfigError::Http2Baseline(
-            match (missing_p256, missing_suite) {
+            match (missing_curve, missing_suite) {
                 (true, true) => Http2Baseline::Both,
-                (true, false) => Http2Baseline::P256,
+                (true, false) => Http2Baseline::Curve,
                 (false, true) => Http2Baseline::Suite,
                 (false, false) => return Ok(()),
             },

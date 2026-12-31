@@ -1,11 +1,38 @@
 # straumr-server
 
+**Security review** - We have made no attempt at formal verification
+(machine-checked proofs in Lean, for example). The code has never been
+independently audited and never will be. We do rudimentary fuzzing with
+fuzzers in this repository.
+
 A pure-Rust HTTP server built on the sans-IO core of `straumr-http-core`. The
 small server speaks HTTP/1.1, the `web` layer HTTP/1.1 and HTTP/2.
 The default build gives you the router and a small blocking callback server.
 Optional features add the `web` application layer (routing, streaming bodies,
 middleware, SSE, and upgrades on plain threads or Tokio), TLS, request/response
 formats, static files, compression, and a loopback test stub.
+
+## Moving away from elliptic curves
+
+On 2026-12-30 ODNI, ONCD, NSA, CISA and NIST urged rapid migration off prime-field
+curves other than P-384 and P-521. NIST deprecates P-256 and Ed25519 now and
+disallows new protection with them after 2027-12-31. We read its rules as
+already excluding plain X25519 while allowing it alongside ML-KEM. P-384 is
+an interim choice. NIST deprecates it after 2028-12-31 and plans a general
+ban on quantum-vulnerable public-key algorithms after 2032-12-31.
+
+Straumr's public TLS client and server prefer X25519MLKEM768, then
+SecP384r1MLKEM1024, then P-384. The client sends the larger hybrid share
+only on retry by default. Only the client also offers plain X25519 and P-256.
+Calling `ClientPolicy::public().no_256_bit_key_exchange()` removes both and
+costs access to github.com, ghcr.io and directory.peppol.eu in our
+2026-12-31 tests. All three refused both hybrids and P-384 together.
+
+Without a hybrid, a later break of the curve could expose recorded traffic.
+Use `hybrid_only()` to require ML-KEM. This leaves signatures unchanged.
+Both public profiles still allow P-256 signatures. Private authentication
+defaults to P-384. Choose ML-DSA for new private trust anchors needed beyond
+2028. See [transition dates and primary sources](https://github.com/folknor/straumr/blob/main/docs/crypto-transition.md).
 
 ## Features
 
@@ -391,8 +418,8 @@ certificates, take an `acceptor.snapshot()` first and hand the changed
 configuration to `acceptor.replace`, which refuses it if somebody else has
 changed the acceptor meanwhile. Without such a replacement,
 `Acceptor::private` restricts connections to TLS 1.3 with `SecP384r1MLKEM1024`
-and P-384 certificates (matching `straumr_tls::tls::ClientPolicy::private()`, while
-a client with the public profile cannot connect),
+and P-384 certificates (matching `straumr_tls::tls::ClientPolicy::private()`, and
+public clients can connect after a retry),
 and `Acceptor::with_config` accepts a custom `ServerConfig` for client
 certificates or custom policies. Handlers read negotiated TLS details from
 `request.info().tls` or `Context::tls()`.

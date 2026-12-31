@@ -376,11 +376,11 @@ fn tls_handshake(args: &mut Args, report: &mut Report, markers: &Markers) -> Out
     let version = ProtocolVersion::TLSv1_2;
     let client = client_config(&identity, ClientPolicy::public().cipher_suites(&offer))?;
     // The server keeps its own suite list and order: which suite it picks
-    // from the offer is the question. The group is X25519, so that the cost does
+    // from the offer is the question. The group is P-384, so that the cost does
     // not follow the server's default.
     let policy = ServerPolicy::public()
         .versions(&[version])
-        .key_exchange_groups(&[NamedGroup::X25519]);
+        .key_exchange_groups(&[NamedGroup::Secp384r1]);
     let server = server_config(&identity, policy)?;
     report.describe(field::ORDER, order.as_str());
     report.describe(
@@ -434,7 +434,7 @@ const SHARES: &[(&str, &[NamedGroup])] = &[
 const ACCEPTED: &[(&str, NamedGroup)] = &[
     ("hybrid", NamedGroup::X25519MlKem768),
     ("p384", NamedGroup::Secp384r1),
-    ("x25519", NamedGroup::X25519),
+    ("secp384r1mlkem1024", NamedGroup::Secp384r1MlKem1024),
 ];
 
 fn tls_key_exchange(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {

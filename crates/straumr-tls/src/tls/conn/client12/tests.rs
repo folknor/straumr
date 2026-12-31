@@ -885,6 +885,8 @@ fn tls12_h2_requires_the_baseline_in_the_offer() {
     let x = GroupCode::X25519;
     for (suites, groups, accepted) in [
         (&[chosen, baseline][..], &[x, p256][..], true),
+        (&[chosen, baseline], &[GroupCode::SECP384R1], true),
+        (&[chosen], &[GroupCode::SECP384R1], false),
         (&[chosen, baseline], &[x], false),
         (&[chosen], &[x, p256], false),
     ] {

@@ -1,5 +1,10 @@
 # straumr-http
 
+**Security review** - We have made no attempt at formal verification
+(machine-checked proofs in Lean, for example). The code has never been
+independently audited and never will be. We do rudimentary fuzzing with
+fuzzers in this repository.
+
 Pure-Rust pooled HTTP/1.1 and HTTP/2 client built on `straumr-http-core` and
 `straumr-tls`, with blocking and optional Tokio drivers.
 
@@ -9,6 +14,28 @@ The default client speaks HTTP/1.1 over plain TCP or authenticated TLS. Set
 HTTP/1.1 to `http` servers, so one client can talk to both.
 Neither driver consults proxy settings (pair with `straumr-proxy` for that), and
 neither makes a request again unless `Config::replay` or `Request::replay` asks for it.
+
+## Moving away from elliptic curves
+
+On 2026-12-30 ODNI, ONCD, NSA, CISA and NIST urged rapid migration off prime-field
+curves other than P-384 and P-521. NIST deprecates P-256 and Ed25519 now and
+disallows new protection with them after 2027-12-31. We read its rules as
+already excluding plain X25519 while allowing it alongside ML-KEM. P-384 is
+an interim choice. NIST deprecates it after 2028-12-31 and plans a general
+ban on quantum-vulnerable public-key algorithms after 2032-12-31.
+
+Straumr's public TLS client and server prefer X25519MLKEM768, then
+SecP384r1MLKEM1024, then P-384. The client sends the larger hybrid share
+only on retry by default. Only the client also offers plain X25519 and P-256.
+Calling `ClientPolicy::public().no_256_bit_key_exchange()` removes both and
+costs access to github.com, ghcr.io and directory.peppol.eu in our
+2026-12-31 tests. All three refused both hybrids and P-384 together.
+
+Without a hybrid, a later break of the curve could expose recorded traffic.
+Use `hybrid_only()` to require ML-KEM. This leaves signatures unchanged.
+Both public profiles still allow P-256 signatures. Private authentication
+defaults to P-384. Choose ML-DSA for new private trust anchors needed beyond
+2028. See [transition dates and primary sources](https://github.com/folknor/straumr/blob/main/docs/crypto-transition.md).
 
 ## Quick start
 
@@ -88,6 +115,11 @@ Either driver alone exposes the socket and TLS APIs. The sans-IO protocol
 engines live in `straumr-http-core`.
 
 ## Configuration and TLS
+
+Pass the narrowed client policy to `TlsPolicy::with_client_policy`.
+With HTTP/2 and TLS 1.2, `no_256_bit_key_exchange()` substitutes P-384
+for the P-256 required by RFC 9113 section 9.2.2. The client still requires
+`TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256`.
 
 Limit constructors, protocol setters and address insertion return an
 `InvalidSetting` for invalid input. A failed update leaves the old setting

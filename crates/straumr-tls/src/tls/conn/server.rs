@@ -86,7 +86,7 @@ impl ServerConfig {
     #[cfg(test)]
     pub(crate) fn from_key(cert_chain: Vec<Vec<u8>>, key: SigningKey) -> Self {
         let identity = crate::tls::opts::EngineIdentity::from_key(cert_chain, key);
-        let plan = ServerPlan::of_defaults(crate::tls::Versions::Tls13);
+        let plan = ServerPlan::for_engine_tests(crate::tls::Versions::Tls13);
         Self::new(Arc::default(), Arc::new(identity), &plan, None, Vec::new())
     }
 

@@ -826,7 +826,7 @@ mod tests {
         let narrow = policy
             .with_client_policy(ClientPolicy::public().no_256_bit_key_exchange())
             .unwrap();
-        assert!(block_on(narrow.config("a.test", &[b"h2"])).is_err());
+        assert!(block_on(narrow.config("a.test", &[b"h2"])).is_ok());
         assert!(block_on(narrow.config("a.test", &[])).is_ok());
     }
 
@@ -1004,12 +1004,13 @@ mod tests {
         let config =
             |policy: &TlsPolicy| futures_lite::future::block_on(policy.config("a.test", &[b"h2"]));
         let roots = || TlsPolicy::with_trust(a_root());
-        let hybrid = [NamedGroup::X25519MlKem768];
+        let public = ClientPolicy::public().offer().unwrap();
+        let hybrid = [NamedGroup::X25519MlKem768, NamedGroup::Secp384r1MlKem1024];
         for policy in [
             roots(),
             TlsPolicy::with_trust(Trust::dangerously_accept_invalid_certificates()),
         ] {
-            assert_eq!(config(&policy).unwrap().offer().groups.len(), 4);
+            assert_eq!(config(&policy).unwrap().offer().groups, public.groups);
             let narrow = policy
                 .with_client_policy(ClientPolicy::public().hybrid_only())
                 .unwrap();
@@ -1021,7 +1022,7 @@ mod tests {
             || {
                 let policy =
                     TlsPolicy::with_trust(Trust::system(&straumr_test_support::test_trust!([])));
-                assert_eq!(config(&policy).unwrap().offer().groups.len(), 4);
+                assert_eq!(config(&policy).unwrap().offer().groups, public.groups);
                 let narrow = policy
                     .with_client_policy(ClientPolicy::public().hybrid_only())
                     .unwrap();

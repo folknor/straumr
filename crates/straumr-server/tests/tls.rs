@@ -539,7 +539,7 @@ fn a_retry_is_reported_and_p256_alone_is_refused() {
     }
 }
 
-/// The private profile at both ends of every listener, and nothing for the public one.
+/// Private listeners accept public clients after a retry for the larger hybrid.
 #[test]
 fn a_private_acceptor_serves_private_clients() {
     use straumr_tls::tls::{Error, NamedGroup};
@@ -550,9 +550,12 @@ fn a_private_acceptor_serves_private_clients() {
         let mut s = connect(server.addr, ours).unwrap();
         assert!(ask(&mut s).contains("group=SecP384r1MLKEM1024 "));
         let classic = [NamedGroup::Secp384r1, NamedGroup::X25519];
+        for policy in [ClientPolicy::public(), ClientPolicy::public().hybrid_only()] {
+            let mut peer = connect(server.addr, support::trusting(policy, &id)).unwrap();
+            assert!(ask(&mut peer).contains("group=SecP384r1MLKEM1024(retried) "));
+        }
         for policy in [
-            ClientPolicy::public(),
-            ClientPolicy::public().hybrid_only(),
+            ClientPolicy::public().key_exchange_groups(&[NamedGroup::X25519MlKem768]),
             only(TLSv1_2),
             only(TLSv1_3).key_exchange_groups(&classic),
         ] {
