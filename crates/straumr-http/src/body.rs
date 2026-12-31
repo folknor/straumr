@@ -84,11 +84,10 @@ impl Content {
     pub(crate) fn open(self) -> Option<Producer> {
         Some(Producer(match self {
             Self::Bytes(b) if !b.is_empty() => Producing::Bytes(Cursor::new(b)),
-            Self::Stream(source, n) => Producing::Stream(Checked {
+            Self::Stream(source, n) => Producing::Stream(Checked::new(
                 source,
-                left: n.map(std::num::NonZeroU64::get),
-                last: None,
-            }),
+                n.map(std::num::NonZeroU64::get),
+            )),
             _ => return None,
         }))
     }
@@ -215,11 +214,7 @@ impl Body {
         match self.source {
             Source::Bytes(bytes) => Ok(Content::Bytes(bytes)),
             Source::Stream(source, Some(0)) => {
-                let mut reader = Checked {
-                    source,
-                    left: Some(0),
-                    last: None,
-                };
+                let mut reader = Checked::new(source, Some(0));
                 reader.read(&mut [0]).await.map_err(Error::request_body)?;
                 Ok(Content::VerifiedEmpty)
             }
@@ -232,11 +227,7 @@ impl Body {
     pub(crate) fn open(self) -> Reader {
         match self.source {
             Source::Bytes(b) => Box::new(Cursor::new(b)),
-            Source::Stream(source, length) => Box::new(Checked {
-                source,
-                left: length,
-                last: None,
-            }),
+            Source::Stream(source, length) => Box::new(Checked::new(source, length)),
         }
     }
     pub(crate) fn is_empty(&self) -> bool {
@@ -330,6 +321,7 @@ impl Pipe {
 
     fn poll(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
         use futures_lite::Stream;
+        // After a failure `Checked` asks no more.
         if self.finished.is_some() {
             return Poll::Ready(Ok(0));
         }
@@ -476,6 +468,19 @@ struct Checked {
     source: Reader,
     left: Option<u64>,
     last: Option<u8>,
+    /// How it failed. A source that has given an error can say next that it has ended, and a
+    /// body that is cut short must never look whole.
+    failed: Option<io::ErrorKind>,
+}
+impl Checked {
+    fn new(source: Reader, left: Option<u64>) -> Self {
+        Self {
+            source,
+            left,
+            last: None,
+            failed: None,
+        }
+    }
 }
 impl AsyncRead for Checked {
     fn poll_read(
@@ -486,6 +491,22 @@ impl AsyncRead for Checked {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
+        if let Some(kind) = self.failed {
+            return Poll::Ready(Err(kind.into()));
+        }
+        // It stays if the source panics.
+        self.failed = Some(io::ErrorKind::BrokenPipe);
+        let read = self.poll_checked(cx, buf);
+        self.failed = match &read {
+            // An interrupted read is made again.
+            Poll::Ready(Err(e)) if e.kind() != io::ErrorKind::Interrupted => Some(e.kind()),
+            _ => None,
+        };
+        read
+    }
+}
+impl Checked {
+    fn poll_checked(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
         // Do not put the last promised byte on the wire until EOF has
         // confirmed the length. Otherwise a fast final could mask an
         // overlong file, including a file embedded in a multipart body.
@@ -715,6 +736,95 @@ mod stream_tests {
                 }
             }
         });
+    }
+
+    /// Whatever the source says after its error, and whether the length was given or not.
+    #[test]
+    fn a_body_that_has_failed_never_ends_well() {
+        struct Fails(u8);
+        impl Fails {
+            fn next(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.0 += 1;
+                match self.0 {
+                    1 => {
+                        buf[0] = 7;
+                        Ok(1)
+                    }
+                    2 => Err(io::ErrorKind::PermissionDenied.into()),
+                    _ => Ok(0),
+                }
+            }
+        }
+        impl AsyncRead for Fails {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                buf: &mut [u8],
+            ) -> Poll<io::Result<usize>> {
+                Poll::Ready(self.next(buf))
+            }
+        }
+        #[cfg(feature = "blocking")]
+        impl io::Read for Fails {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.next(buf)
+            }
+        }
+        let fails = |mut body: Reader, kind| {
+            let mut bytes = Vec::new();
+            for _ in 0..3 {
+                let read = block_on(body.read_to_end(&mut bytes));
+                assert_eq!(read.unwrap_err().kind(), kind);
+            }
+            bytes
+        };
+        for length in [None, Some(1), Some(2)] {
+            let chunks = || {
+                let bytes = Ok(Bytes::from_static(&[7]));
+                futures_lite::stream::iter([bytes, Err(io::ErrorKind::PermissionDenied.into())])
+            };
+            for body in [
+                Body::stream(Fails(0), length),
+                Body::chunks(chunks(), length),
+                #[cfg(feature = "blocking")]
+                Body::reader(Fails(0), length),
+                #[cfg(feature = "blocking")]
+                Multipart::new()
+                    .part("a", None, "a/b", Body::reader(Fails(0), length))
+                    .finish()
+                    .unwrap()
+                    .0,
+            ] {
+                fails(body.open(), io::ErrorKind::PermissionDenied);
+            }
+        }
+        // It is too long, and then there is no more.
+        for (bytes, length) in [("ab", 0), ("ab", 1)] {
+            let source = futures_lite::stream::iter(
+                bytes
+                    .bytes()
+                    .take(usize::try_from(length).unwrap() + 1)
+                    .map(|b| Ok(Bytes::from(vec![b]))),
+            );
+            let body = Body::chunks(source, Some(length)).open();
+            assert_eq!(fails(body, io::ErrorKind::InvalidData), b"");
+        }
+        // Nor does one end well whose reader has panicked.
+        struct Panics(bool);
+        impl AsyncRead for Panics {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                _: &mut [u8],
+            ) -> Poll<io::Result<usize>> {
+                assert!(std::mem::replace(&mut self.0, true), "reader");
+                Poll::Ready(Ok(0))
+            }
+        }
+        let mut body = Body::stream(Panics(false), None).open();
+        let read = std::panic::AssertUnwindSafe(|| block_on(body.read(&mut [0])));
+        assert!(std::panic::catch_unwind(read).is_err());
+        fails(body, io::ErrorKind::BrokenPipe);
     }
 
     #[test]
