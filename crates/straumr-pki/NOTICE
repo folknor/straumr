@@ -9,6 +9,26 @@ tests/ and testdata/, of which this file names parts, are in the repository and
 not in the published package. Everything it names under src/ is in both, unit
 tests included.
 
+Unix bundle files and directories in src/roots/installed/plan.rs. The original
+change named both sources without revisions. The lists were checked against
+these commits:
+
+  https://github.com/golang/go commit 7b2881024c95a11ddb86663a616340aa3a88b67f
+  (go1.27.4), src/crypto/x509/root_linux.go and root_bsd.go.
+  Copyright 2015 The Go Authors. All rights reserved. The license text itself
+  says: Copyright 2009 The Go Authors. BSD-3-Clause, see
+  LICENSES/Go-BSD-3-Clause.
+
+  https://github.com/rustls/openssl-probe commit
+  f5964f9e8994251dea150d3e82fcabca8433731c (0.2.2), src/lib.rs.
+  Copyright (c) 2014 Alex Crichton. MIT OR Apache-2.0, used under MIT,
+  see LICENSES/openssl-probe-MIT.
+
+UNIX_FILES and UNIX_DIRS combine the Linux and BSD paths shared by both
+sources in Go order, dropping duplicates and revising the platform comments.
+The Arch bundle /etc/ca-certificates/extracted/tls-ca-bundle.pem was already
+in straumr. Only the lists and annotations are adapted. The loader is ours.
+
 CryptoAPI calls in src/system/windows/binding.rs adapted from
 https://github.com/rustls/rustls-platform-verifier 0.7.1, commit
 252e25161a91af476cbea620e29d277592d27ec7, src/verification/windows.rs.

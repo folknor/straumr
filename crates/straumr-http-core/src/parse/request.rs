@@ -446,7 +446,9 @@ impl<'a> RequestMessage<'a> {
             .and_then(|s| std::str::from_utf8(s.of(self.head)).ok())
     }
 
-    /// Effective authority when it denotes a concrete endpoint.
+    /// The effective [`Authority`](crate::Authority), which can be forwarded
+    /// even with an empty port. For an endpoint to connect to, see
+    /// [`WebAuthority`](crate::grammar::WebAuthority).
     pub fn authority(&self) -> Option<crate::Authority<'a>> {
         crate::Authority::parse(self.host()?)
     }
