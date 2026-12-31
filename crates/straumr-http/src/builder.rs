@@ -190,7 +190,7 @@ mod tests {
             (
                 client
                     .post(URL)
-                    .multipart(Multipart::new().text("\n", "").text("a", "b")),
+                    .multipart(Multipart::new().text("\0", "").text("a", "b")),
                 BuildError::PartName,
             ),
         ] {
@@ -213,7 +213,7 @@ mod tests {
                 panic!("a part that nobody wants")
             }
         }
-        let form = Multipart::new().text("\n", "").text("a", Never);
+        let form = Multipart::new().text("\0", "").text("a", Never);
         let request = Request::get(URL).unwrap().multipart(form);
         assert_eq!(why(&request.unwrap_err()), Some(&BuildError::PartName));
     }

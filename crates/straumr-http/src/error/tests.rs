@@ -173,9 +173,9 @@ fn a_request_that_could_not_be_made_was_not_sent() {
         invalid(get().json(&Unserialisable), Why::Json),
         invalid(get().form(&Unserialisable), Why::Form),
         invalid(get().range(2, Some(1)), Why::Range),
-        part(form().text("\n", ""), Why::PartName),
+        part(form().text("\0", ""), Why::PartName),
         part(
-            form().part("a", Some("\n"), "a/b", Body::empty()),
+            form().part("a", Some("\0"), "a/b", Body::empty()),
             Why::PartName,
         ),
         part(form().part("a", None, "\n", Body::empty()), Why::PartType),
@@ -184,7 +184,7 @@ fn a_request_that_could_not_be_made_was_not_sent() {
             form()
                 .text("a", "b")
                 .part("a", None, "\n", Body::empty())
-                .text("\n", ""),
+                .text("\0", ""),
             Why::PartType,
         ),
         invalid(

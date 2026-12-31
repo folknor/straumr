@@ -543,7 +543,7 @@ const WORDS: &[&[u8]] = &[
     b"; name=a",
     b"; filename=b",
     b"; filename*=UTF-8''c",
-    b"; x=\"a;b\\\"c\"",
+    b"; x=\"a;b\\\"",
     b";;",
     b"\"",
     b"\\",
@@ -572,7 +572,7 @@ fn seeds() -> Vec<Seed> {
     let headers = |lines: &str| format!("--b\r\n{lines}\r\n\r\nabc\r\n--b--");
     let several = format!(
         "{}\r\n{}\r\n{}\r\n--b\r\nContent-Type: image/png\r\nContent-Transfer-Encoding: 8BIT\r\n\
-         content-disposition: Form-Data ;; x=\"a;b\\\"c\"; NAME=\"\\f\u{e5}\"; filename*=UTF-8''c; \
+         content-disposition: Form-Data ;; x=\"a;b%22\\\"; NAME=\"\\f\u{e5}\"; filename*=UTF-8''c; \
          filename=\"../a b\";\r\n\r\n%\r\r\n--\r\n--bX\r\n--b-\r\n{}\r\n{}\r\n--b--\r\n",
         part("bl\u{e5}"),
         part(""),
@@ -747,6 +747,12 @@ fn seeds() -> Vec<Seed> {
             "text behind a quote",
             &[],
             &headers("Content-Disposition: form-data; name=\"a\"b"),
+            malformed,
+        ),
+        seed(
+            "a backslash before a quote",
+            &[],
+            &headers("Content-Disposition: form-data; name=\"a\\\"b\""),
             malformed,
         ),
         seed(

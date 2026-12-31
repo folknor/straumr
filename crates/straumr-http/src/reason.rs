@@ -49,7 +49,7 @@ reasons! { BuildError {
         Query => "the query cannot be serialised",
         Form => "the form cannot be serialised",
         Json => "the JSON body cannot be serialised",
-        PartName => "a name in the multipart form has a control character",
+        PartName => "a name in the multipart form has a control character that is no line break",
         PartType => "a content type in the multipart form is not a valid header value",
         /// The entity tag of a resumed download is not a strong one in quotes.
         EntityTag => "the entity tag is not a strong one",

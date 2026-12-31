@@ -45,7 +45,7 @@ pub(super) fn declared(body: &Body, format: BodyFormat) -> Result<Vec<(&str, Str
         BodyFormat::Form => is("application", "x-www-form-urlencoded"),
         BodyFormat::Multipart => is("multipart", "form-data"),
     };
-    let parameters = parse_params(rest, format == BodyFormat::Multipart)
+    let parameters = parse_params(rest, format == BodyFormat::Multipart, Backslash::Escape)
         .ok_or_else(|| refused(FieldError::Malformed))?;
     if !fits {
         return Err(refused(FieldError::Unsupported));
@@ -64,16 +64,31 @@ fn split(field: &str) -> Option<(&str, &str, &str)> {
 /// Whether this is a media type (RFC 9110 section 8.3.1), its parameters included.
 #[cfg(feature = "files")]
 pub(super) fn is_media_type(field: &str) -> bool {
-    split(field).is_some_and(|(_, _, rest)| parse_params(rest, false).is_some())
+    split(field).is_some_and(|(_, _, rest)| parse_params(rest, false, Backslash::Escape).is_some())
 }
 
-/// The parameters behind a type or a disposition, from the first semicolon on. A name
-/// can be there twice. Empty ones are allowed and left out (RFC 9110 section 5.6.6).
-#[cfg(feature = "multipart")]
-pub(super) fn params(rest: &str) -> Option<Vec<(&str, String)>> {
-    parse_params(rest, true)
+/// What a backslash between quotes is.
+#[derive(Clone, Copy)]
+enum Backslash {
+    /// It has the next character stand for itself (RFC 9110 section 5.6.4).
+    Escape,
+    /// A character as any other. So browsers mean it in a form, where a quote is `%22`.
+    #[cfg(feature = "multipart")]
+    Itself,
 }
-fn parse_params(mut rest: &str, retain: bool) -> Option<Vec<(&str, String)>> {
+
+/// The parameters behind the disposition of a part of a form, from the first semicolon on. A name
+/// can be there twice. Empty ones are allowed and left out.
+#[cfg(feature = "multipart")]
+pub(super) fn form_params(rest: &str) -> Option<Vec<(&str, String)>> {
+    parse_params(rest, true, Backslash::Itself)
+}
+/// Of a media type, empty ones are left out as well (RFC 9110 section 5.6.6).
+fn parse_params(
+    mut rest: &str,
+    retain: bool,
+    backslash: Backslash,
+) -> Option<Vec<(&str, String)>> {
     let mut pairs = Vec::new();
     loop {
         rest = rest.trim_ascii_start();
@@ -92,10 +107,10 @@ fn parse_params(mut rest: &str, retain: bool) -> Option<Vec<(&str, String)>> {
             let mut text = String::new();
             let mut chars = quoted.chars();
             loop {
-                match chars.next()? {
-                    '"' => break,
-                    '\\' => text.push(chars.next()?),
-                    c => text.push(c),
+                match (chars.next()?, backslash) {
+                    ('"', _) => break,
+                    ('\\', Backslash::Escape) => text.push(chars.next()?),
+                    (c, _) => text.push(c),
                 }
             }
             (text, chars.as_str())

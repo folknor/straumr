@@ -261,6 +261,9 @@ breaking: raise the requirements on all straumr crates together.
   said only that the input had ended. A `TimedSocket` told it already.
 - **straumr-proxy**: `drive` ends the handshake for the same reason, with the error of the system. It gave `Progress::NotReady`. `Error::is_timeout` of
   **straumr-ws** is false for such an error.
+- **straumr-http**, **straumr-server**: **Breaking change**: `Multipart` writes names and file names as browsers do, by the HTML standard: `"` as `%22`, CR as `%0D`, LF as `%0A`, and a
+  backslash as it is. It wrote a backslash before quotes and backslashes, and a server that does not know that could take a part of a name for further parameters. Line breaks in a
+  name were refused. The server reads a backslash in a name as itself too, where it left it out or refused the form. It does not decode `%22`.
 - **straumr-http**: The reader of a request `Body` that has failed fails again if it is asked once more. It could say that the body had ended.
 - **straumr-time**, **straumr-ws**: A blocking read that went on after a timer, and was then stopped by output that TLS still owed, keeps what was left of its
   read timeout. It started over, so a peer that took nothing for a while could stretch it.

@@ -216,16 +216,13 @@ fn disposition(value: &str) -> Option<(String, Option<String>)> {
     }
     // One slot for each semicolon that is not between quotes.
     let mut slots = vec![String::new()];
-    let (mut quoted, mut escaped) = (false, false);
+    let mut quoted = false;
     for c in rest.chars() {
         if c == ';' && !quoted {
             slots.push(String::new());
             continue;
         }
-        if c == '"' && !escaped {
-            quoted = !quoted;
-        }
-        escaped = quoted && c == '\\' && !escaped;
+        quoted ^= c == '"';
         slots.last_mut()?.push(c);
     }
     if quoted {
@@ -256,24 +253,11 @@ fn disposition(value: &str) -> Option<(String, Option<String>)> {
     (!name.is_empty()).then(|| (name.clone(), files.pop()))
 }
 
-/// What is between two quotes that are the first and the last character.
+/// What is between two quotes that are the first and the last character. By the HTML standard
+/// nothing in there is an escape but `%22`, `%0D` and `%0A`, which can also mean themselves.
 fn unquoted(value: &str) -> Option<String> {
     let inner = value.strip_prefix('"')?.strip_suffix('"')?;
-    let mut text = String::new();
-    let mut escaped = false;
-    for c in inner.chars() {
-        match c {
-            _ if escaped => escaped = false,
-            '\\' => {
-                escaped = true;
-                continue;
-            }
-            '"' => return None,
-            _ => {}
-        }
-        text.push(c);
-    }
-    (!escaped).then_some(text)
+    (!inner.contains('"')).then(|| inner.to_owned())
 }
 
 /// RFC 2046 section 5.1.1.

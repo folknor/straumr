@@ -559,6 +559,11 @@ impl Checked {
 /// Its methods do not fail. The first part that cannot be sent takes the place of all
 /// others, and [`Request::multipart`] returns the error, which is about a request
 /// that was never sent, as those of [`Request`].
+///
+/// Names and file names are written as browsers do it, by the HTML standard: `"` is `%22`,
+/// CR is `%0D` and LF is `%0A`, and nothing else is escaped, neither a backslash nor `%` itself. So a
+/// server cannot tell `"` from `%22`. Every line break in a name, though not in a file name, becomes
+/// CR LF first. Any other control character is a mistake.
 #[must_use]
 pub struct Multipart {
     entropy: Arc<dyn EntropySource>,
@@ -606,14 +611,24 @@ impl Multipart {
         self
     }
     fn head(name: &str, filename: Option<&str>, mime: &str) -> Result<String> {
+        // A server that knows no escapes would take a quote behind a backslash for the end of
+        // the name, and what follows for parameters.
         fn quote(s: &str) -> Result<String> {
-            if s.chars().any(char::is_control) {
+            if s.chars()
+                .any(|c| c.is_control() && !matches!(c, '\r' | '\n'))
+            {
                 return Err(Unbuilt::Invalid(BuildError::PartName).into());
             }
-            Ok(s.replace('\\', "\\\\").replace('"', "\\\""))
+            Ok(s.replace('"', "%22")
+                .replace('\r', "%0D")
+                .replace('\n', "%0A"))
         }
+        let name = name
+            .replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .replace('\n', "\r\n");
         HeaderValue::from_str(mime).map_err(|_| Unbuilt::Invalid(BuildError::PartType))?;
-        let mut head = format!("Content-Disposition: form-data; name=\"{}\"", quote(name)?);
+        let mut head = format!("Content-Disposition: form-data; name=\"{}\"", quote(&name)?);
         if let Some(file) = filename {
             head.push_str(&format!("; filename=\"{}\"", quote(file)?));
         }
@@ -825,6 +840,53 @@ mod stream_tests {
         let read = std::panic::AssertUnwindSafe(|| block_on(body.read(&mut [0])));
         assert!(std::panic::catch_unwind(read).is_err());
         fails(body, io::ErrorKind::BrokenPipe);
+    }
+
+    /// The multipart/form-data encoding algorithm of the HTML standard.
+    #[test]
+    fn the_names_of_parts_are_written_as_browsers_do_it() {
+        use straumr_test_support::multipart as plain;
+        for (name, sent, filename, file) in [
+            ("a", "a", "b.txt", "b.txt"),
+            (
+                "a\"; filename=\"x",
+                "a%22; filename=%22x",
+                "\"\"",
+                "%22%22",
+            ),
+            ("a\\", "a\\", "C:\\b\\", "C:\\b\\"),
+            ("a\\\"", "a\\%22", "%22%", "%22%"),
+            (
+                "a\nb\rc\r\nd\n\r",
+                "a%0D%0Ab%0D%0Ac%0D%0Ad%0D%0A%0D%0A",
+                "a\nb\rc\r\nd",
+                "a%0Ab%0Dc%0D%0Ad",
+            ),
+            ("bl\u{e5} b;c", "bl\u{e5} b;c", "", ""),
+        ] {
+            let (body, kind) = Multipart::new()
+                .part(name, Some(filename), "a/b", Body::bytes("data"))
+                .finish()
+                .unwrap();
+            let mut wire = Vec::new();
+            block_on(body.open().read_to_end(&mut wire)).unwrap();
+            let head = format!(
+                "\r\nContent-Disposition: form-data; name=\"{sent}\"; filename=\"{file}\"\r\nContent-Type: a/b\r\n\r\n"
+            );
+            let text = std::str::from_utf8(&wire).unwrap();
+            assert!(text.contains(&head), "{text}");
+            let limits = plain::Limits {
+                parts: 1,
+                header: 1000,
+                part: 1000,
+                total: 1000,
+            };
+            let boundary = kind.split_once("boundary=").unwrap().1;
+            let form = plain::read(&wire, boundary, limits, |_| Default::default());
+            assert_eq!((form.end, form.parts.len()), (plain::End::Good, 1));
+            assert_eq!(form.parts[0].head.name, sent);
+            assert_eq!(form.parts[0].head.filename.as_deref(), Some(file));
+        }
     }
 
     #[test]

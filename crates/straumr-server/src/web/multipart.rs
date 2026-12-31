@@ -43,6 +43,11 @@
 //! That includes `filename*`, which RFC 7578 forbids: nothing is ever taken from it, and a
 //! part that has it alone has no file name here.
 //!
+//! Between quotes everything up to the next quote is the name, a backslash too, as browsers send it by the
+//! HTML standard. They write a quote as `%22`, CR as `%0D` and LF as `%0A`, and `%` as it is, so
+//! `%22` can be either and is left as it came. A client that puts a backslash before a quote instead is
+//! refused in most cases, since what it means could as well be the end of the name.
+//!
 //! A form that is none is a [`BodyError::Content`], and one that is over a
 //! limit [`BodyError::MultipartLimit`]. A reader that has failed says so again, whether that
 //! was in a part or between two, and has let go of the body.
@@ -296,7 +301,7 @@ fn headers(data: &[u8], part: usize) -> Result<Head, BodyError> {
             if !kind.trim_ascii().eq_ignore_ascii_case("form-data") {
                 return Err(bad_disposition());
             }
-            for (k, v) in media::params(rest).ok_or_else(bad_disposition)? {
+            for (k, v) in media::form_params(rest).ok_or_else(bad_disposition)? {
                 if k.eq_ignore_ascii_case("name") {
                     if v.is_empty() || name.replace(v).is_some() {
                         return Err(bad_disposition());

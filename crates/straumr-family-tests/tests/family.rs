@@ -74,6 +74,19 @@ fn app() -> App {
         },
     );
     app.route(
+        straumr_http_core::Method::POST,
+        "/form",
+        BodyLimit(PAYLOAD.len() as u64),
+        |mut request| async move {
+            let mut form = request.multipart(Default::default()).unwrap();
+            let mut names = Vec::new();
+            while let Some(part) = form.next().await.unwrap() {
+                names.push((part.name.clone(), part.filename.clone()));
+            }
+            Response::text(straumr_http_core::FinalStatus::OK, &format!("{names:?}"))
+        },
+    );
+    app.route(
         straumr_http_core::Method::GET,
         "/ws",
         BodyLimit(0),
@@ -230,6 +243,27 @@ fn family_blocking_streaming() {
     }
     assert!(response.upload_complete());
     assert_eq!(data, PAYLOAD);
+    straumr_test_support::joined("server", patience(), server);
+}
+
+/// The server gives the names as they were sent, by the rules of HTML, and none of them is more
+/// than a name.
+#[test]
+fn family_form_names() {
+    let (address, roots, server) = blocking_origin();
+    let client = http::BlockingClient::try_new(client_config(roots, None)).unwrap();
+    let form = http::Multipart::new()
+        .text("a\"; filename=\"b", "1")
+        .part("a\\", Some("C:\\b\\"), "text/plain", Body::bytes("2"))
+        .part("a\nb", Some("%22\r\n"), "text/plain", Body::bytes("3"));
+    let request = Request::new(Method::POST, &format!("{}/form", url(address))).unwrap();
+    let response = client.send(request.multipart(form).unwrap()).unwrap();
+    let names = [
+        ("a%22; filename=%22b", None),
+        ("a\\", Some("C:\\b\\")),
+        ("a%0D%0Ab", Some("%22%0D%0A")),
+    ];
+    assert_eq!(response.text().unwrap(), format!("{names:?}"));
     straumr_test_support::joined("server", patience(), server);
 }
 

@@ -365,6 +365,16 @@ fn multipart_limits() {
             Some(("a", Some("d"))),
         ),
         ("Name=a; FileName=\"\"", Some(("a", Some("")))),
+        // As browsers write them.
+        (
+            "name=\"a\\\"; filename=\"C:\\b\\\"",
+            Some(("a\\", Some("C:\\b\\"))),
+        ),
+        (
+            "name=\"a%22; filename=%22x\"; filename=\"%0D%0A%\"",
+            Some(("a%22; filename=%22x", Some("%0D%0A%"))),
+        ),
+        ("name=\"a\\\"b\"", None),
         ("name*=UTF-8''b", None),
         ("name=a; NAME=b", None),
         ("name=a; name=\"\"", None),
@@ -430,7 +440,17 @@ fn multipart_matches_the_whole_body_reading() {
         part: limits.part.0,
         total: limits.total.0,
     };
-    for name in ["x", "!#$%&'*+-.^_\u{60}|~", "\"a;b\"", "a b", "a:b", ""] {
+    for name in [
+        "x",
+        "!#$%&'*+-.^_\u{60}|~",
+        "\"a;b\"",
+        "\"a\\\"",
+        "\"a\\\"b\"",
+        "\"%22\\b\"",
+        "a b",
+        "a:b",
+        "",
+    ] {
         let wire = format!(
             "--abc\r\nContent-Disposition: form-data; name={name}; filename=\"a;b\"\r\nContent-Type: text/plain\r\n\r\nhello\r\n--abc--\r\n"
         );
