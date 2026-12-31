@@ -406,11 +406,7 @@ async fn a_client_that_is_behind_gets_no_new_time_for_each_small_write() {
     fill(&mut stream);
 }
 /// Over TLS it is the socket below that tells, for a reply as for a takeover.
-#[cfg(all(
-    test,
-    feature = "tls",
-    any(target_os = "linux", target_os = "android")
-))]
+#[cfg(all(test, feature = "tls", any(target_os = "linux", target_os = "android")))]
 #[tokio::test]
 async fn a_tls_client_that_has_taken_everything_has_the_time_anew() {
     use crate::tls::{Acceptor, AsyncStream, Identity};

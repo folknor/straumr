@@ -419,7 +419,11 @@ mod tests {
                 };
                 let (of_200, _) = vary(crate::FinalStatus::OK, &[1; 512]);
                 let (of_304, reply) = vary(crate::FinalStatus::NOT_MODIFIED, b"");
-                assert_eq!((of_200, of_304), (varies, varies), "{offer} {field}: {value}");
+                assert_eq!(
+                    (of_200, of_304),
+                    (varies, varies),
+                    "{offer} {field}: {value}"
+                );
                 assert_eq!(reply.response().status(), 304);
                 assert!(reply.response().header_value("content-encoding") != Some(b"gzip"));
             }

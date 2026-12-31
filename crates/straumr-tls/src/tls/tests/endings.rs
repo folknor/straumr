@@ -174,7 +174,10 @@ fn a_tls12_client_that_leaves_early_can_read_the_answer() {
         Error::HandshakeCancelled.disposition(),
         crate::tls::Disposition::Failed
     );
-    assert_eq!(client.fatal_alert_outcome(), AlertOutcome::Suppressed(FAULT));
+    assert_eq!(
+        client.fatal_alert_outcome(),
+        AlertOutcome::Suppressed(FAULT)
+    );
     assert!(client.pop().is_empty(), "nothing follows a goodbye");
     assert!(!client.is_handshake_complete());
     is_over(&mut client);

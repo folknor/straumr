@@ -112,7 +112,10 @@ fn a_continue_expectation_that_means_nothing_is_not_forwarded() {
     };
     assert_eq!(values(b"100-continue", false), [b"100-continue"]);
     assert!(values(b"100-Continue", true).is_empty());
-    assert_eq!(values(b"a, 100-continue,b=\"x,y\"", true), [&b"a"[..], b"b=\"x,y\""]);
+    assert_eq!(
+        values(b"a, 100-continue,b=\"x,y\"", true),
+        [&b"a"[..], b"b=\"x,y\""]
+    );
     assert_eq!(values(b"a, b", true), [b"a, b"]);
 }
 

@@ -1,7 +1,7 @@
 //! Pure-Rust TLS 1.2 and 1.3 with X.509 path validation and a sans-IO core.
 //!
-//! The keys, the randomness and the DER that signatures here name are those of
-//! [`straumr_crypto`].
+//! The keys and the DER that signatures here name are those of [`straumr_crypto`], and the
+//! sources of randomness are those of [`entropy`].
 // `no_std` with an explicit `extern crate std`: the crate needs std (files,
 // threads, sockets) and does not build without it, but every std path is
 // spelled out rather than taken from the prelude.
@@ -20,6 +20,8 @@ mod locks;
 pub use known::known;
 pub mod signature_registry;
 pub use straumr_base::WithCauses;
+/// The sources of randomness, for those that a configuration takes and a signer is given.
+pub use straumr_base::entropy;
 /// The cryptography, for the keys and digests that this crate takes
 /// and returns.
 pub use straumr_crypto;

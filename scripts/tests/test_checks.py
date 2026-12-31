@@ -84,6 +84,44 @@ class Checks(unittest.TestCase):
             pkg = dict(name=name, dependencies=[dict(dep, name="libc"), dep])
             self.assertEqual(len(list(workspace.entropy_errors(pkg))), expected)
 
+    def test_dependencies_on_crypto_that_the_rules_find(self):
+        """What the rules mean. brokkr reads the graph itself, with the kinds of dependency as they are here."""
+        config = workspace.read(release.ROOT / "brokkr.toml")
+        rules = {rule["name"]: rule for rule in config["dependency_rule"] if "name" in rule}
+
+        def rejected(rule, edges):
+            kinds = rule.get("kinds", ["normal", "build", "dev"])
+            reached, pending = set(), [rule["from"]]
+            while pending:
+                name = pending.pop()
+                for parent, child, kind in edges:
+                    # The tests of a dependency are not built.
+                    if parent == name and kind in kinds and child not in reached and (
+                            kind != "dev" or name == rule["from"]):
+                        reached.add(child)
+                        if "sweep" in rule:
+                            pending.append(child)
+            return rule["forbid"] in reached
+
+        crypto = "straumr-crypto"
+        for name, crate, cases in [
+            ("sftp-without-crypto", "straumr-sftp", [
+                ([(crypto, "normal")], True), ([(crypto, "dev")], True), ([(crypto, "build")], True),
+                ([("straumr-host", "normal"), ("straumr-host", crypto, "normal")], True),
+                ([("straumr-test-support", "dev"), ("straumr-test-support", crypto, "normal")], True),
+                ([("straumr-host", "normal"), ("straumr-host", crypto, "dev")], False),
+                ([("straumr-base", "normal")], False),
+            ]),
+            ("http-crypto-through-tls", "straumr-http", [
+                ([(crypto, "normal")], True), ([(crypto, "build")], True), ([(crypto, "dev")], False),
+                ([("straumr-tls", "normal"), ("straumr-tls", crypto, "normal")], False),
+            ]),
+        ]:
+            for edges, wrong in cases:
+                with self.subTest(rule=name, edges=edges):
+                    edges = [edge if len(edge) == 3 else (crate, *edge) for edge in edges]
+                    self.assertEqual(rejected(rules[name], edges), wrong)
+
     def test_leaf_of_the_test_crates(self):
         inventory = {"straumr-test-wait": {"dependencies": [
             {"name": "tokio", "kind": None}, {"name": "straumr-base", "rename": "base", "kind": "dev"},

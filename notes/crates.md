@@ -60,7 +60,7 @@ and asks the system, which can block, as `SystemTrust::blocks` says. The drivers
 **base** gets
 - Step 1 moved `Zeroize`, `DefaultIsZeroes`, `ZeroizeOnDrop` and `Zeroizing` to `straumr_base::wipe`.
   The optional `entropy` feature adds `entropy::{EntropySource, entropy_source, OsRng, EntropyError}`
-  over `getrandom`. Crypto keeps the generators, `RngCore`, `CryptoRng`, secret key containers and
+  over `getrandom`. Every crate that takes a source exports `entropy`: tls, http, proxy, ws and sftp. Crypto keeps the generators, `RngCore`, `CryptoRng`, secret key containers and
   `RngError`, which wraps source failures and distinguishes generator failures.
   SFTP drops crypto entirely. HTTP still uses TLS and needs crypto directly in tests for keys
   and RSA events. Shared draw failures are `straumr_diagnostics::EntropyEvent::EntropyUnavailable`.

@@ -68,9 +68,12 @@ be read and written to a file but not changed.
 
 ## Sealing a message
 
+This example and the next one take `OsRng` from `straumr-base`: depend on that crate too, with its feature
+`entropy`.
+
 ```rust
-use straumr_crypto::cipher::{Aead, AeadAlgorithm, AeadError, Nonce96};
 use straumr_base::entropy::OsRng;
+use straumr_crypto::cipher::{Aead, AeadAlgorithm, AeadError, Nonce96};
 use straumr_crypto::rng::RngCore;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -92,10 +95,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ## Signing
 
 ```rust
+use straumr_base::entropy::OsRng;
 use straumr_crypto::ec::{EcdsaPrivateKey, CurveId};
 use straumr_crypto::hash::Sha384;
 use straumr_crypto::keys::{AnyPrivateKey, PrivateKeyReadOptions};
-use straumr_base::entropy::OsRng;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let key = EcdsaPrivateKey::try_generate(CurveId::P384, &mut OsRng)?;

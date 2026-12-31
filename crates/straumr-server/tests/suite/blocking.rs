@@ -745,9 +745,7 @@ fn the_time_of_a_connection_is_up_while_nothing_is_asked() {
         config.transport.connection_timeout = straumr_time::Timeout::After(total);
         config.transport.clocks.monotonic = Some(clock.handle());
         let (tx, events) = mpsc::sync_channel(8);
-        let server = Server::bind("127.0.0.1:0", config)
-            .unwrap()
-            .with_events(tx);
+        let server = Server::bind("127.0.0.1:0", config).unwrap().with_events(tx);
         let addr = server.local_addr().unwrap();
         let stop = server.shutdown_handle();
         let serve = move || server.serve(echo).unwrap().survivors;

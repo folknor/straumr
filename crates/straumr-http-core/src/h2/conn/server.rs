@@ -376,9 +376,7 @@ impl sealed::Sealed for Server {
         }
     }
     fn over_body(state: &mut ServerStream, n: usize) -> bool {
-        state.body_left = state
-            .body_left
-            .and_then(|left| left.checked_sub(n as u64));
+        state.body_left = state.body_left.and_then(|left| left.checked_sub(n as u64));
         state.body_left.is_none()
     }
     fn accepts_push() -> bool {

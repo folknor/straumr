@@ -525,11 +525,7 @@ async fn a_connection_that_expires_while_nothing_is_asked_has_not_failed() {
 async fn an_idle_connection_has_not_failed_whoever_finds_its_time_up() {
     use crate::h2::conn::{ClientConn, Config as Http2Config};
     let silent = ClientConn::new(Http2Config::default()).output().to_vec();
-    for input in [
-        &b""[..],
-        b"GET / HTTP/1.1\r\nHost: a\r\n\r\n",
-        &silent,
-    ] {
+    for input in [&b""[..], b"GET / HTTP/1.1\r\nHost: a\r\n\r\n", &silent] {
         // The first look is that from which its time runs.
         for late in 1..80 {
             // The first poll is to find the input, which it does not once the turn of the task is up.

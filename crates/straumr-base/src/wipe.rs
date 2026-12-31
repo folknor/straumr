@@ -31,6 +31,7 @@ mod sealed {
     pub trait Sealed {}
 }
 
+#[doc(hidden)]
 /// A primitive, for which zero bytes are a value and its default.
 pub trait Plain: Copy + sealed::Sealed {}
 
@@ -55,6 +56,7 @@ for_each_wipe_primitive!(plain);
 mod zeroize;
 pub use zeroize::{DefaultIsZeroes, Zeroize, ZeroizeOnDrop, Zeroizing};
 
+#[doc(hidden)]
 /// Puts `value` into `dst`.
 #[inline]
 pub fn store<T: Copy>(dst: &mut T, value: T) {
@@ -64,6 +66,7 @@ pub fn store<T: Copy>(dst: &mut T, value: T) {
     fence();
 }
 
+#[doc(hidden)]
 /// Overwrites every element with zeros.
 #[inline]
 pub fn slice<T: Plain>(slice: &mut [T]) {
@@ -72,6 +75,7 @@ pub fn slice<T: Plain>(slice: &mut [T]) {
     unsafe { zero_bytes_of(slice) };
 }
 
+#[doc(hidden)]
 /// Overwrites memory that may never have been written. Nothing is read from it.
 #[inline]
 pub fn spare<T>(slice: &mut [MaybeUninit<T>]) {
@@ -79,6 +83,7 @@ pub fn spare<T>(slice: &mut [MaybeUninit<T>]) {
     unsafe { zero_bytes_of(slice) };
 }
 
+#[doc(hidden)]
 /// Overwrites the whole allocation and empties the string. It keeps its capacity.
 #[inline]
 pub fn string(text: &mut String) {
@@ -89,6 +94,7 @@ pub fn string(text: &mut String) {
     spare(bytes.spare_capacity_mut());
 }
 
+#[doc(hidden)]
 /// Overwrites the text with as many NUL characters as it has bytes.
 #[inline]
 pub fn text(text: &mut str) {
@@ -175,6 +181,7 @@ unsafe fn volatile_words(ptr: *mut u8, len: usize) {
     }
 }
 
+#[doc(hidden)]
 /// Bytes that can hold application secrets. Only slices are exposed for mutation:
 /// growing a Vec directly can release the old allocation before we can erase it.
 #[derive(Default)]

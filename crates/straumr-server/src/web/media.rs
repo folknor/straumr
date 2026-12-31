@@ -84,11 +84,7 @@ pub(super) fn form_params(rest: &str) -> Option<Vec<(&str, String)>> {
     parse_params(rest, true, Backslash::Itself)
 }
 /// Of a media type, empty ones are left out as well (RFC 9110 section 5.6.6).
-fn parse_params(
-    mut rest: &str,
-    retain: bool,
-    backslash: Backslash,
-) -> Option<Vec<(&str, String)>> {
+fn parse_params(mut rest: &str, retain: bool, backslash: Backslash) -> Option<Vec<(&str, String)>> {
     let mut pairs = Vec::new();
     loop {
         rest = rest.trim_ascii_start();

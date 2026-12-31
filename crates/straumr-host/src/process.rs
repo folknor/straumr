@@ -921,7 +921,10 @@ mod tests {
                 ..
             })
         ));
-        assert_eq!(told[3..], [late(0), late(1), late(DESK.policy.capacity + 1)]);
+        assert_eq!(
+            told[3..],
+            [late(0), late(1), late(DESK.policy.capacity + 1)]
+        );
         assert!(!DESK.mail.lock().telling);
     }
 

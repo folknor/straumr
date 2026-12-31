@@ -51,10 +51,11 @@ pub trait ZeroizeOnDrop {}
 /// pattern, which is the only thing needed to wipe them.
 ///
 /// Implemented for every primitive integer, `bool`, `char`, `f32` and `f64`.
-/// Implement only for values whose secrets are entirely in their bytes.
-/// The slice hook lets primitives
-/// and fixed-width integers share the blanket implementation while each
+/// Hidden, for the crates of the family: a `Vec` overwrites the bytes of such values without
+/// asking them, so whatever is secret has to be in the bytes themselves. The slice hook lets
+/// primitives and fixed-width integers share the blanket implementation while each
 /// is wiped as one range of bytes.
+#[doc(hidden)]
 pub trait DefaultIsZeroes: Copy + Default {
     /// Stores a valid default for each element. The primitives and what is made of
     /// them wipe whole slices of `straumr_base::wipe::Plain` instead.

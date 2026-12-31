@@ -74,7 +74,7 @@ limits.
   only (connection IDs, stages, counts, error kinds) and omit peer-provided
   text, credentials, URLs, paths, bodies, and raw errors.
 - **`straumr-base`:** the rule for what `Debug` shows of an error that somebody else
-  made, wiping memory, Base64 and the calendar. It has no dependencies by default.
+  made, the wiping of memory, Base64, the calendar, and other code that every crate shares. It has no dependencies by default.
   Its optional `entropy` feature draws OS randomness through `getrandom`.
 
 ## Secure defaults and policies

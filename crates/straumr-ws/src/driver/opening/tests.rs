@@ -31,7 +31,11 @@ fn an_opening_is_judged_by_the_end_it_asked_for() {
             }
         }
     }
-    struct Takes(std::sync::Arc<straumr_test_support::HandClock>, u32, Duration);
+    struct Takes(
+        std::sync::Arc<straumr_test_support::HandClock>,
+        u32,
+        Duration,
+    );
     impl crate::driver::port::Stream for Takes {
         fn read(&mut self, _: &mut Context<'_>, _: &mut [u8]) -> Poll<io::Result<usize>> {
             unreachable!()

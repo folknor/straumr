@@ -966,8 +966,7 @@ fn a_connection_that_expires_while_nothing_is_asked_has_not_failed() {
             };
             let app = crate::web::App::default();
             let (info, resources) = Default::default();
-            let ended =
-                crate::web::serve_connection(Silent(input), &app, config, info, resources);
+            let ended = crate::web::serve_connection(Silent(input), &app, config, info, resources);
             let cause = ended.err().map(|e| e.cause);
             assert_eq!(cause, begun.then_some(over), "{input:?}");
         }

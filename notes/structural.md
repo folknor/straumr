@@ -173,13 +173,13 @@ hash/{digest,registry,merkle_damgard,hmac}.rs
 gives CON-007 its directory rule. `hash/mod.rs` today holds the traits, the registry macros, the label report
 and the sealing, which `digest.rs` and `registry.rs` would separate.
 
-## STR-015 - `zeroize.rs` is three modules
+## STR-015 - `secret.rs` is two modules
 
 *Hunter `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
 
-It has the wiping traits, the containers for exported keys (`SecretBytes`, `SecretPem`) and
+It has the containers for exported keys (`SecretBytes`, `SecretPem`) and
 `SharedSecret`, whose comment says "Here because both `ec::x25519` and `mlkem` return it". Make a
-`secret/` module: `wipe.rs` (`Zeroize`, `Zeroizing`), `export.rs` and `agreement.rs`, with the macro of CON-004.
+`secret/` module: `export.rs` and `agreement.rs`, with the macro of CON-004. The wiping traits are in `straumr_base::wipe`.
 
 `SharedSecret` also has `DerefMut` to `[u8]`, while its neighbours are read-only so that nothing changes a
 secret in place. Remove it unless a caller turns up that needs it.

@@ -1,6 +1,7 @@
 //! Fixed storage and read-only exports for cryptographic secrets.
 use alloc::{boxed::Box, string::String, vec::Vec};
 use straumr_base::wipe::{Zeroize, ZeroizeOnDrop, Zeroizing};
+
 /// Fixed private material. Allocate before filling, including on clone.
 /// Moves then copy only a pointer and a failed fill still runs the guard.
 pub(crate) struct SecretArray<T: Zeroize, const N: usize>(Box<Zeroizing<[T; N]>>);
@@ -191,6 +192,7 @@ impl core::fmt::Debug for SecretPem {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn exported_secrets_are_lent_and_redacted() {
         fn check<T: Clone + ZeroizeOnDrop + AsRef<[u8]> + core::fmt::Debug>(secret: &T) -> String {

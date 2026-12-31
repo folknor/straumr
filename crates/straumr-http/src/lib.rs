@@ -7,6 +7,7 @@
 )]
 #![forbid(unsafe_code)]
 pub use straumr_base::WithCauses;
+/// For `entropy::EntropySource`, which the functions that take a source of randomness take.
 pub use straumr_base::entropy;
 pub use straumr_tls;
 

@@ -152,24 +152,15 @@ pub enum Error {
     /// Key encoding error.
     Der(crate::der::Error),
     /// Modulus size outside the requested policy, in bits.
-    ModulusBits {
-        bits: usize,
-        policy: RsaPolicy,
-    },
+    ModulusBits { bits: usize, policy: RsaPolicy },
     /// The modulus is even.
     EvenModulus,
     /// Public exponent exceeds the policy bit limit.
-    ExponentBits {
-        bits: usize,
-        max: usize,
-    },
+    ExponentBits { bits: usize, max: usize },
     /// Invalid public exponent shape or range.
     Exponent,
     /// More factors than permitted by the private key policy.
-    PrimeCount {
-        observed: usize,
-        max: usize,
-    },
+    PrimeCount { observed: usize, max: usize },
     /// The private components do not fit together.
     InvalidKey(KeyFault),
 }

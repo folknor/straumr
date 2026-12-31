@@ -84,6 +84,8 @@ pub use crate::system::{
 pub use crate::target::{OtherScheme, Target, TargetScheme};
 pub use crate::tls::{TlsPeer, TlsPolicy, TlsStream};
 pub use straumr_base::WithCauses;
+/// For `entropy::EntropySource`, which [`ProxyConnector::with_entropy`] takes.
+pub use straumr_base::entropy;
 pub use straumr_crypto;
 /// Which sockets a [`Dial`] is for.
 pub use straumr_http::Driver;

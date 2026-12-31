@@ -280,7 +280,12 @@ fn driver_policy() {
         )
         .is_err()
     );
-    let form = Multipart::new().part("file", Some("a"), "text/plain\r\nInjected: b", Body::empty());
+    let form = Multipart::new().part(
+        "file",
+        Some("a"),
+        "text/plain\r\nInjected: b",
+        Body::empty(),
+    );
     let request = Request::get("http://localhost").unwrap();
     assert!(request.multipart(form).is_err());
     let closed = straumr_test_support::ClosedPort::new();
