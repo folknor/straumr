@@ -1228,8 +1228,8 @@ Some events say what no error does:
 - `ProxyPacShortage`: a PAC script in Boa had to do without something, such as a name that was not
   looked up in time, and can have given [other routes](proxy-discovery.md#names-that-a-script-asks-for)
   for it.
-- `ThreadStartFailed`: the system refused a thread. `name` says which, without the
-  `straumr-` that the names of all threads here begin with. Whatever needed it reports its
+- `ThreadStartFailed`: the system refused a thread. `role` says which. Its `thread_name()` is the
+  name that the thread would have had. Whatever needed it reports its
   own failure, or goes on without it. This comes for each thread. A server that keeps threads tells its own
   listener of it as well, as `NoThread`, once until a thread has started again.
 - `RsaFault`, at `Error`: a private RSA operation gave a wrong result, which was not

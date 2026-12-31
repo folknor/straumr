@@ -159,7 +159,7 @@ pub fn enabled_for(level: Level) -> bool {
     let logging = if gather::is_open() {
         level.of_log() <= log::STATIC_MAX_LEVEL && level.of_log() <= log::max_level()
     } else {
-        log::log_enabled!(target: LOG_TARGET, level.of_log())
+        straumr_base::ambient::apart(|| log::log_enabled!(target: LOG_TARGET, level.of_log()))
     };
     #[cfg(not(feature = "log"))]
     let logging = {
@@ -202,19 +202,23 @@ pub fn dispatch(event: &Event) {
     let _ = event;
 }
 
+/// An observer or a logger can look up a proxy here, and so read from streams of its own in the
+/// middle of a read. What those say about themselves is not for the reader that tells the event.
 #[cfg(feature = "observer")]
 fn deliver(event: EventRef<'_>) {
-    straumr_base::panics::run_both(
-        || {
-            if let Some(observer) = OBSERVER.get() {
-                observer(event);
-            }
-        },
-        || {
-            #[cfg(feature = "log")]
-            log::log!(target: LOG_TARGET, event.level().of_log(), "{}", event.line());
-        },
-    );
+    straumr_base::ambient::apart(|| {
+        straumr_base::panics::run_both(
+            || {
+                if let Some(observer) = OBSERVER.get() {
+                    observer(event);
+                }
+            },
+            || {
+                #[cfg(feature = "log")]
+                log::log!(target: LOG_TARGET, event.level().of_log(), "{}", event.line());
+            },
+        );
+    });
 }
 
 #[cfg(test)]
@@ -252,9 +256,17 @@ mod tests {
     fn observer_receives_structured_events() {
         use std::sync::Mutex;
         static SEEN: Mutex<Option<Event>> = Mutex::new(None);
-        set_observer(|event| *SEEN.lock().unwrap() = Some(event.retain())).unwrap();
+        use straumr_base::ambient;
+        set_observer(|event| {
+            *SEEN.lock().unwrap() = Some(event.retain());
+            // As a stream does that the observer reads from.
+            ambient::put_off();
+            ambient::say_loss(|| std::io::ErrorKind::ConnectionReset.into());
+        })
+        .unwrap();
         let event = Sample::One;
-        report!(event);
+        let ((_, put_off), lost) = ambient::listen(false, || ambient::poll(|| report!(event)));
+        assert!(!put_off && lost.is_none());
         assert_eq!(*SEEN.lock().unwrap(), Some(Event::new(event)));
         // A late one is dropped with what it holds.
         let held = std::sync::Arc::new(());

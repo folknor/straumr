@@ -1,7 +1,13 @@
 //! Common identity and access to the original typed report.
 use std::{any::Any, fmt, sync::Arc};
 use straumr_base::ids::*;
-/// Severity of a diagnostic.
+/// Severity of a diagnostic, for the log adapter and for observers.
+///
+/// Errors indicate bugs, panics, fatal listener failures, or a private key or processor that
+/// gives wrong results. Warnings call for operator attention to host resources, configuration or
+/// data loss, and one of them says that a server has recovered from what another had warned of, so
+/// that whoever hears of the one hears of the other. Routine activity and peer-triggered failures
+/// stay at debug, including transport timeouts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Level {
     Debug,

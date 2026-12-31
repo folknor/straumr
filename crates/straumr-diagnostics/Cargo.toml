@@ -8,7 +8,6 @@ license.workspace = true
 repository.workspace = true
 keywords = ["diagnostics", "observability", "network", "logging"]
 categories = ["development-tools::debugging", "network-programming"]
-exclude = ["/tests"]
 
 [package.metadata.docs.rs]
 all-features = true

@@ -1,10 +1,12 @@
 # straumr-base
 
 What every crate of the straumr networking stack does with errors, panics and locks, how it
-wipes memory, and its Base64 and calendar, with no dependencies. `unsafe` code is in the wiping alone. The crate opens
+wipes memory, its Base64 and calendar, and the numbers that connect events and errors, with no
+dependencies. `unsafe` code is in the wiping and in the Core Foundation bindings for macOS. The crate opens
 nothing, reports nothing and starts nothing.
 
-Use this crate directly to mark errors from your own TLS implementation as described below.
+Use this crate directly to mark errors from your own TLS implementation as described below, or to
+name the types of the numbers in diagnostic events, which are in `ids`.
 The crypto, TLS, HTTP core, HTTP client, server, WebSocket, proxy and SFTP crates also
 re-export `WithCauses` at their roots.
 
@@ -44,8 +46,9 @@ release:
   errors a crate recognizes. An unknown error appears as `(not shown)`. Inside a custom
   I/O error it appears as `..`, preserving the kind, as in `Custom { kind: TimedOut, .. }`.
 - `panics` runs what may panic where nobody waits for the panic, and sees to it that of several
-  things none is left out because another one panicked. It also wraps the waker of a task for code
-  that would not outlive its panic.
+  things none is left out because another one panicked. `wakers` wraps the waker of a task for code
+  that would not outlive its panic, and `ambient` keeps code of others apart from what a stream
+  tells its caller on the same thread.
 - `Lock` and `Signal` are a mutex and a condition variable that a panic elsewhere does not turn
   into a panic here. `Ranked` is a mutex with a place in the order in which locks are taken, which each
   crate declares for its own locks with `lock_classes!`. In a build with debug assertions, a lock

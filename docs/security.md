@@ -423,7 +423,8 @@ Every published crate sets either `#![forbid(unsafe_code)]` or
 - **`straumr-time` (`#![deny(unsafe_code)]`)** uses Unix `getaddrinfo` and
   `freeaddrinfo` for system lookups with the `dns` feature (`src/dns.rs`).
 - **`straumr-base` (`#![deny(unsafe_code)]`):** memory wiping, with an empty block of inline assembly (`src/wipe.rs`),
-  which the other crates use from safe code.
+  which the other crates use from safe code, and the Core Foundation bindings that the macOS
+  adapters share (`src/cf.rs`).
 - **`straumr-crypto` (`#![deny(unsafe_code)]`):** runtime CPU feature dispatch and
   wide x86 AES/GCM/GHASH vector loads/stores (`src/cpu.rs` and
   `src/cipher/`), wiping of vector registers (`src/cpu.rs`), inline-assembly constant-time barrier
