@@ -12,8 +12,10 @@ pub(super) struct H2Engine {
     quiet: Reading,
     ping_timeout: straumr_base::time::Timeout<NonZeroDuration>,
     ping_interval: straumr_base::time::Timeout<NonZeroDuration>,
-    /// Set while a probe is unanswered, even one that is given forever.
-    ping_end: Option<Deadline>,
+    /// Of the last probe. It means nothing once that is answered, which the core
+    /// alone knows: ask [`probe_end`](Self::probe_end). It is here because the core
+    /// keeps no timeouts, which would need the time with every call.
+    ping_end: Deadline,
     /// The peer raised the last stream ID. The core keeps the last valid
     /// `GOAWAY`. Stop forwarding it after the protocol error so it cannot
     /// appear as a fresh observation. The pipe keeps any it already saw.
@@ -29,10 +31,16 @@ impl H2Engine {
             quiet: now,
             ping_timeout: cfg.ping_timeout,
             ping_interval: cfg.ping_interval,
-            ping_end: None,
+            ping_end: Deadline::Never,
             raised: false,
             connection,
         }
+    }
+
+    /// Until when the peer has time to answer the probe there is, if there is one.
+    /// It can have forever.
+    fn probe_end(&self) -> Option<Deadline> {
+        self.conn.pending_ping().map(|_| self.ping_end)
     }
 }
 
@@ -87,7 +95,7 @@ impl Engine for H2Engine {
     fn consume(&mut self, n: usize, now: Reading) {
         // A partial write toward a queued probe is still progress.
         if self.conn.ping_waits_for_write() {
-            self.ping_end = Some(Deadline::after(now, self.ping_timeout.get()));
+            self.ping_end = Deadline::after(now, self.ping_timeout.get());
         }
         self.conn.consume_output(n);
     }
@@ -177,7 +185,8 @@ impl Engine for H2Engine {
                     | conn::SendError::UnknownMethodBody
                     | conn::SendError::ContinueNeedsBody
                     | conn::SendError::LengthExceeded
-                    | conn::SendError::PrematureEnd => return Error::invariant_from(e),
+                    | conn::SendError::PrematureEnd
+                    | conn::SendError::Unfinished => return Error::invariant_from(e),
                 };
                 Error::wire(WireFailure::Request2(e))
             })?;
@@ -218,7 +227,8 @@ impl Engine for H2Engine {
                     | conn::SendError::UnknownMethodBody
                     | conn::SendError::ContinueNeedsBody
                     | conn::SendError::LengthExceeded
-                    | conn::SendError::PrematureEnd => return Error::invariant_from(e),
+                    | conn::SendError::PrematureEnd
+                    | conn::SendError::Unfinished => return Error::invariant_from(e),
                 };
                 Error::wire(WireFailure::Upload2(e))
             })
@@ -338,18 +348,12 @@ impl Engine for H2Engine {
     }
 
     fn overdue(&self, now: Reading) -> bool {
-        // An answer that was just read is known to the core only.
-        self.conn.pending_ping().is_some()
-            && self
-                .ping_end
-                .is_some_and(|end| end.passed(now).expect("one request clock"))
+        self.probe_end()
+            .is_some_and(|end| end.passed(now).expect("one request clock"))
     }
 
     fn tick(&mut self, asked: Reading, now: Reading) -> Result<Deadline> {
-        if self.conn.pending_ping().is_none() {
-            self.ping_end = None;
-        }
-        if let Some(end) = self.ping_end {
+        if let Some(end) = self.probe_end() {
             if end.passed(asked).expect("one request clock") {
                 return Err(Error::new(crate::Reason::PingTimeout));
             }
@@ -363,9 +367,8 @@ impl Engine for H2Engine {
         // timer ready every time it armed it.
         match self.conn.ping() {
             conn::Probe::Queued => {
-                let end = Deadline::after(now, self.ping_timeout.get());
-                self.ping_end = Some(end);
-                Ok(end)
+                self.ping_end = Deadline::after(now, self.ping_timeout.get());
+                Ok(self.ping_end)
             }
             conn::Probe::Finished => Ok(Deadline::Never),
             // A probe is only ever sent above, with its deadline.
@@ -492,6 +495,47 @@ mod tests {
         let quiet = engine.output().len();
         assert_eq!(engine.tick_at(end).unwrap(), Deadline::Never);
         assert_eq!(engine.output().len(), quiet);
+    }
+
+    /// Each write that brings the probe closer to the peer gives it its whole time
+    /// again, the one that completes it included. Nothing behind it does, nor what
+    /// the peer sends meanwhile.
+    #[test]
+    fn only_writes_toward_a_probe_give_it_more_time() {
+        let cfg = SessionConfig::from(&Config::default());
+        let timeout = cfg.ping_timeout.get().expect("finite test budget");
+        let start = Reading::system();
+        let mut engine = H2Engine::new(&cfg, connection(), start);
+        let mut now = start + cfg.ping_interval.get().expect("finite test budget");
+        engine.tick_at(now).unwrap();
+        let queued = engine.output().len();
+        engine
+            .begin(
+                &Request::get("https://example.com/").unwrap(),
+                &OriginHost::from_url("https://example.com/".parse().unwrap()).unwrap(),
+            )
+            .unwrap();
+        let step = timeout / 4;
+        for (written, renews) in [(queued - 1, true), (2, true), (1, false)] {
+            let before = engine.tick_at(now).unwrap();
+            now += step;
+            engine.consume(written, now);
+            let end = if renews {
+                (now + timeout).into()
+            } else {
+                before
+            };
+            assert_eq!(engine.tick_at(now).unwrap(), end);
+        }
+        let end = engine.tick_at(now).unwrap();
+        assert_eq!(engine.feed(&SETTINGS, false, now).unwrap(), SETTINGS.len());
+        while !matches!(
+            engine.poll(false, now, &mut |_| {}).unwrap(),
+            Step::NeedInput
+        ) {}
+        assert_eq!(engine.tick_at(now).unwrap(), end);
+        let late = end.expect("finite test budget");
+        assert!(!engine.overdue(now) && engine.overdue(late));
     }
 
     #[test]
@@ -643,7 +687,10 @@ mod tests {
             for (stream, last) in [(1, Some(HeaderField::sensitive(name, value))), (3, None)] {
                 let mut block = Vec::new();
                 encoder
-                    .encode([status, kept].into_iter().chain(last), &mut block)
+                    .encode(
+                        &[status, kept].into_iter().chain(last).collect::<Vec<_>>(),
+                        &mut block,
+                    )
                     .unwrap();
                 sizes.push(block.len());
                 let parts: Vec<_> = block.chunks(DEFAULT_MAX_FRAME_SIZE as usize).collect();
@@ -718,7 +765,7 @@ mod tests {
         let mut respond = |stream: StreamId, status: &[u8], wire: &mut Vec<u8>| {
             let mut fragment = Vec::new();
             encoder
-                .encode([HeaderField::new(b":status", status)], &mut fragment)
+                .encode(&[HeaderField::new(b":status", status)], &mut fragment)
                 .unwrap();
             let frame = Frame::Headers {
                 stream,
@@ -820,7 +867,7 @@ mod tests {
                 .expect("valid HPACK table size"),
         )
         .encode(
-            [
+            &[
                 HeaderField::new(b":status", b"200"),
                 HeaderField::new(b"a", &value),
             ],

@@ -397,7 +397,7 @@ fn wire2(wanted: &[Wanted], window: u32, leaves: bool) -> (Vec<u8>, Client2) {
             fields.push(HeaderField::new(b"expect", b"100-continue"));
         }
         let mut block = Vec::new();
-        encoder.encode(fields, &mut block).unwrap();
+        encoder.encode(&fields, &mut block).unwrap();
         let end = u8::from(!upload);
         if ask.shape & 16 != 0 {
             let (first, rest) = block.split_at(block.len() / 2);

@@ -81,7 +81,10 @@ fn test_encoder_output_decodes_back_through_the_rfc_sequences() {
         for e in examples {
             let mut block = vec![];
             enc.encode(
-                e.headers.iter().map(|(n, v)| HeaderField::new(n, v)),
+                &e.headers
+                    .iter()
+                    .map(|(n, v)| HeaderField::new(n, v))
+                    .collect::<Vec<_>>(),
                 &mut block,
             )
             .unwrap();
@@ -271,7 +274,7 @@ fn test_encoder_never_indexes_credentials() {
     let mut enc = Encoder::new(crate::h2::hpack::TableSize::INITIAL);
     let mut block = vec![];
     enc.encode(
-        [
+        &[
             HeaderField::new(b"authorization", b"Bearer abc"),
             HeaderField::new(b"cookie", b"id=1"),
             HeaderField::new(b"x-api-key", b"1"),
@@ -290,7 +293,7 @@ fn test_encoder_never_indexes_credentials() {
     // Twice the same: still a literal, never an index.
     let mut again = vec![];
     enc.encode(
-        [HeaderField::new(b"authorization", b"Bearer abc")],
+        &[HeaderField::new(b"authorization", b"Bearer abc")],
         &mut again,
     )
     .unwrap();
@@ -303,7 +306,7 @@ fn test_encoder_signals_table_size_changes() {
     let mut dec = Decoder::new(crate::h2::hpack::TableSize::INITIAL);
     let mut list = HeaderList::new(4096);
     let mut block = vec![];
-    enc.encode([HeaderField::new(b"x-a", b"1")], &mut block)
+    enc.encode(&[HeaderField::new(b"x-a", b"1")], &mut block)
         .unwrap();
     dec.decode(&block, &mut list).unwrap();
     assert_eq!(dec.table_size(), 36);
@@ -313,7 +316,7 @@ fn test_encoder_signals_table_size_changes() {
     enc.set_peer_max_size(100);
     dec.set_max_size(crate::h2::hpack::TableSize::new(100).expect("valid HPACK table size"));
     block.clear();
-    enc.encode([HeaderField::new(b"x-b", b"2")], &mut block)
+    enc.encode(&[HeaderField::new(b"x-b", b"2")], &mut block)
         .unwrap();
     assert_eq!(&block[..2], b"\x20\x3f");
     dec.decode(&block, &mut list).unwrap();
@@ -322,12 +325,43 @@ fn test_encoder_signals_table_size_changes() {
     // A limit of 0 never uses the table, and says so before the first field.
     let mut enc = Encoder::new(crate::h2::hpack::TableSize::ZERO);
     block.clear();
-    enc.encode([HeaderField::new(b"x-a", b"1")], &mut block)
+    enc.encode(&[HeaderField::new(b"x-a", b"1")], &mut block)
         .unwrap();
     assert_eq!(block[0], 0x20);
     let mut dec = Decoder::new(crate::h2::hpack::TableSize::INITIAL);
     dec.decode(&block, &mut list).unwrap();
     assert_eq!(dec.table_max(), 0);
+}
+
+/// Beginning a block spends the size updates that wait for one, and each field can
+/// change the table.
+#[test]
+fn a_refused_list_changes_nothing() {
+    let long = vec![0; crate::tuning::MAX_STRING + 1];
+    let encoder = || {
+        let mut encoder = Encoder::new(crate::h2::hpack::TableSize::INITIAL);
+        encoder.set_peer_max_size(0);
+        encoder.set_peer_max_size(100);
+        encoder
+    };
+    let (mut refused, mut untouched) = (encoder(), encoder());
+    let mut block = b"before".to_vec();
+    let first = HeaderField::new(b"x-a", b"1");
+    for last in [
+        HeaderField::new(b"x-b", &long),
+        HeaderField::new(&long, b""),
+    ] {
+        assert_eq!(
+            refused.encode(&[first, last], &mut block),
+            Err(crate::h2::HpackError::IntegerOverflow)
+        );
+        assert_eq!(block, b"before");
+    }
+    let mut blocks = [vec![], vec![]];
+    refused.encode(&[first], &mut blocks[0]).unwrap();
+    untouched.encode(&[first], &mut blocks[1]).unwrap();
+    assert_eq!(blocks[0], blocks[1]);
+    assert_eq!(refused.table_size(), untouched.table_size());
 }
 
 #[test]
@@ -350,7 +384,7 @@ fn test_header_list_debug_shows_no_value() {
 /// mark.
 fn one(enc: &mut Encoder, dec: &mut Decoder, field: HeaderField<'_>) -> (Vec<u8>, bool) {
     let mut block = vec![];
-    enc.encode([field], &mut block).unwrap();
+    enc.encode(&[field], &mut block).unwrap();
     let mut list = HeaderList::new(4096);
     dec.decode(&block, &mut list).unwrap();
     assert_eq!(list.len(), 1);
@@ -448,7 +482,7 @@ fn largest_table_update_round_trips() {
     );
     encoder.set_peer_max_size(u32::MAX as usize);
     let mut block = vec![];
-    encoder.encode([], &mut block).unwrap();
+    encoder.encode(&[], &mut block).unwrap();
     let mut decoder = Decoder::new(crate::h2::hpack::TableSize::INITIAL);
     decoder.set_max_size(
         crate::h2::hpack::TableSize::new(MAX_TABLE_SIZE as usize).expect("valid HPACK table size"),

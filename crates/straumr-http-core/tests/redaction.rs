@@ -290,7 +290,7 @@ fn hpack_shows_no_text() {
             let mut block = Vec::new();
             let name = format!("x-{i}");
             let field = HeaderField::new(name.as_bytes(), mark.as_bytes());
-            encoder.encode([field], &mut block).unwrap();
+            encoder.encode(&[field], &mut block).unwrap();
             decoder.decode(&block, &mut list).unwrap();
             assert_eq!(list.complete().unwrap().get(&name), Some(mark.as_bytes()));
             shown.extend(both(&encoder));

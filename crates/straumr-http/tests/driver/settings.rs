@@ -139,7 +139,7 @@ fn driver_refuses_a_setting_that_no_request_can_work_with() {
                 let setting = with(n).unwrap_err();
                 assert_eq!(setting.setting(), *name);
                 if name.starts_with("limits.h2_") || name.starts_with("limits.h1_response") {
-                    assert_eq!(setting.limit().unwrap().supplied, n as u64);
+                    assert_eq!(setting.limit().unwrap().supplied(), n as u64);
                 }
             }
             for &n in *accepted {

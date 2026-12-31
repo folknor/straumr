@@ -1,4 +1,4 @@
-//! The `priority` of RFC 9218 against a second reading of a dictionary by RFC 8941, section 4.2.
+//! The `priority` of RFC 9218 against a second reading of a dictionary by RFC 9651, section 4.2.
 //! That one makes a value of every member and looks at `u` and `i` only then.
 use std::collections::BTreeMap;
 
@@ -73,29 +73,56 @@ impl<'a> Cursor<'a> {
                 let whole = data.len() % 4 != 1 && padding.len() <= most;
                 (self.next()? == b':' && whole).then_some(Item::Other)
             }
+            b'@' => {
+                self.next();
+                matches!(self.number()?, Item::Integer(_)).then_some(Item::Other)
+            }
+            b'%' => {
+                self.next();
+                self.take(b'"').then_some(())?;
+                let mut text = Vec::new();
+                loop {
+                    turn();
+                    match self.next()? {
+                        b'"' => return String::from_utf8(text).ok().map(|_| Item::Other),
+                        b'%' => {
+                            let (two, rest) = self.0.split_at_checked(2)?;
+                            self.0 = rest;
+                            let two = std::str::from_utf8(two).ok()?;
+                            let hex = |c: char| c.is_ascii_hexdigit() && !c.is_ascii_uppercase();
+                            two.chars().all(hex).then_some(())?;
+                            text.push(u8::from_str_radix(two, 16).ok()?);
+                        }
+                        b @ b' '..=b'~' => text.push(b),
+                        _ => return None,
+                    }
+                }
+            }
             b'*' | b'a'..=b'z' | b'A'..=b'Z' => {
                 self.run(|b| is_tchar(b) || b":/".contains(&b));
                 Some(Item::Other)
             }
-            _ => {
-                let minus = self.take(b'-');
-                let whole = self.run(|b| b.is_ascii_digit());
-                if whole.is_empty() {
-                    return None;
-                }
-                if self.take(b'.') {
-                    let part = self.run(|b| b.is_ascii_digit());
-                    let fits = whole.len() <= 12 && (1..=3).contains(&part.len());
-                    return fits.then_some(Item::Other);
-                }
-                if whole.len() > 15 {
-                    return None;
-                }
-                let digits = std::str::from_utf8(whole).expect("digits");
-                let number: i64 = digits.parse().expect("at most 15 of them");
-                Some(Item::Integer(if minus { -number } else { number }))
-            }
+            _ => self.number(),
         }
+    }
+
+    fn number(&mut self) -> Option<Item> {
+        let minus = self.take(b'-');
+        let whole = self.run(|b| b.is_ascii_digit());
+        if whole.is_empty() {
+            return None;
+        }
+        if self.take(b'.') {
+            let part = self.run(|b| b.is_ascii_digit());
+            let fits = whole.len() <= 12 && (1..=3).contains(&part.len());
+            return fits.then_some(Item::Other);
+        }
+        if whole.len() > 15 {
+            return None;
+        }
+        let digits = std::str::from_utf8(whole).expect("digits");
+        let number: i64 = digits.parse().expect("at most 15 of them");
+        Some(Item::Integer(if minus { -number } else { number }))
     }
 
     fn parameters(&mut self) -> Option<()> {
@@ -207,6 +234,9 @@ pub const TARGETS: &[Target] = &[Target {
         b"999999999999999",
         b"123456789012.125",
         b"*a_b-c.d",
+        b"=@-15",
+        b"=%\"%c3%bc\"",
+        b"%e2%82%ac",
     ],
     seeds: || {
         vec![
@@ -217,6 +247,13 @@ pub const TARGETS: &[Target] = &[Target {
                 b"x=\"a,\\\"b\", u=4;q=1.5; r, y=:aGk=:, z=tok/en, l=(1 a;b=?1  -2.5 );c, i=?1",
                 &["priority", "another member"],
             ),
+            Seed::new(
+                "a date and a display string",
+                b"u=4, d=@1659578233, s=%\"f%c3%bc\", l=(@-1 %\"%f0%9f%98%80\"), i",
+                &["priority", "another member"],
+            ),
+            Seed::new("half a character", b"s=%\"%e2%82\"", &["no dictionary"]),
+            Seed::new("uppercase hex", b"s=%\"%C3%BC\"", &["no dictionary"]),
             Seed::new("out of range", b"u=9, i=3", &[]),
             Seed::new("a comma at the end", b"u=1,", &["no dictionary"]),
             Seed::new(

@@ -128,7 +128,7 @@ fn refusal_leaves_no_trace<R: Role>(
             let [block, _] = conns.each_mut().map(|conn| sent(conn).0);
             let list = decode(&mut peer, &block);
             assert_eq!(list.complete().unwrap().get("x-a"), Some(&b"1"[..]));
-            assert_eq!(peer.table_size(), conns[0].encoder.table_size());
+            assert_eq!(peer.table_size(), conns[0].out.encoder.table_size());
             // "x-a: 1" is small enough for the resized table too, so a
             // refused section that had begun encoding would have left it.
             assert!(peer.table_size() >= 36);
@@ -139,7 +139,7 @@ fn refusal_leaves_no_trace<R: Role>(
             conns.iter_mut().for_each(resize);
         }
 
-        let table = conns[0].encoder.table_size();
+        let table = conns[0].out.encoder.table_size();
         assert_eq!(table == 0, resized);
         conns[0].write_frame(&Frame::Ping {
             ack: true,
@@ -148,7 +148,7 @@ fn refusal_leaves_no_trace<R: Role>(
         let queued = conns[0].output().to_vec();
         refused(&mut conns[0]);
         assert_eq!(conns[0].output(), queued);
-        assert_eq!(conns[0].encoder.table_size(), table);
+        assert_eq!(conns[0].out.encoder.table_size(), table);
         conns[0].consume_output(queued.len());
 
         assert_eq!(both(&mut conns, 1).starts_with(RESIZED), resized);
@@ -398,7 +398,7 @@ fn a_sensitive_field_stays_so_in_every_section() {
     let _ = conn.send_request(&get(&marked), AfterHeaders::End).unwrap();
     check(&mut decoder, &sent(&mut conn).0);
     let authority = b":authority".len() + b"a.example".len() + 32;
-    assert_eq!(conn.encoder.table_size(), authority + public);
+    assert_eq!(conn.out.encoder.table_size(), authority + public);
 
     let mut conn = server();
     let mut decoder = initial_decoder();
@@ -407,10 +407,10 @@ fn a_sensitive_field_stays_so_in_every_section() {
         Ok(ResponsePlan::Body)
     );
     check(&mut decoder, &sent(&mut conn).0);
-    assert_eq!(conn.encoder.table_size(), public);
+    assert_eq!(conn.out.encoder.table_size(), public);
     conn.send_trailers(sid(1), &marked).unwrap();
     check(&mut decoder, &sent(&mut conn).0);
-    assert_eq!(conn.encoder.table_size(), public);
+    assert_eq!(conn.out.encoder.table_size(), public);
 }
 
 const ALL: RequestMarks = RequestMarks {
@@ -440,7 +440,7 @@ fn a_marked_pseudo_field_ignores_the_tables() {
                 .iter()
                 .map(|f| f.sensitive)
                 .collect();
-            (block.len(), marks, conn.encoder.table_size())
+            (block.len(), marks, conn.out.encoder.table_size())
         };
         let (_, marks, table) = send(RequestMarks::default());
         assert_eq!((marks, table == 0), (vec![false; 4], size == 0));
@@ -470,7 +470,7 @@ fn a_marked_pseudo_field_ignores_the_tables() {
             list.complete().unwrap().iter().next().map(|f| f.sensitive),
             Some(sensitive)
         );
-        assert_eq!(conn.encoder.table_size(), table);
+        assert_eq!(conn.out.encoder.table_size(), table);
     }
 }
 

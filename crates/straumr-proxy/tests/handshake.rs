@@ -782,9 +782,9 @@ proptest! {
 fn proxy_limits_validate_at_construction() {
     use straumr_http_core::Setting;
     for (head, wanted) in [
-        (0, Setting::HeadPreset),
-        (15, Setting::HeadPreset),
-        ((16 << 20) + 1, Setting::HeadPreset),
+        (0, Setting::HEAD_PRESET),
+        (15, Setting::HEAD_PRESET),
+        ((16 << 20) + 1, Setting::HEAD_PRESET),
     ] {
         let Err(Error::InvalidLimit(error)) = Limits::new(straumr_proxy::HandshakeBudget {
             head_bytes: head,
@@ -793,7 +793,7 @@ fn proxy_limits_validate_at_construction() {
         }) else {
             panic!("{head} bytes are no usable budget");
         };
-        assert_eq!((error.setting, error.supplied), (wanted, head as u64));
+        assert_eq!((error.setting(), error.supplied()), (wanted, head as u64));
     }
     assert!(matches!(
         Limits::new(straumr_proxy::HandshakeBudget {

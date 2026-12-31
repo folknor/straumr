@@ -12,14 +12,13 @@ pub(super) enum OnStream {
 enum Identity {
     Excluded,
     Idle,
-    Open,
     Reset,
     Forgotten,
     Closed,
 }
 
 impl<R: Role> Connection<R> {
-    /// RFC 9113 section 6.8. Still account for DATA and decode HPACK on
+    /// Of a stream that is not open. RFC 9113 section 6.8. Still account for DATA and decode HPACK on
     /// streams beyond the server's final GOAWAY, including their trailers.
     fn identity(&self, stream: StreamId) -> Identity {
         let id = stream;
@@ -27,8 +26,6 @@ impl<R: Role> Connection<R> {
             Identity::Excluded
         } else if !stream.is_client_initiated() || self.side.idle(stream) {
             Identity::Idle
-        } else if self.streams.contains_key(&id) {
-            Identity::Open
         } else if self.recently_reset(id) {
             Identity::Reset
         } else if self.side.forgotten(id) {
@@ -40,13 +37,15 @@ impl<R: Role> Connection<R> {
 
     /// Remembers a stream this side gave up, for what the peer can still send
     /// before it learns of that.
-    pub(super) fn remember(&mut self, stream: StreamId, s: &Stream<R>) {
+    /// `ended` is whether the peer has just ended it, with a frame that `s` does not
+    /// have.
+    pub(super) fn remember(&mut self, stream: StreamId, s: &Stream<R>, ended: bool) {
         let answered = s.answered();
         self.remember_late(Late {
             id: ClientId::checked(stream),
             window: s.recv_window,
             sections: R::sections_due(&s.role, answered, &self.config.options),
-            ended: s.receiving() == Some(Body::Ended),
+            ended: ended || s.receiving() == Some(Body::Ended),
         });
     }
 
@@ -74,14 +73,16 @@ impl<R: Role> Connection<R> {
         self.recent_resets.contains(id)
     }
 
-    /// None continues with an open stream, a new request, or a priority
-    /// for a future request. HPACK and connection flow checks precede this.
-    pub(super) fn stray(
+    /// What becomes of a frame for a stream that is not open. None continues with a
+    /// new request, or a priority for a future one. HPACK and connection flow checks
+    /// precede this. An open stream is never idle, nor past the last one of a
+    /// `GOAWAY`, so the caller can look for it first.
+    pub(super) fn absent(
         &mut self,
         stream: StreamId,
         frame: OnStream,
     ) -> Result<Option<Paid>, Fail> {
-        use Identity::{Closed, Excluded, Forgotten, Idle, Open, Reset};
+        use Identity::{Closed, Excluded, Forgotten, Idle, Reset};
         use OnStream::{Cancel, Data, Fault, Fields, Priority, Update};
         let identity = self.identity(stream);
         let idle = |kind| Fail::Protocol(Violation::IdleStream { kind, stream });
@@ -90,7 +91,7 @@ impl<R: Role> Connection<R> {
             (_, Priority) if !stream.is_client_initiated() => {
                 return Err(Fail::Protocol(Violation::BadStreamId { stream }));
             }
-            (Open, _) | (Idle, Priority) => return Ok(None),
+            (Idle, Priority) => return Ok(None),
             (Idle, Fields(_)) if R::LOCAL == Direction::Response => {
                 if !stream.is_client_initiated() {
                     return Err(Fail::Protocol(Violation::BadStreamId { stream }));

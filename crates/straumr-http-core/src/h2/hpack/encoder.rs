@@ -64,7 +64,7 @@ const NOT_WORTH_INDEXING: [&[u8]; 11] = [
 ///
 /// let mut encoder = Encoder::new(straumr_http_core::h2::hpack::TableSize::INITIAL);
 /// let mut block = Vec::new();
-/// encoder.encode([HeaderField::new(b":method", b"GET")], &mut block).unwrap();
+/// encoder.encode(&[HeaderField::new(b":method", b"GET")], &mut block).unwrap();
 /// assert_eq!(block, [0x82]); // static index 2
 /// ```
 #[derive(Clone, Debug)]
@@ -123,20 +123,21 @@ impl Encoder {
     ///
     /// A raw name or value beyond the seven-bit prefix integer domain
     /// returns [`super::HpackError::IntegerOverflow`] before any update.
-    pub fn encode<'f>(
+    pub fn encode(
         &mut self,
-        fields: impl IntoIterator<Item = HeaderField<'f>>,
+        fields: &[HeaderField<'_>],
         out: &mut Vec<u8>,
     ) -> Result<(), super::HpackError> {
-        let mut checked = Vec::new();
-        for field in fields {
-            if field.name.len().max(field.value.len()) > crate::tuning::MAX_STRING {
-                return Err(super::HpackError::IntegerOverflow);
-            }
-            checked.push(field);
+        // Nothing of a block can be taken back, so all of it is looked at first.
+        let longest = |field: &HeaderField<'_>| field.name.len().max(field.value.len());
+        if fields
+            .iter()
+            .any(|field| longest(field) > crate::tuning::MAX_STRING)
+        {
+            return Err(super::HpackError::IntegerOverflow);
         }
         let mut block = self.begin(out);
-        for field in checked {
+        for &field in fields {
             block.field(field);
         }
         Ok(())

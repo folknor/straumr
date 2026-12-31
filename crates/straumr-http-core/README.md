@@ -89,6 +89,9 @@ once, even when the last response bytes also await a write.
 After the transport flushes, call `flushed` so `reply_pending` and
 `reply_timeouts` reflect what remains in the transport.
 
+A request can still arrive after its response has ended. If nobody reads it any
+more, call `end_exchange`: the client is told with `NO_ERROR` to stop sending.
+
 ## License and acknowledgements
 
 Dual-licensed under MIT or Apache-2.0, at your option.

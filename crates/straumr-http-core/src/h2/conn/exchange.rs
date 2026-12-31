@@ -1,5 +1,28 @@
 //! The request always starts with its head. Only the response can still be due.
 use super::*;
+use std::collections::btree_map::{Entry, OccupiedEntry};
+
+type Open<'a, R> = OccupiedEntry<'a, ClientId, Stream<R>>;
+
+/// An open stream, for all that a `DATA` frame or a call that sends does to it, so
+/// that each looks for it once. The entry borrows the map alone. The rest of the connection can be used beside it, field by field.
+pub(super) fn open_stream<R: Role>(
+    streams: &mut BTreeMap<ClientId, Stream<R>>,
+    stream: StreamId,
+) -> Option<Open<'_, R>> {
+    match streams.entry(ClientId::new(stream)?) {
+        Entry::Occupied(open) => Some(open),
+        Entry::Vacant(_) => None,
+    }
+}
+
+/// Takes the stream out if both sides have ended it, for [`Connection::retire`].
+pub(super) fn if_over<R: Role>(open: Open<'_, R>) -> Option<Stream<R>> {
+    let s = open.get();
+    let over = s.receiving() == Some(Body::Ended) && s.sending() == Some(Body::Ended);
+    over.then(|| open.remove())
+}
+
 #[derive(Debug)]
 pub(super) struct Stream<R: Role> {
     pub(super) role: R::StreamState,
@@ -43,10 +66,8 @@ impl Body {
         }
         Ok(())
     }
-    pub(super) fn commit(&mut self, n: usize, end: bool) {
-        if end {
-            *self = Self::Ended;
-        } else if let Self::Content(Some(left)) = self {
+    pub(super) fn commit(&mut self, n: usize) {
+        if let Self::Content(Some(left)) = self {
             *left -= n as u64;
         }
     }
@@ -96,6 +117,49 @@ impl<R: Role> Stream<R> {
             Direction::Response => &mut self.request,
         }
     }
+    /// What to add to the stream's window for `n` more bytes that are done with.
+    /// Nothing follows the end of the peer's side.
+    pub(super) fn release(&mut self, n: u32, window: WindowSize) -> Option<Increment> {
+        if self.receiving() == Some(Body::Ended) {
+            return None;
+        }
+        self.recv_window.release(n, window)
+    }
+
+    /// Writes a field section on this stream, or has it wait for room.
+    pub(super) fn send_section(
+        &mut self,
+        stream: StreamId,
+        section: Section<'_>,
+        out: &mut OutputQueue<R::Writes>,
+        max_frame_size: FrameSize,
+    ) -> Result<bool, SendError> {
+        let sent = out.section(stream, section, max_frame_size);
+        match sent {
+            Ok(_) => self.wants_section = false,
+            Err(SendError::OutputFull) => self.wants_section = true,
+            // Room would not help it.
+            Err(_) => {}
+        }
+        sent
+    }
+
+    /// The peer ended its side of the stream, and nothing was wrong with it.
+    pub(super) fn end_receiving(&mut self, ledger: &mut Ledger) {
+        *self.receiving_mut() = Body::Ended;
+        if R::LOCAL == Direction::Request {
+            ledger.completed();
+        }
+    }
+
+    /// This side ended the stream, with the last frame in the output.
+    pub(super) fn end_sending(&mut self, ledger: &mut Ledger) {
+        *self.sending_mut() = Body::Ended;
+        if R::LOCAL == Direction::Response && !R::charged(&self.role) {
+            ledger.completed();
+        }
+    }
+
     pub(super) fn capacity(&self, connection: usize, room: usize) -> SendState {
         let stream = self.send_window.available();
         match self.sending() {
@@ -148,48 +212,17 @@ impl<R: Role> Connection<R> {
         }
     }
 
-    /// The peer ended its side of the stream, and nothing was wrong with it.
-    pub(super) fn end_peer(&mut self, stream: StreamId) {
-        if let Some(s) = self.streams.get_mut(&stream) {
-            *s.receiving_mut() = Body::Ended;
-        }
-        if R::LOCAL == Direction::Request {
-            self.ledger.completed();
-        }
-        self.close_if_done(stream);
-    }
-
-    pub(super) fn mark_stream_output(&mut self, stream: StreamId, end: bool) {
-        let at = self.written();
-        if let Some(s) = self.streams.get_mut(&stream) {
-            self.side.mark(&mut s.role, &mut self.out.writes, at, end);
-        }
-    }
-
-    /// This side ended the stream, with the last frame in the output.
-    pub(super) fn end_local(&mut self, stream: StreamId) {
-        let mut charged = false;
-        if let Some(s) = self.streams.get_mut(&stream) {
-            *s.sending_mut() = Body::Ended;
-            charged = R::charged(&s.role);
-        }
-        if R::LOCAL == Direction::Response && !charged {
-            self.ledger.completed();
-        }
-        self.close_if_done(stream);
-    }
-
-    fn close_if_done(&mut self, stream: StreamId) {
-        if self
-            .streams
-            .get(&stream)
-            .is_some_and(|s| s.receiving() == Some(Body::Ended) && s.sending() == Some(Body::Ended))
-            && let Some(s) = self.streams.remove(&stream)
-        {
-            self.release_connection(s.credit.retire());
-            if let Some(at) = R::unpaid_response(&s.role) {
-                self.hold_slot(stream, at);
-            }
+    /// What a stream leaves behind if both sides have ended it. A reset, by either
+    /// side, leaves something else, so each has steps of its own.
+    ///
+    /// `freed` is what else the connection gets back in the same step. All of it goes
+    /// out as one update. Zero counts as well: an earlier release can be due only now
+    /// that the peer has less left.
+    pub(super) fn retire(&mut self, stream: StreamId, over: Option<Stream<R>>, freed: u32) {
+        let held = over.as_ref().map_or(0, |s| s.credit.retire());
+        self.release_connection(freed + held);
+        if let Some(at) = over.and_then(|s| R::unpaid_response(&s.role)) {
+            self.hold_slot(stream, at);
         }
     }
 

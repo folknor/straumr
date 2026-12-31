@@ -1,5 +1,54 @@
 //! Transport settings and the options specific to either endpoint.
 use super::*;
+use crate::h2::hpack;
+
+// Leave room for one additional maximum frame, including its header.
+// Representability alone does not guarantee available memory.
+const fn buffer_limit(ceiling: u64) -> u64 {
+    let available =
+        ceiling.saturating_sub(frame::MAX_FRAME_SIZE_LIMIT as u64 + frame::HEADER_LEN as u64);
+    if available < u32::MAX as u64 {
+        available
+    } else {
+        u32::MAX as u64
+    }
+}
+
+#[test]
+fn buffer_limits_leave_frame_room() {
+    assert_eq!(
+        buffer_limit(i32::MAX as u64),
+        i32::MAX as u64 - 16_777_215 - 9
+    );
+    assert_eq!(buffer_limit(i64::MAX as u64), u32::MAX as u64);
+}
+
+macro_rules! settings {
+    ($($setting:ident $getter:ident $range:expr;)*) => {
+        /// The settings of `h2::conn::Config` alone.
+        impl Setting { $(
+            #[doc = concat!("`", stringify!($getter), "`")]
+            pub const $setting: Self = Self::new(stringify!($getter), $range);
+        )* }
+    };
+}
+const WINDOW: (u64, u64) = (frame::INITIAL_WINDOW_SIZE as u64, frame::MAX_WINDOW as u64);
+const TABLE: (u64, u64) = (0, hpack::MAX_TABLE_SIZE as u64);
+// The size of a field list is among the shared settings, with what is over it.
+settings! {
+    // With none of these, no message could ever come, or the
+    // acknowledgment of the first SETTINGS would end the connection.
+    CONCURRENT_STREAMS max_concurrent_streams (1, u32::MAX as u64);
+    UNREAD_ANSWERS max_unread_answers (1, u32::MAX as u64);
+    STREAM_WINDOW stream_window WINDOW;
+    CONNECTION_WINDOW connection_window WINDOW;
+    FRAME_SIZE max_frame_size (frame::DEFAULT_MAX_FRAME_SIZE as u64, frame::MAX_FRAME_SIZE_LIMIT as u64);
+    HEADER_TABLE_SIZE header_table_size TABLE;
+    ENCODER_TABLE_SIZE encoder_table_size TABLE;
+    HEADER_BLOCK max_header_block (1, buffer_limit(isize::MAX as u64));
+    // One DATA frame with one byte.
+    OUTPUT max_output (frame::HEADER_LEN as u64 + 1, buffer_limit(isize::MAX as u64));
+}
 
 pub trait Options: Copy + std::fmt::Debug + Send + Sync + 'static {
     const DEFAULT: Self;
@@ -148,7 +197,7 @@ impl<P: Options> Config<P> {
     ///
     /// See [`Setting::bounds`] for the supported range.
     pub const fn try_max_concurrent_streams(mut self, n: u32) -> Result<Self, InvalidLimit> {
-        match validate(Setting::ConcurrentStreams, n as u64) {
+        match Setting::CONCURRENT_STREAMS.check(n as u64) {
             Ok(()) => {
                 self.max_concurrent_streams = Some(n);
                 Ok(self)
@@ -185,7 +234,7 @@ impl<P: Options> Config<P> {
     ///
     /// See [`Setting::bounds`] for the supported range.
     pub const fn try_stream_window(mut self, n: u32) -> Result<Self, InvalidLimit> {
-        match validate(Setting::StreamWindow, n as u64) {
+        match Setting::STREAM_WINDOW.check(n as u64) {
             Ok(()) => {
                 self.stream_window = WindowSize::new(n).unwrap();
                 Ok(self)
@@ -201,7 +250,7 @@ impl<P: Options> Config<P> {
     ///
     /// See [`Setting::bounds`] for the supported range.
     pub const fn try_connection_window(mut self, n: u32) -> Result<Self, InvalidLimit> {
-        match validate(Setting::ConnectionWindow, n as u64) {
+        match Setting::CONNECTION_WINDOW.check(n as u64) {
             Ok(()) => {
                 self.connection_window = WindowSize::new(n).unwrap();
                 Ok(self)
@@ -215,7 +264,7 @@ impl<P: Options> Config<P> {
     ///
     /// See [`Setting::bounds`] for the supported range.
     pub const fn try_max_frame_size(mut self, n: u32) -> Result<Self, InvalidLimit> {
-        match validate(Setting::FrameSize, n as u64) {
+        match Setting::FRAME_SIZE.check(n as u64) {
             Ok(()) => {
                 self.max_frame_size = FrameSize::new(n).unwrap();
                 Ok(self)
@@ -230,7 +279,7 @@ impl<P: Options> Config<P> {
     ///
     /// See [`Setting::bounds`] for the supported range.
     pub const fn try_header_table_size(mut self, n: u32) -> Result<Self, InvalidLimit> {
-        match validate(Setting::HeaderTableSize, n as u64) {
+        match Setting::HEADER_TABLE_SIZE.check(n as u64) {
             Ok(()) => {
                 self.header_table_size = TableSize::new(n as usize).unwrap();
                 Ok(self)
@@ -279,7 +328,7 @@ impl<P: Options> Config<P> {
     ///
     /// See [`Setting::bounds`] for the supported range.
     pub const fn try_max_header_list_size(mut self, n: u32) -> Result<Self, InvalidLimit> {
-        match validate(Setting::HeaderListSize, n as u64) {
+        match Setting::HEADER_LIST_SIZE.check(n as u64) {
             Ok(()) => {
                 self.max_header_list_size = Some(n);
                 Ok(self)
@@ -296,7 +345,7 @@ impl<P: Options> Config<P> {
     ///
     /// See [`Setting::bounds`] for the supported range.
     pub const fn try_max_header_block(mut self, n: u32) -> Result<Self, InvalidLimit> {
-        match validate(Setting::HeaderBlock, n as u64) {
+        match Setting::HEADER_BLOCK.check(n as u64) {
             Ok(()) => {
                 self.max_header_block = Some(n);
                 Ok(self)
@@ -319,7 +368,7 @@ impl<P: Options> Config<P> {
     ///
     /// See [`Setting::bounds`] for the supported range.
     pub const fn try_encoder_table_size(mut self, n: u32) -> Result<Self, InvalidLimit> {
-        match validate(Setting::EncoderTableSize, n as u64) {
+        match Setting::ENCODER_TABLE_SIZE.check(n as u64) {
             Ok(()) => {
                 self.encoder_table_size = TableSize::new(n as usize).unwrap();
                 Ok(self)
@@ -424,7 +473,7 @@ impl<P: Options> Config<P> {
     ///
     /// See [`Setting::bounds`] for the supported range.
     pub const fn try_max_unread_answers(mut self, n: u32) -> Result<Self, InvalidLimit> {
-        match validate(Setting::UnreadAnswers, n as u64) {
+        match Setting::UNREAD_ANSWERS.check(n as u64) {
             Ok(()) => {
                 self.max_unread_answers = Some(n);
                 Ok(self)
@@ -578,7 +627,7 @@ impl<P: Options> Config<P> {
     ///
     /// See [`Setting::bounds`] for the supported range.
     pub const fn try_max_output(mut self, n: u32) -> Result<Self, InvalidLimit> {
-        match validate(Setting::Output, n as u64) {
+        match Setting::OUTPUT.check(n as u64) {
             Ok(()) => {
                 self.max_output = n;
                 Ok(self)
@@ -688,56 +737,56 @@ fn a_setting_is_taken_or_refused_and_never_changed() {
         (
             Config::try_max_concurrent_streams,
             Config::get_max_concurrent_streams,
-            Setting::ConcurrentStreams,
+            Setting::CONCURRENT_STREAMS,
             1,
             u32::MAX,
         ),
         (
             Config::try_stream_window,
             Config::get_stream_window,
-            Setting::StreamWindow,
+            Setting::STREAM_WINDOW,
             frame::INITIAL_WINDOW_SIZE,
             MAX_WINDOW,
         ),
         (
             Config::try_connection_window,
             Config::get_connection_window,
-            Setting::ConnectionWindow,
+            Setting::CONNECTION_WINDOW,
             frame::INITIAL_WINDOW_SIZE,
             MAX_WINDOW,
         ),
         (
             Config::try_max_frame_size,
             Config::get_max_frame_size,
-            Setting::FrameSize,
+            Setting::FRAME_SIZE,
             16_384,
             (1 << 24) - 1,
         ),
         (
             Config::try_header_table_size,
             Config::get_header_table_size,
-            Setting::HeaderTableSize,
+            Setting::HEADER_TABLE_SIZE,
             0,
             268_435_486,
         ),
         (
             Config::try_encoder_table_size,
             Config::get_encoder_table_size,
-            Setting::EncoderTableSize,
+            Setting::ENCODER_TABLE_SIZE,
             0,
             268_435_486,
         ),
         (
             Config::try_max_header_list_size,
             Config::get_max_header_list_size,
-            Setting::HeaderListSize,
+            Setting::HEADER_LIST_SIZE,
             u32::try_from(HeaderField::new(b":status", b"200").size()).unwrap(),
             54_526_208,
         ),
         (
             Config::try_max_header_block,
             Config::get_max_header_block,
-            Setting::HeaderBlock,
+            Setting::HEADER_BLOCK,
             1,
             if usize::BITS == 32 {
                 2_147_483_647 - 16_777_215 - 9
@@ -748,14 +797,14 @@ fn a_setting_is_taken_or_refused_and_never_changed() {
         (
             Config::try_max_unread_answers,
             Config::get_max_unread_answers,
-            Setting::UnreadAnswers,
+            Setting::UNREAD_ANSWERS,
             1,
             u32::MAX,
         ),
         (
             Config::try_max_output,
             Config::get_max_output,
-            Setting::Output,
+            Setting::OUTPUT,
             10,
             if usize::BITS == 32 {
                 2_147_483_647 - 16_777_215 - 9
@@ -772,8 +821,9 @@ fn a_setting_is_taken_or_refused_and_never_changed() {
         for supplied in outside.into_iter().flatten() {
             let error = set(ServerConfig::new(), supplied).unwrap_err();
             let (min, max) = (u64::from(min), u64::from(max));
-            assert_eq!((error.setting, error.min, error.max), (setting, min, max));
-            assert_eq!(error.supplied, u64::from(supplied));
+            assert_eq!(error.setting(), setting);
+            assert_eq!(error.setting().bounds(), (min, max));
+            assert_eq!(error.supplied(), u64::from(supplied));
         }
     }
 }

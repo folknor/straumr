@@ -1146,7 +1146,7 @@ fn hpack_matches_the_independent_reading() {
             HeaderField::new(b"authorization", b"private"),
         ];
         let mut block = Vec::new();
-        encoder.encode(fields, &mut block).unwrap();
+        encoder.encode(&fields, &mut block).unwrap();
         let observed = reader.read(&block, 4096).unwrap();
         assert_eq!(reader.size(), encoder.table_size());
         assert_eq!(observed.len(), fields.len());

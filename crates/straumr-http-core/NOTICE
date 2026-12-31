@@ -34,7 +34,8 @@ Commit b23658c7145153e3888a28f87c7a57141a3e96f8
 License: MIT OR Apache-2.0 (LICENSES/h2-net-APACHE, LICENSES/h2-net-MIT)
 MIT: Copyright (c) 2026 James Gober
 Apache-2.0: Copyright (C) 2025 James Gober. [https://jamesgober.com]
-src/h2 including the frame, HPACK and connection tests. Adapted imports,
+src/h2 including the frame, HPACK and connection tests, and the reader of
+dictionaries in src/grammar/structured.rs. Adapted imports,
 formatting and punctuation, added client keepalive probes and ACK matching, and
 separated outbound HPACK storage from incoming continuation assembly.
 Extended control accounting, repeated settings handling, sensitive field

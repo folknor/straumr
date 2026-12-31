@@ -87,10 +87,16 @@ impl<R: Role> Connection<R> {
         stream: StreamId,
         error: FrameError,
     ) -> Handled {
-        if let Some(paid) = self.stray(stream, OnStream::Fault(kind, error))? {
-            return Ok((Step::Nothing, paid));
-        }
-        self.reset_for_peer(stream, StreamError::Frame(error), false)
+        let Some(s) = self.streams.remove(&stream) else {
+            return self.ignored(stream, OnStream::Fault(kind, error));
+        };
+        self.reset_for_peer(stream, &s, StreamError::Frame(error), false, 0)
+    }
+
+    /// A frame for a stream that is not open and that it cannot open.
+    fn ignored(&mut self, stream: StreamId, frame: OnStream) -> Handled {
+        let paid = self.absent(stream, frame)?.expect("opens no stream");
+        Ok((Step::Nothing, paid))
     }
 
     /// What a frame costs is paid before anything goes out for it.
@@ -113,41 +119,29 @@ impl<R: Role> Connection<R> {
                 self.recv_window.receive(flow)?;
                 self.check_backlog()?;
                 let pad = padding.map_or(0, |n| u32::from(n) + 1);
-                let Some(s) = self.streams.get_mut(&stream) else {
+                let Some(mut open) = open_stream(&mut self.streams, stream) else {
                     // Not open: the whole frame goes back to the window.
-                    let paid = self
-                        .stray(
-                            stream,
-                            OnStream::Data {
-                                flow,
-                                end: end_stream,
-                            },
-                        )?
-                        .expect("absent stream");
+                    let end = end_stream;
+                    let handled = self.ignored(stream, OnStream::Data { flow, end })?;
                     self.release_connection(flow);
-                    return Ok((Step::Nothing, paid));
+                    return Ok(handled);
                 };
-                // DATA before the final response head is malformed.
-                let early = s.receiving().is_none();
-                if s.receiving() == Some(Body::Ended) || early {
-                    let error = if s.receiving() == Some(Body::Ended) {
-                        StreamError::StreamClosed
-                    } else {
-                        StreamError::DataBeforeResponse
-                    };
-                    let handled = self.reset_for_peer(stream, error, end_stream)?;
-                    self.release_connection(flow);
-                    return Ok(handled);
+                let s = open.get_mut();
+                let receiving = s.receiving();
+                let fault = match receiving {
+                    Some(Body::Ended) => Some(StreamError::StreamClosed),
+                    // DATA before the final response head is malformed.
+                    None => Some(StreamError::DataBeforeResponse),
+                    Some(body) => {
+                        s.recv_window.receive(flow)?;
+                        body.check(data.len(), end_stream).err()
+                    }
+                };
+                if let Some(fault) = fault {
+                    let s = open.remove();
+                    // Nothing of this frame was handed out.
+                    return self.reset_for_peer(stream, &s, fault, end_stream, flow);
                 }
-                s.recv_window.receive(flow)?;
-                if let Err(fault) = s.receiving_mut().check(data.len(), end_stream) {
-                    let handled = self.reset_for_peer(stream, fault, end_stream)?;
-                    self.release_connection(flow);
-                    return Ok(handled);
-                }
-                let over =
-                    s.receiving() != Some(Body::Tunnel) && R::over_body(&mut s.role, data.len());
-                s.receiving_mut().commit(data.len(), end_stream);
                 let paid = if !data.is_empty() {
                     self.ledger.work()
                 } else if end_stream {
@@ -155,16 +149,35 @@ impl<R: Role> Connection<R> {
                 } else {
                     self.ledger.control()?
                 };
-                let data_len = flow - pad;
-                let parked = s.credit.receive(data_len);
-                // Padding is never handed out, so it goes back at once. Even
-                // without any, this frame may have used up what the peer had
-                // left, so that it needs the credit released before.
-                self.stream_released(stream, pad);
-                self.release_connection(pad + parked);
+                let over = receiving != Some(Body::Tunnel) && R::over_body(&mut s.role, data.len());
+                s.receiving_mut().commit(data.len());
+                if end_stream {
+                    s.end_receiving(&mut self.ledger);
+                }
+                // Padding is never handed out, so it goes back at once, and so does
+                // what nobody is to release.
+                let body = flow - pad;
+                let (widened, freed) = if over {
+                    // It is let go of, so the stream gets no more for it. The credit
+                    // of earlier bytes is none of its business.
+                    (pad, pad + body)
+                } else {
+                    let parked = s.credit.receive(body);
+                    let done = if self.config.auto_release {
+                        s.credit.take(data.len())
+                    } else {
+                        Released::default()
+                    };
+                    (pad + done.stream, pad + parked + done.connection)
+                };
+                let update = s.release(widened, self.windows.stream_window);
+                let finished = if end_stream { if_over(open) } else { None };
+                self.widen(stream, update);
+                self.retire(stream, finished, freed);
                 if data.is_empty() && !end_stream {
                     return Ok((Step::Nothing, paid));
                 }
+                // Behind the updates, so that a round trip has what they allow in it.
                 if self.state == State::Open
                     && !self.side.announcing()
                     && let Some(ceiling) = self.config.growth.0
@@ -186,23 +199,12 @@ impl<R: Role> Connection<R> {
                         },
                     );
                 }
-                let payload_at = at + frame::HEADER_LEN + usize::from(padding.is_some());
                 if over {
-                    self.discard(stream, data.len());
-                    if end_stream {
-                        self.end_peer(stream);
-                    }
                     return Ok((Step::BodyTooLarge(stream, end_stream), paid));
-                }
-                if self.config.auto_release {
-                    self.release(stream, data.len());
-                }
-                if end_stream {
-                    self.end_peer(stream);
                 }
                 let step = Step::Data {
                     stream,
-                    at: payload_at,
+                    at: at + frame::HEADER_LEN + usize::from(padding.is_some()),
                     len: data.len(),
                     end_stream,
                 };
@@ -234,24 +236,21 @@ impl<R: Role> Connection<R> {
                 Ok((Step::Nothing, self.ledger.control()?))
             }
             Frame::RstStream { stream, code } => {
-                if let Some(paid) = self.stray(stream, OnStream::Cancel)? {
-                    return Ok((Step::Nothing, paid));
-                }
-                let paid = match self.streams.get(&stream) {
-                    // A client paid for the stream with a request of its own, and
-                    // the server is done with a request that it has answered.
-                    Some(s)
-                        if s.sending() == Some(Body::Ended)
-                            || R::unpaid_response(&s.role).is_none() =>
-                    {
-                        Paid::by(Bound::Stream)
-                    }
-                    _ => self.charge_reset(stream),
-                };
                 let Some(s) = self.streams.remove(&stream) else {
-                    return Ok((Step::Nothing, paid));
+                    return self.ignored(stream, OnStream::Cancel);
                 };
-                if let Some(at) = R::unpaid_response(&s.role) {
+                // A client paid for the stream with a request of its own, and
+                // the server is done with a request that it has answered.
+                let response = R::unpaid_response(&s.role);
+                let paid = if response.is_none()
+                    || s.sending() == Some(Body::Ended)
+                    || R::charged(&s.role)
+                {
+                    Paid::by(Bound::Stream)
+                } else {
+                    self.pay_for_reset()
+                };
+                if let Some(at) = response {
                     // Part of the response may still wait in the
                     // output, where no slot stands for it any more.
                     self.count_answer(at)?;
@@ -312,9 +311,9 @@ impl<R: Role> Connection<R> {
                     low = low.min(self.peer.header_table_size);
                     peak = peak.max(self.peer.initial_window_size);
                 }
-                self.encoder.set_peer_max_size(low as usize);
-                self.encoder
-                    .set_peer_max_size(self.peer.header_table_size as usize);
+                let encoder = &mut self.out.encoder;
+                encoder.set_peer_max_size(low as usize);
+                encoder.set_peer_max_size(self.peer.header_table_size as usize);
                 let final_size = self.peer.initial_window_size;
                 if final_size != initial || peak != initial {
                     for st in self.streams.values_mut() {
@@ -393,14 +392,15 @@ impl<R: Role> Connection<R> {
                     self.check_writable = true;
                     return Ok((Step::Nothing, paid));
                 };
-                if let Some(paid) = self.stray(stream, OnStream::Update)? {
-                    return Ok((Step::Nothing, paid));
-                }
                 let connection = self.send_window.available();
                 let room = self.data_room();
-                let s = self.streams.get_mut(&stream).expect("open stream");
+                let Some(mut open) = open_stream(&mut self.streams, stream) else {
+                    return self.ignored(stream, OnStream::Update);
+                };
+                let s = open.get_mut();
                 let Ok(next) = s.send_window.credit(increment) else {
-                    return self.reset_for_peer(stream, StreamError::FlowControl, false);
+                    let s = open.remove();
+                    return self.reset_for_peer(stream, &s, StreamError::FlowControl, false, 0);
                 };
                 let paid = self.ledger.update()?;
                 s.send_window = next;
@@ -421,6 +421,7 @@ impl<R: Role> Connection<R> {
         else {
             return Ok((Step::Nothing, Paid::by(Bound::Block)));
         };
+        let receiving = self.streams.get(&stream).map(Stream::receiving);
         // Decode first, whatever happens to the stream: the HPACK table must
         // stay in step with the peer's.
         let overflow = self
@@ -428,25 +429,22 @@ impl<R: Role> Connection<R> {
             .decode_collect(
                 &self.assembly.bytes,
                 &mut self.list,
-                R::collect(self.streams.contains_key(&stream)),
+                R::collect(receiving.is_some()),
             )
             .map_err(ConnErrorKind::Hpack)?;
-        if let Some(paid) = self.stray(stream, OnStream::Fields(end_stream))? {
+        if receiving.is_none()
+            && let Some(paid) = self.absent(stream, OnStream::Fields(end_stream))?
+        {
             return Ok((Step::Nothing, paid));
         }
         // RFC 9113 section 8.5 forbids HEADERS on a connected stream.
         // As with any stream error, decode the entire block before resetting.
         // After the peer's END_STREAM they are refused as on any stream.
-        if self
-            .streams
-            .get(&stream)
-            .is_some_and(|s| s.receiving() == Some(Body::Tunnel))
+        if receiving == Some(Some(Body::Tunnel))
+            && let Some(s) = self.streams.remove(&stream)
         {
-            return self.reset_for_peer(
-                stream,
-                StreamError::Fields(Rejection::Malformed(Malformed::TunnelHeaders)),
-                end_stream,
-            );
+            let error = StreamError::Fields(Rejection::Malformed(Malformed::TunnelHeaders));
+            return self.reset_for_peer(stream, &s, error, end_stream, 0);
         }
         R::headers(self, overflow, stream, end_stream)
     }

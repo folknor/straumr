@@ -1,9 +1,11 @@
 //! Extensible priorities (RFC 9218): the `priority` field and the
-//! `PRIORITY_UPDATE` frame, both a Structured Field dictionary (RFC 8941).
+//! `PRIORITY_UPDATE` frame, both a Structured Field dictionary (RFC 9651).
 //!
 //! The connection reads the signals and passes them on; which response
 //! gets the next window is the scheduler's decision, and the scheduler is
 //! the driver's.
+
+use crate::grammar::structured::{Item, dictionary};
 
 /// RFC 9218 urgency in scheduling order, highest priority first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -71,7 +73,7 @@ impl Default for PriorityParams {
 
 impl PriorityParams {
     /// Parses a Priority Field Value. A value that is not a valid
-    /// dictionary gives the defaults (RFC 8941 says to ignore a field that
+    /// dictionary gives the defaults (RFC 9651 says to ignore a field that
     /// fails to parse); a member of the wrong type or out of range is
     /// ignored and its default kept (RFC 9218 section 4); unknown members
     /// are ignored.
@@ -84,20 +86,7 @@ impl PriorityParams {
     /// dictionary (a `PRIORITY_UPDATE` with such a value is ignored).
     #[must_use]
     pub fn try_parse(value: &[u8]) -> Option<Self> {
-        let mut p = Self::default();
-        let mut s = Scan { b: value, at: 0 };
-        s.skip_sp();
-        if s.done() {
-            return Some(p);
-        }
-        loop {
-            let key = s.key()?;
-            let item = if s.eat(b'=') {
-                s.member()?
-            } else {
-                Item::Bool(true)
-            };
-            s.params()?;
+        dictionary(value, Self::default(), |mut p, key, item| {
             match (key, item) {
                 (b"u", Item::Int(u)) => {
                     p.urgency = u8::try_from(u)
@@ -112,197 +101,8 @@ impl PriorityParams {
                 (b"i", _) => p.incremental = Self::default().incremental,
                 _ => {}
             }
-            s.skip_ows();
-            if s.done() {
-                return Some(p);
-            }
-            if !s.eat(b',') {
-                return None;
-            }
-            s.skip_ows();
-            if s.done() {
-                // A trailing comma.
-                return None;
-            }
-        }
-    }
-}
-
-enum Item {
-    Int(i64),
-    Bool(bool),
-    Other,
-}
-
-struct Scan<'a> {
-    b: &'a [u8],
-    at: usize,
-}
-
-impl<'a> Scan<'a> {
-    fn peek(&self) -> Option<u8> {
-        self.b.get(self.at).copied()
-    }
-
-    fn done(&self) -> bool {
-        self.at >= self.b.len()
-    }
-
-    fn eat(&mut self, c: u8) -> bool {
-        if self.peek() == Some(c) {
-            self.at += 1;
-            true
-        } else {
-            false
-        }
-    }
-
-    fn skip_sp(&mut self) {
-        while self.peek() == Some(b' ') {
-            self.at += 1;
-        }
-    }
-
-    fn skip_ows(&mut self) {
-        while self.peek().is_some_and(crate::grammar::is_ows) {
-            self.at += 1;
-        }
-    }
-
-    fn take_while(&mut self, f: impl Fn(u8) -> bool) -> &'a [u8] {
-        let start = self.at;
-        while self.peek().is_some_and(&f) {
-            self.at += 1;
-        }
-        &self.b[start..self.at]
-    }
-
-    /// `key = ( lcalpha / "*" ) *( lcalpha / DIGIT / "_" / "-" / "." / "*" )`
-    fn key(&mut self) -> Option<&'a [u8]> {
-        if !matches!(self.peek(), Some(b'a'..=b'z' | b'*')) {
-            return None;
-        }
-        Some(
-            self.take_while(|c| matches!(c, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-' | b'.' | b'*')),
-        )
-    }
-
-    /// `;key[=bare-item]` parameters, read and dropped.
-    fn params(&mut self) -> Option<()> {
-        while self.eat(b';') {
-            self.skip_sp();
-            let _ = self.key()?;
-            if self.eat(b'=') {
-                let _ = self.bare_item()?;
-            }
-        }
-        Some(())
-    }
-
-    /// Dictionary values can also be inner lists (RFC 8941 section 4.2.1.2).
-    /// Neither priority parameter uses a list, but it must parse before we
-    /// can use the other members. Only items can appear inside a list.
-    fn member(&mut self) -> Option<Item> {
-        if !self.eat(b'(') {
-            return self.bare_item();
-        }
-        loop {
-            self.skip_sp();
-            if self.eat(b')') {
-                return Some(Item::Other);
-            }
-            let _ = self.bare_item()?;
-            self.params()?;
-            if !matches!(self.peek(), Some(b' ' | b')')) {
-                return None;
-            }
-        }
-    }
-
-    fn bare_item(&mut self) -> Option<Item> {
-        match self.peek()? {
-            b'-' | b'0'..=b'9' => self.number(),
-            b'?' => {
-                self.at += 1;
-                match self.peek()? {
-                    b'0' => {
-                        self.at += 1;
-                        Some(Item::Bool(false))
-                    }
-                    b'1' => {
-                        self.at += 1;
-                        Some(Item::Bool(true))
-                    }
-                    _ => None,
-                }
-            }
-            b'"' => {
-                self.at += 1;
-                loop {
-                    match self.peek()? {
-                        b'"' => {
-                            self.at += 1;
-                            return Some(Item::Other);
-                        }
-                        b'\\' => {
-                            self.at += 1;
-                            if !matches!(self.peek()?, b'"' | b'\\') {
-                                return None;
-                            }
-                            self.at += 1;
-                        }
-                        0x20..=0x7e => self.at += 1,
-                        _ => return None,
-                    }
-                }
-            }
-            b':' => {
-                self.at += 1;
-                // RFC 8941 section 4.2.7 permits missing base64 padding.
-                // Check the final quantum without materializing the bytes.
-                let data =
-                    self.take_while(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/'));
-                let padding = self.take_while(|c| c == b'=');
-                let valid = match data.len() % 4 {
-                    0 => padding.is_empty(),
-                    2 => padding.len() <= 2,
-                    3 => padding.len() <= 1,
-                    _ => false,
-                };
-                (valid && self.eat(b':')).then_some(Item::Other)
-            }
-            b'A'..=b'Z' | b'a'..=b'z' | b'*' => {
-                let _ =
-                    self.take_while(|c| crate::grammar::is_tchar(c) || matches!(c, b':' | b'/'));
-                Some(Item::Other)
-            }
-            _ => None,
-        }
-    }
-
-    /// An integer (at most 15 digits) or a decimal (at most 12 digits, a
-    /// dot, and 1 to 3 more).
-    fn number(&mut self) -> Option<Item> {
-        let negative = self.eat(b'-');
-        let int = self.take_while(|c| c.is_ascii_digit());
-        if int.is_empty() {
-            return None;
-        }
-        if self.eat(b'.') {
-            let frac = self.take_while(|c| c.is_ascii_digit());
-            if int.len() > 12 || frac.is_empty() || frac.len() > 3 {
-                return None;
-            }
-            return Some(Item::Other);
-        }
-        if int.len() > 15 {
-            return None;
-        }
-        let mut v: i64 = 0;
-        for d in int {
-            v = v * 10 + i64::from(d - b'0');
-        }
-        Some(Item::Int(if negative { -v } else { v }))
+            p
+        })
     }
 }
 
@@ -368,8 +168,15 @@ mod tests {
                 incremental: true
             })
         );
+        // A date is no integer, and neither it nor a display string spoils the
+        // members beside it.
+        assert_eq!(
+            PriorityParams::try_parse(b"u=1, x=%\"f%c3%bc\", i, u=@5, y=(@1;z=%\"\")"),
+            Some(p(3, true))
+        );
         for bad in [
-            &b"i, x=(1, 2)"[..],
+            &b"i, x=%\"%C3\""[..],
+            b"i, x=(1, 2)",
             b"i, x=(:Z:)",
             b"i, x=:a=b:",
             b"i, x=:Z:",

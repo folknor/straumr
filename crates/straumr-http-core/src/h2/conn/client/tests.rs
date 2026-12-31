@@ -971,7 +971,10 @@ fn headers(
 ) -> Vec<C> {
     let mut block = vec![];
     enc.encode(
-        fields.iter().map(|(n, v)| HeaderField::new(n, v)),
+        &fields
+            .iter()
+            .map(|(n, v)| HeaderField::new(n, v))
+            .collect::<Vec<_>>(),
         &mut block,
     )
     .unwrap();
@@ -1514,9 +1517,9 @@ fn sensitive_fields_do_not_enter_the_dynamic_table() {
         fields: &[HeaderField::sensitive(b"X-Private", b"password")],
         ..get("/")
     };
-    let size = c.encoder.table_size();
+    let size = c.out.encoder.table_size();
     c.send_request(&req, AfterHeaders::End).unwrap();
-    assert_eq!(c.encoder.table_size(), size);
+    assert_eq!(c.out.encoder.table_size(), size);
 }
 
 #[test]
@@ -1613,7 +1616,7 @@ fn informational_heads_forbid_content_length() {
 #[test]
 fn repeated_settings_preserve_intermediate_limits() {
     let mut c = client_with_stream("GET");
-    assert!(c.encoder.table_size() > 0);
+    assert!(c.out.encoder.table_size() > 0);
     let mut wire = vec![];
     frame::settings_frame(
         &[
@@ -1626,8 +1629,8 @@ fn repeated_settings_preserve_intermediate_limits() {
     .unwrap();
     feed_all(&mut c, &wire);
     assert!(drain_client(&mut c).is_empty());
-    assert_eq!(c.encoder.table_size(), 0);
-    assert_eq!(c.encoder.table_max(), 4096);
+    assert_eq!(c.out.encoder.table_size(), 0);
+    assert_eq!(c.out.encoder.table_max(), 4096);
 
     wire.clear();
     frame::encode(
@@ -2142,6 +2145,29 @@ fn data_room_and_wake_agree_through_the_last_header_byte() {
     c.consume_output(1);
     assert_eq!(c.send_state(stream), SendState::Ready(1));
     assert_eq!(drain_client(&mut c), [C::Writable(stream.value())]);
+}
+
+/// A stream and a request without one wait for the same room, each on its own. Neither
+/// loses its turn when the other takes it.
+#[test]
+fn trailers_and_the_next_request_both_wake() {
+    let mut c = client(ClientConfig::new().try_max_output(10).unwrap());
+    c.send_window = SendWindow::new(WindowSize::new(0).unwrap());
+    let first = c.send_request(&get("/"), AfterHeaders::More).unwrap();
+    let next = |c: &mut ClientConn| c.send_request(&get("/b"), AfterHeaders::End);
+    assert_eq!(c.send_trailers(first, &[]), Err(SendError::OutputFull));
+    assert_eq!(next(&mut c), Err(SendError::OutputFull));
+    c.consume_output(c.output().len() - 10);
+    assert!(drain_client(&mut c).is_empty());
+    c.consume_output(1);
+    let event = c.poll().unwrap();
+    assert!(matches!(event, Some(Event::Writable { stream }) if stream == first));
+    c.send_trailers(first, &[HeaderField::new(b"a", b"b")])
+        .unwrap();
+    assert!(c.poll().unwrap().is_none());
+    c.consume_output(usize::MAX);
+    assert_eq!(drain_client(&mut c), [C::Writable(3)]);
+    assert_eq!(next(&mut c), Ok(sid(3)));
 }
 
 #[test]

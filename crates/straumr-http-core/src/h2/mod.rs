@@ -20,7 +20,6 @@ macro_rules! codepoints {
     };
 }
 
-pub(crate) mod bounds;
 pub mod conn;
 mod error;
 pub mod frame;

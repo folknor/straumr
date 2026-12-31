@@ -2,15 +2,108 @@
 use super::output::Writes;
 use super::*;
 
-#[derive(Default)]
+/// Everything that goes out. How full it is and the HPACK state of what was
+/// written change together, so whoever sends needs no more of the connection.
 pub(super) struct OutputQueue<W> {
     bytes: Vec<u8>,
     head: usize,
+    /// See [`Config::try_max_output`].
+    limit: usize,
+    pub(super) encoder: Encoder,
+    // An outbound head can interleave with an inbound CONTINUATION chain.
+    block: Vec<u8>,
     pub(super) consumed: OutputEnd,
     pub(super) writes: W,
     pub(super) unread_answers: BTreeSet<OutputEnd>,
 }
 impl<W: Writes> OutputQueue<W> {
+    pub(super) fn new(limit: u32, table: TableSize) -> Self {
+        Self {
+            bytes: Vec::new(),
+            head: 0,
+            limit: limit as usize,
+            encoder: Encoder::new(table),
+            block: Vec::new(),
+            consumed: OutputEnd::default(),
+            writes: W::default(),
+            unread_answers: BTreeSet::new(),
+        }
+    }
+    /// Without any, no new field section can start. One may cross the limit.
+    pub(super) fn room(&self) -> usize {
+        self.limit.saturating_sub(self.len())
+    }
+    /// Room for DATA in frames of up to `max_frame_size`.
+    pub(super) fn data_room(&self, max_frame_size: FrameSize) -> usize {
+        let max_frame = max_frame_size.value() as usize;
+        // Each complete frame and the last partial one need their own header.
+        let room = self.room();
+        let full = max_frame + frame::HEADER_LEN;
+        (room / full) * max_frame + (room % full).saturating_sub(frame::HEADER_LEN)
+    }
+
+    /// Encodes and writes a field section, the one way any goes out.
+    /// Returns whether it ended the stream. If the output is full, the caller
+    /// has to note who waits for it: a stream, or a request without one so far.
+    pub(super) fn section(
+        &mut self,
+        stream: StreamId,
+        mut section: Section<'_>,
+        max_frame_size: FrameSize,
+    ) -> Result<bool, SendError> {
+        // One bounded section may cross the high water mark. Control frames
+        // use their own budget and never have to wait behind this check.
+        let limit = tuning::OUTGOING_SECTION;
+        if section.size() > limit {
+            return Err(SendError::SectionTooLarge { limit });
+        }
+        if self.room() == 0 {
+            return Err(SendError::OutputFull);
+        }
+        let end_stream = section.end_stream();
+        let mut block = std::mem::take(&mut self.block);
+        block.clear();
+        section.encode(&mut self.encoder, &mut block);
+        self.write_block(stream, &block, end_stream, max_frame_size);
+        self.block = block;
+        Ok(end_stream)
+    }
+
+    /// Writes a field block as `HEADERS` and as many `CONTINUATION` frames
+    /// as the peer's maximum frame size needs.
+    fn write_block(
+        &mut self,
+        stream: StreamId,
+        block: &[u8],
+        end_stream: bool,
+        max_frame_size: FrameSize,
+    ) {
+        let mut chunks = block.chunks(max_frame_size.value() as usize);
+        let first = chunks.next().unwrap_or_default();
+        let mut rest = chunks.peekable();
+        self.write_frame(
+            &Frame::Headers {
+                stream,
+                end_stream,
+                end_headers: rest.peek().is_none(),
+                priority: None,
+                fragment: first,
+                padding: None,
+            },
+            max_frame_size,
+        );
+        while let Some(chunk) = rest.next() {
+            self.write_frame(
+                &Frame::Continuation {
+                    stream,
+                    end_headers: rest.peek().is_none(),
+                    fragment: chunk,
+                },
+                max_frame_size,
+            );
+        }
+    }
+
     pub(super) fn pending(&self) -> &[u8] {
         &self.bytes[self.head..]
     }
@@ -113,6 +206,10 @@ impl<W: Writes> OutputQueue<W> {
     pub(super) fn shrink(&mut self, limit: usize) {
         if self.bytes.is_empty() && self.bytes.capacity() > limit {
             self.bytes.shrink_to_fit();
+        }
+        self.block.clear();
+        if self.block.capacity() > limit {
+            self.block.shrink_to_fit();
         }
         self.writes.shrink(limit);
         if self.unread_answers.is_empty() && ordered::release_roots(limit) {

@@ -4,6 +4,7 @@ use crate::h2::tests::{deliver, feed_all, initial_decoder, initial_encoder, sid}
 
 mod attacks;
 mod budgets;
+mod exchanges;
 mod extended_connect;
 mod oversized_requests;
 mod priorities;
@@ -38,7 +39,10 @@ impl Client {
         let mut block = vec![];
         self.enc
             .encode(
-                fields.iter().map(|(n, v)| HeaderField::new(n, v)),
+                &fields
+                    .iter()
+                    .map(|(n, v)| HeaderField::new(n, v))
+                    .collect::<Vec<_>>(),
                 &mut block,
             )
             .unwrap();
@@ -188,7 +192,8 @@ fn refuse(conn: &mut ServerConn, stream: u32, end: bool, status: crate::FinalSta
         Ok(ResponsePlan::Ended)
     );
     if !end {
-        conn.reset(sid(stream), ErrorCode::NO_ERROR);
+        assert_eq!(conn.end_exchange(sid(stream)), Ok(()));
+        assert!(!conn.streams.contains_key(&sid(stream)));
     }
 }
 
@@ -1538,7 +1543,7 @@ fn test_request_event_lends_the_received_section() {
     ];
     let mut client = Client::new();
     let mut block = vec![];
-    client.enc.encode(sent, &mut block).unwrap();
+    client.enc.encode(&sent, &mut block).unwrap();
     let _ = client.frame(&Frame::Headers {
         stream: sid(1),
         end_stream: false,
@@ -2755,6 +2760,9 @@ fn only_the_reset_finishing_an_early_reply_needs_a_flush() {
         conn.consume_output(usize::MAX);
         assert!(conn.flush_pending());
         assert_eq!(conn.reply_pending(), owed);
+        // It is a part of the reply, so what holds for that holds for it.
+        let limits: Vec<_> = conn.reply_timeouts().collect();
+        assert_eq!(limits, if owed { vec![Timeout::Off] } else { vec![] });
         conn.flushed();
         assert!(!conn.reply_pending() && !conn.flush_pending());
     }

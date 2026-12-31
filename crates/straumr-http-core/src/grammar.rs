@@ -16,6 +16,9 @@ pub(crate) use class::is_qdtext;
 pub use class::{hex_value, is_tchar};
 use class::{is_host_char, is_target_char};
 
+#[cfg(feature = "h2")]
+pub(crate) mod structured;
+
 use crate::{error::HttpRule, memchr::find_byte};
 use std::net::Ipv6Addr;
 

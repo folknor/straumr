@@ -527,7 +527,7 @@ fn test_prepare_stored_head_allocates_nothing() {
 #[test]
 #[cfg(feature = "h2")]
 fn test_an_http_2_head_has_two_blocks() {
-    use straumr_http_core::{FinalStatus, h2::conn::ResponseHead};
+    use straumr_http_core::{FinalStatus, h2::conn::ReplyHead};
     let date = HttpDate::from_unix_seconds(1_700_000_000);
     let (server, [id, ..]) = requests();
     let token = server.reply_to(id).unwrap();
@@ -535,7 +535,7 @@ fn test_an_http_2_head_has_two_blocks() {
         let response = (0..count).fold(Response::text(FinalStatus::OK, "ok"), |head, n| {
             head.header(&format!("X-Field-{n}"), "a value of some length")
         });
-        let (head, m) = measure(|| ResponseHead::new(token, &response, Some(&date)));
+        let (head, m) = measure(|| ReplyHead::new(token, &response, Some(&date)));
         assert!(head.is_ok());
         assert_eq!(m.allocations, 2, "{count}: {m:?}");
     }
@@ -601,16 +601,16 @@ fn a_consumed_priority_leaves_no_allocation_after_idle_cleanup() {
 #[test]
 #[cfg(feature = "h2")]
 fn test_sending_an_http_2_head_allocates_nothing() {
-    use straumr_http_core::{FinalStatus, h2::conn::ResponseHead};
+    use straumr_http_core::{FinalStatus, h2::conn::ReplyHead};
     let (mut server, streams) = requests();
     let response = Response::text(FinalStatus::OK, "ok").header("X-Mixed", "a value");
     let [warm @ .., last] = streams;
     for id in warm {
-        let head = ResponseHead::new(server.reply_to(id).unwrap(), &response, None).unwrap();
+        let head = ReplyHead::new(server.reply_to(id).unwrap(), &response, None).unwrap();
         assert!(head.send(&mut server).is_ok());
         server.consume_output(usize::MAX);
     }
-    let head = ResponseHead::new(server.reply_to(last).unwrap(), &response, None).unwrap();
+    let head = ReplyHead::new(server.reply_to(last).unwrap(), &response, None).unwrap();
     let (sent, m) = measure(|| head.send(&mut server));
     assert!(sent.is_ok());
     assert_eq!(m.allocations, 0, "{m:?}");

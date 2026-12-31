@@ -39,9 +39,6 @@ impl sealed::Sealed for Client {
     fn forget(&mut self, id: ClientId) {
         self.forgotten = self.forgotten.max(Some(id));
     }
-    fn wait_open(&mut self, full: bool) {
-        self.wants_open = full;
-    }
     fn retry_open(conn: &mut ClientConn) -> Option<StreamId> {
         if std::mem::take(&mut conn.side.wants_open) {
             conn.next_open().ok()
@@ -76,7 +73,7 @@ impl sealed::Sealed for Client {
         for id in left_out {
             if let Some(s) = conn.streams.remove(&id) {
                 // A server that had begun to answer it may go on.
-                conn.remember(id.wire(), &s);
+                conn.remember(id.wire(), &s, false);
                 conn.release_connection(s.credit.retire());
                 conn.events.push_back(Step::Reset {
                     stream: id.wire(),
@@ -141,13 +138,14 @@ impl Connection<Client> {
     /// Client: a field block on one of this side's streams: a response
     /// head (informational or final) or trailers.
     fn response_block(&mut self, stream: StreamId, end_stream: bool) -> Handled {
-        let id = stream;
-        let s = self.streams.get_mut(&id).expect("open response");
+        let mut open = open_stream(&mut self.streams, stream).expect("open response");
+        let s = open.get_mut();
         if s.receiving() == Some(Body::Ended) {
-            return self.reset_for_peer(stream, StreamError::StreamClosed, end_stream);
+            let s = open.remove();
+            return self.reset_for_peer(stream, &s, StreamError::StreamClosed, end_stream, 0);
         }
-        let reject = |this: &mut Self, reason: Rejection| -> Handled {
-            this.reset_for_peer(stream, StreamError::Fields(reason), end_stream)
+        let reject = |this: &mut Self, s: &Stream<Client>, reason: Rejection| -> Handled {
+            this.reset_for_peer(stream, s, StreamError::Fields(reason), end_stream, 0)
         };
         let most = self.config.get_max_header_list_size();
         if s.answered() {
@@ -158,35 +156,50 @@ impl Connection<Client> {
                 fields::Trailers::Response(&self.limits),
                 s.receiving().and_then(Body::remaining),
             ) {
-                return reject(self, reason);
+                let s = open.remove();
+                return reject(self, &s, reason);
             }
-            self.end_peer(stream);
+            s.end_receiving(&mut self.ledger);
+            let over = if_over(open);
+            self.retire(stream, over, 0);
             return Ok((Step::Trailers(stream), Paid::by(Bound::Stream)));
         }
         let Some(section) = self.list.complete() else {
-            return reject(self, Rejection::OverLimit(OverLimit::header_list(most)));
+            let s = open.remove();
+            return reject(self, &s, Rejection::OverLimit(OverLimit::header_list(most)));
         };
         if let Err(over) = fields::response_budget(section, &self.limits) {
-            return reject(self, Rejection::OverLimit(over));
+            let s = open.remove();
+            return reject(self, &s, Rejection::OverLimit(over));
         }
         let (status, kind, framing, length) = match fields::check_response(section, s.role.method) {
             Ok(v) => v,
-            Err(m) => return reject(self, Rejection::Malformed(m)),
+            Err(m) => {
+                let s = open.remove();
+                return reject(self, &s, Rejection::Malformed(m));
+            }
         };
         if let Err(reason) =
             ResponseFraming::status(kind, end_stream).and_then(|()| framing.check_end(end_stream))
         {
-            return reject(self, Rejection::Malformed(reason));
+            let s = open.remove();
+            return reject(self, &s, Rejection::Malformed(reason));
         }
         if kind.is_interim() {
             if s.role.interim == self.config.options.max_interim {
                 let reason =
                     Rejection::OverLimit(OverLimit::interim(self.config.options.max_interim));
-                return reject(self, reason);
+                let s = open.remove();
+                return reject(self, &s, reason);
             }
             let size = s.role.interim_size.saturating_add(self.list.size());
             if size > most as usize {
-                return reject(self, Rejection::OverLimit(OverLimit::interim_lists(most)));
+                let s = open.remove();
+                return reject(
+                    self,
+                    &s,
+                    Rejection::OverLimit(OverLimit::interim_lists(most)),
+                );
             }
             s.role.interim += 1;
             s.role.interim_size = size;
@@ -197,11 +210,11 @@ impl Connection<Client> {
             };
             return Ok((step, Paid::by(Bound::Stream)));
         }
-        if let Some(s) = self.streams.get_mut(&id) {
-            s.answer(framing);
-        }
+        s.answer(framing);
         if end_stream {
-            self.end_peer(stream);
+            s.end_receiving(&mut self.ledger);
+            let over = if_over(open);
+            self.retire(stream, over, 0);
         }
         let step = Step::Response {
             stream,
@@ -275,7 +288,14 @@ impl Connection<Client> {
             return Err(SendError::Busy);
         }
         let (section, request_length) = Section::request(request, end_stream)?;
-        let end_stream = self.write_section(stream, section)?;
+        let sent = self.out.section(stream, section, self.peer.max_frame_size);
+        // Nothing of the stream is there yet, so the connection waits for it.
+        match sent {
+            Ok(_) => self.side.wants_open = false,
+            Err(SendError::OutputFull) => self.side.wants_open = true,
+            Err(_) => {}
+        }
+        let end_stream = sent?;
         self.side.next_stream = ClientId::checked(stream).next();
         let method = Kind::from(request.target.method());
         let output = RequestOutput::new();

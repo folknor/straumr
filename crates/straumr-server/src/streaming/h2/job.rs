@@ -30,7 +30,7 @@ use std::{
 };
 use straumr_base::panics::discard;
 use straumr_base::time::Clock;
-use straumr_http_core::{UsageError, h2::conn::ResponseHead};
+use straumr_http_core::{UsageError, h2::conn::ReplyHead};
 
 /// `A` is however the app is held where this runs.
 pub(super) struct Job<A> {
@@ -298,7 +298,7 @@ async fn trailing(
 
 async fn buffered(
     page: &mut Page<'_>,
-    head: (ResponseHead, straumr_base::time::Timeout),
+    head: (ReplyHead, straumr_base::time::Timeout),
     bytes: &[u8],
     trailers: Option<super::super::reply::Pending>,
 ) -> Result<(), Failed> {

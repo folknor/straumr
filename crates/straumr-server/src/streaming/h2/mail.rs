@@ -25,7 +25,7 @@ use straumr_base::{
     panics::let_go,
     wakers::{CallerWaker, wake_all},
 };
-use straumr_http_core::h2::conn::ResponseHead;
+use straumr_http_core::h2::conn::ReplyHead;
 
 /// Rung by the mail of each stream that has something for the connection.
 #[derive(Default)]
@@ -64,7 +64,7 @@ impl Bell {
 /// The next part of a response, in this order: a head, bytes and an end.
 #[derive(Default)]
 pub(super) struct Part {
-    pub head: Option<(ResponseHead, straumr_base::time::Timeout)>,
+    pub head: Option<(ReplyHead, straumr_base::time::Timeout)>,
     pub block: Vec<u8>,
     pub end: Option<End>,
 }

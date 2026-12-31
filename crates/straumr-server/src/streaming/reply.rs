@@ -689,19 +689,14 @@ impl Reply {
         &self,
         reply_to: crate::h2::conn::ReplyTo,
         date: Option<&straumr_http_core::HttpDate>,
-    ) -> Result<crate::h2::conn::ResponseHead, crate::UsageError> {
+    ) -> Result<crate::h2::conn::ReplyHead, crate::UsageError> {
         // Even a tunnel offered on an ordinary GET must be refused.
         if self.takes_over() {
             return Err(crate::UsageError::InvalidState(
                 straumr_http_core::InvalidState::Http2HandOff,
             ));
         }
-        crate::h2::conn::ResponseHead::from_head(
-            reply_to,
-            &self.response,
-            self.outgoing_body(),
-            date,
-        )
+        crate::h2::conn::ReplyHead::from_head(reply_to, &self.response, self.outgoing_body(), date)
     }
     #[cfg(any(feature = "h2", test))]
     pub(super) fn stream_mut(&mut self) -> Option<&mut Streamed> {

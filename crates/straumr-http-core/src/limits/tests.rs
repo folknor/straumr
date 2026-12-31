@@ -38,52 +38,52 @@ fn checked_builders_preserve_values_and_refuse_outside_the_range() {
         (
             Limits::try_with_max_start_line,
             Limits::max_start_line,
-            Setting::StartLine,
+            Setting::START_LINE,
         ),
         (
             Limits::try_with_max_header_bytes,
             Limits::max_header_bytes,
-            Setting::HeaderBytes,
+            Setting::HEADER_BYTES,
         ),
         (
             Limits::try_with_max_headers,
             Limits::max_headers,
-            Setting::Headers,
+            Setting::HEADERS,
         ),
         (
             Limits::try_with_max_field_line,
             Limits::max_field_line,
-            Setting::FieldLine,
+            Setting::FIELD_LINE,
         ),
         (
             Limits::try_with_max_trailer_bytes,
             Limits::max_trailer_bytes,
-            Setting::TrailerBytes,
+            Setting::TRAILER_BYTES,
         ),
         (
             Limits::try_with_max_trailer_fields,
             Limits::max_trailer_fields,
-            Setting::TrailerFields,
+            Setting::TRAILER_FIELDS,
         ),
         (
             Limits::try_with_max_head_bytes,
             Limits::max_head_bytes,
-            Setting::HeadBytes,
+            Setting::HEAD_BYTES,
         ),
         (
             Limits::try_with_max_chunk_line,
             Limits::max_chunk_line,
-            Setting::ChunkLine,
+            Setting::CHUNK_LINE,
         ),
         (
             Limits::try_with_max_chunk_extension_bytes,
             Limits::max_chunk_extension_bytes,
-            Setting::ChunkExtensionBytes,
+            Setting::CHUNK_EXTENSION_BYTES,
         ),
         (
             Limits::try_with_max_interim_bytes,
             Limits::max_interim_bytes,
-            Setting::InterimBytes,
+            Setting::INTERIM_BYTES,
         ),
     ];
     // The effective head budget is also capped by the separate budgets.
@@ -98,15 +98,14 @@ fn checked_builders_preserve_values_and_refuse_outside_the_range() {
         assert_eq!(get(&build(base, min).unwrap()), min);
         assert_eq!(get(&build(base, max).unwrap()), max);
         for supplied in min.checked_sub(1).into_iter().chain([max + 1]) {
-            assert_eq!(
-                build(base, supplied),
-                Err(InvalidLimit {
-                    setting,
-                    supplied: supplied as u64,
-                    min: bounds.0,
-                    max: bounds.1
-                })
+            let refused = build(base, supplied).unwrap_err();
+            assert_eq!(refused.setting(), setting);
+            assert_eq!(refused.supplied(), supplied as u64);
+            let text = format!(
+                "{setting} must be in {}..={}, got {supplied}",
+                bounds.0, bounds.1
             );
+            assert_eq!(refused.to_string(), text);
         }
     }
     for depth in [0, MAX_PIPELINE_DEPTH + 1] {
@@ -180,10 +179,10 @@ fn one_budget_for_a_head_leaves_the_body_alone() {
     // The rest of a small head is not made up for by the ceilings.
     let list = Limits::for_head(1024).unwrap().field_list_size();
     assert_eq!(list, 2 * 1024 + 512 * 36 + 256);
-    let refused = |bytes| Limits::for_head(bytes).unwrap_err().setting;
-    assert_eq!(Setting::HeadPreset.bounds(), (16, HARD_CAP as u64));
-    assert_eq!(refused(15), Setting::HeadPreset);
-    assert_eq!(refused(HARD_CAP + 1), Setting::HeadPreset);
+    let refused = |bytes| Limits::for_head(bytes).unwrap_err().setting();
+    assert_eq!(Setting::HEAD_PRESET.bounds(), (16, HARD_CAP as u64));
+    assert_eq!(refused(15), Setting::HEAD_PRESET);
+    assert_eq!(refused(HARD_CAP + 1), Setting::HEAD_PRESET);
 }
 
 #[test]
@@ -310,56 +309,56 @@ fn settings_refusals() {
         let e = l.over_head();
         assert_eq!(
             (e.limit(), e.limit().setting(), e.max()),
-            (LimitKind::HeadBytes, Setting::HeadBytes, 100)
+            (LimitKind::HeadBytes, Setting::HEAD_BYTES, 100)
         );
     }
     {
         let e = l.over_start_line();
         assert_eq!(
             (e.limit(), e.limit().setting(), e.max()),
-            (LimitKind::StartLine, Setting::StartLine, 101)
+            (LimitKind::StartLine, Setting::START_LINE, 101)
         );
     }
     {
         let e = l.over_header_bytes();
         assert_eq!(
             (e.limit(), e.limit().setting(), e.max()),
-            (LimitKind::HeaderBytes, Setting::HeaderBytes, 102)
+            (LimitKind::HeaderBytes, Setting::HEADER_BYTES, 102)
         );
     }
     {
         let e = l.over_headers();
         assert_eq!(
             (e.limit(), e.limit().setting(), e.max()),
-            (LimitKind::Headers, Setting::Headers, 103)
+            (LimitKind::Headers, Setting::HEADERS, 103)
         );
     }
     {
         let e = l.over_field_line();
         assert_eq!(
             (e.limit(), e.limit().setting(), e.max()),
-            (LimitKind::FieldLine, Setting::FieldLine, 104)
+            (LimitKind::FieldLine, Setting::FIELD_LINE, 104)
         );
     }
     {
         let e = l.over_trailer_bytes();
         assert_eq!(
             (e.limit(), e.limit().setting(), e.max()),
-            (LimitKind::TrailerBytes, Setting::TrailerBytes, 105)
+            (LimitKind::TrailerBytes, Setting::TRAILER_BYTES, 105)
         );
     }
     {
         let e = l.over_trailer_fields();
         assert_eq!(
             (e.limit(), e.limit().setting(), e.max()),
-            (LimitKind::TrailerFields, Setting::TrailerFields, 106)
+            (LimitKind::TrailerFields, Setting::TRAILER_FIELDS, 106)
         );
     }
     {
         let e = l.over_chunk_line();
         assert_eq!(
             (e.limit(), e.limit().setting(), e.max()),
-            (LimitKind::ChunkLine, Setting::ChunkLine, 107)
+            (LimitKind::ChunkLine, Setting::CHUNK_LINE, 107)
         );
     }
     {
@@ -368,7 +367,7 @@ fn settings_refusals() {
             (e.limit(), e.limit().setting(), e.max()),
             (
                 LimitKind::ChunkExtensionBytes,
-                Setting::ChunkExtensionBytes,
+                Setting::CHUNK_EXTENSION_BYTES,
                 108
             )
         );
@@ -378,7 +377,7 @@ fn settings_refusals() {
         let e = l.over_interim_bytes();
         assert_eq!(
             (e.limit(), e.limit().setting(), e.max()),
-            (LimitKind::InterimBytes, Setting::InterimBytes, 109)
+            (LimitKind::InterimBytes, Setting::INTERIM_BYTES, 109)
         );
     }
     #[cfg(feature = "client")]
@@ -386,7 +385,7 @@ fn settings_refusals() {
         let e = l.over_interim();
         assert_eq!(
             (e.limit(), e.limit().setting(), e.max()),
-            (LimitKind::Interim, Setting::Interim, 110)
+            (LimitKind::Interim, Setting::INTERIM, 110)
         );
     }
 }

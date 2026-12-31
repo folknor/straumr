@@ -25,7 +25,7 @@
 //! let mut encoder = Encoder::new(straumr_http_core::h2::hpack::TableSize::INITIAL);
 //! let mut block = Vec::new();
 //! encoder.encode(
-//!     [
+//!     &[
 //!         HeaderField::new(b":status", b"200"),
 //!         HeaderField::new(b"content-type", b"text/html"),
 //!         HeaderField::sensitive(b"x-token", b"s3cret"),

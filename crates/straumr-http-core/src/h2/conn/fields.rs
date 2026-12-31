@@ -579,7 +579,10 @@ mod tests {
         let mut block = vec![];
         Encoder::new(crate::h2::hpack::TableSize::ZERO)
             .encode(
-                fields.iter().map(|(n, v)| HeaderField::new(n, v)),
+                &fields
+                    .iter()
+                    .map(|(n, v)| HeaderField::new(n, v))
+                    .collect::<Vec<_>>(),
                 &mut block,
             )
             .unwrap();
@@ -1191,7 +1194,7 @@ mod tests {
         ];
         let mut block = vec![];
         Encoder::new(crate::h2::hpack::TableSize::ZERO)
-            .encode(sent, &mut block)
+            .encode(&sent, &mut block)
             .unwrap();
         let mut l = HeaderList::new(64 * 1024);
         initial_decoder().decode(&block, &mut l).unwrap();

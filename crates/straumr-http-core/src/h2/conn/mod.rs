@@ -34,7 +34,7 @@
 //! frame::settings_frame(&[], 16_384, &mut wire)?;
 //! let mut block = Vec::new();
 //! Encoder::new(straumr_http_core::h2::hpack::TableSize::INITIAL).encode(
-//!     [
+//!     &[
 //!         HeaderField::new(b":method", b"GET"),
 //!         HeaderField::new(b":scheme", b"https"),
 //!         HeaderField::new(b":authority", b"example.com"),
@@ -78,6 +78,8 @@
 
 mod bdp;
 mod budget;
+// Always there. The feature `client` is about HTTP/1.1: both roles of HTTP/2 are one
+// engine, and their events one enum, which a gate would split.
 mod client;
 mod server;
 pub use client::{RequestMarks, RequestParts, RequestTarget};
@@ -85,7 +87,7 @@ use event::Step;
 mod exchange;
 mod receive;
 mod send;
-use exchange::{Body, Direction, Stream};
+use exchange::{Body, Direction, Stream, if_over, open_stream};
 pub use server::{OversizedHead, Protocol, ReceivedRequest, RequestForm, ResponsePlan};
 mod buffers;
 mod output;
@@ -106,6 +108,10 @@ impl ClientId {
         assert!(stream.is_client_initiated());
         Self(stream)
     }
+    /// None for an ID that no stream here can have. A peer can send any.
+    fn new(stream: StreamId) -> Option<Self> {
+        stream.is_client_initiated().then_some(Self(stream))
+    }
     fn wire(self) -> StreamId {
         self.0
     }
@@ -121,7 +127,7 @@ impl std::borrow::Borrow<StreamId> for ClientId {
 mod outgoing;
 mod priority;
 mod response;
-pub use response::ResponseHead;
+pub use response::ReplyHead;
 /// A stream and the method it actually received, including extended CONNECT.
 /// Only an oversized request can have an unknown method.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -144,8 +150,8 @@ use super::{
 };
 use crate::Scheme;
 use crate::{
-    HttpRule, InvalidLimit, Limits, Method, OverLimit, OwnedRequestHead, Setting, limits::validate,
-    method::Kind, redact::Hidden, tuning,
+    HttpRule, InvalidLimit, Limits, Method, OverLimit, OwnedRequestHead, Setting, method::Kind,
+    redact::Hidden, tuning,
 };
 use budget::{Bound, Ledger, Paid};
 pub use error::{
@@ -335,6 +341,8 @@ pub enum SendError {
     LengthExceeded,
     /// The declared length requires more content.
     PrematureEnd,
+    /// [`end_exchange`](ServerConn::end_exchange) before the end of the response.
+    Unfinished,
     /// The connection is closed.
     Closed,
     /// Client: the peer's `SETTINGS_MAX_CONCURRENT_STREAMS` is reached; send
@@ -365,6 +373,7 @@ impl std::fmt::Display for SendError {
             Self::Control(_) => "invalid HTTP/2 control fields",
             Self::LengthExceeded => "body exceeds remaining content length",
             Self::PrematureEnd => "body ends before its declared length",
+            Self::Unfinished => "the response has not ended",
             Self::BodyForbidden => "this method or status forbids a body",
             Self::ContinueNeedsBody => "100 Continue requires a body",
             Self::UnknownMethodBody => "cannot send content for an unknown request method",
@@ -435,6 +444,7 @@ struct ReceiveCredit {
     parked: u32,
     parks: bool,
 }
+#[derive(Default)]
 struct Released {
     stream: u32,
     connection: u32,
@@ -562,9 +572,6 @@ mod sealed {
         }
         fn consume(&mut self, _: OutputEnd) {}
         fn shrink(&mut self, _: usize) {}
-        fn wait_open(&mut self, _: bool) {
-            unreachable!("only clients open streams")
-        }
         fn retry_open(_: &mut Connection<Self>) -> Option<StreamId>
         where
             Self: Role,
@@ -599,6 +606,9 @@ mod sealed {
             None
         }
         fn promised(&mut self, _: OutputEnd) {}
+        /// The reset behind a response is owed as the response is, and under its
+        /// timeout.
+        fn end_behind(&mut self, _: &Self::StreamState, _: OutputEnd) {}
         fn collect(open: bool) -> crate::h2::request_meta::Summary;
         fn over_body(_: &mut Self::StreamState, _: usize) -> bool {
             false
@@ -670,7 +680,8 @@ impl std::fmt::Debug for Server {
 impl Role for Server {}
 impl Role for Client {}
 
-/// The server side of a connection: see [`Connection`].
+/// The server side of a connection: see [`Connection`]. The module says of which
+/// version. [`crate::ServerConn`] is the same thing for HTTP/1.1.
 pub type ServerConn = Connection<Server>;
 
 /// The client side of a connection: see [`Connection`].
@@ -691,11 +702,8 @@ pub struct Connection<R: Role> {
     input: Input,
     out: OutputQueue<R::Writes>,
     decoder: Decoder,
-    encoder: Encoder,
     list: HeaderList,
     assembly: Assembler,
-    // An outbound head can interleave with an inbound CONTINUATION chain.
-    outbound: Vec<u8>,
     limits: Limits,
     streams: BTreeMap<ClientId, Stream<R>>,
     recent_resets: Ordered<Late, ResetOrder>,
@@ -787,14 +795,12 @@ impl<R: Role> Connection<R> {
             state: State::Open,
             preface: R::PREFACE,
             input: Input::default(),
-            out: OutputQueue::default(),
+            out: OutputQueue::new(config.max_output, config.encoder_table_size),
             // Both directions start at 4096. Even an increased limit
             // takes effect only on SETTINGS ACK (RFC 9113 section 4.3.1).
             decoder: Decoder::new(TableSize::INITIAL),
-            encoder: Encoder::new(config.encoder_table_size),
             list: HeaderList::new(config.get_max_header_list_size() as usize),
             assembly: Assembler::new(),
-            outbound: Vec::new(),
             limits: R::limits(config.message_limits),
             streams: BTreeMap::new(),
             recent_resets: Ordered::new(),
@@ -911,7 +917,7 @@ impl<R: Role> Connection<R> {
 
     /// No new field section can start. A section may cross the threshold.
     pub fn output_full(&self) -> bool {
-        self.output_room() == 0
+        self.out.room() == 0
     }
     /// Whether a write still moves a pending probe towards the socket.
     pub fn ping_waits_for_write(&self) -> bool {
@@ -924,23 +930,15 @@ impl<R: Role> Connection<R> {
             s.capacity(self.send_window.available(), self.data_room())
         })
     }
-    fn output_room(&self) -> usize {
-        (self.config.max_output as usize).saturating_sub(self.out.len())
-    }
-
     fn data_room(&self) -> usize {
-        let max_frame = self.peer.max_frame_size.value() as usize;
-        // Each complete frame and the last partial one need their own header.
-        let room = self.output_room();
-        let full = max_frame + frame::HEADER_LEN;
-        (room / full) * max_frame + (room % full).saturating_sub(frame::HEADER_LEN)
+        self.out.data_room(self.peer.max_frame_size)
     }
 
     fn next_writable(&mut self) -> Option<StreamId> {
         if !self.check_writable {
             return None;
         }
-        if self.output_room() == 0 {
+        if self.output_full() {
             self.check_writable = false;
             return None;
         }
@@ -985,7 +983,6 @@ impl<R: Role> Connection<R> {
         if self.assembly.active.is_none() {
             self.assembly.bytes.clear();
         }
-        self.outbound.clear();
         self.list.shrink_above(retained_bytes);
         if self.streams.is_empty() && ordered::release_roots(retained_bytes) {
             self.streams = BTreeMap::new();
@@ -999,11 +996,7 @@ impl<R: Role> Connection<R> {
         self.recent_resets.shrink_idle_above(retained_bytes);
         self.side.shrink(retained_bytes);
         self.decoder.shrink_idle_above(retained_bytes);
-        for buffer in [
-            &mut self.input.bytes,
-            &mut self.assembly.bytes,
-            &mut self.outbound,
-        ] {
+        for buffer in [&mut self.input.bytes, &mut self.assembly.bytes] {
             if buffer.is_empty() && buffer.capacity() > retained_bytes {
                 buffer.shrink_to_fit();
             }
@@ -1046,7 +1039,7 @@ impl<R: Role> Connection<R> {
     /// A matching ACK discharges this probe exactly once. The peer has read all
     /// that was in the [`output`](Self::output) before it then, which is how a
     /// server that has served its last stream finds out that it can close the
-    /// socket: until then the peer may send on, and a system that gets anything
+    /// socket, by [`replies_confirmed`](ServerConn::replies_confirmed): until then the peer may send on, and a system that gets anything
     /// for a closed socket throws away what it still had to deliver. So a server
     /// can probe for as long as it is not closed, also once
     /// [`is_done`](Self::is_done) is true.
@@ -1322,32 +1315,35 @@ impl<R: Role> Connection<R> {
         ResetOutcome::Other(cause)
     }
 
-    /// What a reset of an open stream costs the peer.
-    fn charge_reset(&mut self, stream: StreamId) -> Paid {
-        let s = self.streams.get(&stream);
-        if s.is_some_and(|s| R::charged(&s.role)) {
-            return Paid::by(Bound::Stream);
-        }
-        self.pay_for_reset()
-    }
-
-    /// Resets an open stream for the peer's error. `ended` is whether the frame
-    /// at fault also ended the stream, so that nothing can follow it.
-    fn reset_for_peer(&mut self, stream: StreamId, error: StreamError, ended: bool) -> Handled {
+    /// Resets a stream, which is no longer among the open ones, for the peer's
+    /// error. `ended` is whether the frame at fault also ended the stream, so that
+    /// nothing can follow it. `unread` is what the connection has yet to get back for
+    /// that frame, with what the application still holds.
+    ///
+    /// The charge comes first. Without credit it ends the connection for later
+    /// streams, with the connection window as it is by then, so nothing may be
+    /// given back before that.
+    fn reset_for_peer(
+        &mut self,
+        stream: StreamId,
+        s: &Stream<R>,
+        error: StreamError,
+        ended: bool,
+        unread: u32,
+    ) -> Handled {
+        let paid = if R::charged(&s.role) {
+            Paid::by(Bound::Stream)
+        } else {
+            self.pay_for_reset()
+        };
         let code = error.code();
-        let paid = self.charge_reset(stream);
         self.answer(&Frame::RstStream { stream, code })?;
-        if let Some(s) = self.streams.remove(&stream) {
-            self.remember(stream, &s);
-            if ended && let Some(late) = self.recent_resets.get_mut(stream) {
-                late.ended = true;
-            }
-            self.release_connection(s.credit.retire());
-            self.events.push_back(Step::Reset {
-                stream,
-                outcome: ResetOutcome::Other(ResetCause::Local(error)),
-            });
-        }
+        self.remember(stream, s, ended);
+        self.release_connection(unread + s.credit.retire());
+        self.events.push_back(Step::Reset {
+            stream,
+            outcome: ResetOutcome::Other(ResetCause::Local(error)),
+        });
         Ok((Step::Nothing, paid))
     }
 
@@ -1358,13 +1354,10 @@ impl<R: Role> Connection<R> {
             self.write_window_update(FlowTarget::Connection, inc);
         }
     }
-    fn stream_released(&mut self, stream: StreamId, n: u32) {
-        if self.state != State::Closed
-            && let Some(s) = self.streams.get_mut(&stream)
-            && s.receiving() != Some(Body::Ended)
-            && let Some(inc) = s.recv_window.release(n, self.windows.stream_window)
-        {
-            self.write_window_update(FlowTarget::Stream(stream), inc);
+    /// Tells the peer how much more it can send on the stream.
+    fn widen(&mut self, stream: StreamId, update: Option<Increment>) {
+        if let Some(increment) = update {
+            self.write_window_update(FlowTarget::Stream(stream), increment);
         }
     }
     /// Gives `n` bytes handed out in [`Event::Data`] back
@@ -1377,7 +1370,8 @@ impl<R: Role> Connection<R> {
             return;
         };
         let credit = s.credit.take(n);
-        self.stream_released(stream, credit.stream);
+        let update = s.release(credit.stream, self.windows.stream_window);
+        self.widen(stream, update);
         self.release_connection(credit.connection);
     }
 
@@ -1456,7 +1450,7 @@ impl<R: Role> Connection<R> {
     }
 }
 
-#[cfg(all(test, feature = "client"))]
+#[cfg(test)]
 #[test]
 fn settings_partial_feed() {
     let cfg = Config::new();

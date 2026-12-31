@@ -147,8 +147,8 @@ fn an_answered_431_keeps_the_tables_in_step() {
                 });
             }
             assert_eq!(reader.read(&mut conn), want);
-            assert_eq!(reader.dec.table_size(), conn.encoder.table_size());
-            assert_eq!(conn.encoder.table_size(), 42);
+            assert_eq!(reader.dec.table_size(), conn.out.encoder.table_size());
+            assert_eq!(conn.out.encoder.table_size(), 42);
         }
         assert_eq!(c.block(&[(b"x-late", b"1")]).len(), 1, "an index");
         let _ = c.post(5, &[(b"x-late", b"1")]);
@@ -176,7 +176,7 @@ fn an_answered_431_keeps_the_tables_in_step() {
                 fields: vec![(":status".into(), "200".into()), ("x-a".into(), "1".into())]
             }]
         );
-        assert_eq!(reader.dec.table_size(), conn.encoder.table_size());
+        assert_eq!(reader.dec.table_size(), conn.out.encoder.table_size());
     }
 }
 

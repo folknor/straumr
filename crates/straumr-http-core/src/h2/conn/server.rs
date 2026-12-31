@@ -1,5 +1,6 @@
 //! Server stream state and request processing.
 use super::outgoing::Fields;
+use super::sealed::Sealed as _;
 use super::*;
 
 /// What the server may send next on this stream after [`ServerConn::send_headers`].
@@ -361,6 +362,9 @@ impl sealed::Sealed for Server {
     fn promised(&mut self, end: OutputEnd) {
         self.replies.owed = end;
     }
+    fn end_behind(&mut self, state: &ServerStream, at: OutputEnd) {
+        self.replies.mark(at, state.timeout);
+    }
     fn mark(&mut self, state: &mut ServerStream, _: &mut (), at: OutputEnd, _: bool) {
         state.last_output_end = at;
         self.replies.mark(at, state.timeout);
@@ -440,7 +444,8 @@ impl Connection<Server> {
         self.side.reserved.clear();
         self.side.reserved.extend(streams);
     }
-    /// Last response or reset-budget GOAWAY the peer must read.
+    /// The end of what the peer must read: the last response with the reset behind it,
+    /// or the GOAWAY of a spent reset budget.
     pub fn reply_end(&self) -> OutputEnd {
         self.side.replies.owed
     }
@@ -467,8 +472,40 @@ impl Connection<Server> {
     pub fn reply_timeouts(&self) -> impl Iterator<Item = straumr_base::time::Timeout> + '_ {
         self.side.replies.timeouts()
     }
+    /// Whether the client has read all that it is [owed](Self::reply_end), going by
+    /// what it has [acknowledged](Self::acknowledged). This compares positions, so
+    /// another reply makes it false again. It does not say that there will be none:
+    /// [`is_done`](Self::is_done) does. The announcement of a
+    /// [`shutdown`](Self::shutdown) is no reply, and does not count here.
+    ///
+    /// How long to wait for either is the driver's to decide, since that depends on
+    /// what else the connection waits for.
     pub fn replies_confirmed(&self) -> bool {
         self.side.replies.owed <= self.acknowledged()
+    }
+    /// Ends what is left of an exchange once its response has ended. A client that
+    /// still sends the request need not send the rest, and is told so with a
+    /// `RST_STREAM(NO_ERROR)` behind the response (RFC 9113 section 8.1). The client
+    /// is owed that as much as the response, or it might go on sending.
+    ///
+    /// Without this the request can still be read after the response. Nothing is
+    /// left to do if the stream is not open, such as when the request has ended as
+    /// well.
+    ///
+    /// # Errors
+    ///
+    /// [`SendError::Unfinished`] if the response has not ended. Nothing has changed
+    /// then.
+    pub fn end_exchange(&mut self, stream: StreamId) -> Result<(), SendError> {
+        let Some(open) = open_stream(&mut self.streams, stream) else {
+            return Ok(());
+        };
+        if open.get().sending() != Some(Body::Ended) {
+            return Err(SendError::Unfinished);
+        }
+        let s = open.remove();
+        self.give_up(stream, &s, ErrorCode::NO_ERROR);
+        Ok(())
     }
     /// The identity needed to prepare a response while this stream is open.
     #[must_use]
@@ -480,7 +517,9 @@ impl Connection<Server> {
     }
 
     fn update_priority(&mut self, prioritized: StreamId, field: &[u8]) -> Handled {
-        if let Some(paid) = self.stray(prioritized, OnStream::Priority)? {
+        if !self.streams.contains_key(&prioritized)
+            && let Some(paid) = self.absent(prioritized, OnStream::Priority)?
+        {
             return Ok((Step::Nothing, paid));
         }
         let paid = self.ledger.control()?;
@@ -525,12 +564,14 @@ impl Connection<Server> {
         overflow: &crate::h2::request_meta::Summary,
     ) -> Handled {
         let id = stream;
-        if let Some(s) = self.streams.get(&id) {
+        if let Some(mut open) = open_stream(&mut self.streams, stream) {
+            let s = open.get_mut();
             let most = self.config.get_max_header_list_size();
             if let Err(error) =
                 Self::receive_trailers(s, &mut self.list, &self.limits, most, end_stream)
             {
-                return self.reset_for_peer(stream, error, end_stream);
+                let s = open.remove();
+                return self.reset_for_peer(stream, &s, error, end_stream, 0);
             }
             // Trailers say that the body is complete, and this one is not.
             let step = if s.role.body_left.is_some() {
@@ -538,7 +579,9 @@ impl Connection<Server> {
             } else {
                 Step::BodyTooLarge(stream, end_stream)
             };
-            self.end_peer(stream);
+            s.end_receiving(&mut self.ledger);
+            let over = if_over(open);
+            self.retire(stream, over, 0);
             return Ok((step, Paid::by(Bound::Stream)));
         }
         self.side.last_peer_stream = Some(ClientId::checked(stream));
@@ -646,7 +689,7 @@ impl Connection<Server> {
     }
 
     /// The `priority` field of the request just decoded; several fields
-    /// are one dictionary, joined with commas (RFC 8941 section 3.2). A list
+    /// are one dictionary, joined with commas (RFC 9651 section 3.2). A list
     /// that is not whole says nothing of it.
     fn field_priority(&self) -> PriorityParams {
         let Some(section) = self.list.complete() else {
@@ -690,9 +733,11 @@ impl Connection<Server> {
         .map_err(StreamError::Fields)
     }
 
+    /// `reply_to` is the request that the head was made for, if it was for one.
     pub(super) fn send_head(
         &mut self,
         stream: StreamId,
+        reply_to: Option<ReplyTo>,
         status: StatusField,
         fields: Fields<'_>,
         end_stream: bool,
@@ -700,7 +745,13 @@ impl Connection<Server> {
         if self.state == State::Closed {
             return Err(SendError::Closed);
         }
-        let s = self.streams.get(&stream).ok_or(SendError::UnknownStream)?;
+        let mut open = open_stream(&mut self.streams, stream).ok_or(SendError::UnknownStream)?;
+        let s = open.get_mut();
+        let method = s.role.method();
+        // A token from another connection must never override the method.
+        if reply_to.is_some_and(|made_for| made_for != ReplyTo { stream, method }) {
+            return Err(SendError::WrongRequest);
+        }
         if s.answered() {
             return Err(SendError::AlreadyAnswered);
         }
@@ -710,25 +761,25 @@ impl Connection<Server> {
         {
             return Err(SendError::RefusalRequired);
         }
-        if s.role.method().is_none() && !end_stream {
+        if method.is_none() && !end_stream {
             return Err(SendError::UnknownMethodBody);
         }
-        let (section, framing) = Section::response(
-            s.role.method().unwrap_or(Kind::Other),
-            status,
-            fields,
-            end_stream,
-        )?;
+        let (section, framing) =
+            Section::response(method.unwrap_or(Kind::Other), status, fields, end_stream)?;
         // The section may end the stream where the caller did not ask to.
-        let end_stream = self.write_section(stream, section)?;
+        let end_stream =
+            s.send_section(stream, section, &mut self.out, self.peer.max_frame_size)?;
+        let at = self.out.end();
+        self.side
+            .mark(&mut s.role, &mut self.out.writes, at, end_stream);
         if framing == ResponseFraming::Interim {
             return Ok(ResponsePlan::Interim);
         }
-        if let Some(s) = self.streams.get_mut(&stream) {
-            s.answer(framing);
-        }
+        s.answer(framing);
         if end_stream {
-            self.end_local(stream);
+            s.end_sending(&mut self.ledger);
+            let over = if_over(open);
+            self.retire(stream, over, 0);
             Ok(ResponsePlan::Ended)
         } else if framing == ResponseFraming::Tunnel {
             Ok(ResponsePlan::Tunnel)
@@ -778,6 +829,7 @@ impl Connection<Server> {
     ) -> Result<ResponsePlan, SendError> {
         self.send_head(
             stream,
+            None,
             status.into(),
             fields.into(),
             after == AfterHeaders::End,
