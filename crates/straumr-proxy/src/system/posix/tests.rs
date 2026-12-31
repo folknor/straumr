@@ -829,8 +829,10 @@ org.gnome.system.proxy.socks port 0
     );
     assert!(direct(&s, "http://a.internal/") && direct(&s, "http://10.9.9.9/"));
     assert!(direct(&s, "http://blå.office/"));
-    assert!(direct(&s, "http://pc1.office/"));
-    assert!(!direct(&s, "http://pc12.office/"));
+    // GLib has no such wildcard, so this entry is skipped, and only this one.
+    assert!(!direct(&s, "http://pc1.office/"));
+    assert_eq!(s.rules().unwrap().bypass.skipped()[0].text(), "pc?.office");
+    assert_eq!(s.rules().unwrap().bypass.skipped().len(), 1);
     assert!(!direct(&s, "http://a.x/"));
 
     // A password the endpoint cannot carry is not dropped: the entry

@@ -15,7 +15,9 @@ pub enum Dialect {
     /// The `ExceptionsList` of macOS. `*.example.com` and `.example.com` leave
     /// out `example.com` itself.
     MacOs,
-    /// `ignore-hosts`, which GNOME and MATE share.
+    /// `ignore-hosts`, which GNOME and MATE share, as GLib reads it. A bare name
+    /// covers its subdomains. There are no wildcards but a leading `*.`, and
+    /// no schemes, short networks or networks with a port.
     GSettings,
     /// `NoProxyFor`. A bare name covers its subdomains.
     Kde,
@@ -257,6 +259,9 @@ impl Bypass {
 
 /// `[scheme://]place`. An entry for one protocol says nothing of the others.
 fn parse(entry: &str, syntax: Dialect) -> Result<Entry, BypassProblem> {
+    if syntax == Dialect::GSettings {
+        return parse_gsettings(entry);
+    }
     let (scheme, place) = match entry.split_once("://") {
         Some((scheme, place)) => (
             Some(TargetScheme::parse(scheme).map_err(|_| BypassProblem::Scheme)?),
@@ -270,6 +275,51 @@ fn parse(entry: &str, syntax: Dialect) -> Result<Entry, BypassProblem> {
         BypassProblem::HostOrPort
     })?;
     Ok(Entry { scheme, rule, port })
+}
+/// The forms that GLib documents for `GSimpleProxyResolver:ignore-hosts`. Of
+/// anything else, such as `*`, `10.*` or `10.1.2.3/8`, GLib makes a name that no
+/// host has, so on the desktop its hosts use the proxy. Here it is skipped, which
+/// comes to the same and is reported.
+///
+/// A few entries mean more to GLib by accident: `10.1` covers 192.168.10.1, whose
+/// text ends in it, port 0 or an empty one stands for every port, and larger ones
+/// wrap around. Those are skipped too, since nobody named these hosts.
+fn parse_gsettings(entry: &str) -> Result<Entry, BypassProblem> {
+    if entry.contains("://") {
+        return Err(BypassProblem::Scheme);
+    }
+    let entry_of = |rule, port| Entry {
+        scheme: None,
+        rule,
+        port,
+    };
+    if let Some((address, bits)) = entry.split_once('/') {
+        return (address.parse().ok())
+            .and_then(|address| Prefix::parse(address, bits))
+            .filter(|prefix| prefix.is_base())
+            .map(|prefix| entry_of(Rule::Network(prefix.canonical()), None))
+            .ok_or(BypassProblem::Network);
+    }
+    let place = || {
+        let (host, port) = split_port(entry)?;
+        let address = match host.strip_prefix('[') {
+            // Brackets are only for an IPv6 address with a port.
+            Some(inner) => {
+                port?;
+                let inner = inner.strip_suffix(']')?;
+                Some(IpAddr::V6(inner.parse().ok()?))
+            }
+            None => host.parse().ok(),
+        };
+        if let Some(address) = address {
+            return Some(entry_of(Rule::Network(Prefix::only(address)), port));
+        }
+        let name = (host.strip_prefix("*."))
+            .or(host.strip_prefix('.'))
+            .unwrap_or(host);
+        Some(entry_of(Rule::Host(HostPattern::below(name, true)?), port))
+    };
+    place().ok_or(BypassProblem::HostOrPort)
 }
 fn parse_place(entry: &str, syntax: Dialect) -> Option<(Rule, Option<u16>)> {
     let entry = entry.to_ascii_lowercase();
@@ -292,9 +342,7 @@ fn parse_place(entry: &str, syntax: Dialect) -> Option<(Rule, Option<u16>)> {
         .and_then(|h| h.strip_suffix(']'))
         .unwrap_or(host);
     if let Ok(ip) = literal.parse::<IpAddr>() {
-        let ip = ip.to_canonical();
-        let bits = if ip.is_ipv4() { 32 } else { 128 };
-        return Some((Rule::Network(Prefix { network: ip, bits }), port));
+        return Some((Rule::Network(Prefix::only(ip)), port));
     }
     if host.contains(['[', ']', '<', '>', '@', '\\', ':']) {
         return None;
@@ -348,15 +396,8 @@ fn network(address: &str, bits: &str) -> Option<Rule> {
             address.push_str(".0");
         }
     }
-    let address: IpAddr = address.parse().ok()?;
-    let mut prefix = Prefix::parse(address, bits)?;
-    // Bypass compares the canonical peer. Only a prefix confined to
-    // the mapped range can be converted to an IPv4 network.
-    if address.is_ipv6() && address.to_canonical().is_ipv4() && prefix.bits >= 96 {
-        prefix.network = address.to_canonical();
-        prefix.bits -= 96;
-    }
-    Some(Rule::Network(prefix))
+    let prefix = Prefix::parse(address.parse().ok()?, bits)?;
+    Some(Rule::Network(prefix.canonical()))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -374,6 +415,30 @@ impl Prefix {
     fn new(network: IpAddr, bits: u8) -> Option<Self> {
         let width = if network.is_ipv4() { 32 } else { 128 };
         (bits <= width).then_some(Self { network, bits })
+    }
+    /// The network of one address.
+    fn only(address: IpAddr) -> Self {
+        let network = address.to_canonical();
+        let bits = if network.is_ipv4() { 32 } else { 128 };
+        Self { network, bits }
+    }
+    /// Bypass compares the canonical peer. Only a prefix confined to
+    /// the mapped range can be converted to an IPv4 network.
+    fn canonical(self) -> Self {
+        let network = self.network.to_canonical();
+        if self.network.is_ipv6() && network.is_ipv4() && self.bits >= 96 {
+            let bits = self.bits - 96;
+            return Self { network, bits };
+        }
+        self
+    }
+    /// Whether the address has no bits set beyond the prefix.
+    fn is_base(self) -> bool {
+        let bits = u32::from(self.bits);
+        match self.network {
+            IpAddr::V4(n) => n.to_bits().checked_shl(bits).unwrap_or(0) == 0,
+            IpAddr::V6(n) => n.to_bits().checked_shl(bits).unwrap_or(0) == 0,
+        }
     }
     /// PAC compares across families using the mapped representation,
     /// including IPv6 networks broader than the mapped range.
@@ -571,9 +636,7 @@ mod tests {
             (MacOs, "*.corp.x", "http://corp.x/", false),
             (MacOs, ".corp.x", "http://a.b.corp.x/", true),
             (MacOs, ".corp.x", "http://corp.x/", false),
-            (GSettings, "*.corp.x", "http://corp.x/", true),
             (WinInet, "w?w.x", "http://wow.x/", true),
-            (GSettings, "a.x", "http://b.a.x/", false),
             (MacOs, "169.254/16", "http://169.254.1.1/", true),
             (Kde, "a.x", "http://b.a.x/", true),
             (KdeReversed, "a.x", "http://b.a.x/", false),
@@ -586,6 +649,155 @@ mod tests {
                 expected,
                 "{dialect:?} {list} {url}"
             );
+        }
+    }
+    /// Every form that GLib documents for `ignore-hosts`.
+    #[test]
+    fn gsettings_forms() {
+        for (entry, inside, outside) in [
+            (
+                "example.com",
+                &["http://example.com/", "http://a.b.example.com:81/"][..],
+                &["http://notexample.com/", "http://example.com.x/"][..],
+            ),
+            (
+                ".example.com",
+                &["http://example.com/", "http://a.b.example.com/"],
+                &["http://notexample.com/"],
+            ),
+            (
+                "*.example.com",
+                &["http://example.com/", "http://a.b.example.com/"],
+                &["http://notexample.com/"],
+            ),
+            (
+                "EXAMPLE.com",
+                &["http://example.COM/", "http://a.Example.com/"],
+                &[],
+            ),
+            // The same name with and without the root dot, and in both spellings.
+            ("example.com.", &["http://example.com/"], &[]),
+            ("example.com", &["http://example.com./"], &[]),
+            ("bl\u{e5}.x", &["http://a.xn--bl-zia.x/"], &[]),
+            (
+                "example.com:8080",
+                &["http://example.com:8080/", "http://a.example.com:8080/"],
+                &["http://example.com/"],
+            ),
+            (
+                "*.example.com:80",
+                &["http://example.com/", "http://a.example.com:80/"],
+                &["https://example.com/"],
+            ),
+            (
+                "192.0.2.1",
+                &["http://192.0.2.1/", "https://192.0.2.1:81/"],
+                &["http://192.0.2.10/", "http://1.192.0.2.1.x/"],
+            ),
+            (
+                "192.0.2.1:81",
+                &["http://192.0.2.1:81/"],
+                &["http://192.0.2.1/"],
+            ),
+            (
+                "2001:DB8::1",
+                &["http://[2001:db8:0::1]/", "http://[2001:db8::1]:81/"],
+                &["http://[2001:db8::2]/"],
+            ),
+            (
+                "[2001:db8::1]:443",
+                &["https://[2001:db8::1]/"],
+                &["http://[2001:db8::1]/"],
+            ),
+            // An address as a whole, and no port.
+            (
+                "2001:db8::1:443",
+                &["http://[2001:db8::1:443]/"],
+                &["https://[2001:db8::1]/"],
+            ),
+            (
+                "10.0.0.0/8",
+                &["http://10.255.1.2:81/"],
+                &["http://11.0.0.1/", "http://10.x/"],
+            ),
+            (
+                "10.32.0.0/11",
+                &["http://10.63.0.1/"],
+                &["http://10.64.0.1/"],
+            ),
+            ("192.0.2.1/32", &["http://192.0.2.1/"], &[]),
+            (
+                "0.0.0.0/0",
+                &["http://192.0.2.1/"],
+                &["http://[2001:db8::1]/", "http://a.x/"],
+            ),
+            (
+                "fe80::/10",
+                &["http://[febf::1]/"],
+                &["http://[fec0::1]/", "http://192.0.2.1/"],
+            ),
+        ] {
+            let list = Bypass::from_entries([entry], Dialect::GSettings);
+            assert!(list.skipped().is_empty(), "{entry}");
+            for (urls, expected) in [(inside, true), (outside, false)] {
+                for url in urls {
+                    let target = Target::parse(url).unwrap();
+                    assert_eq!(list.matches(&target), expected, "{entry} {url}");
+                }
+            }
+        }
+    }
+    /// What is no form of GLib's is skipped alone, and its hosts use the proxy.
+    #[test]
+    fn gsettings_skips_what_glib_does_not_read() {
+        use BypassProblem::*;
+        for (entry, reason, url) in [
+            // No wildcards but a leading `*.`, and none of the words of other lists.
+            ("*", HostOrPort, "http://a.x/"),
+            ("*:80", HostOrPort, "http://a.x/"),
+            ("*.", HostOrPort, "http://a.x/"),
+            (".", HostOrPort, "http://a.x/"),
+            ("pc?.x", HostOrPort, "http://pc1.x/"),
+            ("*pc.x", HostOrPort, "http://apc.x/"),
+            ("*.*.x", HostOrPort, "http://a.b.x/"),
+            ("192.168.*", HostOrPort, "http://192.168.1.1/"),
+            ("<local>", HostOrPort, "http://printer/"),
+            ("..a.x", HostOrPort, "http://b.a.x/"),
+            ("a.x b.x", HostOrPort, "http://b.x/"),
+            ("http://a.x", Scheme, "http://a.x/"),
+            // Brackets without a port, or around anything but IPv6.
+            ("[2001:db8::1]", HostOrPort, "http://[2001:db8::1]/"),
+            ("[2001:db8::1", HostOrPort, "http://[2001:db8::1]/"),
+            ("[a.x]:80", HostOrPort, "http://a.x/"),
+            // Networks.
+            ("10.1.2.3/8", Network, "http://10.1.2.3/"),
+            ("2001:db8::1/32", Network, "http://[2001:db8::1]/"),
+            ("10/8", Network, "http://10.1.2.3/"),
+            ("10.0.0.0/33", Network, "http://10.0.0.0/"),
+            ("10.0.0.0/", Network, "http://10.0.0.0/"),
+            ("10.0.0.0/8:80", Network, "http://10.1.2.3/"),
+            ("[2001:db8::]/32", Network, "http://[2001:db8::1]/"),
+            // GLib takes these for more than they say.
+            ("10.1", HostOrPort, "http://192.168.10.1/"),
+            ("*.10.1", HostOrPort, "http://192.168.10.1/"),
+            ("a.x:0", HostOrPort, "http://a.x/"),
+            ("a.x:", HostOrPort, "http://a.x/"),
+            ("a.x:65616", HostOrPort, "http://a.x/"),
+            ("a.x:http", HostOrPort, "http://a.x/"),
+        ] {
+            let list = Bypass::from_entries(["one.test", entry, "two.test"], Dialect::GSettings);
+            let skipped: Vec<_> = (list.skipped().iter())
+                .map(|e| (e.index.get(), e.text(), e.reason))
+                .collect();
+            assert_eq!(skipped, [(1, entry, reason)]);
+            for (url, expected) in [
+                (url, false),
+                ("http://one.test/", true),
+                ("http://a.two.test/", true),
+            ] {
+                let target = Target::parse(url).unwrap();
+                assert_eq!(list.matches(&target), expected, "{entry} {url}");
+            }
         }
     }
     #[test]

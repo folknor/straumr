@@ -531,8 +531,21 @@ for every target: settings of two sources are never combined.
   - When `use-authentication` is `true` on the HTTP slot, `authentication-user`
     and `authentication-password` are attached to the HTTP proxy and go with it
     to the slots that inherit it.
-  - `ignore-hosts` (`Dialect::GSettings`) treats bare names as exact matches;
-    `*.example.com` and `.example.com` include the apex.
+  - `ignore-hosts` (`Dialect::GSettings`) takes the forms that GLib documents:
+    `example.com`, `.example.com` and `*.example.com` each match the host and
+    all its subdomains; an IPv4 or IPv6 address matches that address, and a
+    network such as `10.0.0.0/8` the addresses in it. A name or an address can
+    end with `:port`, an IPv6 address then in brackets (`[2001:db8::1]:443`).
+    The port of a URL without one is the default of its scheme, where GLib
+    wants the port written in the URL.
+  - Any other entry is skipped and reported, and its hosts use the proxy, as they
+    do in GLib: `*` and other wildcards (`10.*`, `pc?.example`), `<local>`,
+    schemes, brackets without a port, short networks (`169.254/16`), networks
+    with a port, and addresses with bits set beyond the prefix (`10.1.2.3/8`).
+    So is a port that is 0, empty or too large, which GLib reads as some other port or
+    as all of them, and a partial address such as `10.1`, which GLib compares with
+    the end of the text of an address.
+  - The list applies to `manual` mode only. GLib also applies it in `auto` mode.
 - **KDE** (`[Proxy Settings]` in `kioslaverc`):
   - Reads `kioslaverc` from `XDG_CONFIG_DIRS` (default `/etc/xdg`, least
     important first) followed by `XDG_CONFIG_HOME` (or `$HOME/.config`).
