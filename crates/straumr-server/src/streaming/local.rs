@@ -125,14 +125,34 @@ pub(super) struct SocketFile {
     pub(super) binding: straumr_base::ids::BindingId,
     path: PathBuf,
     id: FileId,
+    /// As long as this is open the system gives the number of the file to no other, so whatever
+    /// has it is the socket that was bound here.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    _held: File,
 }
 impl SocketFile {
     /// `path` is absolute and just bound.
     fn new(path: PathBuf, binding: straumr_base::ids::BindingId) -> io::Result<Self> {
         // If metadata lookup fails, ownership of the pathname cannot be
         // established. Unlinking here could remove a replacement.
-        let id = identity(&path)?;
-        Ok(Self { path, id, binding })
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            use rustix::fs::{Mode, OFlags, open};
+            let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+            let held = File::from(open(&path, flags, Mode::empty())?);
+            Ok(Self {
+                id: identity(&held.metadata()?)?,
+                path,
+                binding,
+                _held: held,
+            })
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        Ok(Self {
+            id: identity(&std::fs::symlink_metadata(&path)?)?,
+            path,
+            binding,
+        })
     }
 }
 /// Nobody else may be able to put a file in the place of the socket.
@@ -167,15 +187,14 @@ pub(super) fn bind(path: PathBuf) -> io::Result<(std::os::unix::net::UnixListene
     Ok((listener, file))
 }
 
-fn identity(path: &Path) -> io::Result<FileId> {
-    let meta = std::fs::symlink_metadata(path)?;
+fn identity(meta: &std::fs::Metadata) -> io::Result<FileId> {
     if !meta.file_type().is_socket() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "the bound path is not a Unix socket",
         ));
     }
-    Ok(FileId::of(&meta))
+    Ok(FileId::of(meta))
 }
 impl SocketFile {
     fn ours(&self) -> io::Result<bool> {
@@ -195,13 +214,43 @@ impl SocketFile {
             )
             && self.ours()?
         {
-            // Even the same inode can now belong to a live listener.
-            match prepare(&self.path, &lock) {
+            return self.remove(&lock);
+        }
+        Ok(())
+    }
+
+    /// It is not asked whether somebody listens there. The child of a fork has a copy of the
+    /// listener until its exec, so for a moment that could be any program that is being started.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn remove(&self, _guard: &PathLock) -> io::Result<()> {
+        unlink(&self.path)
+    }
+
+    /// The same inode can now belong to a listener of somebody else. Or a child of this process
+    /// still has a copy of ours, between its fork and its exec, which is soon over.
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    fn remove(&self, guard: &PathLock) -> io::Result<()> {
+        // real-time: it waits for other processes.
+        let start = Instant::now();
+        loop {
+            match prepare(&self.path, guard) {
                 Err(error) if error.kind() == io::ErrorKind::AddrInUse => {}
                 result => return result,
             }
+            // real-time: a child of this process is on its way to its exec.
+            if start.elapsed() >= PATH_LOCK_PATIENCE {
+                return Ok(());
+            }
+            // real-time: as above.
+            thread::sleep(PATH_LOCK_PAUSE);
         }
-        Ok(())
+    }
+}
+
+fn unlink(path: &Path) -> io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
     }
 }
 impl Drop for SocketFile {
@@ -243,10 +292,7 @@ fn prepare(path: &Path, _guard: &PathLock) -> io::Result<()> {
     let probe = std::os::unix::net::UnixDatagram::unbound()?;
     probe.set_nonblocking(true)?;
     stale(probe.connect(path))?;
-    match std::fs::remove_file(path) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
-    }
+    unlink(path)
 }
 
 fn stale(result: io::Result<()>) -> io::Result<()> {
@@ -326,7 +372,8 @@ mod tests {
         let scratch = straumr_test_support::Scratch::new("socket-errors");
         let file = scratch.path().join("private.sock");
         std::fs::write(&file, "data").unwrap();
-        for error in [identity(&file).unwrap_err(), prepare(&file).unwrap_err()] {
+        let meta = fs::symlink_metadata(&file).unwrap();
+        for error in [identity(&meta).unwrap_err(), prepare(&file).unwrap_err()] {
             assert!(!format!("{error:?}").contains("private.sock"));
         }
         // Fits in a filesystem component, but not in sockaddr_un.
@@ -361,6 +408,44 @@ mod tests {
         assert!(path.exists());
         prepare(&path).unwrap();
         assert!(!path.exists());
+    }
+
+    /// The child of a fork has every descriptor until its exec, also those that close with that.
+    #[test]
+    fn a_copy_of_the_listener_in_a_child_does_not_keep_the_path() {
+        let scratch = Scratch::new("copied");
+        let path = scratch.path().join("s.sock");
+        let (listener, file) = bind(path.clone()).unwrap();
+        let copy = listener.try_clone().unwrap();
+        drop(listener);
+        if cfg!(any(target_os = "linux", target_os = "android")) {
+            drop(file);
+            assert!(!path.exists());
+            drop(copy);
+        } else {
+            // Here it is waited for.
+            let cleanup = thread::spawn(move || drop(file));
+            drop(copy);
+            cleanup.join().unwrap();
+            assert!(!path.exists());
+        }
+    }
+
+    /// The path of a server that took it over stays, whichever number its file has.
+    #[test]
+    fn cleanup_leaves_the_socket_of_a_successor() {
+        let scratch = Scratch::new("successor");
+        let path = scratch.path().join("s.sock");
+        for _ in 0..16 {
+            let (listener, file) = bind(path.clone()).unwrap();
+            fs::remove_file(&path).unwrap();
+            let (next, own) = bind(path.clone()).unwrap();
+            drop((listener, file));
+            UnixStream::connect(&path).unwrap();
+            next.accept().unwrap();
+            drop((next, own));
+            assert!(!path.exists());
+        }
     }
 
     #[test]

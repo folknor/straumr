@@ -110,8 +110,17 @@ compiler comes first. After that each crate has what replaces what, and what els
   `straumr-lookup`. The connection threads of the blocking servers are used again, and are named `straumr-worker` in place of `straumr-conn`. What a handler leaves in
   a thread local is there for later connections.
 
+**Refused logins behind other errors**
+
+- **straumr-http**, **straumr-proxy**, **straumr-ws**: `login_refusal()` of `straumr_http::Error`, `straumr_dial::ConnectError`, `straumr_proxy::ConnectError`,
+  `straumr_proxy::HandshakeError` and `straumr_ws::DialError` says whether a proxy did not take the login. **Ask it before you send a request again**, since a password that
+  is refused again and again can lock the account. It also sees a refusal that came as the total timeout ran out, where `kind()` is `ErrorKind::TotalTimeout`. A program for
+  0.0.2 found that one by a downcast of `source()` to `straumr_http::Error`. With **straumr-http** this still works. With **straumr-ws** such a downcast still
+  compiles and finds nothing: the error in `DialError` is a `straumr_dial::ConnectError` now.
+
 ### All crates
 
+- **straumr-dial** is a new crate, with the connectors, the sockets and the TLS policy that were in **straumr-http**. See [there](#straumr-dial) for the new paths.
 - **straumr-host** is a new crate, with timers, waits, sockets, DNS, threads and child processes.
 - **straumr-pki** is a new crate, with the certificates and the roots that were in **straumr-tls**. See [there](#straumr-pki) for the new paths.
 - Time limits are a `Timeout`: `Timeout::After(duration)`, or `duration.into()`, and `Timeout::Off`. Those that cannot be zero are a
@@ -142,7 +151,7 @@ compiler comes first. After that each crate has what replaces what, and what els
 - The rejection of a certificate tells `NotYetValid` and `OutsideValidity` from `Expired`. `RejectedIssuer` is gone: such a certificate has its own fault there.
 - `ReportsOmitted` says how many debug reports, warnings and errors a full queue has dropped. A full queue keeps the most severe ones and the last failure.
 - New events: `ProcessCapacity` for a child process that was not started for want of a place, `SftpKeyExchangeWarned` if `ssh` has warned of a key exchange that is not
-  post-quantum, `HttpRootJoinRefused`, `TlsSignerWaitLimitReached`, and `PollPanicked` and `PollRemovalFailed` of a server's poller. The owner of a helper process
+  post-quantum, `DialRootJoinRefused`, `TlsSignerWaitLimitReached`, and `PollPanicked` and `PollRemovalFailed` of a server's poller. The owner of a helper process
   has the name of the program.
 - A process that has to be ended is killed also if the system does not say whether it still runs. It could stay for ever, with its place.
 
@@ -319,11 +328,26 @@ These have changed as well:
 
 ### straumr-dial
 
-- The shared connectors, sockets, TLS policy and connection events moved here.
-  HTTP, proxy and WebSocket (with `dial`) export `straumr_dial`. The connector's
-  `ConnectError::kind` returns `straumr_dial::ErrorKind`. Its diagnostic is a `ConnectFailure`.
-  For `ErrorKind::Socks` the proxy's source carries `straumr_proxy::SocksReply`.
-- `h2` permits an HTTP/2 offer. The caller chooses the protocol for each connection.
+**New: the way from an origin to a connected and secured transport.** It was part of **straumr-http**, which exports it whole as
+`straumr_http::straumr_dial`, as **straumr-proxy** and **straumr-ws** (with `dial`) do. Change the paths. Your manifest stays as it is, but for
+[`high-level-client`](#straumr-http): the root features, `public-suffix`, `blocking` and `tokio` go on to it. **straumr-ws**, and **straumr-proxy** without
+`pac`, no longer build the HTTP client.
+
+| From 0.0.2 | Now in |
+|---|---|
+| The modules `straumr_http::socket` and `straumr_http::tls` | `straumr_dial::socket` and `straumr_dial::tls` |
+| `Connect`, `Connector`, `Direct`, `Tcp`, `Unix`, `Target`, `OriginHost`, `OriginSession`, `RouteRequirement`, `Transport`, `TransportRoute`, `Duplex`, `Protocol`, `ForwardProxy`, `ForwardExchange`, `PreparedForward` and `Dispatch` of `straumr_http` | `straumr_dial` |
+| `DialContext`, `DialOptions`, `Driver`, `Resolve`, `Resolver`, `SafeDebug`, `TlsPeer`, `TlsPolicy`, `TlsSession` and `TlsStream` of `straumr_http` | `straumr_dial` |
+| `Driver`, `TlsPeer`, `TlsPolicy` and `TlsStream` of `straumr_proxy` | `straumr_dial` |
+| `straumr_proxy::DialError` | `straumr_dial::socket::DialError` |
+| `Connector`, `Direct` and `TlsPolicy` of `straumr_ws` | `straumr_dial` |
+| `SocksReply`, `Socks4Reply` and `Socks5Reply` of `straumr_http` | `straumr_proxy` alone |
+| The events `HttpAlternateAddress`, `HttpLookupQueued` and `HttpTlsEstablished` of straumr-diagnostics | `straumr_dial::telemetry::Event`, and they begin with `Dial`. The other events of the client are in `straumr_http::telemetry::Event` |
+
+- A connector fails with a `straumr_dial::ConnectError`. Its `kind()` is a `straumr_dial::ErrorKind`, which knows nothing of requests, and its `diagnostic()` a
+  `ConnectFailure`. The HTTP client makes its own `ErrorKind` and `HttpFailure` of them, and keeps the cause.
+- The feature `h2` permits an offer of HTTP/2, and the caller chooses the protocol for each connection. `RouteRequirement::Http1` is for a client that can speak
+  HTTP/1.1 alone, whatever the features of others turn on.
 
 ### straumr-http
 
@@ -345,6 +369,8 @@ These have changed as well:
 | `Connector::path_dependent` | `Connector::router`, which gives a `Router` and `RouteId`s |
 | `Transport` with public fields | `Transport::tunnel`, `forward` and `into_parts`, with a `Security` |
 | `ForwardProxy::authorize` | `ForwardProxy::request`, which gives a `ForwardRequest` for each request |
+| `ErrorKind::Socks(reply)` | `ErrorKind::Socks`. The reply is in `straumr_proxy::HandshakeError::Socks`, among the causes |
+| `high-level-client` among the features | Gone. `blocking` and `tokio` each bring the client. Remove it from your manifest |
 
 - `HttpProtocol` (also `Protocol`), `ProtocolPolicy`, `Reason`, `WireFailure`, `Driver` and `Socket` are `#[non_exhaustive]`, since features add variants to them.
   A `match` needs an arm for the rest. An offer of `h2` to `TlsPolicy::client` in a build without the feature is `TlsSetupError::Http2Disabled`.
@@ -394,6 +420,7 @@ These have changed as well:
 - `web::Reply::write_timeout` sets the time for one reply. `App::exchange_into`, `Request::replace_content`, `BodyFilter::flush`, `Reply::promised`, `Request::http2_scheme` and
   `EncoderPool` are new, and so are `try_blocking_route`, `try_sync_route` and `try_collected_route`, which return an error and do not panic.
 - `blocking::serve_connection` can be stopped by a `StopToken` in `blocking::Config::stop`, as a listener is.
+- The path of a Unix socket goes with its server also if the program is just then starting another one, which has a copy of the listener for a moment. It could stay behind.
 - With `OnDisconnect::EndReply` the end of a client's input on HTTP/2 ends only the streams whose reply waits for its source.
 - A connection that is aborted before it is accepted no longer makes its listener pause. A blocking server that is dropped marks its stop, and a malformed body stays a 400 if its time runs out.
 - An application error that only looks like a cancellation of the server is reported as the application's. A request that a panic elsewhere cuts off is reported.
@@ -424,7 +451,7 @@ These have changed as well:
 - An empty list for `OriginPolicy::allow` is refused, and so is one of subprotocols on a server.
 - The timers no longer fire up to a millisecond early. A panic of a stream or a clock in a blocking call ends the connection, as it does on Tokio.
 - After both Close frames a TLS peer may leave without `close_notify`. A blocking driver whose stream does nothing but interrupt it returns `deferred()`.
-- The feature `dial` uses **straumr-dial**. `DialError::Io` carries an `UpgradeIo` with `truncated()` and `tls()`.
+- `DialError::Io` has an `UpgradeIo` with `truncated()` and `tls()`, in place of an error of **straumr-http**. The feature `dial` no longer builds that crate.
 
 ### straumr-proxy
 

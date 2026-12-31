@@ -129,7 +129,7 @@ the bytes that the caller has at that attempt, even if the system never reports 
 for the socket's own type and not for the drivers above it, which cannot reach past a runtime
 that remembers what the system told it last. `TimedSocket` and the blocking servers do it in their waits. Of
 those that are polled, `straumr_host::UnixStream` sends past Tokio, and
-`straumr_http::socket::AsyncIoUnixStream` comes back to a write that asks the system each time.
+`straumr_http::straumr_dial::socket::AsyncIoUnixStream` comes back to a write that asks the system each time.
 Both take the pace from `straumr_host::sockets::Look`. A task that Tokio has put off waits
 for its turn and not for room, and Tokio wakes it.
 
