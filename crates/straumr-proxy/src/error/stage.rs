@@ -33,7 +33,8 @@ impl RouteError {
                 let source = source.error();
                 let (cause, retry) = match source {
                     DialError::Invalid(_) => (Cause::Invalid, Final),
-                    DialError::Retired => (Cause::Io(source.io_kind()), Unreachable),
+                    // We gave up on it ourselves, to make room for a later address.
+                    DialError::Retired => (Cause::Io(source.io_kind()), Retry::Inconclusive),
                     DialError::Local(e) => (
                         source
                             .socket_failure()

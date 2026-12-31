@@ -290,6 +290,12 @@ mod tests {
             assert!(!answered.leaves_next(&error));
             assert_eq!(dialing.leaves_next(&origin_dial(dialled(io()))), next);
         }
+        // An address that was dropped to make room for later ones might have answered.
+        let dialing = at(Reach::Dialing, Phase::Network);
+        let retired = proxy_dial(DialError::Retired);
+        assert_eq!(dialing.evidence(&retired), Evidence::Nothing);
+        assert!(dialing.leaves_next(&retired));
+        assert!(!at(Reach::Answered, Phase::Network).leaves_next(&retired));
     }
 
     /// Only the transport's failures lets the next route be tried: a setting
