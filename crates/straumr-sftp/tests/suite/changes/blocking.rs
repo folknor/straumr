@@ -309,7 +309,7 @@ fn an_end_between_two_calls_is_told_before_a_local_mistake() {
     eventually("the end to be noticed", || !sftp.is_usable());
     let mut upload = || {
         sftp.upload_file(
-            "/there/is/no/such/file",
+            &common::local("/there/is/no/such/file"),
             remote("/a"),
             &UploadOptions::default(),
             &mut UploadCheckpoint::default(),

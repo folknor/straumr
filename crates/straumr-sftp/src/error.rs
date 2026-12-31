@@ -388,6 +388,9 @@ pub enum SettingFault {
     InvalidEnvironment,
     /// A base directory must be absolute. Drive-relative paths are unsupported.
     RelativePath,
+    /// The path has a name that the system would change, or is in a namespace without
+    /// ordinary files. This is found on Windows only.
+    Reinterpreted,
     /// It holds a line break or a NUL.
     LineBreakOrNul,
     /// It has more than `max` bytes.
@@ -410,7 +413,7 @@ pub enum SettingFault {
     Unresolved,
     /// The file could not be examined or opened. The error has the cause.
     Unreadable,
-    /// The path names something other than a regular file.
+    /// The path names something other than a regular file, or can name only a directory.
     NotAFile,
     /// The file may not be executed.
     NotExecutable,
@@ -429,6 +432,7 @@ impl fmt::Display for SettingFault {
             Self::UnsafeText => "is not one that ssh accepts",
             Self::InvalidEnvironment => "has an empty name, an equals sign in the name, or a NUL",
             Self::RelativePath => "requires an absolute path",
+            Self::Reinterpreted => "has a path that the system takes for another one",
             Self::InvalidIdentifier => "is not an ASCII identifier",
             Self::NotAlphanumeric => "holds more than ASCII letters and digits",
             Self::LineBreakOrNul => "holds a line break or a NUL",
@@ -916,6 +920,41 @@ impl fmt::Display for PathFault {
     }
 }
 
+/// Why a path cannot be a [`LocalPath`](crate::LocalPath).
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub enum LocalPathFault {
+    /// It is empty.
+    Empty,
+    /// It, or the directory that it counts from, holds a NUL byte.
+    Nul,
+    /// The directory that it counts from is not absolute.
+    RelativeBase,
+    /// It counts from the current directory of a Windows drive, as `D:file` does.
+    DriveRelative,
+    /// It ends with a separator, `.` or `..`, or is a root, so it can name only a directory.
+    NamesDirectory,
+    /// The system would change the name, or it is in a namespace without ordinary files.
+    /// This is found on Windows only.
+    Reinterpreted,
+    /// The system could not make it absolute, or say what the working directory is.
+    Unresolved(IoCause),
+}
+
+impl fmt::Display for LocalPathFault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Empty => "it is empty",
+            Self::Nul => "it holds a NUL byte",
+            Self::RelativeBase => "its base directory is not absolute",
+            Self::DriveRelative => "it is relative to a drive",
+            Self::NamesDirectory => "it names a directory",
+            Self::Reinterpreted => "the system takes it for another path",
+            Self::Unresolved(_) => "it cannot be made absolute",
+        })
+    }
+}
+
 /// Which internal SFTP invariant failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -972,6 +1011,8 @@ pub enum Error {
     InvalidConfig(InvalidConfig),
     /// The remote path cannot be used for this operation. Nothing was sent.
     InvalidPath(PathFault),
+    /// The path cannot name a local file. It is not in here.
+    InvalidLocalPath(LocalPathFault),
     /// The handle belongs to another session.
     ForeignHandle,
     /// The checkpoint was begun for another remote path, or with another
@@ -1217,13 +1258,26 @@ impl Error {
         })
     }
 
-    pub(crate) fn unresolved(setting: Setting, source: io::Error) -> Self {
-        Self::InvalidConfig(InvalidConfig {
-            candidate: None,
-            setting,
-            fault: SettingFault::Unresolved,
-            source: Some(source.into()),
-        })
+    /// A setting with a path that is none of a local file.
+    pub(crate) fn misplaced(setting: Setting, fault: LocalPathFault) -> Self {
+        let fault = match fault {
+            LocalPathFault::Unresolved(source) => {
+                return Self::InvalidConfig(InvalidConfig {
+                    candidate: None,
+                    setting,
+                    fault: SettingFault::Unresolved,
+                    source: Some(source),
+                });
+            }
+            LocalPathFault::Empty => SettingFault::Empty,
+            LocalPathFault::Nul => SettingFault::LineBreakOrNul,
+            LocalPathFault::RelativeBase | LocalPathFault::DriveRelative => {
+                SettingFault::RelativePath
+            }
+            LocalPathFault::NamesDirectory => SettingFault::NotAFile,
+            LocalPathFault::Reinterpreted => SettingFault::Reinterpreted,
+        };
+        Self::config(setting, fault)
     }
 
     pub(crate) fn unreadable(setting: Setting, source: io::Error) -> Self {
@@ -1253,18 +1307,10 @@ impl Error {
         }
     }
 
-    pub(crate) fn target_error(source: io::Error, path: &std::path::Path) -> Self {
-        Self::LocalFile {
-            path: path.to_owned(),
-            operation: LocalOp::OpenTarget,
-            source: source.into(),
-        }
-    }
-
-    pub(crate) fn with_local_path(self, path: &std::path::Path) -> Self {
+    pub(crate) fn with_local_path(self, path: &crate::LocalPath) -> Self {
         match self {
             Self::Local { operation, source } => Self::LocalFile {
-                path: path.to_owned(),
+                path: path.as_ref().to_owned(),
                 operation,
                 source,
             },
@@ -1323,6 +1369,7 @@ impl Error {
                 (*session, None)
             }
             Self::InvalidConfig(e) => (None, e.source()),
+            Self::InvalidLocalPath(LocalPathFault::Unresolved(source)) => (None, Some(&**source)),
             Self::WorkerSpawn {
                 session, source, ..
             }
@@ -1347,6 +1394,7 @@ impl Error {
             Self::RandomUnavailable(error) => (None, Some(error)),
             Self::Unsettled { source: None, .. }
             | Self::InvalidPath(..)
+            | Self::InvalidLocalPath(..)
             | Self::ForeignHandle
             | Self::CheckpointMismatch
             | Self::NotReady
@@ -1375,6 +1423,7 @@ impl Error {
             }
             Self::InvalidConfig(..)
             | Self::InvalidPath(..)
+            | Self::InvalidLocalPath(..)
             | Self::ForeignHandle
             | Self::CheckpointMismatch
             | Self::NotReady
@@ -1430,6 +1479,7 @@ impl fmt::Display for Error {
                 f.write_str("temporary upload name collides with its destination")
             }
             Error::InvalidPath(text) => write!(f, "invalid remote path: {text}"),
+            Error::InvalidLocalPath(text) => write!(f, "invalid local path: {text}"),
             Error::WorkerCapacity { role, limit, .. } => {
                 let pool = if *role == straumr_host::ThreadRole::Reaper {
                     "child process"
@@ -1583,8 +1633,12 @@ where
 impl From<Error> for io::Error {
     fn from(error: Error) -> Self {
         let kind = match &error {
+            Error::InvalidLocalPath(LocalPathFault::Unresolved(source)) => {
+                straumr_host::lasting(source.kind())
+            }
             Error::InvalidConfig(_)
             | Error::InvalidPath(_)
+            | Error::InvalidLocalPath(_)
             | Error::ForeignHandle
             | Error::CheckpointMismatch
             | Error::NotReady => io::ErrorKind::InvalidInput,
@@ -1726,6 +1780,7 @@ macro_rules! categories {
 categories! {
     InvalidConfig,
     InvalidPath,
+    InvalidLocalPath,
     ForeignHandle,
     CheckpointMismatch,
     NotReady,

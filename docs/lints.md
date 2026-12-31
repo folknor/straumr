@@ -117,8 +117,9 @@ repeats the list beside bans of its own, and the `workspace` script compares it 
 the root's. It bans every open of a
 local file but the one in `local::open_regular`, since opening a named pipe can wait for
 ever. In `straumr-sftp` the process environment is read at SSH preparation.
-The working directory is read there for relative paths and separately when
-binding a local transfer path. The crate also bans `std::thread::sleep` and
+What a local path means is decided once, where a `LocalPath` is made. The bans of
+`std::env::current_dir` and `std::path::absolute` keep it so. The working directory is read
+in that place alone, for a relative path without a base. The crate also bans `std::thread::sleep` and
 `tokio::time::sleep` for session waits.
 
 `reaper-without-keeper` keeps child supervision independent of the timer thread.

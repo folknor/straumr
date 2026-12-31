@@ -499,7 +499,12 @@ fn transfers_resume_after_the_server_is_killed() {
 
     let (mut sftp, pid) = start();
     let size = sftp
-        .download_file(dir.remote("remote"), dir.path("local"), &options, &mut down)
+        .download_file(
+            dir.remote("remote"),
+            &common::local(dir.path("local")),
+            &options,
+            &mut down,
+        )
         .unwrap();
     assert_eq!(size.get(), 20_000_000);
     assert!(fs::read(dir.path("local")).unwrap() == content);
@@ -521,7 +526,12 @@ fn transfers_resume_after_the_server_is_killed() {
 
     let (mut sftp, _) = start();
     let size = sftp
-        .upload_file(dir.path("source"), dir.remote("up"), &options, &mut up)
+        .upload_file(
+            &common::local(dir.path("source")),
+            dir.remote("up"),
+            &options,
+            &mut up,
+        )
         .unwrap();
     assert_eq!(size.get(), 20_000_000);
     assert!(fs::read(dir.path("up")).unwrap() == content);
@@ -543,7 +553,7 @@ fn a_resume_drops_what_lies_beyond_the_checkpoint() {
     let before = checkpoint.clone();
     let error = sftp
         .upload_file(
-            dir.path("short"),
+            &common::local(dir.path("short")),
             dir.remote("up"),
             &UploadOptions::default(),
             &mut checkpoint,
@@ -599,20 +609,35 @@ fn a_refused_download_leaves_the_local_file_alone() {
     let mut sftp = connect();
     let options = DownloadOptions::default();
     let mut fresh = DownloadCheckpoint::default();
-    sftp.download_file(dir.remote("none"), &local, &options, &mut fresh)
-        .unwrap_err();
+    sftp.download_file(
+        dir.remote("none"),
+        &common::local(&local),
+        &options,
+        &mut fresh,
+    )
+    .unwrap_err();
     let mut other = DownloadCheckpoint::resume(
         common::remote("/other"),
         straumr_sftp::Offset::new(2),
         None,
         None,
     );
-    sftp.download_file(dir.remote("remote"), &local, &options, &mut other)
-        .unwrap_err();
+    sftp.download_file(
+        dir.remote("remote"),
+        &common::local(&local),
+        &options,
+        &mut other,
+    )
+    .unwrap_err();
     assert_eq!(fs::read(&local).unwrap(), b"precious");
     let mut fresh = DownloadCheckpoint::default();
-    sftp.download_file(dir.remote("remote"), &local, &options, &mut fresh)
-        .unwrap();
+    sftp.download_file(
+        dir.remote("remote"),
+        &common::local(&local),
+        &options,
+        &mut fresh,
+    )
+    .unwrap();
     assert_eq!(
         fs::read(&local).unwrap(),
         b"",

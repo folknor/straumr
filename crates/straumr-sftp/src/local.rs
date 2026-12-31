@@ -4,7 +4,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 #[cfg(feature = "tokio")]
 use std::sync::Arc;
 
@@ -127,23 +127,6 @@ fn open_target_with(
     Ok(file)
 }
 
-/// A local transfer name resolved once. Pass the same value to both drivers,
-/// retries and `tokio::local_file_at_rest` to keep using the same path after
-/// a working directory change. The gate orders individual outstanding writes.
-/// Links, alternate spellings and case variants can have independent gates.
-/// A blocking call waits for a previous step without a session timer.
-///
-/// Resolution does not check confinement or ownership. Use a trusted directory.
-/// Named transfers follow links and may truncate existing regular files.
-#[derive(Clone, PartialEq, Eq)]
-pub struct LocalPath(PathBuf);
-
-impl AsRef<Path> for LocalPath {
-    fn as_ref(&self) -> &Path {
-        &self.0
-    }
-}
-
 impl LocalPath {
     /// Create an exclusive destination under trusted parents. Pass the returned
     /// file to the streaming download method. Existing names, including dangling
@@ -159,7 +142,7 @@ impl LocalPath {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        options.write(true).create_new(true).open(&self.0)
+        options.write(true).create_new(true).open(self.as_ref())
     }
 
     /// Create one new file relative to an already opened directory, without
@@ -187,63 +170,22 @@ impl LocalPath {
             Err(io::ErrorKind::Unsupported.into())
         }
     }
-
-    /// Resolve a name relative to an absolute base without consulting the current directory.
-    /// An absolute name overrides the base. Drive-relative names are refused.
-    pub fn under(base: &Path, name: &Path) -> io::Result<Self> {
-        if !base.is_absolute() || name.as_os_str().is_empty() {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        let path = base.join(name);
-        if !path.is_absolute() {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        Ok(Self(path))
-    }
-
-    /// Resolve the name now, preserving a trailing slash or dot on Unix.
-    pub fn resolve(path: &Path) -> io::Result<Self> {
-        Place::new(path).map(|place| Self(place.path))
-    }
 }
 
-/// The path of a local file, bound to the working directory of now.
+/// The file of a transfer, and the gate that keeps the steps on it in order.
 pub(crate) struct Place {
-    path: PathBuf,
+    path: LocalPath,
     #[cfg(feature = "tokio")]
     gate: Arc<gate::Gate>,
 }
 
 impl Place {
-    // Local transfers resolve names when the transfer starts. A reusable SSH
-    // template can have been prepared in an entirely different directory.
-    #[cfg_attr(
-        unix,
-        expect(
-            clippy::disallowed_methods,
-            reason = "resolve a local transfer path at the call boundary"
-        )
-    )]
-    pub(crate) fn new(path: &Path) -> io::Result<Self> {
-        // Joined to a directory it would be that directory.
-        if path.as_os_str().is_empty() {
-            return Err(io::ErrorKind::NotFound.into());
-        }
-        // On Unix `absolute` makes `file` of `file/.`, which must not be opened as
-        // that.
-        #[cfg(unix)]
-        let path = if path.is_absolute() {
-            path.to_owned()
-        } else {
-            std::env::current_dir()?.join(path)
-        };
-        #[cfg(not(unix))]
-        let path = std::path::absolute(path)?;
-        Ok(Self {
+    pub(crate) fn new(path: &LocalPath) -> Self {
+        Self {
             #[cfg(feature = "tokio")]
-            gate: gate::Gate::of(&path)?,
-            path,
-        })
+            gate: gate::Gate::of(path),
+            path: path.clone(),
+        }
     }
 
     /// Wait until no dropped call of the Tokio driver changes the file any more.
@@ -257,15 +199,13 @@ impl Place {
 mod blocking {
     use std::fs::File;
     use std::io::{self, Write};
-    use std::path::Path;
 
-    use super::{LocalResult, Place, at};
+    use super::{LocalPath, LocalResult, Place, at};
     use crate::LocalOp;
 
-    pub(crate) fn open_upload(path: &Path, offset: crate::Offset) -> LocalResult<File> {
-        let place = Place::new(path).map_err(at(LocalOp::OpenSource))?;
-        place.let_pass_blocking();
-        super::open_source(&place.path, offset)
+    pub(crate) fn open_upload(path: &LocalPath, offset: crate::Offset) -> LocalResult<File> {
+        Place::new(path).let_pass_blocking();
+        super::open_source(path.as_ref(), offset)
     }
 
     /// A local file that is opened by the first write or flush.
@@ -275,14 +215,14 @@ mod blocking {
     }
 
     impl BlockingFile {
-        pub(crate) fn new(path: &Path, offset: crate::Offset) -> io::Result<Self> {
-            Ok(Self::Closed(Place::new(path)?, offset))
+        pub(crate) fn new(path: &LocalPath, offset: crate::Offset) -> Self {
+            Self::Closed(Place::new(path), offset)
         }
 
         pub(super) fn file(&mut self) -> LocalResult<&mut File> {
             if let Self::Closed(place, offset) = self {
                 place.let_pass_blocking();
-                *self = Self::Open(super::open_target(&place.path, *offset)?);
+                *self = Self::Open(super::open_target(place.path.as_ref(), *offset)?);
             }
             match self {
                 Self::Open(file) => Ok(file),
@@ -327,8 +267,12 @@ mod blocking {
 #[cfg(feature = "tokio")]
 mod gate;
 
+mod path;
 #[cfg(feature = "tokio")]
 mod tokio;
+
+pub use path::LocalPath;
+pub(crate) use path::{Anchor, bind};
 
 pub(crate) use blocking::{BlockingFile, open_upload as open_blocking_upload};
 #[cfg(feature = "tokio")]
@@ -394,27 +338,6 @@ mod open_tests {
         assert_eq!(std::fs::read(target).unwrap(), b"old");
     }
 
-    #[test]
-    fn local_names_keep_their_base_and_last_component() {
-        let dir = straumr_test_support::Scratch::new("sftp-names");
-        let a = dir.path().join("a");
-        let b = dir.path().join("b");
-        let name = Path::new("file/.");
-        let first = LocalPath::under(&a, name).unwrap();
-        let second = LocalPath::under(&b, name).unwrap();
-        assert_ne!(first.as_ref(), second.as_ref());
-        #[cfg(unix)]
-        assert_eq!(
-            LocalPath::resolve(first.as_ref())
-                .unwrap()
-                .as_ref()
-                .as_os_str(),
-            a.join(name).as_os_str()
-        );
-        assert!(LocalPath::under(Path::new("relative"), name).is_err());
-        assert!(LocalPath::under(&a, Path::new("")).is_err());
-    }
-
     #[cfg(feature = "tokio")]
     #[test]
     fn hard_links_have_independent_path_gates() {
@@ -425,10 +348,24 @@ mod open_tests {
         if std::fs::hard_link(&path, &alias).is_err() {
             return;
         }
-        let original = Place::new(&path).unwrap();
+        let place = |path: &Path| Place::new(&LocalPath::resolve(path).unwrap());
+        let original = place(&path);
         let _held = original.gate.try_hold().unwrap();
-        assert!(Place::new(&path).unwrap().gate.try_hold().is_none());
-        assert!(Place::new(&alias).unwrap().gate.try_hold().is_some());
+        assert!(place(&path).gate.try_hold().is_none());
+        assert!(place(&alias).gate.try_hold().is_some());
+    }
+
+    /// Linux opens one file for both, so their steps wait for each other. Each still opens
+    /// the spelling that it was given.
+    #[cfg(all(unix, feature = "tokio"))]
+    #[test]
+    fn two_slashes_at_the_front_share_the_gate_and_keep_their_spelling() {
+        let one = Place::new(&LocalPath::resolve("/two-slashes/file").unwrap());
+        let two = Place::new(&LocalPath::resolve("//two-slashes/file").unwrap());
+        let _held = one.gate.try_hold().unwrap();
+        assert!(two.gate.try_hold().is_none());
+        assert_eq!(one.path.as_ref().as_os_str(), "/two-slashes/file");
+        assert_eq!(two.path.as_ref().as_os_str(), "//two-slashes/file");
     }
 
     #[test]
@@ -495,9 +432,9 @@ mod tests {
     #[test]
     fn who_opens_a_file_waits_for_the_step_that_changes_it() {
         let dir = straumr_test_support::Scratch::new("sftp-local");
-        let path = dir.path().join("file");
+        let path = LocalPath::under(dir.path(), "file").unwrap();
         std::fs::write(&path, "older").unwrap();
-        let gate = Place::new(&path).unwrap().gate;
+        let gate = Place::new(&path).gate;
 
         for upload in [false, true] {
             let held = gate.try_hold().unwrap();
@@ -510,7 +447,7 @@ mod tests {
                         .map(drop)
                         .unwrap();
                 } else {
-                    let mut file = BlockingFile::new(&to, crate::Offset::default()).unwrap();
+                    let mut file = BlockingFile::new(&to, crate::Offset::default());
                     file.file().unwrap().write_all(b"new").unwrap();
                 }
             });
@@ -528,7 +465,7 @@ mod tests {
 
         runtime().block_on(async {
             let held = gate.try_hold().unwrap();
-            let mut sink = TokioFile::new(&path, crate::Offset::default()).unwrap();
+            let mut sink = TokioFile::new(&path, crate::Offset::default());
             let mut rest = Box::pin(at_rest(&path));
             let mut upload = Box::pin(open_tokio_upload(path.clone(), crate::Offset::default()));
             // Whatever one of them had handed to a thread is done the second time.
@@ -544,7 +481,7 @@ mod tests {
             }
             assert_eq!(std::fs::read(&path).unwrap(), b"new");
             drop(held);
-            rest.await.unwrap();
+            rest.await;
             let wrote = poll_fn(|cx| sink.poll_write(cx, b"newer")).await;
             assert_eq!(wrote.unwrap(), 5);
             upload.await.unwrap();
@@ -555,12 +492,12 @@ mod tests {
     #[test]
     fn a_step_that_finds_the_gate_taken_gives_its_thread_back() {
         let dir = straumr_test_support::Scratch::new("sftp-local");
-        let path = dir.path().join("file");
-        let gate = Place::new(&path).unwrap().gate;
+        let path = LocalPath::under(dir.path(), "file").unwrap();
+        let gate = Place::new(&path).gate;
         let runtime = runtime();
         let (go, wait) = std::sync::mpsc::channel::<()>();
         drop(runtime.spawn_blocking(move || wait.recv().is_err()));
-        let mut sink = TokioFile::new(&path, crate::Offset::default()).unwrap();
+        let mut sink = TokioFile::new(&path, crate::Offset::default());
         runtime.block_on(async {
             // Past the gate, and behind the other job for the only thread.
             let polled = poll_fn(|cx| Poll::Ready(sink.poll_write(cx, b"new"))).await;
@@ -568,7 +505,7 @@ mod tests {
             let held = gate.try_hold().unwrap();
             drop(go);
             ::tokio::task::spawn_blocking(|| {}).await.unwrap();
-            assert!(!path.exists());
+            assert!(!path.as_ref().exists());
             let polled = poll_fn(|cx| Poll::Ready(sink.poll_write(cx, b"new"))).await;
             assert!(polled.is_pending());
             drop(held);

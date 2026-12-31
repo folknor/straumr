@@ -145,6 +145,10 @@ pub fn pattern(length: usize) -> Vec<u8> {
         .collect()
 }
 
+pub fn local(path: impl AsRef<std::path::Path>) -> straumr_sftp::LocalPath {
+    straumr_sftp::LocalPath::resolve(path).unwrap()
+}
+
 pub fn remote(path: &str) -> straumr_sftp::RemotePath {
     straumr_sftp::RemotePath::new(path).unwrap()
 }

@@ -45,8 +45,9 @@ pub use client::{FileEvidence, RemoteFile};
 pub use driver::blocking::Sftp;
 pub use error::{
     Capability, Change, Error, ErrorKind, ErrorMetadata, Expired, Failure, InternalFault,
-    InvalidConfig, IoCause, Limit, LocalFault, LocalOp, Mismatch, Op, PathFault, PipeFailure,
-    PipeOp, RequiredBy, Result, Setting, SettingFault, StopFailure, StopOp, Timeout, Violation,
+    InvalidConfig, IoCause, Limit, LocalFault, LocalOp, LocalPathFault, Mismatch, Op, PathFault,
+    PipeFailure, PipeOp, RequiredBy, Result, Setting, SettingFault, StopFailure, StopOp, Timeout,
+    Violation,
 };
 pub use local::LocalPath;
 #[doc(hidden)]

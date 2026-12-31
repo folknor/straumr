@@ -24,7 +24,6 @@ use crate::Stream;
 use std::fs::File;
 use std::future::Future;
 use std::io::{self, Read, Write};
-use std::path::Path;
 use std::pin::pin;
 use std::process::Command;
 use std::sync::Arc;
@@ -1267,13 +1266,11 @@ impl Sftp {
     pub fn download_file(
         &mut self,
         path: impl std::borrow::Borrow<crate::RemotePath>,
-        local: impl AsRef<Path>,
+        local: &crate::LocalPath,
         options: &DownloadOptions,
         checkpoint: &mut DownloadCheckpoint,
     ) -> Result<crate::ByteCount> {
-        let local = local.as_ref();
-        let mut sink = BlockingFile::new(local, checkpoint.offset())
-            .map_err(|source| crate::Error::target_error(source, local))?;
+        let mut sink = BlockingFile::new(local, checkpoint.offset());
         block!(
             self.client,
             download(path.borrow(), &mut sink, options, checkpoint)
@@ -1284,12 +1281,11 @@ impl Sftp {
     /// Upload a regular local file, from the start or from `checkpoint`.
     pub fn upload_file(
         &mut self,
-        local: impl AsRef<Path>,
+        local: &crate::LocalPath,
         path: impl std::borrow::Borrow<crate::RemotePath>,
         options: &UploadOptions,
         checkpoint: &mut UploadCheckpoint,
     ) -> Result<crate::ByteCount> {
-        let local = local.as_ref();
         let offset = checkpoint.offset();
         let open = |_: &mut Context<'_>| Poll::Ready(open_blocking_upload(local, offset));
         block!(

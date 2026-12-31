@@ -14,17 +14,14 @@ fn empty_search_entries_follow_the_platform() {
 #[test]
 fn empty_path_uses_the_preparation_directory_only_on_unix() {
     let exe = std::env::current_exe().unwrap();
-    let mut paths = Paths {
-        base: None,
-        cwd: Some(exe.parent().unwrap().to_owned()),
-    };
+    let mut paths = Paths::new(None, exe.parent()).unwrap();
     let name = Path::new(exe.file_name().unwrap());
     assert!(paths.resolve_program(Some(name), None).is_err());
     let found = paths.resolve_program(Some(name), Some(OsStr::new("")));
     if cfg!(windows) {
         assert!(found.is_err());
     } else {
-        assert_eq!(found.unwrap().0, exe);
+        assert_eq!(found.unwrap().0.as_ref(), exe);
     }
 }
 
@@ -294,10 +291,13 @@ fn invalid_snapshots_are_rejected_without_printing_the_entry() {
 fn rooted_settings_keep_the_base_drive_or_share() {
     for base in [r"C:\keys", r"\\server\share\keys"] {
         let base = Path::new(base);
-        let mut paths = Paths::new(Some(base)).unwrap();
+        let mut paths = Paths::new(Some(base), None).unwrap();
         let rooted = Path::new(r"\key");
         assert_eq!(
-            paths.absolute(rooted, Setting::PrivateKey).unwrap(),
+            paths
+                .absolute(rooted, Setting::PrivateKey)
+                .unwrap()
+                .as_ref(),
             base.join(rooted)
         );
         assert!(
@@ -316,8 +316,6 @@ fn invalid_environment_names_are_rejected_before_lookup() {
     }
 }
 
-/// Any setting can be given a whole URL by mistake. The error says which
-/// setting it was and what is wrong, and nothing of the text.
 #[test]
 fn passphrase_prompts_keep_distinct_complete_forms() {
     for len in [99, 100, 101] {
@@ -335,6 +333,8 @@ fn passphrase_prompts_keep_distinct_complete_forms() {
     }
 }
 
+/// Any setting can be given a whole URL by mistake. The error says which
+/// setting it was and what is wrong, and nothing of the text.
 #[test]
 fn refused_settings_are_named_and_never_quoted() {
     use crate::Sftp;
@@ -435,7 +435,7 @@ fn refused_settings_are_named_and_never_quoted() {
                 User::new("u").unwrap(),
                 AnswerSource::Helper("".into()),
             ))),
-            (Setting::Askpass, Fault::Unresolved),
+            (Setting::Askpass, Fault::Empty),
         ),
         (
             refused(secret("pa55word").config_file(SshConfigFile::User)),
@@ -499,11 +499,11 @@ fn refused_settings_are_named_and_never_quoted() {
         for path in [format!("{own}/."), format!("{own}/")] {
             cases.push((
                 config().program(&path).validate().unwrap_err(),
-                (Setting::Program, Fault::Unreadable),
+                (Setting::Program, Fault::NotAFile),
             ));
             cases.push((
                 refused(config().known_hosts(&path)),
-                (Setting::KnownHosts, Fault::Unreadable),
+                (Setting::KnownHosts, Fault::NotAFile),
             ));
         }
         let cut = format!("/{}é", "x".repeat(98));
@@ -664,7 +664,7 @@ fn marks_come_first_and_only_where_the_program_can_have_them() {
 #[cfg(windows)]
 #[test]
 fn default_search_has_no_drive_relative_prefix() {
-    let mut paths = Paths::new(None).unwrap();
+    let mut paths = Paths::new(None, None).unwrap();
     assert!(
         matches!(paths.resolve_program(None, None), Err(Error::InvalidConfig(error))
         if error.fault() == SettingFault::ProgramNotFound)
@@ -733,7 +733,7 @@ fn custom_askpass_checks_the_helper_without_predicting_the_prompt() {
             })
     };
     let validated = config(own.clone()).validate().unwrap();
-    assert!(matches!(validated.0.askpass, PromptPlan::External(path) if path == own));
+    assert!(matches!(validated.0.askpass, PromptPlan::External(path) if path.as_ref() == own));
     for (path, fault) in [
         ("missing", SettingFault::Unreadable),
         (".", SettingFault::NotAFile),
@@ -768,7 +768,7 @@ fn path_search_skips_a_program_only_others_can_execute() {
     assert!(matches!(error, Error::InvalidConfig(e)
         if e.setting() == Setting::Program && e.fault() == SettingFault::NotExecutable));
     let found = config.program(name).validate().unwrap();
-    assert_eq!(found.0.program.0, own);
+    assert_eq!(found.0.program.0.as_ref(), own);
 }
 
 #[test]
@@ -787,6 +787,12 @@ fn accepting_new_keys_checks_the_destination_without_creating_it() {
             .validate()
             .is_err()
     );
+    // The parent is there, but `ssh` could never write a file of these names.
+    for name in ["keys/", "keys/."] {
+        let error = config.clone().known_hosts(dir.join(name)).validate();
+        assert!(matches!(error, Err(Error::InvalidConfig(e))
+            if e.setting() == Setting::KnownHosts && e.fault() == SettingFault::NotAFile));
+    }
     let file = dir.join("keys");
     config.clone().known_hosts(&file).validate().unwrap();
     assert!(!file.exists());

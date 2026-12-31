@@ -1,7 +1,6 @@
 use std::fs::File;
 use std::future::Future;
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Weak};
 use std::task::{Context, Poll};
@@ -26,7 +25,7 @@ async fn submit<T: Send + 'static>(
     .map_err(lost)
 }
 
-use super::{LocalResult, at};
+use super::{LocalPath, LocalResult, at};
 use super::{Place, open_source, open_target};
 use crate::LocalOp;
 use crate::transport::{Sink, retry};
@@ -44,7 +43,7 @@ struct Work {
 impl Work {
     fn step(&mut self) -> LocalResult<usize> {
         if self.file.is_none() {
-            self.file = Some(open_target(&self.place.path, self.offset)?);
+            self.file = Some(open_target(self.place.path.as_ref(), self.offset)?);
         }
         let file = self
             .file
@@ -108,17 +107,17 @@ enum State {
 }
 
 impl TokioFile {
-    pub(crate) fn new(path: &Path, offset: crate::Offset) -> io::Result<Self> {
+    pub(crate) fn new(path: &LocalPath, offset: crate::Offset) -> Self {
         let work = Work {
-            place: Place::new(path)?,
+            place: Place::new(path),
             offset,
             file: None,
             data: Vec::new(),
         };
-        Ok(Self {
+        Self {
             call: Arc::new(()),
             state: State::Idle(work),
-        })
+        }
     }
 
     fn poll(&mut self, cx: &mut Context<'_>, data: &[u8]) -> Poll<LocalResult<usize>> {
@@ -171,10 +170,10 @@ impl Sink for TokioFile {
 }
 
 pub(crate) async fn open_upload(
-    path: PathBuf,
+    path: LocalPath,
     offset: crate::Offset,
 ) -> LocalResult<::tokio::fs::File> {
-    let place = Place::new(&path).map_err(at(LocalOp::OpenSource))?;
+    let place = Place::new(&path);
     place.gate.pass().await;
     let call = Arc::new(());
     let live = Arc::downgrade(&call);
@@ -182,16 +181,15 @@ pub(crate) async fn open_upload(
         if live.strong_count() == 0 {
             return Err(at(LocalOp::OpenSource)(io::ErrorKind::Interrupted.into()));
         }
-        open_source(&place.path, offset)
+        open_source(place.path.as_ref(), offset)
     })
     .await
     .map_err(at(LocalOp::OpenSource))??;
     Ok(::tokio::fs::File::from_std(file))
 }
 
-pub(crate) async fn at_rest(path: &Path) -> io::Result<()> {
-    Place::new(path)?.gate.pass().await;
-    Ok(())
+pub(crate) async fn at_rest(path: &LocalPath) {
+    Place::new(path).gate.pass().await;
 }
 
 #[test]

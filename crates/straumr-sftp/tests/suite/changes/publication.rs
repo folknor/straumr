@@ -104,7 +104,7 @@ fn a_refused_rename_can_become_unknown_after_its_call_was_dropped() {
                 () = at_removal.notified() => {}
             }
             let mut checkpoint = UploadCheckpoint::default();
-            let missing = "/there/is/no/such/file";
+            let missing = &common::local("/there/is/no/such/file");
             let local = sftp.upload_file(missing, remote("/b"), &options, &mut checkpoint);
             let error = local.await.unwrap_err();
             assert!(matches!(error, Error::LocalFile { .. }), "{error}");

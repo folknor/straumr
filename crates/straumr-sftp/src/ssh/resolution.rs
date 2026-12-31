@@ -5,20 +5,24 @@ pub(super) fn search_dirs(path: &OsStr) -> impl Iterator<Item = PathBuf> + '_ {
     std::env::split_paths(path).filter(|dir| !cfg!(windows) || !dir.as_os_str().is_empty())
 }
 
-pub(super) struct Paths<'a> {
-    pub(super) base: Option<&'a Path>,
-    pub(super) cwd: Option<PathBuf>,
+/// Which directory a relative setting counts from. What a path means is not decided here.
+pub(super) struct Paths {
+    pub(super) base: Option<Anchor>,
+    /// The directory of the child, or else that of this process once something asked for it.
+    pub(super) cwd: Option<Anchor>,
 }
 
-impl<'a> Paths<'a> {
-    pub(super) fn new(base: Option<&'a Path>) -> Result<Self> {
-        if base.is_some_and(|path| !path.is_absolute()) {
-            return Err(Error::config(
-                Setting::BaseDirectory,
-                SettingFault::RelativePath,
-            ));
-        }
-        Ok(Self { base, cwd: None })
+impl Paths {
+    pub(super) fn new(base: Option<&Path>, cwd: Option<&Path>) -> Result<Self> {
+        let anchor = |path: Option<&Path>, setting| {
+            path.map(Anchor::new)
+                .transpose()
+                .map_err(|fault| Error::misplaced(setting, fault))
+        };
+        Ok(Self {
+            base: anchor(base, Setting::BaseDirectory)?,
+            cwd: anchor(cwd, Setting::WorkingDirectory)?,
+        })
     }
 
     pub(super) fn resolve_program(
@@ -34,8 +38,9 @@ impl<'a> Paths<'a> {
             #[cfg(unix)]
             {
                 let usual = Path::new("/usr/bin/ssh");
-                if executable(usual, setting).is_ok() {
-                    return Ok(ResolvedProgram(usual.to_owned()));
+                let usual = self.absolute(usual, setting)?;
+                if executable(&usual, setting).is_ok() {
+                    return Ok(ResolvedProgram(usual));
                 }
             }
             Path::new("ssh")
@@ -49,18 +54,19 @@ impl<'a> Paths<'a> {
             executable(&path, setting)?;
             return Ok(ResolvedProgram(path));
         }
+        let mut file = PathBuf::from(program);
+        if cfg!(windows) && file.extension().is_none() {
+            file.set_extension("exe");
+        }
         let mut failure = Error::config(setting, SettingFault::ProgramNotFound);
         if let Some(search) = search {
             for (index, dir) in search_dirs(search).enumerate() {
-                let candidate =
-                    self.resolve(&dir.join(program), setting, None)
-                        .and_then(|mut candidate| {
-                            if cfg!(windows) && candidate.extension().is_none() {
-                                candidate.set_extension("exe");
-                            }
-                            executable(&candidate, setting)?;
-                            Ok(ResolvedProgram(candidate))
-                        });
+                let candidate = self
+                    .in_child(&dir.join(&file), setting)
+                    .and_then(|candidate| {
+                        executable(&candidate, setting)?;
+                        Ok(ResolvedProgram(candidate))
+                    });
                 match candidate {
                     Ok(found) => return Ok(found),
                     Err(Error::InvalidConfig(reason)) => {
@@ -74,7 +80,8 @@ impl<'a> Paths<'a> {
     }
 }
 
-pub(super) fn executable(path: &Path, setting: Setting) -> Result<()> {
+pub(super) fn executable(path: &LocalPath, setting: Setting) -> Result<()> {
+    let path = path.as_ref();
     let metadata = path
         .metadata()
         .map_err(|source| Error::unreadable(setting, source))?;
@@ -110,7 +117,7 @@ pub(super) fn executable(path: &Path, setting: Setting) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn printenv_program() -> Result<&'static Path> {
+pub(super) fn printenv_program(paths: &mut Paths) -> Result<LocalPath> {
     // The stock Windows OpenSSH installation has no printenv. Require a
     // caller-selected helper there instead of using an arbitrary PATH entry.
     let mut failure = required(Setting::Askpass, RequiredBy::NoBuiltInAskpass);
@@ -120,8 +127,12 @@ pub(super) fn printenv_program() -> Result<&'static Path> {
             .map(Path::new)
             .enumerate()
         {
-            match executable(path, Setting::Askpass) {
-                Ok(()) => return Ok(path),
+            let found = paths.absolute(path, Setting::Askpass).and_then(|path| {
+                executable(&path, Setting::Askpass)?;
+                Ok(path)
+            });
+            match found {
+                Ok(path) => return Ok(path),
                 Err(Error::InvalidConfig(reason)) => {
                     failure.record_candidate(crate::model::CandidateIndex::new(index), reason);
                 }
@@ -132,65 +143,38 @@ pub(super) fn printenv_program() -> Result<&'static Path> {
     Err(failure)
 }
 
-impl Paths<'_> {
+impl Paths {
     /// An absolute path cannot start with `-` or `~`, or be the word `none`.
-    pub(super) fn absolute(&mut self, path: &Path, setting: Setting) -> Result<PathBuf> {
-        self.resolve(path, setting, self.base)
+    pub(super) fn absolute(&mut self, path: &Path, setting: Setting) -> Result<LocalPath> {
+        Self::place(path, setting, self.base.as_ref(), &mut self.cwd)
     }
 
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "capture the working directory once for relative settings and PATH"
-    )]
-    pub(super) fn resolve(
-        &mut self,
+    /// As [`Paths::absolute`], for an entry of `PATH`, which `base` does not reach.
+    fn in_child(&mut self, path: &Path, setting: Setting) -> Result<LocalPath> {
+        Self::place(path, setting, None, &mut self.cwd)
+    }
+
+    fn place(
         path: &Path,
         setting: Setting,
-        base: Option<&Path>,
-    ) -> Result<PathBuf> {
-        let joined;
-        let path = if path.is_absolute() || path.as_os_str().is_empty() {
-            path
-        } else {
-            #[cfg(windows)]
-            if matches!(
-                path.components().next(),
-                Some(std::path::Component::Prefix(_))
-            ) {
-                return Err(Error::config(setting, SettingFault::RelativePath));
-            }
-            let dir = if let Some(base) = base {
-                base
-            } else {
-                match &mut self.cwd {
-                    Some(dir) => dir.as_path(),
-                    slot @ None => slot
-                        .insert(std::env::current_dir().map_err(|e| Error::unresolved(setting, e))?)
-                        .as_path(),
-                }
-            };
-            joined = dir.join(path);
-            &joined
-        };
-        let mut absolute =
-            std::path::absolute(path).map_err(|source| Error::unresolved(setting, source))?;
-        // `file/.` names no file. The standard library drops the dot, but keeps a
-        // slash, which says the same.
-        if path.as_os_str().as_encoded_bytes().ends_with(b"/.") {
-            absolute.push("");
-        }
-        Ok(absolute)
+        base: Option<&Anchor>,
+        cwd: &mut Option<Anchor>,
+    ) -> Result<LocalPath> {
+        bind(path, move || match (base, cwd) {
+            (Some(dir), _) => Ok(dir),
+            (None, Some(dir)) => Ok(dir),
+            (None, slot @ None) => Ok(slot.insert(Anchor::current()?)),
+        })
+        .map_err(|fault| Error::misplaced(setting, fault))
     }
+}
 
-    /// Check now what `ssh` would only mention in passing.
-    pub(super) fn readable(&mut self, path: &Path, setting: Setting) -> Result<Readable> {
-        let path = self.absolute(path, setting)?;
-        let unreadable = |source| Error::unreadable(setting, source);
-        match crate::local::open_regular(&path, std::fs::OpenOptions::new().read(true)) {
-            Ok(Some(_)) => Ok(Readable(path)),
-            Ok(None) => Err(Error::config(setting, SettingFault::NotAFile)),
-            Err(source) => Err(unreadable(source)),
-        }
+/// Check now what `ssh` would only mention in passing.
+pub(super) fn readable(path: LocalPath, setting: Setting) -> Result<Readable> {
+    match crate::local::open_regular(path.as_ref(), std::fs::OpenOptions::new().read(true)) {
+        Ok(Some(_)) => Ok(Readable(path)),
+        Ok(None) => Err(Error::config(setting, SettingFault::NotAFile)),
+        Err(source) => Err(Error::unreadable(setting, source)),
     }
 }
 
@@ -200,7 +184,7 @@ pub(super) fn text(path: &Path, setting: Setting) -> Result<&str> {
 }
 
 // A preparation-time check. The child opens this path again.
-pub(super) struct Readable(pub(super) PathBuf);
+pub(super) struct Readable(pub(super) LocalPath);
 pub(super) struct Word(pub(super) String);
 
 /// A path as one word for the option parser, safe from its expansions.

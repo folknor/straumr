@@ -4,9 +4,9 @@ use super::*;
 #[derive(Clone)]
 pub(super) enum PromptPlan {
     Off,
-    External(PathBuf),
+    External(LocalPath),
     BuiltIn {
-        program: PathBuf,
+        program: LocalPath,
         prompts: Vec<String>,
         secret: Secret,
     },
@@ -15,7 +15,10 @@ pub(super) enum PromptPlan {
 impl PromptPlan {
     pub(super) fn render(self, command: &mut Command) {
         let program = match self {
-            Self::Off => PathBuf::from(null_device()),
+            Self::Off => {
+                command.env("SSH_ASKPASS", null_device());
+                return;
+            }
             Self::External(program) => program,
             Self::BuiltIn {
                 program,
@@ -28,7 +31,7 @@ impl PromptPlan {
                 program
             }
         };
-        command.env("SSH_ASKPASS", program);
+        command.env("SSH_ASKPASS", program.as_ref());
     }
 }
 
@@ -37,7 +40,7 @@ impl SshConfig {
         &self,
         host: &Host,
         options: Options<'_>,
-        paths: &mut Paths<'_>,
+        paths: &mut Paths,
         config: ConfigSource,
         set: &mut impl FnMut(&'static str, &str),
     ) -> Result<PromptPlan> {
@@ -52,11 +55,15 @@ impl SshConfig {
                 (Some(source), Prompt::Password(user))
             }
             Auth::Key { path, passphrase } => {
-                let path = paths.readable(path, Setting::PrivateKey)?;
+                let path = paths.absolute(path, Setting::PrivateKey)?;
+                let path = readable(path, Setting::PrivateKey)?;
                 set("PreferredAuthentications", "publickey");
                 set("IdentitiesOnly", "yes");
                 set("IdentityAgent", "none");
-                set("IdentityFile", &quote(&path.0, Setting::PrivateKey)?.0);
+                set(
+                    "IdentityFile",
+                    &quote(path.0.as_ref(), Setting::PrivateKey)?.0,
+                );
                 (passphrase.as_ref(), Prompt::Key(path))
             }
         };
@@ -78,9 +85,9 @@ impl SshConfig {
         if config == ConfigSource::Files {
             return Err(needed(RequiredBy::ConfigFile));
         }
-        let program = printenv_program()?;
+        let program = printenv_program(paths)?;
         let prompts = match prompt {
-            Prompt::Key(key) => passphrase_prompts(&key.0)?,
+            Prompt::Key(key) => passphrase_prompts(key.0.as_ref())?,
             Prompt::Password(User(user)) => {
                 let host = asked_host(host, options).map_err(needed)?;
                 vec![format!("{user}@{host}'s password: ")]
@@ -95,7 +102,7 @@ impl SshConfig {
             )));
         }
         Ok(PromptPlan::BuiltIn {
-            program: program.into(),
+            program,
             prompts,
             secret: secret.clone(),
         })

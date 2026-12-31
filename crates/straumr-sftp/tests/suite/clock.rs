@@ -218,7 +218,7 @@ fn no_local_file_is_opened_once_the_deadline_has_passed() {
     sftp.set_deadline(Duration::ZERO);
     let mut upload = || {
         sftp.upload_file(
-            "/there/is/no/such/file",
+            &common::local("/there/is/no/such/file"),
             remote("/a"),
             &UploadOptions::default(),
             &mut UploadCheckpoint::default(),

@@ -15,6 +15,7 @@ use straumr_base::wipe::Zeroizing;
 
 use crate::SessionTimeout;
 use crate::error::{Error, RequiredBy, Result, Setting, SettingFault};
+use crate::local::{Anchor, LocalPath, bind};
 use crate::login::{ConfigSource, Marking, Plan, log_verbose};
 
 /// A password or a passphrase. Its `Debug` output hides the value, and dropping it overwrites
@@ -322,7 +323,7 @@ fn environment_key(key: &OsStr) -> std::borrow::Cow<'_, OsStr> {
 struct Variables(Vec<(OsString, OsString)>);
 
 #[derive(Clone)]
-struct ResolvedProgram(PathBuf);
+struct ResolvedProgram(LocalPath);
 
 impl Variables {
     fn checked(vars: impl IntoIterator<Item = (OsString, OsString)>) -> Result<Self> {
@@ -368,7 +369,7 @@ impl SshCommand {
     }
 
     fn render(self, log_verbose: Option<&str>) -> Command {
-        let mut command = Command::new(self.template.program.0);
+        let mut command = Command::new(self.template.program.0.as_ref());
         if let Some(directory) = self.template.working_directory {
             command.current_dir(directory);
         }
@@ -400,6 +401,7 @@ impl SshCommand {
             .template
             .program
             .0
+            .as_ref()
             .as_os_str()
             .as_encoded_bytes()
             .contains(&b'%')
@@ -641,16 +643,7 @@ impl SshConfig {
     fn template(&self) -> Result<CommandTemplate> {
         let host = &self.host;
         let options = Options(&self.options);
-        let mut paths = Paths::new(self.base.as_deref())?;
-        if let Some(dir) = &self.working_directory {
-            if !dir.is_absolute() {
-                return Err(Error::config(
-                    Setting::WorkingDirectory,
-                    SettingFault::RelativePath,
-                ));
-            }
-            paths.cwd = Some(dir.clone());
-        }
+        let mut paths = Paths::new(self.base.as_deref(), self.working_directory.as_deref())?;
         let config = if matches!(self.config, SshConfigFile::Isolated) {
             ConfigSource::Isolated
         } else {
@@ -661,13 +654,9 @@ impl SshConfig {
             SshConfigFile::Isolated => args.extend(["-F", "none"].map(OsString::from)),
             SshConfigFile::User => {}
             SshConfigFile::File(path) => {
-                args.extend([
-                    OsString::from("-F"),
-                    paths
-                        .readable(path, Setting::ConfigFile)?
-                        .0
-                        .into_os_string(),
-                ]);
+                let path = paths.absolute(path, Setting::ConfigFile)?;
+                let path = readable(path, Setting::ConfigFile)?.0;
+                args.extend([OsString::from("-F"), path.as_ref().into()]);
             }
         }
         // Options in front win, so these hold against everything after them. That
@@ -721,21 +710,21 @@ impl SshConfig {
             set("ForkAfterAuthentication", "no");
         }
         if let Some(path) = &self.known_hosts {
-            let path = match self.host_key_policy {
-                HostKeyPolicy::Strict => paths.readable(path, Setting::KnownHosts)?.0,
-                HostKeyPolicy::AcceptNew => paths.absolute(path, Setting::KnownHosts)?,
-            };
-            let word = quote(&path, Setting::KnownHosts)?;
+            let setting = Setting::KnownHosts;
+            let mut path = paths.absolute(path, setting)?;
+            if self.host_key_policy == HostKeyPolicy::Strict {
+                path = readable(path, setting)?.0;
+            }
+            let word = quote(path.as_ref(), setting)?;
             if self.host_key_policy == HostKeyPolicy::AcceptNew {
-                let setting = Setting::KnownHosts;
-                match path.symlink_metadata() {
+                let file = path.as_ref();
+                match file.symlink_metadata() {
                     Ok(_) => {
-                        paths.readable(&path, setting)?;
+                        readable(path, setting)?;
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        let parent = path
+                        let parent = file
                             .parent()
-                            .filter(|_| path.file_name().is_some())
                             .ok_or_else(|| Error::config(setting, SettingFault::NotAFile))?;
                         if !parent
                             .metadata()

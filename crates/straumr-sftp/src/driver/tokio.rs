@@ -22,7 +22,6 @@ use crate::locks::KnownLock;
 use crate::{PipeStage, Stream};
 use std::future::Future;
 use std::io;
-use std::path::Path;
 use std::pin::Pin;
 use std::process::Command;
 use std::sync::Arc;
@@ -551,16 +550,14 @@ macro_rules! wait {
 /// whatever session and checkpoint they are given. Before you do something else
 /// with the file, such as renaming, reading or removing it, wait for this.
 ///
-/// The same file means the same path. A relative one counts from the working
-/// directory when the call begins to run. Another name of the file, by a link or in
+/// The same file means the same [`LocalPath`](crate::LocalPath). Another name of the file, by a link or in
 /// other letters where case makes no difference, is not recognised. A call whose
 /// future still exists goes on after this, even if you have given up on it.
 /// Nothing is said about whether the data is on the disk.
 ///
-/// There is no time limit: a step can hang if the file system does. It is an
-/// error if the path is empty or the working directory cannot be found out.
-pub async fn local_file_at_rest(path: impl AsRef<Path>) -> io::Result<()> {
-    crate::local::at_rest(path.as_ref()).await
+/// There is no time limit: a step can hang if the file system does.
+pub async fn local_file_at_rest(path: &crate::LocalPath) {
+    crate::local::at_rest(path).await;
 }
 
 /// An SFTP session on a Tokio runtime.
@@ -836,13 +833,11 @@ impl Sftp {
     pub async fn download_file(
         &mut self,
         path: impl std::borrow::Borrow<crate::RemotePath>,
-        local: impl AsRef<Path>,
+        local: &crate::LocalPath,
         options: &DownloadOptions,
         checkpoint: &mut DownloadCheckpoint,
     ) -> Result<crate::ByteCount> {
-        let local = local.as_ref();
-        let mut sink = TokioFile::new(local, checkpoint.offset())
-            .map_err(|source| crate::Error::target_error(source, local))?;
+        let mut sink = TokioFile::new(local, checkpoint.offset());
         wait!(
             self.client,
             download(path.borrow(), &mut sink, options, checkpoint)
@@ -853,13 +848,12 @@ impl Sftp {
     /// Upload a regular local file, from the start or from `checkpoint`.
     pub async fn upload_file(
         &mut self,
-        local: impl AsRef<Path>,
+        local: &crate::LocalPath,
         path: impl std::borrow::Borrow<crate::RemotePath>,
         options: &UploadOptions,
         checkpoint: &mut UploadCheckpoint,
     ) -> Result<crate::ByteCount> {
-        let local = local.as_ref();
-        let mut opening = std::pin::pin!(open_tokio_upload(local.to_owned(), checkpoint.offset()));
+        let mut opening = std::pin::pin!(open_tokio_upload(local.clone(), checkpoint.offset()));
         let open = |cx: &mut Context<'_>| opening.as_mut().poll(cx);
         wait!(
             self.client,

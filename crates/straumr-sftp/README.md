@@ -77,8 +77,9 @@ environment at command preparation. On Unix the default prefers executable
 candidates. Empty entries search the working directory on Unix and are skipped
 on Windows. Use `SshConfig::environment` to replace the parent environment,
 including the search path. Use `base_directory` for relative SSH settings.
-Relative search directories and local file transfers still use the process
-working directory. A resolved path can change on disk before spawn.
+Relative search directories count from `working_directory`, which is also that of
+`ssh`, or else from the process working directory. A resolved path can change on
+disk before spawn.
 
 Authentication modes (`Auth`):
 
@@ -137,6 +138,11 @@ values can be returned too.
   reading. Its `size()` and `mtime()` show the evidence available. Times have
   whole-second resolution, so edits of equal size within a second can pass.
   `ChangePolicy::Allow` disables the comparisons.
+- `download_file` and `upload_file` take a `LocalPath`. `LocalPath::resolve` reads the
+  process working directory for a relative name, and `LocalPath::under` counts from a
+  directory of yours. Both refuse a path that cannot name a file, such as `file/.`, and
+  on Windows one that is relative to a drive. The value stays the same after a change
+  of the working directory, so keep it for a retry.
 - Keep `DownloadCheckpoint` or `UploadCheckpoint` to resume across attempts or
   sessions (`UploadCheckpoint::resume` reconstructs one from saved state).
   `UploadOptions` controls permissions (`UploadMode::ServerDefault`, `OnCreate`,

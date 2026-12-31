@@ -22,7 +22,7 @@ use straumr_bench::figure::field;
 use ::tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use straumr_sftp::proto::{MAX_PACKET, kinds};
 use straumr_sftp::{
-    DownloadCheckpoint, DownloadOptions, RemotePath, UploadCheckpoint, UploadOptions,
+    DownloadCheckpoint, DownloadOptions, LocalPath, RemotePath, UploadCheckpoint, UploadOptions,
 };
 
 use super::open::{Driver, Opener, put_live, runtime, say};
@@ -50,7 +50,7 @@ struct Work {
     size: u64,
     files: u64,
     remote: Vec<RemotePath>,
-    local: Vec<PathBuf>,
+    local: Vec<LocalPath>,
     /// The files on this machine's disk that the transfers write, if any.
     written: Vec<PathBuf>,
     /// Whether to remove a file before it is written.
@@ -182,7 +182,11 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
             .map(|path| RemotePath::new(path.as_os_str().as_encoded_bytes()))
             .collect::<Result<_, _>>()
             .map_err(say)?,
-        local,
+        local: local
+            .iter()
+            .map(LocalPath::resolve)
+            .collect::<Result<_, _>>()
+            .map_err(say)?,
         fresh: target == "new",
         written,
     };

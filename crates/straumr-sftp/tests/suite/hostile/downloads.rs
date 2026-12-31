@@ -254,7 +254,7 @@ fn an_empty_file_that_grows_does_not_empty_the_local_one() {
     let error = sftp
         .download_file(
             common::remote("/a"),
-            &local,
+            &common::local(&local),
             &options,
             &mut DownloadCheckpoint::default(),
         )

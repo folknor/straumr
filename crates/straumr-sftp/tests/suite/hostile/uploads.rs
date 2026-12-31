@@ -440,7 +440,12 @@ fn unsupported_sync_leaves_both_upload_sources_unbound() {
     ));
     assert_eq!(checkpoint.path(), None);
     assert!(matches!(
-        sftp.upload_file("", &path, &options, &mut checkpoint),
+        sftp.upload_file(
+            &common::local("/there/is/no/such/file"),
+            &path,
+            &options,
+            &mut checkpoint
+        ),
         Err(Error::Unsupported(_))
     ));
     assert_eq!(checkpoint.path(), None);

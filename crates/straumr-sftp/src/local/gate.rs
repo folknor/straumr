@@ -1,8 +1,8 @@
+use super::LocalPath;
 use crate::locks::GatesLock;
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Weak};
@@ -32,12 +32,14 @@ impl Drop for Held<'_> {
 }
 
 impl Gate {
-    /// The gate of an absolute path. More than one spelling may share it.
-    pub(super) fn of(path: &Path) -> io::Result<Arc<Self>> {
-        let name = std::path::absolute(path)?;
+    /// The gate of a path. The key compares by components, so that `/file` and `//file`
+    /// share one. That costs a wait for a step at most, while two gates for what the system
+    /// opens as one file would lose the order.
+    pub(super) fn of(path: &LocalPath) -> Arc<Self> {
+        let name = path.as_ref().to_owned();
         let mut gates = GATES.lock();
         let known = gates.get(&name).and_then(Weak::upgrade);
-        Ok(known.unwrap_or_else(|| {
+        known.unwrap_or_else(|| {
             let gate = Arc::new(Self {
                 name: name.clone(),
                 held: AtomicBool::new(false),
@@ -45,7 +47,7 @@ impl Gate {
             });
             gates.insert(name, Arc::downgrade(&gate));
             gate
-        }))
+        })
     }
 
     pub(super) fn try_hold(&self) -> Option<Held<'_>> {
@@ -112,14 +114,15 @@ impl Drop for Gate {
 
 #[test]
 fn releasing_an_old_gate_preserves_its_replacement() {
-    let name = std::path::absolute("gate-replacement").unwrap();
-    let old = Gate::of(&name).unwrap();
-    GATES.lock().remove(&name);
-    let new = Gate::of(&name).unwrap();
+    let path = LocalPath::resolve("gate-replacement").unwrap();
+    let name = path.as_ref();
+    let old = Gate::of(&path);
+    GATES.lock().remove(name);
+    let new = Gate::of(&path);
     drop(old);
-    assert!(Arc::ptr_eq(&new, &Gate::of(&name).unwrap()));
+    assert!(Arc::ptr_eq(&new, &Gate::of(&path)));
     drop(new);
-    assert!(!GATES.lock().contains_key(&name));
+    assert!(!GATES.lock().contains_key(name));
 }
 
 /// Gates that somebody has. Two of them for one path cannot be: they are only
