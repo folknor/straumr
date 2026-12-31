@@ -1184,6 +1184,9 @@ impl<'d> h2::Link for Line<'d> {
     fn poll_flush(&mut self, _: &mut Context<'_>) -> h2::Operation<()> {
         self.output(self.wire.link.flush_at_once())
     }
+    fn has_left(&self) -> bool {
+        (&self.wire.link.stream).has_left()
+    }
     fn poll_evicted(&mut self, _: &mut Context<'_>) -> Poll<()> {
         if self.wire.life().evicted() {
             self.told = true;
@@ -1712,7 +1715,8 @@ impl Stream {
     pub fn set_read_timeout(&mut self, timeout: straumr_time::Timeout) {
         self.read_timeout = timeout;
     }
-    /// Bound the wait per 16 KiB across writes, flushes and close. A takeover
+    /// Bound the wait per 16 KiB across writes, flushes and close. It begins anew for a client
+    /// that has taken all that was written. A takeover
     /// gets [`ErrorKind::WouldBlock`] on expiry and may retry. A parked session
     /// ends instead. Already queued output keeps its allowance. The default
     /// is `transport.write_timeout`. Returns any error updating TCP.
@@ -1749,6 +1753,7 @@ impl Stream {
         &mut self,
         op: impl FnOnce(&Self, straumr_time::Timeout) -> io::Result<T>,
     ) -> io::Result<T> {
+        self.pace.settle(|| (&self.link.stream).has_left());
         let now = self.link.now();
         self.pace.watch(true, now);
         let left = self

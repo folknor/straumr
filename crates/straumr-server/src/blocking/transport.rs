@@ -257,6 +257,7 @@ impl Conn {
         limit: &mut crate::blocking::WriteLimit,
         parts: &[&[u8]],
     ) -> Transfer<()> {
+        limit.settle(|| stream.has_left());
         for mut data in parts.iter().copied() {
             while !data.is_empty() {
                 if stream.paces()
@@ -456,6 +457,9 @@ impl Stream for &Transport {
     fn steps(&self) -> bool {
         self.with(|s| s.steps())
     }
+    fn has_left(&self) -> bool {
+        self.with(|s| s.has_left())
+    }
     fn paces(&self) -> bool {
         self.with(|s| s.paces())
     }
@@ -506,6 +510,9 @@ impl Stream for Queued<'_> {
     }
     fn finish_writing(&mut self, _: straumr_time::Remaining) -> io::Result<()> {
         self.1.finish().map_err(|e| self.1.reported(e))
+    }
+    fn has_left(&self) -> bool {
+        self.1.has_left()
     }
 }
 

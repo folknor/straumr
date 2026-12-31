@@ -362,7 +362,7 @@ impl Exchange {
             loop {
                 let request = match exchange.next(&mut conn, &mut io, prior).await? {
                     Turn::Preface(protocol) => return Ok(io.preface(protocol, &conn)),
-                    Turn::Close => return io.close(Goodbye::default()).await,
+                    Turn::Close => return io.close(exchange.farewell()).await,
                     Turn::Refuse(error) => {
                         let response = exchange.cfg.head_errors.response(&mut conn, error);
                         let goodbye = Goodbye::unread(response.is_some());
@@ -415,9 +415,22 @@ impl Exchange {
                     if since.is_some_and(|since| self.life.idle(since) == Claim::Lost) {
                         return Ok(Turn::Close);
                     }
+                    // Whoever cuts it off from outside goes by this.
+                    #[cfg(feature = "web")]
+                    self.life.excuse(since.is_some());
                     let read = io.read(conn, d, cap).await;
+                    #[cfg(feature = "web")]
+                    self.life.excuse(false);
                     if Self::resumed(since, &read, conn) {
                         self.life.resume();
+                    }
+                    // Nor is there a failure if the time of the whole connection is up between two
+                    // requests.
+                    if since.is_some()
+                        && conn.progress() == Progress::Idle
+                        && matches!(&read, Err(failed) if failed.is_deadline())
+                    {
+                        return Ok(Turn::Close);
                     }
                     if let Err(error) = read {
                         match Self::after_read(error, conn)? {
@@ -466,12 +479,28 @@ impl Exchange {
         })
     }
 
+    /// How a connection is closed that has nothing to answer. If all of its time is up behind a
+    /// request there is none left for a goodbye, and that is no failure either.
+    fn farewell(&self) -> Goodbye {
+        let over = self.life.budget().err() == Some(crate::Cancelled::ConnectionDeadline);
+        let purpose = if over && self.since.is_some() {
+            crate::goodbye::Purpose::ExcusedCleanup
+        } else {
+            crate::goodbye::Purpose::Cleanup
+        };
+        Goodbye {
+            purpose,
+            ..Goodbye::default()
+        }
+    }
+
     /// A cut-short read still owes the peer a goodbye, and so does an idle connection whose
     /// time is up. Only a phase timeout may turn into an HTTP answer, and only if a head has
     /// begun, whichever budget covered the wait.
     pub fn after_read(error: Failed, conn: &ServerConn) -> Result<Option<HeadFailure>, Failed> {
         match error.error {
             Halt::CalledBack => Ok(None),
+
             Halt::Budget(Budget::Head | Budget::Idle) => {
                 Ok((conn.progress() != Progress::Idle).then_some(HeadFailure::Stalled))
             }

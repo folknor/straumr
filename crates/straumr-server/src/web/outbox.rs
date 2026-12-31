@@ -277,6 +277,11 @@ impl Outbox {
         straumr_time::now(self.limits.clock().as_ref())
     }
 
+    /// Whether the peer has taken all that was sent and queued.
+    pub fn has_left(&self) -> bool {
+        !self.lock().pumping && self.socket.has_left()
+    }
+
     /// Whether an instant of this clock is one of its own.
     pub fn keeps(&self, clock: &Arc<dyn Clock>) -> bool {
         straumr_time::same_time(clock, self.limits.clock())
@@ -454,6 +459,9 @@ impl Outbox {
             now = self.now();
         };
         let mut sent = 0;
+        if !state.pumping {
+            state.pace.settle(|| self.socket.has_left());
+        }
         while !state.pumping && sent < data.len() {
             let wrote = state
                 .usable()
@@ -612,8 +620,9 @@ impl State {
         self.queue.drain(..n);
         let full = self.pace.moved(n);
         if self.queue.is_empty() {
-            // The peer has taken all that there was. It owes nothing for the next queue.
-            self.pace.renew();
+            // Nobody waits for the peer. Whether it owes anything for the next queue is settled
+            // as that begins.
+            self.pace.watch(false, now);
         } else if full {
             self.next_block();
         } else if self.pace.end().passed(now).unwrap_or(true) {

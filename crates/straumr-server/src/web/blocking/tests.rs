@@ -152,7 +152,7 @@ fn link(socket: std::net::TcpStream, cfg: &Config) -> Socket<Transport> {
 }
 
 #[test]
-fn takeover_waits_accumulate_across_calls_but_exclude_the_application() {
+fn takeover_waits_accumulate_until_all_is_taken_and_exclude_the_application() {
     use straumr_time::Timeout;
     let clock = HandClock::new();
     let mut cfg = Config::default();
@@ -160,14 +160,29 @@ fn takeover_waits_accumulate_across_calls_but_exclude_the_application() {
     let second = Duration::from_secs(1);
     cfg.transport.write_timeout = Timeout::After(10 * second);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let _peer = straumr_test_support::Peer::connect(
+    let mut peer = straumr_test_support::Peer::connect(
         listener.local_addr().unwrap(),
         straumr_test_support::patience(),
     );
+    let accepted = listener.accept().unwrap().0;
+    accepted.set_nonblocking(true).unwrap();
     let mut stream = Stream::new(
-        link(listener.accept().unwrap().0, &cfg),
+        link(accepted, &cfg),
         crate::tuning::StreamTimeouts::upgraded(&cfg.transport),
     );
+    // It is behind by all that the system holds. The calls below find room all the same.
+    let Transport::Plain(socket) = &stream.link.stream else {
+        unreachable!("just made")
+    };
+    let socket = socket.clone();
+    let fill = || {
+        let mut sent = 0;
+        while let Some(n) = socket.try_write(&[1; 1 << 16]).unwrap() {
+            sent += n;
+        }
+        sent
+    };
+    let sent = fill();
     for left in [10, 5] {
         stream
             .paced(|_, timeout| {
@@ -181,12 +196,20 @@ fn takeover_waits_accumulate_across_calls_but_exclude_the_application() {
     }
     let missed = stream.paced::<()>(|_, _| panic!("the block is late"));
     assert_eq!(missed.unwrap_err().kind(), ErrorKind::WouldBlock);
-    stream
-        .paced(|_, timeout| {
-            assert_eq!(timeout, Timeout::After(10 * second));
-            Ok(())
-        })
-        .unwrap();
+    // Once it has taken everything the next write has the whole time.
+    for round in 0..2 {
+        stream
+            .paced(|_, timeout| {
+                assert_eq!(timeout, Timeout::After(10 * second));
+                clock.advance(4 * second);
+                Ok(())
+            })
+            .unwrap();
+        if round == 0 {
+            peer.read_exact(&mut vec![0; sent]).unwrap();
+            straumr_test_support::eventually("all of it", || socket.has_left());
+        }
+    }
 }
 
 /// The engine refuses to ask for the body, by a fault of this server's own. That is

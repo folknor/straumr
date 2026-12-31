@@ -175,6 +175,7 @@ pub struct TransportConfig {
     /// handlers and upgrades. Application code on a thread cannot be
     /// interrupted. It finds out when it next uses the connection. If that is
     /// the connection's own thread, the slot stays taken until it returns.
+    /// A connection that waits for its next request then is closed, and has not failed.
     pub connection_timeout: Timeout,
     /// Time between two looks of a blocking read for what cannot end its wait,
     /// capped at one day: a stop of your own on a connection that you drive
@@ -185,6 +186,9 @@ pub struct TransportConfig {
     /// so it keeps the full time left for the operation.
     pub read_slice: NonZeroDuration,
     /// Maximum time waiting for the peer per 16 KiB of output, including a final partial block.
+    /// It begins anew with the next bytes once the peer has taken all there was, of a reply that is
+    /// streamed for one. Linux and Android tell when TCP has sent everything. Elsewhere a socket
+    /// that has room again counts, and of a stream of your own that you drive yourself, that it is flushed.
     /// On HTTP/2 the connection and each stream have independent timers.
     /// A web reply can override its own timer with `Reply::write_timeout`.
     /// Interim replies also obey the upload deadline.

@@ -198,7 +198,7 @@ fn conn<'a>(
         },
     )
 }
-pub(super) fn parts(method: Method) -> RequestParts<'static> {
+pub(in crate::web) fn parts(method: Method) -> RequestParts<'static> {
     RequestParts {
         target: RequestTarget::origin(
             method,
@@ -500,6 +500,93 @@ fn a_reply_can_wait_for_its_window_without_extending_the_next_reply() {
     }
 }
 
+/// Each event waits for most of the time, and all of it is taken then: by a window that opens, or
+/// by a socket that has room again. One that is behind by what the system holds, or by an event
+/// that is there already, has the time for a block and no more.
+#[test]
+fn a_client_that_takes_each_event_has_the_time_anew_for_the_next() {
+    use futures_lite::StreamExt as _;
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Case {
+        Window,
+        Socket,
+        Behind,
+        Trickle,
+    }
+    const EVENT: usize = 150;
+    for case in [Case::Window, Case::Socket, Case::Behind, Case::Trickle] {
+        let (events, source) = async_channel::unbounded::<Vec<u8>>();
+        let mut app = App::default();
+        app.route(Method::GET, "/", BodyLimit(0), move |_| {
+            let source = Box::pin(source.clone()).map(Ok);
+            async { crate::web::Reply::chunks(FinalStatus::OK, None, source) }
+        });
+        let (info, threads) = (ContextInfo::default(), Threads::shared());
+        let mut cfg = clocked();
+        cfg.silence = Timeout::Off;
+        cfg.transport.write_timeout = Duration::from_secs(10).into();
+        let mut conn = conn(&app, cfg, &info, &threads, hand::now());
+        let mut link = Script::open();
+        link.behind = case == Case::Behind;
+        let by_window = matches!(case, Case::Window | Case::Trickle);
+        // So that no event completes a block.
+        const WINDOW: u32 = 70_000;
+        let config = crate::h2::conn::Config::default().try_stream_window(WINDOW);
+        let mut client = ClientConn::new(config.unwrap());
+        let stream = client
+            .send_request(&parts(Method::GET), AfterHeaders::End)
+            .unwrap();
+        link.give(said(&mut client));
+        assert!(run(&mut conn, &mut link).is_pending());
+        if by_window {
+            events.try_send(vec![7; WINDOW as usize - 100]).unwrap();
+            for _ in 0..8 {
+                assert!(run(&mut conn, &mut link).is_pending());
+            }
+        }
+        if case == Case::Trickle {
+            events.try_send(vec![7; EVENT * 4]).unwrap();
+        }
+        let mut lived = 0;
+        for _ in 0..4 {
+            if !by_window {
+                link.room = Room::None;
+            }
+            if case != Case::Trickle {
+                events.try_send(vec![7; EVENT]).unwrap();
+            }
+            if run(&mut conn, &mut link).is_ready() {
+                break;
+            }
+            hand::pass(Duration::from_secs(6));
+            link.room = Room::All;
+            if by_window {
+                let mut more = Vec::new();
+                let update = Frame::WindowUpdate {
+                    stream: frame::FlowTarget::Stream(stream),
+                    increment: frame::Increment::new(EVENT.try_into().unwrap()).unwrap(),
+                };
+                frame::encode(&update, 16_384, &mut more).unwrap();
+                link.give(more);
+            }
+            // The answer to a PING goes out in any case.
+            link.give(PING);
+            if run(&mut conn, &mut link).is_ready() || conn.streams.is_empty() {
+                break;
+            }
+            hand::pass(Duration::from_secs(60 * u64::from(case != Case::Trickle)));
+            lived += 1;
+        }
+        let expected = match case {
+            Case::Window | Case::Socket => 4,
+            // There was room for the second one, but the third has to wait.
+            Case::Behind => 2,
+            Case::Trickle => 1,
+        };
+        assert_eq!(lived, expected, "{case:?}");
+    }
+}
+
 /// The window comes as the time for it is up, and with it the reply goes on. A client is not
 /// late with what has been read.
 #[test]
@@ -641,6 +728,8 @@ struct Script {
     byte: bool,
     /// How many writes found no room.
     stuck: usize,
+    /// The system has yet to send some of what was written.
+    behind: bool,
 }
 impl Script {
     /// It has its place, and room for everything.
@@ -729,6 +818,9 @@ impl Link for Script {
     }
     fn poll_flush(&mut self, _: &mut Context<'_>) -> Operation<()> {
         self.room(())
+    }
+    fn has_left(&self) -> bool {
+        !self.behind
     }
     fn poll_evicted(&mut self, _: &mut Context<'_>) -> Poll<()> {
         Poll::Pending

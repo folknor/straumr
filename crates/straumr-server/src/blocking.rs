@@ -158,6 +158,13 @@ impl WriteLimit {
             pace.moved(n);
         }
     }
+    /// At the start of an output, behind the flush of the last. See
+    /// [`Pace::settle`](crate::pace::Pace::settle).
+    pub(crate) fn settle(&mut self, taken: impl FnOnce() -> bool) {
+        if let Self::Reply(pace) = self {
+            pace.settle(taken);
+        }
+    }
     pub(crate) fn pause(&mut self, now: straumr_time::Reading) {
         if let Self::Reply(pace) = self {
             pace.watch(false, now);
@@ -205,6 +212,12 @@ pub trait Stream {
     #[doc(hidden)]
     fn steps(&self) -> bool {
         false
+    }
+    /// Whether all that was written and flushed has left for the peer, by what this stream can
+    /// tell. One that knows of nothing more than its flush leaves it at that.
+    #[doc(hidden)]
+    fn has_left(&self) -> bool {
+        true
     }
     /// Whether [`write_paced`](Self::write_paced) is there for the driver.
     #[doc(hidden)]

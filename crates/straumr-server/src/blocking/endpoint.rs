@@ -59,6 +59,38 @@ pub(crate) fn write<S: straumr_time::Socket>(
     once_ready(socket, PollFlags::OUT, limit, || socket.write(first(data)))
 }
 
+/// Whether the system has sent all that was written to a connected socket, since the peer had
+/// room for it. A write that returns has only moved the bytes to the system, which can hold more of
+/// them than a slow peer takes in a long time.
+///
+/// Linux and Android say that of TCP. Elsewhere this is whether the socket has room
+/// again, which a peer that takes nothing sees to that it has not. An error counts as sent: the
+/// next write says which it is.
+pub(crate) fn has_left(socket: &impl rustix::fd::AsFd) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if let Some(unsent) = unsent(socket) {
+        return unsent == 0;
+    }
+    let mut fds = [PollFd::new(socket, PollFlags::OUT)];
+    // real-time: it waits for nothing.
+    match rustix::event::poll(&mut fds, Some(&timespec(Duration::ZERO))) {
+        Ok(ready) => ready != 0 && !straumr_time::sockets::no_room_yet(fds[0].revents()),
+        Err(_) => false,
+    }
+}
+
+/// How much TCP has yet to send for the first time. None of any other socket.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[allow(unsafe_code)]
+fn unsent(socket: &impl rustix::fd::AsFd) -> Option<std::ffi::c_int> {
+    use rustix::ioctl::{Getter, Opcode, ioctl};
+    /// `SIOCOUTQNSD` of `linux/sockios.h`, the same on every architecture.
+    const UNSENT: Opcode = 0x894B;
+    // SAFETY: the system writes one `int` for this code, and only if it succeeds. A socket that does
+    // not know the code refuses it.
+    unsafe { ioctl(socket, Getter::<UNSENT, std::ffi::c_int>::new()) }.ok()
+}
+
 /// If the connection is over nothing is left to wait for or to reset.
 #[cfg(any(feature = "stub", all(test, unix)))]
 fn linger(socket: &socket2::SockRef<'_>, time: Option<Duration>) -> io::Result<()> {
@@ -111,6 +143,9 @@ impl<S: straumr_time::Socket> Stream for Socket<S> {
     }
     fn finish_writing(&mut self, _: straumr_time::Remaining) -> io::Result<()> {
         crate::goodbye::WriteEnd::send(|| self.0.end_writing())
+    }
+    fn has_left(&self) -> bool {
+        has_left(self.get_ref())
     }
     fn steps(&self) -> bool {
         true
@@ -237,6 +272,10 @@ impl Endpoint {
         let _ended = self.wake(true);
     }
 
+    /// See [`has_left`].
+    pub(crate) fn has_left(&self) -> bool {
+        each!(self, s => has_left(s))
+    }
     pub fn shutdown(&self, how: Shutdown) -> io::Result<()> {
         each!(self, s => s.shutdown(how))
     }
@@ -360,6 +399,9 @@ impl Stream for &Endpoint {
     }
     fn finish_writing(&mut self, _: straumr_time::Remaining) -> io::Result<()> {
         crate::goodbye::WriteEnd::send(|| self.shutdown(Shutdown::Write))
+    }
+    fn has_left(&self) -> bool {
+        Endpoint::has_left(self)
     }
     fn steps(&self) -> bool {
         true
@@ -844,6 +886,24 @@ mod tests {
             .unwrap();
         let got = reader.join().unwrap();
         assert!(got.len() == sent && got.iter().all(|b| *b == 7));
+    }
+
+    /// Whoever keeps the socket full has left something, also right behind a write that went well.
+    #[test]
+    fn a_socket_tells_when_all_of_it_has_left() {
+        let (mut peer, mut socket) = pair();
+        assert!(socket.has_left());
+        let block = vec![7; 1 << 16];
+        let mut sent = 0;
+        while let Ok(n) = socket.write_within(
+            &block,
+            straumr_time::Remaining::For(Duration::from_millis(30)),
+        ) {
+            sent += n;
+        }
+        assert!(!socket.has_left());
+        peer.read_exact(&mut vec![0; sent]).unwrap();
+        straumr_test_support::eventually("all of it", || socket.has_left());
     }
 
     #[test]

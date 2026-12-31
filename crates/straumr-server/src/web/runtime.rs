@@ -477,6 +477,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin, O: Owner> Wire for Socket<'_, S, O> {
             .apply_write(&self.stream, self.cfg.transport.tcp, timeout)
     }
     async fn write(&mut self, mut b: &[u8], d: &mut crate::blocking::WriteLimit) -> Transfer<()> {
+        d.settle(|| self.tcp.has_left(&self.stream));
         let clock = self.cfg.transport.clocks.clock();
         let stream = &mut self.stream;
         while !b.is_empty() {
@@ -655,6 +656,9 @@ impl<'p, S: AsyncRead + AsyncWrite + Unpin, O: Owner> h2::Link for Line<'p, S, O
     fn poll_flush(&mut self, cx: &mut Context<'_>) -> h2::Operation<()> {
         let stream = &mut self.socket.stream;
         unbudgeted(cx, |cx| Pin::new(&mut *stream).poll_flush(cx))
+    }
+    fn has_left(&self) -> bool {
+        self.socket.tcp.has_left(&self.socket.stream)
     }
     fn poll_evicted(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         self.evicted.as_mut().poll(cx)

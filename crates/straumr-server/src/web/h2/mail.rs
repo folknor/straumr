@@ -373,6 +373,12 @@ impl Mail {
     pub fn phase(&self) -> Phase {
         self.inner.lock().phase
     }
+    /// Whether there is nothing to send until the application comes up with something: there is
+    /// no reply yet, or its source has nothing.
+    pub fn rests(&self) -> bool {
+        let inner = self.inner.lock();
+        inner.part.is_none() && (inner.phase == Phase::Handler || inner.waiting_for_source)
+    }
 
     /// A half-close leaves the handler and any ready output alone. If the
     /// source is already waiting, end it now. Otherwise its next wait rings

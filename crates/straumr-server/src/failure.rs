@@ -827,6 +827,10 @@ impl Failed {
     pub fn cut_short(&self) -> bool {
         matches!(self.error, Halt::CalledBack)
     }
+    /// Whether the time of the whole connection was up.
+    pub fn is_deadline(&self) -> bool {
+        self.cause == FailureCause::Cancelled(Cancelled::ConnectionDeadline)
+    }
     /// How the client has left, if that is all this says. Neither a time that was up nor
     /// this server's own end of the wait is that, although a stream may say of
     /// both that the connection was aborted.

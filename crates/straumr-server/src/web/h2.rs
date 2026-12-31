@@ -30,7 +30,7 @@ impl Retention {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 use super::{
     App, Body, Config, ContextInfo, OnDisconnect, Refusal, Request, Threads, Whose, drive::Wire,
@@ -314,6 +314,10 @@ pub(super) trait Link: Stay {
     /// Called again with the same bytes, and maybe more behind them.
     fn poll_write(&mut self, cx: &mut Context<'_>, data: &[u8]) -> Operation<usize>;
     fn poll_flush(&mut self, cx: &mut Context<'_>) -> Operation<()>;
+    /// Whether all that was flushed has left for the client, by what the transport can tell.
+    fn has_left(&self) -> bool {
+        true
+    }
     /// The connection has to make room. This is not asked
     /// again once the eviction is known.
     fn poll_evicted(&mut self, cx: &mut Context<'_>) -> Poll<()>;
@@ -481,6 +485,10 @@ impl Stream<'_> {
     fn pending(&self) -> usize {
         self.block.len() - self.at
     }
+    /// Whether the client has let through all there is so far, and there is no more by now.
+    fn rests(&self) -> bool {
+        self.head.is_none() && self.end.is_none() && self.pending() == 0 && self.mail.rests()
+    }
     /// Get the next part of the reply, if there is nothing left of the last.
     fn refill(&mut self) -> bool {
         if !self.open || self.head.is_some() || self.end.is_some() || self.pending() > 0 {
@@ -640,6 +648,8 @@ struct Conn<'a> {
     /// It has no window for the connection, though replies wait. Control frames go out all
     /// the same, answers to its own PINGs among them, so what is written is no progress here.
     starved: Pace,
+    /// As the last turn ended, no reply had anything for the client that was not flushed.
+    rested: bool,
     /// The last stream served of each urgency.
     turns: [Option<StreamId>; Urgency::COUNT],
     round: usize,
@@ -718,6 +728,7 @@ impl<'a> Conn<'a> {
             tcp_limit: stall.timeout(),
             stall,
             starved,
+            rested: false,
             turns: [None; Urgency::COUNT],
             round: 0,
             eof: false,
@@ -773,6 +784,9 @@ impl<'a> Conn<'a> {
             self.clear(over);
             return Turn::Over(failed);
         }
+        // The system may have sent the last of it only since.
+        self.forgive(link);
+        self.rested = false;
         if !self.evicted && (link.poll_evicted(cx).is_ready() || link.wire().life().evicted()) {
             self.make_room();
         }
@@ -863,6 +877,22 @@ impl<'a> Conn<'a> {
                 Turn::Wait(end)
             }
             turn => turn,
+        }
+    }
+
+    /// A client that has taken all there was of every reply owes nothing for that, neither room nor
+    /// a window, and has the whole time for what comes next. While anything of a reply waits, what
+    /// it takes of other frames, such as the answers to its own PINGs, changes nothing.
+    fn forgive<L: Link>(&mut self, link: &L) {
+        if !self.rested {
+            return;
+        }
+        let left = std::cell::OnceCell::new();
+        let left = || *left.get_or_init(|| link.has_left());
+        self.stall.settle(left);
+        self.starved.settle(left);
+        for stream in self.streams.values_mut() {
+            stream.stall.settle(left);
         }
     }
 
@@ -1607,7 +1637,7 @@ impl<'a> Conn<'a> {
             }
             return Turn::Again;
         }
-        // Keep a partial block across source pauses, even on a server
+        // Keep a partial block while anything waits, even on a server
         // whose default differs from the current reply's allowance.
         if !silent {
             let limit = wire.or_else(|| self.longest_limit());
@@ -1619,12 +1649,11 @@ impl<'a> Conn<'a> {
             self.starved.set_timeout(limit);
         }
         self.starved.watch(starved, now);
-        // A brief opening, a source pause or a drained socket does not
-        // complete a block. Discard partial counts between exchanges.
-        if silent && !self.streams.values().any(|s| s.open) {
-            self.stall.renew();
-            self.starved.renew();
-        }
+        // A brief opening of a window does not complete a block, nor does a drained socket
+        // while a reply waits for a window or is still being made. Only once every source has nothing more
+        // has the client taken all there was.
+        self.rested = silent && self.streams.values().all(|s| !s.open || s.rests());
+        self.forgive(link);
         let mut until = self.stall.end();
         // Once the goodbye has a deadline, a blocked control frame (even
         // the final GOAWAY) cannot buy another write timeout.
@@ -1680,9 +1709,13 @@ impl<'a> Conn<'a> {
                 end = end.earlier(until).unwrap_or(Deadline::At(now));
             }
         }
-        let excused = self.excused(link);
+        let excused = self.excused(link) || self.is_idle();
         link.wire().life().excuse(excused);
         Turn::Wait(end)
+    }
+    /// It is between two requests. It is no failure if the time of the connection is up then.
+    fn is_idle(&self) -> bool {
+        self.served && self.idle.is_some() && self.head.is_none()
     }
     /// A request has work under way, or the system has not taken all replies.
     fn busy_now(&self) -> bool {
@@ -1773,6 +1806,10 @@ impl<'a> Conn<'a> {
         // without an event for the first. The latter gets its own time.
         if self.head.is_none_or(|(known, _)| known != block) {
             self.head = Some((block, now));
+            if self.idle.is_some() {
+                let excused = self.excused(link);
+                link.wire().life().excuse(excused);
+            }
         }
         // Not for each of them: with every call the grace of the place begins anew.
         if self.served && self.idle.is_some() && !self.resumed {
@@ -1966,7 +2003,9 @@ impl<'a> Conn<'a> {
     /// There is no connection any more, since it `failed` at this.
     fn broken<L: Link>(&mut self, link: &mut L, failed: Failed, phase: Phase) -> Over {
         // Before nothing is left of what it was at.
-        let excused = self.excused(link) || (self.parting() && failed.departure().is_some());
+        let excused = self.excused(link)
+            || (self.is_idle() && failed.is_deadline())
+            || (self.parting() && failed.departure().is_some());
         let failed = self.lose(failed);
         let result = match self.last.take() {
             // It had ended already, and that there was no more to say is all.

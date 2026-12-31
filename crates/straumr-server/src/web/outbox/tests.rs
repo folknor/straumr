@@ -466,6 +466,8 @@ fn a_queue_that_was_sent_leaves_the_next_one_all_of_its_time() {
     let clock = HandClock::new();
     let rig = Rig::timed(clock.handle(), BLOCK, SHORT);
     for _ in 0..4 {
+        // As every message does. This one finds room at once.
+        rig.push(1);
         {
             let mut state = rig.outbox.lock();
             state.queue.resize(100, 1);
@@ -480,6 +482,27 @@ fn a_queue_that_was_sent_leaves_the_next_one_all_of_its_time() {
         rig.outbox.lock().sent(1, clock.time()).unwrap();
         assert!(rig.outbox.lock().pace.since().is_none());
     }
+    rig.finish();
+}
+
+/// The same messages to one that has let the system's buffers fill up. Each gets its room in
+/// time, and it is still behind by all that was there before.
+#[test]
+fn a_peer_that_is_behind_gets_no_new_time_for_each_message() {
+    let clock = HandClock::new();
+    let rig = Rig::timed(clock.handle(), BLOCK, SHORT);
+    while rig.socket.try_write(&[1; BLOCK]).unwrap().is_some() {}
+    rig.push(100);
+    let end = rig.queue_end();
+    clock.slip(SHORT * 3 / 4);
+    rig.outbox.lock().sent(100, clock.time()).unwrap();
+    {
+        let mut state = rig.outbox.lock();
+        state.pace.settle(|| rig.socket.has_left());
+        state.queue.resize(100, 1);
+        state.next_block();
+    }
+    assert_eq!(rig.queue_end(), end);
     rig.finish();
 }
 

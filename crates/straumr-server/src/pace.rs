@@ -84,9 +84,17 @@ impl Pace {
         }
     }
     /// Begin anew, with nothing waited for and nothing moved.
-    #[cfg(feature = "web")]
     pub fn renew(&mut self) {
         *self = Self::new(self.budget);
+    }
+    /// Before more is offered: a peer that has `taken` all there was owes nothing, and has the
+    /// whole time for what comes now. That is only asked if it changes anything. Go by what the
+    /// transport says of the bytes. That a call has returned says nothing: a peer that makes room
+    /// for one small write after another would have all of the time for each.
+    pub fn settle(&mut self, taken: impl FnOnce() -> bool) {
+        if self.since.is_none() && !self.spent.is_zero() && self.budget != Timeout::Off && taken() {
+            self.renew();
+        }
     }
 }
 
@@ -148,6 +156,25 @@ mod tests {
         pace.watch(true, start);
         pace.moved(1);
         assert_eq!(pace.since(), Some(start));
+    }
+
+    #[test]
+    fn a_peer_that_has_taken_everything_owes_nothing() {
+        let start = Reading::system();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut pace = Pace::new(Timeout::After(Duration::from_millis(100)));
+        // It has not been waited for.
+        pace.settle(|| panic!("nothing to forgive"));
+        pace.watch(true, at(0));
+        pace.settle(|| panic!("it is being waited for"));
+        pace.moved(BLOCK - 1);
+        pace.watch(false, at(60));
+        pace.settle(|| false);
+        assert_eq!(pace.from(at(100)), Deadline::At(at(140)));
+        pace.settle(|| true);
+        assert_eq!(pace.from(at(100)), Deadline::At(at(200)));
+        // Nor does what it took before count for the block that begins.
+        assert!(!pace.moved(1));
     }
 
     #[test]

@@ -1,4 +1,5 @@
 //! An upgraded connection of the listeners, whatever it runs over.
+use crate::blocking::endpoint;
 use std::{
     any::Any,
     io::{self, IoSlice},
@@ -33,6 +34,14 @@ impl<S> Below<S> {
             Self::Beside(socket) => options.apply_write(socket, timeout),
         }
     }
+    /// Whether all that the stream has flushed has left for the peer, by what can be told.
+    pub(super) fn has_left(&self, stream: &S) -> bool {
+        match self {
+            Self::Nothing => true,
+            Self::Within(find) => find(stream).is_none_or(endpoint::has_left),
+            Self::Beside(socket) => endpoint::has_left(socket),
+        }
+    }
     /// What there is besides the stream.
     pub(super) fn beside(self) -> Option<socket2::Socket> {
         match self {
@@ -58,6 +67,26 @@ fn within(stream: &dyn Any) -> Option<&TcpStream> {
         return Some(tls.get_ref());
     }
     stream.downcast_ref()
+}
+
+/// Whether a write to this stream goes to the system at once, without a flush.
+fn direct(stream: &dyn Any) -> bool {
+    #[cfg(unix)]
+    if stream.is::<super::UnixStream>() {
+        return true;
+    }
+    stream.is::<TcpStream>()
+}
+/// Whether all that this stream has flushed has left for the peer, by what can be told.
+fn has_left(stream: &dyn Any, beside: Option<&socket2::Socket>) -> bool {
+    #[cfg(unix)]
+    if let Some(unix) = stream.downcast_ref::<super::UnixStream>() {
+        return endpoint::has_left(unix);
+    }
+    match beside {
+        Some(socket) => endpoint::has_left(socket),
+        None => within(stream).is_none_or(endpoint::has_left),
+    }
 }
 
 /// Whether a stream of this type keeps the socket below it to itself, if it has one. It has to
@@ -91,6 +120,8 @@ pub struct Stream(Box<dyn Io>, Option<Box<Output>>);
 struct Output {
     pace: crate::pace::Pace,
     alarm: straumr_time::Alarm,
+    /// Nothing that was written waits in the stream itself.
+    flushed: bool,
     /// Of a socket that a hook has hidden.
     beside: Option<socket2::Socket>,
     options: crate::TcpOptions,
@@ -111,6 +142,7 @@ impl Stream {
         self.1 = Some(Box::new(Output {
             pace: crate::pace::Pace::new(cfg.write_timeout),
             alarm: straumr_time::Alarm::off(std::sync::Arc::clone(cfg.clocks.clock())),
+            flushed: true,
             beside,
             options: cfg.tcp,
         }));
@@ -118,6 +150,8 @@ impl Stream {
     }
     /// Set the wait per 16 KiB across writes, flush and shutdown. Starts
     /// with the transport setting. Expiry returns a retryable `TimedOut`.
+    /// The wait begins anew for a client that has taken all that was written, which TLS and the
+    /// stream of a hook say only once they are flushed.
     /// A pending write counts until polled to completion or timeout.
     pub fn try_set_write_timeout(&mut self, timeout: straumr_time::Timeout) -> io::Result<()> {
         let Some(output) = &mut self.1 else {
@@ -142,12 +176,25 @@ impl Stream {
         cx: &mut Context<'_>,
         op: impl FnOnce(Pin<&mut dyn Io>, &mut Context<'_>) -> Poll<io::Result<T>>,
         count: impl FnOnce(&T) -> usize,
+        flushes: bool,
     ) -> Poll<io::Result<T>> {
-        let stream = Pin::new(&mut *self.0);
         let Some(output) = &mut self.1 else {
-            return op(stream, cx);
+            return op(Pin::new(&mut *self.0), cx);
         };
-        let Output { pace, alarm, .. } = &mut **output;
+        let Output {
+            pace,
+            alarm,
+            flushed,
+            beside,
+            ..
+        } = &mut **output;
+        let below: &dyn Any = &*self.0;
+        let direct = direct(below);
+        if *flushed || direct {
+            pace.settle(|| has_left(below, beside.as_ref()));
+        }
+        *flushed = false;
+        let stream = Pin::new(&mut *self.0);
         let now = alarm.reading();
         pace.watch(true, now);
         let end = pace.end();
@@ -158,6 +205,7 @@ impl Stream {
                     alarm.disarm();
                     if let Ok(value) = &done {
                         pace.moved(count(value));
+                        *flushed = flushes;
                     }
                     pace.watch(false, alarm.reading());
                     return Poll::Ready(done);
@@ -209,20 +257,20 @@ impl AsyncWrite for Stream {
         cx: &mut Context<'_>,
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
-        self.output(cx, |io, cx| io.poll_write(cx, data), |n| *n)
+        self.output(cx, |io, cx| io.poll_write(cx, data), |n| *n, false)
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.output(cx, AsyncWrite::poll_flush, |()| 0)
+        self.output(cx, AsyncWrite::poll_flush, |()| 0, true)
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.output(cx, AsyncWrite::poll_shutdown, |()| 0)
+        self.output(cx, AsyncWrite::poll_shutdown, |()| 0, true)
     }
     fn poll_write_vectored(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         data: &[IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        self.output(cx, |io, cx| io.poll_write_vectored(cx, data), |n| *n)
+        self.output(cx, |io, cx| io.poll_write_vectored(cx, data), |n| *n, false)
     }
     fn is_write_vectored(&self) -> bool {
         self.0.is_write_vectored()
@@ -247,7 +295,7 @@ async fn a_stream_is_never_in_another() {
 
 #[cfg(test)]
 #[tokio::test]
-async fn a_tokio_takeover_counts_short_writes_and_vectored_writes_together() {
+async fn a_tokio_takeover_counts_until_everything_has_left() {
     use std::{task::Waker, time::Duration};
     use straumr_time::Timeout;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -265,13 +313,26 @@ async fn a_tokio_takeover_counts_short_writes_and_vectored_writes_together() {
     assert_eq!(other.read_u8().await.unwrap(), b'a');
     stream.write_all(b"b").await.unwrap();
     clock.advance(100 * second);
-    stream.flush().await.unwrap();
     let data = [IoSlice::new(b"c")];
-    assert!(
-        Pin::new(&mut stream)
-            .poll_write_vectored(&mut cx, &data)
-            .is_pending()
-    );
+    let mut waits = |stream: &mut Stream| {
+        let write = Pin::new(stream).poll_write_vectored(&mut cx, &data);
+        assert!(write.is_pending());
+    };
+    waits(&mut stream);
+    // Nobody has said that the byte before has left, so the wait for that counts as well.
+    clock.advance(4 * second);
+    let error = stream.write_vectored(&data).await.unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+
+    waits(&mut stream);
+    clock.advance(6 * second);
+    assert_eq!(other.read_u8().await.unwrap(), b'b');
+    stream.write_all(b"b").await.unwrap();
+    stream.flush().await.unwrap();
+    clock.advance(100 * second);
+    waits(&mut stream);
+    clock.advance(6 * second);
+    waits(&mut stream);
     clock.advance(4 * second);
     let error = stream.write_vectored(&data).await.unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
@@ -287,4 +348,67 @@ async fn a_tokio_takeover_counts_short_writes_and_vectored_writes_together() {
     stream.write_all(b"d").await.unwrap();
     let error = stream.write_all(b"e").await.unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+}
+
+/// Each message finds room in time, and is flushed. That is what the system does with it, and
+/// says nothing of the client, which is far behind.
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+#[tokio::test]
+async fn a_client_that_is_behind_gets_no_new_time_for_each_small_write() {
+    use std::{task::Waker, time::Duration};
+    use straumr_test_support::Connection;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let clock = straumr_test_support::HandClock::new();
+    let second = Duration::from_secs(1);
+    let mut cfg = crate::TransportConfig::default();
+    cfg.clocks.monotonic = Some(clock.handle());
+    cfg.write_timeout = straumr_time::Timeout::After(10 * second);
+    let Connection { near, far, .. } = Connection::tcp();
+    let [near, mut far] = [near, far].map(|socket| {
+        socket.set_nonblocking(true).unwrap();
+        TcpStream::from_std(socket).unwrap()
+    });
+    let mut stream = Stream::new(near).taken(&cfg, None);
+    let mut cx = Context::from_waker(Waker::noop());
+    // Until the next write has to wait.
+    let mut fill = |stream: &mut Stream| {
+        let mut sent = 0;
+        while let Ok(n) = within(stream).unwrap().try_write(&[1; 1 << 12]) {
+            sent += n;
+        }
+        assert!(Pin::new(stream).poll_write(&mut cx, &[1; 100]).is_pending());
+        sent
+    };
+    stream.write_all(&[1; 100]).await.unwrap();
+    let mut sent = 100 + fill(&mut stream);
+    clock.advance(6 * second);
+    // It takes some, until there is room for one more.
+    while !endpoint_has_room(&stream) {
+        sent -= far.read(&mut [0; 1 << 14]).await.unwrap();
+    }
+    stream.write_all(&[1; 100]).await.unwrap();
+    stream.flush().await.unwrap();
+    sent += 100;
+
+    let Output { pace, .. } = &mut **stream.1.as_mut().unwrap();
+    let spent = pace.from(clock.time());
+    assert_eq!(
+        spent,
+        crate::time::Deadline::after(clock.time(), 4 * second)
+    );
+    pace.settle(|| has_left(&*stream.0, None));
+    assert_eq!(pace.from(clock.time()), spent);
+    // Then it takes everything.
+    far.read_exact(&mut vec![0; sent]).await.unwrap();
+    stream.write_all(&[1; 100]).await.unwrap();
+    fill(&mut stream);
+    clock.advance(9 * second);
+    fill(&mut stream);
+}
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+fn endpoint_has_room(stream: &Stream) -> bool {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    let tcp = within(stream).unwrap();
+    let mut fds = [PollFd::new(tcp, PollFlags::OUT)];
+    poll(&mut fds, Some(&Timespec::default())).unwrap() != 0
 }

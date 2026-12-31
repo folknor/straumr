@@ -391,6 +391,119 @@ async fn web_driver_expiry_inside_a_handler_prevents_output() {
     assert!(output.is_empty());
 }
 
+/// Each event waits for most of the time, and is taken then. In the end the client takes nothing.
+#[tokio::test]
+async fn a_client_that_takes_each_event_has_the_time_anew_for_the_next() {
+    use crate::{BodyLimit, FailureCause, Method, web::Reply};
+    use futures_lite::StreamExt as _;
+    use tokio::io::AsyncReadExt;
+    const EVENT: usize = 300;
+    let (events, source) = async_channel::unbounded::<Vec<u8>>();
+    let mut app = App::default();
+    app.route(Method::GET, "/", BodyLimit(0), move |_| {
+        let source = Box::pin(source.clone()).map(Ok);
+        async { Reply::chunks(crate::FinalStatus::OK, None, source) }
+    });
+    let mut cfg = Config {
+        silence: straumr_time::Timeout::Off,
+        ..Config::default()
+    };
+    cfg.transport.clocks = hand::clocks();
+    cfg.transport.write_timeout = straumr_time::Timeout::After(Duration::from_secs(10));
+    let (stream, mut peer) = tokio::io::duplex(256);
+    peer.write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+        .await
+        .unwrap();
+    let served = serve_connection(
+        stream,
+        &app,
+        cfg,
+        ContextInfo::default(),
+        Default::default(),
+    );
+    let mut served = std::pin::pin!(served);
+    assert!(poll_once(served.as_mut()).await.is_none());
+    let mut out = [0; 1024];
+    for _ in 0..4 {
+        events.try_send(vec![7; EVENT]).unwrap();
+        assert!(poll_once(served.as_mut()).await.is_none());
+        hand::pass(Duration::from_secs(6));
+        while let Some(read) = poll_once(peer.read(&mut out)).await {
+            assert!(read.unwrap() > 0);
+            assert!(poll_once(served.as_mut()).await.is_none());
+        }
+        hand::pass(Duration::from_secs(60));
+    }
+    events.try_send(vec![7; EVENT]).unwrap();
+    for ends in [false, true] {
+        assert!(poll_once(served.as_mut()).await.is_none());
+        hand::pass(Duration::from_secs(5));
+        if ends {
+            let failed = poll_once(served.as_mut()).await.unwrap().err().unwrap();
+            assert_eq!(failed.phase, Phase::Response);
+            assert_eq!(failed.cause, FailureCause::Timeout);
+        }
+    }
+}
+
+/// The time of the connection is up while nothing is asked of it, or while a head is on its way.
+#[tokio::test]
+async fn a_connection_that_expires_between_two_requests_has_not_failed() {
+    use crate::FailureCause;
+    use crate::h2::conn::{ClientConn, Config as Http2Config};
+    let preface = |headers: bool| {
+        let mut client = ClientConn::new(Http2Config::default());
+        client
+            .send_request(
+                &h2::tests::parts(crate::Method::GET),
+                straumr_http_core::h2::conn::AfterHeaders::End,
+            )
+            .unwrap();
+        let mut wire = client.output().to_vec();
+        client.consume_output(wire.len());
+        if headers {
+            // All but the last byte of another head.
+            client
+                .send_request(
+                    &h2::tests::parts(crate::Method::GET),
+                    straumr_http_core::h2::conn::AfterHeaders::End,
+                )
+                .unwrap();
+            wire.extend_from_slice(&client.output()[..client.output().len() - 1]);
+        }
+        wire
+    };
+    let request = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n".to_vec();
+    let half = [&request[..], b"GET / HT"].concat();
+    for (input, begun) in [
+        // Nothing has ever been asked of it.
+        (Vec::new(), true),
+        (request, false),
+        (half, true),
+        (preface(false), false),
+        (preface(true), true),
+    ] {
+        let app = App::default();
+        let mut cfg = Config::default();
+        cfg.transport.clocks = hand::clocks();
+        cfg.http2 = Some(crate::web::Http2::default().with_prior_knowledge(true));
+        cfg.transport.connection_timeout = straumr_time::Timeout::After(Duration::from_secs(5));
+        let (stream, mut peer) = tokio::io::duplex(1 << 16);
+        peer.write_all(&input).await.unwrap();
+        let info = ContextInfo::default();
+        let served = serve_connection(stream, &app, cfg, info, Default::default());
+        let mut served = std::pin::pin!(served);
+        for _ in 0..3 {
+            assert!(poll_once(served.as_mut()).await.is_none());
+        }
+        hand::pass(Duration::from_secs(5));
+        let ended = poll_once(served.as_mut()).await.unwrap();
+        let cause = ended.err().map(|failed| failed.cause);
+        let over = FailureCause::Cancelled(Cancelled::ConnectionDeadline);
+        assert_eq!(cause, begun.then_some(over), "{input:?}");
+    }
+}
+
 #[tokio::test]
 async fn a_connection_that_expires_in_a_source_poll_is_neither_silent_nor_disconnected() {
     use crate::{BodyLimit, FailureCause, FinalStatus, Method, web::Reply};

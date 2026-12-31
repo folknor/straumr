@@ -703,6 +703,9 @@ impl blocking::Stream for Stream {
     fn end_at(&mut self, clock: &Arc<dyn Clock>, end: Deadline) {
         self.channel.end_at(clock, end);
     }
+    fn has_left(&self) -> bool {
+        self.channel.has_left()
+    }
     fn paces(&self) -> bool {
         self.channel.paces()
     }
@@ -726,6 +729,13 @@ impl blocking::Stream for Channel {
     fn write_within(&mut self, data: &[u8], left: straumr_time::Remaining) -> io::Result<usize> {
         self.start(straumr_time::Remaining::For(Duration::ZERO), left);
         self.tls.write(data)
+    }
+    fn has_left(&self) -> bool {
+        #[cfg(feature = "web")]
+        if let Some(outbox) = &self.tls.get_ref().outbox {
+            return !self.tls.output_owed() && outbox.has_left();
+        }
+        !self.tls.output_owed() && endpoint::has_left(&*self.socket)
     }
     fn paces(&self) -> bool {
         true
