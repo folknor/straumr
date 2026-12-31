@@ -6,344 +6,382 @@ breaking: raise the requirements on all straumr crates together.
 
 ## Unreleased
 
-- Each crate now defines its own `telemetry::Event`. Observers receive a borrowed
-  `straumr_diagnostics::EventRef`. Use `get::<straumr_tls::telemetry::Event>()` for
-  a typed copy, or `retain()` for an owned event. TLS reports carry the original
-  certificate facts and handshake agreement. A full report queue keeps the
-  most severe and the last warning or error, and `ReportsOmitted` counts what it dropped by level. It
-  takes the place of `ProcessReportsDropped` and `WsReportsOmitted`. `ProcessOwner::Helper` has the
-  name of the program in place of the proxy's query. Thread and child process
-  supervision moved to **straumr-host**, and the types of the numbers in events
-  to `straumr_base::ids`.
+Nearly every caller has to change something. Behaviour that changes without a word from the
+compiler comes first. After that each crate has what replaces what, and what else is different.
 
-- **straumr-crypto** and **straumr-tls** now use `straumr_crypto::signature::SignatureAlgorithm` for signing,
-  verification and DER. Fit it to a public key with `with_key` or a signing key with `with_signer`.
-  Verification takes signature bytes wrapped in `Signature`. `SignaturePolicy::permits` judges the fitted pair,
-  including the PSS mask hash and salt length. Use `permits_name` to ask whether any signature under a name is allowed.
+### Behaviour to look at first
 
-- **straumr-http-core**, **straumr-http**, **straumr-server**: The adaptive window of HTTP/2 could stop growing for good where the
-  connection's window was small, or once the round trip had become longer. It grows now if more than half of the window arrives in a
-  round trip, whatever earlier ones brought. A window update goes out once a third of a window is released and not half of it, so that
-  a peer far away gets more out of a window of fixed size as well. That can take up to twice as many updates.
-- **straumr-http-core**: `h2::conn::ReceivedRequest::forward` leaves out `proxy-authorization` and `trailer`, as forwarding to HTTP/1.1 does. The
-  credential for this proxy went on to the next hop. It also drops a `100-continue` from a request without content, which
-  the client then refused to send.
-- **straumr-http-core**: The end of an HTTP/2 request body that went over `Limits::max_body` comes as `Event::BodyTooLarge` too. As an
-  empty `Event::Data` or as `Event::Trailers` it said that what had been handed out was the whole body.
-- **straumr-http-core**: HPACK decodes Huffman strings of ASCII in 60 to 75% of the time. A name from the dynamic
-  table is borrowed once, where it was looked up to three times.
-- **straumr-sftp**: `download_file` cuts a local file only if it is longer than the checkpoint. It cut one that it had
-  just made too, and ext4 wrote each such file to the disk as it was closed. An empty file that stays empty keeps its time of change.
-- **straumr-sftp**: On Linux a session that closes waits for a descriptor of its own process, where there is one: since Linux
-  5.3, unless a sandbox refuses it. A blocking session asked again after up to 50 ms whether the process had ended, and
-  on Tokio the end of any process woke every session that was closing. On Linux the Tokio driver
-  registers for `SIGCHLD` only when it falls back to asking whether the process has ended.
-- **straumr-sftp**: A blocking session that has failed no longer asks again and again for the last words of a process that has ended,
-  on any system. It is told when they are complete.
-- **straumr-sftp**: **Breaking change**: Without a configuration file too, known hosts follow the rules of `ssh` on every port. `HostKeyAlias` is no
-  longer set for ports other than 22, so host certificates for the ordinary name verify there, and from OpenSSH 10.7 on a key revoked for the bare host is refused on
-  every port. In exchange a key recorded for the bare host is accepted on a port that has none of its own, with every version of
-  `ssh`. To keep ports apart, set the option `HostKeyAlias` to `[host]:port`, which was refused for these ports.
-- **straumr-sftp**: The built-in askpass answers for the host that `ssh` asks about, also with the options `HostKeyAlias` and `HostName`
-  or an IPv6 address that is not written in its shortest form. Such a login could be refused although the password was right.
-  **Breaking change**: where the question cannot be foreseen, as with `CanonicalizeHostname` or a value in quotes, a password needs `SshConfig::askpass`, and
-  `RequiredBy::UnforeseenPrompt` says so before anything runs. Some such settings worked before.
-- **straumr-sftp**, **straumr-diagnostics**: The event `SftpKeyExchangeWarned` tells that `ssh` has warned of a connection without
-  post-quantum key exchange, as it does since 10.1.
-- **straumr-sftp**: What OpenSSH 10.7 says is understood if escaping makes it longer than 1,024 bytes. A refused login gave
-  `Error::Connect` then. `SshConfig::user` says that OpenSSH 10.6 and later refuse a backslash, so
-  that no password login as `DOMAIN\user` is possible with them, and `Length::UntilEof` that a server can refuse to open files in `/proc`.
-- **straumr-crypto**, **straumr-ws**: Memory is wiped by a fill that the compiler cannot leave out, on x86-64 and AArch64, and a
-  vector or string once and not twice. Since 0.0.2 the wiping had made sending WebSocket messages of 1 MiB almost three times as slow.
-- **straumr-crypto**: Reading an RSA private key is about three times as fast, and signing with one RSA-2048 key on 8 or 16 threads
-  4 to 8% faster. A private key of which two factors have a common divisor is refused with `InvalidKey`.
-- **straumr-tls**: Reading a revocation list of thousands of entries takes about a quarter less time, and about half
-  as long as before if its serial numbers are random. Reading a certificate takes a little less. What is refused, and with
-  which error, has not changed.
-- **straumr-tls**: A root that a `RootCertStore` has already is known by its bytes and not read again. That is most of the work where
-  two sources share their roots, as `configured` finds them with `webpki-roots` and `native-roots`.
-- **straumr-tls**: A CRL that a server staples no longer makes the client copy its whole `CrlStore` for the connection. The certificate
-  of a delegated OCSP responder is read once and not twice.
-- **straumr-tls**, **straumr-server**: **Breaking change**: `ClientPolicy::private`, `ServerPolicy::private` and `Acceptor::private` use
-  SecP384r1MLKEM1024, whose curve the private profile also trusts for signatures. They had X25519MLKEM768. Update both ends together: an
-  end with `private()` no longer connects to one with the public profile, or to one of 0.0.2 with `private()`. For a peer that has
-  X25519MLKEM768 and not the new group choose `PrivateExchange::X25519MlKem768` in `private_with`.
-- **straumr-tls**: An idle `TlsStream` holds no record buffers. It kept those of its handshake and of the largest records that went
-  through it: up to 70 KB on the heap after one full record each way, where it holds 2 to 3 KB now, and little more in TLS 1.3 than in
-  TLS 1.2. A stream reads up to 16,645 bytes at a time, not 16,384, so that a full record fits. `Connection::pop_into` and `recv_into`
-  still trade buffers with their caller, but each `feed` allocates one for what it is given. The connections of a `ClientConfig`
-  share what they offer.
-- **straumr-tls**: A signer without a descriptor to wait for is noticed sooner. The pauses of `SignerPause` grow by an eighth each time
-  and do not double, so a signature is found late by about an eighth of the time it took, and not by up to the whole of it. With a
-  signer that takes 1 ms that is 0.04 to 0.07 ms where it was 0.8 ms. The signer is asked more often for it, nine times and not six.
-- **straumr-proxy**: Each piece of blocking work of an asynchronous lookup runs on a thread of its own, `straumr-lookup`, and no
-  longer on the pool of the `blocking` crate. A lookup could wait for ever if all threads of that pool waited for one: in a logger that
-  asked for a proxy, or in a blocking client with a `ProxyConnector`. A thread that the system refuses is an error of
-  that lookup, `Error::SettingsThread`, `ScriptFailure::WorkerStart` or `NativePacFailure::Worker`, the last on Windows too.
-- **straumr-time**: **Breaking change**: `Backoff::new` also takes the part by which each pause is longer than the last one. 1 doubles them, as before.
-- **straumr-tls**: `ServerConfig::with_alpn` gives the same configuration with other ALPN protocols, and builds nothing.
-- **straumr-server**: An `Acceptor` serves the configuration that it is given and no longer builds two more from it, and
-  each attempt of `set_identity` builds one and not three. With a key log each of them was reported as `TlsKeyLogEnabled`.
-- **straumr-tls**, **straumr-server**: **Breaking change**: `tls::Info::client_certificates` is an `Option<CertChain>`, `None` for a client
-  without certificates, and `as_slice()` gives what the `Vec` was. The server kept a second copy of the chain for each connection.
-  Clones of a `CertChain` share its certificates, its `Debug` tells only how many there are, and `CertChain::into_vec` is gone.
-- **straumr-server**: Large uploads over HTTP/1.1 are read in larger pieces, by every server. A peer that sends more than 4 KiB at a time
-  had them read 4 KiB at a time. Now its connection gets a buffer of up to 32 KiB.
-- **straumr-server**: On `web::blocking::Server` an asynchronous read of a body takes what has arrived where it is polled.
-  Every such read gave its wait to another thread, also if there was nothing to wait for, and uploads of 64 KiB took five times as long
-  as with a synchronous handler. On that server `upload_yield_every` counts reads that find something.
-- **straumr-server**: On Tokio a synchronous handler gets up to 64 KiB of an upload in one go, if they are there, and the end of the body
-  with the last of them. If the connection fails while more is read for it, what it was not given yet is lost.
-- **straumr-server**: Forms are searched for their boundaries many times faster. **Breaking change**: `Part::data` and `Part::data_blocking`
-  lend their piece as a `&[u8]`, and copy nothing. They gave a `Vec<u8>`.
-- **straumr-server**: What is wrong with a multipart form no longer depends on how it arrives. One that was malformed ahead of
-  `Limits::total` and longer than that was answered with 413 if it came in one piece, and with 400 if not.
-- **straumr-server**: Pieces of an asynchronous body that are ready go out together, up to 16 KiB, over HTTP/1.1 and HTTP/2. Each was
-  sent by itself, and 64 KiB in pieces of 64 bytes took about 30 times as long. Nothing waits for a piece that is not there. Of a body of
-  known length only the last byte is held back until its source has ended.
-- **straumr-server**: Connections of `blocking::Server` that rest, or whose handler waits in `blocking::Context::wait`, cost no CPU. Each
-  woke 10 times a second, and 200 times with `cancel_on_disconnect`, where 1000 waits took more than half a core. The answer, the end of the
-  client, a stop, an abort and the clock each wake the handler at once.
-  **Breaking change**: `Context::wait` takes a `ReplyReceiver` and no `mpsc::Receiver`, which nothing but its sender can wake. Make the two ends with
-  `blocking::reply_channel`, for one answer each: `ReplySender::send` consumes the sender. An answer that comes after an abort or the end of the connection's
-  time no longer counts. `disconnect_poll_interval` is now how long a client is left alone that has sent something else than its end.
-- **straumr-server**: On systems other than Linux a word to a thread of a blocking server can no longer be lost for want of memory. If that is all that could
-  wake the accept loop, it ends with `PollWaitFatal`.
-- **straumr-server**: Small replies over HTTP/2 take 4 to 8% less CPU. The server no longer goes through all streams of a
-  connection for each block that it sends.
-- **straumr-server**: An idle connection of the web servers takes up 6 to 10 KB, where it took 46 to 73 KB, and one of the Tokio server no
-  longer takes more than one of the blocking server. A request over HTTP/2 on Tokio allocates less than half of what it did. Replies on
-  connections that are kept alive are a little faster too.
-  **Breaking change**: `web::Config::idle_buffer_timeout` is gone. A buffer above `idle_buffer_bytes` goes as soon as the connection has to wait for its
-  next request, and not a second later. `idle_buffer_bytes` is 1 KiB by default and was zero.
-- **straumr-http-core**: `ServerConn::shrink_idle_above` and `h2::conn::Connection::shrink_idle_above` go by the size of each
-  allocation. The first kept or freed all of them by the input buffer, and the second replaced the list of fields whenever its limit was larger.
-- **straumr-server**: With compression on, a buffered reply of up to 16 KiB is compressed ahead of its head. It has a `content-length` then, also in
-  answer to HEAD, goes out in one write over HTTP/1.1 where it took four, and leaves an HTTP/1.0 connection open. If it gets no shorter it is sent
-  as it is. Trailers of such a reply are dropped over HTTP/1.1, as they are without compression.
-- **straumr-server**: A compressed stream gives what it has when its writer flushes, after each read of a synchronous reader, and when an
-  asynchronous source has nothing for now. It held back up to 64 KiB of the body with gzip and 128 KiB with zstd, whatever the source did, so a slow
-  one could end in `web::Config::silence`. `BodyFilter::flush` is new, for filters that hold something back.
-- **straumr-server**: Threads no longer keep encoders of their own, up to two for each coding. All of them share the idle ones, up to 2 MiB for each core.
-- **straumr-server**: The blocking servers and the test stub give a new connection a thread that has finished with another one, if there is any,
-  and start none for it. The web server takes connections with one request each at twice the rate. On `blocking::Server` such a thread ends after ten
-  idle seconds, and what a handler leaves in a thread local is there for later connections. The threads are named
-  `straumr-worker` and no longer `straumr-conn`, and `ListenerEvent::NoThread` tells of them on every blocking server.
-- **straumr-server**: On `web::blocking::Server` the waker of a handler that waits gives the connection to an idle thread itself, with no other
-  thread in between. A waker never drops the application's clock any more, which it could where it outlived the server.
-- **straumr-server**: An HTTP/2 connection of the blocking web server that is aborted while it reads says so. It could take the server's own
-  shutdown of the socket for the end of the client.
-- **straumr-server**: An HTTP/2 connection reports no head timeout if the server has stopped, or given its place to another peer, by the
-  time that the head is found to be late. After a stop it says goodbye with a `PING` then, as at any other stop.
-- **straumr-diagnostics**: **Breaking change**: `NamedThread::spawn_with` is gone, since nothing here uses it.
-- **straumr-http-core**: The head of an HTTP/2 response takes two allocations, however many fields it has.
-- **straumr-http**: A connection that is idle beyond `IdlePool::max_per_host` stays for a second and is not closed at once, so bursts
-  of requests that come closer than that dial no more. When a connection has to make room, one of these goes first.
-- **straumr-http**, **straumr-proxy**: With a PAC script, paths of a plain `http://` origin for which the script says the same share their
-  connections. Each path had connections of its own, so requests to more paths than idle connections are kept dialled nearly every time. The client
-  remembers the route of recent paths, each until it has not been used for `IdlePool::timeout`. **Breaking change**: `Connector::route` takes the place of
-  `Connector::path_dependent`, with `RouteId`, `WeakRouteId`, `Routed` and `Routing`.
-- **straumr-http**, **straumr-proxy**: Plain HTTP that a proxy forwards uses its connection to the proxy again, for requests to the same origin.
-  It sent `Connection: close` and dialled for each request. The wait for the turn with a password has the time of `ProxyConnector::with_timeout`
-  for each request. **Breaking change**: a `ForwardProxy` stays with its connection and gives a `ForwardRequest` for each request, which has what was in `ForwardProxy` before.
-- **straumr-proxy**: With the settings of the system or a PAC script, a request that uses a connection again no longer prepares a lookup
-  that is not needed. For plain HTTP that was about ten allocations and 6 KB.
-- **straumr-proxy**: With a single active profile of NetworkManager its proxy settings take two starts of `nmcli` and not three. If a
-  profile loses its settings while they are read, the next profile that has some counts. The answer was that there are none.
-- **straumr-diagnostics**: **Breaking change**: `HttpRetirement::ForwardProxy` is gone, since no connection ends for that.
-- **straumr-ws**, **straumr-tls**, **straumr-sftp**: A waker of your executor that panics as it is woken, and again as it is dropped,
-  no longer ends the process. Neither panic comes out of a poll or of the wake by the stream below any more. The panic of a waker whose
-  task was gone could end a TLS connection that was in order.
-- **straumr-tls**: **Breaking change**: A name constraint for an IPv4-mapped IPv6 network is refused as malformed, in a certificate of a peer, in
-  a root and when one is issued. Such an exclusion was read and held against nobody.
-- **straumr-tls**: Certificates are held to the reader's rules for their extensions before anything is signed. A key usage that is
-  forbidden for an ML-DSA key and a critical subject or authority key identifier are refused too, the latter with the new
-  `ExtensionsRule::Critical`. `Subtree::from_names` makes the constraint for a URI from its host, where it took the whole URI, which no
-  constraint can hold. `x509::OcspCheckError` is exported.
-- **straumr-tls**, **straumr-diagnostics**: **Breaking change**: What goes wrong with the threads of the asynchronous drivers is `Error::Worker` with a
-  `TlsWorkerFailure`, and `TlsFailure::Worker` in events. Checks of certificates and waits for signers share 1,024 threads, and 64 are kept for
-  each, so neither can take all of them from the other. `VerifierStats` has new fields for that. The event `TlsSignerWaitLimitReached` tells
-  of handshakes that got no thread to wait for their signer.
-- **straumr-tls**: A certificate that is proven to be revoked is refused as `Revoked`, also if the search then runs into its limit for signatures.
-- **straumr-tls**, **straumr-crypto**: The handshake secret and the seeds of ML-KEM are wiped where they lie, and a few more
-  secrets with them. **Breaking change**: `from_seeds` of the ML-KEM keys borrows its `KeySeeds`.
-- **straumr-tls**: **Breaking change**: `CrlStore` takes only a list that can decide something, with a `cRLNumber` and with signature parameters that can be
-  read. Without them a list counted for nothing, and every certificate of its issuer was refused. `CrlStore::add` returns a `Result`.
-  `add_der`, `add_pem` and `add_all_pem` refuse such lists, as `refresh` did.
-- **straumr-tls**: CRLs of more than 16 MiB or 262,144 entries can be loaded and issued. `CrlStore::add_der_with_budget`, `add_pem_with_budget` and
-  `add_all_pem_with_budget` take a `ParseBudget`. **Breaking change**: `CrlLimits` has a `budget` for `refresh`. A list from
-  `CrlBuilder` was refused after it had been signed if it had more entries than a reader takes by default.
-- **straumr-tls**: **Breaking change**: `CrlBuilder` writes the `authorityKeyIdentifier` that RFC 5280 asks for. `CrlBuilder::prepare` takes the subject key
-  identifier of the issuer. `sign` derives it from the key.
-- **straumr-tls**: **Breaking change**: `ConfigError::CrlsWithUncheckedTrust` refuses CRLs beside `Trust::dangerously_accept_invalid_certificates`, where nobody
-  looked at them.
-- **straumr-tls**: **Breaking change**: `RootCertStore::add_der` and `add_pem` return an `Admission`, which says whether the root is new, was trusted
-  already, or was limited to some names by a bundle and no longer is.
-- **straumr-tls**: `SystemTrust::skipped_count` gives the number of all roots and files that were left out. `skipped` gives the first 64.
-- **straumr-tls**: `ClientConfig::with_alpn` and `ClientConfig::with_runtime` give the same configuration with other ALPN protocols, or with another
-  clock, randomness or requirement of the extended master secret, and build nothing. `TlsConnector::new` uses the first, so
-  `TlsKeyLogEnabled` is not reported twice.
-- **straumr-tls**, **straumr-diagnostics**: **Breaking change**: `KeyLogStatus` has a `failure`, a `KeyLogFailure`, in place of `stopped`, `write_error` and
-  `flush_error`, and no `Default`. `TlsKeyLogFailed` has the same `failure` in place of `write`, `flush` and `exhausted`. In both and in
-  `EventSubject::KeyLog` a log is a `KeyLogId` and no `usize`. A log whose writer panics reports that it has ended. On systems
-  other than Unix and Windows `file_keylog` fails with `KeyLogRefusal::UnsupportedPlatform`.
-- **straumr-tls**: A failure of this side always sends the alert `internal_error`. Failed RSA and ML-DSA signatures and broken invariants sent others that
-  blame the peer. A cipher suite of TLS 1.2 in a hello of TLS 1.3 is answered with `illegal_parameter` and not `handshake_failure`.
-  A broken invariant is `Error::Internal`, with new variants of `InternalFault`, where some were
-  `Error::InappropriateState`, which is for misuse alone now.
-- **straumr-tls**: A TLS 1.2 server that repeats `supported_groups` in its hello, as some do, is no longer refused. The list is checked for its form and
-  has no effect.
-- **straumr-diagnostics**, **straumr-tls**: **Breaking change**: `CertificateRejection` tells `NotYetValid` and `OutsideValidity` from `Expired`.
-  `RejectedIssuer` is gone: a certificate that could not be used as an issuer has its own fault there.
-- **straumr-http**, **straumr-tls**, **straumr-ws**: **Breaking change**: A stream or a reader of a body that reports more bytes than it was given room for
-  fails with `InvalidInput` and a `BadCount` everywhere. straumr-http and straumr-ws gave `InvalidData`. `TlsStream` says that the stream below it was at fault.
-- **straumr-http-core**: **Breaking change**: Each comma in `Connection` and `Proxy-Connection` begins another option, also behind a quote, which has no meaning there.
-  `Connection: "a, close` did not close the connection, and a proxy passed on the field named in `Connection: "x, x-secret`. `header_list` splits both that way too.
-- **straumr-http-core**: The read buffer of `ClientConn` grows for a large body, as that of `ServerConn` does.
-- **straumr-http-core**: An acknowledgment of `SETTINGS` counts only once these have left `output`. A request above `max_concurrent_streams` costs a control frame and
-  no reset until the client has acknowledged the first `SETTINGS`, since it need not know the limit before.
-- **straumr-http**: **Breaking change**: A redirect that keeps the method is followed to another origin only if the method is safe. Others are returned with the new
-  `RedirectRefusal::CrossOriginMethod`, or `CrossOriginPrecondition` if a condition or an `Idempotency-Key` would have been lost. A `DELETE` with
-  `If-Match` could reach another server without it.
-- **straumr-http**: **Breaking change**: `Config::validate` refuses `SchemePolicy::HttpsOrLoopback` beside the `Unix` connector, which that policy passed over.
-  `Connector::allows_loopback_bypass` says so for a connector of your own, and a wrapper has to ask what is inside.
-- **straumr-http**, **straumr-proxy**, **straumr-ws**: **Breaking change**: `Target::connect` refuses with `InvalidRequest::Route` what a connector gave and the request cannot use: for `https` a stream
-  that is neither authenticated for the origin nor `Hop::Opaque`, or a forward proxy, and for a tunnel another protocol than the one asked for. A
-  connector that gave a plain stream for `https` had the request sent over it. `Target::connect_tunnel` gives `TunnelParts`, with no route in them.
-  `TransportParts` has a `Security` in `security`, in place of `tls_peer`, `origin_handshake` and `plain`.
-- **straumr-http**: A `TlsPolicy` and its clones build one configuration for all hosts, where each connection built its own. A factory with
-  settings beside it no longer reports its key log twice.
-- **straumr-http**: An idle HTTP/2 connection that the server closes without `GOAWAY` ends as `Retired` with `PeerClosed`, as with HTTP/1.1. It
-  was reported as failed with `Truncated`.
-- **straumr-time**, **straumr-ws**: `Budget` is new, the one number of attempts that are made in a row while a stream does nothing but interrupt them. A
-  `TimedSocket`, an `exchange` and a blocking WebSocket then return `deferred()`, also before their deadline and for writes, flushes and the end of
-  the output. They could hold a thread at full load. An interrupted wait does not count. `Operation::resume_paced` pauses where the clock of a stream runs ahead of the caller's.
-- **straumr-ws**: **Breaking change**: The opening of a blocking WebSocket that such a stream cuts short ends at once, as a timeout if its time is over and otherwise with the new
-  `Interruption::OpeningDeferred`. It looked for an answer of the server for up to a second, and an expired one could be no timeout.
-- **straumr-ws**: **Breaking change**: `OriginPolicy::allow` refuses an empty list with `ConfigError::EmptyOrigins`. `Debug` of a `FrameHeader` shows whether there is a masking key and not
-  the key. `DialError::Io` prints the same words as `Error::Io`.
-- **straumr-server**: **Breaking change**: `headers::bearer` gives a `Bearer`, and `Basic` has no public fields. Neither shows what it holds. `Bearer::matches` and `Basic::password_matches` compare
-  in constant time, and `expose` and `Basic::user` give the text. What `Basic` has decoded is wiped. `headers::require_bearer` is new and
-  answers everything but the right token with 401 and a challenge.
-- **straumr-server**, **straumr-diagnostics**: **Breaking change**: `ListenerEvent::HandlerRecovered` and `Event::ServerHandlerRecovered` are gone. `Recovered` and `ServerRecovered` tell of it with
-  `Streak::HandlerWait`, at warning level. A recovery can no longer be told ahead of its failure, for registrations with the poller either.
-- **straumr-server**: A blocking server that is dropped, or fails before it listens, marks its stop. Whoever waited for its `StopToken`
-  could wait for ever.
-- **straumr-server**: A malformed body stays a 400 on `blocking::Server` if its time runs out as it is read. It could be a 408.
-- **straumr-server**: With compression on, a reply with a weak `etag` is compressed and keeps the tag. Any `etag` ruled that out.
-- **straumr-server**: With `OnDisconnect::EndReply` the end of a client's input on HTTP/2 ends only the streams whose reply waits for its source, each as
-  `Cancelled::InputEnded`. It ended the connection.
-- **straumr-server**: Both servers begin the drain as soon as the listeners are closed. The Tokio server waited first until the paths of its Unix sockets were cleaned up.
-- **straumr-server**: **Breaking change**: `Directory` takes a `files::ContentType`, which is checked when it is made. A bad media type was a 500 for each request.
-  `Embedded::new` checks its media type by the same rules, parameters included.
-- **straumr-server**: A handler can answer `HEAD` with `Response::content_length` and no body. To any other method that is a 500.
-- **straumr-server**: **Breaking change**: `Reply::stream`, `Reply::writer` and the like refuse a response that has a body already, with `InvalidReply::ConflictingBodies`. They dropped that body.
-- **straumr-server**: `App::permissive_cors` adds no `Vary: Origin`, since its answer is the same for every origin. `FileError::tail_bytes` is public.
-- **straumr-proxy**: **Breaking change**: The location of a PAC script with a login, white space or control characters, also around it, is refused on every platform and with any features.
-  Windows and macOS got the text as it was, and `pac_url` trimmed it. Write a space as `%20`.
-- **straumr-proxy**: **Breaking change**: `PacScript::with_runtime` refuses `PacInputs` with a host name or a resolver for downloads, which it ignored, with `ScriptFailure::DiscoveryInputs`.
-  `Resolver::validate` reports an environment (`ConfigOption::Environment`) and a source of settings that `pac_url` and `pac_script` do not use.
-- **straumr-proxy**: If the process has no place for another lookup, that is `Error::LookupCapacity` also while a PAC script is loaded. It was
-  `ScriptFailure::WorkerStart` there.
-- **straumr-proxy**: Labels outside ASCII match in bypass entries with wildcards, such as `pc?.blå.office`. An entry with both in one label can match nothing and is reported as
-  skipped. Errors that a settings reader passes on from another resolver are remembered only as long as their own kind allows.
-- **straumr-sftp**: **Breaking change**: `AttrPatch` made from `Attrs` leaves out the size, so that copying the attributes of a file does not cut or extend another. Set it with `AttrPatch::with_size`.
-- **straumr-sftp**: `Sftp::messages` still has the last words of `ssh` once the session is over. An upload that is refused before it begins does not bind its checkpoint. A listing with more than two
-  dot entries is `Error::UnsafeName` with `PathFault::ExcessDotEntries`.
-- **straumr-ws**, **straumr-server**: **Breaking change**: `Connection::id` and `ServerHandshake::connection` give a `ConnectionId`, which both crates export, and
-  `AcceptPolicy::upgrade` takes one. They had a `u64` and a `NonZeroU64`. `ContextInfo::connection_id` of straumr-server gives it, so a handler passes `req.info().connection_id()`.
-- **straumr-ws**: **Breaking change**: A malformed opening gets the status that every HTTP server here gives it: 505 for another version of HTTP, 501 for an unknown
-  transfer coding and 414 for a long start line, where it was 400 or 431. Bad framing is `RequestRefusal::HttpHead` and no longer `UnexpectedBody`, which is
-  for a request with a body. A server without memory for the opening answers 503 and returns `RequestRefusal::AllocationFailed`. It said nothing to the client.
-- **straumr-ws**: The idle, `Ping` and message timers no longer fire up to a millisecond early. `flush` of the Tokio driver always flushes the stream, as that of the blocking
-  driver does, also if the WebSocket has nothing to send.
-- **straumr-time**, **straumr-tls**, **straumr-ws**: On Unix a blocking read of a bare socket whose connection the system has given up is the end of the
-  stream, with `ConnectionAborted` and the `TimedOut` as its source. It passed for a timeout to go on from, and the next read
-  said only that the input had ended. A `TimedSocket` told it already.
-- **straumr-proxy**: `drive` ends the handshake for the same reason, with the error of the system. It gave `Progress::NotReady`. `Error::is_timeout` of
-  **straumr-ws** is false for such an error.
-- **straumr-http**, **straumr-server**: **Breaking change**: `Multipart` writes names and file names as browsers do, by the HTML standard: `"` as `%22`, CR as `%0D`, LF as `%0A`, and a
-  backslash as it is. It wrote a backslash before quotes and backslashes, and a server that does not know that could take a part of a name for further parameters. Line breaks in a
-  name were refused. The server reads a backslash in a name as itself too, where it left it out or refused the form. It does not decode `%22`.
+**Timeouts**
+
+- `Duration::MAX` no longer turns a time limit off: every `Timeout::After` is finite. `Timeout::Off` is the one way to
+  say that there is none. Where a setter takes `impl Into<Timeout>`, a `Duration::MAX` still compiles.
+- **straumr-server**: `TransportConfig::write_timeout` counts the time spent waiting for the client for each 16 KiB, on every server. It was
+  the time for the whole response on `blocking::Server`, so a client that reads slowly is no longer cut off there, and a large
+  reply can take longer. It begins anew once the client has taken everything there was.
+- **straumr-server**: TCP keepalive is on for `blocking::Server` too, after 60 s. `TcpOptions::keepalive: Timeout::Off` leaves it to the system.
+- **straumr-server**: A connection whose time is up while no head has begun ends without a `Failure`, also by `connection_timeout`.
+- **straumr-time**, **straumr-tls**, **straumr-ws**, **straumr-proxy**: On Unix a blocking read of a connection that the system has given up is the end of
+  the stream, with `ConnectionAborted`. It passed for a timeout to go on from.
+- **straumr-time**, **straumr-http**, **straumr-ws**: Blocking code refuses a clock that only its Tokio runtime can move.
+- **straumr-ws**: Dials that are cut off say whose limit it was: `DialError::ConnectorTimeout` or `DialError::UpgradeTimeout`.
+
+**Refusals and what is trusted**
+
+- **straumr-tls**, **straumr-server**: The private profiles (`ClientPolicy::private`, `ServerPolicy::private`, `Acceptor::private`) use
+  SecP384r1MLKEM1024 and not X25519MLKEM768. An end with `private()` connects neither to one with the public profile nor to `private()` of
+  0.0.2: update both together, or choose `PrivateExchange::X25519MlKem768` in `private_with`.
+- **straumr-tls**: A CRL without a `cRLNumber`, or with signature parameters that cannot be read, is refused when it is added. A name constraint for an
+  IPv4-mapped IPv6 network is refused in certificates and roots. CRLs beside `Trust::dangerously_accept_invalid_certificates` are a `ConfigError`.
+- **straumr-crypto**: An RSA private key of which two factors have a common divisor, or whose CRT values do not belong together, is refused. So is
+  any private key beside a public key that is not its own.
+- **straumr-sftp**: Known hosts follow the rules of `ssh` on every port. A key recorded for the bare host is accepted on a port that has none of
+  its own, and host certificates for the ordinary name verify there. To keep ports apart set the option `HostKeyAlias` to `[host]:port`.
+- **straumr-sftp**: A password is refused before anything runs where the question of `ssh` cannot be foreseen, as with `CanonicalizeHostname`
+  (`RequiredBy::UnforeseenPrompt`). `AnswerSource::Helper` is for these.
+- **straumr-http**: For an `https` origin a connector has to give a stream that is authenticated for the origin, or say `Hop::Opaque`. A plain one
+  had the request sent over it. `SchemePolicy::HttpsOrLoopback` cannot be combined with the `Unix` connector.
+- **straumr-proxy**: The location of a PAC script with a login, white space or control characters is refused on every platform. Write a space as `%20`.
+- **straumr-http-core**, **straumr-server**: White space within a pair of `Forwarded` is refused. Each comma in `Connection` begins another option, also
+  behind a quote: `"x, x-secret` could pass a field on that it named.
+- **straumr-server**: `files::Directory` refuses a hidden name also if it is written with characters that some file systems ignore, or with one that
+  they take for a dot. `%E2%80%8C.git` opened `.git` on HFS+, and in directories of Linux that fold case.
+
+**Redirects, retries and limits of the HTTP client**
+
+- **straumr-http**: A redirect that keeps the method is followed to another origin only if the method is safe. Others are returned with
+  `RedirectRefusal::CrossOriginMethod`, or `CrossOriginPrecondition` if a condition would have been lost.
+- **straumr-http**: At most 1,024 requests wait for dials (`ClientLimits::pending_dials`). More fail at once with `ErrorKind::PoolFull`.
+- **straumr-http**: A connection beyond `IdlePool::max_per_host` stays for a second, for the next burst.
 - **straumr-http**: The reader of a request `Body` that has failed fails again if it is asked once more. It could say that the body had ended.
-- **straumr-time**, **straumr-ws**: A blocking read that went on after a timer, and was then stopped by output that TLS still owed, keeps what was left of its
-  read timeout. It started over, so a peer that took nothing for a while could stretch it.
-- **straumr-time**: **Breaking change**: `foreign` and `discard_foreign` are gone. A waker that is cloned, called or dropped inside of a poll can no longer have that
-  poll taken for one that was put off, or tell it of an output that another stream has lost. That held for some of the drivers only.
-- **straumr-tls**: Received data is wiped from memory: the buffers in which records are decrypted, and what a stream keeps until it is read. `docs/security.md` says where that ends.
-- **straumr-tls**: `TlsStream::try_convert_transport` is `try_map_transport` with the stream given back if it cannot change its transport, or if the conversion returns the
-  transport. `into_goodbye` gives the transport and a last `close_notify`, if there is one that may be sent.
-  **Breaking change**: `into_parts` refuses a stream whose transport an asynchronous close has begun to shut down, as `try_map_transport` does. It gave the transport away without a word of that.
-- **straumr-tls**: **Breaking change**: `x509::RevocationReason` replaces `CrlReason`. It has no `Unspecified`, for which the reason is `None`, and no `RemoveFromCRL`, which is refused in OCSP
-  responses too. `OcspResponseBuilder` could sign either. `from_u8` is private.
-- **straumr-tls**: `OcspSingleResponse::sct_list` gives the SCTs that a responder has sent beside a status.
-- **straumr-tls**: A TLS 1.2 identity on P-256 or P-384 also signs with the hash of the other curve, for a peer that lists no other. Such a handshake failed, although the signature policies of both ends allowed it.
-- **straumr-tls**: **Breaking change**: An issuer whose key cannot have made a signature gives `InvalidSignature` whatever the two kinds are. For ML-DSA keys and RSA keys for PSS alone it was
-  `UnsupportedAlgorithm`, which hid better reasons, such as that a certificate is self-signed. An X25519 key, which signs nothing, stays `DisallowedKey`. `signature_registry::resolve` returns `Err(Error::KeyMismatch)` for a known algorithm that does not fit. What is refused has not changed.
-- **straumr-tls**: `Connection::is_handshake_complete` stays true if code of yours panics in a later step. A TLS 1.2 write whose key is used up says so also if the output queue is full. A client checks
-  the `h2` that a TLS 1.2 server has chosen against what it has offered. Too many extensions are documented as the `Error::ExtensionLimit` that they are.
-- **straumr-crypto**: **Breaking change**: The label `keccak_x4` of `kernels()` is `keccak_widest`.
-- **straumr-http-core**: **Breaking change**: `Config::try_max_output` bounds field sections as well as data. A head or trailers may begin below it and go over it once. They had a fixed bound of 256 KiB, so one
-  large body could hold them up for as long as it lasted. `Event::Writable` tells when a section that got `SendError::OutputFull` can be sent, for a refused request with the number that its stream would have.
-- **straumr-http**: A request with more header fields than HTTP/2 takes in one section fails with `LimitKind::RequestFieldBytes`. It was reported as a broken invariant of this crate.
-- **straumr-http**: **Breaking change**: If the reader of a request body gets no place or no thread, that is `ErrorKind::Local` with the new `LocalKind::ReaderAdmission` or `LocalKind::ReaderThread`. It was
-  `ErrorKind::RequestBody`, as if the reader had failed. `Debug` and `OperatorError` name a reader that panicked or gave an impossible count.
-- **straumr-http**: An idle HTTP/1.1 connection holds no input buffer. It kept what the largest responses had needed.
-- **straumr-http**, **straumr-diagnostics**: The event `HttpRootJoinRefused` tells of a caller that found too many others waiting for the same load of TLS roots.
-- **straumr-server**: **Breaking change**: If the last listener fails, the error has a `ServeFailure` with the listener's error and the `DrainReport`, which was lost. `ServeFailure::of` finds it. The `ListenerError`
-  is the payload of its `error` and no longer that of what `serve` returns, except for a listener that could not be made ready.
-- **straumr-server**: A connection that is aborted before it is accepted no longer makes its listener pause for `Admission::accept_retry`. A client that did so again and again could slow down the others.
-- **straumr-server**, **straumr-diagnostics**: **Breaking change**: An upload that finds no thread is a refusal: the new `Refusal::Upload` in `Reply::refusal` and `ListenerEvent::Refused`, and no `Failure` or `Reply::error`. A `Refusal`
-  inside an `io::Error` gives a 503 as a reply and not a 500. `Refusal::of` finds it, and `From<Refusal> for Reply` makes the 503. A timer that stops while a request waits for a place is
-  `NoPlace::TimerStopped` and `ServerRefusal::PlaceTimerStopped`. It was reported as a thread that could not be started.
-- **straumr-server**: **Breaking change**: The entity tags of `files::Directory` are strong, so that a client can resume a download with `If-Range`, `resume::download` of straumr-http among them. Files must be replaced and not edited
-  in place, also under another name. `App::compress` leaves such replies alone, which concerns those of `open_release`: deploy compressed siblings.
-- **straumr-server**: A connection whose `connection_timeout` is up while no head has begun ends without a `Failure`, on every driver and both versions of HTTP. It was
-  `Cancelled::ConnectionDeadline`. One that has begun a head, or has a request under way, still is.
-- **straumr-server**: The time of `write_timeout` begins anew once the client has taken everything there was. A stream of small events could use it up over many of them.
-- **straumr-server**: `files::Directory` refuses a hidden name also if it is written with characters that some file systems ignore, or with one that they take for a dot: `%E2%80%8C.git`
-  opened `.git` on HFS+, and in directories of Linux that fold case.
-- **straumr-server**: With compression on, a 304 has the `Vary: Accept-Encoding` that its 200 has.
-- **straumr-server**: A response head over 256 KiB on HTTP/2 is reported as a failure of the application and not of the server. Trailers behind a head that fills the output wait for room. They could reset the stream.
-- **straumr-proxy**: **Breaking change**: An IPv4 address and its IPv4-mapped IPv6 form are the same host in a `ProxyAddress` and a `Target`. A password that a proxy had refused could go out to it again under the other spelling. What is dialled,
-  sent and shown keeps its spelling.
-- **straumr-proxy**: **Breaking change**: `SystemSettings::manual` ignores `<-loopback>` in the exceptions of the system, as a `Resolver` does. `SystemProblem::index` counts through all assignments to a slot, and
-  `SkippedBypass::index` leaves out blank entries on macOS too.
-- **straumr-proxy**: A forwarded request fails with `InvalidInput::DigestCredentials` at the first challenge if its username cannot be sent. Only the next request said so.
-- **straumr-sftp**: The Tokio driver looks for the end of the connection before each call but `close`, which the blocking one always knew. A change could be sent to a server that had hung up, and was `Error::Unconfirmed` then where it is `Error::Closed` now.
-- **straumr-sftp**: The text of a refused `symlink` names its target. `create_dir_all` has limits of its own, which are those it had: 1,024 missing directories, and 8 MiB for all their paths.
-- **straumr-http-core**: **Breaking change**: `Request::header` and `Request::generated_header` take a `HeaderInput`, which was a trait of straumr-http, so that an `http::HeaderValue`
-  keeps its mark as sensitive. A `TRACE` with such a value is refused, as over HTTP/2. For a type of your own that is `AsRef<[u8]>` implement `HeaderInput`. `HeaderInput::is_sensitive` is new.
-- **straumr-http**, **straumr-proxy**: **Breaking change**: A failure of this side on the way through a proxy is `ErrorKind::Local`: with the new `LocalKind::LoginProvider` if a login provider failed for a reason
-  of its own, and with `LocalKind::ProxyCapacity` for `Error::LoginCapacity`, `Error::LookupCapacity` and `Error::DigestCountExhausted`. They were `ErrorKind::Proxy`, as if the proxy were at fault. An NTLM proxy without
-  Unicode is `ErrorKind::Proxy` and no longer `ErrorKind::Invalid`.
-- **straumr-proxy**: **Breaking change**: A SOCKS 4 proxy is passed over for an IPv6 target, and the next route of the list is tried, a direct one included. That holds for an IPv6 address, and with `socks4` for
-  a name that has only such addresses. The request failed, although the proxy had not even been dialled.
-- **straumr-proxy**: **Breaking change**: `Proxy::with_header` refuses a SOCKS proxy with the new `UnsupportedFeature::SocksHeaders`. It took the field and never sent it, a `Proxy-Authorization` among them.
-- **straumr-proxy**: **Breaking change**: A malformed login in a proxy URL is the new `InvalidInput::ProxyLogin`. It was `ProxyHost`.
-- **straumr-proxy**: An asynchronous lookup joins a read of settings or a load of a script that is under way also if the process has no place for another. It failed with `Error::LookupCapacity`. A settings reader whose own
-  thread asks for the settings that it reads fails at once with that error, where it could wait for two minutes.
-- **straumr-proxy**: `drive` returns `Error::NotReady` if its stream puts off a read, write or flush (`straumr_time::is_deferred`), and can be called again. That ended the handshake.
-- **straumr-proxy**: `ProxyTlsSetup` and `OriginTlsSetup` become an `io::Error` of the kind `InvalidInput`, where it was `Other`. `on_failure` is not called for a forwarded request whose URL makes no `Target`. It was told of
-  the target of another request on that connection. `Error::InvalidSystemSettings` and `Error::KdeSettings` print words and no `Debug` text, and `SystemProblem` and `DesktopRoot` have a `Display`.
-- **straumr-proxy**, **straumr-diagnostics**: **Breaking change**: `Event::ProxySettingsRead` has a `state`, a `ProxySettingsState`, in place of `origin`, `detect`, `script` and `proxies`. Settings that cannot be made sense of are
-  `Unreadable` with a `ProxySourceProblem`, at `Warn`. They looked like settings without a proxy, although every proxied target is refused.
-- **straumr-proxy**: On Windows and macOS a script that cannot be reached is reported once for each read of the settings, and not at every lookup. A search on Windows that finds no script is `DiscoveryCause::Empty`, at `Debug`, as
-  on other systems.
-- **straumr-server**, **straumr-diagnostics**: **Breaking change**: `Event::ServerRequestTimeout` has a `connection`, a `ServerConnection` with the server, in place of `id` and `listener`. The numbers are those of the request
-  that the server got, also if a layer has replaced it.
-- **straumr-server**: **Breaking change**: `App::request_timeout` answers with a 500 and `InvalidSetting::RequestTimeoutWithoutTokio` where nothing can interrupt the work: in `App::call_blocking`, and in an app that another one calls on
-  `web::blocking::Server` or in `web::serve_connection`. The time was not kept there.
-- **straumr-server**: `web::Request::http2_scheme` gives the `:scheme` of an HTTP/2 request. The server compares it with nothing, since a proxy that ends or adds TLS forwards another one than that of the connection.
-- **straumr-server**: On `web::blocking::Server` an HTTP/2 connection that waits for room is no longer put off for 10 ms at a time because its handlers have woken it often. Only a socket that says it has room and takes nothing counts.
-- **straumr-sftp**, **straumr-proxy**, **straumr-diagnostics**: **Breaking change**: If all places for child processes or blocking workers are in use, that is `Error::WorkerCapacity` in straumr-sftp, with the `limit`, and
-  `WorkerFailure::Capacity` in straumr-proxy. It was a thread that could not be started. The event `ProcessCapacity` is new and tells of each process that was not started for this.
-- **straumr-sftp**: The Tokio driver resolves the settings of an `SshConfig` before the session has a number, as the blocking one does. A wrong setting has no `Error::session` and no event `SftpEnded` there any more.
-- **straumr-diagnostics**: A process that has to be ended is killed also if the system first interrupts and then fails to answer whether it still runs. It could stay for ever then, with its place. One is reported by
-  `ProcessOutlivesKill` only if it was seen to run.
-- **straumr-base**: The marks U+061C, U+200E and U+200F, which turn the direction of text, are escaped in the lines of `Event::line` and `OperatorError`, as straumr-sftp did already.
-- **straumr-tls**, **straumr-http**, **straumr-server**, **straumr-sftp**, **straumr-time**: `Debug` and `OperatorError` show the reasons of more errors inside others, such as the name that a configuration refuses, why a CRL could not be
-  refreshed, and at which step the setup of a socket failed. That last one no longer shows the text of an error of somebody else.
+
+**Replies of the server**
+
+- **straumr-server**: The entity tags of `files::Directory` are strong, so that downloads can be resumed with `If-Range`. Files must be replaced and
+  not edited in place, also under another name. `App::compress` leaves such replies alone: deploy compressed siblings.
+- **straumr-server**: With compression on, a buffered reply of up to 16 KiB is compressed ahead of its head, has a `content-length`, and goes out plain if it gets
+  no shorter. One with a weak `etag` is compressed and keeps it. A stream gives what it has when its writer flushes or its source pauses. A 304 has the `Vary` of its 200.
+- **straumr-server**, **straumr-ws**: A malformed WebSocket opening gets the status that every HTTP server here gives it, such as 505, 501 or 414, where it
+  was 400 or 431.
+- **straumr-server**: `App::request_timeout` answers with a 500 where nothing can interrupt the work: in `App::call_blocking`, and in an app that another
+  one calls on a blocking server.
+- **straumr-server**: An upload that finds no thread is a 503 and a `Refusal`, and no `Failure`. A malformed form is a 400 whatever its length.
+- **straumr-http**, **straumr-server**: `Multipart` writes names and file names as browsers do: `"` as `%22`, CR as `%0D`, LF as `%0A`, and a backslash
+  as it is. The server reads a backslash in a name as itself, and does not decode `%22`.
+
+**Proxies**
+
+- **straumr-proxy**: The `ignore-hosts` of GNOME are read as GLib reads them. A name covers its subdomains, the list comes before discovery and the PAC
+  script, and wildcards, `<local>` and schemes in it are skipped and reported.
+- **straumr-proxy**: An IPv4 address and its IPv4-mapped IPv6 form are the same proxy or target. A password that a proxy had refused could go
+  out to it again under the other spelling.
+- **straumr-proxy**: A name lookup without an answer counts neither against a proxy nor for a missing PAC script. It ends the search for a script, where
+  the client could go past the proxy.
+- **straumr-proxy**: A SOCKS 4 proxy is passed over for an IPv6 target, and the next route is tried, a direct one included. The request failed.
+- **straumr-proxy**: A Mac without a proxy, and a KDE section without a mode, count as having no settings. They were unreadable, and nothing
+  could connect. Desktop helpers get the module paths of GIO, without which `gsettings` answers with its defaults on NixOS.
+- **straumr-proxy**: Plain HTTP that is forwarded uses its connection to the proxy again. It dialled for each request.
+
+**Events**
+
+- Each crate has its own `telemetry::Event`. An observer that matched one enum of **straumr-diagnostics** asks for the type of the producer now, see
+  [below](#straumr-diagnostics-and-straumr-host).
+- `ServerEventsDropped` comes for the first event that a full channel loses, and then each time that their number has doubled.
+- Settings of the system that cannot be made sense of are a `ProxySettingsRead` at `Warn`. They looked like settings without a proxy.
+
+**Threads and names**
+
+- The crates no longer give work to the pool of the `blocking` crate. Name lookups and loads of roots run on threads named `straumr-offload`, proxy lookups on
+  `straumr-lookup`. The connection threads of the blocking servers are used again, and are named `straumr-worker` in place of `straumr-conn`. What a handler leaves in
+  a thread local is there for later connections.
+
+### All crates
+
+- **straumr-host** is a new crate, with the threads and child processes of the family. An application needs it only to read the events of these.
+- Time limits are a `Timeout`: `Timeout::After(duration)`, or `duration.into()`, and `Timeout::Off`. Those that cannot be zero are a
+  `Timeout<NonZeroDuration>`. This replaces `Duration`, `Option<Duration>` and `NonZeroDuration` in settings and setters.
+- Counts, sizes, positions and numbers in settings, errors and events are types of their own, such as `ConnectionsPerHost`, `ByteCount`,
+  `ChainIndex` and `ConnectionId`. A connection that has no number is `None`, where it was zero.
+- Randomness is asked for as `impl CryptoRng`, which includes `RngCore`.
+- `Debug` and `OperatorError` show the reasons of more errors within others. The marks U+061C, U+200E and U+200F, which turn the direction of text, are escaped in lines for a log.
+- A waker of your executor that panics as it is woken, and again as it is dropped, no longer ends the process.
+- A stream or a reader that reports more bytes than it was given room for fails with `InvalidInput` and a `straumr_base::BadCount` everywhere.
+
+### straumr-diagnostics and straumr-host
+
+| Before | Now |
+|---|---|
+| `set_observer(\|event: Event\| ...)` | The callback borrows an `EventRef`. `retain()` gives an `Event` to keep |
+| `match event { Event::TlsPeerRefused { .. } => ... }` | `event.get::<straumr_tls::telemetry::Event>()`, or `downcast_ref`, and so for every crate |
+| `Event::ProcessStopFailed`, `ProcessOutlivesKill`, `ThreadStartFailed` | `straumr_host::telemetry::Event` |
+| Types such as `TlsFailure`, `HttpFailure`, `ProxyRoute` and `ServerPhase` | The `model` of the crate that reports them |
+| `ClientConnection`, `ClientPurpose` and the numbers of events | `straumr_base::ids` |
+| `TlsHandshake` | `straumr_tls::tls::Negotiated`, also `event.fact::<Negotiated>()` for any event that has one |
+| `ServerCause` | `straumr_server::FailureCause` |
+| `NamedThread`, `ThreadHandle`, `ProcessOwner` | **straumr-host** |
+
+- `ProxySettingsRead` has a `state`, a `ProxySettingsState`, in place of `origin`, `detect`, `script` and `proxies`. `ProxyDiscovery` tells of a search for a PAC script, with its
+  stage and cause, in place of `ProxyDiscoveryEngineMissing`, `ProxyDiscoveryUnavailable`, `ProxyWpadCandidateFailed` and `ProxyPacFallback`.
+- `ServerRequestTimeout` has a `connection`. `TlsKeyLogFailed` has a `failure`. `HttpRetirement::ForwardProxy` is gone.
+- The rejection of a certificate tells `NotYetValid` and `OutsideValidity` from `Expired`. `RejectedIssuer` is gone: such a certificate has its own fault there.
+- `ReportsOmitted` says how many debug reports, warnings and errors a full queue has dropped. A full queue keeps the most severe ones and the last failure.
+- New events: `ProcessCapacity` for a child process that was not started for want of a place, `SftpKeyExchangeWarned` if `ssh` has warned of a key exchange that is not
+  post-quantum, `HttpRootJoinRefused`, `TlsSignerWaitLimitReached`, and `PollPanicked` and `PollRemovalFailed` of a server's poller. The owner of a helper process
+  has the name of the program.
+- A process that has to be ended is killed also if the system does not say whether it still runs. It could stay for ever, with its place.
+
+### straumr-base
+
+- `BadCount`, `Capacity` for limits that never wait, `OperatorError` and `StreamId` are new and documented.
+
+### straumr-time
+
+| Before | Now |
+|---|---|
+| `Duration::MAX`, `None` for no limit | `Timeout::Off` |
+| `Clock::now()` as an `Instant` | A `Reading`, which knows its clock. Two of different clocks do not compare |
+| `Clock::keeps_system_time` | `Clock::base`, a `TimeBase` |
+| `Deadline::NEVER`, `Deadline::at` | `Deadline::Never`, `Deadline::At` |
+| `Deadline::left`, `passed`, `share` | The same, as an `Option`: `None` for a reading of another clock. What is left is a `Remaining` |
+| `Cutoff::left` as a `Duration` | A `Remaining` |
+| `Sleeper` and `Timer` of an `Arc<dyn Clock>` | Of a `BlockingClock`, which refuses a clock that needs its runtime |
+| `Backoff::new(first, longest)` | A third argument, the part by which each pause grows. 1 doubles them, as before |
+| `TimedSocket::set_read_timeout(Option<Duration>)` | `set_read_timeout(Timeout)`, and so for writes |
+| `TimedSocket::into_inner` failing with an `io::Error` | With a `HandoffError`, which gives the socket back |
+| Feature `tokio` for `UnixStream` | Feature `tokio-socket`. `tokio` has the clock alone |
+
+- `TimedSocket` and `exchange` return `deferred()` after a full turn of interruptions, also with time left. They could hold a thread at full load.
+- A blocking read that is stopped by a timer, or by output that TLS still owes, keeps what is left of its own timeout.
+- `dns` is a new feature, with the system resolver that HTTP and PAC share. `Punctual` moved here from **straumr-ws**.
+
+### straumr-crypto
+
+| Before | Now |
+|---|---|
+| `AnyPrivateKey::from_pem`, `from_pkcs8_der`, and `from_pkcs8_*`, `from_pkcs1_pem*`, `from_sec1_pem` of the key types | `PrivateKeyReadOptions::new().read_pem(..)` or `read_der(..)`, and `read_pem_as::<K>`, `read_der_as::<K>` for one type |
+| `from_pkcs8_der_encrypted` | `PrivateKeyReadOptions::encrypted(password)`, or `authenticated(password)` to refuse CBC |
+| Signatures as `&[u8]` | `Signature` |
+| Names of algorithms in several enums | `signature::SignatureAlgorithm`. Fit it to a key with `with_key` or `with_signer` |
+| `sign_prehash(&[u8])`, `verify_prehash(&[u8], ..)` | `Prehash<D>` |
+| HMAC output as an array | `MacTag`, whose `verify` compares in constant time |
+| `AeadKey::aes_256_gcm(..)` and the like | `AeadAlgorithm::import_key`, or `derive_key` to have it filled |
+| `ChaCha20` with a nonce in bytes and a `u32` | `Nonce96` and `BlockCounter` |
+| `RsaPrivateKey::from_crt_components` with eight numbers | `PrivateComponents`, `SuppliedCrt` and an `RsaPolicy` |
+| `RsaPrivateKey::primes`, `num_primes` | `factors`, `factor_count` |
+| One `Error` for all | `SignError`, `VerifyError`, `VerificationFailed`, `GenerationError`, `EncryptError` and `CurveMismatch` |
+| ML-KEM `from_seeds` taking its `KeySeeds` | It borrows them |
+| The label `keccak_x4` in `kernels()` | `keccak_widest` |
+
+- Reading an RSA private key is about three times as fast, and signing with one RSA-2048 key on 8 or 16 threads 4 to 8% faster.
+- Memory is wiped by a fill that the compiler cannot leave out, once and not twice. In 0.0.2 the wiping made sending WebSocket messages of 1 MiB almost three times as slow. More
+  secrets are wiped where they lie.
+- `SecureDrbg`, `Pbes2Limits::gcm_only` and `BoxedUint::into_secret` are new. Private exponents are a `SecretInt`.
+
+### straumr-tls
+
+| Before | Now |
+|---|---|
+| `Connection::client(&ClientConfig)` | It takes a `ClientTarget`: from `build()` of a builder with a `server_name`, from `config.with_server_name(name)`, or from `config.unnamed()?` |
+| `ReferenceName::parse` as an `Option` | A `Result` |
+| `ClientAuth::new(roots, true)` | `ClientAuth::new(roots, ClientAuthMode::Required)` |
+| `TlsStream::new`, `new_async` and `new_futures` failing with an `io::Error` | With a `StreamError`. It becomes an `io::Error` with `into_io` |
+| `TlsConnector::agent(config)` | `agent(UreqRouting, builder)?`: `Direct`, `Proxy(proxy)` or `Builder` |
+| `tls_exporter(label, context, out)` | The context is an `Option` |
+| `info.client_certificates` as a `Vec` | `Option<CertChain>`. `CertChain::into_vec` is gone |
+| `ConfigError` for a chain, a store or a limit | `IdentityError`, `EmptyRoots`, `InvalidRecordSizeLimit` and `InvalidCertificateMessageLimit` |
+| `Certificate::issue*`, `prepare*`, `self_signed*` | `x509::Issuer` and `x509::Profile`, with `Profile::from_request` for a request |
+| `CrlBuilder`, `OcspResponseBuilder` | `Issuer::crl`, `Issuer::ocsp` |
+| `PreparedCertificate`, `PreparedCrl`, `PreparedOcsp` | `x509::Prepared`, whose `finish` checks the signature |
+| `Certificate::issuer()?`, `validity()?` and the like | They return the value: a certificate is read whole. `CertificateInspection` and `CrlInspection` are for damaged ones |
+| `sha256_thumbprint()` | `fingerprint()`, a `CertSha256` |
+| `x509::CrlReason` | `x509::RevocationReason`, without `Unspecified`, which is `None`, and `RemoveFromCRL` |
+| `verify_server_chain` and its kin returning `()` | A `VerifiedPath`, or a `CertificateError` |
+| `check_for_cert` returning the status | A `VerifiedStaple`, with `require_good` |
+| `add_der`, `add_pem` of `RootCertStore` returning `()` | An `Admission`: new, there already, or freed from the limit of a bundle |
+| `CrlStore::add` | It returns a `Result` |
+| Roots failing with an `io::Error` | With a `RootsError`, whose `report()` has the details |
+| `SignaturePolicy::permits(use, id, key)` | `permits(use, pair)` with a fitted pair, and `permits_name` |
+| `KeyLogStatus` with `stopped`, `write_error` | `failure`, a `KeyLogFailure`. Files are opened with a `KeyLogMode` |
+| `Awaited` with the fields `input` and `signer` | An enum: `Ready`, `Waiting`, `Failed` |
+
+- An idle `TlsStream` holds 2 to 3 KB on the heap, where it kept up to 70 KB.
+- Received data is wiped from memory once it is read. `docs/security.md` says where that ends.
+- `ClientConfig::with_alpn`, `with_runtime` and `ServerConfig::with_alpn` give a variant of a configuration and build nothing.
+- `RootPlan` says which files the installed roots come from, and `load_with` can require every one that was named. `SystemTrust::skipped_count` has the whole number.
+- `TlsStream::try_read`, `try_write`, `try_flush` and `try_close` return an `Attempt`, which says what can make progress. `into_goodbye` gives the transport and a last `close_notify`.
+- CRLs above 16 MiB or 262,144 entries load with a `ParseBudget`. Reading one takes a quarter less time, or half with random serial numbers.
+- A certificate that is proven to be revoked is `Revoked`, also if the search then runs into its limit for signatures. A revocation counts beside extensions that have no part in the status.
+- A failure of this side always sends `internal_error`. What goes wrong with the threads of the asynchronous drivers is `Error::Worker`. Checks and waits for signers have 64 of the 1,024 threads each for themselves.
+- A TLS 1.2 server that repeats `supported_groups` is no longer refused. A TLS 1.2 identity on P-256 or P-384 signs with the hash of the other curve for a peer that lists no other.
+- `SignerPause` asks sooner, so a signature is found late by about an eighth of the time it took. A second `file_keylog` for an open file is refused, and so is one on systems other than Unix and Windows.
+
+### straumr-http-core
+
+| Before | Now |
+|---|---|
+| `PeerError` | `HttpRule` |
+| `RequestHead` for the fields of any request | `RequestMessage`, which HTTP/2 has as well. `RequestHead` is the HTTP/1.1 view of it, and `ResponseMessage` goes with it |
+| `ServerConn::respond_with_date`, `respond_head_only` | `prepare_response` and `commit`, with a `Head` for a response whose body follows |
+| `Response::informational`, `switching_protocols` | A `Head` and a `Response<Handoff>`, so neither can be sent as an ordinary answer |
+| `ClientConn::send_connect` | `send_request` with a `RequestTarget::connect` |
+| `h2::conn::Config` for both roles | `ClientConfig` and `ServerConfig`. `request_limits` is `message_limits` |
+| `send_data(stream, data, end)`, `send_headers(.., end)` | `DataOffer` and `AfterHeaders` in place of the flag. `send_data` returns a `SendProgress` |
+| `StreamId::ZERO` for the connection | `FlowTarget`. A `StreamId` is never zero |
+| `ContinuationFlood`, `ControlFlood`, `HeaderBlockTooLarge`, `OutputBacklog` | `ConnErrorKind::Budget`, which names the budget |
+| `InvalidHead` and the rejections of `UsageError` | `FieldRule` and `FieldFailure`, with the place of the field |
+| `Request::header(name, impl AsRef<[u8]>)` | `impl HeaderInput`, so that an `http::HeaderValue` keeps its mark as sensitive |
+
+- The HTTP/2 engine holds request bodies to `Limits::max_body`, 1 MiB by default, and ends one that is over it with `Event::BodyTooLarge`. It left that to its driver.
+- `Config::try_max_output` bounds field sections as well as data. `Event::Writable` tells when one that got `SendError::OutputFull` can be sent.
+- The adaptive window could stop growing for good. It goes by half a window in a round trip now, and updates go out after a third of a window.
+- `ReceivedRequest::forward` leaves out `proxy-authorization`, which went on to the next hop, and `trailer`.
+- A request over `max_concurrent_streams` costs a control frame and no reset until the client has acknowledged the first `SETTINGS`.
+- HPACK decodes Huffman strings of ASCII in 60 to 75% of the time.
+
+### straumr-http
+
+| Before | Now |
+|---|---|
+| `Config::resolver`, `Config::tcp_keepalive`, `ClientLimits::dns`, `ClientLimits::attempt_delay` | `Config::dial`: `resolver`, `keepalive`, `dns`, `attempt_delay` |
+| `Client::tokio(config)` | `Client::try_tokio(config)?` |
+| Limits as plain numbers | `ConnectionsPerHost::new(4)?`, `RequestFields(128)` and so on. The settings of HTTP/2 are setters of `ClientLimits` that return a `Result` |
+| `h1_response_head_bytes`, `h1_response_fields` | `response_head_bytes`, `response_fields`, for both versions |
+| `Config::addresses` as a map | `AddressPins`, whose `insert` checks host and address |
+| `InvalidSetting` as a struct | An enum of the settings |
+| `Unix::new(path)` | It returns a `Result` |
+| `resume::download` and its kin returning a `Request`, with `u64` | A `ResumeRequest` for `send`, with `ByteOffset` and `CompleteLength` |
+| `resume::acknowledged(&headers, ..)` | `acknowledged(&response, ..)`, a `Prefix` |
+| `Error::new` with a kind, and the causes behind `source()` | `error.reason()` is a `Reason`, and `error.connector()` the `ConnectReason` of the connector |
+| `TlsPolicy::custom(\|&str, &[&[u8]]\| ..)` | The closure gets a `ReferenceName` and an `AlpnOffer` |
+| Errors of `TlsPolicy` as an `io::Error` | `TlsSetupError` |
+| A `Connector` returning `Result` | `ConnectResult`, with a `ConnectError` |
+| `Connector::path_dependent` | `Connector::router`, which gives a `Router` and `RouteId`s |
+| `Transport` with public fields | `Transport::tunnel`, `forward` and `into_parts`, with a `Security` |
+| `ForwardProxy::authorize` | `ForwardProxy::request`, which gives a `ForwardRequest` for each request |
+
+- The feature `connector` has the dials, routes and TLS without the pooled client. `high-level-client` turns it on.
+- `Response::coding` says whether the body was decoded, and if not why. `Error::ran_out`, `connection_loss` and `ErrorKind::party` say more about a failure.
+- If the reader of a request body gets no place or no thread, or a login provider of a proxy fails, that is `ErrorKind::Local`, with the new `LocalKind::ReaderAdmission`, `ReaderThread`, `LoginProvider` and
+  `ProxyCapacity`. A `ReaderService` sets the limits on readers.
+- Requests that wait for a place or for a dial get it in the order in which they came, and one that is no longer polled holds up nobody.
+- With a PAC script, paths of an `http` origin for which it says the same share their connections. A `TlsPolicy` and its clones build one configuration for all hosts.
+- An idle HTTP/1.1 connection holds no input buffer. An idle HTTP/2 connection that the server closes without `GOAWAY` is `Retired` and not failed.
+- A dial that runs out of time after a local failure is a timeout again, and does not fail the other requests that wait for it.
+
+### straumr-server
+
+| Before | Now |
+|---|---|
+| `serve()` returning the number of connections left, or `()` | A `DrainReport`. If the last listener has failed, `ServeFailure::of(&error)` has it too |
+| `req.head`, `req.body`, `req.info` | `req.head()`, `req.body()`, `req.info()` |
+| `info.id`, `info.listener`, `info.peer` | `info.connection`: `id` (an `Option<ConnectionId>`), `listener` (a `ListenerId`) and `peer` |
+| `next_connection_id()` | `ConnectionId::next()` |
+| `RequestHead` in handlers, layers and routers | `RequestMessage`. `req.http1()` gives the head for `AcceptPolicy::upgrade`, and `None` on HTTP/2 |
+| `Reply::stream(response, ..)`, `reader`, `writer`, `chunks` | They take a `Head` or a status, which has no body to lose |
+| `Reply::takeover(response, ..)`, `session`, `upgrade` | They take the `Response<Handoff>` of `Upgrade::into_parts` or `Response::switching_protocols` |
+| `Context::wait(&mpsc::Receiver, ..)` | `Context::wait(&ReplyReceiver, ..)`, from `blocking::reply_channel()` |
+| `Concurrency::with_queue(..)` | `Concurrency::new(parallel).queue(waiting, timeout)` |
+| `Config::idle_buffer_timeout` | Gone. Buffers above `idle_buffer_bytes`, now 1 KiB, go as soon as the connection waits |
+| `headers::bearer` as text, `Basic` with public fields | `Bearer` and `Basic`, with `matches`, `password_matches` and `expose`. `headers::require_bearer` does the whole check |
+| `headers::session(..)`, `sse::event(..)`, `files::embedded(..)` | `SessionCookie::new(..)?.encode(..)`, `sse::Event::new(..)`, `files::Embedded::new(..)?.serve(..)` |
+| `Directory::serve` with the media type as text | `files::ContentType::new(..)?` |
+| `Part::data()` as a `Vec` | A `&[u8]` |
+| `FailureCause::Malformed`, `OverLimit`, and the same of `BodyError` | `Peer`, with the `HttpRule` |
+| `ContentError` as a struct | An enum by format, with the `position()` in JSON |
+| `forwarded::client_ip(..)` | A `Policy` of `forwarded`, and `resolve` |
+| `RouteError` with a text | `RouteProblem` |
+| `Reply` in the rules of `stub` | `stub::Script`, and `finish` with a `Verification` |
+
+- Connections of `blocking::Server` that rest, or whose handler waits, cost no CPU. Each woke 10 or 200 times a second.
+- An idle connection of the web servers takes up 6 to 10 KB, where it took 46 to 73 KB. The Tokio server no longer keeps a second descriptor for each connection.
+- Large uploads are read in larger pieces, forms are searched many times faster, and pieces of a body that are ready go out together.
+- `web::Reply::write_timeout` sets the time for one reply. `App::exchange_into`, `Request::replace_content`, `BodyFilter::flush`, `Reply::promised`, `Request::http2_scheme` and
+  `EncoderPool` are new, and so are `try_blocking_route`, `try_sync_route` and `try_collected_route`, which return an error and do not panic.
+- `blocking::serve_connection` can be stopped by a `StopToken` in `blocking::Config::stop`, as a listener is.
+- With `OnDisconnect::EndReply` the end of a client's input on HTTP/2 ends only the streams whose reply waits for its source.
+- A connection that is aborted before it is accepted no longer makes its listener pause. A blocking server that is dropped marks its stop, and a malformed body stays a 400 if its time runs out.
+- An application error that only looks like a cancellation of the server is reported as the application's. A request that a panic elsewhere cuts off is reported.
+
+### straumr-ws
+
+| Before | Now |
+|---|---|
+| `ClientHandshake::template()` as a `ClientHandshake` | `ClientOptions`, the reusable settings. `ClientHandshake::try_new()` makes a single challenge |
+| `Dialer::with_tls(policy)` | `with_connector(Arc::new(Direct(policy)))`, or `with_direct_tls(policy)?`, which checks it |
+| `blocking::connect_over(stream, .., deadline)` | `connect_until` over `blocking::Untimed(stream)`, with a `Cutoff` |
+| A `Deadline` for `accept_until` and `connect_until` | A `&Cutoff` in both drivers, whose clock they keep |
+| `WsError` from `send`, `close` and the like of `Connection` | `SendRefusal`: nothing was queued, and the connection goes on |
+| `WsError::close_code()` as an `Option` | Always a code, since only a failed connection has a `WsError` |
+| `Received::Control(message)` | `Ping`, `Pong` and `Close` |
+| `CallRefusal` | `SendRefusal`, `ValueError`, `EncodeError` and `DecodeError` |
+| `CloseFrame { code, reason }` | `CloseFrame::new(code, reason)?` |
+| `accepted.handshake` | `Negotiated`, with `selected_protocol()` |
+| `Connection::id()` and `AcceptPolicy::upgrade(.., u64)` | `ConnectionId`, and an `Option` of it |
+| `DialError::Timeout` | `ConnectorTimeout`, `UpgradeTimeout` |
+| `RequestRefusal::UnexpectedBody` for bad framing | `RequestRefusal::HttpHead` |
+| `shutdown_with(\|stream\| ..)` | The closure is also told which confirmation of the end is needed |
+| `Event::to_message()` as an `Option` | A `Result`, since memory can be short |
+
+- `Error::interruption()` says why a blocking call came back early and what to call next. After an interrupted `send` that had queued its message that is `flush`.
+- `feed` queues a message and `send` flushes it as well, in both drivers. They take a `Message`, a `PreparedMessage` or a fragment.
+- An empty list for `OriginPolicy::allow` is refused, and so is one of subprotocols on a server.
+- The timers no longer fire up to a millisecond early. A panic of a stream or a clock in a blocking call ends the connection, as it does on Tokio.
+- After both Close frames a TLS peer may leave without `close_notify`. A blocking driver whose stream does nothing but interrupt it returns `deferred()`.
+- The feature `dial` brings in the feature `connector` of **straumr-http** alone.
+
+### straumr-proxy
+
+| Before | Now |
+|---|---|
+| `Error` | `ConfigError` and `InvalidInput` for settings, `LookupError`, `HandshakeError`, `RouteError`, and `ConnectFailure` for how the whole attempt ended |
+| `ConnectError::error()` as an `Error` | A `ConnectFailure`. A failed route has a `RouteError` |
+| `Error::Timeout` | `RouteError::Timeout`, with the step and whose limit it was, `LookupTimeout` and `BeforeNextRoute` |
+| `Error::NotReady` of `drive` | `Ok(Progress::NotReady(error))`, also if the stream put the call off |
+| `Limits::new(a, b, c)` | `Limits::new(HandshakeBudget { head_bytes, total_bytes, login_requests })` |
+| `SystemSettings` as a struct | `SystemRules`. `SystemSettings` is `Configured` or `Unreadable` |
+| `SystemSettings::auto_detect` as a flag | `SystemRules::discovery`, a `Discovery` |
+| `ProxySlot::Proxies`, `Unreadable` | `Unset`, `Set` and `Invalid` |
+| `MacOsSettingsFailure` | `NativeSettingsFailure` |
+| `LoginProvider::wants`, `uses_credentials` | `select`, which gives a `LoginIdentity` |
+| `Exchange::step` | `initial`, `respond` and `finish`, with a `LoginOutput` |
+| `Lookup::asking()`, `Dial::trying(all_tried)` of a `Network` | They wrap the work: `lookup.asking(query)`, `dial.trying(coverage, connection)`. Return `Looking::local` or `Dialling::local` around it |
+| `Bypass::skipped()` as texts | `SkippedBypass`, with index and reason |
+| `validate_with_settings()` as a list | The list, and the result of the read |
+
+- `ProxyConnector::clear_refusal(&proxy)` forgets one login. `AuthenticationRejected`, `HeaderRejected` and `ExchangeRejected` tell a refused password from a refused header or exchange. A
+  malformed login in a proxy URL is `InvalidInput::ProxyLogin`.
+- `Proxy::with_header` refuses a SOCKS proxy. It took the field and never sent it, a `Proxy-Authorization` among them.
+- `PacScriptTuning::inputs` gives a script its dates, names and addresses from somewhere else, as a test wants them.
+- `HttpConnector::check_route` checks the way of a request ahead of it, and `Resolver::invalidate_network` forgets scripts and names after a change of network.
+- `Bypass`: labels outside ASCII match in entries with wildcards. `<-loopback>` in the exceptions of the system has no effect.
+- An address that the connector gave up on itself does not mark a proxy as down. A failure of this side is no failure of the proxy.
+- With one active profile NetworkManager is asked twice and not three times. A connection that is used again no longer prepares a lookup.
+- An asynchronous lookup could wait for ever if all threads of the pool that it shared waited for one. A settings reader that asks its own resolver fails at once.
+- The feature `http-connector` no longer brings in the pooled client. `pac` does.
+
+### straumr-sftp
+
+| Before | Now |
+|---|---|
+| `SshConfig::new(host)`, `user`, `option`, `inherit_env`, `environment` | They check what they get and return a `Result` |
+| `.user("partner").auth(Auth::Password("secret".into()))` | `.auth(Auth::Password(User::new("partner")?, Secret::password("secret")?.into()))` |
+| `SshConfig::askpass(program)` | `AnswerSource::Helper(program)` in `Auth` |
+| `SshConfig::port(22)` | `Port::new(22)` |
+| `u64` for sizes and positions | `ByteCount` and `Offset`, `UnixSeconds` for times |
+| `UploadOptions::exclusive`, `fsync` | `overwrite: Overwrite::Exclusive`, `durability: Durability::Fsync` |
+| `DownloadOptions::allow_changes` | `changes: ChangePolicy::Allow` |
+| `UploadCheckpoint::resume(path, offset, created)` | `Provenance::MadeByThisUpload` or `Unknown` in place of the flag |
+| `Attrs` to set attributes | `AttrPatch`. One made from `Attrs` leaves out the size, so that a copy cannot cut another file |
+| `Handle` | `FileHandle` and `DirHandle` |
+| Fields of `Failure` for the process | `failure.process`, a `ProcessReport` |
+| `Error::TimedOut` with a text | `limit`, an `Expired`, and the `failure` |
+
+- `Error::metadata` gives what a log may have without paths and the words of `ssh`. `close_with_report` has the exit of the process. Every failure is reported before its caller has the error.
+- All places for child processes in use is `Error::WorkerCapacity`. A wrong setting has no session and no `SftpEnded` on Tokio either.
+- The built-in askpass answers for the host that `ssh` asks about, also with `HostKeyAlias`, `HostName` or an IPv6 address in another form. What OpenSSH 10.7 says is understood.
+- On Linux a closing session waits for a descriptor of its process. It asked again every 50 ms, or was woken by the end of any process.
+- `download_file` cuts a local file only if it is longer than the checkpoint, so ext4 no longer writes each new file as it is closed.
+- The Tokio driver looks for the end of the connection before each call, so a change to a server that has hung up is no longer `Error::Unconfirmed`.
+- `LocalPath::create_new` and `create_new_in` make a file for a download without following links.
 
 ## 0.0.2 - 2026-12-28
 
