@@ -63,7 +63,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TlsStream<S> {
     pub async fn new_async_on(
         io: S,
         conn: Connection,
-        clock: &dyn straumr_time::Clock,
+        clock: &dyn straumr_base::time::Clock,
     ) -> Result<Self, StreamError> {
         Self::handshake_on::<Tokio>(io, conn, clock)
             .await
@@ -103,6 +103,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for TlsStream<S> {
         self.get_mut()
             .attempt_end::<Tokio>(cx)
             .into_poll()
-            .map(|result| result.and_then(straumr_time::Delivery::reported))
+            .map(|result| result.and_then(straumr_host::Delivery::reported))
     }
 }

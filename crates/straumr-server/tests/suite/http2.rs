@@ -90,7 +90,7 @@ impl Setup {
     /// One connection has work until the drain expires. These cases use the
     /// system clock, including when AskedClock counts the reads.
     fn expire_after(&mut self, timeout: Duration) {
-        self.admission.drain_timeout = straumr_time::Timeout::After(timeout);
+        self.admission.drain_timeout = straumr_base::time::Timeout::After(timeout);
         self.expect_expiry = true;
     }
 }
@@ -586,7 +586,7 @@ fn the_scheme_reaches_the_app_beside_the_transport() {
 fn a_nested_deadline_uses_the_http2_driver_even_after_request_replacement() {
     everywhere(|at| {
         let mut inner = App::default();
-        inner.request_timeout(straumr_time::Timeout::After(Duration::ZERO));
+        inner.request_timeout(straumr_base::time::Timeout::After(Duration::ZERO));
         let inner = Arc::new(inner);
         let mut outer = App::default();
         outer.layer(|_, next| async move {
@@ -733,7 +733,7 @@ fn endless() -> (App, Arc<AtomicUsize>, Arc<AtomicUsize>) {
 fn a_late_head_ends_no_other_request() {
     everywhere(|at| {
         let server = start_with(at, app(), |setup| {
-            setup.config.exchange.head_timeouts.head = straumr_time::Timeout::After(MOMENT);
+            setup.config.exchange.head_timeouts.head = straumr_base::time::Timeout::After(MOMENT);
         });
         let mut client = server.client();
         let call = client.post("/collect");
@@ -1041,8 +1041,8 @@ fn a_quiet_event_stream_has_heartbeats_and_a_silent_source_ends() {
             Reply::stream(FinalStatus::OK, None, Never)
         });
         let server = start_with(at, app, |setup| {
-            setup.config.silence = straumr_time::Timeout::After(MOMENT * 2);
-            setup.config.heartbeat = straumr_time::Timeout::After(
+            setup.config.silence = straumr_base::time::Timeout::After(MOMENT * 2);
+            setup.config.heartbeat = straumr_base::time::Timeout::After(
                 straumr_server::NonZeroDuration::new(MOMENT / 4).unwrap(),
             );
         });
@@ -1077,7 +1077,7 @@ impl futures_lite::AsyncRead for Never {
 fn an_upload_that_stops_has_a_time() {
     everywhere(|at| {
         let server = start_with(at, app(), |setup| {
-            setup.config.upload_timeout = straumr_time::Timeout::After(MOMENT);
+            setup.config.upload_timeout = straumr_base::time::Timeout::After(MOMENT);
         });
         let mut client = server.client();
         let post = client.post("/collect");

@@ -7,8 +7,9 @@ use crate::{
     client::AnswerError, reports::Report,
 };
 use std::{convert::Infallible, io, time::Duration};
+use straumr_base::time::{Deadline, Reading};
+use straumr_host::LAST_ANSWER_TIME;
 use straumr_http_core::RefusalDrain;
-use straumr_time::{Deadline, LAST_ANSWER_TIME, Reading};
 
 mod execute;
 #[cfg(any(feature = "dial", feature = "tokio"))]
@@ -164,7 +165,7 @@ impl Client {
                 .earlier(Deadline::after(now, LAST_ANSWER_TIME))
                 .unwrap_or(Deadline::At(now)),
             op,
-            error: straumr_time::over(error),
+            error: straumr_host::over(error),
         };
     }
     fn failure(&mut self, now: Reading, whole: Deadline) -> AnswerError {
@@ -438,7 +439,7 @@ pub(crate) fn check_cap() {
         };
         assert_eq!(
             end.left(clock.time()).expect("one driver clock"),
-            straumr_time::Remaining::For(Duration::from_secs(limit.min(3)))
+            straumr_base::time::Remaining::For(Duration::from_secs(limit.min(3)))
         );
     }
 }

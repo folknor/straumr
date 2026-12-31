@@ -35,8 +35,9 @@ use std::time::Duration;
 use std::time::Instant;
 use straumr_base::{RankedGuard, Signal};
 
+use straumr_base::time::{Clock, Deadline};
 use straumr_host::process::{Next, ProcessEnd, Supervised, blocking};
-use straumr_time::{Clock, Deadline, Sleeper, SystemClock, Watched};
+use straumr_host::{Sleeper, SystemClock, Watched};
 
 use super::{Launch, Prepared, connect_expired};
 use crate::api::shared_methods;
@@ -542,7 +543,7 @@ impl Pipes {
             batch: Batch::default(),
             sleeper: Sleeper::new(
                 Arc::clone(&shared),
-                straumr_time::BlockingClock::require(clock),
+                straumr_host::BlockingClock::require(clock),
             ),
             shared,
             process: None,
@@ -654,16 +655,16 @@ impl Pipes {
     /// The caller clears `news` and looks at the state under one lock, so
     /// whatever changes after that look ends this wait. Before anything else it has
     /// the sleeper begin, so a wake of the clock does as well.
-    fn wait(&mut self, deadline: Deadline, cap: straumr_time::Timeout) {
+    fn wait(&mut self, deadline: Deadline, cap: straumr_base::time::Timeout) {
         // real-time: a pause between two looks at a process, which knows no other.
         let cap = match cap {
-            straumr_time::Timeout::Off => None,
+            straumr_base::time::Timeout::Off => None,
             // real-time: child process polling uses the host clock.
-            straumr_time::Timeout::After(span) => Some(Instant::now() + span),
+            straumr_base::time::Timeout::After(span) => Some(Instant::now() + span),
         };
         let _late = self
             .sleeper
-            .sleep(deadline, cap.map(straumr_time::SystemWake::at), |state| {
+            .sleep(deadline, cap.map(straumr_host::SystemWake::at), |state| {
                 !state.news
             });
     }
@@ -685,7 +686,7 @@ impl Pipes {
             {
                 return Ok(());
             }
-            self.wait(deadline, straumr_time::Timeout::Off);
+            self.wait(deadline, straumr_base::time::Timeout::Off);
         }
     }
 
@@ -721,7 +722,7 @@ impl Pipes {
             if gone {
                 break;
             }
-            self.wait(deadline, straumr_time::Timeout::Off);
+            self.wait(deadline, straumr_base::time::Timeout::Off);
         }
         Ok(self.wait_for_process(deadline, |_| crate::process::WaitFor::Exit))
     }
@@ -767,7 +768,10 @@ impl Pipes {
             |pipes, delay| {
                 pipes.wait(
                     deadline,
-                    delay.map_or(straumr_time::Timeout::Off, straumr_time::Timeout::After),
+                    delay.map_or(
+                        straumr_base::time::Timeout::Off,
+                        straumr_base::time::Timeout::After,
+                    ),
                 );
                 std::ops::ControlFlow::Continue(())
             },
@@ -825,7 +829,7 @@ impl Transport for Pipes {
             .unwrap_or_default()
     }
 
-    fn now(&self) -> straumr_time::Reading {
+    fn now(&self) -> straumr_base::time::Reading {
         self.sleeper.now()
     }
 
@@ -914,14 +918,14 @@ impl Transport for Pipes {
 fn begin(options: &SessionOptions) -> Result<(Arc<dyn Clock>, Deadline)> {
     let clock = options.clock.clone();
     let clock = clock.unwrap_or_else(|| Arc::new(SystemClock));
-    if !straumr_time::BlockingClock::supports(clock.as_ref()) {
+    if !straumr_host::BlockingClock::supports(clock.as_ref()) {
         return Err(Error::config(
             crate::Setting::Clock,
             crate::SettingFault::BlockingClock,
         ));
     }
     let deadline = Deadline::after(
-        straumr_time::now(clock.as_ref()),
+        straumr_base::time::now(clock.as_ref()),
         options.connect_timeout.get(),
     );
     Ok((clock, deadline))

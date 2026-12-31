@@ -9,9 +9,10 @@ use std::{
     net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs},
     time::{Duration, Instant},
 };
+use straumr_base::time::Timeout;
+use straumr_base::time::{Deadline, Reading, Remaining};
+use straumr_host::{TimedSocket, sockets};
 use straumr_test_wait::patience;
-use straumr_time::Timeout;
-use straumr_time::{Deadline, Reading, Remaining, TimedSocket, sockets};
 
 /// A connected socket for tests, whose timeouts can be set at any time.
 ///
@@ -34,7 +35,7 @@ pub struct Peer<S = TcpStream>(TimedSocket<S>);
 mod family {
     use super::*;
 
-    pub trait Family: straumr_time::Socket + Sized {
+    pub trait Family: straumr_host::Socket + Sized {
         fn try_clone(&self) -> io::Result<Self>;
     }
     macro_rules! family {
@@ -166,7 +167,7 @@ pub fn accept_until(listener: &TcpListener, deadline: Instant) -> io::Result<Tcp
     listener.set_nonblocking(true)?;
     next_client(
         listener,
-        Deadline::At(straumr_time::TimeBase::System.reading(deadline)),
+        Deadline::At(straumr_base::time::TimeBase::System.reading(deadline)),
     )?
     .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "test peer did not connect"))
 }
@@ -264,13 +265,13 @@ impl Peer {
         let end = self
             .0
             .read_timeout()
-            .starting(straumr_time::Reading::system());
+            .starting(straumr_base::time::Reading::system());
         loop {
             // Before the look, so that there is one after the end.
             let left = end
-                .left(straumr_time::Reading::system())
+                .left(straumr_base::time::Reading::system())
                 .expect("one peer clock")
-                .capped(straumr_time::MAX_WAIT);
+                .capped(straumr_base::time::MAX_WAIT);
             match sockets::at_once(|| socket.peek(buf)) {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock && !left.is_zero() => {}
                 result => return result,
@@ -292,13 +293,13 @@ impl Peer {
     }
 }
 
-impl<S: straumr_time::Socket> Read for Peer<S> {
+impl<S: straumr_host::Socket> Read for Peer<S> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.0.read(buf)
     }
 }
 
-impl<S: straumr_time::Socket> Write for Peer<S> {
+impl<S: straumr_host::Socket> Write for Peer<S> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         self.0.write(data)
     }

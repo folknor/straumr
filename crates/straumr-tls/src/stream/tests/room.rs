@@ -1,6 +1,6 @@
 //! A blocking read while the output has no room.
 use super::*;
-use straumr_time::{Bound, Exchanged, Operation, Step, exchange, without_waiting};
+use straumr_host::{Bound, Exchanged, Operation, Step, exchange, without_waiting};
 
 #[test]
 fn deferred_calls_leave_both_directions_open() {
@@ -8,7 +8,7 @@ fn deferred_calls_leave_both_directions_open() {
     stream.get_mut().say(b"answer");
     stream.get_mut().cues(READ, [(1, Cue::Deferred)]);
     let mut buf = [0; 6];
-    assert!(straumr_time::is_deferred(
+    assert!(straumr_host::is_deferred(
         &stream.read(&mut buf).unwrap_err()
     ));
     stream.read_exact(&mut buf).unwrap();
@@ -18,7 +18,7 @@ fn deferred_calls_leave_both_directions_open() {
     assert_eq!(stream.write(b"once").unwrap(), 4);
     stream.get_mut().room = usize::MAX;
     stream.get_mut().cues(WRITE, [(1, Cue::Deferred)]);
-    assert!(straumr_time::is_deferred(&stream.flush().unwrap_err()));
+    assert!(straumr_host::is_deferred(&stream.flush().unwrap_err()));
     stream.flush().unwrap();
     assert_eq!(stream.get_mut().peer.recv(), b"once");
 }
@@ -109,7 +109,7 @@ fn a_read_for_a_stream_without_room_does_not_wait() {
     stream.get_mut().waited = [0; 2];
     stream.get_mut().room_after_read = Some(usize::MAX);
     let reads = stream.get_ref().reads;
-    let read = straumr_time::without_waiting(&above, || kind(stream.read(&mut [0])));
+    let read = straumr_host::without_waiting(&above, || kind(stream.read(&mut [0])));
     assert_eq!(read, Some(ErrorKind::WouldBlock));
     assert_eq!(stream.get_ref().reads, reads + 2, "it looked again");
     assert!(!stream.output_owed());
@@ -179,12 +179,12 @@ fn a_panic_in_a_read_without_room_leaves_no_wait_suspended() {
 /// It is over in ten seconds.
 fn bound(pipe: &Pipe) -> Bound {
     Bound {
-        cutoff: straumr_time::Cutoff::from_engine(
+        cutoff: straumr_base::time::Cutoff::from_engine(
             pipe.clock.handle(),
             Deadline::after(pipe.clock.time(), Duration::from_secs(10)),
         ),
-        write: straumr_time::WritePolicy::FinalAttempt,
-        transport: straumr_time::TransportTimeout::Keep,
+        write: straumr_host::WritePolicy::FinalAttempt,
+        transport: straumr_host::TransportTimeout::Keep,
     }
 }
 

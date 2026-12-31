@@ -21,8 +21,8 @@ version, and none has to work with one.
 - What is `#[doc(hidden)]` is for the siblings, or for the expansion of a macro. Used
   directly it promises nothing from one release to the next, a patch release included.
 - Releases that Cargo counts as incompatible can still be in one program side by side. Each
-  has its own types, its own observer in `straumr-diagnostics`, connection numbers in `straumr-base`, and its own state
-  of a thread in `straumr-time`.
+  has its own types, its own observer in `straumr-diagnostics`, connection numbers in `straumr-base`, and its own timer keeper
+  and child reaper in `straumr-host`.
 - The price is that the family is updated as a whole. Within one minor version, a requirement of
   somebody else's on exactly one version of any of the crates holds the others there too. A crate
   is out of reach for new lockfiles as soon as a sibling that it needs is yanked. And while a

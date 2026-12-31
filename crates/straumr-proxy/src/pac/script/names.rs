@@ -13,8 +13,8 @@ use std::{
     net::IpAddr,
     sync::Arc,
 };
-use straumr_time::Cutoff;
-use straumr_time::Reading;
+use straumr_base::time::Cutoff;
+use straumr_base::time::Reading;
 
 pub(super) mod system;
 use system::{Found, Unresolved};
@@ -141,9 +141,11 @@ impl Names {
         }
     }
 
-    fn refresh(&mut self, now: Reading, ttl: straumr_time::Timeout) {
+    fn refresh(&mut self, now: Reading, ttl: straumr_base::time::Timeout) {
         self.harvest();
-        let pause = ttl.min(straumr_time::Timeout::After(limits::UNKNOWN_NAME_PAUSE));
+        let pause = ttl.min(straumr_base::time::Timeout::After(
+            limits::UNKNOWN_NAME_PAUSE,
+        ));
         let old = self.entries.iter().filter(|(_, entry)| {
             let (at, lasts) = match entry {
                 Entry::Known(at, _) => (at, ttl),
@@ -151,7 +153,7 @@ impl Names {
                 Entry::Asked(_) => return false,
             };
             now.saturating_duration_since(*at)
-                .is_none_or(|age| straumr_time::Timeout::After(age) >= lasts)
+                .is_none_or(|age| straumr_base::time::Timeout::After(age) >= lasts)
         });
         let old: Vec<_> = old.map(|(host, _)| host.clone()).collect();
         for host in old {
@@ -219,7 +221,7 @@ impl Names {
 pub(super) fn contradict_the_load() -> bool {
     let runtime = RUNTIME.with_borrow(Runtime::clone);
     // Not while the names are borrowed: it is code of others.
-    let now = straumr_time::now(runtime.clock.as_ref());
+    let now = straumr_base::time::now(runtime.clock.as_ref());
     NAMES.with_borrow_mut(|names| {
         names.refresh(now, runtime.tuning.dns_ttl);
         names.stale
@@ -248,7 +250,7 @@ pub(super) fn resolve(host: &str) -> Result<Vec<IpAddr>, Refused> {
     }
     let runtime = RUNTIME.with_borrow(Runtime::clone);
     // Not while the names are borrowed, for this and the wait run code of others.
-    let now = straumr_time::now(runtime.clock.as_ref());
+    let now = straumr_base::time::now(runtime.clock.as_ref());
     let known = NAMES.with_borrow_mut(|names| {
         names.refresh(now, runtime.tuning.dns_ttl);
         names.known(host).map(<[IpAddr]>::to_vec)
@@ -373,7 +375,7 @@ fn ask(host: &str, deadline: &Cutoff, runtime: &Runtime) -> Result<Asked, Lack> 
                 Ok(list)
             }
         });
-        (straumr_time::now(runtime.clock.as_ref()), answer)
+        (straumr_base::time::now(runtime.clock.as_ref()), answer)
     });
     match lookup {
         Ok(lookup) => Ok(Asked { until, lookup }),

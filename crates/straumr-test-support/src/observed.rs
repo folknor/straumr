@@ -87,11 +87,11 @@ pub fn observed_as<E: straumr_diagnostics::Report + Copy, T>(
 mod tests {
     use super::*;
     use straumr_diagnostics::report;
-    use straumr_time::telemetry::Event::{
+    use straumr_host::telemetry::Event::{
         TimerFallback as One, TimerKeeperExited as Two, TimerRecovered,
     };
     #[allow(non_upper_case_globals, reason = "the third test report")]
-    const Three: straumr_time::telemetry::Event = TimerRecovered {
+    const Three: straumr_host::telemetry::Event = TimerRecovered {
         after: std::time::Duration::ZERO,
     };
 

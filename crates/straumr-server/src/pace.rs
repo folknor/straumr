@@ -1,7 +1,7 @@
 //! How fast a peer has to go on, whichever way the bytes go.
 use crate::{UploadLimit, exchange::BLOCK, time::Deadline};
 use std::time::Duration;
-use straumr_time::{Reading, Timeout};
+use straumr_base::time::{Reading, Timeout};
 
 /// The time a peer has for each [`BLOCK`] bytes. It is counted only while the peer is what is
 /// waited for, and starts again with every block. Bytes beyond a block count towards the next.

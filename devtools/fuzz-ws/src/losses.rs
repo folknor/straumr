@@ -31,7 +31,7 @@ use crate::{
 
 const IDLE: u64 = 30_000;
 const CLOSE: u64 = 5_000;
-/// `straumr_time::LAST_ANSWER_TIME`.
+/// `straumr_host::LAST_ANSWER_TIME`.
 const ANSWER: u64 = 1_000;
 /// The dialled stream's own.
 const READ_TIMEOUT: u64 = 700;
@@ -47,7 +47,7 @@ fn keepalive() -> Keepalive {
     Keepalive::new()
         .with_idle_timeout(ms(IDLE))
         .with_close_timeout(ms(CLOSE))
-        .with_message_timeout(straumr_time::Timeout::Off)
+        .with_message_timeout(straumr_base::time::Timeout::Off)
 }
 
 /// How something ended, without what cannot be compared.
@@ -213,7 +213,7 @@ impl Dialled<'_> {
         loop {
             straumr_fuzz_engine::turn();
             match &result {
-                Err(error @ Error::Io(e)) if straumr_time::is_deferred(e) => {
+                Err(error @ Error::Io(e)) if straumr_host::is_deferred(e) => {
                     assert_eq!(
                         error.interruption(),
                         Some(straumr_ws::Interruption {
@@ -467,7 +467,7 @@ fn output_lost(calls: &[Call]) -> Option<usize> {
 /// Whether an error of this kind says that the peer has left, which nobody is told once both Closes
 /// are through.
 fn leaves(kind: io::ErrorKind) -> bool {
-    straumr_time::departed(&kind.into())
+    straumr_host::departed(&kind.into())
 }
 
 /// All that is known behind a run.
@@ -1191,11 +1191,11 @@ fn run(data: &[u8], marks: &mut Marks, dialled: bool) {
         let clock = Arc::<Virtual>::clone(&clock);
         let mut socket = crate::drivers::open(line.clone(), clock, keepalive());
         let stream = socket.get_mut();
-        stream.set_write_timeout(straumr_time::Timeout::After(ms(WRITE_TIMEOUT)));
+        stream.set_write_timeout(straumr_base::time::Timeout::After(ms(WRITE_TIMEOUT)));
         stream.set_read_timeout(if plan.timeout {
             ms(READ_TIMEOUT).into()
         } else {
-            straumr_time::Timeout::Off
+            straumr_base::time::Timeout::Off
         });
         futures_lite::future::block_on(application(&log, Dialled(socket, marks), plan, waits));
     } else {

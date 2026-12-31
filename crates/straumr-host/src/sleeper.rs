@@ -1,5 +1,5 @@
 //! A thread that sleeps until it is woken or a time comes, by whatever clock.
-use crate::{BlockingClock, Deadline, SystemWake, Timer, locks::AloneLock};
+use crate::{BlockingClock, SystemWake, Timer, locks::AloneLock};
 #[cfg(test)]
 use std::time::Instant;
 use std::{
@@ -10,6 +10,7 @@ use std::{
     },
     task::{Wake, Waker},
 };
+use straumr_base::time::Deadline;
 use straumr_base::{RankedGuard, Signal};
 
 /// Something under a lock that threads wait for a change of. A [`Sleeper`] is one of them.
@@ -35,7 +36,7 @@ impl<W: Watched> Watched for Arc<W> {
 }
 
 /// A thread that sleeps until something [`Watched`] changes, its [`waker`](Self::waker) is woken
-/// or a time on a [`crate::Clock`] comes. The clock does not have to keep the system's time.
+/// or a time on a [`straumr_base::time::Clock`] comes. The clock does not have to keep the system's time.
 ///
 /// Each has a mark of its own for its wakes, so none takes that of another, and a wake that comes
 /// before the sleep is not lost. It leaves the token of `std::thread::park` alone, which any code
@@ -46,17 +47,18 @@ impl<W: Watched> Watched for Arc<W> {
 ///
 /// ```
 /// use std::{sync::{Arc, atomic::{AtomicBool, Ordering}}, time::Duration};
-/// use straumr_time::{Clock, Deadline, Sleeper, SystemClock};
+/// use straumr_base::time::{Clock, Deadline};
+/// use straumr_host::{Sleeper, SystemClock};
 ///
 /// let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-/// let mut sleeper = Sleeper::alone(straumr_time::BlockingClock::require(Arc::clone(&clock)));
+/// let mut sleeper = Sleeper::alone(straumr_host::BlockingClock::require(Arc::clone(&clock)));
 /// let (waker, done) = (sleeper.waker(), Arc::new(AtomicBool::new(false)));
 /// let does = Arc::clone(&done);
 /// std::thread::spawn(move || {
 ///     does.store(true, Ordering::Release);
 ///     waker.wake();
 /// });
-/// let end = Deadline::after(straumr_time::now(&*clock), Duration::from_secs(60));
+/// let end = Deadline::after(straumr_base::time::now(&*clock), Duration::from_secs(60));
 /// loop {
 ///     sleeper.begin();
 ///     if done.load(Ordering::Acquire) {
@@ -146,7 +148,7 @@ impl<W: Watched> Sleeper<W> {
 
     /// By the clock of this sleeper.
     #[must_use]
-    pub fn now(&self) -> crate::Reading {
+    pub fn now(&self) -> straumr_base::time::Reading {
         self.timer.now()
     }
 
@@ -238,23 +240,24 @@ impl Sleeper<Alone> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Clock, Sleep, SystemClock};
+    use crate::SystemClock;
     use std::{
         sync::{Mutex, mpsc},
         thread,
         time::Duration,
     };
+    use straumr_base::time::{Clock, Sleep};
     use straumr_test_wait::{patience, watched};
 
     const HOUR: Duration = Duration::from_secs(3600);
 
     /// Moved by hand. It keeps every waker for good, and wakes under its lock.
     #[derive(Clone)]
-    struct Hand(Arc<crate::TimeSource<Mutex<State>>>);
+    struct Hand(Arc<straumr_base::time::TimeSource<Mutex<State>>>);
     type State = (Instant, Vec<Waker>);
     impl Hand {
         fn new() -> Self {
-            Self(Arc::new(crate::TimeSource::new(Mutex::new((
+            Self(Arc::new(straumr_base::time::TimeSource::new(Mutex::new((
                 Instant::now(),
                 Vec::new(),
             )))))
@@ -269,7 +272,7 @@ mod tests {
         }
     }
     impl Clock for Hand {
-        fn base(&self) -> crate::TimeBase {
+        fn base(&self) -> straumr_base::time::TimeBase {
             self.0.base()
         }
         fn now(&self) -> Instant {

@@ -73,7 +73,7 @@ mod tests {
     #[test]
     fn socket_setup_uses_the_http_list_for_its_cause() {
         let cause = io::Error::other(crate::InvalidOrigin::Credentials);
-        let error = straumr_time::sockets::Stage::Nonblocking
+        let error = straumr_host::sockets::Stage::Nonblocking
             .check::<()>(Err(cause))
             .unwrap_err();
         let text = format!("{:?}", SafeDebug(&error));
@@ -97,7 +97,7 @@ mod tests {
         }
         // A socket that a timeout has ended has another kind, and still says so.
         for error in [foreign(), io::ErrorKind::TimedOut.into()] {
-            let shown = format!("{:?}", SafeDebug(&straumr_time::over(error)));
+            let shown = format!("{:?}", SafeDebug(&straumr_host::over(error)));
             assert!(!shown.contains(MARKER), "{shown}");
             assert!(shown.contains("TimedOut"), "{shown}");
         }

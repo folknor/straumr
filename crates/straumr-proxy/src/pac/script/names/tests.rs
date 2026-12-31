@@ -5,8 +5,8 @@ use futures_lite::future::block_on;
 use std::sync::{Mutex, atomic::AtomicBool, atomic::AtomicUsize, atomic::Ordering::SeqCst, mpsc};
 #[cfg(test)]
 use std::time::Duration;
+use straumr_base::time::Timeout;
 use straumr_test_support::{HandClock, eventually};
-use straumr_time::Timeout;
 
 const SCRIPT_TIME: Duration = Duration::from_secs(60);
 const OFFICE: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 7));
@@ -229,7 +229,7 @@ fn an_answer_that_was_read_contradicts_the_load() {
 fn a_reply_that_is_too_late_is_drained() {
     use super::super::worker::{deliver, receive};
     let (to, from) = async_channel::bounded(1);
-    let past = Cutoff::after(Arc::new(straumr_time::SystemClock), Duration::ZERO);
+    let past = Cutoff::after(Arc::new(straumr_host::SystemClock), Duration::ZERO);
     let (answer, events) = gather(|| receive::<()>(&past, &from));
     assert!(matches!(answer, Err(crate::answer::NoAnswer::Expired)) && events.is_empty());
     let event = Event::ProxyPacShortage {

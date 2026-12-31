@@ -3,7 +3,7 @@
 use super::{Driver, Socket};
 use crate::Cutoff;
 use std::{io, net::SocketAddr, time::Duration};
-use straumr_time::tcp::{Keepalive, no_family};
+use straumr_host::tcp::{Keepalive, no_family};
 #[cfg(feature = "tokio")]
 use tokio_util::compat::TokioAsyncReadCompatExt;
 
@@ -204,7 +204,7 @@ macro_rules! on_async_io {
 #[cfg(feature = "tokio")]
 macro_rules! on_tokio {
     ($stream:expr, $type:ty) => {{
-        let s = straumr_time::TokioClock::register(|| <$type>::from_std($stream))
+        let s = straumr_host::TokioClock::register(|| <$type>::from_std($stream))
             .map_err(local(Op::Register))?;
         let peer = s
             .async_io(tokio::io::Interest::WRITABLE, || settled(&(&s).into()))
@@ -217,7 +217,7 @@ pub(super) async fn connect(
     addr: SocketAddr,
     attempt: super::AddressAttempt,
     reactor: Driver,
-    keepalive: straumr_time::Timeout,
+    keepalive: straumr_base::time::Timeout,
     cutoff: Cutoff,
 ) -> Result<Socket, DialError> {
     with_a_port(&cutoff, attempt, || async move {
@@ -293,7 +293,7 @@ pub(crate) async fn connect_unix(
         #[cfg(feature = "tokio")]
         Driver::Tokio => {
             let socket = on_tokio!(stream, tokio::net::UnixStream).0;
-            Box::new(straumr_time::UnixStream::from(socket).compat())
+            Box::new(straumr_host::UnixStream::from(socket).compat())
         }
     })
 }
@@ -306,13 +306,16 @@ mod tests {
     fn a_keepalive_of_the_maximum_is_off() {
         let addr = SocketAddr::from(([127, 0, 0, 1], 1));
         for (keepalive, on) in [
-            (straumr_time::Timeout::Off, false),
-            (straumr_time::Timeout::After(Duration::ZERO), true),
+            (straumr_base::time::Timeout::Off, false),
+            (straumr_base::time::Timeout::After(Duration::ZERO), true),
             (
-                straumr_time::Timeout::After(Duration::from_secs(40_000)),
+                straumr_base::time::Timeout::After(Duration::from_secs(40_000)),
                 true,
             ),
-            (straumr_time::Timeout::After(Duration::from_secs(60)), true),
+            (
+                straumr_base::time::Timeout::After(Duration::from_secs(60)),
+                true,
+            ),
         ] {
             let socket = prepare(addr, Keepalive::new(keepalive));
             if on && !Keepalive::SUPPORTS_IDLE {
@@ -368,7 +371,7 @@ mod tests {
         ] {
             assert_eq!(class(DialError::of_system(kind.into())), expected, "{kind}");
         }
-        for &code in straumr_time::tcp::EXHAUSTED {
+        for &code in straumr_host::tcp::EXHAUSTED {
             let e = || io::Error::from_raw_os_error(code);
             assert_eq!(class(DialError::of_system(e())), "local", "{}", e());
             assert_eq!(class(DialError::from(e())), "local", "{}", e());
@@ -503,7 +506,7 @@ mod tests {
     #[test]
     fn a_socket_connected_to_itself_is_no_connection() {
         let any = SocketAddr::from(([127, 0, 0, 1], 0));
-        let socket = prepare(any, Keepalive::new(straumr_time::Timeout::Off)).unwrap();
+        let socket = prepare(any, Keepalive::new(straumr_base::time::Timeout::Off)).unwrap();
         socket.set_nonblocking(false).unwrap();
         socket.bind(&any.into()).unwrap();
         let own = socket.local_addr().unwrap();
@@ -514,10 +517,10 @@ mod tests {
         ));
         drop(socket);
         // The port is free at once, without `SO_REUSEADDR`.
-        let server = prepare(any, Keepalive::new(straumr_time::Timeout::Off)).unwrap();
+        let server = prepare(any, Keepalive::new(straumr_base::time::Timeout::Off)).unwrap();
         server.bind(&own).unwrap();
         server.listen(1).unwrap();
-        let client = prepare(any, Keepalive::new(straumr_time::Timeout::Off)).unwrap();
+        let client = prepare(any, Keepalive::new(straumr_base::time::Timeout::Off)).unwrap();
         client.set_nonblocking(false).unwrap();
         client.connect(&own).unwrap();
         assert!(check(&(&client).into(), &own).is_ok());
@@ -544,7 +547,7 @@ fn tokio_registration_needs_an_io_driver() {
     let register = || {
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         socket.set_nonblocking(true).unwrap();
-        straumr_time::TokioClock::register(|| tokio::net::UdpSocket::from_std(socket))
+        straumr_host::TokioClock::register(|| tokio::net::UdpSocket::from_std(socket))
     };
     assert!(register().is_err());
     let runtime = tokio::runtime::Builder::new_current_thread()

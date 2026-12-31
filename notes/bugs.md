@@ -78,13 +78,13 @@ the others are derived. With STR-275 the tables also get short.
 
 Too deep for a wave. The answer is spread over an `ErrorKind` and private payloads, each with a free function to find it:
 `ended_by`, `is_deferred`, `is_recalled`, `is_news_of_loss`, `Operation::cut`, `terminal_timeout`, `lasting`. Every driver picks
-the ones that its author remembered: `straumr-time/src/over.rs`, `straumr-tls/src/stream/blocking.rs`,
+the ones that its author remembered: `straumr-host/src/over.rs`, `straumr-tls/src/stream/blocking.rs`,
 `straumr-proxy/src/drive.rs`, `straumr-ws/src/error.rs`, `blocking.rs` and `driver/mod.rs`, `straumr-server/src/time.rs` and
 `tls/stream.rs`, `straumr-http/src/error.rs` and `socket/unix.rs`. The kind of a read timeout differs by stream as well:
 `TimedSocket` says `WouldBlock`, the dialled WebSocket stream and the taken-over `Stream` of the server say `TimedOut`. The case
 that ended a proxy handshake which could go on is fixed.
 
-Owner: `straumr-time`, as `pub fn verdict(error: &io::Error, during: Way) -> Verdict<'_>` with `Verdict::{AskAgainNow,
+Owner: `straumr-host`, as `pub fn verdict(error: &io::Error, during: Way) -> Verdict<'_>` with `Verdict::{AskAgainNow,
 NotNow(NotNow), LaterTurn, Recalled, NewsOfLoss, Final { ended_by }}`, matched without a wildcard, so that a new marker fails to
 compile in every driver that has not thought about it.
 

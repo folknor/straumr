@@ -166,7 +166,7 @@ impl Write for Wire {
             .map_err(|error| {
                 self.write_failed = true;
                 let error = error.into_io();
-                let kind = straumr_time::lasting(error.kind());
+                let kind = straumr_host::lasting(error.kind());
                 if kind == error.kind() {
                     error
                 } else {

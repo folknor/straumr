@@ -5,7 +5,7 @@ use super::*;
 fn a_request_that_was_answered_early_does_not_go_out() {
     for body in [&b""[..], b"abc"] {
         for (status, rest) in [(408, ""), (408, "n"), (200, "y")] {
-            let (mut p, mut call) = pumped(h1, straumr_time::Timeout::Off, Body::bytes(body));
+            let (mut p, mut call) = pumped(h1, straumr_base::time::Timeout::Off, Body::bytes(body));
             p.script.0.lock().unwrap().writes = false;
             p.run();
             p.script.0.lock().unwrap().writes = true;

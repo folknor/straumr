@@ -30,7 +30,7 @@ fn fetch(coding: &str, content: &[u8]) -> Option<(ErrorKind, ClientConnection)> 
         drop(io::copy(&mut peer, &mut io::sink()));
     });
     let client = BlockingClient::try_new(Config {
-        total_timeout: straumr_time::Timeout::After(patience()),
+        total_timeout: straumr_base::time::Timeout::After(patience()),
         ..Config::default()
     })
     .unwrap();

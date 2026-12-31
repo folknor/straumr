@@ -130,7 +130,9 @@ fn test_blocking_idle_timeout_through_read_timeout() {
         let (mut ws, _) = blocking::accept_with(stream, &policy).unwrap();
         // Not before the client's request has come, however long that takes.
         ws.get_mut()
-            .set_read_timeout(straumr_time::Timeout::After(Duration::from_millis(20)));
+            .set_read_timeout(straumr_base::time::Timeout::After(Duration::from_millis(
+                20,
+            )));
         loop {
             match ws.read() {
                 Err(e) if e.is_timeout() => {}
@@ -182,7 +184,9 @@ fn quiet_read_releases_idle_buffers() {
     let _peer = TcpStream::connect(address).unwrap();
     let mut socket =
         straumr_test_support::Peer::accept_within(&listener, straumr_test_support::patience());
-    socket.set_read_timeout(straumr_time::Timeout::After(Duration::from_millis(10)));
+    socket.set_read_timeout(straumr_base::time::Timeout::After(Duration::from_millis(
+        10,
+    )));
     let mut ws = blocking::WebSocket::from_upgraded(socket.into_timed(), &[], Connection::server());
     assert!(ws.read().unwrap_err().is_timeout());
     assert_eq!(ws.connection().memory_in_use(), 0);

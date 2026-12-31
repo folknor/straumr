@@ -9,7 +9,7 @@ use crate::{Connection, Keepalive, Limits};
 pub(crate) struct ConnectionSettings {
     pub(crate) limits: Limits,
     pub(crate) keepalive: Keepalive,
-    pub(crate) write_timeout: straumr_time::Timeout,
+    pub(crate) write_timeout: straumr_base::time::Timeout,
 }
 
 impl Default for ConnectionSettings {
@@ -23,7 +23,7 @@ impl ConnectionSettings {
         Self {
             limits: Limits::new(),
             keepalive: Keepalive::new(),
-            write_timeout: straumr_time::Timeout::Off,
+            write_timeout: straumr_base::time::Timeout::Off,
         }
     }
 

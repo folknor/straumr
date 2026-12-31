@@ -63,8 +63,9 @@ use std::{
 };
 #[cfg(test)]
 use straumr_base::nothing_locked;
+use straumr_base::time::Clock;
 use straumr_base::{RankedGuard, Signal, panics::let_go};
-use straumr_time::{Clock, Sleeper, Watched, sockets::Vain};
+use straumr_host::{Sleeper, Watched, sockets::Vain};
 
 pub(crate) struct Outbox {
     socket: Endpoint,
@@ -95,7 +96,7 @@ pub(crate) struct State {
     /// Nobody waits for the queue any more.
     over: bool,
     /// How long the peer may take nothing.
-    timeout: straumr_time::Timeout,
+    timeout: straumr_base::time::Timeout,
     /// The queue keeps its allowance until it drains.
     pace: crate::pace::Pace,
     /// Changes at a new queue or a new block, invalidating a clock
@@ -143,7 +144,7 @@ impl Outbox {
         (socket, key): (Endpoint, ConnectionKey),
         poller: &Arc<Poller>,
         limits: crate::life::Limits,
-        (limit, timeout): (usize, straumr_time::Timeout),
+        (limit, timeout): (usize, straumr_base::time::Timeout),
     ) -> Arc<Self> {
         Arc::new(Self {
             socket,
@@ -175,7 +176,7 @@ impl Outbox {
     }
 
     /// For what is queued once the queue has been empty.
-    pub fn set_timeout(&self, timeout: straumr_time::Timeout) {
+    pub fn set_timeout(&self, timeout: straumr_base::time::Timeout) {
         self.lock().timeout = timeout;
     }
 
@@ -199,7 +200,7 @@ impl Outbox {
         &self,
         mut state: RankedGuard<'_, State>,
         error: Halt,
-        now: straumr_time::Reading,
+        now: straumr_base::time::Reading,
     ) -> Halt {
         let (first, counts, lost) = self.record(&mut state, error, now);
         drop(state);
@@ -216,7 +217,7 @@ impl Outbox {
         &self,
         state: &mut State,
         error: Halt,
-        now: straumr_time::Reading,
+        now: straumr_base::time::Reading,
     ) -> (bool, Halt, Option<Halt>) {
         if let Err(earlier) = state.usable() {
             return (false, earlier, Some(error));
@@ -273,8 +274,8 @@ impl Outbox {
         self.lock().usable()
     }
 
-    pub fn now(&self) -> straumr_time::Reading {
-        straumr_time::now(self.limits.clock().as_ref())
+    pub fn now(&self) -> straumr_base::time::Reading {
+        straumr_base::time::now(self.limits.clock().as_ref())
     }
 
     /// Whether the peer has taken all that was sent and queued.
@@ -284,10 +285,10 @@ impl Outbox {
 
     /// Whether an instant of this clock is one of its own.
     pub fn keeps(&self, clock: &Arc<dyn Clock>) -> bool {
-        straumr_time::same_time(clock, self.limits.clock())
+        straumr_base::time::same_time(clock, self.limits.clock())
     }
     /// See [`Clocks::look`](crate::Clocks::look).
-    pub fn look(&self) -> straumr_time::Remaining {
+    pub fn look(&self) -> straumr_base::time::Remaining {
         crate::clock::look(self.limits.clock().as_ref())
     }
 
@@ -360,31 +361,31 @@ impl Outbox {
             if end.passed(now).unwrap_or(true) {
                 return Err(self.fail_locked(state, Halt::Budget(Budget::Write), now));
             }
-            let left = match self.offer(&mut state, 1, now) {
-                Ok(Offer::Moved | Offer::Undated) => {
-                    drop(state);
-                    self.date();
-                    vain.moved();
-                    helping = true;
-                    continue;
-                }
-                Ok(Offer::Full) if len < self.limit => return Ok(self.limit - len),
-                Ok(Offer::Full) => {
-                    // Nobody adds to it meanwhile.
-                    if moved {
-                        // Another thread may have had the room.
+            let left =
+                match self.offer(&mut state, 1, now) {
+                    Ok(Offer::Moved | Offer::Undated) => {
+                        drop(state);
+                        self.date();
                         vain.moved();
+                        helping = true;
+                        continue;
                     }
-                    let window = state
-                        .pace
-                        .end()
-                        .left(now)
-                        .unwrap_or(straumr_time::Remaining::For(std::time::Duration::ZERO));
-                    crate::time::left(end, now, Budget::Write)
-                        .and_then(|left| Ok(self.cutoff(now)?.min(window).min(left).capped(SAMPLE)))
-                }
-                Err(error) => Err(error),
-            };
+                    Ok(Offer::Full) if len < self.limit => return Ok(self.limit - len),
+                    Ok(Offer::Full) => {
+                        // Nobody adds to it meanwhile.
+                        if moved {
+                            // Another thread may have had the room.
+                            vain.moved();
+                        }
+                        let window = state.pace.end().left(now).unwrap_or(
+                            straumr_base::time::Remaining::For(std::time::Duration::ZERO),
+                        );
+                        crate::time::left(end, now, Budget::Write).and_then(|left| {
+                            Ok(self.cutoff(now)?.min(window).min(left).capped(SAMPLE))
+                        })
+                    }
+                    Err(error) => Err(error),
+                };
             let left = match left {
                 Ok(left) => left,
                 Err(error) => return Err(self.fail_locked(state, error, now)),
@@ -445,14 +446,14 @@ impl Outbox {
             let sleeper = sleeper.get_or_insert_with(|| {
                 Sleeper::new(
                     Arc::clone(self),
-                    straumr_time::BlockingClock::require(Arc::clone(self.limits.clock())),
+                    straumr_host::BlockingClock::require(Arc::clone(self.limits.clock())),
                 )
             });
             // real-time: a stop can cut the time short, and tells nobody here.
             let look = Instant::now() + SAMPLE;
             let _late = sleeper.sleep(
                 Deadline::after(now, left.timeout()),
-                Some(straumr_time::SystemWake::at(look)),
+                Some(straumr_host::SystemWake::at(look)),
                 |state| state.pumping && !state.fin && !state.over && state.failed.is_none(),
             );
             sleeper.begin();
@@ -543,17 +544,25 @@ impl Outbox {
 
     /// What is left of the time that ends the connection however fast the peer
     /// reads.
-    fn cutoff(&self, now: straumr_time::Reading) -> Result<straumr_time::Remaining, Cancelled> {
+    fn cutoff(
+        &self,
+        now: straumr_base::time::Reading,
+    ) -> Result<straumr_base::time::Remaining, Cancelled> {
         let (now, end) = self.limits.sample(|| now)?;
-        Ok(end
-            .left(now)
-            .unwrap_or(straumr_time::Remaining::For(std::time::Duration::ZERO)))
+        Ok(end.left(now).unwrap_or(straumr_base::time::Remaining::For(
+            std::time::Duration::ZERO,
+        )))
     }
 
     /// Offer the socket the queue but for the last `keep` bytes, once. There are
     /// more than that. At expiry only completing the block or emptying
     /// the queue can save it.
-    fn offer(&self, state: &mut State, keep: usize, now: straumr_time::Reading) -> Transfer<Offer> {
+    fn offer(
+        &self,
+        state: &mut State,
+        keep: usize,
+        now: straumr_base::time::Reading,
+    ) -> Transfer<Offer> {
         self.cutoff(now)?;
         let (front, _) = state.queue.as_slices();
         let front = &front[..front.len().min(state.queue.len() - keep)];
@@ -600,8 +609,8 @@ impl Stall {
     fn end(
         &mut self,
         len: usize,
-        now: straumr_time::Reading,
-        timeout: straumr_time::Timeout,
+        now: straumr_base::time::Reading,
+        timeout: straumr_base::time::Timeout,
     ) -> (Deadline, bool) {
         let first = self.0.is_none();
         let (before, pace) = self
@@ -616,7 +625,7 @@ impl Stall {
 }
 
 impl State {
-    fn sent(&mut self, n: usize, now: straumr_time::Reading) -> Transfer<()> {
+    fn sent(&mut self, n: usize, now: straumr_base::time::Reading) -> Transfer<()> {
         self.queue.drain(..n);
         let full = self.pace.moved(n);
         if self.queue.is_empty() {

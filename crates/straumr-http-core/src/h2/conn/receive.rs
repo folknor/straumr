@@ -5,7 +5,7 @@ impl<R: Role> Connection<R> {
     /// frame.
     pub(super) fn step(
         &mut self,
-        now: Option<straumr_time::Reading>,
+        now: Option<straumr_base::time::Reading>,
     ) -> Result<Option<Step>, Fail> {
         if self.state == State::Closed {
             return Ok(None);
@@ -33,7 +33,7 @@ impl<R: Role> Connection<R> {
     fn frame_step(
         &mut self,
         input: &[u8],
-        now: Option<straumr_time::Reading>,
+        now: Option<straumr_base::time::Reading>,
     ) -> Result<Option<Step>, Fail> {
         let rest = input.get(self.input.start..).unwrap_or_default();
         let decoded =
@@ -99,7 +99,7 @@ impl<R: Role> Connection<R> {
         &mut self,
         f: Frame<'_>,
         at: usize,
-        now: Option<straumr_time::Reading>,
+        now: Option<straumr_base::time::Reading>,
         first: bool,
     ) -> Handled {
         match f {

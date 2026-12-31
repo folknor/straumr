@@ -1,7 +1,7 @@
 use super::*;
 #[cfg(test)]
 use std::time::Duration;
-use straumr_time::Timeout;
+use straumr_base::time::Timeout;
 
 fn run(body: &str, url: &str) -> Result<String> {
     let text = format!("function FindProxyForURL(url, host) {{ {body} }}");
@@ -12,7 +12,7 @@ fn script_dates_use_the_same_sources_on_load_calls_and_restart() {
     // Friday, 31 December 2021 at 17:59:59 UTC. Local time is Saturday.
     let now = Arc::new(Mutex::new(1_640_973_599_000_i64));
     let wall = Arc::clone(&now);
-    let clock: Arc<dyn straumr_time::Clock> = Arc::new(straumr_time::SystemClock);
+    let clock: Arc<dyn straumr_base::time::Clock> = Arc::new(straumr_host::SystemClock);
     let script = PacScript::with_date_sources(
         "var loaded = Date.now();
          function FindProxyForURL() {
@@ -211,7 +211,7 @@ fn script_limits_can_be_off_or_huge() {
             quarantine: long,
             ..Default::default()
         };
-        let clock = Arc::new(straumr_time::SystemClock);
+        let clock = Arc::new(straumr_host::SystemClock);
         let timeout = Duration::from_secs(1);
         let script = PacScript::with_runtime(text, Timeout::After(timeout), clock, tuning).unwrap();
         // A worker that hangs. A script that loops can reach its iteration
@@ -254,7 +254,7 @@ fn discovery_full_dns_cache_still_resolves_new_names() {
 
 #[test]
 fn host_function_budget() {
-    let soon = Cutoff::after(Arc::new(straumr_time::SystemClock), Duration::from_secs(5));
+    let soon = Cutoff::after(Arc::new(straumr_host::SystemClock), Duration::from_secs(5));
     arm(soon, false);
     // Address literals and cached names cost no lookup.
     BUDGET.with_borrow_mut(|b| b.as_mut().unwrap().lookups = 0);
@@ -266,14 +266,14 @@ fn host_function_budget() {
     NAMES.with_borrow_mut(|names| {
         names.know(
             "cached.x",
-            straumr_time::TimeBase::System.reading(now),
+            straumr_base::time::TimeBase::System.reading(now),
             Vec::new(),
         );
     });
     assert!(resolve("cached.x").unwrap().is_empty());
     // A spent budget throws before asking the resolver.
     assert!(resolve("never.asked.invalid").is_err());
-    let soon = Cutoff::after(Arc::new(straumr_time::SystemClock), Duration::from_secs(5));
+    let soon = Cutoff::after(Arc::new(straumr_host::SystemClock), Duration::from_secs(5));
     arm(soon, false);
     let ok = spend(|b| glob_within("*", &"a".repeat(1000), &mut b.meter())).unwrap();
     assert!(ok);
@@ -283,7 +283,7 @@ fn host_function_budget() {
         limits::GLOB_STEPS - 1
     );
     // Past the deadline nothing is spent.
-    let past = Cutoff::after(Arc::new(straumr_time::SystemClock), Duration::ZERO);
+    let past = Cutoff::after(Arc::new(straumr_host::SystemClock), Duration::ZERO);
     arm(past, false);
     assert!(spend(|_| Some(())).is_err());
 }
@@ -301,7 +301,7 @@ fn no_host_function_begins_past_the_deadline() {
     });
     NAMES.with_borrow_mut(|names| {
         let list = vec![IpAddr::from([192, 0, 2, 1])];
-        names.know("cached.x", straumr_time::now(&*clock), list);
+        names.know("cached.x", straumr_base::time::now(&*clock), list);
     });
     arm(time(long), false);
     let mut program = load(
@@ -338,7 +338,7 @@ fn a_pathological_glob_throws_promptly() {
 #[test]
 fn a_loop_at_load_hits_a_cacheable_execution_limit() {
     arm(
-        Cutoff::after(Arc::new(straumr_time::SystemClock), SCRIPT_TIME),
+        Cutoff::after(Arc::new(straumr_host::SystemClock), SCRIPT_TIME),
         false,
     );
     let Err(why) = load("while (true) {}") else {

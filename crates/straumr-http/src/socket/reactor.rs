@@ -102,7 +102,7 @@ impl AsyncRead for AsyncIoStream {
         buf: &mut [u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        this.rearm.after(straumr_time::poll_stream(
+        this.rearm.after(straumr_host::poll_stream(
             Pin::new(&mut this.socket).poll_read(cx, buf),
             cx,
         ))
@@ -116,7 +116,7 @@ impl AsyncWrite for AsyncIoStream {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        this.rearm.after(straumr_time::poll_stream(
+        this.rearm.after(straumr_host::poll_stream(
             Pin::new(&mut this.socket).poll_write(cx, buf),
             cx,
         ))
@@ -128,7 +128,7 @@ impl AsyncWrite for AsyncIoStream {
     }
     fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        this.rearm.after(straumr_time::poll_stream(
+        this.rearm.after(straumr_host::poll_stream(
             Pin::new(&mut this.socket).poll_close(cx),
             cx,
         ))

@@ -12,7 +12,7 @@ use crate::{
 };
 use futures_lite::future::block_on;
 use std::{ffi::OsString, fmt, sync::Arc};
-use straumr_time::Cutoff;
+use straumr_base::time::Cutoff;
 
 use crate::tuning::VARIABLE_BYTES;
 
@@ -173,7 +173,7 @@ impl std::ops::Deref for Inner {
 struct Selection {
     /// Of the caches, which outlive every lookup and are filled on threads
     /// of their own.
-    clock: Arc<dyn straumr_time::Clock>,
+    clock: Arc<dyn straumr_base::time::Clock>,
     options: Options,
     plan: Plan,
     callers: crate::work::Callers,
@@ -203,10 +203,10 @@ impl Resolver {
             options: Options::default(),
         }
     }
-    pub(crate) fn clock(&self) -> &Arc<dyn straumr_time::Clock> {
+    pub(crate) fn clock(&self) -> &Arc<dyn straumr_base::time::Clock> {
         &self.0.clock
     }
-    pub(crate) fn given_clock(&self) -> Option<&Arc<dyn straumr_time::Clock>> {
+    pub(crate) fn given_clock(&self) -> Option<&Arc<dyn straumr_base::time::Clock>> {
         self.0.options.clock.as_ref()
     }
 
@@ -473,11 +473,11 @@ impl Resolver {
 #[derive(Default)]
 struct Options {
     ignored: Vec<ConfigOption>,
-    refresh: Option<straumr_time::Timeout>,
-    failure_ttl: Option<straumr_time::Timeout>,
+    refresh: Option<straumr_base::time::Timeout>,
+    failure_ttl: Option<straumr_base::time::Timeout>,
     failure: Option<PacFailure>,
-    clock: Option<Arc<dyn straumr_time::Clock>>,
-    lookup_timeout: Option<straumr_time::Timeout>,
+    clock: Option<Arc<dyn straumr_base::time::Clock>>,
+    lookup_timeout: Option<straumr_base::time::Timeout>,
     auto_logon: Option<bool>,
     helpers: HelperEnvironment,
     #[cfg(feature = "pac")]
@@ -485,19 +485,22 @@ struct Options {
     logins: ConfiguredLogins,
 }
 impl Options {
-    fn lookup_timeout(&self) -> straumr_time::Timeout {
+    fn lookup_timeout(&self) -> straumr_base::time::Timeout {
         self.lookup_timeout
-            .unwrap_or(straumr_time::Timeout::After(crate::tuning::LOOKUP_TIMEOUT))
+            .unwrap_or(straumr_base::time::Timeout::After(
+                crate::tuning::LOOKUP_TIMEOUT,
+            ))
     }
-    fn refresh(&self) -> straumr_time::Timeout {
-        self.refresh.unwrap_or(straumr_time::Timeout::After(
+    fn refresh(&self) -> straumr_base::time::Timeout {
+        self.refresh.unwrap_or(straumr_base::time::Timeout::After(
             crate::tuning::SETTINGS_REFRESH,
         ))
     }
-    fn failure_ttl(&self) -> straumr_time::Timeout {
-        self.failure_ttl.unwrap_or(straumr_time::Timeout::After(
-            crate::tuning::SETTINGS_FAILURE_TTL,
-        ))
+    fn failure_ttl(&self) -> straumr_base::time::Timeout {
+        self.failure_ttl
+            .unwrap_or(straumr_base::time::Timeout::After(
+                crate::tuning::SETTINGS_FAILURE_TTL,
+            ))
     }
     fn build(mut self, plan: Plan) -> Resolver {
         if !plan.helpers() {
@@ -528,7 +531,7 @@ impl Options {
     }
     fn engine(
         &self,
-        #[cfg(feature = "pac")] clock: Arc<dyn straumr_time::Clock>,
+        #[cfg(feature = "pac")] clock: Arc<dyn straumr_base::time::Clock>,
         #[cfg(feature = "pac")] tls: crate::TlsPolicy,
     ) -> Engine {
         Engine::new(
@@ -599,9 +602,9 @@ pub struct ResolverBuilder {
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
 pub struct DiscoveryTimes {
-    pub lookup_timeout: straumr_time::Timeout,
-    pub refresh: straumr_time::Timeout,
-    pub failure_ttl: straumr_time::Timeout,
+    pub lookup_timeout: straumr_base::time::Timeout,
+    pub refresh: straumr_base::time::Timeout,
+    pub failure_ttl: straumr_base::time::Timeout,
 }
 
 impl ResolverBuilder {
@@ -621,7 +624,7 @@ impl ResolverBuilder {
     /// reads settings or runs a script fails then with
     /// [`UnsupportedFeature::BlockingClock`](crate::UnsupportedFeature::BlockingClock), and so
     /// does every call that blocks.
-    pub fn clock(mut self, clock: Arc<dyn straumr_time::Clock>) -> Self {
+    pub fn clock(mut self, clock: Arc<dyn straumr_base::time::Clock>) -> Self {
         self.options.clock = Some(clock);
         self
     }
@@ -676,15 +679,15 @@ impl ResolverBuilder {
     }
 
     /// How long successful settings reads are kept, 60 s by default.
-    /// [`straumr_time::Timeout::Off`] keeps the first successful reading. Failed reads are
+    /// [`straumr_base::time::Timeout::Off`] keeps the first successful reading. Failed reads are
     /// retried after at most 30 seconds by default.
-    pub fn refresh(mut self, refresh: straumr_time::Timeout) -> Self {
+    pub fn refresh(mut self, refresh: straumr_base::time::Timeout) -> Self {
         self.options.refresh = Some(refresh);
         self
     }
     /// Maximum cache lifetime of a failed system settings read. A shortage of
     /// readers or a worker that failed to start allows an immediate retry.
-    pub fn settings_failure_ttl(mut self, ttl: straumr_time::Timeout) -> Self {
+    pub fn settings_failure_ttl(mut self, ttl: straumr_base::time::Timeout) -> Self {
         self.options.failure_ttl = Some(ttl);
         self
     }
@@ -694,7 +697,7 @@ impl ResolverBuilder {
         self
     }
     /// For reading settings or getting a script, 3 seconds by default.
-    /// `straumr_time::Timeout::Off` turns it off. Waiting for other lookups does not count.
+    /// `straumr_base::time::Timeout::Off` turns it off. Waiting for other lookups does not count.
     ///
     /// Such work goes on after the connection that asked for it was given up,
     /// so that the next one finds the result. All connections of a resolver
@@ -708,7 +711,7 @@ impl ResolverBuilder {
     /// ends. There can be only so many in a process: past that, reads fail at
     /// once with a [`WorkerFailure::Capacity`](crate::WorkerFailure::Capacity). A reader given with
     /// [`SettingsSource::reader`] has to keep to the time itself.
-    pub fn lookup_timeout(mut self, timeout: straumr_time::Timeout) -> Self {
+    pub fn lookup_timeout(mut self, timeout: straumr_base::time::Timeout) -> Self {
         self.options.lookup_timeout = Some(timeout);
         self
     }

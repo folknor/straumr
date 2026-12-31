@@ -1,8 +1,8 @@
 use super::*;
 use crate::clock::system;
 use std::{io::Write, net::TcpStream, thread};
+use straumr_base::time::Timeout;
 use straumr_test_support::{AskedClock, Connection, HandClock, Peer, eventually, fill, patience};
-use straumr_time::Timeout;
 
 fn tcp(socket: &Endpoint) -> &TcpStream {
     match socket {
@@ -11,7 +11,7 @@ fn tcp(socket: &Endpoint) -> &TcpStream {
         Endpoint::Unix(_) => unreachable!("there are only TCP sockets here"),
     }
 }
-fn until(end: straumr_time::Reading) -> Times {
+fn until(end: straumr_base::time::Reading) -> Times {
     Times {
         wake: Deadline::Never,
         end: Deadline::At(end),
@@ -82,8 +82,9 @@ fn whoever_is_hurried_runs_on_a_thread_of_the_server() {
         }
         let tx = tx.clone();
         let task = Box::new(move |_| tx.send(thread::current().id()).unwrap());
-        let end =
-            until(straumr_time::TimeBase::System.reading(Instant::now()) + Duration::from_secs(60));
+        let end = until(
+            straumr_base::time::TimeBase::System.reading(Instant::now()) + Duration::from_secs(60),
+        );
         poller.park(crate::test_key(1, 0), socket, interest, end, task);
         poller.hurry(crate::test_id(1));
         let ran = rx.recv_timeout(patience()).unwrap();
@@ -102,7 +103,7 @@ fn whoever_is_hurried_runs_on_a_thread_of_the_server() {
         crate::test_key(1, 0),
         socket,
         Interest::Later,
-        until(straumr_time::TimeBase::System.reading(past)),
+        until(straumr_base::time::TimeBase::System.reading(past)),
         Box::new(drop),
     );
     poller.hurry(crate::test_id(1));
@@ -274,7 +275,7 @@ fn parks_expires_notifies_and_stops() {
         crate::test_key(2, 0),
         quiet.clone(),
         Interest::Input,
-        until(straumr_time::TimeBase::System.reading(soon)),
+        until(straumr_base::time::TimeBase::System.reading(soon)),
         task(tx.clone(), 2),
     );
     poller.park(
@@ -475,13 +476,13 @@ fn the_clock_does_not_go_with_a_waker() {
     struct Told(Arc<dyn Clock>, mpsc::Sender<thread::ThreadId>);
     // own clock: says where it is dropped, which `HandClock` cannot.
     impl Clock for Told {
-        fn base(&self) -> straumr_time::TimeBase {
+        fn base(&self) -> straumr_base::time::TimeBase {
             self.0.base()
         }
         fn now(&self) -> Instant {
             self.0.now()
         }
-        fn sleep_until(&self, at: Instant) -> straumr_time::Sleep {
+        fn sleep_until(&self, at: Instant) -> straumr_base::time::Sleep {
             self.0.sleep_until(at)
         }
     }
@@ -591,7 +592,7 @@ fn the_poller_never_calls_the_clock_under_its_table_lock() {
                 crate::test_key(1, 0),
                 socket,
                 interest,
-                until(straumr_time::TimeBase::System.reading(Instant::now())),
+                until(straumr_base::time::TimeBase::System.reading(Instant::now())),
                 task,
             );
             poller.hurry(crate::test_id(1));
@@ -799,7 +800,7 @@ fn a_socket_nobody_watches_is_looked_at_in_turn() {
         crate::test_key(1, 0),
         socket,
         Interest::Input,
-        until(straumr_time::TimeBase::System.reading(start) + Duration::from_secs(60)),
+        until(straumr_base::time::TimeBase::System.reading(start) + Duration::from_secs(60)),
         task,
     );
     let (why, after) = rx.recv_timeout(patience()).unwrap();
@@ -821,7 +822,7 @@ fn a_socket_nobody_watches_is_looked_at_in_turn() {
             crate::test_key(key, 0),
             socket,
             Interest::Input,
-            until(straumr_time::TimeBase::System.reading(end)),
+            until(straumr_base::time::TimeBase::System.reading(end)),
             task,
         );
         match key {

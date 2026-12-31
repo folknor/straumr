@@ -7,9 +7,9 @@ mod failure;
 mod race;
 pub use dns::{Addresses, DnsPool, Resolve, Resolver, known_addresses, known_host};
 use race::{AddressAttempt, Attempt, Window, race};
-pub use straumr_time::dns::LookupError;
+pub use straumr_host::dns::LookupError;
 #[cfg(unix)]
-pub use straumr_time::dns::ResolverFailure;
+pub use straumr_host::dns::ResolverFailure;
 mod options;
 #[cfg(feature = "blocking")]
 mod reactor;
@@ -65,7 +65,7 @@ macro_rules! each {
             #[cfg(feature = "blocking")]
             Socket::AsyncIo($s) => $do,
             #[cfg(feature = "tokio")]
-            Socket::Tokio($s) => straumr_time::poll_stream($do, $cx),
+            Socket::Tokio($s) => straumr_host::poll_stream($do, $cx),
         }
     };
 }
@@ -85,7 +85,7 @@ impl AsyncWrite for Socket {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         each!(self, cx, s => Pin::new(s).poll_write(cx, buf))
-            .map_err(straumr_time::sockets::write_failed)
+            .map_err(straumr_host::sockets::write_failed)
     }
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         each!(self, cx, s => Pin::new(s).poll_flush(cx))

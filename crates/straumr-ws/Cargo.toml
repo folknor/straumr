@@ -18,7 +18,7 @@ default = ["public-suffix"]
 public-suffix = ["straumr-tls?/public-suffix", "straumr-http?/public-suffix"]
 # The async driver. It needs tokio for its traits, its timer, and to ask
 # whether a task has used its share of a turn.
-tokio = ["dep:tokio", "dep:futures-core", "dep:futures-sink", "dep:sync_wrapper", "straumr-time/tokio-socket", "straumr-http?/tokio"]
+tokio = ["dep:tokio", "dep:futures-core", "dep:futures-sink", "dep:sync_wrapper", "straumr-host/tokio-socket", "straumr-http?/tokio"]
 # The blocking functions with a deadline take a `TlsStream` too. Everything else takes one
 # without this. Only this and `dial` bring in straumr-tls.
 tls = ["dep:straumr-tls"]
@@ -35,7 +35,7 @@ straumr-base = { workspace = true, features = ["entropy"] }
 straumr-crypto.workspace = true
 straumr-tls = { workspace = true, optional = true }
 straumr-diagnostics.workspace = true
-straumr-time = { workspace = true, features = ["socket"] }
+straumr-host = { workspace = true, features = ["socket"] }
 straumr-http-core = { workspace = true, features = ["client"] }
 straumr-http = { workspace = true, optional = true, features = ["blocking", "connector"] }
 futures-lite = { workspace = true, optional = true }

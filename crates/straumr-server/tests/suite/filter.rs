@@ -668,7 +668,7 @@ fn a_silent_empty_body_does_not_keep_a_worker() {
         async { reply.filter_body(filter(same, done, unknown).0) }
     });
     let config = Config {
-        silence: straumr_time::Timeout::After(Duration::from_millis(50)),
+        silence: straumr_base::time::Timeout::After(Duration::from_millis(50)),
         ..Config::default()
     };
     let (mut peer, finish) = serve(app, false, config);
@@ -908,7 +908,7 @@ fn a_filtered_answer_to_a_failed_upload_is_complete() {
         });
         // A held body is not a silent one, whatever the budget for that.
         let config = Config {
-            silence: straumr_time::Timeout::After(Duration::ZERO),
+            silence: straumr_base::time::Timeout::After(Duration::ZERO),
             ..Config::default()
         };
         let out = block_on(outer.exchange(post, config)).unwrap();
@@ -980,7 +980,7 @@ fn a_filtered_buffered_reply_needs_no_patience() {
         Reply::from(ok().body(&b"abc"[..])).filter_body(filter(same, done, known).0)
     });
     let config = Config {
-        silence: straumr_time::Timeout::After(Duration::ZERO),
+        silence: straumr_base::time::Timeout::After(Duration::ZERO),
         ..Config::default()
     };
     // In memory nobody has such a budget.

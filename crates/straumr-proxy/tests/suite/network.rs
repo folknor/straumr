@@ -347,7 +347,7 @@ fn time_that_runs_out_is_judged_by_what_the_network_said() {
         let routes = Resolver::routes(routes.map(Route::Proxy).to_vec());
         let network: Arc<dyn Network> = Arc::<Fake>::clone(&fake);
         let c = ProxyConnector::new_with_clock(routes, clock.handle())
-            .with_timeout(straumr_time::Timeout::After(Duration::from_secs(10)))
+            .with_timeout(straumr_base::time::Timeout::After(Duration::from_secs(10)))
             .with_network(network);
         let target = origin();
         let mut connect = Box::pin(c.connect(&target));
@@ -424,7 +424,7 @@ fn silence_until_the_clients_deadline_counts() {
         let c = BlockingClient::try_new(Config {
             connector: Arc::new(HttpConnector::new(routes)),
             clock: Some(clock.handle()),
-            connect_timeout: straumr_time::Timeout::After(
+            connect_timeout: straumr_base::time::Timeout::After(
                 straumr_http::NonZeroDuration::new(share * 2).unwrap(),
             ),
             ..Config::default()
@@ -599,7 +599,7 @@ fn nothing_held_back_is_sent_too_late() {
     let second = Duration::from_secs(1);
     let route = Route::Proxy(Proxy::parse("https://localhost").unwrap());
     let c = ProxyConnector::new_with_clock(Resolver::routes(vec![route]), clock.handle())
-        .with_timeout(straumr_time::Timeout::After(second))
+        .with_timeout(straumr_base::time::Timeout::After(second))
         .with_proxy_tls(support::identity(&[]).1)
         .with_network(fake);
     let target = origin();

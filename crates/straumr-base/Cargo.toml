@@ -1,6 +1,6 @@
 [package]
 name = "straumr-base"
-description = "What every crate of the straumr networking stack does with errors, panics, locks, wiping memory, OS randomness, Base64 and the calendar"
+description = "What every crate of the straumr networking stack does with errors, panics, locks, wiping memory, OS randomness, Base64, the calendar and deadlines"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -20,6 +20,7 @@ getrandom = { workspace = true, optional = true }
 
 [dev-dependencies]
 base64.workspace = true
+futures-lite.workspace = true
 straumr-test-wait.workspace = true
 
 [lints]

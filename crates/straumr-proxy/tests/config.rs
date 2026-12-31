@@ -31,7 +31,7 @@ fn startup_inspection_is_redacted_and_only_reads_on_request() {
         .pac_failure(PacFailure::Error);
     assert!(!format!("{builder:?}").contains("secret"));
     let c = ProxyConnector::new(builder.build())
-        .with_timeout(straumr_time::Timeout::After(Duration::ZERO));
+        .with_timeout(straumr_base::time::Timeout::After(Duration::ZERO));
     let shown = format!("{c:?}");
     for word in [
         "Reader",
@@ -77,9 +77,9 @@ fn shadowed_settings_never_run_and_bad_slots_remain_target_specific() {
     let r = Resolver::builder()
         .environment([("HTTPS_PROXY", "secret:bad")])
         .settings(SettingsSource::reader(|_| panic!("shadowed")))
-        .refresh(straumr_time::Timeout::Off)
-        .settings_failure_ttl(straumr_time::Timeout::After(Duration::ZERO))
-        .lookup_timeout(straumr_time::Timeout::After(Duration::ZERO))
+        .refresh(straumr_base::time::Timeout::Off)
+        .settings_failure_ttl(straumr_base::time::Timeout::After(Duration::ZERO))
+        .lookup_timeout(straumr_base::time::Timeout::After(Duration::ZERO))
         .pac_failure(PacFailure::Error)
         .pac_auto_logon(true)
         .build();
@@ -163,7 +163,7 @@ fn pac_admission_and_direct_tuning() {
         );
     }
     let text = Resolver::builder()
-        .lookup_timeout(straumr_time::Timeout::After(Duration::ZERO))
+        .lookup_timeout(straumr_base::time::Timeout::After(Duration::ZERO))
         .pac_script("");
     let available = cfg!(any(feature = "pac", target_os = "macos"));
     assert_eq!(text.validate().contains(&MissingPacEngine), !available);
@@ -211,7 +211,7 @@ fn unconditional_and_conditional_settings() {
     let r = Resolver::builder()
         .environment([] as [(&str, &str); 0])
         .settings(fixed)
-        .refresh(straumr_time::Timeout::Off)
+        .refresh(straumr_base::time::Timeout::Off)
         .pac_failure(PacFailure::Error)
         .build();
     let issues = r.validate();
@@ -231,8 +231,8 @@ fn unconditional_and_conditional_settings() {
             }
             Err(Error::Invalid(InvalidInput::LoginHost))
         }))
-        .refresh(straumr_time::Timeout::After(Duration::ZERO))
-        .settings_failure_ttl(straumr_time::Timeout::After(Duration::ZERO))
+        .refresh(straumr_base::time::Timeout::After(Duration::ZERO))
+        .settings_failure_ttl(straumr_base::time::Timeout::After(Duration::ZERO))
         .build();
     let (issues, read) = live.validate_with_settings();
     assert!(issues.is_empty());
@@ -376,8 +376,8 @@ fn a_script_that_is_not_fetched_goes_on() {
 #[test]
 fn portable_tuning_depends_on_platform_and_source() {
     let mut tuning = straumr_proxy::PacTuning::default();
-    tuning.script.dns_timeout = straumr_time::Timeout::After(Duration::ZERO);
-    tuning.script_ttl = straumr_time::Timeout::After(Duration::ZERO);
+    tuning.script.dns_timeout = straumr_base::time::Timeout::After(Duration::ZERO);
+    tuning.script_ttl = straumr_base::time::Timeout::After(Duration::ZERO);
     let mut s = SystemRules::new(Origin::Application);
     s.pac = Some(PacSource::inline("secret"));
     let r = Resolver::builder()
@@ -385,7 +385,7 @@ fn portable_tuning_depends_on_platform_and_source() {
         .settings(s)
         .pac_auto_logon(true)
         .pac_tuning(tuning)
-        .lookup_timeout(straumr_time::Timeout::After(Duration::ZERO))
+        .lookup_timeout(straumr_base::time::Timeout::After(Duration::ZERO))
         .build();
     let issues = r.validate();
     assert!(issues.contains(&ZeroTimeout(straumr_proxy::ConfigOption::LookupTimeout)));

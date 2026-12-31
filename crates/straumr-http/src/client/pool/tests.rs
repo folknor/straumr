@@ -75,7 +75,7 @@ async fn a_dial_error_drops_with_the_gate_open_as_soon_as_nobody_waits() {
                     route,
                     None,
                     &home,
-                    straumr_time::TimeBase::System.reading(Instant::now()),
+                    straumr_base::time::TimeBase::System.reading(Instant::now()),
                     &mut None,
                 );
                 matches!(entered, Ok(Entered::Ahead(Checkout::Dial(ticket))) if ticket.lease.slot.granted())

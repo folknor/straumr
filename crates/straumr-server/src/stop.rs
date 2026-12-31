@@ -21,7 +21,7 @@ use std::{
     task::{Context, Poll, Waker},
 };
 use straumr_base::{nothing_locked, panics::discard, wakers::wake_all};
-use straumr_time::{BlockingClock, Sleeper, SystemClock};
+use straumr_host::{BlockingClock, Sleeper, SystemClock};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -212,7 +212,7 @@ impl StopToken {
     /// `web::ContextInfo::wait_stop` does with the clocks of its server. A clock that needs its
     /// runtime to advance, such as that of a current-thread Tokio server, wakes no thread, so
     /// `timeout` is then measured by the system's.
-    pub fn wait(&self, timeout: impl Into<straumr_time::Timeout>, clocks: &Clocks) -> bool {
+    pub fn wait(&self, timeout: impl Into<straumr_base::time::Timeout>, clocks: &Clocks) -> bool {
         let clock = BlockingClock::new(Arc::clone(clocks.clock()))
             .unwrap_or_else(|| BlockingClock::require(Arc::clone(SystemClock::shared())));
         let mut sleeper = Sleeper::alone(clock);
@@ -371,7 +371,7 @@ mod tests {
                 .enable_time()
                 .build()
                 .unwrap();
-            let clock = straumr_time::TokioClock::from(runtime.handle().clone());
+            let clock = straumr_host::TokioClock::from(runtime.handle().clone());
             let clocks = Clocks {
                 monotonic: Some(Arc::new(clock)),
                 ..Clocks::default()

@@ -60,7 +60,7 @@ pub enum Answer<T> {
     Ready(T),
     /// Nothing until the time of [`Wire::next`], or until the other side does something.
     Nothing,
-    /// The caller is put off, and is told so by `straumr_time::come_again`.
+    /// The caller is put off, and is told so by `straumr_host::come_again`.
     PutOff,
     /// The caller is put off without a word. It is only woken.
     Yielded,
@@ -76,7 +76,7 @@ impl<T> Answer<T> {
         match self {
             Self::Ready(done) => Poll::Ready(Ok(done)),
             Self::Nothing => Poll::Pending,
-            Self::PutOff => straumr_time::come_again(cx),
+            Self::PutOff => straumr_host::come_again(cx),
             Self::Yielded => {
                 cx.waker().wake_by_ref();
                 Poll::Pending
@@ -130,7 +130,7 @@ pub enum Found {
 #[derive(Clone, Copy, Debug)]
 pub struct Full {
     pub after: usize,
-    pub until: straumr_time::Timeout,
+    pub until: straumr_base::time::Timeout,
 }
 
 /// How often the caller got each answer that is not the plain one.
@@ -264,8 +264,8 @@ impl Wire {
             None => self.end.map(|(at, _)| at),
         };
         let room = self.full.and_then(|full| match full.until {
-            straumr_time::Timeout::After(t) => Some(t),
-            straumr_time::Timeout::Off => None,
+            straumr_base::time::Timeout::After(t) => Some(t),
+            straumr_base::time::Timeout::Off => None,
         });
         [input, room]
             .into_iter()
@@ -404,7 +404,7 @@ impl Wire {
 
     fn is_full(&self, now: Duration) -> bool {
         self.full.is_some_and(|full| {
-            self.output.len() >= full.after && straumr_time::Timeout::After(now) < full.until
+            self.output.len() >= full.after && straumr_base::time::Timeout::After(now) < full.until
         })
     }
 
@@ -416,7 +416,7 @@ impl Wire {
             .is_some_and(|breaks| breaks.found == Found::Reading)
             && let Some(error) = self.broken(now, Found::Reading)
         {
-            straumr_time::say_loss(|| error);
+            straumr_host::say_loss(|| error);
         }
         self.after_end += usize::from(self.ended);
         let there = self.there(now);
@@ -472,7 +472,7 @@ impl Wire {
         let broken = self.breaks.filter(|breaks| breaks.found == Found::Writing);
         let full = self
             .full
-            .filter(|full| straumr_time::Timeout::After(now) < full.until);
+            .filter(|full| straumr_base::time::Timeout::After(now) < full.until);
         let most = [
             broken.and_then(|b| left(b.after)),
             full.and_then(|f| left(f.after)),
@@ -581,7 +581,7 @@ mod tests {
                     assert!(matches!(wire.flush(SECOND), Answer::Failed(_)));
                 }
                 Found::Reading => {
-                    let (_, loss) = straumr_time::read_past_loss(|| read(&mut wire, SECOND));
+                    let (_, loss) = straumr_host::read_past_loss(|| read(&mut wire, SECOND));
                     assert_eq!(loss.unwrap().kind(), io::ErrorKind::BrokenPipe);
                 }
             }

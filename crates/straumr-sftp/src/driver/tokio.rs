@@ -32,8 +32,9 @@ use straumr_base::wakers::CallerWaker;
 
 use ::tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use ::tokio::process::{ChildStdin, ChildStdout};
-pub use straumr_time::TokioClock;
-use straumr_time::{Alarm, Deadline, poll_again};
+use straumr_base::time::{Alarm, Deadline};
+pub use straumr_host::TokioClock;
+use straumr_host::poll_again;
 
 use super::{Launch, Prepared, connect_expired};
 use crate::api::shared_methods;
@@ -189,7 +190,7 @@ impl Pipes {
                     if !session.output().is_empty() {
                         // Neither a ready writer nor a pending local source has
                         // promised to wake us for the rest of this output.
-                        return straumr_time::come_again(cx);
+                        return straumr_host::come_again(cx);
                     }
                 }
                 // Replies to earlier requests may still come, and then the end
@@ -235,7 +236,7 @@ impl Transport for Pipes {
             .unwrap_or_default()
     }
 
-    fn now(&self) -> straumr_time::Reading {
+    fn now(&self) -> straumr_base::time::Reading {
         self.timer.reading()
     }
 
@@ -705,7 +706,7 @@ impl Sftp {
 
             if caller.strong_count() == 0
                 || deadline
-                    .passed(straumr_time::now(clock.as_ref()))
+                    .passed(straumr_base::time::now(clock.as_ref()))
                     .expect("one transport clock")
             {
                 return Err(connect_expired(Some(session), timeout));

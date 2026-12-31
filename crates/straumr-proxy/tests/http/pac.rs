@@ -25,7 +25,7 @@ fn system(url: &str, failure: PacFailure) -> Resolver {
         .environment([("", ""); 0])
         .settings(s)
         .pac_failure(failure)
-        .lookup_timeout(straumr_time::Timeout::After(Duration::from_secs(1)))
+        .lookup_timeout(straumr_base::time::Timeout::After(Duration::from_secs(1)))
         .build()
 }
 /// An inconclusive answer cannot pass a script or poison its shared cache.
@@ -351,7 +351,7 @@ fn a_pinned_environment_reaches_the_lease() {
                 ("LEASED", leased),
             ])
             .unwrap()
-            .lookup_timeout(straumr_time::Timeout::After(Duration::from_secs(10)))
+            .lookup_timeout(straumr_base::time::Timeout::After(Duration::from_secs(10)))
             .build()
     };
     let ask = |leased: &str| resolver(leased).lookup(&target);

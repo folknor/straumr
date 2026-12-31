@@ -3,7 +3,7 @@ use std::{
     cell::{Cell, RefCell},
     rc::Rc,
 };
-use straumr_time::{TransportWaits, Watch, Way, without_waiting};
+use straumr_host::{TransportWaits, Watch, Way, without_waiting};
 
 type Event = Box<dyn FnOnce(&Wire)>;
 
@@ -34,33 +34,33 @@ struct Wire {
 struct BothWays {
     wire: Rc<Wire>,
     waits: TransportWaits,
-    read_timeout: straumr_time::Timeout,
+    read_timeout: straumr_base::time::Timeout,
 }
 
 struct Watching(Rc<Wire>);
 impl Watch for Watching {
-    fn now(&self) -> straumr_time::Reading {
+    fn now(&self) -> straumr_base::time::Reading {
         self.0.now.time()
     }
     fn pause(&self, length: Duration) {
         self.0.now.advance(length);
     }
-    fn wait(&self, end: straumr_time::Deadline) -> io::Result<bool> {
+    fn wait(&self, end: straumr_base::time::Deadline) -> io::Result<bool> {
         let event = self.0.waits.borrow_mut().pop_front();
         let ready = event.is_some();
         match (event, end) {
             (Some(event), _) => event(&self.0),
-            (None, straumr_time::Deadline::At(end)) => self
-                .0
-                .now
-                .set(end.on(straumr_time::Clock::base(&*self.0.now)).unwrap()),
-            (None, straumr_time::Deadline::Never) => panic!("this waits for ever"),
+            (None, straumr_base::time::Deadline::At(end)) => self.0.now.set(
+                end.on(straumr_base::time::Clock::base(&*self.0.now))
+                    .unwrap(),
+            ),
+            (None, straumr_base::time::Deadline::Never) => panic!("this waits for ever"),
         }
         Ok(ready)
     }
 }
 
-impl straumr_time::BoundedIo for BothWays {
+impl straumr_host::BoundedIo for BothWays {
     fn bounded(&self) -> bool {
         false
     }
@@ -75,14 +75,14 @@ impl Read for BothWays {
         }
         let piece = self.wire.input.borrow_mut().pop_front();
         let Some(piece) = piece else {
-            let own = straumr_time::Deadline::after(self.wire.now.time(), self.read_timeout);
+            let own = straumr_base::time::Deadline::after(self.wire.now.time(), self.read_timeout);
             let until = self.waits.until(Way::Read, own, &self.wire.now.handle());
             if !self.waits.suspended() {
                 assert!(self.wire.silent.get(), "this waits for input alone");
-                let straumr_time::Deadline::At(end) = until.end() else {
+                let straumr_base::time::Deadline::At(end) = until.end() else {
                     panic!("this waits for ever");
                 };
-                let end = end.on(straumr_time::Clock::base(&*self.wire.now));
+                let end = end.on(straumr_base::time::Clock::base(&*self.wire.now));
                 self.wire.now.set(end.unwrap());
                 return Err(self.waits.nothing_by(&until));
             }
@@ -132,7 +132,7 @@ impl Write for BothWays {
 }
 
 /// With a message of eight bytes sent, of which three have left.
-fn stuck(read_timeout: straumr_time::Timeout) -> (WebSocket<BothWays>, Rc<Wire>) {
+fn stuck(read_timeout: straumr_base::time::Timeout) -> (WebSocket<BothWays>, Rc<Wire>) {
     let wire = Rc::new(Wire {
         now: HandClock::new(),
         room: Cell::new(3),
@@ -171,7 +171,7 @@ fn events(wire: &Wire, events: impl IntoIterator<Item = Event>) {
     wire.waits.borrow_mut().extend(events);
 }
 
-const FOREVER: straumr_time::Timeout = straumr_time::Timeout::Off;
+const FOREVER: straumr_base::time::Timeout = straumr_base::time::Timeout::Off;
 
 /// The peer says nothing until it has the whole message, which goes out in pieces, and
 /// no read timeout is set.
@@ -225,7 +225,7 @@ fn test_blocking_an_idle_close_follows_output_that_was_stuck() {
 #[test]
 fn test_blocking_a_panic_of_the_stream_ends_the_connection() {
     struct Brittle(Vec<u8>, bool);
-    impl straumr_time::BoundedIo for Brittle {
+    impl straumr_host::BoundedIo for Brittle {
         fn bounded(&self) -> bool {
             true
         }
@@ -274,7 +274,7 @@ fn test_blocking_a_panic_of_the_stream_ends_the_connection() {
 #[test]
 fn test_blocking_read_timeout_holds_while_output_is_stuck() {
     let second = Duration::from_secs(1);
-    let (mut ws, wire) = stuck(straumr_time::Timeout::After(second * 3));
+    let (mut ws, wire) = stuck(straumr_base::time::Timeout::After(second * 3));
     let start = wire.now.time();
     let nothing = || Box::new(move |wire: &Wire| wire.now.advance(second)) as Event;
     events(&wire, [nothing(), nothing()]);
@@ -290,7 +290,7 @@ fn test_blocking_read_timeout_holds_while_output_is_stuck() {
 #[test]
 fn test_blocking_last_look_comes_after_the_last_write() {
     for timeout in [Duration::ZERO, Duration::from_secs(1)] {
-        let (ws, wire) = stuck(straumr_time::Timeout::After(timeout));
+        let (ws, wire) = stuck(straumr_base::time::Timeout::After(timeout));
         let clock = HandClock::new();
         let time = Arc::clone(&clock);
         // An idle timeout that has passed for anybody who takes this for silence.
@@ -363,7 +363,7 @@ fn interrupted_read(deferred: bool) {
         bare: bool,
         clock: Arc<HandClock>,
     }
-    impl straumr_time::BoundedIo for Recalls {
+    impl straumr_host::BoundedIo for Recalls {
         fn bounded(&self) -> bool {
             false
         }
@@ -373,9 +373,9 @@ fn interrupted_read(deferred: bool) {
             if !std::mem::replace(&mut self.told, true) {
                 self.clock.advance(Duration::from_secs(60));
                 return Err(if self.deferred {
-                    straumr_time::deferred()
+                    straumr_host::deferred()
                 } else {
-                    straumr_time::recalled()
+                    straumr_host::recalled()
                 });
             }
             let piece = self.reads.pop_front().unwrap_or_default();
@@ -423,8 +423,8 @@ fn interrupted_read(deferred: bool) {
         let Error::Io(e) = error else {
             panic!("missing I/O error")
         };
-        assert_eq!(straumr_time::is_recalled(&e), !deferred);
-        assert_eq!(straumr_time::is_deferred(&e), deferred);
+        assert_eq!(straumr_host::is_recalled(&e), !deferred);
+        assert_eq!(straumr_host::is_deferred(&e), deferred);
     };
     let here = client_frame(1, true, b"here");
     // A plain read, one in an exchange, and one where no exchange is possible.
@@ -456,7 +456,7 @@ fn test_blocking_deferred_output_resumes_without_repeating_the_message() {
         sent: Vec<u8>,
         deferred: bool,
     }
-    impl straumr_time::BoundedIo for Once {
+    impl straumr_host::BoundedIo for Once {
         fn bounded(&self) -> bool {
             false
         }
@@ -469,7 +469,7 @@ fn test_blocking_deferred_output_resumes_without_repeating_the_message() {
     impl Write for Once {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
             if !std::mem::replace(&mut self.deferred, true) {
-                return Err(straumr_time::deferred());
+                return Err(straumr_host::deferred());
             }
             self.sent.extend_from_slice(bytes);
             Ok(bytes.len())
@@ -521,7 +521,7 @@ fn test_blocking_write_timeout_begins_with_the_pong_of_a_read() {
 fn test_blocking_timers_run_behind_a_write_without_a_mark() {
     /// It takes only so much. How much a socket takes is known to nobody.
     struct Bare(TimedSocket, usize);
-    impl straumr_time::BoundedIo for Bare {
+    impl straumr_host::BoundedIo for Bare {
         fn bounded(&self) -> bool {
             false
         }
@@ -639,7 +639,7 @@ fn test_blocking_interrupted_exchange_keeps_the_time() {
             cause: straumr_ws::InterruptionCause::Deferred
         })
     );
-    assert!(matches!(error, Error::Io(e) if straumr_time::is_deferred(&e)));
+    assert!(matches!(error, Error::Io(e) if straumr_host::is_deferred(&e)));
     assert!(ws.connection().is_open());
     wire.interrupt.take();
     assert!(matches!(

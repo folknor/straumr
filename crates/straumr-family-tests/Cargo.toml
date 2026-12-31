@@ -12,7 +12,6 @@ log.workspace = true
 futures-lite.workspace = true
 straumr-base = { workspace = true, features = ["entropy"] }
 straumr-crypto.workspace = true
-straumr-host.workspace = true
 straumr-diagnostics = { workspace = true, features = ["log"] }
 straumr-http-core = { workspace = true, features = ["client"] }
 straumr-http = { workspace = true, features = ["high-level-client", "tokio"] }
@@ -21,7 +20,7 @@ straumr-server = { workspace = true, features = ["compression", "extract", "mult
 straumr-sftp = { workspace = true, features = ["tokio"] }
 straumr-test-support = { workspace = true, features = ["tokio"] }
 straumr-test-tls.workspace = true
-straumr-time = { workspace = true, features = ["socket"] }
+straumr-host = { workspace = true, features = ["socket"] }
 straumr-tls = { workspace = true, features = ["native-roots", "system-trust", "tokio", "ureq", "webpki-roots"] }
 straumr-ws = { workspace = true, features = ["dial", "tokio"] }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }

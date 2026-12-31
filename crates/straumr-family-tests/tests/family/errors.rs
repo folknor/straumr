@@ -36,14 +36,14 @@ fn the_test_tunnel_checks_its_destination_and_returns_the_failure() {
 fn failures(connector: &Arc<dyn straumr_http::Connector>, http: &str) -> (Error, ws::DialError) {
     let client = BlockingClient::try_new(Config {
         connector: Arc::clone(connector),
-        total_timeout: straumr_time::Timeout::After(patience()),
+        total_timeout: straumr_base::time::Timeout::After(patience()),
         ..Config::default()
     })
     .unwrap();
     let request = Request::get(&format!("{http}/{SECRET}")).unwrap();
     let failure = client.send(request).err().unwrap();
     let dialer = ws::Dialer::new()
-        .with_timeout(straumr_time::Timeout::After(patience()))
+        .with_timeout(straumr_base::time::Timeout::After(patience()))
         .with_connector(Arc::clone(connector));
     let url = format!("{}/{SECRET}", http.replacen("http", "ws", 1));
     let handshake = ws::ClientHandshake::template();
@@ -97,7 +97,7 @@ fn debugs(make: &dyn Fn() -> io::Error) -> Vec<(&'static str, String)> {
     let errors: Vec<(&str, Box<dyn std::fmt::Debug>)> = vec![
         (
             "time",
-            Box::new(straumr_time::over(io::Error::new(
+            Box::new(straumr_host::over(io::Error::new(
                 io::ErrorKind::TimedOut,
                 make(),
             ))),
@@ -183,8 +183,8 @@ fn no_debug_asks_a_foreign_error_and_every_one_shows_our_own() {
         &foreign,
         &|| io::Error::other(foreign()),
         &|| io::Error::other(Arc::new(foreign())),
-        &|| io::Error::other(straumr_time::over(foreign())),
-        &|| straumr_time::over(io::Error::new(io::ErrorKind::TimedOut, foreign())),
+        &|| io::Error::other(straumr_host::over(foreign())),
+        &|| straumr_host::over(io::Error::new(io::ErrorKind::TimedOut, foreign())),
     ];
     for make in layers {
         for (name, shown) in debugs(make) {
@@ -198,7 +198,7 @@ fn no_debug_asks_a_foreign_error_and_every_one_shows_our_own() {
         assert!(shown.contains(text), "{name}: {shown}");
     }
     // Of the crates that these are made on top of, every one knows the errors.
-    for (name, shown) in debugs(&|| straumr_time::over(io::ErrorKind::TimedOut.into())) {
+    for (name, shown) in debugs(&|| straumr_host::over(io::ErrorKind::TimedOut.into())) {
         assert!(shown.contains("Over"), "{name}: {shown}");
     }
     for (name, shown) in debugs(&|| io::Error::other(TlsError::BadRecordMac)) {
@@ -370,7 +370,7 @@ fn a_printed_chain_has_every_cause() {
     assert_eq!(printer.to_string(), text);
 
     // The payload of an `io::Error` is no link of its own.
-    let ended = straumr_time::over(io::Error::new(io::ErrorKind::TimedOut, "silence"));
+    let ended = straumr_host::over(io::Error::new(io::ErrorKind::TimedOut, "silence"));
     let text = straumr_base::WithCauses(&ended).to_string();
     assert_eq!(text.matches("silence").count(), 1, "{text}");
 
@@ -573,7 +573,7 @@ fn connect_refusals_reach_the_client_with_the_proxy_cause() {
         let connector = Way::Tunnel.connector(TlsPolicy::default(), addr);
         let client = BlockingClient::try_new(Config {
             connector,
-            total_timeout: straumr_time::Timeout::After(patience()),
+            total_timeout: straumr_base::time::Timeout::After(patience()),
             ..Config::default()
         })
         .unwrap();
@@ -615,7 +615,7 @@ fn a_proxy_that_wants_a_login() {
         let connector = way.connector(TlsPolicy::default(), proxy);
         let client = BlockingClient::try_new(Config {
             connector,
-            total_timeout: straumr_time::Timeout::After(patience()),
+            total_timeout: straumr_base::time::Timeout::After(patience()),
             ..Config::default()
         })
         .unwrap();

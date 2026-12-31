@@ -1,6 +1,6 @@
 use super::*;
 use crate::{Negotiated, driver::opening};
-use straumr_time::Cutoff;
+use straumr_base::time::Cutoff;
 
 pub(super) struct TokioStream<'a, S>(pub &'a mut S);
 impl<S: AsyncRead + AsyncWrite + Unpin> crate::driver::port::Stream for TokioStream<'_, S> {
@@ -263,5 +263,5 @@ async fn test_opening_shares_one_turn_across_write_flush_and_read() {
                 .is_pending()
         );
     }
-    assert_eq!(stream.0, straumr_time::Budget::LIMIT);
+    assert_eq!(stream.0, straumr_host::Budget::LIMIT);
 }

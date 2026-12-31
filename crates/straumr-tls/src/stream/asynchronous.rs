@@ -17,8 +17,9 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     task::Wake,
 };
+use straumr_base::time::Clock;
 use straumr_base::{panics::run_both, wakers::CallerWaker};
-use straumr_time::{Asked, Clock, SystemClock, ask, put_off};
+use straumr_host::{Asked, SystemClock, ask, put_off};
 
 /// How the driver reaches a transport of type `S`.
 pub(super) trait Wire<S> {
@@ -180,7 +181,7 @@ impl<'a, 'cx, W> Polled<'a, 'cx, W> {
 
     fn exhausted(&self) -> Stop<Halt> {
         if self.output != OutputContext::Final {
-            straumr_time::repoll(self.both.as_ref().unwrap_or(self.cx.waker()));
+            straumr_base::time::repoll(self.both.as_ref().unwrap_or(self.cx.waker()));
         }
         Stop::Later(if self.output == OutputContext::Reader {
             Halt::Nothing
@@ -189,7 +190,7 @@ impl<'a, 'cx, W> Polled<'a, 'cx, W> {
         })
     }
     fn come_again(&self) -> Halt {
-        straumr_time::repoll(self.cx.waker());
+        straumr_base::time::repoll(self.cx.waker());
         Halt::PutOff
     }
 }
@@ -353,13 +354,13 @@ impl<S> TlsStream<S> {
     pub(super) fn attempt_end<W: Wire<S>>(
         &mut self,
         cx: &mut Context<'_>,
-    ) -> Attempt<straumr_time::Delivery, ()> {
+    ) -> Attempt<straumr_host::Delivery, ()> {
         self.attend::<W, _>(cx, Side::Writer, |s, port| {
             // The transport is not closed after a failure: closing sends what
             // it still holds, such as the rest of a record that was given up.
             // Dropping it ends the connection.
             s.finish(port)?;
-            use straumr_time::OutputEnd;
+            use straumr_host::OutputEnd;
             port.alone();
             loop {
                 let mut end = match s.output {
@@ -417,7 +418,7 @@ macro_rules! calls {
             self.attempt_flush::<$wire>(cx)
         }
         /// A disconnect is reported only after a successful fallback flush.
-        pub fn $end(&mut self, cx: &mut Context<'_>) -> Attempt<straumr_time::Delivery, ()> {
+        pub fn $end(&mut self, cx: &mut Context<'_>) -> Attempt<straumr_host::Delivery, ()> {
             self.attempt_end::<$wire>(cx)
         }
         /// Once accepted the update is queued exactly once. Flush to ensure delivery.

@@ -4,7 +4,7 @@ use std::{
     net::{IpAddr, TcpStream, ToSocketAddrs},
     time::Duration,
 };
-use straumr_time::{Deadline, Reading, Remaining};
+use straumr_base::time::{Deadline, Reading, Remaining};
 use straumr_tls::tls::{Error, ReferenceName};
 
 const VISIT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -107,7 +107,7 @@ fn reply(from: &mut impl BufRead, code: &[u8; 3], phase: &'static str) -> io::Re
     }
 }
 
-pub(super) struct Socket(straumr_time::TimedSocket<TcpStream>, Reading);
+pub(super) struct Socket(straumr_host::TimedSocket<TcpStream>, Reading);
 
 fn remaining(end: Reading, now: Reading) -> io::Result<Remaining> {
     let left = Deadline::At(end).left(now).expect("one system clock");
@@ -176,7 +176,7 @@ impl Target {
             let left = remaining(end, Reading::system())?;
             match TcpStream::connect_timeout(&address, left.timeout().expect("finite visit")) {
                 Ok(tcp) => {
-                    let mut socket = Socket(straumr_time::TimedSocket::new(tcp)?, end);
+                    let mut socket = Socket(straumr_host::TimedSocket::new(tcp)?, end);
                     if self.smtp {
                         let mut lines = BufReader::new(&mut socket);
                         reply(&mut lines, b"220", "SMTP greeting")?;

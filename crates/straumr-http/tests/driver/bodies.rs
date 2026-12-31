@@ -344,7 +344,7 @@ fn early_success_preserves_status_and_reports_unsent_upload() {
         let response = BlockingClient::try_new(Config {
             protocol: spoken(protocol),
             // However slow the peer is, the upload does not start without it.
-            continue_timeout: straumr_time::Timeout::Off,
+            continue_timeout: straumr_base::time::Timeout::Off,
             ..setup()
         })
         .unwrap()

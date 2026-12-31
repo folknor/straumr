@@ -20,9 +20,10 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use straumr_base::time::Deadline;
+use straumr_host::TimedSocket;
 use straumr_server::tls::Acceptor;
 use straumr_test_support::{Peer, eventually, patience};
-use straumr_time::{Deadline, TimedSocket};
 use straumr_tls::{
     TlsStream,
     tls::{ClientConfig, ClientPolicy, Connection, RootCertStore, Trust},
@@ -143,16 +144,16 @@ fn every_blocking_handshake_gets_its_timeout() {
     let (socket, _listener) = silent();
     let error = under_signals(move || {
         let mut socket = TimedSocket::new(socket).unwrap();
-        socket.set_read_timeout(straumr_time::Timeout::Off);
+        socket.set_read_timeout(straumr_base::time::Timeout::Off);
         let handshake = ClientHandshake::template();
         blocking::connect_until(
             socket,
             "localhost",
             "/",
             &handshake,
-            &straumr_time::Cutoff::from_engine(
-                std::sync::Arc::clone(straumr_time::SystemClock::shared()),
-                Deadline::after(straumr_time::Reading::system(), TIMEOUT),
+            &straumr_base::time::Cutoff::from_engine(
+                std::sync::Arc::clone(straumr_host::SystemClock::shared()),
+                Deadline::after(straumr_base::time::Reading::system(), TIMEOUT),
             ),
         )
         .unwrap_err()
@@ -178,7 +179,7 @@ fn the_keepalive_of_a_websocket_ticks_over_tls() {
             .unwrap();
         // All it ever hears is a Ping and the Close.
         let mut heard = Vec::new();
-        stream.set_read_timeout(straumr_time::Timeout::After(
+        stream.set_read_timeout(straumr_base::time::Timeout::After(
             straumr_test_support::patience(),
         ));
         let end = stream.read_to_end(&mut heard);
@@ -189,13 +190,14 @@ fn the_keepalive_of_a_websocket_ticks_over_tls() {
         .build()
         .unwrap();
     let mut socket = TimedSocket::new(socket).unwrap();
-    socket.set_read_timeout(straumr_time::Timeout::After(
+    socket.set_read_timeout(straumr_base::time::Timeout::After(
         straumr_test_support::patience(),
     ));
     let mut tls = TlsStream::new(socket, Connection::client(&config).unwrap()).unwrap();
     let error = under_signals(move || {
         // Nothing else makes a read return.
-        tls.get_mut().set_read_timeout(straumr_time::Timeout::Off);
+        tls.get_mut()
+            .set_read_timeout(straumr_base::time::Timeout::Off);
         let keepalive = Keepalive::new()
             .with_ping_interval(NonZeroDuration::new(TIMEOUT).unwrap())
             .with_idle_timeout(TIMEOUT * 15);
@@ -234,7 +236,7 @@ fn a_write_goes_on_after_its_timeout_without_loss_or_repetition() {
                 straumr_test_support::patience(),
             )
             .unwrap();
-        stream.set_read_timeout(straumr_time::Timeout::After(
+        stream.set_read_timeout(straumr_base::time::Timeout::After(
             straumr_test_support::patience(),
         ));
         wait.recv().unwrap();
@@ -247,7 +249,7 @@ fn a_write_goes_on_after_its_timeout_without_loss_or_repetition() {
         .build()
         .unwrap();
     let mut socket = TimedSocket::new(socket).unwrap();
-    socket.set_read_timeout(straumr_time::Timeout::After(
+    socket.set_read_timeout(straumr_base::time::Timeout::After(
         straumr_test_support::patience(),
     ));
     let mut tls = TlsStream::new(socket, Connection::client(&config).unwrap()).unwrap();
@@ -270,7 +272,7 @@ fn a_write_goes_on_after_its_timeout_without_loss_or_repetition() {
         assert!(tls.output_owed());
         go_on.send(()).unwrap();
         tls.get_mut()
-            .set_write_timeout(straumr_time::Timeout::After(
+            .set_write_timeout(straumr_base::time::Timeout::After(
                 straumr_test_support::patience(),
             ));
         let data = pattern(sent);
@@ -413,7 +415,7 @@ fn the_child_reads() {
     let timeout = Duration::from_millis(words.next().unwrap().parse().unwrap());
     let socket = TcpStream::connect(("127.0.0.1", port)).unwrap();
     let mut socket = TimedSocket::new(socket).unwrap();
-    socket.set_read_timeout(straumr_time::Timeout::After(timeout));
+    socket.set_read_timeout(straumr_base::time::Timeout::After(timeout));
     socket.write_all(b"!").unwrap();
     let read = socket.read(&mut [0]).map_err(|error| error.kind());
     println!("the read gave {read:?}");
@@ -477,12 +479,12 @@ fn an_opening_over_tls_gets_its_deadline() {
             .build()
             .unwrap();
         let mut socket = TimedSocket::new(socket).unwrap();
-        socket.set_read_timeout(straumr_time::Timeout::After(
+        socket.set_read_timeout(straumr_base::time::Timeout::After(
             straumr_test_support::patience(),
         ));
         let mut tls = TlsStream::new(socket, Connection::client(&config).unwrap()).unwrap();
         tls.get_mut()
-            .set_read_timeout(own.map_or(straumr_time::Timeout::Off, Into::into));
+            .set_read_timeout(own.map_or(straumr_base::time::Timeout::Off, Into::into));
         let (error, took) = under_signals(move || {
             let begun = Instant::now();
             let handshake = ClientHandshake::template();
@@ -491,9 +493,9 @@ fn an_opening_over_tls_gets_its_deadline() {
                 "localhost",
                 "/",
                 &handshake,
-                &straumr_time::Cutoff::from_engine(
-                    std::sync::Arc::clone(straumr_time::SystemClock::shared()),
-                    Deadline::At(straumr_time::TimeBase::System.reading(begun) + TIMEOUT),
+                &straumr_base::time::Cutoff::from_engine(
+                    std::sync::Arc::clone(straumr_host::SystemClock::shared()),
+                    Deadline::At(straumr_base::time::TimeBase::System.reading(begun) + TIMEOUT),
                 ),
             );
             (opened.unwrap_err(), begun.elapsed())

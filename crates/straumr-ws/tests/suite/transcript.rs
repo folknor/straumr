@@ -18,7 +18,7 @@ struct Peer {
     flushed: usize,
     shut: bool,
 }
-impl straumr_time::BoundedIo for Peer {
+impl straumr_host::BoundedIo for Peer {
     fn bounded(&self) -> bool {
         false
     }

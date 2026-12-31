@@ -86,15 +86,15 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let cfg = straumr_http::Config {
         clock: Some(Arc::new(CountingClock::new(&timers))),
         idle_pool: Some(IdlePool {
-            timeout: straumr_time::Timeout::After(pool_timeout),
+            timeout: straumr_base::time::Timeout::After(pool_timeout),
             max_per_host: pool_size,
         }),
         max_connections_per_host: straumr_http::ConnectionsPerHost::new(opened_usize)
             .map_err(|error| error.to_string())?,
-        idle_timeout: straumr_time::Timeout::After(beyond),
-        total_timeout: straumr_time::Timeout::After(TOTAL),
+        idle_timeout: straumr_base::time::Timeout::After(beyond),
+        total_timeout: straumr_base::time::Timeout::After(TOTAL),
         dial: straumr_http::DialOptions {
-            keepalive: straumr_time::Timeout::Off,
+            keepalive: straumr_base::time::Timeout::Off,
             ..Default::default()
         },
         limits: {
@@ -214,7 +214,8 @@ fn open(client: &BlockingClient, url: &str, count: usize, wire: Wire) -> Outcome
                     let sent = Request::get(url)
                         .map_err(|e| format!("{url}: {e}"))
                         .and_then(|mut request| {
-                            request.timeout = Some(straumr_time::Timeout::After(SETUP_TIMEOUT));
+                            request.timeout =
+                                Some(straumr_base::time::Timeout::After(SETUP_TIMEOUT));
                             client.send(request).map_err(|e| format!("open: {e}"))
                         });
                     // Every opener reaches the barrier, failed or not, so
@@ -243,8 +244,8 @@ struct Hold {
 impl Hold {
     fn start(client: &BlockingClient, url: &str, observation: Duration) -> Result<Self, Failure> {
         let mut request = Request::get(url).map_err(|e| format!("{url}: {e}"))?;
-        request.head_timeout = Some(straumr_time::Timeout::After(observation / 2));
-        request.timeout = Some(straumr_time::Timeout::After(observation + BACKSTOP));
+        request.head_timeout = Some(straumr_base::time::Timeout::After(observation / 2));
+        request.timeout = Some(straumr_base::time::Timeout::After(observation + BACKSTOP));
         let client = client.clone();
         let thread = std::thread::Builder::new()
             .name("held-request".into())

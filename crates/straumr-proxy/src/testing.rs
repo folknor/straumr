@@ -7,7 +7,7 @@ use std::{
 use straumr_test_support::{Peer, Server};
 
 pub(crate) fn monotonic_now() -> Instant {
-    straumr_time::Clock::now(&straumr_time::SystemClock)
+    straumr_base::time::Clock::now(&straumr_host::SystemClock)
 }
 
 /// A server on a port of its own, for one connection after another.
@@ -20,22 +20,22 @@ pub(crate) fn serve(serve: impl FnMut(Peer) + Send + 'static) -> Server {
 /// An hour passes behind this many readings, as when the thread is held up there. Nothing
 /// sleeps to its end on it, so whoever would only wait hangs.
 pub(crate) struct Late {
-    start: straumr_time::TimeSource<Instant>,
+    start: straumr_base::time::TimeSource<Instant>,
     readings: std::sync::Mutex<usize>,
     in_time: usize,
 }
 impl Late {
     pub(crate) fn after(in_time: usize) -> Arc<Self> {
         Arc::new(Self {
-            start: straumr_time::TimeSource::new(monotonic_now()),
+            start: straumr_base::time::TimeSource::new(monotonic_now()),
             readings: std::sync::Mutex::default(),
             in_time,
         })
     }
 }
 // own clock: it counts a reading and gives the time in one step, whatever thread asks.
-impl straumr_time::Clock for Late {
-    fn base(&self) -> straumr_time::TimeBase {
+impl straumr_base::time::Clock for Late {
+    fn base(&self) -> straumr_base::time::TimeBase {
         self.start.base()
     }
     fn now(&self) -> Instant {
@@ -44,7 +44,7 @@ impl straumr_time::Clock for Late {
         let late = *readings > self.in_time;
         *self.start + Duration::from_secs(if late { 3600 } else { 0 })
     }
-    fn sleep_until(&self, _: Instant) -> straumr_time::Sleep {
+    fn sleep_until(&self, _: Instant) -> straumr_base::time::Sleep {
         Box::pin(std::future::pending())
     }
 }

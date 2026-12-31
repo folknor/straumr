@@ -6,7 +6,7 @@ use super::*;
 fn a_stream_that_is_not_read_holds_up_no_other() {
     everywhere(|at| {
         let server = start_with(at, app(), |setup| {
-            setup.config.transport.write_timeout = straumr_time::Timeout::After(MOMENT * 2);
+            setup.config.transport.write_timeout = straumr_base::time::Timeout::After(MOMENT * 2);
         });
         let mut client = server.client_with(
             conn::Config::default()
@@ -57,7 +57,7 @@ fn small_buffers(at: At, set: impl Fn(&mut Setup)) -> (Served, Box<dyn Stream>) 
 fn a_client_that_takes_nothing_is_cut_off() {
     everywhere(|at| {
         let (server, stream) = small_buffers(at, |setup| {
-            setup.config.transport.write_timeout = straumr_time::Timeout::After(MOMENT);
+            setup.config.transport.write_timeout = straumr_base::time::Timeout::After(MOMENT);
         });
         let mut client = server.client_on(
             stream,
@@ -153,7 +153,7 @@ fn a_slow_client_gets_all_of_it_before_it_makes_room() {
     everywhere(|at| {
         let server = start_with(at, app(), |setup| {
             setup.admission.max_connections = 1;
-            setup.admission.admission_timeout = straumr_time::Timeout::After(BEYOND);
+            setup.admission.admission_timeout = straumr_base::time::Timeout::After(BEYOND);
         });
         let mut old = slow_client(&server, conn::Config::default());
         let large = [old.get("/large")];
@@ -194,7 +194,7 @@ fn a_slow_client_that_says_goodbye_gets_all_of_it() {
 fn a_shared_window_stall_belongs_to_the_connection() {
     everywhere(|at| {
         let server = start_with(at, app(), |setup| {
-            setup.config.transport.write_timeout = straumr_time::Timeout::After(MOMENT);
+            setup.config.transport.write_timeout = straumr_base::time::Timeout::After(MOMENT);
         });
         let mut client = server.client_with(
             conn::Config::default()
@@ -231,7 +231,7 @@ fn uploads_that_wait_for_a_place_leave_room_for_the_one_that_has_it() {
     const WAITING: usize = 8;
     const UPLOAD: usize = 300 * 1024;
     everywhere(|at| {
-        let limit = Concurrency::new(1).queue(WAITING, straumr_time::Timeout::Off);
+        let limit = Concurrency::new(1).queue(WAITING, straumr_base::time::Timeout::Off);
         let (entered, seen) = mpsc::channel();
         let mut app = app();
         app.sync_route(
@@ -306,7 +306,7 @@ fn uploads_beyond_the_queue_are_refused_before_they_are_sent() {
     use straumr_server::web::{Concurrency, NoPlace};
     const ROOM: usize = 1 + 2;
     everywhere(|at| {
-        let limit = Concurrency::new(1).queue(ROOM - 1, straumr_time::Timeout::Off);
+        let limit = Concurrency::new(1).queue(ROOM - 1, straumr_base::time::Timeout::Off);
         let mut app = app();
         app.collected_route(Method::POST, "/", BodyLimit(1 << 20), &limit, |_, body| {
             ok().body(body.len().to_string().into_bytes())

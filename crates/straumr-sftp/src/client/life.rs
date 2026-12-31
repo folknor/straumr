@@ -89,7 +89,7 @@ impl Attempt {
         }
     }
 
-    pub(super) fn bound(&self, start: straumr_time::Reading, hard: Deadline) -> Bound {
+    pub(super) fn bound(&self, start: straumr_base::time::Reading, hard: Deadline) -> Bound {
         match self.state {
             Life::Opening { until, timeout } => Bound {
                 until,
@@ -265,7 +265,7 @@ mod tests {
 
     #[test]
     fn phase_wins_ties_and_progress_restores_idle_budget() {
-        let now = straumr_time::Reading::system();
+        let now = straumr_base::time::Reading::system();
         let options = SessionOptions::default();
         let idle = options.idle_timeout;
         let connect = Deadline::after(now, options.connect_timeout.get());

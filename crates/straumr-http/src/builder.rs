@@ -84,7 +84,7 @@ impl<C> RequestBuilder<C> {
         self.step(|request| request.range(start, end))
     }
     /// Sets [`Request::timeout`].
-    pub fn timeout(self, timeout: impl Into<straumr_time::Timeout>) -> Self {
+    pub fn timeout(self, timeout: impl Into<straumr_base::time::Timeout>) -> Self {
         self.edit(|request| request.timeout = Some(timeout.into()))
     }
     /// For all that is a field of [`Request`] and has no method here, such as
@@ -245,7 +245,7 @@ mod tests {
         );
         assert_eq!(
             request.timeout,
-            Some(straumr_time::Timeout::After(Duration::from_secs(3)))
+            Some(straumr_base::time::Timeout::After(Duration::from_secs(3)))
         );
         assert_eq!(request.replay, Some(Replay::StaleConnection));
     }

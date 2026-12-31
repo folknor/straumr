@@ -34,7 +34,7 @@ const BLOCK: usize = 1 << 18;
 /// Sends messages until one of them ends in an error, to a peer that reads nothing. The system
 /// takes some of them, however many. How many there are with the last one, which is not out yet
 /// and which nobody has to send again.
-fn flood(ws: &mut WebSocket<impl straumr_time::BoundedIo>) -> (usize, Error) {
+fn flood(ws: &mut WebSocket<impl straumr_host::BoundedIo>) -> (usize, Error) {
     let block = vec![7; BLOCK];
     let mut sent = 1;
     loop {
@@ -102,13 +102,13 @@ impl Sessions {
         }
     }
 
-    fn connect(&self) -> WebSocket<blocking::Untimed<Box<dyn straumr_time::Punctual + Send>>> {
+    fn connect(&self) -> WebSocket<blocking::Untimed<Box<dyn straumr_host::Punctual + Send>>> {
         let socket = self.running.connect().into_timed();
         let stream = secured(socket, self.tls.as_ref());
         let handshake = ClientHandshake::template();
-        let end = straumr_time::Cutoff::after(
-            std::sync::Arc::clone(straumr_time::SystemClock::shared()),
-            straumr_time::Timeout::Off,
+        let end = straumr_base::time::Cutoff::after(
+            std::sync::Arc::clone(straumr_host::SystemClock::shared()),
+            straumr_base::time::Timeout::Off,
         );
         blocking::connect_until(
             blocking::Untimed(stream),
@@ -150,7 +150,7 @@ fn with_security(server: Server, listener: TcpListener, _: bool) -> (Server, Opt
 }
 
 #[cfg(feature = "tls")]
-fn secured(socket: TimedSocket, tls: Option<&Client>) -> Box<dyn straumr_time::Punctual + Send> {
+fn secured(socket: TimedSocket, tls: Option<&Client>) -> Box<dyn straumr_host::Punctual + Send> {
     use straumr_tls::{TlsStream, tls::Connection};
     match tls {
         Some(config) => {
@@ -160,7 +160,7 @@ fn secured(socket: TimedSocket, tls: Option<&Client>) -> Box<dyn straumr_time::P
     }
 }
 #[cfg(not(feature = "tls"))]
-fn secured(socket: TimedSocket, _: Option<&Client>) -> Box<dyn straumr_time::Punctual + Send> {
+fn secured(socket: TimedSocket, _: Option<&Client>) -> Box<dyn straumr_host::Punctual + Send> {
     Box::new(socket)
 }
 
@@ -216,14 +216,14 @@ fn a_session_goes_on_with_output_that_was_cut() {
         let (cut, was_cut) = mpsc::channel();
         let server = Sessions::start(tls, move |mut ws, _| {
             ws.get_mut()
-                .try_set_write_timeout(straumr_time::Timeout::After(SHORT))
+                .try_set_write_timeout(straumr_base::time::Timeout::After(SHORT))
                 .unwrap();
             let (sent, error) = flood(&mut ws);
             assert!(error.is_timeout() && ws.connection().is_open(), "{error:?}");
             cut.send(sent).unwrap();
             assert_eq!(ws.read().unwrap(), Message::text("all of it"));
             ws.get_mut()
-                .try_set_write_timeout(straumr_time::Timeout::Off)
+                .try_set_write_timeout(straumr_base::time::Timeout::Off)
                 .unwrap();
             ws.send_text("so it is").unwrap();
             ws.shutdown().unwrap();
@@ -240,7 +240,7 @@ fn a_session_goes_on_with_output_that_was_cut() {
         client
             .get_mut()
             .0
-            .say_goodbye(straumr_time::Confirmation::Wait)
+            .say_goodbye(straumr_host::Confirmation::Wait)
             .unwrap();
         drop(client);
         server.finish();
@@ -256,7 +256,7 @@ fn a_write_timeout_of_the_connection_ends_a_send() {
             let mut ws =
                 WebSocket::from_upgraded(ws.into_inner(), &[], conn.with_write_timeout(SHORT));
             ws.get_mut()
-                .try_set_write_timeout(straumr_time::Timeout::Off)
+                .try_set_write_timeout(straumr_base::time::Timeout::Off)
                 .unwrap();
             ended.send(flood(&mut ws).1).unwrap();
         });
@@ -279,7 +279,7 @@ fn a_stop_is_told_wherever_a_session_reads() {
                 let mut sent = 0;
                 if stuck {
                     ws.get_mut()
-                        .try_set_write_timeout(straumr_time::Timeout::After(SHORT))
+                        .try_set_write_timeout(straumr_base::time::Timeout::After(SHORT))
                         .unwrap();
                     let (all, error) = flood(&mut ws);
                     assert!(error.is_timeout());
@@ -290,10 +290,10 @@ fn a_stop_is_told_wherever_a_session_reads() {
                 let Err(Error::Io(error)) = ws.read() else {
                     panic!("no word of the stop")
                 };
-                tell.send(straumr_time::is_recalled(&error)).unwrap();
+                tell.send(straumr_host::is_recalled(&error)).unwrap();
                 // The client takes what is left, in its own time.
                 ws.get_mut()
-                    .try_set_write_timeout(straumr_time::Timeout::Off)
+                    .try_set_write_timeout(straumr_base::time::Timeout::Off)
                     .unwrap();
                 assert_eq!(ws.read().unwrap(), Message::text("one more"));
                 ws.shutdown().unwrap();
@@ -315,7 +315,7 @@ fn a_stop_is_told_wherever_a_session_reads() {
             client
                 .get_mut()
                 .0
-                .say_goodbye(straumr_time::Confirmation::Wait)
+                .say_goodbye(straumr_host::Confirmation::Wait)
                 .unwrap();
             drop(client);
             assert!(next(&told));
@@ -334,12 +334,12 @@ fn the_time_of_the_connection_ends_a_read_whose_output_is_stuck() {
         let (stuck, late) = mpsc::channel();
         let (ended, end) = mpsc::channel();
         let limit = |server: &mut Server| {
-            server.config.transport.connection_timeout = straumr_time::Timeout::After(BEYOND);
+            server.config.transport.connection_timeout = straumr_base::time::Timeout::After(BEYOND);
             server.config.transport.clocks.monotonic = Some(clock.handle());
         };
         let server = Sessions::start_with(tls, limit, move |mut ws, _| {
             ws.get_mut()
-                .try_set_write_timeout(straumr_time::Timeout::After(SHORT))
+                .try_set_write_timeout(straumr_base::time::Timeout::After(SHORT))
                 .unwrap();
             assert!(flood(&mut ws).1.is_timeout());
             stuck.send(()).unwrap();
@@ -424,8 +424,8 @@ fn a_websocket_over_an_accepted_tls_stream_keeps_its_timers() {
             let mut stream = acceptor
                 .accept(listener.accept().unwrap().0, patience())
                 .unwrap();
-            stream.set_read_timeout(straumr_time::Timeout::Off);
-            stream.set_write_timeout(straumr_time::Timeout::Off);
+            stream.set_read_timeout(straumr_base::time::Timeout::Off);
+            stream.set_write_timeout(straumr_base::time::Timeout::Off);
             let conn = Connection::server();
             let told = match case {
                 "silence" => {
@@ -465,9 +465,9 @@ fn a_stream_with_no_time_takes_what_is_there() {
     for tls in kinds() {
         let server = Sessions::start(tls, |ws, _| {
             let mut stream = ws.into_inner();
-            stream.set_read_timeout(straumr_time::Timeout::After(Duration::ZERO));
+            stream.set_read_timeout(straumr_base::time::Timeout::After(Duration::ZERO));
             stream
-                .try_set_write_timeout(straumr_time::Timeout::After(Duration::ZERO))
+                .try_set_write_timeout(straumr_base::time::Timeout::After(Duration::ZERO))
                 .unwrap();
             assert_eq!(stream.read(&mut []).unwrap(), 0);
             stream.write_all(b"\x81\x02go").unwrap();
@@ -512,7 +512,7 @@ fn a_stop_is_told_through_a_tls_of_the_session() {
         let mut tls = TlsStream::new(ws.into_inner(), Connection::server(&config)).unwrap();
         tell.send(true).unwrap();
         let error = tls.read(&mut [0]).unwrap_err();
-        tell.send(straumr_time::is_recalled(&error)).unwrap();
+        tell.send(straumr_host::is_recalled(&error)).unwrap();
         let mut byte = [0];
         tls.read_exact(&mut byte).unwrap();
         assert_eq!(&byte, b"x");

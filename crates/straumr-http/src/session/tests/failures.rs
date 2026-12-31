@@ -1,5 +1,5 @@
 use super::*;
-use straumr_time::Timeout;
+use straumr_base::time::Timeout;
 
 const REFUSED: TlsError = TlsError::AlertReceived(AlertDescription::CertificateRequired);
 

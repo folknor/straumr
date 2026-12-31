@@ -250,7 +250,9 @@ impl<S> Shared<S> {
             return;
         }
         // panic: publish the failure before the setter unwinds.
-        let now = match catch_unwind(AssertUnwindSafe(|| straumr_time::now(self.clock.as_ref()))) {
+        let now = match catch_unwind(AssertUnwindSafe(|| {
+            straumr_base::time::now(self.clock.as_ref())
+        })) {
             Ok(now) => self.start.elapsed(now),
             Err(panic) => {
                 self.clock_failed();
@@ -494,7 +496,7 @@ impl<S> Access<'_, S> {
             wakers,
             split: shared.is_some(),
             side,
-            budget: straumr_time::Budget::default(),
+            budget: straumr_host::Budget::default(),
             again: false,
             tell_other: false,
         };
@@ -787,17 +789,17 @@ mod tests {
         assert_eq!(second.counts(), (1, 1));
     }
 
-    struct Brittle(AtomicBool, straumr_time::TokioClock);
+    struct Brittle(AtomicBool, straumr_host::TokioClock);
     // own clock: the time is Tokio's, and nobody may sleep on it.
     impl Clock for Brittle {
-        fn base(&self) -> straumr_time::TimeBase {
+        fn base(&self) -> straumr_base::time::TimeBase {
             self.1.base()
         }
         fn now(&self) -> Instant {
             assert!(!self.0.load(Ordering::Relaxed), "clock retired");
             self.1.now()
         }
-        fn sleep_until(&self, _: Instant) -> straumr_time::Sleep {
+        fn sleep_until(&self, _: Instant) -> straumr_base::time::Sleep {
             unreachable!()
         }
     }
@@ -813,7 +815,7 @@ mod tests {
 
         let clock = Arc::new(Brittle(
             AtomicBool::new(false),
-            straumr_time::TokioClock::current(),
+            straumr_host::TokioClock::current(),
         ));
         let (stream, _peer) = ::tokio::io::duplex(64);
         let (mut recv, mut send) = WebSocket::from_upgraded_with_clock(
@@ -844,7 +846,7 @@ mod tests {
     async fn a_panic_during_deferred_admission_releases_the_slot_and_retires_the_clock() {
         let clock = Arc::new(Brittle(
             AtomicBool::new(false),
-            straumr_time::TokioClock::current(),
+            straumr_host::TokioClock::current(),
         ));
         let (stream, _peer) = ::tokio::io::duplex(64);
         let (recv, mut send) = WebSocket::from_upgraded_with_clock(

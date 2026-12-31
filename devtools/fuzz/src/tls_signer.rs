@@ -20,11 +20,11 @@ use std::{
 };
 
 use straumr_base::entropy::EntropySource;
+use straumr_base::time::{Clock, Sleep};
 use straumr_fuzz_engine::{
     Marks, Seed, Target,
     wire::{End, Wire},
 };
-use straumr_time::{Clock, Sleep};
 use straumr_tls::{
     Awaited, TlsStream,
     signature_registry::SignatureScheme,
@@ -47,10 +47,10 @@ pub const TARGETS: &[Target] = &[Target {
 const NOW: Duration = Duration::ZERO;
 const LEAVES: AlertDescription = AlertDescription::HandshakeFailure;
 
-struct Still(straumr_time::TimeSource<Instant>);
+struct Still(straumr_base::time::TimeSource<Instant>);
 // own clock: it only ever stands for itself.
 impl Clock for Still {
-    fn base(&self) -> straumr_time::TimeBase {
+    fn base(&self) -> straumr_base::time::TimeBase {
         self.0.base()
     }
     fn now(&self) -> Instant {
@@ -246,7 +246,7 @@ fn run(data: &[u8], marks: &mut Marks) {
     let mut reason = None;
     // How the peer has left, if nobody has read that yet.
     let mut left = None;
-    let clock = Still(straumr_time::TimeSource::new(Instant::now()));
+    let clock = Still(straumr_base::time::TimeSource::new(Instant::now()));
     let opened = TlsStream::new_awaiting_on(
         Lent(Rc::clone(&world)),
         conn,

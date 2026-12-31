@@ -72,7 +72,7 @@
 //! `straumr_tls::TlsStream` over that if there is one. Its timeouts hold, and it survives
 //! them. A read whose timeout passes also says that no message had come, which the
 //! [`Keepalive`] goes by. TLS sends before it reads, and only over a
-//! `TimedSocket`, or a transport with `straumr_time::TransportWaits`, does it look for input if there is no
+//! `TimedSocket`, or a transport with `straumr_host::TransportWaits`, does it look for input if there is no
 //! room for that. Over anything else a peer that takes nothing can be taken for one that is
 //! silent. The stream that `dial` returns keeps its timeouts too, and reads whether or not there is
 //! room.
@@ -83,7 +83,7 @@
 //! the stream may, so without a read timeout until one of the two happens. Once all is out, the
 //! read for the message begins, with a read timeout of its own. A `TimedSocket` and the stream of
 //! `dial` can do that, also under a blocking `TlsStream`, and so can a transport of your own that says
-//! how with `straumr_time::TransportWaits::no_input`. If it has `TransportWaits` and does not say how, the call gives a timeout as soon as
+//! how with `straumr_host::TransportWaits::no_input`. If it has `TransportWaits` and does not say how, the call gives a timeout as soon as
 //! nothing can go on. Over a stream without any of that, such as a bare `TcpStream`, the call
 //! waits for input alone, and a peer that says nothing until it has the whole message waits as well:
 //! there a write timeout needs a read timeout beside it, and a [`flush`](WebSocket::flush) or
@@ -99,7 +99,7 @@
 //!
 //! That takes a stream that asks how long it may wait: a `TimedSocket`, also under a blocking
 //! `TlsStream`, the stream of `dial`, an upgraded one of `straumr-server` that was taken over, and
-//! any with `straumr_time::TransportWaits` that asks `TransportWaits::until`. **Nothing can interrupt a call of any other stream**, such as a bare
+//! any with `straumr_host::TransportWaits` that asks `TransportWaits::until`. **Nothing can interrupt a call of any other stream**, such as a bare
 //! `TcpStream`. There the timers are looked at between the calls, so give it a read timeout and a
 //! write timeout, and call `read` again after each. Allow for them in the
 //! [idle timeout](crate::Keepalive::with_idle_timeout).
@@ -158,11 +158,12 @@ use std::{
     time::Duration,
 };
 
-use straumr_time::{
-    Bound, BoundedIo, Clock, Exchanged, Operation, Step as Next, SystemClock, exchange,
-    read_past_loss, read_until_loss, without_waiting,
+use straumr_base::time::Clock;
+use straumr_host::{
+    Bound, BoundedIo, Exchanged, Operation, Step as Next, SystemClock, exchange, read_past_loss,
+    read_until_loss, without_waiting,
 };
-pub use straumr_time::{Socket, TimedSocket};
+pub use straumr_host::{Socket, TimedSocket};
 
 use crate::{
     AcceptPolicy, ClientHandshake, Connection,
@@ -184,7 +185,7 @@ pub use port::Untimed;
 mod handshake;
 pub use handshake::{accept, accept_until, accept_with, connect, connect_until, connect_with};
 
-pub use straumr_time::Punctual;
+pub use straumr_host::Punctual;
 
 /// A WebSocket over a blocking stream.
 ///
@@ -202,7 +203,7 @@ pub struct WebSocket<S: BoundedIo> {
 #[derive(Default)]
 struct Operations {
     /// Consecutive interruptions from a caller-supplied blocking stream.
-    interruptions: straumr_time::Budget,
+    interruptions: straumr_host::Budget,
     read: Operation,
     write: Operation,
 }
@@ -253,7 +254,7 @@ impl<S: BoundedIo> WebSocket<S> {
         clock: Arc<dyn Clock>,
     ) -> Self {
         assert!(
-            straumr_time::BlockingClock::supports(clock.as_ref()),
+            straumr_host::BlockingClock::supports(clock.as_ref()),
             "a blocking WebSocket needs an independent clock"
         );
         Self::opened(stream, Session::new(connection, leftover), clock)
@@ -263,7 +264,7 @@ impl<S: BoundedIo> WebSocket<S> {
             stream,
             start: crate::keepalive::Epoch::new(
                 &driver.phase.conn,
-                straumr_time::now(clock.as_ref()),
+                straumr_base::time::now(clock.as_ref()),
             ),
             driver,
             clock,
@@ -273,18 +274,19 @@ impl<S: BoundedIo> WebSocket<S> {
     fn bound(&self, limit: Option<crate::driver::Limit>) -> Option<Bound> {
         let limit = limit?;
         Some(Bound {
-            cutoff: straumr_time::Cutoff::from_engine(
+            cutoff: straumr_base::time::Cutoff::from_engine(
                 Arc::clone(&self.clock),
                 self.start
                     .deadline(Duration::from_millis(limit.at.as_u64())),
             ),
             write: limit.write,
-            transport: straumr_time::TransportTimeout::Keep,
+            transport: straumr_host::TransportTimeout::Keep,
         })
     }
 
     fn elapsed(&self) -> Duration {
-        self.start.elapsed(straumr_time::now(self.clock.as_ref()))
+        self.start
+            .elapsed(straumr_base::time::now(self.clock.as_ref()))
     }
 
     /// Reads until a message, Ping, Pong, or Close arrives. A Ping queues
@@ -600,7 +602,7 @@ impl<S: BoundedIo> WebSocket<S> {
     /// ```
     pub fn shutdown_with(
         &mut self,
-        mut end_output: impl FnMut(&mut S, straumr_time::Confirmation) -> io::Result<()>,
+        mut end_output: impl FnMut(&mut S, straumr_host::Confirmation) -> io::Result<()>,
     ) -> Result<(), Error> {
         self.pump_to_the_end(
             &mut Attempts::blocking(self.stream.bounded()),
@@ -683,7 +685,7 @@ impl<S: Punctual> WebSocket<S> {
                 let said = stream.say_goodbye(handshake_done.confirmation());
                 // It is said again, which the socket has to be open for.
                 if matches!(&said, Err(e) if e.kind() == io::ErrorKind::Interrupted ||
-                    straumr_time::blocking_retry(e, straumr_time::Way::Write) != straumr_time::Retry::Final)
+                    straumr_host::blocking_retry(e, straumr_host::Way::Write) != straumr_host::Retry::Final)
                 {
                     return said;
                 }
@@ -691,7 +693,7 @@ impl<S: Punctual> WebSocket<S> {
                 said.and(
                     stream
                         .shut_output()
-                        .and_then(straumr_time::WriteEnd::reported),
+                        .and_then(straumr_host::WriteEnd::reported),
                 )
             },
         )
@@ -769,7 +771,7 @@ fn blocking_read_returns_after_a_turn_of_interruptions() {
     impl Read for Cuts {
         fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
             self.0 += 1;
-            assert!(self.0 <= straumr_time::Budget::LIMIT);
+            assert!(self.0 <= straumr_host::Budget::LIMIT);
             Err(io::ErrorKind::Interrupted.into())
         }
     }
@@ -790,19 +792,19 @@ fn blocking_read_returns_after_a_turn_of_interruptions() {
             cause: crate::InterruptionCause::Deferred
         })
     );
-    assert!(matches!(error, Error::Io(e) if straumr_time::is_deferred(&e)));
-    assert_eq!(ws.get_ref().0.0, straumr_time::Budget::LIMIT);
+    assert!(matches!(error, Error::Io(e) if straumr_host::is_deferred(&e)));
+    assert_eq!(ws.get_ref().0.0, straumr_host::Budget::LIMIT);
 }
 
 /// While its output is stuck too. The deferral needs no mark: it ends the call with its timeouts,
 /// and nothing in it makes the read again.
 #[test]
 fn a_deferral_between_both_directions_ends_the_call() {
-    struct Stuck(straumr_time::TransportWaits, usize);
+    struct Stuck(straumr_host::TransportWaits, usize);
     impl Read for Stuck {
         fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
             self.1 += 1;
-            assert!(self.1 <= straumr_time::Budget::LIMIT);
+            assert!(self.1 <= straumr_host::Budget::LIMIT);
             Err(io::ErrorKind::Interrupted.into())
         }
     }
@@ -819,7 +821,7 @@ fn a_deferral_between_both_directions_ends_the_call() {
             true
         }
     }
-    let stream = Stuck(straumr_time::TransportWaits::default(), 0);
+    let stream = Stuck(straumr_host::TransportWaits::default(), 0);
     let mut ws = WebSocket::from_upgraded(stream, &[], Connection::server());
     ws.feed(Message::from("x")).unwrap();
     for _ in 0..2 {
@@ -829,13 +831,13 @@ fn a_deferral_between_both_directions_ends_the_call() {
             error.interruption().map(|why| why.cause),
             Some(crate::InterruptionCause::Deferred)
         );
-        assert_eq!(ws.get_ref().1, straumr_time::Budget::LIMIT);
+        assert_eq!(ws.get_ref().1, straumr_host::Budget::LIMIT);
     }
 }
 
 #[test]
 fn interrupted_output_yields_without_losing_the_frame() {
-    use straumr_time::Budget;
+    use straumr_host::Budget;
     struct Cuts {
         flush: bool,
         calls: usize,
@@ -885,7 +887,7 @@ fn interrupted_output_yields_without_losing_the_frame() {
                 cause: crate::InterruptionCause::Deferred
             })
         );
-        assert!(matches!(error, Error::Io(e) if straumr_time::is_deferred(&e)));
+        assert!(matches!(error, Error::Io(e) if straumr_host::is_deferred(&e)));
         assert_eq!(ws.get_ref().calls, Budget::LIMIT);
         assert_eq!(ws.get_ref().sent.len(), if flush { 3 } else { 0 });
         ws.get_mut().calls = 0;
@@ -908,11 +910,11 @@ fn interrupted_end_of_output_can_be_resumed() {
     let error = ws
         .shutdown_with(|_, _| {
             calls += 1;
-            assert!(calls <= straumr_time::Budget::LIMIT);
+            assert!(calls <= straumr_host::Budget::LIMIT);
             Err(io::ErrorKind::Interrupted.into())
         })
         .unwrap_err();
-    assert_eq!(calls, straumr_time::Budget::LIMIT);
+    assert_eq!(calls, straumr_host::Budget::LIMIT);
     assert_eq!(
         error.interruption(),
         Some(crate::Interruption {

@@ -3,7 +3,7 @@
 use super::{IoOperation, OutputOp, ReadFeedback};
 use crate::InterruptionCause;
 use std::io;
-use straumr_time::{Operation, Retry, Way, blocking_retry, over};
+use straumr_host::{Operation, Retry, Way, blocking_retry, over};
 
 /// Whether the closing handshake has already delivered both Closes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,7 +23,7 @@ impl HandBack {
         Self(error, InterruptionCause::Timeout)
     }
     pub(crate) fn deferred() -> Self {
-        Self(straumr_time::deferred(), InterruptionCause::Deferred)
+        Self(straumr_host::deferred(), InterruptionCause::Deferred)
     }
 }
 
@@ -55,7 +55,7 @@ impl<T> Output<T> {
                 straumr_base::panics::discard(e);
                 Self::Interrupted
             }
-            Err(e) if blocking.is_some() && straumr_time::is_deferred(&e) => {
+            Err(e) if blocking.is_some() && straumr_host::is_deferred(&e) => {
                 return Err(HandBack(e, InterruptionCause::Deferred));
             }
             Err(e) if blocking.is_some() && blocking_retry(&e, Way::Write) == Retry::Room => {
@@ -99,17 +99,17 @@ impl ReadFeedback {
         Ok(match read {
             Ok(0) => Self::Eof,
             Ok(n) => Self::Bytes(n),
-            Err(e) if blocking.is_some() && straumr_time::is_recalled(&e) => {
+            Err(e) if blocking.is_some() && straumr_host::is_recalled(&e) => {
                 return Err(HandBack(e, InterruptionCause::Recalled));
             }
-            Err(e) if blocking.is_some() && straumr_time::is_deferred(&e) => {
+            Err(e) if blocking.is_some() && straumr_host::is_deferred(&e) => {
                 return Err(HandBack(e, InterruptionCause::Deferred));
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {
                 straumr_base::panics::discard(e);
                 Self::Interrupted
             }
-            Err(e) if straumr_time::is_news_of_loss(&e) => {
+            Err(e) if straumr_host::is_news_of_loss(&e) => {
                 if let Some(op) = blocking {
                     op.resume(&e);
                 }
@@ -128,10 +128,10 @@ impl ReadFeedback {
 }
 
 impl Goodbye {
-    pub(crate) fn confirmation(self) -> straumr_time::Confirmation {
+    pub(crate) fn confirmation(self) -> straumr_host::Confirmation {
         match self {
-            Self::Exchanged => straumr_time::Confirmation::Probe,
-            Self::Required => straumr_time::Confirmation::Wait,
+            Self::Exchanged => straumr_host::Confirmation::Probe,
+            Self::Required => straumr_host::Confirmation::Wait,
         }
     }
 }

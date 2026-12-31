@@ -53,7 +53,7 @@ fn known<'a>(error: &'a (dyn std::error::Error + 'static)) -> Option<Known<'a>> 
     #[cfg(all(feature = "tls", not(feature = "dial")))]
     let known = known.or_else(|| straumr_tls::known(error));
     #[cfg(not(feature = "tls"))]
-    let known = known.or_else(|| straumr_time::known(error));
+    let known = known.or_else(|| straumr_host::known(error));
     known
 }
 
@@ -78,7 +78,7 @@ impl fmt::Debug for Error {
 /// is `WouldBlock` on Unix and `TimedOut` on Windows. A `TimedOut` of the system itself is a dead
 /// connection on Unix.
 pub(crate) fn is_timeout(e: &io::Error) -> bool {
-    straumr_time::blocking_retry(e, straumr_time::Way::Read) == straumr_time::Retry::Input
+    straumr_host::blocking_retry(e, straumr_host::Way::Read) == straumr_host::Retry::Input
 }
 
 /// Whether the stream says that the peer gave the reason, as a `TlsStream` does of an alert. That

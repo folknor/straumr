@@ -61,9 +61,12 @@ async fn check(driver: Driver) {
     // Linux takes no more than the last.
     let longest = Duration::from_secs(32_767);
     for (keepalive, set) in [
-        (straumr_time::Timeout::Off, None),
-        (straumr_time::Timeout::After(IDLE), Some(IDLE)),
-        (straumr_time::Timeout::After(longest + IDLE), Some(longest)),
+        (straumr_base::time::Timeout::Off, None),
+        (straumr_base::time::Timeout::After(IDLE), Some(IDLE)),
+        (
+            straumr_base::time::Timeout::After(longest + IDLE),
+            Some(longest),
+        ),
     ] {
         let options = DialOptions {
             keepalive,

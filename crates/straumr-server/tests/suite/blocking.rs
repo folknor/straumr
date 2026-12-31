@@ -3,7 +3,7 @@ use std::net::Shutdown;
 use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
-use straumr_time::Remaining;
+use straumr_base::time::Remaining;
 
 use straumr_server::blocking::{Config, Decision, Server, Stream, serve_connection};
 use straumr_server::{
@@ -179,12 +179,12 @@ fn test_slow_head_and_body_use_total_deadlines() {
         let mut config = Config {
             exchange: straumr_server::ExchangeConfig {
                 head_timeouts: straumr_server::HeadTimeouts {
-                    head: straumr_time::Timeout::After(budget),
+                    head: straumr_base::time::Timeout::After(budget),
                     idle: None,
                 },
                 ..Default::default()
             },
-            body_timeout: straumr_time::Timeout::After(budget),
+            body_timeout: straumr_base::time::Timeout::After(budget),
             ..Config::default()
         };
         config.transport.clocks.monotonic = Some(clock.handle());
@@ -265,7 +265,7 @@ fn test_connection_cap_and_shutdown_drain_deadline_under_load() {
     let config = Config {
         admission: straumr_server::Admission {
             max_connections: 1,
-            drain_timeout: straumr_time::Timeout::After(Duration::from_millis(120)),
+            drain_timeout: straumr_base::time::Timeout::After(Duration::from_millis(120)),
 
             max_pending: 0,
             ..straumr_server::Admission::default()
@@ -345,9 +345,9 @@ fn a_trickle_cannot_renew_the_write_deadline() {
         };
         let budget = Duration::from_millis(60);
         let mut config = Config::default();
-        config.transport.write_timeout = straumr_time::Timeout::After(budget);
+        config.transport.write_timeout = straumr_base::time::Timeout::After(budget);
         if bounded {
-            config.transport.connection_timeout = straumr_time::Timeout::After(budget / 2);
+            config.transport.connection_timeout = straumr_base::time::Timeout::After(budget / 2);
         }
         config.transport.clocks.monotonic = Some(clock.handle());
         let start = clock.time();
@@ -489,7 +489,7 @@ fn a_setting_that_cannot_be_used_is_found_in_the_error() {
 fn test_tcp_backpressure_ends_the_response_write() {
     let config = Config {
         transport: straumr_server::TransportConfig {
-            write_timeout: straumr_time::Timeout::After(Duration::from_millis(150)),
+            write_timeout: straumr_base::time::Timeout::After(Duration::from_millis(150)),
             ..Default::default()
         },
         ..Config::default()
@@ -686,7 +686,7 @@ fn idle_partial_and_keep_alive_readers_wake_without_dispatch() {
                     ..Default::default()
                 },
                 admission: straumr_server::Admission {
-                    drain_timeout: straumr_time::Timeout::After(drain),
+                    drain_timeout: straumr_base::time::Timeout::After(drain),
                     ..Config::default().admission
                 },
                 ..Config::default()
@@ -724,7 +724,7 @@ fn idle_partial_and_keep_alive_readers_wake_without_dispatch() {
             drop(c.write_all(GET));
             assert_eq!(support::until_over(&mut c), b"");
         }
-        assert_eq!(stop.wait(straumr_time::Timeout::After(patience())), 0);
+        assert_eq!(stop.wait(straumr_base::time::Timeout::After(patience())), 0);
         let left = straumr_test_support::joined("server", patience(), join);
         assert!(left.survivors == 0 || abort || drain.is_zero());
         assert_eq!(rx.iter().count(), 1);
@@ -742,7 +742,7 @@ fn the_time_of_a_connection_is_up_while_nothing_is_asked() {
         let clock = HandClock::new();
         let mut config = Config::default();
         config.exchange.keep_alive = true;
-        config.transport.connection_timeout = straumr_time::Timeout::After(total);
+        config.transport.connection_timeout = straumr_base::time::Timeout::After(total);
         config.transport.clocks.monotonic = Some(clock.handle());
         let (tx, events) = mpsc::sync_channel(8);
         let server = Server::bind("127.0.0.1:0", config).unwrap().with_events(tx);
@@ -812,10 +812,13 @@ fn aborted_body_drops_completion_and_stuck_handler_is_counted() {
         let survivors = straumr_test_support::joined("server", patience(), join);
         if stuck {
             assert_eq!(survivors.survivors, 1);
-            assert_eq!(stop.wait(straumr_time::Timeout::After(Duration::ZERO)), 1);
+            assert_eq!(
+                stop.wait(straumr_base::time::Timeout::After(Duration::ZERO)),
+                1
+            );
             release.send(()).unwrap();
         }
-        assert_eq!(stop.wait(straumr_time::Timeout::After(patience())), 0);
+        assert_eq!(stop.wait(straumr_base::time::Timeout::After(patience())), 0);
         assert!(rx.recv().is_err());
     }
 }
@@ -873,13 +876,13 @@ fn panic_and_invalid_output_are_observable_and_release_capacity() {
             ..
         }
     ));
-    assert_eq!(stop.wait(straumr_time::Timeout::After(patience())), 0);
+    assert_eq!(stop.wait(straumr_base::time::Timeout::After(patience())), 0);
     for _ in 0..3 {
         let mut c = connect(addr);
         c.write_all(b"GET /other HTTP/1.1\r\nHost: a\r\n\r\n")
             .unwrap();
         assert!(read_head(&mut c).starts_with("HTTP/1.1 500 "));
-        assert_eq!(stop.wait(straumr_time::Timeout::After(patience())), 0);
+        assert_eq!(stop.wait(straumr_base::time::Timeout::After(patience())), 0);
     }
     stop.shutdown();
     straumr_test_support::joined("server", patience(), join);
@@ -895,7 +898,7 @@ fn early_close_signals_cap_after_half_close_and_bounds_slow_uploads() {
     let config = Config {
         transport: straumr_server::TransportConfig {
             linger_bytes: 8,
-            linger_timeout: straumr_time::Timeout::After(support::BEYOND),
+            linger_timeout: straumr_base::time::Timeout::After(support::BEYOND),
             ..Default::default()
         },
         ..Config::default()
@@ -933,7 +936,7 @@ fn early_close_signals_cap_after_half_close_and_bounds_slow_uploads() {
             },
         }
     ));
-    assert_eq!(stop.wait(straumr_time::Timeout::After(patience())), 0);
+    assert_eq!(stop.wait(straumr_base::time::Timeout::After(patience())), 0);
     stop.shutdown();
     straumr_test_support::joined("server", patience(), join);
 }
@@ -951,7 +954,7 @@ fn force_ends_an_in_progress_write() {
         listener,
         Config {
             transport: straumr_server::TransportConfig {
-                write_timeout: straumr_time::Timeout::After(Duration::from_secs(30)),
+                write_timeout: straumr_base::time::Timeout::After(Duration::from_secs(30)),
                 ..Default::default()
             },
             ..Config::default()
@@ -975,7 +978,7 @@ fn force_ends_an_in_progress_write() {
     assert!(read_head(&mut c).starts_with("HTTP/1.1 200 "));
     c.read_exact(&mut [0; 4096]).unwrap();
     stop.abort();
-    assert_eq!(stop.wait(straumr_time::Timeout::After(patience())), 0);
+    assert_eq!(stop.wait(straumr_base::time::Timeout::After(patience())), 0);
     straumr_test_support::joined("server", patience(), join);
     let mut failures = support::without_the_end(rx);
     assert!(
@@ -990,7 +993,7 @@ fn late_reader_after_upload_over_discard_limit() {
     let config = Config {
         transport: straumr_server::TransportConfig {
             linger_bytes: 8,
-            linger_timeout: straumr_time::Timeout::After(support::BEYOND),
+            linger_timeout: straumr_base::time::Timeout::After(support::BEYOND),
             ..Default::default()
         },
         ..Config::default()
@@ -1031,7 +1034,7 @@ fn late_reader_after_upload_over_discard_limit() {
             },
         }
     ));
-    assert_eq!(stop.wait(straumr_time::Timeout::After(patience())), 0);
+    assert_eq!(stop.wait(straumr_base::time::Timeout::After(patience())), 0);
     let mut out = Vec::new();
     match c.read_to_end(&mut out) {
         Ok(_) => {
@@ -1051,7 +1054,8 @@ fn listener_classifies_head_failures_even_with_empty_responses() {
     use straumr_server::{FailureCause, HeadErrors, Phase};
     let mut cfg = Config::default();
     cfg.exchange.head_errors = HeadErrors::Empty;
-    cfg.exchange.head_timeouts.head = straumr_time::Timeout::After(Duration::from_millis(100));
+    cfg.exchange.head_timeouts.head =
+        straumr_base::time::Timeout::After(Duration::from_millis(100));
     let (tx, rx) = mpsc::sync_channel(4);
     let server = Server::bind("127.0.0.1:0", cfg).unwrap().with_events(tx);
     let addr = server.local_addr().unwrap();
@@ -1096,8 +1100,8 @@ fn a_write_ends_by_a_clock_that_is_moved_by_hand() {
     watched(patience(), || {
         let clock = HandClock::new();
         let mut config = Config::default();
-        config.transport.write_timeout = straumr_time::Timeout::After(HOUR);
-        config.transport.connection_timeout = straumr_time::Timeout::Off;
+        config.transport.write_timeout = straumr_base::time::Timeout::After(HOUR);
+        config.transport.connection_timeout = straumr_base::time::Timeout::Off;
         config.transport.clocks.monotonic = Some(clock.handle());
         let listener = std::net::TcpListener::loopback();
         // A small window that stays so, or there may be room for it all.

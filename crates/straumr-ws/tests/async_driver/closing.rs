@@ -95,7 +95,7 @@ async fn test_async_flush_ends_with_the_connection() {
     let stream = Eager::default();
     stream.set(|s| s.stuck_write = true);
     let conn = Connection::server()
-        .with_keepalive(Keepalive::new().with_close_timeout(straumr_time::Timeout::Off));
+        .with_keepalive(Keepalive::new().with_close_timeout(straumr_base::time::Timeout::Off));
     let (mut recv, mut send) = WebSocket::from_upgraded(stream.clone(), &[], conn)
         .unwrap()
         .split();
@@ -263,7 +263,7 @@ async fn test_async_failed_send_does_not_hide_the_peers_close() {
 /// nothing that comes starts that over.
 #[tokio::test(start_paused = true)]
 async fn a_receive_waits_a_second_for_the_peers_close() {
-    let second = straumr_time::LAST_ANSWER_TIME;
+    let second = straumr_host::LAST_ANSWER_TIME;
     let mut close = client_frame(0x8, true, &close_payload(1000, ""));
     let rest = close.split_off(3);
     // When the rest comes, and how long after the failure the receive begins.
@@ -307,7 +307,7 @@ async fn a_receive_waits_a_second_for_the_peers_close() {
 /// Also if the close timeout is off, and one half finds out while the other one waits.
 #[tokio::test(start_paused = true)]
 async fn a_loss_beside_a_read_ends_both_halves() {
-    let off = Keepalive::new().with_close_timeout(straumr_time::Timeout::Off);
+    let off = Keepalive::new().with_close_timeout(straumr_base::time::Timeout::Off);
     let stream = Eager::default();
     let conn = Connection::server().with_keepalive(off);
     let (mut recv, mut send) = WebSocket::from_upgraded(stream.clone(), &[], conn)
@@ -331,7 +331,7 @@ async fn a_loss_beside_a_read_ends_both_halves() {
     );
     assert_eq!(start.elapsed(), Duration::ZERO);
     assert!(matches!(recv.recv().await, Some(Err(Error::Io(_)))));
-    assert_eq!(start.elapsed(), straumr_time::LAST_ANSWER_TIME);
+    assert_eq!(start.elapsed(), straumr_host::LAST_ANSWER_TIME);
 }
 
 /// It has nobody to give an answer to.
@@ -343,7 +343,7 @@ async fn a_finish_does_not_wait_for_an_answer() {
         // A Pong each time, for ever.
         s.endless = client_frame(0xA, true, b"");
     });
-    let off = Keepalive::new().with_close_timeout(straumr_time::Timeout::Off);
+    let off = Keepalive::new().with_close_timeout(straumr_base::time::Timeout::Off);
     let conn = Connection::server().with_keepalive(off);
     let mut ws = WebSocket::from_upgraded(stream, &[], conn).unwrap();
     let start = Instant::now();

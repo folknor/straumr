@@ -578,7 +578,7 @@ struct Captured {
 pub struct Stub {
     pub addr: SocketAddr,
     stop: ShutdownHandle,
-    drain: straumr_time::Timeout,
+    drain: straumr_base::time::Timeout,
     worker: Option<straumr_host::ThreadHandle<io::Result<()>>>,
     calls: Arc<CallLog>,
     counts: Arc<CountsLock<Counts>>,
@@ -773,7 +773,7 @@ impl Finished {
 
 struct Shutdown {
     stop: ShutdownHandle,
-    drain: straumr_time::Timeout,
+    drain: straumr_base::time::Timeout,
     worker: straumr_host::ThreadHandle<io::Result<()>>,
     counts: Arc<CountsLock<Counts>>,
 }
@@ -789,7 +789,7 @@ impl Shutdown {
             Err(io::Error::other("stub listener panicked"))
         });
         phase(StubPhase::Callbacks);
-        self.stop.wait_really(straumr_time::Timeout::Off);
+        self.stop.wait_really(straumr_base::time::Timeout::Off);
         let verification = self.counts.lock().snapshot();
         Finished {
             listener,
@@ -822,7 +822,10 @@ impl Stub {
     /// Ask for shutdown and wait up to `timeout` by host time, including
     /// the listener join. Returns the final result without asserting it,
     /// or ownership of the rest. No callback is killed on timeout.
-    pub fn finish(mut self, timeout: straumr_time::Timeout) -> Result<Finished, Box<Unfinished>> {
+    pub fn finish(
+        mut self,
+        timeout: straumr_base::time::Timeout,
+    ) -> Result<Finished, Box<Unfinished>> {
         let mut owner = self.begin();
         match owner.poll_for(timeout) {
             Some(done) => Ok(done),
@@ -886,7 +889,7 @@ impl Unfinished {
         });
     }
 
-    fn poll_for(&mut self, timeout: straumr_time::Timeout) -> Option<Finished> {
+    fn poll_for(&mut self, timeout: straumr_base::time::Timeout) -> Option<Finished> {
         loop {
             // real-time: one host deadline covers every phase of shutdown.
             let elapsed = self.since.elapsed();
@@ -897,13 +900,13 @@ impl Unfinished {
             let end = if self.warned {
                 timeout
             } else {
-                timeout.min(straumr_time::Timeout::After(warning))
+                timeout.min(straumr_base::time::Timeout::After(warning))
             };
             match self
                 .progress
                 .as_ref()?
                 // real-time: The shutdown watchdog runs even when the server clock stops.
-                .recv_timeout(end.budget().spend(elapsed).capped(straumr_time::MAX_WAIT))
+                .recv_timeout(end.budget().spend(elapsed).capped(straumr_base::time::MAX_WAIT))
             {
                 Ok(Progress::Waiting(phase)) => self.phase = phase,
                 Ok(Progress::Done(done)) => {
@@ -939,7 +942,7 @@ impl Unfinished {
             self.warn();
             return job.run(|_| {});
         }
-        self.poll_for(straumr_time::Timeout::Off).unwrap()
+        self.poll_for(straumr_base::time::Timeout::Off).unwrap()
     }
 }
 impl Drop for Unfinished {

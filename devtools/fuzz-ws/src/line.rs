@@ -17,8 +17,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use straumr_base::time::{Clock, Sleep};
 use straumr_fuzz_engine::wire::{Answer, Break, Cue, End, Found, Full, Side, Way, Wire};
-use straumr_time::{Clock, Sleep};
 use tokio::io::ReadBuf;
 
 pub const fn ms(n: u64) -> Duration {
@@ -44,7 +44,7 @@ pub trait Time: Clock {
 /// driver that has used up its turn lets others have theirs before it makes the next.
 #[derive(Clone)]
 pub struct Virtual {
-    state: Arc<straumr_time::TimeSource<Mutex<State>>>,
+    state: Arc<straumr_base::time::TimeSource<Mutex<State>>>,
     parks: bool,
 }
 
@@ -62,7 +62,7 @@ struct State {
 impl Virtual {
     pub fn new(parks: bool) -> Arc<Self> {
         Arc::new(Self {
-            state: Arc::new(straumr_time::TimeSource::new(Mutex::new(State {
+            state: Arc::new(straumr_base::time::TimeSource::new(Mutex::new(State {
                 // own clock: only the distance from here counts.
                 now: Instant::now(),
                 moves: 0,
@@ -120,7 +120,7 @@ impl Virtual {
 
 // own clock: the target moves it.
 impl Clock for Virtual {
-    fn base(&self) -> straumr_time::TimeBase {
+    fn base(&self) -> straumr_base::time::TimeBase {
         self.state.base()
     }
     fn now(&self) -> Instant {
@@ -397,7 +397,7 @@ impl Inner {
     ) -> Answer<T> {
         straumr_fuzz_engine::turn();
         let now = self.elapsed();
-        let listens = straumr_time::waits_past_loss();
+        let listens = straumr_host::waits_past_loss();
         let answer = run(&mut self.wire, now);
         let came = match &answer {
             Answer::Ready(done) => done.came(),
@@ -464,8 +464,8 @@ impl Inner {
                 .wire
                 .full
                 .and_then(|full| match full.until {
-                    straumr_time::Timeout::After(t) => Some(t),
-                    straumr_time::Timeout::Off => None,
+                    straumr_base::time::Timeout::After(t) => Some(t),
+                    straumr_base::time::Timeout::Off => None,
                 })
                 .filter(|&at| at > now);
         }
@@ -791,7 +791,7 @@ impl Faults {
 
 /// `kind` as a driver tells it, to which a timeout of the stream is its end.
 pub fn told(kind: io::ErrorKind) -> io::ErrorKind {
-    straumr_time::over(kind.into()).kind()
+    straumr_host::over(kind.into()).kind()
 }
 
 /// This much more in the number of parts says that what is left never comes.
@@ -894,7 +894,7 @@ pub fn loss_of(calls: &[Call]) -> Option<usize> {
 mod tests {
     use super::*;
     use std::future::poll_fn;
-    use straumr_time::Cutoff;
+    use straumr_base::time::Cutoff;
 
     /// A wait that parks its thread sees the end of the inner time before that of the outer one,
     /// whatever is put off meanwhile, and input as soon as it is there.
@@ -908,7 +908,7 @@ mod tests {
         let read = |mut line: Line| async move {
             poll_fn(move |cx| {
                 let read = futures_lite::AsyncRead::poll_read(Pin::new(&mut line), cx, &mut [0]);
-                straumr_time::poll_again(read, cx)
+                straumr_host::poll_again(read, cx)
             })
             .await
         };
@@ -939,7 +939,7 @@ mod tests {
                 return Poll::Pending;
             }
             let read = futures_lite::AsyncRead::poll_read(Pin::new(&mut line), cx, &mut [0]);
-            straumr_time::poll_again(read, cx)
+            straumr_host::poll_again(read, cx)
         });
         let cutoff = Cutoff::after(Arc::<Virtual>::clone(&clock), ms(1000));
         let read = cutoff.race(read, io::ErrorKind::TimedOut.into());

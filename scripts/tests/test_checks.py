@@ -84,7 +84,7 @@ class Checks(unittest.TestCase):
             pkg = dict(name=name, dependencies=[dict(dep, name="libc"), dep])
             self.assertEqual(len(list(workspace.entropy_errors(pkg))), expected)
 
-    def test_dependencies_on_crypto_that_the_rules_find(self):
+    def test_dependencies_that_the_rules_find(self):
         """What the rules mean. brokkr reads the graph itself, with the kinds of dependency as they are here."""
         config = workspace.read(release.ROOT / "brokkr.toml")
         rules = {rule["name"]: rule for rule in config["dependency_rule"] if "name" in rule}
@@ -105,6 +105,11 @@ class Checks(unittest.TestCase):
 
         crypto = "straumr-crypto"
         for name, crate, cases in [
+            ("http-core-without-host", "straumr-http-core", [
+                ([("straumr-host", "normal")], True), ([("straumr-host", "build")], True),
+                ([("straumr-base", "normal"), ("straumr-base", "straumr-host", "normal")], True),
+                ([("straumr-test-support", "dev"), ("straumr-test-support", "straumr-host", "normal")], False),
+            ]),
             ("sftp-without-crypto", "straumr-sftp", [
                 ([(crypto, "normal")], True), ([(crypto, "dev")], True), ([(crypto, "build")], True),
                 ([("straumr-host", "normal"), ("straumr-host", crypto, "normal")], True),
@@ -121,6 +126,15 @@ class Checks(unittest.TestCase):
                 with self.subTest(rule=name, edges=edges):
                     edges = [edge if len(edge) == 3 else (crate, *edge) for edge in edges]
                     self.assertEqual(rejected(rules[name], edges), wrong)
+
+    def test_engines_only_share_base(self):
+        for name, kind, count in [("straumr-base", None, 0), ("straumr-diagnostics", None, 1),
+                                  ("straumr-new", "build", 1), ("straumr-test-support", "dev", 0)]:
+            edge = {"name": name, "kind": kind, "rename": "alias", "optional": True}
+            inventory = {"straumr-http-core": {"dependencies": [edge]}, "straumr-base": {"dependencies": []}}
+            self.assertEqual(len(list(workspace.engine_errors(inventory))), count)
+        inventory["straumr-base"]["dependencies"].append({"name": "straumr-host", "kind": None})
+        self.assertEqual(len(list(workspace.engine_errors(inventory))), 1)
 
     def test_leaf_of_the_test_crates(self):
         inventory = {"straumr-test-wait": {"dependencies": [
@@ -531,14 +545,14 @@ class Checks(unittest.TestCase):
             ("kqueue::kevent(\n    &self.kqueue,\n    &[],\n    events,\n    Some(timeout),\n)", 1),
             ("CFRunLoopRunInMode(kCFRunLoopDefaultMode, slice, 1)", 1),
             # By a clock that was given, without a limit, or of our own.
-            ("sleeper.sleep(end, None, |()| true)", 0), ("straumr_time::sleep_until(clock, at)", 0),
+            ("sleeper.sleep(end, None, |()| true)", 0), ("straumr_base::time::Arm::new(clock, end, at)", 0),
             ("clock.sleep_until(at)", 0), ("Timer::new(clock, waker)", 0), ("timer.wait(end).left(None)", 0),
             ("poll(&mut fds, None)", 0), ("rx.recv()", 0), ("readiness.wait_timeout(Duration::MAX)", 1),
             ("kqueue::kevent(&self.kqueue, &change, &mut none, None)?;", 0), ("work.poll(&mut cx, buf)", 0),
             ("fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {", 0), ("pub fn wait_timeout(&self, limit: Duration)", 0),
             ("fn CFRunLoopRunInMode(mode: Ref, seconds: f64, once: u8) -> i32;", 0),
             ("request.timeout(second)", 0), ("return Err(timeout());", 0), ("use tokio::time::Sleep;", 0),
-            ("use straumr_time::sockets::{timespec, wait};", 0),
+            ("use straumr_host::sockets::{timespec, wait};", 0),
         ]
         spawns = [
             ("std::thread::spawn(move || peer());", 1), ("let _task = tokio::spawn(peer);", 1),
@@ -547,6 +561,11 @@ class Checks(unittest.TestCase):
             ("peers.start(async { Ok(()) });", 0), ("Command::new(ssh).spawn()", 0), ("use std::thread::{self, JoinHandle};", 0),
         ]
         for names, examples in [
+            (["reaper-without-keeper"], [
+                ("use crate::SystemClock as Keeper;", 1), ("crate::system::SystemSleep::until(at)", 1),
+                ("Sleeper::alone(clock)", 1), ("tokio::time::sleep(pause)", 0),
+            ]),
+            (["host-tuning-owner"], [("Duration::from_millis(50)", 1), ("policy.first", 0)]),
             (["one-way-off"], [
                 ("pub timeout: Option<Duration>", 1),
                 ("pub fn set_read_timeout(&mut self, limit: Option<std::time::Duration>)", 1),

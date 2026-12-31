@@ -80,11 +80,11 @@ async fn slow_reader_silence_and_truncation() {
             peer.write_all(GET).await.unwrap();
             let cfg = Config {
                 transport: straumr_server::TransportConfig {
-                    write_timeout: straumr_time::Timeout::After(SHORT),
+                    write_timeout: straumr_base::time::Timeout::After(SHORT),
                     ..Default::default()
                 },
-                silence: straumr_time::Timeout::After(SHORT),
-                heartbeat: straumr_time::Timeout::Off,
+                silence: straumr_base::time::Timeout::After(SHORT),
+                heartbeat: straumr_base::time::Timeout::Off,
                 ..Config::default()
             };
             let result = paused::within(
@@ -133,7 +133,7 @@ async fn shutdown_during_upload_and_upgrade() {
             },
         );
         let mut server = Server::new(app);
-        server.admission.drain_timeout = straumr_time::Timeout::After(SHORT);
+        server.admission.drain_timeout = straumr_base::time::Timeout::After(SHORT);
         let listener = TcpListener::loopback();
         let addr = listener.local_addr().unwrap();
         let (stop, rx) = oneshot::channel();
@@ -275,7 +275,7 @@ async fn the_accept_hook_spends_the_handshake_budget() {
         let listener = TcpListener::loopback();
         let addr = listener.local_addr().unwrap();
         let mut server = Server::new(App::default());
-        server.admission.handshake_timeout = straumr_time::Timeout::After(budget);
+        server.admission.handshake_timeout = straumr_base::time::Timeout::After(budget);
         let called = Arc::new(AtomicUsize::new(0));
         let count = Arc::clone(&called);
         let serving = server.tcp_with(
@@ -388,10 +388,10 @@ async fn cancelled_demand_and_error_latch() {
         }
         let cfg = Config {
             transport: straumr_server::TransportConfig {
-                linger_timeout: straumr_time::Timeout::After(SHORT),
+                linger_timeout: straumr_base::time::Timeout::After(SHORT),
                 ..Default::default()
             },
-            upload_timeout: straumr_time::Timeout::After(SHORT),
+            upload_timeout: straumr_base::time::Timeout::After(SHORT),
             ..Config::default()
         };
         paused::within(
@@ -423,8 +423,10 @@ async fn separate_idle_timer() {
     let cfg = Config {
         exchange: straumr_server::ExchangeConfig {
             head_timeouts: straumr_server::HeadTimeouts {
-                head: straumr_time::Timeout::After(SHORT),
-                idle: Some(straumr_time::Timeout::After(Duration::from_millis(500))),
+                head: straumr_base::time::Timeout::After(SHORT),
+                idle: Some(straumr_base::time::Timeout::After(Duration::from_millis(
+                    500,
+                ))),
             },
             ..straumr_server::ExchangeConfig::streaming()
         },
@@ -506,7 +508,7 @@ async fn request_budget_covers_upload_and_handler_but_not_subscription() {
             assert_eq!(reply.timed_out(), reply.response().status() == 503);
             reply.header("x-observed", "yes")
         });
-        app.request_timeout(straumr_time::Timeout::After(SHORT));
+        app.request_timeout(straumr_base::time::Timeout::After(SHORT));
         app.route(
             straumr_server::Method::POST,
             "/",
@@ -550,7 +552,7 @@ async fn request_budget_covers_upload_and_handler_but_not_subscription() {
             peer.write_all(request.as_bytes()).await.unwrap();
             let cfg = Config {
                 transport: straumr_server::TransportConfig {
-                    linger_timeout: straumr_time::Timeout::After(Duration::ZERO),
+                    linger_timeout: straumr_base::time::Timeout::After(Duration::ZERO),
                     ..Default::default()
                 },
                 ..Config::default()
@@ -606,11 +608,11 @@ async fn admission_waiters_expire_together_and_idle_slots_are_reused() {
         let mut server = Server::new(app);
         let stats = server.stats();
         server.config.transport.clocks.monotonic = Some(clock.handle());
-        server.config.transport.write_timeout = straumr_time::Timeout::After(support::BEYOND);
-        server.config.silence = straumr_time::Timeout::After(support::BEYOND);
+        server.config.transport.write_timeout = straumr_base::time::Timeout::After(support::BEYOND);
+        server.config.silence = straumr_base::time::Timeout::After(support::BEYOND);
         server.admission.max_connections = 1;
         server.admission.max_pending = 4;
-        server.admission.admission_timeout = straumr_time::Timeout::After(QUEUE);
+        server.admission.admission_timeout = straumr_base::time::Timeout::After(QUEUE);
         let listener = TcpListener::loopback();
         let addr = listener.local_addr().unwrap();
         let (stop, rx) = oneshot::channel();
@@ -732,7 +734,7 @@ async fn zero_linger_still_finishes_the_response() {
     );
     let config = Config {
         transport: straumr_server::TransportConfig {
-            linger_timeout: straumr_time::Timeout::After(Duration::ZERO),
+            linger_timeout: straumr_base::time::Timeout::After(Duration::ZERO),
             ..Default::default()
         },
         ..Config::default()
@@ -765,7 +767,7 @@ async fn partial_head_timeout_uses_configured_presentation() {
             exchange: straumr_server::ExchangeConfig {
                 head_errors,
                 head_timeouts: HeadTimeouts {
-                    head: straumr_time::Timeout::After(SHORT),
+                    head: straumr_base::time::Timeout::After(SHORT),
                     idle: None,
                 },
                 ..straumr_server::ExchangeConfig::streaming()
@@ -998,7 +1000,7 @@ async fn invalid_listener_ranges_fail_before_serving() {
 async fn total_deadline_preempts_the_first_read() {
     let (s, _peer) = tokio::io::duplex(256);
     let mut cfg = Config::default();
-    cfg.transport.connection_timeout = straumr_time::Timeout::After(Duration::ZERO);
+    cfg.transport.connection_timeout = straumr_base::time::Timeout::After(Duration::ZERO);
     let result = woken_within(
         support::PROMPT,
         runtime::serve_connection(
@@ -1022,9 +1024,9 @@ fn both_entries_go_by_the_clock_of_their_runtime() {
     const HOUR: Duration = Duration::from_secs(3600);
     let config = || {
         let mut config = Config::default();
-        config.transport.connection_timeout = straumr_time::Timeout::After(HOUR);
+        config.transport.connection_timeout = straumr_base::time::Timeout::After(HOUR);
         config.exchange.head_timeouts = straumr_server::HeadTimeouts {
-            head: straumr_time::Timeout::Off,
+            head: straumr_base::time::Timeout::Off,
             idle: None,
         };
         config
@@ -1112,9 +1114,9 @@ async fn an_evicted_peer_makes_room_whether_or_not_it_takes_the_goodbye() {
     let mut server = Server::new(app);
     server.admission.max_connections = 1;
     server.admission.max_pending = 1;
-    server.admission.drain_timeout = straumr_time::Timeout::After(Duration::ZERO);
-    server.config.transport.write_timeout = straumr_time::Timeout::Off;
-    server.config.transport.linger_timeout = straumr_time::Timeout::After(Duration::ZERO);
+    server.admission.drain_timeout = straumr_base::time::Timeout::After(Duration::ZERO);
+    server.config.transport.write_timeout = straumr_base::time::Timeout::Off;
+    server.config.transport.linger_timeout = straumr_base::time::Timeout::After(Duration::ZERO);
     let listener = tokio::net::TcpListener::loopback();
     let addr = listener.local_addr().unwrap();
     let peers = async {
@@ -1150,8 +1152,8 @@ async fn cancelling_the_listener_reports_queued_rejections() {
     let mut server = Server::new(App::default()).with_events(tx);
     server.admission.max_connections = 1;
     server.admission.max_pending = 1;
-    server.admission.head_grace = straumr_time::Timeout::Off;
-    server.admission.admission_timeout = straumr_time::Timeout::Off;
+    server.admission.head_grace = straumr_base::time::Timeout::Off;
+    server.admission.admission_timeout = straumr_base::time::Timeout::Off;
     let stats = server.stats();
     let serving = tokio::spawn(server.tcp(listener, std::future::pending()));
     let _busy = TcpStream::dial(addr).await.unwrap();
@@ -1251,8 +1253,8 @@ async fn a_unix_client_that_reads_no_more_is_found_without_any_timeout() {
             let (tx, events) = std::sync::mpsc::sync_channel(8);
             let mut server = Server::new(app).with_events(tx);
             server.config.http2.as_mut().unwrap().prior_knowledge = true;
-            server.config.transport.write_timeout = straumr_time::Timeout::Off;
-            server.config.transport.connection_timeout = straumr_time::Timeout::Off;
+            server.config.transport.write_timeout = straumr_base::time::Timeout::Off;
+            server.config.transport.connection_timeout = straumr_base::time::Timeout::Off;
             let path = scratch.path().join("s.sock");
             let client = async {
                 let mut peer = tokio::net::UnixStream::connect(&path).await.unwrap();

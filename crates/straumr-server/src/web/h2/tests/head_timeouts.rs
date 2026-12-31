@@ -1,5 +1,5 @@
 use super::*;
-use straumr_time::Reading;
+use straumr_base::time::Reading;
 
 #[test]
 fn a_partial_head_has_its_own_deadline_across_other_replies() {
@@ -594,7 +594,7 @@ fn h2_an_idle_head_timeout_does_not_wait_for_room_for_goaway() {
     app.route(Method::GET, "/", BodyLimit(0), endless);
     let (info, threads) = (ContextInfo::default(), Threads::shared());
     let mut cfg = clocked();
-    cfg.transport.write_timeout = straumr_time::Timeout::Off;
+    cfg.transport.write_timeout = straumr_base::time::Timeout::Off;
     // The work on a request that its client has cancelled may still go on.
     for works in [false, true] {
         let mut conn = conn(&app, cfg.clone(), &info, &threads, hand::now());

@@ -4,7 +4,8 @@ use crate::{
     driver::opening::{self, Phase, Progress},
 };
 use port::Blocking;
-use straumr_time::{Cutoff, TransportTimeout, WritePolicy};
+use straumr_base::time::Cutoff;
+use straumr_host::{TransportTimeout, WritePolicy};
 
 fn run<S: BoundedIo, P: Phase>(
     phase: P,
@@ -14,10 +15,10 @@ fn run<S: BoundedIo, P: Phase>(
 ) -> P::Done {
     let clock = deadline.clock();
     assert!(
-        straumr_time::BlockingClock::supports(clock.as_ref()),
+        straumr_host::BlockingClock::supports(clock.as_ref()),
         "a blocking WebSocket needs an independent clock"
     );
-    let now = || straumr_time::now(clock.as_ref());
+    let now = || straumr_base::time::now(clock.as_ref());
     let mut session = Session::opening(phase, deadline.end());
     loop {
         let bounded = port.stream.bounded();
@@ -131,7 +132,7 @@ fn by_default() -> Cutoff {
 /// let listener = TcpListener::bind("127.0.0.1:0")?;
 /// let _silent = TcpStream::connect(listener.local_addr()?)?;
 /// let socket = TimedSocket::new(listener.accept()?.0)?;
-/// let deadline = Cutoff::after(std::sync::Arc::clone(straumr_time::SystemClock::shared()), Duration::from_millis(10));
+/// let deadline = Cutoff::after(std::sync::Arc::clone(straumr_host::SystemClock::shared()), Duration::from_millis(10));
 /// let accepted = blocking::accept_until(socket, &AcceptPolicy::new(), &deadline);
 /// assert!(accepted.unwrap_err().is_timeout());
 /// # Ok::<(), std::io::Error>(())
@@ -171,7 +172,7 @@ fn accept_by<S: Punctual>(
                 }
                 stream
                     .shut_output()
-                    .and_then(straumr_time::WriteEnd::reported)
+                    .and_then(straumr_host::WriteEnd::reported)
             },
         },
     )?;
@@ -328,7 +329,7 @@ fn connect_by<S: BoundedIo>(
 mod tests {
     use super::*;
     use std::time::Instant;
-    use straumr_time::Deadline;
+    use straumr_base::time::Deadline;
 
     #[test]
     fn an_opening_deferral_never_looks_for_a_last_answer() {
@@ -348,11 +349,11 @@ mod tests {
             fn stop(&mut self) -> io::Error {
                 self.calls += 1;
                 if self.interrupt {
-                    assert!(self.calls <= straumr_time::Budget::LIMIT);
+                    assert!(self.calls <= straumr_host::Budget::LIMIT);
                     return io::ErrorKind::Interrupted.into();
                 }
                 self.clock.advance(Duration::from_secs(1));
-                straumr_time::deferred()
+                straumr_host::deferred()
             }
         }
         impl Read for Stops {
@@ -402,7 +403,7 @@ mod tests {
                 assert_eq!(
                     stream.calls,
                     if interrupt {
-                        straumr_time::Budget::LIMIT
+                        straumr_host::Budget::LIMIT
                     } else {
                         1
                     }
@@ -421,7 +422,7 @@ mod tests {
                     })
                 );
                 assert!(matches!(error, Error::Io(e)
-                    if e.operation == at && straumr_time::is_deferred(&e) != expired));
+                    if e.operation == at && straumr_host::is_deferred(&e) != expired));
             }
         }
     }
@@ -538,7 +539,7 @@ mod tests {
                                 crate::IoOperation::Write
                             }
                         );
-                        let first = straumr_time::ended_by(&error);
+                        let first = straumr_host::ended_by(&error);
                         assert_eq!(first.is_some(), kind == TimedOut);
                         let first = first.unwrap_or(&error);
                         let told = if flush { "flush" } else { "write" };
@@ -563,8 +564,8 @@ mod tests {
         for (whole, slow) in [
             (SHORT.into(), SHORT * 2),
             (
-                straumr_time::Timeout::Off,
-                straumr_time::LAST_ANSWER_TIME + SHORT,
+                straumr_base::time::Timeout::Off,
+                straumr_host::LAST_ANSWER_TIME + SHORT,
             ),
         ] {
             let clock = straumr_test_support::HandClock::new();
@@ -663,7 +664,7 @@ mod tests {
         let error =
             connect_until(Untimed(&mut socket), "a", "/", &sample_options(), &end).unwrap_err();
         assert!(error.is_timeout());
-        socket.set_write_timeout(straumr_time::Timeout::After(step));
+        socket.set_write_timeout(straumr_base::time::Timeout::After(step));
         socket.write_all(b"still open").unwrap();
         // Nothing comes, and the socket itself would wait for ever.
         // real-time: the real socket waits in the operating system.
@@ -673,7 +674,7 @@ mod tests {
             &AcceptPolicy::new(),
             &Cutoff::from_engine(
                 Arc::clone(SystemClock::shared()),
-                Deadline::At(straumr_time::TimeBase::System.reading(soon)),
+                Deadline::At(straumr_base::time::TimeBase::System.reading(soon)),
             ),
             TransportTimeout::Keep,
         );

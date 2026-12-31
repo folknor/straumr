@@ -1,5 +1,5 @@
 use super::*;
-use straumr_time::Timeout;
+use straumr_base::time::Timeout;
 
 #[tokio::test]
 async fn checkout_observes_idle_expiry_before_the_pump_runs() {

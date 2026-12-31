@@ -244,16 +244,16 @@ impl Identity {
     /// [`Acceptor::set_identity`]. An acceptor whose certificate is not renewed in time
     /// reports `ServerIdentityAges` to the diagnostics, and goes on serving it.
     pub fn self_signed(names: &[&str]) -> io::Result<Self> {
-        Self::self_signed_with_sources(names, &straumr_time::SystemClock, &mut OsRng)
+        Self::self_signed_with_sources(names, &straumr_host::SystemClock, &mut OsRng)
     }
 
     /// Generates a self-signed identity using caller-supplied time and entropy.
     pub fn self_signed_with_sources(
         names: &[&str],
-        clock: &dyn straumr_time::WallClock,
+        clock: &dyn straumr_base::time::WallClock,
         rng: &mut impl CryptoRng,
     ) -> io::Result<Self> {
-        let now = straumr_time::unix(clock)
+        let now = straumr_base::time::unix(clock)
             .ok_or_else(|| io::Error::other(GenerationError::ClockUnavailable))?
             .as_secs();
         let expires = now
@@ -629,26 +629,26 @@ impl Acceptor {
     pub fn accept(
         &self,
         socket: TcpStream,
-        budget: impl Into<straumr_time::Timeout>,
+        budget: impl Into<straumr_base::time::Timeout>,
     ) -> io::Result<Stream> {
-        self.accept_with_clock(socket, budget, Arc::new(straumr_time::SystemClock))
+        self.accept_with_clock(socket, budget, Arc::new(straumr_host::SystemClock))
     }
 
     /// Performs a blocking handshake using the caller's monotonic clock. The stream keeps to
     /// it as well, until a driver such as `web::serve_connection` serves it: from then on it
     /// goes by that of the driver, also if the driver gives it back. On one that does not
-    /// [keep the system's time](straumr_time::keeps_system_time), whatever waits for the
+    /// [keep the system's time](straumr_base::time::keeps_system_time), whatever waits for the
     /// socket looks at it every tenth of a second.
     pub fn accept_with_clock(
         &self,
         socket: TcpStream,
-        budget: impl Into<straumr_time::Timeout>,
-        clock: Arc<dyn straumr_time::Clock>,
+        budget: impl Into<straumr_base::time::Timeout>,
+        clock: Arc<dyn straumr_base::time::Clock>,
     ) -> io::Result<Stream> {
-        if !straumr_time::BlockingClock::supports(clock.as_ref()) {
+        if !straumr_host::BlockingClock::supports(clock.as_ref()) {
             return Err(crate::InvalidSetting::BlockingClock.into());
         }
-        let end = crate::time::Deadline::after(straumr_time::now(clock.as_ref()), budget);
+        let end = crate::time::Deadline::after(straumr_base::time::now(clock.as_ref()), budget);
         let socket = crate::blocking::Socket::new(socket)?.release();
         Stream::accept(
             self.connection(Protocols::Http1),

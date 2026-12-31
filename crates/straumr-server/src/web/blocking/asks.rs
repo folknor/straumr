@@ -33,7 +33,7 @@ pub(super) enum Ask {
     Duplex {
         input: bool,
         room: bool,
-        wake: straumr_time::Deadline,
+        wake: straumr_base::time::Deadline,
         told: bool,
         /// Something went either way since the last time it asked.
         moved: bool,

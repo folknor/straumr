@@ -104,7 +104,7 @@ fn a_timeout_of_the_connection_is_its_end() {
     ] {
         let failure = PipeFailure::untold(operation, TimedOut.into());
         assert_eq!(failure.source.kind(), kind, "{operation:?}");
-        let original = straumr_time::ended_by(failure.source.as_io().unwrap());
+        let original = straumr_host::ended_by(failure.source.as_io().unwrap());
         assert_eq!(original.is_some(), kind == ConnectionAborted);
     }
 }

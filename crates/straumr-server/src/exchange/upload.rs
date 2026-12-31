@@ -103,16 +103,16 @@ pub(crate) fn declared_length(framing: impl Into<straumr_http_core::BodySize>) -
 #[derive(Clone)]
 pub(crate) struct UploadTime {
     pub end: Deadline,
-    clock: std::sync::Arc<dyn straumr_time::Clock>,
+    clock: std::sync::Arc<dyn straumr_base::time::Clock>,
 }
 impl UploadTime {
-    pub fn new(end: Deadline, clock: &std::sync::Arc<dyn straumr_time::Clock>) -> Self {
+    pub fn new(end: Deadline, clock: &std::sync::Arc<dyn straumr_base::time::Clock>) -> Self {
         Self {
             end,
             clock: std::sync::Arc::clone(clock),
         }
     }
-    fn check(&self, now: straumr_time::Reading) -> Result<(), BodyError> {
+    fn check(&self, now: straumr_base::time::Reading) -> Result<(), BodyError> {
         if self.end.passed(now).expect("one server clock") {
             return Err(BodyError::Timeout(UploadLimit::Total));
         }
@@ -122,7 +122,7 @@ impl UploadTime {
         if self.end == Deadline::Never {
             return Ok(());
         }
-        self.check(straumr_time::now(self.clock.as_ref()))
+        self.check(straumr_base::time::now(self.clock.as_ref()))
     }
 }
 
@@ -132,7 +132,7 @@ impl UploadTime {
 pub(crate) struct UploadPump {
     pace: Pace,
     total: UploadTime,
-    write: straumr_time::Timeout,
+    write: straumr_base::time::Timeout,
 }
 pub(crate) enum UploadStep<'a> {
     Need(UploadNeed),
@@ -148,8 +148,8 @@ pub(crate) enum UploadNeed {
 impl UploadPump {
     pub fn new(
         total: UploadTime,
-        window: straumr_time::Timeout,
-        write: straumr_time::Timeout,
+        window: straumr_base::time::Timeout,
+        write: straumr_base::time::Timeout,
     ) -> Self {
         Self {
             pace: Pace::new(window),
@@ -160,7 +160,7 @@ impl UploadPump {
     pub fn poll<'a>(
         &mut self,
         conn: &'a mut ServerConn,
-        now: straumr_time::Reading,
+        now: straumr_base::time::Reading,
     ) -> Result<UploadStep<'a>, BodyError> {
         self.total.check(now)?;
         let due = conn.continue_due();
@@ -183,11 +183,15 @@ impl UploadPump {
     /// counted from now. Asking changes nothing, so whoever may not wait can
     /// leave it to somebody else.
     #[cfg(feature = "web")]
-    pub fn need(&self, now: straumr_time::Reading, due: bool) -> Result<UploadNeed, BodyError> {
+    pub fn need(
+        &self,
+        now: straumr_base::time::Reading,
+        due: bool,
+    ) -> Result<UploadNeed, BodyError> {
         self.total.check(now)?;
         Ok(self.next(now, due))
     }
-    fn next(&self, now: straumr_time::Reading, due: bool) -> UploadNeed {
+    fn next(&self, now: straumr_base::time::Reading, due: bool) -> UploadNeed {
         if due {
             UploadNeed::Continue(
                 Deadline::after(now, self.write)
@@ -209,7 +213,7 @@ impl UploadPump {
     }
     /// The client was waited for, from `start` until `now`.
     #[cfg(feature = "web")]
-    pub fn waited(&mut self, start: straumr_time::Reading, now: straumr_time::Reading) {
+    pub fn waited(&mut self, start: straumr_base::time::Reading, now: straumr_base::time::Reading) {
         self.pace.watch(true, start);
         self.pace.watch(false, now);
     }
@@ -271,7 +275,7 @@ impl UploadPump {
             },
             Halt::Lost(error) if matches!(origin, ReadOrigin::Callback) => {
                 let kind = crate::time::said(error).kind();
-                if !(straumr_time::departed(crate::time::said(error))
+                if !(straumr_host::departed(crate::time::said(error))
                     || kind == io::ErrorKind::TimedOut)
                 {
                     return ReadFailure::Body(BodyError::Io(std::sync::Arc::new(

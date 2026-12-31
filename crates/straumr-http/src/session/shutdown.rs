@@ -81,7 +81,7 @@ async fn goodbye(
             }
             closed = plain(Pin::new(&mut *io).poll_close(cx));
         }
-        match straumr_time::poll_again(closed, cx) {
+        match straumr_host::poll_again(closed, cx) {
             Poll::Ready(Ok(())) => Poll::Ready(Outcome::Complete),
             Poll::Ready(Err(e)) => Poll::Ready(Outcome::Failed(e.kind())),
             Poll::Pending if hurry || slot.wanted() => Poll::Ready(Outcome::Yielded),
@@ -123,7 +123,7 @@ async fn farewell<E: Engine>(
                             }
                             Poll::Ready(Ok(n)) => {
                                 // No request counts these bytes: all were answered.
-                                wire.consume(n, straumr_time::now(clock.as_ref()));
+                                wire.consume(n, straumr_base::time::now(clock.as_ref()));
                                 Poll::Ready(Ok(()))
                             }
                             Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
@@ -176,7 +176,7 @@ async fn farewell<E: Engine>(
             }
         }
         // Whatever was ready last has left no waker behind.
-        straumr_time::repoll(cx.waker());
+        straumr_base::time::repoll(cx.waker());
         alarm.poll(cx).map(|_| Outcome::Expired)
     })
     .await

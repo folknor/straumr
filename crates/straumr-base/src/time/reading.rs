@@ -78,22 +78,24 @@ impl TimeBase {
         Reading { at, base: self }
     }
 
-    pub(crate) fn of(clock: &dyn crate::Clock) -> Self {
-        straumr_base::ambient::foreign(|| clock.base())
+    /// Read the clock identity outside any held locks.
+    pub fn of(clock: &dyn crate::time::Clock) -> Self {
+        crate::ambient::foreign(|| clock.base())
     }
 }
 
 /// A point on one timeline. Ordering and subtraction return None across timelines.
-/// Use [projection](crate::Cutoff::project) to move a deadline to another clock.
+/// Use [projection](crate::time::Cutoff::project) to move a deadline to another clock.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct Reading {
-    pub(crate) at: Instant,
-    pub(crate) base: TimeBase,
+    pub(super) at: Instant,
+    pub(super) base: TimeBase,
 }
 
 impl Reading {
     pub fn system() -> Self {
-        TimeBase::System.reading(crate::SystemClock::sample())
+        // real-time: sample the system timeline directly.
+        TimeBase::System.reading(Instant::now())
     }
 
     pub fn base(self) -> TimeBase {
@@ -104,14 +106,14 @@ impl Reading {
     pub fn on(self, base: TimeBase) -> Option<Instant> {
         (self.base == base).then_some(self.at)
     }
-    pub(crate) fn check(self, base: TimeBase) {
+    pub(super) fn check(self, base: TimeBase) {
         assert_eq!(self.base, base, "different clocks");
     }
 
     /// Clamp a finite offset to the last point this clock can represent.
     pub fn saturating_add(self, by: Duration) -> Self {
         self.checked_add(by)
-            .unwrap_or_else(|| crate::last_instant(self, by))
+            .unwrap_or_else(|| crate::time::last_instant(self, by))
     }
 
     pub fn checked_add(self, by: Duration) -> Option<Self> {

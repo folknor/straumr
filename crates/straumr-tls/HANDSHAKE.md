@@ -41,7 +41,7 @@ to return, unless the peer had said goodbye by then. An asynchronous read, and
 `TlsStream::read_past_output`, take what the transport has ready before they report
 it, so an early answer or an alert is not lost with the write that ran into the
 closed connection. A caller with a limit of its own can read through
-`straumr_time::ask_past_loss`, or `read_past_loss` if the read blocks. Then the read goes on to wait for input, and the loss is
+`straumr_host::ask_past_loss`, or `read_past_loss` if the read blocks. Then the read goes on to wait for input, and the loss is
 said beside it. Otherwise a blocking `read` does not look, since it could wait for a peer
 that waits for the lost output. A transport that
 only has no room (`WouldBlock`) has not failed: the next call sends the rest.

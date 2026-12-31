@@ -49,7 +49,7 @@ use straumr_fuzz_engine::{
     Marks, Target,
     wire::{Side, Wire},
 };
-use straumr_time::{
+use straumr_host::{
     Asked, TransportWaits, ask, ask_past_loss, is_news_of_loss, read_past_loss, read_until_loss,
 };
 use straumr_tls::{

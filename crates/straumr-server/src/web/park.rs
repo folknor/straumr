@@ -20,8 +20,9 @@ use std::{
     sync::{Arc, Weak, mpsc},
     time::{Duration, Instant},
 };
+use straumr_base::time::Clock;
 use straumr_base::{RankedGuard, Signal, panics::contain};
-use straumr_time::{Clock, Timer};
+use straumr_host::Timer;
 
 /// Why a parked connection runs again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,7 +140,7 @@ use crate::ConnectionKey;
 
 pub(crate) type Task = Box<dyn FnOnce(Reason) + Send>;
 
-pub(crate) use straumr_time::SystemWake;
+pub(crate) use straumr_host::SystemWake;
 
 /// When a parked connection runs again by itself. The first two are of the server's clock.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -181,7 +182,7 @@ impl Times {
 /// One look at both times: that of the server's clock, and the system's.
 #[derive(Clone, Copy, Debug)]
 struct Now {
-    clock: straumr_time::Reading,
+    clock: straumr_base::time::Reading,
     system: SystemWake,
 }
 impl Now {
@@ -189,7 +190,7 @@ impl Now {
     /// the server right there, which comes back here to say so.
     fn by(clock: &dyn Clock) -> Self {
         Self {
-            clock: straumr_time::now(clock),
+            clock: straumr_base::time::now(clock),
             // real-time: for what the system does not tell of.
             system: SystemWake::at(Instant::now()),
         }
@@ -276,7 +277,7 @@ struct Table {
     /// The next time of each of the parked and the deferred by the server's clock, and no
     /// others: a session parks again for every message, always with the same one.
     timers: BTreeSet<(Instant, Due)>,
-    base: Option<straumr_time::TimeBase>,
+    base: Option<straumr_base::time::TimeBase>,
     /// The same for the system's time.
     looks: BTreeSet<(SystemWake, Due)>,
     /// Those the watcher is to run, on somebody's word. Each is there once for
@@ -422,7 +423,7 @@ impl Poller {
     fn idle(threads: Threads, retry: Duration) -> io::Result<Arc<Self>> {
         Ok(Arc::new(Self {
             threads,
-            retry: straumr_time::wait_step(retry),
+            retry: straumr_base::time::wait_step(retry),
             sys: sys::Sys::new()?,
             table: TableLock::default(),
             rung: Rung::default(),
@@ -522,7 +523,7 @@ impl Poller {
         // out by its next write, and `end` stays what it is.
         if !unwatched
             && interest.room()
-            && let straumr_time::Timeout::After(step) = socket.room_look()
+            && let straumr_base::time::Timeout::After(step) = socket.room_look()
         {
             times.look_at(
                 // real-time: it samples the socket.
@@ -840,17 +841,17 @@ impl Poller {
     fn pause(&self) {
         let pause = self.retry.min(crate::tuning::web::POLLER_PAUSE);
         // real-time: it is the clock that has failed.
-        let end = Deadline::after(straumr_time::Reading::system(), pause);
+        let end = Deadline::after(straumr_base::time::Reading::system(), pause);
         loop {
             self.rung.clear();
             // real-time: as above.
-            let left = end
-                .left(straumr_time::Reading::system())
-                .unwrap_or(straumr_time::Remaining::For(std::time::Duration::ZERO));
+            let left = end.left(straumr_base::time::Reading::system()).unwrap_or(
+                straumr_base::time::Remaining::For(std::time::Duration::ZERO),
+            );
             if left.is_zero() || self.table().done {
                 return;
             }
-            self.rung.wait(left.capped(straumr_time::MAX_WAIT));
+            self.rung.wait(left.capped(straumr_base::time::MAX_WAIT));
         }
     }
 
@@ -903,7 +904,7 @@ impl Poller {
     ) {
         let waker = Waker::from(Arc::new(Stir(Arc::downgrade(self))));
         let mut timer = Timer::new(
-            straumr_time::BlockingClock::require(Arc::clone(clock)),
+            straumr_host::BlockingClock::require(Arc::clone(clock)),
             waker,
         );
         let mut left = |next: Until| timer.wait(next.clock).left(next.system).unwrap_or_default();

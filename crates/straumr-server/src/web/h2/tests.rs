@@ -8,6 +8,7 @@ use crate::clock::{hand, system};
 use crate::{BodyLimit, FinalStatus, Method, Response, h2::conn::ClientConn, web::body::Feed};
 use futures_lite::future::block_on;
 use std::{collections::VecDeque, sync::atomic::AtomicBool, time::Duration};
+use straumr_base::time::Reading;
 use straumr_http_core::Scheme;
 use straumr_http_core::h2::conn::OutputEnd;
 use straumr_http_core::{
@@ -17,7 +18,6 @@ use straumr_http_core::{
         frame::{self, Frame, Parameter, WindowSize},
     },
 };
-use straumr_time::Reading;
 
 impl Input {
     fn extend(&mut self, more: &[u8]) {
@@ -157,7 +157,7 @@ fn memory_sources_ignore_silence_on_both_protocols() {
         crate::web::Reply::stream(FinalStatus::OK, Some(1), Delayed(0))
     });
     let mut cfg = clocked();
-    cfg.silence = straumr_time::Timeout::After(Duration::ZERO);
+    cfg.silence = straumr_base::time::Timeout::After(Duration::ZERO);
     cfg.http2 = Some(Http2::default().with_prior_knowledge(true));
     let wire = block_on(app.exchange(b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n", cfg.clone()))
         .unwrap();
@@ -223,7 +223,7 @@ fn a_byte_of_progress_does_not_renew_the_time() {
     let (info, threads) = (ContextInfo::default(), Threads::shared());
     let mut cfg = Config::default();
     cfg.transport.clocks = hand::clocks();
-    cfg.transport.write_timeout = straumr_time::Timeout::After(Duration::from_secs(10));
+    cfg.transport.write_timeout = straumr_base::time::Timeout::After(Duration::from_secs(10));
     let mut conn = conn(&app, cfg.clone(), &info, &threads, hand::now());
     let mut link = crate::web::drive::memory_link();
     let mut client = ClientConn::new(
@@ -469,7 +469,7 @@ fn a_reply_can_wait_for_its_window_without_extending_the_next_reply() {
             let reply =
                 crate::web::Reply::from(Response::new(FinalStatus::OK).body(vec![7; 100_000]));
             match n {
-                0 => reply.write_timeout(straumr_time::Timeout::Off),
+                0 => reply.write_timeout(straumr_base::time::Timeout::Off),
                 1 => reply.write_timeout(Duration::from_secs(2)),
                 _ => reply,
             }
@@ -883,7 +883,7 @@ fn h2_reply_remains_busy_until_flushed() {
     let mut cx = Context::from_waker(Waker::noop());
     for oversized in [false, true] {
         let mut cfg = Config::default();
-        cfg.transport.write_timeout = straumr_time::Timeout::After(Duration::ZERO);
+        cfg.transport.write_timeout = straumr_base::time::Timeout::After(Duration::ZERO);
         let mut conn = conn(&app, cfg.clone(), &info, &threads, Reading::system());
         if oversized {
             conn.engine = ServerConn::new(

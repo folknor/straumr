@@ -22,13 +22,13 @@ use std::{
     task::{Context, Poll},
 };
 #[cfg(feature = "web")]
+use straumr_base::time::Clock;
+#[cfg(feature = "web")]
 use straumr_base::{
     panics::let_go,
     wakers::{CallerWaker, wake_all},
 };
 use straumr_http_core::{CloseReason, Persistence};
-#[cfg(feature = "web")]
-use straumr_time::Clock;
 
 /// A bounded look behind queued bytes for the end of input. TLS can use
 /// several socket reads for one block, or exhaust them without a block.
@@ -262,7 +262,7 @@ pub(crate) struct Exchange {
     wait: Wait,
     /// When the last request was done with, since when the connection may
     /// have been idle. Set whether or not that has a budget of its own.
-    since: Option<straumr_time::Reading>,
+    since: Option<straumr_base::time::Reading>,
 }
 
 pub(crate) enum Head<'a> {
@@ -322,8 +322,8 @@ impl crate::HeadTimeouts {
     pub(crate) fn wait(
         self,
         served: bool,
-        since: Option<straumr_time::Reading>,
-        begun: Option<straumr_time::Reading>,
+        since: Option<straumr_base::time::Reading>,
+        begun: Option<straumr_base::time::Reading>,
     ) -> Wait {
         let head = |start| Deadline::after(start, self.head);
         let block = begun.map_or(Deadline::Never, head);
@@ -511,7 +511,7 @@ impl Exchange {
     }
 
     pub fn resumed(
-        since: Option<straumr_time::Reading>,
+        since: Option<straumr_base::time::Reading>,
         read: &Result<(), Failed>,
         conn: &ServerConn,
     ) -> bool {
@@ -591,7 +591,7 @@ impl Exchange {
     /// Since when a connection that waits for its next request has done so.
     /// Another peer may have its place meanwhile. None before the first
     /// request, and once one has begun.
-    pub fn idle_since(&self, conn: &ServerConn) -> Option<straumr_time::Reading> {
+    pub fn idle_since(&self, conn: &ServerConn) -> Option<straumr_base::time::Reading> {
         self.since.filter(|_| conn.progress() == Progress::Idle)
     }
 
@@ -1136,7 +1136,7 @@ mod tests {
 
             let state = UploadState::wire(
                 BodyFraming::Chunked,
-                Deadline::At(straumr_time::Reading::system()),
+                Deadline::At(straumr_base::time::Reading::system()),
                 &crate::clock::system(),
             );
             assert!(matches!(
@@ -1288,7 +1288,7 @@ mod tests {
             (Deadline::Never, UploadState::close),
             (Deadline::Never, |s| drop(s.fail(BodyError::TooLarge))),
             (Deadline::Never, |s| assert!(s.delivered(1).unwrap())),
-            (Deadline::At(straumr_time::Reading::system()), |s| {
+            (Deadline::At(straumr_base::time::Reading::system()), |s| {
                 assert!(s.delivered(1).is_err());
             }),
         ];
@@ -1433,7 +1433,7 @@ fn a_claimed_head_checks_time_before_dispatch_and_reports_parse_errors_first() {
                 source.stop();
             }
             let cfg = crate::TransportConfig {
-                connection_timeout: straumr_time::Timeout::After(std::time::Duration::ZERO),
+                connection_timeout: straumr_base::time::Timeout::After(std::time::Duration::ZERO),
                 ..Default::default()
             };
             let whose = crate::events::Whose {

@@ -1,7 +1,7 @@
 //! Output that a read finds to be lost, as TLS does when it answers the peer in a read.
 use super::*;
 use io::ErrorKind::BrokenPipe;
-use straumr_time::Timeout;
+use straumr_base::time::Timeout;
 
 const REFUSAL: &[u8] = b"HTTP/1.1 413 Content Too Large\r\nContent-Length: 2\r\n\r\nno";
 const EMPTY: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";

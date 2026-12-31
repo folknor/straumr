@@ -1,5 +1,5 @@
 use super::*;
-use straumr_time::Timeout;
+use straumr_base::time::Timeout;
 
 #[test]
 fn a_fixed_unix_socket_cannot_be_bypassed_by_loopback_tcp() {

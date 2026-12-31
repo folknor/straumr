@@ -58,24 +58,27 @@ impl SignerInput<'_> {
 
 pub(super) enum Schedule<'a> {
     Descriptor(Readiness),
-    RetryAt(straumr_time::Reading, &'a dyn straumr_time::Clock),
+    RetryAt(
+        straumr_base::time::Reading,
+        &'a dyn straumr_base::time::Clock,
+    ),
 }
 impl<'a> Schedule<'a> {
     pub(super) fn new(
         readiness: Option<Readiness>,
         backoff: &mut SignerPause,
-        clock: &'a dyn straumr_time::Clock,
+        clock: &'a dyn straumr_base::time::Clock,
     ) -> Self {
         match readiness {
             Some(r) => Self::Descriptor(r),
-            None => Self::RetryAt(straumr_time::now(clock) + backoff.pause(), clock),
+            None => Self::RetryAt(straumr_base::time::now(clock) + backoff.pause(), clock),
         }
     }
     pub(super) fn remaining(&self) -> io::Result<SignerWait<'_>> {
         Ok(match self {
             Self::Descriptor(r) => SignerWait::Descriptor(r),
             Self::RetryAt(at, clock) => SignerWait::Pause(
-                at.saturating_duration_since(straumr_time::now(*clock))
+                at.saturating_duration_since(straumr_base::time::now(*clock))
                     .ok_or_else(|| io::Error::other("signer clock changed"))?,
             ),
         })
@@ -94,11 +97,11 @@ impl<'a> Schedule<'a> {
 /// [`Connection::drive`](crate::tls::Connection::drive), with a new one for each
 /// handshake.
 #[derive(Clone, Debug)]
-pub struct SignerPause(straumr_time::Backoff);
+pub struct SignerPause(straumr_base::time::Backoff);
 
 impl Default for SignerPause {
     fn default() -> Self {
-        Self(straumr_time::Backoff::new(
+        Self(straumr_base::time::Backoff::new(
             SIGNER_FIRST_PAUSE,
             SIGNER_LONGEST_PAUSE,
             SIGNER_PAUSE_PART,

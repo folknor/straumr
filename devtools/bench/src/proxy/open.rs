@@ -146,7 +146,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
             dial.dns = DnsPool::new(room);
         }
         "delay" => {
-            dial.attempt_delay = straumr_time::Timeout::After(ATTEMPT_DELAY);
+            dial.attempt_delay = straumr_base::time::Timeout::After(ATTEMPT_DELAY);
             is_silent(ports.pair)?;
         }
         _ => {}

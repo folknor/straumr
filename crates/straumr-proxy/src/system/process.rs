@@ -17,13 +17,13 @@ use std::{
 use super::HelperEnvironment;
 use crate::model::HelperInvocation;
 use crate::telemetry::Event;
+use straumr_base::time::Cutoff;
 use straumr_base::wipe::Zeroizing;
 use straumr_diagnostics::report;
 use straumr_host::{
     ProcessOwner,
     process::{Cancellation, End, ReaperRefused, cancellation},
 };
-use straumr_time::Cutoff;
 
 use crate::model::ProxyHelperQuery;
 use straumr_base::{Capacity, Lease};
@@ -203,7 +203,7 @@ fn supervise(
         Unread::TooLong => Failure::OutputLimit,
         Unread::Failed(error) => Failure::ReadOutput(Some(error)),
     })?;
-    let mut sleeper = straumr_time::Sleeper::alone(straumr_time::BlockingClock::require(
+    let mut sleeper = straumr_host::Sleeper::alone(straumr_host::BlockingClock::require(
         Arc::clone(end.clock()),
     ));
     let ended = child.wait(cancel, |pause| {
@@ -211,7 +211,7 @@ fn supervise(
         // real-time: only the fallback probe follows system time.
         let look = Instant::now() + pause;
         sleeper
-            .sleep(end.end(), Some(straumr_time::SystemWake::at(look)), |()| {
+            .sleep(end.end(), Some(straumr_host::SystemWake::at(look)), |()| {
                 true
             })
             .recheck()
@@ -230,8 +230,8 @@ fn supervise(
 mod tests {
     use super::*;
     use std::{thread, time::Duration};
+    use straumr_host::SystemClock;
     use straumr_test_support::{HandClock, eventually};
-    use straumr_time::SystemClock;
 
     #[test]
     fn reaper_capacity_is_distinct_from_thread_quota() {
@@ -409,7 +409,11 @@ mod tests {
         assert!(matches!(shell, Ok(None)));
     }
 
-    fn run(program: &'static str, args: &[&str], time: impl Into<straumr_time::Timeout>) -> Ran {
+    fn run(
+        program: &'static str,
+        args: &[&str],
+        time: impl Into<straumr_base::time::Timeout>,
+    ) -> Ran {
         run_at(program, args, &Cutoff::after(Arc::new(SystemClock), time))
     }
     #[test]
@@ -423,8 +427,8 @@ mod tests {
             Some("C.UTF-8 UTF-8\n")
         );
         for unbounded in [
-            straumr_time::Timeout::Off,
-            straumr_time::Timeout::After(Duration::MAX - Duration::from_nanos(1)),
+            straumr_base::time::Timeout::Off,
+            straumr_base::time::Timeout::After(Duration::MAX - Duration::from_nanos(1)),
         ] {
             let out = run("sh", &["-c", "echo x"], unbounded).unwrap();
             assert_eq!(out.as_ref().map(|s| s.as_str()), Some("x\n"));

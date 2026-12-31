@@ -263,7 +263,7 @@ pub struct ServerStream {
     /// What the body may still have. None once it had more, for good: what is
     /// left out makes it no body, however it ends.
     body_left: Option<u64>,
-    timeout: Option<straumr_time::Timeout>,
+    timeout: Option<straumr_base::time::Timeout>,
     priority: PriorityParams,
     request: RequestState,
 }
@@ -458,13 +458,13 @@ impl Connection<Server> {
     }
     /// Associate subsequent writes of this reply with the driver's timeout.
     /// The policy follows the bytes even after the stream has closed.
-    pub fn set_reply_timeout(&mut self, stream: StreamId, limit: straumr_time::Timeout) {
+    pub fn set_reply_timeout(&mut self, stream: StreamId, limit: straumr_base::time::Timeout) {
         if let Some(s) = self.streams.get_mut(&stream) {
             s.role.timeout = Some(limit);
         }
     }
     /// Write policies still in force, with adjacent equal policies combined.
-    pub fn reply_timeouts(&self) -> impl Iterator<Item = straumr_time::Timeout> + '_ {
+    pub fn reply_timeouts(&self) -> impl Iterator<Item = straumr_base::time::Timeout> + '_ {
         self.side.replies.timeouts()
     }
     pub fn replies_confirmed(&self) -> bool {

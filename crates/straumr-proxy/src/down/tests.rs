@@ -1,6 +1,6 @@
 use super::*;
+use straumr_base::time::{Remaining, Timeout};
 use straumr_test_support::HandClock;
-use straumr_time::{Remaining, Timeout};
 
 const TTL: Duration = Duration::from_secs(300);
 const SECOND: Duration = Duration::from_secs(1);

@@ -120,6 +120,15 @@ def entropy_errors(pkg):
             yield f"{pkg['name']}: draw from straumr_base::entropy::OsRng, not from getrandom"
 
 
+def engine_errors(inventory):
+    # Check even optional, renamed and target-specific edges before feature selection.
+    for name, allowed in (("straumr-http-core", {"straumr-base"}), ("straumr-base", set())):
+        for dep in inventory[name]["dependencies"]:
+            child = dep["name"]
+            if dep["kind"] != "dev" and child.startswith("straumr-") and child not in allowed:
+                yield f"{name}: engines and their shared types cannot depend on {child}"
+
+
 def leaf_errors(inventory):
     # What this crate depended on would be built twice for the unit tests of that crate, with types
     # and statics of its own each time. Metadata lists dependencies of every kind and target.
@@ -438,6 +447,7 @@ def main():
     errors.extend(environment_errors(config))
     errors.extend(owner_errors(config, lambda path: (ROOT / path).read_text(encoding="utf-8")))
     errors.extend(leaf_errors(inventory))
+    errors.extend(engine_errors(inventory))
     errors.extend(patience_errors(os.environ.get("STRAUMR_TEST_PATIENCE")))
     errors.extend(example_errors(markdown_pages(), crate_roots(paths)))
     for filename in LICENSES:

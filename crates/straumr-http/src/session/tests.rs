@@ -8,7 +8,7 @@ use crate::{
     testing::{forwards, forwards_one},
 };
 use std::time::Instant;
-use straumr_time::{Reading, Timeout};
+use straumr_base::time::{Reading, Timeout};
 use straumr_tls::tls::{AlertDescription, Error as TlsError};
 
 mod deadlines;
@@ -48,7 +48,7 @@ fn wired_with<E: Engine>(
     engine: impl FnOnce(&SessionConfig, ClientConnection, Reading) -> E,
     configure: impl FnOnce(&mut Config),
 ) -> (Wired<E>, Reservation) {
-    let now = straumr_time::TimeSource::new(())
+    let now = straumr_base::time::TimeSource::new(())
         .base()
         .reading(Instant::now());
     let slots = Slots::new(
@@ -191,7 +191,7 @@ impl<E: Engine> Wired<E> {
                         round,
                         source,
                         &mut cx,
-                        straumr_time::SystemClock::shared(),
+                        straumr_host::SystemClock::shared(),
                         &|| now,
                     )
                     .unwrap(),
@@ -357,7 +357,7 @@ impl Script {
 }
 // own clock: its time is part of the script, under one lock with the stream.
 impl Clock for Script {
-    fn base(&self) -> straumr_time::TimeBase {
+    fn base(&self) -> straumr_base::time::TimeBase {
         self.time().base()
     }
     fn now(&self) -> Instant {
@@ -388,7 +388,7 @@ impl AsyncRead for Script {
         s.now += stall;
         if let Some(kind) = s.loses {
             s.broke = true;
-            straumr_time::say_loss(|| kind.into());
+            straumr_host::say_loss(|| kind.into());
         }
         s.interrupt(|calls| &mut calls.read)?;
         if s.excess == Some(false) {
@@ -402,7 +402,7 @@ impl AsyncRead for Script {
         }
         if s.puts_off > 0 {
             s.puts_off -= 1;
-            return straumr_time::come_again(cx);
+            return straumr_host::come_again(cx);
         }
         let Some(mut part) = s.input.pop_front() else {
             let broken = s.breaks.is_none();
@@ -668,7 +668,7 @@ fn impossible_transport_counts_end_both_session_pumps() {
 impl<E: Engine> Session<E> {
     fn take(&mut self, now: Reading) -> bool {
         let mut cx = Context::from_waker(Waker::noop());
-        let (ready, _) = self.poll_next(&mut cx, straumr_time::SystemClock::shared());
+        let (ready, _) = self.poll_next(&mut cx, straumr_host::SystemClock::shared());
         self.begin_next(now, ready)
     }
 }

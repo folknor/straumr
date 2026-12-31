@@ -850,7 +850,7 @@ mod tests {
     fn exit_and_interruption_on_the_deadline_wake() {
         use crate::transport::Close;
         let clock = straumr_test_support::HandClock::new();
-        let until = straumr_time::Deadline::after(clock.time(), Duration::from_secs(1));
+        let until = straumr_base::time::Deadline::after(clock.time(), Duration::from_secs(1));
         let state = KnownLock::new(ProcessFailure::default());
         clock.advance(Duration::from_secs(1));
         let late = crate::transport::deadline_poll(until, clock.time());

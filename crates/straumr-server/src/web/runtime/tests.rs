@@ -21,7 +21,7 @@ fn every_setting_of_the_server_is_known() {
     assert_eq!(listener, crate::ListenerId(0));
     assert_eq!(
         worker_idle_timeout,
-        straumr_time::Timeout::After(Duration::from_secs(10))
+        straumr_base::time::Timeout::After(Duration::from_secs(10))
     );
 }
 
@@ -32,7 +32,7 @@ async fn an_interruption_retries_inside_the_original_wait() {
         let until = hand::now() + Duration::from_secs(1);
         let cfg = crate::TransportConfig {
             clocks: hand::clocks(),
-            connection_timeout: straumr_time::Timeout::Off,
+            connection_timeout: straumr_base::time::Timeout::Off,
             ..Default::default()
         };
         let life = Life::own(&cfg, hand::now(), Whose::default(), Default::default());
@@ -157,7 +157,7 @@ async fn a_goodbye_that_fails_during_a_stop_is_no_failure() {
         (|| io::ErrorKind::NotConnected.into(), true),
         (|| io::ErrorKind::ConnectionReset.into(), true),
         (|| io::ErrorKind::BrokenPipe.into(), true),
-        (|| straumr_time::over(io::ErrorKind::TimedOut.into()), false),
+        (|| straumr_host::over(io::ErrorKind::TimedOut.into()), false),
         (|| io::ErrorKind::PermissionDenied.into(), false),
     ];
     for (error, left) in errors {
@@ -218,7 +218,8 @@ async fn a_stop_excuses_what_goes_wrong_behind_the_goodbye() {
             ends: Arc::default(),
         };
         let mut config = Config::default();
-        config.transport.linger_timeout = straumr_time::Timeout::After(Duration::from_millis(20));
+        config.transport.linger_timeout =
+            straumr_base::time::Timeout::After(Duration::from_millis(20));
         let (tx, events) = std::sync::mpsc::sync_channel(4);
         let served = serve_connection(stream, &app, config, info, EventSink::new(tx).into()).await;
         assert!(served.is_ok());
@@ -287,7 +288,7 @@ async fn a_source_in_the_middle_of_an_event_is_polled_again_and_keeps_nobody() {
         Reply::sse(sse::Unfinished::default())
     });
     let mut config = Config {
-        silence: straumr_time::Timeout::After(Duration::from_nanos(1)),
+        silence: straumr_base::time::Timeout::After(Duration::from_nanos(1)),
         ..Config::default()
     };
     config.transport.clocks = hand::clocks();
@@ -365,7 +366,7 @@ async fn web_driver_expiry_inside_a_handler_prevents_output() {
     use crate::{BodyLimit, FailureCause, FinalStatus, Method, Response};
     let mut cfg = Config::default();
     cfg.transport.clocks = hand::clocks();
-    cfg.transport.connection_timeout = straumr_time::Timeout::After(Duration::from_secs(1));
+    cfg.transport.connection_timeout = straumr_base::time::Timeout::After(Duration::from_secs(1));
     let mut app = App::default();
     app.route(Method::GET, "/", BodyLimit(0), |_| async {
         hand::pass(Duration::from_secs(1));
@@ -405,11 +406,11 @@ async fn a_client_that_takes_each_event_has_the_time_anew_for_the_next() {
         async { Reply::chunks(crate::FinalStatus::OK, None, source) }
     });
     let mut cfg = Config {
-        silence: straumr_time::Timeout::Off,
+        silence: straumr_base::time::Timeout::Off,
         ..Config::default()
     };
     cfg.transport.clocks = hand::clocks();
-    cfg.transport.write_timeout = straumr_time::Timeout::After(Duration::from_secs(10));
+    cfg.transport.write_timeout = straumr_base::time::Timeout::After(Duration::from_secs(10));
     let (stream, mut peer) = tokio::io::duplex(256);
     peer.write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
         .await
@@ -502,7 +503,8 @@ async fn a_connection_that_expires_while_nothing_is_asked_has_not_failed() {
         let mut cfg = Config::default();
         cfg.transport.clocks = hand::clocks();
         cfg.http2 = Some(crate::web::Http2::default().with_prior_knowledge(true));
-        cfg.transport.connection_timeout = straumr_time::Timeout::After(Duration::from_secs(5));
+        cfg.transport.connection_timeout =
+            straumr_base::time::Timeout::After(Duration::from_secs(5));
         let (stream, mut peer) = tokio::io::duplex(1 << 16);
         peer.write_all(&input).await.unwrap();
         let info = ContextInfo::default();
@@ -542,12 +544,12 @@ async fn an_idle_connection_has_not_failed_whoever_finds_its_time_up() {
             let mut cfg = Config::default();
             cfg.transport.clocks.monotonic = Some(clock.handle());
             cfg.exchange.head_timeouts = crate::HeadTimeouts {
-                head: straumr_time::Timeout::Off,
+                head: straumr_base::time::Timeout::Off,
                 idle: None,
             };
             cfg.http2 = Some(crate::web::Http2::default().with_prior_knowledge(true));
             cfg.transport.connection_timeout =
-                straumr_time::Timeout::After(Duration::from_secs(3600));
+                straumr_base::time::Timeout::After(Duration::from_secs(3600));
             let (stream, mut peer) = tokio::io::duplex(1 << 16);
             peer.write_all(input).await.unwrap();
             let app = App::default();
@@ -591,7 +593,7 @@ async fn a_connection_that_expires_in_a_source_poll_is_neither_silent_nor_discon
     for ready in [true, false] {
         let mut cfg = Config {
             on_disconnect: crate::web::OnDisconnect::EndReply,
-            silence: straumr_time::Timeout::After(Duration::from_secs(1)),
+            silence: straumr_base::time::Timeout::After(Duration::from_secs(1)),
             ..Config::default()
         };
         cfg.transport.clocks = hand::clocks();
@@ -679,9 +681,9 @@ async fn web_driver_partial_writes_share_one_block_budget() {
         cfg.transport.clocks = hand::clocks();
         let budget = Duration::from_secs(3);
         if total {
-            cfg.transport.connection_timeout = straumr_time::Timeout::After(budget);
+            cfg.transport.connection_timeout = straumr_base::time::Timeout::After(budget);
         } else {
-            cfg.transport.write_timeout = straumr_time::Timeout::After(budget);
+            cfg.transport.write_timeout = straumr_base::time::Timeout::After(budget);
         }
         let mut output = Partial(0);
         let stream = tokio::io::join(&b"GET / HTTP/1.1\r\nHost: a\r\n\r\n"[..], &mut output);
@@ -1028,7 +1030,7 @@ async fn h2_eviction_is_visible_before_notification() {
     hand::pass(Duration::from_secs(1));
     let now = hand::now();
     let mut pending =
-        crate::admission::AdmissionQueue::new(Default::default(), straumr_time::Timeout::Off);
+        crate::admission::AdmissionQueue::new(Default::default(), straumr_base::time::Timeout::Off);
     pending.push(now, now, ()).unwrap();
     // Split the two operations that Hall::evict normally performs together.
     assert_eq!(place.mark_evicted(pending.demand(), now), 1);
@@ -1140,7 +1142,7 @@ async fn a_server_says_that_it_has_drained_once_it_has_ended_everything() {
         });
         let (tx, events) = std::sync::mpsc::sync_channel(16);
         let mut server = Server::new(app).with_events(tx);
-        server.admission.drain_timeout = straumr_time::Timeout::After(Duration::ZERO);
+        server.admission.drain_timeout = straumr_base::time::Timeout::After(Duration::ZERO);
         let mut serving = Box::pin(server.tcp(listener, async { entered.await.unwrap() }));
         let mut told = Vec::new();
         let forced =

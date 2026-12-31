@@ -1,17 +1,17 @@
 //! Multiplexed HTTP/2 adapter. The connection owns framing and flow control.
 use super::*;
+use straumr_base::time::Reading;
 use straumr_http_core::HeaderField;
 use straumr_http_core::h2::{
     ErrorCode,
     conn::{self, Event, PeerGoAway, Receiving, ResetCause},
 };
-use straumr_time::Reading;
 
 pub(super) struct H2Engine {
     conn: conn::ClientConn,
     quiet: Reading,
-    ping_timeout: straumr_time::Timeout<NonZeroDuration>,
-    ping_interval: straumr_time::Timeout<NonZeroDuration>,
+    ping_timeout: straumr_base::time::Timeout<NonZeroDuration>,
+    ping_interval: straumr_base::time::Timeout<NonZeroDuration>,
     /// Set while a probe is unanswered, even one that is given forever.
     ping_end: Option<Deadline>,
     /// The peer raised the last stream ID. The core keeps the last valid
@@ -454,7 +454,7 @@ mod tests {
 
         // With forever to answer in, one probe is sent and none after it.
         let patient = Config {
-            ping_timeout: straumr_time::Timeout::Off,
+            ping_timeout: straumr_base::time::Timeout::Off,
             ..Config::default()
         };
         let patient = SessionConfig::from(&patient);
@@ -484,7 +484,7 @@ mod tests {
 
         // An interval that is off sends no probe.
         let off = Config {
-            ping_interval: straumr_time::Timeout::Off,
+            ping_interval: straumr_base::time::Timeout::Off,
             ..Config::default()
         };
         let off = SessionConfig::from(&off);

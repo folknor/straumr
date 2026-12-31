@@ -1343,10 +1343,10 @@ upward edge from `socket/connect.rs` to `InvalidRequest` all come from it.
 - `tls.rs` says that it lives here only because it loads roots off the executor.
 - `ErrorKind` has `Decode`, `Json`, `Resume`, `RequestBody` and the pool kinds in builds that have no client. `error.rs` is laced with `cfg(feature = "high-level-client")`, and `straumr-ws::DialError` sorts HTTP error kinds back into connect outcomes.
 - `straumr-proxy` with `pac` needs the client to fetch scripts, and the client is configured with the proxy's connector. The connect layer is what both should share.
-- `AsyncIoUnixStream` is here and its Tokio twin is `straumr_time::UnixStream`. Two halves of one type in two crates, one of them a crate about time.
+- `AsyncIoUnixStream` is here and its Tokio twin is `straumr_host::UnixStream`. Two halves of one type in two crates.
 - `offload.rs` (blocking calls with bounded places) and `straumr-proxy/src/work/aside.rs` solve the same problem twice.
 
-**Recommendation: extract `straumr-connect`**, with sockets and both Unix streams, address racing, the shared resolver from `straumr_time::dns`, offloading, `TlsPolicy` and roots, `OriginHost`, `Connector`/`Target`/`Transport`, and a `ConnectError` with only connect kinds. `straumr-http` keeps the client, and its `Error` wraps `ConnectError`. `straumr-ws` and `straumr-proxy` stop depending on an HTTP client, except for the proxy's PAC fetch. `straumr-time::{tcp, sockets, unix}` are candidates to move there too, since the server also wants them without the word "time".
+**Recommendation: extract `straumr-connect`**, with sockets and both Unix streams, address racing, the shared resolver from `straumr_host::dns`, offloading, `TlsPolicy` and roots, `OriginHost`, `Connector`/`Target`/`Transport`, and a `ConnectError` with only connect kinds. `straumr-http` keeps the client, and its `Error` wraps `ConnectError`. `straumr-ws` and `straumr-proxy` stop depending on an HTTP client, except for the proxy's PAC fetch. `straumr-host::{tcp, sockets, unix}` are candidates to move there too, since the server also uses them.
 
 This is the largest item, and it gives CON-108 and CON-113 an obvious home.
 
@@ -1488,7 +1488,7 @@ with the other consumers of that transport API.
 - `socket/connect.rs` tests `DialError` classification and its `source()`, which belong to `socket/failure.rs`.
 - `tls.rs` contains a full handshake test of issuer policy, whose rule is `straumr-tls`'s.
 - `session/tests/shutdown.rs` holds the forward proxy's turn tests, about a third of the file by its test names. They have nothing to do with shutdown.
-- `straumr-time` tests the Tokio Unix stream and `socket/unix.rs` tests its twin with near-identical cases. One shared suite over both would show if they drift.
+- `straumr-host` tests the Tokio Unix stream and `socket/unix.rs` tests its twin with near-identical cases. One shared suite over both would show if they drift.
 
 ## STR-183 - Smaller observations on the HTTP transport
 
@@ -1641,7 +1641,7 @@ name `crate::web` would stop it from growing.
 - The generic `drive.rs` imports `blocking::transport::{Conn, Life, Socket}` and
   `runtime::Ends`, so it knows both of its drivers.
 - `runtime.rs` calls `crate::blocking::endpoint::first`, which is only a re-export of
-  `straumr_time::sockets::first`.
+  `straumr_host::sockets::first`.
 
 `park.rs` and `outbox.rs` contain nothing of HTTP or of the web layer. They are the poller and the
 output queue of blocking connections. Move them, and `Exec` with `asks.rs`, down into
@@ -1690,7 +1690,7 @@ accept loop should give `Accepted { endpoint, security }`, and the registry `Ent
 `endpoint.rs` as a file does four jobs: the sockets, how a listener accepts (`Source`), how a thread
 is woken (`Bell`, `WakeError`, the Winsock pair), and what to shut (`interrupt`, `Security`). `Bell` is
 used by the accept loop, the handler wait and the web poller. It belongs in a module of its own, or in
-`straumr-time` next to `Timer`, whose waker it is.
+`straumr-host` next to `Timer`, whose waker it is.
 
 ## STR-195 - Types of the server owned by the wrong crate
 
@@ -1698,7 +1698,7 @@ used by the accept loop, the handler wait and the web poller. It belongs in a mo
 
 - **TCP user timeout.** `UserTimeout` and `effective_user_timeout` sit in this crate's `lib.rs`, while
   `Keepalive`, the sibling with the same rounding, capping and "MAX inherits", is in
-  `straumr_time::tcp`, and `OptionName::UserTimeout` is there as well. Move it, with one function for
+  `straumr_host::tcp`, and `OptionName::UserTimeout` is there as well. Move it, with one function for
   the rounding.
 - **Loading an identity.** `tls::Identity` wraps `straumr_tls::tls::Identity` and adds PEM reading, PEM
   writing and self-signing. `IdentityField` is `IdentityProblem` over again with `PrivateKey` added.
@@ -1745,7 +1745,7 @@ These cost a reader more than they look, and the code already works around them:
 - `Security`: `straumr_diagnostics::ServerSecurity as Security` and `blocking::endpoint::Security`.
 - `Connections`: the public counters in `events.rs` and the registry view in `listener.rs`.
 - `Counts`: in `events.rs` and `stub.rs`. `Upload`: in `web/drive.rs` and `web/blocking.rs`.
-- `Socket`: public in `endpoint.rs`, private in `transport.rs`, and a trait in `straumr-time`.
+- `Socket`: public in `endpoint.rs`, private in `transport.rs`, and a trait in `straumr-host`.
 - `Reason`: `hall::Reason`, and `AdmissionRejection as Reason` in `door.rs`.
 
 ## STR-200 - Tests of the server's core
@@ -1853,7 +1853,7 @@ documentation, and the pipe. The routes belong with `routes.rs`, the pipe in a f
 
 **`concurrency.rs`** is a fair semaphore with a queue. Only the three conversions into `Reply` and
 `io::Error` know of the web. The rest could be in a crate below. Its clock is a finding by itself:
-`ManualQueueClock` is a second, public, hand-driven clock beside `straumr_time::Clock`, with a timer
+`ManualQueueClock` is a second, public, hand-driven clock beside `straumr_base::time::Clock`, with a timer
 queue of its own. It exists because the queue reads its clock with the line locked, and a foreign
 clock must not run there. `Outbox` has solved the same problem ("each step is judged by a time that
 was asked for before the lock was taken"). Do that here, take an `Arc<dyn Clock>`, and remove the
@@ -2200,7 +2200,7 @@ directly. `Connection::close(code, &str)` should take a `CloseFrame`. The role r
 Because the two spellings have different resolution, each call site picks a rounding, and they do not agree. See BUG-094.
 
 Proposal: one opaque instant with nanosecond resolution (`Instant` itself, or a `Tick`-like newtype in
-`straumr-time` for callers without one), and `Duration` only ever for spans. `Epoch`, `Point`, `Timeout`'s byte array
+`straumr_base::time` for callers without one), and `Duration` only ever for spans. `Epoch`, `Point`, `Timeout`'s byte array
 and `Millis::{from_duration, ceiling}` go.
 
 *Hunter `ws-drivers`; paths relative to `crates/straumr-ws/src/`.*
@@ -2260,7 +2260,7 @@ It still leaves a gap: a `wss` URL can be opened over a plain stream. `Destinati
 
 *Hunter `ws-protocol`; paths relative to `crates/straumr-ws/src/`.*
 
-`straumr-http-core` / `straumr-http` already show the shape. Core: `frame`, `close`, `message`, `prepared`, `limits`, `conn/`, opening for both roles, policy, URL. It needs no `socket` feature of straumr-time, no features of its own, and no `IoFailure`,
+`straumr-http-core` / `straumr-http` already show the shape. Core: `frame`, `close`, `message`, `prepared`, `limits`, `conn/`, opening for both roles, policy, URL. It needs no `socket` feature of straumr-host, no features of its own, and no `IoFailure`,
 `Interruption`, `DriverAborted`, `Epoch`, `locks` or `tuning::{TURN, SEARCH_*, STACK_READ}`. The gain is that STR-236 stays true: a `pub(crate)` shortcut from the driver into the engine no longer compiles. Two smaller gains: straumr-server and others that only need
 `AcceptPolicy::upgrade` do not get the drivers, and the deferral of reports in `reports.rs`, which exists because an engine can run inside a Tokio turn, moves out of the engine. If the engine returned its reports instead of
 sending them (a small queue, or a field of the outcome), the thread-local in `reports.rs` would not be needed at all.
@@ -2335,7 +2335,7 @@ only through one method, private constructors, and `clippy.toml` `disallowed-met
 
 *Hunter `ws-drivers`; paths relative to `crates/straumr-ws/src/`.*
 
-`Stream` turns an async `Duplex` into a `BoundedIo` that blocks. Apart from `OutputEnd` and `Connected`, nothing in `Wakes`, `Woken`, `wait`, `attempt`, `until`, `output`, `Read` or `Write` knows about WebSockets. Any blocking protocol over a connector would need it. Move it to `straumr-time` as `Blocking<D>`, built on the shared loop from CON-143. `Relay` in `dial/tokio.rs` is generic too and belongs beside `CallerWaker`.
+`Stream` turns an async `Duplex` into a `BoundedIo` that blocks. Apart from `OutputEnd` and `Connected`, nothing in `Wakes`, `Woken`, `wait`, `attempt`, `until`, `output`, `Read` or `Write` knows about WebSockets. Any blocking protocol over a connector would need it. Move it to `straumr-host` as `Blocking<D>`, built on the shared loop from CON-143. `Relay` in `dial/tokio.rs` is generic too and belongs beside `CallerWaker`.
 
 ## STR-254 - Files of the WebSocket drivers that do several jobs
 
@@ -2495,13 +2495,13 @@ just switched off would be used once more.
 
 *Hunter `proxy-connect`; paths relative to `crates/straumr-proxy/src/`, and `tests/` is that of the crate.*
 
-`handshake*`, `auth/*`, `secret.rs`, `drive.rs` and `util.rs` are a sans-IO engine: bytes in, bytes out, no sockets, no routes. It has its own public API (`Handshake`, `Step`, `drive`), its own fuzz targets and its own test file. Yet whoever wants only that depends on `straumr-http` with its client, because `error.rs` imports `SafeDebug`, `TlsPeer` and `DialError` from it. `straumr-http`, in turn, has to name `SocksReply`, which therefore lives in **`straumr-time`**, a crate about clocks.
+`handshake*`, `auth/*`, `secret.rs`, `drive.rs` and `util.rs` are a sans-IO engine: bytes in, bytes out, no sockets, no routes. It has its own public API (`Handshake`, `Step`, `drive`), its own fuzz targets and its own test file. Yet whoever wants only that depends on `straumr-http` with its client, because `error.rs` imports `SafeDebug`, `TlsPeer` and `DialError` from it. `straumr-http`, in turn, has to name `SocksReply`, which lives in `straumr_http::model`.
 
 Cut `straumr-proxy-protocol` (or a module that obeys the same rule):
 
 - contents: the handshake engine, the login schemes, `Nonces`, the secret buffers, `Proxy`, `ProxyAddress`, the target endpoint, `SocksReply`, `HandshakeError`
 - depends on `straumr-base`, `straumr-crypto`, `straumr-http-core`, `straumr-diagnostics`
-- both `straumr-http` (for `ErrorKind::Socks`) and `straumr-proxy` depend on it. `straumr-time` loses `socks.rs`. If one more crate is unwanted, `straumr-http-core` is a better home for `SocksReply` than a clock crate.
+- both `straumr-http` (for `ErrorKind::Socks`) and `straumr-proxy` depend on it. If one more crate is unwanted, consider `straumr-http-core` for `SocksReply`.
 
 A test of the cut is that the public API becomes complete. Today `drive` is public, but `before_write`, `needs_credentials`, `sends_credentials` and `share` are crate-private. So a driver written from outside, for its own async I/O, cannot know that `Step::Login` is about to use the password, nor recheck a head before writing it. `Observation::release_turn` is the reverse: a public field that only the connector's own permits can use. Replace the four optional fields and bools of `Observation` by an event: `ProxyAnswered(Reply)`, `Judged(LoginVerdict)`, `PasswordDone`, `NeedsMore`.
 
@@ -2764,17 +2764,16 @@ Each is fine alone. Together they are what makes the blocking stack hard to foll
   (zero offered must report `None`) in the base crate. `Transfer::check` should be about buffers,
   and the signer's rule should live in `straumr-tls/src/stream/signing.rs`.
 
-## STR-321 - `straumr-time` is four crates behind feature flags
+## STR-321 - `straumr-host` has several roles behind feature flags
 
 *Hunter `foundation`; paths relative to `crates/`.*
 
 `stream`, `socket`, `tcp`, `tokio-socket` are the seams, and `lib.rs` interleaves
 `#[cfg]` with a flat list of some sixty exports in which `Step`, `Way`, `Until`, `Watch`, `Cut`,
-`Bound`, `Operation`, `Asked` and `Opportunity` stand beside `Clock` and `Deadline`. Particular misplacements:
+`Bound`, `Operation`, `Asked` and `Opportunity` stand beside `SystemClock` and `Timer`. Particular misplacements:
 
 - **`tcp.rs` `exhausted` and `no_family`** classify errors of any system call. The proxy asks
-  them about `open` and process spawning. They belong beside the error helpers in `straumr-base` or
-  `host`.
+  them about `open` and process spawning. They could live outside the TCP feature in host.
 - **`UnixStream`** for Tokio lives here, while its twin for async-io, `AsyncIoUnixStream`, lives in
   `straumr-http/src/socket/unix.rs`. They share `Look` and the reason. Both belong in the socket crate.
 - **`sockets.rs`** is a `#[doc(hidden)] pub mod` that "can change with every release", used by the
@@ -2820,7 +2819,7 @@ Coherent, small modules, well tested. Three remarks:
 
 *Hunter `foundation`; paths relative to `crates/`.*
 
-- `straumr-time/src/socket/traces.rs`, `waits/plan.rs` and the scripted process tests are the
+- `straumr-host/src/socket/traces.rs`, `waits/plan.rs` and the scripted process tests are the
   model: policy as data, no sockets. The other two loops of CON-143 have no such test and are tested through real sockets.
 - `Timers` and `Desk` carry `#[cfg(test)]` fields (`thread`, `stop`) and need a
   `static SERVICE` for each test, since `SystemSleep` holds `&'static Timers`. With an
@@ -2887,7 +2886,7 @@ let brokkr derive the package lists in the sweeps.
 *Hunter `test-kit`; paths relative to `crates/`.*
 
 Today's split is an effect of one constraint: a crate's unit tests must not link a second build of
-that crate. So `test-wait` depends on nothing, `test-support` stands on `straumr-time` and
+that crate. So `test-wait` depends on nothing, `test-support` stands on `straumr-host` and
 `straumr-diagnostics`, and `test-tls` on `straumr-tls`. The layering is right. Within it,
 `test-support` has become the place for everything else, and `lib.rs` (693 lines) holds host
 programs, environment variables, the OpenSSL version rule, skipping, scratch directories, proxy
@@ -2899,9 +2898,9 @@ By level:
   wakes and paused time. Also what is there by accident of history in `test-support` and needs no
   workspace crate: host programs, scratch, environment inputs, skipping, `limits`, `compiler`, hex,
   random streams, dates, allocation counting, `freed`, `ClosedPort`, `Connection`, `head`. Then
-  `straumr-base`, `straumr-diagnostics` and `straumr-time` get them too, which today they cannot use.
+  `straumr-base`, `straumr-diagnostics` and `straumr-host` get them too, which today they cannot use.
 - **`test-support`** proper. Clocks, `Peer`, `Server`, observed events and thread roles, which need
-  `straumr-time` or `straumr-diagnostics`.
+  `straumr-host` or `straumr-diagnostics`.
 - **`test-tls`**. Certificates, and the machine's trust (see below). Also one pair of client and
   server configurations: `family.rs`, `interrupted.rs`, `stuck.rs`, `signals.rs` (three times) and
   `straumr-ws/tests/support/tls.rs` each build one.
@@ -3165,7 +3164,7 @@ answer in ntlm.rs, the observer in http2/observer.rs and the fields of requests 
 *Hunter `fuzzers`; paths relative to `devtools/`, or `devtools/fuzz/src/` for a bare file name.*
 
 `fuzz-engine/src/wire.rs` is by far the largest file of the engine, and no other module of the engine uses it.
-It is why the engine depends on `straumr-time` (`come_again`, `say_loss`), which is itself code that the
+It is why the engine depends on `straumr-host` (`come_again`, `say_loss`), which is itself code that the
 targets test. Take it out, into `straumr-test-wire`, with the rest of the simulation that every target
 now builds for itself:
 
@@ -3181,7 +3180,7 @@ now builds for itself:
   and only `tls_stream` says what it is ("Keeps the last waker of each direction").
 
 The crates' own tests hand-write scripted pipes many times over as well, in `straumr-ws`, `straumr-http`,
-`straumr-tls`, `straumr-server`, `straumr-proxy` and `straumr-time`. A shared `Wire` would be of use there.
+`straumr-tls`, `straumr-server`, `straumr-proxy` and `straumr-host`. A shared `Wire` would be of use there.
 
 After that the engine is what its first paragraph says it is: mutate, run, count, keep.
 

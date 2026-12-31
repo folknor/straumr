@@ -185,9 +185,10 @@ mod tests {
             ("\n\neval('\\n\\n\\n\\n\\nvar b = ;');", Some(3)),
             ("var x = 1;", None),
         ] {
-            let Err(Error::Script(why)) =
-                PacScript::new(text, straumr_time::Timeout::After(Duration::from_secs(20)))
-            else {
+            let Err(Error::Script(why)) = PacScript::new(
+                text,
+                straumr_base::time::Timeout::After(Duration::from_secs(20)),
+            ) else {
                 panic!("it loads: {text}");
             };
             let ScriptFailure::DoesNotLoad { at } = why else {

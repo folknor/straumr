@@ -67,6 +67,7 @@ pub use shown::OperatorError;
 pub use shown::{Known, Recogniser, Shown, known};
 
 mod stream;
+pub mod time;
 pub use stream::StreamId;
 
 pub mod ids;

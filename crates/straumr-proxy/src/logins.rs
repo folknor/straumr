@@ -16,7 +16,7 @@ use std::{
     time::Duration,
 };
 use straumr_base::panics::contain;
-use straumr_time::{Clock, Deadline};
+use straumr_base::time::{Clock, Deadline};
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Key {
@@ -131,7 +131,7 @@ impl Entry {
     /// somebody. [`Arc::get_mut`] also sees what the last one of them wrote, and takes a
     /// `Weak` for somebody who can come back. The entry comes before its nonces: who has
     /// the entry can take those from it and let go of it.
-    fn is_needed(this: &mut Arc<Self>, now: straumr_time::Reading) -> bool {
+    fn is_needed(this: &mut Arc<Self>, now: straumr_base::time::Reading) -> bool {
         let Some(entry) = Arc::get_mut(this) else {
             return true;
         };
@@ -163,7 +163,7 @@ impl Logins {
         }
     }
     fn entry(&self, key: &Key) -> Result<Arc<Entry>> {
-        let now = straumr_time::now(self.clock.as_ref());
+        let now = straumr_base::time::now(self.clock.as_ref());
         let mut list = self.list.lock();
         if let Some((_, entry)) = list.iter().find(|(k, _)| k == key) {
             return Ok(Arc::clone(entry));
@@ -229,7 +229,7 @@ impl Logins {
         &self,
         route: crate::model::ProxyRoute,
         key: &Key,
-        max_backoff: straumr_time::Timeout,
+        max_backoff: straumr_base::time::Timeout,
         attempt: Option<Weak<dyn Helped>>,
     ) -> Result<Permit> {
         loop {
@@ -295,7 +295,7 @@ impl Logins {
             Until(Deadline),
         }
         let mut watch = entry.login.watch();
-        let mut pause = straumr_time::Alarm::off(Arc::clone(&self.clock));
+        let mut pause = straumr_base::time::Alarm::off(Arc::clone(&self.clock));
         std::future::poll_fn(|cx| {
             let mut helped = false;
             loop {
@@ -351,7 +351,7 @@ pub(crate) struct Permit {
     /// That of the list. The permit of a forwarded request ends in the task
     /// of its connection.
     clock: Arc<dyn Clock>,
-    max_backoff: straumr_time::Timeout,
+    max_backoff: straumr_base::time::Timeout,
     entry: Arc<Entry>,
     /// The number of the turn, while nobody else may try this password.
     holder: Option<Holder>,
@@ -497,7 +497,7 @@ impl Drop for Permit {
         // The clock is somebody else's. It is not asked under the lock, and if it panics the
         // turn is over all the same.
         let mut now = None;
-        contain(|| now = Some(straumr_time::now(self.clock.as_ref())));
+        contain(|| now = Some(straumr_base::time::now(self.clock.as_ref())));
         let turn = self.leave();
         // In one step with the end of the turn: nobody may find that without the pause.
         enum Pause {
@@ -553,7 +553,7 @@ mod tests {
     use futures_lite::future::{block_on, poll_once};
 
     fn system() -> Logins {
-        Logins::new(Arc::new(straumr_time::SystemClock))
+        Logins::new(Arc::new(straumr_host::SystemClock))
     }
     impl Logins {
         fn refusal(&self, proxy: &Proxy) -> Option<Error> {
@@ -569,7 +569,7 @@ mod tests {
             self.admit(
                 test_route(),
                 &key,
-                straumr_time::Timeout::After(LOGIN_BACKOFF),
+                straumr_base::time::Timeout::After(LOGIN_BACKOFF),
                 None,
             )
             .await
@@ -909,7 +909,7 @@ mod tests {
                     .admit(
                         test_route(),
                         &Key::configured(&proxy).unwrap(),
-                        straumr_time::Timeout::Off,
+                        straumr_base::time::Timeout::Off,
                         None,
                     )
                     .await
@@ -924,12 +924,17 @@ mod tests {
                     .unwrap();
                 assert!(end < Deadline::Never);
                 let left = end
-                    .left(straumr_time::TimeBase::System.reading(crate::testing::monotonic_now()))
+                    .left(
+                        straumr_base::time::TimeBase::System
+                            .reading(crate::testing::monotonic_now()),
+                    )
                     .expect("one attempt clock");
                 if doubts == 0 {
-                    assert!(left <= straumr_time::Remaining::For(Duration::from_secs(2)));
+                    assert!(left <= straumr_base::time::Remaining::For(Duration::from_secs(2)));
                 } else {
-                    assert!(left > straumr_time::Remaining::For(Duration::from_secs(1 << 40)));
+                    assert!(
+                        left > straumr_base::time::Remaining::For(Duration::from_secs(1 << 40))
+                    );
                 }
                 assert!(poll_once(logins.ask(&proxy)).await.is_none());
             }

@@ -337,9 +337,9 @@ fn dialled(line: Line) {
     let clock = Virtual::new(false);
     let mut ws = open(line, clock, Keepalive::new());
     ws.get_mut()
-        .set_read_timeout(straumr_time::Timeout::After(Duration::ZERO));
+        .set_read_timeout(straumr_base::time::Timeout::After(Duration::ZERO));
     ws.get_mut()
-        .set_write_timeout(straumr_time::Timeout::After(Duration::ZERO));
+        .set_write_timeout(straumr_base::time::Timeout::After(Duration::ZERO));
     for _ in 0..128 {
         match ws.read() {
             Ok(_) => {}
@@ -347,7 +347,7 @@ fn dialled(line: Line) {
             Err(_) => break,
         }
     }
-    let _outcome = ws.get_mut().shutdown(straumr_time::Confirmation::Wait);
+    let _outcome = ws.get_mut().shutdown(straumr_host::Confirmation::Wait);
 }
 
 pub const TARGETS: &[Target] = &[

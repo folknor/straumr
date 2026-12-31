@@ -112,7 +112,7 @@ struct Counted {
 }
 
 impl Clock for Counted {
-    fn base(&self) -> straumr_time::TimeBase {
+    fn base(&self) -> straumr_base::time::TimeBase {
         self.clock.base()
     }
     fn now(&self) -> Instant {

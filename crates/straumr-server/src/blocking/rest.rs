@@ -5,7 +5,8 @@ use crate::model::HandlerWaitFailure as Failure;
 use crate::time::Deadline;
 use rustix::event::{PollFd, PollFlags, poll};
 use std::{sync::Arc, task::Waker, time::Instant};
-use straumr_time::{Alone, Clock, Sleeper, Timer};
+use straumr_base::time::Clock;
+use straumr_host::{Alone, Sleeper, Timer};
 
 /// What has ended a rest. Each is a call to look again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,7 +33,7 @@ pub(super) struct Beside<'a> {
 
 impl<'a> Rest<'a> {
     pub fn alone(clock: &Arc<dyn Clock>) -> Self {
-        Self::Alone(Sleeper::alone(straumr_time::BlockingClock::require(
+        Self::Alone(Sleeper::alone(straumr_host::BlockingClock::require(
             Arc::clone(clock),
         )))
     }
@@ -43,7 +44,7 @@ impl<'a> Rest<'a> {
         };
         Self::Beside(Beside {
             timer: Timer::new(
-                straumr_time::BlockingClock::require(Arc::clone(clock)),
+                straumr_host::BlockingClock::require(Arc::clone(clock)),
                 bell.bell.waker(),
             ),
             bell,
@@ -76,7 +77,7 @@ impl<'a> Rest<'a> {
         match self {
             Self::Alone(sleeper) => {
                 // That the time is up is found by the next look.
-                let _late = sleeper.sleep(until, cap.map(straumr_time::SystemWake::at), |()| true);
+                let _late = sleeper.sleep(until, cap.map(straumr_host::SystemWake::at), |()| true);
                 Rested::Again
             }
             Self::Beside(beside) => beside.rest(until, cap),
@@ -89,7 +90,7 @@ impl Beside<'_> {
         let Some(left) = self
             .timer
             .wait(until)
-            .left(cap.map(straumr_time::SystemWake::at))
+            .left(cap.map(straumr_host::SystemWake::at))
         else {
             return Rested::Again;
         };

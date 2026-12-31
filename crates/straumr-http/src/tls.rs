@@ -64,7 +64,7 @@ struct Overrides {
     /// Overrides what the configuration says about Extended Master Secret.
     ems: Option<bool>,
     entropy: Option<Arc<dyn straumr_base::entropy::EntropySource>>,
-    clock: Option<Arc<dyn straumr_time::WallClock>>,
+    clock: Option<Arc<dyn straumr_base::time::WallClock>>,
 }
 impl fmt::Debug for TlsPolicy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -216,7 +216,7 @@ impl TlsPolicy {
     }
 
     /// The time by the calendar that certificates are judged by, for any trust policy.
-    pub fn with_clock(self, clock: Arc<dyn straumr_time::WallClock>) -> Self {
+    pub fn with_clock(self, clock: Arc<dyn straumr_base::time::WallClock>) -> Self {
         self.override_settings(|settings| settings.clock = Some(clock))
     }
 
@@ -584,7 +584,7 @@ mod tests {
     #[cfg(feature = "blocking")]
     async fn dial(address: std::net::SocketAddr) -> crate::socket::Socket {
         use crate::{Cutoff, Driver, socket};
-        let long = Cutoff::after(Driver::Blocking.clock(), straumr_time::Timeout::Off);
+        let long = Cutoff::after(Driver::Blocking.clock(), straumr_base::time::Timeout::Off);
         let observer = socket::DialWaitObserver::default();
         socket::DialContext::new(socket::DialOptions::default())
             .dial(
@@ -948,7 +948,7 @@ mod tests {
             .clone()
             .require_extended_master_secret(false)
             .with_entropy(Arc::new(OsRng))
-            .with_clock(Arc::new(straumr_time::SystemClock));
+            .with_clock(Arc::new(straumr_host::SystemClock));
         let cases = [
             (refuse(&given), true),
             (given, false),

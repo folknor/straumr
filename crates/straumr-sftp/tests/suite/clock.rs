@@ -50,9 +50,15 @@ fn a_moved_clock_ends_every_blocking_wait_for_a_reply() {
         );
 
         for (deadline, expected) in [
-            (straumr_time::Timeout::Off, Timeout::Idle),
-            (straumr_time::Timeout::After(Duration::MAX), Timeout::Idle),
-            (straumr_time::Timeout::After(4 * SECOND), Timeout::Deadline),
+            (straumr_base::time::Timeout::Off, Timeout::Idle),
+            (
+                straumr_base::time::Timeout::After(Duration::MAX),
+                Timeout::Idle,
+            ),
+            (
+                straumr_base::time::Timeout::After(4 * SECOND),
+                Timeout::Deadline,
+            ),
         ] {
             let clock = HandClock::new();
             let mut sftp = mute(on(&clock));
@@ -108,9 +114,10 @@ fn a_clock_that_stands_still_ends_nothing() {
 fn a_session_can_begin_at_the_end_of_the_clock() {
     straumr_test_support::watched(straumr_test_support::patience(), || {
         let nearly = Duration::MAX - Duration::from_nanos(1);
-        let last = straumr_time::Deadline::after(straumr_time::Reading::system(), nearly)
-            .expect("finite deadline");
-        let clock = HandClock::at(last.on(straumr_time::TimeBase::System).unwrap() - SECOND);
+        let last =
+            straumr_base::time::Deadline::after(straumr_base::time::Reading::system(), nearly)
+                .expect("finite deadline");
+        let clock = HandClock::at(last.on(straumr_base::time::TimeBase::System).unwrap() - SECOND);
         let mut sftp = scripted(on(&clock), |read, write| {
             write.write_all(&version(&[]))?;
             let request = expect_request(read)?;
@@ -239,11 +246,11 @@ enum Trick {
     WakesInside,
 }
 
-struct Tricky(Arc<straumr_time::TimeSource<Mutex<Instant>>>, Trick);
+struct Tricky(Arc<straumr_base::time::TimeSource<Mutex<Instant>>>, Trick);
 
 // own clock: the tricks are of its sleeps.
 impl Clock for Tricky {
-    fn base(&self) -> straumr_time::TimeBase {
+    fn base(&self) -> straumr_base::time::TimeBase {
         self.0.base()
     }
     fn now(&self) -> Instant {
@@ -275,7 +282,9 @@ impl Clock for Tricky {
 #[test]
 fn clocks_with_sleeps_of_every_kind_end_a_blocking_wait() {
     for trick in [Trick::Leaps, Trick::PassesUnseen, Trick::WakesInside] {
-        let now = Arc::new(straumr_time::TimeSource::new(Mutex::new(Instant::now())));
+        let now = Arc::new(straumr_base::time::TimeSource::new(Mutex::new(
+            Instant::now(),
+        )));
         let options = SessionOptions {
             clock: Some(Arc::new(Tricky(now, trick))),
             ..quick()

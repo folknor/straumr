@@ -1,111 +1,22 @@
-#![doc = include_str!("../README.md")]
-#![deny(unsafe_code)]
-
-#[cfg(feature = "dns")]
-pub mod dns;
-
+//! Timeouts, deadlines and clocks shared by engines and drivers.
+mod clock;
+pub use clock::{
+    Alarm, Arm, Clock, Cutoff, CutoffSource, Sleep, WallClock, keeps_system_time, now, same_time,
+    unix,
+};
 use std::num::NonZeroU32;
 use std::time::Duration;
 mod reading;
 pub use reading::{Reading, TimeBase, TimeSource};
 
-#[cfg(feature = "stream")]
-mod ask;
-#[cfg(feature = "stream")]
-pub use context::apart;
-mod clock;
-
-/// A socket reset can arrive as an abort on Windows. A synthetic abort
-/// may instead carry our own cancellation or a terminal timeout.
-#[must_use]
-pub fn departed(error: &std::io::Error) -> bool {
-    use std::io::ErrorKind::*;
-    matches!(error.kind(), BrokenPipe | ConnectionReset | NotConnected)
-        || (error.kind() == ConnectionAborted && error.raw_os_error().is_some())
+/// Request another poll. The executor may run a task inline.
+pub fn repoll(waker: &std::task::Waker) {
+    crate::ambient::foreign(|| waker.wake_by_ref());
 }
-
-#[cfg(all(test, feature = "stream"))]
-#[test]
-fn local_aborts_are_not_departures() {
-    use std::io::ErrorKind;
-    assert!(!departed(&over(ErrorKind::TimedOut.into())));
-    assert!(!departed(&ErrorKind::ConnectionAborted.into()));
-    assert!(departed(&ErrorKind::ConnectionReset.into()));
-}
-
-mod context;
-pub use context::repoll;
-#[cfg(feature = "stream")]
-mod ending;
-mod locks;
-#[cfg(feature = "stream")]
-mod loss;
-#[cfg(feature = "stream")]
-mod over;
-#[cfg(feature = "stream")]
-pub use ending::{Confirmation, Delivery, OutputEnd, Punctual, WriteEnd};
-mod sleeper;
-
-#[cfg(feature = "socket")]
-mod socket;
-#[cfg(feature = "socket")]
-#[doc(hidden)]
-pub mod sockets;
-mod system;
-#[cfg(feature = "tcp")]
-#[doc(hidden)]
-pub mod tcp;
-mod timer;
-mod tuning;
-#[cfg(all(unix, feature = "tokio-socket"))]
-mod unix;
-#[cfg(feature = "stream")]
-mod waits;
-#[doc(hidden)]
-#[cfg(feature = "stream")]
-pub use ask::put_off;
-#[cfg(feature = "stream")]
-pub use ask::{Asked, ask, come_again};
-#[cfg(feature = "tokio")]
-pub use clock::TokioClock;
-pub use clock::{
-    Alarm, Arm, Clock, Cutoff, CutoffSource, Sleep, WallClock, keeps_system_time, now, same_time,
-    unix,
-};
-#[cfg(feature = "stream")]
-pub use loss::{
-    LAST_ANSWER_TIME, ask_past_loss, read_past_loss, read_until_loss, say_loss, simultaneous_loss,
-    waits_past_loss,
-};
-#[doc(hidden)]
-#[cfg(feature = "stream")]
-pub use over::known;
-#[cfg(feature = "stream")]
-pub use over::{
-    Retry, Terminal, blocking_retry, ended_by, lasting, over, poll_again, poll_stream,
-    terminal_timeout, timed_out,
-};
-pub use sleeper::{Alone, SleepOutcome, Sleeper, Watched};
-#[cfg(feature = "socket")]
-pub use socket::{HandoffError, Prepared, Socket, TimedSocket};
-pub use system::SystemClock;
-pub use timer::{BlockingClock, SystemWake, Timer, TimerWait};
-#[cfg(all(unix, feature = "tokio-socket"))]
-pub use unix::UnixStream;
-#[cfg(feature = "stream")]
-pub use waits::{
-    Bound, BoundedIo, Budget, Cut, Exchanged, Operation, Opportunity, Step, TransportTimeout,
-    TransportWaits, Until, Watch, Way, WritePolicy, deferred, exchange, is_deferred,
-    is_news_of_loss, is_recalled, news_of_loss, recalled, without_waiting,
-};
 
 /// The longest step in waiting for a deadline. Some timers refuse or overflow
 /// on a distant instant, though the clock can represent it.
-pub const MAX_WAIT: Duration = crate::tuning::MAX_WAIT;
-
-/// How often a wait that nothing may wake looks for a reason to end. Sibling crates depend on it.
-#[doc(hidden)]
-pub const SAMPLE: Duration = crate::tuning::SAMPLE;
+pub const MAX_WAIT: Duration = Duration::from_secs(24 * 60 * 60);
 
 #[must_use]
 pub fn wait_step(left: Duration) -> Duration {
@@ -151,7 +62,7 @@ impl Backoff {
 ///
 /// ```
 /// use std::time::Duration;
-/// use straumr_time::NonZeroDuration;
+/// use straumr_base::time::NonZeroDuration;
 ///
 /// assert_eq!(NonZeroDuration::new(Duration::ZERO), None);
 /// let tick = Duration::from_nanos(1);
@@ -284,7 +195,7 @@ impl Timeout {
 ///
 /// ```
 /// use std::time::Duration;
-/// use straumr_time::{Deadline, Reading, Timeout, Remaining};
+/// use straumr_base::time::{Deadline, Reading, Timeout, Remaining};
 ///
 /// let now = Reading::system();
 /// let soon = Deadline::after(now, Duration::from_secs(1));
@@ -599,5 +510,3 @@ mod tests {
         );
     }
 }
-
-pub mod telemetry;

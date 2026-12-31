@@ -7,15 +7,15 @@ use crate::{
     time::MAX_WAIT,
 };
 use std::sync::Arc;
-use straumr_time::Clock;
-use straumr_time::Reading;
+use straumr_base::time::Clock;
+use straumr_base::time::Reading;
 
 use crate::life::Life;
 
 pub(crate) struct Conn {
     config: TransportConfig,
     /// See [`Clocks::look`](crate::Clocks::look).
-    look: straumr_time::Remaining,
+    look: straumr_base::time::Remaining,
     life: Life,
     discarded: Cell<bool>,
     /// The stream returned EOF or a permanent read error.
@@ -93,24 +93,27 @@ impl Conn {
         self.life.limits().clock()
     }
 
-    pub(crate) fn remaining(&self) -> Result<straumr_time::Remaining, Cancelled> {
+    pub(crate) fn remaining(&self) -> Result<straumr_base::time::Remaining, Cancelled> {
         let (now, end) = self.budget()?;
         Ok(end.left(now).expect("one server clock"))
     }
 
     /// The same, and when that is.
     #[cfg(feature = "web")]
-    pub(crate) fn rest(&self) -> Result<(straumr_time::Remaining, Deadline), Cancelled> {
+    pub(crate) fn rest(&self) -> Result<(straumr_base::time::Remaining, Deadline), Cancelled> {
         let (now, end) = self.budget()?;
         Ok((end.left(now).expect("one server clock"), end))
     }
 
-    pub(crate) fn left(&self, deadline: Wait) -> Transfer<straumr_time::Remaining> {
+    pub(crate) fn left(&self, deadline: Wait) -> Transfer<straumr_base::time::Remaining> {
         self.until(deadline).map(|(left, _)| left)
     }
 
     /// The same, and when it ends.
-    pub(crate) fn until(&self, deadline: Wait) -> Transfer<(straumr_time::Remaining, Deadline)> {
+    pub(crate) fn until(
+        &self,
+        deadline: Wait,
+    ) -> Transfer<(straumr_base::time::Remaining, Deadline)> {
         self.life.until(deadline)
     }
 
@@ -147,7 +150,7 @@ impl Conn {
         deadline: Wait,
         step: Duration,
         stop: Option<&dyn Fn() -> bool>,
-        mut op: impl FnMut(straumr_time::Remaining, Deadline) -> io::Result<T>,
+        mut op: impl FnMut(straumr_base::time::Remaining, Deadline) -> io::Result<T>,
     ) -> Transfer<T> {
         let end = Cell::new(deadline.0);
         let check = || {
@@ -225,7 +228,7 @@ impl Conn {
         let step = self.read_slice();
         self.attempt(deadline, step, stop, |left, end| {
             stream.end_at(self.clock(), end);
-            let slice = if watched() || self.look != straumr_time::Remaining::Unlimited {
+            let slice = if watched() || self.look != straumr_base::time::Remaining::Unlimited {
                 step
             } else {
                 MAX_WAIT
@@ -326,7 +329,7 @@ impl Conn {
         &self,
         stream: &mut impl Stream,
         data: &[u8],
-        left: straumr_time::Remaining,
+        left: straumr_base::time::Remaining,
     ) -> io::Result<usize> {
         let steps = stream.steps();
         stream.write_within(data, if steps { left.min(self.look) } else { left })
@@ -334,7 +337,7 @@ impl Conn {
 
     /// The longest a read may go without looking at anything else that cannot end it.
     pub(crate) fn read_slice(&self) -> Duration {
-        straumr_time::wait_step(self.config.read_slice.get())
+        straumr_base::time::wait_step(self.config.read_slice.get())
     }
 
     pub(crate) fn write_deadline(&self) -> Deadline {
@@ -348,14 +351,14 @@ impl Conn {
     }
 
     #[cfg(feature = "web")]
-    pub(crate) fn write_policy(&self, timeout: straumr_time::Timeout) -> io::Result<()> {
+    pub(crate) fn write_policy(&self, timeout: straumr_base::time::Timeout) -> io::Result<()> {
         if let Some(slot) = self.slot() {
             slot.socket().write_policy(self.config.tcp, timeout)?;
         }
         Ok(())
     }
     #[cfg(feature = "web")]
-    pub(crate) fn write_timeout(&self) -> straumr_time::Timeout {
+    pub(crate) fn write_timeout(&self) -> straumr_base::time::Timeout {
         self.config.write_timeout
     }
 
@@ -381,7 +384,7 @@ impl<S: Stream> Closes for Closing<'_, S> {
     fn has_input(&self, unread: bool) -> bool {
         (unread || self.0.discarded.get()) && !self.0.ended.get()
     }
-    async fn finish(&mut self, time: straumr_time::Timeout) -> Transfer<Reading> {
+    async fn finish(&mut self, time: straumr_base::time::Timeout) -> Transfer<Reading> {
         let Self(conn, stream) = self;
         // One sample for all of it, or no time would be left of a very short one.
         let (now, outer) = conn.budget()?;
@@ -396,7 +399,7 @@ impl<S: Stream> Closes for Closing<'_, S> {
         Ok(now)
     }
     /// The TLS stream of a connection that has lost its place waits for no room.
-    async fn finish_now(&mut self, time: straumr_time::Timeout) {
+    async fn finish_now(&mut self, time: straumr_base::time::Timeout) {
         let _gone = self.finish(time).await;
     }
     async fn skip(&mut self, buf: &mut [u8], end: Deadline) -> Transfer<usize> {
@@ -438,17 +441,21 @@ impl Stream for &Transport {
         &mut self,
         buf: &mut [u8],
         wait: Duration,
-        left: straumr_time::Remaining,
+        left: straumr_base::time::Remaining,
     ) -> io::Result<usize> {
         self.with(|s| s.read_within(buf, wait, left))
     }
-    fn write_within(&mut self, data: &[u8], left: straumr_time::Remaining) -> io::Result<usize> {
+    fn write_within(
+        &mut self,
+        data: &[u8],
+        left: straumr_base::time::Remaining,
+    ) -> io::Result<usize> {
         self.with(|s| s.write_within(data, left))
     }
-    fn flush_within(&mut self, left: straumr_time::Remaining) -> io::Result<()> {
+    fn flush_within(&mut self, left: straumr_base::time::Remaining) -> io::Result<()> {
         self.with(|s| s.flush_within(left))
     }
-    fn finish_writing(&mut self, left: straumr_time::Remaining) -> io::Result<()> {
+    fn finish_writing(&mut self, left: straumr_base::time::Remaining) -> io::Result<()> {
         self.with(|s| s.finish_writing(left))
     }
     fn end_at(&mut self, clock: &Arc<dyn Clock>, end: Deadline) {
@@ -480,12 +487,16 @@ impl Stream for Queued<'_> {
         &mut self,
         buf: &mut [u8],
         wait: Duration,
-        left: straumr_time::Remaining,
+        left: straumr_base::time::Remaining,
     ) -> io::Result<usize> {
         let mut socket = self.0;
         socket.read_within(buf, wait, left)
     }
-    fn write_within(&mut self, data: &[u8], left: straumr_time::Remaining) -> io::Result<usize> {
+    fn write_within(
+        &mut self,
+        data: &[u8],
+        left: straumr_base::time::Remaining,
+    ) -> io::Result<usize> {
         let end = Deadline::after(self.1.now(), left.timeout())
             .earlier(self.2.replace(Deadline::Never))
             .expect("one connection clock");
@@ -505,10 +516,10 @@ impl Stream for Queued<'_> {
             self.2.set(end);
         }
     }
-    fn flush_within(&mut self, _: straumr_time::Remaining) -> io::Result<()> {
+    fn flush_within(&mut self, _: straumr_base::time::Remaining) -> io::Result<()> {
         self.1.check().map_err(|e| self.1.reported(e))
     }
-    fn finish_writing(&mut self, _: straumr_time::Remaining) -> io::Result<()> {
+    fn finish_writing(&mut self, _: straumr_base::time::Remaining) -> io::Result<()> {
         self.1.finish().map_err(|e| self.1.reported(e))
     }
     fn has_left(&self) -> bool {
@@ -536,7 +547,7 @@ impl Transport {
     pub(super) fn open(
         conn: &Conn,
         slot: &Arc<Slot>,
-        _handshake: straumr_time::Timeout,
+        _handshake: straumr_base::time::Timeout,
         _http2: crate::exchange::Protocols,
     ) -> Result<Self, Failed> {
         #[cfg(feature = "tls")]
@@ -595,7 +606,7 @@ impl Transport {
     fn try_read(
         &self,
         buf: &mut [u8],
-        _left: straumr_time::Remaining,
+        _left: straumr_base::time::Remaining,
         _reads: &mut usize,
     ) -> io::Result<Option<usize>> {
         match self {
@@ -706,10 +717,10 @@ impl Socket<Transport> {
     pub fn now(&self) -> Reading {
         self.io.now()
     }
-    pub fn remaining(&self) -> Result<straumr_time::Remaining, Cancelled> {
+    pub fn remaining(&self) -> Result<straumr_base::time::Remaining, Cancelled> {
         self.io.remaining()
     }
-    pub fn write_timeout(&self) -> straumr_time::Timeout {
+    pub fn write_timeout(&self) -> straumr_base::time::Timeout {
         self.io.write_timeout()
     }
     /// Read what has arrived. TLS may have to answer it. For a parked session that
@@ -720,7 +731,7 @@ impl Socket<Transport> {
         &mut self,
         buf: &mut [u8],
         end: Wait,
-        write: straumr_time::Timeout,
+        write: straumr_base::time::Timeout,
     ) -> Transfer<Attempt<usize>> {
         match self.held(buf, end)? {
             None => {
@@ -737,7 +748,7 @@ impl Socket<Transport> {
     pub fn arrived(
         &self,
         buf: &mut [u8],
-        (left, end): (straumr_time::Remaining, Deadline),
+        (left, end): (straumr_base::time::Remaining, Deadline),
         reads: &mut usize,
     ) -> Transfer<Attempt<usize>> {
         (&mut &self.stream).end_at(self.io.clock(), end);

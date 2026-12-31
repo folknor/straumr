@@ -118,7 +118,7 @@ fn a_deadline_days_away_is_met_when_it_comes() {
             })
         })
         .await;
-        let day = straumr_time::MAX_WAIT;
+        let day = straumr_base::time::MAX_WAIT;
         let start = now();
         let end = start + day * 5 / 2;
         sftp.set_deadline(end - start);

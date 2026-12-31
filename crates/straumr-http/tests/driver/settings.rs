@@ -1,5 +1,5 @@
 use super::*;
-use straumr_time::Timeout;
+use straumr_base::time::Timeout;
 
 /// Linux would refuse so many seconds, so the longest it takes is set.
 #[test]

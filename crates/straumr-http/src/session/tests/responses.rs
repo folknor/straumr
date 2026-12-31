@@ -1,5 +1,5 @@
 use super::*;
-use straumr_time::Timeout;
+use straumr_base::time::Timeout;
 
 /// A server that refuses an upload may answer and close. The write that
 /// finds out comes after the read that found nothing yet.

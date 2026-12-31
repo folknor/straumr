@@ -1,5 +1,5 @@
 use super::*;
-use straumr_time::Remaining;
+use straumr_base::time::Remaining;
 
 #[test]
 fn a_deadline_checks_the_driver_even_in_a_nested_app() {
@@ -19,7 +19,7 @@ fn a_deadline_checks_the_driver_even_in_a_nested_app() {
             Some(InvalidSetting::RequestTimeoutWithoutTokio)
         );
     };
-    for budget in [Duration::ZERO.into(), straumr_time::Timeout::Off] {
+    for budget in [Duration::ZERO.into(), straumr_base::time::Timeout::Off] {
         let mut inner = App::default();
         inner.request_timeout(budget);
         inner.route(Method::GET, "/ok", BodyLimit(0), |_| async { ok() });
@@ -63,7 +63,7 @@ fn a_deadline_checks_the_driver_even_in_a_nested_app() {
 /// The error of another connection, whose budget has run out.
 fn spent() -> io::Error {
     let mut config = Config::default();
-    config.transport.write_timeout = straumr_time::Timeout::After(Duration::ZERO);
+    config.transport.write_timeout = straumr_base::time::Timeout::After(Duration::ZERO);
     let other = Memory::new(GET.as_bytes());
     let info = ContextInfo::default();
     let served = web::serve_connection(other, &App::default(), config, info, Default::default());
@@ -166,13 +166,14 @@ fn the_expired_budget_of_another_connection_is_a_failure_of_the_stream() {
                 let relay = Relay { wire, clock, fails };
                 // No budget of this connection can be up if the stream fails.
                 let budget = if fails {
-                    straumr_time::Timeout::Off
+                    straumr_base::time::Timeout::Off
                 } else {
-                    straumr_time::Timeout::After(SHORT)
+                    straumr_base::time::Timeout::After(SHORT)
                 };
                 config.exchange.head_timeouts.head = budget;
                 config.upload_timeout = budget;
-                config.transport.linger_timeout = straumr_time::Timeout::After(Duration::ZERO);
+                config.transport.linger_timeout =
+                    straumr_base::time::Timeout::After(Duration::ZERO);
                 let mut app = App::default();
                 app.route(Method::POST, "/", BodyLimit(9), |req| async {
                     req.body().collect(BodyLimit(9)).await.map(|_| ok())

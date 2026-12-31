@@ -32,7 +32,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 use straumr_diagnostics::report;
 
-use straumr_time::Deadline;
+use straumr_base::time::Deadline;
 
 use crate::FileHandle;
 use crate::change::{
@@ -179,7 +179,7 @@ impl<T: Transport> Client<T> {
         &self.limits
     }
 
-    pub(crate) fn set_deadline(&mut self, timeout: impl Into<straumr_time::Timeout>) {
+    pub(crate) fn set_deadline(&mut self, timeout: impl Into<straumr_base::time::Timeout>) {
         self.connection.set_deadline(timeout);
     }
 

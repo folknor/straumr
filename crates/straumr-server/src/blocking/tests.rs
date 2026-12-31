@@ -1,7 +1,7 @@
 use super::*;
 use crate::{HeadErrors, UploadLimit};
 use std::io::Read;
-use straumr_time::Remaining;
+use straumr_base::time::Remaining;
 
 mod caller_stop;
 mod goodbye;
@@ -72,13 +72,13 @@ impl Stream for Script<'_> {
         self.input.read(&mut buf[..cap])
     }
     fn write_within(&mut self, data: &[u8], left: Remaining) -> io::Result<usize> {
-        self.tick(1, left.capped(straumr_time::MAX_WAIT))?;
+        self.tick(1, left.capped(straumr_base::time::MAX_WAIT))?;
         let n = data.len().min(self.write_size);
         self.output.extend_from_slice(&data[..n]);
         Ok(n)
     }
     fn flush_within(&mut self, left: Remaining) -> io::Result<()> {
-        self.tick(2, left.capped(straumr_time::MAX_WAIT))
+        self.tick(2, left.capped(straumr_base::time::MAX_WAIT))
     }
     fn finish_writing(&mut self, _: Remaining) -> io::Result<()> {
         hand::pass(self.finish_delay);
@@ -88,7 +88,7 @@ impl Stream for Script<'_> {
 }
 
 type Answer = Decision<fn(Result<Vec<u8>, BodyError>, &Context<'_>) -> Result<Response, Cancelled>>;
-fn driver(config: Config, start: straumr_time::Reading) -> Driver {
+fn driver(config: Config, start: straumr_base::time::Reading) -> Driver {
     Driver::standalone(config, start, Whose::default())
 }
 fn reject(_: &RequestHead<'_>, _: &Context<'_>) -> Answer {
@@ -104,7 +104,7 @@ fn partial_writes_and_flush_share_the_block_budget() {
         stream.delay = delay;
         let config = Config {
             transport: crate::TransportConfig {
-                write_timeout: straumr_time::Timeout::After(ms(10)),
+                write_timeout: straumr_base::time::Timeout::After(ms(10)),
                 clocks: clocks(),
                 ..Default::default()
             },
@@ -175,7 +175,7 @@ fn a_record_that_goes_whole_has_the_time_of_every_block_in_it() {
         hand::reset();
         let config = Config {
             transport: crate::TransportConfig {
-                write_timeout: straumr_time::Timeout::After(Duration::from_micros(micros)),
+                write_timeout: straumr_base::time::Timeout::After(Duration::from_micros(micros)),
                 clocks: clocks(),
                 ..Default::default()
             },
@@ -197,9 +197,9 @@ fn a_record_that_goes_whole_has_the_time_of_every_block_in_it() {
 #[test]
 fn absolute_head_budget_includes_drips_and_starts_at_dispatch() {
     for (elapsed, total) in [
-        (0, straumr_time::Timeout::Off),
-        (10, straumr_time::Timeout::Off),
-        (10, straumr_time::Timeout::After(ms(10))),
+        (0, straumr_base::time::Timeout::Off),
+        (10, straumr_base::time::Timeout::Off),
+        (10, straumr_base::time::Timeout::After(ms(10))),
     ] {
         let start = clock();
         hand::set(start + ms(elapsed));
@@ -209,13 +209,13 @@ fn absolute_head_budget_includes_drips_and_starts_at_dispatch() {
         let config = Config {
             exchange: crate::ExchangeConfig {
                 head_timeouts: crate::HeadTimeouts {
-                    head: straumr_time::Timeout::After(ms(10)),
+                    head: straumr_base::time::Timeout::After(ms(10)),
                     idle: None,
                 },
                 ..Default::default()
             },
             transport: crate::TransportConfig {
-                linger_timeout: straumr_time::Timeout::After(ms(0)),
+                linger_timeout: straumr_base::time::Timeout::After(ms(0)),
                 connection_timeout: total,
                 clocks: clocks(),
                 ..Default::default()
@@ -223,7 +223,7 @@ fn absolute_head_budget_includes_drips_and_starts_at_dispatch() {
             ..Config::default()
         };
         let result = driver(config, start).drive(&mut stream, &|_, _| -> Answer { panic!() });
-        if total == straumr_time::Timeout::Off {
+        if total == straumr_base::time::Timeout::Off {
             result.unwrap();
             assert_eq!(stream.attempts[..4], [ms(10), ms(7), ms(4), ms(1)]);
             assert!(stream.output.starts_with(b"HTTP/1.1 408 "));
@@ -266,7 +266,7 @@ fn a_transport_timeout_is_not_the_drivers() {
             let config = Config {
                 exchange: crate::ExchangeConfig {
                     head_timeouts: crate::HeadTimeouts {
-                        head: straumr_time::Timeout::After(ms(10)),
+                        head: straumr_base::time::Timeout::After(ms(10)),
                         idle: None,
                     },
                     ..Default::default()
@@ -275,7 +275,7 @@ fn a_transport_timeout_is_not_the_drivers() {
                     clocks: clocks(),
                     ..Default::default()
                 },
-                body_timeout: straumr_time::Timeout::After(ms(10)),
+                body_timeout: straumr_base::time::Timeout::After(ms(10)),
                 ..Config::default()
             };
             let error = driver(config, clock())
@@ -316,7 +316,7 @@ fn a_stream_that_failed_a_read_is_not_read_again() {
     }
     let input = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\na";
     let mut stream = Half(input, false, Vec::new());
-    driver(Config::default(), straumr_time::Reading::system())
+    driver(Config::default(), straumr_base::time::Reading::system())
         .drive(&mut stream, &|_, _| -> Answer {
             Decision::ReadBody(|body, _| {
                 assert!(matches!(body, Err(BodyError::Io(_))));
@@ -339,8 +339,8 @@ fn a_budget_that_is_off_stays_off() {
     assert!(matches!(conn.poll(), Ok(crate::ServerEvent::Request(_))));
     let mut pump = UploadPump::new(
         crate::exchange::UploadTime::new(Deadline::Never, &hand::clock()),
-        straumr_time::Timeout::Off,
-        straumr_time::Timeout::After(ms(10)),
+        straumr_base::time::Timeout::Off,
+        straumr_base::time::Timeout::After(ms(10)),
     );
     #[cfg(feature = "web")]
     pump.waited(clock(), clock() + ms(5));
@@ -354,11 +354,11 @@ fn a_budget_that_is_off_stays_off() {
 
     for (idle, first) in [
         (None, Deadline::after(clock(), ms(10))),
-        (Some(straumr_time::Timeout::Off), Deadline::Never),
+        (Some(straumr_base::time::Timeout::Off), Deadline::Never),
     ] {
         let config = crate::ExchangeConfig {
             head_timeouts: crate::HeadTimeouts {
-                head: straumr_time::Timeout::After(ms(10)),
+                head: straumr_base::time::Timeout::After(ms(10)),
                 idle,
             },
             keep_alive: true,
@@ -405,8 +405,8 @@ fn a_request_that_a_driver_still_holds_has_the_time_of_a_head() {
     hand::reset();
     let config = crate::ExchangeConfig {
         head_timeouts: crate::HeadTimeouts {
-            head: straumr_time::Timeout::After(ms(10)),
-            idle: Some(straumr_time::Timeout::After(Duration::ZERO)),
+            head: straumr_base::time::Timeout::After(ms(10)),
+            idle: Some(straumr_base::time::Timeout::After(Duration::ZERO)),
         },
         keep_alive: true,
         ..Default::default()
@@ -440,7 +440,7 @@ fn empty_lines_do_not_extend_the_time_between_requests() {
         hand::reset();
         let config = crate::ExchangeConfig {
             head_timeouts: crate::HeadTimeouts {
-                head: straumr_time::Timeout::After(ms(10)),
+                head: straumr_base::time::Timeout::After(ms(10)),
                 idle: idle.map(Into::into),
             },
             keep_alive: true,
@@ -502,11 +502,11 @@ fn interim_uses_body_budget_and_failed_interim_never_starts_final() {
         }
         let config = Config {
             transport: crate::TransportConfig {
-                linger_timeout: straumr_time::Timeout::After(ms(0)),
+                linger_timeout: straumr_base::time::Timeout::After(ms(0)),
                 clocks: clocks(),
                 ..Default::default()
             },
-            body_timeout: straumr_time::Timeout::After(ms(10)),
+            body_timeout: straumr_base::time::Timeout::After(ms(10)),
             ..Config::default()
         };
         let result = driver(config, clock()).drive(&mut stream, &|_, _| -> Answer {
@@ -538,7 +538,7 @@ fn outer_expiry_suppresses_completion_or_output() {
         stream.delay[0] = ms(6);
         let config = Config {
             transport: crate::TransportConfig {
-                connection_timeout: straumr_time::Timeout::After(ms(10)),
+                connection_timeout: straumr_base::time::Timeout::After(ms(10)),
                 clocks: clocks(),
                 ..Default::default()
             },
@@ -571,7 +571,7 @@ fn only_unread_input_lingers_within_both_caps_even_at_zero() {
         stream.delay[0] = ms(1);
         let config = Config {
             transport: crate::TransportConfig {
-                linger_timeout: straumr_time::Timeout::After(ms(time)),
+                linger_timeout: straumr_base::time::Timeout::After(ms(time)),
                 linger_bytes: bytes,
                 clocks: clocks(),
                 ..Default::default()
@@ -583,7 +583,7 @@ fn only_unread_input_lingers_within_both_caps_even_at_zero() {
         if time == 3 {
             stream.read_size = 1;
             config.exchange.head_timeouts.head =
-                straumr_time::Timeout::After(Duration::from_secs(1));
+                straumr_base::time::Timeout::After(Duration::from_secs(1));
         }
         driver(config, clock()).drive(&mut stream, &reject).unwrap();
         assert!(stream.finished);
@@ -655,9 +655,9 @@ fn empty_policy_closes_on_partial_timeout_and_tiny_heads_still_detect_h2() {
             exchange: crate::ExchangeConfig {
                 head_timeouts: crate::HeadTimeouts {
                     head: if input.len() == 5 {
-                        straumr_time::Timeout::After(ms(3))
+                        straumr_base::time::Timeout::After(ms(3))
                     } else {
-                        straumr_time::Timeout::After(ms(100))
+                        straumr_base::time::Timeout::After(ms(100))
                     },
                     idle: None,
                 },
@@ -689,7 +689,7 @@ fn standalone_web_socket_uses_one_connection_deadline() {
 
     let cfg = Config {
         transport: crate::TransportConfig {
-            connection_timeout: straumr_time::Timeout::After(ms(10)),
+            connection_timeout: straumr_base::time::Timeout::After(ms(10)),
             clocks: clocks(),
             ..Default::default()
         },
@@ -711,7 +711,7 @@ fn an_incomplete_request_never_reads_past_eof() {
         b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\n\r\na",
     ] {
         let mut stream = Script::new(input);
-        driver(Config::default(), straumr_time::Reading::system())
+        driver(Config::default(), straumr_base::time::Reading::system())
             .drive(&mut stream, &|_, _| -> Answer {
                 Decision::ReadBody(|body, _| {
                     assert!(matches!(
@@ -732,8 +732,8 @@ fn an_incomplete_request_never_reads_past_eof() {
 #[test]
 fn half_close_never_outlives_the_write_or_connection_budget_unnoticed() {
     for total in [
-        straumr_time::Timeout::Off,
-        straumr_time::Timeout::After(ms(5)),
+        straumr_base::time::Timeout::Off,
+        straumr_base::time::Timeout::After(ms(5)),
     ] {
         let mut stream = Script::new(GET);
         stream.finish_delay = ms(5);
@@ -741,8 +741,8 @@ fn half_close_never_outlives_the_write_or_connection_budget_unnoticed() {
             transport: crate::TransportConfig {
                 clocks: clocks(),
                 connection_timeout: total,
-                write_timeout: straumr_time::Timeout::After(ms(5)),
-                linger_timeout: straumr_time::Timeout::After(Duration::ZERO),
+                write_timeout: straumr_base::time::Timeout::After(ms(5)),
+                linger_timeout: straumr_base::time::Timeout::After(Duration::ZERO),
                 ..Default::default()
             },
             ..Config::default()
@@ -750,7 +750,7 @@ fn half_close_never_outlives_the_write_or_connection_budget_unnoticed() {
         let driver = driver(config, clock());
         let failed = driver.drive(&mut stream, &reject).unwrap_err();
         assert!(stream.finished);
-        if total != straumr_time::Timeout::Off {
+        if total != straumr_base::time::Timeout::Off {
             // The operation is the half-close. The failure pins the overriding deadline.
             assert_eq!(driver.io.current(), Phase::Linger);
             assert_eq!(failed.phase, Some(Phase::Connection));
@@ -774,12 +774,12 @@ fn a_zero_write_budget_never_counts_as_a_disconnect() {
     let config = Config {
         cancel_on_disconnect: true,
         transport: crate::TransportConfig {
-            write_timeout: straumr_time::Timeout::After(Duration::ZERO),
+            write_timeout: straumr_base::time::Timeout::After(Duration::ZERO),
             ..Default::default()
         },
         ..Config::default()
     };
-    let driver = driver(config, straumr_time::Reading::system());
+    let driver = driver(config, straumr_base::time::Reading::system());
     let transport = Some(Transport::Plain(endpoint::Endpoint::Tcp(
         std::sync::Arc::new(socket),
         endpoint::Security::Plain,
@@ -832,7 +832,7 @@ fn a_head_that_the_server_gave_up_has_not_failed() {
     ];
     let config = Config {
         transport: crate::TransportConfig {
-            connection_timeout: straumr_time::Timeout::After(Duration::from_secs(60)),
+            connection_timeout: straumr_base::time::Timeout::After(Duration::from_secs(60)),
             clocks: clocks(),
             ..Default::default()
         },
@@ -941,7 +941,7 @@ fn a_connection_that_expires_while_nothing_is_asked_has_not_failed() {
             }
         }
         let transport = crate::TransportConfig {
-            connection_timeout: straumr_time::Timeout::After(ms(10)),
+            connection_timeout: straumr_base::time::Timeout::After(ms(10)),
             clocks: clocks(),
             ..Default::default()
         };
@@ -1005,15 +1005,15 @@ fn listener_configuration_precedes_address_resolution() {
     ] {
         let mut config = Config {
             cancel_on_disconnect: monitor,
-            body_timeout: straumr_time::Timeout::After(Duration::ZERO),
+            body_timeout: straumr_base::time::Timeout::After(Duration::ZERO),
             ..Config::default()
         };
         config.exchange.keep_alive = persistent;
         config.admission.accept_retry = crate::NonZeroDuration::new(retry).unwrap();
-        config.transport.write_timeout = straumr_time::Timeout::After(Duration::ZERO);
-        config.transport.connection_timeout = straumr_time::Timeout::After(Duration::ZERO);
-        config.exchange.head_timeouts.head = straumr_time::Timeout::After(Duration::ZERO);
-        config.admission.handshake_timeout = straumr_time::Timeout::After(Duration::ZERO);
+        config.transport.write_timeout = straumr_base::time::Timeout::After(Duration::ZERO);
+        config.transport.connection_timeout = straumr_base::time::Timeout::After(Duration::ZERO);
+        config.exchange.head_timeouts.head = straumr_base::time::Timeout::After(Duration::ZERO);
+        config.admission.handshake_timeout = straumr_base::time::Timeout::After(Duration::ZERO);
         let simple = config.validate_for(Mode::Standalone).err();
         assert_eq!(
             config.validate_for(Mode::SimpleListener).err(),
@@ -1065,8 +1065,8 @@ fn expiry_during_decoding_only_overrides_success() {
         });
         let mut config = Config::default();
         config.transport.clocks.monotonic = Some(clock.handle());
-        config.transport.connection_timeout = straumr_time::Timeout::Off;
-        let start = straumr_time::Clock::base(&*clock).reading(std::time::Instant::now());
+        config.transport.connection_timeout = straumr_base::time::Timeout::Off;
+        let start = straumr_base::time::Clock::base(&*clock).reading(std::time::Instant::now());
         let body = driver(config, start)
             .collect(
                 &mut Script::new(&[]),
@@ -1088,7 +1088,7 @@ fn expiry_during_decoding_only_overrides_success() {
 fn one_reply_can_pause_without_changing_the_next_reply() {
     use crate::web::{App, Reply, serve_connection};
     use crate::{BodyLimit, FinalStatus, Method};
-    use straumr_time::Timeout;
+    use straumr_base::time::Timeout;
     let mut app = App::default();
     app.route(Method::GET, "/pause", BodyLimit(0), |_| async {
         Reply::from(Response::new(FinalStatus::OK).body(b"media".to_vec()))

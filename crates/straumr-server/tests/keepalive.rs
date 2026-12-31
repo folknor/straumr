@@ -68,7 +68,7 @@ fn the_defaults_are_those_of_the_configuration() {
         let tcp = config.transport.tcp;
         assert_eq!(
             tcp.keepalive,
-            straumr_time::Timeout::After(Duration::from_secs(60))
+            straumr_base::time::Timeout::After(Duration::from_secs(60))
         );
         assert_eq!(tcp.user_timeout_floor, Duration::from_secs(90));
     }
@@ -81,7 +81,7 @@ async fn an_accepted_socket_has_the_keepalive_asked_for() {
         // As it comes.
         (None, Some(Duration::from_secs(60))),
         (Some(unusual.into()), Some(unusual)),
-        (Some(straumr_time::Timeout::Off), None),
+        (Some(straumr_base::time::Timeout::Off), None),
     ] {
         let listener = TcpListener::loopback();
         let _peer = TcpStream::dial(listener.local_addr().unwrap())
@@ -125,8 +125,8 @@ async fn only_the_paused_reply_clears_the_kernel_timer() {
         pin::Pin,
         task::{Context, Poll},
     };
+    use straumr_base::time::Timeout;
     use straumr_server::{BodyLimit, FinalStatus, Method, Response, web::Reply};
-    use straumr_time::Timeout;
     use tokio::io::{AsyncWrite, AsyncWriteExt};
 
     struct Watch(
@@ -222,11 +222,11 @@ fn descriptors(local: std::net::SocketAddr, remote: std::net::SocketAddr) -> usi
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_connection_has_one_descriptor() {
+    use straumr_base::time::Timeout;
     use straumr_server::{
         BodyLimit, FinalStatus, Method, Response,
         web::{Reply, runtime::Listener},
     };
-    use straumr_time::Timeout;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[derive(Clone, Copy, Debug)]
@@ -312,7 +312,7 @@ async fn the_end_of_a_paused_reply_keeps_the_kernel_timer_off() {
 
     let mut app = App::default();
     app.route(Method::GET, "/", BodyLimit(0), |_| async {
-        Reply::from(Response::new(FinalStatus::OK)).write_timeout(straumr_time::Timeout::Off)
+        Reply::from(Response::new(FinalStatus::OK)).write_timeout(straumr_base::time::Timeout::Off)
     });
     let listener = TcpListener::loopback();
     let mut peer = TcpStream::dial(listener.local_addr().unwrap())

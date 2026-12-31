@@ -231,7 +231,7 @@ fn blocking_shutdown_counts_the_accepted_peer_waiting_for_admission() {
     let mut server = blocking::Server::new(app).with_events(events);
     server.admission.max_connections = 1;
     server.admission.max_pending = 1;
-    server.admission.admission_timeout = straumr_time::Timeout::After(support::BEYOND);
+    server.admission.admission_timeout = straumr_base::time::Timeout::After(support::BEYOND);
     let running = Running::start(server);
     let stats = running.stop.stats();
     let _active = running.send(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");

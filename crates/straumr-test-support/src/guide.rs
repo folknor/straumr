@@ -1,5 +1,5 @@
 //! Exact settings tables and prose claims rendered from their owners.
-use straumr_time::Timeout;
+use straumr_base::time::Timeout;
 
 pub const GUIDE: &str = include_str!("../../../docs/timeouts-and-errors.md");
 pub const SECURITY: &str = include_str!("../../../docs/security.md");

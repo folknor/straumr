@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use straumr_base::entropy::{EntropySource, OsRng};
-use straumr_time::Clock;
+use straumr_base::time::Clock;
 
 use crate::error::{Error, Result, Setting, SettingFault};
 use crate::limits::{self, MAX_TIMEOUT};

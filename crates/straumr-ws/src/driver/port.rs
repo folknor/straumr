@@ -34,7 +34,7 @@ pub(crate) use polled::*;
 mod polled {
     use super::*;
     use std::task::{Context, Poll};
-    use straumr_time::{Asked, ask, ask_past_loss};
+    use straumr_host::{Asked, ask, ask_past_loss};
 
     pub(crate) trait Stream {
         fn read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>>;
@@ -46,7 +46,7 @@ mod polled {
     /// A buffered stream can repeat an earlier write error on flush after
     /// shutdown reports NotConnected. Never restart shutdown between attempts.
     #[derive(Clone, Copy, Default)]
-    pub(crate) struct OutputEnd(straumr_time::OutputEnd);
+    pub(crate) struct OutputEnd(straumr_host::OutputEnd);
 
     impl OutputEnd {
         /// None requests the fallback flush immediately. Once both Closes
@@ -55,12 +55,12 @@ mod polled {
         pub(crate) fn poll(
             &mut self,
             cx: &mut std::task::Context<'_>,
-            confirmation: straumr_time::Confirmation,
+            confirmation: straumr_host::Confirmation,
             stream: &mut impl Stream,
         ) -> Option<Poll<io::Result<()>>> {
             // A dialled stream maps Interrupted to a yield. It has yet to
             // check for a stored error, even after both Closes.
-            use straumr_time::{Confirmation, OutputEnd as End};
+            use straumr_host::{Confirmation, OutputEnd as End};
             if let End::Complete(delivery) = self.0 {
                 return Some(Poll::Ready(delivery.reported()));
             }

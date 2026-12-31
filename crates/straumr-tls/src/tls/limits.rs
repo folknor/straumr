@@ -625,6 +625,6 @@ fn guide_signer() {
     let _ = crate::tls::Readiness::wait_timeout as fn(&crate::tls::Readiness, Duration) -> _;
     contains_once(
         GUIDE,
-        "`Readiness::wait_timeout(straumr_time::Timeout::Off)` waits indefinitely for the signer.",
+        "`Readiness::wait_timeout(straumr_base::time::Timeout::Off)` waits indefinitely for the signer.",
     );
 }

@@ -78,8 +78,8 @@ fn a_blocking_refusal_arrives_in_front_of_unread_input() {
         // While there is this one, the client reads an end only after a shutdown.
         let _held = stream.get_ref().try_clone().unwrap();
         let server = thread::spawn(move || {
-            let deadline = straumr_time::Cutoff::after(
-                std::sync::Arc::clone(straumr_time::SystemClock::shared()),
+            let deadline = straumr_base::time::Cutoff::after(
+                std::sync::Arc::clone(straumr_host::SystemClock::shared()),
                 Duration::from_secs(60),
             );
             blocking::accept_until(stream, &AcceptPolicy::new(), &deadline).map(drop)
@@ -152,9 +152,9 @@ fn a_client_that_never_closes_is_let_go() {
     let error = blocking::accept_until(
         stream,
         &AcceptPolicy::new(),
-        &straumr_time::Cutoff::after(
-            std::sync::Arc::clone(straumr_time::SystemClock::shared()),
-            straumr_time::Timeout::Off,
+        &straumr_base::time::Cutoff::after(
+            std::sync::Arc::clone(straumr_host::SystemClock::shared()),
+            straumr_base::time::Timeout::Off,
         ),
     )
     .unwrap_err();

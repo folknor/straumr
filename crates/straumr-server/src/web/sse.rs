@@ -100,7 +100,7 @@ pub const HEARTBEAT: &[u8] = b": keep-alive\n\n";
 impl super::Config {
     /// Actual heartbeat interval for a quiet event stream. `Off` means no
     /// heartbeats. Half the silence budget can round down to zero.
-    pub fn effective_heartbeat(&self) -> straumr_time::Timeout {
+    pub fn effective_heartbeat(&self) -> straumr_base::time::Timeout {
         super::quiet::Patience::of(self).interval()
     }
 }

@@ -5,11 +5,11 @@ use crate::{StatusCode, socket::DialError, tls::TlsPeer};
 use std::{error::Error as StdError, fmt, io, sync::Arc};
 #[cfg(feature = "high-level-client")]
 use straumr_base::ids::ClientConnection;
+use straumr_base::time::Deadline;
 use straumr_base::{Shown, panics::Contained};
 use straumr_http_core::h2;
 #[cfg(feature = "high-level-client")]
 use straumr_http_core::h2::{conn::PeerGoAway, frame::StreamId};
-use straumr_time::Deadline;
 use straumr_tls::model::TlsCause;
 use straumr_tls::tls;
 
@@ -900,7 +900,7 @@ impl From<Error> for io::Error {
         let kind = error.kind().classification().terminal.unwrap_or_else(|| {
             match below().unwrap_or(Io::Other) {
                 Io::Interrupted => Io::ConnectionAborted,
-                kind => straumr_time::terminal_timeout(kind).unwrap_or(kind),
+                kind => straumr_host::terminal_timeout(kind).unwrap_or(kind),
             }
         });
         Self::new(kind, error)

@@ -2,7 +2,7 @@ use super::*;
 use std::cell::Cell;
 #[cfg(test)]
 use std::time::Duration;
-use straumr_time::Timeout;
+use straumr_base::time::Timeout;
 
 #[test]
 fn guide_default_thread_pools() {
@@ -16,7 +16,7 @@ fn guide_default_thread_pools() {
     }
     assert_eq!(
         crate::tuning::DEFAULT_TAKEN_OVER_TIMEOUT,
-        straumr_time::MAX_WAIT
+        straumr_base::time::MAX_WAIT
     );
 }
 
@@ -85,7 +85,7 @@ fn a_reservation_given_back_starts_the_idle_time_again() {
     let mut spare = threads.spare();
     assert_eq!(
         spare.workers[0].until,
-        Deadline::At(straumr_time::TimeBase::System.reading(end))
+        Deadline::At(straumr_base::time::TimeBase::System.reading(end))
     );
     assert!(spare.take(0, end).is_none());
 }
@@ -121,7 +121,7 @@ fn an_expired_spare_cannot_be_reassigned() {
     let threads = Threads::new(Timeout::After(Duration::from_secs(3600)));
     drop(threads.reserve().unwrap());
     // Simulate the worker still waiting to take the pool lock at expiry.
-    threads.spare().workers[0].until = Deadline::At(straumr_time::Reading::system());
+    threads.spare().workers[0].until = Deadline::At(straumr_base::time::Reading::system());
     threads.set_barren(true);
     assert!(threads.reserve().is_err());
 }
@@ -161,7 +161,7 @@ fn a_new_connection_leaves_a_thread_to_each_who_is_owed_one() {
     // One whose time is over is left to nobody.
     let _owed = threads.owe();
     for spare in &mut threads.spare().workers[..2] {
-        spare.until = Deadline::At(straumr_time::Reading::system());
+        spare.until = Deadline::At(straumr_base::time::Reading::system());
     }
     assert!(threads.reserve_new().is_err());
     assert!(threads.reserve_spare().is_some());

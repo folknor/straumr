@@ -23,7 +23,7 @@ impl<S> Below<S> {
         &self,
         stream: &S,
         options: crate::TcpOptions,
-        timeout: straumr_time::Timeout,
+        timeout: straumr_base::time::Timeout,
     ) -> io::Result<()> {
         match self {
             Self::Nothing => Ok(()),
@@ -119,7 +119,7 @@ pub struct Stream(Box<dyn Io>, Option<Box<Output>>);
 /// HTTP, which has its own clocks for the socket and flow control.
 struct Output {
     pace: crate::pace::Pace,
-    alarm: straumr_time::Alarm,
+    alarm: straumr_base::time::Alarm,
     /// Nothing that was written waits in the stream itself.
     flushed: bool,
     /// Of a socket that a hook has hidden.
@@ -141,7 +141,7 @@ impl Stream {
     ) -> Self {
         self.1 = Some(Box::new(Output {
             pace: crate::pace::Pace::new(cfg.write_timeout),
-            alarm: straumr_time::Alarm::off(std::sync::Arc::clone(cfg.clocks.clock())),
+            alarm: straumr_base::time::Alarm::off(std::sync::Arc::clone(cfg.clocks.clock())),
             flushed: true,
             beside,
             options: cfg.tcp,
@@ -153,7 +153,10 @@ impl Stream {
     /// The wait begins anew for a client that has taken all that was written, which TLS and the
     /// stream of a hook say only once they are flushed.
     /// A pending write counts until polled to completion or timeout.
-    pub fn try_set_write_timeout(&mut self, timeout: straumr_time::Timeout) -> io::Result<()> {
+    pub fn try_set_write_timeout(
+        &mut self,
+        timeout: straumr_base::time::Timeout,
+    ) -> io::Result<()> {
         let Some(output) = &mut self.1 else {
             return Err(io::ErrorKind::Unsupported.into());
         };
@@ -229,7 +232,7 @@ impl Stream {
             || self
                 .1
                 .as_ref()
-                .is_some_and(|output| output.pace.timeout() != straumr_time::Timeout::Off)
+                .is_some_and(|output| output.pace.timeout() != straumr_base::time::Timeout::Off)
         {
             return Err(self);
         }
@@ -297,7 +300,7 @@ async fn a_stream_is_never_in_another() {
 #[tokio::test]
 async fn a_tokio_takeover_counts_until_everything_has_left() {
     use std::{task::Waker, time::Duration};
-    use straumr_time::Timeout;
+    use straumr_base::time::Timeout;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let clock = straumr_test_support::HandClock::new();
     let second = Duration::from_secs(1);
@@ -362,7 +365,7 @@ async fn a_client_that_is_behind_gets_no_new_time_for_each_small_write() {
     let second = Duration::from_secs(1);
     let mut cfg = crate::TransportConfig::default();
     cfg.clocks.monotonic = Some(clock.handle());
-    cfg.write_timeout = straumr_time::Timeout::After(10 * second);
+    cfg.write_timeout = straumr_base::time::Timeout::After(10 * second);
     let Connection { near, far, .. } = Connection::tcp();
     let [near, mut far] = [near, far].map(|socket| {
         socket.set_nonblocking(true).unwrap();
@@ -418,7 +421,7 @@ async fn a_tls_client_that_has_taken_everything_has_the_time_anew() {
     let second = Duration::from_secs(1);
     let mut cfg = crate::TransportConfig::default();
     cfg.clocks.monotonic = Some(clock.handle());
-    cfg.write_timeout = straumr_time::Timeout::After(10 * second);
+    cfg.write_timeout = straumr_base::time::Timeout::After(10 * second);
     let identity = Identity::self_signed(&["localhost"]).unwrap();
     let mut roots = RootCertStore::new();
     roots.add_pem(&identity.certificate_pem()).unwrap();

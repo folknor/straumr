@@ -4,8 +4,9 @@ use std::{
     sync::{Arc, LazyLock},
     time::{Instant, SystemTime},
 };
+use straumr_base::time::{Clock, WallClock};
+use straumr_host::SystemClock;
 use straumr_http_core::{DateCache, HttpDate};
-use straumr_time::{Clock, SystemClock, WallClock};
 
 /// Time sources shared by the connection and its handlers.
 ///
@@ -30,7 +31,7 @@ pub struct Clocks {
     /// The blocking servers require clocks that advance independently, and refuse that of a
     /// current-thread Tokio runtime. No clock can wake a
     /// thread that waits for a socket. On one that does not
-    /// [keep the system's time](straumr_time::keeps_system_time) such a thread looks up now and then:
+    /// [keep the system's time](straumr_base::time::keeps_system_time) such a thread looks up now and then:
     /// one that reads every [`read_slice`](crate::TransportConfig::read_slice), and one that
     /// writes at least every tenth of a second. A [`Stream`](crate::blocking::Stream) of your
     /// own is given all the time that is left for a write.
@@ -64,7 +65,7 @@ thread_local! {
 
 impl Clocks {
     pub(crate) fn check_blocking(&self) -> Result<(), crate::InvalidSetting> {
-        if straumr_time::BlockingClock::supports(self.clock().as_ref()) {
+        if straumr_host::BlockingClock::supports(self.clock().as_ref()) {
             Ok(())
         } else {
             Err(crate::InvalidSetting::BlockingClock)
@@ -81,34 +82,34 @@ impl Clocks {
 
     /// The monotonic time.
     #[must_use]
-    pub fn now(&self) -> straumr_time::Reading {
-        straumr_time::now(self.clock().as_ref())
+    pub fn now(&self) -> straumr_base::time::Reading {
+        straumr_base::time::now(self.clock().as_ref())
     }
 
     /// The wall time, if it is known.
     #[must_use]
     pub fn time(&self) -> Option<SystemTime> {
-        SystemTime::UNIX_EPOCH.checked_add(straumr_time::unix(self.wall.as_ref())?)
+        SystemTime::UNIX_EPOCH.checked_add(straumr_base::time::unix(self.wall.as_ref())?)
     }
 
     pub(crate) fn date(&self) -> Option<HttpDate> {
-        let seconds = straumr_time::unix(self.wall.as_ref())?.as_secs();
+        let seconds = straumr_base::time::unix(self.wall.as_ref())?.as_secs();
         Some(DATE.with(|cache| *cache.borrow_mut().update(seconds)))
     }
 
     /// How long a wait for a socket may take before the clock is asked again, for one that
     /// does not end such a wait by itself.
-    pub(crate) fn look(&self) -> straumr_time::Remaining {
+    pub(crate) fn look(&self) -> straumr_base::time::Remaining {
         look(&**self.clock())
     }
 }
 
 /// See [`Clocks::look`].
-pub(crate) fn look(clock: &dyn Clock) -> straumr_time::Remaining {
-    if straumr_time::keeps_system_time(clock) {
-        straumr_time::Remaining::Unlimited
+pub(crate) fn look(clock: &dyn Clock) -> straumr_base::time::Remaining {
+    if straumr_base::time::keeps_system_time(clock) {
+        straumr_base::time::Remaining::Unlimited
     } else {
-        straumr_time::Remaining::For(straumr_time::sockets::SAMPLE)
+        straumr_base::time::Remaining::For(straumr_host::sockets::SAMPLE)
     }
 }
 
@@ -145,13 +146,13 @@ pub(crate) mod hand {
     thread_local! {
         static HAND: Arc<HandClock> = HandClock::new();
     }
-    pub fn now() -> straumr_time::Reading {
+    pub fn now() -> straumr_base::time::Reading {
         HAND.with(|hand| hand.time())
     }
     pub fn reset() {
         HAND.with(|hand| hand.set(Instant::now()));
     }
-    pub fn set(now: straumr_time::Reading) {
+    pub fn set(now: straumr_base::time::Reading) {
         HAND.with(|hand| hand.set(now.on(hand.base()).unwrap()));
     }
     pub fn pass(by: Duration) {

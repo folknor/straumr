@@ -426,7 +426,7 @@ fn system_read_failure_is_shared_and_expires() {
             };
             assert_eq!(
                 end.left(),
-                straumr_time::Remaining::For(crate::tuning::LOOKUP_TIMEOUT)
+                straumr_base::time::Remaining::For(crate::tuning::LOOKUP_TIMEOUT)
             );
             result
         }))
@@ -452,16 +452,16 @@ fn system_read_failure_is_shared_and_expires() {
 /// Such a clock cannot wake a thread that waits for a program or a script.
 #[test]
 fn no_thread_is_blocked_by_the_clock_of_a_runtime() {
-    struct OfRuntime(straumr_time::TimeSource<std::time::Instant>);
+    struct OfRuntime(straumr_base::time::TimeSource<std::time::Instant>);
     // own clock: nobody may wait by it.
-    impl straumr_time::Clock for OfRuntime {
-        fn base(&self) -> straumr_time::TimeBase {
+    impl straumr_base::time::Clock for OfRuntime {
+        fn base(&self) -> straumr_base::time::TimeBase {
             self.0.base()
         }
         fn now(&self) -> std::time::Instant {
             *self.0
         }
-        fn sleep_until(&self, _: std::time::Instant) -> straumr_time::Sleep {
+        fn sleep_until(&self, _: std::time::Instant) -> straumr_base::time::Sleep {
             panic!("a wait by the clock of a runtime")
         }
     }
@@ -471,8 +471,8 @@ fn no_thread_is_blocked_by_the_clock_of_a_runtime() {
             Err(Error::Unsupported(crate::UnsupportedFeature::BlockingClock))
         ));
     };
-    let clock: Arc<dyn straumr_time::Clock> = Arc::new(OfRuntime(
-        straumr_time::TimeSource::runtime(crate::testing::monotonic_now()),
+    let clock: Arc<dyn straumr_base::time::Clock> = Arc::new(OfRuntime(
+        straumr_base::time::TimeSource::runtime(crate::testing::monotonic_now()),
     ));
     let builder = || {
         Resolver::builder()
@@ -508,7 +508,7 @@ fn a_read_is_shared_and_only_what_needs_it_waits() {
     let hold = Mutex::new(hold);
     let resolver = Resolver::builder()
         .environment([("NO_PROXY", "near.example")])
-        .refresh(straumr_time::Timeout::After(Duration::ZERO))
+        .refresh(straumr_base::time::Timeout::After(Duration::ZERO))
         .settings(SettingsSource::reader(move |_| {
             count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             hold.lock().unwrap().recv().unwrap();

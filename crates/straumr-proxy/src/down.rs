@@ -27,7 +27,7 @@ use crate::{
 };
 use std::time::Instant;
 use std::{collections::HashMap, sync::Arc, time::Duration};
-use straumr_time::Clock;
+use straumr_base::time::Clock;
 
 /// On the list's own clock: the attempts that report and ask need not be on the same one.
 /// So how long a wait was is told by whoever waited, and which wait came after which by
@@ -41,10 +41,10 @@ pub(crate) struct DownList {
 /// For whom the memory is read. Clones share it and can differ in both.
 #[derive(Clone, Copy)]
 pub(crate) struct Reader {
-    pub ttl: straumr_time::Timeout,
+    pub ttl: straumr_base::time::Timeout,
     /// Time left after lookup divided by the original route count. Local waits
     /// and changes to later turns affect the evidence, never this class.
-    pub share: straumr_time::Remaining,
+    pub share: straumr_base::time::Remaining,
 }
 
 #[derive(Default)]
@@ -121,13 +121,13 @@ struct Rival {
     at: Instant,
 }
 
-fn class(share: straumr_time::Remaining) -> usize {
-    BUDGETS.partition_point(|most| straumr_time::Remaining::For(*most) <= share)
+fn class(share: straumr_base::time::Remaining) -> usize {
+    BUDGETS.partition_point(|most| straumr_base::time::Remaining::For(*most) <= share)
 }
 
 impl Reader {
     fn is_fresh(self, at: Instant, now: Instant) -> bool {
-        straumr_time::Timeout::After(now.saturating_duration_since(at)) < self.ttl
+        straumr_base::time::Timeout::After(now.saturating_duration_since(at)) < self.ttl
     }
 }
 
@@ -245,7 +245,7 @@ impl DownList {
     // Every key and every comparison in this private index comes from this
     // one immutable source. No timestamp enters or leaves with a request.
     fn sample(&self) -> Instant {
-        let now = straumr_time::now(self.clock.as_ref());
+        let now = straumr_base::time::now(self.clock.as_ref());
         now.on(now.base()).expect("the list clock")
     }
 
@@ -257,7 +257,7 @@ impl DownList {
     }
 
     /// Asked right before the proxy is dialled.
-    pub fn before(&self, proxy: &Proxy, share: straumr_time::Remaining) -> Wait {
+    pub fn before(&self, proxy: &Proxy, share: straumr_base::time::Remaining) -> Wait {
         let (now, proxy, class) = (self.sample(), proxy.address().clone(), class(share));
         let mut known = self.known.lock();
         let record = known.proxies.get(&proxy);

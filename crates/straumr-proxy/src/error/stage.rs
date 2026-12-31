@@ -132,7 +132,7 @@ impl HandshakeError {
         let (step, cause, retry, fault) = match self {
             Self::Io(e) => {
                 let transport = straumr_tls::transport_error(e).unwrap_or(e);
-                let kind = straumr_time::ended_by(transport)
+                let kind = straumr_host::ended_by(transport)
                     .unwrap_or(transport)
                     .kind();
                 (exchange, Cause::Io(kind), Unreachable, Fault::Io(e.kind()))

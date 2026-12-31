@@ -1,8 +1,8 @@
 //! Single-exchange HTTP/1 adapter, including forward-proxy head handling.
 use super::*;
 use crate::{ForwardExchange, ForwardProxy, ForwardRequest, PreparedForward};
+use straumr_base::time::Reading;
 use straumr_http_core as h1;
-use straumr_time::Reading;
 
 #[derive(Default)]
 struct Output {
@@ -448,7 +448,7 @@ mod tests {
             connect_end: Deadline::Never,
             end: Deadline::Never,
         };
-        let clock = straumr_time::SystemClock::shared();
+        let clock = straumr_host::SystemClock::shared();
         let ready = wire.poll_ready(&mut Context::from_waker(Waker::noop()), &next, clock);
         assert!(ready.is_ready());
         wire.begin(request, host).map(|_| ())

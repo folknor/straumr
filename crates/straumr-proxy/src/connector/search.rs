@@ -31,8 +31,8 @@ use std::{
     task::{Context, Poll},
     time::Duration,
 };
+use straumr_base::time::{Alarm, Deadline};
 use straumr_diagnostics::report;
-use straumr_time::{Alarm, Deadline};
 
 mod policy;
 use policy::{Allocation, Policy};
@@ -93,7 +93,7 @@ struct Running<'a, F: Service> {
     /// Of its route.
     candidate: Candidate<'a>,
     place: ProxyRoute,
-    begun: straumr_time::Reading,
+    begun: straumr_base::time::Reading,
     attempt: Arc<Attempt>,
     /// `None` for a direct connection.
     proxy: Option<Arc<AttemptProgress>>,
@@ -223,8 +223,8 @@ impl<'a, F: Service> Search<'a, F> {
         }))
     }
 
-    fn now(&self) -> straumr_time::Reading {
-        straumr_time::now(self.plan.end.clock().as_ref())
+    fn now(&self) -> straumr_base::time::Reading {
+        straumr_base::time::now(self.plan.end.clock().as_ref())
     }
 
     /// The next route, unless it is too late for it. Those that run end by themselves then.
@@ -397,7 +397,7 @@ impl<'a, F: Service> Search<'a, F> {
 
     /// Whoever still runs under a verdict comes before it, as one does that has yet to begin,
     /// and has as much time.
-    fn end_early(&mut self, now: straumr_time::Reading) {
+    fn end_early(&mut self, now: straumr_base::time::Reading) {
         let end = self.plan.end.end();
         if end == Deadline::Never {
             return;
@@ -416,7 +416,7 @@ impl<'a, F: Service> Search<'a, F> {
     /// what they wait for can still change.
     fn take_over(
         &mut self,
-        now: straumr_time::Reading,
+        now: straumr_base::time::Reading,
         which: impl Fn(&Running<'_, F>) -> bool,
     ) -> Vec<Over<'a, F>> {
         let mut over = Vec::new();

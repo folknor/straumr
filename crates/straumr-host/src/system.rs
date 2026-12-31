@@ -1,5 +1,5 @@
 //! The clock of the operating system, and the one thread that keeps its timers.
-use crate::{Clock, Sleep, WallClock, locks::TimersLock, wait_step};
+use crate::locks::TimersLock;
 use std::{
     cell::Cell,
     collections::BTreeMap,
@@ -11,6 +11,7 @@ use std::{
     thread,
     time::{Duration, Instant, SystemTime},
 };
+use straumr_base::time::{Clock, Sleep, TimeBase, WallClock, wait_step};
 use straumr_base::{
     Signal,
     wakers::{wake_all, waker_of},
@@ -28,7 +29,7 @@ use straumr_base::{
 pub struct SystemClock;
 
 impl SystemClock {
-    pub(crate) fn sample() -> Instant {
+    fn sample() -> Instant {
         // real-time: this is the system clock itself, with no application callbacks.
         Instant::now()
     }
@@ -56,8 +57,8 @@ impl SystemClock {
 }
 
 impl Clock for SystemClock {
-    fn base(&self) -> crate::TimeBase {
-        crate::TimeBase::System
+    fn base(&self) -> TimeBase {
+        TimeBase::System
     }
     fn now(&self) -> Instant {
         Self::sample()
@@ -81,7 +82,7 @@ impl WallClock for SystemClock {
 }
 
 static TIMERS: Timers = Timers::new(|run| {
-    straumr_host::NamedThread::new(straumr_host::ThreadRole::Timer)
+    crate::NamedThread::new(crate::ThreadRole::Timer)
         .spawn(run)
         .map(drop)
 });
@@ -334,7 +335,7 @@ impl Future for SystemSleep {
         }
         // real-time: as above.
         thread::sleep(left.min(STEP));
-        crate::repoll(cx.waker());
+        straumr_base::time::repoll(cx.waker());
         Poll::Pending
     }
 }
@@ -350,7 +351,6 @@ impl Drop for SystemSleep {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Cutoff, MAX_WAIT};
     use futures_lite::future::{block_on, poll_once};
     use std::{
         panic::{AssertUnwindSafe, catch_unwind},
@@ -360,6 +360,7 @@ mod tests {
         },
         task::Wake,
     };
+    use straumr_base::time::{Cutoff, MAX_WAIT};
     use straumr_test_wait::{patience, watched};
 
     const SHORT: Duration = Duration::from_millis(5);
@@ -672,7 +673,7 @@ mod tests {
         let huge = Duration::MAX - Duration::from_nanos(1);
         let end = Cutoff::after(Arc::new(SystemClock), huge);
         assert!(block_on(poll_once(end.wait())).is_none());
-        assert!(end.left() > crate::Remaining::For(MAX_WAIT));
+        assert!(end.left() > straumr_base::time::Remaining::For(MAX_WAIT));
     }
 
     #[test]

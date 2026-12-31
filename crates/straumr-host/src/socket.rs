@@ -1,7 +1,7 @@
 #[cfg(unix)]
 use crate::sockets::{SAMPLE, timespec};
 use crate::{
-    Deadline, SystemClock, TransportWaits, Until, Watch, Way, over,
+    SystemClock, TransportWaits, Until, Watch, Way, over,
     sockets::{PACE, READABLE, STEP, Stage, Vain, first, no_linger, wait, write_failed},
 };
 use rustix::event::PollFlags;
@@ -18,6 +18,7 @@ use std::{
     sync::{Arc, Weak},
     time::Duration,
 };
+use straumr_base::time::{Deadline, MAX_WAIT, Reading, Timeout};
 
 mod family {
     use super::{Duration, Shutdown, io};
@@ -138,11 +139,11 @@ family!(UnixStream, SAMPLE, |_: &UnixStream| Ok(()));
 ///
 /// ```
 /// use std::{io::{ErrorKind, Read}, net::{TcpListener, TcpStream}, time::Duration};
-/// use straumr_time::TimedSocket;
+/// use straumr_host::TimedSocket;
 ///
 /// let listener = TcpListener::bind("127.0.0.1:0")?;
 /// let mut socket = TimedSocket::new(TcpStream::connect(listener.local_addr()?)?)?;
-/// socket.set_read_timeout(straumr_time::Timeout::After(Duration::from_millis(20)));
+/// socket.set_read_timeout(straumr_base::time::Timeout::After(Duration::from_millis(20)));
 /// let error = socket.read(&mut [0]).unwrap_err();
 /// assert_eq!(error.kind(), ErrorKind::WouldBlock);
 /// # Ok::<(), std::io::Error>(())
@@ -162,8 +163,8 @@ family!(UnixStream, SAMPLE, |_: &UnixStream| Ok(()));
 pub struct TimedSocket<S = TcpStream> {
     /// Shared only for as long as an exchange waits.
     socket: Arc<S>,
-    read_timeout: crate::Timeout,
-    write_timeout: crate::Timeout,
+    read_timeout: Timeout,
+    write_timeout: Timeout,
     waits: TransportWaits,
 }
 
@@ -220,8 +221,8 @@ impl<S: Socket> TimedSocket<S> {
         let socket = Prepared::new(socket)?.release();
         Ok(Self {
             socket: Arc::new(socket),
-            read_timeout: read_timeout.map_or(crate::Timeout::Off, crate::Timeout::After),
-            write_timeout: write_timeout.map_or(crate::Timeout::Off, crate::Timeout::After),
+            read_timeout: read_timeout.map_or(Timeout::Off, Timeout::After),
+            write_timeout: write_timeout.map_or(Timeout::Off, Timeout::After),
             waits: TransportWaits::default(),
         })
     }
@@ -253,22 +254,22 @@ impl<S: Socket> TimedSocket<S> {
     }
 
     #[must_use]
-    pub fn read_timeout(&self) -> crate::Timeout {
+    pub fn read_timeout(&self) -> Timeout {
         self.read_timeout
     }
 
     #[must_use]
-    pub fn write_timeout(&self) -> crate::Timeout {
+    pub fn write_timeout(&self) -> Timeout {
         self.write_timeout
     }
 
     /// The longest that one read waits, from the next one on. `Timeout::Off` waits without a limit. Zero does not wait.
-    pub fn set_read_timeout(&mut self, timeout: crate::Timeout) {
+    pub fn set_read_timeout(&mut self, timeout: Timeout) {
         self.read_timeout = timeout;
     }
 
     /// The same for one write.
-    pub fn set_write_timeout(&mut self, timeout: crate::Timeout) {
+    pub fn set_write_timeout(&mut self, timeout: Timeout) {
         self.write_timeout = timeout;
     }
 
@@ -366,13 +367,13 @@ impl<S: Socket> Watch for BothWays<S> {
         wait(
             &*socket,
             READABLE | PollFlags::OUT,
-            self.left(end).capped(crate::MAX_WAIT),
+            self.left(end).capped(MAX_WAIT),
         )
     }
 }
 
-fn end(timeout: crate::Timeout) -> Deadline {
-    timeout.starting(crate::Reading::system())
+fn end(timeout: Timeout) -> Deadline {
+    timeout.starting(Reading::system())
 }
 
 impl<S: Socket> Read for TimedSocket<S> {
@@ -406,7 +407,7 @@ impl<S: Socket> Write for TimedSocket<S> {
 
 /// What [`complete`] is made of.
 trait Steps<T> {
-    fn now(&self) -> crate::Reading;
+    fn now(&self) -> Reading;
     /// The call itself, which never waits.
     fn attempt(&mut self) -> io::Result<T>;
     /// Until the socket may be ready, `limit` at most. False can come back early.
@@ -463,7 +464,7 @@ fn complete<T>(
         if left.is_zero() {
             continue;
         }
-        let ready = match steps.wait(left.capped(crate::MAX_WAIT)) {
+        let ready = match steps.wait(left.capped(MAX_WAIT)) {
             Ok(ready) => ready,
             // It has waited all the same, and `end` stays where it is. A profiler or a timer with
             // a handler does this many times a second for as long as nothing comes.
@@ -486,9 +487,9 @@ struct OnSocket<'a, S, F> {
 }
 
 impl<T, S: Socket, F: FnMut(&S) -> io::Result<T>> Steps<T> for OnSocket<'_, S, F> {
-    fn now(&self) -> crate::Reading {
+    fn now(&self) -> Reading {
         // real-time: the system does the waiting.
-        crate::Reading::system()
+        Reading::system()
     }
     fn attempt(&mut self) -> io::Result<T> {
         (self.op)(self.socket)
@@ -532,13 +533,13 @@ mod tests {
     #[test]
     fn only_a_timeout_that_is_set_can_be_left_out() {
         let (mut near, _far) = pair();
-        near.set_read_timeout(crate::Timeout::After(Duration::ZERO));
+        near.set_read_timeout(Timeout::After(Duration::ZERO));
         let mut took = |given: bool| {
             let start = Instant::now();
             let bound = crate::Bound {
-                cutoff: crate::Cutoff::from_engine(
+                cutoff: straumr_base::time::Cutoff::from_engine(
                     Arc::clone(SystemClock::shared()),
-                    Deadline::after(crate::TimeBase::System.reading(start), MS * 30),
+                    Deadline::after(straumr_base::time::TimeBase::System.reading(start), MS * 30),
                 ),
                 write: crate::WritePolicy::FinalAttempt,
                 transport: crate::TransportTimeout::Ignore,
@@ -549,7 +550,7 @@ mod tests {
                     if given {
                         near.read_until(
                             &mut [0],
-                            Deadline::At(crate::TimeBase::System.reading(start)),
+                            Deadline::At(straumr_base::time::TimeBase::System.reading(start)),
                         )
                     } else {
                         near.read(&mut [0])
@@ -574,8 +575,8 @@ mod tests {
     #[test]
     fn a_socket_goes_on_after_every_timeout() {
         let (mut near, mut far) = pair();
-        near.set_read_timeout(crate::Timeout::After(MS * 20));
-        near.set_write_timeout(crate::Timeout::After(MS * 20));
+        near.set_read_timeout(Timeout::After(MS * 20));
+        near.set_write_timeout(Timeout::After(MS * 20));
         for _ in 0..2 {
             let start = Instant::now();
             let error = near.read(&mut [0]).unwrap_err();
@@ -599,7 +600,7 @@ mod tests {
             far.read_to_end(&mut all).unwrap();
             all
         });
-        near.set_write_timeout(crate::Timeout::After(patience()));
+        near.set_write_timeout(Timeout::After(patience()));
         near.write_all(b"the end").unwrap();
         near.shutdown(Shutdown::Write).unwrap();
         let all = joined("socket reader", patience(), reader);
@@ -616,9 +617,9 @@ mod tests {
     #[test]
     fn a_socket_without_room_can_be_read_without_waiting() {
         let (mut near, mut far) = pair();
-        near.set_write_timeout(crate::Timeout::After(MS));
+        near.set_write_timeout(Timeout::After(MS));
         let full = io::copy(&mut io::repeat(0), &mut near).unwrap_err();
-        near.set_write_timeout(crate::Timeout::Off);
+        near.set_write_timeout(Timeout::Off);
         far.write_all(b"x").unwrap();
         // A wrong wait would be for ever.
         let clone = near.get_ref().try_clone().unwrap();
@@ -658,7 +659,7 @@ mod tests {
         })
         .unwrap();
         guard.disarm();
-        near.set_read_timeout(crate::Timeout::After(MS * 20));
+        near.set_read_timeout(Timeout::After(MS * 20));
         let start = Instant::now();
         assert_eq!(near.read(&mut [0]).unwrap_err().kind(), WouldBlock);
         assert!(start.elapsed() >= MS * 20, "it waits again");
@@ -700,10 +701,10 @@ mod tests {
     /// its system may acknowledge later what it has, with its own data for instance, and
     /// then this side lets go of that. So only a test for room may stop at some.
     fn fill(near: &mut TimedSocket) -> io::Error {
-        near.set_write_timeout(crate::Timeout::After(MS * 50));
+        near.set_write_timeout(Timeout::After(MS * 50));
         let full = io::copy(&mut io::repeat(0), near).unwrap_err();
         // Nothing may wait for the time of a write any more.
-        near.set_write_timeout(crate::Timeout::Off);
+        near.set_write_timeout(Timeout::Off);
         full
     }
 
@@ -731,13 +732,13 @@ mod tests {
         let (mut near, mut far) = pair();
         let full = fill(&mut near);
 
-        near.set_read_timeout(crate::Timeout::After(MS * 60));
+        near.set_read_timeout(Timeout::After(MS * 60));
         let start = Instant::now();
         let ended = crate::exchange(&full, |last| both_ways(&mut near, last, false));
         assert!(matches!(ended, crate::Exchanged::NotNow(_)), "{ended:?}");
         assert!(start.elapsed() >= MS * 60);
 
-        near.set_read_timeout(crate::Timeout::After(patience()));
+        near.set_read_timeout(Timeout::After(patience()));
         let waiting = when_waiting();
         let peer = thread::spawn(move || {
             waiting();
@@ -773,12 +774,12 @@ mod tests {
     #[test]
     fn socket_settings_survive_a_busy_handoff() {
         let (mut near, _far) = pair();
-        near.set_read_timeout(crate::Timeout::After(MS));
+        near.set_read_timeout(Timeout::After(MS));
         let waiting = Arc::clone(&near.socket);
         let Err(HandoffError::Busy(near)) = near.into_inner() else {
             panic!("socket lost")
         };
-        assert_eq!(near.read_timeout(), crate::Timeout::After(MS));
+        assert_eq!(near.read_timeout(), Timeout::After(MS));
         drop(waiting);
         assert!(near.into_inner().is_ok());
     }
@@ -786,13 +787,13 @@ mod tests {
     #[test]
     fn only_a_timeout_that_is_off_never_ends() {
         let (mut near, _far) = pair();
-        for timeout in [crate::Timeout::Off, crate::Timeout::After(Duration::MAX)] {
+        for timeout in [Timeout::Off, Timeout::After(Duration::MAX)] {
             near.set_read_timeout(timeout);
             near.set_write_timeout(timeout);
             assert_eq!([near.read_timeout(), near.write_timeout()], [timeout; 2]);
             assert_eq!(
                 end(near.read_timeout()) == Deadline::Never,
-                timeout == crate::Timeout::Off
+                timeout == Timeout::Off
             );
         }
     }
@@ -814,10 +815,10 @@ mod tests {
         let mut near = TimedSocket::new(socket).unwrap();
         assert_eq!(
             [near.read_timeout(), near.write_timeout()],
-            [read, write].map(|t| crate::Timeout::After(t.unwrap()))
+            [read, write].map(|t| Timeout::After(t.unwrap()))
         );
-        near.set_read_timeout(crate::Timeout::Off);
-        near.set_write_timeout(crate::Timeout::After(Duration::ZERO));
+        near.set_read_timeout(Timeout::Off);
+        near.set_write_timeout(Timeout::After(Duration::ZERO));
         assert_eq!(near.read(&mut []).unwrap(), 0);
         assert_eq!(near.write(&[]).unwrap(), 0);
         let socket = near.into_inner().unwrap();
@@ -846,7 +847,7 @@ mod tests {
         // Or macOS has refused nothing, and this shows nothing there.
         let lingers = socket_linger(near.get_ref()).unwrap().is_some();
         assert_eq!(lingers, cfg!(target_vendor = "apple"));
-        near.set_read_timeout(crate::Timeout::After(patience()));
+        near.set_read_timeout(Timeout::After(patience()));
         assert_eq!(near.read(&mut [0]).unwrap(), 0);
     }
 
@@ -855,7 +856,7 @@ mod tests {
     fn a_unix_socket_keeps_the_time_too() {
         let (near, mut far) = UnixStream::pair().unwrap();
         let mut near = TimedSocket::new(near).unwrap();
-        near.set_read_timeout(crate::Timeout::After(Duration::ZERO));
+        near.set_read_timeout(Timeout::After(Duration::ZERO));
         assert_eq!(near.read(&mut [0]).unwrap_err().kind(), WouldBlock);
         far.write_all(b"x").unwrap();
         assert_eq!(near.read(&mut [0]).unwrap(), 1);
@@ -867,9 +868,9 @@ mod tests {
     fn an_exchange_notices_a_unix_peer_that_reads_no_more() {
         let (near, far) = UnixStream::pair().unwrap();
         let mut near = TimedSocket::new(near).unwrap();
-        near.set_write_timeout(crate::Timeout::After(MS));
+        near.set_write_timeout(Timeout::After(MS));
         let full = io::copy(&mut io::repeat(0), &mut near).unwrap_err();
-        near.set_read_timeout(crate::Timeout::After(patience()));
+        near.set_read_timeout(Timeout::After(patience()));
         let waiting = when_waiting();
         let peer = thread::spawn(move || {
             waiting();
@@ -904,7 +905,7 @@ mod tests {
             let (near, far) = UnixStream::pair().unwrap();
             let clone = near.try_clone().unwrap();
             let mut near = TimedSocket::new(near).unwrap();
-            near.set_write_timeout(crate::Timeout::After(patience()));
+            near.set_write_timeout(Timeout::After(patience()));
             let waiting = waiting_for(move || io::copy(&mut io::repeat(0), &mut near));
             if by_the_peer {
                 far.shutdown(Shutdown::Read).unwrap();

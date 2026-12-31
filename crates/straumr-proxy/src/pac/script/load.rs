@@ -7,7 +7,7 @@ use crate::{
     work::{Budget, Retention},
 };
 use std::sync::Arc;
-use straumr_time::Cutoff;
+use straumr_base::time::Cutoff;
 #[cfg(any(test, not(any(windows, target_os = "macos"))))]
 pub(super) mod discovery;
 /// What became of a source, and at which candidate if it was searched for.

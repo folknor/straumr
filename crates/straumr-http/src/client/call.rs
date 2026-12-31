@@ -188,7 +188,7 @@ impl Client {
             None => Cutoff::after(clock, timeout),
             // Connections are pooled on the client's clock, and are given the
             // end of the request without one.
-            Some(outer) if straumr_time::same_time(outer.clock(), &clock) => {
+            Some(outer) if straumr_base::time::same_time(outer.clock(), &clock) => {
                 outer.project(&clock).within(timeout)
             }
             Some(_) => return Err(call.hop.failure(Error::context(ContextError::Clock))),

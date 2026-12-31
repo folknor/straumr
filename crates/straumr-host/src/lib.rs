@@ -1,14 +1,110 @@
-//! Named threads and child process supervision.
+#![doc = include_str!("../README.md")]
 #![deny(unsafe_code)]
 mod thread;
 pub use thread::{NamedThread, ThreadHandle};
-#[cfg(any(test, feature = "process"))]
+#[cfg(feature = "dns")]
+pub mod dns;
 mod locks;
+
+#[cfg(feature = "stream")]
+mod ask;
+#[cfg(feature = "stream")]
+pub use context::apart;
+#[cfg(feature = "tokio")]
+mod clock;
+
+#[cfg(feature = "stream")]
+mod context;
+
+#[cfg(feature = "stream")]
+mod ending;
+
+#[cfg(feature = "stream")]
+mod loss;
+#[cfg(feature = "stream")]
+mod over;
+#[cfg(feature = "stream")]
+pub use ending::{Confirmation, Delivery, OutputEnd, Punctual, WriteEnd};
+mod sleeper;
+
+#[cfg(feature = "socket")]
+mod socket;
+#[cfg(feature = "socket")]
+#[doc(hidden)]
+pub mod sockets;
+mod system;
+#[cfg(feature = "tcp")]
+#[doc(hidden)]
+pub mod tcp;
+mod timer;
+mod tuning;
+#[cfg(all(unix, feature = "tokio-socket"))]
+mod unix;
+#[cfg(feature = "stream")]
+mod waits;
+#[doc(hidden)]
+#[cfg(feature = "stream")]
+pub use ask::put_off;
+#[cfg(feature = "stream")]
+pub use ask::{Asked, ask, come_again};
+#[cfg(feature = "tokio")]
+pub use clock::TokioClock;
+
+#[cfg(feature = "stream")]
+pub use loss::{
+    LAST_ANSWER_TIME, ask_past_loss, read_past_loss, read_until_loss, say_loss, simultaneous_loss,
+    waits_past_loss,
+};
+#[doc(hidden)]
+#[cfg(feature = "stream")]
+pub use over::known;
+#[cfg(feature = "stream")]
+pub use over::{
+    Retry, Terminal, blocking_retry, ended_by, lasting, over, poll_again, poll_stream,
+    terminal_timeout, timed_out,
+};
+pub use sleeper::{Alone, SleepOutcome, Sleeper, Watched};
+#[cfg(feature = "socket")]
+pub use socket::{HandoffError, Prepared, Socket, TimedSocket};
+pub use system::SystemClock;
+pub use timer::{BlockingClock, SystemWake, Timer, TimerWait};
+#[cfg(all(unix, feature = "tokio-socket"))]
+pub use unix::UnixStream;
+#[cfg(feature = "stream")]
+pub use waits::{
+    Bound, BoundedIo, Budget, Cut, Exchanged, Operation, Opportunity, Step, TransportTimeout,
+    TransportWaits, Until, Watch, Way, WritePolicy, deferred, exchange, is_deferred,
+    is_news_of_loss, is_recalled, news_of_loss, recalled, without_waiting,
+};
+
+/// How often a wait that nothing may wake looks for a reason to end. Sibling crates depend on it.
+#[doc(hidden)]
+pub const SAMPLE: std::time::Duration = crate::tuning::SAMPLE;
+
 #[cfg(any(test, feature = "process"))]
 pub mod process;
 pub mod telemetry;
 use straumr_base::ids::{ConnectionId, HelperId, SessionId};
 use telemetry::Event;
+
+/// A socket reset can arrive as an abort on Windows. A synthetic abort
+/// may instead carry our own cancellation or a terminal timeout.
+#[must_use]
+pub fn departed(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind::*;
+    matches!(error.kind(), BrokenPipe | ConnectionReset | NotConnected)
+        || (error.kind() == ConnectionAborted && error.raw_os_error().is_some())
+}
+
+#[cfg(all(test, feature = "stream"))]
+#[test]
+fn local_aborts_are_not_departures() {
+    use std::io::ErrorKind;
+    assert!(!departed(&over(ErrorKind::TimedOut.into())));
+    assert!(!departed(&ErrorKind::ConnectionAborted.into()));
+    assert!(departed(&ErrorKind::ConnectionReset.into()));
+}
+
 /// Whose a process is, on all reports about its end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -51,8 +147,7 @@ macro_rules! prefix {
 
 const PREFIX: &str = prefix!();
 
-/// Linux keeps this many bytes of a name, and `ps`, `top` and debuggers show no more.
-const SHOWN: usize = 15;
+use tuning::SHOWN;
 
 macro_rules! roles {
     ($($role:ident => $name:literal),+) => {

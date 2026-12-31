@@ -130,7 +130,7 @@ async fn a_route_says_who_takes_its_connection_on_every_listener() {
                     if kind <= 1 {
                         stream = stream.downcast::<TcpStream>().unwrap_err();
                     }
-                    stream.try_set_write_timeout(straumr_time::Timeout::Off)?;
+                    stream.try_set_write_timeout(straumr_base::time::Timeout::Off)?;
                     let Err(stream) = stream.downcast::<tokio::io::DuplexStream>() else {
                         panic!("nobody has that")
                     };
@@ -287,7 +287,7 @@ async fn what_a_takeover_holds_is_dropped_if_it_never_comes_about() {
             });
         }
         let mut server = Server::new(app);
-        server.admission.drain_timeout = straumr_time::Timeout::After(SHORT);
+        server.admission.drain_timeout = straumr_base::time::Timeout::After(SHORT);
         let listener = TcpListener::loopback();
         let addr = listener.local_addr().unwrap();
         let (stop, stopped) = oneshot::channel::<()>();
@@ -367,7 +367,7 @@ async fn a_session_that_ends_well_as_the_drain_does_has_not_failed() {
         );
         let (tx, events) = std::sync::mpsc::sync_channel(8);
         let mut server = Server::new(app).with_events(tx);
-        server.admission.drain_timeout = straumr_time::Timeout::After(SHORT);
+        server.admission.drain_timeout = straumr_base::time::Timeout::After(SHORT);
         server.config.transport.clocks.monotonic = Some(clock.handle());
         let listener = TcpListener::loopback();
         let addr = listener.local_addr().unwrap();

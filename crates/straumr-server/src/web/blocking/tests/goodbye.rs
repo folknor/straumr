@@ -4,8 +4,8 @@
 use super::*;
 use crate::tls::{Acceptor, Identity};
 use std::cell::Cell;
+use straumr_base::time::Timeout;
 use straumr_test_support::{Connection as Ends, patience, watched};
-use straumr_time::Timeout;
 use straumr_tls::{
     TlsStream,
     tls::{ClientConfig, ClientPolicy, Connection as Tls, RootCertStore, Trust},
@@ -23,7 +23,7 @@ struct Goodbye {
 }
 impl Goodbye {
     /// `close` ends the stream, with the time of `clock`.
-    fn say<S: straumr_time::BoundedIo>(
+    fn say<S: straumr_host::BoundedIo>(
         stream: S,
         clock: &Arc<HandClock>,
         close: impl Fn(&mut S) -> io::Result<()>,
@@ -79,7 +79,7 @@ impl Stuck {
         let call = Taken {
             waits: &self.waits,
             socket: self.socket.clone(),
-            slice: crate::clock::look(&*clock).capped(straumr_time::MAX_WAIT),
+            slice: crate::clock::look(&*clock).capped(straumr_base::time::MAX_WAIT),
             clock,
         };
         let attempt = || {
@@ -92,7 +92,7 @@ impl Stuck {
         call.write(Timeout::Off, || Ok(Deadline::Never), attempt)
     }
 }
-impl straumr_time::BoundedIo for Stuck {
+impl straumr_host::BoundedIo for Stuck {
     fn bounded(&self) -> bool {
         true
     }
@@ -135,7 +135,7 @@ fn the_close_timeout_ends_the_wait_of_a_stream() {
 }
 
 /// Over TCP there can be room for the goodbye after all, and then it has to be there.
-fn without_room<S: straumr_time::BoundedIo>(
+fn without_room<S: straumr_host::BoundedIo>(
     accept: fn(&Acceptor, std::net::TcpStream, &Arc<HandClock>) -> S,
     set_write_timeout: fn(&mut S, Timeout, bool),
     close: fn(&mut S) -> io::Result<()>,

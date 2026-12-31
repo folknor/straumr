@@ -28,7 +28,7 @@ static KDE_READS: straumr_base::Capacity =
 #[cfg(all(unix, not(target_os = "macos")))]
 fn read_kde(
     dirs: &[(crate::DesktopRoot, std::path::PathBuf)],
-    end: &straumr_time::Cutoff,
+    end: &straumr_base::time::Cutoff,
 ) -> Result<Option<KdeValues>> {
     use crate::{
         FileFailure as Failure,
@@ -87,7 +87,7 @@ fn read_kde(
 
 #[cfg(all(unix, not(target_os = "macos")))]
 pub(crate) fn read(
-    end: &straumr_time::Cutoff,
+    end: &straumr_base::time::Cutoff,
     env: &DesktopEnvironment,
     helpers: &super::HelperEnvironment,
 ) -> Result<Option<SystemSettings>> {
@@ -98,11 +98,11 @@ pub(crate) fn read(
 
 #[cfg(all(unix, not(target_os = "macos")))]
 fn read_with(
-    end: &straumr_time::Cutoff,
+    end: &straumr_base::time::Cutoff,
     env: &DesktopEnvironment,
     execute: impl Fn(
         Query<'_>,
-        &straumr_time::Cutoff,
+        &straumr_base::time::Cutoff,
     )
         -> std::result::Result<Option<Zeroizing<String>>, crate::SettingsProgramFailure>,
 ) -> Result<Option<SystemSettings>> {

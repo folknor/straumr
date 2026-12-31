@@ -6,8 +6,8 @@ use crate::clock::system;
 use crate::{blocking::endpoint::Security, time::expired};
 use std::time::Duration;
 use std::{io::Read, sync::mpsc};
+use straumr_base::time::Timeout;
 use straumr_test_support::{AskedClock, Connection, HandClock, Peer, eventually, patience};
-use straumr_time::Timeout;
 
 const SHORT: Duration = Duration::from_millis(100);
 
@@ -367,7 +367,7 @@ fn a_write_behind_the_queue_goes_by_the_end_of_the_driver() {
     let error = stream
         .write_within(
             b"x",
-            straumr_time::Remaining::For(Duration::from_secs(3600)),
+            straumr_base::time::Remaining::For(Duration::from_secs(3600)),
         )
         .unwrap_err();
     assert!(rig.outbox.is_behind(&error));
@@ -508,7 +508,7 @@ fn a_peer_that_is_behind_gets_no_new_time_for_each_message() {
 
 #[test]
 fn a_wait_for_room_renews_only_after_a_block() {
-    let now = straumr_time::Reading::system();
+    let now = straumr_base::time::Reading::system();
     let at = |steps| now + SHORT * steps;
     let mut stall = Stall::default();
     let first = Deadline::At(at(4));
@@ -593,7 +593,7 @@ fn a_failure_is_named_once_and_for_what_ended_the_connection() {
             &rig.poller,
             crate::life::Limits::listener(
                 ShutdownHandle::detached(),
-                Deadline::At(straumr_time::Reading::system()),
+                Deadline::At(straumr_base::time::Reading::system()),
                 system(),
             ),
             (usize::MAX, Timeout::After(patience())),
@@ -636,7 +636,7 @@ fn a_failure_that_does_not_count_is_dropped_without_the_lock() {
         &rig.poller,
         crate::life::Limits::listener(
             ShutdownHandle::detached(),
-            Deadline::At(straumr_time::Reading::system()),
+            Deadline::At(straumr_base::time::Reading::system()),
             system(),
         ),
         (usize::MAX, Timeout::After(patience())),
@@ -671,7 +671,7 @@ fn a_failure_is_known_again_as_a_cause_and_by_nothing_else() {
         }
     }
     let wrapped = |error| {
-        let websocket = straumr_ws::Error::from(straumr_time::over(error));
+        let websocket = straumr_ws::Error::from(straumr_host::over(error));
         io::Error::other(Context(Some(io::Error::other(websocket))))
     };
     let rig = Rig::new(usize::MAX, patience());

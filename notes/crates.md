@@ -1,14 +1,13 @@
 # How the family should be sliced into crates
 
-Worked out on 31 December 2026 in a spar of Claude with Codex (hrafnar profile write-l4), at dbc3f548. Step 1 is implemented. The remaining steps are proposals. Sizes are physical lines of Rust in `src`, blank lines and comments included, as production / tests inside of the
+Worked out on 31 December 2026 in a spar of Claude with Codex (hrafnar profile write-l4), at dbc3f548. Steps 1 and 2 are implemented. The remaining steps are proposals. Sizes are physical lines of Rust in `src`, blank lines and comments included, as production / tests inside of the
 sources, divided by a script. They are not to be compared with the code column of tokei. "~" marks an estimate, wherever a cut goes
 through files. Integration tests come on top.
 
 ## Result
 
-Now 12 crates would be published: the 11 that are out as 0.0.2, and `straumr-host`, which is new. The proposal has 14:
-`straumr-time` goes, and `straumr-pki`, `straumr-dial` and `straumr-web` come. `straumr-host` stays, but becomes another crate:
-the whole system side, three to four times as large.
+There are 11 publishable crates. Ten continue from 0.0.2, and `straumr-host` is new.
+The proposal adds `straumr-pki`, `straumr-dial` and `straumr-web` for a total of 14.
 
 The edges are direct dependencies of the published code. In brackets is the feature that brings one.
 
@@ -35,25 +34,12 @@ to `straumr-family-tests`.
 
 ## The question of straumr-host
 
-It cannot go into base alone. It reports, from a thread and long after the call, so it needs diagnostics, and that needs base.
-Base would have to take in both. Then every parser of http-core, which depends on base, could report and start threads. Today
-the lint `http-core-reports-nothing` refuses diagnostics by the manifest, which no way of writing an import gets around. It should become a
-rule that http-core has base and no other crate of the family.
-
-The border that is wrong is the one between `straumr-host` and `straumr-time`:
-
-- Every published crate that names host is time, tls, http, proxy, server or sftp, and all of them depend on time as well. Host as it is
-  saves nobody anything.
-- Time is two things. `reading.rs`, most of `lib.rs` and the contracts in `clock.rs` are arithmetic and traits, about 1.1k lines, on
-  base alone. The rest is a timer thread, sleepers, waits, sockets and TCP options.
-- Only two users want the first part alone. The HTTP/2 engine takes `Timeout` and `Reading`, and path validation makes one
-  call (`unix(clock)` in `tls/pki/verify.rs`). A crate for that would be small and tidy and little else. In base, beside the
-  calendar and the guard for calls into foreign code (`ambient`) that the clocks use, it costs nothing.
-
-So the vocabulary goes to base, the rest of time and all of host become `straumr-host`, and `straumr-time` ends. What this buys: one
-crate fewer; http-core depends on base alone, with or without HTTP/2; an engine cannot reach a timer, a socket or a
-thread of the family, and pki cannot either. (Those of `std` it can. Against them there are lints, now as then. And pki still reads files
-and asks the system, which can block, as `SystemTrust::blocks` says. The drivers of tls send that to workers.)
+Host reports events from threads long after the initiating call. That needs diagnostics, which
+itself needs base. The HTTP/2 engine needs only readings and timeouts. Path validation uses
+`unix(clock)`. Both can use the clock contracts in base, beside the calendar and the guard
+for calls into application code. A sleep future comes from an injected clock. Base supplies
+no timer service. HTTP core depends only on base within the family, checked in the workspace
+inventory and by the transitive host ban. Tests can still use host through test support.
 
 ## What moves from where
 
@@ -65,15 +51,16 @@ and asks the system, which can block, as `SystemTrust::blocks` says. The drivers
   SFTP drops crypto entirely. HTTP still uses TLS and needs crypto directly in tests for keys
   and RSA events. Shared draw failures are `straumr_diagnostics::EntropyEvent::EntropyUnavailable`.
   SFTP retains its session-specific upload event.
-- from `straumr-time`: `Reading`, `TimeSource`, `TimeBase`, `Timeout`, `Remaining`, `Deadline`, `NonZeroDuration`, `Cutoff`, `Alarm`, `Backoff`,
-  `Clock`, `WallClock`, `Sleep`, and `now`, `unix`, `same_time`, `keeps_system_time`, `repoll`, `MAX_WAIT`, `wait_step`, as `straumr_base::time`.
-  `Reading::system` takes `Instant::now()` itself. `timer.rs` uses the private `TimeBase::of` and `Reading::at`, and needs checked calls
-  for them. The locks of base must not take a `Clock` of a caller.
+- Step 2 moved `Reading`, `TimeSource`, `TimeBase`, `Timeout`, `Remaining`, `Deadline`, `NonZeroDuration`, `Cutoff`, `CutoffSource`, `Alarm`, `Arm`, `Backoff`,
+  `Clock`, `WallClock`, `Sleep`, and `now`, `unix`, `same_time`, `keeps_system_time`, `repoll`, `MAX_WAIT`, `wait_step`, to `straumr_base::time`.
+  `Reading::system` takes `Instant::now()` itself. The host timer uses `TimeBase::of` to check
+  runtime dependence and the existing `Reading::on(TimeBase::System)` for system instants.
+  The locks of base must not take a `Clock` of a caller.
 - from `straumr-tls`: the macro `described!`, which both halves use.
 
-**host** gets the rest of `straumr-time`: `SystemClock` with its keeper and its three events, `BlockingClock`, `Timer`, `Sleeper`, `TokioClock`, the
-stream waits, sockets, Unix streams, TCP options. The features `tokio` of the two are apart: `tokio` is the clock, `tokio-process` the
-watching of children with signals. The reaper must not come to depend on the keeper of the timers: a lint on its directory.
+**host** now owns `SystemClock` with its keeper and its three events, `BlockingClock`, `Timer`, `Sleeper`, `TokioClock`, the
+stream waits, sockets, Unix streams, TCP options and DNS. The Tokio features are separate. `tokio` is the clock, `tokio-process` the
+watching of children with signals. The reaper must not come to depend on the keeper of the timers: the `reaper-without-keeper` lint covers the process module.
 
 **pki** gets from `straumr-tls` `x509`, `tls/pki`, `system`, `roots`, `ident`, the suffix table with its updater, notice and
 MPL licence, and the part of `signature_registry` that is about algorithms. To be cut first:
@@ -87,7 +74,7 @@ MPL licence, and the part of `signature_registry` that is about algorithms. To b
 - `Fault`, `Collection`, `JudgedLeaf` and the search stay private. tls gets a checked presentation and a result with accessors.
 
 **dial** gets from `straumr-http` `socket`, `tls`, `transport` (with `ForwardProxy`, `ForwardExchange`, `Routed`, `Dispatch`), `offload`, `clock`, the half
-of `error`, `reason`, `model`, `telemetry` that is about connecting, and from `straumr-time` `dns`. The features `connector` and
+of `error`, `reason`, `model`, `telemetry` that is about connecting, and from `straumr-host` `dns`. The features `connector` and
 `high-level-client` go, named about ninety times today, 52 of them in `error.rs`. To be cut first:
 - `ConnectReason::kind()` returns the client's `ErrorKind` and `DialFailure::diagnostic()` its `HttpFailure`. Dial gets a classification of its own.
 - The client reaches into `offload::Places`, the fields of `Routed`, `OriginHost::route_path`, `held_to`, `clock::runtime_clock` and the socket constants.
@@ -99,7 +86,7 @@ of `error`, `reason`, `model`, `telemetry` that is about connecting, and from `s
   would bring the HTTP client back.
 - TLS is always there in dial. All three users want it, and offers, evidence and connectors are made of it. The roots stay features.
 
-**http-core**: `h2/` (11.6k / 12.6k) becomes a feature. It is the only part that names `straumr_time`. `error.rs`, `limits.rs`, `tuning.rs` and
+**http-core**: `h2/` (11.6k / 12.6k) becomes a feature. It is the only part that names `straumr_base::time`. `error.rs`, `limits.rs`, `tuning.rs` and
 `http_types.rs` name it from outside. http takes it always, server by a feature. ws, dial and proxy without `pac` do without.
 In a build that has the HTTP client too it is on for all, so the gate has to build the others alone. A server without it must not offer
 HTTP/2 in TLS either (`Protocol::PREFERRED`, `Acceptor::accept_http2`).
@@ -161,7 +148,7 @@ Each step leaves the workspace building, and carries its own manifests, lockfile
 and scripts. `scripts/check_release.py`, `check_tls_evidence.py`, `check_vectors.py` and `ci_required_tests.py` have paths or names of tls written into them.
 
 1. Done. Wiping and entropy to base, sftp off crypto.
-2. Vocabulary of time to base, the rest into host, `straumr-time` deleted. DNS goes to host for the time being.
+2. Done. Vocabulary of time to base, the rest into host, including DNS for now.
 3. Feature `h2` in http-core. The connector half of http names codes of HTTP/2 in `error.rs`, so ws and proxy gain only if that is cut here, or with step 5.
 4. pki: divide registry, errors, telemetry and `Finalizer` inside of tls, then move.
 5. dial: divide `error`, `reason`, `model`, `telemetry` inside of http, then move, with DNS from host. ws and proxy change over.
@@ -169,8 +156,7 @@ and scripts. `scripts/check_release.py`, `check_tls_evidence.py`, `check_vectors
 
 At any time: `straumr-test-codings`, and the guards of the ws engine, the proxy protocol and the ureq connector.
 
-A release can be made after 3, 4, 5 or 6. None should be made before 2 is done: it would publish `straumr-host` in a shape that is given up at once,
-and `straumr-time` once more.
+A release can be made after 3, 4, 5 or 6. Step 2 removed the old time crate before the first release of host.
 
 **What decides step 6.** The contract has a request with its upload, a response with its body source, workers, upgrades and outcomes, all public
 and fit for somebody else's framework. Four places are hard: suspending an upload while a handler waits for its place (`park_upload`), a

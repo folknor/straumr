@@ -80,7 +80,7 @@ impl<T: Transport> Client<T> {
 /// the future ends that: what is known by then is kept, and the process stopped.
 struct Wait<'a, T: Transport> {
     client: &'a mut Connection<T>,
-    since: Option<straumr_time::Reading>,
+    since: Option<straumr_base::time::Reading>,
     /// Whether the wait came to its own end.
     over: bool,
 }
@@ -114,7 +114,7 @@ impl<T: Transport> Connection<T> {
     pub(super) fn transport_mut(&mut self) -> &mut T {
         &mut self.transport
     }
-    pub(super) fn set_deadline(&mut self, timeout: impl Into<straumr_time::Timeout>) {
+    pub(super) fn set_deadline(&mut self, timeout: impl Into<straumr_base::time::Timeout>) {
         self.deadline = Deadline::after(self.transport.now(), timeout);
     }
     pub(super) fn late(&self) -> bool {

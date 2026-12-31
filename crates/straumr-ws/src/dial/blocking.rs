@@ -1,9 +1,10 @@
 use super::*;
 use crate::blocking::{Punctual, WebSocket};
 use std::task::Wake;
+use straumr_base::time::Deadline;
+use straumr_base::time::Timeout;
 use straumr_base::wakers::{CallerWaker, wake_all};
-use straumr_time::Timeout;
-use straumr_time::{Asked, BoundedIo, Budget, Deadline, TransportWaits, Until, Watch, Way, ask};
+use straumr_host::{Asked, BoundedIo, Budget, TransportWaits, Until, Watch, Way, ask};
 
 /// Opens a connection to a `ws://` or `wss://` URL and returns it ready
 /// to use, with the subprotocol the server selected.
@@ -73,7 +74,7 @@ pub fn dial(
 /// use std::time::Duration;
 ///
 /// let (mut ws, _) = blocking::dial("ws://a.example/", &ClientHandshake::template(), &Dialer::new())?;
-/// ws.get_mut().set_read_timeout(straumr_time::Timeout::After(Duration::from_secs(5)));
+/// ws.get_mut().set_read_timeout(straumr_base::time::Timeout::After(Duration::from_secs(5)));
 /// match ws.read() {
 ///     Err(e) if e.is_timeout() => println!("nothing yet"),
 ///     other => println!("{other:?}"),
@@ -147,8 +148,8 @@ struct Woken {
 }
 
 impl Watch for Woken {
-    fn now(&self) -> straumr_time::Reading {
-        straumr_time::now(self.clock.as_ref())
+    fn now(&self) -> straumr_base::time::Reading {
+        straumr_base::time::now(self.clock.as_ref())
     }
 
     fn pause(&self, length: Duration) {
@@ -157,7 +158,7 @@ impl Watch for Woken {
     }
 
     fn wait(&self, end: Deadline) -> io::Result<bool> {
-        let mut alarm = straumr_time::Alarm::off(Arc::clone(&self.clock));
+        let mut alarm = straumr_base::time::Alarm::off(Arc::clone(&self.clock));
         alarm.set(end);
         Ok(future::block_on(poll_fn(|cx| {
             if self.wakes.poll_new(cx).is_ready() {
@@ -197,12 +198,12 @@ impl Stream {
     /// The longest one read waits on the clock of the
     /// [`Dialer`](Dialer::with_clock), after which it is
     /// [`TimedOut`](io::ErrorKind::TimedOut) and can be made again.
-    /// `straumr_time::Timeout::Off` waits without a limit.
+    /// `straumr_base::time::Timeout::Off` waits without a limit.
     ///
     /// A stream of a [`Connector`] may be interrupted, or pend and wake itself to give others
     /// a turn, though it has input. When the time is up a read looks once more, and again
     /// each time that happens, but only so often. Exhaustion returns
-    /// [`straumr_time::deferred`]. Retry on a later turn.
+    /// [`straumr_host::deferred`]. Retry on a later turn.
     ///
     /// # Examples
     ///
@@ -213,7 +214,7 @@ impl Stream {
 
     /// The same for one write or flush, which is then
     /// [`WouldBlock`](io::ErrorKind::WouldBlock) and took no bytes. Apart from
-    /// [`straumr_time::deferred`], any other error of theirs is the end of the stream.
+    /// [`straumr_host::deferred`], any other error of theirs is the end of the stream.
     ///
     /// # Examples
     ///
@@ -238,10 +239,10 @@ impl Stream {
     /// # use straumr_ws::{ClientHandshake, Dialer, blocking};
     /// let (mut ws, _) = blocking::dial("ws://a.example/", &ClientHandshake::template(), &Dialer::new())?;
     /// ws.finish()?;
-    /// ws.into_inner().shutdown(straumr_time::Confirmation::Wait)?;
+    /// ws.into_inner().shutdown(straumr_host::Confirmation::Wait)?;
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
-    pub fn shutdown(&mut self, confirmation: straumr_time::Confirmation) -> io::Result<()> {
+    pub fn shutdown(&mut self, confirmation: straumr_host::Confirmation) -> io::Result<()> {
         let mut end = self.output_end;
         let result = self.output(|io, cx| {
             let mut stream = io.get_mut();
@@ -313,7 +314,7 @@ fn attempt<T>(
     // This has to end even if more input remains behind those turns.
     while !barred() {
         if !budget.spend() {
-            return Some(Err(straumr_time::deferred()));
+            return Some(Err(straumr_host::deferred()));
         }
         let before = wakes.count();
         match ask(&mut cx, |cx| poll_stream(poll(cx), cx)) {
@@ -341,9 +342,9 @@ fn wait<T>(
     news: impl Fn() -> Option<io::Error>,
     mut poll: impl FnMut(&mut Context<'_>) -> Poll<io::Result<T>>,
 ) -> Option<io::Result<T>> {
-    let mut alarm = straumr_time::Alarm::off(Arc::clone(clock));
+    let mut alarm = straumr_base::time::Alarm::off(Arc::clone(clock));
     alarm.set(end);
-    use straumr_time::Opportunity;
+    use straumr_host::Opportunity;
     let turn = |may_wait| {
         if end == Deadline::Never && bar == Deadline::Never {
             return if may_wait {
@@ -352,7 +353,7 @@ fn wait<T>(
                 Opportunity::AttemptOnly
             };
         }
-        Opportunity::at(straumr_time::now(clock.as_ref()), end, bar, may_wait)
+        Opportunity::at(straumr_base::time::now(clock.as_ref()), end, bar, may_wait)
             .unwrap_or(Opportunity::Barred)
     };
     let mut budget = Budget::default();
@@ -362,7 +363,7 @@ fn wait<T>(
             return Poll::Ready(None);
         }
         if !budget.spend() {
-            return Poll::Ready(Some(Err(straumr_time::deferred())));
+            return Poll::Ready(Some(Err(straumr_host::deferred())));
         }
         // From here on a wake of the stream wakes this wait too, one during the poll included.
         // Whether there was one before does not matter, since the poll comes now.
@@ -403,11 +404,11 @@ impl BoundedIo for Stream {
 }
 impl Punctual for Stream {
     /// That of the socket too, which cannot be reached by itself.
-    fn say_goodbye(&mut self, confirmation: straumr_time::Confirmation) -> io::Result<()> {
+    fn say_goodbye(&mut self, confirmation: straumr_host::Confirmation) -> io::Result<()> {
         self.shutdown(confirmation)
     }
-    fn shut_output(&self) -> io::Result<straumr_time::WriteEnd> {
-        Ok(straumr_time::WriteEnd::Sent)
+    fn shut_output(&self) -> io::Result<straumr_host::WriteEnd> {
+        Ok(straumr_host::WriteEnd::Sent)
     }
     fn discard(&mut self, chunk: &mut [u8]) -> io::Result<usize> {
         io::Read::read(self, chunk)
@@ -518,7 +519,7 @@ fn only_its_own_time_can_be_waited_out() {
         assert_eq!(kind(stream.write(b"x").map(drop)), write);
         assert_eq!(kind(stream.flush()), write);
         assert_eq!(
-            kind(stream.shutdown(straumr_time::Confirmation::Wait)),
+            kind(stream.shutdown(straumr_host::Confirmation::Wait)),
             close
         );
     }
@@ -567,7 +568,7 @@ impl Yields {
                 cx.waker().wake_by_ref();
                 Poll::Pending
             }
-            Off::Said => straumr_time::come_again(cx),
+            Off::Said => straumr_host::come_again(cx),
             Off::Cut => Poll::Ready(Err(io::ErrorKind::Interrupted.into())),
         }
     }
@@ -603,18 +604,18 @@ fn a_yield_is_no_silence_and_no_trap() {
     for (yields, found) in [(Budget::LIMIT - 1, true), (usize::MAX, false)] {
         let mut stream = stream(Yields(yields, Off::Silent));
         let no_room = stream.write(b"x").unwrap_err();
-        let read = straumr_time::without_waiting(&no_room, || stream.read(&mut [0])).unwrap();
+        let read = straumr_host::without_waiting(&no_room, || stream.read(&mut [0])).unwrap();
         if found {
             assert_eq!(read.unwrap(), 1);
         } else {
-            assert!(straumr_time::is_deferred(&read.unwrap_err()));
+            assert!(straumr_host::is_deferred(&read.unwrap_err()));
         }
     }
     let mut stream = stream(Says(Some(ErrorKind::Interrupted)));
-    assert!(straumr_time::is_deferred(&stream.write(b"x").unwrap_err()));
+    assert!(straumr_host::is_deferred(&stream.write(b"x").unwrap_err()));
     let no_room = stream.waits.no_room();
-    let read = straumr_time::without_waiting(&no_room, || stream.read(&mut [0])).unwrap();
-    assert!(straumr_time::is_deferred(&read.unwrap_err()));
+    let read = straumr_host::without_waiting(&no_room, || stream.read(&mut [0])).unwrap();
+    assert!(straumr_host::is_deferred(&read.unwrap_err()));
 }
 
 /// Also if the time is up already. One that says nothing else still has an end.
@@ -635,7 +636,7 @@ fn a_read_that_was_put_off_is_no_silence_at_the_end() {
 #[test]
 fn a_loss_below_ends_one_read() {
     use io::{ErrorKind, Read};
-    use straumr_time::{is_news_of_loss, read_past_loss, read_until_loss};
+    use straumr_host::{is_news_of_loss, read_past_loss, read_until_loss};
     struct Lost(Arc<straumr_test_support::HandClock>);
     impl AsyncRead for Lost {
         fn poll_read(
@@ -645,7 +646,7 @@ fn a_loss_below_ends_one_read() {
         ) -> Poll<io::Result<usize>> {
             // Each look takes a while.
             self.0.advance(Duration::from_secs(3));
-            straumr_time::say_loss(|| ErrorKind::BrokenPipe.into());
+            straumr_host::say_loss(|| ErrorKind::BrokenPipe.into());
             Poll::Pending
         }
     }
@@ -669,7 +670,7 @@ fn a_loss_below_ends_one_read() {
     let mut stream = stream(Lost(Arc::clone(&hand)));
     stream.clock = hand.handle();
     stream.read_timeout = Timeout::After(Duration::from_secs(5));
-    let mut read = straumr_time::Operation::default();
+    let mut read = straumr_host::Operation::default();
     let (told, loss) = read
         .within(None, || read_until_loss(|| stream.read(&mut [0])))
         .unwrap();
@@ -692,7 +693,7 @@ fn a_loss_below_ends_one_read() {
 fn what_came_by_the_end_is_found_there() {
     let hand = straumr_test_support::HandClock::new();
     let clock = hand.handle();
-    let end = Deadline::after(straumr_time::now(&*clock), Duration::from_secs(1));
+    let end = Deadline::after(straumr_base::time::now(&*clock), Duration::from_secs(1));
     let mut looks = 0;
     let done = wait(
         &Arc::default(),
@@ -717,7 +718,7 @@ fn what_came_by_the_end_is_found_there() {
 fn an_interrupted_write_is_not_made_again_past_the_bar() {
     let hand = straumr_test_support::HandClock::new();
     let clock = hand.handle();
-    let end = Deadline::after(straumr_time::now(&*clock), Duration::from_secs(1));
+    let end = Deadline::after(straumr_base::time::now(&*clock), Duration::from_secs(1));
     let mut calls = 0;
     let done = wait(
         &Arc::default(),
@@ -740,7 +741,7 @@ fn an_interrupted_write_is_not_made_again_past_the_bar() {
 #[test]
 fn output_that_went_on_ends_the_next_wait() {
     use io::{Read, Write};
-    use straumr_time::{Exchanged, Step, exchange};
+    use straumr_host::{Exchanged, Step, exchange};
     struct Quiet;
     impl AsyncRead for Quiet {
         fn poll_read(
@@ -791,15 +792,15 @@ fn output_that_went_on_ends_the_next_wait() {
 fn a_bound_that_bars_writes_bars_no_read() {
     use io::{ErrorKind, Read, Write};
     let clock = Driver::Blocking.clock();
-    let passed = straumr_time::Bound {
-        cutoff: straumr_time::Cutoff::after(clock, Duration::ZERO),
-        write: straumr_time::WritePolicy::HardStop,
-        transport: straumr_time::TransportTimeout::Keep,
+    let passed = straumr_host::Bound {
+        cutoff: straumr_base::time::Cutoff::after(clock, Duration::ZERO),
+        write: straumr_host::WritePolicy::HardStop,
+        transport: straumr_host::TransportTimeout::Keep,
     };
     // budget: fixed: one byte of a test
     let mut stream = stream(futures_lite::io::Cursor::new(vec![42]));
     stream.write_timeout = Timeout::Off;
-    let mut operation = straumr_time::Operation::default();
+    let mut operation = straumr_host::Operation::default();
     let mut byte = [0];
     let read = operation
         .within(Some(passed.clone()), || stream.read(&mut byte))
@@ -837,7 +838,7 @@ fn ready_io_wins_even_with_zero_time_left() {
     assert_eq!(byte, [42]);
     stream.write_all(&byte).unwrap();
     stream.flush().unwrap();
-    stream.shutdown(straumr_time::Confirmation::Wait).unwrap();
+    stream.shutdown(straumr_host::Confirmation::Wait).unwrap();
 }
 
 /// A record of TLS can come in any number of pieces, each of which wakes the reader for nothing.
@@ -902,7 +903,7 @@ fn a_wait_without_a_deadline_yields_after_one_turn() {
     for off in [Off::Silent, Off::Said, Off::Cut] {
         let mut line = stream(Yields(Budget::LIMIT, off));
         let error = line.read(&mut [0]).unwrap_err();
-        assert!(straumr_time::is_deferred(&error));
+        assert!(straumr_host::is_deferred(&error));
         assert_eq!(line.read(&mut [0]).unwrap(), 1);
     }
 }

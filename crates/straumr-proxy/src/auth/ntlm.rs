@@ -5,12 +5,13 @@ use crate::{
     auth::{Exchange, LoginError as Error, LoginPolicy, LoginProvider, LoginScheme, Proof},
 };
 use straumr_base::entropy::{EntropySource, OsRng};
+use straumr_base::time::WallClock;
 use straumr_base::wipe::Zeroizing;
 use straumr_crypto::hash::{
     Digest, Hmac, HmacKey,
     legacy::{Md4, Md5},
 };
-use straumr_time::{SystemClock, WallClock};
+use straumr_host::SystemClock;
 
 type Result<T> = std::result::Result<T, Error>;
 
@@ -198,7 +199,7 @@ impl Exchange for Client {
             self,
             challenge,
             client,
-            straumr_time::unix(self.clock.as_ref()).map(filetime),
+            straumr_base::time::unix(self.clock.as_ref()).map(filetime),
         )?;
         self.state = State::ProofIssued;
         Ok(crate::LoginOutput {

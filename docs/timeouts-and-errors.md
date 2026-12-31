@@ -6,10 +6,10 @@ Rust networking stacks. For the full error contract that binds every crate, see
 
 ## Setting a time limit
 
-Use `straumr_time::Timeout::Off` to turn a timer off. Every
+Use `straumr_base::time::Timeout::Off` to turn a timer off. Every
 `Timeout::After(duration)` is finite, including `Duration::MAX`. A deadline
 beyond the clock's range clamps to its last representable point. A driver
-waits at most `straumr_time::MAX_WAIT` at a time and checks again. A request
+waits at most `straumr_base::time::MAX_WAIT` at a time and checks again. A request
 with no override inherits the client setting. With no separate idle budget
 the server charges idle time to the head deadline.
 
@@ -230,7 +230,7 @@ A TLS stream has no timeout, for its handshake or after it. The caller limits bo
 - On a blocking transport the timeouts of the transport hold for single reads and writes, so a peer
   that sends a little at a time can draw out a handshake. `TlsStream::new` also waits for a
   signer that works elsewhere for as long as it takes. `TlsStream::new_awaiting` leaves that wait to
-  you, and `Readiness::wait_timeout` bounds one. `Readiness::wait_timeout(straumr_time::Timeout::Off)` waits indefinitely for the signer.
+  you, and `Readiness::wait_timeout` bounds one. `Readiness::wait_timeout(straumr_base::time::Timeout::Off)` waits indefinitely for the signer.
 - On an async driver put your timeout around the future of the whole handshake. If that ends it, a
   check by a verifier that blocks [goes on by itself](tls-trust.md#checks-that-hang).
 
@@ -330,7 +330,7 @@ are unavailable. This includes `WebSocket::from_upgraded`.
   stream, if the stream takes part: a `TimedSocket`, also under a blocking `TlsStream`, the
   stream that `blocking::dial` returns, that of a `Reply::takeover` or of
   `tls::Acceptor::accept` in `straumr-server`, and any transport that asks its
-  `straumr_time::TransportWaits` how long it may wait. The read and write timeouts of such a stream
+  `straumr_host::TransportWaits` how long it may wait. The read and write timeouts of such a stream
   are for a call that is to return before that. With `blocking::Untimed`, for example around a bare
   `TcpStream`, the driver can check timers and the opening cutoff only between calls. Give
   it a read timeout and a write timeout, and loop on `read`. The stream of a parked session
@@ -342,7 +342,7 @@ are unavailable. This includes `WebSocket::from_upgraded`.
   the blocking and Tokio drivers accept ordinary peer departure, including a TLS peer that leaves
   without `close_notify`. Until both Closes are through, TLS truncation is an error.
 - When a blocking server stops, one read of a session that took over ends early.
-  `Error::is_timeout` holds for that too, and `straumr_time::is_recalled` on the `io::Error`
+  `Error::is_timeout` holds for that too, and `straumr_host::is_recalled` on the `io::Error`
   tells it from the silence of the peer.
 - On the **Tokio driver**, there is no background task: `recv` drives automatic
   Pongs, Close echoes, and `Keepalive` timers. Split the socket (`split`) so a
@@ -441,7 +441,8 @@ Pass `Timeout::Off` to remove it.
 
 ## Deadlines and clocks
 
-`straumr-time` provides the shared time types:
+Import the shared types from `straumr_base::time`. The system and Tokio clocks,
+blocking timers, waits and socket adapters live in `straumr_host`.
 
 - **`Deadline`** is an optional monotonic end (`Deadline::At`, `Deadline::after`,
   `Deadline::Never`). A bare `Deadline` is meaningful only on one known clock.
@@ -450,8 +451,8 @@ Pass `Timeout::Off` to remove it.
   readings on unrelated timelines.
 - **`Clock`** supplies monotonic timestamps (`now`) and wakeups (`sleep_until`,
   called at most `MAX_WAIT` ahead). Drivers provide defaults:
-  `straumr_time::SystemClock` (OS clock, with one timer thread for the process) for
-  blocking code, and `straumr_time::TokioClock` (with the `tokio` feature) for Tokio. A
+  `straumr_host::SystemClock` (OS clock, with one timer thread for the process) for
+  blocking code, and `straumr_host::TokioClock` (with the `tokio` feature) for Tokio. A
   blocking driver needs a clock whose timers advance while its thread is
   blocked; do not pass a Tokio runtime's clock to a blocking client or session.
 - **`WallClock`** tells the time by the calendar (`unix`, the time since 1970), or that it
@@ -513,7 +514,7 @@ blocking code:
   first; without joint wait support, a peer waiting for the rest of an outgoing
   message before replying stalls both sides.
 
-Wrap the socket in `straumr_time::TimedSocket` (enable `straumr-time` with
+Wrap the socket in `straumr_host::TimedSocket` (enable `straumr-host` with
 `features = ["socket"]`; also re-exported as `straumr_ws::blocking::TimedSocket`):
 
 - It puts the underlying `TcpStream` (or `UnixStream` on Unix) into
@@ -522,18 +523,18 @@ Wrap the socket in `straumr_time::TimedSocket` (enable `straumr-time` with
   every OS. On reads, it checks for input after the deadline passes before
   reporting `WouldBlock`.
 - If a full turn of attempts in a row is interrupted, also before the deadline,
-  `straumr_time::is_deferred` identifies the resulting `Other` error. Return control
+  `straumr_host::is_deferred` identifies the resulting `Other` error. Return control
   and retry on a later turn. Signals that only interrupt the wait for the peer, such as those of
   a profiler, do not count, however many there are. The blocking WebSocket dial stream does the same for
   repeated yields. Use `Error::interruption()` to resume a WebSocket operation. The
   opening of a WebSocket [cannot be resumed](#telling-whether-a-request-may-be-sent-again).
 - When the OS itself reports that the connection timed out and died,
-  `TimedSocket` turns it into `ConnectionAborted` (via `straumr_time::over`), so
+  `TimedSocket` turns it into `ConnectionAborted` (via `straumr_host::over`), so
   callers do not mistake a dead socket for a recoverable timeout.
 - A driver with timers of its own, such as that of `straumr-ws`, can have a call return in
-  time for them, through a `TlsStream` too (`straumr_time::Operation`). The caller's
+  time for them, through a `TlsStream` too (`straumr_host::Operation`). The caller's
   timeout is still there once.
-- It participates in `straumr_time::without_waiting` and `exchange`, allowing a
+- It participates in `straumr_host::without_waiting` and `exchange`, allowing a
   blocking `TlsStream` to check for input when writes have no room and a
   blocking `straumr-ws` `read()` to wait for incoming bytes and send-buffer room
   together.
@@ -551,7 +552,7 @@ Nothing above the socket can find out: not a WebSocket, TLS, or the HTTP client 
 Put the socket into one of these before anything else is done with it, and TLS over that. They
 try again every tenth of a second, and the write fails with `BrokenPipe`:
 
-- On Tokio `straumr_time::UnixStream` (enable `straumr-time` with
+- On Tokio `straumr_host::UnixStream` (enable `straumr-host` with
   `features = ["tokio-socket"]`; also re-exported as `straumr_ws::tokio::UnixStream` and
   `straumr_server::web::runtime::UnixStream`).
 - On async-io `straumr_http::socket::AsyncIoUnixStream`, for a connector of your own on the
@@ -689,7 +690,7 @@ once.
 All of this holds over `https` and through an `https` proxy too. TLS can also find out in a read that
 nothing goes out any more, since it has questions of the peer to answer there. The client takes that for
 a failed write. For other callers an asynchronous `TlsStream` that has lost its output ends its reads soon after
-it finds no more input. One with a limit of its own can read through `straumr_time::ask_past_loss`, as the client does.
+it finds no more input. One with a limit of its own can read through `straumr_host::ask_past_loss`, as the client does.
 
 `straumr-ws` waits as long, on Tokio and on blocking streams:
 
@@ -703,7 +704,7 @@ it finds no more input. One with a limit of its own can read through `straumr_ti
 - `finish` and `shutdown` do not wait for an answer, since nobody would get it. A send fails at once.
 
 A blocking read can only be ended by its stream. So a blocking WebSocket waits only over one that keeps to
-the time: a `TimedSocket`, TLS over that, the stream of `dial`, or any other `straumr_time::BoundedIo`. The driver checks
+the time: a `TimedSocket`, TLS over that, the stream of `dial`, or any other `straumr_host::BoundedIo`. The driver checks
 `bounded()` before waiting, including after an upgrade elsewhere. An `Untimed` stream or a
 parked session of `straumr-server` reports the write failure without another read.
 
@@ -800,9 +801,9 @@ On a blocking stream, a write, flush, or close can be repeated only after
 on Unix a `TimedOut` with a code of the system is a dead connection. Any
 other error ends that direction. Whenever a timeout ends a stream (for example,
 an OS-reported timeout on a dead connection, a polled stream returning
-`TimedOut`, or a write timeout on `TlsStream`), `straumr_time::over` wraps it as
+`TimedOut`, or a write timeout on `TlsStream`), `straumr_host::over` wraps it as
 `io::ErrorKind::ConnectionAborted` with the original timeout in `source()`
-(`straumr_time::ended_by` recovers it).
+(`straumr_host::ended_by` recovers it).
 
 How each crate separates its own time limits from a broken connection:
 
@@ -845,7 +846,7 @@ How each crate separates its own time limits from a broken connection:
   means you can call `drive` again with the same stream and handshake.
   It covers `WouldBlock`, a read that returned `TimedOut` (on Unix not one with a code of the
   system, which is a dead connection), and a read, write or flush that the
-  stream has put off (`straumr_time::is_deferred`), as a `TimedSocket` does after a full turn of
+  stream has put off (`straumr_host::is_deferred`), as a `TimedSocket` does after a full turn of
   interruptions. After the last of these, call `drive` on a later turn and not at once. A write or
   flush that returns `TimedOut` ends the handshake.
 - **`straumr-sftp`** reports `Error::TimedOut { limit, failure }` with

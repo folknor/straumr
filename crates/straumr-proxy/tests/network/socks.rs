@@ -254,7 +254,7 @@ fn a_socks_refusal_survives_another_route_opening() {
     let routes = routes.map(|url| Route::Proxy(Proxy::parse(url).unwrap()));
     let connector =
         ProxyConnector::new_with_clock(Resolver::routes(routes.to_vec()), clock.handle())
-            .with_timeout(straumr_time::Timeout::After(Duration::from_secs(2)))
+            .with_timeout(straumr_base::time::Timeout::After(Duration::from_secs(2)))
             .with_network(Arc::<Fake>::clone(&fake) as Arc<dyn Network>);
     let target = origin();
     let mut connect = Box::pin(connector.connect(&target));

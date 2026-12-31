@@ -44,13 +44,13 @@ self.client.transfer
 }
         /// End the session if it still has something to send, or to wait for,
         /// when `timeout` from now has passed on its clock. This replaces the
-        /// deadline set before, and `straumr_time::Timeout::Off` removes it. It holds on top
+        /// deadline set before, and `straumr_base::time::Timeout::Off` removes it. It holds on top
         /// of the idle timeout. It cannot interrupt a local reader or writer
         /// that blocks, and a session that nobody uses does not notice it.
         ///
         /// A deadline kept elsewhere cannot be passed on exactly: the time
         /// between reading what is left of it and this call is added to it.
-        pub fn set_deadline(&mut self, timeout: impl Into<straumr_time::Timeout>) {
+        pub fn set_deadline(&mut self, timeout: impl Into<straumr_base::time::Timeout>) {
             self.client.set_deadline(timeout);
         }
 

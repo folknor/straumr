@@ -15,7 +15,7 @@ use crate::{
     web::runtime::Tokio,
 };
 use std::sync::Arc;
-use straumr_time::{Clock, Deadline, Reading};
+use straumr_base::time::{Clock, Deadline, Reading};
 
 #[derive(Clone)]
 pub(crate) struct Limits(Arc<Bounds>);
@@ -59,7 +59,7 @@ impl Limits {
         self.0.total
     }
     pub fn budget(&self) -> Result<(Reading, Deadline), Cancelled> {
-        self.sample(|| straumr_time::now(self.clock().as_ref()))
+        self.sample(|| straumr_base::time::now(self.clock().as_ref()))
     }
     pub fn sample(&self, now: impl FnOnce() -> Reading) -> Result<(Reading, Deadline), Cancelled> {
         if let Some(reason) = self.0.ended.get() {
@@ -264,13 +264,13 @@ impl Life {
     pub fn until(
         &self,
         crate::time::Wait(local, budget): crate::time::Wait,
-    ) -> crate::time::Transfer<(straumr_time::Remaining, Deadline)> {
+    ) -> crate::time::Transfer<(straumr_base::time::Remaining, Deadline)> {
         let (now, end) = self.budget()?;
         let end = local.earlier(end).expect("one connection clock");
         Ok((crate::time::left(end, now, budget)?, end))
     }
     pub fn time(&self) -> Reading {
-        straumr_time::now(self.limits().clock().as_ref())
+        straumr_base::time::now(self.limits().clock().as_ref())
     }
     pub fn alive(&self) -> Result<(), Cancelled> {
         #[cfg(all(test, feature = "web"))]
@@ -529,7 +529,7 @@ impl Drop for Guard<'_> {
 impl Default for Life {
     fn default() -> Self {
         let cfg = TransportConfig {
-            connection_timeout: straumr_time::Timeout::Off,
+            connection_timeout: straumr_base::time::Timeout::Off,
             ..Default::default()
         };
         Self::own(

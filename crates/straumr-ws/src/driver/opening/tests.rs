@@ -56,7 +56,7 @@ fn an_opening_is_judged_by_the_end_it_asked_for() {
     }
     for (passes, sent) in [(SECOND * 2, true), (SECOND * 9, false)] {
         let clock = straumr_test_support::HandClock::new();
-        let whole = straumr_time::Cutoff::after(clock.handle(), SECOND * 9);
+        let whole = straumr_base::time::Cutoff::after(clock.handle(), SECOND * 9);
         let first = Deadline::after(clock.time(), SECOND);
         let mut session = Session::opening(Moves { first, sent: 0 }, whole.end());
         let stream = Takes(clock, 0, passes);

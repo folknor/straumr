@@ -66,8 +66,8 @@ pub use ssh::{
 pub use straumr_base::WithCauses;
 /// For `entropy::EntropySource`, which [`SessionOptions::entropy`] takes.
 pub use straumr_base::entropy;
+pub use straumr_base::time::{Clock, Sleep};
 pub use straumr_host::ProcessId;
-pub use straumr_time::{Clock, Sleep};
 pub use text::ForeignText;
 pub use types::{
     ChunkSize, DirEntry, LimitNegotiation, SessionOptions, SessionTimeout, TransferLimits,

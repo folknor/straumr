@@ -7,7 +7,7 @@ use crate::work::Retention;
 pub(super) struct Reading {
     retention: Retention,
     result: std::result::Result<Option<Arc<Snapshot>>, Arc<Error>>,
-    ttl: straumr_time::Timeout,
+    ttl: straumr_base::time::Timeout,
 }
 
 impl Resolver {
@@ -29,13 +29,13 @@ impl Resolver {
         // anything when it is dropped: ask for these settings, for one.
         let mut expired = None;
         let entry = {
-            let now = straumr_time::now(self.0.clock.as_ref());
+            let now = straumr_base::time::now(self.0.clock.as_ref());
             let mut read = read.lock();
             if read.done().is_some_and(|(at, reading)| {
                 reading.retention == Retention::Retry
                     || now
                         .saturating_duration_since(at)
-                        .is_none_or(|age| reading.ttl <= straumr_time::Timeout::After(age))
+                        .is_none_or(|age| reading.ttl <= straumr_base::time::Timeout::After(age))
             }) {
                 expired = Some(std::mem::take(&mut *read));
             }

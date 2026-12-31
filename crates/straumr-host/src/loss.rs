@@ -1,12 +1,14 @@
 //! Who ends the wait for input once a stream can send nothing any more.
 use crate::{Asked, ask, is_news_of_loss};
 #[cfg(test)]
-use crate::{apart, news_of_loss, repoll};
+use crate::{apart, news_of_loss};
 use std::{
     io,
     task::{Context, Poll},
     time::Duration,
 };
+#[cfg(test)]
+use straumr_base::time::repoll;
 use straumr_base::{
     ambient::{listen, listener},
     panics::discard,
@@ -42,7 +44,7 @@ pub const LAST_ANSWER_TIME: Duration = crate::tuning::LAST_ANSWER_TIME;
 /// [`BoundedIo`](crate::BoundedIo). Before that there is [`read_until_loss`].
 ///
 /// ```
-/// use straumr_time::{read_past_loss, say_loss, waits_past_loss};
+/// use straumr_host::{read_past_loss, say_loss, waits_past_loss};
 /// use std::{io::ErrorKind, task::Poll};
 ///
 /// let (read, lost) = read_past_loss(|| {
@@ -74,7 +76,7 @@ pub fn read_until_loss<T>(read: impl FnOnce() -> T) -> (T, Option<io::Error>) {
 /// as an alert of the peer. So nothing is said beside that.
 ///
 /// ```
-/// use straumr_time::{Asked, ask_past_loss, say_loss};
+/// use straumr_host::{Asked, ask_past_loss, say_loss};
 /// use std::{io::{self, ErrorKind}, task::{Context, Poll, Waker}};
 ///
 /// let mut cx = Context::from_waker(Waker::noop());

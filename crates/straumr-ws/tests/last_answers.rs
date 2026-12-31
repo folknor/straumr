@@ -10,8 +10,8 @@ use std::{
     thread,
     time::Instant,
 };
+use straumr_host::{BoundedIo, LAST_ANSWER_TIME};
 use straumr_test_support::{patience, watched};
-use straumr_time::{BoundedIo, LAST_ANSWER_TIME};
 use straumr_tls::{TlsStream, tls::Connection as Session};
 use straumr_ws::{
     ClientHandshake, CloseCode, Connection, Error, Message,
@@ -228,7 +228,7 @@ fn a_blocking_opening_hears_a_late_refusal() {
         let (ws, _) = blocking::dial(&url, &handshake, &dialer).unwrap();
         let mut near = ws.into_inner();
         let mut far = straumr_test_support::joined("the peer", patience(), peer);
-        near.shutdown(straumr_time::Confirmation::Wait).unwrap();
+        near.shutdown(straumr_host::Confirmation::Wait).unwrap();
         let before = clock.mark();
         let peer = thread::spawn(move || {
             clock.sleep_after(Some(before)).unwrap();
@@ -244,9 +244,9 @@ fn a_blocking_opening_hears_a_late_refusal() {
             "a.example",
             "/",
             &handshake,
-            &straumr_time::Cutoff::after(
-                std::sync::Arc::clone(straumr_time::SystemClock::shared()),
-                straumr_time::Timeout::Off,
+            &straumr_base::time::Cutoff::after(
+                std::sync::Arc::clone(straumr_host::SystemClock::shared()),
+                straumr_base::time::Timeout::Off,
             ),
         )
         .unwrap_err();

@@ -54,7 +54,10 @@ fn a_body_whose_thread_cannot_be_started_is_a_503() {
     app.max_workers(1);
     let (tx, events) = std::sync::mpsc::sync_channel(16);
     let sink = EventSink::new(tx);
-    let threads = Threads::of_server(straumr_time::Timeout::After(Duration::ZERO), sink.weak());
+    let threads = Threads::of_server(
+        straumr_base::time::Timeout::After(Duration::ZERO),
+        sink.weak(),
+    );
     threads.set_barren(true);
     let later = threads.clone();
     app.route(Method::GET, "/:nth", BodyLimit(0), move |req| {
@@ -71,7 +74,7 @@ fn a_body_whose_thread_cannot_be_started_is_a_503() {
         &mut bytes,
         Life::own(
             &Default::default(),
-            straumr_time::Reading::system(),
+            straumr_base::time::Reading::system(),
             Whose {
                 events: sink.weak(),
                 ..Default::default()
@@ -152,7 +155,7 @@ fn web_driver_a_late_success_is_still_silence() {
         }
     }
     let cfg = Config {
-        silence: straumr_time::Timeout::After(Duration::from_secs(1)),
+        silence: straumr_base::time::Timeout::After(Duration::from_secs(1)),
         ..Config::default()
     };
     let mut transport = cfg.transport.clone();
@@ -193,8 +196,10 @@ fn web_driver_a_late_heartbeat_is_still_silence() {
     }
     for (takes, beats) in [(vec![1, 0], true), (vec![1, 4], false), (vec![5], false)] {
         let cfg = Config {
-            silence: straumr_time::Timeout::After(SECOND * 5),
-            heartbeat: straumr_time::Timeout::After(crate::NonZeroDuration::new(SECOND).unwrap()),
+            silence: straumr_base::time::Timeout::After(SECOND * 5),
+            heartbeat: straumr_base::time::Timeout::After(
+                crate::NonZeroDuration::new(SECOND).unwrap(),
+            ),
             ..Config::default()
         };
         let mut transport = cfg.transport.clone();

@@ -1,5 +1,5 @@
 use super::*;
-use straumr_time::Timeout;
+use straumr_base::time::Timeout;
 
 /// The callers know at once. The peer is told after them and gets a moment to
 /// read it. A request whose caller was told that it was not sent is not sent.
@@ -7,7 +7,7 @@ use straumr_time::Timeout;
 fn a_connection_that_fails_tells_the_peer_why() {
     // The first turn writes nothing, or everything, before the fault comes.
     for written in [false, true] {
-        let (mut p, mut call) = pumped(h2, straumr_time::Timeout::Off, Body::bytes("abc"));
+        let (mut p, mut call) = pumped(h2, straumr_base::time::Timeout::Off, Body::bytes("abc"));
         p.script.0.lock().unwrap().writes = written;
         p.push(&SETTINGS);
         p.run();
@@ -350,7 +350,7 @@ fn a_request_that_comes_between_two_looks_waits_for_the_proxy_too() {
     let (mut w, first) = wired(|cfg, _, _| http1::H1Engine::new(cfg, Some(hook(&asked))));
     let mut cx = Context::from_waker(Waker::noop());
     let clock: Arc<dyn Clock> = straumr_test_support::HandClock::new();
-    let now = straumr_time::now(clock.as_ref());
+    let now = straumr_base::time::now(clock.as_ref());
     let (ready, _) = w.work.session.poll_next(&mut cx, &clock);
     let end = Deadline::after(now, Duration::from_secs(5));
     let _call = w.queue(first, end, Body::empty());

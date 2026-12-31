@@ -90,7 +90,7 @@ fn parking_again_and_again_leaves_one_timer() {
     )
     .unwrap();
     let (_client, socket) = pair();
-    let late = until(straumr_time::Reading::system() + Duration::from_secs(3600));
+    let late = until(straumr_base::time::Reading::system() + Duration::from_secs(3600));
     for _ in 0..100 {
         poller.park(
             crate::test_key(1, 0),

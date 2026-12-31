@@ -50,7 +50,6 @@ packages = [
     "straumr-test-tls",
     "straumr-test-wait",
     "straumr-test-ws",
-    "straumr-time",
     "straumr-tls",
     "straumr-ws",
     "straumr-ws-fuzz",
@@ -73,7 +72,7 @@ features = [
     "straumr-server/stub",
     "straumr-sftp/tokio",
     "straumr-test-support/tokio", "straumr-test-support/observer", "straumr-test-wait/tokio",
-    "straumr-time/dns", "straumr-time/socket", "straumr-time/tcp", "straumr-time/tokio", "straumr-time/stream", "straumr-time/tokio-socket",
+    "straumr-host/dns", "straumr-host/socket", "straumr-host/tcp", "straumr-host/tokio-process", "straumr-host/stream", "straumr-host/tokio-socket",
     "straumr-tls/ureq",
     "straumr-tls/webpki-roots", "straumr-tls/native-roots",
     "straumr-tls/system-trust", "straumr-tls/tokio",
@@ -113,7 +112,6 @@ packages = [
     "straumr-test-tls",
     "straumr-test-wait",
     "straumr-test-ws",
-    "straumr-time",
     "straumr-tls",
     "straumr-ws",
     "straumr-ws-fuzz",
@@ -136,7 +134,7 @@ features = [
     "straumr-server/stub",
     "straumr-sftp/tokio",
     "straumr-test-support/tokio", "straumr-test-support/observer", "straumr-test-wait/tokio",
-    "straumr-time/dns", "straumr-time/socket", "straumr-time/tcp", "straumr-time/tokio", "straumr-time/stream", "straumr-time/tokio-socket",
+    "straumr-host/dns", "straumr-host/socket", "straumr-host/tcp", "straumr-host/tokio-process", "straumr-host/stream", "straumr-host/tokio-socket",
     "straumr-tls/ureq",
     "straumr-tls/webpki-roots", "straumr-tls/native-roots",
     "straumr-tls/system-trust", "straumr-tls/tokio",
@@ -668,6 +666,14 @@ packages = ["straumr-http"]
 features = ["blocking", "connector"]
 no_default_features = true
 
+# Production engines only use base. Tests can use the host through test support.
+[[dependency_rule]]
+name = "http-core-without-host"
+sweep = "all"
+from = "straumr-http-core"
+forbid = "straumr-host"
+kinds = ["normal", "build"]
+
 # SSH handles the cryptography, including when all SFTP drivers are enabled. For this rule and the
 # next, `scripts/tests/test_checks.py` has dependencies that they must reject.
 [[dependency_rule]]
@@ -739,7 +745,6 @@ packages = [
     "straumr-proxy",
     "straumr-server",
     "straumr-sftp",
-    "straumr-time",
     "straumr-tls",
     "straumr-ws",
 ]
@@ -747,7 +752,7 @@ features = [
     "blocking", "client", "compression", "connector", "dial", "dns", "entropy", "extract", "files", "form", "futures-io",
     "high-level-client", "http-connector", "json", "legacy-digests", "log",
     "multipart", "native-roots", "observer", "pac", "process", "public-suffix", "socket", "stream", "stub",
-    "system-trust", "tcp", "tls", "tokio", "tokio-socket", "ureq", "web", "webpki-roots",
+    "system-trust", "tcp", "tls", "tokio", "tokio-process", "tokio-socket", "ureq", "web", "webpki-roots",
 ]
 
 # The shape the script benches build (brokkr.d/benches.toml), with the CPU
@@ -802,7 +807,6 @@ packages = [
     "straumr-test-tls",
     "straumr-test-wait",
     "straumr-test-ws",
-    "straumr-time",
     "straumr-tls",
     "straumr-ws",
     "straumr-ws-fuzz",
@@ -825,7 +829,7 @@ features = [
     "straumr-server/stub",
     "straumr-sftp/tokio",
     "straumr-test-support/tokio", "straumr-test-support/observer", "straumr-test-wait/tokio",
-    "straumr-time/dns", "straumr-time/socket", "straumr-time/tcp", "straumr-time/tokio", "straumr-time/stream", "straumr-time/tokio-socket",
+    "straumr-host/dns", "straumr-host/socket", "straumr-host/tcp", "straumr-host/tokio-process", "straumr-host/stream", "straumr-host/tokio-socket",
     "straumr-tls/ureq",
     "straumr-tls/webpki-roots", "straumr-tls/native-roots",
     "straumr-tls/system-trust", "straumr-tls/tokio",
@@ -872,7 +876,6 @@ packages = [
     "straumr-test-tls",
     "straumr-test-wait",
     "straumr-test-ws",
-    "straumr-time",
     "straumr-tls",
     "straumr-ws",
     "straumr-ws-fuzz",
@@ -895,7 +898,7 @@ features = [
     "straumr-server/stub",
     "straumr-sftp/tokio",
     "straumr-test-support/tokio", "straumr-test-support/observer", "straumr-test-wait/tokio",
-    "straumr-time/dns", "straumr-time/socket", "straumr-time/tcp", "straumr-time/tokio", "straumr-time/stream", "straumr-time/tokio-socket",
+    "straumr-host/dns", "straumr-host/socket", "straumr-host/tcp", "straumr-host/tokio-process", "straumr-host/stream", "straumr-host/tokio-socket",
     "straumr-tls/ureq",
     "straumr-tls/webpki-roots", "straumr-tls/native-roots",
     "straumr-tls/system-trust", "straumr-tls/tokio",
@@ -1002,7 +1005,7 @@ paths = ["crates/**/*.rs", "devtools/**/*.rs"]
 region = "code"
 multiline = true
 allow_marker = "// held-peer"
-message = "use straumr_test_support::Peer in tests and straumr_time::TimedSocket elsewhere; docs/lints.md has the exceptions"
+message = "use straumr_test_support::Peer in tests and straumr_host::TimedSocket elsewhere; docs/lints.md has the exceptions"
 
 [[textlint]]
 name = "test-peer-resolution"
@@ -1047,13 +1050,15 @@ paths = ["crates/*/src/**/*.rs"]
 exclude = ["crates/straumr-diagnostics/src/lib.rs"]
 message = "route library diagnostics through straumr-diagnostics"
 
-# The engines return their errors, and only the driver knows whether one is about a peer.
+# Reaping must still make progress if the timer keeper fails or a waker blocks it.
 [[textlint]]
-name = "http-core-reports-nothing"
-pattern = '\bstraumr-diagnostics\b'
+name = "reaper-without-keeper"
+pattern = '\b(?:SystemClock|SystemSleep|BlockingClock|Sleeper|Timer|TIMERS)\b|\bsystem\s*::'
+paths = ["crates/straumr-host/src/process.rs", "crates/straumr-host/src/process/**/*.rs"]
 require_live_paths = true
-paths = ["crates/straumr-http-core/Cargo.toml"]
-message = "return the error, and let the driver of the engine report it"
+region = "code"
+test_code = "skip"
+message = "keep child supervision independent of the system timer thread"
 
 # Whoever looks at a process sees by the name which threads are ours and what each is for, and
 # a thread that the system refuses is one event, whichever crate asked for it. The threads of
@@ -1100,7 +1105,7 @@ message = "use contain, discard, run_both or to_each of straumr_base::panics, or
 name = "cutoff-engine"
 pattern = '\bCutoff\s*::\s*from_engine\b'
 paths = ["crates/*/src/**/*.rs"]
-exclude = ["crates/straumr-time/src/clock.rs", "crates/straumr-http/src/session/http1.rs", "crates/straumr-ws/src/blocking.rs", "crates/straumr-ws/src/blocking/handshake.rs"]
+exclude = ["crates/straumr-base/src/time/clock.rs", "crates/straumr-http/src/session/http1.rs", "crates/straumr-ws/src/blocking.rs", "crates/straumr-ws/src/blocking/handshake.rs"]
 region = "code"
 test_code = "skip"
 message = "derive a Cutoff from the caller's cutoff or a timeout, pairing raw deadlines only at timestamp-fed engines"
@@ -1111,10 +1116,10 @@ pattern = '\.\s*wake_by_ref\s*\(\s*\)'
 except = ['\bself(?:\.wakes)?\.wake_by_ref\(\)']
 require_live_paths = true
 paths = ["crates/*/src/**/*.rs"]
-exclude = ["crates/straumr-base/src/wakers.rs", "crates/straumr-time/src/context.rs", "crates/straumr-family-tests/src/**", "crates/straumr-test-*/src/**"]
+exclude = ["crates/straumr-base/src/wakers.rs", "crates/straumr-base/src/time/mod.rs", "crates/straumr-family-tests/src/**", "crates/straumr-test-*/src/**"]
 region = "code"
 test_code = "skip"
-message = "use straumr_time::repoll for executor callbacks"
+message = "use straumr_base::time::repoll for executor callbacks"
 
 # `Waker::wake` drops the waker while it unwinds from a panic of it, and if the drop panics as
 # well the process ends. What is excepted wakes a type of our own, or a task of our own.
@@ -1289,11 +1294,11 @@ pattern = '(?:\.\s*|\b(?:Wall)?Clock\s*::\s*)(?:now|unix|keeps_system_time|sleep
 except = ['\b(?:self|clocks|hall|io|link|outbox|stop(?:\(\))?|wire|conn|timer|transport|watch|sleeper|steps|again|monotonic|0|1)\.now\(', '\b(?:time|self)\.unix\(', '\bSystemClock\.(?:now|sleep_until)\(']
 require_live_paths = true
 paths = ["crates/*/src/**/*.rs"]
-exclude = ["crates/straumr-time/src/clock.rs", "crates/straumr-family-tests/src/**", "crates/straumr-test-*/src/**"]
+exclude = ["crates/straumr-base/src/time/clock.rs", "crates/straumr-family-tests/src/**", "crates/straumr-test-*/src/**"]
 region = "code"
 multiline = true
 test_code = "skip"
-message = "call now, unix, keeps_system_time or sleep_until of straumr_time so debug builds check that no lock is held"
+message = "call now, unix, keeps_system_time or Arm::new of straumr_base::time so debug builds check that no lock is held"
 
 # Whoever is given a clock keeps to it, or a test that moves the time by hand waits for the
 # system's as well. What has to go by the system's time says why.
@@ -1312,7 +1317,7 @@ allow_marker_above = 1
 message = "ask the clock that was injected, or say with // real-time: on the line above why it has to be the system's"
 
 # The same for a wait with a limit. One by the clock that was injected is a Sleeper, a Cutoff or an
-# Alarm of straumr_time and needs no reason: a cap by the system's time in one is a read, which the rule
+# Alarm of straumr_base::time and needs no reason: a cap by the system's time in one is a read, which the rule
 # above finds. A sleep or timeout is called by its path, so an import of one is found as well, and nobody takes a
 # method or function of ours for it. Whoever calls `sockets::wait` waits in steps, as that says.
 [[textlint]]
@@ -1338,7 +1343,7 @@ multiline = true
 test_code = "skip"
 allow_marker = "// real-time:"
 allow_marker_above = 1
-message = "wait by the clock that was injected, with a Sleeper of straumr_time, or say with // real-time: on the line above why it has to be the system's"
+message = "wait by the clock that was injected, with a Sleeper of straumr_host, or say with // real-time: on the line above why it has to be the system's"
 
 # Inheritance wraps Timeout. Socket adapters take Timeout as well.
 [[textlint]]
@@ -1360,19 +1365,19 @@ pattern = '\bimpl\b[^{;]*\b(?:Clock|WallClock)\s+for\b'
 except = ['\bboa_engine::context::Clock for\b']
 require_live_paths = true
 paths = ["crates/*/src/**/*.rs"]
-exclude = ["crates/straumr-family-tests/src/**", "crates/straumr-test-*/src/**", "crates/straumr-time/src/**"]
+exclude = ["crates/straumr-family-tests/src/**", "crates/straumr-test-*/src/**", "crates/straumr-host/src/system.rs", "crates/straumr-host/src/clock.rs"]
 region = "code"
 test_code = "skip"
-message = "use SystemClock or TokioClock of straumr_time"
+message = "use SystemClock or TokioClock of straumr_host"
 
 # One clock that is moved by hand, too. A test that needs something that it cannot do has a clock
-# of its own, and says what that is. The tests of straumr-time are about clocks.
+# of its own, and says what that is. The tests of straumr-host are about clocks.
 [[textlint]]
 name = "test-clock-owner"
 pattern = '\bimpl\b[^{;]*\b(?:Clock|WallClock)\s+for\b'
 require_live_paths = true
 paths = ["crates/*/src/**/*.rs", "crates/*/tests/**/*.rs"]
-exclude = ["crates/straumr-test-support/src/**", "crates/straumr-time/src/**"]
+exclude = ["crates/straumr-test-support/src/**", "crates/straumr-host/src/**", "crates/straumr-base/src/time/**"]
 region = "code"
 test_code = "only"
 allow_marker = "// own clock:"
@@ -1914,11 +1919,11 @@ test_code = "skip"
 message = "Leave panic payload disposal to panics::contain"
 
 [[textlint]]
-name = "time-tuning-owner"
+name = "host-tuning-owner"
 pattern = '\bDuration::from_(?:secs|millis|micros)\(\d|\bconst \w+: (?:u8|usize) = (?:\d|if cfg!)'
 require_live_paths = true
-paths = ["crates/straumr-time/src/**/*.rs"]
-exclude = ["crates/straumr-time/src/tuning.rs"]
+paths = ["crates/straumr-host/src/**/*.rs"]
+exclude = ["crates/straumr-host/src/tuning.rs"]
 region = "code"
 test_code = "skip"
 message = "name wait choices and OS bounds in tuning.rs"

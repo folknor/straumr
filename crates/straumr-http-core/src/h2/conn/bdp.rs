@@ -30,7 +30,7 @@
 use super::OutputEnd;
 use crate::tuning::{FIRST_SAMPLE_DELAY, LONGEST_SAMPLE_DELAY};
 use std::time::Duration;
-use straumr_time::Reading;
+use straumr_base::time::Reading;
 
 #[derive(Debug)]
 pub(super) struct Bdp {

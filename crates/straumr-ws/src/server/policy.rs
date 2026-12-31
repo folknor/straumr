@@ -229,7 +229,7 @@ impl AcceptPolicy {
     /// # let _ = policy;
     /// ```
     #[must_use]
-    pub fn with_write_timeout(mut self, timeout: straumr_time::Timeout) -> Self {
+    pub fn with_write_timeout(mut self, timeout: straumr_base::time::Timeout) -> Self {
         self.settings.write_timeout = timeout;
         self
     }

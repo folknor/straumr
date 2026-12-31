@@ -47,7 +47,7 @@ pub(crate) type Job = Box<dyn FnOnce() + Send>;
 pub struct Threads(Arc<Pool>);
 struct Pool {
     host: crate::clock::HostTime,
-    idle_timeout: straumr_time::Timeout,
+    idle_timeout: straumr_base::time::Timeout,
     spare: SpareLock<Idle>,
     ids: AtomicU64,
     /// Those of the server whose threads these are. The process-wide default has none.
@@ -74,7 +74,7 @@ impl Idle {
         // real-time: see `Threads::rest`.
         if self.workers[last]
             .until
-            .passed(straumr_time::TimeBase::System.reading(now))?
+            .passed(straumr_base::time::TimeBase::System.reading(now))?
         {
             return None;
         }
@@ -108,7 +108,7 @@ struct Work {
 impl Default for Threads {
     /// New ones, which end after ten idle seconds.
     fn default() -> Self {
-        Self::new(straumr_time::Timeout::After(
+        Self::new(straumr_base::time::Timeout::After(
             crate::tuning::DEFAULT_WORKER_IDLE_TIMEOUT,
         ))
     }
@@ -118,11 +118,11 @@ impl Threads {
     /// [`ListenerEvent::NoThread`](crate::ListenerEvent::NoThread) tells of them, since they are
     /// no server's.
     #[cfg(feature = "web")]
-    pub fn new(idle_timeout: straumr_time::Timeout) -> Self {
+    pub fn new(idle_timeout: straumr_base::time::Timeout) -> Self {
         Self::of_server(idle_timeout, WeakSink::default())
     }
     /// The server hears if the system gives it no threads.
-    pub(crate) fn of_server(idle_timeout: straumr_time::Timeout, events: WeakSink) -> Self {
+    pub(crate) fn of_server(idle_timeout: straumr_base::time::Timeout, events: WeakSink) -> Self {
         Self(Arc::new(Pool {
             host: Default::default(),
             idle_timeout,
@@ -175,7 +175,7 @@ impl Threads {
         let mut spare = self.spare();
         // real-time: servers with clocks of their own can share the threads.
         let until = Deadline::after(
-            straumr_time::TimeBase::System.reading(self.0.host.host_time()),
+            straumr_base::time::TimeBase::System.reading(self.0.host.host_time()),
             self.0.idle_timeout,
         );
         // The deadline lives here. One outstanding notice suffices until the
@@ -294,12 +294,12 @@ impl Threads {
         loop {
             // real-time: see `rest`.
             let next = match until
-                .step(straumr_time::TimeBase::System.reading(host.host_time()))
+                .step(straumr_base::time::TimeBase::System.reading(host.host_time()))
                 .expect("one server clock")
             {
-                straumr_time::Remaining::Unlimited => jobs.recv().map_err(Into::into),
+                straumr_base::time::Remaining::Unlimited => jobs.recv().map_err(Into::into),
                 // real-time: as above.
-                straumr_time::Remaining::For(step) => jobs.recv_timeout(step),
+                straumr_base::time::Remaining::For(step) => jobs.recv_timeout(step),
             };
             match next {
                 Ok(Message::Run(Work {
@@ -328,7 +328,7 @@ impl Threads {
                     until = spare.workers[at].until;
                     // real-time: see `rest`.
                     if until
-                        .passed(straumr_time::TimeBase::System.reading(host.host_time()))
+                        .passed(straumr_base::time::TimeBase::System.reading(host.host_time()))
                         .expect("one server clock")
                     {
                         spare.workers.remove(at);

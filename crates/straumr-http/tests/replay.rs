@@ -110,7 +110,7 @@ impl Origin {
     fn config(&self) -> Config {
         Config {
             connector: Arc::new(Counted(Arc::clone(&self.dials))),
-            total_timeout: straumr_time::Timeout::After(patience()),
+            total_timeout: straumr_base::time::Timeout::After(patience()),
             replay: Replay::StaleConnection,
             ..Config::default()
         }
@@ -319,15 +319,15 @@ fn a_second_attempt_that_fails_is_the_last() {
             ]);
             let client = BlockingClient::try_new(Config {
                 clock: Some(clock.handle()),
-                total_timeout: straumr_time::Timeout::After(HEAD * 2),
+                total_timeout: straumr_base::time::Timeout::After(HEAD * 2),
                 ..origin.config()
             })
             .unwrap();
             warm(&client, &origin.url);
             let mut request = client.get(&origin.url);
             if silent {
-                request =
-                    request.edit(|r| r.head_timeout = Some(straumr_time::Timeout::After(HEAD)));
+                request = request
+                    .edit(|r| r.head_timeout = Some(straumr_base::time::Timeout::After(HEAD)));
             }
             let error = request.send().err().unwrap();
             assert_eq!(error.kind() == ErrorKind::HeadTimeout, silent);
@@ -596,7 +596,7 @@ fn both_attempts_share_one_total() {
     let error = runtime.block_on(async {
         let client = Client::try_tokio(Config {
             clock: Some(clock.handle()),
-            total_timeout: straumr_time::Timeout::After(SHARE * 2 - Duration::from_secs(1)),
+            total_timeout: straumr_base::time::Timeout::After(SHARE * 2 - Duration::from_secs(1)),
             ..origin.config()
         })
         .unwrap();
@@ -624,7 +624,7 @@ fn a_probed_empty_reader_is_not_retried_on_a_stale_connection() {
     });
     let client = BlockingClient::try_new(Config {
         replay: Replay::StaleConnection,
-        total_timeout: straumr_time::Timeout::After(patience()),
+        total_timeout: straumr_base::time::Timeout::After(patience()),
         ..Config::default()
     })
     .unwrap();

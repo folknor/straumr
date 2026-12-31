@@ -17,8 +17,9 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use straumr_time::{
-    BoundedIo, Clock, TransportWaits,
+use straumr_base::time::Clock;
+use straumr_host::{
+    BoundedIo, TransportWaits,
     sockets::{at_once, write_failed},
 };
 use straumr_tls::{
@@ -105,10 +106,10 @@ impl Wire {
     }
 
     /// What a stop leaves the connection. Nothing goes on after that.
-    fn remaining(&self) -> Transfer<straumr_time::Remaining> {
+    fn remaining(&self) -> Transfer<straumr_base::time::Remaining> {
         match &self.slot {
             Some(slot) => Ok(slot.remaining()?),
-            None => Ok(straumr_time::Remaining::Unlimited),
+            None => Ok(straumr_base::time::Remaining::Unlimited),
         }
     }
 
@@ -120,11 +121,11 @@ impl Wire {
         }
         let left = left(
             self.read_end,
-            straumr_time::now(self.clock.as_ref()),
+            straumr_base::time::now(self.clock.as_ref()),
             Budget::Handshake,
         );
         let left = left.map_err(|e| self.signal(e, ErrorKind::WouldBlock))?;
-        Ok(left.min(drain).capped(straumr_time::MAX_WAIT))
+        Ok(left.min(drain).capped(straumr_base::time::MAX_WAIT))
     }
 
     /// Wait for the signer and for the peer at once, for a while. Nothing shuts the
@@ -135,7 +136,7 @@ impl Wire {
         signer: &SignerWait<'_>,
         buf: Option<SignerInput<'_>>,
     ) -> io::Result<Awaited> {
-        let mut step = straumr_time::wait_step(self.may_wait()?).min(self.step());
+        let mut step = straumr_base::time::wait_step(self.may_wait()?).min(self.step());
         if let SignerWait::Pause(length) = signer {
             step = step.min(*length);
         }
@@ -193,7 +194,7 @@ impl Wire {
         if self.slot.is_some() {
             endpoint::SAMPLE
         } else {
-            crate::clock::look(&*self.clock).capped(straumr_time::MAX_WAIT)
+            crate::clock::look(&*self.clock).capped(straumr_base::time::MAX_WAIT)
         }
     }
 
@@ -215,7 +216,7 @@ impl Wire {
             } else {
                 direction
             };
-            Ok(left(end, straumr_time::now(self.clock.as_ref()), limit)?.min(drain))
+            Ok(left(end, straumr_base::time::now(self.clock.as_ref()), limit)?.min(drain))
         };
         let steps = || match slice {
             // real-time: so is the slice.
@@ -274,7 +275,7 @@ impl Read for Wire {
                 endpoint::READABLE,
                 (self.read_end, Budget::TlsRead),
                 self.slice,
-                crate::clock::look(&*self.clock).capped(straumr_time::MAX_WAIT),
+                crate::clock::look(&*self.clock).capped(straumr_base::time::MAX_WAIT),
                 Self::called_back,
                 || (&*self.socket).read(buf),
             )?,
@@ -301,7 +302,7 @@ impl Write for Wire {
         let n = self.put(buf)?;
         if let Some((pace, end)) = &mut self.pace {
             if pace.moved(n) {
-                pace.watch(true, straumr_time::now(self.clock.as_ref()));
+                pace.watch(true, straumr_base::time::now(self.clock.as_ref()));
             }
             self.write_end = pace.end().earlier(*end).expect("one connection clock");
         }
@@ -371,7 +372,7 @@ pub(crate) struct Channel {
 /// attempt.
 ///
 /// A driver with timers of its own, such as the blocking WebSocket of `straumr-ws`, can have a call
-/// return for them (`straumr_time::Operation`), and needs no timeout here. If this stream was given
+/// return for them (`straumr_host::Operation`), and needs no timeout here. If this stream was given
 /// [a clock](super::Acceptor::accept_with_clock), that has to go on together with the driver's.
 ///
 /// Dropping it sends nothing. Call [`close`](Self::close) to end a connection
@@ -409,13 +410,13 @@ impl Stream {
     }
 
     /// Bound every later read. The default after accepting is a day.
-    /// [`straumr_time::Timeout::Off`] is no limit.
-    pub fn set_read_timeout(&mut self, timeout: straumr_time::Timeout) {
+    /// [`straumr_base::time::Timeout::Off`] is no limit.
+    pub fn set_read_timeout(&mut self, timeout: straumr_base::time::Timeout) {
         self.timeouts.read = timeout;
     }
 
     /// Bound every later write and the close.
-    pub fn set_write_timeout(&mut self, timeout: straumr_time::Timeout) {
+    pub fn set_write_timeout(&mut self, timeout: straumr_base::time::Timeout) {
         self.timeouts.write = timeout;
     }
 
@@ -436,7 +437,7 @@ impl Stream {
             waits: &self.waits,
             // It is only waited for.
             socket: Endpoint::Tcp(Arc::clone(&self.channel.socket), Security::Plain),
-            slice: crate::clock::look(&*clock).capped(straumr_time::MAX_WAIT),
+            slice: crate::clock::look(&*clock).capped(straumr_base::time::MAX_WAIT),
             clock,
         };
         (call, &mut self.channel)
@@ -489,7 +490,7 @@ impl Channel {
         // The last flight can be done just too late.
         left(
             end,
-            straumr_time::now(tls.get_ref().clock.as_ref()),
+            straumr_base::time::now(tls.get_ref().clock.as_ref()),
             Budget::Handshake,
         )?;
         let info = Info::new(tls.connection())?;
@@ -506,11 +507,11 @@ impl Channel {
         &self.info
     }
 
-    fn finish(&mut self, left: straumr_time::Remaining) -> io::Result<()> {
+    fn finish(&mut self, left: straumr_base::time::Remaining) -> io::Result<()> {
         if let Some(ended) = self.outcome() {
             return ended;
         }
-        self.start(straumr_time::Remaining::For(Duration::ZERO), left);
+        self.start(straumr_base::time::Remaining::For(Duration::ZERO), left);
         self.tls.get_mut().closing = true;
         match self.tls.try_close() {
             Call::Later { reason, .. } => Err(reason),
@@ -596,9 +597,9 @@ impl Channel {
         Ok(self.tls.output_owed() && self.flush_at_once()?.is_none())
     }
 
-    fn start(&mut self, read: straumr_time::Remaining, write: straumr_time::Remaining) {
+    fn start(&mut self, read: straumr_base::time::Remaining, write: straumr_base::time::Remaining) {
         let wire = self.tls.get_mut();
-        let now = straumr_time::now(wire.clock.as_ref());
+        let now = straumr_base::time::now(wire.clock.as_ref());
         let end = std::mem::replace(&mut self.end, Deadline::Never);
         wire.read_end = Deadline::after(now, read.timeout())
             .earlier(end)
@@ -617,10 +618,10 @@ impl Channel {
     pub(crate) fn try_read(
         &mut self,
         buf: &mut [u8],
-        left: straumr_time::Remaining,
+        left: straumr_base::time::Remaining,
         reads: &mut usize,
     ) -> io::Result<Option<usize>> {
-        self.start(straumr_time::Remaining::For(Duration::ZERO), left);
+        self.start(straumr_base::time::Remaining::For(Duration::ZERO), left);
         self.tls.get_mut().probe = Some(*reads);
         #[cfg(feature = "web")]
         let parked = self.tls.get_ref().outbox.is_some();
@@ -687,17 +688,21 @@ impl blocking::Stream for Stream {
         &mut self,
         buf: &mut [u8],
         wait: Duration,
-        left: straumr_time::Remaining,
+        left: straumr_base::time::Remaining,
     ) -> io::Result<usize> {
         self.channel.read_within(buf, wait, left)
     }
-    fn write_within(&mut self, data: &[u8], left: straumr_time::Remaining) -> io::Result<usize> {
+    fn write_within(
+        &mut self,
+        data: &[u8],
+        left: straumr_base::time::Remaining,
+    ) -> io::Result<usize> {
         self.channel.write_within(data, left)
     }
-    fn flush_within(&mut self, left: straumr_time::Remaining) -> io::Result<()> {
+    fn flush_within(&mut self, left: straumr_base::time::Remaining) -> io::Result<()> {
         self.channel.flush_within(left)
     }
-    fn finish_writing(&mut self, left: straumr_time::Remaining) -> io::Result<()> {
+    fn finish_writing(&mut self, left: straumr_base::time::Remaining) -> io::Result<()> {
         self.channel.finish_writing(left)
     }
     fn end_at(&mut self, clock: &Arc<dyn Clock>, end: Deadline) {
@@ -719,15 +724,19 @@ impl blocking::Stream for Channel {
         &mut self,
         buf: &mut [u8],
         wait: Duration,
-        left: straumr_time::Remaining,
+        left: straumr_base::time::Remaining,
     ) -> io::Result<usize> {
         self.start(left, left);
         // real-time: it bounds the wait, and no budget.
-        self.tls.get_mut().slice = Some(Instant::now() + straumr_time::wait_step(wait));
+        self.tls.get_mut().slice = Some(Instant::now() + straumr_base::time::wait_step(wait));
         self.tls.read(buf)
     }
-    fn write_within(&mut self, data: &[u8], left: straumr_time::Remaining) -> io::Result<usize> {
-        self.start(straumr_time::Remaining::For(Duration::ZERO), left);
+    fn write_within(
+        &mut self,
+        data: &[u8],
+        left: straumr_base::time::Remaining,
+    ) -> io::Result<usize> {
+        self.start(straumr_base::time::Remaining::For(Duration::ZERO), left);
         self.tls.write(data)
     }
     fn has_left(&self) -> bool {
@@ -743,10 +752,10 @@ impl blocking::Stream for Channel {
     fn write_paced(&mut self, data: &[u8], pace: &mut Paced) -> io::Result<usize> {
         let end = self.end;
         self.start(
-            straumr_time::Remaining::For(Duration::ZERO),
-            straumr_time::Remaining::Unlimited,
+            straumr_base::time::Remaining::For(Duration::ZERO),
+            straumr_base::time::Remaining::Unlimited,
         );
-        let own = std::mem::replace(&mut pace.0, Pace::new(straumr_time::Timeout::Off));
+        let own = std::mem::replace(&mut pace.0, Pace::new(straumr_base::time::Timeout::Off));
         let wire = self.tls.get_mut();
         wire.write_end = own.end().earlier(end).expect("one connection clock");
         wire.pace = Some((own, end));
@@ -756,16 +765,16 @@ impl blocking::Stream for Channel {
         }
         wrote
     }
-    fn flush_within(&mut self, left: straumr_time::Remaining) -> io::Result<()> {
-        self.start(straumr_time::Remaining::For(Duration::ZERO), left);
+    fn flush_within(&mut self, left: straumr_base::time::Remaining) -> io::Result<()> {
+        self.start(straumr_base::time::Remaining::For(Duration::ZERO), left);
         self.tls.flush()
     }
-    fn finish_writing(&mut self, left: straumr_time::Remaining) -> io::Result<()> {
+    fn finish_writing(&mut self, left: straumr_base::time::Remaining) -> io::Result<()> {
         self.finish(left)
     }
     fn end_at(&mut self, clock: &Arc<dyn Clock>, end: Deadline) {
         let own = &mut self.tls.get_mut().clock;
-        if !straumr_time::same_time(clock, own) {
+        if !straumr_base::time::same_time(clock, own) {
             *own = Arc::clone(clock);
         }
         self.end = end;
@@ -775,12 +784,12 @@ impl blocking::Stream for Channel {
 #[cfg(test)]
 mod tests;
 
-impl straumr_time::Punctual for Stream {
-    fn say_goodbye(&mut self, _: straumr_time::Confirmation) -> io::Result<()> {
+impl straumr_host::Punctual for Stream {
+    fn say_goodbye(&mut self, _: straumr_host::Confirmation) -> io::Result<()> {
         self.close()
     }
-    fn shut_output(&self) -> io::Result<straumr_time::WriteEnd> {
-        Ok(straumr_time::WriteEnd::Sent)
+    fn shut_output(&self) -> io::Result<straumr_host::WriteEnd> {
+        Ok(straumr_host::WriteEnd::Sent)
     }
     fn discard(&mut self, chunk: &mut [u8]) -> io::Result<usize> {
         let timeout = self.timeouts.read;

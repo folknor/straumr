@@ -422,7 +422,7 @@ impl AsyncRead for Bounded {
         let s = self.get_mut();
         if s.turns == crate::limits::DECODE_TURNS {
             s.turns = 0;
-            straumr_time::repoll(cx.waker());
+            straumr_base::time::repoll(cx.waker());
             return Poll::Pending;
         }
         s.turns += 1;

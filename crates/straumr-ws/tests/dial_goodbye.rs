@@ -160,7 +160,7 @@ fn a_server_over_tls_hears_that_the_end_is_meant() {
             };
             let dialer = Dialer::new()
                 .with_connector(connector)
-                .with_timeout(straumr_time::Timeout::After(DIAL_TIME))
+                .with_timeout(straumr_base::time::Timeout::After(DIAL_TIME))
                 .with_clock(clock.handle());
             let url = format!("wss://localhost:{port}/");
             let request = ClientHandshake::template();
@@ -335,7 +335,7 @@ impl AsyncRead for Line {
             return Poll::Ready(Err(io::ErrorKind::Interrupted.into()));
         }
         if matches!(self.then, Then::Loses | Then::LosesAndRefuses) {
-            straumr_time::say_loss(|| io::ErrorKind::BrokenPipe.into());
+            straumr_host::say_loss(|| io::ErrorKind::BrokenPipe.into());
         }
         match self.then {
             Then::Refuses | Then::BreaksAndRefuses | Then::LosesAndRefuses => {
@@ -361,7 +361,7 @@ impl AsyncRead for Line {
                 self.seen.waits(cx);
                 if self.then == Then::BreaksInFlush || self.then == Then::Loses && self.impatient {
                     // Nothing comes in the time that is left for an answer.
-                    self.clock.advance(straumr_time::LAST_ANSWER_TIME);
+                    self.clock.advance(straumr_host::LAST_ANSWER_TIME);
                 }
                 return Poll::Pending;
             }
@@ -506,7 +506,7 @@ fn given_as(then: Then, closing: Closing, forwards: bool, impatient: bool) -> Gi
     };
     let dialer = Dialer::new()
         .with_connector(Arc::new(lines))
-        .with_timeout(straumr_time::Timeout::After(DIAL_TIME))
+        .with_timeout(straumr_base::time::Timeout::After(DIAL_TIME))
         .with_clock(clock.handle());
     Given {
         dialer,
@@ -684,7 +684,7 @@ fn the_end_of_an_open_connection_is_its_users_business() {
 #[test]
 fn a_supplied_stream_rejects_impossible_byte_counts() {
     struct Excess;
-    impl straumr_time::BoundedIo for Excess {
+    impl straumr_host::BoundedIo for Excess {
         fn bounded(&self) -> bool {
             false
         }

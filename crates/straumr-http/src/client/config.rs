@@ -1,6 +1,6 @@
 //! Configuration and compilation of the protocol settings.
 use super::*;
-use straumr_time::Timeout;
+use straumr_base::time::Timeout;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum Redirect {
@@ -140,7 +140,7 @@ pub struct IdlePool {
 /// Pool, connector and timeout policy shared by clones. The total deadline
 /// spans queueing, DNS, redirects, headers and the last read of the body.
 ///
-/// [`straumr_time::Timeout::Off`] turns off any of the times here, in [`IdlePool`], in
+/// [`straumr_base::time::Timeout::Off`] turns off any of the times here, in [`IdlePool`], in
 /// [`DialOptions::attempt_delay`] and in
 /// a [`Request`], and nothing else does. Any other value is a limit, however
 /// large. A time that cannot be zero is a [`NonZeroDuration`].
@@ -182,15 +182,15 @@ pub struct Config {
     /// Default: `DialOptions::default()`.
     pub dial: DialOptions,
     /// How long an HTTP/2 connection is silent before it is sent a `PING`. With
-    /// [`straumr_time::Timeout::Off`] there are none.
+    /// [`straumr_base::time::Timeout::Off`] there are none.
     /// Default: 30 s.
     pub ping_interval: Timeout<NonZeroDuration>,
-    /// How long the answer to a `PING` may take. With [`straumr_time::Timeout::Off`] one is
+    /// How long the answer to a `PING` may take. With [`straumr_base::time::Timeout::Off`] one is
     /// sent, and nothing ends the connection for want of an answer.
     /// Default: 10 s.
     pub ping_timeout: Timeout<NonZeroDuration>,
     /// Idle connection retention. `None` disables reuse, while a timeout of
-    /// [`straumr_time::Timeout::Off`] keeps connections for ever.
+    /// [`straumr_base::time::Timeout::Off`] keeps connections for ever.
     /// Default: 60 s, up to 8 idle connections per host.
     pub idle_pool: Option<IdlePool>,
     /// Connections to one origin that wait to be dialed, are being dialed,

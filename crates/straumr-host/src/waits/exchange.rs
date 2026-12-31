@@ -76,12 +76,12 @@ pub(super) fn expired_bound() -> Option<Mark> {
 /// # #[cfg(feature = "socket")]
 /// # fn main() -> std::io::Result<()> {
 /// use std::{io::{self, Read, Write}, net::{TcpListener, TcpStream}, time::Duration};
-/// use straumr_time::{Exchanged, Step, TimedSocket, exchange};
+/// use straumr_host::{Exchanged, Step, TimedSocket, exchange};
 ///
 /// let listener = TcpListener::bind("127.0.0.1:0")?;
 /// let mut socket = TimedSocket::new(TcpStream::connect(listener.local_addr()?)?)?;
 /// let mut peer = listener.accept()?.0;
-/// socket.set_write_timeout(straumr_time::Timeout::After(Duration::from_millis(20)));
+/// socket.set_write_timeout(straumr_base::time::Timeout::After(Duration::from_millis(20)));
 /// let no_room = io::copy(&mut io::repeat(0), &mut socket).unwrap_err();
 ///
 /// // No read timeout is set, and the peer says nothing. But it reads.
@@ -152,7 +152,9 @@ pub fn exchange<T>(error: &io::Error, mut step: impl FnMut(bool) -> Step<T>) -> 
                 let left = || {
                     watch
                         .as_ref()
-                        .map_or(crate::Remaining::Unlimited, |watch| watch.left(end))
+                        .map_or(straumr_base::time::Remaining::Unlimited, |watch| {
+                            watch.left(end)
+                        })
                 };
                 if let Some(watch) = &watch {
                     let length = left();

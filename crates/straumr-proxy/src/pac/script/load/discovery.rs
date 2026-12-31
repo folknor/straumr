@@ -6,7 +6,7 @@ use super::super::{
 use super::{Cause, Judged, Loaded, Runtime, ScriptFailure, load_text};
 use crate::{PacFetchFailure, PacUnreachable, TlsPolicy, pac::wpad};
 use std::sync::Arc;
-use straumr_time::Cutoff;
+use straumr_base::time::Cutoff;
 /// Somebody said that the script is there: the settings, the application or
 /// the lease of this network.
 pub(super) fn load_named(

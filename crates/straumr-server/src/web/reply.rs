@@ -283,7 +283,7 @@ pub(super) struct Trouble {
 /// What few replies have.
 #[derive(Default)]
 struct Beside {
-    write_timeout: Option<straumr_time::Timeout>,
+    write_timeout: Option<straumr_base::time::Timeout>,
     /// The default is none.
     trouble: Trouble,
     trailers: Option<Pending>,
@@ -483,12 +483,12 @@ impl Reply {
     /// longest outstanding reply, including an indefinite pause.
     /// Connection lifetime and shutdown still apply.
     #[must_use]
-    pub fn write_timeout(mut self, timeout: impl Into<straumr_time::Timeout>) -> Self {
+    pub fn write_timeout(mut self, timeout: impl Into<straumr_base::time::Timeout>) -> Self {
         self.beside().write_timeout = Some(timeout.into());
         self
     }
 
-    pub(super) fn write_limit(&self, cfg: &super::Config) -> straumr_time::Timeout {
+    pub(super) fn write_limit(&self, cfg: &super::Config) -> straumr_base::time::Timeout {
         self.beside
             .as_ref()
             .and_then(|b| b.write_timeout)

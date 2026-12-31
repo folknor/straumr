@@ -39,7 +39,7 @@ const T: Duration = Duration::from_millis(70);
 const PAST_ALL: Duration = Duration::from_secs(3600);
 fn setup() -> Config {
     Config {
-        total_timeout: straumr_time::Timeout::After(patience()),
+        total_timeout: straumr_base::time::Timeout::After(patience()),
         ..Config::default()
     }
 }
@@ -155,7 +155,7 @@ fn driver_expect() {
         req.expect_continue = true;
         let c = BlockingClient::try_new(Config {
             clock: Some(clock),
-            continue_timeout: straumr_time::Timeout::After(T),
+            continue_timeout: straumr_base::time::Timeout::After(T),
             ..setup()
         })
         .unwrap();
@@ -180,7 +180,7 @@ impl Connector for Never {
     }
 }
 /// How many sleeps there are for this very time.
-fn waiting_for(clock: &HandClock, end: straumr_time::Reading) -> usize {
+fn waiting_for(clock: &HandClock, end: straumr_base::time::Reading) -> usize {
     clock.pending().iter().filter(|at| **at == end).count()
 }
 /// Release blocked peers before failing so scoped joins can finish.
@@ -378,7 +378,7 @@ fn driver_trust_boundary_and_deadline_after_headers() {
             .unwrap();
     });
     let mut request = Request::get(&url).unwrap();
-    request.timeout = Some(straumr_time::Timeout::After(T * 2));
+    request.timeout = Some(straumr_base::time::Timeout::After(T * 2));
     let clock = HandClock::new();
     let response = BlockingClient::try_new(Config {
         clock: Some(clock.handle()),

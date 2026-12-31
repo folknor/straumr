@@ -13,15 +13,15 @@ use crate::{
     work::{Allowance, Flight, Retention, Runner},
 };
 use std::{collections::HashMap, sync::Arc};
-use straumr_time::Cutoff;
+use straumr_base::time::Cutoff;
 
 type CachedScript = Arc<Flight<Judged>>;
 pub(in crate::pac) struct Cache {
     entries: crate::locks::ScriptsLock<HashMap<Source, CachedScript>>,
     /// Of each script.
     runtime: Runtime,
-    script_ttl: straumr_time::Timeout,
-    failure_ttl: straumr_time::Timeout,
+    script_ttl: straumr_base::time::Timeout,
+    failure_ttl: straumr_base::time::Timeout,
     /// For the lease that a search begins with.
     helpers: HelperEnvironment,
     /// For every script that is fetched. Its clones share the roots once they are loaded.
@@ -29,7 +29,7 @@ pub(in crate::pac) struct Cache {
 }
 impl Cache {
     pub fn new(
-        clock: Arc<dyn straumr_time::Clock>,
+        clock: Arc<dyn straumr_base::time::Clock>,
         tuning: crate::PacTuning,
         helpers: HelperEnvironment,
         tls: TlsPolicy,
@@ -58,7 +58,7 @@ impl Cache {
 
     fn entry(&self, source: &Source) -> Result<CachedScript> {
         // The application supplies the clock and can re-enter the resolver.
-        let now = straumr_time::now(self.runtime.clock.as_ref());
+        let now = straumr_base::time::now(self.runtime.clock.as_ref());
         // What goes is dropped after the lock: a failure can have the error of a TLS policy of
         // the application, which can do anything then, such as ask for this script.
         let mut gone = Vec::new();
@@ -70,7 +70,7 @@ impl Cache {
             let stays = match entry.done() {
                 Some((_, judged)) if judged.retention == Retention::Retry => false,
                 Some((at, judged)) => now.saturating_duration_since(at).is_some_and(|age| {
-                    straumr_time::Timeout::After(age)
+                    straumr_base::time::Timeout::After(age)
                         < match judged.loaded {
                             Loaded::Script(_) => self.script_ttl,
                             _ => self.failure_ttl,
@@ -113,7 +113,10 @@ impl Cache {
     #[cfg(all(test, not(any(windows, target_os = "macos"))))]
     pub fn searched(&self, failure: Option<Cause>) {
         let entry = self.entry(&Source::Detect).unwrap();
-        let mut time = Allowance::new(Arc::clone(&self.runtime.clock), straumr_time::Timeout::Off);
+        let mut time = Allowance::new(
+            Arc::clone(&self.runtime.clock),
+            straumr_base::time::Timeout::Off,
+        );
         let loaded = move |_: &Cutoff| Judged {
             generation: Default::default(),
             retention: Retention::Keep,

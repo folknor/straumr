@@ -75,7 +75,7 @@ pub(crate) mod login {
 
     /// The first doubt costs two seconds, then twice as much each time.
     /// Even without a maximum, a login is slowed, never shut out for good.
-    pub(crate) fn login_delay(doubts: u32, maximum: straumr_time::Timeout) -> Duration {
+    pub(crate) fn login_delay(doubts: u32, maximum: straumr_base::time::Timeout) -> Duration {
         maximum
             .budget()
             .capped(Duration::from_secs(1 << doubts.min(63)))
@@ -85,11 +85,14 @@ pub(crate) mod login {
     fn login_delays_double_within_both_limits() {
         for (doubts, seconds) in [(1, 2), (2, 4), (3, 8), (63, 1 << 63), (u32::MAX, 1 << 63)] {
             assert_eq!(
-                login_delay(doubts, straumr_time::Timeout::Off),
+                login_delay(doubts, straumr_base::time::Timeout::Off),
                 Duration::from_secs(seconds)
             );
             for cap in [Duration::ZERO, Duration::from_millis(500)] {
-                assert_eq!(login_delay(doubts, straumr_time::Timeout::After(cap)), cap);
+                assert_eq!(
+                    login_delay(doubts, straumr_base::time::Timeout::After(cap)),
+                    cap
+                );
             }
         }
     }
@@ -183,7 +186,7 @@ pub(crate) mod pac {
     pub(crate) const CACHED_NAMES: usize = 256;
     // Per entry, including names still being resolved and negative answers.
     pub(crate) const DNS_NAME_BYTES: usize = 1024;
-    pub(crate) use straumr_time::dns::MAX_ADDRESSES as DNS_ADDRESSES;
+    pub(crate) use straumr_host::dns::MAX_ADDRESSES as DNS_ADDRESSES;
     /// How long a name is not asked for again after the resolver could not say anything
     /// about it, if answers are kept for as long.
     pub(crate) const UNKNOWN_NAME_PAUSE: Duration = Duration::from_secs(5);
@@ -201,7 +204,7 @@ pub(crate) mod pac {
 
 /// What holds within one script on the portable PAC engine, for a
 /// [`PacScript`](crate::PacScript) as for those of a resolver. Any of them can be
-/// `straumr_time::Timeout::Off`: that limit is then off, and what would have expired is kept.
+/// `straumr_base::time::Timeout::Off`: that limit is then off, and what would have expired is kept.
 #[cfg(feature = "pac")]
 #[derive(Clone, Debug)]
 #[non_exhaustive]
@@ -209,13 +212,13 @@ pub struct PacScriptTuning {
     pub inputs: crate::PacInputs,
     /// For each name that the script looks up. After that the script goes on as if there
     /// were no such name, until the lookup is over.
-    pub dns_timeout: straumr_time::Timeout,
+    pub dns_timeout: straumr_base::time::Timeout,
     /// How long the script is given the same answer for a name, also that it does not
     /// exist. That a name is not known is no answer, and is asked again after five
     /// seconds, or after this if it is shorter.
-    pub dns_ttl: straumr_time::Timeout,
+    pub dns_ttl: straumr_base::time::Timeout,
     /// How long a script that did not answer in time is not asked again.
-    pub quarantine: straumr_time::Timeout,
+    pub quarantine: straumr_base::time::Timeout,
 }
 
 #[cfg(feature = "pac")]
@@ -223,15 +226,15 @@ impl Default for PacScriptTuning {
     fn default() -> Self {
         Self {
             inputs: Default::default(),
-            dns_timeout: straumr_time::Timeout::After(Duration::from_secs(2)),
-            dns_ttl: straumr_time::Timeout::After(Duration::from_secs(30)),
-            quarantine: straumr_time::Timeout::After(Duration::from_secs(30)),
+            dns_timeout: straumr_base::time::Timeout::After(Duration::from_secs(2)),
+            dns_ttl: straumr_base::time::Timeout::After(Duration::from_secs(30)),
+            quarantine: straumr_base::time::Timeout::After(Duration::from_secs(30)),
         }
     }
 }
 
 /// For the scripts that a resolver loads and keeps on the portable PAC engine. A
-/// lifetime of `straumr_time::Timeout::Off` keeps what it is for. A script in quarantine without
+/// lifetime of `straumr_base::time::Timeout::Off` keeps what it is for. A script in quarantine without
 /// an end is then not asked again while it is kept.
 #[cfg(feature = "pac")]
 #[derive(Clone, Debug)]
@@ -239,9 +242,9 @@ impl Default for PacScriptTuning {
 pub struct PacTuning {
     pub script: PacScriptTuning,
     /// How long a script is kept.
-    pub script_ttl: straumr_time::Timeout,
+    pub script_ttl: straumr_base::time::Timeout,
     /// How long a failure to load one is kept.
-    pub failure_ttl: straumr_time::Timeout,
+    pub failure_ttl: straumr_base::time::Timeout,
 }
 
 #[cfg(feature = "pac")]
@@ -249,16 +252,16 @@ impl Default for PacTuning {
     fn default() -> Self {
         Self {
             script: PacScriptTuning::default(),
-            script_ttl: straumr_time::Timeout::After(Duration::from_secs(300)),
-            failure_ttl: straumr_time::Timeout::After(Duration::from_secs(30)),
+            script_ttl: straumr_base::time::Timeout::After(Duration::from_secs(300)),
+            failure_ttl: straumr_base::time::Timeout::After(Duration::from_secs(30)),
         }
     }
 }
 
 #[test]
 fn guide_proxy_resource_limits() {
+    use straumr_base::time::Timeout;
     use straumr_test_support::guide::{contains_once, count, time};
-    use straumr_time::Timeout;
     let guide = include_str!("../../../docs/proxy-discovery.md");
     let connector = include_str!("connector.rs");
     let fair = health::FAIR_WAIT.as_secs_f64();

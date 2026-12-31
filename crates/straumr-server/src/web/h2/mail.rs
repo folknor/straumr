@@ -18,13 +18,13 @@ use std::{
     sync::Arc,
     task::{Context, Poll, Wake},
 };
+use straumr_base::time::Clock;
 use straumr_base::{
     RankedGuard,
     panics::let_go,
     wakers::{CallerWaker, wake_all},
 };
 use straumr_http_core::h2::conn::ResponseHead;
-use straumr_time::Clock;
 
 /// Rung by the mail of each stream that has something for the connection.
 #[derive(Default)]
@@ -63,7 +63,7 @@ impl Bell {
 /// The next part of a response, in this order: a head, bytes and an end.
 #[derive(Default)]
 pub(super) struct Part {
-    pub head: Option<(ResponseHead, straumr_time::Timeout)>,
+    pub head: Option<(ResponseHead, straumr_base::time::Timeout)>,
     pub block: Vec<u8>,
     pub end: Option<End>,
 }
@@ -163,7 +163,7 @@ impl Mail {
         bell: Arc<Bell>,
         state: Arc<UploadState>,
         clock: Arc<dyn Clock>,
-        pace: straumr_time::Timeout,
+        pace: straumr_base::time::Timeout,
     ) -> Arc<Self> {
         Arc::new(Self {
             stream,
@@ -236,7 +236,7 @@ impl Mail {
             self.stir();
             return false;
         }
-        let now = straumr_time::now(self.clock.as_ref());
+        let now = straumr_base::time::now(self.clock.as_ref());
         let mut inner = self.inner.lock();
         // A wake at the deadline does not guarantee a poll before the
         // next delivery. Settle the wait before a block or EOF erases it. If there is none,
@@ -305,7 +305,7 @@ impl Mail {
         }
     }
     /// Wake whoever has waited for long enough. When to come back.
-    pub fn tick(&self, now: straumr_time::Reading) -> Deadline {
+    pub fn tick(&self, now: straumr_base::time::Reading) -> Deadline {
         let mut inner = self.inner.lock();
         let reader = if inner.give_up.passed(now).unwrap_or(true) {
             inner.stop_waiting()
@@ -525,7 +525,7 @@ impl Mail {
 
     fn poll_data(&self, cx: &Context<'_>, out: &mut [u8]) -> Poll<Result<usize, BodyError>> {
         let waker = CallerWaker::new(cx.waker());
-        let now = straumr_time::now(self.clock.as_ref());
+        let now = straumr_base::time::now(self.clock.as_ref());
         let mut inner = self.inner.lock();
         if inner.unwanted {
             return Poll::Ready(Err(BodyError::Unavailable));
@@ -644,7 +644,7 @@ mod tests {
         for expired in [false, true] {
             let clock = crate::clock::system();
             let total = if expired {
-                Deadline::At(straumr_time::now(&*clock))
+                Deadline::At(straumr_base::time::now(&*clock))
             } else {
                 Deadline::Never
             };
@@ -654,7 +654,7 @@ mod tests {
                 Arc::default(),
                 Arc::clone(&state),
                 clock,
-                straumr_time::Timeout::Off,
+                straumr_base::time::Timeout::Off,
             );
             let mut body = Body::new(Box::new(Incoming(Arc::clone(&mail))), state);
             body.enter(BodyLimit(0)).unwrap();

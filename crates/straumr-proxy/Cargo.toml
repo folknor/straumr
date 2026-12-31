@@ -22,7 +22,7 @@ http-connector = ["straumr-http/connector"]
 tokio = ["dep:tokio", "straumr-http/tokio"]
 # Run PAC scripts with the Boa engine. macOS runs them natively, and Windows
 # all but those given as text.
-pac = ["http-connector", "straumr-http/high-level-client", "dep:boa_engine", "straumr-time/dns"]
+pac = ["http-connector", "straumr-http/high-level-client", "dep:boa_engine", "straumr-host/dns"]
 webpki-roots = ["straumr-tls/webpki-roots"]
 native-roots = ["straumr-tls/native-roots"]
 # Trust what the machine trusts, see `straumr_tls::tls::Trust::system`.
@@ -32,8 +32,7 @@ system-trust = ["straumr-http/system-trust"]
 straumr-base = { workspace = true, features = ["entropy"] }
 straumr-crypto = { workspace = true, features = ["legacy-digests"] }
 straumr-diagnostics.workspace = true
-straumr-host = { workspace = true, features = ["process"] }
-straumr-time = { workspace = true, features = ["socket", "tcp"] }
+straumr-host = { workspace = true, features = ["process", "socket", "tcp"] }
 straumr-http-core = { workspace = true, features = ["client"] }
 straumr-tls.workspace = true
 straumr-http = { workspace = true, features = ["blocking"] }

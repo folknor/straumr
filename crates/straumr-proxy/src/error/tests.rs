@@ -313,7 +313,7 @@ fn a_message_does_not_repeat_its_source() {
             straumr_http::Error::from(straumr_http::ConnectError::from_dial(
                 straumr_http::ConnectorStage::Dial,
                 DialError::Local(io::ErrorKind::AddrInUse.into()),
-                straumr_time::Deadline::Never,
+                straumr_base::time::Deadline::Never,
             )),
         ))),
         Error::Io(io::ErrorKind::BrokenPipe.into()),

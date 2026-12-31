@@ -3,7 +3,7 @@
 //! `should_close_transport`.
 
 use crate::common;
-use straumr_time::Timeout;
+use straumr_base::time::Timeout;
 
 use core::time::Duration;
 
@@ -203,7 +203,7 @@ fn test_stalled_message_times_out_by_default() {
     // Close 1008 is queued.
     assert_eq!(conn.output(), [0x88, 0x02, 0x03, 0xF0]);
 
-    // `straumr_time::Timeout::Off` turns it off.
+    // `straumr_base::time::Timeout::Off` turns it off.
     let mut conn =
         Connection::server().with_keepalive(Keepalive::new().with_message_timeout(Timeout::Off));
     assert_eq!(conn.at(secs(1)).feed(&part), part.len());

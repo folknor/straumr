@@ -1,7 +1,7 @@
 use super::*;
 #[cfg(feature = "web")]
 use std::task::Wake;
-use straumr_time::Reading;
+use straumr_base::time::Reading;
 
 #[cfg(unix)]
 #[test]
@@ -58,7 +58,10 @@ fn the_listener_never_calls_the_clock_under_the_registry_lock() {
         .unwrap();
     assert!(seat.claim());
     stop.shutdown();
-    assert_eq!(stop.wait(straumr_time::Timeout::After(Duration::ZERO)), 1);
+    assert_eq!(
+        stop.wait(straumr_base::time::Timeout::After(Duration::ZERO)),
+        1
+    );
 }
 
 #[cfg(test)]
@@ -118,7 +121,7 @@ fn everybody_hears_the_first_reason() {
 
     // Nobody has found it before the abort itself.
     let (stop, _peer, _seat) = draining();
-    stop.set_drain(straumr_time::Timeout::After(Duration::ZERO));
+    stop.set_drain(straumr_base::time::Timeout::After(Duration::ZERO));
     stop.abort();
     assert_eq!(stop.check(|| now), Err(Cancelled::DrainExpired));
 }

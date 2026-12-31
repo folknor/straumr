@@ -7,9 +7,9 @@ fn websocket<S: Read + Write>(
     path: &str,
 ) -> straumr_ws::blocking::WebSocket<straumr_ws::blocking::Untimed<S>> {
     let handshake = straumr_ws::ClientHandshake::template();
-    let end = straumr_time::Cutoff::after(
-        std::sync::Arc::clone(straumr_time::SystemClock::shared()),
-        straumr_time::Timeout::Off,
+    let end = straumr_base::time::Cutoff::after(
+        std::sync::Arc::clone(straumr_host::SystemClock::shared()),
+        straumr_base::time::Timeout::Off,
     );
     straumr_ws::blocking::connect_until(
         straumr_ws::blocking::Untimed(stream),
@@ -166,7 +166,7 @@ fn a_record_that_is_not_sent_in_time_ends_a_parked_session() {
         .unwrap();
     let mut stream = lent.recv_timeout(patience()).unwrap();
     stream
-        .try_set_write_timeout(straumr_time::Timeout::After(budget))
+        .try_set_write_timeout(straumr_base::time::Timeout::After(budget))
         .unwrap();
     // real-time: it is parked by then, most likely, and ends the same if not.
     thread::sleep(Duration::from_millis(50));
@@ -213,7 +213,9 @@ fn a_parked_session_over_tls_passes_on_why_its_output_failed() {
         Reply::session(Response::switching_protocols("demo"), |up, _| {
             let mut stream = up.stream;
             stream
-                .try_set_write_timeout(straumr_time::Timeout::After(Duration::from_millis(100)))
+                .try_set_write_timeout(straumr_base::time::Timeout::After(Duration::from_millis(
+                    100,
+                )))
                 .unwrap();
             Ok(move |_: Event| -> io::Result<Next> {
                 // It is no more than the server keeps for the peer. It fails here, before TLS is
@@ -305,7 +307,7 @@ fn websocket_over_a_blocking_stream() {
         let info = up.info.tls.as_ref().unwrap();
         assert_eq!(info.server_name.as_deref(), Some("localhost"));
         let mut stream = up.stream;
-        stream.set_read_timeout(straumr_time::Timeout::After(patience()));
+        stream.set_read_timeout(straumr_base::time::Timeout::After(patience()));
         let mut ws = straumr_ws::blocking::WebSocket::from_upgraded(
             stream,
             &up.leftover,

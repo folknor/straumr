@@ -123,13 +123,13 @@ mod tests {
         let guard = listen();
         assert!(crate::panic_text(|| drop(take())).contains("expected process events"));
         std::thread::spawn(|| {
-            straumr_diagnostics::emit(straumr_time::telemetry::Event::TimerFallback);
+            straumr_diagnostics::emit(straumr_host::telemetry::Event::TimerFallback);
         })
         .join()
         .unwrap();
-        assert_eq!(take(), [straumr_time::telemetry::Event::TimerFallback]);
+        assert_eq!(take(), [straumr_host::telemetry::Event::TimerFallback]);
         for _ in 0..=CAP {
-            straumr_diagnostics::emit(straumr_time::telemetry::Event::TimerFallback);
+            straumr_diagnostics::emit(straumr_host::telemetry::Event::TimerFallback);
         }
         assert!(crate::panic_text(|| drop(snapshot())).contains("overflow"));
         assert!(crate::panic_text(|| drop(guard)).contains("overflow"));

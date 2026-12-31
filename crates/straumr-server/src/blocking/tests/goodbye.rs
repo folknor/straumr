@@ -1,5 +1,5 @@
 use super::*;
-use straumr_time::Remaining;
+use straumr_base::time::Remaining;
 
 /// A client that asks for something and whose end the test decides on.
 struct Leaver<'a> {
@@ -14,7 +14,7 @@ impl Stream for Leaver<'_> {
         match self.then {
             Some(kind) if self.input.is_empty() => {
                 if kind == io::ErrorKind::WouldBlock {
-                    hand::pass(left.capped(straumr_time::MAX_WAIT));
+                    hand::pass(left.capped(straumr_base::time::MAX_WAIT));
                 }
                 Err(kind.into())
             }
@@ -28,7 +28,7 @@ impl Stream for Leaver<'_> {
         Ok(())
     }
     fn finish_writing(&mut self, left: Remaining) -> io::Result<()> {
-        (self.finish)(left.capped(straumr_time::MAX_WAIT))
+        (self.finish)(left.capped(straumr_base::time::MAX_WAIT))
     }
 }
 const GONE: [io::ErrorKind; 3] = [
@@ -60,7 +60,7 @@ fn a_goodbye_to_a_client_that_has_left_is_no_failure() {
         assert!(ended.is_none() && told == 0, "{ended:?}");
     }
     // Anything else has failed as before.
-    let late = || straumr_time::over(io::ErrorKind::TimedOut.into());
+    let late = || straumr_host::over(io::ErrorKind::TimedOut.into());
     let denied = || io::ErrorKind::PermissionDenied.into();
     let others: [(&dyn Fn() -> io::Error, crate::FailureCause); 2] = [
         (&late, crate::FailureCause::Timeout),
@@ -93,7 +93,7 @@ fn only_its_own_time_ends_a_connection_that_discards() {
     );
     // own clock: it moves the one of the thread, which the stream here waits on.
     impl Clock for Later {
-        fn base(&self) -> straumr_time::TimeBase {
+        fn base(&self) -> straumr_base::time::TimeBase {
             self.1.base()
         }
         fn now(&self) -> Instant {
@@ -108,7 +108,7 @@ fn only_its_own_time_ends_a_connection_that_discards() {
             }
             self.1.now()
         }
-        fn sleep_until(&self, _: Instant) -> straumr_time::Sleep {
+        fn sleep_until(&self, _: Instant) -> straumr_base::time::Sleep {
             Box::pin(std::future::pending())
         }
     }
@@ -131,8 +131,8 @@ fn only_its_own_time_ends_a_connection_that_discards() {
     let gone: fn() -> io::Error = || io::ErrorKind::ConnectionReset.into();
     let other: fn() -> io::Error = || Cancelled::ConnectionDeadline.into();
     for (error, total, told) in [
-        (gone, straumr_time::Timeout::After(ms(500)), 0),
-        (other, straumr_time::Timeout::Off, 1),
+        (gone, straumr_base::time::Timeout::After(ms(500)), 0),
+        (other, straumr_base::time::Timeout::Off, 1),
     ] {
         hand::reset();
         let clock = std::sync::Arc::new(Later(0.into(), hand::source()));
@@ -223,7 +223,7 @@ fn an_end_that_a_reply_needs_fails_as_the_reply_does() {
         });
     }
     let mut config = Config::default();
-    config.transport.linger_timeout = straumr_time::Timeout::After(ms(1000));
+    config.transport.linger_timeout = straumr_base::time::Timeout::After(ms(1000));
     config.transport.clocks = clocks();
     let serve = |input, finish: &dyn Fn(Duration) -> io::Result<()>| {
         let stream = Leaver {

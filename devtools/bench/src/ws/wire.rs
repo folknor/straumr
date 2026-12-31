@@ -67,7 +67,7 @@ impl<S> Counted<S> {
     }
 }
 
-impl<S: straumr_time::BoundedIo> straumr_time::BoundedIo for Counted<S> {
+impl<S: straumr_host::BoundedIo> straumr_host::BoundedIo for Counted<S> {
     fn bounded(&self) -> bool {
         self.stream.bounded()
     }
@@ -138,7 +138,7 @@ pub trait Impatient {
 
 impl Impatient for TimedSocket {
     fn wait(&mut self, wait: bool) {
-        self.set_read_timeout(straumr_time::Timeout::After(if wait {
+        self.set_read_timeout(straumr_base::time::Timeout::After(if wait {
             wire_limit()
         } else {
             Duration::ZERO
@@ -147,7 +147,7 @@ impl Impatient for TimedSocket {
 }
 
 /// Never waits: nobody could bring it anything meanwhile.
-impl straumr_time::BoundedIo for Memory {
+impl straumr_host::BoundedIo for Memory {
     fn bounded(&self) -> bool {
         false
     }

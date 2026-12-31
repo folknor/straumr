@@ -54,7 +54,7 @@ pub fn drain<E>(
 
 /// Yield after every read, even an interruption, so an endless writer
 /// cannot starve cancellation and deadline checks.
-#[cfg(feature = "tokio")]
+#[cfg(feature = "tokio-process")]
 pub async fn drain_async(
     mut source: impl tokio::io::AsyncRead + Unpin,
     buf: &mut [u8],
@@ -90,9 +90,9 @@ impl PipePoll {
     }
 }
 
-#[cfg(feature = "tokio")]
+#[cfg(feature = "tokio-process")]
 pub use polled::Polled;
-#[cfg(feature = "tokio")]
+#[cfg(feature = "tokio-process")]
 mod polled {
     use std::io::{self, Read};
     use std::pin::Pin;

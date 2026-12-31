@@ -39,7 +39,7 @@ use std::{
     },
     task::{Context, Poll},
 };
-use straumr_time::Alarm;
+use straumr_base::time::Alarm;
 
 mod call;
 mod config;
@@ -90,7 +90,7 @@ impl Client {
             && cfg
                 .clock
                 .as_deref()
-                .is_some_and(|clock| !straumr_time::BlockingClock::supports(clock))
+                .is_some_and(|clock| !straumr_host::BlockingClock::supports(clock))
         {
             return Err(Error::context(ContextError::BlockingClock));
         }
@@ -151,7 +151,7 @@ impl BlockingClient {
     /// first. A timeout worked out from the time left would count again what
     /// passes until the request begins.
     ///
-    /// The clocks must share a time base according to [`straumr_time::same_time`].
+    /// The clocks must share a time base according to [`straumr_base::time::same_time`].
     /// Timers always run on the client's clock.
     pub fn send_within(
         &self,

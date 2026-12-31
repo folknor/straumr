@@ -439,7 +439,7 @@ it is available, including runtimes built without I/O support.
 
 The generic blocking constructor cannot poll an arbitrary Read + Write.
 The server uses new_awaiting to poll its socket alongside the signer.
-Consider a shared socket wait in straumr-time for the server and blocking
+Consider a shared socket wait in straumr-host for the server and blocking
 clients with a TimedSocket. SignerInput still records the count in a slot
 beside Awaited. Consider returning both in one value.
 
@@ -563,7 +563,7 @@ In straumr-server the listener in blocking/listener.rs retries EINTR immediately
 Of the other errors, retryable_wait admits OutOfMemory and WouldBlock for a
 delayed retry. The rest are fatal. Beside::rest in blocking/rest.rs falls back
 to sampling after an error other than EINTR. The watcher in web/park.rs keeps
-retrying so it can still serve deadlines. In straumr-time, sockets::poll_failure
+retrying so it can still serve deadlines. In straumr-host, sockets::poll_failure
 wraps WouldBlock to distinguish a failed poll from a socket that needs a wait.
 
 Check which errors can indicate temporary resource pressure on each platform
@@ -616,7 +616,7 @@ the only thread on the blocking server.
 
 - "A failed operation that can be made again": `matches!(kind, WouldBlock | Interrupted)` is written
   out in `Conn::blame`, `Conn::note`, `Wire::await_signer`, and in `straumr-ws` in `blocking.rs` and
-  `driver/teardown.rs`. `straumr_time::lasting` is its complement. Export `is_transient` beside it.
+  `driver/teardown.rs`. `straumr_host::lasting` is its complement. Export `is_transient` beside it.
 - Rounding a duration up to milliseconds with a minimum of one: `TcpOptions::effective_user_timeout`
   and `Keepalive::new`, with the same expression. See STR-195.
 - `method_name` in `stub.rs` lists the registered methods by hand. `straumr-http-core/src/method.rs`
@@ -756,7 +756,7 @@ The result of the negotiation has six shapes: `Selection { span, token }`, `Nego
 
 Three complete implementations:
 
-- `complete` in `straumr-time/src/socket.rs`
+- `complete` in `straumr-host/src/socket.rs`
 - `Taken::{read, write, complete}` in `straumr-server/src/blocking/taken.rs`
 - `wait` and `attempt` in `dial/blocking.rs`
 
@@ -766,14 +766,14 @@ Each decides: one more look after the end; no write past the bar; no wait while 
 - `TimedSocket` and `Taken` pace a stream that lies about readiness with `Vain`. The dialled stream has nothing.
 - `Wakes`, `Woken` and `room_awaited` exist only in the dialled one.
 
-Owner: `straumr-time`, as one loop over a small `Steps` trait (attempt, wait, now, pause, look). A private trait of that name and nearly that shape is already in `socket.rs`.
+Owner: `straumr-host`, as one loop over a small `Steps` trait (attempt, wait, now, pause, look). A private trait of that name and nearly that shape is already in `socket.rs`.
 
 *Hunter `foundation`; paths relative to `crates/`.*
 
 Three loops implement the same protocol: attempt until something happens, one last look after the
 end, nothing after the bar, a pause when readiness leads nowhere, an end to interruptions:
 
-- `complete` in `straumr-time/src/socket.rs`, over the trait `Steps`;
+- `complete` in `straumr-host/src/socket.rs`, over the trait `Steps`;
 - `Taken::complete` in `straumr-server/src/blocking/taken.rs`;
 - `wait` with `attempt` in `straumr-ws/src/dial/blocking.rs`.
 
@@ -801,11 +801,11 @@ budget of 32 reads (`READS`) in the asynchronous TLS driver, 16 (`READS`) in `st
 
 *Hunter `ws-drivers`; paths relative to `crates/straumr-ws/src/`.*
 
-`devtools/fuzz-ws/src/losses.rs`, `openings.rs` and `pump.rs` define `ANSWER = 1_000`, `SECOND = 1_000`, `TURN = 64 + 1` and `TURNS = 3 * 64 + 1`. The comments name `straumr_time::LAST_ANSWER_TIME`, which is public and could be used. An oracle may be independent on purpose, but then a changed constant looks like a driver bug.
+`devtools/fuzz-ws/src/losses.rs`, `openings.rs` and `pump.rs` define `ANSWER = 1_000`, `SECOND = 1_000`, `TURN = 64 + 1` and `TURNS = 3 * 64 + 1`. The comments name `straumr_host::LAST_ANSWER_TIME`, which is public and could be used. An oracle may be independent on purpose, but then a changed constant looks like a driver bug.
 
 *Hunter `fuzzers`; paths relative to `devtools/`, or `devtools/fuzz/src/` for a bare file name.*
 
-`straumr_time::LAST_ANSWER_TIME` is public. `losses.rs` (`ANSWER`), `pump.rs` (`ANSWER`) and
+`straumr_host::LAST_ANSWER_TIME` is public. `losses.rs` (`ANSWER`), `pump.rs` (`ANSWER`) and
 `openings.rs` (`SECOND`) each restate it as `1_000`, each with a comment that names the constant. One
 restatement would be a deliberate independent expectation. Three in one crate is a copy. Put one in
 `line.rs`, either derived or deliberately literal.
@@ -872,7 +872,7 @@ resolves again.
 
 *Hunter `foundation`; paths relative to `crates/`.*
 
-`straumr_time::sockets::{Stage, OptionName, SetupError}` and
+`straumr_host::sockets::{Stage, OptionName, SetupError}` and
 `straumr_diagnostics::SocketOperation` with `straumr-http`'s `Step` are two vocabularies for one
 question. They overlap in `Nonblocking`, `NoDelay`, `Keepalive`. Only the second reaches an
 operator or a caller: `DialError::socket_failure()` is typed. `SetupError` is read by nobody outside
@@ -887,7 +887,7 @@ crate, with `raw_os_error`, `is_exhausted` and `is_no_family` as methods that lo
 
 *Hunter `http-transport`; paths relative to `crates/straumr-http/src/`.*
 
-**Which socket setup step failed?** `straumr_time::sockets::{Stage, OptionName, SetupError}` (server) and `socket/failure.rs::Step` with `SocketOperation` (client) are two vocabularies for one thing.
+**Which socket setup step failed?** `straumr_host::sockets::{Stage, OptionName, SetupError}` (server) and `socket/failure.rs::Step` with `SocketOperation` (client) are two vocabularies for one thing.
 
 ## CON-182 - Smaller decisions of the foundation with two owners
 
@@ -895,10 +895,10 @@ crate, with `raw_os_error`, `is_exhausted` and `is_no_family` as methods that lo
 
 - **Unique numbers.** `diagnostics::allocate`, `Identity::number` in `lock.rs`, `BodyIdentities`
   in `straumr-http-core/src/body.rs` and `Stamp` in `straumr-http/src/session/order.rs` each decide what happens when 64
-  bits run out: panic, abort, panic, panic. `straumr-time` depends on the diagnostics crate for
+  bits run out: panic, abort, panic, panic. `straumr-host` depends on the diagnostics crate for
   `allocate` in `Operation::within`, which is not a diagnostic. It belongs in `straumr-base`.
-- **How a poll cadence grows.** `Backoff` in `straumr-time` has three users. The process reaper has
-  its own `Policy { first, growth, ceiling }` and doubling, since it cannot depend on that crate.
+- **How a poll cadence grows.** `Backoff` in `straumr_base::time` has three users. The process reaper has
+  its own `Policy { first, growth, ceiling }` and doubling.
 
 ## CON-183 - Remaining settings inventories and guide generation
 

@@ -1,7 +1,6 @@
 mod exchange;
 mod plan;
 mod scope;
-use crate::{Clock, Cutoff, Deadline};
 pub use exchange::{Exchanged, Step, exchange};
 use scope::scoped;
 use std::{
@@ -12,6 +11,7 @@ use std::{
     thread,
     time::Duration,
 };
+use straumr_base::time::{Clock, Cutoff, Deadline};
 
 /// How long to leave a transport alone that says it is ready and is not. A wait that
 /// took at least this long is one that waited.
@@ -276,16 +276,17 @@ struct Active {
 /// # #[cfg(feature = "socket")]
 /// # fn main() -> std::io::Result<()> {
 /// use std::{io::Read, net::{TcpListener, TcpStream}, sync::Arc, time::{Duration, Instant}};
-/// use straumr_time::{Bound, Deadline, Operation, SystemClock, TimedSocket};
+/// use straumr_base::time::Deadline;
+/// use straumr_host::{Bound, Operation, SystemClock, TimedSocket};
 ///
 /// let listener = TcpListener::bind("127.0.0.1:0")?;
 /// // No timeout is set, and the peer says nothing.
 /// let mut socket = TimedSocket::new(TcpStream::connect(listener.local_addr()?)?)?;
 /// let mut read = Operation::default();
 /// let bound = Bound {
-///     cutoff: straumr_time::Cutoff::after(Arc::new(SystemClock),Duration::from_millis(10)),
-///     write: straumr_time::WritePolicy::FinalAttempt,
-///     transport: straumr_time::TransportTimeout::Keep,
+///     cutoff: straumr_base::time::Cutoff::after(Arc::new(SystemClock),Duration::from_millis(10)),
+///     write: straumr_host::WritePolicy::FinalAttempt,
+///     transport: straumr_host::TransportTimeout::Keep,
 /// };
 /// let error = read.within_io(Some(bound), || socket.read(&mut [0])).unwrap_err();
 /// assert!(read.resume(&error));
@@ -428,7 +429,12 @@ pub enum Opportunity {
 impl Opportunity {
     /// A hard barrier takes precedence over the ordinary last look.
     /// Unrelated limits cannot authorize an attempt.
-    pub fn at(now: crate::Reading, end: Deadline, bar: Deadline, may_wait: bool) -> Option<Self> {
+    pub fn at(
+        now: straumr_base::time::Reading,
+        end: Deadline,
+        bar: Deadline,
+        may_wait: bool,
+    ) -> Option<Self> {
         let (barred, expired) = (bar.passed(now)?, end.passed(now)?);
         Some(if barred {
             Self::Barred
@@ -509,15 +515,15 @@ impl Until {
 /// [`TransportWaits::no_input`]. It is used on the thread it was made on, and not kept.
 pub trait Watch {
     /// The time until `end` on the clock of the transport, as [`Deadline::left`].
-    fn left(&self, end: Deadline) -> crate::Remaining {
+    fn left(&self, end: Deadline) -> straumr_base::time::Remaining {
         end.left(self.now()).expect("one timer clock")
     }
 
     /// Time on the transport clock. Override this and [`Self::pause`] together
     /// for virtual time, including waits without a deadline.
-    fn now(&self) -> crate::Reading {
+    fn now(&self) -> straumr_base::time::Reading {
         // real-time: for a transport that waits in the system. Any other says its own.
-        crate::Reading::system()
+        straumr_base::time::Reading::system()
     }
 
     /// Lets time pass after repeated immediate wakeups without progress. It may take less than
@@ -822,7 +828,7 @@ pub fn deferred() -> io::Error {
 /// Whether this is the direct result of [`deferred`].
 ///
 /// ```
-/// use straumr_time::{deferred, is_deferred};
+/// use straumr_host::{deferred, is_deferred};
 /// assert!(is_deferred(&deferred()));
 /// assert!(!is_deferred(&std::io::ErrorKind::Other.into()));
 /// ```
@@ -857,10 +863,10 @@ impl std::error::Error for Recalled where Self: Send + Sync + 'static {}
 /// ```
 /// use std::io::ErrorKind;
 ///
-/// let error = straumr_time::recalled();
+/// let error = straumr_host::recalled();
 /// assert_eq!(error.kind(), ErrorKind::TimedOut);
-/// assert!(straumr_time::is_recalled(&error));
-/// assert!(!straumr_time::is_recalled(&ErrorKind::TimedOut.into()));
+/// assert!(straumr_host::is_recalled(&error));
+/// assert!(!straumr_host::is_recalled(&ErrorKind::TimedOut.into()));
 /// ```
 #[must_use]
 pub fn recalled() -> io::Error {
@@ -915,7 +921,7 @@ fn transport(error: &io::Error) -> Option<&Arc<()>> {
 ///
 /// ```
 /// use std::io::{self, ErrorKind, Read, Write};
-/// use straumr_time::{TransportWaits, without_waiting};
+/// use straumr_host::{TransportWaits, without_waiting};
 ///
 /// /// It has no room, and nothing to read.
 /// #[derive(Default)]

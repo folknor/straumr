@@ -3,8 +3,9 @@
 use super::drive::{Next, Port, ReadMode, Search, Shaking, Stop};
 use super::*;
 use std::io::{Read, Write};
-use straumr_time::{BoundedIo, news_of_loss, without_waiting};
-use straumr_time::{Clock, SystemClock};
+use straumr_base::time::Clock;
+use straumr_host::SystemClock;
+use straumr_host::{BoundedIo, news_of_loss, without_waiting};
 
 /// A transport that keeps the thread waiting, or says `WouldBlock`.
 #[derive(Default)]
@@ -29,9 +30,9 @@ pub(super) struct Pause {
     reason: io::Error,
 }
 
-fn stopped(error: io::Error, way: straumr_time::Way) -> Stop<Pause> {
-    use straumr_time::Retry;
-    let needs = match straumr_time::blocking_retry(&error, way) {
+fn stopped(error: io::Error, way: straumr_host::Way) -> Stop<Pause> {
+    use straumr_host::Retry;
+    let needs = match straumr_host::blocking_retry(&error, way) {
         Retry::Input => Needs::Input,
         Retry::Room => Needs::Room,
         Retry::Deferred => Needs::Retry,
@@ -59,7 +60,7 @@ impl Blocking {
                 }
             },
         };
-        result.map_err(|e| stopped(e, straumr_time::Way::Write))
+        result.map_err(|e| stopped(e, straumr_host::Way::Write))
     }
 }
 
@@ -80,7 +81,7 @@ impl<S: Read + Write> Port<S> for Blocking {
                 None => return Err(Stop::Later(no_room)),
             },
         };
-        result.map_err(|e| match stopped(e, straumr_time::Way::Read) {
+        result.map_err(|e| match stopped(e, straumr_host::Way::Read) {
             Stop::Later(Pause {
                 needs: Needs::Input,
                 reason,
@@ -117,7 +118,7 @@ impl<S: Read + Write> Port<S> for Blocking {
     fn look_again(&mut self, halt: &Pause, _: &mut Search) -> Option<Pause> {
         (halt.needs == Needs::Retry).then(|| Pause {
             needs: Needs::Retry,
-            reason: straumr_time::deferred(),
+            reason: straumr_host::deferred(),
         })
     }
     fn last_words(&mut self) {}
@@ -140,7 +141,7 @@ impl<S: Read + Write> TlsStream<S> {
     /// The handshake has no deadline of its own: it blocks in the
     /// transport's `read` and `write`, which a generic `Read + Write` gives
     /// this driver no way to interrupt. Bound it on the transport before the
-    /// call, with the timeouts of a `straumr_time::TimedSocket` or a
+    /// call, with the timeouts of a `straumr_host::TimedSocket` or a
     /// wrapper that fails after a deadline; a timeout surfaces as that
     /// I/O error and ends the handshake. The timeouts of a socket bound each
     /// read and write by itself, and those of a `TcpStream` start over after a signal: see
@@ -394,7 +395,7 @@ impl<S: Read + Write> TlsStream<S> {
     /// sends first, so two peers that both write until neither has room would
     /// wait for each other for ever. This is the way out.
     ///
-    /// Over a `straumr_time::TimedSocket` a plain read does that by itself, once
+    /// Over a `straumr_host::TimedSocket` a plain read does that by itself, once
     /// there was no room in time.
     ///
     /// A transport that waits for input would do so while the peer waits for
@@ -434,12 +435,12 @@ impl<S: BoundedIo> BoundedIo for TlsStream<S> {
     }
 }
 
-impl<S: straumr_time::Punctual> straumr_time::Punctual for TlsStream<S> {
-    fn say_goodbye(&mut self, confirmation: straumr_time::Confirmation) -> io::Result<()> {
+impl<S: straumr_host::Punctual> straumr_host::Punctual for TlsStream<S> {
+    fn say_goodbye(&mut self, confirmation: straumr_host::Confirmation) -> io::Result<()> {
         self.close()?;
         self.io.say_goodbye(confirmation)
     }
-    fn shut_output(&self) -> io::Result<straumr_time::WriteEnd> {
+    fn shut_output(&self) -> io::Result<straumr_host::WriteEnd> {
         self.io.shut_output()
     }
     fn discard(&mut self, chunk: &mut [u8]) -> io::Result<usize> {

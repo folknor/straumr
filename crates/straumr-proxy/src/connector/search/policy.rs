@@ -30,7 +30,7 @@ impl<'a> Policy<'a> {
     pub fn pending(&self) -> bool {
         !self.waiting.is_empty()
     }
-    pub fn stop_at(&self, limit: &Plan, now: straumr_time::Reading) -> Plan {
+    pub fn stop_at(&self, limit: &Plan, now: straumr_base::time::Reading) -> Plan {
         limit.share(now, self.count)
     }
     pub fn next(&mut self) -> Option<(Start, Candidate<'a>)> {
@@ -41,7 +41,11 @@ impl<'a> Policy<'a> {
         self.begun += 1;
         Some((order, self.waiting.remove(0)))
     }
-    pub fn allocate(&mut self, limit: &Plan, now: straumr_time::Reading) -> Option<Allocation<'a>> {
+    pub fn allocate(
+        &mut self,
+        limit: &Plan,
+        now: straumr_base::time::Reading,
+    ) -> Option<Allocation<'a>> {
         let plan = match self.decided {
             Some(_) => self.stop_at(limit, now),
             None => limit.whole(),

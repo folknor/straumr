@@ -1,6 +1,6 @@
 //! PAC uses the addresses without TCP ports.
 use std::net::IpAddr;
-pub use straumr_time::dns::Unresolved;
+pub use straumr_host::dns::Unresolved;
 
 pub(in crate::pac::script) type Found = Result<Vec<IpAddr>, Unresolved>;
 
@@ -11,7 +11,7 @@ pub(in crate::pac::script) fn lookup(name: &str) -> Found {
     if name.contains('\0') {
         return Err(Unresolved::Missing);
     }
-    straumr_time::dns::lookup(name, 0)
+    straumr_host::dns::lookup(name, 0)
         .map(|list| list.into_iter().map(|addr| addr.ip()).collect())
         .map_err(|error| error.kind())
 }

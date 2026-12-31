@@ -39,7 +39,7 @@ anchors needed beyond 2028. See [transition dates and primary sources](https://g
 
 ```rust,no_run
 use straumr_tls::{TlsStream, tls::{ClientConfig, ClientPolicy, Connection, RootCertStore, Trust}};
-use straumr_time::TimedSocket;
+use straumr_host::TimedSocket;
 use std::{io::Write, net::TcpStream, time::Duration};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -47,8 +47,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let target = ClientConfig::builder(ClientPolicy::public(), trust)
         .server_name("example.com").alpn(vec![b"http/1.1".to_vec()]).build()?;
     let mut tcp = TimedSocket::new(TcpStream::connect("example.com:443")?)?;
-    tcp.set_read_timeout(straumr_time::Timeout::After(Duration::from_secs(30)));
-    tcp.set_write_timeout(straumr_time::Timeout::After(Duration::from_secs(30)));
+    tcp.set_read_timeout(straumr_base::time::Timeout::After(Duration::from_secs(30)));
+    tcp.set_write_timeout(straumr_base::time::Timeout::After(Duration::from_secs(30)));
     let mut tls = TlsStream::new(tcp, Connection::client(&target)?)?;
     tls.write_all(b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")?;
     std::io::copy(&mut tls, &mut std::io::stdout())?;
@@ -63,8 +63,8 @@ and call `config.with_server_name(name)` with a parsed `tls::ReferenceName`
 for each host. The reusable `ClientConfig` keeps the compiled policy.
 `config.unnamed()` fails if verification requires a name.
 
-`TlsStream` wraps any `Read + Write`. `TimedSocket` comes from
-`straumr-time = { version = "0.0.2", features = ["socket"] }` and keeps
+`TlsStream` wraps any `Read + Write`. The example uses `straumr-base` for
+`Timeout` and the `straumr-host/socket` feature for `TimedSocket`, which keeps
 blocking timeouts accurate across signals and on Windows. Call `close()`
 explicitly before dropping the stream to send `close_notify`; transport EOF
 without `close_notify` is reported as `UnexpectedEof` with

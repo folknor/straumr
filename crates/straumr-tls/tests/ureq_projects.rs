@@ -295,12 +295,14 @@ fn ureq_projects_streams() {
         assert!(!request.to_ascii_lowercase().contains("transfer-encoding:"));
         // While the client is waiting for 100, it must send no body records.
         let socket = tls.get_mut();
-        socket.set_read_timeout(straumr_time::Timeout::After(Duration::from_millis(30)));
+        socket.set_read_timeout(straumr_base::time::Timeout::After(Duration::from_millis(
+            30,
+        )));
         let error = socket
             .peek(&mut [0; 1])
             .expect_err("body arrived before 100");
         assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
-        socket.set_read_timeout(straumr_time::Timeout::After(patience()));
+        socket.set_read_timeout(straumr_base::time::Timeout::After(patience()));
         tls.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").unwrap();
         let mut part = [0; CHUNK.len()];
         for _ in 0..4 {

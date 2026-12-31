@@ -7,12 +7,12 @@ use std::sync::{
 };
 use std::thread;
 use std::time::Duration;
+use straumr_base::time::Timeout;
 use straumr_server::{
     BodyError, Cancelled, FailureCause, HttpRule, ListenerEvent, NonZeroDuration, Phase, Response,
     blocking::*,
 };
 use straumr_test_support::{AskedClock, HandClock, Peer, eventually, patience};
-use straumr_time::Timeout;
 
 use crate::support;
 
@@ -140,7 +140,7 @@ fn exercise(end: End, claim: bool) {
                 let _waiting = Waiting(jobs, drop_tx);
                 enqueue.send(()).unwrap();
                 assert_eq!(
-                    ctx.wait(&rx, straumr_time::Reading::system() + support::BEYOND)?,
+                    ctx.wait(&rx, straumr_base::time::Reading::system() + support::BEYOND)?,
                     Wait::Ready(())
                 );
                 Ok(Response::new(straumr_server::FinalStatus::OK))
@@ -251,7 +251,7 @@ fn swallowed_cancellation_cannot_send_a_response() {
                 let (_send, rx) = reply_channel::<()>();
                 tx.send(()).unwrap();
                 assert!(
-                    ctx.wait(&rx, straumr_time::Reading::system() + support::BEYOND)
+                    ctx.wait(&rx, straumr_base::time::Reading::system() + support::BEYOND)
                         .is_err()
                 );
                 Ok(Response::new(straumr_server::FinalStatus::OK))
@@ -281,7 +281,7 @@ fn wait_distinguishes_reply_expiry_and_worker_side_discard() {
         s.serve_with_context(|_, _| -> Answer {
             Decision::ReadBody(|_, ctx| {
                 let (tx, rx) = reply_channel();
-                let deadline = straumr_time::Reading::system();
+                let deadline = straumr_base::time::Reading::system();
                 assert_eq!(ctx.wait(&rx, deadline)?, Wait::Expired);
                 tx.send(1).unwrap();
                 assert_eq!(ctx.wait(&rx, deadline)?, Wait::Ready(1));

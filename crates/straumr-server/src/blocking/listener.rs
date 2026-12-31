@@ -23,8 +23,9 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use std::task::Waker;
+use straumr_base::time::Clock;
 use straumr_base::{RankedGuard, Signal, wakers::wake_all};
-use straumr_time::{Clock, Timer, Watched};
+use straumr_host::{Timer, Watched};
 
 pub(crate) use crate::admission::Origin;
 
@@ -182,7 +183,7 @@ impl ShutdownHandle {
     pub(crate) fn detached() -> Self {
         let stop = Events::default().stop;
         stop.configure(
-            Arc::new(straumr_time::SystemClock),
+            Arc::new(straumr_host::SystemClock),
             crate::Admission::default(),
         );
         stop
@@ -193,7 +194,7 @@ impl ShutdownHandle {
         self.0.configure(clock, admission);
     }
 
-    pub(crate) fn now(&self) -> straumr_time::Reading {
+    pub(crate) fn now(&self) -> straumr_base::time::Reading {
         self.0.now()
     }
 
@@ -237,7 +238,7 @@ impl ShutdownHandle {
     /// Give the connections `drain` for the rest of their work after a stop,
     /// also after one that has come already.
     #[cfg(test)]
-    pub(crate) fn set_drain(&self, drain: straumr_time::Timeout) {
+    pub(crate) fn set_drain(&self, drain: straumr_base::time::Timeout) {
         self.lock().drain = drain;
     }
 
@@ -250,8 +251,8 @@ impl ShutdownHandle {
     /// See [`Hall::check`].
     pub(crate) fn check(
         &self,
-        clock: impl FnOnce() -> straumr_time::Reading,
-    ) -> Result<(straumr_time::Reading, Deadline), Cancelled> {
+        clock: impl FnOnce() -> straumr_base::time::Reading,
+    ) -> Result<(straumr_base::time::Reading, Deadline), Cancelled> {
         self.0.check(clock)
     }
 
@@ -292,7 +293,7 @@ impl ShutdownHandle {
     /// Wait without stopping. Returns remaining registered connections.
     /// Zero is final only after stop. A handler counts itself, so wait from
     /// outside handlers. Application-owned worker threads need their own join.
-    pub fn wait(&self, timeout: straumr_time::Timeout) -> usize {
+    pub fn wait(&self, timeout: straumr_base::time::Timeout) -> usize {
         let Some(clock) = self.0.configured() else {
             // Registration cannot begin until the clock is published.
             return 0;
@@ -302,13 +303,13 @@ impl ShutdownHandle {
 
     /// The same by the system's time, whatever that of the server says.
     #[cfg(feature = "stub")]
-    pub(crate) fn wait_really(&self, timeout: straumr_time::Timeout) -> usize {
-        let clock: Arc<dyn Clock> = Arc::new(straumr_time::SystemClock);
+    pub(crate) fn wait_really(&self, timeout: straumr_base::time::Timeout) -> usize {
+        let clock: Arc<dyn Clock> = Arc::new(straumr_host::SystemClock);
         self.wait_on(&clock, timeout)
     }
 
-    fn wait_on(&self, clock: &Arc<dyn Clock>, timeout: straumr_time::Timeout) -> usize {
-        let deadline = Deadline::after(straumr_time::now(clock.as_ref()), timeout);
+    fn wait_on(&self, clock: &Arc<dyn Clock>, timeout: straumr_base::time::Timeout) -> usize {
+        let deadline = Deadline::after(straumr_base::time::now(clock.as_ref()), timeout);
         let mut sleeper = self.sleeper(clock);
         loop {
             sleeper.begin();
@@ -328,7 +329,7 @@ impl ShutdownHandle {
     pub(crate) fn sleeper(&self, clock: &Arc<dyn Clock>) -> Sleeper {
         Sleeper::new(
             Connections(self.clone()),
-            straumr_time::BlockingClock::require(Arc::clone(clock)),
+            straumr_host::BlockingClock::require(Arc::clone(clock)),
         )
     }
 
@@ -354,14 +355,14 @@ impl ShutdownHandle {
     fn pause(&self, end: Deadline, cap: Instant) {
         let mut sleeper = self.sleeper(self.0.clock());
         sleeper.begin();
-        let _late = sleeper.sleep(end, Some(straumr_time::SystemWake::at(cap)), |state| {
+        let _late = sleeper.sleep(end, Some(straumr_host::SystemWake::at(cap)), |state| {
             !state.stopped()
         });
     }
 }
 
 /// See [`ShutdownHandle::sleeper`].
-pub(crate) type Sleeper = straumr_time::Sleeper<Connections>;
+pub(crate) type Sleeper = straumr_host::Sleeper<Connections>;
 
 /// The registry, for who sleeps until it changes. It is not the handle's that this can be done,
 /// which is public.
@@ -541,7 +542,7 @@ impl Slot {
     }
 
     #[cfg(feature = "tls")]
-    pub fn remaining(&self) -> Result<straumr_time::Remaining, Cancelled> {
+    pub fn remaining(&self) -> Result<straumr_base::time::Remaining, Cancelled> {
         let (now, end) = self.stop().check(|| self.stop().now())?;
         Ok(end.left(now).expect("one server clock"))
     }
@@ -558,7 +559,7 @@ pub(crate) enum Fate {
 #[cfg(all(test, feature = "tls"))]
 impl Slot {
     pub fn register(socket: Endpoint, reading_head: bool, clock: Arc<dyn Clock>) -> Self {
-        let now = straumr_time::now(clock.as_ref());
+        let now = straumr_base::time::now(clock.as_ref());
         let events = Events::default();
         events.stop.configure(clock, crate::Admission::default());
         let seat = events
@@ -585,7 +586,7 @@ impl Slot {
             record: Default::default(),
         }
     }
-    pub fn set_drain(&self, drain: straumr_time::Timeout) {
+    pub fn set_drain(&self, drain: straumr_base::time::Timeout) {
         self.stop().set_drain(drain);
     }
     pub fn meet(&self, fate: Fate) {
@@ -900,7 +901,7 @@ where
     ) -> io::Result<()> {
         let Events { stop, sink } = &self.events;
         let mut timer = Timer::new(
-            straumr_time::BlockingClock::require(Arc::clone(stop.0.clock())),
+            straumr_host::BlockingClock::require(Arc::clone(stop.0.clock())),
             wake.waker(),
         );
         let mut waits = Failing::default();
@@ -933,7 +934,7 @@ where
             fds.push(PollFd::new(&wake.0, PollFlags::IN));
             fds.extend(door.open(wait.now).map(|(_, source)| source.poll_fd()));
             // It may have passed since, which is no wait at all.
-            let Some(timeout) = until.left(wait.retry.map(straumr_time::SystemWake::at)) else {
+            let Some(timeout) = until.left(wait.retry.map(straumr_host::SystemWake::at)) else {
                 continue;
             };
             let limit = super::endpoint::timespec(timeout);

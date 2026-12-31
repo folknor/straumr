@@ -4,7 +4,7 @@ use super::{DEFAULT_ATTEMPT_DELAY, DEFAULT_TCP_KEEPALIVE, DialError, DnsPool, Dr
 use super::{DialWaitObserver, Resolver};
 use crate::{ClientConnection, ClientPurpose, Cutoff};
 use std::{fmt, sync::Arc};
-use straumr_time::Timeout;
+use straumr_base::time::Timeout;
 
 /// How names are looked up and sockets are opened. A connector is given these with its
 /// target and passes them on to whatever it dials.
@@ -17,10 +17,10 @@ pub struct DialOptions {
     /// Default: the 16 that are shared.
     pub dns: DnsPool,
     /// Time between the starts of two attempts at different addresses.
-    /// [`straumr_time::Timeout::Off`] waits for one to fail before the next.
+    /// [`straumr_base::time::Timeout::Off`] waits for one to fail before the next.
     /// Default: 250 ms.
     pub attempt_delay: Timeout,
-    /// Idle time before TCP probes the peer. [`straumr_time::Timeout::Off`] leaves the setting of the
+    /// Idle time before TCP probes the peer. [`straumr_base::time::Timeout::Off`] leaves the setting of the
     /// system as it is. Any other time is rounded up to a positive whole second on Unix or
     /// millisecond on Windows, and down to 32767 seconds.
     /// Default: 60 s.

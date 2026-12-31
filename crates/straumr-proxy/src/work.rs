@@ -18,11 +18,11 @@ use std::{
     thread,
     time::Duration,
 };
+use straumr_base::time::{Clock, Cutoff};
+use straumr_base::time::{Remaining, Timeout};
 use straumr_base::{Capacity, Permit};
 use straumr_base::{RankedGuard, panics::Contained};
 use straumr_host::NamedThread;
-use straumr_time::{Clock, Cutoff};
-use straumr_time::{Remaining, Timeout};
 
 use straumr_diagnostics::told_after;
 /// What all blocking work of this process is admitted by. A caller gets all that its work
@@ -50,7 +50,7 @@ impl<T> Owned<T> {
 /// Asked before work that can block a thread by `clock`. One that needs its runtime cannot
 /// wake such a thread.
 pub(crate) fn check_blocking(clock: &dyn Clock) -> crate::LookupResult<()> {
-    if straumr_time::BlockingClock::supports(clock) {
+    if straumr_host::BlockingClock::supports(clock) {
         Ok(())
     } else {
         Err(crate::LookupError::Unsupported(
@@ -159,7 +159,7 @@ impl Allowance {
         work: impl Future<Output = T>,
     ) -> Result<T, NotRun> {
         let mut work = std::pin::pin!(work);
-        let mut alarm: Option<straumr_time::Alarm> = None;
+        let mut alarm: Option<straumr_base::time::Alarm> = None;
         std::future::poll_fn(|cx| {
             if alarm.as_mut().is_some_and(|a| a.poll(cx).is_ready()) {
                 return Poll::Ready(Err(NotRun::NoPlace));
@@ -396,9 +396,9 @@ impl<T: Taken + Send + 'static> Claim<T> {
     ) -> io::Result<R> {
         let own = time.clone();
         let timed = move |turn: &mut T| {
-            let start = straumr_time::now(own.clock.as_ref());
+            let start = straumr_base::time::now(own.clock.as_ref());
             let result = work(turn, &own.budget());
-            let spent = straumr_time::now(own.clock.as_ref())
+            let spent = straumr_base::time::now(own.clock.as_ref())
                 .saturating_duration_since(start)
                 .expect("one worker clock");
             (result, spent)
@@ -470,8 +470,8 @@ async fn on_a_thread<A: Send + 'static>(
 }
 
 struct Done<T> {
-    started: straumr_time::Reading,
-    at: straumr_time::Reading,
+    started: straumr_base::time::Reading,
+    at: straumr_base::time::Reading,
     value: T,
 }
 
@@ -555,7 +555,7 @@ impl<T> Default for Flight<T> {
 
 impl<T: Send + Sync + 'static> Flight<T> {
     /// The result and when it was there.
-    pub(crate) fn done(&self) -> Option<(straumr_time::Reading, &T)> {
+    pub(crate) fn done(&self) -> Option<(straumr_base::time::Reading, &T)> {
         self.done.get().map(|done| (done.at, &done.value))
     }
 
@@ -591,7 +591,7 @@ impl<T: Send + Sync + 'static> Flight<T> {
         if let Some(done) = self.done.get() {
             return Ok(&done.value);
         }
-        let joined = straumr_time::now(time.clock.as_ref());
+        let joined = straumr_base::time::now(time.clock.as_ref());
         // One watch for both the result and the claim. Publishing while holding the
         // turn cannot race another claim, and the board isolates each waiter's wake.
         // The flight checks saturation under the board lock. A second check
@@ -605,11 +605,11 @@ impl<T: Send + Sync + 'static> Flight<T> {
         if let Some(claim) = claim {
             let (this, own) = (Arc::clone(self), time.clone());
             let fill = move |_: &mut Held<()>| {
-                let started = straumr_time::now(own.clock.as_ref());
+                let started = straumr_base::time::now(own.clock.as_ref());
                 let working = AtWork::on(&this);
                 let (value, more) = work(&own.budget());
                 drop(working);
-                let at = straumr_time::now(own.clock.as_ref());
+                let at = straumr_base::time::now(own.clock.as_ref());
                 // From here to `after` no clock is asked, which can panic: what is kept would
                 // not be told.
                 let more = keep(&value, more);
@@ -683,7 +683,7 @@ mod tests {
         let (started_tx, started) = mpsc::channel();
         let (release, hold) = mpsc::channel::<()>();
         let hold = Arc::new(Mutex::new(hold));
-        let clock: Arc<dyn Clock> = Arc::new(straumr_time::SystemClock);
+        let clock: Arc<dyn Clock> = Arc::new(straumr_host::SystemClock);
         let time = Allowance::new(clock, Timeout::Off);
         let work = || {
             let (runs, started, hold) = (Arc::clone(&runs), started_tx.clone(), Arc::clone(&hold));
@@ -725,7 +725,7 @@ mod tests {
     fn work_without_a_result_is_run_for_the_next() {
         let runner = Runner::apart();
         let free = places(&runner);
-        let clock: Arc<dyn Clock> = Arc::new(straumr_time::SystemClock);
+        let clock: Arc<dyn Clock> = Arc::new(straumr_host::SystemClock);
         let time = Allowance::new(clock, Timeout::Off);
         let flight = Arc::new(Flight::default());
         block_on(async {
@@ -1098,7 +1098,7 @@ mod tests {
     fn work_on_a_callers_thread_takes_no_place() {
         let runner = Runner::apart();
         let free = places(&runner);
-        let clock: Arc<dyn Clock> = Arc::new(straumr_time::SystemClock);
+        let clock: Arc<dyn Clock> = Arc::new(straumr_host::SystemClock);
         let time = Allowance::new(clock, Timeout::Off);
         let flight = Arc::new(Flight::default());
         let (started_tx, started) = mpsc::channel();

@@ -210,7 +210,7 @@ mod tests {
                 reached.lock().unwrap().push(a.reached());
             }
         });
-        let end = straumr_time::Cutoff::after(clock.handle(), Duration::from_secs(1));
+        let end = straumr_base::time::Cutoff::after(clock.handle(), Duration::from_secs(1));
         let attempt = Arc::new(Attempt::new(
             Plan {
                 end,

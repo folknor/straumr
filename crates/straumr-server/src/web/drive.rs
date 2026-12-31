@@ -38,8 +38,9 @@ use std::{
     thread,
 };
 use std::{num::NonZeroUsize, time::Instant};
-use straumr_time::Timeout;
-use straumr_time::{Clock, Sleeper};
+use straumr_base::time::Clock;
+use straumr_base::time::Timeout;
+use straumr_host::Sleeper;
 
 /// What a client that leaves before it has its answer takes along.
 ///
@@ -138,7 +139,7 @@ pub struct Config {
     /// that goes out begins the `silence` anew, shows whatever is between the
     /// server and the client that the connection is in use, and finds out if the
     /// client is gone. If half of `silence` is
-    /// shorter, that counts. With [`straumr_time::Timeout::Off`] there are none, and
+    /// shorter, that counts. With [`straumr_base::time::Timeout::Off`] there are none, and
     /// `silence` ends such a stream as it does any other reply.
     pub heartbeat: Timeout<crate::NonZeroDuration>,
     /// Whether a client that leaves ends the work on its request.
@@ -236,7 +237,7 @@ pub(crate) trait Wire: Sources + Sized {
         None
     }
     /// Only a server that accepted the socket owns its TCP policy.
-    fn write_policy(&self, _: straumr_time::Timeout) -> io::Result<()> {
+    fn write_policy(&self, _: straumr_base::time::Timeout) -> io::Result<()> {
         Ok(())
     }
     async fn write(&mut self, b: &[u8], deadline: &mut crate::blocking::WriteLimit)
@@ -433,7 +434,7 @@ impl<S> Socket<S> {
             io.until(Wait(silence, Budget::Source))
                 .map_err(Failed::from)
         };
-        let mut sleeper = Sleeper::alone(straumr_time::BlockingClock::require(Arc::clone(&clock)));
+        let mut sleeper = Sleeper::alone(straumr_host::BlockingClock::require(Arc::clone(&clock)));
         let waker = sleeper.waker();
         let mut cx = task::Context::from_waker(&waker);
         loop {
@@ -452,7 +453,7 @@ impl<S> Socket<S> {
                 // Whose time is up is found above.
                 let _late = sleeper.sleep(
                     end,
-                    Some(straumr_time::SystemWake::at(self.glance_at())),
+                    Some(straumr_host::SystemWake::at(self.glance_at())),
                     |()| true,
                 );
             }
@@ -473,7 +474,7 @@ impl<S> Socket<S> {
     pub(super) fn look(
         &mut self,
         owes: Option<u64>,
-        left: impl Fn(&Conn) -> Result<(straumr_time::Remaining, Deadline), Failed>,
+        left: impl Fn(&Conn) -> Result<(straumr_base::time::Remaining, Deadline), Failed>,
         arrived: Glance<S>,
     ) -> Result<Found, Failed> {
         // A read of the request body may have found that before.
@@ -499,7 +500,7 @@ impl<S> Socket<S> {
 type Glance<S> = fn(
     &mut Socket<S>,
     &mut [u8],
-    (straumr_time::Remaining, Deadline),
+    (straumr_base::time::Remaining, Deadline),
     &mut usize,
 ) -> Transfer<Attempt<usize>>;
 /// The peer has ended its input.
@@ -510,7 +511,7 @@ pub(super) fn gone() -> Failed {
 fn glance<S: Stream>(
     socket: &mut Socket<S>,
     buf: &mut [u8],
-    (left, end): (straumr_time::Remaining, Deadline),
+    (left, end): (straumr_base::time::Remaining, Deadline),
     _: &mut usize,
 ) -> Transfer<Attempt<usize>> {
     let write = left.min(socket.io.write_timeout().budget());
@@ -540,7 +541,7 @@ impl<S: Stream> Wire for &mut Socket<S> {
         mut owes: impl FnMut(&task::Context<'_>) -> Option<u64>,
         work: impl Future<Output = T>,
     ) -> Result<T, Failed> {
-        let mut sleeper = Sleeper::alone(straumr_time::BlockingClock::require(Arc::clone(
+        let mut sleeper = Sleeper::alone(straumr_host::BlockingClock::require(Arc::clone(
             self.io.clock(),
         )));
         let waker = sleeper.waker();
@@ -560,7 +561,7 @@ impl<S: Stream> Wire for &mut Socket<S> {
                 // As in `pull`.
                 let _late = sleeper.sleep(
                     self.io.end()?,
-                    look.map(straumr_time::SystemWake::at),
+                    look.map(straumr_host::SystemWake::at),
                     |()| true,
                 );
             }

@@ -5,6 +5,7 @@ use std::{
     rc::Rc,
     sync::Mutex,
 };
+use straumr_base::time::{Reading, Sleep, TimeBase, TimeSource, Timeout};
 
 #[test]
 fn scopes_nest_and_end_also_with_a_panic() {
@@ -56,7 +57,7 @@ struct Fake {
     seconds: Rc<Cell<u32>>,
     fails: Option<ErrorKind>,
 }
-fn at(start: crate::Reading, seconds: u32) -> Deadline {
+fn at(start: Reading, seconds: u32) -> Deadline {
     Deadline::At(start + Duration::from_secs(1) * seconds)
 }
 /// For a read without a bound.
@@ -74,41 +75,39 @@ fn own(waits: &TransportWaits, end: Deadline) -> Until {
     )
 }
 /// A clock that says what the function does.
-fn start_time() -> crate::Reading {
-    crate::TimeSource::new(())
+fn start_time() -> Reading {
+    TimeSource::new(())
         .base()
         .reading(std::time::Instant::now())
 }
-struct Asked<F>(F, crate::TimeBase);
-impl<F: Fn() -> crate::Reading + Send + Sync> Clock for Asked<F> {
-    fn base(&self) -> crate::TimeBase {
+struct Asked<F>(F, TimeBase);
+impl<F: Fn() -> Reading + Send + Sync> Clock for Asked<F> {
+    fn base(&self) -> TimeBase {
         self.1
     }
     fn now(&self) -> std::time::Instant {
-        (self.0)().at
+        let sample = (self.0)();
+        sample.on(sample.base()).unwrap()
     }
-    fn sleep_until(&self, _: std::time::Instant) -> crate::Sleep {
+    fn sleep_until(&self, _: std::time::Instant) -> Sleep {
         unreachable!("nobody waits for it")
     }
 }
-fn asked(
-    start: crate::Reading,
-    now: impl Fn() -> crate::Reading + Send + Sync + 'static,
-) -> Arc<dyn Clock> {
+fn asked(start: Reading, now: impl Fn() -> Reading + Send + Sync + 'static) -> Arc<dyn Clock> {
     Arc::new(Asked(now, start.base()))
 }
 /// A clock that is set.
-fn other(now: impl Fn() -> crate::Reading + Send + Sync + 'static) -> Arc<dyn Clock> {
-    Arc::new(Asked(now, crate::TimeSource::new(()).base()))
+fn other(now: impl Fn() -> Reading + Send + Sync + 'static) -> Arc<dyn Clock> {
+    Arc::new(Asked(now, TimeSource::new(()).base()))
 }
-fn hand(now: crate::Reading) -> (Arc<Mutex<crate::Reading>>, Arc<dyn Clock>) {
+fn hand(now: Reading) -> (Arc<Mutex<Reading>>, Arc<dyn Clock>) {
     let hand = Arc::new(Mutex::new(now));
     let time = Arc::clone(&hand);
     (hand, asked(now, move || *time.lock().unwrap()))
 }
-struct FakeWatch(crate::Reading, Rc<Cell<u32>>, Option<ErrorKind>);
+struct FakeWatch(Reading, Rc<Cell<u32>>, Option<ErrorKind>);
 impl Watch for FakeWatch {
-    fn now(&self) -> crate::Reading {
+    fn now(&self) -> Reading {
         self.0 + Duration::from_secs(1) * self.1.get()
     }
     fn pause(&self, _: Duration) {
@@ -120,7 +119,7 @@ impl Watch for FakeWatch {
     }
 }
 impl Fake {
-    fn silent(&self, waits: &TransportWaits, start: crate::Reading, end: u32) {
+    fn silent(&self, waits: &TransportWaits, start: Reading, end: u32) {
         waits.no_input(&own(waits, at(start, end)), || {
             Box::new(FakeWatch(start, Rc::clone(&self.seconds), self.fails))
         });
@@ -294,9 +293,9 @@ fn an_exchange_pauses_for_a_lie_alone_and_looks_again_after_it() {
         ready: Cell<bool>,
         log: RefCell<String>,
     }
-    struct Steps(crate::Reading, Rc<Seen>);
+    struct Steps(Reading, Rc<Seen>);
     impl Watch for Steps {
-        fn now(&self) -> crate::Reading {
+        fn now(&self) -> Reading {
             self.0
         }
         fn pause(&self, _: Duration) {
@@ -329,9 +328,9 @@ fn an_exchange_pauses_for_a_lie_alone_and_looks_again_after_it() {
 #[test]
 fn waits_that_lead_nowhere_are_spaced_out() {
     let (waits, start) = (TransportWaits::default(), start_time());
-    struct Immediate(Rc<Cell<crate::Reading>>);
+    struct Immediate(Rc<Cell<Reading>>);
     impl Watch for Immediate {
-        fn now(&self) -> crate::Reading {
+        fn now(&self) -> Reading {
             self.0.get()
         }
         fn pause(&self, length: Duration) {
@@ -376,7 +375,7 @@ fn a_step_that_was_cut_short_is_held_to_the_end() {
 /// A transport on a clock of its own, whose every wait takes all of its time.
 struct Timed {
     waits: TransportWaits,
-    now: Rc<Cell<crate::Reading>>,
+    now: Rc<Cell<Reading>>,
     own: Duration,
 }
 impl Timed {
@@ -392,18 +391,18 @@ impl Timed {
 fn bound(left: Duration) -> Bound {
     let begun = start_time();
     Bound {
-        cutoff: crate::Cutoff::after(other(move || begun), left),
+        cutoff: Cutoff::after(other(move || begun), left),
         write: crate::WritePolicy::FinalAttempt,
         transport: crate::TransportTimeout::Keep,
     }
 }
 
 const HARD: bool = false;
-fn bounded(end: crate::Reading, clock: &Arc<dyn Clock>, last_look: bool, alone: bool) -> Bound {
+fn bounded(end: Reading, clock: &Arc<dyn Clock>, last_look: bool, alone: bool) -> Bound {
     Bound {
-        cutoff: crate::Cutoff::from_engine(
+        cutoff: Cutoff::from_engine(
             Arc::clone(clock),
-            Deadline::At(clock.base().reading(end.at)),
+            Deadline::At(clock.base().reading(end.on(end.base()).unwrap())),
         ),
         write: if last_look {
             crate::WritePolicy::FinalAttempt
@@ -436,7 +435,10 @@ fn a_bound_on_the_same_clock_keeps_its_end() {
                 waits.until(Way::Read, Deadline::Never, &transport)
             })
             .unwrap();
-        assert_eq!(until.end(), Deadline::At(transport.base().reading(end.at)));
+        assert_eq!(
+            until.end(),
+            Deadline::At(transport.base().reading(end.on(end.base()).unwrap()))
+        );
         assert!(until.bounded());
     }
     // One that has passed was before a timeout that begins now.
@@ -531,7 +533,7 @@ fn a_deadline_that_a_call_was_given_holds_in_every_bound() {
     let clock = asked(start, move || start);
     let at = |n: u32| start + PACE * n;
     let never = || Bound {
-        cutoff: crate::Cutoff::after(std::sync::Arc::clone(&clock), crate::Timeout::Off),
+        cutoff: Cutoff::after(std::sync::Arc::clone(&clock), Timeout::Off),
         ..bounded(start, &clock, true, true)
     };
     let set = |end: u32| waits.until(Way::Write, Deadline::At(at(end)), &clock);
@@ -654,7 +656,7 @@ fn a_bound_without_an_end_has_no_mark() {
     let (waits, start) = (TransportWaits::default(), start_time());
     let own = Deadline::At(start + PACE * 5);
     let finite = |length: u32| Bound {
-        cutoff: crate::Cutoff::from_engine(
+        cutoff: Cutoff::from_engine(
             asked(start, move || start),
             Deadline::At(start + PACE * length),
         ),
@@ -662,7 +664,7 @@ fn a_bound_without_an_end_has_no_mark() {
         transport: crate::TransportTimeout::Keep,
     };
     let never = |alone| Bound {
-        cutoff: crate::Cutoff::from_engine(
+        cutoff: Cutoff::from_engine(
             other(|| panic!("there is nothing to ask it for")),
             Deadline::Never,
         ),
@@ -1015,4 +1017,16 @@ fn early_bounds_pause_once_on_the_drivers_clock() {
             assert!(!operation.resume_with(&error, |_| panic!("already resumed")));
         }
     }
+}
+
+#[test]
+fn opportunity_rejects_a_deadline_from_another_timeline() {
+    let now = Reading::system();
+    let other = TimeSource::new(())
+        .base()
+        .reading(std::time::Instant::now());
+    assert_eq!(
+        crate::Opportunity::at(now, Deadline::At(other), Deadline::Never, false),
+        None
+    );
 }

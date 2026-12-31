@@ -10,12 +10,12 @@ use std::{
     },
     task::{Wake, Waker},
 };
+use straumr_base::time::Deadline;
 use straumr_base::{
     nothing_locked,
     panics::{Contained, discard},
     wakers::{CallerWaker, wake_all},
 };
-use straumr_time::Deadline;
 
 /// A connector's future. If its drop panics, that is for whoever drops it.
 type Connected = (Transport, crate::scheduler::slots::Granted);
@@ -32,7 +32,7 @@ impl Drop for Work {
 /// get as far as the dial. `tests/send_depth.rs` keeps an eye on how much is left.
 pub(crate) trait Driven: Send + Sync {
     /// See [`Dial::help`].
-    fn help(&self, now: straumr_time::Reading) -> Option<Deadline>;
+    fn help(&self, now: straumr_base::time::Reading) -> Option<Deadline>;
     /// See [`Dial::lost`].
     fn lost(&self, error: Error);
     /// For its caller.
@@ -227,7 +227,7 @@ impl Dial {
     ///
     /// If the work ends in this poll, that holds for all who wait, also if the caller goes
     /// meanwhile. If it does not, it goes with the caller.
-    fn help(&self, now: straumr_time::Reading) -> Option<Deadline> {
+    fn help(&self, now: straumr_base::time::Reading) -> Option<Deadline> {
         let mut state = self.state.lock();
         if !state.ready || !matches!(state.stage, Stage::Stored(_)) {
             return Some(Deadline::Never);
@@ -272,7 +272,7 @@ impl Dial {
 }
 
 impl Driven for Dial {
-    fn help(&self, now: straumr_time::Reading) -> Option<Deadline> {
+    fn help(&self, now: straumr_base::time::Reading) -> Option<Deadline> {
         Self::help(self, now)
     }
 

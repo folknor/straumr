@@ -1,6 +1,6 @@
 //! How a test waits: for how long, for a condition, for a thread, for the tasks of its peers, for a
 //! future to be woken, and on Tokio time that stands still. Also wakers and payloads that panic in
-//! every way. It knows no other crate of the workspace, so the tests of all of them can use it. Those above `straumr-time` get it from `straumr-test-support`.
+//! every way. It knows no other crate of the workspace, so the tests of all of them can use it. Those above `straumr-host` get it from `straumr-test-support`.
 #![forbid(unsafe_code)]
 
 pub mod child;

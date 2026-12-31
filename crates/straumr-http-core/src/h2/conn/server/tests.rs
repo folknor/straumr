@@ -2725,7 +2725,7 @@ fn a_retained_job_holds_one_slot_through_the_last_write_and_a_late_reset() {
 
 #[test]
 fn only_the_reset_finishing_an_early_reply_needs_a_flush() {
-    use straumr_time::Timeout;
+    use straumr_base::time::Timeout;
     for (code, owed) in [(ErrorCode::NO_ERROR, true), (ErrorCode::CANCEL, false)] {
         let (mut conn, _) = open(ServerConfig::new());
         run_ok(&mut conn, &Client::bare().post(1, &[]).take());

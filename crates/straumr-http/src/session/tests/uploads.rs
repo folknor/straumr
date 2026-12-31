@@ -1,7 +1,7 @@
 use super::*;
 
 fn expecting<E: Engine>(
-    engine: impl FnOnce(&SessionConfig, ClientConnection, straumr_time::Reading) -> E,
+    engine: impl FnOnce(&SessionConfig, ClientConnection, straumr_base::time::Reading) -> E,
     body: Body,
 ) -> (Pumped, Call) {
     let (w, first) = wired(engine);
@@ -141,7 +141,7 @@ fn a_cancelled_stream_does_not_queue_what_its_reader_returns() {
 
     let response = Arc::default();
     let body = Body::stream(Cancel(Arc::clone(&response)), None);
-    let (mut p, mut call) = pumped(h2, straumr_time::Timeout::Off, body);
+    let (mut p, mut call) = pumped(h2, straumr_base::time::Timeout::Off, body);
     p.push(&SETTINGS);
     p.run();
     p.push(&H2_HEAD);
@@ -237,7 +237,7 @@ fn readers_that_panic_cost_nobody_an_answer() {
 /// Bytes behind the end of an answer are a fault too, but not the first.
 #[test]
 fn excess_after_a_failed_write_does_not_hide_it() {
-    let (mut p, mut call) = pumped(h1, straumr_time::Timeout::Off, Body::empty());
+    let (mut p, mut call) = pumped(h1, straumr_base::time::Timeout::Off, Body::empty());
     p.script.0.lock().unwrap().flushes = false;
     p.run();
     {
@@ -311,7 +311,11 @@ fn a_cause_is_dropped_when_the_place_is_free() {
         let slot = slot.grant().unwrap().serve(entry.capacity());
         let call = (!idle).then(|| queued(first, Deadline::Never, Body::empty()));
         let session = Session::new(
-            h1(&cfg, slot.connection(), straumr_time::Reading::system()),
+            h1(
+                &cfg,
+                slot.connection(),
+                straumr_base::time::Reading::system(),
+            ),
             cfg,
             entry.capacity(),
             Security::Hop(Hop::Plain),
@@ -321,7 +325,7 @@ fn a_cause_is_dropped_when_the_place_is_free() {
         let work = Pump::new(line, session, io, slot);
         // The caller has given up.
         drop(call);
-        futures_lite::future::block_on(pump(work, Arc::new(straumr_time::SystemClock)));
+        futures_lite::future::block_on(pump(work, Arc::new(straumr_host::SystemClock)));
         assert!(free.load(SeqCst));
     }
 }

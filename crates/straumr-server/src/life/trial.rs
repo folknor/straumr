@@ -70,7 +70,7 @@ impl Trial {
 fn a_later_abort_cannot_change_what_ended_the_connection() {
     let stop = ShutdownHandle::detached();
     let clock = crate::clock::system();
-    let now = straumr_time::now(clock.as_ref());
+    let now = straumr_base::time::now(clock.as_ref());
     let limits = Limits::listener(stop.clone(), Deadline::At(now), clock);
     let ended = Cancelled::ConnectionDeadline;
     assert_eq!(limits.sample(|| now).unwrap_err(), ended);

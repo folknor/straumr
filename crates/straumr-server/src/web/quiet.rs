@@ -10,15 +10,15 @@ use std::{
     sync::Arc,
     task::{Context, Poll},
 };
-use straumr_time::Clock;
+use straumr_base::time::Clock;
 
 use crate::tuning::web::{JOINED_READS, JOINING};
 
 /// What an application has set for its sources. Nobody else reads those settings.
 #[derive(Clone, Copy)]
 pub(crate) struct Patience {
-    silence: straumr_time::Timeout,
-    heartbeat: straumr_time::Timeout,
+    silence: straumr_base::time::Timeout,
+    heartbeat: straumr_base::time::Timeout,
 }
 
 pub(crate) type Terms = Option<(Patience, Arc<dyn Clock>)>;
@@ -34,22 +34,22 @@ impl Patience {
         Self {
             silence,
             heartbeat: match every {
-                straumr_time::Timeout::Off => every,
+                straumr_base::time::Timeout::Off => every,
                 _ => every.min(silence.share(const { std::num::NonZeroU32::new(2).unwrap() })),
             },
         }
     }
     /// How long a source may be quiet before it is asked for a heartbeat.
-    pub fn interval(self) -> straumr_time::Timeout {
+    pub fn interval(self) -> straumr_base::time::Timeout {
         self.heartbeat
     }
     /// For one read of `reader`, whose time begins now.
     pub fn read<'a>(self, reader: &'a mut Reader, clock: &'a Arc<dyn Clock>) -> Quiet<'a> {
-        let now = straumr_time::now(clock.as_ref());
+        let now = straumr_base::time::now(clock.as_ref());
         let every = if reader.beats() {
             self.heartbeat
         } else {
-            straumr_time::Timeout::Off
+            straumr_base::time::Timeout::Off
         };
         Quiet {
             reader,
@@ -68,14 +68,14 @@ pub(crate) struct Joining {
     /// None for a driver that knows no time.
     clock: Terms,
     /// When the first read began, and when the next one does.
-    times: Option<(straumr_time::Reading, straumr_time::Reading)>,
+    times: Option<(straumr_base::time::Reading, straumr_base::time::Reading)>,
     left: usize,
 }
 impl Joining {
     pub fn new(clock: Terms) -> Self {
         let now = clock
             .as_ref()
-            .map(|(_, clock)| straumr_time::now(clock.as_ref()));
+            .map(|(_, clock)| straumr_base::time::now(clock.as_ref()));
         Self {
             clock,
             times: now.map(|now| (now, now)),
@@ -104,7 +104,7 @@ impl Joining {
         let read = Pin::new(reader).poll_read(cx, out);
         let mut late = false;
         if let (Some((patience, clock)), Some((_, next))) = (&self.clock, &mut self.times) {
-            let now = straumr_time::now(clock.as_ref());
+            let now = straumr_base::time::now(clock.as_ref());
             late = Deadline::after(*next, patience.silence)
                 .passed(now)
                 .unwrap_or(true);
@@ -134,7 +134,7 @@ fn judge(
     read.map(|read| read.map_err(Failed::application))
 }
 
-fn tick(every: straumr_time::Timeout, now: straumr_time::Reading) -> Deadline {
+fn tick(every: straumr_base::time::Timeout, now: straumr_base::time::Reading) -> Deadline {
     every.starting(now)
 }
 
@@ -156,7 +156,7 @@ pub(crate) struct Quiet<'a> {
     reader: &'a mut Reader,
     clock: &'a Arc<dyn Clock>,
     end: Deadline,
-    every: straumr_time::Timeout,
+    every: straumr_base::time::Timeout,
     tick: Deadline,
 }
 
@@ -168,7 +168,7 @@ impl Quiet<'_> {
     fn in_time(&self) -> Result<(), Silent> {
         if self
             .end
-            .passed(straumr_time::now(self.clock.as_ref()))
+            .passed(straumr_base::time::now(self.clock.as_ref()))
             .unwrap_or(true)
         {
             return Err(Silent);
@@ -206,7 +206,7 @@ impl Quiet<'_> {
     /// If a heartbeat is due, the next poll may give it, see [`Reader::beat`]. That alone does
     /// not begin the silence anew.
     pub fn wait(&mut self) -> Wait {
-        let now = straumr_time::now(self.clock.as_ref());
+        let now = straumr_base::time::now(self.clock.as_ref());
         if self.tick.passed(now).unwrap_or(true) {
             self.reader.beat();
             self.tick = tick(self.every, now);
@@ -247,14 +247,14 @@ mod tests {
     }
 
     fn patience(
-        silence: straumr_time::Timeout,
-        heartbeat: impl Into<straumr_time::Timeout>,
+        silence: straumr_base::time::Timeout,
+        heartbeat: impl Into<straumr_base::time::Timeout>,
     ) -> Patience {
         Patience::of(&Config {
             silence,
             heartbeat: match heartbeat.into() {
-                straumr_time::Timeout::After(t) => NonZeroDuration::new(t).unwrap().into(),
-                straumr_time::Timeout::Off => straumr_time::Timeout::Off,
+                straumr_base::time::Timeout::After(t) => NonZeroDuration::new(t).unwrap().into(),
+                straumr_base::time::Timeout::Off => straumr_base::time::Timeout::Off,
             },
             ..Config::default()
         })
@@ -281,8 +281,8 @@ mod tests {
         ] {
             let mut source = Reader::plain(Slow(vec![(takes, says)].into_iter()));
             let clock = hand::clock();
-            let mut quiet =
-                patience((SECOND * 5).into(), straumr_time::Timeout::Off).read(&mut source, &clock);
+            let mut quiet = patience((SECOND * 5).into(), straumr_base::time::Timeout::Off)
+                .read(&mut source, &clock);
             let read = quiet.poll(&mut Context::from_waker(Waker::noop()), &mut [0]);
             let Poll::Ready(read) = read else {
                 panic!("it was ready")
@@ -303,7 +303,7 @@ mod tests {
         for (first, second, beats) in [(1, 0, true), (1, 4, false), (5, 0, false)] {
             let mut source = events(vec![(first, Poll::Pending), (second, Poll::Pending)]);
             let clock = hand::clock();
-            let mut quiet = patience(straumr_time::Timeout::After(SECOND * 5), SECOND)
+            let mut quiet = patience(straumr_base::time::Timeout::After(SECOND * 5), SECOND)
                 .read(&mut source, &clock);
             let mut out = [0; 64];
             assert!(quiet.poll(&mut cx, &mut out).is_pending());
@@ -322,12 +322,12 @@ mod tests {
         let mut source = Reader::plain(Slow(Vec::new().into_iter()));
         let clock = hand::clock();
         let shortest = patience(
-            straumr_time::Timeout::After(Duration::from_nanos(1)),
+            straumr_base::time::Timeout::After(Duration::from_nanos(1)),
             SECOND,
         );
         assert_eq!(
             shortest.interval(),
-            straumr_time::Timeout::After(Duration::ZERO)
+            straumr_base::time::Timeout::After(Duration::ZERO)
         );
         // Nothing but an event stream has any.
         let mut quiet = shortest.read(&mut source, &clock);
@@ -344,7 +344,7 @@ mod tests {
         let mut source = events(Vec::new());
         let clock = hand::clock();
         let start = clock.now();
-        let mut quiet = patience(straumr_time::Timeout::After(SECOND * 5), SECOND * 2)
+        let mut quiet = patience(straumr_base::time::Timeout::After(SECOND * 5), SECOND * 2)
             .read(&mut source, &clock);
         for (after, until) in [
             (0, Some(2)),

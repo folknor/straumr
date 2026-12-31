@@ -7,11 +7,11 @@ this repository, is of other crates: no fuzzer targets this one, and of what it 
 only Base64 is reached from one of them.
 
 What every crate of the straumr networking stack does with errors, panics and locks, how it
-wipes memory, its Base64 and calendar, and the numbers that connect events and errors, with no
+wipes memory, its Base64, calendar and time types, and the numbers that connect events and errors, with no
 dependencies by default. `unsafe` code is in the wiping and in the Core Foundation bindings for macOS.
 The crate reports nothing and starts no threads.
 
-Use this crate directly for randomness and wiping, to mark errors from your own TLS implementation
+Use this crate directly for deadlines, randomness and wiping, to mark errors from your own TLS implementation
 as described below, or to name the types of the numbers in diagnostic events, which are in `ids`.
 The crypto, TLS, HTTP core, HTTP client, server, WebSocket, proxy and SFTP crates also
 re-export `WithCauses` at their roots.
@@ -75,6 +75,53 @@ release:
   standard error, and so does code of others that would run with one held.
 - `base64` writes Base64 into whatever the caller has for it, and reads the canonical form alone.
 - `calendar` turns a date into days since 1970 and back, and knows which dates exist.
+
+## Time
+
+Timeout and deadline rules shared by the straumr networking stack.
+
+- Use `Timeout::Off` to disable a limit. `Timeout::After(span)` sets a finite
+  budget. For a timer that must be positive use `Timeout<NonZeroDuration>`.
+- Every span is finite, including `Duration::MAX`. A deadline past the end of the
+  clock clamps to the last instant the clock can represent.
+- No driver is asked for a longer wait than it can arm. Timers wait for a
+  distant deadline at most `MAX_WAIT` (one day) at a time. An operating system
+  call that cannot be continued after it timed out gets the longest timeout it
+  takes instead.
+
+### Deadlines and clocks
+
+`Deadline` holds the first two rules and `Deadline::wake` the third.
+`NonZeroDuration` represents a non-zero interval for periodic work.
+
+```rust
+use std::time::Duration;
+use straumr_base::time::{Deadline, Reading, Remaining, Timeout};
+
+let now = Reading::system();
+let off = Deadline::after(now, Timeout::Off);
+assert_eq!(off, Deadline::Never);
+
+let soon = Deadline::after(now, Duration::from_secs(5));
+assert_eq!(soon.left(now), Some(Remaining::For(Duration::from_secs(5))));
+assert_eq!(soon.earlier(off), Some(soon));
+```
+
+`now(clock)` produces a `Reading` with a time base. Two readings can be
+ordered or subtracted only when their sources agree. Otherwise `partial_cmp`,
+subtraction and deadline calculations return `None`. An unbounded deadline
+works on any timeline. Arming a deadline on the wrong clock is a programming
+error. Use `Cutoff::project` to transfer the remaining budget.
+
+Wrap independently moving state in a `TimeSource` and share it between readers.
+A wrapper that reads another clock unchanged forwards its `base()`.
+Use `TimeSource::runtime` for a source that needs its executor to advance.
+`Cutoff` pairs a `Deadline` with its `Clock` and is what crosses between crates or tasks;
+`Alarm` drives waits for a `Cutoff`. A bare `Deadline` is for state machines
+that are fed timestamps from a single known clock. `Cutoff::cap` returns the
+earlier cutoff and a `CutoffSource` identifying it. A tie goes to `CutoffSource::Added`.
+
+The clock supplies the sleep future. The system and Tokio implementations live in `straumr-host`.
 
 ## License
 

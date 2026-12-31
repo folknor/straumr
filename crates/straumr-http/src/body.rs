@@ -343,7 +343,7 @@ impl Pipe {
             match result {
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {
                     straumr_base::panics::discard(error);
-                    return straumr_time::come_again(cx);
+                    return straumr_host::come_again(cx);
                 }
                 result => self.available = 0..result?,
             }
@@ -706,7 +706,7 @@ impl Body {
                     next => return next,
                 }
             }
-            straumr_time::repoll(cx.waker());
+            straumr_base::time::repoll(cx.waker());
             Poll::Pending
         });
         Self::stream(chunks.into_async_read(), length)

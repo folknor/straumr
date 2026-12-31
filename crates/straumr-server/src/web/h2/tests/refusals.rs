@@ -28,7 +28,7 @@ fn a_431_also_needs_confirmation() {
             info: &info,
             threads: &threads,
             input: said(&mut client),
-            since: straumr_time::Reading::system(),
+            since: straumr_base::time::Reading::system(),
         },
     );
     digest(&mut conn, &mut crate::web::drive::memory_link());

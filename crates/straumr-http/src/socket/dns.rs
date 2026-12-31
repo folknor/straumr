@@ -69,7 +69,7 @@ impl DnsPool {
             .map_err(local_lookup(crate::model::SocketOperation::LookupAdmission))?;
         let host = host.to_owned();
         Self::ask(place, observer.clone(), move || {
-            straumr_time::dns::lookup(&host, port)
+            straumr_host::dns::lookup(&host, port)
         })
         .await
     }
@@ -397,7 +397,7 @@ mod tests {
         config.clock = Some(clock.handle());
         config.connector = Arc::new(Queued(clock));
         config.connect_timeout =
-            straumr_time::Timeout::After(crate::NonZeroDuration::new(LIMIT).unwrap());
+            straumr_base::time::Timeout::After(crate::NonZeroDuration::new(LIMIT).unwrap());
         let client = BlockingClient::try_new(config).unwrap();
         let request = Request::get("http://example.invalid/").unwrap();
         let error = watched(patience(), move || client.send(request).err().unwrap());

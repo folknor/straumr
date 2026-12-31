@@ -142,10 +142,10 @@ use crate::driver::{
 use handshake::TokioStream;
 #[cfg(test)]
 use std::pin::pin;
-pub use straumr_time::TokioClock;
+use straumr_base::time::{Clock, Deadline};
+pub use straumr_host::TokioClock;
 #[cfg(unix)]
-pub use straumr_time::UnixStream;
-use straumr_time::{Clock, Deadline};
+pub use straumr_host::UnixStream;
 use sync_wrapper::SyncWrapper;
 
 use crate::locks::{ParkedLock, SlotsLock};
@@ -200,7 +200,7 @@ struct Turn<'a, 'b> {
     wakers: &'a Wakers,
     split: bool,
     side: Side,
-    budget: straumr_time::Budget,
+    budget: straumr_host::Budget,
     /// This side used its budget or has newly queued output to drive.
     again: bool,
     /// The other side may have something to do now.
@@ -268,7 +268,7 @@ struct Timer {
     /// which every idle connection pays for.
     // Arm owns the shared early-wake and rearm rules. Core chooses the
     // earlier interest and charges the turn for each additional poll.
-    sleep: SyncWrapper<straumr_time::Arm>,
+    sleep: SyncWrapper<straumr_base::time::Arm>,
 }
 
 struct Core<S> {
@@ -282,7 +282,7 @@ struct Core<S> {
     start: crate::keepalive::Epoch,
     timer: Option<Timer>,
     /// Both halves share the timer for the earlier deadline.
-    wanted: [Option<straumr_time::Reading>; 2],
+    wanted: [Option<straumr_base::time::Reading>; 2],
     /// An explicit flush is under way, since this many of them were done.
     flushing: Option<u64>,
 }
@@ -334,7 +334,8 @@ impl<S> Core<S> {
             // Nothing depends on the time any more.
             return Duration::ZERO;
         }
-        self.start.elapsed(straumr_time::now(self.clock.as_ref()))
+        self.start
+            .elapsed(straumr_base::time::now(self.clock.as_ref()))
     }
 
     // A single Cutoff::wait would hide intermediate wakes. At each step
@@ -366,10 +367,10 @@ impl<S> Core<S> {
             ready!(turn.active());
             if self.timer.is_none() {
                 // Can come before `first`.
-                let reading = straumr_time::now(self.clock.as_ref());
+                let reading = straumr_base::time::now(self.clock.as_ref());
                 ready!(turn.active());
                 let sleep =
-                    straumr_time::Arm::new(self.clock.as_ref(), Deadline::At(first), reading)
+                    straumr_base::time::Arm::new(self.clock.as_ref(), Deadline::At(first), reading)
                         .expect("finite deadline");
                 self.timer = Some(Timer {
                     sleep: SyncWrapper::new(sleep),
@@ -379,7 +380,7 @@ impl<S> Core<S> {
             let timer = self.timer.as_mut().expect("just armed");
             let pending = timer.sleep.get_mut().poll(turn.cx).is_pending();
             ready!(turn.active());
-            let now = straumr_time::now(self.clock.as_ref());
+            let now = straumr_base::time::now(self.clock.as_ref());
             if pending && now < timer.sleep.get_mut().target() {
                 return Poll::Pending;
             }
@@ -750,7 +751,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
                 stream,
                 start: crate::keepalive::Epoch::new(
                     &driver.phase.conn,
-                    straumr_time::now(clock.as_ref()),
+                    straumr_base::time::now(clock.as_ref()),
                 ),
                 driver,
                 refusal: None,
@@ -1204,14 +1205,14 @@ fn observer_can_access_the_other_half_after_a_turn() {
     struct Inspect(TokioClock);
     // own clock: it looks from inside each reading, sleep and drop.
     impl Clock for Inspect {
-        fn base(&self) -> straumr_time::TimeBase {
+        fn base(&self) -> straumr_base::time::TimeBase {
             self.0.base()
         }
         fn now(&self) -> Instant {
             inspect();
             self.0.now()
         }
-        fn sleep_until(&self, _: Instant) -> straumr_time::Sleep {
+        fn sleep_until(&self, _: Instant) -> straumr_base::time::Sleep {
             inspect();
             struct Alarm;
             impl Drop for Alarm {

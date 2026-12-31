@@ -558,7 +558,7 @@ pub(crate) struct Engine {
     #[cfg(windows)]
     session: std::sync::OnceLock<crate::system::winhttp::Session>,
     #[cfg(windows)]
-    timeout: straumr_time::Timeout,
+    timeout: straumr_base::time::Timeout,
     #[cfg(windows)]
     auto_logon: bool,
     #[cfg(all(feature = "pac", not(target_os = "macos")))]
@@ -566,9 +566,9 @@ pub(crate) struct Engine {
 }
 impl Engine {
     pub fn new(
-        timeout: straumr_time::Timeout,
+        timeout: straumr_base::time::Timeout,
         auto_logon: bool,
-        #[cfg(feature = "pac")] clock: std::sync::Arc<dyn straumr_time::Clock>,
+        #[cfg(feature = "pac")] clock: std::sync::Arc<dyn straumr_base::time::Clock>,
         #[cfg(feature = "pac")] tuning: crate::PacTuning,
         #[cfg(feature = "pac")] tls: crate::TlsPolicy,
         helpers: &HelperEnvironment,
@@ -620,7 +620,7 @@ impl Engine {
             Dispatch::WinHttp(asked) => {
                 let asked = asked.clone();
                 let (this, target) = (Arc::clone(self), target.clone());
-                let ask = move |_: &mut (), budget: &straumr_time::Cutoff| {
+                let ask = move |_: &mut (), budget: &straumr_base::time::Cutoff| {
                     let session = match this.session.get() {
                         Some(session) => session,
                         None => {

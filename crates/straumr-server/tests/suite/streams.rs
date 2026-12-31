@@ -41,12 +41,15 @@ const DRIVERS: &[Driver] = &[
     Driver::Tokio,
 ];
 
-fn config(silence: straumr_time::Timeout, heartbeat: impl Into<straumr_time::Timeout>) -> Config {
+fn config(
+    silence: straumr_base::time::Timeout,
+    heartbeat: impl Into<straumr_base::time::Timeout>,
+) -> Config {
     let mut config = Config {
         silence,
         heartbeat: match heartbeat.into() {
-            straumr_time::Timeout::After(t) => NonZeroDuration::new(t).unwrap().into(),
-            straumr_time::Timeout::Off => straumr_time::Timeout::Off,
+            straumr_base::time::Timeout::After(t) => NonZeroDuration::new(t).unwrap().into(),
+            straumr_base::time::Timeout::Off => straumr_base::time::Timeout::Off,
         },
         ..Config::default()
     };
@@ -232,9 +235,9 @@ fn led_by_heartbeats(
 fn a_quiet_event_stream_goes_on_with_heartbeats() {
     for &driver in DRIVERS {
         for config in [
-            config(straumr_time::Timeout::After(BEYOND), SHORT),
+            config(straumr_base::time::Timeout::After(BEYOND), SHORT),
             // Half of the silence comes first.
-            config(straumr_time::Timeout::After(SHORT * 10), BEYOND),
+            config(straumr_base::time::Timeout::After(SHORT * 10), BEYOND),
         ] {
             let body = led_by_heartbeats(driver, config, |rx| Reply::sse_chunks(rx.map(Ok)));
             assert!(beaten(&body, &EVENTS), "{driver:?} {body:?}");
@@ -271,7 +274,7 @@ fn heartbeats_go_through_the_filters() {
         let reply = move || Reply::sse_chunks(rx.clone().map(Ok)).filter_body(Loud);
         let (body, whole, ended) = get_seen(
             driver,
-            config(straumr_time::Timeout::After(BEYOND), SHORT),
+            config(straumr_base::time::Timeout::After(BEYOND), SHORT),
             reply,
             seen,
         );
@@ -288,7 +291,7 @@ fn a_pipe_has_heartbeats_between_events_only() {
     let (worker, started) = mpsc::channel();
     let body = led_by_heartbeats(
         Driver::Tokio,
-        config(straumr_time::Timeout::After(BEYOND), SHORT),
+        config(straumr_base::time::Timeout::After(BEYOND), SHORT),
         move |rx| {
             let (mut tx, reply) = runtime::sse();
             let writer = tokio::spawn(async move {
@@ -343,13 +346,13 @@ fn silence_still_ends_what_should_not_be_quiet() {
         let silence = SHORT * 4;
         for case in 0..6 {
             let heartbeat = if case == 0 {
-                straumr_time::Timeout::Off
+                straumr_base::time::Timeout::Off
             } else {
-                straumr_time::Timeout::After(SHORT)
+                straumr_base::time::Timeout::After(SHORT)
             };
             let (body, whole, ended) = get(
                 driver,
-                config(straumr_time::Timeout::After(silence), heartbeat),
+                config(straumr_base::time::Timeout::After(silence), heartbeat),
                 move || match case {
                     0 => quiet(&[EVENT]),
                     1 => quiet(&["data: x\n"]),
@@ -377,7 +380,10 @@ fn silence_still_ends_what_should_not_be_quiet() {
 fn a_busy_source_that_says_nothing_is_silent() {
     for &driver in DRIVERS {
         for case in 0..2 {
-            let config = config(straumr_time::Timeout::After(SHORT), Duration::from_nanos(1));
+            let config = config(
+                straumr_base::time::Timeout::After(SHORT),
+                Duration::from_nanos(1),
+            );
             let (body, whole, ended) = get(driver, config, move || match case {
                 0 => Reply::chunks(FinalStatus::OK, None, stream::repeat_with(|| Ok(""))),
                 _ => Reply::sse_chunks(stuck(&["data: x\n"])),
@@ -415,7 +421,7 @@ fn a_heartbeat_notices_that_the_client_is_gone() {
     });
     let (events_tx, events) = mpsc::sync_channel(8);
     let mut server = web::blocking::Server::new(app).with_events(events_tx);
-    server.config = config(straumr_time::Timeout::Off, SHORT);
+    server.config = config(straumr_base::time::Timeout::Off, SHORT);
     let running = support::Running::start(server);
     let mut peer = running.send(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
     let mut out = Vec::new();

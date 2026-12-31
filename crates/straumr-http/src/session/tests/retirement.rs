@@ -1,5 +1,5 @@
 use super::*;
-use straumr_time::Reading;
+use straumr_base::time::Reading;
 
 #[test]
 fn idle_eof_retires_both_protocols_without_a_goaway() {

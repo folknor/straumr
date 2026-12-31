@@ -57,7 +57,7 @@ pub fn known<'a>(error: &'a (dyn Error + 'static)) -> Option<Known<'a>> {
         crate::PlatformError,
     )
     .or_else(|| straumr_crypto::known(error))
-    .or_else(|| straumr_time::known(error))
+    .or_else(|| straumr_host::known(error))
 }
 
 #[test]

@@ -12,7 +12,7 @@ pub(super) struct Known {
     pub(super) lookup: Stamp,
     /// The last use in the same order, which holds across runtimes, and on the clock of its own.
     used: Stamp,
-    at: straumr_time::Reading,
+    at: straumr_base::time::Reading,
 }
 pub(super) type PathKey = (session::HomeId, Arc<str>);
 
@@ -43,7 +43,7 @@ impl Pool {
         deadline: &Cutoff,
     ) -> Result<Recalled> {
         // As in `checkout`.
-        let now = straumr_time::now(deadline.clock().as_ref());
+        let now = straumr_base::time::now(deadline.clock().as_ref());
         if deadline.end().passed(now).expect("one request clock") {
             return Err(Error::timeout(ConnectStage::Pool, deadline.end()));
         }
@@ -68,7 +68,7 @@ impl Pool {
                 return false;
             };
             self.idle_time
-                .is_some_and(|time| straumr_time::Timeout::After(idle) < time)
+                .is_some_and(|time| straumr_base::time::Timeout::After(idle) < time)
         });
         let Some(route) = known.and_then(|known| known.route.upgrade()) else {
             return ask(path);
@@ -100,7 +100,7 @@ impl Pool {
         asked: Asked,
         route: &RouteId,
         used: Stamp,
-        now: straumr_time::Reading,
+        now: straumr_base::time::Reading,
     ) {
         let Asked { path, lookup, .. } = asked;
         if self.idle_time.is_none() || path.1.len() > KNOWN_PATH_BYTES {
@@ -135,7 +135,7 @@ impl Pool {
         key: &url::Origin,
         way: &RoutePartition,
         asked: Option<Asked>,
-        now: straumr_time::Reading,
+        now: straumr_base::time::Reading,
     ) {
         let (Some(asked), RoutePartition::Chosen(way)) = (asked, way) else {
             return;

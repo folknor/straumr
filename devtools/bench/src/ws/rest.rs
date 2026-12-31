@@ -147,7 +147,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         socket.set_read_timeout(if read_timeout > 0 {
             Duration::from_millis(read_timeout).into()
         } else {
-            straumr_time::Timeout::Off
+            straumr_base::time::Timeout::Off
         });
         let connection = match quiet.side {
             Side::Server => Connection::server(),

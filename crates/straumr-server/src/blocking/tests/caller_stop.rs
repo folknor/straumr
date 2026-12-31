@@ -11,18 +11,18 @@ impl Stream for Own<'_> {
         &mut self,
         buf: &mut [u8],
         wait: Duration,
-        _: straumr_time::Remaining,
+        _: straumr_base::time::Remaining,
     ) -> io::Result<usize> {
         (self.read)(buf, wait)
     }
-    fn write_within(&mut self, data: &[u8], _: straumr_time::Remaining) -> io::Result<usize> {
+    fn write_within(&mut self, data: &[u8], _: straumr_base::time::Remaining) -> io::Result<usize> {
         self.output.borrow_mut().extend_from_slice(data);
         Ok(data.len())
     }
-    fn flush_within(&mut self, _: straumr_time::Remaining) -> io::Result<()> {
+    fn flush_within(&mut self, _: straumr_base::time::Remaining) -> io::Result<()> {
         Ok(())
     }
-    fn finish_writing(&mut self, _: straumr_time::Remaining) -> io::Result<()> {
+    fn finish_writing(&mut self, _: straumr_base::time::Remaining) -> io::Result<()> {
         (self.finish)()
     }
 }
@@ -34,7 +34,8 @@ fn serve_own(
 ) -> (Option<ConnectionError>, Vec<crate::ListenerEvent>) {
     let mut config = crate::web::Config::default();
     config.transport.clocks = clocks();
-    config.transport.connection_timeout = straumr_time::Timeout::After(Duration::from_secs(1000));
+    config.transport.connection_timeout =
+        straumr_base::time::Timeout::After(Duration::from_secs(1000));
     let info = crate::web::ContextInfo {
         stop,
         ..Default::default()
@@ -156,7 +157,7 @@ fn a_connection_that_nobody_can_stop_waits_in_one_go() {
     let source = crate::StopSource::new();
     let token = source.token();
     let source = Cell::new(Some(source));
-    let whole = straumr_time::MAX_WAIT;
+    let whole = straumr_base::time::MAX_WAIT;
     for (stop, expected) in [
         (gone, [whole; 2]),
         (crate::StopToken::default(), [whole; 2]),
@@ -180,7 +181,7 @@ fn a_connection_that_nobody_can_stop_waits_in_one_go() {
             output: &output,
         };
         let mut config = crate::web::Config::default();
-        config.exchange.head_timeouts.head = straumr_time::Timeout::Off;
+        config.exchange.head_timeouts.head = straumr_base::time::Timeout::Off;
         let info = crate::web::ContextInfo {
             stop,
             ..Default::default()
@@ -229,7 +230,7 @@ fn a_callback_stops_at_the_claim_even_with_a_pipeline() {
             stop: source.token(),
             ..Default::default()
         };
-        cfg.transport.linger_timeout = straumr_time::Timeout::After(Duration::ZERO);
+        cfg.transport.linger_timeout = straumr_base::time::Timeout::After(Duration::ZERO);
         let (tx, events) = mpsc::sync_channel(4);
         serve_connection(
             stream,

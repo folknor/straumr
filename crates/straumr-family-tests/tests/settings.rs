@@ -1,7 +1,7 @@
 //! Settings shared across crates and checks of public configurations.
 use std::time::Duration;
+use straumr_base::time::Timeout;
 use straumr_test_support::guide::{GUIDE, SECURITY, TIMEOUTS, bytes, contains_once, tables, time};
-use straumr_time::Timeout;
 
 // Bind the printed name to the same tokens Rust resolves.
 macro_rules! method {
@@ -127,7 +127,7 @@ fn guide_websocket() {
     macro_rules! opening {
         ($($name:ident),+) => {{
             $(
-                let _ = blocking::$name::<straumr_time::TimedSocket>;
+                let _ = blocking::$name::<straumr_host::TimedSocket>;
                 let _ = tokio::$name::<::tokio::io::DuplexStream>;
             )+
         }};
@@ -204,7 +204,10 @@ fn guide_websocket() {
                     (dialer!(with_tcp_keepalive), time(dial.keepalive)),
                     (dialer!(with_attempt_delay), time(dial.attempt_delay)),
                     (
-                        method!(Keepalive::with_ping_interval, straumr_time::NonZeroDuration),
+                        method!(
+                            Keepalive::with_ping_interval,
+                            straumr_base::time::NonZeroDuration
+                        ),
                         "off".into(),
                     ),
                     (
@@ -435,7 +438,7 @@ async fn a_blocking_driver_refuses_a_clock_that_needs_its_executor() {
     use straumr_sftp::{SessionOptions, SettingFault, Sftp};
     use straumr_ws::{ClientHandshake, DialError, Dialer, blocking};
 
-    let clock: Arc<dyn straumr_time::Clock> = Arc::new(straumr_time::TokioClock::current());
+    let clock: Arc<dyn straumr_base::time::Clock> = Arc::new(straumr_host::TokioClock::current());
     let config = straumr_http::Config {
         clock: Some(Arc::clone(&clock)),
         ..Default::default()

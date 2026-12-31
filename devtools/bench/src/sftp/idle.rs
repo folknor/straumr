@@ -34,8 +34,8 @@ use std::time::{Duration, Instant};
 use straumr_bench::figure::field;
 
 use ::tokio::runtime::Handle;
+use straumr_host::{Retry, Way, blocking_retry};
 use straumr_sftp::{SessionOptions, SessionTimeout, Sftp, tokio};
-use straumr_time::{Retry, Way, blocking_retry};
 
 use super::open::{Driver, Holders, WORKER, runtime, say, sftp_server};
 use crate::common::{Args, Failure, Markers, Outcome, Phases, Report};

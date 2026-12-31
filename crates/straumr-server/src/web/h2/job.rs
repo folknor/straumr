@@ -27,8 +27,8 @@ use std::{
     task::{Context, Poll},
 };
 use straumr_base::panics::discard;
+use straumr_base::time::Clock;
 use straumr_http_core::{UsageError, h2::conn::ResponseHead};
-use straumr_time::Clock;
 
 /// `A` is however the app is held where this runs.
 pub(super) struct Job<A> {
@@ -163,7 +163,7 @@ impl Sources for Page<'_> {
                 return Poll::Ready(read);
             }
             match quiet.wait() {
-                Wait::Again => straumr_time::repoll(cx.waker()),
+                Wait::Again => straumr_base::time::repoll(cx.waker()),
                 Wait::Until(end) => self.mail.wake_at(cx, end),
             }
             Poll::Pending
@@ -296,7 +296,7 @@ async fn trailing(
 
 async fn buffered(
     page: &mut Page<'_>,
-    head: (ResponseHead, straumr_time::Timeout),
+    head: (ResponseHead, straumr_base::time::Timeout),
     bytes: &[u8],
     trailers: Option<super::super::reply::Pending>,
 ) -> Result<(), Failed> {

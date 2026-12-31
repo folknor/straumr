@@ -1,10 +1,10 @@
 //! Readiness is advisory. Always probe again after registration.
-#[cfg(any(target_os = "linux", feature = "tokio"))]
+#[cfg(any(target_os = "linux", feature = "tokio-process"))]
 use crate::ProcessId;
-#[cfg(all(feature = "tokio", unix))]
+#[cfg(all(feature = "tokio-process", unix))]
 use std::task::Poll;
 use std::time::Duration;
-#[cfg(feature = "tokio")]
+#[cfg(feature = "tokio-process")]
 use std::{
     future::{Future, poll_fn},
     pin::pin,
@@ -46,7 +46,7 @@ impl WatchFallback {
     pub fn count(self) -> usize {
         self.counter().load(std::sync::atomic::Ordering::Relaxed)
     }
-    #[cfg(any(target_os = "linux", all(feature = "tokio", unix)))]
+    #[cfg(any(target_os = "linux", all(feature = "tokio-process", unix)))]
     fn record(self) {
         self.counter()
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -76,7 +76,7 @@ fn end_of(pid: ProcessId) -> Result<std::os::fd::OwnedFd, WatchFallback> {
 #[derive(Default)]
 pub struct Backoff(Option<Duration>);
 impl Backoff {
-    pub const MAX: Duration = Duration::from_millis(50);
+    pub const MAX: Duration = crate::tuning::process::LIVE_POLL_MAX;
     pub fn pause(&mut self) -> Duration {
         let pause = self.0.unwrap_or(super::PRODUCTION.first);
         self.0 = Some((pause * super::PRODUCTION.growth).min(Self::MAX));
@@ -153,7 +153,7 @@ impl ProcessEnd {
         match self {}
     }
 }
-#[cfg(all(feature = "tokio", unix))]
+#[cfg(all(feature = "tokio-process", unix))]
 fn register_driver<T>(operation: impl FnOnce() -> std::io::Result<T>) -> std::io::Result<T> {
     let mut result = None;
     straumr_base::panics::contain(|| result = Some(operation()));
@@ -164,11 +164,11 @@ fn register_driver<T>(operation: impl FnOnce() -> std::io::Result<T>) -> std::io
 /// On Linux a descriptor of the process says when to ask, to this task and no other,
 /// however many sessions end at once. Where that is not to be had, or it says so too early, as
 /// for a process that is being traced, this [asks again and again](asked).
-#[cfg(feature = "tokio")]
+#[cfg(feature = "tokio-process")]
 pub async fn settled<T>(process: ProcessId, ask: impl FnMut() -> Option<T>) -> T {
-    #[cfg(all(feature = "tokio", target_os = "linux"))]
+    #[cfg(all(feature = "tokio-process", target_os = "linux"))]
     let mut ask = ask;
-    #[cfg(all(feature = "tokio", target_os = "linux"))]
+    #[cfg(all(feature = "tokio-process", target_os = "linux"))]
     if let Ok(end) = registered(process).inspect_err(|why| why.record()) {
         // Behind the opening, so it was the right process if it still runs.
         if let Some(answer) = ask() {
@@ -191,7 +191,7 @@ pub async fn settled<T>(process: ProcessId, ask: impl FnMut() -> Option<T>) -> T
 }
 
 /// See [`end_of`]. To be polled by the current runtime.
-#[cfg(all(feature = "tokio", target_os = "linux"))]
+#[cfg(all(feature = "tokio-process", target_os = "linux"))]
 #[expect(unsafe_code, reason = "Tokio asks for a promise about the descriptor")]
 fn registered(
     process: ProcessId,
@@ -211,7 +211,7 @@ fn registered(
     })
 }
 
-#[cfg(all(feature = "tokio", target_os = "linux"))]
+#[cfg(all(feature = "tokio-process", target_os = "linux"))]
 fn registration<T>(register: impl FnOnce() -> io::Result<T>) -> Result<T, WatchFallback> {
     register_driver(register).map_err(|_| WatchFallback::Registration)
 }
@@ -221,7 +221,7 @@ fn registration<T>(register: impl FnOnce() -> io::Result<T>) -> Result<T, WatchF
 /// On Unix the signal that a child has ended says when to ask, at once and even while
 /// the time of the runtime is paused. The pauses are for when it does not come: it
 /// cannot be registered, or somebody else has replaced its handler.
-#[cfg(feature = "tokio")]
+#[cfg(feature = "tokio-process")]
 pub async fn asked<T>(mut ask: impl FnMut() -> Option<T>) -> T {
     // Before the first look, so that no end falls between the two.
     #[cfg(unix)]
@@ -257,7 +257,7 @@ pub async fn asked<T>(mut ask: impl FnMut() -> Option<T>) -> T {
     }
 }
 
-#[cfg(all(feature = "tokio", target_os = "linux"))]
+#[cfg(all(feature = "tokio-process", target_os = "linux"))]
 #[test]
 fn registration_failure_preserves_the_reason() {
     let runtime = ::tokio::runtime::Builder::new_current_thread()

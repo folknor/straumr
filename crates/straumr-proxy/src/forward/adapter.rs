@@ -11,13 +11,13 @@ use std::{
     sync::Arc,
     task::{Context, Poll},
 };
+use straumr_base::time::Cutoff;
+use straumr_base::time::Deadline;
 use straumr_diagnostics::report;
 use straumr_http::{
     ConnectError as HttpError, Dispatch, ForwardExchange, ForwardProxy, ForwardRequest, OriginHost,
     PreparedForward,
 };
-use straumr_time::Cutoff;
-use straumr_time::Deadline;
 /// What a forwarded request is reported with.
 #[derive(Clone)]
 pub(crate) struct Call {
@@ -213,7 +213,7 @@ mod tests {
         let url = format!("http://{}.test/", "a".repeat(64));
         let origin = OriginHost::from_url(url.parse().unwrap()).unwrap();
         let clock = straumr_test_support::HandClock::new();
-        let deadline = Cutoff::after(clock.handle(), straumr_time::Timeout::Off);
+        let deadline = Cutoff::after(clock.handle(), straumr_base::time::Timeout::Off);
         let fresh = futures_lite::future::block_on(connector.connect(straumr_http::Target {
             origin: origin.clone(),
             address: None,

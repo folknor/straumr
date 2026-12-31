@@ -2,7 +2,7 @@
 use super::*;
 #[cfg(test)]
 use std::time::Duration;
-use straumr_time::Alarm;
+use straumr_base::time::Alarm;
 /// Alternate the address families, starting with that of the first.
 fn interleave(list: Vec<SocketAddr>) -> Vec<SocketAddr> {
     let v6 = list.first().is_some_and(SocketAddr::is_ipv6);
@@ -49,7 +49,7 @@ pub(super) use crate::model::AddressAttempt;
 pub(super) async fn race<T>(
     connection: ClientConnection,
     list: Addresses,
-    delay: straumr_time::Timeout,
+    delay: straumr_base::time::Timeout,
     window: Window<'_>,
     observer: &DialWaitObserver,
     connect: impl Fn(SocketAddr, AddressAttempt) -> Attempt<T>,
@@ -83,7 +83,7 @@ pub(super) async fn race<T>(
         loop {
             if budget == 0 && waiting.len() > 0 {
                 deferred = starts;
-                straumr_time::repoll(cx.waker());
+                straumr_base::time::repoll(cx.waker());
                 return Poll::Pending;
             }
             let staggered = starts == 0;
@@ -180,7 +180,7 @@ mod tests {
         ClientConnection::next(crate::ClientPurpose::Application)
     }
     fn long() -> Cutoff {
-        Cutoff::after(Arc::new(straumr_time::SystemClock), Duration::from_secs(60))
+        Cutoff::after(Arc::new(straumr_host::SystemClock), Duration::from_secs(60))
     }
 
     /// A connect that is still under way is not one that succeeded, which
@@ -198,7 +198,7 @@ mod tests {
                 let observer = DialWaitObserver::default();
                 // Only failure can start the next attempt.
                 let context = DialContext::new(DialOptions {
-                    attempt_delay: straumr_time::Timeout::Off,
+                    attempt_delay: straumr_base::time::Timeout::Off,
                     ..DialOptions::default()
                 });
                 let s = context
@@ -283,7 +283,7 @@ mod tests {
             let result = block_on(poll_once(race(
                 connection(),
                 Addresses::try_from(list).unwrap(),
-                straumr_time::Timeout::After(delay),
+                straumr_base::time::Timeout::After(delay),
                 Window::Start(&long()),
                 &observer,
                 connect,
@@ -389,7 +389,7 @@ mod tests {
             let result = block_on(poll_once(race(
                 connection(),
                 Addresses::try_from(list).unwrap(),
-                straumr_time::Timeout::After(delay),
+                straumr_base::time::Timeout::After(delay),
                 Window::Start(&cutoff),
                 &observer,
                 connect,
@@ -419,21 +419,25 @@ mod tests {
     fn the_stagger_is_armed_only_for_an_address_that_is_left() {
         use futures_lite::future::{block_on, pending};
         use std::sync::Mutex;
+        use straumr_base::time::MAX_WAIT;
         use straumr_test_support::HandClock;
-        use straumr_time::MAX_WAIT;
         let hour = Duration::from_secs(3600);
         for (addresses, delay, expected) in [
-            (1, straumr_time::Timeout::After(hour), vec![]),
-            (3, straumr_time::Timeout::After(hour), vec![hour, hour]),
-            (3, straumr_time::Timeout::Off, vec![]),
+            (1, straumr_base::time::Timeout::After(hour), vec![]),
+            (
+                3,
+                straumr_base::time::Timeout::After(hour),
+                vec![hour, hour],
+            ),
+            (3, straumr_base::time::Timeout::Off, vec![]),
             (
                 2,
-                straumr_time::Timeout::After(MAX_WAIT + hour),
+                straumr_base::time::Timeout::After(MAX_WAIT + hour),
                 vec![MAX_WAIT, hour],
             ),
         ] {
             let clock = HandClock::leaping();
-            let cutoff = Cutoff::after(clock.handle(), straumr_time::Timeout::Off);
+            let cutoff = Cutoff::after(clock.handle(), straumr_base::time::Timeout::Off);
             let started = Mutex::new(0);
             let list = (1..=addresses)
                 .map(|port| SocketAddr::from(([127, 0, 0, 1], port)))
@@ -460,7 +464,7 @@ mod tests {
                 }
             });
             assert_eq!(clock.armed(), expected);
-            let all = if delay == straumr_time::Timeout::Off {
+            let all = if delay == straumr_base::time::Timeout::Off {
                 1
             } else {
                 addresses
@@ -504,7 +508,7 @@ mod tests {
                 let mut dial = Box::pin(race(
                     connection(),
                     Addresses::try_from(list).unwrap(),
-                    straumr_time::Timeout::Off,
+                    straumr_base::time::Timeout::Off,
                     window,
                     &observer,
                     connect,
@@ -577,7 +581,7 @@ mod tests {
             let mut future = Box::pin(race(
                 connection(),
                 list.try_into().unwrap(),
-                straumr_time::Timeout::After(Duration::ZERO),
+                straumr_base::time::Timeout::After(Duration::ZERO),
                 Window::Complete(&end),
                 &observer,
                 start,
@@ -615,7 +619,7 @@ mod tests {
         let error = block_on(race(
             connection(),
             list.try_into().unwrap(),
-            straumr_time::Timeout::After(Duration::ZERO),
+            straumr_base::time::Timeout::After(Duration::ZERO),
             Window::Complete(&long()),
             &DialWaitObserver::default(),
             connect,
@@ -659,7 +663,7 @@ mod tests {
         let mut dial = Box::pin(race(
             connection(),
             Addresses::try_from(list).unwrap(),
-            straumr_time::Timeout::After(delay),
+            straumr_base::time::Timeout::After(delay),
             Window::Start(&cutoff),
             &observer,
             connect,

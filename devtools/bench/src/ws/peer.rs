@@ -127,8 +127,8 @@ pub fn accept_one() -> std::io::Result<TimedSocket> {
 
 pub fn timed(stream: TcpStream) -> std::io::Result<TimedSocket> {
     let mut socket = TimedSocket::new(stream)?;
-    socket.set_read_timeout(straumr_time::Timeout::After(wire_limit()));
-    socket.set_write_timeout(straumr_time::Timeout::After(wire_limit()));
+    socket.set_read_timeout(straumr_base::time::Timeout::After(wire_limit()));
+    socket.set_write_timeout(straumr_base::time::Timeout::After(wire_limit()));
     Ok(socket)
 }
 

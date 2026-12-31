@@ -86,7 +86,10 @@ impl Server {
                 }
                 match next_client(
                     &listener,
-                    straumr_time::Deadline::after(straumr_time::Reading::system(), PAUSE),
+                    straumr_base::time::Deadline::after(
+                        straumr_base::time::Reading::system(),
+                        PAUSE,
+                    ),
                 )? {
                     Some(socket) => {
                         serve(Peer::new(socket, patience()))?;

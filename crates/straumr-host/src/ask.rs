@@ -20,7 +20,7 @@ pub enum Asked<T> {
 /// [`poll_again`](crate::poll_again) does it for a call that was interrupted.
 ///
 /// ```
-/// use straumr_time::{Asked, ask, come_again};
+/// use straumr_host::{Asked, ask, come_again};
 /// use std::task::{Context, Poll, Waker};
 ///
 /// let mut cx = Context::from_waker(Waker::noop());
@@ -29,7 +29,7 @@ pub enum Asked<T> {
 /// ```
 pub fn come_again<T>(cx: &Context<'_>) -> Poll<T> {
     put_off();
-    crate::repoll(cx.waker());
+    straumr_base::time::repoll(cx.waker());
     Poll::Pending
 }
 
@@ -62,7 +62,7 @@ pub fn ask<T>(cx: &mut Context<'_>, poll: impl FnOnce(&mut Context<'_>) -> Poll<
     // the stream is not Tokio's it may have looked, and does not wake the task then.
     #[cfg(feature = "tokio")]
     if !tokio::task::coop::has_budget_remaining() {
-        crate::repoll(cx.waker());
+        straumr_base::time::repoll(cx.waker());
         return Asked::PutOff;
     }
     Asked::Nothing

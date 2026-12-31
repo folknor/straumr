@@ -261,7 +261,7 @@ unsafe fn run(
     execute: Execute,
     script: &Owned,
     target: &Owned,
-    budget: &straumr_time::Cutoff,
+    budget: &straumr_base::time::Cutoff,
 ) -> Outcome {
     if budget.expired() {
         return Outcome::Expired;
@@ -298,7 +298,7 @@ unsafe fn run(
         if remaining.is_zero() {
             break;
         }
-        let slice = remaining.capped(straumr_time::SAMPLE);
+        let slice = remaining.capped(straumr_host::SAMPLE);
         // SAFETY: this runs the loop of this thread, in a constant mode.
         // real-time: no other clock ends this wait, so there is a look at it in between.
         let ended = unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, slice.as_secs_f64(), 1) };
@@ -411,7 +411,7 @@ fn prepare(target: &Owned) {
 pub(crate) fn evaluate(
     source: &Source,
     target: &Target,
-    budget: &straumr_time::Cutoff,
+    budget: &straumr_base::time::Cutoff,
 ) -> Result<Pac> {
     native_pac::judge(execute(source, target, budget)?, source)
 }
@@ -424,7 +424,11 @@ static EVALUATIONS: straumr_base::Capacity =
 /// Nothing says that CFNetwork comes back to the run loop while a script runs, so
 /// this happens on a thread that may be left behind. As a thread of its own it has
 /// no other run loop sources either.
-fn execute(source: &Source, target: &Target, budget: &straumr_time::Cutoff) -> Result<Outcome> {
+fn execute(
+    source: &Source,
+    target: &Target,
+    budget: &straumr_base::time::Cutoff,
+) -> Result<Outcome> {
     let (script_source, until) = (source.clone(), budget.clone());
     let (asked, origin) = (target.native_pac_url(), target.native_pac_origin());
     let asked = aside(budget, &EVALUATIONS, move |_slot| {
@@ -471,8 +475,9 @@ mod tests {
         io::{BufRead, BufReader, Write},
         time::Duration,
     };
+    use straumr_base::time::Cutoff;
+    use straumr_host::SystemClock;
     use straumr_test_support::Server;
-    use straumr_time::{Cutoff, SystemClock};
 
     /// What CFNetwork said, and what is made of it.
     fn ask(script: &str, target: &str, time: Duration) -> (String, Result<Pac>) {

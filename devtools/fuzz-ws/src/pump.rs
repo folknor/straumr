@@ -16,12 +16,12 @@ use std::{
 };
 
 use futures_lite::future;
+use straumr_base::time::{Clock, Sleep};
 use straumr_fuzz_engine::{Marks, Seed, wire::Way, wire::Wire};
 use straumr_http::{
     Body, Client, ClientLimits, Config, Connect, Connector, ErrorKind, Method, Protocol,
     ProtocolPolicy, Request, Target, Transport,
 };
-use straumr_time::{Clock, Sleep};
 
 use crate::line::{
     Call, Came, FAULTS, Faults, Gate, Input, Last, Line, NO_REST, Parts, Said, Story, Time,
@@ -32,7 +32,7 @@ const HEAD: u64 = 6_000;
 const IDLE: u64 = 3_000;
 const TOTAL: u64 = 20_000;
 const CONTINUE: u64 = 500;
-/// `straumr_time::LAST_ANSWER_TIME`.
+/// `straumr_host::LAST_ANSWER_TIME`.
 const ANSWER: u64 = 1_000;
 /// So many calls that cost time can go by before the pump judges a limit that is over: the step in
 /// which that happened and 32 more, with a read and either a write or a flush in each. As many again
@@ -478,7 +478,7 @@ struct Counting {
 }
 // own clock: that of the target.
 impl Clock for Counting {
-    fn base(&self) -> straumr_time::TimeBase {
+    fn base(&self) -> straumr_base::time::TimeBase {
         self.clock.base()
     }
     fn now(&self) -> Instant {
@@ -778,10 +778,10 @@ fn pump(data: &[u8], marks: &mut Marks) {
             protocol,
         }),
         protocol: policy,
-        head_timeout: straumr_time::Timeout::After(ms(HEAD)),
-        idle_timeout: straumr_time::Timeout::After(ms(IDLE)),
-        total_timeout: straumr_time::Timeout::After(ms(TOTAL)),
-        continue_timeout: straumr_time::Timeout::After(ms(CONTINUE)),
+        head_timeout: straumr_base::time::Timeout::After(ms(HEAD)),
+        idle_timeout: straumr_base::time::Timeout::After(ms(IDLE)),
+        total_timeout: straumr_base::time::Timeout::After(ms(TOTAL)),
+        continue_timeout: straumr_base::time::Timeout::After(ms(CONTINUE)),
         limits,
         ..Config::default()
     };

@@ -4,8 +4,8 @@ use crate::model::ServerIdentityStage as Stage;
 use crate::telemetry::Event;
 use std::sync::atomic::{AtomicU8, Ordering};
 use straumr_base::panics::contain;
+use straumr_base::time::WallClock;
 use straumr_diagnostics::report;
-use straumr_time::WallClock;
 use straumr_tls::x509::Validity;
 
 /// Local warning history is independent of the diagnostics vocabulary.
@@ -52,7 +52,7 @@ impl Aging {
             return;
         }
         let mut now = None;
-        contain(|| now = straumr_time::unix(clock));
+        contain(|| now = straumr_base::time::unix(clock));
         if let Some(event) = now.and_then(|now| self.news(now.as_secs())) {
             // diagnostics only: an acceptor can be that of several servers, or of none.
             report!(event);

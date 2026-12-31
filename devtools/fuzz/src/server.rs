@@ -111,9 +111,9 @@ impl Setup {
         self.0[1] / 3
     }
     /// How long the connection may go on in the last run.
-    fn time(&self) -> straumr_time::Timeout {
+    fn time(&self) -> straumr_base::time::Timeout {
         match self.0[2] / 8 {
-            0 => straumr_time::Timeout::Off,
+            0 => straumr_base::time::Timeout::Off,
             n @ 1..16 => (Duration::from_millis(125) * u32::from(n)).into(),
             n => (SECOND * 5 * u32::from(n - 15)).into(),
         }
@@ -219,7 +219,7 @@ impl Setup {
             6 => {
                 script.wire.full = Some(Full {
                     after,
-                    until: straumr_time::Timeout::Off,
+                    until: straumr_base::time::Timeout::Off,
                 });
             }
             7 => {
@@ -248,7 +248,7 @@ struct Script {
     arm: Option<(Duration, Break)>,
     stop: Option<Duration>,
     /// All that the connection may take.
-    time: straumr_time::Timeout,
+    time: straumr_base::time::Timeout,
 }
 impl Script {
     fn of(wire: Wire) -> Self {
@@ -257,7 +257,7 @@ impl Script {
             zero: false,
             arm: None,
             stop: None,
-            time: straumr_time::Timeout::Off,
+            time: straumr_base::time::Timeout::Off,
         }
     }
 }
@@ -647,7 +647,7 @@ struct Line {
     wire: Wire,
     zero: bool,
     clock: Arc<HandClock>,
-    start: straumr_time::Reading,
+    start: straumr_base::time::Reading,
     reader: Option<Waker>,
     writer: Option<Waker>,
     flushed: usize,
@@ -884,7 +884,7 @@ fn run(setup: &Setup, script: Script, peer: &mut dyn Peer) -> Outcome {
     };
     let took = (clock.time() - start).unwrap();
     assert!(
-        straumr_time::Timeout::After(took) <= time,
+        straumr_base::time::Timeout::After(took) <= time,
         "{took:?} is more than {time:?}"
     );
     if served

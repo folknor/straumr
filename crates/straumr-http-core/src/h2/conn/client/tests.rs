@@ -73,7 +73,7 @@ fn drain_client_at(c: &mut ClientConn, now: Option<Instant>) -> Vec<C> {
     let mut out = vec![];
     loop {
         let event = match now {
-            Some(now) => c.poll_at(straumr_time::TimeBase::System.reading(now)),
+            Some(now) => c.poll_at(straumr_base::time::TimeBase::System.reading(now)),
             None => c.poll(),
         };
         match event {

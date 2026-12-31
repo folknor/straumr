@@ -17,11 +17,11 @@ use std::{
     task::{Context, Poll},
     time::{Duration, Instant},
 };
+use straumr_base::time::Timeout;
 use straumr_base::{
     RankedGuard,
     wakers::{CallerWaker, wake_all},
 };
-use straumr_time::Timeout;
 pub use timers::ManualQueueClock;
 
 /// So many at once, and the others wait or are turned away. A clone is the same
@@ -90,7 +90,7 @@ enum Outcome {
 }
 impl Line {
     /// Settle ties in FIFO order using the clock sampled with the line locked.
-    fn expire(&mut self, now: straumr_time::Reading, wakes: &mut Vec<CallerWaker>) {
+    fn expire(&mut self, now: straumr_base::time::Reading, wakes: &mut Vec<CallerWaker>) {
         while let Some(first) = self.waiting.first_entry()
             && first.get().end.passed(now).unwrap_or(true)
         {
@@ -101,7 +101,7 @@ impl Line {
         }
     }
     /// A place is given back, and goes to the first who waits.
-    fn release(&mut self, now: straumr_time::Reading, wakes: &mut Vec<CallerWaker>) {
+    fn release(&mut self, now: straumr_base::time::Reading, wakes: &mut Vec<CallerWaker>) {
         self.expire(now, wakes);
         if let Some((_, waiter)) = self.waiting.pop_first() {
             assert!(waiter.outcome.set(Outcome::Granted).is_ok());
@@ -147,7 +147,7 @@ impl Concurrency {
         }))
     }
     /// Make a fresh limit with the same parallelism. Up to `waiting` callers
-    /// may wait for a place for at most `timeout`. [`straumr_time::Timeout::Off`] is unlimited.
+    /// may wait for a place for at most `timeout`. [`straumr_base::time::Timeout::Off`] is unlimited.
     /// A zero timeout or zero parallelism disables waiting.
     #[must_use]
     pub fn queue(self, waiting: usize, timeout: Timeout) -> Self {
@@ -720,7 +720,7 @@ mod tests {
         // The keeper has not noticed.
         let mut line = limit.0.line();
         let mut first = line.waiting.first_entry().unwrap();
-        first.get_mut().end = Deadline::At(straumr_time::Reading::system());
+        first.get_mut().end = Deadline::At(straumr_base::time::Reading::system());
         drop(line);
         assert!(limit.seat().is_some());
         assert_eq!(bell.rung(), 1);
@@ -792,7 +792,7 @@ mod tests {
         let expire = || {
             let mut line = limit.0.line();
             let mut first = line.waiting.first_entry().unwrap();
-            first.get_mut().end = Deadline::At(straumr_time::Reading::system());
+            first.get_mut().end = Deadline::At(straumr_base::time::Reading::system());
         };
         let mut turns = Vec::new();
         for _ in 0..2 {

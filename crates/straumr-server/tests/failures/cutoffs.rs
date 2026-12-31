@@ -1,6 +1,6 @@
 use super::*;
 use crate::dial::Dial as _;
-use straumr_time::Timeout;
+use straumr_base::time::Timeout;
 
 /// What still goes on when the drain time ends is reported as cut off, and so
 /// is all of it if somebody drops the server. A connection that waits for a

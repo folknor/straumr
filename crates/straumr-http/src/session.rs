@@ -71,9 +71,9 @@ impl From<Retirement> for Stop {
     }
 }
 
+use straumr_base::time::Reading;
+use straumr_host::{Asked, LAST_ANSWER_TIME, ask_past_loss};
 use straumr_http_core::h2::{conn::PeerGoAway, frame::StreamId};
-use straumr_time::Reading;
-use straumr_time::{Asked, LAST_ANSWER_TIME, ask_past_loss};
 
 use crate::socket::tuning::{FAREWELL_BYTES, FAREWELL_TIME, PUMP_STEPS_PER_POLL};
 mod home;
@@ -101,12 +101,12 @@ pub(crate) struct SessionConfig {
     pub h1: straumr_http_core::Limits,
     pub h2: straumr_http_core::h2::conn::ClientConfig,
     pub h1_read_ahead: crate::ReadAheadBytes,
-    pub ping_timeout: straumr_time::Timeout<NonZeroDuration>,
-    pub ping_interval: straumr_time::Timeout<NonZeroDuration>,
-    pub head_timeout: straumr_time::Timeout,
-    pub idle_timeout: straumr_time::Timeout,
-    pub continue_timeout: straumr_time::Timeout,
-    pub idle_pool: Option<straumr_time::Timeout>,
+    pub ping_timeout: straumr_base::time::Timeout<NonZeroDuration>,
+    pub ping_interval: straumr_base::time::Timeout<NonZeroDuration>,
+    pub head_timeout: straumr_base::time::Timeout,
+    pub idle_timeout: straumr_base::time::Timeout,
+    pub continue_timeout: straumr_base::time::Timeout,
+    pub idle_pool: Option<straumr_base::time::Timeout>,
 }
 /// The HTTP/1 driver owns a single, withdrawable request. Multiplexed
 /// writes, including those for retired streams, belong to the H2 engine.
@@ -398,7 +398,7 @@ impl<Upload: Copy> Exchange<Upload> {
     /// time to find the final head is fixed then, or a peer could put off the word of the
     /// failure with interim responses or a few bytes. An answer that has begun has as long again
     /// each time that it goes on.
-    fn heard(&mut self, now: Reading, idle: straumr_time::Timeout, searching: bool) {
+    fn heard(&mut self, now: Reading, idle: straumr_base::time::Timeout, searching: bool) {
         self.idle_end = Deadline::after(now, idle);
         if searching && self.final_status.is_some() {
             self.last_wait = Deadline::after(now, LAST_ANSWER_TIME);
@@ -1379,7 +1379,7 @@ impl<E: Engine> Session<E> {
 /// Whether a socket says with this that the peer has gone. After a time without an answer, for one,
 /// it says something else. An error with a payload is no socket's, but one of what lies over it.
 fn is_reset(error: &io::Error) -> bool {
-    error.get_ref().is_none() && straumr_time::departed(error)
+    error.get_ref().is_none() && straumr_host::departed(error)
 }
 fn was_interrupted(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::Interrupted
@@ -1422,8 +1422,11 @@ pub(super) fn spawn(
     };
     let forward = match transport.route {
         TransportRoute::Origin(Protocol::Http2) => {
-            let wire =
-                http2::H2Engine::new(&cfg, slot.connection(), straumr_time::now(clock.as_ref()));
+            let wire = http2::H2Engine::new(
+                &cfg,
+                slot.connection(),
+                straumr_base::time::now(clock.as_ref()),
+            );
             return launch(slot, wire, laid, cfg, home, clock, single);
         }
         TransportRoute::Origin(Protocol::Http1) => None,
@@ -1539,9 +1542,9 @@ async fn pump<E: Engine>(mut work: Pump<E>, clock: Arc<dyn Clock>) {
         bin,
     } = &mut work;
     let io = &mut **io;
-    let mut alarm = straumr_time::Alarm::off(Arc::clone(&clock));
+    let mut alarm = straumr_base::time::Alarm::off(Arc::clone(&clock));
     let mut buf = vec![0; READ_BLOCK];
-    let time = || straumr_time::now(clock.as_ref());
+    let time = || straumr_base::time::now(clock.as_ref());
     let result: Result<()> = std::future::poll_fn(|cx| {
         s.cap.wake.register(cx.waker());
         for _ in 0..PUMP_STEPS_PER_POLL {
@@ -1584,7 +1587,7 @@ async fn pump<E: Engine>(mut work: Pump<E>, clock: Arc<dyn Clock>) {
                 }
             }
         }
-        straumr_time::repoll(cx.waker());
+        straumr_base::time::repoll(cx.waker());
         Poll::Pending
     })
     .await;

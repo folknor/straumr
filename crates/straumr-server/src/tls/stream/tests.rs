@@ -1,8 +1,8 @@
 use super::*;
 use crate::{blocking::listener::Fate, clock::system};
 use std::net::TcpListener;
+use straumr_base::time::{Reading, Timeout};
 use straumr_test_support::Connection as Ends;
-use straumr_time::{Reading, Timeout};
 
 const DRAIN: Duration = Duration::from_secs(60);
 
@@ -125,8 +125,9 @@ fn a_socket_that_cannot_be_shut_is_told_again() {
     // Also to a driver, and although it would work now.
     stream.channel.tls.get_mut().socket = socket;
     assert_eq!(stream.close().unwrap_err().raw_os_error(), failed);
-    let again = blocking::Stream::finish_writing(&mut stream, straumr_time::Remaining::For(DRAIN))
-        .unwrap_err();
+    let again =
+        blocking::Stream::finish_writing(&mut stream, straumr_base::time::Remaining::For(DRAIN))
+            .unwrap_err();
     assert_eq!(again.raw_os_error(), failed);
     assert_eq!(client.read(&mut [0]).unwrap(), 0);
 }
@@ -433,9 +434,11 @@ fn a_look_does_not_wait_for_a_client_that_takes_nothing() {
         // Until it has heard the end or the update, whatever became of the answer.
         while ends || stream.tls.connection().peer_key_updates() == 0 {
             assert!(start.elapsed() < LOOK_TIME / 2, "{at}: not heard");
-            let read = stream.try_read(&mut buf, straumr_time::Remaining::For(LOOK_TIME), &mut {
-                crate::tuning::PROBE_READS
-            });
+            let read = stream.try_read(
+                &mut buf,
+                straumr_base::time::Remaining::For(LOOK_TIME),
+                &mut { crate::tuning::PROBE_READS },
+            );
             if ends && read.as_ref().is_ok_and(Option::is_some) {
                 assert_eq!(read.unwrap(), Some(0));
                 break;
@@ -509,11 +512,11 @@ fn a_stream_goes_by_the_clock_of_whoever_drives_it() {
                     blocking::Stream::read_within(
                         &mut stream,
                         &mut [0],
-                        straumr_time::MAX_WAIT,
-                        straumr_time::Remaining::For(HOUR * 9),
+                        straumr_base::time::MAX_WAIT,
+                        straumr_base::time::Remaining::For(HOUR * 9),
                     )
                 });
-                if !straumr_time::keeps_system_time(&*drivers) {
+                if !straumr_base::time::keeps_system_time(&*drivers) {
                     let asked = hand.readings().count();
                     eventually("more waits", || hand.readings().count() > asked + 4);
                     assert!(!reading.is_finished(), "by the system's time");

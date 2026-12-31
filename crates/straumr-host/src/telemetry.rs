@@ -3,6 +3,12 @@ use crate::ProcessId;
 use crate::{ProcessOwner, ProcessStopOp, ThreadRole};
 use straumr_diagnostics::{EventSubject as Subject, Level::Warn, Metadata as Meta};
 straumr_diagnostics::events! {Event {
+    /// The system timer keeper ended unexpectedly.
+    TimerKeeperExited => Meta::new(Warn, None),
+    /// Polling sleeps now wait in short steps after a start failure.
+    TimerFallback => Meta::new(Warn, None),
+    /// A replacement timer keeper has started.
+    TimerRecovered { after: std::time::Duration, } => Meta::new(straumr_diagnostics::Level::Debug,None),
     /// No process was started, since as many of the family's are there as may be, or are
     /// waited for after a kill. Whoever wanted it has an error that says the same. This comes for
     /// each refusal.

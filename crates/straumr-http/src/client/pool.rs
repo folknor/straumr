@@ -11,9 +11,9 @@ use std::sync::{
     Weak,
     atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst},
 };
+use straumr_base::time::Reading;
 use straumr_base::{RankedGuard, panics::discard, wakers::wake_all};
 use straumr_diagnostics::report;
-use straumr_time::Reading;
 
 use crate::socket::tuning::{KNOWN_PATH_BYTES, KNOWN_PATHS, OFFER_TIME};
 
@@ -34,7 +34,7 @@ pub(super) struct Pool {
     max_idle: Option<NonZeroUsize>,
     /// For how long a route is remembered. If there is none, no connection can be used by others
     /// than the caller it was opened for.
-    idle_time: Option<straumr_time::Timeout>,
+    idle_time: Option<straumr_base::time::Timeout>,
     /// The highest [`Known::lookup`] of all that were forgotten, or zero.
     /// Pool-wide to bound storage even after origins are evicted. Forgetting
     /// one origin can make an older answer for another uncached path unusable.
@@ -614,7 +614,7 @@ impl Pool {
                     return Poll::Pending;
                 };
                 own.watch(cx.waker());
-                let now = straumr_time::now(clock.as_ref());
+                let now = straumr_base::time::now(clock.as_ref());
                 let origins = self.lock();
                 if let Some(error) = own.failure() {
                     let reused = origins
@@ -709,7 +709,7 @@ impl Pool {
         let timeout = || Error::timeout(ConnectStage::Pool, deadline.end());
         // The clock is the caller's own code, so it is not asked with the
         // lock held.
-        let now = straumr_time::now(deadline.clock().as_ref());
+        let now = straumr_base::time::now(deadline.clock().as_ref());
         if deadline.end().passed(now).expect("one request clock") {
             self.hear(key, &partition, asked, now);
             return Err(timeout());

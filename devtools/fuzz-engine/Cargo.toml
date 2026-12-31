@@ -9,7 +9,7 @@ license.workspace = true
 
 [dependencies]
 straumr-base.workspace = true
-straumr-time = { workspace = true, features = ["stream"] }
+straumr-host = { workspace = true, features = ["stream"] }
 
 [dev-dependencies]
 straumr-test-support.workspace = true

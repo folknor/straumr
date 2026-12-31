@@ -120,7 +120,8 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use straumr_time::{BoundedIo, Clock, TransportWaits};
+use straumr_base::time::Clock;
+use straumr_host::{BoundedIo, TransportWaits};
 
 mod asks;
 use asks::{Ask, ParkCell};
@@ -138,7 +139,7 @@ pub struct Server {
     /// How long an idle thread of this server remains available for reuse.
     /// One setting for every thread the server runs work on: connections the
     /// poller hands over and offloaded synchronous work alike.
-    pub worker_idle_timeout: straumr_time::Timeout,
+    pub worker_idle_timeout: straumr_base::time::Timeout,
     /// Delay before retrying poll failures or deferred worker dispatch, and
     /// between two looks at a connection the poller cannot watch. A deferred
     /// dispatch is tried sooner if a time of the connection's own comes first.
@@ -166,7 +167,7 @@ impl Server {
             config: Config::default(),
             admission: crate::Admission::default(),
             listener: crate::ListenerId::default(),
-            worker_idle_timeout: straumr_time::Timeout::After(
+            worker_idle_timeout: straumr_base::time::Timeout::After(
                 crate::tuning::web::DEFAULT_WORKER_IDLE_TIMEOUT,
             ),
             poll_retry: const {
@@ -345,7 +346,7 @@ struct Worker {
 impl Worker {
     /// A connection that was just admitted, to be run on its first thread. It
     /// holds the slot itself from here on, wherever it goes.
-    fn start(self: &Arc<Self>, slot: &Arc<Slot>, start: straumr_time::Reading) -> Exec {
+    fn start(self: &Arc<Self>, slot: &Arc<Slot>, start: straumr_base::time::Reading) -> Exec {
         let cell = Arc::new(ParkCell::default());
         let (worker, owned, inner) = (
             std::sync::Arc::<_>::clone(self),
@@ -638,14 +639,14 @@ impl Notify {
 /// run again and again.
 struct Crowd {
     /// How many waits for room in a row have ended at once and for nothing.
-    vain: straumr_time::sockets::Vain,
+    vain: straumr_host::sockets::Vain,
     /// When the last one began. None after a pause.
     since: Option<Instant>,
 }
 impl Default for Crowd {
     fn default() -> Self {
         Self {
-            vain: straumr_time::sockets::Vain::new(endpoint::PACE),
+            vain: straumr_host::sockets::Vain::new(endpoint::PACE),
             since: None,
         }
     }
@@ -852,7 +853,7 @@ impl Exec {
 fn arrived(
     link: &mut Socket<Transport>,
     buf: &mut [u8],
-    (left, end): (straumr_time::Remaining, Deadline),
+    (left, end): (straumr_base::time::Remaining, Deadline),
     reads: &mut usize,
 ) -> Transfer<Probe<usize>> {
     link.arrived(buf, (left.min(link.write_timeout().budget()), end), reads)
@@ -911,7 +912,7 @@ async fn attend<T>(
         };
         match peer.look(cx, turn)? {
             None => {
-                straumr_time::repoll(cx.waker());
+                straumr_base::time::repoll(cx.waker());
                 cell.wait(Ask::called())
             }
             // As there: a stop is no news to the application.
@@ -991,7 +992,7 @@ impl Wire for Direct<'_> {
             self.cell.park(ask).await;
         }
     }
-    fn write_policy(&self, timeout: straumr_time::Timeout) -> io::Result<()> {
+    fn write_policy(&self, timeout: straumr_base::time::Timeout) -> io::Result<()> {
         self.link.io.write_policy(timeout)
     }
     async fn write(&mut self, b: &[u8], d: &mut crate::blocking::WriteLimit) -> Transfer<()> {
@@ -1246,7 +1247,7 @@ impl h2::Stay for Ashore<'_> {
 /// A wait for the peer that has begun, with a read that found nothing.
 #[derive(Clone, Copy)]
 struct ReadWait {
-    start: straumr_time::Reading,
+    start: straumr_base::time::Reading,
     end: Deadline,
     limit: crate::UploadLimit,
 }
@@ -1646,7 +1647,7 @@ impl Feed for Borrowed {
             };
             self.reads = 0;
             let Some((begun, (fetching, waiting))) = begun else {
-                straumr_time::repoll(cx.waker());
+                straumr_base::time::repoll(cx.waker());
                 return Poll::Pending;
             };
             // The driver reports it, as it does any failure of an upload.
@@ -1668,7 +1669,7 @@ impl Feed for Borrowed {
 /// hears why the peer has left although a write has failed.
 ///
 /// When the server stops, one read of a session that took over returns
-/// [`ErrorKind::TimedOut`] early, which [`straumr_time::is_recalled`] tells from a timeout: there
+/// [`ErrorKind::TimedOut`] early, which [`straumr_host::is_recalled`] tells from a timeout: there
 /// may be input. Look at [`ContextInfo::stop`] after a
 /// timeout and say goodbye: later reads and writes work until the drain time
 /// ends. A parked session gets [`Event::Stopping`] for that, and its reads
@@ -1698,7 +1699,7 @@ impl Feed for Borrowed {
 pub struct Stream {
     link: Socket<Transport>,
     pace: crate::pace::Pace,
-    read_timeout: straumr_time::Timeout,
+    read_timeout: straumr_base::time::Timeout,
     told: bool,
     read_slice: Duration,
     waits: TransportWaits,
@@ -1717,10 +1718,10 @@ impl Stream {
             outbox: None,
         }
     }
-    /// Bound every later read. The default is a day, and [`straumr_time::Timeout::Off`] is
+    /// Bound every later read. The default is a day, and [`straumr_base::time::Timeout::Off`] is
     /// no limit. With zero it only looks for input. A parked session's reads wait for nothing to arrive, so this
     /// is not for them.
-    pub fn set_read_timeout(&mut self, timeout: straumr_time::Timeout) {
+    pub fn set_read_timeout(&mut self, timeout: straumr_base::time::Timeout) {
         self.read_timeout = timeout;
     }
     /// Bound the wait per 16 KiB across writes, flushes and close. It begins anew for a client
@@ -1728,7 +1729,10 @@ impl Stream {
     /// gets [`ErrorKind::WouldBlock`] on expiry and may retry. A parked session
     /// ends instead. Already queued output keeps its allowance. The default
     /// is `transport.write_timeout`. Returns any error updating TCP.
-    pub fn try_set_write_timeout(&mut self, timeout: straumr_time::Timeout) -> io::Result<()> {
+    pub fn try_set_write_timeout(
+        &mut self,
+        timeout: straumr_base::time::Timeout,
+    ) -> io::Result<()> {
         self.link.io.write_policy(timeout)?;
         self.pace.set_timeout(timeout);
         if let Some(outbox) = &self.outbox {
@@ -1759,7 +1763,7 @@ impl Stream {
     /// time between calls. A zero setting explicitly asks for a single look.
     fn paced<T>(
         &mut self,
-        op: impl FnOnce(&Self, straumr_time::Timeout) -> io::Result<T>,
+        op: impl FnOnce(&Self, straumr_base::time::Timeout) -> io::Result<T>,
     ) -> io::Result<T> {
         self.pace.settle(|| (&self.link.stream).has_left());
         let now = self.link.now();
@@ -1768,7 +1772,9 @@ impl Stream {
             .pace
             .end()
             .left(now)
-            .unwrap_or(straumr_time::Remaining::For(std::time::Duration::ZERO))
+            .unwrap_or(straumr_base::time::Remaining::For(
+                std::time::Duration::ZERO,
+            ))
             .timeout();
         let done = if left.is_zero()
             && !self.pace.timeout().is_zero()
@@ -1792,7 +1798,7 @@ impl Stream {
     }
     fn put_out<T>(
         &self,
-        timeout: straumr_time::Timeout,
+        timeout: straumr_base::time::Timeout,
         mut op: impl FnMut() -> Transfer<Option<T>>,
     ) -> io::Result<T> {
         self.call().write(
@@ -1807,7 +1813,7 @@ impl Stream {
         outbox: &Outbox,
         mut op: impl FnMut(
             &mut &Transport,
-            straumr_time::Remaining,
+            straumr_base::time::Remaining,
         ) -> Transfer<crate::time::Attempt<T>>,
     ) -> io::Result<T> {
         let end = self.pace.end();
@@ -1833,8 +1839,8 @@ impl Stream {
 /// judge: a peer that takes no more may still send.
 fn over(outbox: &Outbox, error: Halt) -> io::Error {
     match error {
-        Halt::Lost(e) => straumr_time::over(e),
-        other => straumr_time::over(outbox.reported(outbox.fail(other))),
+        Halt::Lost(e) => straumr_host::over(e),
+        other => straumr_host::over(outbox.reported(outbox.fail(other))),
     }
 }
 impl Read for Stream {
@@ -1937,12 +1943,12 @@ impl Write for Stream {
 #[cfg(test)]
 mod tests;
 
-impl straumr_time::Punctual for Stream {
-    fn say_goodbye(&mut self, _: straumr_time::Confirmation) -> io::Result<()> {
+impl straumr_host::Punctual for Stream {
+    fn say_goodbye(&mut self, _: straumr_host::Confirmation) -> io::Result<()> {
         self.close()
     }
-    fn shut_output(&self) -> io::Result<straumr_time::WriteEnd> {
-        Ok(straumr_time::WriteEnd::Sent)
+    fn shut_output(&self) -> io::Result<straumr_host::WriteEnd> {
+        Ok(straumr_host::WriteEnd::Sent)
     }
     fn discard(&mut self, chunk: &mut [u8]) -> io::Result<usize> {
         if self.outbox.is_some() {

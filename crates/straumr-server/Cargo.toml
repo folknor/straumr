@@ -29,7 +29,7 @@ socket2.workspace = true
 [features]
 default = []
 web = ["dep:futures-lite", "dep:async-channel", "dep:straumr-crypto"]
-tokio = ["dep:tokio", "dep:tokio-util", "straumr-tls?/tokio", "straumr-time/tokio-socket"]
+tokio = ["dep:tokio", "dep:tokio-util", "straumr-tls?/tokio", "straumr-host/tokio-socket"]
 tls = ["straumr-base/entropy", "dep:straumr-crypto", "dep:straumr-tls"]
 json = ["web", "dep:serde", "dep:serde_json"]
 form = ["web", "dep:serde", "dep:serde_urlencoded"]
@@ -43,9 +43,8 @@ stub = []
 straumr-base.workspace = true
 straumr-crypto = { workspace = true, optional = true }
 straumr-diagnostics.workspace = true
-straumr-host.workspace = true
 straumr-http-core.workspace = true
-straumr-time = { workspace = true, features = ["socket", "tcp"] }
+straumr-host = { workspace = true, features = ["socket", "tcp"] }
 straumr-tls = { workspace = true, optional = true }
 futures-lite = { workspace = true, optional = true }
 async-channel = { workspace = true, optional = true }

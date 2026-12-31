@@ -1144,13 +1144,16 @@ impl<R: Role> Connection<R> {
     /// # Errors
     ///
     /// As [`poll`](Self::poll).
-    pub fn poll_at(&mut self, now: straumr_time::Reading) -> Result<Option<Event<'_>>, ConnError> {
+    pub fn poll_at(
+        &mut self,
+        now: straumr_base::time::Reading,
+    ) -> Result<Option<Event<'_>>, ConnError> {
         self.next_event(Some(now))
     }
 
     fn next_event(
         &mut self,
-        now: Option<straumr_time::Reading>,
+        now: Option<straumr_base::time::Reading>,
     ) -> Result<Option<Event<'_>>, ConnError> {
         if let Some(e) = self.error {
             return Err(e);

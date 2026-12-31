@@ -306,7 +306,7 @@ impl Capacity {
         calls
     }
     /// Sees to the offers whose time is over. Returns when the next one's is.
-    pub(crate) fn lapse(&self, now: straumr_time::Reading) -> Deadline {
+    pub(crate) fn lapse(&self, now: straumr_base::time::Reading) -> Deadline {
         let shared = self.lock();
         let Some(site) = &shared.site else {
             return Deadline::Never;
@@ -323,7 +323,7 @@ impl Capacity {
     ///
     /// Whoever gives up a request before this admits it can be sure that
     /// nothing of it is sent, and the connection does not suffer.
-    pub(super) fn next(&self, now: straumr_time::Reading, ready: Ready) -> Next {
+    pub(super) fn next(&self, now: straumr_base::time::Reading, ready: Ready) -> Next {
         let mut shared = self.lock();
         if shared.reap {
             return Next::Reap;
@@ -480,8 +480,8 @@ impl Capacity {
     /// that, which the wake of the last lease, or of the last reader, asks it to do at once.
     pub(super) fn expire(
         &self,
-        now: straumr_time::Reading,
-        timeout: impl Into<straumr_time::Timeout>,
+        now: straumr_base::time::Reading,
+        timeout: impl Into<straumr_base::time::Timeout>,
     ) -> Expiry {
         let mut shared = self.lock();
         if shared.leases != 0 {
@@ -794,14 +794,18 @@ impl Entry {
         !shared.idle() && !shared.leaving()
     }
     #[cfg(test)]
-    pub fn reserve(&self, now: straumr_time::Reading) -> Option<Reservation> {
+    pub fn reserve(&self, now: straumr_base::time::Reading) -> Option<Reservation> {
         self.reserve_at(now, Claim::Any)
     }
     /// Whether a place is free, for whomever.
     pub fn has_room(&self) -> bool {
         self.cap.lock().free() > 0
     }
-    pub fn reserve_at(&self, now: straumr_time::Reading, claim: Claim<'_>) -> Option<Reservation> {
+    pub fn reserve_at(
+        &self,
+        now: straumr_base::time::Reading,
+        claim: Claim<'_>,
+    ) -> Option<Reservation> {
         let mut shared = self.cap.lock();
         if shared.state != ConnState::Open {
             return None;

@@ -29,7 +29,7 @@ impl Turn {
     fn step(&self, cx: &Context<'_>) -> Poll<()> {
         let mut steps = self.steps.load();
         if !steps.take() {
-            straumr_time::repoll(cx.waker());
+            straumr_base::time::repoll(cx.waker());
             return Poll::Pending;
         }
         self.steps.save(&steps);
@@ -45,9 +45,9 @@ async fn wait_for_signer<F: Future<Output = Result<(), Error>>>(
 ) -> Result<(), Error> {
     match schedule {
         Schedule::RetryAt(next, clock) => {
-            let now = straumr_time::now(clock);
-            let end = straumr_time::Deadline::At(next);
-            let mut arm = straumr_time::Arm::new(clock, end, now)
+            let now = straumr_base::time::now(clock);
+            let end = straumr_base::time::Deadline::At(next);
+            let mut arm = straumr_base::time::Arm::new(clock, end, now)
                 .ok_or(Error::Worker(TlsWorkerFailure::MissingDeadline))?;
             poll_fn(|cx| arm.poll(cx)).await;
             arm.retire();
@@ -86,7 +86,7 @@ impl<S> TlsStream<S> {
         conn: Connection,
         clock: &dyn Clock,
     ) -> io::Result<Self> {
-        Self::handshake_with::<W, _>(io, conn, clock, |r| wait_ready(r, straumr_time::SAMPLE)).await
+        Self::handshake_with::<W, _>(io, conn, clock, |r| wait_ready(r, straumr_host::SAMPLE)).await
     }
     pub(super) async fn handshake_with<W: Wire<S>, F: Future<Output = Result<(), Error>>>(
         io: S,
@@ -176,7 +176,7 @@ impl<S> TlsStream<S> {
                     match W::read(&mut self.io, cx, storage) {
                         Poll::Ready(Err(e)) if e.kind() == ErrorKind::Interrupted => {
                             straumr_base::panics::discard(e);
-                            straumr_time::repoll(cx.waker());
+                            straumr_base::time::repoll(cx.waker());
                         }
                         Poll::Ready(result) => return Poll::Ready(Some(result)),
                         Poll::Pending => {}

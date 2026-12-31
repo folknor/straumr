@@ -288,7 +288,7 @@ mod tests {
     };
     use futures_lite::future::block_on;
     use std::{collections::VecDeque, sync::Arc, task::Context};
-    use straumr_time::Clock;
+    use straumr_base::time::Clock;
 
     /// Must not be asked for more than it has.
     struct Steps(VecDeque<io::Result<&'static [u8]>>);
@@ -630,12 +630,12 @@ mod tests {
         const SILENCE: std::time::Duration = std::time::Duration::from_secs(5);
         let clock = || {
             let cfg = crate::web::Config {
-                silence: straumr_time::Timeout::After(SILENCE),
+                silence: straumr_base::time::Timeout::After(SILENCE),
                 ..crate::web::Config::default()
             };
             Some((Patience::of(&cfg), hand::clock()))
         };
-        struct Limited(straumr_time::Reading);
+        struct Limited(straumr_base::time::Reading);
         impl Runs for Limited {
             fn alive(&self) -> Result<(), crate::Cancelled> {
                 if hand::now() >= self.0 {

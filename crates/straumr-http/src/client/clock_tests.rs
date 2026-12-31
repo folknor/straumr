@@ -1,16 +1,16 @@
 use super::*;
 use std::sync::Mutex;
 use std::time::Instant;
+use straumr_base::time::Timeout;
 use straumr_test_support::HandClock;
-use straumr_time::Timeout;
 
 struct TestClock {
-    time: Arc<straumr_time::TimeSource<Mutex<Instant>>>,
+    time: Arc<straumr_base::time::TimeSource<Mutex<Instant>>>,
     armed: Arc<Mutex<Vec<Instant>>>,
 }
 // own clock: a sleep moves the time at its first poll, and not when it is made.
 impl Clock for TestClock {
-    fn base(&self) -> straumr_time::TimeBase {
+    fn base(&self) -> straumr_base::time::TimeBase {
         self.time.base()
     }
     fn now(&self) -> Instant {
@@ -32,7 +32,7 @@ fn request_deadline_uses_supplied_clock_and_wakeup() {
     let time = Instant::now();
     let cfg = Config {
         clock: Some(Arc::new(TestClock {
-            time: Arc::new(straumr_time::TimeSource::new(Mutex::new(time))),
+            time: Arc::new(straumr_base::time::TimeSource::new(Mutex::new(time))),
             armed: Arc::clone(&armed),
         })),
         total_timeout: Timeout::After(Duration::from_secs(2)),
@@ -144,7 +144,7 @@ fn a_request_within_a_cutoff_ends_with_it() {
             panic!("read too late")
         }
     }
-    struct Asked(Mutex<Vec<straumr_time::Deadline>>);
+    struct Asked(Mutex<Vec<straumr_base::time::Deadline>>);
     impl Connector for Asked {
         fn connect(&self, target: Target) -> Connect<'_> {
             self.0.lock().unwrap().push(target.deadline.end());
@@ -176,16 +176,16 @@ fn a_request_within_a_cutoff_ends_with_it() {
     assert_eq!(send(Timeout::Off, &cutoff), ErrorKind::TotalTimeout);
     let other = Cutoff::after(Driver::Blocking.clock(), secs(5));
     assert_eq!(send(Timeout::Off, &other), ErrorKind::Invalid);
-    let ends = [5, 3].map(|s| straumr_time::Deadline::At(start + secs(s)));
+    let ends = [5, 3].map(|s| straumr_base::time::Deadline::At(start + secs(s)));
     assert_eq!(*asked.0.lock().unwrap(), ends);
 
     // Without a clock of its own the client is on its driver's.
     let client = BlockingClient::default();
     assert!(Arc::ptr_eq(
         &Driver::Blocking.clock(),
-        straumr_time::SystemClock::shared()
+        straumr_host::SystemClock::shared()
     ));
-    let spent = Cutoff::after(Arc::new(straumr_time::SystemClock), Duration::ZERO);
+    let spent = Cutoff::after(Arc::new(straumr_host::SystemClock), Duration::ZERO);
     let mut request = Request::get("http://127.0.0.1/").unwrap();
     request.body = Body::stream(Unread, Some(0));
     let error = client.send_within(request, &spent).err().unwrap();

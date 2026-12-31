@@ -902,7 +902,7 @@ fn finish_discards_until_eof_or_expiry_then_shuts_down() {
 fn refused(kind: io::ErrorKind) -> Output<()> {
     Output::classify(
         Err(kind.into()),
-        Some(&mut straumr_time::Operation::default()),
+        Some(&mut straumr_host::Operation::default()),
     )
     .unwrap()
 }
@@ -1545,14 +1545,14 @@ fn test_driver_adopts_time_and_requires_flush_evidence() {
     conn.send_text("x").unwrap();
     let len = conn.output().len();
     conn.advance_output(len).unwrap();
-    let start = straumr_time::Reading::system();
+    let start = straumr_base::time::Reading::system();
     let epoch = Epoch::new(&conn, start);
     let driver = Session::new(conn, &[]);
     assert!(driver.phase.conn.unflushed());
     let due = driver.phase.conn.next_deadline().unwrap();
     assert_eq!(
         epoch.deadline(Duration::from_millis(due.as_u64())),
-        straumr_time::Deadline::At(start + Duration::from_secs(5))
+        straumr_base::time::Deadline::At(start + Duration::from_secs(5))
     );
     assert_eq!(epoch.elapsed(start), Duration::from_secs(60));
 }

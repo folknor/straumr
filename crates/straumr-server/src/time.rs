@@ -4,7 +4,7 @@ use std::{
     io, thread,
     time::{Duration, Instant},
 };
-pub(crate) use straumr_time::{Deadline, MAX_WAIT};
+pub(crate) use straumr_base::time::{Deadline, MAX_WAIT};
 
 /// Combine limits created by a single server. The connection, poller and
 /// mailboxes all inherit the same immutable clock from the server.
@@ -18,8 +18,8 @@ pub(crate) fn first(a: Deadline, b: Deadline) -> Deadline {
 /// with that timer and is never re-arbitrated here.
 pub(crate) fn budget(
     total: Deadline,
-    observed: Result<(straumr_time::Reading, Deadline), Cancelled>,
-) -> Result<(straumr_time::Reading, Deadline), Cancelled> {
+    observed: Result<(straumr_base::time::Reading, Deadline), Cancelled>,
+) -> Result<(straumr_base::time::Reading, Deadline), Cancelled> {
     let (now, drain) = observed?;
     if total.passed(now).expect("one server clock") {
         return Err(Cancelled::ConnectionDeadline);
@@ -130,9 +130,9 @@ pub(crate) fn said(error: &io::Error) -> &io::Error {
 /// What is left until `end`, or the error for a budget that ran out.
 pub(crate) fn left(
     end: Deadline,
-    now: straumr_time::Reading,
+    now: straumr_base::time::Reading,
     b: Budget,
-) -> Transfer<straumr_time::Remaining> {
+) -> Transfer<straumr_base::time::Remaining> {
     if end.passed(now).expect("one server clock") {
         Err(Halt::Budget(b))
     } else {
@@ -183,8 +183,8 @@ pub(crate) fn attempt<T>(result: io::Result<T>) -> Transfer<Attempt<T>> {
 /// can fire ahead of the caller's clock.
 #[cfg(any(test, feature = "web"))]
 pub(crate) fn retry<T>(
-    left: impl FnMut() -> Transfer<straumr_time::Remaining>,
-    op: impl FnMut(straumr_time::Remaining) -> Transfer<Attempt<T>>,
+    left: impl FnMut() -> Transfer<straumr_base::time::Remaining>,
+    op: impl FnMut(straumr_base::time::Remaining) -> Transfer<Attempt<T>>,
 ) -> Transfer<T> {
     retry_in_steps(|| PAUSE, left, op)
 }
@@ -193,8 +193,8 @@ pub(crate) fn retry<T>(
 /// moment. No pause is longer than that either, for the sake of what is looked at in between.
 pub(crate) fn retry_in_steps<T>(
     step: impl Fn() -> Duration,
-    mut left: impl FnMut() -> Transfer<straumr_time::Remaining>,
-    mut op: impl FnMut(straumr_time::Remaining) -> Transfer<Attempt<T>>,
+    mut left: impl FnMut() -> Transfer<straumr_base::time::Remaining>,
+    mut op: impl FnMut(straumr_base::time::Remaining) -> Transfer<Attempt<T>>,
 ) -> Transfer<T> {
     loop {
         let budget = left()?;
@@ -225,9 +225,9 @@ pub(crate) fn retry_in_steps<T>(
 pub(crate) fn for_application(halt: Halt) -> io::Error {
     match halt {
         Halt::Over(reason) => io::Error::new(io::ErrorKind::ConnectionAborted, reason),
-        Halt::CalledBack => straumr_time::recalled(),
+        Halt::CalledBack => straumr_host::recalled(),
         Halt::Budget(_) => expired(),
-        Halt::Lost(error) => straumr_time::over(error),
+        Halt::Lost(error) => straumr_host::over(error),
     }
 }
 
@@ -250,7 +250,7 @@ mod tests {
         ] {
             let mut calls = 0;
             let result = retry(
-                || Ok(straumr_time::Remaining::Unlimited),
+                || Ok(straumr_base::time::Remaining::Unlimited),
                 |_| {
                     calls += 1;
                     attempt(if calls == 3 { Ok(()) } else { Err(kind.into()) })
@@ -271,8 +271,8 @@ mod tests {
     #[test]
     fn the_budget_is_asked_for_before_every_try() {
         let mut budgets = [
-            straumr_time::Remaining::Unlimited,
-            straumr_time::Remaining::For(Duration::from_nanos(1)),
+            straumr_base::time::Remaining::Unlimited,
+            straumr_base::time::Remaining::For(Duration::from_nanos(1)),
         ]
         .into_iter();
         let error = retry(
@@ -306,7 +306,7 @@ mod tests {
             io::ErrorKind::TimedOut
         );
         let recalled = for_application(Halt::CalledBack);
-        assert!(straumr_time::is_recalled(&recalled));
+        assert!(straumr_host::is_recalled(&recalled));
         let over = for_application(Cancelled::ConnectionDeadline.into());
         assert_eq!(over.kind(), io::ErrorKind::ConnectionAborted);
         assert!(over.get_ref().unwrap().is::<Cancelled>());

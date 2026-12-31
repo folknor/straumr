@@ -101,18 +101,18 @@ type Doors = Door<Closes, &'static str, Nobody>;
 
 /// Two seconds in the queue, and one of grace. The first listener is number 7.
 fn server(
-    clock: Arc<dyn straumr_time::Clock>,
+    clock: Arc<dyn straumr_base::time::Clock>,
     listeners: u32,
     limits: (usize, usize),
 ) -> (Server, Doors) {
     let admission = Admission {
         max_connections: limits.0,
         max_pending: limits.1,
-        admission_timeout: straumr_time::Timeout::After(STEP * 2),
-        head_grace: straumr_time::Timeout::After(STEP),
+        admission_timeout: straumr_base::time::Timeout::After(STEP * 2),
+        head_grace: straumr_base::time::Timeout::After(STEP),
         // Longer than any test takes.
         accept_retry: crate::NonZeroDuration::new(STEP * 3600).unwrap(),
-        drain_timeout: straumr_time::Timeout::After(STEP * 5),
+        drain_timeout: straumr_base::time::Timeout::After(STEP * 5),
         ..Admission::default()
     };
     let hall = Arc::new(Hall::new(Nobody, Arc::default()));
@@ -124,7 +124,7 @@ fn server(
     let door = Door::new(
         (Arc::clone(&hall), sink.clone()),
         admission,
-        straumr_time::Timeout::Off,
+        straumr_base::time::Timeout::Off,
         (
             ListenerNumbers::new(crate::ListenerId(7), sockets.len()).unwrap(),
             sockets.collect(),

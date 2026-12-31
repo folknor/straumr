@@ -89,20 +89,20 @@ impl<'a> Context<'a> {
     }
 
     /// The time by the clock of the server, for the deadline of a [`wait`](Self::wait).
-    pub fn now(&self) -> straumr_time::Reading {
+    pub fn now(&self) -> straumr_base::time::Reading {
         self.driver.io.now()
     }
 
     /// Remaining connection and shutdown budget, `Remaining::Unlimited` if there is neither.
-    pub fn remaining(&self) -> straumr_time::Remaining {
+    pub fn remaining(&self) -> straumr_base::time::Remaining {
         self.driver
             .io
             .remaining()
-            .unwrap_or(straumr_time::Remaining::For(Duration::ZERO))
+            .unwrap_or(straumr_base::time::Remaining::For(Duration::ZERO))
     }
 
     /// The time, and when the connection ends.
-    fn live(&self) -> Result<(straumr_time::Reading, Deadline), Cancelled> {
+    fn live(&self) -> Result<(straumr_base::time::Reading, Deadline), Cancelled> {
         if let Some(reason) = self.cancelled.get() {
             return Err(reason);
         }
@@ -217,7 +217,7 @@ impl<'a> Context<'a> {
             let cap = leave.then(|| {
                 let interval = self.driver.config.disconnect_poll_interval.get();
                 // real-time: a clock that stands still must not keep anybody from the socket.
-                Instant::now() + straumr_time::wait_step(interval)
+                Instant::now() + straumr_base::time::wait_step(interval)
             });
             roused = match rest.rest(quiet.until, cap) {
                 Rested::Again => false,
@@ -262,7 +262,7 @@ impl<'a> Context<'a> {
 fn probe_failure_survives_callback_cancellation() {
     let driver = Driver::standalone(
         Config::default(),
-        straumr_time::Reading::system(),
+        straumr_base::time::Reading::system(),
         crate::events::Whose::default(),
     );
     for ignored in [true, false] {

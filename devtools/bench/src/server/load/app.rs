@@ -44,7 +44,7 @@ pub fn layer(app: &mut App, layers: u64, sync: bool, tally: &Arc<Tally>) {
 pub fn places(parallel: u64, queue: u64) -> Result<Concurrency, Failure> {
     let timeout = Duration::from_secs(600);
     let (parallel, queue) = (super::size(parallel)?, super::size(queue)?);
-    Ok(Concurrency::new(parallel).queue(queue, straumr_time::Timeout::After(timeout)))
+    Ok(Concurrency::new(parallel).queue(queue, straumr_base::time::Timeout::After(timeout)))
 }
 
 /// Bytes to send that cost the server no copy of its own to make.

@@ -117,11 +117,11 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     configure(&mut config, callers, streams, idle)?;
     if stalled {
         // Its timers are armed, and end nobody who waits for the whole run.
-        config.connect_timeout = straumr_time::Timeout::After(
+        config.connect_timeout = straumr_base::time::Timeout::After(
             straumr_http::NonZeroDuration::new(LONG).ok_or("zero timeout")?,
         );
-        config.head_timeout = straumr_time::Timeout::After(LONG);
-        config.total_timeout = straumr_time::Timeout::After(LONG);
+        config.head_timeout = straumr_base::time::Timeout::After(LONG);
+        config.total_timeout = straumr_base::time::Timeout::After(LONG);
     }
     let agent = bench.agent(config)?;
     let caller = Caller {

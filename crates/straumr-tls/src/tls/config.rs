@@ -31,7 +31,8 @@ pub use evidence::{
 };
 pub(crate) use evidence::{PeerRole, ServerEvidence};
 use straumr_base::entropy::{EntropySource, OsRng};
-use straumr_time::{SystemClock, WallClock};
+use straumr_base::time::WallClock;
+use straumr_host::SystemClock;
 
 /// What a client and a server can both be told.
 #[derive(Clone)]

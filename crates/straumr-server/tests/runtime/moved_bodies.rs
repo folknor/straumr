@@ -26,7 +26,7 @@ impl Moved {
         let peer = Client::connect(listener.local_addr().unwrap(), patience());
         let app = app(runtime.clone());
         let mut server = blocking::Server::new(app).tcp(listener);
-        server.config.upload_timeout = straumr_time::Timeout::After(upload);
+        server.config.upload_timeout = straumr_base::time::Timeout::After(upload);
         let stop = server.shutdown_handle();
         let serving = std::thread::spawn(move || server.serve());
         Self {
@@ -338,7 +338,7 @@ async fn an_upload_ends_with_the_app_it_was_given_to_on_tokio() {
     let (stream, mut peer) = tokio::io::duplex(1024);
     peer.write_all(UPLOAD).await.unwrap();
     let config = Config {
-        upload_timeout: straumr_time::Timeout::After(support::BEYOND),
+        upload_timeout: straumr_base::time::Timeout::After(support::BEYOND),
         ..Config::default()
     };
     let serving = tokio::spawn(async move {

@@ -127,7 +127,7 @@ impl Setup for Accepted {
     fn setup(
         &self,
         tcp: crate::TcpOptions,
-        write_timeout: straumr_time::Timeout,
+        write_timeout: straumr_base::time::Timeout,
         hidden: bool,
     ) -> io::Result<Option<socket2::Socket>> {
         match self {
@@ -191,7 +191,7 @@ impl crate::admission::AcceptedSocket for Accepted {
 }
 impl crate::admission::AcceptedSocket for TcpStream {
     fn no_linger(&self) -> io::Result<()> {
-        straumr_time::sockets::no_linger(self)
+        straumr_host::sockets::no_linger(self)
     }
 }
 #[cfg(unix)]
@@ -208,7 +208,7 @@ pub(super) trait Setup: crate::admission::AcceptedSocket {
     fn setup(
         &self,
         tcp: crate::TcpOptions,
-        write_timeout: straumr_time::Timeout,
+        write_timeout: straumr_base::time::Timeout,
         hidden: bool,
     ) -> io::Result<Option<socket2::Socket>>;
 }
@@ -216,7 +216,7 @@ impl Setup for TcpStream {
     fn setup(
         &self,
         tcp: crate::TcpOptions,
-        write_timeout: straumr_time::Timeout,
+        write_timeout: straumr_base::time::Timeout,
         hidden: bool,
     ) -> io::Result<Option<socket2::Socket>> {
         let socket = socket2::SockRef::from(self);
@@ -232,7 +232,7 @@ impl Setup for UnixStream {
     fn setup(
         &self,
         _: crate::TcpOptions,
-        _: straumr_time::Timeout,
+        _: straumr_base::time::Timeout,
         _: bool,
     ) -> io::Result<Option<socket2::Socket>> {
         Ok(None)

@@ -8,8 +8,8 @@ use crate::{
     locks::RegistryLock, time::Deadline,
 };
 use std::sync::{Arc, OnceLock};
+use straumr_base::time::Clock;
 use straumr_base::{RankedGuard, panics::contain};
-use straumr_time::Clock;
 
 /// Why a connection is woken.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,7 +65,7 @@ pub(crate) trait Driver {
 pub(crate) struct Registry<W> {
     pub(super) places: Places<W>,
     /// What a stop leaves the connections, once the server serves.
-    pub drain: straumr_time::Timeout,
+    pub drain: straumr_base::time::Timeout,
     pub stop: Stop,
     news: News,
 }
@@ -86,7 +86,7 @@ pub(crate) enum Stop {
     /// could have registered, and none can register now, so there is no drain deadline.
     BeforeStart,
     /// Since then.
-    Draining(straumr_time::Reading),
+    Draining(straumr_base::time::Reading),
     /// A worker noticed the deadline under another lock. The listener
     /// still owes everyone the interruption.
     ExpiryPending,
@@ -125,7 +125,7 @@ impl<W> Registry<W> {
         self.stopped() || self.places.evicted(id)
     }
     #[cfg(test)]
-    pub fn grace(&self) -> straumr_time::Timeout {
+    pub fn grace(&self) -> straumr_base::time::Timeout {
         self.places.grace
     }
     pub fn stopped(&self) -> bool {
@@ -145,7 +145,7 @@ impl<W> Registry<W> {
 
     /// The same at `now`. An abort that has come since the clock was asked
     /// counts, and not a time that ended after it.
-    fn check(&mut self, now: straumr_time::Reading) -> Result<Deadline, Cancelled> {
+    fn check(&mut self, now: straumr_base::time::Reading) -> Result<Deadline, Cancelled> {
         let end = self.deadline()?;
         if end.passed(now).expect("one server clock") {
             let reason = Reason::Expired;
@@ -197,8 +197,8 @@ impl<D: Driver> Hall<D> {
     pub fn clock(&self) -> &Arc<dyn Clock> {
         self.configured().expect("configured before admission")
     }
-    pub fn now(&self) -> straumr_time::Reading {
-        straumr_time::now(self.clock().as_ref())
+    pub fn now(&self) -> straumr_base::time::Reading {
+        straumr_base::time::now(self.clock().as_ref())
     }
     pub fn lock(&self) -> RankedGuard<'_, Registry<D::Holder>> {
         self.state.lock()
@@ -218,14 +218,14 @@ impl<D: Driver> Hall<D> {
         &self,
     ) -> (
         RankedGuard<'_, Registry<D::Holder>>,
-        Option<straumr_time::Reading>,
+        Option<straumr_base::time::Reading>,
     ) {
         let state = self.lock();
         let Some(clock) = self.configured() else {
             return (state, None);
         };
         drop(state);
-        let now = straumr_time::now(clock.as_ref());
+        let now = straumr_base::time::now(clock.as_ref());
         (self.lock(), Some(now))
     }
 
@@ -244,7 +244,7 @@ impl<D: Driver> Hall<D> {
     fn stop_at(
         &self,
         mut state: RankedGuard<'_, Registry<D::Holder>>,
-        now: Option<straumr_time::Reading>,
+        now: Option<straumr_base::time::Reading>,
     ) {
         if state.stopped() {
             return;
@@ -320,7 +320,7 @@ impl<D: Driver> Hall<D> {
     pub fn enter(
         self: &Arc<Self>,
         key: ConnectionKey,
-        now: straumr_time::Reading,
+        now: straumr_base::time::Reading,
         holder: D::Holder,
     ) -> Option<Seat<D>> {
         #[cfg(all(feature = "web", feature = "tokio"))]
@@ -344,7 +344,7 @@ impl<D: Driver> Hall<D> {
         &self,
         demand: Option<Demand>,
         limit: usize,
-        now: straumr_time::Reading,
+        now: straumr_base::time::Reading,
     ) -> (Vec<ConnectionKey>, Deadline) {
         let mut state = self.lock();
         if state.stopped() {
@@ -389,8 +389,8 @@ impl<D: Driver> Hall<D> {
     /// registry after the sample whenever there is a stop.
     pub fn check(
         &self,
-        clock: impl FnOnce() -> straumr_time::Reading,
-    ) -> Result<(straumr_time::Reading, Deadline), Cancelled> {
+        clock: impl FnOnce() -> straumr_base::time::Reading,
+    ) -> Result<(straumr_base::time::Reading, Deadline), Cancelled> {
         self.deadline()?;
         let now = clock();
         if !self.stopped() {
@@ -410,7 +410,7 @@ impl<D: Driver> Hall<D> {
     }
 
     /// Whoever is left once the drain is over is counted and cut off in one step.
-    fn drain(&self, now: straumr_time::Reading) -> Drain {
+    fn drain(&self, now: straumr_base::time::Reading) -> Drain {
         let mut state = self.lock();
         let count = state.places.len();
         if count > 0
@@ -509,10 +509,10 @@ impl<D: Driver> Seat<D> {
         assert!(self.hall.lock().places.evict_now(self.key.id));
     }
     #[cfg(all(test, feature = "web", feature = "tokio"))]
-    pub fn mark_evicted(&self, demand: Option<Demand>, now: straumr_time::Reading) -> usize {
+    pub fn mark_evicted(&self, demand: Option<Demand>, now: straumr_base::time::Reading) -> usize {
         self.hall.lock().places.evict(demand, 1, now).0.len()
     }
-    pub fn idle(&self, since: straumr_time::Reading) -> bool {
+    pub fn idle(&self, since: straumr_base::time::Reading) -> bool {
         self.enter(|_| Some(Stage::Idle(since)))
     }
     pub fn resume(&self) {
@@ -575,7 +575,7 @@ impl<D: Driver> Term<D> {
         result
     }
     /// How it goes with the connections that are left after that, at `now`.
-    pub fn drain(&self, now: straumr_time::Reading) -> Drain {
+    pub fn drain(&self, now: straumr_base::time::Reading) -> Drain {
         let drain = self.hall.drain(now);
         self.tell();
         drain

@@ -294,7 +294,7 @@ fn an_app_that_is_called_has_its_own_say() {
 /// An upload that is refused for it was not received, so it has taken no place either.
 #[test]
 fn a_refused_upload_takes_no_place() {
-    let none = Concurrency::new(0).queue(0, straumr_time::Timeout::After(Duration::ZERO));
+    let none = Concurrency::new(0).queue(0, straumr_base::time::Timeout::After(Duration::ZERO));
     let calls = Arc::new(AtomicUsize::new(0));
     let mut app = App::default();
     let count = Arc::clone(&calls);

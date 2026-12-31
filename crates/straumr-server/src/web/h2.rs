@@ -62,6 +62,7 @@ use std::{
     task::{Context, Poll, Waker},
 };
 use straumr_base::panics::discard;
+use straumr_base::time::Timeout;
 use straumr_http_core::{
     HeaderField, OwnedRequestHead, Scheme,
     h2::{
@@ -74,7 +75,6 @@ use straumr_http_core::{
         frame::StreamId,
     },
 };
-use straumr_time::Timeout;
 
 /// How the server speaks HTTP/2: to the clients of a TLS listener that ask for
 /// it, on TLS 1.3 alone, and with [`prior_knowledge`](Self::prior_knowledge) to
@@ -350,7 +350,7 @@ pub(crate) struct Start<'a> {
     /// What has been read already.
     pub input: Vec<u8>,
     /// Since when the client can send its first request.
-    pub since: straumr_time::Reading,
+    pub since: straumr_base::time::Reading,
 }
 
 /// Serve the connection to its end, which includes the goodbye.
@@ -660,12 +660,12 @@ struct Conn<'a> {
     /// Another peer is to have the place.
     evicted: bool,
     /// Since when nothing is asked of the server.
-    idle: Option<straumr_time::Reading>,
+    idle: Option<straumr_base::time::Reading>,
     /// Not before the first request: there is a time for that.
     served: bool,
     /// The field block on its way, by the number of those before it, and since
     /// when it is.
-    head: Option<(BlockId, straumr_time::Reading)>,
+    head: Option<(BlockId, straumr_base::time::Reading)>,
     /// The place was told that a head has begun, since it was last told of a request or that it
     /// is idle.
     resumed: bool,
@@ -746,7 +746,7 @@ impl<'a> Conn<'a> {
             limits: life.limits().clone(),
         }
     }
-    fn now(&self) -> straumr_time::Reading {
+    fn now(&self) -> straumr_base::time::Reading {
         self.cfg.transport.clocks.now()
     }
     /// Go on for as long as anything moves, but not for ever. This alone waits, so that
@@ -768,7 +768,7 @@ impl<'a> Conn<'a> {
                 Turn::Over(over) => return Poll::Ready(over),
             }
         }
-        straumr_time::repoll(cx.waker());
+        straumr_base::time::repoll(cx.waker());
         Poll::Pending
     }
 
@@ -1734,7 +1734,7 @@ impl<'a> Conn<'a> {
     }
     /// How long to wait for that. One that has just been given a reply has the time
     /// that it has for any block of one.
-    fn farewell(&mut self, now: straumr_time::Reading) -> Deadline {
+    fn farewell(&mut self, now: straumr_base::time::Reading) -> Deadline {
         let transport = &self.cfg.transport;
         let unread = !self.confirmed();
         let since = self.idle.unwrap_or(now);
@@ -1759,7 +1759,7 @@ impl<'a> Conn<'a> {
         &mut self,
         link: &mut L,
         cx: &mut Context<'_>,
-        now: straumr_time::Reading,
+        now: straumr_base::time::Reading,
     ) -> Option<Deadline> {
         let mut kept = true;
         let ended = self.idle.is_none() && !self.busy_now();
@@ -1798,7 +1798,7 @@ impl<'a> Conn<'a> {
     }
     /// Go by what has been parsed. Once a head is known to have begun nobody else gets the place
     /// for a connection between two requests, so this comes before anything else is done.
-    fn track_head<L: Link>(&mut self, link: &mut L, now: straumr_time::Reading) {
+    fn track_head<L: Link>(&mut self, link: &mut L, now: straumr_base::time::Reading) {
         let Some(block) = self.block() else {
             self.head = None;
             return;
@@ -1837,7 +1837,7 @@ impl<'a> Conn<'a> {
         &mut self,
         link: &mut L,
         cx: &mut Context<'_>,
-        now: straumr_time::Reading,
+        now: straumr_base::time::Reading,
     ) {
         // Once either is known there is no time for a head.
         debug_assert!(!self.evicted && !self.stopped);
@@ -1902,7 +1902,7 @@ impl<'a> Conn<'a> {
     /// open. Those go on under their own times: the time for a head is there to
     /// free a place that nobody uses, and the client may still finish that head, to
     /// go on with their bodies and windows. That request is refused then.
-    fn dismiss(&mut self, now: straumr_time::Reading) {
+    fn dismiss(&mut self, now: straumr_base::time::Reading) {
         let linger = self.cfg.transport.linger_timeout;
         self.dismissed = true;
         let open = self.streams.values().any(|stream| stream.open);

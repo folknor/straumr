@@ -16,7 +16,7 @@ impl Ways {
             pool: Pool::new(&cfg, ClientPurpose::Application),
             key: key("a.test"),
             home: home(),
-            end: Cutoff::after(clock.handle(), straumr_time::Timeout::Off),
+            end: Cutoff::after(clock.handle(), straumr_base::time::Timeout::Off),
             clock,
             cfg,
         }
@@ -317,7 +317,7 @@ async fn a_route_from_a_clock_that_is_gone_is_asked_for_again() {
         .connections
         .clear();
     ways.clock = straumr_test_support::HandClock::new();
-    ways.end = Cutoff::after(ways.clock.handle(), straumr_time::Timeout::Off);
+    ways.end = Cutoff::after(ways.clock.handle(), straumr_base::time::Timeout::Off);
     let asked = ways.ask("/a");
     ways.open(&way).await;
     ways.learn(asked, &way);

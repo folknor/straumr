@@ -13,11 +13,11 @@ use std::{
     },
     task::{Context, Poll},
 };
+use straumr_base::time::Cutoff;
 use straumr_http::{
     DialContext, Driver,
     socket::{DialWait, DialWaitObserver, ResolutionError, Socket},
 };
-use straumr_time::Cutoff;
 
 // A bare future does not say whose silence would end the attempt.
 macro_rules! operation {
@@ -377,7 +377,7 @@ struct Turn {
 }
 struct Active<'a> {
     peer: &'a Peer,
-    left: straumr_time::Remaining,
+    left: straumr_base::time::Remaining,
     id: Option<Arc<()>>,
 }
 impl Active<'_> {
@@ -439,7 +439,7 @@ pub(crate) struct Means {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct News {
     pub wait: DialWait,
-    pub left: straumr_time::Remaining,
+    pub left: straumr_base::time::Remaining,
 }
 
 /// Tells the attempt what is waited on, for as long as the [`Term`] lasts. A worker
@@ -604,7 +604,7 @@ macro_rules! each {
     ($this:expr, $cx:expr, $s:ident => $do:expr) => {
         match &mut $this.get_mut().0 {
             Kind::Socket($s) => $do,
-            Kind::Other($s) => straumr_time::poll_stream($do, $cx),
+            Kind::Other($s) => straumr_host::poll_stream($do, $cx),
         }
     };
 }
@@ -649,15 +649,15 @@ mod tests {
         let left_over = Duration::from_secs(1);
         let resolver = News {
             wait: DialWait::Resolver,
-            left: straumr_time::Remaining::For(left_over),
+            left: straumr_base::time::Remaining::For(left_over),
         };
         let asked = News {
             wait: DialWait::Resolver,
-            left: straumr_time::Remaining::For(left_over),
+            left: straumr_base::time::Remaining::For(left_over),
         };
         let here = News {
             wait: DialWait::Local,
-            left: straumr_time::Remaining::For(left_over),
+            left: straumr_base::time::Remaining::For(left_over),
         };
         let (left, ask) = (part.report(), whole.report());
         left.say(here);
@@ -741,7 +741,7 @@ mod tests {
                 context: DialContext::new(Default::default()),
                 stream_kind: StreamKind::Duplex,
             },
-            Cutoff::after(Arc::new(straumr_time::SystemClock), Duration::from_secs(60)),
+            Cutoff::after(Arc::new(straumr_host::SystemClock), Duration::from_secs(60)),
             term.report(),
         );
         let mut first = dial.trying(Coverage::Partial, std::future::pending());

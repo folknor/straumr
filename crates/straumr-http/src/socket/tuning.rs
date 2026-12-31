@@ -1,7 +1,7 @@
 //! Shared defaults for socket users and high-level clients.
 use std::{num::NonZeroUsize, time::Duration};
 
-pub use straumr_time::tcp::DEFAULT_TCP_KEEPALIVE;
+pub use straumr_host::tcp::DEFAULT_TCP_KEEPALIVE;
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_ATTEMPT_DELAY: Duration = Duration::from_millis(250);
 pub(crate) const DEFAULT_LOOKUPS: usize = 16;
@@ -9,7 +9,7 @@ pub(crate) const DEFAULT_LOOKUPS: usize = 16;
 /// Per running service queue and per shared load, independent of worker capacity.
 pub(crate) const WAITERS: usize = 1024;
 /// Addresses retained per resolution.
-pub(super) use straumr_time::dns::MAX_ADDRESSES as ANSWERS;
+pub(super) use straumr_host::dns::MAX_ADDRESSES as ANSWERS;
 /// Concurrent attempts per dial.
 pub(super) const LIVE: usize = 8;
 /// New attempts per poll, including immediate failures.

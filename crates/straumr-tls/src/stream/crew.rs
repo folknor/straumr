@@ -497,8 +497,9 @@ mod tests {
     use std::sync::mpsc;
     use std::task::Wake;
     use std::thread;
+    use straumr_base::time::Clock;
+    use straumr_host::SystemClock;
     use straumr_test_support::{eventually, observed, patience, watched};
-    use straumr_time::{Clock, SystemClock};
 
     type Task = Pin<Box<dyn Future<Output = ()> + Send>>;
 

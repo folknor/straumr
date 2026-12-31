@@ -41,8 +41,8 @@ use crate::model::ProxyPacShortage as Shortage;
 use crate::telemetry::Event;
 use crate::tuning::pac as limits;
 use names::{NAMES, Names, Told, resolve, system::Found};
+use straumr_base::time::Cutoff;
 use straumr_diagnostics::{gather, report};
-use straumr_time::Cutoff;
 
 /// The date and time functions, which follow Chromium.
 const PRELUDE: &str = include_str!("prelude.js");
@@ -82,7 +82,7 @@ impl Capacity {
 #[derive(Clone)]
 struct Runtime {
     dates: Option<Arc<DateSources>>,
-    clock: Arc<dyn straumr_time::Clock>,
+    clock: Arc<dyn straumr_base::time::Clock>,
     tuning: crate::PacScriptTuning,
     /// The system's, but in tests. It has no time limit.
     resolver: Arc<Resolve>,
@@ -95,7 +95,7 @@ impl Default for Runtime {
     fn default() -> Self {
         Self {
             dates: None,
-            clock: Arc::new(straumr_time::SystemClock),
+            clock: Arc::new(straumr_host::SystemClock),
             tuning: crate::PacScriptTuning::default(),
             resolver: Arc::new(names::system::lookup),
             capacity: Capacity::of_runtime(),
@@ -175,7 +175,10 @@ impl PacInputs {
 }
 
 impl Runtime {
-    fn configured(clock: Arc<dyn straumr_time::Clock>, tuning: crate::PacScriptTuning) -> Self {
+    fn configured(
+        clock: Arc<dyn straumr_base::time::Clock>,
+        tuning: crate::PacScriptTuning,
+    ) -> Self {
         Self {
             clock,
             dates: tuning.inputs.dates.clone(),
@@ -231,8 +234,8 @@ use worker::Worker;
 /// Boa offers no limit, so a hostile script can exhaust it.
 pub struct PacScript {
     callers: crate::work::Callers,
-    timeout: straumr_time::Timeout,
-    clock: Arc<dyn straumr_time::Clock>,
+    timeout: straumr_base::time::Timeout,
+    clock: Arc<dyn straumr_base::time::Clock>,
     shared: Shared,
 }
 struct Shared {
@@ -248,7 +251,7 @@ impl std::fmt::Debug for PacScript {
 impl PacScript {
     /// Load a script that defines `FindProxyForURL`. The timeout holds for
     /// loading and for each call.
-    pub fn new(text: &str, timeout: straumr_time::Timeout) -> Result<Self> {
+    pub fn new(text: &str, timeout: straumr_base::time::Timeout) -> Result<Self> {
         Self::load_inline(text, timeout, Runtime::default())
     }
 
@@ -259,8 +262,8 @@ impl PacScript {
     /// its caller has already supplied the entire script.
     pub fn with_runtime(
         text: &str,
-        timeout: straumr_time::Timeout,
-        clock: Arc<dyn straumr_time::Clock>,
+        timeout: straumr_base::time::Timeout,
+        clock: Arc<dyn straumr_base::time::Clock>,
         tuning: crate::PacScriptTuning,
     ) -> Result<Self> {
         if tuning.inputs.host.is_some() || tuning.inputs.fetch.is_some() {
@@ -280,8 +283,8 @@ impl PacScript {
     /// These sources apply at load and on restart. Deadlines still use `clock`.
     pub fn with_date_sources(
         text: &str,
-        timeout: straumr_time::Timeout,
-        clock: Arc<dyn straumr_time::Clock>,
+        timeout: straumr_base::time::Timeout,
+        clock: Arc<dyn straumr_base::time::Clock>,
         tuning: crate::PacScriptTuning,
         unix_millis: impl Fn() -> i64 + Send + Sync + 'static,
         offset_seconds: impl Fn(i64) -> i32 + Send + Sync + 'static,
@@ -291,7 +294,11 @@ impl PacScript {
         Self::with_runtime(text, timeout, clock, tuning)
     }
 
-    fn load_inline(text: &str, timeout: straumr_time::Timeout, runtime: Runtime) -> Result<Self> {
+    fn load_inline(
+        text: &str,
+        timeout: straumr_base::time::Timeout,
+        runtime: Runtime,
+    ) -> Result<Self> {
         let text = crate::ScriptText::checked(text, crate::pac::Backend::Portable)
             .ok_or(Error::Script(crate::ScriptFailure::TooLong))?;
         crate::work::check_blocking(runtime.clock.as_ref())?;
@@ -478,5 +485,9 @@ fn spend<T>(work: impl FnOnce(&mut WorkBudget) -> Option<T>) -> std::result::Res
 #[cfg(test)]
 fn ask_once(text: &str) -> Result<String> {
     let target = Target::parse("https://secret.x/")?;
-    PacScript::new(text, straumr_time::Timeout::After(Duration::from_secs(20)))?.find_proxy(&target)
+    PacScript::new(
+        text,
+        straumr_base::time::Timeout::After(Duration::from_secs(20)),
+    )?
+    .find_proxy(&target)
 }

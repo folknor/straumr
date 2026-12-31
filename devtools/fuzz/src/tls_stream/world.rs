@@ -15,7 +15,7 @@ use std::{
 };
 
 use straumr_fuzz_engine::wire::{Answer, End, Side, Wire};
-use straumr_time::TransportWaits;
+use straumr_host::TransportWaits;
 use straumr_tls::tls::{AlertDescription, Connection, Error, ProtocolVersion};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 

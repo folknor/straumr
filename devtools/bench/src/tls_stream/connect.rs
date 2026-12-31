@@ -127,7 +127,12 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     .build()
     .map_err(|e| e.to_string())?;
     crate::runtime::observed(report, runtime.metrics().num_workers());
-    let warm = all(&runtime, vec![warm], straumr_time::Timeout::Off, |_| {})?;
+    let warm = all(
+        &runtime,
+        vec![warm],
+        straumr_base::time::Timeout::Off,
+        |_| {},
+    )?;
     warm.expect_all(1)?;
     drop(warm);
     let checks = Arc::new(Checks::new());
@@ -147,9 +152,9 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         &runtime,
         slots,
         if abandoned > 0 {
-            straumr_time::Timeout::After(ABANDONED_CHECK_DEADLINE)
+            straumr_base::time::Timeout::After(ABANDONED_CHECK_DEADLINE)
         } else {
-            straumr_time::Timeout::Off
+            straumr_base::time::Timeout::Off
         },
         |open| {
             if open {
@@ -576,7 +581,7 @@ impl Slot {
         &self,
         released: Instant,
         mut tally: Tally,
-        patience: straumr_time::Timeout,
+        patience: straumr_base::time::Timeout,
     ) -> Result<Tally, Failure> {
         let mut started = released;
         for done in 0..self.count {
@@ -584,8 +589,8 @@ impl Slot {
             let mut polls = 0;
             let handshake = open(self.driver, io, own, &mut polls);
             let result = match patience {
-                straumr_time::Timeout::Off => handshake.await,
-                straumr_time::Timeout::After(patience) => {
+                straumr_base::time::Timeout::Off => handshake.await,
+                straumr_base::time::Timeout::After(patience) => {
                     let deadline = tokio::time::Instant::from_std(started + patience);
                     match tokio::time::timeout_at(deadline, handshake).await {
                         // It may be ready only after its time.
@@ -605,7 +610,7 @@ impl Slot {
                     // Only of those whose other counts are in the tally.
                     tally.polls += polls;
                 }
-                Err(e) if patience != straumr_time::Timeout::Off && no_check(&e) => {
+                Err(e) if patience != straumr_base::time::Timeout::Off && no_check(&e) => {
                     tally.refused += 1;
                 }
                 Err(e) => return Err(failed(e)),
@@ -704,7 +709,7 @@ struct Ended {
 fn all(
     runtime: &tokio::runtime::Runtime,
     slots: Vec<Slot>,
-    patience: straumr_time::Timeout,
+    patience: straumr_base::time::Timeout,
     mut window: impl FnMut(bool),
 ) -> Result<Ended, Failure> {
     let blocking = slots.first().is_some_and(|s| s.driver == Driver::Blocking);

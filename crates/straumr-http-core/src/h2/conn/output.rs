@@ -140,10 +140,10 @@ impl Writes for Requests {
 pub(super) struct Replies {
     pub(super) owed: OutputEnd,
     pub(super) flushed: OutputEnd,
-    limits: VecDeque<(OutputEnd, straumr_time::Timeout)>,
+    limits: VecDeque<(OutputEnd, straumr_base::time::Timeout)>,
 }
 impl Replies {
-    pub(super) fn mark(&mut self, end: OutputEnd, timeout: Option<straumr_time::Timeout>) {
+    pub(super) fn mark(&mut self, end: OutputEnd, timeout: Option<straumr_base::time::Timeout>) {
         self.owed = end;
         let Some(limit) = timeout else { return };
         if let Some((last, prior)) = self.limits.back_mut()
@@ -167,12 +167,13 @@ impl Replies {
     }
     pub(super) fn shrink(&mut self, limit: usize) {
         if self.limits.is_empty()
-            && self.limits.capacity() * size_of::<(OutputEnd, straumr_time::Timeout)>() > limit
+            && self.limits.capacity() * size_of::<(OutputEnd, straumr_base::time::Timeout)>()
+                > limit
         {
             self.limits = VecDeque::new();
         }
     }
-    pub(super) fn timeouts(&self) -> impl Iterator<Item = straumr_time::Timeout> + '_ {
+    pub(super) fn timeouts(&self) -> impl Iterator<Item = straumr_base::time::Timeout> + '_ {
         self.limits.iter().map(|&(_, limit)| limit)
     }
 }

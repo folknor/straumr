@@ -20,9 +20,9 @@ compiler comes first. After that each crate has what replaces what, and what els
   reply can take longer. It begins anew once the client has taken everything there was.
 - **straumr-server**: TCP keepalive is on for `blocking::Server` too, after 60 s. `TcpOptions::keepalive: Timeout::Off` leaves it to the system.
 - **straumr-server**: A connection whose time is up while no head has begun ends without a `Failure`, also by `connection_timeout`.
-- **straumr-time**, **straumr-tls**, **straumr-ws**, **straumr-proxy**: On Unix a blocking read of a connection that the system has given up is the end of
+- **straumr-host**, **straumr-tls**, **straumr-ws**, **straumr-proxy**: On Unix a blocking read of a connection that the system has given up is the end of
   the stream, with `ConnectionAborted`. It passed for a timeout to go on from.
-- **straumr-time**, **straumr-http**, **straumr-ws**: Blocking code refuses a clock that only its Tokio runtime can move.
+- **straumr-host**, **straumr-http**, **straumr-ws**: Blocking code refuses a clock that only its Tokio runtime can move.
 - **straumr-ws**: Dials that are cut off say whose limit it was: `DialError::ConnectorTimeout` or `DialError::UpgradeTimeout`.
 
 **Refusals and what is trusted**
@@ -101,7 +101,7 @@ compiler comes first. After that each crate has what replaces what, and what els
 
 ### All crates
 
-- **straumr-host** is a new crate, with the threads and child processes of the family. An application needs it only to read the events of these.
+- **straumr-host** is a new crate, with timers, waits, sockets, DNS, threads and child processes.
 - Time limits are a `Timeout`: `Timeout::After(duration)`, or `duration.into()`, and `Timeout::Off`. Those that cannot be zero are a
   `Timeout<NonZeroDuration>`. This replaces `Duration`, `Option<Duration>` and `NonZeroDuration` in settings and setters.
 - Counts, sizes, positions and numbers in settings, errors and events are types of their own, such as `ConnectionsPerHost`, `ByteCount`,
@@ -145,7 +145,24 @@ compiler comes first. After that each crate has what replaces what, and what els
   **straumr-tls** and **straumr-proxy** export it beside that. **straumr-sftp** no longer builds the cryptography crate.
 - `BadCount`, `Capacity` for limits that never wait, `OperatorError` and `StreamId` are new and documented.
 
-### straumr-time
+### Migrating from straumr-time 0.0.2
+
+**0.0.2 was the last release of straumr-time.** Remove that dependency and use
+the following paths in the new release. Engines that only track time need just
+`straumr-base`, with no features.
+
+| Imports | New path | Feature |
+|---|---|---|
+| `Timeout`, `NonZeroDuration`, `Remaining`, `Deadline`, `Reading`, `TimeBase`, `TimeSource`, `Backoff` | `straumr_base::time` | none |
+| `Clock`, `WallClock`, `Sleep`, `Cutoff`, `CutoffSource`, `Alarm`, `Arm`, `now`, `unix`, `same_time`, `keeps_system_time`, `repoll`, `wait_step`, `MAX_WAIT` | `straumr_base::time` | none |
+| `SystemClock`, `BlockingClock`, `Timer`, `TimerWait`, `SystemWake`, `Sleeper`, `Alone`, `Watched`, `SleepOutcome`, `SAMPLE`, `departed` | `straumr_host` | none |
+| `TimerKeeperExited`, `TimerFallback`, `TimerRecovered` | `straumr_host::telemetry::Event` | none |
+| Stream bounds, waits, poll and retry helpers, loss and timeout errors, including `BoundedIo`, `Operation`, `TransportWaits`, `ask`, `over` and `exchange` | `straumr_host` | `stream` |
+| `Socket`, `Prepared`, `TimedSocket`, `HandoffError`, `sockets` | `straumr_host` | `socket` |
+| TCP options and system resolver | `straumr_host::tcp`, `straumr_host::dns` | `tcp`, `dns` respectively |
+| `TokioClock`, Unix `UnixStream` | `straumr_host` | `tokio`, `tokio-socket` respectively |
+
+The following API changes apply when updating the imports.
 
 | Before | Now |
 |---|---|

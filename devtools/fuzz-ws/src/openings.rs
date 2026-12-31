@@ -25,7 +25,7 @@ use crate::{
     },
 };
 
-/// `straumr_time::LAST_ANSWER_TIME`, and the longest goodbye behind a refusal.
+/// `straumr_host::LAST_ANSWER_TIME`, and the longest goodbye behind a refusal.
 const SECOND: u64 = 1_000;
 const HOST: &str = "peer.invalid";
 /// The budget of one poll, for the request, the answer and the last answer.
@@ -213,7 +213,7 @@ impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> Behind for ws::Web
         self.recv().await
     }
 }
-impl<S: straumr_time::BoundedIo> Behind for blocking::WebSocket<S> {
+impl<S: straumr_host::BoundedIo> Behind for blocking::WebSocket<S> {
     async fn next(&mut self) -> Option<Result<Message, Error>> {
         match self.read() {
             Err(Error::Closed) => None,
@@ -433,7 +433,7 @@ impl Case {
             assert_eq!(settled, None, "it was settled");
             let off = calls.iter().rev();
             let off = off.take_while(|call| call.came == Came::Off).count();
-            assert_eq!(off, straumr_time::Budget::LIMIT, "not a whole turn");
+            assert_eq!(off, straumr_host::Budget::LIMIT, "not a whole turn");
             assert_eq!(self.done.at, calls.last().unwrap().at + step);
             return marks.reached("deferred");
         }
@@ -610,7 +610,7 @@ fn openings(data: &[u8], marks: &mut Marks) {
             // Each has a form with a time of its own and one with the default.
             let (until, end) = (
                 how & 1 == 0,
-                &Cutoff::after(shared(), straumr_time::Timeout::Off),
+                &Cutoff::after(shared(), straumr_base::time::Timeout::Off),
             );
             let opened = opened(match mode {
                 Mode::TimedConnect if until => {
@@ -627,17 +627,17 @@ fn openings(data: &[u8], marks: &mut Marks) {
         Mode::BlockingDial | Mode::Over => futures_lite::future::block_on(async {
             if mode == Mode::Over {
                 let stream = Blocking(line.clone());
-                let end = &Cutoff::after(shared(), straumr_time::Timeout::Off);
+                let end = &Cutoff::after(shared(), straumr_base::time::Timeout::Off);
                 let over =
                     blocking::connect_until(blocking::Untimed(stream), HOST, "/", &options(), end);
                 return done(&line, opened(over).map(|(ws, _)| ws)).await;
             }
             let dialer = drivers::dialer(line.clone(), false, shared())
-                .with_timeout(straumr_time::Timeout::After(ms(deadline)));
+                .with_timeout(straumr_base::time::Timeout::After(ms(deadline)));
             let dial = dialled(blocking::dial(drivers::URL, &options(), &dialer));
             let socket = dial.map(|(mut ws, _)| {
                 ws.get_mut()
-                    .set_write_timeout(straumr_time::Timeout::After(ms(10_000)));
+                    .set_write_timeout(straumr_base::time::Timeout::After(ms(10_000)));
                 ws
             });
             done(&line, socket).await
@@ -658,7 +658,7 @@ fn openings(data: &[u8], marks: &mut Marks) {
                         let clock: Arc<dyn Clock> = shared();
                         let dialer = drivers::dialer(line.clone(), false, clock);
                         let dialer =
-                            dialer.with_timeout(straumr_time::Timeout::After(ms(deadline)));
+                            dialer.with_timeout(straumr_base::time::Timeout::After(ms(deadline)));
                         let work = ws::dial(drivers::URL, &options(), &dialer).await;
                         done(&line, dialled(work).map(|(ws, _)| ws)).await
                     }

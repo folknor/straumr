@@ -576,7 +576,7 @@ async fn connection(
 // The client closes pooled and held connections at the end of the run.
 // Its response checks distinguish a premature close.
 fn disconnected(error: &std::io::Error) -> bool {
-    straumr_time::departed(error)
+    straumr_host::departed(error)
 }
 
 #[test]

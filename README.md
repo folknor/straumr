@@ -153,10 +153,9 @@ defaults, explicitly keep `public-suffix` to block wildcards such as `*.co.uk`. 
 | [straumr-proxy](crates/straumr-proxy) | Proxy discovery, HTTP CONNECT, and SOCKS tunnels |
 | [straumr-sftp](crates/straumr-sftp) | SFTP client over the system `ssh` binary |
 | [straumr-http-core](crates/straumr-http-core) | HTTP/1.1 and HTTP/2 grammar and sans-IO engines shared by the client and server |
-| [straumr-time](crates/straumr-time) | Timeout and deadline rules shared by the stack, plus a blocking timed socket |
 | [straumr-diagnostics](crates/straumr-diagnostics) | Structured events from the networking crates, for an observer or the `log` crate |
-| [straumr-host](crates/straumr-host) | Named threads, child process supervision and reaping |
-| [straumr-base](crates/straumr-base) | OS randomness, wiping memory, printing errors with their causes, and what else the other crates share |
+| [straumr-host](crates/straumr-host) | Timers, waits, sockets, DNS, named threads and child supervision |
+| [straumr-base](crates/straumr-base) | Timeouts, deadlines, clock traits, OS randomness, wiping memory, printing errors with their causes, and what else the other crates share |
 
 ## Guides
 
@@ -170,7 +169,7 @@ defaults, explicitly keep `public-suffix` to block wildcards such as `*.co.uk`. 
 
 **Timeouts.** `Timeout::Off` turns a time limit off, and every
 `Timeout::After(duration)` is finite. `straumr-sftp` is the exception: its sessions
-always have a limit, and it refuses one longer than a day. See [straumr-time](crates/straumr-time).
+always have a limit, and it refuses one longer than a day. See [time in straumr-base](crates/straumr-base#time).
 
 **Diagnostics.** All networking crates report through
 [straumr-diagnostics](crates/straumr-diagnostics). By default, dispatch

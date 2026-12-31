@@ -9,8 +9,10 @@ fn desktop_helpers_share_one_cutoff_and_classify_exits_before_decoding() {
         cell::RefCell, os::unix::process::ExitStatusExt, process::ExitStatus, sync::Arc,
         time::Duration,
     };
-    let end =
-        straumr_time::Cutoff::after(Arc::new(straumr_time::SystemClock), Duration::from_secs(5));
+    let end = straumr_base::time::Cutoff::after(
+        Arc::new(straumr_host::SystemClock),
+        Duration::from_secs(5),
+    );
     let env = DesktopEnvironment::from_vars(vec![("XDG_CURRENT_DESKTOP".into(), "GNOME".into())]);
     let gnome = ["list-recursively", SCHEMA];
     let active = ["-g", "UUID", "connection", "show", "--active"];
@@ -381,7 +383,7 @@ fn a_kioslaverc_that_cannot_be_read_in_time_is_left_behind() {
                 ),
             ] as [(std::ffi::OsString, std::ffi::OsString); 3])
             .clock(clock.handle())
-            .lookup_timeout(straumr_time::Timeout::After(budget))
+            .lookup_timeout(straumr_base::time::Timeout::After(budget))
             .build();
         resolver.lookup(&Target::parse("http://a.x/").unwrap())
     });
@@ -406,8 +408,8 @@ fn kde_files_share_one_limit() {
     use crate::{FileFailure as Failure, tuning::files};
     let scratch = straumr_test_support::Scratch::new("kde-limit");
     let dirs = ["a", "b", "missing"].map(|dir| scratch.path().join(dir));
-    let end = straumr_time::Cutoff::after(
-        std::sync::Arc::new(straumr_time::SystemClock),
+    let end = straumr_base::time::Cutoff::after(
+        std::sync::Arc::new(straumr_host::SystemClock),
         std::time::Duration::from_secs(10),
     );
     let write = |dir: usize, bytes: &[u8]| {
@@ -496,8 +498,8 @@ fn a_kde_section_without_a_mode_or_a_proxy_has_no_settings() {
 #[cfg(all(unix, not(target_os = "macos")))]
 #[test]
 fn a_home_that_is_no_directory_has_no_kioslaverc() {
-    let end = straumr_time::Cutoff::after(
-        std::sync::Arc::new(straumr_time::SystemClock),
+    let end = straumr_base::time::Cutoff::after(
+        std::sync::Arc::new(straumr_host::SystemClock),
         std::time::Duration::from_secs(10),
     );
     let home = (crate::DesktopRoot::Home, "/dev/null/.config".into());

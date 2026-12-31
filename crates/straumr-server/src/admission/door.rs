@@ -12,7 +12,7 @@ use crate::{
 };
 use std::{io, sync::Arc, time::Instant};
 use straumr_base::panics::contain;
-use straumr_time::Reading;
+use straumr_base::time::Reading;
 
 /// Even a socket that never gets a place must be safe to close. A connection
 /// may already have inherited linger before the server got the listener.
@@ -135,7 +135,7 @@ impl<L, S, D: Driver> Door<L, S, D> {
     pub fn new(
         (hall, sink): (Arc<Hall<D>>, EventSink),
         admission: Admission,
-        connection_timeout: straumr_time::Timeout,
+        connection_timeout: straumr_base::time::Timeout,
         (numbers, listeners): (ListenerNumbers, Vec<L>),
         holder: fn(&S, crate::events::Whose) -> D::Holder,
     ) -> Self {
@@ -440,7 +440,7 @@ fn accept_failure(error: &io::Error) -> AcceptFailure {
     if matches!(error.raw_os_error(), Some(10022 | 10038)) {
         return AcceptFailure::Listener;
     }
-    if straumr_time::tcp::exhausted(error) {
+    if straumr_host::tcp::exhausted(error) {
         return AcceptFailure::Host;
     }
     // Only skip the pause for a failed connection. A network outage, a policy

@@ -19,7 +19,7 @@ impl fmt::Display for TransportError {
             .0
             .get_ref()
             .is_some_and(<dyn std::error::Error + Send + Sync>::is::<straumr_base::BadCount>);
-        f.write_str(match straumr_time::terminal_timeout(self.0.kind()) {
+        f.write_str(match straumr_host::terminal_timeout(self.0.kind()) {
             _ if impossible => "the stream under TLS reported an impossible byte count",
             Some(_) => "the connection under TLS timed out",
             None => "the connection under TLS failed",
@@ -166,7 +166,7 @@ pub(crate) fn known<'a>(error: &'a (dyn core::error::Error + 'static)) -> Option
 /// Applies equally during opening and to a failed stream. A blocking
 /// suspension passes its retry token directly through the I/O traits.
 pub fn transport_error(error: &io::Error) -> Option<&io::Error> {
-    if let Some(timeout) = straumr_time::Terminal::reported_by::<TransportError>(error) {
+    if let Some(timeout) = straumr_host::Terminal::reported_by::<TransportError>(error) {
         return Some(timeout);
     }
     let payload = error.get_ref()?.downcast_ref::<TransportError>()?;
@@ -193,7 +193,7 @@ pub fn failure_cause(error: &io::Error) -> crate::model::TlsCause {
 pub(super) enum Failure {
     /// Of TLS itself.
     Own(Error),
-    Below(straumr_time::Terminal),
+    Below(straumr_host::Terminal),
     /// A call panicked, most likely in the transport.
     Panicked,
 }
@@ -201,7 +201,7 @@ pub(super) enum Failure {
 impl Failure {
     /// The transport has nothing more to read.
     pub(super) fn terminal(error: io::Error) -> Self {
-        Self::Below(straumr_time::Terminal::new(error))
+        Self::Below(straumr_host::Terminal::new(error))
     }
 
     /// Whether the transport said it. Only that is told beside a read, where nobody can see which
@@ -217,7 +217,7 @@ impl Failure {
     /// Whether a read goes on to wait for input although this has ended the output, since its
     /// caller ends that wait.
     pub(super) fn is_waited_out(&self) -> bool {
-        self.of_transport() && straumr_time::waits_past_loss()
+        self.of_transport() && straumr_host::waits_past_loss()
     }
 
     /// One and the same, however often it is asked for.
@@ -260,12 +260,12 @@ mod tests {
             assert_eq!(failed.kind(), ErrorKind::ConnectionAborted);
             assert_eq!(transport_error(&failed).unwrap().kind(), kind);
             assert_eq!(Failure::terminal(kind.into()).into_original().kind(), kind);
-            let over = straumr_time::over(kind.into());
+            let over = straumr_host::over(kind.into());
             assert_eq!(over.kind(), failed.kind());
             assert!(transport_error(&over).is_none());
-            assert_eq!(straumr_time::ended_by(&failed).unwrap().kind(), kind);
-            assert!(straumr_time::timed_out(&failed));
-            assert_eq!(straumr_time::ended_by(&over).unwrap().kind(), kind);
+            assert_eq!(straumr_host::ended_by(&failed).unwrap().kind(), kind);
+            assert!(straumr_host::timed_out(&failed));
+            assert_eq!(straumr_host::ended_by(&over).unwrap().kind(), kind);
         }
     }
 
@@ -275,7 +275,7 @@ mod tests {
         let known = || io::Error::new(ErrorKind::TimedOut, Error::BadRecordMac);
         let secret = || io::Error::new(ErrorKind::TimedOut, "secret");
         for (below, ours) in [(known(), true), (secret(), false)] {
-            let error = Failure::terminal(straumr_time::over(below)).error();
+            let error = Failure::terminal(straumr_host::over(below)).error();
             let shown = std::format!("{error:?}");
             let (outer, inner) = shown.split_once("TransportError").unwrap();
             assert!(!outer.contains("Over") && inner.contains("Over"), "{shown}");
@@ -283,7 +283,7 @@ mod tests {
             assert!(shown.contains("TimedOut") && !shown.contains("secret"));
         }
         for (below, ours) in [(known(), true), (secret(), false)] {
-            let error = straumr_time::over(opening(below));
+            let error = straumr_host::over(opening(below));
             // Its own `Debug` knows no error of TLS. That is for whoever asks from above.
             assert!(!std::format!("{error:?}").contains("secret"));
             let shown = std::format!("{:?}", Shown::new(&error, crate::known));

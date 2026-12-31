@@ -11,17 +11,18 @@ use std::{
     task::{Context, Poll, Waker},
     time::Duration,
 };
-use straumr_time::Timeout;
+use straumr_base::time::Timeout;
 
 use futures_lite::{AsyncRead, AsyncWrite, future};
 use straumr_base::entropy::{EntropySource, OsRng};
+use straumr_base::time::{Clock, Cutoff};
+use straumr_host::poll_stream;
 use straumr_http::{
     ConnectError, Connector, ConnectorStage, DialContext, DialOptions, Direct, Driver, Duplex,
     Error as HttpError, Protocol, Resolver, Target, TlsPeer, TunnelParts,
     socket::DnsPool,
     straumr_tls::tls::{Error as TlsError, HandshakeInfo},
 };
-use straumr_time::{Clock, Cutoff, poll_stream};
 
 use crate::{
     ClientOpening, Refusal,
@@ -198,7 +199,7 @@ impl Dialer {
 
     /// The time for everything from the name lookup to the verified `101`,
     /// proxies and TLS included. A connector may have a shorter limit of its
-    /// own: `ProxyConnector` does. [`straumr_time::Timeout::Off`] turns it off.
+    /// own: `ProxyConnector` does. [`straumr_base::time::Timeout::Off`] turns it off.
     ///
     /// # Examples
     ///
@@ -272,13 +273,13 @@ impl Dialer {
 
     /// Idle time before TCP probes the peer. Not the WebSocket
     /// [`Keepalive`](crate::Keepalive), which the handshake carries.
-    /// [`straumr_time::Timeout::Off`] leaves the setting of the system as it is. Any other time is
+    /// [`straumr_base::time::Timeout::Off`] leaves the setting of the system as it is. Any other time is
     /// rounded and capped as in [`DialOptions::keepalive`](straumr_http::DialOptions::keepalive).
     ///
     /// # Examples
     ///
     /// ```
-    /// let dialer = straumr_ws::Dialer::new().with_tcp_keepalive(straumr_time::Timeout::Off);
+    /// let dialer = straumr_ws::Dialer::new().with_tcp_keepalive(straumr_base::time::Timeout::Off);
     /// # let _ = dialer;
     /// ```
     #[must_use]
@@ -337,7 +338,7 @@ impl Dialer {
     }
 
     /// Time between the starts of two attempts at different addresses, 250 ms
-    /// by default. [`straumr_time::Timeout::Off`] waits for one to fail before the next.
+    /// by default. [`straumr_base::time::Timeout::Off`] waits for one to fail before the next.
     ///
     /// # Examples
     ///
@@ -428,7 +429,7 @@ impl Dialer {
         if self
             .clock
             .as_deref()
-            .is_some_and(|clock| !straumr_time::BlockingClock::supports(clock))
+            .is_some_and(|clock| !straumr_host::BlockingClock::supports(clock))
         {
             return Err(DialFailure {
                 connection: None,

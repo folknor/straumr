@@ -141,10 +141,12 @@ fn advance_delay(clock: &HandClock, client: &mut Peer, delay: std::time::Duratio
     eventually("the scripted wait", || {
         clock.waiting(straumr_test_support::Wait::One(delay))
     });
-    client.set_read_timeout(straumr_time::Timeout::After(std::time::Duration::ZERO));
+    client.set_read_timeout(straumr_base::time::Timeout::After(
+        std::time::Duration::ZERO,
+    ));
     let error = client.peek(&mut [0]).unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
-    client.set_read_timeout(straumr_time::Timeout::After(patience()));
+    client.set_read_timeout(straumr_base::time::Timeout::After(patience()));
     clock.advance(delay);
 }
 
@@ -194,7 +196,7 @@ fn configured_head_errors_apply_before_fixture_matching() {
                 exchange: straumr_server::ExchangeConfig {
                     head_errors,
                     head_timeouts: straumr_server::HeadTimeouts {
-                        head: straumr_time::Timeout::After(Duration::from_millis(100)),
+                        head: straumr_base::time::Timeout::After(Duration::from_millis(100)),
                         idle: None,
                     },
                     ..Default::default()
@@ -351,7 +353,7 @@ fn connection_deadline_bounds_scripted_delay() {
     use straumr_server::blocking::Config;
     let (clock, total) = (HandClock::new(), Duration::from_millis(100));
     let mut config = Config::default();
-    config.transport.connection_timeout = straumr_time::Timeout::After(total);
+    config.transport.connection_timeout = straumr_base::time::Timeout::After(total);
     config.transport.clocks.monotonic = Some(clock.handle());
     let stub = Stub::start_with_config(
         vec![Rule::scripted(
@@ -431,8 +433,8 @@ fn a_stub_is_dropped_during_a_scripted_delay() {
         watched(patience(), move || {
             let clock = HandClock::new();
             let mut config = Config::default();
-            config.transport.write_timeout = straumr_time::Timeout::Off;
-            config.transport.connection_timeout = straumr_time::Timeout::Off;
+            config.transport.write_timeout = straumr_base::time::Timeout::Off;
+            config.transport.connection_timeout = straumr_base::time::Timeout::Off;
             if stands_still {
                 config.transport.clocks = Clocks {
                     monotonic: Some(clock.handle()),

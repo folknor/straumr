@@ -10,18 +10,18 @@ use std::{
     pin::Pin,
     task::{Context, Poll, ready},
 };
-use straumr_time::{lasting, poll_again, sockets::Look};
+use straumr_host::{lasting, poll_again, sockets::Look};
 
 /// A Unix socket on the async-io reactor, for output as well that finds no room.
 ///
 /// Linux tells nobody who waits for room that the write side was shut down, or that the peer
 /// has shut down reading and keeps the socket. A write that waits for the reactor alone waits
-/// for ever then, unless a timeout ends it. One to this looks again at intervals of [`straumr_time::sockets::SAMPLE`],
+/// for ever then, unless a timeout ends it. One to this looks again at intervals of [`straumr_host::sockets::SAMPLE`],
 /// and fails with [`BrokenPipe`](ErrorKind::BrokenPipe).
 ///
 /// The connector `Unix` uses it on the blocking driver. In a connector of your own,
 /// put the socket into one before anything else is done with it, and TLS over that. On Tokio
-/// `straumr_time::UnixStream` does the same.
+/// `straumr_host::UnixStream` does the same.
 ///
 /// ```no_run
 /// # async fn run() -> std::io::Result<()> {

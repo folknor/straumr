@@ -8,10 +8,10 @@ use std::{
     thread,
     time::Duration,
 };
+use straumr_base::time::Timeout;
+use straumr_host::TimedSocket;
 use straumr_test_support::{HandClock, Peer};
 use straumr_test_tls::ServerCertificate;
-use straumr_time::TimedSocket;
-use straumr_time::Timeout;
 use straumr_tls::{
     TlsStream,
     tls::{ClientConfig, ClientPolicy, Connection, ServerConfig, ServerPolicy, Trust},
@@ -77,7 +77,7 @@ where
 /// Sends blocks until the peer has no room for more, and says how many. A message whose
 /// sending timed out is accepted. The system can find more room a little later, and that
 /// is over once nothing has moved for a while.
-fn fill<C: straumr_time::BoundedIo>(ws: &mut WebSocket<C>) -> usize {
+fn fill<C: straumr_host::BoundedIo>(ws: &mut WebSocket<C>) -> usize {
     let block = vec![7; BLOCK];
     let (mut sent, mut stuck) = (0, 0);
     while stuck < 5 {
@@ -102,7 +102,7 @@ fn talk<C, P>(
     patience: impl Fn(&mut C, Timeout),
     nudge: impl FnOnce(&mut P),
 ) where
-    C: straumr_time::BoundedIo,
+    C: straumr_host::BoundedIo,
     P: Read + Write + Send + 'static,
 {
     let clock = HandClock::new();

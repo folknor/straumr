@@ -90,7 +90,7 @@ impl fmt::Debug for IoCause {
 ///
 /// [`Error`] is not among them: it holds paths, and what the server and `ssh` said.
 fn known<'a>(error: &'a (dyn std::error::Error + 'static)) -> Option<Known<'a>> {
-    straumr_base::plain!(error; InvalidConfig, LocalFault).or_else(|| straumr_time::known(error))
+    straumr_base::plain!(error; InvalidConfig, LocalFault).or_else(|| straumr_host::known(error))
 }
 
 pub use crate::proto::{Mismatch, Violation};
@@ -127,7 +127,7 @@ impl LocalFault {
         }
     }
     pub(crate) fn transport(error: io::Error) -> Self {
-        straumr_time::over(error).into()
+        straumr_host::over(error).into()
     }
 
     /// Classification for conversion to standard I/O errors.
@@ -625,7 +625,7 @@ pub struct PipeFailure {
     pub operation: PipeOp,
     /// What the system, or a caller's own reader or writer, said. A timeout of the connection
     /// itself has ended that, and is a `ConnectionAborted` with the original as its source: it is
-    /// no limit of the session. [`straumr_time::ended_by`] finds it.
+    /// no limit of the session. [`straumr_host::ended_by`] finds it.
     pub source: LocalFault,
 }
 
@@ -1591,9 +1591,9 @@ impl From<Error> for io::Error {
             Error::WorkerCapacity { .. } => io::ErrorKind::QuotaExceeded,
             Error::WorkerSpawn { source, .. }
             | Error::Spawn { source, .. }
-            | Error::Pipes { source, .. } => straumr_time::lasting(source.kind()),
+            | Error::Pipes { source, .. } => straumr_host::lasting(source.kind()),
             Error::Local { source, .. } | Error::LocalFile { source, .. } => {
-                straumr_time::lasting(source.kind())
+                straumr_host::lasting(source.kind())
             }
             Error::Authentication(_) => io::ErrorKind::PermissionDenied,
             Error::TimedOut { .. } => io::ErrorKind::TimedOut,

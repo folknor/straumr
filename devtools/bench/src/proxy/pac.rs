@@ -35,8 +35,8 @@ use straumr_proxy::{Clock, PacScript, PacScriptTuning, Sleep, SystemClock, Targe
 /// The system clock, which says when nobody has it any more.
 struct Watched(Sender<()>);
 impl Clock for Watched {
-    fn base(&self) -> straumr_time::TimeBase {
-        straumr_time::TimeBase::System
+    fn base(&self) -> straumr_base::time::TimeBase {
+        straumr_base::time::TimeBase::System
     }
     fn now(&self) -> Instant {
         SystemClock.now()
@@ -61,7 +61,7 @@ impl Loaded {
         let (tx, over) = channel();
         let script = PacScript::with_runtime(
             text,
-            straumr_time::Timeout::After(crate::process::Step::Reply.limit()),
+            straumr_base::time::Timeout::After(crate::process::Step::Reply.limit()),
             Arc::new(Watched(tx)),
             PacScriptTuning::default(),
         )

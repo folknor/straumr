@@ -146,7 +146,7 @@ fn a_body_gives_the_status_that_says_whose_fault_it_was() {
                 let (tx, seen) = mpsc::channel();
                 let set = move |config: &mut Config| {
                     if stay {
-                        config.upload_timeout = straumr_time::Timeout::After(SHORT);
+                        config.upload_timeout = straumr_base::time::Timeout::After(SHORT);
                     }
                 };
                 let (out, events) =

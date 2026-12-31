@@ -78,11 +78,11 @@ fn an_expired_connection_says_goodbye_over_tls() {
                 ProtocolPolicy::Http1
             },
             idle_pool: Some(IdlePool {
-                timeout: straumr_time::Timeout::After(NonZeroDuration::new(IDLE).unwrap()),
+                timeout: straumr_base::time::Timeout::After(NonZeroDuration::new(IDLE).unwrap()),
                 max_per_host: NonZeroUsize::MIN,
             }),
             // Nor does anything else happen on it meanwhile.
-            ping_interval: straumr_time::Timeout::Off,
+            ping_interval: straumr_base::time::Timeout::Off,
             clock: Some(clock.handle()),
             ..Config::default()
         })

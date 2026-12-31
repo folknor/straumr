@@ -161,7 +161,7 @@ fn an_async_read_that_failed_stays_failed() {
 
 /// One read for a caller that ends the wait by itself, and what it is told beside it.
 fn read_on(tasks: &Tasks, s: &mut TlsStream<Pipe>) -> (Poll<io::Result<()>>, Option<ErrorKind>) {
-    let (read, lost) = straumr_time::read_past_loss(|| tasks.read(s));
+    let (read, lost) = straumr_host::read_past_loss(|| tasks.read(s));
     (read, lost.map(|error| error.kind()))
 }
 
@@ -191,8 +191,8 @@ fn a_caller_with_a_limit_of_its_own_waits_past_lost_output() {
         }
         s.get_mut().cues(READ, [(1, Cue::PutOff)]);
         let mut cx = Context::from_waker(Waker::noop());
-        let asked = straumr_time::ask(&mut cx, |_| read_on(&tasks, &mut s).0);
-        assert!(matches!(asked, straumr_time::Asked::PutOff));
+        let asked = straumr_host::ask(&mut cx, |_| read_on(&tasks, &mut s).0);
+        assert!(matches!(asked, straumr_host::Asked::PutOff));
         s.get_mut().say(b"answer");
         let (read, lost) = read_on(&tasks, &mut s);
         assert!(matches!(read, Poll::Ready(Ok(()))));
@@ -280,8 +280,8 @@ fn a_waker_that_is_called_in_a_read_is_not_a_part_of_it() {
     struct Looking(Looks);
     impl Looking {
         fn look(&self) {
-            self.0[usize::from(straumr_time::waits_past_loss())].fetch_add(1, Ordering::Relaxed);
-            straumr_time::say_loss(|| ErrorKind::WriteZero.into());
+            self.0[usize::from(straumr_host::waits_past_loss())].fetch_add(1, Ordering::Relaxed);
+            straumr_host::say_loss(|| ErrorKind::WriteZero.into());
         }
     }
     impl Wake for Looking {
@@ -308,7 +308,7 @@ fn a_waker_that_is_called_in_a_read_is_not_a_part_of_it() {
     let mut cx = Context::from_waker(&reader);
     assert!(s.poll_plain::<Lone>(&mut cx, <[u8]>::len).is_pending());
     assert_eq!(seen(), [0, 0]);
-    let ((), lost) = straumr_time::read_past_loss(|| room(&mut s, 1));
+    let ((), lost) = straumr_host::read_past_loss(|| room(&mut s, 1));
     assert!(lost.is_none());
     assert_eq!(seen(), [2, 0]);
     drop((s, reader, writer));
@@ -317,7 +317,7 @@ fn a_waker_that_is_called_in_a_read_is_not_a_part_of_it() {
     for wakes in [false, true] {
         let kept = Both::of(&waker(), &waker()).clone();
         assert_eq!(seen(), [0, 0]);
-        let ((), lost) = straumr_time::read_past_loss(|| {
+        let ((), lost) = straumr_host::read_past_loss(|| {
             if wakes {
                 kept.wake();
             } else {
@@ -339,7 +339,7 @@ fn a_waker_that_is_called_in_a_read_is_not_a_part_of_it() {
     s.get_mut().piece = 1;
     s.get_mut().room = usize::MAX;
     let read = || s.poll_plain::<Lone>(&mut cx, <[u8]>::len);
-    let (read, lost) = straumr_time::read_past_loss(read);
+    let (read, lost) = straumr_host::read_past_loss(read);
     assert!(read.is_pending() && lost.is_none());
     assert_eq!(seen(), [2, 0]);
 }
@@ -350,7 +350,7 @@ fn a_waker_that_is_called_in_a_read_is_not_a_part_of_it() {
 #[test]
 fn the_search_for_last_words_is_as_long_as_since_the_last_byte() {
     use Cue::{Go, Interrupted, Nothing, PutOff};
-    use straumr_time::{Asked, ask};
+    use straumr_host::{Asked, ask};
     const LOOKS: usize = ONCE - 1;
     // A byte that comes is read within a poll that goes on with what is behind it.
     let sequences: [(&[(usize, Cue)], usize); 8] = [

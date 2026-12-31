@@ -12,7 +12,11 @@ fn ask(script: &PacScript, url: &str) -> straumr_proxy::LookupResult<String> {
     script.find_proxy(&Target::parse(url)?)
 }
 fn script(text: &str) -> PacScript {
-    PacScript::new(text, straumr_time::Timeout::After(Duration::from_secs(5))).unwrap()
+    PacScript::new(
+        text,
+        straumr_base::time::Timeout::After(Duration::from_secs(5)),
+    )
+    .unwrap()
 }
 /// A script that misbehaves only for `evil.example`, so every case can also
 /// ask an ordinary host whether the worker still works.
@@ -239,7 +243,7 @@ fn a_padded_url_cannot_stop_a_rule_from_matching() {
 fn a_runaway_script_is_cut_off() {
     let s = PacScript::new(
         "function FindProxyForURL(u, h) { if (h === 'evil.example') { while (true) {} } return 'DIRECT' }",
-        straumr_time::Timeout::After(Duration::from_millis(300)),
+        straumr_base::time::Timeout::After(Duration::from_millis(300)),
     )
     .unwrap();
     let start = Instant::now();

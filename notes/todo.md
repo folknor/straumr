@@ -50,7 +50,7 @@ The guide explicitly acknowledges Boa has no heap limit. Worker and loop caps do
 Everything that uses `unsafe`, listed on 2026-12-23 at the owner's request, also where
 it looks unavoidable. The remarks on what could replace it are ideas from reading.
 None has been tried or measured. straumr-http, straumr-http-core, straumr-ws,
-straumr-time and straumr-diagnostics forbid it in their sources. The other published
+and straumr-diagnostics forbid it in their sources. The other published
 crates deny it, with exceptions for the places below. Places found since are added.
 
 straumr-crypto, CPU instructions and constant time:

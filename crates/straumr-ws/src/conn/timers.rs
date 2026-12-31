@@ -3,7 +3,7 @@
 use super::{Connection, GiveUp, State};
 use crate::{Keepalive, Millis, Tick, WsError};
 use core::time::Duration;
-use straumr_time::Timeout;
+use straumr_base::time::Timeout;
 
 /// Byte alignment lets optional points and finite delays keep all 64 bits
 /// without seven bytes of padding per timer. Native order, never on the wire.
@@ -214,7 +214,7 @@ impl Connection {
 
     /// Ends the connection with [`WsError::WriteTimeout`] once the transport has taken
     /// no output for `timeout`, though there was some all the time. Off without this, and
-    /// with [`straumr_time::Timeout::Off`].
+    /// with [`straumr_base::time::Timeout::Off`].
     ///
     /// It covers all that is sent: messages, and the Pongs, Pings and Closes that the
     /// connection sends by itself. Every byte that the transport takes, and every flush that

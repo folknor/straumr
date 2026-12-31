@@ -7,9 +7,9 @@ use crate::time::{Budget, Halt, Transfer};
 use crate::{FinalStatus, HttpRule};
 use std::{error::Error, fmt, io, sync::Arc};
 use straumr_base::{Known, Shown};
+use straumr_host::lasting;
 #[cfg(feature = "web")]
 use straumr_http_core::h2::conn::{ConnError, Rejection, ResetCause};
-use straumr_time::lasting;
 
 /// Why a request body could not be had. It is the direct payload of every
 /// [`io::Error`] that reading a `web::Body` gives, see [`of`](Self::of), and a body
@@ -558,7 +558,7 @@ impl FailureCause {
         // which go by another kind. Whether a read permits a 408 is
         // decided by the typed budget, since the socket may be dead.
         let said = crate::time::said(error);
-        if straumr_time::timed_out(said) {
+        if straumr_host::timed_out(said) {
             Self::Timeout
         } else {
             Self::Transport
@@ -848,7 +848,7 @@ impl Failed {
                 match crate::time::said(error).kind() {
                     // TLS without a close_notify. Whoever leaves need not send one.
                     io::ErrorKind::UnexpectedEof => Some(io::ErrorKind::ConnectionAborted),
-                    kind => straumr_time::departed(crate::time::said(error)).then_some(kind),
+                    kind => straumr_host::departed(crate::time::said(error)).then_some(kind),
                 }
             }
             _ => None,
@@ -940,7 +940,7 @@ pub(crate) fn stands(error: &Halt) -> bool {
         return true;
     }
     let error = crate::time::said(error);
-    error.raw_os_error().is_some() && !straumr_time::departed(error)
+    error.raw_os_error().is_some() && !straumr_host::departed(error)
 }
 /// What a read of a head comes to on a socket that this server may have shut.
 /// Ask last, after every look at a clock: if the server has called the
@@ -1235,7 +1235,7 @@ fn known<'a>(error: &'a (dyn Error + 'static)) -> Option<Known<'a>> {
     #[cfg(feature = "tls")]
     let known = known.or_else(|| straumr_tls::known(error));
     #[cfg(not(feature = "tls"))]
-    let known = known.or_else(|| straumr_time::known(error));
+    let known = known.or_else(|| straumr_host::known(error));
     known
 }
 

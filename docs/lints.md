@@ -33,6 +33,11 @@ Left out, on purpose:
 - `print_stdout` and `print_stderr`: event logging goes through the optional
   adapter in `straumr-diagnostics`, which `diagnostic-facade-owner` guards.
 
+The workspace check reads Cargo metadata for all targets, including optional dependencies.
+Outside tests, `straumr-http-core` may use only `straumr-base` from the family, and base has
+no family dependencies. The `http-core-without-host` rule checks the full production and
+build graph for a path to host. Tests can use the shared manual clock and socket peers.
+
 ## The documentation
 
 The `[rustdoc]` table in `brokkr.toml` has the gate run rustdoc over every build shape that
@@ -76,9 +81,9 @@ What to do instead:
   its timeouts beside the socket, so they can be set at any time, and its
   constructors set a small receive buffer or an end with a reset before they connect.
   A test never ignores the error, which would hide real faults.
-- Outside tests, a timeout belongs to `straumr_time::TimedSocket`, or to a driver with a
-  clock of its own that waits with `straumr_time::sockets`. An option is set
-  before the connect if there is one. On Apple systems `straumr_time::sockets::set_option`
+- Outside tests, a timeout belongs to `straumr_host::TimedSocket`, or to a driver with a
+  clock of its own that waits with `straumr_host::sockets`. An option is set
+  before the connect if there is one. On Apple systems `straumr_host::sockets::set_option`
   reports `Applied::AlreadyOver` for documented refusals on a closed connection.
   The caller can still read buffered data and learn how the connection ended.
   A reset while setting linger and any error setting the TCP user timeout propagate.
@@ -95,6 +100,7 @@ The working directory is read there for relative paths and separately when
 binding a local transfer path. The crate also bans `std::thread::sleep` and
 `tokio::time::sleep` for session waits.
 
+`reaper-without-keeper` keeps child supervision independent of the timer thread.
 Processes are killed in `straumr_host::process` alone. The text rule
 `process-kill-owner` finds the plain calls of `kill` elsewhere. A process that somebody
 else has reaped must not be killed, since its number can belong to another one, and one
@@ -110,13 +116,13 @@ that the system does itself, says why in a comment `// real-time:` on the line a
 
 `real-clock-wait` asks the same of a wait with a limit: a sleep, Tokio's `timeout` and `interval`, a timer of
 async-io, and a limited wait for a channel, a condition variable or a descriptor. A thread that waits by the clock
-it was given has a `Sleeper` of `straumr-time`, which needs no comment. It is woken by a change under a lock, by its waker, or by
+it was given has a `Sleeper` of `straumr-host`, which needs no comment. It is woken by a change under a lock, by its waker, or by
 the clock. If it also has to look now and then, as at a process, that is a cap by the system's time,
 and to read that takes a reason. What cannot be woken, such as a poll of a socket, waits in short steps and
 says so. The rule goes by names. It sees neither a wait behind a function of ours, such as
-`straumr_time::sockets::wait`, which says what its callers owe, nor a time that is handed to the system as a setting.
+`straumr_host::sockets::wait`, which says what its callers owe, nor a time that is handed to the system as a setting.
 
-The rule `clock-owner` keeps the clocks themselves in `straumr-time`: `SystemClock`, whose one timer thread
+The rule `clock-owner` keeps the clocks themselves in `straumr-host`: `SystemClock`, whose one timer thread
 serves the whole process, and `TokioClock`.
 
 A test moves `HandClock` of `straumr-test-support` by hand. `test-clock-owner` finds any other clock in a
@@ -210,8 +216,8 @@ for the engines and `src/x509/limits.rs` and `src/tls/pki/limits.rs` for trust. 
 `src/tuning.rs`. `ws-tuning-owner` covers qualified durations, public declarations
 and literal reservation hints. HTTP client defaults live in `src/limits.rs` and
 `src/socket/tuning.rs` under `http-client-tuning-owner`. `straumr-sftp` has `src/limits.rs` and the rule
-`sftp-limits-owner`, `straumr-proxy` and `straumr-time` have `src/tuning.rs` with `proxy-tuning-owner` and
-`time-tuning-owner`. In `straumr-crypto` the thresholds between kernels are in `src/tuning.rs` and the work on
+`sftp-limits-owner`, `straumr-proxy` and `straumr-host` have `src/tuning.rs` with `proxy-tuning-owner` and
+`host-tuning-owner`. In `straumr-crypto` the thresholds between kernels are in `src/tuning.rs` and the work on
 an RSA key in `src/rsa/work.rs`, by `crypto-kernel-tuning-owner` and `rsa-work-owner`. `http-core-tuning-owner`, `server-tuning-owner`,
 `tls-limits-owner` and `tls-trust-limits-owner` find a constant of a number or a time anywhere else in
 them, and `http-named-times`, `http-named-sizes` and `http-named-defaults` one without a name in the
@@ -256,14 +262,14 @@ asks `straumr_base::nothing_locked()` first, unless one of these does so already
 - All of these go through `straumr_base::ambient::foreign`, which takes the marks of the surrounding poll
   away for the call. So a task that a waker runs inline cannot have that poll taken for one that was put off, or
   tell it of an output that another stream has lost. Whatever else runs code of others in the middle of a poll
-  uses `foreign`, or `straumr_time::apart`, which does not check the locks.
+  uses `foreign`, or `straumr_host::apart`, which does not check the locks.
 - `report!` and `emit` of `straumr-diagnostics` ask even if no observer is set, or the events are
   gathered to be told later. So no event is reported with a lock held.
-- The timers of `straumr-time` and its functions `now`, `unix`, `keeps_system_time` and `Arm::new`
+- The timers of `straumr-host` and the `straumr_base::time` functions `now`, `unix`, `keeps_system_time` and `Arm::new`
   ask before calling an application's clock. Use those functions for direct calls. The text rule
   `checked-clock` looks for bare calls by name, except for known receivers with methods of the
   same name and the system clock. An arm checks polling and destruction too.
-- A poll that wants to be called again wakes its task with `straumr_time::repoll`, which goes through
+- A poll that wants to be called again wakes its task with `straumr_base::time::repoll`, which goes through
   `foreign` as well. `isolated-repoll` finds a direct `wake_by_ref`.
 
 A lock that is held for code of others on purpose, or that nobody ever locks, stays a plain one, with a

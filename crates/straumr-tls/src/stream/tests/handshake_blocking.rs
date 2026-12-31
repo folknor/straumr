@@ -137,7 +137,7 @@ fn a_loss_listener_does_not_change_a_handshake_timeout() {
         } else {
             (pipe.room, pipe.full) = (0, ErrorKind::TimedOut);
         }
-        let (result, lost) = straumr_time::read_until_loss(|| TlsStream::new(pipe, client));
+        let (result, lost) = straumr_host::read_until_loss(|| TlsStream::new(pipe, client));
         let error = result.unwrap_err();
         assert_eq!(error.kind(), ErrorKind::TimedOut);
         assert_eq!(transport_error(&error).unwrap().kind(), error.kind());

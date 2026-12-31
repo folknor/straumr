@@ -13,8 +13,9 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use straumr_base::time::{Clock, Sleep, WallClock};
+use straumr_host::SystemClock;
 use straumr_test_wait::{PAUSE, until};
-use straumr_time::{Clock, Sleep, SystemClock, WallClock};
 
 /// The time of the system, from a clock that does something each time it is asked: it stops a
 /// server, panics, or looks who asks.
@@ -32,8 +33,8 @@ impl<F: Fn() + Send + Sync + 'static> AskedClock<F> {
 }
 
 impl<F: Fn() + Send + Sync> Clock for AskedClock<F> {
-    fn base(&self) -> straumr_time::TimeBase {
-        straumr_time::TimeBase::System
+    fn base(&self) -> straumr_base::time::TimeBase {
+        straumr_base::time::TimeBase::System
     }
     fn now(&self) -> Instant {
         (self.0)();
@@ -48,11 +49,11 @@ impl<F: Fn() + Send + Sync> Clock for AskedClock<F> {
 
 /// The time of the system and what a function adds to that, which can grow at any time. Nobody
 /// hears of that, so its sleeps look at it every few milliseconds.
-pub struct SkewedClock<F>(Arc<straumr_time::TimeSource<F>>);
+pub struct SkewedClock<F>(Arc<straumr_base::time::TimeSource<F>>);
 
 impl<F: Fn() -> Duration + Send + Sync + 'static> SkewedClock<F> {
     pub fn new(skew: F) -> Arc<Self> {
-        Arc::new(Self(Arc::new(straumr_time::TimeSource::new(skew))))
+        Arc::new(Self(Arc::new(straumr_base::time::TimeSource::new(skew))))
     }
 
     /// For whoever takes a clock.
@@ -62,7 +63,7 @@ impl<F: Fn() -> Duration + Send + Sync + 'static> SkewedClock<F> {
 }
 
 impl<F: Fn() -> Duration + Send + Sync + 'static> Clock for SkewedClock<F> {
-    fn base(&self) -> straumr_time::TimeBase {
+    fn base(&self) -> straumr_base::time::TimeBase {
         self.0.base()
     }
     fn now(&self) -> Instant {
@@ -95,7 +96,7 @@ impl<F: Fn() -> Duration + Send + Sync + 'static> Clock for SkewedClock<F> {
 /// A position in the sequence of sleeps made on one hand.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SleepMark {
-    base: straumr_time::TimeBase,
+    base: straumr_base::time::TimeBase,
     number: usize,
 }
 
@@ -146,7 +147,7 @@ impl std::fmt::Display for Failure {
 /// A clock that is moved by hand, and its calendar with it. Waker callbacks run outside
 /// the lock. One that nobody moves stands still.
 pub struct HandClock {
-    hand: Arc<straumr_time::TimeSource<Mutex<Hand>>>,
+    hand: Arc<straumr_base::time::TimeSource<Mutex<Hand>>>,
     asked: Option<Asked>,
 }
 
@@ -173,7 +174,7 @@ impl HandClock {
 
     fn made_of(now: Instant, unix: Option<Duration>, asked: Option<Asked>) -> Self {
         Self {
-            hand: Arc::new(straumr_time::TimeSource::new(Mutex::new(Hand {
+            hand: Arc::new(straumr_base::time::TimeSource::new(Mutex::new(Hand {
                 now,
                 unix,
                 sleeps: HashMap::new(),
@@ -264,7 +265,7 @@ impl HandClock {
         self.hand.lock().unwrap().pass(by);
     }
 
-    pub fn time(&self) -> straumr_time::Reading {
+    pub fn time(&self) -> straumr_base::time::Reading {
         self.base().reading(self.hand.lock().unwrap().now)
     }
 
@@ -274,7 +275,7 @@ impl HandClock {
     }
 
     /// The ends of the sleeps that are waited for, in their order.
-    pub fn pending(&self) -> Vec<straumr_time::Reading> {
+    pub fn pending(&self) -> Vec<straumr_base::time::Reading> {
         let hand = self.hand.lock().unwrap();
         let mut ends: Vec<_> = hand.sleeps.values().map(|(end, _)| *end).collect();
         ends.sort_unstable();
@@ -512,7 +513,7 @@ impl Hand {
 }
 
 impl Clock for HandClock {
-    fn base(&self) -> straumr_time::TimeBase {
+    fn base(&self) -> straumr_base::time::TimeBase {
         self.hand.base()
     }
     fn now(&self) -> Instant {
@@ -554,7 +555,7 @@ impl WallClock for HandClock {
 }
 
 struct HandSleep {
-    clock: Arc<straumr_time::TimeSource<Mutex<Hand>>>,
+    clock: Arc<straumr_base::time::TimeSource<Mutex<Hand>>>,
     id: usize,
     at: Instant,
 }
@@ -763,7 +764,7 @@ mod tests {
         assert!(poll(&mut sleep).is_pending());
         assert_eq!(a.sleep_after(Some(before)), Some(a.mark()));
         assert_eq!(a.time() - b.time(), None);
-        assert_eq!(straumr_time::now(a.handle().as_ref()), a.time());
+        assert_eq!(straumr_base::time::now(a.handle().as_ref()), a.time());
     }
 
     #[test]
@@ -854,7 +855,10 @@ mod tests {
         let clock = HandClock::ticking(SECOND);
         let start = clock.time();
         assert_eq!(
-            [straumr_time::now(&*clock), straumr_time::now(&*clock)],
+            [
+                straumr_base::time::now(&*clock),
+                straumr_base::time::now(&*clock)
+            ],
             [1, 2].map(|n| start + SECOND * n)
         );
         assert_eq!(
@@ -865,12 +869,12 @@ mod tests {
         let clock = HandClock::leaping();
         let end = clock.time() + SECOND;
         let mut sleep = clock.sleep_until((end).on(clock.base()).unwrap());
-        assert_eq!(straumr_time::now(&*clock), end);
+        assert_eq!(straumr_base::time::now(&*clock), end);
         assert!(poll(&mut sleep).is_ready());
 
         let clock = HandClock::asked(|clock| clock.slip(SECOND));
         let start = clock.time();
-        assert_eq!(straumr_time::now(&*clock), start + SECOND);
+        assert_eq!(straumr_base::time::now(&*clock), start + SECOND);
         assert_eq!(clock.time(), start + SECOND);
     }
 }

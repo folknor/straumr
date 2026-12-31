@@ -31,7 +31,7 @@ fn config(connector: impl Connector + 'static, address: SocketAddr) -> Config {
     Config {
         connector: Arc::new(connector),
         addresses: [("localhost", address)].try_into().unwrap(),
-        total_timeout: straumr_time::Timeout::After(patience()),
+        total_timeout: straumr_base::time::Timeout::After(patience()),
         ..Config::default()
     }
 }

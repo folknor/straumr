@@ -14,7 +14,7 @@ fn a_body_is_read_in_other_parts_than_it_comes() {
         Arc::default(),
         state,
         Arc::clone(&clock),
-        straumr_time::Timeout::Off,
+        straumr_base::time::Timeout::Off,
     );
     let mut body = Incoming(Arc::clone(&mail));
     let mut cx = Context::from_waker(Waker::noop());
@@ -77,7 +77,7 @@ fn a_body_that_is_let_go_of_gives_back_the_rest() {
             Arc::default(),
             state,
             Arc::clone(&clock),
-            straumr_time::Timeout::Off,
+            straumr_base::time::Timeout::Off,
         );
         let mut body = Incoming(Arc::clone(&mail));
         let mut out = [0; 10];
@@ -136,7 +136,7 @@ fn a_failed_upload_cannot_park_a_new_reader() {
         Arc::default(),
         state,
         Arc::clone(&clock),
-        straumr_time::Timeout::Off,
+        straumr_base::time::Timeout::Off,
     );
     let mut body = Incoming(Arc::clone(&mail));
     let mut cx = Context::from_waker(Waker::noop());
@@ -167,7 +167,7 @@ fn an_upload_must_make_progress_before_its_deadline() {
             Arc::default(),
             state,
             Arc::clone(&clock),
-            straumr_time::Timeout::After(pace),
+            straumr_base::time::Timeout::After(pace),
         );
         let mut body = Incoming(Arc::clone(&mail));
         let mut cx = Context::from_waker(Waker::noop());
@@ -213,7 +213,7 @@ fn short_reads_return_shared_credit_without_another_poll() {
             Arc::clone(&bell),
             state,
             Arc::clone(&clock),
-            straumr_time::Timeout::Off,
+            straumr_base::time::Timeout::Off,
         );
         assert!(mail.deliver(&buf, false));
         let mut body = Incoming(mail);
@@ -244,7 +244,7 @@ fn a_body_that_has_failed_holds_no_shared_credit() {
         Arc::default(),
         state,
         Arc::clone(&clock),
-        straumr_time::Timeout::Off,
+        straumr_base::time::Timeout::Off,
     );
     let _kept = Incoming(Arc::clone(&mail));
     assert!(mail.deliver(&[0; 10], false));
@@ -356,7 +356,7 @@ fn h2_what_is_left_of_a_whole_upload_stays_if_there_is_room() {
             Arc::default(),
             Arc::clone(&state),
             Arc::clone(&clock),
-            straumr_time::Timeout::Off,
+            straumr_base::time::Timeout::Off,
         );
         let mut body = Incoming(Arc::clone(&mail));
         let mut out = [0; 200];

@@ -16,12 +16,12 @@ use std::{
     },
     task::{Context, Poll, Waker},
 };
+use straumr_base::time::Alarm;
 use straumr_base::{
     RankedGuard, nothing_locked,
     panics::discard,
     wakers::{CallerWaker, handoff, wake_all},
 };
-use straumr_time::Alarm;
 
 /// The callers of one route, in the order in which they came, shared with its connections.
 ///
@@ -468,7 +468,7 @@ impl Future for Attendant {
             return Poll::Ready(());
         };
         loop {
-            let now = straumr_time::now(self.alarm.cutoff().clock().as_ref());
+            let now = straumr_base::time::now(self.alarm.cutoff().clock().as_ref());
             let end = match gate.duty(now, cx.waker()) {
                 Task::Over => {
                     self.over = true;
@@ -489,7 +489,7 @@ impl Future for Attendant {
                     };
                     let Some(end) = dial.help(now) else {
                         // Others have their turn on this thread as well.
-                        straumr_time::repoll(cx.waker());
+                        straumr_base::time::repoll(cx.waker());
                         return Poll::Pending;
                     };
                     end
@@ -563,7 +563,11 @@ mod tests {
         let route = Route::new(0);
         let (entry, held, _line) = route.open();
         entry.capacity().set_max(3);
-        let others = [(); 2].map(|()| entry.reserve(straumr_time::Reading::system()).unwrap());
+        let others = [(); 2].map(|()| {
+            entry
+                .reserve(straumr_base::time::Reading::system())
+                .unwrap()
+        });
         let waiters = [(); 3].map(|()| route.join());
         let woken = Arc::new(Woken::default());
         let seen = [0, 1].map(|index| {
@@ -606,7 +610,7 @@ mod tests {
         }
     }
     fn look(entry: &Entry, waiter: &Waiter) -> Option<Reservation> {
-        entry.reserve_at(straumr_time::Reading::system(), Claim::Waiter(waiter))
+        entry.reserve_at(straumr_base::time::Reading::system(), Claim::Waiter(waiter))
     }
 
     #[test]
@@ -640,7 +644,9 @@ mod tests {
         drop(second);
         assert_eq!(route.offers(), [late.id]);
         // Who cannot wait takes it all the same, and the offer is over.
-        let held = entry.reserve(straumr_time::Reading::system()).unwrap();
+        let held = entry
+            .reserve(straumr_base::time::Reading::system())
+            .unwrap();
         assert!(route.offers().is_empty());
         drop(held);
         assert_eq!(route.offers(), [late.id]);
@@ -695,7 +701,7 @@ mod tests {
         drop(held);
         entry.capacity().set_max(2);
         assert_eq!(route.offers(), [waiter.id]);
-        let come = || entry.reserve_at(straumr_time::Reading::system(), Claim::Newcomer);
+        let come = || entry.reserve_at(straumr_base::time::Reading::system(), Claim::Newcomer);
         let _one = come().expect("one of the two is offered to nobody");
         assert!(come().is_none());
         assert_eq!(route.offers(), [waiter.id]);
@@ -753,7 +759,7 @@ mod tests {
             let (entry, held, _line) = route.open();
             let [first, second] = [(); 2].map(|()| route.join());
             drop(held);
-            let now = straumr_time::Reading::system();
+            let now = straumr_base::time::Reading::system();
             let woken = Arc::new(Woken::default());
             second.watch(&Arc::clone(&woken).into());
             let blocked = second.decide(false, true, now).0;
@@ -782,7 +788,7 @@ mod tests {
         let [parked, second] = [(); 2].map(|()| route.join());
         drop(held);
         let cap = entry.capacity();
-        let start = straumr_time::Reading::system();
+        let start = straumr_base::time::Reading::system();
         let end = Deadline::after(start, OFFER_TIME);
         assert_eq!(cap.lapse(start), end);
         assert_eq!(cap.lapse(start + OFFER_TIME / 2), end);
@@ -794,7 +800,9 @@ mod tests {
         assert_eq!(cap.lapse(late + OFFER_TIME), Deadline::Never);
         assert!(route.offers().is_empty());
         // Polled again, it is before the other as it was.
-        let held = entry.reserve(straumr_time::Reading::system()).unwrap();
+        let held = entry
+            .reserve(straumr_base::time::Reading::system())
+            .unwrap();
         second.watch(Waker::noop());
         parked.watch(Waker::noop());
         drop(held);

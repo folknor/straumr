@@ -4,9 +4,9 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
     task::{Context, Poll},
 };
+use straumr_base::time::Timeout;
 use straumr_http::{Clock, Sleep};
 use straumr_test_support::{HandClock, watched, when_woken, woken_within};
-use straumr_time::Timeout;
 use straumr_ws::Keepalive;
 
 /// The time there is to dial, on a clock that is moved once the dial waits.
@@ -130,7 +130,9 @@ fn echo_with_timeout(timeout: Timeout, clock: Option<Arc<HandClock>>) {
                 assert!(clock.pending().is_empty());
             } else {
                 assert!(
-                    clock.waiting(straumr_test_support::Wait::One(straumr_time::MAX_WAIT)),
+                    clock.waiting(straumr_test_support::Wait::One(
+                        straumr_base::time::MAX_WAIT
+                    )),
                     "{:?}",
                     clock.pending()
                 );
@@ -148,19 +150,19 @@ fn echo_with_timeout(timeout: Timeout, clock: Option<Arc<HandClock>>) {
     assert_eq!(ws.read().unwrap(), Message::text("hi"));
     ws.finish().unwrap();
     ws.into_inner()
-        .shutdown(straumr_time::Confirmation::Wait)
+        .shutdown(straumr_host::Confirmation::Wait)
         .unwrap();
 }
 
 /// Stands still until told to leap, and then jumps to whatever is waited for.
 struct Leap {
-    now: straumr_time::TimeSource<Mutex<Instant>>,
+    now: straumr_base::time::TimeSource<Mutex<Instant>>,
     leaping: AtomicBool,
 }
 
 // own clock: it stands still for the dial and leaps after it.
 impl Clock for Leap {
-    fn base(&self) -> straumr_time::TimeBase {
+    fn base(&self) -> straumr_base::time::TimeBase {
         self.now.base()
     }
     fn now(&self) -> Instant {
@@ -193,7 +195,7 @@ fn test_the_clock_of_the_dialer_runs_the_open_connection() {
     let begun = Instant::now();
 
     let clock = Arc::new(Leap {
-        now: straumr_time::TimeSource::new(Mutex::new(Instant::now())),
+        now: straumr_base::time::TimeSource::new(Mutex::new(Instant::now())),
         leaping: AtomicBool::new(false),
     });
     let dialer = Dialer::new().with_clock(Arc::<Leap>::clone(&clock));
@@ -291,7 +293,7 @@ fn test_an_upgrade_that_ends_too_late_is_a_timeout() {
         }
     }
     let clock = Arc::new(Leap {
-        now: straumr_time::TimeSource::new(Mutex::new(Instant::now())),
+        now: straumr_base::time::TimeSource::new(Mutex::new(Instant::now())),
         leaping: AtomicBool::new(false),
     });
     let dialer = Dialer::new()

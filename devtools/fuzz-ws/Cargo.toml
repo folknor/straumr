@@ -18,7 +18,8 @@ straumr-http = { workspace = true, features = ["high-level-client"] }
 straumr-http-core.workspace = true
 straumr-fuzz-engine.workspace = true
 straumr-test-ws.workspace = true
-straumr-time = { workspace = true, features = ["stream"] }
+straumr-base.workspace = true
+straumr-host = { workspace = true, features = ["stream"] }
 straumr-ws = { workspace = true, features = ["dial", "tokio"] }
 tokio = { workspace = true, features = ["rt", "time", "test-util"] }
 tungstenite.workspace = true

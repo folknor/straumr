@@ -137,7 +137,7 @@ impl Proxied {
     fn connector(self: &Arc<Self>) -> ProxyConnector {
         let route = Route::Proxy(Proxy::parse("http://u:p@p.test").unwrap());
         ProxyConnector::new_with_clock(Resolver::routes(vec![route]), self.clock.handle())
-            .with_timeout(straumr_time::Timeout::After(CONNECT_TIME))
+            .with_timeout(straumr_base::time::Timeout::After(CONNECT_TIME))
             .with_network(Arc::new(Way(Arc::clone(self))))
     }
     fn asked(&self) -> (usize, usize) {
@@ -358,7 +358,7 @@ fn forwarding<'a>(connector: &'a HttpConnector, clock: &Arc<HandClock>) -> Forwa
         preferred_protocol: Protocol::Http1,
         context: straumr_http::DialContext::new(Default::default()),
         driver: Driver::Blocking,
-        deadline: Cutoff::after(clock.handle(), straumr_time::Timeout::Off),
+        deadline: Cutoff::after(clock.handle(), straumr_base::time::Timeout::Off),
         requirement: straumr_http::RouteRequirement::Any,
     }))
 }
@@ -367,7 +367,7 @@ type Forward = Box<dyn straumr_http::ForwardRequest>;
 fn asked(
     done: Option<straumr_http::ConnectResult<Transport>>,
     clock: &Arc<HandClock>,
-    time: straumr_time::Timeout,
+    time: straumr_base::time::Timeout,
 ) -> Forward {
     let TransportRoute::Forward(mut proxy) = done.expect("it waits").unwrap().into_parts().route
     else {
@@ -404,8 +404,9 @@ fn a_forwarding_connection_has_no_turn_before_its_request() {
     proxied.clock.advance(CONNECT_TIME * 2);
     let clock = &proxied.clock;
     let [idle, one, other, brief] = connections;
-    let [one, other] = [one, other].map(|done| asked(done, clock, straumr_time::Timeout::Off));
-    let brief = asked(brief, clock, straumr_time::Timeout::After(SECOND));
+    let [one, other] =
+        [one, other].map(|done| asked(done, clock, straumr_base::time::Timeout::Off));
+    let brief = asked(brief, clock, straumr_base::time::Timeout::After(SECOND));
 
     let turn = ready(one).run().expect("nobody has the turn");
     let mut waiting = ready(other);
@@ -447,14 +448,14 @@ fn a_forwarding_connection_has_no_turn_before_its_request() {
     let turn = ready(asked(
         idle,
         clock,
-        straumr_time::Timeout::After(Duration::ZERO),
+        straumr_base::time::Timeout::After(Duration::ZERO),
     ))
     .run()
     .expect("nobody has the turn");
     assert!(get(turn).is_ok());
     // A driver that does not ask first is told so.
     let done = forwarding(&connector, clock).run();
-    let unasked = asked(done, clock, straumr_time::Timeout::Off);
+    let unasked = asked(done, clock, straumr_base::time::Timeout::Off);
     let error = get(unasked).err().unwrap();
     assert!(matches!(error.kind(), ErrorKind::Local(_)), "{error:?}");
 }
@@ -468,7 +469,7 @@ fn a_turn_that_comes_too_late_is_not_taken() {
     let clock = &proxied.clock;
     let connections = [(); 3].map(|()| forwarding(&connector, clock).run());
     let [first, late, next] =
-        connections.map(|done| asked(done, clock, straumr_time::Timeout::After(SECOND)));
+        connections.map(|done| asked(done, clock, straumr_base::time::Timeout::After(SECOND)));
     let first = ready(first).run().expect("nobody has the turn");
     let mut late = ready(late);
     assert!(late.run().is_none());
@@ -489,7 +490,7 @@ fn a_refusal_reaches_connections_that_wait_with_their_request() {
     let connector = HttpConnector::new(proxied.connector()).forward_http();
     let clock = &proxied.clock;
     let connections = [(); 2].map(|()| forwarding(&connector, clock).run());
-    let [one, other] = connections.map(|done| asked(done, clock, straumr_time::Timeout::Off));
+    let [one, other] = connections.map(|done| asked(done, clock, straumr_base::time::Timeout::Off));
     let turn = ready(one).run().unwrap();
     let mut waiting = ready(other);
     assert!(waiting.run().is_none());

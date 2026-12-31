@@ -187,10 +187,10 @@ impl<'a> Script<'a> {
 /// Its time stands still. It is read in every step of a connection, which is how one that takes
 /// steps without an end is found.
 struct Still {
-    now: straumr_time::TimeSource<Instant>,
+    now: straumr_base::time::TimeSource<Instant>,
 }
 impl Clock for Still {
-    fn base(&self) -> straumr_time::TimeBase {
+    fn base(&self) -> straumr_base::time::TimeBase {
         self.now.base()
     }
     fn now(&self) -> Instant {
@@ -376,7 +376,7 @@ fn receive(script: &Script<'_>, answers: &[u8], size: usize) -> (Vec<u8>, Result
     };
     let clock = Still {
         // It only ever stands for itself.
-        now: straumr_time::TimeSource::new(Instant::now()),
+        now: straumr_base::time::TimeSource::new(Instant::now()),
     };
     let config = Config {
         clock: Some(Arc::new(clock)),

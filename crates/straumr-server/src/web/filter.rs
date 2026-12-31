@@ -153,7 +153,7 @@ impl Chain {
         owed.check(more)
     }
     fn fail(&mut self, kind: io::ErrorKind) {
-        self.failed = Some(straumr_time::lasting(kind));
+        self.failed = Some(straumr_host::lasting(kind));
     }
     /// What a call that fails has put into `out` goes nowhere.
     fn guard(
@@ -507,7 +507,7 @@ impl Filtered {
                 let late = now.duration_since(*since.get_or_insert(now)) >= JOINING;
                 // The source may be ready for ever.
                 if full || late {
-                    straumr_time::repoll(cx.waker());
+                    straumr_base::time::repoll(cx.waker());
                     return Poll::Pending;
                 }
             }

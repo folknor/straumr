@@ -1,8 +1,8 @@
 use std::time::Duration;
+use straumr_base::time::Timeout;
 use straumr_test_support::guide::{
     SECURITY, TIMEOUTS, bytes, contains_once, optional, tables, time,
 };
-use straumr_time::Timeout;
 macro_rules! method {
     ($path:path) => {{
         let _ = $path;
@@ -150,7 +150,7 @@ fn guide_server() {
         };
     }
     let day = || {
-        let limit = straumr_time::MAX_WAIT;
+        let limit = straumr_base::time::MAX_WAIT;
         if limit == Duration::from_secs(86_400) {
             "1 day".to_owned()
         } else {

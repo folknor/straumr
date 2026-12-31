@@ -22,8 +22,8 @@ impl Transport for Script {
         Default::default()
     }
 
-    fn now(&self) -> straumr_time::Reading {
-        straumr_time::Reading::system()
+    fn now(&self) -> straumr_base::time::Reading {
+        straumr_base::time::Reading::system()
     }
 
     fn disarm(&mut self) {}

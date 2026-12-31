@@ -1,5 +1,5 @@
 use super::*;
-use straumr_time::Timeout;
+use straumr_base::time::Timeout;
 
 #[test]
 fn driver_pool_expiry_and_unread_drop() {

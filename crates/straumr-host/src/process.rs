@@ -25,24 +25,7 @@ use std::{
 };
 use straumr_base::{Signal, panics::contain};
 
-#[derive(Clone, Copy)]
-struct Policy {
-    first: Duration,
-    growth: u32,
-    ceiling: Duration,
-    reporter_retry: Duration,
-    warn: Duration,
-    capacity: usize,
-}
-const PRODUCTION: Policy = Policy {
-    first: Duration::from_millis(1),
-    growth: 2,
-    ceiling: Duration::from_secs(1),
-    reporter_retry: Duration::from_secs(1),
-    warn: Duration::from_secs(5),
-    capacity: 256,
-};
-const _: () = assert!(PRODUCTION.capacity > 0);
+use crate::tuning::process::{PRODUCTION, Policy};
 
 /// Role reported on failure to start the process reaper.
 pub const REAPER_ROLE: &str = crate::ThreadRole::Reaper.name();
@@ -153,7 +136,7 @@ mod supervised;
 pub use supervised::{Cancellation, End, Streams, Supervised, cancellation};
 mod watch;
 pub use watch::{Backoff, Next, ProcessEnd, WatchFallback, blocking};
-#[cfg(feature = "tokio")]
+#[cfg(feature = "tokio-process")]
 pub use watch::{asked, settled};
 
 /// Whether a failed wait says that there is no such child any more: somebody else has reaped it,

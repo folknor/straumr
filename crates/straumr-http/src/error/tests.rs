@@ -398,7 +398,7 @@ fn the_total_timeout_keeps_what_it_replaces() {
     let start = std::time::Instant::now();
     let [end, earlier] = [2, 1].map(|s| {
         Deadline::At(
-            straumr_time::TimeBase::System.reading(start) + std::time::Duration::from_secs(s),
+            straumr_base::time::TimeBase::System.reading(start) + std::time::Duration::from_secs(s),
         )
     });
     let wait = crate::socket::DialWait::Local;

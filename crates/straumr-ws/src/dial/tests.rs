@@ -98,7 +98,7 @@ fn a_dial_wake_keeps_other_io_and_panics_out_of_the_read() {
     impl std::task::Wake for Task {
         fn wake(self: Arc<Self>) {
             self.0.fetch_add(1, Ordering::Relaxed);
-            straumr_time::say_loss(|| io::ErrorKind::BrokenPipe.into());
+            straumr_host::say_loss(|| io::ErrorKind::BrokenPipe.into());
             panic!("executor failed");
         }
     }
@@ -111,7 +111,7 @@ fn a_dial_wake_keeps_other_io_and_panics_out_of_the_read() {
         Poll::<()>::Pending
     }));
     for count in 1..=2 {
-        let (result, loss) = straumr_time::read_until_loss(|| {
+        let (result, loss) = straumr_host::read_until_loss(|| {
             relay.poll(&Context::from_waker(&waker), work.as_mut())
         });
         assert!(result.is_pending());
@@ -173,7 +173,7 @@ fn a_dialled_stream_that_calls_its_end_a_timeout_is_not_out_of_time() {
             panic!()
         };
         for error in [read, write, flush] {
-            let first = straumr_time::ended_by(&error);
+            let first = straumr_host::ended_by(&error);
             assert_eq!(first.is_some(), kind != BrokenPipe);
             assert_eq!(first.unwrap_or(&error).kind(), kind);
             assert!(!crate::Error::from(error).is_timeout());

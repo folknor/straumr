@@ -233,7 +233,7 @@ async fn test_async_split_observes_an_unfinished_flood_and_reunites() {
     let limits = Limits::new().with_max_output(200);
     let conn = Connection::server()
         .with_limits(limits)
-        .with_keepalive(Keepalive::new().with_message_timeout(straumr_time::Timeout::Off));
+        .with_keepalive(Keepalive::new().with_message_timeout(straumr_base::time::Timeout::Off));
     let (mut recv, send) = WebSocket::from_upgraded(stream.clone(), &[], conn)
         .unwrap()
         .split();

@@ -14,14 +14,14 @@ use crate::{
     proxy::Route,
     unclaimed::Unclaimed,
 };
+use straumr_base::time::Cutoff;
+use straumr_base::time::Deadline;
 use straumr_diagnostics::report;
 use straumr_http::{
     Connect, ConnectError as HttpError, ConnectLimit, ConnectReason as Reason, Connector,
     ConnectorStage, OriginPlan, OriginSession, RouteId, Routed, Routing, TlsPeer, Transport,
     WeakRouteId,
 };
-use straumr_time::Cutoff;
-use straumr_time::Deadline;
 use straumr_tls::failure_cause;
 
 use std::sync::Arc;
@@ -75,7 +75,7 @@ struct OnRoutes {
     connector: HttpConnector,
     routes: Arc<[Route]>,
     /// What the lookup has left of the connector's own time.
-    left: straumr_time::Remaining,
+    left: straumr_base::time::Remaining,
 }
 impl Connector for OnRoutes {
     fn connect(&self, target: straumr_http::Target) -> Connect<'_> {
@@ -188,7 +188,7 @@ impl HttpConnector {
     async fn open(
         &self,
         request: straumr_http::Target,
-        given: Option<(&[Route], straumr_time::Remaining)>,
+        given: Option<(&[Route], straumr_base::time::Remaining)>,
     ) -> straumr_http::ConnectResult<Transport> {
         let end = request.deadline.end();
         let failed = |error| connector_error(error, end);

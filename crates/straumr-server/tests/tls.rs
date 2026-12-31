@@ -205,7 +205,7 @@ fn timed(
                     ..Default::default()
                 },
                 admission: straumr_server::Admission {
-                    handshake_timeout: straumr_time::Timeout::After(handshake),
+                    handshake_timeout: straumr_base::time::Timeout::After(handshake),
                     max_connections: connections,
                     max_pending: 1,
                     ..straumr_server::Admission::default()
@@ -240,7 +240,7 @@ fn timed(
             let mut server = web::blocking::Server::new(app)
                 .tls(listener, acceptor)
                 .with_events(tx);
-            server.admission.handshake_timeout = straumr_time::Timeout::After(handshake);
+            server.admission.handshake_timeout = straumr_base::time::Timeout::After(handshake);
             server.admission.max_connections = connections;
             server.admission.max_pending = 1;
             server.config.transport.clocks.monotonic = clock;
@@ -257,7 +257,7 @@ fn timed(
                 |req| async move { Reply::takeover_tokio(switch(&req), echo) },
             );
             let mut server = runtime::Server::new(app).with_events(tx);
-            server.admission.handshake_timeout = straumr_time::Timeout::After(handshake);
+            server.admission.handshake_timeout = straumr_base::time::Timeout::After(handshake);
             server.admission.max_connections = connections;
             server.admission.max_pending = 1;
             server.config.transport.clocks.monotonic = clock;
@@ -705,7 +705,7 @@ fn handshakes_hold_an_admission_slot() {
     let mut config = blocking::Config {
         admission: straumr_server::Admission {
             max_connections: 1,
-            handshake_timeout: straumr_time::Timeout::After(budget),
+            handshake_timeout: straumr_base::time::Timeout::After(budget),
 
             max_pending: 0,
             ..straumr_server::Admission::default()
@@ -798,14 +798,14 @@ fn a_connection_budget_that_ends_a_handshake_is_named() {
             let mut server = web::blocking::Server::new(app())
                 .tls(listener, acceptor.clone())
                 .with_events(tx);
-            server.config.transport.connection_timeout = straumr_time::Timeout::After(total);
+            server.config.transport.connection_timeout = straumr_base::time::Timeout::After(total);
             (
                 server.shutdown_handle(),
                 thread::spawn(move || server.serve()),
             )
         } else {
             let mut config = blocking::Config::default();
-            config.transport.connection_timeout = straumr_time::Timeout::After(total);
+            config.transport.connection_timeout = straumr_base::time::Timeout::After(total);
             let server = blocking::Server::from_listener(listener, config)
                 .unwrap()
                 .with_tls(acceptor.clone())
@@ -911,7 +911,7 @@ fn truncated_upload_and_disconnects() {
                     tx.send("started".into()).unwrap();
                     let (_hold, rx) = blocking::reply_channel::<()>();
                     let end = Instant::now() + Duration::from_millis(300);
-                    let result = ctx.wait(&rx, straumr_time::TimeBase::System.reading(end));
+                    let result = ctx.wait(&rx, straumr_base::time::TimeBase::System.reading(end));
                     tx.send(format!("waited {}", result.is_ok())).unwrap();
                     result?;
                     Ok(Response::new(straumr_server::FinalStatus::OK).body(bytes))
@@ -1039,17 +1039,17 @@ impl blocking::Stream for Untouched {
         &mut self,
         _: &mut [u8],
         _: Duration,
-        _: straumr_time::Remaining,
+        _: straumr_base::time::Remaining,
     ) -> io::Result<usize> {
         unreachable!()
     }
-    fn write_within(&mut self, _: &[u8], _: straumr_time::Remaining) -> io::Result<usize> {
+    fn write_within(&mut self, _: &[u8], _: straumr_base::time::Remaining) -> io::Result<usize> {
         unreachable!()
     }
-    fn flush_within(&mut self, _: straumr_time::Remaining) -> io::Result<()> {
+    fn flush_within(&mut self, _: straumr_base::time::Remaining) -> io::Result<()> {
         unreachable!()
     }
-    fn finish_writing(&mut self, _: straumr_time::Remaining) -> io::Result<()> {
+    fn finish_writing(&mut self, _: straumr_base::time::Remaining) -> io::Result<()> {
         unreachable!()
     }
 }

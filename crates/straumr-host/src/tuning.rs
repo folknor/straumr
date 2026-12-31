@@ -2,7 +2,7 @@
 use std::time::Duration;
 #[cfg(feature = "dns")]
 pub const MAX_ADDRESSES: usize = 64;
-pub(crate) const MAX_WAIT: Duration = Duration::from_secs(24 * 60 * 60);
+
 pub(crate) const SAMPLE: Duration = Duration::from_millis(100);
 #[cfg(feature = "stream")]
 pub(crate) const LAST_ANSWER_TIME: Duration = Duration::from_secs(1);
@@ -19,7 +19,11 @@ pub(crate) const DEFAULT_TCP_KEEPALIVE: Duration = Duration::from_secs(60);
 #[cfg(feature = "stream")]
 pub(crate) const MISSES: u8 = 2;
 #[cfg(feature = "socket")]
-pub(crate) const WAIT_STEP: Duration = if cfg!(windows) { SAMPLE } else { MAX_WAIT };
+pub(crate) const WAIT_STEP: Duration = if cfg!(windows) {
+    SAMPLE
+} else {
+    straumr_base::time::MAX_WAIT
+};
 /// Bound what Winsock can accept before the next deadline check.
 #[cfg(feature = "socket")]
 pub(crate) const SEND_SLICE: usize = if cfg!(windows) { 1 << 16 } else { usize::MAX };
@@ -28,6 +32,33 @@ pub(crate) const SEND_SLICE: usize = if cfg!(windows) { 1 << 16 } else { usize::
 pub(crate) const KEEPALIVE_MAX: Duration = Duration::from_secs(32_767);
 #[cfg(all(windows, feature = "tcp"))]
 pub(crate) const PROBE_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Linux keeps this many bytes of a name, and `ps`, `top` and debuggers show no more.
+pub(crate) const SHOWN: usize = 15;
+
+#[cfg(any(test, feature = "process"))]
+pub(crate) mod process {
+    use super::Duration;
+    pub(crate) const LIVE_POLL_MAX: Duration = Duration::from_millis(50);
+    #[derive(Clone, Copy)]
+    pub(crate) struct Policy {
+        pub(crate) first: Duration,
+        pub(crate) growth: u32,
+        pub(crate) ceiling: Duration,
+        pub(crate) reporter_retry: Duration,
+        pub(crate) warn: Duration,
+        pub(crate) capacity: usize,
+    }
+    pub(crate) const PRODUCTION: Policy = Policy {
+        first: Duration::from_millis(1),
+        growth: 2,
+        ceiling: Duration::from_secs(1),
+        reporter_retry: Duration::from_secs(1),
+        warn: Duration::from_secs(5),
+        capacity: 256,
+    };
+    const _: () = assert!(PRODUCTION.capacity > 0);
+}
 
 #[test]
 fn settings_sampling() {

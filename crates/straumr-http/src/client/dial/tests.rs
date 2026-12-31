@@ -4,8 +4,8 @@ use crate::{OriginHost, socket::tuning::OFFER_TIME};
 use futures_lite::future::{block_on, poll_once};
 use std::sync::atomic::AtomicUsize;
 use straumr_base::Lock;
+use straumr_base::time::Timeout;
 use straumr_test_support::{eventually, patience, paused, watched};
-use straumr_time::Timeout;
 use tokio::{io::DuplexStream, sync::Semaphore};
 use tokio_util::compat::TokioAsyncReadCompatExt;
 
@@ -170,7 +170,7 @@ impl Scene {
         Self { steps, client }
     }
     fn caller(&self) -> Caller {
-        self.at("a.test", None, straumr_time::Timeout::Off)
+        self.at("a.test", None, straumr_base::time::Timeout::Off)
     }
     fn at(&self, host: &'static str, after: Option<Stamp>, total: Timeout) -> Caller {
         acquiring(self.client.clone(), host, after, total)
@@ -304,7 +304,7 @@ async fn a_total_timeout_says_how_far_the_dial_came_without_its_caller() {
     scene.go();
     drop(
         scene
-            .at("b.test", None, straumr_time::Timeout::Off)
+            .at("b.test", None, straumr_base::time::Timeout::Off)
             .await
             .unwrap(),
     );
@@ -389,7 +389,7 @@ async fn a_wait_for_a_slot_goes_on_without_its_caller() {
     scene.go();
     drop(
         scene
-            .at("b.test", None, straumr_time::Timeout::Off)
+            .at("b.test", None, straumr_base::time::Timeout::Off)
             .await
             .unwrap(),
     );
@@ -510,7 +510,7 @@ async fn what_nobody_takes_over_is_not_kept() {
     let mut second = scene.parked().await;
     scene.go();
     paused::pass(OFFER_TIME * 4).await;
-    let other = || scene.at("b.test", None, straumr_time::Timeout::Off);
+    let other = || scene.at("b.test", None, straumr_base::time::Timeout::Off);
     let full = ErrorKind::PoolFull(crate::PoolLimit::Connections);
     assert_eq!(kind(other().await), full);
     paused::pass(HANDOVER_TIME).await;
@@ -535,7 +535,7 @@ async fn a_second_attempt_takes_over_nothing_from_before_the_loss() {
         if !lost_before {
             after = scene.client.pool.lost();
         }
-        let mut again = scene.at("a.test", Some(after), straumr_time::Timeout::Off);
+        let mut again = scene.at("a.test", Some(after), straumr_base::time::Timeout::Off);
         assert_eq!(poll_once(&mut again).await.is_some(), lost_before);
         assert_eq!(scene.dials(), if lost_before { 1 } else { 2 });
     }
@@ -588,7 +588,7 @@ async fn an_origin_stays_while_anybody_waits_there() {
     let parked = [scene.parked().await, scene.parked().await];
     drop(first);
     paused::pass(OFFER_TIME * 4).await;
-    let other = || scene.at("b.test", None, straumr_time::Timeout::Off);
+    let other = || scene.at("b.test", None, straumr_base::time::Timeout::Off);
     let full = ErrorKind::PoolFull(crate::PoolLimit::Origins);
     assert_eq!(kind(other().await), full);
     drop(parked);

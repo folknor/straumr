@@ -34,7 +34,7 @@ native-roots = []
 # SystemTrust: CryptoAPI on Windows, Security.framework on macOS, the installed
 # root bundle elsewhere.
 system-trust = ["windows-sys/Win32_Networking_WinHttp", "windows-sys/Win32_Security_Cryptography"]
-tokio = ["dep:tokio", "straumr-time/tokio"]
+tokio = ["dep:tokio", "straumr-host/tokio"]
 # The same async stream over futures-io (async-io, smol), for other runtimes.
 futures-io = ["dep:futures-io"]
 
@@ -42,8 +42,7 @@ futures-io = ["dep:futures-io"]
 straumr-base = { workspace = true, features = ["entropy"] }
 straumr-crypto.workspace = true
 straumr-diagnostics.workspace = true
-straumr-host.workspace = true
-straumr-time = { workspace = true, features = ["stream"] }
+straumr-host = { workspace = true, features = ["stream"] }
 tokio = { workspace = true, optional = true, features = ["io-util", "rt"]}
 futures-io = { workspace = true, optional = true}
 icu_normalizer.workspace = true
@@ -64,7 +63,7 @@ straumr-diagnostics = { workspace = true, features = ["observer"] }
 straumr-test-tls.workspace = true
 straumr-test-support = { workspace = true, features = ["tokio"] }
 # For the README.
-straumr-time = { workspace = true, features = ["socket"] }
+straumr-host = { workspace = true, features = ["socket"] }
 tokio = { workspace = true, features = ["io-util", "rt", "sync", "time"]}
 # For the format of the x509-limbo corpus, whose objects are read without leeway.
 serde = { workspace = true, features = ["derive"] }

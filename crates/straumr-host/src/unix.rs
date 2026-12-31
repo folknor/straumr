@@ -24,7 +24,7 @@ use tokio::{
 ///
 /// ```no_run
 /// # async fn run(listener: tokio::net::UnixListener) -> std::io::Result<()> {
-/// use straumr_time::UnixStream;
+/// use straumr_host::UnixStream;
 ///
 /// let (socket, _) = listener.accept().await?;
 /// let stream = UnixStream::from(socket);

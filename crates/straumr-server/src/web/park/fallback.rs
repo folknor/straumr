@@ -4,7 +4,7 @@ use super::{Bell, Duration, Endpoint, HashMap, Interest, io};
 use crate::locks::WatchedLock;
 use rustix::event::{PollFd, PollFlags, poll};
 use std::collections::HashSet;
-use straumr_time::sockets::{PACE, READABLE, no_room_yet, timespec};
+use straumr_host::sockets::{PACE, READABLE, no_room_yet, timespec};
 
 type Watched = (Endpoint, Interest);
 

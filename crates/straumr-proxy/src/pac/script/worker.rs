@@ -130,10 +130,10 @@ impl Worker {
                 let wait = self.runtime.tuning.quarantine;
                 self.state = State::Stuck(Cutoff::after(Arc::clone(&self.runtime.clock), wait));
                 match wait {
-                    straumr_time::Timeout::After(wait) => {
+                    straumr_base::time::Timeout::After(wait) => {
                         report!(Event::ProxyPacWorkerQuarantined { wait });
                     }
-                    straumr_time::Timeout::Off => report!(Event::ProxyPacWorkerRetired),
+                    straumr_base::time::Timeout::Off => report!(Event::ProxyPacWorkerRetired),
                 }
                 Err(Error::Script(ScriptFailure::NoAnswer))
             }

@@ -2,7 +2,7 @@
 //! have one position, whether waiting for the dial or any free stream.
 //! A stamp names a connection independently of the runtime's clock.
 use std::{collections::BTreeMap, time::Duration};
-use straumr_time::{Deadline, Reading};
+use straumr_base::time::{Deadline, Reading};
 
 mod order;
 pub(crate) use order::{Sequence, Stamp};
@@ -495,7 +495,7 @@ impl Idle {
     pub(crate) fn arm(
         &mut self,
         now: Reading,
-        timeout: impl Into<straumr_time::Timeout>,
+        timeout: impl Into<straumr_base::time::Timeout>,
         unused: bool,
     ) -> Deadline {
         let end = *self

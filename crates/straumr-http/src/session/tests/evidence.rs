@@ -198,7 +198,7 @@ fn departed(body: Body) -> (Wired<http2::H2Engine>, Call, usize) {
 #[test]
 fn a_failed_write_is_remembered_when_the_request_is_given_up() {
     for failed in [false, true] {
-        let (mut p, mut call) = pumped(h1, straumr_time::Timeout::Off, Body::bytes("abc"));
+        let (mut p, mut call) = pumped(h1, straumr_base::time::Timeout::Off, Body::bytes("abc"));
         {
             let mut script = p.script.0.lock().unwrap();
             script.writes = failed;

@@ -17,7 +17,7 @@ straumr-base = { workspace = true, features = ["entropy"] }
 straumr-fuzz-engine.workspace = true
 straumr-crypto.workspace = true
 straumr-tls = { workspace = true, features = ["futures-io", "tokio"] }
-straumr-time = { workspace = true, features = ["stream"] }
+straumr-host = { workspace = true, features = ["stream"] }
 futures-io.workspace = true
 straumr-http-core = { workspace = true, features = ["client"] }
 straumr-proxy.workspace = true

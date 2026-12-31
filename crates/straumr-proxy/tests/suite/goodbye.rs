@@ -80,7 +80,7 @@ impl Watching {
     fn through(&self, clock: &Arc<HandClock>) -> ProxyConnector {
         let route = Route::Proxy(Proxy::parse(&self.route).unwrap());
         ProxyConnector::new_with_clock(Resolver::routes(vec![route]), clock.handle())
-            .with_timeout(straumr_time::Timeout::After(CONNECT_TIME))
+            .with_timeout(straumr_base::time::Timeout::After(CONNECT_TIME))
             .with_proxy_tls(self.policy.clone())
     }
     fn announced(&self) -> bool {
@@ -294,7 +294,7 @@ fn a_tunnel_without_tls_to_the_origin_is_given_up() {
                 preferred_protocol: Protocol::Http1,
                 context: straumr_http::DialContext::new(Default::default()),
                 driver: Driver::Blocking,
-                deadline: Cutoff::after(clock.handle(), straumr_time::Timeout::Off),
+                deadline: Cutoff::after(clock.handle(), straumr_base::time::Timeout::Off),
                 requirement: straumr_http::RouteRequirement::Any,
             }));
             let failure = opened.map(drop).err();
@@ -495,7 +495,7 @@ fn whoever_gives_up_waits_for_nothing_and_wakes_nobody() {
                 let route = Route::Proxy(Proxy::parse("https://u:p@localhost").unwrap());
                 let routes = Resolver::routes(vec![route]);
                 let c = ProxyConnector::new_with_clock(routes, clock.handle())
-                    .with_timeout(straumr_time::Timeout::After(CONNECT_TIME))
+                    .with_timeout(straumr_base::time::Timeout::After(CONNECT_TIME))
                     .with_proxy_tls(policy)
                     .with_network(Arc::new(Lines(server, then, Arc::clone(&seen))));
                 let target = origin();

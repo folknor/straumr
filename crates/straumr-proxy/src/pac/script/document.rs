@@ -5,8 +5,8 @@ use crate::{
     work::aside::{aside, bounded::read_within},
 };
 use std::sync::Arc;
-use straumr_time::Cutoff;
-use straumr_time::Timeout;
+use straumr_base::time::Cutoff;
+use straumr_base::time::Timeout;
 // File reads retain their permit even if the lookup gives up.
 static FILE_READS: straumr_base::Capacity = straumr_base::Capacity::new(limits::fetch::READERS);
 
@@ -259,7 +259,7 @@ mod tests {
             Http::from(straumr_http::ConnectError::from_dial(
                 straumr_http::ConnectorStage::Dial,
                 source,
-                straumr_time::Deadline::Never,
+                straumr_base::time::Deadline::Never,
             ))
         };
         for (error, expected) in [

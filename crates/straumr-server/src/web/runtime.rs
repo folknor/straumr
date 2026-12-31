@@ -65,8 +65,9 @@ use std::{
     sync::{Arc, mpsc::SyncSender},
     task::{Context, Poll},
 };
+use straumr_base::time::{Alarm, Clock};
 use straumr_base::{nothing_locked, panics::discard};
-use straumr_time::{Alarm, Clock, SystemClock, TokioClock};
+use straumr_host::{SystemClock, TokioClock};
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::{TcpListener, TcpStream},
@@ -121,10 +122,10 @@ pub(super) fn evict_idle_connection() {
         crate::clock::system(),
         Arc::default(),
     );
-    let now = straumr_time::Reading::system();
+    let now = straumr_base::time::Reading::system();
     assert!(seat.idle(now));
     let mut pending =
-        crate::admission::AdmissionQueue::new(Default::default(), straumr_time::Timeout::Off);
+        crate::admission::AdmissionQueue::new(Default::default(), straumr_base::time::Timeout::Off);
     pending.push(now, now, ()).unwrap();
     let (evicted, _) = seat.hall.evict(pending.demand(), 1, now);
     EventSink::default().evicted(&evicted);
@@ -199,7 +200,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin, O> Closes for Socket<'_, S, O> {
     fn has_input(&self, unread: bool) -> bool {
         unread && !self.inlet.eof
     }
-    async fn finish(&mut self, time: straumr_time::Timeout) -> Transfer<straumr_time::Reading> {
+    async fn finish(
+        &mut self,
+        time: straumr_base::time::Timeout,
+    ) -> Transfer<straumr_base::time::Reading> {
         let start = self.life.time();
         // Nobody wants it, and it is out of the peer's way.
         self.inlet.ahead.clear();
@@ -212,7 +216,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin, O> Closes for Socket<'_, S, O> {
         .await?;
         Ok(start)
     }
-    async fn finish_now(&mut self, _: straumr_time::Timeout) {
+    async fn finish_now(&mut self, _: straumr_base::time::Timeout) {
         drop(futures_lite::future::poll_once(self.stream.shutdown()).await);
     }
     async fn skip(&mut self, buf: &mut [u8], end: Deadline) -> Transfer<usize> {
@@ -240,7 +244,7 @@ async fn within<T>(
         // Check expiry before starting work. A result from that poll wins,
         // including when the task used the last of its time.
         if end
-            .passed(straumr_time::now(clock.as_ref()))
+            .passed(straumr_base::time::now(clock.as_ref()))
             .unwrap_or(true)
         {
             return Poll::Ready(None);
@@ -265,7 +269,7 @@ async fn timed<T>(
     // of immediately ready operations before the outer timer runs again.
     let (_, d) = life.until(Wait(d, budget))?;
     // Retry inside the original wait.
-    let work = poll_fn(|cx| straumr_time::poll_again(task(cx), cx));
+    let work = poll_fn(|cx| straumr_host::poll_again(task(cx), cx));
     let result = within(life.limits().clock(), d, work).await;
     // A supplied stream cannot be shut by this server. Keep its head failure.
     if matches!(budget, Budget::Head | Budget::Idle)
@@ -282,7 +286,7 @@ async fn timed<T>(
 /// that shakes hands spends it, so a plain connection cannot run out of it.
 struct Handshake {
     clock: Arc<dyn Clock>,
-    budget: straumr_time::Timeout,
+    budget: straumr_base::time::Timeout,
     /// Whether to offer HTTP/2.
     #[cfg(feature = "tls")]
     protocols: crate::exchange::Protocols,
@@ -312,11 +316,11 @@ impl Handshake {
         self,
         opening: impl Future<Output = Result<T, Failed>>,
     ) -> Result<T, Failed> {
-        let end = Deadline::after(straumr_time::now(self.clock.as_ref()), self.budget);
+        let end = Deadline::after(straumr_base::time::now(self.clock.as_ref()), self.budget);
         let in_time = || {
             left(
                 end,
-                straumr_time::now(self.clock.as_ref()),
+                straumr_base::time::now(self.clock.as_ref()),
                 Budget::Handshake,
             )
         };
@@ -423,7 +427,7 @@ impl Inlet {
             );
             match found {
                 Err(failed) => return Poll::Ready(failed),
-                Ok(Found::More) => straumr_time::repoll(cx.waker()),
+                Ok(Found::More) => straumr_base::time::repoll(cx.waker()),
                 Ok(Found::Full | Found::Quiet) => {}
             }
             Poll::Pending
@@ -472,7 +476,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin, O: Owner> Wire for Socket<'_, S, O> {
             Err(e) => Some(Err(e)),
         }
     }
-    fn write_policy(&self, timeout: straumr_time::Timeout) -> io::Result<()> {
+    fn write_policy(&self, timeout: straumr_base::time::Timeout) -> io::Result<()> {
         self.tcp
             .apply_write(&self.stream, self.cfg.transport.tcp, timeout)
     }
@@ -484,7 +488,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin, O: Owner> Wire for Socket<'_, S, O> {
             let part = crate::blocking::endpoint::first(b);
             let n = timed(
                 &self.life,
-                Wait(d.end(straumr_time::now(clock.as_ref())), Budget::Write),
+                Wait(
+                    d.end(straumr_base::time::now(clock.as_ref())),
+                    Budget::Write,
+                ),
                 |cx| Pin::new(&mut *stream).poll_write(cx, part),
             )
             .await?;
@@ -496,11 +503,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin, O: Owner> Wire for Socket<'_, S, O> {
         }
         timed(
             &self.life,
-            Wait(d.end(straumr_time::now(clock.as_ref())), Budget::Write),
+            Wait(
+                d.end(straumr_base::time::now(clock.as_ref())),
+                Budget::Write,
+            ),
             |cx| Pin::new(&mut *stream).poll_flush(cx),
         )
         .await?;
-        d.pause(straumr_time::now(clock.as_ref()));
+        d.pause(straumr_base::time::now(clock.as_ref()));
         Ok(())
     }
     async fn close(&mut self, goodbye: Goodbye) -> Result<(), Failed> {
@@ -580,7 +590,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin, O> drive::Sources for Socket<'_, S, O> {
                 }
             };
             if again {
-                straumr_time::repoll(cx.waker());
+                straumr_base::time::repoll(cx.waker());
             }
             Poll::Pending
         })
@@ -628,7 +638,7 @@ fn unbudgeted<T>(
     poll: impl FnMut(&mut Context<'_>) -> Poll<io::Result<T>>,
 ) -> h2::Operation<T> {
     let polled = std::pin::pin!(tokio::task::unconstrained(poll_fn(poll))).poll(cx);
-    straumr_time::poll_again(polled, cx).map(crate::time::step)
+    straumr_host::poll_again(polled, cx).map(crate::time::step)
 }
 impl<S: AsyncRead + AsyncWrite + Unpin, O: Owner> h2::Stay for Line<'_, S, O> {
     fn poll_wait(&mut self, cx: &mut Context<'_>, end: Deadline) -> Poll<()> {
@@ -814,22 +824,22 @@ impl App {
     /// Futures must yield. An interim Continue write has its own write deadline
     /// and can delay the timeout response. A running sync handler keeps its
     /// slot until it returns.
-    pub fn request_timeout(&mut self, budget: straumr_time::Timeout) {
+    pub fn request_timeout(&mut self, budget: straumr_base::time::Timeout) {
         self.has_deadline = true;
         self.layer(move |req, next| async move {
             if next.blocking {
                 return io::Error::from(crate::InvalidSetting::RequestTimeoutWithoutTokio).into();
             }
             let clock = Arc::clone(&next.clock);
-            let deadline = Deadline::after(straumr_time::now(clock.as_ref()), budget);
+            let deadline = Deadline::after(straumr_base::time::now(clock.as_ref()), budget);
             let connection = next.offload.whose.connection();
             let stream = next.offload.whose.stream;
             if !deadline
-                .passed(straumr_time::now(clock.as_ref()))
+                .passed(straumr_base::time::now(clock.as_ref()))
                 .unwrap_or(true)
                 && let Some(reply) = within(&clock, deadline, next.run(req)).await
                 && !deadline
-                    .passed(straumr_time::now(clock.as_ref()))
+                    .passed(straumr_base::time::now(clock.as_ref()))
                     .unwrap_or(true)
             {
                 return reply;
@@ -849,7 +859,7 @@ use listener::{Accepted, Listen, Setup, next_accept};
 pub use listener::{Listener, Listeners};
 mod stream;
 #[cfg(unix)]
-pub use straumr_time::UnixStream;
+pub use straumr_host::UnixStream;
 pub use stream::Stream;
 use stream::{Below, hides};
 
@@ -866,7 +876,7 @@ pub struct Server {
     /// It runs offloaded synchronous handlers, layers and body sources; how
     /// many may run at once is the [`App`]'s
     /// [`max_workers`](App::max_workers), shared with every server of the app.
-    pub worker_idle_timeout: straumr_time::Timeout,
+    pub worker_idle_timeout: straumr_base::time::Timeout,
     counts: Arc<Counts>,
     events: EventSink,
 }
@@ -878,7 +888,7 @@ impl Server {
             config: Config::default(),
             admission: crate::Admission::default(),
             listener: crate::ListenerId::default(),
-            worker_idle_timeout: straumr_time::Timeout::After(
+            worker_idle_timeout: straumr_base::time::Timeout::After(
                 crate::tuning::web::DEFAULT_WORKER_IDLE_TIMEOUT,
             ),
             events: EventSink::counting(Arc::clone(&counts)),

@@ -6,14 +6,14 @@ struct TimerId(u64);
 use super::*;
 use crate::locks::QueueTimeLock;
 use std::task::{Wake, Waker};
-use straumr_time::Reading;
+use straumr_base::time::Reading;
 
 pub(super) type Registration = Box<dyn Send>;
 
 /// A queue clock driven explicitly, shared by all limits given a clone.
 /// Advancing it settles due waits even if their tasks have stopped polling.
 #[derive(Clone)]
-pub struct ManualQueueClock(Arc<straumr_time::TimeSource<QueueTimeLock<Manual>>>);
+pub struct ManualQueueClock(Arc<straumr_base::time::TimeSource<QueueTimeLock<Manual>>>);
 struct Manual {
     now: Instant,
     due: BTreeMap<(Instant, TimerId), Waker>,
@@ -23,15 +23,15 @@ struct Manual {
 }
 impl ManualQueueClock {
     pub fn new(now: Instant) -> Self {
-        Self(Arc::new(straumr_time::TimeSource::new(QueueTimeLock::new(
-            Manual {
+        Self(Arc::new(straumr_base::time::TimeSource::new(
+            QueueTimeLock::new(Manual {
                 now,
                 due: BTreeMap::new(),
                 next: 0,
                 #[cfg(test)]
                 refuse: false,
-            },
-        ))))
+            }),
+        )))
     }
 
     /// Move forward to an instant. Earlier readings have no effect.
@@ -113,8 +113,8 @@ impl Shared {
     ) -> io::Result<Registration> {
         let wake = Waker::from(Arc::new(Due(Arc::downgrade(self), id)));
         let Some(clock) = &self.clock else {
-            return straumr_time::SystemClock::register(
-                at.on(straumr_time::TimeBase::System)
+            return straumr_host::SystemClock::register(
+                at.on(straumr_base::time::TimeBase::System)
                     .ok_or_else(|| io::Error::other("foreign queue deadline"))?,
                 wake,
             );

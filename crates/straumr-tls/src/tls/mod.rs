@@ -79,7 +79,8 @@ pub use policy::{ClientPolicy, Offer, PolicySetting, PrivateAuthentication, Serv
 pub use refusal::{CertificateError, VerifierError, VerifierUnavailable};
 pub use signer::{HandshakeSigner, Readiness, SignOp, SignProgress, SignerFailure};
 pub use signer::{LocalKeyRequired, LocalSigner};
-pub use straumr_time::{SystemClock, WallClock};
+pub use straumr_base::time::WallClock;
+pub use straumr_host::SystemClock;
 pub use trust::{ClientAuth, ClientAuthMode, EmptyRoots, Trust};
 pub(crate) use version::ContentType;
 pub use version::{ProtocolVersion, UnknownCode};

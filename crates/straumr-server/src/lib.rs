@@ -43,6 +43,10 @@ extern crate alloc;
 pub use clock::Clocks;
 use std::time::Duration;
 pub use straumr_base::WithCauses;
+pub use straumr_base::time::{
+    Clock, Deadline, NonZeroDuration, Reading, Remaining, TimeBase, TimeSource, Timeout, WallClock,
+};
+pub use straumr_host::SystemClock;
 pub use straumr_http_core::{
     AnswerHead, BodyFraming, BodyLimit, Bytes, FinalStatus, Handoff, Head, HttpRule, InvalidLimit,
     LimitKind, Limits, Method, OverLimit, OwnedRequestHead, RefusalStatus, RequestHead,
@@ -53,10 +57,6 @@ use straumr_http_core::{
 };
 #[cfg(feature = "web")]
 use straumr_http_core::{BodyToken, OutgoingBody};
-pub use straumr_time::{
-    Clock, Deadline, NonZeroDuration, Reading, Remaining, SystemClock, TimeBase, TimeSource,
-    Timeout, WallClock,
-};
 
 #[cfg(not(any(unix, windows)))]
 compile_error!("straumr-server requires Unix or Windows sockets");
@@ -162,7 +162,7 @@ fn server_timeouts_and_retries() {
 /// disables discarding, while finishing writes retains its write budget.
 ///
 /// Here and in every other configuration of this crate, a timeout of
-/// [`straumr_time::Timeout::Off`] is off. A pause before another try, such as
+/// [`straumr_base::time::Timeout::Off`] is off. A pause before another try, such as
 /// [`Admission::accept_retry`], always ends, after a day at most.
 #[derive(Clone, Debug)]
 pub struct TransportConfig {
@@ -204,7 +204,7 @@ impl Default for TransportConfig {
         Self {
             clocks: Clocks::default(),
             connection_timeout: Timeout::Off,
-            read_slice: NonZeroDuration::new(straumr_time::SAMPLE).unwrap(),
+            read_slice: NonZeroDuration::new(straumr_host::SAMPLE).unwrap(),
             write_timeout: Timeout::After(tuning::DEFAULT_WRITE_TIMEOUT),
             linger_timeout: Timeout::After(tuning::DEFAULT_LINGER_TIMEOUT),
             linger_bytes: tuning::DEFAULT_LINGER_BYTES,
@@ -285,7 +285,7 @@ pub struct Admission {
     ///
     /// Without a queue ([`max_pending`](Self::max_pending) or
     /// [`admission_timeout`](Self::admission_timeout) of zero) nobody waits,
-    /// and so nobody makes room. `straumr_time::Timeout::Off` lets only idle connections go.
+    /// and so nobody makes room. `straumr_base::time::Timeout::Off` lets only idle connections go.
     pub head_grace: Timeout,
     /// How long a listener pauses after an accept that failed for want of a resource of the
     /// host or for an unknown reason, by the time of the system. A single connection that
@@ -343,7 +343,7 @@ impl Default for HeadTimeouts {
 /// Kernel TCP timers for accepted connections. Unix sockets ignore these options.
 #[derive(Clone, Copy, Debug)]
 pub struct TcpOptions {
-    /// Enable keepalive after this much idle time. [`straumr_time::Timeout::Off`] leaves
+    /// Enable keepalive after this much idle time. [`straumr_base::time::Timeout::Off`] leaves
     /// the setting of the system as it is. Rounded up to a positive
     /// whole second on Unix or millisecond on Windows, and down to 32767
     /// seconds, a little over nine hours, since Linux takes no more. The
@@ -361,8 +361,8 @@ pub struct TcpOptions {
 impl Default for TcpOptions {
     fn default() -> Self {
         Self {
-            keepalive: if straumr_time::tcp::Keepalive::SUPPORTS_IDLE {
-                Timeout::After(straumr_time::tcp::DEFAULT_TCP_KEEPALIVE)
+            keepalive: if straumr_host::tcp::Keepalive::SUPPORTS_IDLE {
+                Timeout::After(straumr_host::tcp::DEFAULT_TCP_KEEPALIVE)
             } else {
                 Timeout::Off
             },
@@ -381,7 +381,7 @@ impl TcpOptions {
     /// Rounded keepalive idle time. Off leaves the socket setting unchanged.
     #[must_use]
     pub fn effective_keepalive(self) -> Timeout {
-        use straumr_time::tcp::Keepalive;
+        use straumr_host::tcp::Keepalive;
         match Keepalive::new(self.keepalive) {
             Keepalive::Inherit => Timeout::Off,
             Keepalive::Set(idle) => Timeout::After(idle.duration()),
@@ -409,7 +409,7 @@ impl TcpOptions {
     ///
     /// A connection that is over takes no option on macOS. There it goes on without them.
     fn apply(self, socket: &socket2::SockRef<'_>, write_timeout: Timeout) -> std::io::Result<()> {
-        use straumr_time::sockets::{OptionName, set_option};
+        use straumr_host::sockets::{OptionName, set_option};
         #[expect(
             clippy::disallowed_methods,
             reason = "`apply` knows what a refusal means"
@@ -417,7 +417,7 @@ impl TcpOptions {
         set_option(OptionName::NoDelay, socket.set_tcp_nodelay(true))?;
         set_option(
             OptionName::Keepalive,
-            straumr_time::tcp::Keepalive::new(self.keepalive).apply(socket),
+            straumr_host::tcp::Keepalive::new(self.keepalive).apply(socket),
         )?;
         self.apply_write(socket, write_timeout)
     }
@@ -425,7 +425,7 @@ impl TcpOptions {
     fn apply_write(self, socket: &socket2::Socket, write_timeout: Timeout) -> std::io::Result<()> {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
-            use straumr_time::sockets::{OptionName, set_option};
+            use straumr_host::sockets::{OptionName, set_option};
             let bound = match self.effective_user_timeout(write_timeout) {
                 UserTimeout::Set(bound) => Some(bound),
                 UserTimeout::Clear => None,

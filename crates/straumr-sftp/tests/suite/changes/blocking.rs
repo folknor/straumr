@@ -226,12 +226,12 @@ fn a_blocking_session_sends_nothing_behind_a_known_end() {
     /// Stands still. Once it has a gate, the next sleep lets the last answer go,
     /// and holds the caller until the reader is gone.
     struct Gated {
-        time: straumr_time::TimeSource<std::time::Instant>,
+        time: straumr_base::time::TimeSource<std::time::Instant>,
         gate: Mutex<Option<(Sender<()>, Receiver<()>)>>,
     }
     // own clock: making a sleep on it lets others go on and waits for them.
     impl straumr_sftp::Clock for Gated {
-        fn base(&self) -> straumr_time::TimeBase {
+        fn base(&self) -> straumr_base::time::TimeBase {
             self.time.base()
         }
         fn now(&self) -> std::time::Instant {
@@ -248,7 +248,7 @@ fn a_blocking_session_sends_nothing_behind_a_known_end() {
         }
     }
     let clock = Arc::new(Gated {
-        time: straumr_time::TimeSource::new(std::time::Instant::now()),
+        time: straumr_base::time::TimeSource::new(std::time::Instant::now()),
         gate: Mutex::new(None),
     });
     let options = SessionOptions {

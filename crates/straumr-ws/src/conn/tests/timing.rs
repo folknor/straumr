@@ -53,7 +53,7 @@ fn test_ending_starts_once_and_rounds_up() {
 #[test]
 fn test_ending_without_a_timeout_never_expires() {
     let mut conn = Connection::server()
-        .with_keepalive(Keepalive::new().with_close_timeout(straumr_time::Timeout::Off));
+        .with_keepalive(Keepalive::new().with_close_timeout(straumr_base::time::Timeout::Off));
     conn.close(CloseCode::NORMAL, "").unwrap();
 
     assert_eq!(conn.close_deadline(), None);
@@ -65,7 +65,7 @@ fn test_ending_without_a_timeout_never_expires() {
 fn a_close_timeout_set_while_ending_starts_then() {
     let rules = |ms| Keepalive::new().with_close_timeout(Duration::from_millis(ms));
     let mut conn = Connection::server()
-        .with_keepalive(Keepalive::new().with_close_timeout(straumr_time::Timeout::Off));
+        .with_keepalive(Keepalive::new().with_close_timeout(straumr_base::time::Timeout::Off));
     conn.at(Duration::from_millis(5))
         .close(CloseCode::NORMAL, "")
         .unwrap();

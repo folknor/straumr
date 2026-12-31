@@ -21,7 +21,7 @@ impl Scope<'_> {
         if total.end() == Deadline::Never && connect == Deadline::Never {
             return result;
         }
-        let now = straumr_time::now(total.clock().as_ref());
+        let now = straumr_base::time::now(total.clock().as_ref());
         if total.end().passed(now).expect("one request clock") {
             return Err(match result {
                 Ok(_) => Error::new(crate::Reason::TotalTimeout { waiting: None }),
@@ -48,7 +48,7 @@ pub(super) fn within_total<T>(total: &Cutoff, result: Result<T>) -> Result<T> {
 #[test]
 fn a_late_step_is_told_of_the_stage_the_call_was_in() {
     let clock = straumr_test_support::HandClock::new();
-    let total = Cutoff::after(clock.handle(), straumr_time::Timeout::Off);
+    let total = Cutoff::after(clock.handle(), straumr_base::time::Timeout::Off);
     let connect = Cutoff::after(clock.handle(), Duration::ZERO);
     for stage in [ConnectStage::Pool, ConnectStage::Connector] {
         let error = in_time(&total, &connect, Ok(())).unwrap_err();

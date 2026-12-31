@@ -9,9 +9,9 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use straumr_host::{LAST_ANSWER_TIME, read_until_loss};
 use straumr_server::tls::{Acceptor, Identity, Stream};
 use straumr_test_support::{eventually, patience, watched};
-use straumr_time::{LAST_ANSWER_TIME, read_until_loss};
 use straumr_tls::{
     TlsStream,
     tls::{ClientConfig, ClientPolicy, Connection as Session, Trust},

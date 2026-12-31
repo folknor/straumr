@@ -20,7 +20,7 @@ WebSocket (RFC 6455) for clients and servers in pure Rust: a sans-IO engine
 | `public-suffix` (default) | With `tls` or `dial`, enables the ICANN Public Suffix List in `straumr-tls` so `*.co.uk` cannot match `example.co.uk` |
 
 Without `dial` and `tls` this crate does not depend on `straumr-tls`. The blocking client
-and `from_upgraded` use the stream's `straumr_time::BoundedIo` implementation to decide
+and `from_upgraded` use the stream's `straumr_host::BoundedIo` implementation to decide
 whether a read can wait for a peer's explanation after a failed write. Wrap a plain
 `Read + Write` in `blocking::Untimed(stream)` to check deadlines only between calls and
 skip that wait. The Tokio driver accepts any `AsyncRead + AsyncWrite + Unpin` stream.

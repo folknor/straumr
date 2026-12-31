@@ -22,12 +22,12 @@
 //!             ..Default::default()
 //!         },
 //!         transport: straumr_server::TransportConfig {
-//!             connection_timeout: straumr_time::Timeout::After(Duration::from_secs(300)),
-//!             write_timeout: straumr_time::Timeout::After(Duration::from_secs(300)),
+//!             connection_timeout: straumr_base::time::Timeout::After(Duration::from_secs(300)),
+//!             write_timeout: straumr_base::time::Timeout::After(Duration::from_secs(300)),
 //!             ..Default::default()
 //!         },
 //!         cancel_on_disconnect: true,
-//!         body_timeout: straumr_time::Timeout::After(Duration::from_secs(120)),
+//!         body_timeout: straumr_base::time::Timeout::After(Duration::from_secs(120)),
 //!         collection_limit: BodyLimit(1024),
 //!         ..Config::default()
 //!     };
@@ -120,7 +120,7 @@ use std::io;
 use std::net::{Shutdown, TcpStream};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
-use straumr_time::Clock;
+use straumr_base::time::Clock;
 use transport::{Conn, Transport};
 
 /// Interim output shares the upload deadline. A reply carries one pace
@@ -130,7 +130,7 @@ pub(crate) enum WriteLimit {
     Reply(crate::pace::Pace),
 }
 impl WriteLimit {
-    pub(crate) fn end(&mut self, now: straumr_time::Reading) -> Deadline {
+    pub(crate) fn end(&mut self, now: straumr_base::time::Reading) -> Deadline {
         match self {
             Self::Until(end) => *end,
             Self::Reply(pace) => {
@@ -147,7 +147,10 @@ impl WriteLimit {
         let Self::Reply(pace) = self else {
             return None;
         };
-        let lent = std::mem::replace(pace, crate::pace::Pace::new(straumr_time::Timeout::Off));
+        let lent = std::mem::replace(
+            pace,
+            crate::pace::Pace::new(straumr_base::time::Timeout::Off),
+        );
         let mut lent = crate::pace::Paced(lent);
         let done = write(&mut lent);
         *pace = lent.0;
@@ -165,7 +168,7 @@ impl WriteLimit {
             pace.settle(taken);
         }
     }
-    pub(crate) fn pause(&mut self, now: straumr_time::Reading) {
+    pub(crate) fn pause(&mut self, now: straumr_base::time::Reading) {
         if let Self::Reply(pace) = self {
             pace.watch(false, now);
         }
@@ -187,7 +190,7 @@ impl WriteLimit {
 /// the answer of a handler that was told of the failure, and a stream that
 /// cannot send it says so again.
 ///
-/// A time of [`straumr_time::Remaining::Unlimited`] is no limit.
+/// A time of [`straumr_base::time::Remaining::Unlimited`] is no limit.
 pub trait Stream {
     /// Wait for input for as long as `wait`, a day at most. What has to be
     /// sent before there is any, by TLS for one, has until `left`.
@@ -195,13 +198,17 @@ pub trait Stream {
         &mut self,
         buf: &mut [u8],
         wait: Duration,
-        left: straumr_time::Remaining,
+        left: straumr_base::time::Remaining,
     ) -> io::Result<usize>;
-    fn write_within(&mut self, data: &[u8], left: straumr_time::Remaining) -> io::Result<usize>;
-    fn flush_within(&mut self, left: straumr_time::Remaining) -> io::Result<()>;
+    fn write_within(
+        &mut self,
+        data: &[u8],
+        left: straumr_base::time::Remaining,
+    ) -> io::Result<usize>;
+    fn flush_within(&mut self, left: straumr_base::time::Remaining) -> io::Result<()>;
     /// Half-close the write side. Called once, so this one waits for all of
     /// `left` if it has to. Reads must remain usable for lingering close.
-    fn finish_writing(&mut self, left: straumr_time::Remaining) -> io::Result<()>;
+    fn finish_writing(&mut self, left: straumr_base::time::Remaining) -> io::Result<()>;
     /// When the next operation has to end, by this clock of the driver's. A stream of this
     /// crate that asks a clock goes on by that one, or an operation could wait for one that
     /// stands still while the driver's runs out.
@@ -246,11 +253,11 @@ pub struct Config {
     pub exchange: crate::ExchangeConfig,
     pub admission: crate::Admission,
     /// How long an unused connection worker stays available for reuse.
-    pub worker_idle_timeout: straumr_time::Timeout,
+    pub worker_idle_timeout: straumr_base::time::Timeout,
     /// Independent maximum bytes to collect after admission.
     pub collection_limit: BodyLimit,
     /// Time to collect an admitted body, including interim output.
-    pub body_timeout: straumr_time::Timeout,
+    pub body_timeout: straumr_base::time::Timeout,
     /// Treat EOF after successful collection as cancellation. Requires
     /// [Server::serve_with_context] and a single exchange per connection.
     pub cancel_on_disconnect: bool,
@@ -269,11 +276,11 @@ impl Default for Config {
             transport: crate::TransportConfig::default(),
             exchange: crate::ExchangeConfig::default(),
             admission: crate::Admission::default(),
-            worker_idle_timeout: straumr_time::Timeout::After(
+            worker_idle_timeout: straumr_base::time::Timeout::After(
                 crate::tuning::DEFAULT_WORKER_IDLE_TIMEOUT,
             ),
             collection_limit: crate::tuning::DEFAULT_COLLECTION,
-            body_timeout: straumr_time::Timeout::After(crate::tuning::DEFAULT_BODY_TIMEOUT),
+            body_timeout: straumr_base::time::Timeout::After(crate::tuning::DEFAULT_BODY_TIMEOUT),
             cancel_on_disconnect: false,
             disconnect_poll_interval: const {
                 crate::NonZeroDuration::new(crate::tuning::DEFAULT_DISCONNECT_POLL).unwrap()
@@ -505,7 +512,7 @@ fn ready<T>(future: impl Future<Output = T>) -> T {
 }
 
 impl Driver {
-    fn standalone(config: Config, start: straumr_time::Reading, whose: Whose) -> Self {
+    fn standalone(config: Config, start: straumr_base::time::Reading, whose: Whose) -> Self {
         Self {
             io: Conn::standalone(config.transport.clone(), start, whose, config.stop.clone()),
             config,
@@ -514,7 +521,7 @@ impl Driver {
 
     pub(crate) fn attached(
         config: Config,
-        start: straumr_time::Reading,
+        start: straumr_base::time::Reading,
         slot: &std::sync::Arc<Slot>,
     ) -> Self {
         Self {
@@ -554,7 +561,7 @@ impl Driver {
     ) -> Result<Collected, Failed> {
         let mut pump = UploadPump::new(
             crate::exchange::UploadTime::new(deadline, self.io.clock()),
-            straumr_time::Timeout::Off,
+            straumr_base::time::Timeout::Off,
             self.config.transport.write_timeout,
         );
         let mut body = Vec::new();

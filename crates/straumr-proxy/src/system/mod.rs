@@ -3,7 +3,7 @@
 use crate::{Bypass, LookupResult as Result, ManualProxies, Route, RouteSlot, Scheme, Target};
 #[cfg(any(unix, test))]
 use crate::{Proxy, ProxySlot, proxy::Vocabulary};
-use straumr_time::Cutoff;
+use straumr_base::time::Cutoff;
 
 #[cfg(target_os = "macos")]
 pub(crate) mod cfnetwork;
@@ -436,7 +436,7 @@ fn windows_read_checks_its_budget_before_calling_the_system() {
         native_read(&end, WinHttpSettings, || panic!("expired")),
         Err(WinHttpSettings(Deadline))
     ));
-    let end = Cutoff::after(clock.handle(), straumr_time::Timeout::Off);
+    let end = Cutoff::after(clock.handle(), straumr_base::time::Timeout::Off);
     assert!(
         native_read(&end, WinHttpSettings, || Ok(None))
             .unwrap()

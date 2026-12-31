@@ -8,12 +8,12 @@ use std::{
     thread,
     time::Duration,
 };
+use straumr_base::time::Remaining;
 use straumr_server::{
     BodyLimit, Deadline, Response,
     blocking::{Socket, Stream},
     web::*,
 };
-use straumr_time::Remaining;
 
 fn socket() -> (TcpListener, std::net::SocketAddr) {
     let l = TcpListener::loopback();
@@ -182,11 +182,11 @@ impl Read for Bounded {
         loop {
             let left = self
                 .read_end
-                .left(straumr_time::Reading::system())
+                .left(straumr_base::time::Reading::system())
                 .expect("one server clock");
             match self
                 .socket
-                .read_within(b, left.capped(straumr_time::MAX_WAIT), left)
+                .read_within(b, left.capped(straumr_base::time::MAX_WAIT), left)
             {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock && !left.is_zero() => {}
                 result => return result,
@@ -199,7 +199,7 @@ impl Write for Bounded {
         loop {
             let left = self
                 .write_end
-                .left(straumr_time::Reading::system())
+                .left(straumr_base::time::Reading::system())
                 .expect("one server clock");
             match self.socket.write_within(b, left) {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
@@ -219,7 +219,7 @@ impl Write for Bounded {
 impl Tls {
     fn within(&mut self, wait: Duration, left: Remaining) -> &mut TlsStream<Bounded> {
         let io = self.0.get_mut();
-        let now = straumr_time::Reading::system();
+        let now = straumr_base::time::Reading::system();
         io.read_end = Deadline::after(now, wait);
         io.write_end = Deadline::after(now, left.timeout());
         &mut self.0
@@ -230,15 +230,15 @@ impl Stream for Tls {
         self.within(wait, left).read(b)
     }
     fn write_within(&mut self, b: &[u8], left: Remaining) -> io::Result<usize> {
-        self.within(left.capped(straumr_time::MAX_WAIT), left)
+        self.within(left.capped(straumr_base::time::MAX_WAIT), left)
             .write(b)
     }
     fn flush_within(&mut self, left: Remaining) -> io::Result<()> {
-        self.within(left.capped(straumr_time::MAX_WAIT), left)
+        self.within(left.capped(straumr_base::time::MAX_WAIT), left)
             .flush()
     }
     fn finish_writing(&mut self, left: Remaining) -> io::Result<()> {
-        self.within(left.capped(straumr_time::MAX_WAIT), left)
+        self.within(left.capped(straumr_base::time::MAX_WAIT), left)
             .close()
     }
 }
@@ -251,7 +251,7 @@ fn tls_callback() {
     let (l, a) = socket();
     let task = thread::spawn(move || {
         let handshake = Deadline::after(
-            straumr_time::Reading::system(),
+            straumr_base::time::Reading::system(),
             straumr_test_support::patience(),
         );
         let socket = Bounded {

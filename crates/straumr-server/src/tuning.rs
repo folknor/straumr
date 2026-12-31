@@ -6,14 +6,14 @@
 //! What the HTTP engines go by is in `straumr-http-core`: its `Limits` and `h2::conn::Config`
 //! have defaults and ranges. How often a wait looks for a reason to end, and how long a socket
 //! is left alone that says it is ready and is not, are `SAMPLE` and `PACE` of
-//! `straumr_time::sockets`, and [`MAX_WAIT`] is how far ahead a timer is armed.
+//! `straumr_host::sockets`, and [`MAX_WAIT`] is how far ahead a timer is armed.
 //!
 //! Two values that are equal here have nothing to do with each other unless one is made from
 //! the other.
 
 use std::time::Duration;
 #[cfg(any(feature = "web", feature = "tls"))]
-use straumr_time::MAX_WAIT;
+use straumr_base::time::MAX_WAIT;
 
 pub(crate) const DEFAULT_COLLECTION: crate::BodyLimit = crate::BodyLimit(1024 * 1024);
 
@@ -63,8 +63,8 @@ pub(crate) const DEFAULT_TAKEN_OVER_TIMEOUT: Duration = MAX_WAIT;
 #[cfg(any(feature = "web", feature = "tls"))]
 #[derive(Clone, Copy)]
 pub(crate) struct StreamTimeouts {
-    pub(crate) read: straumr_time::Timeout,
-    pub(crate) write: straumr_time::Timeout,
+    pub(crate) read: straumr_base::time::Timeout,
+    pub(crate) write: straumr_base::time::Timeout,
 }
 
 #[cfg(any(feature = "web", feature = "tls"))]
@@ -72,15 +72,15 @@ impl StreamTimeouts {
     #[cfg(feature = "tls")]
     pub(crate) fn standalone() -> Self {
         Self {
-            read: straumr_time::Timeout::After(DEFAULT_TAKEN_OVER_TIMEOUT),
-            write: straumr_time::Timeout::After(DEFAULT_TAKEN_OVER_TIMEOUT),
+            read: straumr_base::time::Timeout::After(DEFAULT_TAKEN_OVER_TIMEOUT),
+            write: straumr_base::time::Timeout::After(DEFAULT_TAKEN_OVER_TIMEOUT),
         }
     }
 
     #[cfg(feature = "web")]
     pub(crate) fn upgraded(transport: &crate::TransportConfig) -> Self {
         Self {
-            read: straumr_time::Timeout::After(DEFAULT_TAKEN_OVER_TIMEOUT),
+            read: straumr_base::time::Timeout::After(DEFAULT_TAKEN_OVER_TIMEOUT),
             write: transport.write_timeout,
         }
     }
@@ -90,19 +90,19 @@ impl StreamTimeouts {
 #[test]
 fn guide_standalone_stream_timeouts() {
     let limits = StreamTimeouts::standalone();
-    assert_eq!(limits.read, straumr_time::Timeout::After(MAX_WAIT));
-    assert_eq!(limits.write, straumr_time::Timeout::After(MAX_WAIT));
+    assert_eq!(limits.read, straumr_base::time::Timeout::After(MAX_WAIT));
+    assert_eq!(limits.write, straumr_base::time::Timeout::After(MAX_WAIT));
 }
 
 #[cfg(all(test, feature = "web"))]
 #[test]
 fn guide_upgraded_stream_timeouts() {
     let transport = crate::TransportConfig {
-        write_timeout: straumr_time::Timeout::After(Duration::from_secs(17)),
+        write_timeout: straumr_base::time::Timeout::After(Duration::from_secs(17)),
         ..crate::TransportConfig::default()
     };
     let limits = StreamTimeouts::upgraded(&transport);
-    assert_eq!(limits.read, straumr_time::Timeout::After(MAX_WAIT));
+    assert_eq!(limits.read, straumr_base::time::Timeout::After(MAX_WAIT));
     assert_eq!(limits.write, transport.write_timeout);
 }
 
@@ -119,7 +119,7 @@ pub(crate) const PROBE_READS: usize = 16;
 /// Bytes that one read takes of input that nobody wants.
 pub(crate) const DISCARD_BLOCK: usize = 4096;
 /// The least that a wait takes which comes to nothing, or a thread would spin. It is less than
-/// the [`PACE`](straumr_time::sockets::PACE) of a bare socket, because here a wait can be over
+/// the [`PACE`](straumr_host::sockets::PACE) of a bare socket, because here a wait can be over
 /// early and for nothing with no fault of the stream: part of a TLS record has come, which nobody
 /// is told, or a stream of the application waits in shorter steps than it may.
 pub(crate) const PAUSE: Duration = Duration::from_millis(1);
@@ -283,7 +283,7 @@ fn settings_callback_docs() {
     let cfg = crate::blocking::Config::default();
     assert_eq!(
         cfg.worker_idle_timeout,
-        straumr_time::Timeout::After(DEFAULT_WORKER_IDLE_TIMEOUT)
+        straumr_base::time::Timeout::After(DEFAULT_WORKER_IDLE_TIMEOUT)
     );
     let n = cfg.admission.max_connections;
     let mb = cfg.collection_limit.0 >> 20;

@@ -9,6 +9,7 @@ use std::{
         atomic::{AtomicU64, Ordering::SeqCst},
     },
 };
+use straumr_base::time::Clock;
 use straumr_diagnostics::{EventSubject, Level};
 use straumr_server::model::{ServerConnection, ServerPhase};
 use straumr_server::telemetry::Event;
@@ -20,7 +21,6 @@ use straumr_server::{
 };
 use straumr_test_support::process_events;
 use straumr_test_support::{Peer, SkewedClock};
-use straumr_time::Clock;
 use straumr_tls::tls::Negotiated;
 use straumr_tls::{
     TlsStream,
@@ -107,7 +107,7 @@ fn start(kind: Kind, acceptor: Acceptor, clock: Option<Arc<dyn Clock>>) -> Serve
         Kind::Simple => {
             let mut config = blocking::Config::default();
             config.transport.clocks.monotonic = clock;
-            config.admission.handshake_timeout = straumr_time::Timeout::After(BEYOND);
+            config.admission.handshake_timeout = straumr_base::time::Timeout::After(BEYOND);
             let server = blocking::Server::from_listener(secure, config).unwrap();
             let server = server
                 .with_tls(acceptor)
@@ -129,7 +129,7 @@ fn start(kind: Kind, acceptor: Acceptor, clock: Option<Arc<dyn Clock>>) -> Serve
                 .tls(secure, acceptor);
             server.listener = straumr_server::ListenerId(FIRST);
             server.config.transport.clocks.monotonic = clock;
-            server.admission.handshake_timeout = straumr_time::Timeout::After(BEYOND);
+            server.admission.handshake_timeout = straumr_base::time::Timeout::After(BEYOND);
             let running = Running::serving(on_secure, server);
             let number = running.stop.stats().server();
             served(number, Some(on_plain), running.any())
@@ -138,7 +138,7 @@ fn start(kind: Kind, acceptor: Acceptor, clock: Option<Arc<dyn Clock>>) -> Serve
             let mut server = runtime::Server::new(app);
             server.listener = straumr_server::ListenerId(FIRST);
             server.config.transport.clocks.monotonic = clock;
-            server.admission.handshake_timeout = straumr_time::Timeout::After(BEYOND);
+            server.admission.handshake_timeout = straumr_base::time::Timeout::After(BEYOND);
             let number = server.stats().server();
             let running = Running::on_runtime(on_secure, move |stop| async move {
                 let [plain, secure] = [plain, secure].map(support::on_tokio);

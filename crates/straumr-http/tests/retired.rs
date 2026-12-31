@@ -12,6 +12,7 @@ use std::{
     thread,
     time::Duration,
 };
+use straumr_base::time::Timeout;
 use straumr_http::model::{
     HttpConnectionEnd as End, HttpFailure, HttpLimit, HttpRetiredProtocol,
     HttpRetirement as Retirement,
@@ -22,7 +23,6 @@ use straumr_http::{
     Protocol, ProtocolPolicy, Request, Target, Transport,
 };
 use straumr_test_support::{Peer, patience, read_head};
-use straumr_time::Timeout;
 
 static EVENTS: Mutex<Option<mpsc::Sender<Event>>> = Mutex::new(None);
 

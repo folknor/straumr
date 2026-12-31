@@ -5,7 +5,7 @@ use crate::{Phase, TransportConfig, failure::Failed, life::Life, time::Deadline}
 use std::io;
 use std::time::Duration;
 
-pub(crate) use straumr_time::WriteEnd;
+pub(crate) use straumr_host::WriteEnd;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Purpose {
@@ -32,7 +32,7 @@ impl Goodbye {
     /// How long the output has to end. With zero linger we still owe the peer
     /// a FIN or a TLS close_notify, and what a reply needs has the time of any other
     /// write of it.
-    fn time(self, cfg: &TransportConfig) -> straumr_time::Timeout {
+    fn time(self, cfg: &TransportConfig) -> straumr_base::time::Timeout {
         let linger = cfg.linger_timeout;
         let write = if linger.is_zero() || self.purpose == Purpose::CompleteReply {
             cfg.write_timeout
@@ -40,7 +40,7 @@ impl Goodbye {
             cfg.write_timeout.min(linger)
         };
         // Never quite over at once: the FIN itself takes no time.
-        write.max(straumr_time::Timeout::After(Duration::from_nanos(1)))
+        write.max(straumr_base::time::Timeout::After(Duration::from_nanos(1)))
     }
 }
 
@@ -63,9 +63,12 @@ pub(crate) trait Closes {
     fn has_input(&self, unread: bool) -> bool;
     /// Half-close the socket behind all output, in that `time` and that of the connection. Gives
     /// the start of it.
-    async fn finish(&mut self, time: straumr_time::Timeout) -> Transfer<straumr_time::Reading>;
+    async fn finish(
+        &mut self,
+        time: straumr_base::time::Timeout,
+    ) -> Transfer<straumr_base::time::Reading>;
     /// The same as far as there is room for it now.
-    async fn finish_now(&mut self, time: straumr_time::Timeout);
+    async fn finish_now(&mut self, time: straumr_base::time::Timeout);
     /// Read input that nobody wants.
     async fn skip(&mut self, buf: &mut [u8], end: Deadline) -> Transfer<usize>;
 }
@@ -195,7 +198,7 @@ mod tests {
         life: Option<Life>,
         calls: Vec<&'static str>,
         ends: Vec<Deadline>,
-        time: straumr_time::Timeout,
+        time: straumr_base::time::Timeout,
     }
     impl Script {
         fn call(&mut self, name: &'static str) {
@@ -221,13 +224,16 @@ mod tests {
         fn has_input(&self, unread: bool) -> bool {
             unread
         }
-        async fn finish(&mut self, time: straumr_time::Timeout) -> Transfer<straumr_time::Reading> {
+        async fn finish(
+            &mut self,
+            time: straumr_base::time::Timeout,
+        ) -> Transfer<straumr_base::time::Reading> {
             let start = self.clock.time();
             self.time = time;
             self.call("finish");
             (self.finish)().map(|()| start)
         }
-        async fn finish_now(&mut self, _: straumr_time::Timeout) {
+        async fn finish_now(&mut self, _: straumr_base::time::Timeout) {
             self.call("finish now");
         }
         async fn skip(&mut self, _: &mut [u8], end: Deadline) -> Transfer<usize> {
@@ -266,8 +272,8 @@ mod tests {
             wire.source.stop();
         }
         let mut cfg = TransportConfig {
-            linger_timeout: straumr_time::Timeout::After(SECOND * 5),
-            write_timeout: straumr_time::Timeout::After(SECOND * 9),
+            linger_timeout: straumr_base::time::Timeout::After(SECOND * 5),
+            write_timeout: straumr_base::time::Timeout::After(SECOND * 9),
             linger_bytes: 2,
             ..TransportConfig::default()
         };
@@ -353,7 +359,7 @@ mod tests {
             let mut wire = script(Place::Kept);
             let begun = wire.clock.time();
             assert!(run(&mut wire, goodbye).0.is_ok());
-            assert_eq!(wire.time, straumr_time::Timeout::After(SECOND * time));
+            assert_eq!(wire.time, straumr_base::time::Timeout::After(SECOND * time));
             assert_eq!(wire.ends, [Deadline::At(begun + SECOND * (start + 5))]);
         }
     }

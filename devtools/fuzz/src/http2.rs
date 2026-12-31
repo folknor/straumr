@@ -112,7 +112,7 @@ fn drive(
     marks: &mut Marks,
 ) -> bool {
     // It has to move, or no sample of the round trip can grow a window.
-    let mut now = straumr_time::Reading::system();
+    let mut now = straumr_base::time::Reading::system();
     let mut settled = false;
     let mut heard = Heard::default();
     for (action, mut piece) in pieces(data) {

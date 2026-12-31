@@ -89,7 +89,7 @@ fn the_drain_time_and_that_of_the_connection_end_it_all() {
                     setup.expire_after(MOMENT);
                 } else {
                     setup.config.transport.connection_timeout =
-                        straumr_time::Timeout::After(MOMENT);
+                        straumr_base::time::Timeout::After(MOMENT);
                     setup.config.transport.clocks.monotonic = Some(clock.handle());
                 }
             });
@@ -143,7 +143,7 @@ fn an_idle_connection_makes_room_and_says_so() {
         let clock = HandClock::new();
         let server = start_with(at, app(), |setup| {
             setup.admission.max_connections = 1;
-            setup.admission.admission_timeout = straumr_time::Timeout::After(BEYOND);
+            setup.admission.admission_timeout = straumr_base::time::Timeout::After(BEYOND);
             setup.config.transport.clocks.monotonic = Some(clock.handle());
         });
         let mut old = server.client();
@@ -188,14 +188,14 @@ fn a_quiet_client_is_dismissed_in_time() {
             let server = start_with(at, app(), |setup| {
                 let timeouts = &mut setup.config.exchange.head_timeouts;
                 timeouts.idle = Some(if asks {
-                    straumr_time::Timeout::After(MOMENT)
+                    straumr_base::time::Timeout::After(MOMENT)
                 } else {
-                    straumr_time::Timeout::After(BEYOND)
+                    straumr_base::time::Timeout::After(BEYOND)
                 });
                 timeouts.head = if asks {
-                    straumr_time::Timeout::After(BEYOND)
+                    straumr_base::time::Timeout::After(BEYOND)
                 } else {
-                    straumr_time::Timeout::After(MOMENT)
+                    straumr_base::time::Timeout::After(MOMENT)
                 };
                 setup.config.transport.clocks.monotonic = Some(clock.handle());
             });
@@ -319,7 +319,7 @@ fn the_end_of_a_connection_waits_for_no_work() {
             let (app, begun, dropped) = endless();
             let server = start_with(at, app, |setup| {
                 setup.config.on_disconnect = OnDisconnect::Ignore;
-                setup.config.transport.write_timeout = straumr_time::Timeout::After(MOMENT);
+                setup.config.transport.write_timeout = straumr_base::time::Timeout::After(MOMENT);
                 setup.expire_after(MOMENT);
             });
             // Only the socket holds anything up.
@@ -388,10 +388,10 @@ fn the_time_of_a_connection_hides_no_goodbye() {
             let clock = HandClock::new();
             let server = start_with(at, app(), |setup| {
                 setup.config.exchange.head_timeouts.idle =
-                    Some(straumr_time::Timeout::After(MOMENT / 3));
-                setup.config.transport.linger_timeout = straumr_time::Timeout::After(BEYOND);
+                    Some(straumr_base::time::Timeout::After(MOMENT / 3));
+                setup.config.transport.linger_timeout = straumr_base::time::Timeout::After(BEYOND);
                 setup.config.transport.connection_timeout =
-                    straumr_time::Timeout::After(MOMENT * 3);
+                    straumr_base::time::Timeout::After(MOMENT * 3);
                 setup.config.transport.clocks.monotonic = Some(clock.handle());
             });
             let mut client = server.client();
@@ -436,10 +436,11 @@ fn the_time_of_a_connection_is_up_while_nothing_is_asked() {
             let clock = HandClock::new();
             let server = start_with(at, app(), |setup| {
                 setup.config.exchange.head_timeouts = straumr_server::HeadTimeouts {
-                    head: straumr_time::Timeout::Off,
+                    head: straumr_base::time::Timeout::Off,
                     idle: None,
                 };
-                setup.config.transport.connection_timeout = straumr_time::Timeout::After(MOMENT);
+                setup.config.transport.connection_timeout =
+                    straumr_base::time::Timeout::After(MOMENT);
                 setup.config.transport.clocks.monotonic = Some(clock.handle());
             });
             let mut stream = if http2 {
@@ -498,7 +499,7 @@ fn the_time_of_a_connection_is_up_while_nothing_is_asked() {
 fn a_connection_that_has_failed_does_not_fail_again_as_it_closes() {
     everywhere(|at| {
         let server = start_with(at, app(), |setup| {
-            setup.config.transport.linger_timeout = straumr_time::Timeout::After(MOMENT);
+            setup.config.transport.linger_timeout = straumr_base::time::Timeout::After(MOMENT);
         });
         let mut client = server.client();
         let get = client.get("/");
@@ -525,8 +526,9 @@ fn the_time_of_a_connection_hides_no_broken_rule() {
     everywhere(|at| {
         let clock = HandClock::new();
         let server = start_with(at, app(), |setup| {
-            setup.config.transport.write_timeout = straumr_time::Timeout::After(BEYOND);
-            setup.config.transport.connection_timeout = straumr_time::Timeout::After(MOMENT * 3);
+            setup.config.transport.write_timeout = straumr_base::time::Timeout::After(BEYOND);
+            setup.config.transport.connection_timeout =
+                straumr_base::time::Timeout::After(MOMENT * 3);
             setup.config.transport.clocks.monotonic = Some(clock.handle());
         });
         let wide = conn::Config::default()
@@ -567,9 +569,9 @@ fn whoever_drives_a_stream_hears_why_it_ended() {
     let mut config = Config::default();
     let clock = HandClock::new();
     config.http2.as_mut().unwrap().prior_knowledge = true;
-    config.transport.connection_timeout = straumr_time::Timeout::After(MOMENT * 2);
+    config.transport.connection_timeout = straumr_base::time::Timeout::After(MOMENT * 2);
     config.transport.clocks.monotonic = Some(clock.handle());
-    config.transport.linger_timeout = straumr_time::Timeout::After(Duration::ZERO);
+    config.transport.linger_timeout = straumr_base::time::Timeout::After(Duration::ZERO);
     let listener = TcpListener::loopback();
     let addr = listener.local_addr().unwrap();
     let client = thread::spawn(move || {
@@ -614,9 +616,9 @@ fn a_client_that_says_goodbye_is_not_late() {
         let clock = HandClock::new();
         let server = start_with(at, app(), |setup| {
             setup.config.exchange.head_timeouts.idle =
-                Some(straumr_time::Timeout::After(MOMENT / 3));
-            setup.config.transport.linger_timeout = straumr_time::Timeout::After(MOMENT);
-            setup.config.transport.write_timeout = straumr_time::Timeout::After(MOMENT * 2);
+                Some(straumr_base::time::Timeout::After(MOMENT / 3));
+            setup.config.transport.linger_timeout = straumr_base::time::Timeout::After(MOMENT);
+            setup.config.transport.write_timeout = straumr_base::time::Timeout::After(MOMENT * 2);
             setup.config.transport.clocks.monotonic = Some(clock.handle());
         });
         let mut client = server.client();
@@ -650,10 +652,11 @@ fn a_stop_waits_only_so_long_for_a_client_that_does_not_answer() {
             let clock = HandClock::new();
             let server = start_with(at, app(), |setup| {
                 setup.config.exchange.head_timeouts.idle =
-                    Some(straumr_time::Timeout::After(BEYOND));
+                    Some(straumr_base::time::Timeout::After(BEYOND));
                 setup.config.transport.linger_timeout =
-                    straumr_time::Timeout::After(MOMENT * linger);
-                setup.config.transport.write_timeout = straumr_time::Timeout::After(MOMENT * write);
+                    straumr_base::time::Timeout::After(MOMENT * linger);
+                setup.config.transport.write_timeout =
+                    straumr_base::time::Timeout::After(MOMENT * write);
                 setup.config.transport.clocks.monotonic = Some(clock.handle());
             });
             let mut client = server.client();
@@ -707,7 +710,7 @@ fn a_tokio_server_that_is_done_has_no_handler_left() {
         let addr = listener.local_addr().unwrap();
         let mut server = runtime::Server::new(app);
         server.config.http2.as_mut().unwrap().prior_knowledge = true;
-        server.admission.drain_timeout = straumr_time::Timeout::After(MOMENT);
+        server.admission.drain_timeout = straumr_base::time::Timeout::After(MOMENT);
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let serving = tokio::spawn(server.tcp(listener, async { drop(stopped.await) }));
         let client = tokio::task::spawn_blocking(move || {
@@ -751,7 +754,7 @@ fn a_half_close_under_end_reply_leaves_each_handler_its_answer() {
         }
         let server = start_with((kind, false), app, |setup| {
             setup.config.on_disconnect = OnDisconnect::EndReply;
-            setup.config.silence = straumr_time::Timeout::Off;
+            setup.config.silence = straumr_base::time::Timeout::Off;
         });
         let socket = Peer::loopback(server.addr);
         let peer = Box::new(socket.try_clone().unwrap());

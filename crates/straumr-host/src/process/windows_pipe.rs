@@ -14,7 +14,7 @@ impl ProcessStderr {
         Self(File::from(std::os::windows::io::OwnedHandle::from(stderr)))
     }
 
-    #[cfg(any(feature = "tokio", test))]
+    #[cfg(any(feature = "tokio-process", test))]
     pub fn pair() -> io::Result<(Self, io::PipeWriter)> {
         let (reader, writer) = io::pipe()?;
         let file = File::from(std::os::windows::io::OwnedHandle::from(reader));

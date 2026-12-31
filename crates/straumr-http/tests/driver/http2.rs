@@ -155,7 +155,7 @@ fn driver_h2_total_deadline_keeps_the_assigned_stream() {
         let client = BlockingClient::try_new(Config {
             clock: Some(clock.handle()),
             protocol: ProtocolPolicy::Http2PriorKnowledgeOnHttp,
-            total_timeout: straumr_time::Timeout::After(T * 2),
+            total_timeout: straumr_base::time::Timeout::After(T * 2),
             ..setup()
         })
         .unwrap();
@@ -205,8 +205,8 @@ fn driver_h2_ping_timeout() {
     let c = BlockingClient::try_new(Config {
         protocol: ProtocolPolicy::Http2PriorKnowledgeOnHttp,
         clock: Some(clock),
-        ping_timeout: straumr_time::Timeout::After(NonZeroDuration::new(T).unwrap()),
-        ping_interval: straumr_time::Timeout::After(NonZeroDuration::new(T).unwrap()),
+        ping_timeout: straumr_base::time::Timeout::After(NonZeroDuration::new(T).unwrap()),
+        ping_interval: straumr_base::time::Timeout::After(NonZeroDuration::new(T).unwrap()),
         ..setup()
     })
     .unwrap();

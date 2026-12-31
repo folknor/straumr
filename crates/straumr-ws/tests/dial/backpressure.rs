@@ -7,7 +7,7 @@ struct Choked {
     full: io::ErrorKind,
 }
 
-impl straumr_time::BoundedIo for Choked {
+impl straumr_host::BoundedIo for Choked {
     fn bounded(&self) -> bool {
         false
     }
@@ -56,8 +56,8 @@ fn choked(addr: SocketAddr, full: io::ErrorKind) -> blocking::WebSocket<TlsStrea
         "localhost",
         "/",
         &hs,
-        &straumr_time::Cutoff::from_engine(
-            std::sync::Arc::clone(straumr_time::SystemClock::shared()),
+        &straumr_base::time::Cutoff::from_engine(
+            std::sync::Arc::clone(straumr_host::SystemClock::shared()),
             never,
         ),
     )
@@ -186,7 +186,7 @@ fn test_a_dialled_read_sends_what_is_stuck() {
             .with_address(server.address());
         let (mut ws, _) = blocking::dial(&url, &request(), &dialer).unwrap();
         ws.get_mut()
-            .set_write_timeout(straumr_time::Timeout::After(SHORT));
+            .set_write_timeout(straumr_base::time::Timeout::After(SHORT));
         let mut sent = 1;
         while ws.send_binary(&vec![7; BLOCK]).is_ok() {
             sent += 1;

@@ -1,5 +1,5 @@
 use super::*;
-use straumr_time::Timeout;
+use straumr_base::time::Timeout;
 
 /// The pump was held up for as long as the peer may take, by a blocked
 /// runtime for example. What the peer did in time counts.

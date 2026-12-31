@@ -51,7 +51,7 @@ impl Plan {
 
 #[test]
 fn an_outer_bound_wins_only_after_configured_and_given_ties() {
-    let end = Deadline::At(crate::Reading::system());
+    let end = Deadline::At(straumr_base::time::Reading::system());
     let outer = straumr_base::ids::WaitId::next();
     let inner = straumr_base::ids::WaitId::next();
     for (given, transport, owner) in [

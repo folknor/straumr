@@ -205,7 +205,7 @@ fn start_error(source: &Source) -> Error {
 }
 
 impl Session {
-    pub fn new(timeout: straumr_time::Timeout, source: &Source) -> Result<Self> {
+    pub fn new(timeout: straumr_base::time::Timeout, source: &Source) -> Result<Self> {
         let agent = wide("straumr-proxy");
         // SAFETY: `agent` outlives the call and the null pointers are what
         // this access type asks for.
@@ -225,8 +225,8 @@ impl Session {
         // Zero is no limit to WinHTTP, so it stands for one that is off and
         // never for one that is short.
         let ms = match timeout {
-            straumr_time::Timeout::Off => 0,
-            straumr_time::Timeout::After(timeout) => {
+            straumr_base::time::Timeout::Off => 0,
+            straumr_base::time::Timeout::After(timeout) => {
                 let ms = timeout.as_nanos().div_ceil(1_000_000).max(1);
                 i32::try_from(ms).unwrap_or(i32::MAX)
             }
@@ -244,7 +244,7 @@ impl Session {
         source: &Source,
         target: &Target,
         auto_logon: bool,
-        budget: &straumr_time::Cutoff,
+        budget: &straumr_base::time::Cutoff,
     ) -> Result<Pac> {
         let url = match source {
             Source::Location(url) => Some(straumr_base::wipe::Zeroizing::new(wide(url))),

@@ -13,10 +13,10 @@ use crate::{
     socket::DialError,
 };
 use std::{io, sync::Arc, task::Poll, time::Duration};
+use straumr_base::time::Cutoff;
+use straumr_base::time::{Reading, Remaining};
 use straumr_diagnostics::report;
 use straumr_http::socket::{Coverage, known_host};
-use straumr_time::Cutoff;
-use straumr_time::{Reading, Remaining};
 
 pub(crate) struct Plan {
     pub end: Cutoff,
@@ -32,11 +32,11 @@ pub(super) fn divisor(count: usize) -> std::num::NonZeroU32 {
 
 #[derive(Clone, Copy)]
 pub(super) struct Share {
-    pub end: straumr_time::Deadline,
+    pub end: straumr_base::time::Deadline,
     pub beyond: Duration,
 }
 impl Share {
-    pub fn at(limit: straumr_time::Deadline, now: Reading, count: usize) -> Self {
+    pub fn at(limit: straumr_base::time::Deadline, now: Reading, count: usize) -> Self {
         Self::between(
             limit,
             limit.share(now, divisor(count)).expect("one attempt clock"),
@@ -45,8 +45,8 @@ impl Share {
     }
 
     pub fn between(
-        limit: straumr_time::Deadline,
-        end: straumr_time::Deadline,
+        limit: straumr_base::time::Deadline,
+        end: straumr_base::time::Deadline,
         now: Reading,
     ) -> Self {
         Self {
@@ -498,8 +498,8 @@ impl Attempt {
                 .lock()
                 .waiting
                 .early
-                .map_or(straumr_time::Deadline::Never, |cut| cut.end);
-            if let straumr_time::Deadline::At(early) = early {
+                .map_or(straumr_base::time::Deadline::Never, |cut| cut.end);
+            if let straumr_base::time::Deadline::At(early) = early {
                 last.set(early.into());
                 if last.poll(cx).is_ready() {
                     // However late this is.
@@ -525,13 +525,13 @@ impl Attempt {
             .lock()
             .waiting
             .early
-            .map_or(straumr_time::Deadline::Never, |cut| cut.end);
-        if let straumr_time::Deadline::At(early) = early
+            .map_or(straumr_base::time::Deadline::Never, |cut| cut.end);
+        if let straumr_base::time::Deadline::At(early) = early
             && matches!(
                 done,
                 Ended::Reached(_) | Ended::Failed(Judged(Error::Timeout { .. }, ..))
             )
-            && early <= straumr_time::now(self.plan.end.clock().as_ref())
+            && early <= straumr_base::time::now(self.plan.end.clock().as_ref())
         {
             return Ended::Failed(self.given_up(early));
         }
@@ -632,7 +632,7 @@ impl AttemptProgress {
 mod tests {
     #[test]
     fn shares_keep_the_remainder_and_never_extend_an_expired_budget() {
-        use straumr_time::Deadline;
+        use straumr_base::time::Deadline;
         let now = Reading::system();
         let end = Deadline::At(now + Duration::from_nanos(11));
         for (n, part) in [(2, 5), (3, 3), (usize::MAX, 0)] {
@@ -652,7 +652,7 @@ mod tests {
     #[test]
     fn a_tls_reply_cannot_become_plain_readiness() {
         let mark = attempt_until(Cutoff::after(
-            Arc::new(straumr_time::SystemClock),
+            Arc::new(straumr_host::SystemClock),
             Duration::ZERO,
         ));
         for next in [Reach::TlsAnswered, Reach::ProxyReady, Reach::Dialing] {
@@ -665,7 +665,7 @@ mod tests {
         *,
     };
     use futures_lite::future;
-    use straumr_time::Clock;
+    use straumr_base::time::Clock;
 
     fn attempt_until(end: Cutoff) -> Attempt {
         Attempt::new(
@@ -716,14 +716,14 @@ mod tests {
     /// What is named is the last step that began in time, not one that could not.
     #[test]
     fn the_step_that_took_the_time_is_named() {
-        let clock: Arc<dyn Clock> = Arc::new(straumr_time::SystemClock);
+        let clock: Arc<dyn Clock> = Arc::new(straumr_host::SystemClock);
         let step = |error| match error {
             Error::Timeout { step, .. } => step,
             error => panic!("{error:?}"),
         };
         let mut attempt = attempt_until(Cutoff::after(
             Arc::clone(&clock),
-            straumr_time::Timeout::Off,
+            straumr_base::time::Timeout::Off,
         ));
         attempt.start(RouteStep::ProxyTls).unwrap();
         attempt.plan.end = Cutoff::after(clock, Duration::ZERO);
@@ -849,7 +849,7 @@ mod tests {
     /// tried and says nothing about the proxy. A local failure outweighs it.
     #[test]
     fn a_partial_dial_is_no_evidence_against_the_proxy() {
-        let clock = Arc::new(straumr_time::SystemClock);
+        let clock = Arc::new(straumr_host::SystemClock);
         let attempt = Arc::new(attempt_until(Cutoff::after(clock, Duration::from_secs(60))));
         let waits = |wait: Option<Coverage>| match wait {
             Some(coverage) => attempt.peer(coverage, Remaining::Unlimited),
@@ -923,7 +923,7 @@ mod tests {
     #[test]
     fn reconnect_cannot_erase_an_answer() {
         let progress = attempt_until(Cutoff::after(
-            Arc::new(straumr_time::SystemClock),
+            Arc::new(straumr_host::SystemClock),
             Duration::ZERO,
         ));
         assert_eq!(progress.reached(), Reach::NotStarted);

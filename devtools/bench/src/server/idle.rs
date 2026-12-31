@@ -155,7 +155,7 @@ impl Plan {
         Admission {
             max_connections: self.places(),
             // Longer than the clients have for the replies that a stop releases.
-            drain_timeout: straumr_time::Timeout::After(step_limit() * 2),
+            drain_timeout: straumr_base::time::Timeout::After(step_limit() * 2),
             ..Admission::default()
         }
     }
@@ -383,14 +383,14 @@ fn session(shared: &Arc<Shared>) -> Reply {
 fn web_config(plan: Plan) -> Config {
     let mut config = Config::default();
     config.exchange.head_timeouts = patient();
-    config.transport.write_timeout = straumr_time::Timeout::After(DAY);
+    config.transport.write_timeout = straumr_base::time::Timeout::After(DAY);
     config.http2 = Some(Http2::default().with_prior_knowledge(plan.h2));
     config
 }
 fn patient() -> HeadTimeouts {
     HeadTimeouts {
-        head: straumr_time::Timeout::After(DAY),
-        idle: Some(straumr_time::Timeout::After(DAY)),
+        head: straumr_base::time::Timeout::After(DAY),
+        idle: Some(straumr_base::time::Timeout::After(DAY)),
     }
 }
 
@@ -439,7 +439,7 @@ impl Running {
         let mut server = blocking::Server::new(app(plan, shared));
         server.config = web_config(plan);
         server.admission = plan.admission();
-        server.worker_idle_timeout = straumr_time::Timeout::After(WORKER_IDLE);
+        server.worker_idle_timeout = straumr_base::time::Timeout::After(WORKER_IDLE);
         let server = match door {
             Door::Tcp(listener) => server.tcp(listener),
             Door::Unix(listener) => server.unix(listener),
@@ -453,7 +453,7 @@ impl Running {
         let mut server = runtime::Server::new(app(plan, shared));
         server.config = web_config(plan);
         server.admission = plan.admission();
-        server.worker_idle_timeout = straumr_time::Timeout::After(WORKER_IDLE);
+        server.worker_idle_timeout = straumr_base::time::Timeout::After(WORKER_IDLE);
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
         let runtime = crate::runtime::current().enable_all().build()?;
         let serve = async move {
@@ -492,7 +492,7 @@ impl Running {
             ..callback::Config::default()
         };
         config.exchange.head_timeouts = patient();
-        config.transport.write_timeout = straumr_time::Timeout::After(DAY);
+        config.transport.write_timeout = straumr_base::time::Timeout::After(DAY);
         let server = callback::Server::from_listener(listener, config)?;
         let handle = server.shutdown_handle();
         let shared = Arc::clone(shared);

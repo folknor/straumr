@@ -90,8 +90,8 @@ impl CountingClock {
 }
 
 impl Clock for CountingClock {
-    fn base(&self) -> straumr_time::TimeBase {
-        straumr_time::TimeBase::System
+    fn base(&self) -> straumr_base::time::TimeBase {
+        straumr_base::time::TimeBase::System
     }
     fn now(&self) -> Instant {
         self.timers.reads.fetch_add(1, Relaxed);

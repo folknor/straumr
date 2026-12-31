@@ -43,7 +43,7 @@ struct Broken<'a> {
     reads: Arc<AtomicUsize>,
 }
 
-impl straumr_time::BoundedIo for Broken<'_> {
+impl straumr_host::BoundedIo for Broken<'_> {
     fn bounded(&self) -> bool {
         false
     }
@@ -234,8 +234,8 @@ fn connect(fault: Fault<'_>, input: Result<&'static [u8], Fault<'_>>) -> Vec<(Er
             "a.example",
             "/",
             &handshake,
-            &straumr_time::Cutoff::from_engine(
-                std::sync::Arc::clone(straumr_time::SystemClock::shared()),
+            &straumr_base::time::Cutoff::from_engine(
+                std::sync::Arc::clone(straumr_host::SystemClock::shared()),
                 straumr_ws::Deadline::Never,
             ),
         )
@@ -434,8 +434,8 @@ fn a_failure_of_tls_has_the_kind_of_no_broken_connection() {
             "localhost",
             "/",
             &handshake,
-            &straumr_time::Cutoff::from_engine(
-                std::sync::Arc::clone(straumr_time::SystemClock::shared()),
+            &straumr_base::time::Cutoff::from_engine(
+                std::sync::Arc::clone(straumr_host::SystemClock::shared()),
                 straumr_ws::Deadline::Never,
             ),
         )

@@ -1,10 +1,10 @@
 //! The clocks the drivers run on when they are given none.
 use crate::Driver;
 use std::sync::Arc;
-use straumr_time::Clock;
+use straumr_base::time::Clock;
 
 impl Driver {
-    /// The driver's own clock: [`SystemClock`](straumr_time::SystemClock), or that of the Tokio
+    /// The driver's own clock: [`SystemClock`](straumr_host::SystemClock), or that of the Tokio
     /// runtime this is called in.
     ///
     /// # Panics
@@ -19,7 +19,7 @@ impl Driver {
     pub fn try_clock(self) -> Option<Arc<dyn Clock>> {
         Some(match self {
             #[cfg(feature = "blocking")]
-            Self::Blocking => Arc::clone(straumr_time::SystemClock::shared()),
+            Self::Blocking => Arc::clone(straumr_host::SystemClock::shared()),
             #[cfg(feature = "tokio")]
             Self::Tokio => runtime_clock(&tokio::runtime::Handle::try_current().ok()?)?,
         })
@@ -29,7 +29,7 @@ impl Driver {
 #[cfg(feature = "tokio")]
 pub(crate) fn runtime_clock(runtime: &tokio::runtime::Handle) -> Option<Arc<dyn Clock>> {
     Some(Arc::new(
-        straumr_time::TokioClock::try_new(runtime.clone()).ok()?,
+        straumr_host::TokioClock::try_new(runtime.clone()).ok()?,
     ))
 }
 
@@ -47,8 +47,8 @@ fn pausable_runtime_clocks_keep_distinct_identities() {
     let (one, two) = (runtime(), runtime());
     let first = one.block_on(async { Driver::Tokio.clock() });
     let second = two.block_on(async { Driver::Tokio.clock() });
-    assert!(!straumr_time::same_time(&first, &second));
-    assert!(straumr_time::same_time(
+    assert!(!straumr_base::time::same_time(&first, &second));
+    assert!(straumr_base::time::same_time(
         &first,
         &runtime_clock(one.handle()).unwrap()
     ));

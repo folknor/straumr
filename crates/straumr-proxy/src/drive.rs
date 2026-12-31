@@ -7,7 +7,7 @@ use std::{
     io::{self, Read, Write},
     task::{Poll, ready},
 };
-use straumr_time::{Retry, Way, blocking_retry};
+use straumr_host::{Retry, Way, blocking_retry};
 
 /// Where a driver stopped. Only [`Open`](Self::Open) is a tunnel. Closed on
 /// purpose, as [`Step`] is: whoever drives has to deal with every one.
@@ -150,7 +150,7 @@ impl<S: Read + Write> Line<Error> for Plain<&mut S> {
 /// this one stopped. A write or flush signals a timeout with `WouldBlock` alone, as a
 /// [`TlsStream`](straumr_tls::TlsStream) does, and its `output_owed` tells whether it
 /// waits to write while it is read from. If the stream defers any of these operations
-/// ([`straumr_time::is_deferred`]), `drive` also returns [`Progress::NotReady`]. Resume
+/// ([`straumr_host::is_deferred`]), `drive` also returns [`Progress::NotReady`]. Resume
 /// on a later turn. Every other error except an interruption ends the handshake. On Unix that
 /// includes a `TimedOut` of the system itself, which has given the connection up.
 ///
@@ -186,7 +186,7 @@ fn a_deferred_operation_returns_control_and_keeps_its_step() {
     impl Write for Stream {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
             match self.next_attempt() {
-                1 => Err(straumr_time::deferred()),
+                1 => Err(straumr_host::deferred()),
                 2 => Ok(bytes.len()),
                 _ => panic!("repeated a completed write"),
             }
@@ -194,7 +194,7 @@ fn a_deferred_operation_returns_control_and_keeps_its_step() {
 
         fn flush(&mut self) -> io::Result<()> {
             match self.next_attempt() {
-                3 => Err(straumr_time::deferred()),
+                3 => Err(straumr_host::deferred()),
                 4 => Ok(()),
                 _ => panic!("flush out of turn"),
             }
@@ -204,7 +204,7 @@ fn a_deferred_operation_returns_control_and_keeps_its_step() {
     impl Read for Stream {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
             match self.next_attempt() {
-                5 => Err(straumr_time::deferred()),
+                5 => Err(straumr_host::deferred()),
                 6.. => self.reply.read(buf),
                 _ => panic!("read out of turn"),
             }
@@ -221,7 +221,7 @@ fn a_deferred_operation_returns_control_and_keeps_its_step() {
     for attempt in [1, 3, 5] {
         assert!(matches!(
             drive(&mut stream, &mut handshake),
-            Ok(Progress::NotReady(e)) if straumr_time::is_deferred(&e)
+            Ok(Progress::NotReady(e)) if straumr_host::is_deferred(&e)
         ));
         assert_eq!(stream.attempt, attempt);
     }
@@ -235,7 +235,7 @@ fn a_deferred_operation_returns_control_and_keeps_its_step() {
 fn other_errors_and_write_timeouts_still_end_the_handshake() {
     for error in [
         io::ErrorKind::Other.into(),
-        io::Error::other(straumr_time::deferred()),
+        io::Error::other(straumr_host::deferred()),
         io::ErrorKind::TimedOut.into(),
     ] {
         let mut error = Some(error);

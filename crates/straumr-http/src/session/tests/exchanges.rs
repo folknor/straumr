@@ -6,16 +6,24 @@ fn retirement_blocks_reservations_and_preserves_the_first_reason() {
         let (entry, reservation, _line) =
             Entry::open(connection(), Protocol::Http1, 3, Some(reason), None);
         let cap = entry.capacity();
-        assert!(entry.reserve(straumr_time::Reading::system()).is_none());
+        assert!(
+            entry
+                .reserve(straumr_base::time::Reading::system())
+                .is_none()
+        );
         // Looking at an empty queue does not use up the one request.
         assert!(matches!(
-            cap.next(straumr_time::Reading::system(), Ready::Anybody),
+            cap.next(straumr_base::time::Reading::system(), Ready::Anybody),
             Next::Idle
         ));
         assert!(!cap.drained() && !cap.leaving() && entry.busy());
         drop(reservation);
         assert!(cap.drained() && cap.leaving() && !entry.busy());
-        assert!(entry.reserve(straumr_time::Reading::system()).is_none());
+        assert!(
+            entry
+                .reserve(straumr_base::time::Reading::system())
+                .is_none()
+        );
         cap.drain(Retirement::Http1NonPersistent);
         let closed = cap.close(None).unwrap();
         assert_eq!(closed.end, Some(HttpConnectionEnd::Retired(reason.into())));
@@ -23,9 +31,17 @@ fn retirement_blocks_reservations_and_preserves_the_first_reason() {
     }
     let (entry, reservation, _line) = Entry::open(connection(), Protocol::Http1, 2, None, None);
     let cap = entry.capacity();
-    assert!(entry.reserve(straumr_time::Reading::system()).is_some());
+    assert!(
+        entry
+            .reserve(straumr_base::time::Reading::system())
+            .is_some()
+    );
     cap.drain(Retirement::GoAway);
-    assert!(entry.reserve(straumr_time::Reading::system()).is_none());
+    assert!(
+        entry
+            .reserve(straumr_base::time::Reading::system())
+            .is_none()
+    );
     assert!(cap.drained() && !cap.leaving(), "a request is on its way");
     drop(reservation);
     assert!(cap.leaving());
@@ -86,7 +102,7 @@ fn excess() -> (Entry, Line, Permits) {
 fn an_excess_connection_stays_for_a_moment_after_each_use() {
     let (entry, _line, _room) = excess();
     let (cap, idle) = (entry.capacity(), IDLE);
-    let mut now = straumr_time::Reading::system();
+    let mut now = straumr_base::time::Reading::system();
     for _ in 0..3 {
         assert_eq!(
             cap.expire(now, idle),
@@ -115,7 +131,7 @@ fn a_permit_that_came_back_keeps_an_excess_connection() {
     for asked in [false, true] {
         let (entry, _line, room) = excess();
         let (cap, idle) = (entry.capacity(), IDLE);
-        let now = straumr_time::Reading::system();
+        let now = straumr_base::time::Reading::system();
         cap.expire(now, idle);
         room.set_available(1);
         let late = now + EXCESS_TIME;
@@ -190,7 +206,7 @@ fn the_connection_is_free_before_its_reader_sees_the_end() {
 #[test]
 fn the_connection_is_free_before_a_head_without_content_is_told() {
     fn check<E: Engine>(
-        engine: impl FnOnce(&SessionConfig, ClientConnection, straumr_time::Reading) -> E,
+        engine: impl FnOnce(&SessionConfig, ClientConnection, straumr_base::time::Reading) -> E,
         responses: &[&[u8]],
     ) {
         let (mut w, mut reservation) = wired(engine);
@@ -449,7 +465,7 @@ fn a_reader_that_panics_fails_its_own_request() {
     assert_eq!(evidence(&other).dispatch, Dispatch::Sent);
     assert_eq!(asked.load(SeqCst), 1);
 
-    let (mut p, mut call) = pumped(h1, straumr_time::Timeout::Off, panics());
+    let (mut p, mut call) = pumped(h1, straumr_base::time::Timeout::Off, panics());
     p.run();
     assert!(p.done);
     assert_eq!(call.refusal(), ErrorKind::RequestBody);

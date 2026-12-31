@@ -144,12 +144,12 @@ pub fn terminal_timeout(kind: ErrorKind) -> Option<ErrorKind> {
 /// ```
 /// use std::{error::Error, io};
 ///
-/// let over = straumr_time::over(io::ErrorKind::TimedOut.into());
+/// let over = straumr_host::over(io::ErrorKind::TimedOut.into());
 /// assert_eq!(over.kind(), io::ErrorKind::ConnectionAborted);
 /// let original = over.source().unwrap().downcast_ref::<io::Error>();
 /// assert_eq!(original.unwrap().kind(), io::ErrorKind::TimedOut);
 ///
-/// let reset = straumr_time::over(io::ErrorKind::ConnectionReset.into());
+/// let reset = straumr_host::over(io::ErrorKind::ConnectionReset.into());
 /// assert_eq!(reset.kind(), io::ErrorKind::ConnectionReset);
 /// ```
 #[must_use]
@@ -166,9 +166,9 @@ pub fn over(error: io::Error) -> io::Error {
 /// ```
 /// use std::io::{Error, ErrorKind};
 ///
-/// let over = straumr_time::over(ErrorKind::TimedOut.into());
-/// assert_eq!(straumr_time::ended_by(&over).unwrap().kind(), ErrorKind::TimedOut);
-/// assert!(straumr_time::ended_by(&Error::other(over)).is_none(), "not further down");
+/// let over = straumr_host::over(ErrorKind::TimedOut.into());
+/// assert_eq!(straumr_host::ended_by(&over).unwrap().kind(), ErrorKind::TimedOut);
+/// assert!(straumr_host::ended_by(&Error::other(over)).is_none(), "not further down");
 /// ```
 #[must_use]
 pub fn ended_by(error: &io::Error) -> Option<&io::Error> {

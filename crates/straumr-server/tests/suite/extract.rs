@@ -754,7 +754,10 @@ fn synchronous_arguments_are_made_where_the_handler_runs() {
         assert_eq!(thread.0, std::thread::current().id());
         Json(n)
     };
-    let few = Concurrency::new(1).queue(1, straumr_time::Timeout::After(Duration::from_secs(5)));
+    let few = Concurrency::new(1).queue(
+        1,
+        straumr_base::time::Timeout::After(Duration::from_secs(5)),
+    );
     let mut app = App::default();
     app.blocking_route(
         Method::POST,
@@ -934,7 +937,10 @@ fn automatic_collection_obeys_the_tighter_route_even_across_apps() {
         }),
     )
     .collection_limits(limits);
-    let few = Concurrency::new(1).queue(1, straumr_time::Timeout::After(Duration::from_secs(5)));
+    let few = Concurrency::new(1).queue(
+        1,
+        straumr_base::time::Timeout::After(Duration::from_secs(5)),
+    );
     app.collected_route(Method::POST, "/collect", LIMIT, &few, |_, _| {
         FinalStatus::OK
     })

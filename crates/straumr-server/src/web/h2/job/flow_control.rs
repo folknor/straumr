@@ -5,7 +5,7 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
     task::Waker,
 };
-use straumr_time::Timeout;
+use straumr_base::time::Timeout;
 
 fn get() -> straumr_http_core::h2::conn::ReplyTo {
     use straumr_http_core::h2::conn::{AfterHeaders, ClientConn, ServerConn};

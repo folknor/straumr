@@ -13,9 +13,9 @@ use std::{
     task::{Context, Poll, Wake, Waker},
     time::Duration,
 };
+use straumr_base::time::Cutoff;
 use straumr_test_support::{HandClock, Supervised, with_peers};
 use straumr_test_tls::ServerCertificate;
-use straumr_time::Cutoff;
 use straumr_tls::{
     TlsStream,
     tls::{ClientConfig, ClientPolicy, Connection, ServerConfig, ServerPolicy, Trust},
@@ -514,7 +514,7 @@ impl<S: futures_lite::AsyncRead + Unpin> futures_lite::AsyncRead for Held<S> {
             return if self.bare {
                 cut
             } else {
-                straumr_time::poll_again(cut, cx)
+                straumr_host::poll_again(cut, cx)
             };
         }
         Pin::new(&mut self.io).poll_read(cx, buf)

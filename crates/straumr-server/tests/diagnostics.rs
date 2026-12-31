@@ -238,7 +238,7 @@ fn run_a_channel_that_is_full_is_told_to_the_diagnostics() {
         peer.write_all(GET).unwrap();
         // Closed or reset, and in any case over.
         let _end = peer.read_to_end(&mut Vec::new());
-        assert_eq!(stop.wait(straumr_time::Timeout::After(patience())), 0);
+        assert_eq!(stop.wait(straumr_base::time::Timeout::After(patience())), 0);
     }
     assert_eq!(stop.stats().dropped_events(), 5);
     let server = stop.stats().server();
@@ -408,9 +408,9 @@ fn run_a_clock_that_fails_is_no_failure_of_the_acceptor() {
         "the acceptor never consulted the clock"
     );
     // A known event proves the listener is live even when no age can be reported.
-    straumr_diagnostics::emit(straumr_time::telemetry::Event::TimerFallback);
+    straumr_diagnostics::emit(straumr_host::telemetry::Event::TimerFallback);
     assert_eq!(
         process_events::take(),
-        [straumr_time::telemetry::Event::TimerFallback]
+        [straumr_host::telemetry::Event::TimerFallback]
     );
 }

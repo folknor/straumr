@@ -91,13 +91,13 @@ fn a_half_close_differs_from_a_lost_socket() {
         ErrorKind::NotConnected,
         ErrorKind::ConnectionReset,
     ] {
-        assert!(straumr_time::departed(&kind.into()));
+        assert!(straumr_host::departed(&kind.into()));
     }
-    assert!(!straumr_time::departed(
+    assert!(!straumr_host::departed(
         &ErrorKind::ConnectionAborted.into()
     ));
-    assert!(!straumr_time::departed(&ErrorKind::UnexpectedEof.into()));
-    assert!(!straumr_time::departed(&ErrorKind::TimedOut.into()));
+    assert!(!straumr_host::departed(&ErrorKind::UnexpectedEof.into()));
+    assert!(!straumr_host::departed(&ErrorKind::TimedOut.into()));
 }
 
 /// An application can return the very error it received from another server.
@@ -178,7 +178,7 @@ fn neither_a_timeout_nor_this_servers_own_end_is_a_departure() {
     }
     assert_eq!(leaves(UnexpectedEof.into()), Some(ConnectionAborted));
     for kind in [TimedOut, WouldBlock] {
-        let over = || straumr_time::over(kind.into());
+        let over = || straumr_host::over(kind.into());
         assert_eq!(over().kind(), ConnectionAborted);
         assert_eq!(
             goodbye(Err(over().into())).unwrap_err().cause,
@@ -435,7 +435,7 @@ fn a_shared_error_says_what_happened() {
     let cut = Failed::from(Halt::CalledBack).record().restore();
     assert!(cut.cut_short() && cut.departure().is_none());
 
-    let over = |error| shared(straumr_time::over(error));
+    let over = |error| shared(straumr_host::over(error));
     let late = Failed::wire(over(io::ErrorKind::TimedOut.into()));
     assert_eq!(late.cause, FailureCause::Timeout);
     assert!(late.departure().is_none());
@@ -516,7 +516,7 @@ fn a_shared_error_of_the_transport_says_what_happened() {
     for side in both_sides(through(Halt::CalledBack.into_error())) {
         assert!(!Failed::wire(side).cut_short());
     }
-    let over = || straumr_time::over(io::ErrorKind::TimedOut.into());
+    let over = || straumr_host::over(io::ErrorKind::TimedOut.into());
     for side in both_sides(over()) {
         assert_eq!(FailureCause::wire(&through(side)), FailureCause::Timeout);
     }

@@ -43,7 +43,7 @@ fn every_setting_of_the_server_is_known() {
     assert_eq!(listener, crate::ListenerId(0));
     assert_eq!(
         worker_idle_timeout,
-        straumr_time::Timeout::After(Duration::from_secs(10))
+        straumr_base::time::Timeout::After(Duration::from_secs(10))
     );
     assert_eq!(poll_retry.get(), Duration::from_millis(25));
     assert_eq!(session_output, 32 << 20);
@@ -66,21 +66,23 @@ fn listener_settings_and_effective_intervals() {
         (10, 9, Some(5)),
         (10, 2, Some(2)),
     ] {
-        server.config.silence = straumr_time::Timeout::After(Duration::from_nanos(silence));
-        server.config.heartbeat = straumr_time::Timeout::After(
+        server.config.silence = straumr_base::time::Timeout::After(Duration::from_nanos(silence));
+        server.config.heartbeat = straumr_base::time::Timeout::After(
             crate::NonZeroDuration::new(Duration::from_nanos(heartbeat)).unwrap(),
         );
         server.validate().unwrap();
         assert_eq!(
             server.config.effective_heartbeat(),
-            expected.map_or(straumr_time::Timeout::Off, |n| Duration::from_nanos(n)
-                .into())
+            expected.map_or(straumr_base::time::Timeout::Off, |n| Duration::from_nanos(
+                n
+            )
+            .into())
         );
     }
-    server.config.heartbeat = straumr_time::Timeout::Off;
+    server.config.heartbeat = straumr_base::time::Timeout::Off;
     assert_eq!(
         server.config.effective_heartbeat(),
-        straumr_time::Timeout::Off
+        straumr_base::time::Timeout::Off
     );
     assert!(crate::NonZeroDuration::new(Duration::ZERO).is_none());
 }
@@ -94,7 +96,7 @@ fn stop_before_the_final_clock_accepts_nobody() {
     stop.shutdown();
     server.config.transport.clocks.monotonic =
         Some(HandClock::at(Instant::now() + Duration::from_secs(3600)));
-    server.admission.drain_timeout = straumr_time::Timeout::After(Duration::ZERO);
+    server.admission.drain_timeout = straumr_base::time::Timeout::After(Duration::ZERO);
     assert_eq!(server.serve().unwrap().survivors, 0);
     assert_eq!(stop.stats().connections().open, 0);
     assert_eq!(stop.stats().rejected(), 0);
@@ -104,7 +106,7 @@ fn stop_before_the_final_clock_accepts_nobody() {
 #[test]
 fn request_deadline_is_rejected_before_accepting() {
     let mut app = App::default();
-    app.request_timeout(straumr_time::Timeout::After(Duration::from_secs(1)));
+    app.request_timeout(straumr_base::time::Timeout::After(Duration::from_secs(1)));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let server = Server::new(app).tcp(listener);
     server.shutdown_handle().shutdown();
@@ -116,7 +118,7 @@ fn request_deadline_is_rejected_before_accepting() {
 #[test]
 fn request_deadline_is_rejected_before_reading() {
     let mut app = App::default();
-    app.request_timeout(straumr_time::Timeout::After(Duration::ZERO));
+    app.request_timeout(straumr_base::time::Timeout::After(Duration::ZERO));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let _peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let (socket, _) = listener.accept().unwrap();
@@ -203,7 +205,7 @@ fn waits_accumulate(
         straumr_test_support::Peer,
     ),
 ) {
-    use straumr_time::Timeout;
+    use straumr_base::time::Timeout;
     let clock = HandClock::new();
     let mut cfg = Config::default();
     cfg.transport.clocks.monotonic = Some(clock.handle());
@@ -469,7 +471,7 @@ fn an_upload_that_makes_room_for_others_comes_before_a_look() {
 fn a_wait_for_an_upload_begins_with_the_read_that_found_nothing() {
     let clock = HandClock::new();
     let mut cfg = Config {
-        upload_timeout: straumr_time::Timeout::After(Duration::from_secs(1)),
+        upload_timeout: straumr_base::time::Timeout::After(Duration::from_secs(1)),
         ..Config::default()
     };
     cfg.transport.clocks.monotonic = Some(clock.handle());
@@ -552,14 +554,14 @@ fn a_connection_that_waits_too_late_tells_what_it_knows() {
         let cell = Arc::new(ParkCell::default());
         let life = Life::attached(
             &Config::default().transport,
-            straumr_time::TimeBase::System.reading(Instant::now()),
+            straumr_base::time::TimeBase::System.reading(Instant::now()),
             &slot,
         );
         let outbox = Outbox::new(
             (slot.socket().clone(), crate::test_key(1, 0)),
             &poller,
             crate::life::Limits::listener(slot.handle(), Deadline::Never, system()),
-            (usize::MAX, straumr_time::Timeout::Off),
+            (usize::MAX, straumr_base::time::Timeout::Off),
         );
         let inner = Arc::clone(&cell);
         let limits = life.limits().clone();
@@ -625,7 +627,7 @@ fn a_session_that_has_failed_says_so_whatever_ends_its_output() {
             (slot.socket().clone(), crate::test_key(1, 0)),
             &poller,
             crate::life::Limits::listener(slot.handle(), Deadline::Never, system()),
-            (usize::MAX, straumr_time::Timeout::Off),
+            (usize::MAX, straumr_base::time::Timeout::Off),
         );
         let output = Arc::clone(&outbox);
         let open = move || {
@@ -638,7 +640,7 @@ fn a_session_that_has_failed_says_so_whatever_ends_its_output() {
         let cell = ParkCell::default();
         let life = Life::attached(
             &Config::default().transport,
-            straumr_time::Reading::system(),
+            straumr_base::time::Reading::system(),
             &slot,
         );
         let session = parked(
@@ -690,7 +692,7 @@ fn a_session_that_has_failed_says_so_whatever_ends_its_output() {
 #[cfg(all(feature = "tls", any(target_os = "linux", target_os = "android")))]
 #[test]
 fn a_taken_socket_tracks_the_write_allowance() {
-    use straumr_time::Timeout;
+    use straumr_base::time::Timeout;
     let (slot, _events, _peer) = admitted();
     let cfg = Config::default();
     let link = Socket::open(
@@ -736,7 +738,7 @@ fn an_upgraded_stream_is_told_of_the_abort_that_broke_its_output() {
                 stream: Transport::Plain(slot.socket().clone()),
                 io: Conn::attached(
                     cfg.transport.clone(),
-                    straumr_time::TimeBase::System.reading(Instant::now()),
+                    straumr_base::time::TimeBase::System.reading(Instant::now()),
                     &slot,
                 ),
                 patience: crate::web::quiet::Patience::of(&cfg),
@@ -800,7 +802,7 @@ fn a_connection_that_is_dropped_with_a_request_is_told_whatever_it_was_at() {
         slot.phase(phase);
         let life = Life::attached(
             &Config::default().transport,
-            straumr_time::TimeBase::System.reading(Instant::now()),
+            straumr_base::time::TimeBase::System.reading(Instant::now()),
             &slot,
         );
         let ending = crate::life::Guard::new(&life);

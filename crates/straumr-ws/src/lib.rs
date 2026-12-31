@@ -12,7 +12,7 @@
 //! takes a `ws://` or `wss://` URL and opens the stream itself, with TLS,
 //! through proxies, and within a deadline: see `Dialer`.
 //!
-//! [`blocking::accept`] and layered shutdown use [`straumr_time::Punctual`].
+//! [`blocking::accept`] and layered shutdown use [`straumr_host::Punctual`].
 //! Timed sockets, TLS over them and server takeovers implement it.
 //! Without `tls` and `dial` this crate does not depend on straumr-tls.
 //!
@@ -30,7 +30,7 @@
 //! let handshake = ClientHandshake::template()
 //!     .with_limits(Limits::new().with_max_message(1 << 30))
 //!     .with_write_timeout(straumr_ws::Timeout::After(Duration::from_secs(30)));
-//! let deadline = Cutoff::after(std::sync::Arc::clone(straumr_time::SystemClock::shared()), Duration::from_secs(10));
+//! let deadline = Cutoff::after(std::sync::Arc::clone(straumr_host::SystemClock::shared()), Duration::from_secs(10));
 //! let (mut ws, _protocol) =
 //!     blocking::connect_until(stream, url.authority(), url.target(), &handshake, &deadline)?;
 //! ws.send_text(r#"{"id":1,"method":"Page.enable"}"#)?;
@@ -178,8 +178,8 @@ pub use refusal::Refusal;
 pub use straumr_base::WithCauses;
 /// For `entropy::EntropySource`, which the functions that take a source of randomness take.
 pub use straumr_base::entropy;
-pub use straumr_time::NonZeroDuration;
-pub use straumr_time::{
+pub use straumr_base::time::NonZeroDuration;
+pub use straumr_base::time::{
     Clock, Cutoff, Deadline, Reading, Remaining, Sleep, TimeBase, TimeSource, Timeout,
 };
 

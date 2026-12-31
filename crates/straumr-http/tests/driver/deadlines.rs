@@ -1,18 +1,18 @@
 use super::*;
-use straumr_time::Timeout;
+use straumr_base::time::Timeout;
 
 /// Advance between peer actions, while arming the driver's own timers
 /// for the requested durations. These timers are all off or days away.
 struct Recorder {
     clock: Arc<dyn Clock>,
-    offset: straumr_time::TimeSource<AtomicU32>,
+    offset: straumr_base::time::TimeSource<AtomicU32>,
     armed: std::sync::Mutex<Vec<Duration>>,
 }
 impl Recorder {
     fn new(driver: Driver) -> Arc<Self> {
         Arc::new(Self {
             clock: driver.clock(),
-            offset: straumr_time::TimeSource::new(AtomicU32::new(0)),
+            offset: straumr_base::time::TimeSource::new(AtomicU32::new(0)),
             armed: std::sync::Mutex::default(),
         })
     }
@@ -24,14 +24,16 @@ impl Recorder {
         let armed = self.armed.lock().unwrap();
         assert_eq!(armed.is_empty(), timeout == Timeout::Off, "{armed:?}");
         assert!(
-            armed.iter().all(|ahead| *ahead <= straumr_time::MAX_WAIT),
+            armed
+                .iter()
+                .all(|ahead| *ahead <= straumr_base::time::MAX_WAIT),
             "{armed:?}"
         );
     }
 }
 // own clock: the time of the driver, moved on, whose sleeps are the driver's.
 impl Clock for Recorder {
-    fn base(&self) -> straumr_time::TimeBase {
+    fn base(&self) -> straumr_base::time::TimeBase {
         self.offset.base()
     }
     fn now(&self) -> std::time::Instant {
@@ -638,7 +640,7 @@ fn driver_deadline_reaches_connector_and_late_success_is_dropped() {
     struct Slow(Arc<HandClock>);
     impl Connector for Slow {
         fn connect(&self, target: Target) -> Connect<'_> {
-            assert!(target.deadline.left() <= straumr_time::Remaining::For(T));
+            assert!(target.deadline.left() <= straumr_base::time::Remaining::For(T));
             let clock = Arc::clone(&self.0);
             Box::pin(async move {
                 clock.advance(T * 2);
