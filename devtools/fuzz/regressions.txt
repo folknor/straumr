@@ -1,5 +1,6 @@
 bodies/zstd-reserved-bits-in-the-modes | corrupt
 chunk_line/more-digits-than-a-size-can-have
+proxy_challenge/a-realm-outside-of-ascii | accepted | digest
 proxy_challenge/a-renewal-that-ends-the-session | digest | exhausted | renewal
 server_connection/a-request-behind-a-change-of-protocol | HTTP/1.1 | handoff
 tls13_client/two-requests-for-new-keys-before-its-own-data | broken rule | complete | data | key update | own data

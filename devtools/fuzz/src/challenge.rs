@@ -425,10 +425,11 @@ struct Offer<'a> {
 }
 impl<'a> Offer<'a> {
     fn new(challenge: &'a Challenge) -> Option<Self> {
-        // What goes into a field of ours.
+        // What goes into a field of ours: RFC 9110 section 5.6.4, with obs-text.
         let echo = |name| {
             let value = challenge.param(name)?;
-            let fits = value.bytes().all(|b| matches!(b, b'\t' | b' '..=b'~'));
+            let fits = |b| matches!(b, b'\t' | b' '..=b'~' | 0x80..);
+            let fits = value.bytes().all(fits);
             Some((value, fits))
         };
         let fitting = |name| echo(name).filter(|&(_, fits)| fits).map(|(value, _)| value);

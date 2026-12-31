@@ -716,14 +716,14 @@ mod tests {
                 .split();
             let mut cx = Context::from_waker(Waker::noop());
             {
-                let mut sending = Box::pin(async {
+                let mut sending = pin!(async {
                     if sink {
                         SinkExt::send(&mut send, Message::text("x")).await
                     } else {
                         send.send("x").await
                     }
                 });
-                let mut receiving = Box::pin(recv.recv());
+                let mut receiving = pin!(recv.recv());
                 assert!(sending.as_mut().poll(&mut cx).is_pending());
                 assert!(receiving.as_mut().poll(&mut cx).is_pending());
                 let sent = sending.as_mut().poll(&mut cx);
@@ -733,7 +733,7 @@ mod tests {
             // was given up.
             let mut whole = recv.reunite(send).unwrap();
             assert_eq!(whole.get_ref().flushes, 1);
-            assert!(Box::pin(whole.flush()).as_mut().poll(&mut cx).is_pending());
+            assert!(pin!(whole.flush()).poll(&mut cx).is_pending());
             whole.flush().await.unwrap();
             assert_eq!(whole.get_ref().flushes, 2);
             whole.flush().await.unwrap();
