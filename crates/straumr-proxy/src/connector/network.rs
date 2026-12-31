@@ -248,10 +248,12 @@ impl Lookup {
                 .begin(DialWait::Resolver)
                 .ok_or(ResolutionError::QueueExpired)?;
             let result = work.await;
+            // Said too early it is an end like any other: nothing waits for the resolver now.
             if matches!(
                 result,
                 Err(ResolutionError::QueueExpired | ResolutionError::ResolverExpired)
-            ) {
+            ) && peer.end.expired()
+            {
                 active.expired();
             } else {
                 active.finished();
@@ -329,8 +331,9 @@ impl Dial {
                 .ok_or(DialError::Expired(DialWait::Local))?;
             let result = work.await;
             match result {
-                Err(DialError::Expired(_)) => active.expired(),
-                Err(DialError::Local(_)) => active.failed(),
+                Err(DialError::Expired(_)) if peer.end.expired() => active.expired(),
+                // Said too early it is a local failure, as `Network` has it.
+                Err(DialError::Local(_) | DialError::Expired(_)) => active.failed(),
                 _ => active.finished(),
             }
             result
@@ -769,6 +772,57 @@ mod tests {
                 DialWait::Local
             ]
         );
+    }
+
+    /// Kept as the wait of the peer, it would come back after the next one, and the proxy
+    /// would be held to be silent while nobody waits for it.
+    #[test]
+    fn an_expiry_that_is_said_too_early_leaves_no_wait_behind() {
+        use futures_lite::future::block_on;
+        let clock = straumr_test_support::HandClock::new();
+        let end = Cutoff::after(clock.handle(), Duration::from_secs(60));
+        let waits = |log: &Mutex<Vec<News>>| -> Vec<_> {
+            log.lock().unwrap().iter().map(|news| news.wait).collect()
+        };
+        let context = || DialContext::new(Default::default());
+
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let term = Term::with_sink(Sink::Log(Arc::clone(&log)));
+        let lookup = Lookup::new(
+            DialTarget::Proxy,
+            ("p.test", 80),
+            LookupPurpose::Dial,
+            context(),
+            end.clone(),
+            term.report(),
+        );
+        let early = lookup.asking(async { Err(ResolutionError::ResolverExpired) });
+        assert!(block_on(early).is_err());
+        block_on(lookup.asking(async { Ok(Found::ByName) })).unwrap();
+        assert_eq!(
+            waits(&log),
+            [
+                DialWait::Resolver,
+                DialWait::Local,
+                DialWait::Resolver,
+                DialWait::Local
+            ]
+        );
+
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let term = Term::with_sink(Sink::Log(Arc::clone(&log)));
+        let means = Means {
+            driver: Driver::Blocking,
+            context: context(),
+            stream_kind: StreamKind::Duplex,
+        };
+        let peer = ("p.test", 80);
+        let dial = Dial::new(DialTarget::Proxy, peer, None, means, end, term.report());
+        let expired = || async { Err(DialError::Expired(DialWait::Local)) };
+        assert!(block_on(dial.trying(Coverage::Partial, expired())).is_err());
+        assert!(block_on(dial.trying(Coverage::All, expired())).is_err());
+        let partial = DialWait::Peer(Coverage::Partial);
+        assert_eq!(waits(&log), [partial, DialWait::Local, DialWait::Local]);
     }
 
     #[test]
