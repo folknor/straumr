@@ -1467,6 +1467,7 @@ pub(crate) fn drive<W: Wire>(
         #[cfg(feature = "h2")]
         let next = if chosen {
             let Some(http2) = http2 else {
+                // Whoever made the handshake should not have offered it. No listener here does.
                 let refused = if w.multiplexes() {
                     InvalidSetting::Http2Off
                 } else {
@@ -1476,7 +1477,8 @@ pub(crate) fn drive<W: Wire>(
             };
             Next::Http2(w, http2, Vec::new())
         } else {
-            // A client that agreed on something else has to keep to it.
+            // A client that agreed on something else has to keep to it. The engine only
+            // looks for a preface where the connection begins.
             let prior = http2.filter(|h| h.prior_knowledge && !encrypted);
             Box::pin(http1(w, site, info, threads, prior)).await?
         };
@@ -1500,6 +1502,10 @@ pub(crate) fn drive<W: Wire>(
         }
     }
 }
+
+/// Without the feature nobody can have the settings of HTTP/2, and so no connection goes on with it.
+#[cfg(not(feature = "h2"))]
+type Http2 = Infallible;
 
 /// How HTTP/1.1 has ended on a connection.
 #[cfg_attr(
@@ -1535,14 +1541,11 @@ fn leftover(w: &mut impl Wire, c: &ServerConn) -> Vec<u8> {
 }
 impl<W: Wire> crate::exchange::Serving for Http1<'_, W> {
     type End = Next<W>;
+    type Protocol = Http2;
     #[cfg(not(feature = "h2"))]
-    type Protocol = std::convert::Infallible;
-    #[cfg(not(feature = "h2"))]
-    fn preface(self, never: Self::Protocol, _: &ServerConn) -> Next<W> {
+    fn preface(self, never: Http2, _: &ServerConn) -> Next<W> {
         match never {}
     }
-    #[cfg(feature = "h2")]
-    type Protocol = Http2;
     fn life(&self) -> &Life {
         self.wire.life()
     }
@@ -1657,7 +1660,7 @@ fn http1<'a, W: Wire>(
     site: Site<'a>,
     info: &'a ContextInfo,
     threads: &'a Threads,
-    prior: Option<<Http1<'a, W> as crate::exchange::Serving>::Protocol>,
+    prior: Option<Http2>,
 ) -> impl Future<Output = Result<Next<W>, Failed>> {
     Exchange::drive(
         site.cfg.exchange,

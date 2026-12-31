@@ -34,13 +34,19 @@ Left out, on purpose:
   adapter in `straumr-diagnostics`, which `diagnostic-facade-owner` guards.
 
 The workspace check reads Cargo metadata for all targets, including optional dependencies.
-The workspace check follows production feature forwards for each published crate
+It also follows production feature forwards for each published crate
 with every feature except `h2` enabled (also omitting the client's `default` bundle).
 None may turn on HTTP/2 in a dependency. The `http1` sweep runs the engines and
 both drivers without the dual-protocol tools that would unify features.
-It requires a test from each crate that only exists with HTTP/2 off.
+It requires a test from each crate that only exists with HTTP/2 off, and leaves out
+the tests that the feature cannot affect.
 The `server-h2-http1-client` sweep also checks that enabling the engine through
 the server leaves a client without `h2` usable.
+
+Cargo unites the features that the crates of a build ask for, so a feature may only add. A public enum
+with a variant behind one is `#[non_exhaustive]`, or a `match` over it would stop compiling where
+somebody else turns the feature on. `scripts/check_features.py` looks for that in every published crate. It
+does not see an enum that a macro declares.
 
 Outside tests, `straumr-http-core` may use only `straumr-base` from the family, and base has
 no family dependencies. The `http-core-without-host` rule checks the full production and

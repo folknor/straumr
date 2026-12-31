@@ -69,6 +69,7 @@ impl Listen for tokio::net::UnixListener {
 }
 
 /// A member of a mixed listener group served by [`super::Server::serve`].
+#[non_exhaustive]
 pub enum Listener {
     Tcp(TcpListener),
     #[cfg(feature = "tls")]

@@ -180,6 +180,7 @@ fn spoken(protocol: Protocol) -> ProtocolPolicy {
         Protocol::Http1 => ProtocolPolicy::Http1,
         #[cfg(feature = "h2")]
         Protocol::Http2 => ProtocolPolicy::Http2PriorKnowledgeOnHttp,
+        _ => unreachable!("{protocol:?}"),
     }
 }
 struct Never(AtomicUsize);

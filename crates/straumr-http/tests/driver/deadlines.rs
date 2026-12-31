@@ -134,6 +134,7 @@ fn driver_timeouts_can_be_off_or_huge() {
                 Protocol::Http1 => late_h1_peer(Arc::clone(&clock)),
                 #[cfg(feature = "h2")]
                 Protocol::Http2 => late_h2_peer(Arc::clone(&clock)),
+                _ => unreachable!("{protocol:?}"),
             };
             let client = BlockingClient::try_new(patient(protocol, timeout, &clock)).unwrap();
             let mut request = first_request(protocol, &url);
@@ -164,6 +165,7 @@ fn tokio_timeouts_can_be_off_or_huge() {
                 Protocol::Http1 => late_h1_peer(Arc::clone(&clock)),
                 #[cfg(feature = "h2")]
                 Protocol::Http2 => late_h2_peer(Arc::clone(&clock)),
+                _ => unreachable!("{protocol:?}"),
             };
             runtime.block_on(async {
                 let client = Client::try_tokio(patient(protocol, timeout, &clock)).unwrap();

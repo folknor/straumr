@@ -975,7 +975,7 @@ async fn an_interruption_is_no_error_to_http2() {
         owner: Caller,
         inlet: Inlet::default(),
     };
-    let mut line = Line::new(socket);
+    let mut line = line::Line::new(socket);
     let mut buf = [0; 2];
     let calls = async {
         let wrote = poll_fn(|cx| line.poll_write(cx, b"ab")).await;
@@ -1027,7 +1027,7 @@ async fn h2_eviction_is_visible_before_notification() {
         owner: Caller,
         inlet: Inlet::default(),
     };
-    let mut line = Line::new(socket);
+    let mut line = line::Line::new(socket);
     let mut cx = Context::from_waker(std::task::Waker::noop());
     assert!(place.idle(hand::now()));
     assert!(!line.socket.life.evicted());

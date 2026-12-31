@@ -317,7 +317,6 @@ fn frames_show_no_payload() {
         let bytes = mark.as_bytes();
         let stream = stream();
         let settings = [0xff, 0xff, bytes[0], bytes[1], bytes[2], bytes[3]];
-        #[cfg(feature = "h2")]
         let settings = frame::Settings::from_payload(&settings).unwrap();
         let frames = [
             Frame::Data {

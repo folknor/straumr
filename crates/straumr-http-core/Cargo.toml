@@ -14,8 +14,9 @@ exclude = ["/tests"]
 all-features = true
 
 [features]
-h2 = []
 default = []
+# HTTP/2: framing, HPACK and both connection engines, in the module of that name.
+h2 = []
 # The client side: `ClientConn`, `Request`, response heads and their parser.
 client = []
 

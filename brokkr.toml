@@ -146,7 +146,14 @@ features = [
 rustflags = ["-Ctarget-cpu=native"]
 env = { STRAUMR_NATIVE_BUILD = "1" }
 
-# Keep dual-protocol test peers and tools out of this feature graph.
+# The engines and both drivers without HTTP/2, which "all" cannot show. No other member is in here:
+# the tools and some test peers would turn the feature on for everybody. Each of the required tests
+# exists only while the feature of its crate is off.
+#
+# This is for what the feature can change: the refusals of the grammar, the connections of the client
+# and the server, and what they say of an error. What is skipped has none of its code and comes no
+# nearer to a connection. A new module is not skipped, and a new test binary is to be named if it
+# speaks to a peer.
 [[check]]
 name = "http1"
 required_tests = [
@@ -159,10 +166,28 @@ no_default_features = true
 features = [
     "straumr-http-core/client", "straumr-http/blocking", "straumr-http/tokio",
     "straumr-http/high-level-client", "straumr-http/webpki-roots", "straumr-http/public-suffix",
+    # The table of tests/conformance.rs needs the last two.
     "straumr-server/web", "straumr-server/tokio", "straumr-server/tls", "straumr-server/stub",
-    "straumr-server/compression", "straumr-server/json", "straumr-server/form",
-    "straumr-server/extract", "straumr-server/multipart", "straumr-server/files",
+    "straumr-server/compression",
 ]
+lib_tests = true
+tests = [
+    # straumr-http-core, and two of these names in straumr-server too
+    "adversarial", "conformance", "redaction", "rfc_cases", "smuggling",
+    # straumr-http
+    "diagnostics", "dials", "driver", "goodbye", "protocols", "replay", "tls_errors",
+    # straumr-server
+    "in_process", "last_answers", "runtime", "suite", "tls",
+]
+skip = [
+    # straumr-http-core
+    "date::", "forward::", "grammar::", "memchr::", "out::", "wire::", "write::",
+    # straumr-http
+    "body::", "decode::", "offload::", "resume::", "scheduler::", "socket::", "tls::roots::",
+    # straumr-server
+    "admission::", "coding::", "router::", "stub::", "web::compress::", "web::concurrency::", "web::park::",
+]
+parallel = { budget = 32 }
 
 # Exercise reaper ownership and scheduling with event delivery compiled out.
 [[check]]
@@ -728,6 +753,14 @@ no_default_features = true
 name = "server-web"
 packages = ["straumr-server"]
 features = ["web"]
+no_default_features = true
+
+# What most applications take, without HTTP/2 and what the other sweeps of the server add. Its tests
+# must not lean on `compression`, nor the readers of bodies on `h2`.
+[[lint_sweep]]
+name = "server-tokio"
+packages = ["straumr-server"]
+features = ["web", "tokio", "json", "form", "extract", "multipart"]
 no_default_features = true
 
 [[lint_sweep]]

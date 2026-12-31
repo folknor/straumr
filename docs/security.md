@@ -55,7 +55,7 @@ limits.
   each redirect that it follows. `straumr-http` does not read proxy settings on
   its own (pair with `straumr-proxy` when proxies are needed).
 - **`straumr-server`:** HTTP/1.1 server and optional web layer, whose servers
-  speak HTTP/2 as well. The web layer supports neither server push nor extended
+  speak HTTP/2 as well with the feature `h2`. The web layer supports neither server push nor extended
   `CONNECT`. The HTTP/2 server engine of `straumr-http-core`, used by itself,
   accepts extended `CONNECT` if `h2::conn::ServerConfig::connect_protocol` is on.
 - **`straumr-ws`:** RFC 6455 WebSocket client and server. WebSocket extensions,
@@ -186,8 +186,9 @@ limits.
 See the [HTTP/2 engine defaults](timeouts-and-errors.md#straumr-http-core) for the limits shared by both roles.
 
 The `h2` feature is on by default in `straumr-http` and off in `straumr-server`.
-Without it the HTTP drivers offer only `http/1.1` in ALPN and a server configuration
-naming `h2` is rejected. With it the web listeners enable HTTP/2 by default. Set
+Without it the client offers and the server accepts only `http/1.1` in ALPN, and a server configuration
+naming `h2` is rejected. An HTTP/2 preface gets a 505 and the end of the connection, and nothing behind it is read as HTTP/1.1. The
+checks and limits of HTTP/1.1 are the same in both builds. With it the web listeners enable HTTP/2 by default. Set
 `web::Config::http2` to `None` to disable it. The blocking helper
 `web::serve_connection` always speaks HTTP/1.1.
 

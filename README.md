@@ -74,7 +74,7 @@ HTTP). Enable `web` for routes, streaming, middleware, SSE, and upgrades; add
 `tls` for HTTPS and `tokio` for Tokio listeners:
 
 ```toml
-# Plain HTTP web server on threads
+# Plain HTTP/1.1 web server on threads
 straumr-server = { version = "0.0.2", features = ["web"] }
 
 # With TLS and HTTP/2 (add "tokio" for Tokio listeners; "json", "files", "compression", etc. as needed)
@@ -148,7 +148,7 @@ defaults, explicitly keep `public-suffix` to block wildcards such as `*.co.uk`. 
 | [straumr-tls](crates/straumr-tls) | TLS 1.2 and 1.3, X.509 and trust roots, with hybrid post-quantum key exchange and opt-in ML-DSA authentication for private TLS 1.3 connections |
 | [straumr-crypto](crates/straumr-crypto) | The cryptography below TLS and X.509: ciphers, digests, key exchange, signatures, deterministic generators and key formats |
 | [straumr-http](crates/straumr-http) | Pooled HTTP/1.1 and HTTP/2 client |
-| [straumr-server](crates/straumr-server) | HTTP/1.1 server, and a web layer that speaks HTTP/2 as well |
+| [straumr-server](crates/straumr-server) | HTTP/1.1 server, and a web layer that speaks HTTP/2 as well with the feature `h2` |
 | [straumr-ws](crates/straumr-ws) | WebSocket framing, handshakes, dialing, and drivers |
 | [straumr-proxy](crates/straumr-proxy) | Proxy discovery, HTTP CONNECT, and SOCKS tunnels |
 | [straumr-sftp](crates/straumr-sftp) | SFTP client over the system `ssh` binary |

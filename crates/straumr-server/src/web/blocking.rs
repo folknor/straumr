@@ -74,9 +74,6 @@
 //! has its socket shut. Running code cannot be interrupted otherwise.
 #[cfg(feature = "h2")]
 use super::h2;
-#[cfg(feature = "h2")]
-use crate::{blocking::transport::Conn, time::Step};
-
 use super::{
     App, Body, Config, ContextInfo, Reader, Reply, Upgrade, Upgraded,
     ahead::Ahead,
@@ -129,6 +126,8 @@ use straumr_host::{BoundedIo, TransportWaits};
 
 mod asks;
 use asks::{Ask, ParkCell};
+#[cfg(feature = "h2")]
+mod line;
 
 /// Serves an [`App`] on any number of listeners, which share its limits and
 /// its shutdown.
@@ -1101,14 +1100,7 @@ impl Wire for Direct<'_> {
     #[cfg(feature = "h2")]
     fn multiplex(self, start: h2::Start<'_>) -> impl Future<Output = Result<(), Failed>> {
         self.slot().never_waits();
-        let line = Line {
-            wire: self,
-            input: false,
-            room: false,
-            told: false,
-            moved: false,
-        };
-        h2::serve(line, start)
+        h2::serve(line::Line::new(self), start)
     }
 }
 impl Sources for Direct<'_> {
@@ -1121,140 +1113,6 @@ impl Sources for Direct<'_> {
     }
     fn inline(&self) -> Option<InPlace> {
         Some(InPlace(()))
-    }
-}
-
-/// The socket of an HTTP/2 connection. Nothing here waits, so the connection
-/// has its thread only while something moves. What was not ready in the last turn is what it
-/// parks for.
-#[cfg(feature = "h2")]
-struct Line<'d> {
-    wire: Direct<'d>,
-    input: bool,
-    room: bool,
-    /// It has heard of the stop, or that it has to make room.
-    told: bool,
-    /// Something went either way since it last parked.
-    moved: bool,
-}
-#[cfg(feature = "h2")]
-impl h2::Stay for Line<'_> {
-    fn poll_wait(&mut self, _: &mut Context<'_>, end: Deadline) -> Poll<()> {
-        if end.passed(self.wire.link.now()).unwrap_or(true) {
-            return Poll::Ready(());
-        }
-        self.wire.cell.wait(Ask::Duplex {
-            input: self.input,
-            room: self.room,
-
-            wake: end,
-            told: self.told,
-            moved: std::mem::take(&mut self.moved),
-        })
-    }
-    fn poll_stop(&mut self, _: &mut Context<'_>) -> Poll<()> {
-        if self.wire.life().stopping() {
-            self.told = true;
-            return Poll::Ready(());
-        }
-        Poll::Pending
-    }
-}
-#[cfg(feature = "h2")]
-impl Line<'_> {
-    fn output<T>(&mut self, result: Transfer<Option<T>>) -> h2::Operation<T> {
-        let Step::Done(done) = crate::time::step(result)? else {
-            return Poll::Ready(Ok(Step::Interrupted));
-        };
-        self.room |= done.is_none();
-        self.moved |= done.is_some();
-        done.map_or(Poll::Pending, |t| Poll::Ready(Ok(Step::Done(t))))
-    }
-}
-#[cfg(feature = "h2")]
-impl<'d> h2::Link for Line<'d> {
-    type Wire = Direct<'d>;
-    type Left = Ashore<'d>;
-    fn wire(&mut self) -> &mut Self::Wire {
-        &mut self.wire
-    }
-    fn begin(&mut self) {
-        (self.input, self.room) = (false, false);
-    }
-    fn poll_read(&mut self, _: &mut Context<'_>, buf: &mut [u8]) -> h2::Operation<usize> {
-        match self.wire.link.read_at_once(buf)? {
-            Step::Interrupted => Poll::Ready(Ok(Step::Interrupted)),
-            Step::Done(ReadNow::Done { count, owes }) => {
-                if count == 0 {
-                    self.wire.link.remaining()?;
-                }
-                self.room |= owes;
-                self.moved = true;
-                Poll::Ready(Ok(Step::Done(count)))
-            }
-            Step::Done(ReadNow::Later(flags)) => {
-                self.room |= flags.contains(PollFlags::OUT);
-                self.input |= flags.intersects(crate::blocking::endpoint::READABLE);
-                Poll::Pending
-            }
-        }
-    }
-    fn poll_write(&mut self, _: &mut Context<'_>, data: &[u8]) -> h2::Operation<usize> {
-        self.output(self.wire.link.write_at_once(data))
-    }
-    fn poll_flush(&mut self, _: &mut Context<'_>) -> h2::Operation<()> {
-        self.output(self.wire.link.flush_at_once())
-    }
-    fn has_left(&self) -> bool {
-        (&self.wire.link.stream).has_left()
-    }
-    fn poll_evicted(&mut self, _: &mut Context<'_>) -> Poll<()> {
-        if self.wire.life().evicted() {
-            self.told = true;
-            return Poll::Ready(());
-        }
-        Poll::Pending
-    }
-    /// The slot has the descriptor for as long as there is a connection, so it is shut here.
-    fn release(self) -> Ashore<'d> {
-        let Direct { link, cell } = self.wire;
-        link.slot().socket().end();
-        Ashore {
-            io: link.io,
-            cell,
-            told: self.told,
-        }
-    }
-}
-/// What is left of the line once the socket is shut. That is always ready, for whoever would
-/// ask, so nobody can.
-#[cfg(feature = "h2")]
-struct Ashore<'d> {
-    io: Conn,
-    cell: &'d ParkCell,
-    told: bool,
-}
-#[cfg(feature = "h2")]
-impl h2::Stay for Ashore<'_> {
-    fn poll_wait(&mut self, _: &mut Context<'_>, end: Deadline) -> Poll<()> {
-        if end.passed(self.io.now()).unwrap_or(true) {
-            return Poll::Ready(());
-        }
-        self.cell.wait(Ask::Duplex {
-            input: false,
-            room: false,
-
-            wake: end,
-            told: self.told,
-            moved: false,
-        })
-    }
-    fn poll_stop(&mut self, _: &mut Context<'_>) -> Poll<()> {
-        if self.io.life().stopping() {
-            self.told = true;
-            return Poll::Ready(());
-        }
-        Poll::Pending
     }
 }
 

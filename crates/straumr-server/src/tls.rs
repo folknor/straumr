@@ -293,6 +293,7 @@ impl Identity {
 
 /// What the handshake settled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Protocol {
     #[cfg(feature = "h2")]
     Http2,

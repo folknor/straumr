@@ -152,7 +152,7 @@ impl Threads {
     pub(crate) fn idle(&self) -> usize {
         self.spare().workers.len()
     }
-    #[cfg(all(test, feature = "web", feature = "tokio", feature = "compression"))]
+    #[cfg(all(test, feature = "web", feature = "tokio"))]
     pub(crate) fn is(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }

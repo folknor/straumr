@@ -353,7 +353,7 @@ impl TlsPolicy {
 pub enum TlsSetupError {
     PolicyBesideFactory,
     TlsDisabled,
-    #[cfg(not(feature = "h2"))]
+    /// `h2` was to be offered by a build without the `h2` feature.
     Http2Disabled,
     UnofferedProtocol,
     EmptyRoots(straumr_tls::tls::EmptyRoots),
@@ -379,7 +379,6 @@ impl fmt::Display for TlsSetupError {
                 "a client policy cannot be set beside a factory of TLS configurations"
             }
             Self::TlsDisabled => "this client makes no TLS connections",
-            #[cfg(not(feature = "h2"))]
             Self::Http2Disabled => "offering h2 requires the h2 feature",
             Self::UnofferedProtocol => "the TLS configuration offers an unrequested protocol",
             Self::EmptyRoots(_) => "empty TLS trust store",
@@ -397,7 +396,6 @@ impl fmt::Debug for TlsSetupError {
         match self {
             Self::PolicyBesideFactory => f.write_str("PolicyBesideFactory"),
             Self::TlsDisabled => f.write_str("TlsDisabled"),
-            #[cfg(not(feature = "h2"))]
             Self::Http2Disabled => f.write_str("Http2Disabled"),
             Self::UnofferedProtocol => f.write_str("UnofferedProtocol"),
             Self::Worker(e) | Self::Factory(e) => write!(f, "{self} ({:?})", e.kind()),

@@ -4,6 +4,7 @@ use straumr_tls::model::TlsCause;
 
 /// A version of HTTP that a client speaks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum HttpProtocol {
     Http1,
     #[cfg(feature = "h2")]

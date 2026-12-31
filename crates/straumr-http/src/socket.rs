@@ -41,12 +41,14 @@ use straumr_base::ids::ClientConnection;
 /// Which reactor sockets belong to. There is no default: that would depend on the features
 /// that other crates in the build enable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Driver {
     #[cfg(feature = "blocking")]
     Blocking,
     #[cfg(feature = "tokio")]
     Tokio,
 }
+#[non_exhaustive]
 pub enum Socket {
     #[cfg(feature = "blocking")]
     AsyncIo(AsyncIoStream),

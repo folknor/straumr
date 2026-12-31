@@ -227,7 +227,7 @@ pub fn trusting(
 
 /// Runs all of them at once, and says which it was that failed, and how.
 #[track_caller]
-#[cfg(all(feature = "web", feature = "tokio"))]
+#[cfg(all(feature = "web", feature = "tls", feature = "tokio"))]
 pub fn everywhere<T: Copy + std::fmt::Debug + Send>(
     all: impl IntoIterator<Item = T>,
     test: impl Fn(T) + Sync,

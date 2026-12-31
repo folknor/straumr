@@ -27,9 +27,10 @@ straumr-tls = { workspace = true }
 socket2.workspace = true
 
 [features]
-h2 = ["web", "straumr-http-core/h2"]
 default = []
 web = ["dep:futures-lite", "dep:async-channel", "dep:straumr-crypto"]
+# HTTP/2 for the servers of `web`. Without it they offer and take HTTP/1.1 alone.
+h2 = ["web", "straumr-http-core/h2"]
 tokio = ["dep:tokio", "dep:tokio-util", "straumr-tls?/tokio", "straumr-host/tokio-socket"]
 tls = ["straumr-base/entropy", "dep:straumr-crypto", "dep:straumr-tls"]
 json = ["web", "dep:serde", "dep:serde_json"]

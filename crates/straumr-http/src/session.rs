@@ -75,10 +75,9 @@ impl From<Retirement> for Stop {
     }
 }
 
-use straumr_base::time::Reading;
+use crate::goaway::PeerGoAway;
+use straumr_base::{StreamId, time::Reading};
 use straumr_host::{Asked, LAST_ANSWER_TIME, ask_past_loss};
-#[cfg(feature = "h2")]
-use straumr_http_core::h2::{conn::PeerGoAway, frame::StreamId};
 
 use crate::socket::tuning::{FAREWELL_BYTES, FAREWELL_TIME, PUMP_STEPS_PER_POLL};
 mod home;
@@ -458,17 +457,12 @@ struct Backlog {
 #[derive(Clone, Copy)]
 struct PollInterval {
     asked: Reading,
-    #[cfg(feature = "h2")]
     now: Reading,
 }
 #[cfg(test)]
 impl PollInterval {
     fn at(now: Reading) -> Self {
-        Self {
-            asked: now,
-            #[cfg(feature = "h2")]
-            now,
-        }
+        Self { asked: now, now }
     }
 }
 
@@ -538,7 +532,6 @@ trait Engine: Send + 'static {
     fn serial(&mut self) -> Option<(Self::Key, &mut http1::H1Engine)> {
         None
     }
-    #[cfg(feature = "h2")]
     fn stream(_key: Self::Key) -> Option<StreamId> {
         None
     }
@@ -563,7 +556,6 @@ trait Engine: Send + 'static {
         Err(Error::new(crate::Reason::Truncated))
     }
     /// The last `GOAWAY` of the peer, if the engine still has it.
-    #[cfg(feature = "h2")]
     fn goaway(&self) -> Option<PeerGoAway> {
         None
     }
@@ -581,7 +573,7 @@ trait Engine: Send + 'static {
         seen: &mut dyn FnMut(Self::Key),
     ) -> Result<Step<'a, Self::Key>>;
     /// As [`Session::judge`].
-    fn tick(&mut self, _interval: PollInterval) -> Result<Deadline> {
+    fn tick(&mut self, _asked: Reading, _now: Reading) -> Result<Deadline> {
         Ok(Deadline::Never)
     }
     /// The peer owes a sign of life, and is about to be given up without it.
@@ -721,12 +713,7 @@ impl<E: Engine> Session<E> {
     }
     fn refresh(&self, retire: Option<Retirement>) {
         let wire = &self.wire;
-        self.cap.update(
-            wire.limit(),
-            #[cfg(feature = "h2")]
-            wire.goaway(),
-            retire,
-        );
+        self.cap.update(wire.limit(), wire.goaway(), retire);
     }
     /// The request that something was made ready for does not begin here. What others may wait
     /// for is let go of. This is not about one that has begun.
@@ -809,11 +796,7 @@ impl<E: Engine> Session<E> {
         if let Some((_, wire)) = self.wire.serial() {
             wire.committed(job.pipe().progress.reused());
         }
-        job.pipe().progress.begun(
-            #[cfg(feature = "h2")]
-            E::stream(key),
-            ordinal,
-        );
+        job.pipe().progress.begun(E::stream(key), ordinal);
         let head = self.wire.transmission(key, upload.is_some());
         self.active
             .insert(key, Exchange::new(job, upload, now, &self.cfg, head));
@@ -1068,13 +1051,12 @@ impl<E: Engine> Session<E> {
     /// After a failed write the time for the answer is up here too. What has failed then is the
     /// write, whichever limit comes first. That time is the peer's: it does not run while
     /// the pump cannot read because the caller does not.
-    fn judge(&mut self, interval: PollInterval) -> Result<Verdict> {
-        let asked = interval.asked;
+    fn judge(&mut self, PollInterval { asked, now }: PollInterval) -> Result<Verdict> {
         let queued = self.wire.output().len();
         // No ping can go out on a dead connection, and none be answered.
         let mut next = match self.recovery.loss() {
             Some(_) => Deadline::Never,
-            None => self.wire.tick(interval)?,
+            None => self.wire.tick(asked, now)?,
         };
         let mut failed = Vec::new();
         for (&key, x) in &self.active {

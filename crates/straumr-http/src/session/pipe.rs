@@ -54,7 +54,6 @@ struct Shared {
     /// The last `GOAWAY` of the peer. An exchange has it from here when it is
     /// done with the wire, which every one is by [`Self::settle`], whether it
     /// ended, was refused or was given up.
-    #[cfg(feature = "h2")]
     goaway: Option<PeerGoAway>,
     /// When the pool lost the connection: a number in the same order as
     /// [`Site::opened`], from the step in which it stopped being open. An
@@ -263,12 +262,7 @@ impl Capacity {
     }
     #[cfg(test)]
     pub(crate) fn set_max(&self, max: usize) {
-        self.update(
-            max,
-            #[cfg(feature = "h2")]
-            None,
-            None,
-        );
+        self.update(max, None, None);
     }
     /// What the engine knows now. In one step with the retirement that comes of
     /// it, so that a request refused for a `GOAWAY` learns of that. Without a
@@ -276,15 +270,12 @@ impl Capacity {
     pub(super) fn update(
         &self,
         max: usize,
-        #[cfg(feature = "h2")] goaway: Option<PeerGoAway>,
+        goaway: Option<PeerGoAway>,
         retire: Option<Retirement>,
     ) {
         let mut shared = self.lock();
         shared.max = max;
-        #[cfg(feature = "h2")]
-        {
-            shared.goaway = goaway.or(shared.goaway);
-        }
+        shared.goaway = goaway.or(shared.goaway);
         if let Some(reason) = retire {
             shared.drain(reason);
         }
@@ -528,8 +519,7 @@ impl Capacity {
             None => earlier.map(HttpConnectionEnd::Retired),
         };
         let requests = shared.requests;
-        #[cfg(feature = "h2")]
-        let code = shared.goaway.map(|goaway| goaway.code.value());
+        let code = shared.goaway.map(crate::goaway::number);
         let word = self.last_word();
         // What first closed the connection to new requests is what they are
         // told. An ending that comes too late for that has a cause, so it goes with the
@@ -544,7 +534,6 @@ impl Capacity {
         Some(Closed {
             end,
             requests,
-            #[cfg(feature = "h2")]
             code,
             left,
             refusal: word.get(),
@@ -556,7 +545,6 @@ pub(super) struct Closed {
     /// `None` if nothing says why, which cannot happen.
     pub(super) end: Option<HttpConnectionEnd>,
     pub(super) requests: u64,
-    #[cfg(feature = "h2")]
     code: Option<u32>,
     left: VecDeque<Job>,
     refusal: Error,
@@ -737,12 +725,7 @@ impl Entry {
             wake: AtomicWaker::default(),
             last_word: Arc::downgrade(&last_word),
         });
-        cap.update(
-            limit,
-            #[cfg(feature = "h2")]
-            None,
-            None,
-        );
+        cap.update(limit, None, None);
         cap.lock().abandoned = abandoned;
         let entry = Entry { cap };
         let line = Line {
@@ -895,11 +878,11 @@ impl Line {
         });
         straumr_diagnostics::report!(crate::telemetry::Event::HttpConnectionRetired {
             connection: self.cap.connection,
-            protocol: match self.protocol {
-                Protocol::Http1 => crate::model::HttpRetiredProtocol::Http1,
+            protocol: match (self.protocol, closed.code) {
+                (Protocol::Http1, _) => crate::model::HttpRetiredProtocol::Http1,
                 #[cfg(feature = "h2")]
-                Protocol::Http2 => crate::model::HttpRetiredProtocol::Http2 {
-                    last_goaway: closed.code.map(crate::model::H2ErrorCode),
+                (Protocol::Http2, code) => crate::model::HttpRetiredProtocol::Http2 {
+                    last_goaway: code.map(crate::model::H2ErrorCode),
                 },
             },
             requests: closed.requests,

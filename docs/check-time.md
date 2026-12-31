@@ -21,7 +21,8 @@ or a slow test in a library's unit tests.
   seconds on a warm tree. A new sweep adds to both.
 - **What a missing feature does has its own filtered sweep.** The sweep with
   every feature cannot run a test of a build without one. `proxy-without-pac`
-  runs the few about proxy scripts without an engine.
+  runs the few about proxy scripts without an engine. `http1` runs what goes over
+  connections, and the refusals of the grammar, in a build without HTTP/2.
 - **CPU levels.**
   The unit tests of `straumr-crypto` run their known answers at every CPU capability level
   themselves, once per distinct dispatch. Two filtered lanes check that the

@@ -74,6 +74,7 @@ pub(crate) fn probe<S, E: From<Halt>>(
 
 /// Why the driver refused a connection handoff and answered with a 500.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum HandoffRefused {
     /// A switching response lacked a takeover.
     Missing,
@@ -155,11 +156,16 @@ pub(crate) enum Protocols {
 }
 #[cfg(feature = "web")]
 impl Protocols {
-    pub fn web(_config: &crate::web::Config) -> Self {
-        #[cfg(feature = "h2")]
-        if _config.http2.is_some() {
-            return Self::Both;
+    #[cfg(feature = "h2")]
+    pub fn web(config: &crate::web::Config) -> Self {
+        if config.http2.is_some() {
+            Self::Both
+        } else {
+            Self::Http1
         }
+    }
+    #[cfg(not(feature = "h2"))]
+    pub fn web(_: &crate::web::Config) -> Self {
         Self::Http1
     }
 }

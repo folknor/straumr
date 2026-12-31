@@ -13,12 +13,14 @@ compiler comes first. After that each crate has what replaces what, and what els
 
 **HTTP/2**
 
-- Enable `h2` on `straumr-server` to keep HTTP/2 on web listeners. It enables
-  `web`. Without it, TLS acceptors reject configurations that name `h2`.
-- `straumr-http` includes `h2` by default. Add it explicitly if disabling defaults
-  and using HTTP/2 policies, settings or stream errors. The default policy stays HTTP/1.1.
-- Direct users of `straumr-http-core::h2` need the `h2` feature. The field size
-  surcharge is now `straumr_http_core::FIELD_OVERHEAD`.
+- **straumr-server**: **The feature `web` no longer brings HTTP/2. Turn on the new feature `h2`, or your server speaks only HTTP/1.1.** In 0.0.2
+  every web server spoke both, and over TLS preferred HTTP/2. Without `h2` the same code mostly still compiles, clients that offer both versions
+  get HTTP/1.1 without a word, and those that need HTTP/2, such as gRPC, are refused. A TLS configuration that names `h2` is an error
+  when the acceptor is made. What names HTTP/2 in your code, such as `web::Config::http2`, `web::Http2` or
+  `Acceptor::accept_http2`, does not compile without the feature. `h2` turns `web` on.
+- **straumr-http**: HTTP/2 is the feature `h2`, which is on by default. With `default-features = false` add it to go on using
+  HTTP/2. Without it the policies that ask for HTTP/2, its settings and the errors of its streams do not compile.
+- **straumr-http-core**: The module `h2` needs the feature `h2`.
 
 **Timeouts**
 
@@ -273,6 +275,7 @@ These have changed as well:
 | `ContinuationFlood`, `ControlFlood`, `HeaderBlockTooLarge`, `OutputBacklog` | `ConnErrorKind::Budget`, which names the budget |
 | `InvalidHead` and the rejections of `UsageError` | `FieldRule` and `FieldFailure`, with the place of the field |
 | `Request::header(name, impl AsRef<[u8]>)` | `impl HeaderInput`, so that an `http::HeaderValue` keeps its mark as sensitive |
+| `h2::hpack::FIELD_OVERHEAD` | `FIELD_OVERHEAD`, which does not need the feature `h2` |
 
 - The HTTP/2 engine holds request bodies to `Limits::max_body`, 1 MiB by default, and ends one that is over it with `Event::BodyTooLarge`. It left that to its driver.
 - `Config::try_max_output` bounds field sections as well as data. `Event::Writable` tells when one that got `SendError::OutputFull` can be sent.
@@ -302,6 +305,8 @@ These have changed as well:
 | `Transport` with public fields | `Transport::tunnel`, `forward` and `into_parts`, with a `Security` |
 | `ForwardProxy::authorize` | `ForwardProxy::request`, which gives a `ForwardRequest` for each request |
 
+- `HttpProtocol` (also `Protocol`), `ProtocolPolicy`, `Reason`, `WireFailure`, `Driver` and `Socket` are `#[non_exhaustive]`, since features add variants to them.
+  A `match` needs an arm for the rest. An offer of `h2` to `TlsPolicy::client` in a build without the feature is `TlsSetupError::Http2Disabled`.
 - The feature `connector` has the dials, routes and TLS without the pooled client. `high-level-client` turns it on.
 - `Response::coding` says whether the body was decoded, and if not why. `Error::ran_out`, `connection_loss` and `ErrorKind::party` say more about a failure.
 - If the reader of a request body gets no place or no thread, or a login provider of a proxy fails, that is `ErrorKind::Local`, with the new `LocalKind::ReaderAdmission`, `ReaderThread`, `LoginProvider` and
@@ -335,6 +340,7 @@ These have changed as well:
 | `RouteError` with a text | `RouteProblem` |
 | `Reply` in the rules of `stub` | `stub::Script`, and `finish` with a `Verification` |
 
+- `tls::Protocol`, `HandoffRefused` and `web::runtime::Listener` are `#[non_exhaustive]`, since features add variants to them.
 - Connections of `blocking::Server` that rest, or whose handler waits, cost no CPU. Each woke 10 or 200 times a second.
 - An idle connection of the web servers takes up 6 to 10 KB, where it took 46 to 73 KB. The Tokio server no longer keeps a second descriptor for each connection.
 - Large uploads are read in larger pieces, forms are searched many times faster, and pieces of a body that are ready go out together.

@@ -16,7 +16,6 @@ pub(crate) enum Phase {
     Begun {
         connection: ClientConnection,
         reused: bool,
-        #[cfg(feature = "h2")]
         stream: Option<StreamId>,
     },
 }
@@ -30,7 +29,6 @@ pub(crate) struct Evidence {
     pub dispatch: Dispatch,
     pub unprocessed: bool,
     pub redirected: bool,
-    #[cfg(feature = "h2")]
     pub goaway: Option<PeerGoAway>,
     pub ended_without_input: bool,
 }
@@ -58,7 +56,6 @@ impl Evidence {
             dispatch: Dispatch::NotSent,
             unprocessed: true,
             redirected: false,
-            #[cfg(feature = "h2")]
             goaway: None,
             ended_without_input: false,
         }
@@ -392,7 +389,6 @@ impl Error {
     }
 
     /// The HTTP/2 stream, once assigned. HTTP/1 has no stream identifier.
-    #[cfg(feature = "h2")]
     pub fn stream(&self) -> Option<StreamId> {
         match self.call.as_ref()?.evidence.phase {
             Phase::Begun { stream, .. } => stream,
@@ -516,6 +512,9 @@ impl Error {
     /// means that it is not known. After a redirect it is about the last request.
     #[cfg(feature = "h2")]
     pub fn peer_goaway(&self) -> Option<PeerGoAway> {
+        self.goaway()
+    }
+    pub(super) fn goaway(&self) -> Option<PeerGoAway> {
         self.call.as_ref()?.evidence.goaway
     }
 

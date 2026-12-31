@@ -51,6 +51,7 @@ impl Peer {
             protocol: match self.protocol {
                 Protocol::Http1 => ProtocolPolicy::Http1,
                 Protocol::Http2 => ProtocolPolicy::Http2PriorKnowledgeOnHttp,
+                other => unreachable!("{other:?}"),
             },
             total_timeout: straumr_base::time::Timeout::After(Duration::from_secs(5)),
             redirects: Redirect::Follow(std::num::NonZeroUsize::new(3).unwrap()),

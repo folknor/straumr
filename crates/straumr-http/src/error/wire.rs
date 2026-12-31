@@ -6,6 +6,7 @@ use straumr_http_core as core;
 use straumr_http_core::h2::conn;
 
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum WireFailure {
     Request1(core::UsageError),
     BeforeRequest,

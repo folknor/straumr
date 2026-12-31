@@ -196,11 +196,11 @@ pub(crate) mod web {
     /// How much is kept of the uploads that came in whole before their clients have
     /// cancelled them, for the handlers that go on. The engine has given their share
     /// of the connection's window back by then, so nothing else bounds them together.
-    #[cfg(feature = "h2")]
     /// One alone is always kept: the window of its stream has bounded it.
-    pub(crate) const KEPT_UPLOADS: usize = 1024 * 1024;
     #[cfg(feature = "h2")]
+    pub(crate) const KEPT_UPLOADS: usize = 1024 * 1024;
     /// How often one poll of the connection goes round before others get a turn.
+    #[cfg(feature = "h2")]
     pub(crate) const ROUNDS: usize = 32;
 
     // The rest, without a setting.

@@ -437,6 +437,7 @@ async fn http_goes_on() {
             protocol: match protocol {
                 Protocol::Http1 => ProtocolPolicy::Http1,
                 Protocol::Http2 => ProtocolPolicy::Http2PriorKnowledgeOnHttp,
+                _ => unreachable!("{protocol:?}"),
             },
             connector: Arc::new(Connector(protocol, open)),
             ..Config::default()

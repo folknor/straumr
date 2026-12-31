@@ -342,6 +342,7 @@ fn early_success_preserves_status_and_reports_unsent_upload() {
                 drop(s.write_all(&[frame(1, 5, 1, &[0x89]), frame(3, 0, 1, &[0; 4])].concat()));
                 until_closed(s);
             }),
+            _ => unreachable!("{protocol:?}"),
         };
         let mut request = Request::new(Method::PUT, &url)
             .unwrap()

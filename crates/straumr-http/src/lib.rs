@@ -68,6 +68,11 @@ mod error;
     feature = "high-level-client",
     any(feature = "blocking", feature = "tokio")
 ))]
+mod goaway;
+#[cfg(all(
+    feature = "high-level-client",
+    any(feature = "blocking", feature = "tokio")
+))]
 mod limits;
 #[cfg(all(feature = "connector", any(feature = "blocking", feature = "tokio")))]
 mod reason;

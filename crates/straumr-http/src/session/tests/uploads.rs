@@ -236,12 +236,7 @@ fn readers_that_panic_cost_nobody_an_answer() {
         cfg.limits.h2_streams(crate::StreamCount(2)).unwrap();
     });
     let second = w.entry.reserve(w.now).unwrap();
-    let calls = [
-        first,
-        #[cfg(feature = "h2")]
-        second,
-    ]
-    .map(|r| queued(r, Deadline::Never, bombs()));
+    let calls = [first, second].map(|r| queued(r, Deadline::Never, bombs()));
     let mut p = pump_of(w);
     p.push(&SETTINGS);
     p.run();

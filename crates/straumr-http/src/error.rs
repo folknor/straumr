@@ -1,17 +1,16 @@
+#[cfg(feature = "high-level-client")]
+use crate::goaway::{self, PeerGoAway};
 use crate::model::HttpFailure;
 use crate::model::SocksReply;
 pub use crate::model::{HttpDialStage as ConnectStage, HttpLimit as LimitKind};
 use crate::{StatusCode, socket::DialError, tls::TlsPeer};
 use std::{error::Error as StdError, fmt, io, sync::Arc};
-#[cfg(feature = "high-level-client")]
-use straumr_base::ids::ClientConnection;
 use straumr_base::time::Deadline;
 use straumr_base::{Shown, panics::Contained};
+#[cfg(feature = "high-level-client")]
+use straumr_base::{StreamId, ids::ClientConnection};
 #[cfg(feature = "h2")]
 use straumr_http_core::h2;
-#[cfg(feature = "high-level-client")]
-#[cfg(feature = "h2")]
-use straumr_http_core::h2::{conn::PeerGoAway, frame::StreamId};
 use straumr_tls::model::TlsCause;
 use straumr_tls::tls;
 
@@ -370,6 +369,7 @@ pub enum Dispatch {
 }
 
 #[derive(Clone)]
+#[non_exhaustive]
 pub enum Reason {
     Build(crate::BuildError),
     Context(crate::ContextError),
@@ -839,17 +839,20 @@ impl fmt::Display for Error {
             ) => write!(f, ", {stage}"),
             _ => Ok(()),
         }?;
-        #[cfg(not(all(feature = "high-level-client", feature = "h2")))]
+        #[cfg(not(feature = "high-level-client"))]
         {
             Ok(())
         }
         // Where the kind says that the connection ended, which can have come of it.
-        #[cfg(all(feature = "high-level-client", feature = "h2"))]
-        match (self.kind().connection_loss(), self.peer_goaway()) {
+        #[cfg(feature = "high-level-client")]
+        match (self.kind().connection_loss(), self.goaway()) {
             (
                 Some(ConnectionLoss::Transport | ConnectionLoss::Tls | ConnectionLoss::Ping),
-                Some(PeerGoAway { code, .. }),
-            ) => write!(f, "; the peer sent GOAWAY ({code}) on the connection"),
+                Some(goaway),
+            ) => {
+                let code = goaway::code(goaway);
+                write!(f, "; the peer sent GOAWAY ({code}) on the connection")
+            }
             _ => Ok(()),
         }
     }

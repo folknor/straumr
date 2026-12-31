@@ -92,6 +92,7 @@ pub enum SchemePolicy {
 /// A connector of the application's own can return a connection that speaks another
 /// version than it was asked for, and that is used as it is.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ProtocolPolicy {
     #[default]
     Http1,

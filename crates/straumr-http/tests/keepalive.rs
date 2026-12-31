@@ -130,5 +130,6 @@ fn guarded(driver: Driver) {
             .build()
             .unwrap()
             .block_on(check(driver)),
+        _ => unreachable!("{driver:?}"),
     });
 }

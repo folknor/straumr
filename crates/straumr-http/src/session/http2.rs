@@ -4,7 +4,7 @@ use straumr_base::time::Reading;
 use straumr_http_core::HeaderField;
 use straumr_http_core::h2::{
     ErrorCode,
-    conn::{self, Event, PeerGoAway, Receiving, ResetCause},
+    conn::{self, Event, Receiving, ResetCause},
 };
 
 pub(super) struct H2Engine {
@@ -46,7 +46,7 @@ impl H2Engine {
         self.connection
     }
     fn tick_at(&mut self, now: Reading) -> Result<Deadline> {
-        self.tick(PollInterval::at(now))
+        self.tick(now, now)
     }
 }
 
@@ -345,7 +345,7 @@ impl Engine for H2Engine {
                 .is_some_and(|end| end.passed(now).expect("one request clock"))
     }
 
-    fn tick(&mut self, PollInterval { asked, now }: PollInterval) -> Result<Deadline> {
+    fn tick(&mut self, asked: Reading, now: Reading) -> Result<Deadline> {
         if self.conn.pending_ping().is_none() {
             self.ping_end = None;
         }

@@ -214,7 +214,7 @@ These are the sizes and counts.
 | `blocking::Config::collection_limit` | 1 MiB | The body that is collected for a callback. It does not follow `ExchangeConfig::limits`. |
 | `web::Config::idle_buffer_bytes` | 1 KiB | What each buffer of a connection may keep between two requests. A larger one is released as soon as the connection has to wait for the next. |
 | `web::Config::upload_yield_every` | 128 | Parser events of an upload, or on `blocking::Server` reads that find something, before other tasks get a turn. |
-| `web::Config::http2` | on | HTTP/2, with the limits of `web::Http2`. |
+| `web::Config::http2` | on | HTTP/2, with the limits of `web::Http2`. The setting exists with the feature `h2` alone. |
 | `web::blocking::Server::session_output` | 32 MiB | Output that a parked session can leave to the server. |
 | `web::App::max_workers` | 256 | Synchronous handlers, layers and body sources that run on other threads at once, for one app on all its servers. |
 | `web::Workers::new` | 256 (what a reply gets that no app has yet) | The same for the bodies of replies that share it. |

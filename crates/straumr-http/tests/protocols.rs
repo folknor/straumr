@@ -158,6 +158,7 @@ fn an_https_server_selects_from_the_offer() {
                             .unwrap();
                         s.flush().unwrap();
                     }
+                    _ => unreachable!("{protocol:?}"),
                 }
                 drop(io::copy(&mut s, &mut io::sink()));
             });

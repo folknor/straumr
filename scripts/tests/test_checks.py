@@ -13,6 +13,7 @@ from unittest.mock import MagicMock, Mock, mock_open, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(1, str(Path(__file__).resolve().parents[2] / "devtools/fuzz-runner"))
+import check_features as features
 import check_package_files as package
 import check_release as release
 import check_workspace as workspace
@@ -142,6 +143,22 @@ class Checks(unittest.TestCase):
         self.assertTrue(list(workspace.http1_errors(consumer, inventory)))
         client["features"]["extra"] = ["engine?/h2"]
         self.assertTrue(list(workspace.http1_errors(client, inventory)))
+
+    def test_variants_behind_a_feature_need_an_open_enum(self):
+        gate = '    #[cfg(feature = "h2")]\n'
+        plain = "pub enum Version {\n    Http1,\n    Http2,\n}\n"
+        gated = plain.replace("    Http2", gate + "    /// The other.\n    #[doc(hidden)]\n    Http2")
+        several = plain.replace("    Http2", '    #[cfg(any(\n        feature = "a",\n        unix\n    ))]\n    Http2')
+        for source, wrong in [
+            (plain, 0), (gated, 1), (several, 1),
+            ("/// Text.\n#[non_exhaustive]\n#[derive(Debug)]\n" + gated, 0),
+            # Not that of the enum before it.
+            ("#[non_exhaustive]\n" + plain + gated, 1),
+            (gated.replace("pub enum", "pub(crate) enum"), 0),
+            (gated.replace('feature = "h2"', "unix"), 0),
+            ("pub enum Event {\n    Retired {\n    " + gate + "        code: u32,\n    },\n}\n", 0),
+        ]:
+            self.assertEqual(len(list(features.enum_errors(source))), wrong, source)
 
     def test_engines_only_share_base(self):
         for name, kind, count in [("straumr-base", None, 0), ("straumr-diagnostics", None, 1),

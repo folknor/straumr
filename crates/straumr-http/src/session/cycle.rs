@@ -201,7 +201,7 @@ impl<E: Engine> Session<E> {
         }
         Action::Judge(round)
     }
-    pub(super) fn verdict(&mut self, round: &Round, _now: Reading) -> Result<Action> {
+    pub(super) fn verdict(&mut self, round: &Round, now: Reading) -> Result<Action> {
         let Round {
             begun,
             turn,
@@ -219,11 +219,7 @@ impl<E: Engine> Session<E> {
         }
         self.cycle.unjudged = 0;
         let verdict = self
-            .judge(PollInterval {
-                asked: begun,
-                #[cfg(feature = "h2")]
-                now: _now,
-            })
+            .judge(PollInterval { asked: begun, now })
             .inspect_err(|_| self.cycle.fault = true)?;
         if again || verdict.acted {
             return Ok(Action::Again);

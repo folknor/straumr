@@ -1,6 +1,6 @@
 # How the family should be sliced into crates
 
-Worked out on 31 December 2026 in a spar of Claude with Codex (hrafnar profile write-l4), at dbc3f548. Steps 1 and 2 are implemented. The remaining steps are proposals. Sizes are physical lines of Rust in `src`, blank lines and comments included, as production / tests inside of the
+Worked out on 31 December 2026 in a spar of Claude with Codex (hrafnar profile write-l4), at dbc3f548. Steps 1 to 3 are implemented. The remaining steps are proposals. Sizes are physical lines of Rust in `src`, blank lines and comments included, as production / tests inside of the
 sources, divided by a script. They are not to be compared with the code column of tokei. "~" marks an estimate, wherever a cut goes
 through files. Integration tests come on top.
 
@@ -90,7 +90,9 @@ of `error`, `reason`, `model`, `telemetry` that is about connecting, and from `s
 by default and the server opts in. The connector alone, ws and proxy need none of it.
 HTTP/1.1 still recognises the preface and refuses h2c. Field size accounting belongs
 to the shared message layer. The `http1` sweep tests both drivers in isolation from
-tools and test peers that ask for both protocols.
+tools and test peers that ask for both protocols. The feature has to go along in the later steps: `HttpProtocol`,
+the offers of ALPN and `TlsSetupError::Http2Disabled` go to dial, which then needs an `h2` of its own that http turns on, and web
+forwards its `h2` to the server. The two names in `scripts/check_workspace.py` and the `http1` sweep follow.
 
 **web** gets from `straumr-server` the application half of `web/` and `router.rs`. Server keeps the drivers, HTTP/2, `park`, `outbox`, `Threads`
 and the pools of workers. `Concurrency` and its queues are policy and go to web, which needs the
