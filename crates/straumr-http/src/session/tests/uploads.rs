@@ -97,7 +97,7 @@ fn an_answer_instead_of_a_100_is_not_lost_to_a_late_reader() {
             assert_eq!(head.status.as_u16(), 200);
             let (body, end) = read(reader);
             assert_eq!(body, b"ok");
-            let error = Error::from_body(end.unwrap_err());
+            let error = end.unwrap_err();
             assert_eq!(error.kind(), ErrorKind::UploadCutShort);
             assert!(source(&error).is_none());
             assert!(!p.output().contains(&b'~'));
@@ -190,7 +190,7 @@ fn an_upload_cut_short_by_a_dead_writer_says_so() {
         }
         p.run();
         let (_, reader) = call.answer().unwrap();
-        let error = Error::from_body(read(reader).1.unwrap_err());
+        let error = read(reader).1.unwrap_err();
         assert_eq!(error.kind(), ErrorKind::UploadCutShort);
         let cause = source(&error).map(Error::kind);
         assert_eq!(cause, caused.then_some(ErrorKind::OriginTls));
@@ -261,7 +261,7 @@ fn excess_after_a_failed_write_does_not_hide_it() {
     }
     p.run();
     let (_, reader) = call.answer().unwrap();
-    let error = Error::from_body(read(reader).1.unwrap_err());
+    let error = read(reader).1.unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Transport);
 }
 

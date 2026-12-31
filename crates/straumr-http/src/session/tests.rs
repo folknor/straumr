@@ -16,6 +16,7 @@ mod dispatch;
 mod evidence;
 mod exchanges;
 mod failures;
+mod forwarding;
 mod losses;
 mod responses;
 mod retirement;
@@ -138,8 +139,7 @@ fn body_bomb() -> Body {
     }
     Body::stream(Bomb, None)
 }
-fn read(mut reader: Reader) -> (Vec<u8>, io::Result<usize>) {
-    use futures_lite::AsyncReadExt;
+fn read(mut reader: Reader) -> (Vec<u8>, Result<usize>) {
     let mut out = Vec::new();
     let end = futures_lite::future::block_on(reader.read_to_end(&mut out));
     (out, end)
@@ -615,11 +615,15 @@ const GOAWAY: [u8; 17] = [0, 0, 8, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 #[cfg(feature = "h2")]
 const H2_HEAD: [u8; 10] = [0, 0, 1, 1, 4, 0, 0, 0, 1, 0x88];
 fn take(reader: &mut Reader, n: usize) -> Result<Vec<u8>> {
-    use futures_lite::AsyncReadExt;
     let mut out = vec![0; n];
-    futures_lite::future::block_on(reader.read_exact(&mut out))
-        .map_err(Error::from_body)
-        .map(|()| out)
+    let mut len = 0;
+    while len < n {
+        match futures_lite::future::block_on(reader.read(&mut out[len..]))? {
+            0 => panic!("the body ended after {len} of {n} bytes"),
+            read => len += read,
+        }
+    }
+    Ok(out)
 }
 
 fn evidence(call: &Call) -> Evidence {

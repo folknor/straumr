@@ -1,5 +1,6 @@
 //! Reading, collection and sticky terminal failures.
 use super::*;
+use crate::body::BodySource;
 
 /// The body as read so far. How it ended is final.
 pub(super) enum ResponseBody {
@@ -29,8 +30,8 @@ impl Reading {
             return late();
         }
         let max = self.budget.probe().min(out.len());
-        let read = match Pin::new(&mut self.reader).poll_read(cx, &mut out[..max]) {
-            Poll::Ready(read) => read.map_err(Error::from_body),
+        let read = match self.reader.poll_read(cx, &mut out[..max]) {
+            Poll::Ready(read) => read,
             Poll::Pending if self.total.poll(cx).is_ready() => return late(),
             Poll::Pending => return Poll::Pending,
         };
@@ -98,14 +99,15 @@ impl Response {
     /// Read the next portion into a caller-owned buffer, resizing it as needed.
     pub async fn chunk_into(&mut self, data: &mut Vec<u8>) -> Result<usize> {
         data.resize(CHUNK, 0);
-        match self.read(data).await {
+        let body: &mut dyn BodySource = self;
+        match body.read(data).await {
             Ok(n) => {
                 data.truncate(n);
                 Ok(n)
             }
             Err(e) => {
                 data.clear();
-                Err(e.into())
+                Err(e)
             }
         }
     }
@@ -123,7 +125,8 @@ impl Response {
             reading.budget.collecting();
         }
         let mut data = Vec::new();
-        self.read_to_end(&mut data).await?;
+        let body: &mut dyn BodySource = self;
+        body.read_to_end(&mut data).await?;
         Ok(data)
     }
     pub async fn text(mut self) -> Result<String> {
@@ -140,14 +143,10 @@ impl Response {
         })
     }
 }
-impl AsyncRead for Response {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        out: &mut [u8],
-    ) -> Poll<io::Result<usize>> {
-        let s = self.get_mut();
-        let read = match &mut s.body {
+impl BodySource for Response {
+    fn poll_read(&mut self, cx: &mut Context<'_>, out: &mut [u8]) -> Poll<Result<usize>> {
+        let s = self;
+        Poll::Ready(match &mut s.body {
             ResponseBody::Failed(error) => Err(error.clone()),
             ResponseBody::Ended => Ok(0),
             ResponseBody::Reading(_) if out.is_empty() => Ok(0),
@@ -164,8 +163,17 @@ impl AsyncRead for Response {
                     error
                 })
             }
-        };
-        Poll::Ready(read.map_err(Error::into_read))
+        })
+    }
+}
+/// The only place where the failure of a response becomes an `io::Error`.
+impl AsyncRead for Response {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        out: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+        BodySource::poll_read(self.get_mut(), cx, out).map_err(Error::into_read)
     }
 }
 
@@ -181,7 +189,7 @@ impl std::ops::Deref for BlockingResponse {
 #[cfg(feature = "blocking")]
 impl io::Read for BlockingResponse {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        block_on(self.0.read(out))
+        block_on(futures_lite::AsyncReadExt::read(&mut self.0, out))
     }
 }
 #[cfg(feature = "blocking")]

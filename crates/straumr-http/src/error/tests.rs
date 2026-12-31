@@ -351,20 +351,19 @@ fn the_reader_of_a_body_says_nothing_about_this_connection() {
         TlsPeer::Origin,
         io::Error::new(io::ErrorKind::InvalidData, TlsError::BadRecordMac),
     );
-    let error = Error::request_body(other.into());
+    let error = Error::reader(other.into());
     assert_eq!((error.kind(), error.tls()), (ErrorKind::RequestBody, None));
     let source = error.source().unwrap().downcast_ref::<io::Error>().unwrap();
     assert!(source.get_ref().unwrap().is::<Error>());
     let short = crate::BodyMismatch::Short;
-    let ours = io::Error::other(crate::body::Missed(short));
-    let error = Error::request_body(ours);
+    let error = Error::request_body(RequestBodyFailure::Length(short));
     assert!(error.source().unwrap().is::<crate::BodyMismatch>());
     assert!(matches!(
         error.body_failure(),
         Some(RequestBodyFailure::Length(crate::BodyMismatch::Short))
     ));
     // One that a reader took from elsewhere says nothing of this length.
-    let error = Error::request_body(io::Error::other(short));
+    let error = Error::reader(io::Error::other(short));
     assert!(matches!(
         error.body_failure(),
         Some(RequestBodyFailure::Reader(_))
@@ -576,7 +575,7 @@ fn foreign_text_is_in_no_debug_and_no_display() {
                 .with_source(io::Error::other(nested(foreign()))),
         ),
         Error::cut_short(Some(&nested(foreign()))),
-        Error::request_body(foreign()),
+        Error::reader(foreign()),
     ] {
         let shown = format!("{error:?} {error:#?} {error}");
         assert!(!shown.contains(MARKER), "{shown}");

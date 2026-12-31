@@ -85,7 +85,7 @@ fn an_answer_beside_a_loss_knows_why_the_upload_was_cut_short() {
         p.run();
         let (head, reader) = call.answer().unwrap();
         assert_eq!(head.status.as_u16(), 200);
-        let error = Error::from_body(read(reader).1.unwrap_err());
+        let error = read(reader).1.unwrap_err();
         assert_eq!(error.kind(), ErrorKind::UploadCutShort);
         is_the_loss(source(&error).unwrap());
         assert!(p.done);
@@ -100,7 +100,7 @@ fn a_fault_beside_a_loss_does_not_hide_it() {
     lose(&p);
     p.push(&[EMPTY, b"X"].concat());
     p.run();
-    let error = Error::from_body(read(call.answer().unwrap().1).1.unwrap_err());
+    let error = read(call.answer().unwrap().1).1.unwrap_err();
     is_the_loss(&error);
     assert!(p.done);
 }
@@ -203,7 +203,7 @@ fn every_stream_knows_of_a_loss_that_came_beside_its_answer() {
     ];
     p.push(&answers.concat());
     p.run();
-    let error = Error::from_body(read(first.answer().unwrap().1).1.unwrap_err());
+    let error = read(first.answer().unwrap().1).1.unwrap_err();
     assert_eq!(error.kind(), ErrorKind::UploadCutShort);
     is_the_loss(source(&error).unwrap());
     let (head, reader) = second.answer().unwrap();

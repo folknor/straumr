@@ -9,20 +9,18 @@ use super::*;
 use zlib_rs::{Inflate, InflateError, InflateFlush, Status};
 
 pub(super) struct Gzip {
-    input: BufReader<Reader>,
     envelope: Envelope,
     /// One for all members, so that a member costs no allocation.
     inflate: Inflate,
     /// The last call filled the output, so there can be more without any more input.
     more: bool,
     /// What went wrong behind bytes that had to be handed over first.
-    failure: Option<io::Error>,
+    failure: Option<Fault>,
 }
 
 impl Gzip {
-    pub(super) fn new(input: BufReader<Reader>) -> Self {
+    pub(super) fn new() -> Self {
         Self {
-            input,
             envelope: Envelope {
                 part: Part::Fixed(0),
                 flags: 0,
@@ -36,30 +34,28 @@ impl Gzip {
     }
 }
 
-impl AsyncRead for Gzip {
-    fn poll_read(
-        self: Pin<&mut Self>,
+impl Decoder for Gzip {
+    fn poll_decode(
+        &mut self,
+        input: &mut Input,
         cx: &mut Context<'_>,
         out: &mut [u8],
-    ) -> Poll<io::Result<usize>> {
-        let s = self.get_mut();
-        if out.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
+    ) -> Poll<std::result::Result<usize, Fault>> {
+        let s = self;
         if let Some(failure) = s.failure.take() {
             return Poll::Ready(Err(failure));
         }
-        let corrupt = || fault(DecodeError::Corrupt(ContentCoding::Gzip));
+        let corrupt = || Fault::from(DecodeError::Corrupt(ContentCoding::Gzip));
         loop {
             let bytes = if s.more {
-                s.input.buffer()
+                input.buffered()
             } else {
-                let bytes = ready!(Pin::new(&mut s.input).poll_fill_buf(cx))?;
+                let bytes = ready!(input.poll_fill(cx))?;
                 if bytes.is_empty() {
                     // Only between two members is that the end.
                     return Poll::Ready(match s.envelope.part {
                         Part::Fixed(0) => Ok(0),
-                        _ => Err(fault(DecodeError::EndsEarly(ContentCoding::Gzip))),
+                        _ => Err(DecodeError::EndsEarly(ContentCoding::Gzip).into()),
                     });
                 }
                 bytes
@@ -75,20 +71,20 @@ impl AsyncRead for Gzip {
                     }
                     read += 1;
                 }
-                Pin::new(&mut s.input).consume(read);
+                input.consume(read);
                 continue;
             }
 
             let before = (s.inflate.total_in(), s.inflate.total_out());
             let status = s.inflate.decompress(bytes, out, InflateFlush::NoFlush);
             let delta = |now: u64, before: u64| {
-                usize::try_from(now - before).map_err(|_| super::local(Error::invariant()))
+                usize::try_from(now - before).map_err(|_| Fault::from(Error::invariant()))
             };
             let read = delta(s.inflate.total_in(), before.0)?;
             let written = delta(s.inflate.total_out(), before.1)?;
             // Without input there need not be any progress: then there was no more.
             let stuck = read == 0 && written == 0 && !s.more;
-            Pin::new(&mut s.input).consume(read);
+            input.consume(read);
             s.envelope.data(&out[..written]);
             s.more = written == out.len();
             let failure = match status {
@@ -100,10 +96,8 @@ impl AsyncRead for Gzip {
                 }
                 Ok(_) => stuck.then(corrupt),
                 Err(InflateError::DataError) => Some(corrupt()),
-                Err(InflateError::MemError) => Some(super::local(Error::new(
-                    crate::Reason::Local(crate::LocalKind::DecoderAllocation),
-                ))),
-                Err(_) => Some(super::local(Error::invariant())),
+                Err(InflateError::MemError) => Some(Fault::allocation()),
+                Err(_) => Some(Error::invariant().into()),
             };
             if written > 0 {
                 s.failure = failure;

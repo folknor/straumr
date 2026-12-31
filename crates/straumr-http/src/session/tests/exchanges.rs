@@ -378,11 +378,7 @@ fn a_task_whose_waker_panics_costs_nobody_the_connection() {
     let mut readers = calls.each_mut().map(|call| call.answer().unwrap().1);
     let (waker, worst) = straumr_test_support::hostile::waker();
     let mut cx = Context::from_waker(&waker);
-    assert!(
-        Pin::new(&mut readers[0])
-            .poll_read(&mut cx, &mut [0])
-            .is_pending()
-    );
+    assert!(readers[0].poll_read(&mut cx, &mut [0]).is_pending());
     discard(waker);
     for stream in [1, 3] {
         w.received(&[0, 0, 1, 0, 1, 0, 0, 0, stream, b'a']).unwrap();
@@ -409,7 +405,7 @@ fn a_call_that_is_given_up_leaves_no_waker() {
             w.received(&SETTINGS).unwrap();
             w.received(&H2_HEAD).unwrap();
             let reader = reader.insert(call.answer().unwrap().1);
-            assert!(Pin::new(reader).poll_read(&mut cx, &mut [0]).is_pending());
+            assert!(reader.poll_read(&mut cx, &mut [0]).is_pending());
         } else {
             assert!(call.sending.as_mut().poll(&mut cx).is_pending());
         }
@@ -453,7 +449,7 @@ fn a_reader_that_panics_fails_its_own_request() {
     let error = broken.answer().err().unwrap();
     assert_eq!(error.kind(), ErrorKind::RequestBody);
     let cause = std::error::Error::source(&error).unwrap();
-    assert_eq!(cause.to_string(), crate::body::Panicked.to_string());
+    assert_eq!(cause.to_string(), "the reader of the request body panicked");
     assert!(format!("{error:?}").contains("Panicked"));
     let shown = straumr_base::OperatorError::new(&error, crate::known).to_string();
     assert!(shown.contains("Panicked"), "{shown}");

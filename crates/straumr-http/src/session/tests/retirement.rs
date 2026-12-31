@@ -115,10 +115,7 @@ fn excess_behind_the_end_is_never_a_clean_end() {
         assert_eq!(call.pipe.progress.dispatch(), Dispatch::Sent);
         let (body, end) = read(reader);
         assert_eq!(body.len(), n);
-        assert_eq!(
-            Error::from_body(end.unwrap_err()).kind(),
-            ErrorKind::Protocol
-        );
+        assert_eq!(end.unwrap_err().kind(), ErrorKind::Protocol);
         assert!(w.entry.reserve(w.now).is_none());
         // The pump has the failure.
         let closed = w.entry.capacity().close(None).unwrap();

@@ -349,7 +349,7 @@ fn each_stream_of_a_broken_connection_ends_for_itself() {
     ]);
     p.run();
     let (_, reader) = first.answer().unwrap();
-    let error = Error::from_body(read(reader).1.unwrap_err());
+    let error = read(reader).1.unwrap_err();
     assert_eq!(error.kind(), ErrorKind::UploadCutShort);
     let cause = std::error::Error::source(&error).unwrap();
     let cause = cause.downcast_ref::<Error>().unwrap();

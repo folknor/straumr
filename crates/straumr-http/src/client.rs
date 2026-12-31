@@ -23,9 +23,9 @@ use crate::{
     session::{self, Entry, Home, Reservation},
 };
 use dial::{Dialed, Dialing};
+use futures_lite::AsyncRead;
 #[cfg(feature = "blocking")]
 use futures_lite::future::block_on;
-use futures_lite::{AsyncRead, AsyncReadExt};
 pub use policy::{AdmissionFailure, ReservedHeader};
 use policy::{RedirectPolicy, RedirectStep, RequestPolicy, Route};
 use pool::{Checkout, Pool, Recalled, RoutePartition, Way};

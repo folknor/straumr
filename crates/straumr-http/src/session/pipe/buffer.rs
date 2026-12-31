@@ -131,12 +131,8 @@ impl Pipe {
         assert!(std::panic::catch_unwind(panics).is_err());
     }
 }
-impl AsyncRead for Hold {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        out: &mut [u8],
-    ) -> Poll<io::Result<usize>> {
+impl crate::body::BodySource for Hold {
+    fn poll_read(&mut self, cx: &mut Context<'_>, out: &mut [u8]) -> Poll<Result<usize>> {
         if out.is_empty() {
             return Poll::Ready(Ok(0));
         }
@@ -144,12 +140,14 @@ impl AsyncRead for Hold {
         let (read, live) = std::task::ready!(p.poll_for(cx, |b| {
             if b.bytes.is_empty() {
                 let end = b.done.clone()?;
-                return Some((end.map(|()| 0).map_err(io::Error::from), false));
+                return Some((end.map(|()| 0), false));
             }
-            let read = io::Read::read(&mut b.bytes, out).inspect(|&n| {
-                b.released += n;
-            });
-            Some((read, b.done.is_none()))
+            let (front, _) = b.bytes.as_slices();
+            let n = front.len().min(out.len());
+            out[..n].copy_from_slice(&front[..n]);
+            b.bytes.drain(..n);
+            b.released += n;
+            Some((Ok(n), b.done.is_none()))
         }));
         // The pump only wants to know of an exchange it still has.
         if live {

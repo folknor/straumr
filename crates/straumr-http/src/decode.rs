@@ -1,15 +1,11 @@
 use super::*;
-use crate::body::Reader;
-use async_compression::futures::bufread::BrotliDecoder;
-use futures_lite::{AsyncBufRead, AsyncRead, io::BufReader};
+use crate::body::{BodySource, Reader};
 use mzstd::{DecodeLimits, DecodeOperation, DecoderConfig, DecoderStatus, Decompressor};
-use std::{
-    pin::Pin,
-    task::{Context, Poll, ready},
-};
+use std::task::{Context, Poll, ready};
 
 use straumr_http_core::ContentCoding;
 
+mod brotli;
 mod gzip;
 
 /// The content coding that a client was undoing.
@@ -172,12 +168,11 @@ fn decode(
 ) -> Reader {
     headers.remove(CONTENT_LENGTH);
     headers.remove(CONTENT_ENCODING);
-    let source: Reader = Box::new(Input(source));
-    let input = BufReader::with_capacity(crate::limits::DECODE_BUFFER, source);
     Box::new(Decoded {
         exchange,
         coding,
-        state: State::Initial(input),
+        input: Input::new(source),
+        state: State::Initial,
     })
 }
 
@@ -188,155 +183,148 @@ const ZSTD_LIMITS: DecodeLimits =
         Err(_) => panic!("invalid decoder window"),
     };
 
-fn decoder(coding: DecoderKind, input: BufReader<Reader>) -> Reader {
-    let decoded: Reader = match coding {
-        DecoderKind::Gzip => Box::new(gzip::Gzip::new(input)),
-        DecoderKind::Brotli => Box::new(Brotli(BrotliDecoder::new(input))),
+fn decoder(coding: DecoderKind) -> Box<dyn Decoder> {
+    match coding {
+        DecoderKind::Gzip => Box::new(gzip::Gzip::new()),
+        DecoderKind::Brotli => Box::new(brotli::Brotli::new()),
         DecoderKind::Zstd => Box::new(Zstd {
-            input,
             session: Decompressor::new(DecoderConfig::default().with_limits(ZSTD_LIMITS))
                 .into_session(),
             flush: false,
             finished: false,
         }),
-    };
-    decoded
+    }
 }
-// The codec API carries only io::Error. Mark the input before it enters
-// that API, so even an unexpected EOF from the transport stays its own.
-struct Input(Reader);
-impl AsyncRead for Input {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
+
+/// Undoes one coding. `out` is not empty, and zero is the end of the coded stream and of the
+/// input.
+trait Decoder: Send {
+    fn poll_decode(
+        &mut self,
+        input: &mut Input,
         cx: &mut Context<'_>,
         out: &mut [u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.0)
-            .poll_read(cx, out)
-            .map_err(|e| io::Error::other(Failure::Input(e)))
+    ) -> Poll<std::result::Result<usize, Fault>>;
+}
+
+/// Why a decoder stopped. Only the first is about the coding, and is reported as that. An error
+/// of the body below it, even of an end that came too soon, stays what it is.
+enum Fault {
+    Rejected(DecodeError),
+    Failed(Error),
+}
+impl From<Error> for Fault {
+    fn from(error: Error) -> Self {
+        Self::Failed(error)
     }
 }
-enum Failure {
-    Input(io::Error),
-    Codec(DecodeError),
-    Local(Error),
-}
-impl std::fmt::Debug for Failure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("decoder failure")
+impl From<DecodeError> for Fault {
+    fn from(reason: DecodeError) -> Self {
+        Self::Rejected(reason)
     }
 }
-impl std::fmt::Display for Failure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Debug::fmt(self, f)
+impl Fault {
+    fn allocation() -> Self {
+        Self::Failed(Error::new(crate::Reason::Local(
+            crate::LocalKind::DecoderAllocation,
+        )))
+    }
+    fn into_error(self, exchange: crate::model::HttpExchange) -> Error {
+        match self {
+            Self::Failed(error) => error,
+            Self::Rejected(reason) => {
+                straumr_diagnostics::report!(crate::telemetry::Event::HttpDecodeRejected {
+                    exchange,
+                    cause: reason
+                });
+                Error::new(crate::Reason::Decode(reason))
+            }
+        }
     }
 }
-impl std::error::Error for Failure where Self: Send + Sync + 'static {}
-fn fault(reason: DecodeError) -> io::Error {
-    io::Error::other(Failure::Codec(reason))
+
+/// The coded body, a buffer at a time.
+struct Input {
+    source: Reader,
+    buffer: Box<[u8]>,
+    unread: std::ops::Range<usize>,
 }
-fn local(error: Error) -> io::Error {
-    io::Error::other(Failure::Local(error))
+impl Input {
+    fn new(source: Reader) -> Self {
+        Self {
+            source,
+            buffer: vec![0; crate::limits::DECODE_BUFFER].into(),
+            unread: 0..0,
+        }
+    }
+    /// What is here already.
+    fn buffered(&self) -> &[u8] {
+        &self.buffer[self.unread.clone()]
+    }
+    /// Reads only if nothing is here. It is empty at the end of the body.
+    fn poll_fill(&mut self, cx: &mut Context<'_>) -> Poll<Result<&[u8]>> {
+        if self.unread.is_empty() {
+            self.unread = 0..ready!(self.source.poll_read(cx, &mut self.buffer))?;
+        }
+        Poll::Ready(Ok(self.buffered()))
+    }
+    fn consume(&mut self, n: usize) {
+        self.unread.start += n;
+    }
 }
-fn classify(
-    error: io::Error,
-    coding: ContentCoding,
-    exchange: crate::model::HttpExchange,
-) -> io::Error {
-    // Brotli itself reports untagged I/O failures.
-    let reason = match error.downcast::<Failure>() {
-        Ok(Failure::Input(io)) => return io,
-        Ok(Failure::Local(error)) => return error.into(),
-        Ok(Failure::Codec(reason)) => reason,
-        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => DecodeError::EndsEarly(coding),
-        Err(_) => DecodeError::Corrupt(coding),
-    };
-    report(exchange, reason);
-    Error::new(crate::Reason::Decode(reason)).into()
-}
-fn report(exchange: crate::model::HttpExchange, reason: DecodeError) {
-    use crate::telemetry::Event;
-    straumr_diagnostics::report!(Event::HttpDecodeRejected {
-        exchange,
-        cause: reason
-    });
-}
-/// What a decoder says is replaced: its text is not ours to pass on.
+
 struct Decoded {
     exchange: crate::model::HttpExchange,
     coding: DecoderKind,
+    input: Input,
     state: State,
 }
-
 enum State {
-    Initial(BufReader<Reader>),
-    Reading(Reader),
+    Initial,
+    Reading(Box<dyn Decoder>),
     Empty,
 }
-impl AsyncRead for Decoded {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        out: &mut [u8],
-    ) -> Poll<io::Result<usize>> {
-        let (coding, exchange) = (self.coding, self.exchange);
+impl BodySource for Decoded {
+    fn poll_read(&mut self, cx: &mut Context<'_>, out: &mut [u8]) -> Poll<Result<usize>> {
+        if out.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
         // Only the framed reader can confirm an empty body. Peek without
         // consuming anything, so even a one-byte prefix goes to the decoder.
-        let decoded = loop {
+        loop {
             match &mut self.state {
-                State::Initial(input) => {
-                    let empty = ready!(Pin::new(input).poll_fill_buf(cx))
-                        .map_err(|e| classify(e, content(coding), exchange))?
-                        .is_empty();
-                    let State::Initial(input) = std::mem::replace(&mut self.state, State::Empty)
-                    else {
-                        return Poll::Ready(Err(Error::invariant().into()));
+                State::Initial => {
+                    let empty = ready!(self.input.poll_fill(cx))?.is_empty();
+                    self.state = if empty {
+                        State::Empty
+                    } else {
+                        State::Reading(decoder(self.coding))
                     };
-                    if !empty {
-                        self.state = State::Reading(decoder(coding, input));
-                    }
                 }
-                State::Reading(decoded) => break decoded,
+                State::Reading(decoder) => {
+                    let read = ready!(decoder.poll_decode(&mut self.input, cx, out));
+                    return Poll::Ready(read.map_err(|fault| fault.into_error(self.exchange)));
+                }
                 State::Empty => return Poll::Ready(Ok(0)),
             }
-        };
-        Pin::new(decoded)
-            .poll_read(cx, out)
-            .map_err(|e| classify(e, content(coding), exchange))
-    }
-}
-struct Brotli(BrotliDecoder<BufReader<Reader>>);
-impl AsyncRead for Brotli {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        out: &mut [u8],
-    ) -> Poll<io::Result<usize>> {
-        let n = ready!(Pin::new(&mut self.0).poll_read(cx, out))?;
-        // Decoder EOF cannot hide a missing HTTP terminator or trailing data.
-        if n == 0 && !ready!(Pin::new(self.0.get_mut()).poll_fill_buf(cx))?.is_empty() {
-            return Poll::Ready(Err(fault(DecodeError::TrailingData(ContentCoding::Br))));
         }
-        Poll::Ready(Ok(n))
     }
 }
-fn zstd_error(error: &mzstd::DecodeError) -> io::Error {
+fn zstd_fault(error: &mzstd::DecodeError) -> Fault {
     use mzstd::DecodeError as Z;
     let coding = ContentCoding::Zstd;
     match *error {
         Z::WindowLimitExceeded { window_size, limit } => {
-            fault(DecodeError::Window { window_size, limit })
+            DecodeError::Window { window_size, limit }.into()
         }
         Z::DictionaryUnsupported { .. } | Z::DictionaryMismatch { .. } => {
-            fault(DecodeError::DictionaryRequired)
+            DecodeError::DictionaryRequired.into()
         }
-        Z::UnexpectedEndOfInput => fault(DecodeError::EndsEarly(coding)),
+        Z::UnexpectedEndOfInput => DecodeError::EndsEarly(coding).into(),
         Z::InvalidData { .. } | Z::ChecksumMismatch { .. } | Z::ContentSizeMismatch { .. } => {
-            fault(DecodeError::Corrupt(coding))
+            DecodeError::Corrupt(coding).into()
         }
-        Z::AllocationFailed => local(Error::new(crate::Reason::Local(
-            crate::LocalKind::DecoderAllocation,
-        ))),
+        Z::AllocationFailed => Fault::allocation(),
         // Streaming output and no session byte limits. The upstream enum is
         // non-exhaustive, so unknown failures also need a fallback.
         // Concatenated frames are enabled. Only single-frame mode can
@@ -345,8 +333,8 @@ fn zstd_error(error: &mzstd::DecodeError) -> io::Error {
         | Z::OutputTooSmall { .. }
         | Z::InputLimitExceeded { .. }
         | Z::OutputLimitExceeded { .. }
-        | Z::InvalidState => local(Error::invariant()),
-        _ => local(Error::invariant()),
+        | Z::InvalidState => Error::invariant().into(),
+        _ => Error::invariant().into(),
     }
 }
 
@@ -356,18 +344,18 @@ fn zstd_error(error: &mzstd::DecodeError) -> io::Error {
 /// only fail where others do not. The window, the limits, the size and the checksum of a frame hold for
 /// them as well.
 struct Zstd {
-    input: BufReader<Reader>,
     session: mzstd::DecoderSessionOwned,
     flush: bool,
     finished: bool,
 }
-impl AsyncRead for Zstd {
-    fn poll_read(
-        self: Pin<&mut Self>,
+impl Decoder for Zstd {
+    fn poll_decode(
+        &mut self,
+        input: &mut Input,
         cx: &mut Context<'_>,
         out: &mut [u8],
-    ) -> Poll<io::Result<usize>> {
-        let s = self.get_mut();
+    ) -> Poll<std::result::Result<usize, Fault>> {
+        let s = self;
         loop {
             if s.finished {
                 return Poll::Ready(Ok(0));
@@ -377,7 +365,7 @@ impl AsyncRead for Zstd {
             let p = if s.flush {
                 s.session.flush(out)
             } else {
-                let bytes = ready!(Pin::new(&mut s.input).poll_fill_buf(cx))?;
+                let bytes = ready!(input.poll_fill(cx))?;
                 if bytes.is_empty() {
                     reason = DecodeError::EndsEarly(ContentCoding::Zstd);
                     s.session.finish(out)
@@ -385,12 +373,12 @@ impl AsyncRead for Zstd {
                     s.session.process(bytes, out, DecodeOperation::Process)
                 }
             }
-            .map_err(|failure| zstd_error(&failure.into_error()))?;
-            Pin::new(&mut s.input).consume(p.consumed);
+            .map_err(|failure| zstd_fault(&failure.into_error()))?;
+            input.consume(p.consumed);
             s.flush = p.status == DecoderStatus::NeedsOutput;
             s.finished = p.status == DecoderStatus::Finished;
             if p.consumed == 0 && p.produced == 0 && !s.finished && flushing == s.flush {
-                return Poll::Ready(Err(fault(reason)));
+                return Poll::Ready(Err(reason.into()));
             }
             if p.produced > 0 {
                 return Poll::Ready(Ok(p.produced));
@@ -413,13 +401,9 @@ struct Bounded {
     left: u64,
     turns: u8,
 }
-impl AsyncRead for Bounded {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        out: &mut [u8],
-    ) -> Poll<io::Result<usize>> {
-        let s = self.get_mut();
+impl BodySource for Bounded {
+    fn poll_read(&mut self, cx: &mut Context<'_>, out: &mut [u8]) -> Poll<Result<usize>> {
+        let s = self;
         if s.turns == crate::limits::DECODE_TURNS {
             s.turns = 0;
             straumr_base::time::repoll(cx.waker());
@@ -427,7 +411,7 @@ impl AsyncRead for Bounded {
         }
         s.turns += 1;
         let max = crate::body::budget::probe_size(s.left, out.len());
-        let n = ready!(Pin::new(&mut s.source).poll_read(cx, &mut out[..max]))?;
+        let n = ready!(s.source.poll_read(cx, &mut out[..max]))?;
         s.left = s
             .left
             .checked_sub(n as u64)
@@ -439,7 +423,8 @@ impl AsyncRead for Bounded {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures_lite::{AsyncReadExt, future::block_on, io::Cursor};
+    use crate::body::tests::bytes;
+    use futures_lite::future::block_on;
     use proptest::prelude::*;
     use std::sync::{
         Arc,
@@ -464,30 +449,23 @@ mod tests {
     #[test]
     fn unexpected_eof_from_input_is_not_a_codec_rejection() {
         struct Cut;
-        impl AsyncRead for Cut {
-            fn poll_read(
-                self: Pin<&mut Self>,
-                _: &mut Context<'_>,
-                _: &mut [u8],
-            ) -> Poll<io::Result<usize>> {
-                Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()))
+        impl BodySource for Cut {
+            fn poll_read(&mut self, _: &mut Context<'_>, _: &mut [u8]) -> Poll<Result<usize>> {
+                let cut = io::ErrorKind::UnexpectedEof;
+                Poll::Ready(Err(Error::broken(None, true, io::Error::from(cut))))
             }
         }
         for coding in ["gzip", "br", "zstd"] {
             let mut body = reader(&mut map(&[coding]), Box::new(Cut), connection());
-            let error = block_on(body.read(&mut [0])).unwrap_err();
-            assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
-            assert!(error.get_ref().is_none());
+            let (read, events) = straumr_diagnostics::gather(|| block_on(body.read(&mut [0])));
+            assert_eq!(read.unwrap_err().kind(), ErrorKind::Truncated);
+            assert_eq!(events.len(), 0);
         }
     }
     #[test]
     fn allocation_failure_is_local() {
-        let io = classify(
-            zstd_error(&mzstd::DecodeError::AllocationFailed),
-            ContentCoding::Zstd,
-            connection(),
-        );
-        let error = io.get_ref().unwrap().downcast_ref::<Error>().unwrap();
+        let fault = zstd_fault(&mzstd::DecodeError::AllocationFailed);
+        let error = fault.into_error(connection());
         assert_eq!(
             error.kind(),
             ErrorKind::Local(crate::LocalKind::DecoderAllocation)
@@ -505,8 +483,8 @@ mod tests {
         let wake = Arc::new(Wake(AtomicUsize::new(0)));
         let waker = std::task::Waker::from(std::sync::Arc::clone(&wake));
         let mut cx = Context::from_waker(&waker);
-        let mut source = bounded(Box::new(Cursor::new(Vec::<u8>::new())), WireBytes(0));
-        let mut read = || Pin::new(&mut source).poll_read(&mut cx, &mut [0]);
+        let mut source = bounded(bytes(b""), WireBytes(0));
+        let mut read = || source.poll_read(&mut cx, &mut [0]);
         for _ in 0..crate::limits::DECODE_TURNS {
             assert!(matches!(read(), Poll::Ready(Ok(0))));
         }
@@ -520,11 +498,7 @@ mod tests {
         let mib = (1usize << crate::limits::ZSTD_WINDOW_LOG) >> 20;
         assert!(include_str!("../README.md").contains(&format!("windows up to {mib} MiB")));
         let frame = vec![0x28u8, 0xb5, 0x2f, 0xfd, 0, 0x70, 1, 0, 0];
-        let mut body = reader(
-            &mut map(&["zstd"]),
-            Box::new(Cursor::new(frame)),
-            connection(),
-        );
+        let mut body = reader(&mut map(&["zstd"]), bytes(&frame), connection());
         assert_eq!(block_on(body.read_to_end(&mut Vec::new())).unwrap(), 0);
     }
 
@@ -532,13 +506,8 @@ mod tests {
     fn oversized_zstd_window_is_a_limit() {
         // Non-single-segment frame with window log 25 and a final empty block.
         let frame = vec![0x28u8, 0xb5, 0x2f, 0xfd, 0, 0x78, 1, 0, 0];
-        let mut body = reader(
-            &mut map(&["zstd"]),
-            Box::new(Cursor::new(frame)),
-            connection(),
-        );
-        let io = block_on(body.read_to_end(&mut Vec::new())).unwrap_err();
-        let error = io.get_ref().unwrap().downcast_ref::<Error>().unwrap();
+        let mut body = reader(&mut map(&["zstd"]), bytes(&frame), connection());
+        let error = block_on(body.read_to_end(&mut Vec::new())).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Limit(LimitKind::DecoderWindow));
     }
 
@@ -547,11 +516,7 @@ mod tests {
         for advertised in advertised_codings() {
             let mut headers = HeaderMap::new();
             headers.insert(CONTENT_ENCODING, HeaderValue::from_str(advertised).unwrap());
-            let mut decoded = reader(
-                &mut headers,
-                Box::new(Cursor::new(Vec::<u8>::new())),
-                connection(),
-            );
+            let mut decoded = reader(&mut headers, bytes(b""), connection());
             assert_eq!(block_on(decoded.read(&mut [0])).unwrap(), 0, "{advertised}");
             assert!(!headers.contains_key(CONTENT_ENCODING), "{advertised}");
         }
@@ -590,7 +555,7 @@ mod tests {
         for fields in [&["gzip, br"][..], &["gzip", "br"], &["x-unknown"]] {
             let mut h = map(fields);
             let before = h.clone();
-            let source: Reader = Box::new(Cursor::new(b"\x00raw\xff".to_vec()));
+            let source = bytes(b"\x00raw\xff");
             let mut out = Vec::new();
             block_on(reader(&mut h, source, connection()).read_to_end(&mut out)).unwrap();
             assert_eq!(out, b"\x00raw\xff", "{fields:?}");
@@ -598,8 +563,7 @@ mod tests {
         }
         // A known coding is undone and its headers go.
         let mut h = map(&["x-gzip"]);
-        let source: Reader = Box::new(Cursor::new(Vec::new()));
-        let _ = reader(&mut h, source, connection());
+        let _ = reader(&mut h, bytes(b""), connection());
         assert!(!h.contains_key(CONTENT_ENCODING) && !h.contains_key(CONTENT_LENGTH));
     }
     /// One byte at a time, each only when asked again.
@@ -608,12 +572,8 @@ mod tests {
         waited: bool,
         cut: bool,
     }
-    impl AsyncRead for Steps {
-        fn poll_read(
-            mut self: Pin<&mut Self>,
-            cx: &mut Context<'_>,
-            out: &mut [u8],
-        ) -> Poll<io::Result<usize>> {
+    impl BodySource for Steps {
+        fn poll_read(&mut self, cx: &mut Context<'_>, out: &mut [u8]) -> Poll<Result<usize>> {
             self.waited = !self.waited;
             if self.waited {
                 cx.waker().wake_by_ref();
@@ -624,8 +584,122 @@ mod tests {
                     out[0] = byte;
                     Poll::Ready(Ok(1))
                 }
-                None if self.cut => Poll::Ready(Err(Error::new(crate::Reason::Truncated).into())),
+                None if self.cut => Poll::Ready(Err(Error::new(crate::Reason::Truncated))),
                 None => Poll::Ready(Ok(0)),
+            }
+        }
+    }
+    /// Output that fills every buffer, input that comes a byte at a time, and what is wrong only
+    /// behind the end of the stream.
+    #[test]
+    fn brotli_gives_all_of_it_whatever_the_pieces() {
+        let plain: Vec<u8> = (0..30_000u32)
+            .map(|n| (n * n / 700).to_le_bytes()[0])
+            .collect();
+        let packed = encode_run("br", &plain);
+        let why = |error: &Error| match error.reason() {
+            crate::Reason::Decode(reason) => Some(*reason),
+            _ => None,
+        };
+        let read = |stream: &[u8], cut, size| {
+            let source = Steps {
+                bytes: Vec::from(stream).into_iter(),
+                waited: false,
+                cut,
+            };
+            let mut body = reader(&mut map(&["br"]), Box::new(source), connection());
+            let (mut out, mut buf) = (Vec::new(), vec![0; size]);
+            loop {
+                match block_on(body.read(&mut buf)) {
+                    Ok(0) => return (out, Ok(())),
+                    Ok(n) => out.extend(&buf[..n]),
+                    Err(error) => return (out, Err((error.kind(), why(&error)))),
+                }
+            }
+        };
+        let longer = [&packed[..], b"x"].concat();
+        let trailing = DecodeError::TrailingData(ContentCoding::Br);
+        let trailing = Err((ErrorKind::Decode, Some(trailing)));
+        for size in [1, 7, 1000, 100_000] {
+            for (stream, cut, end) in [
+                (&packed, false, Ok(())),
+                (&packed, true, Err((ErrorKind::Truncated, None))),
+                (&longer, false, trailing),
+            ] {
+                let (out, ended) = read(stream, cut, size);
+                assert!(out == plain, "{size}");
+                assert_eq!(ended, end, "{size}");
+            }
+            let (out, ended) = read(&packed[..packed.len() / 2], false, size);
+            assert!(plain.starts_with(&out));
+            let early = DecodeError::EndsEarly(ContentCoding::Br);
+            assert_eq!(ended, Err((ErrorKind::Decode, Some(early))));
+            // What is too much can also come along with the rest.
+            let mut body = reader(&mut map(&["br"]), bytes(&longer), connection());
+            let mut out = Vec::new();
+            let error = block_on(body.read_to_end(&mut out)).unwrap_err();
+            assert!(out == plain);
+            assert_eq!(Err((error.kind(), why(&error))), trailing);
+        }
+        // All of it is here, and the body has not said yet that it ends.
+        struct Open(Reader);
+        impl BodySource for Open {
+            fn poll_read(&mut self, cx: &mut Context<'_>, out: &mut [u8]) -> Poll<Result<usize>> {
+                match ready!(self.0.poll_read(cx, out)) {
+                    Ok(0) => Poll::Pending,
+                    read => Poll::Ready(read),
+                }
+            }
+        }
+        let open = Box::new(Open(bytes(&packed)));
+        let mut body = reader(&mut map(&["br"]), open, connection());
+        let mut buf = [0; 1000];
+        for part in plain.chunks(1000) {
+            let mut got = 0;
+            while got < part.len() {
+                let read = body.read(&mut buf[got..part.len()]);
+                let n = block_on(futures_lite::future::poll_once(read)).unwrap();
+                let n = n.unwrap();
+                assert_ne!(n, 0);
+                got += n;
+            }
+            assert!(buf[..got] == *part);
+        }
+        let read = body.read(&mut buf);
+        assert!(block_on(futures_lite::future::poll_once(read)).is_none());
+    }
+    /// An upload can fail after the head of its response, which then ends with that: while the
+    /// decoder needs more, and also behind the end of the coded stream.
+    #[test]
+    fn the_failure_of_an_upload_passes_a_decoder_as_it_is() {
+        struct Fails(Reader);
+        impl BodySource for Fails {
+            fn poll_read(&mut self, cx: &mut Context<'_>, out: &mut [u8]) -> Poll<Result<usize>> {
+                match ready!(self.0.poll_read(cx, out)) {
+                    Ok(0) => Poll::Ready(Err(Error::reader(io::ErrorKind::UnexpectedEof.into()))),
+                    read => Poll::Ready(read),
+                }
+            }
+        }
+        let plain = [b'a'; 300];
+        for coding in ["gzip", "br", "zstd"] {
+            let packed = encode_run(coding, &plain);
+            for n in [packed.len(), packed.len() - 1, 1, 0] {
+                let source = Box::new(Fails(bytes(&packed[..n])));
+                let mut body = reader(&mut map(&[coding]), source, connection());
+                let mut out = Vec::new();
+                let (end, events) =
+                    straumr_diagnostics::gather(|| block_on(body.read_to_end(&mut out)));
+                assert!(plain.starts_with(&out), "{coding} {n}");
+                assert!(n < packed.len() || out == plain, "{coding}");
+                assert!(
+                    matches!(
+                        end.unwrap_err().body_failure(),
+                        Some(crate::RequestBodyFailure::Reader(_))
+                    ),
+                    "{coding} {n}"
+                );
+                assert_eq!(events.len(), 0, "{coding} {n}");
             }
         }
     }
@@ -645,7 +719,7 @@ mod tests {
             let mut body = reader(&mut map(&[coding]), Box::new(source), connection());
             let end = block_on(body.read_to_end(&mut out));
             assert!(out.is_empty());
-            end.map_err(|e| Error::from_body(e).kind())
+            end.map_err(|e| e.kind())
         };
         let truncated = Err(ErrorKind::Truncated);
         let broken = Err(ErrorKind::Decode);
@@ -677,7 +751,6 @@ mod tests {
                 Ok(0) => return (out, Ok(())),
                 Ok(n) => out.extend(&buf[..n]),
                 Err(error) => {
-                    let error = Error::from_body(error);
                     let reason = std::error::Error::source(&error).unwrap();
                     return (out, Err(*reason.downcast_ref().unwrap()));
                 }
@@ -755,8 +828,7 @@ mod tests {
             .map(|byte| byte.iter().rev().fold(0, |all, bit| all << 1 | bit));
         let member: Vec<u8> = EMPTY_GZIP[..10].iter().copied().chain(packed).collect();
         for size in [1, 2, 64] {
-            let source: Reader = Box::new(Cursor::new(member.clone()));
-            let mut body = reader(&mut map(&["gzip"]), source, connection());
+            let mut body = reader(&mut map(&["gzip"]), bytes(&member), connection());
             let mut out = Vec::new();
             let mut buf = vec![0; size];
             let failed = loop {
@@ -765,7 +837,7 @@ mod tests {
                         assert_ne!(n, 0);
                         out.extend(&buf[..n]);
                     }
-                    Err(error) => break Error::from_body(error).kind(),
+                    Err(error) => break error.kind(),
                 }
             };
             assert_eq!(
@@ -802,17 +874,13 @@ mod tests {
     }
 
     struct Counted {
-        input: Cursor<Vec<u8>>,
+        input: Reader,
         consumed: Arc<AtomicUsize>,
     }
 
-    impl AsyncRead for Counted {
-        fn poll_read(
-            mut self: Pin<&mut Self>,
-            cx: &mut Context<'_>,
-            out: &mut [u8],
-        ) -> Poll<io::Result<usize>> {
-            let n = ready!(Pin::new(&mut self.input).poll_read(cx, out))?;
+    impl BodySource for Counted {
+        fn poll_read(&mut self, cx: &mut Context<'_>, out: &mut [u8]) -> Poll<Result<usize>> {
+            let n = ready!(self.input.poll_read(cx, out))?;
             self.consumed.fetch_add(n, Ordering::Relaxed);
             Poll::Ready(Ok(n))
         }
@@ -826,11 +894,8 @@ mod tests {
         match ContentCoding::parse(coding).unwrap() {
             ContentCoding::Gzip => gzip_member(plain),
             ContentCoding::Br => {
-                use async_compression::futures::bufread::BrotliEncoder;
-                let mut encoder = BrotliEncoder::new(Cursor::new(plain));
-                let mut packed = Vec::new();
-                block_on(encoder.read_to_end(&mut packed)).unwrap();
-                packed
+                let mut encoder = mbrotli::Compressor::new(Default::default()).unwrap();
+                encoder.compress(plain).unwrap()
             }
             ContentCoding::Zstd => {
                 // Single segment, two-byte content size biased by 256, one final RLE block.
@@ -855,13 +920,19 @@ mod tests {
             for coding in advertised_codings() {
                 let consumed = Arc::new(AtomicUsize::new(0));
                 let input = Counted {
-                    input: Cursor::new(bytes.clone()),
+                    input: crate::body::tests::bytes(&bytes),
                     consumed: Arc::clone(&consumed),
                 };
                 let source = bounded(Box::new(input), WireBytes(limit as u64));
-                let mut stream = reader(&mut map(&[coding]), source, connection()).take(4096);
-                let end = block_on(stream.read_to_end(&mut Vec::new()))
-                    .map_err(|e| Error::from_body(e).kind());
+                let mut stream = reader(&mut map(&[coding]), source, connection());
+                let mut left = 4096;
+                let end = loop {
+                    match block_on(stream.read(&mut vec![0; left])) {
+                        Err(e) => break Err(e.kind()),
+                        Ok(n) if n == 0 || n == left => break Ok(()),
+                        Ok(n) => left -= n,
+                    }
+                };
                 // The entire cursor fits in the initial fill, before any codec can reject it.
                 prop_assert_eq!(consumed.load(Ordering::Relaxed), bytes.len().min(limit + 1), "{}", coding);
                 let over = Err(ErrorKind::Limit(LimitKind::WireBody));
@@ -883,7 +954,7 @@ mod tests {
                 prop_assert!(packed.len() < len);
                 let wire = WireBytes(packed.len() as u64);
                 for limit in [len, cut % len] {
-                    let source = bounded(Box::new(Cursor::new(packed.clone())), wire);
+                    let source = bounded(bytes(&packed), wire);
                     let mut stream = reader(&mut map(&[coding]), source, connection());
                     let mut budget = BodyBudget::new(DecodedBytes(limit as u64), None, BufferedBytes(u64::MAX));
                     let mut buf = [0; 127];
@@ -916,7 +987,7 @@ mod tests {
                 let source = bounded(Box::new(steps), WireBytes(wire.0 - 1));
                 let mut stream = reader(&mut map(&[coding]), source, connection());
                 let error = block_on(stream.read_to_end(&mut Vec::new())).unwrap_err();
-                prop_assert_eq!(Error::from_body(error).kind(), ErrorKind::Limit(LimitKind::WireBody), "{}", coding);
+                prop_assert_eq!(error.kind(), ErrorKind::Limit(LimitKind::WireBody), "{}", coding);
             }
         }
     }

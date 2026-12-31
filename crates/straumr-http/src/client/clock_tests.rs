@@ -65,6 +65,13 @@ impl AsyncRead for LateFailure {
     }
 }
 
+impl crate::body::BodySource for LateFailure {
+    fn poll_read(&mut self, _: &mut Context<'_>, _: &mut [u8]) -> Poll<Result<usize>> {
+        self.0.slip(Duration::from_secs(1));
+        Poll::Ready(Err(Error::new(crate::Reason::Truncated)))
+    }
+}
+
 fn assert_late(error: &Error, cause: ErrorKind) {
     assert_eq!(error.kind(), ErrorKind::TotalTimeout);
     let source = std::error::Error::source(error).unwrap();

@@ -150,6 +150,27 @@ impl WriteSpan {
             Dispatch::NotSent
         }
     }
+    /// How long the head is if all of it is still in the queue of so many bytes, with nothing
+    /// before it and only its own body behind it.
+    fn unsent_head(&self, queued: usize) -> Option<usize> {
+        match self.wire {
+            Transmission::Serial {
+                head,
+                tail,
+                started: false,
+                ..
+            } if head > 0 && head <= tail && tail == queued => Some(head),
+            _ => None,
+        }
+    }
+    /// The head in the queue is another one now. The body behind it is the same.
+    fn replace_head(&mut self, new: usize, queued: usize) {
+        match &mut self.wire {
+            Transmission::Serial { head, tail, .. } => (*head, *tail) = (new, queued),
+            #[cfg(feature = "h2")]
+            Transmission::Multiplexed(_) => {}
+        }
+    }
     fn pending(&self) -> bool {
         match &self.wire {
             Transmission::Serial { tail, .. } => *tail > 0,
@@ -326,7 +347,9 @@ impl<Upload: Copy> Exchange<Upload> {
             // panic: is dropped here, and its request fails.
             let read = catch_unwind(poll).unwrap_or_else(|panic| {
                 discard(panic);
-                Poll::Ready(Err(io::Error::other(crate::body::Panicked)))
+                Poll::Ready(Err(Error::request_body(
+                    crate::RequestBodyFailure::Panicked,
+                )))
             });
             match read {
                 Poll::Ready(Ok(block)) => {
@@ -337,7 +360,7 @@ impl<Upload: Copy> Exchange<Upload> {
                     self.chunk.clear();
                     return Poll::Pending;
                 }
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(Error::request_body(e))),
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
             }
             // The caller can give up while its reader runs. Once HTTP/2
             // queues DATA, even a reset cannot take those bytes back.
@@ -1269,14 +1292,18 @@ impl<E: Engine> Session<E> {
         let Some((key, wire)) = self.wire.serial() else {
             return Ok(());
         };
-        wire.before_write().map_err(|e| {
-            let started = self.active.get(&key).is_some_and(|x| x.span.started());
-            if started {
-                Error::interrupted_write(e)
-            } else {
-                e
-            }
-        })
+        // What is left of a request that is over does not go out: see `withdrawn`.
+        let Some(x) = self.active.get_mut(&key) else {
+            return Ok(());
+        };
+        wire.before_write(&x.job.req.head, &mut x.span)
+            .map_err(|e| {
+                if x.span.started() {
+                    Error::interrupted_write(e)
+                } else {
+                    e
+                }
+            })
     }
 
     /// The request that has the wire to itself is answered, out of time or given

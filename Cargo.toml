@@ -13,12 +13,12 @@ members = [
 # compares them.
 [workspace.dependencies]
 async-channel = "2.5.0"
-async-compression = { version = "0.4.56", default-features = false }
 async-io = "2.7.0"
 async-lock = "3.5.0"
 async-net = "2.0.0"
 base64 = "0.23.1"
 boa_engine = { version = "0.22.0", default-features = false }
+brotli-decompressor = { version = "6.4.2", default-features = false }
 bytes = "1.12.2"
 crc32fast = { version = "1.5.6", default-features = false, features = ["std"] }
 errno = "0.3.15"

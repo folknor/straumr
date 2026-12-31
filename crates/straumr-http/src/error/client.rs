@@ -120,21 +120,63 @@ impl CallRecord {
 
 /// What the HTTP client observed while consuming the request body.
 #[non_exhaustive]
-pub enum RequestBodyFailure<'a> {
+#[derive(Clone)]
+pub enum RequestBodyFailure {
+    /// The reader panicked while the connection read from it.
     Panicked,
-    ImpossibleCount,
+    /// The reader reported more bytes than its buffer holds. If it met such a count in a stream
+    /// that it reads from itself, that is an error of the reader's and [`Self::Reader`].
+    ImpossibleCount(straumr_base::BadCount),
+    /// The body did not have the declared length. A reader's own error that holds such a
+    /// mismatch is about something else, and is [`Self::Reader`].
     Length(crate::BodyMismatch),
     /// Inspect explicitly. The reader's error may contain private data.
-    Reader(&'a io::Error),
+    Reader(Held<io::Error>),
 }
 
-impl fmt::Debug for RequestBodyFailure<'_> {
+impl fmt::Debug for RequestBodyFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Panicked => f.write_str("Panicked"),
-            Self::ImpossibleCount => f.write_str("ImpossibleCount"),
+            Self::ImpossibleCount(count) => f.debug_tuple("ImpossibleCount").field(count).finish(),
             Self::Length(mismatch) => f.debug_tuple("Length").field(mismatch).finish(),
             Self::Reader(error) => f.debug_tuple("Reader").field(&error.kind()).finish(),
+        }
+    }
+}
+impl fmt::Display for RequestBodyFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Panicked => "the reader of the request body panicked",
+            Self::ImpossibleCount(_) => {
+                "request body reader returned more bytes than its buffer holds"
+            }
+            Self::Length(_) => "the request body did not have its declared length",
+            Self::Reader(_) => "the reader of the request body failed",
+        })
+    }
+}
+impl StdError for RequestBodyFailure
+where
+    Self: Send + Sync + 'static,
+{
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        match self {
+            Self::Panicked => None,
+            Self::ImpossibleCount(count) => Some(count),
+            Self::Length(mismatch) => Some(mismatch),
+            Self::Reader(error) => Some(&***error),
+        }
+    }
+}
+impl RequestBodyFailure {
+    /// The source of the [`Error`]: what the reader or the length said by itself, if that is an
+    /// error already.
+    pub(super) fn cause(&self) -> &(dyn StdError + 'static) {
+        match self {
+            Self::Length(mismatch) => mismatch,
+            Self::Reader(error) => &***error,
+            Self::Panicked | Self::ImpossibleCount(_) => self,
         }
     }
 }
@@ -260,23 +302,21 @@ impl Error {
         }
     }
 
-    /// Only our own startup marker identifies a local refusal. What the
-    /// reader's error says of TLS or of a request is about another one.
-    pub(crate) fn request_body(error: io::Error) -> Self {
-        #[cfg(feature = "blocking")]
-        let error = match error.downcast::<crate::body::ReaderRefusal>() {
-            Ok(crate::body::ReaderRefusal(kind, source)) => {
-                return Self::foreign(Reason::Local(kind), source);
-            }
-            Err(error) => error,
-        };
-        let mismatch = error
-            .get_ref()
-            .and_then(|e| e.downcast_ref::<crate::body::Missed>());
-        match mismatch {
-            Some(&crate::body::Missed(mismatch)) => Self::new(Reason::BodyLength(mismatch)),
-            None => Self::new(Reason::Reader(Contained::new(Arc::new(error)))),
-        }
+    pub(crate) fn request_body(failure: RequestBodyFailure) -> Self {
+        Self::new(Reason::RequestBody(failure))
+    }
+    /// The reader of a request's body failed with this. Whatever is in there of TLS or of a
+    /// request, also if a response gave it, is about another one, so nothing of it is taken over.
+    pub(crate) fn reader(error: io::Error) -> Self {
+        Self::request_body(RequestBodyFailure::Reader(Contained::new(Arc::new(error))))
+    }
+    pub(crate) fn impossible_count(count: straumr_base::BadCount) -> Self {
+        Self::request_body(RequestBodyFailure::ImpossibleCount(count))
+    }
+    /// The reader never began, for want of a place or of a thread.
+    #[cfg(feature = "blocking")]
+    pub(crate) fn reader_refused(kind: LocalKind, error: io::Error) -> Self {
+        Self::foreign(Reason::Local(kind), error)
     }
 
     /// A forward proxy speaks once the connection is there. The stage of an
@@ -315,19 +355,11 @@ impl Error {
     }
 
     /// The immediate body failure. A nested client error belongs to the reader.
-    pub fn body_failure(&self) -> Option<RequestBodyFailure<'_>> {
-        let io = match self.reason() {
-            Reason::BodyLength(e) => return Some(RequestBodyFailure::Length(*e)),
-            Reason::Reader(io) => &***io,
-            _ => return None,
-        };
-        Some(match io.get_ref() {
-            Some(e) if e.is::<crate::body::Panicked>() => RequestBodyFailure::Panicked,
-            Some(e) if e.is::<crate::body::ImpossibleCount>() => {
-                RequestBodyFailure::ImpossibleCount
-            }
-            _ => RequestBodyFailure::Reader(io),
-        })
+    pub fn body_failure(&self) -> Option<&RequestBodyFailure> {
+        match self.reason() {
+            Reason::RequestBody(failure) => Some(failure),
+            _ => None,
+        }
     }
 
     /// The original URL parse or serialization error, when construction failed.
@@ -342,18 +374,7 @@ impl Error {
 
     /// The failure of a response as a reader, which `?` gets back from this.
     pub(crate) fn into_read(self) -> io::Error {
-        let mut error = io::Error::from(self);
-        let payload = error.get_mut().and_then(|e| e.downcast_mut::<Self>());
-        if let Some(error) = payload {
-            error.provenance = Provenance::ResponseRead;
-        }
-        error
-    }
-
-    /// What the reader below a response gave, whose errors are all of the client's
-    /// own making and about this very exchange.
-    pub(crate) fn from_body(error: io::Error) -> Self {
-        Self::recover(error, |_| true)
+        self.into_io(Provenance::ResponseRead)
     }
 }
 impl Error {

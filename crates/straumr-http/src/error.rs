@@ -341,8 +341,7 @@ pub enum Reason {
     UploadCutShort,
     Io,
     StreamTls(Held<TlsFailure>),
-    BodyLength(crate::BodyMismatch),
-    Reader(Held<io::Error>),
+    RequestBody(RequestBodyFailure),
     Wire(Arc<WireFailure>),
 }
 impl Reason {
@@ -372,7 +371,7 @@ impl Reason {
             Self::UploadCutShort => ErrorKind::UploadCutShort,
             Self::Io => ErrorKind::Io,
             Self::StreamTls(e) => e.kind().into(),
-            Self::BodyLength(_) | Self::Reader(_) => ErrorKind::RequestBody,
+            Self::RequestBody(_) => ErrorKind::RequestBody,
             Self::Wire(e) => e.kind(),
         }
     }
@@ -790,8 +789,7 @@ where
     fn source(&self) -> Option<&(dyn StdError + 'static)> {
         match self.reason() {
             Reason::Wire(e) => Some(e.cause()),
-            Reason::BodyLength(e) => Some(e),
-            Reason::Reader(e) => Some(&***e),
+            Reason::RequestBody(e) => Some(e.cause()),
             Reason::Build(e) => Some(e),
             Reason::Context(e) => Some(e),
             Reason::Admission(e) => Some(e),
@@ -814,9 +812,15 @@ where
 /// [`ConnectionAborted`](io::ErrorKind::ConnectionAborted). Ask
 /// [`Error::is_timeout`] for it.
 impl From<Error> for io::Error {
-    fn from(mut error: Error) -> Self {
+    fn from(error: Error) -> Self {
+        error.into_io(Provenance::Ordinary)
+    }
+}
+
+impl Error {
+    fn into_io(self, provenance: Provenance) -> io::Error {
         use io::ErrorKind as Io;
-        error.provenance = Provenance::Ordinary;
+        let error = Self { provenance, ..self };
         let below = || {
             if let Some(ConnectReason::Dial(dial)) = error.connector() {
                 return Some(dial.io_kind());
@@ -830,20 +834,7 @@ impl From<Error> for io::Error {
                 kind => straumr_host::terminal_timeout(kind).unwrap_or(kind),
             }
         });
-        Self::new(kind, error)
-    }
-}
-
-impl Error {
-    fn recover(error: io::Error, ours: impl FnOnce(&Self) -> bool) -> Self {
-        let payload = error.get_ref().and_then(|e| e.downcast_ref::<Self>());
-        match payload.filter(|error| ours(error)) {
-            Some(own) => Self {
-                provenance: Provenance::Ordinary,
-                ..own.clone()
-            },
-            None => Self::foreign(Reason::Io, error),
-        }
+        io::Error::new(kind, error)
     }
 }
 
@@ -864,7 +855,14 @@ impl Error {
 /// write what it read yourself.
 impl From<io::Error> for Error {
     fn from(e: io::Error) -> Self {
-        Self::recover(e, |error| error.provenance == Provenance::ResponseRead)
+        let payload = e.get_ref().and_then(|e| e.downcast_ref::<Self>());
+        match payload.filter(|error| error.provenance == Provenance::ResponseRead) {
+            Some(own) => Self {
+                provenance: Provenance::Ordinary,
+                ..own.clone()
+            },
+            None => Self::foreign(Reason::Io, e),
+        }
     }
 }
 pub type Result<T> = std::result::Result<T, Error>;

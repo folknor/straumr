@@ -49,7 +49,7 @@ fn a_reported_failure_keeps_its_progress() {
         headers: HeaderMap::new(),
         redirect_refused: None,
         body: ResponseBody::Reading(Reading {
-            reader: Box::new(futures_lite::io::Cursor::new(b"ab")),
+            reader: crate::body::tests::bytes(b"ab"),
             total: cutoff.alarm(),
             budget: BodyBudget::new(crate::DecodedBytes(1), None, limit),
         }),

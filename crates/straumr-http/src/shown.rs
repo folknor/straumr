@@ -11,9 +11,7 @@ use straumr_base::Known;
 pub(crate) fn known<'a>(error: &'a (dyn StdError + 'static)) -> Option<Known<'a>> {
     straumr_dial::known(error).or_else(|| {
         straumr_base::plain!(error;
-            crate::body::Missed,
-            crate::body::Panicked,
-            crate::body::ImpossibleCount,
+            crate::RequestBodyFailure,
             crate::InvalidSetting,
             crate::BodyMismatch,
             crate::DecodeError,crate::TextError,

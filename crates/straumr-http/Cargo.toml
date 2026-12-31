@@ -15,7 +15,7 @@ all-features = true
 
 [features]
 # HTTP/2, in the offer over TLS and by prior knowledge. Without it the client is one of HTTP/1.1.
-h2 = ["straumr-http-core?/h2", "straumr-dial/h2"]
+h2 = ["straumr-http-core?/h2"]
 default = ["h2", "blocking", "webpki-roots", "public-suffix"]
 public-suffix = ["straumr-dial/public-suffix"]
 webpki-roots = ["straumr-dial/webpki-roots"]
@@ -33,9 +33,9 @@ straumr-tls = { workspace = true, features = ["futures-io"] }
 straumr-http-core = { workspace = true, optional = true, features = ["client"] }
 async-channel = { workspace = true, optional = true }
 futures-lite = { workspace = true, optional = true }
-futures-util = { workspace = true, features = ["std", "io"] }
+futures-util = { workspace = true, features = ["std"] }
 bytes.workspace = true
-async-compression = { workspace = true, features = ["futures-io", "brotli"] }
+brotli-decompressor = { workspace = true, features = ["std"] }
 crc32fast.workspace = true
 mzstd = { workspace = true, features = ["std", "decompression"] }
 zlib-rs.workspace = true
@@ -52,6 +52,7 @@ straumr-pki.workspace = true
 straumr-diagnostics = { workspace = true, features = ["observer"] }
 tokio = { workspace = true, features = ["macros", "test-util"] }
 async-channel.workspace = true
+mbrotli.workspace = true
 socket2.workspace = true
 straumr-test-support = { workspace = true, features = ["tokio"] }
 straumr-test-tls.workspace = true
