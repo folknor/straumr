@@ -196,6 +196,7 @@ pub fn line(report: &dyn Report) -> impl fmt::Display + '_ {
 
 /// Declare facts and their severity and identity together. The optional field
 /// after the metadata is also available through [`Event::fact`].
+#[doc(hidden)]
 #[macro_export]
 macro_rules! events {
     ($event:ident {

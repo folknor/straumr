@@ -10,10 +10,13 @@ pub struct ReportsOmitted {
     pub source: &'static str,
     pub subject: Option<EventSubject>,
     pub count: usize,
+    /// `Debug` if all of them are known to have been that, and otherwise `Warn`. A peer can bring
+    /// about any number of the former, and they are to make no warning.
+    pub level: Level,
 }
 impl Report for ReportsOmitted {
     fn metadata(&self) -> Metadata {
-        Metadata::new(Level::Warn, self.subject)
+        Metadata::new(self.level, self.subject)
     }
     fn fields(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
@@ -41,15 +44,17 @@ impl<T> Queue<T> {
         }
     }
     pub fn push(&mut self, item: T) {
-        if self.loss.admit(self.kept.len(), self.limit) {
+        if self.kept.len() < self.limit {
             self.kept.push_back(item);
+        } else {
+            self.omit(1);
         }
     }
     pub fn omitted(&self) -> usize {
         self.loss.count
     }
     pub fn omit(&mut self, count: usize) {
-        self.loss.count = self.loss.count.saturating_add(count);
+        self.loss.add(count, Level::Warn);
     }
     pub fn take_loss(&mut self) -> Option<ReportsOmitted> {
         self.loss.take()
@@ -82,10 +87,13 @@ impl<T, const N: usize> Inline<T, N> {
         }
     }
 
-    pub fn push(&mut self, item: T) {
-        if self.loss.admit(self.len, N) {
+    /// `level` is asked only about an item that finds no room.
+    pub fn push(&mut self, item: T, level: impl FnOnce(&T) -> Level) {
+        if self.len < N {
             self.kept[self.len] = Some(item);
             self.len += 1;
+        } else {
+            self.loss.add(1, level(&item));
         }
     }
 
@@ -104,20 +112,25 @@ impl ReportsOmitted {
             source,
             subject: None,
             count: 0,
+            level: Level::Debug,
         }
     }
 
-    fn admit(&mut self, len: usize, limit: usize) -> bool {
-        if len < limit {
-            return true;
+    fn add(&mut self, count: usize, level: Level) {
+        self.count = self.count.saturating_add(count);
+        if level != Level::Debug {
+            self.level = Level::Warn;
         }
-        self.count = self.count.saturating_add(1);
-        false
     }
 
     fn take(&mut self) -> Option<Self> {
-        let count = std::mem::take(&mut self.count);
-        (count != 0).then_some(Self { count, ..*self })
+        let rest = Self {
+            count: 0,
+            level: Level::Debug,
+            ..*self
+        };
+        let loss = std::mem::replace(self, rest);
+        (loss.count != 0).then_some(loss)
     }
 }
 
@@ -141,6 +154,7 @@ pub fn try_send<T>(
             source,
             subject,
             count: 1,
+            level: Level::Warn,
         }),
         TrySendError::Disconnected(_) => Refusal::Closed,
     })
@@ -152,7 +166,7 @@ fn a_slot_can_be_reused_without_losing_the_accepted_prefix() {
     let mut batch = Inline::<_, 2>::new("test");
     for item in 0..4 {
         queue.push(item);
-        batch.push(item);
+        batch.push(item, |_| Level::Error);
     }
     let (entries, loss) = batch.finish();
     assert!(entries.eq([0, 1]));
@@ -161,6 +175,29 @@ fn a_slot_can_be_reused_without_losing_the_accepted_prefix() {
     assert_eq!(queue.pop(), Some(0));
     queue.push(4);
     assert_eq!(queue.finish(), (VecDeque::from([1, 4]), None));
+}
+
+/// One warning makes the loss one, wherever it came, and each notification begins anew.
+#[test]
+fn a_loss_of_debug_reports_alone_is_no_warning() {
+    use Level::{Debug, Error, Warn};
+    for (lost, level) in [
+        ([Debug, Debug], Debug),
+        ([Warn, Debug], Warn),
+        ([Debug, Error], Warn),
+    ] {
+        let mut batch = Inline::<_, 0>::new("test");
+        for one in lost {
+            batch.push(one, |one| *one);
+        }
+        let loss = batch.finish().1.unwrap();
+        assert_eq!((loss.count, loss.metadata().level), (2, level));
+    }
+    let mut loss = ReportsOmitted::empty("test");
+    loss.add(1, Warn);
+    assert_eq!(loss.take().unwrap().level, Warn);
+    loss.add(1, Debug);
+    assert_eq!(loss.take().unwrap().level, Debug);
 }
 
 #[test]

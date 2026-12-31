@@ -134,7 +134,12 @@ mod deferred {
         PENDING.with_borrow_mut(|pending| {
             let Some(pending) = pending else { return false };
             // budget: fixed: at most KEPT notices in fixed thread-local storage.
-            pending.push(notice);
+            pending.push(notice, |notice| match *notice {
+                Notice::Connected(id, report) => report.event(id).level(),
+                Notice::EntropyUnavailable => {
+                    straumr_crypto::telemetry::Event::EntropyUnavailable.level()
+                }
+            });
             true
         })
     }
@@ -237,6 +242,14 @@ mod deferred {
     #[cfg(test)]
     #[test]
     fn a_turn_bounds_callbacks_and_counts_excess_reports() {
+        use straumr_diagnostics::Level;
+        for (warns, level) in [(false, Level::Debug), (true, Level::Warn)] {
+            excess_reports(warns, level);
+        }
+    }
+
+    #[cfg(test)]
+    fn excess_reports(warns: bool, level: straumr_diagnostics::Level) {
         let ids: [_; KEPT] = std::array::from_fn(|_| ConnectionId::next());
         let (_, events) = straumr_diagnostics::gather(|| {
             let outer = Reports::begin();
@@ -246,7 +259,9 @@ mod deferred {
             {
                 Report::PongSuppressed.send(id);
             }
-            Report::EntropyUnavailable.send(ConnectionId::next());
+            if warns {
+                Report::EntropyUnavailable.send(ConnectionId::next());
+            }
             outer.finish();
         });
         assert_eq!(events.len(), KEPT + 1);
@@ -259,7 +274,8 @@ mod deferred {
             straumr_diagnostics::ReportsOmitted {
                 source: "websocket",
                 subject: None,
-                count: 1001
+                count: 1000 + usize::from(warns),
+                level,
             }
         );
     }

@@ -223,7 +223,7 @@ straumr_diagnostics::events! {Event {
     ///
     /// A handshake that failed or came too late has no such event. Neither has one that the
     /// application ran itself, in the hook of `tcp_with` for one. If it calls `Acceptor::accept`,
-    /// `accept_async` or `accept_http2` for that, `HandshakeInfo::diagnostic()` of `Info::handshake`
+    /// `accept_async` or `accept_http2` for that, `HandshakeInfo::negotiated` of `Info::handshake`
     /// gives the same.
     ServerTlsEstablished {
         connection: ServerConnection,

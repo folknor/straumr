@@ -10,8 +10,10 @@ breaking: raise the requirements on all straumr crates together.
   `straumr_diagnostics::EventRef`. Use `get::<straumr_tls::telemetry::Event>()` for
   a typed copy, or `retain()` for an owned event. TLS reports carry the original
   certificate facts and handshake agreement. Full report queues keep the accepted
-  prefix and count new refusals in `ReportsOmitted`. Thread and child process
-  supervision moved to **straumr-host**.
+  prefix and count new refusals in `ReportsOmitted`, whose `level` is `Debug` if only
+  debug reports of a WebSocket were lost. Thread and child process
+  supervision moved to **straumr-host**, and the types of the numbers in events
+  to `straumr_base::ids`.
 
 - **straumr-crypto** and **straumr-tls** now use `straumr_crypto::signature::SignatureAlgorithm` for signing,
   verification and DER. Fit it to a public key with `with_key` or a signing key with `with_signer`.

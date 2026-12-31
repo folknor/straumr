@@ -38,16 +38,20 @@
 #![deny(unsafe_code)]
 
 mod event;
-pub use event::{Event, EventRef, EventSubject, Level, Metadata, Report, line};
+#[doc(hidden)]
+pub use event::line;
+pub use event::{Event, EventRef, EventSubject, Level, Metadata, Report};
 mod gather;
 #[cfg(feature = "observer")]
 mod locks;
+#[doc(hidden)]
 pub use gather::{PendingEvents, carry, gather, told_after};
 #[doc(hidden)]
 pub use straumr_base::{
     ids::{ClientConnection, JudgementId},
     nothing_locked,
 };
+#[doc(hidden)]
 pub mod queue;
 pub use queue::ReportsOmitted;
 
@@ -190,6 +194,8 @@ pub fn emit(event: impl Report + Copy + Eq) {
     let _ = event;
 }
 
+/// Tells an event that was kept, as [`emit`] does a new one.
+#[doc(hidden)]
 pub fn dispatch(event: &Event) {
     nothing_locked();
     #[cfg(feature = "observer")]

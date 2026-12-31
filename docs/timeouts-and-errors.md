@@ -1166,7 +1166,8 @@ as well. For one that `straumr-ws` dialled it is that of the dial. Pass the `id`
 connection (`req.info().connection.id` in `straumr-server`) to `AcceptPolicy::upgrade`, and the events of the
 WebSocket go on under the number that the server's have. `None` there, and every opening on a stream of your own,
 gives a new number. The Tokio driver keeps the first 64 reports in a turn in order, including those of nested
-connections, and sends one `ReportsOmitted` for the rest.
+connections, and sends one `ReportsOmitted` for the rest. That is a warning only if one of those was,
+since a peer can cause any number of the others. From the other sources it always is one.
 `WsEntropyUnavailable` identifies a failed mask refill on a live connection.
 
 Some events say what no error does:

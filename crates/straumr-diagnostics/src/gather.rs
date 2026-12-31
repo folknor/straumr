@@ -319,7 +319,8 @@ mod tests {
             crate::ReportsOmitted {
                 source: "gather",
                 subject: None,
-                count: 1745
+                count: 1745,
+                level: crate::Level::Warn,
             }
         );
     }

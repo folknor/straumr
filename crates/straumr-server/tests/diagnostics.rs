@@ -251,7 +251,8 @@ fn run_a_channel_that_is_full_is_told_to_the_diagnostics() {
         [straumr_diagnostics::ReportsOmitted {
             source: "listener",
             subject: server.map(straumr_diagnostics::EventSubject::Server),
-            count: 1
+            count: 1,
+            level: straumr_diagnostics::Level::Warn,
         }; 5]
     );
     let panicked = seen(|event| match event {

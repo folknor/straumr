@@ -399,7 +399,7 @@ self.client.transfer
         /// connection and let the process end. If it does not within
         /// `SessionOptions::shutdown_timeout` it is killed. Expiry alone counts as success
         /// because all requests have already been answered. The event
-        /// `SftpShutdownTimedOut` of straumr-diagnostics tells of it.
+        /// [`SftpShutdownTimedOut`](crate::telemetry::Event::SftpShutdownTimedOut) tells of it.
         ///
         /// Nobody can ask for dropped changes after this. If any of those that
         /// [`Sftp::take_dropped_changes`] would give was not made, or may not

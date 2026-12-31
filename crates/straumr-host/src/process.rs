@@ -848,7 +848,8 @@ mod tests {
             straumr_diagnostics::ReportsOmitted {
                 source: "process",
                 subject: None,
-                count: PRODUCTION.capacity
+                count: PRODUCTION.capacity,
+                level: straumr_diagnostics::Level::Warn,
             }
         );
     }
@@ -906,7 +907,8 @@ mod tests {
             straumr_diagnostics::ReportsOmitted {
                 source: "process",
                 subject: None,
-                count: 3
+                count: 3,
+                level: straumr_diagnostics::Level::Warn,
             }
         );
         assert!(matches!(
