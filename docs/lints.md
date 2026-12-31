@@ -39,8 +39,9 @@ It also follows production feature forwards for each published crate
 with every feature except `h2` enabled (also omitting the client's `default` bundle).
 None may turn on HTTP/2 in a dependency. The `http1` sweep runs the engines and
 both drivers without the dual-protocol tools that would unify features.
-It requires a test from each crate that only exists with HTTP/2 off, and leaves out
-the tests that the feature cannot affect.
+It requires a test of the server that only exists with HTTP/2 off, and leaves out
+the tests that the feature cannot affect. `straumr-dial` has no such feature: the names of both versions are
+in every build, and whoever asks for a connection says what it can speak.
 The `server-h2-http1-client` sweep also checks that enabling the engine through
 the server leaves a client without `h2` usable.
 
@@ -58,6 +59,10 @@ The workspace check resolves all feature combinations together except `pac` for
 `straumr-http`. The dependency rules also check the resolved graphs, including
 development dependencies of `straumr-dial`. The crates above it export `straumr_dial` whole, and
 `dial-names-have-one-home` refuses a `pub use` of a single item of it.
+
+What ALPN calls a version of HTTP is known to `HttpProtocol` of `straumr-http-core`, and so is what a
+selection means. `alpn-names-owner` refuses the constants of `straumr-tls` for them, and `alpn-literals-owner` the names as byte
+strings, in the sources of the other crates and of the benches, outside tests. `straumr-tls` cannot use that crate. A test of `straumr-dial` holds the two together.
 
 ## The documentation
 

@@ -152,6 +152,32 @@ What else is told of the settings:
   the resolver is made, and for the settings of the system when they are read and anything
   about the unreadable entries is not as before, and then for all of them. `Bypass::parse` tells of nothing, since its result has `skipped()`.
 
+### When the network changes
+
+Nothing here watches the network or the settings of the desktop. What was found out is used until it is
+too old, and for good where a lifetime is `Timeout::Off`. An application that knows of a change, as when
+a VPN goes up or a laptop has moved, says so with `Resolver::network_changed()`. It is there on every platform and with any features. From then on:
+
+- The settings of the system are read again.
+- A script is searched for, fetched and loaded again, and asks for its names again. The threads of the
+  scripts before end once no lookup has them.
+- Failures to read, find, fetch or load are forgotten.
+- Which proxies did not answer is forgotten, for the [order of the routes](#failover-between-routes).
+- On Windows WinHTTP gets a new session, without what it had cached in this process. The service that
+  it shares with the whole machine is left to notice a change of address itself. What CFNetwork keeps
+  on macOS is up to that system.
+
+The call itself reads nothing. It is for all clones of the resolver, for those made from it with
+`with_pac_tls`, and for every `ProxyConnector` that has one of them. For the connector of the process that
+is `ProxyConnector::shared().resolver().network_changed()`, which counts for `shared_system()` too.
+
+A lookup that is under way can finish with settings or a script that it already had, and what it does after that
+can be on the new network. Work that began before the call is finished for those who had joined it and
+is not kept. So a `SettingsSource::reader` can be called while an earlier call of it has not returned.
+
+These stay as they are: settings and scripts that the application gave, refused logins, a `PacScript` that the application
+holds itself, and [open connections](#pooled-connections) with what an HTTP client remembers of the routes of its paths.
+
 ### Events of a lookup
 
 What happens while the settings are read, or a script is searched for, fetched, loaded or asked, is
@@ -658,10 +684,7 @@ The portable engine caches up to 256 DNS names and retries an unknown name after
 at most 5 seconds. Its glob budget is 50,000,000 steps per call.
 Each DNS input is limited to 1024 bytes and each answer
 to 64 addresses. Excess input or output fails the host call. The script input limit is
-1 MiB. A Latin-1 script can expand to 2 MiB when decoded to UTF-8. On a network change call
-`Resolver::invalidate_network()` on portable engines to forget loaded scripts,
-their DNS state and cached failures across clones. Pending loads may finish
-for existing callers but cannot repopulate the cache.
+1 MiB. A Latin-1 script can expand to 2 MiB when decoded to UTF-8.
 
 A proxy address in
 a PAC result can take up to 300 bytes. Helper output has its own 1 MiB limit.
@@ -1004,7 +1027,7 @@ places in the origin's shared budget.
 Unless a script could tell the paths of an origin apart, `straumr-http` looks up a route when it opens
 a connection, not when it reuses one. A new connection uses the settings and scripts the resolver has cached,
 under its refresh policy; an open one keeps the route it was opened on, also
-after the system settings change.
+after the system settings change or `Resolver::network_changed`.
 
 A connection can be reused for any path of its origin, unless a PAC script could
 tell the paths apart. Only for plain `http://` URLs is an engine given the path. For them the
@@ -1047,7 +1070,7 @@ Clones of `ProxyConnector` share a bounded memory of down proxies (up to 1,024
 entries). Each clone applies its own `with_down_ttl` (default 300 seconds) to
 move down proxies behind other proxies **within the same contiguous group of
 proxies**, and never past a `Route::Direct`. As soon as a proxy answers, whatever it says,
-it is no longer down.
+it is no longer down. `Resolver::network_changed` makes the memory begin anew.
 
 What is remembered is a preference and no verdict. It can be wrong: a proxy can be back, or slow
 for a while. If a proxy that was put first fails for good, for instance with a refusal, those that
@@ -1214,11 +1237,14 @@ Supports RFC 7616 with `qop=auth` only, UTF-8 charset, and `SHA-256` /
 - While the connector remembers the Digest challenge, later requests never
   fall back to Basic. Clearing the entry or [evicting it to make room](#remembered-refusals)
   loses that preference.
-- If another request learns of Digest while a tunnel is about to send Basic,
-  the tunnel switches to Digest. A forwarded request in that position (or
-  meeting the first Digest challenge) fails with `ProxyAuthenticationRequired`
-  so the caller can retry on the next request: the HTTP client has serialized its head by then,
-  and nothing can take it back.
+- A `CONNECT` or a forwarded request that waits for its socket goes by what other requests learn of the
+  password meanwhile. If the proxy turns out to want Digest, or has replaced the nonce, the request is made again with the
+  answer to that, as long as nothing of it is out. Later than that, the rest of a Basic login is held back from a proxy
+  that wants Digest, and the request fails: a tunnel with `ProxyAuthenticationRequired`, a forwarded request with
+  `Transport`, since a part of it is out, and with the refusal among the causes.
+- A forwarded request that meets the first Digest challenge itself is not repeated. Unless
+  `refusals_as_responses()` gives you the 407, it fails with `ProxyAuthenticationRequired`. If the configured
+  password can answer the challenge, the next request does.
 - A username that is not UTF-8 can only be sent hashed. If the challenge has no `userhash=true`, a tunnel and
   a forwarded request fail at once with `HandshakeInput::DigestCredentials`.
 

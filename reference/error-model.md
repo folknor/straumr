@@ -277,9 +277,14 @@ payload: `InvalidInput` with a `straumr_base::BadCount`. `TlsStream` keeps it as
 transport, and its text says that the stream was at fault.
 
 This holds for the transport. A body that the application reads from, or a local file, is no stream in this sense.
-If the reader of a request body reports such a count, that is `RequestBodyFailure::ImpossibleCount`. It has the
-kind and the `BadCount` of any other, behind a type of its own: the reader can also fail with the count of a
-stream that it reads from itself, and that is an error of the reader's.
+If the reader of a request body reports such a count, that is `RequestBodyFailure::ImpossibleCount`, with the
+`BadCount` of any other. It is typed and no `io::Error`, so it has no `InvalidInput`: the reader can also fail with the
+count of a stream that it reads from itself, and that is an error of the reader's, `RequestBodyFailure::Reader`.
+
+Within straumr-http a body has the client's own `Error` at every stage, in both directions. An `io::Error` is there only
+where somebody else's code asks for one or gives one. An error of the application's reader becomes the source of a
+`RequestBodyFailure::Reader` as it is, also if a response of this client gave it: it is about another request.
+The failure of a response becomes an `io::Error` in its `AsyncRead` alone.
 
 A stream that is polled waits with `Pending`, so a timeout that it returns itself, as the
 system does of a connection that is dead, has ended it, for a read too. The sockets of
@@ -599,6 +604,13 @@ system has that, a socket that is not connected any more is as good as shut. Tok
 A setting that cannot be used is an `InvalidSetting`, with one variant for each reason, whether
 it is found by a `validate`, before binding, when serving or in a driver of one connection. It is
 the direct payload of the `io::Error` there, and the cause is the application.
+
+What a handshake has settled is no setting. A driver speaks only what its own configuration let the
+handshake offer, so the two cannot disagree. What comes from outside is held to that where it comes in,
+and is an `OpeningError` of the application: the selection of a foreign handshake, a stream that says it
+settled on what the driver does not speak, and an opening of another connection. If our own side of TLS
+selects what it did not offer, that is a fault of this server's, `FailureCause::Internal`, on every listener and in
+a hook. For the client the same is an error of the connection, since there the peer selects.
 
 That there is no room for a request is no failure, so it is never a `FailureCause`. Whoever
 finds that out, the workers, a `Concurrency` or the HTTP/2 connection, only says so in its result.

@@ -21,28 +21,6 @@ entry with several accounts was reported from several scopes. `BUG`, `CON` and `
 are in `bugs.md`, `consolidations.md` and `structural.md`. The raw report of a scope is
 `git show 8c91961c:notes/hunt-SCOPE.md`.
 
-## BUG-062 - The body pipeline carries typed errors through `io::Error`
-
-*Hunter `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-Too deep for a wave. `body::Reader` is `Box<dyn AsyncRead>`, so every internal stage encodes its outcome as the payload of an
-`io::Error`, and the next one digs it out: `body::Missed`, `body::Panicked`, `body::ImpossibleCount`, `body::ReaderRefusal`,
-`decode::Failure`, and `io::Error::from(Error)` with `Error::from_body`. Wanted: an internal `trait BodySource` whose
-`poll_read` gives a `BodyFault` on the way up, and `Hold`, `Bounded`, `Gzip` and `Zstd` returning `Result<usize, Error>` on
-the way down. `io::Error` then appears only at the public edge (`impl AsyncRead for Response`) and around the codec that
-forces it (`async_compression` for Brotli).
-
-## BUG-121 - A forwarded request fails where a tunnel changes from Basic to Digest
-
-*Hunter `proxy-connect`; paths relative to `crates/`.*
-
-Too deep for a wave. A Basic head can be prepared, and another connection can then learn that the proxy wants Digest. A tunnel
-builds its request again if no byte is out. A forwarded request fails with `AuthenticationRequired`, although a working
-login is configured and nothing was sent. `ForwardExchange` in `straumr-http/src/transport/stream.rs` has no way to say
-"prepare again": it needs an outcome that carries replacement fields, and `straumr-http/src/session/http1.rs` has to build
-an untouched head again while it keeps the state of the upload and the accounting. The decision itself has one owner,
-`Attempt::recheck` in `straumr-proxy/src/auth/attempt.rs`.
-
 ## BUG-125 - A proxy lookup that gets no thread is told to HTTP clients as a failure of the proxy
 
 *Paths relative to `crates/`.*
@@ -63,3 +41,27 @@ Too deep for a wave. Each crate has a `known` that lists its types and then the 
 already visits which. A type that is forgotten only loses text, so nothing catches it. The types that the hunt found missing are
 listed now. Wanted: a trait that the type itself implements, `trait QuotesNobody: Error`, and a mark that can be found through
 `dyn Error`, so that `Shown::new` takes no recogniser and a new error type is vouched for where it is defined.
+
+## BUG-403 - A probe test fails on a target without accelerated kernels
+
+*Read, not run.*
+
+`probe::at_level` (`crates/straumr-crypto/src/cpu/levels/probe.rs`) panics with "nothing was chosen by the CPU" if its
+closure never asks the CPU detector. `a_level_ends_with_what_ran_under_it` in `crates/straumr-tls/tests/probe.rs` is
+compiled for every target under `--cfg straumr_probe`, and passes it `suites_offered`. That asks `aes_gcm_accelerated`,
+which on a target that is neither x86-64 nor aarch64 answers without a question to the detector, since there is no token
+to ask for. Unless something else on the way asks, the test fails there although the order of the suites is right. The
+probe lanes run on the host, so it takes a run of them on, say, riscv64. A fix is to compile the test only where there are
+kernels.
+
+## BUG-404 - A broken range in straumr-ws and straumr-server reads as no bytes
+
+*Paths relative to `crates/`. Read, not run; nothing that a peer sends is known to cause it.*
+
+`get(range)` with `unwrap_or(&[])` or `unwrap_or_default()` behind it stands in `straumr-ws/src/conn/recv.rs` (the input
+carried into a new buffer, the carried UTF-8 sequence, and the payload of a frame, one of them the slice that is
+unmasked), in `conn/send.rs` and `frame.rs` (the frame header), in `server/acceptor.rs` (what follows the head), and in
+`straumr-server/src/streaming/body.rs` (what is left of a body). A cursor that is wrong through a bug of our own then
+delivers a payload as empty or not unmasked, and nobody hears of it. `straumr-http-core` panics there instead. Wanted:
+index the range, and give the text rule `http-core-no-range-fallback` in `brokkr.toml` the paths of these crates too,
+under a more general name.

@@ -16,8 +16,8 @@ compiler comes first. After that each crate has what replaces what, and what els
 - **straumr-server**: **The feature `web` no longer brings HTTP/2. Turn on the new feature `h2`, or your server speaks only HTTP/1.1.** In 0.0.2
   every web server spoke both, and over TLS preferred HTTP/2. Without `h2` the same code mostly still compiles, clients that offer both versions
   get HTTP/1.1 without a word, and those that need HTTP/2, such as gRPC, are refused. A TLS configuration that names `h2` is an error
-  when the acceptor is made. What names HTTP/2 in your code, such as `web::Config::http2`, `web::Http2` or
-  `Acceptor::accept_http2`, does not compile without the feature. `h2` turns `web` on.
+  when the acceptor is made. What names HTTP/2 in your code, such as `web::Config::http2` or `web::Http2`, does
+  not compile without the feature. `h2` turns `web` on.
 - **straumr-http**: HTTP/2 is the feature `h2`, which is on by default. With `default-features = false` add it to go on using
   HTTP/2. Without it the policies that ask for HTTP/2, its settings and the errors of its streams do not compile.
 - **straumr-http-core**: The module `h2` needs the feature `h2`.
@@ -108,6 +108,8 @@ compiler comes first. After that each crate has what replaces what, and what els
 - **straumr-proxy**: A Mac without a proxy, and a KDE section without a mode, count as having no settings. They were unreadable, and nothing
   could connect. Desktop helpers get the module paths of GIO, without which `gsettings` answers with its defaults on NixOS.
 - **straumr-proxy**: Plain HTTP that is forwarded uses its connection to the proxy again. It dialled for each request.
+- **straumr-proxy**: A forwarded request whose head waits for its socket goes out with Digest if the proxy has asked another one for that. It
+  failed with `ErrorKind::ProxyAuthenticationRequired`. Neither it nor a tunnel begins with a nonce any more that was replaced while it waited.
 - **straumr-proxy**: A lookup that finds no place at any of its steps is `ErrorKind::Local` with `LocalKind::ProxyCapacity` under an HTTP
   client. It was `ErrorKind::Proxy` unless the lookup itself had found none. A failure that came through the shared read of the system settings
   has the kind that it has without that. The diagnostics call a name with too many addresses a failure of this host and not a wrong setting.
@@ -289,11 +291,14 @@ These have changed as well:
 | `add_der`, `add_pem` of `RootCertStore` returning `()` | An `Admission`: new, there already, or freed from the limit of a bundle |
 | `RootCertStore::native`, `add_native_roots`, `add_native_roots_reporting` | `RootPlan::from_env().load(&mut store)`, whose report has the `outcome()` |
 | `RootCertStore::add_native_roots_from(file, dirs)` | `RootPlan::with_overrides(file, dirs).load(&mut store)` |
+| `RootCertStore::distrust_spki_sha256`, `distrust_cert_sha256`, `is_distrusted` | `add_spki_sha256`, `add_cert_sha256` and `is_distrusted` of a `DistrustList`. Give it to `CertificatePolicy::with_distrust`, and to `distrust` of `RootTrust` and `ClientAuth` in **straumr-tls**. **Each of them needs it**, where a store brought its entries along |
+| `CertificatePolicy::configured(roots, crls, rules)` | `configured(roots, distrust, crls, rules)`, and the list is the second argument of `Trust::new` too |
 | `CrlStore::add` | It returns a `Result` |
 | Roots failing with an `io::Error` | With a `RootsError`, whose `report()` has the details |
 | `SignaturePolicy::permits(use, id, key)` | `permits(use, pair)` with a fitted pair, and `permits_name` |
 
 - `RootPlan` says which files the installed roots come from, and `load_with` can require every one that was named. `SystemTrust::skipped_count` has the whole number.
+- `CertificatePolicy::with_roots` exchanges the roots of a policy and keeps the rest.
 - CRLs above 16 MiB or 262,144 entries load with a `ParseBudget`. Reading one takes a quarter less time, or half with random serial numbers.
 - A certificate that is proven to be revoked is `Revoked`, also if the search then runs into its limit for signatures. A revocation counts beside extensions that have no part in the status.
 - `Trust::server` checks a chain with its stapled OCSP responses and a CRL, as a handshake does. `CertificatePolicy::trust()` gives a `Trust` and `CertChain::presented` the chain.
@@ -319,7 +324,7 @@ These have changed as well:
 | `certificate_verifier` beside `Trust::dangerously_accept_invalid_certificates()` | `SoleVerifier::dangerously_trust(verifier)` as the trust |
 | `ConfigError::ClientAuthRequired`, `CrlsWithUncheckedTrust`, `PlatformConflict::AdditionalVerifier`, `Crls`, `VerificationTime` and `Tls13StapledCrl` | Gone: nothing of that can be written down |
 
-- **`to_builder().trust(..)` and `client_auth(..)` replace CRLs, verifier and fixed time as well**, which outlived them on the builder. To exchange the roots alone, use `with_roots` on a clone of `config.trust().as_roots()` or of `config.client_auth()`.
+- **`to_builder().trust(..)` and `client_auth(..)` replace CRLs, verifier and fixed time as well**, which outlived them on the builder. To exchange the roots alone, use `with_roots` on a clone of `config.trust().as_roots()` or of `config.client_auth()`. The distrust list stays then too: `distrust` sets it and `distrusted` returns it.
 - `Trust::system` with a clock that has no date: the handshake fails with `Error::NoVerificationTime` on Windows and macOS too, before the certificate is looked at. It was `VerifierUnavailable` there.
 - `TlsPolicy::with_trust` takes CRLs, a verifier and a fixed time with the trust, without a factory.
 - An idle `TlsStream` holds 2 to 3 KB on the heap, where it kept up to 70 KB.
@@ -349,6 +354,11 @@ These have changed as well:
 | `Span::get` returning no bytes for a span of another head | `None` |
 | `ChunkedDecoder::decode` with an `HttpRule` | A `ParseError`: `Peer` with the rule, or `ShortInput` if the caller has lost bytes that it was to keep |
 | `web::conditional::EntityTag` of straumr-server | `EntityTag`, which can own its bytes and be written into a header, and `StrongTag` for one without `W/`. `StrongTag::for_coding` makes one for a version of a resource in a content coding |
+| `Setting::HeaderBytes` and the other variants of `Setting` | Constants such as `Setting::HEADER_BYTES`. Each has its range |
+| The fields `setting`, `supplied`, `min` and `max` of `InvalidLimit` | `setting()` and `supplied()`. The range is that of `setting().bounds()` |
+| `h2::conn::ResponseHead` | `h2::conn::ReplyHead` |
+| `h2::hpack::Encoder::encode` with an iterator | A slice of the fields |
+| `reset(stream, ErrorCode::NO_ERROR)` behind an HTTP/2 response whose request still comes | `end_exchange(stream)`, which knows whether there is anything left to end |
 
 - `grammar::WebAuthority` is new: a host and port that can be opened. It replaces `OwnedAuthority`, `Host::is_web_host`, `HostPort::empty_port` and
   `HostPort::parse`. `Authority` still takes what can only be passed on, such as `example.com:`.
@@ -358,6 +368,9 @@ These have changed as well:
 - The adaptive window could stop growing for good. It goes by half a window in a round trip now, and updates go out after a third of a window.
 - `ReceivedRequest::forward` leaves out `proxy-authorization`, which went on to the next hop, and `trailer`.
 - A request over `max_concurrent_streams` costs a control frame and no reset until the client has acknowledged the first `SETTINGS`.
+- A `priority` with a date or a display string (RFC 9651) in a member that nobody knows still counts. All of it was ignored.
+- What one HTTP/2 `DATA` frame gives back goes out as one update of each window. There could be two, each of which counts as an unread answer. The
+  part of a body that is over `Limits::max_body` no longer takes up the connection window while earlier bytes of it are unread.
 - HPACK decodes Huffman strings of ASCII in 60 to 75% of the time.
 
 ### straumr-dial
@@ -381,8 +394,8 @@ These have changed as well:
 - `OriginHost::from_parts` takes, and `OriginHost::authority` returns, a `WebAuthority` of straumr-http-core.
 - A connector fails with a `straumr_dial::ConnectError`. Its `kind()` is a `straumr_dial::ErrorKind`, which knows nothing of requests, and its `diagnostic()` a
   `ConnectFailure`. The HTTP client makes its own `ErrorKind` and `HttpFailure` of them, and keeps the cause.
-- The feature `h2` permits an offer of HTTP/2, and the caller chooses the protocol for each connection. `RouteRequirement::Http1` is for a client that can speak
-  HTTP/1.1 alone, whatever the features of others turn on.
+- The caller chooses the protocol for each connection, HTTP/2 included, without a feature. `RouteRequirement::Http1` is for a client that can speak
+  HTTP/1.1 alone. `Protocol` is `HttpProtocol` of straumr-http-core, which has both versions in every build.
 
 ### straumr-http
 
@@ -404,14 +417,17 @@ These have changed as well:
 | `Connector::path_dependent` | `Connector::router`, which gives a `Router` and `RouteId`s |
 | `Transport` with public fields | `Transport::tunnel`, `forward` and `into_parts`, with a `Security` |
 | `ForwardProxy::authorize` | `ForwardProxy::request`, which gives a `ForwardRequest` for each request |
+| `ForwardExchange::before_write` before every write of the head | `before_first_write` as long as nothing of the head is out, which can ask for another `Proxy-Authorization` value in it, and `before_write` after that. A driver that cannot replace a head goes on with `before_write` alone |
 | `ErrorKind::Socks(reply)` | `ErrorKind::Socks`. The reply is in `straumr_proxy::HandshakeError::Socks`, among the causes |
 | `high-level-client` among the features | Gone. `blocking` and `tokio` each bring the client. Remove it from your manifest |
 
-- `HttpProtocol` (also `Protocol`), `ProtocolPolicy`, `Reason`, `WireFailure`, `Driver` and `Socket` are `#[non_exhaustive]`, since features add variants to them.
-  A `match` needs an arm for the rest. An offer of `h2` to `TlsPolicy::client` in a build without the feature is `TlsSetupError::Http2Disabled`.
+- `Protocol`, `ProtocolPolicy`, `Reason`, `WireFailure`, `Driver` and `Socket` are `#[non_exhaustive]`, since features add variants to them.
+  A `match` needs an arm for the rest.
 - `Response::coding` says whether the body was decoded, and if not why. `Error::ran_out`, `connection_loss` and `ErrorKind::party` say more about a failure.
 - If the reader of a request body gets no place or no thread, or a login provider of a proxy fails, that is `ErrorKind::Local`, with the new `LocalKind::ReaderAdmission`, `ReaderThread`, `LoginProvider` and
   `ProxyCapacity`. A `ReaderService` sets the limits on readers.
+- `Error::body_failure` says what was wrong with the body of a request: its length, a reader that panicked or that counted more bytes than there was room for
+  (`RequestBodyFailure::ImpossibleCount`, with the `BadCount` and no `InvalidInput`), or the reader's own error.
 - Requests that wait for a place or for a dial get it in the order in which they came, and one that is no longer polled holds up nobody.
 - With a PAC script, paths of an `http` origin for which it says the same share their connections. A `TlsPolicy` and its clones build one configuration for all hosts.
 - An idle HTTP/1.1 connection holds no input buffer. An idle HTTP/2 connection that the server closes without `GOAWAY` is `Retired` and not failed.
@@ -448,8 +464,13 @@ These have changed as well:
 | `forwarded::client_ip(..)` | A `Policy` of `forwarded`, and `resolve` |
 | `RouteError` with a text | `RouteProblem` |
 | `Reply` in the rules of `stub` | `stub::Script`, and `finish` with a `Verification` |
+| `tls::Protocol::{Http2, Http11}`, and `tls::Info::alpn` as bytes | `HttpProtocol::{Http2, Http1}`, with `alpn()` for the name |
+| `runtime::serve_connection(stream, app, config, ..)` | `serve_connection(Opening::new(config).cleartext(stream), app, ..)` |
+| `Acceptor::accept_http2(io)`, and its `Info` in `ContextInfo::tls` | `Opening::new(config).accept_tls(&acceptor, io)`, which offers HTTP/2 if `Config::http2` is there and the acceptor allows it. It goes to `serve_connection` as it is |
+| `Server::tcp_with(.., \|socket\| ..)` returning a stream | `\|socket, opening\|`, returning what `opening` makes of it: `cleartext`, `accept_tls`, which can agree on HTTP/2 there too, or `foreign_tls` |
+| `ContextInfo::tls` set for `web::serve_connection` | Nothing: it asks the stream. A `blocking::Stream` around a `tls::Stream` passes on its `tls()` |
 
-- `tls::Protocol`, `HandoffRefused` and `web::runtime::Listener` are `#[non_exhaustive]`, since features add variants to them.
+- `HandoffRefused` and `web::runtime::Listener` are `#[non_exhaustive]`, since features add variants to them.
 - Connections of `blocking::Server` that rest, or whose handler waits, cost no CPU. Each woke 10 or 200 times a second.
 - An idle connection of the web servers takes up 6 to 10 KB, where it took 46 to 73 KB. The Tokio server no longer keeps a second descriptor for each connection.
 - Large uploads are read in larger pieces, forms are searched many times faster, and pieces of a body that are ready go out together.
@@ -470,7 +491,10 @@ These have changed as well:
 | `blocking::connect_over(stream, .., deadline)` | `connect_until` over `blocking::Untimed(stream)`, with a `Cutoff` |
 | A `Deadline` for `accept_until` and `connect_until` | A `&Cutoff` in both drivers, whose clock they keep |
 | `WsError` from `send`, `close` and the like of `Connection` | `SendRefusal`: nothing was queued, and the connection goes on |
-| `WsError::close_code()` as an `Option` | Always a code, since only a failed connection has a `WsError` |
+| `WsError::close_code()` as `Some(CloseCode::ABNORMAL)` | `None`: the failure calls for no Close. Refused calls are no longer a `WsError` |
+| `CloseCode::new(code)` for any number, `is_sendable()`, `is_reporting_only()` | An `Option`: `None` for a number that may not be in a Close frame |
+| `CloseCode::NO_STATUS`, `ABNORMAL`, `TLS_HANDSHAKE` | Gone. A Close without a status is `Close(None)` |
+| `close(code, "")`, `close(code, reason)` | `close(code)`, `close(CloseFrame::new(code, reason)?)` |
 | `Received::Control(message)` | `Ping`, `Pong` and `Close` |
 | `CallRefusal` | `SendRefusal`, `ValueError`, `EncodeError` and `DecodeError` |
 | `CloseFrame { code, reason }` | `CloseFrame::new(code, reason)?` |
@@ -513,7 +537,7 @@ These have changed as well:
   malformed login in a proxy URL is `InvalidInput::ProxyLogin`.
 - `Proxy::with_header` refuses a SOCKS proxy. It took the field and never sent it, a `Proxy-Authorization` among them.
 - `PacScriptTuning::inputs` gives a script its dates, names and addresses from somewhere else, as a test wants them.
-- `HttpConnector::check_route` checks the way of a request ahead of it, and `Resolver::invalidate_network` forgets scripts and names after a change of network.
+- `HttpConnector::check_route` checks the way of a request ahead of it, and `Resolver::network_changed` has the settings of the system read again after a change of network, and forgets scripts, their names, failures and proxies that were down, on every platform.
 - `Bypass`: labels outside ASCII match in entries with wildcards. `<-loopback>` in the exceptions of the system has no effect.
 - An address that the connector gave up on itself does not mark a proxy as down. A failure of this side is no failure of the proxy.
 - With one active profile NetworkManager is asked twice and not three times. A connection that is used again no longer prepares a lookup.

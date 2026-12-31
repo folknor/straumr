@@ -194,25 +194,28 @@ checks and limits of HTTP/1.1 are the same in both builds. With it the web liste
 `web::serve_connection` always speaks HTTP/1.1.
 
 - **Built-in TLS listeners** select `h2` by ALPN only on TLS 1.3.
-  `Acceptor::new` and `Acceptor::private` prefer `h2` over `http/1.1`.
+  `Acceptor::new` and `Acceptor::private` prefer `h2` over `http/1.1` while HTTP/2 is on.
   `Acceptor::with_config` follows the configured order. An empty list means
   HTTP/1.1 only. A nonempty list must include `http/1.1` and may also include
   `h2`.
-- **Cleartext listeners, and streams returned by a `tcp_with` hook,** accept
-  HTTP/2 only with `Http2::prior_knowledge`. This is off by default. Enable it
-  only for trusted peers or proxies. If the hook handles TLS, the web server
-  cannot check what it negotiated. Prior knowledge never overrides the built-in
-  TLS handshake.
-- **A stream of your own** in `web::runtime::serve_connection` is treated as
-  cleartext too, unless `ContextInfo::tls` has the `Info` of its TLS handshake.
-  Then the protocol negotiated there applies.
+- **Cleartext listeners** accept HTTP/2 only with `Http2::prior_knowledge`. This is off by
+  default. Enable it only for trusted peers or proxies. It never overrides a TLS handshake.
+- **The hook of `tcp_with`, and a stream of your own** in `web::runtime::serve_connection`,
+  go through a `web::runtime::Opening`, which says how the stream is secured.
+  `Opening::accept_tls` is the built-in handshake. `Opening::foreign_tls` is for one that
+  somebody else has made, and takes what ALPN selected there. The server refuses a protocol that
+  it does not offer, and knows nothing more of that handshake: whoever hands over a
+  connection on HTTP/2 vouches for what RFC 9113 section 9.2 asks of TLS. `Opening::cleartext`
+  is for the rest, and there prior knowledge applies. Do not use it for a stream on which TLS was
+  negotiated: the server believes it.
 - **The scheme that a request names** (`:scheme` in HTTP/2, an absolute target in HTTP/1.1)
   is the client's word, and the server compares it with nothing. A proxy that ends TLS
   forwards `https` requests in clear text, and one that adds TLS forwards `http` requests
   over it. So do not take the scheme for proof that a client came over TLS. The handler
   finds that of an HTTP/2 request in `Request::http2_scheme`, and what is known of the
-  connection itself in `ContextInfo::tls`. If no proxy stands before the server, a layer can
-  refuse a request where the two disagree.
+  connection itself in `ContextInfo::tls`. That has the handshakes of this server alone, and is
+  empty for foreign TLS as for cleartext. If no proxy stands before the server and it does
+  all TLS itself, a layer can refuse a request where the two disagree.
 - **The pooled client** (`straumr-http`) speaks HTTP/1.1 by default. With
   `ProtocolPolicy::NegotiateHttp2OverTls` it offers `h2` and `http/1.1` by ALPN over
   TLS, and still speaks HTTP/1.1 over cleartext. Only
@@ -348,8 +351,10 @@ has no room for, see [Timeouts and errors](timeouts-and-errors.md#requests-witho
 
 - **Cryptographic test vectors (`straumr-crypto`):** Wycheproof vectors (AES-GCM,
   AES-CBC, ChaCha20-Poly1305, ECDH, ECDSA, X25519, RSA PKCS#1/PSS, HKDF, HMAC,
-  PBKDF2, PBES2, ML-KEM-768 and ML-KEM-1024), NIST ACVP vectors for ML-KEM and
-  ML-DSA. `straumr-tls` has the RFC 8448 TLS 1.3 handshake vectors.
+  PBKDF2, PBES2, ML-KEM-768, ML-KEM-1024 and ML-DSA) and NIST ACVP vectors for
+  ML-KEM and ML-DSA. For each ML-DSA parameter set, the Wycheproof tests cover
+  signing from a seed, signing from an expanded key and verification.
+  `straumr-tls` has the RFC 8448 TLS 1.3 handshake vectors.
 - **Certificate verification comparisons:** comparison tests against OpenSSL
   and against the pinned `x509-limbo` corpus, with every intentional divergence
   recorded in `crates/straumr-pki/tests/limbo-policy.txt` (see

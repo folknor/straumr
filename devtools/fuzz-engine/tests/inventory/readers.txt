@@ -104,8 +104,13 @@ straumr-server/src/web/headers.rs
 straumr-server: cookie
 
 = not: the same path below another transport, with real sockets
-straumr-server: Acceptor::accept_async Acceptor::accept_http2
+straumr-server: Acceptor::accept_async Opening::accept_tls
 straumr-server/src/blocking/
+
+= not: compares a name that ALPN has settled on with the two that there are. TLS has read it, and the tests have each and what is neither
+straumr-http-core: HttpProtocol::from_alpn HttpProtocol::negotiated
+straumr-dial/src/transport/negotiation.rs
+straumr-server: Selected::of
 
 = not: what the application says of its own routes, files, identity and cookies
 straumr-server: Identity::from_der Identity::from_pem Identity::self_signed Identity::self_signed_with_sources ContentType::new Embedded::new SessionCookie::new Request::new Request::with_info

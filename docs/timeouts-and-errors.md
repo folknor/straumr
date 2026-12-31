@@ -357,8 +357,9 @@ are unavailable. This includes `WebSocket::from_upgraded`.
   a buffer. The engine tries to queue it at the end of that poll. A Close starts
   its deadline on successful queueing under the rules then in force. A refusal
   reaches the next sending operation, even after reunion. Flush to check the result.
-  `OwnedCloseFrame::new` checks the wire code before the 123-byte reason limit,
-  so neither error can be deferred by contention. The engine checks the role
+  A `CloseCode` is always one that may be on the wire, and `OwnedCloseFrame::new`
+  checks the 123-byte reason limit, so neither error can be deferred by
+  contention or depend on the state of the connection. The engine checks the role
   when queueing, so a server's refusal to initiate Close with code 1010 can be deferred.
 
 ### `straumr-proxy`
@@ -897,7 +898,7 @@ setting that asks.
   had been used. A request that
   was given a pooled connection and never began on it has `connection_reused() == None`, with
   `ErrorKind::ConnectionClosed`.
-- **`straumr-ws`** gives a close code only for a terminal `WsError` (`Error::Protocol` in a driver).
+- **`straumr-ws`** gives a close code only for a terminal `WsError` (`Error::Protocol` in a driver), and only if that calls for a Close.
   A failed `Event::to_message` copy gives `AllocationFailed` and leaves the connection alone.
   A refused send queues nothing. Drain pending output before retrying `SendRefusal::Busy`.
   `SendRefusal::TooLarge` exceeds the budget even with an empty queue.
@@ -1369,8 +1370,8 @@ stack-wide metrics and logs, and `with_events` when you need the server's
 Some things only the diagnostics hear. `ServerAccepted` comes for each connection that got a
 place, and in a small channel would take the room of the failures. The same goes for `ServerTlsEstablished`, which
 comes once the server has done the TLS handshake of a connection in time, before it handles a request. There is none for
-a handshake of the application's own, in the hook of `tcp_with` or with `Acceptor::accept`. Your code finds the same in
-`tls::Info::handshake`. `ServerRequestTimeout` comes from
+a handshake of the application's own, with `Acceptor::accept` or another stack. In the hook of `tcp_with` that of
+`Opening::accept_tls` counts as the server's, once the hook has returned it in time and for the same connection. Your code finds the same in `tls::Info::handshake`. `ServerRequestTimeout` comes from
 the layer of `App::request_timeout`, with the numbers of the server, the listener and the connection on which the request came,
 also if a layer has put another request in its place. A request made in the process has no server. `ServerEventsDropped` is above, and
 `ServerIdentityAges` [below](#a-certificate-that-ages). `ServerPathLockUnavailable` and

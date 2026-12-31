@@ -474,63 +474,17 @@ number, and would be clearer as a field of those readers' options. The four func
 `from_pem` and `from_pem_with_budget` are written out for each of the four documents. A `Document` trait with one
 `decode` and the PEM label would hold them.
 
-## STR-062 - X.509 and the PKI are layers of their own and should be crates
+## STR-062 - `x509` and path validation use each other inside straumr-pki
 
-*Hunter `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
+*Hunters `tls-x509` and `tls-trust`; paths relative to `crates/straumr-pki/src/`.*
 
-`x509` uses from the rest of `straumr-tls`: `ident`, `described`, `signature_registry`, and the two edges into `tls::pki`
-that STR-059 removes. `signature_registry` uses `tls::codec::SignatureScheme` and `ProtocolVersion`, and `x509::Error`.
+The PKI is a crate that depends on no TLS code. Inside it, `pki/` is built on `x509/`, and `x509/` takes from `pki/` in
+turn: `profile::CaRole` (`x509/cert/build.rs`, `x509/cert/parse/checked.rs`), `name_constraints::permits_grant`
+(`x509/cert/build.rs`), `VERIFY_LIMITS` (`x509/name/canonical.rs`) and `pki::ocsp` (`x509/ocsp/build.rs`). `x509/partial.rs`
+exists for `system/` alone.
 
-After STR-059 to STR-061, `x509`, `signature_registry` and `ident` can become `straumr-x509`, with `SignatureScheme` moved there
-as the number that it is. Path validation can stay in `straumr-tls` or follow later. What it buys: a CA, a CSR tool or an
-OCSP client does not build a TLS stack with drivers; the direction of dependencies is checked by the compiler; and the
-panic lints get a natural place. The cycle between `x509` and `signature_registry` (each uses the other's types) is
-harmless inside one crate. To cut it, the registry should have its own error, which STR-050 asks for anyway.
-
-*Hunter `tls-trust`; paths relative to `crates/straumr-tls/src/`, and `tests/` is that of the crate.*
-
-The module edges go in circles:
-
-- `x509/ocsp/verify.rs` and `x509/cert` tests use `tls::pki::profile::CaRole`, and `profile.rs` has an
-  `impl CaStatus` for the `x509` type.
-- `x509/signed.rs`, `SignatureBudget::new`, reads `tls::pki::limits::VERIFY_LIMITS`.
-- `x509/limits.rs` holds `DETAILS` (diagnostics of the path search), `ROOT_LOAD_*`, `EXTRA_ROOTS` and
-  `REVOCATION_FETCH` (Windows), none of which is about parsing.
-- `x509/partial.rs` exists for `system/` alone.
-- `signature_registry` takes `SignatureScheme` from `tls::codec` and is used by `x509`.
-- `tls/pki/verify.rs` takes `NameCheck` from `tls::config`, which re-exports it from `tls::trust`, which uses
-  `tls::pki`.
-- `tls/pki/store.rs` calls `crate::roots::imposed_names` through a function pointer in `Origin::BUNDLE`, and
-  `roots.rs` calls `RootCertStore::admit` with `Origin::BUNDLE`.
-- `tls/pki` returns `tls::Error`, `ConfigError` and `PolicySetting`.
-
-Yet nothing in path validation needs TLS. `CertificatePolicy` is an offline API, and limbo tests it as one.
-
-*Recommendation: a big move.* A crate `straumr-pki` with
-
-```
-names/       DnsName, ReferenceName, host comparison, public suffixes
-x509/        documents (as now)
-signature/   registry and policy, without TLS schemes
-path/        profile, rules, presentation, search, judge, constraints, policies
-revocation/  CRL store, OCSP evaluation, evidence windows
-trust/       RootCertStore, distrust, anchors
-roots/       bundle, PEM, installed files
-system/      Windows and macOS
-```
-
-`straumr-tls` keeps `Trust`, `ClientAuth`, the mapping to alerts, the scheme code points and the handshake's use of
-it all. What has to be cut:
-
-1. `pki` returns its own refusal type, and `CertificateError` with its alert is built in `straumr-tls`.
-2. `SignatureScheme` and `find_by_tls_scheme` stay in TLS, as a table over `AlgorithmId`.
-3. `IssuerPolicy::resolve` gets its own error in place of `ConfigError`.
-4. `NameCheck` moves down. This has happened: it is in `straumr-pki`, with `ExpectedName`.
-
-What this buys: the direction of dependencies is checked by the compiler, a certificate tool does not compile two
-handshake engines, and the proxy no longer depends on a TLS crate for a list of suffixes. If a crate is too much
-now, do the four cuts inside `straumr-tls` and move `pki`, `roots` and `system` beside `x509`. The cuts are most of
-the value.
+With those cut, `x509`, `signature_registry` and `ident` could be a crate `straumr-x509` below `straumr-pki`, so that a CA
+or a CSR tool does not build path validation.
 
 ## STR-063 - Files of `x509` with several jobs
 
@@ -830,7 +784,6 @@ versions and policy in configuration compilation.
 The TLS factory receives a ReferenceName and an AlpnOffer. The HTTP dialer
 still takes a string and protocol byte slices at TlsPolicy::client. Consider
 carrying those types from the origin and protocol selection to that boundary.
-Client and server HTTP protocol enums also have separate ALPN mappings.
 
 ## STR-101 - `limits.rs` does four jobs
 
@@ -998,16 +951,15 @@ announces, and the counter of an open stream.
 
 `h2` is a module; HTTP/1.1 is everything else, flat. So `client.rs`, `server.rs`, `buffer.rs`, `chunked.rs`, `raw.rs` and
 `parse/` are siblings of `status.rs`, `method.rs`, `date.rs`, `scheme.rs` and `grammar/`. `straumr_http_core::ServerConn` is the
-HTTP/1.1 one and `h2::conn::ServerConn` the other; `ResponseHead` is a received head at the root and an outgoing one in h2;
-`Limits` is mostly HTTP/1.1, with a `Setting` enum and bounds for h2 inside (`limits.rs` imports `h2::bounds`,
-`h2/bounds.rs` implements a method on `Limits`, `http_types.rs` imports `h2::hpack::HeaderList`).
+HTTP/1.1 one and `h2::conn::ServerConn` the other. `Limits` is mostly HTTP/1.1, and `limits.rs` has the shared
+`Setting` and `LimitKind` as well. `http_types.rs` imports `h2::hpack::HeaderList`.
 
 Proposed layout:
 
 - `message/`: method, status, target and authority, fields and their table, body declarations, expectation, protocol,
   date, entity tag.
 - `h1/`: scan, interpret, chunked, buffer, wire, client, server, limits.
-- `h2/`: as now, with its own settings.
+- `h2/`: as now.
 - `error`: per layer, keeping rule and attribution separate.
 
 ## STR-120 - Files of the HTTP core that do several jobs
@@ -1112,35 +1064,6 @@ If they stay as offers to others, fine. Pipelining and leniency I would remove.
 **Trailers without `TE`.** `end_body_with_trailers` writes them whether or not the request said `TE: trailers`, and the
 engine does not expose the question. Allowed, but a driver cannot see that it is making the choice.
 
-## STR-145 - Other edges and ownership around HTTP/2
-
-*Hunter `http2-core`; paths relative to `crates/straumr-http-core/src/`, and `conn/` is `h2/conn/`.*
-
-- **`limits.rs` depends on `h2::bounds`, and `h2::bounds` implements methods on `Limits`.** The generic
-  module's ranges come from the version-specific one, and `Setting` and `LimitKind` list both versions'
-  settings in one enum. Let each engine own its settings and ranges, with a shared `InvalidLimit<S>` and
-  `OverLimit`.
-- **`HeaderField::size` is implemented in `h2/hpack/mod.rs`** for a type of `message.rs`, and the client's
-  admission (`client/policy.rs`) uses it to measure requests for HTTP/1.1 as well. It is a general measure
-  by now.
-- **`conn/priority.rs` contains a general parser for Structured Field dictionaries** (RFC 8941) with a
-  priority type on top. The parser belongs beside `grammar`. RFC 9651 added dates (`@`) and display
-  strings (`%`): a dictionary with either in an unrelated member is refused whole here, and the priority
-  falls back to the default.
-- **Names collide.** `ServerConn`, `ClientConn` and `ResponseHead` exist in the crate root and in
-  `h2::conn` with different meanings. `h2::conn::ResponseHead` is an outgoing, prepared response, while the
-  root's is a received one. `PreparedResponse` would be the matching name.
-- **`client` is a feature for HTTP/1.1 and not for HTTP/2.** `h2::conn::ClientConn` is always built. One
-  test of it, `settings_partial_feed`, is nevertheless behind `feature = "client"`, which it does not
-  need.
-- **`ping`, `awaiting_ping`, `acknowledged` and the drivers' deadlines** form one keepalive and goodbye
-  protocol, split so that each driver keeps half its state. The engine must stay without a clock, but it
-  can own the state machine and be told the time, as with `poll_at`.
-- **Ending an early response.** RFC 9113 section 8.1 lets a server finish and then reset with `NO_ERROR` if
-  the request is still coming. The server driver does that by hand after `ResponsePlan::Ended`
-  (`Conn::send`), and so must every driver. An engine call that ends the exchange would put the rule in one
-  place.
-
 ## STR-148 - Tests of HTTP/2
 
 *Hunter `http2-core`; paths relative to `crates/straumr-http-core/src/`, and `conn/` is `h2/conn/`.*
@@ -1181,76 +1104,15 @@ CONNECT and the HTTP client declines CONNECT at admission. Decide separately
 whether to add outbound support. Lack of an in-tree caller alone says little
 about the value of published APIs such as Event::Writable and auto_release.
 
-## STR-150 - Repeated lookups of a stream, and a vector per encoded list
-
-*Hunter `http2-core`; paths relative to `crates/straumr-http-core/src/`, and `conn/` is `h2/conn/`.*
-
-**One `DATA` frame looks its stream up in the `BTreeMap` up to five times**: `get_mut`, `stream_released`,
-`release`, `end_peer` and `close_if_done`. With the stream's receive and send windows, one borrow is
-enough. Sending has the same shape (`send_data`, `mark_stream_output`, `end_local`, `close_if_done`).
-
-**`Encoder::encode`, the public one, collects all fields into a `Vec`** to check string lengths before it
-changes the table. `begin` is the path the connection uses, and has no such cost.
-
 ## STR-160 - Carry the checked request target into the HTTP/1 writer
 
-`straumr-http::OriginHost` retains the parsed authority and origin form for the
+`straumr_dial::OriginHost` retains the parsed authority and origin form for the
 lifetime of the URL. HTTP/2 consumes both directly. In `session/http1.rs`,
 `straumr_http_core::Request::new` takes only a string and checks its grammar
 again. Give the core writer a constructor for a checked origin form and one
 for the absolute form used by forward proxies. Preserve the method rules,
 authority and Host agreement, and validation for raw input. An owned core
 target could also let the client dispense with self_cell.
-
-## STR-162 - A crate for dialling is hiding inside the HTTP client
-
-*Hunter `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-The features `connector` and `high-level-client` cut `straumr-http` in two. `lib.rs` needs a dozen
-compound `cfg` groups and a macro to say so. `error.rs`, `reason.rs`, `shown.rs`, `locks.rs` and
-`socket/tuning.rs` are each split down the middle by `cfg(feature = "high-level-client")`.
-`Error` itself has a different set of fields per feature.
-
-Users follow the same line. `straumr-ws` and `straumr-proxy` depend on `straumr-http` for
-dialling, TLS policy, `Connector` and `DialError`, and need no client for that. The exception is
-the fetch of a PAC script, which uses the whole client and is why `BlockingClient::for_pac_script`
-is a hidden public function.
-
-**Proposal:** a crate `straumr-dial`, holding `socket`, `tls`, `transport`, `offload`, `clock` and
-the connection half of the errors (STR-151). `straumr-http` sits on top with `client`, `session`,
-`body`, `decode`, `request`, `resume` and its own `Error`. `straumr-ws` drops its dependency on an
-HTTP client, and `straumr-proxy` takes `straumr-http` only for its HTTP connector and PAC.
-Dispatch evidence (`Dispatch`, needed by `ForwardExchange`) goes with the forward-proxy contract,
-which is about HTTP exchanges. That part of `transport/stream.rs` can live in either crate. I would
-put it in `straumr-dial`, so that connectors need only one.
-
-This is the largest move here, and it pays the most: the scrubbing in STR-151, the split types and the
-upward edge from `socket/connect.rs` to `InvalidRequest` all come from it.
-
-*Hunter `http-transport`; paths relative to `crates/straumr-http/src/`.*
-
-`straumr-ws` uses the features `blocking` and `connector`. `straumr-proxy` uses `blocking`, and `connector` for its HTTP side. What they want is `socket`, `tls::TlsPolicy`, `Connector`, `Target`, `Transport`, `OriginHost` and the connect errors. The signs are visible all over:
-
-- `lib.rs` repeats the same `cfg(all(feature = .., any(blocking, tokio)))` over about fifteen modules, plus a macro for the re-exports.
-- `tls.rs` says that it lives here only because it loads roots off the executor.
-- `ErrorKind` has `Decode`, `Json`, `Resume`, `RequestBody` and the pool kinds in builds that have no client. `error.rs` is laced with `cfg(feature = "high-level-client")`, and `straumr-ws::DialError` sorts HTTP error kinds back into connect outcomes.
-- `straumr-proxy` with `pac` needs the client to fetch scripts, and the client is configured with the proxy's connector. The connect layer is what both should share.
-- `AsyncIoUnixStream` is here and its Tokio twin is `straumr_host::UnixStream`. Two halves of one type in two crates.
-- `offload.rs` (blocking calls with bounded places) and `straumr-proxy/src/work/aside.rs` solve the same problem twice.
-
-**Recommendation: extract `straumr-connect`**, with sockets and both Unix streams, address racing, the shared resolver from `straumr_host::dns`, offloading, `TlsPolicy` and roots, `OriginHost`, `Connector`/`Target`/`Transport`, and a `ConnectError` with only connect kinds. `straumr-http` keeps the client, and its `Error` wraps `ConnectError`. `straumr-ws` and `straumr-proxy` stop depending on an HTTP client, except for the proxy's PAC fetch. `straumr-host::{tcp, sockets, unix}` are candidates to move there too, since the server also uses them.
-
-This is the largest item, and it gives CON-108 and CON-113 an obvious home.
-
-*Hunter `ws-drivers`; paths relative to `crates/straumr-ws/src/`.*
-
-`dial` pulls in `straumr-http` for `Connector`, `Target`, `Duplex`, `DialOptions`, `TlsPolicy`, resolver, socket race and reactor. The feature `connector` keeps the heavy parts out, which shows where the seam is: it is a crate boundary expressed as a feature. Costs visible here:
-
-- `DialError` publicly carries `straumr_http::Error`, and the mapping from `ErrorKind` ends in `_ => Connector`, so a new kind is silently misfiled.
-- `UrlError::Connector`, `Protocol::Http1` and `TransportRoute` appear in a crate that wants a byte stream.
-- `known()` in `error.rs` has four `cfg` variants to visit each family once.
-
-Extract `straumr-dial` (`socket/`, `transport.rs`, `transport/`, `tls.rs`, the dialling half of `error.rs`). `straumr-http`, `straumr-ws` and `straumr-proxy` depend on it. `straumr-ws` then no longer depends on the HTTP client at all. The other readers' scopes must agree, but from this side the case is clear.
 
 ## STR-165 - Files of the HTTP client with several jobs
 
@@ -1274,8 +1136,7 @@ Extract `straumr-dial` (`socket/`, `transport.rs`, `transport/`, `tls.rs`, the d
   `next_expected` reads Microsoft Graph's `nextExpectedRanges` out of a `serde_json::Value`. Provider
   formats do not belong in the HTTP client. Keep the generic span and move those to an example or a
   crate of their own.
-- `error/client.rs` also holds `InvariantSite` and `RequestBodyFailure`. With STR-151 and BUG-062 the file
-  shrinks to evidence.
+- `error/client.rs` also holds `InvariantSite` and `RequestBodyFailure`. Without them it would be about evidence alone.
 
 ## STR-166 - Two parallel request interfaces
 
@@ -1448,9 +1309,6 @@ operation, and make "a cut write breaks me" a visible, documented associated con
   `io::Error`. The caller has to try `IdentityError::of`, `InvalidSetting::of`, and a downcast to
   `straumr_tls::tls::ConfigError` or `GenerationError`, which has no `of`. One `AcceptorError` enum
   with these as variants gives a branch.
-- `InvalidSetting::{Http2Off, Http2Unsupported}` are not settings. They are the outcome of one
-  handshake met by a driver that does not speak what was agreed. `Info::new` can return
-  `InvalidSetting::UnknownProtocol` for what a peer negotiated. See CON-118.
 - `WakeError::operation() -> &'static str` ("open eventfd", "bind TCP wake sockets on ..") is an enum
   written as text. `ListenerOperation` shows how the crate does this elsewhere.
 - `stub::Stub::from_listener` refuses an address that is not loopback with a bare
@@ -1764,8 +1622,7 @@ A media type is a `&str` or bytes everywhere, and each user has its own idea of 
 | `media::declared` | one field, two tokens, well-formed parameters |
 | `Reply::compress_for` | first field, UTF-8, `str::trim` (Unicode whitespace), lower case, no token check |
 | `Compression::worth_compressing` | whatever comes out of that, `"nonsense"` and `""` included |
-| `Embedded::new` | any non-blank field value |
-| `Directory::serve` | anything, unchecked (BUG-085) |
+| `files::ContentType::new`, taken by `Embedded::new` and `Directory::serve` | one well-formed media type |
 | `Part::raw_content_type` | the raw text, honestly named |
 | `Reply::json`, `sse::MEDIA_TYPE` | literals |
 
@@ -1960,17 +1817,6 @@ from a bad value, and much of it (number of captures, their names, a scalar for 
 pattern alone. If `typed` handlers were registered as values (STR-222), registration could run each argument's
 `check(&Pattern)` and fail at startup, where a duplicate route already does. `Request::param("id")` has the
 same problem without any types: a typing mistake in the name is a `None` that examples `unwrap`.
-
-## STR-231 - `CloseCode` can hold codes that may never be sent
-
-*Hunter `ws-protocol`; paths relative to `crates/straumr-ws/src/`.*
-
-`CloseCode::new(u16)` is total, and `is_sendable()` is asked again in `CloseFrame::new`, in `close_status` (`conn/recv.rs`) and
-in `EngineFailure::reply`. `CloseCode::ABNORMAL` is used as an in-band "no Close" marker there. Split it: a
-`CloseCode` that can be on the wire (constructor returns `Option`; `CloseFrame`, `Connection::close` and the parser take only
-this) and a `CloseStatus { Received(CloseCode), NoStatus, Abnormal }` for reporting. `EngineFailure` then says "send this" or "send nothing"
-directly. `Connection::close(code, &str)` should take a `CloseFrame`. The role rule for 1010
-(`CloseFrame::initiate`) stays in the writer.
 
 ## STR-232 - Instants and spans share a type in the WebSocket
 
@@ -2233,7 +2079,7 @@ The two halves of news are worth keeping apart: ordered delivery (`queue`, `publ
 *Hunter `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`, and `tests/` is that of the crate.*
 
 `Board`, `Flight`, `Turn` and `aside` know nothing of proxies.
-`crates/straumr-http/src/offload.rs` has its own `Places`, `Place`, shared results and
+`crates/straumr-dial/src/offload.rs` has its own `Places`, `Place`, shared results and
 `QuotaExceeded`. Two crates of one family each maintain an admission queue, a "one
 result for all" primitive and "leave the thread behind" rules. One home (straumr-base or
 a small crate of its own) would let the subtle parts (wakes without a lock, results
@@ -3130,3 +2976,12 @@ in-memory workloads (`crypto`, `pki`, `hpack-decode`, `http-compress`, `ws-*` an
 - `tls_stream/connect.rs` reads all threads with `threads_with_prefix("")`. A function named for that would say it.
 - `MOST_WORKERS = 4` in `tls-connect.lua` copies `WORKERS`, `TOLERANCE_MS` in `server-idle.lua` copies `TOLERANCE` ("As in the instrument").
 - `http/clock.rs`, `sftp/open.rs::Counted` and `straumr-test-support::clock` each count timers. The first reports fired and cancelled ones, which the SFTP one could use: `timers_armed` alone was not enough for `http-idle`, as its header tells.
+
+## STR-918 - The HTTP/2 engine keeps a second cursor for a lent DATA frame
+
+*Paths relative to `crates/straumr-http-core/src/h2/conn/`. Read, not tried. Nothing is wrong today.*
+
+`Input::deferred` (`buffers.rs`) holds back the start of the input until the next call, which releases the frame. The start
+could move past the frame at once: only a call that takes the connection mutably moves the storage, and the lent event
+forbids that while it lives. That would remove `deferred`, `release`, the special case in `frame_step` and the sum in
+`receiving`.

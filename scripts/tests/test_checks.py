@@ -756,6 +756,15 @@ class Checks(unittest.TestCase):
                 ("pub use ::straumr_dial::socket::DialError;", 1), ("pub use straumr_dial as dial;", 1),
                 ("pub use straumr_dial;", 0), ("use straumr_dial::Direct;", 0), ("pub(crate) use straumr_dial::tls;", 0),
             ]),
+            (["alpn-names-owner"], [
+                ("let offer = [straumr_tls::ALPN_H2];", 1), ("use straumr_tls::ALPN_HTTP_11;", 1),
+                ("HttpProtocol::Http2.alpn()", 0),
+            ]),
+            (["alpn-literals-owner"], [
+                ('if selected == b"h2" {}', 1), ('config.alpn(vec![b"http/1.1".to_vec()])', 1),
+                ('br"h2"', 1), ('br#"http/1.1"#', 1),
+                ('is_h2c(b"h2c")', 0), ('conn.feed(b"GET / HTTP/1.1")', 0),
+            ]),
             (["server-application-boundary"], [
                 ("use crate::web::App;", 1),
                 ("use super::{web as framework};", 1),

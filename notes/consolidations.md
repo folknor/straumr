@@ -194,7 +194,7 @@ roots only the reason of a text with no certificate at all.
 *Hunter `crypto-keys`; paths relative to `crates/`, or the crate's `src/` where no crate is named.*
 
 **"Same key" has two answers, and the one for distrust is the weaker.** `x509/cert/parse.rs::certifies`
-says that an RSA key as `rsaEncryption` and as `id-RSASSA-PSS` is one key. `RootCertStore::check_distrust_spki`
+says that an RSA key as `rsaEncryption` and as `id-RSASSA-PSS` is one key. `DistrustList::check_parts`
 compares exact SPKI bytes for RSA, so distrusting a compromised RSA key by its `rsaEncryption` pin
 does not cover a certificate for the same modulus as `id-RSASSA-PSS`. For EC the code goes out of its
 way to cover both point encodings. This is documented behaviour, but it is the case where the caller means
@@ -274,18 +274,19 @@ that has the list and its digest index (now a parallel `BTreeMap` in `Machine`) 
 
 ## CON-047 - "Is an unknown issuer really a self-signed server?"
 
-*Hunter `tls-trust`; paths relative to `crates/straumr-tls/src/`, and `tests/` is that of the crate.*
+*Hunter `tls-trust`; paths relative to `crates/`.*
 
-`CertificateReason::can_explain_as_self_signed` (severity below `SelfSigned`: unknown issuer, invalid signature,
-exact anchor required, rejected candidate) with the check at the end of `search_anchors`, and
-`issuer_unknown` + `Platform::explained` in `trust.rs`.
+The built-in path search and the diagnosis of a refusal by somebody else decide this apart. The search goes by
+`CertificateReason::can_explain_as_self_signed` (severity below `SelfSigned`) at the end of `search_anchors`
+(`straumr-pki/src/pki/search.rs`). A delegated verifier (`explained` in `straumr-tls/src/tls/conn/peer/evaluate.rs`) and
+a system verifier (`Prepared::verify` in `straumr-pki/src/system/machine.rs`) go by `explains_unknown_issuer`
+(`straumr-pki/src/pki/check.rs`), which takes `UnknownIssuer` at the leaf or `Verifier { code: None }`.
 
-They differ in the reasons they start from, which is partly forced. A visible gap: on macOS `errSecNotTrusted`
-without a readable exception record gives `Verifier { code: Some(..) }` with the alert `UnknownCa`. `issuer_unknown`
-accepts only `Verifier { code: None }`, so a self-signed server is reported as an opaque code there and as
-`SelfSigned` everywhere else.
-
-*Owner:* a function in `pki` that takes the leaf and a "could not find an issuer" outcome, used by both.
+They differ in the reasons they start from, which is partly forced. A visible gap: on macOS `errSecNotTrusted` without a
+readable exception record gives `Verifier { code: Some(..) }` (`straumr-pki/src/system/macos/decision.rs`), which
+`explains_unknown_issuer` does not take, so a self-signed server is reported as an opaque code there and as `SelfSigned`
+elsewhere. Several faults share that code, a denylisted key among them, so whatever closes the gap must not let one of
+those read as self-signed.
 
 ## CON-048 - "How grave, whose fault, which alert, what name?" for a `CertificateReason`
 
@@ -335,7 +336,7 @@ implicit answer is worth. See also this entry.
 
 `registry_suffix` is public API of `tls::pki::identity`, included with `#[path]` twice, and used by
 `straumr-proxy` for WPAD. It takes a `DnsName` and knows nothing of TLS. It and `ident.rs` belong together, in a
-small crate or in the `names` module of STR-062. The MPL-licensed table would then also be isolated in one place.
+small crate or in a `names` module of `straumr-pki`. The MPL-licensed table would then also be isolated in one place.
 
 ## CON-062 - Use TLS error classification in the ureq connector
 
@@ -514,27 +515,6 @@ and whether one classification can serve those callers. Keep the recovery
 decision local to each caller. In particular, a listener that has lost its
 wake channel can no longer rely on a blocking poll to be stopped.
 
-## CON-118 - Which protocol does this connection speak?
-
-*Hunter `server-core`; paths relative to `crates/straumr-server/src/`.*
-
-- `Config::protocols()` decides what the handshake offers, called in `Link::open`
-  (`blocking/link.rs`) and in `streaming/runtime.rs`.
-- `drive` in `streaming/drive.rs` decides again: `cfg.http2.filter(|_| w.multiplexes())` against
-  `tls.alpn == Some(Http2)`, and answers a mismatch with `InvalidSetting::Http2Off` or
-  `Http2Unsupported`. Its comment says that no listener here can get there.
-- `Acceptor::accept_http2` offers HTTP/2 without knowing the driver, and relies on the caller to put
-  the `Info` into `ContextInfo::tls`. If that is forgotten the stream passes for cleartext.
-- `tls::Protocol` here and `transport::Protocol` in `straumr-http` are two enums with two copies of the
-  ALPN mapping and of "nothing selected means HTTP/1.1". An unknown selection is
-  `InvalidSetting::UnknownProtocol`, `InvalidInput`, here, and `TransportFailure::UnexpectedAlpn`,
-  `InvalidData`, there. The peer or the configuration is to blame depending on the crate.
-
-Owner: one `HttpProtocol` in `straumr-http-core` with `alpn()` and `from_alpn()`, used by both sides.
-And let the offer be a value that comes back from the handshake: `Acceptor` takes the driver's
-capability and returns a stream typed with what was agreed, so `drive` receives `Http1`, `Http2` or
-`Cleartext` and has nothing to check.
-
 ## CON-121 - Sharing the HTTP/1.1 upload steps
 
 In `crates/straumr-server/src`, `exchange::UploadTime` covers both decoding
@@ -558,8 +538,9 @@ the only thread on the blocking server.
 *Hunter `server-core`; paths relative to `crates/straumr-server/src/`.*
 
 - "A failed operation that can be made again": `matches!(kind, WouldBlock | Interrupted)` is written
-  out in `Conn::blame`, `Conn::note`, `Wire::await_signer`, and in `straumr-ws` in `blocking.rs` and
-  `driver/teardown.rs`. `straumr_host::lasting` is its complement. Export `is_transient` beside it.
+  out in `note` (`blocking/transport.rs`) and `await_signer` (`tls/stream.rs`). `straumr_host::lasting` is its complement.
+  Export `is_transient` beside it. These are raw non-blocking sockets and the contract of `blocking::Stream`, where a
+  `TimedOut` is final, so `after_read` and `after_write` are not what they ask.
 - Rounding a duration up to milliseconds with a minimum of one: `TcpOptions::effective_user_timeout`
   and `Keepalive::new`, with the same expression. See STR-195.
 - `method_name` in `stub.rs` lists the registered methods by hand. `straumr-http-core/src/method.rs`
@@ -728,32 +709,18 @@ budget of 32 reads (`READS`) in the asynchronous TLS driver, 16 (`READS`) in `st
 restatement would be a deliberate independent expectation. Three in one crate is a copy. Put one in
 `line.rs`, either derived or deliberately literal.
 
-## CON-152 - "Can what is kept still be used, and for how long?"
+## CON-155 - Nobody watches for a change of the network or of the settings
 
 *Hunter `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`, and `tests/` is that of the crate.*
 
-- `resolver/store.rs`: `Reading { retention, ttl }`, tested in `settings_with`.
-- `pac/script/cache.rs`: `Judged.retention`, tested in `entry` with TTLs from the cache.
-- `pac/script/names.rs`: `Names::refresh`.
-
-The first two are the same rule (failure class times budget, then age) over the same
-`Flight`, written twice with two expressions of "never expires". `load_source` fills
-`Judged.retention` with a placeholder `Keep`, and `Cache::evaluate` overwrites it.
-Owner: `Flight`, storing `Lifetime::{Once, For(Duration), Always}` with the value, and
-`fresh(now)`. The placeholder then has nowhere to live.
-
-## CON-155 - Who owns the fact that the network has changed?
-
-*Hunter `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`, and `tests/` is that of the crate.*
-
-Nothing owns it. `Resolver::invalidate_network` clears portable scripts only. Desktop
-settings stay up to a minute, WinHTTP's session cache stays, and the method does not
-exist on macOS or without `pac`, so an application needs its own `cfg` to call it.
-There is no way to have the settings read again. There is also no watching: discovery
-polls by age, and GSettings, System Configuration and the KDE files are never
-subscribed to. One `Resolver::network_changed()`, present in every build, that expires
-settings, scripts, names and the WinHTTP session, would be the owner, and a later
-watcher would call the same.
+`Resolver::network_changed` is the one place that is told of a change, and everything that is
+kept goes by it. Only the application can call it. Discovery polls by age: GSettings, System
+Configuration and the KDE files are never subscribed to, nor are changes of addresses or
+routes (netlink, `NotifyIpInterfaceChange`, `SCDynamicStore` with a callback). So a program
+that does not watch for itself goes by settings that are up to a minute old, and by a script
+and by proxies held to be down for up to five. A watcher would call `network_changed`. Whether
+one belongs in this crate, with its thread and the unsafe code that it needs on Windows and
+macOS, is open.
 
 ## CON-157 - Limits and settings of proxy discovery that are stated twice
 
@@ -1019,3 +986,24 @@ its resolution in the record.
 Eight scripts carry the same `preflight` that starts it with `-h` and only looks at `start_error`; `sftp/open.rs::sftp_server` uses `executable()` and has its own search path. The
 instrument's answer is the one that counts. If the early refusal is worth keeping, it belongs in `benches/lib/sftp.lua`, as the rest of what they
 share does, together with the `--clock tokio` and `--sftp_server` rules that six scripts repeat.
+
+## CON-216 - Does a CONNECT need a port?
+
+*Paths relative to `crates/straumr-http-core/src/`. Read, not run.*
+
+RFC 9110 section 9.3.6 requires one. `RequestTarget::connect` of HTTP/2 (`h2/conn/client.rs`) refuses an authority without
+a port where it is made. `Request::connect` of HTTP/1.1 (`out/request.rs`) takes any `Authority`, so that of a caller who
+forgot the port is found out only when the request is sent.
+
+*Proposal.* A type for an authority with a port, taken by both.
+
+## CON-217 - What becomes of a count larger than what was lent?
+
+*Paths relative to `crates/`.*
+
+`Connection::consume_output(n)` of the HTTP/2 engine cuts a count larger than the output to its length
+(`OutputQueue::consume` in `straumr-http-core/src/h2/conn/buffers.rs`) and says nothing. For input, `commit` of the HTTP/1.1
+connections refuses such a count with a `BadCount`. A driver that reports more bytes written than it was given, such as
+after a writer that returns too large a count, has the engine take output for sent that was not. The drivers of
+`straumr-http` and `straumr-server` call it, so a `Result` reaches both. Tests of the server pass `usize::MAX` to mean all
+of it, and need another way to say that.
