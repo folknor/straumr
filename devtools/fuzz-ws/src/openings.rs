@@ -427,6 +427,16 @@ impl Case {
                 "a read behind the time for an answer"
             );
         }
+        if self.mode == Mode::Over && self.done.out == Out::Deferred {
+            // Whoever has no time to keep to gives up behind a whole turn of interrupted calls, and
+            // at once, whatever would still come.
+            assert_eq!(settled, None, "it was settled");
+            let off = calls.iter().rev();
+            let off = off.take_while(|call| call.came == Came::Off).count();
+            assert_eq!(off, straumr_time::Budget::LIMIT, "not a whole turn");
+            assert_eq!(self.done.at, calls.last().unwrap().at + step);
+            return marks.reached("deferred");
+        }
         let there = open.and_then(|open| Some(self.arrives(found)?.max(open)));
         if self.faults.timed() {
             let expected = there.is_some_and(|there| there < until);
@@ -434,15 +444,6 @@ impl Case {
         }
         let Some((at, out)) = settled else {
             if self.mode == Mode::Over {
-                let off = calls.iter().rev();
-                let off = off.take_while(|call| call.came == Came::Off).count();
-                if self.done.out == Out::Deferred {
-                    // Whoever has no time to keep to gives up behind a whole turn of them, and at
-                    // once.
-                    assert_eq!(off, straumr_time::Budget::LIMIT, "it gave up too soon");
-                    assert_eq!(self.done.at, calls.last().unwrap().at + step);
-                    return marks.reached("deferred");
-                }
                 // The stream itself has given up.
                 assert_eq!(self.done.out, Out::Timeout);
             } else if loss.is_some() && self.done.at < self.deadline {

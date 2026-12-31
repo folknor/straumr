@@ -6,5 +6,6 @@ http_pump/more-of-a-stream-behind-its-idle-timeout | stream data after idle time
 openings/a-loss-that-says-timeout | loss stays
 openings/a-turn-for-others-behind-a-call-that-was-put-off | not opened
 openings/a-turn-for-others-behind-a-look-at-nothing | not opened
+openings/interrupted-reads-that-take-no-time | deferred
 openings/nothing-but-interrupted-reads | deferred
 openings/the-end-of-the-input-with-the-loss | loss stays

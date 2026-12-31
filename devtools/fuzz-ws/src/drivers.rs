@@ -301,7 +301,8 @@ pub fn open(
 }
 
 pub fn route(url: &str, host: &str) -> Result<(), straumr_ws::UrlError> {
-    let dialer = local(host, None, true);
+    // That of the system keeps its timers on a thread, and a target has only its own.
+    let dialer = local(host, None, true).with_clock(Virtual::new(true));
     match blocking::dial(url, &straumr_ws::ClientHandshake::template(), &dialer) {
         Err(e) => match e.reason {
             straumr_ws::DialError::Url(error) => Err(error),
