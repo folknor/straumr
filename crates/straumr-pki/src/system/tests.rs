@@ -224,48 +224,48 @@ pub(super) fn stand_in(der: u8, issues: bool) -> Extra {
     }
 }
 
-/// What no system can be asked about, in one order: first what is wrong here, and last what
-/// the server sent.
+/// What no system can be asked about, in one order: first the time, then the leaf, and last how
+/// much the server sent.
 #[test]
 fn a_system_is_asked_about_servers_only_that_it_can_judge() {
     let name = crate::ReferenceName::parse("server.example").unwrap();
     let chain = |chain| crate::CertChain::new(chain).unwrap();
     let (good, long) = (chain(vec![vec![0]; 64]), chain(vec![vec![0]; 65]));
     let (now, late) = (Time::fixture(), Time::from_unix(253_402_300_800));
-    let unavailable = |peer: &crate::system::ServerInput<'_>| {
-        let Err(VerifierError::Unavailable(cause)) = Server::of(peer).map(|_| ()) else {
-            panic!("no fault of the certificate");
-        };
-        cause
+    let machine = super::Machine::unasked();
+    let rules = crate::ChainRules::implicit(crate::signature_registry::SignaturePolicy::modern());
+    // None of the certificates can be read.
+    let ask = |time| {
+        machine
+            .prepare(peer(&long, &name, false, time), &rules)
+            .map(drop)
+            .unwrap_err()
     };
-    // Role and name are now required by the type.
-    let mut wrong = peer(&long, &name, false, None);
-    assert_eq!(
-        unavailable(&wrong),
-        crate::PlatformError::Input(crate::PlatformInput::VerificationTime)
-    );
     let before = Time::utc(1969, 12, 31, 23, 59, 59);
     let never = Time::from_unix(u64::MAX);
     for outside in [&before, &late, &never] {
-        wrong.time = Some(outside);
-        let cause = unavailable(&wrong);
-        let cause = &cause;
+        let VerifierError::Unavailable(cause) = ask(outside) else {
+            panic!("no fault of the certificate");
+        };
         assert_eq!(
-            *cause,
+            cause,
             crate::PlatformError::Input(crate::PlatformInput::VerificationTime)
         );
     }
     let (first, last) = (Time::from_unix(0), Time::utc(9999, 12, 31, 23, 59, 59));
     for within in [&first, &now, &last] {
-        wrong.time = Some(within);
-        wrong.chain = &long;
-        let Err(VerifierError::Refused(refusal)) = Server::of(&wrong).map(|_| ()) else {
-            panic!("65 certificates");
+        let VerifierError::Refused(refusal) = ask(within) else {
+            panic!("a leaf that cannot be read");
         };
+        assert_eq!(refusal.position(), Some(crate::ChainIndex(0)));
+        let of = |chain| {
+            let peer = peer(chain, &name, false, within);
+            Server::of(&peer, CheckedTime::new(within).unwrap()).map(drop)
+        };
+        let refusal = of(&long).unwrap_err();
         let limit = crate::PathLimit::CertificateCount;
         assert_eq!(refusal.reason(), &Reason::Limit(limit));
-        wrong.chain = &good;
-        assert!(Server::of(&wrong).is_ok());
+        assert_eq!(of(&good), Ok(()));
     }
 }
 
@@ -337,7 +337,7 @@ fn wall() -> Time {
 fn test_trust(roots: impl IntoIterator<Item = Vec<u8>>) -> SystemTrust {
     let file = straumr_test_support::TEST_ROOT;
     SystemTrust::built_in(super::collect_extras(roots).unwrap(), |store| {
-        store.add_native_roots_from(Some(file.as_ref()), Some(&[]))
+        crate::RootPlan::with_overrides(Some(file.as_ref()), Some(&[])).load(store)
     })
     .unwrap()
 }
@@ -423,15 +423,14 @@ fn peer<'a>(
     chain: &'a crate::CertChain,
     name: &'a crate::ReferenceName,
     exempt: bool,
-    time: Option<&'a Time>,
+    time: &'a Time,
 ) -> crate::system::ServerInput<'a> {
     crate::system::ServerInput {
         chain,
-        name,
-        check: if exempt {
-            crate::NameCheck::Exempt
+        name: if exempt {
+            crate::ExpectedName::Exempt(name)
         } else {
-            crate::NameCheck::Required
+            crate::ExpectedName::Required(name)
         },
         time,
         judgement: crate::pki::Judgement::begin(),
@@ -440,7 +439,7 @@ fn peer<'a>(
 
 /// The same as a system is asked about it.
 fn server<'a>(peer: &crate::system::ServerInput<'a>) -> Server<'a> {
-    Server::of(peer).unwrap()
+    Server::of(peer, CheckedTime::new(peer.time).unwrap()).unwrap()
 }
 
 fn judge(
@@ -450,8 +449,7 @@ fn judge(
 ) -> Result<(), VerifierError> {
     let leaf = crate::pki::platform_leaf(
         server.chain().leaf(),
-        server.name(),
-        crate::NameCheck::Exempt,
+        crate::ExpectedName::Exempt(server.name()),
         crate::pki::LeafSource::Extra,
         rules.signatures(),
     )?;
@@ -482,11 +480,10 @@ fn platform(
     let machine = Machine::new(super::windows::binding::Verifier, extras);
     #[cfg(target_os = "macos")]
     let machine = Machine::new(super::macos::binding::Verifier, extras);
-    let server = Server::of(peer)?;
+    let server = Server::of(peer, CheckedTime::new(peer.time)?)?;
     let leaf = crate::pki::platform_leaf(
         peer.chain.leaf(),
         peer.name,
-        peer.check,
         machine.leaf_source(peer.chain.leaf()),
         &crate::signature_registry::SignaturePolicy::modern(),
     )?;
@@ -532,7 +529,7 @@ fn ask_under(
     {
         let sent = crate::CertChain::new(chain.to_vec()).ok_or(None)?;
         let now = wall();
-        let peer = peer(&sent, &name, exempt, Some(&now));
+        let peer = peer(&sent, &name, exempt, &now);
         platform(&peer, extras, issuers).map_err(|e| match e {
             VerifierError::Refused(refusal) => Some(refusal),
             VerifierError::Unavailable(cause) => panic!("{cause:?}"),
@@ -637,11 +634,9 @@ fn system_host_name_with_an_underscore() {
     ] {
         let leaf = issue(san);
         let host = crate::ReferenceName::parse(name).unwrap();
-        let check = crate::NameCheck::Required;
         let ours = crate::pki::platform_leaf(
             leaf.to_der(),
-            &host,
-            check,
+            crate::ExpectedName::Required(&host),
             crate::pki::LeafSource::Peer,
             &crate::signature_registry::SignaturePolicy::modern(),
         );
@@ -849,7 +844,7 @@ fn system_stapled_response() {
             Some(response(&now, &pki.middle, &pki.root, &pki.ca, middle_good)),
         ];
         let verdict = platform(
-            &peer(&sent.with_responses(&ocsp), &name, false, Some(&now)),
+            &peer(&sent.with_responses(&ocsp), &name, false, &now),
             &[&pki.root],
             &IssuerPolicy::accept_p256(),
         );
@@ -869,26 +864,27 @@ mod on_windows {
     use super::*;
 
     /// Windows checks validity at the time it is given, not its own clock:
-    /// a chain good today is refused at a time past its notAfter, and with
-    /// no time at all nothing is asked.
+    /// a chain good today is refused at a time past its notAfter, and at one
+    /// that it cannot be given nothing is asked.
     #[test]
     fn system_verification_time() {
         let pki = Pki::new();
         let chain = pki.chain(&pki.leaf(&validity(), oid::ID_KP_SERVER_AUTH));
         let chain = crate::CertChain::new(chain).unwrap();
         let name = crate::ReferenceName::parse("server.example").unwrap();
-        let at = |time: Option<&Time>| {
+        let at = |time: &Time| {
             platform(
                 &peer(&chain, &name, false, time),
                 &[&pki.root],
                 &IssuerPolicy::accept_p256(),
             )
         };
-        assert_eq!(at(Some(&wall())), Ok(()));
+        assert_eq!(at(&wall()), Ok(()));
         let later = Time::utc(2050, 1, 1, 0, 0, 0);
         // Windows picks which fault to name, as in `system_private_root`.
-        assert!(at(Some(&later)).is_err());
-        assert!(matches!(at(None), Err(VerifierError::Unavailable(_))));
+        assert!(at(&later).is_err());
+        let never = Time::from_unix(u64::MAX);
+        assert!(matches!(at(&never), Err(VerifierError::Unavailable(_))));
     }
 
     /// A handle freed twice or too early tends to show with repetition.
@@ -933,7 +929,7 @@ fn omitted_intermediates_record_the_response_route() {
         let (_, events) = observed_as::<crate::telemetry::Event, _>(|| {
             let responses = [None, Some(vec![4])];
             let with_status = chain.with_responses(&responses);
-            let peer = peer(&with_status, &name, false, Some(&time));
+            let peer = peer(&with_status, &name, false, &time);
             let server = server(&peer);
             assert_eq!(
                 server
@@ -959,7 +955,8 @@ fn omitted_intermediates_record_the_response_route() {
 fn skipped_total_survives_sampling() {
     let file = straumr_test_support::TEST_ROOT;
     let trust = SystemTrust::built_in(Vec::new(), |store| {
-        let mut report = store.add_native_roots_from(Some(file.as_ref()), Some(&[]));
+        let mut report =
+            crate::RootPlan::with_overrides(Some(file.as_ref()), Some(&[])).load(store);
         report.record_unreadable_files(file.as_ref(), 65);
         report
     })

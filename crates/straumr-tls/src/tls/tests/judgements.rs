@@ -117,7 +117,7 @@ fn each_kind_of_refusal_of_a_server_is_told_once() {
             ),
             (
                 "time",
-                good().verification_time(crate::test_dates::expired()),
+                good().dated(crate::test_dates::expired()),
                 &plain,
                 Cause::Expired,
             ),
@@ -149,7 +149,7 @@ fn each_kind_of_refusal_of_a_server_is_told_once() {
             (
                 "own policy",
                 unverifying_client(v, v)
-                    .verification_time(now())
+                    .dated(now())
                     .certificate_verifier(Delegate::new(CertificatePolicy::new(stranger()))),
                 &plain,
                 Cause::UnknownIssuer,
@@ -215,7 +215,7 @@ fn a_list_that_is_refused_unread_is_told_once() {
                 .client_auth(
                     ClientAuth::new(ca.roots(), crate::tls::ClientAuthMode::Required).unwrap(),
                 )
-                .verification_time(now())
+                .dated(now())
                 .build()
                 .unwrap();
             let client = unverifying_client(v, v)
@@ -280,7 +280,7 @@ fn a_refused_client_is_told_by_the_server() {
     for v in [V12, V13] {
         let server = server_builder(v, v, vec![leaf.clone()], key.clone())
             .client_auth(ClientAuth::new(ca.roots(), crate::tls::ClientAuthMode::Required).unwrap())
-            .verification_time(now())
+            .dated(now())
             .build()
             .unwrap();
         let client = unverifying_client(v, v)
@@ -355,7 +355,7 @@ fn a_judgement_with_several_searches_keeps_them_apart() {
     let server = server_builder(V13, V13, vec![leaf.clone()], key.clone());
     let mutual = server
         .client_auth(ClientAuth::new(s.ca.roots(), crate::tls::ClientAuthMode::Required).unwrap())
-        .verification_time(now())
+        .dated(now())
         .build()
         .unwrap();
     let judging = mutual.to_builder().certificate_verifier(either());

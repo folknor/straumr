@@ -101,7 +101,7 @@ fn a_p384_hybrid_retry_needs_no_more_entropy() {
         .first_shares(&[]),
         Trust::roots(roots_of(&leaf)).unwrap(),
     )
-    .verification_time(now())
+    .dated(now())
     .server_name(HOST)
     .build()
     .unwrap();
@@ -137,7 +137,7 @@ fn a_p384_hybrid_retry_needs_no_more_entropy() {
         ),
         own,
     )
-    .verification_time(now())
+    .dated(now())
     .build()
     .unwrap();
     let out = run(&mut client, &mut Connection::server(&server));

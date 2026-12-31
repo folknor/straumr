@@ -16,7 +16,7 @@ use straumr_pki::{
 };
 use straumr_tls::tls::{
     ClientAuth, ClientConfig, ClientPolicy, ClientTargetBuilder, Connection, Error, Identity,
-    ServerConfig, ServerConfigBuilder, ServerPolicy, SigningKey, Trust,
+    RootTrust, ServerConfig, ServerConfigBuilder, ServerPolicy, SigningKey,
 };
 
 pub const HOST: &str = "tls.example";
@@ -124,19 +124,20 @@ impl Party {
 }
 
 pub fn client(policy: ClientPolicy, roots: &RootCertStore) -> ClientTargetBuilder {
-    ClientConfig::builder(policy, Trust::roots(roots.clone()).unwrap())
-        .server_name(HOST)
-        .verification_time(now())
+    let trust = RootTrust::new(roots.clone()).unwrap();
+    ClientConfig::builder(policy, trust.verification_time(now())).server_name(HOST)
 }
 
 pub fn server(policy: ServerPolicy, identity: Identity) -> ServerConfigBuilder {
-    ServerConfig::builder(policy, identity).verification_time(now())
+    ServerConfig::builder(policy, identity)
 }
 
 /// A server that wants to see a certificate under `roots`.
 pub fn asking(server: ServerConfigBuilder, roots: &RootCertStore) -> ServerConfig {
     let server = server.client_auth(
-        ClientAuth::new(roots.clone(), straumr_tls::tls::ClientAuthMode::Required).unwrap(),
+        ClientAuth::new(roots.clone(), straumr_tls::tls::ClientAuthMode::Required)
+            .unwrap()
+            .verification_time(now()),
     );
     server.build().unwrap()
 }

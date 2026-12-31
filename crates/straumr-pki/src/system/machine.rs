@@ -7,40 +7,33 @@ use super::{Extra, PlatformError};
 use crate::pki::{Judgement, Presentation, TrustAnchor};
 use crate::system::VerifierError;
 use crate::x509::Time;
-use crate::{CertChain, CertificateError, ReferenceName};
+use crate::{CertChain, CertificateError, ExpectedName};
 use alloc::{boxed::Box, vec::Vec};
 
 /// A server that the machine can be asked about, with everything that takes. Whoever has one
-/// need not check that the peer is a server, that there is a name and a time, nor how much it sent.
+/// need not check that the time can be asked about, nor how much the server sent.
 pub(crate) struct Server<'a> {
     pub(super) sent: Presentation<'a>,
     chain: &'a CertChain,
     #[cfg(any(test, windows, target_os = "macos"))]
-    name: &'a ReferenceName,
-    #[cfg(any(windows, target_os = "macos"))]
-    check: crate::NameCheck,
+    name: ExpectedName<'a>,
     time: CheckedTime<'a>,
 
     judgement: Judgement,
 }
 
 impl<'a> Server<'a> {
-    /// The faults of the configuration and the clock come first, and are none of the server.
-    pub(crate) fn of(peer: &ServerInput<'a>) -> Result<Self, VerifierError> {
-        #[cfg(any(test, windows, target_os = "macos"))]
-        let name = peer.name;
-        let time = CheckedTime::new(
-            peer.time
-                .ok_or(PlatformError::Input(crate::PlatformInput::VerificationTime))?,
-        )?;
-        let sent = Presentation::peer(peer.chain).map_err(CertificateError::from)?;
+    /// `time` was checked before anything of the server was looked at.
+    pub(crate) fn of(
+        peer: &ServerInput<'a>,
+        time: CheckedTime<'a>,
+    ) -> Result<Self, CertificateError> {
+        let sent = Presentation::peer(peer.chain)?;
         Ok(Self {
             sent,
             chain: peer.chain,
             #[cfg(any(test, windows, target_os = "macos"))]
-            name,
-            #[cfg(any(windows, target_os = "macos"))]
-            check: peer.check,
+            name: peer.name,
             time,
 
             judgement: peer.judgement,
@@ -53,13 +46,13 @@ impl<'a> Server<'a> {
     }
 
     #[cfg(any(test, windows, target_os = "macos"))]
-    pub(crate) fn name(&self) -> &'a ReferenceName {
-        self.name
+    pub(crate) fn name(&self) -> &'a crate::ReferenceName {
+        self.name.name()
     }
 
     #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn name_exempt(&self) -> bool {
-        self.check == crate::NameCheck::Exempt
+        self.name.exempt()
     }
 
     pub(crate) fn time(&self) -> CheckedTime<'a> {
@@ -193,22 +186,21 @@ impl Machine {
         true
     }
 
+    /// A time that no system can be asked at is a fault of the clock and none of the server, so
+    /// it comes first.
     pub fn prepare<'a>(
         &'a self,
         peer: ServerInput<'a>,
         rules: &'a crate::ChainRules,
-    ) -> Result<Prepared<'a>, CertificateError> {
+    ) -> Result<Prepared<'a>, VerifierError> {
+        let time = CheckedTime::new(peer.time)?;
         let der = peer.chain.leaf();
-        let leaf = crate::pki::platform_leaf(
-            der,
-            peer.name,
-            peer.check,
-            self.leaf_source(der),
-            rules.signatures(),
-        )?;
+        let leaf =
+            crate::pki::platform_leaf(der, peer.name, self.leaf_source(der), rules.signatures())?;
         Ok(Prepared {
             machine: self,
             peer,
+            time,
             rules,
             leaf,
         })
@@ -248,14 +240,14 @@ impl Machine {
 
 pub struct ServerInput<'a> {
     pub chain: &'a CertChain,
-    pub name: &'a ReferenceName,
-    pub check: crate::NameCheck,
-    pub time: Option<&'a Time>,
+    pub name: ExpectedName<'a>,
+    pub time: &'a Time,
     pub judgement: Judgement,
 }
 pub struct Prepared<'a> {
     machine: &'a Machine,
     peer: ServerInput<'a>,
+    time: CheckedTime<'a>,
     rules: &'a crate::ChainRules,
     leaf: crate::pki::JudgedLeaf<'a>,
 }
@@ -273,7 +265,7 @@ impl Prepared<'_> {
         self.leaf.key()
     }
     pub fn verify(self) -> Result<SystemKey, VerifierError> {
-        let server = Server::of(&self.peer)?;
+        let server = Server::of(&self.peer, self.time)?;
         let path = self
             .machine
             .verifier

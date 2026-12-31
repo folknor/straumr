@@ -25,8 +25,7 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use straumr_crypto::keys::AnyPublicKey;
-use straumr_pki::Trust;
-use straumr_pki::{CertificateReason, Judgement, RootCertStore};
+use straumr_pki::{CertificateReason, Judgement};
 
 mod evaluate;
 mod presented;
@@ -269,7 +268,7 @@ impl CertificateRequested {
             None if self.auth.required() => return Err(Error::CertificateRequired),
             None => ClientAnswer::Nothing(ClientIdentity(None)),
             Some(chain) => {
-                let key = Box::new(judge_client(&self.common, &self.auth.roots, &chain)?);
+                let key = Box::new(judge_client(&self.common, &self.auth, &chain)?);
                 ClientAnswer::Shown(JudgedClient {
                     common: self.common,
                     chain,

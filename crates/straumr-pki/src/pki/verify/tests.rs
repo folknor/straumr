@@ -99,8 +99,7 @@ fn a_serial_of_zero_is_for_anchors_only() {
         for supplied in [false, true] {
             let result = platform_leaf(
                 &root,
-                &reference,
-                NameCheck::Exempt,
+                ExpectedName::Exempt(&reference),
                 if supplied {
                     crate::pki::LeafSource::Extra
                 } else {
@@ -256,8 +255,7 @@ fn platform_and_builtin_leaf_profiles_agree() {
         assert_eq!(
             platform_leaf(
                 der,
-                &ReferenceName::parse("leaf.example").unwrap(),
-                NameCheck::Required,
+                ExpectedName::Required(&ReferenceName::parse("leaf.example").unwrap()),
                 crate::pki::LeafSource::Peer,
                 &policy()
             )
@@ -269,8 +267,7 @@ fn platform_and_builtin_leaf_profiles_agree() {
         assert!(
             platform_leaf(
                 der,
-                &other,
-                NameCheck::Required,
+                ExpectedName::Required(&other),
                 crate::pki::LeafSource::Peer,
                 &policy()
             )
@@ -279,8 +276,7 @@ fn platform_and_builtin_leaf_profiles_agree() {
         assert_eq!(
             platform_leaf(
                 der,
-                &other,
-                NameCheck::Exempt,
+                ExpectedName::Exempt(&other),
                 crate::pki::LeafSource::Peer,
                 &policy()
             )
@@ -342,8 +338,7 @@ fn external_leaf_pin_and_ca_leaf_require_the_exact_fingerprint() {
                 let name = ReferenceName::parse(name).unwrap();
                 platform_leaf(
                     &pinned,
-                    &name,
-                    NameCheck::Required,
+                    ExpectedName::Required(&name),
                     if supplied {
                         crate::pki::LeafSource::Extra
                     } else {

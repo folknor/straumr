@@ -593,7 +593,7 @@ fn tls12_mtls_rejects_expired_client_cert() {
                 crate::tls::ClientAuth::new(roots, crate::tls::ClientAuthMode::Required).unwrap(),
             );
         })
-        .configure(|opts| opts.verification_time = Some(Time::utc(2026, 1, 1, 0, 0, 0)));
+        .configure(|opts| opts.date(Time::utc(2026, 1, 1, 0, 0, 0)));
     let mut s = awaiting_certificate(server_cfg, b"f1-s12");
     let raw = encode_client_certificate_12(&cert_der);
     // Expired cert must be rejected now that `now` is enforced (F1).
@@ -634,7 +634,7 @@ fn tls12_mtls_accepts_valid_client_cert() {
                 crate::tls::ClientAuth::new(roots, crate::tls::ClientAuthMode::Required).unwrap(),
             );
         })
-        .configure(|opts| opts.verification_time = Some(Time::utc(2026, 1, 1, 0, 0, 0)));
+        .configure(|opts| opts.date(Time::utc(2026, 1, 1, 0, 0, 0)));
     let mut s = awaiting_certificate(server_cfg, b"f1-s12-ok");
     s.handle_handshake_for_test(&encode_client_certificate_12(&cert_der))
         .expect("in-window client cert should be accepted");

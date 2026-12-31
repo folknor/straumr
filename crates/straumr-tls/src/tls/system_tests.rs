@@ -82,12 +82,13 @@ fn system_trust_replaces_what_was_chosen_before() {
         )))
         .build()
         .unwrap();
-    let names = config.trust().auth().name_check();
-    assert_eq!(names, super::trust::NameCheck::Required);
+    let names = config.trust().auth().names();
+    assert_eq!(names, Some(super::trust::NameCheck::Required));
     assert!(crate::tls::Connection::client(&config).is_ok());
     // Windows and macOS decide themselves.
     let decides = cfg!(any(windows, target_os = "macos"));
     assert_eq!(config.server_policy().is_none(), decides);
+    assert_eq!(config.trust().as_roots().is_none(), decides);
     if let Some(policy) = config.server_policy() {
         assert!(policy.verify_server_path(&chain, &wall()).is_err());
     }
@@ -279,57 +280,53 @@ fn system_trust_applies_the_rule_in_a_handshake() {
 
 fn fixture(answer: Fixture, extras: impl IntoIterator<Item = Vec<u8>>) -> super::Trust {
     let machine = straumr_pki::system::Machine::fixture(answer, extras);
-    super::Trust::delegate(super::trust::PlatformVerifier::System(
-        alloc::sync::Arc::new(machine),
-    ))
+    super::Trust::machine(alloc::sync::Arc::new(machine))
 }
 
+/// Without a time the system is no different from the roots of this crate: that is a fault of
+/// this side and the same error, and no certificate is looked at, whatever is wrong with it.
 #[test]
-fn platform_requires_a_server_name_and_verification_time() {
+fn the_system_misses_a_time_as_the_built_in_check_does() {
     use super::{
-        CertificateVerification, PeerCertificates,
-        config::{PeerRole, ServerEvidence},
-        trust::PlatformVerifier,
+        ClientConfig, ClientPolicy, Connection, Identity, ServerConfig, ServerPolicy, SigningKey,
+        Trust,
     };
-    use straumr_pki::{
-        CertChain, ChainRules, Judgement, NameCheck, ReferenceName,
-        signature_registry::SignaturePolicy,
-    };
-    let leaf = own_ca(&key()).to_der().to_vec();
-    let machine = straumr_pki::system::Machine::fixture(Fixture::Pin, [leaf.clone()]);
-    let verifier = PlatformVerifier::System(alloc::sync::Arc::new(machine));
-    let rules = ChainRules::implicit(SignaturePolicy::modern());
-    let chain = CertChain::new(vec![leaf]).unwrap();
-    let time = Time::from_unix(1);
-    let ask = |role| {
-        let peer = PeerCertificates {
-            chain: &chain,
-            role,
-            judgement: Judgement::silent(),
+    use straumr_test_support::HandClock;
+    let key = key();
+    let leaf = own_ca(&key).to_der().to_vec();
+    let mut roots = crate::tls::RootCertStore::new();
+    roots.add_der(leaf.clone()).unwrap();
+    let identity = Identity::new(vec![leaf.clone()], SigningKey::Ecdsa(key)).unwrap();
+    let server = ServerConfig::builder(ServerPolicy::public(), identity)
+        .build()
+        .unwrap();
+    let late = || HandClock::dated(core::time::Duration::from_secs(253_402_300_800));
+    for name in ["localhost", "elsewhere"] {
+        let connect = |trust: Trust, clock| {
+            let client = ClientConfig::builder(ClientPolicy::public(), trust)
+                .clock(clock)
+                .server_name(name)
+                .build()
+                .unwrap();
+            let mut client = Connection::client(&client).unwrap();
+            crate::tls::pair::run(&mut client, &mut Connection::server(&server)).client
         };
-        verifier.verify(&peer, &rules, |_| Ok(())).err().unwrap()
-    };
-    assert_eq!(
-        ask(PeerRole::Client(&time)),
-        super::InternalFault::VerifierRole.into()
-    );
-    let mut evidence = ServerEvidence {
-        name: None,
-        time: None,
-        crl: None,
-        check: NameCheck::Required,
-        verification: CertificateVerification::Unchecked,
-    };
-    assert_eq!(ask(PeerRole::Server(evidence)), Error::MissingServerName);
-    let name = ReferenceName::parse("localhost").unwrap();
-    evidence.name = Some(&name);
-    let Error::VerifierUnavailable(cause) = ask(PeerRole::Server(evidence)) else {
-        panic!("missing time")
-    };
-    assert_eq!(
-        std::error::Error::source(&cause)
-            .unwrap()
-            .downcast_ref::<Error>(),
-        Some(&Error::NoVerificationTime)
-    );
+        let system = || fixture(Fixture::Pin, [leaf.clone()]);
+        for trust in [system(), Trust::roots(roots.clone()).unwrap()] {
+            let result = connect(trust, HandClock::undated());
+            assert_eq!(result, Err(Error::NoVerificationTime), "{name}");
+        }
+        // One that a system cannot be given is its own to say, and as early.
+        let Err(Error::VerifierUnavailable(cause)) = connect(system(), late()) else {
+            panic!("no fault of the certificate");
+        };
+        assert_eq!(
+            core::error::Error::source(&cause)
+                .unwrap()
+                .downcast_ref::<straumr_pki::PlatformError>(),
+            Some(&straumr_pki::PlatformError::Input(
+                straumr_pki::PlatformInput::VerificationTime
+            ))
+        );
+    }
 }

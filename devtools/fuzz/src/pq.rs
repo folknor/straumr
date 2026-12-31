@@ -17,7 +17,7 @@ use straumr_fuzz_engine::{Marks, Seed, Target};
 use straumr_pki::{RootCertStore, x509::Certificate};
 use straumr_tls::tls::{
     ClientConfig, ClientPolicy, Connection, Identity, PrivateAuthentication, PrivateExchange,
-    ServerConfig, ServerPolicy, SigningKey, Trust,
+    RootTrust, ServerConfig, ServerPolicy, SigningKey,
 };
 
 pub(super) const TARGETS: &[Target] = &[
@@ -257,10 +257,9 @@ static PEERS: LazyLock<(straumr_tls::tls::ClientTarget, ServerConfig)> = LazyLoc
     let suites = [straumr_tls::tls::SupportedCipherSuite::Aes128GcmSha256];
     let client = ClientConfig::builder(
         ClientPolicy::private_with(exchange, auth).cipher_suites(&suites),
-        Trust::roots(roots).unwrap(),
+        RootTrust::new(roots).unwrap().verification_time(now()),
     )
     .server_name("localhost")
-    .verification_time(now())
     .rng(Arc::new(Fixed))
     .build()
     .unwrap();
@@ -268,7 +267,6 @@ static PEERS: LazyLock<(straumr_tls::tls::ClientTarget, ServerConfig)> = LazyLoc
         ServerPolicy::private_with(exchange, auth).cipher_suites(&suites),
         id,
     )
-    .verification_time(now())
     .rng(Arc::new(Fixed))
     .build()
     .unwrap();

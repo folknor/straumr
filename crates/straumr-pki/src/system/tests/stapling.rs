@@ -17,7 +17,7 @@ fn system_staples_veto_a_revoked_path() {
         let sent = crate::CertChain::new(sent.to_vec()).unwrap();
         let policy = crate::signature_registry::SignaturePolicy::modern();
         let with_status = sent.with_responses(ocsp);
-        let peer = peer(&with_status, &name, false, Some(&now));
+        let peer = peer(&with_status, &name, false, &now);
         let server = server(&peer);
         let paths = [path.to_vec()];
         let path = super::super::path::MachinePath::new(&server, &paths).unwrap();
@@ -121,7 +121,7 @@ fn vet_under(
     let now = wall();
     let ((verdict, spent), events) = observed_as::<crate::telemetry::Event, _>(|| {
         let with_status = chain.with_responses(ocsp);
-        let peer = peer(&with_status, &name, false, Some(&now));
+        let peer = peer(&with_status, &name, false, &now);
         let server = server(&peer);
         let mut checks = crate::pki::StapleChecks::of(
             &server.sent,
@@ -238,7 +238,7 @@ fn the_staples_of_a_path_share_one_allowance() {
     let ocsp = vec![Some(delegated); 33];
     let name = crate::ReferenceName::parse("server.example").unwrap();
     let said = super::judge(
-        &server(&peer(&sent.with_responses(&ocsp), &name, false, Some(&now))),
+        &server(&peer(&sent.with_responses(&ocsp), &name, false, &now)),
         &PlatformPath::Machine(vec![first.to_vec(), second.to_vec()]),
         &crate::pki::ChainRules::new(
             crate::signature_registry::SignaturePolicy::modern(),
@@ -434,7 +434,7 @@ fn a_staple_that_is_passed_over_is_told() {
     let name = crate::ReferenceName::parse("server.example").unwrap();
     let (said, events) = observed_as::<crate::telemetry::Event, _>(|| {
         super::judge(
-            &server(&peer(&sent.with_responses(&ocsp), &name, false, Some(&now))),
+            &server(&peer(&sent.with_responses(&ocsp), &name, false, &now)),
             // The second time around there is nothing new to tell.
             &PlatformPath::Machine(vec![path.to_vec(), path.to_vec()]),
             &crate::pki::ChainRules::new(

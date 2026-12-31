@@ -22,7 +22,7 @@ use straumr_server::{
 };
 use straumr_test_support::process_events;
 use straumr_test_support::{HandClock, Peer, patience};
-use straumr_tls::tls::ServerPolicy;
+use straumr_tls::tls::{ClientAuth, ClientAuthMode, ServerPolicy};
 
 fn seen<T>(of: impl Fn(Event) -> Option<T>) -> Vec<T> {
     process_events::snapshot()
@@ -296,7 +296,14 @@ fn run_an_acceptor_says_that_its_certificate_ages() {
         let config = ServerConfig::builder(ServerPolicy::public(), identity.clone());
         let config = config.alpn(alpn.iter().map(|name| name.to_vec()).collect());
         let wall: Arc<HandClock> = Arc::clone(&clock);
-        config.clock(wall).build().unwrap()
+        let config = config.clock(wall).build().unwrap();
+        // Clients are judged at a time of their own, which is not when the certificate ends.
+        let mut roots = straumr_pki::RootCertStore::new();
+        let own = config.identity().identity().chain().leaf();
+        roots.add_der(own).unwrap();
+        let clients = ClientAuth::new(roots, ClientAuthMode::Optional).unwrap();
+        let clients = clients.verification_time(Time::from_unix(begun));
+        config.to_builder().client_auth(clients).build().unwrap()
     };
     #[cfg(feature = "h2")]
     let both: &[&[u8]] = &[b"h2", b"http/1.1"];

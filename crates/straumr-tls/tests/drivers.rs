@@ -8,7 +8,10 @@ use straumr_test_support::{EXPIRED, Peer, VALID_FROM, VALID_UNTIL, patience};
 use straumr_tls::{
     TlsStream,
     tls::ProtocolVersion::*,
-    tls::{ClientConfig, ClientPolicy, Connection, Identity, ServerConfig, ServerPolicy, Trust},
+    tls::{
+        ClientConfig, ClientPolicy, Connection, Identity, RootTrust, ServerConfig, ServerPolicy,
+        Trust,
+    },
 };
 
 fn listen() -> TcpListener {
@@ -122,10 +125,12 @@ fn drivers_reject_bad_name_and_dates() {
     ] {
         let (cfg, roots) = local();
         let mut server = Connection::server(&cfg);
+        let trust = RootTrust::new(roots)
+            .unwrap()
+            .verification_time(Time::from_unix(seconds));
         let mut client = Connection::client(
-            &ClientConfig::builder(ClientPolicy::public(), Trust::roots(roots).unwrap())
+            &ClientConfig::builder(ClientPolicy::public(), trust)
                 .server_name(name)
-                .verification_time(Time::from_unix(seconds))
                 .build()
                 .unwrap(),
         )
@@ -312,10 +317,9 @@ fn drivers_tell_certificate_failures_apart() {
                 .unwrap_err();
             let client = ClientConfig::builder(
                 ClientPolicy::public().versions(&[version]),
-                Trust::roots(roots).unwrap(),
+                RootTrust::new(roots).unwrap().verification_time(time),
             )
             .server_name(name)
-            .verification_time(time)
             .build()
             .unwrap();
             let mut server = Connection::server(&server);
@@ -642,18 +646,20 @@ fn tokio_blocking_verifiers_on_both_ends_do_not_wait_for_each_other() {
         let own = Identity::new(vec![cert.to_der().to_vec()], key).unwrap();
         let server = ServerConfig::builder(ServerPolicy::public(), own.clone())
             .client_auth(
-                ClientAuth::new(roots.clone(), straumr_tls::tls::ClientAuthMode::Required).unwrap(),
+                ClientAuth::new(roots.clone(), straumr_tls::tls::ClientAuthMode::Required)
+                    .unwrap()
+                    .certificate_verifier(Arc::new(Anyone)),
             )
-            .certificate_verifier(Arc::new(Anyone))
             .build()
             .unwrap();
         let client = ClientConfig::builder(
             ClientPolicy::public().versions(&[version]),
-            Trust::roots(roots).unwrap(),
+            RootTrust::new(roots)
+                .unwrap()
+                .certificate_verifier(Arc::new(Anyone)),
         )
         .server_name("localhost")
         .identity(own)
-        .certificate_verifier(Arc::new(Anyone))
         .build()
         .unwrap();
         runtime.block_on(async {
@@ -707,20 +713,18 @@ fn tokio_a_verifiers_panic_ends_the_handshake_that_asked_it() {
         (TLSv1_3, true, false),
         (TLSv1_3, false, true),
     ] {
-        let mut server = ServerConfig::builder(ServerPolicy::public(), own.clone()).client_auth(
-            ClientAuth::new(roots.clone(), straumr_tls::tls::ClientAuthMode::Required).unwrap(),
-        );
-        let mut client = ClientConfig::builder(
-            ClientPolicy::public().versions(&[version]),
-            Trust::roots(roots.clone()).unwrap(),
-        )
-        .server_name("localhost")
-        .identity(own.clone());
+        let mut auth =
+            ClientAuth::new(roots.clone(), straumr_tls::tls::ClientAuthMode::Required).unwrap();
+        let mut trust = RootTrust::new(roots.clone()).unwrap();
         if at_client {
-            client = client.certificate_verifier(Arc::new(Panics { blocks }));
+            trust = trust.certificate_verifier(Arc::new(Panics { blocks }));
         } else {
-            server = server.certificate_verifier(Arc::new(Panics { blocks }));
+            auth = auth.certificate_verifier(Arc::new(Panics { blocks }));
         }
+        let server = ServerConfig::builder(ServerPolicy::public(), own.clone()).client_auth(auth);
+        let client = ClientConfig::builder(ClientPolicy::public().versions(&[version]), trust)
+            .server_name("localhost")
+            .identity(own.clone());
         let server = Connection::server(&server.build().unwrap());
         let client = Connection::client(&client.build().unwrap()).unwrap();
         runtime.block_on(async {
@@ -790,10 +794,11 @@ fn tokio_blocking_verifier_leaves_the_executor_alone() {
             .unwrap();
             let client = ClientConfig::builder(
                 ClientPolicy::public().versions(&[version]),
-                Trust::roots(roots).unwrap(),
+                RootTrust::new(roots)
+                    .unwrap()
+                    .certificate_verifier(Arc::new(Waits(Mutex::new((Some(asked), rx))))),
             )
             .server_name("localhost")
-            .certificate_verifier(Arc::new(Waits(Mutex::new((Some(asked), rx)))))
             .build()
             .unwrap();
             let client = Connection::client(&client).unwrap();

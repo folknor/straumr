@@ -650,7 +650,7 @@ impl ServerIdentity {
     }
 
     /// DER bytes of a CRL to staple to the leaf certificate in TLS 1.3, for
-    /// clients that [ask for one](super::ClientConfigBuilder::request_stapled_crl). A server
+    /// clients that [ask for one](super::RootTrust::request_stapled_crl). A server
     /// for TLS 1.2 alone does not send it.
     ///
     /// This refuses a CRL that does not fit the message, that [`CrlStore::add_der`](straumr_pki::CrlStore::add_der) refuses

@@ -16,7 +16,7 @@ use straumr_tls::{
     TlsStream, VerifierLimit,
     tls::{
         AlertDescription, CertificateVerifier, ClientAuth, ClientConfig, ClientPolicy, Connection,
-        Error, Identity, PeerCertificates, ProtocolVersion, ServerConfig, ServerPolicy, Trust,
+        Error, Identity, PeerCertificates, ProtocolVersion, RootTrust, ServerConfig, ServerPolicy,
         VerifierError, VerifierUnavailable,
     },
 };
@@ -88,22 +88,21 @@ struct Ends {
 impl Ends {
     fn client(&self, verifier: Arc<dyn CertificateVerifier>) -> Connection {
         let policy = ClientPolicy::public().versions(&[self.version]);
-        let client = ClientConfig::builder(policy, Trust::roots(self.roots.clone()).unwrap())
+        let trust = RootTrust::new(self.roots.clone()).unwrap();
+        let client = ClientConfig::builder(policy, trust.certificate_verifier(verifier))
             .server_name("localhost")
-            .identity(self.own.clone())
-            .certificate_verifier(verifier);
+            .identity(self.own.clone());
         Connection::client(&client.build().unwrap()).unwrap()
     }
     fn server(&self, verifier: Arc<dyn CertificateVerifier>) -> Connection {
-        let server = ServerConfig::builder(ServerPolicy::public(), self.own.clone())
-            .client_auth(
-                ClientAuth::new(
-                    self.roots.clone(),
-                    straumr_tls::tls::ClientAuthMode::Required,
-                )
-                .unwrap(),
+        let server = ServerConfig::builder(ServerPolicy::public(), self.own.clone()).client_auth(
+            ClientAuth::new(
+                self.roots.clone(),
+                straumr_tls::tls::ClientAuthMode::Required,
             )
-            .certificate_verifier(verifier);
+            .unwrap()
+            .certificate_verifier(verifier),
+        );
         Connection::server(&server.build().unwrap())
     }
     /// The client and the server, each with its verifier.

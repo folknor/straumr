@@ -10,19 +10,19 @@ use alloc::vec::Vec;
 pub(crate) mod compile;
 mod error;
 mod evidence;
+#[cfg(test)]
+mod test_settings;
 use super::groups::NamedGroup;
 use super::identity::{Identity, ServerIdentity};
 use super::keylog::KeyLog;
 pub use super::limits::{CertificateMessageLimit, RecordSizeLimit};
 use super::plan::ServerPlan;
 use super::policy::{ClientPolicy, Offer, PolicySetting, Resolved, ServerPolicy};
-pub(crate) use super::trust::NameCheck;
-use super::trust::{ClientAuth, ServerAuth, Trust};
+use super::trust::{ClientAuth, NameCheck, ServerAuth, Trust};
 use super::version::ProtocolVersion;
 pub(crate) use super::version::Versions;
 use crate::model::TlsRole;
 use crate::tls::SupportedCipherSuite;
-use crate::x509::Time;
 use compile::{CompiledClient, ServerEngines};
 pub use error::{ConfigError, Http2Baseline, PlatformConflict};
 pub use evidence::{
@@ -32,19 +32,15 @@ pub(crate) use evidence::{PeerRole, ServerEvidence};
 use straumr_base::entropy::{EntropySource, OsRng};
 use straumr_base::time::WallClock;
 use straumr_host::SystemClock;
-use straumr_pki::CrlStore;
 
 /// What a client and a server can both be told.
 #[derive(Clone)]
 pub(crate) struct Common {
     pub(crate) clock: Arc<dyn WallClock>,
     pub(crate) rng: Arc<dyn EntropySource>,
-    pub(crate) crls: CrlStore,
-    pub(crate) verification_time: Option<Time>,
     pub(crate) record_size_limit: Option<RecordSizeLimit>,
     pub(crate) require_extended_master_secret: bool,
     pub(crate) key_log: Option<Arc<dyn KeyLog>>,
-    pub(crate) certificate_verifier: Option<Arc<dyn CertificateVerifier>>,
 }
 
 impl Default for Common {
@@ -52,12 +48,9 @@ impl Default for Common {
         Self {
             clock: Arc::new(SystemClock),
             rng: Arc::new(OsRng),
-            crls: CrlStore::new(),
-            verification_time: None,
             record_size_limit: None,
             require_extended_master_secret: true,
             key_log: None,
-            certificate_verifier: None,
         }
     }
 }
@@ -200,7 +193,6 @@ pub(crate) struct ClientSettings {
     pub(crate) common: Common,
     alpn_protocols: Result<AlpnOffer, ConfigError>,
     pub(crate) identity: Option<Identity>,
-    pub(crate) request_stapled_crl: bool,
     pub(crate) certificate_message: CertificateMessageLimit,
 }
 
@@ -212,7 +204,7 @@ impl ClientSettings {
         self.common.check(
             self.policy.profile(),
             resolved.plan.versions,
-            self.request_stapled_crl,
+            trust.is_some_and(|trust| trust.auth().requests_stapled_crl()),
         )?;
         // A server names one of its list, a client all of them.
         let alpn = self.alpn_protocols.clone()?;
@@ -244,35 +236,26 @@ impl ClientSettings {
         auth: &ServerAuth,
         resolved: &Resolved<Offer>,
     ) -> Result<(), ConfigError> {
-        let unchecked = match auth {
-            ServerAuth::Dangerous => Some(PolicySetting::UncheckedCertificates),
-            ServerAuth::Builtin { names, .. } | ServerAuth::Platform { names, .. } => {
-                (*names == NameCheck::Exempt).then_some(PolicySetting::UncheckedNames)
-            }
+        let unchecked = match auth.names() {
+            None => Some(PolicySetting::UncheckedCertificates),
+            Some(NameCheck::Exempt) => Some(PolicySetting::UncheckedNames),
+            Some(NameCheck::Required) => None,
         };
         if let Some(setting) = unchecked {
             self.policy.profile().admit(setting)?;
         }
-        if matches!(auth, ServerAuth::Dangerous) && !self.common.crls.is_empty() {
-            return Err(ConfigError::CrlsWithUncheckedTrust);
-        }
-        let ServerAuth::Platform { verifier, .. } = auth else {
-            return Ok(());
+        let tells_the_path = match auth {
+            // The rules for a chain are applied here, or by nobody.
+            ServerAuth::Builtin(_) | ServerAuth::Sole(_) | ServerAuth::Unchecked => return Ok(()),
+            ServerAuth::Opaque { .. } => false,
+            #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
+            ServerAuth::System { .. } => true,
         };
-        let common = &self.common;
         use PlatformConflict as Conflict;
-        let conflict = if common.certificate_verifier.is_some() {
-            Conflict::AdditionalVerifier
-        } else if !common.crls.is_empty() {
-            Conflict::Crls
-        } else if common.verification_time.is_some() {
-            Conflict::VerificationTime
-        } else if !resolved.rules.signatures().has_public_chains() {
+        let conflict = if !resolved.rules.signatures().has_public_chains() {
             Conflict::ChainSignatures
-        } else if resolved.rules.issuers().requires_path() && !verifier.tells_the_path() {
+        } else if resolved.rules.issuers().requires_path() && !tells_the_path {
             Conflict::IssuerPathUnavailable
-        } else if self.request_stapled_crl {
-            Conflict::Tls13StapledCrl
         } else {
             return Ok(());
         };
@@ -307,11 +290,6 @@ impl ServerSettings {
             resolved.plan.versions,
             self.identity.crl().is_some(),
         )?;
-        if self.client_auth.is_none()
-            && (self.common.certificate_verifier.is_some() || !self.common.crls.is_empty())
-        {
-            return Err(ConfigError::ClientAuthRequired);
-        }
         let alpn = AlpnList::new(protocols)?;
         self.check_staples(resolved.plan.versions)?;
         Ok((resolved, alpn))
@@ -339,8 +317,6 @@ impl ServerSettings {
 #[derive(Clone)]
 pub struct ClientConfig {
     pub(crate) settings: Arc<ClientSettings>,
-    pub(crate) trust: Trust,
-
     pub(crate) engines: Arc<CompiledClient>,
 }
 
@@ -368,25 +344,19 @@ impl core::fmt::Debug for Common {
         let Self {
             clock: _,
             rng: _,
-            crls,
-            verification_time,
             record_size_limit,
             require_extended_master_secret,
             key_log,
-            certificate_verifier,
         } = self;
         f.debug_struct("Common")
             .field("clock", &"configured")
             .field("rng", &"configured")
-            .field("crls", &!crls.is_empty())
-            .field("verification_time", &verification_time.is_some())
             .field("record_size_limit", &record_size_limit.is_some())
             .field(
                 "require_extended_master_secret",
                 require_extended_master_secret,
             )
             .field("key_log", &key_log.is_some())
-            .field("certificate_verifier", &certificate_verifier.is_some())
             .finish()
     }
 }
@@ -398,7 +368,6 @@ impl core::fmt::Debug for ClientConfig {
             common,
             alpn_protocols: _,
             identity,
-            request_stapled_crl,
             certificate_message,
         } = self.settings.as_ref();
         f.debug_struct("ClientConfig")
@@ -406,8 +375,7 @@ impl core::fmt::Debug for ClientConfig {
             .field("alpn_protocols", &!self.alpn_protocols().is_empty())
             .field("private_policy", &policy.is_private())
             .field("identity", &identity.is_some())
-            .field("trust", &self.trust)
-            .field("request_stapled_crl", request_stapled_crl)
+            .field("trust", self.trust())
             .field("max_certificate_message", &certificate_message.bytes())
             .finish()
     }
@@ -430,7 +398,7 @@ impl core::fmt::Debug for ServerConfig {
             .field("alpn_protocols", &!self.alpn_protocols().is_empty())
             .field("private_policy", &policy.is_private())
             .field("identity", &true)
-            .field("client_auth", &client_auth.is_some())
+            .field("client_auth", client_auth)
             .field("stapled_crl", &identity.crl().is_some())
             .field("stapled_ocsp_response", &identity.ocsp_response().is_some())
             .finish()
@@ -446,7 +414,7 @@ impl ClientConfig {
     /// A client that permits what `policy` does and decides about servers as `trust` says.
     /// The policy stays, here and in what [`to_builder`](Self::to_builder) makes of the
     /// result.
-    pub fn builder(policy: ClientPolicy, trust: Trust) -> ClientConfigBuilder {
+    pub fn builder(policy: ClientPolicy, trust: impl Into<Trust>) -> ClientConfigBuilder {
         Self::builder_without_trust(policy).trust(trust)
     }
 
@@ -474,7 +442,6 @@ impl ClientConfig {
                 common: Common::default(),
                 alpn_protocols: Ok(AlpnOffer::default()),
                 identity: None,
-                request_stapled_crl: false,
                 certificate_message: CertificateMessageLimit::DEFAULT,
             },
             trust: NoTrustYet(()),
@@ -487,14 +454,14 @@ impl ClientConfig {
     pub fn to_builder(&self) -> ClientConfigBuilder {
         ClientConfigBuilder {
             settings: (*self.settings).clone(),
-            trust: self.trust.clone(),
+            trust: self.trust().clone(),
             peer: (),
         }
     }
 
     /// How it decides about servers.
     pub fn trust(&self) -> &Trust {
-        &self.trust
+        &self.engines.common.trust
     }
 
     /// Bind a compiled configuration to one DNS name or IP address.
@@ -511,7 +478,7 @@ impl ClientConfig {
     }
 
     fn bind(self, server_name: Option<super::ReferenceName>) -> Result<ClientTarget, ConfigError> {
-        if server_name.is_none() && self.engines.common.verification.requires_name() {
+        if server_name.is_none() && self.trust().auth().requires_name() {
             return Err(ConfigError::NameRequired);
         }
         Ok(ClientTarget {
@@ -538,7 +505,8 @@ impl ClientConfig {
 
     /// Apply driver overrides to a factory's configuration. Each absent override
     /// keeps the factory's setting. These settings leave the offer, identity,
-    /// trust and key log intact. The private profile still requires EMS.
+    /// trust and key log intact, and with the trust a time that it fixes, which no clock
+    /// replaces. The private profile still requires EMS.
     pub fn with_runtime(
         mut self,
         require_extended_master_secret: Option<bool>,
@@ -559,7 +527,7 @@ impl ClientConfig {
         common.check(
             settings.policy.profile(),
             self.engines.plan.versions,
-            settings.request_stapled_crl,
+            self.engines.common.trust.auth().requests_stapled_crl(),
         )?;
         let engines = Arc::make_mut(&mut self.engines);
 
@@ -584,19 +552,14 @@ impl ClientConfig {
     }
 
     /// What the built-in verification checks a server against. `None` where it
-    /// does not judge servers: under
-    /// [`Trust::platform_verifier`] and
-    /// [`Trust::dangerously_accept_invalid_certificates`].
+    /// does not judge servers and [`Trust::as_roots`] is `None`.
     ///
-    /// The policy holds no time and no name. A pinned
-    /// [`ClientConfigBuilder::verification_time`], a hostname exemption and an
-    /// additional [`CertificateVerifier`] stay with the configuration.
+    /// The policy holds no time and no name. A
+    /// [time that is fixed](super::RootTrust::verification_time), a hostname exemption and an
+    /// additional [`CertificateVerifier`] stay with the trust.
     pub fn server_policy(&self) -> Option<super::CertificatePolicy> {
-        let common = &self.engines.common;
-        common
-            .verification
-            .roots()
-            .map(|roots| common.policy_over(roots))
+        let trust = self.trust().as_roots()?;
+        Some(trust.anchored.policy(&self.engines.common.rules))
     }
 
     /// The ALPN protocols offered, in preference order.
@@ -642,7 +605,8 @@ impl ServerConfig {
         self.engines.common.require_extended_master_secret
     }
 
-    /// A server that permits what `policy` does, is `identity` and asks for no client
+    /// A server that permits what `policy` does, is `identity` and, without
+    /// [`client_auth`](ServerConfigBuilder::client_auth), asks for no client
     /// certificates. An [`Identity`] will do, or a [`ServerIdentity`] with something stapled. The policy stays, here and in what
     /// [`to_builder`](Self::to_builder) makes of the result.
     pub fn builder(
@@ -689,12 +653,12 @@ impl ServerConfig {
     }
 
     /// What client certificates are checked against, or `None` without
-    /// [`ServerConfigBuilder::client_auth`]. It holds no time, and an additional
-    /// [`CertificateVerifier`] stays with the configuration.
+    /// [`ServerConfigBuilder::client_auth`]. It holds no time, and that and an additional
+    /// [`CertificateVerifier`] stay with the [`ClientAuth`].
     pub fn client_policy(&self) -> Option<super::CertificatePolicy> {
         let common = &self.engines.common;
         let auth = common.client_auth.as_ref()?;
-        Some(common.policy_over(&auth.roots))
+        Some(auth.anchored.policy(&common.rules))
     }
 
     /// Who the server is, with what it staples.
@@ -716,7 +680,9 @@ impl ServerConfig {
         self.alpn.as_slice()
     }
 
-    /// The clock that the certificates of clients are checked by.
+    /// The clock that the server has its date from: for how long its own certificate lasts, and
+    /// for the certificates of clients unless [`ClientAuth::verification_time`] fixes another
+    /// time for those.
     pub fn clock(&self) -> &Arc<dyn WallClock> {
         &self.engines.common.clock
     }
@@ -751,8 +717,9 @@ pub struct ServerConfigBuilder {
 macro_rules! common_settings {
     ($builder:ident $(<$trust:ident,$peer:ident>)?, $policy:ident) => {
         impl $(<$trust,$peer>)? $builder $(<$trust,$peer>)? {
-            /// Supplies the clock certificates are checked by. A platform verifier may
-            /// apply a time policy of its own.
+            /// Where the date comes from, for whoever needs one: the clock certificates are
+            /// checked by, unless the trust fixes another time for that. A platform verifier
+            /// may apply a time policy of its own.
             pub fn clock(mut self, clock: Arc<dyn WallClock>) -> Self {
                 self.settings.common.clock = clock;
                 self
@@ -763,20 +730,6 @@ macro_rules! common_settings {
             /// [`OsRng`][straumr_base::entropy::OsRng]. See [`EntropySource`].
             pub fn rng(mut self, source: Arc<dyn EntropySource>) -> Self {
                 self.settings.common.rng = source;
-                self
-            }
-
-            /// Installs CRLs, consulted when the peer's chain is validated.
-            /// A nonempty store requires built-in chain verification, even when
-            /// an additional verifier is installed.
-            pub fn crls(mut self, store: CrlStore) -> Self {
-                self.settings.common.crls = store;
-                self
-            }
-
-            /// Pins certificate and revocation checks to this instant.
-            pub fn verification_time(mut self, t: Time) -> Self {
-                self.settings.common.verification_time = Some(t);
                 self
             }
 
@@ -809,14 +762,6 @@ macro_rules! common_settings {
                 self
             }
 
-            /// Installs a [`CertificateVerifier`] that can refuse the peer's
-            /// certificate with an alert of its choosing, after the built-in checks
-            /// passed.
-            pub fn certificate_verifier(mut self, verifier: Arc<dyn CertificateVerifier>) -> Self {
-                self.settings.common.certificate_verifier = Some(verifier);
-                self
-            }
-
             /// Another policy, to start from what a test's helper made.
             #[cfg(test)]
             pub(crate) fn policy(mut self, change: impl FnOnce($policy) -> $policy) -> Self {
@@ -831,11 +776,13 @@ common_settings!(ClientConfigBuilder<T,P>, ClientPolicy);
 common_settings!(ServerConfigBuilder, ServerPolicy);
 
 impl<T, P> ClientConfigBuilder<T, P> {
-    /// Decide about servers as `trust` says, in place of an earlier one as a whole.
-    pub fn trust(self, trust: Trust) -> ClientConfigBuilder<Trust, P> {
+    /// Decide about servers as `trust` says, in place of an earlier one as a whole, with the
+    /// CRLs, the verifier and whatever else that had. To change a part of it, start from
+    /// [`Trust::as_roots`].
+    pub fn trust(self, trust: impl Into<Trust>) -> ClientConfigBuilder<Trust, P> {
         ClientConfigBuilder {
             settings: self.settings,
-            trust,
+            trust: trust.into(),
             peer: self.peer,
         }
     }
@@ -883,21 +830,6 @@ impl<T, P> ClientConfigBuilder<T, P> {
         self.settings.identity = Some(identity);
         self
     }
-    /// Ask a TLS 1.3 server to staple a CRL to its certificate, off
-    /// by default. The extension is this crate's own, so only a server of this
-    /// crate with a [`stapled_crl`](ServerIdentity::stapled_crl) answers. TLS 1.2 has
-    /// no place for it.
-    ///
-    /// This is a request and no more: a server that sends none is accepted. The
-    /// built-in verification counts one that is sent beside
-    /// [`crls`](Self::crls), and refuses a server that passes every other check
-    /// but sends one that cannot be read, with
-    /// [`CertificateReason::StapledCrl`](straumr_pki::CertificateReason::StapledCrl).
-    pub fn request_stapled_crl(mut self, request: bool) -> Self {
-        self.settings.request_stapled_crl = request;
-        self
-    }
-
     /// How long the Certificate message of a server may be, [128 KiB unless it is
     /// set](CertificateMessageLimit::DEFAULT). It holds the whole chain, and in TLS 1.3 also the
     /// OCSP responses of the certificates and a stapled CRL, so a chain of large post-quantum
@@ -973,12 +905,12 @@ impl ClientTarget {
 impl ClientTargetBuilder {
     fn compile(self) -> Result<ClientTarget, ConfigError> {
         let name = self.peer?;
-        ClientConfig::compile(self.settings, self.trust)?.bind(name)
+        ClientConfig::compile(self.settings, &self.trust)?.bind(name)
     }
     /// Validate the target and configuration without announcing a key log.
     pub fn check(&self) -> Result<(), ConfigError> {
         let name = self.peer.clone()?;
-        ClientConfig::compile(self.settings.clone(), self.trust.clone())?
+        ClientConfig::compile(self.settings.clone(), &self.trust)?
             .bind(name)
             .map(drop)
     }
@@ -1006,18 +938,17 @@ impl ClientConfigBuilder {
 
     /// Compile a reusable configuration. Bind a peer before starting a connection.
     pub fn build(self) -> Result<ClientConfig, ConfigError> {
-        let config = ClientConfig::compile(self.settings, self.trust)?;
+        let config = ClientConfig::compile(self.settings, &self.trust)?;
         config.engines.common.report_key_log(TlsRole::Client);
         Ok(config)
     }
 }
 
 impl ClientConfig {
-    fn compile(settings: ClientSettings, trust: Trust) -> Result<Self, ConfigError> {
-        let engines = CompiledClient::compile(&settings, &trust)?;
+    fn compile(settings: ClientSettings, trust: &Trust) -> Result<Self, ConfigError> {
+        let engines = CompiledClient::compile(&settings, trust)?;
         Ok(Self {
             settings: Arc::new(settings),
-            trust,
             engines: Arc::new(engines),
         })
     }
@@ -1049,17 +980,15 @@ impl ServerConfigBuilder {
         self.alpn_protocols = protocols;
         self
     }
-    /// Asks clients for a certificate. Required when configuring a verifier or CRLs.
+    /// Asks clients for a certificate and judges them as `auth` says, in place of an earlier one
+    /// as a whole.
     pub fn client_auth(mut self, auth: ClientAuth) -> Self {
         self.settings.client_auth = Some(auth);
         self
     }
-    /// Stops requesting client certificates and removes the associated verifier and CRLs.
-    /// The configured clock is retained.
+    /// Stops requesting client certificates, and drops all that they were to be judged by.
     pub fn without_client_auth(mut self) -> Self {
         self.settings.client_auth = None;
-        self.settings.common.certificate_verifier = None;
-        self.settings.common.crls = CrlStore::new();
         self
     }
 
@@ -1087,38 +1016,6 @@ impl ServerConfigBuilder {
             engines: Arc::new(engines),
         })
     }
-}
-
-#[test]
-fn unchecked_trust_refuses_local_revocation_lists() {
-    use crate::x509::{CertSigner, CrlFixture, DistinguishedName};
-
-    let builder = || {
-        ClientConfig::builder(
-            ClientPolicy::public(),
-            Trust::dangerously_accept_invalid_certificates(),
-        )
-    };
-    assert!(builder().crls(CrlStore::new()).build().is_ok());
-    let key = crate::test_util::rsa_test_key_a();
-    let issuer = DistinguishedName::common_name("unchecked");
-    let list = CrlFixture::new(
-        &issuer,
-        1.into(),
-        Time::utc(2026, 1, 1, 0, 0, 0),
-        Time::utc(2099, 1, 1, 0, 0, 0),
-    )
-    .unwrap()
-    .sign(&CertSigner::Rsa(&key))
-    .unwrap();
-    let mut lists = CrlStore::new();
-    lists.add(list).unwrap();
-    let settings = builder().crls(lists);
-    assert_eq!(settings.check(), Err(ConfigError::CrlsWithUncheckedTrust));
-    assert_eq!(
-        settings.build().err(),
-        Some(ConfigError::CrlsWithUncheckedTrust)
-    );
 }
 
 #[test]

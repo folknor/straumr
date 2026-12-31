@@ -119,8 +119,7 @@ fn local_signer_rsa_follows_the_leaf_spki_form() {
     }
 }
 
-/// A platform verifier needs a name to compare, compares it, and stands beside
-/// no other source of trust.
+/// A platform verifier needs a name to compare, and compares it.
 #[test]
 fn platform_verifier_requires_a_name() {
     for version in [ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_3] {
@@ -169,24 +168,6 @@ fn platform_verifier_requires_a_name() {
                     .refused_by(End::Client, AlertDescription::BadCertificate);
                 assert_eq!(error, expected);
             }
-        }
-        // Another setting that decides trust is refused, whether it came before the verifier
-        // or after it.
-        let pinned = |builder: crate::tls::ClientConfigBuilder| {
-            builder.verification_time(Time::utc(2030, 1, 1, 0, 0, 0))
-        };
-        let later = pinned(ClientConfig::builder(
-            ClientPolicy::public(),
-            Trust::in_a_stranger(),
-        ));
-        assert_eq!(later.check(), Ok(()));
-        let verifier = Trust::platform_verifier(Arc::new(TestPlatform(true)));
-        for builder in [pinned(cfg(true)), later.trust(verifier)] {
-            let conflict = ConfigError::PlatformVerifierConflict(
-                crate::tls::PlatformConflict::VerificationTime,
-            );
-            assert_eq!(builder.check(), Err(conflict.clone()));
-            assert_eq!(builder.build().err(), Some(conflict));
         }
     }
 }

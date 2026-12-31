@@ -87,7 +87,7 @@ fn rejects_not_yet_valid_certificate() {
 
     // The cert is valid 2024-2034; verify as if it were 2020.
     let mut config = client_config(roots);
-    config.options().verification_time = Some(Time::utc(2020, 1, 1, 0, 0, 0));
+    config.options().date(Time::utc(2020, 1, 1, 0, 0, 0));
 
     let mut crng = crate::test_util::drbg(b"expiry-client", b"nonce");
     let srng = crate::test_util::drbg(b"expiry-server", b"nonce");
@@ -128,8 +128,11 @@ fn stapled_crl_no_revocation() {
     roots.add_der(root_der).unwrap();
 
     let mut config = client_config(roots);
-    config.options().verification_time = Some(Time::utc(2026, 5, 1, 0, 0, 0));
-    config.options().request_stapled_crl = true;
+    config.options().date(Time::utc(2026, 5, 1, 0, 0, 0));
+    let options = config.options();
+    options
+        .trust
+        .change(|trust| trust.request_stapled_crl(true));
 
     let mut crng = crate::test_util::drbg(b"staple-ok-client", b"nonce");
     let srng = crate::test_util::drbg(b"staple-ok-server", b"nonce");
@@ -169,8 +172,11 @@ fn stapled_crl_revokes_leaf() {
     roots.add_der(root_der).unwrap();
 
     let mut config = client_config(roots);
-    config.options().verification_time = Some(Time::utc(2026, 5, 1, 0, 0, 0));
-    config.options().request_stapled_crl = true;
+    config.options().date(Time::utc(2026, 5, 1, 0, 0, 0));
+    let options = config.options();
+    options
+        .trust
+        .change(|trust| trust.request_stapled_crl(true));
 
     let mut crng = crate::test_util::drbg(b"staple-rev-client", b"nonce");
     let srng = crate::test_util::drbg(b"staple-rev-server", b"nonce");
@@ -193,7 +199,7 @@ fn no_staple_handshake_unchanged() {
     let mut roots = RootCertStore::new();
     roots.add_der(root_der).unwrap();
     let mut config = client_config(roots);
-    config.options().verification_time = Some(Time::utc(2026, 5, 1, 0, 0, 0));
+    config.options().date(Time::utc(2026, 5, 1, 0, 0, 0));
     let mut crng = crate::test_util::drbg(b"staple-none-c", b"nonce");
     let srng = crate::test_util::drbg(b"staple-none-s", b"nonce");
     let mut client = ClientConnection::new(config, loopback(), &mut crng).unwrap();
@@ -201,9 +207,8 @@ fn no_staple_handshake_unchanged() {
     drive_pair(&mut client, &mut server);
 }
 
-/// With `verification = crate::tls::trust::VerificationPlan::Unchecked{extra:None}` the stapled CRL is ignored
-/// (no enforcement). Even when the staple would revoke the leaf, the
-/// handshake completes.
+/// With verification off nobody here reads the stapled CRL. Even when it would revoke the leaf,
+/// the handshake completes if the sole verifier has no objection.
 #[test]
 fn stapled_crl_skipped_when_verification_disabled() {
     use crate::x509::{CrlFixture, DistinguishedName};
@@ -227,8 +232,10 @@ fn stapled_crl_skipped_when_verification_disabled() {
     server_config = server_config.with_stapled_crl(crl.to_der().to_vec());
 
     let mut config = client_config(RootCertStore::new());
-    config.options().verification = crate::tls::trust::VerificationPlan::Unchecked { extra: None };
-    config.options().request_stapled_crl = true;
+    let anyone = alloc::sync::Arc::new(SeenTimes::default());
+    config.options().trust = crate::tls::SoleVerifier::dangerously_trust(anyone)
+        .request_stapled_crl(true)
+        .into();
     let mut crng = crate::test_util::drbg(b"staple-noverify-c", b"nonce");
     let srng = crate::test_util::drbg(b"staple-noverify-s", b"nonce");
     let mut client = ClientConnection::new(config, loopback(), &mut crng).unwrap();
@@ -253,7 +260,10 @@ fn a_crl_request_with_a_body_is_refused_only_by_a_stapling_server() {
             server_config = server_config.with_stapled_crl(alloc::vec![0x30, 0x00]);
         }
         let mut config = client_config(RootCertStore::new());
-        config.options().request_stapled_crl = true;
+        let options = config.options();
+        options
+            .trust
+            .change(|trust| trust.request_stapled_crl(true));
         let mut crng = crate::test_util::drbg(b"crl-request-c", b"nonce");
         let srng = crate::test_util::drbg(b"crl-request-s", b"nonce");
         let mut client = ClientConnection::new(config, loopback(), &mut crng).unwrap();
@@ -305,10 +315,13 @@ fn stapled_ocsp_good() {
     let mut roots = RootCertStore::new();
     roots.add_der(root_der).unwrap();
     let mut config = client_config(roots);
-    config.options().verification_time = Some(Time::utc(2026, 5, 1, 0, 0, 0));
+    config.options().date(Time::utc(2026, 5, 1, 0, 0, 0));
     let seen = alloc::sync::Arc::new(fixtures::SeenStaple::default());
-    *config.options().verification.extra_mut() =
-        Some(std::sync::Arc::<fixtures::SeenStaple>::clone(&seen));
+    let verifier = std::sync::Arc::<fixtures::SeenStaple>::clone(&seen);
+    let options = config.options();
+    options
+        .trust
+        .change(|trust| trust.certificate_verifier(verifier));
 
     let mut crng = crate::test_util::drbg(b"ocsp-good-c", b"nonce");
     let srng = crate::test_util::drbg(b"ocsp-good-s", b"nonce");
@@ -353,7 +366,7 @@ fn stapled_ocsp_revoked() {
     let mut roots = RootCertStore::new();
     roots.add_der(root_der).unwrap();
     let mut config = client_config(roots);
-    config.options().verification_time = Some(Time::utc(2026, 5, 1, 0, 0, 0));
+    config.options().date(Time::utc(2026, 5, 1, 0, 0, 0));
 
     let mut crng = crate::test_util::drbg(b"ocsp-rev-c", b"nonce");
     let srng = crate::test_util::drbg(b"ocsp-rev-s", b"nonce");
@@ -399,7 +412,7 @@ fn stapled_ocsp_expired_rejected() {
     let mut roots = RootCertStore::new();
     roots.add_der(root_der).unwrap();
     let mut config = client_config(roots);
-    config.options().verification_time = Some(Time::utc(2026, 5, 1, 0, 0, 0));
+    config.options().date(Time::utc(2026, 5, 1, 0, 0, 0));
 
     let mut crng = crate::test_util::drbg(b"ocsp-exp-c", b"nonce");
     let srng = crate::test_util::drbg(b"ocsp-exp-s", b"nonce");
@@ -475,10 +488,13 @@ fn tls12_stapled_ocsp_good() {
     let mut roots = RootCertStore::new();
     roots.add_der(root_der).unwrap();
     let mut cfg = client_config12(roots);
-    cfg.options().verification_time = Some(Time::utc(2026, 5, 1, 0, 0, 0));
+    cfg.options().date(Time::utc(2026, 5, 1, 0, 0, 0));
     let seen = alloc::sync::Arc::new(fixtures::SeenStaple::default());
-    *cfg.options().verification.extra_mut() =
-        Some(std::sync::Arc::<fixtures::SeenStaple>::clone(&seen));
+    let verifier = std::sync::Arc::<fixtures::SeenStaple>::clone(&seen);
+    let options = cfg.options();
+    options
+        .trust
+        .change(|trust| trust.certificate_verifier(verifier));
 
     let mut crng = crate::test_util::drbg(b"tls12-ocsp-good-c", b"nonce");
     let srng = crate::test_util::drbg(b"tls12-ocsp-good-s", b"nonce");
@@ -523,7 +539,7 @@ fn tls12_stapled_ocsp_revoked() {
     let mut roots = RootCertStore::new();
     roots.add_der(root_der).unwrap();
     let mut cfg = client_config12(roots);
-    cfg.options().verification_time = Some(Time::utc(2026, 5, 1, 0, 0, 0));
+    cfg.options().date(Time::utc(2026, 5, 1, 0, 0, 0));
 
     let mut crng = crate::test_util::drbg(b"tls12-ocsp-rev-c", b"nonce");
     let srng = crate::test_util::drbg(b"tls12-ocsp-rev-s", b"nonce");
@@ -628,7 +644,9 @@ fn client12_before_the_flight(
     roots.add_der(root_der).unwrap();
     let config = CompiledClient::trusting12(roots).configure(|opts| {
         opts.clock = std::sync::Arc::<ScriptedClock>::clone(clock);
-        *opts.verification.extra_mut() = Some(std::sync::Arc::<SeenTimes>::clone(verifier));
+        let verifier = std::sync::Arc::<SeenTimes>::clone(verifier);
+        opts.trust
+            .change(|trust| trust.certificate_verifier(verifier));
     });
     let mut crng = crate::test_util::drbg(b"one-judgement-c", b"nonce");
     let srng = crate::test_util::drbg(b"one-judgement-s", b"nonce");
@@ -899,7 +917,7 @@ fn ed25519_is_refused_from_either_role() {
     ] {
         let chain = crate::tls::CertChain::new(chain).unwrap();
         let mut config = client_config(roots.clone());
-        config.options().verification_time = Some(fixture_time());
+        config.options().date(fixture_time());
         let common = &config.options().clone();
         let evidence = ServerCertificates::bare(chain);
         let server = judge_server(common, loopback().as_ref(), &evidence, |_| Ok(()));
@@ -909,7 +927,8 @@ fn ed25519_is_refused_from_either_role() {
                 core: common.core.clone(),
                 ..Default::default()
             },
-            &roots,
+            &crate::tls::ClientAuth::new(roots.clone(), crate::tls::ClientAuthMode::Required)
+                .unwrap(),
             evidence.chain(),
         );
         assert_eq!(why_err(client.err().unwrap()), expected);

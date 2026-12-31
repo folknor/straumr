@@ -337,7 +337,6 @@ fn local_failures_keep_their_alerts() {
         (Error::Internal(I::ExternalSigner12), 80),
         (Error::Internal(I::SigningMode), 80),
         (Error::Internal(I::FirstShares), 80),
-        (Error::Internal(I::VerifierRole), 80),
         (Error::Internal(I::SessionIdLength), 80),
         (Error::Internal(I::CipherSuitesLength), 80),
         (Error::Internal(I::ExtensionLength), 80),

@@ -304,8 +304,7 @@ fn an_unknown_qualifier_is_refused_only_in_a_critical_extension() {
         for check in [NameCheck::Required, NameCheck::Exempt] {
             let refused = platform_leaf(
                 &chain[0],
-                &name,
-                check,
+                check.of(&name),
                 crate::pki::LeafSource::Peer,
                 &crate::signature_registry::SignaturePolicy::modern(),
             )

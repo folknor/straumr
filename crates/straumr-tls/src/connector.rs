@@ -1,5 +1,5 @@
 //! ureq 3 transport for use after TCP, a proxy tunnel or a custom transport.
-use crate::tls::trust::{NameCheck, ServerAuth};
+use crate::tls::trust::NameCheck;
 use crate::tls::{ClientConfig, ConfigError, HandshakeInfo, ReferenceName};
 use alloc::{sync::Arc, vec};
 use std::fmt;
@@ -92,10 +92,10 @@ impl fmt::Debug for Secured<'_> {
 
 impl fmt::Debug for TlsConnector {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let auth = self.config.trust.auth();
+        let names = self.config.trust().auth().names();
         f.debug_struct("TlsConnector")
-            .field("insecure", &matches!(auth, ServerAuth::Dangerous))
-            .field("any_hostname", &(auth.name_check() == NameCheck::Exempt))
+            .field("insecure", &names.is_none())
+            .field("any_hostname", &(names == Some(NameCheck::Exempt)))
             .finish_non_exhaustive()
     }
 }
@@ -386,9 +386,9 @@ mod tests {
         let connector =
             build(trusting_a_stranger().policy(|p| p.issuers(IssuerPolicy::refuse_p256())));
         let config = &connector.config;
-        let roots = |config: &ClientConfig| config.trust.auth().roots().unwrap().len();
+        let roots = |config: &ClientConfig| config.trust().as_roots().unwrap().root_store().len();
         assert_eq!(roots(config), 1);
-        assert_eq!(config.trust.auth().name_check(), NameCheck::Required);
+        assert_eq!(config.trust().auth().names(), Some(NameCheck::Required));
         assert_eq!(
             *config.engines.common.rules.issuers(),
             IssuerPolicy::refuse_p256()

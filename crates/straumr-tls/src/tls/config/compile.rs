@@ -6,7 +6,7 @@ use super::super::identity::Broker;
 use super::super::opts::{ClientCommon, EngineCommon, EngineIdentity, ServerCommon};
 use super::super::plan::ServerPlan;
 use super::super::policy::{Offer, Resolved};
-use super::super::trust::{Trust, VerificationPlan};
+use super::super::trust::Trust;
 use super::{AlpnList, ConfigError};
 use alloc::sync::Arc;
 
@@ -42,19 +42,15 @@ impl CompiledClient {
             common,
             alpn_protocols: _,
             identity,
-            request_stapled_crl,
             certificate_message,
         } = settings;
-        let verification =
-            VerificationPlan::compile(trust.auth(), common.certificate_verifier.clone());
         let identity = identity.as_ref();
         let own = identity.map(|id| Arc::new(EngineIdentity::new(id, signing)));
         Ok(Self {
             common: Arc::new(ClientCommon {
                 core: EngineCommon::new(common, rules),
                 alpn_protocols,
-                verification,
-                request_stapled_crl: *request_stapled_crl,
+                trust: trust.clone(),
                 certificate_message: *certificate_message,
                 identity: own,
             }),
@@ -109,10 +105,8 @@ impl ServerEngines {
                 unchecked_staples: _,
         } = settings;
         let own = Arc::new(EngineIdentity::new(identity.identity(), signing));
-        let verifier = common.certificate_verifier.clone();
         let shared = Arc::new(ServerCommon {
             core: EngineCommon::new(common, rules),
-            peer_verifier: verifier,
             client_auth: client_auth.clone(),
             stapled_ocsp_response: identity.ocsp_response.clone(),
             prefer_client_order: policy.follows_client_order(),

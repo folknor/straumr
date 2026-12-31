@@ -9,7 +9,7 @@ use crate::tls::AlertDescription;
 use crate::tls::SupportedCipherSuite;
 use crate::tls::pair::{self, Driven, End, Endpoint, drive_pair};
 use crate::tls::{ClientPolicy, ConfigError, Identity, Mismatch, ServerPolicy, Trust};
-use crate::x509::{CertSigner, Certificate, DistinguishedName, Time};
+use crate::x509::{CertSigner, Certificate, DistinguishedName};
 use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
 use straumr_crypto::hash::Sha256;
 
@@ -253,6 +253,7 @@ mod refusals;
 mod retry;
 mod signing;
 mod stapling;
+mod trust_settings;
 mod versions;
 
 #[test]

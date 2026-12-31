@@ -630,8 +630,9 @@ mod tests {
                     chosen,
                     crate::pki::platform_leaf(
                         &chain[0],
-                        &crate::ReferenceName::parse("leaf.example").unwrap(),
-                        crate::NameCheck::Exempt,
+                        crate::ExpectedName::Exempt(
+                            &crate::ReferenceName::parse("leaf.example").unwrap()
+                        ),
                         crate::pki::LeafSource::Peer,
                         &SignaturePolicy::modern()
                     )

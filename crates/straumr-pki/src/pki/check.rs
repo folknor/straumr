@@ -1,8 +1,7 @@
 //! The boundary shared by streaming callers and checks of an already received chain.
 use super::{CertChain, Collection, Judgement, Presentation, Trust, VerifiedPath};
 use crate::{
-    CertificateError, ChainIndex, NameCheck, ReferenceName, signature_registry::SignaturePolicy,
-    x509::Time,
+    CertificateError, ChainIndex, ExpectedName, signature_registry::SignaturePolicy, x509::Time,
 };
 use straumr_crypto::keys::AnyPublicKey;
 
@@ -21,7 +20,7 @@ impl ChainBudget {
 }
 
 /// The purpose of a [`Checked`] path that [`Trust::server`] accepted. The name was compared
-/// unless the caller chose [`NameCheck::Exempt`]. There are no values of it.
+/// unless the caller chose [`ExpectedName::Exempt`]. There are no values of it.
 #[derive(Debug)]
 pub enum ServerPurpose {}
 /// The purpose of a [`Checked`] path that [`Trust::client`] accepted. There are no values of it.
@@ -67,27 +66,19 @@ impl<P> Checked<P> {
 }
 impl Trust<'_> {
     /// Authenticate a server presentation with its stapled responses and
-    /// optional CRL. The caller supplies the reference name and the check time.
+    /// optional CRL. The caller supplies the name that is expected and the check time.
     pub fn server(
         &self,
         chain: &CertChain,
         crl: Option<&[u8]>,
-        name: &ReferenceName,
-        check: NameCheck,
+        name: ExpectedName<'_>,
         time: &Time,
         judgement: Judgement,
     ) -> Result<Checked<ServerPurpose>, CertificateError> {
         judgement.certificate(
             Presentation::peer(chain)
                 .and_then(|sent| {
-                    super::verify_server(
-                        self,
-                        &sent,
-                        crl,
-                        super::ServerIdentityCheck::Named(name, check),
-                        time,
-                        judgement,
-                    )
+                    super::verify_server(self, &sent, crl, name.compared(), time, judgement)
                 })
                 .map(|(key, path)| Checked(key, path, core::marker::PhantomData)),
         )
@@ -183,12 +174,10 @@ impl CertChain {
     #[doc(hidden)]
     pub fn for_delegate(
         &self,
-        name: &ReferenceName,
-        check: NameCheck,
+        name: ExpectedName<'_>,
         policy: &SignaturePolicy,
     ) -> Result<DelegateLeaf<'_>, CertificateError> {
-        super::platform_leaf(self.leaf(), name, check, super::LeafSource::Peer, policy)
-            .map(DelegateLeaf)
+        super::platform_leaf(self.leaf(), name, super::LeafSource::Peer, policy).map(DelegateLeaf)
     }
     /// Parse only. This does not authenticate the peer.
     #[doc(hidden)]

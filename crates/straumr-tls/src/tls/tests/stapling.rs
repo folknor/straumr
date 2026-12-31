@@ -165,7 +165,7 @@ fn verdict(roots: &RootCertStore, server: &ServerConfig) -> Result<(), Error> {
 fn judged(roots: &RootCertStore, server: &ServerConfig) -> Result<(), Error> {
     let delegate = Delegate::new(CertificatePolicy::new(roots.clone()));
     let unchecked = unverifying_client(V13, V13)
-        .verification_time(now())
+        .dated(now())
         .certificate_verifier(Arc::<Delegate>::clone(&delegate));
     let (result, _) = connect(unchecked, server);
     assert_eq!(delegate.verdict(), Some(result.clone()));
@@ -906,7 +906,7 @@ fn a_response_without_an_end_counts_for_a_day() {
         let staples = vec![Some(signed.to_der().to_vec())];
         let server = server(vec![leaf.to_der().to_vec()], &key, staples);
         for (time, expected) in [(&from, &fresh), (&day, &fresh), (&later, &aged())] {
-            let client = client(&roots).verification_time(*time);
+            let client = client(&roots).dated(*time);
             assert_eq!(connect(client, &server).0, *expected, "{time:?}");
         }
     }

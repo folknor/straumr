@@ -644,8 +644,7 @@ fn a_critical_san_with_an_unread_form_is_refused_by_whoever_relies_on_it() {
                 for check in [NameCheck::Required, NameCheck::Exempt] {
                     let verdict = platform_leaf(
                         leaf.to_der(),
-                        &reference,
-                        check,
+                        check.of(&reference),
                         crate::pki::LeafSource::Peer,
                         &crate::signature_registry::SignaturePolicy::modern(),
                     );

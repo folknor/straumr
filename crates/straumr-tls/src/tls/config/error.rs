@@ -1,20 +1,12 @@
 use super::*;
-/// The first setting incompatible with delegated trust, in validation order.
+/// What a policy demands and delegated trust cannot enforce, the first in validation order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PlatformConflict {
-    /// A second certificate verifier.
-    AdditionalVerifier,
-    /// Locally supplied revocation lists.
-    Crls,
-    /// A pinned verification time.
-    VerificationTime,
     /// A chain signature policy different from the public profile.
     ChainSignatures,
     /// Issuer restrictions require a path the verifier cannot report.
     IssuerPathUnavailable,
-    /// A request for a stapled CRL with TLS 1.3 enabled.
-    Tls13StapledCrl,
 }
 
 /// A setting or a combination of them that cannot be used.
@@ -61,18 +53,12 @@ pub enum ConfigError {
     AlpnName { index: usize, length: usize },
     /// The client offer exceeds 49151 bytes, including one length byte per protocol.
     AlpnOffer { size: usize, maximum: usize },
-    /// The platform or a verifier of the caller's decides about servers, and something else
-    /// that decides trust is also configured: CRLs, a
-    /// pinned verification time, a policy that permits other signatures on certificates
-    /// than the public profile, a certificate verifier or, where TLS 1.3 is
-    /// offered, a request for a stapled CRL. An
+    /// The platform or a verifier of the caller's decides about servers, and cannot be held to
+    /// the policy, which permits other signatures on certificates
+    /// than the public profile. An
     /// [`IssuerPolicy`](straumr_pki::IssuerPolicy) that refuses anything is
-    /// one too, except beside `SystemTrust`, which applies it.
+    /// a conflict too, except beside `SystemTrust`, which applies it.
     PlatformVerifierConflict(PlatformConflict),
-    /// Local CRLs cannot be enforced when server certificates go unchecked.
-    CrlsWithUncheckedTrust,
-    /// A server configured a certificate verifier or CRLs without asking for certificates.
-    ClientAuthRequired,
     /// [`ServerIdentity::stapled_crl`] is no CRL a client of this crate would
     /// read, and why not.
     StapledCrl(crate::x509::CrlError),
@@ -180,21 +166,11 @@ impl core::fmt::Display for ConfigError {
             ConfigError::AlpnOffer { size, maximum } => {
                 return write!(f, "ALPN offer has {size} bytes, maximum {maximum}");
             }
-            ConfigError::CrlsWithUncheckedTrust => {
-                "local CRLs require verification of the server certificate chain"
-            }
-            ConfigError::ClientAuthRequired => {
-                "a server certificate verifier or CRLs require client authentication"
-            }
             ConfigError::PlatformVerifierConflict(reason) => {
                 use PlatformConflict::*;
                 let setting = match reason {
-                    AdditionalVerifier => "an additional certificate verifier",
-                    Crls => "local CRLs",
-                    VerificationTime => "a pinned verification time",
                     ChainSignatures => "a custom chain signature policy",
                     IssuerPathUnavailable => "issuer restrictions without a reported path",
-                    Tls13StapledCrl => "a stapled CRL request with TLS 1.3 enabled",
                 };
                 return write!(f, "a platform verifier cannot be combined with {setting}");
             }

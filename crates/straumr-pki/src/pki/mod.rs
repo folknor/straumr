@@ -121,6 +121,7 @@ mod issuers;
 mod judgement;
 mod keys;
 pub(crate) mod name_constraints;
+mod origin;
 #[cfg(all(
     feature = "system-trust",
     any(windows, target_os = "macos", test, feature = "test-support")
@@ -152,6 +153,7 @@ pub use issuers::IssuerPolicy;
 pub use judgement::Judgement;
 #[doc(hidden)]
 pub const MAX_CERTIFICATE_ENTRIES: usize = VERIFY_LIMITS.certificates;
+pub(crate) use origin::Origin;
 #[cfg(all(
     feature = "system-trust",
     any(windows, target_os = "macos", test, feature = "test-support")
@@ -162,7 +164,6 @@ pub(crate) use platform_staples::StapleChecks;
     any(windows, target_os = "macos", test, feature = "test-support")
 ))]
 pub(crate) use revocation::Pair;
-pub(crate) use store::Origin;
 #[cfg(any(feature = "system-trust", all(test, feature = "webpki-roots")))]
 pub(crate) use store::RootInput;
 #[cfg(feature = "system-trust")]
@@ -178,7 +179,7 @@ pub(crate) use verify::is_self_signed;
 pub(crate) use verify::supplied_path;
 pub use verify::{CertificatePolicy, VerifiedPath};
 pub(crate) use verify::{JudgedLeaf, LeafSource, decode_peer, platform_leaf};
-use verify::{ServerIdentityCheck, verify_client, verify_server};
+use verify::{verify_client, verify_server};
 
 /// A known count is checked first. A streaming decoder charges the
 /// prospective count before each entry. Within the count, check individual

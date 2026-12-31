@@ -129,15 +129,12 @@ fn an_unreadable_stapled_crl_is_refused() {
 
         // With verification off it is there to be looked at, and refused by
         // the policy a verifier brings.
-        let unchecked = || {
-            unverifying_client(V13, V13)
-                .verification_time(now())
-                .request_stapled_crl(true)
-        };
+        let unchecked = || unverifying_client(V13, V13).dated(now());
         assert_eq!(connect(unchecked(), &server).0, Ok(()));
         let delegate = Delegate::new(crate::tls::CertificatePolicy::new(s.ca.roots()));
         let verifier = std::sync::Arc::<Delegate>::clone(&delegate);
-        let (result, _) = connect(unchecked().certificate_verifier(verifier), &server);
+        let sole = unchecked().certificate_verifier(verifier);
+        let (result, _) = connect(sole.request_stapled_crl(true), &server);
         assert_eq!(result, Err(expected.clone()));
         assert_eq!(delegate.verdict(), Some(Err(expected)));
 
@@ -268,21 +265,11 @@ fn a_crl_is_stapled_on_request_only() {
 }
 
 /// What is said about staples before there is a client: the size of the extension block to
-/// the byte, and no request beside a platform verifier unless TLS 1.2 is all
-/// there is.
+/// the byte, and no request for a CRL if TLS 1.2 is all there is.
 #[test]
 fn staples_are_checked_before_there_is_a_client() {
     use crate::tls::ConfigError;
     use crate::tls::codec::extension::check_staples;
-    struct Platform;
-    impl crate::tls::CertificateVerifier for Platform {
-        fn verify(
-            &self,
-            _: &crate::tls::PeerCertificates<'_>,
-        ) -> Result<(), crate::tls::VerifierError> {
-            Ok(())
-        }
-    }
     let der = vec![0u8; 65535];
     let fits = |ocsp: Option<usize>, crl: Option<usize>| {
         check_staples(ocsp.map(|n| &der[..n]), crl.map(|n| &der[..n])).is_ok()
@@ -335,21 +322,10 @@ fn staples_are_checked_before_there_is_a_client() {
     let undated = own().stapled_crl(s.undated_crl(9)).err();
     assert_eq!(undated, Some(ConfigError::StapledCrlUndated));
 
-    let platform = |max| {
-        ClientConfig::builder(
-            ClientPolicy::public(),
-            Trust::platform_verifier(std::sync::Arc::new(Platform)),
-        )
-        .policy(|p| p.between(tls12, max))
-        .server_name(HOST)
-        .request_stapled_crl(true)
-        .build()
+    let asking = |max| {
+        let client = verifying_client(tls12, max, s.ca.roots());
+        client.request_stapled_crl(true).build().err()
     };
-    assert_eq!(platform(tls12).err(), Some(ConfigError::CrlWithoutTls13));
-    assert_eq!(
-        platform(V13).err(),
-        Some(ConfigError::PlatformVerifierConflict(
-            crate::tls::PlatformConflict::Tls13StapledCrl
-        ))
-    );
+    assert_eq!(asking(tls12), Some(ConfigError::CrlWithoutTls13));
+    assert_eq!(asking(V13), None);
 }

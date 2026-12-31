@@ -778,7 +778,10 @@ fn client12_chain_verification_without_a_clock_fails_closed() {
     };
     let verify_with = |time: Option<crate::x509::Time>, clock: bool| {
         let mut config = CompiledClient::trusting12(roots());
-        config.options().verification_time = time;
+        if let Some(time) = time {
+            let options = config.options();
+            options.trust.change(|trust| trust.verification_time(time));
+        }
         if !clock {
             config.options().clock = straumr_test_support::HandClock::undated();
         }
@@ -868,8 +871,10 @@ fn unchecked_client(
     verifier: Option<Arc<dyn crate::tls::CertificateVerifier>>,
 ) -> ClientConnection12 {
     let config = CompiledClient::trusting12(RootCertStore::new()).configure(|opts| {
-        opts.verification = crate::tls::trust::VerificationPlan::Unchecked { extra: None };
-        *opts.verification.extra_mut() = verifier;
+        opts.trust = match verifier {
+            Some(verifier) => crate::tls::SoleVerifier::dangerously_trust(verifier).into(),
+            None => crate::tls::Trust::dangerously_accept_invalid_certificates(),
+        };
     });
     let mut rng = crate::test_util::drbg(seed, b"nonce");
     ClientConnection12::new(config, loopback(), &mut rng).unwrap()

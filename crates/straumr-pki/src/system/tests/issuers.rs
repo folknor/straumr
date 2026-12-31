@@ -20,7 +20,7 @@ fn system_judges_the_issuers_of_the_path() {
             .map(|chain| chain.iter().copied().cloned().collect())
             .collect();
         super::judge(
-            &server(&peer(&sent, &name, false, Some(&now))),
+            &server(&peer(&sent, &name, false, &now)),
             &PlatformPath::Machine(path),
             &crate::pki::ChainRules::new(
                 crate::signature_registry::SignaturePolicy::modern(),
@@ -45,7 +45,7 @@ fn system_judges_the_issuers_of_the_path() {
     assert_eq!(judge(&[&[&leaf]], &strict), Ok(()));
     assert_eq!(judge(&[&[&leaf, &strong_root]], &strict), Ok(()));
     let denied = super::judge(
-        &server(&peer(&sent, &name, false, Some(&now))),
+        &server(&peer(&sent, &name, false, &now)),
         &PlatformPath::Machine(vec![vec![leaf.clone(), strong_root.clone()]]),
         &crate::pki::ChainRules::new(
             crate::signature_registry::SignaturePolicy::empty(),
@@ -136,7 +136,7 @@ fn system_counts_all_simple_chains_together() {
     let judge = |second| {
         let path = PlatformPath::Machine(vec![vec![leaf.clone()], second]);
         super::judge(
-            &server(&peer(&sent, &name, false, Some(&now))),
+            &server(&peer(&sent, &name, false, &now)),
             &path,
             &crate::pki::ChainRules::new(
                 crate::signature_registry::SignaturePolicy::modern(),
@@ -190,7 +190,7 @@ fn system_reports_a_revocation_before_an_issuer() {
     ]);
     let strict = IssuerPolicy::refuse_p256();
     let said = super::judge(
-        &server(&peer(&sent.with_responses(&ocsp), &name, false, Some(&now))),
+        &server(&peer(&sent.with_responses(&ocsp), &name, false, &now)),
         &path,
         &crate::pki::ChainRules::new(
             crate::signature_registry::SignaturePolicy::modern(),

@@ -47,7 +47,7 @@ fn rsa_client_certificates_under_mtls() {
                         .unwrap(),
                 );
             })
-            .configure(|opts| opts.verification_time = Some(fixture_time()));
+            .configure(|opts| opts.date(fixture_time()));
         let mut roots = RootCertStore::new();
         roots.add_der(server_cert_der).unwrap();
         let cc = EngineIdentity::with_rsa(alloc::vec![client_cert_der], boxed.clone());
@@ -107,7 +107,7 @@ fn mtls_required_round_trip() {
                     .unwrap(),
             );
         })
-        .configure(|opts| opts.verification_time = Some(fixture_time()));
+        .configure(|opts| opts.date(fixture_time()));
 
     // Client trusts the server's cert.
     let mut roots = RootCertStore::new();
@@ -188,7 +188,7 @@ fn mtls_rejects_untrusted_client() {
                     .unwrap(),
             );
         })
-        .configure(|opts| opts.verification_time = Some(fixture_time()));
+        .configure(|opts| opts.date(fixture_time()));
 
     let mut roots = RootCertStore::new();
     roots.add_der(server_cert_der).unwrap();
@@ -286,7 +286,7 @@ fn tls12_mtls_required_roundtrip() {
                     .unwrap(),
             );
         })
-        .configure(|opts| opts.verification_time = Some(fixture_time()));
+        .configure(|opts| opts.date(fixture_time()));
 
     let cc = EngineIdentity::with_ecdsa(alloc::vec![client_cert_der], client_key);
     let client_cfg =
@@ -364,7 +364,7 @@ fn tls12_rsa_client_certificate_verify_falls_back_to_pkcs1() {
             );
         })
         .judging(no_pss)
-        .configure(|opts| opts.verification_time = Some(fixture_time()));
+        .configure(|opts| opts.date(fixture_time()));
     let cc = EngineIdentity::with_rsa(alloc::vec![client_cert_der], boxed);
     let client_cfg =
         client_config12(roots).configure(|opts| opts.identity = Some(alloc::sync::Arc::new(cc)));
@@ -413,7 +413,7 @@ fn tls12_mtls_optional_with_cert() {
                     .unwrap(),
             );
         })
-        .configure(|opts| opts.verification_time = Some(fixture_time()));
+        .configure(|opts| opts.date(fixture_time()));
 
     let cc = EngineIdentity::with_ecdsa(alloc::vec![client_cert_der], client_key);
     let mut crng = crate::test_util::drbg(b"mtls12-opt-c-rng", b"nonce");
@@ -518,7 +518,7 @@ fn server_rejects_client_cert_verify_scheme_it_did_not_offer() {
     let mut server_roots = RootCertStore::new();
     server_roots.add_der(client_cert_der.clone()).unwrap();
     let server_config = server_config.configure(|opts| {
-        opts.verification_time = Some(fixture_time());
+        opts.date(fixture_time());
         opts.client_auth = Some(
             crate::tls::ClientAuth::new(server_roots, crate::tls::ClientAuthMode::Required)
                 .unwrap(),
@@ -628,7 +628,7 @@ fn server_rejects_client_cert_verify_under_the_wrong_rsa_pss_family() {
         let mut server_roots = RootCertStore::new();
         server_roots.add_der(client_cert_der.clone()).unwrap();
         let server_config = server_config.configure(|opts| {
-            opts.verification_time = Some(fixture_time());
+            opts.date(fixture_time());
             opts.client_auth = Some(
                 crate::tls::ClientAuth::new(server_roots, crate::tls::ClientAuthMode::Required)
                     .unwrap(),

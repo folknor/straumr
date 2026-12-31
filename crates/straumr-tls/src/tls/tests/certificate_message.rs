@@ -102,7 +102,7 @@ fn a_chain_over_the_default_takes_the_setting() {
                 if let Some(kib) = at_server {
                     auth = auth.max_certificate_message(limit(kib));
                 }
-                let server = own.server(&[*v]).client_auth(auth).verification_time(now());
+                let server = own.server(&[*v]).client_auth(auth).dated(now());
                 let identity = Identity::unchecked(theirs.chain.clone(), theirs.key.clone());
                 let mut client = client(versions).identity(identity);
                 if let Some(kib) = at_client {

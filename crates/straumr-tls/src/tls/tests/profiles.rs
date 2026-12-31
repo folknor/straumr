@@ -490,7 +490,7 @@ fn accepted(end: &Connection) -> Option<u16> {
 fn client(policy: ClientPolicy, roots: &RootCertStore) -> ClientTargetBuilder {
     ClientConfig::builder(policy, Trust::roots(roots.clone()).unwrap())
         .server_name(HOST)
-        .verification_time(now())
+        .dated(now())
 }
 
 /// Any that speaks `version`, to be the other end. It has the groups of every profile, so
@@ -508,7 +508,7 @@ fn serving(version: ProtocolVersion) -> ServerPolicy {
 }
 
 fn server(policy: ServerPolicy, identity: Identity) -> ServerConfigBuilder {
-    ServerConfig::builder(policy, identity).verification_time(now())
+    ServerConfig::builder(policy, identity).dated(now())
 }
 
 fn asking(server: ServerConfigBuilder, roots: &RootCertStore) -> ServerConfig {

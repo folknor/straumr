@@ -13,6 +13,7 @@ extern crate alloc;
 #[cfg_attr(test, macro_use(vec, format))]
 extern crate std;
 
+mod fingerprint;
 mod ident;
 mod known;
 #[doc(hidden)]
@@ -41,6 +42,7 @@ pub mod system;
 pub mod telemetry;
 pub mod x509;
 
+pub use fingerprint::{CertSha1, CertSha256, InvalidFingerprint, SpkiSha256};
 pub use ident::{DnsName, ReferenceName, ReferenceNameError};
 #[doc(hidden)]
 pub use known::known;
@@ -60,15 +62,12 @@ pub use pki::{
     MAX_CHAIN_BYTES, MAX_SIGNATURE_CHECKS, StapledCrl, UncheckedKey,
 };
 pub use refusal::{CertificateError, Classification};
-pub use roots::{
-    CertSha1, CertSha256, InvalidFingerprint, PemIndex, PemRoots, PemRootsError, RootsError,
-    SkippedPem, SpkiSha256,
-};
 #[cfg(any(feature = "native-roots", feature = "system-trust"))]
 pub use roots::{
     LoadStop, NativeRoots, RootLimit, RootPlan, RootRequirement, RootSetting, RootSourceIndex,
     SkipReason, Skipped,
 };
+pub use roots::{PemIndex, PemRoots, PemRootsError, RootsError, SkippedPem};
 #[cfg(feature = "webpki-roots")]
 pub use roots::{SkippedRoot, WebpkiRoots};
 /// The cryptography, for the keys and digests that this crate takes and returns.
@@ -86,6 +85,43 @@ pub enum NameCheck {
     Required,
     /// Explicit exemption for callers that authenticate the name separately.
     Exempt,
+}
+impl NameCheck {
+    /// This choice for the server that was asked for.
+    pub fn of(self, name: &ReferenceName) -> ExpectedName<'_> {
+        match self {
+            Self::Required => ExpectedName::Required(name),
+            Self::Exempt => ExpectedName::Exempt(name),
+        }
+    }
+}
+
+/// The server that was asked for, and whether its certificate has to be for that name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExpectedName<'a> {
+    /// The certificate has to be for this name.
+    Required(&'a ReferenceName),
+    /// It may be for another one. A system still decides by this name what it trusts.
+    Exempt(&'a ReferenceName),
+}
+impl<'a> ExpectedName<'a> {
+    /// The server that was asked for.
+    pub fn name(self) -> &'a ReferenceName {
+        match self {
+            Self::Required(name) | Self::Exempt(name) => name,
+        }
+    }
+    /// Whether a certificate for another name will do.
+    pub fn exempt(self) -> bool {
+        matches!(self, Self::Exempt(_))
+    }
+    /// The name to compare, if any.
+    pub(crate) fn compared(self) -> Option<&'a ReferenceName> {
+        match self {
+            Self::Required(name) => Some(name),
+            Self::Exempt(_) => None,
+        }
+    }
 }
 
 /// Settings that cannot be used together, or evidence of one's own that nobody could use.

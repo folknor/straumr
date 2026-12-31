@@ -144,10 +144,11 @@ fn pki_public_hosts() {
             .server_name(name)
             .build()
             .unwrap();
+        let trust = cfg.trust().as_roots().unwrap().clone();
         let again = Arc::new(Again(cfg.server_policy().unwrap(), Mutex::default()));
         let cfg = cfg
             .to_builder()
-            .certificate_verifier(Arc::<Again>::clone(&again))
+            .trust(trust.certificate_verifier(Arc::<Again>::clone(&again)))
             .build()
             .unwrap();
         let connection = Connection::client(&cfg).unwrap();

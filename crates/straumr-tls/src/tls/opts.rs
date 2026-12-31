@@ -7,10 +7,7 @@ use super::ProtocolVersion;
 use super::SigningKey;
 use super::codec::SignatureScheme;
 use super::config::Common;
-use super::trust::VerificationPlan;
-use super::{
-    CertificateMessageLimit, CertificateVerifier, ClientAuth, Error, Identity, RootCertStore,
-};
+use super::{CertificateMessageLimit, ClientAuth, Error, Identity, Trust};
 use crate::signature_registry::{Use, find_by_tls_scheme};
 use straumr_pki::ChainRules;
 
@@ -44,8 +41,8 @@ impl core::ops::DerefMut for EngineCommon {
 pub(crate) struct ClientCommon {
     pub core: EngineCommon,
     pub alpn_protocols: super::config::AlpnOffer,
-    pub verification: VerificationPlan,
-    pub request_stapled_crl: bool,
+    /// The only copy: the hello asks for what the judgement will use.
+    pub trust: Trust,
     pub certificate_message: CertificateMessageLimit,
     pub identity: Option<Arc<EngineIdentity>>,
 }
@@ -55,7 +52,6 @@ pub(crate) struct ClientCommon {
 #[derive(Clone)]
 #[cfg_attr(test, derive(Default))]
 pub(crate) struct ServerCommon {
-    pub peer_verifier: Option<Arc<dyn CertificateVerifier>>,
     pub core: EngineCommon,
     pub client_auth: Option<ClientAuth>,
     pub stapled_ocsp_response: Option<Arc<[u8]>>,
@@ -88,23 +84,6 @@ impl EngineCommon {
             rules,
         }
     }
-
-    /// The rules that a peer is judged by, with these roots.
-    pub(crate) fn policy_over(&self, roots: &RootCertStore) -> super::CertificatePolicy {
-        super::CertificatePolicy::configured(roots.clone(), self.crls.clone(), self.rules.clone())
-    }
-}
-
-impl ClientCommon {
-    /// Whether a client asks for OCSP responses. It has to refuse the server over one
-    /// it asked for that does not satisfy it (RFC 6066 §8), so not if the built-in
-    /// check could judge none: a certificate trusted as itself has no issuer that
-    /// could sign one. A server that staples it unasked breaks the protocol.
-    pub(crate) fn requests_ocsp(&self) -> bool {
-        self.verification
-            .roots()
-            .is_none_or(RootCertStore::has_issuer)
-    }
 }
 
 #[cfg(test)]
@@ -123,12 +102,7 @@ impl Default for ClientCommon {
         Self {
             core: EngineCommon::default(),
             alpn_protocols: Default::default(),
-            verification: VerificationPlan::Builtin {
-                roots: RootCertStore::new(),
-                names: super::trust::NameCheck::Required,
-                extra: None,
-            },
-            request_stapled_crl: false,
+            trust: Trust::over(super::RootCertStore::new()),
             certificate_message: CertificateMessageLimit::DEFAULT,
             identity: None,
         }

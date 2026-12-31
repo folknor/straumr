@@ -153,8 +153,8 @@ impl TlsPolicy {
     /// ```
     ///
     /// [blocks]: straumr_tls::tls::CertificateVerifier::blocks
-    pub fn with_trust(trust: Trust) -> Self {
-        Self::of(Source::Trust(trust, ClientPolicy::default()))
+    pub fn with_trust(trust: impl Into<Trust>) -> Self {
+        Self::of(Source::Trust(trust.into(), ClientPolicy::default()))
     }
     /// Make no TLS connection, for a program that goes on without certificates. It fails
     /// with [`TlsSetupError::TlsDisabled`] before anything is dialled, whatever else is set here, and
@@ -170,7 +170,8 @@ impl TlsPolicy {
         }
     }
     /// Build the configuration for a server name and the ALPN protocols to
-    /// offer. Use this for a client identity or a verifier beside the trust. The dialer
+    /// offer. Use this for a client identity. A verifier beside roots, CRLs and a fixed time are
+    /// settings of the trust, for [`with_trust`](Self::with_trust). The dialer
     /// binds the result to the requested server. The configuration has a
     /// [`ClientPolicy`] of its own, so [`with_client_policy`](Self::with_client_policy) does
     /// not go with this. The closure
@@ -216,7 +217,9 @@ impl TlsPolicy {
         self.override_settings(|settings| settings.entropy = Some(entropy))
     }
 
-    /// The time by the calendar that certificates are judged by, for any trust policy.
+    /// The time by the calendar that certificates are judged by, for any trust policy, also for
+    /// the configurations of a factory. Trust that
+    /// [fixes a time](straumr_tls::tls::RootTrust::verification_time) of its own keeps that.
     pub fn with_clock(self, clock: Arc<dyn straumr_base::time::WallClock>) -> Self {
         self.override_settings(|settings| settings.clock = Some(clock))
     }

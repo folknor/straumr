@@ -8,19 +8,18 @@ pub(super) fn fixture_time() -> Time {
     Time::utc(2026, 5, 1, 0, 0, 0)
 }
 
-/// [`CompiledClient::trusting`] with `verification_time` pinned to
+/// [`CompiledClient::trusting`] with the clock stopped at
 /// [`fixture_time`].
 pub(super) fn client_config(roots: RootCertStore) -> CompiledClient {
     let mut config = CompiledClient::trusting(roots);
-    config.options().verification_time = Some(fixture_time());
+    config.options().date(fixture_time());
     config
 }
 
-/// [`CompiledClient::trusting12`] with `verification_time` pinned to
+/// [`CompiledClient::trusting12`] with the clock stopped at
 /// [`fixture_time`].
 pub(super) fn client_config12(roots: RootCertStore) -> CompiledClient {
-    CompiledClient::trusting12(roots)
-        .configure(|opts| opts.verification_time = Some(fixture_time()))
+    CompiledClient::trusting12(roots).configure(|opts| opts.date(fixture_time()))
 }
 
 /// Remembers the staple a verifier was shown.

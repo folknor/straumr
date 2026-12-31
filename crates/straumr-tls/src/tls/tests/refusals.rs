@@ -70,7 +70,7 @@ impl Ends {
             .client_auth(
                 ClientAuth::new(self.ca.roots(), crate::tls::ClientAuthMode::Required).unwrap(),
             )
-            .verification_time(now())
+            .dated(now())
     }
 
     /// A client that has one, and takes any server.
@@ -153,7 +153,7 @@ fn asking_under(
             )
             .unwrap(),
         )
-        .verification_time(now())
+        .dated(now())
         .policy(|p| p.with_signatures(policy));
     connect(ends.identified(v), server)
 }
@@ -241,7 +241,7 @@ fn a_client_sends_no_chain_that_the_server_cannot_take() {
                     )
                     .unwrap(),
                 )
-                .verification_time(now())
+                .dated(now())
                 .policy(|p| p.with_signatures(sha384.clone()));
             let mut server = Connection::server(&server.build().unwrap());
             let out = run(
@@ -300,7 +300,7 @@ fn tls12_shows_a_self_signed_leaf_whatever_it_signed_itself_with() {
                     )
                     .unwrap(),
                 )
-                .verification_time(now())
+                .dated(now())
                 .policy(|p| p.with_signatures(server_side.clone().permit(listed)))
                 .build()
                 .unwrap();
@@ -329,7 +329,7 @@ fn tls13_sends_a_fallback_chain_when_the_leaf_can_sign() {
         .client_auth(
             ClientAuth::new(roots_of(&leaf), crate::tls::ClientAuthMode::Required).unwrap(),
         )
-        .verification_time(now())
+        .dated(now())
         .policy(|p| {
             p.with_signatures(SignaturePolicy::empty().permit(AlgorithmId::EcdsaP384Sha384))
         });

@@ -18,7 +18,8 @@ use straumr_pki::x509::{Certificate, Time};
 use straumr_pki::{CertificatePolicy, CertificateReason, IssuerPolicy, OcspIndex, RootCertStore};
 use straumr_tls::tls::{
     CertificateError, CertificateVerifier, ClientConfig, ClientPolicy, Connection, Error, Identity,
-    PeerCertificates, ServerConfig, ServerIdentity, ServerPolicy, SigningKey, Trust, VerifierError,
+    PeerCertificates, RootTrust, ServerConfig, ServerIdentity, ServerPolicy, SigningKey,
+    VerifierError,
 };
 
 pub fn verify(args: &mut Args, report: &mut Report, markers: &'static Markers) -> Outcome {
@@ -174,15 +175,17 @@ impl Server {
         }
         let server = ServerConfig::builder(ServerPolicy::public(), own);
         let server = server.build().map_err(|e| format!("server: {e:?}"))?;
-        let mut client = ClientConfig::builder(
-            ClientPolicy::public().issuers(IssuerPolicy::refuse_p256()),
-            Trust::roots(self.roots.clone()).map_err(|e| format!("roots: {e:?}"))?,
-        )
-        .server_name(&self.hostname)
-        .verification_time(self.time);
+        let mut trust = RootTrust::new(self.roots.clone())
+            .map_err(|e| format!("roots: {e:?}"))?
+            .verification_time(self.time);
         if let Some(verifier) = verifier {
-            client = client.certificate_verifier(verifier);
+            trust = trust.certificate_verifier(verifier);
         }
+        let client = ClientConfig::builder(
+            ClientPolicy::public().issuers(IssuerPolicy::refuse_p256()),
+            trust,
+        )
+        .server_name(&self.hostname);
         let client = client.build().map_err(|e| format!("client: {e:?}"))?;
         let mut client = Connection::client(&client).map_err(|e| format!("client: {e:?}"))?;
         let mut server = Connection::server(&server);

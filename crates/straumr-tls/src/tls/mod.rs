@@ -77,15 +77,15 @@ pub use signer::{LocalKeyRequired, LocalSigner};
 pub use straumr_base::time::WallClock;
 pub use straumr_host::SystemClock;
 pub(crate) use straumr_pki::{
-    CertChain, CertificatePolicy, CertificateReason, CertificateRejection, CrlSkips, RootCertStore,
-    VerifiedPath,
+    CertChain, CertificatePolicy, CertificateRejection, CrlSkips, VerifiedPath,
 };
 #[cfg(test)]
 pub(crate) use straumr_pki::{
-    CrlInputIndex, CrlLimits, CrlRefreshError, CrlStore, IssuerPolicy, PathLimit,
+    CertificateReason, CrlInputIndex, CrlLimits, CrlRefreshError, CrlStore, IssuerPolicy,
+    PathLimit, RootCertStore,
 };
 pub(crate) use straumr_pki::{DnsName, ReferenceName, ReferenceNameError};
-pub use trust::{ClientAuth, ClientAuthMode, EmptyRoots, Trust};
+pub use trust::{ClientAuth, ClientAuthMode, EmptyRoots, RootTrust, SoleVerifier, Trust};
 pub(crate) use version::ContentType;
 pub use version::{ProtocolVersion, UnknownCode};
 

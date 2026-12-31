@@ -167,7 +167,7 @@ fn hostname_exemption_forgives_the_name_alone() {
             let trust = Trust::roots(roots).unwrap();
             unverifying_client(min, max)
                 .trust(trust.dangerously_accept_invalid_hostnames())
-                .verification_time(now())
+                .dated(now())
         };
 
         for good in [None, Some(staple(false))] {
@@ -301,7 +301,7 @@ fn server_client_auth_failures_send_matching_alerts() {
                     crate::tls::ClientAuth::new(roots, crate::tls::ClientAuthMode::Required)
                         .unwrap(),
                 )
-                .verification_time(now())
+                .dated(now())
                 .build()
                 .unwrap();
             let client_cfg = unverifying_client(v, v)
@@ -498,7 +498,7 @@ fn server_certificate_verifier_chooses_the_alert() {
                 crate::tls::ClientAuth::new(ca.roots(), crate::tls::ClientAuthMode::Optional)
                     .unwrap(),
             )
-            .verification_time(now())
+            .dated(now())
             .certificate_verifier(std::sync::Arc::<Recorder>::clone(&optional))
             .build()
             .unwrap();
@@ -515,7 +515,7 @@ fn server_certificate_verifier_chooses_the_alert() {
                 crate::tls::ClientAuth::new(ca.roots(), crate::tls::ClientAuthMode::Required)
                     .unwrap(),
             )
-            .verification_time(now())
+            .dated(now())
             .certificate_verifier(std::sync::Arc::<Recorder>::clone(&verifier))
             .build()
             .unwrap();
@@ -742,7 +742,7 @@ fn what_a_peer_presented_is_reported_only_after_completion() {
                         .unwrap(),
                     )
                     .staple(|own| own.stapled_ocsp_response(staple.clone()))
-                    .verification_time(now());
+                    .dated(now());
             if case == "server verifier" {
                 server_cfg = server_cfg.certificate_verifier(refusal());
             }

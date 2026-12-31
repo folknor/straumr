@@ -24,8 +24,8 @@ use straumr_tls::{
     tls::{
         CertificateMessageLimit, ClientAuth, ClientConfig, ClientPolicy, ClientTarget, Identity,
         KeyLog, NamedGroup, PrivateAuthentication, PrivateExchange, ProtocolVersion,
-        RecordSizeLimit, ServerConfig, ServerConfigBuilder, ServerIdentity, ServerPolicy,
-        SigningKey, SupportedCipherSuite, Trust,
+        RecordSizeLimit, RootTrust, ServerConfig, ServerConfigBuilder, ServerIdentity,
+        ServerPolicy, SigningKey, SupportedCipherSuite,
     },
 };
 
@@ -348,11 +348,11 @@ impl Setup {
             Exchange::Short(curve) => ClientPolicy::public().key_exchange_groups(&[curve.group()]),
         };
         let policy = policy.versions(self.client_versions);
-        let trust = Trust::roots(roots(&parties.ca)).unwrap();
+        let trust = RootTrust::new(roots(&parties.ca)).unwrap();
+        let trust = trust.verification_time(now());
         let mut client = ClientConfig::builder(policy, trust)
             .server_name(SERVER_NAME)
             .alpn(PROTOCOLS.map(<[u8]>::to_vec).to_vec())
-            .verification_time(now())
             .rng(Arc::new(Fixed(0x11)));
         if self.client_shows {
             client = client.identity(parties.client.identity(self.client_signs_elsewhere));
@@ -389,7 +389,6 @@ impl Setup {
         }
         let mut server = ServerConfig::builder(policy, own)
             .alpn(PROTOCOLS.map(<[u8]>::to_vec).to_vec())
-            .verification_time(now())
             .rng(Arc::new(Fixed(0x22)));
         if let Some(required) = self.client_auth {
             let mut auth = ClientAuth::new(
@@ -400,7 +399,8 @@ impl Setup {
                     straumr_tls::tls::ClientAuthMode::Optional
                 },
             )
-            .unwrap();
+            .unwrap()
+            .verification_time(now());
             if let Some(limit) = self.certificate_limit() {
                 auth = auth.max_certificate_message(limit);
             }

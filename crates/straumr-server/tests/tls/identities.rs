@@ -412,9 +412,10 @@ fn new_crls_count_for_clients_that_come_later() {
         let id = identity();
         let config = ServerConfig::builder(ServerPolicy::public(), id.clone())
             .client_auth(
-                ClientAuth::new(roots.clone(), straumr_tls::tls::ClientAuthMode::Required).unwrap(),
+                ClientAuth::new(roots.clone(), straumr_tls::tls::ClientAuthMode::Required)
+                    .unwrap()
+                    .crls(crls(&[])),
             )
-            .crls(crls(&[]))
             .build()
             .unwrap();
         let acceptor = Acceptor::with_config(&config).unwrap();
@@ -425,7 +426,9 @@ fn new_crls_count_for_clients_that_come_later() {
         assert!(ask(&mut open).contains("certs=1"));
 
         let now = acceptor.snapshot();
-        let next = now.config().to_builder().crls(crls(&[2])).build().unwrap();
+        let auth = now.config().client_auth().unwrap().clone().crls(crls(&[2]));
+        let next = now.config().to_builder().client_auth(auth);
+        let next = next.build().unwrap();
         acceptor.replace(&now, &next).unwrap();
         assert!(ask(&mut open).contains("certs=1"));
         let error = connect(server.addr, client()).err().unwrap();

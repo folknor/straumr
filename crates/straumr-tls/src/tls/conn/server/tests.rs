@@ -795,7 +795,7 @@ fn tls13_mtls_rejects_expired_client_cert() {
                 crate::tls::ClientAuth::new(roots, crate::tls::ClientAuthMode::Required).unwrap(),
             );
         })
-        .configure(|opts| opts.verification_time = Some(Time::utc(2026, 1, 1, 0, 0, 0)));
+        .configure(|opts| opts.date(Time::utc(2026, 1, 1, 0, 0, 0)));
     let mut s = awaiting_certificate(cfg, b"f1-13-s");
     let raw = encode_client_certificate_13(&cert_der);
     assert_eq!(
@@ -834,7 +834,7 @@ fn tls13_mtls_accepts_valid_client_cert() {
                 crate::tls::ClientAuth::new(roots, crate::tls::ClientAuthMode::Required).unwrap(),
             );
         })
-        .configure(|opts| opts.verification_time = Some(Time::utc(2026, 1, 1, 0, 0, 0)));
+        .configure(|opts| opts.date(Time::utc(2026, 1, 1, 0, 0, 0)));
     let mut s = awaiting_certificate(cfg, b"f1-13-s-ok");
     s.handle_handshake_for_test(&encode_client_certificate_13(&cert_der))
         .expect("in-window client cert should be accepted");

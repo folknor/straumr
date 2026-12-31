@@ -113,10 +113,10 @@ impl Proposal<'_> {
             let field = override_limit.map_or(field, ext::test_record_limit);
             extensions.push(field);
         }
-        if common.requests_ocsp() {
+        if common.trust.auth().requests_ocsp() {
             extensions.push(ext::status_request_ocsp());
         }
-        if version == ProtocolVersion::TLSv1_3 && common.request_stapled_crl {
+        if version == ProtocolVersion::TLSv1_3 && common.trust.auth().requests_stapled_crl() {
             extensions.push(ext::stapled_crl_request());
         }
         let cipher_suites = suites.iter().map(|s| s.wire()).collect();

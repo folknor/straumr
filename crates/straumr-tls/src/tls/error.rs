@@ -226,8 +226,6 @@ pub enum InternalFault {
     SigningMode,
     /// The first key shares are not groups of our offer, in its order.
     FirstShares,
-    /// A verifier for servers was asked about a client.
-    VerifierRole,
     /// Our ClientHello session ID exceeds its wire length.
     SessionIdLength,
     /// Our ClientHello cipher suites exceed their wire length.
@@ -479,7 +477,6 @@ impl core::fmt::Display for InternalFault {
             Self::ExternalSigner12 => "a TLS 1.2 signature requires an external signer",
             Self::SigningMode => "a key was asked to sign in a way that it does not provide for",
             Self::FirstShares => "the first key shares do not follow the groups of our offer",
-            Self::VerifierRole => "a verifier for servers was asked about a client",
             Self::SessionIdLength => "our ClientHello session ID exceeds its wire length",
             Self::CipherSuitesLength => "our ClientHello cipher suites exceed their wire length",
             Self::ExtensionLength => "a ClientHello extension we built exceeds its wire length",
@@ -618,14 +615,18 @@ pub enum Error {
     /// one. Maps to `certificate_required`, which TLS 1.2 does not have:
     /// there it is `handshake_failure` (RFC 5246 §7.4.6).
     CertificateRequired,
-    /// There is no time to check the peer's certificate validity at: no
-    /// [`verification_time`](crate::tls::ClientConfigBuilder::verification_time)
-    /// is pinned and the [`WallClock`](crate::tls::WallClock) has no reading.
-    /// Says nothing about the certificate.
+    /// There is no time to check the peer's certificate validity at: the trust fixes no
+    /// [`verification_time`](crate::tls::RootTrust::verification_time)
+    /// and the [`WallClock`](crate::tls::WallClock) has no reading.
+    /// Says nothing about the certificate, which was not looked at. It is the same whether this
+    /// crate or the system would have judged the peer.
     /// Maps to `internal_error`.
     NoVerificationTime,
-    /// A verifying client was configured without a reference identity.
-    /// Neither a missing name nor an empty string identifies a peer.
+    /// A check of the server's certificate has no name to compare it with. A configuration that
+    /// verifies servers cannot be [used without one](crate::tls::ConfigError::NameRequired), so
+    /// this is for a [`SoleVerifier`](crate::tls::SoleVerifier) that calls
+    /// [`verify_with`](crate::tls::PeerCertificates::verify_with) on an
+    /// [unnamed](crate::tls::ClientConfig::unnamed) target.
     MissingServerName,
     /// There was no usable randomness for a key, a random or a signature. The entropy source
     /// failed, or what it gave, or what the nonce of an ECDSA signature was derived from, led

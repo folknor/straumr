@@ -205,7 +205,7 @@ fn a_verifier_with_a_policy_judges_as_the_handshake_does() {
         for (client, expected) in [
             (base.to_builder(), Ok(())),
             (
-                unverifying_client(v, v).verification_time(now()),
+                unverifying_client(v, v).dated(now()),
                 Err(refused(Reason::NameMismatch)),
             ),
         ] {
@@ -331,55 +331,52 @@ fn a_verifier_with_a_policy_judges_clients_too() {
 /// no other time or exemption takes its place.
 #[test]
 fn a_policy_does_not_supply_a_missing_time_or_name() {
+    use crate::tls::config::{PeerRole, ServerEvidence};
+    use straumr_pki::ExpectedName;
     let ca = CaFixture::new(b"policy-gap-ca");
     let (leaf, _) = ca.issue(b"policy-gap", HOST, 5, &validity());
     let chain = crate::tls::CertChain::new(vec![leaf]).unwrap();
     let name = crate::tls::ReferenceName::parse(HOST).unwrap();
     let now = now();
     let policy = crate::tls::CertificatePolicy::new(ca.roots());
-    for name_exempt in [false, true] {
+    let check = |role| {
         let peer = crate::tls::PeerCertificates {
             chain: &chain,
-            role: crate::tls::config::PeerRole::Server(crate::tls::config::ServerEvidence {
-                name: Some(&name),
-                check: if name_exempt {
-                    crate::tls::config::NameCheck::Exempt
-                } else {
-                    crate::tls::config::NameCheck::Required
-                },
-                verification: CertificateVerification::Unchecked,
-                crl: None,
-                time: Some(&now),
-            }),
+            role,
             judgement: straumr_pki::Judgement::begin(),
         };
-        assert_eq!(peer.verify_with(&policy).unwrap().ocsp_checked(), 0);
-        let mut nameless = peer;
-        let mut evidence = peer.server().unwrap();
-        evidence.name = None;
-        nameless.role = crate::tls::config::PeerRole::Server(evidence);
+        (peer, peer.verify_with(&policy))
+    };
+    let server = |evidence| PeerRole::Server {
+        evidence,
+        crl: None,
+    };
+    for name in [ExpectedName::Required(&name), ExpectedName::Exempt(&name)] {
+        let opaque = |time| check(server(ServerEvidence::Opaque { name, time }));
+        let (peer, result) = opaque(Some(&now));
+        assert_eq!(result.unwrap().ocsp_checked(), 0);
+        assert_eq!(peer.name_exempt(), name.exempt());
+        assert_eq!(peer.verification(), CertificateVerification::Unchecked);
         assert_eq!(
-            nameless.verify_with(&policy),
-            Err(crate::tls::PeerCheckError::MissingServerName)
-        );
-        let mut timeless = peer;
-        let mut evidence = peer.server().unwrap();
-        evidence.time = None;
-        timeless.role = crate::tls::config::PeerRole::Server(evidence);
-        assert_eq!(
-            timeless.verify_with(&policy),
+            opaque(None).1,
             Err(crate::tls::PeerCheckError::NoVerificationTime)
         );
-        let mut client = peer;
-        client.role = crate::tls::config::PeerRole::Client(&now);
-        assert_eq!(client.verification_time(), Some(&now));
-        assert_eq!(client.server_name(), None);
-        assert_eq!(client.verification(), CertificateVerification::Chain);
-        assert!(
-            client.ocsp_response(crate::tls::OcspIndex(0)).is_none()
-                && client.stapled_crl().is_none()
-        );
     }
+    let sole = ServerEvidence::Sole {
+        name: None,
+        time: Some(&now),
+    };
+    let (peer, result) = check(server(sole));
+    assert_eq!(result, Err(crate::tls::PeerCheckError::MissingServerName));
+    assert_eq!((peer.server_name(), peer.name_exempt()), (None, false));
+
+    let (client, _) = check(PeerRole::Client(&now));
+    assert_eq!(client.verification_time(), Some(&now));
+    assert_eq!(client.server_name(), None);
+    assert_eq!(client.verification(), CertificateVerification::Chain);
+    assert!(
+        client.ocsp_response(crate::tls::OcspIndex(0)).is_none() && client.stapled_crl().is_none()
+    );
 }
 
 /// A configuration hands out only a policy it judges with itself.
@@ -482,7 +479,7 @@ fn a_handshake_applies_the_issuer_policy() {
     for v in [ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_2] {
         let server = || {
             server_builder(v, v, vec![leaf.clone()], key.clone())
-                .verification_time(now())
+                .dated(now())
                 .client_auth(
                     ClientAuth::new(ca.roots(), crate::tls::ClientAuthMode::Required).unwrap(),
                 )

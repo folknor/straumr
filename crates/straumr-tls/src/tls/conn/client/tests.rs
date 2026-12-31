@@ -531,7 +531,10 @@ fn chain_verification_without_a_clock_fails_closed() {
     };
     let verify_body = |time: Option<crate::x509::Time>, clock: bool, body: &[u8]| {
         let mut config = CompiledClient::trusting(roots());
-        config.options().verification_time = time;
+        if let Some(time) = time {
+            let options = config.options();
+            options.trust.change(|trust| trust.verification_time(time));
+        }
         config.options().clock = if clock {
             HandClock::dated(core::time::Duration::from_secs(VALID_FROM + 1))
         } else {
@@ -675,7 +678,7 @@ fn a_stapled_crl_is_taken_from_an_x509_leaf_that_was_asked() {
     ] {
         let mut rng = crate::test_util::drbg(b"crl-placement", b"nonce");
         let config = CompiledClient::trusting(RootCertStore::new())
-            .configure(|opts| opts.request_stapled_crl = asked);
+            .configure(|opts| opts.trust.change(|trust| trust.request_stapled_crl(asked)));
         let mut client = ClientConnection::new(config, host("h"), &mut rng).unwrap();
         client.await_certificate();
         let raw = message(hs_type::CERTIFICATE, &certificate(2, at));
@@ -779,7 +782,7 @@ fn every_extension_of_a_server_certificate_is_judged() {
         let mut rng = crate::test_util::drbg(b"certificate-extensions", b"nonce");
         // Without a CA to trust it would not ask for OCSP responses.
         let config = CompiledClient::trusting(RootCertStore::new()).configure(|opts| {
-            opts.verification = crate::tls::trust::VerificationPlan::Unchecked { extra: None }
+            opts.trust = crate::tls::Trust::dangerously_accept_invalid_certificates();
         });
         let mut client = ClientConnection::new(config, host("h"), &mut rng).unwrap();
         client.await_certificate();

@@ -25,9 +25,9 @@ use straumr_pki::{IssuerPolicy, RootCertStore};
 use straumr_tls::{
     tls,
     tls::{
-        ClientAuth, ClientConfig, ClientPolicy, ClientTargetBuilder, Connection, HandshakeSigner,
-        NamedGroup, ProtocolVersion, ServerConfig, ServerConfigBuilder, ServerPolicy, SigningKey,
-        SupportedCipherSuite, Trust,
+        CertificateVerifier, ClientAuth, ClientConfig, ClientPolicy, ClientTargetBuilder,
+        Connection, HandshakeSigner, NamedGroup, ProtocolVersion, RootTrust, ServerConfig,
+        ServerConfigBuilder, ServerPolicy, SigningKey, SupportedCipherSuite,
     },
 };
 
@@ -149,6 +149,8 @@ struct Options<'a> {
     suites: &'a [SupportedCipherSuite],
     group: Option<NamedGroup>,
     client_auth: bool,
+    /// Beside the roots by which the end that is configured judges its peer.
+    verifier: Option<Arc<dyn CertificateVerifier>>,
 }
 
 /// `more` has the last word on the builder.
@@ -166,11 +168,12 @@ fn client_config(
     if let Some(group) = options.group {
         policy = policy.first_shares(&[group]);
     }
-    let mut builder = ClientConfig::builder(
-        policy,
-        Trust::roots(identity.server.roots.clone()).map_err(|e| format!("roots: {e:?}"))?,
-    )
-    .server_name("localhost");
+    let mut trust =
+        RootTrust::new(identity.server.roots.clone()).map_err(|e| format!("roots: {e:?}"))?;
+    if let Some(verifier) = &options.verifier {
+        trust = trust.certificate_verifier(Arc::clone(verifier));
+    }
+    let mut builder = ClientConfig::builder(policy, trust).server_name("localhost");
     if options.client_auth
         && let Some(client) = &identity.client
     {
@@ -199,13 +202,17 @@ fn server_config(
     if options.client_auth
         && let Some(client) = &identity.client
     {
-        builder = builder.client_auth(
-            ClientAuth::new(
-                client.roots.clone(),
-                straumr_tls::tls::ClientAuthMode::Required,
-            )
-            .map_err(|e| format!("roots: {e:?}"))?,
-        );
+        let mut auth = ClientAuth::new(
+            client.roots.clone(),
+            straumr_tls::tls::ClientAuthMode::Required,
+        )
+        .map_err(|e| format!("roots: {e:?}"))?;
+        if let Some(verifier) = &options.verifier {
+            auth = auth.certificate_verifier(Arc::clone(verifier));
+        }
+        builder = builder.client_auth(auth);
+    } else if options.verifier.is_some() {
+        return Err("a server has nobody to verify without client-auth".to_owned());
     }
     more(builder)
         .build()

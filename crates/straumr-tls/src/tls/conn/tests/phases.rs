@@ -14,7 +14,7 @@ fn mutual12(seed: &[u8]) -> (ClientConnection12, ServerConnection12<FixtureDrbg<
     roots.add_der(server_cert).unwrap();
     server_roots.add_der(client_cert.clone()).unwrap();
     let server_config = server_config.configure(|opts| {
-        opts.verification_time = Some(fixture_time());
+        opts.date(fixture_time());
         opts.client_auth =
             Some(ClientAuth::new(server_roots, crate::tls::ClientAuthMode::Required).unwrap());
     });
@@ -78,7 +78,7 @@ fn mutual13(seed: &[u8]) -> (ClientConnection, ServerConnection<FixtureDrbg<Sha2
     roots.add_der(server_cert).unwrap();
     server_roots.add_der(client_cert.clone()).unwrap();
     let server_config = server_config.configure(|opts| {
-        opts.verification_time = Some(fixture_time());
+        opts.date(fixture_time());
         opts.client_auth =
             Some(ClientAuth::new(server_roots, crate::tls::ClientAuthMode::Required).unwrap());
     });

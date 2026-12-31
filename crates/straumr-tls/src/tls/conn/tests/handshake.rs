@@ -276,7 +276,7 @@ fn tls12_client_presents_no_certificate_the_request_does_not_admit() {
                 );
             })
             .judging(rsa_only())
-            .configure(|opts| opts.verification_time = Some(fixture_time()));
+            .configure(|opts| opts.date(fixture_time()));
         let cc =
             EngineIdentity::with_ecdsa(alloc::vec![client_cert_der.clone()], client_key.clone());
         let client_cfg = client_config12(roots)

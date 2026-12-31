@@ -80,7 +80,10 @@ impl<C> ServerSetup<C> {
         let common = shared(self.active()?);
         *self = Self::Established {
             _clock: std::sync::Arc::clone(&common.clock),
-            _verifier: common.peer_verifier.clone(),
+            _verifier: common
+                .client_auth
+                .as_ref()
+                .and_then(|auth| auth.anchored.verifier.clone()),
             _log: common.key_log.clone(),
         };
         Ok(())

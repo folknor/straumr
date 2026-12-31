@@ -234,7 +234,7 @@ impl Connection {
             broker: engines.broker(),
             signer_entropy: ConfigRng::new(&engines.common.rng),
             received: 0,
-            blocks: engines.common.verification.blocks(),
+            blocks: engines.common.trust.auth().blocks(),
             signed: false,
         })
     }
@@ -259,15 +259,14 @@ impl Connection {
         received: usize,
     ) -> Self {
         let engines = &config.engines;
-        // A client is only judged if it is asked for a certificate.
-        let verifier = engines.common.peer_verifier.as_ref();
+        let judge = engines.common.client_auth.as_ref();
         let engine = Box::new(start);
         Connection {
             session: Session::new(engine),
             broker: engines.broker.clone(),
             signer_entropy: ConfigRng::new(&engines.common.rng),
             received,
-            blocks: verifier.is_some_and(|v| v.blocks()),
+            blocks: judge.is_some_and(|auth| auth.anchored.blocks()),
             signed: false,
         }
     }

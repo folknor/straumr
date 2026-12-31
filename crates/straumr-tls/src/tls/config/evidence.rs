@@ -1,4 +1,5 @@
-use super::*;
+use crate::x509::Time;
+use straumr_pki::ExpectedName;
 
 /// A peer check either lacks a required input or refuses the certificate.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -50,9 +51,11 @@ impl From<PeerCheckError> for crate::tls::VerifierError {
 }
 
 /// A caller-supplied peer-certificate check, installed via
-/// `certificate_verifier` of the builders. A client asks it about every server, after the
+/// `certificate_verifier` of [`RootTrust`](crate::tls::RootTrust) and
+/// [`ClientAuth`](crate::tls::ClientAuth), or in place of the built-in checks with
+/// [`Trust::platform_verifier`](crate::tls::Trust::platform_verifier) or [`SoleVerifier`](crate::tls::SoleVerifier). A client asks it about every server, after the
 /// built-in verification or in place of it where that is off. A server asks it about the
-/// clients that [`ServerConfigBuilder::client_auth`] accepted. It is not asked if there is no
+/// clients that [`ServerConfigBuilder::client_auth`](crate::tls::ServerConfigBuilder::client_auth) accepted. It is not asked if there is no
 /// certificate.
 ///
 /// Either answer but `Ok` ends the handshake, and the peer receives a fatal
@@ -66,7 +69,7 @@ impl From<PeerCheckError> for crate::tls::VerifierError {
 ///
 /// The verifier can only reject: a chain the built-in verification refused
 /// fails before it is called (with that failure's own alert), so it cannot
-/// override a rejection. Use [`Trust::platform_verifier`] to delegate server trust.
+/// override a rejection. Use [`Trust::platform_verifier`](crate::tls::Trust::platform_verifier) to delegate server trust.
 ///
 /// [`VerifierError::Refused`]: crate::tls::VerifierError::Refused
 /// [`VerifierError::Unavailable`]: crate::tls::VerifierError::Unavailable
@@ -107,7 +110,7 @@ pub enum CertificateVerification {
     /// The built-in verification accepted the chain (trust anchor, validity,
     /// revocation), and no name was compared: the chain is a client's, or
     /// the configuration
-    /// [accepts any name](Trust::dangerously_accept_invalid_hostnames).
+    /// [accepts any name](crate::tls::Trust::dangerously_accept_invalid_hostnames).
     Chain,
     /// The built-in verification accepted the chain, and the certificate is
     /// for the server name.
@@ -147,15 +150,44 @@ pub enum PeerKind {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum PeerRole<'a> {
     Client(&'a Time),
-    Server(ServerEvidence<'a>),
+    Server {
+        evidence: ServerEvidence<'a>,
+        crl: Option<&'a [u8]>,
+    },
 }
+/// What a verifier of the caller's can be told about a server, by what it was asked for.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct ServerEvidence<'a> {
-    pub(crate) name: Option<&'a crate::tls::ReferenceName>,
-    pub(crate) check: NameCheck,
-    pub(crate) verification: CertificateVerification,
-    pub(crate) crl: Option<&'a [u8]>,
-    pub(crate) time: Option<&'a Time>,
+pub(crate) enum ServerEvidence<'a> {
+    /// After the built-in checks, which have had a name and a time.
+    Builtin {
+        name: ExpectedName<'a>,
+        time: &'a Time,
+    },
+    /// In place of the path check. What to do without a time is for the verifier to say.
+    Opaque {
+        name: ExpectedName<'a>,
+        time: Option<&'a Time>,
+    },
+    /// The only check there is, so there is no exemption for it to pass over.
+    Sole {
+        name: Option<&'a crate::tls::ReferenceName>,
+        time: Option<&'a Time>,
+    },
+}
+impl<'a> ServerEvidence<'a> {
+    /// The server to judge for.
+    fn expected(self) -> Option<ExpectedName<'a>> {
+        match self {
+            Self::Builtin { name, .. } | Self::Opaque { name, .. } => Some(name),
+            Self::Sole { name, .. } => name.map(ExpectedName::Required),
+        }
+    }
+    fn time(self) -> Option<&'a Time> {
+        match self {
+            Self::Builtin { time, .. } => Some(time),
+            Self::Opaque { time, .. } | Self::Sole { time, .. } => time,
+        }
+    }
 }
 
 impl<'a> PeerCertificates<'a> {
@@ -169,7 +201,7 @@ impl<'a> PeerCertificates<'a> {
     pub fn server_name(&self) -> Option<&'a crate::tls::ReferenceName> {
         match self.role {
             PeerRole::Client(_) => None,
-            PeerRole::Server(server) => server.name,
+            PeerRole::Server { evidence, .. } => evidence.expected().map(ExpectedName::name),
         }
     }
 
@@ -177,31 +209,38 @@ impl<'a> PeerCertificates<'a> {
     pub fn verification(&self) -> CertificateVerification {
         match self.role {
             PeerRole::Client(_) => CertificateVerification::Chain,
-            PeerRole::Server(server) => server.verification,
+            PeerRole::Server { evidence, .. } => match evidence {
+                ServerEvidence::Builtin { name, .. } if name.exempt() => {
+                    CertificateVerification::Chain
+                }
+                ServerEvidence::Builtin { .. } => CertificateVerification::ChainAndName,
+                ServerEvidence::Opaque { .. } | ServerEvidence::Sole { .. } => {
+                    CertificateVerification::Unchecked
+                }
+            },
         }
     }
 
     /// The configuration
-    /// [accepts a certificate for another name](Trust::dangerously_accept_invalid_hostnames).
+    /// [accepts a certificate for another name](crate::tls::Trust::dangerously_accept_invalid_hostnames).
     /// A verifier that compares the name itself should then not refuse for
     /// that, and only for that. A request, not a finding: it says nothing
     /// about whether the name matches. Always `false` for client
     /// certificates and with verification disabled.
     pub fn name_exempt(&self) -> bool {
-        matches!(self.role, PeerRole::Server(server) if server.check==NameCheck::Exempt)
+        match self.role {
+            PeerRole::Client(_) => false,
+            PeerRole::Server { evidence, .. } => {
+                evidence.expected().is_some_and(ExpectedName::exempt)
+            }
+        }
     }
 
     /// The purpose of the certificate presented by the peer.
     pub fn kind(&self) -> PeerKind {
         match self.role {
             PeerRole::Client(_) => PeerKind::Client,
-            PeerRole::Server(_) => PeerKind::Server,
-        }
-    }
-    pub(crate) fn server(&self) -> Option<ServerEvidence<'a>> {
-        match self.role {
-            PeerRole::Client(_) => None,
-            PeerRole::Server(server) => Some(server),
+            PeerRole::Server { .. } => PeerKind::Server,
         }
     }
 
@@ -215,23 +254,28 @@ impl<'a> PeerCertificates<'a> {
     /// certificate, but does not judge one on a certificate that the path to a
     /// trust anchor did not need.
     pub fn ocsp_response(&self, index: crate::tls::OcspIndex) -> Option<&'a [u8]> {
-        self.server()?;
-        self.chain.ocsp_response(index)
+        match self.role {
+            PeerRole::Client(_) => None,
+            PeerRole::Server { .. } => self.chain.ocsp_response(index),
+        }
     }
 
     /// The DER CRL the server stapled at this client's
-    /// [request](ClientConfigBuilder::request_stapled_crl), as it came. It says
+    /// [request](crate::tls::RootTrust::request_stapled_crl), as it came. It says
     /// that one was sent and no more: not that it is signed, current or about
     /// any certificate of the chain, whatever
     /// [`verification`](Self::verification()) says. `None` when the server
     /// stapled none and on the server role.
     pub fn stapled_crl(&self) -> Option<&'a [u8]> {
-        self.server()?.crl
+        match self.role {
+            PeerRole::Client(_) => None,
+            PeerRole::Server { crl, .. } => crl,
+        }
     }
 
     /// The time the chain is to be valid at:
-    /// [`ClientConfigBuilder::verification_time`] when pinned, else a reading of
-    /// [`ClientConfigBuilder::clock`]. It is the reading the built-in verification
+    /// the one that the trust [fixes](crate::tls::RootTrust::verification_time), else a reading of
+    /// [`ClientConfigBuilder::clock`](crate::tls::ClientConfigBuilder::clock). It is the reading the built-in verification
     /// used, and a verifier checks validity at this time, not at a clock of
     /// its own.
     ///
@@ -243,7 +287,7 @@ impl<'a> PeerCertificates<'a> {
     pub fn verification_time(&self) -> Option<&'a Time> {
         match self.role {
             PeerRole::Client(time) => Some(time),
-            PeerRole::Server(server) => server.time,
+            PeerRole::Server { evidence, .. } => evidence.time(),
         }
     }
 
@@ -260,7 +304,7 @@ impl<'a> PeerCertificates<'a> {
     ///
     /// The name is left out only where the handshake's own configuration
     /// [exempts it](Self::name_exempt()). Disabling verification does not, so
-    /// under [`Trust::dangerously_accept_invalid_certificates`] this
+    /// under [`Trust::dangerously_accept_invalid_certificates`](crate::tls::Trust::dangerously_accept_invalid_certificates) this
     /// compares it.
     ///
     /// For a server the name and verification time must both be available.
@@ -288,13 +332,14 @@ impl<'a> PeerCertificates<'a> {
             PeerRole::Client(time) => trust
                 .client(self.chain, time, self.judgement)
                 .map(|checked| checked.path()),
-            PeerRole::Server(server) => trust
+            PeerRole::Server { evidence, crl } => trust
                 .server(
                     self.chain,
-                    server.crl,
-                    server.name.ok_or(PeerCheckError::MissingServerName)?,
-                    server.check,
-                    server.time.ok_or(PeerCheckError::NoVerificationTime)?,
+                    crl,
+                    evidence
+                        .expected()
+                        .ok_or(PeerCheckError::MissingServerName)?,
+                    evidence.time().ok_or(PeerCheckError::NoVerificationTime)?,
                     self.judgement,
                 )
                 .map(|checked| checked.path()),

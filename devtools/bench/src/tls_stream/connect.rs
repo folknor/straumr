@@ -116,6 +116,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         suites: &[SUITE],
         group: Some(GROUP),
         client_auth,
+        verifier: None,
     };
     // One that is not measured, so that the first is no different from the rest.
     let warm = Slot::new(&identity, &options, setup, 1, &Arc::new(Checks::new()))?;
@@ -441,25 +442,23 @@ impl Ends {
             (Some(signer), Some(party)) => Some(party.with_signer(signer)?),
             _ => None,
         };
+        let judging = Options {
+            verifier,
+            ..*options
+        };
         Ok(if client {
-            let own = client_config(identity, options, |mut builder| {
+            let own = client_config(identity, &judging, |mut builder| {
                 if let Some(signing) = signing {
                     builder = builder.identity(signing);
-                }
-                if let Some(verifier) = verifier {
-                    builder = builder.certificate_verifier(verifier);
                 }
                 builder
             })?;
             let peer = server_config(identity, options, |builder| builder)?;
             Self::Client { own, peer }
         } else {
-            let own = server_config(identity, options, |mut builder| {
+            let own = server_config(identity, &judging, |mut builder| {
                 if let Some(signing) = signing {
                     builder = builder.identity(signing);
-                }
-                if let Some(verifier) = verifier {
-                    builder = builder.certificate_verifier(verifier);
                 }
                 builder
             })?;

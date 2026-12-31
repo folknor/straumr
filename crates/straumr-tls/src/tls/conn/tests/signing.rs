@@ -37,7 +37,7 @@ fn tls12_p384_identities_both_ends() {
             crate::tls::ClientAuth::new(server_roots, crate::tls::ClientAuthMode::Required)
                 .unwrap(),
         );
-        opts.verification_time = Some(fixture_time());
+        opts.date(fixture_time());
     });
     let identity = EngineIdentity::with_ecdsa(alloc::vec![client_cert_der], client_key);
     let client_cfg = client_config12(roots)
@@ -110,7 +110,7 @@ fn tls12_server_polices_the_certificate_verify_scheme() {
                         .unwrap(),
                 );
             })
-            .configure(|opts| opts.verification_time = Some(fixture_time()));
+            .configure(|opts| opts.date(fixture_time()));
         let cc = EngineIdentity::with_ecdsa(alloc::vec![client_cert_der], client_key);
         let client_cfg = client_config12(roots)
             .configure(|opts| opts.identity = Some(alloc::sync::Arc::new(cc)));
@@ -248,7 +248,7 @@ fn tls12_tells_a_broken_message_from_a_broken_signature() {
                     crate::tls::ClientAuth::new(server_roots, crate::tls::ClientAuthMode::Required)
                         .unwrap(),
                 );
-                opts.verification_time = Some(fixture_time());
+                opts.date(fixture_time());
             });
             let identity = EngineIdentity::with_ecdsa(alloc::vec![client_cert_der], client_key);
             let client_config = client_config12(roots)

@@ -21,7 +21,7 @@ fn judge_both(
     let now = wall();
     // The name is not checked here, exempt or not.
     let with_status = sent.with_responses(ocsp);
-    let peer = peer(&with_status, &name, true, Some(&now));
+    let peer = peer(&with_status, &name, true, &now);
     let policy = crate::signature_registry::SignaturePolicy::modern();
     let rules = crate::pki::ChainRules::new(policy, Some(issuers.clone())).unwrap();
     let judge = |accepted| super::judge(&server(&peer), &accepted, &rules);
@@ -67,7 +67,7 @@ fn platform_pins_and_self_signed_refusals_read_the_leaf_once() {
         let verifier = Machine::new(Pin, extras);
         let before = STRICT_READS.get();
         let result = verifier
-            .prepare(peer(&chain, &name, true, Some(&now)), &rules)
+            .prepare(peer(&chain, &name, true, &now), &rules)
             .unwrap()
             .verify();
         assert_eq!(STRICT_READS.get() - before, 1);
@@ -114,11 +114,7 @@ fn a_peer_intermediate_is_read_in_full_below_a_supplied_root_alone() {
             } else {
                 PlatformPath::Machine(vec![path])
             };
-            super::judge(
-                &server(&peer(&sent, &name, true, Some(&now))),
-                &accepted,
-                &any,
-            )
+            super::judge(&server(&peer(&sent, &name, true, &now)), &accepted, &any)
         };
         let machine = judge(2, &[], false);
         // A revocation is found whatever else is wrong with the issuer.
@@ -200,7 +196,7 @@ fn an_intermediate_has_a_key_that_can_be_read() {
     for (sent, position) in [(2, Some(crate::ChainIndex(1))), (1, None)] {
         let sent = crate::CertChain::new(path[..sent].to_vec()).unwrap();
         let said = super::judge(
-            &server(&peer(&sent, &name, true, Some(&now))),
+            &server(&peer(&sent, &name, true, &now)),
             &PlatformPath::Machine(vec![path.to_vec()]),
             &crate::pki::ChainRules::implicit(crate::signature_registry::SignaturePolicy::modern()),
         );
@@ -354,7 +350,7 @@ fn a_supplied_root_needs_a_path() {
     let (leaf, middle, root) = (&leaf, &pki.middle, &pki.root);
     let judge = |path: &[&Certificate]| {
         super::judge(
-            &server(&peer(&sent, &name, false, Some(&now))),
+            &server(&peer(&sent, &name, false, &now)),
             &PlatformPath::Supplied {
                 path: path.iter().map(|c| c.to_der().to_vec()).collect(),
                 anchor: &extra.anchor,

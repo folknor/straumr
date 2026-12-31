@@ -90,7 +90,7 @@ pub(super) fn verifying_client(
     ClientConfig::builder(ClientPolicy::public(), Trust::roots(roots).unwrap())
         .policy(|p| p.between(min, max))
         .server_name(HOST)
-        .verification_time(now())
+        .dated(now())
 }
 
 /// Client builder for `min..=max` with verification off.
@@ -178,7 +178,7 @@ fn min_rsa_key_bits_applies_to_client_certificates() {
                 )
                 .unwrap(),
             )
-            .verification_time(now());
+            .dated(now());
             if relax {
                 b = b.policy(|p| p.with_rsa_from(1024));
             }

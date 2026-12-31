@@ -24,21 +24,14 @@ use super::{
     ChainRules, CrlStore, IssuerPolicy, Judgement,
     search::{ChainPurpose, Verifier},
 };
-use crate::NameCheck;
 use crate::pki::profile::CaRole;
 use crate::signature_registry::{SignaturePolicy, Use};
 use crate::x509::cert::{AdmissionError, PeerError, PeerRole, ValidityCheck};
 use crate::x509::cert::{CertFields, CertificateRef};
 use crate::x509::{CaStatus, KeyUsageBit, Time};
-use crate::{CertificateError, ReferenceName};
+use crate::{CertificateError, ExpectedName, ReferenceName};
 use alloc::vec::Vec;
 use straumr_crypto::keys::AnyPublicKey;
-
-#[derive(Clone, Copy)]
-pub(crate) enum ServerIdentityCheck<'a> {
-    PathOnly,
-    Named(&'a ReferenceName, NameCheck),
-}
 
 /// What a chain is checked against.
 #[derive(Clone, Copy)]
@@ -86,8 +79,8 @@ impl<'a> Trust<'a> {
 }
 
 /// Validates a server's chain for [`ChainPurpose::Server`] with the OCSP
-/// responses stapled to it and matches its leaf against `name` unless `check`
-/// exempts it, all at `time`: the one sequence live handshakes and a
+/// responses stapled to it and matches its leaf against `name` if there is
+/// one to compare, all at `time`: the one sequence live handshakes and a
 /// verifier's own policy share. Returns the leaf key.
 ///
 /// Every response on a certificate of the path has to vouch for it, on an
@@ -108,7 +101,7 @@ pub(crate) fn verify_server(
     trust: &Trust<'_>,
     sent: &super::Presentation<'_>,
     crl: Option<&[u8]>,
-    identity: ServerIdentityCheck<'_>,
+    name: Option<&ReferenceName>,
     time: &Time,
     judgement: Judgement,
 ) -> Result<(AnyPublicKey, VerifiedPath), Fault> {
@@ -120,9 +113,8 @@ pub(crate) fn verify_server(
     let path = Verifier::of(trust, time, ChainPurpose::Server, judgement)
         .with_stapled_crl(crl.as_ref())
         .presented(sent)?;
-    match identity {
-        ServerIdentityCheck::Named(name, NameCheck::Required) => path.verify_hostname(name)?,
-        ServerIdentityCheck::Named(_, NameCheck::Exempt) | ServerIdentityCheck::PathOnly => {}
+    if let Some(name) = name {
+        path.verify_hostname(name)?;
     }
     if let Some(refusal) = unreadable {
         return Err(Fault::from(CertificateReason::StapledCrl(refusal)));
@@ -309,13 +301,12 @@ impl From<Option<&super::store::TrustAnchor>> for LeafSource {
         }
     }
 }
-/// What TLS checks of a leaf before it asks a platform verifier. `check`
-/// decides about the name alone, and `supplied` says that the caller gave the
+/// What TLS checks of a leaf before it asks a platform verifier. The
+/// exemption is from the name alone, and `supplied` says that the caller gave the
 /// verifier this very certificate as a root.
 pub(crate) fn platform_leaf<'a>(
     der: &'a [u8],
-    name: &ReferenceName,
-    check: NameCheck,
+    name: ExpectedName<'_>,
     supplied: LeafSource,
     policy: &SignaturePolicy,
 ) -> Result<JudgedLeaf<'a>, CertificateError> {
@@ -325,7 +316,7 @@ pub(crate) fn platform_leaf<'a>(
     if leaf.kind == LeafKind::ExactAnchor && supplied == LeafSource::Peer {
         return Err(at_leaf(CertificateReason::ExactAnchorRequired));
     }
-    if check == NameCheck::Required {
+    if let Some(name) = name.compared() {
         crate::pki::identity::verify_hostname(&leaf.parsed.fields.san, name)?;
     }
     Ok(leaf)
@@ -452,14 +443,12 @@ impl CertificatePolicy {
         &self,
         chain: &[Vec<u8>],
         time: &Time,
-        identity: ServerIdentityCheck<'_>,
+        name: Option<&ReferenceName>,
     ) -> Result<VerifiedPath, CertificateError> {
         let judgement = Judgement::begin();
         judgement.certificate(
             super::Presentation::bare(chain)
-                .and_then(|sent| {
-                    verify_server(&self.trust(), &sent, None, identity, time, judgement)
-                })
+                .and_then(|sent| verify_server(&self.trust(), &sent, None, name, time, judgement))
                 .map(|(_, path)| path),
         )
     }
@@ -472,11 +461,7 @@ impl CertificatePolicy {
         name: &ReferenceName,
         time: &Time,
     ) -> Result<VerifiedPath, CertificateError> {
-        self.judge_server(
-            chain,
-            time,
-            ServerIdentityCheck::Named(name, NameCheck::Required),
-        )
+        self.judge_server(chain, time, Some(name))
     }
 
     /// Checks a leaf-first server chain at `time` without a service identity.
@@ -487,7 +472,7 @@ impl CertificatePolicy {
         chain: &[Vec<u8>],
         time: &Time,
     ) -> Result<VerifiedPath, CertificateError> {
-        self.judge_server(chain, time, ServerIdentityCheck::PathOnly)
+        self.judge_server(chain, time, None)
     }
 
     /// Checks a leaf-first chain for the TLS client purpose at `time`. The
