@@ -803,11 +803,9 @@ impl<E: Engine> Session<E> {
     }
     /// The response is over, with its head if that is all there was.
     fn complete(&mut self, key: E::Key, head: Option<Head>, excess: bool) -> Result<()> {
-        match self
-            .wire
-            .serial()
-            .map_or(Ok(None), |(_, wire)| wire.response_end(excess))
-        {
+        match self.wire.serial().map_or(Ok(None), |(_, wire)| {
+            wire.response_end(head.is_some(), excess)
+        }) {
             Ok(reason) => {
                 if let Some(reason) = reason {
                     self.cap.drain(reason);

@@ -235,7 +235,16 @@ impl H1Engine {
         self.reused = reused;
     }
 
-    pub(super) fn response_end(&mut self, excess: bool) -> Result<Option<Retirement>> {
+    pub(super) fn response_end(
+        &mut self,
+        at_head: bool,
+        excess: bool,
+    ) -> Result<Option<Retirement>> {
+        // A body event borrows the connection for the caller of poll. Consume
+        // a head-only response here, after that borrow, before checking reuse.
+        if at_head && !self.conn.finish_empty_response() {
+            return Err(Error::invariant());
+        }
         // The core may take less than it is offered, so what it holds is not
         // always all that has arrived.
         if excess || !self.conn.remaining_input().is_empty() {
@@ -422,7 +431,8 @@ impl Engine for H1Engine {
                 ExchangeEvent::Head {
                     status,
                     headers,
-                    end: self.conn.finish_empty_response(),
+                    end: r.framing() == h1::BodyFraming::None
+                        && !matches!(r.persistence(), h1::Persistence::HandOff(_)),
                 }
             }
             h1::ClientEvent::Body(bytes) => ExchangeEvent::Data { bytes, end: false },
@@ -688,7 +698,7 @@ mod tests {
                     wire.poll(false, now, &mut |()| {}).unwrap(),
                     Step::Exchange((), ExchangeEvent::Head { end: true, .. })
                 ));
-                assert!(wire.response_end(false).unwrap().is_none());
+                assert!(wire.response_end(true, false).unwrap().is_none());
             }
             let holders = 1 + usize::from(end == End::Waits);
             assert_eq!(Arc::strong_count(&held), holders, "{end:?}");
@@ -737,7 +747,7 @@ mod tests {
                 wire.poll(false, now, &mut |()| {}).unwrap(),
                 Step::Exchange((), ExchangeEvent::Head { end: true, .. })
             ));
-            assert!(wire.response_end(false).unwrap().is_none());
+            assert!(wire.response_end(true, false).unwrap().is_none());
 
             wire.begin(&request, &host).unwrap();
             wire.committed(true);
@@ -782,7 +792,7 @@ mod tests {
                     Step::Exchange((), ExchangeEvent::End)
                 ));
             }
-            assert!(wire.response_end(false).unwrap().is_none());
+            assert!(wire.response_end(size == 0, false).unwrap().is_none());
             assert_eq!(wire.conn.into_buffer().capacity(), 0);
         }
     }
