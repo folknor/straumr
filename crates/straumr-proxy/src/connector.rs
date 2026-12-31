@@ -768,11 +768,10 @@ impl ProxyConnector {
         &self,
         target: &Target,
     ) -> std::result::Result<BlockingTunnel, ConnectError> {
-        self.resolver
-            .check_blocking()
-            .map_err(ConnectError::lookup)?;
-        if let Some(clock) = &self.clock {
-            crate::work::check_blocking(clock.as_ref()).map_err(ConnectError::lookup)?;
+        let own = self.clock.as_deref().map(crate::work::check_blocking);
+        if let Err(error) = self.resolver.check_blocking().and(own.unwrap_or(Ok(()))) {
+            let error = SelectionFailure::Lookup(error).report(None);
+            return self.report(target, Err(error));
         }
         // A losing route may own the next lookup permit or root load. Let the
         // search drop every such claim before a synchronous logger can join it.
@@ -1012,6 +1011,42 @@ mod tests {
                 io::ErrorKind::PermissionDenied
             );
         }
+    }
+
+    #[test]
+    fn a_clock_that_blocking_code_cannot_use_is_told_to_the_observer() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        struct OfRuntime(straumr_time::TimeSource<Instant>);
+        // own clock: it has a runtime's base, and nobody may wait by it.
+        impl Clock for OfRuntime {
+            fn base(&self) -> straumr_time::TimeBase {
+                self.0.base()
+            }
+            fn now(&self) -> Instant {
+                *self.0
+            }
+            fn sleep_until(&self, _: Instant) -> straumr_time::Sleep {
+                panic!("a wait by the clock of a runtime")
+            }
+        }
+        let clock = Arc::new(OfRuntime(straumr_time::TimeSource::runtime(
+            crate::testing::monotonic_now(),
+        )));
+        let heard = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&heard);
+        let connector =
+            ProxyConnector::new_with_clock(Resolver::direct(), clock).on_failure(move |_, e| {
+                assert!(matches!(
+                    e.error(),
+                    ConnectFailure::Lookup(crate::LookupError::Unsupported(
+                        crate::UnsupportedFeature::BlockingClock
+                    ))
+                ));
+                count.fetch_add(1, SeqCst);
+            });
+        let target = Target::parse("http://o.example/").unwrap();
+        assert!(connector.connect_blocking(&target).is_err());
+        assert_eq!(heard.load(SeqCst), 1);
     }
 
     #[test]

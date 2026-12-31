@@ -945,7 +945,7 @@ of `straumr-http`, or `with_resolver`, `with_dns_pool`, `with_attempt_delay` and
   looks it up.
 - No resolver is asked about an address, `localhost` or a name below it.
 - A resolver's error decides about failover as that of the system does.
-  Only `LookupError::Missing` or an empty answer counts against the proxy.
+  Of `straumr_http::socket::LookupError`, only `Missing` or an empty answer counts against the proxy.
   `LookupError::Unknown` gives `DialError::UnknownName`. It can leave another
   route from the same list to try, without marking the proxy down.
   `LookupError::Local` and `TooMany` end the search. Use `Local` for a name
@@ -1056,7 +1056,7 @@ parts, and nothing begins beside a silent route.
   target is an IPv6 address, and with `socks4://` if the lookup of its name finds nothing but IPv6
   addresses. IPv4-mapped addresses count as IPv4. With `socks4a://` the proxy looks a name up, so a name is
   never a reason. The route is reported as any that failed, with
-  `UnsupportedFeature::Ipv6ThroughSocks4`, which is the error if no route is left.
+  `Incompatibility::Ipv6ThroughSocks4`, which is the error if no route is left.
 - **Failures that are final (no failover to a later route)**:
   - Any proxy refusal (`407`, non-2xx `CONNECT`, SOCKS refusal), malformed
     reply, or proxy TLS handshake/certificate failure (or any TLS failure after
@@ -1160,7 +1160,7 @@ When credentials are present and no `LoginProvider` claims the proxy (and the
 proxy has not already asked for Digest), Basic is sent preemptively with the
 first request. Credentials that Basic cannot encode (a `:` in the username or
 an ASCII control byte in user or password) are held back until challenged and
-fail with `InvalidInput::BasicCredentials` only if the proxy asks for Basic. On
+fail with `HandshakeInput::BasicCredentials` only if the proxy asks for Basic. On
 a plain `http://` proxy, Basic credentials cross the network in the clear.
 
 ### Digest
@@ -1192,7 +1192,7 @@ Supports RFC 7616 with `qop=auth` only, UTF-8 charset, and `SHA-256` /
   so the caller can retry on the next request: the HTTP client has serialized its head by then,
   and nothing can take it back.
 - A username that is not UTF-8 can only be sent hashed. If the challenge has no `userhash=true`, a tunnel and
-  a forwarded request fail at once with `InvalidInput::DigestCredentials`.
+  a forwarded request fail at once with `HandshakeInput::DigestCredentials`.
 
 ### Negotiate and NTLM
 

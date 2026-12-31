@@ -195,7 +195,7 @@ another route in the list to try, but never marks that proxy down.
 ## Errors, failover, and custom I/O
 
 `connect`, `connect_tokio`, `connect_blocking`, `check`, and `on_failure`
-report `ConnectError`, which carries the terminal `Error`, the `RouteTaken`
+report `ConnectError`, which carries the terminal `ConnectFailure`, the `RouteTaken`
 (without credentials), and as `others` the `FailedRoute`s that were tried beside it.
 `Display` describes one layer; `WithCauses` prints it with every cause behind it, though
 not with the `others`:

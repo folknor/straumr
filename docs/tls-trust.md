@@ -339,7 +339,7 @@ remains `(MIT OR Apache-2.0) AND MPL-2.0`.
   connection fails before dialling with `ErrorKind::TlsSetup`, and plain HTTP works.
 - **`straumr-proxy`:** a `ProxyConnector` from `new` or `shared` uses `TlsPolicy::default()`
   for both `https://` proxies and `HttpConnector` origins. Without roots, both
-  fail before dialling (`Error::ProxyTlsSetup` / `Error::OriginTlsSetup`, which
+  fail before dialling (`RouteError::ProxyTlsSetup` / `ConnectFailure::OriginTlsSetup`, which
   `HttpConnector` maps to `ErrorKind::TlsSetup`). Configure them together
   with `with_tls`, or separately with `with_proxy_tls` and `with_origin_tls`. Making an HTTP client checks the
   settings of the second, and those of the first if the resolver was given an
