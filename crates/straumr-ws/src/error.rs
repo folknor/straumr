@@ -77,9 +77,10 @@ impl fmt::Debug for Error {
 }
 
 /// Whether `e` says "not now" rather than "broken". A socket's read timeout
-/// is `WouldBlock` on Unix and `TimedOut` on Windows.
+/// is `WouldBlock` on Unix and `TimedOut` on Windows. A `TimedOut` of the system itself is a dead
+/// connection on Unix.
 pub(crate) fn is_timeout(e: &io::Error) -> bool {
-    straumr_time::terminal_timeout(e.kind()).is_some()
+    straumr_time::blocking_retry(e, straumr_time::Way::Read) == straumr_time::Retry::Input
 }
 
 /// Whether the stream says that the peer gave the reason, as a `TlsStream` does of an alert. That

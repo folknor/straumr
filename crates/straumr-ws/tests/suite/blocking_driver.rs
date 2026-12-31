@@ -465,6 +465,7 @@ fn test_blocking_read_of_a_dead_connection_is_no_timeout() {
         }
     }
     let code = if cfg!(target_os = "linux") { 110 } else { 60 };
+    assert!(!Error::from(io::Error::from_raw_os_error(code)).is_timeout());
     let stream = blocking::Untimed(Dead(false, code));
     let mut ws = WebSocket::from_upgraded(stream, &[], Connection::server());
     let error = ws.read().unwrap_err();

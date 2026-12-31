@@ -25,7 +25,7 @@
 //! runtime's tasks are counted until none is left, `stderr_tasks_left`. Such a
 //! task can also be one that waits for a process to end.
 
-use std::io::{ErrorKind, Read as _, Write as _};
+use std::io::{Read as _, Write as _};
 use std::net::TcpStream;
 use std::path::Path;
 use std::process::Command;
@@ -35,6 +35,7 @@ use straumr_bench::figure::field;
 
 use ::tokio::runtime::Handle;
 use straumr_sftp::{SessionOptions, SessionTimeout, Sftp, tokio};
+use straumr_time::{Retry, Way, blocking_retry};
 
 use super::open::{Driver, Holders, WORKER, runtime, say, sftp_server};
 use crate::common::{Args, Failure, Markers, Outcome, Phases, Report};
@@ -223,7 +224,7 @@ pub(super) fn holder(args: &mut Args) -> Outcome {
     set.map_err(|e| e.to_string())?;
     match socket.read(&mut [0]) {
         Ok(_) => Ok(()),
-        Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => Ok(()),
+        Err(e) if blocking_retry(&e, Way::Read) == Retry::Input => Ok(()),
         Err(e) => Err(e.to_string()),
     }
 }

@@ -7,6 +7,7 @@ use std::{
     io::{self, Read, Write},
     task::{Poll, ready},
 };
+use straumr_time::{Retry, Way, blocking_retry};
 
 /// Where a driver stopped. Only [`Open`](Self::Open) is a tunnel. Closed on
 /// purpose, as [`Step`] is: whoever drives has to deal with every one.
@@ -28,14 +29,6 @@ impl<W> std::fmt::Debug for Progress<W> {
             Self::Reconnect => "Reconnect",
         })
     }
-}
-
-/// What an I/O error interrupted.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum During {
-    Read,
-    /// A write or a flush.
-    Write,
 }
 
 /// What a driver does its I/O and its waiting with.
@@ -113,7 +106,7 @@ struct Plain<S>(S, Option<io::Error>);
 impl<S> Plain<S> {
     fn call<T>(
         &mut self,
-        during: During,
+        way: Way,
         mut op: impl FnMut(&mut S) -> io::Result<T>,
     ) -> Poll<Result<T>> {
         loop {
@@ -121,11 +114,7 @@ impl<S> Plain<S> {
                 Ok(value) => return Poll::Ready(Ok(value)),
                 Err(error) => error,
             };
-            if straumr_time::is_deferred(&error)
-                || error.kind() == io::ErrorKind::WouldBlock
-                || (during == During::Read
-                    && straumr_time::terminal_timeout(error.kind()).is_some())
-            {
+            if blocking_retry(&error, way) != Retry::Final {
                 self.1 = Some(error);
                 return Poll::Pending;
             }
@@ -137,13 +126,13 @@ impl<S> Plain<S> {
 }
 impl<S: Read + Write> Line<Error> for Plain<&mut S> {
     fn write(&mut self, bytes: &[u8], _: bool) -> Poll<Result<usize>> {
-        self.call(During::Write, |io| io.write(bytes))
+        self.call(Way::Write, |io| io.write(bytes))
     }
     fn flush(&mut self) -> Poll<Result<()>> {
-        self.call(During::Write, Write::flush)
+        self.call(Way::Write, Write::flush)
     }
     fn read(&mut self, buf: &mut [u8]) -> Poll<Result<usize>> {
-        self.call(During::Read, |io| io.read(buf))
+        self.call(Way::Read, |io| io.read(buf))
     }
     fn before_login(&mut self, _: &mut Handshake) -> Poll<Result<()>> {
         Poll::Ready(Ok(()))
@@ -162,7 +151,8 @@ impl<S: Read + Write> Line<Error> for Plain<&mut S> {
 /// [`TlsStream`](straumr_tls::TlsStream) does, and its `output_owed` tells whether it
 /// waits to write while it is read from. If the stream defers any of these operations
 /// ([`straumr_time::is_deferred`]), `drive` also returns [`Progress::NotReady`]. Resume
-/// on a later turn. Every other error except an interruption ends the handshake.
+/// on a later turn. Every other error except an interruption ends the handshake. On Unix that
+/// includes a `TimedOut` of the system itself, which has given the connection up.
 ///
 /// A call that is interrupted is made again at once, so the stream has to keep the time
 /// across that. A `TcpStream` with timeouts does not: signals that come more often put
@@ -250,8 +240,39 @@ fn other_errors_and_write_timeouts_still_end_the_handshake() {
     ] {
         let mut error = Some(error);
         assert!(matches!(
-            Plain((), None).call::<()>(During::Write, |_| Err(error.take().unwrap())),
+            Plain((), None).call::<()>(Way::Write, |_| Err(error.take().unwrap())),
             Poll::Ready(Err(Error::Io(_)))
         ));
     }
+}
+
+/// The system says so once, and then only that the input has ended.
+#[cfg(unix)]
+#[test]
+fn a_read_of_a_dead_connection_is_no_timeout() {
+    struct Dead(i32);
+    impl Write for Dead {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    impl Read for Dead {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::from_raw_os_error(self.0))
+        }
+    }
+    let code = if cfg!(target_os = "linux") { 110 } else { 60 };
+    let proxy = crate::Proxy::parse("http://p").unwrap();
+    let target = crate::Target::parse("https://o.x/").unwrap();
+    let mut handshake = Handshake::new(&proxy, &target).unwrap();
+    let ended = drive(&mut Dead(code), &mut handshake);
+    let Err(Error::Io(error)) = ended else {
+        panic!("{ended:?}")
+    };
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert_eq!(error.raw_os_error(), Some(code));
+    assert!(matches!(handshake.step(), Step::Failed));
 }

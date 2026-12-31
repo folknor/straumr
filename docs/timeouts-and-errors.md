@@ -842,7 +842,8 @@ How each crate separates its own time limits from a broken connection:
   a lookup timeout from running out of time between attempts.
   When driving a blocking handshake yourself, `Ok(Progress::NotReady(error))`
   means you can call `drive` again with the same stream and handshake.
-  It covers `WouldBlock`, a read that returned `TimedOut`, and a read, write or flush that the
+  It covers `WouldBlock`, a read that returned `TimedOut` (on Unix not one with a code of the
+  system, which is a dead connection), and a read, write or flush that the
   stream has put off (`straumr_time::is_deferred`), as a `TimedSocket` does after a full turn of
   interruptions. After the last of these, call `drive` on a later turn and not at once. A write or
   flush that returns `TimedOut` ends the handshake.

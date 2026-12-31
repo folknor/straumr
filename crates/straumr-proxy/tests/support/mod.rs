@@ -493,10 +493,9 @@ fn transfer(
             Err(error) => peers.record(write, &error),
         },
         Err(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
-            ) =>
+            if error.kind() == io::ErrorKind::Interrupted
+                || straumr_time::blocking_retry(&error, straumr_time::Way::Read)
+                    == straumr_time::Retry::Input =>
         {
             return true;
         }
