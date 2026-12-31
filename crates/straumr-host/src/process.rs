@@ -17,15 +17,14 @@
 //! None of this outlasts the program, nor does it work in the child of a `fork` without an
 //! `exec`, which has none of the threads.
 use crate::locks::{ArrivalsLock, MailLock};
+use crate::tuning::process::{PRODUCTION, Policy};
 use crate::{Event, NamedThread, ProcessOwner, ProcessStopOp};
 use std::{
     io,
     process::{Child, ExitStatus},
-    time::{Duration, Instant},
+    time::Instant,
 };
-use straumr_base::{Signal, panics::contain};
-
-use crate::tuning::process::{PRODUCTION, Policy};
+use straumr_base::{Signal, panics::contain, time::Backoff};
 
 /// Role reported on failure to start the process reaper.
 pub const REAPER_ROLE: &str = crate::ThreadRole::Reaper.name();
@@ -135,7 +134,7 @@ pub mod output;
 mod supervised;
 pub use supervised::{Cancellation, End, Streams, Supervised, cancellation};
 mod watch;
-pub use watch::{Backoff, Next, ProcessEnd, WatchFallback, blocking};
+pub use watch::{LIVE_POLL_MAX, Next, ProcessEnd, WatchFallback, blocking};
 #[cfg(feature = "tokio-process")]
 pub use watch::{asked, settled};
 
@@ -176,7 +175,7 @@ struct Waiting<P> {
     pending_kill: bool,
     refused: Option<io::ErrorKind>,
     reported: Option<io::ErrorKind>,
-    pause: Duration,
+    pauses: Backoff,
     next: Instant,
 }
 
@@ -619,7 +618,7 @@ mod tests {
             pending_kill: false,
             refused: None,
             reported: None,
-            pause: PRODUCTION.first,
+            pauses: PRODUCTION.pauses(),
             next: asked,
         }
     }
@@ -845,7 +844,7 @@ mod tests {
     fn what_finds_no_thread_is_told_later_and_the_first_and_last_stay() {
         static DESK: Desk<Script> = Desk::new(Policy {
             capacity: 4,
-            reporter_retry: Duration::from_secs(2),
+            reporter_retry: std::time::Duration::from_secs(2),
             ..PRODUCTION
         });
         // real-time: only a place to count from.
@@ -916,7 +915,7 @@ mod tests {
     #[cfg(feature = "observer")]
     fn nobody_waits_for_the_observer_to_be_reaped() {
         static DESK: Desk<Stuck> = Desk::new(Policy {
-            warn: Duration::from_millis(50),
+            warn: std::time::Duration::from_millis(50),
             ..PRODUCTION
         });
         static CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -970,7 +969,7 @@ mod tests {
 
 #[test]
 fn settings_process_docs() {
-    assert_eq!(PRODUCTION.warn, Duration::from_secs(5));
+    assert_eq!(PRODUCTION.warn, std::time::Duration::from_secs(5));
     for source in [
         include_str!("telemetry.rs"),
         include_str!("../../../docs/timeouts-and-errors.md"),

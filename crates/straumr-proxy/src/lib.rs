@@ -86,14 +86,14 @@ pub use crate::tls::{TlsPeer, TlsPolicy, TlsStream};
 pub use straumr_base::WithCauses;
 /// For `entropy::EntropySource`, which [`ProxyConnector::with_entropy`] takes.
 pub use straumr_base::entropy;
-/// What a [`BlockingTunnel`] is made of, and for a socket of your own under [`drive`].
-pub use straumr_base::time::WallClock;
 /// What a time limit or a clock given to this crate is made of.
 pub use straumr_base::time::{
-    Clock, Cutoff, Reading, Remaining, Sleep, TimeBase, TimeSource, Timeout,
+    Clock, Cutoff, Reading, Remaining, Sleep, TimeBase, TimeSource, Timeout, WallClock,
 };
 pub use straumr_crypto;
+/// The clock of the system, for whatever takes a [`Clock`] or a [`WallClock`].
 pub use straumr_host::SystemClock;
+/// What a [`BlockingTunnel`] is made of, and for a socket of your own under [`drive`].
 pub use straumr_host::TimedSocket;
 /// Which sockets a [`Dial`] is for.
 pub use straumr_http::Driver;

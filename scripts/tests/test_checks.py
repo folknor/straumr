@@ -563,9 +563,16 @@ class Checks(unittest.TestCase):
         for names, examples in [
             (["reaper-without-keeper"], [
                 ("use crate::SystemClock as Keeper;", 1), ("crate::system::SystemSleep::until(at)", 1),
-                ("Sleeper::alone(clock)", 1), ("tokio::time::sleep(pause)", 0),
+                ("Sleeper::alone(clock)", 1), ("use crate::{NamedThread, SystemClock};", 1),
+                ("use super::super::{SystemClock as Keeper};", 1), ("now: Arc<dyn Clock>,", 1),
+                ("use straumr_base::time::{Backoff, Cutoff};", 1), ("limit.alarm(): Alarm", 1),
+                ("tokio::time::sleep(pause)", 0), ("use straumr_base::time::Backoff;", 0),
+                ("crate::TokioClock::register(open)", 0), ("NamedThread::new(crate::ThreadRole::Reaper)", 0),
             ]),
-            (["host-tuning-owner"], [("Duration::from_millis(50)", 1), ("policy.first", 0)]),
+            (["host-tuning-owner"], [
+                ("Duration::from_millis(50)", 1), ("policy.first", 0), ("const PAUSE: Duration = Duration::from_secs(1);", 1),
+                ("pub const MAX_WAIT: Duration = Duration::from_secs(24 * 60 * 60);", 0),
+            ]),
             (["one-way-off"], [
                 ("pub timeout: Option<Duration>", 1),
                 ("pub fn set_read_timeout(&mut self, limit: Option<std::time::Duration>)", 1),

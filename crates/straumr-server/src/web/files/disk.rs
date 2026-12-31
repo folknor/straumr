@@ -256,7 +256,7 @@ impl Directory {
     /// everywhere that revision is used, including precompressed siblings.
     ///
     /// A strong tag stands for these very bytes, so
-    /// [`App::compress`](crate::web::App::compress) leaves these replies alone, as it does
+    /// `App::compress` leaves these replies alone, as it does
     /// those of [`open`](Self::open) for their date. Deploy the siblings that clients should get.
     pub fn open_release(root: impl AsRef<Path>, revision: Revision) -> io::Result<Self> {
         let mut directory = Self::open(root)?;

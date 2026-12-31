@@ -6,7 +6,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-keywords = ["error", "panic", "mutex", "network"]
+keywords = ["error", "panic", "mutex", "timeout", "deadline"]
 categories = ["rust-patterns", "network-programming"]
 
 [package.metadata.docs.rs]

@@ -1,4 +1,5 @@
 use super::*;
+use crate::roots::RootsError;
 use crate::roots::tests::pem;
 use crate::test_dates::validity;
 use alloc::string::ToString;

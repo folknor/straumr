@@ -18,6 +18,7 @@ pub fn unique<'a>(h: &RequestMessage<'a>, name: &str) -> Result<Option<&'a str>,
 /// whitespace and validation policy for this view.
 #[cfg(any(
     feature = "compression",
+    feature = "files",
     feature = "json",
     feature = "form",
     feature = "multipart"

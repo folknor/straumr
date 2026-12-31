@@ -17,7 +17,7 @@ which reports a bug in the HTTP client.
 
 The default build provides event types, subjects, levels and bounded formatting.
 Dispatch compiles away by default. Each producer defines its reports in
-its own `telemetry::Event`. Thread and process reports belong to `straumr-host`.
+its own `telemetry::Event`. Timer, thread and process reports belong to `straumr-host`.
 
 - `observer` -- enables `set_observer`, which hands every event to one
   process-wide function or closure.

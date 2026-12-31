@@ -59,7 +59,7 @@ impl NativeRoots {
     }
 }
 
-use super::{LoadStop, NativeRoots, RootCertStore, RootSetting, RootsError, SkipReason, Skipped};
+use super::{LoadStop, NativeRoots, RootCertStore, RootSetting, SkipReason, Skipped};
 use crate::x509::limits::{HASHED_ROOT_BYTES, ROOT_BUNDLE_BYTES};
 use alloc::{borrow::Cow, sync::Arc, vec::Vec};
 use std::{
@@ -280,7 +280,7 @@ impl RootPlan {
 pub(super) fn add_if_expected(
     store: &mut RootCertStore,
     sources: &RootPlan,
-) -> Result<(), RootsError> {
+) -> Result<(), super::RootsError> {
     if sources.files().is_empty() && sources.directories().is_empty() {
         return Ok(());
     }

@@ -6,7 +6,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-keywords = ["thread", "process", "child", "supervision", "reaper"]
+keywords = ["timer", "timeout", "socket", "thread", "process"]
 categories = ["os", "network-programming"]
 
 [package.metadata.docs.rs]

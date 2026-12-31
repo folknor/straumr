@@ -20,7 +20,7 @@ straumr-server = { workspace = true, features = ["compression", "extract", "mult
 straumr-sftp = { workspace = true, features = ["tokio"] }
 straumr-test-support = { workspace = true, features = ["tokio"] }
 straumr-test-tls.workspace = true
-straumr-host = { workspace = true, features = ["socket"] }
+straumr-host = { workspace = true, features = ["socket", "tokio"] }
 straumr-tls = { workspace = true, features = ["native-roots", "system-trust", "tokio", "ureq", "webpki-roots"] }
 straumr-ws = { workspace = true, features = ["dial", "tokio"] }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }

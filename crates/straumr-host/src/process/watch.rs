@@ -11,6 +11,7 @@ use std::{
 };
 #[cfg(target_os = "linux")]
 use std::{io, sync::Arc};
+use straumr_base::time::Backoff;
 /// Why process observation switched to another backend. Counted once
 /// per failed setup or wait, never once per retry of the polling loop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,16 +73,13 @@ fn end_of(pid: ProcessId) -> Result<std::os::fd::OwnedFd, WatchFallback> {
     descriptor(|| rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()))
 }
 
+/// The longest pause between two looks at a child that somebody waits for.
+pub const LIVE_POLL_MAX: Duration = crate::tuning::process::LIVE_POLL_MAX;
+
 /// Polling fallback shared by live callers. A detached reaper can wait longer.
-#[derive(Default)]
-pub struct Backoff(Option<Duration>);
-impl Backoff {
-    pub const MAX: Duration = crate::tuning::process::LIVE_POLL_MAX;
-    pub fn pause(&mut self) -> Duration {
-        let pause = self.0.unwrap_or(super::PRODUCTION.first);
-        self.0 = Some((pause * super::PRODUCTION.growth).min(Self::MAX));
-        pause
-    }
+pub(super) fn live_pauses() -> Backoff {
+    let policy = super::PRODUCTION;
+    Backoff::new(policy.first, LIVE_POLL_MAX, policy.part)
 }
 #[cfg(target_os = "linux")]
 #[test]
@@ -153,12 +151,6 @@ impl ProcessEnd {
         match self {}
     }
 }
-#[cfg(all(feature = "tokio-process", unix))]
-fn register_driver<T>(operation: impl FnOnce() -> std::io::Result<T>) -> std::io::Result<T> {
-    let mut result = None;
-    straumr_base::panics::contain(|| result = Some(operation()));
-    result.unwrap_or_else(|| Err(std::io::Error::other("Tokio driver unavailable")))
-}
 /// Wait for something about the process, which `ask` finds out.
 ///
 /// On Linux a descriptor of the process says when to ask, to this task and no other,
@@ -213,7 +205,7 @@ fn registered(
 
 #[cfg(all(feature = "tokio-process", target_os = "linux"))]
 fn registration<T>(register: impl FnOnce() -> io::Result<T>) -> Result<T, WatchFallback> {
-    register_driver(register).map_err(|_| WatchFallback::Registration)
+    crate::TokioClock::register(register).map_err(|_| WatchFallback::Registration)
 }
 
 /// Wait for something about the process by asking again and again.
@@ -227,11 +219,11 @@ pub async fn asked<T>(mut ask: impl FnMut() -> Option<T>) -> T {
     #[cfg(unix)]
     let mut children = {
         use ::tokio::signal::unix::{SignalKind, signal};
-        register_driver(|| signal(SignalKind::child()))
+        crate::TokioClock::register(|| signal(SignalKind::child()))
             .inspect_err(|_| WatchFallback::Signal.record())
             .ok()
     };
-    let mut backoff = Backoff::default();
+    let mut backoff = live_pauses();
     loop {
         if let Some(answer) = ask() {
             return answer;
@@ -285,7 +277,7 @@ pub fn blocking<D, T>(
     mut inspect: impl FnMut(&mut D) -> Next<T>,
     mut sleep: impl FnMut(&mut D, Option<Duration>) -> std::ops::ControlFlow<T>,
 ) -> T {
-    let mut backoff = Backoff::default();
+    let mut backoff = live_pauses();
     loop {
         let delay = match inspect(driver) {
             Next::Done(result) => return result,

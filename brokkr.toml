@@ -666,7 +666,9 @@ packages = ["straumr-http"]
 features = ["blocking", "connector"]
 no_default_features = true
 
-# Production engines only use base. Tests can use the host through test support.
+# Production engines only use base. Tests can use the host through test support. The `workspace`
+# script keeps every other crate of the family out of the manifest too, and
+# `scripts/tests/test_checks.py` has dependencies that each of the two must reject.
 [[dependency_rule]]
 name = "http-core-without-host"
 sweep = "all"
@@ -706,6 +708,13 @@ no_default_features = true
 name = "server-stub"
 packages = ["straumr-server"]
 features = ["stub"]
+no_default_features = true
+
+# It shares code with the readers of bodies, which a build with those cannot tell.
+[[lint_sweep]]
+name = "server-files"
+packages = ["straumr-server"]
+features = ["files"]
 no_default_features = true
 
 # Tunnels alone. In a sweep of the workspace other members turn `http-connector` on.
@@ -1050,10 +1059,11 @@ paths = ["crates/*/src/**/*.rs"]
 exclude = ["crates/straumr-diagnostics/src/lib.rs"]
 message = "route library diagnostics through straumr-diagnostics"
 
-# Reaping must still make progress if the timer keeper fails or a waker blocks it.
+# Reaping must still make progress if the timer keeper fails or a waker blocks it. A clock that is
+# handed in can be the system's, whose sleeps the keeper ends.
 [[textlint]]
 name = "reaper-without-keeper"
-pattern = '\b(?:SystemClock|SystemSleep|BlockingClock|Sleeper|Timer|TIMERS)\b|\bsystem\s*::'
+pattern = '\b(?:SystemClock|SystemSleep|BlockingClock|Clock|Cutoff|Alarm|Sleeper|Timer|TIMERS)\b|\bsystem\s*::'
 paths = ["crates/straumr-host/src/process.rs", "crates/straumr-host/src/process/**/*.rs"]
 require_live_paths = true
 region = "code"
@@ -1371,7 +1381,7 @@ test_code = "skip"
 message = "use SystemClock or TokioClock of straumr_host"
 
 # One clock that is moved by hand, too. A test that needs something that it cannot do has a clock
-# of its own, and says what that is. The tests of straumr-host are about clocks.
+# of its own, and says what that is. Those of the time types and of straumr-host are about clocks.
 [[textlint]]
 name = "test-clock-owner"
 pattern = '\bimpl\b[^{;]*\b(?:Clock|WallClock)\s+for\b'
@@ -1922,11 +1932,12 @@ message = "Leave panic payload disposal to panics::contain"
 name = "host-tuning-owner"
 pattern = '\bDuration::from_(?:secs|millis|micros)\(\d|\bconst \w+: (?:u8|usize) = (?:\d|if cfg!)'
 require_live_paths = true
-paths = ["crates/straumr-host/src/**/*.rs"]
+paths = ["crates/straumr-host/src/**/*.rs", "crates/straumr-base/src/time/**/*.rs"]
 exclude = ["crates/straumr-host/src/tuning.rs"]
+except = ['^pub const MAX_WAIT: Duration =']
 region = "code"
 test_code = "skip"
-message = "name wait choices and OS bounds in tuning.rs"
+message = "name wait choices and OS bounds in tuning.rs of straumr-host. The time types choose MAX_WAIT alone"
 
 [[textlint]]
 name = "tls-platform-owners"

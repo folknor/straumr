@@ -36,46 +36,6 @@ The optional feature `entropy` has `entropy::OsRng`, which asks the operating sy
 backend of that crate, or nothing compiles. Use `entropy::EntropySource` to supply a source of your
 own, or `entropy::entropy_source` to wrap a function. On `EntropyError`, discard the entire output buffer.
 
-## Printing an error with its causes
-
-An error of straumr describes one layer and has its cause in `source()`. `WithCauses` prints
-the whole chain, separated by `: `, for any error:
-
-```rust
-fn report(error: &dyn std::error::Error) {
-    eprintln!("{}", straumr_base::WithCauses(error));
-}
-```
-
-Any error in a chain that is not straumr's prints whatever its author wrote.
-
-## An error that the peer explains
-
-An error type returns `SaidByPeer` from `source()` to say that the other end of the connection
-gave the reason, as `straumr_tls::tls::Error` does for an alert. Then a driver over any stream,
-such as `straumr-ws`, can prefer that to a broken pipe without knowing the type. Give it to the
-errors of a TLS of your own to have the same.
-
-## For the straumr crates
-
-The rest is shared between the crates and hidden from the documentation. It can change in any
-release:
-
-- `Shown` is the `Debug` of an error that may be anybody's. It shows system I/O errors and
-  errors a crate recognizes. An unknown error appears as `(not shown)`. Inside a custom
-  I/O error it appears as `..`, preserving the kind, as in `Custom { kind: TimedOut, .. }`.
-- `panics` runs what may panic where nobody waits for the panic, and sees to it that of several
-  things none is left out because another one panicked. `wakers` wraps the waker of a task for code
-  that would not outlive its panic, and `ambient` keeps code of others apart from what a stream
-  tells its caller on the same thread.
-- `Lock` and `Signal` are a mutex and a condition variable that a panic elsewhere does not turn
-  into a panic here. `Ranked` is a mutex with a place in the order in which locks are taken, which each
-  crate declares for its own locks with `lock_classes!`. In a build with debug assertions, a lock
-  that is taken out of order, or with one of another crate held, ends the process with a message on
-  standard error, and so does code of others that would run with one held.
-- `base64` writes Base64 into whatever the caller has for it, and reads the canonical form alone.
-- `calendar` turns a date into days since 1970 and back, and knows which dates exist.
-
 ## Time
 
 Timeout and deadline rules shared by the straumr networking stack.
@@ -122,6 +82,46 @@ that are fed timestamps from a single known clock. `Cutoff::cap` returns the
 earlier cutoff and a `CutoffSource` identifying it. A tie goes to `CutoffSource::Added`.
 
 The clock supplies the sleep future. The system and Tokio implementations live in `straumr-host`.
+
+## Printing an error with its causes
+
+An error of straumr describes one layer and has its cause in `source()`. `WithCauses` prints
+the whole chain, separated by `: `, for any error:
+
+```rust
+fn report(error: &dyn std::error::Error) {
+    eprintln!("{}", straumr_base::WithCauses(error));
+}
+```
+
+Any error in a chain that is not straumr's prints whatever its author wrote.
+
+## An error that the peer explains
+
+An error type returns `SaidByPeer` from `source()` to say that the other end of the connection
+gave the reason, as `straumr_tls::tls::Error` does for an alert. Then a driver over any stream,
+such as `straumr-ws`, can prefer that to a broken pipe without knowing the type. Give it to the
+errors of a TLS of your own to have the same.
+
+## For the straumr crates
+
+The rest is shared between the crates and hidden from the documentation. It can change in any
+release:
+
+- `Shown` is the `Debug` of an error that may be anybody's. It shows system I/O errors and
+  errors a crate recognizes. An unknown error appears as `(not shown)`. Inside a custom
+  I/O error it appears as `..`, preserving the kind, as in `Custom { kind: TimedOut, .. }`.
+- `panics` runs what may panic where nobody waits for the panic, and sees to it that of several
+  things none is left out because another one panicked. `wakers` wraps the waker of a task for code
+  that would not outlive its panic, and `ambient` keeps code of others apart from what a stream
+  tells its caller on the same thread.
+- `Lock` and `Signal` are a mutex and a condition variable that a panic elsewhere does not turn
+  into a panic here. `Ranked` is a mutex with a place in the order in which locks are taken, which each
+  crate declares for its own locks with `lock_classes!`. In a build with debug assertions, a lock
+  that is taken out of order, or with one of another crate held, ends the process with a message on
+  standard error, and so does code of others that would run with one held.
+- `base64` writes Base64 into whatever the caller has for it, and reads the canonical form alone.
+- `calendar` turns a date into days since 1970 and back, and knows which dates exist.
 
 ## License
 

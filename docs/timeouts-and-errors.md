@@ -989,7 +989,7 @@ The observer receives a borrowed `straumr_diagnostics::EventRef`. Call `retain()
 its own `telemetry::Event`. Use `get` to copy a report of the requested type, or
 `downcast_ref` to borrow it. A different producer gives `None`.
 For example, `event.get::<straumr_sftp::telemetry::Event>()` selects the SFTP
-reports. Thread and process reports come from `straumr_host::telemetry::Event`.
+reports. Timer, thread and process reports come from `straumr_host::telemetry::Event`.
 
 `Event` values carry typed fields only (numbers of connections and sessions, stages, counts, numeric
 protocol codes, `io::ErrorKind`) and no peer-provided text, credentials, URLs,

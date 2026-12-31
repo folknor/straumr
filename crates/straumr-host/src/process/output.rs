@@ -1,7 +1,8 @@
 //! Draining child output. The caller supplies storage, cancellation and
 //! interpretation. EOF and process exit are independent observations.
-use super::Backoff;
+use super::watch::live_pauses;
 use std::{io, time::Duration};
+use straumr_base::time::Backoff;
 
 #[derive(Debug)]
 pub enum Unread {
@@ -74,8 +75,13 @@ pub async fn drain_async(
 
 /// A temporarily empty pipe backs off. An interruption says nothing about
 /// readiness and must not restart the delay.
-#[derive(Default)]
 pub struct PipePoll(Backoff);
+
+impl Default for PipePoll {
+    fn default() -> Self {
+        Self(live_pauses())
+    }
+}
 
 impl PipePoll {
     pub fn delay(&mut self, kind: Option<io::ErrorKind>) -> Option<Duration> {
@@ -83,7 +89,7 @@ impl PipePoll {
             Some(io::ErrorKind::WouldBlock) => Some(self.0.pause()),
             Some(io::ErrorKind::Interrupted) => None,
             _ => {
-                self.0 = Backoff::default();
+                self.0 = live_pauses();
                 None
             }
         }

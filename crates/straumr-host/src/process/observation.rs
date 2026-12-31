@@ -92,11 +92,10 @@ pub(super) fn observe_all<const REPORT: bool, P: Process>(
                 }
             }
         }
-        one.next = at + one.pause;
+        one.next = at + one.pauses.pause();
         if one.mark > at {
             one.next = one.next.min(one.mark);
         }
-        one.pause = (one.pause * policy.growth).min(policy.ceiling);
         true
     });
     if !REPORT {
@@ -131,7 +130,7 @@ impl<P: Process + Send + 'static> Desk<P> {
                 pending_kill,
                 refused,
                 reported: None,
-                pause: self.policy.first,
+                pauses: self.policy.pauses(),
                 next: asked + self.policy.first,
             });
             self.arrival.notify_one();

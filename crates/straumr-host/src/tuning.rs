@@ -2,7 +2,6 @@
 use std::time::Duration;
 #[cfg(feature = "dns")]
 pub const MAX_ADDRESSES: usize = 64;
-
 pub(crate) const SAMPLE: Duration = Duration::from_millis(100);
 #[cfg(feature = "stream")]
 pub(crate) const LAST_ANSWER_TIME: Duration = Duration::from_secs(1);
@@ -39,19 +38,29 @@ pub(crate) const SHOWN: usize = 15;
 #[cfg(any(test, feature = "process"))]
 pub(crate) mod process {
     use super::Duration;
+    use std::num::NonZeroU32;
+    use straumr_base::time::Backoff;
     pub(crate) const LIVE_POLL_MAX: Duration = Duration::from_millis(50);
     #[derive(Clone, Copy)]
     pub(crate) struct Policy {
         pub(crate) first: Duration,
-        pub(crate) growth: u32,
+        /// Each pause is longer than the one before by this part of it.
+        pub(crate) part: NonZeroU32,
         pub(crate) ceiling: Duration,
         pub(crate) reporter_retry: Duration,
         pub(crate) warn: Duration,
         pub(crate) capacity: usize,
     }
+    impl Policy {
+        /// Between the looks at one child that nobody waits for any more.
+        pub(crate) fn pauses(self) -> Backoff {
+            Backoff::new(self.first, self.ceiling, self.part)
+        }
+    }
     pub(crate) const PRODUCTION: Policy = Policy {
         first: Duration::from_millis(1),
-        growth: 2,
+        // They double.
+        part: NonZeroU32::MIN,
         ceiling: Duration::from_secs(1),
         reporter_retry: Duration::from_secs(1),
         warn: Duration::from_secs(5),

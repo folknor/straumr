@@ -78,7 +78,10 @@ impl TimeBase {
         Reading { at, base: self }
     }
 
-    /// Read the clock identity outside any held locks.
+    /// Ask [`Clock::base`](crate::time::Clock::base) with the same check as
+    /// [`now`](crate::time::now). Whoever has a clock of a caller asks it this way.
+    #[must_use]
+    #[track_caller]
     pub fn of(clock: &dyn crate::time::Clock) -> Self {
         crate::ambient::foreign(|| clock.base())
     }

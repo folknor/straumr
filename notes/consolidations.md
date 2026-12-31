@@ -897,8 +897,7 @@ crate, with `raw_os_error`, `is_exhausted` and `is_no_family` as methods that lo
   in `straumr-http-core/src/body.rs` and `Stamp` in `straumr-http/src/session/order.rs` each decide what happens when 64
   bits run out: panic, abort, panic, panic. `straumr-host` depends on the diagnostics crate for
   `allocate` in `Operation::within`, which is not a diagnostic. It belongs in `straumr-base`.
-- **How a poll cadence grows.** `Backoff` in `straumr_base::time` has three users. The process reaper has
-  its own `Policy { first, growth, ceiling }` and doubling.
+- **How a poll cadence grows.** Settled: the process reaper and the waits for a child use `Backoff` of `straumr_base::time` too.
 
 ## CON-183 - Remaining settings inventories and guide generation
 

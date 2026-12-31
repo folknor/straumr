@@ -145,42 +145,48 @@ compiler comes first. After that each crate has what replaces what, and what els
   **straumr-tls** and **straumr-proxy** export it beside that. **straumr-sftp** no longer builds the cryptography crate.
 - `BadCount`, `Capacity` for limits that never wait, `OperatorError` and `StreamId` are new and documented.
 
-### Migrating from straumr-time 0.0.2
+### straumr-time
 
-**0.0.2 was the last release of straumr-time.** Remove that dependency and use
-the following paths in the new release. Engines that only track time need just
-`straumr-base`, with no features.
+**0.0.2 was the last release of straumr-time.** What it had is in **straumr-base** and **straumr-host** now. Remove the dependency, and
+take these from their new places. What only reckons with time needs `straumr-base` alone, without a feature.
 
-| Imports | New path | Feature |
+| From straumr-time 0.0.2 | Now in | Feature |
 |---|---|---|
-| `Timeout`, `NonZeroDuration`, `Remaining`, `Deadline`, `Reading`, `TimeBase`, `TimeSource`, `Backoff` | `straumr_base::time` | none |
-| `Clock`, `WallClock`, `Sleep`, `Cutoff`, `CutoffSource`, `Alarm`, `Arm`, `now`, `unix`, `same_time`, `keeps_system_time`, `repoll`, `wait_step`, `MAX_WAIT` | `straumr_base::time` | none |
-| `SystemClock`, `BlockingClock`, `Timer`, `TimerWait`, `SystemWake`, `Sleeper`, `Alone`, `Watched`, `SleepOutcome`, `SAMPLE`, `departed` | `straumr_host` | none |
-| `TimerKeeperExited`, `TimerFallback`, `TimerRecovered` | `straumr_host::telemetry::Event` | none |
-| Stream bounds, waits, poll and retry helpers, loss and timeout errors, including `BoundedIo`, `Operation`, `TransportWaits`, `ask`, `over` and `exchange` | `straumr_host` | `stream` |
-| `Socket`, `Prepared`, `TimedSocket`, `HandoffError`, `sockets` | `straumr_host` | `socket` |
-| TCP options and system resolver | `straumr_host::tcp`, `straumr_host::dns` | `tcp`, `dns` respectively |
-| `TokioClock`, Unix `UnixStream` | `straumr_host` | `tokio`, `tokio-socket` respectively |
+| `Deadline`, `NonZeroDuration`, `Backoff`, `MAX_WAIT`, `wait_step`, `Clock`, `WallClock`, `Sleep`, `Cutoff`, `CutoffSource`, `Alarm`, `now`, `unix`, `same_time`, `keeps_system_time` | `straumr_base::time` | none |
+| `SystemClock`, `Timer`, `TimerWait`, `Sleeper`, `Alone`, `Watched` | `straumr_host` | none |
+| `Bound`, `BoundedIo`, `Operation`, `TransportWaits`, `Until`, `Watch`, `Way`, `Step`, `Exchanged`, `exchange`, `without_waiting`, `recalled`, `is_recalled`, `ask`, `Asked`, `come_again`, `apart`, `over`, `ended_by`, `lasting`, `poll_again`, `poll_stream`, `LAST_ANSWER_TIME`, `ask_past_loss`, `read_past_loss`, `read_until_loss`, `say_loss`, `waits_past_loss`, `news_of_loss`, `is_news_of_loss` | `straumr_host` | `stream`. They needed none |
+| `TimedSocket`, `Socket` | `straumr_host` | `socket`, which turns `stream` on, and no longer `tcp` |
+| `TokioClock` | `straumr_host` | `tokio` |
+| `UnixStream` for Tokio | `straumr_host` | `tokio-socket`. It was there with `tokio` and `socket` |
 
-The following API changes apply when updating the imports.
+These have changed as well:
 
 | Before | Now |
 |---|---|
-| `Duration::MAX`, `None` for no limit | `Timeout::Off` |
-| `Clock::now()` as an `Instant` | A `Reading`, which knows its clock. Two of different clocks do not compare |
-| `Clock::keeps_system_time` | `Clock::base`, a `TimeBase` |
-| `Deadline::NEVER`, `Deadline::at` | `Deadline::Never`, `Deadline::At` |
-| `Deadline::left`, `passed`, `share` | The same, as an `Option`: `None` for a reading of another clock. What is left is a `Remaining` |
+| `Duration::MAX`, `None` for no limit, `NonZeroDuration::MAX` | `Timeout::Off` |
+| `limit(timeout)` | Gone. A `Timeout` says by itself whether there is a limit |
+| `now(clock)` and the `now()` of `Timer`, `Sleeper` and `Watch` as an `Instant` | A `Reading`, which knows its clock. Two of different clocks do not compare. A `Clock` still gives an `Instant` |
+| `Clock::keeps_system_time` | `Clock::base`, a `TimeBase`. A clock of your own keeps what moves it in a `TimeSource`, and returns the `base()` of that |
+| `sleep_until(clock, at)` | `Cutoff::wait`, or an `Alarm`. `Arm` is a single step of one |
+| `Deadline::NEVER`, `Deadline::at`, `instant` | `Deadline::Never`, `Deadline::At`, to be matched |
+| `Deadline::left`, `passed`, `share`, `step`, `wake` | The same, as an `Option`: `None` for a reading of another clock. What is left is a `Remaining` |
+| `min` and `max` of two deadlines | `earlier` and `later`, for the same reason |
 | `Cutoff::left` as a `Duration` | A `Remaining` |
+| `share(0)` of a deadline or a cutoff | The number is a `NonZeroU32` |
 | `Sleeper` and `Timer` of an `Arc<dyn Clock>` | Of a `BlockingClock`, which refuses a clock that needs its runtime |
+| `Sleeper::sleep` returning a `bool` | A `SleepOutcome`. `recheck()` is what was `true` |
+| An `Instant` as the cap of `Sleeper::sleep` and `TimerWait::left`, and in `TimerWait::Until` | A `SystemWake` |
 | `Backoff::new(first, longest)` | A third argument, the part by which each pause grows. 1 doubles them, as before |
+| `Bound` with `end`, `clock`, `last_look` and `alone` | With a `cutoff`, a `WritePolicy` and a `TransportTimeout` |
+| `Operation::within` returning what the work did, `cut` a `bool` | An `io::Result` of it, or `within_io` for work that returns one. `cut` is an `Option<Cut>`, and `resume` tells whether to go on |
+| `Step::Again` for a step that was cut short | `Step::Interrupted`. `Exchanged::Deferred` is new |
 | `TimedSocket::set_read_timeout(Option<Duration>)` | `set_read_timeout(Timeout)`, and so for writes |
 | `TimedSocket::into_inner` failing with an `io::Error` | With a `HandoffError`, which gives the socket back |
-| Feature `tokio` for `UnixStream` | Feature `tokio-socket`. `tokio` has the clock alone |
 
 - `TimedSocket` and `exchange` return `deferred()` after a full turn of interruptions, also with time left. They could hold a thread at full load.
 - A blocking read that is stopped by a timer, or by output that TLS still owes, keeps what is left of its own timeout.
-- `dns` is a new feature, with the system resolver that HTTP and PAC share. `Punctual` moved here from **straumr-ws**.
+- `dns` is a new feature of **straumr-host**, with the system resolver that HTTP and PAC share. `Punctual` moved to `straumr_host` from **straumr-ws**.
+- The thread that keeps the timers of `SystemClock` reports with `TimerKeeperExited`, `TimerFallback` and `TimerRecovered` of `straumr_host::telemetry::Event`.
 
 ### straumr-crypto
 
