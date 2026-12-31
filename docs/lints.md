@@ -56,7 +56,8 @@ build graph for a path to host. Tests can use the shared manual clock and socket
 The workspace check resolves all feature combinations together except `pac` for
 `straumr-proxy`. Neither that build, `straumr-ws` nor `straumr-dial` may pull in
 `straumr-http`. The dependency rules also check the resolved graphs, including
-development dependencies of `straumr-dial`.
+development dependencies of `straumr-dial`. The crates above it export `straumr_dial` whole, and
+`dial-names-have-one-home` refuses a `pub use` of a single item of it.
 
 ## The documentation
 

@@ -102,7 +102,8 @@ class Checks(unittest.TestCase):
                         reached.add(child)
                         if "sweep" in rule:
                             pending.append(child)
-            return rule["forbid"] in reached
+            forbid = rule["forbid"]
+            return not reached.isdisjoint([forbid] if isinstance(forbid, str) else forbid)
 
         crypto = "straumr-crypto"
         for name, crate, cases in [
@@ -130,6 +131,10 @@ class Checks(unittest.TestCase):
             ]),
             ("dial-without-http", "straumr-dial", [
                 ([("straumr-http", "dev")], True), ([("straumr-http", "normal")], True),
+            ]),
+            ("dial-without-bodies", "straumr-dial", [
+                ([("mzstd", "normal")], True), ([("straumr-tls", "normal"), ("straumr-tls", "serde_json", "normal")], True),
+                ([("serde_json", "dev")], False),
             ]),
             ("proxy-without-http", "straumr-proxy", [
                 ([("straumr-http", "dev")], False), ([("straumr-http", "normal")], True),
@@ -674,6 +679,11 @@ class Checks(unittest.TestCase):
             (["host-tuning-owner"], [
                 ("Duration::from_millis(50)", 1), ("policy.first", 0), ("const PAUSE: Duration = Duration::from_secs(1);", 1),
                 ("pub const MAX_WAIT: Duration = Duration::from_secs(24 * 60 * 60);", 0),
+            ]),
+            (["dial-names-have-one-home"], [
+                ("pub use straumr_dial::Direct;", 1), ("    pub use straumr_dial::{\n        Connector, Direct,\n    };", 1),
+                ("pub use ::straumr_dial::socket::DialError;", 1), ("pub use straumr_dial as dial;", 1),
+                ("pub use straumr_dial;", 0), ("use straumr_dial::Direct;", 0), ("pub(crate) use straumr_dial::tls;", 0),
             ]),
             (["one-way-off"], [
                 ("pub timeout: Option<Duration>", 1),
