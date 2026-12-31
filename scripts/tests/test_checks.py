@@ -328,27 +328,41 @@ class Checks(unittest.TestCase):
 
     def test_library_features_select_one_package_and_one_feature(self):
         pkg = dict(name="app", publish=None, features={"default": ["a"], "a": [], "b": []}, metadata={})
-        inventory = {"app": pkg, "helper": dict(pkg, name="helper", publish=[])}
-        base = ["brokkr", "clippy", "--lib", "-p", "app",
-                "--env", "CARGO_RESOLVER_FEATURE_UNIFICATION=selected", "--env", "STRAUMR_TEST_CPU=sandybridge"]
-        bare = [*base, "--no-default-features"]
-        with patch.object(subprocess, "run") as probe, redirect_stdout(StringIO()):
+        inventory = {"app": pkg, "lib": dict(pkg, name="lib", features={"b": []}),
+                     "helper": dict(pkg, name="helper", publish=[])}
+        members = libraries.published(inventory)
+        source = libraries.projection(members)
+        lanes = tomllib.loads(source)["lint_sweep"]
+        self.assertTrue(all(lane["resolve"] == "alone" and lane["when"] == "off" for lane in lanes))
+        self.assertEqual([(lane["packages"], lane.get("no_default_features", False), lane.get("features"))
+                          for lane in lanes], [
+            (["app", "lib"], False, None), (["app", "lib"], True, None),
+            (["app"], True, ["a"]), (["app", "lib"], True, ["b"]),
+        ])
+        with (patch.object(subprocess, "run") as probe, redirect_stdout(StringIO()),
+              patch.object(libraries, "MATRIX") as matrix):
+            matrix.read_text.return_value = source.replace('resolve = "alone"', 'resolve = "workspace"')
+            with self.assertRaises(ValueError):
+                libraries.check(members)
+            probe.assert_not_called()
+            matrix.read_text.return_value = source
             probe.return_value.returncode = 0
-            libraries.check(libraries.published(inventory))
+            libraries.check(members)
             self.assertEqual([call.args[0] for call in probe.call_args_list], [
-                base, bare, [*bare, "--features", "a"], [*bare, "--features", "b"],
-            ])
+                ["brokkr", "clippy", "--lib", "--sweep", lane["name"]] for lane in lanes])
             probe.return_value.returncode = 1
             probe.return_value.stdout = "error[unused_imports] crates/app/src/lib.rs:1:5 unused import"
-            with redirect_stderr(StringIO()), self.assertRaisesRegex(SystemExit, "4 of 4"):
-                libraries.check({"app": pkg})
+            with redirect_stderr(StringIO()), self.assertRaisesRegex(SystemExit, "4 library sweeps"):
+                libraries.check(members)
 
     def test_library_refusal_requires_the_declared_diagnostic_alone(self):
         message = "client needs a driver"
         policy = {"client": message}
         pkg = dict(name="app", features={"client": []}, metadata={"straumr": {"refused-alone": policy}},
                    manifest_path=str(release.ROOT / "crates/app/Cargo.toml"))
-        self.assertEqual([expected for _, expected in libraries.selections(pkg)], [None, None, message])
+        self.assertEqual(list(libraries.sweeps({"app": pkg})), [
+            ("refused-app-client", ["app"], "client", message),
+            ("defaults", ["app"], None, None), ("bare", ["app"], None, None)])
         output = f"[error]   cargo clippy: 1 error\n[error]     error crates/app/src/lib.rs:2:1 {message}\n"
         result = subprocess.CompletedProcess([], 1, output)
         self.assertTrue(libraries.accepted(pkg, result, message))
@@ -362,7 +376,7 @@ class Checks(unittest.TestCase):
             policy.clear()
             policy[feature] = value
             with self.assertRaises(ValueError):
-                list(libraries.selections(pkg))
+                libraries.refusals(pkg)
 
     def test_release_requires_library_checks_on_the_same_commit(self):
         with (patch.object(release, "run", return_value=b"abc\n"),
@@ -549,7 +563,7 @@ class Checks(unittest.TestCase):
         self.assertFalse(list(workspace.lane_errors(config)))
 
     def test_lane_contract(self):
-        for label, key in (("all", "rustflags"), ("doctests", "doc_only"),
+        for label, key in (("alone", "resolve"), ("all", "resolve"), ("all", "rustflags"), ("doctests", "doc_only"),
                            ("windows-all", "target"), ("macos-all", "env")):
             config = workspace.read(release.ROOT / "brokkr.toml")
             self.assertEqual(list(workspace.lane_errors(config)), [])

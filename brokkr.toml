@@ -1,7 +1,8 @@
 project = "straumr"
 
-# The script benches: what they share, then one file per family.
 include = [
+    "brokkr.d/libraries.toml",
+    # The script benches, then one file per family.
     "brokkr.d/benches.toml",
     "brokkr.d/benches-crypto.toml",
     "brokkr.d/benches-pki.toml",
@@ -31,6 +32,7 @@ include = [
 # measurements behind the budget.
 [[check]]
 name = "all"
+resolve = "workspace"
 packages = [
     "straumr-base",
     "straumr-bench",
@@ -97,6 +99,7 @@ env = { STRAUMR_NATIVE_BUILD = "1" }
 # a doctest that stops compiling fails the gate rather than CI.
 [[check]]
 name = "doctests"
+resolve = "workspace"
 doc_only = true
 packages = [
     "straumr-base",
@@ -170,6 +173,8 @@ env = { STRAUMR_NATIVE_BUILD = "1" }
 # and diagnostics with the client.
 [[check]]
 name = "http1-core"
+resolve = "group"
+without = ["straumr-http-core/h2"]
 packages = ["straumr-http-core"]
 no_default_features = true
 features = ["straumr-http-core/client"]
@@ -183,6 +188,11 @@ parallel = { budget = 32 }
 
 [[check]]
 name = "http1-dial"
+resolve = "group"
+without = [
+    "straumr-http-core/h2", "straumr-dial/h2",
+    "straumr-dial/native-roots", "straumr-dial/system-trust",
+]
 packages = ["straumr-dial"]
 no_default_features = true
 # Keep the features that the client enables on dial and the core.
@@ -200,6 +210,11 @@ parallel = { budget = 32 }
 
 [[check]]
 name = "http1-client"
+resolve = "group"
+without = [
+    "straumr-http-core/h2", "straumr-dial/h2", "straumr-http/h2",
+    "straumr-http/native-roots", "straumr-http/system-trust",
+]
 packages = ["straumr-http"]
 no_default_features = true
 features = [
@@ -213,6 +228,12 @@ parallel = { budget = 32 }
 
 [[check]]
 name = "http1-server"
+resolve = "group"
+without = [
+    "straumr-http-core/h2", "straumr-server/h2", "straumr-server/json",
+    "straumr-server/form", "straumr-server/multipart", "straumr-server/extract",
+    "straumr-server/files",
+]
 packages = ["straumr-server"]
 no_default_features = true
 features = [
@@ -234,6 +255,8 @@ parallel = { budget = 32 }
 # Exercise reaper ownership and scheduling with event delivery compiled out.
 [[check]]
 name = "process-without-observer"
+resolve = "group"
+without = ["straumr-host/observer", "straumr-diagnostics/observer"]
 packages = ["straumr-host"]
 lib_tests = true
 only = ["process::tests::"]
@@ -241,6 +264,11 @@ only = ["process::tests::"]
 # Where there is no engine for proxy scripts, which "all" cannot show.
 [[check]]
 name = "proxy-without-pac"
+resolve = "group"
+without = [
+    "straumr-proxy/tokio", "straumr-proxy/pac", "straumr-proxy/native-roots",
+    "straumr-proxy/system-trust",
+]
 packages = ["straumr-proxy"]
 features = ["straumr-proxy/http-connector"]
 lib_tests = true
@@ -251,6 +279,7 @@ env = { STRAUMR_NATIVE_BUILD = "1" }
 # Exercise dispatch and the cryptography under both runtime masks on the host.
 [[check]]
 name = "crypto-portable-cpu"
+resolve = "group"
 packages = ["straumr-crypto"]
 lib_tests = true
 only = ["cpu_profile_tier", "a_long_message_takes_the_stitched_kernel_of_each_level"]
@@ -258,6 +287,7 @@ env = { STRAUMR_TEST_CPU = "portable" }
 
 [[check]]
 name = "crypto-sandybridge-cpu"
+resolve = "group"
 packages = ["straumr-crypto"]
 lib_tests = true
 only = ["cpu_profile_tier", "a_long_message_takes_the_stitched_kernel_of_each_level"]
@@ -268,6 +298,7 @@ env = { STRAUMR_TEST_CPU = "sandybridge" }
 # behind an inherited RUSTFLAGS, so no environment can lower the CPU of a native one.
 [[check]]
 name = "crypto-baseline-cpu"
+resolve = "group"
 packages = ["straumr-crypto"]
 features = ["straumr-crypto/legacy-digests"]
 lib_tests = true
@@ -283,6 +314,7 @@ rustflags = ["-Ctarget-cpu=x86-64"]
 # for the baseline CPU.
 [[check]]
 name = "tls-probe"
+resolve = "group"
 packages = ["straumr-tls"]
 tests = ["probe"]
 rustflags = ["--cfg", "straumr_probe"]
@@ -295,6 +327,7 @@ only = [
 
 [[check]]
 name = "tls-probe-portable-cpu"
+resolve = "group"
 packages = ["straumr-tls"]
 tests = ["probe"]
 rustflags = ["--cfg", "straumr_probe"]
@@ -308,6 +341,7 @@ env = { STRAUMR_TEST_CPU = "portable" }
 
 [[check]]
 name = "tls-probe-sandybridge-cpu"
+resolve = "group"
 packages = ["straumr-tls"]
 tests = ["probe"]
 rustflags = ["--cfg", "straumr_probe"]
@@ -734,19 +768,34 @@ when = "always"
 
 [[lint_sweep]]
 name = "default"
+resolve = "workspace"
 
 [[lint_sweep]]
 name = "minimal"
+resolve = "workspace"
+without = ["straumr-proxy/default", "straumr-http/default", "straumr-dial/default", "straumr-tls/default"]
 no_default_features = true
 
 [[lint_sweep]]
 name = "http-tokio"
+resolve = "group"
+without = [
+    "straumr-http-core/h2", "straumr-dial/h2", "straumr-dial/blocking",
+    "straumr-http/h2", "straumr-http/public-suffix", "straumr-http/webpki-roots",
+    "straumr-http/native-roots", "straumr-http/system-trust", "straumr-http/blocking",
+]
 packages = ["straumr-http"]
 features = ["tokio"]
 no_default_features = true
 
 [[lint_sweep]]
 name = "dial-blocking"
+resolve = "group"
+without = [
+    "straumr-http-core/h2", "straumr-dial/h2", "straumr-dial/public-suffix",
+    "straumr-dial/webpki-roots", "straumr-dial/native-roots", "straumr-dial/system-trust",
+    "straumr-dial/tokio",
+]
 packages = ["straumr-dial"]
 features = ["blocking"]
 no_default_features = true
@@ -823,12 +872,25 @@ kinds = ["normal", "build"]
 # must still compile with just its own policies and errors.
 [[lint_sweep]]
 name = "server-h2-http1-client"
+resolve = "group"
+requires = ["straumr-server/h2", "straumr-http-core/h2", "straumr-http/tokio"]
+without = [
+    "straumr-http/h2", "straumr-dial/h2", "straumr-http/blocking",
+    "straumr-dial/blocking",
+]
 packages = ["straumr-server", "straumr-http"]
 features = ["straumr-server/h2", "straumr-http/tokio"]
 no_default_features = true
 
 [[lint_sweep]]
 name = "server-web"
+resolve = "group"
+without = [
+    "straumr-http-core/h2", "straumr-server/h2", "straumr-server/tokio",
+    "straumr-server/tls", "straumr-server/json", "straumr-server/form",
+    "straumr-server/multipart", "straumr-server/extract", "straumr-server/files",
+    "straumr-server/compression", "straumr-server/stub",
+]
 packages = ["straumr-server"]
 features = ["web"]
 no_default_features = true
@@ -837,12 +899,24 @@ no_default_features = true
 # must not lean on `compression`, nor the readers of bodies on `h2`.
 [[lint_sweep]]
 name = "server-tokio"
+resolve = "group"
+without = [
+    "straumr-http-core/h2", "straumr-server/h2", "straumr-server/tls",
+    "straumr-server/files", "straumr-server/compression", "straumr-server/stub",
+]
 packages = ["straumr-server"]
 features = ["web", "tokio", "json", "form", "extract", "multipart"]
 no_default_features = true
 
 [[lint_sweep]]
 name = "server-stub"
+resolve = "group"
+without = [
+    "straumr-http-core/h2", "straumr-server/web", "straumr-server/h2",
+    "straumr-server/tokio", "straumr-server/tls", "straumr-server/json",
+    "straumr-server/form", "straumr-server/multipart", "straumr-server/extract",
+    "straumr-server/files", "straumr-server/compression",
+]
 packages = ["straumr-server"]
 features = ["stub"]
 no_default_features = true
@@ -850,6 +924,13 @@ no_default_features = true
 # It shares code with the readers of bodies, which a build with those cannot tell.
 [[lint_sweep]]
 name = "server-files"
+resolve = "group"
+without = [
+    "straumr-http-core/h2", "straumr-server/h2", "straumr-server/tokio",
+    "straumr-server/tls", "straumr-server/json", "straumr-server/form",
+    "straumr-server/multipart", "straumr-server/extract", "straumr-server/compression",
+    "straumr-server/stub",
+]
 packages = ["straumr-server"]
 features = ["files"]
 no_default_features = true
@@ -857,6 +938,12 @@ no_default_features = true
 # Tunnels alone. In a sweep of the workspace other members turn `http-connector` on.
 [[lint_sweep]]
 name = "proxy-minimal"
+resolve = "group"
+without = [
+    "straumr-proxy/public-suffix", "straumr-proxy/http-connector", "straumr-proxy/tokio",
+    "straumr-proxy/pac", "straumr-proxy/webpki-roots", "straumr-proxy/native-roots",
+    "straumr-proxy/system-trust",
+]
 packages = ["straumr-proxy"]
 no_default_features = true
 
@@ -864,6 +951,8 @@ no_default_features = true
 # hosts out of it, which no build of its tests would show: they bring a TLS of their own.
 [[lint_sweep]]
 name = "ws-without-tls"
+resolve = "group"
+without = ["straumr-ws/tls", "straumr-ws/dial"]
 packages = ["straumr-ws"]
 features = ["tokio", "webpki-roots", "native-roots", "system-trust", "public-suffix"]
 
@@ -880,7 +969,7 @@ kinds = ["normal", "build"]
 # for the default features.
 [[lint_sweep]]
 name = "alone"
-feature_unification = "package"
+resolve = "alone"
 packages = [
     "straumr-base",
     "straumr-crypto",
@@ -907,17 +996,32 @@ features = [
 # mask and the kernel report. The allocation variant also tests installation.
 [[lint_sweep]]
 name = "bench-timing"
+resolve = "group"
+without = [
+    "straumr-bench/pac", "straumr-bench/observer", "straumr-proxy/pac",
+    "straumr-diagnostics/observer",
+]
 packages = ["straumr-bench"]
 rustflags = ["--cfg", "straumr_bench"]
 
 [[check]]
 name = "bench-allocations"
+resolve = "group"
+without = [
+    "straumr-bench/pac", "straumr-bench/observer", "straumr-proxy/pac",
+    "straumr-diagnostics/observer",
+]
 only = ["installed_allocator_sees_a_known_block"]
 packages = ["straumr-bench"]
 rustflags = ["--cfg", "straumr_bench", "--cfg", "straumr_bench_allocations"]
 
 [[lint_sweep]]
 name = "tls-ureq"
+resolve = "group"
+without = [
+    "straumr-tls/public-suffix", "straumr-tls/webpki-roots", "straumr-tls/native-roots",
+    "straumr-tls/system-trust", "straumr-tls/tokio", "straumr-tls/futures-io",
+]
 packages = ["straumr-tls"]
 features = ["ureq"]
 no_default_features = true
@@ -928,12 +1032,14 @@ no_default_features = true
 # that is the one installed here; the code under test is the same.
 [[lint_sweep]]
 name = "windows"
+resolve = "workspace"
 target = "x86_64-pc-windows-msvc"
 when = "off"
 
 # Windows with every feature of "all", the shape its CI tests run.
 [[lint_sweep]]
 name = "windows-all"
+resolve = "workspace"
 target = "x86_64-pc-windows-msvc"
 when = "off"
 packages = [
@@ -999,6 +1105,7 @@ features = [
 # functions declared or behaves as expected.
 [[lint_sweep]]
 name = "macos"
+resolve = "workspace"
 target = "aarch64-apple-darwin"
 when = "off"
 env = { CARGO_UNSTABLE_BUILD_STD = "std,panic_abort,test" }
@@ -1007,6 +1114,7 @@ env = { CARGO_UNSTABLE_BUILD_STD = "std,panic_abort,test" }
 # this is the one that reaches the Security.framework code.
 [[lint_sweep]]
 name = "macos-all"
+resolve = "workspace"
 target = "aarch64-apple-darwin"
 when = "off"
 env = { CARGO_UNSTABLE_BUILD_STD = "std,panic_abort,test" }
@@ -1068,12 +1176,14 @@ features = [
 
 [[lint_sweep]]
 name = "aarch64"
+resolve = "workspace"
 target = "aarch64-unknown-linux-musl"
 when = "off"
 
 # A target with no accelerated kernels, which stands for all the others.
 [[lint_sweep]]
 name = "riscv64"
+resolve = "workspace"
 target = "riscv64gc-unknown-linux-gnu"
 when = "off"
 
@@ -1082,6 +1192,12 @@ when = "off"
 # owner's.
 [[lint_sweep]]
 name = "wasm"
+resolve = "alone"
+without = [
+    "straumr-http-core/h2", "straumr-http-core/client", "straumr-tls/ureq",
+    "straumr-tls/tokio", "straumr-tls/futures-io", "straumr-tls/webpki-roots",
+    "straumr-tls/public-suffix",
+]
 target = "wasm32-unknown-unknown"
 when = "off"
 packages = ["straumr-base", "straumr-crypto", "straumr-http-core", "straumr-pki", "straumr-tls"]

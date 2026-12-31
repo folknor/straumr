@@ -10,6 +10,7 @@ import sys
 
 # Brokkr runs Python isolated. Import only from this script directory.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import check_library_features as libraries
 from bench_inventory import errors as registry_errors
 from test_inputs import owner_errors
 from workspace import DEPENDENCY_TABLES, LICENSES, ROOT, published, read, report, workspace
@@ -357,7 +358,10 @@ def bench_errors(config):
             flags.extend(["--cfg", "straumr_bench_allocations"])
         if cpu in ("native", "allocations"):
             name = "bench-timing" if cpu == "native" else "bench-allocations"
-            expected = {"name": name, "packages": ["straumr-bench"], "rustflags": flags}
+            expected = {"name": name, "resolve": "group",
+                        "without": ["straumr-bench/pac", "straumr-bench/observer", "straumr-proxy/pac",
+                                    "straumr-diagnostics/observer"],
+                        "packages": ["straumr-bench"], "rustflags": flags}
             lanes = config["lint_sweep"]
             if cpu == "allocations":
                 expected["only"] = ["installed_allocator_sees_a_known_block"]
@@ -415,6 +419,10 @@ def lane_errors(config):
             if name in seen and name in FULL_SWEEPS:
                 yield f"{name}: duplicate sweep"
             seen.add(name)
+            if name in FULL_SWEEPS and lane.get("resolve") != "workspace":
+                yield f"{name}: must resolve the workspace"
+            if name == ALONE_SWEEP and lane.get("resolve") != "alone":
+                yield f"{name}: must resolve each library alone"
             env = lane.get("env", {})
             if name in native:
                 if (section != "check" or "target" in lane or lane.get("rustflags") != ["-Ctarget-cpu=native"]
@@ -543,6 +551,8 @@ def main():
         if projected != source:
             path.write_text(projected, encoding="utf-8")
         config = tomllib.loads(projected)
+        libraries.MATRIX.write_text(libraries.projection(published(inventory)), encoding="utf-8")
+    libraries.verify(published(inventory))
     errors.extend(lane_errors(config))
     sweeps = [entry for entry in config["check"] + config["lint_sweep"]
               if entry["name"] in (*FULL_SWEEPS, ALONE_SWEEP)
@@ -563,8 +573,6 @@ def main():
                     errors.append(f"{name} sweep: {label} {field}: {', '.join(sorted(difference))}")
         if sweep.get("no_default_features"):
             errors.append(f"{name} sweep: defaults must be enabled")
-        if alone and sweep.get("feature_unification") != "package":
-            errors.append(f"{name} sweep: features must be unified per package")
         if alone and (sweep not in config["lint_sweep"] or sweep.get("when", "always") != "always"):
             errors.append(f"{name} sweep: must be a lint sweep of every check")
 

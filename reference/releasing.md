@@ -84,11 +84,15 @@ out of the packages. A normal or build dependency cannot use this exception.
        python3 -IB scripts/check_release.py
 
    The first phase uses Cargo metadata to find every publishable member
-   and its features. For each member, a separate `brokkr clippy --lib` checks
+   and its features. It verifies the release-only sweeps in
+   `brokkr.d/libraries.toml` and runs each with `brokkr clippy --lib --sweep`.
+   With `resolve = "alone"`, brokkr builds each owner separately. This checks
    defaults, no defaults, and each non-default feature alone with defaults off.
    Only the selected library and its production dependencies participate. A
    warning fails the check. Each invocation takes the lock itself. To repeat
    just this phase, run `python3 -IB scripts/check_library_features.py`.
+   Refresh the sweeps after a feature change with
+   `brokkr lock run -- python3 -IB scripts/check_workspace.py --write-lanes`.
 
    If a feature deliberately requires a choice of drivers, give users a
    `compile_error!` in the crate and record its exact message under

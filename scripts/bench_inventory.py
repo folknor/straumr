@@ -33,7 +33,7 @@ def errors(config, text=lambda path: path.read_text(encoding='utf-8')):
             scripts.add(script)
     for path in sorted((set(src.glob('*.rs')) | set((ROOT / 'brokkr.d').glob('benches*.toml'))) - generated):
         yield f'{path}: no longer projected by the catalog'
-    if sorted(files) != sorted(config.get('include', [])):
+    if sorted(files | {'brokkr.d/libraries.toml'}) != sorted(config.get('include', [])):
         yield 'bench include list differs from family tables'
     found = {p for p in (ROOT / 'benches').glob('*/*.lua') if p.parent.name not in {'lib', 'tests'}}
     for path in sorted(found ^ scripts):
