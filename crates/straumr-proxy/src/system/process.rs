@@ -25,7 +25,6 @@ use straumr_host::{
 };
 use straumr_time::Cutoff;
 
-#[cfg(all(test, unix))]
 use crate::model::ProxyHelperQuery;
 use straumr_base::{Capacity, Lease};
 static HELPERS: Capacity = Capacity::new(helper::READERS);
@@ -159,6 +158,19 @@ fn reaper_failure(reason: ReaperRefused) -> Failure {
     })
 }
 
+/// For the reports of its process, which name the program.
+pub(super) fn owner(helper: HelperInvocation) -> ProcessOwner {
+    let program = match helper.query {
+        ProxyHelperQuery::GnomeSettings => crate::SettingsHelper::Gsettings,
+        ProxyHelperQuery::NetworkManagerSettings => crate::SettingsHelper::Nmcli,
+        ProxyHelperQuery::NetworkManagerLease => crate::SettingsHelper::LEASE,
+    };
+    ProcessOwner::Helper {
+        number: helper.number,
+        name: program.command(),
+    }
+}
+
 /// What the program printed and how it ended. None if there is no such program.
 fn supervise(
     helper: HelperInvocation,
@@ -173,7 +185,7 @@ fn supervise(
     let reaper = straumr_host::process::reaper().map_err(reaper_failure)?;
     let (child, streams) = match reaper.spawn(
         &mut command,
-        ProcessOwner::ProxyHelper(helper.number),
+        owner(helper),
         Some(Arc::clone(&slot)),
     ) {
         Ok(child) => child,
@@ -286,7 +298,7 @@ mod tests {
                     straumr_test_support::HostTool::Cat
                         .command()
                         .stdin(Stdio::piped()),
-                    ProcessOwner::ProxyHelper(helper.number),
+                    owner(helper),
                     None,
                 )
                 .unwrap();

@@ -1112,7 +1112,8 @@ of a pipe, and for each failed look at whether the process has ended while the s
 warning if it is about the process or its standard error, and otherwise at debug, since a server that
 goes away shows like that. The operation and the timeout in `SftpEnd::TimedOut` have the same types as
 `straumr_sftp::PipeOp` and `straumr_sftp::Timeout`. `ProcessStopFailed` is a kill or a reap that failed,
-of the process of a session or of a settings helper, with the `owner` and the `pid`, always a warning. Its `op` has the
+of the process of a session or of a settings helper, with the `owner` and the `pid`, always a warning. The
+`owner` is the session, or a `Helper` with its number and the `name` of the program, `gsettings` or `nmcli`. Its `op` has the
 type of `straumr_sftp::StopOp`.
 
 A refused certificate is an event, since the handshake that finds it is often many layers below
@@ -1264,7 +1265,8 @@ Some events say what no error does:
   effective `timeout`, the shorter of `shutdown_timeout` and the time left under the session
   deadline when that wait began. It logs at Debug since every request had its answer.
 - `ProcessOutlivesKill`, at `Warn`: a process is still there five seconds after its kill. Once for
-  each, with its `pid` and the `count` of all that are waited for and were seen to outlive theirs. At most 256 reports wait to be told, including late reap failures. Further arrivals are counted until there is room.
+  each, with its `pid` and the `count` of all that are waited for and were seen to outlive theirs. At most 256 reports wait to be told, including late reap failures.
+  The `owner` says whose process it is, and names a helper program.
 - `ProcessCapacity`, at `Warn`: no `ssh` and no settings helper was started, since as many processes as the
   `limit` are there or are still waited for after a kill. It comes for each refusal. The error of whoever
   wanted one is `Error::WorkerCapacity` in straumr-sftp and `WorkerFailure::Capacity` in straumr-proxy.

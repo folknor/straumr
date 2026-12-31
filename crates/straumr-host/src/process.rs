@@ -341,7 +341,10 @@ mod tests {
     fn helper() -> ProcessOwner {
         static ID: std::sync::LazyLock<crate::HelperId> =
             std::sync::LazyLock::new(crate::HelperId::next);
-        ProcessOwner::ProxyHelper(*ID)
+        ProcessOwner::Helper {
+            number: *ID,
+            name: "helper",
+        }
     }
     fn session() -> ProcessOwner {
         static ID: std::sync::LazyLock<crate::SessionId> =

@@ -112,7 +112,10 @@ fn each_event_level_can_enable_diagnostics() {
             log::Level::Warn,
             Event::new(straumr_host::telemetry::Event::ProcessOutlivesKill {
                 refused: None,
-                owner: ProcessOwner::ProxyHelper(straumr_base::ids::HelperId::next()),
+                owner: ProcessOwner::Helper {
+                    number: straumr_base::ids::HelperId::next(),
+                    name: "gsettings",
+                },
                 pid: straumr_host::ProcessId(7),
                 count: 1,
             }),

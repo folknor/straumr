@@ -378,7 +378,7 @@ its place after the caller gives up.
   refused (`Start`) and one that is gone without a result (`Stopped`). A helper program that does not end when
   it is killed keeps its place for as long as it can be waited for, and no lookup waits
   for that. The events
-  `ProcessStopFailed` and `ProcessOutlivesKill` of `straumr-host` tell of it. On macOS the limit of
+  `ProcessStopFailed` and `ProcessOutlivesKill` of `straumr-host` tell of it, with the name of the program. On macOS the limit of
   256 concurrent CFNetwork evaluations is separate (`NativePacFailure::Worker`).
 - Boa has 64 script workers with 16 MiB of stack each and
   16 DNS workers. Without a script worker the load fails with

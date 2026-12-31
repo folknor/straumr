@@ -28,7 +28,7 @@ straumr_diagnostics::events! {Event {
         Warn,
         Some(match owner {
             ProcessOwner::SftpSession(id) => Subject::Session(id),
-            ProcessOwner::ProxyHelper(id) => Subject::Helper(id),
+            ProcessOwner::Helper { number, .. } => Subject::Helper(number),
         }),
     ),
     /// Ending a process failed. After a refused kill it can go on for as long as it likes. After
@@ -44,7 +44,7 @@ straumr_diagnostics::events! {Event {
         Warn,
         Some(match owner {
             ProcessOwner::SftpSession(id) => Subject::Session(id),
-            ProcessOwner::ProxyHelper(id) => Subject::Helper(id),
+            ProcessOwner::Helper { number, .. } => Subject::Helper(number),
         }),
     ),
     /// The system refused a thread. What needed it fails or goes on without, which its

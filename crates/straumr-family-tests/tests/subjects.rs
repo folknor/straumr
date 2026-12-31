@@ -255,7 +255,11 @@ mod tests {
                 code: 8,
             })
         };
-        let delayed = late(ProcessOwner::ProxyHelper(first.number));
+        let delayed = late(ProcessOwner::Helper {
+            number: first.number,
+            name: "gsettings",
+        });
+        assert!(delayed.line().to_string().contains("gsettings"));
         assert_eq!(
             exit(first).subject(),
             Some(EventSubject::Helper(first.number))

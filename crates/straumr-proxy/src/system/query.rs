@@ -69,6 +69,11 @@ fn each_request_selects_its_program_and_exit_policy() {
     ] {
         assert_eq!(query.program().command(), command);
         assert_eq!(query.purpose(), purpose);
+        // A report of a hung one names the program.
+        let owner = super::process::owner(crate::model::HelperInvocation::new(purpose));
+        assert!(
+            matches!(owner, straumr_host::ProcessOwner::Helper { name, .. } if name == command)
+        );
     }
     assert_eq!(
         Query::Lease.args(),

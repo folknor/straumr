@@ -9,14 +9,19 @@ pub mod process;
 pub mod telemetry;
 use straumr_base::ids::{ConnectionId, HelperId, SessionId};
 use telemetry::Event;
-/// What a process was started for.
+/// Whose a process is, on all reports about its end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ProcessOwner {
     /// The SFTP session with this number, which mostly speaks through `ssh`.
     SftpSession(SessionId),
-    /// Reading proxy settings, by a program such as `gsettings`.
-    ProxyHelper(HelperId),
+    /// A program that was asked for something once. Whoever starts it names it here, so that a
+    /// report of a hung one says which it is.
+    Helper {
+        /// This one run of it, on all reports about it.
+        number: HelperId,
+        name: &'static str,
+    },
 }
 
 /// A step in ending a process.
