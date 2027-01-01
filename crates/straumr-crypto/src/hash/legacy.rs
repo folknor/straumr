@@ -133,8 +133,9 @@ fn md5_block(s: &mut [u32; 4], block: &[u8; 64]) {
 
 macro_rules! digest {
     ($name:ident, $compression:ident, $block:ident, $doc:literal) => {
-        #[derive(Clone)]
-        struct $compression;
+        /// Portable, as there is no kernel for it.
+        #[derive(Clone, Copy)]
+        pub struct $compression(());
 
         impl Compress<64> for $compression {
             type State = [u32; 4];
@@ -142,7 +143,11 @@ macro_rules! digest {
             const LENGTH_BYTES: usize = 8;
             const LENGTH_BIG_ENDIAN: bool = false;
 
-            fn blocks(state: &mut Self::State, data: &[[u8; 64]]) {
+            fn detect() -> Self {
+                Self(())
+            }
+
+            fn blocks(self, state: &mut Self::State, data: &[[u8; 64]]) {
                 for block in data {
                     $block(state, block);
                 }

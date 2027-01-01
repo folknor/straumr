@@ -436,11 +436,11 @@ Every published crate sets either `#![forbid(unsafe_code)]` or
 - **`straumr-base` (`#![deny(unsafe_code)]`):** memory wiping, with an empty block of inline assembly (`src/wipe.rs`),
   which the other crates use from safe code, and the Core Foundation bindings that the macOS
   adapters share (`src/cf.rs`). Tests inspect wiped spare capacity in `src/wipe/zeroize.rs`.
-- **`straumr-crypto` (`#![deny(unsafe_code)]`):** runtime CPU feature dispatch and
-  wide x86 AES/GCM/GHASH vector loads/stores (`src/cpu.rs` and
-  `src/cipher/`), wiping of vector registers (`src/cpu/memory.rs`), inline-assembly constant-time barrier
+- **`straumr-crypto` (`#![deny(unsafe_code)]`):** runtime CPU feature dispatch (`src/cpu.rs`), loads,
+  stores and wiping of vectors (`src/cpu/memory.rs`), inline-assembly constant-time barrier
   (`src/ct/barrier.rs`), and, in tests, Valgrind Memcheck requests
-  (`src/memcheck.rs`).
+  (`src/memcheck.rs`). No kernel has any. The rule `crypto-unsafe-owners` of `brokkr.toml`
+  refuses it anywhere else.
   See [CPU.md](../crates/straumr-crypto/CPU.md).
 - **`straumr-pki` (`#![deny(unsafe_code)]`):** Windows CryptoAPI and
   macOS Security.framework bindings (`src/system/`).

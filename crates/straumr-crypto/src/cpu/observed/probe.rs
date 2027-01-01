@@ -1,18 +1,17 @@
-use super::{Features, Level, cap, cap::questions, with_only};
+use super::{Features, Level, TOKENS, cap, cap::questions, with_only};
+use crate::cpu::{detect, process};
 
 /// What `level` leaves of this CPU within the caps of the process and the
 /// thread. It does not ask `host`, whose answer is what is to be checked.
 fn left(level: Level) -> Features {
-    let found = super::super::process::settings()
-        .cap()
-        .limit(super::super::detect());
+    let found = process::limit(detect());
     level.limit(cap().map_or(found, |mask| found.intersection(mask)))
 }
 
 fn enter<R>(what: &str, level: Level, f: impl FnOnce() -> R) -> R {
     let left = left(level);
     with_only(level.features, || {
-        for token in super::super::TOKENS {
+        for token in TOKENS {
             assert_eq!(
                 (token.granted)(),
                 left.contains(token.required),
@@ -72,10 +71,10 @@ fn unwinding_a_nested_level_restores_the_query_count() {
 pub(crate) fn probe_every_level(what: &str, suite: impl Fn()) {
     assert!(cap().is_none(), "{what}: started under a level");
     let mut seen = std::vec::Vec::new();
-    for level in super::LEVELS {
+    for level in crate::cpu::levels::LEVELS {
         let left = left(*level);
         if !seen.contains(&left) {
-            super::report_level(what, *level, left);
+            std::eprintln!("{what}: level {} with {left:?}", level.name);
             seen.push(left);
             enter(what, *level, &suite);
         }

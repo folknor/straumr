@@ -42,10 +42,8 @@ use crate::ct::{ConstantTimeEq, ConstantTimeLess};
 use crate::rng::RngCore;
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
-mod blinding;
+pub(crate) mod blinding;
 mod crt;
-#[cfg(any(test, straumr_probe))]
-pub use blinding::assert_fresh_blinding;
 #[cfg(not(test))]
 use blinding::{Blinder, blinding_pair};
 #[cfg(test)]

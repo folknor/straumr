@@ -430,12 +430,7 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn ifma_mul_base_matches_portable() {
-        let isa = crate::cpu::Avx512IfmaVl::get();
-        crate::cpu::report_kernel(
-            "edwards25519",
-            &"avx512-ifma comb vs portable",
-            isa.is_some(),
-        );
+        let isa = crate::cpu::granted("edwards25519 vs portable", crate::cpu::Avx512IfmaVl::get());
         let Some(isa) = isa else { return };
         for s in &scalars(b"edwards25519-comb-ifma") {
             let digits = radix16_signed(s);

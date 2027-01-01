@@ -5,7 +5,6 @@
 //! constant `x⁶³ + x⁶² + x⁵⁷` (no bit shifts across the 256-bit product).
 //! Each eight-vector chunk is aggregated (Karatsuba products summed
 //! unreduced) and reduced once.
-#![allow(unsafe_code)]
 #![allow(
     clippy::cast_possible_wrap,
     reason = "two's-complement reinterpretation in constant-time and carry arithmetic"
@@ -22,12 +21,12 @@ const HTAB_LEN: usize = G * 4;
 /// The GHASH key table: `htab[i] = H^(HTAB_LEN − i) · x` in the bit-reflected
 /// (POLYVAL) form, so a chunk of `m` blocks multiplies block `t` by
 /// `htab[HTAB_LEN − m + t]` and a vector of consecutive blocks loads its
-/// powers with one load.
+/// powers with one load. Each power is in memory as its vector lane is.
 #[derive(Clone)]
-pub(in crate::cipher) struct HTable([u128; HTAB_LEN]);
+pub(in crate::cipher) struct HTable([[u8; 16]; HTAB_LEN]);
 impl straumr_base::wipe::Zeroize for HTable {
     fn zeroize(&mut self) {
-        self.0.zeroize();
+        self.0.as_flattened_mut().zeroize();
     }
 }
 
@@ -85,156 +84,151 @@ impl<V: Lanes> Acc<V> {
     }
 }
 
-/// The `n` power vectors (and their Karatsuba halves) for a chunk of `m`
-/// blocks: vector `j` holds `htab[HTAB_LEN − m + j·L ..]`.
-#[inline(always)]
-fn load_powers<V: Lanes>(isa: V::Cpu, htab: &HTable, n: usize, hp: &mut [V; G], hk: &mut [V; G]) {
-    const { assert!(G * V::L <= HTAB_LEN && size_of::<V>() == V::L * 16) };
-    // The last n vectors in descending order. Every load borrows an
-    // entire vector of powers, even for the narrower final chunk.
-    let powers = htab.0.rchunks_exact(V::L).take(n).rev();
-    for (j, words) in powers.enumerate() {
-        // SAFETY: each exact chunk contains one unaligned vector.
-        let h = unsafe { V::load(words.as_ptr().cast()) };
-        hp[j] = h;
-        hk[j] = h.xor(isa, h.swap64(isa));
+/// The powers by which the vectors of one chunk are multiplied, and the
+/// Karatsuba halves of them.
+pub(in crate::cipher) struct Powers<V: Lanes> {
+    pub(in crate::cipher) h: cpu::Wiped<V, G>,
+    pub(in crate::cipher) hk: cpu::Wiped<V, G>,
+}
+
+impl<V: Lanes> Powers<V> {
+    #[inline(always)]
+    fn none(isa: V::Cpu) -> Self {
+        Powers {
+            h: cpu::Wiped([V::zero(isa); G]),
+            hk: cpu::Wiped([V::zero(isa); G]),
+        }
+    }
+
+    /// Those for a full group, as the stitched loop always hashes.
+    #[inline(always)]
+    pub(in crate::cipher) fn of_group(isa: V::Cpu, htab: &HTable) -> Self {
+        let mut powers = Self::none(isa);
+        powers.load(isa, htab, G);
+        powers
+    }
+
+    /// Takes those for a chunk of `n` vectors, `m` blocks: vector `j` holds
+    /// `htab[HTAB_LEN − m + j·L ..]`.
+    #[inline(always)]
+    fn load(&mut self, isa: V::Cpu, htab: &HTable, n: usize) {
+        const { assert!(G * V::L <= HTAB_LEN && HTAB_LEN.is_multiple_of(V::L)) };
+        // The last n vectors of the table, which end with the first power.
+        let powers = V::chunks(&htab.0).0.iter().rev().take(n).rev();
+        for ((h, hk), power) in self.h.iter_mut().zip(self.hk.iter_mut()).zip(powers) {
+            *h = V::load(power);
+            *hk = h.xor(isa, h.swap64(isa));
+        }
     }
 }
 
-/// The stitched loop always hashes a full group.
-#[inline(always)]
-pub(in crate::cipher) fn group_powers<V: Lanes>(
-    isa: V::Cpu,
-    htab: &HTable,
-    hp: &mut [V; G],
-    hk: &mut [V; G],
-) {
-    load_powers(isa, htab, G, hp, hk);
-}
-
 /// Byte-reverse each GHASH block for the reflected representation.
-///
-/// # Safety
-/// `p` must be readable for `16 * V::L` bytes.
 #[inline(always)]
-pub(in crate::cipher) unsafe fn load_data<V: Lanes>(isa: V::Cpu, p: *const u8) -> V {
-    // SAFETY: The caller provides one full unaligned vector.
-    let v = unsafe { V::load(p) };
-    v.bswap(isa)
+pub(in crate::cipher) fn load_data<V: Lanes>(isa: V::Cpu, from: &V::Chunk) -> V {
+    V::load(from).bswap(isa)
 }
 
-/// Folds the `n · L` blocks at `p` into `a` with one reduction, using the
-/// powers in `hp`/`hk` (from [`load_powers`] for exactly `n · L` blocks).
-///
-/// # Safety
-/// `1 <= n <= G`. Provide `16 * n * V::L` readable bytes at `p` in one allocation.
+/// Folds a full group into `a` with one reduction.
 #[inline(always)]
-pub(in crate::cipher) unsafe fn ghash_chunk<V: Lanes>(
+pub(in crate::cipher) fn ghash_group<V: Lanes>(
     isa: V::Cpu,
     a: __m128i,
-    hp: &[V; G],
-    hk: &[V; G],
-    p: *const u8,
-    n: usize,
+    powers: &Powers<V>,
+    group: &[V::Chunk; G],
 ) -> __m128i {
+    ghash_chunk(isa, a, powers, group)
+}
+
+/// Folds the vectors of `chunk`, at most `G`, into `a` with one reduction,
+/// using the powers for exactly as many.
+#[inline(always)]
+fn ghash_chunk<V: Lanes>(
+    isa: V::Cpu,
+    a: __m128i,
+    powers: &Powers<V>,
+    chunk: &[V::Chunk],
+) -> __m128i {
+    let Some((first, rest)) = chunk.split_first() else {
+        return a;
+    };
     let mut acc = Acc::<V>::new(isa);
-    for j in 0..n {
-        // SAFETY: j is below the group size, so vector j fits in the supplied range.
-        let mut d = unsafe { load_data::<V>(isa, p.add(16 * V::L * j)) };
-        if j == 0 {
-            d = d.xor(isa, V::lane0(isa, a));
-        }
-        acc.mul(isa, d, hp[j], hk[j]);
+    let d = load_data::<V>(isa, first).xor(isa, V::lane0(isa, a));
+    acc.mul(isa, d, powers.h[0], powers.hk[0]);
+    for (j, vector) in (1..).zip(rest) {
+        // An index, so that a longer chunk would fail and not be cut short.
+        let d = load_data::<V>(isa, vector);
+        acc.mul(isa, d, powers.h[j], powers.hk[j]);
     }
     acc.reduce(isa)
 }
 
-/// GHASH over the `n` blocks at `p`: full chunks of `G · L` blocks,
-/// then one chunk of the whole vectors left, then (narrower `V` only) the
-/// last `< L` blocks in 128-bit form.
-///
-/// # Safety
-/// `p` must be readable for `16 * n` bytes in one allocation.
+/// GHASH over `blocks`: full chunks of `G · L` blocks, then one chunk of the
+/// whole vectors left, then (wider `V` only) the last `< L` blocks in 128-bit
+/// form.
 #[inline(always)]
-pub(in crate::cipher) unsafe fn ghash_run<V: Lanes>(
+pub(in crate::cipher) fn ghash_run<V: Lanes>(
     isa: V::Cpu,
     htab: &HTable,
     mut a: __m128i,
-    mut p: *const u8,
-    mut n: usize,
+    blocks: &[[u8; 16]],
 ) -> __m128i {
-    // SAFETY: Each group checks its block count against the remaining n before
-    // advancing by that many blocks. The scalar tail uses one block per lane.
-    unsafe {
-        let l = V::L;
-        let mut hp = cpu::Wiped([V::zero(isa); G]);
-        let mut hk = cpu::Wiped([V::zero(isa); G]);
-        if n >= G * l {
-            load_powers(isa, htab, G, &mut hp, &mut hk);
-            while n >= G * l {
-                a = ghash_chunk::<V>(isa, a, &hp, &hk, p, G);
-                p = p.add(16 * G * l);
-                n -= G * l;
+    let (vectors, blocks) = V::chunks(blocks);
+    if !vectors.is_empty() {
+        let mut powers = Powers::<V>::none(isa);
+        let (groups, rest) = vectors.as_chunks::<G>();
+        if !groups.is_empty() {
+            powers.load(isa, htab, G);
+            for group in groups {
+                a = ghash_group(isa, a, &powers, group);
             }
         }
-        let v = n / l;
-        if v > 0 {
-            load_powers(isa, htab, v, &mut hp, &mut hk);
-            a = ghash_chunk::<V>(isa, a, &hp, &hk, p, v);
-            p = p.add(16 * v * l);
-            n -= v * l;
+        if !rest.is_empty() {
+            powers.load(isa, htab, rest.len());
+            a = ghash_chunk(isa, a, &powers, rest);
         }
-        if n > 0 {
-            let isa = isa.xmm();
-            let mut hp = cpu::Wiped([Xmm::zero(isa); G]);
-            let mut hk = cpu::Wiped([Xmm::zero(isa); G]);
-            load_powers(isa, htab, n, &mut hp, &mut hk);
-            a = ghash_chunk::<Xmm>(isa, a, &hp, &hk, p, n);
-        }
-        a
     }
+    if !blocks.is_empty() {
+        let isa = isa.xmm();
+        let mut powers = Powers::<__m128i>::none(isa);
+        powers.load(isa, htab, blocks.len());
+        a = ghash_chunk(isa, a, &powers, __m128i::chunks(blocks).0);
+    }
+    a
 }
 
 #[inline(always)]
 fn ghash_kernel<V: Lanes>(isa: V::Cpu, htab: &HTable, x: u128, data: &[[u8; 16]]) -> u128 {
-    // SAFETY: the pointer covers exactly the whole blocks of `data`.
-    unsafe {
-        let a = cpu::from_array(&x.to_le_bytes());
-        let a = ghash_run::<V>(isa, htab, a, data.as_ptr().cast(), data.len());
-        let mut out = [0u8; 16];
-        cpu::to_array(&mut out, a);
-        u128::from_le_bytes(out)
-    }
+    let a = cpu::from_array(&x.to_le_bytes());
+    let a = ghash_run::<V>(isa, htab, a, data);
+    let mut out = [0u8; 16];
+    cpu::to_array(&mut out, a);
+    u128::from_le_bytes(out)
 }
 
 /// The POLYVAL product `a · b · x⁻¹²⁸` of two reflected elements.
 #[inline(always)]
 fn dot(isa: WideXmm, a: u128, b: u128) -> u128 {
-    {
-        let a = Xmm::from(cpu::from_array::<__m128i, _, _>(&a.to_le_bytes()));
-        let b = Xmm::from(cpu::from_array::<__m128i, _, _>(&b.to_le_bytes()));
-        let mut acc = Acc::<Xmm>::new(isa);
-        acc.mul(isa, a, b, b.xor(isa, b.swap64(isa)));
-        let mut out = [0u8; 16];
-        cpu::to_array(&mut out, acc.reduce(isa));
-        u128::from_le_bytes(out)
-    }
+    let a: __m128i = cpu::from_array(&a.to_le_bytes());
+    let b: __m128i = cpu::from_array(&b.to_le_bytes());
+    let mut acc = Acc::<__m128i>::new(isa);
+    acc.mul(isa, a, b, b.xor(isa, b.swap64(isa)));
+    let mut out = [0u8; 16];
+    cpu::to_array(&mut out, acc.reduce(isa));
+    u128::from_le_bytes(out)
 }
 
 /// Builds the key table from the POLYVAL-form key `k1` (powers in the
 /// POLYVAL sense: `k_{i+1} = dot(k_i, k1)`).
 #[inline(always)]
 fn table_from(isa: WideXmm, k1: u128) -> HTable {
-    {
-        let mut t = [0u128; HTAB_LEN];
-        let mut k = k1;
-        for i in (0..HTAB_LEN).rev() {
-            t[i] = k;
-            k = dot(isa, k, k1);
-        }
-        straumr_base::wipe::Zeroize::zeroize(&mut k);
-        HTable(t)
+    let mut t = [[0; 16]; HTAB_LEN];
+    let mut k = k1;
+    for power in t.iter_mut().rev() {
+        *power = k.to_le_bytes();
+        k = dot(isa, k, k1);
     }
+    straumr_base::wipe::Zeroize::zeroize(&mut k);
+    HTable(t)
 }
 
 /// The GHASH key table for hash subkey `h` (a GCM block read big-endian).
@@ -260,7 +254,7 @@ cpu::entry! { WideXmm => @CLMUL_X86_GHASH_TABLE
 
 /// The entry point of one tier, into which the generic body inlines.
 macro_rules! tier_entries {
-    ($m:ident, $V:ident, $Token:ident, $seal:ident, $open:ident, $ghash:ident) => {
+    ($m:ident, $V:ty, $Token:ident, $seal:ident, $open:ident, $ghash:ident) => {
         mod $m {
             use super::*;
 

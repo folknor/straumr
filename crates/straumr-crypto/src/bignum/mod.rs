@@ -28,7 +28,7 @@ pub(crate) mod test_support;
 mod uint;
 
 pub use boxed::{BoxedUint, SecretInt, WidthError};
-pub(crate) use boxed_montgomery::selected_kernel as montgomery_selected_kernel;
+pub(crate) use boxed_montgomery::selected as montgomery_selected;
 pub(crate) use boxed_montgomery::{
     BoxedMontModulus, Digit, FactorPower, Montgomery, MontgomeryPowers, Residue,
 };

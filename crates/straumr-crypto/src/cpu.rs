@@ -30,13 +30,15 @@
 //!   against the token's row.
 //!
 //! No `unsafe` block in a kernel may contain an intrinsic: it would hide a
-//! missing feature. Vectors are read and written with [`load`], [`store`],
-//! [`from_array`] and [`to_array`], which are plain memory accesses and
-//! need no token.
+//! missing feature. Vectors are read and written with [`from_array`] and
+//! [`to_array`], which are plain memory accesses and need no token.
 //!
-//! Only a test binary, a benchmark build (`straumr_bench`) and a build that
-//! tests look into from outside (`straumr_probe`) can take features away:
-//! through `STRAUMR_TEST_CPU`, which `process` reads, or, but for the benchmarks, `levels`.
+//! Two things are not in a build that ships, and the modules below decide
+//! which builds have them, each with an empty one for the others. `process`
+//! takes features away as `STRAUMR_TEST_CPU` says: in a test binary, in a build
+//! that tests look into from outside (`straumr_probe`) and in a benchmark build
+//! (`straumr_bench`). `observed` records which kernels ran, and can take
+//! features away from one thread: in the first two alone.
 #![allow(unsafe_code)]
 #![cfg_attr(
     not(any(target_arch = "x86_64", target_arch = "aarch64")),
@@ -52,12 +54,20 @@ use std::sync::OnceLock;
 
 #[cfg(any(test, straumr_bench, straumr_probe))]
 pub(crate) mod levels;
-#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[cfg(any(test, straumr_probe))]
+pub(crate) mod observed;
+#[cfg(not(any(test, straumr_probe)))]
+#[path = "cpu/unobserved.rs"]
+pub(crate) mod observed;
+#[cfg(target_arch = "aarch64")]
 mod ops_arm;
 #[cfg(target_arch = "x86_64")]
 mod ops_x86;
 #[cfg(any(test, straumr_bench, straumr_probe))]
 pub(crate) mod process;
+#[cfg(not(any(test, straumr_bench, straumr_probe)))]
+#[path = "cpu/unmasked.rs"]
+mod process;
 
 /// A set of CPU features, one bit per row of [`FEATURES`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,23 +80,6 @@ impl Features {
 
     const fn with(self, other: Self) -> Self {
         Features(self.0 | other.0)
-    }
-
-    #[cfg(any(test, straumr_bench, straumr_probe))]
-    const fn intersection(self, other: Self) -> Self {
-        Features(self.0 & other.0)
-    }
-
-    #[cfg(any(test, straumr_probe))]
-    const fn without(self, other: Self) -> Self {
-        Features(self.0 & !other.0)
-    }
-
-    /// The names of the features in the set.
-    #[cfg(any(test, straumr_probe))]
-    fn names(self) -> std::vec::Vec<&'static str> {
-        let all = FEATURES.iter().map(|(name, _)| *name);
-        all.filter(|name| self.contains(bit(name))).collect()
     }
 }
 
@@ -188,9 +181,7 @@ macro_rules! features {
             found
         }
 
-        /// What this build was compiled to use without asking.
-        #[cfg(any(test, straumr_probe))]
-        const COMPILED_IN: &[(&str, bool)] = &[$(($name, cfg!(target_feature = $name))),*];
+        observed::compiled_in! { $($name)* }
     };
 }
 
@@ -231,72 +222,14 @@ features! {
 // Targets without accelerated kernels.
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 features! {}
-#[cfg(all(
-    any(test, straumr_probe),
-    not(any(target_arch = "x86_64", target_arch = "aarch64"))
-))]
-const TOKENS: &[Token] = &[];
-
-/// A token as the tests of the table and the probe see it.
-#[cfg(any(test, straumr_probe))]
-struct Token {
-    name: &'static str,
-    required: Features,
-    granted: fn() -> bool,
-}
-
-/// What every CPU of the architecture has, and every build for it uses.
-#[cfg(any(test, straumr_probe))]
-const BASELINE: Features = required(if cfg!(target_arch = "x86_64") {
-    &["sse2"]
-} else if cfg!(target_arch = "aarch64") {
-    &["neon"]
-} else {
-    &[]
-});
-
-/// The features beyond `allowed` that this build was compiled to use without asking.
-///
-/// Covers the feature table and, on x86-64, the later features listed here. rustc
-/// gives a program no way to ask for all it was compiled with.
-#[cfg(any(test, straumr_probe))]
-fn compiled_beyond(allowed: Features) -> std::vec::Vec<&'static str> {
-    #[cfg(target_arch = "x86_64")]
-    macro_rules! compiled_in {
-        ($($name:tt)+) => { &[$(($name, cfg!(target_feature = $name))),+] };
-    }
-    #[cfg(target_arch = "x86_64")]
-    let unprobed: &[(&str, bool)] = compiled_in![
-        "adx" "avx512bitalg" "avx512cd" "avx512dq" "avx512vbmi" "avx512vbmi2" "avx512vnni"
-        "avx512vpopcntdq" "gfni" "lzcnt" "movbe" "rdrand" "rdseed" "xsavec" "xsaves"
-    ];
-    #[cfg(not(target_arch = "x86_64"))]
-    let unprobed: &[(&str, bool)] = &[];
-    COMPILED_IN
-        .iter()
-        .filter(|(name, _)| !allowed.contains(bit(name)))
-        .chain(unprobed)
-        .filter(|(_, on)| *on)
-        .map(|(name, _)| *name)
-        .collect()
-}
-
-/// What this build was compiled to use that a Sandy Bridge lacks.
-#[cfg(all(test, target_arch = "x86_64"))]
-pub(crate) fn compiled_beyond_sandy_bridge() -> std::vec::Vec<&'static str> {
-    compiled_beyond(levels::Level::SANDYBRIDGE.features.unwrap())
-}
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+observed::token_table! {}
 
 /// The detected features, minus what a test or bench run masks.
 #[inline]
 fn host() -> Features {
     static HOST: OnceLock<Features> = OnceLock::new();
-    *HOST.get_or_init(|| {
-        let found = detect();
-        #[cfg(any(test, straumr_bench, straumr_probe))]
-        let found = process::settings().cap().limit(found);
-        found
-    })
+    *HOST.get_or_init(|| process::limit(detect()))
 }
 
 /// Whether every feature of `needed` may be used now.
@@ -304,10 +237,38 @@ fn host() -> Features {
 /// entry point can require proof of the very features that were checked.
 #[inline]
 fn available(needed: Features) -> bool {
-    #[cfg(not(any(test, straumr_probe)))]
-    return host().contains(needed);
-    #[cfg(any(test, straumr_probe))]
-    levels::answer(host(), needed)
+    observed::answer(host(), needed)
+}
+
+/// An instruction set that kernels are written for, as [`kernels`](crate::kernels)
+/// tells of it: the CPU features of one row of the token table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Isa(&'static str);
+
+impl Isa {
+    /// The features that the row names, joined by `+`, as rustc spells them. What they
+    /// imply beyond that is not added.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        self.0
+    }
+
+    pub(crate) fn of<T: Capability>(_: T) -> Self {
+        T::ISA
+    }
+
+    /// Of no token, for the tests of the record itself.
+    #[cfg(test)]
+    pub(crate) const SYNTHETIC: Self = Self("synthetic");
+}
+
+/// What the tokens have in common.
+pub(crate) trait Capability: Copy {
+    const ISA: Isa;
+}
+
+macro_rules! joined {
+    ($first:literal $($more:literal)*) => { concat!($first $(, "+", $more)*) };
 }
 
 /// Declares the tokens and, for each, its arm of `entry!` and `isa_ops!`.
@@ -336,6 +297,10 @@ macro_rules! tokens {
                 }
             }
 
+            impl Capability for $Token {
+                const ISA: Isa = Isa(joined!($($feature)+));
+            }
+
             $(
                 const _: () = assert!(
                     $Token::REQUIRED.contains($Weaker::REQUIRED),
@@ -352,27 +317,21 @@ macro_rules! tokens {
             )?
         )+
 
-        /// Every token and what it needs, for the tests of the table and the
-        /// probe.
-        #[cfg(any(test, straumr_probe))]
-        const TOKENS: &[Token] = &[$(Token {
-            name: stringify!($Token),
-            required: $Token::REQUIRED,
-            granted: || $Token::get().is_some(),
-        }),+];
+        observed::token_table! { $($Token)+ }
 
         /// Writes the entry point of a kernel: a safe function whose first
         /// argument is the token that proves the CPU can run it.
         ///
-        /// `entry!(Token => fn name(args) -> R = kernel;)` calls an attributed
-        /// kernel, `... => body;` a token-passing one, with the token as its
-        /// first argument. A generic entry lists its parameters twice, as
+        /// `entry!(Token => @ID fn name(args) -> R = kernel;)` calls an
+        /// attributed kernel, `... => body;` a token-passing one, with the token
+        /// as its first argument. A generic entry lists its parameters twice, as
         /// declared and as passed on: `fn name{S: Schedule}[S](args)`.
         ///
-        /// `@ID` before the function names the kernel for tests, and `@ID{work}`
+        /// `@ID` names the kernel for tests, and every entry has one. `@ID{work}`
         /// also says how much this call is given, in terms of its arguments.
         /// Builds that are looked into count the calls that returned
-        /// (`levels::returned`), so a kernel need not count for itself.
+        /// (`observed::record`), so a kernel need not count for itself. In the
+        /// others `work` is not even evaluated.
         macro_rules! entry {
             $(($Token => $d($d body:tt)*) => {
                 $crate::cpu::emit_entry! { $Token [$($feature)+] $d($d body)* }
@@ -389,39 +348,20 @@ macro_rules! tokens {
     };
 }
 
-/// The identity under which an entry counts: its constant if it declares one, so
-/// that none is without a use, and otherwise the same path without a name.
-#[cfg(any(test, straumr_probe))]
-macro_rules! kernel_of_entry {
-    ($name:ident $id:ident) => {
-        $crate::cpu::levels::Kernel::$id
-    };
-    ($name:ident) => {
-        $crate::cpu::levels::Kernel(concat!(module_path!(), "::", stringify!($name)))
-    };
-}
-#[cfg(any(test, straumr_probe))]
-pub(crate) use kernel_of_entry;
-
 /// The expansion of [`entry!`]. It does not compile if the features it is given
 /// are more than the token proves, whoever gives them.
 macro_rules! emit_entry {
     (
         $Token:ident [$($feature:tt)+]
-        $(@$id:ident $({$work:expr})?)?
+        @$id:ident $({$work:expr})?
         $(#[$meta:meta])*
         $vis:vis fn $name:ident $({$($generics:tt)*} [$($passed:tt)*])?
         ($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)? = $kernel:path;
     ) => {
-        $(
-            #[cfg(any(test, straumr_probe))]
-            impl $crate::cpu::levels::Kernel {
-                pub(crate) const $id: Self = Self(concat!(module_path!(), "::", stringify!($name)));
-            }
-        )?
+        $crate::cpu::observed::declare! { $Token $id $name }
         $(#[$meta])*
         #[inline]
-        #[allow(unsafe_code, clippy::too_many_arguments)]
+        #[allow(clippy::too_many_arguments)]
         $vis fn $name $(<$($generics)*>)? (
             _: $crate::cpu::$Token, $($arg: $ty),*
         ) $(-> $ret)? {
@@ -434,35 +374,26 @@ macro_rules! emit_entry {
             fn enter $(<$($generics)*>)? ($($arg: $ty),*) $(-> $ret)? {
                 $kernel($($arg),*)
             }
-            #[cfg(any(test, straumr_probe))]
-            let given = $crate::cpu::levels::Runs::once()$($(.of($work))?)?;
-            // SAFETY: the token exists only where the CPU has every feature
-            // of its row, which are the features of `enter`.
-            let result = unsafe { enter $(::<$($passed)*>)? ($($arg),*) };
-            #[cfg(any(test, straumr_probe))]
-            $crate::cpu::levels::returned(
-                $crate::cpu::kernel_of_entry!($name $($id)?),
-                given,
-            );
-            result
+            $crate::cpu::observed::record!($id $({$work})? => {
+                // SAFETY: the token exists only where the CPU has every feature
+                // of its row, which are the features of `enter`.
+                #[allow(unsafe_code)]
+                let result = unsafe { enter $(::<$($passed)*>)? ($($arg),*) };
+                result
+            })
         }
     };
     (
         $Token:ident [$($feature:tt)+]
-        $(@$id:ident $({$work:expr})?)?
+        @$id:ident $({$work:expr})?
         $(#[$meta:meta])*
         $vis:vis fn $name:ident $({$($generics:tt)*} [$($passed:tt)*])?
         ($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)? => $body:path;
     ) => {
-        $(
-            #[cfg(any(test, straumr_probe))]
-            impl $crate::cpu::levels::Kernel {
-                pub(crate) const $id: Self = Self(concat!(module_path!(), "::", stringify!($name)));
-            }
-        )?
+        $crate::cpu::observed::declare! { $Token $id $name }
         $(#[$meta])*
         #[inline]
-        #[allow(unsafe_code, clippy::too_many_arguments)]
+        #[allow(clippy::too_many_arguments)]
         $vis fn $name $(<$($generics)*>)? (
             isa: $crate::cpu::$Token, $($arg: $ty),*
         ) $(-> $ret)? {
@@ -477,16 +408,12 @@ macro_rules! emit_entry {
             ) $(-> $ret)? {
                 $body(isa, $($arg),*)
             }
-            #[cfg(any(test, straumr_probe))]
-            let given = $crate::cpu::levels::Runs::once()$($(.of($work))?)?;
-            // SAFETY: as above.
-            let result = unsafe { enter $(::<$($passed)*>)? (isa, $($arg),*) };
-            #[cfg(any(test, straumr_probe))]
-            $crate::cpu::levels::returned(
-                $crate::cpu::kernel_of_entry!($name $($id)?),
-                given,
-            );
-            result
+            $crate::cpu::observed::record!($id $({$work})? => {
+                // SAFETY: as above.
+                #[allow(unsafe_code)]
+                let result = unsafe { enter $(::<$($passed)*>)? (isa, $($arg),*) };
+                result
+            })
         }
     };
 }
@@ -573,32 +500,25 @@ tokens! { $
 mod memory;
 pub(crate) use memory::*;
 
-/// The one report of which accelerated kernels a differential test ran
-/// against its reference on this host, so a test log shows the coverage the
-/// CPU (and any `STRAUMR_TEST_CPU` mask) allowed: `what: RUNNING kernel` or
-/// `SKIPPED: what: kernel (not supported here)`. Returns `ran`.
+/// The one report of which accelerated kernels a test drove on this host, so that
+/// its log shows the coverage that the CPU (and any `STRAUMR_TEST_CPU` mask)
+/// allowed: `what: RUNNING isa` or `SKIPPED: what: isa (not supported here)`.
+/// `what` is what the kernels are held to.
 #[cfg(test)]
-pub(crate) fn report_kernel(what: &str, kernel: &dyn core::fmt::Display, ran: bool) -> bool {
-    if ran {
-        std::eprintln!("{what}: RUNNING {kernel}");
+pub(crate) fn report(what: &str, isa: Isa, runs: bool) {
+    let isa = isa.name();
+    if runs {
+        std::eprintln!("{what}: RUNNING {isa}");
     } else {
-        straumr_test_support::skipped(format_args!("{what}: {kernel} (not supported here)"));
+        straumr_test_support::skipped(format_args!("{what}: {isa} (not supported here)"));
     }
-    ran
 }
 
-/// Fails if a Mac refuses a token for `needed`, unless `STRAUMR_TEST_CPU` takes
-/// one of its features away. Every Mac with an Arm CPU has all the features in
-/// the table, and the macOS run is the one that has to show the kernels at
-/// work, so a test skipped there must not pass.
-#[cfg(all(test, target_arch = "aarch64"))]
-pub(crate) fn assert_granted_on_a_mac(needed: Features, granted: bool) {
-    assert!(
-        granted
-            || !cfg!(target_os = "macos")
-            || !process::settings().cap().limit(needed).contains(needed),
-        "a Mac without {needed:?}"
-    );
+/// [Reports](report) whether the CPU gave `token`, and returns it.
+#[cfg(test)]
+pub(crate) fn granted<T: Capability>(what: &str, token: Option<T>) -> Option<T> {
+    report(what, T::ISA, token.is_some());
+    token
 }
 
 #[cfg(test)]
@@ -615,11 +535,11 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn build_stays_within_sandy_bridge() {
-        let native = process::settings().native;
+        let native = process::settings().machine.native;
         if !native {
             straumr_test_support::compiler::check_sandy_bridge();
         }
-        let beyond = compiled_beyond_sandy_bridge();
+        let beyond = observed::compiled_beyond_sandy_bridge();
         assert!(
             beyond.is_empty() || native,
             "compiled with {beyond:?}, beyond the Sandy Bridge baseline; build for the baseline \
@@ -665,7 +585,7 @@ mod tests {
             for (i, (feature, _)) in FEATURES.iter().enumerate() {
                 let without = Features(all.0 & !(1 << i));
                 assert_eq!(
-                    levels::with_only(Some(without), token.granted),
+                    observed::with_only(Some(without), token.granted),
                     host().contains(token.required) && token.required.0 & (1 << i) == 0,
                     "{} without {feature}",
                     token.name
@@ -681,6 +601,33 @@ mod tests {
             }
             assert!(ShaNi::REQUIRED.contains(bit("ssse3")));
         }
+    }
+
+    /// Every Mac with an Arm CPU has all the features in the table, and the
+    /// macOS run is the one that has to show the kernels at work. Tests of a
+    /// kernel skip what they are refused, so this fails unless only the mask
+    /// takes something away.
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    #[test]
+    fn a_mac_has_every_token() {
+        let mask = process::settings().cap();
+        for token in TOKENS {
+            assert_eq!(
+                (token.granted)(),
+                mask.limit(token.required).contains(token.required),
+                "{}",
+                token.name
+            );
+        }
+    }
+
+    /// Two tokens of one name could not be told apart in a report.
+    #[test]
+    fn every_token_has_a_name_of_its_own() {
+        let mut names: Vec<_> = TOKENS.iter().map(|token| token.isa).collect();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), TOKENS.len());
     }
 
     /// The implied features against the compiler that builds this crate. A

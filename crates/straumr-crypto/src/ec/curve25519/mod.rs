@@ -1,6 +1,8 @@
 //! The arithmetic behind [`crate::ec::x25519`]: the GF(2²⁵⁵−19) field, and the
 //! edwards25519 fixed-base comb that computes its public keys.
 
+use crate::kernels::Selection;
+
 /// Montgomery ladder coefficient (A - 2) / 4.
 pub(super) const A24: u64 = 121665;
 
@@ -18,11 +20,14 @@ pub(crate) fn backend() -> Option<crate::cpu::Avx512IfmaVl> {
     crate::cpu::Avx512IfmaVl::get()
 }
 
-/// The kernel both take in this process, for the bench instruments.
-pub(crate) fn selected_kernel() -> &'static str {
+/// What both run on.
+pub(crate) fn selected() -> Selection {
     #[cfg(target_arch = "x86_64")]
-    if backend().is_some() {
-        return "avx512ifma";
+    {
+        Selection::of(backend())
     }
-    "scalar"
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        Selection::Portable
+    }
 }

@@ -8,5 +8,6 @@
 
 #[cfg(target_arch = "x86_64")]
 pub use crate::cipher::{GcmBlocks, gcm_at_every_level};
-pub use crate::cpu::levels::{Level, at_level};
-pub use crate::rsa::assert_fresh_blinding;
+pub use crate::cpu::levels::Level;
+pub use crate::cpu::observed::probe::at_level;
+pub use crate::rsa::private_op::blinding::observe::assert_fresh_blinding;

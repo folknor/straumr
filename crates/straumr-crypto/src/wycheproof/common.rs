@@ -8,7 +8,7 @@
 //! every mismatching `tcId` (rather than the first one) so a regression shows
 //! its whole shape at once.
 
-use crate::cpu::levels::{Coverage, at_every_level};
+use crate::cpu::observed::{Coverage, at_every_level};
 use core::panic;
 use std::fmt::Write as _;
 use std::path::PathBuf;

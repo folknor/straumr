@@ -80,7 +80,7 @@ fn fixture_failures_name_operation_and_path() {
 fn level_answers() {
     let sample = SAMPLE.load();
     assert_eq!(sample.counts.iter().flatten().sum::<usize>(), 45);
-    let ran = crate::cpu::levels::at_every_level("ML-DSA", || {
+    let ran = crate::cpu::observed::at_every_level("ML-DSA", || {
         run(&sample, 0, 1);
     });
     crate::hash::batches::tests::expect_both_widths(&ran);

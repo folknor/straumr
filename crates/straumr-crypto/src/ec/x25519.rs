@@ -307,8 +307,7 @@ mod tests {
     fn ifma_ladder_matches_portable() {
         use crate::ec::curve25519::ifma;
         use crate::rng::RngCore;
-        let isa = crate::cpu::Avx512IfmaVl::get();
-        crate::cpu::report_kernel("x25519", &"avx512-ifma ladder vs portable", isa.is_some());
+        let isa = crate::cpu::granted("x25519 vs portable", crate::cpu::Avx512IfmaVl::get());
         let Some(isa) = isa else { return };
         let mut us = [[0u8; 32]; 48];
         us[1][0] = 1;

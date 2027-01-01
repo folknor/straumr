@@ -3,7 +3,8 @@
 
 use super::engine::{Accelerator as Tier, accelerator};
 use crate::cipher::aes::Backend;
-use crate::cpu::levels::{Kernel, Runs, during, uncounted};
+use crate::cpu::observed::runs::snapshot::during;
+use crate::cpu::observed::{Kernel, Runs, uncounted};
 use alloc::collections::BTreeMap;
 
 const FUSED: [Kernel; 6] = [
@@ -86,7 +87,7 @@ impl GcmBlocks {
 #[cfg(straumr_probe)]
 pub fn gcm_at_every_level(what: &str, checks: usize, suite: impl Fn(&mut GcmBlocks)) {
     assert!(checks > 0, "{what}: a suite without a check shows nothing");
-    crate::cpu::levels::probe_every_level(what, || {
+    crate::cpu::observed::probe::probe_every_level(what, || {
         let mut blocks = GcmBlocks::default();
         suite(&mut blocks);
         blocks.assert_checks(what, checks);
@@ -97,7 +98,8 @@ pub fn gcm_at_every_level(what: &str, checks: usize, suite: impl Fn(&mut GcmBloc
 mod tests {
     use super::*;
     use crate::cipher::{Aead, AeadAlgorithm, Nonce96};
-    use crate::cpu::levels::{Level, at_every_level, with_level};
+    use crate::cpu::levels::Level;
+    use crate::cpu::observed::{at_every_level, with_level};
 
     /// A message as long as the largest TLS record goes through the stitched kernel
     /// of the tier each capability level has, sealed and opened, whole, and so do

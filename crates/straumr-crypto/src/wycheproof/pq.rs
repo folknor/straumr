@@ -139,11 +139,11 @@ fn kem_keygen<S: Kem>(name: &'static str) {
     #[cfg(target_arch = "x86_64")]
     ran.expect(
         crate::cpu::levels::Level::HASWELL,
-        crate::cpu::levels::Kernel::KECCAK_BATCH_AVX2_KECCAK_P_X4,
+        crate::cpu::observed::Kernel::KECCAK_BATCH_AVX2_KECCAK_P_X4,
     )
     .expect(
         crate::cpu::levels::Level::AVX512F_ONLY,
-        crate::cpu::levels::Kernel::KECCAK_BATCH_AVX512_KECCAK_P_X8,
+        crate::cpu::observed::Kernel::KECCAK_BATCH_AVX512_KECCAK_P_X8,
     );
     #[cfg(not(target_arch = "x86_64"))]
     let _ = ran;

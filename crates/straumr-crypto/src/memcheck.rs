@@ -160,7 +160,7 @@ fn launch<F: Fn()>(test: &str, suite: F, expected: Option<&str>) {
         "run with --release"
     );
     // An instruction that Valgrind does not know can be anywhere in a build for a later CPU.
-    let beyond = crate::cpu::compiled_beyond_sandy_bridge();
+    let beyond = crate::cpu::observed::compiled_beyond_sandy_bridge();
     assert!(
         beyond.is_empty(),
         "compiled with {beyond:?}: use --sweep crypto-baseline-cpu"

@@ -41,7 +41,7 @@ end
 
 -- tls-bulk
 
-local BULK_KERNELS = { "kernel_gcm=fused-xmm", "kernel_chacha20=scalar", "kernel_poly1305=scalar" }
+local BULK_KERNELS = { "kernel_gcm=aes+pclmulqdq+ssse3", "kernel_chacha20=portable", "kernel_poly1305=portable" }
 
 local function bulk_stderr(suite, bytes, records, changes)
     local old = string.find(suite, "ECDHE", 1, true) ~= nil
@@ -76,7 +76,7 @@ test("tls-bulk passes suite, record size, bytes and the identity files", functio
     assert(call.measured == true, "the call is not measured")
     assert(call.env.STRAUMR_TEST_CPU == "sandybridge", tostring(call.env.STRAUMR_TEST_CPU))
     assert(r.record.child.records == 10, tostring(r.record.child.records))
-    assert(r.record.child.kernel_chacha20 == "scalar", tostring(r.record.child.kernel_chacha20))
+    assert(r.record.child.kernel_chacha20 == "portable", tostring(r.record.child.kernel_chacha20))
     assert(r.record.child.window_ms == 50000, tostring(r.record.child.window_ms))
 end)
 
@@ -140,7 +140,7 @@ local function handshake_stderr(count, aes, chacha)
     return with_phases({
         "order=aes-first",
         "offered=TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256:TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256",
-        "identity=ecdsa", "kernel_aes=soft", "handshakes=" .. count,
+        "identity=ecdsa", "kernel_aes=portable", "handshakes=" .. count,
         "selected_aes128gcm=" .. aes, "selected_chacha20=" .. chacha,
     })
 end
@@ -429,7 +429,7 @@ test("key-agreement passes group and count, and fails another curve", function()
         local r = run {
             bench = "key-agreement", params = { "--group", "p256", "--count", "100" },
             calls = { { stderr = with_phases({
-                "group=p256", "share_bytes=" .. case[1], "count=100", "fold=3", "kernel_x25519=scalar",
+                "group=p256", "share_bytes=" .. case[1], "count=100", "fold=3", "kernel_x25519=portable",
             }) } },
         }
         assert(r.stage == "bench" and r.outcome == case[2], tostring(r.reason))
@@ -442,7 +442,7 @@ end)
 
 local function digest_stderr(algo, bytes, updates)
     return with_phases({
-        "algo=" .. algo, "chunk=64", "kernel_sha256=scalar",
+        "algo=" .. algo, "chunk=64", "kernel_sha256=portable",
         "bytes=" .. bytes, "updates=" .. updates, "digest_prefix=x0123456789abcdef",
     })
 end
@@ -479,8 +479,8 @@ end)
 
 local function parts_stderr(part, message, bytes, messages)
     return with_phases({
-        "part=" .. part, "message=" .. message, "chacha20_at_size=avx-4way",
-        "poly1305_at_size=scalar", "kernel_poly1305=scalar", "bytes=" .. bytes,
+        "part=" .. part, "message=" .. message, "chacha20_at_size=avx",
+        "poly1305_at_size=portable", "kernel_poly1305=portable", "bytes=" .. bytes,
         "messages=" .. messages, "fold=3",
     })
 end
@@ -496,7 +496,7 @@ test("chacha20poly1305 passes part, message and bytes, and gives the time of a m
     assert(r.calls[1].argv[1] == "chacha20poly1305", r.calls[1].argv[1])
     assert(f.part == "chacha20" and f.message == "200" and f.bytes == "20000", "wrong argv")
     assert(r.calls[1].env.STRAUMR_TEST_CPU == "haswell", "wrong mask")
-    assert(r.record.child.poly1305_at_size == "scalar", "no kernel of this size")
+    assert(r.record.child.poly1305_at_size == "portable", "no kernel of this size")
     assert(r.record.kv.ns_per_message == 500000000, tostring(r.record.kv.ns_per_message))
     assert(r.record.kv.ns_per_byte == 2500000, tostring(r.record.kv.ns_per_byte))
 end)
@@ -537,21 +537,21 @@ test("mlkem passes op and count", function()
     local r = run {
         bench = "mlkem", params = { "--op", "decapsulate", "--count", "1000" },
         calls = { { stderr = with_phases({
-            "op=decapsulate", "kernel_keccak_widest=avx512-8way", "count=1000", "fold=17",
+            "op=decapsulate", "kernel_keccak_widest=avx512f", "count=1000", "fold=17",
         }) } },
     }
     assert(r.outcome == "completed", r.reason)
     local f = flags(r.calls[1].argv)
     assert(r.calls[1].argv[1] == "mlkem", r.calls[1].argv[1])
     assert(f.op == "decapsulate" and f.set == nil and f.count == "1000", "wrong argv")
-    assert(r.record.child.kernel_keccak_widest == "avx512-8way", tostring(r.record.child.kernel_keccak_widest))
+    assert(r.record.child.kernel_keccak_widest == "avx512f", tostring(r.record.child.kernel_keccak_widest))
 end)
 
 test("mlkem fails a child that ran another count", function()
     local r = run {
         bench = "mlkem", params = { "--count", "1000" },
         calls = { { stderr = with_phases({
-            "op=keygen", "kernel_keccak_widest=scalar", "count=999", "fold=0",
+            "op=keygen", "kernel_keccak_widest=portable", "count=999", "fold=0",
         }) } },
     }
     assert(r.outcome == "failed", r.outcome)
@@ -562,7 +562,7 @@ test("mlkem passes --set only if it is given, and checks it", function()
         local r = run {
             bench = "mlkem", params = { "--set", "1024", "--count", "1000" },
             calls = { { stderr = with_phases({
-                "op=keygen", "public_key_bytes=" .. case[1], "kernel_keccak_widest=scalar",
+                "op=keygen", "public_key_bytes=" .. case[1], "kernel_keccak_widest=portable",
                 "count=1000", "fold=0",
             }) } },
         }

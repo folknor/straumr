@@ -9,6 +9,7 @@
 
 use super::Digest;
 use super::block::{Compress, MdBuffer};
+use crate::kernels::Selection;
 use straumr_base::wipe::Zeroize;
 
 const IV: [u32; 5] = [
@@ -22,29 +23,6 @@ const IV: [u32; 5] = [
 /// SHA-1 round constants, one per 20-round stage. Also used by the aarch64
 /// hardware backend (the x86 `sha1rnds4` instruction embeds them itself).
 pub(crate) const K1: [u32; 4] = [0x5a82_7999, 0x6ed9_eba1, 0x8f1b_bcdc, 0xca62_c1d6];
-
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-pub(super) fn backend() -> Option<super::sha_hw::ShaIsa> {
-    super::sha_hw::ShaIsa::get()
-}
-
-/// Compresses `data` (a whole number of 64-byte blocks) into the state.
-///
-/// Dispatches the entire run to the hardware backend in a single call when
-/// available - the backend keeps the state in registers across all blocks,
-/// avoiding the per-block spill/reload of repeated single-block calls - and
-/// otherwise loops the software compression.
-#[inline]
-fn compress_blocks(state: &mut [u32; 5], data: &[[u8; 64]]) {
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    if let Some(isa) = backend() {
-        super::sha_hw::compress_sha1_blocks(isa, state, data);
-        return;
-    }
-    for block in data {
-        compress_soft(state, block);
-    }
-}
 
 /// Portable software SHA-1 compression (the constant-time fallback). The
 /// schedule holds message words (key material under HMAC) and is wiped;
@@ -124,16 +102,54 @@ fn compress_soft(state: &mut [u32; 5], block: &[u8; 64]) {
     w.zeroize();
 }
 
-#[derive(Clone)]
-struct Sha1Compression;
+/// The SHA-1 compression of one CPU.
+#[derive(Clone, Copy)]
+pub struct Sha1Compression(Kernel);
+
+/// The kernels, best first, each with the proof that it can run.
+#[derive(Clone, Copy)]
+enum Kernel {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    Hardware(super::sha_hw::ShaIsa),
+    Portable,
+}
+
+/// What a state made now runs on.
+pub(crate) fn selected() -> Selection {
+    match Sha1Compression::detect().0 {
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        Kernel::Hardware(isa) => Selection::of(Some(isa)),
+        Kernel::Portable => Selection::Portable,
+    }
+}
 
 impl Compress<64> for Sha1Compression {
     type State = [u32; 5];
 
     const LENGTH_BYTES: usize = 8;
 
-    fn blocks(state: &mut Self::State, data: &[[u8; 64]]) {
-        compress_blocks(state, data);
+    fn detect() -> Self {
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        if let Some(isa) = super::sha_hw::ShaIsa::get() {
+            return Self(Kernel::Hardware(isa));
+        }
+        Self(Kernel::Portable)
+    }
+
+    /// Gives the whole run to the hardware kernel in a single call. That keeps the
+    /// state in registers across all blocks, without the per-block spill and reload of
+    /// repeated single-block calls.
+    #[inline]
+    fn blocks(self, state: &mut Self::State, data: &[[u8; 64]]) {
+        match self.0 {
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            Kernel::Hardware(isa) => super::sha_hw::compress_sha1_blocks(isa, state, data),
+            Kernel::Portable => {
+                for block in data {
+                    compress_soft(state, block);
+                }
+            }
+        }
     }
 
     fn output(state: &Self::State, out: &mut [u8]) {
@@ -188,13 +204,7 @@ mod tests {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[test]
     fn sha1_hardware_matches_software() {
-        // Say which path was taken: these tests self-skip on CPUs without the
-        // extension, so under `--nocapture` a skip is otherwise indistinguishable
-        // from a real run - and "the suite is green" would wrongly imply the
-        // hardware kernel was exercised. Matters most for the aarch64 kernels,
-        // which no x86 CI job can reach.
-        let isa = super::super::sha_hw::ShaIsa::get();
-        crate::cpu::report_kernel("sha1", &"hardware kernel vs software", isa.is_some());
+        let isa = crate::cpu::granted("sha1 vs software", super::super::sha_hw::ShaIsa::get());
         let Some(isa) = isa else { return };
         let mut s = straumr_test_support::random::Stream::seeded(0x9e37_79b9_7f4a_7c15);
         let mut next = || s.word();
@@ -288,14 +298,14 @@ mod tests {
     /// The known answers at every capability level.
     #[test]
     fn known_answers_at_every_level() {
-        let ran = crate::cpu::levels::at_every_level("sha1", || {
+        let ran = crate::cpu::observed::at_every_level("sha1", || {
             fips_vectors();
             streaming_matches_oneshot();
         });
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         ran.expect(
             crate::cpu::levels::Level::SHA,
-            crate::cpu::levels::Kernel::COMPRESS_SHA1_BLOCKS,
+            crate::cpu::observed::Kernel::COMPRESS_SHA1_BLOCKS,
         );
         #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         let _ = ran;

@@ -81,6 +81,7 @@ REQUIRED = {
         "straumr-proxy system::cfnetwork::tests::a_script_in_the_settings_is_asked",
         "straumr-proxy system::cfnetwork::tests::a_text_script_without_an_end_runs_out_of_time",
         # The Arm instructions themselves. Elsewhere the kernel runs over a model.
+        "straumr-crypto cpu::tests::a_mac_has_every_token",
         "straumr-crypto hash::sha512_arm::tests::instructions_match_the_model_and_the_standard",
         "straumr-crypto hash::sha512::tests::every_kernel_matches_the_textbook_loop",
         "straumr-crypto hash::sha512::tests::dispatched_digest_at_every_level",

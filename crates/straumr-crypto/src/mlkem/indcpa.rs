@@ -182,7 +182,7 @@ mod tests {
     use super::*;
 
     use super::super::{MlKem768, MlKem1024};
-    use crate::cpu::levels::at_every_level;
+    use crate::cpu::observed::at_every_level;
     use crate::hash::batches::tests::expect_both_widths;
     use crate::hash::{ExtendableOutput, Shake128, XofReader, shake256};
 

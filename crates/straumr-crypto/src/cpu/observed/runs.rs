@@ -1,17 +1,19 @@
 //! Which kernels ran, for how often and on how much: the one record of it, kept
 //! by [`entry!`](crate::cpu::entry) so that no kernel counts for itself.
 //!
-//! Each thread adds up for as long as it lives, and [`during`] tells the
+//! Each thread adds up for as long as it lives, and [`during`](snapshot::during) tells the
 //! difference that a piece of work made. So an observation holds nothing that a
 //! panic could leave behind, and one can surround another. What a thread that
 //! the work started has run is not in it.
-#[cfg(any(test, all(straumr_probe, target_arch = "x86_64")))]
-use alloc::collections::BTreeMap;
 use core::cell::Cell;
 
-/// Exact wrapper path. Entry declarations define the constants used by suites.
+/// One entry, by its exact path, and the instruction set that it crosses into. The
+/// declarations of the entries define the constants that suites use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct Kernel(pub(crate) &'static str);
+pub(crate) struct Kernel {
+    pub(crate) path: &'static str,
+    pub(crate) isa: crate::cpu::Isa,
+}
 
 /// Calls of a kernel's entry that returned. A run of no work is still a run.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -39,14 +41,6 @@ impl Runs {
         Self {
             runs: self.runs.wrapping_add(more.runs),
             work: self.work.wrapping_add(more.work),
-        }
-    }
-
-    #[cfg(any(test, all(straumr_probe, target_arch = "x86_64")))]
-    const fn since(self, before: Self) -> Self {
-        Self {
-            runs: self.runs.wrapping_sub(before.runs),
-            work: self.work.wrapping_sub(before.work),
         }
     }
 }
@@ -85,20 +79,11 @@ impl Table {
         }
         self.full.set(true);
     }
-
-    #[cfg(any(test, all(straumr_probe, target_arch = "x86_64")))]
-    fn totals(&self) -> BTreeMap<Kernel, Runs> {
-        assert!(
-            !self.full.get(),
-            "more than {SLOTS} kernels ran, and not all were counted"
-        );
-        self.slots.iter().map_while(Cell::get).collect()
-    }
 }
 
 /// Equality of the names. One entry always passes the same string.
 fn same(a: Kernel, b: Kernel) -> bool {
-    core::ptr::eq(a.0, b.0) || a == b
+    core::ptr::eq(a.path, b.path) || a == b
 }
 
 std::thread_local! {
@@ -109,7 +94,7 @@ std::thread_local! {
 ///
 /// **It must not unwind.** An open has not armed its rollback yet when this runs
 /// for its kernel, and the rollback itself runs kernels while a panic unwinds. So
-/// it neither borrows nor asserts, a full table is reported by [`during`], and
+/// it neither borrows nor asserts, a full table is reported by [`during`](snapshot::during), and
 /// so late in a thread that the table is gone nothing is counted. Where the
 /// target has no thread-locals of its own the first call allocates, and a
 /// failure of that ends the process.
@@ -120,25 +105,22 @@ pub(crate) fn returned(kernel: Kernel, runs: Runs) {
         .unwrap_or_default();
 }
 
-/// Runs `f` and tells which kernels ran in it on this thread.
-///
-/// # Panics
-/// If a kernel could not be counted.
+// Of the builds that the probe looks into only those for x86-64 have a use for it.
 #[cfg(any(test, all(straumr_probe, target_arch = "x86_64")))]
-pub(crate) fn during<R>(f: impl FnOnce() -> R) -> (R, BTreeMap<Kernel, Runs>) {
-    let before = TABLE.with(Table::totals);
-    let result = f();
-    let mut ran = TABLE.with(Table::totals);
-    ran.retain(|kernel, runs| {
-        *runs = runs.since(before.get(kernel).copied().unwrap_or_default());
-        runs.runs != 0
-    });
-    (result, ran)
-}
+pub(crate) mod snapshot;
 
 #[cfg(test)]
 mod tests {
+    use super::snapshot::during;
     use super::*;
+
+    /// A kernel that there is not.
+    const fn synthetic(path: &'static str) -> Kernel {
+        Kernel {
+            path,
+            isa: crate::cpu::Isa::SYNTHETIC,
+        }
+    }
 
     const NAMES: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/=";
 
@@ -160,11 +142,11 @@ mod tests {
     fn a_full_table_is_reported() {
         let table = Table::new();
         for i in 0..SLOTS {
-            table.add(Kernel(&NAMES[i..=i]), Runs::once());
+            table.add(synthetic(&NAMES[i..=i]), Runs::once());
         }
-        table.add(Kernel("a"), Runs::once().of(7));
-        assert_eq!(table.totals()[&Kernel("a")], Runs { runs: 2, work: 7 });
-        table.add(Kernel(&NAMES[SLOTS..]), Runs::once());
+        table.add(synthetic("a"), Runs::once().of(7));
+        assert_eq!(table.totals()[&synthetic("a")], Runs { runs: 2, work: 7 });
+        table.add(synthetic(&NAMES[SLOTS..]), Runs::once());
         assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| table.totals())).is_err());
     }
 
@@ -172,7 +154,7 @@ mod tests {
     /// and one that ended in a panic leaves nothing behind.
     #[test]
     fn observations_nest_and_end_with_a_panic() {
-        let kernel = Kernel("runs::synthetic");
+        let kernel = synthetic("runs::synthetic");
         let ((((), inner), ()), outer) = during(|| {
             let seen = during(|| returned(kernel, Runs::once()));
             (seen, returned(kernel, Runs::once().of(3)))

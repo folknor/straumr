@@ -32,13 +32,9 @@ mod tests {
     /// the reflected bit-order/reduction. Runs only where the extension exists.
     #[test]
     fn ghash_hardware_matches_software() {
-        let isa = Isa::get();
-        crate::cpu::report_kernel(
-            "ghash",
-            &"carryless-multiply kernel vs software",
-            isa.is_some(),
-        );
-        let Some(isa) = isa else { return };
+        let Some(isa) = crate::cpu::granted("gf_mul vs software", Isa::get()) else {
+            return;
+        };
         let mut s = straumr_test_support::random::Stream::seeded(0x1234_5678_9abc_def0);
         let mut next = || s.word();
         // Edge cases plus randomized coverage.
@@ -72,7 +68,7 @@ mod tests {
         Stream::seeded(6).fill(&mut data);
         let mut counts: std::vec::Vec<usize> = (0..=100).collect();
         counts.extend([127, 128, 129, 4096 + 9]);
-        for t in Tier::all("ghash") {
+        for t in Tier::all("ghash vs software") {
             let table = clmul_x86::ghash_table(t.xmm(), h);
             for &n in &counts {
                 let blocks = &data[3..3 + 16 * n];

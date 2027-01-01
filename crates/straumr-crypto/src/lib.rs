@@ -36,6 +36,7 @@ pub mod ec;
 pub mod hash;
 pub mod jose;
 pub mod kdf;
+pub mod kernels;
 pub mod keys;
 mod locks;
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
@@ -114,38 +115,5 @@ mod secret_debug {
 mod test_util;
 #[cfg(test)]
 mod wycheproof;
-
-/// The kernels selected in this process, as (primitive, kernel) pairs, under the active
-/// CPU profile. Names describe long inputs except for the explicit
-/// one-block probe. Short inputs may take a scalar tail.
-///
-/// Primitives: `aes`, `ghash`, `gcm`, `chacha20`, `poly1305`,
-/// `chacha20poly1305`, `sha1`, `sha256`, `sha512` (also SHA-384),
-/// `sha512_one_block`, `keccak_widest` (the widest available kernel for the
-/// independent SHAKE streams of ML-KEM and ML-DSA; fewer streams can take a
-/// narrower one), `montgomery`
-/// (exponentiation modulo an RSA-2048 prime) and `x25519`. Each label comes
-/// from the decision that its dispatch makes.
-#[must_use]
-pub fn kernels() -> alloc::vec::Vec<(&'static str, &'static str)> {
-    let mut all = alloc::vec::Vec::new();
-    all.extend(crate::cipher::selected_kernels());
-    all.extend(crate::hash::selected_kernels());
-    all.push(("montgomery", crate::bignum::montgomery_selected_kernel()));
-    all.push(("x25519", crate::ec::x25519_selected_kernel()));
-    all
-}
-
-#[cfg(test)]
-#[test]
-fn kernel_report_has_unique_names() {
-    let report = kernels();
-    assert_eq!(report.len(), 13);
-    assert!(report.iter().any(|&(name, _)| name == "keccak_widest"));
-    for (i, &(name, kernel)) in report.iter().enumerate() {
-        assert!(!name.is_empty() && !kernel.is_empty());
-        assert!(report[..i].iter().all(|&(other, _)| other != name));
-    }
-}
 
 pub mod telemetry;

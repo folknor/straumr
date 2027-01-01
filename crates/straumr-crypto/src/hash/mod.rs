@@ -11,6 +11,8 @@ pub(crate) mod keccak_batch;
 pub mod legacy;
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 mod memcheck;
+#[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64")))]
+mod retention;
 mod rounds;
 mod sha1;
 pub(crate) mod sha256;
@@ -29,33 +31,13 @@ pub use sha256::{Sha256, sha256};
 pub use sha512::{Sha384, Sha512, sha384, sha512};
 pub use shake::{Shake128, Shake256, shake128, shake256};
 
-/// The digest and Keccak kernels this process dispatches to, as
-/// (primitive, kernel) pairs, under the active CPU profile (including any
-/// `STRAUMR_TEST_CPU` mask). Keccak reports the widest set of
-/// lanes for independent SHAKE streams.
-pub(crate) fn selected_kernels() -> [(&'static str, &'static str); 5] {
-    #[cfg(target_arch = "x86_64")]
-    let sha1 = if sha1::backend().is_some() {
-        "sha-ni"
-    } else {
-        "scalar"
-    };
-    #[cfg(target_arch = "aarch64")]
-    let sha1 = if sha1::backend().is_some() {
-        "armv8-sha1"
-    } else {
-        "scalar"
-    };
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    let sha1 = "scalar";
-    let keccak = batches::widest();
-    [
-        ("sha1", sha1),
-        ("sha256", sha256::selected_kernel()),
-        ("sha512", sha512::selected_kernel(usize::MAX)),
-        ("sha512_one_block", sha512::selected_kernel(1)),
-        ("keccak_widest", keccak),
-    ]
+/// What the digests run on, for [`kernels`](crate::kernels): each from the dispatcher
+/// that decides it.
+pub(crate) mod selected {
+    pub(crate) use super::batches::widest as keccak_widest;
+    pub(crate) use super::sha1::selected as sha1;
+    pub(crate) use super::sha256::selected as sha256;
+    pub(crate) use super::sha512::selected as sha512;
 }
 
 /// Evaluates an expression with the type of the digest that a [`HashId`](crate::hash::HashId)

@@ -11,6 +11,7 @@ use super::{GcmCounter, Initial, Mask};
 use crate::cipher::aes::with_schedule;
 use crate::cipher::aes::{AesKey, Backend};
 use crate::cipher::open_guard::{Direction, Progress};
+use crate::kernels::Selection;
 #[cfg(target_arch = "x86_64")]
 use alloc::boxed::Box;
 use straumr_base::wipe::{Zeroize, Zeroizing};
@@ -45,20 +46,17 @@ pub(super) fn accelerator(aes: Backend) -> Option<Accelerator> {
     }
 }
 
-/// The kernels of a key made now, as (primitive, kernel) pairs.
-pub(in crate::cipher) fn selected_kernels() -> [(&'static str, &'static str); 2] {
-    let (ghash, gcm) = match accelerator(Backend::detect()) {
-        None => ("soft", "two-pass"),
+/// What a key made now runs on.
+pub(crate) fn selected() -> Selection {
+    match accelerator(Backend::detect()) {
+        None => Selection::TwoPass,
         #[cfg(target_arch = "x86_64")]
-        Some(Accelerator::Xmm(_)) => ("clmul-xmm", "fused-xmm"),
-        #[cfg(target_arch = "x86_64")]
-        Some(Accelerator::Ymm(_)) => ("vpclmul-ymm", "fused-ymm"),
-        #[cfg(target_arch = "x86_64")]
-        Some(Accelerator::Zmm(_)) => ("vpclmul-zmm", "fused-zmm"),
+        Some(tier) => Selection::Kernel(tier.isa()),
         #[cfg(target_arch = "aarch64")]
-        Some(_) => ("pmull", "fused-pmull"),
-    };
-    [("ghash", ghash), ("gcm", gcm)]
+        Some(isa) => Selection::of(Some(isa)),
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        Some(never) => match never {},
+    }
 }
 
 /// The state of GHASH between blocks.
@@ -118,6 +116,27 @@ impl Engine {
     #[cfg(test)]
     pub(super) fn accelerated(&self) -> bool {
         !matches!(self.hash, Hash::Portable(_))
+    }
+
+    /// As [`accelerated`](Self::accelerated), and tells the log of the kernels that
+    /// this engine holds, whatever the CPU would be granted now.
+    #[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64")))]
+    pub(super) fn reported(&self, what: &str) -> bool {
+        use crate::cpu::{Capability, Isa};
+        // The least that the fused kernels and their GHASH need.
+        #[cfg(target_arch = "aarch64")]
+        const LEAST: Isa = crate::cpu::ArmAes::ISA;
+        #[cfg(target_arch = "x86_64")]
+        const LEAST: Isa = crate::cpu::WideXmm::ISA;
+        let isa = match &self.hash {
+            Hash::Portable(_) => LEAST,
+            #[cfg(target_arch = "x86_64")]
+            Hash::Clmul { tier, .. } => tier.isa(),
+            #[cfg(target_arch = "aarch64")]
+            Hash::Pmull { isa, .. } => Isa::of(*isa),
+        };
+        crate::cpu::report(what, isa, self.accelerated());
+        self.accelerated()
     }
 
     /// Ends a field. Two fields each get their own zero padding.
@@ -266,7 +285,9 @@ crate::secret_type!(drop Hash, |self| {
 mod tests {
     use super::*;
     use crate::cipher::Aes128;
-    use crate::cpu::levels::{Kernel, Level, during, with_level};
+    use crate::cpu::levels::Level;
+    use crate::cpu::observed::runs::snapshot::during;
+    use crate::cpu::observed::{Kernel, with_level};
 
     /// The bulk kernels load the powers of H into vectors of their own, which
     /// the wipe in `Hash`'s `Drop` does not reach. The Arm kernel loads all
@@ -274,11 +295,7 @@ mod tests {
     #[test]
     fn bulk_kernel_wipes_its_powers() {
         let engine = Engine::new(Aes128::new(&Zeroizing::new([7; 16])).into());
-        if !crate::cpu::report_kernel(
-            "ghash",
-            &"carryless-multiply kernel wipes its powers",
-            engine.accelerated(),
-        ) {
+        if !engine.reported("ghash wipes its powers") {
             return;
         }
         for blocks in [1usize, 4, 8, 13] {
@@ -340,7 +357,7 @@ mod tests {
                     let what = (expanded.name, wrapped.name, used.name);
                     assert_eq!((data, tag.0), (want, want_tag.0), "{what:?}");
                     // Those of GHASH are below `gcm` too.
-                    let of_gcm = |k: &Kernel| k.0.contains("::gcm::");
+                    let of_gcm = |k: &Kernel| k.path.contains("::gcm::");
                     match expected {
                         Some(kernel) => {
                             assert_eq!(ran[&kernel].runs, 1, "{what:?}");

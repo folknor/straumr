@@ -7,6 +7,7 @@ use super::keccak::Parameters;
 use super::keccak_batch::{KeccakXn, LANES, LANES8, Permute};
 #[cfg(target_arch = "x86_64")]
 use crate::cpu::{Avx2, Avx512f};
+use crate::kernels::Selection;
 use core::ops::ControlFlow;
 use straumr_base::wipe::Zeroizing;
 
@@ -52,6 +53,8 @@ pub(crate) fn squeeze_each<X, const N: usize, const RATE: usize, S>(
     S: FnMut(&[u8; RATE]) -> ControlFlow<()>,
 {
     const { assert!(N < RATE) };
+    #[cfg(target_arch = "x86_64")]
+    let (eight, four) = (Avx512f::get(), Avx2::get());
     let mut sinks = sinks.enumerate();
     loop {
         let mut slots: [Slot<S>; GROUP] = core::array::from_fn(|_| None);
@@ -64,7 +67,7 @@ pub(crate) fn squeeze_each<X, const N: usize, const RATE: usize, S>(
         let mut rest = &mut slots[..filled];
         while !rest.is_empty() {
             #[cfg(target_arch = "x86_64")]
-            let taken = match choose(rest.len(), Avx512f::get(), Avx2::get()) {
+            let taken = match choose(rest.len(), eight, four) {
                 Batch::Eight(kernel) => parallel::<X, _, LANES8, N, RATE, S>(kernel, &input, rest),
                 Batch::Four(kernel) => parallel::<X, _, LANES, N, RATE, S>(kernel, &input, rest),
                 Batch::One => scalar::<X, N, RATE, S>(&input, rest),
@@ -177,22 +180,21 @@ where
     1
 }
 
-/// This is the widest available batch. Shorter jobs can take a mix of widths.
-pub(super) fn widest() -> &'static str {
+/// What a full group of streams runs on. Shorter jobs can take a mix of widths.
+pub(crate) fn widest() -> Selection {
     #[cfg(target_arch = "x86_64")]
     match choose(GROUP, Avx512f::get(), Avx2::get()) {
-        Batch::Eight(_) => "avx512-8way",
-        Batch::Four(_) => "avx2-4way",
-        Batch::One => "scalar",
+        Batch::Eight(isa) => return Selection::of(Some(isa)),
+        Batch::Four(isa) => return Selection::of(Some(isa)),
+        Batch::One => {}
     }
-    #[cfg(not(target_arch = "x86_64"))]
-    "scalar"
+    Selection::Portable
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::cpu::levels::{Coverage, at_every_level};
+    use crate::cpu::observed::{Coverage, at_every_level};
     use crate::hash::{Shake128, Shake256};
     use core::cell::RefCell;
     use std::vec::Vec;
@@ -202,11 +204,11 @@ pub(crate) mod tests {
         #[cfg(target_arch = "x86_64")]
         ran.expect(
             crate::cpu::levels::Level::HASWELL,
-            crate::cpu::levels::Kernel::KECCAK_BATCH_AVX2_KECCAK_P_X4,
+            crate::cpu::observed::Kernel::KECCAK_BATCH_AVX2_KECCAK_P_X4,
         )
         .expect(
             crate::cpu::levels::Level::AVX512F_ONLY,
-            crate::cpu::levels::Kernel::KECCAK_BATCH_AVX512_KECCAK_P_X8,
+            crate::cpu::observed::Kernel::KECCAK_BATCH_AVX512_KECCAK_P_X8,
         );
         #[cfg(not(target_arch = "x86_64"))]
         let _ = ran;
@@ -231,7 +233,8 @@ pub(crate) mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn a_short_request_runs_in_a_batch() {
-        use crate::cpu::levels::{Kernel, Level};
+        use crate::cpu::levels::Level;
+        use crate::cpu::observed::Kernel;
         let run = |count: usize| {
             at_every_level("a short request", || {
                 let mut outs = [[0; 8]; 8];

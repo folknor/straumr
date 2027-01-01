@@ -5,6 +5,7 @@ import re
 SUPPORT = "crates/straumr-test-support/src/lib.rs"
 MACHINE = "crates/straumr-test-support/src/machine.rs"
 CPU = "crates/straumr-crypto/src/cpu/process.rs"
+CPU_MACHINE = "crates/straumr-crypto/src/cpu/process/machine.rs"
 WS = "crates/straumr-ws/tests/support/test_env.rs"
 WAIT = "crates/straumr-test-wait/src/patience.rs"
 
@@ -15,8 +16,8 @@ INPUTS = {
     "STRAUMR_SURVEY_GROUPS": (SUPPORT, "Comma-separated UTF-8"),
     "STRAUMR_TEST_PATIENCE": (WAIT, "Positive whole number"),
     "STRAUMR_TEST_CPU": (CPU, "Capability level"),
-    "STRAUMR_EXPECT_CPU": (CPU, "For a run by hand"),
-    "STRAUMR_NATIVE_BUILD": (CPU, "Unset or `1`"),
+    "STRAUMR_EXPECT_CPU": (CPU_MACHINE, "For a run by hand"),
+    "STRAUMR_NATIVE_BUILD": (CPU_MACHINE, "Unset or `1`"),
     "STRAUMR_WS_MODEL_SEEDS": (WS, "Number of"),
     "STRAUMR_WS_SOAK_PAIRS": (WS, "Number of"),
     "STRAUMR_WS_SOAK_ROUNDS": (WS, "Length of"),

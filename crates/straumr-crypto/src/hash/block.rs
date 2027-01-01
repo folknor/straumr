@@ -13,29 +13,40 @@ fn short_len(
     (total <= max).then_some(total)
 }
 
-pub(super) trait Compress<const B: usize>: Clone {
+/// The compression function on one kernel, with the proof that it can run. Whoever
+/// holds a state holds one of these beside it, and asks the CPU nothing more.
+pub(super) trait Compress<const B: usize>: Copy {
     type State: Copy + Zeroize;
 
     const LENGTH_BYTES: usize;
     const LENGTH_BIG_ENDIAN: bool = true;
 
-    fn block(state: &mut Self::State, block: &[u8; B]) {
-        Self::blocks(state, core::slice::from_ref(block));
+    /// The best kernel of this CPU.
+    fn detect() -> Self;
+
+    fn block(self, state: &mut Self::State, block: &[u8; B]) {
+        self.blocks(state, core::slice::from_ref(block));
     }
 
-    fn blocks(state: &mut Self::State, data: &[[u8; B]]);
+    fn blocks(self, state: &mut Self::State, data: &[[u8; B]]);
 
     fn output(state: &Self::State, out: &mut [u8]);
 }
 
 /// Only the pad compression can construct this state. Binding D keeps
-/// SHA-384 and SHA-512 separate even though they share the same words.
+/// SHA-384 and SHA-512 separate even though they share the same words. What
+/// goes on from it does so on the kernel that made it.
 #[derive(Clone)]
-pub struct Pad<D, T: Zeroize>(Zeroizing<T>, core::marker::PhantomData<fn() -> D>);
-impl<D, T: Zeroize> straumr_base::wipe::ZeroizeOnDrop for Pad<D, T> {}
+pub struct Pad<D, T: Zeroize, S> {
+    state: Zeroizing<T>,
+    compression: S,
+    digest: core::marker::PhantomData<fn() -> D>,
+}
+impl<D, T: Zeroize, S> straumr_base::wipe::ZeroizeOnDrop for Pad<D, T, S> {}
 
 #[derive(Clone)]
 pub(super) struct MdBuffer<const B: usize, S: Compress<B>> {
+    compression: S,
     state: S::State,
     block: [u8; B],
     block_len: usize,
@@ -53,8 +64,14 @@ impl<const B: usize, S: Compress<B>> Drop for MdBuffer<B, S> {
 impl<const B: usize, S: Compress<B>> MdBuffer<B, S> {
     const LENGTH_START: usize = B - S::LENGTH_BYTES;
 
+    /// Starts on the best kernel that there is now.
     pub(super) fn new(state: S::State) -> Self {
+        Self::on(S::detect(), state)
+    }
+
+    fn on(compression: S, state: S::State) -> Self {
         Self {
+            compression,
             state,
             block: [0; B],
             block_len: 0,
@@ -72,12 +89,12 @@ impl<const B: usize, S: Compress<B>> MdBuffer<B, S> {
             if self.block_len < B {
                 return;
             }
-            S::block(&mut self.state, &self.block);
+            self.compression.block(&mut self.state, &self.block);
         }
 
         let (full, tail) = data.as_chunks::<B>();
         if !full.is_empty() {
-            S::blocks(&mut self.state, full);
+            self.compression.blocks(&mut self.state, full);
         }
         self.block[..tail.len()].copy_from_slice(tail);
         self.block_len = tail.len();
@@ -105,29 +122,34 @@ impl<const B: usize, S: Compress<B>> MdBuffer<B, S> {
 
     pub(super) fn finalize_into(mut self, out: &mut [u8]) {
         if !Self::pad(&mut self.block, self.block_len, self.msg_len) {
-            S::block(&mut self.state, &self.block);
+            self.compression.block(&mut self.state, &self.block);
             self.block[..Self::LENGTH_START].fill(0);
             Self::put_length(self.msg_len.wrapping_mul(8), &mut self.block);
         }
-        S::block(&mut self.state, &self.block);
+        self.compression.block(&mut self.state, &self.block);
         S::output(&self.state, out);
     }
 
-    pub(super) fn absorb_pad<D>(iv: S::State, block: &[u8; B]) -> Pad<D, S::State> {
+    pub(super) fn absorb_pad<D>(iv: S::State, block: &[u8; B]) -> Pad<D, S::State, S> {
+        let compression = S::detect();
         let mut state = Zeroizing::new(iv);
-        S::block(&mut state, block);
-        Pad(state, core::marker::PhantomData)
+        compression.block(&mut state, block);
+        Pad {
+            state,
+            compression,
+            digest: core::marker::PhantomData,
+        }
     }
 
-    pub(super) fn resume<D>(key: &Pad<D, S::State>) -> Self {
-        let mut stream = Self::new(*key.0);
+    pub(super) fn resume<D>(key: &Pad<D, S::State, S>) -> Self {
+        let mut stream = Self::on(key.compression, *key.state);
         stream.msg_len = B as u128;
         stream
     }
 
     pub(super) fn iterate<D, const N: usize>(
-        inner: &Pad<D, S::State>,
-        outer: &Pad<D, S::State>,
+        inner: &Pad<D, S::State, S>,
+        outer: &Pad<D, S::State, S>,
         u: &mut Zeroizing<[u8; N]>,
         acc: &mut Zeroizing<[u8; N]>,
         rounds: u32,
@@ -137,11 +159,11 @@ impl<const B: usize, S: Compress<B>> MdBuffer<B, S> {
         let mut block = Zeroizing::new([0; B]);
         block[..N].copy_from_slice(&u[..]);
         Self::pad(&mut block, N, (B + N) as u128);
-        let mut state = inner.0.clone();
+        let mut state = inner.state.clone();
         for _ in 0..rounds {
             for initial in [inner, outer] {
-                *state = *initial.0;
-                S::block(&mut state, &block);
+                *state = *initial.state;
+                initial.compression.block(&mut state, &block);
                 S::output(&state, &mut block[..N]);
             }
             for (a, b) in acc.iter_mut().zip(&block[..N]) {
@@ -153,7 +175,7 @@ impl<const B: usize, S: Compress<B>> MdBuffer<B, S> {
 
     pub(super) fn hmac_short<D, const N: usize>(
         &self,
-        outer: &Pad<D, S::State>,
+        outer: &Pad<D, S::State, S>,
         parts: &[&[u8]],
         tag: &mut Zeroizing<[u8; N]>,
     ) -> bool {
@@ -177,11 +199,11 @@ impl<const B: usize, S: Compress<B>> MdBuffer<B, S> {
             self.msg_len.wrapping_add((total - self.block_len) as u128),
         );
         let mut state = Zeroizing::new(self.state);
-        S::block(&mut state, &block);
+        self.compression.block(&mut state, &block);
         S::output(&state, &mut block[..N]);
         Self::pad(&mut block, N, (B + N) as u128);
-        *state = *outer.0;
-        S::block(&mut state, &block);
+        *state = *outer.state;
+        outer.compression.block(&mut state, &block);
         S::output(&state, &mut tag[..]);
         true
     }
@@ -192,7 +214,7 @@ macro_rules! keyed_digest {
     ($name:ident, $compression:ty, $iv:expr, $width:literal, $words:ty, $out:expr) => {
         crate::secret_type!($name, state);
         impl super::sealed::Implementation<[u8; $out], [u8; $width]> for $name {
-            type Keyed = super::block::Pad<Self, $words>;
+            type Keyed = super::block::Pad<Self, $words, $compression>;
             fn absorb_pad(block: &[u8; $width]) -> Self::Keyed {
                 MdBuffer::<$width, $compression>::absorb_pad($iv, block)
             }
@@ -236,14 +258,18 @@ mod tests {
     }
 
     // Return the last padded block so the length field can be observed directly.
-    #[derive(Clone)]
+    #[derive(Clone, Copy)]
     struct Capture<const N: usize>;
 
     impl<const N: usize> Compress<128> for Capture<N> {
         type State = [u8; 128];
         const LENGTH_BYTES: usize = N;
 
-        fn blocks(state: &mut Self::State, data: &[[u8; 128]]) {
+        fn detect() -> Self {
+            Self
+        }
+
+        fn blocks(self, state: &mut Self::State, data: &[[u8; 128]]) {
             *state = *data.last().unwrap();
         }
 

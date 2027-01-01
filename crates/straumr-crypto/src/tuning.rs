@@ -2,7 +2,9 @@
 //! with the corresponding CPU masks. Changes here must preserve every
 //! backend's output. Structural widths stay with the code they schedule:
 //! wide_x86::G (vectors per group), gcm::fused::x86::LAG (groups between
-//! AES and GHASH), and the 128-byte Poly1305 SIMD groups.
+//! AES and GHASH), chacha20::PASS_BYTES (what one pass of the stitched
+//! ChaCha20-Poly1305 takes, and so its shortest message), and the 128-byte
+//! Poly1305 SIMD groups.
 
 #[cfg(any(
     target_arch = "x86_64",
@@ -79,5 +81,5 @@ pub(crate) mod x86 {
     pub(crate) const SHA512_AVX2_BLOCKS: MinBlocks = MinBlocks(2);
     const _: () = assert!(SHA512_AVX2_BLOCKS.0 >= 2);
 }
-#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[cfg(target_arch = "aarch64")]
 pub(crate) const CHACHA_NEON: MinBytes = MinBytes(129);

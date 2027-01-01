@@ -7,7 +7,7 @@ use super::keygen::generate;
 use super::private_op::{Blinder, full_for_test, raw_private_checked, salt_from};
 use super::*;
 use crate::bignum::BoxedUint;
-use crate::cpu::levels::at_every_level;
+use crate::cpu::observed::at_every_level;
 use crate::hash::Sha256;
 use crate::memcheck::{HiddenRng, all_hidden, check, hidden, released};
 use crate::telemetry::Event;

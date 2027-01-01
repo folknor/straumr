@@ -253,7 +253,7 @@ fn x25519() {
     #[cfg(target_arch = "x86_64")]
     ran.expect(
         crate::cpu::levels::Level::ICELAKE,
-        crate::cpu::levels::Kernel::CURVE25519_IFMA_LADDER,
+        crate::cpu::observed::Kernel::CURVE25519_IFMA_LADDER,
     );
     #[cfg(not(target_arch = "x86_64"))]
     let _ = ran;

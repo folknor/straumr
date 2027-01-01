@@ -65,8 +65,9 @@ pub fn run(name: &str, args: &mut Args, report: &mut Report, markers: &Markers) 
 /// window. Absent from a build without `straumr_bench`.
 fn put_kernels(report: &mut Report) {
     #[cfg(straumr_bench)]
-    for (name, kernel) in straumr_crypto::kernels() {
-        report.label(&format!("kernel_{name}"), Origin::Observed, kernel);
+    for primitive in straumr_crypto::kernels::Primitive::ALL {
+        let key = format!("kernel_{primitive}");
+        report.label(&key, Origin::Observed, primitive.selected());
     }
     #[cfg(not(straumr_bench))]
     let _unused = report;

@@ -1,7 +1,7 @@
 //! ECDSA and key agreement with the scalars hidden. That a drawn scalar was out of range
 //! is released, as is a public key and a signature.
 use super::*;
-use crate::cpu::levels::at_every_level;
+use crate::cpu::observed::at_every_level;
 use crate::memcheck::{
     HiddenRng, all_hidden, check, check_reports, hidden, hide, released, reveal,
 };

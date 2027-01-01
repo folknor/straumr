@@ -298,9 +298,9 @@ mod tests {
     }
 
     #[cfg(target_arch = "aarch64")]
-    cpu::entry! { ArmSha512 => fn check_parts_here() = check_parts; }
+    cpu::entry! { ArmSha512 => @SHA512_ARM_CHECK_PARTS fn check_parts_here() = check_parts; }
     #[cfg(target_arch = "aarch64")]
-    cpu::entry! { ArmSha512 => fn check_instructions_here() = check_instructions; }
+    cpu::entry! { ArmSha512 => @SHA512_ARM_CHECK_INSTRUCTIONS fn check_instructions_here() = check_instructions; }
 
     #[cfg(not(target_arch = "aarch64"))]
     #[test]
@@ -312,9 +312,8 @@ mod tests {
     #[cfg(target_arch = "aarch64")]
     #[test]
     fn instructions_match_the_model_and_the_standard() {
-        let isa = cpu::ArmSha512::get();
-        cpu::assert_granted_on_a_mac(cpu::ArmSha512::REQUIRED, isa.is_some());
-        if !cpu::report_kernel("sha512", &"instructions vs model", isa.is_some()) {
+        let isa = cpu::granted("sha512 instructions vs model", cpu::ArmSha512::get());
+        if isa.is_none() {
             return;
         }
         check_instructions_here(isa.unwrap());

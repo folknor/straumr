@@ -1,7 +1,7 @@
 //! HMAC and the key derivations on it with the key, the message or both hidden, for keys
 //! below and above a block and messages of no, one and several blocks.
 use super::*;
-use crate::cpu::levels::at_every_level;
+use crate::cpu::observed::at_every_level;
 use crate::kdf;
 use crate::memcheck::{all_hidden, check, hidden, hide, reveal};
 use alloc::{vec, vec::Vec};
@@ -58,15 +58,15 @@ fn hmac_and_hkdf() {
         })
         .expect(
             crate::cpu::levels::Level::WESTMERE,
-            crate::cpu::levels::Kernel::SHA256_XMM_COMPRESS_BLOCKS_SSSE3,
+            crate::cpu::observed::Kernel::SHA256_XMM_COMPRESS_BLOCKS_SSSE3,
         )
         .expect(
             crate::cpu::levels::Level::SANDYBRIDGE,
-            crate::cpu::levels::Kernel::SHA512_XMM_COMPRESS_BLOCKS_AVX,
+            crate::cpu::observed::Kernel::SHA512_XMM_COMPRESS_BLOCKS_AVX,
         )
         .expect(
             crate::cpu::levels::Level::HASWELL,
-            crate::cpu::levels::Kernel::SHA512_X86_COMPRESS_BLOCKS_AVX2,
+            crate::cpu::observed::Kernel::SHA512_X86_COMPRESS_BLOCKS_AVX2,
         );
     });
 }

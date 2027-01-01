@@ -164,7 +164,7 @@ fn from_bytes(bytes: &[u8; CHALLENGE_BYTES], tau: u8, c: &mut Poly) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cpu::levels::at_every_level;
+    use crate::cpu::observed::at_every_level;
     use crate::hash::XofReader;
     use crate::hash::batches::tests::expect_both_widths;
 

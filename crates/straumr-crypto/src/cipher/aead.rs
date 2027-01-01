@@ -227,7 +227,7 @@ mod tests {
     /// refused comes back as it was, and opens with the right tag.
     #[test]
     fn each_algorithm_is_its_cipher_and_a_refused_message_is_restored() {
-        crate::cpu::levels::at_every_level("public AEAD", public_mapping);
+        crate::cpu::observed::at_every_level("public AEAD", public_mapping);
     }
 
     fn public_mapping() {

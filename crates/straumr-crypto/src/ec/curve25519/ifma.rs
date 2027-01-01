@@ -316,7 +316,7 @@ mod edwards {
     use super::*;
     use crate::ec::curve25519::point::{Point, signed_digit};
 
-    cpu::entry! { Avx512IfmaVl =>
+    cpu::entry! { Avx512IfmaVl => @CURVE25519_IFMA_MUL_BASE
         /// The constant-time fixed-base comb of `point::mul_base` on four
         /// lanes: 65 unconditional additions of the window entry selected by a
         /// masked scan over all 8 stored points (one barriered equality mask

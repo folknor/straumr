@@ -1,7 +1,7 @@
 //! Signing with the values of the private key and the randomness hidden. The expansion
 //! of a seed samples by rejection and is not part of this.
 use super::*;
-use crate::cpu::levels::at_every_level;
+use crate::cpu::observed::at_every_level;
 use crate::memcheck::{check, hidden, hide};
 use core::cell::Cell;
 
@@ -109,7 +109,7 @@ fn masks_of_a_hidden_seed() {
         })
         .expect(
             crate::cpu::levels::Level::HASWELL,
-            crate::cpu::levels::Kernel::KECCAK_BATCH_AVX2_KECCAK_P_X4,
+            crate::cpu::observed::Kernel::KECCAK_BATCH_AVX2_KECCAK_P_X4,
         );
     });
 }

@@ -7,6 +7,7 @@
 use super::Digest;
 use super::block::{Compress, MdBuffer};
 use super::rounds::rounds8;
+use crate::kernels::Selection;
 use straumr_base::wipe::Zeroize;
 
 /// SHA-256 initial hash value.
@@ -90,16 +91,71 @@ pub(crate) const K256: [u32; 64] = [
     0xc671_78f2,
 ];
 
-#[derive(Clone)]
-struct Sha256Compression;
+/// The SHA-256 compression of one CPU.
+#[derive(Clone, Copy)]
+pub struct Sha256Compression(Kernel);
+
+/// The kernels, best first, each with the proof that it can run. The order is
+/// the same for one block and for many.
+#[derive(Clone, Copy)]
+enum Kernel {
+    /// SHA-NI on x86_64, the `sha2` extension on aarch64.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    Hardware(super::sha_hw::ShaIsa),
+    #[cfg(target_arch = "x86_64")]
+    Avx(crate::cpu::Avx),
+    #[cfg(target_arch = "x86_64")]
+    Ssse3(crate::cpu::Ssse3),
+    Portable,
+}
+
+/// What a state made now runs on.
+pub(crate) fn selected() -> Selection {
+    match Sha256Compression::detect().0 {
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        Kernel::Hardware(isa) => Selection::of(Some(isa)),
+        #[cfg(target_arch = "x86_64")]
+        Kernel::Avx(isa) => Selection::of(Some(isa)),
+        #[cfg(target_arch = "x86_64")]
+        Kernel::Ssse3(isa) => Selection::of(Some(isa)),
+        Kernel::Portable => Selection::Portable,
+    }
+}
 
 impl Compress<64> for Sha256Compression {
     type State = [u32; 8];
 
     const LENGTH_BYTES: usize = 8;
 
-    fn blocks(state: &mut Self::State, data: &[[u8; 64]]) {
-        compress256_blocks(state, data);
+    fn detect() -> Self {
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        if let Some(isa) = super::sha_hw::ShaIsa::get() {
+            return Self(Kernel::Hardware(isa));
+        }
+        #[cfg(target_arch = "x86_64")]
+        if let Some(isa) = crate::cpu::Avx::get() {
+            return Self(Kernel::Avx(isa));
+        } else if let Some(isa) = crate::cpu::Ssse3::get() {
+            return Self(Kernel::Ssse3(isa));
+        }
+        Self(Kernel::Portable)
+    }
+
+    /// Gives the whole run to one kernel, which keeps the state in registers
+    /// across blocks: the SHA-256 extension (SHA-NI on x86_64, `sha2` on
+    /// aarch64), an x86_64 kernel with a vector message schedule, or the
+    /// portable path. All produce identical state and are constant-time.
+    #[inline]
+    fn blocks(self, state: &mut Self::State, data: &[[u8; 64]]) {
+        match self.0 {
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            Kernel::Hardware(isa) => super::sha_hw::compress256_blocks(isa, state, data),
+            #[cfg(target_arch = "x86_64")]
+            Kernel::Avx(isa) => xmm::compress_blocks_avx(isa, state, data),
+            #[cfg(target_arch = "x86_64")]
+            Kernel::Ssse3(isa) => xmm::compress_blocks_ssse3(isa, state, data),
+            Kernel::Portable => compress256_soft_blocks(state, data),
+        }
     }
 
     fn output(state: &Self::State, out: &mut [u8]) {
@@ -125,70 +181,6 @@ macro_rules! round {
         let maj = (($a ^ $b) & ($b ^ $c)) ^ $b;
         $h = t1.wrapping_add((rotr($a, 2) ^ rotr($a, 13) ^ rotr($a, 22)).wrapping_add(maj));
     };
-}
-
-/// The SHA-256 backends, best first, each with the proof that it can run.
-#[derive(Clone, Copy)]
-enum Backend {
-    /// SHA-NI on x86_64, the `sha2` extension on aarch64.
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    Hardware(super::sha_hw::ShaIsa),
-    #[cfg(target_arch = "x86_64")]
-    Avx(crate::cpu::Avx),
-    #[cfg(target_arch = "x86_64")]
-    Ssse3(crate::cpu::Ssse3),
-    Portable,
-}
-
-/// The best backend available. The order is the same for one block and for
-/// many.
-#[inline]
-fn backend() -> Backend {
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    if let Some(isa) = super::sha_hw::ShaIsa::get() {
-        return Backend::Hardware(isa);
-    }
-    #[cfg(target_arch = "x86_64")]
-    if let Some(isa) = crate::cpu::Avx::get() {
-        return Backend::Avx(isa);
-    } else if let Some(isa) = crate::cpu::Ssse3::get() {
-        return Backend::Ssse3(isa);
-    }
-    Backend::Portable
-}
-
-/// The kernel [`compress256_blocks`] picks under the active CPU profile.
-pub(super) fn selected_kernel() -> &'static str {
-    match backend() {
-        #[cfg(target_arch = "x86_64")]
-        Backend::Hardware(_) => "sha-ni",
-        #[cfg(target_arch = "aarch64")]
-        Backend::Hardware(_) => "armv8-sha2",
-        #[cfg(target_arch = "x86_64")]
-        Backend::Avx(_) => "avx",
-        #[cfg(target_arch = "x86_64")]
-        Backend::Ssse3(_) => "ssse3",
-        Backend::Portable => "scalar",
-    }
-}
-
-/// Compresses `data` (a whole number of 64-byte blocks) into the state.
-///
-/// Dispatches the entire run to one backend, which keeps the state in
-/// registers across blocks: the SHA-256 extension (SHA-NI on x86_64, `sha2`
-/// on aarch64), an x86_64 kernel with a vector message schedule, or the
-/// portable path. All produce identical state and are constant-time.
-#[inline]
-fn compress256_blocks(h: &mut [u32; 8], data: &[[u8; 64]]) {
-    match backend() {
-        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        Backend::Hardware(isa) => super::sha_hw::compress256_blocks(isa, h, data),
-        #[cfg(target_arch = "x86_64")]
-        Backend::Avx(isa) => xmm::compress_blocks_avx(isa, h, data),
-        #[cfg(target_arch = "x86_64")]
-        Backend::Ssse3(isa) => xmm::compress_blocks_ssse3(isa, h, data),
-        Backend::Portable => compress256_soft_blocks(h, data),
-    }
 }
 
 /// Portable software SHA-256 compression of whole 64-byte blocks (the
@@ -471,38 +463,30 @@ mod tests {
     #[test]
     fn every_kernel_matches_the_textbook_loop() {
         type Kernel = fn(&mut [u32; 8], &[[u8; 64]]);
-        /// A kernel behind its token's check.
+        let mut kernels = alloc::vec::Vec::<(&str, Kernel)>::new();
+        kernels.extend([("portable", compress256_soft_blocks as Kernel)]);
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         macro_rules! kernel {
-            ($name:literal, $token:ty, $entry:path) => {
-                ($name, <$token>::get().is_some(), |h, data| {
-                    $entry(<$token>::get().unwrap(), h, data);
-                })
+            ($token:ty, $entry:path) => {
+                if let Some(isa) = crate::cpu::granted("sha256 vs textbook", <$token>::get()) {
+                    kernels.push((crate::cpu::Isa::of(isa).name(), |h, data| {
+                        $entry(<$token>::get().unwrap(), h, data);
+                    }));
+                }
             };
         }
-        let kernels: &[(&str, bool, Kernel)] = &[
-            ("portable", true, compress256_soft_blocks),
-            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-            kernel!(
-                "hardware",
-                super::super::sha_hw::ShaIsa,
-                super::super::sha_hw::compress256_blocks
-            ),
-            #[cfg(target_arch = "x86_64")]
-            kernel!("ssse3", crate::cpu::Ssse3, xmm::compress_blocks_ssse3),
-            #[cfg(target_arch = "x86_64")]
-            kernel!("avx", crate::cpu::Avx, xmm::compress_blocks_avx),
-        ];
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        kernel!(
+            super::super::sha_hw::ShaIsa,
+            super::super::sha_hw::compress256_blocks
+        );
+        #[cfg(target_arch = "x86_64")]
+        kernel!(crate::cpu::Ssse3, xmm::compress_blocks_ssse3);
+        #[cfg(target_arch = "x86_64")]
+        kernel!(crate::cpu::Avx, xmm::compress_blocks_avx);
         let mut s = straumr_test_support::random::Stream::seeded(0x9e37_79b9_7f4a_7c15);
         let mut next = || s.word();
-        for &(name, supported, kernel) in kernels {
-            if !crate::cpu::report_kernel(
-                "sha256",
-                &format_args!("{name} kernel vs textbook"),
-                supported,
-            ) {
-                continue;
-            }
+        for (name, kernel) in kernels {
             for round in 0..640 {
                 let (blocks, offset) = (round % 10, round / 10 % 16);
                 let data: alloc::boxed::Box<[u8]> = (0..offset + 64 * blocks)
@@ -521,7 +505,7 @@ mod tests {
     /// level.
     #[test]
     fn dispatched_digest_at_every_level() {
-        let ran = crate::cpu::levels::at_every_level("sha256", || {
+        let ran = crate::cpu::observed::at_every_level("sha256", || {
             sha256_vectors();
             streaming_matches_oneshot();
             dispatched_digest_matches_the_textbook_loop();
@@ -529,16 +513,16 @@ mod tests {
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         ran.expect(
             crate::cpu::levels::Level::SHA,
-            crate::cpu::levels::Kernel::COMPRESS256_BLOCKS,
+            crate::cpu::observed::Kernel::COMPRESS256_BLOCKS,
         );
         #[cfg(target_arch = "x86_64")]
         ran.expect(
             crate::cpu::levels::Level::WESTMERE,
-            crate::cpu::levels::Kernel::SHA256_XMM_COMPRESS_BLOCKS_SSSE3,
+            crate::cpu::observed::Kernel::SHA256_XMM_COMPRESS_BLOCKS_SSSE3,
         )
         .expect(
             crate::cpu::levels::Level::SANDYBRIDGE,
-            crate::cpu::levels::Kernel::SHA256_XMM_COMPRESS_BLOCKS_AVX,
+            crate::cpu::observed::Kernel::SHA256_XMM_COMPRESS_BLOCKS_AVX,
         );
         #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         let _ = ran;

@@ -374,7 +374,7 @@ def bench_errors(config):
     levels = (ROOT / "crates/straumr-crypto/src/cpu/levels.rs").read_text(encoding="utf-8")
     tables = re.findall(r"^profiles!\s*\{(.*?)^\}", levels, re.M | re.S)
     choices = mask["choices"]
-    if (len(tables) != 2 or not re.search(r"const LEVELS: .*? HOST\];", levels)
+    if (len(tables) != 2 or not re.search(r"const LEVELS: .*?Level::HOST\];", levels)
             or mask.get("default") != "sandybridge" or "sandybridge" not in choices
             or choices.count("none") != 1 or len(set(choices)) != len(choices)):
         yield "invalid bench CPU mask catalogue or default"

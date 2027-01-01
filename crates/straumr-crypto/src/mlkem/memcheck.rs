@@ -1,7 +1,7 @@
 //! Key generation, encapsulation and decapsulation with the seeds and the message
 //! hidden. That a ciphertext was refused must not show, so nothing is released for it.
 use super::*;
-use crate::cpu::levels::at_every_level;
+use crate::cpu::observed::at_every_level;
 use crate::memcheck::{all_hidden, check, hidden, hide, reveal};
 
 fn secret(byte: u8) -> [u8; 32] {
@@ -54,7 +54,7 @@ fn key_encapsulation() {
         })
         .expect(
             crate::cpu::levels::Level::HASWELL,
-            crate::cpu::levels::Kernel::KECCAK_BATCH_AVX2_KECCAK_P_X4,
+            crate::cpu::observed::Kernel::KECCAK_BATCH_AVX2_KECCAK_P_X4,
         );
     });
 }

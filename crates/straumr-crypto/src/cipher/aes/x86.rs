@@ -179,7 +179,7 @@ fn decrypt_many<S: Schedule>(round_keys: &S, blocks: &mut [[u8; 16]]) {
 mod tests {
     use crate::cipher::aes::AesKey;
     use crate::cipher::{Aes128, Aes256, Cbc};
-    use crate::cpu::levels::at_every_level;
+    use crate::cpu::observed::at_every_level;
     use std::vec::Vec;
     use straumr_test_support::random::Stream;
 
@@ -242,7 +242,8 @@ mod tests {
             }
         }
         let ran = at_every_level("aes ecb", || per_key!(run));
-        use crate::cpu::levels::{Kernel, Level};
+        use crate::cpu::levels::Level;
+        use crate::cpu::observed::Kernel;
         for level in [
             Level::AES_ONLY,
             Level::WESTMERE,
@@ -293,7 +294,8 @@ mod tests {
             assert_eq!(off, data.len());
         }
         let ran = at_every_level("aes cbc", || per_key!(run));
-        use crate::cpu::levels::{Kernel, Level};
+        use crate::cpu::levels::Level;
+        use crate::cpu::observed::Kernel;
         for level in [
             Level::AES_ONLY,
             Level::WESTMERE,

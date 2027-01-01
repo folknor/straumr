@@ -18,6 +18,7 @@ use super::montgomery::{inv_mod_2_64, mont_mul_kernel, mont_sqr_kernel};
 use super::uint::{Limb, adc, sbb};
 use crate::bignum::{PublicExponent, SecretInt};
 use crate::ct::{Choice, ConstantTimeEq};
+use crate::kernels::Selection;
 use alloc::sync::Arc;
 use straumr_base::wipe::Zeroizing;
 
@@ -261,18 +262,17 @@ impl PowerTable {
     }
 }
 
-/// The kernel of the exponentiations modulo an RSA-2048 prime in this process, for the
-/// bench instruments: that of a modulus of this width, so what decides is
-/// [`BoxedMontModulus::new`].
-pub(crate) fn selected_kernel() -> &'static str {
+/// What the exponentiations modulo a prime of an RSA-2048 key run on: that of a
+/// modulus of this width, so what decides is [`BoxedMontModulus::new`].
+pub(crate) fn selected() -> Selection {
     #[cfg(target_arch = "x86_64")]
     {
         let modulus = BoxedUint::from_slice(&[Limb::MAX; 1024 / 64]);
-        if BoxedMontModulus::new(&modulus).ifma.is_some() {
-            return "avx512ifma";
+        if let Some(ifma) = &BoxedMontModulus::new(&modulus).ifma {
+            return Selection::of(Some(ifma.isa()));
         }
     }
-    "scalar"
+    Selection::Portable
 }
 
 impl BoxedMontModulus {

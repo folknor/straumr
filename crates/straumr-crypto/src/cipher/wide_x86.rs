@@ -3,9 +3,9 @@
 //!
 //! | tier  | register | blocks / vector | needs                                   |
 //! |-------|----------|-----------------|-----------------------------------------|
-//! | `Xmm` | 128-bit  | 1               | AES-NI, PCLMULQDQ, SSSE3                |
-//! | `Ymm` | 256-bit  | 2               | + AVX2, VAES, VPCLMULQDQ (YMM OS state) |
-//! | `Zmm` | 512-bit  | 4               | + AVX-512F/BW (opmask/ZMM OS state)     |
+//! | Xmm   | 128-bit  | 1               | AES-NI, PCLMULQDQ, SSSE3                |
+//! | Ymm   | 256-bit  | 2               | + AVX2, VAES, VPCLMULQDQ (YMM OS state) |
+//! | Zmm   | 512-bit  | 4               | + AVX-512F/BW (opmask/ZMM OS state)     |
 //!
 //! GHASH and the stitched AES-CTR + GHASH loop of GCM are generic
 //! `#[inline(always)]` functions over [`Lanes`]. Its methods wrap individual
@@ -16,8 +16,9 @@
 //! kernel ([`for_each_tier`]) into which the whole generic body inlines, so
 //! the intrinsics are emitted with that tier's encoding.
 //!
-//! `unsafe` in the generic code is about memory only: the kernels walk their
-//! buffers with raw pointers.
+//! Nothing here is `unsafe`. A kernel cuts its blocks into vectors with
+//! [`Lanes::chunks`] and reads and writes each through a reference to exactly
+//! one vector of them ([`Lanes::Chunk`]).
 //!
 //! Every kernel keeps eight vectors in flight (8, 16 or 32 blocks): enough
 //! independent AES chains to cover the round latency on every core that has
@@ -29,9 +30,8 @@
 //! are data-independent instructions, the counter arithmetic is branch-free
 //! and the only branches are on public
 //! lengths.
-#![allow(unsafe_code)]
 
-use crate::cpu::{Vector, WideXmm, WideYmm, WideZmm};
+use crate::cpu::{self, Isa, Vector, WideXmm, WideYmm, WideZmm};
 use core::arch::x86_64::{__m128i, __m256i, __m512i};
 
 /// A kernel tier this CPU can run, with the proof.
@@ -62,23 +62,28 @@ impl Tier {
         }
     }
 
+    /// The instruction set that it is the proof of.
+    pub(super) fn isa(self) -> Isa {
+        match self {
+            Tier::Xmm(isa) => Isa::of(isa),
+            Tier::Ymm(isa) => Isa::of(isa),
+            Tier::Zmm(isa) => Isa::of(isa),
+        }
+    }
+
     /// Every tier the host has, narrowest first, for the tests that drive the
     /// kernels directly.
     #[cfg(test)]
     pub(super) fn all(what: &str) -> std::vec::Vec<Self> {
-        let tiers = [
-            ("Xmm", WideXmm::get().map(Tier::Xmm)),
-            ("Ymm", WideYmm::get().map(Tier::Ymm)),
-            ("Zmm", WideZmm::get().map(Tier::Zmm)),
-        ];
-        for (name, tier) in &tiers {
-            crate::cpu::report_kernel(
-                what,
-                &format_args!("{name} tier vs portable"),
-                tier.is_some(),
-            );
-        }
-        tiers.into_iter().filter_map(|(_, tier)| tier).collect()
+        use crate::cpu::granted;
+        [
+            granted(what, WideXmm::get()).map(Tier::Xmm),
+            granted(what, WideYmm::get()).map(Tier::Ymm),
+            granted(what, WideZmm::get()).map(Tier::Zmm),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
     }
 }
 
@@ -120,32 +125,24 @@ impl WideCpu for WideZmm {
 
 /// A vector of `L` AES blocks (one per 128-bit lane). Each method is one
 /// intrinsic (or a short fixed sequence) of the tier whose token it takes.
-/// Sealed: the kernels' pointer arithmetic rests on the vector being `16 * L`
-/// bytes.
 pub(super) trait Lanes: Vector + sealed::Sealed {
     /// The proof that these vectors can be used.
     type Cpu: WideCpu;
     /// Blocks per vector.
     const L: usize;
+    /// The `L` blocks that one vector holds, as they are in memory.
+    type Chunk;
+    /// Cuts `blocks` into vectors and what is left below one.
+    fn chunks(blocks: &[[u8; 16]]) -> (&[Self::Chunk], &[[u8; 16]]);
+    /// As [`chunks`](Self::chunks), to write to.
+    fn chunks_mut(blocks: &mut [[u8; 16]]) -> (&mut [Self::Chunk], &mut [[u8; 16]]);
+    /// The blocks of `from`, which needs no alignment.
+    fn load(from: &Self::Chunk) -> Self;
+    /// Writes the vector over the blocks of `to`, which needs no alignment.
+    fn store(self, to: &mut Self::Chunk);
     fn zero(isa: Self::Cpu) -> Self;
-    /// Unaligned load of `16 * L` bytes.
-    ///
-    /// # Safety
-    /// `p` must be valid for that read.
-    #[inline(always)]
-    unsafe fn load(p: *const u8) -> Self {
-        // SAFETY: the caller's obligation.
-        unsafe { crate::cpu::load::<Self>(p) }
-    }
-    /// Unaligned store of `16 * L` bytes.
-    ///
-    /// # Safety
-    /// `p` must be valid for that write.
-    #[inline(always)]
-    unsafe fn store(self, p: *mut u8) {
-        // SAFETY: the caller's obligation.
-        unsafe { crate::cpu::store::<Self>(p, self) }
-    }
+    /// `l` in lane `l`: how far its counter is ahead of that of lane 0.
+    fn lane_index() -> Self;
     /// `b` in every lane.
     fn splat(isa: Self::Cpu, b: __m128i) -> Self;
     /// `b` in lane 0, zero elsewhere.
@@ -174,168 +171,213 @@ fn rev_mask(isa: WideXmm) -> __m128i {
     isa._mm_set_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)
 }
 
-#[derive(Clone, Copy)]
-#[repr(transparent)]
-pub(super) struct Xmm(__m128i);
-
-// SAFETY: a transparent wrapper of a vector of integers.
-unsafe impl Vector for Xmm {}
-impl sealed::Sealed for Xmm {}
-impl Lanes for Xmm {
+impl sealed::Sealed for __m128i {}
+impl Lanes for __m128i {
     type Cpu = WideXmm;
     const L: usize = 1;
+    type Chunk = [[u8; 16]; 1];
+    #[inline(always)]
+    fn chunks(blocks: &[[u8; 16]]) -> (&[Self::Chunk], &[[u8; 16]]) {
+        blocks.as_chunks()
+    }
+    #[inline(always)]
+    fn chunks_mut(blocks: &mut [[u8; 16]]) -> (&mut [Self::Chunk], &mut [[u8; 16]]) {
+        blocks.as_chunks_mut()
+    }
+    #[inline(always)]
+    fn load(from: &Self::Chunk) -> Self {
+        cpu::from_array(from)
+    }
+    #[inline(always)]
+    fn store(self, to: &mut Self::Chunk) {
+        cpu::to_array(to, self);
+    }
+    #[inline(always)]
+    fn lane_index() -> Self {
+        cpu::from_array(&[0u64; 2])
+    }
     #[inline(always)]
     fn zero(isa: Self::Cpu) -> Self {
-        Xmm(isa._mm_setzero_si128())
+        isa._mm_setzero_si128()
     }
     #[inline(always)]
     fn splat(_: Self::Cpu, b: __m128i) -> Self {
-        Xmm(b)
+        b
     }
     #[inline(always)]
     fn lane0(_: Self::Cpu, b: __m128i) -> Self {
-        Xmm(b)
+        b
     }
     #[inline(always)]
     fn first(self, _: Self::Cpu) -> __m128i {
-        self.0
+        self
     }
     #[inline(always)]
     fn fold(self, _: Self::Cpu) -> __m128i {
-        self.0
+        self
     }
     #[inline(always)]
     fn xor(self, isa: Self::Cpu, o: Self) -> Self {
-        Xmm(isa._mm_xor_si128(self.0, o.0))
+        isa._mm_xor_si128(self, o)
     }
     #[inline(always)]
     fn add32(self, isa: Self::Cpu, o: Self) -> Self {
-        Xmm(isa._mm_add_epi32(self.0, o.0))
+        isa._mm_add_epi32(self, o)
     }
     #[inline(always)]
     fn bswap(self, isa: Self::Cpu) -> Self {
-        Xmm(isa._mm_shuffle_epi8(self.0, rev_mask(isa.xmm())))
+        isa._mm_shuffle_epi8(self, rev_mask(isa.xmm()))
     }
     #[inline(always)]
     fn swap64(self, isa: Self::Cpu) -> Self {
-        Xmm(isa._mm_shuffle_epi32::<0x4e>(self.0))
+        isa._mm_shuffle_epi32::<0x4e>(self)
     }
     #[inline(always)]
     fn enc(self, isa: Self::Cpu, k: Self) -> Self {
-        Xmm(isa._mm_aesenc_si128(self.0, k.0))
+        isa._mm_aesenc_si128(self, k)
     }
     #[inline(always)]
     fn enc_last(self, isa: Self::Cpu, k: Self) -> Self {
-        Xmm(isa._mm_aesenclast_si128(self.0, k.0))
+        isa._mm_aesenclast_si128(self, k)
     }
     #[inline(always)]
     fn clmul00(self, isa: Self::Cpu, o: Self) -> Self {
-        Xmm(isa._mm_clmulepi64_si128::<0x00>(self.0, o.0))
+        isa._mm_clmulepi64_si128::<0x00>(self, o)
     }
     #[inline(always)]
     fn clmul11(self, isa: Self::Cpu, o: Self) -> Self {
-        Xmm(isa._mm_clmulepi64_si128::<0x11>(self.0, o.0))
+        isa._mm_clmulepi64_si128::<0x11>(self, o)
     }
 }
 
-#[derive(Clone, Copy)]
-#[repr(transparent)]
-pub(super) struct Ymm(__m256i);
-
-// SAFETY: a transparent wrapper of a vector of integers.
-unsafe impl Vector for Ymm {}
-impl sealed::Sealed for Ymm {}
-impl Lanes for Ymm {
+impl sealed::Sealed for __m256i {}
+impl Lanes for __m256i {
     type Cpu = WideYmm;
     const L: usize = 2;
+    type Chunk = [[u8; 16]; 2];
+    #[inline(always)]
+    fn chunks(blocks: &[[u8; 16]]) -> (&[Self::Chunk], &[[u8; 16]]) {
+        blocks.as_chunks()
+    }
+    #[inline(always)]
+    fn chunks_mut(blocks: &mut [[u8; 16]]) -> (&mut [Self::Chunk], &mut [[u8; 16]]) {
+        blocks.as_chunks_mut()
+    }
+    #[inline(always)]
+    fn load(from: &Self::Chunk) -> Self {
+        cpu::from_array(from)
+    }
+    #[inline(always)]
+    fn store(self, to: &mut Self::Chunk) {
+        cpu::to_array(to, self);
+    }
+    #[inline(always)]
+    fn lane_index() -> Self {
+        cpu::from_array(&[0u64, 0, 1, 0])
+    }
     #[inline(always)]
     fn zero(isa: Self::Cpu) -> Self {
-        Ymm(isa._mm256_setzero_si256())
+        isa._mm256_setzero_si256()
     }
     #[inline(always)]
     fn splat(isa: Self::Cpu, b: __m128i) -> Self {
-        Ymm(isa._mm256_broadcastsi128_si256(b))
+        isa._mm256_broadcastsi128_si256(b)
     }
     #[inline(always)]
     fn lane0(isa: Self::Cpu, b: __m128i) -> Self {
-        Ymm(isa._mm256_zextsi128_si256(b))
+        isa._mm256_zextsi128_si256(b)
     }
     #[inline(always)]
     fn first(self, isa: Self::Cpu) -> __m128i {
-        isa._mm256_castsi256_si128(self.0)
+        isa._mm256_castsi256_si128(self)
     }
     #[inline(always)]
     fn fold(self, isa: Self::Cpu) -> __m128i {
         isa._mm_xor_si128(
-            isa._mm256_castsi256_si128(self.0),
-            isa._mm256_extracti128_si256::<1>(self.0),
+            isa._mm256_castsi256_si128(self),
+            isa._mm256_extracti128_si256::<1>(self),
         )
     }
     #[inline(always)]
     fn xor(self, isa: Self::Cpu, o: Self) -> Self {
-        Ymm(isa._mm256_xor_si256(self.0, o.0))
+        isa._mm256_xor_si256(self, o)
     }
     #[inline(always)]
     fn add32(self, isa: Self::Cpu, o: Self) -> Self {
-        Ymm(isa._mm256_add_epi32(self.0, o.0))
+        isa._mm256_add_epi32(self, o)
     }
     #[inline(always)]
     fn bswap(self, isa: Self::Cpu) -> Self {
-        Ymm(isa._mm256_shuffle_epi8(self.0, isa._mm256_broadcastsi128_si256(rev_mask(isa.xmm()))))
+        isa._mm256_shuffle_epi8(self, isa._mm256_broadcastsi128_si256(rev_mask(isa.xmm())))
     }
     #[inline(always)]
     fn swap64(self, isa: Self::Cpu) -> Self {
-        Ymm(isa._mm256_shuffle_epi32::<0x4e>(self.0))
+        isa._mm256_shuffle_epi32::<0x4e>(self)
     }
     #[inline(always)]
     fn enc(self, isa: Self::Cpu, k: Self) -> Self {
-        Ymm(isa._mm256_aesenc_epi128(self.0, k.0))
+        isa._mm256_aesenc_epi128(self, k)
     }
     #[inline(always)]
     fn enc_last(self, isa: Self::Cpu, k: Self) -> Self {
-        Ymm(isa._mm256_aesenclast_epi128(self.0, k.0))
+        isa._mm256_aesenclast_epi128(self, k)
     }
     #[inline(always)]
     fn clmul00(self, isa: Self::Cpu, o: Self) -> Self {
-        Ymm(isa._mm256_clmulepi64_epi128::<0x00>(self.0, o.0))
+        isa._mm256_clmulepi64_epi128::<0x00>(self, o)
     }
     #[inline(always)]
     fn clmul11(self, isa: Self::Cpu, o: Self) -> Self {
-        Ymm(isa._mm256_clmulepi64_epi128::<0x11>(self.0, o.0))
+        isa._mm256_clmulepi64_epi128::<0x11>(self, o)
     }
 }
 
-#[derive(Clone, Copy)]
-#[repr(transparent)]
-pub(super) struct Zmm(__m512i);
-
-// SAFETY: a transparent wrapper of a vector of integers.
-unsafe impl Vector for Zmm {}
-impl sealed::Sealed for Zmm {}
-impl Lanes for Zmm {
+impl sealed::Sealed for __m512i {}
+impl Lanes for __m512i {
     type Cpu = WideZmm;
     const L: usize = 4;
+    type Chunk = [[u8; 16]; 4];
+    #[inline(always)]
+    fn chunks(blocks: &[[u8; 16]]) -> (&[Self::Chunk], &[[u8; 16]]) {
+        blocks.as_chunks()
+    }
+    #[inline(always)]
+    fn chunks_mut(blocks: &mut [[u8; 16]]) -> (&mut [Self::Chunk], &mut [[u8; 16]]) {
+        blocks.as_chunks_mut()
+    }
+    #[inline(always)]
+    fn load(from: &Self::Chunk) -> Self {
+        cpu::from_array(from)
+    }
+    #[inline(always)]
+    fn store(self, to: &mut Self::Chunk) {
+        cpu::to_array(to, self);
+    }
+    #[inline(always)]
+    fn lane_index() -> Self {
+        cpu::from_array(&[0u64, 0, 1, 0, 2, 0, 3, 0])
+    }
     #[inline(always)]
     fn zero(isa: Self::Cpu) -> Self {
-        Zmm(isa._mm512_setzero_si512())
+        isa._mm512_setzero_si512()
     }
     #[inline(always)]
     fn splat(isa: Self::Cpu, b: __m128i) -> Self {
-        Zmm(isa._mm512_broadcast_i32x4(b))
+        isa._mm512_broadcast_i32x4(b)
     }
     #[inline(always)]
     fn lane0(isa: Self::Cpu, b: __m128i) -> Self {
-        Zmm(isa._mm512_zextsi128_si512(b))
+        isa._mm512_zextsi128_si512(b)
     }
     #[inline(always)]
     fn first(self, isa: Self::Cpu) -> __m128i {
-        isa._mm512_castsi512_si128(self.0)
+        isa._mm512_castsi512_si128(self)
     }
     #[inline(always)]
     fn fold(self, isa: Self::Cpu) -> __m128i {
         let y = isa._mm256_xor_si256(
-            isa._mm512_castsi512_si256(self.0),
-            isa._mm512_extracti64x4_epi64::<1>(self.0),
+            isa._mm512_castsi512_si256(self),
+            isa._mm512_extracti64x4_epi64::<1>(self),
         );
         isa._mm_xor_si128(
             isa._mm256_castsi256_si128(y),
@@ -344,42 +386,35 @@ impl Lanes for Zmm {
     }
     #[inline(always)]
     fn xor(self, isa: Self::Cpu, o: Self) -> Self {
-        Zmm(isa._mm512_xor_si512(self.0, o.0))
+        isa._mm512_xor_si512(self, o)
     }
     #[inline(always)]
     fn add32(self, isa: Self::Cpu, o: Self) -> Self {
-        Zmm(isa._mm512_add_epi32(self.0, o.0))
+        isa._mm512_add_epi32(self, o)
     }
     #[inline(always)]
     fn bswap(self, isa: Self::Cpu) -> Self {
-        Zmm(isa._mm512_shuffle_epi8(self.0, isa._mm512_broadcast_i32x4(rev_mask(isa.xmm()))))
+        isa._mm512_shuffle_epi8(self, isa._mm512_broadcast_i32x4(rev_mask(isa.xmm())))
     }
     #[inline(always)]
     fn swap64(self, isa: Self::Cpu) -> Self {
-        Zmm(isa._mm512_shuffle_epi32::<0x4e>(self.0))
+        isa._mm512_shuffle_epi32::<0x4e>(self)
     }
     #[inline(always)]
     fn enc(self, isa: Self::Cpu, k: Self) -> Self {
-        Zmm(isa._mm512_aesenc_epi128(self.0, k.0))
+        isa._mm512_aesenc_epi128(self, k)
     }
     #[inline(always)]
     fn enc_last(self, isa: Self::Cpu, k: Self) -> Self {
-        Zmm(isa._mm512_aesenclast_epi128(self.0, k.0))
+        isa._mm512_aesenclast_epi128(self, k)
     }
     #[inline(always)]
     fn clmul00(self, isa: Self::Cpu, o: Self) -> Self {
-        Zmm(isa._mm512_clmulepi64_epi128::<0x00>(self.0, o.0))
+        isa._mm512_clmulepi64_epi128::<0x00>(self, o)
     }
     #[inline(always)]
     fn clmul11(self, isa: Self::Cpu, o: Self) -> Self {
-        Zmm(isa._mm512_clmulepi64_epi128::<0x11>(self.0, o.0))
-    }
-}
-
-impl From<__m128i> for Xmm {
-    #[inline(always)]
-    fn from(v: __m128i) -> Self {
-        Xmm(v)
+        isa._mm512_clmulepi64_epi128::<0x11>(self, o)
     }
 }
 
@@ -392,9 +427,30 @@ pub(super) const G: usize = 8;
 /// identities of its kernels: sealing, opening and GHASH.
 macro_rules! for_each_tier {
     ($entries:ident) => {
-        $entries!(xmm, Xmm, WideXmm, GCM_XMM_SEAL, GCM_XMM_OPEN, GHASH_XMM);
-        $entries!(ymm, Ymm, WideYmm, GCM_YMM_SEAL, GCM_YMM_OPEN, GHASH_YMM);
-        $entries!(zmm, Zmm, WideZmm, GCM_ZMM_SEAL, GCM_ZMM_OPEN, GHASH_ZMM);
+        $entries!(
+            xmm,
+            core::arch::x86_64::__m128i,
+            WideXmm,
+            GCM_XMM_SEAL,
+            GCM_XMM_OPEN,
+            GHASH_XMM
+        );
+        $entries!(
+            ymm,
+            core::arch::x86_64::__m256i,
+            WideYmm,
+            GCM_YMM_SEAL,
+            GCM_YMM_OPEN,
+            GHASH_YMM
+        );
+        $entries!(
+            zmm,
+            core::arch::x86_64::__m512i,
+            WideZmm,
+            GCM_ZMM_SEAL,
+            GCM_ZMM_OPEN,
+            GHASH_ZMM
+        );
     };
 }
 pub(super) use for_each_tier;

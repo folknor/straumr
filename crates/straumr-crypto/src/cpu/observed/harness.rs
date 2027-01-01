@@ -1,5 +1,7 @@
-use super::super::{Features, host};
-use super::{Kernel, LEVELS, Level, Runs, cap, during, with_only};
+use super::runs::snapshot::during;
+use super::{Features, Kernel, Level, Runs, TOKENS, cap, with_only};
+use crate::cpu::levels::LEVELS;
+use crate::cpu::{self, host};
 use core::cell::RefCell;
 use std::collections::BTreeMap;
 use std::vec::Vec;
@@ -68,7 +70,7 @@ impl Coverage {
     #[track_caller]
     pub(crate) fn expect(&self, required: Level, entry: Kernel) -> &Self {
         let level = required.name;
-        let kernel = entry.0;
+        let kernel = entry.path;
         let (Level { features, .. }, run) = self
             .levels
             .iter()
@@ -87,7 +89,7 @@ impl Coverage {
             !can_run || reached,
             "{}: {level} did not reach {kernel}, only {:?}",
             self.what,
-            entered.keys(),
+            entered.keys().map(|k| k.path).collect::<Vec<_>>(),
         );
         self
     }
@@ -100,9 +102,9 @@ impl Coverage {
 /// level would give to every question that run asked: the suite would
 /// take the same path again. That holds only if the suite's sole view of
 /// the CPU is the detector and it starts from the same state each time,
-/// so it must build its keys, moduli and random generators itself. A key
-/// keeps the kernel it was expanded for, and one made outside would carry
-/// it into every level. A suite must not spawn threads (the level is this
+/// so it must build its keys, moduli, digests and random generators itself.
+/// A state keeps the kernel it was made with, and one made outside would
+/// carry it into every level. A suite must not spawn threads (the level is this
 /// thread's) or nest.
 pub(crate) fn at_every_level(what: &'static str, suite: impl Fn()) -> Coverage {
     struct StopTracing;
@@ -133,7 +135,7 @@ pub(crate) fn at_every_level(what: &'static str, suite: impl Fn()) -> Coverage {
             levels.push((*level, run));
             continue;
         }
-        super::report_level(what, *level, has);
+        std::eprintln!("{what}: level {} with {has:?}", level.name);
         TRACE.set(Some(Trace::default()));
         let stop = StopTracing;
         let ((), entered) = during(|| with_only(level.features, &suite));
@@ -164,7 +166,7 @@ fn workspace_cpu_masks_resolve() {
         assert_eq!(name.features.unwrap(), portable);
     }
     #[cfg(target_arch = "x86_64")]
-    assert!(sandy.contains(super::super::WideXmm::REQUIRED));
+    assert!(sandy.contains(cpu::WideXmm::REQUIRED));
     #[cfg(not(target_arch = "x86_64"))]
     assert_eq!(sandy, portable);
 }
@@ -172,11 +174,11 @@ fn workspace_cpu_masks_resolve() {
 /// The process cap reaches the detector.
 #[test]
 fn cpu_profile_tier() {
-    let cap = super::super::process::settings().cap();
-    for token in super::super::TOKENS {
+    let cap = cpu::process::settings().cap();
+    for token in TOKENS {
         assert_eq!(
             (token.granted)(),
-            cap.limit(super::super::detect()).contains(token.required),
+            cap.limit(cpu::detect()).contains(token.required),
             "{} under {}",
             token.name,
             cap.name
@@ -186,8 +188,8 @@ fn cpu_profile_tier() {
     // nothing wider.
     #[cfg(target_arch = "x86_64")]
     if cap == Level::SANDYBRIDGE {
-        assert!(super::super::Avx2::get().is_none());
-        assert!(super::super::WideYmm::get().is_none());
+        assert!(cpu::Avx2::get().is_none());
+        assert!(cpu::WideYmm::get().is_none());
     }
 }
 
@@ -202,7 +204,7 @@ fn a_level_is_skipped_only_for_the_same_answers() {
     runs.set(0);
     at_every_level("harness: asks everything", || {
         runs.set(runs.get() + 1);
-        for token in super::super::TOKENS {
+        for token in TOKENS {
             (token.granted)();
         }
     });
@@ -210,10 +212,7 @@ fn a_level_is_skipped_only_for_the_same_answers() {
         .iter()
         .map(|l| {
             let has = l.limit(host());
-            super::super::TOKENS
-                .iter()
-                .map(|t| has.contains(t.required))
-                .collect()
+            TOKENS.iter().map(|t| has.contains(t.required)).collect()
         })
         .collect();
     distinct.sort();
@@ -228,19 +227,26 @@ fn a_level_is_skipped_only_for_the_same_answers() {
     at_every_level("harness: after a panic", || ());
 }
 
+fn synthetic(path: &'static str) -> Kernel {
+    Kernel {
+        path,
+        isa: cpu::Isa::SYNTHETIC,
+    }
+}
+
 #[test]
 #[should_panic(expected = "host did not reach simd::blocks")]
 fn a_partial_module_name_does_not_prove_coverage() {
     let ran = at_every_level("harness: path", || {
-        super::returned(Kernel("cipher::other_simd::blocks"), Runs::once());
+        super::returned(synthetic("cipher::other_simd::blocks"), Runs::once());
     });
-    ran.expect(super::HOST, Kernel("cipher::other_simd::blocks"))
-        .expect(super::HOST, Kernel("simd::blocks"));
+    ran.expect(Level::HOST, synthetic("cipher::other_simd::blocks"))
+        .expect(Level::HOST, synthetic("simd::blocks"));
 }
 
 #[test]
 #[should_panic(expected = "host did not reach sha256::nothing")]
 fn an_unreached_kernel_fails() {
     // Every host has everything it has, so this cannot be skipped.
-    at_every_level("harness: coverage", || ()).expect(super::HOST, Kernel("sha256::nothing"));
+    at_every_level("harness: coverage", || ()).expect(Level::HOST, synthetic("sha256::nothing"));
 }

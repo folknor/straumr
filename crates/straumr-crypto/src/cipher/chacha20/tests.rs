@@ -1,20 +1,17 @@
 use super::*;
 use straumr_test_support::from_hex;
 
-#[cfg(any(
-    target_arch = "x86_64",
-    all(target_arch = "aarch64", target_feature = "neon")
-))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn vector_state_is_wiped() {
-    crate::cpu::levels::at_every_level("chacha20 wipes", || {
+    crate::cpu::observed::at_every_level("chacha20 wipes", || {
         let cipher = ChaCha20::new(&straumr_base::wipe::Zeroizing::new([0; 32]));
-        let minimum = match cipher.backend.kernel(192) {
+        let minimum = match cipher.backend.for_len(192) {
             #[cfg(target_arch = "x86_64")]
             Kernel::Avx512f(_) | Kernel::Avx2(_) => 16,
             #[cfg(target_arch = "x86_64")]
             Kernel::Avx(_) | Kernel::Ssse3(_) => 32,
-            #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+            #[cfg(target_arch = "aarch64")]
             Kernel::Neon(_) => 32,
             Kernel::Scalar => return,
         };
@@ -149,10 +146,7 @@ fn ietf_overflow() {
 /// every length in `0..=1100` and for multi-pass buffers, including
 /// partial blocks and partial passes, and across counter values near the
 /// 32-bit boundary.
-#[cfg(any(
-    target_arch = "x86_64",
-    all(target_arch = "aarch64", target_feature = "neon")
-))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn every_kernel_matches_scalar() {
     use alloc::vec::Vec;
@@ -161,19 +155,15 @@ fn every_kernel_matches_scalar() {
     // Name, the longest tail it may leave to the scalar loop, the kernel.
     let mut kernels: Vec<(&str, usize, Kernel<'_>)> = Vec::new();
     macro_rules! kernel {
-        ($token:ident, $tail:expr, $name:literal, $entry:path) => {
-            let token = crate::cpu::$token::get();
+        ($token:ident, $tail:expr, $entry:path) => {
+            let token = crate::cpu::granted("chacha20 vs scalar", crate::cpu::$token::get());
             let run = |key: &[u32; 8], nonce: Nonce96, ctr: BlockCounter, buf: &mut [u8]| {
                 let len = buf.len();
                 let progress = $entry(token.unwrap(), key, nonce, ctr, buf);
                 (len - progress.tail.len(), progress.next)
             };
-            if crate::cpu::report_kernel(
-                "chacha20",
-                &concat!($name, " kernel vs scalar"),
-                token.is_some(),
-            ) {
-                kernels.push(($name, $tail, &run));
+            if let Some(isa) = token {
+                kernels.push((crate::cpu::Isa::of(isa).name(), $tail, &run));
             }
         };
     }
@@ -181,35 +171,26 @@ fn every_kernel_matches_scalar() {
     kernel!(
         Ssse3,
         super::xmm::MIN_LEN.bytes() - 1,
-        "ssse3 4-wide",
         super::xmm::apply_ssse3
     );
     #[cfg(target_arch = "x86_64")]
-    kernel!(
-        Avx,
-        super::xmm::MIN_LEN.bytes() - 1,
-        "avx 4-wide",
-        super::xmm::apply_avx
-    );
+    kernel!(Avx, super::xmm::MIN_LEN.bytes() - 1, super::xmm::apply_avx);
     #[cfg(target_arch = "x86_64")]
     kernel!(
         Avx2,
         super::simd::MIN_LEN.bytes() - 1,
-        "avx2 8-wide",
         super::simd::apply_keystream
     );
     #[cfg(target_arch = "x86_64")]
     kernel!(
         Avx512f,
         super::simd512::MIN_LEN.bytes() - 1,
-        "avx512 16-wide",
         super::simd512::apply_keystream
     );
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    #[cfg(target_arch = "aarch64")]
     kernel!(
         Neon,
         super::neon::MIN_LEN.bytes() - 1,
-        "neon 2x4-wide",
         super::neon::apply_keystream
     );
 
@@ -262,7 +243,7 @@ fn every_kernel_matches_scalar() {
 /// level, over lengths either side of every kernel's threshold and pass.
 #[test]
 fn dispatch_matches_scalar_at_every_level() {
-    let ran = crate::cpu::levels::at_every_level("chacha20", || {
+    let ran = crate::cpu::observed::at_every_level("chacha20", || {
         rfc8439_encryption();
         ietf_matches_libsodium();
         let c = ChaCha20::new(&straumr_base::wipe::Zeroizing::new([7; 32]));
@@ -287,24 +268,24 @@ fn dispatch_matches_scalar_at_every_level() {
     #[cfg(target_arch = "x86_64")]
     ran.expect(
         crate::cpu::levels::Level::WESTMERE,
-        crate::cpu::levels::Kernel::CHACHA_XMM_APPLY_SSSE3,
+        crate::cpu::observed::Kernel::CHACHA_XMM_APPLY_SSSE3,
     )
     .expect(
         crate::cpu::levels::Level::SANDYBRIDGE,
-        crate::cpu::levels::Kernel::CHACHA_XMM_APPLY_AVX,
+        crate::cpu::observed::Kernel::CHACHA_XMM_APPLY_AVX,
     )
     .expect(
         crate::cpu::levels::Level::HASWELL,
-        crate::cpu::levels::Kernel::CHACHA_SIMD_APPLY_KEYSTREAM,
+        crate::cpu::observed::Kernel::CHACHA_SIMD_APPLY_KEYSTREAM,
     )
     .expect(
         crate::cpu::levels::Level::AVX512F_ONLY,
-        crate::cpu::levels::Kernel::CHACHA_SIMD512_APPLY_KEYSTREAM,
+        crate::cpu::observed::Kernel::CHACHA_SIMD512_APPLY_KEYSTREAM,
     );
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    #[cfg(target_arch = "aarch64")]
     ran.expect(
         crate::cpu::levels::Level::NEON_ONLY,
-        crate::cpu::levels::Kernel::CHACHA_NEON_APPLY_KEYSTREAM,
+        crate::cpu::observed::Kernel::CHACHA_NEON_APPLY_KEYSTREAM,
     );
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let _ = ran;

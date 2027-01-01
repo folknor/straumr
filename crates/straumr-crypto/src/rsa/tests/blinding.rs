@@ -317,9 +317,10 @@ fn cached_blinding_pairs_are_consistent() {
 fn a_named_pss_salt_does_not_name_the_blinding() {
     let key = rsa_test_key_a();
     let mut rng = crate::test_util::drbg(b"named", b"n");
-    let [first, second] = crate::rsa::assert_fresh_blinding(&key, |key| {
-        PssSpec::<Mgf1Scheme<Sha256>>::sign_with_salt(key, b"tbs", &[7; 32], &mut rng).unwrap()
-    });
+    let [first, second] =
+        crate::rsa::private_op::blinding::observe::assert_fresh_blinding(&key, |key| {
+            PssSpec::<Mgf1Scheme<Sha256>>::sign_with_salt(key, b"tbs", &[7; 32], &mut rng).unwrap()
+        });
     assert_eq!(first, second);
     PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest)
         .verify(
@@ -384,6 +385,8 @@ fn blinded_and_unblinded_raw_results_agree() {
 fn signing_without_a_source_does_not_repeat_the_blinding() {
     let key = rsa_test_key_a();
     let [first, second] =
-        crate::rsa::assert_fresh_blinding(&key, |key| key.sign_pkcs1v15::<Sha256>(b"m").unwrap());
+        crate::rsa::private_op::blinding::observe::assert_fresh_blinding(&key, |key| {
+            key.sign_pkcs1v15::<Sha256>(b"m").unwrap()
+        });
     assert_eq!(first, second);
 }

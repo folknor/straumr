@@ -206,7 +206,7 @@ fn pss_verify() {
 fn pkcs1v15_at_every_level() {
     let verify = load("rsa_signature_2048_sha256");
     let sign = load("rsa_pkcs1_1024_sig_gen");
-    let ran = crate::cpu::levels::at_every_level("rsa pkcs1v15", || {
+    let ran = crate::cpu::observed::at_every_level("rsa pkcs1v15", || {
         // The caches start empty: a parsed key keeps its backend. Signing
         // blinds with fresh randomness, which no dispatch depends on.
         let mut keys = Cached::new();
@@ -230,11 +230,11 @@ fn pkcs1v15_at_every_level() {
     #[cfg(target_arch = "x86_64")]
     ran.expect(
         crate::cpu::levels::Level::IFMA_WITHOUT_VL,
-        crate::cpu::levels::Kernel::BIGNUM_IFMA_LADDER,
+        crate::cpu::observed::Kernel::BIGNUM_IFMA_LADDER,
     )
     .expect(
         crate::cpu::levels::Level::IFMA_WITHOUT_VL,
-        crate::cpu::levels::Kernel::BIGNUM_IFMA_POW_PUBLIC,
+        crate::cpu::observed::Kernel::BIGNUM_IFMA_POW_PUBLIC,
     );
     #[cfg(not(target_arch = "x86_64"))]
     let _ = ran;

@@ -22,7 +22,7 @@ mod values;
 mod weierstrass;
 mod x25519;
 
-pub(crate) use curve25519::selected_kernel as x25519_selected_kernel;
+pub(crate) use curve25519::selected as x25519_selected;
 pub use curves::CurveId;
 pub use key::{EcPublicKey, EcdhPrivateKey, EcdsaPrivateKey, EcdsaSignature, Prehash};
 pub use parameters::EcParameterFormat;

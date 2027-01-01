@@ -35,33 +35,14 @@ pub fn aes_gcm_accelerated() -> bool {
     gcm::accelerated()
 }
 
-/// The symmetric kernels this process dispatches to for long messages, as
-/// (primitive, kernel) pairs, under the active CPU profile (including any
-/// `STRAUMR_TEST_CPU` mask). Each name comes from the dispatcher's own
-/// probe, so it cannot drift from what the dispatch selects.
-pub(crate) fn selected_kernels() -> [(&'static str, &'static str); 6] {
-    let [ghash, gcm] = gcm::selected_kernels();
-    #[cfg(target_arch = "x86_64")]
-    let stitched = poly1305::Backend::detect().stitching().is_some();
-    #[cfg(not(target_arch = "x86_64"))]
-    let stitched = false;
-    [
-        ("aes", aes::selected_kernel()),
-        ghash,
-        gcm,
-        ("chacha20", chacha20::selected_kernel(usize::MAX)),
-        ("poly1305", poly1305::Poly1305::selected_kernel(usize::MAX)),
-        (
-            "chacha20poly1305",
-            // The stitched loop takes the same token as Poly1305's IFMA
-            // kernel, for messages of 1 KiB and more.
-            if stitched {
-                "stitched-avx512ifma"
-            } else {
-                "two-pass"
-            },
-        ),
-    ]
+/// What the ciphers run on, for [`kernels`](crate::kernels): each from the dispatcher
+/// that decides it.
+pub(crate) mod selected {
+    pub(crate) use super::aes::selected as aes;
+    pub(crate) use super::chacha20::selected as chacha20;
+    pub(crate) use super::chacha20poly1305::selected as chacha20poly1305;
+    pub(crate) use super::gcm::selected as gcm;
+    pub(crate) use super::poly1305::selected as poly1305;
 }
 
 /// Error returned by block-oriented modes (e.g. CBC) when the input length is

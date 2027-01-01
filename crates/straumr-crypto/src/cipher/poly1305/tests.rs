@@ -109,7 +109,7 @@ fn reference_tag(key: &[u8; 32], msg: &[u8]) -> [u8; 16] {
 /// every vector kernel the dispatcher can pick.
 #[test]
 fn all_lengths_match_reference() {
-    let ran = crate::cpu::levels::at_every_level("poly1305", || {
+    let ran = crate::cpu::observed::at_every_level("poly1305", || {
         rfc8439_tag();
         rfc8439_a3_edge_cases();
         streaming_matches_one_shot();
@@ -118,11 +118,11 @@ fn all_lengths_match_reference() {
     #[cfg(target_arch = "x86_64")]
     ran.expect(
         crate::cpu::levels::Level::HASWELL,
-        crate::cpu::levels::Kernel::POLY_SIMD_BLOCKS,
+        crate::cpu::observed::Kernel::POLY_SIMD_BLOCKS,
     )
     .expect(
         crate::cpu::levels::Level::IFMA_WITHOUT_VL,
-        crate::cpu::levels::Kernel::POLY_IFMA_BLOCKS,
+        crate::cpu::observed::Kernel::POLY_IFMA_BLOCKS,
     );
     #[cfg(not(target_arch = "x86_64"))]
     let _ = ran;
@@ -138,18 +138,41 @@ fn thresholds() -> impl Iterator<Item = usize> {
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn vector_thresholds_select_the_expected_kernel() {
-    crate::cpu::levels::at_every_level("poly1305 thresholds", || {
+    crate::cpu::observed::at_every_level("poly1305 thresholds", || {
         for len in thresholds() {
             let expected = if ifma::MIN_LEN.admits(len) && Avx512Ifma::get().is_some() {
-                "avx512ifma"
-            } else if simd::MIN_LEN.admits(len) && Avx2::get().is_some() {
-                "avx2"
+                Selection::of(Avx512Ifma::get())
+            } else if simd::MIN_LEN.admits(len) {
+                Selection::of(Avx2::get())
             } else {
-                "scalar"
+                Selection::Portable
             };
-            assert_eq!(Poly1305::selected_kernel(len), expected, "len={len}");
+            assert_eq!(selected(len), expected, "len={len}");
         }
     });
+}
+
+/// The end of a field is where zeros up to the block would take it, and ending
+/// it again changes nothing, neither in the middle of a message nor before it.
+#[test]
+fn aligning_pads_a_begun_block_once() {
+    let key = [0x8b; 32];
+    for len in 0..=33usize {
+        let field = &[42; 33][..len];
+        let mut padded = field.to_vec();
+        padded.resize(len.next_multiple_of(16), 0);
+        padded.extend(b"more");
+        for times in 1..=3 {
+            let mut mac = Poly1305::new(OneTimeKey::from_test_vector(&key));
+            mac.update(field);
+            for _ in 0..times {
+                mac.align();
+                assert_eq!(mac.leftover, 0);
+            }
+            mac.update(b"more");
+            assert_eq!(mac.finish(), reference_tag(&key, &padded), "{len} {times}");
+        }
+    }
 }
 
 fn lengths_match_reference() {
@@ -193,9 +216,9 @@ fn lengths_match_reference() {
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn ifma_kernel_wipes_powers_and_chains() {
-    let isa = Avx512Ifma::get();
-    crate::cpu::report_kernel("poly1305", &"ifma wipes powers and chains", isa.is_some());
-    let Some(isa) = isa else { return };
+    let Some(isa) = crate::cpu::granted("poly1305 wipes", Avx512Ifma::get()) else {
+        return;
+    };
     let mut st = imp::State::new(&[0xff; 16]);
     let wiped = crate::cpu::count_wiped(|| {
         super::ifma::blocks(isa, &mut st, &[[0x55; 128]; 8]);
@@ -211,9 +234,9 @@ fn ifma_kernel_wipes_powers_and_chains() {
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn avx2_kernel_wipes_its_powers() {
-    let isa = Avx2::get();
-    crate::cpu::report_kernel("poly1305", &"avx2 kernel wipes its powers", isa.is_some());
-    let Some(isa) = isa else { return };
+    let Some(isa) = crate::cpu::granted("poly1305 wipes", Avx2::get()) else {
+        return;
+    };
     let mut st = imp::State::new(&[0xff; 16]);
     let wiped = crate::cpu::count_wiped(|| {
         super::simd::blocks(isa, &mut st, &[[0x55; 128]; 2]);
@@ -251,14 +274,8 @@ fn x86_state_roundtrips_both_vector_formats() {
 #[test]
 fn simd_matches_scalar() {
     use alloc::vec::Vec;
-    let ifma = Avx512Ifma::get();
-    let avx2 = Avx2::get();
-    for (name, on) in [
-        ("avx512-ifma 4x8-way", ifma.is_some()),
-        ("avx2 2x4-way", avx2.is_some()),
-    ] {
-        crate::cpu::report_kernel("poly1305", &format_args!("{name} kernel vs scalar"), on);
-    }
+    let ifma = crate::cpu::granted("poly1305 vs scalar", Avx512Ifma::get());
+    let avx2 = crate::cpu::granted("poly1305 vs scalar", Avx2::get());
 
     let mut state = straumr_test_support::random::Stream::seeded(0x243f_6a88_85a3_08d3);
     let mut fill = |buf: &mut [u8]| {

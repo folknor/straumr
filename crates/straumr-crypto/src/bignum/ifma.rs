@@ -194,6 +194,11 @@ impl IfmaModulus {
         })
     }
 
+    /// The proof that it holds.
+    pub(crate) fn isa(&self) -> Avx512Ifma {
+        self.isa
+    }
+
     /// Whether two moduli can share a two-way call (same digit count, small
     /// enough for the paired kernels).
     pub(crate) fn pairs_with(&self, other: &IfmaModulus) -> bool {
@@ -563,6 +568,24 @@ mod tests {
         }
     }
 
+    cpu::entry! { Avx512Ifma => @BIGNUM_IFMA_NORMALIZED
+        fn normalized(lanes: &[u64; 24]) -> [u64; 24] = normalized_kernel;
+    }
+
+    #[target_feature(enable = "avx512f")]
+    fn normalized_kernel(lanes: &[u64; 24]) -> [u64; 24] {
+        let mut l = [_mm512_setzero_si512(); 3];
+        for v in 0..3 {
+            l[v] = cpu::from_array(&lanes.as_chunks::<8>().0[v]);
+        }
+        normalize(&mut l);
+        let mut out = [0u64; 24];
+        for v in 0..3 {
+            cpu::to_array(&mut out.as_chunks_mut::<8>().0[v], l[v]);
+        }
+        out
+    }
+
     /// The carry-lookahead normalisation against a scalar ripple, on lane
     /// patterns built to chain long propagate runs.
     #[test]
@@ -570,22 +593,6 @@ mod tests {
         let Some(isa) = Avx512Ifma::get() else {
             return;
         };
-        cpu::entry! { Avx512Ifma =>
-            fn normalized(lanes: &[u64; 24]) -> [u64; 24] = run3;
-        }
-        #[target_feature(enable = "avx512f")]
-        fn run3(lanes: &[u64; 24]) -> [u64; 24] {
-            let mut l = [_mm512_setzero_si512(); 3];
-            for v in 0..3 {
-                l[v] = cpu::from_array(&lanes.as_chunks::<8>().0[v]);
-            }
-            normalize(&mut l);
-            let mut out = [0u64; 24];
-            for v in 0..3 {
-                cpu::to_array(&mut out.as_chunks_mut::<8>().0[v], l[v]);
-            }
-            out
-        }
         let mut s = straumr_test_support::random::Stream::seeded(99);
         for round in 0..2000 {
             let mut lanes = [0u64; 24];

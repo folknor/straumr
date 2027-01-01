@@ -27,7 +27,7 @@ pub(super) fn accelerated() -> bool {
     engine::accelerator(super::aes::Backend::detect()).is_some()
 }
 
-pub(super) use engine::selected_kernels;
+pub(crate) use engine::selected;
 
 #[derive(Clone, Copy)]
 struct Initial(u128);
@@ -339,24 +339,11 @@ mod tests {
     #[test]
     fn aggregated_ghash_matches_serial_reference() {
         use std::vec::Vec;
-        if !crate::cpu::report_kernel(
-            "ghash",
-            &"aggregated carryless-multiply GHASH vs serial reference",
-            {
-                #[cfg(target_arch = "x86_64")]
-                {
-                    crate::cpu::WideXmm::get().is_some()
-                }
-                #[cfg(target_arch = "aarch64")]
-                {
-                    crate::cpu::ArmAes::get().is_some()
-                }
-            },
-        ) {
-            return;
-        }
         let key = from_hex::<16>("feffe9928665731c6d6a8f9467308308");
         let g = Gcm::new(Aes128::new(&straumr_base::wipe::Zeroizing::new(key)));
+        if !g.engine.reported("ghash vs serial reference") {
+            return;
+        }
         // H = E_K(0¹²⁸) and J0 for a 12-byte nonce, reconstructed as the code does.
         let mut h = [0u8; 16];
         AesKey::from(Aes128::new(&straumr_base::wipe::Zeroizing::new(key))).encrypt_block(&mut h);
@@ -485,7 +472,7 @@ mod tests {
     /// puts the ciphertext back, through the kernels that the engine has.
     #[test]
     fn an_unwinding_open_restores_its_bulk() {
-        let ran = crate::cpu::levels::at_every_level("gcm unwinding", || {
+        let ran = crate::cpu::observed::at_every_level("gcm unwinding", || {
             let gcm = gcm128("feffe9928665731c6d6a8f9467308308");
             let blocks = if gcm.engine.accelerated() { 8 } else { 0 };
             let ciphertext: [u8; 129] = core::array::from_fn(|i| i as u8);
@@ -507,12 +494,12 @@ mod tests {
         #[cfg(target_arch = "x86_64")]
         ran.expect(
             crate::cpu::levels::Level::WESTMERE,
-            crate::cpu::levels::Kernel::GCM_XMM_OPEN,
+            crate::cpu::observed::Kernel::GCM_XMM_OPEN,
         );
         #[cfg(target_arch = "aarch64")]
         ran.expect(
             crate::cpu::levels::Level::ARMV8_CRYPTO,
-            crate::cpu::levels::Kernel::FUSED_ARM_CTR_GHASH_FUSED,
+            crate::cpu::observed::Kernel::FUSED_ARM_CTR_GHASH_FUSED,
         );
         #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         let _ = ran;
@@ -521,11 +508,15 @@ mod tests {
     /// The stitched GCM kernel of every tier against a from-scratch
     /// reference (AES on each `inc32` counter, serial software GHASH of the
     /// ciphertext), with the counter's low 32 bits starting just below the
-    /// wrap so it rolls over inside groups, tails and single blocks.
+    /// wrap so it rolls over inside groups, tails and single blocks. The
+    /// lengths lie around those where a kernel goes from one of its loops to
+    /// another: a vector, a group, the lag of sealing and the first groups
+    /// beyond it, each alone, with a vector and with single blocks left.
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn wide_gcm_kernel_counter_wrap() {
         use crate::cipher::gcm::ghash::clmul_x86;
+        use crate::cipher::wide_x86::G;
         // `aes` is hardware-backed (for its schedule); its single-block path
         // is checked against the portable AES elsewhere.
         fn run(aes: &AesKey, t: Tier) {
@@ -533,9 +524,24 @@ mod tests {
             aes.encrypt_block(&mut hb);
             let h = u128::from_be_bytes(hb);
             let table = clmul_x86::ghash_table(t.xmm(), h);
+            let lanes = match t {
+                Tier::Xmm(_) => 1,
+                Tier::Ymm(_) => 2,
+                Tier::Zmm(_) => 4,
+            };
+            let mut counts = std::vec![0, 1, 2, 3, lanes, lanes + 1, 300];
+            for group in (1..=5).map(|groups| groups * G * lanes) {
+                counts.extend([
+                    group - 1,
+                    group,
+                    group + 1,
+                    group + lanes,
+                    group + lanes + 1,
+                ]);
+            }
             for &lo in &[0xffff_ffffu32, 0xffff_fffe, 0xffff_fff0, 0xffff_ff00, 7] {
                 let ctr = 0x1111_2222_3333_4444_5555_6666_0000_0000u128 | lo as u128;
-                for &n in &[1usize, 3, 15, 16, 17, 31, 32, 33, 63, 64, 65, 300] {
+                for &n in &counts {
                     for encrypt in [true, false] {
                         let mut buf = std::vec![0u8; 16 * n];
                         Stream::seeded(n as u64 ^ lo as u64).fill(&mut buf);
@@ -582,7 +588,7 @@ mod tests {
         }
         let mut k = [0u8; 32];
         Stream::seeded(9).fill(&mut k);
-        for t in Tier::all("gcm kernel") {
+        for t in Tier::all("gcm vs its two halves") {
             run(
                 &AesKey::from(Aes128::new(&straumr_base::wipe::Zeroizing::new(
                     k[..16].try_into().unwrap(),
@@ -644,7 +650,7 @@ mod tests {
             k16,
         )));
         let s256 = Gcm::new(Aes256::new_software(&straumr_base::wipe::Zeroizing::new(k)));
-        let ran = crate::cpu::levels::at_every_level("gcm", || {
+        let ran = crate::cpu::observed::at_every_level("gcm", || {
             run(
                 &Gcm::new(Aes128::new(&straumr_base::wipe::Zeroizing::new(k16))),
                 &s128,
@@ -658,55 +664,55 @@ mod tests {
         });
         ran.expect(
             crate::cpu::levels::Level::WESTMERE,
-            crate::cpu::levels::Kernel::GCM_XMM_SEAL,
+            crate::cpu::observed::Kernel::GCM_XMM_SEAL,
         )
         .expect(
             crate::cpu::levels::Level::WESTMERE,
-            crate::cpu::levels::Kernel::GCM_XMM_OPEN,
+            crate::cpu::observed::Kernel::GCM_XMM_OPEN,
         )
         .expect(
             crate::cpu::levels::Level::ALDERLAKE,
-            crate::cpu::levels::Kernel::GCM_YMM_SEAL,
+            crate::cpu::observed::Kernel::GCM_YMM_SEAL,
         )
         .expect(
             crate::cpu::levels::Level::ALDERLAKE,
-            crate::cpu::levels::Kernel::GCM_YMM_OPEN,
+            crate::cpu::observed::Kernel::GCM_YMM_OPEN,
         )
         .expect(
             crate::cpu::levels::Level::ICELAKE,
-            crate::cpu::levels::Kernel::GCM_ZMM_SEAL,
+            crate::cpu::observed::Kernel::GCM_ZMM_SEAL,
         )
         .expect(
             crate::cpu::levels::Level::ICELAKE,
-            crate::cpu::levels::Kernel::GCM_ZMM_OPEN,
+            crate::cpu::observed::Kernel::GCM_ZMM_OPEN,
         )
         // The associated data and the tails.
         .expect(
             crate::cpu::levels::Level::WESTMERE,
-            crate::cpu::levels::Kernel::GHASH_XMM,
+            crate::cpu::observed::Kernel::GHASH_XMM,
         )
         .expect(
             crate::cpu::levels::Level::ALDERLAKE,
-            crate::cpu::levels::Kernel::GHASH_YMM,
+            crate::cpu::observed::Kernel::GHASH_YMM,
         )
         .expect(
             crate::cpu::levels::Level::ICELAKE,
-            crate::cpu::levels::Kernel::GHASH_ZMM,
+            crate::cpu::observed::Kernel::GHASH_ZMM,
         )
         .expect(
             crate::cpu::levels::Level::WESTMERE,
-            crate::cpu::levels::Kernel::CLMUL_X86_GHASH_TABLE,
+            crate::cpu::observed::Kernel::CLMUL_X86_GHASH_TABLE,
         )
         .expect(
             crate::cpu::levels::Level::WESTMERE,
-            crate::cpu::levels::Kernel::GF_MUL_X86_GF_MUL,
+            crate::cpu::observed::Kernel::GF_MUL_X86_GF_MUL,
         );
     }
 
     /// The published answers at every capability level.
     #[test]
     fn known_answers_at_every_level() {
-        let ran = crate::cpu::levels::at_every_level("gcm vectors", || {
+        let ran = crate::cpu::observed::at_every_level("gcm vectors", || {
             tc1_empty();
             tc2_one_block();
             tc3_multiblock();
@@ -721,7 +727,7 @@ mod tests {
         #[cfg(target_arch = "aarch64")]
         ran.expect(
             crate::cpu::levels::Level::ARMV8_CRYPTO,
-            crate::cpu::levels::Kernel::FUSED_ARM_CTR_GHASH_FUSED,
+            crate::cpu::observed::Kernel::FUSED_ARM_CTR_GHASH_FUSED,
         );
         #[cfg(not(target_arch = "aarch64"))]
         let _ = ran;

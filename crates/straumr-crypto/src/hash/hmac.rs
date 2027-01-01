@@ -226,13 +226,19 @@ mod tests {
     use super::*;
     use straumr_test_support::from_hex;
 
+    /// Two chaining values, and beside each, in no more than its alignment, the kernel
+    /// that goes on with it.
     #[test]
     fn prepared_hmac_stores_only_two_chaining_values() {
         use crate::hash::{Sha1, Sha3_256, Sha3_512, Sha256, Sha384, Sha512};
-        assert_eq!(size_of::<PreparedHmac<Sha1>>(), 40);
-        assert_eq!(size_of::<PreparedHmac<Sha256>>(), 64);
-        assert_eq!(size_of::<PreparedHmac<Sha384>>(), 128);
-        assert_eq!(size_of::<PreparedHmac<Sha512>>(), 128);
+        fn check<D: Digest>(value: usize) {
+            let (size, align) = (size_of::<PreparedHmac<D>>(), align_of::<PreparedHmac<D>>());
+            assert!((2 * value..=2 * (value + align)).contains(&size), "{size}");
+        }
+        check::<Sha1>(20);
+        check::<Sha256>(32);
+        check::<Sha384>(64);
+        check::<Sha512>(64);
         assert_eq!(size_of::<PreparedHmac<Sha3_256>>(), 400);
         assert_eq!(size_of::<PreparedHmac<Sha3_512>>(), 400);
     }

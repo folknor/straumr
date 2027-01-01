@@ -30,6 +30,7 @@
 use super::chacha20poly1305::OneTimeKey;
 #[cfg(target_arch = "x86_64")]
 use crate::cpu::{Avx2, Avx512Ifma};
+use crate::kernels::Selection;
 use straumr_base::wipe::Zeroize;
 
 /// A Poly1305 authenticator state.
@@ -39,7 +40,6 @@ use straumr_base::wipe::Zeroize;
 /// the state goes out of scope - these are all derived from the secret
 /// one-time key.
 pub(super) struct Poly1305 {
-    #[cfg(target_arch = "x86_64")]
     backend: Backend,
     /// The polynomial state: `r`, its reduction multiples and `h`.
     st: imp::State,
@@ -50,47 +50,85 @@ pub(super) struct Poly1305 {
     leftover: usize,
 }
 
-/// Capability proofs shared by stitching and streaming across records.
+/// The best kernel that the CPU has, for stitching and for streaming, across records.
+/// It proves the weaker one, which the messages take that are too short for it.
 #[derive(Clone, Copy)]
-pub(super) struct Backend {
-    #[cfg(target_arch = "x86_64")]
-    ifma: Option<Avx512Ifma>,
-    #[cfg(target_arch = "x86_64")]
-    avx2: Option<Avx2>,
-}
+pub(super) struct Backend(Kernel);
 
-#[cfg(target_arch = "x86_64")]
+/// The kernels, best first, each with the proof that it can run.
+#[derive(Clone, Copy)]
 enum Kernel {
+    #[cfg(target_arch = "x86_64")]
     Ifma(Avx512Ifma),
+    #[cfg(target_arch = "x86_64")]
     Avx2(Avx2),
+    Scalar,
 }
 
 impl Backend {
-    #[cfg(target_arch = "x86_64")]
-    fn kernel(self, len: usize) -> Option<Kernel> {
-        if ifma::MIN_LEN.admits(len)
-            && let Some(isa) = self.ifma
-        {
-            return Some(Kernel::Ifma(isa));
+    pub(super) fn detect() -> Self {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(isa) = Avx512Ifma::get() {
+            return Self(Kernel::Ifma(isa));
+        } else if let Some(isa) = Avx2::get() {
+            return Self(Kernel::Avx2(isa));
         }
-        if simd::MIN_LEN.admits(len) {
-            return self.avx2.map(Kernel::Avx2);
-        }
-        None
+        Self(Kernel::Scalar)
     }
 
+    /// The kernel for `len` bytes in one piece: the best whose threshold they reach.
+    fn for_len(self, len: usize) -> Kernel {
+        let _ = len; // Not every target has a threshold.
+        let kernel = self.0;
+        #[cfg(target_arch = "x86_64")]
+        let kernel = match kernel {
+            Kernel::Ifma(isa) if !ifma::MIN_LEN.admits(len) => Kernel::Avx2(**isa),
+            kernel => kernel,
+        };
+        #[cfg(target_arch = "x86_64")]
+        let kernel = match kernel {
+            Kernel::Avx2(_) if !simd::MIN_LEN.admits(len) => Kernel::Scalar,
+            kernel => kernel,
+        };
+        kernel
+    }
+
+    /// The proof for ChaCha20-Poly1305's stitched loop, which is made of the steps of
+    /// the IFMA kernel.
     #[cfg(target_arch = "x86_64")]
     pub(super) fn stitching(self) -> Option<Avx512Ifma> {
-        self.ifma
-    }
-
-    pub(super) fn detect() -> Self {
-        Self {
-            #[cfg(target_arch = "x86_64")]
-            ifma: Avx512Ifma::get(),
-            #[cfg(target_arch = "x86_64")]
-            avx2: Avx2::get(),
+        match self.0 {
+            Kernel::Ifma(isa) => Some(isa),
+            Kernel::Avx2(_) | Kernel::Scalar => None,
         }
+    }
+}
+
+/// What `len` bytes in one piece run on, in a state made now.
+pub(crate) fn selected(len: usize) -> Selection {
+    match Backend::detect().for_len(len) {
+        #[cfg(target_arch = "x86_64")]
+        Kernel::Ifma(isa) => Selection::of(Some(isa)),
+        #[cfg(target_arch = "x86_64")]
+        Kernel::Avx2(isa) => Selection::of(Some(isa)),
+        Kernel::Scalar => Selection::Portable,
+    }
+}
+
+/// A state at the boundary of a block, with nothing held back.
+#[cfg_attr(
+    not(target_arch = "x86_64"),
+    expect(dead_code, reason = "only x86-64 has a stitched loop")
+)]
+pub(super) struct Aligned<'a>(&'a mut Poly1305);
+
+#[cfg(target_arch = "x86_64")]
+impl<'a> Aligned<'a> {
+    /// Starts ChaCha20-Poly1305's stitched loop (see [`ifma::Stitch`]), which goes past
+    /// the buffer of the state.
+    #[inline(always)]
+    pub(super) fn stitch(self, isa: Avx512Ifma) -> ifma::Stitch<'a> {
+        ifma::Stitch::new(isa, &mut self.0.st)
     }
 }
 
@@ -118,11 +156,8 @@ impl Poly1305 {
     }
 
     pub(super) fn with_backend(key: OneTimeKey, backend: Backend) -> Self {
-        #[cfg(not(target_arch = "x86_64"))]
-        let _ = backend;
         let halves = key.bytes().as_chunks::<16>().0;
         let mac = Poly1305 {
-            #[cfg(target_arch = "x86_64")]
             backend,
             st: imp::State::new(&halves[0]),
             pad: u128::from_le_bytes(halves[1]),
@@ -156,14 +191,20 @@ impl Poly1305 {
         // the vector setup; the tail (< 128 bytes of full blocks plus any
         // partial block) falls through to the scalar paths. Control flow
         // depends only on the public message length.
-        #[cfg(target_arch = "x86_64")]
-        if let Some(kernel) = self.backend.kernel(data.len()) {
-            let (groups, rest) = data.as_chunks::<128>();
-            match kernel {
-                Kernel::Ifma(isa) => ifma::blocks(isa, &mut self.st, groups),
-                Kernel::Avx2(isa) => simd::blocks(isa, &mut self.st, groups),
+        match self.backend.for_len(data.len()) {
+            #[cfg(target_arch = "x86_64")]
+            Kernel::Ifma(isa) => {
+                let (groups, rest) = data.as_chunks::<128>();
+                ifma::blocks(isa, &mut self.st, groups);
+                data = rest;
             }
-            data = rest;
+            #[cfg(target_arch = "x86_64")]
+            Kernel::Avx2(isa) => {
+                let (groups, rest) = data.as_chunks::<128>();
+                simd::blocks(isa, &mut self.st, groups);
+                data = rest;
+            }
+            Kernel::Scalar => {}
         }
 
         let (blocks, rem) = data.as_chunks::<16>();
@@ -198,25 +239,13 @@ impl Poly1305 {
         }
     }
 
-    /// The bulk kernel [`update`](Self::update) picks for a message of `len` bytes
-    /// under the active CPU profile.
-    pub(super) fn selected_kernel(len: usize) -> &'static str {
-        #[cfg(not(target_arch = "x86_64"))]
-        let _ = len;
-        #[cfg(target_arch = "x86_64")]
-        match Backend::detect().kernel(len) {
-            Some(Kernel::Ifma(_)) => return "avx512ifma",
-            Some(Kernel::Avx2(_)) => return "avx2",
-            None => {}
+    /// Ends a field: fills the block that it has begun with zeros, and none if it has
+    /// not. Doing it twice is doing it once.
+    pub(super) fn align(&mut self) -> Aligned<'_> {
+        if self.leftover > 0 {
+            self.update(&[0; 16][self.leftover..]);
         }
-        "scalar"
-    }
-
-    /// Starts ChaCha20-Poly1305's stitched loop (see [`ifma::Stitch`]).
-    #[cfg(target_arch = "x86_64")]
-    #[inline(always)]
-    pub(super) fn stitch(&mut self, isa: Avx512Ifma) -> Option<ifma::Stitch<'_>> {
-        (self.leftover == 0).then(|| ifma::Stitch::new(isa, &mut self.st))
+        Aligned(self)
     }
 
     /// Finalizes and returns the 16-byte authentication tag.

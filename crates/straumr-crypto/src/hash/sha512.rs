@@ -8,6 +8,7 @@
 use super::Digest;
 use super::block::{Compress, MdBuffer};
 use super::rounds::rounds8;
+use crate::kernels::Selection;
 use straumr_base::wipe::Zeroize;
 
 /// SHA-512 initial hash value.
@@ -119,16 +120,98 @@ pub(crate) const K512: [u64; 80] = [
     0x6c44_198c_4a47_5817,
 ];
 
-#[derive(Clone)]
-struct Sha512Compression;
+/// The SHA-512 compression of one CPU, on the best kernel that it has. That proves
+/// the weaker ones too, which [`for_blocks`](Self::for_blocks) can prefer.
+#[derive(Clone, Copy)]
+pub struct Sha512Compression(Kernel);
+
+/// The kernels, best first, each with the proof that it can run.
+#[derive(Clone, Copy)]
+enum Kernel {
+    #[cfg(target_arch = "aarch64")]
+    Arm(crate::cpu::ArmSha512),
+    #[cfg(target_arch = "x86_64")]
+    Avx512(crate::cpu::Avx512VlBmi),
+    #[cfg(target_arch = "x86_64")]
+    Avx2(crate::cpu::Avx2Bmi),
+    #[cfg(target_arch = "x86_64")]
+    Avx(crate::cpu::Avx),
+    Portable,
+}
+
+impl Sha512Compression {
+    /// The kernel for `blocks` blocks. The
+    /// 256-bit kernels schedule two blocks per pass, so a one-block call gets
+    /// nothing from the second lane. There the 128-bit kernel measured faster than
+    /// the AVX2 one, and slower than the AVX-512VL one with its shorter rotations
+    /// (on Zen 5, the one CPU this order was measured on).
+    #[inline]
+    fn for_blocks(self, blocks: usize) -> Kernel {
+        let _ = blocks; // Only x86_64 selects by it.
+        match self.0 {
+            #[cfg(target_arch = "x86_64")]
+            Kernel::Avx2(isa) if !crate::tuning::x86::SHA512_AVX2_BLOCKS.admits(blocks) => {
+                Kernel::Avx(**isa)
+            }
+            kernel => kernel,
+        }
+    }
+}
+
+/// What calls of `blocks` blocks run on, in a state made now.
+pub(crate) fn selected(blocks: usize) -> Selection {
+    match Sha512Compression::detect().for_blocks(blocks) {
+        #[cfg(target_arch = "aarch64")]
+        Kernel::Arm(isa) => Selection::of(Some(isa)),
+        #[cfg(target_arch = "x86_64")]
+        Kernel::Avx512(isa) => Selection::of(Some(isa)),
+        #[cfg(target_arch = "x86_64")]
+        Kernel::Avx2(isa) => Selection::of(Some(isa)),
+        #[cfg(target_arch = "x86_64")]
+        Kernel::Avx(isa) => Selection::of(Some(isa)),
+        Kernel::Portable => Selection::Portable,
+    }
+}
 
 impl Compress<128> for Sha512Compression {
     type State = [u64; 8];
 
     const LENGTH_BYTES: usize = 16;
 
-    fn blocks(state: &mut Self::State, data: &[[u8; 128]]) {
-        compress512_blocks(state, data);
+    /// The aarch64 `sha512` extension where there is one. x86_64 has no broadly
+    /// available SHA-512 instruction, so there it is a kernel with a vector message
+    /// schedule.
+    fn detect() -> Self {
+        #[cfg(target_arch = "aarch64")]
+        if let Some(isa) = crate::cpu::ArmSha512::get() {
+            return Self(Kernel::Arm(isa));
+        }
+        #[cfg(target_arch = "x86_64")]
+        if let Some(isa) = crate::cpu::Avx512VlBmi::get() {
+            return Self(Kernel::Avx512(isa));
+        } else if let Some(isa) = crate::cpu::Avx2Bmi::get() {
+            return Self(Kernel::Avx2(isa));
+        } else if let Some(isa) = crate::cpu::Avx::get() {
+            return Self(Kernel::Avx(isa));
+        }
+        Self(Kernel::Portable)
+    }
+
+    /// Taking all blocks at once keeps the state in registers across blocks
+    /// and lets the 256-bit kernels schedule two blocks per pass.
+    #[inline]
+    fn blocks(self, state: &mut Self::State, data: &[[u8; 128]]) {
+        match self.for_blocks(data.len()) {
+            #[cfg(target_arch = "aarch64")]
+            Kernel::Arm(isa) => super::sha512_arm::compress512_blocks(isa, state, data),
+            #[cfg(target_arch = "x86_64")]
+            Kernel::Avx512(isa) => x86::compress_blocks_avx512(isa, state, data),
+            #[cfg(target_arch = "x86_64")]
+            Kernel::Avx2(isa) => x86::compress_blocks_avx2(isa, state, data),
+            #[cfg(target_arch = "x86_64")]
+            Kernel::Avx(isa) => xmm::compress_blocks_avx(isa, state, data),
+            Kernel::Portable => compress512_soft_blocks(state, data),
+        }
     }
 
     fn output(state: &Self::State, out: &mut [u8]) {
@@ -181,80 +264,6 @@ macro_rules! round_x86 {
             .wrapping_add($a & ($b ^ $c))
             .wrapping_add(rotr($a, 28) ^ rotr($a, 34) ^ rotr($a, 39));
     };
-}
-
-/// SHA-512 compression of `data`, a whole number of 128-byte blocks.
-///
-/// Dispatches to the aarch64 `sha512` hardware extension when available; on
-/// x86_64 (which has no broadly-available SHA-512 instruction) to the kernel
-/// `x86_backend` picks for this many blocks; else the portable software
-/// path. Taking all blocks at once keeps the state in registers across blocks
-/// and lets the 256-bit kernels schedule two blocks per pass.
-#[inline]
-pub(crate) fn compress512_blocks(h: &mut [u64; 8], data: &[[u8; 128]]) {
-    #[cfg(target_arch = "aarch64")]
-    if let Some(isa) = crate::cpu::ArmSha512::get() {
-        return super::sha512_arm::compress512_blocks(isa, h, data);
-    }
-    #[cfg(target_arch = "x86_64")]
-    match x86_backend(data.len()) {
-        X86Backend::Avx512(isa) => return x86::compress_blocks_avx512(isa, h, data),
-        X86Backend::Avx2(isa) => return x86::compress_blocks_avx2(isa, h, data),
-        X86Backend::Avx(isa) => return xmm::compress_blocks_avx(isa, h, data),
-        X86Backend::Portable => {}
-    }
-    compress512_soft_blocks(h, data);
-}
-
-/// The x86_64 SHA-512 backends, each with the proof that it can run.
-#[cfg(target_arch = "x86_64")]
-#[derive(Clone, Copy)]
-enum X86Backend {
-    Avx512(crate::cpu::Avx512VlBmi),
-    Avx2(crate::cpu::Avx2Bmi),
-    Avx(crate::cpu::Avx),
-    Portable,
-}
-
-/// The best backend for `blocks` blocks. The
-/// 256-bit kernels schedule two blocks per pass, so a one-block call gets
-/// nothing from the second lane. There the 128-bit kernel measured faster than
-/// the AVX2 one, and slower than the AVX-512VL one with its shorter rotations
-/// (on Zen 5, the one CPU this order was measured on).
-#[cfg(target_arch = "x86_64")]
-#[inline]
-fn x86_backend(blocks: usize) -> X86Backend {
-    use crate::cpu::{Avx, Avx2Bmi, Avx512VlBmi};
-    use crate::tuning::x86::SHA512_AVX2_BLOCKS;
-    if let Some(isa) = Avx512VlBmi::get() {
-        X86Backend::Avx512(isa)
-    } else if SHA512_AVX2_BLOCKS.admits(blocks)
-        && let Some(isa) = Avx2Bmi::get()
-    {
-        X86Backend::Avx2(isa)
-    } else if let Some(isa) = Avx::get() {
-        X86Backend::Avx(isa)
-    } else {
-        X86Backend::Portable
-    }
-}
-
-/// The kernel [`compress512_blocks`] picks for calls of `blocks` blocks under
-/// the active CPU profile.
-pub(super) fn selected_kernel(blocks: usize) -> &'static str {
-    let _ = blocks; // only x86_64 selects by it
-    #[cfg(target_arch = "aarch64")]
-    if crate::cpu::ArmSha512::get().is_some() {
-        return "armv8-sha512";
-    }
-    #[cfg(target_arch = "x86_64")]
-    match x86_backend(blocks) {
-        X86Backend::Avx512(_) => return "avx512vl",
-        X86Backend::Avx2(_) => return "avx2-bmi2",
-        X86Backend::Avx(_) => return "avx",
-        X86Backend::Portable => {}
-    }
-    "scalar"
 }
 
 /// Portable software SHA-512 compression of whole 128-byte blocks: fully
@@ -864,7 +873,7 @@ mod tests {
     /// many, and the two can pick different kernels.
     #[test]
     fn dispatched_digest_at_every_level() {
-        let ran = crate::cpu::levels::at_every_level("sha512", || {
+        let ran = crate::cpu::observed::at_every_level("sha512", || {
             sha512_vectors();
             sha384_vectors();
             streaming_matches_oneshot();
@@ -876,24 +885,24 @@ mod tests {
         #[cfg(target_arch = "x86_64")]
         ran.expect(
             crate::cpu::levels::Level::SANDYBRIDGE,
-            crate::cpu::levels::Kernel::SHA512_XMM_COMPRESS_BLOCKS_AVX,
+            crate::cpu::observed::Kernel::SHA512_XMM_COMPRESS_BLOCKS_AVX,
         )
         .expect(
             crate::cpu::levels::Level::HASWELL,
-            crate::cpu::levels::Kernel::SHA512_X86_COMPRESS_BLOCKS_AVX2,
+            crate::cpu::observed::Kernel::SHA512_X86_COMPRESS_BLOCKS_AVX2,
         )
         .expect(
             crate::cpu::levels::Level::SKYLAKE_X,
-            crate::cpu::levels::Kernel::SHA512_X86_COMPRESS_BLOCKS_AVX512,
+            crate::cpu::observed::Kernel::SHA512_X86_COMPRESS_BLOCKS_AVX512,
         );
         #[cfg(target_arch = "aarch64")]
         ran.expect(
             crate::cpu::levels::Level::SHA512_ONLY,
-            crate::cpu::levels::Kernel::SHA512_ARM_COMPRESS512_BLOCKS,
+            crate::cpu::observed::Kernel::SHA512_ARM_COMPRESS512_BLOCKS,
         )
         .expect(
             crate::cpu::levels::Level::ARMV8_SHA512,
-            crate::cpu::levels::Kernel::SHA512_ARM_COMPRESS512_BLOCKS,
+            crate::cpu::observed::Kernel::SHA512_ARM_COMPRESS512_BLOCKS,
         );
         #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         let _ = ran;
@@ -924,48 +933,33 @@ mod tests {
     /// `scripts/ci_required_tests.py` requires this one on macOS.
     #[test]
     fn every_kernel_matches_the_textbook_loop() {
-        #[cfg(target_arch = "aarch64")]
-        use crate::cpu::ArmSha512;
-        #[cfg(target_arch = "x86_64")]
-        use crate::cpu::{Avx, Avx2Bmi, Avx512VlBmi};
         type Kernel = fn(&mut [u64; 8], &[[u8; 128]]);
+        let mut kernels: alloc::vec::Vec<(&str, Kernel)> =
+            alloc::vec![("portable", compress512_soft_blocks)];
+        #[cfg(not(target_arch = "aarch64"))]
+        kernels.push(("sha3, modelled", super::super::sha512_arm::compress512));
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        macro_rules! kernel {
+            ($token:ident, $entry:path) => {
+                use crate::cpu::$token;
+                if let Some(isa) = crate::cpu::granted("sha512 vs textbook", $token::get()) {
+                    kernels.push((crate::cpu::Isa::of(isa).name(), |h, data| {
+                        $entry($token::get().unwrap(), h, data);
+                    }));
+                }
+            };
+        }
         #[cfg(target_arch = "aarch64")]
-        crate::cpu::assert_granted_on_a_mac(ArmSha512::REQUIRED, ArmSha512::get().is_some());
-        let kernels: &[(&str, bool, Kernel)] = &[
-            ("portable", true, compress512_soft_blocks),
-            #[cfg(target_arch = "aarch64")]
-            ("armv8-sha512", ArmSha512::get().is_some(), |h, data| {
-                super::super::sha512_arm::compress512_blocks(ArmSha512::get().unwrap(), h, data);
-            }),
-            #[cfg(not(target_arch = "aarch64"))]
-            (
-                "armv8-sha512 (modelled)",
-                true,
-                super::super::sha512_arm::compress512,
-            ),
-            #[cfg(target_arch = "x86_64")]
-            ("avx2", Avx2Bmi::get().is_some(), |h, data| {
-                x86::compress_blocks_avx2(Avx2Bmi::get().unwrap(), h, data);
-            }),
-            #[cfg(target_arch = "x86_64")]
-            ("avx512", Avx512VlBmi::get().is_some(), |h, data| {
-                x86::compress_blocks_avx512(Avx512VlBmi::get().unwrap(), h, data);
-            }),
-            #[cfg(target_arch = "x86_64")]
-            ("avx", Avx::get().is_some(), |h, data| {
-                xmm::compress_blocks_avx(Avx::get().unwrap(), h, data);
-            }),
-        ];
+        kernel!(ArmSha512, super::super::sha512_arm::compress512_blocks);
+        #[cfg(target_arch = "x86_64")]
+        kernel!(Avx2Bmi, x86::compress_blocks_avx2);
+        #[cfg(target_arch = "x86_64")]
+        kernel!(Avx512VlBmi, x86::compress_blocks_avx512);
+        #[cfg(target_arch = "x86_64")]
+        kernel!(Avx, xmm::compress_blocks_avx);
         let mut s = straumr_test_support::random::Stream::seeded(0x0123_4567_89ab_cdef);
         let mut next = || s.word();
-        for &(name, supported, kernel) in kernels {
-            if !crate::cpu::report_kernel(
-                "sha512",
-                &format_args!("{name} kernel vs textbook"),
-                supported,
-            ) {
-                continue;
-            }
+        for (name, kernel) in kernels {
             // FIPS 180-4's message "abc", padded by hand.
             let mut abc = [0; 128];
             abc[..4].copy_from_slice(b"abc\x80");

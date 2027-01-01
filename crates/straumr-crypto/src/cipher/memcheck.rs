@@ -1,7 +1,7 @@
 //! The record ciphers with the key and the plaintext hidden. Whether a tag was right is
 //! released, and nothing about the plaintext.
 use super::*;
-use crate::cpu::levels::at_every_level;
+use crate::cpu::observed::at_every_level;
 use crate::memcheck::{all_hidden, check, hidden, hide, reveal};
 use alloc::vec;
 
@@ -54,31 +54,31 @@ fn authenticated() {
         })
         .expect(
             crate::cpu::levels::Level::WESTMERE,
-            crate::cpu::levels::Kernel::GCM_XMM_SEAL,
+            crate::cpu::observed::Kernel::GCM_XMM_SEAL,
         )
         .expect(
             crate::cpu::levels::Level::WESTMERE,
-            crate::cpu::levels::Kernel::GCM_XMM_OPEN,
+            crate::cpu::observed::Kernel::GCM_XMM_OPEN,
         )
         .expect(
             crate::cpu::levels::Level::WESTMERE,
-            crate::cpu::levels::Kernel::AES_ENCRYPT_BLOCKS,
+            crate::cpu::observed::Kernel::AES_ENCRYPT_BLOCKS,
         )
         .expect(
             crate::cpu::levels::Level::WESTMERE,
-            crate::cpu::levels::Kernel::CHACHA_XMM_APPLY_SSSE3,
+            crate::cpu::observed::Kernel::CHACHA_XMM_APPLY_SSSE3,
         )
         .expect(
             crate::cpu::levels::Level::SANDYBRIDGE,
-            crate::cpu::levels::Kernel::CHACHA_XMM_APPLY_AVX,
+            crate::cpu::observed::Kernel::CHACHA_XMM_APPLY_AVX,
         )
         .expect(
             crate::cpu::levels::Level::HASWELL,
-            crate::cpu::levels::Kernel::CHACHA_SIMD_APPLY_KEYSTREAM,
+            crate::cpu::observed::Kernel::CHACHA_SIMD_APPLY_KEYSTREAM,
         )
         .expect(
             crate::cpu::levels::Level::HASWELL,
-            crate::cpu::levels::Kernel::POLY_SIMD_BLOCKS,
+            crate::cpu::observed::Kernel::POLY_SIMD_BLOCKS,
         );
     });
 }
@@ -106,11 +106,11 @@ fn chained_blocks() {
         })
         .expect(
             crate::cpu::levels::Level::WESTMERE,
-            crate::cpu::levels::Kernel::AES_ENCRYPT_BLOCK,
+            crate::cpu::observed::Kernel::AES_ENCRYPT_BLOCK,
         )
         .expect(
             crate::cpu::levels::Level::WESTMERE,
-            crate::cpu::levels::Kernel::AES_DECRYPT_BLOCKS,
+            crate::cpu::observed::Kernel::AES_DECRYPT_BLOCKS,
         );
     });
 }

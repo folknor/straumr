@@ -30,12 +30,9 @@ impl BlockCounter {
     }
 }
 
-#[cfg(any(
-    target_arch = "x86_64",
-    all(target_arch = "aarch64", target_feature = "neon")
-))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 type Remainder<'a> = Progress<'a, (), BlockCounter>;
-#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[cfg(target_arch = "aarch64")]
 use crate::cpu::Neon;
 #[cfg(target_arch = "x86_64")]
 use crate::cpu::{Avx, Avx2, Avx512f, Ssse3};
@@ -44,6 +41,7 @@ use crate::cpu::{Avx, Avx2, Avx512f, Ssse3};
 /// little-endian words (RFC 8439 §2.3).
 const CONSTANTS: [u32; 4] = [0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574];
 
+use crate::kernels::Selection;
 use straumr_base::wipe::Zeroizing;
 
 /// The ChaCha20 quarter-round on four words of the state (RFC 8439 §2.1).
@@ -201,10 +199,8 @@ impl ChaCha20 {
         // blocks to the scalar loop below, and buffers that short - such as
         // the single-block Poly1305 OTK derivation - never enter a kernel.
         //
-        // On aarch64 the 2×4-way NEON kernel is the normal path wherever
-        // the CPU has Advanced SIMD; it is
-        // not baseline on every aarch64 target (`*-softfloat` lacks it). It
-        // hands back a tail of
+        // On aarch64 the 2×4-way NEON kernel is the normal path. It hands
+        // back a tail of
         // up to two blocks, where a 4-wide pass would mostly compute
         // discarded blocks (measured: slower than the scalar loop up to 128
         // bytes, faster from three blocks on).
@@ -215,7 +211,7 @@ impl ChaCha20 {
             tail,
             next: mut block_counter,
             ..
-        } = match self.backend.kernel(buf.len()) {
+        } = match self.backend.for_len(buf.len()) {
             #[cfg(target_arch = "x86_64")]
             Kernel::Avx512f(isa) => simd512::apply_keystream(isa, &self.key, nonce, counter, buf),
             #[cfg(target_arch = "x86_64")]
@@ -224,7 +220,7 @@ impl ChaCha20 {
             Kernel::Avx(isa) => xmm::apply_avx(isa, &self.key, nonce, counter, buf),
             #[cfg(target_arch = "x86_64")]
             Kernel::Ssse3(isa) => xmm::apply_ssse3(isa, &self.key, nonce, counter, buf),
-            #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+            #[cfg(target_arch = "aarch64")]
             Kernel::Neon(isa) => neon::apply_keystream(isa, &self.key, nonce, counter, buf),
             Kernel::Scalar => Progress {
                 prefix: (),
@@ -242,38 +238,30 @@ impl ChaCha20 {
     }
 }
 
-/// The kernel [`ChaCha20::xor_ctr32`] picks for a buffer of `len` bytes under the
-/// active CPU profile.
-pub(super) fn selected_kernel(len: usize) -> &'static str {
-    match Backend::detect().kernel(len) {
+/// What a message of `len` bytes runs on, under a key made now.
+pub(crate) fn selected(len: usize) -> Selection {
+    match Backend::detect().for_len(len) {
         #[cfg(target_arch = "x86_64")]
-        Kernel::Avx512f(_) => "avx512-16way",
+        Kernel::Avx512f(isa) => Selection::of(Some(isa)),
         #[cfg(target_arch = "x86_64")]
-        Kernel::Avx2(_) => "avx2-8way",
+        Kernel::Avx2(isa) => Selection::of(Some(isa)),
         #[cfg(target_arch = "x86_64")]
-        Kernel::Avx(_) => "avx-4way",
+        Kernel::Avx(isa) => Selection::of(Some(isa)),
         #[cfg(target_arch = "x86_64")]
-        Kernel::Ssse3(_) => "ssse3-4way",
-        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-        Kernel::Neon(_) => "neon-4way",
-        Kernel::Scalar => "scalar",
+        Kernel::Ssse3(isa) => Selection::of(Some(isa)),
+        #[cfg(target_arch = "aarch64")]
+        Kernel::Neon(isa) => Selection::of(Some(isa)),
+        Kernel::Scalar => Selection::Portable,
     }
 }
 
-#[derive(Clone)]
-struct Backend {
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-    neon: Option<Neon>,
-    #[cfg(target_arch = "x86_64")]
-    ssse3: Option<Ssse3>,
-    #[cfg(target_arch = "x86_64")]
-    avx: Option<Avx>,
-    #[cfg(target_arch = "x86_64")]
-    avx2: Option<Avx2>,
-    #[cfg(target_arch = "x86_64")]
-    avx512f: Option<Avx512f>,
-}
+/// The best kernel that the CPU has. Each proves the weaker ones, which the messages
+/// take that are too short for it.
+#[derive(Clone, Copy)]
+struct Backend(Kernel);
 
+/// The kernels, best first, each with the proof that it can run.
+#[derive(Clone, Copy)]
 enum Kernel {
     #[cfg(target_arch = "x86_64")]
     Avx512f(Avx512f),
@@ -283,65 +271,56 @@ enum Kernel {
     Avx(Avx),
     #[cfg(target_arch = "x86_64")]
     Ssse3(Ssse3),
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    #[cfg(target_arch = "aarch64")]
     Neon(Neon),
     Scalar,
 }
 
 impl Backend {
     fn detect() -> Self {
-        Self {
-            #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-            neon: Neon::get(),
-            #[cfg(target_arch = "x86_64")]
-            ssse3: Ssse3::get(),
-            #[cfg(target_arch = "x86_64")]
-            avx: Avx::get(),
-            #[cfg(target_arch = "x86_64")]
-            avx2: Avx2::get(),
-            #[cfg(target_arch = "x86_64")]
-            avx512f: Avx512f::get(),
+        #[cfg(target_arch = "x86_64")]
+        if let Some(isa) = Avx512f::get() {
+            return Self(Kernel::Avx512f(isa));
+        } else if let Some(isa) = Avx2::get() {
+            return Self(Kernel::Avx2(isa));
+        } else if let Some(isa) = Avx::get() {
+            return Self(Kernel::Avx(isa));
+        } else if let Some(isa) = Ssse3::get() {
+            return Self(Kernel::Ssse3(isa));
         }
+        #[cfg(target_arch = "aarch64")]
+        if let Some(isa) = Neon::get() {
+            return Self(Kernel::Neon(isa));
+        }
+        Self(Kernel::Scalar)
     }
 
+    /// The kernel for `len` bytes: the best whose threshold they reach.
     #[inline]
-    fn kernel(&self, len: usize) -> Kernel {
+    fn for_len(self, len: usize) -> Kernel {
+        let _ = len; // Not every target has a threshold.
+        let kernel = self.0;
         #[cfg(target_arch = "x86_64")]
-        if simd512::MIN_LEN.admits(len)
-            && let Some(isa) = self.avx512f
-        {
-            return Kernel::Avx512f(isa);
-        }
+        let kernel = match kernel {
+            Kernel::Avx512f(isa) if !simd512::MIN_LEN.admits(len) => Kernel::Avx2(*isa),
+            kernel => kernel,
+        };
         #[cfg(target_arch = "x86_64")]
-        if simd::MIN_LEN.admits(len)
-            && let Some(isa) = self.avx2
-        {
-            return Kernel::Avx2(isa);
-        }
+        let kernel = match kernel {
+            Kernel::Avx2(isa) if !simd::MIN_LEN.admits(len) => Kernel::Avx(*isa),
+            kernel => kernel,
+        };
         #[cfg(target_arch = "x86_64")]
-        if xmm::MIN_LEN.admits(len)
-            && let Some(isa) = self.avx
-        {
-            return Kernel::Avx(isa);
-        }
-        #[cfg(target_arch = "x86_64")]
-        if xmm::MIN_LEN.admits(len)
-            && let Some(isa) = self.ssse3
-        {
-            return Kernel::Ssse3(isa);
-        }
-        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-        if neon::MIN_LEN.admits(len)
-            && let Some(isa) = self.neon
-        {
-            return Kernel::Neon(isa);
-        }
-        #[cfg(not(any(
-            target_arch = "x86_64",
-            all(target_arch = "aarch64", target_feature = "neon")
-        )))]
-        let _ = len;
-        Kernel::Scalar
+        let kernel = match kernel {
+            Kernel::Avx(_) | Kernel::Ssse3(_) if !xmm::MIN_LEN.admits(len) => Kernel::Scalar,
+            kernel => kernel,
+        };
+        #[cfg(target_arch = "aarch64")]
+        let kernel = match kernel {
+            Kernel::Neon(_) if !neon::MIN_LEN.admits(len) => Kernel::Scalar,
+            kernel => kernel,
+        };
+        kernel
     }
 }
 
@@ -417,16 +396,10 @@ mod simd;
 mod xmm;
 
 /// The three nonce words (state words 13-15).
-#[cfg(any(
-    target_arch = "x86_64",
-    all(target_arch = "aarch64", target_feature = "neon")
-))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 struct NonceWords([u32; 3]);
 
-#[cfg(any(
-    target_arch = "x86_64",
-    all(target_arch = "aarch64", target_feature = "neon")
-))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[inline]
 fn nonce_words(nonce: Nonce96) -> NonceWords {
     NonceWords(core::array::from_fn(|i| {
@@ -443,14 +416,10 @@ fn nonce_words(nonce: Nonce96) -> NonceWords {
 ///
 /// Rotations: `<<< 16` is a `rev32.16` (swap halves), `<<< 8` a byte shuffle
 /// (`tbl`), and `<<< 12` / `<<< 7` a shift plus shift-right-insert (`sri`),
-/// two instructions instead of the shift/shift/or trio. NEON is probed at run
-/// time because it is not baseline on every aarch64 target
-/// (`aarch64-unknown-none-softfloat` has no FP/SIMD unit enabled). The
-/// module is also compiled out unless the target enables `neon` at all: on a
-/// soft-float ABI, rustc rejects `#[target_feature(enable = "neon")]`. Pinned
+/// two instructions instead of the shift/shift/or trio. Pinned
 /// byte-for-byte to the scalar path by a differential test over every length
 /// in `0..=1024` and beyond.
-#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[cfg(target_arch = "aarch64")]
 mod neon;
 
 #[cfg(test)]

@@ -21,6 +21,7 @@ pub(super) mod x86_wide;
 use crate::cpu::AesNi as AesIsa;
 #[cfg(target_arch = "aarch64")]
 use crate::cpu::ArmAes as AesIsa;
+use crate::kernels::Selection;
 #[cfg(target_arch = "aarch64")]
 use arm as hardware;
 #[cfg(target_arch = "x86_64")]
@@ -45,14 +46,12 @@ impl Backend {
     }
 }
 
-/// The name of the kernel for a key expanded now.
-pub(super) fn selected_kernel() -> &'static str {
+/// What a key expanded now runs on.
+pub(crate) fn selected() -> Selection {
     match Backend::detect() {
-        Backend::Software => "soft",
-        #[cfg(target_arch = "x86_64")]
-        Backend::Hardware(_) => "aesni",
-        #[cfg(target_arch = "aarch64")]
-        Backend::Hardware(_) => "armv8-aes",
+        Backend::Software => Selection::Portable,
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        Backend::Hardware(isa) => Selection::of(Some(isa)),
     }
 }
 
@@ -319,7 +318,7 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn hardware_wipes_round_keys() {
-        crate::cpu::levels::at_every_level("aes wipes", || {
+        crate::cpu::observed::at_every_level("aes wipes", || {
             if matches!(Backend::detect(), Backend::Software) {
                 return;
             }
@@ -365,15 +364,16 @@ mod tests {
     /// level, AES instructions without the wide baseline included.
     #[test]
     fn known_answers_at_every_level() {
-        let ran = crate::cpu::levels::at_every_level("aes", || {
+        let ran = crate::cpu::observed::at_every_level("aes", || {
             fips197_aes128();
             fips197_aes256();
             hardware_matches_software();
             sub_word_backends_agree();
             aes_round_hardware_matches_software();
         });
+        use crate::cpu::levels::Level;
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        use crate::cpu::levels::{Kernel, Level};
+        use crate::cpu::observed::Kernel;
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         for kernel in [
             Kernel::AES_ENCRYPT_BLOCK,
@@ -398,7 +398,7 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn gcm_acceleration_needs_aes_and_carryless_multiply() {
-        use crate::cpu::levels::with_level;
+        use crate::cpu::observed::with_level;
         for level in [
             crate::cpu::levels::Level::PORTABLE,
             crate::cpu::levels::Level::AES_ONLY,

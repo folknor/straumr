@@ -20,8 +20,9 @@ Every CPU on which the process can run must support the features reported
 at detection for the lifetime of the process. This includes migration between
 cores and VM hosts. Expose a stable common feature set or restrict scheduling
 before starting the process. Detection is cached and a key can move between
-threads with its original capability tokens. `straumr_crypto::kernels()`
-reports dispatch choices for the current profile.
+threads with its original capability tokens. `straumr_crypto::kernels`
+reports the dispatch choices for the current profile, by the instruction set that
+each kernel needs.
 
 Build distributable binaries with the baseline CPU. A global native target
 can generate unsupported instructions outside any guarded function and can
@@ -36,17 +37,25 @@ with the Sandy Bridge CPU. These checks apply unless `STRAUMR_NATIVE_BUILD` decl
 the XCR0 requirements for AVX (XMM and YMM) and AVX-512 (also opmask and
 both ZMM components). On big-endian AArch64 it reports nothing: the Arm kernels
 assume little-endian vectors, and that target takes the portable paths.
+The crate supports the AArch64 targets whose ABI passes vectors in registers, so a kernel
+may use NEON whatever the build enables. No module asks for it when it is compiled, and a
+kernel still asks for its token when it runs.
 
 A kernel runs only on a token, a zero-sized proof that the CPU has the
 kernel's features. A token's features are listed once, in the table in
 `src/cpu.rs`. The run-time check and the `#[target_feature]` attribute of the
 kernel's entry point are both generated from that row, and the compiler checks
 the rest: a kernel does not compile if it enables a feature its token does not
-prove, or uses an intrinsic its features do not cover. `src/cpu.rs` describes
-the two forms a kernel can take. AES, GHASH, ChaCha20, ChaCha20-Poly1305, accelerated
-moduli and parallel Keccak retain capability tokens at construction. Message
-length still determines which enabled kernels can run. SHA-1 and SHA-2 query
-cached capabilities on each compression run. In tests, construct keyed contexts
+prove, or uses an intrinsic its features do not cover. No kernel has an `unsafe`
+block, in which such an intrinsic could hide: vectors are read and written through
+references to whole arrays. `src/cpu.rs` describes the two forms a kernel can take.
+
+A state holds the kernel it was made with, and the proof that it can run. That goes for
+keys, moduli, authenticators, digests and the pads of HMAC alike, and for a request of
+parallel SHAKE streams as a whole. Whoever makes one asks the CPU, and whoever goes on
+with it does not, a clone or a resumed HMAC included. What is held is the best kernel of
+that CPU. ChaCha20, Poly1305 and SHA-512 also choose by the length of each piece of input.
+There the token that is held proves the weaker kernels too. In tests, make every state
 inside the capability level being exercised.
 
 A token requires the whole of its row, and whatever
@@ -70,7 +79,7 @@ compiler's check, and on building for the baseline.
 | cipher/aes/{mod,soft,x86,x86_wide,arm} | The private backend comes from AES plus SSE2 on x86 or AES plus NEON on Arm. The sealed schedules store 11 or 15 round keys of 16 bytes each. The round count is fixed by the schedule type. Batch entry points take slices of whole blocks. Single blocks and round inputs have fixed array sizes. |
 | cipher/wide_x86 | XMM requires AES, PCLMULQDQ, SSE2 and SSSE3. YMM adds AVX2, VAES and VPCLMULQDQ. ZMM adds AVX-512F and BW. A GCM key takes the widest supported tier for GHASH and the fused loop when it is made. The AES key below it holds only the backend of its blocks, which is all that CBC and the separate GCTR loop use. Loads and stores are unaligned, with 1, 2 or 4 blocks per vector. Groups shrink for the tail, down to one XMM block. The power table covers eight vectors at the widest width. |
 | cipher/gcm, with ghash below it | The key's tier builds the reflected key table and runs GHASH. The Arm path needs AES including PMULL and NEON. GCM checks the payload and associated data limits before entering either backend. Whole blocks go to bulk kernels. Tails use bounded local blocks. Fused GCM takes the same typed AES schedule as the block kernels. |
-| cipher/{chacha20,poly1305,chacha20poly1305} | ChaCha uses AVX-512F, AVX2, a four-block XMM kernel that requires AVX or SSSE3, or NEON. Short buffers and short tails take the scalar loop. Poly1305 uses the same scalar state on both x86-64 pointer widths. Its vector batches require IFMA or AVX2 and take groups of 128 bytes. Stitching requires IFMA, an empty MAC buffer and complete 1024-byte groups. The remainder uses the ordinary streaming path. |
+| cipher/{chacha20,poly1305,chacha20poly1305} | ChaCha uses AVX-512F, AVX2, a four-block XMM kernel that requires AVX or SSSE3, or NEON. Short buffers and short tails take the scalar loop. Poly1305 uses the same scalar state on both x86-64 pointer widths. Its vector batches require IFMA or AVX2 and take groups of 128 bytes. Stitching requires IFMA and complete 1024-byte groups, and its type an empty MAC buffer. The remainder uses the ordinary streaming path. |
 | hash/{sha1,sha256,sha512,sha512_arm,sha_hw} | SHA-1/256 require SHA and SSE through SSE4.1, or Arm SHA2 and NEON; without SHA, SHA-256 schedules in XMM and requires AVX or SSSE3. SHA-512 requires AVX2 and both BMI features, plus F and VL for the wider schedule, or Arm SHA3 including SHA2; its XMM schedule requires AVX. Whole 64/128-byte blocks, fixed state arrays and a separate final single block bound the loads. |
 | hash/keccak_batch | AVX2 or AVX-512F. The interleaved permutation borrows exactly 25 × 4 or 25 × 8 words. The types fix the rate, and a message that leaves no room for padding does not compile. hash/batches gives the lanes their streams. A last batch that is not full leaves lanes idle, and one stream alone takes the scalar permutation. |
 | bignum/ifma, ec/curve25519/ifma | IFMA requires Foundation. Curve25519 also needs VL. Montgomery batches check matching digit widths. Vector transfers copy fixed arrays of eight or four u64 lanes respectively. |

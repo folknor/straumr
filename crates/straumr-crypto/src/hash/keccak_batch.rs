@@ -366,7 +366,7 @@ impl<K: Permute<L>, const L: usize, const RATE: usize> Drop for KeccakXn<K, L, R
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cpu::report_kernel;
+    use crate::cpu::granted;
     use crate::hash::keccak::keccak_p;
 
     /// Each multi-way kernel must match as many independent scalar
@@ -398,9 +398,8 @@ mod tests {
                 }
             }
         }
-        let (avx2, avx512) = (Avx2::get(), Avx512f::get());
-        report_kernel("keccak", &"avx2 4-way kernel vs scalar", avx2.is_some());
-        report_kernel("keccak", &"avx512 8-way kernel vs scalar", avx512.is_some());
+        let avx2 = granted("keccak vs scalar", Avx2::get());
+        let avx512 = granted("keccak vs scalar", Avx512f::get());
         avx2.into_iter().for_each(check::<_, LANES>);
         avx512.into_iter().for_each(check::<_, LANES8>);
     }

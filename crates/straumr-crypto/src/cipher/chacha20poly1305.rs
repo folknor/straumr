@@ -18,10 +18,11 @@ use super::chacha20::{Interleave, PASS_BLOCKS, PASS_BYTES, simd512::xor_pass};
 use super::open_guard::{Direction, Open, Progress, Seal};
 #[cfg(target_arch = "x86_64")]
 use super::poly1305::ifma::Stitch;
-use super::poly1305::{Backend, Poly1305};
+use super::poly1305::{Aligned, Backend, Poly1305};
 use super::{AeadError, AeadLengthError, AeadTag, Nonce96, TagMismatch};
 #[cfg(target_arch = "x86_64")]
 use crate::cpu::{self, Avx512Ifma};
+use crate::kernels::Selection;
 use straumr_base::wipe::Zeroizing;
 
 /// Per-message Poly1305 key. In production only the AEAD key derivation
@@ -85,20 +86,23 @@ impl ChaChaPoly1305Parts {
 
     /// The kernels that `len` bytes in one piece get, of ChaCha20 and of Poly1305. What
     /// a kernel leaves of them goes through the scalar code.
-    pub fn kernels(len: usize) -> [&'static str; 2] {
-        [
-            super::chacha20::selected_kernel(len),
-            Poly1305::selected_kernel(len),
-        ]
+    pub fn kernels(len: usize) -> [Selection; 2] {
+        crate::cpu::observed::uncounted(|| {
+            [
+                super::chacha20::selected(len),
+                super::poly1305::selected(len),
+            ]
+        })
     }
 }
 
-/// Feeds `len` worth of zero padding to round `mac` up to a 16-byte boundary.
-fn pad16(mac: &mut Poly1305, len: usize) {
-    let rem = len % 16;
-    if rem != 0 {
-        mac.update(&[0u8; 16][..16 - rem]);
+/// What a message of one pass or more runs on, under a key made now.
+pub(crate) fn selected() -> Selection {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(isa) = Backend::detect().stitching() {
+        return Selection::of(Some(isa));
     }
+    Selection::TwoPass
 }
 
 impl ChaCha20Poly1305 {
@@ -114,13 +118,13 @@ impl ChaCha20Poly1305 {
     fn mac_with_aad(&self, otk: OneTimeKey, aad: &[u8]) -> Poly1305 {
         let mut mac = Poly1305::with_backend(otk, self.backend);
         mac.update(aad);
-        pad16(&mut mac, aad.len());
+        mac.align();
         mac
     }
 
     /// Pads the ciphertext, absorbs the length block and returns the tag.
     fn finish_tag(mut mac: Poly1305, aad_len: usize, ct_len: usize) -> [u8; 16] {
-        pad16(&mut mac, ct_len);
+        mac.align();
         let mut lens = [0u8; 16];
         lens[0..8].copy_from_slice(&(aad_len as u64).to_le_bytes());
         lens[8..16].copy_from_slice(&(ct_len as u64).to_le_bytes());
@@ -128,11 +132,15 @@ impl ChaCha20Poly1305 {
         mac.finish()
     }
 
+    /// The one place that chooses the stitched loop: for whole passes, where the
+    /// authenticator has a proof for it. A message under [`PASS_BYTES`] has no
+    /// pass to stitch. Gives back what is left to the two halves.
+    ///
     /// Partition before writing. The length check and pass alignment guarantee
     /// a representable next counter even at the largest legal message size.
     fn stitched<'a, D: Direction<'a>>(
         &self,
-        mac: &mut Poly1305,
+        mac: Aligned<'_>,
         nonce: Nonce96,
         buf: &'a mut [u8],
         direction: D,
@@ -140,8 +148,8 @@ impl ChaCha20Poly1305 {
         #[cfg(target_arch = "x86_64")]
         if let Some(isa) = self.backend.stitching()
             && buf.len() >= PASS_BYTES
-            && let Some(mut stitch) = mac.stitch(isa)
         {
+            let mut stitch = mac.stitch(isa);
             let (passes, tail) = buf.as_chunks_mut::<PASS_BYTES>();
             let next = BlockCounter::PAYLOAD.advance(passes.len() as u32 * PASS_BLOCKS);
             stitched_loop::<D>(isa, &self.cipher, &mut stitch, nonce, passes);
@@ -189,7 +197,7 @@ impl ChaCha20Poly1305 {
         let mut mac = self.mac_with_aad(self.cipher.one_time_key(nonce), aad);
         let Progress {
             tail: rest, next, ..
-        } = self.stitched(&mut mac, nonce, buffer, Seal);
+        } = self.stitched(mac.align(), nonce, buffer, Seal);
         self.cipher.apply_keystream(nonce, next, rest);
         mac.update(rest);
         Self::finish_tag(mac, aad.len(), buffer.len())
@@ -232,7 +240,7 @@ impl ChaCha20Poly1305 {
             prefix: rollback,
             tail: rest,
             next,
-        } = self.stitched(&mut mac, nonce, buffer, Open(restore));
+        } = self.stitched(mac.align(), nonce, buffer, Open(restore));
         mac.update(rest);
         let expected = Self::finish_tag(mac, aad.len(), total_len);
         rollback.verify(tag, &expected)?;
@@ -380,14 +388,14 @@ only one tip for the future, sunscreen would be it.",
     /// kernels a CPU can have is composed at least once.
     #[test]
     fn matches_two_pass_reference() {
-        let ran = crate::cpu::levels::at_every_level("chacha20poly1305", || {
+        let ran = crate::cpu::observed::at_every_level("chacha20poly1305", || {
             rfc8439_seal();
             compare_with_two_pass_reference();
         });
         #[cfg(target_arch = "x86_64")]
         ran.expect(
             crate::cpu::levels::Level::IFMA_WITHOUT_VL,
-            crate::cpu::levels::Kernel::CHACHA20POLY1305_STITCHED_LOOP,
+            crate::cpu::observed::Kernel::CHACHA20POLY1305_STITCHED_LOOP,
         );
         #[cfg(not(target_arch = "x86_64"))]
         let _ = ran;
@@ -416,17 +424,23 @@ only one tip for the future, sunscreen would be it.",
             feed(&(ct.len() as u64).to_le_bytes());
             (ct, mac.finish())
         };
-        for len in (0usize..=1100).chain([2047, 2048, 3072 + 1, 16384, 65536 + 5]) {
+        for len in (0usize..=1100).chain([2047, 2048, 2049, 3072 + 1, 16384, 65536 + 5]) {
             let pt: Vec<u8> = (0..len).map(|i| (i * 7 + len) as u8).collect();
-            for aad in [&b""[..], &b"thirteen byte"[..]] {
+            // The associated data ends within a block, at the end of one or after it.
+            for aad in [
+                &b""[..],
+                b"thirteen byte",
+                b"just sixteen now",
+                b"one over a block.",
+            ] {
                 let (want_ct, want_tag) = reference(aad, &pt);
                 #[cfg(target_arch = "x86_64")]
-                if [0, PASS_BYTES - 1, PASS_BYTES, PASS_BYTES + 1].contains(&len) {
+                if [0, 1023, 1024, 1025, 2047, 2048, 2049].contains(&len) {
                     let mut partial = pt.clone();
                     let mut mac = aead.mac_with_aad(aead.cipher.one_time_key(Nonce96(nonce)), aad);
                     let done = len
                         - aead
-                            .stitched(&mut mac, Nonce96(nonce), &mut partial, Seal)
+                            .stitched(mac.align(), Nonce96(nonce), &mut partial, Seal)
                             .tail
                             .len();
                     let expected = if aead.backend.stitching().is_some() {
@@ -465,7 +479,7 @@ only one tip for the future, sunscreen would be it.",
     /// vouches for puts the ciphertext back.
     #[test]
     fn an_unwinding_open_restores_its_prefix() {
-        let ran = crate::cpu::levels::at_every_level("chacha20poly1305 unwinding", || {
+        let ran = crate::cpu::observed::at_every_level("chacha20poly1305 unwinding", || {
             let aead = ChaCha20Poly1305::new(&Zeroizing::new([7; 32]));
             let nonce = Nonce96([5; 12]);
             #[cfg(target_arch = "x86_64")]
@@ -481,7 +495,7 @@ only one tip for the future, sunscreen would be it.",
                     aead.cipher
                         .apply_keystream(nonce, BlockCounter::PAYLOAD, prefix);
                 };
-                let progress = aead.stitched(&mut mac, nonce, &mut buffer, Open(restore));
+                let progress = aead.stitched(mac.align(), nonce, &mut buffer, Open(restore));
                 assert_eq!(progress.tail.len(), 1025 - 1024 * passes);
                 reached.set(true);
                 panic!("between the kernel and the verdict");
@@ -492,7 +506,7 @@ only one tip for the future, sunscreen would be it.",
         #[cfg(target_arch = "x86_64")]
         ran.expect(
             crate::cpu::levels::Level::IFMA_WITHOUT_VL,
-            crate::cpu::levels::Kernel::CHACHA20POLY1305_STITCHED_LOOP,
+            crate::cpu::observed::Kernel::CHACHA20POLY1305_STITCHED_LOOP,
         );
         #[cfg(not(target_arch = "x86_64"))]
         let _ = ran;

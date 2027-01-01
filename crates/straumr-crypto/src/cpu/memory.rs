@@ -35,7 +35,7 @@ mod modelled_vectors {
     unsafe impl super::Vector for [u64; 2] {}
 }
 
-/// An integer array element.
+/// An array element of integers: one of them, or an AES block.
 ///
 /// # Safety
 /// The type has no padding and is valid for every bit pattern.
@@ -46,14 +46,16 @@ unsafe impl Word for u8 {}
 unsafe impl Word for u32 {}
 // SAFETY: as above.
 unsafe impl Word for u64 {}
+// SAFETY: an array of integers.
+#[cfg(target_arch = "x86_64")]
+unsafe impl Word for [u8; 16] {}
 
-/// Reads the vector at `p`, which needs no alignment. Name the vector type at
-/// the call: it decides how many bytes are read.
+/// Reads the vector at `p`, which needs no alignment.
 ///
 /// # Safety
 /// `p` must be valid for reads of `size_of::<V>()` bytes.
 #[inline(always)]
-pub(crate) unsafe fn load<V: Vector>(p: *const u8) -> V {
+unsafe fn load<V: Vector>(p: *const u8) -> V {
     // SAFETY: the caller vouches for the bytes, and any bytes are a `V`.
     unsafe { p.cast::<V>().read_unaligned() }
 }
@@ -63,7 +65,7 @@ pub(crate) unsafe fn load<V: Vector>(p: *const u8) -> V {
 /// # Safety
 /// `p` must be valid for writes of `size_of::<V>()` bytes.
 #[inline(always)]
-pub(crate) unsafe fn store<V: Vector>(p: *mut u8, v: V) {
+unsafe fn store<V: Vector>(p: *mut u8, v: V) {
     // SAFETY: the caller vouches for the bytes.
     unsafe { p.cast::<V>().write_unaligned(v) }
 }
