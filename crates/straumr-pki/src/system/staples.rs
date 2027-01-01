@@ -6,11 +6,11 @@
 //! here. It can only turn an accept into a refusal. One that cannot be verified
 //! is left to the platform, and told.
 use super::machine::Server;
+use super::partial::Parts;
 use super::path::MachinePath;
 use crate::CertificateError;
 use crate::pki::{Fault, Pair, StapleChecks};
 use crate::signature_registry::SignaturePolicy;
-use crate::x509::partial::Parts;
 
 /// The refusal, if a response `server` stapled says that a certificate of `path`
 /// is revoked, or if there is too much to verify. `path` is what the platform evaluated: in

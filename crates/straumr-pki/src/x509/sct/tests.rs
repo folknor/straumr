@@ -90,7 +90,7 @@ fn issue_issuer_and_leaf() -> (Certificate, Certificate) {
     let leaf = Certificate::fixture(
         &CertSigner::Rsa(&ca_b),
         &ca_name,
-        Ok(crate::x509::Profile::from_extensions(
+        Ok(crate::issue::Profile::from_extensions(
             &leaf_name,
             &AnyPublicKey::Rsa(ca_b.public_key().clone()),
             &validity(),
@@ -550,7 +550,7 @@ fn duplicate_log_id_counts_once() {
     let bare = Certificate::fixture(
         &CertSigner::Rsa(&ca_b),
         &DistinguishedName::common_name("CT Issuer"),
-        Ok(crate::x509::Profile::from_extensions(
+        Ok(crate::issue::Profile::from_extensions(
             &DistinguishedName::common_name("ct.example"),
             &AnyPublicKey::Rsa(ca_b.public_key().clone()),
             &validity(),
@@ -580,7 +580,7 @@ fn duplicate_log_id_counts_once() {
         Certificate::fixture(
             &CertSigner::Rsa(&ca_b),
             &DistinguishedName::common_name("CT Issuer"),
-            Ok(crate::x509::Profile::from_extensions(
+            Ok(crate::issue::Profile::from_extensions(
                 &DistinguishedName::common_name("ct.example"),
                 &AnyPublicKey::Rsa(ca_b.public_key().clone()),
                 &validity(),
@@ -693,7 +693,7 @@ fn embedded_precert_sct_accepts_and_rejects() {
     let leaf_with_sct = Certificate::fixture(
         &CertSigner::Rsa(&ca_b),
         &DistinguishedName::common_name("CT Issuer"),
-        Ok(crate::x509::Profile::from_extensions(
+        Ok(crate::issue::Profile::from_extensions(
             &DistinguishedName::common_name("ct.example"),
             &AnyPublicKey::Rsa(ca_b.public_key().clone()),
             &validity(),
@@ -761,7 +761,7 @@ fn precert_reconstruction_strips_poison_and_sct() {
     let with_both = Certificate::fixture(
         &CertSigner::Rsa(&ca_b),
         &DistinguishedName::common_name("CA"),
-        Ok(crate::x509::Profile::from_extensions(
+        Ok(crate::issue::Profile::from_extensions(
             &DistinguishedName::common_name("leaf"),
             &AnyPublicKey::Rsa(ca_b.public_key().clone()),
             &validity(),
@@ -779,7 +779,7 @@ fn precert_reconstruction_strips_poison_and_sct() {
     let without = Certificate::fixture(
         &CertSigner::Rsa(&ca_b),
         &DistinguishedName::common_name("CA"),
-        Ok(crate::x509::Profile::from_extensions(
+        Ok(crate::issue::Profile::from_extensions(
             &DistinguishedName::common_name("leaf"),
             &AnyPublicKey::Rsa(ca_b.public_key().clone()),
             &validity(),
@@ -815,4 +815,17 @@ fn versioned_extension() -> crate::x509::Extension {
         Err(Error::Malformed(Fault::EmptySctList))
     );
     ext
+}
+
+#[test]
+fn debug_omits_payloads() {
+    let item = ListedSct::V1(Sct {
+        log_id: LogId([219; 32]),
+        timestamp: CtTimestamp(42),
+        extensions: alloc::vec![219;4096],
+        signature: alloc::vec![219;4096],
+        scheme: [4, 3],
+    });
+    let text = alloc::format!("{item:?} {item:#?}");
+    assert!(text.len() < 512 && !text.contains("219"));
 }

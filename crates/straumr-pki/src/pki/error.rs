@@ -17,14 +17,6 @@ impl From<SignatureRefusal> for CrlRejection {
     }
 }
 
-#[test]
-fn crl_key_policy_has_its_own_cause() {
-    assert_eq!(
-        CrlRejection::from(SignatureRefusal::DisallowedKey),
-        CrlRejection::DisallowedKey
-    );
-}
-
 /// The kind of name that a name constraint refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -555,7 +547,7 @@ impl CrlSkips {
     }
 
     pub(super) fn record(&mut self, id: crate::model::PkiCrl, reason: CrlRejection) {
-        if self.details.len() < crate::x509::limits::DETAILS {
+        if self.details.len() < super::limits::DETAILS {
             self.details.push((id, reason));
         } else {
             self.omitted += 1;
@@ -772,5 +764,13 @@ mod tests {
                 Some(crate::ChainIndex(1))
             );
         }
+    }
+
+    #[test]
+    fn crl_key_policy_has_its_own_cause() {
+        assert_eq!(
+            CrlRejection::from(SignatureRefusal::DisallowedKey),
+            CrlRejection::DisallowedKey
+        );
     }
 }

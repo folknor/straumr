@@ -13,11 +13,9 @@ use straumr_crypto::{
 };
 use straumr_pki::{
     RootCertStore,
+    issue::{Issuer, Profile},
     x509::extension::{basic_constraints, extended_key_usage, key_usage, subject_alt_name},
-    x509::{
-        CertSigner, DeclaredRole, DistinguishedName, GeneralName, Issuer, KeyUsageBits, Profile,
-        oid,
-    },
+    x509::{CertSigner, DeclaredRole, DistinguishedName, GeneralName, KeyUsageBits, oid},
 };
 use straumr_tls::{
     signature_registry::SignatureScheme,

@@ -3,9 +3,9 @@ use super::plan::{ENV_DIR, ENV_FILE, HAS_KNOWN_LOCATIONS, Selection, listed_dirs
 use super::report::{Place, Recorder};
 use super::*;
 use crate::RootCertStore;
+use crate::roots::limits::{HASHED_ROOT_BYTES, ROOT_BUNDLE_BYTES};
 use crate::roots::tests::pem;
 use crate::test_dates::validity;
-use crate::x509::limits::{HASHED_ROOT_BYTES, ROOT_BUNDLE_BYTES};
 use alloc::{string::ToString, vec::Vec};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -693,7 +693,7 @@ fn a_parse_error_does_not_hide_the_first_read_error() {
         dirs: Selection::Usual(alloc::vec![bundle.clone()]),
         ..RootPlan::with_overrides(Some(&bundle), None)
     };
-    let sample = crate::x509::limits::ROOT_LOAD_DETAILS;
+    let sample = crate::roots::limits::ROOT_LOAD_DETAILS;
     let block = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
     // Also if the sample has no room for it.
     for (text, before) in [
@@ -939,7 +939,7 @@ fn named_sources_can_be_required_and_failure_samples_are_bounded() {
     let dir = space.path();
     let bad = dir.join("bad");
     let good = dir.join("12345678.0");
-    let count = crate::x509::limits::ROOT_LOAD_DETAILS + 3;
+    let count = crate::roots::limits::ROOT_LOAD_DETAILS + 3;
     let block = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
     std::fs::write(&bad, block.repeat(count)).unwrap();
     std::fs::write(&good, pem()).unwrap();
@@ -970,7 +970,7 @@ fn named_sources_can_be_required_and_failure_samples_are_bounded() {
     assert_eq!(report.skipped_count(), count);
     assert_eq!(
         report.skipped().len(),
-        crate::x509::limits::ROOT_LOAD_DETAILS
+        crate::roots::limits::ROOT_LOAD_DETAILS
     );
     let summary = report.summary();
     assert_eq!((summary.bundle, summary.directories), (0, 1));

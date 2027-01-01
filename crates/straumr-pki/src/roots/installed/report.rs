@@ -167,7 +167,7 @@ impl Recorder {
         if better {
             self.unusable = Some(reason.clone());
         }
-        if self.report.skipped.len() < crate::x509::limits::ROOT_LOAD_DETAILS {
+        if self.report.skipped.len() < crate::roots::limits::ROOT_LOAD_DETAILS {
             self.report.skipped.push(Skipped {
                 path: path.to_path_buf(),
                 index,
@@ -325,18 +325,23 @@ impl core::fmt::Display for Skipped {
     }
 }
 
-#[test]
-fn debug_omits_root_paths() {
-    let mut recorder = Recorder::new();
-    let path = Path::new("private-user\nfile");
-    recorder.opened(path);
-    for _ in 0..1000 {
-        recorder.skip(path, Some(PemIndex(4)), SkipReason::NotAFile);
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_omits_root_paths() {
+        let mut recorder = Recorder::new();
+        let path = Path::new("private-user\nfile");
+        recorder.opened(path);
+        for _ in 0..1000 {
+            recorder.skip(path, Some(PemIndex(4)), SkipReason::NotAFile);
+        }
+        let error = recorder.finish(Ok(())).unwrap_err();
+        let (report, skip) = (error.report(), &error.report().skipped()[0]);
+        let text = alloc::format!("{skip} {skip:?} {report:#?} {error:#?}");
+        assert!(text.len() < 768 && !text.contains("private-user"), "{text}");
+        let detail = alloc::format!("{}", skip.with_path());
+        assert!(detail.contains("private-user") && !detail.contains('\n'));
     }
-    let error = recorder.finish(Ok(())).unwrap_err();
-    let (report, skip) = (error.report(), &error.report().skipped()[0]);
-    let text = alloc::format!("{skip} {skip:?} {report:#?} {error:#?}");
-    assert!(text.len() < 768 && !text.contains("private-user"), "{text}");
-    let detail = alloc::format!("{}", skip.with_path());
-    assert!(detail.contains("private-user") && !detail.contains('\n'));
 }

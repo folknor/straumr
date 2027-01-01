@@ -182,8 +182,7 @@ pub fn is_no_answer(reason: &CertificateReason) -> bool {
         CertificateReason::Limit(_)
         | CertificateReason::PathDepth
         | CertificateReason::Malformed(
-            None
-            | Some(LimitExceeded(_) | ExtensionLimit(..) | DocumentLimit { .. } | UnsupportedName),
+            None | Some(LimitExceeded(_) | ExtensionLimit(..) | DocumentLimit(_) | UnsupportedName),
         )
         | CertificateReason::OcspResponse(_)
         | CertificateReason::StapledCrl(_)

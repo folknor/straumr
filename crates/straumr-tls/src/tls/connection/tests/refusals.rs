@@ -619,7 +619,7 @@ fn an_unknown_issuer_of_a_platform_is_made_out_as_self_signed() {
         let der = Certificate::fixture(
             &CertSigner::Ecdsa(&ends.ca.ca_key),
             &name,
-            crate::x509::Profile::new(
+            straumr_pki::issue::Profile::new(
                 &name,
                 &AnyPublicKey::Ecdsa(key.public_key()),
                 &validity(),
@@ -720,14 +720,14 @@ fn a_leaf_with_a_key_that_is_no_use_is_refused_for_the_key() {
         (unknown, Reason::DisallowedKey),
         (impossible, Reason::Malformed(Some(no_point))),
     ] {
-        let tbs = crate::x509::cert::build_tbs_raw(
+        let tbs = straumr_pki::issue::fixtures::build_tbs_raw(
             5,
             &ends.ca.ca_name.to_der(),
             &DistinguishedName::common_name(HOST).to_der(),
             &validity(),
             &spki,
             &algorithm,
-            &crate::x509::cert::legacy_extensions(false, &[HOST]),
+            &straumr_pki::issue::fixtures::legacy_extensions(false, &[HOST]),
         )
         .unwrap();
         let signature = signer.sign(&tbs).unwrap();
@@ -757,7 +757,7 @@ fn an_expired_intermediate_is_named() {
         Certificate::fixture(
             &CertSigner::Ecdsa(&root.ca_key),
             &root.ca_name,
-            crate::x509::Profile::new(
+            straumr_pki::issue::Profile::new(
                 &name,
                 &AnyPublicKey::Ecdsa(key.public_key()),
                 validity,
@@ -781,7 +781,7 @@ fn an_expired_intermediate_is_named() {
     let leaf = Certificate::fixture(
         &CertSigner::Ecdsa(&key),
         &name,
-        crate::x509::Profile::new(
+        straumr_pki::issue::Profile::new(
             &DistinguishedName::common_name(HOST),
             &AnyPublicKey::Ecdsa(leaf_key.public_key()),
             &validity(),

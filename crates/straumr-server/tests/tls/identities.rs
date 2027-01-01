@@ -441,4 +441,4 @@ fn new_crls_count_for_clients_that_come_later() {
     }
 }
 
-use straumr_pki::x509::{Issuer, Profile};
+use straumr_pki::issue::{Issuer, Profile};

@@ -183,7 +183,7 @@ pub(crate) fn rdn_matches(
         return false;
     }
     // Multi-valued RDNs are rare and tiny.
-    if name.len() > crate::pki::VERIFY_LIMITS.rdn_attributes {
+    if name.len() > crate::x509::limits::RDN_ATTRIBUTES {
         return fail_closed;
     }
     let mut bases: Vec<&Attribute<'_>> = base.iter().collect();

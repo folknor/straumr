@@ -2,8 +2,9 @@ use super::*;
 use crate::test_dates::validity;
 use crate::tls::refusal::expect::*;
 use crate::tls::{OcspIndex, ServerIdentity, SoleVerifier};
-use crate::x509::{CrlFixture, ResponseData, SerialNumber, Time};
+use crate::x509::{SerialNumber, Time};
 use straumr_crypto::hash::HashId;
+use straumr_pki::issue::fixtures::{CrlFixture, ResponseData};
 
 /// A `LocalSigner` around an RSA key advertises both RSA-PSS families,
 /// and the server engine narrows them to the one the leaf's SPKI form
@@ -315,7 +316,7 @@ pub(super) fn rsa_pss_server(version: ProtocolVersion, hash: Option<HashId>) -> 
             let name = DistinguishedName::common_name(LOOPBACK);
             let spki = AnyPublicKey::RsaPss(key.public_key().clone(), PssRestriction::Unrestricted);
             let validity = validity();
-            let profile = crate::x509::Profile::new(&name, &spki, &validity, 1, role);
+            let profile = straumr_pki::issue::Profile::new(&name, &spki, &validity, 1, role);
             let signer = CertSigner::RsaPss(&key, HashId::Sha256);
             let profile = profile.fixture_names(&[LOOPBACK]);
             let cert = Certificate::fixture(&signer, &name, profile).unwrap();
@@ -389,7 +390,7 @@ impl Issued {
         let key = straumr_crypto::keys::AnyPublicKey::Ecdsa(Self::key().public_key());
         let name = DistinguishedName::common_name(LOOPBACK);
         let role = crate::x509::DeclaredRole::EndEntity;
-        let profile = crate::x509::Profile::new(&name, &key, &validity, 7, role);
+        let profile = straumr_pki::issue::Profile::new(&name, &key, &validity, 7, role);
         let leaf = Certificate::fixture(&signer, &ca, profile.fixture_names(&[LOOPBACK]));
         Self {
             root: root.unwrap(),

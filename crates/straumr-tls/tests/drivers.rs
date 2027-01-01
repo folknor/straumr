@@ -1183,4 +1183,4 @@ fn tokio_counts_accepted_bytes_when_the_flush_fails() {
     });
 }
 
-use straumr_pki::x509::{Issuer, Profile};
+use straumr_pki::issue::{Issuer, Profile};

@@ -741,28 +741,27 @@ mod tests {
             Id::Pkcs1Sha256
         );
     }
-}
 
-#[test]
-fn policy_sees_the_signature_mask_and_exact_salt() {
-    use super::{SignaturePolicy, Use};
-    use straumr_crypto::{hash::HashId, rsa::PssParams, signature::SignatureAlgorithm};
-    let key = AnyPublicKey::Rsa(crate::test_util::rsa_test_key_a().public_key().clone());
-    let policy = SignaturePolicy::modern();
-    for (mask, salt) in [
-        (HashId::Sha384, 32),
-        (HashId::Sha256, 0),
-        (HashId::Sha256, 32),
-    ] {
-        let exact = SignatureAlgorithm::Pss(PssParams::new(HashId::Sha256, mask, salt));
-        let der = exact.algorithm_identifier();
-        let id = SignatureAlgorithmIdentifier::from_der(&der).unwrap();
-        let pair = policy.check_chain_signature(&key, &id).unwrap();
-        assert_eq!(pair.algorithm(), exact);
-        assert!(policy.permits(Use::Chain, pair));
-        assert_eq!(
-            policy.permits(Use::Proof, pair),
-            mask == HashId::Sha256 && salt == 32
-        );
+    #[test]
+    fn policy_sees_the_signature_mask_and_exact_salt() {
+        use straumr_crypto::signature::SignatureAlgorithm;
+        let key = AnyPublicKey::Rsa(crate::test_util::rsa_test_key_a().public_key().clone());
+        let policy = SignaturePolicy::modern();
+        for (mask, salt) in [
+            (HashId::Sha384, 32),
+            (HashId::Sha256, 0),
+            (HashId::Sha256, 32),
+        ] {
+            let exact = SignatureAlgorithm::Pss(PssParams::new(HashId::Sha256, mask, salt));
+            let der = exact.algorithm_identifier();
+            let id = Algorithm::from_der(&der).unwrap();
+            let pair = policy.check_chain_signature(&key, &id).unwrap();
+            assert_eq!(pair.algorithm(), exact);
+            assert!(policy.permits(Use::Chain, pair));
+            assert_eq!(
+                policy.permits(Use::Proof, pair),
+                mask == HashId::Sha256 && salt == 32
+            );
+        }
     }
 }

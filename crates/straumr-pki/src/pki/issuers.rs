@@ -214,9 +214,10 @@ impl Default for IssuerPolicy {
 mod tests {
     use super::*;
     use crate::{
+        issue::fixtures::CrlFixture,
         x509::{
-            CertSigner, Certificate, CrlFixture, DistinguishedName as Name, Extension,
-            GeneralName as San, Time, extension::*,
+            CertSigner, Certificate, DistinguishedName as Name, Extension, GeneralName as San,
+            Time, extension::*,
         },
         {
             CertificatePolicy, CrlStore, RootCertStore, pki::test_support::validity,
@@ -263,7 +264,7 @@ mod tests {
             Certificate::fixture(
                 &CertSigner::Ecdsa(&self.key),
                 &self.name,
-                Ok(crate::x509::Profile::from_extensions(
+                Ok(crate::issue::Profile::from_extensions(
                     &subject.name,
                     &AnyPublicKey::Ecdsa(subject.key.public_key()),
                     &validity(),
@@ -549,8 +550,8 @@ mod tests {
     /// the next.
     #[test]
     fn a_revocation_outlives_the_allowance() {
+        use crate::issue::fixtures::ResponseData;
         use crate::pki::search::{ChainPurpose, Verifier};
-        use crate::x509::ResponseData;
         let (weak, leaf) = (party("weak root", P256), party("leaf", P256));
         let sent = vec![weak.leaf(&leaf); 2];
         let of = |der: &[u8]| Certificate::from_der(der.to_vec()).unwrap();

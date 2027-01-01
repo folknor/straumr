@@ -81,7 +81,7 @@ fn system_staples_veto_a_revoked_path() {
     );
     // Without a nextUpdate it counts for a day, since a hold can be lifted.
     let endless = |from: Time| {
-        crate::x509::ResponseData::revoked(&leaf, &pki.middle, from, None, from, None)
+        crate::issue::fixtures::ResponseData::revoked(&leaf, &pki.middle, from, None, from, None)
             .unwrap()
             .sign(&CertSigner::Ecdsa(&pki.issuer))
             .unwrap()
@@ -158,7 +158,7 @@ fn responder(pki: &Pki, key: &EcdsaPrivateKey, valid: &Validity) -> Vec<u8> {
     Certificate::fixture(
         &CertSigner::Ecdsa(&pki.issuer),
         &pki.middle.subject(),
-        Ok(crate::x509::Profile::from_extensions(
+        Ok(crate::issue::Profile::from_extensions(
             &Name::common_name("responder"),
             &CertSigner::Ecdsa(key).public_key(),
             valid,
@@ -178,7 +178,7 @@ fn responder(pki: &Pki, key: &EcdsaPrivateKey, valid: &Validity) -> Vec<u8> {
 /// knows what the rest would say, so a revocation cannot be hidden behind it.
 #[test]
 fn the_staples_of_a_path_share_one_allowance() {
-    use crate::x509::ResponseData;
+    use crate::issue::fixtures::ResponseData;
     let pki = Pki::new();
     let leaf = pki.leaf(&current(), oid::ID_KP_SERVER_AUTH);
     let der = |c: &Certificate| c.to_der().to_vec();
@@ -269,7 +269,7 @@ pub(super) fn patched(der: &[u8], old: &[u8], new: &[u8]) -> Vec<u8> {
 #[test]
 fn a_revocation_counts_below_an_issuer_that_only_the_platform_reads() {
     use crate::model::StapleRejection as Cause;
-    use crate::{signature_registry::AlgorithmId, x509::ResponseData};
+    use crate::{issue::fixtures::ResponseData, signature_registry::AlgorithmId};
     use straumr_crypto::mldsa;
     let pki = Pki::new();
     let leaf = pki.leaf(&current(), oid::ID_KP_SERVER_AUTH);
@@ -332,7 +332,7 @@ fn a_revocation_counts_below_an_issuer_that_only_the_platform_reads() {
         let leaf = Certificate::fixture(
             &signer,
             &name,
-            Ok(crate::x509::Profile::from_extensions(
+            Ok(crate::issue::Profile::from_extensions(
                 &Name::common_name("leaf"),
                 &CertSigner::Ecdsa(&pki.issuer).public_key(),
                 &valid,
@@ -390,8 +390,9 @@ fn a_revocation_counts_below_an_issuer_that_only_the_platform_reads() {
 /// somebody who listens learns of it, also about a server that is accepted.
 #[test]
 fn a_staple_that_is_passed_over_is_told() {
+    use crate::issue::fixtures::ResponseData;
     use crate::model::StapleRejection as Cause;
-    use crate::x509::{OcspCertStatus, ResponseData};
+    use crate::x509::OcspCertStatus;
     let pki = Pki::new();
     let leaf = pki.leaf(&current(), oid::ID_KP_SERVER_AUTH);
     let other = pki.numbered_leaf(4, &current(), oid::ID_KP_SERVER_AUTH);
@@ -479,8 +480,9 @@ fn a_staple_that_is_passed_over_is_told() {
 /// that signed it, does not hide a revocation. Whoever may sign is another matter.
 #[test]
 fn a_revocation_counts_beside_what_has_no_part_in_it() {
+    use crate::issue::fixtures::ResponseData;
     use crate::model::StapleRejection as Cause;
-    use crate::x509::{Extension, ResponseData};
+    use crate::x509::Extension;
     let pki = Pki::new();
     let leaf = pki.leaf(&current(), oid::ID_KP_SERVER_AUTH);
     let path = [leaf.to_der().to_vec(), pki.middle.to_der().to_vec()];
@@ -584,8 +586,8 @@ fn a_revocation_counts_beside_what_has_no_part_in_it() {
 /// certificate in it that cannot be read is another matter if somebody else signed.
 #[test]
 fn a_malformed_revocation_does_not_count_and_junk_beside_the_signer_does_no_harm() {
+    use crate::issue::fixtures::ResponseData;
     use crate::model::StapleRejection as Cause;
-    use crate::x509::ResponseData;
     use straumr_crypto::der::{
         encode_bit_string, encode_context, encode_octet_string, encode_oid, encode_sequence,
     };

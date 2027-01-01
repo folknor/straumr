@@ -30,7 +30,7 @@ TEST = re.compile(r"""^[ ]*\#\[(?:\w+::)?test(?:\([^\]]*\))?\]\s*
                       (?:async\s+)?fn\s+(\w+)""", re.M | re.X)
 CODE = re.compile(r"`([^`]+)`")
 
-LIMITS = (PKI / "src/x509/limits.rs", TLS / "src/tls/limits.rs", PKI / "src/pki/limits.rs")
+LIMITS = (TLS / "src/tls/limits.rs", *sorted((PKI / "src").rglob("limits.rs")))
 CONSTANT = re.compile(r"\bconst (\w+): ([^=;]+?)\s*=\s*([^;]+);")
 FIELD = re.compile(r"^    (\w+): ([^,]+),$", re.M)
 TRUST = "docs/tls-trust.md"
@@ -67,7 +67,7 @@ WORDING = [
     ("EXTENSIONS", TRUST, "At most **{n}** extensions in one list"),
     ("POLICY_ENTRIES", TRUST, "At most **{n}** entries in one `certificatePolicies` or `policyMappings`"),
     ("SCTS", TRUST, "At most **{n}** SCTs in one list"),
-    ("rdn_attributes", TRUST, "more than **{n}** attributes"),
+    ("RDN_ATTRIBUTES", TRUST, "more than **{n}** attributes"),
     ("OCSP_MAX_AGE", TRUST, "counts for {hours} hours from its `thisUpdate`"),
     ("OCSP_MAX_AGE", TIMEOUTS, "| {hours} hours (`OcspCheckOptions::DEFAULT_MAX_AGE`) |"),
     ("ROOT_BUNDLE_BYTES", TRUST, "Bundles must be regular files of at most {size}."),
@@ -170,12 +170,12 @@ def guide_errors():
     if (limits["WORKER_REFUSALS_QUIET"] != "Duration::from_secs(60)"
             or any("a minute or more" not in guides[path] for path in (EVENTS, TIMEOUTS))):
         yield "worker refusal notices must agree on one minute"
-    for path in (PKI / "src/x509").rglob("*.rs"):
+    for path in (PKI / "src").rglob("*.rs"):
         if re.search(r"///.*\b\d+ extensions\b", path.read_text(encoding="utf-8")):
             yield f"{path}: refer to ParseLimit::Extensions"
     for name, guide, wording in WORDING:
         if name not in limits:
-            yield f"no limit {name} in the sources of straumr-tls"
+            yield f"no limit {name} in the sources of straumr-tls and straumr-pki"
             continue
         try:
             expected = wording.format(**words(number(limits[name])))

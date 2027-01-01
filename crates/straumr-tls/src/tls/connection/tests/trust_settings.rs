@@ -10,10 +10,11 @@ use crate::tls::{
     ProtocolVersion::{self, TLSv1_2, TLSv1_3},
     RootCertStore, RootTrust, ServerConfigBuilder, SoleVerifier, Trust, VerifierError, WallClock,
 };
-use crate::x509::{CertSigner, Certificate, DeclaredRole, Profile, Time, extension};
+use crate::x509::{CertSigner, Certificate, DeclaredRole, Time, extension};
 use alloc::{sync::Arc, vec};
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
+use straumr_pki::issue::Profile;
 use straumr_test_support::HandClock;
 
 fn stranger() -> RootCertStore {

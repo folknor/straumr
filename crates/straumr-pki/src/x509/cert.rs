@@ -1,30 +1,34 @@
 //! Owned certificates and shared certificate helpers.
 
-mod build;
-mod parse;
+mod admission;
+mod candidate;
+mod frame;
+mod inspection;
+mod owned;
+mod tbs;
+mod to_sign;
+
+use super::extension::{DeclaredRole, KeyUsage};
+use alloc::vec::Vec;
+use straumr_crypto::der::PemLabel;
+use straumr_crypto::keys::AnyPublicKey;
+
+pub(crate) use admission::AdmissionError;
+pub use admission::CertificateRef;
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub use frame::STRICT_READS;
+pub(crate) use frame::{CaConstraints, CertFields};
 #[cfg(all(
     feature = "system-trust",
     any(windows, target_os = "macos", test, feature = "test-support")
 ))]
-pub(crate) use parse::Located;
-
-use alloc::vec::Vec;
-
-use super::extension::KeyUsage;
-
-pub(super) use build::check_extensions;
+pub(crate) use tbs::Located;
+pub(crate) use to_sign::{Issuance, SigningWindow, check_tbs_for_signing};
 #[cfg(any(test, feature = "test-support"))]
-#[doc(hidden)]
-pub use build::{build_tbs_raw, legacy_extensions};
-pub use parse::CertificateRef;
-#[cfg(any(test, feature = "test-support"))]
-#[doc(hidden)]
-pub use parse::STRICT_READS;
-pub(super) use parse::parse_general_names;
-pub(crate) use parse::{
-    AdmissionError, CaConstraints, CertFields, Kind, PeerError, PeerRole, Policies, PolicyLimits,
-    Processing, SubjectAltNames, ValidityCheck, certifies, dns_san_name,
-};
+pub(crate) use to_sign::{TbsInput, encode_tbs};
+
+const PEM_LABEL: PemLabel = PemLabel::Certificate;
 
 /// A potentially malformed or unsigned document. Each field
 /// can be inspected independently of unrelated faults.
@@ -37,7 +41,8 @@ pub struct CertificateInspection {
 // even when the first inspection takes place after a clone.
 struct Document {
     der: alloc::sync::Arc<Vec<u8>>,
-    inspection: std::sync::OnceLock<Result<alloc::boxed::Box<parse::Inspection>, super::Error>>,
+    inspection:
+        std::sync::OnceLock<Result<alloc::boxed::Box<inspection::Inspection>, super::Error>>,
     well_formed: std::sync::OnceLock<Result<(), super::Error>>,
 }
 
@@ -70,7 +75,7 @@ impl core::fmt::Debug for CertificateInspection {
 
 /// A fully decoded certificate. Trust, key policy and signature verification are separate.
 #[derive(Clone)]
-pub struct Certificate(alloc::sync::Arc<parse::Decoded>);
+pub struct Certificate(alloc::sync::Arc<owned::Decoded>);
 
 impl PartialEq for Certificate {
     fn eq(&self, other: &Self) -> bool {
@@ -106,10 +111,13 @@ enum Version {
 }
 
 impl Version {
-    fn unstated(self) -> CaStatus {
-        match self {
-            Self::V1 | Self::V2 => CaStatus::LegacyUnstated,
-            Self::V3 => CaStatus::EndEntity,
+    /// What a certificate of this version says of its holder, with what its basicConstraints say
+    /// if it has them.
+    fn ca_status(self, stated: Option<DeclaredRole>) -> CaStatus {
+        match (stated, self) {
+            (Some(DeclaredRole::Ca { path_len }), _) => CaStatus::Ca { path_len },
+            (Some(DeclaredRole::EndEntity), _) | (None, Self::V3) => CaStatus::EndEntity,
+            (None, Self::V1 | Self::V2) => CaStatus::LegacyUnstated,
         }
     }
 
@@ -142,3 +150,23 @@ impl AsRef<[u8]> for CertificateInspection {
         self.to_der()
     }
 }
+
+/// Whether a certificate for the key `certified` is one for `key`, by the rules of
+/// [`Certificate::subject_public_key_matches`].
+pub(crate) fn certifies(certified: &AnyPublicKey, key: &AnyPublicKey) -> bool {
+    match (certified, key) {
+        (AnyPublicKey::Rsa(a) | AnyPublicKey::RsaPss(a, _), AnyPublicKey::Rsa(b))
+        | (AnyPublicKey::Rsa(a), AnyPublicKey::RsaPss(b, _)) => {
+            a.to_pkcs1_der() == b.to_pkcs1_der()
+        }
+        // Two restrictions are compared as well, and so is everything else.
+        (AnyPublicKey::RsaPss(..), AnyPublicKey::RsaPss(..))
+        | (AnyPublicKey::Ecdsa(_) | AnyPublicKey::X25519(_) | AnyPublicKey::MlDsa(_), _)
+        | (_, AnyPublicKey::Ecdsa(_) | AnyPublicKey::X25519(_) | AnyPublicKey::MlDsa(_)) => {
+            certified.to_spki_der() == key.to_spki_der()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -413,13 +413,13 @@ fn request(data: &[u8], marks: &mut Marks) {
     let verified = request.verify_self_signed();
     let issued = verified
         .as_ref()
-        .map_err(|e| straumr_pki::x509::IssueError::Invalid(*e))
+        .map_err(|e| straumr_pki::issue::IssueError::Invalid(*e))
         .and_then(|proof| {
-            straumr_pki::x509::Issuer::from_certificate(
+            straumr_pki::issue::Issuer::from_certificate(
                 &CERTIFICATES.ca,
                 CertSigner::Ecdsa(&KEYS.ca),
             )?
-            .issue(straumr_pki::x509::Profile::from_request(
+            .issue(straumr_pki::issue::Profile::from_request(
                 proof
                     .review(straumr_pki::x509::DeclaredRole::EndEntity)?
                     .authorize(|_| true)

@@ -50,7 +50,8 @@ with `CertChain::presented` and give it to `policy.trust().server(..)`.
 | `RootCertStore`, `DistrustList`, `CrlStore` | Trust anchors and exact pins, what is refused whatever they say, and revocation lists |
 | `ReferenceName` | The host that is asked for, matched against the names of a certificate |
 | `IssuerPolicy`, `signature_registry` | Which keys may issue, and which signatures count |
-| `x509` | Reading, and issuing with `Issuer`: certificates, requests, CRLs, OCSP and SCTs |
+| `x509` | Reading certificates, requests, CRLs, OCSP and SCTs, and writing requests |
+| `issue` | Issuing certificates, CRLs and OCSP responses with an `Issuer` |
 | `RootPlan`, `SystemTrust` | Installed roots, and the verifiers of Windows and macOS |
 | `telemetry` | Events about a search for a path, for an observer of `straumr-diagnostics` |
 

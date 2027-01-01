@@ -8,6 +8,8 @@ use crate::RootCertStore;
 mod error;
 #[cfg(any(feature = "native-roots", feature = "system-trust"))]
 mod installed;
+#[cfg(any(feature = "native-roots", feature = "system-trust"))]
+pub(crate) mod limits;
 #[cfg(feature = "webpki-roots")]
 mod mozilla;
 mod pem;

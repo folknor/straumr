@@ -1,12 +1,10 @@
-//! Bounds of parsing X.509, and the
-//! sizes and times of what goes with that, such as revocation and the roots of the system. In
-//! `x509/`, `pki/`, `system/`, `roots.rs` and `roots/` any other constant that is a number
-//! comes from a format or a system (`brokkr.toml` checks). What a connection may take is in
-//! `tls/limits.rs` of straumr-tls, with the relations between the two. The signature policy chooses the
-//! permitted curves and RSA floor. Its default floor and fixed RSA ceiling live here.
-
-#[cfg(all(windows, feature = "system-trust"))]
-use core::time::Duration;
+//! What is read of one X.509 document, and what is compared of its names. The signature policy, the
+//! search for a path, the loading of roots and the verifier of the system have limits of their own,
+//! in the `limits.rs` of each. In this crate any other constant that is a number comes from a format
+//! or a system (`brokkr.toml` checks).
+use super::{DocumentLimit, Error};
+use alloc::vec::Vec;
+use straumr_crypto::der::{PemLabel, pem_decode};
 
 /// Entries in one policy or mapping list.
 pub(super) const POLICY_ENTRIES: usize = 256;
@@ -14,27 +12,7 @@ pub(super) const POLICY_ENTRIES: usize = 256;
 pub(super) const EXTENSIONS: usize = 64;
 
 /// SCTs in one list. The public name is [`MAX_SCTS`](super::MAX_SCTS).
-pub(crate) const SCTS: usize = 32;
-
-/// The time that Windows has for fetching revocation data, for all certificates together. It
-/// is not one for the whole verification.
-#[cfg(all(windows, feature = "system-trust"))]
-pub(crate) const REVOCATION_FETCH: Duration = Duration::from_secs(5);
-
-/// Bound the input iterator even if every certificate is a duplicate.
-#[cfg(feature = "system-trust")]
-pub(crate) const EXTRA_ROOTS: usize = 4096;
-
-/// A bundle of the system's roots.
-#[cfg(any(feature = "native-roots", feature = "system-trust"))]
-pub(crate) const ROOT_BUNDLE_BYTES: u64 = 16 * 1024 * 1024;
-/// One file in a directory of roots that are named by their hash.
-#[cfg(any(feature = "native-roots", feature = "system-trust"))]
-pub(crate) const HASHED_ROOT_BYTES: u64 = 1024 * 1024;
-
-/// So many details one search may tell. The peer chooses what there is to tell. The search
-/// itself goes on.
-pub(crate) const DETAILS: usize = 32;
+pub(super) const SCTS: usize = 32;
 
 /// Reserve a small batch for multi-extension certificates to avoid growing
 /// the list repeatedly. The first entry lives inline.
@@ -50,26 +28,18 @@ pub(super) const MAGNITUDE_OCTETS: usize = INTEGER_OCTETS;
 /// lists. A repeated input still costs one normalization.
 pub(super) const HOSTS: usize = 4096;
 
-/// Default verification profile. CT logs and key generation have their own floors.
-pub(crate) const DEFAULT_MIN_RSA_BITS: u32 = 2048;
-/// All generated key sizes must fit this verification ceiling.
-pub(crate) const MAX_RSA_BITS: u32 = 8192;
+/// Attributes of one RDN that are paired off in a comparison. Nothing is refused for having
+/// more: two RDNs of the same larger size count as names that cannot be compared, so they match
+/// where a match refuses and not where it permits.
+pub(super) const RDN_ATTRIBUTES: usize = 8;
 
-/// Aggregate work across the bundle and every selected directory.
-#[cfg(any(feature = "native-roots", feature = "system-trust"))]
-pub(crate) const ROOT_LOAD_BYTES: u64 = 64 * 1024 * 1024;
-#[cfg(any(feature = "native-roots", feature = "system-trust"))]
-pub(crate) const ROOT_LOAD_ENTRIES: usize = 65_536;
-#[cfg(any(feature = "native-roots", feature = "system-trust"))]
-pub(crate) const ROOT_LOAD_CERTIFICATES: usize = 16_384;
-#[cfg(any(feature = "native-roots", feature = "system-trust"))]
-pub(crate) const ROOT_LOAD_DETAILS: usize = 64;
-
-/// Per-document admission limits. Bound acquisition separately. The PEM
-/// envelope (including whitespace) may take twice the DER allowance plus
-/// 128 bytes. Record limits count CRL entries, OCSP rows and embedded
-/// certificates together, or requested extensions in a CSR. Certificate
-/// inspection stays lazy with separate fixed limits on its extension lists.
+/// What one CRL or OCSP response may take. Bound acquisition separately.
+///
+/// The PEM envelope, with its white space, may take twice the DER allowance plus 128 bytes.
+/// Records are the entries of a CRL, and the rows and the certificates of an OCSP response together.
+/// Certificates and certification requests are always held to the bytes of
+/// [`STANDARD`](Self::STANDARD), and have fixed limits of their own on what is in them
+/// ([`ParseLimit`](super::ParseLimit)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ParseBudget {
     pub bytes: usize,
@@ -86,36 +56,64 @@ impl ParseBudget {
         records: 4_194_304,
     };
 
-    pub(crate) fn admit(self, bytes: usize, records: usize) -> Result<(), super::Error> {
-        if bytes > self.bytes || records > self.records {
-            return Err(super::Error::DocumentLimit {
-                bytes: self.bytes,
-                records: self.records,
-            });
+    /// Whether DER of this length may be read.
+    pub(crate) fn der(self, len: usize) -> Result<(), Error> {
+        if len > self.bytes {
+            return Err(Error::DocumentLimit(DocumentLimit::DerBytes(self.bytes)));
         }
         Ok(())
     }
 
-    pub(super) fn pem(self, text: &str) -> Result<(), super::Error> {
-        if text.len() > self.bytes.saturating_mul(2).saturating_add(128) {
-            return Err(super::Error::DocumentLimit {
-                bytes: self.bytes,
-                records: self.records,
-            });
+    /// Whether as many as `count` records may be read, which includes the next one.
+    pub(super) fn record(self, count: usize) -> Result<(), Error> {
+        if count > self.records {
+            return Err(Error::DocumentLimit(DocumentLimit::Records(self.records)));
         }
         Ok(())
+    }
+
+    /// The DER in the PEM text of one document. [`Self::der`] remains to be asked about it, which
+    /// every reader of DER does first.
+    ///
+    /// This is all that the readers of PEM have in common, so it is a function and not a trait
+    /// of documents: each kind has its own errors, and a CRL and an OCSP response a budget.
+    pub(super) fn pem(self, text: &str, label: PemLabel) -> Result<Vec<u8>, Error> {
+        let envelope = self.bytes.saturating_mul(2).saturating_add(128);
+        if text.len() > envelope {
+            return Err(Error::DocumentLimit(DocumentLimit::PemBytes(envelope)));
+        }
+        Ok(pem_decode(text, label)?)
     }
 }
 
-#[test]
-fn document_budget_boundaries() {
-    let budget = ParseBudget {
-        bytes: 5,
-        records: 3,
-    };
-    assert!(budget.admit(5, 3).is_ok());
-    assert!(budget.admit(6, 3).is_err());
-    assert!(budget.admit(5, 4).is_err());
-    assert!(budget.pem(&" ".repeat(138)).is_ok());
-    assert!(budget.pem(&" ".repeat(139)).is_err());
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn document_budget_boundaries() {
+        use DocumentLimit::*;
+        let budget = ParseBudget {
+            bytes: 5,
+            records: 3,
+        };
+        let refused = |limit| Err(Error::DocumentLimit(limit));
+        assert_eq!(budget.der(5), Ok(()));
+        assert_eq!(budget.der(6), refused(DerBytes(5)));
+        assert_eq!(budget.record(3), Ok(()));
+        assert_eq!(budget.record(4), refused(Records(3)));
+        let label = PemLabel::X509Crl;
+        let text = straumr_crypto::der::pem_encode(label, &[7; 5]);
+        let padded = |len: usize| text.clone() + &"\n".repeat(len - text.len());
+        assert_eq!(budget.pem(&padded(138), label).unwrap(), [7; 5]);
+        assert_eq!(
+            budget.pem(&padded(139), label).unwrap_err(),
+            Error::DocumentLimit(PemBytes(138))
+        );
+        let most = ParseBudget {
+            bytes: usize::MAX,
+            records: 0,
+        };
+        assert_eq!(most.pem(&text, label).unwrap(), [7; 5]);
+    }
 }

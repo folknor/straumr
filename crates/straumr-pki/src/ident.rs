@@ -305,70 +305,6 @@ fn label_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use alloc::string::ToString;
-
-    #[test]
-    fn distinct_refusals_retain_no_name() {
-        use ReferenceNameError::*;
-        for (input, reason) in [
-            ("", Empty),
-            (".", Empty),
-            ("a..b", InvalidDns),
-            ("010.0.0.1", AmbiguousAddress),
-            ("[::1]", AmbiguousAddress),
-        ] {
-            assert_eq!(ReferenceName::parse(input), Err(reason));
-        }
-        assert!(!is_plain_host("."));
-        assert!(has_empty_dns_label("."));
-        assert!(is_plain_host("-a.example"));
-        assert_eq!(ReferenceName::parse("-a.example"), Err(InvalidDns));
-    }
-
-    #[test]
-    fn a_label_has_letters_digits_hyphens_and_underscores() {
-        for byte in 0..=0x7f_u8 {
-            let c = char::from(byte);
-            let parsed = ReferenceName::parse(&alloc::format!("a{c}b.example"));
-            assert_eq!(
-                is_plain_host(&alloc::format!("a{c}b.example")),
-                label_byte(byte) || c == '.'
-            );
-            let expected = (label_byte(byte) || c == '.')
-                .then(|| alloc::format!("a{}b.example", c.to_ascii_lowercase()));
-            assert_eq!(parsed.ok().map(|name| name.to_string()), expected, "{c:?}");
-        }
-        for (host, expected) in [
-            ("_a.example", Some("_a.example")),
-            ("a_.example", Some("a_.example")),
-            ("_.example", Some("_.example")),
-            ("Mail_Internal", Some("mail_internal")),
-            ("a_b.example.", Some("a_b.example")),
-            // As other fullwidth characters, a fullwidth low line is mapped.
-            ("a\u{ff3f}b.example", Some("a_b.example")),
-            ("-a.example", None),
-            ("a-.example", None),
-            ("a_b..example", None),
-            ("a_b.127.1", None),
-            ("a_b.0x7f", None),
-        ] {
-            let parsed = ReferenceName::parse(host).ok().map(|name| name.to_string());
-            assert_eq!(parsed.as_deref(), expected, "{host}");
-        }
-    }
-}
-
-#[test]
-fn debug_omits_payloads() {
-    for host in ["private.example", "192.0.2.34"] {
-        let name = ReferenceName::parse(host).unwrap();
-        assert!(!alloc::format!("{name:?} {name:#?}").contains(host));
-    }
-}
-
 /// Preserve the wire spelling for display. All matching uses the normalized form.
 #[derive(Clone, Copy)]
 pub(crate) struct PresentedDns<T> {
@@ -459,5 +395,69 @@ impl<'a> Mailbox<'a> {
             local,
             host: ComparableHost::parse(host)?,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::string::ToString;
+
+    #[test]
+    fn distinct_refusals_retain_no_name() {
+        use ReferenceNameError::*;
+        for (input, reason) in [
+            ("", Empty),
+            (".", Empty),
+            ("a..b", InvalidDns),
+            ("010.0.0.1", AmbiguousAddress),
+            ("[::1]", AmbiguousAddress),
+        ] {
+            assert_eq!(ReferenceName::parse(input), Err(reason));
+        }
+        assert!(!is_plain_host("."));
+        assert!(has_empty_dns_label("."));
+        assert!(is_plain_host("-a.example"));
+        assert_eq!(ReferenceName::parse("-a.example"), Err(InvalidDns));
+    }
+
+    #[test]
+    fn a_label_has_letters_digits_hyphens_and_underscores() {
+        for byte in 0..=0x7f_u8 {
+            let c = char::from(byte);
+            let parsed = ReferenceName::parse(&alloc::format!("a{c}b.example"));
+            assert_eq!(
+                is_plain_host(&alloc::format!("a{c}b.example")),
+                label_byte(byte) || c == '.'
+            );
+            let expected = (label_byte(byte) || c == '.')
+                .then(|| alloc::format!("a{}b.example", c.to_ascii_lowercase()));
+            assert_eq!(parsed.ok().map(|name| name.to_string()), expected, "{c:?}");
+        }
+        for (host, expected) in [
+            ("_a.example", Some("_a.example")),
+            ("a_.example", Some("a_.example")),
+            ("_.example", Some("_.example")),
+            ("Mail_Internal", Some("mail_internal")),
+            ("a_b.example.", Some("a_b.example")),
+            // As other fullwidth characters, a fullwidth low line is mapped.
+            ("a\u{ff3f}b.example", Some("a_b.example")),
+            ("-a.example", None),
+            ("a-.example", None),
+            ("a_b..example", None),
+            ("a_b.127.1", None),
+            ("a_b.0x7f", None),
+        ] {
+            let parsed = ReferenceName::parse(host).ok().map(|name| name.to_string());
+            assert_eq!(parsed.as_deref(), expected, "{host}");
+        }
+    }
+
+    #[test]
+    fn debug_omits_payloads() {
+        for host in ["private.example", "192.0.2.34"] {
+            let name = ReferenceName::parse(host).unwrap();
+            assert!(!alloc::format!("{name:?} {name:#?}").contains(host));
+        }
     }
 }

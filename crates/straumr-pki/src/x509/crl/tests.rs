@@ -1,11 +1,15 @@
 use super::*;
+use crate::issue::fixtures::CrlFixture;
 use crate::test_dates::validity;
 use crate::test_util::{rsa_test_key_a, rsa_test_key_b};
 use crate::x509::fault::{ExtensionsRule, TimeRule};
-use crate::x509::{CertSigner, DistinguishedName};
+use crate::x509::{CertSigner, DistinguishedName, SignatureAlgorithm, ToName};
 use straumr_crypto::algorithm_oid;
 use straumr_crypto::der::algorithm_identifier;
-use straumr_crypto::der::{encode_octet_string, encode_oid, encode_tlv};
+use straumr_crypto::der::{
+    encode_bit_string, encode_integer, encode_octet_string, encode_oid, encode_sequence, encode_tlv,
+};
+use to_sign::crl_reason_extension;
 
 fn signing_rng() -> impl straumr_crypto::rng::CryptoRng {
     crate::test_util::drbg(b"crl", b"sign")
@@ -252,7 +256,9 @@ fn local_issuance_is_independent_of_the_input_budget() {
     assert!(crl.to_der().len() <= ParseBudget::STANDARD.bytes);
     assert!(matches!(
         CertificateRevocationList::from_der(crl.to_der().to_vec()),
-        Err(CrlError::Invalid(Error::DocumentLimit { .. }))
+        Err(CrlError::Invalid(Error::DocumentLimit(
+            crate::x509::DocumentLimit::Records(_)
+        )))
     ));
 }
 

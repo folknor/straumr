@@ -172,4 +172,4 @@ fn flight(from: &mut Connection, to: &mut Connection) -> Result<usize, Error> {
     Ok(wire.len())
 }
 
-use straumr_pki::x509::{Issuer, Profile};
+use straumr_pki::issue::{Issuer, Profile};

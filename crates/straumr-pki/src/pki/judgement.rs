@@ -1,5 +1,5 @@
+use super::limits::DETAILS;
 use crate::telemetry::Event;
-use crate::x509::limits::DETAILS;
 use alloc::vec::Vec;
 use straumr_base::ids::{JudgementId, SearchId};
 use straumr_diagnostics::report;
@@ -200,6 +200,14 @@ impl Trail {
     }
 }
 
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+impl Judgement {
+    pub fn silent() -> Self {
+        Self(None)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -279,22 +287,15 @@ mod tests {
         assert_eq!(one, other);
         assert!(one.get() < first.get() && first < second);
     }
-}
 
-#[cfg(feature = "test-support")]
-#[doc(hidden)]
-impl Judgement {
-    pub fn silent() -> Self {
-        Self(None)
-    }
-}
-#[test]
-fn silent_search_does_not_report() {
-    let (_, events) = straumr_test_support::observed(|| {
-        Trail::new(Judgement(None)).tell(SearchDetail::CertificateRejected {
-            index: crate::ChainIndex(0),
-            cause: CertificateRejection::Expired,
+    #[test]
+    fn silent_search_does_not_report() {
+        let (_, events) = straumr_test_support::observed(|| {
+            Trail::new(Judgement(None)).tell(SearchDetail::CertificateRejected {
+                index: crate::ChainIndex(0),
+                cause: CertificateRejection::Expired,
+            });
         });
-    });
-    assert!(events.is_empty());
+        assert!(events.is_empty());
+    }
 }

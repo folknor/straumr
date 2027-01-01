@@ -1247,4 +1247,4 @@ fn openssl_ed25519_identities_find_no_scheme() {
     }
 }
 
-use straumr_pki::x509::{Issuer, Profile};
+use straumr_pki::issue::{Issuer, Profile};

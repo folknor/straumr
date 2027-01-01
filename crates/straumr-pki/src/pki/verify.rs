@@ -26,8 +26,7 @@ use super::{
 };
 use crate::pki::profile::CaRole;
 use crate::signature_registry::{SignaturePolicy, Use};
-use crate::x509::cert::{AdmissionError, PeerError, PeerRole, ValidityCheck};
-use crate::x509::cert::{CertFields, CertificateRef};
+use crate::x509::cert::{AdmissionError, CertFields, CertificateRef};
 use crate::x509::{CaStatus, KeyUsageBit, Time};
 use crate::{CertificateError, ExpectedName, ReferenceName};
 use alloc::vec::Vec;
@@ -360,25 +359,59 @@ pub(crate) fn supplied_path(
         .map_err(CertificateError::from)
 }
 
-/// Decodes a certificate the peer sent, and says whether its fields or its key
-/// are at fault: only the fields have to do with a signature algorithm.
+/// A machine owns the time check only for a path to its own anchor.
+/// On a supplied path the same leaf must also pass our validity check.
+#[derive(Clone, Copy)]
+pub(crate) enum ValidityCheck<'a> {
+    At(&'a Time),
+    Platform,
+}
+
+/// Where a certificate of the peer stands, and the policy that its key is held to there.
+#[derive(Clone, Copy)]
+pub(crate) enum PeerRole<'a> {
+    /// The leaf of a peer that is not to be authenticated. Its key has to do for the proof of the
+    /// handshake, and nothing else is asked of it.
+    Unchecked(&'a SignaturePolicy),
+    Leaf(&'a SignaturePolicy, ValidityCheck<'a>),
+    Intermediate(&'a SignaturePolicy, ValidityCheck<'a>),
+}
+
+/// Decodes a certificate the peer sent, and checks what can be told of its role from the
+/// certificate alone. It says whether its fields or its key are at fault: only the fields have to
+/// do with a signature algorithm.
 pub(crate) fn decode_peer<'a>(
     der: &'a [u8],
     role: PeerRole<'_>,
 ) -> Result<CertificateRef<'a>, CertificateReason> {
-    let parsed = CertificateRef::peer(der, role).map_err(|error| match error {
-        PeerError::Read(AdmissionError::Fields(error)) => CertificateReason::of_fields(error),
-        PeerError::Read(AdmissionError::Key(error)) => CertificateReason::of_key(error),
-        PeerError::Read(AdmissionError::Forbidden(bit)) => {
-            CertificateReason::ForbiddenKeyUsage(bit)
+    let (usage, policy, judged) = match role {
+        PeerRole::Unchecked(policy) => (Use::Proof, policy, None),
+        PeerRole::Leaf(policy, time) => (Use::Proof, policy, Some((CaRole::Leaf, time))),
+        PeerRole::Intermediate(policy, time) => {
+            (Use::Chain, policy, Some((CaRole::Intermediate, time)))
         }
-        PeerError::Read(AdmissionError::Serial) => CertificateReason::InvalidSerial,
-        PeerError::Critical(oid) => CertificateReason::UnsupportedCritical(oid),
-        PeerError::Validity(error) => error.into(),
+    };
+    let cert = CertificateRef::with_positive_serial(der).map_err(|error| match error {
+        AdmissionError::Fields(error) => CertificateReason::of_fields(error),
+        AdmissionError::Key(error) => CertificateReason::of_key(error),
+        AdmissionError::Forbidden(bit) => CertificateReason::ForbiddenKeyUsage(bit),
+        AdmissionError::Serial => CertificateReason::InvalidSerial,
     })?;
-    if let PeerRole::Intermediate(..) = role {
-        let status = parsed.fields.constraints.status;
-        if !CaRole::Intermediate.permits(status, parsed.fields.usage) {
+    policy
+        .admit_key(usage, &cert.key)
+        .map_err(CertificateReason::of_key)?;
+    let Some((authority, validity)) = judged else {
+        return Ok(cert);
+    };
+    authority
+        .check_critical_extensions(&cert.fields)
+        .map_err(CertificateReason::UnsupportedCritical)?;
+    if let ValidityCheck::At(now) = validity {
+        cert.valid_at(now)?;
+    }
+    if authority == CaRole::Intermediate {
+        let status = cert.fields.constraints.status;
+        if !authority.permits(status, cert.fields.usage) {
             return Err(if matches!(status, CaStatus::Ca { .. }) {
                 CertificateReason::MissingKeyUsage(KeyUsageBit::KeyCertSign)
             } else {
@@ -386,7 +419,7 @@ pub(crate) fn decode_peer<'a>(
             });
         }
     }
-    Ok(parsed)
+    Ok(cert)
 }
 
 /// What makes a certificate chain trusted: roots, the distrust list, CRLs, the signature

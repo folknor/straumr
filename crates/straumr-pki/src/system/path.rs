@@ -2,6 +2,7 @@
 //! can only turn an accept into a refusal, which is final. No system calls, so
 //! that all of it is tested on any host.
 use super::machine::{PlatformPath, Server};
+use super::partial::Parts;
 use super::{PlatformError, staples};
 use crate::model::PkiSystemVerdict;
 use crate::pki::Collection;
@@ -11,7 +12,6 @@ use crate::system::VerifierError;
 use crate::x509::SignatureAlgorithmIdentifier;
 #[cfg(test)]
 use crate::x509::oid;
-use crate::x509::partial::Parts;
 use crate::{CertificateError, CertificateReason, IssuerPolicy};
 use alloc::vec::Vec;
 #[cfg(test)]

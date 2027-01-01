@@ -1,8 +1,8 @@
 //! X.509 certificates, trust stores and path verification, without a connection.
 //!
-//! [`x509`] reads and issues certificates, requests, CRLs and OCSP responses. A
+//! [`x509`] reads certificates, CRLs and OCSP responses, and reads and writes requests. A
 //! [`CertificatePolicy`] over a [`RootCertStore`] judges chains, and [`Trust`] does so for a chain
-//! that came with stapled responses. `SystemTrust`, with the feature `system-trust`, is for a TLS
+//! that came with stapled responses. An [`issue::Issuer`] signs certificates, CRLs and OCSP responses. `SystemTrust`, with the feature `system-trust`, is for a TLS
 //! stack that leaves servers to the system.
 // `no_std` with an explicit `extern crate std`: the crate needs std (files, locks) and does not
 // build without it, but every std path is spelled out rather than taken from the prelude.
@@ -13,8 +13,24 @@ extern crate alloc;
 #[cfg_attr(test, macro_use(vec, format))]
 extern crate std;
 
+// The modules are layers, each of which uses only those before it:
+//
+// 1. `x509`, `signature_registry`, `ident` and `fingerprint`: what is written in a document, whether a
+//    signature is right, and how a document is encoded for signing.
+// 2. `pki`, with `roots`, `system` and `local`: what a document is worth to whoever relies on it.
+// 3. `issue`: what an issuer may sign. It asks the rules of `pki`, or it would sign what nobody accepts.
+//
+// The textlints `pki-layer-documents` and `pki-layer-judgement` hold them to it, but for tests. Each
+// layer has its numbers in a `limits.rs` of its own.
+//
+// The first layer is no crate of its own. A CA needs the rules of the second as much as a client does,
+// so only a reader of requests could leave it out. The border would have to publish the evidence that the
+// layers hand to each other within this crate, such as the fields of an admitted certificate and the exact
+// bytes of a signature, which nobody outside may put together. `OcspResponse::check_for_cert` and its kin
+// could not be methods any more.
 mod fingerprint;
 mod ident;
+pub mod issue;
 #[doc(hidden)]
 pub mod local;
 pub mod model;

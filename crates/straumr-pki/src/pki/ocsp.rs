@@ -887,3 +887,6 @@ impl OcspResponse {
         Ok(signers)
     }
 }
+
+#[cfg(test)]
+mod tests;

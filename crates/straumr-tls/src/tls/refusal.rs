@@ -565,7 +565,7 @@ mod tests {
                 index: crate::tls::CrlInputIndex(3),
             },
             &x509::Unverified::Unchecked(x509::Error::UnsupportedAlgorithm),
-            &x509::IssueError::Invalid(x509::Error::KeyMismatch),
+            &straumr_pki::issue::IssueError::Invalid(x509::Error::KeyMismatch),
         ];
         for error in errors {
             assert_eq!(format!("{:?}", Shown::new(error)), format!("{error:?}"));

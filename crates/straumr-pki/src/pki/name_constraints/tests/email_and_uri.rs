@@ -322,7 +322,7 @@ fn nc_uri_without_host_name_is_refused_under_any_uri_constraint() {
 #[test]
 fn nc_non_ascii_mail_host_cannot_escape_excluded_subtree() {
     use crate::x509::GeneralName::{Dns, Email};
-    use crate::x509::{CertSigner, cert::build_tbs_raw};
+    use crate::{issue::fixtures::build_tbs_raw, x509::CertSigner};
     use straumr_crypto::der::{encode_bit_string, encode_sequence, tag::UTF8_STRING};
     use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
     // The key of the intermediate, the second that `build_nc_chain` draws.

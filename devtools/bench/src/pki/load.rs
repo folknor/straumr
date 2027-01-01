@@ -205,7 +205,8 @@ pub fn issue(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome
     let validity = template.validity();
     let mut extensions = template.extensions();
     let signer = CertSigner::try_from(&key).map_err(|e| format!("key: {e:?}"))?;
-    use straumr_pki::x509::{DeclaredRole, Issuer, Profile};
+    use straumr_pki::issue::{Issuer, Profile};
+    use straumr_pki::x509::DeclaredRole;
     let ca = Issuer::self_signed(
         signer,
         Profile::new(

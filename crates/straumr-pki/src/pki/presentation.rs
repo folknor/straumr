@@ -25,7 +25,7 @@ impl<'a> Presentation<'a> {
     }
 }
 impl<'a> Presentation<'a> {
-    pub(crate) fn peer(chain: &'a super::CertChain) -> Result<Self, Fault> {
+    pub(crate) fn peer(chain: &'a crate::pki::CertChain) -> Result<Self, Fault> {
         super::check_limits(chain.as_slice())?;
         Ok(Self::index(chain.as_slice(), |i| chain.ocsp_response(i)))
     }
@@ -81,38 +81,6 @@ impl Presentation<'_> {
     }
 }
 
-#[test]
-fn duplicates_share_a_position_and_keep_sparse_responses() {
-    let chain = [alloc::vec![3], alloc::vec![4], alloc::vec![3]];
-    let evidence = [None, None, Some(alloc::vec![1])];
-    let view = Presentation::fixture(&chain, &evidence).unwrap();
-    let row = view.occurrences(&[3]).unwrap();
-    assert_eq!(row.first, crate::model::ChainIndex(0));
-    assert_eq!(row.responses, [(crate::OcspIndex(2), &[1][..])]);
-    let responses = view.staples(&[3]);
-    assert_eq!(
-        (responses[0].first, responses[0].entry),
-        (crate::ChainIndex(0), crate::OcspIndex(2))
-    );
-    let peer = super::CertChain::new(chain.to_vec())
-        .unwrap()
-        .with_responses(&evidence);
-    assert_eq!(
-        Presentation::peer(&peer)
-            .unwrap()
-            .occurrences(&[3])
-            .unwrap()
-            .responses,
-        row.responses
-    );
-    assert!(
-        std::panic::catch_unwind(|| super::CertChain::new(chain[..2].to_vec())
-            .unwrap()
-            .with_responses(&evidence))
-        .is_err()
-    );
-}
-
 #[cfg(all(
     feature = "system-trust",
     any(windows, target_os = "macos", test, feature = "test-support")
@@ -149,5 +117,42 @@ impl<'a> Presentation<'a> {
             path,
             anchor,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duplicates_share_a_position_and_keep_sparse_responses() {
+        let chain = [alloc::vec![3], alloc::vec![4], alloc::vec![3]];
+        let evidence = [None, None, Some(alloc::vec![1])];
+        let view = Presentation::fixture(&chain, &evidence).unwrap();
+        let row = view.occurrences(&[3]).unwrap();
+        assert_eq!(row.first, crate::model::ChainIndex(0));
+        assert_eq!(row.responses, [(crate::OcspIndex(2), &[1][..])]);
+        let responses = view.staples(&[3]);
+        assert_eq!(
+            (responses[0].first, responses[0].entry),
+            (crate::ChainIndex(0), crate::OcspIndex(2))
+        );
+        let peer = crate::pki::CertChain::new(chain.to_vec())
+            .unwrap()
+            .with_responses(&evidence);
+        assert_eq!(
+            Presentation::peer(&peer)
+                .unwrap()
+                .occurrences(&[3])
+                .unwrap()
+                .responses,
+            row.responses
+        );
+        assert!(
+            std::panic::catch_unwind(|| crate::pki::CertChain::new(chain[..2].to_vec())
+                .unwrap()
+                .with_responses(&evidence))
+            .is_err()
+        );
     }
 }

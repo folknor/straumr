@@ -402,10 +402,11 @@ fn a_supplied_root_asks_for_good_staples() {
     // By somebody else, out of date, and unreadable.
     let forged = response(&now, &leaf, &pki.middle, &pki.ca, true);
     let month = |month| Time::utc(2026, month, 1, 0, 0, 0);
-    let stale = crate::x509::ResponseData::good(&leaf, &pki.middle, month(1), Some(month(2)))
-        .unwrap()
-        .sign(&CertSigner::Ecdsa(&pki.issuer))
-        .unwrap();
+    let stale =
+        crate::issue::fixtures::ResponseData::good(&leaf, &pki.middle, month(1), Some(month(2)))
+            .unwrap()
+            .sign(&CertSigner::Ecdsa(&pki.issuer))
+            .unwrap();
     for (response, is_stale) in [
         (forged, false),
         (stale.to_der().to_vec(), true),
@@ -497,7 +498,7 @@ fn a_supplied_root_that_did_not_sign_itself() {
         Certificate::fixture(
             &CertSigner::Ecdsa(&key()),
             &name,
-            Ok(crate::x509::Profile::from_extensions(
+            Ok(crate::issue::Profile::from_extensions(
                 &name,
                 &CertSigner::Ecdsa(&pki.ca).public_key(),
                 &current(),

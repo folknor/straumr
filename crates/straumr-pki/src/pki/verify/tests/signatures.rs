@@ -5,8 +5,9 @@ use super::*;
 #[test]
 fn a_key_of_another_kind_is_refused_by_the_verification() {
     use crate::OcspCheckError;
+    use crate::issue::fixtures::{CrlFixture, ResponseData};
     use crate::signature_registry::SignatureRefusal;
-    use crate::x509::{CertSigner, CrlFixture, ResponseData};
+    use crate::x509::CertSigner;
     let rsa = rsa_test_key_a();
     let signer = CertSigner::Rsa(&rsa);
     let name = DistinguishedName::common_name("namesake");
@@ -128,9 +129,9 @@ fn excluded_curves_are_no_keys_for_any_use() {
 /// policy refuses (SHA-1 is in the registry, not on the whitelist).
 #[test]
 fn legacy_sha1_chain_only_under_opt_in() {
+    use crate::issue::fixtures::build_tbs_raw;
     use crate::test_util::rsa_test_key_a;
     use crate::x509::Certificate;
-    use crate::x509::cert::build_tbs_raw;
     use straumr_crypto::der::algorithm_identifier;
     use straumr_crypto::der::{encode_bit_string, encode_sequence};
     use straumr_crypto::hash::Sha1;
@@ -168,7 +169,7 @@ fn legacy_sha1_chain_only_under_opt_in() {
         algorithm_oid::SHA1_WITH_RSA,
         straumr_crypto::der::Parameters::Null,
     );
-    let exts = crate::x509::cert::legacy_extensions(true, &[]);
+    let exts = crate::issue::fixtures::legacy_extensions(true, &[]);
     let tbs = build_tbs_raw(
         1,
         &subj.to_der(),
@@ -218,9 +219,9 @@ fn legacy_sha1_chain_only_under_opt_in() {
 /// §4.1.2.3).
 #[test]
 fn rejects_inner_outer_algid_mismatch() {
+    use crate::issue::fixtures::build_tbs_raw;
     use crate::test_util::rsa_test_key_a;
     use crate::x509::Certificate;
-    use crate::x509::cert::build_tbs_raw;
     use straumr_crypto::der::algorithm_identifier;
     use straumr_crypto::der::{encode_bit_string, encode_sequence};
     use straumr_crypto::hash::Sha1;
@@ -257,7 +258,7 @@ fn rejects_inner_outer_algid_mismatch() {
         algorithm_oid::SHA1_WITH_RSA,
         straumr_crypto::der::Parameters::Null,
     );
-    let exts = crate::x509::cert::legacy_extensions(true, &[]);
+    let exts = crate::issue::fixtures::legacy_extensions(true, &[]);
     let tbs = build_tbs_raw(
         1,
         &subj.to_der(),
@@ -379,7 +380,7 @@ fn rsa_encryption_ca_issuing_pss_sha384_chain_validates() {
     let int = Certificate::fixture(
         &CertSigner::RsaPss(&ca_key, straumr_crypto::hash::HashId::Sha384),
         &ca_name,
-        crate::x509::Profile::new(
+        crate::issue::Profile::new(
             &int_name,
             &AnyPublicKey::Rsa(int_key.public_key().clone()),
             &validity(),
@@ -392,7 +393,7 @@ fn rsa_encryption_ca_issuing_pss_sha384_chain_validates() {
     let leaf = Certificate::fixture(
         &CertSigner::RsaPss(&int_key, straumr_crypto::hash::HashId::Sha512),
         &int_name,
-        crate::x509::Profile::new(
+        crate::issue::Profile::new(
             &leaf_name,
             &AnyPublicKey::Ecdsa(leaf_key.public_key()),
             &validity(),
@@ -495,7 +496,7 @@ fn pss_restricted_ca_chain_validates_under_modern_policy() {
     let int = Certificate::fixture(
         &ca_signer,
         &ca_name,
-        crate::x509::Profile::new(
+        crate::issue::Profile::new(
             &int_name,
             &int_signer.public_key(),
             &validity(),
@@ -508,7 +509,7 @@ fn pss_restricted_ca_chain_validates_under_modern_policy() {
     let leaf = Certificate::fixture(
         &int_signer,
         &int_name,
-        crate::x509::Profile::new(
+        crate::issue::Profile::new(
             &leaf_name,
             &AnyPublicKey::Ecdsa(leaf_key.public_key()),
             &validity(),
@@ -585,7 +586,7 @@ fn pss_restricted_ca_chain_validates_under_modern_policy() {
     let leaf_v15 = Certificate::fixture(
         &CertSigner::Rsa(&ca_key),
         &ca_name,
-        crate::x509::Profile::new(
+        crate::issue::Profile::new(
             &leaf_name,
             &AnyPublicKey::Ecdsa(leaf_key.public_key()),
             &validity(),
@@ -624,7 +625,7 @@ fn pss_restricted_ca_chain_validates_under_modern_policy() {
     let leaf_direct = Certificate::fixture(
         &ca_signer,
         &ca_name,
-        crate::x509::Profile::new(
+        crate::issue::Profile::new(
             &leaf_name,
             &AnyPublicKey::Ecdsa(leaf_key.public_key()),
             &validity(),
@@ -637,7 +638,7 @@ fn pss_restricted_ca_chain_validates_under_modern_policy() {
     let root_sha384 = Certificate::fixture(
         &ca_signer,
         &ca_name,
-        crate::x509::Profile::new(
+        crate::issue::Profile::new(
             &ca_name,
             &ca_sha384,
             &validity(),

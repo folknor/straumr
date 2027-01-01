@@ -1,6 +1,11 @@
 use super::*;
+use crate::x509::fault::{ConstraintList, ConstraintRule, TextName};
+use crate::x509::{GeneralName, oid};
 use alloc::string::String;
 use alloc::vec;
+use constraints::parse_name_constraints;
+use core::net::IpAddr;
+use policies::{parse_certificate_policies, parse_policy_constraints, parse_policy_mappings};
 
 #[test]
 fn extension_debug_omits_identifier_and_contents() {
@@ -37,7 +42,7 @@ fn builders_refuse_missing_or_conflicting_fields() {
     let any = &PolicyOid::ANY;
     for (result, fault) in [
         (
-            declared_status(false, Some(0))
+            basic::declared_role(false, Some(0))
                 .map(|_| basic_constraints(crate::x509::DeclaredRole::EndEntity)),
             Fault::PathLengthWithoutCa,
         ),
@@ -244,27 +249,6 @@ fn key_usage_decipher_only_uses_second_byte() {
 }
 
 #[test]
-fn extended_key_usage_policy_by_role() {
-    use crate::pki::profile::CaRole::*;
-    let wildcard = ExtendedKeyUsage::Present(vec![KeyPurpose::ANY]);
-    let server = ExtendedKeyUsage::Present(vec![KeyPurpose::SERVER_AUTH]);
-    let responder = ExtendedKeyUsage::Present(vec![KeyPurpose::OCSP_SIGNING]);
-    for (role, purpose, absent, any, server_ok) in [
-        (Anchor, KeyPurpose::SERVER_AUTH, true, true, true),
-        (Intermediate, KeyPurpose::SERVER_AUTH, true, true, true),
-        (Leaf, KeyPurpose::SERVER_AUTH, true, false, true),
-        (Leaf, KeyPurpose::CLIENT_AUTH, true, false, false),
-        (OcspResponder, KeyPurpose::OCSP_SIGNING, false, false, false),
-    ] {
-        let permits = |eku| role.permits_eku(eku, &purpose);
-        assert_eq!(permits(&ExtendedKeyUsage::Absent), absent);
-        assert_eq!(permits(&wildcard), any);
-        assert_eq!(permits(&server), server_ok);
-        assert_eq!(permits(&responder), role == OcspResponder);
-    }
-}
-
-#[test]
 fn extended_key_usage_server_and_client() {
     let ext = extended_key_usage(&[oid::ID_KP_SERVER_AUTH, oid::ID_KP_CLIENT_AUTH]).unwrap();
     assert!(!ext.critical);
@@ -456,7 +440,6 @@ fn key_usage_named_positions() {
 
 #[test]
 fn subtrees_issue_network_prefixes_and_only_uri_hosts() {
-    use crate::x509::{IpSubtree, name_constraints::parse_name_constraints};
     for ip in [IpAddr::from([192, 0, 2, 9]), IpAddr::from([1; 16])] {
         for prefix in 0..=if ip.is_ipv4() { 32 } else { 128 } {
             let network = IpSubtree::new(ip, prefix).unwrap();
@@ -481,7 +464,6 @@ fn subtrees_issue_network_prefixes_and_only_uri_hosts() {
 
 #[test]
 fn uri_names_constrain_only_their_exact_dns_host() {
-    use crate::x509::{HostSubtree, name_constraints::parse_name_constraints};
     let constraint = |uri: &str| {
         name_constraints(ConstraintSet {
             permitted: &[],
@@ -532,5 +514,127 @@ fn a_single_dot_is_an_invalid_dns_base() {
             excluded: &[],
         }),
         Err(ConstraintList::Permitted.breaks(ConstraintRule::InvalidBase))
+    );
+}
+
+#[test]
+fn policy_and_name_builders_round_trip() {
+    use crate::x509::extension::{
+        certificate_policies, name_constraints, policy_constraints, policy_mappings,
+    };
+    let a = PolicyOid::from_static(straumr_crypto::oid!(1, 2, 3));
+    let b = PolicyOid::from_static(straumr_crypto::oid!(1, 2, 4));
+    let policies = certificate_policies(&[&a, &b]).unwrap();
+    assert_eq!(
+        parse_certificate_policies(&policies.value).unwrap(),
+        (vec![a.clone(), b.clone()], Processing::Understood)
+    );
+    let mappings = policy_mappings(&[crate::x509::extension::Mapping {
+        issuer: &a,
+        subject: &b,
+    }])
+    .unwrap();
+    let decoded = parse_policy_mappings(&mappings.value).unwrap();
+    assert_eq!(decoded.len(), 1);
+    assert_eq!((decoded[0].issuer(), decoded[0].subject()), (&a, &b));
+    for fields in [
+        (Some(0), None),
+        (None, Some(128)),
+        (Some(u32::MAX), Some(1)),
+    ] {
+        let limits = policy_constraints(crate::x509::extension::PolicyCounters {
+            require_explicit: fields.0,
+            inhibit_mapping: fields.1,
+        })
+        .unwrap();
+        let read = parse_policy_constraints(&limits.value).unwrap().counters();
+        assert_eq!((read.require_explicit, read.inhibit_mapping), fields);
+    }
+
+    let names = name_constraints(crate::x509::ConstraintSet {
+        permitted: &crate::x509::Subtree::fixture_bases(&[
+            GeneralName::Ip([1, 2, 3, 4].into()),
+            GeneralName::Dns(String::new().into()),
+        ]),
+        excluded: &crate::x509::Subtree::fixture_bases(&[GeneralName::Ip([1; 16].into())]),
+    })
+    .unwrap();
+    let read = parse_name_constraints(&names.value).unwrap();
+    assert_eq!(read.permitted.dns, [DnsSubtree::Any]);
+    assert_eq!(
+        read.permitted.ip,
+        [IpSubtree::new([1, 2, 3, 4].into(), 32).unwrap()]
+    );
+    assert_eq!(
+        read.excluded.ip,
+        [IpSubtree::new([1; 16].into(), 128).unwrap()]
+    );
+}
+
+/// The readers know the rules of the builders, which write none of these.
+#[test]
+fn a_broken_policy_extension_says_what_is_wrong_with_it() {
+    let one = encode_oid(straumr_crypto::oid!(1, 2, 3));
+    let any = encode_oid(oid::ANY_POLICY);
+    let list = |entries: &[Vec<u8>]| encode_sequence(&entries.concat());
+    let nothing = encode_sequence(&[]);
+    // A qualifier that nobody here knows, whose value has a tag number of 31.
+    let qualified = |value: &[u8]| {
+        let qualifier = encode_sequence(&[&one[..], value].concat());
+        list(&[one.clone(), encode_sequence(&qualifier)])
+    };
+    let foreign = qualified(&[0x9f, 0x1f, 1, 0]);
+    let twice = Error::Malformed(Fault::DuplicatePolicy);
+    for (value, error) in [
+        (nothing.clone(), Error::Malformed(Fault::EmptyPolicies)),
+        (list(&[encode_sequence(&one), encode_sequence(&one)]), twice),
+        (
+            list(&[list(&[one.clone(), nothing.clone()])]),
+            Error::Malformed(Fault::EmptyQualifiers),
+        ),
+        // The unknown qualifier hides nothing, in it or behind it.
+        (
+            list(&[qualified(&[])]),
+            Error::Der(straumr_crypto::der::Error::Truncated),
+        ),
+        (
+            list(&[qualified(&[5, 0, 5, 0])]),
+            Error::Der(straumr_crypto::der::Error::TrailingData),
+        ),
+        (list(&[foreign.clone(), encode_sequence(&one)]), twice),
+    ] {
+        let read = parse_certificate_policies(&value);
+        assert_eq!(read.err(), Some(error), "{value:02x?}");
+    }
+    for (entries, noted) in [
+        (
+            vec![foreign.clone(), encode_sequence(&any)],
+            Processing::Unsupported,
+        ),
+        (
+            vec![encode_sequence(&any), foreign],
+            Processing::Unsupported,
+        ),
+        (
+            vec![encode_sequence(&any), encode_sequence(&one)],
+            Processing::Understood,
+        ),
+    ] {
+        let (oids, processing) = parse_certificate_policies(&list(&entries)).unwrap();
+        assert_eq!((oids.len(), processing), (2, noted));
+    }
+    let mapped = |from: &Vec<u8>, to: &Vec<u8>| list(&[list(&[from.clone(), to.clone()])]);
+    for (value, fault) in [
+        (nothing.clone(), Fault::EmptyPolicyMappings),
+        (mapped(&any, &one), Fault::MappedFromAnyPolicy),
+        (mapped(&one, &any), Fault::MappedToAnyPolicy),
+        (mapped(&any, &any), Fault::MappedFromAnyPolicy),
+    ] {
+        let read = parse_policy_mappings(&value);
+        assert_eq!(read.err(), Some(Error::Malformed(fault)), "{value:02x?}");
+    }
+    assert_eq!(
+        parse_policy_constraints(&nothing).err(),
+        Some(Error::Malformed(Fault::EmptyPolicyConstraints))
     );
 }

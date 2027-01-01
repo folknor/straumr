@@ -104,7 +104,7 @@ fn system_extra_roots_are_checked() {
     let issued = Certificate::fixture(
         &CertSigner::Ecdsa(&k),
         &Name::common_name("ca"),
-        Ok(crate::x509::Profile::from_extensions(
+        Ok(crate::issue::Profile::from_extensions(
             &Name::common_name("sub"),
             &CertSigner::Ecdsa(&key()).public_key(),
             &validity(),
@@ -376,7 +376,7 @@ impl Pki {
         let middle = Certificate::fixture(
             &CertSigner::Ecdsa(&ca),
             &Name::common_name(&ca_name),
-            Ok(crate::x509::Profile::from_extensions(
+            Ok(crate::issue::Profile::from_extensions(
                 &Name::common_name(&issuer_name),
                 &CertSigner::Ecdsa(&issuer).public_key(),
                 &validity(),
@@ -402,7 +402,7 @@ impl Pki {
         Certificate::fixture(
             &CertSigner::Ecdsa(&self.issuer),
             &self.middle.subject(),
-            Ok(crate::x509::Profile::from_extensions(
+            Ok(crate::issue::Profile::from_extensions(
                 &Name::common_name("leaf"),
                 &CertSigner::Ecdsa(&key()).public_key(),
                 valid,
@@ -620,7 +620,7 @@ fn system_host_name_with_an_underscore() {
         Certificate::fixture(
             &CertSigner::Ecdsa(&pki.issuer),
             &pki.middle.subject(),
-            Ok(crate::x509::Profile::from_extensions(
+            Ok(crate::issue::Profile::from_extensions(
                 &Name::common_name("leaf"),
                 &CertSigner::Ecdsa(&key()).public_key(),
                 &current(),
@@ -742,7 +742,7 @@ fn response(
     key: &EcdsaPrivateKey,
     good: bool,
 ) -> Vec<u8> {
-    use crate::x509::ResponseData;
+    use crate::issue::fixtures::ResponseData;
     let (now, until) = (*now, Some(Time::utc(2044, 1, 1, 0, 0, 0)));
     let builder = if good {
         ResponseData::good(cert, ca, now, until)
@@ -909,7 +909,8 @@ mod on_windows {
 #[test]
 fn extra_roots_charge_duplicates_before_deduplication() {
     use super::{ExtraRootError, ExtraRootFault, collect_extras};
-    use crate::x509::limits::{EXTRA_ROOTS, ROOT_BUNDLE_BYTES};
+    use crate::roots::limits::ROOT_BUNDLE_BYTES;
+    use crate::system::limits::EXTRA_ROOTS;
     let der = root("extra", &key(), true, Ku::KEY_CERT_SIGN)
         .to_der()
         .to_vec();

@@ -11,12 +11,12 @@ use crate::tls::{
     SigningKey,
 };
 use crate::x509::{
-    CertSigner, Certificate, DistinguishedName, Extension, GeneralName, OcspError, ResponseData,
-    Time, extension,
+    CertSigner, Certificate, DistinguishedName, Extension, GeneralName, OcspError, Time, extension,
 };
 use alloc::{sync::Arc, vec, vec::Vec};
 use straumr_crypto::ec::EcdsaPrivateKey;
 use straumr_crypto::hash::Sha256;
+use straumr_pki::issue::fixtures::ResponseData;
 
 const V13: ProtocolVersion = ProtocolVersion::TLSv1_3;
 
@@ -64,7 +64,7 @@ impl Ca {
         let cert = Certificate::fixture(
             &CertSigner::Ecdsa(&self.key),
             &self.name,
-            Ok(crate::x509::Profile::from_extensions(
+            Ok(straumr_pki::issue::Profile::from_extensions(
                 &dn,
                 &CertSigner::Ecdsa(&key).public_key(),
                 &validity(),
@@ -84,7 +84,7 @@ impl Ca {
         let cert = Certificate::fixture(
             &CertSigner::Ecdsa(&self.key),
             &self.name,
-            crate::x509::Profile::new(
+            straumr_pki::issue::Profile::new(
                 &DistinguishedName::common_name(HOST),
                 &CertSigner::Ecdsa(&key).public_key(),
                 &validity(),
@@ -690,7 +690,7 @@ fn responder(ca: &Ca, name: &str, key: &EcdsaPrivateKey, serial: u64) -> Certifi
     Certificate::fixture(
         &CertSigner::Ecdsa(&ca.key),
         &ca.name,
-        Ok(crate::x509::Profile::from_extensions(
+        Ok(straumr_pki::issue::Profile::from_extensions(
             &DistinguishedName::common_name(name),
             &CertSigner::Ecdsa(key).public_key(),
             &validity(),
@@ -818,9 +818,13 @@ fn a_response_is_judged_by_whoever_it_names() {
     let other = responder(&ca, "somebody", &old_key, 13);
     let der = |cert: &Certificate| cert.to_der().to_vec();
     let mut crls = crate::tls::CrlStore::new();
-    let mut list =
-        crate::x509::CrlFixture::new(&ca.name, 1.into(), now(), Time::utc(2099, 1, 1, 0, 0, 0))
-            .unwrap();
+    let mut list = straumr_pki::issue::fixtures::CrlFixture::new(
+        &ca.name,
+        1.into(),
+        now(),
+        Time::utc(2099, 1, 1, 0, 0, 0),
+    )
+    .unwrap();
     list.revoke(
         crate::x509::SerialNumber::from_magnitude(&[11]),
         now(),
@@ -1057,7 +1061,7 @@ fn a_staple_finds_the_issuer_whose_key_is_spelled_its_way() {
     // response is about both spellings, and its signature is checked once.
     // Identical lists count once, so each needs a number of its own.
     let clean = |number: u64| {
-        let list = crate::x509::CrlFixture::new(
+        let list = straumr_pki::issue::fixtures::CrlFixture::new(
             &root.name,
             number.into(),
             now(),

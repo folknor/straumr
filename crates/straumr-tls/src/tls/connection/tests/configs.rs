@@ -539,8 +539,9 @@ fn a_server_refuses_an_unsuccessful_or_damaged_ocsp_response() {
 /// versions of the server cannot.
 #[test]
 fn an_ocsp_response_is_held_to_the_versions_that_send_it() {
-    use crate::x509::{Certificate, ResponseData};
+    use crate::x509::Certificate;
     use straumr_crypto::der::{encode_octet_string, encode_sequence};
+    use straumr_pki::issue::fixtures::ResponseData;
 
     let own = ServerIdentity::new(ecdsa(CurveId::P384));
     let refused = |size| own.clone().stapled_ocsp_response(vec![0; size]).err();

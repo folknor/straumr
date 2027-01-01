@@ -821,3 +821,44 @@ fn charged_names_follow_the_role_and_mail_selection() {
         }
     }
 }
+
+#[test]
+fn an_excluded_mapped_network_prevents_anchor_admission() {
+    use crate::x509::fault::{ConstraintList, ConstraintRule};
+    use crate::x509::{CertSigner, Extension, extension};
+    use crate::{RootCertStore, StoreError};
+    use straumr_crypto::der::{encode_sequence, encode_tlv};
+
+    let address = core::net::Ipv4Addr::new(10, 0, 0, 0)
+        .to_ipv6_mapped()
+        .octets();
+    let network = [&address[..], &[0xff; 13], &[0; 3]].concat();
+    let subtree = encode_sequence(&encode_tlv(0x87, &network));
+    let excluded = Extension {
+        oid: oid::NAME_CONSTRAINTS.into(),
+        critical: false,
+        value: encode_sequence(&encode_tlv(0xa1, &subtree)),
+    };
+    let ca = extension::basic_constraints(crate::x509::DeclaredRole::Ca { path_len: None });
+    let key = crate::test_util::rsa_test_key_a();
+    let signer = CertSigner::Rsa(&key);
+    let name = DistinguishedName::common_name("mapped");
+    let cert = Certificate::fixture_with_extensions(
+        &signer,
+        &name,
+        &name,
+        &signer.public_key(),
+        &crate::test_dates::validity(),
+        1,
+        &[ca, excluded],
+    );
+    let error = ConstraintList::Excluded.breaks(ConstraintRule::MappedAddress);
+    assert_eq!(cert.name_constraints(), Err(error));
+    assert_eq!(Certificate::from_der((cert.to_der()).to_vec()), Err(error));
+    let mut roots = RootCertStore::new();
+    assert_eq!(
+        roots.add_der(cert.to_der()),
+        Err(StoreError::Certificate(error))
+    );
+    assert!(roots.is_empty());
+}

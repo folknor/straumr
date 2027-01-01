@@ -116,82 +116,6 @@ const HOST_NAME_MISMATCH: EvaluationCode = EvaluationCode(-67602);
 
 // Security.framework's messages are localized. Check the symbols directly
 // against the installed SDK using the declarations shipped with the platform.
-#[cfg(all(test, target_os = "macos"))]
-#[test]
-fn status_codes_match_security_headers() {
-    let sdk = straumr_test_support::HostTool::Xcrun
-        .command()
-        .args(["--sdk", "macosx", "--show-sdk-path"])
-        .output()
-        .unwrap();
-    assert!(sdk.status.success());
-    let root = core::str::from_utf8(&sdk.stdout).unwrap().trim();
-    let framework = std::path::Path::new(root).join("System/Library/Frameworks/Security.framework");
-    let headers = [
-        framework.join("Headers"),
-        framework.join("Versions/A/Headers"),
-    ]
-    .into_iter()
-    .find(|dir| dir.join("SecBase.h").is_file())
-    .unwrap();
-    let read = |name: &str| {
-        let text = std::fs::read_to_string(headers.join(name)).unwrap();
-        text.lines()
-            .map(|line| line.split("//").next().unwrap())
-            .flat_map(str::split_whitespace)
-            .collect::<alloc::string::String>()
-    };
-    let declarations = read("SecBase.h");
-    let decisions = [
-        ("errSecItemNotFound", ITEM_NOT_FOUND as isize),
-        ("errSecNoTrustSettings", NO_TRUST_SETTINGS as isize),
-        ("errSecInternalError", INTERNAL_ERROR.0),
-        ("errSecCertificateExpired", CERTIFICATE_EXPIRED.0),
-        ("errSecCertificateNotValidYet", CERTIFICATE_NOT_VALID_YET.0),
-        ("errSecCertificateRevoked", CERTIFICATE_REVOKED.0),
-        ("errSecNotTrusted", NOT_TRUSTED.0),
-        ("errSecCreateChainFailed", CREATE_CHAIN_FAILED.0),
-        ("errSecHostNameMismatch", HOST_NAME_MISMATCH.0),
-    ];
-    for (symbol, value) in decisions.into_iter().chain(OPERATIONAL.iter().copied()) {
-        // Apple declares this one in base/SecBasePriv.h, outside the public SDK.
-        // The portable operational-failure test pins its numeric classification.
-        if symbol == "errSecInternal" {
-            assert_eq!(value, -26276);
-            continue;
-        }
-        let expected = alloc::format!("{symbol}={value}");
-        assert!(
-            declarations
-                .split_once(&expected)
-                .is_some_and(|(_, rest)| rest.starts_with([',', '}'])),
-            "{expected} missing from SecBase.h"
-        );
-    }
-    // The SDK may spell the subsequent enum values implicitly.
-    let domains = read("SecTrustSettings.h");
-    let (_, members) = domains
-        .split_once("kSecTrustSettingsDomainUser=0,")
-        .unwrap();
-    assert_eq!(USER as u32, 0);
-    let mut members = members.split([',', '}']);
-    for (name, value) in [("Admin", ADMIN), ("System", SYSTEM)] {
-        let member = members.next().unwrap();
-        let symbol = alloc::format!("kSecTrustSettingsDomain{name}");
-        let declared = member.strip_prefix(&symbol).unwrap();
-        let implicit = if name == "Admin" {
-            USER as u32 + 1
-        } else {
-            ADMIN as u32 + 1
-        };
-        assert_eq!(
-            declared
-                .strip_prefix('=')
-                .map_or(implicit, |s| s.parse().unwrap()),
-            value as u32
-        );
-    }
-}
 
 /// Whether a refusal reads as a name mismatch. macOS names the most serious
 /// fault only, so this is a reason to look closer and never one to accept.
@@ -852,6 +776,84 @@ mod tests {
             } else {
                 assert!(matches!(said, Err(VerifierError::Unavailable(_))));
             }
+        }
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    #[test]
+    fn status_codes_match_security_headers() {
+        let sdk = straumr_test_support::HostTool::Xcrun
+            .command()
+            .args(["--sdk", "macosx", "--show-sdk-path"])
+            .output()
+            .unwrap();
+        assert!(sdk.status.success());
+        let root = core::str::from_utf8(&sdk.stdout).unwrap().trim();
+        let framework =
+            std::path::Path::new(root).join("System/Library/Frameworks/Security.framework");
+        let headers = [
+            framework.join("Headers"),
+            framework.join("Versions/A/Headers"),
+        ]
+        .into_iter()
+        .find(|dir| dir.join("SecBase.h").is_file())
+        .unwrap();
+        let read = |name: &str| {
+            let text = std::fs::read_to_string(headers.join(name)).unwrap();
+            text.lines()
+                .map(|line| line.split("//").next().unwrap())
+                .flat_map(str::split_whitespace)
+                .collect::<alloc::string::String>()
+        };
+        let declarations = read("SecBase.h");
+        let decisions = [
+            ("errSecItemNotFound", ITEM_NOT_FOUND as isize),
+            ("errSecNoTrustSettings", NO_TRUST_SETTINGS as isize),
+            ("errSecInternalError", INTERNAL_ERROR.0),
+            ("errSecCertificateExpired", CERTIFICATE_EXPIRED.0),
+            ("errSecCertificateNotValidYet", CERTIFICATE_NOT_VALID_YET.0),
+            ("errSecCertificateRevoked", CERTIFICATE_REVOKED.0),
+            ("errSecNotTrusted", NOT_TRUSTED.0),
+            ("errSecCreateChainFailed", CREATE_CHAIN_FAILED.0),
+            ("errSecHostNameMismatch", HOST_NAME_MISMATCH.0),
+        ];
+        for (symbol, value) in decisions.into_iter().chain(OPERATIONAL.iter().copied()) {
+            // Apple declares this one in base/SecBasePriv.h, outside the public SDK.
+            // The portable operational-failure test pins its numeric classification.
+            if symbol == "errSecInternal" {
+                assert_eq!(value, -26276);
+                continue;
+            }
+            let expected = alloc::format!("{symbol}={value}");
+            assert!(
+                declarations
+                    .split_once(&expected)
+                    .is_some_and(|(_, rest)| rest.starts_with([',', '}'])),
+                "{expected} missing from SecBase.h"
+            );
+        }
+        // The SDK may spell the subsequent enum values implicitly.
+        let domains = read("SecTrustSettings.h");
+        let (_, members) = domains
+            .split_once("kSecTrustSettingsDomainUser=0,")
+            .unwrap();
+        assert_eq!(USER as u32, 0);
+        let mut members = members.split([',', '}']);
+        for (name, value) in [("Admin", ADMIN), ("System", SYSTEM)] {
+            let member = members.next().unwrap();
+            let symbol = alloc::format!("kSecTrustSettingsDomain{name}");
+            let declared = member.strip_prefix(&symbol).unwrap();
+            let implicit = if name == "Admin" {
+                USER as u32 + 1
+            } else {
+                ADMIN as u32 + 1
+            };
+            assert_eq!(
+                declared
+                    .strip_prefix('=')
+                    .map_or(implicit, |s| s.parse().unwrap()),
+                value as u32
+            );
         }
     }
 }

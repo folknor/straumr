@@ -47,7 +47,7 @@ impl Link {
 pub(crate) fn read_chain(chain: &[Vec<u8>]) -> Vec<Result<CertificateRef<'_>, AdmissionError>> {
     chain
         .iter()
-        .map(|der| CertificateRef::identity(der))
+        .map(|der| CertificateRef::with_positive_serial(der))
         .collect()
 }
 

@@ -14,7 +14,7 @@ use crate::pki::profile::ChainPurpose;
 
 struct Names<'a> {
     subject: &'a crate::x509::Name,
-    san: &'a crate::x509::cert::SubjectAltNames<'a>,
+    san: &'a crate::x509::extension::SubjectAltNames<'a>,
     legacy_server: bool,
     candidates: &'a [String],
     fallback: &'a [String],
@@ -51,7 +51,7 @@ impl<'a> Names<'a> {
 /// could end in it as a server, where a common name counts without a subjectAltName.
 pub(crate) fn permits_grant(
     subject: &crate::x509::Name,
-    san: &crate::x509::cert::SubjectAltNames<'_>,
+    san: &crate::x509::extension::SubjectAltNames<'_>,
     server: bool,
     nc: &crate::x509::NameConstraints,
 ) -> bool {
@@ -169,7 +169,7 @@ fn enforce_constraints_on_cert(
     let common_names: Vec<_> = candidates
         .iter()
         .map(String::as_str)
-        .filter_map(|cn| crate::x509::cert::dns_san_name(cn.as_bytes()).ok())
+        .filter_map(|cn| crate::x509::general_name::dns_san_name(cn.as_bytes()).ok())
         .collect();
     let dns = san.dns.iter().copied().chain(common_names.iter().copied());
     // RFC 5280 §4.2.1.10 falls back to all subject emailAddress attributes
@@ -460,7 +460,7 @@ fn uri_excluded_hit(uri: &UriHosts<'_>, base: &HostSubtree) -> bool {
 /// A legacy CN that constraints must cover, never an authenticated identity.
 #[cfg(test)]
 pub(super) fn cn_is_plausible_dns_name(cn: &str) -> bool {
-    crate::x509::cert::dns_san_name(cn.as_bytes()).is_ok()
+    crate::x509::general_name::dns_san_name(cn.as_bytes()).is_ok()
 }
 
 #[cfg(test)]

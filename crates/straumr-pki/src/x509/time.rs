@@ -125,7 +125,7 @@ impl Time {
     }
 
     /// OCSP always requires a four-digit year.
-    pub(super) fn to_generalized_time(self, field: TimeField) -> Result<Vec<u8>, Error> {
+    pub(crate) fn to_generalized_time(self, field: TimeField) -> Result<Vec<u8>, Error> {
         self.encode(field, false)
     }
 

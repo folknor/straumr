@@ -69,9 +69,10 @@ use straumr_crypto::keys::AnyPublicKey;
 use straumr_crypto::mldsa::{ParameterSet, PrivateKey as MlDsaPrivateKey};
 use straumr_crypto::rng::RngCore as _;
 use straumr_crypto::rsa::RsaPrivateKey;
+use straumr_pki::issue::{Issuer, Profile};
 use straumr_pki::x509::{
-    CertSigner, Certificate, DistinguishedName, Extension, GeneralName, Issuer, KeyUsageBits,
-    Profile, Time, Validity, extension, oid,
+    CertSigner, Certificate, DistinguishedName, Extension, GeneralName, KeyUsageBits, Time,
+    Validity, extension, oid,
 };
 
 pub mod web;

@@ -488,7 +488,7 @@ impl CrlStore {
             }
             let invalid = |cause| CrlError::from(der::Error::from(cause));
             let added = block.decoded_len().map_err(invalid).and_then(|len| {
-                budget.admit(len, 0)?;
+                budget.der(len)?;
                 let der = block.decode_as(PemLabel::X509Crl).map_err(invalid)?;
                 self.add_der_with_budget(der, budget)
             });
@@ -525,7 +525,8 @@ pub struct PemBlockIndex(pub usize);
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::x509::{CertSigner, CrlFixture, DistinguishedName, Time};
+    use crate::issue::fixtures::CrlFixture;
+    use crate::x509::{CertSigner, DistinguishedName, Time};
 
     #[test]
     fn add_der_and_lookup_by_issuer() {
@@ -817,17 +818,20 @@ mod tests {
         let bytes = der.len();
         let mut store = CrlStore::new();
         let exact = ParseBudget { bytes, records: 1 };
-        for budget in [
-            ParseBudget { bytes, records: 0 },
-            ParseBudget {
-                bytes: bytes - 1,
-                ..exact
-            },
+        for (budget, limit) in [
+            (
+                ParseBudget { bytes, records: 0 },
+                crate::x509::DocumentLimit::Records(0),
+            ),
+            (
+                ParseBudget {
+                    bytes: bytes - 1,
+                    ..exact
+                },
+                crate::x509::DocumentLimit::DerBytes(bytes - 1),
+            ),
         ] {
-            let cause = CrlError::Invalid(crate::x509::Error::DocumentLimit {
-                bytes: budget.bytes,
-                records: budget.records,
-            });
+            let cause = CrlError::Invalid(crate::x509::Error::DocumentLimit(limit));
             let refused = cause.clone();
             assert_eq!(
                 store.add_der_with_budget(der.to_vec(), budget),

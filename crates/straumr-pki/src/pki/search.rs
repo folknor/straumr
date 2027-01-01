@@ -36,7 +36,7 @@ use super::{
 use crate::model::{CrlRejection, PkiCrl};
 use crate::pki::profile::CaRole;
 pub(crate) use crate::pki::profile::ChainPurpose;
-use crate::x509::cert::{CaConstraints, CertFields, CertificateRef, ValidityCheck};
+use crate::x509::cert::{CaConstraints, CertFields, CertificateRef};
 use crate::{
     pki::Trust,
     signature_registry::{SignaturePolicy, SignatureRefusal},
@@ -790,10 +790,7 @@ impl Verifier<'_> {
     ) -> Result<Candidate<'d>, CertificateReason> {
         let parsed = decode_peer(
             der,
-            crate::x509::cert::PeerRole::Intermediate(
-                self.rules.policy,
-                ValidityCheck::At(self.rules.time),
-            ),
+            PeerRole::Intermediate(self.rules.policy, ValidityCheck::At(self.rules.time)),
         )?;
         self.candidate(parsed, id)
     }

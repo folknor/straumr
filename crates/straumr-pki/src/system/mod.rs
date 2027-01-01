@@ -11,6 +11,7 @@ use std::io;
 
 mod extra;
 mod failure;
+mod limits;
 #[cfg(any(windows, target_os = "macos", test, feature = "test-support"))]
 use extra::Extra;
 use extra::collect_extras;
@@ -24,6 +25,8 @@ mod macos {
     pub(super) mod binding;
     pub(super) mod decision;
 }
+#[cfg(any(windows, target_os = "macos", test, feature = "test-support"))]
+pub(crate) mod partial;
 #[cfg(any(windows, target_os = "macos", test, feature = "test-support"))]
 mod path;
 #[cfg(any(windows, target_os = "macos", test, feature = "test-support"))]

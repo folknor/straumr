@@ -231,7 +231,7 @@ impl Party {
         let der = Certificate::fixture(
             &CertSigner::Ecdsa(issuer.map_or(&key, |i| &i.key)),
             issuer.map_or(&name, |i| &i.name),
-            Ok(crate::x509::Profile::from_extensions(
+            Ok(crate::issue::Profile::from_extensions(
                 &name,
                 &AnyPublicKey::Ecdsa(key.public_key()),
                 &validity(),
@@ -326,7 +326,7 @@ fn a_fault_is_laid_to_the_certificate_it_is_about() {
     let mute = Party::new("mute", P256, None, true, usage);
     let mute_middle = Party::new("mute middle", P256, Some(&root), true, usage);
     for (anchor, issuer, position) in [(&mute, &mute, None), (&root, &mute_middle, Some(2))] {
-        let crl = crate::x509::CrlFixture::new(
+        let crl = crate::issue::fixtures::CrlFixture::new(
             &issuer.name,
             1.into(),
             Time::utc(2025, 1, 1, 0, 0, 0),

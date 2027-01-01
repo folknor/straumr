@@ -8,7 +8,7 @@ macro_rules! field {
     ($name:ident,$borrowed:ident,$doc:literal) => {
         #[doc=$doc]
         #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-        pub struct $name<T>(pub(super) T);
+        pub struct $name<T>(pub(crate) T);
         pub type $borrowed<'a> = $name<&'a [u8]>;
         impl<'a> $name<&'a [u8]> {
             pub fn as_bytes(self) -> &'a [u8] {
@@ -80,7 +80,7 @@ impl<'a> SpkiRef<'a> {
     pub fn key_bits(self) -> &'a [u8] {
         &self.der[self.start..]
     }
-    pub fn fingerprint(self) -> crate::SpkiSha256 {
+    pub fn fingerprint(self) -> crate::fingerprint::SpkiSha256 {
         self.into()
     }
 }

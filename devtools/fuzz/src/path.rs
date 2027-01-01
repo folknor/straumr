@@ -21,13 +21,14 @@ use straumr_crypto::{
 use straumr_fuzz_engine::{Marks, Rng, Seed, Target};
 use straumr_pki::{
     CertificatePolicy, CertificateReason, RootCertStore,
+    issue::{Issuer, Profile},
     x509::extension::{
         basic_constraints, certificate_policies, extended_key_usage, inhibit_any_policy, key_usage,
         name_constraints, policy_constraints, policy_mappings, subject_alt_name,
     },
     x509::{
-        CertSigner, Certificate, DeclaredRole, DistinguishedName, Extension, GeneralName, Issuer,
-        KeyUsageBits, PolicyOid, Profile, SerialNumber, Subtree, oid,
+        CertSigner, Certificate, DeclaredRole, DistinguishedName, Extension, GeneralName,
+        KeyUsageBits, PolicyOid, SerialNumber, Subtree, oid,
     },
 };
 

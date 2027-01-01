@@ -689,19 +689,6 @@ fn check_all(scts: &SctList, verify: impl Fn(&Sct) -> SctVerification) -> Checke
 #[cfg(test)]
 mod tests;
 
-#[test]
-fn debug_omits_payloads() {
-    let item = ListedSct::V1(Sct {
-        log_id: LogId([219; 32]),
-        timestamp: CtTimestamp(42),
-        extensions: alloc::vec![219;4096],
-        signature: alloc::vec![219;4096],
-        scheme: [4, 3],
-    });
-    let text = alloc::format!("{item:?} {item:#?}");
-    assert!(text.len() < 512 && !text.contains("219"));
-}
-
 /// Reconstructed TBSCertificate as signed by a transparency log.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct PrecertTbs(Vec<u8>);

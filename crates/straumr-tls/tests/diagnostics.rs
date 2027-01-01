@@ -6,7 +6,8 @@ use std::sync::{
 };
 use straumr_base::entropy::{EntropySource, OsRng};
 use straumr_crypto::{rng::RngError, rsa::RsaPrivateKey};
-use straumr_pki::x509::{CertSigner, DistinguishedName, Issuer, Profile};
+use straumr_pki::issue::{Issuer, Profile};
+use straumr_pki::x509::{CertSigner, DistinguishedName};
 use straumr_test_support::observed;
 use straumr_tls::model::TlsRole;
 use straumr_tls::telemetry::Event;

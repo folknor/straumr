@@ -1,4 +1,5 @@
 use super::*;
+use crate::issue::fixtures::{build_tbs_raw, legacy_extensions};
 use crate::pki::test_support::*;
 use crate::refusal::expect::*;
 use crate::test_util::{rsa_test_key_a, rsa_test_key_b};
@@ -9,6 +10,7 @@ use straumr_crypto::der::Oid;
 use straumr_test_support::from_hex_vec;
 
 mod anchors;
+mod mldsa;
 mod signatures;
 
 #[test]
@@ -39,7 +41,6 @@ fn rfc8448_self_signed_anchor() {
 /// not, which is found before anybody asks what the policy thinks of its key.
 #[test]
 fn a_serial_of_zero_is_for_anchors_only() {
-    use crate::x509::cert::{build_tbs_raw, legacy_extensions};
     use straumr_crypto::der::{algorithm_identifier, encode_bit_string, encode_sequence};
     use straumr_crypto::hash::Sha256;
     let key = rsa_test_key_a();
@@ -51,7 +52,7 @@ fn a_serial_of_zero_is_for_anchors_only() {
     let leaf = Certificate::fixture(
         &crate::x509::CertSigner::Rsa(&key),
         &name,
-        crate::x509::Profile::new(
+        crate::issue::Profile::new(
             &DistinguishedName::common_name("leaf.example"),
             &straumr_crypto::keys::AnyPublicKey::Rsa((rsa_test_key_b().public_key()).clone()),
             &validity(),
@@ -143,7 +144,7 @@ fn two_cert_chain_to_root() {
     let leaf = Certificate::fixture(
         &crate::x509::CertSigner::Rsa(&ca_key),
         &ca_name,
-        crate::x509::Profile::new(
+        crate::issue::Profile::new(
             &leaf_name,
             &straumr_crypto::keys::AnyPublicKey::Rsa((leaf_key.public_key()).clone()),
             &validity(),
@@ -239,7 +240,7 @@ fn platform_and_builtin_leaf_profiles_agree() {
         let leaf = Certificate::fixture(
             &signer,
             &issuer,
-            Ok(crate::x509::Profile::from_extensions(
+            Ok(crate::issue::Profile::from_extensions(
                 &subject,
                 &AnyPublicKey::Rsa(key.public_key().clone()),
                 &validity(),
@@ -311,7 +312,7 @@ fn external_leaf_pin_and_ca_leaf_require_the_exact_fingerprint() {
             Certificate::fixture(
                 &signer,
                 issuer,
-                Ok(crate::x509::Profile::from_extensions(
+                Ok(crate::issue::Profile::from_extensions(
                     &name,
                     &signer.public_key(),
                     &validity(),
@@ -380,11 +381,7 @@ fn external_leaf_pin_and_ca_leaf_require_the_exact_fingerprint() {
 /// to that issuer is another matter, and only a certificate that says CA has none.
 #[test]
 fn an_issuing_certificate_of_another_issuer_is_no_pin() {
-    use crate::x509::{
-        CertSigner,
-        cert::{build_tbs_raw, legacy_extensions},
-        extension::*,
-    };
+    use crate::x509::{CertSigner, extension::*};
     use straumr_crypto::der::{Reader, encode_bit_string, encode_sequence};
 
     let (above, own) = (rsa_test_key_a(), rsa_test_key_b());
@@ -394,7 +391,7 @@ fn an_issuing_certificate_of_another_issuer_is_no_pin() {
         Certificate::fixture(
             signer,
             issuer.unwrap_or(&subject),
-            Ok(crate::x509::Profile::from_extensions(
+            Ok(crate::issue::Profile::from_extensions(
                 &subject,
                 &own.public_key(),
                 &validity(),
@@ -451,7 +448,7 @@ fn an_issuing_certificate_of_another_issuer_is_no_pin() {
     let child = Certificate::fixture(
         &own,
         &subject,
-        Ok(crate::x509::Profile::from_extensions(
+        Ok(crate::issue::Profile::from_extensions(
             &below,
             &above.public_key(),
             &validity(),
@@ -596,7 +593,7 @@ fn rejects_broken_signature() {
     let bogus = Certificate::fixture(
         &crate::x509::CertSigner::Rsa(&leaf_key),
         &ca_name,
-        crate::x509::Profile::new(
+        crate::issue::Profile::new(
             &leaf_name,
             &straumr_crypto::keys::AnyPublicKey::Rsa((leaf_key.public_key()).clone()),
             &validity(),
@@ -650,7 +647,7 @@ fn rejects_non_ca_as_intermediate() {
     let bad_int = Certificate::fixture(
         &crate::x509::CertSigner::Rsa(&ca_key),
         &ca_name,
-        crate::x509::Profile::new(
+        crate::issue::Profile::new(
             &DistinguishedName::common_name("fake-intermediate"),
             &straumr_crypto::keys::AnyPublicKey::Rsa((leaf_key.public_key()).clone()),
             &validity(),
@@ -663,7 +660,7 @@ fn rejects_non_ca_as_intermediate() {
     let leaf = Certificate::fixture(
         &crate::x509::CertSigner::Rsa(&leaf_key),
         &DistinguishedName::common_name("fake-intermediate"),
-        crate::x509::Profile::new(
+        crate::issue::Profile::new(
             &leaf_name,
             &straumr_crypto::keys::AnyPublicKey::Rsa((leaf_key.public_key()).clone()),
             &validity(),
@@ -789,7 +786,7 @@ fn build_chain_with_int_eku(
     let int = Certificate::fixture(
         &root_signer,
         &root_name,
-        Ok(crate::x509::Profile::from_extensions(
+        Ok(crate::issue::Profile::from_extensions(
             &int_name,
             &int_pub,
             &validity(),
@@ -802,7 +799,7 @@ fn build_chain_with_int_eku(
     let leaf = Certificate::fixture(
         &int_signer,
         &int_name,
-        Ok(crate::x509::Profile::from_extensions(
+        Ok(crate::issue::Profile::from_extensions(
             &leaf_name,
             &straumr_crypto::keys::AnyPublicKey::Ecdsa(leaf_key.public_key()),
             &validity(),
@@ -967,10 +964,7 @@ fn distrust_ec_key_in_either_point_encoding() {
         );
     }
     // The reverse direction, with a valid compressed self-signed leaf.
-    use crate::x509::{
-        CertSigner,
-        cert::{build_tbs_raw, legacy_extensions},
-    };
+    use crate::x509::CertSigner;
     use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
     let mut rng = crate::test_util::drbg(b"compressed", b"n");
     let key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
@@ -1058,7 +1052,7 @@ fn distrust_cert_fingerprint_applies_to_a_root_in_the_store() {
     let int = Certificate::fixture(
         &root_signer,
         &root_name,
-        Ok(crate::x509::Profile::from_extensions(
+        Ok(crate::issue::Profile::from_extensions(
             &int_name,
             &straumr_crypto::keys::AnyPublicKey::Ecdsa(int_key.public_key()),
             &validity(),
@@ -1070,7 +1064,7 @@ fn distrust_cert_fingerprint_applies_to_a_root_in_the_store() {
     let leaf = Certificate::fixture(
         &int_signer,
         &int_name,
-        Ok(crate::x509::Profile::from_extensions(
+        Ok(crate::issue::Profile::from_extensions(
             &DistinguishedName::common_name("distrust-leaf"),
             &straumr_crypto::keys::AnyPublicKey::Ecdsa(leaf_key.public_key()),
             &validity(),

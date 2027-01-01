@@ -827,10 +827,9 @@ fn a_verifier_that_gives_up_needs_a_row() {
             true,
         ),
         (
-            CertificateReason::Malformed(Some(Error::DocumentLimit {
-                bytes: 1,
-                records: 1,
-            })),
+            CertificateReason::Malformed(Some(Error::DocumentLimit(
+                straumr_pki::x509::DocumentLimit::DerBytes(1),
+            ))),
             true,
         ),
         (CertificateReason::PathDepth, true),
@@ -939,4 +938,4 @@ fn a_row_goes_with_the_text_of_its_case() {
     assert!(!reads_again(&text, &no_exceptions()));
 }
 
-use straumr_pki::x509::{Issuer, Profile};
+use straumr_pki::issue::{Issuer, Profile};

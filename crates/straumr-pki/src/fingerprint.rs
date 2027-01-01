@@ -106,15 +106,20 @@ impl SpkiSha256 {
 }
 
 #[cfg(test)]
-#[test]
-fn fingerprint_hex() {
-    use alloc::string::ToString;
-    let hex = "aB".repeat(32);
-    assert_eq!(hex.parse::<CertSha256>(), Ok(CertSha256([0xab; 32])));
-    assert_eq!(SpkiSha256([0xab; 32]).to_string(), hex.to_lowercase());
-    assert!(hex[..62].parse::<CertSha256>().is_err());
-    assert_eq!(
-        "gg".repeat(32).parse::<SpkiSha256>(),
-        Err(InvalidFingerprint)
-    );
+mod tests {
+    use super::*;
+
+    #[cfg(test)]
+    #[test]
+    fn fingerprint_hex() {
+        use alloc::string::ToString;
+        let hex = "aB".repeat(32);
+        assert_eq!(hex.parse::<CertSha256>(), Ok(CertSha256([0xab; 32])));
+        assert_eq!(SpkiSha256([0xab; 32]).to_string(), hex.to_lowercase());
+        assert!(hex[..62].parse::<CertSha256>().is_err());
+        assert_eq!(
+            "gg".repeat(32).parse::<SpkiSha256>(),
+            Err(InvalidFingerprint)
+        );
+    }
 }

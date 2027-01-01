@@ -60,7 +60,7 @@ fn build_propagation_chain(
     let sub1 = Certificate::fixture(
         &root_signer,
         &root_name,
-        Ok(crate::x509::Profile::from_extensions(
+        Ok(crate::issue::Profile::from_extensions(
             &sub1_name,
             &sub1_pub,
             &validity(),
@@ -86,7 +86,7 @@ fn build_propagation_chain(
     let sub2 = Certificate::fixture(
         &sub1_signer,
         &sub1_name,
-        Ok(crate::x509::Profile::from_extensions(
+        Ok(crate::issue::Profile::from_extensions(
             &sub2_name,
             &sub2_pub,
             &validity(),
@@ -105,7 +105,7 @@ fn build_propagation_chain(
     let leaf = Certificate::fixture(
         &sub2_signer,
         &sub2_name,
-        Ok(crate::x509::Profile::from_extensions(
+        Ok(crate::issue::Profile::from_extensions(
             &leaf_name,
             &leaf_pub,
             &validity(),
@@ -260,7 +260,7 @@ fn build_anchor_nc_chain(
     let int = Certificate::fixture(
         &root_signer,
         &root_name,
-        Ok(crate::x509::Profile::from_extensions(
+        Ok(crate::issue::Profile::from_extensions(
             &int_name,
             &int_pub,
             &validity(),
@@ -278,7 +278,7 @@ fn build_anchor_nc_chain(
     let leaf = Certificate::fixture(
         &int_signer,
         &int_name,
-        Ok(crate::x509::Profile::from_extensions(
+        Ok(crate::issue::Profile::from_extensions(
             &leaf_name,
             &leaf_pub,
             &validity(),
@@ -579,7 +579,7 @@ fn nc_self_issued_intermediate_is_skipped() {
     let int = Certificate::fixture(
         &root_signer,
         &root_name,
-        Ok(crate::x509::Profile::from_extensions(
+        Ok(crate::issue::Profile::from_extensions(
             &int_name,
             &straumr_crypto::keys::AnyPublicKey::Ecdsa(int_key.public_key()),
             &validity(),
@@ -593,7 +593,7 @@ fn nc_self_issued_intermediate_is_skipped() {
     let int2 = Certificate::fixture(
         &int_signer,
         &int_name,
-        Ok(crate::x509::Profile::from_extensions(
+        Ok(crate::issue::Profile::from_extensions(
             &int_name,
             &straumr_crypto::keys::AnyPublicKey::Ecdsa(int2_key.public_key()),
             &validity(),
@@ -605,7 +605,7 @@ fn nc_self_issued_intermediate_is_skipped() {
     let leaf = Certificate::fixture(
         &int2_signer,
         &int_name,
-        Ok(crate::x509::Profile::from_extensions(
+        Ok(crate::issue::Profile::from_extensions(
             &DistinguishedName::common_name("host.corp.example"),
             &straumr_crypto::keys::AnyPublicKey::Ecdsa(leaf_key.public_key()),
             &validity(),
@@ -640,7 +640,7 @@ fn nc_self_issued_intermediate_is_skipped() {
     let bad_leaf = Certificate::fixture(
         &int2_signer,
         &int_name,
-        Ok(crate::x509::Profile::from_extensions(
+        Ok(crate::issue::Profile::from_extensions(
             &DistinguishedName::common_name("host.other.example"),
             &straumr_crypto::keys::AnyPublicKey::Ecdsa(leaf_key.public_key()),
             &validity(),
@@ -702,7 +702,7 @@ fn rollover_and_alternate_issuers_keep_independent_path_state() {
     let upper = Certificate::fixture(
         &root,
         &root_name,
-        Ok(crate::x509::Profile::from_extensions(
+        Ok(crate::issue::Profile::from_extensions(
             &ca,
             &old.public_key(),
             &validity(),
@@ -726,7 +726,7 @@ fn rollover_and_alternate_issuers_keep_independent_path_state() {
         Certificate::fixture(
             &old,
             &ca,
-            Ok(crate::x509::Profile::from_extensions(
+            Ok(crate::issue::Profile::from_extensions(
                 subject,
                 &new.public_key(),
                 &validity(),
@@ -755,7 +755,7 @@ fn rollover_and_alternate_issuers_keep_independent_path_state() {
         Certificate::fixture(
             &new,
             issuer,
-            Ok(crate::x509::Profile::from_extensions(
+            Ok(crate::issue::Profile::from_extensions(
                 &DistinguishedName::common_name("host.example"),
                 &CertSigner::Ecdsa(&host).public_key(),
                 &validity(),

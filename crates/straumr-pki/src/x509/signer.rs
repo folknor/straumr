@@ -21,7 +21,7 @@ use straumr_crypto::rsa::RsaPrivateKey;
 
 /// Issuance (including external signers) supports a subset of the
 /// algorithms accepted for inspection and verification.
-pub(super) fn check_issuance(algorithm: SignatureAlgorithm) -> Result<(), Error> {
+pub(crate) fn check_issuance(algorithm: SignatureAlgorithm) -> Result<(), Error> {
     use SignatureAlgorithm::*;
     match algorithm {
         RsaPkcs1(_) | Ecdsa(_) | MlDsa(_) => Ok(()),
@@ -52,7 +52,8 @@ pub(super) fn check_issuance(algorithm: SignatureAlgorithm) -> Result<(), Error>
 /// ```
 /// use straumr_base::entropy::EntropySource;
 /// use straumr_crypto::ec::{EcdsaPrivateKey, CurveId};
-/// use straumr_pki::x509::{CertSigner, Certificate, DeclaredRole, DistinguishedName, Error, Issuer, Profile, IssueError, Validity};
+/// use straumr_pki::issue::{IssueError, Issuer, Profile};
+/// use straumr_pki::x509::{CertSigner, Certificate, DeclaredRole, DistinguishedName, Error, Validity};
 ///
 /// fn root(mut source: &dyn EntropySource, validity: &Validity) -> Result<Certificate, IssueError> {
 ///     let key = EcdsaPrivateKey::try_generate(CurveId::P384, &mut source)
@@ -92,7 +93,7 @@ pub enum CertSigner<'a> {
 }
 
 /// Borrows a key to issue certificates, CRLs and OCSP responses with, e.g. via
-/// [`super::Issuer::self_signed`].
+/// [`crate::issue::Issuer::self_signed`].
 ///
 /// The kinds that sign (RSA, ECDSA, ML-DSA) map directly. X25519 agrees on keys and signs
 /// nothing, which is [`Error::UnsupportedAlgorithm`].
@@ -114,7 +115,7 @@ impl<'a> TryFrom<&'a AnyPrivateKey> for CertSigner<'a> {
 impl CertSigner<'_> {
     const PKCS1_HASH: HashId = HashId::Sha256;
 
-    /// The algorithm that this signs with, to [`prepare`](super::Issuer::prepare) a
+    /// The algorithm that this signs with, to [`prepare`](crate::issue::Issuer::prepare) a
     /// document for [`sign_with_rng`](Self::sign_with_rng).
     pub fn algorithm(&self) -> SignatureAlgorithm {
         match self {
@@ -153,7 +154,7 @@ impl CertSigner<'_> {
         self.sign_as(self.algorithm(), tbs, rng)
     }
 
-    pub(super) fn sign_as(
+    pub(crate) fn sign_as(
         &self,
         algorithm: SignatureAlgorithm,
         tbs: &[u8],
@@ -257,10 +258,8 @@ mod tests {
         let rsa = crate::test_util::rsa_test_key_a();
         let ec = crate::test_util::p384_key(b"source");
         let ml = PrivateKey::from_seed(ParameterSet::MlDsa44, &[7; 32]);
-        use crate::x509::{
-            Certificate, CertificationRequest, CrlError, CrlFixture, DistinguishedName,
-            ResponseData,
-        };
+        use crate::issue::fixtures::{CrlFixture, ResponseData};
+        use crate::x509::{Certificate, CertificationRequest, CrlError, DistinguishedName};
         let name = DistinguishedName::common_name("source");
         let validity = crate::test_dates::validity();
         let signer = CertSigner::Rsa(&rsa);
@@ -271,7 +270,7 @@ mod tests {
             Certificate::fixture_tbs(
                 algorithm,
                 &name,
-                Ok(crate::x509::Profile::from_extensions(
+                Ok(crate::issue::Profile::from_extensions(
                     &name,
                     &public,
                     &validity,
@@ -412,19 +411,19 @@ mod tests {
             .unwrap();
         }
     }
-}
 
-#[test]
-fn verification_profiles_do_not_expand_issuance() {
-    use SignatureAlgorithm::*;
-    use straumr_crypto::rsa::PssParams;
-    for algorithm in [
-        Pkcs1Sha1,
-        PssShake128,
-        PssShake256,
-        Pss(PssParams::new(HashId::Sha256, HashId::Sha384, 32)),
-        Pss(PssParams::new(HashId::Sha256, HashId::Sha256, 0)),
-    ] {
-        assert_eq!(check_issuance(algorithm), Err(Error::UnsupportedAlgorithm));
+    #[test]
+    fn verification_profiles_do_not_expand_issuance() {
+        use SignatureAlgorithm::*;
+        use straumr_crypto::rsa::PssParams;
+        for algorithm in [
+            Pkcs1Sha1,
+            PssShake128,
+            PssShake256,
+            Pss(PssParams::new(HashId::Sha256, HashId::Sha384, 32)),
+            Pss(PssParams::new(HashId::Sha256, HashId::Sha256, 0)),
+        ] {
+            assert_eq!(check_issuance(algorithm), Err(Error::UnsupportedAlgorithm));
+        }
     }
 }

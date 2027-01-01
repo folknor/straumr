@@ -309,4 +309,4 @@ fn a_level_ends_with_what_ran_under_it() {
     assert_eq!(suites_offered(), before);
 }
 
-use straumr_pki::x509::{Issuer, Profile};
+use straumr_pki::issue::{Issuer, Profile};

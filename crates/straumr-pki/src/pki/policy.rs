@@ -17,8 +17,8 @@
 use super::error::CertificateReason;
 use crate::x509::{
     PolicyOid,
-    cert::{Policies, PolicyLimits},
     extension::PolicyMapping,
+    extension::{Policies, PolicyLimits},
 };
 use alloc::{collections::BTreeSet, vec::Vec};
 

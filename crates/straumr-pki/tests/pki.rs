@@ -12,12 +12,12 @@ use straumr_crypto::{
     jose::{Ps256Signer, Ps256Verifier},
     keys::AnyPublicKey,
 };
+use straumr_pki::issue::{Issuer, Profile};
 use straumr_pki::{
     CertificatePolicy, CertificateReason, NameForm, ReferenceName, RootCertStore, x509::CertSigner,
     x509::Certificate, x509::DistinguishedName as Name, x509::Extension, x509::GeneralName as San,
     x509::KeyUsageBit, x509::KeyUsageBits as Ku, x509::Time, x509::extension::*, x509::oid,
 };
-use straumr_pki::{x509::Issuer, x509::Profile};
 
 fn validity() -> straumr_pki::x509::Validity {
     let dates = straumr_test_support::FIXTURE;

@@ -355,7 +355,7 @@ fn build_chain_with_nc(
     let int = Certificate::fixture(
         &root_signer,
         &root_name,
-        Ok(crate::x509::Profile::from_extensions(
+        Ok(crate::issue::Profile::from_extensions(
             &int_name,
             &int_pub,
             &validity(),
@@ -383,7 +383,7 @@ fn build_chain_with_nc(
     let leaf = Certificate::fixture(
         &int_signer,
         &int_name,
-        Ok(crate::x509::Profile::from_extensions(
+        Ok(crate::issue::Profile::from_extensions(
             &leaf_name,
             &leaf_pub,
             &validity(),

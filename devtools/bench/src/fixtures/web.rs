@@ -42,8 +42,9 @@ use straumr_crypto::hash::Sha256;
 use straumr_crypto::keys::pbes2::{self, CipherChoice, Pbes2Params, Prf};
 use straumr_crypto::rng::RngCore as _;
 use straumr_crypto::rsa::RsaPrivateKey;
+use straumr_pki::issue::Issuer;
 use straumr_pki::x509::{
-    Certificate, DistinguishedName, Extension, GeneralName, Issuer, KeyUsageBits, OcspCertStatus,
+    Certificate, DistinguishedName, Extension, GeneralName, KeyUsageBits, OcspCertStatus,
     PolicyOid, RevocationReason, Time, Validity, extension, oid,
 };
 

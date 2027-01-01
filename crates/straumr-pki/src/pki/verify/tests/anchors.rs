@@ -19,7 +19,7 @@ fn anchors_at_first_trusted_ca_ignoring_cross_signed_tail() {
     let transit = Certificate::fixture(
         &crate::x509::CertSigner::Rsa(&root_key),
         &root_name,
-        crate::x509::Profile::new(
+        crate::issue::Profile::new(
             &transit_name,
             &straumr_crypto::keys::AnyPublicKey::Rsa((other_key.public_key()).clone()),
             &validity(),
@@ -34,7 +34,7 @@ fn anchors_at_first_trusted_ca_ignoring_cross_signed_tail() {
     let leaf = Certificate::fixture(
         &crate::x509::CertSigner::Rsa(&other_key),
         &transit_name,
-        crate::x509::Profile::new(
+        crate::issue::Profile::new(
             &leaf_name,
             &straumr_crypto::keys::AnyPublicKey::Rsa((other_key.public_key()).clone()),
             &validity(),
@@ -50,7 +50,7 @@ fn anchors_at_first_trusted_ca_ignoring_cross_signed_tail() {
     let cross_root = Certificate::fixture(
         &crate::x509::CertSigner::Rsa(&other_key),
         &other_ca_name,
-        crate::x509::Profile::new(
+        crate::issue::Profile::new(
             &root_name,
             &straumr_crypto::keys::AnyPublicKey::Rsa((root_key.public_key()).clone()),
             &validity(),
@@ -111,7 +111,7 @@ fn ignores_expired_root_supplied_above_anchor() {
     let intermediate = Certificate::fixture(
         &crate::x509::CertSigner::Rsa(&root_key),
         &root_name,
-        crate::x509::Profile::new(
+        crate::issue::Profile::new(
             &int_name,
             &straumr_crypto::keys::AnyPublicKey::Rsa((int_key.public_key()).clone()),
             &validity(),
@@ -124,7 +124,7 @@ fn ignores_expired_root_supplied_above_anchor() {
     let leaf = Certificate::fixture(
         &crate::x509::CertSigner::Rsa(&int_key),
         &int_name,
-        crate::x509::Profile::new(
+        crate::issue::Profile::new(
             &leaf_name,
             &straumr_crypto::keys::AnyPublicKey::Rsa((int_key.public_key()).clone()),
             &validity(),
@@ -207,7 +207,7 @@ fn anchors_at_trusted_intermediate() {
     let intermediate = Certificate::fixture(
         &crate::x509::CertSigner::Rsa(&root_key),
         &root_name,
-        crate::x509::Profile::new(
+        crate::issue::Profile::new(
             &int_name,
             &straumr_crypto::keys::AnyPublicKey::Rsa((int_key.public_key()).clone()),
             &validity(),
@@ -220,7 +220,7 @@ fn anchors_at_trusted_intermediate() {
     let leaf = Certificate::fixture(
         &crate::x509::CertSigner::Rsa(&int_key),
         &int_name,
-        crate::x509::Profile::new(
+        crate::issue::Profile::new(
             &leaf_name,
             &straumr_crypto::keys::AnyPublicKey::Rsa((int_key.public_key()).clone()),
             &validity(),
@@ -285,7 +285,7 @@ fn anchor_self_constraints_are_honoured() {
         let int = Certificate::fixture(
             &root_signer,
             &root_name,
-            Ok(crate::x509::Profile::from_extensions(
+            Ok(crate::issue::Profile::from_extensions(
                 &int_name,
                 &straumr_crypto::keys::AnyPublicKey::Ecdsa(int_key.public_key()),
                 &validity(),
@@ -307,7 +307,7 @@ fn anchor_self_constraints_are_honoured() {
         let deep = Certificate::fixture(
             &int_signer,
             &int_name,
-            Ok(crate::x509::Profile::from_extensions(
+            Ok(crate::issue::Profile::from_extensions(
                 &DistinguishedName::common_name("leaf.example"),
                 &leaf_pub,
                 &validity(),
@@ -319,7 +319,7 @@ fn anchor_self_constraints_are_honoured() {
         let direct = Certificate::fixture(
             &root_signer,
             &root_name,
-            Ok(crate::x509::Profile::from_extensions(
+            Ok(crate::issue::Profile::from_extensions(
                 &DistinguishedName::common_name("leaf.example"),
                 &leaf_pub,
                 &validity(),
@@ -464,7 +464,7 @@ fn non_ca_anchor_cannot_issue_other_certificates() {
         Certificate::fixture(
             &pinned_signer,
             &pinned_name,
-            Ok(crate::x509::Profile::from_extensions(
+            Ok(crate::issue::Profile::from_extensions(
                 &DistinguishedName::common_name(subject),
                 key,
                 &validity(),
@@ -487,7 +487,7 @@ fn non_ca_anchor_cannot_issue_other_certificates() {
     let deep = Certificate::fixture(
         &CertSigner::Ecdsa(&other_key),
         &DistinguishedName::common_name("sub-ca"),
-        Ok(crate::x509::Profile::from_extensions(
+        Ok(crate::issue::Profile::from_extensions(
             &DistinguishedName::common_name("deep.example"),
             &pinned_pub,
             &validity(),
@@ -863,7 +863,7 @@ fn v3_anchor_without_basic_constraints_is_a_pin() {
     let victim = Certificate::fixture(
         &pinned_signer,
         &pinned_name,
-        Ok(crate::x509::Profile::from_extensions(
+        Ok(crate::issue::Profile::from_extensions(
             &DistinguishedName::common_name("victim.example"),
             &other_pub,
             &validity(),

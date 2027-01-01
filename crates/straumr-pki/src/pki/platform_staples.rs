@@ -128,10 +128,15 @@ fn of_check(error: &OcspCheckError) -> Result<StapleRejection, Fault> {
     })
 }
 
-#[test]
-fn exhaustion_is_never_an_algorithm_skip() {
-    assert_eq!(
-        of_check(&OcspCheckError::SignatureLimit),
-        Err(CertificateReason::Limit(PathLimit::Signatures).into())
-    );
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exhaustion_is_never_an_algorithm_skip() {
+        assert_eq!(
+            of_check(&OcspCheckError::SignatureLimit),
+            Err(CertificateReason::Limit(PathLimit::Signatures).into())
+        );
+    }
 }

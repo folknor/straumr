@@ -12,7 +12,7 @@ use straumr_crypto::signature::Signature;
 
 /// The three common DER fields before the enclosing SEQUENCE.
 /// OCSP may append certificates after the signature.
-pub(super) fn signed_fields(
+pub(crate) fn signed_fields(
     mut tbs: alloc::vec::Vec<u8>,
     algorithm: &[u8],
     signature: &[u8],
@@ -79,7 +79,7 @@ impl<'a> Envelope<'a> {
     }
 
     /// RFC 5280 requires equality including the parameters in both signed structures.
-    pub(super) fn agrees(inner: AlgorithmIdentifier<'_>, outer: AlgorithmIdentifier<'_>) -> bool {
+    pub(crate) fn agrees(inner: AlgorithmIdentifier<'_>, outer: AlgorithmIdentifier<'_>) -> bool {
         inner == outer
     }
 
@@ -179,11 +179,6 @@ impl KeptEnvelope {
                 .map(SignatureAlgorithmIdentifier::keep)
                 .map_err(|error| (envelope.algorithm.oid().into(), error)),
         }
-    }
-
-    #[cfg(test)]
-    pub(super) fn tbs(&self) -> &[u8] {
-        &self.der[self.tbs.clone()]
     }
 
     pub(crate) fn algorithm_oid(&self) -> Oid<'_> {

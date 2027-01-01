@@ -699,7 +699,7 @@ fn what_a_peer_presented_is_reported_only_after_completion() {
     let ca = CaFixture::new(b"report-ca");
     let (server_leaf, server_key) = ca.issue(b"report-server", HOST, 2, &validity());
     let (client_leaf, client_key) = ca.issue(b"report-client", "client.example", 3, &validity());
-    let staple = crate::x509::ResponseData::good(
+    let staple = straumr_pki::issue::fixtures::ResponseData::good(
         &Certificate::from_der(server_leaf.clone()).unwrap(),
         &Certificate::from_der(ca.ca_der.clone()).unwrap(),
         now(),

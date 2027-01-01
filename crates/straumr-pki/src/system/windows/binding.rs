@@ -28,7 +28,7 @@ use windows_sys::Win32::{Foundation as error, Security::Cryptography::*};
     reason = "the assertion checks it at compile time"
 )]
 const REVOCATION_MILLIS: u32 = {
-    let fetch = crate::x509::limits::REVOCATION_FETCH;
+    let fetch = crate::system::limits::REVOCATION_FETCH;
     let millis = fetch.as_millis();
     assert!(fetch.as_nanos() == millis * 1_000_000);
     // Zero is the default of Windows.

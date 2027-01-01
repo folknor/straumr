@@ -85,7 +85,7 @@ impl<'a> RootInput<'a> {
         inspect: impl FnOnce(&CertificateRef<'_>) -> Result<T, E>,
     ) -> Result<(TrustAnchor, T), E> {
         use crate::x509::cert::AdmissionError;
-        let parsed = CertificateRef::anchor(self.der).map_err(|error| match error {
+        let parsed = CertificateRef::with_any_serial(self.der).map_err(|error| match error {
             AdmissionError::Forbidden(bit) => StoreError::ForbiddenKeyUsage(bit),
             error => StoreError::Certificate(error.x509()),
         })?;
@@ -421,7 +421,7 @@ mod tests {
             let between = Certificate::fixture(
                 &ca,
                 &named("root"),
-                Ok(crate::x509::Profile::from_extensions(
+                Ok(crate::issue::Profile::from_extensions(
                     &named("middle"),
                     &middle.public_key(),
                     &valid,
@@ -439,7 +439,7 @@ mod tests {
                 let leaf = Certificate::fixture(
                     signer,
                     &named(issuer),
-                    Ok(crate::x509::Profile::from_extensions(
+                    Ok(crate::issue::Profile::from_extensions(
                         &named("leaf"),
                         &leaf_key,
                         &valid,
@@ -578,5 +578,21 @@ mod tests {
         damaged.push(0);
         let refused = || store.clone().add_der(&damaged).unwrap_err();
         assert_eq!(refused(), refused());
+    }
+
+    /// The limit holds on every way to a certificate, and comes before anything is read.
+    #[test]
+    fn a_certificate_above_the_limit_is_no_anchor() {
+        use crate::x509::{CertificateRef, DocumentLimit, Error, ParseBudget};
+        let most = ParseBudget::STANDARD.bytes;
+        let der = alloc::vec![0; most + 1];
+        let refused = Error::DocumentLimit(DocumentLimit::DerBytes(most));
+        let mut roots = RootCertStore::new();
+        assert_eq!(
+            roots.add_der(&der[..]),
+            Err(StoreError::Certificate(refused))
+        );
+        assert_eq!(CertificateRef::read(&der).err(), Some(refused));
+        assert_eq!(Certificate::from_der(der).err(), Some(refused));
     }
 }

@@ -253,7 +253,7 @@ impl CaFixture {
         Certificate::fixture(
             &CertSigner::Ecdsa(&self.ca_key),
             &self.ca_name,
-            crate::x509::Profile::new(
+            straumr_pki::issue::Profile::new(
                 &DistinguishedName::common_name(name),
                 key,
                 validity,
@@ -279,7 +279,7 @@ impl CaFixture {
     }
 
     pub(super) fn crl_der_revoking(&self, serial: u8) -> Vec<u8> {
-        let mut b = crate::x509::CrlFixture::new(
+        let mut b = straumr_pki::issue::fixtures::CrlFixture::new(
             &self.ca_name,
             1.into(),
             Time::utc(2030, 1, 1, 0, 0, 0),
@@ -297,7 +297,7 @@ impl CaFixture {
 
     /// An OCSP response for the certificate `leaf` signed by this CA.
     pub(super) fn ocsp(&self, leaf: &[u8], revoked: bool) -> Vec<u8> {
-        use crate::x509::ResponseData;
+        use straumr_pki::issue::fixtures::ResponseData;
         let cert = Certificate::from_der(leaf.to_vec()).unwrap();
         let issuer = Certificate::from_der(self.ca_der.clone()).unwrap();
         let from = Time::utc(2030, 1, 1, 0, 0, 0);
@@ -465,11 +465,12 @@ impl Stapling {
         verifying_client(V13, V13, roots_of(&self.leaf)).request_stapled_crl(true)
     }
 
-    fn list(&self, serial: u8) -> crate::x509::CrlFixture {
+    fn list(&self, serial: u8) -> straumr_pki::issue::fixtures::CrlFixture {
         let from = Time::utc(2030, 1, 1, 0, 0, 0);
         let until = Time::utc(2099, 1, 1, 0, 0, 0);
         let mut list =
-            crate::x509::CrlFixture::new(&self.ca.ca_name, 1.into(), from, until).unwrap();
+            straumr_pki::issue::fixtures::CrlFixture::new(&self.ca.ca_name, 1.into(), from, until)
+                .unwrap();
         list.revoke(
             crate::x509::SerialNumber::from_magnitude(&[serial]),
             from,
@@ -477,7 +478,7 @@ impl Stapling {
         );
         list
     }
-    fn signed(&self, list: crate::x509::CrlFixture) -> Vec<u8> {
+    fn signed(&self, list: straumr_pki::issue::fixtures::CrlFixture) -> Vec<u8> {
         let crl = list.sign(&CertSigner::Ecdsa(&self.ca.ca_key)).unwrap();
         crl.to_der().to_vec()
     }
@@ -487,7 +488,12 @@ impl Stapling {
     /// One that was current until some months before [`now`].
     pub(super) fn expired_crl(&self) -> Vec<u8> {
         let month = |month| Time::utc(2030, month, 1, 0, 0, 0);
-        let list = crate::x509::CrlFixture::new(&self.ca.ca_name, 1.into(), month(1), month(2));
+        let list = straumr_pki::issue::fixtures::CrlFixture::new(
+            &self.ca.ca_name,
+            1.into(),
+            month(1),
+            month(2),
+        );
         self.signed(list.unwrap())
     }
     /// One without a nextUpdate.

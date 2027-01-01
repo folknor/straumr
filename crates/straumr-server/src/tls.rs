@@ -281,7 +281,7 @@ impl Identity {
             .inspect_err(|error| {
                 if matches!(
                     error,
-                    straumr_pki::x509::IssueError::Invalid(straumr_pki::x509::Error::Entropy(_))
+                    straumr_pki::issue::IssueError::Invalid(straumr_pki::x509::Error::Entropy(_))
                 ) {
                     // diagnostics only: no server has this identity yet.
                     straumr_diagnostics::report!(
@@ -769,7 +769,7 @@ fn leaf(config: &ServerConfig) -> &[u8] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use straumr_pki::x509::{Issuer, Profile};
+    use straumr_pki::issue::{Issuer, Profile};
 
     #[test]
     fn a_key_file_never_selects_between_private_keys() {

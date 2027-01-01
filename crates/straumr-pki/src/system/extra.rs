@@ -110,7 +110,8 @@ impl From<StoreError> for ExtraRootFault {
 pub(super) fn collect_extras(
     roots: impl IntoIterator<Item = Vec<u8>>,
 ) -> Result<Vec<Extra>, ExtraRootError> {
-    use crate::x509::limits::{EXTRA_ROOTS, ROOT_BUNDLE_BYTES};
+    use crate::roots::limits::ROOT_BUNDLE_BYTES;
+    use crate::system::limits::EXTRA_ROOTS;
     let mut left = ROOT_BUNDLE_BYTES;
     let mut seen = alloc::collections::BTreeSet::new();
     let mut extras = Vec::new();

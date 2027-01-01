@@ -897,7 +897,8 @@ mod tests {
         use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
         use straumr_pki::{
             CertificateReason, IssuerPolicy,
-            x509::{CertSigner, DistinguishedName, Issuer, Profile},
+            issue::{Issuer, Profile},
+            x509::{CertSigner, DistinguishedName},
         };
         let key = |curve| EcdsaPrivateKey::try_generate(curve, &mut OsRng).unwrap();
         let valid = straumr_test_tls::recent_validity();

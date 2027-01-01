@@ -6,11 +6,11 @@ use super::report::{
 };
 use crate::RootCertStore;
 use crate::pki::Origin;
-use crate::roots::pem::Certificates;
-use crate::x509::limits::{
+use crate::roots::limits::{
     HASHED_ROOT_BYTES, ROOT_BUNDLE_BYTES, ROOT_LOAD_BYTES, ROOT_LOAD_CERTIFICATES,
     ROOT_LOAD_ENTRIES,
 };
+use crate::roots::pem::Certificates;
 use alloc::{borrow::Cow, sync::Arc, vec::Vec};
 use std::{
     io::ErrorKind,

@@ -185,7 +185,7 @@ impl CertChain {
         &self,
         policy: &SignaturePolicy,
     ) -> Result<UncheckedKey, CertificateError> {
-        super::decode_peer(self.leaf(), crate::x509::cert::PeerRole::Unchecked(policy))
+        super::decode_peer(self.leaf(), super::verify::PeerRole::Unchecked(policy))
             .map(|leaf| UncheckedKey(leaf.key))
             .map_err(|reason| super::Fault::at(reason, ChainIndex(0)).into())
     }

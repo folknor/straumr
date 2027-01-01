@@ -507,7 +507,8 @@ fn test_a_chain_is_held_once_by_whoever_received_it() {
 #[test]
 fn x509_document_budget_rejects_before_allocating() {
     use straumr_pki::x509::{
-        Certificate, CertificateRevocationList, CertificationRequest, OcspResponse, ParseBudget,
+        Certificate, CertificateInspection, CertificateRevocationList, CertificationRequest,
+        OcspResponse, ParseBudget,
     };
     let budget = ParseBudget {
         bytes: 1,
@@ -526,8 +527,25 @@ fn x509_document_budget_rejects_before_allocating() {
             );
         }};
     }
-    check!(Certificate);
-    check!(CertificationRequest);
     check!(CertificateRevocationList);
     check!(OcspResponse);
+
+    // The others have one limit for everybody.
+    let most = ParseBudget::STANDARD.bytes;
+    let pem = " ".repeat(2 * most + 129);
+    macro_rules! fixed {
+        ($ty:ty) => {{
+            let der = vec![0; most + 1];
+            assert_eq!(
+                allocations(|| {
+                    assert!(<$ty>::from_der(der).is_err());
+                    assert!(<$ty>::from_pem(&pem).is_err());
+                }),
+                0
+            );
+        }};
+    }
+    fixed!(Certificate);
+    fixed!(CertificateInspection);
+    fixed!(CertificationRequest);
 }

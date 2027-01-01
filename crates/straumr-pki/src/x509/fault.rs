@@ -298,31 +298,31 @@ described! {
 }
 
 impl NameField {
-    pub(super) fn breaks(self, rule: NameRule) -> Error {
+    pub(crate) fn breaks(self, rule: NameRule) -> Error {
         Error::Malformed(Fault::Name(self, rule))
     }
 }
 
 impl TimeField {
-    pub(super) fn breaks(self, rule: TimeRule) -> Error {
+    pub(crate) fn breaks(self, rule: TimeRule) -> Error {
         Error::Malformed(Fault::Time(self, rule))
     }
 }
 
 impl PssField {
-    pub(super) fn breaks(self, rule: PssRule) -> Error {
+    pub(crate) fn breaks(self, rule: PssRule) -> Error {
         Error::Malformed(Fault::PssParameters(self, rule))
     }
 }
 
 impl ExtensionsField {
-    pub(super) fn breaks(self, rule: ExtensionsRule) -> Error {
+    pub(crate) fn breaks(self, rule: ExtensionsRule) -> Error {
         Error::Malformed(Fault::Extensions(self, rule))
     }
 }
 
 impl ConstraintList {
-    pub(super) fn breaks(self, rule: ConstraintRule) -> Error {
+    pub(crate) fn breaks(self, rule: ConstraintRule) -> Error {
         Error::Malformed(Fault::Constraint(self, rule))
     }
 

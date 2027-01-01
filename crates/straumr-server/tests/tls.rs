@@ -1157,4 +1157,4 @@ async fn mixed_tokio_listener_preserves_tls_identity() {
     task.await.unwrap().unwrap();
 }
 
-use straumr_pki::x509::{Issuer, Profile};
+use straumr_pki::issue::{Issuer, Profile};

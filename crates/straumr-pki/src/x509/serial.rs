@@ -65,9 +65,9 @@ impl From<u64> for SerialNumber {
     }
 }
 
-pub(super) struct IssuableSerial(SerialNumber);
+pub(crate) struct IssuableSerial(SerialNumber);
 impl IssuableSerial {
-    pub(super) fn magnitude(&self) -> &[u8] {
+    pub(crate) fn magnitude(&self) -> &[u8] {
         self.0.magnitude()
     }
 }
@@ -78,7 +78,7 @@ impl SerialNumber {
         Self(Magnitude::new(bytes))
     }
 
-    pub(super) fn for_issuance(self) -> Result<IssuableSerial, Error> {
+    pub(crate) fn for_issuance(self) -> Result<IssuableSerial, Error> {
         if !self.is_positive() {
             return Err(Error::Malformed(Fault::SerialZero));
         }
@@ -125,9 +125,9 @@ impl From<u64> for CrlNumber {
     }
 }
 
-pub(super) struct IssuableNumber(CrlNumber);
+pub(crate) struct IssuableNumber(CrlNumber);
 impl IssuableNumber {
-    pub(super) fn magnitude(&self) -> &[u8] {
+    pub(crate) fn magnitude(&self) -> &[u8] {
         self.0.magnitude()
     }
 }
@@ -160,7 +160,7 @@ impl CrlNumber {
         Self::from_magnitude(&bytes)
     }
 
-    pub(super) fn for_issuance(self) -> Result<IssuableNumber, Error> {
+    pub(crate) fn for_issuance(self) -> Result<IssuableNumber, Error> {
         if !self.0.fits_integer() {
             return Err(Error::Malformed(Fault::CrlNumberTooWide));
         }
@@ -214,11 +214,11 @@ mod tests {
             assert_eq!(number(2, 0xff).successor().magnitude().len(), width);
         }
     }
-}
 
-#[test]
-fn debug_omits_payloads() {
-    let number = SerialNumber::from_magnitude(&[219; 4096]);
-    let text = alloc::format!("{number:?} {number:#?}");
-    assert!(text.len() < 256 && !text.contains("219"));
+    #[test]
+    fn debug_omits_payloads() {
+        let number = SerialNumber::from_magnitude(&[219; 4096]);
+        let text = alloc::format!("{number:?} {number:#?}");
+        assert!(text.len() < 256 && !text.contains("219"));
+    }
 }

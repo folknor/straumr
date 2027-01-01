@@ -32,7 +32,7 @@
 //! }
 //! ```
 //!
-//! See [`CertificateRevocationList`] and [`Crl`] for the read/write APIs.
+//! See [`CertificateRevocationList`] and [`Crl`](crate::issue::Crl) for the read/write APIs.
 
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -42,16 +42,11 @@ use super::extension::{ExtensionRef, Extensions};
 use super::fault::{ExtensionsField, NameField, NameRule, TimeField};
 use super::signed::{Envelope, KeptEnvelope, Signed};
 use super::time::read_time;
-#[cfg(any(test, feature = "test-support"))]
-use super::{CertSigner, SignatureAlgorithm, ToName};
-use super::{CrlNumber, Error, Fault, Name, SerialNumber, Time, UnsupportedExtension, oid};
-use crate::signature_registry::SignaturePolicy;
-#[cfg(test)]
-use straumr_crypto::der::encode_bit_string;
-use straumr_crypto::der::{
-    AlgorithmIdentifier, Oid, OidBuf, PemLabel, Reader, encode_context, encode_integer,
-    encode_sequence, pem_decode, pem_encode, tag,
+use super::{
+    CrlNumber, Error, Fault, Name, ParseBudget, SerialNumber, Time, UnsupportedExtension, oid,
 };
+use crate::signature_registry::SignaturePolicy;
+use straumr_crypto::der::{AlgorithmIdentifier, Oid, PemLabel, Reader, pem_encode, tag};
 use straumr_crypto::keys::AnyPublicKey;
 
 const PEM_LABEL: PemLabel = PemLabel::X509Crl;
@@ -241,17 +236,12 @@ struct Listed {
     serials: SerialIndex,
 }
 
-mod build;
-pub use build::Crl;
-#[cfg(any(test, feature = "test-support"))]
-#[doc(hidden)]
-pub use build::fixtures::CrlFixture;
-#[cfg(test)]
-use build::{crl_reason_extension, encode_tbs_cert_list};
+mod to_sign;
+pub(crate) use to_sign::{crl_number_extension, encode_tbs_cert_list};
 
 /// A list that ends before it begins is never current, so it could neither revoke
 /// anything nor say that something is not revoked.
-fn check_window(this_update: &Time, next_update: Option<&Time>) -> Result<(), Error> {
+pub(crate) fn check_window(this_update: &Time, next_update: Option<&Time>) -> Result<(), Error> {
     if super::time::Window::crl(this_update, next_update)
         .check(&this_update.unix_seconds())
         .is_ok()
@@ -337,7 +327,7 @@ struct Frame<'a> {
 }
 
 impl<'a> Frame<'a> {
-    fn read(der: &'a [u8], budget: super::ParseBudget) -> Result<Self, CrlError> {
+    fn read(der: &'a [u8], budget: ParseBudget) -> Result<Self, CrlError> {
         let signed = Envelope::from_der(der)?.signed()?;
         let mut seq = Reader::only_sequence(signed.tbs())?;
         // RFC 5280 §5.1.2.1: absent, or v2 (1). There is no encoding of v1.
@@ -378,7 +368,7 @@ impl<'a> Frame<'a> {
         let mut entries = Vec::new();
         while !rest.is_empty() {
             let index = entries.len();
-            budget.admit(0, index + 1)?;
+            budget.record(index + 1)?;
             let entry = Entry::read(&mut rest, index).map_err(|e| match e {
                 CrlError::Invalid(cause) => CrlError::Entry(index, cause),
                 other => other,
@@ -562,15 +552,11 @@ impl CrlInspection {
     /// The list number and signature parameters may still fail
     /// [Self::check_admission].
     pub fn from_der(der: Vec<u8>) -> Result<Self, CrlError> {
-        Self::from_der_with_budget(der, crate::x509::ParseBudget::STANDARD)
+        Self::from_der_with_budget(der, ParseBudget::STANDARD)
     }
 
-    /// Read with explicit per-document limits. Bound the input at its source as well.
-    pub fn from_der_with_budget(
-        der: Vec<u8>,
-        budget: crate::x509::ParseBudget,
-    ) -> Result<Self, CrlError> {
-        budget.admit(der.len(), 0)?;
+    fn from_der_with_budget(der: Vec<u8>, budget: ParseBudget) -> Result<Self, CrlError> {
+        budget.der(der.len())?;
         let der = alloc::sync::Arc::new(der);
         let Frame {
             signed,
@@ -591,21 +577,6 @@ impl CrlInspection {
             serials,
         };
         Ok(Self(Arc::new(listed)))
-    }
-
-    /// Parses a PEM `X509 CRL` document (RFC 7468 label). The decoded body
-    /// goes through exactly the checks of [`from_der`](Self::from_der).
-    pub fn from_pem(pem: &str) -> Result<Self, CrlError> {
-        Self::from_pem_with_budget(pem, crate::x509::ParseBudget::STANDARD)
-    }
-
-    /// Read with explicit per-document limits. Bound the input at its source as well.
-    pub fn from_pem_with_budget(
-        pem: &str,
-        budget: crate::x509::ParseBudget,
-    ) -> Result<Self, CrlError> {
-        budget.pem(pem)?;
-        Self::from_der_with_budget(pem_decode(pem, PEM_LABEL)?, budget)
     }
 
     /// The DER encoding.
@@ -730,20 +701,23 @@ impl CrlInspection {
 }
 
 impl CertificateRevocationList {
+    /// Reads a list as [`CrlInspection::from_der`] does, and refuses in addition one whose number
+    /// or signature algorithm cannot be read.
     pub fn from_der(der: Vec<u8>) -> Result<Self, CrlError> {
         CrlInspection::from_der(der)?.into_list()
     }
-    pub fn from_der_with_budget(
-        der: Vec<u8>,
-        budget: super::ParseBudget,
-    ) -> Result<Self, CrlError> {
+    /// Read with explicit per-document limits. Bound the input at its source as well.
+    pub fn from_der_with_budget(der: Vec<u8>, budget: ParseBudget) -> Result<Self, CrlError> {
         CrlInspection::from_der_with_budget(der, budget)?.into_list()
     }
+    /// Parses a PEM `X509 CRL` document (RFC 7468 label). The decoded body
+    /// goes through exactly the checks of [`from_der`](Self::from_der).
     pub fn from_pem(pem: &str) -> Result<Self, CrlError> {
-        CrlInspection::from_pem(pem)?.into_list()
+        Self::from_pem_with_budget(pem, ParseBudget::STANDARD)
     }
-    pub fn from_pem_with_budget(pem: &str, budget: super::ParseBudget) -> Result<Self, CrlError> {
-        CrlInspection::from_pem_with_budget(pem, budget)?.into_list()
+    /// Read with explicit per-document limits. Bound the input at its source as well.
+    pub fn from_pem_with_budget(pem: &str, budget: ParseBudget) -> Result<Self, CrlError> {
+        Self::from_der_with_budget(budget.pem(pem, PEM_LABEL)?, budget)
     }
     pub(crate) fn inspected(&self) -> &CrlInspection {
         &self.inspection

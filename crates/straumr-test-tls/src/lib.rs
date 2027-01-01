@@ -144,7 +144,7 @@ impl ServerCertificate {
     pub fn localhost_with(
         dates: &Validity,
         rng: &mut impl CryptoRng,
-    ) -> Result<Self, straumr_pki::x509::IssueError> {
+    ) -> Result<Self, straumr_pki::issue::IssueError> {
         let key = EcdsaPrivateKey::try_generate(CurveId::P256, rng).map_err(Error::Entropy)?;
         let certificate = Issuer::self_signed(
             CertSigner::Ecdsa(&key),
@@ -169,7 +169,7 @@ impl ServerCertificate {
         names: &[&str],
         dates: &Validity,
         rng: &mut impl CryptoRng,
-    ) -> Result<Self, straumr_pki::x509::IssueError> {
+    ) -> Result<Self, straumr_pki::issue::IssueError> {
         let names = straumr_pki::ReferenceName::parse_hosts(names)?;
         let (certificate, key) = Certificate::loopback_server_with_rng(dates, &names, rng)?;
         Ok(Self { certificate, key })
@@ -231,11 +231,11 @@ fn certificate_builders_propagate_entropy_failure() {
     ] {
         assert!(matches!(
             result,
-            Err(straumr_pki::x509::IssueError::Invalid(Error::Entropy(
+            Err(straumr_pki::issue::IssueError::Invalid(Error::Entropy(
                 RngError::Entropy(straumr_base::entropy::EntropyError::Unavailable)
             )))
         ));
     }
 }
 
-use straumr_pki::x509::{Issuer, Profile};
+use straumr_pki::issue::{Issuer, Profile};

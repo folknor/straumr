@@ -1,12 +1,13 @@
 use super::*;
 use crate::CertificateError as Error;
+use crate::issue::fixtures::ResponseData;
 use crate::pki::{
     search::{ChainPurpose, Verifier},
     test_support::validity,
 };
 use crate::refusal::expect::*;
 use crate::test_util::{rsa_test_key_a, rsa_test_key_b};
-use crate::x509::{CertSigner, DistinguishedName, ResponseData, extension};
+use crate::x509::{CertSigner, DistinguishedName, extension};
 use alloc::{vec, vec::Vec};
 use straumr_crypto::keys::AnyPublicKey;
 use straumr_crypto::rsa::RsaPrivateKey;
@@ -124,7 +125,7 @@ fn mldsa_direct_ocsp_authority_belongs_to_the_certificate() {
     let leaf = Certificate::fixture(
         &signer,
         &name,
-        crate::x509::Profile::new(
+        crate::issue::Profile::new(
             &DistinguishedName::common_name("leaf"),
             &signer.public_key(),
             &validity(),
@@ -243,7 +244,7 @@ fn mldsa_delegation_checks_both_certificates() {
         let leaf = Certificate::fixture(
             &signer,
             &name,
-            crate::x509::Profile::new(
+            crate::issue::Profile::new(
                 &DistinguishedName::common_name("leaf"),
                 &signer.public_key(),
                 &validity(),
@@ -321,7 +322,7 @@ fn pki() -> Pki {
     let leaf = Certificate::fixture(
         &CertSigner::Rsa(&root_key),
         &root_name,
-        Ok(crate::x509::Profile::from_extensions(
+        Ok(crate::issue::Profile::from_extensions(
             &leaf_name,
             &AnyPublicKey::Rsa(bogus_key.public_key().clone()),
             &validity(),
@@ -485,7 +486,7 @@ fn staple_against_in_chain_intermediate() {
     let intermediate = Certificate::fixture(
         &CertSigner::Rsa(&p.root_key),
         &root_name,
-        Ok(crate::x509::Profile::from_extensions(
+        Ok(crate::issue::Profile::from_extensions(
             &int_name,
             &AnyPublicKey::Rsa(int_key.public_key().clone()),
             &validity(),
@@ -499,7 +500,7 @@ fn staple_against_in_chain_intermediate() {
     let leaf = Certificate::fixture(
         &CertSigner::Rsa(&int_key),
         &int_name,
-        Ok(crate::x509::Profile::from_extensions(
+        Ok(crate::issue::Profile::from_extensions(
             &DistinguishedName::common_name("leaf.example"),
             &AnyPublicKey::Rsa(int_key.public_key().clone()),
             &validity(),
@@ -576,7 +577,7 @@ fn distrusted_delegated_responder_is_refused() {
     let responder = Certificate::fixture(
         &CertSigner::Rsa(&p.root_key),
         &DistinguishedName::common_name("Stapling Root"),
-        Ok(crate::x509::Profile::from_extensions(
+        Ok(crate::issue::Profile::from_extensions(
             &DistinguishedName::common_name("OCSP Responder"),
             &AnyPublicKey::Ecdsa(responder_key.public_key()),
             &validity(),
@@ -656,7 +657,7 @@ fn distrusted_delegated_responder_is_refused() {
 /// Running out says nothing about the response.
 #[test]
 fn a_staple_spends_the_allowance_of_the_search() {
-    use crate::x509::CrlFixture;
+    use crate::issue::fixtures::CrlFixture;
     let p = pki();
     let policy = SignaturePolicy::modern();
     let root = CertSigner::Rsa(&p.root_key);
@@ -664,7 +665,7 @@ fn a_staple_spends_the_allowance_of_the_search() {
     let responder = Certificate::fixture(
         &root,
         &name,
-        Ok(crate::x509::Profile::from_extensions(
+        Ok(crate::issue::Profile::from_extensions(
             &DistinguishedName::common_name("OCSP Responder"),
             &AnyPublicKey::Rsa(p.bogus_key.public_key().clone()),
             &validity(),
@@ -719,7 +720,7 @@ fn a_response_without_a_status_costs_nothing() {
     let p = pki();
     // Identical lists count once, so each needs a number of its own.
     let clean = |number: u64| {
-        let list = crate::x509::CrlFixture::new(
+        let list = crate::issue::fixtures::CrlFixture::new(
             &DistinguishedName::common_name("Stapling Root"),
             number.into(),
             now(),
@@ -760,7 +761,8 @@ fn a_response_without_a_status_costs_nothing() {
 /// leaf undetermined already, whatever is stapled.
 #[test]
 fn delegated_responder_revocation_follows_crls_unless_nocheck() {
-    use crate::x509::{CrlFixture, Extension};
+    use crate::issue::fixtures::CrlFixture;
+    use crate::x509::Extension;
     use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
     let p = pki();
     let policy = SignaturePolicy::modern();
@@ -776,7 +778,7 @@ fn delegated_responder_revocation_follows_crls_unless_nocheck() {
         Certificate::fixture(
             &CertSigner::Rsa(&p.root_key),
             &root_name,
-            Ok(crate::x509::Profile::from_extensions(
+            Ok(crate::issue::Profile::from_extensions(
                 &DistinguishedName::common_name("OCSP Responder"),
                 &AnyPublicKey::Ecdsa(responder_key.public_key()),
                 &validity(),

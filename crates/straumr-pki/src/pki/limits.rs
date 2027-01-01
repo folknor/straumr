@@ -1,3 +1,5 @@
+//! What one verification may take, and tell.
+
 /// The limits of the peer pool also apply before platform verification, and once more to the
 /// path that a platform has chosen, which can have certificates that the peer did not send.
 pub(crate) struct VerifyLimits {
@@ -9,8 +11,6 @@ pub(crate) struct VerifyLimits {
     pub closures: usize,
     pub depth: usize,
     pub comparisons: usize,
-    /// Larger RDNs are undecodable for exhaustive attribute pairing.
-    pub rdn_attributes: usize,
 }
 
 pub(crate) const VERIFY_LIMITS: VerifyLimits = VerifyLimits {
@@ -22,11 +22,14 @@ pub(crate) const VERIFY_LIMITS: VerifyLimits = VerifyLimits {
     closures: 32,
     depth: 10,
     comparisons: 100_000,
-    rdn_attributes: 8,
 };
 
 // One certificate of the largest size is no reason to refuse a chain for its bytes.
 const _: () = assert!(VERIFY_LIMITS.certificate_bytes <= VERIFY_LIMITS.chain_bytes);
+
+/// So many details one search may tell. The peer chooses what there is to tell. The search
+/// itself goes on.
+pub(super) const DETAILS: usize = 32;
 
 pub(crate) struct SignatureBudget(pub(crate) usize);
 

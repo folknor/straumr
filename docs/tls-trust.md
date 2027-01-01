@@ -404,7 +404,7 @@ remains `(MIT OR Apache-2.0) AND MPL-2.0`.
 
 ## Issuing certificates and status documents
 
-Start with `x509::Issuer::from_certificate(&certificate, signer)`. This checks
+Start with `issue::Issuer::from_certificate(&certificate, signer)`. This checks
 that the key belongs to the certificate. The application establishes trust in
 that certificate, allocates unique serial numbers and decides who may receive
 which names. To bootstrap a root, use `Issuer::self_signed(signer, profile)`.
