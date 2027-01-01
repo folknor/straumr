@@ -161,9 +161,16 @@ impl Fe {
         ])
     }
 
-    /// The canonical 32-byte little-endian encoding: performs the full
-    /// reduction to the unique residue in `[0, p)`. Constant-time.
+    /// [`encode_into`](Self::encode_into) into an array that nothing wipes.
     pub(crate) fn to_bytes(self) -> [u8; 32] {
+        let mut out = [0; 32];
+        self.encode_into(&mut out);
+        out
+    }
+
+    /// Writes the canonical 32-byte little-endian encoding: performs the full
+    /// reduction to the unique residue in `[0, p)`. Constant-time.
+    pub(crate) fn encode_into(&self, out: &mut [u8; 32]) {
         // First bring all limbs under 2^52.
         let mut l = Fe::weak_reduce(self.0).0;
 
@@ -189,12 +196,10 @@ impl Fe {
         l[3] &= M51;
         l[4] &= M51;
 
-        let mut out = [0u8; 32];
         out[0..8].copy_from_slice(&(l[0] | (l[1] << 51)).to_le_bytes());
         out[8..16].copy_from_slice(&((l[1] >> 13) | (l[2] << 38)).to_le_bytes());
         out[16..24].copy_from_slice(&((l[2] >> 26) | (l[3] << 25)).to_le_bytes());
         out[24..32].copy_from_slice(&((l[3] >> 39) | (l[4] << 12)).to_le_bytes());
-        out
     }
 
     /// `self + rhs`, reduced.
@@ -392,7 +397,8 @@ impl Fe {
     pub(crate) fn invert(&self) -> Fe {
         // The input comes from the ladder's final Z. With the affine result
         // it gives back the projective point, so wipe every copy.
-        let bytes = Zeroizing::new(self.to_bytes());
+        let mut bytes = Zeroizing::new([0; 32]);
+        self.encode_into(&mut bytes);
         let value = Zeroizing::new(ScalarInt::from_le_bytes(&bytes[..]));
         let inv = Zeroizing::new(SAFEGCD_P.invert(&value));
         let mut out = Zeroizing::new([0u8; 32]);

@@ -4,6 +4,7 @@
     reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
 )]
 
+use super::words;
 use crate::ct::{
     Choice, ConditionallySelectable, ConstantTimeEq, ConstantTimeGreater, ConstantTimeLess,
 };
@@ -208,16 +209,7 @@ impl<const LIMBS: usize> Uint<LIMBS> {
     /// is written straight to where it is kept.
     pub(crate) const fn read_be_bytes(&mut self, bytes: &[u8]) {
         assert!(bytes.len() <= LIMBS * 8, "input too large for Uint");
-        self.limbs = [0; LIMBS];
-        // Byte `j` counted from the least-significant end lands in limb
-        // `j / 8` at bit offset `8 * (j % 8)`. Byte-wise so it stays `const`
-        // (slice range indexing is not); the loop bound is the public length.
-        let len = bytes.len();
-        let mut j = 0;
-        while j < len {
-            self.limbs[j / 8] |= (bytes[len - 1 - j] as Limb) << (8 * (j % 8));
-            j += 1;
-        }
+        words::read_be(bytes, &mut self.limbs);
     }
 
     /// Writes this integer big-endian into `out`, which must be exactly
@@ -227,19 +219,14 @@ impl<const LIMBS: usize> Uint<LIMBS> {
     /// Panics if `out.len() != LIMBS * 8`.
     pub(crate) fn write_be_bytes(&self, out: &mut [u8]) {
         assert_eq!(out.len(), LIMBS * 8, "output buffer has wrong length");
-        for i in 0..LIMBS {
-            let limb = self.limbs[LIMBS - 1 - i];
-            out[i * 8..i * 8 + 8].copy_from_slice(&limb.to_be_bytes());
-        }
+        words::write_be(&self.limbs, out);
     }
 
     /// Writes the lowest octets big-endian, as many as `out` has. The value is known
     /// to have no more, as one below a modulus of that length is.
     pub(crate) fn write_low_be_bytes(&self, out: &mut [u8]) {
         assert!(out.len() <= LIMBS * 8, "output buffer longer than the Uint");
-        for (i, octet) in out.iter_mut().rev().enumerate() {
-            *octet = (self.limbs[i / 8] >> (8 * (i % 8))) as u8;
-        }
+        words::write_be(&self.limbs, out);
     }
 
     /// Interprets `bytes` as a little-endian integer (least-significant byte
@@ -330,36 +317,16 @@ impl<const LIMBS: usize> Uint<LIMBS> {
     /// Returns the bit length (position of the most significant set bit plus
     /// one); zero for a zero value. Not constant time - depends on the value.
     pub(crate) const fn bit_len(&self) -> usize {
-        let mut i = LIMBS;
-        while i > 0 {
-            i -= 1;
-            if self.limbs[i] != 0 {
-                return i * LIMB_BITS + (LIMB_BITS - self.limbs[i].leading_zeros() as usize);
-            }
-        }
-        0
+        words::bit_len(&self.limbs)
     }
 
     /// Returns `self >> shift` (logical right shift by a **public** bit
     /// count; the limb schedule depends only on `shift`). Shifting by the
     /// full width or more yields zero.
     pub(crate) fn shr_bits(&self, shift: usize) -> Self {
-        let limb_shift = shift / LIMB_BITS;
-        let bit_shift = shift % LIMB_BITS;
-        let mut out = [0 as Limb; LIMBS];
-        let mut i = 0;
-        while i < LIMBS {
-            let src = i + limb_shift;
-            if src < LIMBS {
-                let mut val = self.limbs[src] >> bit_shift;
-                if bit_shift > 0 && src + 1 < LIMBS {
-                    val |= self.limbs[src + 1] << (LIMB_BITS - bit_shift);
-                }
-                out[i] = val;
-            }
-            i += 1;
-        }
-        Uint { limbs: out }
+        let mut limbs = [0; LIMBS];
+        words::shr(&self.limbs, shift, &mut limbs);
+        Uint { limbs }
     }
 
     /// Returns `self >> 1` (one-bit logical right shift).
@@ -376,6 +343,10 @@ impl<const LIMBS: usize> Uint<LIMBS> {
         Uint { limbs }
     }
 
+    // This and `divrem` are for tests, which hold the arithmetic that ships to them. So they
+    // stay on their own, and do not share the long division of `BoxedUint`. That one also
+    // needs a divisor without leading zero limbs, which a width fixed by the type cannot
+    // promise without releasing how many there are.
     #[cfg(test)]
     /// Reduces `self` modulo `modulus` via bitwise long division.
     ///
@@ -466,8 +437,7 @@ impl<const LIMBS: usize> ConstantTimeGreater for Uint<LIMBS> {
     #[inline]
     fn ct_gt(&self, other: &Self) -> Choice {
         // self > other iff (other - self) borrows.
-        let (_, borrow) = other.sbb(self, 0);
-        Choice::from_bit(borrow as u8)
+        Choice::from_bit(words::borrow(&other.limbs, &self.limbs) as u8)
     }
 }
 

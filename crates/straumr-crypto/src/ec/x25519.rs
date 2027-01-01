@@ -60,16 +60,16 @@ impl ClampedScalar {
     }
 }
 
-/// Computes the raw X25519 function: `scalar * point` on Curve25519, returning
-/// the resulting u-coordinate (little-endian, 32 bytes).
+/// Computes the raw X25519 function: `scalar * point` on Curve25519, and writes
+/// the resulting u-coordinate (little-endian) to `out`, which the caller wipes.
 ///
 /// **This is the unchecked primitive.** When `point` is a small-order or
-/// otherwise degenerate u-coordinate the return value is the all-zero buffer
+/// otherwise degenerate u-coordinate `out` is the all-zero buffer
 /// - RFC 7748 §6.1 permits (MAY) and RFC 8446 §7.4.2 requires (MUST)
 ///   rejecting this case in DH contexts, so callers exposed to network peer
 ///   input should use [`X25519PrivateKey::diffie_hellman`] (which returns
 ///   `Result`) instead.
-fn x25519(scalar: &X25519PrivateKey, point: &X25519PublicKey) -> [u8; 32] {
+fn x25519_into(scalar: &X25519PrivateKey, point: &X25519PublicKey, out: &mut [u8; 32]) {
     let k = ClampedScalar::new(&scalar.scalar);
 
     // Decode the u-coordinate: mask the top bit. The value may be a
@@ -96,7 +96,7 @@ fn x25519(scalar: &X25519PrivateKey, point: &X25519PublicKey) -> [u8; 32] {
     // so timing variation here would leak. It maps 0 to 0, so the small-order /
     // contributory-failure case yields the all-zero output without a
     // data-dependent branch.
-    let out = x2.mul(&Zeroizing::new(z2.invert())).to_bytes();
+    Zeroizing::new(x2.mul(&Zeroizing::new(z2.invert()))).encode_into(out);
 
     // Wipe the clamped scalar copy and the ladder state: the projective
     // coordinates are a function of the secret scalar, and (x2, z2, x3, z3)
@@ -106,7 +106,6 @@ fn x25519(scalar: &X25519PrivateKey, point: &X25519PublicKey) -> [u8; 32] {
     for v in [&mut x2, &mut z2] {
         v.zeroize();
     }
-    out
 }
 
 /// The portable Montgomery ladder over bits 254..0 of the clamped scalar
@@ -258,13 +257,14 @@ impl X25519PrivateKey {
         &self,
         peer: &X25519PublicKey,
     ) -> Result<crate::SharedSecret<X25519PublicKey, 32>, X25519Error> {
-        let out = crate::SharedSecret::new(straumr_base::wipe::Zeroizing::new(x25519(self, peer)));
+        let mut out = Zeroizing::new([0; 32]);
+        x25519_into(self, peer, &mut out);
         // Public: with a clamped scalar the output is zero iff the (public)
         // peer point has small order, and the verdict is returned anyway.
-        if out.0.ct_eq(&[0u8; 32]).declassify() {
+        if out.ct_eq(&[0u8; 32]).declassify() {
             Err(X25519Error::SmallOrderPeer)
         } else {
-            Ok(out)
+            Ok(crate::SharedSecret::new(out))
         }
     }
 }
@@ -296,6 +296,13 @@ impl X25519PublicKey {
 mod tests {
     use super::*;
     use straumr_test_support::{from_hex, from_hex_vec};
+
+    fn x25519(scalar: &X25519PrivateKey, point: &X25519PublicKey) -> [u8; 32] {
+        // Every octet is written, whatever was there.
+        let mut out = [0xaa; 32];
+        x25519_into(scalar, point, &mut out);
+        out
+    }
 
     /// The AVX-512 IFMA ladder returns exactly the portable ladder's
     /// projective `(x₂, z₂)` (same formulas, so the same residues) on edge

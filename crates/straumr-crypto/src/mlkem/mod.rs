@@ -196,7 +196,9 @@ macro_rules! keys {
 
             /// Returns a shared secret, using implicit rejection for invalid ciphertexts.
             pub fn decapsulate(&self, ct: &$ct) -> SharedSecret<$ek, SHARED_SECRET_BYTES> {
-                SharedSecret::new($set::decaps(&self.0[..], &ct.0))
+                let mut shared = Zeroizing::new([0; SHARED_SECRET_BYTES]);
+                $set::decaps(&self.0[..], &ct.0, &mut shared);
+                SharedSecret::new(shared)
             }
 
             /// Checks the embedded public key and its digest (§§7.2 and 7.3).
@@ -239,13 +241,15 @@ macro_rules! keys {
                 EncapsulationRandomness(m): EncapsulationRandomness<'_>,
             ) -> ($ct, SharedSecret<$ek, SHARED_SECRET_BYTES>) {
                 let mut ct = $ct([0; $ct::BYTES]);
-                let shared = $set::encaps(
+                let mut shared = Zeroizing::new([0; SHARED_SECRET_BYTES]);
+                $set::encaps(
                     kem::Public {
                         ek: &self.0,
                         hash: &self.1,
                     },
                     m,
                     &mut ct.0,
+                    &mut shared,
                 );
                 // Public here alone: decapsulation compares the same bytes in secret.
                 crate::ct::declassify_mut(&mut ct.0);

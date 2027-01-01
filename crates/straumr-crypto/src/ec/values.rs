@@ -159,11 +159,10 @@ impl<C: CurveParams<L>, const L: usize> Scalar<C, L> {
         Product::finite(c.to_affine(&point))
     }
 
-    /// The x-coordinate of the shared point, as wide as the field.
-    pub(super) fn ecdh(&self, c: &Engine<C, L>, peer: &Affine<C, L>) -> Zeroizing<Vec<u8>> {
-        let width = C::P_BITS.div_ceil(8);
-        let product = self.times(c, peer);
-        Zeroizing::new(octets(product.x())[MAX_BYTES - width..].to_vec())
+    /// Writes the x-coordinate of the shared point, as wide as the field.
+    pub(super) fn ecdh(&self, c: &Engine<C, L>, peer: &Affine<C, L>, out: &mut [u8]) {
+        assert_eq!(out.len(), C::P_BITS.div_ceil(8), "the width of the field");
+        self.times(c, peer).x().write_low_be_bytes(out);
     }
 
     /// This number times `point`.

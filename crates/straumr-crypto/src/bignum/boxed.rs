@@ -13,6 +13,7 @@
 use super::limbs::Limbs;
 use super::mul::mac;
 use super::uint::{LIMB_BITS, Limb, adc, sbb};
+use super::words;
 use crate::ct::{Choice, ConstantTimeEq, ConstantTimeGreater, ConstantTimeLess};
 use alloc::vec;
 use alloc::vec::Vec;
@@ -142,14 +143,6 @@ impl core::fmt::Debug for BoxedUint {
     }
 }
 
-// Match der::unsigned_magnitude. On 32-bit targets the bytes can fit in memory
-// even when their bit count would wrap into the range of ordinary key sizes.
-fn magnitude_bits(lower_limbs: usize, top_zeros: u32) -> usize {
-    lower_limbs
-        .saturating_mul(LIMB_BITS)
-        .saturating_add(LIMB_BITS - top_zeros as usize)
-}
-
 /// An integer whose value is secret. Only guarded fixed-width exports are available.
 ///
 /// ```compile_fail
@@ -239,17 +232,7 @@ impl BoxedUint {
     pub fn from_be_bytes(bytes: &[u8]) -> Self {
         let nlimbs = bytes.len().div_ceil(8).max(1);
         let mut limbs = Limbs::zeroed(nlimbs);
-        let mut end = bytes.len();
-        let mut i = 0;
-        while end > 0 {
-            let start = end.saturating_sub(8);
-            let mut buf = [0u8; 8];
-            let slice = &bytes[start..end];
-            buf[8 - slice.len()..].copy_from_slice(slice);
-            limbs[i] = Limb::from_be_bytes(buf);
-            i += 1;
-            end = start;
-        }
+        words::read_be(bytes, &mut limbs);
         BoxedUint { limbs }
     }
 
@@ -284,16 +267,7 @@ impl BoxedUint {
         if crate::ct::declassify(overflow != 0) {
             return Err(WidthError { width: len });
         }
-        out.fill(0);
-        for (i, &limb) in self.limbs.iter().enumerate() {
-            let le = limb.to_le_bytes();
-            for (b, &byte) in le.iter().enumerate() {
-                let pos = i * 8 + b; // byte significance from the right
-                if pos < len {
-                    out[len - 1 - pos] = byte;
-                }
-            }
-        }
+        words::write_be(&self.limbs, out);
         Ok(())
     }
 
@@ -312,12 +286,7 @@ impl BoxedUint {
     /// The bit length (most-significant set bit + 1), zero for zero and capped
     /// at `usize::MAX` if the count cannot fit. Not constant time.
     pub fn bit_len(&self) -> usize {
-        for i in (0..self.limbs.len()).rev() {
-            if self.limbs[i] != 0 {
-                return magnitude_bits(i, self.limbs[i].leading_zeros());
-            }
-        }
-        0
+        words::bit_len(&self.limbs)
     }
 
     /// [`bit_len`](Self::bit_len) of a value that is secret but for its size, which
@@ -327,7 +296,7 @@ impl BoxedUint {
     pub(crate) fn public_bit_len(&self) -> usize {
         let limbs = self.significant_limbs();
         let top = crate::ct::declassify(self.limbs[limbs - 1].leading_zeros());
-        magnitude_bits(limbs - 1, top)
+        words::magnitude_bits(limbs - 1, top)
     }
 
     /// Whether the value is odd.
@@ -397,23 +366,11 @@ impl BoxedUint {
         BoxedUint { limbs }
     }
 
-    /// Returns `self >> shift` (logical right shift by `shift` bits).
+    /// Returns `self >> shift` in as many limbs. The number of bits is **public**.
     pub(crate) fn shr_bits(&self, shift: usize) -> BoxedUint {
-        let limb_shift = shift / LIMB_BITS;
-        let bit_shift = shift % LIMB_BITS;
-        let n = self.limbs.len();
-        let mut out = Limbs::zeroed(n);
-        for (i, slot) in out.iter_mut().enumerate() {
-            let src = i + limb_shift;
-            if src < n {
-                let mut val = self.limbs[src] >> bit_shift;
-                if bit_shift > 0 && src + 1 < n {
-                    val |= self.limbs[src + 1] << (LIMB_BITS - bit_shift);
-                }
-                *slot = val;
-            }
-        }
-        BoxedUint { limbs: out }
+        let mut limbs = Limbs::zeroed(self.limbs.len());
+        words::shr(&self.limbs, shift, &mut limbs);
+        BoxedUint { limbs }
     }
 
     /// Reduces `self` modulo `modulus` via constant-time bitwise long division.
@@ -492,9 +449,7 @@ impl BoxedUint {
 
     /// Whether `self < other` (not constant time).
     pub(crate) fn lt(&self, other: &BoxedUint) -> bool {
-        let n = self.limbs.len().max(other.limbs.len());
-        let (_, borrow) = sbb_limbs(&self.limbs_at(n), &other.limbs_at(n), 0);
-        borrow == 1
+        words::borrow(&self.limbs, &other.limbs) == 1
     }
 
     #[cfg(test)]
@@ -561,14 +516,7 @@ impl ConstantTimeEq for BoxedUint {
 impl ConstantTimeGreater for BoxedUint {
     fn ct_gt(&self, other: &Self) -> Choice {
         // self > other iff (other − self) borrows.
-        let (a, b) = (&other.limbs, &self.limbs);
-        let mut borrow: Limb = 0;
-        for i in 0..a.len().max(b.len()) {
-            let x = a.get(i).copied().unwrap_or(0);
-            let y = b.get(i).copied().unwrap_or(0);
-            borrow = sbb(x, y, borrow).1;
-        }
-        Choice::from_bit(borrow as u8)
+        Choice::from_bit(words::borrow(&other.limbs, &self.limbs) as u8)
     }
 }
 
@@ -646,14 +594,7 @@ mod tests {
     }
 
     #[test]
-    fn bit_lengths_saturate_only_when_the_count_overflows() {
-        // Model the top limb without allocating the entire integer.
-        let last = usize::MAX / LIMB_BITS;
-        assert_eq!(magnitude_bits(last, 2), usize::MAX - 1);
-        assert_eq!(magnitude_bits(last, 1), usize::MAX);
-        assert_eq!(magnitude_bits(last, 0), usize::MAX);
-        assert_eq!(magnitude_bits(last + 1, 63), usize::MAX);
-
+    fn both_bit_lengths_agree() {
         for (limbs, expected) in [([0, 0, 0], 0), ([1, 0, 0], 1), ([0, 2, 0], 66)] {
             let value = BoxedUint::from_slice(&limbs);
             assert_eq!(value.bit_len(), expected);

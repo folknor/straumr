@@ -65,7 +65,8 @@ impl<const K: usize, const DU: usize, const DV: usize> Params<K, DU, DV> {
         Public { ek, hash }: Public<'_>,
         m: &[u8; 32],
         ct: &mut [u8; C],
-    ) -> Zeroizing<[u8; super::SHARED_SECRET_BYTES]> {
+        shared: &mut [u8; super::SHARED_SECRET_BYTES],
+    ) {
         const { assert!(C == Self::CIPHERTEXT_BYTES) };
         let mut input = Zeroizing::new([0; 64]);
         input[..32].copy_from_slice(m);
@@ -73,9 +74,7 @@ impl<const K: usize, const DU: usize, const DV: usize> Params<K, DU, DV> {
         let g = Sha3_512::digest_secret(&input[..]);
         let (key, coins) = g.split_at(32);
         Self::encrypt(ek, m, coins.try_into().unwrap(), ct);
-        let mut shared = Zeroizing::new([0; super::SHARED_SECRET_BYTES]);
         shared.copy_from_slice(key);
-        shared
     }
 
     /// Algorithm 18. Always derive J(z ‖ c), compare the entire ciphertext
@@ -83,17 +82,18 @@ impl<const K: usize, const DU: usize, const DV: usize> Params<K, DU, DV> {
     pub(super) fn decaps<const C: usize>(
         dk: &[u8],
         ct: &[u8; C],
-    ) -> Zeroizing<[u8; super::SHARED_SECRET_BYTES]> {
+        shared: &mut [u8; super::SHARED_SECRET_BYTES],
+    ) {
         let parts = Self::parts(dk);
         let message = Zeroizing::new(Self::decrypt(parts.pke, ct));
         let mut comparison = Zeroizing::new([0; C]);
-        let candidate = Self::encaps::<C>(parts.public, &message, &mut comparison);
-        let mut fallback = Zeroizing::new([0; 32]);
+        let mut candidate = Zeroizing::new([0; super::SHARED_SECRET_BYTES]);
+        Self::encaps::<C>(parts.public, &message, &mut comparison, &mut candidate);
+        // The secret of a rejection is there first, and a right ciphertext replaces it.
         let mut shake = Shake256::new();
         shake.update(parts.z);
         shake.update(ct);
-        shake.finalize_xof().read(&mut fallback[..]);
-        fallback.conditional_assign(&candidate, ct.ct_eq(&comparison));
-        fallback
+        shake.finalize_xof().read(&mut shared[..]);
+        shared.conditional_assign(&candidate, ct.ct_eq(&comparison));
     }
 }

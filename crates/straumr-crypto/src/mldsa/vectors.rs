@@ -315,17 +315,20 @@ fn run(corpus: &Corpus, part: usize, parts: usize) {
                 "{id:?}"
             );
         }
-        let result = public.verify_mu(&representative, sig);
+        let Ok(sig) = Signature::from_bytes(set, sig) else {
+            assert!(matches!(want, 1 | 4), "{id:?}");
+            continue;
+        };
+        let result = public.verify_mu(&representative, &sig);
         // With a matrix to expand and keep, and with one that is there.
         let public = public.for_reuse();
-        assert_eq!(public.verify_mu(&representative, sig), result, "{id:?}");
+        assert_eq!(public.verify_mu(&representative, &sig), result, "{id:?}");
         assert_eq!(public.kept().is_some(), result.is_ok(), "{id:?}");
         public.keep_matrix();
-        assert_eq!(public.verify_mu(&representative, sig), result, "{id:?}");
+        assert_eq!(public.verify_mu(&representative, &sig), result, "{id:?}");
         match want {
             0 => assert_eq!(result, Ok(()), "{id:?}"),
             1 => assert!(result.is_err(), "{id:?}"),
-            4 => assert_eq!(result, Err(VerifyError::MalformedSignature), "{id:?}"),
             _ => panic!("{id:?} was not refused at import or framing"),
         }
     }

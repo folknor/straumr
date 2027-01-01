@@ -160,16 +160,23 @@ fn hash(parts: &[&[u8]]) -> [u8; 64] {
     out
 }
 
-/// A public signature with a parameter set and exact wire length. Parsing
-/// checks framing and canonical hints. Verification checks the message.
+/// A signature of one parameter set, of the exact length of that set and with hints in their
+/// only encoding. That it belongs to a message and a key is what [`PublicKey::verify`] finds
+/// out.
+// The bytes stay packed. Unpacked they would take more than three times the memory, and a
+// verification needs the response one polynomial at a time.
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub struct Signature {
     set: ParameterSet,
     bytes: Vec<u8>,
 }
 impl Signature {
-    pub fn parse(set: ParameterSet, bytes: &[u8]) -> Result<Self, MalformedSignature> {
-        parse_hints(set, bytes)?;
+    /// Reads the FIPS 204 encoding of a signature.
+    pub fn from_bytes(set: ParameterSet, bytes: &[u8]) -> Result<Self, MalformedSignature> {
+        if bytes.len() != set.signature_len() {
+            return Err(MalformedSignature);
+        }
+        packed::check_hints(set.params(), bytes)?;
         Ok(Self {
             set,
             bytes: bytes.to_vec(),
@@ -187,12 +194,6 @@ impl core::ops::Deref for Signature {
     fn deref(&self) -> &[u8] {
         &self.bytes
     }
-}
-fn parse_hints(set: ParameterSet, bytes: &[u8]) -> Result<Vec<Poly>, MalformedSignature> {
-    if bytes.len() != set.signature_len() {
-        return Err(MalformedSignature);
-    }
-    packed::unpack_hints(set.params(), bytes)
 }
 struct Representative([u8; 64]);
 struct MaskSeed(Zeroizing<[u8; 64]>);

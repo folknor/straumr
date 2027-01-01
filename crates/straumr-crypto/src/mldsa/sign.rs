@@ -155,19 +155,24 @@ impl PublicKey {
         sig: crate::signature::Signature<'_>,
     ) -> Result<(), VerifyError> {
         let mu = self.representative(&[], msg).expect("empty context");
-        self.verify_mu(&mu, sig.0)
+        self.verify_mu(&mu, &Signature::from_bytes(self.set, sig.0)?)
     }
 
     pub(super) fn verify_mu(
         &self,
         Representative(mu): &Representative,
-        sig: &[u8],
+        sig: &Signature,
     ) -> Result<(), VerifyError> {
-        let hints = parse_hints(self.set, sig)?;
+        // Before anything of it is read by the layout of this set.
+        if sig.set != self.set {
+            return Err(VerifyError::Verification);
+        }
         let p = self.set.params();
         let fields = p.signature();
-        let digest = &sig[fields.commitment];
-        let encoded = &sig[fields.response];
+        let digest = &sig.bytes[fields.commitment];
+        let encoded = &sig.bytes[fields.response];
+        let mut hint_rows = packed::hint_rows(p, &sig.bytes);
+        let mut hints = Poly::zero();
         let mut z = Vec::with_capacity(p.l);
         let mut tmp = Poly::zero();
         for bytes in encoded.chunks_exact(p.z_bytes()) {
@@ -232,8 +237,13 @@ impl PublicKey {
                 high.transform(&tmp);
                 acc.add(&c, &high);
                 acc.invert(&mut tmp);
+                hints.set_hints(
+                    hint_rows
+                        .next()
+                        .expect("a row of hints for each of the key"),
+                );
                 for j in 0..N {
-                    tmp.0[j] = p.use_hint(canonical(tmp.0[j]), hints[i].0[j]);
+                    tmp.0[j] = p.use_hint(canonical(tmp.0[j]), hints.0[j]);
                 }
                 tmp.pack_w1(packed, p);
                 h.update(packed);

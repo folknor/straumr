@@ -29,8 +29,10 @@ fn sizes_and_round_trips() {
             .try_sign(&mut drbg(b"mldsa", b"sign"), b"Message")
             .unwrap();
         assert_eq!(sig.parameter_set(), set);
-        assert_eq!(Signature::parse(set, &sig).unwrap(), sig);
-        assert_eq!(Signature::parse(set, &sig[1..]), Err(MalformedSignature));
+        assert_eq!(Signature::from_bytes(set, &sig).unwrap(), sig);
+        for wrong in [&sig[1..], &[&sig[..], &[0]].concat()] {
+            assert_eq!(Signature::from_bytes(set, wrong), Err(MalformedSignature));
+        }
         assert_eq!(
             pk.verify(b"Message", crate::signature::Signature(&sig)),
             Ok(())
@@ -83,6 +85,137 @@ fn sizes_and_round_trips() {
         );
         expanded[128] = 255;
         assert!(PrivateKey::from_expanded_bytes(set, &expanded).is_err());
+    }
+}
+
+/// A signature that was read for one set is refused by a key of another, and nothing of it is
+/// read by the layout of that one.
+#[test]
+fn a_signature_of_another_set_is_wrong() {
+    let keys = [0, 1, 2].map(|i| PrivateKey::from_seed(SETS[i], &[42; 32]));
+    for (i, signer) in keys.iter().enumerate() {
+        let sig = signer.try_sign(&mut drbg(b"mldsa", b"sign"), b"").unwrap();
+        for (j, key) in keys.iter().enumerate() {
+            let key = key.public_key();
+            let mu = key.representative(&[], b"").unwrap();
+            let expected = if i == j {
+                Ok(())
+            } else {
+                Err(VerifyError::Verification)
+            };
+            assert_eq!(key.verify_mu(&mu, &sig), expected, "{i} {j}");
+        }
+    }
+}
+
+/// Hints as FIPS 204 writes HintBitUnpack, into whole polynomials.
+fn unpack_hints(p: Params, sig: &[u8]) -> Option<Vec<[i32; N]>> {
+    let fields = p.signature();
+    let (y, ends) = (&sig[fields.positions], &sig[fields.ends]);
+    let mut out = vec![[0; N]; p.k];
+    let mut index = 0;
+    for (poly, &end) in out.iter_mut().zip(ends) {
+        let end = usize::from(end);
+        if end < index || end > p.omega {
+            return None;
+        }
+        let first = index;
+        while index < end {
+            if index > first && y[index - 1] >= y[index] {
+                return None;
+            }
+            poly[usize::from(y[index])] = 1;
+            index += 1;
+        }
+    }
+    while index < p.omega {
+        if y[index] != 0 {
+            return None;
+        }
+        index += 1;
+    }
+    Some(out)
+}
+
+/// The rows that a verification reads hold the same hints as the algorithm of the standard,
+/// and the same encodings are refused.
+#[test]
+fn rows_of_hints_match_the_standard() {
+    let mut random = straumr_test_support::random::Stream::seeded(0x4849_4e54);
+    for &set in SETS {
+        let p = set.params();
+        let fields = p.signature();
+        let check = |sig: &[u8]| {
+            let expected = unpack_hints(p, sig);
+            let read = Signature::from_bytes(set, sig);
+            assert_eq!(read.is_ok(), expected.is_some(), "{set:?}");
+            let (Ok(read), Some(expected)) = (read, expected) else {
+                return false;
+            };
+            assert_eq!(read.bytes, sig);
+            let mut poly = Poly::zero();
+            let rows: Vec<_> = packed::hint_rows(p, &read.bytes)
+                .map(|row| {
+                    poly.set_hints(row);
+                    poly.0
+                })
+                .collect();
+            assert!(rows == expected, "{set:?}");
+            true
+        };
+        let written = |rows: &[&[u8]]| {
+            let mut sig = vec![0; set.signature_len()];
+            let mut count = 0;
+            for (i, row) in rows.iter().enumerate() {
+                sig[fields.positions.clone()][count..][..row.len()].copy_from_slice(row);
+                count += row.len();
+                sig[fields.ends.clone()][i] = u8::try_from(count).unwrap();
+            }
+            sig
+        };
+
+        // None at all, both ends of a polynomial, the same position in two rows, an empty
+        // row between others, and all of the hints in the last row.
+        let mut rows = vec![&[][..]; p.k];
+        assert!(check(&written(&rows)));
+        rows[0] = &[0];
+        assert!(check(&written(&rows)));
+        rows[0] = &[0, 255];
+        rows[2] = &[0, 255];
+        rows[p.k - 1] = &[255];
+        let good = written(&rows);
+        assert!(check(&good));
+        let all: Vec<u8> = (0..p.omega).map(|i| u8::try_from(i).unwrap()).collect();
+        let mut full = vec![&[][..]; p.k];
+        full[p.k - 1] = &all;
+        assert!(check(&written(&full)));
+
+        // Positions that repeat or fall, ends that fall or go too far, and a slot that is
+        // not used but not zero.
+        rows[0] = &[7, 7];
+        assert!(!check(&written(&rows)));
+        rows[0] = &[8, 7];
+        assert!(!check(&written(&rows)));
+        for (at, value) in [
+            (fields.ends.start + 1, 1),
+            (fields.ends.end - 1, p.omega + 1),
+            (fields.positions.end - 1, 1),
+        ] {
+            let mut bad = good.clone();
+            bad[at] = u8::try_from(value).unwrap();
+            assert!(!check(&bad), "{at}");
+        }
+
+        let mut accepted = 0;
+        for _ in 0..4000 {
+            let mut sig = good.clone();
+            for _ in 0..=random.byte() % 2 {
+                let at = fields.positions.start + usize::from(random.byte()) % (p.omega + p.k);
+                sig[at] = random.byte() % 8;
+            }
+            accepted += usize::from(check(&sig));
+        }
+        assert!((1..4000).contains(&accepted), "{accepted}");
     }
 }
 

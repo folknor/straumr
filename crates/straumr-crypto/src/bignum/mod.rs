@@ -26,6 +26,7 @@ pub(crate) mod safegcd;
 #[cfg(test)]
 pub(crate) mod test_support;
 mod uint;
+mod words;
 
 pub use boxed::{BoxedUint, SecretInt, WidthError};
 pub(crate) use boxed_montgomery::selected as montgomery_selected;

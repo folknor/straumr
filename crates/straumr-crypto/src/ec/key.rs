@@ -317,9 +317,11 @@ impl EcdhPrivateKey {
         &self,
         peer: &EcPublicKey,
     ) -> Result<straumr_base::wipe::Zeroizing<Vec<u8>>, super::CurveMismatch> {
+        let mut out = straumr_base::wipe::Zeroizing::new(alloc::vec![0; self.curve().field_len()]);
         on_curve!(both SecretOn(&self.0), PointOn(&peer.0),
-            |c, d, peer| Ok(d.ecdh(c,peer)),
-            else Err(super::CurveMismatch))
+            |c, d, peer| d.ecdh(c, peer, &mut out),
+            else return Err(super::CurveMismatch));
+        Ok(out)
     }
 }
 

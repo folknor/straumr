@@ -77,34 +77,48 @@ pub(super) fn pack_hints(p: Params, sig: &mut [u8], hints: &[Poly]) {
     }
 }
 
-// FIPS 204 HintBitUnpack. Counts are cumulative. Only positions within
-// the same polynomial have to increase. Unused slots must all be zero.
-pub(super) fn unpack_hints(p: Params, input: &[u8]) -> Result<Vec<Poly>, MalformedSignature> {
+/// What FIPS 204 HintBitUnpack refuses, in a signature of the right length. Counts are
+/// cumulative. Only positions within the same polynomial have to increase. Unused slots must
+/// all be zero.
+pub(super) fn check_hints(p: Params, sig: &[u8]) -> Result<(), MalformedSignature> {
     let fields = p.signature();
-    let positions = &input[fields.positions];
-    let ends = &input[fields.ends];
-    let mut out = Vec::with_capacity(p.k);
+    let positions = &sig[fields.positions];
     let mut start = 0;
-    for &end in ends {
+    for &end in &sig[fields.ends] {
         let end = usize::from(end);
         let row = positions.get(start..end).ok_or(MalformedSignature)?;
         if row.windows(2).any(|w| w[0] >= w[1]) {
             return Err(MalformedSignature);
         }
-        let mut v = Poly::zero();
-        for &j in row {
-            v.0[usize::from(j)] = 1;
-        }
-        out.push(v);
         start = end;
     }
     if positions[start..].iter().any(|&v| v != 0) {
         return Err(MalformedSignature);
     }
-    Ok(out)
+    Ok(())
+}
+
+/// The positions of the hints of each polynomial, in a signature that [`check_hints`] has
+/// passed or that was made here.
+pub(super) fn hint_rows(p: Params, sig: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let fields = p.signature();
+    let positions = &sig[fields.positions];
+    let mut start = 0;
+    sig[fields.ends].iter().map(move |&end| {
+        let end = usize::from(end);
+        &positions[core::mem::replace(&mut start, end)..end]
+    })
 }
 
 impl Poly {
+    /// One at the positions of a row of hints, and zero elsewhere.
+    pub(super) fn set_hints(&mut self, row: &[u8]) {
+        self.0.fill(0);
+        for &j in row {
+            self.0[usize::from(j)] = 1;
+        }
+    }
+
     pub(super) fn pack_t1(&self, out: &mut [u8]) {
         self.pack(out, T1_BITS, None);
     }
