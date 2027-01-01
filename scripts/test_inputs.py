@@ -2,6 +2,8 @@
 
 import re
 
+from test_scratch import SETTING as SCRATCH
+
 SUPPORT = "crates/straumr-test-base/src/settings.rs"
 MACHINE = "crates/straumr-test-support/src/machine.rs"
 CPU = "crates/straumr-crypto/src/cpu/process.rs"
@@ -10,6 +12,7 @@ WS = "crates/straumr-ws/tests/support/test_env.rs"
 WAIT = "crates/straumr-test-wait/src/patience.rs"
 
 INPUTS = {
+    SCRATCH: (SUPPORT, "Absolute directory"),
     "STRAUMR_TEST_ROOT": (SUPPORT, "Nonempty directory"),
     "STRAUMR_LIMBO_JSON": ("crates/straumr-pki/tests/limbo/settings.rs", "Required path"),
     "STRAUMR_SURVEY_HOSTS": ("crates/straumr-tls/tests/survey/settings.rs", "Required path"),

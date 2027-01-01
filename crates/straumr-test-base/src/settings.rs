@@ -57,5 +57,7 @@ pub fn fixtures(manifest_dir: &str) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(manifest_dir))
 }
 
+pub(crate) const SCRATCH: &str = "STRAUMR_TEST_SCRATCH";
+
 #[cfg(test)]
 mod tests;

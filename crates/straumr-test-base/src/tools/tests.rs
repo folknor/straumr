@@ -1,5 +1,9 @@
 use super::*;
-use crate::Scratch;
+#[cfg(unix)]
+use crate::{
+    Scratch,
+    program::{Action, install},
+};
 
 #[test]
 fn an_openssl_is_judged_by_its_version_line() {
@@ -36,18 +40,23 @@ fn an_openssl_that_fails_is_refused_whatever_it_says() {
             .unwrap()
             .is_none()
     );
-    let named = |name: &str, end: &str| {
+    let named = |name: &str, end: Action<'_>| {
         let dir = root.path().join(name);
         std::fs::create_dir(&dir).unwrap();
-        let script = dir.join("openssl");
-        std::fs::write(&script, format!("#!/bin/sh\necho OpenSSL 3.6.0\n{end}\n")).unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        install(
+            dir.join("openssl"),
+            &[
+                Action::RequireLast("version", 2),
+                Action::Out(b"OpenSSL 3.6.0\n"),
+                end,
+            ],
+        );
         dir
     };
-    let good = named("good", "exit 0");
-    let bad = named("bad", "exit 1");
-    let killed = named("killed", "kill -TERM $$");
-    let denied = named("denied", "exit 0");
+    let good = named("good", Action::Exit(0));
+    let bad = named("bad", Action::Exit(1));
+    let killed = named("killed", Action::Terminate);
+    let denied = named("denied", Action::Exit(0));
     std::fs::set_permissions(
         denied.join("openssl"),
         std::fs::Permissions::from_mode(0o600),
@@ -89,18 +98,6 @@ fn a_missing_test_peer_is_optional_only_on_windows() {
 fn host_peers_are_installed() {
     #[cfg(target_os = "linux")]
     crate::require_process_descriptors();
-    executable(Path::new("/bin/sh")).expect("Unix fixtures use /bin/sh");
-    let scratch = Scratch::new("script");
-    let script = scratch.path().join("probe");
-    std::fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
-    assert!(
-        Command::new(&script)
-            .status()
-            .expect("test scratch must allow executable scripts")
-            .success()
-    );
     for &(tool, required) in HostTool::ALL {
         if required {
             drop(tool.path());

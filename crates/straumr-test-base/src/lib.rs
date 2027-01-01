@@ -13,6 +13,7 @@ mod hex;
 #[cfg(target_os = "linux")]
 pub mod limits;
 pub mod pem;
+pub mod program;
 pub mod random;
 mod scratch;
 mod settings;

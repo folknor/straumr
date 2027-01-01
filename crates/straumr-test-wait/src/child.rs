@@ -268,6 +268,10 @@ impl std::fmt::Debug for PeerOutput {
 }
 
 impl PeerOutput {
+    pub fn status(&self) -> std::process::ExitStatus {
+        self.status
+    }
+
     pub fn new(status: std::process::ExitStatus, stdout: Vec<u8>, stderr: Vec<u8>) -> Self {
         Self {
             status,
