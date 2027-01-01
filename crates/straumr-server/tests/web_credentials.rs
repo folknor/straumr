@@ -1,5 +1,5 @@
 //! The allocator observes every thread, so run the check in a child process.
-#![cfg(all(feature = "web", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#![cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 
 use straumr_server::{
     Method,

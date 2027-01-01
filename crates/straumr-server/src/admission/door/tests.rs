@@ -11,7 +11,8 @@ use std::{
     rc::Rc,
     sync::mpsc::{Receiver, sync_channel},
 };
-use straumr_test_support::{AskedClock, HandClock};
+use straumr_test_host::AskedClock;
+use straumr_test_support::HandClock;
 
 const STEP: Duration = Duration::from_secs(1);
 const PEER: Peer = Peer::Tcp(std::net::SocketAddr::new(

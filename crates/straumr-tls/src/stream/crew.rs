@@ -1185,7 +1185,7 @@ mod tests {
         use std::io::Read;
         use std::os::unix::net::UnixStream;
         let (device, peer) = UnixStream::pair().unwrap();
-        let mut peer = straumr_test_support::Peer::new(peer, patience());
+        let mut peer = straumr_test_host::Peer::new(peer, patience());
         let readiness = Readiness::new(device.into());
         {
             let mut cx = Context::from_waker(Waker::noop());

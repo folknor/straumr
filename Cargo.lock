@@ -1548,6 +1548,7 @@ dependencies = [
  "straumr-host",
  "straumr-http-core",
  "straumr-pki",
+ "straumr-test-host",
  "straumr-test-support",
  "straumr-test-tls",
  "straumr-tls",
@@ -1576,6 +1577,7 @@ dependencies = [
  "straumr-proxy",
  "straumr-server",
  "straumr-sftp",
+ "straumr-test-host",
  "straumr-test-support",
  "straumr-test-tls",
  "straumr-tls",
@@ -1663,6 +1665,7 @@ dependencies = [
  "straumr-host",
  "straumr-http-core",
  "straumr-pki",
+ "straumr-test-host",
  "straumr-test-support",
  "straumr-test-tls",
  "straumr-tls",
@@ -1725,6 +1728,7 @@ dependencies = [
  "straumr-http",
  "straumr-http-core",
  "straumr-pki",
+ "straumr-test-host",
  "straumr-test-support",
  "straumr-test-tls",
  "straumr-tls",
@@ -1753,6 +1757,7 @@ dependencies = [
  "straumr-host",
  "straumr-http-core",
  "straumr-pki",
+ "straumr-test-host",
  "straumr-test-support",
  "straumr-test-tls",
  "straumr-tls",
@@ -1777,6 +1782,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "straumr-test-host"
+version = "0.0.2"
+dependencies = [
+ "rustix",
+ "socket2",
+ "straumr-base",
+ "straumr-host",
+ "straumr-test-support",
+ "straumr-test-wait",
+]
+
+[[package]]
 name = "straumr-test-http1"
 version = "0.0.2"
 dependencies = [
@@ -1791,7 +1808,6 @@ dependencies = [
  "crc32fast",
  "mbrotli",
  "rustix",
- "socket2",
  "straumr-base",
  "straumr-diagnostics",
  "straumr-host",
@@ -1842,6 +1858,7 @@ dependencies = [
  "straumr-diagnostics",
  "straumr-host",
  "straumr-pki",
+ "straumr-test-host",
  "straumr-test-support",
  "straumr-test-tls",
  "tokio",
@@ -1866,7 +1883,7 @@ dependencies = [
  "straumr-host",
  "straumr-http-core",
  "straumr-pki",
- "straumr-proxy",
+ "straumr-test-host",
  "straumr-test-support",
  "straumr-test-tls",
  "straumr-test-ws",

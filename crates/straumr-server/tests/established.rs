@@ -1,6 +1,5 @@
 //! What the process-wide diagnostics hear of TLS that a server has set up. The observer hears the
 //! threads of all servers here, which are told apart by their numbers.
-#![cfg(all(feature = "web", feature = "tokio", feature = "tls"))]
 use std::{
     io::{self, Read, Write},
     net::SocketAddr,
@@ -19,8 +18,8 @@ use straumr_server::{
     tls::{Acceptor, Identity},
     web::{self, App, runtime},
 };
+use straumr_test_host::{Peer, SkewedClock};
 use straumr_test_support::process_events;
-use straumr_test_support::{Peer, SkewedClock};
 use straumr_tls::tls::Negotiated;
 use straumr_tls::{
     TlsStream,

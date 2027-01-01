@@ -41,7 +41,9 @@ fn wait_resource_pressure_and_listener_context() {
 }
 
 #[cfg(test)]
-use straumr_test_support::{AskedClock, patience};
+use straumr_test_host::AskedClock;
+#[cfg(test)]
+use straumr_test_support::patience;
 
 #[cfg(test)]
 #[test]
@@ -84,14 +86,10 @@ fn term(stop: &Arc<Hall<Blocking>>) -> Term<Blocking> {
 }
 /// With one connection, which has a request.
 #[cfg(test)]
-fn draining() -> (
-    Arc<Hall<Blocking>>,
-    straumr_test_support::Peer,
-    Seat<Blocking>,
-) {
+fn draining() -> (Arc<Hall<Blocking>>, straumr_test_host::Peer, Seat<Blocking>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
-    let peer = straumr_test_support::Peer::connect(address, patience());
+    let peer = straumr_test_host::Peer::connect(address, patience());
     let socket = listener.accept().unwrap().0;
     let stop = Hall::detached();
     let seat = stop

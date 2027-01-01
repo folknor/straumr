@@ -1,5 +1,4 @@
 //! What a failure is called over real TLS, beside the same one without it.
-#![cfg(feature = "blocking")]
 use std::{
     io::{self, Read, Write},
     net::{SocketAddr, TcpListener},
@@ -10,7 +9,8 @@ use straumr_dial::*;
 use straumr_http::ErrorKind;
 use straumr_http::*;
 use straumr_pki::RootCertStore;
-use straumr_test_support::{Peer, patience, read_head};
+use straumr_test_host::{Peer, read_head};
+use straumr_test_support::patience;
 use straumr_test_tls::ServerCertificate;
 use straumr_tls::tls::{
     ClientAuth, ClientConfig, ClientPolicy, Connection, Error as TlsError, Identity,

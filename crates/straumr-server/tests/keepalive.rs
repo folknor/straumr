@@ -1,11 +1,7 @@
 //! What the system says about the keepalive of a connection the server has
 //! accepted. The options go through socket2, whose units and defaults differ by
 //! platform.
-#![cfg(all(
-    any(target_os = "linux", target_os = "macos", windows),
-    feature = "tokio",
-    feature = "web"
-))]
+#![cfg(any(target_os = "linux", target_os = "macos", windows))]
 
 #[path = "support/bind.rs"]
 mod bind;

@@ -12,7 +12,8 @@ use straumr_http::{BlockingClient, Config, ConnectStage, Error, ErrorKind, Reque
 use straumr_http_core::HttpRule;
 use straumr_pki::{CertificateReason, RootCertStore};
 use straumr_server::tls::{Acceptor, Identity};
-use straumr_test_support::{ClosedPort, patience, read_head};
+use straumr_test_host::{ClosedPort, read_head};
+use straumr_test_support::patience;
 use straumr_tls::tls::{Error as TlsError, Trust};
 use straumr_ws as ws;
 
@@ -25,7 +26,7 @@ fn the_test_tunnel_checks_its_destination_and_returns_the_failure() {
     use std::io::Write;
     let closed = ClosedPort::new();
     let (address, task) = tunnel(closed.address(), 1, Way::Tunnel);
-    let mut client = straumr_test_support::Peer::connect(address, patience());
+    let mut client = straumr_test_host::Peer::connect(address, patience());
     client
         .write_all(b"CONNECT localhost:0 HTTP/1.1\r\n\r\n")
         .unwrap();
@@ -773,7 +774,7 @@ fn connect_refusals_reach_the_client_with_the_proxy_cause() {
         (403, ErrorKind::ProxyRefused(StatusCode::FORBIDDEN)),
     ] {
         let (addr, peer) = serve(1, move |mut socket| {
-            let request = straumr_test_support::read_head(&mut socket);
+            let request = straumr_test_host::read_head(&mut socket);
             assert!(request.starts_with("CONNECT example.invalid:443 HTTP/1.1\r\n"));
             socket.write_all(format!("HTTP/1.1 {status} Refused\r\nProxy-Authenticate: Basic realm=test\r\nContent-Length: 0\r\n\r\n").as_bytes())
         });

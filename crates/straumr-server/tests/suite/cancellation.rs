@@ -12,7 +12,8 @@ use straumr_server::{
     BodyError, Cancelled, FailureCause, HttpRule, ListenerEvent, NonZeroDuration, Phase, Response,
     blocking::*,
 };
-use straumr_test_support::{AskedClock, HandClock, Peer, eventually, patience};
+use straumr_test_host::{AskedClock, Peer};
+use straumr_test_support::{HandClock, eventually, patience};
 
 use crate::support;
 

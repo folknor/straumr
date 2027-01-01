@@ -4,10 +4,8 @@
 //!
 //! The child sees every block freed in its process.
 use straumr_http::{BlockingClient, Config, ConnectStage, Request, http::HeaderValue};
-use straumr_test_support::{
-    ClosedPort,
-    freed::{Freed, search},
-};
+use straumr_test_host::ClosedPort;
+use straumr_test_support::freed::{Freed, search};
 
 #[global_allocator]
 static ALLOCATOR: Freed = Freed;

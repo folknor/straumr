@@ -1,7 +1,7 @@
-//! Host dependencies, filesystem isolation, connected peers and servers of them, heads of HTTP,
-//! closed ports, a clock moved by hand, Tokio time that stands still, the dates of certificates, hang
-//! guards, allocation counts, a look at what is freed, the diagnostics of a thread or child process, hex
-//! and streams of numbers for workspace tests. The HTTP references here are shared
+//! Host dependencies, filesystem isolation, a clock moved by hand, Tokio time that stands still,
+//! the dates of certificates, hang guards, allocation counts, a look at what is freed,
+//! the diagnostics of a thread or child process, hex and streams of numbers for workspace tests.
+//! The HTTP references here are shared
 //! by conformance tests and drivers without depending on any HTTP implementation.
 #![deny(unsafe_code)]
 
@@ -22,13 +22,9 @@ mod clock;
 pub mod codings;
 pub mod compiler;
 pub use straumr_test_wait::panic_text;
-mod roles;
-pub use roles::{LiveThreads, count_threads, current_thread_is, live_threads};
-pub use straumr_host::ThreadRole;
 mod dates;
 mod full;
 pub mod guide;
-mod head;
 mod hex;
 pub mod hpack;
 pub mod http1;
@@ -38,7 +34,6 @@ pub mod http_date;
 pub mod limits;
 mod machine;
 pub mod multipart;
-mod net;
 #[cfg(feature = "observer")]
 mod observed;
 #[cfg(feature = "observer")]
@@ -58,23 +53,17 @@ macro_rules! isolated_test {
         }
     };
 }
-mod peer;
 pub mod pem;
 pub mod random;
-mod server;
-pub use clock::{AskedClock, HandClock, Mover, Readings, SkewedClock, SleepMark, Wait};
+pub use clock::{HandClock, Mover, Readings, SleepMark, Wait};
 pub use dates::{
     EXPIRED, FIXTURE, UnixValidity, VALID_FROM, VALID_UNTIL, recent_at, recent_validity,
 };
 pub use full::{Connection, Room, arrived, fill};
-pub use head::{Head, head_so_far, next_head, read_head, read_head_async, receive_head};
 pub use hex::{from_hex, from_hex_vec};
 pub use machine::{TEST_ROOT, bundle, is_test_machine, on_test_machine, with_bundle};
-pub use net::ClosedPort;
 #[cfg(feature = "observer")]
 pub use observed::{observe, observed, observed_as};
-pub use peer::{Peer, accept_until};
-pub use server::{Expecting, Server};
 // How a test waits, for every crate that can use this one.
 pub use straumr_test_wait::{
     Guard, Progress, Unfinished, WhenWoken, child, end_of, eventually, guarded, hostile, joined,
@@ -737,4 +726,20 @@ pub fn require_loopback_lookup() {
             .any(|a| a.ip().is_loopback()),
         "test host needs a loopback address for localhost"
     );
+}
+
+/// Count Linux task names as bytes, including names truncated within a UTF-8 character.
+pub fn count_threads(matches: impl Fn(&[u8]) -> bool) -> std::io::Result<usize> {
+    let mut count = 0;
+    for task in std::fs::read_dir("/proc/self/task")? {
+        let path = task?.path();
+        match std::fs::read(path.join("comm")) {
+            Ok(name) => {
+                count += usize::from(matches(name.strip_suffix(b"\n").unwrap_or(&name)));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !path.try_exists()? => (),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(count)
 }

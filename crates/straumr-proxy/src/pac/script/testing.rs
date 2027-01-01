@@ -9,7 +9,7 @@ use crate::pac_source::PortableSource as Source;
 use std::{sync::Arc, time::Duration};
 use straumr_base::time::Cutoff;
 use straumr_dial::TlsPolicy;
-use straumr_test_support::Server;
+use straumr_test_host::Server;
 pub(super) const PAC: &str = "function FindProxyForURL(u, h) { return 'DIRECT'; }";
 pub(super) fn plain(status: &str, fields: &str, body: &str) -> Vec<u8> {
     let length = body.len();

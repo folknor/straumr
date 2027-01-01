@@ -108,10 +108,21 @@ class Checks(unittest.TestCase):
 
         crypto = "straumr-crypto"
         for name, crate, cases in [
+            ("test-support-without-host", "straumr-test-support", [
+                ([("straumr-host", "normal")], True), ([("straumr-host", "dev")], False),
+            ]),
+            ("crypto-without-host", crypto, [
+                ([("straumr-test-support", "dev"), ("straumr-test-support", "straumr-host", "normal")], True),
+                ([("straumr-test-support", "dev"), ("straumr-test-support", "straumr-host", "dev")], False),
+            ]),
+            ("ws-without-proxy", "straumr-ws", [
+                ([("straumr-proxy", "dev")], True),
+                ([("straumr-test-ws", "dev"), ("straumr-test-ws", "straumr-proxy", "normal")], True),
+            ]),
             ("http-core-without-host", "straumr-http-core", [
                 ([("straumr-host", "normal")], True), ([("straumr-host", "build")], True),
                 ([("straumr-base", "normal"), ("straumr-base", "straumr-host", "normal")], True),
-                ([("straumr-test-support", "dev"), ("straumr-test-support", "straumr-host", "normal")], False),
+                ([("straumr-test-support", "dev"), ("straumr-test-support", "straumr-host", "normal")], True),
             ]),
             ("pki-without-tls", "straumr-pki", [
                 ([("straumr-tls", "normal")], True), ([("straumr-tls", "dev")], True),
@@ -121,7 +132,7 @@ class Checks(unittest.TestCase):
             ("pki-without-host", "straumr-pki", [
                 ([("straumr-host", "normal")], True), ([("straumr-host", "build")], True),
                 ([(crypto, "normal"), (crypto, "straumr-host", "normal")], True),
-                ([("straumr-test-support", "dev"), ("straumr-test-support", "straumr-host", "normal")], False),
+                ([("straumr-test-support", "dev"), ("straumr-test-support", "straumr-host", "normal")], True),
             ]),
             ("sftp-without-crypto", "straumr-sftp", [
                 ([(crypto, "normal")], True), ([(crypto, "dev")], True), ([(crypto, "build")], True),
@@ -830,6 +841,12 @@ class Checks(unittest.TestCase):
             (["test-trust-owner-connectors"], [("HttpConnector::shared_system()", 1)]),
             # This rule scans this file too.
             (["test-scratch-outside-build-dir"], [('env!("CARGO_TARGET_' 'TMPDIR")', 1)]),
+            (["test-required-features"], [
+                ('#![cfg(feature = "tls")]', 1),
+                ('#![cfg(all(\n any(unix, windows), feature = "web"))]', 1),
+                ('#![cfg(all(unix, any(feature = "blocking", feature = "tokio")))]', 0),
+                ('#[cfg(feature = "tls")]', 0),
+            ]),
             (["no-kernel-timeouts"], [("socket.set_read_timeout(Some(limit))?;", 1)]),
             (["test-peer-resolution"], [('Command::new("ssh")', 1)]),
             (["test-environment-owners"], [('env::var("STRAUMR_TEST")', 1)]),

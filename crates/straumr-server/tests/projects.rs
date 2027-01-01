@@ -1,5 +1,4 @@
 //! Combinations used by the HTTP services, over local transports.
-#![cfg(all(feature = "tokio", feature = "json", feature = "form"))]
 
 #[path = "support/bind.rs"]
 mod bind;

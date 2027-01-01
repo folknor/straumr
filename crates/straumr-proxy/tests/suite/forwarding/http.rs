@@ -178,7 +178,7 @@ fn redirect_distinguishes_connect_and_forward_challenges() {
 fn scripted_login(
     user: &str,
     replies: &'static [(u16, bool)],
-) -> (ProxyConnector, Log, straumr_test_support::Server) {
+) -> (ProxyConnector, Log, straumr_test_host::Server) {
     use std::io::Write;
     let log = Log::default();
     let requests = Arc::clone(&log);

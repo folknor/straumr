@@ -18,7 +18,8 @@ use straumr_server::{
     BodyError, BodyLimit, FinalStatus, Method, Response, UsageError,
     web::{self, App, BodyFilter, Config, ContextInfo, NoWorker, Reply, Request, blocking::Server},
 };
-use straumr_test_support::{AskedClock, Peer, eventually, patience};
+use straumr_test_host::{AskedClock, Peer};
+use straumr_test_support::{eventually, patience};
 
 mod sent_on;
 
@@ -710,7 +711,7 @@ fn a_head_does_not_wait_for_what_a_filter_takes_away() {
         peer.write_all(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
             .unwrap();
         let mut out = Vec::new();
-        straumr_test_support::read_head(&mut peer);
+        straumr_test_host::read_head(&mut peer);
         seen.send(()).unwrap();
         peer.read_to_end(&mut out).unwrap();
         assert_eq!(out, if fails { &b""[..] } else { b"0\r\n\r\n" });

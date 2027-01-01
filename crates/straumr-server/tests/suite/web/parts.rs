@@ -143,7 +143,8 @@ fn a_form_can_be_read_in_both_ways_by_turns() {
         io::{Read as _, Write as _},
         sync::mpsc,
     };
-    use straumr_test_support::{AskedClock, patience};
+    use straumr_test_host::AskedClock;
+    use straumr_test_support::patience;
 
     // Only a clock query inside next_blocking on the handler thread counts.
     // Each piece ends exactly at the end of the headers, so the upload pump

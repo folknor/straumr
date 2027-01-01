@@ -30,7 +30,8 @@ use straumr_server::{
     blocking::{self, Decision},
     web::{self, App, BodyFilter, Config, ContextInfo, Reply, Request, multipart::Limits, runtime},
 };
-use straumr_test_support::{AskedClock, HandClock, Peer, eventually, patience};
+use straumr_test_host::{AskedClock, Peer};
+use straumr_test_support::{HandClock, eventually, patience};
 
 use crate::support;
 

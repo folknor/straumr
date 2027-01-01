@@ -1,5 +1,4 @@
 //! Which version of HTTP a client asks for, and speaks, under each policy.
-#![cfg(feature = "blocking")]
 #[cfg(feature = "h2")]
 use std::{io::Read, num::NonZeroUsize};
 use std::{
@@ -14,7 +13,8 @@ use std::{
 use straumr_dial::*;
 use straumr_http::*;
 use straumr_pki::RootCertStore;
-use straumr_test_support::{Peer, next_head as head, patience};
+use straumr_test_host::{Peer, next_head as head};
+use straumr_test_support::patience;
 use straumr_test_tls::ServerCertificate;
 use straumr_tls::tls::{Connection, ServerConfig, ServerPolicy, Trust};
 

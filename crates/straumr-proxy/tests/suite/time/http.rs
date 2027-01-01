@@ -10,7 +10,7 @@ fn ahead() -> Arc<HandClock> {
     HandClock::at(SystemClock.now() + Duration::from_secs(3600))
 }
 /// Lets `time` pass on this clock once it has been asked, and does not answer.
-fn silent(clock: &Arc<HandClock>, time: Duration) -> straumr_test_support::Server {
+fn silent(clock: &Arc<HandClock>, time: Duration) -> straumr_test_host::Server {
     let clock = Arc::clone(clock);
     serve(move |mut s| {
         s.set_read_timeout(straumr_base::time::Timeout::Off);

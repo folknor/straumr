@@ -1,6 +1,6 @@
 //! The Tokio driver over a Unix socket whose peer reads no more, which Linux tells nobody who
 //! waits for room.
-#![cfg(all(target_os = "linux", feature = "tokio"))]
+#![cfg(target_os = "linux")]
 
 use std::{
     io,

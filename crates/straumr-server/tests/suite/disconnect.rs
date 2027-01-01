@@ -15,9 +15,8 @@ use straumr_server::{
     Response,
     web::{self, App, Config, ContextInfo, OnDisconnect, Reply, Request, runtime},
 };
-use straumr_test_support::{
-    HandClock, Peer, join_woken, patience, paused, read_head, woken_within,
-};
+use straumr_test_host::{Peer, read_head};
+use straumr_test_support::{HandClock, join_woken, patience, paused, woken_within};
 use support::{AnyStop, BEYOND, Running};
 use tokio::{
     io::AsyncWriteExt as _,

@@ -29,5 +29,13 @@ proptest = { workspace = true, features = ["std"] }
 straumr-test-http1.workspace = true
 straumr-test-support.workspace = true
 
+[[test]]
+name = "http2"
+required-features = ["h2"]
+
+[[test]]
+name = "settings"
+required-features = ["h2"]
+
 [lints]
 workspace = true

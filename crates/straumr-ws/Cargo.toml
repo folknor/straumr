@@ -45,6 +45,18 @@ futures-sink = { workspace = true, optional = true }
 sync_wrapper = { workspace = true, optional = true }
 
 [[test]]
+name = "async_model"
+required-features = ["tokio"]
+
+[[test]]
+name = "connections"
+required-features = ["tokio"]
+
+[[test]]
+name = "unix"
+required-features = ["tokio"]
+
+[[test]]
 name = "dial"
 required-features = ["dial", "tokio"]
 
@@ -57,6 +69,7 @@ name = "shutdown"
 required-features = ["tls"]
 
 [dev-dependencies]
+straumr-test-host.workspace = true
 straumr-pki.workspace = true
 straumr-dial.workspace = true
 straumr-diagnostics = { workspace = true, features = ["observer"] }
@@ -65,7 +78,6 @@ straumr-test-tls.workspace = true
 straumr-test-ws.workspace = true
 # A caller can bring its TLS without the feature `tls`, so the tests do too.
 straumr-tls = { workspace = true, features = ["tokio"] }
-straumr-proxy = { workspace = true, features = ["http-connector"] }
 futures-util = { workspace = true, features = ["sink", "std"] }
 socket2.workspace = true
 proptest = { workspace = true, features = ["std"] }

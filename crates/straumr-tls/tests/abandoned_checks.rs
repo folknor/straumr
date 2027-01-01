@@ -1,6 +1,5 @@
 //! Certificate checks that hang after their handshakes were given up. The limit on them is
 //! one for the whole process, so the test runs in a child.
-#![cfg(feature = "tokio")]
 use std::{
     error::Error as _,
     io,
@@ -209,8 +208,8 @@ fn told(result: &io::Result<()>) -> Option<AlertDescription> {
 }
 
 /// Threads of ours, on the one system where that can be read.
-fn threads() -> Option<straumr_test_support::LiveThreads> {
-    straumr_test_support::live_threads(straumr_test_support::ThreadRole::TlsJob)
+fn threads() -> Option<straumr_test_host::LiveThreads> {
+    straumr_test_host::live_threads(straumr_test_host::ThreadRole::TlsJob)
 }
 
 async fn refusing(ends: &Ends) -> bool {

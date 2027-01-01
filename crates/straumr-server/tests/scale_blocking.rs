@@ -1,4 +1,4 @@
-#![cfg(all(feature = "web", target_os = "linux"))]
+#![cfg(target_os = "linux")]
 //! What idle connections cost on the blocking application server.
 #[path = "support/bind.rs"]
 mod bind;
@@ -27,7 +27,7 @@ fn status(key: &str) -> usize {
 }
 fn exchange(s: &mut (impl Read + Write)) {
     s.write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n").unwrap();
-    let head = straumr_test_support::read_head(s);
+    let head = straumr_test_host::read_head(s);
     assert!(head.starts_with("HTTP/1.1 204"), "{head:?}");
 }
 
@@ -77,7 +77,7 @@ fn scale_idle_blocking() {
         exchange(s);
     }
     println!("a second request on each in {:?}", start.elapsed());
-    let mut extra = straumr_test_support::Peer::loopback(addr);
+    let mut extra = straumr_test_host::Peer::loopback(addr);
     exchange(&mut extra);
     stop.shutdown();
     assert_eq!(

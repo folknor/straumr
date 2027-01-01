@@ -1,5 +1,4 @@
 //! SystemTrust in real handshakes. The same tests run on every platform.
-#![cfg(feature = "system-trust")]
 use std::{
     io::{self, Read, Write},
     net::{TcpListener, TcpStream},
@@ -10,7 +9,8 @@ use straumr_pki::{
     CertificateReason, SystemTrust,
     x509::{Certificate, Time, Validity},
 };
-use straumr_test_support::{Peer, on_test_machine, patience};
+use straumr_test_host::Peer;
+use straumr_test_support::{on_test_machine, patience};
 use straumr_tls::{
     TlsStream,
     tls::ProtocolVersion::*,
@@ -58,7 +58,7 @@ fn serve_on(address: &str) -> (u16, Vec<u8>, thread::JoinHandle<()>) {
         let Ok(mut tls) = TlsStream::new(socket, Connection::server(&config)) else {
             return;
         };
-        if !straumr_test_support::head_so_far(&mut tls).ends_with(b"\r\n\r\n") {
+        if !straumr_test_host::head_so_far(&mut tls).ends_with(b"\r\n\r\n") {
             return;
         }
         tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")

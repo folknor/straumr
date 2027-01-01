@@ -1,5 +1,4 @@
 //! Who gets content in a coding, which this server never decodes.
-#![cfg(feature = "web")]
 use futures_lite::future::block_on;
 use std::{
     sync::{

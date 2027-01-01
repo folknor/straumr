@@ -14,7 +14,8 @@ use std::{
 };
 
 use common::{client_frame, close_payload, server_frame};
-use straumr_test_support::{Peer, patience};
+use straumr_test_host::Peer;
+use straumr_test_support::patience;
 use straumr_tls::{TlsStream, tls::Connection as Tls};
 use straumr_ws::{
     ClientHandshake, Connection, Error, Keepalive, Message, WsError,

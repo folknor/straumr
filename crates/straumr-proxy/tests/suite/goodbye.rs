@@ -28,7 +28,8 @@ use straumr_proxy::{
         },
     },
 };
-use straumr_test_support::{HandClock, Peer, patience};
+use straumr_test_host::Peer;
+use straumr_test_support::{HandClock, patience};
 use straumr_test_tls::ServerCertificate;
 use support::head_so_far;
 
@@ -48,7 +49,7 @@ type Talk = Box<dyn FnOnce(&mut Session) + Send>;
 /// An `https` proxy that deals with one connection after another as each of `talks` says.
 /// Then it reads to the end, and hands over whether that was announced.
 struct Watching {
-    _server: straumr_test_support::Server,
+    _server: straumr_test_host::Server,
     route: String,
     policy: TlsPolicy,
     ends: mpsc::Receiver<bool>,
@@ -60,7 +61,7 @@ impl Watching {
         let port = listener.local_addr().unwrap().port();
         let (tx, ends) = mpsc::channel();
         let mut talks = talks.into_iter();
-        let worker = straumr_test_support::Server::serial(listener, move |socket| {
+        let worker = straumr_test_host::Server::serial(listener, move |socket| {
             let talk = talks.next().expect("unexpected connection");
             let mut session = TlsStream::new(socket, Connection::server(&server)).unwrap();
             talk(&mut session);

@@ -435,8 +435,7 @@ fn a_change_of_network_parts_the_dials_of_two_requests() {
     })
     .unwrap();
     let asked = || {
-        let mut peer =
-            straumr_test_support::Peer::accept(&listener, straumr_test_support::patience());
+        let mut peer = straumr_test_host::Peer::accept(&listener, straumr_test_support::patience());
         let head = head_so_far(&mut peer);
         assert!(head.starts_with(b"CONNECT far.test:443 "));
         peer
@@ -643,7 +642,7 @@ process.stdin.on('end',()=>process.exit(0))
 fn a_dial_that_fails_is_named_as_without_a_proxy() {
     use straumr_dial::Direct;
     use straumr_http::{ConnectStage, ErrorKind};
-    let closed = straumr_test_support::ClosedPort::new();
+    let closed = straumr_test_host::ClosedPort::new();
     let url = format!("http://{}/", closed.address());
     let through = |route: Option<String>| -> Arc<dyn straumr_dial::Connector> {
         match route {

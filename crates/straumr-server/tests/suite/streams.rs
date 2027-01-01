@@ -17,7 +17,8 @@ use straumr_server::{
     blocking,
     web::{self, App, BodyFilter, Config, ContextInfo, Reply, sse},
 };
-use straumr_test_support::{Peer, patience};
+use straumr_test_host::Peer;
+use straumr_test_support::patience;
 use support::BEYOND;
 #[cfg(feature = "tokio")]
 use tokio::io::AsyncWriteExt as _;

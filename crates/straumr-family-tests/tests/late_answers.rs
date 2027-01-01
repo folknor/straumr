@@ -17,7 +17,8 @@ use std::{
 use straumr_dial::TlsPolicy;
 use straumr_http::{Body, Client, Config, Method, ProtocolPolicy, Request};
 use straumr_proxy::{HttpConnector, Proxy, ProxyConnector, Resolver, Route};
-use straumr_test_support::{HandClock, Peer, eventually, patience, read_head, watched};
+use straumr_test_host::{Peer, read_head};
+use straumr_test_support::{HandClock, eventually, patience, watched};
 use straumr_test_tls::ServerCertificate;
 use straumr_tls::{
     TlsStream,

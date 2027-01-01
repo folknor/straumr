@@ -10,7 +10,8 @@ use std::{
 };
 use straumr_base::time::Timeout;
 use straumr_host::socket::TimedSocket;
-use straumr_test_support::{HandClock, Peer};
+use straumr_test_host::Peer;
+use straumr_test_support::HandClock;
 use straumr_test_tls::ServerCertificate;
 use straumr_tls::{
     TlsStream,

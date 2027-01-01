@@ -1,5 +1,5 @@
 use super::*;
-use straumr_test_support::read_head;
+use straumr_test_host::read_head;
 
 /// The socket is a peer of the tests, which has timeouts of its own.
 fn websocket<S: Read + Write>(

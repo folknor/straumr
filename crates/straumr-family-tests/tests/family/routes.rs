@@ -8,7 +8,8 @@ use std::{
 };
 use straumr_dial::{Connector, Direct, TlsPolicy};
 use straumr_proxy::{HttpConnector, Proxy, ProxyConnector, Resolver, Route};
-use straumr_test_support::{Peer, patience};
+use straumr_test_host::Peer;
+use straumr_test_support::patience;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Way {
@@ -99,7 +100,7 @@ fn allow_disconnect(result: io::Result<()>) -> io::Result<()> {
     }
 }
 
-pub use straumr_test_support::Expecting as Served;
+pub use straumr_test_host::Expecting as Served;
 
 /// The clients make their attempts in order. Each gets its own bound.
 pub fn serve(
@@ -116,7 +117,7 @@ pub fn tunnel(origin: SocketAddr, count: usize, way: Way) -> (SocketAddr, Served
         if way == Way::Socks {
             assert_eq!(socks(&mut peer)?, origin.port());
         } else {
-            let head = straumr_test_support::receive_head(&mut peer).complete()?;
+            let head = straumr_test_host::receive_head(&mut peer).complete()?;
             let expected = format!("CONNECT localhost:{} HTTP/1.1\r\n", origin.port());
             if !head.starts_with(expected.as_bytes()) {
                 return Err(io::Error::new(

@@ -16,7 +16,8 @@ use straumr_server::{
         sse,
     },
 };
-use straumr_test_support::{HandClock, Peer as Client, eventually, patience, read_head};
+use straumr_test_host::{Peer as Client, read_head};
+use straumr_test_support::{HandClock, eventually, patience};
 use straumr_ws::{
     AcceptPolicy, CloseCode, Connection, Endpoint, Message, Transport, blocking::WebSocket,
 };

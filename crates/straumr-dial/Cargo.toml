@@ -43,6 +43,7 @@ self_cell.workspace = true
 rustix = { workspace = true, optional = true }
 
 [dev-dependencies]
+straumr-test-host.workspace = true
 straumr-crypto.workspace = true
 straumr-diagnostics = { workspace = true, features = ["observer"] }
 tokio = { workspace = true, features = ["macros", "test-util"] }
@@ -56,6 +57,14 @@ rustix = { workspace = true, features = ["net", "process"] }
 
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys = { workspace = true, features = ["Win32_Networking_WinSock"] }
+
+[[test]]
+name = "no_descriptors"
+required-features = ["blocking"]
+
+[[test]]
+name = "reactor"
+required-features = ["blocking"]
 
 [lints]
 workspace = true

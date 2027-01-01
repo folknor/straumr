@@ -20,7 +20,8 @@ pub(crate) use straumr_proxy::{
     RouteError as Error, RouteStep, RouteTaken, SocksReply, Target, TimeLimit,
     straumr_tls::tls::Trust,
 };
-pub(crate) use straumr_test_support::{ClosedPort, HandClock, Peer, eventually};
+pub(crate) use straumr_test_host::{ClosedPort, Peer};
+pub(crate) use straumr_test_support::{HandClock, eventually};
 pub(crate) use support::*;
 
 pub(crate) fn resolver(routes: &[&str]) -> Resolver {
@@ -105,7 +106,7 @@ impl<T, F: Future<Output = Result<T, ConnectError>>> Attempt<F> {
 /// the client goes. It counts those it has heard out.
 pub(crate) fn silent_after(
     hear: impl Fn(&mut Peer) + Send + Sync + 'static,
-) -> (straumr_test_support::Server, Asked) {
+) -> (straumr_test_host::Server, Asked) {
     let asked = Asked::default();
     let count = Arc::clone(&asked);
     let addr = serve(move |mut s| {

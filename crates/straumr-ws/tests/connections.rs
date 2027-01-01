@@ -5,8 +5,6 @@
 //!
 //! The allocator counts the whole process, so measure in a child.
 
-#![cfg(feature = "tokio")]
-
 use std::{
     future::poll_fn,
     pin::pin,

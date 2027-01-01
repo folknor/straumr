@@ -1,5 +1,4 @@
 //! HTTPS over every listener, against our own client, OpenSSL and Node.
-#![cfg(all(feature = "web", feature = "tls", feature = "tokio"))]
 #[path = "../support/bind.rs"]
 mod bind;
 use crate::bind::Loopback as _;
@@ -25,7 +24,8 @@ use straumr_server::{
     tls::{Acceptor, Identity, Info},
     web::{self, App, ContextInfo, Reply, runtime},
 };
-use straumr_test_support::{HandClock, Peer, eventually, patience};
+use straumr_test_host::Peer;
+use straumr_test_support::{HandClock, eventually, patience};
 use straumr_tls::{
     TlsStream,
     tls::ProtocolVersion::{TLSv1_2, TLSv1_3},

@@ -285,7 +285,8 @@ fn only_the_wires_own_wait_expires_the_handshake() {
 /// Its reset has come before the shutdown. What could not be written is no such end.
 #[test]
 fn a_peer_that_is_gone_is_reported_to_the_closer() {
-    use straumr_test_support::{Peer, eventually, patience};
+    use straumr_test_host::Peer;
+    use straumr_test_support::{eventually, patience};
     let (peer, mut wire) = wire_to(Registration::Claimed, |address| {
         Peer::connect_to_reset(address, patience())
     });

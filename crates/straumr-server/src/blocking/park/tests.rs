@@ -2,7 +2,8 @@ use super::*;
 use crate::clock::system;
 use std::{io::Write, net::TcpStream, thread};
 use straumr_base::time::Timeout;
-use straumr_test_support::{AskedClock, Connection, HandClock, Peer, eventually, fill, patience};
+use straumr_test_host::{AskedClock, Peer};
+use straumr_test_support::{Connection, HandClock, eventually, fill, patience};
 
 fn tcp(socket: &Endpoint) -> &TcpStream {
     match socket {
@@ -650,8 +651,7 @@ fn a_clock_that_panics_costs_a_pause_and_nobody_the_poller() {
     use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
     static PANICS: AtomicU32 = AtomicU32::new(0);
     let clock = AskedClock::new(|| {
-        let watches =
-            straumr_test_support::current_thread_is(straumr_test_support::ThreadRole::Poll);
+        let watches = straumr_test_host::current_thread_is(straumr_test_host::ThreadRole::Poll);
         let panics = || PANICS.try_update(SeqCst, SeqCst, |n| n.checked_sub(1));
         assert!(!watches || panics().is_err(), "test clock panic");
     });

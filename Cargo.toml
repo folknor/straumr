@@ -66,6 +66,7 @@ straumr-test-support = { path = "crates/straumr-test-support" }
 # The same without its defaults, for straumr-bench: a member cannot turn off the
 # defaults of what it inherits.
 straumr-test-support-unobserved = { package = "straumr-test-support", path = "crates/straumr-test-support", default-features = false }
+straumr-test-host = { path = "crates/straumr-test-host" }
 straumr-test-http1 = { path = "crates/straumr-test-http1" }
 straumr-test-tls = { path = "crates/straumr-test-tls" }
 straumr-test-wait = { path = "crates/straumr-test-wait" }

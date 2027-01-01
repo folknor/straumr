@@ -9,7 +9,8 @@ use std::{
     thread,
 };
 
-use straumr_test_support::{Peer, patience};
+use straumr_test_host::Peer;
+use straumr_test_support::patience;
 use straumr_ws::{ClientHandshake, CloseCode, Connection, Event, ServerHandshake, WsError};
 
 /// Reads until `parse` reports a complete head (`Ok(Some)`) or refuses it;

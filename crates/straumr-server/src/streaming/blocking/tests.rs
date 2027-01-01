@@ -174,14 +174,10 @@ fn takeover_waits_over_tls_accumulate_until_all_is_taken() {
 fn waits_accumulate(
     open: impl FnOnce(
         std::net::TcpStream,
-        straumr_test_support::Peer,
+        straumr_test_host::Peer,
         &Arc<HandClock>,
         &Config,
-    ) -> (
-        Link<Transport>,
-        endpoint::Endpoint,
-        straumr_test_support::Peer,
-    ),
+    ) -> (Link<Transport>, endpoint::Endpoint, straumr_test_host::Peer),
 ) {
     use straumr_base::time::Timeout;
     let clock = HandClock::new();
@@ -190,7 +186,7 @@ fn waits_accumulate(
     let second = Duration::from_secs(1);
     cfg.transport.write_timeout = Timeout::After(10 * second);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let peer = straumr_test_support::Peer::connect(
+    let peer = straumr_test_host::Peer::connect(
         listener.local_addr().unwrap(),
         straumr_test_support::patience(),
     );
@@ -248,7 +244,7 @@ fn a_refused_interim_response_is_not_the_connections_failure() {
     for panics in [false, true] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let limit = Duration::from_secs(5);
-        let _peer = straumr_test_support::Peer::connect(listener.local_addr().unwrap(), limit);
+        let _peer = straumr_test_host::Peer::connect(listener.local_addr().unwrap(), limit);
         let (socket, _) = listener.accept().unwrap();
         socket.set_nonblocking(true).unwrap();
         let cfg = Config::default();
@@ -334,10 +330,10 @@ fn lend(upload: Option<Upload>, state: Arc<UploadState>) -> Arc<Lent> {
     })
 }
 /// An upload of so many bytes, whose head has been read, with the one who sends it.
-fn uploading(length: u64, cfg: &Config) -> (Borrowed, straumr_test_support::Peer) {
+fn uploading(length: u64, cfg: &Config) -> (Borrowed, straumr_test_host::Peer) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let limit = straumr_test_support::patience();
-    let peer = straumr_test_support::Peer::connect(listener.local_addr().unwrap(), limit);
+    let peer = straumr_test_host::Peer::connect(listener.local_addr().unwrap(), limit);
     let (socket, _) = listener.accept().unwrap();
     socket.set_nonblocking(true).unwrap();
     let mut conn = ServerConn::new();
@@ -477,12 +473,12 @@ struct Heard {
     _sink: crate::EventSink,
 }
 #[cfg(feature = "tls")]
-fn admitted() -> (Arc<Slot>, Heard, straumr_test_support::Peer) {
+fn admitted() -> (Arc<Slot>, Heard, straumr_test_host::Peer) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     // A small window that stays so, or there may be room for all that somebody sends.
     let limit = straumr_test_support::patience();
-    let peer = straumr_test_support::Peer::connect_with_buffer(addr, 1 << 16, limit);
+    let peer = straumr_test_host::Peer::connect_with_buffer(addr, 1 << 16, limit);
     let (socket, _) = listener.accept().unwrap();
     socket.set_nonblocking(true).unwrap();
     let inbound = Inbound::Plain(endpoint::Endpoint::Tcp(Arc::new(socket)));

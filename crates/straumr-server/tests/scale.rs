@@ -1,4 +1,4 @@
-#![cfg(all(feature = "web", feature = "tokio", target_os = "linux"))]
+#![cfg(target_os = "linux")]
 
 #[path = "support/bind.rs"]
 mod bind;

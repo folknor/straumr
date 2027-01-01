@@ -1,5 +1,4 @@
 //! One process-wide observer. Each operation has one terminal event at its own layer.
-#![cfg(feature = "http-connector")]
 #[expect(
     dead_code,
     reason = "isolated binary uses part of the fixtures checked in suite"
@@ -20,8 +19,9 @@ use straumr_proxy::model::{
 };
 use straumr_proxy::telemetry::Event;
 use straumr_proxy::{HttpConnector, Proxy, ProxyConnector, Resolver, Route, Target};
+use straumr_test_host::Peer;
+use straumr_test_support::patience;
 use straumr_test_support::process_events;
-use straumr_test_support::{Peer, patience};
 use straumr_tls::model::{TlsCause, TlsFailure};
 use support::{head_so_far, serve};
 
@@ -295,7 +295,7 @@ fn run_failures_before_and_after_route_attempts() {
     drop(c);
     straumr_test_support::joined("server", patience(), server);
     // What the dialler said gets through the connector's own error too.
-    let gone = straumr_test_support::ClosedPort::new().address();
+    let gone = straumr_test_host::ClosedPort::new().address();
     let proxy = Proxy::parse(&format!("http://{gone}")).unwrap();
     let routes = Resolver::routes(vec![Route::Proxy(proxy)]);
     let c = client(HttpConnector::new(ProxyConnector::new(routes)));

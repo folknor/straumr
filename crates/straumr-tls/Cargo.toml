@@ -52,6 +52,7 @@ rustix = { workspace = true, features = ["event", "fs", "process"] }
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_SystemServices"]}
 
 [dev-dependencies]
+straumr-test-host.workspace = true
 serde_json.workspace = true
 straumr-pki = { workspace = true, features = ["test-support"] }
 straumr-diagnostics = { workspace = true, features = ["observer"] }
@@ -64,6 +65,18 @@ tokio = { workspace = true, features = ["io-util", "rt", "sync", "time"]}
 # that only works while the standard library has the sole impl.
 # gzip shows that a cut under a compressed body is still told as one.
 ureq = { workspace = true, features = ["gzip", "json"]}
+
+[[test]]
+name = "abandoned_checks"
+required-features = ["tokio"]
+
+[[test]]
+name = "system"
+required-features = ["system-trust"]
+
+[[test]]
+name = "ureq_projects"
+required-features = ["ureq"]
 
 [[example]]
 name = "https_get"

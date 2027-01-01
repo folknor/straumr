@@ -9,7 +9,8 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use straumr_test_support::{Peer, patience};
+use straumr_test_host::Peer;
+use straumr_test_support::patience;
 use straumr_ws::{
     AcceptPolicy, Error, RequestRefusal,
     blocking::{self, TimedSocket},

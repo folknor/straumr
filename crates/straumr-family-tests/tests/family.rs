@@ -12,7 +12,8 @@ use straumr_server::{
     tls::Acceptor,
     web::{self, App, Reply},
 };
-use straumr_test_support::{Peer, patience, woken_within};
+use straumr_test_host::Peer;
+use straumr_test_support::{patience, woken_within};
 use straumr_tls::{TlsConnector, TlsStream, tls, tls::Connection};
 use straumr_ws as ws;
 
@@ -22,8 +23,10 @@ mod dialling;
 mod errors;
 #[path = "family/routes.rs"]
 mod routes;
+#[path = "family/ws_proxy.rs"]
+mod ws_proxy;
 use routes::Way;
-use straumr_test_support::accept_until;
+use straumr_test_host::accept_until;
 static PAYLOAD: &[u8] = &[b'x'; 96 * 1024];
 
 fn ureq_agent(roots: RootCertStore) -> ureq::Agent {
@@ -505,7 +508,7 @@ fn reply_once(
     let peer = thread::spawn(move || {
         let socket = accept_until(&listener, Instant::now() + patience()).unwrap();
         let mut socket = Peer::new(socket, patience());
-        let request = straumr_test_support::read_head(&mut socket);
+        let request = straumr_test_host::read_head(&mut socket);
         socket.write_all(&reply(&request)).unwrap();
     });
     (addr, peer)

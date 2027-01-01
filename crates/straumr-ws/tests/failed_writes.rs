@@ -12,7 +12,8 @@ use std::{
     thread,
 };
 use straumr_base::SaidByPeer;
-use straumr_test_support::{Peer, patience};
+use straumr_test_host::Peer;
+use straumr_test_support::patience;
 use straumr_tls::{
     TlsStream,
     tls::{AlertDescription, Connection, Error as TlsError, SignerFailure, VerifierUnavailable},

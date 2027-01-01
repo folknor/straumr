@@ -9,9 +9,6 @@ use straumr_dial::{Clock, Sleep};
 use straumr_test_support::{HandClock, watched, when_woken, woken_within};
 use straumr_ws::Keepalive;
 
-/// The time there is to dial, on a clock that is moved once the dial waits.
-const DIAL_TIME: Duration = Duration::from_secs(1);
-
 /// Never finishes, like a lookup that hangs. Its time passes meanwhile.
 struct Stuck(Arc<HandClock>);
 impl Connector for Stuck {
@@ -24,37 +21,11 @@ impl Connector for Stuck {
     }
 }
 
-/// Takes a request, or the first of a TLS handshake, and lets the time pass
-/// instead of answering. The client does not wait for that before it has said all.
-fn silent_while(clock: &Arc<HandClock>) -> Server {
-    let clock = Arc::clone(clock);
-    serve(move |mut s| {
-        // However long either takes: only the clock counts.
-        s.set_read_timeout(Timeout::Off);
-        let mut start = [0; 5];
-        s.read_exact(&mut start).unwrap();
-        if start[0] == 22 {
-            let length = u16::from_be_bytes([start[3], start[4]]);
-            s.read_exact(&mut vec![0; length.into()]).unwrap();
-        } else {
-            read_head(&mut s);
-        }
-        // It stays until the client goes.
-        clock.advance(DIAL_TIME);
-        until_disconnect(io::copy(&mut s, &mut io::sink()));
-    })
-}
-
 #[test]
 fn test_deadline_at_each_stage() {
     let clock = HandClock::new();
     let silent = silent_while(&clock);
-    let (proxy, _) = proxy();
     let (_, policy) = identity(&[]);
-    let short = |d: Dialer| {
-        d.with_timeout(Timeout::After(DIAL_TIME))
-            .with_clock(clock.handle())
-    };
     let local = format!("ws://{silent}/");
     let secure = format!("wss://{silent}/");
     for (url, dialer, stage) in [
@@ -63,7 +34,7 @@ fn test_deadline_at_each_stage() {
         // the dial before the handshake waits.
         (
             &secure,
-            Dialer::new().with_connector(Arc::new(straumr_dial::Direct(policy.clone()))),
+            Dialer::new().with_connector(Arc::new(straumr_dial::Direct(policy))),
             Stage::Transport(straumr_dial::ConnectorStage::Tls),
         ),
         (
@@ -71,27 +42,8 @@ fn test_deadline_at_each_stage() {
             Dialer::new().with_connector(Arc::new(Stuck(Arc::clone(&clock)))),
             Stage::Transport(straumr_dial::ConnectorStage::Connector),
         ),
-        // The proxy never answers the CONNECT.
-        (
-            &local,
-            through(silent.address(), policy.clone()),
-            Stage::Transport(straumr_dial::ConnectorStage::Connector),
-        ),
-        // The tunnel is there and the server behind it says nothing.
-        (
-            &secure,
-            through(proxy.address(), policy.clone()),
-            Stage::Transport(straumr_dial::ConnectorStage::Tls),
-        ),
-        (&local, through(proxy.address(), policy), Stage::Upgrade),
     ] {
-        fails(url, &request(), &short(dialer), |e| {
-            assert_eq!(
-                std::error::Error::source(e).is_none(),
-                stage == Stage::Upgrade
-            );
-            assert_eq!(e.timeout_stage(), Some(stage), "{url} {stage:?} {e:?}");
-        });
+        deadline(&clock, url, dialer, stage);
     }
     // No time at all: the first thing that has to wait is what ran out.
     let none = Dialer::new().with_timeout(Timeout::After(Duration::ZERO));

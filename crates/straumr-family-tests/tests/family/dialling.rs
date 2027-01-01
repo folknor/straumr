@@ -101,7 +101,7 @@ fn ways(peer: SocketAddr) -> impl Iterator<Item = Attempt> {
 
 const SOCKS: &str = "127.0.0.1 by SOCKS";
 fn head(stream: &mut impl Read) -> String {
-    straumr_test_support::read_head(stream)
+    straumr_test_host::read_head(stream)
 }
 
 /// An origin and a proxy in one, that keeps the first line of each connection.

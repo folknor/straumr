@@ -1,4 +1,3 @@
-#![cfg(feature = "blocking")]
 //! The process observer runs in a child test.
 
 use std::{
@@ -9,8 +8,9 @@ use std::{
 use straumr_base::ids::ClientConnection;
 use straumr_http::{BlockingClient, BlockingResponse, Config, ErrorKind, LimitKind, Request};
 use straumr_http::{ContentCoding as Coding, DecodeError as Cause, telemetry::Event};
+use straumr_test_host::{Peer, read_head};
+use straumr_test_support::patience;
 use straumr_test_support::process_events;
-use straumr_test_support::{Peer, patience, read_head};
 
 /// Serve one response with this content, and read it.
 fn fetch(coding: &str, content: &[u8]) -> Option<(ErrorKind, ClientConnection)> {

@@ -1,5 +1,4 @@
 //! `Replay::StaleConnection` against servers that give up a connection without a word.
-#![cfg(feature = "blocking")]
 #[cfg(feature = "h2")]
 use std::collections::HashSet;
 use std::{
@@ -16,7 +15,8 @@ use std::{
 use straumr_dial::*;
 use straumr_http::ErrorKind;
 use straumr_http::*;
-use straumr_test_support::{HandClock, Peer, patience, read_head, watched};
+use straumr_test_host::{Peer, read_head};
+use straumr_test_support::{HandClock, patience, watched};
 
 /// Of one read and one write of a server here, and of a whole call.
 const OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";

@@ -7,12 +7,6 @@
 //! all of them, and why a driver lacks it is said at [`Needs`].
 //!
 //! One test, because the diagnostics observer belongs to the whole process.
-#![cfg(all(
-    feature = "web",
-    feature = "tokio",
-    feature = "stub",
-    feature = "compression"
-))]
 #[path = "support/bind.rs"]
 mod bind;
 #[path = "support/script.rs"]
@@ -44,9 +38,8 @@ use straumr_server::{
     stub::{self, Rule, Stub},
     web::{self, App, ContextInfo, Reply, runtime},
 };
-use straumr_test_support::{
-    HandClock, Peer, SkewedClock, eventually, join_woken, patience, woken_within,
-};
+use straumr_test_host::{Peer, SkewedClock};
+use straumr_test_support::{HandClock, eventually, join_woken, patience, woken_within};
 
 /// Of every phase that a row does not limit itself. None of them is to run out.
 const UNUSED_BUDGET: Duration = Duration::from_secs(10);

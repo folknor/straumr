@@ -1,6 +1,6 @@
 use super::*;
 use std::time::Duration;
-use straumr_test_support::read_head;
+use straumr_test_host::read_head;
 use straumr_tls::TlsConnector;
 use ureq::{
     Agent,

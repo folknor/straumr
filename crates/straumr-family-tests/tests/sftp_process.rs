@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 use straumr_sftp::{
     Error, RemotePath, SessionOptions, SessionTimeout, Sftp, TimeoutKind, tokio as driver,
 };
-use straumr_test_support::{HandClock, Peer, Scratch, patience};
+use straumr_test_host::Peer;
+use straumr_test_support::{HandClock, Scratch, patience};
 
 use straumr_family_tests::sftp_contract::*;
 use straumr_test_support::HEIR_PAUSE;

@@ -14,6 +14,7 @@ exclude = ["/tests"]
 all-features = true
 
 [dev-dependencies]
+straumr-test-host.workspace = true
 straumr-pki.workspace = true
 proptest = { workspace = true, features = ["std"] }
 serde = { workspace = true, features = ["derive"] }
@@ -22,6 +23,8 @@ tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
 straumr-diagnostics = { workspace = true, features = ["observer"] }
 straumr-test-support = { workspace = true, features = ["tokio"] }
 straumr-test-tls.workspace = true
+# Private shutdown tests, the upgrade examples in the API docs and async_server
+# use WebSocket too. Moving the integration tests alone would keep this edge.
 straumr-ws = { workspace = true, features = ["tokio"] }
 straumr-crypto.workspace = true
 straumr-tls = { workspace = true }
@@ -67,6 +70,90 @@ rustix = { workspace = true, features = ["fs", "process"] }
 
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys = { workspace = true, features = ["Win32_Networking_WinSock"] }
+
+[[test]]
+name = "conformance"
+required-features = ["web", "tokio", "stub", "compression"]
+
+[[test]]
+name = "content_coding"
+required-features = ["web"]
+
+[[test]]
+name = "diagnostics"
+required-features = ["web", "tokio", "tls"]
+
+[[test]]
+name = "established"
+required-features = ["web", "tokio", "tls"]
+
+[[test]]
+name = "in_process"
+required-features = ["web"]
+
+[[test]]
+name = "keepalive"
+required-features = ["tokio", "web"]
+
+[[test]]
+name = "last_answers"
+required-features = ["tls"]
+
+[[test]]
+name = "no_descriptors"
+required-features = ["web", "tokio"]
+
+[[test]]
+name = "no_threads"
+required-features = ["web"]
+
+[[test]]
+name = "peers"
+required-features = ["web"]
+
+[[test]]
+name = "projects"
+required-features = ["tokio", "json", "form"]
+
+[[test]]
+name = "router"
+required-features = ["web"]
+
+[[test]]
+name = "routes"
+required-features = ["web"]
+
+[[test]]
+name = "runtime"
+required-features = ["web", "tokio"]
+
+[[test]]
+name = "scale"
+required-features = ["web", "tokio"]
+
+[[test]]
+name = "scale_blocking"
+required-features = ["web"]
+
+[[test]]
+name = "stub_listener"
+required-features = ["stub"]
+
+[[test]]
+name = "tls"
+required-features = ["web", "tls", "tokio"]
+
+[[test]]
+name = "watch"
+required-features = ["web"]
+
+[[test]]
+name = "web_alloc"
+required-features = ["web"]
+
+[[test]]
+name = "web_credentials"
+required-features = ["web"]
 
 [[example]]
 name = "blocking_server"

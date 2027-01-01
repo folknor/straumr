@@ -14,7 +14,8 @@ use straumr_proxy::{
     LoginPolicy, Ntlm, Proxy, ProxyConnector, Resolver, Route, Target,
     straumr_crypto::hash::{Digest, Sha256},
 };
-use straumr_test_support::{Peer, patience};
+use straumr_test_host::Peer;
+use straumr_test_support::patience;
 use support::*;
 
 fn through(url: &str) -> ProxyConnector {
@@ -67,7 +68,7 @@ struct DigestProxy {
     log: Mutex<Vec<String>>,
 }
 impl DigestProxy {
-    fn start(password: &'static str, rotate: bool) -> (straumr_test_support::Server, Arc<Self>) {
+    fn start(password: &'static str, rotate: bool) -> (straumr_test_host::Server, Arc<Self>) {
         let this = Arc::new(Self {
             password,
             nonce: Mutex::new(1),

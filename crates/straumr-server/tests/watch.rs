@@ -1,5 +1,4 @@
 //! What a watcher of a request body sees of it, and when it is over.
-#![cfg(feature = "web")]
 use futures_lite::{AsyncReadExt, future::block_on};
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},

@@ -47,7 +47,7 @@ fn an_answer_is_judged_by_who_named_the_address() {
         86, 40, 74, 45, 41, 45, 202, 83, 80, 119, 241, 12, 114, 117, 14, 81, 183, 86, 168, 5, 0,
         115, 161, 240, 85, 51, 0, 0, 0,
     ];
-    let dead = straumr_test_support::ClosedPort::new();
+    let dead = straumr_test_host::ClosedPort::new();
     let ok = |body: &str| plain("200 OK", "", body);
     let to = |place: &str| plain("302 Found", &format!("Location: {place}\r\n"), "");
     let gzipped = [

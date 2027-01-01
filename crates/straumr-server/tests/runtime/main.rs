@@ -1,4 +1,3 @@
-#![cfg(all(feature = "web", feature = "tokio"))]
 #[path = "../support/bind.rs"]
 mod bind;
 use crate::bind::Loopback as _;
@@ -24,9 +23,8 @@ use straumr_server::{
         *,
     },
 };
-use straumr_test_support::{
-    HandClock, Peer as Client, eventually_async, patience, paused, read_head, woken_within,
-};
+use straumr_test_host::{Peer as Client, read_head};
+use straumr_test_support::{HandClock, eventually_async, patience, paused, woken_within};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},

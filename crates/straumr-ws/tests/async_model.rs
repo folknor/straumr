@@ -4,8 +4,6 @@
 //! clock stands still, so no timeout covers for a wake that was lost: when
 //! nothing is left to happen, everything must have arrived.
 
-#![cfg(feature = "tokio")]
-
 use std::{
     collections::VecDeque,
     future::Future,

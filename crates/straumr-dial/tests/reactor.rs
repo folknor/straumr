@@ -4,7 +4,6 @@
 //! `src/socket/reactor.rs`. This is a soak and no proof: it takes many rounds for
 //! the two threads to meet. It has its own process, since any other test would
 //! wake the reactor. Nothing here has a deadline, for its timer would do the same.
-#![cfg(feature = "blocking")]
 use futures_lite::{AsyncReadExt, AsyncWriteExt, future::block_on};
 use std::{
     future::poll_fn,

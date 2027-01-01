@@ -41,6 +41,11 @@ or a slow test in a library's unit tests.
   Tests that wait for a timer take about as long everywhere. A peer that has to
   outlast such a wait keeps its socket until the test has judged, not for a time
   of its own, which the test would have to sit out.
+- **Skip test targets whose features are off.** Put the features that a whole integration
+  test needs in its `[[test]]` entry under `required-features`. A crate-level
+  `cfg` would still build the binary against every dev-dependency in each
+  partial sweep. Keep platform checks and choices between drivers in Rust.
+  The `test-required-features` rule checks the roots of integration tests.
 - **The test binaries run concurrently.** `parallel = { budget = 32 }`
   limits the whole all-features sweep to 32 tests in flight on every host.
   brokkr assigns each binary a fixed share of the slots when it starts,

@@ -493,8 +493,8 @@ fn a_refused_body_ends_the_wait(routed: bool) {
 fn a_connection_does_not_outlive_a_panic_in_a_read() {
     use std::sync::atomic::{AtomicBool, Ordering};
     static ARMED: AtomicBool = AtomicBool::new(false);
-    let clock = straumr_test_support::AskedClock::new(|| {
-        if straumr_test_support::current_thread_is(straumr_test_support::ThreadRole::Worker)
+    let clock = straumr_test_host::AskedClock::new(|| {
+        if straumr_test_host::current_thread_is(straumr_test_host::ThreadRole::Worker)
             && ARMED.swap(false, Ordering::SeqCst)
         {
             panic!("test clock panic");

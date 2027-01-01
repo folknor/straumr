@@ -452,7 +452,7 @@ fn a_websocket_over_an_accepted_tls_stream_keeps_its_timers() {
             };
             ended.send(told).unwrap();
         });
-        let socket = straumr_test_support::Peer::loopback(addr).into_timed();
+        let socket = straumr_test_host::Peer::loopback(addr).into_timed();
         let client = TlsStream::new(socket, Tls::client(&config).unwrap()).unwrap();
         let told = next(&end);
         let Err(Error::Protocol(error)) = &told else {

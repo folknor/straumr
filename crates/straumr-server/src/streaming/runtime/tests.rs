@@ -3,7 +3,7 @@ use crate::StopSource;
 use crate::{Cancelled, InvalidSetting};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use {crate::clock::hand, straumr_test_support::AskedClock};
+use {crate::clock::hand, straumr_test_host::AskedClock};
 
 #[tokio::test]
 async fn an_interruption_retries_inside_the_original_wait() {
@@ -545,7 +545,7 @@ async fn an_idle_connection_has_not_failed_whoever_finds_its_time_up() {
             let answered = Arc::new(AtomicBool::new(input.is_empty() || input == silent));
             let known = Arc::clone(&answered);
             // Not before the reply is out: it would be cut off otherwise.
-            let clock = straumr_test_support::SkewedClock::new(move || {
+            let clock = straumr_test_host::SkewedClock::new(move || {
                 let counts = known.load(Ordering::SeqCst);
                 let n = asked.fetch_add(usize::from(counts), Ordering::SeqCst);
                 Duration::from_secs(if counts && n >= late { 7200 } else { 0 })

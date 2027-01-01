@@ -385,7 +385,7 @@ mod tests {
     };
     use straumr_base::time::Cutoff;
     use straumr_host::SystemClock;
-    use straumr_test_support::Server;
+    use straumr_test_host::Server;
 
     /// What CFNetwork said, and what is made of it.
     fn ask(script: &str, target: &str, time: Duration) -> (String, Result<Pac>) {
@@ -473,7 +473,7 @@ mod tests {
 
     #[test]
     fn no_way_to_a_script_is_unreachable() {
-        let closed = straumr_test_support::ClosedPort::new();
+        let closed = straumr_test_host::ClosedPort::new();
         for script in [
             format!("http://{}/proxy.pac", closed.address()),
             "http://name.invalid/proxy.pac".into(),

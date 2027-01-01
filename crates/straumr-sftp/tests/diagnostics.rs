@@ -1,5 +1,3 @@
-#![cfg(feature = "tokio")]
-
 #[cfg(unix)]
 #[path = "suite/common/shell.rs"]
 mod shell;

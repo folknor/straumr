@@ -1,5 +1,3 @@
-#![cfg(feature = "ureq")]
-
 #[path = "ureq_projects/loopback.rs"]
 mod loopback;
 #[path = "ureq_projects/proxies.rs"]
@@ -13,7 +11,8 @@ use std::{
     time::Duration,
 };
 use straumr_pki::RootCertStore;
-use straumr_test_support::{ClosedPort, Peer, patience, read_head};
+use straumr_test_host::{ClosedPort, Peer, read_head};
+use straumr_test_support::patience;
 use straumr_tls::{
     TlsConnector, TlsStream, UreqFailure,
     tls::{

@@ -4,7 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 #[cfg(any(feature = "pac", target_os = "macos"))]
-use straumr_test_support::{Peer, Server};
+use straumr_test_host::{Peer, Server};
 
 pub(crate) fn monotonic_now() -> Instant {
     straumr_base::time::Clock::now(&straumr_host::SystemClock)

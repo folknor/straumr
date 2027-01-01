@@ -191,7 +191,7 @@ mod tests {
         use std::net::TcpListener;
         straumr_test_support::watched(straumr_test_support::patience(), || {
             let live = TcpListener::bind("127.0.0.1:0").unwrap();
-            let closed = straumr_test_support::ClosedPort::new();
+            let closed = straumr_test_host::ClosedPort::new();
             let dead = closed.address();
             let live = live.local_addr().unwrap();
             futures_lite::future::block_on(async {

@@ -1,7 +1,7 @@
 //! The process may open nothing more, so the resolver of the system cannot ask about a name.
 //!
 //! The limit holds for the whole process, so the test runs in a child.
-#![cfg(all(target_os = "linux", target_env = "gnu", feature = "blocking"))]
+#![cfg(all(target_os = "linux", target_env = "gnu"))]
 use futures_lite::future::block_on;
 use straumr_dial::socket::{DialContext, DialError, DialOptions, DialWaitObserver};
 use straumr_test_support::limits::without_descriptors;

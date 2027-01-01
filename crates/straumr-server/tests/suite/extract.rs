@@ -808,7 +808,7 @@ fn synchronous_arguments_are_made_where_the_handler_runs() {
 #[test]
 fn typed_handlers_on_both_servers() {
     use std::io::{Read as _, Write as _};
-    use straumr_test_support::read_head;
+    use straumr_test_host::read_head;
     /// It has no way of its own for synchronous handlers.
     struct Awaits(u8);
     impl FromRequest<()> for Awaits {

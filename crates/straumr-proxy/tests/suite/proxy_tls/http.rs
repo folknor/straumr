@@ -18,7 +18,7 @@ enum End {
     /// It hangs up without a `close_notify`.
     Cut,
 }
-fn break_off(socket: &mut straumr_test_support::Peer, end: End) {
+fn break_off(socket: &mut straumr_test_host::Peer, end: End) {
     if end == End::Garbage {
         let record = [&[23, 3, 3, 0, 32][..], &[0; 32]].concat();
         drop(socket.write_all(&record));
@@ -60,7 +60,7 @@ fn breaking(replies: &'static [&'static [u8]], origin: Option<ServerConfig>, end
     }
 }
 struct Route {
-    _server: straumr_test_support::Server,
+    _server: straumr_test_host::Server,
     url: String,
     policy: TlsPolicy,
 }

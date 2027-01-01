@@ -1,6 +1,5 @@
 //! Which layers a request meets, in what order, and what they and the handler tell
 //! each other.
-#![cfg(feature = "web")]
 use futures_lite::future::block_on;
 use std::sync::{Arc, Mutex};
 use straumr_server::{

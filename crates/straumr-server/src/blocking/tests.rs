@@ -1198,7 +1198,7 @@ fn expiry_during_decoding_only_overrides_success() {
         // The connection check and the start of the poll are in time.
         // The first sample after the poll is late.
         let calls = AtomicUsize::new(0);
-        let clock = straumr_test_support::SkewedClock::new(move || {
+        let clock = straumr_test_host::SkewedClock::new(move || {
             if calls.fetch_add(1, Ordering::Relaxed) < 2 {
                 Duration::ZERO
             } else {

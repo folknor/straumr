@@ -1,4 +1,3 @@
-#![cfg(feature = "web")]
 #[path = "support/bind.rs"]
 mod bind;
 use crate::bind::Loopback as _;

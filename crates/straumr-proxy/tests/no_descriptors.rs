@@ -1,5 +1,5 @@
 //! The process may open nothing more, so the resolver of the system cannot ask about a name.
-#![cfg(all(target_os = "linux", target_env = "gnu", feature = "pac"))]
+#![cfg(all(target_os = "linux", target_env = "gnu"))]
 use std::time::Duration;
 use straumr_proxy::{PacScript, Target};
 

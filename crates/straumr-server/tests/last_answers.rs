@@ -1,5 +1,4 @@
 //! What a WebSocket on an upgraded TLS stream still hears once the server can send nothing.
-#![cfg(feature = "tls")]
 #[path = "support/bind.rs"]
 mod bind;
 use crate::bind::Loopback as _;

@@ -1,7 +1,7 @@
 //! The system gives the process no thread, so a connection cannot begin.
 //!
 //! The limit applies to the child process.
-#![cfg(all(target_os = "linux", feature = "web"))]
+#![cfg(target_os = "linux")]
 use std::{
     net::SocketAddr,
     sync::{
@@ -17,8 +17,9 @@ use straumr_server::{
     blocking::{self, Decision},
     web::{self, App},
 };
+use straumr_test_host::{Peer, read_head};
 use straumr_test_support::limits::Limit;
-use straumr_test_support::{Peer, patience, read_head};
+use straumr_test_support::patience;
 
 #[expect(
     dead_code,

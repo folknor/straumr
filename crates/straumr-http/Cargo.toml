@@ -48,6 +48,7 @@ serde_json.workspace = true
 serde_urlencoded.workspace = true
 
 [dev-dependencies]
+straumr-test-host.workspace = true
 straumr-pki.workspace = true
 straumr-diagnostics = { workspace = true, features = ["observer"] }
 tokio = { workspace = true, features = ["macros", "test-util"] }
@@ -59,6 +60,50 @@ straumr-test-tls.workspace = true
 straumr-http-core.workspace = true
 straumr-tls = { workspace = true, features = ["webpki-roots", "public-suffix"] }
 proptest = { workspace = true, features = ["std"] }
+
+[[test]]
+name = "diagnostics"
+required-features = ["blocking"]
+
+[[test]]
+name = "dials"
+required-features = ["tokio"]
+
+[[test]]
+name = "driver"
+required-features = ["blocking"]
+
+[[test]]
+name = "established"
+required-features = ["h2", "blocking"]
+
+[[test]]
+name = "goodbye"
+required-features = ["blocking"]
+
+[[test]]
+name = "interop"
+required-features = ["h2", "blocking"]
+
+[[test]]
+name = "protocols"
+required-features = ["blocking"]
+
+[[test]]
+name = "replay"
+required-features = ["blocking"]
+
+[[test]]
+name = "retired"
+required-features = ["h2", "blocking"]
+
+[[test]]
+name = "send_depth"
+required-features = ["tokio"]
+
+[[test]]
+name = "tls_errors"
+required-features = ["blocking"]
 
 [[example]]
 name = "straumr-fetch"

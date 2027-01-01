@@ -203,7 +203,7 @@ fn quiet_read_releases_idle_buffers() {
     let (listener, address) = listener();
     let _peer = TcpStream::connect(address).unwrap();
     let mut socket =
-        straumr_test_support::Peer::accept_within(&listener, straumr_test_support::patience());
+        straumr_test_host::Peer::accept_within(&listener, straumr_test_support::patience());
     socket.set_read_timeout(straumr_base::time::Timeout::After(Duration::from_millis(
         10,
     )));

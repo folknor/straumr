@@ -7,7 +7,8 @@ use crate::{admission::Hall, threads::Threads, time::expired};
 use std::time::Duration;
 use std::{io::Read, sync::mpsc};
 use straumr_base::time::Timeout;
-use straumr_test_support::{AskedClock, Connection, HandClock, Peer, eventually, patience};
+use straumr_test_host::{AskedClock, Peer};
+use straumr_test_support::{Connection, HandClock, eventually, patience};
 
 const SHORT: Duration = Duration::from_millis(100);
 

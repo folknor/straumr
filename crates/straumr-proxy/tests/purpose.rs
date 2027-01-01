@@ -1,10 +1,6 @@
 //! Whose client the diagnostics say that a connection is of: that of the application, or the one that
 //! fetches a PAC script. The observer hears all threads, so the test runs in a child.
-#![cfg(all(
-    feature = "http-connector",
-    feature = "pac",
-    not(any(windows, target_os = "macos"))
-))]
+#![cfg(not(any(windows, target_os = "macos")))]
 #[expect(
     dead_code,
     reason = "isolated binary uses part of the fixtures checked in suite"
@@ -72,7 +68,7 @@ fn reply(body: &str) -> String {
     let length = body.len();
     format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}")
 }
-fn secure_script(config: ServerConfig) -> straumr_test_support::Server {
+fn secure_script(config: ServerConfig) -> straumr_test_host::Server {
     serve(move |socket| {
         if let Ok(mut tls) = TlsStream::new(socket, Connection::server(&config)) {
             head_so_far(&mut tls);
@@ -253,7 +249,7 @@ fn a_refused_server_of_a_script() {
 
 /// A route fails before there is any TLS.
 fn a_script_that_nobody_serves() {
-    let closed = straumr_test_support::ClosedPort::new();
+    let closed = straumr_test_host::ClosedPort::new();
     let resolver = Resolver::pac_url(&format!("http://{}/", closed.address()));
     assert!(
         resolver

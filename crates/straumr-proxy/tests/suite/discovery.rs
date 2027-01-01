@@ -7,7 +7,7 @@ use straumr_http::Request;
 use straumr_proxy::{LookupError as Error, Origin, PacFailure, Route, SystemRules, Target};
 use straumr_proxy::{ProxyConnector, Resolver, straumr_tls};
 
-pub(crate) fn script_server(reply: String) -> (straumr_test_support::Server, String) {
+pub(crate) fn script_server(reply: String) -> (straumr_test_host::Server, String) {
     let addr = serve(move |mut s| {
         head_so_far(&mut s);
         drop(s.write_all(reply.as_bytes()));
@@ -163,7 +163,7 @@ fn a_search_for_a_name_that_does_not_exist_goes_on() {
 #[test]
 fn scripts_that_cannot_be_had() {
     let target = Target::parse("https://a.x/").unwrap();
-    let closed = straumr_test_support::ClosedPort::new();
+    let closed = straumr_test_host::ClosedPort::new();
     let gone = format!("http://{}/proxy.pac", closed.address());
     let manual = system(&gone, PacFailure::NextSource).lookup(&target);
     assert!(matches!(&manual.unwrap()[..], [Route::Proxy(p)] if p.host() == "manual"));

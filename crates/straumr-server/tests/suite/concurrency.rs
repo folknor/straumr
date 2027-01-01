@@ -11,7 +11,8 @@ use straumr_server::{
     BodyLimit, Cancelled, FailureCause, FinalStatus, ListenerEvent, Method, Phase, Response,
     web::{App, Concurrency, NoPlace, Refusal, Request, blocking::Server},
 };
-use straumr_test_support::{HandClock, Peer, eventually, patience, read_head};
+use straumr_test_host::{Peer, read_head};
+use straumr_test_support::{HandClock, eventually, patience};
 
 use crate::support;
 use support::{BEYOND, Running};
@@ -113,7 +114,7 @@ fn shared_limit() {
     eventually("all of them to wait", || is_full(&limit));
     // This process has only this pool, with one handler still running.
     eventually("the threads to go", || {
-        straumr_test_support::live_threads(straumr_test_support::ThreadRole::Worker)
+        straumr_test_host::live_threads(straumr_test_host::ThreadRole::Worker)
             .is_none_or(|workers| workers.initial().get() <= WAITING / 2)
     });
     status(&mut server.send(get("/one")), 503);

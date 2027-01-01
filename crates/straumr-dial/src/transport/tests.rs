@@ -136,7 +136,7 @@ fn bracketed_ipv6_origin_checks_ip_san_without_sni() {
     let peer = std::thread::spawn(move || {
         let accept = || {
             let socket =
-                straumr_test_support::Peer::accept(&listener, straumr_test_support::patience());
+                straumr_test_host::Peer::accept(&listener, straumr_test_support::patience());
             TlsStream::new(socket, Connection::server(&server))
         };
         assert_eq!(accept().unwrap().connection().peer_server_name(), None);

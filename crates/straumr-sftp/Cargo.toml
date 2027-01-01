@@ -35,5 +35,9 @@ tokio = { workspace = true, features = ["rt", "time", "process", "io-util", "mac
 [target.'cfg(unix)'.dev-dependencies]
 rustix = { workspace = true, features = ["process"] }
 
+[[test]]
+name = "diagnostics"
+required-features = ["tokio"]
+
 [lints]
 workspace = true

@@ -1,5 +1,4 @@
 //! How the peer sees the end of a connection that nobody uses any more.
-#![cfg(feature = "blocking")]
 use std::{
     io::{Read, Write},
     net::TcpListener,
@@ -10,7 +9,8 @@ use std::{
 };
 use straumr_dial::*;
 use straumr_http::*;
-use straumr_test_support::{HandClock, Peer, eventually, patience, read_head};
+use straumr_test_host::{Peer, read_head};
+use straumr_test_support::{HandClock, eventually, patience};
 use straumr_test_tls::ServerCertificate;
 use straumr_tls::tls::{Connection, ProtocolVersion, ServerConfig, ServerPolicy};
 

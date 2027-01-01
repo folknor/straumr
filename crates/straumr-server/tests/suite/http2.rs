@@ -33,7 +33,8 @@ use straumr_server::{
         runtime,
     },
 };
-use straumr_test_support::{AskedClock, HandClock, Peer, eventually, patience};
+use straumr_test_host::{AskedClock, Peer};
+use straumr_test_support::{HandClock, eventually, patience};
 use straumr_tls::{
     TlsStream,
     tls::{ClientPolicy, Connection},

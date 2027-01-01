@@ -10,7 +10,8 @@ use straumr_server::blocking::{
 use straumr_server::{
     BodyError, BodyLimit, InvalidSetting, ListenerEvent, Phase, RequestHead, Response,
 };
-use straumr_test_support::{HandClock, Peer, patience, read_head};
+use straumr_test_host::{Peer, read_head};
+use straumr_test_support::{HandClock, patience};
 
 type Answer = Decision<fn(Result<Vec<u8>, BodyError>) -> Response>;
 const GET: &[u8] = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";

@@ -1,4 +1,3 @@
-#![cfg(feature = "blocking")]
 use std::{
     io::{self, Read, Write},
     net::TcpListener,
@@ -14,7 +13,8 @@ use straumr_http::*;
 use straumr_http::{ErrorKind, LocalKind};
 #[cfg(feature = "h2")]
 use straumr_http_core::h2;
-use straumr_test_support::{HandClock, Peer, patience, read_head};
+use straumr_test_host::{Peer, read_head};
+use straumr_test_support::{HandClock, patience};
 
 #[path = "driver/bodies.rs"]
 mod bodies;
@@ -301,7 +301,7 @@ fn driver_policy() {
     );
     let request = Request::get("http://localhost").unwrap();
     assert!(request.multipart(form).is_err());
-    let closed = straumr_test_support::ClosedPort::new();
+    let closed = straumr_test_host::ClosedPort::new();
     let error = BlockingClient::try_new(Config {
         addresses: [("localhost", closed.address())].try_into().unwrap(),
         ..Config::default()

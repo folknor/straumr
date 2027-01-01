@@ -29,7 +29,8 @@ use straumr_proxy::{
         tls::{ClientAuth, ClientPolicy, Connection, ProtocolVersion, ServerConfig},
     },
 };
-use straumr_test_support::{HandClock, Peer, observe, observed, patience};
+use straumr_test_host::Peer;
+use straumr_test_support::{HandClock, observe, observed, patience};
 use straumr_tls::tls::Negotiated;
 use support::*;
 
@@ -96,7 +97,7 @@ fn each_version_is_told_and_nothing_of_a_proxy_without_tls() {
 }
 
 /// Asks for a login, and takes the next request, on the same connection or on a new one.
-fn asks_once(server: ServerConfig, hangs_up: bool) -> straumr_test_support::Server {
+fn asks_once(server: ServerConfig, hangs_up: bool) -> straumr_test_host::Server {
     let asked = AtomicUsize::new(0);
     serve(move |socket| {
         let mut tls = TlsStream::new(socket, Connection::server(&server)).unwrap();

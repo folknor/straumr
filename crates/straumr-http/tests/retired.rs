@@ -1,5 +1,3 @@
-#![cfg(feature = "h2")]
-#![cfg(feature = "blocking")]
 //! The process observer runs in a child test.
 
 use futures_lite::{AsyncRead, AsyncWrite};
@@ -23,7 +21,8 @@ use straumr_http::telemetry::Event;
 use straumr_http::{
     BlockingClient, BlockingResponse, Config, ErrorKind, NonZeroDuration, ProtocolPolicy, Request,
 };
-use straumr_test_support::{Peer, patience, read_head};
+use straumr_test_host::{Peer, read_head};
+use straumr_test_support::patience;
 
 static EVENTS: Mutex<Option<mpsc::Sender<Event>>> = Mutex::new(None);
 

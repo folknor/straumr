@@ -3,7 +3,6 @@
 //! Each test pins a buffer the web layer reuses rather than allocating per
 //! request, so a change that brings the allocation back fails here. The
 //! counters are per thread.
-#![cfg(feature = "web")]
 
 #[cfg(all(feature = "tokio", feature = "h2"))]
 #[path = "support/bind.rs"]

@@ -348,7 +348,7 @@ fn a_proxy_with_an_untried_address_stays_up() {
     let origin = TcpListener::bind("127.0.0.1:0").unwrap();
     // `localhost` is 127.0.0.1 and then ::1, without a lookup.
     let (_first, second) = loop {
-        let first = straumr_test_support::ClosedPort::new();
+        let first = straumr_test_host::ClosedPort::new();
         match TcpListener::bind(("::1", first.address().port())) {
             Ok(second) => break (first, second),
             Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {}
@@ -357,7 +357,7 @@ fn a_proxy_with_an_untried_address_stays_up() {
     };
     let (tx, seen) = std::sync::mpsc::channel();
     // Closed without a reply, so that no attempt waits for one.
-    let second = straumr_test_support::Server::serial(second, move |peer| {
+    let second = straumr_test_host::Server::serial(second, move |peer| {
         if let Ok(from) = peer.peer_addr() {
             let _sent = tx.send(from);
         }

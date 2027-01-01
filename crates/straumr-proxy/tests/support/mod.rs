@@ -16,8 +16,8 @@ use straumr_proxy::straumr_tls::{
     TlsStream,
     tls::{Connection, ServerConfig, ServerPolicy},
 };
-pub use straumr_test_support::head_so_far;
-use straumr_test_support::{Peer, Server};
+pub use straumr_test_host::head_so_far;
+use straumr_test_host::{Peer, Server};
 use straumr_test_tls::ServerCertificate;
 
 /// A server certificate for localhost and the policy that trusts only it.
@@ -181,7 +181,7 @@ impl Peers {
 }
 
 pub struct LoopbackProxy {
-    server: Option<straumr_test_support::Server>,
+    server: Option<straumr_test_host::Server>,
     peers: Arc<Peers>,
 }
 
@@ -226,7 +226,7 @@ pub fn proxy(rules: Rules) -> (LoopbackProxy, Log) {
     let peers = Arc::new(Peers::default());
     let workers = Arc::clone(&peers);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let server = straumr_test_support::Server::concurrent(listener, move |s| {
+    let server = straumr_test_host::Server::concurrent(listener, move |s| {
         rules.door.knocks.fetch_add(1, SeqCst);
         if rules.door.shut.load(SeqCst) {
             return;

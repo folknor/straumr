@@ -6,9 +6,8 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
-# No crate of the workspace, of whatever kind. The crates that straumr-test-support is built on
-# use this one for their unit tests, which would otherwise be linked with a second build of
-# themselves. scripts/check_workspace.py holds it to that.
+# Even base and host can use these waits in their own tests. scripts/check_workspace.py
+# keeps this crate free of dependencies on any workspace member, including for tests.
 [dependencies]
 tokio = { workspace = true, optional = true, features = ["macros", "rt", "test-util", "time"] }
 

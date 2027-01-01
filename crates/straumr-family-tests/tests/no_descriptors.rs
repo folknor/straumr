@@ -12,8 +12,9 @@ use straumr_proxy::{
     DialStep, DialTarget, HttpConnector, Proxy, ProxyConnector, Resolver, Route,
     RouteError as Error, Target,
 };
+use straumr_test_host::Peer;
 use straumr_test_support::limits::without_descriptors;
-use straumr_test_support::{Peer, patience};
+use straumr_test_support::patience;
 use straumr_ws::{ClientHandshake, DialError, Dialer};
 
 /// Nobody is asked, so it does not matter that nobody listens there.
@@ -32,7 +33,7 @@ fn start_the_reactor() {
     let address = listener.local_addr().unwrap();
     let served = thread::spawn(move || {
         let mut peer = Peer::accept_within(&listener, patience());
-        straumr_test_support::read_head(&mut peer);
+        straumr_test_host::read_head(&mut peer);
         let answer = b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
         peer.write_all(answer).unwrap();
     });

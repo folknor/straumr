@@ -18,36 +18,24 @@ use straumr_dial::{
     Connect, Cutoff, Duplex, ForwardProxy, ForwardRequest, HttpProtocol, OriginHost, Target,
     Transport,
 };
-use straumr_dial::{Connector, Direct, TlsPolicy};
-use straumr_proxy::{HttpConnector, Proxy, ProxyConnector, Resolver, Route};
-use straumr_test_support::{HandClock, Peer, patience, read_head};
-use straumr_test_tls::ServerCertificate;
+use straumr_dial::{Connector, Direct};
+use straumr_test_host::{Peer, read_head};
+use straumr_test_support::{HandClock, patience};
 use straumr_tls::{
     TlsStream,
-    tls::{Connection, ProtocolVersion, ServerConfig, ServerPolicy},
+    tls::{Connection, ProtocolVersion},
 };
 use straumr_ws::{
     AcceptPolicy, ClientHandshake, DialError, Dialer, ServerHandshake, blocking, tokio as ws,
 };
 
 const DIAL_TIME: Duration = Duration::from_secs(10);
-const REFUSAL: &[u8] = b"HTTP/1.1 401 No\r\nContent-Length: 0\r\n\r\n";
 const WRONG: &[u8] = b"HTTP/1.1 101 OK\r\nUpgrade: websocket\r\nConnection: upgrade\r\n\
     Sec-WebSocket-Accept: AAAAAAAAAAAAAAAAAAAAAAAAAAA=\r\n\r\n";
 
-fn identity(version: ProtocolVersion) -> (ServerConfig, TlsPolicy) {
-    let own = ServerCertificate::loopback(&["localhost"]);
-    let config = ServerConfig::builder(ServerPolicy::public().versions(&[version]), own.identity());
-    (config.build().unwrap(), TlsPolicy::with_trust(own.trust()))
-}
-
-/// Reads to the end. Whether that was announced.
-fn announced<S: Read + Write>(tls: &mut TlsStream<S>) -> bool {
-    let rest = tls.read_to_end(&mut Vec::new());
-    let announced = tls.connection().received_close_notify();
-    assert_eq!(rest.is_ok(), announced, "{rest:?}");
-    announced
-}
+#[path = "dial/closing.rs"]
+mod closing;
+use closing::{REFUSAL, announced, identity};
 
 /// The server hands a connection over with a route that no WebSocket can take.
 struct Misled(Direct);
@@ -201,51 +189,6 @@ fn runtime() -> tokio::runtime::Runtime {
         .enable_all()
         .build()
         .unwrap()
-}
-
-/// The server and the proxy on the way to it, each with TLS of its own.
-#[test]
-fn both_ends_of_a_tunnel_hear_that_the_end_is_meant() {
-    let (server, policy) = identity(ProtocolVersion::TLSv1_3);
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let proxy = format!(
-        "https://localhost:{}",
-        listener.local_addr().unwrap().port()
-    );
-    let peer = thread::spawn(move || {
-        [(); 2].map(|()| {
-            let socket = Peer::accept(&listener, patience());
-            let mut outer = TlsStream::new(socket, Connection::server(&server)).unwrap();
-            read_head(&mut outer);
-            outer.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
-            let mut inner = TlsStream::new(&mut outer, Connection::server(&server)).unwrap();
-            read_head(&mut inner);
-            inner.write_all(REFUSAL).unwrap();
-            let told = announced(&mut inner);
-            (told, announced(&mut outer))
-        })
-    });
-    let route = Route::Proxy(Proxy::parse(&proxy).unwrap());
-    let routes = ProxyConnector::new(Resolver::routes(vec![route]))
-        .with_proxy_tls(policy.clone())
-        .with_origin_tls(policy);
-    let dialer = Dialer::new().with_connector(Arc::new(HttpConnector::new(routes)));
-    let (url, request) = ("wss://localhost:9/", ClientHandshake::template());
-    let failure = blocking::dial(url, &request, &dialer).unwrap_err();
-    assert!(
-        matches!(failure.reason, DialError::Refused(_)),
-        "{failure:?}"
-    );
-    let failure = runtime().block_on(ws::dial(url, &request, &dialer));
-    let failure = failure.unwrap_err();
-    assert!(
-        matches!(failure.reason, DialError::Refused(_)),
-        "{failure:?}"
-    );
-    assert_eq!(
-        straumr_test_support::joined("the peer", patience(), peer),
-        [(true, true); 2]
-    );
 }
 
 /// What a stream does with the request and what follows it.

@@ -34,6 +34,7 @@ include = [
 name = "all"
 resolve = "workspace"
 packages = [
+    "straumr-autobahn",
     "straumr-base",
     "straumr-bench",
     "straumr-crypto",
@@ -49,6 +50,7 @@ packages = [
     "straumr-proxy",
     "straumr-server",
     "straumr-sftp",
+    "straumr-test-host",
     "straumr-test-http1",
     "straumr-test-support",
     "straumr-test-tls",
@@ -57,7 +59,6 @@ packages = [
     "straumr-tls",
     "straumr-ws",
     "straumr-ws-fuzz",
-    "straumr-autobahn",
 ]
 features = [
     "straumr-base/entropy", "straumr-bench/observer", "straumr-bench/pac",
@@ -99,6 +100,7 @@ name = "doctests"
 resolve = "workspace"
 doc_only = true
 packages = [
+    "straumr-autobahn",
     "straumr-base",
     "straumr-bench",
     "straumr-crypto",
@@ -114,6 +116,7 @@ packages = [
     "straumr-proxy",
     "straumr-server",
     "straumr-sftp",
+    "straumr-test-host",
     "straumr-test-http1",
     "straumr-test-support",
     "straumr-test-tls",
@@ -122,7 +125,6 @@ packages = [
     "straumr-tls",
     "straumr-ws",
     "straumr-ws-fuzz",
-    "straumr-autobahn",
 ]
 features = [
     "straumr-base/entropy", "straumr-bench/observer", "straumr-bench/pac",
@@ -963,19 +965,29 @@ packages = ["straumr-dial"]
 features = ["blocking"]
 no_default_features = true
 
-# Production engines only use base. Tests can use the host through test support. The `workspace`
-# script keeps every other crate of the family out of the manifest too, and
-# `scripts/tests/test_checks.py` has dependencies that each of the two must reject.
+# The workspace script also limits the family crates that HTTP core and PKI may use.
+# A host edit must leave the engines and their tests alone. The shared
+# fixtures use host events only in their own observer tests.
+[[dependency_rule]]
+name = "test-support-without-host"
+sweep = "all"
+from = "straumr-test-support"
+forbid = "straumr-host"
+kinds = ["normal", "build"]
+
+[[dependency_rule]]
+name = "crypto-without-host"
+sweep = "all"
+from = "straumr-crypto"
+forbid = "straumr-host"
+
 [[dependency_rule]]
 name = "http-core-without-host"
 sweep = "all"
 from = "straumr-http-core"
 forbid = "straumr-host"
-kinds = ["normal", "build"]
 
-# The certificate verifier connects to nobody and knows no TLS, and its tests know none either.
-# They can use the host through test support. As for http-core, the `workspace` script allows only
-# the crates of the family that it names, and the tests of the scripts have what is refused.
+# The verifier connects to nobody. Even its tests need no TLS.
 [[dependency_rule]]
 name = "pki-without-tls"
 sweep = "all"
@@ -987,7 +999,13 @@ name = "pki-without-host"
 sweep = "all"
 from = "straumr-pki"
 forbid = "straumr-host"
-kinds = ["normal", "build"]
+
+# WebSocket tests that use proxy connectors belong with the family tests.
+[[dependency_rule]]
+name = "ws-without-proxy"
+sweep = "all"
+from = "straumr-ws"
+forbid = "straumr-proxy"
 
 # SSH handles the cryptography, including when all SFTP drivers are enabled. For this rule and the
 # next, `scripts/tests/test_checks.py` has dependencies that they must reject.
@@ -1206,6 +1224,7 @@ resolve = "workspace"
 target = "x86_64-pc-windows-msvc"
 when = "off"
 packages = [
+    "straumr-autobahn",
     "straumr-base",
     "straumr-bench",
     "straumr-crypto",
@@ -1221,6 +1240,7 @@ packages = [
     "straumr-proxy",
     "straumr-server",
     "straumr-sftp",
+    "straumr-test-host",
     "straumr-test-http1",
     "straumr-test-support",
     "straumr-test-tls",
@@ -1229,7 +1249,6 @@ packages = [
     "straumr-tls",
     "straumr-ws",
     "straumr-ws-fuzz",
-    "straumr-autobahn",
 ]
 features = [
     "straumr-base/entropy", "straumr-bench/observer", "straumr-bench/pac",
@@ -1279,6 +1298,7 @@ target = "aarch64-apple-darwin"
 when = "off"
 env = { CARGO_UNSTABLE_BUILD_STD = "std,panic_abort,test" }
 packages = [
+    "straumr-autobahn",
     "straumr-base",
     "straumr-bench",
     "straumr-crypto",
@@ -1294,6 +1314,7 @@ packages = [
     "straumr-proxy",
     "straumr-server",
     "straumr-sftp",
+    "straumr-test-host",
     "straumr-test-http1",
     "straumr-test-support",
     "straumr-test-tls",
@@ -1302,7 +1323,6 @@ packages = [
     "straumr-tls",
     "straumr-ws",
     "straumr-ws-fuzz",
-    "straumr-autobahn",
 ]
 features = [
     "straumr-base/entropy", "straumr-bench/observer", "straumr-bench/pac",
@@ -1424,6 +1444,17 @@ require_live_paths = true
 paths = ["crates/**/*.rs", "devtools/**/*.rs", "scripts/tests/**/*.py"]
 message = "use the test support Scratch directory for test output"
 
+# An inner cfg leaves an empty binary that still rebuilds for every dev-dependency.
+# Cargo can express a feature or a conjunction, but not a choice of drivers.
+[[textlint]]
+name = "test-required-features"
+pattern = '^\s*#!\s*\[\s*cfg\s*\(\s*(?:all\s*\(\s*(?:(?:[^,()\]]|\((?:[^()]|\([^()]*\))*\))+,\s*)*)?feature\s*='
+paths = ["crates/*/tests/*.rs", "crates/*/tests/*/main.rs"]
+require_live_paths = true
+multiline = true
+region = "code"
+message = "put the required features of this test in Cargo.toml under [[test]] required-features"
+
 # macOS refuses a timeout on a socket whose peer has gone, so a test that sets one
 # fails now and then. Clippy's list in clippy.toml knows the types and is the check
 # itself. This is for what it does not see: doctests, and code for other platforms. A
@@ -1436,7 +1467,7 @@ paths = ["crates/**/*.rs", "devtools/**/*.rs"]
 region = "code"
 multiline = true
 allow_marker = "// held-peer"
-message = "use straumr_test_support::Peer in tests and straumr_host::socket::TimedSocket elsewhere; docs/lints.md has the exceptions"
+message = "use straumr_test_host::Peer in tests and straumr_host::socket::TimedSocket elsewhere; docs/lints.md has the exceptions"
 
 [[textlint]]
 name = "test-peer-resolution"
@@ -1827,7 +1858,7 @@ name = "test-clock-owner"
 pattern = '\bimpl\b[^{;]*\b(?:Clock|WallClock)\s+for\b'
 require_live_paths = true
 paths = ["crates/*/src/**/*.rs", "crates/*/tests/**/*.rs"]
-exclude = ["crates/straumr-test-support/src/**", "crates/straumr-host/src/**", "crates/straumr-base/src/time/**"]
+exclude = ["crates/straumr-test-support/src/**", "crates/straumr-test-host/src/clock.rs", "crates/straumr-host/src/**", "crates/straumr-base/src/time/**"]
 region = "code"
 test_code = "only"
 allow_marker = "// own clock:"

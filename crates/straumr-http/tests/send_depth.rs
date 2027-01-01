@@ -4,7 +4,6 @@
 //! it no longer compiles, a type of the client has got more within it, and a trait object in
 //! the right place is the remedy, not a higher limit here.
 #![recursion_limit = "96"]
-#![cfg(feature = "tokio")]
 
 use straumr_http::{Client, Request, Result};
 

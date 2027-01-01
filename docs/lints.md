@@ -54,8 +54,13 @@ somebody else turns the feature on. `scripts/check_features.py` looks for that i
 does not see an enum that a macro declares.
 
 Outside tests, `straumr-http-core` may use only `straumr-base` from the family, and base has
-no family dependencies. The `http-core-without-host` rule checks the full production and
-build graph for a path to host. Tests can use the shared manual clock and socket peers.
+no family dependencies. The dependency rules keep `straumr-host` out of `straumr-http-core`,
+`straumr-pki` and `straumr-crypto`, including their tests. All three can use the manual clock
+and fixtures of `straumr-test-support`. Only that helper's own observer tests need host events.
+The socket peers and system timer helpers live in `straumr-test-host`.
+
+The `ws-without-proxy` rule keeps proxy connectors out of the WebSocket tests.
+The family tests exercise them with both WebSocket drivers.
 
 The workspace check resolves all feature combinations together except `pac` for
 `straumr-proxy`. Neither that build, `straumr-ws` nor `straumr-dial` may pull in
@@ -106,7 +111,7 @@ that a listener sets before it binds, and those of datagram, raw and other socke
 
 What to do instead:
 
-- In a test, `straumr_test_support::Peer` is the other end of a connection. It keeps
+- In a test, `straumr_test_host::Peer` is the other end of a connection. It keeps
   its timeouts beside the socket, so they can be set at any time, and its
   constructors set a small receive buffer or an end with a reset before they connect.
   A test never ignores the error, which would hide real faults.
@@ -155,8 +160,8 @@ says so. The rule goes by names. It sees neither a wait behind a function of our
 The rule `clock-owner` keeps the clocks themselves in `straumr-host`: `SystemClock`, whose one timer thread
 serves the whole process, and `TokioClock`.
 
-A test moves `HandClock` of `straumr-test-support` by hand. `test-clock-owner` finds any other clock in a
-test, and a comment `// own clock:` on the line above says what `HandClock` cannot do there.
+A test moves `HandClock` of `straumr-test-support` by hand. The clocks in `straumr-test-host` use
+the system timer to test a skew or a callback. Elsewhere `test-clock-owner` finds a clock in a test, and a comment `// own clock:` on the line above says what `HandClock` cannot do there.
 
 A test that sleeps to show that something does not happen passes by mistake on a slow machine, and one that
 sleeps so that something gets somewhere first can fail there. So a test moves its clock, or waits for a count,
@@ -215,9 +220,8 @@ is dropped, with payloads that panic when they are dropped. A test of code that 
 payloads of others uses these, since one that throws plain text does not find a payload that is let go carelessly.
 
 `patience`, the guards, `with_peers`, `hostile` and `paused` are in `straumr-test-wait`, which depends on no crate of the workspace.
-`check_workspace.py` holds it to that. So the unit tests of the crates that `straumr-test-support` is built on use it
-as well: with `straumr-test-support` itself they would be linked with a second build of their own crate, whose
-types are not theirs. All others get it through `straumr-test-support`.
+`check_workspace.py` holds it to that. The unit tests of `straumr-base` and `straumr-host` use it directly,
+as do the helpers in `straumr-test-host`. Tests that use `straumr-test-support` get the same waits there.
 
 A guard promises no more than it can do, since nothing in a process ends a thread that is stuck. `watched`
 gives work on a thread of its own a time for all of it, up to the drop of its thread-local values. After that the

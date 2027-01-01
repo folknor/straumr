@@ -10,7 +10,7 @@ use straumr_server::{
     BodyLimit, FinalStatus, ListenerEvent, Method, Response,
     web::{self, App, Concurrency, NoPlace, Refusal, Reply, Request, runtime},
 };
-use straumr_test_support::Peer;
+use straumr_test_host::Peer;
 
 use crate::support;
 use support::{End, Running, split};

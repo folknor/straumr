@@ -5,7 +5,8 @@ use std::{
     process::{Child, Stdio},
 };
 use straumr_crypto::{ec::CurveId as Curve, hash::HashId, mldsa::ParameterSet};
-use straumr_test_support::{Peer as Socket, eventually};
+use straumr_test_host::Peer as Socket;
+use straumr_test_support::eventually;
 use straumr_test_tls::KeyKind;
 use straumr_tls::{
     TlsStream,

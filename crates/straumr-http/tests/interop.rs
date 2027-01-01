@@ -1,5 +1,3 @@
-#![cfg(feature = "h2")]
-#![cfg(feature = "blocking")]
 use serde_json::Value;
 use std::{
     io::{BufRead, BufReader, Cursor},

@@ -8,7 +8,8 @@ use std::{
     time::Duration,
 };
 use straumr_server::{ListenerEvent, ServerStats, blocking::ShutdownHandle};
-use straumr_test_support::{Peer, eventually, patience};
+use straumr_test_host::Peer;
+use straumr_test_support::{eventually, patience};
 
 /// For a setting that is not to end anything in a test, however patient that is.
 pub const BEYOND: Duration = Duration::from_secs(3600);
@@ -163,7 +164,7 @@ pub fn connection() -> (Peer, TcpStream) {
     let (listener, addr) = loopback();
     let peer = connect(addr);
     let deadline = std::time::Instant::now() + patience();
-    let stream = straumr_test_support::accept_until(&listener, deadline).unwrap();
+    let stream = straumr_test_host::accept_until(&listener, deadline).unwrap();
     (peer, stream)
 }
 

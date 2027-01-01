@@ -204,8 +204,8 @@ timed out while waiting for the index is up.
 
 The release check prints one valid dependency order. Cargo can
 choose a different order among independent crates. Versioned dev-dependencies
-count even when tests stay behind. `straumr-ws` asks for `straumr-proxy`, and
-`straumr-server` for `straumr-ws`.
+count even when tests stay behind. For example, `straumr-server` asks for
+`straumr-ws`.
 
 If something has to be corrected in between, the family gets a new version, and all of
 it is published again under that.

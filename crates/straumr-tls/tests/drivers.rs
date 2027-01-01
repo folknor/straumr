@@ -4,7 +4,8 @@ use std::{
     thread,
 };
 use straumr_pki::RootCertStore;
-use straumr_test_support::{EXPIRED, Peer, VALID_FROM, VALID_UNTIL, patience};
+use straumr_test_host::Peer;
+use straumr_test_support::{EXPIRED, VALID_FROM, VALID_UNTIL, patience};
 use straumr_tls::{
     TlsStream,
     tls::ProtocolVersion::*,

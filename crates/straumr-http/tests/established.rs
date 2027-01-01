@@ -1,5 +1,3 @@
-#![cfg(feature = "h2")]
-#![cfg(feature = "blocking")]
 //! What is told of TLS that is set up.
 
 use std::{io::Write, net::TcpListener, sync::Arc, thread};
@@ -9,8 +7,9 @@ use straumr_dial::{Direct, TlsPolicy, TlsStream};
 use straumr_http::telemetry::Event;
 use straumr_http::{BlockingClient, Config, ProtocolPolicy, Request};
 use straumr_pki::RootCertStore;
+use straumr_test_host::{Peer, read_head};
+use straumr_test_support::patience;
 use straumr_test_support::process_events;
-use straumr_test_support::{Peer, patience, read_head};
 use straumr_test_tls::ServerCertificate;
 use straumr_tls::tls::{
     Connection, NamedGroup, ProtocolVersion, ServerConfig, ServerPolicy, Trust,

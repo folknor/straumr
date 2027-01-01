@@ -338,7 +338,8 @@ mod tests {
     #[test]
     fn a_blocking_close_without_room_goes_on_later() {
         use io::{Read as _, Write as _};
-        use straumr_test_support::{Connection, Peer, patience};
+        use straumr_test_host::Peer;
+        use straumr_test_support::{Connection, patience};
         use straumr_tls::tls::{
             ClientConfig, ClientPolicy, Connection as Session, ProtocolVersion, ServerConfig,
             ServerPolicy, Trust,

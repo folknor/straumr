@@ -1,6 +1,5 @@
 //! An app asked without a connection, by synchronous code that has nothing but
 //! this crate for it.
-#![cfg(feature = "web")]
 use std::{
     io::{self, ErrorKind, Read, Write},
     sync::{Arc, atomic::AtomicUsize, atomic::Ordering, mpsc},

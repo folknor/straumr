@@ -1,5 +1,4 @@
 //! What the process-wide diagnostics hear of several servers, and whose it is.
-#![cfg(all(feature = "web", feature = "tokio", feature = "tls"))]
 #[path = "support/bind.rs"]
 mod bind;
 use crate::bind::Loopback as _;
@@ -21,8 +20,9 @@ use straumr_server::{
     tls::{Acceptor, Identity, straumr_tls::tls::ServerConfig},
     web::{self, App, runtime},
 };
+use straumr_test_host::Peer;
 use straumr_test_support::process_events;
-use straumr_test_support::{HandClock, Peer, patience};
+use straumr_test_support::{HandClock, patience};
 use straumr_tls::tls::{ClientAuth, ClientAuthMode, ServerPolicy};
 
 fn seen<T>(of: impl Fn(Event) -> Option<T>) -> Vec<T> {

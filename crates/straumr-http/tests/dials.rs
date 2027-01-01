@@ -1,4 +1,3 @@
-#![cfg(feature = "tokio")]
 //! What is told of the dials of a pool, and by which number the caller finds it.
 
 use std::{
@@ -16,8 +15,9 @@ use straumr_http::model::{
 };
 use straumr_http::telemetry::Event;
 use straumr_http::{Client, Config, ConnectStage, ErrorKind, Request};
+use straumr_test_host::ClosedPort;
 use straumr_test_support::process_events;
-use straumr_test_support::{ClosedPort, HandClock, join_woken, patience, woken_within};
+use straumr_test_support::{HandClock, join_woken, patience, woken_within};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
@@ -212,7 +212,7 @@ async fn an_origin_that_makes_room() {
         let url = format!("http://{}/", listener.local_addr().unwrap());
         let server = async {
             let (mut peer, _) = listener.accept().await.unwrap();
-            straumr_test_support::read_head_async(async |buf| peer.read(buf).await).await;
+            straumr_test_host::read_head_async(async |buf| peer.read(buf).await).await;
             let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
             peer.write_all(reply).await.unwrap();
             peer

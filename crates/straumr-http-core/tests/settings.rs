@@ -1,4 +1,3 @@
-#![cfg(feature = "h2")]
 //! Both published settings tables use the effective values of the public API.
 use straumr_test_support::guide::{bytes, tables};
 

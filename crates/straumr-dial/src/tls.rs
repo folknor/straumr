@@ -668,7 +668,7 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let peer = thread::spawn(move || {
             let socket =
-                straumr_test_support::Peer::accept(&listener, straumr_test_support::patience());
+                straumr_test_host::Peer::accept(&listener, straumr_test_support::patience());
             straumr_tls::TlsStream::new(socket, Connection::server(&server))
                 .map(|_| ())
                 .map_err(straumr_tls::StreamError::into_io)
@@ -1064,7 +1064,7 @@ mod tests {
         let mut refusals = expected.into_iter();
         let (done, completed) = mpsc::channel();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let peer = straumr_test_support::Server::serial(listener, move |socket| {
+        let peer = straumr_test_host::Server::serial(listener, move |socket| {
             let refused = refusals.next().expect("unexpected extra handshake");
             let result = TlsStream::new(socket, Connection::server(&server));
             if refused {

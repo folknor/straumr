@@ -5,7 +5,7 @@ use straumr_server::{
     FinalStatus, ListenerEvent, Response, Timeout,
     blocking::{Config, Decision, Server},
 };
-use straumr_test_support::{Peer, read_head};
+use straumr_test_host::{Peer, read_head};
 
 fn makes_room<S: Read + Write>(setup: impl Fn(Server) -> Server, connect: impl Fn(Peer) -> S) {
     for partial in [false, true] {

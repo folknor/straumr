@@ -1,4 +1,3 @@
-#![cfg(feature = "h2")]
 //! Both roles against an independent wire peer. Keep the model in wire
 //! order: future grants cannot justify bytes already sent.
 use proptest::prelude::*;

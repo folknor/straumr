@@ -311,8 +311,8 @@ impl<S: straumr_host::socket::Socket> Write for Peer<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::eventually;
     use std::io::ErrorKind;
+    use straumr_test_wait::eventually;
 
     #[test]
     fn acceptance_checks_the_queue_even_at_the_deadline() {
@@ -421,8 +421,8 @@ mod tests {
     #[test]
     fn a_clone_has_the_timeouts_of_the_moment() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut near = Peer::connect(listener.local_addr().unwrap(), crate::patience());
-        let mut far = Peer::accept(&listener, crate::patience());
+        let mut near = Peer::connect(listener.local_addr().unwrap(), patience());
+        let mut far = Peer::accept(&listener, patience());
         near.set_read_timeout(Timeout::After(SHORT));
         let mut clone = near.try_clone().unwrap();
         near.set_read_timeout(Timeout::Off);
@@ -443,8 +443,8 @@ mod tests {
     #[test]
     fn timeouts_can_be_set_when_the_other_end_has_gone() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let far = Peer::connect_to_reset(listener.local_addr().unwrap(), crate::patience());
-        let mut near = Peer::accept(&listener, crate::patience());
+        let far = Peer::connect_to_reset(listener.local_addr().unwrap(), patience());
+        let mut near = Peer::accept(&listener, patience());
         drop(far);
         let error = near.read(&mut [0]).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::ConnectionReset);
@@ -455,7 +455,7 @@ mod tests {
         {
             let (near, far) = UnixStream::pair().unwrap();
             drop(far);
-            let mut near = Peer::new(near, crate::patience());
+            let mut near = Peer::new(near, patience());
             near.set_read_timeout(Timeout::After(SHORT));
             assert_eq!(near.read(&mut [0]).unwrap(), 0);
         }
@@ -465,7 +465,7 @@ mod tests {
     fn a_small_buffer_fills() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
-        let _near = Peer::connect_with_buffer(address, 1 << 16, crate::patience());
+        let _near = Peer::connect_with_buffer(address, 1 << 16, patience());
         let mut far = Peer::accept(&listener, SHORT);
         let full = io::copy(&mut io::repeat(0), &mut far).unwrap_err();
         assert_eq!(full.kind(), ErrorKind::WouldBlock);

@@ -1,6 +1,6 @@
 //! A server on a loopback socket that belongs to one test.
 
-use crate::{Peer, patience, peer::next_client};
+use crate::{Peer, peer::next_client};
 use std::{
     fmt, io,
     net::{SocketAddr, TcpListener},
@@ -11,6 +11,7 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
+use straumr_test_wait::patience;
 use straumr_test_wait::{PAUSE, end_of};
 
 /// A serial or bounded concurrent server drains pending connections on

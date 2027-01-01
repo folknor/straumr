@@ -15,7 +15,8 @@ use straumr_server::{
     tls::{Acceptor, Identity},
     web::{self, App, runtime},
 };
-use straumr_test_support::{HandClock, Peer, SkewedClock, eventually, patience};
+use straumr_test_host::{Peer, SkewedClock};
+use straumr_test_support::{HandClock, eventually, patience};
 use straumr_tls::{
     TlsStream,
     tls::{ClientPolicy, Connection},

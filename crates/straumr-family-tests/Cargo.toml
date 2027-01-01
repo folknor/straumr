@@ -11,6 +11,7 @@ repository.workspace = true
 straumr-sftp.workspace = true
 
 [dev-dependencies]
+straumr-test-host.workspace = true
 straumr-pki.workspace = true
 straumr-dial.workspace = true
 log.workspace = true

@@ -4,7 +4,8 @@ use straumr_server::{
     Response,
     stub::{Reply, Rule, Stub},
 };
-use straumr_test_support::{HandClock, Peer, eventually, patience, read_head};
+use straumr_test_host::{Peer, read_head};
+use straumr_test_support::{HandClock, eventually, patience};
 
 use crate::support;
 use support::connect;

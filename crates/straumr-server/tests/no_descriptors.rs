@@ -1,7 +1,7 @@
 //! The process may open nothing more, so no server can accept, and none can start.
 //!
 //! The limit holds for the whole process, so the tests set it in a child.
-#![cfg(all(target_os = "linux", feature = "web", feature = "tokio"))]
+#![cfg(target_os = "linux")]
 #[path = "support/bind.rs"]
 mod bind;
 use crate::bind::Loopback as _;
@@ -174,7 +174,7 @@ fn a_handler_finds_that_its_client_has_left() {
         )
     });
     for leaves in [false, true] {
-        let mut peer = straumr_test_support::Peer::loopback(addr);
+        let mut peer = straumr_test_host::Peer::loopback(addr);
         peer.write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
             .unwrap();
         until_open(&stop.stats(), 1, 0);
