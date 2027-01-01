@@ -414,8 +414,6 @@ Step 1 is the contract in crates/straumr-ssh and above. Keep the crate unpublish
 construction and in all four workspace sweeps. Switch to the published library lanes with the
 family integration. Remaining steps keep their numbers. Each is done when its tests pass.
 
-2. Remaining in SSH2b: the key file decoder and its fuzz target. In straumr-crypto: AES-CTR, bcrypt-pbkdf, the two
-   parts of an ECDSA signature as numbers, and RSA keys from the fields of OpenSSH's file, which lacks two that ours asks for.
 5. Side by side: renewed keys with traffic that crosses, login, and the channel.
 6. The Tokio driver, and recordings of whole sessions for both.
 7. straumr-sftp over it. The process code goes in the same change.
