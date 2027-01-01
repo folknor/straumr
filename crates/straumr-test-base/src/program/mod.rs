@@ -1,6 +1,13 @@
 //! Stand-ins for programs started with the product's own arguments.
 //! Install in private scratch before starting the product. Finish all
 //! calls before changing the plan or dropping the scratch directory.
+// Catch a regression even on hosts where linking during lint would succeed.
+#[cfg(all(clippy, linked_test_child))]
+compile_error!("Clippy must check the test child without a target linker");
+
+#[cfg(all(test, not(clippy), not(linked_test_child)))]
+compile_error!("tests require a linked target child");
+
 mod wire;
 use std::{
     fs,

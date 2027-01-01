@@ -615,7 +615,6 @@ cases. Keep resource tests bounded. Report any required change to supported scri
 remaining test-base lookup and release reference (A1-2, A7-8, B3.1, C1-5).** Start by
 recording current targets, gate commands and foreign peers. Finish after the other owners
 hand back their paths.
-Restore linker-free cross linting with `RUSTFLAGS="--cfg straumr_probe" brokkr clippy --sweep riscv64`, which fails because straumr-test-base/build.rs links the TARGET peer even for Clippy on hosts with only the target standard library.
 Use `python3 -IB scripts/test_scratch.py check` for per-run cleanup, with a short
 `STRAUMR_TEST_SCRATCH` parent outside the build and checkout. Give CI the same run
 directory lifetime. The scratch lint covers Cargo temporary paths but misses

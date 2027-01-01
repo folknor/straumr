@@ -51,7 +51,9 @@ fn under_signals<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -
             result
         }
     });
-    let id = worker.as_pthread_t();
+    // std exposes the Linux handle as an integer even where libc models
+    // pthread_t as a pointer (musl).
+    let id = worker.as_pthread_t() as libc::pthread_t;
     eventually("the timeout", || {
         if done.load(Ordering::SeqCst) || worker.is_finished() {
             return true;

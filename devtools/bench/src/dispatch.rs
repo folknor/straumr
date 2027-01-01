@@ -54,6 +54,7 @@ pub(crate) fn peer(name: &str, args: &mut crate::common::Args) -> crate::common:
         "server-idle-peer" => crate::server::idle::commands::peer(name, args),
         #[cfg(target_os = "linux")]
         "proxy-peer" => crate::proxy::commands::peer(name, args),
+        #[cfg(unix)]
         "tls-idle-peer" => crate::tls_stream::commands::peer(name, args),
         "stderr-holder" => crate::sftp::commands::peer(name, args),
         "ws-peer" | "ws-opening-peer" | "ws-blocking-peer" | "ws-client" => {

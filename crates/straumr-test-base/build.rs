@@ -5,6 +5,14 @@ use std::{env, path::PathBuf, process::Command};
 fn main() {
     println!("cargo::rerun-if-changed=build.rs");
     println!("cargo::rerun-if-changed=src/program");
+    // Cargo checks the bin target itself under Clippy, including when it
+    // builds std from source. A separate rustc would lack that sysroot
+    // and would need a target linker. Invalidate this decision before tests.
+    println!("cargo::rustc-check-cfg=cfg(linked_test_child)");
+    println!("cargo::rerun-if-env-changed=CLIPPY_ARGS");
+    if env::var_os("CLIPPY_ARGS").is_some() {
+        return;
+    }
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let mut compiler = vec![env::var_os("RUSTC").unwrap()];
     for name in ["RUSTC_WORKSPACE_WRAPPER", "RUSTC_WRAPPER"] {
@@ -35,4 +43,5 @@ fn main() {
         .status()
         .unwrap();
     assert!(status.success(), "building test child: {status}");
+    println!("cargo::rustc-cfg=linked_test_child");
 }

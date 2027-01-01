@@ -13,9 +13,9 @@ pub(crate) fn run(
         _ => Err(format!("unknown or unavailable command {name}").into()),
     }
 }
+#[cfg(unix)]
 pub(crate) fn peer(name: &str, args: &mut crate::common::Args) -> crate::common::Outcome {
     match name {
-        #[cfg(unix)]
         "tls-idle-peer" => super::idle::peer(args),
         _ => Err(format!("unknown or unavailable command {name}").into()),
     }

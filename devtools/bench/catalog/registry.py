@@ -397,19 +397,28 @@ pub(super) const END: &str = {boundaries["END"]};
         groups = {}
         for name, handler in entries.items():
             module, function = handler.split('::', 1)
-            arms = groups.setdefault(module, [])
-            if name == 'proxy-pac':
-                arms.append('    #[cfg(feature = "pac")]')
-            if name.startswith('tls-idle'):
-                arms.append('    #[cfg(unix)]')
-            arms.append(f'    {q(name)} => super::{function}({call}),')
+            cfg = 'feature = "pac"' if name == 'proxy-pac' else 'unix' if name.startswith('tls-idle') else None
+            groups.setdefault(module, []).append((name, function, cfg))
         routes.append(signature+' { match name {')
-        for module, arms in groups.items():
+        for module, handlers in groups.items():
             family = families.setdefault(module, [])
-            family.extend([signature+' { match name {', *arms, ' _ => Err(format!("unknown or unavailable command {name}").into()), }}'])
             if module in ('server/load','server/idle','proxy'):
                 routes.append('#[cfg(target_os="linux")]')
-            names = ' | '.join(q(k) for k,v in entries.items() if v.startswith(module+'::'))
+            # If every handler is conditional, the dispatcher and the route to
+            # it only exist where at least one handler is available.
+            conditions = sorted({cfg for _, _, cfg in handlers if cfg})
+            conditional = all(cfg for _, _, cfg in handlers)
+            if conditional:
+                enabled = conditions[0] if len(conditions) == 1 else f'any({", ".join(conditions)})'
+                family.append(f'#[cfg({enabled})]')
+                routes.append(f'#[cfg({enabled})]')
+            family.append(signature+' { match name {')
+            for name, function, cfg in handlers:
+                if cfg and not (conditional and len(conditions) == 1):
+                    family.append(f'#[cfg({cfg})]')
+                family.append(f'{q(name)} => super::{function}({call}),')
+            family.append(' _ => Err(format!("unknown or unavailable command {name}").into()), }}')
+            names = ' | '.join(q(name) for name, _, _ in handlers)
             routes.append(f'{names} => crate::{module.replace("/", "::")}::commands::{method}(name,{call}),')
         routes.append(' _ => Err(format!("unknown or unavailable command {name}").into()), }}')
     for module, arms in families.items():

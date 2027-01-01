@@ -76,7 +76,7 @@ macro_rules! host_tools {
         pub enum HostTool { $($(#[$attr])* $id,)+ }
 
         impl HostTool {
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             const ALL: &'static [(Self, bool)] = &[
                 $($(#[$attr])* (Self::$id, $required),)+
             ];
