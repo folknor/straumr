@@ -17,8 +17,7 @@
 //! `identity::dns_names_match` do not depend on the list and stay.
 
 #[cfg(feature = "public-suffix")]
-#[path = "public_suffix_list.rs"]
-mod list;
+use super::public_suffix_list as list;
 
 use crate::ident::DnsName;
 

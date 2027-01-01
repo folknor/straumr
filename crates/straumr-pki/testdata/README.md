@@ -6,6 +6,9 @@ limbo-pin.json records the x509-limbo revision, its UTC commit time, the SHA-256
 of limbo.json and the digest of the cases named by the ledger. To check a new
 revision use the comparisons in docs/test-environment.md before updating the pin.
 
+limbo-policy.txt records the expected direction and rationale for each policy
+divergence from that corpus. Keep the case identifiers as published upstream.
+
 ## OpenSSL fixtures
 
 These commands describe equivalent specimens. Random keys, salts, serials,

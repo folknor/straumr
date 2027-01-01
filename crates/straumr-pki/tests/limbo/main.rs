@@ -1,13 +1,9 @@
 //! The verifier against the x509-limbo corpus, which is not part of this repository:
 //! `docs/test-environment.md` says where it is from. The other tests here are of the comparison
 //! itself, with cases made up for them, and need no corpus.
-#[path = "limbo/corpus.rs"]
 mod corpus;
-#[path = "limbo/judge.rs"]
 mod judge;
-#[path = "limbo/ledger.rs"]
 mod ledger;
-#[path = "limbo/run.rs"]
 mod run;
 
 use corpus::{Expected, PIN, hex, instant};
@@ -90,8 +86,6 @@ fn limbo_live() {
     );
 }
 
-#[path = "limbo/tests.rs"]
 mod tests;
 
-#[path = "limbo/settings.rs"]
 mod settings;

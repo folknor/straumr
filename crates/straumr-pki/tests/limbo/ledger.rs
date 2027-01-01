@@ -25,7 +25,7 @@ fn unknown() -> UnsupportedExtension {
 
 pub fn pinned() -> Ledger<'static> {
     Ledger {
-        policy: read_policy(include_str!("../limbo-policy.txt")),
+        policy: read_policy(include_str!("../../testdata/limbo-policy.txt")),
         inputs: inputs(),
         depths: vec![
             ("pathlen::max-chain-depth-0", 0),
@@ -44,6 +44,14 @@ pub fn pinned() -> Ledger<'static> {
     }
 }
 
+fn negative_integer() -> der::Error {
+    der::Error::At {
+        position: 0,
+        expected: Some(der::tag::INTEGER),
+        fault: der::Fault::NegativeInteger,
+    }
+}
+
 /// Every input that a store or the reader of names refuses. A case whose input was refused says
 /// little about the checks behind it, so a loader that began refusing more would pass for a
 /// verifier that rejects well.
@@ -59,7 +67,7 @@ fn inputs() -> Vec<(&'static str, Failure)> {
     let crl = |id, error| input(id, Input::Crl(0), Cause::Crl(error));
     let invalid = |fault| CrlError::Invalid(Error::Malformed(fault));
     let critical = StoreError::UnsupportedCritical;
-    let algorithm = || StoreError::Certificate(Error::UnsupportedAlgorithm);
+    let certificate = StoreError::Certificate;
     vec![
         root(
             "rfc5280::aki::critical-aki",
@@ -84,7 +92,7 @@ fn inputs() -> Vec<(&'static str, Failure)> {
         root(
             "rfc5280::serial::negative",
             0,
-            StoreError::Certificate(Error::Der(der::Error::Malformed)),
+            StoreError::Certificate(Error::Der(negative_integer())),
         ),
         root(
             "rfc5280::ski::critical-ski",
@@ -121,9 +129,25 @@ fn inputs() -> Vec<(&'static str, Failure)> {
             "webpki::crl::crl-duplicate-revoked-serial",
             invalid(Fault::CrlDuplicateSerial),
         ),
-        root("webpki::explicit-curve", 0, algorithm()),
-        root("webpki::forbidden-p192-root", 0, algorithm()),
-        root("webpki::forbidden-dsa-root", 0, algorithm()),
+        root(
+            "webpki::explicit-curve",
+            0,
+            certificate(Error::UnsupportedAlgorithm),
+        ),
+        root(
+            "webpki::forbidden-p192-root",
+            0,
+            certificate(Error::UnknownKeyCurve(
+                oid!(1, 2, 840, 10045, 3, 1, 1).into(),
+            )),
+        ),
+        root(
+            "webpki::forbidden-dsa-root",
+            0,
+            certificate(Error::UnknownKeyAlgorithm(
+                oid!(1, 2, 840, 10040, 4, 1).into(),
+            )),
+        ),
     ]
 }
 
@@ -212,7 +236,7 @@ fn census() -> Vec<(usize, Refusal)> {
         (1, ForbiddenKeyUsage(KeyUsageBit::KeyEncipherment)),
         (1, InvalidSerial),
         (1, signature),
-        (1, Malformed(Some(Error::Der(der::Error::Malformed)))),
+        (1, Malformed(Some(Error::Der(negative_integer())))),
         (1, Malformed(Some(Error::Der(sequence)))),
         (45, malformed(Fault::AltAddressLength)),
         (506, malformed(Fault::AltNameForm)),

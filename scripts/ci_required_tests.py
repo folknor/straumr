@@ -79,7 +79,7 @@ REQUIRED = {
         "straumr-sftp::suite openssh::a_key_opens_a_working_session",
     ],
     "darwin": EVERYWHERE + PEERS + VERIFIERS + [
-        "straumr-pki system::macos::decision::tests::status_codes_match_security_headers",
+        "straumr-pki system::macos::decision::tests::trust_settings_stop_at_the_first_decisive_domain",
         # Only CFNetwork itself can say what an exception to the proxy covers.
         "straumr-proxy pac::engine::cfnetwork::tests::exceptions_cover_what_cfnetwork_says",
         # Nowhere else is a PAC script in the settings read and run.

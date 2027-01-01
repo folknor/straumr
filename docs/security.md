@@ -357,7 +357,7 @@ has no room for, see [Timeouts and errors](timeouts-and-errors.md#requests-witho
   `straumr-tls` has the RFC 8448 TLS 1.3 handshake vectors.
 - **Certificate verification comparisons:** comparison tests against OpenSSL
   and against the pinned `x509-limbo` corpus, with every intentional divergence
-  recorded in `crates/straumr-pki/tests/limbo-policy.txt` (see
+  recorded in `crates/straumr-pki/testdata/limbo-policy.txt` (see
   [test-environment.md](test-environment.md)).
 - **Interop suites:** automated tests against external peers -- OpenSSL 3.6+
   (including hybrid key exchange, EMS, client certificates, and whole-chain

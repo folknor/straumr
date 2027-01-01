@@ -1,8 +1,8 @@
 //! What `openssl verify` says of one certificate. Its exit code does not tell: 2 is that of a
 //! certificate it refuses, and also of a file that it cannot read.
 
-/// The number of an error (`X509_V_ERR_*`), and the certificate it is about, counted from the leaf.
-pub type Fault = (u32, u32);
+// The number of an error (`X509_V_ERR_*`), and the certificate it is about, counted from the leaf.
+use straumr_test_pki::Fault;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Answer {
@@ -116,6 +116,7 @@ fn is_error_stack(line: &str) -> bool {
     )
 }
 
+#[cfg(test)]
 const EXPIRED: &str = "\
 CN=Issuer
 error 10 at 1 depth lookup: certificate has expired
@@ -123,6 +124,7 @@ CN=unused
 error 10 at 0 depth lookup: certificate has expired
 error leaf.pem: verification failed
 ";
+#[cfg(test)]
 const SIGNATURE: &str = "\
 CN=unused
 error 7 at 0 depth lookup: certificate signature failure

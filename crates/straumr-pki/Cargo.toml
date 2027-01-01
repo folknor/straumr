@@ -50,6 +50,7 @@ rustix = { workspace = true, features = ["fs"] }
 windows-sys = { workspace = true, features = ["Win32_Foundation"] }
 
 [dev-dependencies]
+straumr-test-pki.workspace = true
 straumr-test-crypto.workspace = true
 straumr-diagnostics = { workspace = true, features = ["observer"] }
 straumr-test-base.workspace = true

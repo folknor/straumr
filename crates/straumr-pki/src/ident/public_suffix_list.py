@@ -2,7 +2,7 @@
 """Regenerates public_suffix_list.rs from the Public Suffix List.
 
 The list is data under the Mozilla Public License 2.0; this script and the
-matcher in public_suffix.rs are ours. Only the ICANN section is used: a
+matcher in the sibling module public_suffix.rs are ours. Only the ICANN section is used: a
 wildcard over a private-section suffix (github.io, herokuapp.com) is how
 those operators serve their own subdomains, and browsers accept it.
 
@@ -103,7 +103,7 @@ def replace_outputs(outputs, validate):
 
 
 def check_labels():
-    subprocess.run(["brokkr", "test", "--debug", "-p", "straumr-pki", "public_suffix"],
+    subprocess.run(["brokkr", "test", "--debug", "-p", "straumr-pki", "ident::public_suffix::tests"],
                    cwd=TABLE.parents[2], check=True)
 
 

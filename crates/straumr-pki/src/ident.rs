@@ -1,5 +1,7 @@
 //! Reference identities shared by certificate issuance and TLS verification.
 mod public_suffix;
+#[cfg(feature = "public-suffix")]
+mod public_suffix_list;
 use alloc::string::String;
 use core::net::IpAddr;
 pub use public_suffix::{RegistrySuffix, registry_suffix};
