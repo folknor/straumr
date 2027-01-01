@@ -46,13 +46,21 @@ or a slow test in a library's unit tests.
   `cfg` would still build the binary against every dev-dependency in each
   partial sweep. Keep platform checks and choices between drivers in Rust.
   The `test-required-features` rule checks the roots of integration tests.
-- **The test binaries run concurrently.** `parallel = { budget = 32 }`
-  limits the whole all-features sweep to 32 tests in flight on every host.
+- **The test sweeps share 32 slots.** With `parallel = { budget = 32, overlap = true }`,
+  the HTTP/1 and callback sweeps start first. While their peers wait on sockets
+  and timers, `all` can fill free slots. The filtered sweeps follow under the
+  same budget. The allocator installation test and doctests run separately.
+  Two builds of the same test can run together, so use private scratch
+  directories and let the OS assign ports.
   brokkr assigns each binary a fixed share of the slots when it starts,
   proportional to the sum of its recorded test durations, rounded down
   with a minimum of one. Time waiting for sockets and timers counts too.
   On bygg (16 physical cores), a budget of 16 left crypto one slot and
   the lane spent its last 13 seconds running that binary alone.
+- **Background scripts can run during builds.** Keep their inputs independent
+  of build outputs and their writes in private scratch directories. Only
+  `deps` stays at the pre-test stage. The first failure reported can change
+  with the order of the sweeps and the completion of the scripts.
 - **Measure the whole sweep when tuning concurrency.** With the same 6,629
   expected executions on bygg, the warm all-features sweep fell from 41.4 s
   at 16 slots to 17.4 s at 32. Going to 40 saved less than a second on

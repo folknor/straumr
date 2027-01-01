@@ -15,6 +15,120 @@ include = [
     "brokkr.d/benches-tls.toml",
 ]
 
+# These lanes share 32 slots. Start the socket and timer waits first so
+# "all" can use the remaining slots while those tests finish. Keep ports
+# ephemeral and scratch directories private to each test process.
+# See docs/check-time.md for the budget.
+# The engines and both drivers without HTTP/2, which "all" cannot show. No other member is in here:
+# the tools and some test peers would turn the feature on for everybody. Each of the required tests
+# exists only while the feature of its crate is off.
+#
+# This is for what the feature can change: the refusals of the grammar, the connections of the client
+# and the server, and what they say of an error. What is skipped has none of its code and comes no
+# nearer to a connection. A new module is not skipped, and a new test binary is to be named if it
+# speaks to a peer.
+#
+# Cargo applies every --test selector even when -p narrows a run to one crate.
+# Keep each list with its owner. The server shares conformance with the core
+# and diagnostics with the client.
+[[check]]
+name = "http1-server"
+resolve = "group"
+without = [
+    "straumr-http-core/h2", "straumr-server/h2", "straumr-server/json",
+    "straumr-server/form", "straumr-server/multipart", "straumr-server/extract",
+    "straumr-server/files",
+]
+packages = ["straumr-server"]
+no_default_features = true
+features = [
+    # The table of tests/conformance.rs needs the last two.
+    "straumr-server/web", "straumr-server/tokio", "straumr-server/tls", "straumr-server/stub",
+    "straumr-server/compression",
+]
+required_tests = [
+    { binary = "straumr-server", test = "tls::tests::only_http11_can_be_negotiated_without_h2" },
+]
+lib_tests = true
+tests = ["conformance", "diagnostics", "last_answers", "runtime", "suite", "tls"]
+skip = [
+    "admission::", "coding::", "router::", "stub::", "web::compress::", "streaming::concurrency::", "blocking::park::",
+]
+parallel = { budget = 32, overlap = true }
+
+[[check]]
+name = "http1-core"
+resolve = "group"
+without = ["straumr-http-core/h2"]
+packages = ["straumr-http-core"]
+no_default_features = true
+required_tests = [
+    { binary = "straumr-http-core", test = "h1::server::tests::a_preface_is_refused_even_without_the_http2_engine" },
+]
+lib_tests = true
+tests = ["conformance", "http1", "redaction"]
+skip = ["date::", "field_line::", "forward::", "grammar::", "h1::lines::", "h1::request::", "memchr::", "out::", "output::"]
+parallel = { budget = 32, overlap = true }
+
+[[check]]
+name = "http1-dial"
+resolve = "group"
+without = [
+    "straumr-http-core/h2",
+    "straumr-dial/native-roots", "straumr-dial/system-trust",
+]
+packages = ["straumr-dial"]
+no_default_features = true
+# Keep the features that the client enables on dial.
+features = [
+    "straumr-dial/blocking", "straumr-dial/tokio",
+    "straumr-dial/webpki-roots", "straumr-dial/public-suffix",
+]
+required_tests = [
+    { binary = "straumr-dial", test = "transport::negotiation::tests::alpn_selection_follows_the_protocol_offer" },
+]
+lib_tests = true
+skip = ["offload::", "socket::", "tls::roots::"]
+parallel = { budget = 32, overlap = true }
+
+[[check]]
+name = "http1-client"
+resolve = "group"
+without = [
+    "straumr-http-core/h2", "straumr-http/h2",
+    "straumr-http/native-roots", "straumr-http/system-trust",
+]
+packages = ["straumr-http"]
+no_default_features = true
+features = [
+    "straumr-http/blocking", "straumr-http/tokio",
+    "straumr-http/webpki-roots", "straumr-http/public-suffix",
+]
+lib_tests = true
+tests = ["dials", "driver", "goodbye", "protocols", "replay", "tls_errors"]
+skip = ["body::", "decode::", "resume::", "scheduler::"]
+parallel = { budget = 32, overlap = true }
+
+# Callback admission under TLS without the web dispatcher.
+[[check]]
+name = "server-callback"
+resolve = "group"
+without = [
+    "straumr-http-core/h2", "straumr-server/web", "straumr-server/h2",
+    "straumr-server/tokio", "straumr-server/stub", "straumr-server/json",
+    "straumr-server/form", "straumr-server/multipart", "straumr-server/extract",
+    "straumr-server/files", "straumr-server/compression",
+]
+packages = ["straumr-server"]
+no_default_features = true
+features = ["straumr-server/tls"]
+tests = ["suite"]
+required_tests = [
+    { binary = "straumr-server::suite", test = "callback::callback_eviction" },
+    { binary = "straumr-server::suite", test = "callback::callback_tls_eviction" },
+]
+parallel = { budget = 32, overlap = true }
+
 # The workspace inventory already derives membership for all four sweeps.
 # Moving the test crates to another directory would add no selection boundary.
 # The full sweep: every crate with every feature on, the shape the gate ran
@@ -25,13 +139,6 @@ include = [
 # this is a virtual workspace, so `packages` names every member to make
 # `--features` legal. Refresh all four explicit package and feature lists with
 # brokkr lock run -- python3 -IB scripts/check_workspace.py --write-lanes.
-#
-# `parallel` runs the prebuilt test binaries concurrently under one budget of
-# tests in flight, instead of cargo running them one after another; without
-# it the test phase is the sum over binaries of each binary's slowest tail.
-# Socket and timer waits count towards each binary's share. With 16 slots
-# that left crypto running serially. See docs/check-time.md for the warm
-# measurements behind the budget.
 [[check]]
 name = "all"
 resolve = "workspace"
@@ -93,13 +200,133 @@ features = [
     "straumr-ws/public-suffix", "straumr-ws/system-trust", "straumr-ws/tls", "straumr-ws/tokio",
     "straumr-ws/webpki-roots",
 ]
-parallel = { budget = 32 }
+parallel = { budget = 32, overlap = true }
 # Explicit native flags for local builds. CI builds for the baseline CPU, where
 # straumr-crypto's `build_stays_within_sandy_bridge` holds them to it.
 rustflags = ["-Ctarget-cpu=native"]
 env = { STRAUMR_NATIVE_BUILD = "1" }
 
-# The parallel lane above cannot run doctests (they live in cargo's `--doc`
+# Exercise reaper ownership and scheduling with event delivery compiled out.
+[[check]]
+name = "process-without-observer"
+resolve = "group"
+without = ["straumr-host/observer", "straumr-diagnostics/observer"]
+packages = ["straumr-host"]
+lib_tests = true
+only = ["process::supervision::tests::"]
+parallel = { budget = 32, overlap = true }
+
+# Where there is no engine for proxy scripts, which "all" cannot show.
+[[check]]
+name = "proxy-without-pac"
+resolve = "group"
+without = [
+    "straumr-proxy/tokio", "straumr-proxy/pac", "straumr-proxy/native-roots",
+    "straumr-proxy/system-trust",
+]
+packages = ["straumr-proxy"]
+features = ["straumr-proxy/http-connector"]
+lib_tests = true
+only = ["without_an_engine", "engine_is_missing", "depend_on_the_path", "pooled_by_path"]
+rustflags = ["-Ctarget-cpu=native"]
+env = { STRAUMR_NATIVE_BUILD = "1" }
+parallel = { budget = 32, overlap = true }
+
+# Exercise dispatch and the cryptography under both runtime masks on the host.
+[[check]]
+name = "crypto-portable-cpu"
+resolve = "group"
+packages = ["straumr-crypto"]
+lib_tests = true
+only = ["cpu_profile_tier", "a_long_message_takes_the_stitched_kernel_of_each_level"]
+env = { STRAUMR_TEST_CPU = "portable" }
+parallel = { budget = 32, overlap = true }
+
+[[check]]
+name = "crypto-sandybridge-cpu"
+resolve = "group"
+packages = ["straumr-crypto"]
+lib_tests = true
+only = ["cpu_profile_tier", "a_long_message_takes_the_stitched_kernel_of_each_level"]
+env = { STRAUMR_TEST_CPU = "sandybridge" }
+parallel = { budget = 32, overlap = true }
+
+# The build for the baseline CPU, which the native lanes are exempt from. Memcheck and a run on
+# a real older CPU select this lane by name (reference/releasing.md): brokkr puts a lane's flags
+# behind an inherited RUSTFLAGS, so no environment can lower the CPU of a native one.
+[[check]]
+name = "crypto-baseline-cpu"
+resolve = "group"
+packages = ["straumr-crypto"]
+features = ["straumr-crypto/legacy-digests"]
+lib_tests = true
+only = ["build_stays_within_sandy_bridge"]
+rustflags = ["-Ctarget-cpu=x86-64"]
+parallel = { budget = 32, overlap = true }
+
+# The protocol and the certificates over a cryptography that shows what it did, with
+# the CPU as it is and under both masks. Each entry of `only` is the name of one test that
+# exists only with the cfg, so a lane fails if the cfg or a test is lost: brokkr wants
+# every filter to match. scripts/ci_required_tests.py holds the three lists to its own.
+# One of the tests exists on x86-64 alone, like the machines this runs on, and so does
+# most of another. The rustflags take the place of the owner's, so these are builds
+# for the baseline CPU.
+[[check]]
+name = "tls-probe"
+resolve = "group"
+packages = ["straumr-tls"]
+tests = ["probe"]
+rustflags = ["--cfg", "straumr_probe"]
+only = [
+    "a_level_ends_with_what_ran_under_it",
+    "deterministic_pss_issuance_does_not_repeat_the_blinding",
+    "mldsa_on_baseline_and_avx2_without_aes",
+    "tls_gcm_dispatch",
+]
+parallel = { budget = 32, overlap = true }
+
+[[check]]
+name = "tls-probe-portable-cpu"
+resolve = "group"
+packages = ["straumr-tls"]
+tests = ["probe"]
+rustflags = ["--cfg", "straumr_probe"]
+only = [
+    "a_level_ends_with_what_ran_under_it",
+    "deterministic_pss_issuance_does_not_repeat_the_blinding",
+    "mldsa_on_baseline_and_avx2_without_aes",
+    "tls_gcm_dispatch",
+]
+env = { STRAUMR_TEST_CPU = "portable" }
+parallel = { budget = 32, overlap = true }
+
+[[check]]
+name = "tls-probe-sandybridge-cpu"
+resolve = "group"
+packages = ["straumr-tls"]
+tests = ["probe"]
+rustflags = ["--cfg", "straumr_probe"]
+only = [
+    "a_level_ends_with_what_ran_under_it",
+    "deterministic_pss_issuance_does_not_repeat_the_blinding",
+    "mldsa_on_baseline_and_avx2_without_aes",
+    "tls_gcm_dispatch",
+]
+env = { STRAUMR_TEST_CPU = "sandybridge" }
+parallel = { budget = 32, overlap = true }
+
+[[check]]
+name = "bench-allocations"
+resolve = "group"
+without = [
+    "straumr-bench/pac", "straumr-bench/observer", "straumr-proxy/pac",
+    "straumr-diagnostics/observer",
+]
+only = ["installed_allocator_sees_a_known_block"]
+packages = ["straumr-bench"]
+rustflags = ["--cfg", "straumr_bench", "--cfg", "straumr_bench_allocations"]
+
+# The parallel lanes cannot run doctests (they live in cargo's `--doc`
 # pseudo-target), so this entry runs them, with the same build as "all":
 # a doctest that stops compiling fails the gate rather than CI.
 [[check]]
@@ -166,217 +393,6 @@ features = [
 ]
 rustflags = ["-Ctarget-cpu=native"]
 env = { STRAUMR_NATIVE_BUILD = "1" }
-
-# The engines and both drivers without HTTP/2, which "all" cannot show. No other member is in here:
-# the tools and some test peers would turn the feature on for everybody. Each of the required tests
-# exists only while the feature of its crate is off.
-#
-# This is for what the feature can change: the refusals of the grammar, the connections of the client
-# and the server, and what they say of an error. What is skipped has none of its code and comes no
-# nearer to a connection. A new module is not skipped, and a new test binary is to be named if it
-# speaks to a peer.
-#
-# Cargo applies every --test selector even when -p narrows a run to one crate.
-# Keep each list with its owner. The server shares conformance with the core
-# and diagnostics with the client.
-[[check]]
-name = "http1-core"
-resolve = "group"
-without = ["straumr-http-core/h2"]
-packages = ["straumr-http-core"]
-no_default_features = true
-required_tests = [
-    { binary = "straumr-http-core", test = "h1::server::tests::a_preface_is_refused_even_without_the_http2_engine" },
-]
-lib_tests = true
-tests = ["conformance", "http1", "redaction"]
-skip = ["date::", "field_line::", "forward::", "grammar::", "h1::lines::", "h1::request::", "memchr::", "out::", "output::"]
-parallel = { budget = 32 }
-
-[[check]]
-name = "http1-dial"
-resolve = "group"
-without = [
-    "straumr-http-core/h2",
-    "straumr-dial/native-roots", "straumr-dial/system-trust",
-]
-packages = ["straumr-dial"]
-no_default_features = true
-# Keep the features that the client enables on dial.
-features = [
-    "straumr-dial/blocking", "straumr-dial/tokio",
-    "straumr-dial/webpki-roots", "straumr-dial/public-suffix",
-]
-required_tests = [
-    { binary = "straumr-dial", test = "transport::negotiation::tests::alpn_selection_follows_the_protocol_offer" },
-]
-lib_tests = true
-skip = ["offload::", "socket::", "tls::roots::"]
-parallel = { budget = 32 }
-
-[[check]]
-name = "http1-client"
-resolve = "group"
-without = [
-    "straumr-http-core/h2", "straumr-http/h2",
-    "straumr-http/native-roots", "straumr-http/system-trust",
-]
-packages = ["straumr-http"]
-no_default_features = true
-features = [
-    "straumr-http/blocking", "straumr-http/tokio",
-    "straumr-http/webpki-roots", "straumr-http/public-suffix",
-]
-lib_tests = true
-tests = ["dials", "driver", "goodbye", "protocols", "replay", "tls_errors"]
-skip = ["body::", "decode::", "resume::", "scheduler::"]
-parallel = { budget = 32 }
-
-[[check]]
-name = "http1-server"
-resolve = "group"
-without = [
-    "straumr-http-core/h2", "straumr-server/h2", "straumr-server/json",
-    "straumr-server/form", "straumr-server/multipart", "straumr-server/extract",
-    "straumr-server/files",
-]
-packages = ["straumr-server"]
-no_default_features = true
-features = [
-    # The table of tests/conformance.rs needs the last two.
-    "straumr-server/web", "straumr-server/tokio", "straumr-server/tls", "straumr-server/stub",
-    "straumr-server/compression",
-]
-required_tests = [
-    { binary = "straumr-server", test = "tls::tests::only_http11_can_be_negotiated_without_h2" },
-]
-lib_tests = true
-tests = ["conformance", "diagnostics", "last_answers", "runtime", "suite", "tls"]
-skip = [
-    "admission::", "coding::", "router::", "stub::", "web::compress::", "streaming::concurrency::", "blocking::park::",
-]
-parallel = { budget = 32 }
-
-# Callback admission under TLS without the web dispatcher.
-[[check]]
-name = "server-callback"
-resolve = "group"
-without = [
-    "straumr-http-core/h2", "straumr-server/web", "straumr-server/h2",
-    "straumr-server/tokio", "straumr-server/stub", "straumr-server/json",
-    "straumr-server/form", "straumr-server/multipart", "straumr-server/extract",
-    "straumr-server/files", "straumr-server/compression",
-]
-packages = ["straumr-server"]
-no_default_features = true
-features = ["straumr-server/tls"]
-tests = ["suite"]
-required_tests = [
-    { binary = "straumr-server::suite", test = "callback::callback_eviction" },
-    { binary = "straumr-server::suite", test = "callback::callback_tls_eviction" },
-]
-parallel = { budget = 32 }
-
-# Exercise reaper ownership and scheduling with event delivery compiled out.
-[[check]]
-name = "process-without-observer"
-resolve = "group"
-without = ["straumr-host/observer", "straumr-diagnostics/observer"]
-packages = ["straumr-host"]
-lib_tests = true
-only = ["process::supervision::tests::"]
-
-# Where there is no engine for proxy scripts, which "all" cannot show.
-[[check]]
-name = "proxy-without-pac"
-resolve = "group"
-without = [
-    "straumr-proxy/tokio", "straumr-proxy/pac", "straumr-proxy/native-roots",
-    "straumr-proxy/system-trust",
-]
-packages = ["straumr-proxy"]
-features = ["straumr-proxy/http-connector"]
-lib_tests = true
-only = ["without_an_engine", "engine_is_missing", "depend_on_the_path", "pooled_by_path"]
-rustflags = ["-Ctarget-cpu=native"]
-env = { STRAUMR_NATIVE_BUILD = "1" }
-
-# Exercise dispatch and the cryptography under both runtime masks on the host.
-[[check]]
-name = "crypto-portable-cpu"
-resolve = "group"
-packages = ["straumr-crypto"]
-lib_tests = true
-only = ["cpu_profile_tier", "a_long_message_takes_the_stitched_kernel_of_each_level"]
-env = { STRAUMR_TEST_CPU = "portable" }
-
-[[check]]
-name = "crypto-sandybridge-cpu"
-resolve = "group"
-packages = ["straumr-crypto"]
-lib_tests = true
-only = ["cpu_profile_tier", "a_long_message_takes_the_stitched_kernel_of_each_level"]
-env = { STRAUMR_TEST_CPU = "sandybridge" }
-
-# The build for the baseline CPU, which the native lanes are exempt from. Memcheck and a run on
-# a real older CPU select this lane by name (reference/releasing.md): brokkr puts a lane's flags
-# behind an inherited RUSTFLAGS, so no environment can lower the CPU of a native one.
-[[check]]
-name = "crypto-baseline-cpu"
-resolve = "group"
-packages = ["straumr-crypto"]
-features = ["straumr-crypto/legacy-digests"]
-lib_tests = true
-only = ["build_stays_within_sandy_bridge"]
-rustflags = ["-Ctarget-cpu=x86-64"]
-
-# The protocol and the certificates over a cryptography that shows what it did, with
-# the CPU as it is and under both masks. Each entry of `only` is the name of one test that
-# exists only with the cfg, so a lane fails if the cfg or a test is lost: brokkr wants
-# every filter to match. scripts/ci_required_tests.py holds the three lists to its own.
-# One of the tests exists on x86-64 alone, like the machines this runs on, and so does
-# most of another. The rustflags take the place of the owner's, so these are builds
-# for the baseline CPU.
-[[check]]
-name = "tls-probe"
-resolve = "group"
-packages = ["straumr-tls"]
-tests = ["probe"]
-rustflags = ["--cfg", "straumr_probe"]
-only = [
-    "a_level_ends_with_what_ran_under_it",
-    "deterministic_pss_issuance_does_not_repeat_the_blinding",
-    "mldsa_on_baseline_and_avx2_without_aes",
-    "tls_gcm_dispatch",
-]
-
-[[check]]
-name = "tls-probe-portable-cpu"
-resolve = "group"
-packages = ["straumr-tls"]
-tests = ["probe"]
-rustflags = ["--cfg", "straumr_probe"]
-only = [
-    "a_level_ends_with_what_ran_under_it",
-    "deterministic_pss_issuance_does_not_repeat_the_blinding",
-    "mldsa_on_baseline_and_avx2_without_aes",
-    "tls_gcm_dispatch",
-]
-env = { STRAUMR_TEST_CPU = "portable" }
-
-[[check]]
-name = "tls-probe-sandybridge-cpu"
-resolve = "group"
-packages = ["straumr-tls"]
-tests = ["probe"]
-rustflags = ["--cfg", "straumr_probe"]
-only = [
-    "a_level_ends_with_what_ran_under_it",
-    "deterministic_pss_issuance_does_not_repeat_the_blinding",
-    "mldsa_on_baseline_and_avx2_without_aes",
-    "tls_gcm_dispatch",
-]
-env = { STRAUMR_TEST_CPU = "sandybridge" }
 
 [test]
 debug = true
@@ -1222,17 +1238,6 @@ without = [
 packages = ["straumr-bench"]
 rustflags = ["--cfg", "straumr_bench"]
 
-[[check]]
-name = "bench-allocations"
-resolve = "group"
-without = [
-    "straumr-bench/pac", "straumr-bench/observer", "straumr-proxy/pac",
-    "straumr-diagnostics/observer",
-]
-only = ["installed_allocator_sees_a_known_block"]
-packages = ["straumr-bench"]
-rustflags = ["--cfg", "straumr_bench", "--cfg", "straumr_bench_allocations"]
-
 [[lint_sweep]]
 name = "tls-ureq"
 resolve = "group"
@@ -1433,7 +1438,7 @@ name = "workspace"
 command = "python3 -IB scripts/check_workspace.py"
 expect = "workspace ok"
 match = "last-line"
-stage = "pre-test"
+stage = "background"
 needs_lock = false
 
 [[script_check]]
@@ -1441,7 +1446,7 @@ name = "features"
 command = "python3 -IB scripts/check_features.py"
 expect = "features ok"
 match = "last-line"
-stage = "pre-test"
+stage = "background"
 needs_lock = false
 
 [[script_check]]
@@ -1449,7 +1454,7 @@ name = "ci-required-tests"
 command = "python3 -IB scripts/ci_required_tests.py --check-sources"
 expect = "ci test names ok"
 match = "last-line"
-stage = "pre-test"
+stage = "background"
 needs_lock = false
 
 [[script_check]]
@@ -1457,16 +1462,17 @@ name = "fixtures"
 command = "python3 -IB scripts/check_vectors.py"
 expect = "fixtures ok"
 match = "last-line"
-stage = "pre-test"
+stage = "background"
 needs_lock = false
 
-# The script tests create private temporary directories outside the checkout.
+# Script tests write to private directories outside the build. The notes
+# tests put their copies under the ignored data/scratch in the checkout.
 [[script_check]]
 name = "script-tests"
 command = "python3 -IB scripts/tests/test_checks.py"
 expect = "script tests ok"
 match = "last-line"
-stage = "pre-test"
+stage = "background"
 writes = true
 
 [[script_check]]
@@ -1474,7 +1480,7 @@ name = "tls-evidence"
 command = "python3 -IB scripts/check_tls_evidence.py"
 expect = "tls evidence ok"
 match = "last-line"
-stage = "pre-test"
+stage = "background"
 needs_lock = false
 
 [[script_check]]
@@ -1482,7 +1488,7 @@ name = "autobahn-harness"
 command = "python3 -IB devtools/autobahn/test_all.py"
 expect = "autobahn harness ok"
 match = "last-line"
-stage = "pre-test"
+stage = "background"
 
 [[textlint]]
 name = "test-scratch-outside-build-dir"
