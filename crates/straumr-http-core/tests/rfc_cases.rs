@@ -369,6 +369,21 @@ const REJECT: &[(&str, &[u8], HttpRule)] = &[
         HttpRule::InvalidTarget,
     ),
     (
+        "CONNECT with an empty port",
+        b"CONNECT example.com: HTTP/1.1\r\nHost: a\r\n\r\n",
+        HttpRule::InvalidTarget,
+    ),
+    (
+        "CONNECT to port zero",
+        b"CONNECT example.com:0 HTTP/1.1\r\nHost: a\r\n\r\n",
+        HttpRule::InvalidTarget,
+    ),
+    (
+        "CONNECT to a port above 65535",
+        b"CONNECT example.com:65536 HTTP/1.1\r\nHost: a\r\n\r\n",
+        HttpRule::InvalidTarget,
+    ),
+    (
         "RFC 9112 5.2 obs-fold",
         b"GET / HTTP/1.1\r\nHost: a\r\nX: 1\r\n 2\r\n\r\n",
         HttpRule::ObsFold,

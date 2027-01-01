@@ -77,7 +77,7 @@ fn the_reset_behind_a_reply_needs_a_confirmation_of_its_own() {
     assert_eq!(conn.end_exchange(sid(1)), Ok(()));
     assert!(conn.is_done() && !conn.replies_confirmed());
     // The client has the whole reply, and not the reset.
-    conn.consume_output(reply);
+    conn.consume_output(reply).unwrap();
     conn.flushed();
     assert!(conn.reply_pending());
     assert_eq!(conn.ping(), Probe::Queued);
@@ -184,7 +184,7 @@ fn an_even_stream_beyond_the_final_goaway_is_left_out_like_others() {
         let mut c = Client::bare();
         run_ok(&mut conn, &c.get(1, "/").take());
         conn.shutdown();
-        conn.consume_output(usize::MAX);
+        conn.consume_output(conn.output().len()).unwrap();
         run_ok(&mut conn, &ping(SHUTDOWN_PING));
         if priority {
             let _ = c.frame(&Frame::PriorityUpdate {

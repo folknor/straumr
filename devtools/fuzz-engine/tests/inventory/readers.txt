@@ -46,7 +46,7 @@ straumr-http-core: h2/hpack/huffman.rs::decode
 straumr-http-core: PriorityParams::parse PriorityParams::try_parse
 
 = not: what the application says of its own request or reply, checked before it is sent
-straumr-http-core: validate_trailer ReservedHeader::for_name OriginForm::parse WebAuthority::parse_owned Scheme::parse WebScheme::parse
+straumr-http-core: validate_trailer ReservedHeader::for_name OriginForm::parse WebAuthority::parse_owned TunnelAuthority::parse Scheme::parse WebScheme::parse
 straumr-http: Request::get Request::new probe upload
 straumr-dial: OriginHost::from_parts known_addresses known_host
 straumr-http/src/client/config.rs
@@ -179,19 +179,20 @@ straumr-sftp/src/proto/
 straumr-sftp: Limits::decode StatVfs::decode
 
 = sftp: reply
-straumr-sftp: Engine::receive
+straumr-sftp: Session::receive Session::receive_at
 straumr-sftp/src/session.rs
+straumr-sftp/src/session/
 straumr-sftp/src/model/
 
 = sftp: host key
 straumr-sftp: read_login
-straumr-sftp/src/login.rs
+straumr-sftp/src/ssh/login.rs
 straumr-sftp/src/text.rs
 
 = not: a hint on one line of ssh about our own command line, for the text of an error
-straumr-sftp/src/options.rs
+straumr-sftp/src/ssh/rejected.rs
 
-= not: moves the bytes of a pipe into an Engine
+= not: moves the bytes of a pipe into a Session
 straumr-sftp: driver/blocking.rs::Sftp::from_io driver/tokio.rs::Sftp::from_io
 straumr-sftp/src/driver/
 

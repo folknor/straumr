@@ -27,7 +27,7 @@ fn a_stop_refuses_a_late_request_while_an_earlier_one_finishes() {
             .unwrap();
         client.got.insert(late.value(), Got::default());
         let head = client.conn.output().to_vec();
-        client.conn.consume_output(head.len());
+        client.conn.consume_output(head.len()).unwrap();
         server.stop();
         while client.goaway.is_none() {
             client.read_events().unwrap();

@@ -267,7 +267,7 @@ mod drive {
             let mut wire = vec![0; 8 * BLOCK];
             let mut exchange = async |client: &mut ClientConn| {
                 peer.write_all(client.output()).await.unwrap();
-                client.consume_output(usize::MAX);
+                client.consume_output(client.output().len()).unwrap();
                 assert!(poll_once(&mut serving).await.is_none());
                 let mut all = 0;
                 while let Some(read) = poll_once(peer.read(&mut wire)).await {
@@ -356,7 +356,7 @@ mod drive {
                 .send_request(&get, straumr_http_core::h2::conn::AfterHeaders::End)
                 .unwrap();
             let wire = client.output().to_vec();
-            client.consume_output(wire.len());
+            client.consume_output(wire.len()).unwrap();
             wire
         }
         // The heap of the thread after so many requests on each of so many connections.

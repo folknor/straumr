@@ -69,10 +69,7 @@ fn test_connect_success_keeps_data_open_in_both_directions() {
 
 fn tunnel_request() -> RequestParts<'static> {
     RequestParts {
-        target: crate::h2::conn::RequestTarget::connect(
-            crate::Authority::parse("example.com:443").unwrap(),
-        )
-        .unwrap(),
+        target: RequestTarget::connect(TunnelAuthority::parse("example.com:443").unwrap()),
         ..get("/")
     }
 }

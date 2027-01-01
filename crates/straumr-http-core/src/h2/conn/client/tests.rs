@@ -6,6 +6,7 @@
 use std::time::Instant;
 
 use super::*;
+use crate::grammar::TunnelAuthority;
 use crate::h2::tests::{deliver, feed_all, initial_encoder, sid};
 
 mod adaptive_window;
@@ -192,7 +193,7 @@ fn pump_with_budget(c: &mut ClientConn, s: &mut ServerConn, passes: usize) -> (V
             Ok(())
         })
         .unwrap();
-        c.consume_output(up);
+        c.consume_output(up).unwrap();
         let down = s.output().len();
         deliver(c, s.output(), usize::MAX, |c| {
             ce.extend(drain_client(c));
@@ -200,7 +201,7 @@ fn pump_with_budget(c: &mut ClientConn, s: &mut ServerConn, passes: usize) -> (V
             Ok(())
         })
         .unwrap();
-        s.consume_output(down);
+        s.consume_output(down).unwrap();
         // Consuming output can make a stream writable. Poll both sides
         // once more after the last transfer before declaring them idle.
         if up == 0 && down == 0 && c.output().is_empty() && s.output().is_empty() {
@@ -281,7 +282,7 @@ fn client(config: ClientConfig) -> ClientConn {
     frame::settings_frame(&[], frame::DEFAULT_MAX_FRAME_SIZE, &mut wire).unwrap();
     feed_all(&mut c, &wire);
     assert!(drain_client(&mut c).is_empty());
-    c.consume_output(usize::MAX);
+    c.consume_output(c.output().len()).unwrap();
     c
 }
 
@@ -293,7 +294,7 @@ fn a_refused_request_wakes_without_reserving_a_stream() {
         Err(SendError::OutputFull)
     );
     assert_eq!(c.open_streams(), 0);
-    c.consume_output(usize::MAX);
+    c.consume_output(c.output().len()).unwrap();
     assert_eq!(drain_client(&mut c), [C::Writable(1)]);
     assert_eq!(c.open_streams(), 0);
     assert_eq!(c.send_request(&get("/"), AfterHeaders::End), Ok(sid(1)));
@@ -301,10 +302,10 @@ fn a_refused_request_wakes_without_reserving_a_stream() {
         c.send_request(&get("/b"), AfterHeaders::End),
         Err(SendError::OutputFull)
     );
-    c.consume_output(usize::MAX);
+    c.consume_output(c.output().len()).unwrap();
     // Retrying before polling consumes the wake-up.
     assert_eq!(c.send_request(&get("/b"), AfterHeaders::End), Ok(sid(3)));
-    c.consume_output(usize::MAX);
+    c.consume_output(c.output().len()).unwrap();
     assert!(drain_client(&mut c).is_empty());
 }
 
@@ -658,10 +659,7 @@ fn test_request_head_checks() {
     assert_eq!(pending, c.output().len());
     // CONNECT carries no :scheme or :path.
     let connect = RequestParts {
-        target: crate::h2::conn::RequestTarget::connect(
-            crate::Authority::parse("example.com:443").unwrap(),
-        )
-        .unwrap(),
+        target: RequestTarget::connect(TunnelAuthority::parse("example.com:443").unwrap()),
         ..get("/")
     };
     assert!(c.send_request(&connect, AfterHeaders::More).is_ok());
@@ -953,8 +951,7 @@ fn client_with_stream(method: &str) -> ClientConn {
     let mut request = get("/");
     let method = method.parse().unwrap();
     if method == crate::Method::CONNECT {
-        request.target =
-            RequestTarget::connect(crate::Authority::parse("example.com:443").unwrap()).unwrap();
+        request.target = RequestTarget::connect(TunnelAuthority::parse("example.com:443").unwrap());
     } else {
         request = with_method(method, "/");
     }
@@ -1445,7 +1442,7 @@ fn matching_acks_are_exempt_once() {
             &mut ack,
         )
         .unwrap();
-        c.consume_output(c.output().len());
+        c.consume_output(c.output().len()).unwrap();
         feed_all(&mut c, &ack);
         assert!(c.poll().unwrap().is_none());
         assert!(c.pending_ping().is_none());
@@ -1945,7 +1942,7 @@ fn bad_responses_weigh_against_the_good_ones() {
             if events.contains(&C::ResetsSpent) {
                 return Some(i);
             }
-            c.consume_output(c.output().len());
+            c.consume_output(c.output().len()).unwrap();
         }
         None
     };
@@ -2098,6 +2095,108 @@ fn what_is_arriving_is_told_with_its_stream() {
 }
 
 #[test]
+fn a_count_beyond_the_output_changes_nothing() {
+    use straumr_base::{BadCount, Transfer};
+    /// A request that is partly out, and an answer that the server has yet to read.
+    fn begun(taken: fn(usize) -> usize) -> (ClientConn, RequestOutput) {
+        let mut c = client(ClientConfig::new().try_max_output(40).unwrap());
+        let first = c.send_request(&get("/first"), AfterHeaders::More).unwrap();
+        let receipt = c.request_output(first).unwrap();
+        let mut ping = Vec::new();
+        let payload = [7; 8];
+        let frame = Frame::Ping {
+            ack: false,
+            payload,
+        };
+        frame::encode(&frame, frame::DEFAULT_MAX_FRAME_SIZE, &mut ping).unwrap();
+        feed_all(&mut c, &ping);
+        assert!(drain_client(&mut c).is_empty());
+        let _ = c.send_data(first, DataOffer::More(&[0; 64])).unwrap();
+        assert!(c.output_full() || c.data_room() == 0);
+        let n = taken(c.output().len());
+        c.consume_output(n).unwrap();
+        (c, receipt)
+    }
+    let state = |c: &ClientConn, receipt: &RequestOutput| {
+        (
+            c.output().to_vec(),
+            (c.consumed(), c.output_end()),
+            c.out.unread_answers.clone(),
+            c.check_writable,
+            (receipt.started(), receipt.complete(), receipt.pending()),
+        )
+    };
+    for taken in [|_| 0, |_| 1, |all| all - 1, |all| all] {
+        let (mut c, receipt) = begun(taken);
+        let (mut same, other) = begun(taken);
+        let offered = c.output().len();
+        for reported in [offered + 1, usize::MAX] {
+            let refused = BadCount {
+                transfer: Transfer::Write,
+                offered,
+                reported,
+            };
+            assert_eq!(c.consume_output(reported), Err(refused));
+            assert_eq!(state(&c, &receipt), state(&same, &other));
+        }
+        for c in [&mut c, &mut same] {
+            c.consume_output(offered).unwrap();
+        }
+        assert_eq!(state(&c, &receipt), state(&same, &other));
+        assert_eq!(drain_client(&mut c), drain_client(&mut same));
+    }
+}
+
+/// The bytes of a frame stay where they are while its event is there, though the input has gone
+/// on to what came behind it.
+#[test]
+fn a_lent_frame_is_followed_by_what_came_with_it() {
+    for shrinks in [false, true] {
+        let (mut c, mut s) = pair(Config::new());
+        let stream = c.send_request(&get("/"), AfterHeaders::More).unwrap();
+        let _ = pump(&mut c, &mut s);
+        let frame = |data, padding, end_stream| {
+            let frame = Frame::Data {
+                stream,
+                end_stream,
+                data,
+                padding,
+            };
+            let mut wire = Vec::new();
+            frame::encode(&frame, frame::DEFAULT_MAX_FRAME_SIZE, &mut wire).unwrap();
+            wire
+        };
+        let (first, second) = (
+            frame(b"first", Some(3), false),
+            frame(b"second", None, true),
+        );
+        let cut = first.len() + frame::HEADER_LEN + 2;
+        let wire = [first, second].concat();
+        assert_eq!(s.feed(&wire[..cut]), cut);
+        let Some(Event::Data { data, .. }) = s.poll().unwrap() else {
+            panic!("no data")
+        };
+        assert_eq!(data, b"first");
+        if shrinks {
+            s.shrink_idle_above(0);
+        }
+        assert_eq!(s.receiving(), Some(Receiving::Data { stream }));
+        assert!(s.poll().unwrap().is_none());
+        assert_eq!(s.feed(&wire[cut..]), wire.len() - cut);
+        let Some(Event::Data {
+            data, end_stream, ..
+        }) = s.poll().unwrap()
+        else {
+            panic!("no data")
+        };
+        assert_eq!((data, end_stream), (&b"second"[..], true));
+        assert_eq!(s.receiving(), None);
+        s.shrink_idle_above(0);
+        assert!(s.poll().unwrap().is_none());
+    }
+}
+
+#[test]
 fn request_receipts_follow_atomic_headers_even_after_reset_and_failure() {
     for bytes in [0, 1, 2] {
         let mut c = ClientConn::new(ClientConfig::new());
@@ -2112,14 +2211,15 @@ fn request_receipts_follow_atomic_headers_even_after_reset_and_failure() {
             0 => prefix,
             1 => prefix + 1,
             _ => end,
-        });
+        })
+        .unwrap();
         assert_eq!(receipt.started(), bytes != 0);
         assert_eq!(receipt.complete(), bytes == 2);
         c.close(ErrorCode::PROTOCOL_ERROR);
         assert_eq!(receipt.pending(), bytes == 1);
         assert!(!withdrawn.pending());
         assert!(!withdrawn.started());
-        c.consume_output(usize::MAX);
+        c.consume_output(c.output().len()).unwrap();
         assert_eq!(receipt.complete(), bytes != 0);
         assert!(!receipt.pending());
         assert!(!withdrawn.started());
@@ -2130,19 +2230,19 @@ fn request_receipts_follow_atomic_headers_even_after_reset_and_failure() {
 #[test]
 fn data_room_and_wake_agree_through_the_last_header_byte() {
     let mut c = client(ClientConfig::new().try_max_output(32).unwrap());
-    c.consume_output(usize::MAX);
+    c.consume_output(c.output().len()).unwrap();
     let stream = c.send_request(&get("/"), AfterHeaders::More).unwrap();
-    c.consume_output(usize::MAX);
+    c.consume_output(c.output().len()).unwrap();
     assert_eq!(c.send_state(stream), SendState::Ready(23));
     assert_eq!(
         c.send_data(stream, DataOffer::More(&[0; 24])),
         Ok(SendProgress::Partial(23))
     );
     assert_eq!(c.send_state(stream), SendState::OutputFull);
-    c.consume_output(frame::HEADER_LEN);
+    c.consume_output(frame::HEADER_LEN).unwrap();
     assert_eq!(c.send_state(stream), SendState::OutputFull);
     assert!(drain_client(&mut c).is_empty());
-    c.consume_output(1);
+    c.consume_output(1).unwrap();
     assert_eq!(c.send_state(stream), SendState::Ready(1));
     assert_eq!(drain_client(&mut c), [C::Writable(stream.value())]);
 }
@@ -2157,15 +2257,15 @@ fn trailers_and_the_next_request_both_wake() {
     let next = |c: &mut ClientConn| c.send_request(&get("/b"), AfterHeaders::End);
     assert_eq!(c.send_trailers(first, &[]), Err(SendError::OutputFull));
     assert_eq!(next(&mut c), Err(SendError::OutputFull));
-    c.consume_output(c.output().len() - 10);
+    c.consume_output(c.output().len() - 10).unwrap();
     assert!(drain_client(&mut c).is_empty());
-    c.consume_output(1);
+    c.consume_output(1).unwrap();
     let event = c.poll().unwrap();
     assert!(matches!(event, Some(Event::Writable { stream }) if stream == first));
     c.send_trailers(first, &[HeaderField::new(b"a", b"b")])
         .unwrap();
     assert!(c.poll().unwrap().is_none());
-    c.consume_output(usize::MAX);
+    c.consume_output(c.output().len()).unwrap();
     assert_eq!(drain_client(&mut c), [C::Writable(3)]);
     assert_eq!(next(&mut c), Ok(sid(3)));
 }

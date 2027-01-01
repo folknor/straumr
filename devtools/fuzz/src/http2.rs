@@ -83,7 +83,7 @@ fn application<R: conn::Role>(
         n => available.min(usize::from(n - 1)),
     };
     sent.extend_from_slice(&c.output()[..take]);
-    c.consume_output(take);
+    c.consume_output(take).unwrap();
 }
 
 /// All that the peer sends in a script.

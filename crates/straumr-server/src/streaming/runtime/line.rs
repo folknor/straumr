@@ -73,9 +73,8 @@ impl<'p, S: AsyncRead + AsyncWrite + Unpin, O: Owner> h2::Link for Line<'p, S, O
         unbudgeted(cx, |cx| inlet.poll_read(cx, stream, buf))
     }
     fn poll_write(&mut self, cx: &mut Context<'_>, data: &[u8]) -> h2::Operation<usize> {
-        let data = crate::blocking::endpoint::first(data);
         let stream = &mut self.socket.stream;
-        unbudgeted(cx, |cx| Pin::new(&mut *stream).poll_write(cx, data))
+        unbudgeted(cx, |cx| super::poll_write(stream, cx, data))
     }
     fn poll_flush(&mut self, cx: &mut Context<'_>) -> h2::Operation<()> {
         let stream = &mut self.socket.stream;

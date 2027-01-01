@@ -1362,7 +1362,7 @@ impl<'a> Conn<'a> {
             match link.poll_write(cx, self.engine.output()) {
                 Poll::Ready(Ok(Step::Done(0))) => return Err(io::ErrorKind::WriteZero.into()),
                 Poll::Ready(Ok(Step::Done(n))) => {
-                    self.engine.consume_output(n);
+                    self.engine.consume_output(n).map_err(io::Error::from)?;
                     self.stall.moved(n);
                     any = true;
                 }

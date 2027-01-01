@@ -1,4 +1,4 @@
-//! Positions, atomic write units, deferred DATA release and field assembly.
+//! Positions, atomic write units and field assembly.
 use super::output::Writes;
 use super::*;
 
@@ -177,8 +177,9 @@ impl<W: Writes> OutputQueue<W> {
         });
     }
 
-    pub(super) fn consume(&mut self, n: usize) -> OutputEnd {
-        let n = n.min(self.len());
+    /// Nothing has changed if `n` is more than there is.
+    pub(super) fn consume(&mut self, n: usize) -> Result<OutputEnd, straumr_base::BadCount> {
+        straumr_base::Transfer::Write.check(self.len(), n)?;
         self.head += n;
         self.consumed.0 += n as u64;
         self.writes.consume(self.consumed);
@@ -193,7 +194,7 @@ impl<W: Writes> OutputQueue<W> {
             let _ = self.bytes.drain(..self.head);
             self.head = 0;
         }
-        self.consumed
+        Ok(self.consumed)
     }
     pub(super) fn discard_unstarted(&mut self) {
         let Some(required) = self.writes.withdraw() else {
@@ -220,21 +221,45 @@ impl<W: Writes> OutputQueue<W> {
 
 #[derive(Default)]
 pub(super) struct Input {
-    pub(super) bytes: Vec<u8>,
-    pub(super) start: usize,
-    pub(super) deferred: usize,
+    bytes: Vec<u8>,
+    start: usize,
 }
 impl Input {
-    /// What has not been read, and a lent frame at its start.
+    #[cfg(test)]
+    pub(super) fn capacity(&self) -> usize {
+        self.bytes.capacity()
+    }
+    /// What has not been read.
     pub(super) fn pending(&self) -> &[u8] {
         &self.bytes[self.start..]
     }
-    pub(super) fn release(&mut self) {
-        assert!(self.deferred <= self.pending().len(), "a lent frame");
-        self.start += std::mem::take(&mut self.deferred);
+    /// Where that begins, for [`lend`](Self::lend).
+    pub(super) fn at(&self) -> usize {
+        self.start
+    }
+    /// The first `len` bytes of it have been read. They stay where they are until the next
+    /// [`feed`](Self::feed) or [`shrink`](Self::shrink).
+    pub(super) fn advance(&mut self, len: usize) {
+        assert!(len <= self.pending().len(), "more than the pending input");
+        self.start += len;
+    }
+    /// Bytes of a frame that has just been read. An event with them borrows the connection,
+    /// so that nothing can move them while it is there.
+    pub(super) fn lend(&self, at: usize, len: usize) -> &[u8] {
+        &self.bytes[..self.start][at..at + len]
+    }
+    /// Lets go of what has been read if nothing is behind it, and then of the storage if that is
+    /// more than `limit`.
+    pub(super) fn shrink(&mut self, limit: usize) {
+        if self.pending().is_empty() {
+            self.bytes.clear();
+            self.start = 0;
+            if self.bytes.capacity() > limit {
+                self.bytes.shrink_to_fit();
+            }
+        }
     }
     pub(super) fn feed(&mut self, bytes: &[u8], cap: usize) -> usize {
-        self.release();
         if self.start > 0 {
             let _ = self.bytes.drain(..self.start);
             self.start = 0;
@@ -244,7 +269,7 @@ impl Input {
         n
     }
     pub(super) fn receiving(&self, block: BlockId) -> Option<Receiving> {
-        let input = &self.pending()[self.deferred..];
+        let input = self.pending();
         let stream = FrameHeader::parse(input).and_then(|header| header.stream.stream());
         let kind = *input.get(FrameHeader::TYPE_OFFSET)?;
         if kind == FrameType::HEADERS.value() {

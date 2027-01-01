@@ -94,10 +94,13 @@ impl Engine for H2Engine {
     }
     fn consume(&mut self, n: usize, now: Reading) {
         // A partial write toward a queued probe is still progress.
-        if self.conn.ping_waits_for_write() {
+        let toward_probe = self.conn.ping_waits_for_write();
+        self.conn
+            .consume_output(n)
+            .expect("the count of the transport was checked");
+        if toward_probe {
             self.ping_end = Deadline::after(now, self.ping_timeout.get());
         }
-        self.conn.consume_output(n);
     }
     fn reset(&mut self, key: StreamId) {
         self.conn.reset(key, ErrorCode::CANCEL);

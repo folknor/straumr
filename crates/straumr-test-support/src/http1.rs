@@ -178,7 +178,8 @@ pub fn ip_literal_ok(inner: &[u8]) -> bool {
         })
 }
 
-/// `uri-host [ ":" port ]`; `require_port` for CONNECT's authority-form.
+/// `uri-host [ ":" port ]`; `require_port` for CONNECT's authority-form, whose port has to
+/// be a number that a port can have (RFC 9110 section 9.3.6).
 fn authority_ok(s: &[u8], require_port: bool) -> bool {
     let (host_ok, port) = if s.first() == Some(&b'[') {
         let Some(close) = s.iter().position(|&b| b == b']') else {
@@ -199,7 +200,13 @@ fn authority_ok(s: &[u8], require_port: bool) -> bool {
     };
     let port_ok = match port {
         None => !require_port,
-        Some(p) => p.iter().all(u8::is_ascii_digit) && !(require_port && p.is_empty()),
+        Some(p) if !p.iter().all(u8::is_ascii_digit) => false,
+        Some(p) => {
+            let number = p
+                .iter()
+                .fold(0u32, |n, b| (n * 10 + u32::from(b - b'0')).min(1 << 16));
+            !require_port || (1..1 << 16).contains(&number)
+        }
     };
     host_ok && port_ok
 }

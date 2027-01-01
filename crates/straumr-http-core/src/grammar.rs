@@ -3,12 +3,12 @@
 //! headers) and must agree with the parser byte for byte.
 //!
 //! [`Authority`] and [`Origin`] additionally require a host that nobody reads as another
-//! one, and a [`WebAuthority`] one that can be opened.
+//! one, and a [`WebAuthority`] one that can be opened. A [`TunnelAuthority`] has its port as well.
 
 mod authority;
 pub use authority::{
     Authority, AuthorityIssue, Host, HostPort, Loopback, Origin, OriginForm, PathAndQuery,
-    RequestPath, WebAuthority,
+    RequestPath, TunnelAuthority, WebAuthority,
 };
 
 mod class;
@@ -222,6 +222,15 @@ pub(crate) fn wire_authority(s: &[u8]) -> Option<(&[u8], Option<&[u8]>)> {
     let (host, port) = authority_parts(s)?;
     port.is_none_or(|digits| digits.iter().all(u8::is_ascii_digit))
         .then_some((host, port))
+}
+
+/// Whether `s` can be the target of a `CONNECT`: of the same grammar, with a port from 1 to
+/// 65535. RFC 9110 section 9.3.6 has a server refuse an empty or invalid one. Zeros in front do
+/// not change a number.
+pub(crate) fn is_tunnel_target(s: &[u8]) -> bool {
+    wire_authority(s)
+        .and_then(|(_, port)| std::str::from_utf8(port?).ok()?.parse::<u16>().ok())
+        .is_some_and(|port| port != 0)
 }
 
 fn authority_parts(s: &[u8]) -> Option<(&[u8], Option<&[u8]>)> {

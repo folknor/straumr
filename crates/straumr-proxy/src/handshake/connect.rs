@@ -13,11 +13,14 @@ use crate::{
 };
 use std::sync::Arc;
 use straumr_base::entropy::EntropySource;
-use straumr_http_core::{ClientConn, ClientEvent, HttpRule};
+use straumr_http_core::{
+    ClientConn, ClientEvent, HttpRule,
+    grammar::{TunnelAuthority, WebAuthority},
+};
 
 pub(super) struct Connect {
     proxy: Proxy,
-    authority: straumr_http_core::grammar::WebAuthority<String>,
+    authority: TunnelAuthority<String>,
     conn: ClientConn,
     requests_left: usize,
     pub entropy: Arc<dyn EntropySource>,
@@ -69,12 +72,9 @@ impl Connect {
         entropy: Arc<dyn EntropySource>,
         nonces: Arc<Nonces>,
     ) -> Result<(Self, Phase)> {
-        let authority = straumr_http_core::grammar::WebAuthority::parse_owned(format!(
-            "{}:{}",
-            target.host,
-            target.port()
-        ))
-        .ok_or(Error::Invalid(crate::HandshakeInput::TargetHost))?;
+        let authority = WebAuthority::parse_owned(format!("{}:{}", target.host, target.port()))
+            .and_then(|authority| TunnelAuthority::try_from(authority).ok());
+        let authority = authority.ok_or(Error::Invalid(crate::HandshakeInput::TargetHost))?;
         let crate::auth::Prepared {
             login,
             authorization,
@@ -117,7 +117,7 @@ impl Connect {
         let mut out = SecretBuf::default();
         self.conn
             .send_request(
-                straumr_http_core::Request::connect(self.authority.view().into())
+                straumr_http_core::Request::connect(self.authority.view())
                     .with_fields(&fields, &[]),
                 &mut out,
             )

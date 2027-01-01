@@ -79,8 +79,9 @@ impl Output {
     }
 
     fn consume(&mut self, n: usize, head_waits: bool) {
+        let taken = &mut self.bytes[self.sent..][..n];
         if self.protected {
-            straumr_base::wipe::slice(&mut self.bytes[self.sent..self.sent + n]);
+            straumr_base::wipe::slice(taken);
             self.protected = head_waits;
         }
         self.sent += n;

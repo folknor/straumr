@@ -378,7 +378,8 @@ impl Inlet {
         // Only request input can turn a stream error into a 408. Writes,
         // shutdown and HTTP/2 output never select that response.
         polled?;
-        let n = read.filled().len();
+        // Nothing keeps a stream from putting a larger buffer of its own in the place of this one.
+        let n = straumr_base::Transfer::Read.count(len, Ok(read.filled().len()))?;
         self.eof |= n == 0 && len > 0;
         Poll::Ready(Ok(n))
     }
@@ -422,6 +423,19 @@ impl Inlet {
         // budget of the task, every time. This has a bound of its own.
         std::pin::pin!(tokio::task::unconstrained(look)).poll(cx)
     }
+}
+
+/// Write as much of `data` as is given to a stream at once. The stream can be anybody's, so what
+/// it says of that is checked before anything goes by it.
+fn poll_write(
+    stream: &mut (impl AsyncWrite + Unpin),
+    cx: &mut Context<'_>,
+    data: &[u8],
+) -> Poll<io::Result<usize>> {
+    let data = crate::blocking::endpoint::first(data);
+    Pin::new(stream)
+        .poll_write(cx, data)
+        .map(|wrote| straumr_base::Transfer::Write.count(data.len(), wrote))
 }
 
 impl<'a, S: AsyncRead + AsyncWrite + Unpin, O: Owner> Wire for Socket<'a, S, O> {
@@ -472,14 +486,13 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin, O: Owner> Wire for Socket<'a, S, O> 
         let clock = self.cfg.transport.clocks.clock();
         let stream = &mut self.stream;
         while !b.is_empty() {
-            let part = crate::blocking::endpoint::first(b);
             let n = timed(
                 &self.life,
                 Wait(
                     d.end(straumr_base::time::now(clock.as_ref())),
                     Budget::Write,
                 ),
-                |cx| Pin::new(&mut *stream).poll_write(cx, part),
+                |cx| poll_write(stream, cx, b),
             )
             .await?;
             if n == 0 {

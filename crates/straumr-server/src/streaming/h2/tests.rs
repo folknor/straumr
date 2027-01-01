@@ -105,7 +105,7 @@ fn an_exchange_in_memory_speaks_what_the_input_does() {
     };
     let streams = [ask("/a"), ask("/b")];
     let input = client.output().to_vec();
-    client.consume_output(input.len());
+    client.consume_output(input.len()).unwrap();
 
     let refused = block_on(app.exchange(&input, Config::default())).unwrap();
     assert!(refused.starts_with(b"HTTP/1.1 505 "), "{refused:?}");
@@ -855,7 +855,7 @@ fn run(conn: &mut Conn<'_>, link: &mut Script) -> Poll<Over> {
 /// The bytes that the client has to say now.
 fn said(client: &mut ClientConn) -> Vec<u8> {
     let wire = client.output().to_vec();
-    client.consume_output(usize::MAX);
+    client.consume_output(client.output().len()).unwrap();
     wire
 }
 const PING: [u8; 17] = [0, 0, 8, 6, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8];
@@ -975,7 +975,7 @@ fn answer(conn: &mut Conn<'_>, link: &mut impl Link, input: &[u8]) {
 /// Everything that has been said, as the client reads it: the statuses and resets. What
 /// it answers can only be to what the client has sent by then.
 fn read(client: &mut ClientConn, mut wire: &[u8]) -> Vec<(u32, Result<u16, ErrorCode>)> {
-    client.consume_output(usize::MAX);
+    client.consume_output(client.output().len()).unwrap();
     let mut seen = Vec::new();
     while !wire.is_empty() {
         wire = &wire[client.feed(wire)..];
@@ -1016,7 +1016,7 @@ fn listener_settings_preserve_dependent_engine_defaults() {
 /// The streams that the DATA in the output is of, which is taken away.
 fn served(conn: &mut Conn<'_>) -> Vec<u32> {
     let wire = conn.engine.output().to_vec();
-    conn.engine.consume_output(wire.len());
+    conn.engine.consume_output(wire.len()).unwrap();
     let (mut rest, mut all) = (&wire[..], Vec::new());
     while let Some((&[a, b, c, kind, _, stream @ ..], more)) = rest.split_first_chunk::<9>() {
         if kind == 0 {

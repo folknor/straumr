@@ -114,7 +114,7 @@ fn h2_an_oversized_request_that_comes_late_is_refused() {
             .send_request(&parts(Method::GET), AfterHeaders::End)
             .unwrap();
         answer(&mut conn, &mut link, client.output());
-        client.consume_output(usize::MAX);
+        client.consume_output(client.output().len()).unwrap();
         assert_eq!(conn.farewell, before);
         assert!(!conn.has_requests() && conn.draining);
         let refused = (late.value(), Err(ErrorCode::REFUSED_STREAM));
@@ -169,7 +169,7 @@ fn h2_an_oversized_request_without_a_place_is_refused() {
         };
         let stream = client.send_request(&request, AfterHeaders::More).unwrap();
         conn.input = client.output().to_vec().into();
-        client.consume_output(usize::MAX);
+        client.consume_output(client.output().len()).unwrap();
         // Synchronous work that goes on for a request that is gone.
         let busy = Arc::new(AtomicUsize::new(1));
         if full {
@@ -238,7 +238,7 @@ fn h2_an_oversized_request_of_an_unknown_method_gets_a_head_alone() {
         .send_request(&parts(Method::GET), AfterHeaders::End)
         .unwrap();
     answer(&mut conn, &mut link, client.output());
-    client.consume_output(usize::MAX);
+    client.consume_output(client.output().len()).unwrap();
     let mut wire = &link.1[..];
     let mut seen = Vec::new();
     while !wire.is_empty() {
@@ -292,7 +292,7 @@ fn h2_a_refused_upload_takes_no_room_while_the_answer_waits() {
             let mut link = Quiet(crate::streaming::drive::memory_link(), Vec::new());
             let mut client = ClientConn::new(crate::h2::conn::Config::default());
             let mut wire = client.output().to_vec();
-            client.consume_output(usize::MAX);
+            client.consume_output(client.output().len()).unwrap();
             // The client's own SETTINGS, with a window of nothing.
             let [high, low] = frame::SettingId::INITIAL_WINDOW_SIZE.value().to_be_bytes();
             let at = wire
@@ -312,7 +312,7 @@ fn h2_a_refused_upload_takes_no_room_while_the_answer_waits() {
             };
             let stream = client.send_request(&request, AfterHeaders::More).unwrap();
             wire.extend_from_slice(client.output());
-            client.consume_output(usize::MAX);
+            client.consume_output(client.output().len()).unwrap();
             answer(&mut conn, &mut link, &wire);
             assert_eq!(conn.phase(), Phase::Response);
             assert_eq!(events.try_iter().count(), 1);
@@ -553,7 +553,9 @@ fn a_head_that_fills_the_output_leaves_its_trailers_for_the_next_turn() {
     assert!(conn.engine.output().len() >= 128 * 1024);
     let stream = conn.streams.get(&id).unwrap();
     assert!(stream.head.is_none() && matches!(stream.end, Some(End::Whole(Some(_)))));
-    conn.engine.consume_output(usize::MAX);
+    conn.engine
+        .consume_output(conn.engine.output().len())
+        .unwrap();
     assert!(conn.fill());
     assert!(matches!(
         frame::decode(conn.engine.output(), 16_384).unwrap(),

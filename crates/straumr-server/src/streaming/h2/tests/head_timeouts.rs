@@ -39,7 +39,7 @@ fn a_partial_head_has_its_own_deadline_across_other_replies() {
         client.send_request(&parts, AfterHeaders::End).unwrap();
         let n = client.output().len() - 1;
         conn.input.extend(&client.output()[..n]);
-        client.consume_output(n);
+        client.consume_output(n).unwrap();
     };
     begin_next(&mut conn);
     digest(&mut conn, &mut link);
@@ -49,7 +49,9 @@ fn a_partial_head_has_its_own_deadline_across_other_replies() {
     // Finish the first reply while the second head is still incomplete.
     assert!(conn.hear(&Context::from_waker(Waker::noop())));
     assert!(conn.fill());
-    conn.engine.consume_output(usize::MAX);
+    conn.engine
+        .consume_output(conn.engine.output().len())
+        .unwrap();
     let later = since + Duration::from_secs(1);
     assert_eq!(heads(&mut conn, &mut link, later), deadline(since));
 
@@ -207,7 +209,7 @@ fn refused_trailers_leave_the_next_head_its_time() {
         .send_request(&parts(Method::POST), AfterHeaders::More)
         .unwrap();
     let mut wire = client.output().to_vec();
-    client.consume_output(wire.len());
+    client.consume_output(wire.len()).unwrap();
     // Trailers have to end the stream.
     let trailers = Frame::Headers {
         stream,
@@ -250,7 +252,7 @@ fn late_trailers_of_a_reset_request_leave_the_next_head_its_time() {
         .send_request(&parts(Method::POST), AfterHeaders::More)
         .unwrap();
     conn.input = client.output().to_vec().into();
-    client.consume_output(usize::MAX);
+    client.consume_output(client.output().len()).unwrap();
     digest(&mut conn, &mut link);
     conn.engine.reset(stream, ErrorCode::CANCEL);
 
@@ -289,7 +291,7 @@ fn h2_head_budget_includes_idle_time_without_a_separate_idle_timeout() {
         .send_request(&parts(Method::GET), AfterHeaders::End)
         .unwrap();
     conn.input = client.output().to_vec().into();
-    client.consume_output(usize::MAX);
+    client.consume_output(client.output().len()).unwrap();
     digest(&mut conn, &mut link);
     let mut cx = Context::from_waker(Waker::noop());
     while conn.hear(&cx) {
@@ -434,7 +436,7 @@ fn h2_a_late_head_lets_an_open_request_finish() {
             .send_request(&parts(Method::GET), AfterHeaders::End)
             .unwrap();
         let mut input = client.output().to_vec();
-        client.consume_output(usize::MAX);
+        client.consume_output(client.output().len()).unwrap();
         let last = input.pop().unwrap();
         conn.input = input.into();
         let mut link = Quiet(crate::streaming::drive::memory_link(), Vec::new());

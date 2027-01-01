@@ -62,7 +62,8 @@ impl Connection {
             if n == 0 {
                 return Err("the socket took no bytes".to_owned());
             }
-            conn.consume_output(n);
+            conn.consume_output(n)
+                .map_err(|e| format!("sending: {e}"))?;
         }
         Ok(())
     }

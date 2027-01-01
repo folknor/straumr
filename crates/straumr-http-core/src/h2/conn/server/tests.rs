@@ -303,7 +303,7 @@ impl Reader {
     /// Takes the server's output and parses it.
     fn read(&mut self, conn: &mut ServerConn) -> Vec<Out> {
         let bytes = conn.output().to_vec();
-        conn.consume_output(bytes.len());
+        conn.consume_output(bytes.len()).unwrap();
         let mut rest = &bytes[..];
         let mut out = vec![];
         let mut block = vec![];
@@ -451,7 +451,7 @@ fn settings_ack_requires_the_last_byte_of_its_own_frame() {
         let mut conn = ServerConn::new(Config::new());
         let bytes = conn.output();
         let end = 9 + usize::from(u16::from_be_bytes([bytes[1], bytes[2]]));
-        conn.consume_output(end - missing);
+        conn.consume_output(end - missing).unwrap();
         let mut c = Client::new();
         let events = run(
             &mut conn,
@@ -1664,7 +1664,7 @@ fn drain_discards_whole_exchanges_above_the_cutoff() {
     let mut c = Client::bare();
     run_ok(&mut conn, &c.get(1, "/").take());
     conn.shutdown();
-    conn.consume_output(usize::MAX);
+    conn.consume_output(conn.output().len()).unwrap();
     let _ = c.frame(&Frame::Ping {
         ack: true,
         payload: SHUTDOWN_PING,
@@ -1700,14 +1700,14 @@ fn sections_share_the_output_mark_but_need_no_data_credit() {
     };
     assert_eq!(head(&mut conn), Err(SendError::OutputFull));
     assert_eq!(conn.send_trailers(sid(1), &[]), Err(SendError::OutputFull));
-    conn.consume_output(conn.output().len() - 10);
+    conn.consume_output(conn.output().len() - 10).unwrap();
     assert!(conn.poll().unwrap().is_none());
-    conn.consume_output(1);
+    conn.consume_output(1).unwrap();
     assert!(matches!(conn.poll().unwrap(), Some(Event::Writable { stream }) if stream == sid(1)));
     conn.send_trailers(sid(1), &[]).unwrap();
     // The trailers filled it again before the second waiter was polled.
     assert!(conn.poll().unwrap().is_none());
-    conn.consume_output(usize::MAX);
+    conn.consume_output(conn.output().len()).unwrap();
     assert_eq!(run(&mut conn, &[]), [Ev::Writable(3)]);
     assert_eq!(head(&mut conn), Ok(ResponsePlan::Ended));
 }
@@ -1750,12 +1750,12 @@ fn draining_output_wakes_a_partial_write() {
         Ok(3)
     );
     assert_eq!(conn.output().len(), 12);
-    conn.consume_output(9);
+    conn.consume_output(9).unwrap();
     assert!(conn.poll().unwrap().is_none());
-    conn.consume_output(1);
+    conn.consume_output(1).unwrap();
     assert!(matches!(conn.poll().unwrap(), Some(Event::Writable { stream }) if stream == sid(1)));
     assert!(conn.poll().unwrap().is_none());
-    conn.consume_output(2);
+    conn.consume_output(2).unwrap();
     assert_eq!(
         conn.send_data(sid(1), DataOffer::End(b"def"))
             .map(SendProgress::accepted),
@@ -1957,12 +1957,12 @@ fn an_answer_that_was_read_no_longer_counts() {
         .take();
     assert!(run(&mut conn, &ping.repeat(2)).is_empty());
     for _ in 0..10 {
-        conn.consume_output(ping.len());
+        conn.consume_output(ping.len()).unwrap();
         assert!(run(&mut conn, &ping).is_empty());
         assert_eq!(conn.output().len(), 2 * ping.len());
     }
     // Not quite read.
-    conn.consume_output(ping.len() - 1);
+    conn.consume_output(ping.len() - 1).unwrap();
     assert_eq!(
         run(&mut conn, &ping),
         [Ev::Error(ConnErrorKind::Budget(
@@ -2129,7 +2129,7 @@ fn data_on_its_way_beyond_the_final_goaway_is_no_flood() {
     let mut c = Client::bare();
     run_ok(&mut conn, &c.get(1, "/").take());
     conn.shutdown();
-    conn.consume_output(usize::MAX);
+    conn.consume_output(conn.output().len()).unwrap();
     let _ = c.frame(&Frame::Ping {
         ack: true,
         payload: SHUTDOWN_PING,
@@ -2248,7 +2248,7 @@ fn a_quiet_connection_lets_go_of_its_buffers() {
     }
     assert_eq!(events.len(), 2);
     assert_eq!(
-        [conn.input.bytes.capacity(), conn.list.len(),],
+        [conn.input.capacity(), conn.list.len(),],
         [0; 2],
         "nothing is left in them"
     );
@@ -2376,7 +2376,7 @@ fn a_server_that_is_done_can_probe() {
     let (mut conn, _) = open(Config::new());
     let answer = |conn: &mut ServerConn| {
         let sent = conn.output().to_vec();
-        conn.consume_output(sent.len());
+        conn.consume_output(sent.len()).unwrap();
         // A PING is the last frame.
         let payload: [u8; 8] = sent[sent.len() - 8..].try_into().unwrap();
         run_ok(
@@ -2390,7 +2390,7 @@ fn a_server_that_is_done_can_probe() {
     assert!(conn.pending_ping().is_none());
     answer(&mut conn);
     assert!(conn.is_done());
-    conn.consume_output(usize::MAX);
+    conn.consume_output(conn.output().len()).unwrap();
     assert_eq!(conn.ping(), Probe::Queued);
     assert_eq!(conn.ping(), Probe::Outstanding);
     assert!(conn.pending_ping().is_some() && conn.is_done());
@@ -2450,7 +2450,7 @@ fn reset_responses_count_only_until_their_own_last_byte_is_written() {
             conn.send_headers(sid(1), crate::status::OK, &[], AfterHeaders::More),
             Ok(ResponsePlan::Body)
         );
-        conn.consume_output(conn.output().len());
+        conn.consume_output(conn.output().len()).unwrap();
         assert_eq!(
             conn.send_data(
                 sid(1),
@@ -2476,9 +2476,9 @@ fn reset_responses_count_only_until_their_own_last_byte_is_written() {
             code: ErrorCode::CANCEL,
         });
         run_ok(&mut conn, &c.take());
-        conn.consume_output(response - 1);
+        conn.consume_output(response - 1).unwrap();
         assert_eq!(conn.out.unread_answers.len(), 2);
-        conn.consume_output(1);
+        conn.consume_output(1).unwrap();
         assert!(run(&mut conn, &ping).is_empty());
     }
 }
@@ -2720,7 +2720,7 @@ fn a_retained_job_holds_one_slot_through_the_last_write_and_a_late_reset() {
         }]
     );
     assert_eq!(conn.ledger.last, Some(budget::Charge::Control));
-    conn.consume_output(usize::MAX);
+    conn.consume_output(conn.output().len()).unwrap();
     conn.reserve_work([]);
     assert!(matches!(
         run(&mut conn, &c.get(5, "/").take())[..],
@@ -2751,13 +2751,13 @@ fn only_the_reset_finishing_an_early_reply_needs_a_flush() {
                 ResponsePlan::Body
             }
         );
-        conn.consume_output(usize::MAX);
+        conn.consume_output(conn.output().len()).unwrap();
         assert!(conn.reply_pending() && conn.flush_pending());
         assert_eq!(conn.reply_timeouts().collect::<Vec<_>>(), [Timeout::Off]);
         conn.flushed();
         assert!(!conn.reply_pending() && conn.reply_timeouts().next().is_none());
         conn.reset(sid(1), code);
-        conn.consume_output(usize::MAX);
+        conn.consume_output(conn.output().len()).unwrap();
         assert!(conn.flush_pending());
         assert_eq!(conn.reply_pending(), owed);
         // It is a part of the reply, so what holds for that holds for it.

@@ -79,7 +79,8 @@ with `Response::upgrade_required(products)`. Inspect products with
 
 Enable `h2`. Choose `ClientConfig` or `ServerConfig` in `h2::conn`. Ask `send_state` for
 DATA capacity and `output_full` before starting another field section.
-Call `consume_output` with the exact number of bytes the transport took.
+Call `consume_output` with the exact number of bytes the transport took. It refuses
+a number larger than the output and changes nothing then.
 
 A client can keep the handle from `request_output` across a stream reset.
 It records when the first byte leaves and when the write through END_STREAM

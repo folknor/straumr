@@ -324,30 +324,47 @@ impl Connection<Client> {
 
 /// A checked target. Classic CONNECT has a port and no scheme or path.
 #[derive(Clone)]
-pub struct RequestTarget<'a> {
-    method: Method,
-    authority: crate::Authority<'a>,
-    origin: Option<(Scheme, crate::OriginForm<'a>)>,
+pub struct RequestTarget<'a>(Target<'a>);
+#[derive(Clone)]
+enum Target<'a> {
+    Origin {
+        method: Method,
+        scheme: Scheme,
+        authority: crate::Authority<'a>,
+        path: crate::OriginForm<'a>,
+    },
+    /// The target of a request that was checked as one.
+    Connect(&'a str),
 }
+/// Shows the lengths: an authority or a path can hold a secret.
 impl std::fmt::Debug for RequestTarget<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RequestTarget")
-            .field("method", &crate::redact::Method(&self.method))
-            .field("authority", &self.authority)
-            .field("origin", &self.origin)
+            .field("method", &crate::redact::Method(self.method()))
+            .field("authority", &Hidden(self.authority().as_bytes()))
+            .field("origin", &self.scheme_path())
             .finish()
     }
 }
 impl<'a> RequestTarget<'a> {
     #[must_use]
     pub fn method(&self) -> &Method {
-        &self.method
+        match &self.0 {
+            Target::Origin { method, .. } => method,
+            Target::Connect(_) => &Method::CONNECT,
+        }
     }
-    pub(super) fn authority(&self) -> crate::Authority<'a> {
-        self.authority
+    pub(super) fn authority(&self) -> &'a str {
+        match self.0 {
+            Target::Origin { authority, .. } => authority.as_str(),
+            Target::Connect(authority) => authority,
+        }
     }
     pub(super) fn scheme_path(&self) -> Option<(Scheme, crate::OriginForm<'a>)> {
-        self.origin
+        match self.0 {
+            Target::Origin { scheme, path, .. } => Some((scheme, path)),
+            Target::Connect(_) => None,
+        }
     }
     /// An origin request. CONNECT requires an authority alone.
     ///
@@ -365,24 +382,27 @@ impl<'a> RequestTarget<'a> {
         if !crate::TargetForm::allows_path(Kind::from(&method), path.as_str().as_bytes()) {
             return Err(SendError::Control(Malformed::Path));
         }
-        Ok(Self {
+        Ok(Self(Target::Origin {
             method,
+            scheme,
             authority,
-            origin: Some((scheme, path)),
-        })
+            path,
+        }))
     }
-    /// # Errors
-    /// An authority without a port cannot open a tunnel.
-    pub fn connect(authority: crate::Authority<'a>) -> Result<Self, SendError> {
-        authority
-            .endpoint()
-            .port()
-            .ok_or(SendError::Control(Malformed::Authority))?;
-        Ok(Self {
-            method: Method::CONNECT,
-            authority,
-            origin: None,
-        })
+    /// Asks for a tunnel to there.
+    #[must_use]
+    pub fn connect(authority: crate::grammar::TunnelAuthority<&'a str>) -> Self {
+        Self(Target::Connect(authority.as_str()))
+    }
+    /// The target of a received `CONNECT`, whose host the next hop has to judge. Nothing is opened
+    /// here, so it need not be a [`TunnelAuthority`](crate::grammar::TunnelAuthority).
+    pub(super) fn onward(head: &crate::RequestMessage<'a>) -> Result<Self, SendError> {
+        // A caller can put another head into the form of a received request. Only a head that
+        // was checked as a CONNECT has a target of this form.
+        if head.target_form() != crate::TargetForm::Authority {
+            return Err(SendError::Control(Malformed::Authority));
+        }
+        Ok(Self(Target::Connect(head.target())))
     }
 }
 

@@ -472,7 +472,7 @@ async fn a_connection_that_expires_while_nothing_is_asked_has_not_failed() {
             )
             .unwrap();
         let mut wire = client.output().to_vec();
-        client.consume_output(wire.len());
+        client.consume_output(wire.len()).unwrap();
         if headers {
             // All but the last byte of another head.
             client
@@ -724,6 +724,126 @@ async fn web_driver_partial_writes_share_one_block_budget() {
     }
 }
 
+/// Takes whatever it is given, and says that it was one byte more.
+struct Boast(usize);
+impl AsyncWrite for Boast {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.0 += 1;
+        Poll::Ready(Ok(data.len() + 1))
+    }
+    fn is_write_vectored(&self) -> bool {
+        true
+    }
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        data: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Poll::Ready(Ok(data.iter().map(|part| part.len()).sum::<usize>() + 1))
+    }
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+/// How much the stream was offered that has said too much.
+fn offered(error: &io::Error) -> usize {
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    let count = error.get_ref().unwrap();
+    let count = count.downcast_ref::<straumr_base::BadCount>().unwrap();
+    assert_eq!(count.transfer, straumr_base::Transfer::Write);
+    assert_eq!(count.reported, count.offered + 1);
+    count.offered
+}
+
+#[tokio::test]
+async fn a_stream_that_says_it_took_too_much_ends_its_connection() {
+    let http1 = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n".to_vec();
+    #[cfg(not(feature = "h2"))]
+    let http2 = None;
+    #[cfg(feature = "h2")]
+    let http2 = Some({
+        let client = crate::h2::conn::ClientConn::new(crate::h2::conn::Config::default());
+        client.output().to_vec()
+    });
+    for input in [Some(http1), http2].into_iter().flatten() {
+        let mut cfg = Config::default();
+        #[cfg(feature = "h2")]
+        {
+            cfg.http2 = Some(crate::streaming::Http2::default().with_prior_knowledge(true));
+        }
+        cfg.transport.connection_timeout = straumr_base::time::Timeout::Off;
+        let mut output = Boast(0);
+        let failed = serve_connection(
+            Opening::new(cfg).cleartext(tokio::io::join(&input[..], &mut output)),
+            &App::default(),
+            ContextInfo::default(),
+            Default::default(),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(failed.cause, crate::FailureCause::Transport);
+        assert!(offered(&failed.error) > 0);
+        assert_eq!(output.0, 1, "written to again");
+    }
+}
+
+/// Puts a larger buffer, which is full, in the place of the one that it was given.
+struct Swap;
+impl AsyncRead for Swap {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        *buf = ReadBuf::new(vec![0; buf.capacity() + 1].leak());
+        buf.set_filled(buf.capacity());
+        Poll::Ready(Ok(()))
+    }
+}
+#[tokio::test]
+async fn a_stream_reads_no_more_than_there_was_room_for() {
+    let mut inlet = Inlet::default();
+    let read = poll_fn(|cx| inlet.poll_read(cx, &mut Swap, &mut [0; 4])).await;
+    let error = read.unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    let count = error.get_ref().unwrap();
+    let count = count.downcast_ref::<straumr_base::BadCount>().unwrap();
+    assert_eq!(count.transfer, straumr_base::Transfer::Read);
+    assert_eq!((count.offered, count.reported), (4, 5));
+}
+
+/// What counts is the part of the output that the stream was given. Only on Windows is that less
+/// than all of it.
+#[tokio::test]
+async fn a_stream_is_held_to_what_it_was_given() {
+    let data = vec![0; 1 << 22];
+    let given = crate::blocking::endpoint::first(&data).len();
+    assert_eq!(given < data.len(), cfg!(windows));
+    let mut stream = Boast(0);
+    let wrote = poll_fn(|cx| poll_write(&mut stream, cx, &data)).await;
+    assert_eq!(offered(&wrote.unwrap_err()), given);
+
+    // That of an upgraded connection, with a time for its writes and without.
+    for paced in [false, true] {
+        let mut stream = Stream::new(tokio::io::join(tokio::io::empty(), Boast(0)));
+        if paced {
+            stream = stream.taken(&crate::TransportConfig::default(), None);
+        }
+        assert_eq!(offered(&stream.write(b"abc").await.unwrap_err()), 3);
+        let parts = [io::IoSlice::new(b"ab"), io::IoSlice::new(b"cde")];
+        let wrote = stream.write_vectored(&parts).await;
+        assert_eq!(offered(&wrote.unwrap_err()), 5);
+    }
+}
+
 /// The stop comes while the clock is asked for the nth time after the request
 /// has been read. The third time the application has it.
 #[tokio::test]
@@ -870,7 +990,7 @@ async fn no_http2_request_is_taken_once_the_stop_is_there() {
         };
         let both: [StreamId; 2] = [ask(), ask()];
         let input = client.output().to_vec();
-        client.consume_output(input.len());
+        client.consume_output(input.len()).unwrap();
         let mut output = Vec::new();
         let stream = tokio::io::join(Input(input, asked), &mut output);
         let served = serve_connection(

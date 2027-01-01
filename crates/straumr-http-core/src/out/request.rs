@@ -151,8 +151,7 @@ impl Request {
     }
 
     /// A CONNECT request with matching authority-form target and Host.
-    /// A missing port fails the target check at send time.
-    pub fn connect(authority: crate::Authority<'_>) -> Self {
+    pub fn connect(authority: crate::grammar::TunnelAuthority<&str>) -> Self {
         Self::new(Method::CONNECT, authority.as_str()).generated_header("Host", authority.as_str())
     }
 

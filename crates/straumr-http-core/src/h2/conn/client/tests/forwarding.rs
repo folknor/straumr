@@ -135,27 +135,93 @@ fn received(server: &mut ServerConn, wire: &[u8]) -> (crate::OwnedRequestHead, R
 /// Forwards a request that arrived as `wire`, and returns the marks it had
 /// at the proxy and at the origin.
 fn forward(wire: &[u8], proxy: &mut ServerConn) -> [RequestMarks; 2] {
-    let (head, marks) = received(proxy, wire);
-    let view = head.view();
-    let connect = view.method() == crate::Method::CONNECT;
-    let (mut onward, mut origin) = pair(Config::new());
-    let request = RequestParts {
-        target: if connect {
-            RequestTarget::connect(view.authority().unwrap()).unwrap()
-        } else {
-            RequestTarget::origin(
-                view.method(),
-                Scheme::Https,
-                view.authority().unwrap(),
-                crate::OriginForm::parse(view.target()).unwrap(),
-            )
-            .unwrap()
-        },
-        marks,
-        ..get("/")
+    assert_eq!(proxy.feed(wire), wire.len());
+    let Ok(Some(Event::Request { request, .. })) = proxy.poll() else {
+        panic!("no request")
     };
+    let request = request.unwrap();
+    let marks = RequestMarks::received(request.fields);
+    let mut regular = Vec::new();
+    let request = request.forward(&mut regular).unwrap();
+    let (mut onward, mut origin) = pair(Config::new());
     onward.send_request(&request, AfterHeaders::End).unwrap();
     [marks, received(&mut origin, onward.output()).1]
+}
+
+/// The next hop judges the host of a tunnel. Here it only has to have a port.
+#[test]
+fn a_connect_goes_on_as_it_came() {
+    let connect = |authority: &[u8]| {
+        let mut block = vec![];
+        let head = [
+            HeaderField::new(b":method", b"CONNECT"),
+            HeaderField::new(b":authority", authority),
+        ];
+        initial_encoder().encode(&head, &mut block).unwrap();
+        let mut wire = vec![];
+        let frame = Frame::Headers {
+            stream: sid(1),
+            end_stream: false,
+            end_headers: true,
+            priority: None,
+            fragment: &block,
+            padding: None,
+        };
+        frame::encode(&frame, frame::DEFAULT_MAX_FRAME_SIZE, &mut wire).unwrap();
+        wire
+    };
+    for authority in ["A.example:000443", "a..:443", "a%41:443", "[v1.a:b]:1"] {
+        let (_, mut proxy) = pair(Config::new());
+        let wire = connect(authority.as_bytes());
+        assert_eq!(proxy.feed(&wire), wire.len());
+        let Ok(Some(Event::Request { request, .. })) = proxy.poll() else {
+            panic!("no request")
+        };
+        let request = request.unwrap();
+        let mut regular = Vec::new();
+        let forwarded = request.forward(&mut regular).unwrap();
+        assert!(!format!("{forwarded:?}").contains(authority));
+        let (mut onward, mut origin) = pair(Config::new());
+        onward.send_request(&forwarded, AfterHeaders::More).unwrap();
+        let (head, _) = received(&mut origin, onward.output());
+        let view = head.view();
+        assert_eq!(
+            (view.method(), view.target()),
+            (crate::Method::CONNECT, authority)
+        );
+        #[cfg(feature = "client")]
+        assert_eq!(request.forward_http1().unwrap().target(), authority);
+    }
+    for authority in ["a", "a:", "a:0", "a:65536"] {
+        let (_, mut proxy) = pair(Config::new());
+        let wire = connect(authority.as_bytes());
+        assert_eq!(proxy.feed(&wire), wire.len());
+        let Ok(Some(Event::Rejected { reason, .. })) = proxy.poll() else {
+            panic!("{authority} was taken")
+        };
+        let rule = Malformed::Http(crate::HttpRule::InvalidTarget);
+        assert_eq!(reason, Rejection::Malformed(rule), "{authority}");
+    }
+}
+
+/// The form of a received request is public, and another head can be put into it.
+#[test]
+fn the_head_of_another_request_opens_no_tunnel() {
+    let (mut client, mut proxy) = pair(Config::new());
+    client.send_request(&get("/a"), AfterHeaders::End).unwrap();
+    assert_eq!(proxy.feed(client.output()), client.output().len());
+    let Ok(Some(Event::Request { request, .. })) = proxy.poll() else {
+        panic!("no request")
+    };
+    let request = request.unwrap();
+    let fields = request.fields;
+    let head = request.into_head();
+    let form = crate::h2::conn::RequestForm::Connect { head };
+    let request = crate::h2::conn::ReceivedRequest { form, fields };
+    assert!(matches!(
+        request.forward(&mut Vec::new()),
+        Err(SendError::Control(Malformed::Authority))
+    ));
 }
 
 /// Each mark on its own, on values the static table holds and on others.
@@ -191,10 +257,7 @@ fn pseudo_field_marks_survive_forwarding() {
         // A `CONNECT` has only two of them, and a mark adds no field.
         let (mut client, mut proxy) = pair(Config::new());
         let connect = RequestParts {
-            target: crate::h2::conn::RequestTarget::connect(
-                crate::Authority::parse("example.com:443").unwrap(),
-            )
-            .unwrap(),
+            target: RequestTarget::connect(TunnelAuthority::parse("example.com:443").unwrap()),
             marks,
             ..get("/")
         };
@@ -291,7 +354,7 @@ fn a_status_mark_survives_forwarding() {
                 )
                 .unwrap();
             let wire = origin.output().to_vec();
-            origin.consume_output(wire.len());
+            origin.consume_output(wire.len()).unwrap();
             assert_eq!(onward.feed(&wire), wire.len());
             let got = match onward.poll() {
                 Ok(Some(Event::Informational { status, .. })) if !end => status,
@@ -312,7 +375,7 @@ fn a_status_mark_survives_forwarding() {
                 )
                 .unwrap();
             let wire = proxy.output().to_vec();
-            proxy.consume_output(wire.len());
+            proxy.consume_output(wire.len()).unwrap();
             assert_eq!(near.feed(&wire), wire.len());
             let Ok(Some(Event::Informational { status, .. } | Event::Response { status, .. })) =
                 near.poll()

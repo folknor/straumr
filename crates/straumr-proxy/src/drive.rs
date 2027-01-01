@@ -7,6 +7,7 @@ use std::{
     io::{self, Read, Write},
     task::{Poll, ready},
 };
+use straumr_base::Transfer;
 use straumr_host::{AfterRead, AfterWrite, after_read, after_write};
 
 /// Why [`drive`] has stopped before the handshake was over, with the error of the stream. The next
@@ -182,13 +183,13 @@ impl<S> Plain<S> {
 }
 impl<S: Read + Write> Line<Error> for Plain<&mut S> {
     fn write(&mut self, bytes: &[u8], _: bool) -> Poll<Result<usize>> {
-        self.send(|io| io.write(bytes))
+        self.send(|io| Transfer::Write.count(bytes.len(), io.write(bytes)))
     }
     fn flush(&mut self) -> Poll<Result<()>> {
         self.send(Write::flush)
     }
     fn read(&mut self, buf: &mut [u8]) -> Poll<Result<usize>> {
-        self.receive(|io| io.read(buf))
+        self.receive(|io| Transfer::Read.count(buf.len(), io.read(buf)))
     }
     fn before_login(&mut self, _: &mut Handshake) -> Poll<Result<()>> {
         Poll::Ready(Ok(()))
@@ -284,6 +285,47 @@ fn a_deferred_operation_returns_control_and_keeps_its_step() {
         drive(&mut stream, &mut handshake).unwrap(),
         Progress::Open
     ));
+}
+
+/// The stream is the caller's, and it is at fault and not the proxy.
+#[test]
+fn a_count_that_cannot_be_ends_the_handshake() {
+    struct Stream(Transfer);
+    impl Stream {
+        fn says(&self, transfer: Transfer, room: usize) -> usize {
+            room + usize::from(self.0 == transfer)
+        }
+    }
+    impl Write for Stream {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            Ok(self.says(Transfer::Write, bytes.len()))
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    impl Read for Stream {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            Ok(self.says(Transfer::Read, buf.len()))
+        }
+    }
+    let proxy = crate::Proxy::parse("http://p").unwrap();
+    let target = crate::Target::parse("https://o.x/").unwrap();
+    for transfer in [Transfer::Write, Transfer::Read] {
+        let mut handshake = Handshake::new(&proxy, &target).unwrap();
+        let ended = drive(&mut Stream(transfer), &mut handshake);
+        let Err(Error::Io(error)) = ended else {
+            panic!("{ended:?}")
+        };
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        let count = error.get_ref().unwrap();
+        let count = count.downcast_ref::<straumr_base::BadCount>().unwrap();
+        assert_eq!(
+            (count.transfer, count.reported),
+            (transfer, count.offered + 1)
+        );
+        assert!(matches!(handshake.step(), Step::Failed));
+    }
 }
 
 #[test]

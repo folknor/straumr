@@ -78,7 +78,8 @@ async fn cycle(stage: &mut &'static str) -> Result<(u64, u64), String> {
                 let held = get(&mut c, "/wait")?;
                 while !c.output().is_empty() {
                     io.write_all(c.output()).await.map_err(|e| e.to_string())?;
-                    c.consume_output(c.output().len());
+                    c.consume_output(c.output().len())
+                        .map_err(|e| e.to_string())?;
                 }
                 *stage = "handler start";
                 ready.notified().await;
@@ -88,7 +89,8 @@ async fn cycle(stage: &mut &'static str) -> Result<(u64, u64), String> {
             loop {
                 while !c.output().is_empty() {
                     io.write_all(c.output()).await.map_err(|e| e.to_string())?;
-                    c.consume_output(c.output().len());
+                    c.consume_output(c.output().len())
+                        .map_err(|e| e.to_string())?;
                 }
                 let n = io.read(&mut buf).await.map_err(|e| e.to_string())?;
                 if n == 0 && retired {

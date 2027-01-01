@@ -614,7 +614,8 @@ impl AsyncRead for NetworkStream {
         cx: &mut Context<'_>,
         buf: &mut [u8],
     ) -> Poll<io::Result<usize>> {
-        each!(self, cx, s => Pin::new(s).poll_read(cx, buf))
+        let read = each!(self, cx, s => Pin::new(s).poll_read(cx, buf));
+        read.map(|read| straumr_base::Transfer::Read.count(buf.len(), read))
     }
 }
 impl AsyncWrite for NetworkStream {
@@ -623,7 +624,8 @@ impl AsyncWrite for NetworkStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        each!(self, cx, s => Pin::new(s).poll_write(cx, buf))
+        let wrote = each!(self, cx, s => Pin::new(s).poll_write(cx, buf));
+        wrote.map(|wrote| straumr_base::Transfer::Write.count(buf.len(), wrote))
     }
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         each!(self, cx, s => Pin::new(s).poll_flush(cx))
@@ -823,6 +825,47 @@ mod tests {
         assert!(block_on(dial.trying(Coverage::All, expired())).is_err());
         let partial = DialWait::Peer(Coverage::Partial);
         assert_eq!(waits(&log), [partial, DialWait::Local, DialWait::Local]);
+    }
+
+    #[test]
+    fn a_stream_cannot_say_more_than_it_was_given() {
+        struct Boast;
+        impl AsyncRead for Boast {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                buf: &mut [u8],
+            ) -> Poll<io::Result<usize>> {
+                Poll::Ready(Ok(buf.len() + 1))
+            }
+        }
+        impl AsyncWrite for Boast {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Poll::Ready(Ok(buf.len() + 1))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+        use futures_lite::{AsyncReadExt, AsyncWriteExt, future::block_on};
+        let mut stream = NetworkStream::new(Boast);
+        for said in [
+            block_on(stream.read(&mut [0; 4])),
+            block_on(stream.write(b"abcd")),
+        ] {
+            let error = said.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            let count = error.get_ref().unwrap();
+            let count = count.downcast_ref::<straumr_base::BadCount>().unwrap();
+            assert_eq!((count.offered, count.reported), (4, 5));
+        }
     }
 
     #[test]

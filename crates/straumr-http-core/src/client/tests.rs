@@ -65,8 +65,7 @@ fn connect_fields_are_checked_before_admission() {
         ("[::1]:8443", &[("Proxy-Authorization", b"Basic dTpw")]),
         ("a:1", &[("x-a", b"1"), ("x-a", b""), ("x-b", b"\xff")]),
         ("a:1", &[("Expect", b"something-else")]),
-        ("a.example", &[]),
-        ("a:", &[("x\n", b"")]),
+        ("a.example:1", &[("x\n", b"")]),
         ("a:1", &[("host", b"b:1")]),
         ("a:1", &[("host", b"not a host"), ("x\n", b"")]),
         ("a:1", &[("x y", b"1"), ("host", b"b")]),
@@ -95,7 +94,7 @@ fn connect_fields_are_checked_before_admission() {
     ];
     for (index, prepare) in states.iter().enumerate() {
         for &(authority, fields) in CASES {
-            let Some(authority) = crate::Authority::parse(authority) else {
+            let Some(authority) = crate::grammar::TunnelAuthority::parse(authority) else {
                 panic!("{authority}")
             };
             let mut conns = [

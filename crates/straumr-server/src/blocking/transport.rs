@@ -234,6 +234,7 @@ impl Conn {
                 MAX_WAIT
             };
             let result = stream.read_within(buf, left.capped(slice), left);
+            let result = straumr_base::Transfer::Read.count(buf.len(), result);
             if !buf.is_empty() || result.is_err() {
                 self.note(&result);
             }
@@ -312,7 +313,8 @@ impl Conn {
             let end = Wait(Deadline::Never, Budget::Write);
             self.attempt(end, MAX_WAIT, None, |_, end| {
                 stream.end_at(self.clock(), end);
-                stream.write_paced(data, pace)
+                let wrote = stream.write_paced(data, pace);
+                straumr_base::Transfer::Write.count(data.len(), wrote)
             })
         }) else {
             return Ok(None);
@@ -332,7 +334,8 @@ impl Conn {
         left: straumr_base::time::Remaining,
     ) -> io::Result<usize> {
         let steps = stream.steps();
-        stream.write_within(data, if steps { left.min(self.look) } else { left })
+        let wrote = stream.write_within(data, if steps { left.min(self.look) } else { left });
+        straumr_base::Transfer::Write.count(data.len(), wrote)
     }
 
     /// The longest a read may go without looking at anything else that cannot end it.

@@ -153,24 +153,23 @@ impl<'a> ReceivedRequest<'a> {
     /// # Errors
     ///
     /// Extended CONNECT cannot be sent by this client. The authority must
-    /// also be an [`Authority`](crate::Authority).
+    /// also be an [`Authority`](crate::Authority), but for that of a `CONNECT`, which
+    /// goes on as it came.
     pub fn forward<'b>(
         &'b self,
         regular: &'b mut Vec<HeaderField<'a>>,
     ) -> Result<RequestParts<'b>, SendError> {
         let view = self.head().view();
-        let authority = view
-            .authority()
-            .ok_or(SendError::Control(Malformed::Authority))?;
         let target = match self.form {
             RequestForm::ExtendedConnect { .. } => {
                 return Err(SendError::Control(Malformed::Protocol));
             }
-            RequestForm::Connect { .. } => RequestTarget::connect(authority)?,
+            RequestForm::Connect { .. } => RequestTarget::onward(&view)?,
             RequestForm::Ordinary { scheme, .. } => RequestTarget::origin(
                 view.method(),
                 scheme,
-                authority,
+                view.authority()
+                    .ok_or(SendError::Control(Malformed::Authority))?,
                 crate::OriginForm::parse(view.target())
                     .ok_or(SendError::Control(Malformed::Path))?,
             )?,

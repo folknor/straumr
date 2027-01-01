@@ -95,7 +95,7 @@ impl<'a> Section<'a> {
                 },
                 authority: HeaderField {
                     name: b":authority",
-                    value: request.target.authority().as_str().as_bytes(),
+                    value: request.target.authority().as_bytes(),
                     sensitive: marks.authority,
                 },
                 target: target.map(|(scheme, path)| {

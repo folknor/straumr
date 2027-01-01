@@ -336,14 +336,14 @@ impl Client {
             .unwrap();
         self.got.insert(stream.value(), Got::default());
         let mut head = self.conn.output().to_vec();
-        self.conn.consume_output(head.len());
+        self.conn.consume_output(head.len()).unwrap();
         let last = head.pop().unwrap();
         (head, last, stream)
     }
     fn flush(&mut self) -> io::Result<()> {
         while !self.conn.output().is_empty() {
             let n = self.io.write(self.conn.output())?;
-            self.conn.consume_output(n);
+            self.conn.consume_output(n)?;
         }
         self.io.flush()
     }

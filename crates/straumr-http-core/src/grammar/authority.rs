@@ -233,6 +233,58 @@ impl<'a> From<WebAuthority<&'a str>> for Authority<'a> {
     }
 }
 
+/// A [`WebAuthority`] that has its port: whom a `CONNECT` asks a proxy for.
+///
+/// No port is the default one there (RFC 9110 section 9.3.6), so one that was left out is found
+/// where this is made, and not when the request is sent.
+///
+/// ```
+/// use straumr_http_core::{Request, grammar::TunnelAuthority};
+///
+/// let origin = TunnelAuthority::parse("example.com:443").unwrap();
+/// assert_eq!(Request::connect(origin).target(), "example.com:443");
+/// for bad in ["example.com", "example.com:", "example.com:0", "a..:443"] {
+///     assert!(TunnelAuthority::parse(bad).is_none(), "{bad:?}");
+/// }
+/// ```
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct TunnelAuthority<T>(WebAuthority<T>);
+
+impl<'a> TunnelAuthority<&'a str> {
+    /// Takes the text as it is, as [`WebAuthority::parse`] does.
+    #[must_use]
+    pub fn parse(text: &'a str) -> Option<Self> {
+        Self::try_from(WebAuthority::parse(text)?).ok()
+    }
+    #[must_use]
+    pub fn as_str(self) -> &'a str {
+        self.0.as_str()
+    }
+    /// The same, for its parts.
+    #[must_use]
+    pub fn web(self) -> WebAuthority<&'a str> {
+        self.0
+    }
+}
+
+impl TunnelAuthority<String> {
+    #[must_use]
+    pub fn view(&self) -> TunnelAuthority<&str> {
+        TunnelAuthority(self.0.view())
+    }
+}
+
+/// Refuses one without a port.
+impl<T> TryFrom<WebAuthority<T>> for TunnelAuthority<T> {
+    type Error = AuthorityIssue;
+    fn try_from(authority: WebAuthority<T>) -> Result<Self, AuthorityIssue> {
+        if authority.port.is_none() {
+            return Err(AuthorityIssue::Port);
+        }
+        Ok(Self(authority))
+    }
+}
+
 /// A slash-led HTTP path with an optional query.
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct PathAndQuery<'a>(&'a str);
@@ -490,6 +542,12 @@ impl<T: AsRef<str>> std::fmt::Debug for WebAuthority<T> {
     }
 }
 
+impl<T: AsRef<str>> std::fmt::Debug for TunnelAuthority<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
 impl std::fmt::Debug for HostPort<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HostPort")
@@ -618,6 +676,9 @@ mod tests {
                 (host, bare, port)
             );
             assert_eq!(web.host(), wide.endpoint().host);
+            let tunnel = TunnelAuthority::try_from(web);
+            assert_eq!(tunnel.map(TunnelAuthority::web).ok(), port.map(|_| web));
+            assert_eq!(TunnelAuthority::parse(text), tunnel.ok(), "{text}");
         }
         for (text, issue) in [
             ("a:", AuthorityIssue::Port),
@@ -631,6 +692,7 @@ mod tests {
             assert_eq!(WebAuthority::try_from(wide), Err(issue), "{text}");
             assert_eq!(WebAuthority::parse(text), None, "{text}");
             assert_eq!(WebAuthority::parse_owned(text.to_owned()), None, "{text}");
+            assert_eq!(TunnelAuthority::parse(text), None, "{text}");
         }
     }
 

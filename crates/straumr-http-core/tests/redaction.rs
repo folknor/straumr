@@ -220,7 +220,7 @@ fn http2_connections_and_events_show_no_text() {
         shown.extend(both(&request.target));
         // The client may send requests once it has seen the settings.
         client.feed(server.output());
-        server.consume_output(server.output().len());
+        server.consume_output(server.output().len()).unwrap();
         while client.poll().unwrap().is_some() {}
         let id = client
             .send_request(&request, conn::AfterHeaders::More)
@@ -233,7 +233,7 @@ fn http2_connections_and_events_show_no_text() {
         shown.extend(both(&client));
 
         let wire = client.output().to_vec();
-        client.consume_output(wire.len());
+        client.consume_output(wire.len()).unwrap();
         // In two parts, so that the server is also seen in the middle.
         for part in [&wire[..wire.len() - 3], &wire[wire.len() - 3..]] {
             assert_eq!(server.feed(part), part.len());
@@ -437,12 +437,14 @@ fn frame_lengths_are_shown() {
 
 #[test]
 fn authority_and_its_parts_hide_the_host() {
-    use straumr_http_core::grammar::{Authority, Origin, WebAuthority};
+    use straumr_http_core::grammar::{Authority, Origin, TunnelAuthority, WebAuthority};
 
     hidden("authority", |mark| {
         let authority = Authority::parse(mark).unwrap();
         let web = WebAuthority::parse(mark).unwrap();
         let owned = WebAuthority::parse_owned(mark.to_owned()).unwrap();
+        let opened = format!("{mark}:443");
+        let tunnel = TunnelAuthority::parse(&opened).unwrap();
         let endpoint = authority.endpoint();
         let origin = Origin {
             scheme: b"https",
@@ -453,6 +455,7 @@ fn authority_and_its_parts_hide_the_host() {
             both(&authority),
             both(&web),
             both(&owned),
+            both(&tunnel),
             both(&endpoint),
             both(&endpoint.host),
             both(&origin),

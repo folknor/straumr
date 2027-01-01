@@ -553,7 +553,7 @@ fn a_consumed_priority_leaves_no_allocation_after_idle_cleanup() {
     use straumr_http_core::{Authority, OriginForm, Scheme};
     let mut client = ClientConn::new(Config::default());
     let preface = client.output().to_vec();
-    client.consume_output(preface.len());
+    client.consume_output(preface.len()).unwrap();
     let request = RequestParts {
         target: RequestTarget::origin(
             Method::GET,
@@ -608,7 +608,7 @@ fn test_sending_an_http_2_head_allocates_nothing() {
     for id in warm {
         let head = ReplyHead::new(server.reply_to(id).unwrap(), &response, None).unwrap();
         assert!(head.send(&mut server).is_ok());
-        server.consume_output(usize::MAX);
+        server.consume_output(server.output().len()).unwrap();
     }
     let head = ReplyHead::new(server.reply_to(last).unwrap(), &response, None).unwrap();
     let (sent, m) = measure(|| head.send(&mut server));

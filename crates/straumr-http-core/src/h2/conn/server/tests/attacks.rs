@@ -44,7 +44,7 @@ fn test_browser_cancels_stay_under_the_reset_budget() {
             );
         }
         let n = conn.output().len();
-        conn.consume_output(n);
+        conn.consume_output(n).unwrap();
     }
 }
 
@@ -189,7 +189,7 @@ fn control_flood(config: Config, frame: &Frame<'_>, count: usize) -> Vec<Ev> {
     for piece in wire.chunks(4096) {
         evs.extend(run(&mut conn, piece));
         let n = conn.output().len();
-        conn.consume_output(n);
+        conn.consume_output(n).unwrap();
         if evs.iter().any(|e| matches!(e, Ev::Error(_))) {
             break;
         }
@@ -392,7 +392,7 @@ fn test_attack_oversized_requests() {
     let mut evs = vec![];
     for i in 0..1000u32 {
         evs.extend(run_refusing(&mut conn, &c.get(2 * i + 1, "/").take()));
-        conn.consume_output(conn.output().len());
+        conn.consume_output(conn.output().len()).unwrap();
         if matches!(evs.last(), Some(Ev::ResetsSpent)) {
             break;
         }
@@ -433,7 +433,7 @@ fn test_attack_data_without_reading() {
                 [Ev::Data { stream: 1, data, end: false }] if data.len() == 16_384
             ));
             if reads {
-                conn.consume_output(conn.output().len());
+                conn.consume_output(conn.output().len()).unwrap();
             }
         }
         Ok(())

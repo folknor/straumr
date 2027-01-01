@@ -6,6 +6,7 @@ use std::{
     pin::Pin,
     task::{Context, Poll},
 };
+use straumr_base::Transfer;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 
@@ -260,7 +261,11 @@ impl AsyncWrite for Stream {
         cx: &mut Context<'_>,
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
-        self.output(cx, |io, cx| io.poll_write(cx, data), |n| *n, false)
+        let write = |io: Pin<&mut dyn Io>, cx: &mut Context<'_>| {
+            io.poll_write(cx, data)
+                .map(|wrote| Transfer::Write.count(data.len(), wrote))
+        };
+        self.output(cx, write, |n| *n, false)
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         self.output(cx, AsyncWrite::poll_flush, |()| 0, true)
@@ -273,7 +278,14 @@ impl AsyncWrite for Stream {
         cx: &mut Context<'_>,
         data: &[IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        self.output(cx, |io, cx| io.poll_write_vectored(cx, data), |n| *n, false)
+        let write = |io: Pin<&mut dyn Io>, cx: &mut Context<'_>| {
+            io.poll_write_vectored(cx, data).map(|wrote| {
+                // The same bytes can be in it more than once.
+                let lengths = data.iter().map(|part| part.len());
+                Transfer::Write.count(lengths.fold(0, usize::saturating_add), wrote)
+            })
+        };
+        self.output(cx, write, |n| *n, false)
     }
     fn is_write_vectored(&self) -> bool {
         self.0.is_write_vectored()

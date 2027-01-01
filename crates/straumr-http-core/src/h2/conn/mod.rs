@@ -72,7 +72,7 @@
 //! }
 //! assert_eq!(served, 1);
 //! let out = conn.output().to_vec(); // write this to the socket
-//! conn.consume_output(out.len());
+//! conn.consume_output(out.len())?;
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
@@ -902,15 +902,21 @@ impl<R: Role> Connection<R> {
     /// it before feeding what the peer sent after it read them. If the output
     /// was full, [`poll`](Self::poll) can have an [`Event::Writable`] now,
     /// without any new input.
-    pub fn consume_output(&mut self, n: usize) {
+    ///
+    /// # Errors
+    ///
+    /// The output is not that long. Nothing has changed then. What the transport
+    /// really took is not known any more, so the connection is of no use.
+    pub fn consume_output(&mut self, n: usize) -> Result<(), straumr_base::BadCount> {
         let full = self.data_room() == 0;
-        let consumed = self.out.consume(n);
+        let consumed = self.out.consume(n)?;
         if full {
             self.check_writable = true;
         }
         // A response can end before its request does, so streams can enter
         // this index in a different order from their ends in the output.
         self.side.consume(consumed);
+        Ok(())
     }
 
     fn written(&self) -> OutputEnd {
@@ -977,11 +983,7 @@ impl<R: Role> Connection<R> {
     /// The HPACK tables stay: the peer mirrors them.
     /// Empty tree indexes release their roots only at a zero threshold.
     pub fn shrink_idle_above(&mut self, retained_bytes: usize) {
-        self.input.release();
-        if self.input.pending().is_empty() {
-            self.input.bytes.clear();
-            self.input.start = 0;
-        }
+        self.input.shrink(retained_bytes);
         if self.assembly.active.is_none() {
             self.assembly.bytes.clear();
         }
@@ -998,10 +1000,9 @@ impl<R: Role> Connection<R> {
         self.recent_resets.shrink_idle_above(retained_bytes);
         self.side.shrink(retained_bytes);
         self.decoder.shrink_idle_above(retained_bytes);
-        for buffer in [&mut self.input.bytes, &mut self.assembly.bytes] {
-            if buffer.is_empty() && buffer.capacity() > retained_bytes {
-                buffer.shrink_to_fit();
-            }
+        let block = &mut self.assembly.bytes;
+        if block.is_empty() && block.capacity() > retained_bytes {
+            block.shrink_to_fit();
         }
     }
 
@@ -1150,7 +1151,6 @@ impl<R: Role> Connection<R> {
         if let Some(e) = self.error {
             return Err(e);
         }
-        self.input.release();
         loop {
             let step = if let Some(step) = self.events.pop_front() {
                 step

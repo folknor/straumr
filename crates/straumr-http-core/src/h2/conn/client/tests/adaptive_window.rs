@@ -9,7 +9,7 @@ fn to_server(c: &mut ClientConn, s: &mut ServerConn) {
         Ok(())
     })
     .unwrap();
-    c.consume_output(c.output().len());
+    c.consume_output(c.output().len()).unwrap();
 }
 
 /// Moves all the server's output into the client; returns the body bytes.
@@ -26,7 +26,7 @@ fn to_client(s: &mut ServerConn, c: &mut ClientConn, now: Option<Instant>) -> us
         Ok(())
     })
     .unwrap();
-    s.consume_output(s.output().len());
+    s.consume_output(s.output().len()).unwrap();
     body
 }
 
@@ -268,7 +268,7 @@ impl Link {
             }
             let out = self.server.output();
             let out = out[..out.len().min(Self::RATE)].to_vec();
-            self.server.consume_output(out.len());
+            self.server.consume_output(out.len()).unwrap();
             self.down.push_back((self.now + Self::HALF, out));
             while let Some(bytes) = due(&mut self.down, self.now) {
                 deliver(&mut self.client, &bytes, usize::MAX, |client| {
@@ -286,7 +286,7 @@ impl Link {
                 .unwrap();
             }
             let out = self.client.output().to_vec();
-            self.client.consume_output(out.len());
+            self.client.consume_output(out.len()).unwrap();
             self.up.push_back((self.now + Self::HALF, out));
         }
         self.came.values().sum::<usize>() - before

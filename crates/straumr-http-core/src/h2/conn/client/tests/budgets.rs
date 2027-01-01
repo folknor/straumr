@@ -80,7 +80,7 @@ fn answers_to_cancelled_requests_are_no_flood() {
     for &id in &ids {
         c.reset(sid(id), ErrorCode::CANCEL);
     }
-    c.consume_output(usize::MAX);
+    c.consume_output(c.output().len()).unwrap();
     let mut enc = initial_encoder();
     for &id in &ids {
         let fields = [(&b":status"[..], &b"200"[..])];
@@ -142,7 +142,7 @@ fn too_many_interim_heads_are_charged_as_a_reset() {
             .send_request(&get("/"), AfterHeaders::End)
             .unwrap()
             .value();
-        c.consume_output(usize::MAX);
+        c.consume_output(c.output().len()).unwrap();
         let events = headers(&mut c, &mut enc, id, &early, false);
         let rejected = C::Reset {
             stream: id,
@@ -216,7 +216,7 @@ fn received_responses_pay_for_resets() {
             .unwrap()
             .value();
         let events = headers(&mut c, &mut enc, id, &[(b":status", status)], true);
-        c.consume_output(usize::MAX);
+        c.consume_output(c.output().len()).unwrap();
         !events.contains(&C::ResetsSpent)
     };
     for (good, bad) in [(1, 3), (1, 2), (2, 3)] {
@@ -271,7 +271,7 @@ fn a_client_that_ends_sends_nothing_that_had_not_begun() {
             let mut left = written;
             while left > 0 {
                 let n = left.min(step);
-                c.consume_output(n);
+                c.consume_output(n).unwrap();
                 left -= n;
             }
             c.close_with(ErrorCode::INTERNAL_ERROR, "why");
@@ -296,7 +296,7 @@ fn eviction_follows_reset_order_and_keeps_the_highest_forgotten_id() {
     for id in (1..600).rev().step_by(2) {
         c.reset(sid(id), ErrorCode::CANCEL);
     }
-    c.consume_output(usize::MAX);
+    c.consume_output(c.output().len()).unwrap();
     c.shrink_idle_above(0);
     for _ in 0..302 {
         let stream = c.send_request(&get("/"), AfterHeaders::End).unwrap();

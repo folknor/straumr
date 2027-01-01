@@ -30,7 +30,7 @@ fn get<'a>(fields: &'a [HeaderField<'a>]) -> RequestParts<'a> {
 fn feed<R: Role>(conn: &mut Connection<R>, wire: &[u8]) {
     assert_eq!(conn.feed(wire), wire.len());
     while conn.poll().unwrap().is_some() {}
-    conn.consume_output(conn.output().len());
+    conn.consume_output(conn.output().len()).unwrap();
 }
 
 fn settings<R: Role>(conn: &mut Connection<R>, params: &[Parameter]) {
@@ -87,7 +87,7 @@ fn server() -> ServerConn {
 /// whether it ends the stream.
 fn sent<R: Role>(conn: &mut Connection<R>) -> (Vec<u8>, bool) {
     let out = conn.output().to_vec();
-    conn.consume_output(out.len());
+    conn.consume_output(out.len()).unwrap();
     let Decoded::Frame {
         frame:
             Frame::Headers {
@@ -149,7 +149,7 @@ fn refusal_leaves_no_trace<R: Role>(
         refused(&mut conns[0]);
         assert_eq!(conns[0].output(), queued);
         assert_eq!(conns[0].out.encoder.table_size(), table);
-        conns[0].consume_output(queued.len());
+        conns[0].consume_output(queued.len()).unwrap();
 
         assert_eq!(both(&mut conns, 1).starts_with(RESIZED), resized);
         assert!(!both(&mut conns, 2).starts_with(RESIZED));
@@ -274,7 +274,7 @@ fn refused_trailers_leave_no_trace() {
                 Ok(ResponsePlan::Body)
             );
         }
-        conn.consume_output(conn.output().len());
+        conn.consume_output(conn.output().len()).unwrap();
         conn
     };
     refusal_leaves_no_trace(
@@ -360,7 +360,7 @@ fn empty_trailers_carry_a_waiting_size_update() {
             conn.send_headers(sid(stream), status::OK, &[], AfterHeaders::More),
             Ok(ResponsePlan::Body)
         );
-        conn.consume_output(conn.output().len());
+        conn.consume_output(conn.output().len()).unwrap();
     }
     conn.send_trailers(sid(1), &[]).unwrap();
     assert_eq!(sent(&mut conn), (vec![], true));

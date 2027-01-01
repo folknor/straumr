@@ -421,10 +421,10 @@ fn h2_an_adaptive_window_grows_with_an_upload() {
         let mut client = ClientConn::new(crate::h2::conn::Config::default());
         let mut trade = |conn: &mut Conn<'_>, client: &mut ClientConn| {
             conn.input = client.output().to_vec().into();
-            client.consume_output(usize::MAX);
+            client.consume_output(client.output().len()).unwrap();
             digest(conn, &mut link);
             let said = conn.engine.output().to_vec();
-            conn.engine.consume_output(said.len());
+            conn.engine.consume_output(said.len()).unwrap();
             assert_eq!(client.feed(&said), said.len());
             while client.poll().unwrap().is_some() {}
         };
@@ -514,16 +514,18 @@ fn a_body_that_is_left_alone_leaves_its_room_to_the_others() {
     let mut client = ClientConn::new(crate::h2::conn::Config::default());
     let cx = Context::from_waker(Waker::noop());
     conn.input = client.output().to_vec().into();
-    client.consume_output(usize::MAX);
+    client.consume_output(client.output().len()).unwrap();
     digest(&mut conn, &mut link);
     client.feed(conn.engine.output());
     while client.poll().unwrap().is_some() {}
-    conn.engine.consume_output(usize::MAX);
+    conn.engine
+        .consume_output(conn.engine.output().len())
+        .unwrap();
     let stream = client
         .send_request(&parts(Method::POST), AfterHeaders::More)
         .unwrap();
     conn.input = client.output().to_vec().into();
-    client.consume_output(usize::MAX);
+    client.consume_output(client.output().len()).unwrap();
     digest(&mut conn, &mut link);
     // That of the handler is another one, which reads nothing.
     let mut body = Incoming(Arc::clone(&conn.streams[&stream].request.mail));
@@ -533,11 +535,11 @@ fn a_body_that_is_left_alone_leaves_its_room_to_the_others() {
         let sent = client.send_data(stream, offer);
         assert_eq!(sent.map(SendProgress::accepted), Ok(30_000));
         conn.input = client.output().to_vec().into();
-        client.consume_output(usize::MAX);
+        client.consume_output(client.output().len()).unwrap();
         digest(conn, &mut link);
         conn.hear(&cx);
         let said = conn.engine.output().to_vec();
-        conn.engine.consume_output(said.len());
+        conn.engine.consume_output(said.len()).unwrap();
         client.feed(&said);
         while client.poll().unwrap().is_some() {}
         client.connection_send_window()

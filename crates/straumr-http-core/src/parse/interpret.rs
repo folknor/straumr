@@ -440,10 +440,7 @@ pub(crate) fn check_target(method: Kind, target: &[u8]) -> Result<CheckedTarget,
         TargetForm::Origin if crate::grammar::PathAndQuery::valid(target) => CheckedTarget::Origin,
         TargetForm::Asterisk if TargetForm::allows_path(method, target) => CheckedTarget::Asterisk,
         TargetForm::Authority => {
-            // CONNECT needs a non-empty port outside the brackets of an IP literal.
-            if !crate::grammar::wire_authority(target)
-                .is_some_and(|(_, port)| port.is_some_and(|p| !p.is_empty()))
-            {
+            if !crate::grammar::is_tunnel_target(target) {
                 return Err(HttpRule::InvalidTarget);
             }
             CheckedTarget::Authority
@@ -675,7 +672,28 @@ mod tests {
         assert!(check_target(Kind::Get, b"http:x").is_err());
         assert!(check_target(Kind::Get, b"http://:80/").is_err());
         assert!(check_target(Kind::Get, b"http://x/[a]").is_err());
-        assert!(check_target(Kind::Connect, b":443").is_err());
+        for (target, ok) in [
+            (&b"a:1"[..], true),
+            (b"a:65535", true),
+            (b"a:000000443", true),
+            (b"a..:443", true),
+            (b"[v1.a:b]:443", true),
+            (b"a", false),
+            (b"a:", false),
+            (b"a:0", false),
+            (b"a:000", false),
+            (b"a:65536", false),
+            (b"a:99999999999999999999999", false),
+            (b"a:+443", false),
+            (b"[::1]", false),
+            (b":443", false),
+        ] {
+            let text = String::from_utf8_lossy(target);
+            assert_eq!(check_target(Kind::Connect, target).is_ok(), ok, "{text}");
+        }
+        // Nobody opens a tunnel to these.
+        assert!(check_target(Kind::Get, b"http://a:99999/").is_ok());
+        assert!(check_target(Kind::Get, b"http://a:/").is_ok());
         assert!(check_target(Kind::Get, b"1http://x").is_err());
         assert!(check_target(Kind::Get, b"example.com").is_err());
         assert!(check_target(Kind::Get, b"").is_err());

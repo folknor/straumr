@@ -17,7 +17,9 @@ fn a_connection_that_has_ended_waits_for_room_and_tries_again_if_interrupted() {
     let interrupted = &mut Stuck(crate::streaming::drive::memory_link(), true);
     assert!(matches!(conn.turn(interrupted, &mut cx), Turn::Again));
     // The same with nothing left but to flush.
-    conn.engine.consume_output(usize::MAX);
+    conn.engine
+        .consume_output(conn.engine.output().len())
+        .unwrap();
     assert!(matches!(conn.turn(interrupted, &mut cx), Turn::Again));
     assert!(conn.engine.flush_pending());
 }
@@ -41,7 +43,7 @@ fn h2_farewell_deadline_survives_a_blocked_control_frame() {
     assert!(conn.farewell.is_some());
 
     // The client sends a PING of its own. Its ACK cannot be written.
-    client.consume_output(usize::MAX);
+    client.consume_output(client.output().len()).unwrap();
     assert_eq!(client.ping(), Probe::Queued);
     conn.input = client.output().to_vec().into();
     let mut stuck = Stuck(link, false);
@@ -178,7 +180,7 @@ fn h2_the_end_of_reset_credit_needs_confirmation() {
         .unwrap();
     client.reset(stream, ErrorCode::CANCEL);
     conn.input = client.output().to_vec().into();
-    client.consume_output(usize::MAX);
+    client.consume_output(client.output().len()).unwrap();
     let waits = conn.poll(&mut link, &mut cx, Conn::turn);
     assert!(waits.is_pending() && conn.last.is_none());
     assert_eq!(read(&mut client, &link.1), []);
@@ -245,7 +247,7 @@ fn h2_a_stop_after_eof_sends_the_reply_without_a_probe() {
         .send_request(&parts(Method::GET), AfterHeaders::End)
         .unwrap();
     conn.input = client.output().to_vec().into();
-    client.consume_output(usize::MAX);
+    client.consume_output(client.output().len()).unwrap();
     digest(&mut conn, &mut crate::streaming::drive::memory_link());
     conn.end_of_input();
     conn.drain();

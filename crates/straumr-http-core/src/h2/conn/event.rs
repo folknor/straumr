@@ -326,7 +326,7 @@ impl Step {
                 len,
                 end_stream,
             } => {
-                let data = &conn.input.bytes[at..at + len];
+                let data = conn.input.lend(at, len);
                 Event::Data {
                     stream,
                     data,

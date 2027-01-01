@@ -16,7 +16,7 @@ impl<R: Role> Connection<R> {
                 crate::PrefaceMatch::Undecided => Ok(None),
                 crate::PrefaceMatch::Differs => Err(ConnErrorKind::Preface),
                 crate::PrefaceMatch::Matches => {
-                    self.input.start += crate::H2_PREFACE.len();
+                    self.input.advance(crate::H2_PREFACE.len());
                     self.preface = Preface::FirstSettings;
                     Ok(Some(Step::Nothing))
                 }
@@ -24,20 +24,19 @@ impl<R: Role> Connection<R> {
         }
         // The frame borrows the input while the handler changes the rest of
         // the connection; the handler never touches the input itself.
-        let input = std::mem::take(&mut self.input.bytes);
-        let result = self.frame_step(&input, now);
-        self.input.bytes = input;
+        let mut input = std::mem::take(&mut self.input);
+        let result = self.frame_step(&mut input, now);
+        self.input = input;
         result
     }
 
     fn frame_step(
         &mut self,
-        input: &[u8],
+        input: &mut Input,
         now: Option<straumr_base::time::Reading>,
     ) -> Result<Option<Step>, Fail> {
-        let rest = &input[self.input.start..];
-        let decoded =
-            frame::decode(rest, self.config.get_max_frame_size()).map_err(ConnErrorKind::Frame)?;
+        let decoded = frame::decode(input.pending(), self.config.get_max_frame_size())
+            .map_err(ConnErrorKind::Frame)?;
         if matches!(decoded, Decoded::Incomplete { .. }) {
             return Ok(None);
         }
@@ -59,9 +58,7 @@ impl<R: Role> Connection<R> {
             return Err(ConnErrorKind::Protocol(Violation::ContinuationExpected));
         }
         let (handled, len) = match decoded {
-            Decoded::Frame { frame, len } => {
-                (self.handle(frame, self.input.start, now, first)?, len)
-            }
+            Decoded::Frame { frame, len } => (self.handle(frame, input.at(), now, first)?, len),
             Decoded::StreamError {
                 kind,
                 stream,
@@ -72,11 +69,7 @@ impl<R: Role> Connection<R> {
         };
         let (step, paid) = handled;
         self.ledger.record(&paid);
-        if matches!(step, Step::Data { .. }) {
-            self.input.deferred = len;
-        } else {
-            self.input.start += len;
-        }
+        input.advance(len);
         Ok(Some(step))
     }
 

@@ -616,6 +616,7 @@ trait Engine: Send + 'static {
             last: !body,
         }
     }
+    /// Whoever wrote has checked `n` against the output. More than that is a bug here, and panics.
     fn consume(&mut self, n: usize, now: Reading);
     /// The connection ends over `error`, which this side has found. Whether there
     /// is something in the output to tell the peer. All else that has not begun to

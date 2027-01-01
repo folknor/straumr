@@ -192,6 +192,78 @@ fn a_record_that_goes_whole_has_the_time_of_every_block_in_it() {
     }
 }
 
+/// One byte more than it was given, or than there was room for.
+struct Boast {
+    paces: bool,
+    input: &'static [u8],
+}
+impl Stream for Boast {
+    fn read_within(&mut self, buf: &mut [u8], _: Duration, _: Remaining) -> io::Result<usize> {
+        match self.input.read(buf)? {
+            0 => Ok(buf.len() + 1),
+            n => Ok(n),
+        }
+    }
+    fn write_within(&mut self, data: &[u8], _: Remaining) -> io::Result<usize> {
+        Ok(data.len() + 1)
+    }
+    fn paces(&self) -> bool {
+        self.paces
+    }
+    fn write_paced(&mut self, data: &[u8], _: &mut crate::pace::Paced) -> io::Result<usize> {
+        Ok(data.len() + 1)
+    }
+    fn flush_within(&mut self, _: Remaining) -> io::Result<()> {
+        Ok(())
+    }
+    fn finish_writing(&mut self, _: Remaining) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_stream_that_says_too_much_ends_its_connection() {
+    for paces in [false, true] {
+        let mut stream = Boast { paces, input: GET };
+        let config = Config::default();
+        let start = straumr_base::time::Reading::system();
+        let failed = driver(config, start)
+            .drive(&mut stream, &reject)
+            .unwrap_err();
+        assert_eq!(failed.cause, crate::FailureCause::Transport);
+        let error = failed.into_error();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        let count = error.get_ref().unwrap();
+        let count = count.downcast_ref::<straumr_base::BadCount>().unwrap();
+        assert_eq!(count.transfer, straumr_base::Transfer::Write);
+        assert_eq!(count.reported, count.offered + 1);
+    }
+}
+
+/// Of input that nobody wants too, where it would count towards what may be discarded.
+#[test]
+fn a_read_that_says_too_much_is_no_discarded_input() {
+    let (tx, events) = mpsc::sync_channel(4);
+    let sink = EventSink::new(tx);
+    let whose = Whose {
+        events: sink.weak(),
+        ..Whose::default()
+    };
+    let start = straumr_base::time::Reading::system();
+    let driver = Driver::standalone(Config::default(), start, whose);
+    let mut stream = Boast {
+        paces: false,
+        input: b"",
+    };
+    driver.io.close(&mut stream, Goodbye::unread(true)).unwrap();
+    let told: Vec<_> = events.try_iter().collect();
+    let [crate::ListenerEvent::Failure { phase, cause, .. }] = &told[..] else {
+        panic!("{told:?}");
+    };
+    let expected = (Phase::Linger, crate::FailureCause::Transport);
+    assert_eq!((*phase, *cause), expected);
+}
+
 /// Drips share one budget, which the time before the connection is served
 /// does not touch. That time counts against the connection's own.
 #[test]
