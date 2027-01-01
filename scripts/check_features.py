@@ -21,6 +21,8 @@ GATED = re.compile(r"#\[cfg\([^\]]*\bfeature\s*=[^\]]*\]\s*(?:(?:///[^\n]*|#\[[^
 
 
 def enum_errors(source):
+    # A compiled enum has already lost the inactive variants and cfgs.
+    # Check the declaration before that selection, even for platform cfgs.
     # Cargo unites the features of a build. Where another crate turns one on, a `match` that names
     # every variant would stop compiling in a crate that never asked for it.
     for found in ENUM.finditer(source):
