@@ -5,6 +5,8 @@ use crate::tls::{OcspIndex, ServerIdentity, SoleVerifier};
 use crate::x509::{SerialNumber, Time};
 use straumr_crypto::hash::HashId;
 use straumr_pki::issue::fixtures::{CrlFixture, ResponseData};
+#[deny(unused_imports)]
+use straumr_test_base::pem::ROOT_PEM;
 
 /// A `LocalSigner` around an RSA key advertises both RSA-PSS families,
 /// and the server engine narrows them to the one the leaf's SPKI form
@@ -902,7 +904,7 @@ fn ed25519_is_refused_from_either_role() {
     let der = |pem: &str| {
         straumr_crypto::der::pem_decode(pem, straumr_crypto::der::PemLabel::Certificate).unwrap()
     };
-    let root = der(straumr_test_base::pem::ROOT_PEM);
+    let root = der(ROOT_PEM);
     let leaf = der(include_str!("../../../../testdata/ed25519_leaf.pem"));
     let intermediate = der(include_str!(
         "../../../../testdata/ed25519_intermediate.pem"

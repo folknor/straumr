@@ -11,6 +11,8 @@ use straumr_crypto::hash::sha256;
 use straumr_pki::x509::Time;
 
 /// What a comparison has to be made with to count as evidence.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Pin {
     pub revision: &'static str,
     /// Of `limbo.json`.
@@ -22,12 +24,9 @@ pub struct Pin {
     pub excepted: &'static str,
 }
 
-pub const PIN: Pin = Pin {
-    revision: "5a527272010712a5f27ba70eaacb3cc3e72f30cd",
-    sha256: "5251fb2c621b3d3e46fb2ed618ee4a93097751479eb2d234306d487d99fac540",
-    instant: "2026-12-18T20:49:19+00:00",
-    excepted: "5f796264c94a066e3a108a9aa8709bddd0ddc0389fb8db0f168fb0c52ada6c69",
-};
+pub static PIN: std::sync::LazyLock<Pin> = std::sync::LazyLock::new(|| {
+    serde_json::from_str(include_str!("../../testdata/limbo-pin.json")).unwrap()
+});
 
 impl Pin {
     pub fn url(&self) -> String {

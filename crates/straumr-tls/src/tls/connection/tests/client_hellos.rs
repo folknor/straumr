@@ -49,9 +49,7 @@ fn outcome(extensions: Vec<RawExtension>) -> Result<(), Error> {
 #[test]
 fn rfc8448_server_hello_byte_exact() {
     use straumr_base::entropy::{EntropyError, entropy_source};
-    let client = from_hex_vec(include_str!(
-        "../../../../testdata/rfc8448_client_hello.hex"
-    ));
+    let client = from_hex_vec(straumr_test_base::pem::RFC8448_CLIENT_HELLO);
     let expected = from_hex_vec(include_str!(
         "../../../../testdata/rfc8448_server_hello.hex"
     ));

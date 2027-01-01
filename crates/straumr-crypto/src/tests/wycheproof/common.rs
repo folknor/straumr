@@ -8,6 +8,7 @@
 //! every mismatching `tcId` (rather than the first one) so a regression shows
 //! its whole shape at once.
 
+use super::files;
 use crate::cpu::observed::{Coverage, at_every_level};
 use core::panic;
 use std::fmt::Write as _;
@@ -158,16 +159,16 @@ impl TestFile {
 }
 
 /// Where the converted vectors live.
-pub fn vector_path(name: &str) -> PathBuf {
+fn vector_directory() -> PathBuf {
     straumr_test_base::fixtures(env!("CARGO_MANIFEST_DIR"))
         .join("testdata")
         .join("wycheproof")
-        .join(format!("{name}.txt"))
 }
 
 /// Loads `testdata/wycheproof/<name>.txt`.
-pub fn load(name: &str) -> TestFile {
-    let path = vector_path(name);
+pub fn load(file: files::File) -> TestFile {
+    let name = file.name();
+    let path = vector_directory().join(format!("{name}.txt"));
     let text = std::fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
     let mut file = TestFile {
@@ -317,7 +318,7 @@ where
 }
 
 /// Loads and runs a file in one call.
-pub fn check<F>(name: &str, f: F) -> Tally
+pub fn check<F>(name: files::File, f: F) -> Tally
 where
     F: FnMut(&Fields, &Fields) -> Outcome,
 {
@@ -327,7 +328,7 @@ where
 /// [`check`] at every CPU capability level. `f` must expand its keys itself,
 /// case by case: a key keeps the kernel it was made for. For the suites that
 /// finish quickly on the portable paths too.
-pub fn check_at_every_level<F>(name: &'static str, f: F) -> Coverage
+pub fn check_at_every_level<F>(name: files::File, f: F) -> Coverage
 where
     F: Fn(&Fields, &Fields) -> Outcome,
 {
@@ -335,13 +336,13 @@ where
 }
 
 /// [`run_with`] at every CPU capability level, as [`check_at_every_level`].
-pub fn run_at_every_level<F, S>(name: &'static str, strict: S, f: F) -> Coverage
+pub fn run_at_every_level<F, S>(name: files::File, strict: S, f: F) -> Coverage
 where
     F: Fn(&Fields, &Fields) -> Outcome,
     S: Fn(&Fields, &Fields) -> Option<Expected>,
 {
     let file = load(name);
-    at_every_level(name, || {
+    at_every_level(name.name(), || {
         run_with(&file, &strict, &f);
     })
 }
@@ -411,44 +412,16 @@ fn acceptable_requires_policy() {
 fn vector_inventory() {
     use std::collections::BTreeSet;
 
-    let converter = include_str!("../../../tools/wycheproof/convert.py");
-    let (_, list) = converter.split_once("INCLUDE = [").unwrap();
-    let (list, _) = list.split_once(']').unwrap();
-    let included: BTreeSet<_> = list
-        .split(',')
-        .map(str::trim)
-        .filter(|entry| !entry.is_empty())
-        .map(|entry| entry.trim_matches('"').to_string())
-        .collect();
-    let mut files = BTreeSet::new();
-    for entry in std::fs::read_dir(vector_path("").parent().unwrap()).unwrap() {
+    let mut found = BTreeSet::new();
+    for entry in std::fs::read_dir(vector_directory()).unwrap() {
         let path = entry.unwrap().path();
         if path.extension().is_some_and(|ext| ext == "txt") {
-            files.insert(path.file_stem().unwrap().to_str().unwrap().to_string());
+            found.insert(path.file_stem().unwrap().to_str().unwrap().to_string());
         }
     }
+    let registered = files::ALL.iter().map(ToString::to_string).collect();
     assert_eq!(
-        files, included,
-        "vector files differ from converter INCLUDE"
+        found, registered,
+        "vector files differ from the suite registry"
     );
-
-    // Suites use string literals or stringify! on macro arguments. Match
-    // whole tokens so a longer parameterized variant cannot cover its base.
-    let suites = [
-        include_str!("aead.rs"),
-        include_str!("ec_agree.rs"),
-        include_str!("ecdsa.rs"),
-        include_str!("mac_kdf.rs"),
-        include_str!("pq.rs"),
-        include_str!("rsa.rs"),
-    ];
-    let tokens: BTreeSet<_> = suites
-        .iter()
-        .flat_map(|source| source.lines())
-        .map(|line| line.split_once("//").map_or(line, |(code, _)| code))
-        .flat_map(|code| code.split(|c: char| !c.is_ascii_alphanumeric() && c != '_'))
-        .collect();
-    for name in files {
-        assert!(tokens.contains(name.as_str()), "unused vector file {name}");
-    }
 }

@@ -53,13 +53,13 @@ out of the packages. A normal or build dependency cannot use this exception.
    if they should be, and commit `Cargo.lock` with them.
 
    Review both TLS data sources for every release. Compare the revision and the
-   date of the list at the head of `crates/straumr-pki/src/ident/public_suffix_list.rs`
+   date of the list in `crates/straumr-pki/src/ident/public_suffix_list.json`
    with upstream HEAD. Record both commit dates and revisions in the release
    review. For an update, follow `public_suffix_list.py` beside the table.
    Review the exact, wildcard and exception counts. Supply those counts, a
    local publicsuffix/list repository, the revision, its UTC commit date and
    the raw list. The updater compares the source bytes to the commit, writes
-   the table and NOTICE and runs the Rust suffix tests. Then run the suffix
+   the table, origin record and NOTICE and runs the Rust suffix tests. Then run the suffix
    check below.
    Compare the locked
    `webpki-root-certs` version and publication date with the latest non-yanked

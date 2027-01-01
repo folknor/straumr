@@ -470,9 +470,12 @@ feature (`all`, `doctests`, `windows-all`, `macos-all`, and any other that names
 packages) list every package and feature.
 
 The `fixtures` script compares the test data of `straumr-test-base`, `straumr-crypto`, `straumr-pki` and `straumr-tls` with their
-lists of SHA-256 sums, and checks that each file has a Rust reference in its crate. The TLS refusal test reads the shared root.
-For shared PEM files the reader in crypto spells out `straumr_test_base::pem::NAME`.
-`test-pem-owner` keeps the paths in that module. The keys, deterministic streams and PSS
+lists of SHA-256 sums. It checks the Wycheproof converter inventory, both converter revisions
+in `upstream.json`, the Limbo pin and the generated suffix rules against their origin record.
+Rust tests compare the compiled Wycheproof registry and explicit EC parameters with their
+directories and the shared inputs with their pinned files. Private imports bind the shared
+keys to crypto tests and the root to the TLS refusal test. `test-pem-owner` keeps the shared
+paths in `straumr_test_base::pem`. The keys, deterministic streams and PSS
 fixtures that other crates use come from `straumr-test-crypto`. `crypto-source-owner`
 guards against compiling crypto source files again by path. Crypto unit tests keep their own
 private helpers so their keys and traits belong to the build under test.

@@ -108,48 +108,6 @@ mod tests {
         }
     }
 
-    /// The table's provenance is stated twice, in its generated header and in
-    /// the crate's NOTICE. The generator writes both, and they must agree.
-    /// Regenerating the table itself is not part of the build: the
-    /// upstream input is not vendored, since the table is already that data
-    /// in matchable form, and only the generator's `--check` with the
-    /// recorded input compares the two.
-    #[test]
-    fn provenance_agrees_with_notice() {
-        // A checkout may turn the line ends into CRLF (Git on Windows does).
-        let table = include_str!("public_suffix_list.rs").replace("\r\n", "\n");
-        let header = |key: &str| {
-            table
-                .lines()
-                .find_map(|line| line.strip_prefix(key))
-                .unwrap_or_else(|| panic!("no {key:?} in the table header"))
-                .trim()
-        };
-        let (_, data) = table.split_once("\n\n").unwrap();
-        let actual: alloc::string::String = straumr_crypto::hash::sha256(data.as_bytes())
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        assert_eq!(header("// Table SHA-256:"), actual);
-        let revision = header("// publicsuffix/list revision:");
-        let date = header("// publicsuffix/list date:");
-        let digest = header("// Input SHA-256:");
-        for (value, length) in [(revision, 40), (digest, 64)] {
-            assert_eq!(value.len(), length);
-            assert!(
-                value
-                    .bytes()
-                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-            );
-        }
-        let record = format!(
-            "file public_suffix_list.dat,\ncommit {revision} of {date}, input SHA-256\n{digest}."
-        );
-        let notice = include_str!("../../NOTICE").replace("\r\n", "\n");
-        assert_eq!(notice.matches("file public_suffix_list.dat,").count(), 1);
-        assert_eq!(notice.matches(&record).count(), 1);
-    }
-
     #[cfg(not(feature = "public-suffix"))]
     #[test]
     fn implicit_rule_only_without_the_list() {

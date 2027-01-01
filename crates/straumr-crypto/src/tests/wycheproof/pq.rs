@@ -1,6 +1,7 @@
 // ML-DSA runs its Wycheproof cases alongside ACVP in mldsa/vectors_tests.rs.
 // Both suites use the same pinned binary records and per-set runner.
 use super::common::{Fields, Outcome, check_at_every_level, check_eq};
+use super::files;
 use std::prelude::rust_2021::*;
 // ---------------------------------------------------------------- ML-KEM
 
@@ -87,7 +88,7 @@ fn kem_keypair<S: Kem>(case: &Fields) -> Option<(S::Dk, S::Ek)> {
 /// decapsulate `c` and compare the shared secret `K`. The
 /// `MalleableCiphertext` cases give the implicit-rejection secret as `K`, so
 /// this also pins the FIPS 203 rejection path (`J(z‖c)`).
-fn kem_base<S: Kem>(name: &'static str) {
+fn kem_base<S: Kem>(name: files::File) {
     check_at_every_level(name, |group, case| {
         assert_eq!(group.str("parameterSet"), S::PS);
         let Some((dk, ek)) = kem_keypair::<S>(case) else {
@@ -106,7 +107,7 @@ fn kem_base<S: Kem>(name: &'static str) {
 /// `mlkem_<ps>_encaps`: encapsulate with explicit `m` to `ek`. The key goes
 /// through the §7.2 check, so `ModulusOverflow` ("Public key not reduced")
 /// and wrong-length keys are rejected before any arithmetic.
-fn kem_encaps<S: Kem>(name: &'static str) {
+fn kem_encaps<S: Kem>(name: files::File) {
     check_at_every_level(name, |group, case| {
         assert_eq!(group.str("parameterSet"), S::PS);
         let Some(ek) = S::ek(&case.hex("ek")) else {
@@ -124,7 +125,7 @@ fn kem_encaps<S: Kem>(name: &'static str) {
 }
 
 /// `mlkem_<ps>_keygen_seed`: keygen from `seed`, compare both `ek` and `dk`.
-fn kem_keygen<S: Kem>(name: &'static str) {
+fn kem_keygen<S: Kem>(name: files::File) {
     let ran = check_at_every_level(name, |group, case| {
         assert_eq!(group.str("parameterSet"), S::PS);
         let Some((dk, ek)) = kem_keypair::<S>(case) else {
@@ -151,7 +152,7 @@ fn kem_keygen<S: Kem>(name: &'static str) {
 /// `mlkem_<ps>_semi_expanded_decaps`: decapsulate with an imported `dk`.
 /// Wrong lengths and a hash mismatch (§7.3, which also catches a corrupted
 /// embedded `ek`) must be rejected; the embedded `ek` must match the file's.
-fn kem_decaps<S: Kem>(name: &'static str) {
+fn kem_decaps<S: Kem>(name: files::File) {
     check_at_every_level(name, |group, case| {
         assert_eq!(group.str("parameterSet"), S::PS);
         let Some(dk) = S::dk(&case.hex("dk")) else {
@@ -171,19 +172,19 @@ macro_rules! kem_tests {
     ($set:ident: $base:ident, $encaps:ident, $keygen:ident, $decaps:ident) => {
         #[test]
         fn $base() {
-            kem_base::<$set>(stringify!($base));
+            kem_base::<$set>(files::$base());
         }
         #[test]
         fn $encaps() {
-            kem_encaps::<$set>(stringify!($encaps));
+            kem_encaps::<$set>(files::$encaps());
         }
         #[test]
         fn $keygen() {
-            kem_keygen::<$set>(stringify!($keygen));
+            kem_keygen::<$set>(files::$keygen());
         }
         #[test]
         fn $decaps() {
-            kem_decaps::<$set>(stringify!($decaps));
+            kem_decaps::<$set>(files::$decaps());
         }
     };
 }

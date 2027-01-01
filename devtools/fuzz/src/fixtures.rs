@@ -32,14 +32,8 @@ pub const PASSWORD: &[u8] = b"swordfish";
 /// In the OCSP response that has one.
 pub const NONCE: &[u8] = &[7; 32];
 
-macro_rules! crypto_data {
-    ($name:literal) => {
-        concat!("../../../crates/straumr-crypto/testdata/", $name)
-    };
-}
-
 /// Explicit parameters of P-256.
-pub const EXPLICIT_P256: &[u8] = include_bytes!(crypto_data!("ec-explicit/params-prime256v1.der"));
+pub const EXPLICIT_P256: &[u8] = straumr_test_base::pem::EXPLICIT_P256;
 /// What `openssl pkcs8 -topk8` writes: CBC and 2048 iterations.
 const OPENSSL_ENVELOPE: &str = straumr_test_base::pem::P256_ENCRYPTED;
 /// What `openssl pkcs8` reads out of it.
@@ -50,11 +44,9 @@ HCwXnzad7AT3M3i/cpHzz4hQ5SamPVsiQHh79RPMIhptanrHl+IqHnZW
 -----END PRIVATE KEY-----
 ";
 /// The first message of the example handshake in RFC 8448 section 3, in hexadecimal.
-const CLIENT_HELLO: &str =
-    include_str!("../../../crates/straumr-tls/testdata/rfc8448_client_hello.hex");
+const CLIENT_HELLO: &str = straumr_test_base::pem::RFC8448_CLIENT_HELLO;
 /// Signed by its own RSA key of 512 bits.
-const SMALL_CERTIFICATE: &str =
-    include_str!("../../../crates/straumr-pki/testdata/rsa512_selfsigned_cert.pem");
+const SMALL_CERTIFICATE: &str = straumr_test_base::pem::RSA_512_CERT;
 
 pub fn now() -> Time {
     Time::utc_checked(2030, 1, 1, 0, 0, 0).expect("valid fixture date")

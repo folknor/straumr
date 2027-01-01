@@ -1,13 +1,14 @@
 """Shared checkout and output rules for the vector converters."""
 
 import argparse
+import json
 from pathlib import Path
 import subprocess
 import sys
 
 DATA = Path(__file__).resolve().parents[1] / "testdata"
-PIN = "3fa63dd0344abb611f1fb1d77e119938603ea230"
-ACVP = "975de31eb83d87039ec88934fdc47d8c312b892d"
+REVISIONS = json.loads((DATA / "upstream.json").read_bytes())
+PIN = REVISIONS["wycheproof"]
 
 
 def arguments(*names):
@@ -19,7 +20,7 @@ def arguments(*names):
 
 
 def checkout(root, project):
-    pin = {"wycheproof": PIN, "ACVP-Server": ACVP}[project]
+    pin = REVISIONS[project]
 
     def git(*args):
         result = subprocess.run(["git", "-C", root, *args], capture_output=True)

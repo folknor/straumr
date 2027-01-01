@@ -24,11 +24,11 @@ left out. A file that lost groups that way records the converted count as
 
 Usage:
     git clone https://github.com/C2SP/wycheproof <checkout>
-    git -C <checkout> checkout <commit-from-NOTICE>
+    git -C <checkout> checkout <commit-from-testdata/upstream.json>
     python3 tools/wycheproof/convert.py <checkout> [--check]
 
 Run it from the crate root. Add a file to `INCLUDE` when the crate gains the
-primitive, then cover it in the matching `src/tests/wycheproof/` module.
+primitive, register it in `src/tests/wycheproof/files.rs` and use it in the matching suite.
 """
 import json
 from pathlib import Path

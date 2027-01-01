@@ -246,7 +246,7 @@ fn tls12_skips_schemes_a_small_key_cannot_sign() {
     );
     assert_eq!(choose(&small, &s(&[0x0804, 0x0601])), None);
     let small_cert = straumr_crypto::der::pem_decode(
-        include_str!("../../../../../straumr-pki/testdata/rsa512_selfsigned_cert.pem"),
+        straumr_test_base::pem::RSA_512_CERT,
         straumr_crypto::der::PemLabel::Certificate,
     )
     .unwrap();

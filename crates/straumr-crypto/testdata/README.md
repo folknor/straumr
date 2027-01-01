@@ -1,6 +1,7 @@
 # Test inputs of the cryptography
 
-The shared PEM keys described below live in crates/straumr-test-base/testdata.
+The shared PEM keys and params-prime256v1.der described below live in
+crates/straumr-test-base/testdata.
 The generation commands here still describe their provenance.
 
 SHA256SUMS records every file here except itself. Review changes against the
@@ -8,7 +9,7 @@ sources before refreshing it from this directory with GNU coreutils.
 
     find . -type f ! -name SHA256SUMS -printf '%P\0' | LC_ALL=C sort -z | xargs -0 sha256sum > SHA256SUMS
 
-Run these from the crate root with clean checkouts at the commits in NOTICE.
+Run these from the crate root with clean checkouts at the commits in upstream.json.
 Omit --check to replace the outputs and prune retired suites. A check that finds
 no difference prints nothing.
 

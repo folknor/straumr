@@ -9,6 +9,13 @@ use crate::{
     rng::{CryptoRng, DrbgInput, HmacDrbg, RngCore, RngError},
 };
 
+// The private imports keep every shared key tied to a crypto test. Removing
+// the last reader leaves an unused import, even if other crates use the key.
+#[deny(unused_imports)]
+pub(crate) use straumr_test_base::pem::{
+    EXPLICIT_P256, P256_ENCRYPTED, RSA_512, RSA_2048, RSA_2048_B, RSA_COMPOSITE_FACTOR,
+};
+
 #[derive(Clone)]
 pub(crate) struct FixtureDrbg<D: Digest>(HmacDrbg<D>);
 impl<D: Digest> FixtureDrbg<D> {
@@ -49,18 +56,18 @@ fn rsa_key(pem: &str) -> RsaPrivateKey {
 
 /// A fixed 2048-bit RSA key, so that a test does not have to generate one.
 pub(crate) fn rsa_test_key_a() -> RsaPrivateKey {
-    rsa_key(straumr_test_base::pem::RSA_2048)
+    rsa_key(RSA_2048)
 }
 
 /// A second one.
 pub(crate) fn rsa_test_key_b() -> RsaPrivateKey {
-    rsa_key(straumr_test_base::pem::RSA_2048_B)
+    rsa_key(RSA_2048_B)
 }
 
 /// A key that can be read and signs nothing: one of its two factors is no
 /// prime, which no reader tests.
 pub(crate) fn rsa_key_with_a_composite_factor() -> RsaPrivateKey {
-    rsa_key(straumr_test_base::pem::RSA_COMPOSITE_FACTOR)
+    rsa_key(RSA_COMPOSITE_FACTOR)
 }
 
 mod tests {

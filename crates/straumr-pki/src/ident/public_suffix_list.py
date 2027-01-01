@@ -15,15 +15,15 @@ Use a local publicsuffix/list repository. Review the three unique counts
 
 The input must be byte-identical to the file at that commit. The updater
 runs the Rust suffix tests through brokkr. Use --check with the
-recorded input to verify both files. Nothing is fetched when the crate builds
-or runs. The input is not vendored, so the gate cannot regenerate the table; a
-test in public_suffix.rs holds the header and the NOTICE to the same revision,
-date and digest.
+recorded input to verify the rules and their origin. Nothing is fetched when the crate builds
+or runs. The input is not vendored, so the gate cannot regenerate the table; the
+fixtures gate verifies the rules against public_suffix_list.json.
 """
 
 import argparse
 import datetime
 import hashlib
+import json
 import pathlib
 import re
 import sys
@@ -35,6 +35,7 @@ MIN_EXACT_RULES = 1000
 BEGIN = "// ===BEGIN ICANN DOMAINS==="
 END = "// ===END ICANN DOMAINS==="
 TABLE = pathlib.Path(__file__).resolve().with_suffix(".rs")
+ORIGIN = TABLE.with_suffix(".json")
 NOTICE = TABLE.parents[2] / "NOTICE"
 SOURCE = re.compile(r"(file public_suffix_list\.dat,\n)commit [^,]*, input SHA-256\n[0-9a-f]{64}\.")
 
@@ -52,19 +53,25 @@ def ascii_name(rule):
     return ".".join(labels)
 
 
-def recorded(key):
-    """What the header of the checked-in table says."""
-    found = re.search(rf"^// publicsuffix/list {key}: (\S+)$", TABLE.read_text(encoding="utf-8"), re.M)
-    if not found:
-        sys.exit(f"no {key} in the header of {TABLE.name}")
-    return found[1]
+def table_digest(table):
+    """Hash the generated declarations and rules independently of commentary."""
+    lines = (line for line in table.splitlines() if line.strip() and not line.lstrip().startswith("//"))
+    return hashlib.sha256(("\n".join(lines) + "\n").encode()).hexdigest()
+
+
+def origin(revision, date, digest, table):
+    record = dict(revision=revision, date=date, input_sha256=digest, table_sha256=table_digest(table))
+    # Bind the input identity to the generated rules, including when the
+    # checkout has no upstream list to regenerate them from.
+    record["sha256"] = hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()
+    return record
 
 
 def normalized(path):
     return path.read_bytes().replace(b"\r\n", b"\n")
 
 
-def replace_pair(outputs, validate):
+def replace_outputs(outputs, validate):
     """Stage replacements and backups beside their destinations."""
     staged, backups, replaced = {}, {}, []
     try:
@@ -112,8 +119,9 @@ def main():
     args = parser.parse_args()
     if args.check:
         if args.revision or args.date or args.repository or args.counts:
-            parser.error("--check takes the revision and the date from the table")
-        revision, date = recorded("revision"), recorded("date")
+            parser.error("--check takes the revision and the date from the origin record")
+        record = json.loads(ORIGIN.read_bytes())
+        revision, date = record["revision"], record["date"]
     else:
         if not (args.revision and args.date):
             parser.error("name the --revision and the --date of the input")
@@ -178,29 +186,26 @@ def main():
     out.extend(f"{line}\n" for line in notice)
     out.append("//\n")
     digest = hashlib.sha256(raw).hexdigest()
-    out.append(f"// publicsuffix/list revision: {revision}\n")
-    out.append(f"// publicsuffix/list date: {date}\n")
-    out.append(f"// Input SHA-256: {digest}\n\n")
+    out.append("\n")
     out.append(table("EXACT", "Rules that name a public suffix outright.", exact))
     out.append("\n")
     out.append(table("WILDCARD", "`*.P` rules, as `P`: every child of `P` is a public suffix.", wildcard))
     out.append("\n")
     out.append(table("EXCEPTION", "`!N` rules, as `N`: not a public suffix despite a wildcard.", exception))
-    body = "".join(out)
-    header, data = body.split("\n\n", 1)
-    checksum = hashlib.sha256(data.encode()).hexdigest()
-    generated = f"{header}\n// Table SHA-256: {checksum}\n\n{data}"
+    generated = "".join(out)
+    metadata = origin(revision, date, digest, generated)
+    if args.check:
+        if metadata != record or table_digest(normalized(TABLE).decode()) != metadata["table_sha256"]:
+            sys.exit("suffix rules or origin differ from the recorded input")
+        return
+
     source = rf"\g<1>commit {revision} of {date}, input SHA-256\n{digest}."
     notice, found = SOURCE.subn(source, normalized(NOTICE).decode("utf-8"))
     if found != 1:
         sys.exit(f"expected one source of the list in {NOTICE.name}, found {found}")
-    outputs = {TABLE: generated.encode(), NOTICE: notice.encode()}
-    if args.check:
-        for path, data in outputs.items():
-            if normalized(path) != data:
-                sys.exit(f"{path.name} differs from the generated one")
-    else:
-        replace_pair(outputs, check_labels)
+    outputs = {TABLE: generated.encode(), ORIGIN: (json.dumps(metadata, indent=2) + "\n").encode(),
+               NOTICE: notice.encode()}
+    replace_outputs(outputs, check_labels)
 
 
 if __name__ == "__main__":

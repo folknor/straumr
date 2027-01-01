@@ -1052,7 +1052,7 @@ mod tests {
     /// The size of an RSA key is for a policy to judge, on the leaf and above it.
     #[test]
     fn an_identity_can_have_a_small_key() {
-        let small = include_str!("../../../straumr-pki/testdata/rsa512_selfsigned_cert.pem");
+        let small = straumr_test_base::pem::RSA_512_CERT;
         let small = Certificate::from_pem(small).unwrap();
         let spki = small.spki_der().as_bytes().to_vec();
         let small = small.to_der().to_vec();

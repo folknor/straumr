@@ -1,4 +1,5 @@
 use super::common::{Fields, Outcome, check, check_at_every_level, check_eq, load, run};
+use super::files;
 use crate::{
     cipher::{Aes128, Aes256, AesKey, cbc_decrypt_unpad, cbc_pad_encrypt},
     hash::{Digest, Hmac, Sha1, Sha3_256, Sha3_512, Sha256, Sha384, Sha512},
@@ -51,7 +52,7 @@ macro_rules! hmac_tests {
     ($($test:ident => $digest:ty),* $(,)?) => {$(
         #[test]
         fn $test() {
-            check_at_every_level(stringify!($test), |group, case| hmac_case::<$digest>(group, case));
+            check_at_every_level(files::$test(), |group, case| hmac_case::<$digest>(group, case));
         }
     )*};
 }
@@ -83,7 +84,7 @@ macro_rules! hkdf_tests {
     ($($test:ident => $digest:ty),* $(,)?) => {$(
         #[test]
         fn $test() {
-            check_at_every_level(stringify!($test), |_, case| hkdf_case::<$digest>(case));
+            check_at_every_level(files::$test(), |_, case| hkdf_case::<$digest>(case));
         }
     )*};
 }
@@ -130,7 +131,8 @@ fn pbkdf2_hmacsha1_large_iteration_count() {
 fn pbkdf2_hmacsha1_cases(large: bool) {
     // The RFC 6070 long chain is one serial case. Run it separately so
     // the remaining cases can finish independently.
-    let file = load("pbkdf2_hmacsha1").select(|case| case.has_flag("LargeIterationCount") == large);
+    let file =
+        load(files::pbkdf2_hmacsha1()).select(|case| case.has_flag("LargeIterationCount") == large);
     run(&file, |_, case| pbkdf2_case::<Sha1>(case));
 }
 
@@ -138,7 +140,7 @@ macro_rules! pbkdf2_tests {
     ($($test:ident => $digest:ty),* $(,)?) => {$(
         #[test]
         fn $test() {
-            check(stringify!($test), |_, case| pbkdf2_case::<$digest>(case));
+            check(files::$test(), |_, case| pbkdf2_case::<$digest>(case));
         }
     )*};
 }
@@ -245,7 +247,7 @@ macro_rules! pbes2_tests {
     ($($test:ident => $digest:ty, $cipher:ty, $n:literal $(, pkcs8 $prf:expr)?);* $(;)?) => {$(
         #[test]
         fn $test() {
-            check(stringify!($test), |_, case| {
+            check(files::$test(), |_, case| {
                 $(
                     pbes2_pkcs8_check($prf, case);
                 )?
@@ -294,7 +296,7 @@ fn padded_case(cipher: AesKey, iv: &[u8; 16], msg: &[u8], ct: &[u8]) -> Outcome 
 
 #[test]
 fn aes_cbc_pkcs5() {
-    check_at_every_level("aes_cbc_pkcs5", |g, c| {
+    check_at_every_level(files::aes_cbc_pkcs5(), |g, c| {
         let key = c.hex("key");
         match key.len() {
             16 => cbc_case(

@@ -1,5 +1,6 @@
 //! PKCS#1 v1.5 signing and verification, and PSS verification including mixed MGF1 digests.
 use super::common::{Expected, Fields, Outcome, check_eq, load, outcome_of, run_with};
+use super::files;
 use crate::hash::{Sha1, Sha256, Sha384, Sha512};
 use crate::rsa::{Mgf1Scheme, PssSalt, PssSpec};
 use crate::rsa::{RsaPrivateKey, RsaPublicKey};
@@ -95,18 +96,18 @@ fn private_key(group: &Fields) -> RsaPrivateKey {
 #[test]
 fn pkcs1v15_verify() {
     for name in [
-        "rsa_signature_2048_sha256",
-        "rsa_signature_2048_sha384",
-        "rsa_signature_2048_sha512",
-        "rsa_signature_3072_sha256",
-        "rsa_signature_3072_sha384",
-        "rsa_signature_3072_sha512",
-        "rsa_signature_4096_sha256",
-        "rsa_signature_4096_sha384",
-        "rsa_signature_4096_sha512",
-        "rsa_signature_8192_sha256",
-        "rsa_signature_8192_sha384",
-        "rsa_signature_8192_sha512",
+        files::rsa_signature_2048_sha256(),
+        files::rsa_signature_2048_sha384(),
+        files::rsa_signature_2048_sha512(),
+        files::rsa_signature_3072_sha256(),
+        files::rsa_signature_3072_sha384(),
+        files::rsa_signature_3072_sha512(),
+        files::rsa_signature_4096_sha256(),
+        files::rsa_signature_4096_sha384(),
+        files::rsa_signature_4096_sha512(),
+        files::rsa_signature_8192_sha256(),
+        files::rsa_signature_8192_sha384(),
+        files::rsa_signature_8192_sha512(),
     ] {
         let mut keys = Cached::new();
         run_with(&load(name), policy, |group, case| {
@@ -121,11 +122,11 @@ fn pkcs1v15_verify() {
 #[test]
 fn pkcs1v15_sign() {
     for name in [
-        "rsa_pkcs1_1024_sig_gen",
-        "rsa_pkcs1_1536_sig_gen",
-        "rsa_pkcs1_2048_sig_gen",
-        "rsa_pkcs1_3072_sig_gen",
-        "rsa_pkcs1_4096_sig_gen",
+        files::rsa_pkcs1_1024_sig_gen(),
+        files::rsa_pkcs1_1536_sig_gen(),
+        files::rsa_pkcs1_2048_sig_gen(),
+        files::rsa_pkcs1_3072_sig_gen(),
+        files::rsa_pkcs1_4096_sig_gen(),
     ] {
         let mut keys = Cached::new();
         run_with(&load(name), policy, |group, case| {
@@ -146,25 +147,25 @@ fn pkcs1v15_sign() {
 #[test]
 fn pss_verify() {
     for (name, pss_spki) in [
-        ("rsa_pss_2048_sha1_mgf1_20", false),
-        ("rsa_pss_2048_sha1_mgf1_20_params", true),
-        ("rsa_pss_2048_sha256_mgf1_0", false),
-        ("rsa_pss_2048_sha256_mgf1_0_params", true),
-        ("rsa_pss_2048_sha256_mgf1_32", false),
-        ("rsa_pss_2048_sha256_mgf1_32_params", true),
-        ("rsa_pss_2048_sha256_mgf1sha1_20", false),
-        ("rsa_pss_2048_sha384_mgf1_48", false),
-        ("rsa_pss_2048_sha512_mgf1sha256_32_params", true),
-        ("rsa_pss_3072_sha256_mgf1_32", false),
-        ("rsa_pss_3072_sha256_mgf1_32_params", true),
-        ("rsa_pss_4096_sha256_mgf1_32", false),
-        ("rsa_pss_4096_sha384_mgf1_48", false),
-        ("rsa_pss_4096_sha512_mgf1_32", false),
-        ("rsa_pss_4096_sha512_mgf1_32_params", true),
-        ("rsa_pss_4096_sha512_mgf1_64", false),
-        ("rsa_pss_4096_sha512_mgf1_64_params", true),
-        ("rsa_pss_misc", false),
-        ("rsa_pss_misc_params", true),
+        (files::rsa_pss_2048_sha1_mgf1_20(), false),
+        (files::rsa_pss_2048_sha1_mgf1_20_params(), true),
+        (files::rsa_pss_2048_sha256_mgf1_0(), false),
+        (files::rsa_pss_2048_sha256_mgf1_0_params(), true),
+        (files::rsa_pss_2048_sha256_mgf1_32(), false),
+        (files::rsa_pss_2048_sha256_mgf1_32_params(), true),
+        (files::rsa_pss_2048_sha256_mgf1sha1_20(), false),
+        (files::rsa_pss_2048_sha384_mgf1_48(), false),
+        (files::rsa_pss_2048_sha512_mgf1sha256_32_params(), true),
+        (files::rsa_pss_3072_sha256_mgf1_32(), false),
+        (files::rsa_pss_3072_sha256_mgf1_32_params(), true),
+        (files::rsa_pss_4096_sha256_mgf1_32(), false),
+        (files::rsa_pss_4096_sha384_mgf1_48(), false),
+        (files::rsa_pss_4096_sha512_mgf1_32(), false),
+        (files::rsa_pss_4096_sha512_mgf1_32_params(), true),
+        (files::rsa_pss_4096_sha512_mgf1_64(), false),
+        (files::rsa_pss_4096_sha512_mgf1_64_params(), true),
+        (files::rsa_pss_misc(), false),
+        (files::rsa_pss_misc_params(), true),
     ] {
         let mut keys = Cached::new();
         run_with(&load(name), policy, |group, case| {
@@ -204,8 +205,8 @@ fn pss_verify() {
 /// width.
 #[test]
 fn pkcs1v15_at_every_level() {
-    let verify = load("rsa_signature_2048_sha256");
-    let sign = load("rsa_pkcs1_1024_sig_gen");
+    let verify = load(files::rsa_signature_2048_sha256());
+    let sign = load(files::rsa_pkcs1_1024_sig_gen());
     let ran = crate::cpu::observed::at_every_level("rsa pkcs1v15", || {
         // The caches start empty: a parsed key keeps its backend. Signing
         // blinds with fresh randomness, which no dispatch depends on.

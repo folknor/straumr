@@ -12,7 +12,7 @@ extern crate alloc;
 extern crate std;
 // Keep the built-in test attribute unambiguous for source scanners.
 #[cfg(test)]
-#[macro_use(vec, format)]
+#[macro_use(vec)]
 extern crate std as test_macros;
 
 // The modules are layers, each of which uses only those before it:

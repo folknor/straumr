@@ -1,4 +1,4 @@
-"""Rebuild the vector files from the pinned upstream inputs named in NOTICE.
+"""Rebuild the vector files from the pinned upstream inputs named in testdata/upstream.json.
 
 Pass ACVP-Server and Wycheproof checkouts, in that order. The test harness
 reads records of eight header bytes and nine u32 indices into a byte dictionary.

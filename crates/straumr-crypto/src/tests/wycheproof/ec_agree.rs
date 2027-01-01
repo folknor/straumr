@@ -5,6 +5,7 @@
 use super::common::{
     Expected, Fields, Outcome, TestFile, check, check_eq, load, run_at_every_level, run_with,
 };
+use super::files;
 use crate::bignum::BoxedUint;
 use crate::ec::agreement::on_named_curve;
 use crate::ec::{
@@ -71,7 +72,7 @@ fn ecdh_strict(_: &Fields, case: &Fields) -> Option<Expected> {
 
 /// Run curves in parallel and split the slow P-521 files by case ID parity.
 macro_rules! per_curve {
-    ($run:ident: $($test:ident => $name:literal $(, $shard:literal)?);* $(;)?) => {$(
+    ($run:ident: $($test:ident => $name:expr $(, $shard:literal)?);* $(;)?) => {$(
         #[test]
         fn $test() {
             let file = load($name);
@@ -85,10 +86,10 @@ macro_rules! per_curve {
 // `ecdh_<curve>.txt` file. A key on another curve (`WrongCurve`) parses but
 // is not a peer key for this one; it does not become an `EcdhPublicKey` of it either.
 per_curve! {ecdh_spki:
-    ecdh_spki_secp256r1 => "ecdh_secp256r1";
-    ecdh_spki_secp384r1 => "ecdh_secp384r1";
-    ecdh_spki_secp521r1_even => "ecdh_secp521r1", 0;
-    ecdh_spki_secp521r1_odd => "ecdh_secp521r1", 1;
+    ecdh_spki_secp256r1 => files::ecdh_secp256r1();
+    ecdh_spki_secp384r1 => files::ecdh_secp384r1();
+    ecdh_spki_secp521r1_even => files::ecdh_secp521r1(), 0;
+    ecdh_spki_secp521r1_odd => files::ecdh_secp521r1(), 1;
 }
 
 fn ecdh_spki(file: &TestFile) {
@@ -107,10 +108,10 @@ fn ecdh_spki(file: &TestFile) {
 
 // Raw SEC1 peer points (uncompressed and compressed).
 per_curve! {ecdh_ecpoint:
-    ecdh_ecpoint_secp256r1 => "ecdh_secp256r1_ecpoint";
-    ecdh_ecpoint_secp384r1 => "ecdh_secp384r1_ecpoint";
-    ecdh_ecpoint_secp521r1_even => "ecdh_secp521r1_ecpoint", 0;
-    ecdh_ecpoint_secp521r1_odd => "ecdh_secp521r1_ecpoint", 1;
+    ecdh_ecpoint_secp256r1 => files::ecdh_secp256r1_ecpoint();
+    ecdh_ecpoint_secp384r1 => files::ecdh_secp384r1_ecpoint();
+    ecdh_ecpoint_secp521r1_even => files::ecdh_secp521r1_ecpoint(), 0;
+    ecdh_ecpoint_secp521r1_odd => files::ecdh_secp521r1_ecpoint(), 1;
 }
 
 fn ecdh_ecpoint(file: &TestFile) {
@@ -153,7 +154,7 @@ fn sec1(x: &[u8], y: &[u8]) -> Vec<u8> {
 /// named-curve OID is pinned too, via a hand-built SPKI.
 #[test]
 fn ec_prime_order_curves() {
-    check("ec_prime_order_curves", |_, case| {
+    check(files::ec_prime_order_curves(), |_, case| {
         let p = strip(&case.hex("p")).to_vec();
         let flen = p.len();
         let (gx, gy) = (pad(&case.hex("gx"), flen), pad(&case.hex("gy"), flen));
@@ -257,7 +258,7 @@ fn xdh_case<const N: usize>(
 
 #[test]
 fn x25519() {
-    let ran = run_at_every_level("x25519", xdh_strict, |_, case| {
+    let ran = run_at_every_level(files::x25519(), xdh_strict, |_, case| {
         xdh_case(case, case.hex_array("public"), |pk| {
             let sk = X25519PrivateKey::from_bytes(&case.hex_array("private")?);
             sk.diffie_hellman(&crate::ec::X25519PublicKey::from_bytes(*pk))
@@ -277,7 +278,7 @@ fn x25519() {
 /// algorithm (an EC named curve), which parses but is not an X25519 key.
 #[test]
 fn x25519_asn() {
-    run_with(&load("x25519_asn"), xdh_strict, |_, case| {
+    run_with(&load(files::x25519_asn()), xdh_strict, |_, case| {
         let public = match AnyPublicKey::from_spki_der(&case.hex("public")) {
             Ok(AnyPublicKey::X25519(k)) => Some(k.to_bytes()),
             _ => None,

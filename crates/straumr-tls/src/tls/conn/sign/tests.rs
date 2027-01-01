@@ -407,9 +407,7 @@ fn rsa_pss_scheme_families_are_tied_to_the_spki_form() {
 // RSA-1024 certified key) over the reconstructed transcript.
 #[test]
 fn rfc8448_certificate_verify() {
-    let ch = from_hex_vec(include_str!(
-        "../../../../testdata/rfc8448_client_hello.hex"
-    ));
+    let ch = from_hex_vec(straumr_test_base::pem::RFC8448_CLIENT_HELLO);
     let sh = from_hex_vec(include_str!(
         "../../../../testdata/rfc8448_server_hello.hex"
     ));

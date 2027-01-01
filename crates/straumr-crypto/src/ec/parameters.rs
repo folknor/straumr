@@ -165,9 +165,11 @@ fn bounded_uint(bytes: &[u8], max_bits: usize) -> Option<Parameter> {
 mod tests {
     use super::*;
     use crate::ec::EcdsaPrivateKey;
+    use crate::test_util::EXPLICIT_P256;
+    use alloc::borrow::ToOwned;
 
     /// OpenSSL 3.5 `ecparam -param_enc explicit` output for curves without
-    /// a `CurveId`, plus prime256v1 (P-256).
+    /// a `CurveId`.
     macro_rules! params {
         ($name:literal) => {
             (
@@ -177,7 +179,6 @@ mod tests {
             )
         };
     }
-    const PRIME256V1: (&str, &[u8]) = params!("prime256v1");
     const UNSUPPORTED: &[(&str, &[u8])] = &[
         params!("secp112r1"),
         params!("secp112r2"),
@@ -211,16 +212,20 @@ mod tests {
             .iter()
             .map(|&(name, _)| name)
             .collect::<Vec<_>>();
-        used.push(PRIME256V1.0);
         used.sort_unstable();
-        let mut pinned = include_str!("../../testdata/SHA256SUMS")
-            .lines()
-            .filter_map(|line| line.split_whitespace().nth(1))
-            .filter_map(|path| path.strip_prefix("ec-explicit/params-"))
-            .map(|file| file.strip_suffix(".der").unwrap())
+        // P-256 lives with the shared fixtures. The gate pins both directories.
+        let directory =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/ec-explicit");
+        let mut local = std::fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter_map(|file| {
+                file.strip_prefix("params-")
+                    .map(|name| name.strip_suffix(".der").unwrap().to_owned())
+            })
             .collect::<Vec<_>>();
-        pinned.sort_unstable();
-        assert_eq!(used, pinned);
+        local.sort_unstable();
+        assert_eq!(used, local);
     }
 
     /// Explicit parameters equal to a named curve's map to that curve in
@@ -229,7 +234,7 @@ mod tests {
     fn explicit_named_parameters_map_to_curve_id() {
         let p256 = CurveId::from_ec_parameters_der(
             crate::ec::EcParameterFormat::NamedOrExplicit,
-            PRIME256V1.1,
+            EXPLICIT_P256,
         )
         .unwrap();
         assert_eq!(p256, CurveId::P256);
@@ -263,7 +268,7 @@ mod tests {
                 Ok(curve)
             );
         }
-        let mut bad = PRIME256V1.1.to_vec();
+        let mut bad = EXPLICIT_P256.to_vec();
         assert!(bad.ends_with(&[2, 1, 1]));
         let mut omitted = bad.clone();
         omitted.truncate(omitted.len() - 3);
@@ -375,7 +380,7 @@ mod tests {
         );
         // In a public key even a curve that is known has to be named.
         assert_eq!(
-            public(PRIME256V1.1).err(),
+            public(EXPLICIT_P256).err(),
             Some(PublicKeyError::UnsupportedAlgorithm)
         );
 

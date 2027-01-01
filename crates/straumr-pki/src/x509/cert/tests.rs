@@ -1579,7 +1579,7 @@ fn key_usage_rejects_non_minimal_bit_string() {
 }
 
 /// A 512-bit RSA self-signed certificate made by OpenSSL 3.5
-/// (`testdata/rsa512_selfsigned_cert.pem`): the certificate parses, the
+/// (`straumr_test_base::pem::RSA_512_CERT`): the certificate parses, the
 /// default key parser refuses its key, the insecure one loads it, and
 /// the policy-gated verify rejects it under the default 2048-bit floor
 /// (and under 1024) but accepts it once the floor is lowered to 512.
@@ -1587,8 +1587,7 @@ fn key_usage_rejects_non_minimal_bit_string() {
 fn rsa512_certificate_needs_explicit_policy_opt_in() {
     use crate::signature_registry::SignaturePolicy;
     use straumr_crypto::keys::AnyPublicKey;
-    let cert = Certificate::from_pem(include_str!("../../../testdata/rsa512_selfsigned_cert.pem"))
-        .unwrap();
+    let cert = Certificate::from_pem(straumr_test_base::pem::RSA_512_CERT).unwrap();
     assert!(
         CertificateInspection::from_der(cert.to_der().to_vec())
             .unwrap()

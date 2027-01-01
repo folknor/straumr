@@ -1,23 +1,6 @@
 //! The harness against synthetic cases. These fixtures need JSON members and
 //! pinned ledger entries as well as certificates.
 use super::*;
-#[test]
-fn the_documents_name_the_pinned_corpus() {
-    let docs = include_str!("../../../../docs/test-environment.md");
-    straumr_test_support::guide::contains_in(
-        docs,
-        "`compare_limbo` checks the pinned corpus",
-        &format!("[limbo.json]({})", PIN.url()),
-    );
-    assert_eq!(docs.matches("/C2SP/x509-limbo/").count(), 1);
-    let notice = include_str!("../../NOTICE").replace("\r\n", "\n");
-    let source = format!(
-        "\nhttps://github.com/C2SP/x509-limbo\ncommit {}, ",
-        PIN.revision
-    );
-    assert!(notice.contains(&source));
-    assert_eq!(notice.matches("C2SP/x509-limbo").count(), 1);
-}
 
 /// What a run needs the corpus for is held to it there. This much shows without it.
 #[test]
@@ -67,7 +50,7 @@ fn only_the_pinned_bytes_are_the_pinned_corpus() {
     assert!(error.contains("44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"));
     let pin = corpus::Pin {
         sha256: "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
-        ..PIN
+        ..*PIN
     };
     assert_eq!(pin.check(b"{}").as_deref(), Ok(pin.sha256));
 }
