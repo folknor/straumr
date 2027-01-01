@@ -5,13 +5,17 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'devtools/bench/catalog'))
-from registry import projections
+from registry import RUST_HEADER, SRC, projections
+
+
+def generated_module(path):
+    with path.open(encoding='utf-8') as source:
+        return source.readline() == RUST_HEADER
 
 
 def errors(config, text=lambda path: path.read_text(encoding='utf-8')):
     files, scripts, generated = set(), set(), set()
-    src = ROOT / 'devtools/bench/src/generated'
-    features = tomllib.loads((src.parents[1] / "Cargo.toml").read_text())["features"]
+    features = tomllib.loads((SRC.parent / "Cargo.toml").read_text())["features"]
     for path, expected in projections():
         generated.add(path)
         if not path.exists() or text(path) != expected:
@@ -31,7 +35,11 @@ def errors(config, text=lambda path: path.read_text(encoding='utf-8')):
                     or any(f'contract.{method}(' not in text(script) for method in ('check', 'run', 'parse'))):
                 yield f'{name}: script does not use its declaration'
             scripts.add(script)
-    for path in sorted((set(src.glob('*.rs')) | set((ROOT / 'brokkr.d').glob('benches*.toml'))) - generated):
+    candidates = set((ROOT / 'brokkr.d').glob('benches*.toml'))
+    for path in set(SRC.rglob('*.rs')) - generated:
+        if generated_module(path):
+            candidates.add(path)
+    for path in sorted(candidates - generated):
         yield f'{path}: no longer projected by the catalog'
     if sorted(files | {'brokkr.d/libraries.toml'}) != sorted(config.get('include', [])):
         yield 'bench include list differs from family tables'
@@ -42,4 +50,7 @@ def errors(config, text=lambda path: path.read_text(encoding='utf-8')):
 
 if __name__ == '__main__':
     for path, source in projections():
+        if path.suffix == '.rs' and path.exists() and not generated_module(path):
+            sys.exit(f'{path}: refusing to overwrite a handwritten module')
+        path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(source, encoding='utf-8')

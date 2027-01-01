@@ -61,25 +61,24 @@ pub(super) fn runtime() -> Result<Runtime, Failure> {
         .map_err(|e| format!("runtime: {e}").into())
 }
 
-/// The `sftp-server` that was named, or the one that the repository's own tests
-/// find.
+/// The `sftp-server` that was named or found on PATH or in an OpenSSH directory.
 pub(super) fn sftp_server(args: &mut Args) -> Result<PathBuf, Failure> {
     if let Some(path) = args.raw("sftp-server") {
         let path = std::path::absolute(path).map_err(say)?;
-        straumr_test_base::executable(&path).map_err(|e| {
+        straumr_bench::tools::executable(&path).map_err(|e| {
             crate::common::Class::Unavailable.error(format!("{}: {e}", path.display()))
         })?;
         return Ok(path);
     }
-    straumr_test_base::HostTool::SftpServer
-        .try_path()
+    straumr_bench::tools::SFTP_SERVER
+        .path()
         .map_err(|e| crate::common::Class::Unavailable.error(e))
 }
 
 /// A process whose stderr goes to the session, and which cannot write markers.
 pub(super) fn server_command(server: &Path) -> Command {
     let mut command = Command::new(server);
-    command.env_remove("BROKKR_MARKER_FIFO");
+    straumr_bench::window::scrub(&mut command);
     command
 }
 
@@ -269,15 +268,14 @@ pub(super) fn put_live(opener: &Opener, report: &mut Report) -> Result<(), Failu
 /// takes no notice.
 pub(super) fn stubborn_command(server: &Path, address: &str) -> Result<Command, Failure> {
     let exe = crate::process::executable()?;
-    let mut command = Command::new(
-        straumr_test_base::HostTool::Sh
-            .try_path()
+    let mut command = server_command(
+        &straumr_bench::tools::SH
+            .path()
             .map_err(|e| crate::common::Class::Unavailable.error(e))?,
     );
     command
         .arg("-c")
         .arg(r#""$1"; exec "$2" --peer "$4" --address "$3""#)
-        .env_remove("BROKKR_MARKER_FIFO")
         .arg("sftp-stubborn")
         .arg(server)
         .arg(exe)

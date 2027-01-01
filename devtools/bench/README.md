@@ -7,8 +7,8 @@ runtime policy and required report columns. `instrument.when` adds columns
 for a particular resolved plan. Bump the version when results stop comparing.
 
 Run `python3 -IB scripts/bench_inventory.py` from the workspace root. This
-uses rustfmt and writes the runner tables, the Rust modules in
-`src/generated`, the shared Lua bindings and the default invocation tests.
+uses rustfmt and writes the runner tables, Rust child modules under their
+owning modules in `src/`, the shared Lua bindings and the default invocation tests.
 The workspace check compares those files with a fresh projection. Run
 `brokkr bench --test` and `brokkr test -p straumr-bench` for the contracts.
 No test runs a bench, so check a bench by running it with `brokkr bench NAME`.

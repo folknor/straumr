@@ -10,7 +10,6 @@
 //! Every input follows from the number of the operation and not from the thread
 //! that runs it, so each thread count does the same work.
 
-#[path = "../generated/signature.rs"]
 mod keys;
 use super::{put_kernels, seed};
 use crate::common::{Args, Failure, Outcome, Report, needs_observer, observe};

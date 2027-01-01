@@ -19,5 +19,4 @@ mod rest;
 mod shape;
 mod wire;
 
-#[path = "generated/ws.rs"]
 pub(crate) mod commands;

@@ -27,7 +27,6 @@ mod transfer;
 use crate::common::{Args, Report};
 use straumr_bench::figure::field;
 
-#[path = "generated/sftp.rs"]
 pub(crate) mod commands;
 
 fn sftp_decode(

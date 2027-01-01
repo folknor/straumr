@@ -35,7 +35,6 @@ mod support;
 mod tunnel;
 
 #[cfg(target_os = "linux")]
-#[path = "generated/proxy.rs"]
 pub(crate) mod commands;
 
 #[cfg(not(target_os = "linux"))]

@@ -114,5 +114,4 @@ pub fn run(
     Ok(finished)
 }
 
-#[path = "generated/codec.rs"]
 pub(crate) mod commands;

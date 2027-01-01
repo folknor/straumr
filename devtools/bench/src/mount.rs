@@ -17,8 +17,8 @@
 
 use crate::common::{Args, Failure, Outcome};
 use crate::network;
+use crate::tools;
 use std::path::{Path, PathBuf};
-use straumr_test_base::HostTool;
 pub const HELPERS: &str = "helpers";
 
 const RESOLV: &str = "nameserver 127.0.0.1\noptions timeout:5 attempts:1\n";
@@ -129,10 +129,10 @@ fn leave(scratch: &Path, helpers: Option<&str>) -> Outcome {
     let target =
         std::fs::canonicalize("/etc/resolv.conf").map_err(|e| format!("/etc/resolv.conf: {e}"))?;
     let exe = std::env::current_exe().map_err(|e| format!("cannot find this binary: {e}"))?;
-    let shell = HostTool::Sh.try_path()?;
+    let shell = tools::SH.path()?;
     let mut options = Vec::new();
     if helpers.is_some() {
-        let sleep = HostTool::Sleep.try_path()?;
+        let sleep = tools::SLEEP.path()?;
         for path in [&shell, &sleep] {
             let text = path.to_str().ok_or("non-Unicode helper path")?;
             if text.contains(char::is_whitespace) || text.contains('\'') {
@@ -160,7 +160,7 @@ fn leave(scratch: &Path, helpers: Option<&str>) -> Outcome {
         ]);
     }
     Err(network::restart(
-        std::process::Command::new(HostTool::Unshare.try_path()?)
+        std::process::Command::new(tools::UNSHARE.path()?)
             .args(["--user", "--map-root-user", "--net", "--mount"])
             .arg(shell)
             .args(["-c", SETUP, "sh"])
@@ -169,8 +169,8 @@ fn leave(scratch: &Path, helpers: Option<&str>) -> Outcome {
             .arg(helpers.map(|name| scratch.join(name)).unwrap_or_default())
             .arg(exe)
             .args(
-                [HostTool::Mount, HostTool::Mkdir, HostTool::Cp, HostTool::Ip]
-                    .map(HostTool::try_path)
+                [&tools::MOUNT, &tools::MKDIR, &tools::CP, &tools::IP]
+                    .map(tools::Tool::path)
                     .into_iter()
                     .collect::<Result<Vec<_>, _>>()?,
             )

@@ -56,7 +56,6 @@ use crate::common::{Args, Failure, Report};
 use std::path::PathBuf;
 use straumr_bench::figure::field;
 
-#[path = "../generated/server_load.rs"]
 pub(crate) mod commands;
 
 /// The most content of a request or a reply.

@@ -22,8 +22,8 @@ return function(name)
         if type(r.exit) == "number" and r.exit ~= 0 then
             local bootstrap, reason = false, nil
             for line in string.gmatch(r.stderr_tail or r.stderr or "", "[^\r\n]+") do
-                if line == "bench-bootstrap begin" then bootstrap = true end
-                if line == "bench-bootstrap end" then bootstrap = false end
+                if line == $BEGIN then bootstrap = true end
+                if line == $END then bootstrap = false end
                 local class = string.match(line, "^error%[([a-z]+)%]: ")
                 if codes[class] == r.exit then reason = line end
             end

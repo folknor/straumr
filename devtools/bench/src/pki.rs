@@ -49,7 +49,6 @@ mod load;
 mod parse;
 mod web;
 
-#[path = "generated/pki.rs"]
 pub(crate) mod commands;
 
 use crate::plan::key_name;

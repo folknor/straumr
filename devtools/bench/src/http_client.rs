@@ -60,7 +60,6 @@ use straumr_pki::RootCertStore;
 use straumr_tls::{tls, tls::Trust};
 use tokio::sync::{Semaphore, watch};
 
-#[path = "generated/http_client.rs"]
 pub(crate) mod commands;
 
 /// Longer than any run.

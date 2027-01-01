@@ -12,7 +12,6 @@ use std::{
 };
 use straumr_test_wait::child::Running;
 
-#[path = "generated/roles.rs"]
 mod roles;
 pub use roles::{Role, is_peer};
 
@@ -89,11 +88,7 @@ impl SpawnPeer for Command {
             crate::plan::validate(role, &args, &mut crate::common::Report::default())
                 .map_err(invalid)?;
         }
-        Running::spawn(
-            self.env_remove("BROKKR_MARKER_FIFO")
-                .env_remove(crate::network::LEFT),
-        )
-        .map(Process)
+        Running::spawn(crate::window::scrub(self).env_remove(crate::network::LEFT)).map(Process)
     }
 }
 
@@ -273,21 +268,29 @@ fn peer_control_records_are_complete_and_bounded() {
     );
 }
 
-#[cfg(unix)]
 #[test]
 fn peer_exit_status_and_abandonment() {
+    use crate::{network::LEFT, window::FIFO};
     use std::process::Stdio;
-    fn start(script: &str) -> Process {
-        straumr_test_base::HostTool::Sh
-            .command()
-            .args(["-c", script])
-            .env("BROKKR_MARKER_FIFO", "parent")
+    use straumr_test_base::{
+        Scratch,
+        program::{Action::*, install},
+    };
+    let scratch = Scratch::new("peer-control");
+    let start = |path| {
+        Command::new(path)
+            .env(FIFO, "parent")
+            .env(LEFT, "parent")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn_peer()
             .unwrap()
-    }
-    let mut child = start(r#"test -z "$BROKKR_MARKER_FIFO" && echo ready; exit 7"#);
+    };
+    let peer = install(
+        scratch.path().join("peer.exe"),
+        &[Env(FIFO), Env(LEFT), Out(b"ready\n"), Exit(7)],
+    );
+    let mut child = start(&peer);
     let lines = child.lines(|_| true).unwrap();
     assert_eq!(
         lines
@@ -296,12 +299,13 @@ fn peer_exit_status_and_abandonment() {
         "ready"
     );
     assert!(child.finish().unwrap_err().to_string().contains('7'));
-    let mut stalled = start("read line");
+    let blocked = install(scratch.path().join("stalled.exe"), &[Block]);
+    let mut stalled = start(&blocked);
     assert!(stalled.wait(Duration::ZERO).unwrap_err().kind() == io::ErrorKind::TimedOut);
     drop(stalled);
     assert!(
         std::panic::catch_unwind(|| {
-            let _child = start("read line");
+            let _child = start(&blocked);
             panic!("handshake failed");
         })
         .is_err()

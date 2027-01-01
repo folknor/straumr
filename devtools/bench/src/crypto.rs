@@ -52,7 +52,6 @@ use straumr_tls::{
     },
 };
 
-#[path = "generated/crypto.rs"]
 pub(crate) mod commands;
 
 /// Puts `kernel_NAME=KERNEL` for every accelerated primitive: what the

@@ -7,7 +7,6 @@ use straumr_crypto::ec::CurveId;
 use straumr_crypto::keys::{AnyPublicKey, PrivateKeyReadOptions};
 use straumr_crypto::mldsa::ParameterSet;
 
-#[path = "generated/plan.rs"]
 mod schema;
 
 #[derive(Clone, Copy)]

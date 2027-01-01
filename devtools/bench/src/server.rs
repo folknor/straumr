@@ -9,7 +9,6 @@ pub(crate) mod idle;
 pub(crate) mod load;
 
 mod cancel;
-#[path = "generated/server.rs"]
 pub(crate) mod commands;
 mod compress;
 mod reply;

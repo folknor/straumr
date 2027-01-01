@@ -32,7 +32,6 @@ macro_rules! units {
     }
 }
 
-#[path = "generated/units.rs"]
 mod units;
 pub use units::Unit;
 
@@ -69,7 +68,6 @@ impl Number for f64 {
 pub struct Metric(&'static str, Origin, Unit);
 pub struct Label(&'static str, Origin);
 
-#[path = "generated/fields.rs"]
 pub mod field;
 
 struct Field {

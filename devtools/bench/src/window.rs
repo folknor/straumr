@@ -11,7 +11,15 @@ use std::{
     path::PathBuf,
     time::{Duration, Instant},
 };
-/// The brokkr marker FIFO named in `BROKKR_MARKER_FIFO`, when there is one.
+
+pub(crate) const FIFO: &str = "BROKKR_MARKER_FIFO";
+
+/// Only the measured process keeps the FIFO across namespace re-exec.
+pub fn scrub(command: &mut std::process::Command) -> &mut std::process::Command {
+    command.env_remove(FIFO)
+}
+
+/// The brokkr marker FIFO, when there is one.
 /// Each marker is one whole line written with one `write`, or dropped:
 /// `<microseconds since this process started> <NAME>`.
 pub struct Markers {
@@ -24,7 +32,7 @@ pub struct Markers {
 impl Markers {
     /// Delay opening until the first marker, after any namespace re-exec.
     pub fn open() -> Self {
-        Self::at(std::env::var_os("BROKKR_MARKER_FIFO").map(PathBuf::from))
+        Self::at(std::env::var_os(FIFO).map(PathBuf::from))
     }
 
     fn at(path: Option<PathBuf>) -> Self {

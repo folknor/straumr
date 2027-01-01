@@ -20,10 +20,18 @@ use crate::common::Outcome;
 #[cfg(target_os = "linux")]
 use crate::figure::field;
 
+mod bootstrap;
+
+pub fn entered() {
+    if outside().is_some() {
+        eprintln!("{}", bootstrap::END);
+    }
+}
+
 pub(crate) const LEFT: &str = "BENCH_NAMESPACE_LEFT";
 
 /// Re-exec keeps the process id. An inherited marker is not our proof.
-pub fn outside() -> Option<String> {
+pub(crate) fn outside() -> Option<String> {
     let marker = std::env::var(LEFT).ok()?;
     marker
         .strip_prefix(&format!("{}:", std::process::id()))
@@ -34,7 +42,7 @@ pub fn outside() -> Option<String> {
 pub fn restart(cmd: &mut std::process::Command, outside: &str) -> crate::common::Failure {
     use std::os::unix::process::CommandExt as _;
     cmd.env(LEFT, format!("{}:{outside}", std::process::id()));
-    eprintln!("bench-bootstrap begin");
+    eprintln!("{}", bootstrap::BEGIN);
     format!("starting isolated workload: {}", cmd.exec()).into()
 }
 
@@ -43,7 +51,7 @@ pub fn restart(cmd: &mut std::process::Command, outside: &str) -> crate::common:
 /// of this start is left.
 #[cfg(target_os = "linux")]
 pub fn own(report: &mut crate::common::Report) -> Outcome {
-    use straumr_test_base::HostTool;
+    use crate::tools;
     let here = id()?;
     if let Some(left) = outside() {
         if left == here {
@@ -55,12 +63,12 @@ pub fn own(report: &mut crate::common::Report) -> Outcome {
     }
     let exe = std::env::current_exe().map_err(|e| format!("cannot find this binary: {e}"))?;
     Err(restart(
-        std::process::Command::new(HostTool::Unshare.try_path()?)
+        std::process::Command::new(tools::UNSHARE.path()?)
             .args(["--user", "--map-current-user", "--keep-caps", "--net", "--"])
-            .arg(HostTool::Sh.try_path()?)
+            .arg(tools::SH.path()?)
             .args(["-c", r#""$1" link set lo up && shift && exec "$0" "$@""#])
             .arg(exe)
-            .arg(HostTool::Ip.try_path()?)
+            .arg(tools::IP.path()?)
             .args(std::env::args_os().skip(1)),
         &here,
     ))

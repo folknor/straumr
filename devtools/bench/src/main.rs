@@ -13,7 +13,6 @@
 use straumr_bench::{common, manifest, plan, process, runtime};
 mod codec;
 mod crypto;
-#[path = "generated/dispatch.rs"]
 mod dispatch;
 mod hpack;
 mod http;
@@ -33,8 +32,8 @@ use straumr_bench::window::{Markers, Setup};
 fn main() -> ExitCode {
     let words: Vec<_> = std::env::args_os().skip(1).collect();
     let peer = words.first().is_some_and(|s| s == "--peer");
-    if !peer && straumr_bench::network::outside().is_some() {
-        eprintln!("bench-bootstrap end");
+    if !peer {
+        straumr_bench::network::entered();
     }
     match run(&words, peer) {
         Ok(()) => ExitCode::SUCCESS,

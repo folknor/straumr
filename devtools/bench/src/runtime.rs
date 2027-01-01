@@ -55,7 +55,6 @@ pub fn observed(report: &mut Report, workers: usize) {
     report.measure(field::RUNTIME_WORKERS, workers);
 }
 
-#[path = "generated/needs.rs"]
 mod needs;
 
 enum Policy {
@@ -145,7 +144,6 @@ pub fn prepare(name: &str, args: &mut Args, report: &mut Report) -> crate::commo
 
 pub const STREAM_WORKERS: usize = 2;
 pub const CLIENT_WORKERS: usize = 4;
-#[path = "generated/workers.rs"]
 mod workers;
 pub use workers::CONNECT_WORKERS;
 pub const CLOCK_WORKERS: usize = 1;

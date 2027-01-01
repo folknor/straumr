@@ -29,7 +29,6 @@ use straumr_tls::{
     },
 };
 
-#[path = "generated/tls_stream.rs"]
 pub(crate) mod commands;
 
 /// The kernel for AES-GCM, which every payload here goes through.

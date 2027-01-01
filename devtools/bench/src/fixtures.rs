@@ -73,7 +73,6 @@ use straumr_pki::x509::{
 };
 use straumr_test_crypto::FixtureDrbg;
 
-#[path = "generated/layout.rs"]
 mod layout;
 pub mod web;
 

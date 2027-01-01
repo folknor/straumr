@@ -18,6 +18,7 @@ pub mod fixture;
 pub mod records;
 pub mod scratch;
 pub mod stats;
+pub mod tools;
 pub mod window;
 
 pub mod wire;

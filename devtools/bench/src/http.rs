@@ -29,7 +29,6 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use straumr_dial::{Connect, Connector, Target, Tcp};
 use straumr_http::{BlockingResponse, Config, StatusCode};
 
-#[path = "generated/http.rs"]
 pub(crate) mod commands;
 
 /// The body every answered request gets.

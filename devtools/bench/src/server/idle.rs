@@ -158,7 +158,6 @@ impl Plan {
     }
 }
 
-#[path = "../generated/server_idle.rs"]
 pub(crate) mod commands;
 
 /// Byte `at` of every long body. The period is no power of two, so a block that is

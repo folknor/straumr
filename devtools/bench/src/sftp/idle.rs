@@ -39,7 +39,7 @@ use ::tokio::runtime::Handle;
 use straumr_host::stream::{AfterRead, after_read};
 use straumr_sftp::{SessionOptions, SessionTimeout, Sftp, tokio};
 
-use super::open::{Driver, Holders, WORKER, runtime, say, sftp_server};
+use super::open::{Driver, Holders, WORKER, runtime, say, server_command, sftp_server};
 use crate::common::{Args, Failure, Outcome, Report};
 use straumr_bench::procfs::threads_named;
 
@@ -125,7 +125,7 @@ fn idle(
     setup: straumr_bench::window::Setup,
 ) -> straumr_bench::window::Completed {
     let options = options(seconds)?;
-    let sessions = open(count, &options, || Ok(Command::new(server)))?;
+    let sessions = open(count, &options, || Ok(server_command(server)))?;
 
     let measuring = setup.open();
     thread::sleep(Duration::from_secs(seconds));
@@ -180,15 +180,14 @@ fn stop_to_join(
 /// instrument exit.
 fn held_command(server: &Path, address: &str, hold: u64) -> Result<Command, Failure> {
     let exe = crate::process::executable()?;
-    let mut command = Command::new(
-        straumr_test_base::HostTool::Sh
-            .try_path()
+    let mut command = server_command(
+        &straumr_bench::tools::SH
+            .path()
             .map_err(|e| crate::common::Class::Unavailable.error(e))?,
     );
     command
         .arg("-c")
         .arg(r#""$2" --peer "$5" --address "$3" --hold "$4" --start barrier </dev/null >/dev/null & exec "$1""#)
-        .env_remove("BROKKR_MARKER_FIFO")
         .arg("sftp-idle-holder")
         .arg(server)
         .arg(exe)
@@ -324,7 +323,7 @@ async fn tokio_idle(
     setup: straumr_bench::window::Setup,
 ) -> straumr_bench::window::Completed {
     let options = options(seconds)?;
-    let sessions = tokio_open(count, &options, || Ok(Command::new(server))).await?;
+    let sessions = tokio_open(count, &options, || Ok(server_command(server))).await?;
 
     let measuring = setup.open();
     ::tokio::time::sleep(Duration::from_secs(seconds)).await;
