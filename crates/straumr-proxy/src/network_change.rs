@@ -8,24 +8,26 @@
 //! The holder of such a thing reads the count with its own lock held. One that comes late can
 //! then not put something older in the place of what is there.
 use crate::locks::PerNetworkLock;
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering::SeqCst},
-};
+use straumr_dial::RouteChanges;
 
 /// How many changes there had been. A later one is greater.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct NetworkCount(u64);
 
-/// Of one resolver, and of all that is made from it.
+/// Of one resolver, and of all that is made from it. HTTP clients go by the same count for the
+/// routes that they remember.
 #[derive(Clone, Default)]
-pub(crate) struct NetworkChanges(Arc<AtomicU64>);
+pub(crate) struct NetworkChanges(RouteChanges);
 impl NetworkChanges {
     pub(crate) fn count(&self) -> NetworkCount {
-        NetworkCount(self.0.load(SeqCst))
+        NetworkCount(self.0.count())
     }
     pub(crate) fn advance(&self) {
-        self.0.fetch_add(1, SeqCst);
+        self.0.advance();
+    }
+    #[cfg(feature = "http-connector")]
+    pub(crate) fn of_routes(&self) -> &RouteChanges {
+        &self.0
     }
 }
 
@@ -107,7 +109,7 @@ impl<T: Clone> PerNetwork<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::convert::Infallible;
+    use std::{convert::Infallible, sync::Arc};
 
     fn opened(slot: &PerNetwork<Arc<u8>>, value: u8) -> Arc<u8> {
         slot.open(|| Ok::<_, Infallible>(Arc::new(value))).unwrap()

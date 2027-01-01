@@ -3,7 +3,7 @@ use super::{dial::Driven, *};
 use crate::session::Retirement;
 use crate::telemetry::Event;
 use crate::{
-    RouteId, WeakRouteId,
+    RouteEpoch, RouteId, RouteWatch, WeakRouteId,
     locks::PoolLock,
     scheduler::{self, Admission, slots::Granted},
 };
@@ -51,6 +51,7 @@ pub(super) enum RoutePartition {
 }
 
 mod memory;
+pub(super) use memory::Question;
 use memory::{Asked, Known, PathKey};
 
 /// A fresh answer can only belong to a selected route. An Elsewhere

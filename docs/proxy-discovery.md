@@ -163,20 +163,22 @@ a VPN goes up or a laptop has moved, says so with `Resolver::network_changed()`.
   scripts before end once no lookup has them.
 - Failures to read, find, fetch or load are forgotten.
 - Which proxies did not answer is forgotten, for the [order of the routes](#failover-between-routes).
+- What an HTTP client remembers of the [routes of its paths](#pooled-connections) is void. It looks each path
+  up again with the next request for it.
 - On Windows WinHTTP gets a new session, without what it had cached in this process. The service that
   it shares with the whole machine is left to notice a change of address itself. What CFNetwork keeps
   on macOS is up to that system.
 
 The call itself reads nothing. It is for all clones of the resolver, for those made from it with
-`with_pac_tls`, and for every `ProxyConnector` that has one of them. For the connector of the process that
+`with_pac_tls`, and for every `ProxyConnector` that has one of them, also in an `HttpConnector`. For the connector of the process that
 is `ProxyConnector::shared().resolver().network_changed()`, which counts for `shared_system()` too.
 
 A lookup that is under way can finish with settings or a script that it already had, and what it does after that
-can be on the new network. Work that began before the call is finished for those who had joined it and
+can be on the new network. Work of the resolver that began before the call is finished for those who had joined it and
 is not kept. So a `SettingsSource::reader` can be called while an earlier call of it has not returned.
 
 These stay as they are: settings and scripts that the application gave, refused logins, a `PacScript` that the application
-holds itself, and [open connections](#pooled-connections) with what an HTTP client remembers of the routes of its paths.
+holds itself, and [open connections](#pooled-connections).
 
 ### Events of a lookup
 
@@ -1039,7 +1041,9 @@ answer: the same list of proxies, in the same order and with the same logins. It
 path up again while a connection is there that can be used for it. So with a steady flow of
 requests to one path a change of the settings, or of what the script says, can stay unnoticed for that path
 for as long as the flow lasts, also while one connection takes the place of another. Whenever a new connection has
-to be opened the route is looked up again, and the last answer counts from then on. A path of more
+to be opened the route is looked up again, and the last answer counts from then on. After
+`Resolver::network_changed` every path is looked up again, and goes on with an open connection only if the answer is
+the one that this was opened with. A path of more
 than 1,024 bytes is looked up for every request.
 
 It is so if the resolver:
@@ -1193,7 +1197,7 @@ neither the proxy nor its settings are at fault:
   out of descriptors or memory. The request for a PAC script failed with an `ErrorKind::Local` of its own, or for
   want of a thread for its TLS. The exception that a script got for a name that could not be looked up for such a reason ended it. Or
   an engine failed by itself: `ScriptFailure::Engine`, a WinHTTP that did not start, or the callback of WinHTTP or CFNetwork
-  that was lost. These are examples, and the source has the failure.
+  that was lost. Or a text could not be copied to or from Core Foundation (`CoreFoundationCopy`). These are examples, and the source has the failure.
 
 No lookup that failed in one of the last two ways is remembered, and the next one tries again. `ProxyLookupFailed` has the
 causes `Capacity` and `Host` for them, at `Warn`. What is not known to be a failure of this host stays
@@ -1235,6 +1239,17 @@ Supports RFC 7616 with `qop=auth` only, UTF-8 charset, and `SHA-256` /
 - The connector caches a Digest nonce with the login and uses it
   preemptively on later tunnels and forwarded requests, incrementing `nc`. One that
   works stays until the proxy rejects it.
+- While no request has succeeded with the challenge that the login has, a tunnel does not begin with that. Another
+  connection got it, and a proxy that binds its nonces to connections can take the answer for a wrong password. The
+  first `CONNECT` goes out without a login then, and the tunnel answers the challenge that it gets, which takes one more
+  request. Tunnels begin with the challenge all the same if their `login_requests` allow no more than one, or
+  once a handshake with that login has come to the end of its `Limits` outside of the exchange of a provider. That is
+  kept with the login for as long as the connector remembers it.
+- RFC 7616 makes a refusal without `stale=true` one of the password. The connector takes it so, unless the same challenge has
+  worked before. So if a proxy breaks the RFC, binds its nonces to connections and leaves out `stale=true`, a password that is
+  right can still be remembered as refused, where an unproven challenge of another connection is answered: by a forwarded
+  request, which cannot answer one itself, by the tunnels that the limits keep from being asked, and by a tunnel whose own
+  challenge was rejected meanwhile. With such a proxy, leave `forward_http()` off. `clear_refusal(&proxy)` lifts the refusal.
 - A tunnel that the proxy challenges answers that challenge, and not one that another connection got
   meanwhile. Only if the login knows that the proxy has rejected the same challenge, and the offer can be from before
   that, does the tunnel use another one that the login knows.
@@ -1253,8 +1268,8 @@ Supports RFC 7616 with `qop=auth` only, UTF-8 charset, and `SHA-256` /
   fall back to Basic. Clearing the entry or [evicting it to make room](#remembered-refusals)
   loses that preference.
 - A `CONNECT` or a forwarded request that waits for its socket goes by what other requests learn of the
-  password meanwhile. If the proxy turns out to want Digest, or has replaced the nonce, the request is made again with the
-  answer to that, as long as nothing of it is out. Later than that, the rest of a Basic login is held back from a proxy
+  password meanwhile. If the proxy turns out to want Digest, or has replaced the nonce, the request is made again as one
+  that begins now would be, as long as nothing of it is out. Later than that, the rest of a Basic login is held back from a proxy
   that wants Digest, and the request fails: a tunnel with `ProxyAuthenticationRequired`, a forwarded request with
   `Transport`, since a part of it is out, and with the refusal among the causes.
 - A forwarded request that meets the first Digest challenge itself is not repeated. Unless

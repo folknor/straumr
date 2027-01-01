@@ -28,7 +28,7 @@ use futures_lite::AsyncRead;
 use futures_lite::future::block_on;
 pub use policy::{AdmissionFailure, ReservedHeader};
 use policy::{RedirectPolicy, RedirectStep, RequestPolicy, Route};
-use pool::{Checkout, Pool, Recalled, RoutePartition, Way};
+use pool::{Checkout, Pool, Question, Recalled, RoutePartition, Way};
 use repeat::repeats;
 use std::{
     collections::HashMap,

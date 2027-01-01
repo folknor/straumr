@@ -453,7 +453,7 @@ struct Asked {
     dials: AtomicUsize,
 }
 impl Connector for Asked {
-    fn router(&self, _: RouteOrigin<'_>) -> Option<&dyn Router> {
+    fn router(&self, _: RouteOrigin<'_>) -> Option<RouteSource<'_>> {
         self.clock.advance(*self.hold.lock().unwrap());
         None
     }

@@ -273,9 +273,11 @@ cfg.addresses.insert("localhost", "127.0.0.1:8080".parse()?)?;
   stream that reaches the origin, or `Forward` with a `ForwardProxy` for a proxy that takes
   requests in absolute form. That one stays with the connection and gives a `ForwardRequest` (and its
   `ForwardExchange`) for each request.
-  If the way to an origin depends on the path of a request, return a `Router` from
-  `Connector::router`. It sees only the origin and path, without a query or fragment. Requests
+  If the way to an origin depends on the path of a request, return a `RouteSource` from
+  `Connector::router`, with a `Router` and the `RouteChanges` of the connector. The router sees only the origin and path, without a query or fragment. Requests
   with the same `RouteId` share their connections, and the client remembers the ids of recent paths.
+  Call `RouteChanges::advance` when the answers are void, as on another network, and the client asks
+  again for each path. Open connections stay, for the paths that are found to go their way.
 
 ## Errors
 

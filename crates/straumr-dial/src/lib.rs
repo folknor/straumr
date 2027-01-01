@@ -65,7 +65,8 @@ driver_items! {
     pub use transport::{
         BeforeWrite, Connect, Connector, Direct, Duplex, ForwardExchange, ForwardProxy, ForwardRequest,
         Hop, InvalidOrigin, Negotiation, OriginHost, OriginPlan, OriginSession, PreparedForward,
-        RouteId, RouteOrigin, RoutePath, RouteRequirement, Routed, Router, Routing,
+        RouteChanges, RouteEpoch, RouteId, RouteOrigin, RoutePath, RouteRequirement, RouteSource, RouteWatch,
+        Routed, Router, Routing,
         Security, Target, Tcp, TlsOffer, Transport, TransportFailure, TransportParts,
         TransportRoute, TunnelParts, UnsentHead, WeakRouteId,
     };

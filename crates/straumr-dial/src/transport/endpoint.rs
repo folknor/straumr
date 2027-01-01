@@ -1,5 +1,7 @@
 //! Immutable origin identities and the narrower inputs used for route lookup.
 use super::*;
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+
 /// URL host views for HTTP, DNS and certificate matching. The wire
 /// authority includes IPv6 brackets and the explicit non-default port.
 /// Only certificate matching removes the DNS root label.
@@ -229,6 +231,94 @@ impl RoutePath {
 /// Resolve an uncached path to a dial bound to its route identity.
 pub trait Router: Send + Sync {
     fn route<'a>(&'a self, path: &'a RoutePath, deadline: &'a Cutoff) -> Routing<'a>;
+}
+
+/// Counts the times at which all that a [`Router`] has answered became void, as when the network
+/// is another one. A client remembers the answers for the paths of recent requests, and asks again
+/// for each path once this has [advanced](Self::advance). Clones have the count in common.
+///
+/// A router whose answers hold for good has one that it never advances.
+#[derive(Clone, Debug, Default)]
+pub struct RouteChanges(Arc<AtomicU64>);
+impl RouteChanges {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// All answers to questions from before this call are void. Connections that are open stay,
+    /// for whichever path is found to go their way.
+    pub fn advance(&self) {
+        self.0.fetch_add(1, SeqCst);
+    }
+    /// How often this has advanced. Whoever keeps something else by it can compare two of them.
+    pub fn count(&self) -> u64 {
+        self.0.load(SeqCst)
+    }
+    /// For whoever keeps answers, and has no say in when they are void.
+    pub fn watch(&self) -> RouteWatch<'_> {
+        RouteWatch(self)
+    }
+}
+
+/// [`RouteChanges`] to look at. Only the connector can have them advance, since more may have to
+/// happen with that than a count.
+#[derive(Clone, Copy, Debug)]
+pub struct RouteWatch<'a>(&'a RouteChanges);
+impl RouteWatch<'_> {
+    /// For a question that is asked from now on. To be taken before the answer is looked for.
+    pub fn epoch(self) -> RouteEpoch {
+        RouteEpoch {
+            changes: self.0.clone(),
+            count: self.0.count(),
+        }
+    }
+}
+
+/// When a question was asked, by the [`RouteChanges`] of those who answer it. Two of them are equal
+/// if they are of clones of one and it has not advanced in between.
+#[derive(Clone, Debug)]
+pub struct RouteEpoch {
+    changes: RouteChanges,
+    count: u64,
+}
+impl RouteEpoch {
+    /// Whether the answer is good for later requests.
+    pub fn holds(&self) -> bool {
+        self.count == self.changes.count()
+    }
+}
+impl PartialEq for RouteEpoch {
+    fn eq(&self, other: &Self) -> bool {
+        self.count == other.count && Arc::ptr_eq(&self.changes.0, &other.changes.0)
+    }
+}
+impl Eq for RouteEpoch {}
+
+/// Who finds the ways to an origin path by path, and what says that the answers are void. See
+/// [`Connector::router`].
+///
+/// Remembered answers go by the changes alone. So a connector that gives clones of one
+/// [`RouteChanges`] for an origin again and again promises that as long as it has not advanced, what
+/// any of the routers beside it has answered is good for all of them.
+#[derive(Clone, Copy)]
+pub struct RouteSource<'a> {
+    router: &'a dyn Router,
+    changes: &'a RouteChanges,
+}
+impl<'a> RouteSource<'a> {
+    /// The connector keeps the changes. New ones for each request would have it asked each time.
+    pub fn new(router: &'a dyn Router, changes: &'a RouteChanges) -> Self {
+        Self { router, changes }
+    }
+    /// Another router, such as one around the first, whose answers become void along with those.
+    pub fn with_router(self, router: &'a dyn Router) -> Self {
+        Self { router, ..self }
+    }
+    pub fn router(self) -> &'a dyn Router {
+        self.router
+    }
+    pub fn changes(self) -> RouteWatch<'a> {
+        self.changes.watch()
+    }
 }
 
 /// A selected route can only dial, never initiate another lookup.

@@ -382,6 +382,59 @@ fn a_script_of_the_system_is_asked_for_each_path() {
     }
 }
 
+/// Each client remembers the way of a path for as long as requests come, and has to forget it with
+/// the resolver. The second client fetches the script with an engine of its own.
+#[cfg(all(feature = "pac", not(windows), not(target_os = "macos")))]
+#[test]
+fn a_change_of_network_reaches_the_paths_that_clients_remember() {
+    use std::io::Write;
+    let (origin, _) = http_origin();
+    let origin = origin.address();
+    let ((old, old_log), (new, new_log)) = (proxy(Rules::default()), proxy(Rules::default()));
+    let script = |proxy: &str| format!("function FindProxyForURL() {{ return 'PROXY {proxy}'; }}");
+    let served = Arc::new(Mutex::new(script(&old.to_string())));
+    let current = Arc::clone(&served);
+    let fetches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let fetched = Arc::clone(&fetches);
+    let server = serve(move |mut s| {
+        head_so_far(&mut s);
+        fetched.fetch_add(1, SeqCst);
+        let body = current.lock().unwrap().clone();
+        let length = body.len();
+        drop(write!(
+            s,
+            "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"
+        ));
+    });
+    let resolver = Resolver::pac_url(&format!("http://{}/proxy.pac", server.address()));
+    let other = resolver.with_pac_tls(TlsPolicy::disabled());
+    let clients = [resolver.clone(), other].map(|r| client(ProxyConnector::new(r)));
+    let send = || {
+        for client in &clients {
+            let request = Request::get(&format!("http://{origin}/page")).unwrap();
+            assert_eq!(client.send(request).unwrap().text().unwrap(), "origin");
+        }
+    };
+    // How often the script was fetched, and the tunnels through each proxy.
+    let seen = || {
+        let tunnels = [&old_log, &new_log].map(|log| log.lock().unwrap().len());
+        (fetches.load(SeqCst), tunnels)
+    };
+    send();
+    assert_eq!(seen(), (2, [2, 0]));
+    // The same answer goes on with the same tunnels.
+    resolver.network_changed();
+    send();
+    assert_eq!(seen(), (4, [2, 0]));
+    *served.lock().unwrap() = script(&new.to_string());
+    send();
+    assert_eq!(seen(), (4, [2, 0]));
+    resolver.network_changed();
+    send();
+    send();
+    assert_eq!(seen(), (6, [2, 2]));
+}
+
 /// Without a script the route is that of the origin, and a connection can be used
 /// again for another path.
 #[test]

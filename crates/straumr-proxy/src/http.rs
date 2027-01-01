@@ -336,12 +336,18 @@ impl Connector for HttpConnector {
         checked.map_err(|e| unstaged_error(ConnectError::before(e)))
     }
     /// Of a script, for plain HTTP alone: it does not see the path of a request with TLS. The
-    /// requests that it gives the same list of proxies share their connections.
-    fn router(&self, origin: straumr_dial::RouteOrigin<'_>) -> Option<&dyn straumr_dial::Router> {
-        self.routes
-            .resolver()
+    /// requests that it gives the same list of proxies share their connections. What a client
+    /// remembers of its answers is void after
+    /// [`Resolver::network_changed`](crate::Resolver::network_changed).
+    fn router(
+        &self,
+        origin: straumr_dial::RouteOrigin<'_>,
+    ) -> Option<straumr_dial::RouteSource<'_>> {
+        let resolver = self.routes.resolver();
+        let changes = resolver.network().of_routes();
+        resolver
             .path_dependent(&origin.url())
-            .then_some(self)
+            .then(|| straumr_dial::RouteSource::new(self, changes))
     }
     /// Every step of `open` ends at the deadline by itself. Ended from outside
     /// it would leave no error to report, nor to say what took so long.

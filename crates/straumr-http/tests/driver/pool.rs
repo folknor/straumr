@@ -276,25 +276,38 @@ fn driver_a_response_outlives_its_client() {
 struct ByPath {
     ways: [RouteId; 2],
     lookups: Arc<AtomicUsize>,
+    changes: RouteChanges,
+    /// Each goes the way of the other.
+    crossed: Arc<AtomicBool>,
+    down: Arc<AtomicBool>,
+    /// The next lookup is overtaken by a change that comes once it has begun.
+    overtaken: Arc<AtomicBool>,
 }
 impl Router for ByPath {
     fn route<'a>(&'a self, origin: &'a RoutePath, _: &'a Cutoff) -> Routing<'a> {
         Box::pin(async move {
             self.lookups.fetch_add(1, Ordering::SeqCst);
             let first = origin.url().path_segments().unwrap().next();
+            if self.overtaken.swap(false, Ordering::SeqCst) {
+                self.changes.advance();
+            }
+            if self.down.load(Ordering::SeqCst) {
+                return Err(ConnectError::new(ConnectReason::Proxy));
+            }
             let way = match first {
                 Some("a") => 0,
                 Some("b") => 1,
                 Some("stuck") => std::future::pending().await,
                 _ => return Err(ConnectError::new(ConnectReason::Proxy)),
             };
+            let way = way ^ usize::from(self.crossed.load(Ordering::SeqCst));
             Ok(Routed::new(self.ways[way].clone(), Arc::new(Tcp)))
         })
     }
 }
 impl Connector for ByPath {
-    fn router(&self, _: RouteOrigin<'_>) -> Option<&dyn Router> {
-        Some(self)
+    fn router(&self, _: RouteOrigin<'_>) -> Option<RouteSource<'_>> {
+        Some(RouteSource::new(self, &self.changes))
     }
     fn connect(&self, _: Target) -> Connect<'_> {
         unreachable!("the way is known")
@@ -351,6 +364,36 @@ fn driver_shares_connections_between_paths_that_go_the_same_way() {
     assert_eq!(late.kind(), ErrorKind::ConnectTimeout);
     assert_eq!(late.connect_stage(), Some(ConnectStage::Connector));
     assert_eq!(send("a/1").unwrap(), "0");
+
+    // Nothing is asked before a change is told. The open connections stay for whoever goes their way.
+    let lookups = || ways.lookups.load(Ordering::SeqCst);
+    let before = lookups();
+    ways.crossed.store(true, Ordering::SeqCst);
+    assert_eq!(send("a/1").unwrap(), "0");
+    assert_eq!(lookups(), before);
+    ways.changes.advance();
+    for (path, connection, more) in [
+        ("a/1", "1", 1),
+        ("b/1", "0", 2),
+        ("a/1", "1", 2),
+        ("b/1", "0", 2),
+    ] {
+        assert_eq!(send(path).unwrap(), connection, "{path}");
+        assert_eq!(lookups(), before + more, "{path}");
+    }
+    // What was known before is no answer where the connector has none.
+    ways.changes.advance();
+    ways.down.store(true, Ordering::SeqCst);
+    assert_eq!(send("a/1").unwrap_err().kind(), ErrorKind::Proxy);
+    ways.down.store(false, Ordering::SeqCst);
+    assert_eq!(send("a/1").unwrap(), "1");
+    // An answer from before a change is for the one who asked.
+    ways.overtaken.store(true, Ordering::SeqCst);
+    let before = lookups();
+    for more in [1, 2, 2] {
+        assert_eq!(send("a/3").unwrap(), "1");
+        assert_eq!(lookups(), before + more);
+    }
     assert_eq!(connections.load(Ordering::SeqCst), 2);
     drop(client);
 }

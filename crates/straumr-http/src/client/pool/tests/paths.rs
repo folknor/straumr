@@ -1,4 +1,5 @@
 use super::*;
+use straumr_dial::RouteChanges;
 
 /// What a client does with the route of a path, on connections without a peer.
 struct Ways {
@@ -8,6 +9,7 @@ struct Ways {
     cfg: Config,
     clock: Arc<straumr_test_support::HandClock>,
     end: Cutoff,
+    changes: RouteChanges,
 }
 impl Ways {
     fn new(cfg: Config) -> Self {
@@ -19,13 +21,25 @@ impl Ways {
             end: Cutoff::after(clock.handle(), straumr_base::time::Timeout::Off),
             clock,
             cfg,
+            changes: RouteChanges::new(),
+        }
+    }
+    fn question(&self, path: &str) -> Question<'_> {
+        Question {
+            path: path.into(),
+            changes: self.changes.watch(),
         }
     }
     fn recall(&self, path: &str, after: Option<Stamp>) -> Recalled {
         let (key, home, end) = (&self.key, &self.home, &self.end);
-        let recalled = self
-            .pool
-            .recall(key, HttpProtocol::Http1, path.into(), home, after, end);
+        let recalled = self.pool.recall(
+            key,
+            HttpProtocol::Http1,
+            self.question(path),
+            home,
+            after,
+            end,
+        );
         recalled.unwrap()
     }
     fn ask(&self, path: &str) -> Asked {
@@ -62,6 +76,11 @@ impl Ways {
         let settings = settings(&self.cfg);
         drop(ticket.connected(transport, &settings, self.end.clock()));
     }
+    /// Also if nobody has the way any more.
+    fn has(&self, path: &str) -> bool {
+        let key = (self.home.id(), path.into());
+        self.pool.lock()[&self.key].paths.contains_key(&key)
+    }
     fn known_way(&self, path: &str) -> Option<RouteId> {
         let origins = self.pool.lock();
         let known = origins
@@ -92,7 +111,7 @@ async fn a_departed_http1_fallback_allows_a_shared_dial() {
             .recall(
                 &ways.key,
                 HttpProtocol::Http2,
-                "/a".into(),
+                ways.question("/a"),
                 &ways.home,
                 None,
                 &ways.end
@@ -304,6 +323,79 @@ async fn a_route_is_remembered_from_its_last_use() {
     assert!(!ways.is_known("/a"));
     ways.learn(ways.ask("/a"), &way);
     assert!(ways.is_known("/a"));
+}
+
+/// The connection stays for whoever is found to go its way.
+#[tokio::test]
+async fn a_change_has_every_path_asked_for_again() {
+    let mut ways = Ways::new(Config::default());
+    let [one, two] = two_ways();
+    let asked = ways.ask("/a");
+    ways.open(&one).await;
+    ways.learn(asked, &one);
+    ways.learn(ways.ask("/b"), &one);
+    ways.changes.advance();
+    assert!(!ways.is_known("/a") && !ways.is_known("/b"));
+    ways.learn(ways.ask("/a"), &one);
+    assert!(ways.is_known("/a"), "on the same connection");
+    ways.learn(ways.ask("/b"), &two);
+    assert!(!ways.is_known("/b"));
+    assert_eq!(ways.pool.lock()[&ways.key].connections.len(), 1);
+    // Nor is the answer of one connector good for another, however often that has changed.
+    ways.changes = RouteChanges::new();
+    ways.changes.advance();
+    assert!(!ways.is_known("/a"));
+}
+
+/// It is not kept, and does nothing to what is known since.
+#[tokio::test]
+async fn an_answer_that_a_change_has_overtaken_is_not_kept() {
+    let ways = Ways::new(Config::default());
+    let [old, new] = two_ways();
+    let [first, second, gone, late] = ["/a", "/b", "/c", "/late"].map(|path| ways.ask(path));
+    ways.open(&new).await;
+    ways.changes.advance();
+    let unseen = ways.ask("/unseen");
+    ways.learn(first, &old);
+    assert!(!ways.has("/a"));
+    ways.learn(ways.ask("/b"), &new);
+    for i in 1..KNOWN_PATHS {
+        ways.learn(ways.ask(&format!("/{i}")), &new);
+    }
+    ways.learn(second, &old);
+    // As of a request that has no more time, and as of one whose origin is gone.
+    let now = ways.clock.time();
+    ways.pool
+        .hear(&ways.key, &Chosen(old.clone()), Some(late), now);
+    ways.pool
+        .hear(&key("gone.test"), &Chosen(old), Some(gone), now);
+    assert!(!ways.has("/late"));
+    assert!(ways.is_known("/b") && ways.is_known("/1"));
+    assert_eq!(ways.pool.lock()[&ways.key].paths.len(), KNOWN_PATHS);
+    ways.learn(unseen, &new);
+    assert!(ways.is_known("/unseen"));
+}
+
+/// Also where answers by other changes came in between and are void since.
+#[tokio::test]
+async fn an_entry_that_is_forgotten_stands_for_all_that_it_replaced() {
+    let mut ways = Ways::new(Config::default());
+    let [one, two] = two_ways();
+    let (first, second) = (ways.ask("/a"), ways.ask("/a"));
+    ways.open(&one).await;
+    ways.learn(second, &two);
+    let changes = std::mem::take(&mut ways.changes);
+    ways.learn(ways.ask("/a"), &two);
+    for i in 1..KNOWN_PATHS {
+        ways.learn(ways.ask(&format!("/{i}")), &two);
+    }
+    assert!(ways.has("/a"));
+    ways.changes.advance();
+    ways.changes = changes;
+    ways.learn(ways.ask("/last"), &two);
+    assert!(!ways.has("/a"));
+    ways.learn(first, &one);
+    assert!(!ways.has("/a"));
 }
 
 /// A different source cannot date a remembered route, even for the same home.

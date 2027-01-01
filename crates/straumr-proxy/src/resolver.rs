@@ -245,8 +245,9 @@ impl Resolver {
     ///
     /// From then on the settings of the system are read again, scripts are searched for, fetched
     /// and loaded again and ask for their names again, failures of all this are forgotten, and so
-    /// is which proxies did not answer. On Windows WinHTTP gets a new session, without what it had
-    /// kept in this process. This is for every clone, for what
+    /// is which proxies did not answer. An HTTP client with an
+    /// `HttpConnector` of this resolver looks up each path again of which it remembers the route.
+    /// On Windows WinHTTP gets a new session, without what it had kept in this process. This is for every clone, for what
     /// `with_pac_tls` makes, and for each [`ProxyConnector`](crate::ProxyConnector) with one of
     /// them. It is there on every platform and with any features, and does nothing where nothing
     /// is kept. Nothing is read before the next lookup.

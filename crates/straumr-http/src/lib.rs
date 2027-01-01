@@ -109,7 +109,8 @@ driver_items! {
     pub use http::{self, HeaderMap, Method, StatusCode};
     use straumr_dial::{
         BeforeWrite, Connector, Direct, Duplex, ForwardExchange, ForwardProxy, ForwardRequest,
-        InvalidOrigin, OriginHost, PreparedForward, HttpProtocol, RouteId, RouteRequirement,
+        InvalidOrigin, OriginHost, PreparedForward, HttpProtocol, RouteEpoch, RouteId,
+        RouteRequirement, RouteWatch,
         Security, Target, Tcp, Transport, TransportRoute, UnsentHead, WeakRouteId,
     };
     pub use url::Url;

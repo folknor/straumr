@@ -80,10 +80,13 @@ impl Client {
         if let Some(routing) = routing {
             call.stage = Some(ConnectStage::Pool);
             let view = host.route_path();
-            let path = view.url().path().into();
+            let question = Question {
+                path: view.url().path().into(),
+                changes: routing.changes(),
+            };
             let recalled = self
                 .pool
-                .recall(&origin, preferred, path, home, after, &deadline);
+                .recall(&origin, preferred, question, home, after, &deadline);
             let asked = match in_time(total, &deadline, recalled)? {
                 Recalled::Reused(place) => {
                     call.stage = None;
@@ -97,7 +100,7 @@ impl Client {
             call.stage = Some(ConnectStage::Connector);
             let routed = home
                 .run(async {
-                    held_to(&deadline, routing.route(&view, &deadline))
+                    held_to(&deadline, routing.router().route(&view, &deadline))
                         .await
                         .map_err(Error::from)
                 })
