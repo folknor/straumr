@@ -361,8 +361,11 @@ straumr-crypto: AlgorithmIdentifier::from_der DerElement::from_der
 straumr-crypto: CurveId::from_ec_parameters_der
 straumr-crypto/src/ec/parameters.rs
 
+= ssh_key_file: unlocked
+straumr-crypto: bcrypt_pbkdf PemLabel::decode_secret_document
+
 = keys: signature
-straumr-crypto: EcdsaSignature::from_der
+straumr-crypto: EcdsaSignature::from_der EcdsaSignature::from_components
 
 = keys: point
 straumr-crypto: EcPublicKey::from_sec1 EcPublicKey::from_uncompressed_sec1 EcdhPublicKey::from_uncompressed_sec1

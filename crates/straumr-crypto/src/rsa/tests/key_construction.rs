@@ -474,3 +474,28 @@ fn keygen_roundtrip_rsa2048() {
     assert_ne!(c, m);
     assert_eq!(raw_private(&[0x5a; 16], &key, &c).unwrap(), m);
 }
+
+#[test]
+fn openssh_checks_the_coefficient_and_derives_both_exponents() {
+    let parts = crt_parts(&rsa_test_key_a());
+    let import = |[n, e, d, p, q, _, _, iqmp]: [BoxedUint; 8]| {
+        RsaPrivateKey::from_openssh_components(
+            PrivateComponents {
+                n,
+                e,
+                d: d.into_secret(),
+                factors: Factors {
+                    p: p.into_secret(),
+                    q: q.into_secret(),
+                    others: vec![],
+                },
+            },
+            iqmp.into_secret(),
+            ModulusSizes::SUPPORTED,
+        )
+    };
+    assert_eq!(crt_parts(&import(parts.clone()).unwrap()), parts);
+    let mut bad = parts;
+    bad[7] = BoxedUint::from_u64(0);
+    assert!(matches!(import(bad), Err(Error::InvalidKey(_))));
+}

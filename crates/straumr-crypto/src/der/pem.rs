@@ -57,6 +57,28 @@ labels! {
     EcParameters "EC PARAMETERS",
 }
 
+impl PemLabel {
+    /// A single secret document with no surrounding text. Require exact
+    /// boundary lines and nonempty Base64 lines, with LF or CRLF. As in
+    /// [pem_decode_secret], the decoded bytes stay in wiping storage.
+    pub fn decode_secret_document(self, text: &str) -> Result<SecretBytes, Error> {
+        let mut lines = text.lines();
+        let boundary = |line: Option<&str>, marker: &str| {
+            line.and_then(|s| s.strip_prefix(marker))
+                .and_then(|s| s.strip_suffix(DASHES))
+                == Some(self.as_str())
+        };
+        if !boundary(lines.next(), BEGIN)
+            || !boundary(lines.next_back(), END)
+            || lines.clone().next().is_none()
+            || lines.any(|s| s.is_empty() || s.contains(whitespace) || s.contains('-'))
+        {
+            return Err(PemError::Boundary.into());
+        }
+        pem_decode_secret(text, self)
+    }
+}
+
 impl AsRef<str> for PemLabel {
     fn as_ref(&self) -> &str {
         self.as_str()

@@ -45,6 +45,7 @@ pub struct SuppliedCrt {
 pub(super) enum CrtInput {
     Generated,
     Check(SuppliedCrt),
+    OpenSsh(SecretInt),
 }
 
 /// The two numbers of a public key that have had their checks, and the size that was found.
@@ -392,6 +393,26 @@ impl RsaPrivateKey {
         Self::assemble(public, d, factors, CrtInput::Check(crt))
     }
 
+    /// OpenSSH supplies only q⁻¹ mod p of the CRT fields. Derive both
+    /// exponents and check that coefficient under the same validation
+    /// rules as [Self::from_crt_components]. Exactly two factors are allowed.
+    pub fn from_openssh_components(
+        parts: PrivateComponents,
+        iqmp: SecretInt,
+        sizes: ModulusSizes,
+    ) -> Result<Self, Error> {
+        let PrivateComponents { n, e, d, factors } = parts;
+        if !factors.others.is_empty() {
+            return Err(Error::InvalidKey(super::KeyFault::CrtMismatch));
+        }
+        Self::assemble(
+            CheckedPublicParts::new(n, e, sizes)?,
+            d,
+            factors,
+            CrtInput::OpenSsh(iqmp),
+        )
+    }
+
     // Tiny moduli and e = 1 are useful only to exercise the arithmetic.
     #[cfg(test)]
     pub(super) fn test_key(
@@ -438,19 +459,27 @@ impl RsaPrivateKey {
         validate_private_exponent(&parts.n, d.arithmetic())?;
         validate_private_components(&parts.n, &all)?;
         let crt = derive_crt(factors, &parts.e, &d)?;
-        if let CrtInput::Check(s) = input {
-            if s.others.len() != crt.others.len() {
-                return Err(Error::InvalidKey(super::KeyFault::CrtMismatch));
+        match input {
+            CrtInput::Generated => {}
+            CrtInput::OpenSsh(iqmp) => {
+                if !crt.qinv.integer().ct_eq(iqmp.arithmetic()).declassify() {
+                    return Err(Error::InvalidKey(super::KeyFault::CrtMismatch));
+                }
             }
-            let mut ok = crt.p.power.exponent().ct_eq(&s.dp)
-                & crt.q.power.exponent().ct_eq(&s.dq)
-                & crt.qinv.integer().ct_eq(s.qinv.arithmetic());
-            for (a, b) in crt.others.iter().zip(&s.others) {
-                ok &= a.factor.power.exponent().ct_eq(&b.exponent)
-                    & a.t.integer().ct_eq(b.coefficient.arithmetic());
-            }
-            if !ok.declassify() {
-                return Err(Error::InvalidKey(super::KeyFault::CrtMismatch));
+            CrtInput::Check(s) => {
+                if s.others.len() != crt.others.len() {
+                    return Err(Error::InvalidKey(super::KeyFault::CrtMismatch));
+                }
+                let mut ok = crt.p.power.exponent().ct_eq(&s.dp)
+                    & crt.q.power.exponent().ct_eq(&s.dq)
+                    & crt.qinv.integer().ct_eq(s.qinv.arithmetic());
+                for (a, b) in crt.others.iter().zip(&s.others) {
+                    ok &= a.factor.power.exponent().ct_eq(&b.exponent)
+                        & a.t.integer().ct_eq(b.coefficient.arithmetic());
+                }
+                if !ok.declassify() {
+                    return Err(Error::InvalidKey(super::KeyFault::CrtMismatch));
+                }
             }
         }
         let public = RsaPublicKey::from_checked_components(parts);

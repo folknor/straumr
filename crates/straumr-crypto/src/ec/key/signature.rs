@@ -5,7 +5,7 @@ impl EcdsaSignature {
     /// Encodes the signature as a DER `Ecdsa-Sig-Value`.
     pub fn to_der(&self) -> Vec<u8> {
         use crate::der::{encode_integer, encode_sequence};
-        encode_sequence(&self.halves().map(|half| encode_integer(&half)).concat())
+        encode_sequence(&self.components().map(|half| encode_integer(&half)).concat())
     }
 
     /// Decodes a strict DER signature with both components in `[1, n-1]`,

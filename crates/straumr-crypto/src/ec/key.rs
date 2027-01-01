@@ -222,7 +222,9 @@ impl EcdsaPrivateKey {
 }
 
 impl EcdsaSignature {
-    pub(super) fn from_components(
+    /// Unsigned big-endian r and s, each in 1..n. Leading zeros are
+    /// immaterial here. A wire decoder must check its own canonical form.
+    pub fn from_components(
         curve: CurveId,
         r: &[u8],
         s: &[u8],
@@ -232,7 +234,7 @@ impl EcdsaSignature {
     }
 
     /// Both halves, big-endian and as wide as the order.
-    fn halves(&self) -> [Vec<u8>; 2] {
+    pub fn components(&self) -> [Vec<u8>; 2] {
         on_curve!(with SignatureOn(&self.0), |sig| sig.halves())
     }
 }
@@ -241,19 +243,19 @@ impl EcdsaSignature {
 impl EcdsaSignature {
     /// The fixed-width big-endian encoding of the first component.
     pub fn r_bytes(&self) -> Vec<u8> {
-        let [r, _] = self.halves();
+        let [r, _] = self.components();
         r
     }
 
     /// The fixed-width big-endian encoding of the second component.
     pub fn s_bytes(&self) -> Vec<u8> {
-        let [_, s] = self.halves();
+        let [_, s] = self.components();
         s
     }
 
     /// The fixed `r ‖ s` encoding, with each half as wide as the curve order.
     pub fn to_bytes(&self) -> Vec<u8> {
-        let [mut out, s] = self.halves();
+        let [mut out, s] = self.components();
         out.extend_from_slice(&s);
         out
     }

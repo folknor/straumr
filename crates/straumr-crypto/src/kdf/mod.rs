@@ -1,5 +1,7 @@
 //! HKDF and password-based PKCS#8 key derivation.
 
+mod bcrypt;
+pub use bcrypt::bcrypt_pbkdf;
 mod hkdf;
 mod pbkdf2;
 
