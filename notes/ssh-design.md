@@ -2,7 +2,7 @@
 
 State of 2027-01-01, for straumr#251. The owner has decided the questions at the end. Two reviews are worked in. Both are attached to the ticket, and what they say of our code was not checked again.
 It rests on `ssh.md` and on six reports of Codex readers, which are attached to straumr#251 and hold the field-level detail,
-the RFC sections and the places in other people's code. Nothing was built or run. Where the readers disagreed, this says
+the RFC sections and the places in other people's code. The initial reports predate the contract crate. Where the readers disagreed, this says
 which way it goes and why.
 
 ## What it is
@@ -23,17 +23,77 @@ signatures, DSA, finite-field key exchange, GSSAPI, login by host, keyboard-inte
 | Layer | What it does |
 |---|---|
 | straumr-crypto | gets a context for ML-DSA, the composite of ML-DSA-87 with P-384, and AES-CTR with bcrypt-pbkdf for key files. No Ed25519 |
-| **straumr-ssh** | the core without I/O or clock, and thin blocking and Tokio drivers over any connected stream |
+| **straumr-ssh** | the core without I/O or clock, and thin blocking and Tokio drivers over a connected duplex transport |
 | straumr-sftp | its protocol, transfers and local files as today, over the new stream |
 
 straumr-ssh depends on base, crypto, diagnostics and, for the drivers, host. It takes a **connected socket**. Dialling is not in
 it, since straumr-dial brings TLS with it: the application connects, and says by name which server it means.
 
-Any `Read` and `Write` is not enough for the blocking driver. Either call can block for good, and then nobody reads while a write
-waits, and no deadline holds. By the second review straumr-host has the parts, and the blocking pump of straumr-ws is the closest
-model: a connected `TimedSocket` as the ordinary way in, and a driver over `BoundedIo` where its promises hold. A stream without bounds is
-refused. Both drivers share one pump. Open for step 1: how a signer wakes it, which clock a deadline belongs to (with brief 21 of
-`hygiene.md`), and who renews keys or notices a deadline while the application makes no call.
+## Driving and waiting
+
+The application owns progress. Both drivers run one pump on calls, including an explicit maintenance call
+that services the connection until progress or the caller's deadline. No worker, runtime task or automatic
+renewal while nobody calls. Expose the earliest wake to callers that park a connection. Advance time on
+entry, before new work and after a wait. An overdue renewal starts before new application output, even
+on the first call after a long pause. Its timeout starts when renewal begins. An exchange already under
+way can expire while parked. A caller that needs uninterrupted service must keep driving.
+
+- `wait::Blocking::tcp` takes a connected `TimedSocket` with `BlockingClock::system()`. The generic entry
+  pairs `BoundedIo` with a `BlockingClock` that progresses with it. Check `bounded()` at admission and
+  again via `for_call` for each read, write and flush. A false promise cannot be policed by a thread
+  inside the call. Use the returned hard write bound in the persistent host `Operation`. Leave projection
+  to transport waits. A direct timed socket deadline must be on system time.
+- Try writes and flushes without waiting while input needs service. On backpressure try reading immediately,
+  then use host exchange and its two-way wait where available. Wait only after neither side moved.
+  Tokio polls both directions with the current task context and arms the same earliest timer. Bound each
+  turn and reschedule if work remains. No pending poll retains a borrowed write offer.
+- `Deadlines::next` checks every finite end against the supplied reading, including later ends. Take the
+  earliest of connection setup, current phase, renewal, SFTP operation and signer retry. Absent means
+  `Deadline::Never`. A foreign timeline fails before I/O. The driver owns one clock and its alarm.
+  The core gets nondecreasing readings on that timeline. Never restart a budget on wake, rekey or retry.
+- Start a signer once per attempt, then resume immediately. `SignOp::resume` registers the latest waker
+  before returning pending. Only `SignProgress::Pending` gives the operation back. Async uses that waker. Blocking passes a no-op waker and schedules a retry
+  within 10 ms of each pending result, since socket readiness alone misses signer completion. Check that
+  absolute retry even on a busy socket. Clear it on completion or cancellation. A signer must progress
+  independently of a blocked caller. Keep the operation across rekey, defer sending until allowed and
+  verify the answer locally. No out-of-band completion slot that a stale response could fill.
+  Refusal or failure ends login. On timeout, cancellation or disconnect drop the operation.
+
+## Replacing SshConfig
+
+The application supplies a connected transport and `settings::Settings<HostTrust, Identity>`. These
+parameters name the concrete frozen store and identity once built. The client entry accepts only those
+types. No custom trust implementation, command template, implicit migration or fallback.
+
+| Current field | Replacement |
+|---|---|
+| host | `Server.host`, the intended name supplied separately from routing. Normalize once in trust before use |
+| port | `Server.port`, nonzero, supply 22 for an omitted port |
+| user | One required nonempty UTF-8 `Login` user, today's effective `remote_user()` including the password variant. No local user lookup |
+| auth | Explicit ordered plan below |
+| known_hosts | Application reads bytes and imports them in full before freeze, or pins directly. No default files |
+| host_key_policy | Strict only. AcceptNew has no equivalent and no file is updated |
+| config | Isolation always. User and File go away. Application supplies any routing, trust and identity choices itself |
+| extra_env | No inheritance or agent discovery |
+| environment | No child environment |
+| base | Application resolves its own paths |
+| working_directory | No directory change |
+| program | No executable selection |
+| options | No pass-through. Supply additional IdentityFile keys explicitly in order and establish proxies before handoff |
+
+`Auth::Default` needs an explicit replacement. An empty plan fails. Only an explicit `NoCredentials`
+requests that method. Each credential consumes one of six slots, including that one. Reject an overlong
+plan instead of truncating. Password becomes one `Credential::Password` with the chosen user. For Key the
+application reads and decodes the named key first, supplying a local `Passphrase` if needed. A helper path
+has no meaning for either answer. The application obtains the secret or supplies a signer. Password text and
+passphrase bytes have separate wiping owners. Drop askpass line and environment restrictions. Check the
+complete encoded request against packet limits before signing or queuing.
+
+Keep `SessionOptions` transfer and listing settings and entropy. One session clock drives SSH and SFTP.
+Connect timeout runs from connected handoff through SFTP VERSION, including login and subsystem startup.
+The application owns the earlier dial budget. Idle and shutdown keep their SFTP meanings. Use last_words_timeout
+to bound the final wait for exit information and stderr within shutdown. Cancellation stops new offers,
+resolves the outstanding write and drops any pending signature before reporting delivery.
 
 ## Connection
 
@@ -156,12 +216,12 @@ No P-256 and no Ed25519, alone or in a composite. nas is reached by its RSA key 
 ## Login
 
 ```rust
-struct Login { user: User, attempts: Vec<Credential>, limits: LoginLimits }
+struct Login<I> { user: String, attempts: Vec<Credential<I>> }
 
-enum Credential {
+enum Credential<I> {
     NoCredentials,   // the server knows the user by other means
     Password(Password),
-    PublicKey(Identity),
+    PublicKey(I),
 }
 ```
 
@@ -202,7 +262,7 @@ One `session` channel, one request for `sftp`, and data only after the server ag
 - **Before a write**, the driver has to know which of the SFTP bytes could become readable for the server by it. Those are the bytes of each
   packet whose end, tag included, lies within what is offered to the socket. They may have arrived from then on, also if the write never
   returns. "Written whole" afterwards would be too late.
-- **After a write**, only the packets that the count covers are settled. One write can finish several, or none.
+- **After a write**, only the packets that the count covers are settled. One write finishes at most one packet.
 - **On reading**, each piece of SFTP data carries the mark of the read that brought the first byte of its packet, through decryption and
   buffers. Else an answer that came before a request was sent could pass for the answer to it.
 
@@ -212,11 +272,25 @@ One `session` channel, one request for `sftp`, and data only after the server ag
 - It shows **one finished packet at a time**, with the bytes still to be written and the number of SFTP bytes that are complete at its end. A control
   packet has none. The packet stays as it is until it is written.
 
-The adapter offers that number if the write would reach the end of the tag, and nothing otherwise. It settles it if the write did reach the end.
+`Accepted::Queued` advances Link consumption once. Blocked consumes nothing. Keep one owned
+`Outgoing` in the core. The adapter calls `offer(cap)` and publishes `Offer::possible()` to OutputLog
+before writing exactly `Offer::wire()`. Settle the log with the return of `Offer::settle(actual)`,
+including zero for a known no-write. Dropping an unresolved offer or returning an impossible count
+seals the packet. Call `lose` on the log in either case, including unwind. Freeze with
+`end_logged_output` before reporting failure. A retry is a fresh offer on the same immutable suffix.
+Preserve stop_output, look_ahead and take_end, draining received replies before terminal failure.
+
+Take `OutputLog::arrival` at the raw read. Give each packet a `PacketMark` from the first nonempty
+piece, even if the header spans reads. A shared read can start several packets. After authentication,
+`data` carries that mark to the channel. Consume only the prefix accepted into SFTP storage, retaining
+the suffix and its mark ahead of later data. Return credit only for that prefix. Session still judges a
+fragmented SFTP reply by its own first byte. Raw EOF is announced once after buffered input, never as
+channel EOF. Truncation is terminal. When input stalls retain the unconsumed marked suffix and report
+what must move (output, channel consumption or signer) before asking for more input.
 
 ```rust
 impl<M: Clone> Client<M> {
-    pub fn input(&mut self, wire: &[u8], mark: M) -> Result<usize>;
+    pub fn input(&mut self, wire: Marked<'_, M>) -> Result<usize>;
     pub fn input_ended(&mut self) -> Result<()>;          // the socket, not the channel
     pub fn advance(&mut self, now: Reading) -> Result<()>;
     pub fn next_deadline(&self) -> Deadline;
@@ -224,8 +298,7 @@ impl<M: Clone> Client<M> {
     pub fn event(&mut self) -> Result<Option<Event<'_, M>>>;
     pub fn consume_data(&mut self, bytes: usize) -> Result<()>;  // also a part. Gives back that much credit
     pub fn send(&mut self, data: &[u8]) -> Result<Accepted>;     // queued, no more
-    pub fn packet(&self) -> Option<Outgoing<'_>>;         // wire bytes left, and SFTP bytes complete at the end
-    pub fn written(&mut self, wire: usize) -> Result<()>;
+    pub fn offer(&mut self, cap: NonZeroUsize) -> Result<Option<Offer<'_>>>;
     pub fn send_eof(&mut self) -> Result<()>;
     pub fn close(&mut self) -> Result<()>;
 }
@@ -237,7 +310,10 @@ counts as early. So the mark is taken at the read and never again. New keys, err
 `Sftp::from_command` and `Sftp::from_io` both go. Tests and benches put a peer behind straumr-sftp through an internal entry. Integration
 tests, family tests and benches are crates of their own, so `pub(crate)` does not reach them, and a hidden public function would still be
 published. So it stands behind a build setting of this repository, as `straumr_probe` does, and a test shows that an ordinary build lacks it.
-It bypasses SSH as a whole, and never the trust inside of it.
+It bypasses SSH as a whole, and never the trust inside of it. Brief 10 owns `test_peer::{blocking, tokio}` under `straumr_sftp_peer`. It must let a
+controlled peer drive both drivers with SessionOptions, fragment and defer replies, stall, short-write,
+lose output and close independently. The SSH adapter needs the same Link and ledger semantics under
+test, with no alternate verification switch or test constructor in SSH.
 
 **What goes from straumr-sftp**: `ssh.rs`, `ssh/`, `process.rs`, `process/`, `driver/blocking/pipes.rs`, `driver/tokio/{child,stderr}.rs`, and the
 parts of the drivers, settings, errors and events that describe a process. The protocol, the session, transfers, the ledger and local files
@@ -247,16 +323,27 @@ stay. The channels report has the list file by file.
 
 | | Limit |
 |---|---|
-| Identification line | 255 bytes. Before it at most 64 KiB in 1,023 lines |
-| Packet | 256 KiB, checked before memory is taken |
+| Identification line | 255 bytes. Before it at most 64 KiB in 1,023 lines of at most 8 KiB each. Include terminators |
+| Packet | packet_length through 256 KiB before allocation, plus four length bytes and up to 16 tag bytes |
 | Waiting control replies | 32, and 64 KiB in all |
 | Server's error output | 16 KiB kept |
-| Login | six attempts |
+| Login | six attempts, 16 KiB of banners in total, signing input at most 256 KiB plus the 36-byte encoded session ID |
+| Channel | 2 MiB shared receive credit, 32 KiB data per packet, one wire packet per direction |
+| Phase deadlines | 30 s handshake through service acceptance, 60 s login through subsystem success, 30 s per renewal |
 | Open at once | one signature, one exchange, one channel |
 
-All are in one place, with deadlines for the handshake, the login and a renewal of keys.
+Keep the numbers in straumr-ssh/src/limits.rs. The phase caps bound a silent peer even without
+an outer timeout. Login allows extra time for device interaction. Renewal replaces the key-age wake
+while in progress. Rekey never extends a phase. Bound the retained banner bytes even when ignored.
+Coalesce window adjustments and keep close and credit state separate from the reply queue.
 
 ## Tests
+
+Use the version 1 recorder and Inputs in devtools/live/README.md, including the clock schedule,
+entropy seed and signer fixture. Record committed slices only. Preserve byte order across fragmentation.
+Use the same packetization for both drivers, one data packet per accepted prefix up to credit and
+the packet cap. Replay through the core with explicit read marks, including EOF only when recorded.
+A replay stream alone has no blocking wait contract. Require finish even for expected refusals.
 
 The conformance report lists 68 requirements with the section and the test for each. That table is the plan.
 
@@ -286,10 +373,10 @@ GCM and P-384 is needed before step 3 is done.
 
 ## Order of work
 
-Each step is done when its tests pass, and not before.
+Step 1 is the contract in crates/straumr-ssh and above. Keep the crate unpublished through
+construction and in all four workspace sweeps. Switch to the published library lanes with the
+family integration. Remaining steps keep their numbers. Each is done when its tests pass.
 
-1. **Contracts, on paper and as types**: the stream that the blocking driver takes, the mark and the packet, how a signer wakes the
-   connection, the limits, the internal entry for tests, and how today's `SshConfig` maps to the new settings.
 2. Side by side: wire types and identification, the trust store with `known_hosts` and the key inside a revoked certificate, the key file decoder, and the
    recorder with its fixed entropy, clock and signer. Each parser comes with its fuzz target. In straumr-crypto: AES-CTR, bcrypt-pbkdf, the two
    parts of an ECDSA signature as numbers, and RSA keys from the fields of OpenSSH's file, which lacks two that ours asks for.
@@ -325,6 +412,4 @@ straumr-sftp, host, the family tests, the fuzzers, benches, manifests, the gate 
 ## Not settled
 
 - The licences of some test files, which are not those of the projects around them.
-- How straumr-sftp maps today's `SshConfig` to the new settings, field by field. Step 1.
-- Which trait the blocking driver's stream has. Step 1.
 - Servers other than OpenSSH. None is known that straumr has to reach.
