@@ -8,7 +8,7 @@ SUPPORT = "crates/straumr-test-base/src/settings.rs"
 MACHINE = "crates/straumr-test-support/src/machine.rs"
 CPU = "crates/straumr-crypto/src/cpu/process.rs"
 CPU_MACHINE = "crates/straumr-crypto/src/cpu/process/machine.rs"
-WS = "crates/straumr-ws/tests/support/test_env.rs"
+WS = "crates/straumr-test-ws/src/test_env.rs"
 WAIT = "crates/straumr-test-wait/src/patience.rs"
 
 INPUTS = {
