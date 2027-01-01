@@ -11,7 +11,7 @@ use straumr_crypto::{
     der::{Reader, encode_integer, encode_octet_string, encode_sequence, encode_tlv},
     hash::Sha256,
     keys::AnyPublicKey,
-    mldsa::{ParameterSet, PrivateKey, PublicKey},
+    mldsa::{ParameterSet, PrivateKey, PublicKey, Signature},
 };
 use straumr_fuzz_engine::{Marks, Seed, Target};
 use straumr_pki::{RootCertStore, x509::Certificate};
@@ -40,8 +40,8 @@ pub(super) const TARGETS: &[Target] = &[
         words: &[],
         seeds: || {
             vec![
-                Seed::new("whole", [2], &["verified"]),
-                Seed::new("another byte", [2, 0, 0, 1], &[]),
+                Seed::new("whole", [2], &["read", "verified"]),
+                Seed::new("another byte", [2, 0, 0, 1], &["read"]),
             ]
         },
         mutate: None,
@@ -190,12 +190,15 @@ fn keys(data: &[u8], marks: &mut Marks) {
 fn signature(data: &[u8], marks: &mut Marks) {
     let (fixture, _, edits) = select(data);
     let key = fixture.key.public_key();
+    let set = key.parameter_set();
     for input in [data, &edited(&fixture.signature, edits)] {
-        if key
-            .verify(b"m", straumr_crypto::signature::Signature(input))
-            .is_ok()
-        {
-            assert_eq!(input.len(), key.parameter_set().signature_len());
+        let Ok(read) = Signature::from_bytes(set, input) else {
+            continue;
+        };
+        // Whether it is right or wrong, it has one encoding.
+        assert_eq!((read.parameter_set(), read.as_bytes()), (set, input));
+        marks.reached("read");
+        if key.verify(b"m", &read).is_ok() {
             marks.reached("verified");
         }
     }

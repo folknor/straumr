@@ -51,7 +51,7 @@ fn fixture_generator_rejects_tiny_modulus() {
         crate::rsa::fixtures::generate_fixture(2, BoxedUint::from_u64(65537), &mut r).err(),
         Some(crate::rsa::GenerationError::ModulusBits {
             bits: 2,
-            policy: RsaPolicy::LEGACY
+            allowed: ModulusSizes::SUPPORTED
         })
     );
 }
@@ -62,12 +62,14 @@ fn fixture_generator_rejects_tiny_modulus() {
 /// own parts rebuild it through the checked constructor.
 #[test]
 fn fixture_generator_accepts_odd_and_small_sizes() {
-    for bits in [256usize, 384, 511, 513, 1023, 1025] {
+    for size in [256u32, 384, 511, 513, 1023, 1025] {
+        let bits = size as usize;
         let mut rng = crate::test_util::drbg(b"rsa-odd-keygen", &bits.to_be_bytes());
         let key =
-            crate::rsa::fixtures::generate_fixture(bits, BoxedUint::from_u64(65537), &mut rng)
+            crate::rsa::fixtures::generate_fixture(size, BoxedUint::from_u64(65537), &mut rng)
                 .unwrap();
         assert_eq!(key.modulus().bit_len(), bits, "modulus size at {bits}");
+        assert_eq!(key.public_key().modulus_bits(), size);
         let (p, q) = key.first_pair();
         let (p, q) = (p.arithmetic(), q.arithmetic());
         assert_eq!(p.bit_len(), bits.div_ceil(2), "p size at {bits}");
@@ -92,7 +94,7 @@ fn fixture_generator_accepts_odd_and_small_sizes() {
         let rebuilt = from_parts(crt_parts(&key)).expect("own parts must rebuild");
         let encoded = key.to_pkcs1_der();
         let parsed =
-            RsaPrivateKey::from_pkcs1_der_with_policy(&encoded, &RsaPolicy::LEGACY).unwrap();
+            RsaPrivateKey::from_pkcs1_der_with_sizes(&encoded, ModulusSizes::SUPPORTED).unwrap();
         assert_eq!(parsed.modulus(), rebuilt.modulus());
         if bits < 1024 {
             assert!(RsaPrivateKey::from_pkcs1_der(&encoded).is_err());
@@ -116,12 +118,12 @@ fn fixture_generator_is_reproducible_and_rejects_out_of_range() {
     );
 
     let mut r = crate::test_util::drbg(b"rsa-try-keygen-bad", b"nonce");
-    for bits in [0usize, 2, 255, RsaPolicy::DEFAULT.max_bits + 1] {
+    for bits in [0, 2, 255, ModulusSizes::SUPPORTED.max() + 1] {
         assert_eq!(
             crate::rsa::fixtures::generate_fixture(bits, e.clone(), &mut r).err(),
             Some(crate::rsa::GenerationError::ModulusBits {
                 bits,
-                policy: RsaPolicy::LEGACY
+                allowed: ModulusSizes::SUPPORTED
             }),
             "bits = {bits}"
         );

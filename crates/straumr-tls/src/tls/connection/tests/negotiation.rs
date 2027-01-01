@@ -712,9 +712,9 @@ fn rejects_unoffered_key_share_group_in_server_hello() {
 /// `the_default_client_answers_a_retry_for_every_group_it_did_not_share`.)
 #[test]
 fn rejects_server_hello_key_share_for_a_group_without_a_client_share() {
-    use straumr_crypto::ec::{EcdhPrivateKey, X25519PrivateKey};
+    use straumr_crypto::ec::{EcdhPrivateKey, P256, X25519PrivateKey};
     let mut rng = crate::test_util::drbg(b"no-share-group", b"nonce");
-    let p256 = EcdhPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
+    let p256 = EcdhPrivateKey::<P256>::try_generate(&mut rng).unwrap();
     let x25519 = X25519PrivateKey::try_generate(&mut rng).unwrap();
     for (group, key) in [
         (GroupCode::SECP256R1, p256.public_key().to_sec1()),
@@ -734,11 +734,11 @@ fn rejects_server_hello_key_share_for_a_group_without_a_client_share() {
 /// share for another. After one with only a cookie, only the groups shared then.
 #[test]
 fn the_server_hello_after_a_retry_keeps_to_the_shares() {
-    use straumr_crypto::ec::{EcdhPrivateKey, X25519PrivateKey};
+    use straumr_crypto::ec::{EcdhPrivateKey, P384, X25519PrivateKey};
     const P: GroupCode = GroupCode::SECP384R1;
     const X: GroupCode = GroupCode::X25519;
     let mut rng = crate::test_util::drbg(b"after-retry", b"nonce");
-    let p384 = EcdhPrivateKey::try_generate(CurveId::P384, &mut rng).unwrap();
+    let p384 = EcdhPrivateKey::<P384>::try_generate(&mut rng).unwrap();
     let p384 = p384.public_key().to_sec1();
     let x25519 = X25519PrivateKey::try_generate(&mut rng).unwrap();
     let x25519 = x25519.public_key().as_bytes().to_vec();

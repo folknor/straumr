@@ -800,7 +800,9 @@ impl Key {
                     MlDsa65 => 5,
                     MlDsa87 => 6,
                 };
-                tls13 && set == own && key.public_key().verify(content, signature).is_ok()
+                let read = mldsa::Signature::from_bytes(key.parameter_set(), signature.0);
+                let right = |read| key.public_key().verify(content, &read).is_ok();
+                tls13 && set == own && read.is_ok_and(right)
             }
             _ => false,
         }

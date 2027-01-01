@@ -1,13 +1,17 @@
 //! P-256, P-384 and P-521 arithmetic, and X25519 key exchange.
-//! Use [EcdsaPrivateKey] and [CurveId] for runtime selection.
+//!
+//! [`EcdsaPrivateKey`] and [`EcPublicKey`] are on a curve that the key or the certificate names,
+//! as a [`CurveId`]. Those for key agreement, [`EcdhPrivateKey`] and [`EcdhPublicKey`], have it
+//! in their type, since both sides have to be on the same one.
 #![allow(
     clippy::cast_possible_truncation,
     reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
 )]
 // Whoever reads a key here hears what was wrong with it.
 #![deny(clippy::map_err_ignore)]
+pub(crate) mod agreement;
 mod curve25519;
-pub mod curves;
+mod curves;
 #[cfg(test)]
 #[path = "tests/ecdh.rs"]
 mod ecdh;
@@ -22,9 +26,10 @@ mod values;
 mod weierstrass;
 mod x25519;
 
+pub use agreement::{Curve, EcdhPrivateKey, EcdhPublicKey, P256, P384, P521};
 pub(crate) use curve25519::selected as x25519_selected;
 pub use curves::CurveId;
-pub use key::{EcPublicKey, EcdhPrivateKey, EcdsaPrivateKey, EcdsaSignature, Prehash};
+pub use key::{EcPublicKey, EcdsaPrivateKey, EcdsaSignature, Prehash};
 pub use parameters::EcParameterFormat;
 pub use x25519::{X25519Error, X25519PrivateKey, X25519PublicKey};
 
@@ -99,12 +104,12 @@ impl From<crate::der::Error> for Error {
     }
 }
 
-/// The keys are on different elliptic curves.
+/// The key is on another elliptic curve than the one asked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CurveMismatch;
 impl core::fmt::Display for CurveMismatch {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str("the keys are on different elliptic curves")
+        f.write_str("the key is on another elliptic curve")
     }
 }
 impl core::error::Error for CurveMismatch

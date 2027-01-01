@@ -127,6 +127,11 @@ pub struct EncapsulationRandomness<'a>(pub &'a [u8; 32]);
 /// Size in bytes of a shared secret (same across all ML-KEM sets).
 pub const SHARED_SECRET_BYTES: usize = 32;
 
+/// The storage of a [`SharedSecret`], whose length the agreement gives.
+fn exact(shared: &mut [u8]) -> &mut [u8; SHARED_SECRET_BYTES] {
+    shared.try_into().expect("the length of this agreement")
+}
+
 fn draw(rng: &mut impl CryptoRng) -> Result<Zeroizing<[u8; 32]>, RngError> {
     let mut bytes = Zeroizing::new([0; 32]);
     rng.try_fill_bytes(&mut bytes[..])?;
@@ -195,10 +200,8 @@ macro_rules! keys {
             }
 
             /// Returns a shared secret, using implicit rejection for invalid ciphertexts.
-            pub fn decapsulate(&self, ct: &$ct) -> SharedSecret<$ek, SHARED_SECRET_BYTES> {
-                let mut shared = Zeroizing::new([0; SHARED_SECRET_BYTES]);
-                $set::decaps(&self.0[..], &ct.0, &mut shared);
-                SharedSecret::new(shared)
+            pub fn decapsulate(&self, ct: &$ct) -> SharedSecret<$ek> {
+                SharedSecret::fill(|shared| $set::decaps(&self.0[..], &ct.0, exact(shared)))
             }
 
             /// Checks the embedded public key and its digest (§§7.2 and 7.3).
@@ -222,6 +225,10 @@ macro_rules! keys {
             }
         }
 
+        impl crate::secret::Agreement for $ek {
+            const SECRET_LEN: usize = SHARED_SECRET_BYTES;
+        }
+
         impl $ek {
             /// Length of the public key encoding.
             pub const BYTES: usize = $set::ENCAPS_KEY_BYTES;
@@ -230,7 +237,7 @@ macro_rules! keys {
             pub fn try_encapsulate<R: CryptoRng>(
                 &self,
                 rng: &mut R,
-            ) -> Result<($ct, SharedSecret<$ek, SHARED_SECRET_BYTES>), RngError> {
+            ) -> Result<($ct, SharedSecret<$ek>), RngError> {
                 let m = draw(rng)?;
                 Ok(self.encapsulate_deterministic(EncapsulationRandomness(&m)))
             }
@@ -239,21 +246,17 @@ macro_rules! keys {
             pub fn encapsulate_deterministic(
                 &self,
                 EncapsulationRandomness(m): EncapsulationRandomness<'_>,
-            ) -> ($ct, SharedSecret<$ek, SHARED_SECRET_BYTES>) {
+            ) -> ($ct, SharedSecret<$ek>) {
                 let mut ct = $ct([0; $ct::BYTES]);
-                let mut shared = Zeroizing::new([0; SHARED_SECRET_BYTES]);
-                $set::encaps(
-                    kem::Public {
-                        ek: &self.0,
-                        hash: &self.1,
-                    },
-                    m,
-                    &mut ct.0,
-                    &mut shared,
-                );
+                let public = kem::Public {
+                    ek: &self.0,
+                    hash: &self.1,
+                };
+                let shared =
+                    SharedSecret::fill(|shared| $set::encaps(public, m, &mut ct.0, exact(shared)));
                 // Public here alone: decapsulation compares the same bytes in secret.
                 crate::ct::declassify_mut(&mut ct.0);
-                (ct, SharedSecret::new(shared))
+                (ct, shared)
             }
 
             /// Checks that each encoded coefficient is below q (§7.2).

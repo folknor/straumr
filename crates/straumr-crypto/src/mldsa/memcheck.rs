@@ -62,10 +62,8 @@ fn sign(set: ParameterSet, secret: Secret, seed: u8) -> (usize, [bool; 3]) {
     ACCEPTED.set([0; 3]);
     let mu = sk.public_key().representative(&[], b"test").unwrap();
     let sig = sk.sign_mu(&mu, &rnd).unwrap();
-    assert_eq!(hidden(&sig), 0, "a signature is public");
-    sk.public_key()
-        .verify(b"test", crate::signature::Signature(&sig))
-        .unwrap();
+    assert_eq!(hidden(sig.as_bytes()), 0, "a signature is public");
+    sk.public_key().verify(b"test", &sig).unwrap();
     (REJECTED.get(), ACCEPTED.get().map(|hidden| hidden > 0))
 }
 

@@ -247,7 +247,7 @@ fn external_issuance_binds_the_algorithm_and_the_exact_signed_bytes() {
         if change {
             message.push(0);
         }
-        key.try_sign(&mut rng(), &message).unwrap()
+        key.try_sign(&mut rng(), &message).unwrap().into_bytes()
     };
     for (set, change, reason) in [
         (ParameterSet::MlDsa65, false, None),

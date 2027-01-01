@@ -121,7 +121,24 @@ where
 }
 impl straumr_base::QuotesNobody for MalformedSignature {}
 
-/// The signature encoding or the verification equation failed.
+/// A signature that is none of this message by this key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VerificationFailed;
+impl core::fmt::Display for VerificationFailed {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("ML-DSA signature verification failed")
+    }
+}
+impl core::error::Error for VerificationFailed
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for VerificationFailed {}
+
+/// Either of them, for a signature that is read and verified in one go, as in
+/// [`signature::VerifyError`](crate::signature::VerifyError).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VerifyError {
     MalformedSignature,
@@ -145,6 +162,11 @@ impl straumr_base::QuotesNobody for VerifyError {}
 impl From<MalformedSignature> for VerifyError {
     fn from(_: MalformedSignature) -> Self {
         Self::MalformedSignature
+    }
+}
+impl From<VerificationFailed> for VerifyError {
+    fn from(_: VerificationFailed) -> Self {
+        Self::Verification
     }
 }
 fn shake(parts: &[&[u8]], out: &mut [u8]) {
@@ -182,17 +204,17 @@ impl Signature {
             bytes: bytes.to_vec(),
         })
     }
+    /// Parameter set that it was read or made for.
     pub fn parameter_set(&self) -> ParameterSet {
         self.set
     }
+    /// The encoding that [`from_bytes`](Self::from_bytes) reads.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+    /// The same without a copy.
     pub fn into_bytes(self) -> Vec<u8> {
         self.bytes
-    }
-}
-impl core::ops::Deref for Signature {
-    type Target = [u8];
-    fn deref(&self) -> &[u8] {
-        &self.bytes
     }
 }
 struct Representative([u8; 64]);

@@ -601,7 +601,7 @@ fn an_identity_that_no_reader_takes_is_not_signed() {
 fn an_unreadable_extension_hides_nothing() {
     use crate::x509::{ParseLimit, fault::ExtensionsRule};
     use straumr_crypto::der::encode_null;
-    use straumr_crypto::rsa::{Error as RsaError, RsaPolicy, RsaPublicKey};
+    use straumr_crypto::rsa::{ModulusSizes, RsaPublicKey};
 
     #[derive(Clone)]
     struct Order {
@@ -640,15 +640,14 @@ fn an_unreadable_extension_hides_nothing() {
         assert_eq!(prepared.err(), issued.as_ref().err().copied());
         issued
     };
-    let rsa = |bits: usize| {
-        let mut modulus = alloc::vec![0xff; bits.div_ceil(8)];
-        modulus[0] >>= modulus.len() * 8 - bits;
+    // No key is smaller than what the reader of certificates takes.
+    let smallest = {
+        let bits = ModulusSizes::SUPPORTED.min();
+        let modulus = alloc::vec![0xff; usize::try_from(bits / 8).unwrap()];
         let der = encode_sequence(&[encode_integer(&modulus), encode_integer(&[3])].concat());
-        let any = RsaPolicy {
-            min_bits: 1,
-            ..RsaPolicy::LEGACY
-        };
-        AnyPublicKey::Rsa(RsaPublicKey::from_pkcs1_der_with_policy(&der, &any).unwrap())
+        let key = RsaPublicKey::from_pkcs1_der_with_sizes(&der, ModulusSizes::SUPPORTED).unwrap();
+        assert_eq!(key.modulus_bits(), bits);
+        AnyPublicKey::Rsa(key)
     };
     let at = |year| Time::utc(year, 1, 1, 0, 0, 0);
     // There are enough of them that nobody knows.
@@ -707,7 +706,7 @@ fn an_unreadable_extension_hides_nothing() {
                 ..sound.clone()
             },
             Order {
-                public: rsa(256),
+                public: smallest.clone(),
                 ..sound.clone()
             },
         ] {
@@ -766,16 +765,6 @@ fn an_unreadable_extension_hides_nothing() {
                     ExtensionsField::Certificate,
                     ExtensionsRule::Duplicate,
                 )),
-            ),
-            (
-                Order {
-                    public: rsa(255),
-                    ..sound.clone()
-                },
-                Error::RsaKey(RsaError::ModulusBits {
-                    bits: 255,
-                    policy: RsaPolicy::LEGACY,
-                }),
             ),
             (
                 Order {

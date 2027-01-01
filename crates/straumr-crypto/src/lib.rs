@@ -25,7 +25,7 @@ extern crate self as straumr_crypto;
 pub mod algorithm_oid;
 #[cfg(straumr_bench)]
 pub mod bench;
-pub mod bignum;
+mod bignum;
 pub mod cipher;
 mod cpu;
 pub mod ct;

@@ -10,7 +10,7 @@ use straumr_crypto::{
     },
     ec::{CurveId, EcdsaPrivateKey},
     keys::{AnyPrivateKey, AnyPublicKey, PrivateKeyReadOptions},
-    rsa::{RsaPolicy, RsaPrivateKey},
+    rsa::{ModulusSizes, RsaPrivateKey},
 };
 use straumr_pki::{
     issue::{Issuer, Profile, Response},
@@ -82,7 +82,7 @@ pub static KEYS: LazyLock<Keys> = LazyLock::new(|| {
     let [ca, leaf, log, responder] =
         [2, 3, 5, 7].map(|d| EcdsaPrivateKey::from_bytes(CurveId::P256, &[d]).unwrap());
     let AnyPrivateKey::Rsa(rsa512) = PrivateKeyReadOptions::new()
-        .rsa_policy(RsaPolicy::LEGACY)
+        .rsa_sizes(ModulusSizes::SUPPORTED)
         .read_pem(include_str!(crypto_data!("rsa512_selfsigned_key.pem")))
         .map(|loaded| loaded.key)
         .unwrap()

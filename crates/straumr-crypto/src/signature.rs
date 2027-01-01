@@ -279,7 +279,11 @@ impl<'a> Fitting<&'a AnyPublicKey> {
                     .map_err(VerifyError::Ec);
             }
             (MlDsa(_), K::MlDsa(k)) => {
-                return k.verify(message, signature).map_err(VerifyError::MlDsa);
+                let sig = mldsa::Signature::from_bytes(k.parameter_set(), signature.0)
+                    .map_err(|e| VerifyError::MlDsa(e.into()))?;
+                return k
+                    .verify(message, &sig)
+                    .map_err(|e| VerifyError::MlDsa(e.into()));
             }
             _ => unreachable!("fitted key"),
         }

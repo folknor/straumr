@@ -27,10 +27,10 @@ fn runtime_api_matches_reference() {
             scalars.push(v);
         }
     }
-    let peer = EcdhPrivateKey::from_bytes(curve, &rand_bytes(&mut st, 32))
+    let peer = EcdhPrivateKey::<P256>::from_bytes(&rand_bytes(&mut st, 32))
         .unwrap()
         .public_key();
-    let PointOn::P256(peer_point) = &peer.0 else {
+    let PointOn::P256(peer_point) = &EcPublicKey::from(peer.clone()).0 else {
         unreachable!()
     };
     let bytes = |v: &BoxedUint| v.to_be_bytes(33).unwrap();
@@ -56,9 +56,9 @@ fn runtime_api_matches_reference() {
         let point = Affine::<P256Params, 4>::checked(x, y);
         assert_eq!(pk.to_sec1(), point.to_sec1(), "public key");
 
-        let dh = EcdhPrivateKey::from(sk.clone());
+        let dh = EcdhPrivateKey::<P256>::from_bytes(&sk.to_bytes()).unwrap();
         assert_eq!(
-            dh.diffie_hellman(&peer).unwrap()[..],
+            dh.diffie_hellman(&peer)[..],
             widen(&multiply(P256_ENGINE.lift_affine(peer_point)).0)
                 .to_be_bytes(32)
                 .unwrap()[..],

@@ -29,22 +29,13 @@ fn sizes_and_round_trips() {
             .try_sign(&mut drbg(b"mldsa", b"sign"), b"Message")
             .unwrap();
         assert_eq!(sig.parameter_set(), set);
-        assert_eq!(Signature::from_bytes(set, &sig).unwrap(), sig);
-        for wrong in [&sig[1..], &[&sig[..], &[0]].concat()] {
+        let encoded = sig.as_bytes();
+        assert_eq!(Signature::from_bytes(set, encoded).unwrap(), sig);
+        for wrong in [&encoded[1..], &[encoded, &[0]].concat()] {
             assert_eq!(Signature::from_bytes(set, wrong), Err(MalformedSignature));
         }
-        assert_eq!(
-            pk.verify(b"Message", crate::signature::Signature(&sig)),
-            Ok(())
-        );
-        assert_eq!(
-            pk.verify(b"message", crate::signature::Signature(&sig)),
-            Err(VerifyError::Verification)
-        );
-        assert_eq!(
-            pk.verify(b"Message", crate::signature::Signature(&sig[1..])),
-            Err(VerifyError::MalformedSignature)
-        );
+        assert_eq!(pk.verify(b"Message", &sig), Ok(()));
+        assert_eq!(pk.verify(b"message", &sig), Err(VerificationFailed));
         assert_eq!(PublicKey::from_spki_der(&pk.to_spki_der()).unwrap(), *pk);
         assert_eq!(
             crate::keys::PrivateKeyReadOptions::new()
@@ -96,14 +87,12 @@ fn a_signature_of_another_set_is_wrong() {
     for (i, signer) in keys.iter().enumerate() {
         let sig = signer.try_sign(&mut drbg(b"mldsa", b"sign"), b"").unwrap();
         for (j, key) in keys.iter().enumerate() {
-            let key = key.public_key();
-            let mu = key.representative(&[], b"").unwrap();
             let expected = if i == j {
                 Ok(())
             } else {
-                Err(VerifyError::Verification)
+                Err(VerificationFailed)
             };
-            assert_eq!(key.verify_mu(&mu, &sig), expected, "{i} {j}");
+            assert_eq!(key.public_key().verify(b"", &sig), expected, "{i} {j}");
         }
     }
 }
@@ -152,7 +141,7 @@ fn rows_of_hints_match_the_standard() {
             let (Ok(read), Some(expected)) = (read, expected) else {
                 return false;
             };
-            assert_eq!(read.bytes, sig);
+            assert_eq!(read.as_bytes(), sig);
             let mut poly = Poly::zero();
             let rows: Vec<_> = packed::hint_rows(p, &read.bytes)
                 .map(|row| {
@@ -556,11 +545,7 @@ fn a_signature_takes_one_draw() {
             let mut rng = OneDraw(Some(rnd));
             let sig = key.try_sign(&mut rng, b"Message").unwrap();
             assert!(rng.0.is_none());
-            assert_eq!(
-                key.public_key()
-                    .verify(b"Message", crate::signature::Signature(&sig)),
-                Ok(())
-            );
+            assert_eq!(key.public_key().verify(b"Message", &sig), Ok(()));
         }
     }
 }
@@ -579,7 +564,6 @@ impl PublicKey {
 
 #[test]
 fn a_key_for_reuse_keeps_the_matrix_of_the_first_right_signature() {
-    use crate::signature::Signature as Sig;
     for &set in SETS {
         let key = PrivateKey::from_seed(set, &[42; 32]);
         let good = key.try_sign(&mut drbg(b"mldsa", b"sign"), b"").unwrap();
@@ -592,42 +576,40 @@ fn a_key_for_reuse_keeps_the_matrix_of_the_first_right_signature() {
         let place = |key: &PublicKey| Arc::as_ptr(key.matrix.as_ref().unwrap());
         assert_eq!(place(&again), place(&reused));
 
-        // A malformed one, a response out of range and one that fails at the very end.
+        // A response out of range, which is a sound encoding, and one that fails at the
+        // very end.
         let fields = set.params().signature();
-        let mut range = good.to_vec();
+        let mut range = good.as_bytes().to_vec();
         range[fields.response].fill(0);
-        let mut wrong = good.to_vec();
+        let mut wrong = good.as_bytes().to_vec();
         wrong[fields.commitment.start] ^= 1;
-        let refused = [
-            (&good[1..], VerifyError::MalformedSignature),
-            (&range[..], VerifyError::Verification),
-            (&wrong[..], VerifyError::Verification),
-        ];
-        for (sig, error) in refused {
-            assert_eq!(reused.verify(b"", Sig(sig)), Err(error));
+        let refused = [range, wrong].map(|encoded| {
+            let read = Signature::from_bytes(set, &encoded).unwrap();
+            assert_eq!(read.as_bytes(), encoded);
+            read
+        });
+        for sig in &refused {
+            assert_eq!(reused.verify(b"", sig), Err(VerificationFailed));
             assert!(reused.kept().is_none());
         }
-        assert_eq!(reused.verify(b"", Sig(&good)), Ok(()));
+        assert_eq!(reused.verify(b"", &good), Ok(()));
         let matrix = reused.kept().unwrap();
         assert_eq!(matrix.len(), key.0.matrix.len());
         assert!(matrix.iter().zip(&key.0.matrix).all(|(a, b)| a.0 == b.0));
         assert!(core::ptr::eq(matrix, again.kept().unwrap()));
-        for (sig, error) in refused {
-            assert_eq!(again.verify(b"", Sig(sig)), Err(error));
+        for sig in &refused {
+            assert_eq!(again.verify(b"", sig), Err(VerificationFailed));
         }
-        assert_eq!(again.verify(b"", Sig(&good)), Ok(()));
+        assert_eq!(again.verify(b"", &good), Ok(()));
         assert!(core::ptr::eq(matrix, reused.kept().unwrap()));
 
         // It is the one that verification goes by.
         let spoilt = plain.clone().for_reuse();
         let zeros = matrix.iter().map(|_| Ntt::zero()).collect();
         assert!(spoilt.matrix.as_ref().unwrap().set(zeros).is_ok());
-        assert_eq!(
-            spoilt.verify(b"", Sig(&good)),
-            Err(VerifyError::Verification)
-        );
+        assert_eq!(spoilt.verify(b"", &good), Err(VerificationFailed));
 
-        assert_eq!(plain.verify(b"", Sig(&good)), Ok(()));
+        assert_eq!(plain.verify(b"", &good), Ok(()));
         assert!(plain.matrix.is_none());
         let any = crate::keys::AnyPublicKey::MlDsa(plain).for_reuse();
         assert!(matches!(any, crate::keys::AnyPublicKey::MlDsa(key) if key.matrix.is_some()));
@@ -645,8 +627,7 @@ fn first_verifications_at_once_keep_one_matrix() {
         let verify = || {
             let public = public.clone();
             start.wait();
-            let sig = crate::signature::Signature(&sig);
-            assert_eq!(public.verify(b"", sig), Ok(()));
+            assert_eq!(public.verify(b"", &sig), Ok(()));
             core::ptr::from_ref(public.kept().unwrap()).addr()
         };
         let places = std::thread::scope(|scope| {
@@ -670,9 +651,7 @@ fn small_stack() {
             let public = key.public_key().clone();
             let kept = public.clone().for_reuse();
             for public in [&public, &kept, &kept] {
-                public
-                    .verify(b"", crate::signature::Signature(&sig))
-                    .unwrap();
+                public.verify(b"", &sig).unwrap();
             }
         })
         .unwrap()
@@ -709,7 +688,8 @@ fn decoder_mutations() {
                             .is_err()
                     );
                 } else {
-                    assert!(pk.verify(b"", crate::signature::Signature(&bytes)).is_err());
+                    let read = Signature::from_bytes(set, &bytes);
+                    assert!(read.is_err() || pk.verify(b"", &read.unwrap()).is_err());
                 }
                 bytes[i] ^= 1 << (i % 8);
             }

@@ -629,7 +629,7 @@ fn verifiers_refuse_by_cause() {
     let pss = SignatureScheme::RSA_PSS_RSAE_SHA256;
     let pss_sig = sign_in_tls12(&rsa_key, pss, msg, &mut rng).unwrap();
     let ml = mldsa::PrivateKey::from_seed(mldsa::ParameterSet::MlDsa44, &[7; 32]);
-    let ml_sig = ml.try_sign(&mut rng, msg).unwrap();
+    let ml_sig = ml.try_sign(&mut rng, msg).unwrap().into_bytes();
     let ml = AnyPublicKey::MlDsa(ml.public_key().clone());
     let with_ml = SignaturePolicy::modern().permit(crate::signature_registry::AlgorithmId::MlDsa44);
 

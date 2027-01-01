@@ -7,7 +7,7 @@
 use straumr_crypto::{
     der::{Reader, encode_bit_string, encode_context, encode_octet_string, encode_sequence, tag},
     ec::EcdsaPrivateKey,
-    rsa::RsaPolicy,
+    rsa::ModulusSizes,
 };
 use straumr_fuzz_engine::{MAX_INPUT, Marks, Rng, Seed, Target, edit};
 use straumr_pki::{
@@ -221,7 +221,7 @@ pub fn certificate(data: &[u8], marks: &mut Marks) {
     assert_eq!(view.embedded_scts(), cert.embedded_scts());
     assert_eq!(view.subject_key_identifier(), cert.subject_key_identifier());
     assert_eq!(
-        view.subject_public_key_with_rsa_policy(&RsaPolicy::LEGACY)
+        view.subject_public_key_with_rsa_sizes(ModulusSizes::SUPPORTED)
             .unwrap()
             .to_spki_der(),
         cert.decoded_key().to_spki_der()
@@ -282,7 +282,7 @@ fn accessors(
         policy_constraints inhibit_any_policy extensions
     );
     keep(
-        cert.subject_public_key_with_rsa_policy(&RsaPolicy::LEGACY)
+        cert.subject_public_key_with_rsa_sizes(ModulusSizes::SUPPORTED)
             .map(drop),
     );
     first

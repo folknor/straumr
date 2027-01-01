@@ -40,37 +40,95 @@ impl<T: Zeroize, const N: usize> core::ops::DerefMut for SecretArray<T, N> {
 
 impl<T: Zeroize, const N: usize> ZeroizeOnDrop for SecretArray<T, N> {}
 
-// Here because both `ec::x25519` and `mlkem` return it.
-/// A key agreement result. Its bytes are wiped on drop, including
-/// when another contribution to a hybrid exchange fails.
-#[derive(Debug)]
-pub struct SharedSecret<Agreement, const N: usize>(
-    pub(crate) Zeroizing<[u8; N]>,
-    core::marker::PhantomData<fn() -> Agreement>,
-);
-impl<A, const N: usize> SharedSecret<A, N> {
-    pub(crate) fn new(bytes: Zeroizing<[u8; N]>) -> Self {
-        Self(bytes, core::marker::PhantomData)
+/// A way to agree on a secret, named by the public key that it is made with.
+pub(crate) trait Agreement {
+    /// How long its secrets are.
+    const SECRET_LEN: usize;
+}
+
+/// What two sides have agreed on, as it came out of the agreement: not yet a key. The type
+/// names the agreement by its public key, so the two secrets of a hybrid exchange cannot be
+/// swapped, even if they are of the same length.
+///
+/// It cannot be changed, and is wiped on drop, also when another contribution to
+/// a hybrid exchange fails. To move it copies nothing. [`into_bytes`](Self::into_bytes) keeps
+/// those promises and forgets what agreement it was.
+///
+/// ```compile_fail,E0596
+/// use straumr_crypto::{SharedSecret, ec::X25519PublicKey};
+/// fn change(mut secret: SharedSecret<X25519PublicKey>) {
+///     secret.reverse();
+/// }
+/// ```
+///
+/// ```compile_fail,E0308
+/// use straumr_crypto::{SharedSecret, ec::X25519PublicKey, mlkem::MlKem768EncapsKey};
+/// fn combine(_: &SharedSecret<MlKem768EncapsKey>, _: &SharedSecret<X25519PublicKey>) {}
+/// fn swapped(kem: &SharedSecret<MlKem768EncapsKey>, dh: &SharedSecret<X25519PublicKey>) {
+///     combine(dh, kem);
+/// }
+/// ```
+pub struct SharedSecret<A> {
+    bytes: SecretBytes,
+    agreement: core::marker::PhantomData<fn() -> A>,
+}
+
+impl<A> SharedSecret<A> {
+    /// Lends the storage to an agreement that writes all of its secret there. If it refuses the
+    /// peer, or panics, that is wiped.
+    pub(crate) fn try_fill<E>(write: impl FnOnce(&mut [u8]) -> Result<(), E>) -> Result<Self, E>
+    where
+        A: Agreement,
+    {
+        let mut bytes = Zeroizing::new(alloc::vec![0; A::SECRET_LEN]);
+        write(&mut bytes)?;
+        Ok(Self {
+            bytes: SecretBytes::new(bytes),
+            agreement: core::marker::PhantomData,
+        })
+    }
+
+    /// The same for an agreement that cannot fail.
+    pub(crate) fn fill(write: impl FnOnce(&mut [u8])) -> Self
+    where
+        A: Agreement,
+    {
+        let filled = Self::try_fill(|out| {
+            write(out);
+            Ok::<_, core::convert::Infallible>(())
+        });
+        match filled {
+            Ok(secret) => secret,
+            Err(never) => match never {},
+        }
+    }
+
+    /// The secret alone.
+    pub fn into_bytes(self) -> SecretBytes {
+        self.bytes
     }
 }
 
-impl<A, const N: usize> ZeroizeOnDrop for SharedSecret<A, N> {}
+impl<A> ZeroizeOnDrop for SharedSecret<A> {}
 
-impl<A, const N: usize> core::ops::Deref for SharedSecret<A, N> {
+impl<A> core::ops::Deref for SharedSecret<A> {
     type Target = [u8];
+    #[inline]
     fn deref(&self) -> &[u8] {
-        &self.0[..]
+        &self.bytes
     }
 }
 
-impl<A, const N: usize> core::ops::DerefMut for SharedSecret<A, N> {
-    fn deref_mut(&mut self) -> &mut [u8] {
-        &mut self.0[..]
+impl<A> core::fmt::Debug for SharedSecret<A> {
+    /// Always prints `SharedSecret([REDACTED])`, never the contents.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("SharedSecret([REDACTED])")
     }
 }
 
-/// Secret octets that cannot be changed: a private key as it is exported, or what was read from
-/// PEM, Base64 or an encrypted file. That they are a key, or even DER, is not implied.
+/// Secret octets that cannot be changed: a private key as it is exported, what was read from
+/// PEM, Base64 or an encrypted file, or what two sides agreed on. That they are a key, or even
+/// DER, is not implied.
 ///
 /// The buffer is wiped on drop. It is only lent for reading, so nothing makes it grow and
 /// leave its old contents behind, and it cannot be moved into an ordinary container. A copy that
@@ -95,9 +153,10 @@ impl<A, const N: usize> core::ops::DerefMut for SharedSecret<A, N> {
 pub struct SecretBytes(Zeroizing<Vec<u8>>);
 
 impl SecretBytes {
-    /// Takes a buffer that has been guarded since before the secret was in it.
+    /// Takes a buffer that has been guarded since before the secret was in it. That it was is the
+    /// caller's to see to, as for a secret that is put together from several.
     #[inline]
-    pub(crate) const fn new(bytes: Zeroizing<Vec<u8>>) -> Self {
+    pub const fn new(bytes: Zeroizing<Vec<u8>>) -> Self {
         Self(bytes)
     }
 }
@@ -205,5 +264,33 @@ mod tests {
         assert_eq!(check(&pem), "SecretPem([REDACTED])");
         let (bytes, pem): (&[u8], &str) = (&bytes, &pem);
         assert_eq!((bytes, pem), (&b"abc"[..], "abc"));
+    }
+
+    /// The bytes stay where the agreement wrote them, and are as many as it has.
+    #[test]
+    fn a_shared_secret_is_written_once() {
+        struct Three;
+        impl Agreement for Three {
+            const SECRET_LEN: usize = 3;
+        }
+        let mut written = core::ptr::null();
+        let secret = SharedSecret::<Three>::fill(|out| {
+            assert_eq!(out, [0; 3]);
+            out.copy_from_slice(b"abc");
+            written = out.as_ptr();
+        });
+        assert_eq!(alloc::format!("{secret:?}"), "SharedSecret([REDACTED])");
+        assert_eq!(
+            (secret[..].as_ref(), secret.as_ptr()),
+            (&b"abc"[..], written)
+        );
+        let bytes = Box::new(secret).into_bytes();
+        assert_eq!((bytes[..].as_ref(), bytes.as_ptr()), (&b"abc"[..], written));
+
+        let refused = SharedSecret::<Three>::try_fill(|out| {
+            out.fill(1);
+            Err("the peer")
+        });
+        assert_eq!(refused.err(), Some("the peer"));
     }
 }

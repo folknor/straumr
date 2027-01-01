@@ -11,7 +11,7 @@
 //! source: a predictable one gives a key like any other.
 
 use super::private_op::check;
-use super::{GenerationError as Error, RsaPolicy, RsaPrivateKey, Search};
+use super::{GenerationError as Error, ModulusSizes, RsaPrivateKey, Search};
 use crate::bignum::BoxedUint;
 use crate::bignum::inverse::invert_public_exponent;
 use crate::bignum::prime::{TrialDivision, miller_rabin};
@@ -21,13 +21,11 @@ use crate::rng::{CryptoRng, RngError};
 use alloc::vec::Vec;
 use straumr_base::wipe::Zeroizing;
 
-const GENERATED: RsaPolicy = RsaPolicy::GENERATION;
-
 use super::work::{PAIRS, ROUNDS, WINDOW, WINDOWS};
 
 impl RsaPrivateKey {
-    /// Generates a new key with a modulus of exactly `bits` bits, from 2048 to
-    /// 8192, and the public exponent 65537. The two
+    /// Generates a new key with a modulus of exactly `bits` bits, one of
+    /// [`ModulusSizes::GENERATION`], and the public exponent 65537. The two
     /// primes have half the bits each, or one more in the first for an odd size.
     /// Primes too close together to be safe are refused, and the finished key is
     /// checked with a private operation.
@@ -48,25 +46,31 @@ impl RsaPrivateKey {
     /// let key = RsaPrivateKey::try_generate(3072, &mut OsRng)?;
     /// # Ok::<_, straumr_crypto::rsa::GenerationError>(())
     /// ```
-    pub fn try_generate<R: CryptoRng>(bits: usize, rng: &mut R) -> Result<Self, Error> {
-        if !(GENERATED.min_bits..=GENERATED.max_bits).contains(&bits) {
-            return Err(Error::ModulusBits {
-                bits,
-                policy: GENERATED,
-            });
-        }
-        generate(bits, &BoxedUint::from_u64(65537), rng, &GENERATED)
+    pub fn try_generate<R: CryptoRng>(bits: u32, rng: &mut R) -> Result<Self, Error> {
+        generate(
+            bits,
+            &BoxedUint::from_u64(65537),
+            rng,
+            ModulusSizes::GENERATION,
+        )
     }
 }
 
-/// A key of any size and with any exponent, which the caller has checked: `bits`
-/// are at least 256, and `e` is odd, at least 3 and below `2^(bits - 1)`.
+/// A key of a size among `sizes` and with any exponent, which the caller has checked: `e` is
+/// odd, at least 3 and below `2^(bits - 1)`.
 pub(super) fn generate<R: CryptoRng>(
-    bits: usize,
+    bits: u32,
     e: &BoxedUint,
     rng: &mut R,
-    policy: &RsaPolicy,
+    sizes: ModulusSizes,
 ) -> Result<RsaPrivateKey, Error> {
+    if !sizes.contains(bits) {
+        return Err(Error::ModulusBits {
+            bits,
+            allowed: sizes,
+        });
+    }
+    let bits = bits as usize;
     let one = BoxedUint::from_u64(1);
     let table = TrialDivision::new();
     // An odd size splits as ⌈bits/2⌉ + ⌊bits/2⌋. With the top two bits of
@@ -100,7 +104,7 @@ pub(super) fn generate<R: CryptoRng>(
         if invertible.declassify() {
             let n = p.mul(q).into_secret().declassify();
             let key = RsaPrivateKey::assemble(
-                super::key::CheckedPublicParts::new(n, e.clone(), policy)
+                super::key::CheckedPublicParts::new(n, e.clone(), sizes)
                     .map_err(|_| Error::SelfCheck)?,
                 d.into_secret(),
                 super::Factors {
@@ -263,13 +267,13 @@ mod tests {
 
     #[test]
     fn other_sizes_are_refused_before_anything_is_drawn() {
-        for bits in [0, 1024, 2047, 8193, usize::MAX] {
+        for bits in [0, 1024, 2047, 8193, u32::MAX] {
             let mut source = Source::new(0, Then::Fail);
             assert_eq!(
                 RsaPrivateKey::try_generate(bits, &mut source).err(),
                 Some(Error::ModulusBits {
                     bits,
-                    policy: GENERATED
+                    allowed: ModulusSizes::GENERATION
                 })
             );
             assert!(source.asked.is_empty());
@@ -318,7 +322,7 @@ mod tests {
                 512,
                 &BoxedUint::from_u64(65537),
                 &mut source,
-                &RsaPolicy::LEGACY,
+                ModulusSizes::SUPPORTED,
             );
             let stage = match byte {
                 0 => Search::Witness,

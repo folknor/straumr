@@ -124,15 +124,9 @@ mod tests {
         let mut n = alloc::vec![0u8; bits.div_ceil(8)];
         n[0] = 1 << ((bits - 1) % 8);
         *n.last_mut().unwrap() |= 1;
-        let wide = straumr_crypto::rsa::RsaPolicy {
-            min_bits: 16,
-            max_bits: 20_000,
-            ..straumr_crypto::rsa::RsaPolicy::DEFAULT
-        };
-        straumr_crypto::rsa::RsaPublicKey::try_new_with_policy(
-            straumr_crypto::bignum::BoxedUint::from_be_bytes(&n),
-            straumr_crypto::bignum::BoxedUint::from_be_bytes(&[1, 0, 1]),
-            &wide,
+        straumr_crypto::rsa::RsaPublicKey::try_new(
+            straumr_crypto::rsa::BoxedUint::from_be_bytes(&n),
+            straumr_crypto::rsa::BoxedUint::from_be_bytes(&[1, 0, 1]),
         )
         .unwrap()
     }

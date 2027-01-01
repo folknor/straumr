@@ -338,7 +338,7 @@ fn min_rsa_key_bits_512_admits_openssl_512_bit_certificate() {
         .to_der()
         .to_vec();
     let key = straumr_crypto::keys::PrivateKeyReadOptions::new()
-        .rsa_policy(straumr_crypto::rsa::RsaPolicy::LEGACY)
+        .rsa_sizes(straumr_crypto::rsa::ModulusSizes::SUPPORTED)
         .pem_format(straumr_crypto::keys::PrivateFormat::Pkcs8)
         .read_pem_as::<RsaPrivateKey>(RSA512_KEY_PEM)
         .unwrap();

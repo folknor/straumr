@@ -6,7 +6,10 @@ use super::common::{
     Expected, Fields, Outcome, TestFile, check, check_eq, load, run_at_every_level, run_with,
 };
 use crate::bignum::BoxedUint;
-use crate::ec::{CurveId, EcPublicKey, EcdhPrivateKey, X25519PrivateKey};
+use crate::ec::agreement::on_named_curve;
+use crate::ec::{
+    CurveId, EcPublicKey, EcdhPrivateKey, EcdhPublicKey, EcdsaPrivateKey, X25519PrivateKey,
+};
 use crate::keys::AnyPublicKey;
 use std::prelude::rust_2021::*;
 
@@ -34,15 +37,21 @@ where
     let Some(peer) = parse(curve, &case.hex("public")) else {
         return Outcome::Rejected;
     };
-    // The vector's scalar may carry a leading `00` sign byte or be shorter
-    // than the order; `from_bytes` takes any big-endian width.
-    let Ok(sk) = EcdhPrivateKey::from_bytes(curve, &case.hex("private")) else {
-        return Outcome::Rejected;
-    };
-    match sk.diffie_hellman(&peer) {
-        Ok(z) => check_eq(&z, &case.hex("shared"), "shared secret"),
-        Err(_) => Outcome::Rejected,
-    }
+    on_named_curve!(curve, C => {
+        let Ok(peer) = EcdhPublicKey::<C>::try_from(&peer) else {
+            return Outcome::Rejected;
+        };
+        // The vector's scalar may carry a leading `00` sign byte or be shorter
+        // than the order; `from_bytes` takes any big-endian width.
+        match EcdhPrivateKey::<C>::from_bytes(&case.hex("private")) {
+            Ok(sk) => check_eq(
+                &sk.diffie_hellman(&peer),
+                &case.hex("shared"),
+                "shared secret",
+            ),
+            Err(_) => Outcome::Rejected,
+        }
+    })
 }
 
 /// `acceptable` policy for the ECDH API. The crate only parses
@@ -74,7 +83,7 @@ macro_rules! per_curve {
 
 // SPKI-encoded peer keys, one test for every curve with an
 // `ecdh_<curve>.txt` file. A key on another curve (`WrongCurve`) parses but
-// is not a peer key for this one; `diffie_hellman` would refuse it too.
+// is not a peer key for this one; it does not become an `EcdhPublicKey` of it either.
 per_curve! {ecdh_spki:
     ecdh_spki_secp256r1 => "ecdh_secp256r1";
     ecdh_spki_secp384r1 => "ecdh_secp384r1";
@@ -188,7 +197,8 @@ fn ec_prime_order_curves() {
         if parsed.to_sec1() != g {
             return Outcome::Wrong("generator round-trip");
         }
-        let mul = |d: &[u8]| EcdhPrivateKey::from_bytes(curve, d).map(|k| k.public_key().to_sec1());
+        let mul =
+            |d: &[u8]| EcdsaPrivateKey::from_bytes(curve, d).map(|k| k.public_key().to_sec1());
         if mul(&[1]) != Ok(g.clone()) {
             return Outcome::Wrong("1*G");
         }
@@ -233,7 +243,7 @@ fn xdh_strict(_: &Fields, case: &Fields) -> Option<Expected> {
 fn xdh_case<const N: usize>(
     case: &Fields,
     public: Option<[u8; N]>,
-    dh: impl FnOnce(&[u8; N]) -> Option<crate::SharedSecret<crate::ec::X25519PublicKey, N>>,
+    dh: impl FnOnce(&[u8; N]) -> Option<crate::SharedSecret<crate::ec::X25519PublicKey>>,
 ) -> Outcome {
     match public.and_then(|pk| dh(&pk)) {
         Some(z) => check_eq(&z, &case.hex("shared"), "shared secret"),

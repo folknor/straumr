@@ -240,7 +240,7 @@ impl<S: PssHasher> PssSpec<S> {
 
 /// The length in bits of a message encoded for `key`, one less than that of the modulus.
 fn em_bits(key: &RsaPublicKey) -> usize {
-    key.modulus().bit_len() - 1
+    key.modulus_bits() as usize - 1
 }
 
 // The tests run on the embedded test keys, parsed from PEM fixtures.
@@ -715,13 +715,13 @@ mod tests {
     fn the_shortest_modulus_for_a_signature() {
         use crate::bignum::BoxedUint;
         use crate::hash::Sha512;
-        use crate::rsa::{RsaPolicy, RsaPublicKey};
+        use crate::rsa::{ModulusSizes, RsaPublicKey};
         let key = |bits: usize| {
             let mut n = alloc::vec![0u8; bits.div_ceil(8)];
             n[0] = 1 << ((bits - 1) % 8);
             *n.last_mut().unwrap() |= 1;
             let (n, e) = (BoxedUint::from_be_bytes(&n), BoxedUint::from_u64(65537));
-            RsaPublicKey::try_new_with_policy(n, e, &RsaPolicy::LEGACY).unwrap()
+            RsaPublicKey::try_new_with_sizes(n, e, ModulusSizes::SUPPORTED).unwrap()
         };
         type Fits = fn(&RsaPublicKey) -> bool;
         let cases: [(&str, usize, Fits); 6] = [

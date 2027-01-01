@@ -228,7 +228,7 @@ fn tls12_skips_schemes_a_small_key_cannot_sign() {
     // 512 bits: too small for any PSS digest-length salt and for the
     // SHA-384/512 DigestInfo, but `rsa_pkcs1_sha256` fits (64 ≥ 62).
     let small = straumr_crypto::keys::PrivateKeyReadOptions::new()
-        .rsa_policy(straumr_crypto::rsa::RsaPolicy::LEGACY)
+        .rsa_sizes(straumr_crypto::rsa::ModulusSizes::SUPPORTED)
         .pem_format(straumr_crypto::keys::PrivateFormat::Pkcs8)
         .read_pem_as::<RsaPrivateKey>(straumr_test_support::pem::RSA_512)
         .unwrap();

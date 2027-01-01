@@ -40,10 +40,10 @@ fn openssl() {
                 "pkeyutl", "-sign", "-rawin", "-inkey", "sk", "-keyform", "DER", "-in", "msg",
             ];
             let theirs = run(set.signature_len(), &args);
-            pk.verify(msg, crate::signature::Signature(&theirs))
+            pk.verify(msg, &Signature::from_bytes(set, &theirs).unwrap())
                 .unwrap();
             let ours = key.try_sign(&mut drbg(b"mldsa", b"sign"), msg).unwrap();
-            write("sig", &ours);
+            write("sig", ours.as_bytes());
             run(
                 128,
                 &[

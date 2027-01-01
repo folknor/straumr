@@ -1,8 +1,10 @@
 use super::*;
 use crate::bignum::BoxedUint;
 use crate::ct::ConstantTimeLess;
+use crate::ec::agreement::on_named_curve;
 use crate::ec::curves::{P256_ENGINE, P256Params, for_each_engine, hex};
 use crate::ec::weierstrass::{CurveParams, Engine, narrow, widen};
+use crate::ec::{EcdhPrivateKey, P256, P521};
 use crate::hash::{Sha256, Sha384, Sha512};
 use crate::rng::RngCore;
 use alloc::vec;
@@ -33,7 +35,7 @@ fn key_generation_rejects_a_stuck_rng_at_draw_limit() {
 
     let mut rng = StuckRng::default();
     assert_eq!(
-        EcdhPrivateKey::try_generate(CurveId::P521, &mut rng).err(),
+        EcdhPrivateKey::<P521>::try_generate(&mut rng).err(),
         Some(RngError::RetryLimitExceeded)
     );
     assert_eq!(rng.0, crate::rng::sample::DRAW_LIMIT);
@@ -588,16 +590,6 @@ fn ec_encrypted_pkcs8_roundtrip() {
 }
 
 #[test]
-fn both_parties_of_an_agreement_have_the_same_secret() {
-    let mut rng = crate::test_util::drbg(b"ecdh", b"n");
-    let a = EcdhPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
-    let b = EcdhPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
-    let ab = a.diffie_hellman(&b.public_key()).unwrap();
-    let ba = b.diffie_hellman(&a.public_key()).unwrap();
-    assert_eq!(ab[..], ba[..]);
-}
-
-#[test]
 fn a_signature_is_made_again_of_its_halves() {
     // Generate a real signature, then deconstruct/reconstruct via r/s.
     let mut rng = crate::test_util::drbg(b"sig-rs", b"n");
@@ -663,7 +655,7 @@ fn private_scalar_to_bytes_fixed_width() {
     let d = from_hex_vec("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721");
     let sk = EcdsaPrivateKey::from_bytes(CurveId::P256, &d).unwrap();
     assert_eq!(sk.to_bytes()[..], d);
-    let ek = EcdhPrivateKey::from(sk.clone());
+    let ek = EcdhPrivateKey::<P256>::from_bytes(&d).unwrap();
     assert_eq!(ek.to_bytes()[..], d);
 
     // A small scalar comes back zero-padded to the full order width.
@@ -677,8 +669,10 @@ fn private_scalar_to_bytes_fixed_width() {
         assert_eq!(b.len(), width, "{curve:?}");
         assert!(b[..width - 2].iter().all(|&x| x == 0));
         assert_eq!(&b[width - 2..], &[0x01, 0x23]);
-        let ek = EcdhPrivateKey::from_bytes(curve, &b).unwrap();
-        assert_eq!(*ek.to_bytes(), *b);
+        on_named_curve!(curve, C => {
+            let ek = EcdhPrivateKey::<C>::from_bytes(&b).unwrap();
+            assert_eq!(*ek.to_bytes(), *b);
+        });
 
         let mut rng = crate::test_util::drbg(b"to_bytes", b"n");
         let sk = EcdsaPrivateKey::try_generate(curve, &mut rng).unwrap();
@@ -687,11 +681,13 @@ fn private_scalar_to_bytes_fixed_width() {
         let back = EcdsaPrivateKey::from_bytes(curve, &b).unwrap();
         assert_eq!(back.public_key().to_sec1(), sk.public_key().to_sec1());
         let mut rng = crate::test_util::drbg(b"to_bytes-ecdh", b"n");
-        let ek = EcdhPrivateKey::try_generate(curve, &mut rng).unwrap();
-        let b = ek.to_bytes();
-        assert_eq!(b.len(), width);
-        let back = EcdhPrivateKey::from_bytes(curve, &b).unwrap();
-        assert_eq!(back.public_key().to_sec1(), ek.public_key().to_sec1());
+        on_named_curve!(curve, C => {
+            let ek = EcdhPrivateKey::<C>::try_generate(&mut rng).unwrap();
+            let b = ek.to_bytes();
+            assert_eq!(b.len(), width);
+            let back = EcdhPrivateKey::<C>::from_bytes(&b).unwrap();
+            assert_eq!(back.public_key().to_sec1(), ek.public_key().to_sec1());
+        });
     }
 }
 

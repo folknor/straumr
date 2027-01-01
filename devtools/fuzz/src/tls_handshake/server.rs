@@ -11,7 +11,7 @@
 use std::sync::LazyLock;
 
 use straumr_crypto::{
-    ec::{CurveId, EcPublicKey, EcdhPrivateKey, X25519PrivateKey, X25519PublicKey},
+    ec::{EcdhPrivateKey, EcdhPublicKey, P256, X25519PrivateKey, X25519PublicKey},
     hash::Sha256,
 };
 use straumr_tls::tls::ProtocolVersion;
@@ -25,7 +25,7 @@ use crate::tls_wire::{
 
 struct Keys {
     x25519: X25519PrivateKey,
-    p256: EcdhPrivateKey,
+    p256: EcdhPrivateKey<P256>,
 }
 
 /// The same in every conversation.
@@ -33,7 +33,7 @@ static KEYS: LazyLock<Keys> = LazyLock::new(|| {
     let mut rng = FixtureDrbg::<Sha256>::new(b"fuzz key exchange", b"fixture").unwrap();
     Keys {
         x25519: X25519PrivateKey::try_generate(&mut rng).unwrap(),
-        p256: EcdhPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap(),
+        p256: EcdhPrivateKey::try_generate(&mut rng).unwrap(),
     }
 });
 
@@ -59,8 +59,8 @@ fn agree(curve: Short, other: &[u8]) -> Vec<u8> {
             KEYS.x25519.diffie_hellman(&other).unwrap().to_vec()
         }
         Short::P256 => {
-            let other = EcPublicKey::from_uncompressed_sec1(CurveId::P256, other).unwrap();
-            KEYS.p256.diffie_hellman(&other).unwrap().to_vec()
+            let other = EcdhPublicKey::from_uncompressed_sec1(other).unwrap();
+            KEYS.p256.diffie_hellman(&other).to_vec()
         }
     }
 }

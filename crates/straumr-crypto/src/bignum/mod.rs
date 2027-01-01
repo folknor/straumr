@@ -1,15 +1,14 @@
-//! Big integers, as RSA keys take them and hand them out.
+//! The big integers of RSA and the curves.
 //!
-//! Public integers can be written to ordinary bytes. Secret integers export only guarded bytes.
-// The arithmetic of RSA runs over `BoxedUint` in `BoxedMontModulus`, at a width known
-// only at run time. That of the curves runs over `Uint<LIMBS>`, on the stack at a width
-// that the type names, and `MontModulus` makes their constants and multiplies P-256
-// scalars. Every operation takes all limbs, so its time depends on the public size and
-// not on the value, and choices that depend on data go through `crate::ct`. The few
-// that take variable time say so.
-//
-// The other types are not exported for a second reason: only then does the compiler
-// report what nothing but a test still calls.
+//! The arithmetic of RSA runs over `BoxedUint` in `BoxedMontModulus`, at a width known
+//! only at run time. That of the curves runs over `Uint<LIMBS>`, on the stack at a width
+//! that the type names, and `MontModulus` makes their constants and multiplies P-256
+//! scalars. Every operation takes all limbs, so its time depends on the public size and
+//! not on the value, and choices that depend on data go through `crate::ct`. The few
+//! that take variable time say so.
+//!
+//! The module is private. `crate::rsa` exports the types that its keys take and hand out, and
+//! only of what nobody else can reach does the compiler report that just a test still calls it.
 
 mod boxed;
 #[cfg(test)]

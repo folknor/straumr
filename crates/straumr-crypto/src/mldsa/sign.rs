@@ -148,24 +148,21 @@ impl PrivateKey {
 const MATRIX_SLAB: usize = 8;
 
 impl PublicKey {
-    /// Verifies a pure ML-DSA signature with the empty context.
-    pub fn verify(
-        &self,
-        msg: &[u8],
-        sig: crate::signature::Signature<'_>,
-    ) -> Result<(), VerifyError> {
+    /// Verifies a pure ML-DSA signature with the empty context. One of another parameter set
+    /// than that of this key is wrong, whatever else there is to it.
+    pub fn verify(&self, msg: &[u8], sig: &Signature) -> Result<(), VerificationFailed> {
         let mu = self.representative(&[], msg).expect("empty context");
-        self.verify_mu(&mu, &Signature::from_bytes(self.set, sig.0)?)
+        self.verify_mu(&mu, sig)
     }
 
     pub(super) fn verify_mu(
         &self,
         Representative(mu): &Representative,
         sig: &Signature,
-    ) -> Result<(), VerifyError> {
+    ) -> Result<(), VerificationFailed> {
         // Before anything of it is read by the layout of this set.
         if sig.set != self.set {
-            return Err(VerifyError::Verification);
+            return Err(VerificationFailed);
         }
         let p = self.set.params();
         let fields = p.signature();
@@ -178,13 +175,13 @@ impl PublicKey {
         for bytes in encoded.chunks_exact(p.z_bytes()) {
             tmp.unpack_z(bytes, p);
             if tmp.0.iter().any(|x| x.abs() >= p.response_limit()) {
-                return Err(VerifyError::Verification);
+                return Err(VerificationFailed);
             }
             let mut v = Ntt::zero();
             v.transform(&tmp);
             z.push(v);
         }
-        sample::challenge(digest, p.tau, &mut tmp).map_err(|_| VerifyError::Verification)?;
+        sample::challenge(digest, p.tau, &mut tmp).map_err(|_| VerificationFailed)?;
         let mut c = Ntt::zero();
         c.transform(&tmp);
         let public = p.public();
@@ -258,7 +255,7 @@ impl PublicKey {
             }
             Ok(())
         } else {
-            Err(VerifyError::Verification)
+            Err(VerificationFailed)
         }
     }
 }

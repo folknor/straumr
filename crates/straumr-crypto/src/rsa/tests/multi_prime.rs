@@ -137,7 +137,7 @@ fn three_prime_pkcs1_and_pkcs8_roundtrip() {
     let t3 = inv_mod_boxed(&c.p.mul(&c.q), &c.r).unwrap();
     assert_eq!(*der, pkcs1_blob(1, &c, &c.d, &[(&c.r, &d3, &t3)], false));
 
-    let import = |coefficient: BoxedUint, policy: &RsaPolicy| {
+    let import = |coefficient: BoxedUint| {
         RsaPrivateKey::from_crt_components(
             PrivateComponents {
                 n: c.n.clone(),
@@ -158,31 +158,13 @@ fn three_prime_pkcs1_and_pkcs8_roundtrip() {
                     coefficient: coefficient.into_secret(),
                 }],
             },
-            policy,
+            ModulusSizes::DEFAULT,
         )
     };
-    assert_eq!(
-        *import(t3.clone(), &RsaPolicy::DEFAULT)
-            .unwrap()
-            .to_pkcs1_der(),
-        *der
-    );
+    assert_eq!(*import(t3.clone()).unwrap().to_pkcs1_der(), *der);
     assert!(matches!(
-        import(BoxedUint::from_u64(0), &RsaPolicy::DEFAULT),
+        import(BoxedUint::from_u64(0)),
         Err(Error::InvalidKey(crate::rsa::KeyFault::CrtMismatch))
-    ));
-    assert!(matches!(
-        import(
-            t3.clone(),
-            &RsaPolicy {
-                max_primes: 2,
-                ..RsaPolicy::DEFAULT
-            }
-        ),
-        Err(Error::PrimeCount {
-            observed: 3,
-            max: 2
-        })
     ));
     let parsed = RsaPrivateKey::from_pkcs1_der(&der).unwrap();
     assert_eq!(parsed.factor_count(), 3);

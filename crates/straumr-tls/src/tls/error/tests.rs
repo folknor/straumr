@@ -342,7 +342,6 @@ fn local_failures_keep_their_alerts() {
         (Error::Internal(I::ExtensionLength), 80),
         (Error::Internal(I::ExtensionsLength), 80),
         (Error::Internal(I::ServerNameLength), 80),
-        (Error::Internal(I::KeyExchangeCurve), 80),
         (Error::Internal(I::RecordLength), 80),
         (
             Error::Internal(I::RecordSeal(

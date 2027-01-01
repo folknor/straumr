@@ -2,7 +2,7 @@ mod blinding;
 mod key_construction;
 mod key_encoding;
 mod multi_prime;
-mod policy;
+mod sizes;
 
 use super::*;
 
@@ -330,7 +330,10 @@ fn private_keys_have_the_traits_they_promise() {
     holds::<BoxedUint>();
     holds::<RsaPrivateKey>();
     holds::<crate::ec::EcdsaPrivateKey>();
-    holds::<crate::ec::EcdhPrivateKey>();
+    holds::<crate::ec::EcdhPrivateKey<crate::ec::P256>>();
+    holds::<crate::ec::EcdhPrivateKey<crate::ec::P384>>();
+    holds::<crate::ec::EcdhPrivateKey<crate::ec::P521>>();
+    holds::<crate::SharedSecret<crate::ec::X25519PublicKey>>();
 }
 
 /// Raw private / public round trips (both directions) at modulus sizes
@@ -338,8 +341,8 @@ fn private_keys_have_the_traits_they_promise() {
 /// exponentiation kernels, under the cached-blinding CRT path and without a fault in it.
 #[test]
 fn raw_round_trips_across_sizes() {
-    for bits in [512usize, 768, 1024, 1031, 1536, 2048, 2049] {
-        let mut rng = crate::test_util::drbg(b"sizes", &bits.to_be_bytes());
+    for bits in [512u32, 768, 1024, 1031, 1536, 2048, 2049] {
+        let mut rng = crate::test_util::drbg(b"sizes", &u64::from(bits).to_be_bytes());
         let key =
             crate::rsa::fixtures::generate_fixture(bits, BoxedUint::from_u64(65537), &mut rng)
                 .unwrap();

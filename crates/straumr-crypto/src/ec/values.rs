@@ -38,6 +38,17 @@ impl<'a> Sec1Point<'a> {
             _ => Err(Error::PointTag),
         }
     }
+    /// Takes the uncompressed form alone, and looks at the length before the form.
+    pub(super) fn uncompressed(bytes: &'a [u8], width: usize) -> Result<Self, Error> {
+        if bytes.len() != Self::full_len(width) {
+            return Err(Error::PointLength);
+        }
+        // At this length a compressed tag is also a form error.
+        match Self::split(bytes, width) {
+            Ok(point @ Self::Uncompressed { .. }) => Ok(point),
+            _ => Err(Error::PointTag),
+        }
+    }
 }
 impl super::CurveId {
     /// Encoded length of an uncompressed SEC 1 point on this curve.

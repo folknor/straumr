@@ -11,7 +11,8 @@
 use alloc::vec::Vec;
 
 use super::private_op::{Blinding, RsaCrt, derive_crt, raw_private_checked, salt_from};
-use super::{Error, RsaPolicy};
+use super::work::{MAX_EXPONENT_BITS, check_prime_count};
+use super::{Error, ModulusSizes};
 use crate::bignum::{BoxedMontModulus, BoxedUint, PublicExponent, SecretInt};
 use crate::ct::{ConstantTimeEq, ConstantTimeLess};
 use crate::rng::CryptoRng;
@@ -46,16 +47,16 @@ pub(super) enum CrtInput {
     Check(SuppliedCrt),
 }
 
-// Keep the same policy through private assembly, then release it when building the public key.
-pub(super) struct CheckedPublicParts<'a> {
-    policy: &'a RsaPolicy,
+/// The two numbers of a public key that have had their checks, and the size that was found.
+pub(super) struct CheckedPublicParts {
+    bits: u32,
     n: BoxedUint,
     e: BoxedUint,
 }
-impl<'a> CheckedPublicParts<'a> {
-    pub(super) fn new(n: BoxedUint, e: BoxedUint, policy: &'a RsaPolicy) -> Result<Self, Error> {
-        validate_public_params(&n, &e, policy)?;
-        Ok(Self { n, e, policy })
+impl CheckedPublicParts {
+    pub(super) fn new(n: BoxedUint, e: BoxedUint, sizes: ModulusSizes) -> Result<Self, Error> {
+        let bits = validate_public_params(&n, &e, sizes)?;
+        Ok(Self { bits, n, e })
     }
 }
 
@@ -65,6 +66,7 @@ pub struct RsaPublicKey {
     n: BoxedUint,
     e: BoxedUint,
     pub(super) mont: BoxedMontModulus,
+    bits: u32,
     /// Modulus length in octets.
     pub(super) k: usize,
 }
@@ -129,34 +131,35 @@ impl core::fmt::Debug for RsaPrivateKey {
 // Each field with a secret in it wipes itself.
 impl straumr_base::wipe::ZeroizeOnDrop for RsaPrivateKey {}
 
-/// Check sizes on the borrowed DER before allocating either bignum.
+/// Check sizes on the borrowed DER before allocating either bignum. Gives the size of the
+/// modulus, which is among `sizes`.
 pub(super) fn check_public_sizes(
     bits: usize,
     exponent_bits: usize,
-    policy: &RsaPolicy,
-) -> Result<(), Error> {
-    if !(policy.min_bits..=policy.max_bits).contains(&bits) {
+    sizes: ModulusSizes,
+) -> Result<u32, Error> {
+    let Some(size) = u32::try_from(bits)
+        .ok()
+        .filter(|&bits| sizes.contains(bits))
+    else {
         return Err(Error::ModulusBits {
             bits,
-            policy: *policy,
+            allowed: sizes,
         });
-    }
-    if exponent_bits > policy.max_exponent_bits {
+    };
+    if exponent_bits > MAX_EXPONENT_BITS {
         return Err(Error::ExponentBits {
             bits: exponent_bits,
-            max: policy.max_exponent_bits,
+            max: MAX_EXPONENT_BITS,
         });
     }
-    Ok(())
+    Ok(size)
 }
 
-pub(super) fn validate_public_params(
-    n: &BoxedUint,
-    e: &BoxedUint,
-    policy: &RsaPolicy,
-) -> Result<(), Error> {
-    check_public_sizes(n.bit_len(), e.bit_len(), policy)?;
-    validate_public_exponent(n, e)
+fn validate_public_params(n: &BoxedUint, e: &BoxedUint, sizes: ModulusSizes) -> Result<u32, Error> {
+    let bits = check_public_sizes(n.bit_len(), e.bit_len(), sizes)?;
+    validate_public_exponent(n, e)?;
+    Ok(bits)
 }
 
 /// Validates that `(n, e)` form a well-formed RSA public exponent. RFC 8017
@@ -285,33 +288,39 @@ pub(super) fn public_exponent_shape(e: &BoxedUint) -> bool {
 }
 
 impl RsaPublicKey {
-    fn from_checked_components(parts: CheckedPublicParts<'_>) -> Self {
-        let k = parts.n.bit_len().div_ceil(8);
+    fn from_checked_components(parts: CheckedPublicParts) -> Self {
         let mont = BoxedMontModulus::new(&parts.n);
         RsaPublicKey {
             n: parts.n,
             e: parts.e,
             mont,
-            k,
+            bits: parts.bits,
+            k: parts.bits.div_ceil(8) as usize,
         }
     }
 
-    /// [`try_new_with_policy`](Self::try_new_with_policy) under
-    /// [`RsaPolicy::DEFAULT`].
+    /// [`try_new_with_sizes`](Self::try_new_with_sizes) with
+    /// [`ModulusSizes::DEFAULT`].
     pub fn try_new(n: BoxedUint, e: BoxedUint) -> Result<Self, Error> {
-        Self::try_new_with_policy(n, e, &RsaPolicy::DEFAULT)
+        Self::try_new_with_sizes(n, e, ModulusSizes::DEFAULT)
     }
 
     /// Builds a public key from modulus `n` and exponent `e`, rejecting a
-    /// modulus outside policy, an even modulus or a degenerate exponent.
-    pub fn try_new_with_policy(
+    /// modulus that is not among `sizes` or is even, and a degenerate exponent or one of more
+    /// than 256 bits.
+    pub fn try_new_with_sizes(
         n: BoxedUint,
         e: BoxedUint,
-        policy: &RsaPolicy,
+        sizes: ModulusSizes,
     ) -> Result<Self, Error> {
         Ok(Self::from_checked_components(CheckedPublicParts::new(
-            n, e, policy,
+            n, e, sizes,
         )?))
+    }
+
+    /// The size of the modulus in bits.
+    pub fn modulus_bits(&self) -> u32 {
+        self.bits
     }
 
     /// The modulus `n`.
@@ -326,11 +335,10 @@ impl RsaPublicKey {
         &self.e
     }
 
-    /// Holds the modulus and the exponent to `policy`, as
-    /// [`try_new_with_policy`](Self::try_new_with_policy) does, for a key that may have
-    /// been read under another.
-    pub(crate) fn check_policy(&self, policy: &RsaPolicy) -> Result<(), Error> {
-        validate_public_params(&self.n, &self.e, policy)
+    /// All that [`try_new_with_sizes`](Self::try_new_with_sizes) checks, for a key that may
+    /// have been read with other sizes.
+    pub(crate) fn check(&self, sizes: ModulusSizes) -> Result<(), Error> {
+        validate_public_params(&self.n, &self.e, sizes).map(drop)
     }
 
     /// The integer that `sig` was made from: RSAVP1 (RFC 8017 §5.2.2), with the length
@@ -342,6 +350,9 @@ impl RsaPublicKey {
     /// * [`crate::rsa::VerifyError::Verification`] if its value is not below the modulus. The Montgomery
     ///   power reduces its base, so without this `s + n` would pass wherever `s` does,
     ///   and anybody could make a second signature out of one.
+    // That is why an RSA signature has no type of its own, unlike one of ECDSA or ML-DSA. All
+    // that could be checked as it is read are these two, and both need the key. They are
+    // here, where nobody gets past them, and a type would only repeat them.
     pub(super) fn recover(&self, sig: &[u8]) -> Result<BoxedUint, super::VerifyError> {
         if sig.len() != self.k {
             return Err(crate::rsa::VerifyError::InvalidLength);
@@ -358,23 +369,18 @@ impl RsaPublicKey {
 }
 
 impl RsaPrivateKey {
-    /// [`RsaPublicKey::check_policy`] of the public half. Says nothing about the
-    /// private components.
-    pub(crate) fn check_public_policy(&self, policy: &RsaPolicy) -> Result<(), Error> {
-        self.public.check_policy(policy)
-    }
-
-    /// Checks public policy and all supplied CRT values in RFC 8017 order.
+    /// Checks the size of the modulus and all supplied CRT values in RFC 8017 order.
+    /// There may be eight factors at most.
     /// The factors must be odd, distinct, pairwise coprime and at least five.
     /// Their product must equal n and d must invert e modulo each factor minus one.
     /// These checks do not establish primality.
     pub fn from_crt_components(
         parts: PrivateComponents,
         crt: SuppliedCrt,
-        policy: &RsaPolicy,
+        sizes: ModulusSizes,
     ) -> Result<Self, Error> {
         let PrivateComponents { n, e, d, factors } = parts;
-        let public = CheckedPublicParts::new(n, e, policy)?;
+        let public = CheckedPublicParts::new(n, e, sizes)?;
         Self::assemble(public, d, factors, CrtInput::Check(crt))
     }
 
@@ -390,9 +396,9 @@ impl RsaPrivateKey {
     ) -> Result<Self, Error> {
         Self::assemble(
             CheckedPublicParts {
+                bits: n.bit_len() as u32,
                 n,
                 e,
-                policy: &RsaPolicy::DEFAULT,
             },
             d.into_secret(),
             Factors {
@@ -413,12 +419,12 @@ impl RsaPrivateKey {
     /// is an error. So every key
     /// has CRT parameters and what the blinding needs.
     pub(super) fn assemble(
-        parts: CheckedPublicParts<'_>,
+        parts: CheckedPublicParts,
         d: SecretInt,
         factors: Factors,
         input: CrtInput,
     ) -> Result<Self, Error> {
-        parts.policy.check_prime_count(2 + factors.others.len())?;
+        check_prime_count(2 + factors.others.len())?;
         let mut all = alloc::vec![factors.p.arithmetic(), factors.q.arithmetic()];
         all.extend(factors.others.iter().map(SecretInt::arithmetic));
         validate_private_exponent(&parts.n, d.arithmetic())?;

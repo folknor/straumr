@@ -310,15 +310,18 @@ fn run(corpus: &Corpus, part: usize, parts: usize) {
             assert!(
                 key.sign_mu(&representative, rnd.try_into().unwrap())
                     .unwrap()
-                    .as_ref()
+                    .as_bytes()
                     == sig,
                 "{id:?}"
             );
         }
+        let encoded = sig;
         let Ok(sig) = Signature::from_bytes(set, sig) else {
             assert!(matches!(want, 1 | 4), "{id:?}");
             continue;
         };
+        // Also those that are wrong are given back as they were.
+        assert!(sig.as_bytes() == encoded, "{id:?}");
         let result = public.verify_mu(&representative, &sig);
         // With a matrix to expand and keep, and with one that is there.
         let public = public.for_reuse();

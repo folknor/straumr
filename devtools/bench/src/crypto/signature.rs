@@ -25,7 +25,8 @@ mod fixture_drbg;
 use fixture_drbg::FixtureDrbg;
 use straumr_base::entropy::{EntropyError, EntropySource, OsRng};
 use straumr_crypto::ec::{
-    CurveId, EcPublicKey, EcdhPrivateKey, EcdsaPrivateKey, X25519PrivateKey, X25519PublicKey,
+    Curve, CurveId, EcdhPrivateKey, EcdhPublicKey, EcdsaPrivateKey, P256, P384, X25519PrivateKey,
+    X25519PublicKey,
 };
 use straumr_crypto::hash::Sha256;
 use straumr_crypto::mldsa::{ParameterSet, PrivateKey as MlDsaPrivateKey};
@@ -366,70 +367,75 @@ pub(super) fn signature(args: &mut Args, report: &mut Report, markers: &Markers)
     Ok(())
 }
 
-/// The key pair of one end, made anew, and the secret with the peer's key as it
-/// comes off the wire.
-fn agree(curve: Option<CurveId>, peer: &[u8]) -> Result<(Vec<u8>, Vec<u8>), Failure> {
-    let Some(curve) = curve else {
-        let key = X25519PrivateKey::try_generate(&mut OsRng).map_err(|e| e.to_string())?;
-        let peer = peer.try_into().map_err(|_| "not 32 bytes".to_owned())?;
-        let secret = key
-            .diffie_hellman(&X25519PublicKey::from_bytes(peer))
-            .map_err(|e| format!("agree: {e:?}"))?;
-        return Ok((key.public_key().to_bytes().to_vec(), secret[..].to_vec()));
-    };
-    let key = EcdhPrivateKey::try_generate(curve, &mut OsRng).map_err(|e| e.to_string())?;
-    let share = key.public_key().to_sec1();
-    let peer = EcPublicKey::from_sec1(curve, peer).map_err(|e| format!("peer: {e:?}"))?;
+/// A share and the secret with the peer's share as it comes off the wire, both for a key.
+type Agreed = Result<(Vec<u8>, Vec<u8>), Failure>;
+type Peer = Box<dyn Fn(&[u8]) -> Agreed>;
+
+fn with_x25519(key: &X25519PrivateKey, peer: &[u8]) -> Agreed {
+    let peer = peer.try_into().map_err(|_| "not 32 bytes".to_owned())?;
     let secret = key
-        .diffie_hellman(&peer)
+        .diffie_hellman(&X25519PublicKey::from_bytes(peer))
         .map_err(|e| format!("agree: {e:?}"))?;
-    Ok((share, secret.to_vec()))
+    Ok((key.public_key().to_bytes().to_vec(), secret.to_vec()))
 }
 
-/// The secret that a fixed peer gets from the share of the other end.
-type Agree = Box<dyn Fn(&[u8]) -> Result<Vec<u8>, Failure>>;
+fn with_point<C: Curve>(key: &EcdhPrivateKey<C>, peer: &[u8]) -> Agreed {
+    let share = key.public_key().to_sec1();
+    let peer = EcdhPublicKey::from_uncompressed_sec1(peer).map_err(|e| format!("peer: {e:?}"))?;
+    Ok((share, key.diffie_hellman(&peer).to_vec()))
+}
+
+/// One end of an exchange over one group.
+struct Exchange {
+    /// The share of a fixed peer, the same in every run.
+    peer: Vec<u8>,
+    /// What that peer makes of the share of the other end.
+    theirs: Peer,
+    /// A new key with the share of the peer.
+    ours: fn(&[u8]) -> Agreed,
+}
+
+impl Exchange {
+    fn x25519() -> Self {
+        let key = X25519PrivateKey::from_bytes(&seed(5, 0));
+        Self {
+            peer: key.public_key().to_bytes().to_vec(),
+            theirs: Box::new(move |other| with_x25519(&key, other)),
+            ours: |peer| {
+                let key = X25519PrivateKey::try_generate(&mut OsRng).map_err(|e| e.to_string())?;
+                with_x25519(&key, peer)
+            },
+        }
+    }
+
+    fn on<C: Curve>() -> Result<Self, Failure> {
+        let mut drbg = FixtureDrbg::<Sha256>::new(b"straumr-bench/key-agreement", b"peer")
+            .map_err(|e| e.to_string())?;
+        let key = EcdhPrivateKey::<C>::try_generate(&mut drbg).map_err(|e| e.to_string())?;
+        Ok(Self {
+            peer: key.public_key().to_sec1(),
+            theirs: Box::new(move |other| with_point(&key, other)),
+            ours: |peer| {
+                let key = EcdhPrivateKey::<C>::try_generate(&mut OsRng);
+                with_point(&key.map_err(|e| e.to_string())?, peer)
+            },
+        })
+    }
+}
 
 pub(super) fn agreement(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let group = args.string("group")?;
     let count = args.u64("count")?;
     args.finish()?;
     let mut phases = Phases::start(markers);
-    let curve = match group.as_str() {
-        "p256" => Some(CurveId::P256),
-        "p384" => Some(CurveId::P384),
-        _ => None,
-    };
     // A peer whose secret is known, so that both ends can be compared.
-    let (peer, theirs): (Vec<u8>, Agree) = match curve {
-        None => {
-            let key = X25519PrivateKey::from_bytes(&seed(5, 0));
-            let share = key.public_key().to_bytes().to_vec();
-            let secret = move |other: &[u8]| {
-                let other = other.try_into().map_err(|_| "not 32 bytes".to_owned())?;
-                key.diffie_hellman(&X25519PublicKey::from_bytes(other))
-                    .map(|s| s[..].to_vec())
-                    .map_err(|e| format!("peer: {e:?}"))
-            };
-            (share, Box::new(secret))
-        }
-        Some(curve) => {
-            // The same key in every run.
-            let mut drbg = FixtureDrbg::<Sha256>::new(b"straumr-bench/key-agreement", b"peer")
-                .map_err(|e| e.to_string())?;
-            let key = EcdhPrivateKey::try_generate(curve, &mut drbg).map_err(|e| e.to_string())?;
-            let share = key.public_key().to_sec1();
-            let secret = move |other: &[u8]| {
-                let other =
-                    EcPublicKey::from_sec1(curve, other).map_err(|e| format!("peer: {e:?}"))?;
-                key.diffie_hellman(&other)
-                    .map(|s| s.to_vec())
-                    .map_err(|e| format!("peer: {e:?}"))
-            };
-            (share, Box::new(secret))
-        }
+    let Exchange { peer, theirs, ours } = match group.as_str() {
+        "p256" => Exchange::on::<P256>()?,
+        "p384" => Exchange::on::<P384>()?,
+        _ => Exchange::x25519(),
     };
-    let (share, secret) = agree(curve, &peer)?;
-    if theirs(&share)? != secret {
+    let (share, secret) = ours(&peer)?;
+    if theirs(&share)?.1 != secret {
         return Err("the two ends have different secrets".to_owned());
     }
     report.describe(field::GROUP, group.as_str());
@@ -439,7 +445,7 @@ pub(super) fn agreement(args: &mut Args, report: &mut Report, markers: &Markers)
     let mut fold = 0u8;
     phases.open_window();
     for _ in 0..count {
-        let (share, secret) = agree(curve, black_box(&peer))?;
+        let (share, secret) = ours(black_box(&peer))?;
         fold ^= black_box(&share)[1] ^ black_box(&secret)[0];
     }
     phases.close_window();

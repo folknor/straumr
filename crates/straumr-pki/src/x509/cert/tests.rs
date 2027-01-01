@@ -1526,7 +1526,7 @@ fn rsa512_certificate_needs_explicit_policy_opt_in() {
             .subject_public_key()
             .is_err()
     );
-    let legacy = &straumr_crypto::rsa::RsaPolicy::LEGACY;
+    let all = straumr_crypto::rsa::ModulusSizes::SUPPORTED;
     let key = cert.decoded_key().clone();
     match &key {
         AnyPublicKey::Rsa(k) => assert_eq!(k.modulus().bit_len(), 512),
@@ -1534,7 +1534,7 @@ fn rsa512_certificate_needs_explicit_policy_opt_in() {
     }
     let spki = cert.spki_der().as_bytes();
     assert!(AnyPublicKey::from_spki_der(spki).is_err());
-    assert!(AnyPublicKey::from_spki_der_with_rsa_policy(spki, legacy).is_ok());
+    assert!(AnyPublicKey::from_spki_der_with_rsa_sizes(spki, all).is_ok());
     assert!(cert.subject_public_key_matches(&key));
 
     for policy in [

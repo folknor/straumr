@@ -1,7 +1,39 @@
-//! RSA work limits. Key size policy lives in RsaPolicy. The shared
+//! RSA work limits, which hold for every key. Which sizes of modulus a caller takes within
+//! them is in [`ModulusSizes`](super::ModulusSizes). The shared
 //! sampler in `rng::sample` and the sieve in `bignum::prime` have bounds of
 //! their own.
+use super::Error;
 use crate::bignum::prime::TrialDivision;
+
+/// The smallest modulus that the arithmetic takes, in bits.
+pub(super) const MIN_MODULUS_BITS: u32 = 256;
+
+/// The largest modulus, in bits. Every Montgomery multiplication is quadratic in the width
+/// of the modulus, so an unbounded one is a CPU-exhaustion lever on anything that parses
+/// keys of a peer.
+pub(super) const MAX_MODULUS_BITS: u32 = 16384;
+
+/// The largest public exponent, in bits. The public operation costs one squaring per
+/// bit of `e`, so without a cap an SPKI carrying `e ≈ n` makes every verification as
+/// expensive as a private operation. FIPS 186-5 §A.1.1 bounds `e` below `2^256`; real
+/// exponents are 3, 17 or 65537.
+pub(super) const MAX_EXPONENT_BITS: usize = 256;
+
+/// The most factors of a private key (RFC 8017 §3.2 `u`, counting `p` and `q`). The RFC
+/// sets no limit; OpenSSL generates at most five. Each costs a Montgomery context.
+pub(super) const MAX_PRIMES: usize = 8;
+
+/// Refuses a key with more than [`MAX_PRIMES`]. A reader asks for each factor before it reads
+/// it, and the assembly of a key asks again, whoever made the parts.
+pub(super) fn check_prime_count(observed: usize) -> Result<(), Error> {
+    if observed > MAX_PRIMES {
+        return Err(Error::PrimeCount {
+            observed,
+            max: MAX_PRIMES,
+        });
+    }
+    Ok(())
+}
 
 /// Miller-Rabin rounds for each prime. With independent uniform bases one composite
 /// number passes them all with a probability of at most `4^-64 = 2^-128`, whichever

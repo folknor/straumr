@@ -96,7 +96,7 @@ fn registry_checks_the_set_even_without_policy() {
     for (set, id) in SETS {
         let key = PrivateKey::from_seed(set, &[7; 32]);
         let public = CertSigner::MlDsa(&key).public_key();
-        let sig = key.try_sign(&mut rng(), b"message").unwrap();
+        let sig = key.try_sign(&mut rng(), b"message").unwrap().into_bytes();
         let policy = SignaturePolicy::empty()
             .permit(id)
             .with_min_rsa_bits(u32::MAX);

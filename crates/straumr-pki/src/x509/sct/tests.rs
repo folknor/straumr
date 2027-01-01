@@ -292,7 +292,7 @@ fn a_log_has_a_key_that_can_be_used() {
         straumr_crypto::der::Parameters::Null,
     );
     let weak = encode_sequence(&[rsa, encode_bit_string(&weak)].concat());
-    let read = AnyPublicKey::from_spki_der_with_rsa_policy(&weak, &RsaPolicy::LEGACY);
+    let read = AnyPublicKey::from_spki_der_with_rsa_sizes(&weak, ModulusSizes::SUPPORTED);
     assert!(matches!(read, Ok(AnyPublicKey::Rsa(_))));
     assert!(matches!(
         refused(&weak),

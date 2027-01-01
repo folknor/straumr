@@ -3,7 +3,7 @@
 use super::*;
 use crate::tls::TlsLimit;
 use crate::tls::codec::{ClientRandom, HRR_RANDOM, RawExtension};
-use straumr_crypto::ec::{EcdhPrivateKey, X25519PrivateKey};
+use straumr_crypto::ec::X25519PrivateKey;
 use straumr_test_support::from_hex_vec;
 
 const AES: CipherSuite = CipherSuite::AES_128_GCM_SHA256;
@@ -294,7 +294,7 @@ fn shares_are_an_ordered_subset_of_supported_groups() {
 fn valid_share(group: GroupCode) -> (GroupCode, Vec<u8>) {
     let mut rng = crate::test_util::drbg(b"valid-share", b"nonce");
     let mut point = |curve| {
-        EcdhPrivateKey::try_generate(curve, &mut rng)
+        EcdsaPrivateKey::try_generate(curve, &mut rng)
             .unwrap()
             .public_key()
             .to_sec1()

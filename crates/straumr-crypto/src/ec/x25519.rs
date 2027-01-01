@@ -256,17 +256,23 @@ impl X25519PrivateKey {
     pub fn diffie_hellman(
         &self,
         peer: &X25519PublicKey,
-    ) -> Result<crate::SharedSecret<X25519PublicKey, 32>, X25519Error> {
-        let mut out = Zeroizing::new([0; 32]);
-        x25519_into(self, peer, &mut out);
-        // Public: with a clamped scalar the output is zero iff the (public)
-        // peer point has small order, and the verdict is returned anyway.
-        if out.ct_eq(&[0u8; 32]).declassify() {
-            Err(X25519Error::SmallOrderPeer)
-        } else {
-            Ok(crate::SharedSecret::new(out))
-        }
+    ) -> Result<crate::SharedSecret<X25519PublicKey>, X25519Error> {
+        crate::SharedSecret::try_fill(|out| {
+            let out: &mut [u8; 32] = out.try_into().expect("the length of this agreement");
+            x25519_into(self, peer, out);
+            // Public: with a clamped scalar the output is zero iff the (public)
+            // peer point has small order, and the verdict is returned anyway.
+            if out.ct_eq(&[0u8; 32]).declassify() {
+                Err(X25519Error::SmallOrderPeer)
+            } else {
+                Ok(())
+            }
+        })
     }
+}
+
+impl crate::secret::Agreement for X25519PublicKey {
+    const SECRET_LEN: usize = 32;
 }
 
 /// An X25519 public key - the 32-byte u-coordinate sent to a peer.

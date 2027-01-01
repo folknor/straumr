@@ -18,10 +18,6 @@ fn try_new_rejects_degenerate_exponents() {
         (n.add(&BoxedUint::from_u64(1)), "e=n+1"),
     ];
     for (e, why) in cases {
-        let permissive = RsaPolicy {
-            max_exponent_bits: n.bit_len() + 1,
-            ..RsaPolicy::DEFAULT
-        };
         let expected = if e.bit_len() > 256 {
             Error::ExponentBits {
                 bits: e.bit_len(),
@@ -31,15 +27,25 @@ fn try_new_rejects_degenerate_exponents() {
             Error::Exponent
         };
         assert_eq!(
-            RsaPublicKey::try_new(n.clone(), e.clone()).err(),
+            RsaPublicKey::try_new(n.clone(), e).err(),
             Some(expected),
             "{why}"
         );
-        assert_eq!(
-            RsaPublicKey::try_new_with_policy(n.clone(), e, &permissive).err(),
-            Some(Error::Exponent),
-            "{why}"
-        );
+    }
+    // Only beside the smallest modulus can an exponent of a permitted size reach it.
+    let mut rng = crate::test_util::drbg(b"rsa-exponent-of-n", b"nonce");
+    let small =
+        crate::rsa::fixtures::generate_fixture(256, BoxedUint::from_u64(65537), &mut rng).unwrap();
+    let n256 = small.modulus().clone();
+    let two = BoxedUint::from_u64(2);
+    for (e, expected) in [
+        (n256.sub(&two), None),
+        (n256.clone(), Some(Error::Exponent)),
+        (n256.add(&two), Some(Error::Exponent)),
+    ] {
+        assert_eq!(e.bit_len(), 256);
+        let key = RsaPublicKey::try_new_with_sizes(n256.clone(), e, ModulusSizes::SUPPORTED);
+        assert_eq!(key.err(), expected);
     }
     // Sanity: 65537 against a real 2048-bit modulus is accepted.
     assert!(RsaPublicKey::try_new(n, BoxedUint::from_u64(65537)).is_ok());
@@ -120,7 +126,7 @@ fn from_parts(parts: [BoxedUint; 8]) -> Result<RsaPrivateKey, Error> {
             qinv: qinv.into_secret(),
             others: vec![],
         },
-        &RsaPolicy::LEGACY,
+        ModulusSizes::SUPPORTED,
     )
 }
 
@@ -193,7 +199,7 @@ fn from_crt_components_rejects_inconsistent_parts() {
             with(0, BoxedUint::from_u64(0xffff_fff1)),
             Error::ModulusBits {
                 bits: 32,
-                policy: RsaPolicy::LEGACY
+                allowed: ModulusSizes::SUPPORTED
             }
         ),
         // e

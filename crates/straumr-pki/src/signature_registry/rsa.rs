@@ -58,8 +58,8 @@ mod tests {
         let mut e = [0u8; 256];
         pk.exponent().write_be_bytes(&mut e).unwrap();
         RsaPublicKey::try_new(
-            straumr_crypto::bignum::BoxedUint::from_be_bytes(&n),
-            straumr_crypto::bignum::BoxedUint::from_be_bytes(&e),
+            straumr_crypto::rsa::BoxedUint::from_be_bytes(&n),
+            straumr_crypto::rsa::BoxedUint::from_be_bytes(&e),
         )
         .unwrap()
     }

@@ -160,8 +160,8 @@ fn legacy_sha1_chain_only_under_opt_in() {
         .write_be_bytes(&mut e_bytes)
         .unwrap();
     let boxed_pub = straumr_crypto::rsa::RsaPublicKey::try_new(
-        straumr_crypto::bignum::BoxedUint::from_be_bytes(&n_bytes),
-        straumr_crypto::bignum::BoxedUint::from_be_bytes(&e_bytes),
+        straumr_crypto::rsa::BoxedUint::from_be_bytes(&n_bytes),
+        straumr_crypto::rsa::BoxedUint::from_be_bytes(&e_bytes),
     )
     .unwrap();
     let spki = AnyPublicKey::Rsa(boxed_pub).to_spki_der();
@@ -243,8 +243,8 @@ fn rejects_inner_outer_algid_mismatch() {
         .write_be_bytes(&mut e_bytes)
         .unwrap();
     let boxed_pub = straumr_crypto::rsa::RsaPublicKey::try_new(
-        straumr_crypto::bignum::BoxedUint::from_be_bytes(&n_bytes),
-        straumr_crypto::bignum::BoxedUint::from_be_bytes(&e_bytes),
+        straumr_crypto::rsa::BoxedUint::from_be_bytes(&n_bytes),
+        straumr_crypto::rsa::BoxedUint::from_be_bytes(&e_bytes),
     )
     .unwrap();
     let spki = AnyPublicKey::Rsa(boxed_pub).to_spki_der();

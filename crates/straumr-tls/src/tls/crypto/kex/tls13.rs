@@ -4,19 +4,20 @@
 //!
 //! Shares come and go as bytes. The extensions that they travel in are for the handshakes.
 
-use super::ecdhe::EcdheKey;
+use super::ecdhe::{EcdheKey, agree_on, agree_x25519};
 use crate::tls::error::{Error, InternalFault};
 use crate::tls::fault::{HandshakeMessage, KeyShareRule, ProtocolFault};
-use crate::tls::groups::{Curve, Exchange, NamedGroup as Group};
+use crate::tls::groups::{Exchange, NamedGroup as Group};
 use alloc::vec::Vec;
 use straumr_base::wipe::Zeroizing;
-use straumr_crypto::SharedSecret;
-use straumr_crypto::ec::CurveId;
+use straumr_crypto::ec::{CurveId, EcdhPrivateKey, EcdhPublicKey, P384};
+use straumr_crypto::ec::{X25519PrivateKey, X25519PublicKey};
 use straumr_crypto::mlkem::{
     KeySeeds, MlKem768Ciphertext, MlKem768DecapsKey, MlKem768EncapsKey, MlKem1024Ciphertext,
     MlKem1024DecapsKey, MlKem1024EncapsKey,
 };
 use straumr_crypto::rng::CryptoRng;
+use straumr_crypto::{SecretBytes, SharedSecret};
 
 /// One independent scalar per offered group, even when two use the
 /// same curve. Draw all entropy before CH1 so a retry needs no RNG.
@@ -24,8 +25,8 @@ use straumr_crypto::rng::CryptoRng;
 // its old slots.
 enum Material<X, P> {
     Ecdhe(EcdheKey),
-    X25519MlKem768(EcdheKey, X),
-    P384MlKem1024(EcdheKey, P),
+    X25519MlKem768(X25519PrivateKey, X),
+    P384MlKem1024(EcdhPrivateKey<P384>, P),
 }
 type Reserved = Material<KeySeeds, KeySeeds>;
 type Sent = Material<MlKem768DecapsKey, MlKem1024DecapsKey>;
@@ -42,9 +43,7 @@ impl Shared {
 }
 
 /// The input to HKDF-Extract that a group makes.
-type EcdheSecret = Zeroizing<Vec<u8>>;
-
-const P384: Curve = Curve::Nist(CurveId::P384);
+type EcdheSecret = SecretBytes;
 
 /// Both shares and the input to HKDF use the same component order.
 #[derive(Clone, Copy)]
@@ -80,11 +79,11 @@ impl Reserved {
         Ok(match group.exchange() {
             Exchange::Classical(curve) => Self::Ecdhe(EcdheKey::generate(curve, rng)?),
             Exchange::Kem768ThenX => Self::X25519MlKem768(
-                EcdheKey::generate(Curve::X25519, rng)?,
+                X25519PrivateKey::try_generate(rng).map_err(Error::Entropy)?,
                 KeySeeds::reserve(rng).map_err(Error::Entropy)?,
             ),
             Exchange::P384ThenKem1024 => Self::P384MlKem1024(
-                EcdheKey::generate(P384, rng)?,
+                EcdhPrivateKey::try_generate(rng).map_err(Error::Entropy)?,
                 KeySeeds::reserve(rng).map_err(Error::Entropy)?,
             ),
         })
@@ -95,12 +94,12 @@ impl Reserved {
             Self::Ecdhe(key) => (key.share(), Sent::Ecdhe(key)),
             Self::X25519MlKem768(key, seed) => {
                 let (dk, ek) = MlKem768DecapsKey::from_seeds(&seed);
-                let share = Layout::X768.ordered(&key.share(), &ek.to_bytes()).concat();
+                let share = x_share(&key, &ek.to_bytes());
                 (share, Sent::X25519MlKem768(key, dk))
             }
             Self::P384MlKem1024(key, seed) => {
                 let (dk, ek) = MlKem1024DecapsKey::from_seeds(&seed);
-                let share = Layout::P1024.ordered(&key.share(), &ek.to_bytes()).concat();
+                let share = p_share(&key, &ek.to_bytes());
                 (share, Sent::P384MlKem1024(key, dk))
             }
         }
@@ -213,14 +212,14 @@ impl Shares {
             Sent::X25519MlKem768(key, dk) => {
                 let (x, ct) =
                     Layout::X768.split::<32, { MlKem768Ciphertext::BYTES }>(peer, FROM)?;
-                let dh = key.agree_x25519(&x, FROM)?;
+                let dh = agree_x25519(key, &x, FROM)?;
                 let kem = dk.decapsulate(&MlKem768Ciphertext::from_bytes(ct));
                 Ok(x_combined(&dh, &kem))
             }
             Sent::P384MlKem1024(key, dk) => {
                 let (p, ct) = Layout::P1024
                     .split::<P384_POINT, { MlKem1024Ciphertext::BYTES }>(peer, FROM)?;
-                let dh = key.agree_p384(&p, FROM)?;
+                let dh = agree_on(key, &p, FROM)?;
                 // Fixed-length decapsulation is infallible, including implicit rejection.
                 let kem = dk.decapsulate(&MlKem1024Ciphertext::from_bytes(ct));
                 Ok(p_combined(&dh, &kem))
@@ -259,22 +258,20 @@ fn answer(
         Exchange::Kem768ThenX => {
             let (x, ek) = Layout::X768.split::<32, { MlKem768EncapsKey::BYTES }>(peer, FROM)?;
             let ek = MlKem768EncapsKey::from_bytes_validated(ek).map_err(|_| bad_key())?;
-            let key = EcdheKey::generate(Curve::X25519, rng)?;
-            let dh = key.agree_x25519(&x, FROM)?;
+            let key = X25519PrivateKey::try_generate(rng).map_err(Error::Entropy)?;
+            let dh = agree_x25519(&key, &x, FROM)?;
             let (ct, kem) = ek.try_encapsulate(rng).map_err(Error::Entropy)?;
-            let share = Layout::X768.ordered(&key.share(), &ct.to_bytes()).concat();
-            Ok((share, x_combined(&dh, &kem)))
+            Ok((x_share(&key, &ct.to_bytes()), x_combined(&dh, &kem)))
         }
         Exchange::P384ThenKem1024 => {
             let (p, ek) =
                 Layout::P1024.split::<P384_POINT, { MlKem1024EncapsKey::BYTES }>(peer, FROM)?;
             // RFC 10024 §4.2 requires the FIPS 203 §7.2 encapsulation key check.
             let ek = MlKem1024EncapsKey::from_bytes_validated(ek).map_err(|_| bad_key())?;
-            let key = EcdheKey::generate(P384, rng)?;
-            let dh = key.agree_p384(&p, FROM)?;
+            let key = EcdhPrivateKey::try_generate(rng).map_err(Error::Entropy)?;
+            let dh = agree_on(&key, &p, FROM)?;
             let (ct, kem) = ek.try_encapsulate(rng).map_err(Error::Entropy)?;
-            let share = Layout::P1024.ordered(&key.share(), &ct.to_bytes()).concat();
-            Ok((share, p_combined(&dh, &kem)))
+            Ok((p_share(&key, &ct.to_bytes()), p_combined(&dh, &kem)))
         }
     }
 }
@@ -292,18 +289,31 @@ fn split<const A: usize, const B: usize>(
         .ok_or(ProtocolFault::KeyShare(message, KeyShareRule::Length).into())
 }
 
+/// What either side sends: our public key and what it has for ML-KEM.
+fn x_share(key: &X25519PrivateKey, kem: &[u8]) -> Vec<u8> {
+    Layout::X768
+        .ordered(key.public_key().as_bytes(), kem)
+        .concat()
+}
+
+fn p_share(key: &EcdhPrivateKey<P384>, kem: &[u8]) -> Vec<u8> {
+    Layout::P1024
+        .ordered(&key.public_key().to_sec1(), kem)
+        .concat()
+}
+
 fn x_combined(
-    dh: &SharedSecret<straumr_crypto::ec::X25519PublicKey, 32>,
-    kem: &SharedSecret<MlKem768EncapsKey, 32>,
+    dh: &SharedSecret<X25519PublicKey>,
+    kem: &SharedSecret<MlKem768EncapsKey>,
 ) -> EcdheSecret {
-    Layout::X768.combine(dh, &kem[..])
+    Layout::X768.combine(dh, kem)
 }
 
 fn p_combined(
-    dh: &super::ecdhe::P384Secret,
-    kem: &SharedSecret<MlKem1024EncapsKey, 32>,
+    dh: &SharedSecret<EcdhPublicKey<P384>>,
+    kem: &SharedSecret<MlKem1024EncapsKey>,
 ) -> EcdheSecret {
-    Layout::P1024.combine(dh.as_bytes(), &kem[..])
+    Layout::P1024.combine(dh, kem)
 }
 
 fn joined(first: &[u8], second: &[u8]) -> EcdheSecret {
@@ -311,7 +321,7 @@ fn joined(first: &[u8], second: &[u8]) -> EcdheSecret {
     let mut both = Zeroizing::new(Vec::with_capacity(first.len() + second.len()));
     both.extend_from_slice(first);
     both.extend_from_slice(second);
-    both
+    SecretBytes::new(both)
 }
 
 #[cfg(test)]

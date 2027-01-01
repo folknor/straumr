@@ -262,7 +262,7 @@ pub struct PrivateKeyReadOptions<'a> {
     format: Option<PrivateFormat>,
     expected: Option<PrivateKeyKind>,
     limits: Pbes2Limits,
-    rsa_policy: crate::rsa::RsaPolicy,
+    rsa_sizes: crate::rsa::ModulusSizes,
 }
 
 impl<'a> PrivateKeyReadOptions<'a> {
@@ -279,10 +279,10 @@ impl<'a> PrivateKeyReadOptions<'a> {
         self
     }
 
-    /// Sets the RSA key limits, whatever the format of the key. Other key
-    /// types ignore this setting. Defaults to [`crate::rsa::RsaPolicy::DEFAULT`].
-    pub fn rsa_policy(mut self, policy: crate::rsa::RsaPolicy) -> Self {
-        self.rsa_policy = policy;
+    /// Sets which sizes an RSA modulus may have, whatever the format of the key. Other key
+    /// types ignore this setting. Defaults to [`crate::rsa::ModulusSizes::DEFAULT`].
+    pub fn rsa_sizes(mut self, sizes: crate::rsa::ModulusSizes) -> Self {
+        self.rsa_sizes = sizes;
         self
     }
 
@@ -492,9 +492,9 @@ impl PrivateKeyReadOptions<'_> {
         let bytes = info.private_key();
         let key = match codec {
             Codec::RsaPss => return Err(unsupported),
-            Codec::Rsa => AnyPrivateKey::Rsa(RsaPrivateKey::from_pkcs1_der_with_policy(
+            Codec::Rsa => AnyPrivateKey::Rsa(RsaPrivateKey::from_pkcs1_der_with_sizes(
                 bytes,
-                &self.rsa_policy,
+                self.rsa_sizes,
             )?),
             Codec::Ec => {
                 let curve = crate::ec::CurveId::from_ec_parameters_der(
@@ -595,7 +595,7 @@ impl PrivateKeyReadOptions<'_> {
             PrivateFormat::Pkcs1 => {
                 self.permit_plain()?;
                 self.check_kind(PrivateKeyKind::Rsa)?;
-                let key = RsaPrivateKey::from_pkcs1_der_with_policy(&der, &self.rsa_policy)?;
+                let key = RsaPrivateKey::from_pkcs1_der_with_sizes(&der, self.rsa_sizes)?;
                 Ok(LoadedPrivateKey {
                     key: AnyPrivateKey::Rsa(key),
                     origin: KeyOrigin::Pkcs1,
@@ -764,11 +764,8 @@ mod tests {
             assert_eq!(read(&[&**pem, &foreign].concat()).err(), several);
         }
 
-        let strict = crate::rsa::RsaPolicy {
-            min_bits: 4096,
-            ..Default::default()
-        };
-        let opts = PrivateKeyReadOptions::new().rsa_policy(strict);
+        let strict = crate::rsa::ModulusSizes::DEFAULT.at_least(4096).unwrap();
+        let opts = PrivateKeyReadOptions::new().rsa_sizes(strict);
         let refused = opts.read_pem(&pems[2]).err();
         assert!(matches!(refused, Some(PrivateKeyError::Rsa(_))));
         // P-224 is no curve of this crate.
@@ -830,11 +827,8 @@ mod tests {
     fn dispatch_rsa() {
         let key = crate::test_util::rsa_test_key_a();
         let der = key.to_pkcs8_der();
-        let strict = crate::rsa::RsaPolicy {
-            min_bits: 4096,
-            ..Default::default()
-        };
-        let opts = PrivateKeyReadOptions::new().rsa_policy(strict);
+        let strict = crate::rsa::ModulusSizes::DEFAULT.at_least(4096).unwrap();
+        let opts = PrivateKeyReadOptions::new().rsa_sizes(strict);
         assert!(opts.read_der(&der).is_err());
         let params = pbes2::test_params(CipherChoice::Aes256Gcm);
         let pem = key
@@ -844,15 +838,16 @@ mod tests {
         let encrypted = key
             .to_pkcs8_der_encrypted(b"pw", &params, &mut rng(b"rsa-policy-der"))
             .unwrap();
-        let read = |policy: &crate::rsa::RsaPolicy| {
+        let default = crate::rsa::ModulusSizes::DEFAULT;
+        let read = |sizes| {
             crate::keys::PrivateKeyReadOptions::encrypted(b"pw")
-                .rsa_policy(*policy)
+                .rsa_sizes(sizes)
                 .read_der_as::<RsaPrivateKey>(&encrypted)
         };
-        assert!(read(&strict).is_err() && read(&crate::rsa::RsaPolicy::DEFAULT).is_ok());
+        assert!(read(strict).is_err() && read(default).is_ok());
         let public = key.public_key().to_pkcs1_pem();
-        let read = |policy| crate::rsa::RsaPublicKey::from_pkcs1_pem_with_policy(&public, policy);
-        assert!(read(&strict).is_err() && read(&crate::rsa::RsaPolicy::DEFAULT).is_ok());
+        let read = |sizes| crate::rsa::RsaPublicKey::from_pkcs1_pem_with_sizes(&public, sizes);
+        assert!(read(strict).is_err() && read(default).is_ok());
         let defaults = PrivateKeyReadOptions::new().password(b"pw");
         assert!(defaults.read_pem(&pem).is_ok());
         assert!(matches!(

@@ -111,7 +111,7 @@ fn ec(curve: CurveId, rng: &mut Drbg) -> Result<Key, Failure> {
         .map_err(failed("EC key generation"))
 }
 
-fn rsa(bits: usize, rng: &mut Drbg) -> Result<Key, Failure> {
+fn rsa(bits: u32, rng: &mut Drbg) -> Result<Key, Failure> {
     RsaPrivateKey::try_generate(bits, rng)
         .map(|key| Key::Rsa(Box::new(key)))
         .map_err(failed("RSA key generation"))

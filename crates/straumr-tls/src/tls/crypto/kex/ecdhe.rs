@@ -1,30 +1,24 @@
 //! ECDHE over one curve, for both versions and both roles. Nobody else reads the share of
 //! a peer, so the same bad one is refused in the same way everywhere.
 
-use crate::tls::error::{Error, InternalFault};
+use crate::tls::error::Error;
 use crate::tls::fault::{HandshakeMessage, KeyShareRule, ProtocolFault};
 use crate::tls::groups::Curve;
 use alloc::vec::Vec;
-use straumr_base::wipe::Zeroizing;
-use straumr_crypto::ec::{CurveId, EcPublicKey, EcdhPrivateKey};
+use straumr_crypto::ec::{self, EcdhPrivateKey, EcdhPublicKey, P256, P384};
 use straumr_crypto::ec::{X25519PrivateKey, X25519PublicKey};
 use straumr_crypto::rng::CryptoRng;
+use straumr_crypto::{SecretBytes, SharedSecret};
 
-/// Our ephemeral key. This is a handle, so moving it leaves no scalar behind: the
-/// crypto key types own their scalar allocations.
+/// Our ephemeral key on a curve that the negotiation has chosen. This is a handle, so moving it
+/// leaves no scalar behind: the crypto key types own their scalar allocations.
 pub(crate) enum EcdheKey {
     X25519(X25519PrivateKey),
-    Nist(EcdhPrivateKey),
+    P256(EcdhPrivateKey<P256>),
+    P384(EcdhPrivateKey<P384>),
 }
 
-pub(super) struct P384Secret(Zeroizing<Vec<u8>>);
-impl P384Secret {
-    pub(super) fn as_bytes(&self) -> &[u8] {
-        &self.0
-    }
-}
-
-pub(crate) struct Premaster(Zeroizing<Vec<u8>>);
+pub(crate) struct Premaster(SecretBytes);
 impl Premaster {
     pub(in crate::tls::crypto) fn bytes(&self) -> &[u8] {
         &self.0
@@ -38,34 +32,12 @@ impl EcdheKey {
     ) -> Result<Premaster, Error> {
         self.agree(peer, message).map(Premaster)
     }
-    pub(super) fn agree_p384(
-        &self,
-        peer: &[u8],
-        message: HandshakeMessage,
-    ) -> Result<P384Secret, Error> {
-        if !matches!(self,Self::Nist(key) if key.curve()==CurveId::P384) {
-            return Err(Error::Internal(InternalFault::KeyExchangeCurve));
-        }
-        self.agree(peer, message).map(P384Secret)
-    }
-    pub(super) fn agree_x25519(
-        &self,
-        peer: &[u8],
-        message: HandshakeMessage,
-    ) -> Result<straumr_crypto::SharedSecret<X25519PublicKey, 32>, Error> {
-        let Self::X25519(key) = self else {
-            return Err(Error::Internal(InternalFault::KeyExchangeCurve));
-        };
-        let refuse = |rule| ProtocolFault::KeyShare(message, rule);
-        let peer = peer.try_into().map_err(|_| refuse(KeyShareRule::Length))?;
-        key.diffie_hellman(&X25519PublicKey::from_bytes(peer))
-            .map_err(|_| refuse(KeyShareRule::NoSecret).into())
-    }
 
     pub(crate) fn generate(curve: Curve, rng: &mut impl CryptoRng) -> Result<Self, Error> {
         match curve {
             Curve::X25519 => X25519PrivateKey::try_generate(rng).map(Self::X25519),
-            Curve::Nist(curve) => EcdhPrivateKey::try_generate(curve, rng).map(Self::Nist),
+            Curve::P256 => EcdhPrivateKey::try_generate(rng).map(Self::P256),
+            Curve::P384 => EcdhPrivateKey::try_generate(rng).map(Self::P384),
         }
         .map_err(Error::Entropy)
     }
@@ -75,49 +47,63 @@ impl EcdheKey {
     pub(crate) fn share(&self) -> Vec<u8> {
         match self {
             Self::X25519(key) => key.public_key().as_bytes().to_vec(),
-            Self::Nist(key) => key.public_key().to_sec1(),
+            Self::P256(key) => key.public_key().to_sec1(),
+            Self::P384(key) => key.public_key().to_sec1(),
         }
     }
 
-    /// The secret with the owner of the share `peer`, which for a point is its x-coordinate
-    /// at the full width of the field (RFC 8446 section 7.4.2, RFC 8422 section 5.10).
-    ///
-    /// `message` is what the share came in, for the error.
-    /// Whatever is wrong with `peer` is `illegal_parameter`. Its length too: the message was
-    /// in order, and the length does not go with the group that it names. RFC 10024 section
-    /// 4.2 has the same for the hybrids.
+    /// The secret with the owner of the share `peer`, from [`agree_x25519`] or [`agree_on`].
     pub(super) fn agree(
         &self,
         peer: &[u8],
         message: HandshakeMessage,
-    ) -> Result<Zeroizing<Vec<u8>>, Error> {
-        let refuse = |rule| ProtocolFault::KeyShare(message, rule);
+    ) -> Result<SecretBytes, Error> {
         match self {
-            Self::X25519(_) => Ok(self.agree_x25519(peer, message)?.to_vec().into()),
-            Self::Nist(key) => {
-                use straumr_crypto::ec::Error as PointError;
-                let peer =
-                    EcPublicKey::from_uncompressed_sec1(key.curve(), peer).map_err(|error| {
-                        refuse(match error {
-                            PointError::PointLength => KeyShareRule::Length,
-                            PointError::PointTag => KeyShareRule::Form,
-                            _ => KeyShareRule::Point,
-                        })
-                    })?;
-                // Fails for a point of another curve alone, and this one was read for ours. The
-                // identity cannot come out of a point on a curve of prime order and a scalar in
-                // `[1, n-1]`.
-                key.diffie_hellman(&peer)
-                    .map_err(|_| Error::Internal(InternalFault::KeyExchangeCurve))
-            }
+            Self::X25519(key) => agree_x25519(key, peer, message).map(SharedSecret::into_bytes),
+            Self::P256(key) => agree_on(key, peer, message).map(SharedSecret::into_bytes),
+            Self::P384(key) => agree_on(key, peer, message).map(SharedSecret::into_bytes),
         }
     }
+}
+
+// `message` is what a share came in, for the error. Whatever is wrong with `peer` is
+// `illegal_parameter`. Its length too: the message was in order, and the length does not go with
+// the group that it names. RFC 10024 section 4.2 has the same for the hybrids.
+
+/// The secret with the owner of the X25519 share `peer`.
+pub(super) fn agree_x25519(
+    key: &X25519PrivateKey,
+    peer: &[u8],
+    message: HandshakeMessage,
+) -> Result<SharedSecret<X25519PublicKey>, Error> {
+    let refuse = |rule| ProtocolFault::KeyShare(message, rule);
+    let peer = peer.try_into().map_err(|_| refuse(KeyShareRule::Length))?;
+    key.diffie_hellman(&X25519PublicKey::from_bytes(peer))
+        .map_err(|_| refuse(KeyShareRule::NoSecret).into())
+}
+
+/// The secret with the owner of the point `peer`, which is the x-coordinate at the full width of
+/// the field (RFC 8446 section 7.4.2, RFC 8422 section 5.10).
+pub(super) fn agree_on<C: ec::Curve>(
+    key: &EcdhPrivateKey<C>,
+    peer: &[u8],
+    message: HandshakeMessage,
+) -> Result<SharedSecret<EcdhPublicKey<C>>, Error> {
+    let peer = EcdhPublicKey::from_uncompressed_sec1(peer).map_err(|error| {
+        let rule = match error {
+            ec::Error::PointLength => KeyShareRule::Length,
+            ec::Error::PointTag => KeyShareRule::Form,
+            _ => KeyShareRule::Point,
+        };
+        ProtocolFault::KeyShare(message, rule)
+    })?;
+    Ok(key.diffie_hellman(&peer))
 }
 
 #[cfg(test)]
 impl Premaster {
     pub(crate) fn fixture(bytes: &[u8]) -> Self {
-        Self(bytes.to_vec().into())
+        Self(SecretBytes::new(bytes.to_vec().into()))
     }
 }
 
@@ -125,14 +111,14 @@ impl Premaster {
 mod tests {
     use super::*;
     use crate::test_util::FixtureDrbg;
+    use straumr_crypto::ec::{CurveId, EcPublicKey};
     use straumr_crypto::hash::Sha256;
 
-    /// P-521 as well, which no group has.
-    const CURVES: [(Curve, usize, usize); 4] = [
-        (Curve::X25519, 32, 32),
-        (Curve::Nist(CurveId::P256), 65, 32),
-        (Curve::Nist(CurveId::P384), 97, 48),
-        (Curve::Nist(CurveId::P521), 133, 66),
+    /// With the length of a share and of a secret, and what the points are on.
+    const CURVES: [(Curve, usize, usize, Option<CurveId>); 3] = [
+        (Curve::X25519, 32, 32, None),
+        (Curve::P256, 65, 32, Some(CurveId::P256)),
+        (Curve::P384, 97, 48, Some(CurveId::P384)),
     ];
 
     const CKE: HandshakeMessage = HandshakeMessage::ClientKeyExchange;
@@ -144,7 +130,7 @@ mod tests {
     #[test]
     fn both_ends_agree() {
         let mut rng = rng(b"agree");
-        for (curve, share, secret) in CURVES {
+        for (curve, share, secret, _) in CURVES {
             let [ours, theirs] = [(); 2].map(|()| EcdheKey::generate(curve, &mut rng).unwrap());
             assert_eq!(ours.share().len(), share);
             let agreed = ours.agree(&theirs.share(), CKE).unwrap();
@@ -156,12 +142,12 @@ mod tests {
     #[test]
     fn every_bad_share_is_an_illegal_parameter() {
         let mut rng = rng(b"bad");
-        for (curve, length, _) in CURVES {
+        for (curve, length, _, points) in CURVES {
             let key = EcdheKey::generate(curve, &mut rng).unwrap();
             let good = key.share();
-            let zeros = match curve {
-                Curve::X25519 => KeyShareRule::NoSecret,
-                Curve::Nist(_) => KeyShareRule::Form,
+            let zeros = match points {
+                None => KeyShareRule::NoSecret,
+                Some(_) => KeyShareRule::Form,
             };
             let mut bad = alloc::vec![
                 (Vec::new(), KeyShareRule::Length),
@@ -169,7 +155,7 @@ mod tests {
                 ([&good[..], &[0]].concat(), KeyShareRule::Length),
                 (alloc::vec![0; length], zeros),
             ];
-            if let Curve::Nist(id) = curve {
+            if let Some(id) = points {
                 let changed = |change: &dyn Fn(&mut Vec<u8>)| {
                     let mut share = good.clone();
                     change(&mut share);

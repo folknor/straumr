@@ -9,7 +9,7 @@ use super::{PssParamsError, PssRestriction, PssRule, SubjectPublicKeyInfo};
 use crate::der::{PemLabel, encode_bit_string, encode_sequence, pem_decode, pem_encode};
 use crate::ec::{CurveId, EcPublicKey, X25519PublicKey};
 use crate::rsa::PssParams;
-use crate::rsa::{RsaPolicy, RsaPublicKey};
+use crate::rsa::{ModulusSizes, RsaPublicKey};
 #[cfg(test)]
 use crate::{algorithm_oid, der::algorithm_identifier};
 
@@ -165,31 +165,31 @@ impl AnyPublicKey {
     /// Any other algorithm, `id-Ed25519` among them, is
     /// [`PublicKeyError::UnsupportedAlgorithm`].
     pub fn from_spki_der(der: &[u8]) -> Result<Self, PublicKeyError> {
-        Self::from_spki_der_with_rsa_policy(der, &RsaPolicy::DEFAULT)
+        Self::from_spki_der_with_rsa_sizes(der, ModulusSizes::DEFAULT)
     }
 
-    /// Decode under structural bounds for a caller applying its own
+    /// Decode an RSA key of any size that is supported, for a caller applying its own
     /// strength policy. Admission must happen before authentication.
     pub fn parse_spki(der: &[u8]) -> Result<Self, PublicKeyError> {
-        Self::from_spki_der_with_rsa_policy(der, &RsaPolicy::LEGACY)
+        Self::from_spki_der_with_rsa_sizes(der, ModulusSizes::SUPPORTED)
     }
 
-    /// [`from_spki_der`](Self::from_spki_der) with an RSA key
-    /// (`rsaEncryption` or `id-RSASSA-PSS`) held to `rsa` instead of
-    /// [`RsaPolicy::DEFAULT`]. [`RsaPolicy::LEGACY`] reads keys down to 256
+    /// [`from_spki_der`](Self::from_spki_der) with the modulus of an RSA key
+    /// (`rsaEncryption` or `id-RSASSA-PSS`) among `sizes` instead of
+    /// [`ModulusSizes::DEFAULT`]. [`ModulusSizes::SUPPORTED`] reads keys down to 256
     /// bits, for legacy / test material such as 512-bit certificates. Every
     /// other check is unchanged.
     ///
     /// Whether a key of that size is strong enough is then for the caller to
     /// decide. Verifying a signature with it demands no strength.
-    pub fn from_spki_der_with_rsa_policy(
+    pub fn from_spki_der_with_rsa_sizes(
         der: &[u8],
-        rsa: &RsaPolicy,
+        sizes: ModulusSizes,
     ) -> Result<Self, PublicKeyError> {
-        Self::decode(SubjectPublicKeyInfo::from_der(der)?, rsa)
+        Self::decode(SubjectPublicKeyInfo::from_der(der)?, sizes)
     }
-    fn decode(spki: SubjectPublicKeyInfo<'_>, policy: &RsaPolicy) -> Result<Self, PublicKeyError> {
-        let rsa = |bits: &[u8]| RsaPublicKey::from_pkcs1_der_with_policy(bits, policy);
+    fn decode(spki: SubjectPublicKeyInfo<'_>, sizes: ModulusSizes) -> Result<Self, PublicKeyError> {
+        let rsa = |bits: &[u8]| RsaPublicKey::from_pkcs1_der_with_sizes(bits, sizes);
 
         let (algorithm, key) = (spki.algorithm(), spki.key());
         let codec = Codec::of(algorithm.oid()).ok_or(PublicKeyError::UnsupportedAlgorithm)?;
@@ -228,13 +228,13 @@ impl AnyPublicKey {
         Self::from_spki_der(&pem_decode(pem, SPKI_LABEL)?)
     }
 
-    /// [`from_spki_pem`](Self::from_spki_pem) under an RSA policy, as
-    /// [`from_spki_der_with_rsa_policy`](Self::from_spki_der_with_rsa_policy).
-    pub fn from_spki_pem_with_rsa_policy(
+    /// [`from_spki_pem`](Self::from_spki_pem) with an RSA modulus among `sizes`, as
+    /// [`from_spki_der_with_rsa_sizes`](Self::from_spki_der_with_rsa_sizes).
+    pub fn from_spki_pem_with_rsa_sizes(
         pem: &str,
-        rsa: &RsaPolicy,
+        sizes: ModulusSizes,
     ) -> Result<Self, PublicKeyError> {
-        Self::from_spki_der_with_rsa_policy(&pem_decode(pem, SPKI_LABEL)?, rsa)
+        Self::from_spki_der_with_rsa_sizes(&pem_decode(pem, SPKI_LABEL)?, sizes)
     }
 }
 
@@ -255,15 +255,15 @@ impl RsaPublicKey {
 
     /// Decodes a PKCS#1 PEM public key.
     pub fn from_pkcs1_pem(pem: &str) -> Result<Self, PublicKeyError> {
-        Self::from_pkcs1_pem_with_policy(pem, &RsaPolicy::DEFAULT)
+        Self::from_pkcs1_pem_with_sizes(pem, ModulusSizes::DEFAULT)
     }
 
-    /// [`from_pkcs1_pem`](Self::from_pkcs1_pem) under `policy`.
-    pub fn from_pkcs1_pem_with_policy(
+    /// [`from_pkcs1_pem`](Self::from_pkcs1_pem) with a modulus among `sizes`.
+    pub fn from_pkcs1_pem_with_sizes(
         pem: &str,
-        policy: &RsaPolicy,
+        sizes: ModulusSizes,
     ) -> Result<Self, PublicKeyError> {
-        Self::from_pkcs1_der_with_policy(&pem_decode(pem, PemLabel::RsaPublicKey)?, policy)
+        Self::from_pkcs1_der_with_sizes(&pem_decode(pem, PemLabel::RsaPublicKey)?, sizes)
             .map_err(Into::into)
     }
 }
@@ -276,7 +276,7 @@ impl PublicKey {
         if !matches!(Codec::of(spki.algorithm().oid()), Some(Codec::MlDsa(_))) {
             return Err(PublicKeyError::UnsupportedAlgorithm);
         }
-        match AnyPublicKey::decode(spki, &RsaPolicy::DEFAULT)? {
+        match AnyPublicKey::decode(spki, ModulusSizes::DEFAULT)? {
             AnyPublicKey::MlDsa(k) => Ok(k),
             _ => unreachable!("ML-DSA identifier"),
         }
@@ -307,7 +307,7 @@ mod tests {
     }
 
     #[test]
-    fn spki_keeps_policy_and_encoding_errors_distinct() {
+    fn spki_keeps_size_and_encoding_errors_distinct() {
         let spki =
             |alg: Vec<u8>, bits: &[u8]| encode_sequence(&[alg, encode_bit_string(bits)].concat());
         let rsa = |key: &[u8]| {
@@ -322,7 +322,7 @@ mod tests {
             rsa(&huge),
             Some(PublicKeyError::Rsa(crate::rsa::Error::ModulusBits {
                 bits: 20000,
-                policy: RsaPolicy::DEFAULT
+                allowed: ModulusSizes::DEFAULT
             }))
         );
         assert!(matches!(

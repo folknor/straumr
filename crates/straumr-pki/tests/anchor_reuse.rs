@@ -6,8 +6,9 @@
 //! expands it in parts takes 8 KiB at once.
 
 use straumr_base::entropy::OsRng;
+use straumr_crypto::keys::AnyPublicKey;
 use straumr_crypto::mldsa::{ParameterSet, PrivateKey, VerifyError};
-use straumr_crypto::signature::Signature;
+use straumr_crypto::signature::{self, Signature, SignatureAlgorithm};
 use straumr_pki::issue::{Issuer, Profile};
 use straumr_pki::signature_registry::{AlgorithmId, SignaturePolicy};
 use straumr_pki::x509::{CertSigner, Certificate, DeclaredRole, DistinguishedName, Time, Validity};
@@ -54,7 +55,8 @@ fn check(policy: &CertificatePolicy, leaf: &[u8]) -> (bool, Measured) {
 fn a_signature_of_the_wrong_form_expands_no_matrix() {
     let set = ParameterSet::MlDsa65;
     let key = PrivateKey::from_seed(set, &[1; 32]);
-    let public = key.public_key().clone().for_reuse();
+    let public = AnyPublicKey::MlDsa(key.public_key().clone()).for_reuse();
+    let pair = SignatureAlgorithm::MlDsa(set).with_key(&public).unwrap();
     let good = key.try_sign(&mut OsRng, b"message").unwrap().into_bytes();
     // Zeros in the response, between the commitment and the hints, are out of its range.
     let mut range = good.clone();
@@ -62,14 +64,14 @@ fn a_signature_of_the_wrong_form_expands_no_matrix() {
     // The hints end with how many there are up to each row, 55 at most.
     let mut hints = good.clone();
     *hints.last_mut().unwrap() = 56;
-    let verify = |bytes| measure(|| public.verify(b"message", Signature(bytes)));
+    let verify = |bytes| measure(|| pair.verify(b"message", Signature(bytes)));
     for (bytes, error) in [
         (&good[1..], VerifyError::MalformedSignature),
         (&hints[..], VerifyError::MalformedSignature),
         (&range[..], VerifyError::Verification),
     ] {
         let (result, measured) = verify(bytes);
-        assert_eq!(result, Err(error));
+        assert_eq!(result, Err(signature::VerifyError::MlDsa(error)));
         assert_eq!(measured.at_least(16 * 1024), 0, "{measured:?}");
     }
     let (result, measured) = verify(&good);

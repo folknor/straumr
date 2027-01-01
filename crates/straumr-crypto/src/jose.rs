@@ -4,7 +4,7 @@ use crate::hash::Sha256;
 use crate::keys::AnyPublicKey;
 use crate::keys::{PrivateKeyError, PrivateKeyReadOptions};
 use crate::rng::CryptoRng;
-use crate::rsa::{Error, RsaPolicy, RsaPrivateKey, RsaPublicKey};
+use crate::rsa::{Error, ModulusSizes, RsaPrivateKey, RsaPublicKey};
 #[cfg(test)]
 use crate::{
     hash::HashId,
@@ -23,15 +23,14 @@ fn ps256() -> SignatureAlgorithm {
 /// The keys for it, on both sides: RFC 7518 §3.5 demands 2048 bits.
 // The ceiling is that of the parsers. What a peer of a connection may have for a key is
 // decided elsewhere and does not govern tokens.
-const POLICY: RsaPolicy = RsaPolicy {
-    min_bits: 2048,
-    ..RsaPolicy::DEFAULT
-};
+const SIZES: ModulusSizes = ModulusSizes::DEFAULT
+    .at_least(2048)
+    .expect("the default goes further");
 
 /// JOSE PS256 signing with SHA-256, MGF1-SHA256 and a fresh 32-byte salt.
 ///
 /// [`Ps256Verifier`] is the other side. The modulus has 2048 to 16384 bits. For
-/// stricter limits read the key under an [`RsaPolicy`] of your own and pass it to
+/// stricter limits read the key with [`ModulusSizes`] of your own and pass it to
 /// [`new`](Self::new).
 #[derive(Debug)]
 pub struct Ps256Signer(RsaPrivateKey);
@@ -44,7 +43,7 @@ impl Ps256Signer {
     /// prime. A signature that comes out wrong because of that is not returned:
     /// signing fails with [`crate::rsa::SignError::SelfCheck`].
     pub fn new(key: RsaPrivateKey) -> Result<Self, Error> {
-        key.check_public_policy(&POLICY)?;
+        key.public_key().check(SIZES)?;
         Ok(Self(key))
     }
 
@@ -53,14 +52,14 @@ impl Ps256Signer {
     /// `id-RSASSA-PSS`.
     pub fn from_pem(pem: &str) -> Result<Self, PrivateKeyError> {
         PrivateKeyReadOptions::new()
-            .rsa_policy(POLICY)
+            .rsa_sizes(SIZES)
             .read_pem_as(pem)
             .map(Self)
     }
-    /// Load unencrypted PKCS#8 DER under the same policy.
+    /// Load unencrypted PKCS#8 DER, with a modulus of the same sizes.
     pub fn from_pkcs8_der(der: &[u8]) -> Result<Self, PrivateKeyError> {
         PrivateKeyReadOptions::new()
-            .rsa_policy(POLICY)
+            .rsa_sizes(SIZES)
             .read_der_as(der)
             .map(Self)
     }
@@ -145,20 +144,20 @@ impl Ps256Verifier {
     ///   exponent that is no good.
     pub fn new(key: AnyPublicKey) -> Result<Self, VerifierError> {
         use crate::signature::KeyMismatch;
-        let policy = match &key {
-            AnyPublicKey::Rsa(k) | AnyPublicKey::RsaPss(k, _) => k.check_policy(&POLICY),
-            // Only RSA has a modulus policy. Fitting decides the key kind.
+        let fit_for_use = match &key {
+            AnyPublicKey::Rsa(k) | AnyPublicKey::RsaPss(k, _) => k.check(SIZES),
+            // Only RSA has a modulus. Fitting decides the key kind.
             AnyPublicKey::Ecdsa(_) | AnyPublicKey::MlDsa(_) | AnyPublicKey::X25519(_) => Ok(()),
         };
         let pair = ps256().with_owned_key(key).map_err(|cause| match cause {
             KeyMismatch::Kind | KeyMismatch::VerificationOnly => VerifierError::RsaRequired,
             KeyMismatch::Restriction => VerifierError::PssRestriction,
-            KeyMismatch::NoRoom(_) => match policy {
+            KeyMismatch::NoRoom(_) => match fit_for_use {
                 Err(error) => VerifierError::Rsa(error),
                 Ok(()) => unreachable!("PS256 fits a 2048-bit modulus"),
             },
         })?;
-        policy.map_err(VerifierError::Rsa)?;
+        fit_for_use.map_err(VerifierError::Rsa)?;
         Ok(Self(pair))
     }
 
@@ -226,7 +225,7 @@ mod tests {
     fn small() -> RsaPrivateKey {
         let pem = include_str!("../testdata/rsa512_selfsigned_key.pem");
         crate::keys::PrivateKeyReadOptions::new()
-            .rsa_policy(RsaPolicy::LEGACY)
+            .rsa_sizes(ModulusSizes::SUPPORTED)
             .pem_format(crate::keys::PrivateFormat::Pkcs8)
             .read_pem_as::<RsaPrivateKey>(pem)
             .unwrap()
@@ -237,7 +236,7 @@ mod tests {
         let good = rsa_test_key_a();
         let expected = Error::ModulusBits {
             bits: 512,
-            policy: POLICY,
+            allowed: SIZES,
         };
         assert_eq!(Ps256Signer::new(small()).err(), Some(expected));
         // Anybody can sign for e = 1.
@@ -294,7 +293,7 @@ mod tests {
         let refused = |key| Ps256Verifier::new(key).err();
         let size = Error::ModulusBits {
             bits: 512,
-            policy: POLICY,
+            allowed: SIZES,
         };
         assert_eq!(
             refused(AnyPublicKey::Rsa(small().public_key().clone())),

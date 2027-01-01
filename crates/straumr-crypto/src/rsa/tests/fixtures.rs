@@ -1,7 +1,8 @@
 //! Test keys, raw primitive checks and generation.
 use super::key::public_exponent_shape;
 use super::private_op::{Blinder, crt_for_test, raw_private_checked};
-use super::{RsaPolicy, RsaPrivateKey, SignError as Error};
+use super::work::MAX_EXPONENT_BITS;
+use super::{ModulusSizes, RsaPrivateKey, SignError as Error};
 use crate::bignum::BoxedUint;
 use crate::bignum::prime::TrialDivision;
 use crate::bignum::test_support::inverse_oracle::inv_mod_boxed;
@@ -12,20 +13,13 @@ use alloc::{vec, vec::Vec};
 use core::sync::atomic::Ordering;
 use straumr_test_support::observed;
 
-/// Smallest modulus [`generate_fixture`] produces and [`RsaPrivateKey::from_crt_components`] accepts under the legacy policy:
-/// [`RsaPolicy::LEGACY`]'s floor, so every generated key reads back under it.
-/// Both primes have 128 bits or more, far above the trial-division table.
-pub(super) const MIN_RSA_KEYGEN_BITS: usize = RsaPolicy::LEGACY.min_bits;
-
 /// Whether `e` is a public exponent key generation can use for a `bits`-bit
 /// modulus: odd, `≥ 3`, below `2^256` (FIPS 186-5 §A.1.1), and below
 /// `2^(bits − 1)` - the generated `n` is at least that, so `e < n` holds and
 /// the key passes `validate_public_exponent` (only binding for sizes
 /// under 257 bits).
-fn keygen_exponent_ok(bits: usize, e: &BoxedUint) -> bool {
-    public_exponent_shape(e)
-        && e.bit_len() <= RsaPolicy::DEFAULT.max_exponent_bits
-        && e.bit_len() < bits
+fn keygen_exponent_ok(bits: u32, e: &BoxedUint) -> bool {
+    public_exponent_shape(e) && e.bit_len() <= MAX_EXPONENT_BITS && e.bit_len() < bits as usize
 }
 
 /// The integer of a raw-primitive `input` of at most `k` octets, checked to be a
@@ -54,7 +48,7 @@ pub(super) fn crt_params(key: &RsaPrivateKey) -> (&BoxedUint, &BoxedUint, &Boxed
 }
 
 /// The modulus of `key` and its factors with the exponents `e = d = 1`. The private
-/// parts are consistent, and no parser and no policy takes the public exponent.
+/// parts are consistent, and no parser takes the public exponent.
 pub(crate) fn with_exponent_one(key: &RsaPrivateKey) -> RsaPrivateKey {
     let one = BoxedUint::from_u64(1);
     let (p, q) = (
@@ -203,7 +197,7 @@ pub(super) fn raw_private(
     m.to_be_bytes(key.public.k).map_err(|_| Error::SelfCheck)
 }
 
-/// A test key with a modulus of 256 to 16384 bits and any public exponent, where
+/// A test key with a modulus of any size that is supported and any public exponent, where
 /// [`RsaPrivateKey::try_generate`] makes only what is fit for use.
 ///
 /// # Errors
@@ -216,18 +210,13 @@ pub(super) fn raw_private(
     reason = "the callers make the exponent on the spot"
 )]
 pub(crate) fn generate_fixture<R: CryptoRng>(
-    bits: usize,
+    bits: u32,
     e: BoxedUint,
     rng: &mut R,
 ) -> Result<RsaPrivateKey, crate::rsa::GenerationError> {
-    if !(MIN_RSA_KEYGEN_BITS..=RsaPolicy::LEGACY.max_bits).contains(&bits) {
-        return Err(crate::rsa::GenerationError::ModulusBits {
-            bits,
-            policy: RsaPolicy::LEGACY,
-        });
-    }
-    if !keygen_exponent_ok(bits, &e) {
+    let sizes = ModulusSizes::SUPPORTED;
+    if sizes.contains(bits) && !keygen_exponent_ok(bits, &e) {
         return Err(crate::rsa::GenerationError::InvalidExponent);
     }
-    super::keygen::generate(bits, &e, rng, &RsaPolicy::LEGACY)
+    super::keygen::generate(bits, &e, rng, sizes)
 }

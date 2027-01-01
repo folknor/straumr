@@ -51,7 +51,7 @@ anchors needed beyond 2028. See [transition dates and primary sources](https://g
 | `kdf` | HKDF and PBKDF2 |
 | `rng` | `RngCore`, `CryptoRng`, entropy-backed `SecureDrbg` and deterministic `HmacDrbg` |
 | `ec` | ECDSA and ECDH over P-256, P-384 and P-521, and X25519 |
-| `rsa` | PKCS#1 v1.5 and PSS signatures, key generation, and the sizes a caller accepts |
+| `rsa` | PKCS#1 v1.5 and PSS signatures, key generation, the sizes a caller accepts, and the numbers in a key: `BoxedUint` for the public and `SecretInt` for the private ones, without arithmetic |
 | `mlkem`, `mldsa` | ML-KEM-768 and ML-KEM-1024, and the three sets of ML-DSA |
 | `signature` | `SignatureAlgorithm`, its identifier in certificates, and signing and verifying with a key that fits it |
 | `keys` | `PrivateKeyReadOptions` and `AnyPrivateKey` for PKCS#8, encrypted or not, and for the SEC 1 and PKCS#1 keys of a PEM file, and `AnyPublicKey` for `SubjectPublicKeyInfo` |
@@ -59,13 +59,13 @@ anchors needed beyond 2028. See [transition dates and primary sources](https://g
 | `der` | Strict DER and PEM primitives |
 | `algorithm_oid` | The object identifiers of algorithms, kinds of key, curves and digests |
 | `ct` | Constant-time comparison and selection |
-| `bignum` | The numbers in an RSA key, `BoxedUint` for the public and `SecretInt` for the private ones, without arithmetic |
 | `telemetry` | The events that this crate reports to diagnostics |
 
 `straumr_base::wipe` provides `Zeroizing` and the traits behind it. This crate exports
 `Choice`, a truth value that is not branched on. An exported
 private key is a `SecretBytes` or a `SecretPem`. Both wipe themselves too, and can
-be read and written to a file but not changed.
+be read and written to a file but not changed. What two sides agree on is a
+`SharedSecret`, which does the same and has the kind of agreement in its type.
 
 ## Sealing a message
 

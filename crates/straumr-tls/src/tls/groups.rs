@@ -8,7 +8,8 @@ use straumr_crypto::ec::CurveId;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Curve {
     X25519,
-    Nist(CurveId),
+    P256,
+    P384,
 }
 
 /// Local exchange, including the component order of RFC 10024.
@@ -28,11 +29,11 @@ macro_rules! group_rows {
             Secp384r1MlKem1024 SECP384R1MLKEM1024 0x11ed "SecP384r1MLKEM1024"
                 (Exchange::P384ThenKem1024) (None),
             Secp384r1 SECP384R1 0x0018 "secp384r1"
-                (Exchange::Classical(Curve::Nist(CurveId::P384))) (Some(CurveId::P384)),
+                (Exchange::Classical(Curve::P384)) (Some(CurveId::P384)),
             X25519 X25519 0x001d "x25519"
                 (Exchange::Classical(Curve::X25519)) (None),
             Secp256r1 SECP256R1 0x0017 "secp256r1"
-                (Exchange::Classical(Curve::Nist(CurveId::P256))) (Some(CurveId::P256));
+                (Exchange::Classical(Curve::P256)) (Some(CurveId::P256));
             SECP521R1 0x0019 P521
         }
     };

@@ -57,23 +57,29 @@ fn rejects_public_exponent_above_256_bits() {
             max: 256
         })
     ));
-    // Encode under a wider policy, then parse both forms under the default.
-    let wide = RsaPublicKey::try_new_with_policy(
-        n.clone(),
-        big_e,
-        &RsaPolicy {
-            max_exponent_bits: 2000,
-            ..RsaPolicy::DEFAULT
-        },
-    )
-    .unwrap();
-    assert!(
-        crate::keys::AnyPublicKey::from_spki_der(
-            &crate::keys::AnyPublicKey::Rsa(wide.clone()).to_spki_der()
-        )
-        .is_err()
-    );
-    assert!(RsaPublicKey::from_pkcs1_der(&wide.to_pkcs1_der()).is_err());
+    // No key has such an exponent, so both forms are written by hand. One bit too many is
+    // refused too.
+    let mut e257 = vec![0u8; 33];
+    e257[0] = 1;
+    e257[32] = 1;
+    for (e, bits) in [(&e_bytes, 2000), (&e257, 257)] {
+        use crate::der::{Parameters, algorithm_identifier, encode_bit_string, encode_integer};
+        let refusal = Error::ExponentBits { bits, max: 256 };
+        let n = n.minimal_be_bytes();
+        let pkcs1 = crate::der::encode_sequence(&[encode_integer(&n), encode_integer(e)].concat());
+        assert_eq!(RsaPublicKey::from_pkcs1_der(&pkcs1).err(), Some(refusal));
+        let rsa = algorithm_identifier(crate::algorithm_oid::RSA_ENCRYPTION, Parameters::Null);
+        let spki = crate::der::encode_sequence(&[rsa, encode_bit_string(&pkcs1)].concat());
+        assert_eq!(
+            crate::keys::AnyPublicKey::from_spki_der(&spki).err(),
+            Some(refusal.into())
+        );
+        // It is the same for a private key, before its secret parts are read.
+        let private = crate::der::encode_sequence(
+            &[encode_integer(&[0]), encode_integer(&n), encode_integer(e)].concat(),
+        );
+        assert_eq!(RsaPrivateKey::from_pkcs1_der(&private).err(), Some(refusal));
+    }
     // A 256-bit odd e is the boundary and still accepted.
     let mut e_bytes = vec![0u8; 32];
     e_bytes[0] = 0x80;
@@ -83,17 +89,6 @@ fn rejects_public_exponent_above_256_bits() {
     let key = RsaPublicKey::try_new(n, e256).unwrap();
     let der = key.to_pkcs1_der();
     assert!(RsaPublicKey::from_pkcs1_der(&der).is_ok());
-    let policy = RsaPolicy {
-        max_exponent_bits: 255,
-        ..RsaPolicy::DEFAULT
-    };
-    assert!(matches!(
-        RsaPublicKey::from_pkcs1_der_with_policy(&der, &policy),
-        Err(Error::ExponentBits {
-            bits: 256,
-            max: 255
-        })
-    ));
 }
 
 /// The PKCS#1 private-key parser must reject `d = 0` and
@@ -414,7 +409,7 @@ fn from_pkcs1_der_rejects_oversized_primes_before_multiplication() {
         ),
     ] {
         assert!(matches!(
-            RsaPrivateKey::from_pkcs1_der_with_policy(&der, &RsaPolicy::LEGACY),
+            RsaPrivateKey::from_pkcs1_der_with_sizes(&der, ModulusSizes::SUPPORTED),
             Err(Error::InvalidKey(crate::rsa::KeyFault::ComponentWidth))
         ));
     }
@@ -447,7 +442,7 @@ fn from_pkcs1_der_rejects_oversized_primes_before_multiplication() {
                 qinv: BoxedUint::from_u64(3).into_secret(),
                 others: vec![]
             },
-            &RsaPolicy::LEGACY
+            ModulusSizes::SUPPORTED
         )
         .is_err()
     );

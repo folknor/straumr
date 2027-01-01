@@ -145,8 +145,8 @@ impl core::fmt::Debug for BoxedUint {
 
 /// An integer whose value is secret. Only guarded fixed-width exports are available.
 ///
-/// ```compile_fail
-/// use straumr_crypto::bignum::SecretInt;
+/// ```compile_fail,E0599
+/// use straumr_crypto::rsa::SecretInt;
 /// let d = SecretInt::from_be_bytes(&[3]);
 /// let bits = d.bit_len();
 /// ```

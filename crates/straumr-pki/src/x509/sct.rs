@@ -42,7 +42,7 @@ use straumr_crypto::ec::CurveId;
 #[cfg(test)]
 use straumr_crypto::hash::{Digest, Sha256};
 use straumr_crypto::keys::{AnyPublicKey, PublicKeyError};
-use straumr_crypto::rsa::RsaPolicy;
+use straumr_crypto::rsa::ModulusSizes;
 
 /// Upper bound on the number of SCTs accepted in one
 /// `SignedCertificateTimestampList`. Every entry naming a trusted log
@@ -54,9 +54,9 @@ pub const MAX_SCTS: usize = super::limits::SCTS;
 /// The keys of a log: RFC 6962 §2.1.4 asks for at least 2048 bits. The ceiling is
 /// that of the parsers. What a peer of a connection may have for a key is decided
 /// elsewhere and does not govern logs.
-const LOG_KEYS: RsaPolicy = RsaPolicy {
-    min_bits: 2048,
-    ..RsaPolicy::DEFAULT
+const LOG_KEYS: ModulusSizes = match ModulusSizes::DEFAULT.at_least(2048) {
+    Some(sizes) => sizes,
+    None => panic!("the parsers read larger keys"),
 };
 
 /// An entry of a `SignedCertificateTimestampList`. RFC 6962 §3.3 wraps each one by
@@ -191,7 +191,7 @@ impl CtLog {
     /// Every key that is taken has a single encoding. So two logs with different
     /// [`log_id`](Self::log_id)s have different keys, and none can count twice.
     pub fn from_spki_der(spki_der: &[u8]) -> Result<Self, CtLogError> {
-        let key = AnyPublicKey::from_spki_der_with_rsa_policy(spki_der, &LOG_KEYS)
+        let key = AnyPublicKey::from_spki_der_with_rsa_sizes(spki_der, LOG_KEYS)
             .map_err(CtLogError::Key)?;
         let fit = match &key {
             AnyPublicKey::Rsa(_) => true,

@@ -1,6 +1,6 @@
 //! PKCS#1 for runtime-sized RSA keys.
 use super::key::Factors;
-use super::{RsaPolicy, RsaPrivateKey, RsaPublicKey};
+use super::{ModulusSizes, RsaPrivateKey, RsaPublicKey};
 use crate::bignum::BoxedUint;
 use alloc::vec::Vec;
 
@@ -10,16 +10,16 @@ use straumr_base::wipe::Zeroizing;
 /// PKCS#1 DER for runtime-sized keys.
 impl RsaPublicKey {
     /// Parses a PKCS#1 `RSAPublicKey` DER structure (`SEQUENCE { n, e }`)
-    /// under [`RsaPolicy::DEFAULT`].
+    /// with [`ModulusSizes::DEFAULT`].
     pub fn from_pkcs1_der(der: &[u8]) -> Result<Self, super::Error> {
-        Self::from_pkcs1_der_with_policy(der, &RsaPolicy::DEFAULT)
+        Self::from_pkcs1_der_with_sizes(der, ModulusSizes::DEFAULT)
     }
 
-    /// [`from_pkcs1_der`](Self::from_pkcs1_der) under `policy`
-    /// ([`RsaPolicy::LEGACY`] reads keys down to 256 bits).
-    pub fn from_pkcs1_der_with_policy(
+    /// [`from_pkcs1_der`](Self::from_pkcs1_der) with a modulus among `sizes`
+    /// ([`ModulusSizes::SUPPORTED`] reads keys down to 256 bits).
+    pub fn from_pkcs1_der_with_sizes(
         der: &[u8],
-        policy: &RsaPolicy,
+        sizes: ModulusSizes,
     ) -> Result<Self, super::Error> {
         let mut reader = crate::der::Reader::new(der);
         let mut seq = reader.read_sequence()?;
@@ -31,10 +31,10 @@ impl RsaPublicKey {
         let e = e.body();
         seq.finish()?;
         reader.finish()?;
-        super::key::check_public_sizes(bits, exponent_bits, policy)?;
+        super::key::check_public_sizes(bits, exponent_bits, sizes)?;
         let n = BoxedUint::from_be_bytes(n);
         let e = BoxedUint::from_be_bytes(e);
-        Self::try_new_with_policy(n, e, policy)
+        Self::try_new_with_sizes(n, e, sizes)
     }
 
     /// Encodes the key as a PKCS#1 `RSAPublicKey` DER structure.
@@ -55,12 +55,11 @@ impl RsaPrivateKey {
     /// Both RFC 8017 A.1.2 forms are accepted: `version = 0` (two-prime, no
     /// `otherPrimeInfos`) and `version = 1` (multi-prime, with a non-empty
     /// `otherPrimeInfos SEQUENCE OF { prime, exponent, coefficient }`, at
-    /// most [`RsaPolicy::max_primes`] primes in total). A version that does
+    /// most eight primes in total). A version that does
     /// not match the presence of `otherPrimeInfos`, or any other version, is
     /// rejected.
     ///
-    /// Under [`RsaPolicy::DEFAULT`], rejects moduli outside 1024..=16384
-    /// bits, degenerate public exponents (`e < 3`, even, `≥ n`, or
+    /// Rejects moduli outside [`ModulusSizes::DEFAULT`], degenerate public exponents (`e < 3`, even, `≥ n`, or
     /// `≥ 2^256`), a private
     /// exponent outside `[1, n)`, primes that are even or below 5, two that are the
     /// same or have a divisor in common, a product of primes `≠ n`, and a `d` that
@@ -71,15 +70,14 @@ impl RsaPrivateKey {
     /// or primes whose bit lengths add up to too many for `n` are rejected
     /// before the primes are multiplied.
     pub fn from_pkcs1_der(der: &[u8]) -> Result<Self, super::Error> {
-        Self::from_pkcs1_der_with_policy(der, &RsaPolicy::DEFAULT)
+        Self::from_pkcs1_der_with_sizes(der, ModulusSizes::DEFAULT)
     }
 
-    /// [`from_pkcs1_der`](Self::from_pkcs1_der) under `policy`. Every
-    /// consistency check runs whatever the policy; only the size, exponent
-    /// and prime-count bounds move.
-    pub fn from_pkcs1_der_with_policy(
+    /// [`from_pkcs1_der`](Self::from_pkcs1_der) with a modulus among `sizes`. Every
+    /// other check is the same.
+    pub fn from_pkcs1_der_with_sizes(
         der: &[u8],
-        policy: &RsaPolicy,
+        sizes: ModulusSizes,
     ) -> Result<Self, super::Error> {
         let mut reader = crate::der::Reader::new(der);
         let mut seq = reader.read_sequence()?;
@@ -97,8 +95,7 @@ impl RsaPrivateKey {
         let e_der = seq.read_unsigned_integer()?;
         let exponent_bits = e_der.bit_len();
         let e_der = e_der.body();
-        super::key::check_public_sizes(modulus_bits, exponent_bits, policy)?;
-        policy.check_prime_count(2)?;
+        super::key::check_public_sizes(modulus_bits, exponent_bits, sizes)?;
         // Every private component is at most `n` (RFC 8017 §3.2), so its
         // minimal DER body is never longer than `n`'s. Bounding the raw
         // lengths up front keeps an oversized blob from reaching any
@@ -135,7 +132,7 @@ impl RsaPrivateKey {
         if multi {
             let mut infos = seq.read_sequence()?;
             while !infos.is_empty() {
-                policy.check_prime_count(other_primes.len() + 3)?;
+                super::work::check_prime_count(other_primes.len() + 3)?;
                 let mut info = infos.read_sequence()?;
                 let r = crate::bignum::SecretInt::from_be_bytes(bounded(&mut info, n_len)?);
                 crt.others.push(super::ExtraCrt {
@@ -163,7 +160,7 @@ impl RsaPrivateKey {
                 },
             },
             crt,
-            policy,
+            sizes,
         )
     }
     /// Encodes the key as a PKCS#1 `RSAPrivateKey` DER structure with the CRT

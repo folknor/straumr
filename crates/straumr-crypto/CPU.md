@@ -6,13 +6,13 @@ Parsing and signature verification apply separate bounds. Sizes are in bits.
 
 | Boundary | Minimum modulus | Maximum modulus |
 |---|---:|---:|
-| Default RSA parser (`RsaPolicy::DEFAULT`) | 1024 | 16384 |
-| Insecure legacy parser (`RsaPolicy::LEGACY`) | 256 | 16384 |
+| Default RSA parser (`ModulusSizes::DEFAULT`) | 1024 | 16384 |
+| Every size that the parser can be told to take (`ModulusSizes::SUPPORTED`) | 256 | 16384 |
 | Standalone JOSE PS256 | 2048 | 16384 |
 
-Both parser presets cap the public exponent at 256 bits and private keys
-at eight primes. A caller that verifies for strangers wants a lower ceiling
-than the parser's, to bound the cost. `straumr-tls` has one of its own.
+Whatever sizes a caller takes, a public exponent has at most 256 bits and a private key
+at most eight primes. A caller that verifies for strangers wants a lower ceiling
+than the parser's, to bound the cost. `SignaturePolicy` of `straumr-pki` has one.
 
 ## Dispatch
 

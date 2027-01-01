@@ -131,22 +131,22 @@ impl CertificateInspection {
         )?)
     }
 
-    /// [`subject_public_key`](Self::subject_public_key) with an RSA key held
-    /// to `rsa`, via [`AnyPublicKey::from_spki_der_with_rsa_policy`].
-    /// [`RsaPolicy::LEGACY`](straumr_crypto::rsa::RsaPolicy::LEGACY) accepts keys
-    /// down to 256 bits: pair it with a policy gate such as
+    /// [`subject_public_key`](Self::subject_public_key) with an RSA key of one of
+    /// `sizes`, via [`AnyPublicKey::from_spki_der_with_rsa_sizes`].
+    /// [`ModulusSizes::SUPPORTED`](straumr_crypto::rsa::ModulusSizes::SUPPORTED) has keys that
+    /// are too small to be worth anything: pair it with a policy gate such as
     /// [`verify_signature_with_policy`](Self::verify_signature_with_policy)
     /// so the key size is still decided explicitly.
     ///
-    /// [`AnyPublicKey::from_spki_der_with_rsa_policy`]: straumr_crypto::keys::AnyPublicKey::from_spki_der_with_rsa_policy
-    pub fn subject_public_key_with_rsa_policy(
+    /// [`AnyPublicKey::from_spki_der_with_rsa_sizes`]: straumr_crypto::keys::AnyPublicKey::from_spki_der_with_rsa_sizes
+    pub fn subject_public_key_with_rsa_sizes(
         &self,
-        rsa: &straumr_crypto::rsa::RsaPolicy,
+        sizes: straumr_crypto::rsa::ModulusSizes,
     ) -> Result<straumr_crypto::keys::AnyPublicKey, Error> {
         Ok(
-            straumr_crypto::keys::AnyPublicKey::from_spki_der_with_rsa_policy(
+            straumr_crypto::keys::AnyPublicKey::from_spki_der_with_rsa_sizes(
                 self.spki_der()?.as_bytes(),
-                rsa,
+                sizes,
             )?,
         )
     }

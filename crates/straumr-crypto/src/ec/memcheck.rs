@@ -40,14 +40,17 @@ fn prime_curves() {
                     });
                 }
 
-                let ours = EcdhPrivateKey::from(read);
-                let theirs = EcdhPrivateKey::try_generate(curve, &mut rng).unwrap();
-                let mut one = ours.diffie_hellman(&theirs.public_key()).unwrap();
-                let mut other = theirs.diffie_hellman(&ours.public_key()).unwrap();
-                assert!(all_hidden(&one) && all_hidden(&other));
-                reveal(&mut one[..]);
-                reveal(&mut other[..]);
-                assert_eq!(*one, *other);
+                agreement::on_named_curve!(curve, C => {
+                    let ours = EcdhPrivateKey::<C>::from_bytes(&scalar).unwrap();
+                    let theirs = EcdhPrivateKey::<C>::try_generate(&mut rng).unwrap();
+                    let one = ours.diffie_hellman(&theirs.public_key());
+                    let other = theirs.diffie_hellman(&ours.public_key());
+                    let (mut one, mut other) = (one.to_vec(), other.to_vec());
+                    assert!(all_hidden(&one) && all_hidden(&other));
+                    reveal(&mut one[..]);
+                    reveal(&mut other[..]);
+                    assert_eq!(one, other);
+                });
             }
         });
     });

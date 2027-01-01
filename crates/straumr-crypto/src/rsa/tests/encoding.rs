@@ -188,28 +188,6 @@ fn from_pkcs1_der_rejects_nonzero_version() {
     }
 }
 
-#[test]
-fn two_prime_key_respects_prime_count_limit() {
-    let key = rsa_test_key_a();
-    let policy = crate::rsa::RsaPolicy {
-        max_primes: 1,
-        ..crate::rsa::RsaPolicy::DEFAULT
-    };
-    assert_eq!(
-        crate::keys::PrivateKeyReadOptions::new()
-            .rsa_policy(policy)
-            .read_der_as::<RsaPrivateKey>(&key.to_pkcs8_der())
-            .err(),
-        Some(
-            Error::PrimeCount {
-                observed: 2,
-                max: 1
-            }
-            .into()
-        )
-    );
-}
-
 /// PKCS#1 public-key DER carrying an even public exponent must be
 /// rejected (the `is_odd` gate of `validate_public_exponent`).
 #[test]
@@ -249,11 +227,17 @@ fn from_pkcs1_der_rejects_undersized_modulus() {
     raw[0] = 0x80;
     raw[63] = 0x01;
     let small_n = Uint::<32>::from_be_bytes(&raw);
-    assert!(small_n.bit_len() < crate::rsa::RsaPolicy::DEFAULT.min_bits);
+    assert_eq!(small_n.bit_len(), 512);
     let n_bytes = uint_be(&small_n);
     let e_bytes = uint_be(&Uint::<32>::from_u64(65537));
     let der = encode_sequence(&[encode_integer(&n_bytes), encode_integer(&e_bytes)].concat());
-    assert!(RsaPublicKey::from_pkcs1_der(&der).is_err());
+    assert_eq!(
+        RsaPublicKey::from_pkcs1_der(&der).err(),
+        Some(Error::ModulusBits {
+            bits: 512,
+            allowed: crate::rsa::ModulusSizes::DEFAULT
+        })
+    );
 }
 
 /// `e = 1` is the canonical degenerate exponent (encryption is the

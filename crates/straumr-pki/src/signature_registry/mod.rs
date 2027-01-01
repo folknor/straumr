@@ -23,9 +23,8 @@
 //! # Key admission
 //!
 //! Which keys are acceptable at all has one owner:
-//! [`SignaturePolicy::admit_key`]. A key is parsed under the structural
-//! bounds of [`RsaPolicy::LEGACY`](straumr_crypto::rsa::RsaPolicy::LEGACY) (sanity
-//! only: 256 to 16384 bits) by [`SignaturePolicy::key_from_spki`], and then
+//! [`SignaturePolicy::admit_key`]. [`SignaturePolicy::key_from_spki`] reads an RSA key of any
+//! of the [`ModulusSizes::SUPPORTED`](straumr_crypto::rsa::ModulusSizes::SUPPORTED), and then it is
 //! judged by the policy: some signature that is permitted for the use can be
 //! made with it, and an RSA modulus is within `min_rsa_bits` and
 //! [`SignaturePolicy::MAX_RSA_BITS`]. Curves have no floor: they are permitted
@@ -157,7 +156,7 @@ impl SignaturePolicy {
 mod policy {
     use super::{AlgorithmId, AnyPublicKey, CurveId, DEFAULT_MIN_RSA_BITS, Error};
     use alloc::vec::Vec;
-    use straumr_crypto::rsa::RsaPolicy;
+    use straumr_crypto::rsa::ModulusSizes;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
     /// The protocol operation for which permission is requested.
@@ -302,13 +301,15 @@ mod policy {
         /// some key.
         #[doc(hidden)]
         pub fn has(&self, usage: Use, operation: AlgorithmId) -> bool {
-            let possible = !operation.is_rsa() || !self.rsa_sizes().is_empty();
+            let possible = !operation.is_rsa() || self.rsa_sizes().is_some();
             possible && self.contains(usage, operation)
         }
 
-        fn rsa_sizes(&self) -> core::ops::RangeInclusive<u32> {
-            let floor = u32::try_from(RsaPolicy::LEGACY.min_bits).unwrap_or(u32::MAX);
-            floor.max(self.min_rsa_bits)..=Self::MAX_RSA_BITS
+        /// The sizes of RSA keys that are admitted. `None` if the floor leaves no size at all.
+        fn rsa_sizes(&self) -> Option<ModulusSizes> {
+            const ADMISSIBLE: Option<ModulusSizes> =
+                ModulusSizes::SUPPORTED.up_to(SignaturePolicy::MAX_RSA_BITS);
+            ADMISSIBLE?.at_least(self.min_rsa_bits)
         }
 
         /// Permit this algorithm for chains and, where supported, proofs of possession. ECDSA
@@ -333,11 +334,11 @@ mod policy {
         /// The largest RSA modulus, in bits, any policy admits. Every
         /// Montgomery multiplication is quadratic in the modulus width, so
         /// this bounds what a peer-chosen key costs per verification; the
-        /// structural parse ceiling ([`RsaPolicy::max_bits`]) is above it.
+        /// largest modulus that is read ([`ModulusSizes::SUPPORTED`]) is above it.
         pub const MAX_RSA_BITS: u32 = {
             let bits = crate::signature_registry::limits::MAX_RSA_BITS;
             // No key is generated that no policy would admit.
-            assert!(RsaPolicy::GENERATION.max_bits == bits as usize);
+            assert!(ModulusSizes::GENERATION.max() == bits);
             bits
         };
 
@@ -351,8 +352,7 @@ mod policy {
         /// The one answer to "is this key acceptable for this use at all": a
         /// permitted signature can be made with it, and if it is an RSA key
         /// (`rsaEncryption` or `id-RSASSA-PSS`), its modulus has at least
-        /// `min_rsa_bits` (and never fewer than [`RsaPolicy::LEGACY`]'s floor,
-        /// the smallest key any parser here reads) and at most
+        /// `min_rsa_bits` and at most
         /// [`MAX_RSA_BITS`](Self::MAX_RSA_BITS). Anything else
         /// is [`Error::DisallowedKey`].
         pub fn admit_key(&self, usage: Use, key: &AnyPublicKey) -> Result<(), Error> {
@@ -368,20 +368,18 @@ mod policy {
 
         pub(super) fn admits_size(&self, key: &AnyPublicKey) -> bool {
             match key {
-                AnyPublicKey::Rsa(k) | AnyPublicKey::RsaPss(k, _) => {
-                    u32::try_from(k.modulus().bit_len())
-                        .is_ok_and(|bits| self.rsa_sizes().contains(&bits))
-                }
+                AnyPublicKey::Rsa(k) | AnyPublicKey::RsaPss(k, _) => self
+                    .rsa_sizes()
+                    .is_some_and(|sizes| sizes.contains(k.modulus_bits())),
                 // Only RSA has a modulus. Whether the key makes a permitted signature is
                 // asked elsewhere.
                 AnyPublicKey::Ecdsa(_) | AnyPublicKey::X25519(_) | AnyPublicKey::MlDsa(_) => true,
             }
         }
 
-        /// Parses `spki` under the structural bounds of
-        /// [`RsaPolicy::LEGACY`] and then [`admit_key`](Self::admit_key)s
-        /// the result: the one way a key this policy will judge is read,
-        /// so the parse never refuses a key the policy would admit.
+        /// Reads `spki` with an RSA key of any of the [`ModulusSizes::SUPPORTED`] and then
+        /// [`admit_key`](Self::admit_key)s the result: the one way a key this policy will
+        /// judge is read, so the reader never refuses a key the policy would admit.
         pub fn key_from_spki(&self, usage: Use, spki: &[u8]) -> Result<AnyPublicKey, Error> {
             let key = AnyPublicKey::parse_spki(spki)?;
             self.admit_key(usage, &key)?;
@@ -796,23 +794,22 @@ mod tests {
         }
     }
 
-    /// An RSA public key with a `bits`-bit modulus `2^(bits-1) + 1` and
-    /// `e = 65537`, built under bounds wide enough for every size tested.
-    /// Admission reads only the modulus width, so the value need not be a
-    /// real RSA modulus.
-    fn rsa_key_of(bits: usize) -> straumr_crypto::rsa::RsaPublicKey {
+    /// `2^(bits-1) + 1`. Admission reads only the width of a modulus, so it need not be that
+    /// of a real RSA key.
+    fn modulus_of(bits: usize) -> Vec<u8> {
         let mut n = alloc::vec![0u8; bits.div_ceil(8)];
         n[0] = 1 << ((bits - 1) % 8);
         *n.last_mut().unwrap() |= 1;
-        let wide = straumr_crypto::rsa::RsaPolicy {
-            min_bits: 16,
-            max_bits: 20_000,
-            ..straumr_crypto::rsa::RsaPolicy::DEFAULT
-        };
-        straumr_crypto::rsa::RsaPublicKey::try_new_with_policy(
-            straumr_crypto::bignum::BoxedUint::from_be_bytes(&n),
-            straumr_crypto::bignum::BoxedUint::from_be_bytes(&[1, 0, 1]),
-            &wide,
+        n
+    }
+
+    /// An RSA public key with that modulus and `e = 65537`, of any size that is supported.
+    fn rsa_key_of(bits: usize) -> straumr_crypto::rsa::RsaPublicKey {
+        use straumr_crypto::rsa::{BoxedUint, ModulusSizes, RsaPublicKey};
+        RsaPublicKey::try_new_with_sizes(
+            BoxedUint::from_be_bytes(&modulus_of(bits)),
+            BoxedUint::from_be_bytes(&[1, 0, 1]),
+            ModulusSizes::SUPPORTED,
         )
         .unwrap()
     }
@@ -862,18 +859,44 @@ mod tests {
     }
 
     /// `admit_key` is the one key-size answer: RSA within
-    /// [`min_rsa_bits`, `MAX_RSA_BITS`] in both forms, never below the
-    /// structural parse floor even when `min_rsa_bits` is lower, and
-    /// `key_from_spki` agrees with it on every key it can parse.
+    /// [`min_rsa_bits`, `MAX_RSA_BITS`] in both forms, and
+    /// `key_from_spki` agrees with it on every key. What is smaller or larger than any
+    /// supported key does not even become one, however low the floor is.
     #[test]
     fn admit_key_owns_the_rsa_size_range() {
+        use straumr_crypto::der;
         use straumr_crypto::keys::PssRestriction;
         let modern = SignaturePolicy::modern();
         let lowered = SignaturePolicy::modern().with_min_rsa_bits(0);
+        for (bits, allowed) in [(100, false), (255, false), (256, true), (16385, false)] {
+            let (mut n, mut algorithm) = (modulus_of(bits), Vec::new());
+            if n[0] & 0x80 != 0 {
+                n.insert(0, 0);
+            }
+            algorithm.extend(der::encode_oid(
+                straumr_crypto::algorithm_oid::RSA_ENCRYPTION,
+            ));
+            algorithm.extend(der::encode_null());
+            let key = [der::encode_integer(&n), der::encode_integer(&[1, 0, 1])].concat();
+            let key = der::encode_bit_string(&der::encode_sequence(&key));
+            let spki = der::encode_sequence(&[der::encode_sequence(&algorithm), key].concat());
+            let error = lowered.key_from_spki(Use::Chain, &spki).err().unwrap();
+            if allowed {
+                assert_eq!(error, Error::DisallowedKey, "{bits}");
+            } else {
+                assert!(
+                    matches!(
+                        error,
+                        Error::RsaKey(straumr_crypto::rsa::Error::ModulusBits { bits: read, .. })
+                            if read == bits
+                    ),
+                    "{error:?}"
+                );
+            }
+        }
+
         let ceiling = SignaturePolicy::MAX_RSA_BITS as usize;
         for (bits, by_modern, by_lowered) in [
-            (100, false, false),
-            (255, false, false),
             // Nothing that is signed fits into it.
             (256, false, false),
             (512, false, true),
@@ -899,20 +922,27 @@ mod tests {
                     by_lowered,
                     "{bits}"
                 );
-                if (256..=16384).contains(&bits) {
-                    let spki = key.to_spki_der();
-                    assert_eq!(
-                        modern.key_from_spki(Use::Chain, &spki).is_ok(),
-                        by_modern,
-                        "{bits}"
-                    );
-                    assert_eq!(
-                        lowered.key_from_spki(Use::Chain, &spki).is_ok(),
-                        by_lowered,
-                        "{bits}"
-                    );
-                }
+                let spki = key.to_spki_der();
+                assert_eq!(
+                    modern.key_from_spki(Use::Chain, &spki).is_ok(),
+                    by_modern,
+                    "{bits}"
+                );
+                assert_eq!(
+                    lowered.key_from_spki(Use::Chain, &spki).is_ok(),
+                    by_lowered,
+                    "{bits}"
+                );
             }
+        }
+        // A floor above the ceiling leaves no RSA, and no other key is touched by it.
+        for bits in [SignaturePolicy::MAX_RSA_BITS + 1, u32::MAX] {
+            let none = SignaturePolicy::modern().with_min_rsa_bits(bits);
+            let largest = AnyPublicKey::Rsa(rsa_key_of(ceiling));
+            assert!(none.admit_key(Use::Chain, &largest).is_err());
+            assert!(!none.has(Use::Chain, AlgorithmId::Pkcs1Sha256));
+            assert!(none.has(Use::Chain, AlgorithmId::EcdsaP256Sha256));
+            assert!(none.has_rsa());
         }
         let algo = AlgorithmId::Pkcs1Sha256;
         let key = AnyPublicKey::Rsa(rsa_key_of(2048));

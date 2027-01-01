@@ -143,7 +143,7 @@ fn pki_openssl_accepts_generated_rsa_keys() {
     let scratch = straumr_test_support::Scratch::new("rsa-keygen");
     for bits in [2048, 2049, 3072] {
         let key = RsaPrivateKey::try_generate(bits, &mut rng(&bits.to_le_bytes())).unwrap();
-        assert_eq!(key.modulus().bit_len(), bits);
+        assert_eq!(key.public_key().modulus_bits(), bits);
         let Some(openssl) = &openssl else {
             continue;
         };

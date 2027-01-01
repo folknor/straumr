@@ -1,6 +1,7 @@
-//! ECDSA and ECDH keys and ECDSA signatures on a curve that is known only once they
-//! are read. Each holds a value of `super::values` for its curve, which has had its checks, so
-//! the operations here pick the backend and check nothing but that two curves are the same.
+//! Public keys, and the private keys and signatures of ECDSA, on a curve that is known only
+//! once they are read. Each holds a value of `super::values` for its curve, which has had its
+//! checks, so the operations here pick the backend and check nothing but that two curves are
+//! the same. The keys of an agreement are in `super::agreement`.
 
 use super::Error;
 use super::curves::{CurveId, PointOn, SecretOn, SignatureOn, on_curve};
@@ -11,7 +12,8 @@ use crate::rng::{CryptoRng, RngError};
 use crate::secret::SecretBytes;
 use alloc::vec::Vec;
 
-/// A validated affine point for ECDSA verification or ECDH.
+/// A validated affine point for ECDSA verification. For ECDH it becomes an
+/// [`EcdhPublicKey`](super::EcdhPublicKey).
 #[derive(Clone)]
 pub struct EcPublicKey(PointOn);
 
@@ -26,13 +28,6 @@ const _: () = <EcdsaPrivateKey as crate::secret_debug::Check<_>>::OK;
 /// two on different curves are not equal.
 #[derive(Clone, PartialEq, Eq)]
 pub struct EcdsaSignature(SignatureOn);
-
-/// An ECDH private key, a number as that of [`EcdsaPrivateKey`].
-#[derive(Clone)]
-pub struct EcdhPrivateKey(SecretOn);
-
-#[cfg(test)]
-const _: () = <EcdhPrivateKey as crate::secret_debug::Check<_>>::OK;
 
 impl core::fmt::Debug for EcPublicKey {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -64,19 +59,6 @@ impl<D: Digest> Prehash<D> {
     }
 }
 
-fn read_secret(curve: CurveId, octets: &[u8]) -> Result<SecretOn, Error> {
-    Ok(on_curve!(make curve => SecretOn,
-        SecretScalar::from_be_bytes(octets).ok_or(Error::InvalidKey)?))
-}
-
-fn draw_secret<R: CryptoRng>(curve: CurveId, rng: &mut R) -> Result<SecretOn, RngError> {
-    Ok(on_curve!(make curve => SecretOn, SecretScalar::try_generate(rng)?))
-}
-
-fn public_key_of(secret: &SecretOn) -> EcPublicKey {
-    EcPublicKey(on_curve!(with SecretOn(secret) => PointOn, |c, d| d.public_point(c)))
-}
-
 impl EcPublicKey {
     /// Parses a SEC1 point on `curve`, accepting both the uncompressed form
     /// (`0x04 || X || Y`, `1 + 2·field_len` bytes) and the **compressed** form
@@ -92,14 +74,15 @@ impl EcPublicKey {
 
     /// Reads an uncompressed SEC 1 point. Checks length before form, then coordinates.
     pub fn from_uncompressed_sec1(curve: CurveId, bytes: &[u8]) -> Result<Self, Error> {
-        if bytes.len() != curve.uncompressed_point_len() {
-            return Err(Error::PointLength);
-        }
-        // At this length a compressed tag is also a form error.
-        match Sec1Point::split(bytes, curve.field_len()) {
-            Ok(point @ Sec1Point::Uncompressed { .. }) => Self::decode(curve, point),
-            _ => Err(Error::PointTag),
-        }
+        Self::decode(curve, Sec1Point::uncompressed(bytes, curve.field_len())?)
+    }
+
+    pub(super) fn from_point(point: PointOn) -> Self {
+        Self(point)
+    }
+
+    pub(super) fn point(&self) -> &PointOn {
+        &self.0
     }
 
     fn decode(curve: CurveId, point: Sec1Point<'_>) -> Result<Self, Error> {
@@ -157,7 +140,8 @@ impl EcdsaPrivateKey {
     /// Creates a private key from a big-endian scalar on `curve`, checking it is
     /// in `[1, n-1]`.
     pub fn from_bytes(curve: CurveId, bytes: &[u8]) -> Result<Self, Error> {
-        read_secret(curve, bytes).map(Self)
+        Ok(Self(on_curve!(make curve => SecretOn,
+            SecretScalar::from_be_bytes(bytes).ok_or(Error::InvalidKey)?)))
     }
 
     /// Generates a new private key on `curve` from `rng`. The RNG must be a
@@ -166,7 +150,9 @@ impl EcdsaPrivateKey {
     /// Returns the entropy source's error on failure.
     /// Returns [`RngError::RetryLimitExceeded`] if all allowed draws are rejected.
     pub fn try_generate<R: CryptoRng>(curve: CurveId, rng: &mut R) -> Result<Self, RngError> {
-        draw_secret(curve, rng).map(Self)
+        Ok(Self(
+            on_curve!(make curve => SecretOn, SecretScalar::try_generate(rng)?),
+        ))
     }
 
     /// The secret scalar `d` as a big-endian byte string of the curve's
@@ -185,7 +171,7 @@ impl EcdsaPrivateKey {
 
     /// Derives the public key `d * G`.
     pub fn public_key(&self) -> EcPublicKey {
-        public_key_of(&self.0)
+        EcPublicKey(on_curve!(with SecretOn(&self.0) => PointOn, |c, d| d.public_point(c)))
     }
 
     /// Sign with the digest selected by this curve.
@@ -275,71 +261,8 @@ impl EcdsaSignature {
 
 impl straumr_base::wipe::ZeroizeOnDrop for EcdsaPrivateKey {}
 
-impl straumr_base::wipe::ZeroizeOnDrop for EcdhPrivateKey {}
-
 mod sec1;
 mod signature;
-
-/// The same scalar on the same curve, for key agreement.
-#[cfg(test)]
-impl From<EcdsaPrivateKey> for EcdhPrivateKey {
-    fn from(key: EcdsaPrivateKey) -> Self {
-        Self(key.0)
-    }
-}
-
-impl EcdhPrivateKey {
-    /// Generates a new ECDH private key on `curve` from `rng`.
-    ///
-    /// `rng` must implement [`CryptoRng`]. Production callers should pass
-    /// `OsRng` or an HMAC-DRBG seeded from one.
-    ///
-    /// Returns the entropy source's error on failure.
-    /// Returns [`RngError::RetryLimitExceeded`] if all allowed draws are rejected.
-    pub fn try_generate<R: CryptoRng>(curve: CurveId, rng: &mut R) -> Result<Self, RngError> {
-        draw_secret(curve, rng).map(Self)
-    }
-
-    /// The named curve this key lives on.
-    pub fn curve(&self) -> CurveId {
-        self.0.curve()
-    }
-
-    /// The public key `d * G` to send to the peer.
-    pub fn public_key(&self) -> EcPublicKey {
-        public_key_of(&self.0)
-    }
-
-    /// The ECDH shared secret with `peer`: the affine x-coordinate of
-    /// `d * peer`, big-endian, `field_len` bytes. A `peer` on another curve is
-    /// [`super::CurveMismatch`], and nothing else fails.
-    pub fn diffie_hellman(
-        &self,
-        peer: &EcPublicKey,
-    ) -> Result<straumr_base::wipe::Zeroizing<Vec<u8>>, super::CurveMismatch> {
-        let mut out = straumr_base::wipe::Zeroizing::new(alloc::vec![0; self.curve().field_len()]);
-        on_curve!(both SecretOn(&self.0), PointOn(&peer.0),
-            |c, d, peer| d.ecdh(c, peer, &mut out),
-            else return Err(super::CurveMismatch));
-        Ok(out)
-    }
-}
-
-#[cfg(test)]
-impl EcdhPrivateKey {
-    /// Creates an ECDH private key from a big-endian scalar on `curve`.
-    pub(crate) fn from_bytes(curve: CurveId, bytes: &[u8]) -> Result<Self, Error> {
-        read_secret(curve, bytes).map(Self)
-    }
-
-    /// The secret scalar `d`, big-endian, [`CurveId::order_len`] bytes
-    /// wide (zero-padded) - the inverse of
-    /// [`from_bytes`](Self::from_bytes). See
-    /// [`EcdsaPrivateKey::to_bytes`].
-    pub(crate) fn to_bytes(&self) -> SecretBytes {
-        on_curve!(with SecretOn(&self.0), |d| d.to_be_bytes())
-    }
-}
 
 #[cfg(test)]
 mod tests;

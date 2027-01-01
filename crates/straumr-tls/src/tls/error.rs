@@ -236,8 +236,6 @@ pub enum InternalFault {
     ExtensionsLength,
     /// Our server name exceeds the SNI extension length.
     ServerNameLength,
-    /// The peer's point was read for one curve, and our key is on another.
-    KeyExchangeCurve,
     /// A record we built is longer than TLS allows.
     RecordLength,
     /// The cipher did not seal a record we built. The cause is the `source()`.
@@ -478,7 +476,6 @@ impl core::fmt::Display for InternalFault {
             Self::ExtensionLength => "a ClientHello extension we built exceeds its wire length",
             Self::ExtensionsLength => "our ClientHello extension list exceeds its wire length",
             Self::ServerNameLength => "our server name exceeds the SNI extension length",
-            Self::KeyExchangeCurve => "our key and the peer's point were read for two curves",
             Self::RecordLength => "a TLS record we built is longer than TLS allows",
             Self::RecordSeal(_) => "could not seal an outgoing TLS record",
         })
