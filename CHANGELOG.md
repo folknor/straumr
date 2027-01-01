@@ -115,6 +115,8 @@ compiler comes first. After that each crate has what replaces what, and what els
   failed with `ErrorKind::ProxyAuthenticationRequired`. Neither it nor a tunnel begins with a nonce any more that was replaced while it waited.
 - **straumr-proxy**: A tunnel answers the Digest challenge of its own connection. Of tunnels that were challenged at the same time, all
   answered one challenge, which a proxy that binds its nonces to connections takes for a wrong password. That was remembered, and blocked a password that works.
+- **straumr-proxy**: A tunnel asks for a Digest challenge of its own while the one that another connection got has not worked yet. Such a
+  proxy took the answer to that for a wrong password as well. This takes one more `CONNECT`, without a login, and is left out where the `Limits` of a handshake have no room for it.
 - **straumr-proxy**: A lookup that finds no place at any of its steps is `ErrorKind::Local` with `LocalKind::ProxyCapacity` under an HTTP
   client. It was `ErrorKind::Proxy` unless the lookup itself had found none. A failure that came through the shared read of the system settings
   has the kind that it has without that. The diagnostics call a name with too many addresses a failure of this host and not a wrong setting.
@@ -122,6 +124,9 @@ compiler comes first. After that each crate has what replaces what, and what els
   engine fail by itself, is `ErrorKind::Local` with the new `LocalKind::ProxyLookup` under an HTTP client. It was `ErrorKind::Proxy`. `ProxyLookupFailed` has
   the cause `Host` for it, and is at `Warn` for that and for `Capacity`. A PAC script whose server could not be asked for want of a thread for TLS is
   asked for again at once. That was remembered for `PacTuning::failure_ttl`.
+- **straumr-proxy**: On macOS a text that could not be copied to or from Core Foundation is the new `NativePacFailure::CoreFoundationCopy` or
+  `NativeSettingsFailure::CoreFoundationCopy`, a failure of this host. It was no answer from CFNetwork, a wrong script location or target, or
+  settings that cannot be read. The failure of the settings was remembered. A proxy whose name was not copied was left out of the answer of a script.
 
 **Events**
 
@@ -176,6 +181,11 @@ compiler comes first. After that each crate has what replaces what, and what els
   stage and cause, in place of `ProxyDiscoveryEngineMissing`, `ProxyDiscoveryUnavailable`, `ProxyWpadCandidateFailed` and `ProxyPacFallback`.
 - `ServerRequestTimeout` has a `connection`. `TlsKeyLogFailed` has a `failure`. `HttpRetirement::ForwardProxy` is gone.
 - The rejection of a certificate tells `NotYetValid` and `OutsideValidity` from `Expired`. `RejectedIssuer` is gone: such a certificate has its own fault there.
+- What is called in the middle of a blocking call and is not of it, such as a logger, an observer, a clock or a waker, no longer finds itself under the
+  `Bound` of that call, and no transport is suspended for it. A logger with a `TimedSocket` of its own had its writes cut by the keepalive
+  of the connection that it was told of. `apart` does so too. In return nothing in there may use the transport of the call around it.
+- `stream::Blocking`, with the feature `blocking`, makes a blocking stream of one that is polled, for any protocol.
+- `failure::exhausted` knows more codes of Windows for a lack of files and memory.
 - `TransportWaits::read` and `TransportWaits::write` make a whole call of a blocking transport from its steps, an `Attempts`: the last look, interruptions, pauses and
   the error. `Opportunity` is no longer public.
 - `ReportsOmitted` says how many debug reports, warnings and errors a full queue has dropped. A full queue keeps the most severe ones and the last failure.
@@ -206,10 +216,11 @@ take these from their new places. What only reckons with time needs `straumr-bas
 |---|---|---|
 | `Deadline`, `NonZeroDuration`, `Backoff`, `MAX_WAIT`, `wait_step`, `Clock`, `WallClock`, `Sleep`, `Cutoff`, `CutoffSource`, `Alarm`, `now`, `unix`, `same_time`, `keeps_system_time` | `straumr_base::time` | none |
 | `SystemClock`, `Timer`, `TimerWait`, `Sleeper`, `Alone`, `Watched` | `straumr_host` | none |
-| `Bound`, `BoundedIo`, `Operation`, `TransportWaits`, `Until`, `Watch`, `Way`, `Step`, `Exchanged`, `exchange`, `without_waiting`, `recalled`, `ask`, `Asked`, `come_again`, `apart`, `over`, `ended_by`, `lasting`, `poll_again`, `poll_stream`, `LAST_ANSWER_TIME`, `ask_past_loss`, `read_past_loss`, `read_until_loss`, `say_loss`, `waits_past_loss`, `news_of_loss` | `straumr_host` | `stream`. They needed none |
-| `TimedSocket`, `Socket` | `straumr_host` | `socket`, which turns `stream` on, and no longer `tcp` |
+| `Bound`, `BoundedIo`, `Operation`, `Step`, `Exchanged`, `exchange`, `without_waiting`, `recalled`, `ask`, `Asked`, `come_again`, `apart`, `over`, `ended_by`, `lasting`, `poll_again`, `poll_stream`, `LAST_ANSWER_TIME`, `ask_past_loss`, `read_past_loss`, `read_until_loss`, `say_loss`, `waits_past_loss`, `news_of_loss` | `straumr_host::stream` | `stream`. They needed none |
+| `TransportWaits`, `Until`, `Watch`, `Way` | `straumr_host::stream::transport` | `stream` |
+| `TimedSocket`, `Socket` | `straumr_host::socket` | `socket`, which turns `stream` on, and no longer `tcp` |
 | `TokioClock` | `straumr_host` | `tokio` |
-| `UnixStream` for Tokio | `straumr_host` | `tokio-socket`. It was there with `tokio` and `socket` |
+| `UnixStream` for Tokio | `straumr_host::socket::tokio` | `tokio-socket`. It was there with `tokio` and `socket` |
 
 These have changed as well:
 
@@ -237,7 +248,7 @@ These have changed as well:
 
 - `TimedSocket` and `exchange` return `deferred()` after a full turn of interruptions, also with time left. They could hold a thread at full load.
 - A blocking read that is stopped by a timer, or by output that TLS still owes, keeps what is left of its own timeout.
-- `dns` is a new feature of **straumr-host**, with the system resolver that HTTP and PAC share. `Punctual` moved to `straumr_host` from **straumr-ws**.
+- `dns` is a new feature of **straumr-host**, with the system resolver that HTTP and PAC share. `Punctual` moved to `straumr_host::stream` from **straumr-ws**.
 - The thread that keeps the timers of `SystemClock` reports with `TimerKeeperExited`, `TimerFallback` and `TimerRecovered` of `straumr_host::telemetry::Event`.
 
 ### straumr-crypto
@@ -278,7 +289,7 @@ defaults and effects in **straumr-tls**. Depend on `straumr-pki` itself to check
 
 | From straumr-tls 0.0.2 | Now in |
 |---|---|
-| The module `straumr_tls::x509` | `straumr_pki::x509` |
+| The module `straumr_tls::x509` | `straumr_pki::x509`, and `straumr_pki::issue` for what issues |
 | `CertChain`, `CertificatePolicy`, `CertificateReason`, `CrlStore`, `DnsName`, `IssuerPolicy`, `NameForm`, `OcspRefusal`, `PathLimit`, `ReferenceName`, `RootCertStore`, `StoreError` and `registry_suffix` of `straumr_tls::tls` | `straumr_pki` |
 | `CertSha256`, `SpkiSha256`, `InvalidFingerprint`, `PemRoots`, `PemRootsError`, `SkippedPem`, `RootsError`, `NativeRoots`, `RootSetting`, `Skipped`, `SkipReason`, `WebpkiRoots`, `SkippedRoot`, `SystemTrust`, `ExtraRootError`, `ExtraRootFault` and `PlatformError` of `straumr_tls` | `straumr_pki` |
 | `AlgorithmId`, `SignaturePolicy`, `Use`, `find_by_oid`, `resolve` and `verify` of `straumr_tls::signature_registry` | `straumr_pki::signature_registry`. `SignatureScheme` and `find_by_tls_scheme` stay |
@@ -295,7 +306,7 @@ These have changed as well:
 | `CertificatePolicy` failing with a `tls::Error` | With a `straumr_pki::CertificateError`, which has a `classification()` in place of `alert()`. It becomes a `tls::CertificateError` with `into()` |
 | `CertificatePolicy::with_issuer_policy` and `with_signature_policy` returning the policy | They return a `Result`, with a `straumr_pki::ConfigError` for a rule on P-256 issuers that the signatures contradict |
 | `ReferenceName::parse` as an `Option` | A `Result` |
-| `Certificate::issue*`, `prepare*`, `self_signed*` | `x509::Issuer` and `x509::Profile`, with `Profile::from_request` for a request |
+| `Certificate::issue*`, `prepare*`, `self_signed*` | `issue::Issuer` and `issue::Profile`, with `Profile::from_request` for a request |
 | `CrlBuilder`, `OcspResponseBuilder` | `Issuer::crl`, `Issuer::ocsp` |
 | `PreparedCertificate`, `PreparedCrl`, `PreparedOcsp` | `x509::Prepared`, whose `finish` checks the signature |
 | `Certificate::issuer()?`, `validity()?` and the like | They return the value: a certificate is read whole. `CertificateInspection` and `CrlInspection` are for damaged ones |
@@ -319,7 +330,7 @@ These have changed as well:
 
 - `RootPlan` says which files the installed roots come from, and `load_with` can require every one that was named.
 - `CertificatePolicy::with_roots` exchanges the roots of a policy and keeps the rest.
-- CRLs above 16 MiB or 262,144 entries load with a `ParseBudget`. Reading one takes a quarter less time, or half with random serial numbers.
+- Certificates, requests and OCSP responses above 16 MiB are refused with `x509::Error::DocumentLimit`. CRLs above 16 MiB or 262,144 entries load with a `ParseBudget`, and OCSP responses can have one. Reading one takes a quarter less time, or half with random serial numbers.
 - A certificate that is proven to be revoked is `Revoked`, also if the search then runs into its limit for signatures. A revocation counts beside extensions that have no part in the status.
 - `Trust::server` checks a chain with its stapled OCSP responses and a CRL, as a handshake does. `CertificatePolicy::trust()` gives a `Trust` and `CertChain::presented` the chain.
 - The package `straumr-pki` has the data of the Public Suffix List and is under `(MIT OR Apache-2.0) AND MPL-2.0`. `straumr-tls` is under `MIT OR Apache-2.0` alone now.
@@ -411,6 +422,7 @@ These have changed as well:
 | `Driver`, `TlsPeer`, `TlsPolicy` and `TlsStream` of `straumr_proxy` | `straumr_dial` |
 | `SafeDebug(&error)` of `straumr_http` | `straumr_base::Shown::new(&error)` |
 | `straumr_proxy::DialError` | `straumr_dial::socket::DialError` |
+| `straumr_http::socket::AsyncIoUnixStream` | `straumr_host::socket::async_io::UnixStream`, with the feature `async-io-socket` |
 | `Connector`, `Direct` and `TlsPolicy` of `straumr_ws` | `straumr_dial` |
 | `SocksReply`, `Socks4Reply` and `Socks5Reply` of `straumr_http` | `straumr_proxy` alone |
 | The events `HttpAlternateAddress`, `HttpLookupQueued` and `HttpTlsEstablished` of straumr-diagnostics | `straumr_dial::telemetry::Event`, and they begin with `Dial`. The other events of the client are in `straumr_http::telemetry::Event` |
@@ -440,7 +452,7 @@ These have changed as well:
 | `TlsPolicy::custom(\|&str, &[&[u8]]\| ..)` | The closure gets a `ReferenceName` and an `AlpnOffer` |
 | Errors of `TlsPolicy` as an `io::Error` | `TlsSetupError` |
 | A `Connector` returning `Result` | `ConnectResult`, with a `ConnectError` |
-| `Connector::path_dependent` | `Connector::router`, which gives a `Router` and `RouteId`s |
+| `Connector::path_dependent` | `Connector::router`, which gives a `RouteSource`: a `Router`, which answers with `RouteId`s, and the `RouteChanges` that say when its answers are void |
 | `Transport` with public fields | `Transport::tunnel`, `forward` and `into_parts`, with a `Security` |
 | `ForwardProxy::authorize` | `ForwardProxy::request`, which gives a `ForwardRequest` for each request |
 | `ForwardExchange::before_write` before every write of the head | `before_first_write` as long as nothing of the head is out, which can ask for another `Proxy-Authorization` value in it, and `before_write` after that. A driver that cannot replace a head goes on with `before_write` alone |
@@ -514,6 +526,7 @@ These have changed as well:
 |---|---|
 | `ClientHandshake::template()` as a `ClientHandshake` | `ClientOptions`, the reusable settings. `ClientHandshake::try_new()` makes a single challenge |
 | `Dialer::with_tls(policy)` | `with_connector(Arc::new(Direct(policy)))`, or `with_direct_tls(policy)?`, which checks it |
+| `blocking::Stream` | `blocking::Blocking<blocking::Dialled>`. It has the timeouts, and its `get_ref()` has `tls_peer()` and `handshake()` |
 | `blocking::connect_over(stream, .., deadline)` | `connect_until` over `blocking::Untimed(stream)`, with a `Cutoff` |
 | A `Deadline` for `accept_until` and `connect_until` | A `&Cutoff` in both drivers, whose clock they keep |
 | `WsError` from `send`, `close` and the like of `Connection` | `SendRefusal`: nothing was queued, and the connection goes on |
@@ -567,7 +580,7 @@ These have changed as well:
   malformed login in a proxy URL is `InvalidInput::ProxyLogin`.
 - `Proxy::with_header` refuses a SOCKS proxy. It took the field and never sent it, a `Proxy-Authorization` among them.
 - `PacScriptTuning::inputs` gives a script its dates, names and addresses from somewhere else, as a test wants them.
-- `HttpConnector::check_route` checks the way of a request ahead of it, and `Resolver::network_changed` has the settings of the system read again after a change of network, and forgets scripts, their names, failures and proxies that were down, on every platform.
+- `HttpConnector::check_route` checks the way of a request ahead of it, and `Resolver::network_changed` has the settings of the system read again after a change of network, and forgets scripts, their names, failures and proxies that were down, on every platform. HTTP clients look up each path again of which they remember the route.
 - `Bypass`: labels outside ASCII match in entries with wildcards. `<-loopback>` in the exceptions of the system has no effect.
 - An address that the connector gave up on itself does not mark a proxy as down. A failure of this side is no failure of the proxy.
 - With one active profile NetworkManager is asked twice and not three times. A connection that is used again no longer prepares a lookup.
@@ -670,7 +683,7 @@ These have changed as well:
   `Connection::tls_exporter` looks at its arguments only once the handshake is complete, in TLS 1.2 too, and before that is
   always `InappropriateState`.
   **Breaking changes** for error matching: `ProtocolFault::AfterEnd` and the variants `SecondRetry`, `MissingRetry`,
-  `MissingRetrySuite` and `MissingStagedKey` of `InternalFault` are gone. Nothing can fail like that any more.
+  `MissingRetrySuite`, `MissingStagedKey`, `MissingTrafficSecrets` and `MissingApplicationEpoch` of `InternalFault` are gone. Nothing can fail like that any more.
 - **straumr-tls**: `ParseLimit::max` gives how many are read at most, and the text of a `ParseLimit` has the
   number too.
 - **straumr-http-core**: A limit that a peer went over says which and how much it allows.

@@ -118,9 +118,9 @@ does not cover a certificate for the same modulus as `id-RSASSA-PSS`. For EC the
 way to cover both point encodings. This is documented behaviour, but it is the case where the caller means
 the key.
 
-*Hunter `crypto-public-key`; paths relative to `crates/straumr-crypto/src/`, and `tls:` is `crates/straumr-tls/src/`.*
+*Hunter `crypto-public-key`; paths relative to `crates/straumr-crypto/src/`, and `pki:` is `crates/straumr-pki/src/`.*
 
-**Whether two public keys are the same** is answered in `tls:x509/cert/parse.rs::certifies` and in
+**Whether two public keys are the same** is answered in `pki:x509/cert/parse.rs::certifies` and in
 tests by comparing DER encodings, because `RsaPublicKey`, `EcPublicKey` and `AnyPublicKey` have no
 `PartialEq`, while `X25519PublicKey`, `mldsa::PublicKey` and the ML-KEM keys do. Equality of values
 belongs on the types. The question whether a PSS restriction counts should stay where it is.
@@ -146,7 +146,7 @@ policy permits the *peer*". Possibly wanted, but then the exception should be st
 
 ## CON-044 - "Does this link between two certificates count?"
 
-*Hunter `tls-trust`; paths relative to `crates/straumr-tls/src/`, and `tests/` is that of the crate.*
+*Hunter `tls-trust`; paths relative to `crates/straumr-pki/src/`.*
 
 Two answers in `signature_registry/mod.rs`: `check_chain_signature` for links that we verify, and
 `check_verified_link` for links that a platform verified. A test in `system/path.rs`
@@ -172,7 +172,7 @@ signature" a step of its own that both callers share.
 
 ## CON-046 - "Is this certificate one of ours, exactly?"
 
-*Hunter `tls-trust`; paths relative to `crates/straumr-tls/src/`, and `tests/` is that of the crate.*
+*Hunter `tls-trust`; paths relative to `crates/straumr-pki/src/`.*
 
 "The leaf is the pinned anchor" is computed as:
 
@@ -273,17 +273,16 @@ filters again with `wire12`, `Ephemerals` filters by `Curve::of`, and `prove12` 
 check on the peer's choice in `prove12` is right to stay. The others disappear if the plan has a list
 per version.
 
-## CON-065 - How large is an encoded staple?
+## CON-065 - The framing of a certificate entry is added by hand
 
-*Hunter `tls-surface`; paths relative to `crates/straumr-tls/src/tls/`.*
+*Paths relative to `crates/straumr-tls/src/tls/`.*
 
-`check_staples` adds 8 and 4 bytes and `check_status` adds 4 (`codec/extension.rs`), and
-`Identity::checked` adds 5 for each certificate. The encoders are elsewhere (`certificate_status_ocsp`,
-`CertificateList::encode`), and `with_len_u16`/`with_len_u24` **panic** if a body does not fit. A change
-of framing without a change of these sums would turn a configuration into a panic in a handshake. I
-found the sums right today. Either have the encoder give its length and compare that, or encode the
-server's certificate entry when the configuration is built, as `AlpnOffer` already does for the ALPN
-extension. The second also saves encoding the chain for each connection.
+`Identity::checked` (`identity.rs`) adds 5 bytes for each certificate, which is what TLS 1.3 puts around one: its
+length and that of its extensions. The encoder is `CertificateList::encode` in `codec/certificate.rs`, whose
+`with_len_u24` **panics** if a body does not fit. A change of framing without a change of this sum would turn a
+configuration into a panic in a handshake. The staples have this already: the codec gives their length
+(`leaf_staples_len`, `certificate_status_len`) beside the encoder, and a test holds the two to each other.
+Have `codec/certificate.rs` give the length of an entry in the same way.
 
 ## CON-070 - Automatic signing before stream construction
 
@@ -425,7 +424,7 @@ In straumr-server the listener in blocking/listener.rs retries EINTR immediately
 Of the other errors, retryable_wait admits OutOfMemory and WouldBlock for a
 delayed retry. The rest are fatal. Beside::rest in blocking/rest.rs falls back
 to sampling after an error other than EINTR. The watcher in streaming/park.rs keeps
-retrying so it can still serve deadlines. In straumr-host, sockets::poll_failure
+retrying so it can still serve deadlines. In straumr-host, socket/waiting.rs::poll_failure
 wraps WouldBlock to distinguish a failed poll from a socket that needs a wait.
 
 Check which errors can indicate temporary resource pressure on each platform
@@ -456,7 +455,7 @@ the only thread on the blocking server.
 *Hunter `server-core`; paths relative to `crates/straumr-server/src/`.*
 
 - "A failed operation that can be made again": `matches!(kind, WouldBlock | Interrupted)` is written
-  out in `note` (`blocking/transport.rs`) and `await_signer` (`tls/stream.rs`). `straumr_host::lasting` is its complement.
+  out in `note` (`blocking/transport.rs`) and `await_signer` (`tls/stream.rs`). `straumr_host::stream::lasting` is its complement.
   Export `is_transient` beside it. These are raw non-blocking sockets and the contract of `blocking::Stream`, where a
   `TimedOut` is final, so `after_read` and `after_write` are not what they ask.
 - Rounding a duration up to milliseconds with a minimum of one: `TcpOptions::effective_user_timeout`
@@ -563,11 +562,11 @@ The result of the negotiation has six shapes: `Selection { span, token }`, `Nego
 
 *Hunter `ws-drivers`; paths relative to `crates/straumr-ws/src/`.*
 
-`devtools/fuzz-ws/src/losses.rs`, `openings.rs` and `pump.rs` define `ANSWER = 1_000`, `SECOND = 1_000`, `TURN = 64 + 1` and `TURNS = 3 * 64 + 1`. The comments name `straumr_host::LAST_ANSWER_TIME`, which is public and could be used. An oracle may be independent on purpose, but then a changed constant looks like a driver bug.
+`devtools/fuzz-ws/src/losses.rs`, `openings.rs` and `pump.rs` define `ANSWER = 1_000`, `SECOND = 1_000`, `TURN = 64 + 1` and `TURNS = 3 * 64 + 1`. The comments name `straumr_host::stream::LAST_ANSWER_TIME`, which is public and could be used. An oracle may be independent on purpose, but then a changed constant looks like a driver bug.
 
 *Hunter `fuzzers`; paths relative to `devtools/`, or `devtools/fuzz/src/` for a bare file name.*
 
-`straumr_host::LAST_ANSWER_TIME` is public. `losses.rs` (`ANSWER`), `pump.rs` (`ANSWER`) and
+`straumr_host::stream::LAST_ANSWER_TIME` is public. `losses.rs` (`ANSWER`), `pump.rs` (`ANSWER`) and
 `openings.rs` (`SECOND`) each restate it as `1_000`, each with a comment that names the constant. One
 restatement would be a deliberate independent expectation. Three in one crate is a copy. Put one in
 `line.rs`, either derived or deliberately literal.
@@ -577,7 +576,7 @@ restatement would be a deliberate independent expectation. Three in one crate is
 *Hunter `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`, and `tests/` is that of the crate.*
 
 `Resolver::network_changed` is the one place that is told of a change, and everything that the
-resolver keeps goes by it. The routes that the HTTP client remembers by path do not, see CON-218.
+resolver keeps goes by it, and so do the routes that the HTTP client remembers by path.
 Only the application can call it. Discovery polls by age: GSettings, System
 Configuration and the KDE files are never subscribed to, nor are changes of addresses or
 routes (netlink, `NotifyIpInterfaceChange`, `SCDynamicStore` with a callback). So a program
@@ -603,7 +602,7 @@ macOS, is open.
 
 *Hunter `foundation`; paths relative to `crates/`.*
 
-`straumr_host::sockets::{Stage, OptionName, SetupError}` and
+`straumr_host::socket::{Stage, OptionName, SetupError}` and
 `straumr_diagnostics::SocketOperation` with `straumr-http`'s `Step` are two vocabularies for one
 question. They overlap in `Nonblocking`, `NoDelay`, `Keepalive`. Only the second reaches an
 operator or a caller: `DialError::socket_failure()` is typed. `SetupError` is read by nobody outside
@@ -618,7 +617,7 @@ crate, with `raw_os_error`, `is_exhausted` and `is_no_family` as methods that lo
 
 *Hunter `http-transport`; paths relative to `crates/straumr-http/src/`.*
 
-**Which socket setup step failed?** `straumr_host::sockets::{Stage, OptionName, SetupError}` (server) and `socket/failure.rs::Step` with `SocketOperation` (client) are two vocabularies for one thing.
+**Which socket setup step failed?** `straumr_host::socket::{Stage, OptionName, SetupError}` (server) and `socket/failure.rs::Step` with `SocketOperation` (client) are two vocabularies for one thing.
 
 ## CON-182 - Smaller decisions of the foundation with two owners
 
@@ -850,29 +849,3 @@ its resolution in the record.
 Eight scripts carry the same `preflight` that starts it with `-h` and only looks at `start_error`; `sftp/open.rs::sftp_server` uses `executable()` and has its own search path. The
 instrument's answer is the one that counts. If the early refusal is worth keeping, it belongs in `benches/lib/sftp.lua`, as the rest of what they
 share does, together with the `--clock tokio` and `--sftp_server` rules that six scripts repeat.
-
-## CON-218 - Who hears of a change of network?
-
-*Paths relative to `crates/`. Read, not run.*
-
-`Resolver::network_changed` in straumr-proxy makes the resolver forget what it knew. The HTTP client has a memory of
-routes of its own, which the call does not reach: `straumr-http/src/client/pool/memory.rs` remembers the route of the
-paths of a plain HTTP origin where a PAC script could tell the paths apart, `Pool::recall` uses a remembered route while
-a connection that goes that way has room, and each use renews it. So a path with a steady flow of requests keeps its old
-route after the call, for as long as connections of that route live. New connections do ask the resolver. "Pooled
-connections" in `docs/proxy-discovery.md` describes the memory, so nothing documented is false.
-
-It takes a PAC script or live settings, `http://` URLs, a proxy that is still reachable on the new network, and requests
-to one path at intervals below `IdlePool::timeout`.
-
-*Proposal.* The `Router` of straumr-dial says when its answers have become void, for instance by a count that the pool
-keeps with each path.
-
-## CON-219 - What is the enum of HTTP protocols called?
-
-*Paths relative to `crates/`.*
-
-`straumr_dial::Protocol` is `straumr_http_core::HttpProtocol` under another name (`straumr-dial/src/lib.rs`). The server
-exports the type as `HttpProtocol`, so one type has two names within the family. straumr-http, straumr-proxy and
-straumr-dial use the second one. Nothing behaves wrongly. A fix exports it from straumr-dial as `HttpProtocol`, or lets
-users take it from `straumr_dial::straumr_http_core`, renames every use, and changes the README of straumr-dial.

@@ -49,9 +49,25 @@ configuration of straumr-tls, the WebSocket openings and dialer and the options 
 drop the last reference where a panic matters is not examined. A type for a held source that contains it would decide
 it once.
 
-## BUG-408 - The doc of `ClientConn` describes a forward-proxy driver that is gone
+## BUG-409 - A TLS handshake that got no worker thread is told as a failure of the peer
 
-`crates/straumr-http-core/src/client.rs` says of `ClientConn` that "the high-level forward-proxy driver also requests
-close and retires the connection independently of these response fields". The driver keeps such a connection and sends
-no `Connection: close`: `a_forwarding_connection_takes_one_request_after_the_other` in
-`crates/straumr-http/src/session/tests/shutdown.rs` asserts it. It takes a change of that sentence alone.
+*Read, not run.*
+
+`TlsFailure::new` (`crates/straumr-dial/src/error.rs`) chooses the kind by the peer and by whether a certificate was
+refused, and by nothing else. So `tls::Error::Worker` (the system refused a thread for a verifier or a signer, or one
+ended without a result) and a `VerifierUnavailable` over `straumr_tls::VerifierLimit` become `ErrorKind::OriginTls` or
+`ProxyTls`, whose party is the peer or the proxy, and `ProxyTlsFault::Handshake` in `fault`
+(`crates/straumr-proxy/src/connector/proxy_tls.rs`). `reference/error-model.md` calls `Error::Worker` a failure of this
+side. It takes a connection whose policy has a verifier or a signer that needs a thread, on a host that gives none. The
+fetch of a PAC script looks at the TLS error itself (`of_request` in `crates/straumr-proxy/src/error.rs`); the
+connections of the application do not.
+
+## BUG-412 - The error model names two places that repeat an interrupted call without a count, and there is a third
+
+*Read, not run.*
+
+`reference/error-model.md` says that a transport that blocks counts the attempts that were cut short, and that blocking
+TLS and the proxy handshake repeat without a count, for a stated reason. The blocking server does so too:
+`retry_in_steps` (`crates/straumr-server/src/time.rs`), under its writes, its plain blocking transport and its TLS
+stream, goes round on `Attempt::Interrupted` until its `left` fails, which a timeout that is off never does. Either the
+document names it with its reason, or it gets the count.

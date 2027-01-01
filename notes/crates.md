@@ -75,7 +75,7 @@ owns the typed SOCKS reply. Its only production use of http is with `pac`. The s
 uses an exhaustive `Config` constructor inside http. Both drivers include the client so the
 former `connector` and `high-level-client` features are gone. Every name has one home: http, proxy and ws have
 a `pub use straumr_dial` and no names of its own out of it. What only http asks of dial is `#[doc(hidden)]`: `offload`,
-`held_to`, `runtime_clock`, `known` and three parts of an error.
+`held_to`, `runtime_clock` and three parts of an error.
 
 **http-core**: `h2` now gates framing, HPACK and both engines. The client forwards it
 by default and the server opts in. The connector alone, ws and proxy need none of it.

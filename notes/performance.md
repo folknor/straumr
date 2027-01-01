@@ -137,7 +137,7 @@ second at a Unix socket without room, which Linux makes necessary.
 
 Bench: NONE - `server-idle` has parked sessions (`--state session`) and none with a thread. It needs such a state, read by voluntary_switches_per_connection_s and cpu_ticks.
 
-## PERF-187 - Each streamed reply over HTTP/2 allocates a block of 16 KiB, and each request a second upload state
+## PERF-187 - Each streamed reply over HTTP/2 allocates a block of 16 KiB
 
 *Paths relative to `crates/straumr-server/src/streaming/`. From reading, not measured.*
 
@@ -145,9 +145,6 @@ Bench: NONE - `server-idle` has parked sessions (`--state session`) and none wit
 the stream, but the first one of each stream is new and zeroed, however short the reply is. HTTP/1.1 takes its block from
 a spare one of the thread (`SPARE_BLOCK` in `drive.rs`). When that was missing, streamed replies on the blocking server
 took 7 to 9% longer over HTTP/1.1, so there may be as much to gain here.
-
-In the same path, `Conn::request` in `h2.rs` builds each request with `Request::new(head, Vec::new())`, which makes a body and
-an `UploadState` of its own beside the one of `track`. It is a small allocation or two for each request.
 
 Move: take the first block of a stream from the thread and give it back with the end of the stream, whichever thread that is
 on. It must hold nothing of another connection when it is lent.

@@ -63,8 +63,9 @@ features = [
     "straumr-crypto/legacy-digests", "straumr-diagnostics/log", "straumr-diagnostics/observer",
     "straumr-dial/blocking", "straumr-dial/native-roots", "straumr-dial/public-suffix",
     "straumr-dial/system-trust", "straumr-dial/tokio", "straumr-dial/webpki-roots",
-    "straumr-host/dns", "straumr-host/observer", "straumr-host/process", "straumr-host/socket",
-    "straumr-host/stream", "straumr-host/tcp", "straumr-host/tokio",
+    "straumr-host/async-io-socket", "straumr-host/blocking", "straumr-host/dns",
+    "straumr-host/failure", "straumr-host/observer", "straumr-host/process",
+    "straumr-host/socket", "straumr-host/stream", "straumr-host/tcp", "straumr-host/tokio",
     "straumr-host/tokio-process", "straumr-host/tokio-socket", "straumr-http-core/client",
     "straumr-http-core/h2", "straumr-http/blocking", "straumr-http/h2",
     "straumr-http/native-roots", "straumr-http/public-suffix", "straumr-http/system-trust",
@@ -126,8 +127,9 @@ features = [
     "straumr-crypto/legacy-digests", "straumr-diagnostics/log", "straumr-diagnostics/observer",
     "straumr-dial/blocking", "straumr-dial/native-roots", "straumr-dial/public-suffix",
     "straumr-dial/system-trust", "straumr-dial/tokio", "straumr-dial/webpki-roots",
-    "straumr-host/dns", "straumr-host/observer", "straumr-host/process", "straumr-host/socket",
-    "straumr-host/stream", "straumr-host/tcp", "straumr-host/tokio",
+    "straumr-host/async-io-socket", "straumr-host/blocking", "straumr-host/dns",
+    "straumr-host/failure", "straumr-host/observer", "straumr-host/process",
+    "straumr-host/socket", "straumr-host/stream", "straumr-host/tcp", "straumr-host/tokio",
     "straumr-host/tokio-process", "straumr-host/tokio-socket", "straumr-http-core/client",
     "straumr-http-core/h2", "straumr-http/blocking", "straumr-http/h2",
     "straumr-http/native-roots", "straumr-http/public-suffix", "straumr-http/system-trust",
@@ -249,7 +251,7 @@ resolve = "group"
 without = ["straumr-host/observer", "straumr-diagnostics/observer"]
 packages = ["straumr-host"]
 lib_tests = true
-only = ["process::tests::"]
+only = ["process::supervision::tests::"]
 
 # Where there is no engine for proxy scripts, which "all" cannot show.
 [[check]]
@@ -443,7 +445,7 @@ message = "draw from straumr_base::entropy::OsRng, or from the EntropySource tha
 name = "crypto-system-source-is-a-convenience"
 pattern = '(?:&(?:mut\s+)?|[=(]\s*)(?:\w+::)*OsRng\b|\bOsRng\s*\.'
 require_live_paths = true
-paths = ["crates/straumr-crypto/src/rsa/**/*.rs", "crates/straumr-crypto/src/ec/**/*.rs", "crates/straumr-crypto/src/mldsa/**/*.rs", "crates/straumr-crypto/src/mlkem/**/*.rs", "crates/straumr-crypto/src/jose.rs", "crates/straumr-pki/src/x509/**/*.rs"]
+paths = ["crates/straumr-crypto/src/rsa/**/*.rs", "crates/straumr-crypto/src/ec/**/*.rs", "crates/straumr-crypto/src/mldsa/**/*.rs", "crates/straumr-crypto/src/mlkem/**/*.rs", "crates/straumr-crypto/src/jose.rs", "crates/straumr-pki/src/x509/**/*.rs", "crates/straumr-pki/src/issue.rs", "crates/straumr-pki/src/issue/**/*.rs"]
 region = "code"
 test_code = "skip"
 allow_marker = "// system source:"
@@ -515,7 +517,8 @@ region = "code"
 test_code = "skip"
 message = "declare it in crates/straumr-tls/src/tls/limits.rs, or except it here if a wire format gives it"
 
-# What is chosen about trust is in one file as well. The exceptions are the lengths of a nonce in
+# What is chosen about trust has a file limits.rs in each module that goes by it, so that nobody
+# reaches into another layer for a number. The exceptions are the lengths of a nonce in
 # RFC 9654, the largest dates, a code of OCSP, a pair of tags, and codes of Windows and macOS.
 # What refers to the limits by another name begins with `super::` or `VERIFY_LIMITS`.
 [[textlint]]
@@ -524,10 +527,10 @@ pattern = '^\s*(?:pub(?:\([^)]*\))? )?(?:const|static) \w+: (?:u8|u16|u32|u64|us
 except = ['const (?:USER: u32 = 0|ADMIN: u32 = 1|SYSTEM: u32 = 2);', 'const DEFINED: u16 = 0 \$\(\| Self::from_bit\(KeyUsageBit::', '= (?:super::)*(?:limits::)?(?:VERIFY_LIMITS\.\w+|SCTS|OCSP_MAX_AGE);', '\bconst (?:MIN_RESPONSE_NONCE|MIN_REQUEST_NONCE|MAX_NONCE|RANDOM_NONCE_LEN): usize =', '\bconst (?:LAST_UTC_SECOND|FROM_1601|TICKS): u64 =', '\bconst (?:SUCCESSFUL|CTX0|CTX1): u8 =', '\bconst (?:REVOCATION_MILLIS|MAX_RSA_BITS): u32 = \{', '\bconst \w+: u32 = 0x']
 require_live_paths = true
 paths = ["crates/straumr-tls/src/signature_registry/**/*.rs", "crates/straumr-pki/src/**/*.rs"]
-exclude = ["crates/straumr-pki/src/x509/limits.rs", "crates/straumr-pki/src/pki/limits.rs"]
+exclude = ["crates/straumr-pki/src/*/limits.rs"]
 region = "code"
 test_code = "skip"
-message = "declare it in x509/limits.rs or pki/limits.rs of straumr-pki, or except it here if a format or a system gives it"
+message = "declare it in the limits.rs of its module in straumr-pki, or except it here if a format or a system gives it"
 
 # What the tests of path validation run is what ships: no field, parameter, variant or step of it
 # is there for tests alone. Whatever is inside an item is indented or has something before it, so
@@ -536,10 +539,56 @@ message = "declare it in x509/limits.rs or pki/limits.rs of straumr-pki, or exce
 name = "pki-no-test-switches"
 pattern = '''[^\n][ \t]*#!?\[\s*cfg\b[^\]]*\btest\b|\bcfg_attr\s*\([^\]]*\btest\b|\bnot\s*\(\s*test\b|\bcfg!\s*\([^;{]*\btest\b'''
 require_live_paths = true
-paths = ["crates/straumr-pki/src/pki/**/*.rs"]
+paths = ["crates/straumr-pki/src/pki/**/*.rs", "crates/straumr-pki/src/issue.rs", "crates/straumr-pki/src/issue/**/*.rs"]
 region = "code"
 multiline = true
 message = "put #[cfg(test)] at the left margin, on an item of its own, or tests run another verifier than ships"
+
+# The modules of straumr-pki are layers, and lib.rs has their order: documents, then judgement, then
+# issuance. A path to a later one turns the order into a circle, and so does an import from the root
+# of the crate, where the layer does not show. Links in comments may point anywhere. This goes by
+# paths: a method that a later layer gives to a type of an earlier one is not seen.
+[[textlint]]
+name = "pki-layer-documents"
+pattern = '\b(?:crate|super)::(?:\{[^;]*?\b)?(?:pki|issue|system|roots|local|model|refusal|telemetry)\b|\bcrate::(?:\{|\*|[A-Z]|[a-z]\w*(?:\(|;|::<|\s+as\b))'
+require_live_paths = true
+paths = ["crates/straumr-pki/src/x509/**/*.rs", "crates/straumr-pki/src/signature_registry/**/*.rs", "crates/straumr-pki/src/ident.rs", "crates/straumr-pki/src/fingerprint.rs"]
+exclude = ["crates/straumr-pki/src/**/tests.rs", "crates/straumr-pki/src/**/tests/**", "crates/straumr-pki/src/**/*_tests.rs"]
+region = "code"
+multiline = true
+test_code = "skip"
+message = "a layer uses only those before it, by the module that owns the item: see the order in crates/straumr-pki/src/lib.rs"
+
+[[textlint]]
+name = "pki-layer-judgement"
+pattern = '\b(?:crate|super)::(?:\{[^;]*?\b)?issue\b|\bcrate::\*'
+require_live_paths = true
+paths = ["crates/straumr-pki/src/pki/**/*.rs", "crates/straumr-pki/src/system/**/*.rs", "crates/straumr-pki/src/roots/**/*.rs", "crates/straumr-pki/src/roots.rs", "crates/straumr-pki/src/local.rs", "crates/straumr-pki/src/model.rs", "crates/straumr-pki/src/refusal.rs", "crates/straumr-pki/src/telemetry.rs"]
+exclude = ["crates/straumr-pki/src/**/tests.rs", "crates/straumr-pki/src/**/tests/**", "crates/straumr-pki/src/**/*_tests.rs"]
+region = "code"
+multiline = true
+test_code = "skip"
+message = "issuing is built on what judges: see the order in crates/straumr-pki/src/lib.rs"
+
+[[textlint]]
+name = "pki-layer-root"
+pattern = '^(?:pub(?:\([^)]*\))?\s+)?use super::'
+require_live_paths = true
+paths = ["crates/straumr-pki/src/x509/mod.rs", "crates/straumr-pki/src/signature_registry/mod.rs", "crates/straumr-pki/src/ident.rs", "crates/straumr-pki/src/fingerprint.rs"]
+region = "code"
+message = "above the root of a layer are all of them: name the module that owns the item"
+
+# A file that takes all that its parent has is a part of it, and nothing says what it depends on.
+[[textlint]]
+name = "pki-names-what-it-uses"
+pattern = '\buse (?:super::)+(?:\*|\{[^;]*?\*)'
+require_live_paths = true
+paths = ["crates/straumr-pki/src/**/*.rs"]
+exclude = ["crates/straumr-pki/src/**/tests.rs", "crates/straumr-pki/src/**/tests/**", "crates/straumr-pki/src/**/*_tests.rs"]
+region = "code"
+multiline = true
+test_code = "skip"
+message = "name what the file takes from its parent"
 
 # The same for the handshakes. A peer that misbehaves is made in `connection/tests`, out of what an
 # honest one sent, and no engine has a mode for it. The tests run the trust of the operating system
@@ -601,6 +650,55 @@ region = "code"
 multiline = true
 test_code = "skip"
 message = "read and write handshake messages through tls::codec"
+
+# What the TLS engines are built on is in layers, each of which uses only those before it, by the
+# module that owns the item: crates/straumr-tls/src/tls/mod.rs has the order. A file that is added
+# to a layer is under its rule.
+[[textlint]]
+name = "tls-layer-registry"
+pattern = '\b(?:crate|super)::(?:tls|model|stream|connector|telemetry|locks|x509)\b|\bcrate::(?:\{|\*|[A-Z]|[a-z]\w*(?:\(|;|::<|\s+as\b))|\bsuper::super\b'
+require_live_paths = true
+paths = ["crates/straumr-tls/src/version.rs", "crates/straumr-tls/src/signature_registry/**/*.rs"]
+region = "code"
+test_code = "skip"
+message = "the version and the signature schemes are below TLS: see the order in crates/straumr-tls/src/tls/mod.rs"
+
+[[textlint]]
+name = "tls-layer-names"
+pattern = '\b(?:crate(?:::tls)?|super)::(?:codec|crypto|config|conn|connection|evidence|identity|judgement|keylog|opts|peek|plan|policy|refusal|shown|signer|trust|stream|connector|telemetry|locks|x509)\b|\bcrate::(?:tls::)?(?:\{|\*|[A-Z]|[a-z]\w*(?:\(|;|::<|\s+as\b))|\bsuper::super\b'
+except = ['\bcrate::tls::codec::(?:GroupCode as Wire|ExtensionType);']
+require_live_paths = true
+paths = ["crates/straumr-tls/src/model.rs", "crates/straumr-tls/src/tls/groups.rs", "crates/straumr-tls/src/tls/fault.rs", "crates/straumr-tls/src/tls/limits.rs", "crates/straumr-tls/src/tls/limits/**/*.rs"]
+region = "code"
+test_code = "skip"
+message = "a layer uses only those before it, by the module that owns the item: see the order in crates/straumr-tls/src/tls/mod.rs"
+
+[[textlint]]
+name = "tls-layer-codec"
+pattern = '\b(?:crate(?:::tls)?|super)::(?:crypto|config|conn|connection|evidence|identity|judgement|keylog|opts|peek|plan|policy|refusal|shown|signer|trust|stream|connector|telemetry|locks|x509)\b|\bcrate::(?:tls::)?(?:\{|\*|[A-Z]|[a-z]\w*(?:\(|;|::<|\s+as\b))|\bsuper::super\b'
+require_live_paths = true
+paths = ["crates/straumr-tls/src/tls/codec/**/*.rs"]
+region = "code"
+test_code = "skip"
+message = "a layer uses only those before it, by the module that owns the item: see the order in crates/straumr-tls/src/tls/mod.rs"
+
+[[textlint]]
+name = "tls-layer-crypto"
+pattern = '\b(?:crate(?:::tls)?|super)::(?:config|conn|connection|evidence|identity|judgement|keylog|opts|peek|plan|policy|refusal|shown|signer|trust|stream|connector|telemetry|locks|x509)\b|\bcrate::(?:tls::)?(?:\{|\*|[A-Z]|[a-z]\w*(?:\(|;|::<|\s+as\b))|\bsuper::super\b'
+require_live_paths = true
+paths = ["crates/straumr-tls/src/tls/crypto/**/*.rs"]
+region = "code"
+test_code = "skip"
+message = "a layer uses only those before it, by the module that owns the item: see the order in crates/straumr-tls/src/tls/mod.rs"
+
+[[textlint]]
+name = "tls-layer-root"
+pattern = '\bsuper::'
+require_live_paths = true
+paths = ["crates/straumr-tls/src/version.rs", "crates/straumr-tls/src/model.rs", "crates/straumr-tls/src/signature_registry/mod.rs", "crates/straumr-tls/src/tls/groups.rs", "crates/straumr-tls/src/tls/fault.rs", "crates/straumr-tls/src/tls/limits.rs", "crates/straumr-tls/src/tls/codec/mod.rs", "crates/straumr-tls/src/tls/crypto/mod.rs"]
+region = "code"
+test_code = "skip"
+message = "above the root of a layer are all of them: name the module that owns the item"
 
 # Every object identifier is in one of two tables, those of algorithms and keys in straumr-crypto
 # and those that only certificates know in straumr-pki, so that a wrong arc has one place to be and a
@@ -1028,7 +1126,7 @@ packages = [
     "straumr-ws",
 ]
 features = [
-    "blocking", "client", "compression", "dial", "dns", "entropy", "extract", "files", "form", "futures-io",
+    "async-io-socket", "blocking", "client", "compression", "dial", "dns", "entropy", "extract", "failure", "files", "form", "futures-io",
     "h2", "http-connector", "json", "legacy-digests", "log",
     "multipart", "native-roots", "observer", "pac", "process", "public-suffix", "socket", "stream", "stub",
     "system-trust", "tcp", "test-support", "tls", "tokio", "tokio-process", "tokio-socket", "ureq", "web", "webpki-roots",
@@ -1114,8 +1212,9 @@ features = [
     "straumr-crypto/legacy-digests", "straumr-diagnostics/log", "straumr-diagnostics/observer",
     "straumr-dial/blocking", "straumr-dial/native-roots", "straumr-dial/public-suffix",
     "straumr-dial/system-trust", "straumr-dial/tokio", "straumr-dial/webpki-roots",
-    "straumr-host/dns", "straumr-host/observer", "straumr-host/process", "straumr-host/socket",
-    "straumr-host/stream", "straumr-host/tcp", "straumr-host/tokio",
+    "straumr-host/async-io-socket", "straumr-host/blocking", "straumr-host/dns",
+    "straumr-host/failure", "straumr-host/observer", "straumr-host/process",
+    "straumr-host/socket", "straumr-host/stream", "straumr-host/tcp", "straumr-host/tokio",
     "straumr-host/tokio-process", "straumr-host/tokio-socket", "straumr-http-core/client",
     "straumr-http-core/h2", "straumr-http/blocking", "straumr-http/h2",
     "straumr-http/native-roots", "straumr-http/public-suffix", "straumr-http/system-trust",
@@ -1185,8 +1284,9 @@ features = [
     "straumr-crypto/legacy-digests", "straumr-diagnostics/log", "straumr-diagnostics/observer",
     "straumr-dial/blocking", "straumr-dial/native-roots", "straumr-dial/public-suffix",
     "straumr-dial/system-trust", "straumr-dial/tokio", "straumr-dial/webpki-roots",
-    "straumr-host/dns", "straumr-host/observer", "straumr-host/process", "straumr-host/socket",
-    "straumr-host/stream", "straumr-host/tcp", "straumr-host/tokio",
+    "straumr-host/async-io-socket", "straumr-host/blocking", "straumr-host/dns",
+    "straumr-host/failure", "straumr-host/observer", "straumr-host/process",
+    "straumr-host/socket", "straumr-host/stream", "straumr-host/tcp", "straumr-host/tokio",
     "straumr-host/tokio-process", "straumr-host/tokio-socket", "straumr-http-core/client",
     "straumr-http-core/h2", "straumr-http/blocking", "straumr-http/h2",
     "straumr-http/native-roots", "straumr-http/public-suffix", "straumr-http/system-trust",
@@ -1311,7 +1411,7 @@ paths = ["crates/**/*.rs", "devtools/**/*.rs"]
 region = "code"
 multiline = true
 allow_marker = "// held-peer"
-message = "use straumr_test_support::Peer in tests and straumr_host::TimedSocket elsewhere; docs/lints.md has the exceptions"
+message = "use straumr_test_support::Peer in tests and straumr_host::socket::TimedSocket elsewhere; docs/lints.md has the exceptions"
 
 [[textlint]]
 name = "test-peer-resolution"
@@ -1387,7 +1487,7 @@ name = "process-kill-owner"
 pattern = '\bChild::kill\b|\.kill\(\)'
 require_live_paths = true
 paths = ["crates/*/src/**/*.rs"]
-exclude = ["crates/straumr-host/src/process/observation.rs", "crates/straumr-family-tests/src/**", "crates/straumr-test-*/src/**"]
+exclude = ["crates/straumr-host/src/process/supervision/observation.rs", "crates/straumr-family-tests/src/**", "crates/straumr-test-*/src/**"]
 region = "code"
 test_code = "skip"
 message = "end it with straumr_host::process::Supervised::stop"
@@ -2262,11 +2362,11 @@ message = "a layer uses only those before it, by the module that owns the item: 
 
 # A test between production items is easily taken for one, and its imports are theirs.
 [[textlint]]
-name = "sftp-tests-in-modules"
+name = "tests-in-modules"
 pattern = '^#\[(?:::tokio::)?test\]'
 require_live_paths = true
-paths = ["crates/straumr-sftp/src/**/*.rs"]
-exclude = ["crates/straumr-sftp/src/**/tests.rs", "crates/straumr-sftp/src/**/*_tests.rs"]
+paths = ["crates/straumr-sftp/src/**/*.rs", "crates/straumr-pki/src/**/*.rs"]
+exclude = ["crates/*/src/**/tests.rs", "crates/*/src/**/tests/**", "crates/*/src/**/*_tests.rs"]
 region = "code"
 message = "put it into `mod tests`, or into a file tests.rs or *_tests.rs"
 
@@ -2411,6 +2511,7 @@ pattern = '\bconst \w+: (?:i32|isize|&\[(?:isize|&str)\]) =|\b(?:Duration::from_
 except = ['const CURRENT_THREAD_EFFECTIVE_TOKEN: isize = -6;', 'const (?:UNIX_)?(?:FILES|DIRS): &\[&str\]', 'const (?:ITEM_NOT_FOUND|NO_TRUST_SETTINGS|CERTIFICATE_EXPIRED|CERTIFICATE_NOT_VALID_YET|CERTIFICATE_REVOKED|NOT_TRUSTED|CREATE_CHAIN_FAILED|HOST_NAME_MISMATCH|OPERATIONAL):']
 require_live_paths = true
 paths = ["crates/straumr-tls/src/connector.rs","crates/straumr-tls/src/connector/**/*.rs","crates/straumr-pki/src/roots/**/*.rs","crates/straumr-pki/src/system/**/*.rs","crates/straumr-tls/src/tls/keylog/windows.rs"]
+exclude = ["crates/straumr-pki/src/*/limits.rs"]
 region = "code"
 test_code = "skip"
 message = "keep native locations in roots/installed, OSStatus codes in system/macos/decision.rs and budgets in limits.rs"

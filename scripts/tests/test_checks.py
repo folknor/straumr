@@ -730,7 +730,7 @@ class Checks(unittest.TestCase):
             ("fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {", 0), ("pub fn wait_timeout(&self, limit: Duration)", 0),
             ("fn CFRunLoopRunInMode(mode: Ref, seconds: f64, once: u8) -> i32;", 0),
             ("request.timeout(second)", 0), ("return Err(timeout());", 0), ("use tokio::time::Sleep;", 0),
-            ("use straumr_host::sockets::{timespec, wait};", 0),
+            ("use straumr_host::socket::{timespec, wait};", 0),
         ]
         spawns = [
             ("std::thread::spawn(move || peer());", 1), ("let _task = tokio::spawn(peer);", 1),
@@ -868,7 +868,60 @@ class Checks(unittest.TestCase):
                 ("use crate::client::Error;", 1), ("use crate::driver::Launch;", 1), ("use crate::ssh::login::Plan;", 0),
                 ("use crate::transport::Output;", 0),
             ]),
-            (["sftp-tests-in-modules"], [
+            (["tls-layer-registry"], [
+                ("use crate::tls::codec::SignatureScheme;", 1), ("use crate::{tls::ProtocolVersion, version};", 1),
+                ("use super::super::tls;", 1), ("use crate::ALPN_H2;", 1), ("crate::model::TlsRole::Client", 1),
+                ("use crate::transport_error as cause;", 1), ("crate::failure_cause(&error)", 1),
+                ("use crate::version::ProtocolVersion;", 0), ("use super::{SignatureScheme, Use};", 0),
+            ]),
+            (["tls-layer-names"], [
+                ("use crate::tls::crypto::AEAD_TAG_LEN;", 1), ("use crate::tls::codec::RawExtension;", 1),
+                ("use crate::tls::codec::{ExtensionType, Cursor};", 1), ("fn a(g: crate::tls::NamedGroup) {}", 1),
+                ("use crate::tls::codec::GroupCode as Wire;", 0), ("use crate::tls::codec::ExtensionType;", 0),
+                ("use crate::tls::error::{Error, TlsLimit};", 0), ("use straumr_crypto::cipher::AeadTag;", 0),
+            ]),
+            (["tls-layer-codec"], [
+                ("use crate::tls::config::ConfigError;", 1), ("let data = crate::tls::crypto::prf::VerifyData::of(a);", 1),
+                ("use crate::tls::{error::Error, plan::Advice};", 1), ("use crate::{model, tls::plan};", 1),
+                ("use crate::tls;", 1), ("use crate::tls as t;", 1), ("use crate::tls::*;", 1), ("crate::tls::Error::Closed", 1),
+                ("use super::super::super::plan::Advice;", 1), ("crate::telemetry::Event::A", 1),
+                ("use crate::transport_error;", 1), ("let cause = crate::failure_cause(&error);", 1),
+                ("use crate::tls::peek_client_hello;", 1), ("use crate::x509::Certificate;", 1),
+                ("use crate::tls::codec::{Cursor, RawExtension};", 0), ("use super::{Cursor, extension as ext};", 0),
+                ("pub(in crate::tls::codec) fn a() {}", 0), ("use crate::tls::groups::NamedGroup;", 0),
+                ("use crate::signature_registry::SignatureScheme;", 0),
+            ]),
+            (["tls-layer-crypto"], [
+                ("use crate::tls::policy::Source13;", 1), ("use crate::tls::opts::EngineIdentity;", 1),
+                ("use crate::tls::conn::Side;", 1), ("use crate::tls::Role;", 1),
+                ("use crate::tls::codec::{Randoms, VerifyData};", 0), ("use super::schedule::HashAlg;", 0),
+                ("pub(in crate::tls::crypto) fn bytes(&self) -> &[u8] {", 0),
+            ]),
+            (["tls-layer-root"], [
+                ("use super::policy;", 1), ("use super::{Error, config};", 1), ("use crate::tls::error::Error;", 0),
+            ]),
+            (["pki-layer-documents"], [
+                ("use crate::pki::profile::CaRole;", 1), ("use super::issue::Profile;", 1),
+                ("fn hash(&self) -> crate::CertSha256 {", 1), ("use crate::{x509::Error, pki};", 1),
+                ("crate::system::Backend::Platform", 1), ("use crate::refusal::CertificateError;", 1),
+                ("use crate::x509::Error;", 0), ("use crate::signature_registry::Use;", 0),
+                ("use super::{pki, issue};", 1), ("use crate::registry_suffix;", 1),
+                ("use crate::fingerprint::CertSha256;", 0), ("use super::extension::Kind;", 0),
+                ("use super::{Error, Time};", 0), ("pub(in crate::x509) fn a(&self) {}", 0),
+            ]),
+            (["pki-layer-judgement"], [
+                ("use crate::issue::Profile;", 1), ("use crate::{\n    x509::Error,\n    issue::Issuer,\n};", 1),
+                ("use crate::x509::cert::Issuance;", 0), ("use crate::x509::Error;\nlet issue = 1;", 0),
+                ("use super::issuers::IssuerPolicy;", 0), ("use crate::*;", 1),
+            ]),
+            (["pki-layer-root"], [
+                ("use super::RootCertStore;", 1), ("    use super::{Error, Use};", 0),
+            ]),
+            (["pki-names-what-it-uses"], [
+                ("use super::*;", 1), ("pub(crate) use super::super::*;", 1), ("use super::{Error, *};", 1),
+                ("mod inner {\n    use super::*;", 1), ("use super::{Error, Time};", 0),
+            ]),
+            (["tests-in-modules"], [
                 ("}\n\n#[test]\nfn a() {}", 1), ("#[::tokio::test]\nasync fn a() {}", 1),
                 ("mod tests {\n    #[test]\n    fn a() {}\n}", 0),
             ]),

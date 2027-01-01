@@ -107,9 +107,9 @@ What to do instead:
   its timeouts beside the socket, so they can be set at any time, and its
   constructors set a small receive buffer or an end with a reset before they connect.
   A test never ignores the error, which would hide real faults.
-- Outside tests, a timeout belongs to `straumr_host::TimedSocket`, or to a driver with a
-  clock of its own that waits with `straumr_host::sockets`. An option is set
-  before the connect if there is one. On Apple systems `straumr_host::sockets::set_option`
+- Outside tests, a timeout belongs to `straumr_host::socket::TimedSocket`, or to a driver with a
+  clock of its own that waits with `straumr_host::socket::wait`. An option is set
+  before the connect if there is one. On Apple systems `straumr_host::socket::set_option`
   reports `Applied::AlreadyOver` for documented refusals on a closed connection.
   The caller can still read buffered data and learn how the connection ended.
   A reset while setting linger and any error setting the TCP user timeout propagate.
@@ -147,7 +147,7 @@ it was given has a `Sleeper` of `straumr-host`, which needs no comment. It is wo
 the clock. If it also has to look now and then, as at a process, that is a cap by the system's time,
 and to read that takes a reason. What cannot be woken, such as a poll of a socket, waits in short steps and
 says so. The rule goes by names. It sees neither a wait behind a function of ours, such as
-`straumr_host::sockets::wait`, which says what its callers owe, nor a time that is handed to the system as a setting.
+`straumr_host::socket::wait`, which says what its callers owe, nor a time that is handed to the system as a setting.
 
 The rule `clock-owner` keeps the clocks themselves in `straumr-host`: `SystemClock`, whose one timer thread
 serves the whole process, and `TokioClock`.
@@ -239,7 +239,7 @@ integers and the hex module in test support are outside the rule.
 
 A limit, a default or an interval has one home in each of these crates, with the reason for it beside
 it: `src/tuning.rs` in `straumr-http-core` and `straumr-server`, and in `straumr-tls` `src/tls/limits.rs`
-for the engines. Trust limits live in `straumr-pki` in `src/x509/limits.rs` and `src/pki/limits.rs`. WebSocket keeps its public and private choices in
+for the engines. Trust limits live in `straumr-pki`, in the `limits.rs` of each module that goes by them. WebSocket keeps its public and private choices in
 `src/tuning.rs`. `ws-tuning-owner` covers qualified durations, public declarations
 and literal reservation hints. HTTP client defaults live in `src/limits.rs` and `src/tuning.rs`, socket defaults in
 `straumr-dial/src/socket/tuning.rs` under `http-client-tuning-owner`. `straumr-sftp` has `src/limits.rs` and the rule
@@ -259,7 +259,27 @@ uses only those before it, so the codec does not know the session, the session n
 process or a runtime. `sftp-layer-proto`, `sftp-layer-session`, `sftp-layer-local`, `sftp-layer-ssh` and
 `sftp-layer-process` hold them to it: each finds a path to a module behind its own, and any import from the
 root of the crate, where everything can be had and no layer shows. Tests are left out. In the crate
-`sftp-tests-in-modules` finds a test that stands between production items.
+`tests-in-modules` finds a test that stands between production items, as it does in `straumr-pki`.
+
+## Layers of straumr-pki
+
+`straumr-pki` has three layers, and its `lib.rs` says what each is for: documents, what they are worth, and
+issuing. `pki-layer-documents` and `pki-layer-judgement` find a path to a later one, and the first also an import
+from the root of the crate, which `pki-layer-root` finds in the files that are the roots of the first layer. Tests are left out, as they may have their certificates issued, and so are links in comments. The
+rules go by paths, and do not see that `pki` gives `OcspResponse` the methods that judge it.
+`pki-names-what-it-uses` finds a file outside of tests that takes all that its parent has with `use super::*`.
+
+## Layers of straumr-tls
+
+So are those under the engines of `straumr-tls`, in the order that `src/tls/mod.rs` gives: the names, the
+codec, and the cryptography. `tls-layer-registry`, `tls-layer-names`, `tls-layer-codec` and `tls-layer-crypto`
+find a path to a module of a later layer, an import from the root of the crate or of `tls`, where a name
+does not show its layer, and a path over two parents, which nobody can read off. In the file that is the root of a
+layer `tls-layer-root` finds every `super`, which is `tls` or the crate there. Tests are left out, since they ask
+the codec what a configuration or an engine makes of it. The rules go by paths, and do not see an inherent method or constant
+that a later layer gives to a type of an earlier one. So the preferred groups are constants of `tls/policy/groups.rs` and not of `NamedGroup`. Two identifiers of the codec are
+excepted in `tls-layer-names`, and `error.rs`, which tells the faults of all layers, belongs to none.
+What stands above the cryptography has no rule for its order.
 
 ## Base64 and the calendar
 
@@ -297,8 +317,9 @@ asks `straumr_base::nothing_locked()` first, unless one of these does so already
   cause of somebody else's.
 - All of these go through `straumr_base::ambient::foreign`, which takes the marks of the surrounding poll
   away for the call. So a task that a waker runs inline cannot have that poll taken for one that was put off, or
-  tell it of an output that another stream has lost. Whatever else runs code of others in the middle of a poll
-  uses `foreign`, or `straumr_host::apart`, which does not check the locks.
+  tell it of an output that another stream has lost. Nor do the bounds of a blocking call around it hold in there, and no
+  transport is kept from waiting: a logger with a socket of its own has the timeout of that alone. Whatever else runs code of others in the middle of a poll
+  uses `foreign`, or `straumr_host::stream::apart`, which does not check the locks.
 - `report!` and `emit` of `straumr-diagnostics` ask even if no observer is set, or the events are
   gathered to be told later. So no event is reported with a lock held.
 - The timers of `straumr-host` and the `straumr_base::time` functions `now`, `unix`, `keeps_system_time` and `Arm::new`

@@ -81,11 +81,11 @@ on.
 ## Streams
 
 When a full turn of attempts is cut short, one after the other, blocking sockets
-return `straumr_host::deferred()`, also with time left. A wait that is cut short goes on until its
+return `straumr_host::stream::deferred()`, also with time left. A wait that is cut short goes on until its
 end, however often. The blocking WebSocket dial stream does
 the same for repeated yields, and the blocking WebSocket for a stream of the caller's that is
 always interrupted, whether it reads, writes, flushes or ends its output. How many make a turn is
-one number for all of them, `straumr_host::Budget::LIMIT`. This is an `Other` error with a mark. Blocking TLS passes it through. Return control and resume on a later turn, since
+one number for all of them, `straumr_host::stream::Budget::LIMIT`. This is an `Other` error with a mark. Blocking TLS passes it through. Return control and resume on a later turn, since
 retrying in place could run forever. The opening of a WebSocket owns its stream and has nothing to
 resume. A deferral ends it at once, with no look for a last answer of the server: as a timeout if its
 deadline has passed by then, and otherwise with `Resume::RestartOpening` and `InterruptionCause::Deferred`.
@@ -97,21 +97,21 @@ Otherwise, for a write, a flush or a close only `WouldBlock` means that the same
 again. A write that gives it has taken nothing of its input, while a flush can have got
 further. Any other failure of the transport is the end of that direction. A
 `TimedOut` that ended a stream is therefore reported as `ConnectionAborted`, with the
-original as its source: `straumr_host::over` does that, and `ended_by` finds the original
+original as its source: `straumr_host::stream::over` does that, and `ended_by` finds the original
 again. `TlsStream` does the same with what its transport says to a write, a flush or a
 close, and there `transport_error` finds it. A read that can be made again gives
 `WouldBlock` or `TimedOut`. Only on Unix is a `TimedOut` with a code of the system final for a read
 as well: the timeout of a socket is `WouldBlock` there, so the connection is dead, and the next read
 would pass that off as an ordinary end.
 
-What an error lets the caller of a blocking stream do is decided in one place, `straumr_host::after_read`
+What an error lets the caller of a blocking stream do is decided in one place, `straumr_host::stream::after_read`
 for a read and `after_write` for a write, a flush or the end of the output. Every driver matches their
 answers without a wildcard, and nobody asks for a kind or a mark by itself: a recall has the kind of a
 timeout, and news of a loss that of a stream that is not ready. The answer of a layer is given once. A
 layer that hands a suspended call on hands on the very error, with its mark. And a failure that is final to one
 interface stays final in the next: a polled stream that returns a deferral, a wait of an `exchange` that fails,
 or a block of ureq that is given up must not reach a blocking driver as leave to go on.
-`straumr_host::conclude` takes that leave from an error. The `blocking::Stream` of straumr-server has a
+`straumr_host::stream::conclude` takes that leave from an error. The `blocking::Stream` of straumr-server has a
 contract of its own, in which a `TimedOut` ends a read too.
 
 An answer to one call alone
@@ -124,7 +124,7 @@ says was interrupted without a count. Over a bare `TcpStream` the signals of a p
 can tell from attempts, and a count would end a healthy connection. The blocking WebSocket does count over such a stream, since it has
 timers to look at, and its caller can resume the operation. So whoever has the
 timeout has to keep it across interruptions, and a driver over somebody else's stream
-cannot. A `TcpStream` does not either. `straumr_host::TimedSocket` does, for sockets under
+cannot. A `TcpStream` does not either. `straumr_host::socket::TimedSocket` does, for sockets under
 blocking code: one call has its timeout once. A read says that it has timed out only after a look at
 the socket that began when the time was up, since the process can have been stopped meanwhile,
 and what came by then is no silence. Whatever timeout the system reports of such a socket is the
@@ -132,8 +132,8 @@ end of the connection, as with one that is polled.
 
 How long and how often a call is attempted is decided in one loop for every blocking transport, `TransportWaits::read` and
 `TransportWaits::write`: the last look at the end, the bar for writes, the turn of interrupted attempts, the pause for a transport that
-says it is ready and is not, and what the error says. `TimedSocket`, the streams that a blocking server has handed over and the
-dialled WebSocket stream only have the steps of it (`straumr_host::Attempts`), and so a timeout of their own
+says it is ready and is not, and what the error says. `TimedSocket`, the streams that a blocking server has handed over and
+`stream::Blocking`, which makes a blocking stream of one that is polled, such as that of a dialled WebSocket, only have the steps of it (`straumr_host::stream::transport::Attempts`), and so a timeout of their own
 is `WouldBlock` from each, for a read as for a write. An `exchange` has a loop of its own, since it learns its end and its clock only
 from what its steps find, and so does a blocking server within an exchange of HTTP, which looks at the stop and at its own times
 before each repetition. In an exchange of HTTP
@@ -142,7 +142,7 @@ application has taken a stream over, reads, writes and flushes are attempted at 
 waited for on top of TLS, so such a call can end at any moment, and a later one sends the rest of
 a record first. A write returns what TLS has taken, whatever becomes of the rest. The end of the
 output is such a call too, and says one `close_notify` however often it is made. What a single wait
-takes on each system is written once for both, in the hidden module `straumr_host::sockets`.
+takes on each system is written once for both, in `straumr_host::socket`.
 
 Linux tells nobody who waits for room in a Unix socket that there will never be any, because the
 peer has shut down reading or the write side was shut down. So whatever holds a Unix socket keeps
@@ -150,15 +150,15 @@ this: as long as a write waits for room, another attempt at the socket itself is
 the bytes that the caller has at that attempt, even if the system never reports room. That is
 for the socket's own type and not for the drivers above it, which cannot reach past a runtime
 that remembers what the system told it last. `TimedSocket` and the blocking servers do it in their waits. Of
-those that are polled, `straumr_host::UnixStream` sends past Tokio, and
-`straumr_http::straumr_dial::socket::AsyncIoUnixStream` comes back to a write that asks the system each time.
-Both take the pace from `straumr_host::sockets::Look`. A task that Tokio has put off waits
+those that are polled, `straumr_host::socket::tokio::UnixStream` sends past Tokio, and
+`straumr_host::socket::async_io::UnixStream` comes back to a write that asks the system each time.
+One private type says for both when it is time to, and one suite of tests holds both to it. A task that Tokio has put off waits
 for its turn and not for room, and Tokio wakes it.
 
 A stream that sends before it reads, as a blocking `TlsStream` does, may find no room. It must
 not wait for input then, since the peer may wait for the rest, and a timeout from its read would
 say that nothing had come although nobody had looked. So the `WouldBlock` of a write to a
-`TimedSocket` carries a mark, and `straumr_host::without_waiting` lets the read look for input
+`TimedSocket` carries a mark, and `straumr_host::stream::without_waiting` lets the read look for input
 with a transport that does not wait meanwhile. In there `WouldBlock` is said at once, of an attempt
 that was made, or of a `write_until` whose time had passed before. A stream that passes that error on promises that its
 own calls wait nowhere else, that its read looks for input before it says `WouldBlock`,
@@ -168,7 +168,7 @@ transport without the mark a timeout from a read of a blocking `TlsStream` can b
 
 That one look is all that a read of TLS does, whose caller hears of the timeout and calls again. The
 blocking WebSocket has the rest of its message itself and has to notice when there is room, for the
-peer may say nothing until it has all of it. `straumr_host::exchange` makes steps that write and read under the
+peer may say nothing until it has all of it. `straumr_host::stream::exchange` makes steps that write and read under the
 same promise, and waits between them, with no stream in the way, for input or for room. The
 transport says how with `TransportWaits::no_input`. The end is the first of those that its reads had when
 they found nothing, whatever moves meanwhile, and behind it comes a last look for input alone, so that nothing
@@ -177,7 +177,7 @@ around the exchange. A transport that has the mark and does not say how to wait 
 after such a step. Without the mark the WebSocket waits for input alone.
 
 A driver can have timers of its own, as the blocking WebSocket has, and a call that waits has to
-return for them. It makes the call within a `straumr_host::Operation`, whose `Bound` holds for this
+return for them. It makes the call within a `straumr_host::stream::Operation`, whose `Bound` holds for this
 thread. The transport, or `TransportWaits::read` and `write` for it, asks `TransportWaits::until` before it waits and gets the earlier of that end and its
 own. If the bound was first, the `WouldBlock` carries a mark for that one use of it, also through a
 `TlsStream`, and so does that of the read that a write without room leads to. Only the driver
@@ -210,7 +210,7 @@ A bound can leave the transport's own timeout out, also one that has no end itse
 an end marks nothing, since nothing can have ended by it.
 
 A transport can also end a read for a reason that has nothing to do with the peer, as that same
-stream does once when its server stops. It says `straumr_host::recalled`, a `TimedOut` with a mark
+stream does once when its server stops. It says `straumr_host::stream::recalled`, a `TimedOut` with a mark
 of its own, and says it before it looks for input, or a peer that never stops sending could keep
 it back. So nobody may take it for silence, nor end the input over it after output was lost, nor send
 anything before the caller has heard. The opening of a WebSocket tells of it before its own deadline and before a
@@ -221,7 +221,7 @@ wherever it was reading, without a word to its timers, and finds what is due wit
 Polled code makes an interrupted call again too, but only so often in one poll. Then it wakes its
 task and gives `Pending`, or a stream that is always interrupted would keep the timers of
 that thread from running. The TLS and HTTP drivers and the openings of WebSockets count that
-themselves. `straumr_host::poll_again` does it with the first interruption, and `poll_stream` in
+themselves. `straumr_host::stream::poll_again` does it with the first interruption, and `poll_stream` in
 addition makes every other error final. Such a `Pending` is a yield, and whoever concludes something from
 a stream that has nothing keeps the two apart. `TlsStream` does not report lost output after a yield
 alone, as it does once there is nothing more to read, and an HTTP/1.1 connection sends its next request only after a read
@@ -233,8 +233,8 @@ the WebSockets have a time for their search instead, since one turn of a reactor
 WebSocket counts such reads only behind the end of that time. The HTTP client judges its
 peer after so many steps, counted across polls, whatever the reads said, and also after a failed write.
 
-`Poll` has no word for a yield, so it is said beside the result: `straumr_host::come_again` marks the call that
-runs in this thread, wakes the task and gives `Pending`, and whoever polls through `straumr_host::ask` hears
+`Poll` has no word for a yield, so it is said beside the result: `straumr_host::stream::come_again` marks the call that
+runs in this thread, wakes the task and gives `Pending`, and whoever polls through `straumr_host::stream::ask` hears
 `PutOff` in place of `Nothing`. `poll_again`, and so every socket of ours, and `TlsStream` say it, the latter also
 when it has read much that gave no data yet. A mark in the thread, not a method of the stream, passes through any
 number of layers, those of an application included that only hand calls on and know nothing of it. What is asked
@@ -257,10 +257,10 @@ Who ends the wait for input after output was lost is said in the same way. A pee
 never get, so an asynchronous `TlsStream` that finds no input then ends its reads after its search, and a
 blocking one does not look.
 But an answer can still come. The HTTP client and the WebSockets have a time of their own to wait for it, which is the same for
-all, `straumr_host::LAST_ANSWER_TIME`, whatever the failure was. Only what it runs from is theirs. The head of a response, a refusal and
+all, `straumr_host::stream::LAST_ANSWER_TIME`, whatever the failure was. Only what it runs from is theirs. The head of a response, a refusal and
 the Close of a peer have it once. Only the body of a response has it again each time that it goes on, and each HTTP
 exchange for itself. So they read through
-`straumr_host::ask_past_loss`. For as long as that one call runs, every `TlsStream` below keeps its `Pending`,
+`straumr_host::stream::ask_past_loss`. For as long as that one call runs, every `TlsStream` below keeps its `Pending`,
 and says a loss beside whatever the read came to (`say_loss`), each time. No stream is left in another mode, and no
 connector has to choose one. Only what the transport reported is said. A failure of TLS itself comes to the reader
 as an error behind the data, through the layers in between, or that of a proxy would pass for one of the
@@ -268,11 +268,26 @@ origin. The reader takes the loss for a failed write before it does anything wit
 off or interrupted: an upload that the loss has cut short has it as the cause, and the connection is not given to
 anybody else. A read that failed for good says by its own error what it was: the loss, an alert that explains it, or
 another failure of TLS. What a stream does on the side that has nothing
-to do with the read, such as to call a waker, it does within `straumr_host::apart`. A transport that polls another
+to do with the read, such as to call a waker, it does within `straumr_host::stream::apart`. A transport that polls another
 connection in its `poll_read` and does not do so can have a loss there taken for one here.
 
+Four things are so known to a call and not to its arguments: that it was put off, that output was lost, which transport may
+not wait, and the bounds of whoever drives it. The thread carries them, and only for the work that
+they were said for. `apart` takes all four away, and so does `straumr_base::ambient::foreign`, by which the crates call a waker, a clock, a logger or an
+observer and drop what is somebody else's. So a logger with a `TimedSocket` of its own waits by the timeout of that
+socket in the middle of a bounded read, and what was left for the call around it is there afterwards. In return nobody
+may use the transport of the call around it in there: that would wait, although the call promised not to.
+`straumr_base::ambient::within` tells the work apart, and the two lists that `stream` keeps, of bounds and of suspended transports, show
+nobody an entry of another.
+
+What a foreign stream does on the side within its own `read` or `write` is beyond this. Without an `apart` of its own it inherits the
+bound. A trait of our own for blocking streams, with the bounds as an argument and the outcomes in its result, would not
+change that, and was decided against. Layers that belong to others can stand between a driver and a TLS connection or a transport further down, and these
+have `Read` and `Write` alone. The marks would have to stay for them, and the trait would be a second protocol that has to agree with the
+first wherever one layer stands on the other.
+
 A blocking read cannot say anything before it returns, and only its stream can end it. So a driver begins such a
-search only over a stream that promises to keep to its `Bound`s, a `straumr_host::BoundedIo`. That covers
+search only over a stream that promises to keep to its `Bound`s, a `straumr_host::stream::BoundedIo`. That covers
 writes and flushes too, since TLS may need them for a read. Nobody can infer the promise from a call that has kept to it: the
 two directions of a stream can be two objects. As long as the driver knows of no loss it reads through `read_until_loss`, and a stream that
 would wait although it has found one returns `news_of_loss`, a `WouldBlock` with a mark. TLS hands that on like any other,

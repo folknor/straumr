@@ -115,12 +115,12 @@ straumr-server:
   following symbolic links or junctions.
   Bench: NONE - needs Windows, and a bench that serves static files, which there is on no system.
 
-straumr-sftp:
+straumr-host:
 
-- [ ] `src/windows_pipe.rs`: `PeekNamedPipe`, to read what `ssh` says without waiting.
+- [ ] `src/process/windows_pipe.rs`: `PeekNamedPipe`, to read what `ssh` says without waiting.
   Overlapped I/O (straumr#33) may replace it, with unsafe code of its own.
   Bench: NONE - needs Windows, where sftp-idle and sftp-transfer over a process would do.
-- [ ] `src/driver/tokio/child.rs`: registers the descriptor of a process with Tokio on Linux. `AsyncFd::register_with_interest`
+- [ ] `src/process/watch.rs`: registers the descriptor of a process with Tokio on Linux. `AsyncFd::register_with_interest`
   is unsafe because of the lifetime of descriptors. The safe functions that it replaced are deprecated as unsound.
   Bench: COVERED - `brokkr bench sftp-session --driver tokio --beside 256 --beside_as idle,closing`, window_ms, for what it saves over the signal.
 
