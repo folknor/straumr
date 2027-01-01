@@ -5,8 +5,9 @@
 //! A request that the proxy has challenged answers that challenge, unless it is known to be
 //! rejected, and not one that another connection got: a proxy can bind its nonces to connections, and takes the
 //! answer to a foreign one for a wrong password. A request that goes out before it is
-//! asked uses the preferred challenge. All of them share the count of a nonce, what
-//! a success has proved, what was rejected, and the one renewal.
+//! asked uses the preferred challenge, which another connection got. Until that is proven, a
+//! request that can answer a challenge of its own goes out without a login instead, unless a
+//! handshake of the login has come to the end of its limits. All of them share the count of a nonce, what a success has proved, what was rejected, and the one renewal.
 //!
 //! Replies come in any order, so an offer can be older than the rejection of the same
 //! challenge. All that is certain is that the proxy made it after the request began.
@@ -73,6 +74,9 @@ struct Known {
     /// The number of successes.
     generation: Generation,
     rejections: Seen,
+    /// A handshake of this login has come to the end of its limits. One more round trip can be
+    /// what does not fit, so the preferred challenge is used unproven from then on.
+    confined: bool,
 }
 #[derive(Default, PartialEq, Eq)]
 enum Renewal {
@@ -143,6 +147,13 @@ impl Known {
         self.instances.push(Arc::clone(&made));
         made
     }
+    /// Whether a request that was not asked yet is better off asked. The proxy can have bound the
+    /// preferred challenge to the connection that got it, and a refusal of the answer is one of the
+    /// password, see [`Nonces::challenged`].
+    fn is_better_asked(&self, follow_up: FollowUp) -> bool {
+        let unproven = self.preferred.as_ref().is_some_and(|p| !p.is_proven());
+        follow_up == FollowUp::Possible && !self.confined && unproven
+    }
     fn answer(&self, offer: Option<Arc<Instance>>) -> Option<Answer> {
         let own = offer.as_ref().filter(|own| own.is_live()).cloned();
         Some(Answer {
@@ -153,6 +164,24 @@ impl Known {
             seen: self.rejections,
         })
     }
+}
+
+/// Whether a request that the proxy challenges can be followed by one that answers that.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FollowUp {
+    Possible,
+    /// It is forwarded, and HTTP does not repeat it, or it is the last that a login may have.
+    None,
+}
+
+/// What a request that was not asked yet goes out with. The last two have with them what the
+/// challenge to it is held against.
+pub(crate) enum Opening {
+    Digest(Answer),
+    /// No login, though the proxy wants Digest. Basic must not go to it.
+    Ask(Seen),
+    /// Nobody has seen a Digest challenge.
+    Unknown(Seen),
 }
 
 /// A challenge to one request, which stays its own until it is answered.
@@ -219,8 +248,20 @@ impl Nonces {
     pub fn look(&self) -> Seen {
         self.lock().rejections
     }
-    /// For a request that goes out before the proxy asks. Without a Digest challenge it is
-    /// held against what this returns instead.
+    /// For a request that goes out before the proxy asks.
+    pub fn opening(&self, follow_up: FollowUp) -> Opening {
+        let known = self.lock();
+        if known.is_better_asked(follow_up) {
+            return Opening::Ask(known.rejections);
+        }
+        (known.answer(None)).map_or(Opening::Unknown(known.rejections), Opening::Digest)
+    }
+    /// A handshake of this login has come to the end of its limits.
+    pub fn confine(&self) {
+        self.lock().confined = true;
+    }
+    /// The answer of a request that goes out before the proxy asks and has no follow-up.
+    #[cfg(any(test, feature = "http-connector"))]
     pub fn unasked(&self) -> std::result::Result<Answer, Seen> {
         let known = self.lock();
         known.answer(None).ok_or(known.rejections)
@@ -230,10 +271,18 @@ impl Nonces {
     /// to the same instance keeps its header and its count. With another one it has to be made
     /// again, from what this returns. The instance decides and not the text of the nonce: the same
     /// nonce can come with another realm or algorithm.
-    pub fn refresh(&self, prepared: &mut Answer) -> Option<Answer> {
-        let now = self.lock().answer(prepared.offer.clone())?;
+    ///
+    /// Whoever was asked already has an answer in any case.
+    pub fn refresh(&self, prepared: &mut Answer, follow_up: FollowUp) -> Option<Opening> {
+        let known = self.lock();
+        let now = known.answer(prepared.offer.clone())?;
         if !Arc::ptr_eq(&now.used, &prepared.used) {
-            return Some(now);
+            let asks = prepared.offer.is_none() && known.is_better_asked(follow_up);
+            return Some(if asks {
+                Opening::Ask(known.rejections)
+            } else {
+                Opening::Digest(now)
+            });
         }
         *prepared = now;
         None
@@ -270,6 +319,12 @@ impl Nonces {
         issued
     }
     /// A challenge to this answer.
+    ///
+    /// Without `stale` it refuses the password, as RFC 7616 has it. Only a challenge that has worked
+    /// counts as over instead, which is our own reading. The refusal holds also if the challenge was one that another connection got, and then a proxy that breaks
+    /// the RFC can block a password that is right. Taking such a refusal for the end of a nonce would be
+    /// worse: a proxy can let some requests through without a look at the password. Each of those
+    /// successes would allow another renewal, so a wrong password would go out without end.
     pub fn challenged(&self, answer: &Answer, offer: Session, stale: bool) -> Stale {
         let mut known = self.lock();
         if !stale && !answer.used.is_proven() {
@@ -361,6 +416,15 @@ mod tests {
     fn unasked(nonces: &Nonces) -> Answer {
         nonces.unasked().expect("a challenge")
     }
+    /// The other answer that a request without a follow-up has by now.
+    fn anew(nonces: &Nonces, prepared: &mut Answer) -> Option<Answer> {
+        nonces
+            .refresh(prepared, FollowUp::None)
+            .map(|opening| match opening {
+                Opening::Digest(answer) => answer,
+                Opening::Ask(_) | Opening::Unknown(_) => panic!("nobody can ask it"),
+            })
+    }
     fn stale(nonces: &Nonces, answer: &Answer, next: &str) -> Stale {
         let verdict = nonces.challenged(answer, offer(next), true);
         sound(nonces);
@@ -415,7 +479,7 @@ mod tests {
         let (mut one, mut two) = (renewed(&nonces, &one, "b"), renewed(&nonces, &two, "c"));
         for (answer, nonce) in [(&mut one, "b"), (&mut two, "c")] {
             uses(answer, nonce, 1);
-            assert!(nonces.refresh(answer).is_none());
+            assert!(anew(&nonces, answer).is_none());
         }
         uses(&unasked(&nonces), "b", 2);
         assert!(matches!(stale(&nonces, &two, "d"), Stale::Exhausted));
@@ -473,7 +537,7 @@ mod tests {
             uses(&waits, "m", 1);
             nonces.succeeded(&one);
             if unsent {
-                assert!(nonces.refresh(&mut waits).is_none());
+                assert!(anew(&nonces, &mut waits).is_none());
             }
             assert!(matches!(stale(&nonces, &waits, "p"), Stale::Again(_)));
             assert_eq!(nonces.is_spent(), unsent);
@@ -486,7 +550,7 @@ mod tests {
             stale(&nonces, &unasked(&nonces), "m"),
             Stale::Again(_)
         ));
-        let next = nonces.refresh(&mut waits).expect("another nonce");
+        let next = anew(&nonces, &mut waits).expect("another nonce");
         uses(&next, "m", 1);
         assert!(next.renewed && !waits.renewed);
         assert!(!nonces.is_exhausted(), "that is no renewal");
@@ -503,7 +567,7 @@ mod tests {
                 nonces.challenged(&one, again, true),
                 Stale::Again(_)
             ));
-            let next = nonces.refresh(&mut waits).expect("another challenge");
+            let next = anew(&nonces, &mut waits).expect("another challenge");
             assert!(next.renewed);
             uses(&next, "a", 2);
             assert!(header(&next).contains(&format!("realm=\"{realm}\"")));
@@ -574,6 +638,50 @@ mod tests {
         assert!(matches!(again, Stale::Again(_)));
     }
 
+    /// Who can answer a challenge of its own does not go out with an unproven one of another
+    /// connection. It was proven when the head was made, or there was none.
+    #[test]
+    fn an_unproven_challenge_is_for_those_who_have_no_follow_up() {
+        use FollowUp::{None as Last, Possible};
+        let begins = |nonces: &Nonces, follow_up| match nonces.opening(follow_up) {
+            Opening::Digest(answer) => Some(answer),
+            Opening::Ask(_) => None,
+            Opening::Unknown(_) => panic!("the proxy has asked for Digest"),
+        };
+        let nonces = Nonces::default();
+        for follow_up in [Possible, Last] {
+            assert!(matches!(nonces.opening(follow_up), Opening::Unknown(_)));
+        }
+        let first = nonces.answer(nonces.offered(offer("a"), nonces.look()));
+        assert!(begins(&nonces, Possible).is_none());
+        uses(&begins(&nonces, Last).unwrap(), "a", 1);
+        nonces.succeeded(&first);
+        let proven = begins(&nonces, Possible).unwrap();
+        uses(&proven, "a", 2);
+
+        // The nonce ends while heads wait, one of them with an offer that ends as well.
+        let [mut can, mut cannot] = [Possible, Last].map(|f| begins(&nonces, f).unwrap());
+        let mut asked = nonces.answer(nonces.offered(offer("a"), nonces.look()));
+        let own = renewed(&nonces, &proven, "b");
+        let changed = nonces.refresh(&mut can, Possible);
+        assert!(matches!(changed, Some(Opening::Ask(_))));
+        for (answer, follow_up) in [(&mut cannot, Last), (&mut asked, Possible)] {
+            let Some(Opening::Digest(answer)) = nonces.refresh(answer, follow_up) else {
+                panic!("it has nothing to go out with")
+            };
+            assert!(Arc::ptr_eq(&answer.used, &own.used));
+        }
+        nonces.succeeded(&own);
+        assert!(begins(&nonces, Possible).is_some());
+
+        // No more waiting for a login whose handshakes do not fit their limits. What is proven
+        // has no part in that.
+        drop(renewed(&nonces, &own, "c"));
+        assert!(begins(&nonces, Possible).is_none());
+        nonces.confine();
+        uses(&begins(&nonces, Possible).unwrap(), "c", 1);
+    }
+
     /// Equal challenges are one instance, whoever they came to, and whatever is preferred.
     #[test]
     fn a_success_counts_for_all_who_were_offered_the_same() {
@@ -602,9 +710,9 @@ mod tests {
         uses(&unasked(&nonces), "c", 3);
         // It was its own challenge that led there, and it still does.
         nonces.succeeded(&y);
-        assert!(nonces.refresh(&mut x).is_none());
+        assert!(anew(&nonces, &mut x).is_none());
         drop(renewed(&nonces, &y, "d"));
-        uses(&nonces.refresh(&mut x).expect("another nonce"), "d", 1);
+        uses(&anew(&nonces, &mut x).expect("another nonce"), "d", 1);
     }
 
     /// The proxy hands out the challenge again that it has just rejected.

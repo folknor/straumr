@@ -172,7 +172,8 @@ fn redirect_distinguishes_connect_and_forward_challenges() {
 }
 
 /// Both paths see the same sequence of heads. CONNECT answers 407s on
-/// the same socket, while forwarding leaves every retry to the caller.
+/// the same socket, while forwarding leaves every retry to the caller. A tunnel can ask for a
+/// challenge first as long as none has worked. It gets one, and that is not in the sequence.
 fn scripted_login(
     user: &str,
     replies: &'static [(u16, bool)],
@@ -186,8 +187,21 @@ fn scripted_login(
             if request.is_empty() {
                 return;
             }
+            let has_login = String::from_utf8_lossy(&request)
+                .to_ascii_lowercase()
+                .contains("proxy-authorization:");
             let index = {
                 let mut requests = requests.lock().unwrap();
+                if !has_login && !requests.is_empty() {
+                    let n = requests.len();
+                    write!(
+                        socket,
+                        "HTTP/1.1 407 Reply\r\nProxy-Authenticate: Digest realm=r, nonce=own{n}, qop=auth\r\n\
+                         Content-Length: 0\r\n\r\n"
+                    )
+                    .unwrap();
+                    continue;
+                }
                 requests.push(request);
                 requests.len() - 1
             };

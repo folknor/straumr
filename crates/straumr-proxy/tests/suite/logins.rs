@@ -394,8 +394,10 @@ fn digest_without_random_numbers_sends_no_answer() {
     source.0.store(true, SeqCst);
     drop(c.connect_blocking(&at(25)).unwrap());
     let second = heads.recv_timeout(patience()).unwrap();
-    assert_eq!(second.len(), 1, "{second:?}");
-    assert!(second[0].contains("nonce=\"n\", nc=00000001"));
+    // Nothing was proven, so this one waits for a challenge of its own.
+    assert_eq!(second.len(), 2, "{second:?}");
+    assert!(!second[0].contains("Proxy-Authorization"));
+    assert!(second[1].contains("nonce=\"n\", nc=00000001"));
 }
 
 /// The same for the client challenge of NTLM, which goes into the third message.

@@ -17,12 +17,14 @@ use crate::{
 };
 use std::fmt;
 
-pub(crate) use attempt::{Active, Attempt, Disclosure, Plan, Prepared, PreparedStep, Unsent};
+pub(crate) use attempt::{
+    Active, Attempt, Change, Disclosure, Plan, Prepared, PreparedStep, Unsent,
+};
 pub(crate) use challenge::Challenges;
 pub use credentials::Credentials;
 pub(crate) use credentials::{ConfiguredLogins, SocksPassword, SocksUser};
 use digest::Session;
-pub(crate) use nonces::{Answer, Nonces, Offer, Seen, Stale};
+pub(crate) use nonces::{Answer, FollowUp, Nonces, Offer, Opening, Seen, Stale};
 pub use ntlm::Ntlm;
 pub use policy::LoginPolicy;
 pub(crate) use route::{Decision, Gate, HttpLogin, Login, RouteLogin, Selected};

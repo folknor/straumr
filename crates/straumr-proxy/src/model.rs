@@ -150,6 +150,8 @@ pub enum ProxySettingsFailure {
     TooLong,
     /// What was read makes no sense.
     Unreadable,
+    /// A text could not be copied to or from Core Foundation, most likely for want of memory.
+    CoreFoundationCopy,
     /// The program ended with this code, or by a signal if there is none.
     Exit(Option<i32>),
     /// The code of Windows or macOS.

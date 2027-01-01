@@ -164,10 +164,7 @@ impl ForwardExchange for Prepared {
         &mut self,
         head: UnsentHead<'_>,
     ) -> straumr_dial::ConnectResult<BeforeWrite> {
-        let unsent = Unsent {
-            method: head.method.as_str(),
-            uri: head.uri,
-        };
+        let unsent = Unsent::forwarded(head.method, head.uri);
         let header = self.approve(Some(unsent))?;
         Ok(header.map_or(BeforeWrite::Go, BeforeWrite::Replace))
     }

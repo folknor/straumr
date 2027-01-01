@@ -4,8 +4,8 @@ use crate::{
     HandshakeError as Error, HandshakeResult as Result, HttpViolation, Invariant, Limits, Proxy,
     ProxyViolation, Target,
     auth::{
-        Active, Attempt, Challenges, LoginVerdict, News, Nonces, Plan, PreparedStep, Selected,
-        Unsent,
+        Active, Attempt, Challenges, Change, FollowUp, LoginVerdict, News, Nonces, Plan,
+        PreparedStep, Selected, Unsent,
     },
     handshake::Phase,
     secret::SecretBuf,
@@ -30,6 +30,8 @@ pub(super) struct Connect {
     /// who has this login.
     nonces: Arc<Nonces>,
     retry: Option<http::HeaderValue>,
+    /// A provider has taken over. What its exchange takes says nothing of Digest.
+    exchanges: bool,
 }
 
 /// What `log_in` has to do.
@@ -63,6 +65,18 @@ fn response_error(error: HttpRule) -> Error {
     Error::Protocol(ProxyViolation::HttpResponse(error))
 }
 
+fn unsent(authority: &TunnelAuthority<String>, requests_left: usize) -> Unsent<'_> {
+    Unsent {
+        method: "CONNECT",
+        uri: authority.view().as_str(),
+        follow_up: if requests_left > 0 {
+            FollowUp::Possible
+        } else {
+            FollowUp::None
+        },
+    }
+}
+
 impl Connect {
     pub fn new(
         proxy: &Proxy,
@@ -75,14 +89,14 @@ impl Connect {
         let authority = WebAuthority::parse_owned(format!("{}:{}", target.host, target.port()))
             .and_then(|authority| TunnelAuthority::try_from(authority).ok());
         let authority = authority.ok_or(Error::Invalid(crate::HandshakeInput::TargetHost))?;
+        let requests_left = limits.login_requests() - 1;
         let crate::auth::Prepared {
             login,
             authorization,
         } = Attempt::initial(
             http,
             &nonces,
-            "CONNECT",
-            authority.view().as_str(),
+            unsent(&authority, requests_left),
             entropy.as_ref(),
         )?;
         let conn = ClientConn::with_limits(limits.response);
@@ -90,12 +104,13 @@ impl Connect {
             proxy: proxy.clone(),
             authority,
             conn,
-            requests_left: limits.login_requests() - 1,
+            requests_left,
             entropy,
             login,
             news: News::none(),
             nonces,
             retry: None,
+            exchanges: false,
         };
         let bytes = this.request(authorization.as_ref())?;
         Ok((this, Phase::send(bytes)))
@@ -168,6 +183,7 @@ impl Connect {
                             let judgement = self.login.take().judge(&offers, &self.nonces)?;
                             self.news.is(judgement.verdict());
                             let plan = judgement.answer()?;
+                            self.exchanges = plan.is_exchange();
                             let http = |v| Error::Protocol(ProxyViolation::Http(v));
                             self.requests_left = self
                                 .requests_left
@@ -226,19 +242,35 @@ impl Connect {
         }
     }
 
+    /// Whoever comes next with this login has to know if it was a limit that ended this. Another
+    /// connector with the same logins can have more room. All that it loses is that it asks first.
+    pub fn failed(&mut self, error: &Error) {
+        let limited = matches!(
+            error,
+            Error::Protocol(
+                ProxyViolation::ReplyTooLong
+                    | ProxyViolation::Http(HttpViolation::TooManyLoginRequests)
+                    | ProxyViolation::HttpResponse(HttpRule::OverLimit(_))
+            )
+        );
+        if limited && !self.exchanges {
+            self.nonces.confine();
+        }
+    }
+
     /// If nothing of the request was sent and others have learned since of the
-    /// answer that the proxy wants, this is the same request with that.
+    /// answer that the proxy wants, this is the same request with that, or without a
+    /// login if it has to be asked for one of its own.
     pub fn before_write(&mut self, untouched: bool) -> Result<Option<SecretBuf>> {
-        let unsent = untouched.then(|| Unsent {
-            method: "CONNECT",
-            uri: self.authority.view().as_str(),
-        });
+        let unsent = untouched.then(|| unsent(&self.authority, self.requests_left));
         let entropy = self.entropy.as_ref();
-        let Some(answer) = self.login.recheck(&self.nonces, unsent, entropy)? else {
-            return Ok(None);
+        let answer = match self.login.recheck(&self.nonces, unsent, entropy)? {
+            Change::Keep => return Ok(None),
+            Change::Remove => None,
+            Change::Replace(answer) => Some(answer),
         };
         self.conn.reset();
-        self.request(Some(&answer)).map(Some)
+        self.request(answer.as_ref()).map(Some)
     }
 
     pub fn log_in(&mut self, due: Due) -> Result<Phase> {
@@ -287,11 +319,12 @@ impl Connect {
 #[cfg(test)]
 mod tests {
     use crate::{
-        Exchange, Handshake, HandshakeError, Limits, LoginError, LoginIdentity, LoginProvider,
-        LoginScheme, Proxy, Step, Target,
+        Exchange, Handshake, HandshakeError, HttpViolation, Limits, LoginError, LoginIdentity,
+        LoginProvider, LoginScheme, Proxy, ProxyViolation, Step, Target,
         auth::{Nonces, RouteLogin},
     };
     use std::sync::Arc;
+    use straumr_http_core::HttpRule;
 
     /// It wants a proxy that never offers a scheme of its own.
     struct Idle;
@@ -441,6 +474,176 @@ mod tests {
             for (tunnel, _) in both {
                 opens(tunnel);
             }
+        }
+    }
+
+    /// The proxy binds its nonces to connections. A tunnel begins, or still waits with its head,
+    /// between the end of a nonce and the first success after that. It asks first, and the
+    /// password is not refused over the challenge of the other connection.
+    #[test]
+    fn a_tunnel_does_not_begin_with_the_unproven_challenge_of_another() {
+        for waits in [false, true] {
+            let nonces = Arc::<Nonces>::default();
+            let mut first = tunnel(&nonces, true);
+            assert_eq!(asks(&mut first), None);
+            offers(&mut first, "a").unwrap();
+            first.log_in().unwrap();
+            assert_eq!(asks(&mut first).as_deref(), Some("a"));
+            opens(&mut first);
+
+            let mut other = tunnel(&nonces, false);
+            let waiting = waits.then(|| tunnel(&nonces, false));
+            assert_eq!(asks(&mut other).as_deref(), Some("a"));
+            offers(&mut other, "b").unwrap();
+            let mut own = waiting.unwrap_or_else(|| tunnel(&nonces, false));
+            own.before_write().unwrap();
+            assert!(!own.sends_credentials());
+            let Step::Send(head) = own.step() else {
+                panic!("it has a request")
+            };
+            assert!(!String::from_utf8_lossy(head).contains("Proxy-Authorization"));
+            assert_eq!(asks(&mut own), None);
+            offers(&mut own, "c").unwrap();
+            for (tunnel, nonce) in [(&mut own, "c"), (&mut other, "b")] {
+                tunnel.log_in().unwrap();
+                assert_eq!(asks(tunnel).as_deref(), Some(nonce));
+                opens(tunnel);
+            }
+            assert!(!nonces.is_spent());
+        }
+    }
+
+    /// Another round trip does not fit the limits of these, so to be asked first would end each of
+    /// them. The first that finds that out is the last, and one that has no request left does not
+    /// try.
+    #[test]
+    fn a_login_that_does_not_fit_its_limits_is_not_asked_twice() {
+        use crate::{HandshakeBudget, auth::HttpLogin};
+        type Ends = fn(&HandshakeError) -> bool;
+        let ample = HandshakeBudget {
+            head_bytes: 1024,
+            total_bytes: 4096,
+            login_requests: 6,
+        };
+        let long = "x".repeat(900);
+        let cases: [(HandshakeBudget, Option<Ends>); 3] = [
+            (
+                HandshakeBudget {
+                    login_requests: 1,
+                    ..ample
+                },
+                None,
+            ),
+            (
+                HandshakeBudget {
+                    head_bytes: 512,
+                    ..ample
+                },
+                Some(|e| {
+                    matches!(
+                        e,
+                        HandshakeError::Protocol(ProxyViolation::HttpResponse(
+                            HttpRule::OverLimit(_)
+                        ))
+                    )
+                }),
+            ),
+            (
+                HandshakeBudget {
+                    total_bytes: 512,
+                    ..ample
+                },
+                Some(|e| matches!(e, HandshakeError::Protocol(ProxyViolation::ReplyTooLong))),
+            ),
+        ];
+        for (budget, asks_first) in cases {
+            let nonces = Arc::<Nonces>::default();
+            // A connection with other limits brings the challenge, and never answers it.
+            let mut other = tunnel(&nonces, true);
+            assert_eq!(asks(&mut other), None);
+            offers(&mut other, "n").unwrap();
+            drop(other);
+            let proxy = Proxy::parse("http://u:p@p").unwrap();
+            let limited = || {
+                let login = RouteLogin::select(&proxy, None);
+                assert!(matches!(
+                    login,
+                    crate::auth::Login::Http(HttpLogin::Password(_))
+                ));
+                Handshake::selected(
+                    &proxy,
+                    &Target::parse("https://o/").unwrap(),
+                    Limits::new(budget).unwrap(),
+                    login,
+                    Arc::new(straumr_base::entropy::OsRng),
+                    Arc::clone(&nonces),
+                )
+                .unwrap()
+            };
+            if let Some(ends) = asks_first {
+                let mut first = limited();
+                assert_eq!(asks(&mut first), None);
+                let error = offers(&mut first, &long).unwrap_err();
+                assert!(ends(&error), "{error:?}");
+            }
+            let mut next = limited();
+            assert_eq!(asks(&mut next).as_deref(), Some("n"), "{budget:?}");
+            opens(&mut next);
+        }
+    }
+
+    /// The requests of one connector are used up, and the next one, with more of them, does not ask
+    /// first. If it was the exchange of a provider that used them up, that is no reason.
+    #[test]
+    fn only_a_login_that_digest_is_for_runs_into_its_limits() {
+        struct Negotiates;
+        impl LoginProvider for Negotiates {
+            fn select(&self, _: &Proxy) -> Option<LoginIdentity> {
+                Some(LoginIdentity::INDEPENDENT)
+            }
+            fn start(
+                &self,
+                _: LoginScheme,
+                _: &Proxy,
+            ) -> std::result::Result<Box<dyn Exchange>, LoginError> {
+                panic!("no request is left for it")
+            }
+        }
+        let proxy = Proxy::parse("http://u:p@p").unwrap();
+        for (scheme, begins_with) in [
+            ("Negotiate", None),
+            ("Digest realm=r, nonce=m, qop=auth", Some("n")),
+        ] {
+            let nonces = Arc::<Nonces>::default();
+            let mut other = tunnel(&nonces, true);
+            assert_eq!(asks(&mut other), None);
+            offers(&mut other, "n").unwrap();
+            let once = crate::HandshakeBudget {
+                head_bytes: 1024,
+                total_bytes: 4096,
+                login_requests: 1,
+            };
+            let mut ends = Handshake::selected(
+                &proxy,
+                &Target::parse("https://o/").unwrap(),
+                Limits::new(once).unwrap(),
+                RouteLogin::select(&proxy, Some(Arc::new(Negotiates))),
+                Arc::new(straumr_base::entropy::OsRng),
+                Arc::clone(&nonces),
+            )
+            .unwrap();
+            assert_eq!(asks(&mut ends), None);
+            let reply = format!(
+                "HTTP/1.1 407 Login\r\nContent-Length: 0\r\nProxy-Authenticate: {scheme}\r\n\r\n"
+            );
+            assert!(matches!(
+                answers(&mut ends, &reply),
+                Err(HandshakeError::Protocol(ProxyViolation::Http(
+                    HttpViolation::TooManyLoginRequests
+                )))
+            ));
+            let mut next = tunnel(&nonces, false);
+            assert_eq!(asks(&mut next).as_deref(), begins_with, "{scheme}");
         }
     }
 

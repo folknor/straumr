@@ -395,6 +395,9 @@ pub enum NativePacFailure {
     NoCfNetworkAnswer,
     /// CFNetwork was asked, and what would have brought its answer is gone.
     CfNetworkCallbackLost,
+    /// What CFNetwork is given or what it answers could not be copied to or from Core Foundation,
+    /// most likely for want of memory.
+    CoreFoundationCopy,
     /// CFNetwork reported this error. Some of its codes do not say whether the
     /// script could not be loaded or failed when it ran.
     CfNetwork {
@@ -412,9 +415,10 @@ impl NativePacFailure {
         match self {
             Self::Worker(why) => why.says(),
             Self::WinHttpWait | Self::CfNetworkWait => Says::Time,
-            Self::WinHttpStart(_) | Self::WinHttpCallbackLost | Self::CfNetworkCallbackLost => {
-                Says::Host
-            }
+            Self::WinHttpStart(_)
+            | Self::WinHttpCallbackLost
+            | Self::CfNetworkCallbackLost
+            | Self::CoreFoundationCopy => Says::Host,
             Self::ScriptLocation
             | Self::WinHttp(_)
             | Self::CfNetwork { .. }
@@ -445,6 +449,7 @@ impl fmt::Debug for NativePacFailure {
             Self::WinHttpCallbackLost => "WinHttpCallbackLost",
             Self::NoCfNetworkAnswer => "NoCfNetworkAnswer",
             Self::CfNetworkCallbackLost => "CfNetworkCallbackLost",
+            Self::CoreFoundationCopy => "CoreFoundationCopy",
             Self::CfNetworkWait => "CfNetworkWait",
             Self::ScriptLocation => "ScriptLocation",
         })
@@ -471,6 +476,9 @@ impl fmt::Display for NativePacFailure {
             Self::WinHttpCallbackLost => f.write_str("WinHTTP evaluation callback disconnected"),
             Self::NoCfNetworkAnswer => f.write_str("no answer from CFNetwork"),
             Self::CfNetworkCallbackLost => f.write_str("the answer of CFNetwork was lost"),
+            Self::CoreFoundationCopy => {
+                f.write_str("a text could not be copied to or from Core Foundation")
+            }
             Self::CfNetwork { domain, code } => write!(
                 f,
                 "CFNetwork could not run the script ({domain:?} error {code})"

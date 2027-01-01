@@ -1,8 +1,8 @@
 //! A CONNECT request can receive a challenge only after its entire head
 //! has gone out. Its selected scheme therefore also identifies what was sent.
 use super::{
-    Answer, Challenges, Exchange, HttpLogin, Judgement, LoginScheme, LoginVerdict, Nonces, Offer,
-    Proof, Refusal, Seen, Selected, Sent,
+    Answer, Challenges, Exchange, FollowUp, HttpLogin, Judgement, LoginScheme, LoginVerdict,
+    Nonces, Offer, Opening, Proof, Refusal, Seen, Selected, Sent,
 };
 use crate::{HandshakeError as Error, HandshakeResult as Result, Proxy};
 use std::sync::Arc;
@@ -65,11 +65,20 @@ pub(crate) struct Prepared {
     pub authorization: Option<http::HeaderValue>,
 }
 
-/// The request line of a head that can still be replaced as a whole.
+/// A head that can still be replaced as a whole: its request line, and what can come after it.
 #[derive(Clone, Copy)]
 pub(crate) struct Unsent<'a> {
     pub method: &'a str,
     pub uri: &'a str,
+    pub follow_up: FollowUp,
+}
+
+/// What becomes of the login in a head that waited.
+pub(crate) enum Change {
+    Keep,
+    /// The head goes without one, and waits to be asked.
+    Remove,
+    Replace(http::HeaderValue),
 }
 
 type FinalToken = (Active, Vec<u8>);
@@ -78,20 +87,24 @@ impl Attempt {
     pub fn initial(
         route: HttpLogin<Selected>,
         nonces: &Nonces,
-        method: &str,
-        uri: &str,
+        Unsent {
+            method,
+            uri,
+            follow_up,
+        }: Unsent<'_>,
         entropy: &dyn EntropySource,
     ) -> Result<Prepared> {
         let (login, authorization) = match route {
             HttpLogin::Anonymous => (Self::Anonymous, None),
             HttpLogin::Header(header) => (Self::Custom, Some(header)),
             HttpLogin::Provider(selected) => (Self::Provider(selected, nonces.look()), None),
-            HttpLogin::Password(login) => match nonces.unasked() {
-                Ok(answer) => {
+            HttpLogin::Password(login) => match nonces.opening(follow_up) {
+                Opening::Digest(answer) => {
                     let value = answer.authorization(&login, method, uri, entropy)?;
                     (Self::Digest(login, answer), Some(value))
                 }
-                Err(seen) => match login.basic() {
+                Opening::Ask(seen) => (Self::Waiting(login, seen), None),
+                Opening::Unknown(seen) => match login.basic() {
                     Ok(value) => (Self::Basic(login, seen), Some(value)),
                     Err(_) => (Self::Waiting(login, seen), None),
                 },
@@ -105,8 +118,8 @@ impl Attempt {
 
     /// Asked before each write, since the request can have been made before
     /// another one learned something of this login. A password goes out with the
-    /// answer that a request made now would have. If that is another one, this
-    /// returns its header, which has to take the place of the old one or of none.
+    /// answer that a request made now would have, or with none if that one would wait
+    /// to be asked. If that is a change, this returns it.
     /// What the reply will be held against is as new as the first byte as well,
     /// also for a request without a password.
     ///
@@ -118,35 +131,53 @@ impl Attempt {
         nonces: &Nonces,
         unsent: Option<Unsent<'_>>,
         entropy: &dyn EntropySource,
-    ) -> Result<Option<http::HeaderValue>> {
-        let Some(Unsent { method, uri }) = unsent else {
+    ) -> Result<Change> {
+        let Some(Unsent {
+            method,
+            uri,
+            follow_up,
+        }) = unsent
+        else {
             return match self {
                 Self::Basic(..) if nonces.wants_digest() => Err(Error::AuthenticationRequired),
-                _ => Ok(None),
+                _ => Ok(Change::Keep),
             };
         };
-        let (password, answer) = match self {
-            Self::Basic(c, seen) | Self::Waiting(c, seen) => match nonces.unasked() {
-                Ok(answer) => (c, Some(answer)),
-                Err(now) => {
-                    *seen = now;
-                    return Ok(None);
-                }
+        let before = self.disclosure();
+        let (password, opening) = match self {
+            Self::Basic(c, _) | Self::Waiting(c, _) => (c, nonces.opening(follow_up)),
+            Self::Digest(c, answer) => match nonces.refresh(answer, follow_up) {
+                Some(opening) => (c, opening),
+                None => return Ok(Change::Keep),
             },
-            Self::Digest(c, answer) => (c, nonces.refresh(answer)),
             // A provider that was chosen is not passed over.
             Self::Provider(_, seen) => {
                 *seen = nonces.look();
-                return Ok(None);
+                return Ok(Change::Keep);
             }
-            Self::Anonymous | Self::Custom | Self::Exchange(_) => return Ok(None),
+            Self::Anonymous | Self::Custom | Self::Exchange(_) => return Ok(Change::Keep),
         };
-        let Some(answer) = answer else {
-            return Ok(None);
-        };
-        let value = answer.authorization(password, method, uri, entropy)?;
-        *self = Self::Digest(Arc::clone(password), answer);
-        Ok(Some(value))
+        match opening {
+            Opening::Digest(answer) => {
+                let value = answer.authorization(password, method, uri, entropy)?;
+                *self = Self::Digest(Arc::clone(password), answer);
+                Ok(Change::Replace(value))
+            }
+            Opening::Ask(seen) => {
+                *self = Self::Waiting(Arc::clone(password), seen);
+                Ok(if before == Disclosure::Password {
+                    Change::Remove
+                } else {
+                    Change::Keep
+                })
+            }
+            Opening::Unknown(now) => {
+                if let Self::Basic(_, seen) | Self::Waiting(_, seen) = self {
+                    *seen = now;
+                }
+                Ok(Change::Keep)
+            }
+        }
     }
 
     pub fn disclosure(&self) -> Disclosure {
@@ -258,6 +289,14 @@ impl Plan {
         }
     }
 
+    /// It is the one of a [`LoginProvider`](crate::LoginProvider), which Digest and Basic do not
+    /// come after.
+    pub fn is_exchange(&self) -> bool {
+        match self {
+            Self::Start(..) | Self::Initial(_) | Self::Continue(..) => true,
+            Self::Digest(..) | Self::Basic(_) => false,
+        }
+    }
     pub fn needs_credentials(&self) -> bool {
         match self {
             Self::Start(selected, _) => selected.identity().is_configured(),

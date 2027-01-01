@@ -113,35 +113,47 @@ impl Owned {
         self.0.get()
     }
 }
-fn string(text: &str) -> Option<Owned> {
-    let len = isize::try_from(text.len()).ok()?;
+/// A text was not copied to Core Foundation or from it, which is no fault of the text. Most
+/// likely this host is out of memory.
+#[derive(Debug)]
+struct NoCopy;
+/// What it is to the settings. For a script it is an [`Outcome`].
+fn unread(NoCopy: NoCopy) -> Error {
+    Error::MacOsSettings(NativeSettingsFailure::CoreFoundationCopy)
+}
+fn string(text: &str) -> std::result::Result<Owned, NoCopy> {
+    let len = isize::try_from(text.len()).expect("no slice is longer");
     // SAFETY: the bytes outlive the call, which copies them.
     Owned::new(unsafe { CFStringCreateWithBytes(ptr::null(), text.as_ptr(), len, UTF8, 0) })
+        .ok_or(NoCopy)
 }
-fn url(text: &str) -> Option<Owned> {
+/// None if Core Foundation made no URL of it. It does not say why.
+fn url(text: &str) -> std::result::Result<Option<Owned>, NoCopy> {
     let string = string(text)?;
     // SAFETY: the string is live and a null base is allowed.
-    Owned::new(unsafe { CFURLCreateWithString(ptr::null(), string.get(), ptr::null()) })
+    Ok(Owned::new(unsafe {
+        CFURLCreateWithString(ptr::null(), string.get(), ptr::null())
+    }))
 }
 /// The text of a string or a URL. None for anything else. It can be a setting with a
 /// login, so what is read is wiped, also where it cannot be used.
 ///
 /// # Safety
 /// `value` is null or a live Core Foundation object.
-unsafe fn text(value: Ref) -> Option<SecretText> {
+unsafe fn text(value: Ref) -> std::result::Result<Option<SecretText>, NoCopy> {
     if value.is_null() {
-        return None;
+        return Ok(None);
     }
     // SAFETY: the object is live. The string of a URL lives as long as it.
     let string = unsafe {
         match CFGetTypeID(value) {
             id if id == CFStringGetTypeID() => value,
             id if id == CFURLGetTypeID() => CFURLGetString(value),
-            _ => return None,
+            _ => return Ok(None),
         }
     };
     if string.is_null() {
-        return None;
+        return Ok(None);
     }
     // SAFETY: the string is live. Core Foundation reports an upper bound
     // in bytes.
@@ -150,8 +162,10 @@ unsafe fn text(value: Ref) -> Option<SecretText> {
         (length, CFStringGetMaximumSizeForEncoding(length, UTF8))
     };
     let mut buf = Zeroizing::new(Vec::new());
-    let capacity = usize::try_from(size).ok()?;
-    buf.try_reserve_exact(capacity).ok()?;
+    let Ok(capacity) = usize::try_from(size) else {
+        return Ok(None);
+    };
+    buf.try_reserve_exact(capacity).map_err(|_| NoCopy)?;
     buf.resize(capacity, 0u8);
     let all = Range {
         location: 0,
@@ -162,26 +176,31 @@ unsafe fn text(value: Ref) -> Option<SecretText> {
     // bytes.
     let converted =
         unsafe { CFStringGetBytes(string, all, UTF8, 0, 0, buf.as_mut_ptr(), size, &mut used) };
-    buf.truncate(usize::try_from(used).ok()?);
+    let Ok(used) = usize::try_from(used) else {
+        return Ok(None);
+    };
+    buf.truncate(used);
     // A location or an error domain is all of its text or none: a part of it
     // could be another one.
     if converted != length || buf.contains(&0) || std::str::from_utf8(&buf).is_err() {
-        return None;
+        return Ok(None);
     }
     let text = String::from_utf8(std::mem::take(&mut *buf)).expect("checked right before");
-    Some(text.into())
+    Ok(Some(text.into()))
 }
 
-/// Decode the usable prefix while the array is live.
+/// Decode the usable prefix while the array is live. A host that could not be copied ends that:
+/// without its proxy the next one would be used.
 ///
 /// # Safety
 /// `list` is a live CFArray of proxy dictionaries.
-unsafe fn routes(list: Ref) -> Result<Vec<Route>> {
+unsafe fn routes(list: Ref) -> std::result::Result<Result<Vec<Route>>, NoCopy> {
     use crate::pac::PacRejection;
+    let copied = std::cell::Cell::new(true);
     // SAFETY: values are borrowed from `list` and used while it lives. The
     // keys and types are constants of CFNetwork.
     unsafe {
-        let entries = (0..CFArrayGetCount(list)).map(|i| {
+        let read = |i| {
             let entry = CFArrayGetValueAtIndex(list, i);
             let kind = CFDictionaryGetValue(entry, kCFProxyTypeKey);
             let is = |other| !kind.is_null() && CFEqual(kind, other) != 0;
@@ -206,11 +225,26 @@ unsafe fn routes(list: Ref) -> Result<Vec<Route>> {
                 return Err(PacRejection::Port);
             }
             let port = u16::try_from(port).map_err(|_| PacRejection::Port)?;
-            let host = text(CFDictionaryGetValue(entry, kCFProxyHostNameKey))
-                .ok_or(PacRejection::Endpoint)?;
+            let host =
+                text(CFDictionaryGetValue(entry, kCFProxyHostNameKey)).unwrap_or_else(|NoCopy| {
+                    copied.set(false);
+                    None
+                });
+            let host = host.ok_or(PacRejection::Endpoint)?;
             crate::pac::endpoint(scheme, &host, (port != 0).then_some(port))
-        });
-        crate::pac::collect(entries).map(crate::PacAnswer::into_routes)
+        };
+        let answer = crate::pac::collect((0..CFArrayGetCount(list)).map_while(|i| match read(i) {
+            Err(_) if !copied.get() => None,
+            entry => Some(entry),
+        }));
+        let answer = answer.map(crate::PacAnswer::into_routes);
+        // One more than there is room for is looked at, and changes nothing.
+        let full = matches!(&answer, Ok(routes) if routes.len() == crate::tuning::PAC_ROUTES);
+        if copied.get() || full {
+            Ok(answer)
+        } else {
+            Err(NoCopy)
+        }
     }
 }
 
@@ -241,15 +275,17 @@ extern "C" fn answered(info: *mut c_void, list: Ref, error: Ref) {
     // and the domain as long as its error.
     *answer = Some(unsafe {
         if !error.is_null() {
-            Outcome::Failed {
-                domain: text(CFErrorGetDomain(error))
-                    .map_or_else(String::new, |text| text.to_string()),
-                code: CFErrorGetCode(error),
+            match text(CFErrorGetDomain(error)) {
+                Ok(domain) => Outcome::Failed {
+                    domain: domain.map_or_else(String::new, |text| text.to_string()),
+                    code: CFErrorGetCode(error),
+                },
+                Err(NoCopy) => Outcome::NoCopy,
             }
         } else if list.is_null() {
             Outcome::Silent
         } else {
-            Outcome::Answered(routes(list))
+            routes(list).map_or(Outcome::NoCopy, Outcome::Answered)
         }
     });
 }
@@ -317,7 +353,7 @@ unsafe fn run(
 ///
 /// # Safety
 /// `value` is a live Core Foundation object.
-unsafe fn value(value: Ref) -> Value {
+unsafe fn value(value: Ref) -> std::result::Result<Value, NoCopy> {
     // SAFETY: the object is live, and used as what its type says it is. The
     // items of an array live as long as it.
     unsafe {
@@ -325,18 +361,19 @@ unsafe fn value(value: Ref) -> Value {
         if kind == CFNumberGetTypeID() {
             let mut n = 0i64;
             if CFNumberGetValue(value, SINT64, ptr::from_mut(&mut n).cast()) != 0 {
-                return Value::Number(n);
+                return Ok(Value::Number(n));
             }
         } else if kind == CFStringGetTypeID() {
-            if let Some(text) = text(value) {
-                return Value::Text(text);
+            if let Some(text) = text(value)? {
+                return Ok(Value::Text(text));
             }
         } else if kind == CFArrayGetTypeID() {
             let items = (0..CFArrayGetCount(value)).map(|i| CFArrayGetValueAtIndex(value, i));
-            return Value::List(items.map(|item| text(item)).collect());
+            let items: std::result::Result<_, _> = items.map(|item| text(item)).collect();
+            return items.map(Value::List);
         }
     }
-    Value::Other
+    Ok(Value::Other)
 }
 
 /// The top level of a dictionary with settings. An error if a key cannot be
@@ -356,7 +393,10 @@ unsafe fn decode(dictionary: &Owned) -> Result<Settings> {
         CFDictionaryGetKeysAndValues(dictionary.get(), keys.as_mut_ptr(), values.as_mut_ptr());
         keys.into_iter()
             .zip(values)
-            .map(|(key, entry)| Ok((text(key).ok_or_else(unreadable)?.to_string(), value(entry))))
+            .map(|(key, entry)| {
+                let key = text(key).map_err(unread)?.ok_or_else(unreadable)?;
+                Ok((key.to_string(), value(entry).map_err(unread)?))
+            })
             .collect()
     }
 }
@@ -364,8 +404,7 @@ unsafe fn decode(dictionary: &Owned) -> Result<Settings> {
 /// The settings as they are now, empty if there are none. This asks another
 /// process and can take as long as that does.
 pub(super) fn settings() -> Result<Settings> {
-    let name =
-        string("straumr-proxy").ok_or(Error::MacOsSettings(NativeSettingsFailure::Unreadable))?;
+    let name = string("straumr-proxy").map_err(unread)?;
     // A session of its own. The one that a null store stands for is made once
     // in a process, and if that failed, every read after it finds no settings and
     // no error.
@@ -432,23 +471,34 @@ fn execute(
     let (script_source, until) = (source.clone(), budget.clone());
     let (asked, origin) = (target.native_pac_url(), target.native_pac_origin());
     let asked = aside(budget, &EVALUATIONS, move |_slot| {
-        let failed = |why| script_source.native_failure(why);
         let location = |location: &str| {
-            url(location)
-                .map(|url| (CFNetworkExecuteProxyAutoConfigurationURL as Execute, url))
-                .ok_or(failed(NativePacFailure::ScriptLocation))
+            url(location).map(|url| {
+                url.map(|url| (CFNetworkExecuteProxyAutoConfigurationURL as Execute, url))
+            })
         };
-        let (execute, script) = match &script_source {
-            Source::Detect => location(&native_pac::discovered(&settings()?)?)?,
-            Source::Apple(script) | Source::Location(script) => location(script)?,
-            Source::Text(script) => (
-                CFNetworkExecuteProxyAutoConfigurationScript as Execute,
-                string(script).ok_or(failed(NativePacFailure::NoCfNetworkAnswer))?,
-            ),
+        let script = match &script_source {
+            Source::Detect => location(&native_pac::discovered(&settings()?)?),
+            Source::Apple(script) | Source::Location(script) => location(script),
+            Source::Text(script) => string(script).map(|script| {
+                let execute = CFNetworkExecuteProxyAutoConfigurationScript as Execute;
+                Some((execute, script))
+            }),
         };
-        let target = url(&asked)
-            .or_else(|| url(&origin))
-            .ok_or(Error::Invalid(crate::InvalidInput::TargetUrl))?;
+        let Ok(script) = script else {
+            return Ok(Outcome::NoCopy);
+        };
+        let (execute, script) =
+            script.ok_or_else(|| script_source.native_failure(NativePacFailure::ScriptLocation))?;
+        // The origin stands in only for what is no URL. After a copy that failed, the script would
+        // be asked about another target than it should be.
+        let target = url(&asked).and_then(|asked| match asked {
+            Some(asked) => Ok(Some(asked)),
+            None => url(&origin),
+        });
+        let Ok(target) = target else {
+            return Ok(Outcome::NoCopy);
+        };
+        let target = target.ok_or(Error::Invalid(crate::InvalidInput::TargetUrl))?;
         // Reading the settings can have taken all the time.
         if until.expired() {
             return Ok(Outcome::Expired);
@@ -789,7 +839,7 @@ mod tests {
             Ok(settings) => settings,
             Err(why) => return ("unclear", why),
         };
-        let Some(target) = url(target) else {
+        let Ok(Some(target)) = url(target) else {
             return ("unclear", "no URL for the target".into());
         };
         // SAFETY: the URL is live, and so is the dictionary.
@@ -798,7 +848,7 @@ mod tests {
             return ("unclear", "no list of proxies".into());
         };
         // SAFETY: the list is a live array of proxy dictionaries.
-        let routes = unsafe { routes(list.get()) };
+        let routes = unsafe { routes(list.get()) }.unwrap();
         let way = match routes.as_deref() {
             Ok([Route::Direct]) => "direct",
             // What follows is for when the proxy cannot be reached.
@@ -812,7 +862,7 @@ mod tests {
         // SAFETY: the value is live, and the description is owned.
         let said = Owned::new(unsafe { CFCopyDescription(value.get()) });
         // SAFETY: the description is live.
-        let said = said.and_then(|said| unsafe { text(said.get()) });
+        let said = said.and_then(|said| unsafe { text(said.get()) }.unwrap());
         said.map_or_else(
             || "<no description>".into(),
             |said| said.split_whitespace().collect::<Vec<_>>().join(" "),
@@ -880,6 +930,6 @@ mod tests {
     #[test]
     fn discovery_names_a_script() {
         let script = native_pac::discovered(&settings().unwrap()).unwrap();
-        assert!(url(&script).is_some());
+        assert!(url(&script).unwrap().is_some());
     }
 }

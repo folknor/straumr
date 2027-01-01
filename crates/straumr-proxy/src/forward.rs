@@ -4,7 +4,7 @@ pub(crate) mod adapter;
 #[cfg(feature = "http-connector")]
 use crate::{
     HandshakeError as Error,
-    auth::{Attempt, Disclosure, Nonces, Prepared, Unsent},
+    auth::{Attempt, Change, Disclosure, FollowUp, Nonces, Prepared, Unsent},
     logins::Permit,
 };
 use crate::{HandshakeResult as Result, Proxy, ProxyConnector};
@@ -193,7 +193,12 @@ impl Admitted {
         let Prepared {
             login: used,
             authorization: header,
-        } = Attempt::initial(self.login, &self.nonces, method.as_str(), uri, entropy)?;
+        } = Attempt::initial(
+            self.login,
+            &self.nonces,
+            Unsent::forwarded(method, uri),
+            entropy,
+        )?;
         if used.disclosure() == Disclosure::Password {
             watch(&mut self.permit, &self.taken)?;
         }
@@ -206,6 +211,18 @@ impl Admitted {
                 taken: self.taken,
             },
         ))
+    }
+}
+
+#[cfg(feature = "http-connector")]
+impl<'a> Unsent<'a> {
+    /// What the proxy asks such a request for, only the next one can answer.
+    pub fn forwarded(method: &'a http::Method, uri: &'a str) -> Self {
+        Self {
+            method: method.as_str(),
+            uri,
+            follow_up: FollowUp::None,
+        }
     }
 }
 
@@ -247,7 +264,12 @@ impl Forwarded {
         entropy: &dyn straumr_base::entropy::EntropySource,
     ) -> Result<Option<http::HeaderValue>> {
         let before = self.used.disclosure();
-        let header = self.used.recheck(&self.nonces, unsent, entropy)?;
+        let header = match self.used.recheck(&self.nonces, unsent, entropy)? {
+            Change::Keep => None,
+            Change::Replace(header) => Some(header),
+            // Nothing could follow it.
+            Change::Remove => return Err(Error::Internal(crate::Invariant::LoginPlan)),
+        };
         // A head that went without a login until now can have one.
         if before != Disclosure::Password && self.used.disclosure() == Disclosure::Password {
             watch(&mut self.permit, &self.taken)?;
@@ -340,10 +362,7 @@ mod tests {
     }
 
     fn first(request: &mut Forwarded) -> Result<Option<http::HeaderValue>> {
-        let head = Unsent {
-            method: "GET",
-            uri: "http://o/",
-        };
+        let head = Unsent::forwarded(&http::Method::GET, "http://o/");
         request.before_write(Some(head), &straumr_base::entropy::OsRng)
     }
     fn rest(request: &mut Forwarded) -> Result<Option<http::HeaderValue>> {
@@ -438,6 +457,14 @@ mod tests {
         assert!(header.as_bytes().starts_with(b"Digest "));
         assert!(forward.taken.lock().upgrade().is_some());
         assert!(first(&mut forward).unwrap().is_none());
+        // A tunnel is better off with a challenge of its own until somebody has proven this one.
+        waits.before_write().unwrap();
+        assert!(!waits.sends_credentials());
+        drop(forward.response(
+            straumr_http_core::status::OK,
+            &[],
+            straumr_dial::Dispatch::Sent,
+        ));
         for (tunnel, digest) in [(&mut waits, true), (&mut begun, false)] {
             let mut io = std::io::Cursor::new(Vec::new());
             assert!(matches!(crate::drive(&mut io, tunnel), Err(Error::Closed)));
@@ -695,7 +722,7 @@ mod tests {
             rest(&mut half),
             Err(Error::AuthenticationRequired)
         ));
-        // A tunnel can answer that at once, unless a part of the password is out. The
+        // A tunnel takes its password back to be asked itself, unless a part of it is out. The
         // cursor has no reply.
         let mut io = std::io::Cursor::new(Vec::new());
         assert!(matches!(
@@ -704,7 +731,7 @@ mod tests {
         ));
         let sent = String::from_utf8(io.into_inner()).unwrap();
         assert_eq!(sent.matches("CONNECT ").count(), 1, "{sent}");
-        assert!(sent.contains("Proxy-Authorization: Digest ") && !sent.contains("Basic"));
+        assert!(!sent.contains("Proxy-Authorization"), "{sent}");
         let mut io = std::io::Cursor::new(Vec::new());
         assert!(matches!(
             crate::drive(&mut io, &mut begun),

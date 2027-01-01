@@ -338,7 +338,10 @@ impl Handshake {
             Ok(())
         });
         self.observation.login = self.news();
-        if result.is_err() {
+        if let Err(error) = &result {
+            if let Protocol::Connect(connect) = &mut self.protocol {
+                connect.failed(error);
+            }
             self.fail();
         }
         result

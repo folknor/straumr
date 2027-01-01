@@ -126,6 +126,7 @@ fn of_native(cause: &NativeSettingsFailure) -> Failure {
     match cause {
         NativeSettingsFailure::Store(status) => Failure::System(*status),
         NativeSettingsFailure::Unreadable => Failure::Unreadable,
+        NativeSettingsFailure::CoreFoundationCopy => Failure::CoreFoundationCopy,
         NativeSettingsFailure::Deadline => Failure::Deadline,
         NativeSettingsFailure::Worker(why) => of_worker(why),
     }

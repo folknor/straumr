@@ -43,6 +43,9 @@ pub(super) enum Outcome {
     Silent,
     /// What would have brought the answer is gone.
     Lost,
+    /// A text was not copied to Core Foundation or from it. CFNetwork was not asked, or nobody
+    /// knows all of its answer.
+    NoCopy,
     /// The time ran out. Nobody knows whether the script was running.
     Expired,
 }
@@ -75,6 +78,7 @@ pub(super) fn judge(outcome: Outcome, source: &Source) -> Result<Pac> {
         }
         Outcome::Silent => NativePacFailure::NoCfNetworkAnswer,
         Outcome::Lost => NativePacFailure::CfNetworkCallbackLost,
+        Outcome::NoCopy => NativePacFailure::CoreFoundationCopy,
         Outcome::Expired => NativePacFailure::CfNetworkWait,
     };
     Err(source.native_failure(failure))
@@ -208,6 +212,21 @@ mod tests {
             Err(Error::PacLookup { cause, .. })
                 if matches!(*cause, PacFailureCause::Native(NativePacFailure::CfNetworkCallbackLost))
         ));
+        // That is of this host, and no word about the script.
+        for source in [named(), Source::Detect, Source::Text("".into())] {
+            let error = judge(Outcome::NoCopy, &source).err().unwrap();
+            assert_eq!(error.cause(), crate::model::ProxyLookupFailure::Host);
+            assert!(matches!(
+                error,
+                Error::PacLookup { cause, .. }
+                    if matches!(*cause, PacFailureCause::Native(NativePacFailure::CoreFoundationCopy))
+            ));
+        }
+        use crate::{NativeSettingsFailure::CoreFoundationCopy, model::ProxyLookupFailure};
+        let settings = Error::MacOsSettings(CoreFoundationCopy);
+        assert_eq!(settings.cause(), ProxyLookupFailure::Host);
+        let (_, told) = settings.settings_summary();
+        assert_eq!(told, crate::model::ProxySettingsFailure::CoreFoundationCopy);
         assert!(matches!(
             judge(Outcome::Expired, &named()),
             Err(Error::PacLookup { cause, .. })
