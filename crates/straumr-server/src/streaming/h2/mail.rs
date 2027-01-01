@@ -87,8 +87,8 @@ pub(super) struct Look {
     pub dropped: usize,
     /// It waits for the body, and has nothing of it yet.
     pub wanted: bool,
-    /// The body is left alone from now on, or no longer.
-    pub parks: Option<bool>,
+    /// The body is left alone for now.
+    pub parked: bool,
     /// The work on the request is over.
     pub done: bool,
     /// When to [tick](Mail::tick).
@@ -123,8 +123,8 @@ struct Inner {
     lost: Option<crate::failure::Loss>,
     taken: usize,
     dropped: usize,
-    /// If the connection has yet to hear of that.
-    parks: Option<bool>,
+    /// Nobody reads it for now, which each look tells.
+    parked: bool,
     reader: Option<CallerWaker>,
     /// The client is waited for once a read has found nothing, until something comes, also if
     /// that read was given up: a source is not told of that, and cannot tell a reader that is
@@ -187,7 +187,7 @@ impl Mail {
                 lost: None,
                 taken: 0,
                 dropped: 0,
-                parks: None,
+                parked: false,
                 reader: None,
                 pace: Pace::new(pace),
                 give_up: Deadline::Never,
@@ -222,7 +222,7 @@ impl Mail {
             end_reply: inner.end_on_wait && inner.waiting_for_source,
             taken: std::mem::take(&mut inner.taken),
             dropped: std::mem::take(&mut inner.dropped),
-            parks: inner.parks.take(),
+            parked: inner.parked,
             wanted: inner.reader.is_some() && !inner.ended && inner.at == inner.data.len(),
             done: inner.done,
             until: inner.armed,
@@ -329,7 +329,7 @@ impl Mail {
     /// The body has come in whole and stays, unless more is left of it than there
     /// is `room` for. Then only a read of the rest finds that it is `lost`: whoever
     /// does not ask for it has no failed upload.
-    pub fn leave(&self, room: super::Retention, lost: &crate::failure::Loss) {
+    pub fn leave(&self, room: super::stream::Retention, lost: &crate::failure::Loss) {
         let mut inner = self.inner.lock();
         inner.over = true;
         let at = std::mem::take(&mut inner.at);
@@ -581,7 +581,7 @@ impl Mail {
     }
     fn park(&self, on: bool) {
         let mut inner = self.inner.lock();
-        inner.parks = Some(on);
+        inner.parked = on;
         self.ring(inner);
     }
     /// Nobody reads the body, now or later.

@@ -77,6 +77,17 @@ pub(super) enum Block {
     /// The source has ended well, and this is all there was left, or nothing.
     End(usize),
 }
+/// What the last block of a body waits for. That is not whether there are trailers: where the
+/// end has a chunk of its own, nothing of the body waits for them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LastBlock {
+    /// The good end of the source.
+    AfterSource,
+    /// That, and then something else that can wait or fail. So whoever asks for the blocks gets
+    /// the last one apart from what could go out before.
+    #[cfg(any(feature = "h2", test))]
+    AfterTrailers,
+}
 /// Where [`Blocks`] are.
 enum At {
     /// The source may have more.
@@ -107,16 +118,14 @@ pub(super) struct Blocks<'a, I> {
     source: &'a mut Running<I>,
     owed: Owed,
     at: At,
-    /// Something else that can wait or fail comes between the end of the source and the last block.
-    follows: bool,
+    last: LastBlock,
     /// A read was tried behind another one for the same block.
     joins: bool,
 }
 impl<'a, I> Blocks<'a, I> {
     /// A body with a length of zero in its head was read to its end before that went out,
-    /// and is not read again. Say whether the last block has to wait for more than the end of
-    /// the source, for its trailers that is.
-    pub fn new(source: &'a mut Running<I>, length: Option<u64>, follows: bool) -> Self {
+    /// and is not read again.
+    pub fn new(source: &'a mut Running<I>, length: Option<u64>, last: LastBlock) -> Self {
         let owed = Owed::new(length);
         Self {
             source,
@@ -126,7 +135,7 @@ impl<'a, I> Blocks<'a, I> {
             } else {
                 At::Reading
             },
-            follows,
+            last,
             joins: false,
         }
     }
@@ -182,7 +191,7 @@ impl<'a, I> Blocks<'a, I> {
             }
         };
         let mut joining = Joining::new(w.patience());
-        let (owed, follows) = (&mut self.owed, self.follows);
+        let (owed, last) = (&mut self.owed, self.last);
         let live = &mut *w;
         let found = poll_fn(move |cx| {
             let mut n = first;
@@ -213,8 +222,11 @@ impl<'a, I> Blocks<'a, I> {
             let at = match read(&mut [0]) {
                 None => At::Last { byte, ended: false },
                 Some(Err(failed)) => At::Failed(failed),
-                Some(Ok(0)) if follows => At::Last { byte, ended: true },
-                Some(Ok(0)) => At::Ended,
+                Some(Ok(0)) => match last {
+                    LastBlock::AfterSource => At::Ended,
+                    #[cfg(any(feature = "h2", test))]
+                    LastBlock::AfterTrailers => At::Last { byte, ended: true },
+                },
                 Some(Ok(more)) => match Owed::NOTHING.check(more) {
                     Ok(()) => At::Ended,
                     Err(wrong) => At::Failed(Failed::application(wrong)),
@@ -280,7 +292,10 @@ pub(super) async fn expect_eof<W: Runs>(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        LastBlock::{AfterSource, AfterTrailers},
+        *,
+    };
     use crate::{
         clock::hand,
         streaming::{Reader, drive::BLOCK, quiet::Patience},
@@ -378,7 +393,7 @@ mod tests {
             (Some(0), vec![], vec![Block::End(0)], None, vec![]),
         ] {
             let mut source = Running::Reader(Reader::plain(Steps(steps.into())));
-            let mut body = Blocks::new(&mut source, length, false);
+            let mut body = Blocks::new(&mut source, length, AfterSource);
             let mut runs = Reads::default();
             let mut next = || block_on(body.next(&mut runs, &mut [0; BLOCK]));
             for block in blocks {
@@ -418,7 +433,7 @@ mod tests {
     /// What each call gives until the source has nothing, is at its end or has failed.
     fn blocks(
         length: Option<usize>,
-        follows: bool,
+        last: LastBlock,
         clock: Option<(Patience, Arc<dyn Clock>)>,
         source: impl AsyncRead + Unpin + Send + 'static,
     ) -> Vec<Result<Block, io::ErrorKind>> {
@@ -435,7 +450,7 @@ mod tests {
             }
         }
         let mut source = Running::Reader(Reader::plain(source));
-        let mut body = Blocks::new(&mut source, length.map(|n| n as u64), follows);
+        let mut body = Blocks::new(&mut source, length.map(|n| n as u64), last);
         let (mut runs, mut buf) = (Plain(clock), vec![0; BLOCK]);
         let mut cx = Context::from_waker(std::task::Waker::noop());
         let mut all = Vec::new();
@@ -464,101 +479,106 @@ mod tests {
         let end = || piece(0);
         let fails = || Some(Err(FAILS.into()));
         let last = |n| Ok(Block::End(n));
-        for (at, (length, follows, script, expected)) in [
+        for (at, (length, tail, script, expected)) in [
             // A wait ends the block, and so does a full one.
-            (None, false, vec![piece(1), piece(2), None], vec![more(3)]),
             (
                 None,
-                false,
+                AfterSource,
+                vec![piece(1), piece(2), None],
+                vec![more(3)],
+            ),
+            (
+                None,
+                AfterSource,
                 vec![piece(1), piece(BLOCK), piece(1), end()],
                 vec![more(BLOCK), more(2), last(0)],
             ),
             // What went wrong behind the bytes comes after them.
             (
                 None,
-                false,
+                AfterSource,
                 vec![piece(1), piece(2), fails()],
                 vec![more(3), Err(FAILS)],
             ),
             (
                 Some(9),
-                false,
+                AfterSource,
                 vec![piece(1), piece(2), fails()],
                 vec![more(3), Err(FAILS)],
             ),
             (
                 Some(9),
-                false,
+                AfterSource,
                 vec![piece(1), piece(2), end()],
                 vec![more(3), Err(WRONG)],
             ),
             // An end that is there costs no block of its own.
             (
                 Some(3),
-                false,
+                AfterSource,
                 vec![piece(1), piece(2), end()],
                 vec![last(3)],
             ),
             // Something else is waited for behind it.
             (
                 Some(3),
-                true,
+                AfterTrailers,
                 vec![piece(1), piece(2), end()],
                 vec![more(2), last(1)],
             ),
             // The source may be waiting for somebody to see what there is.
             (
                 Some(3),
-                false,
+                AfterSource,
                 vec![piece(1), piece(2), None],
                 vec![more(2)],
             ),
             (
                 Some(3),
-                false,
+                AfterSource,
                 vec![piece(1), piece(2), None, end()],
                 vec![more(2), last(1)],
             ),
             (
                 Some(3),
-                false,
+                AfterSource,
                 vec![piece(1), piece(2), fails()],
                 vec![more(2), Err(FAILS)],
             ),
             (
                 Some(3),
-                false,
+                AfterSource,
                 vec![piece(1), piece(3)],
                 vec![more(2), Err(WRONG)],
             ),
             // Also if pieces have joined in another block than the last.
             (
                 Some(BLOCK + 2),
-                false,
+                AfterSource,
                 vec![piece(1), piece(BLOCK + 1), None],
                 vec![more(BLOCK), more(1)],
             ),
             // The end of the length is that of the buffer.
             (
                 Some(BLOCK),
-                false,
+                AfterSource,
                 vec![piece(1), piece(BLOCK - 1), None],
                 vec![more(BLOCK - 1)],
             ),
             (
                 Some(BLOCK),
-                false,
+                AfterSource,
                 vec![piece(1), piece(BLOCK - 1), end()],
                 vec![last(BLOCK)],
             ),
             // Nothing was joined, and nothing goes ahead.
-            (Some(3), false, vec![piece(3), None], vec![]),
+            (Some(3), AfterSource, vec![piece(3), None], vec![]),
         ]
         .into_iter()
         .enumerate()
         {
             assert_eq!(
-                blocks(length, follows, None, Script(script.into())),
+                blocks(length, tail, None, Script(script.into())),
                 expected,
                 "{at}"
             );
@@ -593,7 +613,7 @@ mod tests {
                 Poll::Ready(Ok(n))
             }
         }
-        let seen = blocks(Some(BLOCK + 2), false, None, Ahead(BLOCK + 2, None));
+        let seen = blocks(Some(BLOCK + 2), AfterSource, None, Ahead(BLOCK + 2, None));
         assert_eq!(seen, [more(1), more(BLOCK - 1), more(1)]);
     }
 
@@ -655,7 +675,7 @@ mod tests {
             let mut runs = Limited(hand::now() + SILENCE);
             let mut source = Running::Reader(Reader::plain(Late(Some(second), false)));
             let length = None;
-            let mut body = Blocks::new(&mut source, length, false);
+            let mut body = Blocks::new(&mut source, length, AfterSource);
             let mut next = || block_on(body.next(&mut runs, &mut [0; BLOCK]));
             assert_eq!(
                 next().map_err(Failed::into_error).unwrap(),
@@ -667,9 +687,14 @@ mod tests {
             );
         }
         let long = JOINED_READS + 5;
-        let quick = blocks(Some(long), false, clock(), Bytes(std::time::Duration::ZERO));
+        let quick = blocks(
+            Some(long),
+            AfterSource,
+            clock(),
+            Bytes(std::time::Duration::ZERO),
+        );
         assert_eq!(quick[0], more(JOINED_READS + 1));
-        let slow = blocks(Some(long), false, clock(), Bytes(JOINING));
+        let slow = blocks(Some(long), AfterSource, clock(), Bytes(JOINING));
         assert_eq!(slow[0], more(2));
         let own = || Poll::Ready(Err(io::ErrorKind::InvalidData.into()));
         for (says, length, expected) in [
@@ -679,7 +704,7 @@ mod tests {
             (Poll::Pending, None, io::ErrorKind::TimedOut),
             (own(), None, io::ErrorKind::InvalidData),
         ] {
-            let seen = blocks(length, false, clock(), Late(Some(says), false));
+            let seen = blocks(length, AfterSource, clock(), Late(Some(says), false));
             assert_eq!(seen, [more(1), Err(expected)]);
         }
     }

@@ -231,7 +231,7 @@ fn refused_trailers_leave_the_next_head_its_time() {
     conn.input = vec![last].into();
     conn.input.extend(&next[..next.len() - 1]);
     digest(&mut conn, &mut link);
-    assert!(conn.streams.values().all(|stream| !stream.open));
+    assert!(conn.streams.is_empty());
     let later = since + Duration::from_secs(1);
     assert_eq!(heads(&mut conn, &mut link, later), deadline(later));
 }
@@ -455,7 +455,7 @@ fn h2_a_late_head_lets_an_open_request_finish() {
         assert!(turn(&mut conn).is_pending());
         let end = Deadline::after(hand::now(), cfg.transport.linger_timeout);
         assert_eq!(conn.farewell, Some(end));
-        assert!(conn.streams.is_empty());
+        assert!(!conn.has_requests());
         later(cfg.transport.linger_timeout.expect("finite test budget"));
         assert!(matches!(
             turn(&mut conn),

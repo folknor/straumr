@@ -388,7 +388,7 @@ fn h2_a_truncated_upload_leaves_no_open_stream_after_the_reply() {
         .unwrap();
     conn.input = client.output().to_vec().into();
     digest(&mut conn, &mut link);
-    let mail = Arc::clone(&conn.streams.values().next().unwrap().mail);
+    let mail = Arc::clone(&conn.streams.values().next().unwrap().request.mail);
     conn.end_of_input();
     assert!(matches!(
         mail.state.failure(),
@@ -455,7 +455,7 @@ fn end_reply_preserves_a_buffered_answer_beside_a_waiting_source() {
     while conn.hear(&cx) {}
     assert_eq!(conn.streams.len(), 2);
     for stream in conn.streams.values() {
-        assert_eq!(stream.mail.phase(), Phase::Response);
+        assert_eq!(stream.request.mail.phase(), Phase::Response);
     }
     conn.end_of_input();
     assert!(matches!(

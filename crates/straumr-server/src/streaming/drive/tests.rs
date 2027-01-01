@@ -439,7 +439,7 @@ fn no_upload_thread_counts_once_even_without_a_reply() {
                 assert!(reply.refusal().is_none());
             }
             assert!(reply.error().is_none());
-            settle.done(true);
+            settle.answered();
             tell(&whose, &mut reply);
         } else {
             drop(settle);

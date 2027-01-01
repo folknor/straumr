@@ -361,14 +361,14 @@ async fn parked(
             Event::Readable
         } else {
             resumed = false;
-            let ask = Ask::Input {
+            let ask = Ask::Session {
                 times: Times {
                     end,
                     ..Times::default()
                 },
-                session: Some((Arc::clone(&rung), Arc::clone(outbox))),
+                rung: Arc::clone(&rung),
+                outbox: Arc::clone(outbox),
                 told,
-                room: false,
             };
             cell.park(ask).await;
             // What ended it comes before what has run out since.
@@ -603,37 +603,27 @@ impl Exec {
                 }
                 // The server has cut it off, and that was the time to say so.
                 _ if reason == Some(Reason::Finished) => return,
-                Some(Ask::Input {
-                    mut times,
-                    session,
-                    told,
-                    room,
-                }) => {
+                Some(Ask::Idle { times, room }) => {
                     let interest = if room {
                         Interest::Duplex { input: true, room }
                     } else {
                         Interest::Input
                     };
-                    let interest = self.pace(interest, &mut times, reason);
-                    let poller = std::sync::Arc::<_>::clone(&self.poller);
                     let (id, handle) = (self.slot.seat.key.id, self.slot.handle());
-                    poller.park(
-                        self.slot.seat.key,
-                        self.slot.socket().clone(),
-                        interest,
-                        times,
-                        Box::new(move |reason| self.resume(reason)),
-                    );
-                    // Whoever came before the registration found nobody to wake.
-                    // By now another thread may have the connection, and at worst
-                    // it is woken once for nothing.
-                    let due = session.is_some_and(|(rung, outbox)| {
-                        rung.load(Ordering::Acquire) || outbox.check().is_err()
+                    return self.park(interest, times, reason, || handle.woken(id));
+                }
+                Some(Ask::Session {
+                    times,
+                    rung,
+                    outbox,
+                    told,
+                }) => {
+                    let (id, handle) = (self.slot.seat.key.id, self.slot.handle());
+                    return self.park(Interest::Input, times, reason, || {
+                        rung.load(Ordering::Acquire)
+                            || outbox.check().is_err()
+                            || (!told && handle.woken(id))
                     });
-                    if due || (!told && handle.woken(id)) {
-                        poller.notify(id);
-                    }
-                    return;
                 }
                 _ if self.call.made.load(Ordering::Acquire) => continue,
                 Some(Ask::Application(interest)) => (interest, true),
@@ -653,25 +643,38 @@ impl Exec {
                     (Interest::Called, true)
                 }
             };
-            let interest = self.pace(interest, &mut times, reason);
             let (poller, call) = (Arc::clone(&self.poller), Arc::clone(&self.call));
             let handle = self.slot.handle();
-            poller.park(
-                self.slot.seat.key,
-                self.slot.socket().clone(),
-                interest,
-                times,
-                Box::new(move |reason| self.resume(reason)),
-            );
-            // As above.
-            if !told && handle.woken(call.key) {
-                poller.notify(call.key);
-            }
-            // As above.
+            self.park(interest, times, reason, || !told && handle.woken(call.key));
+            // As there.
             if call.made.load(Ordering::Acquire) {
                 poller.rouse(call.key);
             }
             return;
+        }
+    }
+    /// Give the thread back until there is what the connection waits for, or whatever ends the
+    /// wait has come already.
+    fn park(
+        mut self,
+        interest: Interest,
+        mut times: Times,
+        reason: Option<Reason>,
+        ended: impl FnOnce() -> bool,
+    ) {
+        let interest = self.pace(interest, &mut times, reason);
+        let (poller, key) = (Arc::clone(&self.poller), self.slot.seat.key);
+        poller.park(
+            key,
+            self.slot.socket().clone(),
+            interest,
+            times,
+            Box::new(move |reason| self.resume(reason)),
+        );
+        // Whoever came before the registration found nobody to wake. By now another thread may
+        // have the connection, and at worst it is woken once for nothing.
+        if ended() {
+            poller.notify(key.id);
         }
     }
 }
@@ -804,7 +807,7 @@ impl<'a> Wire for Direct<'a> {
             let link = &self.link;
             // The server may have called it back since the look above, and that is no failure.
             let end = link.io.life().limits().deadline().map_err(Halt::Over);
-            let ask = Ask::Input {
+            let ask = Ask::Idle {
                 times: Times {
                     wake: Deadline::Never,
                     end: d
@@ -813,8 +816,6 @@ impl<'a> Wire for Direct<'a> {
                         .unwrap_or(Deadline::At(now)),
                     look: None,
                 },
-                session: None,
-                told: false,
                 room: link.io.settle(link.offer())?,
             };
             self.cell.park(ask).await;
@@ -1381,8 +1382,8 @@ impl Feed for Borrowed {
 /// loses what is not out yet. On another thread than that of the call a write
 /// waits for the peer as usual.
 ///
-/// A read that returns `TimedOut` can be tried again, and so can a write, flush
-/// or close that returns `WouldBlock`, having taken nothing. A connection that
+/// A read, write, flush or close that returns `WouldBlock` has run out of time and
+/// can be tried again. Such a write has taken nothing. A connection that
 /// is over, by `connection_timeout` for one, returns
 /// [`ErrorKind::ConnectionAborted`] or what the system says. It is over as
 /// well if a parked session missed its write deadline. Over TLS a write

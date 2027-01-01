@@ -116,7 +116,7 @@ fn h2_an_oversized_request_that_comes_late_is_refused() {
         answer(&mut conn, &mut link, client.output());
         client.consume_output(usize::MAX);
         assert_eq!(conn.farewell, before);
-        assert!(conn.streams.is_empty() && conn.draining);
+        assert!(!conn.has_requests() && conn.draining);
         let refused = (late.value(), Err(ErrorCode::REFUSED_STREAM));
         let mut seen = read(&mut client, &link.1);
         // The refusal goes out at once.
@@ -181,8 +181,8 @@ fn h2_an_oversized_request_without_a_place_is_refused() {
                 limits = limits.try_max_header_list_size(64).unwrap();
             }
             conn.engine = ServerConn::new(limits);
-            conn.left
-                .push((StreamId::new(3).unwrap(), Arc::clone(&busy)));
+            conn.outlived
+                .leave(StreamId::new(3).unwrap(), Arc::clone(&busy));
             digest(&mut conn, &mut crate::streaming::drive::memory_link());
         } else {
             digest(
@@ -193,7 +193,7 @@ fn h2_an_oversized_request_without_a_place_is_refused() {
                 },
             );
         }
-        assert!(conn.streams.is_empty() && !conn.fill());
+        assert!(!conn.has_requests() && !conn.fill());
         assert_eq!(conn.engine.open_streams(), 0);
         let refused = (stream.value(), Err(ErrorCode::REFUSED_STREAM));
         assert_eq!(read(&mut client, conn.engine.output()), [refused]);
@@ -327,8 +327,8 @@ fn h2_a_refused_upload_takes_no_room_while_the_answer_waits() {
                 };
                 answer(&mut conn, &mut link, &frame(&data));
                 let known = conn.streams.values().next().unwrap();
-                assert!(known.open && known.pending() > 0);
-                assert_eq!(known.mail.held(), 0);
+                assert!(known.pending() > 0);
+                assert_eq!(known.request.mail.held(), 0);
             }
             // The others have it back, and this one gets nothing to go on with.
             let mut given = 0;
@@ -366,7 +366,7 @@ fn h2_a_refused_upload_takes_no_room_while_the_answer_waits() {
                 let reset = (1, Err(ErrorCode::NO_ERROR));
                 assert_eq!(read(&mut client, &link.1), [(1, Ok(want)), reset]);
             }
-            assert!(conn.streams.is_empty());
+            assert!(!conn.has_requests());
             // That it has left is no failure of the upload.
             assert_eq!(events.try_iter().count(), usize::from(leaves));
         }
@@ -473,7 +473,7 @@ fn interim_send_failure_retains_the_engine_error() {
     stream.continue_due = true;
     conn.keep(stream);
     assert!(conn.fill());
-    assert!(conn.streams.is_empty());
+    assert!(!conn.has_requests());
     let crate::ListenerEvent::Failure {
         phase: Phase::Response,
         cause: crate::FailureCause::Internal,

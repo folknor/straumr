@@ -552,11 +552,11 @@ fn a_connection_that_waits_too_late_tells_what_it_knows() {
                 // It is out by the time anybody could wait for it.
                 Ask::Sent(Times::default(), outbox)
             } else {
-                Ask::Input {
+                Ask::Session {
                     times: Times::default(),
-                    session: None,
+                    rung: Arc::default(),
+                    outbox,
                     told: true,
-                    room: false,
                 }
             };
             inner.park(ask).await;

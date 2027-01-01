@@ -14,22 +14,31 @@ use std::{
 
 /// What a connection that waits asks of its executor.
 pub(super) enum Ask {
-    /// To run again when there is input.
-    Input {
+    /// A connection that waits for a request is to run again when there is input, or when the
+    /// server stops or wants its place.
+    Idle {
         times: Times,
-        /// Whatever ended the wait before it began: the session was rung, its
-        /// output failed on another thread, or the connection was woken by a
-        /// stop or an eviction it has not been `told` of.
-        session: Option<(Arc<AtomicBool>, Arc<Outbox>)>,
-        told: bool,
         /// Or when there is room, for what TLS still owes the peer.
         room: bool,
+    },
+    /// A parked session is to run again when there is input. This also has whatever can have
+    /// ended the wait before it began: the session was `rung`, its output failed on
+    /// another thread, or the connection was woken by a stop or an eviction that the session
+    /// has not been `told` of.
+    Session {
+        times: Times,
+        rung: Arc<AtomicBool>,
+        outbox: Arc<Outbox>,
+        told: bool,
     },
     /// To run again when the peer has taken all there is, or will not.
     Sent(Times, Arc<Outbox>),
     /// The application has no outstanding stop notification.
     Application(Interest),
-    /// Both calls and notifications, independently of socket interest.
+    /// Both calls and notifications, independently of socket interest. Each of the
+    /// flags is a fact of its own, and they come in every combination: an HTTP/2 connection can
+    /// wait for input, for room, for both or for its handlers alone, and whether it has made
+    /// progress or has heard of a stop by then says nothing about that.
     #[cfg(feature = "h2")]
     Duplex {
         input: bool,

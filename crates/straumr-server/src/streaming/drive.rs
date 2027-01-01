@@ -1,6 +1,6 @@
 use super::{
     ahead::Ahead,
-    blocks::{Block, Blocks, Owed},
+    blocks::{Block, Blocks, LastBlock, Owed},
     established::Begin,
     producer::Outcome,
     quiet::{Patience, Wait as QuietWait},
@@ -1127,28 +1127,42 @@ pub(super) fn tell(whose: &Whose, reply: &mut Reply) {
 struct Settle<'a> {
     state: &'a UploadState,
     whose: &'a Whose,
-    /// None once this has come to its own end.
-    cut: Option<Limits>,
+    wait: Settling,
+}
+/// How far the wait is that a [`Settle`] guards.
+enum Settling {
+    /// It goes on. Dropped like this it was cut off, and these say why.
+    Waiting(Limits),
+    /// It has ended without a reply.
+    Unanswered,
     /// There is a reply, which is told of together with the upload.
-    replied: bool,
+    Replied,
 }
 impl<'a> Settle<'a> {
     fn new(state: &'a UploadState, whose: &'a Whose, cut: Limits) -> Self {
         Self {
             state,
             whose,
-            cut: Some(cut),
-            replied: false,
+            wait: Settling::Waiting(cut),
         }
     }
-    fn done(mut self, replied: bool) {
-        self.cut = None;
-        self.replied = replied;
+    /// The wait for the handler has come to its own end.
+    fn ended<T, E>(mut self, reply: &Result<T, E>) {
+        self.wait = match reply {
+            Ok(_) => Settling::Replied,
+            Err(_) => Settling::Unanswered,
+        };
+    }
+    /// So has the time of the answer. There was a reply, whatever has become of it.
+    fn answered(mut self) {
+        self.wait = Settling::Replied;
     }
 }
 impl Drop for Settle<'_> {
     fn drop(&mut self) {
-        if let Some(lost) = self.cut.as_ref().and_then(Limits::lost) {
+        if let Settling::Waiting(limits) = &self.wait
+            && let Some(lost) = limits.lost()
+        {
             self.state.lose(&lost);
         }
         self.state.close();
@@ -1160,8 +1174,9 @@ impl Drop for Settle<'_> {
         {
             self.whose.refused(&reason);
         }
-        if !self.replied {
-            self.whose.upload_over();
+        match self.wait {
+            Settling::Waiting(_) | Settling::Unanswered => self.whose.upload_over(),
+            Settling::Replied => {}
         }
     }
 }
@@ -1348,7 +1363,7 @@ async fn answer<W: Wire>(
                     stock(buf, &SPARE_BLOCK);
                     buf.resize(BLOCK, 0);
                     // Those of a chunked body have none to wait for with the last block.
-                    let mut blocks = Blocks::new(source, announced, false);
+                    let mut blocks = Blocks::new(source, announced, LastBlock::AfterSource);
                     loop {
                         let (n, last) = match blocks.next(w, buf).await? {
                             Block::More(n) => (n.get(), false),
@@ -1654,13 +1669,13 @@ fn request<W: Wire>(
             let settle = Settle::new(&state, &whose, cut);
             let reply = w.handle(|_| Some(0), work.as_mut()).await;
             let reply = reply.map_err(|failed| state.lose_wire(Phase::Handler, failed));
-            settle.done(reply.is_ok());
+            settle.ended(&reply);
             reply?
         } else {
             let mut exchange = std::pin::pin!(w.exchange(c, app, cfg, req, Arc::clone(&state)));
             let settle = Settle::new(&state, &whose, cut);
             let done = exchange.as_mut().await;
-            settle.done(done.is_ok());
+            settle.ended(&done);
             let (back, reply) = done?;
             w = back;
             reply
@@ -1681,7 +1696,7 @@ fn request<W: Wire>(
         let settle = Settle::new(&state, &whose, w.life().limits().clone());
         let sent = answer(&mut w, c, &site, &mut reply, unread, &mut outgoing, bufs);
         let sent = sent.await;
-        settle.done(true);
+        settle.answered();
         sent.map_err(|failed| whose.break_off(failed))?;
         let handoff = outgoing.handoff.take();
         drop(outgoing);

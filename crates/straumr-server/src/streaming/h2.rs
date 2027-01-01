@@ -4,30 +4,7 @@
 //! [`mail`].
 mod job;
 mod mail;
-
-/// How much of a completed upload may outlive its stream.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Retention {
-    ConnectionLost,
-    FirstReset,
-    Remaining(usize),
-}
-impl Retention {
-    fn reset(kept: usize) -> Self {
-        if kept == 0 {
-            Self::FirstReset
-        } else {
-            Self::Remaining(KEPT_UPLOADS.saturating_sub(kept))
-        }
-    }
-
-    fn holds(self, capacity: usize) -> bool {
-        match self {
-            Self::ConnectionLost | Self::FirstReset => true,
-            Self::Remaining(bytes) => capacity <= bytes,
-        }
-    }
-}
+mod stream;
 
 #[cfg(test)]
 pub(super) mod tests;
@@ -39,7 +16,7 @@ use super::{
 #[cfg(test)]
 use crate::BodyFraming;
 use crate::time::{Budget, Halt, Transfer};
-use crate::tuning::streaming::{KEPT_UPLOADS, OUTPUT, ROUNDS};
+use crate::tuning::streaming::{OUTPUT, ROUNDS};
 use crate::{
     BodyError, Cancelled, Http2Error, HttpRule, InvalidLimit, Phase,
     exchange::{BLOCK, HeadFailure},
@@ -49,33 +26,28 @@ use crate::{
     time::Deadline,
 };
 use job::Job;
-use mail::{Bell, Caller, End, Incoming, Mail, Part};
+use mail::{Bell, Caller, End, Incoming, Mail};
 use std::{
     cell::Cell,
-    collections::BTreeMap,
+    collections::{BTreeMap, btree_map::Entry},
     future::Future,
     io,
-    pin::Pin,
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::Arc,
     task::{Context, Poll, Waker},
 };
-use straumr_base::panics::discard;
 use straumr_base::time::Timeout;
 use straumr_http_core::{
-    HeaderField, OwnedRequestHead, Scheme,
+    OwnedRequestHead, Scheme,
     h2::{
         ErrorCode,
         conn::{
-            BlockId, Event, OversizedHead, PriorityParams, Probe, Receiving, ReplyHead, ReplyTo,
-            RequestForm, ResetCause, ResponsePlan, SendError, SendProgress, SendState, ServerConn,
-            Urgency,
+            BlockId, Event, OversizedHead, PriorityParams, Probe, Receiving, ReplyTo, RequestForm,
+            ResetCause, SendError, SendState, ServerConn, Urgency,
         },
         frame::StreamId,
     },
 };
+use stream::{Outlived, Request, Retention, Running, SendFailure, Sent, Stream};
 
 /// How the server speaks HTTP/2: to the clients of a TLS listener that ask for
 /// it, on TLS 1.3 alone, and with [`prior_knowledge`](Self::prior_knowledge) to
@@ -426,145 +398,12 @@ enum Turn<T> {
     Over(T),
 }
 
-enum Running<'a> {
-    /// Polled by the connection.
-    Here(Pin<Box<dyn Future<Output = ()> + Send + 'a>>),
-    #[cfg(feature = "tokio")]
-    Task(tokio::task::JoinHandle<()>),
-}
-impl Drop for Running<'_> {
-    fn drop(&mut self) {
-        match self {
-            // What it holds is the application's, and may panic.
-            Self::Here(work) => {
-                let work = std::mem::replace(work, Box::pin(async {}));
-                discard(work);
-            }
-            #[cfg(feature = "tokio")]
-            Self::Task(task) => task.abort(),
-        }
-    }
-}
-
-/// A request, from its head until neither its stream nor its work is left.
-struct Stream<'a> {
-    reply_to: ReplyTo,
-    mail: Arc<Mail>,
-    whose: Whose,
-    waker: Waker,
-    work: Option<Running<'a>>,
-    /// The connection has let go of it, or its client has, before its work was
-    /// done.
-    cut: bool,
-    /// The synchronous work there is for it, which nobody can drop.
-    busy: Arc<AtomicUsize>,
-    /// The engine still has it.
-    open: bool,
-    /// All of the request is there.
-    complete: bool,
-    /// It wants to be told to send its body.
-    expects: bool,
-    continue_due: bool,
-    urgency: Urgency,
-    head: Option<ReplyHead>,
-    block: Vec<u8>,
-    at: usize,
-    end: Option<End>,
-    stall: Pace,
-    until: Deadline,
-    /// Behind it in its [`Queue`], if it is in one.
-    next: Option<StreamId>,
-}
 /// A nonempty queue linked through each stream's next pointer.
 #[derive(Clone, Copy)]
 struct Queue {
     first: StreamId,
     last: StreamId,
 }
-impl Stream<'_> {
-    fn pending(&self) -> usize {
-        self.block.len() - self.at
-    }
-    /// Whether the client has let through all there is so far, and there is no more by now.
-    fn rests(&self) -> bool {
-        self.head.is_none() && self.end.is_none() && self.pending() == 0 && self.mail.rests()
-    }
-    /// Get the next part of the reply, if there is nothing left of the last.
-    fn refill(&mut self) -> bool {
-        if !self.open || self.head.is_some() || self.end.is_some() || self.pending() > 0 {
-            return false;
-        }
-        let Some(Part { head, block, end }) = self.mail.collect() else {
-            return false;
-        };
-        let head = head.map(|(head, timeout)| {
-            self.stall = Pace::new(timeout);
-            head
-        });
-        (self.head, self.end, self.at) = (head, end, 0);
-        let old = std::mem::replace(&mut self.block, block);
-        if old.capacity() > 0 {
-            self.mail.recycle(old);
-        }
-        true
-    }
-    /// The engine has it no more, and whoever works on it is told.
-    fn shut(&mut self) {
-        self.close();
-        self.mail.over();
-        // The upload cannot fail any more, and the work may never come back.
-        self.whose.upload_over();
-    }
-    fn close(&mut self) {
-        self.open = false;
-        (self.head, self.end, self.at) = (None, None, 0);
-        self.block = Vec::new();
-        self.stall.renew();
-    }
-    /// The body goes as well. Whoever still reads it hears why, so this comes
-    /// before the work on the request is dropped.
-    fn lose(&self, lost: &crate::failure::Loss) {
-        self.mail.state.lose(lost);
-    }
-    /// The client has left it, or all of them, or the connection is over. If the
-    /// work goes on, it can still read an upload that has come in whole, unless
-    /// more than `room` is left of that.
-    fn abandon(&mut self, lost: &crate::failure::Loss, policy: OnDisconnect, room: Retention) {
-        self.mail.state.reports.reply.end(lost);
-        let phase = self.mail.disconnect();
-        let ends = policy.watches(if phase == Phase::Response {
-            super::drive::WorkPhase::Source
-        } else {
-            super::drive::WorkPhase::Handler
-        });
-        // Also if the work is let go on. It can end before synchronous code does
-        // that it has called.
-        self.cut |= self.work.is_some();
-        if self.complete && !ends && self.work.is_some() {
-            self.whose.upload_over();
-            self.close();
-            self.mail.leave(room, lost);
-            return;
-        }
-        self.lose(lost);
-        self.shut();
-        if ends {
-            self.halt();
-        }
-    }
-    fn halt(&mut self) {
-        self.cut |= self.work.take().is_some();
-    }
-}
-impl Drop for Stream<'_> {
-    fn drop(&mut self) {
-        self.work = None;
-        // Now that nobody leaves another waker there.
-        self.mail.over();
-        self.whose.upload_over();
-    }
-}
-
 thread_local! {
     /// The block that input is read into. All connections of a thread share it: each has it only
     /// while it takes in what it has read. One that waits with input that its engine has no
@@ -637,10 +476,13 @@ struct Conn<'a> {
     threads: &'a Threads,
     engine: ServerConn,
     bell: Arc<Bell>,
+    /// Those that can still send and hear of the engine. One that is over goes from here to
+    /// `outlived`, so there is no need to ask any whether it is still open. What goes through all of these in each turn needs something of each, and a
+    /// count kept beside them would only be one more thing to be wrong.
+    ///
     /// Boxed, since a map keeps room for some eleven of what is in it, also when it is empty.
     streams: BTreeMap<StreamId, Box<Stream<'a>>>,
-    /// The synchronous work of those that were cut and are gone from there.
-    left: Vec<(StreamId, Arc<AtomicUsize>)>,
+    outlived: Outlived<'a>,
     input: Input,
     tcp_limit: Timeout,
     /// Counts socket writes independently of flow control.
@@ -684,15 +526,13 @@ struct Conn<'a> {
 }
 impl Drop for Conn<'_> {
     fn drop(&mut self) {
-        if self.streams.is_empty() {
+        if !self.has_requests() {
             return;
         }
         // Before the streams go, which ends their bodies as well. Work that goes on
         // without its stream can have one too.
         if let Some(lost) = self.limits.lost() {
-            for stream in self.streams.values() {
-                stream.lose(&lost);
-            }
+            self.lose_all(&lost);
         }
     }
 }
@@ -722,7 +562,7 @@ impl<'a> Conn<'a> {
             engine: ServerConn::new(limits),
             bell: Arc::default(),
             streams: BTreeMap::new(),
-            left: Vec::new(),
+            outlived: Outlived::default(),
             input: input.into(),
             tcp_limit: stall.timeout(),
             stall,
@@ -930,67 +770,34 @@ impl<'a> Conn<'a> {
         let any = !rung.is_empty();
         for number in rung {
             let Some(stream) = self.streams.get_mut(&number) else {
+                self.outlived.hear(number);
                 continue;
             };
-            let look = stream.mail.look();
-            if stream.open && look.end_reply {
+            let look = stream.request.mail.look();
+            if look.end_reply {
                 self.give_up(number);
                 continue;
             }
-            stream.until = look.until;
-            if stream.open {
-                self.engine.release(stream.reply_to.stream(), look.taken);
-                self.engine.discard(stream.reply_to.stream(), look.dropped);
-                if let Some(on) = look.parks {
-                    self.engine.set_parked(stream.reply_to.stream(), on);
-                }
-                if look.wanted && std::mem::take(&mut stream.expects) {
-                    // Use the same output budget and error reporting as final heads.
-                    stream.continue_due = true;
-                }
+            self.engine.release(number, look.taken);
+            self.engine.discard(number, look.dropped);
+            self.engine.set_parked(number, look.parked);
+            if look.wanted && std::mem::take(&mut stream.expects) {
+                // Use the same output budget and error reporting as final heads.
+                stream.continue_due = true;
             }
-            if look.due
-                && let Some(Running::Here(work)) = &mut stream.work
-            {
-                let done = work.as_mut().poll(&mut Context::from_waker(&stream.waker));
-                if done.is_ready() {
-                    // It may have been called once more than it takes to finish.
-                    stream.work = None;
-                }
-            }
+            stream.request.advance(&look);
             stream.refill();
             // It may have rung again by now, to say that it is done.
             if look.done {
-                stream.work = None;
-                if !stream.open {
-                    self.remove(number);
-                }
+                stream.request.work = None;
             }
         }
         any
     }
-    fn remove(&mut self, number: StreamId) {
-        if let Some(stream) = self.streams.remove(&number)
-            && stream.cut
-        {
-            self.left.push((number, Arc::clone(&stream.busy)));
-        }
-    }
     /// Report only work that outlived its wire stream. The engine knows
     /// which of these still hold a slot for their last write.
     fn reserve_work(&mut self) {
-        self.left.retain(|(_, busy)| Arc::strong_count(busy) > 1);
-        let gone = self
-            .left
-            .iter()
-            .filter(|(_, busy)| busy.load(Ordering::Acquire) > 0)
-            .map(|(id, _)| *id);
-        let retained = self
-            .streams
-            .iter()
-            .filter(|(_, s)| !s.open)
-            .map(|(&id, _)| id);
-        self.engine.reserve_work(gone.chain(retained));
+        self.engine.reserve_work(self.outlived.places());
     }
 
     /// Hand the engine what was read, and deal with what it makes of that.
@@ -1027,8 +834,8 @@ impl<'a> Conn<'a> {
                     } => {
                         if let Some(known) = self.streams.get_mut(&stream) {
                             known.complete |= end_stream;
-                            let _told = known.mail.state.fail(limit.exceeded().into());
-                            known.mail.stir();
+                            let _told = known.request.mail.state.fail(limit.exceeded().into());
+                            known.request.mail.stir();
                         }
                     }
                     Event::Data {
@@ -1177,7 +984,7 @@ impl<'a> Conn<'a> {
                 let framing = head.view().body_size();
                 let mut known = self.track(reply_to, framing, priority, complete);
                 known.expects = head.view().expects_continue();
-                let mail = Arc::clone(&known.mail);
+                let mail = Arc::clone(&known.request.mail);
                 let state = Arc::clone(&mail.state);
                 let body = if framing == straumr_http_core::BodySize::Empty {
                     Body::empty(state)
@@ -1186,9 +993,10 @@ impl<'a> Conn<'a> {
                 };
                 let req = self
                     .connection()
-                    .prepare(head, &known.whose, scheme, L::Wire::BLOCKING)
+                    .prepare(head, &known.request.whose, scheme, L::Wire::BLOCKING)
                     .attach(body);
-                known.work = Some(self.start(req, mail, known.whose.clone(), reply_to));
+                known.request.work =
+                    Some(self.start(req, mail, known.request.whose.clone(), reply_to));
                 known
             }
         };
@@ -1234,14 +1042,15 @@ impl<'a> Conn<'a> {
             cfg.upload_timeout,
         );
         Box::new(Stream {
+            request: Request {
+                whose,
+                waker: Waker::from(Arc::new(Caller(Arc::clone(&mail)))),
+                mail,
+                work: None,
+                busy,
+                until: Deadline::Never,
+            },
             reply_to,
-            whose,
-            waker: Waker::from(Arc::new(Caller(Arc::clone(&mail)))),
-            mail,
-            work: None,
-            cut: false,
-            busy,
-            open: true,
             complete,
             expects: false,
             continue_due: false,
@@ -1251,7 +1060,6 @@ impl<'a> Conn<'a> {
             at: 0,
             end: None,
             stall: Pace::new(cfg.transport.write_timeout),
-            until: Deadline::Never,
             next: None,
         })
     }
@@ -1305,10 +1113,11 @@ impl<'a> Conn<'a> {
     /// Put the answer of the server itself in the place of the application's. The
     /// failure is told already, and what comes of the upload is no second one.
     fn refuse(&self, stream: &mut Stream<'_>, error: HttpRule) {
-        stream.mail.state.close();
+        let mail = &stream.request.mail;
+        mail.state.close();
         // Or what still comes would be kept while the answer waits for a window.
-        stream.mail.let_go();
-        let _started = stream.mail.begin_reply();
+        mail.let_go();
+        let _started = mail.begin_reply();
         let response = self.cfg.exchange.head_errors.refusal(error);
         self.refusal_head(stream, response);
     }
@@ -1330,6 +1139,7 @@ impl<'a> Conn<'a> {
             Err(error) => {
                 let error = io::Error::new(io::ErrorKind::InvalidInput, error);
                 stream
+                    .request
                     .whose
                     .failure(Phase::Response, Failed::internal(error));
                 stream.end = Some(End::Broken);
@@ -1338,13 +1148,10 @@ impl<'a> Conn<'a> {
     }
 
     fn reset_by_peer(&mut self, number: StreamId, cause: ResetCause) {
-        let left = self.streams.values().filter(|stream| !stream.open);
-        let kept: usize = left.map(|stream| stream.mail.held()).sum();
-        let room = Retention::reset(kept);
-        let Some(stream) = self.streams.get_mut(&number) else {
+        let Some(stream) = self.streams.remove(&number) else {
             return;
         };
-        let phase = stream.mail.phase();
+        let phase = stream.request.mail.phase();
         let failed = match cause {
             // The error has the code that the client gave.
             ResetCause::Peer(_) => {
@@ -1354,10 +1161,10 @@ impl<'a> Conn<'a> {
             ResetCause::Local(_) | ResetCause::GoAway { .. } => Http2Error::Stream(cause).into(),
         };
         let policy = self.cfg.on_disconnect;
-        let failed = failed.shared(|lost| stream.abandon(lost, policy, room));
-        if stream.work.is_none() {
-            self.remove(number);
-        }
+        let failed = failed.shared(|lost| {
+            let retained = stream.abandon(lost, policy, || self.outlived.room());
+            self.outlived.take(number, retained);
+        });
         self.whose.on_stream(number).failure(phase, failed);
     }
 
@@ -1371,30 +1178,26 @@ impl<'a> Conn<'a> {
         }
         let policy = self.cfg.on_disconnect;
         if policy.watches(super::drive::WorkPhase::Handler) {
-            let busy = self.streams.values().any(|stream| stream.open);
-            let result = if busy {
-                Err(super::drive::gone())
-            } else {
+            let result = if self.streams.is_empty() {
                 Ok(())
+            } else {
+                Err(super::drive::gone())
             };
             return self.finish(result);
         }
         let watch = policy.watches(super::drive::WorkPhase::Source);
         let mut waiting = Vec::new();
         for (&number, stream) in &self.streams {
-            if !stream.open {
-                continue;
-            }
             // Response includes buffered replies too. Only a source that
             // actually waits loses its stream, including after this turn.
-            if watch && stream.mail.end_on_wait() {
+            if watch && stream.request.mail.end_on_wait() {
                 waiting.push(number);
             } else if !stream.complete {
                 // EOF is not END_STREAM. The engine still has the upload open,
                 // so the reply must finish it with the usual NO_ERROR reset.
                 let cut = BodyError::Peer(HttpRule::UnexpectedEof);
-                let _told = stream.mail.state.fail(cut);
-                stream.mail.stir();
+                let _told = stream.request.mail.state.fail(cut);
+                stream.request.mail.stir();
             }
         }
         for number in waiting {
@@ -1470,82 +1273,74 @@ impl<'a> Conn<'a> {
         })
     }
     fn send(&mut self, number: StreamId) {
-        let Some(stream) = self.streams.get_mut(&number) else {
+        let Entry::Occupied(mut entry) = self.streams.entry(number) else {
             return;
         };
+        let stream = entry.get_mut();
         self.engine
             .set_reply_timeout(number, stream.stall.timeout());
         let before = stream.at;
         let sent = stream.send(&mut self.engine);
         self.starved.moved(stream.at - before);
-        let sent = sent.and_then(|ended| {
-            if ended {
+        let sent = sent.and_then(|sent| {
+            if sent == Sent::Ended {
                 // Nobody reads what is left of the request behind its reply.
-                self.engine.end_exchange(number).map_err(Some)?;
+                self.engine.end_exchange(number)?;
             }
-            Ok(ended)
+            Ok(sent)
         });
-        match sent {
-            Ok(false) => {
-                stream.refill();
-                return;
+        let failure = match sent {
+            Ok(Sent::More) => return stream.refill(),
+            Ok(Sent::Ended) => None,
+            Err(failure) => Some(failure),
+        };
+        let mut retained = entry.remove().into_retained();
+        if let Some(failure) = failure {
+            if let SendFailure::Engine(error) = failure {
+                let failed = match error {
+                    SendError::SectionTooLarge { .. } => {
+                        Failed::application(io::Error::other(error))
+                    }
+                    SendError::OutputFull
+                    | SendError::UnknownStream
+                    | SendError::ResponseDue
+                    | SendError::AlreadyAnswered
+                    | SendError::TunnelTrailers
+                    | SendError::Ended
+                    | SendError::Upgrade
+                    | SendError::InterimEnd
+                    | SendError::WrongRequest
+                    | SendError::RefusalRequired
+                    | SendError::Field(..)
+                    | SendError::Control(_)
+                    | SendError::BodyForbidden
+                    | SendError::UnknownMethodBody
+                    | SendError::ContinueNeedsBody
+                    | SendError::LengthExceeded
+                    | SendError::PrematureEnd
+                    | SendError::Unfinished
+                    | SendError::Closed
+                    | SendError::Busy
+                    | SendError::GoingAway => Failed::internal(io::Error::other(error)),
+                };
+                let failed = retained.request.whose.break_off(failed);
+                retained.request.whose.upload_over();
+                self.whose
+                    .on_stream(number)
+                    .failure(Phase::Response, failed);
+                retained.halt();
             }
-            Ok(true) => {}
-            Err(refused) => {
-                if let Some(error) = refused {
-                    let failed = match error {
-                        SendError::SectionTooLarge { .. } => {
-                            Failed::application(io::Error::other(error))
-                        }
-                        SendError::OutputFull
-                        | SendError::UnknownStream
-                        | SendError::ResponseDue
-                        | SendError::AlreadyAnswered
-                        | SendError::TunnelTrailers
-                        | SendError::Ended
-                        | SendError::Upgrade
-                        | SendError::InterimEnd
-                        | SendError::WrongRequest
-                        | SendError::RefusalRequired
-                        | SendError::Field(..)
-                        | SendError::Control(_)
-                        | SendError::BodyForbidden
-                        | SendError::UnknownMethodBody
-                        | SendError::ContinueNeedsBody
-                        | SendError::LengthExceeded
-                        | SendError::PrematureEnd
-                        | SendError::Unfinished
-                        | SendError::Closed
-                        | SendError::Busy
-                        | SendError::GoingAway => Failed::internal(io::Error::other(error)),
-                    };
-                    let failed = stream.whose.break_off(failed);
-                    stream.whose.upload_over();
-                    self.whose
-                        .on_stream(number)
-                        .failure(Phase::Response, failed);
-                    stream.halt();
-                }
-                self.engine
-                    .reset(stream.reply_to.stream(), ErrorCode::INTERNAL_ERROR);
-            }
+            self.engine.reset(number, ErrorCode::INTERNAL_ERROR);
         }
-        stream.shut();
-        if stream.work.is_none() {
-            self.remove(number);
-        }
+        retained.request.shut();
+        self.outlived.take(number, retained);
     }
 
     /// The longest time that a reply on its way allows, if there is one.
     fn longest_limit(&self) -> Option<Timeout> {
         self.engine
             .reply_timeouts()
-            .chain(
-                self.streams
-                    .values()
-                    .filter(|s| s.open)
-                    .map(|s| s.stall.timeout()),
-            )
+            .chain(self.streams.values().map(|s| s.stall.timeout()))
             .max()
     }
 
@@ -1604,16 +1399,11 @@ impl<'a> Conn<'a> {
         let mut starved = false;
         let mut waiting: Option<Timeout> = None;
         let mut wire = self.engine.reply_timeouts().min();
-        let mut end = Deadline::Never;
+        let mut end = self.outlived.tick(now);
         let mut late = Vec::new();
         for (&number, stream) in &mut self.streams {
-            if stream.until.passed(now).unwrap_or(true) {
-                stream.until = stream.mail.tick(now);
-            }
-            end = end.earlier(stream.until).unwrap_or(Deadline::At(now));
-            if !stream.open {
-                continue;
-            }
+            let until = stream.request.tick(now);
+            end = end.earlier(until).unwrap_or(Deadline::At(now));
             let pending = stream.pending() > 0 && stream.head.is_none();
             let capacity = self.engine.send_state(number);
             let shut = pending && capacity == SendState::StreamBlocked;
@@ -1659,7 +1449,7 @@ impl<'a> Conn<'a> {
         // A brief opening of a window does not complete a block, nor does a drained socket
         // while a reply waits for a window or is still being made. Only once every source has nothing more
         // has the client taken all there was.
-        self.rested = silent && self.streams.values().all(|s| !s.open || s.rests());
+        self.rested = silent && self.streams.values().all(|s| s.rests());
         self.forgive(link);
         let mut until = self.stall.end();
         // Once the goodbye has a deadline, a blocked control frame (even
@@ -1682,7 +1472,7 @@ impl<'a> Conn<'a> {
             return Turn::Wait(end);
         }
 
-        let open = self.streams.values().any(|stream| stream.open);
+        let open = !self.streams.is_empty();
         if self.idle.is_none() && (open || self.engine.reply_pending()) {
             // Whoever cuts it off from outside goes by this.
             link.wire().life().phase(self.phase());
@@ -1725,9 +1515,13 @@ impl<'a> Conn<'a> {
     fn is_idle(&self) -> bool {
         self.idle.is_some() && self.head.is_none()
     }
+    /// Whether there is any request, with its stream or without.
+    fn has_requests(&self) -> bool {
+        !self.streams.is_empty() || self.outlived.has_work()
+    }
     /// A request has work under way, or the system has not taken all replies.
     fn busy_now(&self) -> bool {
-        !self.streams.is_empty()
+        self.has_requests()
             || self.engine.open_streams() > 0
             // What a client has asked for and does not take is not its idleness.
             || self.engine.reply_pending()
@@ -1865,26 +1659,25 @@ impl<'a> Conn<'a> {
     }
     /// The client takes none of a reply. Its other requests go on.
     fn give_up(&mut self, number: StreamId) {
+        let Some(stream) = self.streams.remove(&number) else {
+            return;
+        };
+        let mut retained = stream.into_retained();
         let failed = if self.eof {
             super::drive::gone()
         } else {
             Failed::from(Halt::Budget(Budget::Write))
         };
         let failed = failed.shared(|lost| {
-            if let Some(stream) = self.streams.get_mut(&number) {
-                stream.lose(lost);
-                stream.shut();
-                stream.halt();
-            }
+            retained.request.lose(lost);
+            retained.request.shut();
+            retained.halt();
         });
         self.whose
             .on_stream(number)
             .failure(Phase::Response, failed);
-        if let Some(stream) = self.streams.get(&number) {
-            self.engine
-                .reset(stream.reply_to.stream(), ErrorCode::CANCEL);
-        }
-        self.remove(number);
+        self.engine.reset(number, ErrorCode::CANCEL);
+        self.outlived.take(number, retained);
     }
 
     /// Take no more requests, and let the client know.
@@ -1912,8 +1705,7 @@ impl<'a> Conn<'a> {
     fn dismiss(&mut self, now: straumr_base::time::Reading) {
         let linger = self.cfg.transport.linger_timeout;
         self.dismissed = true;
-        let open = self.streams.values().any(|stream| stream.open);
-        if self.idle.is_none() && (open || !self.confirmed()) {
+        if self.idle.is_none() && (!self.streams.is_empty() || !self.confirmed()) {
             return self.drain();
         }
         let until = self.idle.map(|since| Deadline::after(since, linger));
@@ -1942,8 +1734,8 @@ impl<'a> Conn<'a> {
         } else {
             Phase::Head
         };
-        for stream in self.streams.values().filter(|stream| stream.open) {
-            phase = stream.mail.phase();
+        for stream in self.streams.values() {
+            phase = stream.request.mail.phase();
             if phase == Phase::Handler {
                 break;
             }
@@ -1956,7 +1748,7 @@ impl<'a> Conn<'a> {
         if self.last.is_none() {
             let phase = self.phase();
             let result = result.map_err(|failed| self.lose(failed).during(phase));
-            debug_assert!(self.streams.values().all(|stream| !stream.open));
+            debug_assert!(self.streams.is_empty());
             self.last = Some(result);
         }
     }
@@ -1981,23 +1773,26 @@ impl<'a> Conn<'a> {
     fn lose(&mut self, failed: Failed) -> Failed {
         let policy = self.cfg.on_disconnect;
         failed.shared(|lost| {
-            self.streams.retain(|_, stream| {
-                if stream.open {
-                    // What there is of all of them is within the window of the
-                    // connection, and nothing comes after it.
-                    stream.abandon(lost, policy, Retention::ConnectionLost);
-                }
-                stream.work.is_some()
-            });
+            for (number, stream) in std::mem::take(&mut self.streams) {
+                // There will be no more of them than these, and each is within the window
+                // of its stream.
+                let retained = stream.abandon(lost, policy, || Retention::ConnectionLost);
+                self.outlived.take(number, retained);
+            }
         })
+    }
+    /// Say why to all readers, before any work is dropped.
+    fn lose_all(&self, lost: &crate::failure::Loss) {
+        for stream in self.streams.values() {
+            stream.request.lose(lost);
+        }
+        self.outlived.lose(lost);
     }
     /// The time for all of it is `over`, also for work that has lost its stream before.
     fn clear(&mut self, over: Cancelled) {
-        let lost = Halt::Over(over);
-        for stream in self.streams.values() {
-            stream.lose(&lost);
-        }
+        self.lose_all(&Halt::Over(over));
         self.streams.clear();
+        self.outlived.clear();
     }
     /// The socket has failed, or the client has taken nothing for too long.
     fn cut_off<L: Link>(&mut self, link: &mut L, failed: Failed) -> Over {
@@ -2033,9 +1828,8 @@ impl<'a> Conn<'a> {
     /// gone by now has not failed, see [`goodbye`](crate::failure::goodbye). Other
     /// failures are told, which they are not once this is [`excused`](Self::excused).
     fn parting(&self) -> bool {
-        let open = self.streams.values().any(|stream| stream.open);
         (self.last.is_some() || self.eof)
-            && !open
+            && self.streams.is_empty()
             && self.engine.open_streams() == 0
             && !self.engine.reply_pending()
     }
@@ -2060,7 +1854,7 @@ impl<'a> Conn<'a> {
         if let Err(over) = life.alive() {
             self.clear(over);
         }
-        if self.streams.is_empty() {
+        if !self.outlived.has_work() {
             return Turn::Over(());
         }
         // Nobody is left to be told, but it is not to be woken for that again.
@@ -2068,116 +1862,6 @@ impl<'a> Conn<'a> {
         if self.hear(cx) {
             return Turn::Again;
         }
-        let now = self.now();
-        let mut end = Deadline::Never;
-        for stream in self.streams.values_mut() {
-            if stream.until.passed(now).unwrap_or(true) {
-                stream.until = stream.mail.tick(now);
-            }
-            end = end.earlier(stream.until).unwrap_or(Deadline::At(now));
-        }
-        Turn::Wait(end)
-    }
-}
-
-impl Stream<'_> {
-    /// Whether it has something that can go out now.
-    fn is_ready(&self, engine: &ServerConn) -> bool {
-        self.open
-            && if self.head.is_some() || self.continue_due {
-                true
-            } else if self.pending() > 0 {
-                // An invalid offer must reach send_data for its error.
-                matches!(
-                    engine.send_state(self.reply_to.stream()),
-                    SendState::Ready(_) | SendState::NoContent
-                )
-            } else {
-                self.end.is_some()
-            }
-    }
-    /// Bytes of the body, and whether that is all of it. False if the bytes are
-    /// not wanted.
-    fn take(&mut self, data: &[u8], last: bool) -> bool {
-        self.complete |= last;
-        // It has begun by itself.
-        self.expects = false;
-        self.continue_due = false;
-        self.mail.deliver(data, last)
-    }
-    /// The next block, or whatever else is due. Whether that ends the stream. An
-    /// error without a cause has been told.
-    fn send(&mut self, engine: &mut ServerConn) -> Result<bool, Option<SendError>> {
-        let stream = self.reply_to.stream();
-        // A final reply or a failed job supersedes an unsent 100.
-        if std::mem::take(&mut self.continue_due) && self.head.is_none() && self.end.is_none() {
-            let plan = engine
-                .send_headers(
-                    stream,
-                    straumr_http_core::status::CONTINUE,
-                    &[],
-                    straumr_http_core::h2::conn::AfterHeaders::More,
-                )
-                .map_err(Some)?;
-            debug_assert_eq!(plan, ResponsePlan::Interim);
-            return Ok(false);
-        }
-        if let Some(head) = self.head.take() {
-            self.expects = false;
-            if head.send(engine).map_err(Some)? == ResponsePlan::Ended {
-                return Ok(true);
-            }
-        }
-        let last = matches!(self.end, Some(End::Whole(None)));
-        if self.pending() > 0 {
-            let rest = &self.block[self.at..];
-            let progress = engine
-                .send_data(
-                    stream,
-                    if last {
-                        straumr_http_core::h2::conn::DataOffer::End(rest)
-                    } else {
-                        straumr_http_core::h2::conn::DataOffer::More(rest)
-                    },
-                )
-                .map_err(Some)?;
-            let n = progress.accepted();
-            self.at += n;
-            self.stall.moved(n);
-            match progress {
-                SendProgress::Partial(_) => return Ok(false),
-                SendProgress::Ended(_) => {
-                    self.end = None;
-                    return Ok(true);
-                }
-                SendProgress::Taken(_) => {}
-            }
-        } else if last {
-            engine
-                .send_data(stream, straumr_http_core::h2::conn::DataOffer::End(&[]))
-                .map_err(Some)?;
-        }
-        match self.end.take() {
-            None => Ok(false),
-            Some(End::Whole(None)) => Ok(true),
-            Some(End::Whole(Some(trailers))) => {
-                let fields: Vec<_> = trailers
-                    .fields()
-                    .map(|(name, value)| HeaderField::new(name.as_bytes(), value))
-                    .collect();
-                match engine.send_trailers(stream, &fields) {
-                    Ok(()) => Ok(true),
-                    // The head or last body block in this turn can have
-                    // filled the output. Keep the trailers until fill runs
-                    // again after the transport drains it.
-                    Err(SendError::OutputFull) => {
-                        self.end = Some(End::Whole(Some(trailers)));
-                        Ok(false)
-                    }
-                    Err(error) => Err(Some(error)),
-                }
-            }
-            Some(End::Broken) => Err(None),
-        }
+        Turn::Wait(self.outlived.tick(self.now()))
     }
 }

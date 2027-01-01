@@ -9,14 +9,23 @@ use crate::{
     BodyLimit, FinalStatus, Method, Response, h2::conn::ClientConn, streaming::body::Feed,
 };
 use futures_lite::future::block_on;
-use std::{collections::VecDeque, sync::atomic::AtomicBool, time::Duration};
+use mail::Part;
+use std::{
+    collections::VecDeque,
+    pin::Pin,
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    time::Duration,
+};
 use straumr_base::time::Reading;
 use straumr_http_core::Scheme;
 use straumr_http_core::h2::conn::OutputEnd;
 use straumr_http_core::{
-    Authority, OriginForm,
+    Authority, HeaderField, OriginForm,
     h2::{
-        conn::{AfterHeaders, RequestMarks, RequestParts, RequestTarget, ResetOutcome},
+        conn::{
+            AfterHeaders, ReplyHead, RequestMarks, RequestParts, RequestTarget, ResetOutcome,
+            SendProgress,
+        },
         frame::{self, Frame, Parameter, WindowSize},
     },
 };
@@ -322,7 +331,7 @@ fn a_stream_window_that_takes_one_byte_still_expires() {
     assert_eq!(conn.streams.len(), 1);
     hand::pass(Duration::from_secs(1));
     assert!(run(&mut conn, &mut link).is_pending());
-    assert!(conn.streams.is_empty());
+    assert!(!conn.has_requests());
 }
 
 #[test]
@@ -574,7 +583,7 @@ fn a_client_that_takes_each_event_has_the_time_anew_for_the_next() {
             }
             // The answer to a PING goes out in any case.
             link.give(PING);
-            if run(&mut conn, &mut link).is_ready() || conn.streams.is_empty() {
+            if run(&mut conn, &mut link).is_ready() || !conn.has_requests() {
                 break;
             }
             hand::pass(Duration::from_secs(60 * u64::from(case != Case::Trickle)));
@@ -1078,6 +1087,7 @@ fn the_urgent_go_first_and_equals_take_turns() {
         assert!(
             block_on(
                 conn.streams[&StreamId::new(stream).unwrap()]
+                    .request
                     .mail
                     .publish(part)
             )

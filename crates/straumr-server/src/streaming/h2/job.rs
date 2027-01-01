@@ -8,7 +8,7 @@ use crate::{
     streaming::upload::{UploadFailure, UploadState},
     streaming::{
         Config, Reader, Reply, Service, Whose,
-        blocks::{Block, Blocks},
+        blocks::{Block, Blocks, LastBlock},
         drive::{self, Runs, Sources, Unsent, disagree},
         quiet::{self, Patience, Wait},
         reply::CheckedTrailers,
@@ -248,7 +248,12 @@ async fn answer(
         ..Part::default()
     })
     .await?;
-    let mut blocks = Blocks::new(source, announced, trailers.is_some());
+    let last = if trailers.is_some() {
+        LastBlock::AfterTrailers
+    } else {
+        LastBlock::AfterSource
+    };
+    let mut blocks = Blocks::new(source, announced, last);
     loop {
         let mut block = page.mail.buffer();
         block.resize(BLOCK, 0);

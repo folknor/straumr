@@ -1,6 +1,7 @@
 use super::*;
 use crate::streaming::body::ReadMode;
 use crate::streaming::upload::UploadState;
+use crate::tuning::streaming::KEPT_UPLOADS;
 
 /// It comes out in order and in full however the parts and the reads fall, and
 /// every byte is told as taken once.
@@ -271,7 +272,7 @@ fn h2_a_reader_hears_of_a_failure_of_tls() {
         .unwrap();
     conn.input = client.output().to_vec().into();
     digest(&mut conn, &mut link);
-    let mail = Arc::clone(&conn.streams.values().next().unwrap().mail);
+    let mail = Arc::clone(&conn.streams.values().next().unwrap().request.mail);
     let forged = Failed::wire(io::Error::other(tls::Error::BadRecordMac));
     let over = conn.cut_off(&mut link, forged);
     let failed = over.result.unwrap_err();
@@ -315,7 +316,12 @@ fn h2_an_unread_upload_is_lost_with_its_connection() {
         }
         conn.input = client.output().to_vec().into();
         digest(&mut conn, &mut link);
-        let mail = Arc::clone(&conn.streams.values().next().unwrap().mail);
+        // Without its stream it is among the others.
+        let mail = {
+            let known = conn.streams.values().map(|stream| &stream.request);
+            let mut known = known.chain(conn.outlived.requests());
+            Arc::clone(&known.next().unwrap().mail)
+        };
         assert_eq!(mail.is_over(), cancelled);
         assert!(mail.state.failure().is_none());
         // The driver is dropped in the middle.
@@ -466,23 +472,214 @@ fn a_disconnect_decides_the_reply_before_waking_the_handler() {
             .unwrap();
         conn.input = client.output().to_vec().into();
         digest(&mut conn, &mut link);
-        let stream = conn.streams.values_mut().next().unwrap();
+        let (_, stream) = conn.streams.pop_first().unwrap();
+        let mail = Arc::clone(&stream.request.mail);
         let handler = Arc::new(Handler {
-            mail: Arc::clone(&stream.mail),
+            mail: Arc::clone(&mail),
             woke: AtomicUsize::new(0),
         });
         let waker = Waker::from(Arc::clone(&handler));
-        stream.mail.state.listen(&Context::from_waker(&waker));
+        mail.state.listen(&Context::from_waker(&waker));
         if started {
-            assert!(stream.mail.begin_reply());
+            assert!(mail.begin_reply());
         }
         let lost = crate::time::Halt::Lost(crate::failure::Kept::new(
             io::ErrorKind::ConnectionReset.into(),
         ));
-        stream.abandon(&lost, OnDisconnect::EndReply, Retention::ConnectionLost);
+        let retained = stream.abandon(&lost, OnDisconnect::EndReply, || {
+            unreachable!("there is no whole upload")
+        });
         assert_eq!(handler.woke.load(Ordering::Relaxed), 1);
-        assert_eq!(stream.work.is_none(), started);
-        assert!(!stream.mail.begin_reply());
+        assert_eq!(retained.request.work.is_none(), started);
+        assert!(!mail.begin_reply());
+    }
+}
+
+/// Each look says whether the body is left alone, whatever was heard of that before, and the
+/// engine makes nothing of it if it has heard the same.
+#[test]
+fn a_body_that_is_left_alone_leaves_its_room_to_the_others() {
+    let mut app = App::default();
+    app.route(Method::POST, "/", BodyLimit(1 << 20), |unread| async move {
+        std::future::pending::<()>().await;
+        drop(unread);
+        Response::new(FinalStatus::OK)
+    });
+    let (info, threads) = (ContextInfo::default(), Threads::shared());
+    let mut conn = conn(&app, clocked(), &info, &threads, hand::now());
+    // So small that the client hears of every part that it has back.
+    let small = Http2::default().try_connection_window(65_535).unwrap();
+    conn.engine = ServerConn::new(small.limits(conn.cfg.exchange.limits));
+    let mut link = crate::streaming::drive::memory_link();
+    let mut client = ClientConn::new(crate::h2::conn::Config::default());
+    let cx = Context::from_waker(Waker::noop());
+    conn.input = client.output().to_vec().into();
+    client.consume_output(usize::MAX);
+    digest(&mut conn, &mut link);
+    client.feed(conn.engine.output());
+    while client.poll().unwrap().is_some() {}
+    conn.engine.consume_output(usize::MAX);
+    let stream = client
+        .send_request(&parts(Method::POST), AfterHeaders::More)
+        .unwrap();
+    conn.input = client.output().to_vec().into();
+    client.consume_output(usize::MAX);
+    digest(&mut conn, &mut link);
+    // That of the handler is another one, which reads nothing.
+    let mut body = Incoming(Arc::clone(&conn.streams[&stream].request.mail));
+    let whole = client.connection_send_window();
+    let mut send = |conn: &mut Conn<'_>| {
+        let offer = straumr_http_core::h2::conn::DataOffer::More(&[0; 30_000]);
+        let sent = client.send_data(stream, offer);
+        assert_eq!(sent.map(SendProgress::accepted), Ok(30_000));
+        conn.input = client.output().to_vec().into();
+        client.consume_output(usize::MAX);
+        digest(conn, &mut link);
+        conn.hear(&cx);
+        let said = conn.engine.output().to_vec();
+        conn.engine.consume_output(said.len());
+        client.feed(&said);
+        while client.poll().unwrap().is_some() {}
+        client.connection_send_window()
+    };
+    assert_eq!(send(&mut conn), whole - 30_000);
+    body.park(true);
+    for _ in 0..2 {
+        assert!(body.0.look().parked);
+    }
+    body.0.call();
+    conn.hear(&cx);
+    // It rings for something else, and is still left alone.
+    body.0.call();
+    conn.hear(&cx);
+    assert_eq!(send(&mut conn), whole);
+    body.park(false);
+    for _ in 0..2 {
+        assert!(!body.0.look().parked);
+    }
+    body.0.call();
+    conn.hear(&cx);
+    body.0.call();
+    conn.hear(&cx);
+    // That came behind the others, and holds the window again.
+    assert_eq!(send(&mut conn), whole - 30_000);
+}
+
+/// The client leaves one request for another in the same bytes. The work on the first goes on
+/// and has the only place, so there is none for the second until that is done.
+#[test]
+fn work_that_goes_on_has_its_place_as_soon_as_its_stream_is_gone() {
+    let (go, gate) = async_channel::bounded::<()>(1);
+    let mut app = App::default();
+    app.route(Method::GET, "/", BodyLimit(0), move |_| {
+        let gate = gate.clone();
+        async move {
+            let _open = gate.recv().await;
+            Response::new(FinalStatus::OK)
+        }
+    });
+    let (info, threads) = (ContextInfo::default(), Threads::shared());
+    let mut cfg = clocked();
+    cfg.on_disconnect = OnDisconnect::Ignore;
+    let mut conn = conn(&app, cfg, &info, &threads, hand::now());
+    conn.engine = ServerConn::new(
+        Http2::default()
+            .try_max_concurrent_streams(1)
+            .unwrap()
+            .limits(conn.cfg.exchange.limits),
+    );
+    let mut link = Script::open();
+    let mut client = ClientConn::new(crate::h2::conn::Config::default());
+    let first = client
+        .send_request(&parts(Method::GET), AfterHeaders::End)
+        .unwrap();
+    link.give(said(&mut client));
+    assert!(run(&mut conn, &mut link).is_pending());
+    client.reset(first, ErrorCode::CANCEL);
+    let ask = |client: &mut ClientConn, link: &mut Script| {
+        let stream = client
+            .send_request(&parts(Method::GET), AfterHeaders::End)
+            .unwrap();
+        link.give(said(client));
+        stream
+    };
+    let second = ask(&mut client, &mut link);
+    assert!(run(&mut conn, &mut link).is_pending());
+    assert!(conn.streams.is_empty() && conn.outlived.has_work());
+    let refused = (second.value(), Err(ErrorCode::REFUSED_STREAM));
+    assert_eq!(read(&mut client, &link.wrote), [refused]);
+    // That alone keeps the connection from being idle.
+    assert!(conn.idle.is_none());
+
+    go.try_send(()).unwrap();
+    assert!(run(&mut conn, &mut link).is_pending());
+    assert!(!conn.has_requests() && conn.idle.is_some());
+    let last = ask(&mut client, &mut link);
+    assert!(run(&mut conn, &mut link).is_pending());
+    assert_eq!(conn.streams.keys().collect::<Vec<_>>(), [&last]);
+}
+
+/// Work can hold the bodies of other requests too. So all of them hear why the connection ends
+/// before any work is dropped, with its stream or without.
+#[test]
+fn every_body_hears_of_the_end_before_any_work_goes() {
+    struct Witness {
+        mails: Arc<std::sync::OnceLock<Vec<Arc<Mail>>>>,
+        told: std::sync::mpsc::Sender<Vec<bool>>,
+    }
+    impl Drop for Witness {
+        fn drop(&mut self) {
+            let mails = self.mails.get().unwrap().iter();
+            let heard = mails.map(|mail| mail.state.failure().is_some());
+            self.told.send(heard.collect()).unwrap();
+        }
+    }
+    for over in [Some(Cancelled::Forced), None] {
+        let mails = Arc::<std::sync::OnceLock<Vec<Arc<Mail>>>>::default();
+        let (told, seen) = std::sync::mpsc::channel();
+        let mut app = App::default();
+        let given = Arc::clone(&mails);
+        app.route(Method::POST, "/", BodyLimit(9), move |unread| {
+            let witness = Witness {
+                mails: Arc::clone(&given),
+                told: told.clone(),
+            };
+            async move {
+                let _witness = witness;
+                std::future::pending::<()>().await;
+                drop(unread);
+                Response::new(FinalStatus::OK)
+            }
+        });
+        let (info, threads) = (ContextInfo::default(), Threads::shared());
+        let mut cfg = clocked();
+        cfg.on_disconnect = OnDisconnect::Ignore;
+        let mut conn = conn(&app, cfg, &info, &threads, hand::now());
+        let mut link = crate::streaming::drive::memory_link();
+        let mut client = ClientConn::new(crate::h2::conn::Config::default());
+        let posts = [(); 2].map(|()| {
+            let stream = client
+                .send_request(&parts(Method::POST), AfterHeaders::More)
+                .unwrap();
+            let all = straumr_http_core::h2::conn::DataOffer::End(b"part");
+            client.send_data(stream, all).unwrap();
+            stream
+        });
+        answer(&mut conn, &mut link, &said(&mut client));
+        client.reset(posts[0], ErrorCode::CANCEL);
+        answer(&mut conn, &mut link, &said(&mut client));
+        let known = conn.streams.values().map(|stream| &stream.request);
+        let known = known.chain(conn.outlived.requests());
+        let both: Vec<_> = known.map(|known| Arc::clone(&known.mail)).collect();
+        assert_eq!((conn.streams.len(), both.len()), (1, 2));
+        assert!(both.iter().all(|mail| mail.state.failure().is_none()));
+        assert!(mails.set(both).is_ok());
+        if let Some(over) = over {
+            conn.clear(over);
+            assert!(!conn.has_requests());
+        }
+        drop(conn);
+        assert_eq!(seen.try_iter().collect::<Vec<_>>(), [[true; 2]; 2]);
     }
 }
 
