@@ -3,7 +3,8 @@ use super::*;
 #[test]
 fn patience_is_a_positive_number_of_seconds() {
     let given = |value: &str| read(Ok(value.to_owned())).ok();
-    for row in include_str!("../../patience.txt").lines() {
+    // The Python gate checks the setting before any test binary runs. Both readers use these cases.
+    for row in include_str!("../../testdata/patience.txt").lines() {
         let (seconds, raw) = row.split_once('|').unwrap();
         let value = raw
             .strip_prefix('"')

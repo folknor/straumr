@@ -264,8 +264,9 @@ an RSA key in `src/rsa/work.rs`, by `crypto-kernel-tuning-owner` and `rsa-work-o
 `tls-limits-owner` and `pki-limits-owner` find a constant of a number or a time anywhere else in
 them, and `http-named-times`, `http-named-sizes` and `http-named-defaults` one without a name in the
 first two. What a format or a system gives stays where it is used, and is an exception in the rule.
-The [guide](timeouts-and-errors.md#timeouts-and-limits-by-crate) lists what callers meet of them. The tests in
-`straumr-family-tests/tests/settings.rs` and the script check `tls-evidence` hold it to the code.
+The [guide](timeouts-and-errors.md#timeouts-and-limits-by-crate) lists what callers meet of them. The family tests in
+`straumr-family-tests/tests/settings.rs` exercise dependent defaults and check that the proxy timeout
+leaves room for the HTTP client to report a proxy failure.
 
 ## Module layers
 

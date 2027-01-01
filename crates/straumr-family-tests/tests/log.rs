@@ -221,8 +221,14 @@ fn each_event_level_can_enable_diagnostics() {
         "Connection({}) ServerFailed",
         connection.id.unwrap()
     )));
+    const LONG_FILE: [u8; 1024] = {
+        let mut bytes = [b'y'; 1024];
+        bytes[1] = b'\r';
+        bytes[2] = b'\n';
+        bytes
+    };
     emit(straumr_http::telemetry::Event::HttpInvariant {
-        file: concat!("x\n", include_str!("log.rs")),
+        file: str::from_utf8(&LONG_FILE).unwrap(),
         line: 7,
     });
     let message = MESSAGE.lock().unwrap().clone();

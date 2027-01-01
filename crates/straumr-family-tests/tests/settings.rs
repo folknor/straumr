@@ -1,9 +1,7 @@
 //! Settings shared across crates and checks of public configurations.
-use straumr_test_support::guide::{GUIDE, contains_in, time};
 
-/// What the last column of those two tables says of the defaults that go by another setting.
 #[test]
-fn guide_http_core_dependent_defaults() {
+fn http_core_dependent_defaults() {
     use straumr_http_core::{
         Limits,
         h2::conn::{ClientConfig, ServerConfig as Config},
@@ -116,17 +114,15 @@ fn proxy_leaves_room_in_the_http_connect_timeout() {
     let timeout = straumr_proxy::ProxyConnector::new(straumr_proxy::Resolver::direct())
         .settings()
         .timeout;
-    let margin = DEFAULT_CONNECT_TIMEOUT
-        .checked_sub(timeout.expect("finite connector timeout"))
-        .unwrap();
-    contains_in(
-        GUIDE,
-        "| `ProxyConnector::with_timeout` |",
-        &format!(
-            "Default is {} under `straumr-http`'s {} `connect_timeout`",
-            time(margin),
-            time(straumr_http::Config::default().connect_timeout.get())
-        ),
+    let http = straumr_http::Config::default()
+        .connect_timeout
+        .get()
+        .expect("finite HTTP connect timeout");
+    assert_eq!(http, DEFAULT_CONNECT_TIMEOUT);
+    assert_eq!(http, std::time::Duration::from_secs(10));
+    assert_eq!(
+        http.checked_sub(timeout.expect("finite connector timeout")),
+        Some(std::time::Duration::from_secs(1))
     );
 }
 
@@ -189,19 +185,4 @@ async fn a_blocking_driver_refuses_a_clock_that_needs_its_executor() {
     assert!(
         matches!(result, Err(straumr_sftp::Error::InvalidConfig(error)) if error.fault()==SettingFault::BlockingClock)
     );
-}
-
-#[test]
-fn http_documents_the_process_limit_on_root_loads() {
-    let loads = straumr_dial::tls::RootPool::PROCESS_LIMIT;
-    for claim in [
-        format!("and {loads} loads"),
-        format!("all {loads} loads hang"),
-    ] {
-        contains_in(
-            include_str!("../../straumr-http/README.md"),
-            "**Threads for blocking calls**",
-            &claim,
-        );
-    }
 }

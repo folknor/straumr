@@ -6,8 +6,10 @@ pub mod sftp_contract;
 /// finds a page with an example that is missing here.
 #[cfg(doctest)]
 mod guides {
+    // embedded: run the timeout and error guide examples as doctests.
     #[doc = include_str!("../../../docs/timeouts-and-errors.md")]
     mod timeouts_and_errors {}
+    // embedded: run the TLS trust guide examples as doctests.
     #[doc = include_str!("../../../docs/tls-trust.md")]
     mod tls_trust {}
 }

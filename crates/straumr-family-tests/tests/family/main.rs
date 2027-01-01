@@ -17,26 +17,27 @@ use straumr_test_wait::{patience, woken_within};
 use straumr_tls::{TlsConnector, TlsStream, tls, tls::Connection};
 use straumr_ws as ws;
 
-#[path = "family/dialling.rs"]
 mod dialling;
-#[path = "family/errors.rs"]
 mod errors;
-#[path = "family/routes.rs"]
 mod routes;
-#[path = "family/ws_proxy.rs"]
 mod ws_proxy;
 use routes::Way;
 use straumr_test_host::accept_until;
 static PAYLOAD: &[u8] = &[b'x'; 96 * 1024];
 
-fn ureq_agent(roots: RootCertStore) -> ureq::Agent {
-    let config = ureq::Agent::config_builder().timeout_global(Some(patience()));
+fn ureq_connector(roots: RootCertStore) -> TlsConnector {
     let tls = tls::ClientConfig::builder(
         tls::ClientPolicy::public(),
         tls::Trust::roots(roots).unwrap(),
     );
-    let tls = TlsConnector::new(&tls.build().unwrap()).unwrap();
-    tls.agent(straumr_tls::UreqRouting::Direct, config).unwrap()
+    TlsConnector::new(&tls.build().unwrap()).unwrap()
+}
+
+fn ureq_agent(roots: RootCertStore) -> ureq::Agent {
+    let config = ureq::Agent::config_builder().timeout_global(Some(patience()));
+    ureq_connector(roots)
+        .agent(straumr_tls::UreqRouting::Direct, config)
+        .unwrap()
 }
 
 fn app() -> App {
@@ -295,6 +296,56 @@ fn family_ureq_tls() {
     let mut response = agent.get(url(address)).call().unwrap();
     assert_eq!(response.body_mut().read_to_string().unwrap(), "family");
     straumr_test_wait::joined("server", patience(), server);
+}
+
+/// The resolver sends the connection to an ephemeral listener. The TLS observer
+/// must still see the HTTPS origin port that HTTP uses for a URL without one.
+#[test]
+fn https_default_port_matches_tls_handshake() {
+    use std::sync::{Arc, OnceLock};
+    use ureq::unversioned::{
+        resolver::{ResolvedSocketAddrs, Resolver},
+        transport::{Connector, NextTimeout, TcpConnector},
+    };
+
+    #[derive(Debug)]
+    struct Local(SocketAddr);
+    impl Resolver for Local {
+        fn resolve(
+            &self,
+            uri: &ureq::http::Uri,
+            _: &ureq::config::Config,
+            _: NextTimeout,
+        ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+            assert_eq!(uri.host(), Some("localhost"));
+            assert_eq!(uri.port_u16(), None);
+            let mut addresses = self.empty();
+            addresses.push(self.0);
+            Ok(addresses)
+        }
+    }
+
+    let (address, roots, server) = blocking_origin();
+    let port = Arc::new(OnceLock::new());
+    let observed = Arc::clone(&port);
+    let tls = ureq_connector(roots).on_handshake(move |secured| {
+        observed.set(secured.port).unwrap();
+    });
+    let config = ureq::Agent::config_builder()
+        .proxy(None)
+        .timeout_global(Some(patience()))
+        .build();
+    let agent = ureq::Agent::with_parts(
+        config,
+        ().chain(TcpConnector::default()).chain(tls),
+        Local(address),
+    );
+    let mut response = agent.get("https://localhost/").call().unwrap();
+    assert_eq!(response.body_mut().read_to_string().unwrap(), "family");
+    straumr_test_wait::joined("server", patience(), server);
+    let expected = straumr_http_core::Scheme::Https.transport().default_port();
+    assert_eq!(expected, 443);
+    assert_eq!(port.get(), Some(&expected));
 }
 
 mod asynchronous {

@@ -50,7 +50,6 @@ windows-sys = { workspace = true, optional = true, features = ["Win32_Foundation
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Pipes"] }
 
 [dev-dependencies]
-straumr-test-support.workspace = true
 futures-lite.workspace = true
 straumr-test-wait = { workspace = true, features = ["tokio"] }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "test-util", "time"] }
