@@ -15,7 +15,10 @@ macro_rules! reasons {
         impl std::error::Error for $name
         where
             Self: Send + Sync + 'static,
-        {}
+        {
+            straumr_base::quotes_nobody!();
+        }
+        impl straumr_base::QuotesNobody for $name {}
     };
 }
 

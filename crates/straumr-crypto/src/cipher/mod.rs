@@ -132,7 +132,13 @@ impl core::fmt::Display for AeadLengthError {
     }
 }
 
-impl core::error::Error for AeadLengthError where Self: Send + Sync + 'static {}
+impl core::error::Error for AeadLengthError
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for AeadLengthError {}
 
 /// Opening failed before the transform or during authentication.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -156,6 +162,7 @@ impl core::error::Error for AeadError
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::InputTooLong(cause) => Some(cause),
@@ -163,6 +170,7 @@ where
         }
     }
 }
+impl straumr_base::QuotesNobody for AeadError {}
 
 impl From<AeadLengthError> for AeadError {
     fn from(cause: AeadLengthError) -> Self {

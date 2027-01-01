@@ -15,7 +15,6 @@ extern crate std;
 
 mod fingerprint;
 mod ident;
-mod known;
 #[doc(hidden)]
 pub mod local;
 pub mod model;
@@ -44,8 +43,6 @@ pub mod x509;
 
 pub use fingerprint::{CertSha1, CertSha256, InvalidFingerprint, SpkiSha256};
 pub use ident::{DnsName, ReferenceName, ReferenceNameError};
-#[doc(hidden)]
-pub use known::known;
 pub use model::{ChainIndex, ExtraRootIndex, IdentityIndex, OcspIndex, PlatformCode};
 pub use pki::ocsp::{OcspCheckError, OcspCheckOptions, OcspSigner, VerifiedStaple};
 pub use pki::{
@@ -144,7 +141,13 @@ impl core::fmt::Display for ConfigError {
         }
     }
 }
-impl core::error::Error for ConfigError where Self: Send + Sync + 'static {}
+impl core::error::Error for ConfigError
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for ConfigError {}
 
 #[cfg(test)]
 mod test_dates;

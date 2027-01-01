@@ -3,8 +3,8 @@
 
 use std::{fmt, io, sync::Arc};
 
+use straumr_base::Shown;
 use straumr_base::entropy::EntropyError;
-use straumr_base::{Known, Shown};
 
 use crate::{PolicyRefusal, close::CloseCode, message::MessageKind};
 
@@ -20,48 +20,10 @@ pub(crate) use engine::Disposition;
 pub use engine::WsError;
 pub use opening::{ConfigError, HeadReadError, RequestRefusal, ResponseRejected, UrlError};
 
-/// The errors of this crate and of those below it, for [`Shown`].
-///
-/// A [`HeadReadError`] can hold anything. Those of the two handshakes here hold a rule.
-fn known<'a>(error: &'a (dyn std::error::Error + 'static)) -> Option<Known<'a>> {
-    let known = straumr_base::plain!(error;
-        Error,
-        AllocationFailed,
-        WsError,
-        SendRefusal,
-        ValueError,
-        AdvanceError,
-        InvalidControl,
-        crate::frame::EncodeError,
-        crate::frame::DecodeError,
-        crate::WrongUpgradeState,
-        RequestRefusal,
-        ResponseRejected,
-        ConfigError,
-        UrlError,
-        HeadReadError<RequestRefusal>,
-        HeadReadError<ResponseRejected>,
-        crate::InvalidLimit,
-        #[cfg(feature = "dial")]
-        crate::DialError,
-    );
-    // The dialler includes the connections (HTTP core and TLS).
-    // TLS itself visits crypto and time. Visit each family once.
-    #[cfg(feature = "dial")]
-    let known = known.or_else(|| straumr_dial::known(error));
-    #[cfg(not(feature = "dial"))]
-    let known = known.or_else(|| straumr_http_core::known(error));
-    #[cfg(all(feature = "tls", not(feature = "dial")))]
-    let known = known.or_else(|| straumr_tls::known(error));
-    #[cfg(not(feature = "tls"))]
-    let known = known.or_else(|| straumr_host::known(error));
-    known
-}
-
 impl fmt::Debug for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io(e) => f.debug_tuple("Io").field(&Shown::new(&**e, known)).finish(),
+            Self::Io(e) => f.debug_tuple("Io").field(&Shown::new(&**e)).finish(),
             Self::Send(e) => f.debug_tuple("Send").field(e).finish(),
             Self::Setup(e) => f.debug_tuple("Setup").field(e).finish(),
             Self::Protocol(e) => f.debug_tuple("Protocol").field(e).finish(),
@@ -178,6 +140,7 @@ impl std::error::Error for Error
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io(e) => Some(&**e),
@@ -191,6 +154,7 @@ where
         }
     }
 }
+impl straumr_base::QuotesNobody for Error {}
 
 #[cfg(test)]
 mod tests {

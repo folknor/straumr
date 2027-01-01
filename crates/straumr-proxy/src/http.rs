@@ -450,7 +450,7 @@ fn map_error(error: ConnectError, end: Option<Deadline>) -> ConnectionError {
     let pac = error
         .tls()
         .and_then(|(peer, e)| (peer == TlsPeer::PacServer).then(|| e.clone()));
-    let mut failure = ConnectionError::new(kind).with_plain_source(error);
+    let mut failure = ConnectionError::new(kind).with_source(error);
     if let Some(e) = pac {
         failure = failure.pac_tls(e);
     }

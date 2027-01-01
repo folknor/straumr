@@ -91,15 +91,77 @@ impl std::fmt::Display for Foreign {
 impl StdError for Foreign {}
 
 /// The `Debug` of the errors that anybody can put an I/O error into, in both forms, for one that
-/// holds this.
+/// holds this. And what an error shows that holds them in turn, for which the type has to have said
+/// that it quotes nobody.
 fn debugs(make: &dyn Fn() -> io::Error) -> Vec<(&'static str, String)> {
     use straumr_pki::{RootSetting, RootsError, SkipReason};
     let shared = || Arc::new(make());
-    let errors: Vec<(&str, Box<dyn std::fmt::Debug>)> = vec![
+    let errors: Vec<(&str, Box<dyn StdError + Send + Sync>)> = vec![
         (
             "time",
             Box::new(straumr_host::over(io::Error::new(
                 io::ErrorKind::TimedOut,
+                make(),
+            ))),
+        ),
+        (
+            "setup",
+            straumr_host::sockets::Stage::Nonblocking
+                .check::<()>(Err(make()))
+                .unwrap_err()
+                .into_inner()
+                .unwrap(),
+        ),
+        (
+            "handoff",
+            Box::new(straumr_host::HandoffError::<std::net::TcpStream>::Restore(
+                make(),
+            )),
+        ),
+        #[cfg(unix)]
+        (
+            "resolver",
+            Box::new(straumr_host::dns::ResolverFailure {
+                code: 1,
+                system: Some(make()),
+            }),
+        ),
+        (
+            "lookup",
+            Box::new(straumr_host::dns::LookupError::Local(make())),
+        ),
+        (
+            "factory",
+            Box::new(straumr_dial::TlsSetupError::Factory(make())),
+        ),
+        (
+            "worker",
+            Box::new(straumr_dial::TlsSetupError::Worker(make())),
+        ),
+        (
+            "request body",
+            Box::new(straumr_http::RequestBodyFailure::Reader(
+                straumr_base::panics::Contained::new(shared()),
+            )),
+        ),
+        (
+            "denied",
+            Box::new(straumr_proxy::LoginError::Denied(Box::new(make()))),
+        ),
+        (
+            "login denied",
+            Box::new(straumr_proxy::HandshakeError::LoginDenied {
+                identity: straumr_proxy::LoginIdentity::INDEPENDENT,
+                cause: Box::new(make()),
+            }),
+        ),
+        (
+            "login",
+            Box::new(straumr_proxy::LoginError::Other(Box::new(make()))),
+        ),
+        (
+            "login provider",
+            Box::new(straumr_proxy::HandshakeError::LoginProvider(Box::new(
                 make(),
             ))),
         ),
@@ -169,20 +231,22 @@ fn debugs(make: &dyn Fn() -> io::Error) -> Vec<(&'static str, String)> {
             }),
         ),
     ];
-    let both = |(name, error): (_, Box<dyn std::fmt::Debug>)| {
-        [(name, format!("{error:?}")), (name, format!("{error:#?}"))]
-    };
-    errors.into_iter().flat_map(both).collect()
+    let mut all = Vec::new();
+    for (name, error) in errors {
+        all.extend([(name, format!("{error:?}")), (name, format!("{error:#?}"))]);
+        let holder = straumr_server::BodyError::Io(Arc::new(io::Error::other(error)));
+        if name != "sftp" {
+            all.push((name, format!("{holder:?}")));
+        }
+    }
+    all
 }
 
 /// One rule for all: what somebody else wrote is not there, at any depth, and that it is there
-/// can be seen. What the system said is shown, and so is what a crate below has said itself.
+/// can be seen. What the system said is shown, and so is every error of ours.
 #[test]
 fn no_debug_asks_a_foreign_error_and_every_one_shows_our_own() {
     let foreign = || io::Error::new(io::ErrorKind::NotFound, Foreign);
-    // PKI has neither the host runtime nor TLS below it. Their errors
-    // are foreign payloads there, even inside a root-loading error.
-    let pki = |name| matches!(name, "skipped" | "unreadable" | "unusable");
     let layers: [&dyn Fn() -> io::Error; 4] = [
         &foreign,
         &|| io::Error::other(foreign()),
@@ -196,13 +260,7 @@ fn no_debug_asks_a_foreign_error_and_every_one_shows_our_own() {
     }
     let wrapped = || straumr_host::over(io::Error::new(io::ErrorKind::TimedOut, foreign()));
     for (name, shown) in debugs(&wrapped) {
-        assert_eq!(shown.contains("NotFound"), !pki(name), "{name}: {shown}");
-        if pki(name) {
-            assert!(
-                shown.contains("ConnectionAborted") && shown.contains(".."),
-                "{name}: {shown}"
-            );
-        }
+        assert!(shown.contains("NotFound"), "{name}: {shown}");
     }
     let system = io::Error::from_raw_os_error(2);
     let (code, text) = (format!("{system:?}"), "code: 2");
@@ -210,23 +268,91 @@ fn no_debug_asks_a_foreign_error_and_every_one_shows_our_own() {
     for (name, shown) in debugs(&|| io::Error::from_raw_os_error(2)) {
         assert!(shown.contains(text), "{name}: {shown}");
     }
-    // Of the crates that these are made on top of, every one knows the errors.
-    for (name, shown) in debugs(&|| straumr_host::over(io::ErrorKind::TimedOut.into())) {
-        assert_eq!(shown.contains("Over"), !pki(name), "{name}: {shown}");
-    }
-    for (name, shown) in debugs(&|| io::Error::other(straumr_pki::ReferenceNameError::InvalidDns)) {
-        let knows_pki = !["time", "sftp"].contains(&name);
-        assert_eq!(shown.contains("InvalidDns"), knows_pki, "{name}: {shown}");
-    }
-    for (name, shown) in debugs(&|| io::Error::other(TlsError::BadRecordMac)) {
-        let without = pki(name) || ["time", "sftp"].contains(&name);
-        assert_eq!(shown.contains("BadRecordMac"), !without, "{name}: {shown}");
+    // Whether the crate that shows it has ever heard of the one that made it or not.
+    type Make = fn() -> io::Error;
+    let ours: [(&str, Make); 7] = [
+        ("Over", || {
+            straumr_host::over(io::ErrorKind::TimedOut.into())
+        }),
+        ("InvalidDns", || {
+            io::Error::other(straumr_pki::ReferenceNameError::InvalidDns)
+        }),
+        ("BadRecordMac", || io::Error::other(TlsError::BadRecordMac)),
+        ("BareLf", || io::Error::other(HttpRule::BareLf)),
+        ("HeaderRejected", || {
+            io::Error::other(straumr_proxy::HandshakeError::HeaderRejected)
+        }),
+        ("TooLarge", || {
+            io::Error::other(straumr_server::BodyError::TooLarge)
+        }),
+        ("Busy", || io::Error::other(ws::SendRefusal::Busy)),
+    ];
+    for (text, make) in ours {
+        for (name, shown) in debugs(&make) {
+            assert!(shown.contains(text), "{name}: {shown}");
+        }
     }
 }
 
-/// What a connector attached is only shown if it says that it can be.
+/// What quotes somebody by its nature is not shown by anybody who holds it, whatever is within.
 #[test]
-fn a_foreign_cause_is_shown_if_somebody_vouches_for_it() {
+fn an_error_with_paths_is_foreign_to_every_debug() {
+    let quotes = || {
+        io::Error::other(straumr_sftp::Error::Spawn {
+            session: None,
+            program_choice: straumr_sftp::ProgramChoice::DefaultSsh,
+            source: io::Error::other(TlsError::BadRecordMac).into(),
+        })
+    };
+    for (name, shown) in debugs(&quotes) {
+        assert!(
+            !shown.contains("DefaultSsh") || name == "sftp",
+            "{name}: {shown}"
+        );
+        assert!(!shown.contains("BadRecordMac"), "{name}: {shown}");
+    }
+}
+
+/// Anybody can put these into each other as often as they like.
+#[test]
+fn a_long_chain_of_our_own_errors_is_cut_off() {
+    let refused = (0..100).fold(CertificateReason::Expired, |reason, _| {
+        CertificateReason::RejectedIssuerCandidate(Box::new(reason))
+    });
+    let stapled = (0..100).fold(CertificateReason::Expired, |reason, _| {
+        CertificateReason::OcspResponse(straumr_pki::OcspRefusal::Responder(Box::new(reason)))
+    });
+    let read = (0..100).fold(straumr_proxy::LookupError::NamedSearch, |error, _| {
+        straumr_proxy::LookupError::SystemRead(Arc::new(error))
+    });
+    let mixed = (0..100).fold(io::Error::other(TlsError::BadRecordMac), |error, _| {
+        io::Error::other(ws::Error::from(straumr_host::over(io::Error::new(
+            io::ErrorKind::TimedOut,
+            DialError::Unreachable(error),
+        ))))
+    });
+    let mixed = straumr_server::BodyError::Io(Arc::new(mixed));
+    for text in [
+        format!("{refused:?}"),
+        format!("{stapled:?}"),
+        format!("{read:?}"),
+        format!("{mixed:?}"),
+    ] {
+        assert!(text.contains("...") && text.len() < 4096, "{text}");
+    }
+}
+
+/// What a connector attached is only shown if its type says that it can be.
+#[test]
+fn a_foreign_cause_is_shown_if_its_type_makes_the_promise() {
+    #[derive(Debug)]
+    struct Hidden;
+    impl std::fmt::Display for Hidden {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("hidden")
+        }
+    }
+    impl StdError for Hidden {}
     #[derive(Debug)]
     struct Mine;
     impl std::fmt::Display for Mine {
@@ -234,29 +360,30 @@ fn a_foreign_cause_is_shown_if_somebody_vouches_for_it() {
             f.write_str("mine")
         }
     }
-    impl StdError for Mine {}
-    // Both clients know the connector's redaction contract.
+    impl straumr_base::QuotesNobody for Mine {}
+    impl StdError for Mine {
+        straumr_base::quotes_nobody!();
+    }
     let shown = |error: ConnectError| {
         [
             format!("{:?}", ws::Error::from(io::Error::other(error.clone()))),
             format!("{:?}", Error::from(error)),
         ]
     };
-    for text in shown(ConnectError::new(ConnectReason::Other).with_source(Mine)) {
-        assert!(!text.contains("Mine"), "{text}");
+    for text in shown(ConnectError::new(ConnectReason::Other).with_source(Hidden)) {
+        assert!(!text.contains("Hidden"), "{text}");
     }
-    for text in shown(ConnectError::new(ConnectReason::Other).with_plain_source(Mine)) {
+    for text in shown(ConnectError::new(ConnectReason::Other).with_source(Mine)) {
         assert!(text.contains("Mine"), "{text}");
     }
     for text in shown(ConnectError::new(ConnectReason::Other).with_source(Foreign)) {
         assert!(text.contains("Connect"), "{text}");
     }
 
-    // An arbitrary HTTP client failure inside a WebSocket I/O error is now
-    // foreign. Its payload remains available to whoever put it there.
-    let http = Error::from(ConnectError::new(ConnectReason::Other).with_plain_source(Mine));
+    // Also through a crate that knows nothing of the one in between.
+    let http = Error::from(ConnectError::new(ConnectReason::Other).with_source(Mine));
     let wrapped = ws::Error::from(io::Error::other(http));
-    assert!(!format!("{wrapped:?}").contains("Mine"));
+    assert!(format!("{wrapped:?}").contains("Mine"));
     let io = cause::<io::Error>(&wrapped).unwrap();
     assert!(
         io.get_ref()
@@ -268,11 +395,15 @@ fn a_foreign_cause_is_shown_if_somebody_vouches_for_it() {
             .is::<Mine>()
     );
 
-    // The errors of a route quote its pattern, which can come from anywhere.
+    // The errors of a route hold its pattern, which can come from anywhere, and do not show it.
     let mut routes = straumr_server::router::Router::default();
     let refused = routes.try_insert(straumr_http::Method::GET, SECRET, ());
     let body = straumr_server::BodyError::Io(Arc::new(io::Error::other(refused.unwrap_err())));
-    assert!(!format!("{body:?}").contains(SECRET));
+    let shown = format!("{body:?}");
+    assert!(
+        shown.contains("route") && !shown.contains(SECRET),
+        "{shown}"
+    );
 }
 
 #[test]

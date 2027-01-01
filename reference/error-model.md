@@ -721,25 +721,35 @@ the connection has ended, since no cause has it.
 ## `Debug`
 
 `Debug` ends up in the panic messages of people who never saw the URL in it. It prints a
-source in full only if its type is known to follow rule 6 all the way down: our own types,
-and an `io::Error` without a payload. Of any other it shows at most the `io::ErrorKind`.
+source in full only if its type promises to follow rule 6 all the way down, and an `io::Error` if it has
+no payload. Of any other it shows at most the `io::ErrorKind`.
 `source()` always has the original.
 
 One type is this rule for all crates, `straumr_base::Shown`, and no `Debug` prints a source
-past it. It looks into an `io::Error` at any depth, and asks a function which other errors are
-known. Crates that recognise their own errors list the types that follow the rule in
-`known` and can ask the crates below them too. For I/O errors straumr-proxy uses
-`straumr_dial::SafeDebug` directly. A new error type belongs in the corresponding list, and one that
-prints what somebody else wrote stays out of it, with the reason there: the errors of straumr-sftp,
-which quote paths and servers, and those that name the pattern of a route. An error that wraps an I/O error of
-anybody's is not listed but looked into, since its own `Debug` knows only what is below its
-crate. In straumr-server the list also says what becomes of a type if two sides get the error, such as
-the report of a connection and the reader of its body (`ours!` in `failure.rs`). One that can
-be cloned is the direct payload for both. Any other is the source of what one side gets, so nobody may look
+past it. It looks into an `io::Error`, and shows any other error by its own `Debug` if its type is
+`straumr_base::QuotesNobody`. The type says that where it is defined, so every crate shows it, whether or not it
+has heard of the crate that made it, and there is no list. An error of an application can say it too, and a connector's
+does if it is to be seen in the errors of the clients. That takes the trait and `quotes_nobody!()` in the impl of `Error`. Nobody can say it for the type of another crate. A type that keeps an error of
+anybody's shows it by `Shown` in a `Debug` of its own and makes the promise as well. The one type that does not
+make it is `straumr_sftp::Error`, which quotes paths and servers.
+
+The promise is found through `dyn Error` by `cause()`, a deprecated method of the standard trait that a type can still
+answer itself. `source()` is taken by the cause, and what a report provider can ask for is not stable.
+The mark that it gives names its type and counts for an error of that type alone, since many errors pass on
+what the one within says. To make a mark takes the promise of that very type. Else an error that somebody hands
+to `straumr_sftp::Error` as its cause could speak for that one, and its paths would be printed.
+So `Shown` calls `cause()`, and with it `source()`, on errors that it does not know, and never `Debug` or `Display`.
+
+Sixteen errors are shown within each other, however many types with a `Debug` of their own are in between:
+the count is kept for the thread. A type of ours that can hold itself, as `CertificateReason` can, shows the inner one by `Shown` for that.
+
+In straumr-server a list says what becomes of a type if two sides get the error, such as
+the report of a connection and the reader of its body (`copied_types!` in `failure.rs`). One that is in it,
+and one of the two wrappers that share their original, `Kept` and the `Failure` of an outbox, is the direct payload for both. Any other is the source of what one side gets, so nobody may look
 for it there as a payload. What the socket said is found through that, and through one TLS stream, by
-`time::said`. `straumr_dial::SafeDebug` is `Shown` for a connector of somebody else's, and
-`ConnectError::with_plain_source` vouches for a source that straumr-dial cannot
-know, as straumr-proxy does for the errors of its routes. Requests, responses and heads show no header values, targets with their queries or
+`time::said`.
+
+Requests, responses and heads show no header values, targets with their queries or
 bodies, only names or lengths of them. An authority of straumr-http-core shows no host.
 
 Certificates, requests for one, CRLs and OCSP responses of straumr-pki show the length of
@@ -757,6 +767,9 @@ The identifier of an unsupported extension is not printed either:
   a login come before it.
 - **Finding the TLS error by a search through the chain.** It finds that of another
   connection.
+- **A list of the types whose `Debug` may be shown**, in each crate. A type that was forgotten lost its text
+  and nobody noticed, and what was shown depended on which crate asked.
+- **A word of whoever attaches a cause that its `Debug` may be shown.** That is for the type to say.
 - **The origin in the messages of straumr-http.** No error of the network crates has a
   host in its `Display`. `origin()` has it.
 - **A `From` from `straumr_proxy::ConnectError` to `straumr_proxy::ConnectFailure`.** With it, `?`
@@ -772,6 +785,11 @@ cause. It reads every chain for text that is repeated or that quotes the URL, an
 factory whose own words may be nowhere but in its error, and in a chain that is printed whole. And it puts an error that panics
 when it is asked for its text into the errors that a caller can make around an I/O error, at several
 depths, and prints them.
+
+That its `Debug` quotes nobody is said there too: `straumr_base::quotes_nobody!()` is the first thing in the impl. It does
+not compile without `impl QuotesNobody` for the type. The rule `error-impl-says-whom-it-quotes`
+in `brokkr.toml` finds an impl that does not begin so and does not say in a comment whom the type quotes. No rule reads the `Debug`
+itself, nor an `impl QuotesNobody` that was left beside such a comment.
 
 That an error can cross threads is said where it becomes one, and there is no list to add it to: `impl Error
 for X where Self: Send + Sync + 'static`. The compiler refuses that for a type that does not hold

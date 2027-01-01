@@ -28,7 +28,13 @@ impl std::fmt::Display for FieldError {
         })
     }
 }
-impl std::error::Error for FieldError where Self: Send + Sync + 'static {}
+impl std::error::Error for FieldError
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for FieldError {}
 
 /// Formats that can be declared by a body.
 #[cfg(any(feature = "json", feature = "form", feature = "multipart"))]
@@ -228,7 +234,19 @@ impl fmt::Display for ContentError {
     feature = "multipart",
     feature = "extract"
 ))]
-impl Error for ContentError where Self: Send + Sync + 'static {}
+impl Error for ContentError
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+#[cfg(any(
+    feature = "json",
+    feature = "form",
+    feature = "multipart",
+    feature = "extract"
+))]
+impl straumr_base::QuotesNobody for ContentError {}
 #[cfg(any(
     feature = "json",
     feature = "form",

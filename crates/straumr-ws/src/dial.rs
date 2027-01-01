@@ -51,10 +51,12 @@ impl std::error::Error for DialFailure
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(&self.reason)
     }
 }
+impl straumr_base::QuotesNobody for DialFailure {}
 
 /// How connections are opened: the route, the TLS trust, and the deadline.
 /// Keep one for many connections; clones share the loaded trust roots.
@@ -170,7 +172,7 @@ impl UpgradeIo {
 }
 impl fmt::Debug for UpgradeIo {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        straumr_dial::SafeDebug(&self.error).fmt(f)
+        straumr_base::Shown::new(&*self.error).fmt(f)
     }
 }
 impl fmt::Display for UpgradeIo {
@@ -186,10 +188,12 @@ impl std::error::Error for UpgradeIo
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(&*self.error)
     }
 }
+impl straumr_base::QuotesNobody for UpgradeIo {}
 
 /// The connector is asked once more when the deadline is over, and what it says then counts.
 #[test]
@@ -811,6 +815,7 @@ impl std::error::Error for DialError
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Url(e) => Some(e),
@@ -829,6 +834,7 @@ where
         }
     }
 }
+impl straumr_base::QuotesNobody for DialError {}
 
 #[cfg(test)]
 struct Says(Option<io::ErrorKind>);

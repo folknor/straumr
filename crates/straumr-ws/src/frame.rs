@@ -175,7 +175,13 @@ impl core::fmt::Display for DecodeError {
         })
     }
 }
-impl std::error::Error for DecodeError where Self: Send + Sync + 'static {}
+impl std::error::Error for DecodeError
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for DecodeError {}
 /// Why the raw codec could not encode a frame header.
 ///
 /// ```compile_fail
@@ -205,7 +211,13 @@ impl core::fmt::Display for EncodeError {
         })
     }
 }
-impl std::error::Error for EncodeError where Self: Send + Sync + 'static {}
+impl std::error::Error for EncodeError
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for EncodeError {}
 
 /// A borrowed Ping or Pong payload within the control frame limit.
 ///

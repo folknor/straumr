@@ -76,9 +76,7 @@ impl Error {
             None => e.told().map(|told| Known::Told(told.into())),
         };
         let known = known.map(|known| Contained::new(Arc::new(known)));
-        let source = e
-            .shared_source()
-            .map(|(error, plain)| Cause { error, plain });
+        let source = e.shared_source().map(|error| Cause { error });
         Self {
             source,
             known,

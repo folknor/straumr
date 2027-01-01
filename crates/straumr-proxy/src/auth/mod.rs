@@ -88,12 +88,18 @@ impl fmt::Debug for LoginError {
         match self {
             Self::AuthenticationRequired => f.write_str("AuthenticationRequired"),
             Self::AuthenticationRejected => f.write_str("AuthenticationRejected"),
-            Self::Denied(_) => f.write_str("Denied(..)"),
+            Self::Denied(e) => f
+                .debug_tuple("Denied")
+                .field(&straumr_base::Shown::new(&**e))
+                .finish(),
             Self::Invalid(what) => f.debug_tuple("Invalid").field(what).finish(),
             Self::Unsupported(what) => f.debug_tuple("Unsupported").field(what).finish(),
             Self::Protocol(what) => f.debug_tuple("Protocol").field(what).finish(),
             Self::Entropy(e) => f.debug_tuple("Entropy").field(e).finish(),
-            Self::Other(_) => f.write_str("Other(..)"),
+            Self::Other(e) => f
+                .debug_tuple("Other")
+                .field(&straumr_base::Shown::new(&**e))
+                .finish(),
         }
     }
 }
@@ -117,6 +123,7 @@ impl std::error::Error for LoginError
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Protocol(ProxyViolation::HttpResponse(error)) => Some(error),
@@ -126,6 +133,7 @@ where
         }
     }
 }
+impl straumr_base::QuotesNobody for LoginError {}
 impl LoginError {
     /// A failure that says nothing about this login.
     pub fn other(cause: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {

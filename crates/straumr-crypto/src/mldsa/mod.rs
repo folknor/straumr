@@ -68,7 +68,13 @@ impl core::fmt::Display for Error {
         write!(f, "invalid {set:?} {form:?} key ({fault:?})")
     }
 }
-impl core::error::Error for Error where Self: Send + Sync + 'static {}
+impl core::error::Error for Error
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for Error {}
 /// Failures of randomized signing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignError {
@@ -88,6 +94,7 @@ impl core::error::Error for SignError
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Entropy(e) => Some(e),
@@ -95,6 +102,7 @@ where
         }
     }
 }
+impl straumr_base::QuotesNobody for SignError {}
 
 /// Malformed ML-DSA signature.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,7 +112,13 @@ impl core::fmt::Display for MalformedSignature {
         f.write_str("malformed ML-DSA signature")
     }
 }
-impl core::error::Error for MalformedSignature where Self: Send + Sync + 'static {}
+impl core::error::Error for MalformedSignature
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for MalformedSignature {}
 
 /// The signature encoding or the verification equation failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -120,7 +134,13 @@ impl core::fmt::Display for VerifyError {
         })
     }
 }
-impl core::error::Error for VerifyError where Self: Send + Sync + 'static {}
+impl core::error::Error for VerifyError
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for VerifyError {}
 impl From<MalformedSignature> for VerifyError {
     fn from(_: MalformedSignature) -> Self {
         Self::MalformedSignature

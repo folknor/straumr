@@ -35,8 +35,14 @@ impl Received {
 }
 
 /// An owned failure with evidence of its immediate origin.
-#[derive(Debug)]
 pub struct StreamError(pub(super) io::Error);
+impl fmt::Debug for StreamError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("StreamError")
+            .field(&straumr_base::Shown::new(&self.0))
+            .finish()
+    }
+}
 impl StreamError {
     pub fn origin(&self) -> StreamFailure<'_> {
         StreamFailure::of(&self.0)
@@ -65,11 +71,13 @@ impl core::error::Error for StreamError
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         // Its text is that of the error in here, so that is no link of its own.
         self.0.source()
     }
 }
+impl straumr_base::QuotesNobody for StreamError {}
 
 /// A blocking suspension retains the transport's exact retry token.
 /// A polled suspension has already arranged a wake.
@@ -88,4 +96,11 @@ impl<T> Attempt<T> {
             Self::Failed(e) => Err(e.into_io()),
         }
     }
+}
+
+#[test]
+fn a_stream_error_quotes_nobody() {
+    let error = StreamError(io::Error::new(io::ErrorKind::BrokenPipe, "hunter2"));
+    let shown = std::format!("{error:?}");
+    assert_eq!(shown, "StreamError(Custom { kind: BrokenPipe, .. })");
 }

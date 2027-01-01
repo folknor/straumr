@@ -338,6 +338,7 @@ impl core::error::Error for Error
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Der(cause) => Some(cause),
@@ -356,6 +357,7 @@ where
         }
     }
 }
+impl straumr_base::QuotesNobody for Error {}
 
 mod identity;
 #[cfg(test)]

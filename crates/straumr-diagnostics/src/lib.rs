@@ -145,7 +145,14 @@ impl std::fmt::Display for SetObserverError {
 }
 
 #[cfg(feature = "observer")]
-impl std::error::Error for SetObserverError where Self: Send + Sync + 'static {}
+impl std::error::Error for SetObserverError
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+#[cfg(feature = "observer")]
+impl straumr_base::QuotesNobody for SetObserverError {}
 
 /// Whether an observer is installed or the logger accepts at least one
 /// diagnostic level for the `straumr` target.

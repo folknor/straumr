@@ -21,7 +21,7 @@ mod client;
 use client::CallRecord;
 pub use client::RequestBodyFailure;
 mod wire;
-pub(crate) use client::{Evidence, InvariantSite, Phase, Unbuilt};
+pub(crate) use client::{Evidence, Phase, Unbuilt};
 pub use wire::WireFailure;
 
 /// Which places a request found none free of. Each is a setting, except that the
@@ -401,8 +401,6 @@ type Held<T> = Contained<Arc<T>>;
 #[derive(Clone)]
 struct Cause {
     error: Held<dyn StdError + Send + Sync>,
-    /// Whoever attached it says that its `Debug` quotes nobody.
-    plain: bool,
 }
 impl Cause {
     fn error(&self) -> &(dyn StdError + Send + Sync + 'static) {
@@ -453,13 +451,12 @@ impl Error {
     }
 
     fn foreign(reason: Reason, source: impl StdError + Send + Sync + 'static) -> Self {
-        Self::caused(reason, Arc::new(source), false)
+        Self::caused(reason, Arc::new(source))
     }
-    fn caused(kind: Reason, error: Arc<dyn StdError + Send + Sync>, plain: bool) -> Self {
+    fn caused(kind: Reason, error: Arc<dyn StdError + Send + Sync>) -> Self {
         Self {
             source: Some(Cause {
                 error: Contained::new(error),
-                plain,
             }),
             ..Self::new(kind)
         }
@@ -478,11 +475,7 @@ impl Error {
             Some((peer, t)) => Known::Tls(peer, t.clone()),
             None => Known::Told(tls.diagnostic().into()),
         };
-        let mut failure = Self::caused(
-            Reason::StreamTls(Contained::new(Arc::new(tls))),
-            error,
-            false,
-        );
+        let mut failure = Self::caused(Reason::StreamTls(Contained::new(Arc::new(tls))), error);
         failure.known = Some(Contained::new(Arc::new(detail)));
         failure
     }
@@ -512,7 +505,7 @@ impl Error {
                 || error.kind() == io::ErrorKind::UnexpectedEof);
         let mut broken = match peer {
             Some(peer) if origin.tls().is_some() => Self::from_tls(peer, error),
-            _ => Self::caused(Reason::Transport, error, false),
+            _ => Self::caused(Reason::Transport, error),
         };
         if cut_off {
             broken.failure = Arc::new(Reason::Truncated);
@@ -671,11 +664,7 @@ impl fmt::Debug for Error {
             out.field("omitted_attempts", &lost.len().saturating_sub(4));
         }
         if let Some(error) = self.source() {
-            if self.source.as_ref().is_some_and(|cause| cause.plain) {
-                out.field("source", &error);
-            } else {
-                out.field("source", &Shown::new(error, crate::known));
-            }
+            out.field("source", &Shown::new(error));
         }
         out.finish_non_exhaustive()
     }
@@ -786,6 +775,7 @@ impl StdError for Error
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn StdError + 'static)> {
         match self.reason() {
             Reason::Wire(e) => Some(e.cause()),
@@ -803,6 +793,7 @@ where
         }
     }
 }
+impl straumr_base::QuotesNobody for Error {}
 
 /// With this error as the payload. `From` in the other direction does not get it back:
 /// it does so only with a payload that a `Response` gave as a reader.

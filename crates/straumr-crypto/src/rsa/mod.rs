@@ -204,6 +204,7 @@ impl core::error::Error for Error
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Der(cause) => Some(cause),
@@ -211,6 +212,7 @@ where
         }
     }
 }
+impl straumr_base::QuotesNobody for Error {}
 
 impl From<crate::der::Error> for Error {
     fn from(value: crate::der::Error) -> Self {
@@ -283,6 +285,7 @@ impl core::error::Error for SignError
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Entropy(cause) => Some(cause),
@@ -290,6 +293,7 @@ where
         }
     }
 }
+impl straumr_base::QuotesNobody for SignError {}
 
 /// Signature checks, including the length and capacity of the modulus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -311,7 +315,13 @@ impl core::fmt::Display for VerifyError {
     }
 }
 
-impl core::error::Error for VerifyError where Self: Send + Sync + 'static {}
+impl core::error::Error for VerifyError
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for VerifyError {}
 
 /// RSA key generation, including the pairwise consistency check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -354,6 +364,7 @@ impl core::error::Error for GenerationError
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Entropy(cause) => Some(cause),
@@ -361,3 +372,4 @@ where
         }
     }
 }
+impl straumr_base::QuotesNobody for GenerationError {}

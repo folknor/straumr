@@ -106,16 +106,34 @@ impl fmt::Debug for SettingsProgramFailure {
                 return f.debug_tuple("Environment").field(reason).finish();
             }
             Self::Vanished { code, .. } => return f.debug_tuple("Vanished").field(code).finish(),
-            Self::Spawn(e) => return f.debug_tuple("Spawn").field(&SafeDebug(e)).finish(),
+            Self::Spawn(e) => {
+                return f
+                    .debug_tuple("Spawn")
+                    .field(&straumr_base::Shown::new(e))
+                    .finish();
+            }
             Self::Worker(why) => return f.debug_tuple("Worker").field(why).finish(),
             Self::Exit(code) => return f.debug_tuple("Exit").field(code).finish(),
             Self::MissingOutput => "MissingOutput",
             Self::ReadOutput(Some(e)) => {
-                return f.debug_tuple("ReadOutput").field(&SafeDebug(e)).finish();
+                return f
+                    .debug_tuple("ReadOutput")
+                    .field(&straumr_base::Shown::new(e))
+                    .finish();
             }
             Self::ReadOutput(None) => "ReadOutput(None)",
-            Self::Wait(e) => return f.debug_tuple("Wait").field(&SafeDebug(e)).finish(),
-            Self::Reaped(e) => return f.debug_tuple("Reaped").field(&SafeDebug(e)).finish(),
+            Self::Wait(e) => {
+                return f
+                    .debug_tuple("Wait")
+                    .field(&straumr_base::Shown::new(e))
+                    .finish();
+            }
+            Self::Reaped(e) => {
+                return f
+                    .debug_tuple("Reaped")
+                    .field(&straumr_base::Shown::new(e))
+                    .finish();
+            }
             Self::Deadline => "Deadline",
             Self::OutputLimit => "OutputLimit",
             Self::InvalidUtf8 => "InvalidUtf8",

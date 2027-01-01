@@ -83,7 +83,13 @@ impl core::fmt::Display for KeyValidationError {
     }
 }
 
-impl core::error::Error for KeyValidationError where Self: Send + Sync + 'static {}
+impl core::error::Error for KeyValidationError
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for KeyValidationError {}
 
 /// Named deterministic inputs for FIPS 203 Algorithm 16.
 pub struct SeedMaterial<'a> {

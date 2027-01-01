@@ -22,7 +22,13 @@ impl fmt::Display for DriverAborted {
     }
 }
 
-impl std::error::Error for DriverAborted where Self: Send + Sync + 'static {}
+impl std::error::Error for DriverAborted
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for DriverAborted {}
 
 /// Why a driver call ([`blocking`](crate::blocking) or `tokio`) failed.
 ///
@@ -40,8 +46,8 @@ impl std::error::Error for DriverAborted where Self: Send + Sync + 'static {}
 /// ```
 ///
 /// `Debug` shows of a stream's error only the [`io::ErrorKind`] if it was made
-/// around some other error, since what that quotes is not known here. It is all
-/// there in `source()`.
+/// around some other error whose type does not promise to quote nobody, as
+/// `straumr_base::QuotesNobody` does. It is all there in `source()`.
 #[non_exhaustive]
 pub enum Error {
     /// No live Tokio runtime with timers was available.
@@ -180,7 +186,7 @@ impl fmt::Debug for IoFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("IoFailure")
             .field("operation", &self.operation)
-            .field("cause", &Shown::new(&**self, known))
+            .field("cause", &Shown::new(&**self))
             .finish()
     }
 }

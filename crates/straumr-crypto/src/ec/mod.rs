@@ -83,6 +83,7 @@ impl core::error::Error for Error
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Der(cause) => Some(cause),
@@ -90,6 +91,7 @@ where
         }
     }
 }
+impl straumr_base::QuotesNobody for Error {}
 
 impl From<crate::der::Error> for Error {
     fn from(cause: crate::der::Error) -> Self {
@@ -105,7 +107,13 @@ impl core::fmt::Display for CurveMismatch {
         f.write_str("the keys are on different elliptic curves")
     }
 }
-impl core::error::Error for CurveMismatch where Self: Send + Sync + 'static {}
+impl core::error::Error for CurveMismatch
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for CurveMismatch {}
 
 /// ECDSA signature verification failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,7 +123,13 @@ impl core::fmt::Display for VerificationFailed {
         f.write_str("ECDSA signature verification failed")
     }
 }
-impl core::error::Error for VerificationFailed where Self: Send + Sync + 'static {}
+impl core::error::Error for VerificationFailed
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for VerificationFailed {}
 
 /// ECDSA signature decoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,6 +149,7 @@ impl core::error::Error for SignatureError
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Der(cause) => Some(cause),
@@ -142,6 +157,7 @@ where
         }
     }
 }
+impl straumr_base::QuotesNobody for SignatureError {}
 impl From<crate::der::Error> for SignatureError {
     fn from(e: crate::der::Error) -> Self {
         Self::Der(e)

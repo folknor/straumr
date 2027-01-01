@@ -37,10 +37,7 @@ pub mod hash;
 pub mod jose;
 pub mod kdf;
 pub mod keys;
-mod known;
 mod locks;
-#[doc(hidden)]
-pub use known::known;
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 mod memcheck;
 pub mod mldsa;

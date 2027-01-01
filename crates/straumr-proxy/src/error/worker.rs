@@ -30,7 +30,12 @@ impl WorkerFailure {
 impl fmt::Debug for WorkerFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::Start(e) => return f.debug_tuple("Start").field(&SafeDebug(e)).finish(),
+            Self::Start(e) => {
+                return f
+                    .debug_tuple("Start")
+                    .field(&straumr_base::Shown::new(e))
+                    .finish();
+            }
             Self::Capacity => "Capacity",
             Self::Stopped => "Stopped",
         })
@@ -86,8 +91,18 @@ impl FileFailure {
 impl fmt::Debug for FileFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::Open(e) => return f.debug_tuple("Open").field(&SafeDebug(e)).finish(),
-            Self::Read(e) => return f.debug_tuple("Read").field(&SafeDebug(e)).finish(),
+            Self::Open(e) => {
+                return f
+                    .debug_tuple("Open")
+                    .field(&straumr_base::Shown::new(e))
+                    .finish();
+            }
+            Self::Read(e) => {
+                return f
+                    .debug_tuple("Read")
+                    .field(&straumr_base::Shown::new(e))
+                    .finish();
+            }
             Self::Worker(why) => return f.debug_tuple("Worker").field(why).finish(),
             Self::Deadline => "Deadline",
             Self::TooLong => "TooLong",

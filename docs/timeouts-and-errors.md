@@ -599,8 +599,9 @@ can name the account, host and key files. Use `error.metadata()` for a log witho
   prints the same. Print the chain only where all of that may go. The outer straumr
   error alone, as `{error}`, can include escaped SSH and SFTP messages.
 - **Review the destination before logging errors.** SFTP Debug can include SSH text. The shared formatter shows a foreign
-  payload inside an `io::Error` (up to sixteen levels), as its `io::ErrorKind` only, unless you have vouched for it
-  with `straumr_http::straumr_dial::ConnectError::with_plain_source`. `source()` keeps the original error. The
+  payload inside an `io::Error` (up to sixteen levels), as its `io::ErrorKind` only, unless its type is a
+  `straumr_base::QuotesNobody`. For an error of your own whose `Debug` quotes nobody, implement that and put
+  `straumr_base::quotes_nobody!()` into its `impl Error`. Then it is shown where straumr holds it as a cause. `source()` keeps the original error. The
   `Debug` of an `io::Error` itself shows its payload.
 - **Branch on types and accessors, not strings.**
   - A proxy that did not take the login: `login_refusal()` of the errors of `straumr-http`, `straumr-dial`, `straumr-proxy` and `straumr-ws`. Ask it before any

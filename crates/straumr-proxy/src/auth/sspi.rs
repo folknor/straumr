@@ -46,7 +46,13 @@ impl fmt::Display for SspiFailure {
         write!(f, "Windows {what} (status {:#010x})", self.status)
     }
 }
-impl std::error::Error for SspiFailure where Self: Send + Sync + 'static {}
+impl std::error::Error for SspiFailure
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for SspiFailure {}
 impl From<SspiFailure> for Error {
     fn from(failure: SspiFailure) -> Self {
         // It need not mean that anybody has looked at the password, but whoever

@@ -71,7 +71,13 @@ impl fmt::Display for InvalidSetting {
         })
     }
 }
-impl Error for InvalidSetting where Self: Send + Sync + 'static {}
+impl Error for InvalidSetting
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for InvalidSetting {}
 impl From<InvalidSetting> for io::Error {
     fn from(error: InvalidSetting) -> Self {
         Self::new(io::ErrorKind::InvalidInput, error)

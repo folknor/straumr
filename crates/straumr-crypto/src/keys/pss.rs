@@ -48,6 +48,7 @@ impl core::error::Error for PssParamsError
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Der(cause) => Some(cause),
@@ -55,6 +56,7 @@ where
         }
     }
 }
+impl straumr_base::QuotesNobody for PssParamsError {}
 
 /// A rule for the values in the parameters of RSASSA-PSS. Its text goes on from whatever names the
 /// parameters. Closed, so that a further rule is decided on wherever they are told apart.

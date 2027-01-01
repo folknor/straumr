@@ -1081,10 +1081,17 @@ impl Drop for Watcher {
     }
 }
 
-#[derive(Debug)]
 struct WatchError {
     operation: &'static str,
     source: io::Error,
+}
+impl std::fmt::Debug for WatchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WatchError")
+            .field("operation", &self.operation)
+            .field("source", &straumr_base::Shown::new(&self.source))
+            .finish()
+    }
 }
 impl std::fmt::Display for WatchError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1095,10 +1102,12 @@ impl std::error::Error for WatchError
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(&self.source)
     }
 }
+impl straumr_base::QuotesNobody for WatchError {}
 fn watch_error(operation: &'static str, source: io::Error) -> io::Error {
     io::Error::new(source.kind(), WatchError { operation, source })
 }

@@ -662,7 +662,9 @@ pub struct WakeError {
 }
 impl std::fmt::Debug for WakeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        crate::failure::shown(self).fmt(f)
+        f.debug_struct(self.operation)
+            .field("source", &straumr_base::Shown::new(&self.error))
+            .finish()
     }
 }
 impl WakeError {
@@ -692,10 +694,12 @@ impl std::error::Error for WakeError
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(&self.error)
     }
 }
+impl straumr_base::QuotesNobody for WakeError {}
 
 #[cfg(any(windows, test))]
 fn wake_listener<T>(mut bind: impl FnMut(std::net::SocketAddr) -> io::Result<T>) -> io::Result<T> {

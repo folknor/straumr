@@ -169,6 +169,7 @@ impl core::error::Error for CrlError
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Invalid(e)
@@ -183,6 +184,7 @@ where
         }
     }
 }
+impl straumr_base::QuotesNobody for CrlError {}
 
 /// One row in the CRL's `revokedCertificates` list.
 #[derive(Clone, Debug, PartialEq, Eq)]

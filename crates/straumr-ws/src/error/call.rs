@@ -79,6 +79,7 @@ impl std::error::Error for SendRefusal
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::RandomUnavailable(e) => Some(e),
@@ -86,6 +87,7 @@ where
         }
     }
 }
+impl straumr_base::QuotesNobody for SendRefusal {}
 
 /// A value could not be constructed or copied. No connection was changed.
 #[non_exhaustive]
@@ -107,7 +109,13 @@ impl fmt::Display for ValueError {
         })
     }
 }
-impl std::error::Error for ValueError where Self: Send + Sync + 'static {}
+impl std::error::Error for ValueError
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for ValueError {}
 
 impl From<InvalidControl> for SendRefusal {
     fn from(error: InvalidControl) -> Self {
@@ -135,6 +143,7 @@ impl std::error::Error for AdvanceError
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Count(e) => Some(e),
@@ -142,6 +151,7 @@ where
         }
     }
 }
+impl straumr_base::QuotesNobody for AdvanceError {}
 
 /// A control payload or Close reason does not fit its frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -159,7 +169,13 @@ impl fmt::Display for InvalidControl {
         })
     }
 }
-impl std::error::Error for InvalidControl where Self: Send + Sync + 'static {}
+impl std::error::Error for InvalidControl
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for InvalidControl {}
 impl From<InvalidControl> for ValueError {
     fn from(error: InvalidControl) -> Self {
         Self::Invalid(error)
@@ -184,7 +200,13 @@ impl fmt::Display for AllocationFailed {
         f.write_str("no memory for the WebSocket value")
     }
 }
-impl std::error::Error for AllocationFailed where Self: Send + Sync + 'static {}
+impl std::error::Error for AllocationFailed
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for AllocationFailed {}
 impl From<AllocationFailed> for ValueError {
     fn from(_: AllocationFailed) -> Self {
         Self::AllocationFailed

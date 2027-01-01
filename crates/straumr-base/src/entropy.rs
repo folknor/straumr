@@ -55,6 +55,7 @@ impl core::error::Error for EntropyError
 where
     Self: Send + Sync + 'static,
 {
+    crate::quotes_nobody!();
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::System(failure) => Some(&failure.0),
@@ -62,6 +63,7 @@ where
         }
     }
 }
+impl crate::QuotesNobody for EntropyError {}
 
 /// A shared source of cryptographically secure bytes: [`OsRng`], or one that the
 /// application brings, such as the generator of a TPM or HSM. [`entropy_source`] makes

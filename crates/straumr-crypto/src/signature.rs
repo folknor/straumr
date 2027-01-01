@@ -500,6 +500,7 @@ impl core::error::Error for KeyMismatch
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         if let Self::NoRoom(error) = self {
             Some(error)
@@ -508,6 +509,7 @@ where
         }
     }
 }
+impl straumr_base::QuotesNobody for KeyMismatch {}
 impl core::fmt::Display for SignError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
@@ -522,6 +524,7 @@ impl core::error::Error for SignError
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Unsupported => None,
@@ -531,6 +534,7 @@ where
         }
     }
 }
+impl straumr_base::QuotesNobody for SignError {}
 impl core::fmt::Display for VerifyError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
@@ -545,6 +549,7 @@ impl core::error::Error for VerifyError
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Encoding(e) => Some(e),
@@ -554,3 +559,4 @@ where
         }
     }
 }
+impl straumr_base::QuotesNobody for VerifyError {}

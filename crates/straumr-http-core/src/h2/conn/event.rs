@@ -41,6 +41,7 @@ impl std::error::Error for ResetCause
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Local(error) => Some(error),
@@ -48,6 +49,7 @@ where
         }
     }
 }
+impl straumr_base::QuotesNobody for ResetCause {}
 
 /// What [`Connection::poll`] reports. `Debug` shows the length of the data and
 /// of every field's value, and not what is in them.

@@ -38,8 +38,6 @@ mod locks;
 #[doc(hidden)]
 pub mod offload;
 #[cfg(any(feature = "blocking", feature = "tokio"))]
-mod shown;
-#[cfg(any(feature = "blocking", feature = "tokio"))]
 pub mod socket;
 #[cfg(any(feature = "blocking", feature = "tokio"))]
 pub mod tls;
@@ -53,9 +51,6 @@ mod transport;
 driver_items! {
     pub use straumr_base::ids::{ClientConnection,ClientPurpose};
     pub use socket::{DialContext, DialOptions, Driver, Resolve, Resolver};
-    pub use shown::SafeDebug;
-    #[doc(hidden)]
-    pub use shown::known;
     pub use tls::{TlsPeer, TlsPolicy, TlsSetupError, TlsSession, TlsStream};
     #[cfg(feature = "blocking")]
     pub use straumr_host::SystemClock;

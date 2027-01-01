@@ -54,7 +54,13 @@ impl std::fmt::Display for Confirmed {
         f.write_str("transport already disconnected")
     }
 }
-impl std::error::Error for Confirmed where Self: Send + Sync + 'static {}
+impl std::error::Error for Confirmed
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for Confirmed {}
 
 impl Delivery {
     /// Preserve disconnection across an I/O trait boundary. A layer

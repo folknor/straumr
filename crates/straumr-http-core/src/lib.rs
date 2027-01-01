@@ -92,8 +92,6 @@ pub use chunked::{ChunkStep, ChunkedDecoder};
 #[cfg(feature = "client")]
 pub use client::{ClientConn, ClientEvent, ClientLeniency};
 pub use date::{DateCache, HttpDate, RetryAfter};
-#[doc(hidden)]
-pub use error::known;
 pub use error::{
     FieldFailure, FieldPosition, FieldRule, FieldSection, HttpRule, InterimRefusal, InvalidState,
     ParseError, UpgradeRefusal, UsageError,

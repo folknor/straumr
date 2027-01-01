@@ -102,6 +102,7 @@ impl std::error::Error for PacFailureCause
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             #[cfg(feature = "pac")]
@@ -119,6 +120,7 @@ where
         }
     }
 }
+impl straumr_base::QuotesNobody for PacFailureCause {}
 
 /// Why the PAC script engine gave no usable answer.
 #[non_exhaustive]
@@ -175,7 +177,10 @@ impl fmt::Debug for ScriptFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::WorkerStart(e) => {
-                return f.debug_tuple("WorkerStart").field(&SafeDebug(e)).finish();
+                return f
+                    .debug_tuple("WorkerStart")
+                    .field(&straumr_base::Shown::new(e))
+                    .finish();
             }
             Self::DoesNotLoad { at } => {
                 return f.debug_struct("DoesNotLoad").field("at", at).finish();
@@ -264,7 +269,10 @@ pub enum WpadFailure {
 impl fmt::Debug for WpadFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Hostname(e) => f.debug_tuple("Hostname").field(&SafeDebug(e)).finish(),
+            Self::Hostname(e) => f
+                .debug_tuple("Hostname")
+                .field(&straumr_base::Shown::new(e))
+                .finish(),
             Self::Lease(why) => f.debug_tuple("Lease").field(why).finish(),
             Self::Domain { file, cause } => f
                 .debug_struct("Domain")

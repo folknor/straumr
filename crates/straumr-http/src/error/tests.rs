@@ -291,7 +291,7 @@ fn a_tls_failure_is_named_by_its_owner() {
             let source = io::Error::new(io::ErrorKind::InvalidData, cause.clone());
             let wrapped =
                 ConnectError::new(ConnectReason::Tls(crate::TlsFailure::new(peer, &source)))
-                    .with_plain_source(io::Error::from(io::ErrorKind::Other));
+                    .with_source(io::Error::from(io::ErrorKind::Other));
             let error = Error::from_tls(peer, source);
             assert_eq!(ErrorKind::from(wrapped.kind()), error.kind());
             assert_eq!(HttpFailure::from(wrapped.diagnostic()), error.diagnostic());
@@ -590,9 +590,20 @@ fn foreign_text_is_in_no_debug_and_no_display() {
     impl StdError for Named {}
     let hidden = ConnectError::new(ConnectReason::Proxy).with_source(Named);
     assert!(!format!("{hidden:?}").contains("Named"));
-    let vouched = ConnectError::new(ConnectReason::Proxy).with_plain_source(Named);
-    assert!(format!("{vouched:?}").contains("Named"));
-    assert!(!vouched.to_string().contains(MARKER));
+    #[derive(Debug)]
+    struct Promised;
+    impl fmt::Display for Promised {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(MARKER)
+        }
+    }
+    impl straumr_base::QuotesNobody for Promised {}
+    impl StdError for Promised {
+        straumr_base::quotes_nobody!();
+    }
+    let shown = ConnectError::new(ConnectReason::Proxy).with_source(Promised);
+    assert!(format!("{shown:?}").contains("Promised"));
+    assert!(!shown.to_string().contains(MARKER));
 }
 
 /// A reader of `std` goes on after each of the three.

@@ -22,7 +22,13 @@ impl core::fmt::Display for Error {
     }
 }
 
-impl core::error::Error for Error where Self: Send + Sync + 'static {}
+impl core::error::Error for Error
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for Error {}
 
 /// An HKDF pseudorandom key for digest `D`.
 pub struct Prk<D: Digest>(Zeroizing<D::Output>);

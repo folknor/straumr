@@ -73,7 +73,13 @@ impl core::fmt::Display for ReferenceNameError {
     }
 }
 
-impl core::error::Error for ReferenceNameError where Self: Send + Sync + 'static {}
+impl core::error::Error for ReferenceNameError
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for ReferenceNameError {}
 
 impl ReferenceName {
     /// Parse and deduplicate concrete hosts, charging the issuance limit

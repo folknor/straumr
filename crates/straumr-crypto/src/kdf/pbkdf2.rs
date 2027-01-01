@@ -26,7 +26,13 @@ impl core::fmt::Display for Error {
     }
 }
 
-impl core::error::Error for Error where Self: Send + Sync + 'static {}
+impl core::error::Error for Error
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for Error {}
 
 /// Derives a key of length `out.len()` from `password` and `salt` using
 /// PBKDF2 with `iterations` rounds of HMAC-`D` as the PRF.

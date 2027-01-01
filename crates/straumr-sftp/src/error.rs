@@ -3,8 +3,8 @@
 use std::sync::Arc;
 use std::{fmt, io};
 
+use straumr_base::Shown;
 use straumr_base::entropy::EntropyError;
-use straumr_base::{Known, Shown};
 
 use crate::RemotePath;
 use crate::change::{DroppedChanges, Mutation};
@@ -82,15 +82,8 @@ impl std::ops::Deref for IoCause {
 
 impl fmt::Debug for IoCause {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        Shown::new(&*self.0, known).fmt(f)
+        Shown::new(&*self.0).fmt(f)
     }
-}
-
-/// The errors that a cause can hold and that quote nobody, for [`Shown`].
-///
-/// [`Error`] is not among them: it holds paths, and what the server and `ssh` said.
-fn known<'a>(error: &'a (dyn std::error::Error + 'static)) -> Option<Known<'a>> {
-    straumr_base::plain!(error; InvalidConfig, LocalFault).or_else(|| straumr_host::known(error))
 }
 
 pub use crate::proto::{Mismatch, Violation};
@@ -173,7 +166,13 @@ impl fmt::Display for LocalFault {
         }
     }
 }
-impl std::error::Error for LocalFault where Self: Send + Sync + 'static {}
+impl std::error::Error for LocalFault
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for LocalFault {}
 
 /// Why the transfer no longer matches its checkpoint or opening metadata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -553,10 +552,12 @@ impl std::error::Error for InvalidConfig
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         self.source.as_ref().map(|source| &**source as _)
     }
 }
+impl straumr_base::QuotesNobody for InvalidConfig {}
 
 /// The result of an SFTP operation.
 pub type Result<T> = std::result::Result<T, Error>;
@@ -1617,6 +1618,7 @@ impl fmt::Display for Error {
     }
 }
 
+// quotes: the paths of the caller, and what the server and `ssh` said.
 impl std::error::Error for Error
 where
     Self: Send + Sync + 'static,

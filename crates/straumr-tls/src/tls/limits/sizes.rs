@@ -121,7 +121,13 @@ impl core::fmt::Display for InvalidRecordSizeLimit {
         )
     }
 }
-impl core::error::Error for InvalidRecordSizeLimit where Self: Send + Sync + 'static {}
+impl core::error::Error for InvalidRecordSizeLimit
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for InvalidRecordSizeLimit {}
 
 /// The requested max_certificate_message lies outside the supported range.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -136,4 +142,10 @@ impl core::fmt::Display for InvalidCertificateMessageLimit {
         )
     }
 }
-impl core::error::Error for InvalidCertificateMessageLimit where Self: Send + Sync + 'static {}
+impl core::error::Error for InvalidCertificateMessageLimit
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for InvalidCertificateMessageLimit {}

@@ -1,7 +1,7 @@
 //! Why the server has turned a request away that it had no room for.
 use super::{NoPlace, NoWorker, Reply, Whose};
+use crate::BodyError;
 use crate::model::ServerRefusal;
-use crate::{BodyError, failure::shown};
 use std::{error::Error, fmt, io, sync::Arc};
 
 /// What there was too little of for a request. It has got a 503 for that, or on HTTP/2 its
@@ -100,7 +100,10 @@ impl fmt::Debug for Refusal {
         match self {
             Self::Worker(error) => f.debug_tuple("Worker").field(error).finish(),
             Self::Place(error) => f.debug_tuple("Place").field(error).finish(),
-            Self::Upload(error) => f.debug_tuple("Upload").field(&shown(error)).finish(),
+            Self::Upload(error) => f
+                .debug_tuple("Upload")
+                .field(&straumr_base::Shown::new(error))
+                .finish(),
             Self::Streams => f.write_str("Streams"),
         }
     }
@@ -122,6 +125,7 @@ impl Error for Refusal
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Worker(error) => error.source(),
@@ -131,3 +135,4 @@ where
         }
     }
 }
+impl straumr_base::QuotesNobody for Refusal {}

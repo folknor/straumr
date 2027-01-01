@@ -96,6 +96,7 @@ impl core::error::Error for PrivateKeyError
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Der(cause) => Some(cause),
@@ -114,6 +115,7 @@ where
         }
     }
 }
+impl straumr_base::QuotesNobody for PrivateKeyError {}
 
 /// A private key loaded by [`PrivateKeyReadOptions::read_pem`] or
 /// [`PrivateKeyReadOptions::read_der`]. Mirrors [`AnyPublicKey`](super::AnyPublicKey).

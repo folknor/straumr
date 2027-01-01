@@ -11,7 +11,6 @@ mod failure;
 mod outcome;
 use drive::WireQueue;
 use failure::Failure;
-pub(crate) use failure::known;
 pub use outcome::{Attempt, Needs, Received, StreamError};
 mod state;
 pub use failure::{StreamDirection, StreamFailure, failure_cause, transport_error};

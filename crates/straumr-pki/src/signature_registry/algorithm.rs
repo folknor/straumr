@@ -44,7 +44,13 @@ impl core::fmt::Display for UnknownAlgorithm {
     }
 }
 
-impl core::error::Error for UnknownAlgorithm where Self: Send + Sync + 'static {}
+impl core::error::Error for UnknownAlgorithm
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for UnknownAlgorithm {}
 
 macro_rules! registry {
     ($($entry:ident = $name:literal, $row:expr;)+) => {

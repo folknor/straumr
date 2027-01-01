@@ -13,7 +13,7 @@ pub use crate::model::ServerPhase as Phase;
 use crate::time::{Budget, Halt, Transfer};
 use crate::{FinalStatus, HttpRule};
 use std::{error::Error, fmt, io, sync::Arc};
-use straumr_base::{Known, Shown};
+use straumr_base::Shown;
 use straumr_host::lasting;
 #[cfg(feature = "h2")]
 use straumr_http_core::h2::conn::{ConnError, Rejection, ResetCause};
@@ -217,11 +217,11 @@ impl fmt::Debug for BodyError {
                 feature = "extract"
             ))]
             Self::Content(error) => f.debug_tuple("Content").field(error).finish(),
-            Self::Io(error) => f.debug_tuple("Io").field(&shown(error)).finish(),
+            Self::Io(error) => f.debug_tuple("Io").field(&Shown::new(error)).finish(),
             #[cfg(feature = "web")]
             Self::Unavailable => f.write_str("Unavailable"),
             #[cfg(feature = "web")]
-            Self::NoThread(error) => f.debug_tuple("NoThread").field(&shown(error)).finish(),
+            Self::NoThread(error) => f.debug_tuple("NoThread").field(&Shown::new(error)).finish(),
             Self::Invariant => f.write_str("Invariant"),
         }
     }
@@ -267,6 +267,7 @@ impl Error for BodyError
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Peer(error) => Some(error),
@@ -292,6 +293,7 @@ where
         }
     }
 }
+impl straumr_base::QuotesNobody for BodyError {}
 impl From<BodyError> for io::Error {
     fn from(error: BodyError) -> Self {
         Self::new(error.io_kind(), error)
@@ -338,7 +340,13 @@ impl fmt::Display for Cancelled {
         })
     }
 }
-impl Error for Cancelled where Self: Send + Sync + 'static {}
+impl Error for Cancelled
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for Cancelled {}
 impl Cancelled {
     pub(crate) fn kind(self) -> io::ErrorKind {
         match self {
@@ -398,6 +406,7 @@ impl Error for Http2Error
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         Some(match self {
             Self::Connection(error) => error,
@@ -407,6 +416,8 @@ where
         })
     }
 }
+#[cfg(feature = "h2")]
+impl straumr_base::QuotesNobody for Http2Error {}
 #[cfg(feature = "h2")]
 impl From<Http2Error> for io::Error {
     fn from(error: Http2Error) -> Self {
@@ -507,7 +518,7 @@ impl fmt::Debug for ConnectionError {
         f.debug_struct("ConnectionError")
             .field("phase", &self.phase)
             .field("cause", &self.cause)
-            .field("error", &shown(&self.error))
+            .field("error", &Shown::new(&self.error))
             .finish()
     }
 }
@@ -532,10 +543,12 @@ impl Error for ConnectionError
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         Some(&self.error)
     }
 }
+impl straumr_base::QuotesNobody for ConnectionError {}
 impl From<ConnectionError> for io::Error {
     fn from(ended: ConnectionError) -> Self {
         io::Error::new(ended.error.kind(), ended)
@@ -610,7 +623,7 @@ impl fmt::Debug for ListenerError {
         f.debug_struct("ListenerError")
             .field("listener", &self.listener)
             .field("operation", &self.operation)
-            .field("error", &shown(&*self.error))
+            .field("error", &Shown::new(&*self.error))
             .finish()
     }
 }
@@ -623,10 +636,12 @@ impl Error for ListenerError
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         Some(&*self.error)
     }
 }
+impl straumr_base::QuotesNobody for ListenerError {}
 
 /// An error and whose it was, on the way to whoever reports it. There is no
 /// conversion from an [`io::Error`] on purpose: each place that has one says
@@ -912,7 +927,14 @@ impl fmt::Display for DriverFault {
     }
 }
 #[cfg(feature = "web")]
-impl Error for DriverFault where Self: Send + Sync + 'static {}
+impl Error for DriverFault
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+#[cfg(feature = "web")]
+impl straumr_base::QuotesNobody for DriverFault {}
 
 /// A source of a reply's body that let its budget pass.
 #[cfg(feature = "web")]
@@ -925,7 +947,14 @@ impl fmt::Display for Silent {
     }
 }
 #[cfg(feature = "web")]
-impl Error for Silent where Self: Send + Sync + 'static {}
+impl Error for Silent
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+#[cfg(feature = "web")]
+impl straumr_base::QuotesNobody for Silent {}
 #[cfg(feature = "web")]
 impl From<Silent> for Failed {
     fn from(_: Silent) -> Self {
@@ -946,7 +975,7 @@ impl Kept {
     pub fn share(&self) -> Arc<io::Error> {
         Arc::clone(&self.0)
     }
-    /// For the side that does not report it. An error that [`ours!`] lists as copied has
+    /// For the side that does not report it. An error that [`copied_types!`] lists has
     /// a copy as its payload here, so everybody finds it where it was. Of any other the
     /// original is the source of this one. Its text is somebody else's code and is not
     /// asked for.
@@ -977,7 +1006,9 @@ impl Kept {
 #[cfg(feature = "web")]
 impl fmt::Debug for Kept {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        shown(self).fmt(f)
+        f.debug_struct("Kept")
+            .field("source", &Shown::new(&*self.0))
+            .finish()
     }
 }
 #[cfg(feature = "web")]
@@ -991,15 +1022,13 @@ impl Error for Kept
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         Some(&*self.0)
     }
 }
-
-/// `Debug` of an error that may be anybody's.
-pub(crate) fn shown<'a>(error: &'a (dyn Error + 'static)) -> Shown<'a> {
-    Shown::new(error, known)
-}
+#[cfg(feature = "web")]
+impl straumr_base::QuotesNobody for Kept {}
 
 /// The error that was shared, if this is what one side got of it. Its payload alone does not
 /// say that: whoever has the error can put that into another one, which has a kind of its own
@@ -1019,46 +1048,20 @@ pub(crate) fn unshared(error: &io::Error) -> &io::Error {
     error
 }
 
-/// The error types of this crate, and what becomes of each if it is shown and if two sides
-/// have it. A new one goes into one of the groups:
+/// The error types that both sides have as the direct payload of their error, if two of them have
+/// it. They can be cloned, and this server or its applications look for them.
 ///
-/// - `copied`: its `Debug` quotes nobody, and it can be cloned. Both sides have it as the
-///   direct payload of their error.
-/// - `whole`: its `Debug` quotes nobody, but it holds what cannot be cloned. If it is shared,
-///   one side finds it as the source of a [`Kept`]. So nothing may look for one of these in an
-///   error that can have been shared.
-/// - `below`: of the crates below, which say themselves how it is shown. It is copied because
-///   this server or its applications look for it.
+/// Any other error is the source of a [`Kept`] on one side. So nothing may look for one of those in an
+/// error that can have been shared. Most of this crate's that are not here hold what cannot be cloned.
 ///
-/// Wrappers around an I/O error that can be anybody's are in [`known`] and [`copied`]
-/// themselves.
-///
-/// `RouteError` and `MountError`
-/// describe registration, outside the connection error path. Their formatters
-/// omit the text that callers may inspect on the errors themselves.
-macro_rules! ours {
-    (
-        copied: $($(#[$copied_if:meta])* $copied:ty),* ;
-        whole: $($(#[$whole_if:meta])* $whole:ty),* ;
-        below: $($(#[$below_if:meta])* $below:ty),* ;
-    ) => {
-        pub(crate) fn plain<'a>(error: &'a (dyn Error + 'static)) -> Option<Known<'a>> {
-            straumr_base::plain!(error;
-                $($(#[$copied_if])* $copied,)*
-                $($(#[$whole_if])* $whole,)*
-            )
-        }
-        #[cfg(feature = "web")]
+/// Wrappers around an I/O error that can be anybody's are in [`copied`] itself.
+#[cfg(feature = "web")]
+macro_rules! copied_types {
+    ($($(#[$if:meta])* $ty:ty),* $(,)?) => {
         pub(crate) fn copied_plain(error: &(dyn Error + 'static)) -> Option<Box<dyn Error + Send + Sync>> {
             $(
-                $(#[$copied_if])*
-                if let Some(error) = error.downcast_ref::<$copied>() {
-                    return Some(Box::new(error.clone()));
-                }
-            )*
-            $(
-                $(#[$below_if])*
-                if let Some(error) = error.downcast_ref::<$below>() {
+                $(#[$if])*
+                if let Some(error) = error.downcast_ref::<$ty>() {
                     return Some(Box::new(error.clone()));
                 }
             )*
@@ -1067,41 +1070,31 @@ macro_rules! ours {
     };
 }
 #[cfg(feature = "web")]
-pub(crate) use ours;
-ours! {
-    copied:
-        BodyError,
-        Cancelled,
-        crate::HandoffRefused,
-        crate::InvalidSetting,
-        crate::blocking::BufferedFinalRequired,
-        #[cfg(feature = "h2")]
-        Http2Error,
-        #[cfg(feature = "web")]
-        Silent,
-        #[cfg(feature = "web")]
-        DriverFault,
-        #[cfg(feature = "tls")]
-        crate::tls::GenerationError;
-    whole:
-        ConnectionError,
-        ListenerError,
-        crate::events::ServeFailure,
-        #[cfg(feature = "tls")]
-        crate::tls::IdentityError,
-        #[cfg(feature = "tls")]
-        crate::tls::ReplaceError;
-    below:
-        crate::UsageError,
-        #[cfg(feature = "h2")]
-        ResetCause,
-        #[cfg(feature = "tls")]
-        straumr_tls::tls::Error,
-        #[cfg(feature = "tls")]
-        straumr_tls::tls::NotSigningKey;
+pub(crate) use copied_types;
+#[cfg(feature = "web")]
+copied_types! {
+    BodyError,
+    Cancelled,
+    crate::HandoffRefused,
+    crate::InvalidSetting,
+    crate::blocking::BufferedFinalRequired,
+    #[cfg(feature = "h2")]
+    Http2Error,
+    Silent,
+    DriverFault,
+    #[cfg(feature = "tls")]
+    crate::tls::GenerationError,
+    // Of the crates below.
+    crate::UsageError,
+    #[cfg(feature = "h2")]
+    ResetCause,
+    #[cfg(feature = "tls")]
+    straumr_tls::tls::Error,
+    #[cfg(feature = "tls")]
+    straumr_tls::tls::NotSigningKey,
 }
 
-/// A copy for whoever shares the error, see [`ours!`]. That of a wrapper holds the same
+/// A copy for whoever shares the error, see [`copied_types!`]. That of a wrapper holds the same
 /// original, so sharing an error again adds nothing to its chain.
 #[cfg(feature = "web")]
 fn copied(error: &(dyn Error + 'static)) -> Option<Box<dyn Error + Send + Sync>> {
@@ -1112,34 +1105,6 @@ fn copied(error: &(dyn Error + 'static)) -> Option<Box<dyn Error + Send + Sync>>
         return Some(Box::new(failure.clone()));
     }
     copied_plain(error).or_else(|| crate::issues::copied_plain(error))
-}
-
-/// The errors of this crate and of those below it, for [`shown`].
-fn known<'a>(error: &'a (dyn Error + 'static)) -> Option<Known<'a>> {
-    if let Some(wake) = error.downcast_ref::<crate::blocking::WakeError>() {
-        return Some(Known::Around(wake.operation(), &wake.error));
-    }
-    #[cfg(feature = "web")]
-    if let Some(Kept(source)) = error.downcast_ref() {
-        return Some(Known::Around("Kept", source));
-    }
-    #[cfg(feature = "web")]
-    if let Some(crate::streaming::outbox::Failure(source)) = error.downcast_ref() {
-        return match &**source {
-            Halt::Lost(e) => Some(Known::Around("Failure", e)),
-            _ => None,
-        };
-    }
-    let known = plain(error);
-    #[cfg(feature = "web")]
-    let known = known.or_else(|| crate::issues::plain(error));
-    let known = known.or_else(|| straumr_http_core::known(error));
-    // TLS already visits time.
-    #[cfg(feature = "tls")]
-    let known = known.or_else(|| straumr_tls::known(error));
-    #[cfg(not(feature = "tls"))]
-    let known = known.or_else(|| straumr_host::known(error));
-    known
 }
 
 #[cfg(test)]

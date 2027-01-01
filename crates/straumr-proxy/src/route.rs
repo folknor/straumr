@@ -118,7 +118,7 @@ impl fmt::Debug for ConnectFailure {
             Self::OriginTls { source, route } => f
                 .debug_struct("OriginTls")
                 .field("route", route)
-                .field("source", &straumr_dial::SafeDebug(source))
+                .field("source", &straumr_base::Shown::new(source))
                 .finish(),
             Self::Route(failed) => failed.fmt(f),
             Self::Lookup(e) => e.fmt(f),
@@ -161,6 +161,7 @@ impl std::error::Error for ConnectFailure
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Lookup(e) => Some(e),
@@ -175,6 +176,7 @@ where
         }
     }
 }
+impl straumr_base::QuotesNobody for ConnectFailure {}
 
 /// Why no connection to a target was opened, or why one failed that had just been
 /// opened.
@@ -264,10 +266,12 @@ impl std::error::Error for ConnectError
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         self.0.error.source()
     }
 }
+impl straumr_base::QuotesNobody for ConnectError {}
 /// With the kind that [`ConnectError::error`] has, and all of this as the payload.
 impl From<ConnectError> for io::Error {
     fn from(e: ConnectError) -> Self {

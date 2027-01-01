@@ -22,7 +22,12 @@ impl Step {
 }
 impl fmt::Debug for Step {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.summary().fmt(f)
+        let cleanup = self.cleanup.as_ref();
+        f.debug_struct("Step")
+            .field("operation", &self.operation)
+            .field("cause", &straumr_base::Shown::new(&self.cause))
+            .field("cleanup", &cleanup.map(|e| straumr_base::Shown::new(e)))
+            .finish()
     }
 }
 impl fmt::Display for Step {
@@ -38,10 +43,12 @@ impl std::error::Error for Step
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(&self.cause)
     }
 }
+impl straumr_base::QuotesNobody for Step {}
 pub(super) fn step(error: &io::Error) -> Option<&Step> {
     error.get_ref()?.downcast_ref()
 }
@@ -122,6 +129,7 @@ impl std::error::Error for ResolutionError
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         if let Self::Lookup(e) = self {
             Some(e)
@@ -130,6 +138,7 @@ where
         }
     }
 }
+impl straumr_base::QuotesNobody for ResolutionError {}
 impl From<LookupError> for ResolutionError {
     fn from(e: LookupError) -> Self {
         Self::Lookup(e)
@@ -265,7 +274,6 @@ impl DialError {
     }
 }
 
-/// An I/O error made around some other one is shown by its kind alone.
 impl fmt::Debug for DialError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let (name, error) = match self {
@@ -281,7 +289,9 @@ impl fmt::Debug for DialError {
         if let Some(info) = step(error) {
             return f.debug_tuple(name).field(info).finish();
         }
-        f.debug_tuple(name).field(&crate::SafeDebug(error)).finish()
+        f.debug_tuple(name)
+            .field(&straumr_base::Shown::new(error))
+            .finish()
     }
 }
 impl fmt::Display for DialError {
@@ -305,10 +315,12 @@ impl std::error::Error for DialError
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         self.io().map(|e| e as _)
     }
 }
+impl straumr_base::QuotesNobody for DialError {}
 /// Recover a dial failure sent through I/O, or classify a new system error.
 impl From<io::Error> for DialError {
     fn from(error: io::Error) -> Self {

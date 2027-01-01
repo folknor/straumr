@@ -83,7 +83,13 @@ impl core::fmt::Display for ManualSigner {
         f.write_str("the identity needs a caller that signs, and there is none")
     }
 }
-impl core::error::Error for ManualSigner where Self: Send + Sync + 'static {}
+impl core::error::Error for ManualSigner
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for ManualSigner {}
 
 /// What a driver must do when an engine suspends for a signature.
 /// Never retain a local private key in the driver after engine teardown.
@@ -117,7 +123,13 @@ impl core::fmt::Display for NotSigningKey {
         f.write_str("a key of this kind cannot sign")
     }
 }
-impl core::error::Error for NotSigningKey where Self: Send + Sync + 'static {}
+impl core::error::Error for NotSigningKey
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for NotSigningKey {}
 impl TryFrom<AnyPrivateKey> for SigningKey {
     type Error = NotSigningKey;
     fn try_from(key: AnyPrivateKey) -> Result<Self, Self::Error> {
@@ -204,6 +216,7 @@ impl core::error::Error for IdentityError
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Certificate { cause, .. } | Self::SignerKey(cause) => Some(cause),
@@ -211,6 +224,7 @@ where
         }
     }
 }
+impl straumr_base::QuotesNobody for IdentityError {}
 impl SigningKey {
     /// The public half of this key as an algorithm-agnostic [`AnyPublicKey`], or
     /// `None` for [`SigningKey::External`], which holds no key material in-process.

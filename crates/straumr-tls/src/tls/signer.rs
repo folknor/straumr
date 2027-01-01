@@ -164,7 +164,7 @@ impl Eq for SignerFailure {}
 impl core::fmt::Debug for SignerFailure {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("SignerFailure")
-            .field("cause", &Shown::new(&*self.0, crate::known))
+            .field("cause", &Shown::new(&*self.0))
             .finish()
     }
 }
@@ -179,10 +179,12 @@ impl core::error::Error for SignerFailure
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         Some(&*self.0)
     }
 }
+impl straumr_base::QuotesNobody for SignerFailure {}
 
 /// The outcome of one [`SignOp::resume`] step.
 #[non_exhaustive]
@@ -360,7 +362,13 @@ impl core::fmt::Display for LocalKeyRequired {
         f.write_str("a local signer requires an in-process private key")
     }
 }
-impl core::error::Error for LocalKeyRequired where Self: Send + Sync + 'static {}
+impl core::error::Error for LocalKeyRequired
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for LocalKeyRequired {}
 
 impl LocalSigner {
     /// Wraps an in-process key. A manual signing request has no private key.

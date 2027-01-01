@@ -31,7 +31,13 @@ impl std::fmt::Display for OpeningError {
         })
     }
 }
-impl std::error::Error for OpeningError where Self: Send + Sync + 'static {}
+impl std::error::Error for OpeningError
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for OpeningError {}
 impl From<OpeningError> for io::Error {
     fn from(error: OpeningError) -> Self {
         Self::new(io::ErrorKind::InvalidInput, error)

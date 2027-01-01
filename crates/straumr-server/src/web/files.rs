@@ -192,7 +192,13 @@ impl std::fmt::Display for AssetError {
         })
     }
 }
-impl std::error::Error for AssetError where Self: Send + Sync + 'static {}
+impl std::error::Error for AssetError
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for AssetError {}
 
 /// Immutable representations of one resource. The publisher must change
 /// a tag whenever the bytes it identifies change.

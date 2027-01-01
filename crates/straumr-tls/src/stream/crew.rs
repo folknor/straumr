@@ -413,7 +413,13 @@ impl fmt::Display for VerifierLimit {
     }
 }
 
-impl core::error::Error for VerifierLimit where Self: Send + Sync + 'static {}
+impl core::error::Error for VerifierLimit
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for VerifierLimit {}
 
 /// A thread for one piece of work.
 pub(super) struct Reserved {

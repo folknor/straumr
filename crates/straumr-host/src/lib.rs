@@ -61,9 +61,6 @@ pub use system::SystemClock;
 pub use timer::{BlockingClock, SystemWake, Timer, TimerWait};
 #[cfg(all(unix, feature = "tokio-socket"))]
 pub use unix::UnixStream;
-#[doc(hidden)]
-#[cfg(feature = "stream")]
-pub use verdict::known;
 #[cfg(feature = "stream")]
 pub use verdict::{
     AfterRead, AfterWrite, Terminal, after_read, after_write, conclude, deferred, ended_by,

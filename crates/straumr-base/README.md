@@ -12,7 +12,7 @@ dependencies by default. `unsafe` code is in the wiping and in the Core Foundati
 The crate reports nothing and starts no threads.
 
 Use this crate directly for deadlines, randomness and wiping, to mark errors from your own TLS implementation
-as described below, or to name the types of the numbers in diagnostic events, which are in `ids`.
+as described below, to let your own errors be shown within those of straumr, or to name the types of the numbers in diagnostic events, which are in `ids`.
 The crypto, TLS, HTTP core, HTTP client, server, WebSocket, proxy and SFTP crates also
 re-export `WithCauses` at their roots.
 
@@ -103,14 +103,41 @@ gave the reason, as `straumr_tls::tls::Error` does for an alert. Then a driver o
 such as `straumr-ws`, can prefer that to a broken pipe without knowing the type. Give it to the
 errors of a TLS of your own to have the same.
 
+## An error whose `Debug` quotes nobody
+
+`Debug` ends up in panic messages, and an error can quote a URL or a credential. So the errors of straumr
+print an error that they hold only if its type promises to quote nobody, by `QuotesNobody`:
+
+```rust
+use std::{error::Error, fmt, io};
+use straumr_base::{OperatorError, QuotesNobody, quotes_nobody};
+
+#[derive(Debug)]
+struct PoolEmpty { waiting: usize }
+
+impl fmt::Display for PoolEmpty {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the pool is empty")
+    }
+}
+impl QuotesNobody for PoolEmpty {}
+impl Error for PoolEmpty {
+    quotes_nobody!();
+}
+
+let error = io::Error::other(PoolEmpty { waiting: 2 });
+assert!(OperatorError::new(&error).to_string().contains("PoolEmpty { waiting: 2 }"));
+```
+
+`Shown` is that rule for the `Debug` of your own types that hold an error of anybody's. It shows I/O errors of the system
+and errors that have made the promise. Any other is `(not shown)`, and inside a custom I/O error it is `..`, with
+the kind, as in `Custom { kind: TimedOut, .. }`. `OperatorError` prints a whole chain by it, on one escaped line.
+
 ## For the straumr crates
 
 The rest is shared between the crates and hidden from the documentation. It can change in any
 release:
 
-- `Shown` is the `Debug` of an error that may be anybody's. It shows system I/O errors and
-  errors a crate recognizes. An unknown error appears as `(not shown)`. Inside a custom
-  I/O error it appears as `..`, preserving the kind, as in `Custom { kind: TimedOut, .. }`.
 - `panics` runs what may panic where nobody waits for the panic, and sees to it that of several
   things none is left out because another one panicked. `wakers` wraps the waker of a task for code
   that would not outlive its panic, and `ambient` keeps code of others apart from what a stream

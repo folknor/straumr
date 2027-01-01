@@ -36,7 +36,13 @@ impl core::fmt::Display for X25519Error {
         })
     }
 }
-impl core::error::Error for X25519Error where Self: Send + Sync + 'static {}
+impl core::error::Error for X25519Error
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for X25519Error {}
 /// The only constructor performs RFC 7748 §5 decoding on a guarded copy.
 pub(crate) struct ClampedScalar(Zeroizing<[u8; 32]>);
 

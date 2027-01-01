@@ -196,8 +196,6 @@ type Held<T> = Contained<Arc<T>>;
 #[derive(Clone)]
 struct Cause {
     error: Held<dyn StdError + Send + Sync>,
-    /// Whoever attached it says that its `Debug` quotes nobody.
-    plain: bool,
 }
 impl Cause {
     fn error(&self) -> &(dyn StdError + Send + Sync + 'static) {
@@ -450,17 +448,8 @@ impl ConnectError {
     pub fn with_source(mut self, error: impl StdError + Send + Sync + 'static) -> Self {
         self.source = Some(Cause {
             error: Contained::new(Arc::new(error)),
-            plain: false,
         });
         self
-    }
-    /// The connector vouches that Debug quotes no foreign text.
-    pub fn with_plain_source(self, error: impl StdError + Send + Sync + 'static) -> Self {
-        let mut e = self.with_source(error);
-        if let Some(source) = &mut e.source {
-            source.plain = true;
-        }
-        e
     }
     /// TLS of a PAC server can be behind a proxy failure.
     pub fn pac_tls(mut self, error: tls::Error) -> Self {
@@ -496,15 +485,15 @@ impl ConnectError {
     pub fn into_reason(self) -> Contained<Arc<ConnectReason>> {
         self.reason
     }
-    /// The guarded source and whether its owner vouches for its Debug output.
+    /// The guarded source.
     #[doc(hidden)]
-    pub fn shared_source(&self) -> Option<(Contained<Arc<dyn StdError + Send + Sync>>, bool)> {
+    pub fn shared_source(&self) -> Option<Contained<Arc<dyn StdError + Send + Sync>>> {
         if let Some(c) = &self.source {
-            return Some((c.error.clone(), c.plain));
+            return Some(c.error.clone());
         }
         if let ConnectReason::Setup(t) = self.reason() {
             let source: Arc<dyn StdError + Send + Sync> = Arc::<TlsSetupError>::clone(t);
-            return Some((Contained::new(source), false));
+            return Some(Contained::new(source));
         }
         None
     }
@@ -548,11 +537,7 @@ impl fmt::Debug for ConnectError {
             out.field("tls", &tls);
         }
         if let Some(error) = self.source() {
-            if self.source.as_ref().is_some_and(|cause| cause.plain) {
-                out.field("source", &error);
-            } else {
-                out.field("source", &Shown::new(error, crate::known));
-            }
+            out.field("source", &Shown::new(error));
         }
         out.finish_non_exhaustive()
     }
@@ -566,6 +551,7 @@ impl StdError for ConnectError
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn StdError + 'static)> {
         if let Some(c) = &self.source {
             return Some(c.error());
@@ -574,5 +560,65 @@ where
             return Some(&**e);
         }
         None
+    }
+}
+impl straumr_base::QuotesNobody for ConnectError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use straumr_tls::tls;
+
+    const MARKER: &str = "hunter2";
+
+    #[test]
+    fn socket_setup_shows_an_error_of_the_crates_above() {
+        let cause = io::Error::other(crate::InvalidOrigin::Credentials);
+        let error = straumr_host::sockets::Stage::Nonblocking
+            .check::<()>(Err(cause))
+            .unwrap_err();
+        let text = format!("{:?}", Shown::new(&error));
+        assert!(text.contains("Nonblocking"), "{text}");
+        assert!(text.contains("Credentials"), "{text}");
+    }
+
+    #[test]
+    fn only_what_is_vouched_for_is_shown() {
+        let foreign = || io::Error::new(io::ErrorKind::TimedOut, MARKER);
+        for error in [
+            foreign(),
+            io::Error::other(foreign()),
+            io::Error::other(Arc::new(foreign())),
+            crate::socket::DialError::Local(foreign()).into(),
+            io::Error::other(crate::socket::DialError::Local(foreign())),
+        ] {
+            let shown = format!("{:?}", Shown::new(&error));
+            assert!(!shown.contains(MARKER), "{shown}");
+            assert!(shown.contains("TimedOut"), "{shown}");
+        }
+        // A socket that a timeout has ended has another kind, and still says so.
+        for error in [foreign(), io::ErrorKind::TimedOut.into()] {
+            let shown = format!("{:?}", Shown::new(&straumr_host::over(error)));
+            assert!(!shown.contains(MARKER), "{shown}");
+            assert!(shown.contains("TimedOut"), "{shown}");
+        }
+        let known = io::Error::new(io::ErrorKind::InvalidData, tls::Error::BadRecordMac);
+        assert!(format!("{:?}", Shown::new(&known)).contains("BadRecordMac"));
+        use crate::tls::TlsSetupError::{PolicyBesideFactory, TlsDisabled, UnofferedProtocol};
+        for (known, name) in [
+            (io::Error::other(PolicyBesideFactory), "BesideFactory"),
+            (io::Error::other(TlsDisabled), "TlsDisabled"),
+            (io::Error::other(UnofferedProtocol), "UnofferedProtocol"),
+        ] {
+            let shown = format!("{:?}", Shown::new(&known));
+            assert!(shown.contains(name), "{shown}");
+        }
+        let system = io::Error::from_raw_os_error(2);
+        assert_eq!(
+            format!("{:?}", Shown::new(&system)),
+            format!("{system:?}"),
+            "the system's own text"
+        );
     }
 }

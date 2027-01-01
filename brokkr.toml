@@ -1453,6 +1453,24 @@ allow_marker = "// bounds proved:"
 allow_marker_above = 2
 message = "add `where Self: Send + Sync + 'static` to the impl, or with parameters prove it beside the impl and say so in `// bounds proved: ...`"
 
+# Whether the `Debug` of an error quotes nobody is said where it becomes one, since a type that says
+# nothing only loses its text in the `Debug` of whoever holds it, and nobody notices. The hook does not compile
+# without `impl QuotesNobody`. It comes first in the impl, so that this can see it is missing. An impl
+# without it says in the marker whom the type quotes. An alias of the trait that does not end in `Error` gets by.
+[[textlint]]
+name = "error-impl-says-whom-it-quotes"
+pattern = '\bimpl\b(?:\s*<[^{};]*>)?\s+(?:::)?(?:\w+::)*\w*Error\s+for\b[^{};]*\{\s*(?:\}|#|(?:fn|const|type|unsafe)\b|(?:::)?(?:\w+::)*\w+!)'
+except = ['^\s*(?:straumr_base::|crate::)?quotes_nobody!\(\);$', '^\s*impl de::Error for \w+ \{$'] # the hook, and serde's trait
+require_live_paths = true
+paths = ["crates/*/src/**/*.rs"]
+exclude = ["crates/straumr-test-*/src/**"]
+region = "code"
+multiline = true
+test_code = "skip"
+allow_marker = "// quotes:"
+allow_marker_above = 2
+message = "begin the impl with `straumr_base::quotes_nobody!();` and add `impl straumr_base::QuotesNobody` for the type, or say in `// quotes: ...` whom its `Debug` quotes"
+
 # What `Debug` shows of an error of somebody else is one rule, `Shown` of straumr-base. This is
 # how most of its copies began: the name that the standard library shows.
 [[textlint]]
@@ -1463,7 +1481,7 @@ paths = ["crates/*/src/**/*.rs"]
 exclude = ["crates/straumr-base/src/shown.rs"]
 multiline = true
 test_code = "skip"
-message = "show it with straumr_base::Shown and the crate's known"
+message = "show it with straumr_base::Shown"
 
 # A test moves a clock by hand, or waits for a count, a message or an answer. A sleep makes it slow, and
 # wrong on a machine that is slower still. On a runtime of Tokio whose time stands still it is `pass` of

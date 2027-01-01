@@ -120,6 +120,7 @@ impl core::error::Error for VerifierError
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Rsa(e) => Some(e),
@@ -127,6 +128,7 @@ where
         }
     }
 }
+impl straumr_base::QuotesNobody for VerifierError {}
 /// Verifies JOSE PS256 signatures, as [`Ps256Signer`] makes them, under one key.
 #[derive(Clone, Debug)]
 pub struct Ps256Verifier(crate::signature::Fitting<AnyPublicKey>);

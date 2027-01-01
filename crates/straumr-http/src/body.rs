@@ -893,7 +893,7 @@ pub(crate) mod tests {
                     .unwrap()
                     .0,
             ] {
-                fails(body.open(), "Reader(PermissionDenied)");
+                fails(body.open(), "Reader(Kind(PermissionDenied))");
             }
         }
         // It is too long, and then there is no more.
@@ -1009,7 +1009,7 @@ pub(crate) mod tests {
             let count: &straumr_base::BadCount = count.downcast_ref().unwrap();
             assert_eq!((count.offered, count.reported), (1, 2));
             assert!(format!("{error:?}").contains("ImpossibleCount"));
-            let shown = straumr_base::OperatorError::new(&error, crate::known).to_string();
+            let shown = straumr_base::OperatorError::new(&error).to_string();
             assert!(shown.contains("ImpossibleCount"), "{shown}");
             assert!(matches!(
                 error.body_failure(),

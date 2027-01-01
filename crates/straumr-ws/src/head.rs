@@ -143,11 +143,11 @@ pub(crate) fn test_limit() -> straumr_http_core::OverLimit {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct Progress<E> {
+pub(crate) struct Progress<E: core::error::Error + 'static> {
     last_len: usize,
     failed: Option<HeadReadError<E>>,
 }
-impl<E> Default for Progress<E> {
+impl<E: core::error::Error + 'static> Default for Progress<E> {
     fn default() -> Self {
         Self {
             last_len: 0,
@@ -155,7 +155,7 @@ impl<E> Default for Progress<E> {
         }
     }
 }
-impl<E: Copy> Progress<E> {
+impl<E: core::error::Error + Copy + 'static> Progress<E> {
     pub(crate) fn check(&mut self, len: usize) -> Result<(), HeadReadError<E>> {
         if let Some(e) = self.failed {
             return Err(e);

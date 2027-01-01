@@ -11,7 +11,13 @@ impl core::fmt::Display for InvalidFingerprint {
     }
 }
 
-impl core::error::Error for InvalidFingerprint where Self: Send + Sync + 'static {}
+impl core::error::Error for InvalidFingerprint
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for InvalidFingerprint {}
 
 macro_rules! fingerprint {
     ($name:ident, $description:literal) => {

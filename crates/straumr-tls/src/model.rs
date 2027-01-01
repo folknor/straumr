@@ -41,7 +41,13 @@ impl core::fmt::Display for TlsWorkerFailure {
     }
 }
 
-impl core::error::Error for TlsWorkerFailure where Self: Send + Sync + 'static {}
+impl core::error::Error for TlsWorkerFailure
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for TlsWorkerFailure {}
 
 /// How TLS failed, on whichever side and in whichever version, in the handshake or later.
 ///

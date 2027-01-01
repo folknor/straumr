@@ -381,7 +381,13 @@ impl std::fmt::Display for OverLimit {
     }
 }
 
-impl std::error::Error for OverLimit where Self: Send + Sync + 'static {}
+impl std::error::Error for OverLimit
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for OverLimit {}
 
 /// A setting outside its [range](Setting::bounds). Only a checked builder of
 /// [`Limits`] or `h2::conn::Config` makes one.
@@ -421,7 +427,13 @@ impl std::fmt::Display for InvalidLimit {
     }
 }
 
-impl std::error::Error for InvalidLimit where Self: Send + Sync + 'static {}
+impl std::error::Error for InvalidLimit
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for InvalidLimit {}
 
 impl Default for Limits {
     fn default() -> Self {

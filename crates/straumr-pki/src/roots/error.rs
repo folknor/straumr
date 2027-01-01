@@ -103,6 +103,7 @@ impl core::error::Error for RootsError
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::NoSource => None,
@@ -115,3 +116,4 @@ where
         }
     }
 }
+impl straumr_base::QuotesNobody for RootsError {}

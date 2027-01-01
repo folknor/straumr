@@ -49,8 +49,6 @@ pub mod resume;
 mod scheduler;
 #[cfg(any(feature = "blocking", feature = "tokio"))]
 mod session;
-#[cfg(any(feature = "blocking", feature = "tokio"))]
-mod shown;
 #[cfg(all(test, any(feature = "blocking", feature = "tokio")))]
 mod testing;
 #[cfg(any(feature = "blocking", feature = "tokio"))]
@@ -65,7 +63,6 @@ driver_items! {
     #[cfg(feature = "blocking")]
     use straumr_dial::offload;
     use straumr_dial::held_to;
-    use shown::known;
     #[cfg(test)]
     use straumr_dial::{ConnectResult, Hop, TlsPeer, TlsSetupError};
     #[cfg(all(test, feature = "blocking"))]

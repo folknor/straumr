@@ -71,6 +71,7 @@ impl core::error::Error for PublicKeyError
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Der(cause) => Some(cause),
@@ -84,6 +85,7 @@ where
         }
     }
 }
+impl straumr_base::QuotesNobody for PublicKeyError {}
 
 /// A public key whose algorithm is determined at runtime - the form recovered
 /// from a certificate or a PKIX SPKI document.

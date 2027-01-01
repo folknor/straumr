@@ -74,7 +74,7 @@ macro_rules! certificate_reasons {
         ///
         /// One verification can try several paths and find a fault in each. The reason
         /// is the gravest of them, not a complete list.
-        #[derive(Clone, Debug, PartialEq, Eq)]
+        #[derive(Clone, PartialEq, Eq)]
         #[non_exhaustive]
         pub enum CertificateReason {
             $($(#[$doc])* $name $(($ty))?,)*
@@ -98,6 +98,30 @@ macro_rules! certificate_reasons {
                 /// The system's own code, as in its headers.
                 code: Option<crate::PlatformCode>,
             },
+        }
+
+        /// As a derive has it, but for the reason within a reason: anybody can nest these as deep
+        /// as they like.
+        impl core::fmt::Debug for CertificateReason {
+            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                match self {
+                    $(Self::$name $(($field))? => {
+                        f.debug_tuple(stringify!($name)) $(.field($field))? .finish()
+                    })*
+                    Self::UnsupportedCritical(extension) => {
+                        f.debug_tuple("UnsupportedCritical").field(extension).finish()
+                    }
+                    Self::RejectedIssuerCandidate(reason) => f
+                        .debug_tuple("RejectedIssuerCandidate")
+                        .field(&straumr_base::Shown::new(&**reason))
+                        .finish(),
+                    Self::OcspResponse(why) => f.debug_tuple("OcspResponse").field(why).finish(),
+                    Self::StapledCrl(why) => f.debug_tuple("StapledCrl").field(why).finish(),
+                    Self::Verifier { code } => {
+                        f.debug_struct("Verifier").field("code", code).finish()
+                    }
+                }
+            }
         }
 
         /// A certificate refusal without peer-selected identifiers or recursive
@@ -234,7 +258,7 @@ certificate_reasons! {
 }
 
 /// Why a stapled OCSP response does not vouch for its certificate.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum OcspRefusal {
     /// It is none that says anything: it cannot be read, or the responder gave an error in
@@ -249,6 +273,22 @@ pub enum OcspRefusal {
     /// Nobody is there to judge it by: this path trusts the certificate as
     /// itself and has no issuer above it. Another path may have had one.
     NoIssuer,
+}
+
+impl core::fmt::Debug for OcspRefusal {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Response(cause) => f.debug_tuple("Response").field(cause).finish(),
+            Self::Check(cause) => f.debug_tuple("Check").field(cause).finish(),
+            // It can hold another one of these.
+            Self::Responder(reason) => f
+                .debug_tuple("Responder")
+                .field(&straumr_base::Shown::new(&**reason))
+                .finish(),
+            Self::StatusUnknown => f.write_str("StatusUnknown"),
+            Self::NoIssuer => f.write_str("NoIssuer"),
+        }
+    }
 }
 
 impl core::fmt::Display for OcspRefusal {
@@ -267,6 +307,7 @@ impl core::error::Error for OcspRefusal
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Response(cause) => Some(cause),
@@ -276,6 +317,7 @@ where
         }
     }
 }
+impl straumr_base::QuotesNobody for OcspRefusal {}
 
 impl core::fmt::Display for CertificateReason {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -333,6 +375,7 @@ impl core::error::Error for CertificateReason
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Malformed(Some(cause)) | Self::InvalidSignature(Some(cause)) => Some(cause),
@@ -343,6 +386,7 @@ where
         }
     }
 }
+impl straumr_base::QuotesNobody for CertificateReason {}
 
 impl From<crate::x509::ValidityError> for CertificateReason {
     fn from(error: crate::x509::ValidityError) -> Self {
@@ -635,6 +679,7 @@ impl core::error::Error for StoreError
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Certificate(e) => Some(e),
@@ -643,6 +688,7 @@ where
         }
     }
 }
+impl straumr_base::QuotesNobody for StoreError {}
 
 #[cfg(test)]
 mod tests {

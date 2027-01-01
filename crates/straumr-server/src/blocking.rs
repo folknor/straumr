@@ -86,7 +86,13 @@ impl std::fmt::Display for BufferedFinalRequired {
         f.write_str("blocking driver requires a buffered final response")
     }
 }
-impl std::error::Error for BufferedFinalRequired where Self: Send + Sync + 'static {}
+impl std::error::Error for BufferedFinalRequired
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for BufferedFinalRequired {}
 
 #[cfg(test)]
 use crate::exchange::HeadFailure;

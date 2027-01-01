@@ -128,6 +128,7 @@ impl std::error::Error for ConnError
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match &self.kind {
             ConnErrorKind::Frame(e) => Some(e),
@@ -136,6 +137,7 @@ where
         }
     }
 }
+impl straumr_base::QuotesNobody for ConnError {}
 
 /// Why the connection ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -277,6 +279,7 @@ impl std::error::Error for Rejection
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Malformed(rule) => Some(rule),
@@ -285,6 +288,7 @@ where
         }
     }
 }
+impl straumr_base::QuotesNobody for Rejection {}
 
 /// What made a message malformed. `#[non_exhaustive]`.
 #[non_exhaustive]
@@ -375,6 +379,7 @@ impl std::error::Error for Malformed
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Http(e) => Some(e),
@@ -382,6 +387,7 @@ where
         }
     }
 }
+impl straumr_base::QuotesNobody for Malformed {}
 
 /// The latest `GOAWAY` of the peer: see
 /// [`Connection::peer_goaway`](super::Connection::peer_goaway). It says why the
@@ -401,7 +407,13 @@ impl fmt::Display for PeerGoAway {
     }
 }
 
-impl std::error::Error for PeerGoAway where Self: Send + Sync + 'static {}
+impl std::error::Error for PeerGoAway
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for PeerGoAway {}
 
 /// Why this side reset an open stream for a fault of its peer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -456,6 +468,7 @@ impl std::error::Error for StreamError
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Frame(error) => Some(error),
@@ -464,3 +477,4 @@ where
         }
     }
 }
+impl straumr_base::QuotesNobody for StreamError {}

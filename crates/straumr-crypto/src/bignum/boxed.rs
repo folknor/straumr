@@ -28,7 +28,13 @@ impl core::fmt::Display for WidthError {
         write!(f, "integer does not fit in {} bytes", self.width)
     }
 }
-impl core::error::Error for WidthError where Self: Send + Sync + 'static {}
+impl core::error::Error for WidthError
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for WidthError {}
 
 // `ConditionallySelectable` (used for the limb-wise select) requires `Copy`,
 // which `Limb` satisfies; `BoxedUint` itself selects via an inherent method.

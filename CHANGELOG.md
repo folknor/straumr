@@ -145,7 +145,8 @@ compiler comes first. After that each crate has what replaces what, and what els
 - Counts, sizes, positions and numbers in settings, errors and events are types of their own, such as `ConnectionsPerHost`, `ByteCount`,
   `ChainIndex` and `ConnectionId`. A connection that has no number is `None`, where it was zero.
 - Randomness is asked for as `impl CryptoRng`, which includes `RngCore`.
-- `Debug` and `OperatorError` show the reasons of more errors within others. The marks U+061C, U+200E and U+200F, which turn the direction of text, are escaped in lines for a log.
+- `Debug` and `OperatorError` show every error of straumr within any other, but for `straumr_sftp::Error`, which quotes paths. The `Debug` of an error of your own is shown there too
+  if its type is a `straumr_base::QuotesNobody`. The marks U+061C, U+200E and U+200F, which turn the direction of text, are escaped in lines for a log.
 - A waker of your executor that panics as it is woken, and again as it is dropped, no longer ends the process.
 - A stream or a reader that reports more bytes than it was given room for fails with `InvalidInput` and a `straumr_base::BadCount` everywhere.
 
@@ -182,6 +183,8 @@ compiler comes first. After that each crate has what replaces what, and what els
   **straumr-http**, **straumr-sftp** and **straumr-ws** export `entropy` in place of `straumr_crypto`, and
   **straumr-tls** and **straumr-proxy** export it beside that. **straumr-sftp** no longer builds the cryptography crate.
 - `BadCount`, `Capacity` for limits that never wait, `OperatorError` and `StreamId` are new and documented.
+- `QuotesNobody` with `quotes_nobody!()` lets an error type say that its `Debug` quotes nobody, and `Shown` is the `Debug` of an error that may be anybody's. `Shown::new` and
+  `OperatorError::new` take the error alone.
 
 ### straumr-time
 
@@ -384,8 +387,9 @@ These have changed as well:
 |---|---|
 | The modules `straumr_http::socket` and `straumr_http::tls` | `straumr_dial::socket` and `straumr_dial::tls` |
 | `Connect`, `Connector`, `Direct`, `Tcp`, `Unix`, `Target`, `OriginHost`, `OriginSession`, `RouteRequirement`, `Transport`, `TransportRoute`, `Duplex`, `Protocol`, `ForwardProxy`, `ForwardExchange`, `PreparedForward` and `Dispatch` of `straumr_http` | `straumr_dial` |
-| `DialContext`, `DialOptions`, `Driver`, `Resolve`, `Resolver`, `SafeDebug`, `TlsPeer`, `TlsPolicy`, `TlsSession` and `TlsStream` of `straumr_http` | `straumr_dial` |
+| `DialContext`, `DialOptions`, `Driver`, `Resolve`, `Resolver`, `TlsPeer`, `TlsPolicy`, `TlsSession` and `TlsStream` of `straumr_http` | `straumr_dial` |
 | `Driver`, `TlsPeer`, `TlsPolicy` and `TlsStream` of `straumr_proxy` | `straumr_dial` |
+| `SafeDebug(&error)` of `straumr_http` | `straumr_base::Shown::new(&error)` |
 | `straumr_proxy::DialError` | `straumr_dial::socket::DialError` |
 | `Connector`, `Direct` and `TlsPolicy` of `straumr_ws` | `straumr_dial` |
 | `SocksReply`, `Socks4Reply` and `Socks5Reply` of `straumr_http` | `straumr_proxy` alone |
@@ -394,6 +398,8 @@ These have changed as well:
 - `OriginHost::from_parts` takes, and `OriginHost::authority` returns, a `WebAuthority` of straumr-http-core.
 - A connector fails with a `straumr_dial::ConnectError`. Its `kind()` is a `straumr_dial::ErrorKind`, which knows nothing of requests, and its `diagnostic()` a
   `ConnectFailure`. The HTTP client makes its own `ErrorKind` and `HttpFailure` of them, and keeps the cause.
+- `with_plain_source` of the connector's error is gone. Use `with_source`, and if the `Debug` of the cause is to be shown, implement `straumr_base::QuotesNobody` for its type, with
+  `straumr_base::quotes_nobody!()` in its `impl Error`.
 - The caller chooses the protocol for each connection, HTTP/2 included, without a feature. `RouteRequirement::Http1` is for a client that can speak
   HTTP/1.1 alone. `Protocol` is `HttpProtocol` of straumr-http-core, which has both versions in every build.
 

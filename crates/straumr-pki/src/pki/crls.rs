@@ -266,10 +266,12 @@ impl core::error::Error for PemCrlsError
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         Some(&self.skipped.first()?.1)
     }
 }
+impl straumr_base::QuotesNobody for PemCrlsError {}
 
 /// Submitted DER limits, charged before deduplication.
 #[derive(Clone, Copy, Debug)]
@@ -322,6 +324,7 @@ impl core::error::Error for CrlRefreshError
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::List { cause, .. } => Some(cause),
@@ -329,6 +332,7 @@ where
         }
     }
 }
+impl straumr_base::QuotesNobody for CrlRefreshError {}
 
 impl CrlStore {
     /// Replace all lists only after static admission and explicit review of

@@ -79,6 +79,7 @@ impl core::error::Error for ExtraRootError
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match &self.fault {
             ExtraRootFault::Refused(cause) => Some(cause),
@@ -86,6 +87,7 @@ where
         }
     }
 }
+impl straumr_base::QuotesNobody for ExtraRootError {}
 
 /// Every extra root comes through here, whoever verifies with it. Subject and issuer have
 /// to be the same name, which a `RootCertStore` does not ask of a pin.

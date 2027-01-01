@@ -67,7 +67,6 @@ impl TryFrom<http::StatusCode> for Status {
 }
 
 /// A wire field cannot be represented in an owned header map.
-#[derive(Debug)]
 pub enum HeaderMapError {
     Name {
         index: usize,
@@ -81,6 +80,18 @@ pub enum HeaderMapError {
         index: usize,
     },
     Incomplete,
+}
+/// The errors of the `http` crate say no more than the variant does.
+impl std::fmt::Debug for HeaderMapError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (name, index) = match self {
+            Self::Name { index, .. } => ("Name", index),
+            Self::Value { index, .. } => ("Value", index),
+            Self::Capacity { index } => ("Capacity", index),
+            Self::Incomplete => return f.write_str("Incomplete"),
+        };
+        f.debug_struct(name).field("index", index).finish()
+    }
 }
 impl std::fmt::Display for HeaderMapError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -96,6 +107,7 @@ impl std::error::Error for HeaderMapError
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Name { source, .. } => Some(source),
@@ -104,6 +116,7 @@ where
         }
     }
 }
+impl straumr_base::QuotesNobody for HeaderMapError {}
 
 impl<'a> From<(&'a HeaderName, &'a HeaderValue)> for HeaderField<'a> {
     fn from((name, value): (&'a HeaderName, &'a HeaderValue)) -> Self {

@@ -10,4 +10,10 @@ straumr_base::described! {
         SocketPathTooLong = "Unix socket name is too long",
     }
 }
-impl std::error::Error for UnixPathError where Self: Send + Sync + 'static {}
+impl std::error::Error for UnixPathError
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for UnixPathError {}

@@ -131,7 +131,13 @@ impl core::fmt::Display for Error {
 }
 
 /// [`Error::Pem`] passes on what the [`PemError`] says and is no layer of its own.
-impl core::error::Error for Error where Self: Send + Sync + 'static {}
+impl core::error::Error for Error
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for Error {}
 
 impl From<PemError> for Error {
     fn from(error: PemError) -> Self {

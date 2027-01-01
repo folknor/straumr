@@ -87,10 +87,12 @@ impl core::error::Error for Marked
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         self.failure.source()
     }
 }
+impl straumr_base::QuotesNobody for Marked {}
 impl Failure {
     pub(super) fn at(self, role: UreqRole, stage: UreqStage) -> ureq::Error {
         ureq::Error::Other(Box::new(Marked {
@@ -245,13 +247,21 @@ impl fmt::Display for Failure {
 }
 impl fmt::Debug for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(self, f)
+        let (name, error) = match self {
+            Self::ServerName => return f.write_str("ServerName"),
+            Self::ZeroBuffer(buffer) => return f.debug_tuple("ZeroBuffer").field(buffer).finish(),
+            Self::Lookup(error) => ("Lookup", error),
+            Self::Dial(error) => ("Dial", error),
+            Self::Stream(error) => ("Stream", error),
+        };
+        f.debug_tuple(name).field(&Shown::new(error)).finish()
     }
 }
 impl core::error::Error for Failure
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self.tls() {
             Some(tls) => tls.source(),
@@ -259,6 +269,7 @@ where
         }
     }
 }
+impl straumr_base::QuotesNobody for Failure {}
 
 /// Which layer failed under a call of ureq with a [`TlsConnector`](crate::TlsConnector).
 ///
@@ -361,10 +372,10 @@ impl<'a> UreqFailure<'a> {
     }
 }
 
-/// An error that somebody else made may quote anything, so only its kind is shown.
+/// An error that somebody else made may quote anything, so it is shown by [`Shown`].
 impl fmt::Debug for UreqFailure<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let shown = |error| Shown::new(error, crate::known);
+        let shown = |error| Shown::new(error);
         match self {
             Self::Timeout(reason) => f.debug_tuple("Timeout").field(reason).finish(),
             Self::ZeroBuffer(buffer) => f.debug_tuple("ZeroBuffer").field(buffer).finish(),
@@ -543,6 +554,12 @@ mod tests {
             let error = ureq::Error::from(failure);
             let shown = format!("{error} {error:?} {:?}", UreqFailure::of(&error));
             assert!(!shown.contains("secret"), "{shown}");
+        }
+        // Nor is anybody of ours left out.
+        let ours = || io::Error::other(Error::BadRecordMac);
+        for failure in [Failure::Lookup, Failure::Dial, Failure::Stream].map(|of| of(ours())) {
+            let shown = format!("{:?}", ureq::Error::from(failure));
+            assert!(shown.contains("BadRecordMac"), "{shown}");
         }
         // One that only passes a TLS error on is no link of its own.
         let tls = Error::Entropy(straumr_crypto::rng::RngError::Entropy(

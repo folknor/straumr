@@ -961,3 +961,28 @@ fn web_driver_the_sixty_fourth_cause_still_names_the_stream() {
     assert!(!rig.outbox.is_behind(&io::Error::other(error)));
     rig.finish();
 }
+
+/// The reason is there for each of them, and nobody is quoted for it.
+#[test]
+fn every_failure_of_an_outbox_shows_its_reason() {
+    let quotes = std::io::Error::new(ErrorKind::BrokenPipe, "hunter2");
+    for (halt, shown) in [
+        (
+            Halt::Lost(quotes),
+            "Failure { source: Custom { kind: BrokenPipe, .. } }",
+        ),
+        (
+            Halt::Over(crate::Cancelled::Forced),
+            "Failure { source: Forced }",
+        ),
+        (
+            Halt::Budget(crate::time::Budget::Write),
+            "Failure { budget: Write }",
+        ),
+        (Halt::CalledBack, "Failure { called_back: true }"),
+    ] {
+        let told = super::Failure(Arc::new(halt)).told();
+        let text = format!("{:?}", straumr_base::Shown::new(&told));
+        assert!(text.contains(shown), "{text}");
+    }
+}

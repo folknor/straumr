@@ -59,7 +59,7 @@ impl core::fmt::Debug for LoadStop {
                 .finish(),
             Self::Resolve(source) => f
                 .debug_tuple("Resolve")
-                .field(&Shown::new(&**source, crate::known))
+                .field(&Shown::new(&**source))
                 .finish(),
             Self::Unreadable {
                 setting,
@@ -69,7 +69,7 @@ impl core::fmt::Debug for LoadStop {
                 .debug_struct("Unreadable")
                 .field("setting", setting)
                 .field("ordinal", ordinal)
-                .field("source", &Shown::new(&**source, crate::known))
+                .field("source", &Shown::new(&**source))
                 .finish(),
         }
     }
@@ -180,7 +180,7 @@ pub enum SkipReason {
 impl core::fmt::Debug for SkipReason {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let cause: &dyn core::fmt::Debug = match self {
-            Self::Io(cause) => &Shown::new(&**cause, crate::known),
+            Self::Io(cause) => &Shown::new(&**cause),
             Self::Pem(cause) => cause,
             Self::Refused(cause) => cause,
             _ => return f.write_str(self.name()),
@@ -225,6 +225,7 @@ impl core::error::Error for SkipReason
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Io(cause) => Some(&**cause),
@@ -234,6 +235,7 @@ where
         }
     }
 }
+impl straumr_base::QuotesNobody for SkipReason {}
 
 impl Skipped {
     /// Include the escaped path for a trusted destination.

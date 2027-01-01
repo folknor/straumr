@@ -25,7 +25,13 @@ impl std::fmt::Display for TransportFailure {
         })
     }
 }
-impl std::error::Error for TransportFailure where Self: Send + Sync + 'static {}
+impl std::error::Error for TransportFailure
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for TransportFailure {}
 
 mod endpoint;
 mod negotiation;
@@ -486,7 +492,7 @@ mod policy_tests {
                 e.get_ref().unwrap().downcast_ref::<TransportFailure>(),
                 Some(&TransportFailure::UnexpectedAlpn)
             );
-            assert!(format!("{:?}", crate::SafeDebug(&e)).contains("UnexpectedAlpn"));
+            assert!(format!("{:?}", straumr_base::Shown::new(&e)).contains("UnexpectedAlpn"));
         }
         assert!(settled(Protocol::Http1, Some(b"h2")).is_err());
     }

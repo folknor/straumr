@@ -257,7 +257,10 @@ pub struct SetupError {
 }
 impl std::fmt::Debug for SetupError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        straumr_base::Shown::new(self, crate::known).fmt(f)
+        f.debug_struct("SetupError")
+            .field("stage", &self.stage)
+            .field("source", &straumr_base::Shown::new(&self.cause))
+            .finish()
     }
 }
 impl std::fmt::Display for SetupError {
@@ -269,10 +272,12 @@ impl std::error::Error for SetupError
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(&self.cause)
     }
 }
+impl straumr_base::QuotesNobody for SetupError {}
 impl Stage {
     pub fn check<T>(self, result: io::Result<T>) -> io::Result<T> {
         result.map_err(|cause| io::Error::new(cause.kind(), SetupError { stage: self, cause }))
@@ -289,7 +294,7 @@ fn setup_shows_the_stage_and_only_known_causes() {
     let error = setup(io::Error::other("foreign text"));
     for text in [
         format!("{error:?}"),
-        format!("{:?}", straumr_base::Shown::new(&error, crate::known)),
+        format!("{:?}", straumr_base::Shown::new(&error)),
     ] {
         assert!(text.contains("stage: Set(Linger)"), "{text}");
         assert!(text.contains("Other"), "{text}");

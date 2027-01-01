@@ -55,21 +55,27 @@ impl fmt::Display for LookupError {
 }
 impl fmt::Debug for LookupError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{self}")?;
-        if let Some(e) = self.io() {
-            write!(f, " ({:?})", e.kind())?;
-        }
-        Ok(())
+        let (name, error) = match self {
+            Self::Missing(e) => ("Missing", e),
+            Self::Unknown(e) => ("Unknown", e),
+            Self::Local(e) => ("Local", e),
+            Self::TooMany => return f.write_str("TooMany"),
+        };
+        f.debug_tuple(name)
+            .field(&straumr_base::Shown::new(error))
+            .finish()
     }
 }
 impl std::error::Error for LookupError
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(self.io()?)
     }
 }
+impl straumr_base::QuotesNobody for LookupError {}
 
 type Found = Result<Vec<SocketAddr>, LookupError>;
 
@@ -120,10 +126,22 @@ fn windows_error(error: io::Error) -> LookupError {
 
 /// The Unix resolver code and, for EAI_SYSTEM or a resource shortage, the OS error.
 #[cfg(unix)]
-#[derive(Debug)]
 pub struct ResolverFailure {
     pub code: i32,
     pub system: Option<io::Error>,
+}
+#[cfg(unix)]
+impl fmt::Debug for ResolverFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let system = self.system.as_ref();
+        f.debug_struct("ResolverFailure")
+            .field("code", &self.code)
+            .field(
+                "system",
+                &system.map(|error| straumr_base::Shown::new(error)),
+            )
+            .finish()
+    }
 }
 #[cfg(unix)]
 impl fmt::Display for ResolverFailure {
@@ -136,10 +154,13 @@ impl std::error::Error for ResolverFailure
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(self.system.as_ref()?)
     }
 }
+#[cfg(unix)]
+impl straumr_base::QuotesNobody for ResolverFailure {}
 
 #[cfg(unix)]
 #[allow(unsafe_code)]

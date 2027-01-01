@@ -248,7 +248,13 @@ impl core::fmt::Display for InvalidOidArcs {
     }
 }
 
-impl core::error::Error for InvalidOidArcs where Self: Send + Sync + 'static {}
+impl core::error::Error for InvalidOidArcs
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for InvalidOidArcs {}
 
 /// The [`Oid`](crate::der::Oid) with these arcs, as a constant.
 ///

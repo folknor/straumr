@@ -20,7 +20,13 @@ impl core::fmt::Display for EmptyRoots {
         f.write_str("there is no root certificate to trust a peer by")
     }
 }
-impl core::error::Error for EmptyRoots where Self: Send + Sync + 'static {}
+impl core::error::Error for EmptyRoots
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for EmptyRoots {}
 
 /// How a client decides whether a server is the one it asked for.
 ///

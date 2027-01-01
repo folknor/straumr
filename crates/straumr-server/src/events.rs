@@ -17,7 +17,7 @@ pub use crate::model::ServerWaitsFor as WaitsFor;
 use crate::streaming::Reports;
 use crate::{
     BodyError, Peer, Phase,
-    failure::{Failed, FailureCause, shown},
+    failure::{Failed, FailureCause},
 };
 #[cfg(feature = "web")]
 use std::sync::atomic::AtomicUsize;
@@ -53,7 +53,7 @@ impl ServeFailure {
 impl fmt::Debug for ServeFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ServeFailure")
-            .field("error", &shown(&self.error))
+            .field("error", &straumr_base::Shown::new(&self.error))
             .field("drain", &self.drain)
             .finish()
     }
@@ -69,10 +69,12 @@ impl std::error::Error for ServeFailure
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(&self.error)
     }
 }
+impl straumr_base::QuotesNobody for ServeFailure {}
 
 /// Identity assigned by an accept loop. A caller driving its own stream can
 /// supply a fresh [`crate::ConnectionId::next`] or leave the identity absent.
@@ -320,12 +322,12 @@ impl fmt::Debug for ListenerEvent {
             Self::AcceptFailed { listener, error } => f
                 .debug_struct("AcceptFailed")
                 .field("listener", listener)
-                .field("error", &shown(&**error))
+                .field("error", &straumr_base::Shown::new(&**error))
                 .finish(),
             Self::AcceptRetry { listener, error } => f
                 .debug_struct("AcceptRetry")
                 .field("listener", listener)
-                .field("error", &shown(error))
+                .field("error", &straumr_base::Shown::new(error))
                 .finish(),
             Self::Failure {
                 stream,
@@ -339,7 +341,7 @@ impl fmt::Debug for ListenerEvent {
                 .field("info", info)
                 .field("phase", phase)
                 .field("cause", cause)
-                .field("error", &shown(error))
+                .field("error", &straumr_base::Shown::new(error))
                 .finish(),
             Self::Panicked {
                 stream,
@@ -389,7 +391,7 @@ impl fmt::Debug for ListenerEvent {
             Self::PollWaitFailed { waits_for, error } => f
                 .debug_struct("PollWaitFailed")
                 .field("waits_for", waits_for)
-                .field("error", &shown(error))
+                .field("error", &straumr_base::Shown::new(error))
                 .finish(),
             Self::PollWaitFatal { kind } => {
                 f.debug_struct("PollWaitFatal").field("kind", kind).finish()
@@ -398,13 +400,13 @@ impl fmt::Debug for ListenerEvent {
             Self::PollRegistrationFailed { key, error } => f
                 .debug_struct("PollRegistrationFailed")
                 .field("key", key)
-                .field("error", &shown(error))
+                .field("error", &straumr_base::Shown::new(error))
                 .finish(),
             #[cfg(feature = "web")]
             Self::PollRemovalFailed { key, error } => f
                 .debug_struct("PollRemovalFailed")
                 .field("key", key)
-                .field("error", &shown(error))
+                .field("error", &straumr_base::Shown::new(error))
                 .finish(),
             Self::Evicted { ids } => f.debug_struct("Evicted").field("ids", ids).finish(),
             Self::Stopping { forced } => {

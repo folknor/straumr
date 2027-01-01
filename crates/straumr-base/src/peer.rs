@@ -80,7 +80,13 @@ impl fmt::Debug for SaidByPeer {
     }
 }
 
-impl Error for SaidByPeer where Self: Send + Sync + 'static {}
+impl Error for SaidByPeer
+where
+    Self: Send + Sync + 'static,
+{
+    crate::quotes_nobody!();
+}
+impl crate::QuotesNobody for SaidByPeer {}
 
 #[cfg(test)]
 mod tests {

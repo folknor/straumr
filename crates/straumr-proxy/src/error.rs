@@ -1,6 +1,6 @@
 use crate::SocksReply;
 use std::{fmt, io, sync::Arc};
-use straumr_dial::{SafeDebug, TlsPeer, socket::DialError};
+use straumr_dial::{TlsPeer, socket::DialError};
 use straumr_host::tcp::exhausted;
 use straumr_http_core::{HttpRule, InvalidLimit, UsageError};
 
@@ -278,10 +278,10 @@ impl fmt::Debug for LookupError {
                 .finish(),
             Self::KdeSettings { root, cause } => one(f, "KdeSettings", &(root, cause)),
             Self::MacOsSettings(why) => one(f, "MacOsSettings", why),
-            Self::SystemRead(e) => one(f, "SystemRead", e),
-            Self::SettingsThread(e) => one(f, "SettingsThread", &SafeDebug(e)),
+            Self::SystemRead(e) => one(f, "SystemRead", &straumr_base::Shown::new(&**e)),
+            Self::SettingsThread(e) => one(f, "SettingsThread", &straumr_base::Shown::new(e)),
             Self::WinHttpSettings(code) => one(f, "WinHttpSettings", code),
-            Self::Io(e) => one(f, "Io", &SafeDebug(e)),
+            Self::Io(e) => one(f, "Io", &straumr_base::Shown::new(e)),
             Self::LookupCapacity => f.write_str("LookupCapacity"),
             Self::NamedSearch => f.write_str("NamedSearch"),
             Self::Script(what) => one(f, "Script", what),
@@ -359,6 +359,7 @@ impl std::error::Error for LookupError
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::InvalidConnect(error) => Some(error),
@@ -379,6 +380,7 @@ where
         }
     }
 }
+impl straumr_base::QuotesNobody for LookupError {}
 impl LookupError {
     /// What failed, whether or not it was read for several lookups at once. Every classification
     /// goes by this, or the same failure would be another one through the shared read.
@@ -455,8 +457,8 @@ impl LookupError {
     }
 }
 
-/// Negotiating a tunnel or authenticating a forwarded request. Foreign
-/// causes stay opaque in Debug and Display.
+/// Negotiating a tunnel or authenticating a forwarded request. `Display` has nothing of a
+/// cause, and `Debug` shows it if its type is `straumr_base::QuotesNobody`.
 #[non_exhaustive]
 pub enum HandshakeError {
     /// A setting, a target or a credential that cannot be used.
@@ -547,7 +549,7 @@ impl fmt::Debug for HandshakeError {
                 .debug_struct("DigestRenewalExhausted")
                 .field("remembered", remembered)
                 .finish(),
-            Self::Io(e) => one(f, "Io", &SafeDebug(e)),
+            Self::Io(e) => one(f, "Io", &straumr_base::Shown::new(e)),
             Self::AuthenticationRequired => f.write_str("AuthenticationRequired"),
             Self::Entropy(e) => one(f, "Entropy", e),
             Self::HeaderRejected => f.write_str("HeaderRejected"),
@@ -556,8 +558,10 @@ impl fmt::Debug for HandshakeError {
                 .debug_struct("AuthenticationRejected")
                 .field("remembered", remembered)
                 .finish(),
-            Self::LoginDenied { .. } => f.write_str("LoginDenied(..)"),
-            Self::LoginProvider(_) => f.write_str("LoginProvider(..)"),
+            Self::LoginDenied { cause, .. } => {
+                one(f, "LoginDenied", &straumr_base::Shown::new(&**cause))
+            }
+            Self::LoginProvider(e) => one(f, "LoginProvider", &straumr_base::Shown::new(&**e)),
             Self::DigestCountExhausted => f.write_str("DigestCountExhausted"),
             Self::LoginCapacity => f.write_str("LoginCapacity"),
             Self::Refused { status } => f.debug_struct("Refused").field("status", status).finish(),
@@ -615,6 +619,7 @@ impl std::error::Error for HandshakeError
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::InvalidConnect(error) => Some(error),
@@ -641,6 +646,7 @@ where
         }
     }
 }
+impl straumr_base::QuotesNobody for HandshakeError {}
 impl From<HandshakeError> for io::Error {
     fn from(e: HandshakeError) -> Self {
         Self::new(e.io_kind(), e)
@@ -706,7 +712,7 @@ impl fmt::Debug for RouteError {
                 .field("source", source)
                 .finish(),
             Self::BlockingStream => f.write_str("BlockingStream"),
-            Self::BlockingSetup(e) => one(f, "BlockingSetup", &SafeDebug(e)),
+            Self::BlockingSetup(e) => one(f, "BlockingSetup", &straumr_base::Shown::new(e)),
             Self::Timeout { step, limit, .. } => f
                 .debug_struct("Timeout")
                 .field("step", step)
@@ -715,7 +721,7 @@ impl fmt::Debug for RouteError {
             Self::ProxyTlsSetup(e) => one(f, "ProxyTlsSetup", e),
             Self::ProxyTls { source, fault } => f
                 .debug_struct("ProxyTls")
-                .field("source", &SafeDebug(source))
+                .field("source", &straumr_base::Shown::new(source))
                 .field("fault", fault)
                 .finish(),
             Self::Handshake(error) => one(f, "Handshake", error),
@@ -752,6 +758,7 @@ impl std::error::Error for RouteError
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Dial { source, .. } => Some(source.error()),
@@ -762,6 +769,7 @@ where
         }
     }
 }
+impl straumr_base::QuotesNobody for RouteError {}
 impl RouteError {
     pub(crate) fn io_kind(&self) -> io::ErrorKind {
         match self {

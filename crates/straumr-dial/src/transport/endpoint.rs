@@ -39,7 +39,13 @@ impl std::fmt::Display for InvalidOrigin {
         write!(f, "invalid HTTP origin ({self:?})")
     }
 }
-impl std::error::Error for InvalidOrigin where Self: Send + Sync + 'static {}
+impl std::error::Error for InvalidOrigin
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for InvalidOrigin {}
 
 impl OriginHost {
     /// Build the connector's URL from an HTTP scheme, an authority and a path with

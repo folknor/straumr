@@ -199,7 +199,13 @@ impl std::fmt::Display for ReservedHeader {
     }
 }
 
-impl std::error::Error for ReservedHeader where Self: Send + Sync + 'static {}
+impl std::error::Error for ReservedHeader
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for ReservedHeader {}
 
 /// Whether a TRACE must not have this field, since the answer repeats it
 /// (RFC 9110 section 9.3.8): one that is marked `sensitive`, or whose name says

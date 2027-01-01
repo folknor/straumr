@@ -6,7 +6,7 @@ use std::{
     sync::Arc,
     task::{Context, Poll},
 };
-use straumr_base::{Known, Shown};
+use straumr_base::Shown;
 
 /// Report a failure of an operation that cannot be repeated. Preserve
 /// TimedOut so callers can diagnose the timeout. Use [`over`] when even a
@@ -178,7 +178,9 @@ impl fmt::Display for Concluded {
 
 impl fmt::Debug for Concluded {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        Shown::new(self, known).fmt(f)
+        f.debug_struct("Concluded")
+            .field("source", &Shown::new(&self.0))
+            .finish()
     }
 }
 
@@ -186,10 +188,12 @@ impl Error for Concluded
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         Some(&self.0)
     }
 }
+impl straumr_base::QuotesNobody for Concluded {}
 
 pub(crate) fn is<T: Error + 'static>(error: &io::Error) -> bool {
     error
@@ -205,7 +209,9 @@ impl fmt::Display for Over {
 
 impl fmt::Debug for Over {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        Shown::new(self, known).fmt(f)
+        f.debug_struct("Over")
+            .field("source", &Shown::new(&*self.0))
+            .finish()
     }
 }
 
@@ -213,27 +219,12 @@ impl Error for Over
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         Some(&*self.0)
     }
 }
-
-/// The errors of this crate, for the [`Shown`] of those above it.
-#[doc(hidden)]
-pub fn known<'a>(error: &'a (dyn Error + 'static)) -> Option<Known<'a>> {
-    if let Some(Over(source, _)) = error.downcast_ref() {
-        return Some(Known::Around("Over", source));
-    }
-    if let Some(Concluded(source)) = error.downcast_ref() {
-        return Some(Known::Around("Concluded", source));
-    }
-    #[cfg(feature = "socket")]
-    if let Some(setup) = error.downcast_ref::<crate::sockets::SetupError>() {
-        return Some(Known::At("SetupError", &setup.stage, &setup.cause));
-    }
-    straumr_base::plain!(error; Deferred, News, NoRoom, Nothing, Recalled)
-        .or_else(|| straumr_base::known(error))
-}
+impl straumr_base::QuotesNobody for Over {}
 
 /// Replacement kind when a timeout ends a stream for good. The wrapper
 /// retains the cause, which may have its own transport-specific payload.
@@ -322,7 +313,13 @@ impl fmt::Debug for NoRoom {
     }
 }
 
-impl std::error::Error for NoRoom where Self: Send + Sync + 'static {}
+impl std::error::Error for NoRoom
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for NoRoom {}
 
 /// The payload of a read that a bound has ended.
 #[derive(Debug)]
@@ -334,7 +331,13 @@ impl fmt::Display for Nothing {
     }
 }
 
-impl std::error::Error for Nothing where Self: Send + Sync + 'static {}
+impl std::error::Error for Nothing
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for Nothing {}
 
 pub(crate) fn nothing(mark: Option<Mark>) -> io::Error {
     match mark {
@@ -353,7 +356,13 @@ impl fmt::Display for News {
     }
 }
 
-impl std::error::Error for News where Self: Send + Sync + 'static {}
+impl std::error::Error for News
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for News {}
 
 pub(crate) fn news(mark: Option<Mark>) -> io::Error {
     io::Error::new(ErrorKind::WouldBlock, News(mark))
@@ -368,7 +377,13 @@ impl fmt::Display for Deferred {
     }
 }
 
-impl std::error::Error for Deferred where Self: Send + Sync + 'static {}
+impl std::error::Error for Deferred
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for Deferred {}
 
 /// A bounded series of attempts ended without establishing readiness.
 /// Return control to the caller. It can resume the operation on a later
@@ -395,7 +410,13 @@ impl fmt::Display for Recalled {
     }
 }
 
-impl std::error::Error for Recalled where Self: Send + Sync + 'static {}
+impl std::error::Error for Recalled
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for Recalled {}
 
 /// The [`TimedOut`](ErrorKind::TimedOut) of a read that a transport ends early for a reason of
 /// its own, such as a server that stops. The stream is as usable as before, and the call can be
@@ -464,10 +485,7 @@ mod tests {
     fn a_payload_of_the_timeout_is_not_shown() {
         let shown = |error| {
             let over = over(error);
-            (
-                format!("{:?}", Shown::new(&over, known)),
-                format!("{over:?}"),
-            )
+            (format!("{:?}", Shown::new(&over)), format!("{over:?}"))
         };
         let (rule, own) = shown(ErrorKind::TimedOut.into());
         assert_eq!(rule, own);

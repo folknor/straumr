@@ -5,7 +5,7 @@ mod timers;
 struct WaiterId(u64);
 
 use super::Reply;
-use crate::{failure::shown, locks::TurnsLock, time::Deadline};
+use crate::{locks::TurnsLock, time::Deadline};
 use futures_lite::future::block_on;
 use std::{
     collections::BTreeMap,
@@ -470,7 +470,10 @@ impl fmt::Debug for NoPlace {
             Self::Full => f.write_str("Full"),
             Self::TimedOut => f.write_str("TimedOut"),
             Self::TimerStopped => f.write_str("TimerStopped"),
-            Self::NoThread(error) => f.debug_tuple("NoThread").field(&shown(error)).finish(),
+            Self::NoThread(error) => f
+                .debug_tuple("NoThread")
+                .field(&straumr_base::Shown::new(error))
+                .finish(),
         }
     }
 }
@@ -488,6 +491,7 @@ impl std::error::Error for NoPlace
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::NoThread(error) => Some(&**error),
@@ -495,6 +499,7 @@ where
         }
     }
 }
+impl straumr_base::QuotesNobody for NoPlace {}
 impl From<NoPlace> for io::Error {
     fn from(error: NoPlace) -> Self {
         let kind = match &error {

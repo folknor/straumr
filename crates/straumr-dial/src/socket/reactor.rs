@@ -17,7 +17,13 @@ impl std::fmt::Display for SharedSocket {
         f.write_str("the socket is shared")
     }
 }
-impl std::error::Error for SharedSocket where Self: Send + Sync + 'static {}
+impl std::error::Error for SharedSocket
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for SharedSocket {}
 
 /// Sees to it that the reactor learns of a wait for a socket.
 ///

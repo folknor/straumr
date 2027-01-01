@@ -318,8 +318,8 @@ fn a_kept_error_is_recognised_the_same_whoever_holds_it() {
             assert!(reset(&error).is_none_or(|cause: ResetCause| cause == cancel));
             assert_eq!(FailureCause::wire(&error), FailureCause::wire(&make()));
             assert_eq!(
-                format!("{:?}", shown(&error)),
-                format!("{:?}", shown(&make()))
+                format!("{:?}", straumr_base::Shown::new(&error)),
+                format!("{:?}", straumr_base::Shown::new(&make()))
             );
             assert_eq!(
                 BodyError::of(&error).is_some(),
@@ -336,7 +336,9 @@ fn a_kept_error_is_recognised_the_same_whoever_holds_it() {
     let cancelled = FailureCause::wire(&io::Error::other(cancel));
     let left = Cancelled::PeerReset(straumr_http_core::h2::ErrorCode::CANCEL);
     assert_eq!(cancelled, FailureCause::Cancelled(left));
-    assert!(format!("{:?}", shown(&io::Error::other(cancel))).contains("CANCEL"));
+    assert!(
+        format!("{:?}", straumr_base::Shown::new(&io::Error::other(cancel))).contains("CANCEL")
+    );
 
     let kept = Kept::new(io::Error::new(io::ErrorKind::WouldBlock, Foreign));
     let told = kept.told();
@@ -383,7 +385,10 @@ fn what_is_copied_is_the_payload_on_both_sides() {
             let payload = side.get_ref().unwrap();
             assert!(payload.is::<T>(), "{text}: {side:?}");
             assert_eq!(format!("{payload:?}"), text);
-            assert!(format!("{:?}", shown(&side)).contains(&text), "{text}");
+            assert!(
+                format!("{:?}", straumr_base::Shown::new(&side)).contains(&text),
+                "{text}"
+            );
         }
     }
     check(BodyError::TooLarge);
@@ -420,7 +425,7 @@ fn what_cannot_be_copied_is_the_cause_and_shown() {
     let [told, reported] = both_sides(whole());
     let [again, _] = both_sides(told);
     for side in [reported, again] {
-        assert!(format!("{:?}", shown(&side)).contains("ListenerError"));
+        assert!(format!("{:?}", straumr_base::Shown::new(&side)).contains("ListenerError"));
         let kept = side.get_ref().unwrap();
         assert!(kept.is::<Kept>());
         let original = kept.source().unwrap().downcast_ref::<io::Error>().unwrap();

@@ -185,10 +185,12 @@ impl core::error::Error for CertificateError
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         self.detail.reason().source()
     }
 }
+impl straumr_base::QuotesNobody for CertificateError {}
 
 /// What a [`CertificateVerifier`](super::CertificateVerifier) answers if it
 /// does not accept. Either ends the handshake.
@@ -279,6 +281,7 @@ impl core::error::Error for VerifierError
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Refused(refusal) => refusal.source(),
@@ -286,6 +289,7 @@ where
         }
     }
 }
+impl straumr_base::QuotesNobody for VerifierError {}
 
 /// A certificate verifier that could not check, and why.
 ///
@@ -343,7 +347,7 @@ impl core::fmt::Debug for VerifierUnavailable {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let mut out = f.debug_struct("VerifierUnavailable");
         match &self.0 {
-            Why::Failed(cause) => out.field("cause", &Shown::new(&**cause, crate::known)),
+            Why::Failed(cause) => out.field("cause", &Shown::new(&**cause)),
             Why::Answered(refusal) => out.field("answer", refusal),
         };
         out.finish()
@@ -365,6 +369,7 @@ impl core::error::Error for VerifierUnavailable
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match &self.0 {
             Why::Failed(cause) => Some(&**cause),
@@ -372,12 +377,13 @@ where
         }
     }
 }
+impl straumr_base::QuotesNobody for VerifierUnavailable {}
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{tls::OcspCheckError, x509::CrlError};
-    use alloc::{format, vec::Vec};
+    use alloc::{format, string::ToString as _, vec::Vec};
     use core::error::Error as _;
     use straumr_pki::OcspRefusal;
 
@@ -532,6 +538,37 @@ mod tests {
             for (i, line) in said.iter().enumerate() {
                 assert!(!said[..i].iter().any(|s| s.contains(line)), "{said:?}");
             }
+        }
+    }
+
+    #[test]
+    fn configuration_and_verification_errors_keep_their_reasons() {
+        use crate::{signature_registry::UnknownAlgorithm, tls, x509};
+        use straumr_base::OperatorError;
+
+        let name = tls::ReferenceNameError::InvalidDns;
+        let config = tls::ConfigError::InvalidServerName(name);
+        let line = OperatorError::new(&config).to_string();
+        assert!(line.ends_with(": InvalidDns"), "{line}");
+
+        let errors: [&dyn core::error::Error; 12] = [
+            &tls::NotSigningKey,
+            &tls::ManualSigner,
+            &tls::LocalKeyRequired,
+            &tls::IdentityError::KeyMismatch,
+            &tls::EmptyRoots,
+            &crate::model::TlsWorkerFailure::Lost,
+            &UnknownAlgorithm,
+            &tls::KeyLogRefusal::Owner,
+            &tls::CrlStore::new().add_all_pem("").err().unwrap(),
+            &tls::CrlRefreshError::Count {
+                index: crate::tls::CrlInputIndex(3),
+            },
+            &x509::Unverified::Unchecked(x509::Error::UnsupportedAlgorithm),
+            &x509::IssueError::Invalid(x509::Error::KeyMismatch),
+        ];
+        for error in errors {
+            assert_eq!(format!("{:?}", Shown::new(error)), format!("{error:?}"));
         }
     }
 }

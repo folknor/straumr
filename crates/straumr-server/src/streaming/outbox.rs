@@ -46,7 +46,6 @@ use crate::{
     Cancelled,
     blocking::endpoint::{Endpoint, PACE, SAMPLE},
     exchange::BLOCK,
-    failure::shown,
     locks::OutboxLock,
     threads::Job,
     time::{Budget, Deadline, Halt, Transfer},
@@ -663,7 +662,14 @@ pub(crate) struct Failure(pub(crate) Arc<Halt>);
 
 impl fmt::Debug for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        shown(self).fmt(f)
+        let mut out = f.debug_struct("Failure");
+        match &*self.0 {
+            Halt::Lost(e) => out.field("source", &straumr_base::Shown::new(e)),
+            Halt::Over(reason) => out.field("source", reason),
+            Halt::Budget(budget) => out.field("budget", budget),
+            Halt::CalledBack => out.field("called_back", &true),
+        }
+        .finish()
     }
 }
 impl fmt::Display for Failure {
@@ -675,6 +681,7 @@ impl Error for Failure
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match &*self.0 {
             Halt::Lost(e) => Some(e),
@@ -683,6 +690,7 @@ where
         }
     }
 }
+impl straumr_base::QuotesNobody for Failure {}
 
 impl Failure {
     fn error(&self) -> Halt {

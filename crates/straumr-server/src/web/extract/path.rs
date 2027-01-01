@@ -113,7 +113,13 @@ impl fmt::Display for Error {
         f.write_str("the path is not the expected one")
     }
 }
-impl std::error::Error for Error where Self: Send + Sync + 'static {}
+impl std::error::Error for Error
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for Error {}
 impl de::Error for Error {
     fn custom<T: fmt::Display>(_: T) -> Self {
         Self::Content

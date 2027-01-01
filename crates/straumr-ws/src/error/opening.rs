@@ -116,7 +116,13 @@ impl fmt::Display for RequestRefusal {
 
 /// `HttpHead` prints the rule itself, so it is no source as well: whoever prints
 /// the whole chain would read it twice.
-impl core::error::Error for RequestRefusal where Self: Send + Sync + 'static {}
+impl core::error::Error for RequestRefusal
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for RequestRefusal {}
 
 impl RequestRefusal {
     /// HTTP parse and limit errors carry the status chosen by the HTTP layer.
@@ -233,7 +239,13 @@ impl fmt::Display for ResponseRejected {
 }
 
 /// As for [`RequestRefusal`], the rule in `HttpHead` is the message, not a source.
-impl core::error::Error for ResponseRejected where Self: Send + Sync + 'static {}
+impl core::error::Error for ResponseRejected
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for ResponseRejected {}
 
 /// Invalid handshake options or response writer arguments.
 #[non_exhaustive]
@@ -315,7 +327,13 @@ impl fmt::Display for ConfigError {
     }
 }
 
-impl core::error::Error for ConfigError where Self: Send + Sync + 'static {}
+impl core::error::Error for ConfigError
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for ConfigError {}
 
 /// Why a WebSocket URL could not be used.
 #[non_exhaustive]
@@ -370,11 +388,17 @@ impl fmt::Display for UrlError {
     }
 }
 
-impl core::error::Error for UrlError where Self: Send + Sync + 'static {}
+impl core::error::Error for UrlError
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for UrlError {}
 
 /// An incremental reader needs a growing buffer. Only a rejected head
 /// carries a request refusal or a response verification failure.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HeadReadError<E> {
     /// This acceptor has already produced its connection.
     Accepted,
@@ -383,6 +407,21 @@ pub enum HeadReadError<E> {
     /// The handshake failed.
     Rejected(E),
 }
+
+/// It can hold an error of anybody's, which is shown by its own promise.
+impl<E: core::error::Error + 'static> fmt::Debug for HeadReadError<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Accepted => f.write_str("Accepted"),
+            Self::BufferShrank => f.write_str("BufferShrank"),
+            Self::Rejected(e) => f
+                .debug_tuple("Rejected")
+                .field(&straumr_base::Shown::new(e))
+                .finish(),
+        }
+    }
+}
+impl<E: core::error::Error + 'static> straumr_base::QuotesNobody for HeadReadError<E> {}
 
 impl<E> fmt::Display for HeadReadError<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -399,6 +438,7 @@ impl<E> fmt::Display for HeadReadError<E> {
 // bounds proved: below. In a `where` clause they would take the impl away from an `E`
 // without them, and from every `E` if a variant came to lack them.
 impl<E: core::error::Error + 'static> core::error::Error for HeadReadError<E> {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Rejected(e) => Some(e),

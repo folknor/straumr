@@ -1,29 +1,6 @@
 //! HTTP rules and errors reported by parsers and writers.
-#[cfg(feature = "h2")]
-use crate::h2::{
-    FrameError,
-    conn::{ConnError, Malformed, PeerGoAway, Rejection, ResetCause, SendError, StreamError},
-    hpack::HpackError,
-};
-use crate::{HeaderMapError, InvalidLimit, LimitKind, OverLimit, fields::ReservedHeader};
+use crate::{LimitKind, OverLimit};
 use std::{error::Error, fmt};
-use straumr_base::Known;
-
-/// The errors of this crate, for the [`Shown`](straumr_base::Shown) of those above it. All that
-/// is in them is numbers and names of our own.
-#[doc(hidden)]
-pub fn known<'a>(error: &'a (dyn Error + 'static)) -> Option<Known<'a>> {
-    #[cfg(feature = "h2")]
-    if let Some(known) = straumr_base::plain!(error;
-        ConnError, Malformed, PeerGoAway, Rejection, ResetCause, SendError, StreamError,
-        FrameError, HpackError,
-    ) {
-        return Some(known);
-    }
-    straumr_base::plain!(error;
-        HttpRule, OverLimit, ParseError, FieldRule, UsageError, ReservedHeader, HeaderMapError, InvalidLimit,
-    )
-}
 
 /// A violated HTTP rule or resource limit, independent of who supplied
 /// the message. On a connection parse failure, close the connection.
@@ -244,7 +221,13 @@ impl fmt::Display for HttpRule {
         }
     }
 }
-impl std::error::Error for HttpRule where Self: Send + Sync + 'static {}
+impl std::error::Error for HttpRule
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for HttpRule {}
 
 /// Why [`parse_request_head`](crate::parse_request_head) or `parse_response_head`
 /// gives no head.
@@ -284,7 +267,13 @@ impl fmt::Display for ParseError {
         }
     }
 }
-impl std::error::Error for ParseError where Self: Send + Sync + 'static {}
+impl std::error::Error for ParseError
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for ParseError {}
 impl From<ParseError> for std::io::Error {
     fn from(error: ParseError) -> Self {
         match error {
@@ -359,10 +348,12 @@ impl Error for FieldFailure
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         Some(&self.cause)
     }
 }
+impl straumr_base::QuotesNobody for FieldFailure {}
 
 /// A violation in one field. The caller assigning a section supplies its index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -401,7 +392,13 @@ impl fmt::Display for FieldRule {
         })
     }
 }
-impl Error for FieldRule where Self: Send + Sync + 'static {}
+impl Error for FieldRule
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for FieldRule {}
 /// A rejected local operation or invalid outgoing message.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -537,6 +534,7 @@ impl Error for UsageError
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::InvalidRequest(rule) => Some(rule),
@@ -545,6 +543,7 @@ where
         }
     }
 }
+impl straumr_base::QuotesNobody for UsageError {}
 
 impl From<UsageError> for std::io::Error {
     fn from(error: UsageError) -> Self {

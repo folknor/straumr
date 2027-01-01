@@ -73,10 +73,12 @@ impl std::error::Error for InvalidSetting
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         self.limit().map(|why| why as _)
     }
 }
+impl straumr_base::QuotesNobody for InvalidSetting {}
 
 reasons! {
     /// How the body of a request missed its declared length: a source of
@@ -138,7 +140,13 @@ impl fmt::Display for TextError {
         write!(f, "the text is not UTF-8 after {} bytes", self.valid_up_to)
     }
 }
-impl std::error::Error for TextError where Self: Send + Sync + 'static {}
+impl std::error::Error for TextError
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for TextError {}
 impl fmt::Display for DecodeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -157,7 +165,13 @@ impl fmt::Display for DecodeError {
         }
     }
 }
-impl std::error::Error for DecodeError where Self: Send + Sync + 'static {}
+impl std::error::Error for DecodeError
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for DecodeError {}
 
 /// Where and how the JSON of a response is not what was asked for: the source of
 /// [`ErrorKind::Json`](crate::ErrorKind::Json). It has none of the text.
@@ -215,4 +229,10 @@ impl fmt::Display for InvalidJson {
         write!(f, "{fault}, at line {} column {}", self.line, self.column)
     }
 }
-impl std::error::Error for InvalidJson where Self: Send + Sync + 'static {}
+impl std::error::Error for InvalidJson
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for InvalidJson {}

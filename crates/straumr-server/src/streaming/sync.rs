@@ -11,7 +11,6 @@ use crate::locks::BlockLock;
 use crate::{
     Phase,
     events::Owing,
-    failure::shown,
     streaming::reports::{Reading, Writing},
     threads::{Reserved, Threads},
 };
@@ -238,7 +237,10 @@ impl std::fmt::Debug for NoWorker {
         match self {
             Self::Full => f.write_str("Full"),
             Self::NoResult => f.write_str("NoResult"),
-            Self::NoThread(error) => f.debug_tuple("NoThread").field(&shown(error)).finish(),
+            Self::NoThread(error) => f
+                .debug_tuple("NoThread")
+                .field(&straumr_base::Shown::new(error))
+                .finish(),
         }
     }
 }
@@ -255,6 +257,7 @@ impl std::error::Error for NoWorker
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Full | Self::NoResult => None,
@@ -262,6 +265,7 @@ where
         }
     }
 }
+impl straumr_base::QuotesNobody for NoWorker {}
 impl From<NoWorker> for io::Error {
     fn from(error: NoWorker) -> Self {
         let kind = match &error {

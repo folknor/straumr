@@ -103,7 +103,13 @@ impl core::fmt::Display for WrongUpgradeState {
     }
 }
 
-impl std::error::Error for WrongUpgradeState where Self: Send + Sync + 'static {}
+impl std::error::Error for WrongUpgradeState
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for WrongUpgradeState {}
 
 impl Upgrade {
     /// The subprotocol authorized by the policy and written into this response.

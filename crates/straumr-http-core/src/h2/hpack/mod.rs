@@ -158,7 +158,13 @@ impl fmt::Display for HpackError {
     }
 }
 
-impl std::error::Error for HpackError where Self: Send + Sync + 'static {}
+impl std::error::Error for HpackError
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for HpackError {}
 
 /// A decoded field section, with a budget on its size.
 ///

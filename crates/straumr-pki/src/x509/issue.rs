@@ -114,6 +114,7 @@ impl core::error::Error for IssueError
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Invalid(e) => Some(e),
@@ -124,6 +125,7 @@ where
         }
     }
 }
+impl straumr_base::QuotesNobody for IssueError {}
 
 /// A signing identity. Construction proves a key match, not trust. Each
 /// operation checks the particular authority it requires.

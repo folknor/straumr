@@ -12,11 +12,8 @@ extern crate alloc;
 #[cfg_attr(test, macro_use(vec, format))]
 extern crate std;
 use straumr_pki::x509;
-mod known;
 #[cfg(any(feature = "tokio", feature = "futures-io"))]
 mod locks;
-#[doc(hidden)]
-pub use known::known;
 pub mod signature_registry;
 pub use straumr_base::WithCauses;
 /// The sources of randomness, for those that a configuration takes and a signer is given.

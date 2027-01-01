@@ -6,7 +6,7 @@ use alloc::sync::Arc;
 use core::fmt;
 use std::io::{self, ErrorKind};
 
-use straumr_base::{Known, Shown};
+use straumr_base::Shown;
 
 /// The payload of an error that is about the transport under TLS. Its source
 /// is what the transport said.
@@ -29,7 +29,9 @@ impl fmt::Display for TransportError {
 
 impl fmt::Debug for TransportError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        Shown::new(self, crate::known).fmt(f)
+        f.debug_struct("TransportError")
+            .field("source", &Shown::new(&*self.0))
+            .finish()
     }
 }
 
@@ -37,15 +39,19 @@ impl core::error::Error for TransportError
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         Some(&*self.0)
     }
 }
+impl straumr_base::QuotesNobody for TransportError {}
 
 struct Wait(io::Error);
 impl fmt::Debug for Wait {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("SignerWait")
+        f.debug_struct("SignerWait")
+            .field("source", &Shown::new(&self.0))
+            .finish()
     }
 }
 impl fmt::Display for Wait {
@@ -57,10 +63,12 @@ impl core::error::Error for Wait
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         Some(&self.0)
     }
 }
+impl straumr_base::QuotesNobody for Wait {}
 pub(super) fn wait(e: io::Error) -> io::Error {
     io::Error::new(e.kind(), Wait(e))
 }
@@ -76,7 +84,13 @@ impl fmt::Display for Panicked {
     }
 }
 
-impl core::error::Error for Panicked where Self: Send + Sync + 'static {}
+impl core::error::Error for Panicked
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for Panicked {}
 
 #[derive(Debug)]
 struct Closed;
@@ -86,7 +100,13 @@ impl fmt::Display for Closed {
         f.write_str("the TLS write side is closed")
     }
 }
-impl core::error::Error for Closed where Self: Send + Sync + 'static {}
+impl core::error::Error for Closed
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for Closed {}
 
 pub(super) fn closed() -> io::Error {
     io::Error::new(ErrorKind::BrokenPipe, Closed)
@@ -149,17 +169,6 @@ pub enum StreamDirection {
     Open,
     Closed,
     Failed,
-}
-
-/// The payloads of this module, for [`crate::known`].
-pub(crate) fn known<'a>(error: &'a (dyn core::error::Error + 'static)) -> Option<Known<'a>> {
-    if let Some(TransportError(source)) = error.downcast_ref() {
-        return Some(Known::Around("TransportError", source));
-    }
-    if let Some(Wait(source)) = error.downcast_ref() {
-        return Some(Known::Around("SignerWait", source));
-    }
-    Known::plain::<Panicked>(error).or_else(|| Known::plain::<Closed>(error))
 }
 
 /// The immediate transport's original error, including its system code.
@@ -284,9 +293,7 @@ mod tests {
         }
         for (below, ours) in [(known(), true), (secret(), false)] {
             let error = straumr_host::over(opening(below));
-            // Its own `Debug` knows no error of TLS. That is for whoever asks from above.
-            assert!(!std::format!("{error:?}").contains("secret"));
-            let shown = std::format!("{:?}", Shown::new(&error, crate::known));
+            let shown = std::format!("{error:?}");
             let (outer, inner) = shown.split_once("Over").unwrap();
             assert!(!outer.contains("TransportError"), "{shown}");
             assert!(inner.contains("TransportError"), "{shown}");

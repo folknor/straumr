@@ -93,7 +93,13 @@ impl std::fmt::Display for HandoffRefused {
         })
     }
 }
-impl std::error::Error for HandoffRefused where Self: Send + Sync + 'static {}
+impl std::error::Error for HandoffRefused
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for HandoffRefused {}
 impl From<HandoffRefused> for io::Error {
     fn from(error: HandoffRefused) -> Self {
         Self::new(io::ErrorKind::InvalidInput, error)

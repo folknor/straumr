@@ -248,7 +248,13 @@ impl std::fmt::Display for MetadataOnly {
         f.write_str("only a representation length was supplied")
     }
 }
-impl std::error::Error for MetadataOnly where Self: Send + Sync + 'static {}
+impl std::error::Error for MetadataOnly
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for MetadataOnly {}
 
 /// A filtered upload error exceeded the settlement limit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -258,7 +264,13 @@ impl std::fmt::Display for SettledErrorTooLarge {
         f.write_str("filtered upload error exceeds the settlement limit")
     }
 }
-impl std::error::Error for SettledErrorTooLarge where Self: Send + Sync + 'static {}
+impl std::error::Error for SettledErrorTooLarge
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for SettledErrorTooLarge {}
 
 /// What went wrong with a request, beside the reply that came of it.
 #[derive(Default)]

@@ -167,11 +167,13 @@ impl core::error::Error for RejectedHello
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         // It shows the text of that error, so that is no link of its own.
         self.error.source()
     }
 }
+impl straumr_base::QuotesNobody for RejectedHello {}
 
 impl ClientHelloPeeker {
     /// Continue from the decoded hello with the chosen configuration.

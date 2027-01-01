@@ -451,7 +451,7 @@ fn a_reader_that_panics_fails_its_own_request() {
     let cause = std::error::Error::source(&error).unwrap();
     assert_eq!(cause.to_string(), "the reader of the request body panicked");
     assert!(format!("{error:?}").contains("Panicked"));
-    let shown = straumr_base::OperatorError::new(&error, crate::known).to_string();
+    let shown = straumr_base::OperatorError::new(&error).to_string();
     assert!(shown.contains("Panicked"), "{shown}");
     assert!(matches!(
         error.body_failure(),

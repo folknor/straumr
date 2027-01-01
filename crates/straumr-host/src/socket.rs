@@ -189,7 +189,10 @@ impl<S> fmt::Debug for HandoffError<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Busy(socket) => f.debug_tuple("Busy").field(socket).finish(),
-            Self::Restore(error) => f.debug_tuple("Restore").field(error).finish(),
+            Self::Restore(error) => f
+                .debug_tuple("Restore")
+                .field(&straumr_base::Shown::new(error))
+                .finish(),
         }
     }
 }
@@ -203,8 +206,10 @@ impl<S> fmt::Display for HandoffError<S> {
     }
 }
 
+impl<S: 'static> straumr_base::QuotesNobody for HandoffError<S> {}
 // bounds proved: a busy handoff retains the socket through an Arc.
-impl<S> std::error::Error for HandoffError<S> {
+impl<S: 'static> std::error::Error for HandoffError<S> {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Busy(_) => None,

@@ -21,10 +21,12 @@ impl std::error::Error for RewriteError
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(&self.cause)
     }
 }
+impl straumr_base::QuotesNobody for RewriteError {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CookieError {
@@ -41,7 +43,13 @@ impl std::fmt::Display for CookieError {
         })
     }
 }
-impl std::error::Error for CookieError where Self: Send + Sync + 'static {}
+impl std::error::Error for CookieError
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for CookieError {}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Forwarding {
     XForwardedFor,
@@ -68,7 +76,13 @@ impl std::fmt::Display for WalkProblem {
         })
     }
 }
-impl std::error::Error for WalkProblem where Self: Send + Sync + 'static {}
+impl std::error::Error for WalkProblem
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for WalkProblem {}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WalkError {
     pub field: Forwarding,
@@ -86,7 +100,13 @@ impl std::fmt::Display for WalkError {
         )
     }
 }
-impl std::error::Error for WalkError where Self: Send + Sync + 'static {}
+impl std::error::Error for WalkError
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for WalkError {}
 
 impl Forwarding {
     pub(crate) fn name(self) -> &'static str {
@@ -108,7 +128,13 @@ mod encoding {
             write!(f, "Zstandard encoder stalled during {:?}", self.0)
         }
     }
-    impl std::error::Error for ZstdStalled where Self: Send + Sync + 'static {}
+    impl std::error::Error for ZstdStalled
+    where
+        Self: Send + Sync + 'static,
+    {
+        straumr_base::quotes_nobody!();
+    }
+    impl straumr_base::QuotesNobody for ZstdStalled {}
 
     /// What comes behind the bytes that an encoder is given.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -165,7 +191,13 @@ mod path {
             }
         }
     }
-    impl std::error::Error for PathError where Self: Send + Sync + 'static {}
+    impl std::error::Error for PathError
+    where
+        Self: Send + Sync + 'static,
+    {
+        straumr_base::quotes_nobody!();
+    }
+    impl straumr_base::QuotesNobody for PathError {}
 }
 #[cfg(feature = "extract")]
 pub use path::{PathError, TypeName};
@@ -209,7 +241,7 @@ mod file {
                 .field("component", &self.component)
                 .field("tail_bytes", &self.tail_bytes)
                 .field("representation", &self.representation)
-                .field("source", &crate::failure::shown(&self.source))
+                .field("source", &straumr_base::Shown::new(&self.source))
                 .finish()
         }
     }
@@ -229,39 +261,33 @@ mod file {
     where
         Self: Send + Sync + 'static,
     {
+        straumr_base::quotes_nobody!();
         fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
             Some(&self.source)
         }
     }
+    impl straumr_base::QuotesNobody for FileError {}
 }
 #[cfg(feature = "files")]
 pub use file::{FileError, FileOperation};
 
-// Cloning and safe Debug must agree on every payload. Use the same
-// classification as the connection errors.
 use std::error::Error;
-use straumr_base::Known;
-crate::failure::ours! {
-    copied:
-        #[cfg(any(feature = "json", feature = "form", feature = "multipart", feature = "extract"))]
-        crate::ContentError,
-        crate::streaming::NoPlace,
-        crate::streaming::NoValue,
-        crate::streaming::MetadataOnly,
-        crate::streaming::SettledErrorTooLarge,
-        crate::streaming::sse::InvalidField,
-        crate::FieldError,
-        CookieError,
-        RewriteError,
-        #[cfg(feature = "compression")]
-        ZstdStalled,
-        crate::streaming::NoWorker,
-        crate::streaming::Refusal,
-        WalkError,
-        #[cfg(feature = "extract")]
-        PathError;
-    whole:
-        #[cfg(feature = "files")]
-        FileError;
-    below:;
+crate::failure::copied_types! {
+    #[cfg(any(feature = "json", feature = "form", feature = "multipart", feature = "extract"))]
+    crate::ContentError,
+    crate::streaming::NoPlace,
+    crate::streaming::NoValue,
+    crate::streaming::MetadataOnly,
+    crate::streaming::SettledErrorTooLarge,
+    crate::streaming::sse::InvalidField,
+    crate::FieldError,
+    CookieError,
+    RewriteError,
+    #[cfg(feature = "compression")]
+    ZstdStalled,
+    crate::streaming::NoWorker,
+    crate::streaming::Refusal,
+    WalkError,
+    #[cfg(feature = "extract")]
+    PathError,
 }

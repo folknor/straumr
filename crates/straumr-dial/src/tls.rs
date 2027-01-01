@@ -393,7 +393,14 @@ impl fmt::Debug for TlsSetupError {
             Self::PolicyBesideFactory => f.write_str("PolicyBesideFactory"),
             Self::TlsDisabled => f.write_str("TlsDisabled"),
             Self::UnofferedProtocol => f.write_str("UnofferedProtocol"),
-            Self::Worker(e) | Self::Factory(e) => write!(f, "{self} ({:?})", e.kind()),
+            Self::Worker(e) => f
+                .debug_tuple("Worker")
+                .field(&straumr_base::Shown::new(e))
+                .finish(),
+            Self::Factory(e) => f
+                .debug_tuple("Factory")
+                .field(&straumr_base::Shown::new(e))
+                .finish(),
             Self::EmptyRoots(e) => e.fmt(f),
             Self::ManualSigner(e) => e.fmt(f),
             Self::Config(e) => e.fmt(f),
@@ -406,6 +413,7 @@ impl std::error::Error for TlsSetupError
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Worker(e) | Self::Factory(e) => Some(e),
@@ -418,6 +426,7 @@ where
         }
     }
 }
+impl straumr_base::QuotesNobody for TlsSetupError {}
 impl From<TlsSetupError> for io::Error {
     fn from(e: TlsSetupError) -> Self {
         match e {

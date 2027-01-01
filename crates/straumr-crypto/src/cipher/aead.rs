@@ -26,7 +26,13 @@ impl core::fmt::Display for KeyLengthError {
     }
 }
 
-impl core::error::Error for KeyLengthError where Self: Send + Sync + 'static {}
+impl core::error::Error for KeyLengthError
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for KeyLengthError {}
 
 /// A complete unexpanded key, wiped on drop.
 pub struct AeadKey(KeyBytes);

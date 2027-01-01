@@ -107,7 +107,7 @@ impl std::fmt::Debug for IdentityError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("IdentityError")
             .field("field", &self.field)
-            .field("source", &crate::failure::shown(&*self.source))
+            .field("source", &straumr_base::Shown::new(&*self.source))
             .finish()
     }
 }
@@ -135,10 +135,12 @@ impl Error for IdentityError
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         Some(self.source.as_ref())
     }
 }
+impl straumr_base::QuotesNobody for IdentityError {}
 
 /// The validity interval for a generated identity cannot be computed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -154,7 +156,13 @@ impl std::fmt::Display for GenerationError {
         })
     }
 }
-impl Error for GenerationError where Self: Send + Sync + 'static {}
+impl Error for GenerationError
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for GenerationError {}
 
 fn identity_input(
     field: IdentityField,
@@ -341,7 +349,13 @@ impl std::fmt::Display for SelectionFault {
         f.write_str("TLS chose a protocol that this server did not offer")
     }
 }
-impl Error for SelectionFault where Self: Send + Sync + 'static {}
+impl Error for SelectionFault
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for SelectionFault {}
 impl SelectionFault {
     pub(crate) fn is(error: &io::Error) -> bool {
         error
@@ -445,7 +459,7 @@ impl std::fmt::Debug for ReplaceError {
             Self::Changed => f.write_str("Changed"),
             Self::Invalid(error) => f
                 .debug_tuple("Invalid")
-                .field(&crate::failure::shown(error))
+                .field(&straumr_base::Shown::new(error))
                 .finish(),
         }
     }
@@ -464,6 +478,7 @@ impl Error for ReplaceError
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Changed => None,
@@ -471,6 +486,7 @@ where
         }
     }
 }
+impl straumr_base::QuotesNobody for ReplaceError {}
 
 /// A handshake that has yet to come, and the best protocol that it can settle on.
 pub(crate) struct Offered {

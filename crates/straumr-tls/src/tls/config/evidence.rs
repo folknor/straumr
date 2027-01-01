@@ -27,6 +27,7 @@ impl core::error::Error for PeerCheckError
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             // It shows the text of the refusal, so that is no link of its own.
@@ -35,6 +36,7 @@ where
         }
     }
 }
+impl straumr_base::QuotesNobody for PeerCheckError {}
 impl From<PeerCheckError> for crate::tls::Error {
     fn from(error: PeerCheckError) -> Self {
         match error {

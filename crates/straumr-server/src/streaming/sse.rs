@@ -37,7 +37,13 @@ impl std::fmt::Display for InvalidField {
         write!(f, "event {field} contains CR, LF or NUL")
     }
 }
-impl std::error::Error for InvalidField where Self: Send + Sync + 'static {}
+impl std::error::Error for InvalidField
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for InvalidField {}
 impl From<InvalidField> for io::Error {
     fn from(error: InvalidField) -> Self {
         Self::new(io::ErrorKind::InvalidData, error)

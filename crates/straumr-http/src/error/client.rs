@@ -140,7 +140,10 @@ impl fmt::Debug for RequestBodyFailure {
             Self::Panicked => f.write_str("Panicked"),
             Self::ImpossibleCount(count) => f.debug_tuple("ImpossibleCount").field(count).finish(),
             Self::Length(mismatch) => f.debug_tuple("Length").field(mismatch).finish(),
-            Self::Reader(error) => f.debug_tuple("Reader").field(&error.kind()).finish(),
+            Self::Reader(error) => f
+                .debug_tuple("Reader")
+                .field(&straumr_base::Shown::new(&***error))
+                .finish(),
         }
     }
 }
@@ -160,6 +163,7 @@ impl StdError for RequestBodyFailure
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn StdError + 'static)> {
         match self {
             Self::Panicked => None,
@@ -169,6 +173,7 @@ where
         }
     }
 }
+impl straumr_base::QuotesNobody for RequestBodyFailure {}
 impl RequestBodyFailure {
     /// The source of the [`Error`]: what the reader or the length said by itself, if that is an
     /// error already.
@@ -182,7 +187,7 @@ impl RequestBodyFailure {
 }
 
 /// Where an invariant was found broken.
-pub(crate) struct InvariantSite(&'static std::panic::Location<'static>);
+struct InvariantSite(&'static std::panic::Location<'static>);
 
 fn source_name(path: &'static str) -> &'static str {
     path.rsplit(['/', '\\']).next().unwrap_or_default()
@@ -227,7 +232,13 @@ impl fmt::Display for InvariantSite {
     }
 }
 
-impl StdError for InvariantSite where Self: Send + Sync + 'static {}
+impl StdError for InvariantSite
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for InvariantSite {}
 
 impl Error {
     /// Whether it answers for the requests that waited for the same dial. What
@@ -259,7 +270,7 @@ impl Error {
                 .call
                 .as_ref()
                 .map(|call| CallRecord::new(call.evidence)),
-            ..Self::caused(Reason::TotalTimeout { waiting: None }, Arc::new(self), true)
+            ..Self::caused(Reason::TotalTimeout { waiting: None }, Arc::new(self))
         }
     }
 
@@ -273,7 +284,7 @@ impl Error {
     pub(crate) fn invariant() -> Self {
         let site = InvariantSite(std::panic::Location::caller());
         site.report();
-        Self::caused(Reason::Local(LocalKind::Invariant), Arc::new(site), true)
+        Self::caused(Reason::Local(LocalKind::Invariant), Arc::new(site))
     }
 
     /// As [`Self::invariant`], for a refusal by the protocol engine that nothing
@@ -297,7 +308,7 @@ impl Error {
             None => Self::new(kind),
             Some(failure) => Self {
                 known: failure.known.clone(),
-                ..Self::caused(kind, Arc::new(failure.clone()), true)
+                ..Self::caused(kind, Arc::new(failure.clone()))
             },
         }
     }

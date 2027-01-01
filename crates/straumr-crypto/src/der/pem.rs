@@ -112,7 +112,13 @@ impl core::fmt::Display for PemError {
     }
 }
 
-impl core::error::Error for PemError where Self: Send + Sync + 'static {}
+impl core::error::Error for PemError
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for PemError {}
 
 /// Base64-encodes `data` (standard alphabet, with `=` padding).
 pub fn base64_encode(data: &[u8]) -> String {

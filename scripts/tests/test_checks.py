@@ -789,6 +789,25 @@ class Checks(unittest.TestCase):
                 ("Zeroizing::new(crate::util::hex((*digest).as_ref()))", 0),
                 ("let k = Zeroizing::new([0; 32]);\nlet d = Sha256::digest(b);", 0), ("Zeroizing::new(D::zeroed_output())", 0),
             ]),
+            (["error-impl-says-whom-it-quotes"], [
+                ("impl Error for Mine {}", 1), ("impl std::error::Error for Mine where Self: Send + Sync + 'static {}", 1),
+                ("impl StdError for $name\nwhere\n    Self: Send + Sync + 'static,\n{\n    fn source(&self)", 1),
+                ("impl<E: Error + 'static> core::error::Error for Head<E> {\n    fn source(&self)", 1),
+                ("impl ::core::error::Error for Mine {\n    #[inline]\n    fn source(&self)", 1),
+                ("#[cfg(unix)]\nimpl Error for Mine {\n    fn source(&self)", 1),
+                ("impl Error for Mine {\n    passes_on!(0);\n}", 1), ("impl Error for Mine {\n    crate::source_by!(0);\n}", 1),
+                ("impl Error for Mine {\n    ready! {}\n}", 1), ("impl Error for Mine {\n    nobody!();\n}", 1),
+                ("impl Error for Mine {\n    ::helpers::source!();\n}", 1),
+                ("impl Error for Mine {\n    straumr_base::quotes_nobody!();\n}", 0),
+                ("impl Error for Mine {\n    quotes_nobody!();\n}", 0),
+                ("impl<S: 'static> std::error::Error for Head<S> {\n    straumr_base::quotes_nobody!();\n    fn source(&self)", 0),
+                ("impl fmt::Debug for Error {\n    fn fmt(&self)", 0), ("impl From<Error> for Mine {\n    fn from(e: Error)", 0),
+                # The promise beside an impl that takes it back for one feature is for whoever reads it to see.
+                ("impl QuotesNobody for Mine {}\n#[cfg(unix)]\nimpl Error for Mine {}", 1),
+            ]),
+            (["foreign-error-debug-owner"], [
+                ('f.debug_struct("Custom")', 1), ('f.debug_struct(\n    "Custom",\n)', 0), ('f.debug_struct("Kept")', 0),
+            ]),
             (["one-way-off"], [
                 ("pub timeout: Option<Duration>", 1),
                 ("pub fn set_read_timeout(&mut self, limit: Option<std::time::Duration>)", 1),

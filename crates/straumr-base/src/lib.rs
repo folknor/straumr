@@ -63,9 +63,9 @@ pub use line::{Line, write_escaped};
 #[doc(hidden)]
 pub use lock::{Lock, Locks, Rank, Ranked, RankedGuard, Signal, nothing_locked};
 pub use peer::SaidByPeer;
-pub use shown::OperatorError;
 #[doc(hidden)]
-pub use shown::{Known, Recogniser, Shown, known};
+pub use shown::Vouch;
+pub use shown::{OperatorError, QuotesNobody, Shown};
 
 mod stream;
 pub mod time;

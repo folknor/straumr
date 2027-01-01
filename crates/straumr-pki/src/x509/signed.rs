@@ -375,9 +375,11 @@ impl core::error::Error for Unverified
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Unchecked(error) | Self::Failed(error) => Some(error),
         }
     }
 }
+impl straumr_base::QuotesNobody for Unverified {}

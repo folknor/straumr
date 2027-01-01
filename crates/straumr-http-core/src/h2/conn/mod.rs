@@ -388,6 +388,7 @@ impl std::error::Error for SendError
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Field(_, rule) | Self::Control(rule) => Some(rule),
@@ -395,6 +396,7 @@ where
         }
     }
 }
+impl straumr_base::QuotesNobody for SendError {}
 
 /// What limits the next nonempty DATA frame. Connection credit takes
 /// precedence so a shared stall cannot expire a single stream's timer.

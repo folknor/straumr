@@ -103,7 +103,13 @@ impl core::fmt::Display for InvalidLimits {
         f.write_str("invalid PBES2 reader limits")
     }
 }
-impl core::error::Error for InvalidLimits where Self: Send + Sync + 'static {}
+impl core::error::Error for InvalidLimits
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for InvalidLimits {}
 
 /// Bounds shared by the writer and reader.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -147,7 +153,13 @@ impl core::fmt::Display for ParameterError {
     }
 }
 
-impl core::error::Error for ParameterError where Self: Send + Sync + 'static {}
+impl core::error::Error for ParameterError
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for ParameterError {}
 impl From<ParameterError> for Error {
     fn from(cause: ParameterError) -> Self {
         Self::Parameters(cause)
@@ -180,6 +192,7 @@ impl core::error::Error for EncryptError
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Entropy(e) => Some(e),
@@ -188,6 +201,7 @@ where
         }
     }
 }
+impl straumr_base::QuotesNobody for EncryptError {}
 /// Errors returned by [`decrypt`] and its variants.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -254,6 +268,7 @@ impl core::error::Error for Error
 where
     Self: Send + Sync + 'static,
 {
+    straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Der(cause) => Some(cause),
@@ -262,6 +277,7 @@ where
         }
     }
 }
+impl straumr_base::QuotesNobody for Error {}
 
 /// PEM label for `EncryptedPrivateKeyInfo` (RFC 7468 §11).
 const PEM_LABEL: PemLabel = crate::keys::PrivateFormat::Encrypted.label();
