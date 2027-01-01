@@ -48,11 +48,11 @@ where
 }
 impl straumr_base::QuotesNobody for TransportError {}
 
-struct Wait(io::Error);
+struct Wait(straumr_base::panics::Contained<io::Error>);
 impl fmt::Debug for Wait {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SignerWait")
-            .field("source", &Shown::new(&self.0))
+            .field("source", &Shown::new(&*self.0))
             .finish()
     }
 }
@@ -67,12 +67,12 @@ where
 {
     straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
-        Some(&self.0)
+        Some(&*self.0)
     }
 }
 impl straumr_base::QuotesNobody for Wait {}
 pub(super) fn wait(e: io::Error) -> io::Error {
-    io::Error::new(e.kind(), Wait(e))
+    io::Error::new(e.kind(), Wait(straumr_base::panics::Contained::new(e)))
 }
 
 /// The payload of the error that a call which panicked leaves behind. Nobody knows here
@@ -289,6 +289,20 @@ pub(super) fn opening(error: io::Error) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_signer_wait_keeps_its_cause_until_the_last_drop() {
+        use straumr_test_wait::hostile::Payload;
+        let (cause, drops) = Payload::counted();
+        let error = wait(io::Error::other(cause));
+        let StreamFailure::Wait(original) = StreamFailure::of(&error) else {
+            panic!()
+        };
+        assert!(original.get_ref().unwrap().is::<Payload>());
+        assert_eq!(drops.count(), 0);
+        drop(error);
+        assert_eq!(drops.count(), 1);
+    }
 
     #[test]
     fn terminal_timeouts_keep_the_transport_cause() {

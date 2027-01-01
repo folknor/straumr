@@ -319,7 +319,7 @@ impl TlsPolicy {
                 return Err(TlsSetupError::TlsDisabled);
             }
             Source::Factory(make) => {
-                let config = make(name, offer).map_err(TlsSetupError::Factory)?;
+                let config = make(name, offer).map_err(TlsSetupError::factory)?;
                 let config = if let Some(settings) = &self.overrides {
                     config
                         .with_runtime(
@@ -385,7 +385,7 @@ pub enum TlsSetupError {
     Config(straumr_tls::tls::ConfigError),
     Roots(straumr_pki::RootsError),
     Worker(io::Error),
-    Factory(io::Error),
+    Factory(straumr_base::Shared<io::Error>),
     Session(straumr_tls::tls::Error),
 }
 /// Whose failure prevented a dial. A factory and its causes belong to
@@ -407,6 +407,10 @@ impl TlsSetupFault {
     }
 }
 impl TlsSetupError {
+    /// Retain a failure of the application factory, including its original payload.
+    pub fn factory(error: io::Error) -> Self {
+        Self::Factory(straumr_base::Shared::new(Arc::new(error)))
+    }
     pub fn fault(&self) -> TlsSetupFault {
         use straumr_tls::TlsWorkerFault;
         match self {
@@ -476,7 +480,7 @@ impl fmt::Debug for TlsSetupError {
                 .finish(),
             Self::Factory(e) => f
                 .debug_tuple("Factory")
-                .field(&straumr_base::Shown::new(e))
+                .field(&straumr_base::Shown::new(e.as_ref()))
                 .finish(),
             Self::EmptyRoots(e) => e.fmt(f),
             Self::ManualSigner(e) => e.fmt(f),
@@ -493,7 +497,8 @@ where
     straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Worker(e) | Self::Factory(e) => Some(e),
+            Self::Worker(e) => Some(e),
+            Self::Factory(e) => Some(e.as_ref()),
             Self::EmptyRoots(e) => Some(e),
             Self::ManualSigner(e) => Some(e),
             Self::Config(e) => Some(e),
@@ -507,7 +512,9 @@ impl straumr_base::QuotesNobody for TlsSetupError {}
 impl From<TlsSetupError> for io::Error {
     fn from(e: TlsSetupError) -> Self {
         match e {
-            TlsSetupError::Worker(e) | TlsSetupError::Factory(e) => e,
+            TlsSetupError::Worker(e) => e,
+            // The factory may have reported TLS of a different connection.
+            e @ TlsSetupError::Factory(_) => Self::new(e.fault().io_kind(), e),
             TlsSetupError::Roots(e) => e.into(),
             TlsSetupError::Session(e) => e.into_io(),
             e => Self::new(io::ErrorKind::InvalidInput, e),
@@ -1001,7 +1008,7 @@ mod tests {
             crate::TlsFault::of(&cause.clone().into_io()),
             crate::TlsFault::Local
         );
-        let factory = TlsSetupError::Factory(cause.clone().into_io());
+        let factory = TlsSetupError::factory(cause.clone().into_io());
         assert_eq!(factory.fault(), TlsSetupFault::Policy);
         assert!(factory.tls().is_none());
     }

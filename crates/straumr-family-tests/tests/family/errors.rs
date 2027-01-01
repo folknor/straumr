@@ -22,6 +22,78 @@ use super::routes::{Way, serve, tunnel};
 const SECRET: &str = "hunter2";
 
 #[test]
+fn the_last_report_of_a_tls_failure_owns_the_original_cause() {
+    use straumr_test_wait::hostile::Payload;
+    use straumr_tls::tls::{SignerFailure, VerifierUnavailable};
+    for signer in [true, false] {
+        let failure = |cause| {
+            if signer {
+                TlsError::SignerFailed(SignerFailure::new(cause))
+            } else {
+                TlsError::VerifierUnavailable(VerifierUnavailable::new(cause))
+            }
+        };
+        for unwind in [false, true] {
+            let (cause, drops) = Payload::counted();
+            let first = failure(cause);
+            let last = first.clone();
+            assert_eq!(first, last);
+            assert_ne!(first, failure(Payload::depth(0)));
+            assert!(std::ptr::eq(
+                first.source().unwrap().downcast_ref::<Payload>().unwrap(),
+                last.source().unwrap().downcast_ref::<Payload>().unwrap()
+            ));
+            drop(first);
+            assert_eq!(drops.count(), 0);
+            if unwind {
+                let outer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    let _report = last;
+                    panic!("outer");
+                }))
+                .unwrap_err();
+                assert_eq!(outer.downcast_ref::<&str>(), Some(&"outer"));
+            } else {
+                drop(last);
+            }
+            assert_eq!(drops.count(), 1);
+        }
+    }
+}
+
+#[test]
+fn sharing_a_cause_preserves_its_type_and_allocation() {
+    use straumr_dial::TlsSetupError;
+    use straumr_test_wait::hostile::Payload;
+    let (cause, drops) = Payload::counted();
+    let setup = ConnectError::setup(TlsSetupError::factory(io::Error::other(cause)));
+    let shared = setup.shared_source().unwrap();
+    assert!(std::ptr::eq(
+        shared.downcast_ref::<TlsSetupError>().unwrap(),
+        setup
+            .source()
+            .unwrap()
+            .downcast_ref::<TlsSetupError>()
+            .unwrap()
+    ));
+    drop(setup);
+    assert_eq!(drops.count(), 0);
+    drop(shared);
+    assert_eq!(drops.count(), 1);
+
+    let (cause, drops) = Payload::counted();
+    let original = Arc::new(io::Error::other(cause));
+    let http = Error::from_tls(TlsPeer::Origin, Arc::clone(&original));
+    assert!(std::ptr::eq(
+        original.as_ref(),
+        http.source().unwrap().downcast_ref::<io::Error>().unwrap()
+    ));
+    drop(original);
+    assert_eq!(drops.count(), 0);
+    drop(http);
+    assert_eq!(drops.count(), 1);
+}
+
+#[test]
 fn the_test_tunnel_checks_its_destination_and_returns_the_failure() {
     use std::io::Write;
     let closed = ClosedPort::new();
@@ -154,7 +226,7 @@ fn debugs(make: &dyn Fn() -> io::Error) -> Vec<(&'static str, String)> {
         ),
         (
             "factory",
-            Box::new(straumr_dial::TlsSetupError::Factory(make())),
+            Box::new(straumr_dial::TlsSetupError::factory(make())),
         ),
         (
             "worker",
@@ -163,29 +235,26 @@ fn debugs(make: &dyn Fn() -> io::Error) -> Vec<(&'static str, String)> {
         (
             "request body",
             Box::new(straumr_http::RequestBodyFailure::Reader(
-                straumr_base::panics::Contained::new(shared()),
+                straumr_base::Shared::new(shared()),
             )),
         ),
         (
             "denied",
-            Box::new(straumr_proxy::LoginError::Denied(Box::new(make()))),
+            Box::new(straumr_proxy::LoginError::denied(make())),
         ),
         (
             "login denied",
             Box::new(straumr_proxy::HandshakeError::LoginDenied {
                 identity: straumr_proxy::LoginIdentity::INDEPENDENT,
-                cause: Box::new(make()),
+                cause: straumr_base::SharedCause::from_error(make()),
             }),
         ),
-        (
-            "login",
-            Box::new(straumr_proxy::LoginError::Other(Box::new(make()))),
-        ),
+        ("login", Box::new(straumr_proxy::LoginError::other(make()))),
         (
             "login provider",
-            Box::new(straumr_proxy::HandshakeError::LoginProvider(Box::new(
-                make(),
-            ))),
+            Box::new(straumr_proxy::HandshakeError::LoginProvider(
+                straumr_base::SharedCause::from_error(make()),
+            )),
         ),
         ("skipped", Box::new(SkipReason::Io(shared()))),
         ("dial", Box::new(DialError::Unreachable(make()))),

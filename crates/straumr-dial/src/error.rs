@@ -2,7 +2,7 @@ use crate::model::ConnectFailure;
 use crate::{StatusCode, socket::DialError, tls::TlsPeer};
 use std::{error::Error as StdError, fmt, io, sync::Arc};
 use straumr_base::time::Deadline;
-use straumr_base::{Shown, panics::Contained};
+use straumr_base::{Shared, SharedCause, Shown};
 use straumr_tls::model::TlsCause;
 use straumr_tls::tls;
 
@@ -196,7 +196,7 @@ impl TlsFault {
 /// The classification of a failure reported by a particular TLS stream.
 pub struct TlsFailure {
     kind: ErrorKind,
-    detail: Held<Known>,
+    detail: Shared<Known>,
 }
 
 impl TlsFailure {
@@ -219,7 +219,7 @@ impl TlsFailure {
         };
         Self {
             kind,
-            detail: Contained::new(Arc::new(detail)),
+            detail: Shared::new(Arc::new(detail)),
         }
     }
 
@@ -246,18 +246,6 @@ pub enum Dispatch {
     /// The transport accepted the complete request, including its framing.
     Sent,
 }
-type Held<T> = Contained<Arc<T>>;
-
-#[derive(Clone)]
-struct Cause {
-    error: Held<dyn StdError + Send + Sync>,
-}
-impl Cause {
-    fn error(&self) -> &(dyn StdError + Send + Sync + 'static) {
-        &**self.error
-    }
-}
-
 /// What is known of the cause beside its type.
 enum Known {
     /// Identified by the owner of the TLS stream.
@@ -446,10 +434,10 @@ impl ConnectReason {
 /// [`io::ErrorKind`].
 #[derive(Clone)]
 pub struct ConnectError {
-    reason: Held<ConnectReason>,
+    reason: Shared<ConnectReason>,
     stage: ConnectorStage,
-    source: Option<Cause>,
-    detail: Option<Held<Known>>,
+    source: Option<SharedCause>,
+    detail: Option<Shared<Known>>,
 }
 impl ConnectError {
     pub fn new(reason: ConnectReason) -> Self {
@@ -463,9 +451,9 @@ impl ConnectError {
         };
         Self {
             stage: ConnectorStage::Connector,
-            reason: Contained::new(Arc::new(reason)),
+            reason: Shared::new(Arc::new(reason)),
             source: None,
-            detail: detail.map(|known| Contained::new(Arc::new(known))),
+            detail: detail.map(|known| Shared::new(Arc::new(known))),
         }
     }
     pub fn reason(&self) -> &ConnectReason {
@@ -513,21 +501,16 @@ impl ConnectError {
             waiting: Some(DialWait::Local),
         });
         let told = Known::Told(error.diagnostic());
-        late.detail = Some(Contained::new(Arc::new(told)));
+        late.detail = Some(Shared::new(Arc::new(told)));
         late.at_stage(stage).with_source(error)
     }
     pub fn with_source(mut self, error: impl StdError + Send + Sync + 'static) -> Self {
-        self.source = Some(Cause {
-            error: Contained::new(Arc::new(error)),
-        });
+        self.source = Some(Shared::new(Arc::new(error)));
         self
     }
     /// TLS of a PAC server can be behind a proxy failure.
     pub fn pac_tls(mut self, error: tls::Error) -> Self {
-        self.detail = Some(Contained::new(Arc::new(Known::Tls(
-            TlsPeer::PacServer,
-            error,
-        ))));
+        self.detail = Some(Shared::new(Arc::new(Known::Tls(TlsPeer::PacServer, error))));
         self
     }
     fn known(&self) -> Option<&Known> {
@@ -553,18 +536,18 @@ impl ConnectError {
 
     /// Keep the classification when attaching this failure to a higher-level error.
     #[doc(hidden)]
-    pub fn into_reason(self) -> Contained<Arc<ConnectReason>> {
+    pub fn into_reason(self) -> Shared<ConnectReason> {
         self.reason
     }
     /// The guarded source.
     #[doc(hidden)]
-    pub fn shared_source(&self) -> Option<Contained<Arc<dyn StdError + Send + Sync>>> {
+    pub fn shared_source(&self) -> Option<SharedCause> {
         if let Some(c) = &self.source {
-            return Some(c.error.clone());
+            return Some(c.clone());
         }
         if let ConnectReason::Setup(_, t) = self.reason() {
             let source: Arc<dyn StdError + Send + Sync> = Arc::<TlsSetupError>::clone(t);
-            return Some(Contained::new(source));
+            return Some(Shared::new(source));
         }
         None
     }
@@ -622,7 +605,7 @@ where
     straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn StdError + 'static)> {
         if let Some(c) = &self.source {
-            return Some(c.error());
+            return Some(c.as_ref());
         }
         if let ConnectReason::Setup(_, e) = self.reason() {
             return Some(&**e);

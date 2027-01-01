@@ -55,6 +55,10 @@ knows both. Most faults this model was made for were in such conversions.
 7. **A cause survives until the caller has it.** Nothing rebuilds an error from its kind
    and text. What is reported twice is the same error, names the original as its source, or
    has the same code of the operating system, which says all that there was.
+   Keep an application cause held as a trait object in `straumr_base::SharedCause`.
+   Every clone contains a panic on final drop, including during unwinding. Release
+   it outside locks. Borrow the concrete error for `source()`. If it is already
+   in an Arc, pass that Arc to `Shared::new` so downcasts still see the same object.
 8. **A stream says "go on" in one way**, see below.
 9. **An error type that can grow is `#[non_exhaustive]`, and every one that ships, public or
    not, is `Send`, `Sync` and `'static`**, one with a parameter whenever that is. `Dispatch`,
@@ -461,7 +465,10 @@ owns its local shutdown and its wait callback. The ureq connector gives
 wait, and `Connection` for a write cut off by the peer's close_notify.
 
 Before a dial, `TlsSetupError::fault` distinguishes failures of this host from policy
-and factory failures. A shortage of descriptors, buffers or memory stops the
+and factory failures. Conversion of a factory failure to I/O keeps the setup error
+as the payload of `InvalidInput`. The factory's original I/O error is its source,
+since even a certificate refusal there belongs to another connection.
+A shortage of descriptors, buffers or memory stops the
 installed root load immediately, even after a usable root or an earlier read
 failure. The loader keeps the system error in `LoadStop::Exhausted` and dial
 recognises that local failure through `RootsError::shortage`. Only a load that

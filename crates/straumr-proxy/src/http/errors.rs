@@ -330,10 +330,11 @@ mod tests {
         use straumr_dial::model::ConnectFailure;
 
         use std::io;
-        let provider = Error::LoginProvider(Box::new(Failure::OriginTls {
-            route: crate::RouteTaken::Direct,
-            source: io::Error::other("private"),
-        }));
+        let provider =
+            Error::LoginProvider(straumr_base::SharedCause::from_error(Failure::OriginTls {
+                route: crate::RouteTaken::Direct,
+                source: io::Error::other("private"),
+            }));
         for (error, kind) in [
             (failed(provider), LocalKind::LoginProvider),
             (

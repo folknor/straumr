@@ -94,6 +94,18 @@ impl<T> Drop for Contained<T> {
 /// references is responsible for their release.
 pub struct Shared<T: ?Sized>(Contained<Arc<T>>);
 
+/// An application error whose last owner can go away during unwinding.
+/// Borrow the error itself for `source()` so callers can downcast it directly.
+pub type SharedCause = Shared<dyn std::error::Error + Send + Sync>;
+
+impl SharedCause {
+    /// Accept an error, boxed cause or message. For an existing Arc use
+    /// [`Shared::new`] so the concrete cause remains the value inside the Arc.
+    pub fn from_error(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
+        Self::new(Arc::from(error.into()))
+    }
+}
+
 impl<T: ?Sized> Shared<T> {
     /// Take responsibility for this reference.
     pub fn new(value: Arc<T>) -> Self {

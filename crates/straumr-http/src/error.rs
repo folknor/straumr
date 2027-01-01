@@ -10,7 +10,7 @@ use crate::{
 use crate::{StatusCode, tls::TlsPeer};
 use std::{error::Error as StdError, fmt, io, sync::Arc};
 use straumr_base::time::Deadline;
-use straumr_base::{Shown, panics::Contained};
+use straumr_base::{Shared, SharedCause, Shown};
 use straumr_base::{StreamId, ids::ClientConnection};
 #[cfg(feature = "h2")]
 use straumr_http_core::h2;
@@ -354,7 +354,7 @@ pub enum Reason {
     Json(crate::InvalidJson),
     Resume(crate::ResumeError),
 
-    Connector(Held<ConnectReason>),
+    Connector(Shared<ConnectReason>),
     AcquisitionTimeout(Deadline),
     Limit(LimitKind),
     PoolFull(PoolLimit),
@@ -370,7 +370,7 @@ pub enum Reason {
     ConnectionClosed,
     UploadCutShort,
     Io,
-    StreamTls(Held<TlsFailure>),
+    StreamTls(Shared<TlsFailure>),
     RequestBody(RequestBodyFailure),
     Wire(Arc<WireFailure>),
 }
@@ -407,7 +407,7 @@ impl Reason {
     }
     fn limit(&self) -> Option<ConnectLimit> {
         match self {
-            Self::Connector(c) => match &***c {
+            Self::Connector(c) => match &**c {
                 ConnectReason::Timeout { limit, .. } => Some(*limit),
                 _ => None,
             },
@@ -421,21 +421,6 @@ impl Reason {
 enum Provenance {
     Ordinary,
     ResponseRead,
-}
-
-/// What an error of ours holds of somebody else's. The last copy can go in the task of a
-/// connection, because a caller gave up, for one. If it panics there, that must not cost the
-/// others on the connection their answers.
-type Held<T> = Contained<Arc<T>>;
-
-#[derive(Clone)]
-struct Cause {
-    error: Held<dyn StdError + Send + Sync>,
-}
-impl Cause {
-    fn error(&self) -> &(dyn StdError + Send + Sync + 'static) {
-        &**self.error
-    }
 }
 
 /// What is known of the cause beside its type.
@@ -457,9 +442,9 @@ enum Known {
 #[derive(Clone)]
 pub struct Error {
     failure: Arc<Reason>,
-    source: Option<Cause>,
+    source: Option<SharedCause>,
     /// It can have a cause that a signer or a verifier of the caller's gave.
-    known: Option<Held<Known>>,
+    known: Option<Shared<Known>>,
     connect_stage: Option<ConnectStage>,
     // Attached only for the current call. A foreign connector's context
     // cannot supply a stream, origin or lost attempts to this one.
@@ -485,9 +470,7 @@ impl Error {
     }
     fn caused(kind: Reason, error: Arc<dyn StdError + Send + Sync>) -> Self {
         Self {
-            source: Some(Cause {
-                error: Contained::new(error),
-            }),
+            source: Some(Shared::new(error)),
             ..Self::new(kind)
         }
     }
@@ -505,8 +488,8 @@ impl Error {
             Some((peer, t)) => Known::Tls(peer, t.clone()),
             None => Known::Told(tls.diagnostic().into()),
         };
-        let mut failure = Self::caused(Reason::StreamTls(Contained::new(Arc::new(tls))), error);
-        failure.known = Some(Contained::new(Arc::new(detail)));
+        let mut failure = Self::caused(Reason::StreamTls(Shared::new(Arc::new(tls))), error);
+        failure.known = Some(Shared::new(Arc::new(detail)));
         failure
     }
 
@@ -579,7 +562,7 @@ impl Error {
             ErrorKind::ProxyAuthenticationRejected => Some(LoginRefusal::Rejected),
             // What is behind the total timeout is an error of this very request.
             ErrorKind::TotalTimeout => {
-                let behind = self.source.as_ref()?.error().downcast_ref::<Self>()?;
+                let behind = self.source.as_deref()?.downcast_ref::<Self>()?;
                 behind.login_refusal()
             }
             _ => None,
@@ -617,7 +600,7 @@ impl Error {
     /// first, then what TLS or a dial is known to have said, and last the kind alone.
     pub fn diagnostic(&self) -> HttpFailure {
         let event = self.kind().classification().event;
-        let source = self.source.as_ref().map(Cause::error);
+        let source = self.source.as_deref();
         if !matches!(event, EventRule::Fixed(_)) {
             if let Some((peer, error)) = self.tls() {
                 return tls_event(peer, TlsCause::Tls(error.diagnostic()));
@@ -680,7 +663,7 @@ impl Error {
     }
 
     fn known(&self) -> Option<&Known> {
-        self.known.as_ref().map(|known| &***known)
+        self.known.as_deref()
     }
 }
 
@@ -835,7 +818,7 @@ where
             Reason::Text(e) => Some(e),
             Reason::Json(e) => Some(e),
             Reason::Resume(e) => Some(e),
-            _ => Some(self.source.as_ref()?.error()),
+            _ => Some(self.source.as_deref()?),
         }
     }
 }
@@ -862,7 +845,7 @@ impl Error {
             if let Some(ConnectReason::Dial(dial)) = error.connector() {
                 return Some(dial.io_kind());
             }
-            let source = error.source.as_ref()?.error();
+            let source = error.source.as_deref()?;
             Some(source.downcast_ref::<io::Error>()?.kind())
         };
         let kind = error.kind().classification().terminal.unwrap_or_else(|| {

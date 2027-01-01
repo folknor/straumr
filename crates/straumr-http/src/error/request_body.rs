@@ -12,7 +12,7 @@ pub enum RequestBodyFailure {
     /// mismatch is about something else, and is [`Self::Reader`].
     Length(crate::BodyMismatch),
     /// Inspect explicitly. The reader's error may contain private data.
-    Reader(Held<io::Error>),
+    Reader(Shared<io::Error>),
 }
 
 impl fmt::Debug for RequestBodyFailure {
@@ -23,7 +23,7 @@ impl fmt::Debug for RequestBodyFailure {
             Self::Length(mismatch) => f.debug_tuple("Length").field(mismatch).finish(),
             Self::Reader(error) => f
                 .debug_tuple("Reader")
-                .field(&straumr_base::Shown::new(&***error))
+                .field(&straumr_base::Shown::new(&**error))
                 .finish(),
         }
     }
@@ -50,7 +50,7 @@ where
             Self::Panicked => None,
             Self::ImpossibleCount(count) => Some(count),
             Self::Length(mismatch) => Some(mismatch),
-            Self::Reader(error) => Some(&***error),
+            Self::Reader(error) => Some(&**error),
         }
     }
 }
@@ -61,7 +61,7 @@ impl RequestBodyFailure {
     pub(super) fn cause(&self) -> &(dyn StdError + 'static) {
         match self {
             Self::Length(mismatch) => mismatch,
-            Self::Reader(error) => &***error,
+            Self::Reader(error) => &**error,
             Self::Panicked | Self::ImpossibleCount(_) => self,
         }
     }

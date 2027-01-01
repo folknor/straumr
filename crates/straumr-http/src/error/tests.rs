@@ -757,7 +757,7 @@ fn fixed_diagnostics_win_over_a_nested_dial() {
     for (kind, event) in [
         (crate::Reason::Truncated, HttpFailure::Truncated),
         (
-            crate::Reason::Connector(Contained::new(Arc::new(ConnectReason::Setup(
+            crate::Reason::Connector(Shared::new(Arc::new(ConnectReason::Setup(
                 TlsPeer::Origin,
                 Arc::new(crate::TlsSetupError::TlsDisabled),
             )))),
@@ -774,7 +774,7 @@ fn fixed_diagnostics_win_over_a_nested_dial() {
     ] {
         let error = {
             let mut e = Error::foreign(kind, DialError::Expired(crate::socket::DialWait::Local));
-            e.known = Some(Contained::new(Arc::new(Known::Told(HttpFailure::Proxy))));
+            e.known = Some(Shared::new(Arc::new(Known::Told(HttpFailure::Proxy))));
             e
         };
         assert_eq!(error.diagnostic(), event);

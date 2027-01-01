@@ -85,7 +85,7 @@ impl From<Unbuilt> for Error {
             Unbuilt::Construction(detail) => {
                 let detail_rule = detail.rule();
                 Self {
-                    known: Some(Contained::new(Arc::new(Known::Construction(detail)))),
+                    known: Some(Shared::new(Arc::new(Known::Construction(detail)))),
                     ..Self::invalid(detail_rule)
                 }
             }
@@ -180,7 +180,7 @@ impl Error {
     /// The reader of a request's body failed with this. Whatever is in there of TLS or of a
     /// request, also if a response gave it, is about another one, so nothing of it is taken over.
     pub(crate) fn reader(error: io::Error) -> Self {
-        Self::request_body(RequestBodyFailure::Reader(Contained::new(Arc::new(error))))
+        Self::request_body(RequestBodyFailure::Reader(Shared::new(Arc::new(error))))
     }
     pub(crate) fn impossible_count(count: straumr_base::BadCount) -> Self {
         Self::request_body(RequestBodyFailure::ImpossibleCount(count))
@@ -266,9 +266,9 @@ impl Error {
             call.origin = None;
         }
         if let Some(cause) = &mut self.source
-            && let Some(inner) = cause.error().downcast_ref::<Self>()
+            && let Some(inner) = cause.downcast_ref::<Self>()
         {
-            cause.error = Contained::new(Arc::new(inner.clone().without_origin()));
+            *cause = Shared::new(Arc::new(inner.clone().without_origin()));
         }
         if let Some(lost) = self.call.as_mut().and_then(|call| call.lost.as_mut()) {
             *lost = Arc::new(lost.iter().cloned().map(Self::without_origin).collect());

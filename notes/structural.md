@@ -16,8 +16,8 @@
 Shape and placement: facts that should be types, and moves, splits and rewrites.
 
 The hunters read the code and ran nothing, so an entry may be wrong. The text is theirs. An
-entry with several accounts was reported from several scopes. `BUG`, `CON` and `STR` entries
-are in `bugs.md`, `consolidations.md` and `structural.md`. The raw report of a scope is
+entry with several accounts was reported from several scopes. `BUG` and `STR` entries
+are in `bugs.md` and `structural.md`. The raw report of a scope is
 `git show 8c91961c:notes/hunt-SCOPE.md`.
 
 ## STR-021 - Measure single-block x86 GHASH against the last POLYVAL power
@@ -64,10 +64,3 @@ and mutable certificate properties under concurrent validation. Check collection
 chain selection. On macOS establish a safe shared lifetime and thread contract for retained
 SecCertificate objects before caching them. Re-read trust settings in every domain per check.
 Compare expired pins, changed settings, errors and concurrent use on both native bindings.
-
-## STR-921 - Single tests stand between production items in most crates
-
-A `#[test]` at the left margin of a file that is not named `tests.rs` or `*_tests.rs` is found in straumr-ws,
-straumr-host and other crates. Some of those files are test modules under another name. The textlint
-`tests-in-modules` keeps the paths that it names free of them. The same rule can take in the others one by one,
-until its path is `crates/*/src/**/*.rs`.

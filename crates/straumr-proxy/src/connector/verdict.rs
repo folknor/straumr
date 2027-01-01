@@ -301,7 +301,7 @@ mod tests {
             (tls(Tls::Worker(TlsWorkerFailure::Lost)), false),
             (tls(Tls::Worker(TlsWorkerFailure::SignerWaits)), false),
             (
-                Error::ProxyTlsSetup(straumr_dial::TlsSetupError::Factory(broken()).into()),
+                Error::ProxyTlsSetup(straumr_dial::TlsSetupError::factory(broken()).into()),
                 false,
             ),
         ] {

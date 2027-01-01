@@ -303,7 +303,7 @@ pub struct VerifierUnavailable(Why);
 
 #[derive(Clone)]
 enum Why {
-    Failed(Arc<dyn core::error::Error + Send + Sync>),
+    Failed(straumr_base::SharedCause),
     /// A refusal that chose `internal_error`.
     Answered(Arc<CertificateError>),
 }
@@ -311,7 +311,7 @@ enum Why {
 impl VerifierUnavailable {
     /// The verifier could not check because of `cause`.
     pub fn new(cause: impl Into<Box<dyn core::error::Error + Send + Sync + 'static>>) -> Self {
-        Self(Why::Failed(Arc::from(cause.into())))
+        Self(Why::Failed(straumr_base::SharedCause::from_error(cause)))
     }
 
     pub(crate) fn answered(refusal: CertificateError) -> Self {
@@ -334,7 +334,7 @@ impl VerifierUnavailable {
 impl PartialEq for VerifierUnavailable {
     fn eq(&self, other: &Self) -> bool {
         match (&self.0, &other.0) {
-            (Why::Failed(one), Why::Failed(other)) => Arc::ptr_eq(one, other),
+            (Why::Failed(one), Why::Failed(other)) => straumr_base::SharedCause::ptr_eq(one, other),
             (Why::Answered(one), Why::Answered(other)) => Arc::ptr_eq(one, other),
             _ => false,
         }

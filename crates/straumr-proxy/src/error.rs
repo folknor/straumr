@@ -498,11 +498,11 @@ pub enum HandshakeError {
     /// of the proxy.
     LoginDenied {
         identity: crate::credentials::LoginIdentity,
-        cause: Box<dyn std::error::Error + Send + Sync>,
+        cause: straumr_base::SharedCause,
     },
     /// A `LoginProvider` failed for a reason of its own, as `source()` has it. What
     /// that says of a proxy or of TLS is not about this connection.
-    LoginProvider(Box<dyn std::error::Error + Send + Sync>),
+    LoginProvider(straumr_base::SharedCause),
     /// No unused count remains for this Digest nonce.
     DigestCountExhausted,
     /// All tracked proxy login slots are occupied.

@@ -129,7 +129,7 @@ Tests and tools, which are not in the published packages except for the first:
 
 - [ ] `straumr-crypto/src/memcheck.rs`: requests to Valgrind in assembly, for a test.
   Bench: N/A
-- [ ] Allocators that count or inspect allocations: `straumr-test-support/src/counting.rs`
+- [ ] Allocators that count or inspect allocations: `straumr-test-base/src/counting.rs`
   and `src/freed.rs`, which looks at what is freed and reads it with assembly, for the allocation
   and wipe tests of several crates, and `devtools/bench/src/alloc.rs`. The trait `GlobalAlloc` is
   unsafe, so there is no other way to write one.

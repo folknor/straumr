@@ -20,7 +20,7 @@ mod lock;
 mod locks;
 #[doc(hidden)]
 pub mod panics;
-pub use panics::Shared;
+pub use panics::{Shared, SharedCause};
 mod peer;
 #[cfg(feature = "shortage")]
 #[doc(hidden)]

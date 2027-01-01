@@ -15,7 +15,7 @@ use super::*;
 use futures_lite::{AsyncRead, Stream};
 #[cfg(feature = "blocking")]
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-#[cfg(any(test, feature = "blocking"))]
+#[cfg(feature = "blocking")]
 use std::sync::Arc;
 use std::{
     pin::Pin,
@@ -366,7 +366,7 @@ pub(crate) mod tests {
                     (
                         Some(RequestBodyFailure::Reader(first)),
                         Some(RequestBodyFailure::Reader(again)),
-                    ) => assert!(Arc::ptr_eq(first, again)),
+                    ) => assert!(straumr_base::Shared::ptr_eq(first, again)),
                     (first, again) => assert_eq!(format!("{first:?}"), format!("{again:?}")),
                 }
             }

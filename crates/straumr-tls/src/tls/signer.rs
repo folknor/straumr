@@ -26,10 +26,10 @@
 
 use crate::signature_registry::SignatureScheme;
 use alloc::boxed::Box;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 #[cfg(all(test, unix))]
 use core::time::Duration;
+use straumr_base::SharedCause;
 use straumr_base::Shown;
 use straumr_base::entropy::EntropySource;
 
@@ -141,12 +141,12 @@ pub trait SignOp: Send {
 /// Two of them are equal if they are the same failure, reported twice. `Debug` shows the
 /// cause only if it is known to quote nothing. `source()` gives it in any case.
 #[derive(Clone)]
-pub struct SignerFailure(Arc<dyn core::error::Error + Send + Sync>);
+pub struct SignerFailure(SharedCause);
 
 impl SignerFailure {
     /// The signer failed because of `cause`.
     pub fn new(cause: impl Into<Box<dyn core::error::Error + Send + Sync + 'static>>) -> Self {
-        Self(Arc::from(cause.into()))
+        Self(SharedCause::from_error(cause))
     }
 }
 
@@ -158,7 +158,7 @@ impl From<SignerFailure> for Error {
 
 impl PartialEq for SignerFailure {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        SharedCause::ptr_eq(&self.0, &other.0)
     }
 }
 

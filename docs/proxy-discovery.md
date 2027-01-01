@@ -1338,6 +1338,11 @@ blocks the configured password exactly when `identity.is_configured()` is true. 
 becomes `HandshakeError::LoginProvider` and is not remembered. Negotiate and NTLM prove
 the user to the proxy; only TLS proves the proxy.
 
+Use `LoginError::denied(cause)` or `LoginError::other(cause)` to supply a cause.
+Both the login and the handshake carry it in a `straumr_base::SharedCause`.
+Use `downcast_ref` to inspect it. Even a handle moved out of the error contains
+a panic when the last reference drops.
+
 ### SOCKS
 
 SOCKS credentials are validated when the proxy is parsed or constructed, and

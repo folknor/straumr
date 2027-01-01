@@ -240,6 +240,28 @@ fn a_policy_that_cannot_be_used_reaches_nobody() {
         let error = TlsError::Certificate(CertificateReason::Expired.into());
         Err(io::Error::new(io::ErrorKind::InvalidData, error))
     });
+    let setup = futures_lite::future::block_on(
+        elsewhere.client(elsewhere.target("example.test", &[]).unwrap()),
+    )
+    .err()
+    .unwrap();
+    let as_io = io::Error::from(setup);
+    assert_eq!(as_io.kind(), io::ErrorKind::InvalidInput);
+    assert!(TlsError::of(&as_io).is_none());
+    let setup = as_io
+        .get_ref()
+        .unwrap()
+        .downcast_ref::<TlsSetupError>()
+        .unwrap();
+    let original = std::error::Error::source(setup)
+        .unwrap()
+        .downcast_ref::<io::Error>()
+        .unwrap();
+    assert!(matches!(
+        TlsError::of(original),
+        Some(TlsError::Certificate(_))
+    ));
+
     let mut request = target("https://example.test/");
     request.address = Some(listener.local_addr().unwrap());
     let error = run(&Direct(elsewhere), request).err().unwrap();

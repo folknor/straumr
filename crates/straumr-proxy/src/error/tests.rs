@@ -38,14 +38,17 @@ fn reachability_for_route_selection_and_pac_fetches() {
         ),
         (R::ProxyTls(broken()), false),
         (
-            R::ProxyTlsSetup(straumr_dial::TlsSetupError::Factory(broken()).into()),
+            R::ProxyTlsSetup(straumr_dial::TlsSetupError::factory(broken()).into()),
             false,
         ),
     ] {
         assert_eq!(error.unreachable(), unreachable, "{error:?}");
     }
     for (error, unreachable) in [
-        (H::LoginProvider(H::Io(broken()).into()), false),
+        (
+            H::LoginProvider(straumr_base::SharedCause::from_error(H::Io(broken()))),
+            false,
+        ),
         (H::AuthenticationRequired, false),
         (H::HeaderRejected, false),
         (H::ExchangeRejected, false),
@@ -53,7 +56,7 @@ fn reachability_for_route_selection_and_pac_fetches() {
         (
             H::LoginDenied {
                 identity: crate::LoginIdentity::INDEPENDENT,
-                cause: broken().into(),
+                cause: straumr_base::SharedCause::from_error(broken()),
             },
             false,
         ),
@@ -135,7 +138,7 @@ fn foreign_text_is_in_no_debug_and_no_display() {
         assert!(!format!("{wrapped:?}").contains(MARKER));
     }
     for error in [
-        R::ProxyTlsSetup(straumr_dial::TlsSetupError::Factory(foreign()).into()),
+        R::ProxyTlsSetup(straumr_dial::TlsSetupError::factory(foreign()).into()),
         R::ProxyTls(foreign()),
         R::Dial {
             target: DialTarget::Proxy,
@@ -143,10 +146,12 @@ fn foreign_text_is_in_no_debug_and_no_display() {
             source: crate::DialFailure::new(DialError::Local(foreign())),
         },
         R::Handshake(H::Io(foreign())),
-        R::Handshake(H::LoginProvider(foreign().into())),
+        R::Handshake(H::LoginProvider(straumr_base::SharedCause::from_error(
+            foreign(),
+        ))),
         R::Handshake(H::LoginDenied {
             identity: crate::LoginIdentity::INDEPENDENT,
-            cause: foreign().into(),
+            cause: straumr_base::SharedCause::from_error(foreign()),
         }),
     ] {
         assert!(!format!("{error:?} {error:#?} {error}").contains(MARKER));
@@ -154,7 +159,7 @@ fn foreign_text_is_in_no_debug_and_no_display() {
         assert!(!format!("{:?}", io::Error::from(error)).contains(MARKER));
     }
     for failure in [
-        F::OriginTlsSetup(straumr_dial::TlsSetupError::Factory(foreign()).into()),
+        F::OriginTlsSetup(straumr_dial::TlsSetupError::factory(foreign()).into()),
         F::OriginTls {
             route: RouteTaken::Direct,
             source: foreign(),
@@ -317,7 +322,9 @@ fn a_provider_failure_keeps_its_own_stage_even_with_a_nested_connection_error() 
     };
     assert_eq!(origin.step(), Some(ConnectStep::OriginTls));
     let nested = crate::ConnectError::before(origin);
-    let provider = R::Handshake(H::LoginProvider(Box::new(nested)));
+    let provider = R::Handshake(H::LoginProvider(straumr_base::SharedCause::from_error(
+        nested,
+    )));
     assert_eq!(provider.step(), Some(RouteStep::Login));
     assert!(provider.tls().is_none());
     assert!(!format!("{provider:?} {provider}").contains("private"));
@@ -365,8 +372,8 @@ fn settings_messages_name_the_source_field_and_reason() {
 #[test]
 fn tls_setup_is_invalid_input_for_either_peer() {
     for error in [
-        F::OriginTlsSetup(straumr_dial::TlsSetupError::Factory(io::Error::other("policy")).into()),
-        F::ProxyTlsSetup(straumr_dial::TlsSetupError::Factory(io::Error::other("policy")).into()),
+        F::OriginTlsSetup(straumr_dial::TlsSetupError::factory(io::Error::other("policy")).into()),
+        F::ProxyTlsSetup(straumr_dial::TlsSetupError::factory(io::Error::other("policy")).into()),
     ] {
         assert_eq!(
             io::Error::from(crate::ConnectError::before(error)).kind(),
@@ -395,7 +402,9 @@ fn a_login_failure_names_the_operation_and_ends_the_search() {
         (H::HeaderRejected, Cause::HeaderRejected),
         (H::ExchangeRejected, Cause::ExchangeRejected),
         (
-            H::LoginProvider(io::Error::other("private").into()),
+            H::LoginProvider(straumr_base::SharedCause::from_error(io::Error::other(
+                "private",
+            ))),
             Cause::LoginProvider,
         ),
         (H::LoginCapacity, Cause::LoginCapacity),

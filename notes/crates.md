@@ -93,8 +93,7 @@ Below both halves are the errors that an application puts into an `io::Error` (`
 the events. The driver shows such an error without quoting anybody and copies it for a worker, and a `dyn Error` can be
 asked for a type that is known only. The lint `server-application-boundary` keeps the names of the application out of all else.
 
-**Test kit**: `codings` (1.9k lines, with `mbrotli`, `twox-hash`, `crc32fast`) leaves `straumr-test-support` for an unpublished `straumr-test-codings`. The other
-kits stay, `straumr-test-ws` with its 16 lines too: each stands on the finished crate that it is for, and costs nothing.
+**Test kit**: the content codings are behind the feature `codings` of `straumr-test-wire`, with no crate of their own.
 
 ## Why each border
 
@@ -154,6 +153,6 @@ and scripts. `scripts/check_release.py`, `check_tls_evidence.py`, `check_vectors
    Keeping those operations private lets the server enforce their order. Reconsider only when
    there is a real second user of one half.
 
-At any time: `straumr-test-codings`, and the guards of the ws engine, the proxy protocol and the ureq connector.
+At any time: the guards of the ws engine, the proxy protocol and the ureq connector.
 
 A release can be made after 3, 4 or 5. Step 2 removed the old time crate before the first release of host.

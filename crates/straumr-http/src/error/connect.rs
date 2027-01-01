@@ -78,8 +78,8 @@ impl Error {
             Some((peer, t)) => Some(Known::Tls(peer, t.clone())),
             None => e.told().map(|told| Known::Told(told.into())),
         };
-        let known = known.map(|known| Contained::new(Arc::new(known)));
-        let source = e.shared_source().map(|error| Cause { error });
+        let known = known.map(|known| Shared::new(Arc::new(known)));
+        let source = e.shared_source();
         Self {
             source,
             known,

@@ -24,6 +24,14 @@ compiler comes first. After that each crate has what replaces what, and what els
 - Web routes answer QUERY with 400 for a missing, empty or repeated Content-Type.
   Handlers still check the declared type against the content.
 
+- TLS signer, verifier, signer wait and factory errors and proxy login errors
+  contain a panic when dropping an application cause. **Breaking:** login
+  and handshake variants take `straumr_base::SharedCause`. Use
+  `LoginError::denied` or `LoginError::other` and inspect causes by reference.
+  HTTP reader and connection errors and dial's shared error accessors use
+  `Shared` handles. Construct a TLS factory failure with `TlsSetupError::factory`.
+  Conversion to I/O now reports `InvalidInput` with the setup error as payload
+  and the factory's I/O error as its source.
 - Shared clocks, connectors, resolvers and TLS and proxy callbacks contain
   a panic on final drop. A key log destructor can no longer interrupt TLS
   teardown. `WriterKeyLog` also contains a panic dropping its writer during
