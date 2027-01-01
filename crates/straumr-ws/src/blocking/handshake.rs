@@ -13,10 +13,6 @@ fn run<S: BoundedIo, P: OpeningPhase>(
     mut port: Blocking<'_, S, impl FnMut(&mut S, Goodbye) -> io::Result<()>>,
 ) -> P::Done {
     let clock = deadline.clock();
-    assert!(
-        straumr_host::BlockingClock::supports(clock.as_ref()),
-        "a blocking WebSocket needs an independent clock"
-    );
     let now = || straumr_base::time::now(clock.as_ref());
     let mut session = Session::opening(phase, deadline.end());
     loop {
@@ -116,6 +112,11 @@ pub fn accept_with<S: Punctual>(
     )
 }
 
+fn blocking_clock(deadline: &Cutoff) -> io::Result<straumr_host::BlockingClock> {
+    straumr_host::BlockingClock::new(deadline.clock().clone())
+        .ok_or_else(|| io::ErrorKind::InvalidInput.into())
+}
+
 fn by_default() -> Cutoff {
     Cutoff::after(
         SystemClock::shared().clone(),
@@ -136,9 +137,8 @@ fn by_default() -> Cutoff {
 /// Returns an I/O timeout if the deadline elapses, or an error from
 /// [`accept_with`].
 ///
-/// # Panics
-///
-/// If the cutoff clock depends on an executor to advance.
+/// A cutoff that needs an executor returns [`Error::Io`] with
+/// [`InvalidInput`](io::ErrorKind::InvalidInput) before any I/O.
 ///
 /// # Examples
 ///
@@ -170,6 +170,7 @@ fn accept_by<S: Punctual>(
     deadline: &Cutoff,
     transport: TransportTimeout,
 ) -> Result<(WebSocket<S>, Negotiated), Error> {
+    let clock = blocking_clock(deadline)?;
     let phase = opening::Server::new(opening, policy);
     let phase_id = phase.id;
     let (driver, request) = run(
@@ -197,10 +198,7 @@ fn accept_by<S: Punctual>(
             },
         },
     )?;
-    Ok((
-        WebSocket::opened(stream, driver, deadline.clock().clone()),
-        request,
-    ))
+    Ok((WebSocket::opened(stream, driver, clock), request))
 }
 
 /// Opens a WebSocket over `stream` as a client: writes the request for what
@@ -291,9 +289,8 @@ pub fn connect_with<S: BoundedIo>(
 ///
 /// Returns an I/O timeout on expiry, or an error from [`connect_with`].
 ///
-/// # Panics
-///
-/// If the cutoff clock depends on an executor to advance.
+/// A cutoff that needs an executor returns [`Error::Io`] with
+/// [`InvalidInput`](io::ErrorKind::InvalidInput) before any I/O.
 ///
 /// # Examples
 ///
@@ -314,6 +311,7 @@ fn connect_by<S: BoundedIo>(
     deadline: &Cutoff,
     transport: TransportTimeout,
 ) -> Result<(WebSocket<S>, Option<crate::opening::Subprotocol>), Error> {
+    let clock = blocking_clock(deadline)?;
     let client = opening::client(destination, handshake)?;
     let (driver, protocol) = run(
         opening::Client::new(client),
@@ -326,10 +324,7 @@ fn connect_by<S: BoundedIo>(
             discard: S::read,
         },
     )?;
-    Ok((
-        WebSocket::opened(stream, driver, deadline.clock().clone()),
-        protocol,
-    ))
+    Ok((WebSocket::opened(stream, driver, clock), protocol))
 }
 
 #[cfg(test)]

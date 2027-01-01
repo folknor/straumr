@@ -337,9 +337,9 @@ impl<S: Socket> TimedSocket<S> {
     /// A read that waits until `end` and not for the read timeout. It takes what is
     /// there even if `end` has passed.
     ///
-    /// # Panics
-    /// If `end` is not of the system's clock.
+    /// Returns [`InvalidInput`](ErrorKind::InvalidInput) for a deadline on another timeline.
     pub fn read_until(&mut self, buf: &mut [u8], end: Deadline) -> io::Result<usize> {
+        system_deadline(end)?;
         if buf.is_empty() {
             return Ok(0);
         }
@@ -351,9 +351,9 @@ impl<S: Socket> TimedSocket<S> {
     /// `end` has passed it begins nothing, though there may be room by now. What it had
     /// begun by then can still succeed.
     ///
-    /// # Panics
-    /// If `end` is not of the system's clock.
+    /// Returns [`InvalidInput`](ErrorKind::InvalidInput) for a deadline on another timeline.
     pub fn write_until(&mut self, data: &[u8], end: Deadline) -> io::Result<usize> {
+        system_deadline(end)?;
         if data.is_empty() {
             return Ok(0);
         }
@@ -372,6 +372,14 @@ impl<S: Socket> TimedSocket<S> {
             flags,
             op,
         }
+    }
+}
+
+fn system_deadline(end: Deadline) -> io::Result<()> {
+    if crate::timer::belongs(end, straumr_base::time::TimeBase::System) {
+        Ok(())
+    } else {
+        Err(ErrorKind::InvalidInput.into())
     }
 }
 
@@ -531,6 +539,40 @@ mod tests {
             TimedSocket::new(near).unwrap(),
             listener.accept().unwrap().0,
         )
+    }
+
+    #[test]
+    fn a_foreign_deadline_is_refused_before_any_io() {
+        let (mut near, mut far) = pair();
+        let base = straumr_base::time::TimeSource::new(()).base();
+        let wrong = Deadline::At(base.reading(Instant::now()));
+        for data in [&mut [0][..], &mut [][..]] {
+            assert_eq!(
+                near.read_until(data, wrong).unwrap_err().kind(),
+                ErrorKind::InvalidInput
+            );
+            assert_eq!(
+                near.write_until(data, wrong).unwrap_err().kind(),
+                ErrorKind::InvalidInput
+            );
+        }
+        let past = Deadline::At(Reading::system());
+        assert_eq!(
+            near.read_until(&mut [0], past).unwrap_err().kind(),
+            WouldBlock
+        );
+        assert_eq!(near.write_until(&[1], past).unwrap_err().kind(), WouldBlock);
+        assert_eq!(near.write_until(&[2], Deadline::Never).unwrap(), 1);
+        let mut byte = [0];
+        far.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, [2]);
+        far.write_all(&[3]).unwrap();
+        assert_eq!(
+            near.read_until(&mut byte, Deadline::after(Reading::system(), patience()))
+                .unwrap(),
+            1
+        );
+        assert_eq!(byte, [3]);
     }
 
     #[test]

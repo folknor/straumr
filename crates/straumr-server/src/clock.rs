@@ -65,12 +65,9 @@ thread_local! {
 }
 
 impl Clocks {
-    pub(crate) fn check_blocking(&self) -> Result<(), crate::InvalidSetting> {
-        if straumr_host::BlockingClock::supports(self.clock().as_ref()) {
-            Ok(())
-        } else {
-            Err(crate::InvalidSetting::BlockingClock)
-        }
+    pub(crate) fn blocking(&self) -> Result<straumr_host::BlockingClock, crate::InvalidSetting> {
+        straumr_host::BlockingClock::new(self.clock().clone())
+            .ok_or(crate::InvalidSetting::BlockingClock)
     }
 
     /// The monotonic clock, or the system's if there is none.

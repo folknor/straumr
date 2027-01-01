@@ -119,7 +119,7 @@ fn blocking_driver(role: Role, room: Room) {
         blocking::Untimed(Silent(room)),
         close,
         conn,
-        hand.handle(),
+        straumr_host::BlockingClock::new(hand.handle()).unwrap(),
     );
     let first = ws.read();
     assert_eq!(first.is_ok(), room == Room::Everything, "{first:?}");

@@ -60,7 +60,7 @@ impl Engine {
         .ready()?;
         // Dropped however this ends, once the listener has cut off whoever is left.
         let (poller, _watcher) = Poller::start(
-            self.config.transport.clocks.clock().clone(),
+            ready.clock().clone(),
             threads.clone(),
             self.poll_retry.get(),
         )?;
@@ -180,6 +180,7 @@ impl Worker {
                 let outbox = Outbox::new(
                     (slot.socket().clone(), slot.seat.key),
                     &self.poller,
+                    stream.link.io.blocking.clone(),
                     life.limits().clone(),
                     (self.session_output, stream.pace.timeout()),
                 );

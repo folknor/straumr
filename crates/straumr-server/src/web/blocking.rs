@@ -218,7 +218,7 @@ impl Server {
     /// Zero workers can deliberately exclude synchronous work. Zero timeouts
     /// expire immediately, even when only one kind of reply needs the budget.
     pub fn validate(&self) -> Result<(), InvalidSetting> {
-        self.config.transport.clocks.check_blocking()?;
+        self.config.transport.clocks.blocking()?;
         self.app.check(crate::streaming::Entry::Threads)?;
         self.admission
             .validate_listeners(self.listener, self.sources.len())

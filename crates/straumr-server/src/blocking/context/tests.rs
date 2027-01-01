@@ -3,6 +3,7 @@ use super::*;
 #[test]
 fn probe_failure_survives_callback_cancellation() {
     let driver = Driver::standalone(
+        straumr_host::BlockingClock::system(),
         Config::default(),
         straumr_base::time::Reading::system(),
         crate::events::Whose::default(),
@@ -23,4 +24,22 @@ fn probe_failure_survives_callback_cancellation() {
         ctx.probe_error(io::ErrorKind::UnexpectedEof.into()),
         Cancelled::PeerDisconnected(io::ErrorKind::ConnectionAborted)
     );
+}
+
+#[test]
+fn a_foreign_deadline_leaves_the_reply_for_a_valid_wait() {
+    let driver = Driver::standalone(
+        straumr_host::BlockingClock::system(),
+        Config::default(),
+        straumr_base::time::Reading::system(),
+        crate::events::Whose::default(),
+    );
+    let ctx = Context::new(&driver, None, true);
+    let (tx, rx) = reply_channel();
+    let other = straumr_test_support::HandClock::new();
+    let end = Deadline::At(other.time());
+    assert_eq!(ctx.wait(&rx, end), Ok(Wait::WrongClock));
+    tx.send(7).unwrap();
+    assert_eq!(ctx.wait(&rx, end), Ok(Wait::WrongClock));
+    assert_eq!(ctx.wait(&rx, Deadline::Never), Ok(Wait::Ready(7)));
 }

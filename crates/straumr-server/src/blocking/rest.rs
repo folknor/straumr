@@ -7,7 +7,6 @@ use crate::model::HandlerWaitFailure as Failure;
 use crate::time::Deadline;
 use rustix::event::{PollFlags, poll};
 use std::{sync::Arc, task::Waker, time::Instant};
-use straumr_base::time::Clock;
 use straumr_host::{Alone, Sleeper, Timer};
 
 /// What has ended a rest. Each is a call to look again.
@@ -34,22 +33,17 @@ pub(super) struct Beside<'a> {
 }
 
 impl<'a> Rest<'a> {
-    pub fn alone(clock: &straumr_base::Shared<dyn Clock>) -> Self {
-        Self::Alone(Sleeper::alone(straumr_host::BlockingClock::require(
-            clock.clone(),
-        )))
+    pub fn alone(clock: &straumr_host::BlockingClock) -> Self {
+        Self::Alone(Sleeper::alone(clock.clone()))
     }
     /// Alone if the system has no descriptor for it.
-    pub fn beside(slot: &'a Slot, clock: &straumr_base::Shared<dyn Clock>) -> Self {
+    pub fn beside(slot: &'a Slot, clock: &straumr_host::BlockingClock) -> Self {
         let home = (&slot.hall().driver, &slot.sink);
         let Some(bell) = Borrowed::open(home, Bell::new) else {
             return Self::alone(clock);
         };
         Self::Beside(Beside {
-            timer: Timer::new(
-                straumr_host::BlockingClock::require(clock.clone()),
-                bell.bell.waker(),
-            ),
+            timer: Timer::new(clock.clone(), bell.bell.waker()),
             bell,
             client: slot.socket(),
         })

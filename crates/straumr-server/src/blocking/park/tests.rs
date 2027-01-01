@@ -66,8 +66,12 @@ fn a_change_takes_no_event_along() {
 /// Also one whose own time has long passed, and one nobody watches.
 #[test]
 fn whoever_is_hurried_runs_on_a_thread_of_the_server() {
-    let (poller, watcher) =
-        Poller::start(system(), Threads::default(), Duration::from_secs(60)).unwrap();
+    let (poller, watcher) = Poller::start(
+        straumr_host::BlockingClock::system(),
+        Threads::default(),
+        Duration::from_secs(60),
+    )
+    .unwrap();
     let (tx, rx) = mpsc::channel();
     // If TCP finds room, it is not the hurry that has it run. The rest holds then too.
     let full = Connection::each().map(|connection| (Interest::Room, connection));
@@ -217,7 +221,7 @@ fn stale_readiness_cannot_end_a_retry_pause_or_an_application_wait() {
 #[test]
 fn readiness_and_notification_claim_a_parked_task_once() {
     let (poller, watcher) = Poller::start(
-        system(),
+        straumr_host::BlockingClock::system(),
         Threads::default(),
         crate::tuning::streaming::DEFAULT_POLL_RETRY,
     )
@@ -263,7 +267,7 @@ fn readiness_and_notification_claim_a_parked_task_once() {
 #[test]
 fn parks_expires_notifies_and_stops() {
     let (poller, watcher) = Poller::start(
-        system(),
+        straumr_host::BlockingClock::system(),
         Threads::default(),
         crate::tuning::streaming::DEFAULT_POLL_RETRY,
     )
@@ -366,8 +370,12 @@ fn is_left_alone(poller: &Poller, key: u64) -> bool {
 /// the thread that calls.
 #[test]
 fn whoever_is_roused_runs_on_a_thread_of_the_server() {
-    let (poller, watcher) =
-        Poller::start(system(), Threads::default(), Duration::from_secs(60)).unwrap();
+    let (poller, watcher) = Poller::start(
+        straumr_host::BlockingClock::system(),
+        Threads::default(),
+        Duration::from_secs(60),
+    )
+    .unwrap();
     let (tx, rx) = mpsc::channel();
     // A peer that has gone would be a reason to run as well.
     let (_peer, socket) = pair();
@@ -527,7 +535,7 @@ fn the_clock_does_not_go_with_a_waker() {
     let (tx, rx) = mpsc::channel();
     let clock = Arc::new(Told(system(), tx));
     let (poller, watcher) = Poller::start(
-        straumr_base::Shared::new(clock),
+        straumr_host::BlockingClock::new(clock).unwrap(),
         Threads::default(),
         Duration::from_secs(60),
     )
@@ -543,8 +551,12 @@ fn the_clock_does_not_go_with_a_waker() {
 /// registration that is meant, or for one that waits for room.
 #[test]
 fn a_registration_is_claimed_only_by_whoever_means_it() {
-    let (poller, watcher) =
-        Poller::start(system(), Threads::default(), Duration::from_secs(60)).unwrap();
+    let (poller, watcher) = Poller::start(
+        straumr_host::BlockingClock::system(),
+        Threads::default(),
+        Duration::from_secs(60),
+    )
+    .unwrap();
     let (tx, rx) = mpsc::channel();
     let park = |interest| {
         // Later is not looked at for a minute, whatever room there is.
@@ -616,7 +628,9 @@ fn the_poller_never_calls_the_clock_under_its_table_lock() {
         let (closed, closing) = mpsc::channel();
         let watching = Arc::clone(&poller);
         let watched = Arc::clone(&clock);
-        thread::spawn(move || watching.run(straumr_base::Shared::new(watched), closed));
+        thread::spawn(move || {
+            watching.run(straumr_host::BlockingClock::new(watched).unwrap(), closed);
+        });
         let watcher = Watcher {
             poller: Arc::clone(&poller),
             closing,
@@ -657,7 +671,8 @@ fn the_poller_never_calls_the_clock_under_its_table_lock() {
 #[test]
 fn a_repeated_clock_panic_does_not_grow_the_saved_batch() {
     let poller = Poller::idle(Threads::default(), Duration::from_millis(1)).unwrap();
-    let clock = AskedClock::new(|| panic!("test clock panic")).handle();
+    let clock =
+        straumr_host::BlockingClock::new(AskedClock::new(|| panic!("test clock panic"))).unwrap();
     let (_peer, socket) = pair();
     poller.park(
         crate::test_key(7, 0),
@@ -670,7 +685,9 @@ fn a_repeated_clock_panic_does_not_grow_the_saved_batch() {
     let mut keys = vec![WatchToken::new(7).unwrap()];
     let mut waits = Failing::default();
     for _ in 0..3 {
-        contain(|| poller.watch(&clock, &mut keys, &mut waits, &mut Failing::default()));
+        contain(|| {
+            poller.watch(&clock, &mut keys, &mut waits, &mut Failing::default());
+        });
         assert_eq!(keys, [WatchToken::new(7).unwrap()]);
     }
     poller.forget(crate::test_id(7));
@@ -690,7 +707,7 @@ fn a_clock_that_panics_costs_a_pause_and_nobody_the_poller() {
     let sink = crate::EventSink::new(events);
     let threads = Threads::of_server(Timeout::After(Duration::ZERO), sink.weak());
     let (poller, watcher) = Poller::start(
-        straumr_base::Shared::new(clock),
+        straumr_host::BlockingClock::new(clock).unwrap(),
         threads,
         crate::tuning::streaming::DEFAULT_POLL_RETRY,
     )
@@ -735,7 +752,8 @@ fn the_end_leaves_nobody_behind_and_waits_for_nobody() {
         let threads = Threads::default();
         threads.set_barren(true);
         let retry = Duration::from_secs(60);
-        let (poller, watcher) = Poller::start(system(), threads, retry).unwrap();
+        let (poller, watcher) =
+            Poller::start(straumr_host::BlockingClock::system(), threads, retry).unwrap();
         let (tx, rx) = mpsc::channel();
         let (go, held) = mpsc::channel::<()>();
         // One that was called, and has a panic coming, and one still parked.
@@ -803,7 +821,7 @@ fn a_pause_misses_no_ring() {
 #[test]
 fn a_wait_always_ends_when_the_table_says() {
     let (poller, watcher) = Poller::start(
-        system(),
+        straumr_host::BlockingClock::system(),
         Threads::default(),
         crate::tuning::streaming::DEFAULT_POLL_RETRY,
     )
@@ -837,7 +855,12 @@ fn a_socket_nobody_watches_is_looked_at_in_turn() {
             .unwrap();
         (peer, socket)
     };
-    let (poller, watcher) = Poller::start(system(), Threads::default(), RETRY).unwrap();
+    let (poller, watcher) = Poller::start(
+        straumr_host::BlockingClock::system(),
+        Threads::default(),
+        RETRY,
+    )
+    .unwrap();
     let (tx, rx) = mpsc::channel();
     let (_peer, socket) = refused(&poller);
     let sent = tx.clone();
@@ -858,8 +881,12 @@ fn a_socket_nobody_watches_is_looked_at_in_turn() {
     );
     drop(watcher);
 
-    let (poller, watcher) =
-        Poller::start(system(), Threads::default(), Duration::from_secs(60)).unwrap();
+    let (poller, watcher) = Poller::start(
+        straumr_host::BlockingClock::system(),
+        Threads::default(),
+        Duration::from_secs(60),
+    )
+    .unwrap();
     for (key, reason) in [
         (1, WakeReason::Notified),
         (2, WakeReason::Stopping),
@@ -896,8 +923,12 @@ fn refused_sockets_are_told_once_per_streak() {
     let (tx, events) = mpsc::sync_channel(8);
     let sink = crate::EventSink::new(tx);
     let threads = Threads::of_server(Timeout::After(Duration::ZERO), sink.weak());
-    let (poller, watcher) =
-        Poller::start(system(), threads.clone(), Duration::from_secs(60)).unwrap();
+    let (poller, watcher) = Poller::start(
+        straumr_host::BlockingClock::system(),
+        threads.clone(),
+        Duration::from_secs(60),
+    )
+    .unwrap();
     drop(sink);
     // Epoll takes the same descriptor only once.
     let (_peer, refused) = pair();
@@ -997,7 +1028,7 @@ fn a_poller_on_a_clock_that_stands_still_looks_and_expires() {
     const HOUR: Duration = Duration::from_secs(3600);
     let clock = HandClock::new();
     let (poller, watcher) = Poller::start(
-        clock.handle(),
+        straumr_host::BlockingClock::new(clock.handle()).unwrap(),
         Threads::default(),
         crate::tuning::streaming::DEFAULT_POLL_RETRY,
     )

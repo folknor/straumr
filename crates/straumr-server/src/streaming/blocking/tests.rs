@@ -119,6 +119,7 @@ pub(super) fn link(socket: std::net::TcpStream, cfg: &Config) -> Link<Transport>
     Link {
         stream: Transport::Plain(Plain::new(endpoint::Endpoint::Tcp(Arc::new(socket)))),
         io: crate::blocking::transport::Conn::standalone(
+            cfg.transport.clocks.blocking().unwrap(),
             cfg.transport.clone(),
             cfg.transport.clocks.now(),
             super::super::Whose::default(),
@@ -549,7 +550,7 @@ fn a_connection_that_waits_too_late_tells_what_it_knows() {
         slot.phase(Phase::Upgrade);
         let threads = crate::streaming::Threads::default();
         let (poller, watcher) = Poller::start(
-            system(),
+            straumr_host::BlockingClock::system(),
             threads.clone(),
             crate::tuning::streaming::DEFAULT_POLL_RETRY,
         )
@@ -563,6 +564,7 @@ fn a_connection_that_waits_too_late_tells_what_it_knows() {
         let outbox = Outbox::new(
             (slot.socket().clone(), crate::test_key(1, 0)),
             &poller,
+            straumr_host::BlockingClock::system(),
             crate::life::Limits::listener(Arc::clone(slot.hall()), Deadline::Never, system()),
             (usize::MAX, straumr_base::time::Timeout::Off),
         );
@@ -622,7 +624,7 @@ fn a_session_that_has_failed_says_so_whatever_ends_its_output() {
     for off_thread in [None, Some(false), Some(true)] {
         let (slot, _events, _peer) = admitted();
         let (poller, watcher) = Poller::start(
-            system(),
+            straumr_host::BlockingClock::system(),
             crate::streaming::Threads::default(),
             crate::tuning::streaming::DEFAULT_POLL_RETRY,
         )
@@ -630,6 +632,7 @@ fn a_session_that_has_failed_says_so_whatever_ends_its_output() {
         let outbox = Outbox::new(
             (slot.socket().clone(), crate::test_key(1, 0)),
             &poller,
+            straumr_host::BlockingClock::system(),
             crate::life::Limits::listener(Arc::clone(slot.hall()), Deadline::Never, system()),
             (usize::MAX, straumr_base::time::Timeout::Off),
         );
@@ -1011,7 +1014,7 @@ fn a_parked_session_can_read_again_after_finding_nothing() {
     let cfg = Config::default();
     let mut link = attached(&slot, &cfg);
     let (poller, _watcher) = Poller::start(
-        system(),
+        straumr_host::BlockingClock::system(),
         crate::streaming::Threads::default(),
         crate::tuning::streaming::DEFAULT_POLL_RETRY,
     )
@@ -1019,6 +1022,7 @@ fn a_parked_session_can_read_again_after_finding_nothing() {
     let outbox = Outbox::new(
         (slot.socket().clone(), slot.seat.key),
         &poller,
+        straumr_host::BlockingClock::system(),
         link.io.life().limits().clone(),
         (crate::BLOCK, straumr_base::time::Timeout::Off),
     );
@@ -1052,7 +1056,7 @@ fn an_interrupted_session_parks_between_looks_and_hears_notifications() {
         &slot,
     );
     let (poller, _watcher) = Poller::start(
-        system(),
+        straumr_host::BlockingClock::system(),
         crate::streaming::Threads::default(),
         crate::tuning::streaming::DEFAULT_POLL_RETRY,
     )
@@ -1060,6 +1064,7 @@ fn an_interrupted_session_parks_between_looks_and_hears_notifications() {
     let outbox = Outbox::new(
         (slot.socket().clone(), slot.seat.key),
         &poller,
+        straumr_host::BlockingClock::system(),
         life.limits().clone(),
         (crate::BLOCK, straumr_base::time::Timeout::Off),
     );

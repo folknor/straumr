@@ -431,3 +431,45 @@ fn sample_options() -> crate::opening::client::ClientOptions {
         Ok(())
     }))
 }
+
+#[test]
+fn runtime_cutoffs_are_refused_before_either_opening() {
+    use straumr_base::time::{Sleep, TimeBase, TimeSource, Timeout};
+    struct Runtime(TimeSource<()>);
+    // own clock: HandClock advances independently and permits reads.
+    impl Clock for Runtime {
+        fn base(&self) -> TimeBase {
+            self.0.base()
+        }
+        fn now(&self) -> Instant {
+            panic!("no clock reading")
+        }
+        fn sleep_until(&self, _: Instant) -> Sleep {
+            panic!("no wait")
+        }
+    }
+    let deadline = Cutoff::after(Arc::new(Runtime(TimeSource::runtime(()))), Timeout::Off);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let server = listener.accept().unwrap().0;
+    let refused =
+        |e: Error| assert!(matches!(e, Error::Io(e) if e.kind() == io::ErrorKind::InvalidInput));
+    refused(
+        connect_until(
+            TimedSocket::new(client).unwrap(),
+            root(),
+            &sample_options(),
+            &deadline,
+        )
+        .unwrap_err(),
+    );
+    refused(
+        accept_until(
+            TimedSocket::new(server).unwrap(),
+            ServerOpening::new(),
+            &AcceptPolicy::new(),
+            &deadline,
+        )
+        .unwrap_err(),
+    );
+}

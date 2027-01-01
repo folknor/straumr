@@ -71,10 +71,16 @@ impl Rig {
         socket.set_nonblocking(true).unwrap();
         let socket = Endpoint::Tcp(Arc::new(socket));
         let threads = Threads::default();
-        let (poller, watcher) = Poller::start(clock.clone(), threads.clone(), retry).unwrap();
+        let (poller, watcher) = Poller::start(
+            straumr_host::BlockingClock::new(clock.clone()).unwrap(),
+            threads.clone(),
+            retry,
+        )
+        .unwrap();
         let outbox = Outbox::new(
             (socket.clone(), crate::test_key(7, 0)),
             &poller,
+            straumr_host::BlockingClock::new(clock.clone()).unwrap(),
             crate::life::Limits::listener(Hall::detached(), Deadline::Never, clock),
             (limit, timeout.into()),
         );
@@ -196,6 +202,7 @@ fn a_unix_peer_that_reads_no_more_is_found_without_any_timeout() {
         rig.outbox = Outbox::new(
             (socket.clone(), crate::test_key(7, 0)),
             &rig.poller,
+            straumr_host::BlockingClock::system(),
             crate::life::Limits::listener(Hall::detached(), Deadline::Never, system()),
             (usize::MAX, Timeout::Off),
         );
@@ -605,6 +612,7 @@ fn a_failure_is_named_once_and_for_what_ended_the_connection() {
         let outbox = Outbox::new(
             (rig.socket.clone(), crate::test_key(7, 0)),
             &rig.poller,
+            straumr_host::BlockingClock::system(),
             crate::life::Limits::listener(
                 Hall::detached(),
                 Deadline::At(straumr_base::time::Reading::system()),
@@ -648,6 +656,7 @@ fn a_failure_that_does_not_count_is_dropped_without_the_lock() {
     let over = Outbox::new(
         (rig.socket.clone(), crate::test_key(7, 0)),
         &rig.poller,
+        straumr_host::BlockingClock::system(),
         crate::life::Limits::listener(
             Hall::detached(),
             Deadline::At(straumr_base::time::Reading::system()),
@@ -735,6 +744,7 @@ fn a_stop_shortens_the_wait_and_an_abort_ends_it() {
         let outbox = Outbox::new(
             (rig.socket.clone(), crate::test_key(7, 0)),
             &rig.poller,
+            straumr_host::BlockingClock::system(),
             crate::life::Limits::listener(
                 Arc::clone(rig.outbox.limits.hall()),
                 Deadline::Never,
@@ -776,6 +786,7 @@ fn an_abandoned_queue_leaves_nothing_behind() {
         let outbox = Outbox::new(
             (rig.socket.clone(), crate::test_key(7, 0)),
             &rig.poller,
+            straumr_host::BlockingClock::system(),
             crate::life::Limits::listener(Hall::detached(), Deadline::Never, system()),
             (usize::MAX, Timeout::Off),
         );
@@ -895,6 +906,7 @@ fn the_outbox_never_calls_the_clock_under_its_lock() {
         let outbox = Outbox::new(
             (rig.socket.clone(), crate::test_key(7, 0)),
             &rig.poller,
+            straumr_host::BlockingClock::new(Arc::clone(&clock)).unwrap(),
             crate::life::Limits::listener(
                 Hall::detached(),
                 Deadline::Never,

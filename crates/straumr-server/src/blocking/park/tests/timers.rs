@@ -84,7 +84,7 @@ fn a_failed_dispatch_keeps_the_times_still_ahead() {
 #[test]
 fn parking_again_and_again_leaves_one_timer() {
     let (poller, watcher) = Poller::start(
-        system(),
+        straumr_host::BlockingClock::system(),
         Threads::default(),
         crate::tuning::streaming::DEFAULT_POLL_RETRY,
     )

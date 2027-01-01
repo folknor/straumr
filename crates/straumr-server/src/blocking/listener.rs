@@ -25,8 +25,10 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use std::task::Waker;
+#[cfg(test)]
 use straumr_base::time::Clock;
 use straumr_base::{RankedGuard, Signal, wakers::wake_all};
+use straumr_host::BlockingClock;
 use straumr_host::{Timer, Watched};
 
 pub(crate) use crate::admission::Origin;
@@ -81,6 +83,7 @@ impl Entry {
 /// How the threads of a server are reached. It holds none of what it wakes: whoever keeps the
 /// server's registry for longer keeps no descriptor and no thread of it.
 pub(crate) struct Blocking {
+    pub(crate) clock: BlockingClock,
     changed: Signal,
     /// That of the accept loop, which has it for as long as it runs.
     accept: Weak<Bell>,
@@ -168,8 +171,9 @@ impl Reaches for Blocking {
 
 impl Blocking {
     /// Without a poller, as the callback server is.
-    fn new(accept: Weak<Bell>) -> Self {
+    fn new(accept: Weak<Bell>, clock: BlockingClock) -> Self {
         Self {
+            clock,
             changed: Signal::default(),
             accept,
             bells: BellsLock::new(Some(Vec::new())),
@@ -289,14 +293,13 @@ impl ShutdownHandle {
     pub fn wait(&self, timeout: straumr_base::time::Timeout) -> usize {
         // Nobody is registered without a hall.
         self.hall()
-            .map_or(0, |hall| hall.wait_on(hall.clock(), timeout))
+            .map_or(0, |hall| hall.wait_on(&hall.driver.clock, timeout))
     }
 
     /// The same by the system's time, whatever that of the server says.
     #[cfg(feature = "stub")]
     pub(crate) fn wait_really(&self, timeout: straumr_base::time::Timeout) -> usize {
-        let clock: straumr_base::Shared<dyn Clock> =
-            straumr_base::Shared::new(Arc::new(straumr_host::SystemClock));
+        let clock = BlockingClock::system();
         self.hall().map_or(0, |hall| hall.wait_on(&clock, timeout))
     }
 }
@@ -312,7 +315,7 @@ impl Hall<Blocking> {
     #[cfg(test)]
     pub(crate) fn detached_on(clock: straumr_base::Shared<dyn Clock>) -> Arc<Self> {
         Arc::new(Self::new(
-            Blocking::new(Weak::new()),
+            Blocking::new(Weak::new(), BlockingClock::new(clock.clone()).unwrap()),
             clock,
             &Admission::default(),
             Before::default(),
@@ -339,10 +342,10 @@ impl Hall<Blocking> {
 
     fn wait_on(
         self: &Arc<Self>,
-        clock: &straumr_base::Shared<dyn Clock>,
+        clock: &BlockingClock,
         timeout: straumr_base::time::Timeout,
     ) -> usize {
-        let deadline = Deadline::after(straumr_base::time::now(clock.as_ref()), timeout);
+        let deadline = Deadline::after(straumr_base::time::now(clock.clock().as_ref()), timeout);
         let mut sleeper = self.sleeper(clock);
         loop {
             sleeper.begin();
@@ -359,16 +362,13 @@ impl Hall<Blocking> {
 
     /// For a thread that sleeps until something happens to the registry, or a time comes on
     /// `clock`.
-    pub(crate) fn sleeper(self: &Arc<Self>, clock: &straumr_base::Shared<dyn Clock>) -> Sleeper {
-        Sleeper::new(
-            Registered(Arc::clone(self)),
-            straumr_host::BlockingClock::require(clock.clone()),
-        )
+    pub(crate) fn sleeper(self: &Arc<Self>, clock: &BlockingClock) -> Sleeper {
+        Sleeper::new(Registered(Arc::clone(self)), clock.clone())
     }
 
     /// Wait for the connections after a stop, until they have ended or are cut off.
     fn drained(self: &Arc<Self>, term: &Term<Blocking>) -> DrainReport {
-        let mut sleeper = self.sleeper(self.clock());
+        let mut sleeper = self.sleeper(&self.driver.clock);
         loop {
             sleeper.begin();
             match term.drain(self.now()) {
@@ -386,7 +386,7 @@ impl Hall<Blocking> {
 
     /// Sleep until a stop, until `end`, or until `cap` by the time of the system.
     fn pause(self: &Arc<Self>, end: Deadline, cap: Instant) {
-        let mut sleeper = self.sleeper(self.clock());
+        let mut sleeper = self.sleeper(&self.driver.clock);
         sleeper.begin();
         let _late = sleeper.sleep(end, Some(straumr_host::SystemWake::at(cap)), |state| {
             !state.stopped()
@@ -436,7 +436,6 @@ impl Startup {
     fn begin(
         mut self,
         driver: Blocking,
-        clock: straumr_base::Shared<dyn Clock>,
         admission: &Admission,
         sink: EventSink,
         listeners: Vec<crate::ListensOn>,
@@ -446,6 +445,7 @@ impl Startup {
         let Phases::Unpublished(pending) = &*phase else {
             unreachable!("only this publishes, and it is gone after that")
         };
+        let clock = driver.clock.clock().clone();
         let hall = Arc::new(Hall::new(
             driver,
             clock,
@@ -878,6 +878,7 @@ impl Listen {
         self.ready_with(Bell::new)
     }
     pub(crate) fn ready_with(self, open: impl FnOnce() -> io::Result<Bell>) -> io::Result<Ready> {
+        let clock = self.transport.clocks.blocking()?;
         let numbers = crate::admission::ListenerNumbers::new(self.first, self.sources.len())?;
         for (number, bound) in numbers.iter().zip(&self.sources) {
             bound.prepare().map_err(|e| {
@@ -887,7 +888,7 @@ impl Listen {
         let wake = Arc::new(open()?);
         Ok(Ready {
             numbers,
-            driver: Blocking::new(Arc::downgrade(&wake)),
+            driver: Blocking::new(Arc::downgrade(&wake), clock),
             wake,
             listen: self,
         })
@@ -895,6 +896,11 @@ impl Listen {
 }
 
 impl Ready {
+    #[cfg(feature = "web")]
+    pub(crate) fn clock(&self) -> &BlockingClock {
+        &self.driver.clock
+    }
+
     /// Its connections wait there. Whoever runs the server has it.
     #[cfg(feature = "web")]
     pub fn with_poller(mut self, poller: &Arc<Poller>) -> Self {
@@ -936,9 +942,8 @@ impl Ready {
         let run = Arc::new(run);
         let on = numbers.iter().zip(&sources);
         let on = on.map(|(source, bound)| bound.listens_on(source));
-        let clock = transport.clocks.clock().clone();
         let starter;
-        let (hall, term) = startup.begin(driver, clock, &admission, sink.clone(), on.collect());
+        let (hall, term) = startup.begin(driver, &admission, sink.clone(), on.collect());
         starter = Starter {
             host: Default::default(),
             run,
@@ -1001,10 +1006,7 @@ where
         wake: &Arc<Bell>,
     ) -> io::Result<()> {
         let Self { hall, sink, .. } = self;
-        let mut timer = Timer::new(
-            straumr_host::BlockingClock::require(hall.clock().clone()),
-            wake.waker(),
-        );
+        let mut timer = Timer::new(hall.driver.clock.clone(), wake.waker());
         let mut waits = Failing::default();
         loop {
             let wait = match door.next() {

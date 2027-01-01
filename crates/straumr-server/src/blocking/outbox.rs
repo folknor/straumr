@@ -80,6 +80,7 @@ pub(crate) struct Outbox {
     key: ConnectionKey,
     poller: Weak<Poller>,
     /// Not the slot: a pump that is late to look must not keep it taken.
+    clock: straumr_host::BlockingClock,
     limits: crate::life::Limits,
     limit: usize,
     state: OutboxLock<State>,
@@ -157,6 +158,7 @@ impl Outbox {
     pub fn new(
         (socket, key): (Endpoint, ConnectionKey),
         poller: &Arc<Poller>,
+        clock: straumr_host::BlockingClock,
         limits: crate::life::Limits,
         (limit, timeout): (usize, straumr_base::time::Timeout),
     ) -> Arc<Self> {
@@ -164,6 +166,7 @@ impl Outbox {
             socket,
             key,
             poller: Arc::downgrade(poller),
+            clock,
             limits,
             limit: Self::capacity(limit),
             state: OutboxLock::new(State {
@@ -470,12 +473,8 @@ impl Outbox {
                 return Ok(None);
             }
             drop(state);
-            let sleeper = sleeper.get_or_insert_with(|| {
-                Sleeper::new(
-                    Arc::clone(self),
-                    straumr_host::BlockingClock::require(self.limits.clock().clone()),
-                )
-            });
+            let sleeper =
+                sleeper.get_or_insert_with(|| Sleeper::new(Arc::clone(self), self.clock.clone()));
             // real-time: a stop can cut the time short, and tells nobody here.
             let look = Instant::now() + SAMPLE;
             let _late = sleeper.sleep(

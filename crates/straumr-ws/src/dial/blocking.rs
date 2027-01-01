@@ -1,7 +1,7 @@
 use super::*;
 use crate::blocking::WebSocket;
 pub use straumr_host::stream::Blocking;
-use straumr_host::{BlockingClock, stream::SelfDriven};
+use straumr_host::stream::SelfDriven;
 
 /// Opens a connection to a `ws://` or `wss://` URL and returns it ready
 /// to use, with the subprotocol the server selected.
@@ -54,11 +54,9 @@ pub fn dial(
     ),
     DialFailure,
 > {
-    let opened = dialer.open_blocking(url, handshake)?;
-    // The same one that was looked at before the dial.
-    let clock = BlockingClock::require(opened.clock.clone());
-    let stream = Blocking::new(Dialled(opened.stream), clock);
-    let ws = WebSocket::opened(stream, opened.driver, opened.clock);
+    let (opened, clock) = dialer.open_blocking(url, handshake)?;
+    let stream = Blocking::new(Dialled(opened.stream), clock.clone());
+    let ws = WebSocket::opened(stream, opened.driver, clock);
     Ok((ws, opened.protocol))
 }
 

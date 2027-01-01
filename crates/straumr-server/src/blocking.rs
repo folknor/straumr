@@ -51,7 +51,7 @@
 //!             }
 //!             Ok(match ctx.wait(&replied, deadline)? {
 //!                 Wait::Ready(reply) => reply,
-//!                 Wait::Closed => Response::new(straumr_server::FinalStatus::INTERNAL_SERVER_ERROR),
+//!                 Wait::Closed | Wait::WrongClock => Response::new(straumr_server::FinalStatus::INTERNAL_SERVER_ERROR),
 //!                 Wait::Expired => Response::new(straumr_server::FinalStatus::GATEWAY_TIMEOUT),
 //!             })
 //!         })
@@ -395,7 +395,7 @@ impl Config {
     /// A zero timeout is an immediate deadline, including for writes and
     /// collection. A request without a body needs no collection time.
     pub fn validate(&self) -> Result<(), InvalidSetting> {
-        self.transport.clocks.check_blocking()
+        self.transport.clocks.blocking().map(drop)
     }
     /// Check the arguments for Server::serve_with_context before binding.
     pub fn validate_context(&self, monitoring: Monitoring) -> Result<(), InvalidSetting> {
@@ -459,11 +459,13 @@ where
         #[cfg(feature = "web")]
         reports: None,
     };
-    config
-        .validate()
+    let clock = config
+        .transport
+        .clocks
+        .blocking()
         .map_err(|error| Failed::from(error).ended(Phase::Setup))?;
     let start = config.transport.clocks.now();
-    let driver = Driver::standalone(config, start, whose);
+    let driver = Driver::standalone(clock, config, start, whose);
     let served = driver.drive(&mut stream, &|head, _| simple(handler(head)));
     // There is nothing to report any more.
     drop(events);
@@ -586,10 +588,21 @@ fn ready<T>(future: impl Future<Output = T>) -> T {
 }
 
 impl Driver {
-    fn standalone(config: Config, start: straumr_base::time::Reading, whose: Whose) -> Self {
+    fn standalone(
+        clock: straumr_host::BlockingClock,
+        config: Config,
+        start: straumr_base::time::Reading,
+        whose: Whose,
+    ) -> Self {
         Self {
             monitoring: Monitoring::Off,
-            io: Conn::standalone(config.transport.clone(), start, whose, config.stop.clone()),
+            io: Conn::standalone(
+                clock,
+                config.transport.clone(),
+                start,
+                whose,
+                config.stop.clone(),
+            ),
             config,
         }
     }

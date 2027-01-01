@@ -47,7 +47,11 @@ impl Link<Transport> {
         life: Life,
         cfg: &super::Config,
     ) -> Result<(Self, Established), Failed> {
-        let io = Conn::new(cfg.transport.clone(), life);
+        let io = Conn::new(
+            cfg.transport.clone(),
+            life,
+            unopened.slot().hall().driver.clock.clone(),
+        );
         let stream = Transport::open(&io, unopened, admission.handshake_timeout, cfg.best())?;
         let link = Self {
             stream,

@@ -101,8 +101,12 @@ fn test_blocking_keepalive_can_be_changed() {
             .reads
             .push_back(Err(io::ErrorKind::WouldBlock.into()));
     }
-    let mut ws =
-        WebSocket::from_upgraded_with_clock(script, &[], Connection::server(), time.handle());
+    let mut ws = WebSocket::from_upgraded_with_clock(
+        script,
+        &[],
+        Connection::server(),
+        straumr_host::BlockingClock::new(time.handle()).unwrap(),
+    );
     let second = Duration::from_secs(1);
     assert!(ws.read().unwrap_err().is_timeout());
     time.advance(second * 100);
@@ -191,7 +195,7 @@ fn keepalive_reset_preserves_the_fractional_start() {
         Script::default(),
         &[],
         Connection::server(),
-        clock.handle(),
+        straumr_host::BlockingClock::new(clock.handle()).unwrap(),
     );
     clock.set(origin + Duration::from_micros(1900));
     ws.set_keepalive(pings(Duration::from_millis(10)));

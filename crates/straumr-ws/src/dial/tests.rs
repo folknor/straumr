@@ -85,7 +85,14 @@ fn dial_template_draws_nonce_then_mask_batch_from_one_source() {
         Ok(())
     }));
     let template = ClientHandshake::template();
-    let prepare = || dialer.prepare("ws://example.test/", &template, Driver::Blocking);
+    let prepare = || {
+        dialer.prepare(
+            "ws://example.test/",
+            &template,
+            Driver::Blocking,
+            straumr_host::SystemClock::shared().clone(),
+        )
+    };
     let first = prepare().unwrap();
     let second = prepare().unwrap();
     for (opening, nonce) in [(first, [0; 16]), (second, [2; 16])] {

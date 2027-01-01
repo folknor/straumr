@@ -182,7 +182,12 @@ fn only_its_own_time_ends_a_connection_that_discards() {
             events: sink.weak(),
             ..Whose::default()
         };
-        let driver = Driver::standalone(config, hand::now(), whose);
+        let driver = Driver::standalone(
+            config.transport.clocks.blocking().unwrap(),
+            config,
+            hand::now(),
+            whose,
+        );
         let mut stream = Reads(clock, error);
         driver.io.close(&mut stream, Goodbye::unread(true)).unwrap();
         assert_eq!(events.try_iter().count(), told);

@@ -3,13 +3,15 @@ use super::*;
 use std::task::Waker;
 
 /// What came of a wait. That no answer will come does not establish whether a job ran. The
-/// application must arbitrate withdrawal against claim on both failure paths.
+/// application must arbitrate withdrawal against claim on failure.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Wait<T> {
     Ready(T),
     /// The [`ReplySender`] was dropped, or the answer was taken before.
     Closed,
     Expired,
+    /// The application deadline belongs to another clock. The reply was left alone.
+    WrongClock,
 }
 
 /// Borrowed for one callback. Cancellation is cooperative. After a successful
@@ -167,7 +169,8 @@ impl<'a> Context<'a> {
     /// withdrawal guard alive around this call so that `?` drops it on
     /// cancellation. Ready replies win ties with the job deadline. The
     /// connection deadline and forced shutdown take priority over both. The deadline is one
-    /// of the server's clock, see [`now`](Self::now).
+    /// of the server's clock, see [`now`](Self::now). A foreign deadline returns
+    /// [`Wait::WrongClock`] before looking for an answer.
     ///
     /// The thread sleeps until one of these comes.
     /// [`Disconnect::poll_interval`] names the exceptions.
@@ -177,12 +180,15 @@ impl<'a> Context<'a> {
         deadline: impl Into<Deadline>,
     ) -> Result<Wait<T>, Cancelled> {
         let deadline = deadline.into();
+        let clock = &self.driver.io.blocking;
+        if !clock.accepts(deadline) {
+            return Ok(Wait::WrongClock);
+        }
         // What is there costs no descriptor.
         if let Ok(over) = self.look(replied, deadline)? {
             return Ok(over);
         }
         let slot = self.driver.io.slot();
-        let clock = self.driver.io.clock();
         let mut rest = match slot.filter(|_| self.monitor.is_some()) {
             Some(slot) => Rest::beside(slot, clock),
             None => Rest::alone(clock),

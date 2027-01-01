@@ -646,7 +646,7 @@ fn a_record_not_sent_in_time_fails_the_outbox() {
     };
     let (_peer, mut wire) = wire(Registration::Claimed);
     let (poller, watcher) = Poller::start(
-        system(),
+        straumr_host::BlockingClock::system(),
         Threads::default(),
         crate::tuning::streaming::DEFAULT_POLL_RETRY,
     )
@@ -657,6 +657,7 @@ fn a_record_not_sent_in_time_fails_the_outbox() {
             crate::test_key(1, 0),
         ),
         &poller,
+        straumr_host::BlockingClock::system(),
         crate::life::Limits::listener(
             crate::admission::Hall::detached(),
             Deadline::Never,
@@ -689,7 +690,7 @@ fn a_failed_queue_is_not_taken_for_the_end_of_the_peer() {
     };
     let (_peer, mut wire) = wire(Registration::Claimed);
     let (poller, watcher) = Poller::start(
-        system(),
+        straumr_host::BlockingClock::system(),
         Threads::default(),
         crate::tuning::streaming::DEFAULT_POLL_RETRY,
     )
@@ -700,6 +701,7 @@ fn a_failed_queue_is_not_taken_for_the_end_of_the_peer() {
             crate::test_key(1, 0),
         ),
         &poller,
+        straumr_host::BlockingClock::system(),
         crate::life::Limits::listener(
             crate::admission::Hall::detached(),
             Deadline::Never,

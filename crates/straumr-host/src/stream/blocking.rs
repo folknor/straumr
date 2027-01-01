@@ -55,8 +55,8 @@ pub trait SelfDriven: AsyncRead + AsyncWrite + Unpin {}
 ///
 /// ```
 /// use futures_lite::io::Cursor;
-/// use std::{io::{self, Read}, pin::Pin, sync::Arc, task::{Context, Poll}};
-/// use straumr_host::{BlockingClock, SystemClock, stream::{Blocking, SelfDriven}};
+/// use std::{io::{self, Read}, pin::Pin, task::{Context, Poll}};
+/// use straumr_host::{BlockingClock, stream::{Blocking, SelfDriven}};
 ///
 /// /// Bytes in memory are always ready.
 /// struct Bytes(Cursor<Vec<u8>>);
@@ -78,7 +78,7 @@ pub trait SelfDriven: AsyncRead + AsyncWrite + Unpin {}
 /// }
 /// impl SelfDriven for Bytes {}
 ///
-/// let clock = BlockingClock::require(Arc::new(SystemClock));
+/// let clock = BlockingClock::system();
 /// let mut stream = Blocking::new(Bytes(Cursor::new(vec![7])), clock);
 /// let mut byte = [0];
 /// stream.read_exact(&mut byte)?;

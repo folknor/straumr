@@ -27,12 +27,30 @@ impl BlockingClock {
     pub fn into_inner(self) -> straumr_base::Shared<dyn Clock> {
         self.0
     }
-    /// # Panics
-    /// If the clock requires a runtime to advance. Use [new](Self::new)
-    /// to validate an application-supplied clock before starting work.
-    #[track_caller]
-    pub fn require(clock: impl Into<straumr_base::Shared<dyn Clock>>) -> Self {
-        Self::new(clock).expect("a runtime-dependent clock cannot drive a blocking wait")
+    /// The system clock always advances independently.
+    #[must_use]
+    pub fn system() -> Self {
+        Self(crate::SystemClock::shared().clone())
+    }
+
+    /// Borrow the handle for a driver that also works with runtime clocks.
+    #[must_use]
+    pub fn clock(&self) -> &straumr_base::Shared<dyn Clock> {
+        &self.0
+    }
+
+    /// A finite deadline belongs to the time source that produced its reading.
+    /// An unbounded wait can be used with any source.
+    #[must_use]
+    pub fn accepts(&self, end: Deadline) -> bool {
+        belongs(end, TimeBase::of(self.0.as_ref()))
+    }
+}
+
+pub(crate) fn belongs(end: Deadline, base: TimeBase) -> bool {
+    match end {
+        Deadline::Never => true,
+        Deadline::At(at) => at.base() == base,
     }
 }
 /// An absolute wake on the operating system's monotonic clock.
@@ -75,7 +93,7 @@ impl SystemWake {
 /// let clock = Arc::new(SystemClock);
 /// let end = Deadline::after(straumr_base::time::now(&*clock), Duration::from_millis(1));
 /// // It has nothing to wake on this clock.
-/// let mut timer = Timer::new(straumr_host::BlockingClock::require(clock), Waker::noop().clone());
+/// let mut timer = Timer::new(straumr_host::BlockingClock::new(clock).unwrap(), Waker::noop().clone());
 /// while let Some(left) = timer.wait(end).left(None) {
 ///     std::thread::sleep(left);
 /// }
@@ -89,6 +107,8 @@ pub struct Timer {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[must_use]
 pub enum TimerWait {
+    /// The deadline belongs to another timeline. No wait was armed.
+    WrongClock,
     /// Nothing is to be waited for: the time is up.
     Expired,
     /// The thread itself, at this time of the system's. There can be more left then.
@@ -99,11 +119,11 @@ pub enum TimerWait {
 
 impl TimerWait {
     /// How long to wait now, a day at most, and no longer than until `cap` by the time of
-    /// the system. `None` once the time is up. Ask again after a wait that ended for nothing.
+    /// the system. `None` on expiry or a clock mismatch. Ask again after a wait that ended for nothing.
     #[must_use]
     pub fn left(self, cap: Option<SystemWake>) -> Option<Duration> {
         let end = match self {
-            Self::Expired => return None,
+            Self::WrongClock | Self::Expired => return None,
             Self::Until(end) => Some(end),
             Self::Signalled => None,
         };
@@ -139,7 +159,12 @@ impl Timer {
             return TimerWait::Signalled;
         }
         let clock = self.alarm.cutoff().clock();
-        if straumr_base::time::keeps_system_time(clock.as_ref()) {
+        let base = TimeBase::of(clock.as_ref());
+        if !belongs(end, base) {
+            self.disarm();
+            return TimerWait::WrongClock;
+        }
+        if base == TimeBase::System {
             let now = straumr_base::time::now(clock.as_ref());
             if end.passed(now).expect("one timer clock") {
                 return TimerWait::Expired;
@@ -236,9 +261,29 @@ mod tests {
     }
 
     #[test]
+    fn a_deadline_belongs_to_its_source_even_at_the_same_instant() {
+        let source = Arc::new(TimeSource::new(Mutex::new(Instant::now())));
+        let clock = BlockingClock::new(Arc::new(Hand(Arc::clone(&source)))).unwrap();
+        let mut timer = Timer::new(clock.clone(), Waker::noop().clone());
+        let at = *source.lock().unwrap();
+        let foreign = Deadline::At(TimeSource::new(()).base().reading(at));
+        assert!(!clock.accepts(foreign));
+        assert!(clock.accepts(Deadline::Never));
+        assert!(clock.accepts(Deadline::At(source.base().reading(at))));
+        assert_eq!(timer.wait(foreign), TimerWait::WrongClock);
+        let mut sleeper = crate::Sleeper::alone(BlockingClock::system());
+        assert_eq!(
+            sleeper.sleep(foreign, None, |()| panic!()),
+            crate::SleepOutcome::WrongClock
+        );
+        let runtime = Hand(Arc::new(TimeSource::runtime(Mutex::new(at))));
+        assert!(BlockingClock::new(Arc::new(runtime)).is_none());
+    }
+
+    #[test]
     fn the_time_of_the_system_arms_nothing() {
         let mut timer = Timer::new(
-            crate::BlockingClock::require(Arc::new(Unarmed)),
+            crate::BlockingClock::new(Arc::new(Unarmed)).unwrap(),
             Waker::noop().clone(),
         );
         let now = timer.now();
@@ -266,7 +311,7 @@ mod tests {
         let woken = Arc::new(Woken::default());
         let clock = Arc::new(Hand(Arc::clone(&time)));
         let mut timer = Timer::new(
-            crate::BlockingClock::require(clock),
+            crate::BlockingClock::new(clock).unwrap(),
             Arc::clone(&woken).into(),
         );
         assert_eq!(timer.wait(Deadline::Never), TimerWait::Signalled);

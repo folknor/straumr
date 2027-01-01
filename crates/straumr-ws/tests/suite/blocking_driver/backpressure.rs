@@ -219,7 +219,12 @@ fn test_blocking_an_idle_close_follows_output_that_was_stuck() {
         .with_keepalive(Keepalive::new().with_idle_timeout(Duration::from_secs(5)))
         .server();
     let clock = wire.now.handle();
-    let mut ws = WebSocket::from_upgraded_with_clock(ws.into_inner(), &[], conn, clock);
+    let mut ws = WebSocket::from_upgraded_with_clock(
+        ws.into_inner(),
+        &[],
+        conn,
+        straumr_host::BlockingClock::new(clock).unwrap(),
+    );
     wire.written.borrow_mut().clear();
     assert!(ws.send_text("again").unwrap_err().is_timeout());
     wire.silent.set(true);
@@ -328,7 +333,12 @@ fn test_blocking_last_look_comes_after_the_last_write() {
         let conn = straumr_ws::ConnectionOptions::new()
             .with_keepalive(Keepalive::new().with_idle_timeout(Duration::from_secs(5)))
             .server();
-        let mut ws = WebSocket::from_upgraded_with_clock(ws.into_inner(), &[], conn, time.handle());
+        let mut ws = WebSocket::from_upgraded_with_clock(
+            ws.into_inner(),
+            &[],
+            conn,
+            straumr_host::BlockingClock::new(time.handle()).unwrap(),
+        );
         assert!(ws.send_text("x").unwrap_err().is_timeout());
         clock.advance(Duration::from_secs(60));
         *wire.after_read.borrow_mut() = Some(Box::new(|wire| {
@@ -441,7 +451,12 @@ fn interrupted_read(deferred: bool) {
         let conn = straumr_ws::ConnectionOptions::new()
             .with_keepalive(idle)
             .server();
-        WebSocket::from_upgraded_with_clock(stream, &[], conn, clock.handle())
+        WebSocket::from_upgraded_with_clock(
+            stream,
+            &[],
+            conn,
+            straumr_host::BlockingClock::new(clock.handle()).unwrap(),
+        )
     };
     let recalled = |error: Error, resume| {
         assert_eq!(error.is_timeout(), !deferred);
@@ -543,7 +558,12 @@ fn test_blocking_write_timeout_begins_with_the_pong_of_a_read() {
         .with_write_timeout(second * 3)
         .server();
     let clock = wire.now.handle();
-    let mut ws = WebSocket::from_upgraded_with_clock(ws.into_inner(), &[], conn, clock);
+    let mut ws = WebSocket::from_upgraded_with_clock(
+        ws.into_inner(),
+        &[],
+        conn,
+        straumr_host::BlockingClock::new(clock).unwrap(),
+    );
     let ping = client_frame(9, true, b"1");
     wire.input.borrow_mut().push_back(ping);
     let start = wire.now.time();
@@ -651,7 +671,12 @@ fn test_blocking_close_deadline_within_a_stuck_write_ends_the_reading() {
         .with_keepalive(Keepalive::new().with_close_timeout(CLOSING))
         .with_close_search(0)
         .server();
-    let mut ws = WebSocket::from_upgraded_with_clock(ws.into_inner(), &[], conn, time.handle());
+    let mut ws = WebSocket::from_upgraded_with_clock(
+        ws.into_inner(),
+        &[],
+        conn,
+        straumr_host::BlockingClock::new(time.handle()).unwrap(),
+    );
     assert!(ws.close(CloseCode::NORMAL).unwrap_err().is_timeout());
     let close = client_frame(8, true, &close_payload(1000, ""));
     wire.input.borrow_mut().push_back(close);
@@ -672,7 +697,12 @@ fn test_blocking_interrupted_exchange_keeps_the_time() {
     let conn = straumr_ws::ConnectionOptions::new()
         .with_keepalive(Keepalive::new().with_idle_timeout(Duration::from_secs(5)))
         .server();
-    let mut ws = WebSocket::from_upgraded_with_clock(ws.into_inner(), &[], conn, time.handle());
+    let mut ws = WebSocket::from_upgraded_with_clock(
+        ws.into_inner(),
+        &[],
+        conn,
+        straumr_host::BlockingClock::new(time.handle()).unwrap(),
+    );
     assert!(ws.send_text("x").unwrap_err().is_timeout());
     let interrupts = Cell::new(0);
     *wire.interrupt.borrow_mut() = Some(Box::new(move || {

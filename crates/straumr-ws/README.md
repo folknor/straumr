@@ -31,6 +31,9 @@ whether a read can wait for a peer's explanation after a failed write. Wrap a pl
 skip that wait. The Tokio driver accepts any `AsyncRead + AsyncWrite + Unpin` stream.
 
 Both drivers take a `&Cutoff` in `connect_until` and `accept_until`, and keep its clock.
+The blocking driver returns `Error::Io` with `InvalidInput` before I/O if the clock
+requires an executor. Its `WebSocket::from_upgraded_with_clock` takes a validated
+`straumr_host::BlockingClock`.
 Both support `feed` to queue output, `flush` to send queued bytes, and `send` to do both.
 Pass a message, a borrowed prepared message, or an `Outgoing` fragment. Tokio's
 `WebSocket::from_upgraded` returns `Error::Runtime` if it cannot get a timer.

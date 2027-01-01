@@ -35,10 +35,12 @@ pub(crate) fn serve_connection<S: Stream>(
     resources: Resources,
 ) -> Result<Option<Handoff<S>>, ConnectionError> {
     let Resources { threads, events } = resources;
-    cfg.transport
+    let clock = cfg
+        .transport
         .clocks
-        .check_blocking()
-        .and_then(|()| app.check(crate::streaming::Entry::BlockingStream))
+        .blocking()
+        .map_err(|refused| Failed::from(refused).ended(Phase::Setup))?;
+    app.check(crate::streaming::Entry::BlockingStream)
         .map_err(|refused| Failed::from(refused).ended(Phase::Setup))?;
     let whose = Whose {
         events: events.weak(),
@@ -55,7 +57,7 @@ pub(crate) fn serve_connection<S: Stream>(
             return Err(Failed::application(unoffered.into()).ended(Phase::Setup));
         }
     }
-    let mut wire = Link::new(stream, &cfg, whose, info.stop.clone());
+    let mut wire = Link::new(clock, stream, &cfg, whose, info.stop.clone());
     let begin = Begin::Http1 { prior: None };
     let served = block_on(drive(&mut wire, begin, app, &cfg, &mut info, &threads));
     // Only a worker that is still busy may have something to report.
@@ -73,10 +75,17 @@ pub(crate) fn serve_connection<S: Stream>(
     }))
 }
 impl<S: Stream> Link<S> {
-    pub(crate) fn new(stream: S, cfg: &Config, whose: Whose, stop: crate::StopToken) -> Self {
+    pub(crate) fn new(
+        clock: straumr_host::BlockingClock,
+        stream: S,
+        cfg: &Config,
+        whose: Whose,
+        stop: crate::StopToken,
+    ) -> Self {
         Self {
             stream,
             io: Conn::standalone(
+                clock,
                 cfg.transport.clone(),
                 cfg.transport.clocks.now(),
                 whose,
@@ -109,7 +118,7 @@ impl<S> Link<S> {
             io.until(Wait(silence, Budget::Source))
                 .map_err(Failed::from)
         };
-        let mut sleeper = Sleeper::alone(straumr_host::BlockingClock::require(clock.clone()));
+        let mut sleeper = Sleeper::alone(self.io.blocking.clone());
         let waker = sleeper.waker();
         let mut cx = task::Context::from_waker(&waker);
         loop {
@@ -231,9 +240,7 @@ impl<S: Stream> Wire for &mut Link<S> {
         mut owes: impl FnMut(&task::Context<'_>) -> Option<u64>,
         work: impl Future<Output = T>,
     ) -> Result<T, Failed> {
-        let mut sleeper = Sleeper::alone(straumr_host::BlockingClock::require(
-            self.io.clock().clone(),
-        ));
+        let mut sleeper = Sleeper::alone(self.io.blocking.clone());
         let waker = sleeper.waker();
         let mut cx = task::Context::from_waker(&waker);
         let mut work = std::pin::pin!(work);

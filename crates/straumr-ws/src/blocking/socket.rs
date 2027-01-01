@@ -29,7 +29,7 @@ impl<S: BoundedIo> WebSocket<S> {
     /// # Ok::<(), straumr_ws::Error>(())
     /// ```
     pub fn from_upgraded(stream: S, leftover: &[u8], connection: Connection) -> Self {
-        let clock = SystemClock::shared().clone();
+        let clock = straumr_host::BlockingClock::system();
         Self::from_upgraded_with_clock(stream, leftover, connection, clock)
     }
 
@@ -37,26 +37,16 @@ impl<S: BoundedIo> WebSocket<S> {
     /// one, give that very handle: the stream sees that it is the same, and ends its waits
     /// exactly when a timer is due. With another clock a wait can end late, by as long as this
     /// thread is held up between two looks. It is only read, since the stream is what waits here.
-    ///
-    /// # Panics
-    /// If the clock depends on an executor to advance.
     pub fn from_upgraded_with_clock(
         stream: S,
         leftover: &[u8],
         connection: Connection,
-        clock: straumr_base::Shared<dyn Clock>,
+        clock: straumr_host::BlockingClock,
     ) -> Self {
-        assert!(
-            straumr_host::BlockingClock::supports(clock.as_ref()),
-            "a blocking WebSocket needs an independent clock"
-        );
         Self::opened(stream, Session::new(connection, leftover), clock)
     }
-    pub(crate) fn opened(
-        stream: S,
-        driver: Session,
-        clock: straumr_base::Shared<dyn Clock>,
-    ) -> Self {
+    pub(crate) fn opened(stream: S, driver: Session, clock: straumr_host::BlockingClock) -> Self {
+        let clock = clock.into_inner();
         Self {
             stream,
             start: crate::driver::epoch::Epoch::new(

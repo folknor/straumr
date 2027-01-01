@@ -45,6 +45,7 @@ fn a_standalone_connection_has_one_deadline() {
     cfg.transport.clocks.monotonic = Some(clock.handle());
     let stream = Late(std::sync::Arc::clone(&clock));
     let mut wire = &mut Link::new(
+        cfg.transport.clocks.blocking().unwrap(),
         stream,
         &cfg,
         super::super::Whose::default(),

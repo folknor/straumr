@@ -5,15 +5,8 @@ impl Dialer {
         url: &str,
         handshake: &crate::opening::client::ClientOptions,
         driver: Driver,
+        clock: straumr_base::Shared<dyn Clock>,
     ) -> Result<Opening, DialFailure> {
-        let clock = self
-            .clock
-            .clone()
-            .map_or_else(|| driver.try_clock(), Ok)
-            .map_err(|_| DialFailure {
-                connection: None,
-                reason: DialError::Runtime,
-            })?;
         let deadline = Cutoff::after(clock, self.timeout);
         // All that can be wrong with the request, before anything is dialled.
         let url = WsUrl::parse(url).map_err(|e| DialFailure {
@@ -57,19 +50,16 @@ impl Dialer {
         &self,
         url: &str,
         handshake: &crate::opening::client::ClientOptions,
-    ) -> Result<Opened, DialFailure> {
-        if self
-            .clock
-            .as_deref()
-            .is_some_and(|clock| !straumr_host::BlockingClock::supports(clock))
-        {
-            return Err(DialFailure {
+    ) -> Result<(Opened, straumr_host::BlockingClock), DialFailure> {
+        let clock = match &self.clock {
+            Some(clock) => straumr_host::BlockingClock::new(clock.clone()).ok_or(DialFailure {
                 connection: None,
                 reason: DialError::BlockingClock,
-            });
-        }
-        let opening = self.prepare(url, handshake, Driver::Blocking)?;
-        future::block_on(self.attempt(opening))
+            })?,
+            None => straumr_host::BlockingClock::system(),
+        };
+        let opening = self.prepare(url, handshake, Driver::Blocking, clock.clock().clone())?;
+        Ok((future::block_on(self.attempt(opening))?, clock))
     }
 
     #[cfg(feature = "tokio")]
@@ -78,7 +68,15 @@ impl Dialer {
         url: &str,
         handshake: &crate::opening::client::ClientOptions,
     ) -> Result<Opened, DialFailure> {
-        let opening = self.prepare(url, handshake, Driver::Tokio)?;
+        let clock = self
+            .clock
+            .clone()
+            .map_or_else(|| Driver::Tokio.try_clock(), Ok)
+            .map_err(|_| DialFailure {
+                connection: None,
+                reason: DialError::Runtime,
+            })?;
+        let opening = self.prepare(url, handshake, Driver::Tokio, clock)?;
         // A TLS driver wakes who last waited for a read when it is closed, and with the last close
         // of `DialIo` that can come in the middle of the drop of this future.
         straumr_base::wakers::relayed(self.attempt(opening)).await
@@ -108,6 +106,7 @@ impl Dialer {
                 tls_peer,
                 handshake: security.origin_handshake(),
             },
+            #[cfg(feature = "tokio")]
             clock: deadline.clock().clone(),
             driver,
             protocol,

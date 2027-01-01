@@ -65,7 +65,7 @@ fn the_listener_never_calls_the_clock_under_the_registry_lock() {
     stop.shutdown();
     assert_eq!(
         stop.wait_on(
-            stop.clock(),
+            &stop.driver.clock,
             straumr_base::time::Timeout::After(Duration::ZERO)
         ),
         1
@@ -141,7 +141,7 @@ fn a_listener_that_sleeps_hears_that_the_drain_time_has_ended() {
     let listener = Arc::clone(&stop);
     let (tx, told) = mpsc::channel();
     let listens = std::thread::spawn(move || {
-        let mut sleeper = listener.sleeper(listener.clock());
+        let mut sleeper = listener.sleeper(&listener.driver.clock);
         let first = std::cell::Cell::new(true);
         // The lock is free again only once it sleeps.
         let _late = sleeper.sleep(Deadline::Never, None, |_| {
@@ -221,7 +221,7 @@ fn the_application_hears_of_a_stop_after_the_server() {
         let source = crate::StopSource::new();
         let token = source.token();
         let stop = Arc::new(Hall::new(
-            Blocking::new(Arc::downgrade(&bell)),
+            Blocking::new(Arc::downgrade(&bell), BlockingClock::system()),
             straumr_base::Shared::new(Arc::new(straumr_host::SystemClock)),
             &Admission::default(),
             Before {

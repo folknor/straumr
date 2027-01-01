@@ -15,6 +15,7 @@ use straumr_base::time::Reading;
 use crate::life::Life;
 
 pub(crate) struct Conn {
+    pub(crate) blocking: straumr_host::BlockingClock,
     config: TransportConfig,
     /// See [`Clocks::look`](crate::Clocks::look).
     look: straumr_base::time::Remaining,
@@ -26,19 +27,25 @@ pub(crate) struct Conn {
 impl Conn {
     pub(crate) fn attached(config: TransportConfig, start: Reading, slot: &Arc<Slot>) -> Self {
         let life = Life::attached(&config, start, slot);
-        Self::new(config, life)
+        Self::new(config, life, slot.hall().driver.clock.clone())
     }
     pub(crate) fn standalone(
+        clock: straumr_host::BlockingClock,
         config: TransportConfig,
         start: Reading,
         whose: Whose,
         stop: crate::StopToken,
     ) -> Self {
         let life = Life::own(&config, start, whose, stop);
-        Self::new(config, life)
+        Self::new(config, life, clock)
     }
-    pub(crate) fn new(config: TransportConfig, life: Life) -> Self {
+    pub(crate) fn new(
+        config: TransportConfig,
+        life: Life,
+        blocking: straumr_host::BlockingClock,
+    ) -> Self {
         Self {
+            blocking,
             life,
             look: config.clocks.look(),
             config,
@@ -127,7 +134,7 @@ impl Conn {
             return Ok(());
         };
         let until = Deadline::after(self.now(), delay);
-        let mut sleeper = slot.hall().sleeper(self.clock());
+        let mut sleeper = slot.hall().sleeper(&self.blocking);
         loop {
             sleeper.begin();
             let (_, end) = self.until(Wait(deadline, Budget::Write))?;

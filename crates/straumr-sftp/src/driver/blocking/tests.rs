@@ -37,7 +37,7 @@ fn reaped_without_another_thread() {
                 crate::process::Stderr::Redirected
             },
         )));
-        let mut pipes = Pipes::new(straumr_base::Shared::new(Arc::new(SystemClock)), opened().1);
+        let mut pipes = Pipes::new(BlockingClock::system(), opened().1);
         let collector = piped.then(|| pipes.start_collector(&tail).unwrap());
         let file = (!piped).then(|| File::create(scratch.path().join("log")).unwrap());
         let mut command = straumr_test_base::HostTool::Sleep.command();
@@ -114,7 +114,7 @@ fn pipes_of(
             crate::process::Stderr::Redirected
         },
     )));
-    let mut pipes = Pipes::new(straumr_base::Shared::new(Arc::new(SystemClock)), opened().1);
+    let mut pipes = Pipes::new(BlockingClock::system(), opened().1);
     let (wake, writer) = io::pipe().unwrap();
     pipes.wake = Some(writer);
     if let Some(stderr) = stderr {
@@ -292,10 +292,7 @@ fn lost_workers_publish_failure_and_preserve_possible_bytes() {
     }
     let pipes = || {
         let (session, log) = opened();
-        (
-            session,
-            Pipes::new(straumr_base::Shared::new(Arc::new(SystemClock)), log),
-        )
+        (session, Pipes::new(BlockingClock::system(), log))
     };
     let (_, reading) = pipes();
     let shared = &reading.shared;

@@ -21,7 +21,7 @@ use std::{
     task::{Context, Poll, Waker},
 };
 use straumr_base::{nothing_locked, panics::discard, wakers::wake_all};
-use straumr_host::{BlockingClock, Sleeper, SystemClock};
+use straumr_host::{BlockingClock, Sleeper};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -213,8 +213,8 @@ impl StopToken {
     /// runtime to advance, such as that of a current-thread Tokio server, wakes no thread, so
     /// `timeout` is then measured by the system's.
     pub fn wait(&self, timeout: impl Into<straumr_base::time::Timeout>, clocks: &Clocks) -> bool {
-        let clock = BlockingClock::new(clocks.clock().clone())
-            .unwrap_or_else(|| BlockingClock::require(SystemClock::shared().clone()));
+        let clock =
+            BlockingClock::new(clocks.clock().clone()).unwrap_or_else(BlockingClock::system);
         let mut sleeper = Sleeper::alone(clock);
         let end = Deadline::after(sleeper.now(), timeout);
         let waker = sleeper.waker();

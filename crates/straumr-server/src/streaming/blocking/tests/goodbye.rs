@@ -34,7 +34,7 @@ impl Goodbye {
             stream,
             &CLOSE,
             Connection::server(),
-            clock.handle(),
+            straumr_host::BlockingClock::new(clock.handle()).unwrap(),
         );
         ws.set_keepalive(Keepalive::new().with_close_timeout(CLOSE_TIME));
         let mut closed = None;

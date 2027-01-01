@@ -117,7 +117,12 @@ impl Stream for Script<'_> {
 type Answer =
     Decision<fn(Result<Vec<u8>, ReceiveError>, &Context<'_>) -> Result<Response, Cancelled>>;
 fn driver(config: Config, start: straumr_base::time::Reading) -> Driver {
-    Driver::standalone(config, start, Whose::default())
+    Driver::standalone(
+        config.transport.clocks.blocking().unwrap(),
+        config,
+        start,
+        Whose::default(),
+    )
 }
 fn reject(_: &RequestHead<'_>, _: &Context<'_>) -> Answer {
     Decision::Respond(Response::new(crate::FinalStatus::FORBIDDEN))
@@ -293,7 +298,12 @@ fn a_read_that_says_too_much_is_no_discarded_input() {
         ..Whose::default()
     };
     let start = straumr_base::time::Reading::system();
-    let driver = Driver::standalone(Config::default(), start, whose);
+    let driver = Driver::standalone(
+        straumr_host::BlockingClock::system(),
+        Config::default(),
+        start,
+        whose,
+    );
     let mut stream = Boast {
         paces: false,
         input: b"",

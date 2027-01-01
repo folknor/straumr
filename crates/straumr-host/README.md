@@ -22,7 +22,13 @@ timers for the process.
 Use `Sleeper` to wait for a condition, a wake or a deadline. Use `Timer` to
 bound an operating system poll. Both use the operating system timeout on the
 system timeline and arm a sleep on other clocks. Both take a `BlockingClock`,
-which rejects clocks that need their executor to advance.
+which rejects clocks that need their executor to advance. Use `BlockingClock::system()`
+or validate a supplied clock with `BlockingClock::new`. A finite deadline must
+share the clock's timeline. Check with `BlockingClock::accepts` before handing
+it to an engine. A mismatch returns `TimerWait::WrongClock` or
+`SleepOutcome::WrongClock` without waiting. The absolute deadlines of
+`TimedSocket::read_until` and `write_until` use the system timeline and return
+`InvalidInput` for another source. `Deadline::Never` works on every timeline.
 
 Each current-thread Tokio runtime keeps one timeline through pauses and
 changes of reader. A dormant task holds its registration until shutdown.

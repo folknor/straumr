@@ -116,7 +116,7 @@ async fn close_after_disconnect_checks_the_buffered_stream() {
         let clock = straumr_host::SystemClock::shared().clone();
         let mut stream = straumr_host::stream::Blocking::new(
             super::super::blocking::Dialled(connected()),
-            straumr_host::BlockingClock::require(clock),
+            straumr_host::BlockingClock::new(clock).unwrap(),
         );
         stream.set_write_timeout(Timeout::After(Duration::ZERO));
         let mut ws = crate::blocking::WebSocket::from_upgraded(

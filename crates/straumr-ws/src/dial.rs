@@ -362,6 +362,7 @@ impl Connected {
 struct Opened {
     stream: Connected,
     /// The one it was opened on.
+    #[cfg(feature = "tokio")]
     clock: straumr_base::Shared<dyn Clock>,
     driver: crate::driver::Session,
     protocol: Option<crate::opening::Subprotocol>,

@@ -525,7 +525,12 @@ fn closing<S: straumr_host::stream::BoundedIo>(stream: S) -> (WebSocket<S>, Arc<
     let conn = ConnectionOptions::new()
         .with_keepalive(Keepalive::new().with_close_timeout(CLOSING))
         .server();
-    let ws = WebSocket::from_upgraded_with_clock(stream, &[], conn, time.handle());
+    let ws = WebSocket::from_upgraded_with_clock(
+        stream,
+        &[],
+        conn,
+        straumr_host::BlockingClock::new(time.handle()).unwrap(),
+    );
     (ws, clock)
 }
 
@@ -886,7 +891,7 @@ fn test_driver_clock_includes_first_wait_after_upgrade() {
             SlowRead(Arc::clone(&clock), tail),
             &client_frame(1, false, b"a"),
             Connection::server(),
-            clock.handle(),
+            straumr_host::BlockingClock::new(clock.handle()).unwrap(),
         );
         if complete {
             assert_eq!(ws.read().unwrap(), Message::text("ab"));

@@ -228,7 +228,7 @@ fn only_its_own_time_can_be_waited_out() {
 }
 
 fn system() -> BlockingClock {
-    BlockingClock::require(crate::SystemClock::shared().clone())
+    BlockingClock::system()
 }
 
 fn stream<D: SelfDriven>(io: D) -> Blocking<D> {

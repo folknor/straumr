@@ -235,9 +235,6 @@ impl<D: Reaches> Hall<D> {
         }
     }
 
-    pub fn clock(&self) -> &straumr_base::Shared<dyn Clock> {
-        &self.clock
-    }
     pub fn now(&self) -> straumr_base::time::Reading {
         straumr_base::time::now(self.clock.as_ref())
     }
