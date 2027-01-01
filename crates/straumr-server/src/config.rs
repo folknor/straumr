@@ -140,10 +140,11 @@ pub struct Admission {
     /// [`admission_timeout`](Self::admission_timeout) of zero) nobody waits,
     /// and so nobody makes room. `straumr_base::time::Timeout::Off` lets only idle connections go.
     pub head_grace: Timeout,
-    /// How long a listener pauses after an accept that failed for want of a resource of the
+    /// First pause after an accept that failed for want of a resource of the
     /// host or for an unknown reason, by the time of the system. A single connection that
     /// failed before it was accepted pauses nothing, and a listener that is broken itself
-    /// is retired.
+    /// is retired. Pauses double until that listener accepts again, capped at
+    /// one second or the first pause if longer.
     pub accept_retry: NonZeroDuration,
     /// Time for admitted exchanges to finish after the listener stops.
     pub drain_timeout: Timeout,

@@ -1,5 +1,4 @@
 use crate::{Admission, events::Counts, time::Deadline};
-#[cfg(test)]
 use std::time::Duration;
 use std::{
     collections::{HashMap, VecDeque},
@@ -37,21 +36,41 @@ pub(crate) fn retry_at(now: Instant, pause: crate::NonZeroDuration) -> Instant {
     now + straumr_base::time::wait_step(pause.get())
 }
 
-#[derive(Clone, Copy, Default)]
+/// Each listener and each poll loop counts its own consecutive refusals.
+#[derive(Default)]
+pub(crate) struct Retry(Option<straumr_base::time::Backoff>);
+
+impl Retry {
+    pub fn pause(&mut self, first: Duration) -> Duration {
+        self.0
+            .get_or_insert_with(|| {
+                let first = straumr_base::time::wait_step(first);
+                straumr_base::time::Backoff::new(
+                    first,
+                    first.max(crate::tuning::RETRY_CEILING),
+                    std::num::NonZeroU32::MIN,
+                )
+            })
+            .pause()
+    }
+}
+
+#[derive(Default)]
 pub(crate) struct AcceptBackoff {
+    delays: Retry,
     /// Kept once it is over, until the next successful accept.
     /// By the time of the system: it is what has run out of something.
     retry: Option<Instant>,
 }
 
 impl AcceptBackoff {
-    pub(crate) fn until(self, now: Instant) -> Option<Instant> {
+    pub(crate) fn until(&self, now: Instant) -> Option<Instant> {
         self.retry.filter(|until| *until > now)
     }
 
     /// The delay is a pause and no timeout, so there is always another try.
     pub(crate) fn fail(&mut self, now: Instant, delay: crate::NonZeroDuration) {
-        self.retry = Some(retry_at(now, delay));
+        self.retry = Some(now + self.delays.pause(delay.get()));
     }
 }
 

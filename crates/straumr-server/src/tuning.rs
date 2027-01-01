@@ -42,6 +42,8 @@ pub(crate) const DEFAULT_MAX_PENDING: usize = 16;
 pub(crate) const DEFAULT_ADMISSION_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const DEFAULT_HEAD_GRACE: Duration = Duration::from_secs(2);
+/// Keep trying at least once a second unless the operator chose a longer initial pause.
+pub(crate) const RETRY_CEILING: Duration = Duration::from_secs(1);
 pub(crate) const DEFAULT_ACCEPT_RETRY: Duration = Duration::from_millis(25);
 pub(crate) const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 
