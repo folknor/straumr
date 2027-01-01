@@ -462,7 +462,10 @@ Every published crate sets either `#![forbid(unsafe_code)]` or
 Third-party Rust dependencies such as `getrandom`, `rustix`, `socket2`, `tokio`,
 `windows-sys`, and `boa_engine` contain `unsafe` of their own. TLS uses
 `straumr_base::entropy::OsRng` by default, which draws from `getrandom`.
-Applications can supply their own `EntropySource`.
+Applications can supply their own `EntropySource`. Pass it to
+`straumr_base::entropy::SharedEntropy::new`, or use `SharedEntropy::from_arc`
+for an existing shared source. The handle contains a panic when it drops
+the last reference. A draw must still report failure by returning an error.
 
 ## What is wiped
 

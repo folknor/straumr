@@ -1,7 +1,6 @@
 //! RFC 9881 through the algorithm-independent X.509 interfaces.
 use super::*;
 use crate::signature_registry::{self, AlgorithmId, SignaturePolicy, Use, find_by_oid};
-use crate::test_util::FixtureDrbg;
 use straumr_crypto::der::{
     encode_bit_string, encode_context, encode_integer, encode_octet_string, encode_sequence,
     pem_encode,
@@ -9,6 +8,7 @@ use straumr_crypto::der::{
 use straumr_crypto::keys::pbes2;
 use straumr_crypto::keys::{AnyPrivateKey, AnyPublicKey, PrivateKeyReadOptions};
 use straumr_crypto::mldsa::{MlDsaPrivateKey, ParameterSet};
+use straumr_test_crypto::FixtureDrbg;
 
 const SETS: [(ParameterSet, AlgorithmId); 3] = [
     (ParameterSet::MlDsa44, AlgorithmId::MlDsa44),
@@ -17,7 +17,7 @@ const SETS: [(ParameterSet, AlgorithmId); 3] = [
 ];
 
 fn rng() -> FixtureDrbg<straumr_crypto::hash::Sha256> {
-    crate::test_util::drbg(b"RFC 9881", b"keys")
+    straumr_test_crypto::drbg(b"RFC 9881", b"keys")
 }
 
 #[test]

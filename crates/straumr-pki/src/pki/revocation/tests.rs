@@ -3,10 +3,10 @@ use crate::model::CrlRejection as Skip;
 use crate::pki::search::{ChainPurpose, Verifier};
 use crate::pki::test_support::*;
 use crate::refusal::expect::*;
-use crate::test_util::{rsa_test_key_a, rsa_test_key_b};
 use crate::x509::oid;
 use crate::x509::{Certificate, DistinguishedName, Time};
 use straumr_crypto::algorithm_oid;
+use straumr_test_crypto::{rsa_test_key_a, rsa_test_key_b};
 
 fn unknown_status(cause: Skip, count: usize) -> Fault {
     Fault::at(Reason::RevocationUndetermined, crate::ChainIndex(0)).with_skips((0..count).map(
@@ -690,7 +690,7 @@ fn crl_issuer_without_crlsign_fails_closed() {
     };
     use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
 
-    let mut rng = crate::test_util::drbg(b"crlsign-ku", b"n");
+    let mut rng = straumr_test_crypto::drbg(b"crlsign-ku", b"n");
     let root_key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
     let int_key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
     let leaf_key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
@@ -804,7 +804,7 @@ fn crl_with_crlsign_issuer_revokes() {
     };
     use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
 
-    let mut rng = crate::test_util::drbg(b"crlsign-ok", b"n");
+    let mut rng = straumr_test_crypto::drbg(b"crlsign-ok", b"n");
     let root_key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
     let int_key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
     let leaf_key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
@@ -901,7 +901,7 @@ fn crl_verification_budget_is_bounded_but_not_tight() {
     };
     use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
 
-    let mut rng = crate::test_util::drbg(b"crl-budget", b"n");
+    let mut rng = straumr_test_crypto::drbg(b"crl-budget", b"n");
     let root_key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
     let junk_key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
     let leaf_key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
@@ -1023,7 +1023,7 @@ fn a_crl_is_signed_with_what_the_policy_permits() {
     use crate::issue::fixtures::CrlFixture;
     use crate::x509::CertSigner;
     use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
-    let mut rng = crate::test_util::drbg(b"crl-policy", b"n");
+    let mut rng = straumr_test_crypto::drbg(b"crl-policy", b"n");
     let mut on = |curve| EcdsaPrivateKey::try_generate(curve, &mut rng).unwrap();
     let (p256, p384, p521) = (on(CurveId::P256), on(CurveId::P384), on(CurveId::P521));
     let rsa = rsa_test_key_a();

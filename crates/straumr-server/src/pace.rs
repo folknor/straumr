@@ -1,9 +1,9 @@
 //! How fast a peer has to go on, whichever way the bytes go.
-use crate::{UploadLimit, exchange::BLOCK, time::Deadline};
+use crate::{PROGRESS_BYTES, UploadLimit, time::Deadline};
 use std::time::Duration;
 use straumr_base::time::{Reading, Timeout};
 
-/// The time a peer has for each [`BLOCK`] bytes. It is counted only while the peer is what is
+/// The time a peer has for each [`PROGRESS_BYTES`] bytes. It is counted only while the peer is what is
 /// waited for, and starts again with every block. Bytes beyond a block count towards the next.
 ///
 /// This only does the sums. Whether a wait whose time is up counts although something has moved
@@ -33,8 +33,8 @@ impl Pace {
     /// Returns whether the count crossed a block boundary.
     pub fn moved(&mut self, n: usize) -> bool {
         self.moved += n;
-        if self.moved >= BLOCK {
-            self.moved %= BLOCK;
+        if self.moved >= PROGRESS_BYTES {
+            self.moved %= PROGRESS_BYTES;
             self.spent = Duration::ZERO;
             self.since = None;
             true
@@ -136,7 +136,7 @@ mod tests {
         pace.watch(true, at(0));
         assert_eq!(pace.end(), Deadline::At(at(100)));
         // Less than a block changes nothing.
-        pace.moved(BLOCK - 1);
+        pace.moved(PROGRESS_BYTES - 1);
         pace.watch(true, at(10));
         assert_eq!(pace.end(), Deadline::At(at(100)));
         // This side is what holds it up, and that time is not the peer's.
@@ -156,13 +156,13 @@ mod tests {
     fn what_crosses_a_block_counts_towards_the_next() {
         let start = Reading::system();
         let mut pace = Pace::new(Timeout::After(Duration::from_secs(1)));
-        pace.moved(BLOCK - 1);
-        pace.moved(BLOCK);
+        pace.moved(PROGRESS_BYTES - 1);
+        pace.moved(PROGRESS_BYTES);
         pace.watch(true, start);
         pace.moved(1);
         assert_eq!(pace.end(), Deadline::Never);
         // Unless all of it begins anew.
-        pace.moved(BLOCK - 1);
+        pace.moved(PROGRESS_BYTES - 1);
         pace.renew();
         pace.watch(true, start);
         pace.moved(1);
@@ -178,7 +178,7 @@ mod tests {
         pace.settle(|| panic!("nothing to forgive"));
         pace.watch(true, at(0));
         pace.settle(|| panic!("it is being waited for"));
-        pace.moved(BLOCK - 1);
+        pace.moved(PROGRESS_BYTES - 1);
         pace.watch(false, at(60));
         pace.settle(|| false);
         assert_eq!(pace.from(at(100)), Deadline::At(at(140)));

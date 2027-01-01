@@ -83,7 +83,9 @@ fn whoever_is_hurried_runs_on_a_thread_of_the_server() {
         let end = until(
             straumr_base::time::TimeBase::System.reading(Instant::now()) + Duration::from_secs(60),
         );
-        poller.park(crate::test_key(1, 0), socket, interest, end, task);
+        poller.park(crate::test_key(1, 0), socket, interest, end, task, || {
+            crate::blocking::park::Recheck::Keep
+        });
         poller.hurry(crate::test_id(1));
         let ran = rx.recv_timeout(patience()).unwrap();
         assert_ne!(ran, thread::current().id());
@@ -103,6 +105,7 @@ fn whoever_is_hurried_runs_on_a_thread_of_the_server() {
         Interest::Later,
         until(straumr_base::time::TimeBase::System.reading(past)),
         Box::new(drop),
+        || crate::blocking::park::Recheck::Keep,
     );
     poller.hurry(crate::test_id(1));
     assert_eq!(poller.table().roused, [crate::test_id(1)]);
@@ -150,6 +153,7 @@ fn a_wait_for_room_in_a_unix_socket_is_looked_at_again() {
                 interest,
                 times,
                 Box::new(drop),
+                || crate::blocking::park::Recheck::Keep,
             );
             let parked = poller.take_if(crate::test_id(1), |_| true).unwrap();
             assert_eq!((parked.times.wake, parked.times.end), (wake, end));
@@ -182,6 +186,7 @@ fn stale_readiness_cannot_end_a_retry_pause_or_an_application_wait() {
             Interest::Input,
             Times::default(),
             Box::new(drop),
+            || crate::blocking::park::Recheck::Keep,
         );
         let mut keys = Vec::new();
         let start = Instant::now();
@@ -198,6 +203,7 @@ fn stale_readiness_cannot_end_a_retry_pause_or_an_application_wait() {
             interest,
             Times::default(),
             Box::new(drop),
+            || crate::blocking::park::Recheck::Keep,
         );
         poller.ready(keys[0], Now::by(&*system()));
         assert_eq!(poller.parked(), 1, "{interest:?}");
@@ -222,6 +228,7 @@ fn readiness_and_notification_claim_a_parked_task_once() {
         Interest::Input,
         Times::default(),
         Box::new(move |reason| sent.send(reason).unwrap()),
+        || crate::blocking::park::Recheck::Keep,
     );
     let ready = std::sync::Barrier::new(2);
     thread::scope(|scope| {
@@ -242,6 +249,7 @@ fn readiness_and_notification_claim_a_parked_task_once() {
         Interest::Input,
         Times::default(),
         Box::new(move |reason| sent.send(reason).unwrap()),
+        || crate::blocking::park::Recheck::Keep,
     );
     assert_eq!(
         received.recv_timeout(patience()).unwrap(),
@@ -272,6 +280,7 @@ fn parks_expires_notifies_and_stops() {
         Interest::Input,
         Times::default(),
         task(tx.clone(), 1),
+        || crate::blocking::park::Recheck::Keep,
     );
     poller.park(
         crate::test_key(2, 0),
@@ -279,6 +288,7 @@ fn parks_expires_notifies_and_stops() {
         Interest::Input,
         until(straumr_base::time::TimeBase::System.reading(soon)),
         task(tx.clone(), 2),
+        || crate::blocking::park::Recheck::Keep,
     );
     poller.park(
         crate::test_key(3, 0),
@@ -286,6 +296,7 @@ fn parks_expires_notifies_and_stops() {
         Interest::Input,
         Times::default(),
         task(tx.clone(), 3),
+        || crate::blocking::park::Recheck::Keep,
     );
     client.write_all(b"x").unwrap();
     let mut got = [
@@ -307,6 +318,7 @@ fn parks_expires_notifies_and_stops() {
         Interest::Input,
         Times::default(),
         task(tx.clone(), 4),
+        || crate::blocking::park::Recheck::Keep,
     );
     poller.stopping();
     assert_eq!(
@@ -321,6 +333,7 @@ fn parks_expires_notifies_and_stops() {
         Interest::Input,
         Times::default(),
         task(tx.clone(), 5),
+        || crate::blocking::park::Recheck::Keep,
     );
     drop(watcher);
     assert_eq!(
@@ -334,6 +347,7 @@ fn parks_expires_notifies_and_stops() {
         Interest::Input,
         Times::default(),
         task(tx, 6),
+        || crate::blocking::park::Recheck::Keep,
     );
     assert_eq!(rx.try_recv(), Ok((6, WakeReason::Finished)));
 }
@@ -364,6 +378,7 @@ fn whoever_is_roused_runs_on_a_thread_of_the_server() {
             interest,
             Times::default(),
             task,
+            || crate::blocking::park::Recheck::Keep,
         );
     };
     poller.rouse(crate::test_id(1));
@@ -405,6 +420,7 @@ fn whoever_is_roused_runs_on_a_thread_of_the_server() {
         Interest::Called,
         Times::default(),
         Box::new(drop),
+        || crate::blocking::park::Recheck::Keep,
     );
     assert!(poller.table().timers.is_empty());
     for _ in 0..100 {
@@ -436,6 +452,7 @@ fn a_waker_gives_a_connection_an_idle_thread() {
             interest,
             Times::default(),
             task,
+            || crate::blocking::park::Recheck::Keep,
         );
     };
     let neither = Interest::Duplex {
@@ -531,6 +548,7 @@ fn a_registration_is_claimed_only_by_whoever_means_it() {
             interest,
             Times::default(),
             task,
+            || crate::blocking::park::Recheck::Keep,
         )
     };
     let old = park(Interest::Later).unwrap();
@@ -556,6 +574,7 @@ fn a_registration_is_claimed_only_by_whoever_means_it() {
         Interest::Input,
         Times::default(),
         Box::new(drop),
+        || crate::blocking::park::Recheck::Keep,
     );
     poller.forget(crate::test_id(1));
     assert!(poller.notify(crate::test_id(1)));
@@ -605,6 +624,7 @@ fn the_poller_never_calls_the_clock_under_its_table_lock() {
                 interest,
                 until(straumr_base::time::TimeBase::System.reading(Instant::now())),
                 task,
+                || crate::blocking::park::Recheck::Keep,
             );
             poller.hurry(crate::test_id(1));
             rx.recv_timeout(patience()).unwrap();
@@ -636,6 +656,7 @@ fn a_repeated_clock_panic_does_not_grow_the_saved_batch() {
         Interest::Room,
         Times::default(),
         Box::new(drop),
+        || crate::blocking::park::Recheck::Keep,
     );
     let mut keys = vec![WatchToken::new(7).unwrap()];
     let mut waits = Failing::default();
@@ -672,6 +693,7 @@ fn a_clock_that_panics_costs_a_pause_and_nobody_the_poller() {
             Interest::Input,
             Times::default(),
             task,
+            || crate::blocking::park::Recheck::Keep,
         );
         PANICS.store(panics, SeqCst);
         client.write_all(b"x").unwrap();
@@ -717,6 +739,7 @@ fn the_end_leaves_nobody_behind_and_waits_for_nobody() {
             Interest::Input,
             Times::default(),
             task,
+            || crate::blocking::park::Recheck::Keep,
         );
         assert!(poller.notify(crate::test_id(1)));
         let (_other, socket) = pair();
@@ -730,6 +753,7 @@ fn the_end_leaves_nobody_behind_and_waits_for_nobody() {
             Interest::Input,
             Times::default(),
             task,
+            || crate::blocking::park::Recheck::Keep,
         );
         let left = Arc::downgrade(&poller);
         let ends = move || {
@@ -812,6 +836,7 @@ fn a_socket_nobody_watches_is_looked_at_in_turn() {
         Interest::Input,
         until(straumr_base::time::TimeBase::System.reading(start) + Duration::from_secs(60)),
         task,
+        || crate::blocking::park::Recheck::Keep,
     );
     let (why, after) = rx.recv_timeout(patience()).unwrap();
     assert!(
@@ -837,6 +862,7 @@ fn a_socket_nobody_watches_is_looked_at_in_turn() {
             Interest::Input,
             until(straumr_base::time::TimeBase::System.reading(end)),
             task,
+            || crate::blocking::park::Recheck::Keep,
         );
         match key {
             1 => assert!(poller.notify(crate::test_id(1))),
@@ -873,7 +899,14 @@ fn refused_sockets_are_told_once_per_streak() {
             id: crate::test_id(key),
             listener: crate::ListenerId(if key == 7 { 10 } else { 9 }),
         };
-        poller.park(key, socket.clone(), interest, Times::default(), task);
+        poller.park(
+            key,
+            socket.clone(),
+            interest,
+            Times::default(),
+            task,
+            || crate::blocking::park::Recheck::Keep,
+        );
     };
     park(1, &refused, Interest::Input);
     park(2, &taken, Interest::Called);
@@ -976,6 +1009,7 @@ fn a_poller_on_a_clock_that_stands_still_looks_and_expires() {
             Interest::Input,
             times,
             Box::new(task),
+            || crate::blocking::park::Recheck::Keep,
         );
     }
     assert_eq!(
@@ -1095,6 +1129,7 @@ fn run_poller_diagnostics_reach_the_observer() {
                 Interest::Input,
                 Times::default(),
                 Box::new(drop),
+                || crate::blocking::park::Recheck::Keep,
             );
         })));
         poller.park(
@@ -1103,6 +1138,7 @@ fn run_poller_diagnostics_reach_the_observer() {
             Interest::Input,
             Times::default(),
             Box::new(drop),
+            || crate::blocking::park::Recheck::Keep,
         );
         assert!(matches!(
             rx.try_recv(),

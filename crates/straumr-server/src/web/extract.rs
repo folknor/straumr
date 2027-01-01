@@ -94,7 +94,7 @@
 //! Bodies have no limit but the [`BodyLimit`](crate::BodyLimit) of the route. One that is
 //! declared to be longer is refused before the handler is called, so a `Result` does not get to
 //! see that, and only a layer can put the 413 into words of its own. A `Result` gets the
-//! [`TooLarge`](crate::BodyError::TooLarge) of one that turns out to be longer as it is
+//! [`TooLarge`](crate::ReceiveError::TooLarge) of one that turns out to be longer as it is
 //! read. As with any failed upload, the handler's answer to that is sent if it is a buffered
 //! 4xx or 5xx.
 //!
@@ -463,7 +463,7 @@ impl<S: Sync> FromRequest<S> for Body {
 /// The body as JSON, see [`Request::json`], up to both route limits.
 ///
 /// As a reply it is a 200 with this content. [`Reply::json`] has any other status. If the
-/// value cannot be written that becomes a 500, with the reason in [`Reply::error`].
+/// value cannot be written that becomes a 500, with the reason in [`Reply::outcome`].
 #[cfg(feature = "json")]
 #[derive(Clone, Copy)]
 pub struct Json<T>(pub T);

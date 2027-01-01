@@ -34,21 +34,24 @@ use body::{Demand, Incoming, Packet, Piece};
 pub use concurrency::{Concurrency, ManualQueueClock, Place};
 pub use filter::BodyFilter;
 use reply::{Producer, Reader, SyncReader, Upgrade};
-pub use reply::{Reply, Trailers};
+pub use reply::{Reply, ReplyDecision, ReplyOutcome, Trailers};
 pub use request::ContextInfo;
 pub mod blocking;
+pub(crate) mod caller;
+mod config;
 pub(crate) mod drive;
 pub(crate) mod established;
 #[cfg(feature = "h2")]
 mod h2;
+pub(crate) mod memory;
 #[cfg(feature = "h2")]
 pub use h2::Http2;
 mod link;
-#[cfg(unix)]
-mod local;
+
 pub(crate) mod sync;
 mod values;
-pub use drive::{Config, Handoff, OnDisconnect, Resources, Upgraded};
+pub use config::{Config, OnDisconnect, Resources};
+pub use drive::{Handoff, Upgraded};
 pub use established::OpeningError;
 pub use sync::Workers;
 pub use values::Values;
@@ -59,9 +62,31 @@ pub mod sse;
 pub(crate) type Task<T> = std::pin::Pin<Box<dyn Future<Output = T> + Send>>;
 
 /// All that connections ask of an application.
+#[derive(Clone, Copy)]
+pub(crate) enum Entry {
+    Threads,
+    BlockingStream,
+    #[cfg(feature = "tokio")]
+    TokioStream,
+    #[cfg(feature = "tokio")]
+    TokioServer,
+}
+impl Entry {
+    pub fn supports(self, group: crate::Upgrades) -> bool {
+        match self {
+            Self::Threads => group.takeover || group.session,
+            Self::BlockingStream => group.state,
+            #[cfg(feature = "tokio")]
+            Self::TokioStream => group.state,
+            #[cfg(feature = "tokio")]
+            Self::TokioServer => group.tokio,
+        }
+    }
+}
+
 pub(crate) trait Service: Send + Sync + 'static {
-    /// Whether its work can run on a driver without Tokio.
-    fn check_blocking(&self) -> Result<(), crate::InvalidSetting>;
+    /// Check declared handoffs and timer requirements before any input.
+    fn check(&self, entry: Entry) -> Result<(), crate::InvalidSetting>;
     /// Answer a request. What is synchronous may block the thread that polls this if `leave`
     /// holds there. Dropping it gives the request up.
     fn dispatch(

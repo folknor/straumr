@@ -5,9 +5,9 @@
 //!
 //! The purpose of masking is that a peer cannot predict the keys of frames
 //! it has not seen; it is not encryption.
-use std::sync::Arc;
 
-use straumr_base::entropy::{EntropyError, EntropySource};
+use straumr_base::entropy::EntropyError;
+use straumr_base::entropy::EntropySource as _;
 use straumr_base::wipe::{Zeroize, Zeroizing};
 
 use crate::tuning::OS_BATCH;
@@ -35,14 +35,16 @@ pub(super) struct MaskGen {
     pool: Zeroizing<Vec<u8>>,
     /// How many keys of the batch are spent.
     used: usize,
-    source: Arc<dyn EntropySource>,
+    source: straumr_base::entropy::SharedEntropy,
 }
 
 impl MaskGen {
-    pub(super) fn from_source(source: Arc<dyn EntropySource>) -> Result<Self, EntropyError> {
+    pub(super) fn from_source(
+        source: straumr_base::entropy::SharedEntropy,
+    ) -> Result<Self, EntropyError> {
         // configured: one batch
         let mut pool = Zeroizing::new(vec![0u8; OS_BATCH]);
-        crate::reports::draw(&*source, &mut pool)?;
+        crate::reports::draw(&source, &mut pool)?;
         Ok(Self {
             pool,
             used: 0,
@@ -95,11 +97,11 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::*;
-    use straumr_base::entropy::{OsRng, entropy_source};
+    use straumr_base::entropy::entropy_source;
 
     #[test]
     fn test_os_keys_distinct_across_refills() {
-        let mut g = MaskGen::from_source(Arc::new(OsRng)).unwrap();
+        let mut g = MaskGen::from_source(straumr_base::entropy::SharedEntropy::default()).unwrap();
         let mut seen = BTreeSet::new();
         for _ in 0..2_000 {
             let _ = seen.insert(g.next_key().unwrap());

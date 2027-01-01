@@ -53,7 +53,7 @@ out of the packages. A normal or build dependency cannot use this exception.
    if they should be, and commit `Cargo.lock` with them.
 
    Review both TLS data sources for every release. Compare the revision and the
-   date of the list at the head of `crates/straumr-pki/src/pki/public_suffix_list.rs`
+   date of the list at the head of `crates/straumr-pki/src/ident/public_suffix_list.rs`
    with upstream HEAD. Record both commit dates and revisions in the release
    review. For an update, follow `public_suffix_list.py` beside the table.
    Review the exact, wildcard and exception counts. Supply those counts, a
@@ -177,13 +177,13 @@ already runs in the gate.
 | Platform code, features or toolchain | `brokkr clippy --sweep NAME` for each affected target. Use `windows`, `windows-all`, `macos`, `macos-all`, `aarch64` and `riscv64`, and `wasm` with `--lib`. Run all of them for toolchain changes. |
 | Parsers and protocol engines | From the root run `devtools/fuzz-runner/fuzz_runner.py general run --all` and `devtools/fuzz-runner/fuzz_runner.py ws run --all` for the affected packages (10 seconds per target). It skips the targets that have passed since their code last changed, and adds a line for each run to [the log](fuzzes.md): commit those. Save failing seeds and corpora. |
 | WebSocket framing or drivers | `brokkr build autobahn`, then `brokkr run autobahn-suite CASES BINARY` with upstream cases and the printed binary. Run `brokkr test -p straumr-ws test_soak_memory_bounded_no_growth` for allocation changes. |
-| Certificate validation or suffix data | `STRAUMR_LIMBO_JSON=/path/to/limbo.json brokkr test -p straumr-pki compare_limbo` for validation. For suffix updates use `python3 crates/straumr-pki/src/pki/public_suffix_list.py --check public_suffix_list.dat` with the recorded input. |
+| Certificate validation or suffix data | `STRAUMR_LIMBO_JSON=/path/to/limbo.json brokkr test -p straumr-pki compare_limbo` for validation. For suffix updates use `python3 crates/straumr-pki/src/ident/public_suffix_list.py --check public_suffix_list.dat` with the recorded input. |
 | ML-DSA arithmetic, decoding or signing | `brokkr test -p straumr-crypto FILTER` with `all_coefficients` and `decoder_mutations`. |
 | Arithmetic, ciphers, digests or comparisons in `straumr-crypto`, how they pick a kernel, or the compiler | With Valgrind installed on Linux x86-64 run `brokkr test --release --sweep crypto-baseline-cpu -p straumr-crypto memcheck`. That sweep builds for the baseline CPU, so the test harness can run under Valgrind. `RUSTFLAGS` cannot do that for a native sweep, whose own flags come last. Memcheck looks for branches and addresses that depend on a secret, with each choice of kernels that the CPU allows, up to `haswell`. Leave `STRAUMR_TEST_CPU` unset: a lower level would check fewer, and a higher one is refused. |
 | X25519 arithmetic | `brokkr test -p straumr-crypto rfc7748_iterated_million`. |
 | Server concurrency or streaming | `brokkr test -p straumr-server FILTER` with `scale_idle_tokio`, `scale_idle_blocking` and `scale_stream` on a host with spare descriptors and loopback capacity. |
 | Desktop proxy discovery | `brokkr test -p straumr-proxy this_machine_can_be_read` in a desktop session. |
-| Public interoperability investigation only | Choose a public test by function name from HTTP `interop.rs`, proxy `http.rs` or TLS `drivers.rs`, `pki.rs` or `system.rs`. Run `brokkr test -p CRATE FILTER` with network access and the roots or `STRAUMR_SURVEY_HOSTS` it requests. External availability varies. |
+| Public interoperability investigation only | Choose a public test by function name from HTTP `interop.rs`, proxy `http.rs` or TLS `drivers.rs`, `survey.rs` or `system.rs`. Run `brokkr test -p CRATE FILTER` with network access and the roots or `STRAUMR_SURVEY_HOSTS` it requests. External availability varies. |
 
 ## When it stops halfway
 

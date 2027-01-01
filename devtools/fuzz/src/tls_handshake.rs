@@ -38,6 +38,7 @@
 mod scenarios;
 mod script;
 mod server;
+pub(super) mod shares;
 
 use crate::tls_peers::Endpoint;
 
@@ -607,13 +608,11 @@ fn own_data(from: usize, len: usize) -> Vec<u8> {
     bytes.collect()
 }
 
-/// A subject and the peer that is made for it as they talk.
-struct Conversation<'a> {
-    engine: &'a Engine,
-    setup: &'a Setup,
-    subject: Connection,
-    listener: Listener,
-    talk: Talk,
+/// The scripted sender. Assembly precedes feed. Record keys advance only
+/// for messages taken by the subject. Each update reports one request bit
+/// back to the conversation, which judges the subject's replies.
+struct Peer {
+    speaker: Endpoint,
     /// Which level the next record of the peer has to have.
     due: Level,
     keys: [Option<RecordKey>; 2],
@@ -625,6 +624,175 @@ struct Conversation<'a> {
     heard: Vec<Heard>,
     /// The Finished of the peer was among them.
     finished: bool,
+}
+impl Peer {
+    fn new(speaker: Endpoint) -> Self {
+        Self {
+            speaker,
+            due: Level::Plain,
+            keys: [None, None],
+            secret: Vec::new(),
+            messages: Messages::default(),
+            began: Level::Plain,
+            heard: Vec::new(),
+            finished: false,
+        }
+    }
+    fn seal(&mut self, talk: &Talk, item: &Item, level: Protection, body: &[u8]) -> Vec<u8> {
+        let (content, version) = (item.content, item.version);
+        let speaker = self.speaker;
+        // Whatever is asked for, a record can say how long it is.
+        let padding = item.padding.min(65_000 - body.len());
+        let Protection::At(level) = level else {
+            // The key of an empty secret, for the suite there is.
+            let suite = talk.suite;
+            let suite = suite.unwrap_or_else(|| Suite::of(0x1301).unwrap());
+            let mut key = if suite.version == ProtocolVersion::TLSv1_3 {
+                RecordKey::tls13(suite, &[])
+            } else {
+                RecordKey::tls12(suite, &[], &Randoms::default(), speaker)
+            };
+            return key.seal(content, version, body, padding);
+        };
+        match self.key(talk, level) {
+            Some(key) => key.seal(content, version, body, padding),
+            None => wire::plain(content, version, body),
+        }
+    }
+
+    /// The key of the peer for `level`, once it can be had.
+    fn key(&mut self, talk: &Talk, level: Level) -> Option<&mut RecordKey> {
+        if level == Level::Plain {
+            return None;
+        }
+        let speaker = self.speaker;
+        let key = &mut self.keys[usize::from(level == Level::Application)];
+        if key.is_none() {
+            *key = talk.key(speaker, level);
+        }
+        key.as_mut()
+    }
+
+    /// The first hello of a client is behind `known`, and says that early data follow. A second
+    /// one ends them.
+    fn offers_early_data(&self, known: usize) -> bool {
+        const EARLY_DATA: wire::Extension = wire::Extension(42);
+        let mut hellos = (0..).zip(&self.heard);
+        let first = hellos.find(|(_, heard)| heard.is(kind::CLIENT_HELLO));
+        first.is_some_and(|(at, hello)| {
+            at >= known && wire::extension_of(hello.raw(), EARLY_DATA).is_some()
+        })
+    }
+
+    /// Takes in what the subject is about to read. Whether it has to refuse it for its length.
+    fn hear(
+        &mut self,
+        talk: &mut Talk,
+        setup: &Setup,
+        content: wire::ContentType,
+        body: &[u8],
+    ) -> bool {
+        let mut refused = false;
+        if content == CHANGE_CIPHER_SPEC && body == [1] {
+            self.heard.push(Heard {
+                raw: None,
+                levels: [self.due; 2],
+                behind: talk.said.len(),
+            });
+        }
+        if content != HANDSHAKE {
+            return false;
+        }
+        if self.messages.is_empty() {
+            self.began = self.due;
+        }
+        self.messages.push(body);
+        let mut answered = self.finished;
+        loop {
+            straumr_fuzz_engine::turn();
+            if let Some((kind, len)) = self.messages.announced() {
+                let raised = setup.certificate_message.unwrap_or(LONGEST);
+                let longest = match kind {
+                    kind::CLIENT_HELLO => LONGEST_HELLO,
+                    kind::CERTIFICATE => raised.max(LONGEST),
+                    _ => LONGEST,
+                };
+                refused |= len > longest;
+            }
+            let Some(raw) = self.messages.next() else {
+                return refused;
+            };
+            if wire::MessageKind(raw[0]) == kind::CERTIFICATE {
+                let certificates = wire::certificates(&raw, talk.version());
+                let large = |der: &&[u8]| der.len() > LARGEST_CERTIFICATE;
+                refused |= certificates.is_some_and(|list| list.iter().any(large));
+            }
+            self.heard.push(Heard {
+                raw: Some(raw.clone()),
+                levels: [self.began, self.due],
+                behind: talk.said.len(),
+            });
+            self.began = self.due;
+            if answered {
+                continue;
+            }
+            // The subject answers these before it looks at what is behind them in the record. So
+            // that is no part of the transcript that the answer goes by.
+            self.finished = wire::MessageKind(raw[0]) == kind::FINISHED;
+            answered = matches!(
+                wire::MessageKind(raw[0]),
+                kind::CLIENT_HELLO | kind::SERVER_HELLO_DONE | kind::FINISHED
+            ) || Hello::read(&raw).is_some_and(|hello| hello.is_retry());
+            talk.say(self.speaker, raw);
+        }
+    }
+
+    /// Changes keys behind what the subject has taken, which begins at `known`.
+    fn advance(&mut self, talk: &Talk, known: usize) -> Vec<bool> {
+        let mut updates = Vec::new();
+        let Some(suite) = talk.suite else {
+            return updates;
+        };
+        for heard in &self.heard[known..] {
+            match (heard.kind(), self.due) {
+                (None, Level::Plain) if suite.version == ProtocolVersion::TLSv1_2 => {
+                    self.due = Level::Handshake;
+                }
+                (Some(kind::FINISHED), Level::Handshake)
+                    if suite.version == ProtocolVersion::TLSv1_3 =>
+                {
+                    self.due = Level::Application;
+                    let label = application_label(self.speaker);
+                    self.secret = Secrets::get(label).unwrap_or_default();
+                }
+                (Some(kind::KEY_UPDATE), Level::Application) => {
+                    updates.push(heard.raw()[4..] == [1]);
+                    self.secret = suite.hash.next_secret(&self.secret);
+                    self.keys[1] = Some(RecordKey::tls13(suite, &self.secret));
+                }
+                _ => {}
+            }
+        }
+        updates
+    }
+    fn handshake_keys(&mut self, talk: &Talk) {
+        if self.due == Level::Plain
+            && talk.is_tls13()
+            && Secrets::get(handshake_label(self.speaker)).is_some()
+        {
+            self.due = Level::Handshake;
+        }
+    }
+}
+
+/// A subject and the peer that is made for it as they talk.
+struct Conversation<'a> {
+    engine: &'a Engine,
+    setup: &'a Setup,
+    subject: Connection,
+    listener: Listener,
+    talk: Talk,
+    sender: Peer,
     data: Vec<u8>,
     /// See [`End`].
     output: Vec<Vec<u8>>,
@@ -669,13 +837,7 @@ impl<'a> Conversation<'a> {
             subject: subject.connect(),
             listener: Listener::to(engine.role),
             talk: Talk::default(),
-            due: Level::Plain,
-            keys: [None, None],
-            secret: Vec::new(),
-            messages: Messages::default(),
-            began: Level::Plain,
-            heard: Vec::new(),
-            finished: false,
+            sender: Peer::new(engine.role.peer()),
             data: Vec::new(),
             output: vec![Vec::new()],
             alerts: Vec::new(),
@@ -937,7 +1099,7 @@ impl<'a> Conversation<'a> {
                 .unwrap_or(Protection::At(if item.content == CHANGE_CIPHER_SPEC {
                     Level::Plain
                 } else {
-                    self.due
+                    self.sender.due
                 }));
         let tls13 = self.talk.is_tls13();
         let (mut fits, mut padding) = (1 << 14, 0);
@@ -961,41 +1123,6 @@ impl<'a> Conversation<'a> {
         Ok(())
     }
 
-    fn seal(&mut self, item: &Item, level: Protection, body: &[u8]) -> Vec<u8> {
-        let (content, version) = (item.content, item.version);
-        let speaker = self.peer();
-        // Whatever is asked for, a record can say how long it is.
-        let padding = item.padding.min(65_000 - body.len());
-        let Protection::At(level) = level else {
-            // The key of an empty secret, for the suite there is.
-            let suite = self.talk.suite;
-            let suite = suite.unwrap_or_else(|| Suite::of(0x1301).unwrap());
-            let mut key = if suite.version == ProtocolVersion::TLSv1_3 {
-                RecordKey::tls13(suite, &[])
-            } else {
-                RecordKey::tls12(suite, &[], &Randoms::default(), speaker)
-            };
-            return key.seal(content, version, body, padding);
-        };
-        match self.key(level) {
-            Some(key) => key.seal(content, version, body, padding),
-            None => wire::plain(content, version, body),
-        }
-    }
-
-    /// The key of the peer for `level`, once it can be had.
-    fn key(&mut self, level: Level) -> Option<&mut RecordKey> {
-        if level == Level::Plain {
-            return None;
-        }
-        let speaker = self.peer();
-        let key = &mut self.keys[usize::from(level == Level::Application)];
-        if key.is_none() {
-            *key = self.talk.key(speaker, level);
-        }
-        key.as_mut()
-    }
-
     /// One record to the subject, and what comes of it.
     fn record(&mut self, item: &Item, level: Protection, body: &[u8]) -> Result<(), Error> {
         // TLS 1.2 has one key for both.
@@ -1006,8 +1133,7 @@ impl<'a> Conversation<'a> {
             level => level,
         };
         // Without a key it goes as it is.
-        let missing =
-            matches!(level, Protection::At(l) if l != Level::Plain && self.key(l).is_none());
+        let missing = matches!(level, Protection::At(l) if l != Level::Plain && self.sender.key(&self.talk,l).is_none());
         let level = if missing {
             Protection::At(Level::Plain)
         } else {
@@ -1016,10 +1142,10 @@ impl<'a> Conversation<'a> {
         let usual = if item.content == CHANGE_CIPHER_SPEC {
             Level::Plain
         } else {
-            self.due
+            self.sender.due
         };
         self.changed |= level != Protection::At(usual);
-        let sealed = self.seal(item, level, body);
+        let sealed = self.sender.seal(&self.talk, item, level, body);
         if self
             .flights
             .iter()
@@ -1034,9 +1160,9 @@ impl<'a> Conversation<'a> {
         }
         let outer = &wire::records(&sealed)[0];
         let tls13 = self.talk.is_tls13();
-        let opens = self.due != Level::Plain && level == Protection::At(self.due);
+        let opens = self.sender.due != Level::Plain && level == Protection::At(self.sender.due);
         // What the subject gets to see. Before it has a key it takes every record as it is.
-        let visible = if self.due == Level::Plain {
+        let visible = if self.sender.due == Level::Plain {
             Some((outer.content, outer.body))
         } else if opens && tls13 {
             Some(wire::inner(item.content, body))
@@ -1050,20 +1176,25 @@ impl<'a> Conversation<'a> {
             None
         };
         let closed = self.subject.received_close_notify();
-        let known = self.heard.len();
-        if !self.heard.iter().any(|heard| heard.is(kind::SERVER_HELLO)) {
+        let known = self.sender.heard.len();
+        if !self
+            .sender
+            .heard
+            .iter()
+            .any(|heard| heard.is(kind::SERVER_HELLO))
+        {
             self.undecided += sealed.len();
         }
         let mut refused = false;
         if !closed && let Some((content, body)) = visible {
-            refused = self.hear(content, body);
+            refused = self.sender.hear(&mut self.talk, self.setup, content, body);
             // TLS 1.3 never protects a ChangeCipherSpec.
             refused |= !(CHANGE_CIPHER_SPEC..=APPLICATION_DATA).contains(&content)
                 || opens && tls13 && content == CHANGE_CIPHER_SPEC;
         }
         let unopened = match visible {
             None => true,
-            Some((content, _)) => content == APPLICATION_DATA && self.due == Level::Plain,
+            Some((content, _)) => content == APPLICATION_DATA && self.sender.due == Level::Plain,
         };
 
         let outer_content = outer.content;
@@ -1082,128 +1213,30 @@ impl<'a> Conversation<'a> {
             && !closed
             && let Some((content, body)) = visible
         {
-            if content == APPLICATION_DATA && self.due != Level::Plain {
+            if content == APPLICATION_DATA && self.sender.due != Level::Plain {
                 self.data.extend_from_slice(body);
             }
-            if opens || self.due == Level::Plain && content == HANDSHAKE {
-                self.skips = self.offers_early_data(known);
+            if opens || self.sender.due == Level::Plain && content == HANDSHAKE {
+                self.skips = self.sender.offers_early_data(known);
             }
-            self.advance(known);
+            for requested in self.sender.advance(&self.talk, known) {
+                self.waits = false;
+                if requested {
+                    self.asked = true;
+                    self.owes = true;
+                    let flight = self.flights.last_mut().unwrap();
+                    flight.requests += 1;
+                    self.repeated |= flight.requests > 1;
+                }
+            }
         }
         self.output(fed.as_ref().err());
         self.judge();
-        if self.due == Level::Plain
-            && self.talk.is_tls13()
-            && Secrets::get(handshake_label(self.peer())).is_some()
-        {
-            self.due = Level::Handshake;
-        }
+        self.sender.handshake_keys(&self.talk);
         if let Err(error) = &fed {
             self.is_over(error);
         }
         fed.map(drop)
-    }
-
-    /// The first hello of a client is behind `known`, and says that early data follow. A second
-    /// one ends them.
-    fn offers_early_data(&self, known: usize) -> bool {
-        const EARLY_DATA: wire::Extension = wire::Extension(42);
-        let mut hellos = (0..).zip(&self.heard);
-        let first = hellos.find(|(_, heard)| heard.is(kind::CLIENT_HELLO));
-        first.is_some_and(|(at, hello)| {
-            at >= known && wire::extension_of(hello.raw(), EARLY_DATA).is_some()
-        })
-    }
-
-    /// Takes in what the subject is about to read. Whether it has to refuse it for its length.
-    fn hear(&mut self, content: wire::ContentType, body: &[u8]) -> bool {
-        let mut refused = false;
-        if content == CHANGE_CIPHER_SPEC && body == [1] {
-            self.heard.push(Heard {
-                raw: None,
-                levels: [self.due; 2],
-                behind: self.talk.said.len(),
-            });
-        }
-        if content != HANDSHAKE {
-            return false;
-        }
-        if self.messages.is_empty() {
-            self.began = self.due;
-        }
-        self.messages.push(body);
-        let mut answered = self.finished;
-        loop {
-            straumr_fuzz_engine::turn();
-            if let Some((kind, len)) = self.messages.announced() {
-                let raised = self.setup.certificate_message.unwrap_or(LONGEST);
-                let longest = match kind {
-                    kind::CLIENT_HELLO => LONGEST_HELLO,
-                    kind::CERTIFICATE => raised.max(LONGEST),
-                    _ => LONGEST,
-                };
-                refused |= len > longest;
-            }
-            let Some(raw) = self.messages.next() else {
-                return refused;
-            };
-            if wire::MessageKind(raw[0]) == kind::CERTIFICATE {
-                let certificates = wire::certificates(&raw, self.talk.version());
-                let large = |der: &&[u8]| der.len() > LARGEST_CERTIFICATE;
-                refused |= certificates.is_some_and(|list| list.iter().any(large));
-            }
-            self.heard.push(Heard {
-                raw: Some(raw.clone()),
-                levels: [self.began, self.due],
-                behind: self.talk.said.len(),
-            });
-            self.began = self.due;
-            if answered {
-                continue;
-            }
-            // The subject answers these before it looks at what is behind them in the record. So
-            // that is no part of the transcript that the answer goes by.
-            self.finished = wire::MessageKind(raw[0]) == kind::FINISHED;
-            answered = matches!(
-                wire::MessageKind(raw[0]),
-                kind::CLIENT_HELLO | kind::SERVER_HELLO_DONE | kind::FINISHED
-            ) || Hello::read(&raw).is_some_and(|hello| hello.is_retry());
-            self.talk.say(self.peer(), raw);
-        }
-    }
-
-    /// Changes keys behind what the subject has taken, which begins at `known`.
-    fn advance(&mut self, known: usize) {
-        let Some(suite) = self.talk.suite else {
-            return;
-        };
-        for heard in &self.heard[known..] {
-            match (heard.kind(), self.due) {
-                (None, Level::Plain) if suite.version == ProtocolVersion::TLSv1_2 => {
-                    self.due = Level::Handshake;
-                }
-                (Some(kind::FINISHED), Level::Handshake)
-                    if suite.version == ProtocolVersion::TLSv1_3 =>
-                {
-                    self.due = Level::Application;
-                    let label = application_label(self.peer());
-                    self.secret = Secrets::get(label).unwrap_or_default();
-                }
-                (Some(kind::KEY_UPDATE), Level::Application) => {
-                    self.waits = false;
-                    if heard.raw()[4..] == [1] {
-                        self.asked = true;
-                        self.owes = true;
-                        let flight = self.flights.last_mut().unwrap();
-                        flight.requests += 1;
-                        self.repeated |= flight.requests > 1;
-                    }
-                    self.secret = suite.hash.next_secret(&self.secret);
-                    self.keys[1] = Some(RecordKey::tls13(suite, &self.secret));
-                }
-                _ => {}
-            }
-        }
     }
 
     /// Reads what the subject says now.

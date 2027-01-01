@@ -1,5 +1,10 @@
 use super::{memory::Memory, *};
 use crate::clock::hand;
+use crate::{
+    BodyError, EventSink,
+    blocking::transport::Conn,
+    streaming::{link::Link, quiet::Patience},
+};
 use crate::{BodyLimit, FailureCause, FinalStatus, ListenerEvent, Method, Response};
 #[cfg(test)]
 use std::time::Duration;
@@ -35,8 +40,8 @@ fn parser_failure_reaches_the_body_and_stays_internal() {
         assert_eq!(failed.cause, FailureCause::Internal);
         assert_eq!(failed.phase, Some(phase));
         assert!(matches!(
-            block_on(body.read(&mut [0])),
-            Err(BodyError::Invariant)
+            block_on(body.read(&mut [0], crate::streaming::body::ReadMode::Async)),
+            Err(BodyError::Receive(crate::ReceiveError::Invariant))
         ));
         // The workers of the reply hear what the listener does, also one that comes late.
         let (late, another) = crate::reports::Reading::new(Some(Arc::clone(&state.reports)));
@@ -146,7 +151,7 @@ fn web_driver_a_yield_during_an_upload_is_the_bodys_if_it_is_wanted() {
             }),
         );
         let cfg = Config {
-            upload_yield_every: NonZeroUsize::MIN,
+            upload_events: NonZeroUsize::MIN,
             ..Config::default()
         };
         let post = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 9\r\n\r\nabcd";
@@ -449,17 +454,20 @@ fn no_upload_thread_counts_once_even_without_a_reply() {
             assert_eq!(reply.response().status(), status);
             assert!(reply.response().closes());
             assert!(matches!(
-                reply.upload_failure(),
+                reply.outcome().upload,
                 Some(BodyError::NoThread(_))
             ));
             if status == 503 {
-                assert!(matches!(reply.refusal(), Some(Refusal::Upload(_))));
+                assert!(matches!(
+                    reply.outcome().refusal(),
+                    Some(Refusal::Upload(_))
+                ));
             } else {
-                assert!(reply.refusal().is_none());
+                assert!(reply.outcome().refusal().is_none());
             }
-            assert!(reply.error().is_none());
+            assert!(reply.outcome().failure().is_none());
             settle.answered();
-            tell(&whose, &mut reply);
+            reply.report(&whose, |_| false);
         } else {
             drop(settle);
         }

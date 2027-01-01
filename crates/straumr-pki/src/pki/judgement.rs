@@ -52,6 +52,12 @@ struct SearchContext {
 use crate::CertificateRejection;
 use crate::model::{CrlRejection, PkiCrl};
 #[derive(Clone, Copy)]
+pub(super) enum PathIssuer {
+    Anchor(crate::CertSha256),
+    Intermediate(crate::CertSha256),
+}
+
+#[derive(Clone, Copy)]
 pub(super) enum SearchDetail {
     CertificateRejected {
         index: crate::ChainIndex,
@@ -59,8 +65,7 @@ pub(super) enum SearchDetail {
     },
     PathRejected {
         child_index: crate::ChainIndex,
-        issuer: crate::CertSha256,
-        anchor: bool,
+        issuer: PathIssuer,
         cause: CertificateRejection,
     },
     CrlSkipped {
@@ -153,16 +158,22 @@ impl Trail {
             SearchDetail::PathRejected {
                 child_index,
                 issuer,
-                anchor,
                 cause,
-            } => Event::PkiPathRejected {
-                judgement,
-                search,
-                child_index,
-                issuer: self.issuer(Issuer::Certificate(issuer)),
-                anchor,
-                cause,
-            },
+            } => {
+                // The same certificate keeps its ordinal in either role.
+                let (fingerprint, anchor) = match issuer {
+                    PathIssuer::Anchor(cert) => (cert, true),
+                    PathIssuer::Intermediate(cert) => (cert, false),
+                };
+                Event::PkiPathRejected {
+                    judgement,
+                    search,
+                    child_index,
+                    issuer: self.issuer(Issuer::Certificate(fingerprint)),
+                    anchor,
+                    cause,
+                }
+            }
             SearchDetail::CrlSkipped {
                 child_index,
                 issuer,
@@ -212,11 +223,16 @@ mod tests {
     fn distinct_issuers_survive_deduplication() {
         let (_, events) = observed_as::<crate::telemetry::Event, _>(|| {
             let mut trail = Trail::new(Judgement::begin());
-            for issuer in [[1; 32], [1; 32], [2; 32]] {
+            let first = crate::CertSha256::of_der(&[1; 32]);
+            for issuer in [
+                PathIssuer::Intermediate(first),
+                PathIssuer::Intermediate(first),
+                PathIssuer::Intermediate(crate::CertSha256::of_der(&[2; 32])),
+                PathIssuer::Anchor(first),
+            ] {
                 trail.tell(SearchDetail::PathRejected {
                     child_index: crate::model::ChainIndex(0),
-                    issuer: crate::CertSha256::of_der(&issuer),
-                    anchor: false,
+                    issuer,
                     cause: Cause::Expired,
                 });
             }
@@ -230,6 +246,12 @@ mod tests {
                 },
                 Event::PkiPathRejected {
                     issuer: crate::model::IssuerOrdinal(1),
+                    anchor: false,
+                    ..
+                },
+                Event::PkiPathRejected {
+                    issuer: crate::model::IssuerOrdinal(0),
+                    anchor: true,
                     ..
                 }
             ]

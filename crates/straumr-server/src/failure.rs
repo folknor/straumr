@@ -18,6 +18,17 @@ use straumr_host::stream::lasting;
 #[cfg(feature = "h2")]
 use straumr_http_core::h2::conn::{ConnError, Rejection, ResetCause};
 
+/// What can fail while receiving a request, before interpreting its content.
+#[derive(Clone)]
+#[non_exhaustive]
+pub enum ReceiveError {
+    Timeout(UploadLimit),
+    TooLarge,
+    Peer(HttpRule),
+    Io(Arc<io::Error>),
+    Invariant,
+}
+#[cfg(feature = "web")]
 /// Why a request body could not be had. It is the direct payload of every
 /// [`io::Error`] that reading a `web::Body` gives, see [`of`](Self::of), and a body
 /// that has failed fails the same way again.
@@ -27,21 +38,14 @@ use straumr_http_core::h2::conn::{ConnError, Rejection, ResetCause};
 #[derive(Clone)]
 #[non_exhaustive]
 pub enum BodyError {
-    /// The client was too slow.
-    Timeout(UploadLimit),
-    /// More than the application takes: the route's limit, that of
-    /// `web::Body::collect` or
-    /// [`Config::collection_limit`](crate::blocking::Config::collection_limit),
-    /// or a cap passed to an individual reader.
-    TooLarge,
+    /// An error receiving the bytes themselves.
+    Receive(ReceiveError),
     /// The one-based part being read, or None before the first delimiter.
     #[cfg(feature = "multipart")]
     MultipartLimit {
         part: Option<std::num::NonZeroUsize>,
         limit: MultipartLimit,
     },
-    /// A wire limit, a violation of HTTP, or a premature end of input.
-    Peer(HttpRule),
     /// The `content-type` of the request is missing, malformed, no UTF-8, there twice, or
     /// that of something else than the handler asked for. Nothing was read for that, so the
     /// handler can still ask for another format.
@@ -63,9 +67,6 @@ pub enum BodyError {
         feature = "extract"
     ))]
     Content(ContentError),
-    /// The connection failed, or on HTTP/2 the stream of this request did, while
-    /// the connection can go on. The source says which.
-    Io(Arc<io::Error>),
     /// This server does not hand it out: the request was refused at its head,
     /// or its reply is over since, sent or broken off. Or the application has
     /// taken it already, as `web::Request::json` does. The client is not at fault.
@@ -74,8 +75,6 @@ pub enum BodyError {
     /// The system gave this server no thread to wait for the client on.
     #[cfg(feature = "web")]
     NoThread(Arc<io::Error>),
-    /// This server lost track of the upload, through a panic in a read for one.
-    Invariant,
 }
 
 /// The budget that ended an upload. A wait names the one that bounded it, the
@@ -90,7 +89,19 @@ pub enum UploadLimit {
     Progress,
 }
 
+#[cfg(feature = "web")]
+impl From<ReceiveError> for BodyError {
+    fn from(error: ReceiveError) -> Self {
+        Self::Receive(error)
+    }
+}
+#[cfg(feature = "web")]
 impl From<HttpRule> for BodyError {
+    fn from(error: HttpRule) -> Self {
+        Self::Receive(error.into())
+    }
+}
+impl From<HttpRule> for ReceiveError {
     fn from(error: HttpRule) -> Self {
         Self::Peer(error)
     }
@@ -102,6 +113,94 @@ impl From<HttpRule> for BodyError {
 #[cfg(feature = "web")]
 pub(crate) const NO_CAPACITY: FinalStatus = FinalStatus::SERVICE_UNAVAILABLE;
 
+impl ReceiveError {
+    /// The failure of a body, if that is what `error` says itself. What only
+    /// has one among its causes may have failed on something else, and what an
+    /// adapter makes up, as `read_exact` does behind a good end, has none.
+    pub fn of(error: &io::Error) -> Option<&Self> {
+        error.get_ref()?.downcast_ref()
+    }
+
+    /// The callback response for this failure.
+    pub fn response(&self) -> crate::Response {
+        crate::Response::new(self.status())
+    }
+    pub fn status(&self) -> FinalStatus {
+        match self {
+            Self::Timeout(_) => FinalStatus::REQUEST_TIMEOUT,
+            Self::TooLarge => FinalStatus::CONTENT_TOO_LARGE,
+            Self::Peer(error) => crate::RefusalStatus::for_request(*error).into(),
+            Self::Io(_) => FinalStatus::BAD_REQUEST,
+            Self::Invariant => FinalStatus::INTERNAL_SERVER_ERROR,
+        }
+    }
+
+    /// The kind of the [`io::Error`] this turns into. None of them means that
+    /// the read can be tried again.
+    pub fn io_kind(&self) -> io::ErrorKind {
+        match self {
+            Self::Timeout(_) => io::ErrorKind::TimedOut,
+            Self::TooLarge | Self::Peer(_) => io::ErrorKind::InvalidData,
+            Self::Io(error) => lasting(error.kind()),
+            Self::Invariant => io::ErrorKind::Other,
+        }
+    }
+
+    pub(crate) fn cause(&self) -> FailureCause {
+        match self {
+            Self::Timeout(_) => FailureCause::Timeout,
+            Self::TooLarge => FailureCause::Limit,
+            Self::Peer(error) => FailureCause::Peer(*error),
+            Self::Io(error) => FailureCause::wire(error),
+            Self::Invariant => FailureCause::Invariant,
+        }
+    }
+}
+impl fmt::Debug for ReceiveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Timeout(limit) => f.debug_tuple("Timeout").field(limit).finish(),
+            Self::TooLarge => f.write_str("TooLarge"),
+            Self::Peer(error) => f.debug_tuple("Peer").field(error).finish(),
+            Self::Io(error) => f.debug_tuple("Io").field(&Shown::new(error)).finish(),
+            Self::Invariant => f.write_str("Invariant"),
+        }
+    }
+}
+impl fmt::Display for ReceiveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Timeout(UploadLimit::Total) => "the request body took too long",
+            Self::Timeout(UploadLimit::Progress) => "the request body stalled",
+            Self::TooLarge => "the request body is larger than the application takes",
+            Self::Peer(HttpRule::OverLimit(_)) => "the request body is over a limit of this server",
+            Self::Peer(_) => "the request body breaks HTTP",
+            Self::Io(_) => "the request body was cut off before its end",
+            Self::Invariant => "the server lost track of the request body",
+        })
+    }
+}
+impl Error for ReceiveError
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Peer(error) => Some(error),
+            Self::Io(error) => Some(&**error),
+            Self::Timeout(_) | Self::TooLarge | Self::Invariant => None,
+        }
+    }
+}
+impl straumr_base::QuotesNobody for ReceiveError {}
+impl From<ReceiveError> for io::Error {
+    fn from(error: ReceiveError) -> Self {
+        Self::new(error.io_kind(), error)
+    }
+}
+
+#[cfg(feature = "web")]
 impl BodyError {
     /// The failure of a body, if that is what `error` says itself. What only
     /// has one among its causes may have failed on something else, and what an
@@ -110,16 +209,29 @@ impl BodyError {
         error.get_ref()?.downcast_ref()
     }
 
+    /// The response to a body failure. RFC 9110 section 12.5.3 calls for
+    /// Accept-Encoding on a 415 for the coding and on no other 415.
+    /// Web handlers should return the error directly to retain its cause.
+    pub fn response(&self) -> crate::Response {
+        let response = crate::Response::new(self.status());
+        #[cfg(feature = "web")]
+        if matches!(self, Self::UnsupportedCoding) {
+            return response.header(
+                "accept-encoding",
+                straumr_http_core::ContentCoding::Identity.token(),
+            );
+        }
+        response
+    }
+
     /// The status that says whose fault it was: 400, 408, 413, 415 or what the
     /// [`HttpRule`] has for the client, 503 if there was no thread, and 500
     /// for the rest.
     pub fn status(&self) -> FinalStatus {
         match self {
-            Self::Timeout(_) => FinalStatus::REQUEST_TIMEOUT,
-            Self::TooLarge => FinalStatus::CONTENT_TOO_LARGE,
+            Self::Receive(error) => error.status(),
             #[cfg(feature = "multipart")]
             Self::MultipartLimit { .. } => FinalStatus::CONTENT_TOO_LARGE,
-            Self::Peer(error) => crate::RefusalStatus::for_request(*error).into(),
             #[cfg(any(feature = "json", feature = "form", feature = "multipart"))]
             Self::UnsupportedType(_) => FinalStatus::UNSUPPORTED_MEDIA_TYPE,
             #[cfg(feature = "web")]
@@ -131,12 +243,10 @@ impl BodyError {
                 feature = "extract"
             ))]
             Self::Content(_) => FinalStatus::BAD_REQUEST,
-            Self::Io(_) => FinalStatus::BAD_REQUEST,
             #[cfg(feature = "web")]
             Self::NoThread(_) => NO_CAPACITY,
             #[cfg(feature = "web")]
             Self::Unavailable => FinalStatus::INTERNAL_SERVER_ERROR,
-            Self::Invariant => FinalStatus::INTERNAL_SERVER_ERROR,
         }
     }
 
@@ -144,8 +254,7 @@ impl BodyError {
     /// the read can be tried again.
     pub fn io_kind(&self) -> io::ErrorKind {
         match self {
-            Self::Timeout(_) => io::ErrorKind::TimedOut,
-            Self::TooLarge | Self::Peer(_) => io::ErrorKind::InvalidData,
+            Self::Receive(error) => error.io_kind(),
             #[cfg(feature = "multipart")]
             Self::MultipartLimit { .. } => io::ErrorKind::InvalidData,
             #[cfg(any(feature = "json", feature = "form", feature = "multipart"))]
@@ -159,22 +268,18 @@ impl BodyError {
                 feature = "extract"
             ))]
             Self::Content(_) => io::ErrorKind::InvalidData,
-            Self::Io(error) => lasting(error.kind()),
             #[cfg(feature = "web")]
             Self::Unavailable => io::ErrorKind::UnexpectedEof,
             #[cfg(feature = "web")]
             Self::NoThread(_) => io::ErrorKind::Other,
-            Self::Invariant => io::ErrorKind::Other,
         }
     }
 
     pub(crate) fn cause(&self) -> FailureCause {
         match self {
-            Self::Timeout(_) => FailureCause::Timeout,
-            Self::TooLarge => FailureCause::Limit,
+            Self::Receive(error) => error.cause(),
             #[cfg(feature = "multipart")]
             Self::MultipartLimit { .. } => FailureCause::Limit,
-            Self::Peer(error) => FailureCause::Peer(*error),
             #[cfg(any(feature = "json", feature = "form", feature = "multipart"))]
             Self::UnsupportedType(_) => FailureCause::Content,
             #[cfg(feature = "web")]
@@ -186,27 +291,24 @@ impl BodyError {
                 feature = "extract"
             ))]
             Self::Content(_) => FailureCause::Content,
-            Self::Io(error) => FailureCause::wire(error),
             #[cfg(feature = "web")]
             Self::Unavailable => FailureCause::Application,
             #[cfg(feature = "web")]
             Self::NoThread(_) => FailureCause::Internal,
-            Self::Invariant => FailureCause::Invariant,
         }
     }
 }
+#[cfg(feature = "web")]
 impl fmt::Debug for BodyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Timeout(limit) => f.debug_tuple("Timeout").field(limit).finish(),
+            Self::Receive(error) => fmt::Debug::fmt(error, f),
             #[cfg(feature = "multipart")]
             Self::MultipartLimit { part, limit } => f
                 .debug_struct("MultipartLimit")
                 .field("part", part)
                 .field("limit", limit)
                 .finish(),
-            Self::TooLarge => f.write_str("TooLarge"),
-            Self::Peer(error) => f.debug_tuple("Peer").field(error).finish(),
             #[cfg(any(feature = "json", feature = "form", feature = "multipart"))]
             Self::UnsupportedType(format) => {
                 f.debug_tuple("UnsupportedType").field(format).finish()
@@ -220,20 +322,18 @@ impl fmt::Debug for BodyError {
                 feature = "extract"
             ))]
             Self::Content(error) => f.debug_tuple("Content").field(error).finish(),
-            Self::Io(error) => f.debug_tuple("Io").field(&Shown::new(error)).finish(),
             #[cfg(feature = "web")]
             Self::Unavailable => f.write_str("Unavailable"),
             #[cfg(feature = "web")]
             Self::NoThread(error) => f.debug_tuple("NoThread").field(&Shown::new(error)).finish(),
-            Self::Invariant => f.write_str("Invariant"),
         }
     }
 }
+#[cfg(feature = "web")]
 impl fmt::Display for BodyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::Timeout(UploadLimit::Total) => "the request body took too long",
-            Self::Timeout(UploadLimit::Progress) => "the request body stalled",
+            Self::Receive(error) => return fmt::Display::fmt(error, f),
             #[cfg(feature = "multipart")]
             Self::MultipartLimit { part, limit } => {
                 write!(f, "multipart limit {limit:?} exceeded")?;
@@ -242,9 +342,6 @@ impl fmt::Display for BodyError {
                     None => f.write_str(" before the first part"),
                 };
             }
-            Self::TooLarge => "the request body is larger than the application takes",
-            Self::Peer(HttpRule::OverLimit(_)) => "the request body is over a limit of this server",
-            Self::Peer(_) => "the request body breaks HTTP",
 
             #[cfg(any(feature = "json", feature = "form", feature = "multipart"))]
             Self::UnsupportedType(_) => {
@@ -261,15 +358,14 @@ impl fmt::Display for BodyError {
                 feature = "extract"
             ))]
             Self::Content(_) => "the request does not have the content that the application takes",
-            Self::Io(_) => "the request body was cut off before its end",
             #[cfg(feature = "web")]
             Self::Unavailable => "the request body is not available any more",
             #[cfg(feature = "web")]
             Self::NoThread(_) => "there is no thread to wait for the request body",
-            Self::Invariant => "the server lost track of the request body",
         })
     }
 }
+#[cfg(feature = "web")]
 impl Error for BodyError
 where
     Self: Send + Sync + 'static,
@@ -277,7 +373,7 @@ where
     straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::Peer(error) => Some(error),
+            Self::Receive(error) => error.source(),
             #[cfg(feature = "multipart")]
             Self::MultipartLimit { .. } => None,
             #[cfg(any(feature = "json", feature = "form", feature = "multipart"))]
@@ -291,16 +387,16 @@ where
                 feature = "extract"
             ))]
             Self::Content(error) => Some(error),
-            Self::Io(error) => Some(&**error),
             #[cfg(feature = "web")]
             Self::NoThread(error) => Some(&**error),
             #[cfg(feature = "web")]
             Self::Unavailable => None,
-            Self::Timeout(_) | Self::TooLarge | Self::Invariant => None,
         }
     }
 }
+#[cfg(feature = "web")]
 impl straumr_base::QuotesNobody for BodyError {}
+#[cfg(feature = "web")]
 impl From<BodyError> for io::Error {
     fn from(error: BodyError) -> Self {
         Self::new(error.io_kind(), error)
@@ -328,8 +424,6 @@ pub enum Cancelled {
     ProbeFailed(io::ErrorKind),
     #[cfg(feature = "h2")]
     PeerReset(straumr_http_core::h2::ErrorCode),
-    #[cfg(feature = "web")]
-    MailboxClosed,
 }
 impl fmt::Display for Cancelled {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -338,8 +432,6 @@ impl fmt::Display for Cancelled {
             Self::Forced => "the server was aborted",
             Self::Abandoned => "the application abandoned the exchange",
             Self::ConnectionDeadline => "the time of the connection is up",
-            #[cfg(feature = "web")]
-            Self::MailboxClosed => "the stream mailbox closed",
             #[cfg(feature = "h2")]
             Self::PeerReset(_) => "the client reset the stream",
             Self::ProbeFailed(_) => "the disconnect check failed",
@@ -361,8 +453,6 @@ impl Cancelled {
             Cancelled::PeerDisconnected(kind) | Cancelled::ProbeFailed(kind) => kind,
             #[cfg(feature = "h2")]
             Cancelled::PeerReset(_) => io::ErrorKind::ConnectionReset,
-            #[cfg(feature = "web")]
-            Cancelled::MailboxClosed => io::ErrorKind::BrokenPipe,
             Cancelled::Abandoned | Cancelled::InputEnded => io::ErrorKind::ConnectionAborted,
             Cancelled::DrainExpired | Cancelled::Forced => io::ErrorKind::ConnectionAborted,
         }
@@ -704,10 +794,10 @@ impl Loss {
         self.clone().map(|k| k.told()).into_error()
     }
     pub fn body(&self) -> BodyError {
-        BodyError::Io(match self {
+        BodyError::Receive(ReceiveError::Io(match self {
             Self::Lost(k) => k.share(),
             _ => Arc::new(self.told()),
-        })
+        }))
     }
 }
 #[cfg(feature = "web")]
@@ -761,7 +851,9 @@ impl Failed {
     /// Later, once there is a reply, no error speaks of that any more.
     #[cfg(feature = "web")]
     pub fn handler(error: io::Error) -> Self {
-        let cause = BodyError::of(&error).map_or(FailureCause::Application, BodyError::cause);
+        let cause = crate::issues::HandlerError::of(&error)
+            .body()
+            .map_or(FailureCause::Application, BodyError::cause);
         Self::new(cause, error)
     }
     pub fn internal(error: io::Error) -> Self {
@@ -865,6 +957,12 @@ impl From<crate::InvalidSetting> for Failed {
         Self::application(error.into())
     }
 }
+impl From<ReceiveError> for Failed {
+    fn from(error: ReceiveError) -> Self {
+        Self::new(error.cause(), error.into())
+    }
+}
+#[cfg(feature = "web")]
 impl From<BodyError> for Failed {
     fn from(error: BodyError) -> Self {
         Self::new(error.cause(), error.into())
@@ -921,9 +1019,14 @@ pub(crate) fn settle<T>(read: Transfer<T>, called_back: impl FnOnce() -> bool) -
     Err(Halt::CalledBack)
 }
 /// A driver invariant failed before the next operation could start.
-#[cfg(feature = "web")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum DriverFault {
+    UnexpectedHead,
+    #[cfg(feature = "h2")]
+    UnexpectedResponse,
+    #[cfg(all(unix, feature = "tokio", feature = "web"))]
+    ListenerOwnerEnded,
     MissingTrailers,
     HandoffMismatch,
     RepeatedPreparation,
@@ -935,10 +1038,14 @@ pub enum DriverFault {
     HeadFull,
     UploadPanic,
 }
-#[cfg(feature = "web")]
 impl fmt::Display for DriverFault {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Self::UnexpectedHead => "unexpected HTTP head state",
+            #[cfg(feature = "h2")]
+            Self::UnexpectedResponse => "server received a response event",
+            #[cfg(all(unix, feature = "tokio", feature = "web"))]
+            Self::ListenerOwnerEnded => "Unix listener owner ended during bind",
             Self::MissingTrailers => "trailer future ended without a result",
             Self::HandoffMismatch => "a handoff that only one side knows of",
             Self::RepeatedPreparation => "a body is furnished once",
@@ -952,14 +1059,12 @@ impl fmt::Display for DriverFault {
         })
     }
 }
-#[cfg(feature = "web")]
 impl Error for DriverFault
 where
     Self: Send + Sync + 'static,
 {
     straumr_base::quotes_nobody!();
 }
-#[cfg(feature = "web")]
 impl straumr_base::QuotesNobody for DriverFault {}
 
 /// A source of a reply's body that let its budget pass.
@@ -1099,6 +1204,9 @@ macro_rules! copied_types {
 pub(crate) use copied_types;
 #[cfg(feature = "web")]
 copied_types! {
+    #[cfg(unix)]
+    crate::UnixBindError,
+    ReceiveError,
     BodyError,
     Cancelled,
     crate::HandoffRefused,
@@ -1108,7 +1216,6 @@ copied_types! {
     Http2Error,
     Silent,
     DriverFault,
-    #[cfg(feature = "tls")]
     // Of the crates below.
     crate::UsageError,
     #[cfg(feature = "h2")]

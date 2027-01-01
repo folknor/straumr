@@ -127,13 +127,7 @@ impl<'a> Offers<'a> {
     }
 
     pub(crate) fn insert(&mut self, token: &'a [u8]) -> Result<(), SubprotocolFault> {
-        let token = core::str::from_utf8(token)
-            .ok()
-            .filter(|token| is_token(token.as_bytes()))
-            .ok_or(SubprotocolFault::Malformed(self.len))?;
-        if self.tokens().contains(&token) {
-            return Err(SubprotocolFault::Repeated(self.len));
-        }
+        let token = checked_protocol(token, self.len, |s| !self.tokens().contains(&s))?;
         *self
             .tokens
             .get_mut(self.len)
@@ -150,15 +144,93 @@ impl<'a> Offers<'a> {
     }
 }
 
-/// What a client offers, as the value of the field: the tokens, joined. Empty if it offers none.
-#[derive(Clone, Default, PartialEq, Eq)]
-pub(crate) struct SubprotocolOffer(String);
+/// Syntax and uniqueness are common. Received offers use a bounded array
+/// of borrows, while configured server preferences have no wire count limit.
+fn checked_protocol<'a>(
+    bytes: &'a [u8],
+    index: usize,
+    insert: impl FnOnce(&'a str) -> bool,
+) -> Result<&'a str, SubprotocolFault> {
+    let token = core::str::from_utf8(bytes)
+        .ok()
+        .filter(|token| is_token(token.as_bytes()))
+        .ok_or(SubprotocolFault::Malformed(index))?;
+    if !insert(token) {
+        return Err(SubprotocolFault::Repeated(index));
+    }
+    Ok(token)
+}
+
+use std::sync::Arc;
+use straumr_base::wipe::Zeroizing;
+
+/// A configured WebSocket protocol. A selection shares the exact entry
+/// that authorized it. It may contain a credential.
+#[derive(Clone)]
+pub struct Subprotocol(Arc<Zeroizing<String>>);
+
+impl core::ops::Deref for Subprotocol {
+    type Target = str;
+    fn deref(&self) -> &str {
+        self.0.as_str()
+    }
+}
+impl AsRef<str> for Subprotocol {
+    fn as_ref(&self) -> &str {
+        self
+    }
+}
+impl PartialEq for Subprotocol {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+impl Eq for Subprotocol {}
+impl core::fmt::Debug for Subprotocol {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Subprotocol")
+            .field("bytes", &self.len())
+            .finish()
+    }
+}
+
+impl Subprotocol {
+    pub(crate) fn list(tokens: &[&str]) -> Result<Vec<Self>, SubprotocolFault> {
+        let mut seen = std::collections::HashSet::new();
+        tokens
+            .iter()
+            .enumerate()
+            .map(|(index, token)| {
+                let token = checked_protocol(token.as_bytes(), index, |s| seen.insert(s))?;
+                // configured: one protocol
+                Ok(Self(Arc::new(Zeroizing::new(token.to_owned()))))
+            })
+            // configured: the preferences
+            .collect()
+    }
+}
+
+/// Keep the field ready to send. HTTP core validates all fields at its
+/// own boundary, without knowing the rules for a WebSocket protocol.
+#[derive(Clone, Default)]
+pub(crate) struct SubprotocolOffer {
+    entries: Vec<Subprotocol>,
+    field: Zeroizing<String>,
+}
+
+impl PartialEq for SubprotocolOffer {
+    fn eq(&self, other: &Self) -> bool {
+        self.entries == other.entries
+    }
+}
+impl Eq for SubprotocolOffer {}
 
 impl SubprotocolOffer {
-    const SEPARATOR: &str = ", ";
-
     pub(crate) const fn none() -> Self {
-        Self(String::new())
+        Self {
+            entries: Vec::new(),
+            field: Zeroizing::new(String::new()),
+        }
     }
 
     pub(crate) fn new(tokens: &[&str]) -> Result<Self, SubprotocolFault> {
@@ -168,53 +240,17 @@ impl SubprotocolOffer {
                 limit: crate::tuning::MAX_PROTOCOLS,
             });
         }
-        let mut offers = Offers::new();
-        for token in tokens {
-            offers.insert(token.as_bytes())?;
-        }
-        // configured: the validated offers
-        Ok(Self(tokens.join(Self::SEPARATOR)))
+        let entries = Subprotocol::list(tokens)?;
+        // configured: the validated offers, joined in one allocation
+        let field = Zeroizing::new(tokens.join(", "));
+        Ok(Self { entries, field })
     }
 
-    /// The field value, if there is anything to offer.
     pub(crate) fn value(&self) -> Option<&str> {
-        (!self.0.is_empty()).then_some(&self.0)
+        (!self.entries.is_empty()).then_some(self.field.as_str())
     }
-
-    /// Every token. An empty offer has none, where splitting its text would give an empty one.
-    pub(crate) fn iter(&self) -> impl Iterator<Item = &str> {
-        self.value()
-            .into_iter()
-            .flat_map(|value| value.split(Self::SEPARATOR))
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Subprotocol(String);
-
-impl Subprotocol {
-    /// In the order of preference. It is no offer, so it may be longer than one.
-    pub(crate) fn list(tokens: &[&str]) -> Result<Vec<Self>, SubprotocolFault> {
-        let mut seen = std::collections::HashSet::new();
-        tokens
-            .iter()
-            .enumerate()
-            .map(|(index, &token)| {
-                if !is_token(token.as_bytes()) {
-                    return Err(SubprotocolFault::Malformed(index));
-                }
-                if !seen.insert(token) {
-                    return Err(SubprotocolFault::Repeated(index));
-                }
-                // configured: one protocol
-                Ok(Self(token.to_owned()))
-            })
-            // configured: the preferences
-            .collect()
-    }
-
-    pub(crate) fn as_str(&self) -> &str {
-        &self.0
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &Subprotocol> {
+        self.entries.iter()
     }
 }
 
@@ -252,7 +288,7 @@ mod tests {
             (&["a", "b.c"], Some("a, b.c")),
         ] {
             let offer = SubprotocolOffer::new(tokens).unwrap();
-            assert_eq!(offer.iter().collect::<Vec<_>>(), tokens);
+            assert_eq!(offer.iter().map(|s| &**s).collect::<Vec<_>>(), tokens);
             assert_eq!(offer.value(), value);
         }
         assert_eq!(SubprotocolOffer::none().iter().count(), 0);

@@ -135,7 +135,7 @@ use straumr_base::{
 
 use ::tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use crate::driver::port::{Input, Polled, Port, Stream as _};
+use crate::driver::port::{Input, PolledPort, Port, Stream as _};
 use crate::driver::{HandBack, Output};
 use handshake::TokioStream;
 #[cfg(test)]

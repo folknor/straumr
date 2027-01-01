@@ -4,7 +4,7 @@ use crate::x509::CertSigner;
 
 #[test]
 fn critical_values_survive_assembly_and_inspection() {
-    let key = crate::test_util::p384_key(b"views");
+    let key = straumr_test_crypto::p384_key(b"views");
     let signer = CertSigner::Ecdsa(&key);
     let public = signer.public_key();
     let dates = validity();

@@ -2,6 +2,8 @@
 
 From the repository root on x86-64 Linux with glibc, use Python 3.11 or later.
 The runner starts Brokkr in the selected package so Cargo sees its coverage settings.
+Each binary depending directly on the engine declares its targets in
+`devtools/fuzz-NAME/milestones.txt` and takes NAME as its selector.
 Use `general` for `devtools/fuzz` or `ws` for `devtools/fuzz-ws`.
 
 ```sh
@@ -33,7 +35,8 @@ devtools/fuzz-runner/fuzz_runner.py general run --all
   one, a Sandy Bridge and one without any of the features that `straumr-crypto` looks for. Its
   kernels for these are otherwise never fuzzed here. The workers of a timed run share its
   seconds and its seed, and each replays the corpus. The run passes with the last of
-  them. Set `STRAUMR_TEST_CPU` for a single worker with that CPU. `minimise` counts
+  them. Only `short` and `replay` accept
+  `STRAUMR_TEST_CPU` for a single worker. Unset it for `run` and `minimise`, even if empty. `minimise` counts
   the edges of this CPU alone, and so can delete an input that only another one had a use for.
 - The supervisor watches each input, including seed checks and gate replay. A worker
   stuck on an input for over five seconds is killed and reaped. On a timeout or
@@ -45,6 +48,51 @@ devtools/fuzz-runner/fuzz_runner.py general run --all
   releases the corpus lock. There is then no supervisor to save the input.
   An artifact has no recorded state and once resolved is either copied to
   `regressions/TARGET` or deleted.
+
+## What the simulated drivers wait for
+
+The body and signer targets leave a hand clock still. Each body clock reading
+counts a turn. The signer script chooses when work resumes. In the server,
+advancing the hand clock wakes due timers, while the wire wakes its own
+readers and writers separately. Advancing by `HandClock::slip` would leave
+sleepers parked. Both `Virtual::advance` and `Virtual::slip` wake due sleepers
+on the WebSocket line, including when a deferral costs time.
+
+The body, pool and nested TLS transports keep the last waker registered by
+`Nothing` until a reply or input takes it. The pool wakes outside the world
+lock. The body driver checks for an idle runtime, the pool for requests with
+nothing left to do, and the tunnel checks a fresh wake flag on each poll.
+The TLS stream instead tracks each direction until progress or a wake and
+can replace the task waker between polls. The form reader wakes itself before
+a part, while the server keeps one readiness flag for the task.
+
+The WebSocket message comparison polls repeatedly with a no-op waker and
+relies on the turn limit. The asynchronous opening and loss checks run woken tasks and
+advance to the next sleep when idle. The HTTP pump records the first wake
+of a poll at a boundary between calls. A trace with no calls has one possible
+boundary and no last call.
+
+## Which reference readings can be shared
+
+- The PKI alternate-path integration test could ask the path judge about a
+  single anchor and server path. It also checks host identity and specific
+  outcomes that the judge leaves open. A PKI unit test linking that judge
+  through a helper depending on PKI would build PKI twice.
+- TLS connection tests can use record framing for complete flights. Tests
+  that split or construct partial hellos need the fragments themselves. The
+  proxy tunnel peer consumes just the first record from a live stream.
+- Proxy handshake tests supply challenges and expect particular exchanges.
+  Their fixed expectations remain independent of the challenge policy model.
+  The NTLM connection test could share the answer field offsets, but its
+  timestamp and random bytes vary. The complete proof check uses fixed
+  values for both.
+- The HTTP/2 observer already shares frame and HPACK readings with tests.
+  It compares events against a transcript, whereas the HTTP driver peer
+  reads a frame at a time and the core tests also check fragmented input.
+- Server forwarding and conditional field tests could compare generated
+  lists with the request model. Their current cases state the expected
+  sender or response directly. These tests supply no second field parser
+  to consolidate.
 
 ## Results
 

@@ -13,7 +13,6 @@ use crate::secret::SecretBuf;
 use crate::target::Target;
 use crate::tuning::handshake::HANDSHAKE_READ_SIZE;
 use std::sync::Arc;
-use straumr_base::entropy::EntropySource;
 use straumr_http_core::{
     HttpRule,
     grammar::{TunnelAuthority, WebAuthority},
@@ -25,7 +24,7 @@ pub(super) struct Connect {
     authority: TunnelAuthority<String>,
     conn: ClientConn,
     requests_left: usize,
-    pub entropy: Arc<dyn EntropySource>,
+    pub entropy: straumr_base::entropy::SharedEntropy,
     pub login: RequestLogin,
     pub news: LastVerdict,
     /// What is known of the proxy's Digest nonces, together with everybody else
@@ -85,7 +84,7 @@ impl Connect {
         target: &Target,
         limits: Limits,
         http: crate::credentials::HttpLogin<Selected>,
-        entropy: Arc<dyn EntropySource>,
+        entropy: straumr_base::entropy::SharedEntropy,
         nonces: Arc<Nonces>,
     ) -> Result<(Self, Phase)> {
         let authority = WebAuthority::parse_owned(format!("{}:{}", target.host, target.port()))
@@ -353,7 +352,7 @@ mod tests {
             &Target::parse("https://o/").unwrap(),
             Limits::default(),
             RouteLogin::select(&proxy, provider),
-            Arc::new(straumr_base::entropy::OsRng),
+            straumr_base::entropy::SharedEntropy::default(),
             Arc::clone(nonces),
         )
         .unwrap()
@@ -584,7 +583,7 @@ mod tests {
                     &Target::parse("https://o/").unwrap(),
                     Limits::new(budget).unwrap(),
                     login,
-                    Arc::new(straumr_base::entropy::OsRng),
+                    straumr_base::entropy::SharedEntropy::default(),
                     Arc::clone(&nonces),
                 )
                 .unwrap()
@@ -637,7 +636,7 @@ mod tests {
                 &Target::parse("https://o/").unwrap(),
                 Limits::new(once).unwrap(),
                 RouteLogin::select(&proxy, Some(Arc::new(Negotiates))),
-                Arc::new(straumr_base::entropy::OsRng),
+                straumr_base::entropy::SharedEntropy::default(),
                 Arc::clone(&nonces),
             )
             .unwrap();

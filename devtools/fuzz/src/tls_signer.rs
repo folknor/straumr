@@ -18,15 +18,15 @@ use std::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use straumr_base::entropy::EntropySource;
-use straumr_base::time::{Clock, Sleep};
 use straumr_fuzz_engine::{
     Marks, Seed, Target,
     wire::{End, Wire},
 };
+use straumr_test_support::HandClock;
 use straumr_tls::{
     Awaited, TlsStream,
     signature_registry::SignatureScheme,
@@ -48,20 +48,6 @@ pub const TARGETS: &[Target] = &[Target {
 
 const NOW: Duration = Duration::ZERO;
 const LEAVES: AlertDescription = AlertDescription::HandshakeFailure;
-
-struct Still(straumr_base::time::TimeSource<Instant>);
-// own clock: it only ever stands for itself.
-impl Clock for Still {
-    fn base(&self) -> straumr_base::time::TimeBase {
-        self.0.base()
-    }
-    fn now(&self) -> Instant {
-        *self.0
-    }
-    fn sleep_until(&self, _: Instant) -> Sleep {
-        Box::pin(std::future::pending())
-    }
-}
 
 /// How often the signer was asked, and how many of its operations are gone.
 #[derive(Default)]
@@ -205,11 +191,38 @@ mod wait {
     pub const EOF: u8 = 1 << 6;
 }
 
+prefix!(Signer { how, vain });
+const SERVER: u8 = 1;
+const REFUSES: u8 = 2;
+impl Signer {
+    fn attempts(self) -> usize {
+        usize::from(self.vain % 8)
+    }
+}
+#[test]
+fn signer_header() {
+    assert!(Signer::read(&[0]).is_none());
+    let (s, w) = Signer::read(&[255, 9, 4]).unwrap();
+    assert_eq!(s.attempts(), 1);
+    assert_eq!(s.with(w), [255, 9, 4]);
+    assert_eq!(
+        Signer {
+            how: SERVER | REFUSES,
+            vain: 4
+        }
+        .with(&[]),
+        [3, 4]
+    );
+}
+
 fn run(data: &[u8], marks: &mut Marks) {
-    let Some((&[how, vain], waits)) = data.split_first_chunk::<2>() else {
+    let Some((header, waits)) = Signer::read(data) else {
         return;
     };
-    let (role, refuses) = (Endpoint::from_server_bit(how & 1 != 0), how & 2 != 0);
+    let (role, refuses) = (
+        Endpoint::from_server_bit(header.how & SERVER != 0),
+        header.how & REFUSES != 0,
+    );
     let setup = Setup {
         client_auth: Some(true),
         client_shows: true,
@@ -220,7 +233,7 @@ fn run(data: &[u8], marks: &mut Marks) {
     let watch = Arc::<Watch>::default();
     let device = Device {
         party,
-        vain: usize::from(vain % 8),
+        vain: header.attempts(),
         refuses,
         watch: Arc::clone(&watch),
     };
@@ -251,11 +264,12 @@ fn run(data: &[u8], marks: &mut Marks) {
     let mut reason = None;
     // How the peer has left, if nobody has read that yet.
     let mut left = None;
-    let clock = Still(straumr_base::time::TimeSource::new(Instant::now()));
+    // The script alone decides the outcome. No advance and no timer wake.
+    let clock = HandClock::new();
     let opened = TlsStream::new_awaiting_on(
         Lent(Rc::clone(&world)),
         conn,
-        &clock,
+        clock.as_ref(),
         |transport, _, slot| {
             assert_eq!(reason, None, "it goes on after the end");
             // Behind the last of them the signer is as fast as it can be.
@@ -293,7 +307,7 @@ fn run(data: &[u8], marks: &mut Marks) {
 
     let asked = watch.asked.load(Ordering::Relaxed);
     assert_eq!(asked, 1 + ready, "it is asked when it can go on");
-    let done = asked > usize::from(vain % 8);
+    let done = asked > header.attempts();
     if done && refuses {
         assert_eq!(reason, None);
         reason = Some(Reason::Signer);
@@ -358,7 +372,7 @@ fn seeds() -> Vec<Seed> {
             ],
         ),
         (
-            1,
+            SERVER,
             [
                 "server, at once",
                 "server, waits",
@@ -370,33 +384,45 @@ fn seeds() -> Vec<Seed> {
             ],
         ),
     ] {
-        let inputs: [(&[u8], &'static [&'static str]); 7] = [
-            (&[0, 0], &["signed"]),
+        let input = |how, vain, waits: &[u8]| {
+            Signer {
+                how: how | server,
+                vain,
+            }
+            .with(waits)
+        };
+        let inputs: [(Vec<u8>, &'static [&'static str]); 7] = [
+            (input(0, 0, &[]), &["signed"]),
             (
-                &[0, 3, 0, READY, INTERRUPTED, 0, LISTENS | READY],
+                input(0, 3, &[0, READY, INTERRUPTED, 0, LISTENS | READY]),
                 &["signed", "asked again"],
             ),
-            (&[2, 1, 0, READY], &["not signed"]),
-            (&[0, 3, READY, FAILED], &["not signed"]),
-            (&[0, 3, INTERRUPTED, GIVEN_UP | READY], &["given up"]),
-            (&[0, 1, 0, ALERT | LISTENS | READY], &["left meanwhile"]),
-            (&[0, 1, EOF, LISTENS], &["left meanwhile"]),
+            (input(REFUSES, 1, &[0, READY]), &["not signed"]),
+            (input(0, 3, &[READY, FAILED]), &["not signed"]),
+            (input(0, 3, &[INTERRUPTED, GIVEN_UP | READY]), &["given up"]),
+            (
+                input(0, 1, &[0, ALERT | LISTENS | READY]),
+                &["left meanwhile"],
+            ),
+            (input(0, 1, &[EOF, LISTENS]), &["left meanwhile"]),
         ];
         for (name, (input, reaches)) in names.into_iter().zip(inputs) {
-            let mut input = input.to_vec();
-            input[0] |= server;
             seeds.push(Seed::new(name, input, reaches));
         }
     }
     // Nobody listens until the signature is there.
     seeds.push(Seed::new(
         "server, an alert behind the signature",
-        [1, 1, ALERT, READY],
+        Signer {
+            how: SERVER,
+            vain: 1,
+        }
+        .with(&[ALERT, READY]),
         &["left behind the signature"],
     ));
     seeds.push(Seed::new(
         "client, an alert that nobody has read",
-        [0, 1, ALERT, READY],
+        Signer { how: 0, vain: 1 }.with(&[ALERT, READY]),
         &["signed"],
     ));
     seeds

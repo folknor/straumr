@@ -11,7 +11,7 @@ use straumr_crypto::keys::AnyPublicKey;
 
 #[test]
 fn issuance_counts_the_sign_pad_and_keeps_wide_serials() {
-    let key = crate::test_util::p384_key(b"serial");
+    let key = straumr_test_crypto::p384_key(b"serial");
     let signer = CertSigner::Ecdsa(&key);
     let name = DistinguishedName::common_name("issuer");
     let dates = Validity::new(
@@ -54,7 +54,7 @@ fn issuance_counts_the_sign_pad_and_keeps_wide_serials() {
 #[test]
 fn an_authority_has_a_subject() {
     use crate::x509::KeyUsageBits as Ku;
-    let key = crate::test_util::p384_key(b"authority");
+    let key = straumr_test_crypto::p384_key(b"authority");
     let signer = CertSigner::Ecdsa(&key);
     let public = signer.public_key();
     let validity = validity();
@@ -196,7 +196,7 @@ fn a_san_names_somebody() {
     use GeneralName::{Dns, Email, Ip, Uri};
     use alloc::string::String;
     use straumr_crypto::der::{encode_oid, encode_string, encode_tlv, tag};
-    let key = crate::test_util::p384_key(b"san");
+    let key = straumr_test_crypto::p384_key(b"san");
     let signer = CertSigner::Ecdsa(&key);
     let public = signer.public_key();
     let validity = validity();
@@ -585,7 +585,7 @@ fn a_san_names_somebody() {
 /// they let through can be read.
 #[test]
 fn an_identity_that_no_reader_takes_is_not_signed() {
-    let key = crate::test_util::p384_key(b"identity");
+    let key = straumr_test_crypto::p384_key(b"identity");
     let signer = CertSigner::Ecdsa(&key);
     let public = signer.public_key();
     let validity = validity();
@@ -701,7 +701,7 @@ fn an_unreadable_extension_hides_nothing() {
         serial: u64,
         extensions: Vec<Extension>,
     }
-    let key = crate::test_util::p384_key(b"hiding");
+    let key = straumr_test_crypto::p384_key(b"hiding");
     let signer = CertSigner::Ecdsa(&key);
     let subject = DistinguishedName::common_name("leaf");
     let issue = |order: &Order| {
@@ -929,8 +929,8 @@ fn what_a_ca_issues_has_its_exact_name() {
         ]
         .concat(),
     );
-    let ca_key = crate::test_util::p384_key(b"exact ca");
-    let leaf_key = crate::test_util::p384_key(b"exact leaf");
+    let ca_key = straumr_test_crypto::p384_key(b"exact ca");
+    let leaf_key = straumr_test_crypto::p384_key(b"exact leaf");
     let (ca, holder) = (CertSigner::Ecdsa(&ca_key), CertSigner::Ecdsa(&leaf_key));
     let public = holder.public_key();
     let from = Time::utc(2024, 1, 1, 0, 0, 0);
@@ -1074,10 +1074,10 @@ fn what_a_ca_issues_has_its_exact_name() {
 /// certificate or the request says.
 #[test]
 fn what_is_prepared_is_what_is_issued() {
-    let key = crate::test_util::p384_key(b"both ways");
+    let key = straumr_test_crypto::p384_key(b"both ways");
     let signer = CertSigner::Ecdsa(&key);
     let public = signer.public_key();
-    let mut rng = crate::test_util::drbg(b"both ways", b"n");
+    let mut rng = straumr_test_crypto::drbg(b"both ways", b"n");
     let validity = validity();
     let root = Issuer::self_signed(
         signer,
@@ -1141,7 +1141,7 @@ fn what_is_prepared_is_what_is_issued() {
 /// them, gives a certificate that verifiers take.
 #[test]
 fn a_san_in_place_of_the_subject_is_critical() {
-    let key = crate::test_util::p384_key(b"no subject");
+    let key = straumr_test_crypto::p384_key(b"no subject");
     let signer = CertSigner::Ecdsa(&key);
     let validity = validity();
     let root = Issuer::self_signed(
@@ -1203,7 +1203,7 @@ fn a_san_in_place_of_the_subject_is_critical() {
 #[test]
 fn extension_rules_apply_before_local_and_external_signing() {
     use crate::x509::fault::ExtensionsRule;
-    let key = crate::test_util::p384_key(b"extensions");
+    let key = straumr_test_crypto::p384_key(b"extensions");
     let signer = CertSigner::Ecdsa(&key);
     let public = signer.public_key();
     let name = DistinguishedName::common_name("named");

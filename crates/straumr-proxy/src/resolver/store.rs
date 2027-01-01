@@ -1,7 +1,7 @@
 //! Refresh, admission and ordered delivery for live settings.
 use super::{
     Resolver,
-    plan::{Plan, Settings},
+    plan::{Settings, System},
     snapshot::Snapshot,
 };
 use crate::error::{LookupError as Error, LookupResult as Result};
@@ -16,12 +16,10 @@ pub(super) type SettingsRead = Flight<std::result::Result<Option<Arc<Snapshot>>,
 impl Resolver {
     pub(super) async fn settings_with(
         &self,
+        system: &System,
         runner: &Runner,
         time: &mut Allowance,
     ) -> Result<Option<Arc<Snapshot>>> {
-        let Plan::System(system) = &self.0.plan else {
-            return Ok(None);
-        };
         let (reader, read, news) = match &system.source {
             Settings::Fixed(s) => return Ok(Some(Arc::clone(s))),
             Settings::Live {

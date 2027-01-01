@@ -86,7 +86,7 @@ impl Joining {
     pub fn poll(
         &mut self,
         reader: &mut Reader,
-        alive: impl Fn() -> Result<(), crate::Cancelled>,
+        alive: impl Fn() -> Result<(), crate::streaming::drive::Gone>,
         cx: &mut Context<'_>,
         out: &mut [u8],
     ) -> Option<Result<usize, Failed>> {
@@ -121,7 +121,7 @@ impl Joining {
 /// own error, then the end of this connection, then a silence.
 fn judge(
     read: Poll<io::Result<usize>>,
-    alive: impl FnOnce() -> Result<(), crate::Cancelled>,
+    alive: impl FnOnce() -> Result<(), crate::streaming::drive::Gone>,
     late: bool,
 ) -> Poll<Result<usize, Failed>> {
     if let Poll::Ready(Err(error)) = read {
@@ -193,7 +193,7 @@ impl Quiet<'_> {
         &mut self,
         cx: &mut Context<'_>,
         out: &mut [u8],
-        alive: impl Fn() -> Result<(), crate::Cancelled>,
+        alive: impl Fn() -> Result<(), crate::streaming::drive::Gone>,
     ) -> Poll<Result<usize, Failed>> {
         alive()?;
         let (read, late) = match self.poll(cx, out) {

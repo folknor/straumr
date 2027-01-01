@@ -31,7 +31,7 @@ fn tls12_group_policy_covers_exchange_and_signing_curve() {
 /// 1.2-only client alike, under the key's own scheme.
 #[test]
 fn auto_server_p384_serves_tls13_and_tls12() {
-    let key = crate::test_util::p384_key(b"tls-auto-p384");
+    let key = straumr_test_crypto::p384_key(b"tls-auto-p384");
     let cfgs = [(
         auto_server_cfg_with_key(
             &CertSigner::Ecdsa(&key),
@@ -238,7 +238,7 @@ fn local_signer_rejects_wrong_schemes_and_uses_supplied_entropy() {
     let ec = LocalSigner::new(SigningKey::Ecdsa(ecdsa_p256_identity().0)).unwrap();
     let rsa = LocalSigner::new(SigningKey::Rsa(
         straumr_crypto::rsa::RsaPrivateKey::from_pkcs1_der(
-            &crate::test_util::rsa_test_key_a().to_pkcs1_der(),
+            &straumr_test_crypto::rsa_test_key_a().to_pkcs1_der(),
         )
         .unwrap(),
     ))

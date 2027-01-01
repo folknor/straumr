@@ -1,6 +1,12 @@
 //! Every setting has its default in three places: in the code, in the rustdoc of the field,
 //! and in the table of `docs/timeouts-and-errors.md`. The code is what counts, and the
 //! other two are held to it here, in its words.
+//!
+//! Keep these independent. Defaults include values computed by other crates,
+//! choices that depend on features, and prose about shared resources. Generating
+//! both documents from the same descriptions would still require a separate
+//! comparison against the compiled client. DialOptions here is the one the
+//! HTTP client embeds and promises in its own table.
 use super::*;
 
 /// Setting and default.

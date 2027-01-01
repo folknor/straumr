@@ -150,7 +150,7 @@ mod tests {
     use straumr_crypto::hash::HashId;
     use straumr_crypto::keys::{AnyPublicKey, PssRestriction, PssRule};
 
-    use crate::pss_fixture::identifier as pss_algid;
+    use straumr_test_crypto::pss::identifier as pss_algid;
     fn pss_params(hash: Oid<'_>, mgf1_hash: Oid<'_>, salt_len: u8) -> Vec<u8> {
         pss_params_with_trailer(hash, mgf1_hash, salt_len, 1)
     }
@@ -161,7 +161,7 @@ mod tests {
         salt_len: u8,
         trailer: u8,
     ) -> Vec<u8> {
-        crate::pss_fixture::params(hash, Some(mgf1_hash), Some(salt_len), Some(trailer))
+        straumr_test_crypto::pss::params(hash, Some(mgf1_hash), Some(salt_len), Some(trailer))
     }
 
     #[test]
@@ -211,11 +211,11 @@ mod tests {
     #[test]
     fn keys_and_signatures_read_pss_parameters_alike_unless_they_are_absent() {
         use straumr_crypto::der::{Error as DerError, Fault as DerFault};
-        let modulus = crate::test_util::rsa_test_key_a()
+        let modulus = straumr_test_crypto::rsa_test_key_a()
             .public_key()
             .to_pkcs1_der();
         let in_key = |params: &[u8]| {
-            let spki = crate::pss_fixture::spki(&modulus, params);
+            let spki = straumr_test_crypto::pss::spki(&modulus, params);
             match AnyPublicKey::from_spki_der(&spki).map_err(Error::from)? {
                 AnyPublicKey::RsaPss(_, restriction) => Ok(restriction),
                 other => panic!("{other:?}"),

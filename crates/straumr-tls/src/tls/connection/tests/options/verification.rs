@@ -411,7 +411,7 @@ fn a_configuration_gives_the_policies_it_uses() {
         .permit(crate::signature_registry::AlgorithmId::EcdsaP384Sha384);
     let (leaf, _) = ca.issue(b"policy-mode", HOST, 6, &validity());
     let chain = [leaf];
-    let own_key = crate::test_util::p384_key(b"policy-mode-own");
+    let own_key = straumr_test_crypto::p384_key(b"policy-mode-own");
     let own = self_signed(&CertSigner::Ecdsa(&own_key), &validity());
     let own = Identity::new(vec![own], SigningKey::Ecdsa(own_key)).unwrap();
     let serve = |policy: ServerPolicy| {

@@ -459,7 +459,8 @@ fn graceful_wake_follows_head_idle_resume_and_claim() {
 
 #[test]
 fn every_exit_before_listening_wakes_the_stop_waiter() {
-    type Completion = fn(Result<Vec<u8>, BodyError>, &Context<'_>) -> Result<Response, Cancelled>;
+    type Completion =
+        fn(Result<Vec<u8>, ReceiveError>, &Context<'_>) -> Result<Response, Cancelled>;
     for exit in ["server", "validation", "listen", "bell", "ready"] {
         let mut config = Config::default();
         config.exchange.keep_alive = true;

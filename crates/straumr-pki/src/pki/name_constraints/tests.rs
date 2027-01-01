@@ -50,7 +50,7 @@ fn build_nc_chain(
     };
     use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
 
-    let mut rng = crate::test_util::drbg(b"nc-forms", b"n");
+    let mut rng = straumr_test_crypto::drbg(b"nc-forms", b"n");
     let root_key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
     let int_key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
     let leaf_key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
@@ -866,7 +866,7 @@ fn an_excluded_mapped_network_prevents_anchor_admission() {
         )),
     };
     let ca = extension::basic_constraints(crate::x509::DeclaredRole::Ca { path_len: None });
-    let key = crate::test_util::rsa_test_key_a();
+    let key = straumr_test_crypto::rsa_test_key_a();
     let signer = CertSigner::Rsa(&key);
     let name = DistinguishedName::common_name("mapped");
     let cert = Certificate::fixture_with_extensions(

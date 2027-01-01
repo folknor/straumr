@@ -13,6 +13,7 @@ publish = false
 license.workspace = true
 
 [dependencies]
+straumr-test-crypto.workspace = true
 straumr-pki.workspace = true
 straumr-base = { workspace = true, features = ["entropy"] }
 straumr-fuzz-engine.workspace = true

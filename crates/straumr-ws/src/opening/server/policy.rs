@@ -333,7 +333,9 @@ impl AcceptPolicy {
         {
             return Err(PolicyRefusal::Origin);
         }
-        let protocol = handshake.selection(self.protocols.iter().map(Subprotocol::as_str));
+        let protocol = handshake
+            .selection(self.protocols.iter())
+            .map(|(entry, _)| entry.clone());
         if protocol.is_none() && self.require_protocol {
             return Err(PolicyRefusal::ProtocolRequired);
         }
@@ -349,7 +351,7 @@ impl AcceptPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::opening::server::write_refusal;
+    use crate::opening::server::RefusalHead;
 
     #[test]
     fn policy_debug_omits_subprotocol_tokens() {
@@ -587,21 +589,33 @@ mod tests {
     }
 
     #[test]
-    fn test_write_refusal_statuses() {
-        let mut out = Vec::new();
-        write_refusal(
-            straumr_http_core::RefusalStatus::TOO_MANY_REQUESTS,
-            None,
-            &mut out,
+    fn refusal_statuses_fit_even_with_the_longest_delay() {
+        use straumr_http_core::RefusalStatus;
+        for code in 400..=599 {
+            let status = RefusalStatus::new(code).unwrap();
+            for seconds in [0, u32::MAX] {
+                let head = RefusalHead::new(status, Some(seconds));
+                let reason = status.as_status().reason();
+                assert!(
+                    head.as_slice()
+                        .starts_with(format!("HTTP/1.1 {code} {reason}\r\n").as_bytes())
+                );
+                assert!(
+                    head.as_slice()
+                        .ends_with(format!("retry-after: {seconds}\r\n\r\n").as_bytes())
+                );
+            }
+        }
+        assert!(
+            RefusalHead::new(RefusalStatus::TOO_MANY_REQUESTS, None)
+                .as_slice()
+                .starts_with(b"HTTP/1.1 429 Too Many Requests\r\n")
         );
-        assert!(out.starts_with(b"HTTP/1.1 429 Too Many Requests\r\n"));
-        out.clear();
-        write_refusal(
-            straumr_http_core::RefusalStatus::new(499).unwrap(),
-            None,
-            &mut out,
+        assert!(
+            RefusalHead::new(RefusalStatus::new(499).unwrap(), None)
+                .as_slice()
+                .starts_with(b"HTTP/1.1 499 \r\n")
         );
-        assert!(out.starts_with(b"HTTP/1.1 499 \r\n"));
         for error in [
             RequestRefusal::MissingUpgrade,
             RequestRefusal::Policy(PolicyRefusal::Origin),
@@ -611,11 +625,13 @@ mod tests {
             RequestRefusal::HeadTooLarge(crate::opening::head::test_limit()),
             RequestRefusal::InvalidKey,
         ] {
-            let mut out = Vec::new();
-            error.write_response(&mut out);
+            let out = error.head();
             let status = error.status();
             let reason = status.as_status().reason();
-            assert!(out.starts_with(format!("HTTP/1.1 {status} {reason}\r\n").as_bytes()));
+            assert!(
+                out.as_slice()
+                    .starts_with(format!("HTTP/1.1 {status} {reason}\r\n").as_bytes())
+            );
         }
         for bad in [0, 101, 399, 600] {
             assert!(straumr_http_core::RefusalStatus::new(bad).is_none());

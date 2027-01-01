@@ -1,6 +1,7 @@
 //! The server's side of a run: the server, the generator as a child, and the
 //! window between them.
 
+use crate::tls_fixture::{FixturePolicy, LOAD};
 use straumr_bench::wire::Version;
 
 use super::stats::{self, Lines};
@@ -14,7 +15,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread::JoinHandle;
 use std::time::Duration;
 use straumr_bench::figure::field;
-use straumr_server::tls::{Acceptor, Identity};
+use straumr_server::tls::Acceptor;
 use straumr_server::web::{App, Config, Http2, blocking, runtime};
 use straumr_server::{Admission, DrainReport, ListenerEvent};
 
@@ -134,14 +135,18 @@ impl Serving {
 }
 
 fn identity(common: &Common) -> Result<Acceptor, Failure> {
-    let (leaf, key) = (
-        straumr_bench::fixture::Fixture::Object.read(&common.leaf)?,
-        straumr_bench::fixture::Fixture::Object.read(&common.key)?,
-    );
-    Identity::from_der(vec![leaf], &key)
-        .map_err(io::Error::from)
-        .and_then(|identity| Acceptor::new(identity).map_err(io::Error::from))
-        .map_err(|e| format!("the server's identity: {e}").into())
+    let party = crate::tls_fixture::Party::load(&common.root, &common.leaf, &common.key)?;
+    let config = straumr_tls::tls::ServerConfig::builder(LOAD.server_policy(), party.identity()?)
+        .alpn(
+            straumr_http_core::HttpProtocol::Http2
+                .offer()
+                .iter()
+                .map(|protocol| protocol.alpn().to_vec())
+                .collect(),
+        )
+        .build()
+        .map_err(|e| format!("server config: {e}"))?;
+    Acceptor::with_config(&config).map_err(|e| format!("the server's identity: {e}").into())
 }
 
 /// The generator's process.

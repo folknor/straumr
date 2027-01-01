@@ -31,14 +31,17 @@ fn a_reset_only_accounts_for_its_own_upload_error() {
             &crate::clock::system(),
         );
         if failed_first {
-            let _first = state.fail(BodyError::TooLarge);
+            let _first = state.fail(BodyError::Receive(crate::ReceiveError::TooLarge));
         }
         state.lose(&crate::time::Halt::Lost(crate::failure::Kept::new(
             io::ErrorKind::ConnectionReset.into(),
         )));
         assert!(state.lost());
         if failed_first {
-            assert!(matches!(state.reports.untold(), Some(BodyError::TooLarge)));
+            assert!(matches!(
+                state.reports.untold(),
+                Some(BodyError::Receive(crate::ReceiveError::TooLarge))
+            ));
         }
         assert!(state.reports.untold().is_none());
     }

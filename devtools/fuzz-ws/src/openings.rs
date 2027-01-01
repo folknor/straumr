@@ -162,8 +162,7 @@ fn reference(accepts: bool, bytes: &[u8]) -> Reference {
             let (out, output, connection) = match accepted {
                 Ok(accepted) => (Out::Opened, accepted.response, Some(accepted.connection)),
                 Err(refused) => {
-                    let mut output = Vec::new();
-                    refused.write_response(&mut output);
+                    let output = refused.head().as_slice().to_vec();
                     (Out::Request, output, None)
                 }
             };
@@ -339,7 +338,7 @@ impl Case {
     fn no_output_behind_a_loss(&self) {
         let calls = &self.done.calls;
         let Some(loss) = loss_of(calls) else { return };
-        for call in &calls[loss + 1..] {
+        for call in &calls[loss.after().0..] {
             assert_eq!(call.way, Way::Read, "output behind a loss");
         }
     }
@@ -382,7 +381,7 @@ impl Case {
 
     fn connected(&self, found: &Reference, marks: &mut Marks) {
         let calls = &self.done.calls;
-        let loss = loss_of(calls);
+        let loss = loss_of(calls).map(|call| call.0);
         let kind = self.faults.breaks.map(|breaks| breaks.kind);
         // Whatever the stream calls a timeout was its end, and not that of any time here.
         let lost = kind.map(|kind| match (self.mode, kind) {

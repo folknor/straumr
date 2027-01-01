@@ -20,7 +20,7 @@ use std::{
         atomic::{AtomicBool, Ordering::SeqCst},
     },
     task::{Context, Poll, Waker},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use futures_lite::{AsyncRead, AsyncReadExt, AsyncWrite};
@@ -31,8 +31,7 @@ use straumr_fuzz_engine::{
 };
 use straumr_http::straumr_dial::{Connect, Connector, HttpProtocol, Transport};
 use straumr_http::{
-    Client, Clock, Config, DecodeError, DecodedBytes, Error, ErrorKind, LimitKind, Request, Sleep,
-    WireBytes,
+    Client, Config, DecodeError, DecodedBytes, Error, ErrorKind, LimitKind, Request, WireBytes,
 };
 use straumr_http_core::ContentCoding;
 use zlib_rs::{Deflate, DeflateFlush};
@@ -185,37 +184,17 @@ impl<'a> Script<'a> {
     }
 }
 
-/// Its time stands still. It is read in every step of a connection, which is how one that takes
-/// steps without an end is found.
-struct Still {
-    now: straumr_base::time::TimeSource<Instant>,
-}
-impl Clock for Still {
-    fn base(&self) -> straumr_base::time::TimeBase {
-        self.now.base()
-    }
-    fn now(&self) -> Instant {
-        straumr_fuzz_engine::turn();
-        *self.now
-    }
-    fn sleep_until(&self, _: Instant) -> Sleep {
-        Box::pin(std::future::pending())
-    }
-}
-
 /// The server's side of the connection. It says nothing before it has the request.
 struct Peer {
     wire: Wire,
     reply: Option<(Vec<u8>, End)>,
-    reader: Option<Waker>,
+    waiter: straumr_fuzz_engine::wire::ReplyWaiter,
     /// Held for as long as the client has the connection.
     _open: Arc<()>,
 }
 impl Peer {
     fn answered<T>(&mut self, cx: &Context<'_>, answer: Answer<T>) -> Poll<io::Result<T>> {
-        if matches!(answer, Answer::Nothing) {
-            self.reader = Some(cx.waker().clone());
-        }
+        self.waiter.observe(cx, &answer);
         answer.poll(cx)
     }
 }
@@ -241,7 +220,7 @@ impl AsyncWrite for Peer {
         {
             self.wire.push(Duration::ZERO, &reply);
             self.wire.end(Duration::ZERO, end);
-            if let Some(reader) = self.reader.take() {
+            if let Some(reader) = self.waiter.take() {
                 reader.wake();
             }
         }
@@ -374,15 +353,14 @@ fn receive(script: &Script<'_>, answers: &[u8], size: usize) -> (Vec<u8>, Result
     let peer = Peer {
         wire: Wire::new(answers),
         reply: Some((script.wire.clone(), end)),
-        reader: None,
+        waiter: Default::default(),
         _open: Arc::clone(&open),
     };
-    let clock = Still {
-        // It only ever stands for itself.
-        now: straumr_base::time::TimeSource::new(Instant::now()),
-    };
+    // Every read counts a step, but time never advances. Only the peer
+    // can wake the caller. Idle catches a park with no reply forthcoming.
+    let clock = straumr_test_support::HandClock::asked(|_| straumr_fuzz_engine::turn());
     let config = Config {
-        clock: Some(Arc::new(clock)),
+        clock: Some(clock.handle()),
         connector: Arc::new(Single(Mutex::new(Some(peer)))),
         idle_pool: None,
         wire_limit: WireBytes(script.wire_limit),

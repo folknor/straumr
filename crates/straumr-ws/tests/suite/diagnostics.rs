@@ -57,7 +57,7 @@ fn each_refusal_of_a_policy_is_told_once() {
     let ((), events) = observed(|| {
         let refused = accept(wire).unwrap_err();
         assert_eq!(refused, RequestRefusal::Policy(Origin));
-        refused.write_response(&mut Vec::new());
+        assert!(refused.head().as_slice().starts_with(b"HTTP/1.1 403"));
         assert_eq!(refused.response().status(), 403);
     });
     let Some(EventSubject::Connection(connection)) = events[0].subject() else {

@@ -205,7 +205,12 @@ fn debugs(make: &dyn Fn() -> io::Error) -> Vec<(&'static str, String)> {
         ),
         ("proxy", Box::new(straumr_proxy::HandshakeError::Io(make()))),
         ("ws", Box::new(ws::Error::from(make()))),
-        ("server", Box::new(straumr_server::BodyError::Io(shared()))),
+        (
+            "server",
+            Box::new(straumr_server::BodyError::Receive(
+                straumr_server::ReceiveError::Io(shared()),
+            )),
+        ),
         (
             "server worker",
             Box::new(straumr_server::web::NoWorker::NoThread(shared())),
@@ -243,7 +248,9 @@ fn debugs(make: &dyn Fn() -> io::Error) -> Vec<(&'static str, String)> {
     }
     for (name, error) in errors {
         all.extend([(name, format!("{error:?}")), (name, format!("{error:#?}"))]);
-        let holder = straumr_server::BodyError::Io(Arc::new(io::Error::other(error)));
+        let holder = straumr_server::BodyError::Receive(straumr_server::ReceiveError::Io(
+            Arc::new(io::Error::other(error)),
+        ));
         if name != "sftp" {
             all.push((name, format!("{holder:?}")));
         }
@@ -292,7 +299,9 @@ fn no_debug_asks_a_foreign_error_and_every_one_shows_our_own() {
             io::Error::other(straumr_proxy::HandshakeError::HeaderRejected)
         }),
         ("TooLarge", || {
-            io::Error::other(straumr_server::BodyError::TooLarge)
+            io::Error::other(straumr_server::BodyError::Receive(
+                straumr_server::ReceiveError::TooLarge,
+            ))
         }),
         ("Busy", || io::Error::other(ws::SendRefusal::Busy)),
     ];
@@ -340,7 +349,8 @@ fn a_long_chain_of_our_own_errors_is_cut_off() {
             DialError::Unreachable(error),
         ))))
     });
-    let mixed = straumr_server::BodyError::Io(Arc::new(mixed));
+    let mixed =
+        straumr_server::BodyError::Receive(straumr_server::ReceiveError::Io(Arc::new(mixed)));
     for text in [
         format!("{refused:?}"),
         format!("{stapled:?}"),
@@ -407,7 +417,9 @@ fn a_foreign_cause_is_shown_if_its_type_makes_the_promise() {
     // The errors of a route hold its pattern, which can come from anywhere, and do not show it.
     let mut routes = straumr_server::router::Router::default();
     let refused = routes.try_insert(straumr_http::Method::GET, SECRET, ());
-    let body = straumr_server::BodyError::Io(Arc::new(io::Error::other(refused.unwrap_err())));
+    let body = straumr_server::BodyError::Receive(straumr_server::ReceiveError::Io(Arc::new(
+        io::Error::other(refused.unwrap_err()),
+    )));
     let shown = format!("{body:?}");
     assert!(
         shown.contains("route") && !shown.contains(SECRET),
@@ -440,7 +452,8 @@ fn errors_of_installed_roots_read_well() {
         reads_well(&held);
         let system = io::Error::from(SystemTrustError::from(error.clone()));
         assert!(system.get_ref().unwrap().is::<RootsError>());
-        let holder = straumr_server::BodyError::Io(Arc::new(held));
+        let holder =
+            straumr_server::BodyError::Receive(straumr_server::ReceiveError::Io(Arc::new(held)));
         for shown in [format!("{error:?}"), format!("{holder:?}")] {
             assert!(shown.contains(reason), "{shown}");
             assert!(!shown.contains(SECRET), "{shown}");

@@ -569,7 +569,7 @@ impl Exchange {
                 | ServerEvent::Trailers(_)
                 | ServerEvent::AwaitingResponse
                 | ServerEvent::Upgraded,
-            ) => return Err(io::Error::other("unexpected HTTP head state")),
+            ) => return Err(io::Error::other(crate::DriverFault::UnexpectedHead)),
         })
     }
 

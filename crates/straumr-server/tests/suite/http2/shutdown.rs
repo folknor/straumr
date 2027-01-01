@@ -228,12 +228,7 @@ fn a_connection_that_waits_does_nothing() {
     let clock = AskedClock::new(|| {
         ASKED.fetch_add(1, Ordering::Relaxed);
     });
-    for at in [
-        (Kind::Threads, false),
-        (Kind::Threads, true),
-        (Kind::Tokio, false),
-        (Kind::Tokio, true),
-    ] {
+    for at in crate::drivers::http2() {
         let (app, begun, dropped) = endless();
         let server = start_with(at, app, |setup| {
             setup.config.transport.clocks.monotonic = Some(clock.handle());
@@ -286,7 +281,7 @@ fn a_stop_leaves_a_connection_alone_that_takes_no_more() {
     let clock = AskedClock::new(|| {
         ASKED.fetch_add(1, Ordering::Relaxed);
     });
-    for at in [(Kind::Threads, false), (Kind::Tokio, false)] {
+    for at in Kind::ALL.iter().map(|&kind| (kind, false)) {
         let (app, begun, dropped) = endless();
         let server = start_with(at, app, |setup| {
             setup.config.transport.clocks.monotonic = Some(clock.handle());
@@ -744,7 +739,7 @@ fn a_tokio_server_that_is_done_has_no_handler_left() {
 /// either of the other handlers is released.
 #[test]
 fn a_half_close_under_end_reply_leaves_each_handler_its_answer() {
-    for kind in [Kind::Threads, Kind::Tokio] {
+    for &kind in Kind::ALL {
         let (release, gate) = tokio::sync::watch::channel(false);
         let mut app = App::default();
         for path in ["/early", "/late", "/answer"] {

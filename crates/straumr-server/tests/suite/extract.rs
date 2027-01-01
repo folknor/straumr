@@ -334,7 +334,7 @@ fn a_path_that_does_not_fit_says_whose_fault_that_is() {
         format!("{0} {0}", name.as_str())
     );
     let reply = Reply::from(error);
-    let kept = reply.error().unwrap().get_ref().unwrap();
+    let kept = reply.outcome().failure().unwrap().get_ref().unwrap();
     assert_eq!(kept.downcast_ref(), Some(&error));
 }
 
@@ -609,7 +609,15 @@ fn parts_and_whole_requests_are_arguments() {
         }
     }
     let reply = app.call_blocking(get("/value"));
-    assert!(reply.error().unwrap().get_ref().unwrap().is::<NoValue>());
+    assert!(
+        reply
+            .outcome()
+            .failure()
+            .unwrap()
+            .get_ref()
+            .unwrap()
+            .is::<NoValue>()
+    );
 }
 
 /// All four kinds, with the handler's own answer to each.
@@ -620,7 +628,7 @@ fn a_handler_can_take_the_failure_itself() {
         let name = match read {
             Ok(Json(list)) => return Json(list.len()).into(),
             Err(BodyError::UnsupportedType(_)) => "type",
-            Err(BodyError::TooLarge) => "large",
+            Err(BodyError::Receive(straumr_server::ReceiveError::TooLarge)) => "large",
             Err(BodyError::Content(error)) if error.is_malformed() => "malformed",
             Err(BodyError::Content(_)) => "other",
             Err(_) => "?",
@@ -937,7 +945,14 @@ fn a_reply_that_cannot_be_written_is_a_500() {
     let reply = Reply::from(Json(Broken));
     assert_eq!(reply.response().status(), 500);
     assert_eq!(text(&reply), "");
-    assert!(reply.error().unwrap().to_string().contains("secret"));
+    assert!(
+        reply
+            .outcome()
+            .failure()
+            .unwrap()
+            .to_string()
+            .contains("secret")
+    );
 }
 
 /// With `?`, in a handler of whole requests.
@@ -955,7 +970,7 @@ fn a_query_that_does_not_fit_is_a_reply() {
     );
     let reply = app.call_blocking(get("/?a=x"));
     assert_eq!(reply.response().status(), 400);
-    let error = BodyError::of(reply.error().unwrap()).unwrap();
+    let error = BodyError::of(reply.outcome().failure().unwrap()).unwrap();
     assert!(matches!(error, BodyError::Content(of) if of.format() == Format::Query));
 }
 

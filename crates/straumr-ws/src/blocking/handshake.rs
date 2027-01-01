@@ -1,12 +1,12 @@
 use super::*;
-use crate::driver::opening::{self, Phase, Progress};
+use crate::driver::opening::{self, OpeningPhase, Progress};
 use crate::opening::Destination;
 use crate::opening::server::{Negotiated, ServerOpening};
 use port::Blocking;
 use straumr_base::time::Cutoff;
 use straumr_host::stream::{TransportTimeout, WritePolicy};
 
-fn run<S: BoundedIo, P: Phase>(
+fn run<S: BoundedIo, P: OpeningPhase>(
     phase: P,
     deadline: &Cutoff,
     transport: TransportTimeout,
@@ -211,7 +211,7 @@ fn accept_by<S: Punctual>(
 /// # Errors
 ///
 /// [`Error::Io`], which [is a timeout](Error::is_timeout) once the time is over,
-/// [`Error::Refused`], [`Error::Response`], [`Error::Config`] or
+/// [`Error::Refused`], [`Error::Response`], [`Error::Config`], [`Error::Allocation`] or
 /// [`Error::Setup`] if the random source fails. After a transport write failure a bounded stream
 /// can wait up to a second for a refusal. An untimed stream returns the failure at once. A deferral or an
 /// impossible byte count ends the opening immediately.
@@ -280,13 +280,7 @@ pub fn connect_with<S: BoundedIo>(
     stream: S,
     to: Destination<'_>,
     handshake: &crate::opening::client::ClientOptions,
-) -> Result<
-    (
-        WebSocket<S>,
-        Option<crate::opening::client::SelectedProtocol>,
-    ),
-    Error,
-> {
+) -> Result<(WebSocket<S>, Option<crate::opening::Subprotocol>), Error> {
     connect_by(stream, to, handshake, &by_default(), TransportTimeout::Keep)
 }
 
@@ -309,13 +303,7 @@ pub fn connect_until<S: BoundedIo>(
     to: Destination<'_>,
     handshake: &crate::opening::client::ClientOptions,
     deadline: &Cutoff,
-) -> Result<
-    (
-        WebSocket<S>,
-        Option<crate::opening::client::SelectedProtocol>,
-    ),
-    Error,
-> {
+) -> Result<(WebSocket<S>, Option<crate::opening::Subprotocol>), Error> {
     connect_by(stream, to, handshake, deadline, TransportTimeout::Ignore)
 }
 
@@ -325,13 +313,7 @@ fn connect_by<S: BoundedIo>(
     handshake: &crate::opening::client::ClientOptions,
     deadline: &Cutoff,
     transport: TransportTimeout,
-) -> Result<
-    (
-        WebSocket<S>,
-        Option<crate::opening::client::SelectedProtocol>,
-    ),
-    Error,
-> {
+) -> Result<(WebSocket<S>, Option<crate::opening::Subprotocol>), Error> {
     let client = opening::client(destination, handshake)?;
     let (driver, protocol) = run(
         opening::Client::new(client),

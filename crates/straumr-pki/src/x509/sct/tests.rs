@@ -1,12 +1,12 @@
 use super::*;
 use crate::test_dates::validity;
-use crate::test_util::rsa_test_key_a;
 use crate::x509::extension;
 use crate::x509::fault::{ExtensionsField, ExtensionsRule};
 use crate::x509::{CertSigner, Certificate, DistinguishedName, Extension, GeneralName};
 use alloc::vec;
 use straumr_base::time::UnixSecond;
 use straumr_crypto::ec::EcdsaPrivateKey;
+use straumr_test_crypto::rsa_test_key_a;
 
 /// A test CT log: an ECDSA P-256 key we control plus the matching [`CtLog`]
 /// (SPKI + LogID).
@@ -16,7 +16,7 @@ struct TestLog {
 }
 
 fn make_test_log(seed: &[u8]) -> TestLog {
-    let mut rng = crate::test_util::drbg(b"ct-log", seed);
+    let mut rng = straumr_test_crypto::drbg(b"ct-log", seed);
     let sk = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
     let spki = AnyPublicKey::Ecdsa(sk.public_key()).to_spki_der();
     let log = CtLog::from_spki_der(&spki).unwrap();
@@ -281,7 +281,7 @@ fn a_log_has_a_key_that_can_be_used() {
     let refused = |spki: &[u8]| CtLog::from_spki_der(spki).unwrap_err();
     // It would be the same log under a second id, and count twice.
     assert_eq!(refused(&p256.compressed_spki_der()), CtLogError::Unfit);
-    let p384 = crate::test_util::p384_key(b"log").public_key();
+    let p384 = straumr_test_crypto::p384_key(b"log").public_key();
     assert_eq!(
         refused(&AnyPublicKey::Ecdsa(p384).to_spki_der()),
         CtLogError::Unfit
@@ -730,7 +730,7 @@ fn embedded_precert_sct_accepts_and_rejects() {
 
     // Wrong issuer (different SPKI) → issuer_key_hash differs → BadSignature.
     let wrong_issuer = {
-        let k = crate::test_util::rsa_test_key_b();
+        let k = straumr_test_crypto::rsa_test_key_b();
         Certificate::fixture_self_hosts(
             &crate::x509::CertSigner::Rsa(&k),
             &DistinguishedName::common_name("Wrong"),

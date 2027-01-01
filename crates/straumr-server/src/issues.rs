@@ -4,7 +4,56 @@
 mod capacity;
 mod reply;
 pub use capacity::{NoPlace, NoWorker, Refusal};
-pub use reply::{InvalidField, MetadataOnly, NoValue, SettledErrorTooLarge};
+pub use reply::{InvalidField, MetadataOnly, NoValue, ProducerPanicked, SettledErrorTooLarge};
+
+/// A view of the direct payload of a handler error. Keep the original
+/// I/O error intact for diagnostics and for matching a shared transport loss.
+/// Looking through its causes would also blame failures of the application's
+/// own connections on the request.
+#[non_exhaustive]
+pub enum HandlerError<'a> {
+    Body(&'a crate::BodyError),
+    Refused(Refusal),
+    Rewrite(&'a RewriteError),
+    Value(&'a NoValue),
+    #[cfg(feature = "extract")]
+    Path(&'a PathError),
+    Other(&'a std::io::Error),
+}
+
+impl<'a> HandlerError<'a> {
+    /// Classify a handler result before it becomes a reply. A body error
+    /// that reports lack of capacity is still a body error here.
+    pub fn of(error: &'a std::io::Error) -> Self {
+        if let Some(body) = crate::BodyError::of(error) {
+            return Self::Body(body);
+        }
+        if let Some(reason) = Refusal::direct(error) {
+            return Self::Refused(reason);
+        }
+        if let Some(payload) = error.get_ref() {
+            if let Some(e) = payload.downcast_ref() {
+                return Self::Rewrite(e);
+            }
+            if let Some(e) = payload.downcast_ref() {
+                return Self::Value(e);
+            }
+            #[cfg(feature = "extract")]
+            if let Some(e) = payload.downcast_ref() {
+                return Self::Path(e);
+            }
+        }
+        Self::Other(error)
+    }
+
+    pub(crate) fn body(self) -> Option<&'a crate::BodyError> {
+        if let Self::Body(body) = self {
+            Some(body)
+        } else {
+            None
+        }
+    }
+}
 
 /// A rejected intermediate path or a request head that could not hold the final path.
 #[derive(Debug, Clone)]
@@ -166,7 +215,7 @@ mod path {
         Content(ContentError),
         /// The route does not have the captures that the type with this name asks for, or no
         /// capture can be one of its parts. That is a fault of the application, so it is a 500, with
-        /// this error in `Reply::error`.
+        /// this error in `Reply::outcome`.
         Route(TypeName),
     }
     /// The name of a type that `Path` was asked for.
@@ -211,8 +260,16 @@ mod file {
     use std::io;
     use straumr_http_core::ContentCoding;
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum FileOperation {
+    pub enum FileStep {
         CloneRoot,
+        Component {
+            index: std::num::NonZeroUsize,
+            operation: FileOperation,
+            representation: ContentCoding,
+        },
+    }
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum FileOperation {
         Open,
         Metadata,
         Modified,
@@ -230,10 +287,7 @@ mod file {
     /// }
     /// ```
     pub struct FileError {
-        pub operation: FileOperation,
-        /// One-based, or zero for the root.
-        pub component: usize,
-        pub representation: ContentCoding,
+        pub step: FileStep,
         /// Length in bytes of the encoded path tail supplied to the directory.
         pub tail_bytes: usize,
 
@@ -242,24 +296,31 @@ mod file {
     impl std::fmt::Debug for FileError {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             f.debug_struct("FileError")
-                .field("operation", &self.operation)
-                .field("component", &self.component)
+                .field("step", &self.step)
                 .field("tail_bytes", &self.tail_bytes)
-                .field("representation", &self.representation)
                 .field("source", &straumr_base::Shown::new(&self.source))
                 .finish()
         }
     }
     impl std::fmt::Display for FileError {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            write!(
-                f,
-                "could not serve a file ({:?} component {}, encoded tail {} bytes, representation {})",
-                self.operation,
-                self.component,
-                self.tail_bytes,
-                self.representation.token()
-            )
+            match self.step {
+                FileStep::CloneRoot => write!(
+                    f,
+                    "could not clone file root (encoded tail {} bytes)",
+                    self.tail_bytes
+                ),
+                FileStep::Component {
+                    index,
+                    operation,
+                    representation,
+                } => write!(
+                    f,
+                    "could not serve a file ({operation:?} component {index}, encoded tail {} bytes, representation {})",
+                    self.tail_bytes,
+                    representation.token()
+                ),
+            }
         }
     }
     impl std::error::Error for FileError
@@ -274,10 +335,11 @@ mod file {
     impl straumr_base::QuotesNobody for FileError {}
 }
 #[cfg(feature = "files")]
-pub use file::{FileError, FileOperation};
+pub use file::{FileError, FileOperation, FileStep};
 
 use std::error::Error;
 crate::failure::copied_types! {
+    ProducerPanicked,
     #[cfg(any(feature = "json", feature = "form", feature = "multipart", feature = "extract"))]
     crate::ContentError,
     NoPlace,

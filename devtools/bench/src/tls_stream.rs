@@ -15,19 +15,17 @@ mod data;
 mod idle;
 mod transport;
 
-use crate::common::{Args, Failure, Outcome, Report};
+use crate::common::{Args, Failure, Report};
+use crate::tls_fixture::{FixturePolicy, LOAD};
 use std::path::Path;
 use std::sync::Arc;
 #[cfg(straumr_bench)]
 use straumr_bench::figure::field;
-use straumr_crypto::keys::{AnyPrivateKey, PrivateKeyReadOptions};
-use straumr_pki::{IssuerPolicy, RootCertStore};
 use straumr_tls::{
     tls,
     tls::{
-        CertificateVerifier, ClientAuth, ClientConfig, ClientPolicy, ClientTargetBuilder,
-        Connection, HandshakeSigner, NamedGroup, ProtocolVersion, RootTrust, ServerConfig,
-        ServerConfigBuilder, ServerPolicy, SigningKey, SupportedCipherSuite,
+        CertificateVerifier, ClientAuth, ClientConfig, ClientTargetBuilder, NamedGroup,
+        ProtocolVersion, RootTrust, ServerConfig, ServerConfigBuilder, SupportedCipherSuite,
     },
 };
 
@@ -45,48 +43,7 @@ fn put_kernel(report: &mut Report) {
     let _unused = report;
 }
 
-/// A chain with its key, and who vouches for it.
-struct Party {
-    chain: Vec<Vec<u8>>,
-    key: SigningKey,
-    roots: RootCertStore,
-}
-
-impl Party {
-    fn load(root: &Path, leaf: &Path, key: &Path) -> Result<Self, Failure> {
-        let key_der = straumr_bench::fixture::Fixture::Object.read(key)?;
-        let parsed = PrivateKeyReadOptions::new()
-            .read_der(&key_der)
-            .map(|loaded| loaded.key)
-            .map_err(|e| format!("{}: {e:?}", key.display()))?;
-        let key = match parsed {
-            AnyPrivateKey::Rsa(k) => SigningKey::Rsa(k),
-            AnyPrivateKey::Ecdsa(k) => SigningKey::Ecdsa(k),
-            other @ (AnyPrivateKey::X25519(_) | AnyPrivateKey::MlDsa(_)) => {
-                return Err(format!("{}: {other:?} cannot sign", key.display()).into());
-            }
-        };
-        let mut roots = RootCertStore::new();
-        roots
-            .add_der(straumr_bench::fixture::Fixture::Object.read(root)?)
-            .map_err(|e| format!("root certificate: {e:?}"))?;
-        Ok(Self {
-            chain: vec![straumr_bench::fixture::Fixture::Object.read(leaf)?],
-            key,
-            roots,
-        })
-    }
-
-    fn identity(&self) -> Result<tls::Identity, Failure> {
-        tls::Identity::new(self.chain.clone(), self.key.clone())
-            .map_err(|e| format!("identity: {e:?}").into())
-    }
-
-    fn with_signer(&self, signer: Arc<dyn HandshakeSigner>) -> Result<tls::Identity, Failure> {
-        tls::Identity::with_signer(self.chain.clone(), signer)
-            .map_err(|e| format!("identity: {e:?}").into())
-    }
-}
+use crate::tls_fixture::Party;
 
 /// Who the ends are.
 struct Identity {
@@ -141,9 +98,7 @@ fn client_config(
     options: &Options<'_>,
     more: impl FnOnce(ClientTargetBuilder) -> ClientTargetBuilder,
 ) -> Result<straumr_tls::tls::ClientTarget, Failure> {
-    let mut policy = ClientPolicy::public()
-        .issuers(IssuerPolicy::accept_p256())
-        .versions(options.versions);
+    let mut policy = LOAD.client_policy().versions(options.versions);
     if !options.suites.is_empty() {
         policy = policy.cipher_suites(options.suites);
     }
@@ -171,9 +126,7 @@ fn server_config(
     options: &Options<'_>,
     more: impl FnOnce(ServerConfigBuilder) -> ServerConfigBuilder,
 ) -> Result<ServerConfig, Failure> {
-    let mut policy = ServerPolicy::public()
-        .issuers(IssuerPolicy::accept_p256())
-        .versions(options.versions);
+    let mut policy = LOAD.server_policy().versions(options.versions);
     if !options.suites.is_empty() {
         policy = policy.cipher_suites(options.suites);
     }
@@ -211,30 +164,4 @@ fn failed(e: std::io::Error) -> Failure {
         None => e.to_string(),
     }
     .into()
-}
-
-/// Runs the handshake of two sessions without a driver, and whatever follows it.
-fn handshake(client: &mut Connection, server: &mut Connection) -> Outcome {
-    let mut wire = Vec::new();
-    let mut quiet = false;
-    while !quiet {
-        quiet = true;
-        for turn in 0..2 {
-            let (from, to) = if turn == 0 {
-                (&mut *client, &mut *server)
-            } else {
-                (&mut *server, &mut *client)
-            };
-            wire.clear();
-            if from.pop_into(&mut wire) > 0 {
-                to.feed(&wire).map_err(|e| format!("feed: {e:?}"))?;
-                quiet = false;
-            }
-        }
-    }
-    if client.is_handshake_complete() && server.is_handshake_complete() {
-        Ok(())
-    } else {
-        Err("the handshake stalled".to_owned().into())
-    }
 }

@@ -23,6 +23,31 @@
 //! `devtools/fuzz-engine/tests/inventory/readers.txt` says for every reader of the published
 //! crates which target has it, or why none does.
 
+// A complete prefix is required. Keep the raw selectors (including aliases)
+// until the target interprets them. The field list fixes both directions.
+macro_rules! prefix {
+    ($name:ident { $($field:ident),+ }) => {
+        #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+        pub(super) struct $name { $(pub(super) $field: u8),+ }
+        impl $name {
+            const LEN: usize = [$(stringify!($field)),+].len();
+
+            fn read(bytes: &[u8]) -> Option<(Self, &[u8])> {
+                let (&[$($field),+], tail) = bytes.split_first_chunk()?;
+                Some((Self { $($field),+ }, tail))
+            }
+
+            fn bytes(self) -> [u8; Self::LEN] {
+                [$(self.$field),+]
+            }
+
+            pub(super) fn with(self, tail: &[u8]) -> Vec<u8> {
+                [self.bytes().as_slice(), tail].concat()
+            }
+        }
+    };
+}
+
 mod accept_encoding;
 mod basic;
 mod bodies;
@@ -75,6 +100,7 @@ fn targets() -> Vec<Target> {
         http1::TARGETS,
         heads::TARGETS,
         pq::TARGETS,
+        tls_handshake::shares::TARGETS,
         tls_stream::TARGETS,
         tls_tunnel::TARGETS,
         tls_signer::TARGETS,

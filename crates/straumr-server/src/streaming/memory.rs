@@ -1,4 +1,21 @@
+use super::drive::*;
+use super::established::{Established, Http2};
 use super::*;
+#[cfg(feature = "h2")]
+use crate::time::Deadline;
+use crate::time::Wait;
+use crate::{
+    ConnectionError,
+    failure::Failed,
+    goodbye::Goodbye,
+    life::Life,
+    time::{Halt, Transfer},
+};
+#[cfg(test)]
+use futures_lite::future::block_on;
+#[cfg(feature = "h2")]
+use std::task::{self, Poll};
+use std::{convert::Infallible, io};
 
 pub(super) struct Memory<'a, W>(pub &'a [u8], pub W, pub Life);
 impl<W: io::Write> Memory<'_, W> {

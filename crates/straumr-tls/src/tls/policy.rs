@@ -293,16 +293,7 @@ impl Requested {
         }
         // A public profile may have narrowed its chain signatures further.
         straumr_pki::ChainRules::new(self.signatures.clone(), self.issuers.clone()).map_err(
-            |error| {
-                // ChainRules only checks issuers. PKI shares this error with the
-                // CRL reader, which is never called in this operation.
-                use straumr_pki::ConfigError as Pki;
-                match error {
-                    Pki::IssuerConflict | Pki::StapledCrl(_) | Pki::StapledCrlUndated => {
-                        ConfigError::NotInProfile(PolicySetting::Issuers)
-                    }
-                }
-            },
+            |straumr_pki::IssuerConflict| ConfigError::NotInProfile(PolicySetting::Issuers),
         )
     }
 

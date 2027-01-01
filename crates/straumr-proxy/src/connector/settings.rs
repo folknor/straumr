@@ -87,7 +87,7 @@ impl ProxyConnector {
             config: Arc::new(super::Config {
                 clock,
                 resolver,
-                entropy: Arc::new(straumr_base::entropy::OsRng),
+                entropy: straumr_base::entropy::SharedEntropy::default(),
                 // Let the proxy report its own timeout before the HTTP client does.
                 timeout: straumr_base::time::Timeout::After(
                     straumr_dial::socket::DEFAULT_CONNECT_TIMEOUT
@@ -130,7 +130,7 @@ impl ProxyConnector {
         self
     }
     /// Supplies entropy for tunnel and forwarding Digest authentication.
-    pub fn with_entropy(mut self, entropy: Arc<dyn straumr_base::entropy::EntropySource>) -> Self {
+    pub fn with_entropy(mut self, entropy: straumr_base::entropy::SharedEntropy) -> Self {
         let config = Arc::make_mut(&mut self.config);
         config.overrides.entropy = true;
         config.entropy = entropy;

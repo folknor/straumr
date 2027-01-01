@@ -4,7 +4,7 @@ use super::*;
 /// of its chains below the anchor of that one.
 #[test]
 fn system_judges_the_issuers_of_the_path() {
-    let (weak, strong) = (key(), crate::test_util::p384_key(b"system issuer"));
+    let (weak, strong) = (key(), straumr_test_crypto::p384_key(b"system issuer"));
     let der = |c: Certificate| c.to_der().to_vec();
     let usage = Ku::KEY_CERT_SIGN | Ku::CRL_SIGN;
     let weak_root = der(root("weak", &weak, true, usage));

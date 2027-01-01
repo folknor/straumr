@@ -6,7 +6,6 @@ use super::*;
 use crate::issue::fixtures::{ResponseData, ocsp_der, read_back};
 use crate::signature_registry::SignaturePolicy;
 use crate::test_dates::validity;
-use crate::test_util::rsa_test_key_b;
 use crate::x509::fault::TimeField;
 use crate::x509::ocsp::tests::{OID_ARCHIVE_CUTOFF, issuer_and_leaf};
 use crate::x509::ocsp::{OcspHash, OcspRequestBuilder};
@@ -24,6 +23,7 @@ use straumr_crypto::der::{
 use straumr_crypto::hash::sha1;
 use straumr_crypto::keys::AnyPublicKey;
 use straumr_crypto::rsa::RsaPrivateKey;
+use straumr_test_crypto::rsa_test_key_b;
 
 /// A `BasicOCSPResponse` signed `id-RSASSA-PSS` by an issuer whose
 /// certificate carries a plain `rsaEncryption` key: the signature's
@@ -623,7 +623,7 @@ fn who_cannot_check_a_signature_says_why() {
     );
     let other = Authority {
         key: Cow::Owned(AnyPublicKey::Ecdsa(
-            crate::test_util::p384_key(b"responder").public_key(),
+            straumr_test_crypto::p384_key(b"responder").public_key(),
         )),
         ..pair.authority
     };

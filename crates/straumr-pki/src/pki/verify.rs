@@ -24,7 +24,7 @@ use super::{
     ChainRules, CrlStore, DistrustList, IssuerPolicy, Judgement,
     search::{ChainPurpose, Verifier},
 };
-use crate::pki::profile::CaRole;
+use crate::pki::profile::CertRole;
 use crate::signature_registry::{SignaturePolicy, Use};
 use crate::x509::cert::{AdmissionError, CertFields, CertificateRef};
 use crate::x509::{CaStatus, KeyUsageBit, Time};
@@ -232,7 +232,7 @@ fn check_leaf_profile(
     if cert.ca_only {
         return Err(CertificateReason::CaExtensionOnLeaf);
     }
-    let role = CaRole::Leaf;
+    let role = CertRole::Leaf;
     // An exact pin cannot cure keyCertSign without CA status. For a
     // declared CA that bit is legitimate. Only the trust decision can
     // say whether this particular CA may authenticate as the peer, so
@@ -376,9 +376,9 @@ pub(crate) fn decode_peer<'a>(
 ) -> Result<CertificateRef<'a>, CertificateReason> {
     let (usage, policy, judged) = match role {
         PeerRole::Unchecked(policy) => (Use::Proof, policy, None),
-        PeerRole::Leaf(policy, time) => (Use::Proof, policy, Some((CaRole::Leaf, time))),
+        PeerRole::Leaf(policy, time) => (Use::Proof, policy, Some((CertRole::Leaf, time))),
         PeerRole::Intermediate(policy, time) => {
-            (Use::Chain, policy, Some((CaRole::Intermediate, time)))
+            (Use::Chain, policy, Some((CertRole::Intermediate, time)))
         }
     };
     let cert = CertificateRef::with_positive_serial(der).map_err(|error| match error {
@@ -399,7 +399,7 @@ pub(crate) fn decode_peer<'a>(
     if let ValidityCheck::At(now) = validity {
         cert.valid_at(now)?;
     }
-    if authority == CaRole::Intermediate {
+    if authority == CertRole::Intermediate {
         let status = cert.fields.constraints.status;
         if !authority.permits(status, cert.fields.usage) {
             return Err(if matches!(status, CaStatus::Ca { .. }) {
@@ -476,14 +476,17 @@ impl CertificatePolicy {
     pub fn with_signature_policy(
         mut self,
         policy: SignaturePolicy,
-    ) -> Result<Self, crate::ConfigError> {
+    ) -> Result<Self, crate::IssuerConflict> {
         self.rules = self.rules.with_signatures(policy)?;
         Ok(self)
     }
 
     /// Replaces the rule for issuer keys. Rejects exceptions for a curve
     /// excluded from the configured chain signatures.
-    pub fn with_issuer_policy(mut self, policy: IssuerPolicy) -> Result<Self, crate::ConfigError> {
+    pub fn with_issuer_policy(
+        mut self,
+        policy: IssuerPolicy,
+    ) -> Result<Self, crate::IssuerConflict> {
         self.rules = self.rules.with_issuers(policy)?;
         Ok(self)
     }

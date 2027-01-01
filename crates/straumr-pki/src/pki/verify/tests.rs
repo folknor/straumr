@@ -2,11 +2,11 @@ use super::*;
 use crate::issue::fixtures::{build_tbs_raw, legacy_extensions};
 use crate::pki::test_support::*;
 use crate::refusal::expect::*;
-use crate::test_util::{rsa_test_key_a, rsa_test_key_b};
 use crate::x509::{Certificate, DistinguishedName, Time};
 use crate::x509::{Validity, oid};
 use straumr_crypto::algorithm_oid;
 use straumr_crypto::der::Oid;
+use straumr_test_crypto::{rsa_test_key_a, rsa_test_key_b};
 use straumr_test_support::from_hex_vec;
 
 mod anchors;
@@ -752,7 +752,7 @@ fn build_chain_with_int_eku(
     };
     use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
 
-    let mut rng = crate::test_util::drbg(b"eku-chain", b"n");
+    let mut rng = straumr_test_crypto::drbg(b"eku-chain", b"n");
     let root_key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
     let int_key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
     let leaf_key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
@@ -968,7 +968,7 @@ fn distrust_ec_key_in_either_point_encoding() {
     // The reverse direction, with a valid compressed self-signed leaf.
     use crate::x509::CertSigner;
     use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
-    let mut rng = crate::test_util::drbg(b"compressed", b"n");
+    let mut rng = straumr_test_crypto::drbg(b"compressed", b"n");
     let key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
     let signer = CertSigner::Ecdsa(&key);
     let name = DistinguishedName::common_name("compressed.example");
@@ -1028,7 +1028,7 @@ fn distrust_cert_fingerprint_applies_to_a_root_in_the_store() {
     };
     use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
 
-    let mut rng = crate::test_util::drbg(b"distrust-root", b"n");
+    let mut rng = straumr_test_crypto::drbg(b"distrust-root", b"n");
     let root_key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
     let int_key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
     let leaf_key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
@@ -1123,7 +1123,7 @@ fn other_roots_keep_the_rest_of_a_policy() {
     let (roots, chain) = build_chain_with_int_eku(&[]);
     let now = Time::fixture();
     let strange = || {
-        let key = crate::test_util::p384_key(b"stranger");
+        let key = straumr_test_crypto::p384_key(b"stranger");
         let root = Certificate::fixture_self_hosts(
             &crate::x509::CertSigner::Ecdsa(&key),
             &DistinguishedName::common_name("stranger"),

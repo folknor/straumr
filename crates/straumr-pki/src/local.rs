@@ -4,7 +4,7 @@
 //! Hidden, since it is for straumr-tls, which adds the rules of the protocol for an identity.
 
 use crate::IdentityIndex;
-use crate::pki::profile::CaRole;
+use crate::pki::profile::CertRole;
 use crate::signature_registry::SignaturePolicy;
 use crate::x509::cert::{AdmissionError, CertificateRef};
 use crate::x509::{KeptAlgorithm, SignatureAlgorithmIdentifier};
@@ -107,11 +107,11 @@ impl ShownChain {
                     signers.push(by);
                 }
             }
-            let issues = |role: CaRole| role.permits(fields.constraints.status, fields.usage);
+            let issues = |role: CertRole| role.permits(fields.constraints.status, fields.usage);
             links.push(Some(Link {
                 algorithm: fields.signed.algorithm().keep(),
                 key: cert.key.clone(),
-                authority: issues(CaRole::Intermediate) || issues(CaRole::Anchor),
+                authority: issues(CertRole::Intermediate) || issues(CertRole::Anchor),
                 self_signed: signers.contains(&at),
                 signers,
             }));

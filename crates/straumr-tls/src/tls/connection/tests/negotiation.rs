@@ -549,7 +549,7 @@ fn cipher_suite_name_table() {
 /// case.)
 #[test]
 fn negotiated_cipher_suite_is_none_before_handshake() {
-    let mut rng = crate::test_util::drbg(b"suite-none", b"nonce");
+    let mut rng = straumr_test_crypto::drbg(b"suite-none", b"nonce");
     let key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
     let validity = validity();
     let cert = Certificate::fixture_self_hosts(
@@ -716,7 +716,7 @@ fn rejects_unoffered_key_share_group_in_server_hello() {
 #[test]
 fn rejects_server_hello_key_share_for_a_group_without_a_client_share() {
     use straumr_crypto::ec::{EcdhPrivateKey, P256, X25519PrivateKey};
-    let mut rng = crate::test_util::drbg(b"no-share-group", b"nonce");
+    let mut rng = straumr_test_crypto::drbg(b"no-share-group", b"nonce");
     let p256 = EcdhPrivateKey::<P256>::try_generate(&mut rng).unwrap();
     let x25519 = X25519PrivateKey::try_generate(&mut rng).unwrap();
     for (group, key) in [
@@ -740,7 +740,7 @@ fn the_server_hello_after_a_retry_keeps_to_the_shares() {
     use straumr_crypto::ec::{EcdhPrivateKey, P384, X25519PrivateKey};
     const P: GroupCode = GroupCode::SECP384R1;
     const X: GroupCode = GroupCode::X25519;
-    let mut rng = crate::test_util::drbg(b"after-retry", b"nonce");
+    let mut rng = straumr_test_crypto::drbg(b"after-retry", b"nonce");
     let p384 = EcdhPrivateKey::<P384>::try_generate(&mut rng).unwrap();
     let p384 = p384.public_key().to_sec1();
     let x25519 = X25519PrivateKey::try_generate(&mut rng).unwrap();

@@ -56,6 +56,7 @@ fn each_wait_accepts_only_its_signals() {
                 interest,
                 Times::default(),
                 Box::new(drop),
+                || crate::blocking::park::Recheck::Keep,
             );
             poller.recall(serial.unwrap().stale());
             assert_eq!(poller.parked(), 1);
@@ -92,11 +93,31 @@ fn each_wait_accepts_only_its_signals() {
                 }
             }
             poller.forget(crate::test_id(1));
-            if !interest.signals().pump {
+            if !interest.pump() {
                 drop(poller.take_if(crate::test_id(1), |_| true));
             }
             assert_eq!(poller.parked(), 0);
         }
         poller.finish();
     }
+}
+
+#[test]
+fn a_notification_during_registration_sees_the_new_wait() {
+    let poller = Poller::idle(Threads::default(), Duration::from_secs(60)).unwrap();
+    let (_peer, socket) = pair();
+    poller
+        .park(
+            crate::test_key(1, 0),
+            socket,
+            Interest::Input,
+            Times::default(),
+            Box::new(drop),
+            || {
+                assert_eq!(poller.parked(), 1);
+                Recheck::Notify
+            },
+        )
+        .unwrap();
+    assert_eq!(poller.parked(), 0);
 }

@@ -102,7 +102,7 @@ pub use crate::pac_source::{PacSource, ScriptLocation, ScriptText};
 pub use crate::proxy::{Proxy, ProxyAddress, Route, Scheme};
 pub use crate::resolver::{
     ConfigError, ConfigIssue, ConfigOption, DiscoveryTimes, PacFailure, ProxyConfig, Resolver,
-    ResolverBuilder, SettingsSource,
+    ResolverBuilder, SettingsSnapshot, SettingsSource,
 };
 pub use crate::secret::{LoginToken, SecretText};
 pub use crate::system::{Discovery, SystemRules, SystemSettings};

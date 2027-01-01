@@ -1,10 +1,4 @@
-use std::sync::Arc;
-
-use straumr_base::{
-    entropy::{EntropyError, EntropySource},
-    ids::ConnectionId,
-    wipe::Zeroizing,
-};
+use straumr_base::{entropy::EntropyError, ids::ConnectionId, wipe::Zeroizing};
 use straumr_http_core::{Method, h1::Parsed};
 
 use super::ResponseRejected;
@@ -23,11 +17,11 @@ pub(super) struct ResponseScan {
 
 impl ResponseScan {
     /// `bytes` are those of the call before, with more at the end.
-    pub(super) fn read<'c>(
+    pub(super) fn read(
         &mut self,
-        handshake: &'c ClientHandshake,
+        handshake: &ClientHandshake,
         bytes: &[u8],
-    ) -> Result<Option<(OpeningResponse<'c>, usize)>, ResponseRejected> {
+    ) -> Result<Option<(OpeningResponse, usize)>, ResponseRejected> {
         loop {
             let remaining = &bytes[self.interim..];
             let budget = handshake.max_response_head().saturating_sub(self.interim);
@@ -94,31 +88,13 @@ impl core::fmt::Debug for ClientOpening {
     }
 }
 
-/// A server selection verified against the client offer. May contain a credential.
-#[derive(Clone, PartialEq, Eq)]
-pub struct SelectedProtocol(String);
-
-impl core::ops::Deref for SelectedProtocol {
-    type Target = str;
-    fn deref(&self) -> &str {
-        &self.0
-    }
-}
-impl core::fmt::Debug for SelectedProtocol {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("SelectedProtocol")
-            .field("bytes", &self.len())
-            .finish()
-    }
-}
-
 /// A verified protocol switch. Feed [`Self::leftover`] to the connection
 /// before reading any more bytes from the transport.
 pub struct Opened<'a> {
     /// Client connection configured by the handshake.
     pub connection: Connection,
     /// Selected subprotocol, if any.
-    pub protocol: Option<SelectedProtocol>,
+    pub protocol: Option<crate::opening::Subprotocol>,
     /// Bytes following the response in the final input chunk.
     pub leftover: &'a [u8],
 }
@@ -138,6 +114,7 @@ impl ClientOpening {
     /// # Errors
     ///
     /// Returns [`PreparationError::Config`] for a request that cannot be sent
+    /// or [`PreparationError::Allocation`] if the head cannot be buffered,
     /// and [`PreparationError::Setup`] if masking entropy is unavailable.
     pub fn new(
         handshake: ClientHandshake,
@@ -155,7 +132,7 @@ impl ClientOpening {
     pub fn with_entropy(
         template: &ClientOptions,
         destination: Destination<'_>,
-        source: Arc<dyn EntropySource>,
+        source: straumr_base::entropy::SharedEntropy,
     ) -> Result<Self, PreparationError> {
         Self::numbered(template, destination, source, ConnectionId::next())
     }
@@ -168,7 +145,7 @@ impl ClientOpening {
     pub fn numbered(
         template: &ClientOptions,
         destination: Destination<'_>,
-        source: Arc<dyn EntropySource>,
+        source: straumr_base::entropy::SharedEntropy,
         id: ConnectionId,
     ) -> Result<Self, PreparationError> {
         // Nothing is drawn for a request that cannot be sent.
@@ -187,7 +164,10 @@ impl ClientOpening {
         let mut request = Zeroizing::default();
         handshake
             .write_request(destination, &mut request)
-            .map_err(PreparationError::Config)?;
+            .map_err(|error| match error {
+                crate::opening::HeadError::Config(e) => PreparationError::Config(e),
+                crate::opening::HeadError::Allocation(e) => PreparationError::Allocation(e),
+            })?;
         let connection = connect(&handshake).map_err(PreparationError::Setup)?;
         Ok(Self {
             handshake,
@@ -223,11 +203,6 @@ impl ClientOpening {
         };
         match answer {
             OpeningResponse::Opened { protocol } => {
-                let protocol = protocol
-                    .map(crate::memory::copy_text)
-                    .transpose()
-                    .map_err(|_| ResponseRejected::AllocationFailed)?
-                    .map(SelectedProtocol);
                 Ok(Fed::Done(Opened {
                     connection: self.connection,
                     protocol,

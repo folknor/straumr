@@ -1,22 +1,28 @@
 //! A second judgement of a path of certificates, written from RFC 5280 section 6 and without
 //! the state that the verifier carries down the path: every question is asked of a whole path.
 //!
-//! It takes from straumr-tls that a certificate can be read, the list of its extensions, its
-//! names, serial number, dates and key, and whether one signature verifies. The values of the
-//! extensions are read again here, so that a wrong reading shows as well.
+//! PKI supplies admission, the public key and single-signature verification.
+//! For admitted certificates read TBSCertificate again, sharing only the DER
+//! primitives and calendar arithmetic. A second reading that fails is a
+//! disagreement. Key identifiers are hints, never a filter on issuer paths.
 //!
 //! Where the RFC leaves a choice, or the verifier is stricter on purpose in a way that is not
 //! worth writing twice, the answer is [`Verdict::Open`].
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use straumr_base::{
+    calendar::{CivilDate, Month, TimeOfDay},
+    time::UnixSecond,
+};
+
 use straumr_crypto::{
-    der::{Oid, Reader, integer_magnitude, tag},
+    der::{Oid, OidBuf, Reader, integer_magnitude, tag},
     keys::AnyPublicKey,
 };
 use straumr_pki::{
     signature_registry::{SignaturePolicy, Use},
-    x509::{Certificate, Extension, Time, oid},
+    x509::{Certificate, Time, oid},
 };
 
 /// With the leaf there are ten certificates below the anchor at most.
@@ -151,7 +157,92 @@ fn count(body: &[u8]) -> usize {
 
 type Policy = Vec<u8>;
 
+struct Extension {
+    oid: OidBuf,
+    critical: bool,
+    value: Vec<u8>,
+}
+
+// RFC 5280 section 4.1.2.5. Two digits span 1950 through 2049.
+fn date((kind, bytes): (u8, &[u8])) -> UnixSecond {
+    let digits = bytes.strip_suffix(b"Z").unwrap();
+    assert!(digits.iter().all(u8::is_ascii_digit));
+    let pair = |p: &[u8]| (p[0] - b'0') * 10 + p[1] - b'0';
+    let (year, rest) = match kind {
+        tag::UTC_TIME => {
+            let y = i64::from(pair(digits));
+            (if y < 50 { 2000 + y } else { 1900 + y }, &digits[2..])
+        }
+        tag::GENERALIZED_TIME => (
+            i64::from(pair(digits)) * 100 + i64::from(pair(&digits[2..])),
+            &digits[4..],
+        ),
+        _ => panic!("expected a certificate time"),
+    };
+    let [month, day, hour, minute, second] = rest.as_chunks::<2>().0 else {
+        panic!("expected five pairs")
+    };
+    assert_eq!(rest.len(), 10);
+    let date = CivilDate::new(year, Month::new(pair(month)).unwrap(), pair(day)).unwrap();
+    date.at(TimeOfDay::new(pair(hour), pair(minute), pair(second)).unwrap())
+        .unwrap()
+}
+
+fn extensions(tbs: &mut Reader<'_>) -> Vec<Extension> {
+    // Optional issuer and subject unique identifiers, in that order.
+    for id in [tag::context_primitive::<1>(), tag::context_primitive::<2>()] {
+        if tbs.peek_tag() == Some(id) {
+            let _id = tbs.read_tlv(id).unwrap();
+        }
+    }
+    if tbs.is_empty() {
+        return Vec::new();
+    }
+    let encoded = tbs.read_tlv(tag::context::<3>()).unwrap();
+    assert!(tbs.is_empty());
+    let mut list = Reader::only_sequence(encoded).unwrap();
+    let mut found = Vec::new();
+    while !list.is_empty() {
+        straumr_fuzz_engine::turn();
+        let mut ext = list.read_sequence().unwrap();
+        let oid = ext.read_oid().unwrap().into();
+        let critical = ext.peek_tag() == Some(tag::BOOLEAN) && ext.read_boolean().unwrap();
+        let value = ext.read_octet_string().unwrap().to_vec();
+        assert!(ext.is_empty());
+        found.push(Extension {
+            oid,
+            critical,
+            value,
+        });
+    }
+    found
+}
+
+#[test]
+fn dates_and_optional_fields() {
+    assert_eq!(date((tag::UTC_TIME, b"700101000000Z")), UnixSecond::EPOCH);
+    for (short, long) in [
+        (b"491231235959Z", b"20491231235959Z"),
+        (b"500101000000Z", b"19500101000000Z"),
+    ] {
+        assert_eq!(
+            date((tag::UTC_TIME, short)),
+            date((tag::GENERALIZED_TIME, long))
+        );
+    }
+    let mut fields = Reader::new(&[
+        0x81, 2, 0, 1, 0x82, 2, 0, 2, 0xa3, 10, 0x30, 8, 0x30, 6, 6, 1, 42, 4, 1, 7,
+    ]);
+    let list = extensions(&mut fields);
+    assert_eq!(list.len(), 1);
+    assert!(!list[0].critical);
+    assert_eq!(list[0].oid.as_oid().body(), [42]);
+    assert_eq!(list[0].value, [7]);
+}
+
 pub struct Read {
+    positive: bool,
+    valid: std::ops::RangeInclusive<UnixSecond>,
     der: Vec<u8>,
     cert: Certificate,
     issuer: Vec<u8>,
@@ -182,19 +273,31 @@ pub struct Read {
 impl Read {
     pub fn new(der: &[u8]) -> Option<Self> {
         let cert = Certificate::from_der((der).to_vec()).ok()?;
-        let [(_, data), ..] = inside(der)[..] else {
-            panic!("a certificate has fields");
+        let mut tbs = Reader::only_sequence(der).unwrap().read_sequence().unwrap();
+        let old = if tbs.peek_tag() == Some(tag::context::<0>()) {
+            let version = tbs.read_tlv(tag::context::<0>()).unwrap();
+            Reader::new(version).read_integer_body().unwrap() != [2]
+        } else {
+            true
         };
-        // [0] with the version is missing in the first, and has 1 in the second.
-        let old = !matches!(elements(data)[0], (t, [.., 2]) if t == tag::context::<0>());
-        let issuer = cert.issuer().to_der().to_vec();
-        let subject = cert.subject().to_der().to_vec();
+        let serial = tbs.read_integer_body().unwrap();
+        let positive = serial[0] & 128 == 0 && serial.iter().any(|b| *b != 0);
+        let _algorithm = tbs.read_sequence().unwrap();
+        let issuer = tbs.read_element().unwrap().encoded().to_vec();
+        let mut validity = tbs.read_sequence().unwrap();
+        let first = date(validity.read_element().unwrap().parts());
+        let last = date(validity.read_element().unwrap().parts());
+        assert!(validity.is_empty());
+        let subject = tbs.read_element().unwrap().encoded().to_vec();
+        let _spki = tbs.read_sequence().unwrap();
         let mut read = Self {
+            positive,
+            valid: first..=last,
             der: der.to_vec(),
             self_issued: issuer == subject,
             issuer,
             subject,
-            extensions: cert.extensions(),
+            extensions: Vec::new(),
             ca: false,
             path_len: None,
             old,
@@ -212,8 +315,9 @@ impl Read {
             key: cert.decoded_key().clone(),
             cert,
         };
-        for extension in read.extensions.clone() {
+        for extension in extensions(&mut tbs) {
             read.take(&extension);
+            read.extensions.push(extension);
         }
         Some(read)
     }
@@ -338,16 +442,12 @@ impl Read {
 
     /// What is asked of every certificate that the peer sends.
     fn sound(&self, usage: Use, now: &Time) -> Verdict {
-        let positive = self.cert.serial_number().is_positive();
-        let valid = self.cert.validity();
-        let now = now.unix_second();
-        let current =
-            valid.not_before().unix_second() <= now && now <= valid.not_after().unix_second();
+        let current = self.valid.contains(&now.unix_second());
         let admitted = SignaturePolicy::modern()
             .admit_key(usage, &self.key)
             .is_ok();
         let common = matches!(self.key, AnyPublicKey::Ecdsa(_) | AnyPublicKey::Rsa(_));
-        Verdict::of(positive && current && admitted).unless(!common)
+        Verdict::of(self.positive && current && admitted).unless(!common)
     }
 
     /// The names that a constraint above is held against, with the subject and with its

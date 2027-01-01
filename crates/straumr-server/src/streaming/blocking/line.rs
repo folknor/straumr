@@ -30,8 +30,10 @@ impl h2::Stay for Line<'_> {
             return Poll::Ready(());
         }
         self.wire.cell.wait(Ask::Duplex {
-            input: self.input,
-            room: self.room,
+            interest: super::Interest::Duplex {
+                input: self.input,
+                room: self.room,
+            },
             retry: self.retry,
 
             wake: end,
@@ -143,8 +145,10 @@ impl h2::Stay for Ashore<'_> {
             return Poll::Ready(());
         }
         self.cell.wait(Ask::Duplex {
-            input: false,
-            room: false,
+            interest: super::Interest::Duplex {
+                input: false,
+                room: false,
+            },
             retry: false,
 
             wake: end,
@@ -180,8 +184,10 @@ fn interrupted_operations_ask_for_time_without_socket_readiness() {
             cell.take(),
             Some(Ask::Duplex {
                 retry: true,
-                input: false,
-                room: false,
+                interest: super::Interest::Duplex {
+                    input: false,
+                    room: false
+                },
                 moved: false,
                 ..
             })
@@ -212,7 +218,7 @@ fn interrupted_operations_ask_for_time_without_socket_readiness() {
         cell.take(),
         Some(Ask::Duplex {
             retry: false,
-            room: true,
+            interest: super::Interest::Duplex { room: true, .. },
             ..
         })
     ));

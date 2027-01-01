@@ -153,9 +153,10 @@ fn end_of(error: &BodyError) -> End {
         error.format() == Format::Body(straumr_server::BodyFormat::Multipart)
     };
     match error {
-        BodyError::TooLarge | BodyError::MultipartLimit { .. } => End::TooLarge,
+        BodyError::Receive(straumr_server::ReceiveError::TooLarge)
+        | BodyError::MultipartLimit { .. } => End::TooLarge,
         BodyError::Content(error) if own(error) && error.is_malformed() => End::Malformed,
-        BodyError::Peer(_) => End::Upload,
+        BodyError::Receive(straumr_server::ReceiveError::Peer(_)) => End::Upload,
         other => panic!("{other:?}"),
     }
 }

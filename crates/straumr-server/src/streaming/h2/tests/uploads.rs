@@ -147,7 +147,7 @@ fn a_failed_upload_cannot_park_a_new_reader() {
     mail.stir();
     assert!(matches!(
         body.poll_feed(&mut cx, &mut [0], ReadMode::Async),
-        Poll::Ready(Err(BodyError::Peer(crate::HttpRule::OverLimit(over)))) if over.limit() == crate::LimitKind::Body
+        Poll::Ready(Err(BodyError::Receive(crate::ReceiveError::Peer(crate::HttpRule::OverLimit(over))))) if over.limit() == crate::LimitKind::Body
     ));
     assert!(!mail.look().wanted);
 }
@@ -188,7 +188,9 @@ fn an_upload_must_make_progress_before_its_deadline() {
         } else {
             assert!(matches!(
                 read,
-                Poll::Ready(Err(BodyError::Timeout(crate::UploadLimit::Progress)))
+                Poll::Ready(Err(BodyError::Receive(crate::ReceiveError::Timeout(
+                    crate::UploadLimit::Progress
+                ))))
             ));
         }
     }
@@ -278,7 +280,7 @@ fn h2_a_reader_hears_of_a_failure_of_tls() {
     let failed = over.result.unwrap_err();
     let class = straumr_tls::model::TlsFailure::RecordAuthentication;
     assert_eq!(failed.cause, crate::FailureCause::Tls(class));
-    let Some(BodyError::Io(lost)) = mail.state.failure() else {
+    let Some(BodyError::Receive(crate::ReceiveError::Io(lost))) = mail.state.failure() else {
         panic!("{:?}", mail.state.failure());
     };
     for error in [&failed.into_error(), &**lost] {
@@ -327,7 +329,9 @@ fn h2_an_unread_upload_is_lost_with_its_connection() {
         // The driver is dropped in the middle.
         drop(conn);
         let reason = match mail.state.failure() {
-            Some(BodyError::Io(error)) => crate::time::cancelled(error),
+            Some(BodyError::Receive(crate::ReceiveError::Io(error))) => {
+                crate::time::cancelled(error)
+            }
             None => None,
             other => panic!("{other:?}"),
         };
@@ -382,7 +386,10 @@ fn h2_what_is_left_of_a_whole_upload_stays_if_there_is_room() {
         for rest in [&data[before..], &[]] {
             let read = body.poll_feed(&mut cx, &mut out, ReadMode::Async);
             if gone {
-                assert!(matches!(read, Poll::Ready(Err(BodyError::Io(_)))));
+                assert!(matches!(
+                    read,
+                    Poll::Ready(Err(BodyError::Receive(crate::ReceiveError::Io(_))))
+                ));
             } else {
                 assert!(matches!(read, Poll::Ready(Ok(n)) if out[..n] == *rest));
             }

@@ -74,7 +74,7 @@ for policy defaults, limits and the treatment of revocation evidence.
 
 Licensed under `(MIT OR Apache-2.0) AND MPL-2.0`. The code is dual-licensed
 under MIT OR Apache-2.0; the embedded ICANN Public Suffix List data
-(`src/pki/public_suffix_list.rs`) is MPL-2.0 and ships in the published
+(`src/ident/public_suffix_list.rs`) is MPL-2.0 and ships in the published
 package even when the `public-suffix` feature is disabled.
 
 See [NOTICE](NOTICE) and `LICENSES/` for provenance and licences.

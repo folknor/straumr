@@ -112,7 +112,9 @@ pub const DEFAULT_RETAINED_CALLS: usize = 64;
 
 // Without a setting.
 
-/// Bytes per block for web upload progress and response buffering.
+/// Bytes of progress per timeout interval.
+pub const PROGRESS_BYTES: usize = 16 * 1024;
+/// Bytes per response block.
 pub const BLOCK: usize = 16 * 1024;
 /// Socket reads one disconnect probe may spend on a peer that keeps sending.
 pub(crate) const PROBE_READS: usize = 16;
@@ -149,7 +151,21 @@ pub(crate) mod streaming {
     /// nothing that could be measured, and with none those of HTTP/2 lost several percent.
     pub(crate) const DEFAULT_IDLE_BUFFER_BYTES: usize = 1024;
     pub(crate) const DEFAULT_UPLOAD_TIMEOUT: Duration = Duration::from_secs(30);
-    pub(crate) const DEFAULT_UPLOAD_YIELD_EVERY: usize = 128;
+    // HTTP/1 counts parser steps in the relay, successful asynchronous reads
+    // in the threaded server. HTTP/2 yields after ROUNDS connection turns.
+    pub(crate) const UPLOAD_EVENTS: usize = 128;
+    pub(crate) const UPLOAD_READS: usize = 128;
+    pub(crate) const UPLOAD_PACKET: usize = 16 * 1024;
+    pub(crate) const COLLECTION_READ: usize = 16 * 1024;
+    pub(crate) const READ_AHEAD: usize = 16 * 1024;
+    pub(crate) const OUTBOX_MIN: usize = super::BLOCK;
+    pub(crate) const WORKER_BLOCK: usize = super::BLOCK;
+    #[cfg(feature = "tokio")]
+    pub(crate) const SSE_PIPE: usize = 16 * 1024;
+    #[cfg(feature = "h2")]
+    pub(crate) const H2_READ: usize = 16 * 1024;
+    #[cfg(feature = "files")]
+    pub(crate) const HASH_READ: usize = 16 * 1024;
     pub(crate) const DEFAULT_SILENCE: Duration = Duration::from_secs(60);
     pub(crate) const DEFAULT_HEARTBEAT: Duration = Duration::from_secs(15);
 
@@ -263,7 +279,7 @@ pub(crate) mod application {
     pub(crate) const SPARE_CHARGE: usize = 32 * 1024;
     /// Bytes that one read takes of a form.
     #[cfg(feature = "multipart")]
-    pub(crate) const FORM_READ: usize = super::BLOCK;
+    pub(crate) const FORM_READ: usize = 16 * 1024;
     /// Bytes of a form that are searched for a boundary at a time.
     #[cfg(feature = "multipart")]
     pub(crate) const SEARCHED: usize = 64;

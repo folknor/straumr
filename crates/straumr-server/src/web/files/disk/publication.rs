@@ -42,7 +42,7 @@ impl Publication {
             // publications have the revision path above for constant-time tags.
             Self::Local => {
                 let mut digest = Sha256::new();
-                let mut block = [0; crate::tuning::BLOCK];
+                let mut block = [0; crate::tuning::streaming::HASH_READ];
                 loop {
                     match source.read(&mut block) {
                         Ok(0) => break,
@@ -92,13 +92,25 @@ fn only_local_publication_requires_modification_time() {
     let attempt = Attempt {
         tail_bytes: 1,
         representation: ContentCoding::Br,
-        component: 1,
+        component: std::num::NonZeroUsize::MIN,
     };
     for kind in [io::ErrorKind::Unsupported, io::ErrorKind::PermissionDenied] {
         let e = Publication::Local
             .modified(|| Err(kind.into()), attempt)
             .unwrap_err();
         assert_eq!(e.kind(), kind);
+        assert_eq!(
+            e.get_ref()
+                .unwrap()
+                .downcast_ref::<super::FileError>()
+                .unwrap()
+                .step,
+            super::FileStep::Component {
+                index: attempt.component,
+                representation: attempt.representation,
+                operation: FileOperation::Modified
+            }
+        );
     }
     assert_eq!(
         Publication::Release(Revision(1))

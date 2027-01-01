@@ -14,8 +14,8 @@ use straumr_pki::x509::{Certificate, Time, Validity};
 use straumr_server::model::{ServerIdentityStage as Stage, ServerSecurity, ServerTransport};
 use straumr_server::telemetry::Event;
 use straumr_server::{
-    BodyError, BodyLimit, ConnectionId, FinalStatus, ListenerEvent, ListenerId, ListenerTransport,
-    Method, Response, Security,
+    BodyLimit, ConnectionId, FinalStatus, ListenerEvent, ListenerId, ListenerTransport, Method,
+    ReceiveError, Response, Security,
     blocking::{self, Decision},
     tls::{Acceptor, Identity, straumr_tls::tls::ServerConfig},
     web::{self, App, runtime},
@@ -230,7 +230,7 @@ straumr_test_support::isolated_test!(
 );
 
 fn run_a_channel_that_is_full_is_told_to_the_diagnostics() {
-    type Answer = Decision<fn(Result<Vec<u8>, BodyError>) -> Response>;
+    type Answer = Decision<fn(Result<Vec<u8>, ReceiveError>) -> Response>;
     let _capture = process_events::listen();
     let config = blocking::Config::default();
     let server = blocking::Server::bind("127.0.0.1:0", config).unwrap();

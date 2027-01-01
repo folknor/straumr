@@ -3,13 +3,15 @@
 //! append takes an [`Allowance`], which says how many bytes were authorized, and gets a writer
 //! that refuses one more. That a buffer has room, from an earlier use or a caller, allows nothing.
 //!
-//! A buffer that grows moves, and the old one is wiped. So mutable access stops at the slice.
+//! When an owned secret buffer moves, the old one is wiped. A caller's Vec
+//! retains its ordinary relocation behaviour. Configuration builders and
+//! structured HTTP responses allocate outside these buffer operations.
 //! Running out of memory is an error here and not an abort.
 
 use core::ops::{Deref, DerefMut, Range};
 use straumr_base::wipe::Zeroizing;
 
-/// The allocation for a copy of an already validated value failed.
+/// Storage for a copy or an opening head could not be allocated.
 /// The original value and connection are unchanged.
 ///
 /// ```compile_fail
@@ -280,15 +282,6 @@ pub(crate) fn try_append(
         left: bytes,
     });
     Ok(())
-}
-
-/// As [`try_append`], for a caller's own head. Without memory for it this aborts, as the `Vec` would.
-pub(crate) fn append(out: &mut Vec<u8>, bytes: usize, write: impl FnOnce(&mut Grant<'_>)) {
-    out.reserve_exact(bytes);
-    write(&mut Grant {
-        bytes: out,
-        left: bytes,
-    });
 }
 
 /// The first `entries` of `items`.

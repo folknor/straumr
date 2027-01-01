@@ -261,7 +261,7 @@ fn the_same_leaf_keeps_the_source_of_its_verdict() {
     }
 
     let cert = Certificate::rsa_server_cert(
-        &crate::test_util::rsa_test_key_a(),
+        &straumr_test_crypto::rsa_test_key_a(),
         &DistinguishedName::common_name(LOOPBACK),
         &crate::test_dates::validity(),
         LOOPBACK,

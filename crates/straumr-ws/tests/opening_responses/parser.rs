@@ -167,7 +167,11 @@ fn client_opening_consumes_deltas_and_transfers_the_connection() {
         .with_protocols(&["chat"])
         .unwrap();
     let mut reply = INTERIM.to_vec();
-    policy.check(&request).unwrap().write_response(&mut reply);
+    policy
+        .check(&request)
+        .unwrap()
+        .write_response(&mut reply)
+        .unwrap();
     for byte in &reply[..reply.len() - 1] {
         opening = more(opening.feed(std::slice::from_ref(byte)).unwrap());
     }

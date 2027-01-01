@@ -13,6 +13,8 @@ use crate::opening::{ConfigError, fields, head};
 pub enum PreparationError {
     /// Invalid local handshake options.
     Config(ConfigError),
+    /// The opening request could not be buffered.
+    Allocation(crate::memory::AllocationFailed),
     /// A nonce or initial masking keys could not be obtained.
     Setup(EntropyError),
 }
@@ -21,6 +23,7 @@ impl fmt::Display for PreparationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Config(_) => "the handshake cannot be sent as configured",
+            Self::Allocation(_) => "could not buffer the opening request",
             Self::Setup(_) => "could not obtain randomness for WebSocket setup",
         })
     }
@@ -34,6 +37,7 @@ where
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Config(e) => Some(e),
+            Self::Allocation(e) => Some(e),
             Self::Setup(e) => Some(e),
         }
     }

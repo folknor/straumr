@@ -22,7 +22,7 @@ import ci_doctest_runner as runner
 import ci_required_tests as required
 import fuzz_runner as fuzz
 import notes_entries as notes
-from check_vectors import crypto, mldsa_pin_errors
+from check_vectors import crypto, mldsa_pin_errors, shared_pem_errors
 import vectors
 
 
@@ -36,6 +36,20 @@ def scratch():
 
 
 class Checks(unittest.TestCase):
+    def test_shared_keys_have_readers_in_crypto(self):
+        first = 'pub const RSA_2048: &str =\n    include_str!("../../straumr-crypto/testdata/a.pem");'
+        reader = "straumr_test_support::pem::RSA_2048"
+        self.assertEqual(list(shared_pem_errors(reader, first)), [])
+        for source, declarations in [
+            (reader + "_B", first),
+            ("pem::RSA_2048", first),
+            ("", first),
+            (reader, first.replace("pub const", "static")),
+            (reader + " " + reader + "_B", first + "\n" + first.replace("2048", "2048_B")),
+        ]:
+            with self.subTest(source=source, declarations=declarations):
+                self.assertTrue(list(shared_pem_errors(source, declarations)))
+
     def test_mldsa_pins_are_bound_to_filenames(self):
         sample, full = "a" * 64, "b" * 64
         expected = {"mldsa/sample.bin": sample, "mldsa/full.bin": full}
@@ -609,16 +623,16 @@ class Checks(unittest.TestCase):
 
     def test_coverage_builds(self):
         self.assertEqual(list(workspace.fuzz_errors()), [])
-        for key in ("project", "target-dir", "rustflags", "profile", "overflow-checks"):
-            for both in (False, True):
+        for directory in (None, *fuzz.packages(fuzz.ROOT).values()):
+            for key in ("project", "target-dir", "rustflags", "profile", "overflow-checks"):
                 def load(path):
                     config = workspace.read(path)
-                    if both or "fuzz-ws" not in path.parts:
+                    if directory is None or directory in path.parts or path == fuzz.ROOT / "Cargo.toml":
                         for table in (config, config.get("build", {}), config.get("bin", {}),
                                       *config.get("target", {}).values(), config.get("profile", {}).get("fuzz", {})):
                             table.pop(key, None)
                     return config
-                with self.subTest(key=key, both=both):
+                with self.subTest(key=key, directory=directory):
                     self.assertTrue(list(workspace.fuzz_errors(load)))
 
     def test_stage_contract(self):
@@ -827,6 +841,13 @@ class Checks(unittest.TestCase):
             (["tls-tests-keep-errors"], drops),
             (["tls-peer-share-owner"], shares),
             (["tls-no-test-switches", "pki-no-test-switches"], switches),
+            (["test-macro-imports"], [
+                ("#[cfg_attr(test, macro_use(vec))]", 1),
+                ("#[cfg_attr(\n all(test, unix),\n macro_use)]", 1),
+                ("#[cfg(test)]\n#[macro_use(vec)]\nextern crate std as test_macros;", 0),
+                ("#[cfg_attr(test, derive(Default))]", 0),
+                ("#![cfg_attr(test, deny(clippy::print_stdout))]", 0),
+            ]),
             (["keep-lints-in-test-builds"], [
                 ("#![cfg_attr(\n    not(test),\n    deny(clippy::panic)\n)]", 1),
                 ("#[cfg_attr(test, allow(clippy::unwrap_used))]", 1),
@@ -898,7 +919,11 @@ class Checks(unittest.TestCase):
             (["clock-owner", "test-clock-owner"], [("impl Clock for LocalClock {", 1)]),
             (["test-hex-owner"], [("fn unhex(s: &str) -> Vec<u8> {", 1)]),
             (["test-validity-owner"], [("Validity::new(Time::utc(2024, 1, 1, 0, 0, 0), Time::utc(2030, 1, 1, 0, 0, 0))", 1)]),
-            (["test-rsa-key-owner"], [('include_bytes!("rsa2048_test_a.pem")', 1)]),
+            (["test-pem-owner"], [('include_bytes!("rsa2048_test_a.pem")', 1),
+                                  ('crypto_data!("rsa2048_composite_factor.pem")', 1),
+                                  ('"rsa512_selfsigned_cert.pem"', 0)]),
+            (["crypto-source-owner"], [('#[path = "../../straumr-crypto/src/test_util.rs"]', 1),
+                                       ('use straumr_test_crypto::drbg;', 0)]),
             (["server-test-harness-owner"], [("struct Running {", 1)]),
             (["no-included-code"], [('include!("generated.rs");', 1)]),
             (["base64-owner"], [('b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"', 1)]),
@@ -1199,7 +1224,7 @@ class Checks(unittest.TestCase):
                 ('#[cfg(feature = "pac")]', 0), ("bytes.windows(2)", 0), ("Origin::Windows", 0),
             ]),
             (["pki-layer-documents"], [
-                ("use crate::pki::profile::CaRole;", 1), ("use super::issue::Profile;", 1),
+                ("use crate::pki::profile::CertRole;", 1), ("use super::issue::Profile;", 1),
                 ("fn hash(&self) -> crate::CertSha256 {", 1), ("use crate::{x509::Error, pki};", 1),
                 ("crate::system::Backend::Platform", 1), ("use crate::refusal::CertificateError;", 1),
                 ("use crate::x509::Error;", 0), ("use crate::signature_registry::Use;", 0),
@@ -1303,7 +1328,39 @@ class Checks(unittest.TestCase):
             child.kill.assert_called_once()
             child.wait.assert_called_with(timeout=runner.CLEANUP)
 
+    def test_fuzz_package_discovery(self):
+        with tempfile.TemporaryDirectory(dir=scratch()) as folder, patch.object(workspace, "ROOT", Path(folder)):
+            root = Path(folder)
+            def member(name):
+                path = root / "devtools" / name
+                path.mkdir(parents=True)
+                return {"manifest_path": str(path / "Cargo.toml"), "targets": [{"kind": ["bin"]}],
+                        "dependencies": [{"kind": None, "name": "straumr-fuzz-engine"}]}
+            packages = {"a": member("fuzz"), "b": member("fuzz-extra")}
+            (root / "devtools/fuzz/milestones.txt").touch()
+            self.assertTrue(list(workspace.fuzz_members(packages)))
+            (root / "devtools/fuzz-extra/milestones.txt").touch()
+            self.assertEqual(fuzz.packages(root), {"general": "fuzz", "extra": "fuzz-extra"})
+            self.assertEqual(list(workspace.fuzz_members(packages)), [])
+            packages["b"]["targets"][0]["kind"] = ["lib"]
+            self.assertTrue(list(workspace.fuzz_members(packages)))
+            member("fuzz-general")
+            (root / "devtools/fuzz-general/milestones.txt").touch()
+            with self.assertRaises(ValueError):
+                fuzz.packages(root)
+
+    def test_fuzz_cpu_override(self):
+        with patch.object(fuzz, "targets") as listing:
+            for level in ("", "portable", "host"):
+                with patch.dict(fuzz.os.environ, STRAUMR_TEST_CPU=level):
+                    for args in (["run", "--all"], ["run", "x", "--again"], ["minimise", "x"]):
+                        with self.assertRaisesRegex(SystemExit, "STRAUMR_TEST_CPU"):
+                            fuzz.main(["general", *args])
+            listing.assert_not_called()
+
+    @patch.dict(fuzz.os.environ)
     def test_fuzz_short_validates_before_launch(self):
+        fuzz.os.environ.pop("STRAUMR_TEST_CPU", None)
         with patch.object(fuzz, "targets", return_value=(["x"], 120)) as listing, \
                 patch.object(subprocess, "run") as launch, patch.object(fuzz, "fuzz", return_value=("passed", "ok")) as timed, \
                 redirect_stderr(StringIO()), redirect_stdout(StringIO()):
@@ -1359,7 +1416,8 @@ class Checks(unittest.TestCase):
     def test_fuzz_sources(self):
         for directory, inside, outside in [
             ("devtools/fuzz", {"crates/straumr-tls", "crates/straumr-pki", "crates/straumr-base", "crates/straumr-http-core", "devtools/fuzz-engine",
-                               "crates/straumr-test-http1", "crates/straumr-sftp"},
+                               "crates/straumr-test-http1", "crates/straumr-test-crypto", "crates/straumr-test-support",
+                               "crates/straumr-crypto", "crates/straumr-sftp"},
              {"crates/straumr-ws", "devtools/fuzz-ws", "crates/straumr-test-ws"}),
             ("devtools/fuzz-ws", {"crates/straumr-ws", "crates/straumr-http", "devtools/fuzz-engine",
                                   "crates/straumr-test-ws"},
@@ -1380,7 +1438,8 @@ class Checks(unittest.TestCase):
         site = re.compile(r"^\s*#\[path\s*=\s*([^\]]*)\]|\binclude(?:_str|_bytes)?!\(\s*((?:[^()]|\([^()]*\))*?)\s*\)", re.MULTILINE)
         macro = re.compile(r'crypto_data!\("([^"]+)"\)')
         outside = 0
-        for directory in ("devtools/fuzz", "devtools/fuzz-ws"):
+        for name in fuzz.packages(fuzz.ROOT).values():
+            directory = f"devtools/{name}"
             paths = fuzz.sources(fuzz.ROOT / directory)
             tracked = set(fuzz.git("ls-files", "--cached", "--others", "--exclude-standard", "--", *paths).stdout.splitlines())
             own = [path for path in paths if path.startswith(("devtools/", "crates/straumr-test-http1", "crates/straumr-test-ws"))]
@@ -1433,7 +1492,9 @@ class Checks(unittest.TestCase):
                 patch.dict(fuzz.os.environ, GIT_CONFIG_GLOBAL=fuzz.os.devnull, GIT_CONFIG_NOSYSTEM="1"), \
                 redirect_stdout(StringIO()) as printed:
             root = Path(name)
+            fuzz.os.environ.pop("STRAUMR_TEST_CPU", None)
             files = {
+                "devtools/fuzz/milestones.txt": "",
                 "Cargo.toml": '[workspace.dependencies]\nparser = { package = "original", path = "parser" }\nlate = { path = "late" }\n',
                 "devtools/fuzz/Cargo.toml": "[package]\nname = 'app'\n[dependencies]\nparser.workspace = true\n",
                 "parser/Cargo.toml": "", "parser/lib.rs": "one", "other.rs": "one",

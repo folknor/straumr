@@ -247,7 +247,9 @@ impl Mail {
             inner.pace.watch(false, now);
             if end.passed(now).unwrap_or(true) {
                 drop(inner);
-                let _told = self.state.fail(BodyError::Timeout(limit));
+                let _told = self
+                    .state
+                    .fail(BodyError::Receive(crate::ReceiveError::Timeout(limit)));
                 self.stir();
                 return false;
             }
@@ -566,7 +568,9 @@ impl Mail {
         let (end, limit) = self.read_deadline(&inner.pace);
         if end.passed(now).unwrap_or(true) {
             drop(inner);
-            return Poll::Ready(Err(self.state.fail(BodyError::Timeout(limit))));
+            return Poll::Ready(Err(self
+                .state
+                .fail(BodyError::Receive(crate::ReceiveError::Timeout(limit)))));
         }
         inner.give_up = end;
         let waited = inner.reader.replace(waker);
@@ -661,11 +665,18 @@ mod tests {
             body.enter(BodyLimit(0)).unwrap();
             assert!(mail.deliver(&[1; BLOCK], false));
             for _ in 0..2 {
-                let error = block_on(body.read(&mut [0])).unwrap_err();
+                let error = block_on(body.read(&mut [0], crate::streaming::body::ReadMode::Async))
+                    .unwrap_err();
                 if expired {
-                    assert!(matches!(error, BodyError::Timeout(UploadLimit::Total)));
+                    assert!(matches!(
+                        error,
+                        BodyError::Receive(crate::ReceiveError::Timeout(UploadLimit::Total))
+                    ));
                 } else {
-                    assert!(matches!(error, BodyError::TooLarge));
+                    assert!(matches!(
+                        error,
+                        BodyError::Receive(crate::ReceiveError::TooLarge)
+                    ));
                 }
             }
             let look = mail.look();

@@ -89,6 +89,7 @@ pub(crate) fn mask_from_bit(bit: u64) -> Mask {
 }
 
 /// Expand the low bit of a double-width word.
+#[cfg(any(test, target_arch = "x86_64"))]
 #[inline(always)]
 pub(crate) fn mask_from_bit_u128(bit: u128) -> Mask {
     mask_from_bit(bit as u64)

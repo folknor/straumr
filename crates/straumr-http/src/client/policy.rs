@@ -308,6 +308,7 @@ mod tests {
             #[cfg(feature = "h2")]
             Kind::Reset(h2::ErrorCode::REFUSED_STREAM),
             Kind::Local(LocalKind::Task),
+            Kind::Local(LocalKind::Tls),
         ];
         for silent in [true, false] {
             for unprocessed in [true, false] {

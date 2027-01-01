@@ -169,16 +169,15 @@ pub use engine::{
 pub use opening::client::{
     Challenge, ClientHandshake, ClientOpening, ClientOptions, ClientRequest, NotOpened, Opened,
     OpeningResponse, PreparationError, Refusal, ResponseRejected, ResponseRejectionKind,
-    SelectedProtocol,
 };
 pub use opening::server::{
-    AcceptPolicy, Accepted, Decision, Endpoint, Negotiated, OriginPolicy, RequestRefusal,
-    Requested, ResponseFields, ServerHandshake, ServerOpening, Upgrade, WrongUpgradeState,
-    write_refusal,
+    AcceptPolicy, Accepted, Decision, Endpoint, Negotiated, OriginPolicy, RefusalHead,
+    RequestRefusal, Requested, ResponseFields, ServerHandshake, ServerOpening, Upgrade,
+    WrongUpgradeState,
 };
 pub use opening::{
-    AcceptKey, ConfigError, Destination, Fed, HeaderFault, SubprotocolFault, UrlError, WsUrl,
-    accept_key,
+    AcceptKey, ConfigError, Destination, Fed, HeadError, HeaderFault, Subprotocol,
+    SubprotocolFault, UrlError, WsUrl, accept_key,
 };
 
 #[cfg(feature = "dial")]

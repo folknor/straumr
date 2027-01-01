@@ -97,10 +97,15 @@ mod tests {
     #[test]
     fn a_certificate_needs_the_scheme_of_the_key_that_signed_it() {
         use straumr_crypto::algorithm_oid;
+        use straumr_crypto::rsa::ModulusSizes;
         use straumr_crypto::rsa::PssParams;
         use straumr_pki::x509::SignatureAlgorithmIdentifier as Algorithm;
-        let rsa = AnyPublicKey::Rsa(rsa_key_of(2048));
-        let pss = AnyPublicKey::RsaPss(rsa_key_of(2048), PssRestriction::Unrestricted);
+        use straumr_test_crypto::rsa_key_of;
+        let rsa = AnyPublicKey::Rsa(rsa_key_of(2048, ModulusSizes::DEFAULT));
+        let pss = AnyPublicKey::RsaPss(
+            rsa_key_of(2048, ModulusSizes::DEFAULT),
+            PssRestriction::Unrestricted,
+        );
         let names = |algorithm: &Algorithm, issuer: Option<&AnyPublicKey>| {
             let names = tls12_names(algorithm, issuer);
             names.map(|names| names.iter().map(|s| s.codepoint()).collect::<Vec<_>>())
@@ -124,16 +129,5 @@ mod tests {
             20,
         );
         assert_eq!(names(&Algorithm::rsa_pss(params), Some(&rsa)), None);
-    }
-
-    fn rsa_key_of(bits: usize) -> straumr_crypto::rsa::RsaPublicKey {
-        let mut n = alloc::vec![0u8; bits.div_ceil(8)];
-        n[0] = 1 << ((bits - 1) % 8);
-        *n.last_mut().unwrap() |= 1;
-        straumr_crypto::rsa::RsaPublicKey::try_new(
-            straumr_crypto::rsa::BoxedUint::from_be_bytes(&n),
-            straumr_crypto::rsa::BoxedUint::from_be_bytes(&[1, 0, 1]),
-        )
-        .unwrap()
     }
 }

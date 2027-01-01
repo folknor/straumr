@@ -292,7 +292,7 @@ fn shares_are_an_ordered_subset_of_supported_groups() {
 /// A share for `group` that is a valid public key. The hybrid's ML-KEM half is
 /// one of a client's own.
 fn valid_share(group: GroupCode) -> (GroupCode, Vec<u8>) {
-    let mut rng = crate::test_util::drbg(b"valid-share", b"nonce");
+    let mut rng = straumr_test_crypto::drbg(b"valid-share", b"nonce");
     let mut point = |curve| {
         EcdsaPrivateKey::try_generate(curve, &mut rng)
             .unwrap()

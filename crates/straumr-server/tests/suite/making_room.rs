@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 use straumr_server::{
-    Admission, BodyError, BodyLimit, FinalStatus, ListenerEvent, Method, Response, ServerStats,
+    Admission, BodyLimit, FinalStatus, ListenerEvent, Method, ReceiveError, Response, ServerStats,
     TransportConfig,
     blocking::{self, Decision},
     tls::{Acceptor, Identity},
@@ -34,21 +34,13 @@ const LAST: &[u8] = b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n
 const PART: &[u8] = b"GET / HTTP/1.1\r\nHo";
 const REST: &[u8] = b"st: localhost\r\nConnection: close\r\n\r\n";
 
-type Answer = Decision<fn(Result<Vec<u8>, BodyError>) -> Response>;
+type Answer = Decision<fn(Result<Vec<u8>, ReceiveError>) -> Response>;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Kind {
-    Blocking,
-    Threads,
-    Tokio,
-}
-const ALL: [Kind; 3] = [Kind::Blocking, Kind::Threads, Kind::Tokio];
+use crate::drivers::Listener as Kind;
 
 /// Run every combination at once, each with a server of its own.
 fn everywhere(test: impl Fn(Kind, bool) + Sync) {
-    let all = ALL
-        .into_iter()
-        .flat_map(|kind| [(kind, false), (kind, true)]);
+    let all = crate::drivers::transports(Kind::ALL);
     support::everywhere(all, |(kind, tls)| test(kind, tls));
 }
 
@@ -119,7 +111,7 @@ fn start_with(
     );
     let stats;
     let running = match kind {
-        Kind::Blocking => {
+        Kind::CallbackServer => {
             let mut config = blocking::Config {
                 exchange: straumr_server::ExchangeConfig {
                     keep_alive: true,
@@ -148,7 +140,7 @@ fn start_with(
             };
             Running::on_thread(addr, stop, serve).any()
         }
-        Kind::Threads => {
+        Kind::WebServer => {
             let server = web::blocking::Server::new(app);
             let mut server = match acceptor {
                 Some(acceptor) => server.tls(listener, acceptor),
@@ -160,7 +152,7 @@ fn start_with(
             stats = server.shutdown_handle().stats();
             Running::serving(addr, server).any()
         }
-        Kind::Tokio => {
+        Kind::TokioServer => {
             let mut server = runtime::Server::new(app).with_events(tx);
             server.admission = admission;
             set(&mut server.config.transport);
@@ -564,7 +556,7 @@ fn a_stop_that_is_noticed_late_is_no_failure() {
         let hour = Duration::from_secs(3600);
         if stopped { hour } else { Duration::ZERO }
     });
-    for kind in ALL {
+    for &kind in Kind::ALL {
         for tls in [false, true] {
             for total in [
                 straumr_base::time::Timeout::Off,
@@ -585,7 +577,7 @@ fn a_stop_that_is_noticed_late_is_no_failure() {
                     .unwrap();
                 answered(&mut *watch);
                 let watched = WATCHED.lock().unwrap().is_some();
-                assert_eq!(watched, kind != Kind::Blocking);
+                assert_eq!(watched, kind != Kind::CallbackServer);
                 let starts: [&[u8]; 4] = [b"", b"\r\n", PART, b"PRI * HTTP/2.0\r\n"];
                 let mut clients: Vec<_> = starts
                     .into_iter()

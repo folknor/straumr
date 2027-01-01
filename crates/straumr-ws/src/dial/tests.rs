@@ -112,10 +112,10 @@ fn a_dialled_stream_that_calls_its_end_a_timeout_is_not_out_of_time() {
 
     let mut cx = Context::from_waker(std::task::Waker::noop());
     for kind in [TimedOut, WouldBlock, BrokenPipe] {
-        use crate::driver::port::{Input, Polled, Port};
+        use crate::driver::port::{Input, PolledPort, Port};
         use crate::driver::{Output, OutputOp, ReadFeedback};
         let mut io: Box<dyn Duplex> = Box::new(Says(Some(kind)));
-        let mut port = Polled {
+        let mut port = PolledPort {
             stream: &mut &mut io,
             cx: &mut cx,
         };

@@ -296,7 +296,7 @@ impl AsyncRead for Line {
                 }
                 let (request, _) = ServerHandshake::from_head(&self.head).unwrap().unwrap();
                 let accepted = AcceptPolicy::new().check(&request).unwrap();
-                accepted.write_response(&mut self.reply);
+                accepted.write_response(&mut self.reply).unwrap();
                 if self.then == Then::OpensLate {
                     self.clock.slip(DIAL_TIME);
                 }

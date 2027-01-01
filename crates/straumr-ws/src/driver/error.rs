@@ -79,6 +79,8 @@ pub enum Error {
     Response(ResponseRejected),
     /// Invalid local handshake options.
     Config(ConfigError),
+    /// The opening request could not be buffered.
+    Allocation(crate::memory::AllocationFailed),
     /// The server sent a final HTTP response declining the upgrade.
     Refused(Refusal),
     /// The connection is closed, or closing after this end's Close: nothing
@@ -263,6 +265,7 @@ impl From<PreparationError> for Error {
     fn from(error: PreparationError) -> Self {
         match error {
             PreparationError::Config(e) => Self::Config(e),
+            PreparationError::Allocation(e) => Self::Allocation(e),
             PreparationError::Setup(e) => Self::Setup(e),
         }
     }
@@ -312,6 +315,7 @@ impl fmt::Debug for Error {
             Self::Request(e) => f.debug_tuple("Request").field(e).finish(),
             Self::Response(e) => f.debug_tuple("Response").field(e).finish(),
             Self::Config(e) => f.debug_tuple("Config").field(e).finish(),
+            Self::Allocation(e) => f.debug_tuple("Allocation").field(e).finish(),
             Self::Refused(e) => f.debug_tuple("Refused").field(e).finish(),
             Self::Runtime => f.write_str("Runtime"),
             Self::Closed => f.write_str("Closed"),
@@ -361,6 +365,7 @@ impl fmt::Display for Error {
             Self::Request(_) => f.write_str("the opening request was refused"),
             Self::Response(e) => f.write_str(e.summary()),
             Self::Config(_) => f.write_str("the handshake cannot be sent as configured"),
+            Self::Allocation(_) => f.write_str("could not buffer the opening request"),
             Self::Refused(r) => core::fmt::Display::fmt(r, f),
             Self::Runtime => f.write_str("a Tokio runtime with timers is required"),
             Self::Closed => f.write_str("the connection is closed"),
@@ -382,6 +387,7 @@ where
             Self::Request(e) => Some(e),
             Self::Response(e) => Some(e),
             Self::Config(e) => Some(e),
+            Self::Allocation(e) => Some(e),
             Self::Runtime | Self::Closed | Self::Refused(_) => None,
         }
     }

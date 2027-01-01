@@ -2,8 +2,22 @@
 //! alone reads, writes, keeps the time and decides what is sent next. The work on
 //! each request runs beside it, see [`job`], and the two talk through a
 //! [`mail`].
+mod input;
+use input::Input;
+#[cfg(test)]
+use input::READ_INTO;
+mod settings;
+use crate::time::Step;
+use settings::ENGINE;
+pub use settings::Http2;
+mod link;
+#[cfg(feature = "tokio")]
+pub(super) use link::Shared;
+pub(crate) use link::Start;
+pub(super) use link::{Link, Operation, Stay};
 mod job;
 mod mail;
+mod schedule;
 mod stream;
 
 #[cfg(test)]
@@ -14,12 +28,15 @@ use super::{
     request::Delivery,
 };
 #[cfg(test)]
+use crate::BLOCK;
+#[cfg(test)]
 use crate::BodyFraming;
 use crate::time::{Budget, Halt, Transfer};
+use crate::tuning::streaming::H2_READ;
 use crate::tuning::streaming::{OUTPUT, ROUNDS};
 use crate::{
     BodyError, Cancelled, Http2Error, HttpRule, InvalidLimit, Phase,
-    exchange::{BLOCK, HeadFailure},
+    exchange::HeadFailure,
     failure::{Failed, departed},
     goodbye::Goodbye,
     pace::Pace,
@@ -47,282 +64,7 @@ use straumr_http_core::{
         frame::StreamId,
     },
 };
-use stream::{Outlived, Request, Retention, Running, SendFailure, Sent, Stream};
-
-/// How the server speaks HTTP/2: to the clients of a TLS listener that ask for
-/// it, on TLS 1.3 alone, and with [`prior_knowledge`](Self::prior_knowledge) to
-/// others. The same application serves both versions. What is different:
-///
-/// - A request says its scheme, which need not be that of this connection:
-///   see [`Request::http2_scheme`](crate::web::Request::http2_scheme).
-/// - A connection carries many requests at a time, as many as
-///   [`max_concurrent_streams`](Self::try_max_concurrent_streams). Work that goes on although its client has
-///   cancelled it counts too: that of a request which
-///   [`on_disconnect`](Config::on_disconnect) lets go on, and synchronous code,
-///   which cannot be interrupted. A task of your own counts from when it calls
-///   such code, so there can be more for a while. On Tokio listeners each request
-///   has a task of its own. Synchronous handlers and body sources get a thread of their own on every
-///   server, under [`App::max_workers`](crate::web::App::max_workers): the connection has at most one.
-/// - A handler can go on reading the request body after it has answered, for as
-///   long as the reply is being sent. The connection's window is shared by all its
-///   requests, so whoever keeps a body without reading it holds up the others.
-///   Drop it instead. One that waits for its place in a
-///   [`Handler::limited`](crate::web::Handler::limited) does not.
-/// - There are no upgrades. A 101, and a 2xx to `CONNECT`, gives a 500 with
-///   [`HandoffRefused`](crate::HandoffRefused).
-/// - [`Response::close`](crate::Response::close) and an error that would end an
-///   HTTP/1.1 connection end the one request.
-///
-/// The head of a request is presented as one of HTTP/1.1, whose version it has as
-/// well, with the authority as its `host`.
-#[derive(Clone, Copy, Debug)]
-pub struct Http2 {
-    engine: crate::h2::conn::Config,
-    /// Also speak HTTP/2 with a client that begins with that, without having
-    /// asked. This is for connections in cleartext, those of `Opening::cleartext` among them.
-    /// Where there was a TLS handshake, whoever made it, that decides.
-    ///
-    /// Off by default. To turn it on is to vouch for whoever is at the other end,
-    /// a proxy for one: HTTP/2 asks more of a TLS connection than HTTP/1.1 does,
-    /// and nobody checks that here.
-    pub prior_knowledge: bool,
-}
-
-/// What the engine starts from: the server releases upload bytes itself, does not
-/// offer extended CONNECT and bounds queued output.
-const ENGINE: crate::h2::conn::Config = {
-    let config = crate::h2::conn::Config::new()
-        .auto_release(false)
-        .connect_protocol(false)
-        .window_growth(crate::h2::conn::WindowGrowth::FIXED);
-    match config.try_max_output(OUTPUT) {
-        Ok(config) => config,
-        Err(_) => panic!("a usable output limit"),
-    }
-};
-
-impl Default for Http2 {
-    fn default() -> Self {
-        Self {
-            engine: ENGINE,
-            prior_knowledge: false,
-        }
-    }
-}
-
-impl Http2 {
-    /// Set [prior knowledge](Self::prior_knowledge) on cleartext connections.
-    #[must_use]
-    pub const fn with_prior_knowledge(mut self, on: bool) -> Self {
-        self.prior_knowledge = on;
-        self
-    }
-
-    /// The engine settings used with the given [request limits](crate::ExchangeConfig::limits).
-    /// The server releases upload bytes itself, does not offer extended
-    /// CONNECT and bounds queued output.
-    /// The engine computes dependent defaults after all settings are applied.
-    pub const fn limits(&self, message_limits: crate::Limits) -> crate::h2::conn::Config {
-        self.engine.message_limits(message_limits)
-    }
-
-    /// Let the [`stream_window`](Self::try_stream_window) and
-    /// [`connection_window`](Self::try_connection_window) of a connection grow with what
-    /// it can carry, up to 16 MiB (default off). They are where it starts then. See
-    /// [`Connection::poll_at`](crate::h2::conn::Connection::poll_at) for how, and
-    /// for the memory that an upload can take up.
-    #[must_use]
-    pub const fn adaptive_window(mut self, on: bool) -> Self {
-        use crate::h2::conn::WindowGrowth;
-        self.engine = self.engine.window_growth(if on {
-            WindowGrowth::DEFAULT
-        } else {
-            WindowGrowth::FIXED
-        });
-        self
-    }
-
-    /// Set [`max_concurrent_streams`](crate::h2::conn::Config::try_max_concurrent_streams).
-    pub const fn try_max_concurrent_streams(mut self, n: u32) -> Result<Self, InvalidLimit> {
-        match self.engine.try_max_concurrent_streams(n) {
-            Ok(engine) => {
-                self.engine = engine;
-                Ok(self)
-            }
-            Err(error) => Err(error),
-        }
-    }
-
-    /// Set [`stream_window`](crate::h2::conn::Config::try_stream_window).
-    pub const fn try_stream_window(mut self, n: u32) -> Result<Self, InvalidLimit> {
-        match self.engine.try_stream_window(n) {
-            Ok(engine) => {
-                self.engine = engine;
-                Ok(self)
-            }
-            Err(error) => Err(error),
-        }
-    }
-
-    /// Set [`connection_window`](crate::h2::conn::Config::try_connection_window).
-    pub const fn try_connection_window(mut self, n: u32) -> Result<Self, InvalidLimit> {
-        match self.engine.try_connection_window(n) {
-            Ok(engine) => {
-                self.engine = engine;
-                Ok(self)
-            }
-            Err(error) => Err(error),
-        }
-    }
-
-    /// Set [`max_frame_size`](crate::h2::conn::Config::try_max_frame_size).
-    pub const fn try_max_frame_size(mut self, n: u32) -> Result<Self, InvalidLimit> {
-        match self.engine.try_max_frame_size(n) {
-            Ok(engine) => {
-                self.engine = engine;
-                Ok(self)
-            }
-            Err(error) => Err(error),
-        }
-    }
-
-    /// Set [`header_table_size`](crate::h2::conn::Config::try_header_table_size).
-    pub const fn try_header_table_size(mut self, n: u32) -> Result<Self, InvalidLimit> {
-        match self.engine.try_header_table_size(n) {
-            Ok(engine) => {
-                self.engine = engine;
-                Ok(self)
-            }
-            Err(error) => Err(error),
-        }
-    }
-
-    /// Set [`max_header_list_size`](crate::h2::conn::Config::try_max_header_list_size).
-    pub const fn try_max_header_list_size(mut self, n: u32) -> Result<Self, InvalidLimit> {
-        match self.engine.try_max_header_list_size(n) {
-            Ok(engine) => {
-                self.engine = engine;
-                Ok(self)
-            }
-            Err(error) => Err(error),
-        }
-    }
-
-    /// Set [`max_header_block`](crate::h2::conn::Config::try_max_header_block).
-    pub const fn try_max_header_block(mut self, n: u32) -> Result<Self, InvalidLimit> {
-        match self.engine.try_max_header_block(n) {
-            Ok(engine) => {
-                self.engine = engine;
-                Ok(self)
-            }
-            Err(error) => Err(error),
-        }
-    }
-
-    /// Set [`max_continuations`](crate::h2::conn::Config::max_continuations).
-    #[must_use]
-    pub const fn max_continuations(mut self, n: u32) -> Self {
-        self.engine = self.engine.max_continuations(n);
-        self
-    }
-
-    /// Set [`encoder_table_size`](crate::h2::conn::Config::try_encoder_table_size).
-    pub const fn try_encoder_table_size(mut self, n: u32) -> Result<Self, InvalidLimit> {
-        match self.engine.try_encoder_table_size(n) {
-            Ok(engine) => {
-                self.engine = engine;
-                Ok(self)
-            }
-            Err(error) => Err(error),
-        }
-    }
-
-    /// Set [`reset_budget`](crate::h2::conn::Config::reset_budget).
-    #[must_use]
-    pub const fn reset_budget(mut self, burst: u32, per_response: u32) -> Self {
-        self.engine = self.engine.reset_budget(burst, per_response);
-        self
-    }
-
-    /// Set [`control_budget`](crate::h2::conn::Config::control_budget).
-    #[must_use]
-    pub const fn control_budget(mut self, burst: u32, per_work: u32) -> Self {
-        self.engine = self.engine.control_budget(burst, per_work);
-        self
-    }
-
-    /// Set [`max_unread_answers`](crate::h2::conn::Config::try_max_unread_answers).
-    pub const fn try_max_unread_answers(mut self, n: u32) -> Result<Self, InvalidLimit> {
-        match self.engine.try_max_unread_answers(n) {
-            Ok(engine) => {
-                self.engine = engine;
-                Ok(self)
-            }
-            Err(error) => Err(error),
-        }
-    }
-}
-
-/// The wakes that still matter after the socket has been released.
-pub(super) trait Stay {
-    /// There is nothing to do until whatever was not ready is, or until `end`.
-    /// Ready at that time, or some time before it. Asked only for a wait that begins then.
-    fn poll_wait(&mut self, cx: &mut Context<'_>, end: Deadline) -> Poll<()>;
-    /// The server stops. Not asked again after that.
-    fn poll_stop(&mut self, cx: &mut Context<'_>) -> Poll<()>;
-}
-use crate::time::Step;
-pub(super) type Operation<T> = Poll<Transfer<Step<T>>>;
-/// The connection as something to poll, while it has its socket.
-pub(super) trait Link: Stay {
-    type Wire: Wire;
-    /// What there is without the socket.
-    type Left: Stay;
-    fn wire(&mut self) -> &mut Self::Wire;
-    /// A turn begins. Whatever was not ready is tried again in it, or is not wanted any more.
-    fn begin(&mut self) {}
-    /// Zero is the end of the peer's input.
-    fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Operation<usize>;
-    /// Called again with the same bytes, and maybe more behind them.
-    fn poll_write(&mut self, cx: &mut Context<'_>, data: &[u8]) -> Operation<usize>;
-    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Operation<()>;
-    /// Whether all that was flushed has left for the client, by what the transport can tell.
-    fn has_left(&self) -> bool {
-        true
-    }
-    /// The connection has to make room. This is not asked
-    /// again once the eviction is known.
-    fn poll_evicted(&mut self, cx: &mut Context<'_>) -> Poll<()>;
-    /// Let go of the socket.
-    fn release(self) -> Self::Left;
-    /// If requests are to run as tasks of their own.
-    #[cfg(feature = "tokio")]
-    fn shared(&self) -> Option<Shared> {
-        None
-    }
-}
-
-/// What the tasks of requests have from their server.
-#[cfg(feature = "tokio")]
-#[derive(Clone)]
-pub(super) struct Shared {
-    pub app: Arc<dyn Service>,
-    /// The server waits until nobody has this any more.
-    pub alive: async_channel::Sender<()>,
-}
-
-/// What the driver knows as HTTP/2 begins.
-pub(crate) struct Start<'a> {
-    pub terms: crate::streaming::quiet::Terms,
-    pub app: &'a dyn Service,
-    pub cfg: Config,
-    pub info: &'a ContextInfo,
-    pub threads: &'a Threads,
-    /// What has been read already.
-    pub input: Vec<u8>,
-    /// Since when the client can send its first request.
-    pub since: straumr_base::time::Reading,
-}
+use stream::{Continue, Outlived, Request, Retention, Running, SendFailure, Sent, Stream};
 
 /// Serve the connection to its end, which includes the goodbye.
 ///
@@ -398,73 +140,28 @@ enum Turn<T> {
     Over(T),
 }
 
-/// A nonempty queue linked through each stream's next pointer.
-#[derive(Clone, Copy)]
-struct Queue {
-    first: StreamId,
-    last: StreamId,
+// EOF, a stop and an eviction may overlap, even after the engine starts
+// draining. Only the final result and its delivery are mutually exclusive.
+enum Ending {
+    Open,
+    Clean,
+    Failed(Failed),
+    Told,
 }
-thread_local! {
-    /// The block that input is read into. All connections of a thread share it: each has it only
-    /// while it takes in what it has read. One that waits with input that its engine has no
-    /// room for keeps it, and the next makes another.
-    static READ_INTO: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
-}
-
-/// What was read, until the engine has taken it.
-#[derive(Default)]
-struct Input {
-    /// Empty if there is no input and no read under way.
-    block: Vec<u8>,
-    /// What is left lies between these two.
-    at: usize,
-    end: usize,
-}
-impl From<Vec<u8>> for Input {
-    /// As long as it may be: the driver has read this before, by its own measure.
-    fn from(block: Vec<u8>) -> Self {
-        let end = block.len();
-        Self { block, at: 0, end }
+impl Ending {
+    fn open(&self) -> bool {
+        matches!(self, Self::Open)
     }
-}
-impl Input {
-    fn rest(&self) -> &[u8] {
-        &self.block[self.at..self.end]
-    }
-    fn is_empty(&self) -> bool {
-        self.at == self.end
-    }
-    fn take(&mut self, n: usize) {
-        self.at += n;
-    }
-    /// For one read, once nothing is left of the last. Say [how much](Self::came) that has given,
-    /// or [let go](Self::release) of it.
-    fn room(&mut self) -> &mut [u8] {
-        debug_assert!(self.is_empty());
-        if self.block.len() != BLOCK {
-            // There is none on a thread that ends.
-            self.block = READ_INTO.try_with(Cell::take).unwrap_or_default();
-            self.block.resize(BLOCK, 0);
+    fn result(&mut self) -> Result<(), Failed> {
+        if !matches!(self, Self::Failed(_)) {
+            return Ok(());
         }
-        &mut self.block
-    }
-    fn came(&mut self, n: usize) {
-        self.end = n;
-    }
-    /// Leave the block to the next connection of the thread, if there is nothing in it.
-    fn release(&mut self) {
-        if !self.is_empty() {
-            return;
-        }
-        let Self { mut block, end, .. } = std::mem::take(self);
-        if block.len() == BLOCK {
-            // No stream is to find in it what the client of another one has said.
-            block[..end].fill(0);
-            let _ending = READ_INTO.try_with(|shared| shared.set(block));
+        match std::mem::replace(self, Self::Told) {
+            Self::Failed(error) => Err(error),
+            _ => Ok(()),
         }
     }
 }
-
 struct Conn<'a> {
     terms: crate::streaming::quiet::Terms,
     app: &'a dyn Service,
@@ -517,10 +214,7 @@ struct Conn<'a> {
     /// It has to go once its last reply is read: for another peer, or since no
     /// request came in time. The wait for that is the short one.
     dismissed: bool,
-    /// Everything has been said once the output is out.
-    last: Option<Result<(), Failed>>,
-    /// The failure in there has been handed to the driver.
-    told: bool,
+    ending: Ending,
     /// Why this is dropped, if that is before its end.
     limits: crate::life::Limits,
 }
@@ -580,8 +274,7 @@ impl<'a> Conn<'a> {
             resumed: false,
             farewell: None,
             dismissed: false,
-            last: None,
-            told: false,
+            ending: Ending::Open,
             limits: life.limits().clone(),
         }
     }
@@ -633,7 +326,7 @@ impl<'a> Conn<'a> {
         let found = self.read(link, cx);
         // A read and its timer may become ready together. Check before
         // dispatch, while the previous field block is still identifiable.
-        if self.last.is_none() && !self.input.is_empty() {
+        if self.ending.open() && !self.input.is_empty() {
             let now = self.now();
             if self.head_deadline().passed(now).unwrap_or(true) {
                 self.head_timeout(link, cx, now);
@@ -641,7 +334,7 @@ impl<'a> Conn<'a> {
             }
         }
         let mut moved = !matches!(found, Found::Nothing);
-        if self.last.is_none() {
+        if self.ending.open() {
             // Nobody takes what is left of it after that.
             moved |= !self.input.is_empty();
             // First, since the end of one request makes room for the next.
@@ -659,7 +352,7 @@ impl<'a> Conn<'a> {
         // The end of the input or of the socket comes behind what was there to say, but ahead of
         // what the write has come to: it was there first.
         let wrote = self.write(link, cx);
-        let ended = self.last.is_some();
+        let ended = !self.ending.open();
         match found {
             Found::Nothing | Found::Moved => {}
             // It can end the connection, which the next turn tells.
@@ -680,11 +373,11 @@ impl<'a> Conn<'a> {
         let out = self.evicted || (self.engine.output().is_empty() && !self.engine.flush_pending());
         if ended && out {
             let excused = self.excused(link);
-            let result = self.last.take().unwrap_or(Ok(()));
+            let result = self.ending.result();
             // One that has done nothing wrong has had its time to read all
             // there was. What it still sends changes nothing.
             let result_failed = result.is_err();
-            let wrong = self.told || result_failed;
+            let wrong = matches!(self.ending, Ending::Told) || result_failed;
             let unread = !self.eof && !self.evicted && wrong;
             return Turn::Over(Over {
                 result,
@@ -737,7 +430,7 @@ impl<'a> Conn<'a> {
 
     /// Read once, if there is still anybody to read for. What was read before goes first.
     fn read<L: Link>(&mut self, link: &mut L, cx: &mut Context<'_>) -> Found {
-        if self.last.is_some() || self.eof || !self.input.is_empty() {
+        if !self.ending.open() || self.eof || !self.input.is_empty() {
             return Found::Nothing;
         }
         match link.poll_read(cx, self.input.room()) {
@@ -781,9 +474,9 @@ impl<'a> Conn<'a> {
             self.engine.release(number, look.taken);
             self.engine.discard(number, look.dropped);
             self.engine.set_parked(number, look.parked);
-            if look.wanted && std::mem::take(&mut stream.expects) {
+            if look.wanted && stream.interim == Continue::Expected {
                 // Use the same output budget and error reporting as final heads.
-                stream.continue_due = true;
+                stream.interim = Continue::Due;
             }
             stream.request.advance(&look);
             stream.refill();
@@ -892,12 +585,12 @@ impl<'a> Conn<'a> {
                     Event::GoAway { .. } | Event::Writable { .. } => {}
                     Event::Response { .. } | Event::Informational { .. } => {
                         return Err(Failed::internal(io::Error::other(
-                            "server received a response event",
+                            crate::DriverFault::UnexpectedResponse,
                         )));
                     }
                 }
             }
-            if self.last.is_some() || taken == 0 {
+            if !self.ending.open() || taken == 0 {
                 break;
             }
         }
@@ -983,7 +676,11 @@ impl<'a> Conn<'a> {
             (Claim::Kept, Ok((head, scheme))) => {
                 let framing = head.view().body_size();
                 let mut known = self.track(reply_to, framing, priority, complete);
-                known.expects = head.view().expects_continue();
+                known.interim = if head.view().expects_continue() {
+                    Continue::Expected
+                } else {
+                    Continue::None
+                };
                 let mail = Arc::clone(&known.request.mail);
                 let state = Arc::clone(&mail.state);
                 let body = if framing == straumr_http_core::BodySize::Empty {
@@ -1052,8 +749,7 @@ impl<'a> Conn<'a> {
             },
             reply_to,
             complete,
-            expects: false,
-            continue_due: false,
+            interim: Continue::None,
             urgency: priority.urgency,
             head: None,
             block: Vec::new(),
@@ -1177,15 +873,15 @@ impl<'a> Conn<'a> {
             self.whose.failure(Phase::Head, cut);
         }
         let policy = self.cfg.on_disconnect;
-        if policy.watches(super::drive::WorkPhase::Handler) {
+        if policy.watches(super::config::WorkPhase::Handler) {
             let result = if self.streams.is_empty() {
                 Ok(())
             } else {
-                Err(super::drive::gone())
+                Err(super::caller::gone())
             };
             return self.finish(result);
         }
-        let watch = policy.watches(super::drive::WorkPhase::Source);
+        let watch = policy.watches(super::config::WorkPhase::Source);
         let mut waiting = Vec::new();
         for (&number, stream) in &self.streams {
             // Response includes buffered replies too. Only a source that
@@ -1195,7 +891,7 @@ impl<'a> Conn<'a> {
             } else if !stream.complete {
                 // EOF is not END_STREAM. The engine still has the upload open,
                 // so the reply must finish it with the usual NO_ERROR reset.
-                let cut = BodyError::Peer(HttpRule::UnexpectedEof);
+                let cut = BodyError::Receive(crate::ReceiveError::Peer(HttpRule::UnexpectedEof));
                 let _told = stream.request.mail.state.fail(cut);
                 stream.request.mail.stir();
             }
@@ -1203,137 +899,6 @@ impl<'a> Conn<'a> {
         for number in waiting {
             self.give_up(number);
         }
-    }
-
-    /// Put into the output what fits, one block of each stream at a time. The
-    /// more urgent come first, and those of one urgency take turns.
-    /// The incremental preference does not change this rotation.
-    ///
-    /// All of them are looked at once. Until this returns, only sending something of a stream
-    /// can give it more to send: nothing is read meanwhile, and windows only shrink.
-    fn fill(&mut self) -> bool {
-        if self.engine.output_full() {
-            return false;
-        }
-        // For each urgency those above the last one that was served, and then the others.
-        let mut queues = [[None::<Queue>; 2]; Urgency::COUNT];
-        for (&number, stream) in self.streams.iter_mut().rev() {
-            if stream.is_ready(&self.engine) {
-                let urgency = stream.urgency.index();
-                let served = usize::from(Some(number) <= self.turns[urgency]);
-                let queue = &mut queues[urgency][served];
-                stream.next = queue.map(|q| q.first);
-                *queue = Some(Queue {
-                    first: number,
-                    last: queue.map_or(number, |q| q.last),
-                });
-            }
-        }
-        let mut any = false;
-        for (urgency, [above, others]) in queues.into_iter().enumerate() {
-            let mut queue = self.join(above, others);
-            while !self.engine.output_full()
-                && let Some(Queue {
-                    first: number,
-                    last,
-                }) = queue
-                && let Some(stream) = self.streams.get(&number)
-            {
-                queue = stream.next.map(|first| Queue { first, last });
-                // The others may have used up the window that they share.
-                if !stream.is_ready(&self.engine) {
-                    continue;
-                }
-                self.turns[urgency] = Some(number);
-                self.send(number);
-                any = true;
-                if let Some(stream) = self.streams.get_mut(&number)
-                    && stream.is_ready(&self.engine)
-                {
-                    stream.next = None;
-                    let alone = Queue {
-                        first: number,
-                        last: number,
-                    };
-                    queue = self.join(queue, Some(alone));
-                }
-            }
-        }
-        any
-    }
-    fn join(&mut self, front: Option<Queue>, back: Option<Queue>) -> Option<Queue> {
-        let (Some(front), Some(back)) = (front, back) else {
-            return front.or(back);
-        };
-        let last = self.streams.get_mut(&front.last)?;
-        last.next = Some(back.first);
-        Some(Queue {
-            first: front.first,
-            last: back.last,
-        })
-    }
-    fn send(&mut self, number: StreamId) {
-        let Entry::Occupied(mut entry) = self.streams.entry(number) else {
-            return;
-        };
-        let stream = entry.get_mut();
-        self.engine
-            .set_reply_timeout(number, stream.stall.timeout());
-        let before = stream.at;
-        let sent = stream.send(&mut self.engine);
-        self.starved.moved(stream.at - before);
-        let sent = sent.and_then(|sent| {
-            if sent == Sent::Ended {
-                // Nobody reads what is left of the request behind its reply.
-                self.engine.end_exchange(number)?;
-            }
-            Ok(sent)
-        });
-        let failure = match sent {
-            Ok(Sent::More) => return stream.refill(),
-            Ok(Sent::Ended) => None,
-            Err(failure) => Some(failure),
-        };
-        let mut retained = entry.remove().into_retained();
-        if let Some(failure) = failure {
-            if let SendFailure::Engine(error) = failure {
-                let failed = match error {
-                    SendError::SectionTooLarge { .. } => {
-                        Failed::application(io::Error::other(error))
-                    }
-                    SendError::OutputFull
-                    | SendError::UnknownStream
-                    | SendError::ResponseDue
-                    | SendError::AlreadyAnswered
-                    | SendError::TunnelTrailers
-                    | SendError::Ended
-                    | SendError::Upgrade
-                    | SendError::InterimEnd
-                    | SendError::WrongRequest
-                    | SendError::RefusalRequired
-                    | SendError::Field(..)
-                    | SendError::Control(_)
-                    | SendError::BodyForbidden
-                    | SendError::UnknownMethodBody
-                    | SendError::ContinueNeedsBody
-                    | SendError::LengthExceeded
-                    | SendError::PrematureEnd
-                    | SendError::Unfinished
-                    | SendError::Closed
-                    | SendError::Busy
-                    | SendError::GoingAway => Failed::internal(io::Error::other(error)),
-                };
-                let failed = retained.request.whose.break_off(failed);
-                retained.request.whose.upload_over();
-                self.whose
-                    .on_stream(number)
-                    .failure(Phase::Response, failed);
-                retained.halt();
-            }
-            self.engine.reset(number, ErrorCode::INTERNAL_ERROR);
-        }
-        retained.request.shut();
-        self.outlived.take(number, retained);
     }
 
     /// The longest time that a reply on its way allows, if there is one.
@@ -1466,7 +1031,7 @@ impl<'a> Conn<'a> {
             return Turn::Over(self.cut_off(link, Failed::from(slow)));
         }
         end = end.earlier(until).unwrap_or(Deadline::At(now));
-        if self.last.is_some() {
+        if !self.ending.open() {
             let excused = self.excused(link);
             link.wire().life().excuse(excused);
             return Turn::Wait(end);
@@ -1664,7 +1229,7 @@ impl<'a> Conn<'a> {
         };
         let mut retained = stream.into_retained();
         let failed = if self.eof {
-            super::drive::gone()
+            super::caller::gone()
         } else {
             Failed::from(Halt::Budget(Budget::Write))
         };
@@ -1745,27 +1310,24 @@ impl<'a> Conn<'a> {
     /// Nothing more is to come from here but what the engine has. Without a
     /// failure no request is open any more.
     fn finish(&mut self, result: Result<(), Failed>) {
-        if self.last.is_none() {
+        if self.ending.open() {
             let phase = self.phase();
             let result = result.map_err(|failed| self.lose(failed).during(phase));
             debug_assert!(self.streams.is_empty());
-            self.last = Some(result);
+            self.ending = match result {
+                Ok(()) => Ending::Clean,
+                Err(error) => Ending::Failed(error),
+            };
         }
     }
     /// Report what has ended the connection before anything else can, such as its
     /// time that runs out while the client takes no goodbye.
     fn tell<L: Link>(&mut self, link: &mut L) {
-        if self.told {
-            return;
-        }
-        match self.last.take() {
-            Some(Err(failed)) => {
-                self.told = true;
-                link.wire().life().settle(Some(failed));
-                self.last = Some(Ok(()));
-                link.wire().life().phase(Phase::Linger);
-            }
-            last => self.last = last,
+        if matches!(self.ending, Ending::Failed(_))
+            && let Ending::Failed(failed) = std::mem::replace(&mut self.ending, Ending::Told)
+        {
+            link.wire().life().settle(Some(failed));
+            link.wire().life().phase(Phase::Linger);
         }
     }
     /// Every open request ends over this, and whoever reads its body is told. It is
@@ -1810,9 +1372,9 @@ impl<'a> Conn<'a> {
             || (self.is_idle() && failed.is_deadline())
             || (self.parting() && failed.departure().is_some());
         let failed = self.lose(failed);
-        let result = match self.last.take() {
+        let result = match self.ending.result() {
             // It had ended already, and that there was no more to say is all.
-            Some(Err(first)) => Err(first),
+            Err(first) => Err(first),
             _ if excused => Ok(()),
             _ => Err(failed.during(phase)),
         };
@@ -1828,7 +1390,7 @@ impl<'a> Conn<'a> {
     /// gone by now has not failed, see [`goodbye`](crate::failure::goodbye). Other
     /// failures are told, which they are not once this is [`excused`](Self::excused).
     fn parting(&self) -> bool {
-        (self.last.is_some() || self.eof)
+        (!self.ending.open() || self.eof)
             && self.streams.is_empty()
             && self.engine.open_streams() == 0
             && !self.engine.reply_pending()
@@ -1837,14 +1399,15 @@ impl<'a> Conn<'a> {
     /// told to. That it does is no failure then. Nor is there another one once
     /// what has ended the connection was told.
     fn excused<L: Link>(&self, link: &mut L) -> bool {
-        self.told
+        matches!(self.ending, Ending::Told)
             || self.evicted
             || self.farewell.is_some()
             || (!self.busy_now()
                 && (self.draining || self.engine.is_done() || link.wire().life().woken()))
     }
 
-    /// Wait for the work that goes on without its client.
+    /// Wait for the work that goes on without its client. Keep this on the
+    /// connection so its Drop reports the same loss even during this wait.
     fn outlive<L: Stay>(
         &mut self,
         link: &mut L,

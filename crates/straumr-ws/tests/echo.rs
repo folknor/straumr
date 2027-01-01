@@ -87,9 +87,7 @@ fn echo_server(mut stream: Peer) -> Option<Got> {
     let (handshake, rest) = match read_head(&mut stream, ServerHandshake::from_head) {
         Ok(found) => found,
         Err(e) => {
-            let mut reply = Vec::new();
-            e.write_response(&mut reply);
-            drop(stream.write_all(&reply));
+            drop(stream.write_all(e.head().as_slice()));
             return None;
         }
     };
@@ -101,12 +99,11 @@ fn echo_server(mut stream: Peer) -> Option<Got> {
     let decision = match policy.check(&handshake) {
         Ok(decision) => decision,
         Err(refused) => {
-            refused.write_response(&mut response);
-            drop(stream.write_all(&response));
+            drop(stream.write_all(refused.head().as_slice()));
             return None;
         }
     };
-    decision.write_response(&mut response);
+    decision.write_response(&mut response).unwrap();
     stream.write_all(&response).ok()?;
 
     let mut conn = Connection::server();
@@ -149,7 +146,7 @@ fn connect(addr: SocketAddr, handshake: &ClientHandshake) -> (Peer, Connection, 
                 let straumr_ws::OpeningResponse::Opened { protocol } = answer else {
                     panic!("refused")
                 };
-                (protocol.map(str::to_string), n)
+                (protocol.as_deref().map(str::to_string), n)
             })
         })
     })

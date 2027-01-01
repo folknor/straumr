@@ -1,4 +1,4 @@
-//! The process may open nothing more, so the resolver of the system cannot ask about a name.
+//! How the resolver and the root loader report an exhausted descriptor table.
 //!
 //! The limit holds for the whole process, so the test runs in a child.
 #![cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -24,4 +24,28 @@ fn exercise() {
         }
         other => panic!("{other:?}"),
     }
+}
+
+#[cfg(any(feature = "native-roots", feature = "system-trust"))]
+straumr_test_support::isolated_test!(a_root_file_needs_a_descriptor_too, roots);
+
+#[cfg(any(feature = "native-roots", feature = "system-trust"))]
+fn roots() {
+    use straumr_dial::tls::{TlsSetupError, TlsSetupFault};
+    use straumr_pki::{RootCertStore, RootPlan};
+    let file = std::env::current_exe().unwrap();
+    let plan = RootPlan::with_overrides(Some(&file), Some(&[]));
+    let error = without_descriptors(|| plan.load(&mut RootCertStore::new())).unwrap_err();
+    let error = TlsSetupError::Roots(error.into());
+    assert_eq!(error.fault(), TlsSetupFault::Local);
+    assert_eq!(
+        straumr_dial::ConnectError::setup(error).kind(),
+        straumr_dial::ErrorKind::Local(straumr_dial::LocalKind::Tls)
+    );
+    let missing = RootPlan::with_overrides(Some(&file.join("missing")), Some(&[]));
+    let error = missing.load(&mut RootCertStore::new()).unwrap_err();
+    assert_eq!(
+        TlsSetupError::Roots(error.into()).fault(),
+        TlsSetupFault::Policy
+    );
 }

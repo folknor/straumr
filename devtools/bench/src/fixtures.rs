@@ -59,9 +59,6 @@ use crate::common::{Origin, Unit};
 use crate::manifest::{Expect, Issuers, Manifest};
 use std::fmt::Debug;
 use std::path::Path;
-#[path = "../../../crates/straumr-crypto/src/fixture_drbg.rs"]
-mod fixture_drbg;
-use fixture_drbg::FixtureDrbg;
 use straumr_crypto::SecretBytes;
 use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
 use straumr_crypto::hash::Sha256;
@@ -74,15 +71,13 @@ use straumr_pki::x509::{
     CertSigner, Certificate, DistinguishedName, Extension, GeneralName, KeyUsageBits, Time,
     Validity, extension, oid,
 };
+use straumr_test_crypto::FixtureDrbg;
 
 #[path = "generated/layout.rs"]
 mod layout;
 pub mod web;
 
-/// The crate's committed RSA test keys, the only RSA keys the fixtures use
-/// besides the `openssl`-made ones.
-const RSA_A: &str = include_str!("../../../crates/straumr-crypto/testdata/rsa2048_test_a.pem");
-const RSA_B: &str = include_str!("../../../crates/straumr-crypto/testdata/rsa2048_test_b.pem");
+use straumr_test_support::pem::{RSA_2048 as RSA_A, RSA_2048_B as RSA_B};
 
 /// The name every server leaf is for.
 const HOST: &str = "localhost";

@@ -16,12 +16,11 @@
 #![deny(unsafe_code)]
 #![cfg_attr(test, deny(clippy::print_stdout))]
 extern crate alloc;
-// Keep the built-in test attribute unambiguous for source scanners.
-#[cfg_attr(test, macro_use(vec, println))]
 extern crate std;
-// `test_util` names the crate as straumr-tls does, which compiles it too.
+// Keep the built-in test attribute unambiguous for source scanners.
 #[cfg(test)]
-extern crate self as straumr_crypto;
+#[macro_use(vec, println)]
+extern crate std as test_macros;
 pub mod algorithm_oid;
 #[cfg(straumr_bench)]
 pub mod bench;
@@ -111,8 +110,6 @@ mod secret_debug {
     }
 }
 
-#[cfg(test)]
-mod pss_fixture;
 #[cfg(test)]
 mod test_util;
 #[cfg(test)]

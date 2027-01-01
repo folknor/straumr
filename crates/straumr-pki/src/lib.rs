@@ -9,9 +9,11 @@
 #![no_std]
 #![deny(unsafe_code)]
 extern crate alloc;
-// Keep the built-in test attribute unambiguous for source scanners.
-#[cfg_attr(test, macro_use(vec, format))]
 extern crate std;
+// Keep the built-in test attribute unambiguous for source scanners.
+#[cfg(test)]
+#[macro_use(vec, format)]
+extern crate std as test_macros;
 
 // The modules are layers, each of which uses only those before it:
 //
@@ -29,13 +31,21 @@ extern crate std;
 // bytes of a signature, which nobody outside may put together. `OcspResponse::check_for_cert` and its kin
 // could not be methods any more.
 mod fingerprint;
+#[deny(
+    clippy::expect_used,
+    clippy::panic,
+    clippy::todo,
+    clippy::unimplemented,
+    clippy::unreachable,
+    clippy::unwrap_used
+)]
 mod ident;
 pub mod issue;
 #[doc(hidden)]
 pub mod local;
 pub mod model;
 // Peer input goes through the document readers, the registry and the verifier.
-// The three modules have the same panic lints, also in test builds (docs/lints.md).
+// These modules have the same panic lints, also in test builds (docs/lints.md).
 #[deny(
     clippy::expect_used,
     clippy::panic,
@@ -71,7 +81,7 @@ pub mod telemetry;
 pub mod x509;
 
 pub use fingerprint::{CertSha1, CertSha256, InvalidFingerprint, SpkiSha256};
-pub use ident::{DnsName, ReferenceName, ReferenceNameError};
+pub use ident::{DnsName, ReferenceName, ReferenceNameError, RegistrySuffix, registry_suffix};
 pub use model::{ChainIndex, ExtraRootIndex, IdentityIndex, OcspIndex, PlatformCode};
 pub use pki::ocsp::{OcspCheckError, OcspCheckOptions, OcspSigner, VerifiedStaple};
 pub use pki::{
@@ -79,7 +89,7 @@ pub use pki::{
     CertificateRejection, ChainRules, Checked, ClientPurpose, CrlInputIndex, CrlLimits,
     CrlRefreshError, CrlSkips, CrlStore, DistrustList, IssuerPolicy, Judgement, NameForm,
     OcspRefusal, PathLimit, PemCrls, PemCrlsError, PresentedEntry, RootCertStore, ServerPurpose,
-    StoreError, VerifiedPath, registry_suffix,
+    StoreError, VerifiedPath,
 };
 /// What straumr-tls asks for while a handshake is under way.
 #[doc(hidden)]
@@ -153,43 +163,52 @@ impl<'a> ExpectedName<'a> {
     }
 }
 
-/// Settings that cannot be used together, or evidence of one's own that nobody could use.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ConfigError {
-    /// The [`IssuerPolicy`] accepts P-256 issuers, and the signature policy permits no
-    /// signature by such a key.
-    IssuerConflict,
-    /// The CRL that a server is to staple cannot be used.
-    StapledCrl(x509::CrlError),
-    /// It has no `nextUpdate`, so it vouches for no certificate.
-    StapledCrlUndated,
-}
-impl core::fmt::Display for ConfigError {
+/// The issuer policy accepts P-256 issuers but the signature policy
+/// permits no signature by such a key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IssuerConflict;
+
+impl core::fmt::Display for IssuerConflict {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::IssuerConflict => f.write_str("issuer policy conflicts with signature policy"),
-            Self::StapledCrl(e) => e.fmt(f),
-            Self::StapledCrlUndated => f.write_str("stapled CRL has no nextUpdate"),
-        }
+        f.write_str("issuer policy conflicts with signature policy")
     }
 }
-impl core::error::Error for ConfigError
+
+impl core::error::Error for IssuerConflict
 where
     Self: Send + Sync + 'static,
 {
     straumr_base::quotes_nobody!();
 }
-impl straumr_base::QuotesNobody for ConfigError {}
+impl straumr_base::QuotesNobody for IssuerConflict {}
+
+/// Why a server cannot staple this CRL.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum StapledCrlError {
+    /// The CRL could not be admitted.
+    Invalid(x509::CrlError),
+    /// It has no `nextUpdate`, so it vouches for no certificate.
+    Undated,
+}
+impl core::fmt::Display for StapledCrlError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Invalid(e) => e.fmt(f),
+            Self::Undated => f.write_str("stapled CRL has no nextUpdate"),
+        }
+    }
+}
+impl core::error::Error for StapledCrlError
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for StapledCrlError {}
 
 #[cfg(test)]
 mod test_dates;
-// The same file as in straumr-crypto, over the public API alone.
-#[cfg(test)]
-#[path = "../../straumr-crypto/src/pss_fixture.rs"]
-mod pss_fixture;
-#[cfg(test)]
-#[path = "../../straumr-crypto/src/test_util.rs"]
-mod test_util;
 
 /// Compiles the examples of the README.
 #[cfg(doctest)]

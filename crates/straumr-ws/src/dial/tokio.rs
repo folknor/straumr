@@ -41,13 +41,7 @@ pub async fn dial(
     url: &str,
     handshake: &crate::opening::client::ClientOptions,
     dialer: &Dialer,
-) -> Result<
-    (
-        WebSocket<Stream>,
-        Option<crate::opening::client::SelectedProtocol>,
-    ),
-    DialFailure,
-> {
+) -> Result<(WebSocket<Stream>, Option<crate::opening::Subprotocol>), DialFailure> {
     let opened = dialer.open(url, handshake).await?;
     let clock = opened.clock;
     let stream = Stream {

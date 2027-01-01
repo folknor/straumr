@@ -108,7 +108,8 @@ fn test_interim_responses_precede_the_answer() {
             .unwrap()
             .check(&request)
             .unwrap()
-            .write_response(&mut reply);
+            .write_response(&mut reply)
+            .unwrap();
         // The first frame comes along with the head.
         reply.extend_from_slice(&[0x81, 2, b'h', b'i']);
         s.write_all(&reply).unwrap();

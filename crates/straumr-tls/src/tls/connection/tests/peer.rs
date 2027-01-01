@@ -22,13 +22,12 @@ use crate::tls::{
 };
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use straumr_base::entropy::EntropySource;
 use straumr_base::wipe::Zeroizing;
 
 /// The same bytes in every run for the same seed.
-pub(crate) fn seeded(seed: &[u8]) -> Arc<dyn EntropySource> {
+pub(crate) fn seeded(seed: &[u8]) -> straumr_base::entropy::SharedEntropy {
     use straumr_crypto::rng::RngCore;
-    let drbg = std::sync::Mutex::new(crate::test_util::drbg(seed, b"peer"));
+    let drbg = std::sync::Mutex::new(straumr_test_crypto::drbg(seed, b"peer"));
     straumr_base::entropy::entropy_source(move |dest| {
         let mut drbg = drbg.lock().unwrap();
         drbg.try_fill_bytes(dest).unwrap();

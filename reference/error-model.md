@@ -444,11 +444,18 @@ direct source of `VerifierUnavailable`. Every other `Worker` is a failure to get
 `straumr_dial::TlsFault` gives the same judgement to the proxy and to the client. Both worker
 faults are local, whatever the peer. So are the other failures that `tls::Error::class` calls
 local, including a verifier that could not check for a reason of its own. The peer still
-identifies the TLS stream in diagnostics. A closed write side, an earlier panic in the driver
-or a failed wait is local too. A bare I/O kind proves none of these.
+identifies the TLS stream in diagnostics. An earlier driver panic and a failed wait
+are local too. A bare I/O kind proves none of these. During connection setup a closed
+write side counts as local. During an HTTP exchange or a WebSocket upgrade the
+driver has yet to close its output. A TLS 1.2 peer's close_notify can force that
+output closed, so the driver reports transport loss. The ordinary replay rules
+apply to that loss. A local TLS failure cannot itself trigger replay.
 
-Before a dial, `TlsSetupError::fault` distinguishes the policy and its factory and root sources
-from failures of this host. Only a refusal from the queue for a root load establishes capacity.
+Before a dial, `TlsSetupError::fault` distinguishes failures of this host from policy
+and factory failures. A root load fails locally if its selected I/O cause reports
+resource exhaustion. Only that cause counts, which for an unusable store is the
+first read failure even if a later skip reports a shortage. Other root source
+failures belong to the policy. Only a refusal from the queue for a root load establishes capacity.
 An operating system error starting that worker can have the same I/O kind. A failure creating
 the session retains the intended peer and TLS error.
 A timeout can carry the same evidence without changing its kind.
@@ -626,7 +633,17 @@ blocks that password.
 The cause of a failure is decided at the operation and travels beside the error, with no
 conversion from `io::Error`, so that no `?` decides it. Going by the kind of an error would
 blame the client for the application's database. What a handler returns is the application's
-failure, unless it is directly the `BodyError` of the request.
+failure, unless it is directly the `BodyError` of the request. The callback
+response comes from `ReceiveError::response`. Web readers wrap the same
+failure in `BodyError::Receive`, retaining the underlying I/O error.
+In the web layer,
+`BodyError::response` adds the coding field on a 415 for an unsupported
+coding. The web layer retains the original I/O error
+and exposes its direct payload through `HandlerError::of` and
+`Reply::handler_error`. The decision in `Reply::outcome()` records the original answer,
+failure, timeout or refusal. A later refusal, a spoiled response and an upload
+failure can each accompany it. Reports keep handler, upload and response
+failures in that order.
 
 A driver that serves one connection returns what ended it as a `ConnectionError`. What goes
 wrong besides, and everything in a listener, goes to one `EventSink`. Its channel never waits
@@ -694,7 +711,7 @@ a hook. For the client the same is an error of the connection, since there the p
 That there is no room for a request is no failure, so it is never a `FailureCause`. Whoever
 finds that out, the workers, a `Concurrency` or the HTTP/2 connection, only says so in its result.
 In the web layer the 503 for it is made in one place (`From<Refusal> for Reply`), which keeps the reason on
-the reply. `Refusal::of` is the one that recognises it in an `io::Error`, and an upload that found no thread
+the reply. `Refusal::of` and the handler view share the direct payload check, and an upload that found no thread
 (`BodyError::NoThread`) is one too. `Next::run` tells the listener, before a layer can put something else in its place, and
 the driver does where a body has no worker by the time its head should go out. Both go by the state
 of the request that the driver has made (`Reports::claim_refusal`), so that a request is told
@@ -729,7 +746,7 @@ connection: it takes no more requests, finishes those it has and says so once
 
 Whatever ends a connection or a stream under a body that is still read is told to the
 reader as well, and it is the same error (`Failed::shared`). The exception is a fault of this
-server's own that has it lose track of the upload: the reader gets `BodyError::Invariant`. If that
+server's own that has it lose track of the upload: the reader gets `BodyError::Receive(ReceiveError::Invariant)`. If that
 fault ends the exchange, and no panic comes first, the listener hears of it as `Internal` and the
 workers of the reply get the underlying error. An HTTP/2 upload that had
 arrived in full has not failed then. If the work on its request goes on, the rest of it can

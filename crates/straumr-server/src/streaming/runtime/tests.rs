@@ -1521,7 +1521,7 @@ async fn cancellation_before_first_poll_retains_teardown_identity() {
             panic!("must not be polled");
         },
     );
-    tasks.running.abort_all();
+    tasks.abort_all();
     assert!(tasks.join_next().await);
     assert!(tasks.is_empty());
     assert!(matches!(
@@ -1590,7 +1590,7 @@ async fn local_listener_retirement_leaves_the_runtime_free() {
         let path = scratch.path().join("s.sock");
         let local = Local::bind(&path).await.unwrap();
         let retired = local.retired.clone();
-        let name = crate::streaming::local::lock_name(&path).unwrap();
+        let name = crate::local::lock_name(&path).unwrap();
         let lock = std::fs::OpenOptions::new().write(true).open(name).unwrap();
         lock.try_lock().unwrap();
         let mut serving = Box::pin(local.serve(Server::new(App::default()), async {}));

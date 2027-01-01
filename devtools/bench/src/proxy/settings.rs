@@ -244,10 +244,12 @@ pub fn run(
         .build();
     let target = Target::parse("http://far.example/").map_err(|e| e.to_string())?;
     let read = || -> Outcome {
-        let settings = resolver
+        let straumr_proxy::SettingsSnapshot::Present(settings) = resolver
             .settings()
             .map_err(|e| format!("reading the settings: {}", WithCauses(&e)))?
-            .ok_or("there are no settings")?;
+        else {
+            return Err("there are no settings".to_owned().into());
+        };
         if !is_expected(&answer, profiles, &target, &settings) {
             return Err(format!("other settings than arranged: {settings:?}").into());
         }

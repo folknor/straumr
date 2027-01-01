@@ -80,7 +80,7 @@ pub struct ProxyConnector {
 
 #[derive(Clone)]
 pub(crate) struct Config {
-    pub(crate) entropy: Arc<dyn straumr_base::entropy::EntropySource>,
+    pub(crate) entropy: straumr_base::entropy::SharedEntropy,
     /// Of the connections opened here. An HTTP client brings its own.
     clock: Option<Arc<dyn Clock>>,
     resolver: Resolver,

@@ -63,7 +63,7 @@ impl Default for TlsPolicy {
 struct Overrides {
     /// Overrides what the configuration says about Extended Master Secret.
     ems: Option<bool>,
-    entropy: Option<Arc<dyn straumr_base::entropy::EntropySource>>,
+    entropy: Option<straumr_base::entropy::SharedEntropy>,
     clock: Option<Arc<dyn straumr_base::time::WallClock>>,
 }
 impl fmt::Debug for TlsPolicy {
@@ -243,7 +243,7 @@ impl TlsPolicy {
         self.override_settings(|settings| settings.ems = Some(required))
     }
     /// Overrides the TLS entropy source for any trust policy.
-    pub fn with_entropy(self, entropy: Arc<dyn straumr_base::entropy::EntropySource>) -> Self {
+    pub fn with_entropy(self, entropy: straumr_base::entropy::SharedEntropy) -> Self {
         self.override_settings(|settings| settings.entropy = Some(entropy))
     }
 
@@ -364,7 +364,7 @@ impl TlsPolicy {
             builder = builder.require_extended_master_secret(required);
         }
         if let Some(entropy) = entropy {
-            builder = builder.rng(Arc::clone(entropy));
+            builder = builder.rng(entropy.clone());
         }
         if let Some(clock) = clock {
             builder = builder.clock(Arc::clone(clock));
@@ -403,10 +403,26 @@ impl TlsSetupFault {
         }
     }
 }
+// The loader chooses the cause. RootsError forwards either the I/O error
+// itself or a skip with that error as its source. Installed roots can be
+// enabled by another crate even when dial did not request them.
+fn root_shortage(error: &straumr_pki::RootsError) -> bool {
+    use std::error::Error;
+    error
+        .source()
+        .and_then(|cause| {
+            cause
+                .downcast_ref::<io::Error>()
+                .or_else(|| cause.source()?.downcast_ref())
+        })
+        .is_some_and(straumr_host::failure::exhausted)
+}
+
 impl TlsSetupError {
     pub fn fault(&self) -> TlsSetupFault {
         use straumr_tls::TlsWorkerFault;
         match self {
+            Self::Roots(error) if root_shortage(error) => TlsSetupFault::Local,
             Self::Worker(error) => TlsSetupFault::Worker(if crate::offload::refused(error) {
                 TlsWorkerFault::Capacity
             } else {
@@ -981,7 +997,8 @@ mod tests {
                 Err(EntropyError::Unavailable)
             }
         }
-        let policy = TlsPolicy::with_trust(unchecked()).with_entropy(Arc::new(Empty));
+        let policy = TlsPolicy::with_trust(unchecked())
+            .with_entropy(straumr_base::entropy::SharedEntropy::new(Empty));
         let target = policy.target("example.com", &[]).unwrap();
         let failure = futures_lite::future::block_on(policy.client(target))
             .err()
@@ -1004,8 +1021,8 @@ mod tests {
 
     #[test]
     fn entropy_alone_reaches_built_in_and_factory_configurations() {
-        let entropy: Arc<dyn straumr_base::entropy::EntropySource> =
-            Arc::new(straumr_base::entropy::OsRng);
+        let entropy: straumr_base::entropy::SharedEntropy =
+            straumr_base::entropy::SharedEntropy::default();
         for policy in [
             TlsPolicy::with_trust(a_root()),
             TlsPolicy::custom(|_, _| {
@@ -1014,12 +1031,12 @@ mod tests {
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
             }),
         ] {
-            let policy = policy.with_entropy(Arc::clone(&entropy));
+            let policy = policy.with_entropy(entropy.clone());
             let config = futures_lite::future::block_on(
                 policy.config(&policy.target("example.com", &[]).unwrap()),
             )
             .unwrap();
-            assert!(Arc::ptr_eq(config.entropy_source(), &entropy));
+            assert!(config.entropy_source() == &entropy);
         }
     }
 
@@ -1125,7 +1142,7 @@ mod tests {
         let rebuilt = strict
             .clone()
             .require_extended_master_secret(false)
-            .with_entropy(Arc::new(OsRng))
+            .with_entropy(straumr_base::entropy::SharedEntropy::default())
             .with_clock(Arc::new(straumr_host::SystemClock));
         let cases = [
             (refuse(&given), true),

@@ -26,7 +26,9 @@ fn client_reports_entropy_failure_during_key_generation() {
     .build()
     .unwrap();
     for config in [tls13_client_cfg(), tls12_client_cfg(), retry] {
-        let config = config.to_builder().rng(Arc::new(Unavailable));
+        let config = config
+            .to_builder()
+            .rng(straumr_base::entropy::SharedEntropy::new(Unavailable));
         let config = config.build().unwrap();
         assert!(matches!(
             Connection::client(&config),
@@ -50,7 +52,11 @@ fn a_source_that_gives_nothing_usable_is_not_called_unavailable() {
         }
     }
     for config in [tls13_client_cfg(), tls12_client_cfg()] {
-        let config = config.to_builder().rng(Arc::new(Zeros)).build().unwrap();
+        let config = config
+            .to_builder()
+            .rng(straumr_base::entropy::SharedEntropy::new(Zeros))
+            .build()
+            .unwrap();
         let error = Connection::client(&config).err().unwrap();
         assert_eq!(error, Error::ScalarExhausted);
         assert_eq!(
@@ -91,7 +97,7 @@ fn a_p384_hybrid_retry_needs_no_more_entropy() {
             Ok(())
         }
     }
-    let key = crate::test_util::p384_key(b"retry");
+    let key = straumr_test_crypto::p384_key(b"retry");
     let leaf = self_signed(&CertSigner::Ecdsa(&key), &validity());
     let config = ClientConfig::builder(
         ClientPolicy::private_with(
@@ -112,7 +118,9 @@ fn a_p384_hybrid_retry_needs_no_more_entropy() {
         });
         let config = config
             .to_builder()
-            .rng(Arc::clone(&source) as Arc<dyn EntropySource>)
+            .rng(straumr_base::entropy::SharedEntropy::from_arc(
+                Arc::clone(&source) as Arc<dyn EntropySource>,
+            ))
             .build()
             .unwrap();
         let client = Connection::client(&config);
@@ -165,7 +173,7 @@ fn server_drives_handshake_from_injected_entropy_source() {
         }
     }
 
-    let mut kg = crate::test_util::drbg(b"rng-inject-leaf", b"nonce");
+    let mut kg = straumr_test_crypto::drbg(b"rng-inject-leaf", b"nonce");
     let key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut kg).unwrap();
     let name = DistinguishedName::common_name("rng.example");
     let validity = validity();
@@ -179,7 +187,7 @@ fn server_drives_handshake_from_injected_entropy_source() {
     )
     .unwrap();
 
-    let mut drbg = crate::test_util::drbg(b"entropy-source", b"nonce");
+    let mut drbg = straumr_test_crypto::drbg(b"entropy-source", b"nonce");
     let source = Arc::new(DrbgSource(std::sync::Mutex::new(drbg.clone())));
     let mut server_random = [0; 32];
     drbg.try_fill_bytes(&mut server_random).unwrap();
@@ -192,7 +200,7 @@ fn server_drives_handshake_from_injected_entropy_source() {
         .unwrap(),
     )
     .policy(|p| p.versions(&[ProtocolVersion::TLSv1_3]))
-    .rng(source)
+    .rng(straumr_base::entropy::SharedEntropy::from_arc(source))
     .build()
     .unwrap();
     let client_cfg = ClientConfig::builder(

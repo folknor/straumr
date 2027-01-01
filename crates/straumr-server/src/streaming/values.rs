@@ -2,7 +2,7 @@
 use super::{NoValue, Reply};
 use std::{
     any::{Any, type_name},
-    fmt, io,
+    fmt,
 };
 
 /// One value for each type, attached to a [`Request`](crate::web::Request) by a layer
@@ -82,7 +82,7 @@ impl Values {
 
 impl From<NoValue> for Reply {
     fn from(error: NoValue) -> Self {
-        io::Error::from(error).into()
+        Reply::application(error.into())
     }
 }
 

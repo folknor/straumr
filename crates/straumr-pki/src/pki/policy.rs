@@ -11,7 +11,7 @@
 //! With a user-initial-policy-set this would be wrong: two paths with equal rows can come from
 //! different policies of the anchor.
 //!
-//! Qualifiers are not kept. `CaRole::check_critical_extensions` refuses one that RFC 5280 does
+//! Qualifiers are not kept. `CertRole::check_critical_extensions` refuses one that RFC 5280 does
 //! not define in a critical extension.
 
 use super::error::CertificateReason;

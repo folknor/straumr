@@ -3,7 +3,7 @@
 //! siblings together. Disk access is blocking, use a sync route or offload.
 use super::{
     MediaType, Reply,
-    coding::{ranked, unavailable},
+    coding::Negotiated,
     conditional::{self, Conditions, Plan},
 };
 use crate::{Head, Method, RequestMessage, methods::MethodSet};
@@ -58,7 +58,7 @@ impl Representation<'_> {
         let response = |code| {
             let mut r = Head::new(code).header("etag", self.tag);
             if self.negotiated {
-                r = super::coding::vary(r);
+                r = Negotiated::vary(r);
             }
             if let Some(d) = &modified {
                 r = r.header("last-modified", d.as_str());
@@ -107,7 +107,7 @@ impl Representation<'_> {
 mod embedded;
 pub use embedded::{Asset, AssetError, Embedded};
 mod disk;
-pub use disk::{Directory, FileError, FileOperation, Revision, RootError};
+pub use disk::{Directory, FileError, FileOperation, FileStep, Revision, RootError};
 
 #[cfg(test)]
 mod tests {

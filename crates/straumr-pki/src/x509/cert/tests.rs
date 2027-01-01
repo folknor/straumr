@@ -7,7 +7,6 @@ mod views;
 use super::*;
 use crate::issue::fixtures::build_tbs_raw;
 use crate::test_dates::validity;
-use crate::test_util::{rsa_test_key_a, rsa_test_key_b};
 use crate::x509::extension;
 use crate::x509::fault::{ExtensionsField, ExtensionsRule, NameField, NameRule, TextName};
 use crate::x509::general_name::GeneralNameForm as Form;
@@ -25,6 +24,7 @@ use straumr_crypto::der::{
 use straumr_crypto::hash::Sha256;
 use straumr_crypto::keys::AnyPrivateKey;
 use straumr_crypto::rsa::RsaPrivateKey;
+use straumr_test_crypto::{rsa_test_key_a, rsa_test_key_b};
 
 /// An RSA private key's public half (`rsaEncryption`) belongs to a
 /// certificate that certifies the same modulus as an `id-RSASSA-PSS`
@@ -82,9 +82,9 @@ fn subject_public_key_matches_across_rsa_forms() {
 /// algorithm.
 #[test]
 fn subject_public_key_matches_distinguishes_keys() {
-    use crate::test_util::p384_key;
     use crate::x509::CertSigner;
     use straumr_crypto::keys::AnyPublicKey;
+    use straumr_test_crypto::p384_key;
     let key_a = p384_key(b"match-a");
     let key_b = p384_key(b"match-b");
     let cert = Certificate::fixture_self_hosts(
@@ -298,7 +298,7 @@ fn parse_and_verify_openssl_ec_cert() {
 fn ec_self_signed_general() {
     use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
 
-    let mut rng = crate::test_util::drbg(b"ec-ca", b"n");
+    let mut rng = straumr_test_crypto::drbg(b"ec-ca", b"n");
     let key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
     let signer = crate::x509::CertSigner::Ecdsa(&key);
     let name = DistinguishedName::common_name("ec self-signed");
@@ -730,9 +730,9 @@ fn subject_alt_name_roundtrip() {
 #[test]
 fn self_signing_accepts_non_rsa_and_rejects_key_agreement() {
     use straumr_crypto::ec::X25519PrivateKey;
-    let mut rng = crate::test_util::drbg(b"cert-sans-nonrsa", b"nonce");
+    let mut rng = straumr_test_crypto::drbg(b"cert-sans-nonrsa", b"nonce");
 
-    let ec = AnyPrivateKey::Ecdsa(crate::test_util::p384_key(b"sans"));
+    let ec = AnyPrivateKey::Ecdsa(straumr_test_crypto::p384_key(b"sans"));
     let cert = Certificate::fixture_private(
         &ec,
         &DistinguishedName::common_name("cn"),
@@ -783,7 +783,7 @@ fn issue_with_extensions_round_trip() {
     use crate::x509::extension::{KeyUsageBits, basic_constraints, extended_key_usage, key_usage};
     use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
 
-    let mut rng = crate::test_util::drbg(b"ext-test", b"n");
+    let mut rng = straumr_test_crypto::drbg(b"ext-test", b"n");
     let key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
     let signer = crate::x509::CertSigner::Ecdsa(&key);
     let name = DistinguishedName::common_name("ext-cert");
@@ -867,7 +867,7 @@ fn two_phase_external_signing_matches_one_shot() {
     use crate::x509::extension::{KeyUsageBits, basic_constraints, key_usage};
     use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
 
-    let mut rng = crate::test_util::drbg(b"two-phase", b"n");
+    let mut rng = straumr_test_crypto::drbg(b"two-phase", b"n");
     let key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
     let signer = crate::x509::CertSigner::Ecdsa(&key);
     let subject = DistinguishedName::common_name("two-phase-ca");
@@ -923,7 +923,7 @@ fn key_usage_rejects_invalid_unused_bits() {
     use straumr_crypto::der::{encode_tlv, tag};
     use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
 
-    let mut rng = crate::test_util::drbg(b"ku-bad", b"n");
+    let mut rng = straumr_test_crypto::drbg(b"ku-bad", b"n");
     let key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
     let signer = crate::x509::CertSigner::Ecdsa(&key);
     let name = DistinguishedName::common_name("ku-bad");
@@ -958,7 +958,7 @@ fn key_usage_rejects_nonzero_unused_trailing_bits() {
     use straumr_crypto::der::{encode_tlv, tag};
     use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
 
-    let mut rng = crate::test_util::drbg(b"ku-trailing", b"n");
+    let mut rng = straumr_test_crypto::drbg(b"ku-trailing", b"n");
     let key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
     let signer = crate::x509::CertSigner::Ecdsa(&key);
     let name = DistinguishedName::common_name("ku-trailing");
@@ -1339,9 +1339,9 @@ fn distinct_extensions_are_accepted() {
 /// No arc is too large to be read, passed over, or refused by name.
 #[test]
 fn an_identifier_of_any_size_is_like_any_other() {
-    use crate::pki::profile::CaRole;
+    use crate::pki::profile::CertRole;
     use crate::x509::{CertSigner, DistinguishedName, KeyPurpose, UnsupportedExtension};
-    let key = crate::test_util::rsa_test_key_a();
+    let key = straumr_test_crypto::rsa_test_key_a();
     let validity = validity();
     let ids = oid::of_any_size();
     for id in &ids {
@@ -1373,7 +1373,7 @@ fn an_identifier_of_any_size_is_like_any_other() {
         for (critical, expected) in [(false, None), (true, Some(id))] {
             let cert = certificate(critical);
             let checked = Certificate::decode_checked(cert.to_der()).unwrap();
-            let refusal = CaRole::Leaf
+            let refusal = CertRole::Leaf
                 .check_critical_extensions(&checked.fields)
                 .err();
             assert_eq!(
@@ -1448,7 +1448,7 @@ fn basic_constraints_rejects_explicit_default_false() {
     use straumr_crypto::der::{encode_boolean, encode_sequence};
     use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
 
-    let mut rng = crate::test_util::drbg(b"bc-false", b"n");
+    let mut rng = straumr_test_crypto::drbg(b"bc-false", b"n");
     let key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
     let signer = crate::x509::CertSigner::Ecdsa(&key);
     let name = DistinguishedName::common_name("bc-false");
@@ -1531,7 +1531,7 @@ fn key_usage_rejects_non_minimal_bit_string() {
     use straumr_crypto::der::{encode_tlv, tag};
     use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
 
-    let mut rng = crate::test_util::drbg(b"ku-minimal", b"n");
+    let mut rng = straumr_test_crypto::drbg(b"ku-minimal", b"n");
     let key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
     let signer = crate::x509::CertSigner::Ecdsa(&key);
     let name = DistinguishedName::common_name("ku-minimal");
@@ -1659,7 +1659,7 @@ fn rsa512_certificate_needs_explicit_policy_opt_in() {
 #[test]
 fn an_embedded_certificate_has_the_limit_of_every_other() {
     use crate::x509::{DocumentLimit, ParseBudget};
-    let key = crate::test_util::p384_key(b"large");
+    let key = straumr_test_crypto::p384_key(b"large");
     let signer = crate::x509::CertSigner::Ecdsa(&key);
     let name = DistinguishedName::common_name("large");
     let most = ParseBudget::STANDARD.bytes;

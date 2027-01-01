@@ -488,7 +488,11 @@ fn short_names_and_what_is_no_file_are_not_found() {
     let dir = files::Directory::open(root.path()).unwrap();
     let status = |name: &str| {
         let reply = dir.serve(at(head("").view(), NOW), RawPath::new(name), text());
-        assert!(reply.error().is_none(), "{name}: {:?}", reply.error());
+        assert!(
+            reply.outcome().failure().is_none(),
+            "{name}: {:?}",
+            reply.outcome().failure()
+        );
         reply.response().status().as_u16()
     };
     for (name, expected) in [
@@ -599,7 +603,12 @@ fn web_contract_file_names_at_the_filesystem_limit() {
     for (offer, expected) in [("gzip", 200), ("gzip, identity;q=0", 406)] {
         let h = head(&format!("Accept-Encoding: {offer}\r\n"));
         let reply = dir.serve(at(h.view(), NOW), RawPath::new(&name), text());
-        assert_eq!(reply.response().status(), expected, "{:?}", reply.error());
+        assert_eq!(
+            reply.response().status(),
+            expected,
+            "{:?}",
+            reply.outcome().failure()
+        );
     }
 }
 

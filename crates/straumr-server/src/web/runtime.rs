@@ -90,7 +90,8 @@ impl Server {
     /// listeners. Zero workers can deliberately exclude synchronous work.
     /// A zero timeout expires immediately.
     pub fn validate(&self, count: usize) -> Result<(), InvalidSetting> {
-        self.admission.validate_listeners(self.listener, count)
+        self.admission.validate_listeners(self.listener, count)?;
+        crate::streaming::Service::check(self.app.as_ref(), crate::streaming::Entry::TokioServer)
     }
 
     /// Attach a bounded channel for what goes wrong and for the end of the server, as on

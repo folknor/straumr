@@ -1,6 +1,8 @@
 use super::*;
 use alloc::vec::Vec;
 use straumr_crypto::hash::HashId;
+use straumr_crypto::rsa::ModulusSizes;
+use straumr_test_crypto::{modulus_of, rsa_key_of};
 
 /// The lookup takes the first algorithm that has an OID, so a second one with
 /// the same would never be found. For the schemes that is checked when they are compiled.
@@ -44,7 +46,7 @@ fn a_policy_is_made_of_curve_and_hash_pairs() {
             .permit(Id::EcdsaP384Sha256)
             .has_public_chains()
     );
-    let mut rng = crate::test_util::drbg(b"pairs", b"n");
+    let mut rng = straumr_test_crypto::drbg(b"pairs", b"n");
     let [p256, p384] = [CurveId::P256, CurveId::P384].map(|curve| {
         let key = straumr_crypto::ec::EcdsaPrivateKey::try_generate(curve, &mut rng).unwrap();
         AnyPublicKey::Ecdsa(key.public_key())
@@ -64,7 +66,7 @@ fn a_policy_is_made_of_curve_and_hash_pairs() {
         }
     }
     // A key of another kind makes no such signature.
-    let rsa = AnyPublicKey::Rsa(rsa_key_of(2048));
+    let rsa = AnyPublicKey::Rsa(rsa_key_of(2048, ModulusSizes::SUPPORTED));
     assert!(!any.permits_name(Use::Chain, Id::EcdsaSha256AnyCurve, &rsa));
 }
 
@@ -82,7 +84,10 @@ fn a_pss_key_with_other_parameters_signs_certificates_only() {
         48,
     )
     .minimum();
-    let demanding = AnyPublicKey::RsaPss(rsa_key_of(2048), PssRestriction::Restricted(params));
+    let demanding = AnyPublicKey::RsaPss(
+        rsa_key_of(2048, ModulusSizes::SUPPORTED),
+        PssRestriction::Restricted(params),
+    );
     let (policy, algo) = (SignaturePolicy::modern(), AlgorithmId::PssPssSha256);
     assert!(policy.permits_name(Use::Chain, algo, &demanding));
     assert!(!policy.permits_name(Use::Proof, algo, &demanding));
@@ -94,7 +99,8 @@ fn a_pss_key_is_held_to_its_own_hash() {
     use straumr_crypto::rsa::PssParams;
     let sha256 = SignaturePolicy::empty().permit(AlgorithmId::PssPssSha256);
     let shake = SignaturePolicy::empty().permit(AlgorithmId::PssShake128);
-    let with = |restriction| AnyPublicKey::RsaPss(rsa_key_of(2048), restriction);
+    let with =
+        |restriction| AnyPublicKey::RsaPss(rsa_key_of(2048, ModulusSizes::SUPPORTED), restriction);
     let minimum = |n| {
         PssParams::new(
             straumr_crypto::rsa::PssDigests {
@@ -221,7 +227,7 @@ fn policy_equality_is_set_equality_including_key_floors() {
 #[test]
 fn sha512_pkcs1_handshake_verification_requires_explicit_opt_in() {
     let algo = AlgorithmId::Pkcs1Sha512;
-    let key = AnyPublicKey::Rsa(rsa_key_of(2048));
+    let key = AnyPublicKey::Rsa(rsa_key_of(2048, ModulusSizes::SUPPORTED));
     for (policy, handshake) in [
         (SignaturePolicy::modern(), false),
         (SignaturePolicy::empty().permit(algo), true),
@@ -285,12 +291,12 @@ fn every_cert_signer_verifies_through_registry_and_policy() {
     use crate::x509::{CertSigner, Certificate, DistinguishedName};
     use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
 
-    let mut rng = crate::test_util::drbg(b"registry-all-signers", b"nonce");
+    let mut rng = straumr_test_crypto::drbg(b"registry-all-signers", b"nonce");
     let name = DistinguishedName::common_name("registry.example");
     let validity = crate::test_dates::validity();
     let policy = SignaturePolicy::modern();
 
-    let rsa = crate::test_util::rsa_test_key_a();
+    let rsa = straumr_test_crypto::rsa_test_key_a();
     let ec: alloc::vec::Vec<EcdsaPrivateKey> = [CurveId::P256, CurveId::P384, CurveId::P521]
         .into_iter()
         .map(|c| EcdsaPrivateKey::try_generate(c, &mut rng).unwrap())
@@ -378,30 +384,10 @@ fn every_cert_signer_verifies_through_registry_and_policy() {
     }
 }
 
-/// `2^(bits-1) + 1`. Admission reads only the width of a modulus, so it need not be that
-/// of a real RSA key.
-fn modulus_of(bits: usize) -> Vec<u8> {
-    let mut n = alloc::vec![0u8; bits.div_ceil(8)];
-    n[0] = 1 << ((bits - 1) % 8);
-    *n.last_mut().unwrap() |= 1;
-    n
-}
-
-/// An RSA public key with that modulus and `e = 65537`, of any size that is supported.
-fn rsa_key_of(bits: usize) -> straumr_crypto::rsa::RsaPublicKey {
-    use straumr_crypto::rsa::{BoxedUint, ModulusSizes, RsaPublicKey};
-    RsaPublicKey::try_new_with_sizes(
-        BoxedUint::from_be_bytes(&modulus_of(bits)),
-        BoxedUint::from_be_bytes(&[1, 0, 1]),
-        ModulusSizes::SUPPORTED,
-    )
-    .unwrap()
-}
-
 #[test]
 fn chain_only_algorithms_cannot_admit_a_handshake_key() {
     use AlgorithmId as Id;
-    let key = AnyPublicKey::Rsa(rsa_key_of(2048));
+    let key = AnyPublicKey::Rsa(rsa_key_of(2048, ModulusSizes::SUPPORTED));
     let spki = key.to_spki_der();
     for id in [Id::Pkcs1Sha1, Id::PssShake128, Id::PssShake256] {
         let policy = SignaturePolicy::empty().permit(id);
@@ -431,9 +417,12 @@ fn rsa_contract_signature_capacity() {
         let policy = SignaturePolicy::empty().permit(id).with_min_rsa_bits(0);
         for bits in [minimum - 1, minimum] {
             let key = if id == Id::PssPssSha512 {
-                AnyPublicKey::RsaPss(rsa_key_of(bits), PssRestriction::Unrestricted)
+                AnyPublicKey::RsaPss(
+                    rsa_key_of(bits, ModulusSizes::SUPPORTED),
+                    PssRestriction::Unrestricted,
+                )
             } else {
-                AnyPublicKey::Rsa(rsa_key_of(bits))
+                AnyPublicKey::Rsa(rsa_key_of(bits, ModulusSizes::SUPPORTED))
             };
             let fits = bits == minimum;
             assert_eq!(policy.permits_name(usage, id, &key), fits, "{id} {bits}");
@@ -491,7 +480,7 @@ fn admit_key_owns_the_rsa_size_range() {
         (ceiling + 1, false, false),
         (16384, false, false),
     ] {
-        let k = rsa_key_of(bits);
+        let k = rsa_key_of(bits, ModulusSizes::SUPPORTED);
         for key in [
             AnyPublicKey::Rsa(k.clone()),
             AnyPublicKey::RsaPss(k, PssRestriction::Unrestricted),
@@ -522,14 +511,14 @@ fn admit_key_owns_the_rsa_size_range() {
     // A floor above the ceiling leaves no RSA, and no other key is touched by it.
     for bits in [SignaturePolicy::MAX_RSA_BITS + 1, u32::MAX] {
         let none = SignaturePolicy::modern().with_min_rsa_bits(bits);
-        let largest = AnyPublicKey::Rsa(rsa_key_of(ceiling));
+        let largest = AnyPublicKey::Rsa(rsa_key_of(ceiling, ModulusSizes::SUPPORTED));
         assert!(none.admit_key(Use::Chain, &largest).is_err());
         assert!(!none.has(Use::Chain, AlgorithmId::Pkcs1Sha256));
         assert!(none.has(Use::Chain, AlgorithmId::EcdsaP256Sha256));
         assert!(none.has_rsa());
     }
     let algo = AlgorithmId::Pkcs1Sha256;
-    let key = AnyPublicKey::Rsa(rsa_key_of(2048));
+    let key = AnyPublicKey::Rsa(rsa_key_of(2048, ModulusSizes::SUPPORTED));
     assert!(modern.permits_name(Use::Proof, algo, &key));
     assert!(
         !modern
@@ -567,7 +556,7 @@ fn admit_key_refuses_other_key_types_and_sha512_needs_plain_rsa() {
     );
 
     let sha512 = AlgorithmId::Pkcs1Sha512;
-    let k = rsa_key_of(2048);
+    let k = rsa_key_of(2048, ModulusSizes::SUPPORTED);
     assert!(!policy.permits_name(Use::Proof, sha512, &AnyPublicKey::Rsa(k.clone())));
     assert!(policy.permits_name(Use::Chain, sha512, &AnyPublicKey::Rsa(k.clone())));
     assert!(!policy.permits_name(
@@ -575,7 +564,11 @@ fn admit_key_refuses_other_key_types_and_sha512_needs_plain_rsa() {
         sha512,
         &AnyPublicKey::RsaPss(k, PssRestriction::Unrestricted)
     ));
-    assert!(!policy.permits_name(Use::Chain, sha512, &AnyPublicKey::Rsa(rsa_key_of(1024))));
-    let ec = AnyPublicKey::Ecdsa(crate::test_util::p384_key(b"registry").public_key());
+    assert!(!policy.permits_name(
+        Use::Chain,
+        sha512,
+        &AnyPublicKey::Rsa(rsa_key_of(1024, ModulusSizes::SUPPORTED))
+    ));
+    let ec = AnyPublicKey::Ecdsa(straumr_test_crypto::p384_key(b"registry").public_key());
     assert!(!policy.permits_name(Use::Chain, sha512, &ec));
 }

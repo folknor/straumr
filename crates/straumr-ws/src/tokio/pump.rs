@@ -60,7 +60,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
                 Step::Done(result) => return Poll::Ready(result),
                 Step::Need(Request::Output(op, _)) => {
                     ready!(turn.spend());
-                    let result = Polled {
+                    let result = PolledPort {
                         stream: &mut TokioStream(&mut self.stream),
                         cx: turn.cx,
                     }

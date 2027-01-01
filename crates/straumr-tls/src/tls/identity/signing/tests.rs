@@ -64,9 +64,9 @@ fn rsa_signing_keeps_the_local_cause() {
 /// The private operation's error reaches TLS in every padding.
 #[test]
 fn a_wrong_rsa_signature_is_not_handed_out() {
-    let good = crate::test_util::rsa_test_key_a();
-    let wrong = crate::test_util::rsa_key_with_a_composite_factor();
-    let mut rng = crate::test_util::drbg(b"wrong", b"n");
+    let good = straumr_test_crypto::rsa_test_key_a();
+    let wrong = straumr_test_crypto::rsa_key_with_a_composite_factor();
+    let mut rng = straumr_test_crypto::drbg(b"wrong", b"n");
     for (version, scheme) in [
         (TLS13, SignatureScheme::RSA_PSS_RSAE_SHA256),
         (TLS13, SignatureScheme::RSA_PSS_PSS_SHA384),
@@ -87,7 +87,7 @@ fn leaf_spki_form_binds_the_rsa_pss_family() {
     use crate::x509::{CertSigner, DistinguishedName};
     use straumr_crypto::keys::PssRestriction;
 
-    let rsa = crate::test_util::rsa_test_key_a();
+    let rsa = straumr_test_crypto::rsa_test_key_a();
     let name = DistinguishedName::common_name("leaf.example");
     let validity = validity();
     let rsae_leaf = Certificate::fixture_self_hosts(
@@ -129,7 +129,7 @@ fn leaf_spki_form_binds_the_rsa_pss_family() {
     .unwrap()
     .to_der()
     .to_vec();
-    let mut rng = crate::test_util::drbg(b"leaf-form-ec", b"nonce");
+    let mut rng = straumr_test_crypto::drbg(b"leaf-form-ec", b"nonce");
     let ec = straumr_crypto::ec::EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
     let ec_leaf = Certificate::fixture_self_hosts(
         &CertSigner::Ecdsa(&ec),
@@ -228,7 +228,7 @@ fn tls12_skips_schemes_a_small_key_cannot_sign() {
         choose_local(&SigningKey::Rsa(key.clone()), TLS12, offered)
     };
     let offered = s(&[0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601]);
-    let big = crate::test_util::rsa_test_key_a();
+    let big = straumr_test_crypto::rsa_test_key_a();
     assert_eq!(
         choose(&big, &offered),
         Some(SignatureScheme::RSA_PSS_RSAE_SHA256)
@@ -260,7 +260,7 @@ fn tls12_skips_schemes_a_small_key_cannot_sign() {
         identity.schemes(ProtocolVersion::TLSv1_2, &policy),
         [SignatureScheme::RSA_PKCS1_SHA256]
     );
-    let mut rng = crate::test_util::drbg(b"small-rsa", b"n");
+    let mut rng = straumr_test_crypto::drbg(b"small-rsa", b"n");
     sign_in_tls12(&small, SignatureScheme::RSA_PKCS1_SHA256, b"x", &mut rng).unwrap();
     assert!(sign_in_tls12(&small, SignatureScheme::RSA_PSS_RSAE_SHA256, b"x", &mut rng).is_err());
 }

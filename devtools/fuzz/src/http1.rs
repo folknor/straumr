@@ -102,6 +102,77 @@ fn chunk_line(data: &[u8], marks: &mut Marks) {
     }
 }
 
+const LIMITED: u8 = 1;
+const TRAILERS: u8 = 2;
+const INFORMATIONAL: u8 = 4;
+prefix!(Split {
+    flags,
+    line,
+    head,
+    count,
+    field,
+    trailer,
+    trailers,
+    body,
+    interim,
+    total,
+    a,
+    b,
+    c,
+    d
+});
+
+fn split_seed(informational: bool, wire: &[u8]) -> Vec<u8> {
+    Split {
+        flags: LIMITED | TRAILERS | if informational { INFORMATIONAL } else { 0 },
+        line: 64,
+        head: 64,
+        count: 5,
+        field: 32,
+        trailer: 32,
+        trailers: 5,
+        body: 32,
+        interim: 2,
+        total: 96,
+        a: 16,
+        b: 32,
+        c: 48,
+        d: 64,
+    }
+    .with(wire)
+}
+
+#[test]
+fn split_layout() {
+    let bytes = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+    let (header, rest) = Split::read(&bytes).unwrap();
+    assert_eq!(
+        header,
+        Split {
+            flags: 1,
+            line: 2,
+            head: 3,
+            count: 4,
+            field: 5,
+            trailer: 6,
+            trailers: 7,
+            body: 8,
+            interim: 9,
+            total: 10,
+            a: 11,
+            b: 12,
+            c: 13,
+            d: 14
+        }
+    );
+    assert_eq!(header.with(rest), bytes);
+    assert!(Setup::new(&bytes[..13]).is_none());
+    assert_eq!(
+        split_seed(true, &[]),
+        [7, 64, 64, 5, 32, 32, 5, 32, 2, 96, 16, 32, 48, 64]
+    );
+}
+
 /// How a split target runs its input, from the input's first bytes: small
 /// budgets or the defaults, what is reported, which request, where to cut.
 struct Setup<'a> {
@@ -114,47 +185,53 @@ struct Setup<'a> {
 
 impl<'a> Setup<'a> {
     fn new(data: &'a [u8]) -> Option<Self> {
-        let (setup, input) = reference_input(data).split_first_chunk::<14>()?;
-        let [
-            flags,
-            line,
-            head,
-            count,
-            field,
-            trailer,
-            trailers,
-            body,
-            _,
-            total,
-            cuts @ ..,
-        ] = setup.map(usize::from);
-        let limits = if flags & 1 == 0 {
+        let (h, input) = Split::read(reference_input(data))?;
+        let flags = h.flags;
+        let limits = if flags & LIMITED == 0 {
             Limits::new()
         } else {
             Limits::new()
-                .try_with_max_start_line(straumr_http_core::ByteCount(16 + line))
-                .and_then(|l| l.try_with_max_header_bytes(straumr_http_core::ByteCount(2 + head)))
-                .and_then(|l| l.try_with_max_headers(straumr_http_core::FieldCount(count % 8)))
-                .and_then(|l| l.try_with_max_field_line(straumr_http_core::ByteCount(4 + field)))
+                .try_with_max_start_line(straumr_http_core::ByteCount(16 + usize::from(h.line)))
                 .and_then(|l| {
-                    l.try_with_max_trailer_bytes(straumr_http_core::ByteCount(2 + trailer))
+                    l.try_with_max_header_bytes(straumr_http_core::ByteCount(
+                        2 + usize::from(h.head),
+                    ))
                 })
                 .and_then(|l| {
-                    l.try_with_max_trailer_fields(straumr_http_core::FieldCount(trailers % 8))
+                    l.try_with_max_headers(straumr_http_core::FieldCount(usize::from(h.count) % 8))
                 })
-                .and_then(|l| l.try_with_max_head_bytes(straumr_http_core::ByteCount(24 + total)))
+                .and_then(|l| {
+                    l.try_with_max_field_line(straumr_http_core::ByteCount(
+                        4 + usize::from(h.field),
+                    ))
+                })
+                .and_then(|l| {
+                    l.try_with_max_trailer_bytes(straumr_http_core::ByteCount(
+                        2 + usize::from(h.trailer),
+                    ))
+                })
+                .and_then(|l| {
+                    l.try_with_max_trailer_fields(straumr_http_core::FieldCount(
+                        usize::from(h.trailers) % 8,
+                    ))
+                })
+                .and_then(|l| {
+                    l.try_with_max_head_bytes(straumr_http_core::ByteCount(
+                        24 + usize::from(h.total),
+                    ))
+                })
                 .expect("budgets in range")
-                .with_max_body(BodyLimit(body as u64))
-                .with_max_interim(straumr_http_core::InterimCount(u16::from(setup[8]) % 8))
+                .with_max_body(BodyLimit(u64::from(h.body)))
+                .with_max_interim(straumr_http_core::InterimCount(u16::from(h.interim) % 8))
         };
         Some(Self {
             limits,
             opts: Opts {
-                report_trailers: flags & 2 != 0,
-                report_informational: flags & 4 != 0,
+                report_trailers: flags & TRAILERS != 0,
+                report_informational: flags & INFORMATIONAL != 0,
             },
-            request: setup[0] >> 3,
-            cuts: cuts.to_vec(),
+            request: flags >> 3,
+            cuts: [h.a, h.b, h.c, h.d].map(usize::from).to_vec(),
             input,
         })
     }
@@ -279,7 +356,7 @@ pub const TARGETS: &[Target] = &[
         run: server_split,
         words: WORDS,
         seeds: || {
-            let wire = b"\x03\x40\x40\x05\x20\x20\x05\x20\x02\x60\x10\x20\x30\x40POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\nT: v\r\n\r\n\r\n\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n";
+            let wire = split_seed(false,b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\nT: v\r\n\r\n\r\n\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n");
             let all = &["request", "body", "trailers"];
             vec![Seed::new("two requests", wire, all)]
         },
@@ -290,7 +367,7 @@ pub const TARGETS: &[Target] = &[
         run: client_split,
         words: WORDS,
         seeds: || {
-            let wire = b"\x07\x40\x40\x05\x20\x20\x05\x20\x02\x60\x10\x20\x30\x40HTTP/1.1 103 E\r\nX: 1\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\nT: v\r\n\r\n";
+            let wire = split_seed(true,b"HTTP/1.1 103 E\r\nX: 1\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\nT: v\r\n\r\n");
             let all = &["interim", "response", "body", "trailers"];
             vec![Seed::new("two heads", wire, all)]
         },

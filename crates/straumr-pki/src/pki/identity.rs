@@ -1,14 +1,10 @@
 //! TLS reference identities and SAN matching.
 
-use crate::ident::{DnsName, ReferenceName};
+use crate::ident::{DnsName, ReferenceName, registry_suffix};
 use crate::x509::extension::SubjectAltNames;
 use crate::x509::presented::PresentedDns;
 
 use super::error::{CertificateReason, Fault};
-
-#[path = "public_suffix.rs"]
-mod public_suffix;
-pub use public_suffix::registry_suffix;
 
 /// These are the names of the peer's own certificate.
 pub(crate) fn verify_hostname(
@@ -52,7 +48,8 @@ fn dns_names_match(patterns: &[PresentedDns<&'_ str>], host: &DnsName) -> bool {
             //
             // That remainder is always `rest`, so the answer is the same for every wildcard, and
             // a certificate with many of them has the list searched once.
-            wildcards_refused = wildcards_refused || registry_suffix(host).len() >= rest.len();
+            wildcards_refused =
+                wildcards_refused || registry_suffix(host).as_str().len() >= rest.len();
             !wildcards_refused
         })
     })
@@ -72,8 +69,8 @@ mod tests {
     use crate::pki::name_constraints::cn_is_plausible_dns_name;
     use crate::pki::test_support::*;
     use crate::refusal::expect::Reason;
-    use crate::test_util::rsa_test_key_a;
     use crate::x509::{Certificate, DistinguishedName};
+    use straumr_test_crypto::rsa_test_key_a;
     #[test]
     fn hostname_san_and_cn() {
         let rsa_key = rsa_test_key_a();

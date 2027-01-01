@@ -118,7 +118,10 @@ impl Reports {
         let UploadFailure::Body(error) = self.failure.get()? else {
             return None;
         };
-        let short = matches!(error, BodyError::Peer(HttpRule::UnexpectedEof));
+        let short = matches!(
+            error,
+            BodyError::Receive(crate::ReceiveError::Peer(HttpRule::UnexpectedEof))
+        );
         let left = matches!(
             self.reply.loss.get(),
             Some(Halt::Over(crate::Cancelled::InputEnded))

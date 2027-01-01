@@ -210,7 +210,9 @@ impl Resolver {
     /// The second result preserves the error from this read, alongside all static issues.
     pub fn validate_with_settings(&self) -> (Vec<ConfigIssue>, Result<()>) {
         let mut issues = self.validate();
-        if self.0.plan.live().is_some() {
+        if let Plan::System(system) = &self.0.plan
+            && matches!(system.source, super::plan::Settings::Live { .. })
+        {
             if let Err(error) = self.check_blocking() {
                 return (issues, Err(error));
             }
@@ -218,7 +220,7 @@ impl Resolver {
                 Ok(c) => c,
                 Err(e) => return (issues, Err(e)),
             };
-            match block_on(self.settings_with(&Runner::Caller, &mut self.allowance())) {
+            match block_on(self.settings_with(system, &Runner::Caller, &mut self.allowance())) {
                 Ok(Some(s)) => settings(&s, &mut issues),
                 Ok(None) => {}
                 Err(error) => return (issues, Err(error)),

@@ -113,7 +113,8 @@ impl Stream for Script<'_> {
     }
 }
 
-type Answer = Decision<fn(Result<Vec<u8>, BodyError>, &Context<'_>) -> Result<Response, Cancelled>>;
+type Answer =
+    Decision<fn(Result<Vec<u8>, ReceiveError>, &Context<'_>) -> Result<Response, Cancelled>>;
 fn driver(config: Config, start: straumr_base::time::Reading) -> Driver {
     Driver::standalone(config, start, Whose::default())
 }
@@ -458,7 +459,7 @@ fn a_stream_that_failed_a_read_is_not_read_again() {
     driver(Config::default(), straumr_base::time::Reading::system())
         .drive(&mut stream, &|_, _| -> Answer {
             Decision::ReadBody(|body, _| {
-                assert!(matches!(body, Err(BodyError::Io(_))));
+                assert!(matches!(body, Err(ReceiveError::Io(_))));
                 Ok(Response::new(crate::FinalStatus::BAD_REQUEST))
             })
         })
@@ -657,7 +658,10 @@ fn interim_uses_body_budget_and_failed_interim_never_starts_final() {
         };
         let result = driver(config, clock()).drive(&mut stream, &|_, _| -> Answer {
             Decision::ReadBody(|body, _| {
-                assert!(matches!(body, Err(BodyError::Timeout(UploadLimit::Total))));
+                assert!(matches!(
+                    body,
+                    Err(ReceiveError::Timeout(UploadLimit::Total))
+                ));
                 Ok(Response::new(crate::FinalStatus::REQUEST_TIMEOUT))
             })
         });
@@ -756,7 +760,7 @@ fn independent_collection_cap_and_bare_errors() {
         driver(config, clock())
             .drive(&mut stream, &|_, _| -> Answer {
                 Decision::ReadBody(|body, _| {
-                    assert!(matches!(body, Err(BodyError::TooLarge)));
+                    assert!(matches!(body, Err(ReceiveError::TooLarge)));
                     Ok(Response::new(crate::FinalStatus::CONTENT_TOO_LARGE))
                 })
             })
@@ -839,7 +843,7 @@ fn an_incomplete_request_never_reads_past_eof() {
                 Decision::ReadBody(|body, _| {
                     assert!(matches!(
                         body,
-                        Err(BodyError::Peer(crate::HttpRule::UnexpectedEof))
+                        Err(ReceiveError::Peer(crate::HttpRule::UnexpectedEof))
                     ));
                     Ok(Response::new(crate::FinalStatus::BAD_REQUEST))
                 })
@@ -1226,9 +1230,12 @@ fn expiry_during_decoding_only_overrides_success() {
             )
             .unwrap();
         if malformed {
-            assert!(matches!(body, Err(BodyError::Peer(_))));
+            assert!(matches!(body, Err(ReceiveError::Peer(_))));
         } else {
-            assert!(matches!(body, Err(BodyError::Timeout(UploadLimit::Total))));
+            assert!(matches!(
+                body,
+                Err(ReceiveError::Timeout(UploadLimit::Total))
+            ));
         }
     }
 }

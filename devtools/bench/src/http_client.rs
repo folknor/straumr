@@ -34,6 +34,7 @@ mod peer_h2;
 mod stale;
 mod stats;
 
+use crate::tls_fixture::{FixturePolicy, LOAD};
 use straumr_bench::wire::Transport;
 
 use straumr_bench::wire::Version;
@@ -51,16 +52,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 use straumr_bench::figure::field;
-use straumr_crypto::keys::{AnyPrivateKey, PrivateKeyReadOptions};
 use straumr_dial::{Connect, Connector, Direct, Duplex, HttpProtocol, Target, TlsPolicy};
 use straumr_http::{
     BlockingClient, BlockingResponse, Client, Config, ProtocolPolicy, Request, Response, StatusCode,
 };
 use straumr_pki::RootCertStore;
-use straumr_tls::{
-    tls,
-    tls::{SigningKey, Trust},
-};
+use straumr_tls::{tls, tls::Trust};
 use tokio::sync::{Semaphore, watch};
 
 #[path = "generated/http_client.rs"]
@@ -349,28 +346,8 @@ fn identity(
     leaf: &Path,
     key: &Path,
 ) -> Result<(tls::Identity, RootCertStore), Failure> {
-    let der = straumr_bench::fixture::Fixture::Object.read(key)?;
-    let parsed = PrivateKeyReadOptions::new()
-        .read_der(&der)
-        .map(|loaded| loaded.key)
-        .map_err(|e| format!("{}: {e:?}", key.display()))?;
-    let signer = match parsed {
-        AnyPrivateKey::Rsa(k) => SigningKey::Rsa(k),
-        AnyPrivateKey::Ecdsa(k) => SigningKey::Ecdsa(k),
-        AnyPrivateKey::X25519(_) | AnyPrivateKey::MlDsa(_) => {
-            return Err(format!("{}: not an RSA or ECDSA key", key.display()).into());
-        }
-    };
-    let own = tls::Identity::new(
-        vec![straumr_bench::fixture::Fixture::Object.read(leaf)?],
-        signer,
-    )
-    .map_err(|e| format!("identity: {e:?}"))?;
-    let mut roots = RootCertStore::new();
-    roots
-        .add_der(straumr_bench::fixture::Fixture::Object.read(root)?)
-        .map_err(|e| format!("root certificate: {e:?}"))?;
-    Ok((own, roots))
+    let party = crate::tls_fixture::Party::load(root, leaf, key)?;
+    Ok((party.identity()?, party.roots))
 }
 
 // ---- the peer process
@@ -640,7 +617,7 @@ impl Bench {
         let policy = if self.wire.transport.encrypted() {
             let (_, roots) = identity(&files.root, &files.leaf, &files.key)?;
             TlsPolicy::with_trust(Trust::roots(roots).map_err(|e| format!("roots: {e:?}"))?)
-                .with_client_policy(crate::pki::load_client_policy())
+                .with_client_policy(LOAD.client_policy())
                 .map_err(|e| e.to_string())?
         } else {
             TlsPolicy::default()

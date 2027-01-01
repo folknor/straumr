@@ -223,7 +223,7 @@ pub fn inhibit_any_policy(skip_certs: CertificateCount) -> Extension {
 ///
 /// The RFC defines two qualifiers, which ask nothing of path validation: a pointer to a
 /// practice statement and a notice to display. Another one need not be a fault of the
-/// certificate, so it is only framed and noted here. `CaRole::check_critical_extensions`
+/// certificate, so it is only framed and noted here. `CertRole::check_critical_extensions`
 /// refuses it where the extension is critical.
 pub(super) fn parse_certificate_policies(
     value: &[u8],

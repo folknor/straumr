@@ -8,12 +8,12 @@ use straumr_server::blocking::{
     Config, Context, Decision, Disconnect, Monitoring, Server, serve_connection,
 };
 use straumr_server::{
-    BodyError, BodyLimit, InvalidSetting, ListenerEvent, Phase, RequestHead, Response,
+    BodyLimit, InvalidSetting, ListenerEvent, Phase, ReceiveError, RequestHead, Response,
 };
 use straumr_test_host::{Peer, read_head};
 use straumr_test_support::{HandClock, patience};
 
-type Answer = Decision<fn(Result<Vec<u8>, BodyError>) -> Response>;
+type Answer = Decision<fn(Result<Vec<u8>, ReceiveError>) -> Response>;
 const GET: &[u8] = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
 
 use crate::bind::Loopback as _;
@@ -433,8 +433,10 @@ fn test_unaccepted_expectation_and_oversize_never_send_continue() {
 
 #[test]
 fn monitoring_and_persistence_are_incompatible() {
-    type Completion =
-        fn(Result<Vec<u8>, BodyError>, &Context<'_>) -> Result<Response, straumr_server::Cancelled>;
+    type Completion = fn(
+        Result<Vec<u8>, ReceiveError>,
+        &Context<'_>,
+    ) -> Result<Response, straumr_server::Cancelled>;
     let mut config = Config::default();
     config.exchange.keep_alive = true;
     let monitoring = Monitoring::Disconnect(Disconnect::default());

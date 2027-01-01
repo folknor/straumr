@@ -22,14 +22,14 @@ impl ChainPurpose {
 /// The certificate's position determines critical extension processing,
 /// issuing authority and permitted key usages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CaRole {
+pub(crate) enum CertRole {
     Anchor,
     Intermediate,
     Leaf,
     OcspResponder,
 }
 
-impl CaRole {
+impl CertRole {
     pub(crate) fn permits_eku(self, eku: &ExtendedKeyUsage, purpose: &KeyPurpose) -> bool {
         match self {
             Self::Anchor | Self::Intermediate => {
@@ -52,24 +52,24 @@ impl CaRole {
     }
 }
 
-impl CaRole {
+impl CertRole {
     pub(crate) fn permits(self, status: CaStatus, usage: KeyUsage) -> bool {
         let role = self;
         use crate::x509::KeyUsageBit::KeyCertSign;
 
         let declared_ca = matches!(status, CaStatus::Ca { .. });
         match role {
-            CaRole::Anchor | CaRole::Intermediate => {
+            CertRole::Anchor | CertRole::Intermediate => {
                 (declared_ca
-                    || matches!((status, role), (CaStatus::LegacyUnstated, CaRole::Anchor)))
+                    || matches!((status, role), (CaStatus::LegacyUnstated, CertRole::Anchor)))
                     && role.permits_usage(usage)
             }
-            CaRole::Leaf => declared_ca || !usage.is_set(KeyCertSign),
-            CaRole::OcspResponder => !declared_ca && !usage.is_set(KeyCertSign),
+            CertRole::Leaf => declared_ca || !usage.is_set(KeyCertSign),
+            CertRole::OcspResponder => !declared_ca && !usage.is_set(KeyCertSign),
         }
     }
 }
-impl CaRole {
+impl CertRole {
     /// Refuses a critical extension that cannot be processed: one that nobody here knows, or
     /// not in this role, or one with something in it that nobody here knows, such as a policy
     /// qualifier or an `otherName`. RFC 5280 §4.2 asks this of whoever relies on the
@@ -108,7 +108,7 @@ impl CaRole {
 
 #[cfg(test)]
 mod tests {
-    use super::CaRole::*;
+    use super::CertRole::*;
     use crate::x509::{
         CaStatus, ExtendedKeyUsage, KeyPurpose, KeyUsage, KeyUsageBits, extension::Kind, oid,
     };

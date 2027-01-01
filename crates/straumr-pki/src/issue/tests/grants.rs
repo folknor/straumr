@@ -10,7 +10,7 @@ use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
 fn key(seed: u8) -> EcdsaPrivateKey {
     EcdsaPrivateKey::try_generate(
         CurveId::P256,
-        &mut crate::test_util::drbg(b"issuance", &[seed]),
+        &mut straumr_test_crypto::drbg(b"issuance", &[seed]),
     )
     .unwrap()
 }

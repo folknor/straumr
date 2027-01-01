@@ -12,7 +12,6 @@ use std::{
 use straumr_base::time::Timeout;
 
 use futures_lite::{AsyncRead, AsyncWrite, future};
-use straumr_base::entropy::{EntropySource, OsRng};
 use straumr_base::time::{Clock, Cutoff};
 use straumr_dial::{
     ConnectError, Connector, ConnectorStage, DialContext, DialOptions, Direct, Driver, Duplex,
@@ -55,7 +54,7 @@ use crate::opening::{ConfigError, UrlError, WsUrl};
 pub struct Dialer {
     route: Route,
     clock: Option<Arc<dyn Clock>>,
-    entropy: Arc<dyn EntropySource>,
+    entropy: straumr_base::entropy::SharedEntropy,
     timeout: Timeout,
     options: DialOptions,
     address: Option<SocketAddr>,
@@ -108,7 +107,7 @@ impl Dialer {
         Self {
             route: Route::Direct(Box::default()),
             clock: None,
-            entropy: Arc::new(OsRng),
+            entropy: straumr_base::entropy::SharedEntropy::default(),
             timeout: Timeout::After(Self::DEFAULT_TIMEOUT),
             options: DialOptions::default(),
             address: None,
@@ -135,10 +134,10 @@ impl Dialer {
     }
 
     /// Draws the opening nonce and the connection's masking keys from `source` instead of
-    /// the system's [`OsRng`]. TLS has a source of its own:
+    /// the system's [`straumr_base::entropy::OsRng`]. TLS has a source of its own:
     /// [`TlsPolicy::with_entropy`].
     #[must_use]
-    pub fn with_entropy(mut self, source: Arc<dyn EntropySource>) -> Self {
+    pub fn with_entropy(mut self, source: straumr_base::entropy::SharedEntropy) -> Self {
         self.entropy = source;
         self
     }
@@ -363,7 +362,7 @@ struct Opened {
     /// The one it was opened on.
     clock: Arc<dyn Clock>,
     driver: crate::driver::Session,
-    protocol: Option<crate::opening::client::SelectedProtocol>,
+    protocol: Option<crate::opening::Subprotocol>,
 }
 
 pub(crate) mod blocking;

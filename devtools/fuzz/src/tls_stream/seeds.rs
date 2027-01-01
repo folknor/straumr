@@ -11,8 +11,7 @@ fn seed(
     pairs: &[[u8; 2]],
     reaches: &'static [&'static str],
 ) -> Seed {
-    let [low, high] = place.to_le_bytes();
-    let input = [&[first, second, low, high][..], pairs.as_flattened()].concat();
+    let input = super::script::Header::new(first, second, place).with(pairs.as_flattened());
     Seed::new(name, input, reaches)
 }
 

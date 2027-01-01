@@ -208,7 +208,7 @@ mod tests {
 
     #[test]
     fn a_failed_private_operation_cannot_issue_a_signature() {
-        let key = crate::test_util::rsa_key_with_a_composite_factor();
+        let key = straumr_test_crypto::rsa_key_with_a_composite_factor();
         assert!(matches!(
             CertSigner::Rsa(&key).sign(b"certificate"),
             Err(Error::RsaSigning(_))
@@ -219,7 +219,7 @@ mod tests {
     /// another version of this crate. So the signatures are held to their digests.
     #[test]
     fn pss_issuance_gives_the_signatures_it_always_gave() {
-        let key = crate::test_util::rsa_test_key_a();
+        let key = straumr_test_crypto::rsa_test_key_a();
         let digests = [HashId::Sha256, HashId::Sha384, HashId::Sha512].map(|hash| {
             let signature = CertSigner::RsaPss(&key, hash).sign(b"certificate").unwrap();
             let digest = Sha256::digest(&signature);
@@ -253,8 +253,8 @@ mod tests {
                 Ok(())
             }
         }
-        let rsa = crate::test_util::rsa_test_key_a();
-        let ec = crate::test_util::p384_key(b"source");
+        let rsa = straumr_test_crypto::rsa_test_key_a();
+        let ec = straumr_test_crypto::p384_key(b"source");
         let ml = MlDsaPrivateKey::from_seed(ParameterSet::MlDsa44, &[7; 32]);
         use crate::issue::fixtures::{CrlFixture, ResponseData};
         use crate::x509::{Certificate, CertificationRequest, CrlError, DistinguishedName};

@@ -112,11 +112,11 @@ pub(super) fn upgrade_error(
     match error {
         AnswerError::Io(operation, e)
         | AnswerError::Stopped(operation, crate::driver::HandBack(e, _)) => {
+            use straumr_dial::straumr_tls::StreamFailure;
+            let failure = StreamFailure::of(&e);
             if let Some(owner) = peer
-                && matches!(
-                    straumr_dial::straumr_tls::StreamFailure::of(&e),
-                    straumr_dial::straumr_tls::StreamFailure::Tls(_)
-                )
+                && (matches!(failure, StreamFailure::Tls(_))
+                    || straumr_dial::TlsFault::local_during_exchange(&failure))
             {
                 return ConnectError::from_tls(owner, e).into();
             }
@@ -164,6 +164,8 @@ pub enum DialError {
     Url(UrlError),
     /// The request cannot be sent. Nothing was dialled.
     Config(ConfigError),
+    /// The opening request could not be buffered.
+    Allocation(crate::memory::AllocationFailed),
     /// The WebSocket connection could not be initialized.
     ConnectionSetup(straumr_base::entropy::EntropyError),
     /// The name lookup or the connection failed, that of a proxy included. The kind
@@ -175,7 +177,8 @@ pub enum DialError {
     /// certificate of this client, which it may say only after the handshake.
     Tls(ConnectError),
     /// The TLS policy for the server or a proxy cannot be used, for example
-    /// because its roots do not load. The dial it was for was not made.
+    /// because its root source is unusable. A resource shortage reading
+    /// that source is [`Self::Connect`] with a local error.
     TlsSetup(ConnectError),
     /// The connector failed, in its own words. `ProxyConnector::on_failure`
     /// hears more than fits here.
@@ -244,6 +247,7 @@ impl fmt::Debug for DialError {
             Self::Runtime => return f.write_str("Runtime"),
             Self::Url(e) => ("Url", e),
             Self::Config(e) => ("Config", e),
+            Self::Allocation(e) => ("Allocation", e),
             Self::ConnectionSetup(e) => ("ConnectionSetup", e),
             Self::Connect(e) => ("Connect", e),
             Self::Certificate(e) => ("Certificate", e),
@@ -267,6 +271,7 @@ impl fmt::Display for DialError {
             Self::Runtime => f.write_str("a Tokio runtime with timers is required"),
             Self::Url(_) => f.write_str("the URL cannot be used"),
             Self::Config(_) => f.write_str("the request cannot be sent"),
+            Self::Allocation(_) => f.write_str("could not buffer the opening request"),
             Self::ConnectionSetup(_) => f.write_str("the WebSocket could not be set up"),
             Self::Connect(e) if matches!(e.kind(), straumr_dial::ErrorKind::Local(_)) => {
                 f.write_str("the connection failed on this host")
@@ -300,6 +305,7 @@ where
         match self {
             Self::Url(e) => Some(e),
             Self::Config(e) => Some(e),
+            Self::Allocation(e) => Some(e),
             Self::Response(e) => Some(e),
             Self::Connect(e)
             | Self::Tls(e)

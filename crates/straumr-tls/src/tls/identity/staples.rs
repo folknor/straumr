@@ -5,7 +5,7 @@
 #[non_exhaustive]
 pub enum StapleError {
     /// The CRL was refused by the certificate reader.
-    Crl(straumr_pki::ConfigError),
+    Crl(straumr_pki::StapledCrlError),
     /// The OCSP response was malformed or unsuccessful.
     Ocsp(crate::x509::OcspError),
     /// The framed response exceeds the TLS 1.2 CertificateStatus limit.
@@ -36,7 +36,7 @@ where
     straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
-            Self::Crl(straumr_pki::ConfigError::StapledCrl(e)) => Some(e),
+            Self::Crl(straumr_pki::StapledCrlError::Invalid(e)) => Some(e),
             Self::Crl(e) => Some(e),
             Self::Ocsp(e) => Some(e),
             _ => None,

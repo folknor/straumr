@@ -1,4 +1,4 @@
-use super::{drive, held::Held};
+use super::held::Held;
 use crate::{
     BodyError, BodyLimit,
     exchange::{BodyBudget, TooLarge},
@@ -169,7 +169,6 @@ pub struct Body {
     length: Option<u64>,
     pub(super) state: Arc<UploadState>,
     /// Set for good by [`blocking`](Self::blocking).
-    mode: ReadMode,
     /// A read waits, and is woken when the state is closed, which its source
     /// may know nothing of.
     waits: bool,
@@ -230,7 +229,7 @@ impl AsyncRead for Body {
         cx: &mut Context<'_>,
         buf: &mut [u8],
     ) -> Poll<io::Result<usize>> {
-        self.poll_body(cx, buf).map_err(Into::into)
+        self.poll_body(cx, buf, ReadMode::Async).map_err(Into::into)
     }
 }
 impl From<Vec<u8>> for Body {
@@ -248,7 +247,6 @@ impl Body {
             declaration: None,
             length: Some(0),
             state,
-            mode: ReadMode::Async,
             waits: false,
             watchers: Vec::new(),
         }
@@ -262,7 +260,6 @@ impl Body {
             declaration: None,
             length: state.left(),
             state,
-            mode: ReadMode::Async,
             waits: false,
             watchers: Vec::new(),
         }
@@ -332,8 +329,9 @@ impl Body {
         &mut self,
         cx: &mut Context<'_>,
         buf: &mut [u8],
+        mode: ReadMode,
     ) -> Poll<Result<usize, BodyError>> {
-        let result = self.poll_source(cx, buf);
+        let result = self.poll_source(cx, buf, mode);
         if matches!(result, Poll::Ready(Err(_))) {
             self.watchers = Vec::new();
         }
@@ -352,6 +350,7 @@ impl Body {
         &mut self,
         cx: &mut Context<'_>,
         buf: &mut [u8],
+        mode: ReadMode,
     ) -> Poll<Result<usize, BodyError>> {
         // Whoever polled last need not be the one who does now.
         self.stop_waiting();
@@ -380,7 +379,7 @@ impl Body {
         } else {
             &mut buf[..cap]
         };
-        let polled = source.poll_feed(cx, out, self.mode);
+        let polled = source.poll_feed(cx, out, mode);
         if polled.is_pending() {
             self.waits = true;
             ready!(self.state.poll_closed(Waiting::Reader, cx));
@@ -393,15 +392,21 @@ impl Body {
             Err(error) => return Poll::Ready(Err(error)),
         };
         if self.budget.take(n).is_err() {
-            return Poll::Ready(Err(self.state.fail(BodyError::TooLarge)));
+            return Poll::Ready(Err(self
+                .state
+                .fail(BodyError::Receive(crate::ReceiveError::TooLarge))));
         }
         let ended = self.state.delivered(n)?;
         // Without any lock held, as this is somebody else's code.
         self.tell(&buf[..n], ended);
         Poll::Ready(Ok(n))
     }
-    pub(crate) async fn read(&mut self, buf: &mut [u8]) -> Result<usize, BodyError> {
-        poll_fn(|cx| self.poll_body(cx, buf)).await
+    pub(crate) async fn read(
+        &mut self,
+        buf: &mut [u8],
+        mode: ReadMode,
+    ) -> Result<usize, BodyError> {
+        poll_fn(|cx| self.poll_body(cx, buf, mode)).await
     }
     /// Take the body for whoever is to have all of it. What stays has nothing to
     /// give and says [`BodyError::Unavailable`]. Its state is another one, since
@@ -413,17 +418,10 @@ impl Body {
             declaration: self.declaration.clone(),
             length: self.length,
             state: Arc::default(),
-            mode: ReadMode::Async,
             waits: false,
             watchers: Vec::new(),
         };
         std::mem::replace(self, spent)
-    }
-    /// Whether the peer is waited for on the calling thread from here on, and
-    /// whether it was before.
-    #[cfg(feature = "multipart")]
-    pub(crate) fn set_mode(&mut self, mode: ReadMode) -> ReadMode {
-        std::mem::replace(&mut self.mode, mode)
     }
     /// See [`Feed::park`].
     pub(crate) fn park(&mut self, on: bool) {
@@ -460,16 +458,14 @@ impl Body {
     /// Read synchronously, in a synchronous handler or layer, or on a thread
     /// of your own. Never block the task driving a Tokio connection, which
     /// supplies this reader's input.
-    pub fn blocking(mut self) -> BlockingBody {
-        self.mode = ReadMode::Blocking;
+    pub fn blocking(self) -> BlockingBody {
         BlockingBody(self)
     }
     /// Collect only up to the route limit and the caller's independent cap. The
     /// cap is on what this call reads, the route limit on the whole body. A body
     /// passed on to another app has the limits of all its routes.
     pub async fn collect(mut self, cap: BodyLimit) -> Result<Vec<u8>, BodyError> {
-        self.budget.restrict_collection(cap);
-        self.rest().await
+        self.receive(ReadMode::Async, cap).await
     }
     /// Receive all that is still to come, up to this cap, and keep the body, which has
     /// ended then. In blocking mode it is waited for on the calling thread.
@@ -479,26 +475,17 @@ impl Body {
         cap: BodyLimit,
     ) -> Result<Vec<u8>, BodyError> {
         self.budget.restrict_collection(cap);
-        struct Restore<'a>(&'a mut Body, ReadMode);
-        impl Drop for Restore<'_> {
-            fn drop(&mut self) {
-                self.0.mode = self.1;
-            }
-        }
-        let before = self.mode;
-        if mode == ReadMode::Blocking {
-            self.mode = mode;
-        }
-        let guard = Restore(self, before);
-        guard.0.rest().await
-    }
-    async fn rest(&mut self) -> Result<Vec<u8>, BodyError> {
         let mut data = Vec::new();
         // Incoming yields between packets. Growing the read buffer to its
         // capacity on each poll would repeatedly clear the same spare bytes.
-        let mut buf = vec![0; self.budget.read_size(drive::BLOCK).max(1)];
+        let mut buf = vec![
+            0;
+            self.budget
+                .read_size(crate::tuning::streaming::COLLECTION_READ)
+                .max(1)
+        ];
         loop {
-            let n = self.read(&mut buf).await?;
+            let n = self.read(&mut buf, mode).await?;
             if n == 0 {
                 return Ok(data);
             }
@@ -511,13 +498,13 @@ impl Body {
 pub struct BlockingBody(Body);
 impl Read for BlockingBody {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        Ok(block_on(self.0.read(buf))?)
+        Ok(block_on(self.0.read(buf, ReadMode::Blocking))?)
     }
 }
 impl BlockingBody {
     /// The whole body, up to the route limit and this cap.
-    pub fn collect(self, cap: BodyLimit) -> Result<Vec<u8>, BodyError> {
-        block_on(self.0.collect(cap))
+    pub fn collect(mut self, cap: BodyLimit) -> Result<Vec<u8>, BodyError> {
+        block_on(self.0.receive(ReadMode::Blocking, cap))
     }
 }
 
@@ -529,8 +516,8 @@ mod tests {
     use std::sync::Mutex;
 
     #[test]
-    fn cancelling_receive_restores_the_read_mode() {
-        struct WaitingFeed;
+    fn each_read_chooses_its_mode_even_after_cancellation() {
+        struct WaitingFeed(Arc<Mutex<Vec<ReadMode>>>);
         impl Feed for WaitingFeed {
             fn poll_feed(
                 &mut self,
@@ -538,7 +525,7 @@ mod tests {
                 _: &mut [u8],
                 mode: ReadMode,
             ) -> Poll<Result<usize, BodyError>> {
-                assert_eq!(mode, ReadMode::Blocking);
+                self.0.lock().unwrap().push(mode);
                 Poll::Pending
             }
         }
@@ -547,14 +534,21 @@ mod tests {
             Deadline::Never,
             &system(),
         ));
-        let mut body = Body::new(Box::new(WaitingFeed), state);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut body = Body::new(Box::new(WaitingFeed(Arc::clone(&seen))), state);
         assert!(
             block_on(futures_lite::future::poll_once(
                 body.receive(ReadMode::Blocking, BodyLimit(1))
             ))
             .is_none()
         );
-        assert_eq!(body.mode, ReadMode::Async);
+        assert!(
+            block_on(futures_lite::future::poll_once(
+                futures_lite::AsyncReadExt::read(&mut body, &mut [0])
+            ))
+            .is_none()
+        );
+        assert_eq!(*seen.lock().unwrap(), [ReadMode::Blocking, ReadMode::Async]);
     }
 
     #[test]
@@ -611,11 +605,18 @@ mod tests {
         let source = Source(Arc::clone(&state), Arc::clone(&gone));
         let mut body = Body::new(Box::new(source), state);
         body.enter(BodyLimit(1)).unwrap();
-        assert_eq!(block_on(body.read(&mut [0; 2])).unwrap(), 1);
+        assert_eq!(
+            block_on(body.read(&mut [0; 2], crate::streaming::body::ReadMode::Async)).unwrap(),
+            1
+        );
         assert!(gone.lock().unwrap().is_empty());
         for _ in 0..2 {
-            let error = block_on(body.read(&mut [0])).unwrap_err();
-            assert!(matches!(error, BodyError::TooLarge));
+            let error =
+                block_on(body.read(&mut [0], crate::streaming::body::ReadMode::Async)).unwrap_err();
+            assert!(matches!(
+                error,
+                BodyError::Receive(crate::ReceiveError::TooLarge)
+            ));
             // The body is still held, and says why it failed.
             assert_eq!(*gone.lock().unwrap(), [true]);
         }

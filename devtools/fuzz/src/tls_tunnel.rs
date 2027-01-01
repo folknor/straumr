@@ -165,7 +165,7 @@ struct World {
     /// off is made again: the outer session can hold more by then than the inner one has asked for.
     starved: bool,
     /// Of whoever waits for input.
-    reader: Option<Waker>,
+    reader: straumr_fuzz_engine::wire::ReplyWaiter,
     /// Of the call that was last given up for want of input. Its wake is still owed.
     sleeper: Option<Arc<Flag>>,
 }
@@ -256,9 +256,7 @@ impl Lent {
     ) -> Poll<io::Result<T>> {
         let mut world = self.0.borrow_mut();
         let answer = call(&mut world);
-        if matches!(answer, Answer::Nothing) {
-            world.reader = Some(cx.waker().clone());
-        }
+        world.reader.observe(cx, &answer);
         answer.poll(cx)
     }
 }
@@ -331,7 +329,7 @@ fn finish<T>(
         }
         let mut now = world.borrow_mut();
         if !now.waiting() {
-            assert!(now.reader.is_some(), "nobody would wake it");
+            assert!(now.reader.waiting(), "nobody would wake it");
             now.sleeper = Some(flag);
             return None;
         }
@@ -418,16 +416,52 @@ struct Script {
     deeds: VecDeque<Deed>,
 }
 
+prefix!(Header { flags, end, count });
+const TOKIO: u8 = 1;
+const OUTER_SERVER: u8 = 2;
+const INNER_SERVER: u8 = 4;
+const OUTER_13: u8 = 8;
+const INNER_13: u8 = 16;
+const CLOSES: u8 = 4;
+const ANSWERS: u8 = 32;
+
+// The residue chooses an operation, including for noncanonical tags.
+const WRITE: u8 = 0;
+const READ: u8 = 1;
+const FLUSH: u8 = 2;
+const SAY: u8 = 3;
+const OUTER_UPDATE: u8 = 4;
+const INNER_UPDATE: u8 = 5;
+const GATE: u8 = 6;
+const TAGS: u8 = GATE + 1;
+
+#[test]
+fn tunnel_header() {
+    assert!(Script::read(&[1, 2]).is_none());
+    let h = Header {
+        flags: TOKIO | INNER_13,
+        end: CLOSES,
+        count: 34,
+    };
+    assert_eq!(h.with(&[8]), [17, 4, 34, 8]);
+    let read = Script::read(&[17, 4, 34, 8]).unwrap();
+    assert!(read.tokio && !read.closes);
+    assert_eq!(read.answers, [8]);
+    let alias = Script::read(&[0, 0, 0, 8, 9, 6]).unwrap();
+    assert!(matches!(alias.ops.as_slice(), [Op::Read(10)]));
+    assert_eq!(Script::read(&[0, 0, 33, 1, 2]).unwrap().answers, [1]);
+}
+
 impl Script {
     fn read(data: &[u8]) -> Option<Self> {
-        let (&[flags, end, count], rest) = data.split_first_chunk::<3>()?;
-        let bit = |n: u8| flags & 1 << n != 0;
-        let (answers, pairs) = rest.split_at(usize::from(count % 32).min(rest.len()));
+        let (Header { flags, end, count }, rest) = Header::read(data)?;
+        let bit = |n: u8| flags & n != 0;
+        let (answers, pairs) = rest.split_at(usize::from(count % ANSWERS).min(rest.len()));
         let finales = [Finale::Both, Finale::Inner, Finale::Outer, Finale::Cut];
         let mut script = Self {
-            tokio: bit(0),
-            roles: [bit(1), bit(2)].map(Endpoint::from_server_bit),
-            versions: [bit(3), bit(4)].map(|v| {
+            tokio: bit(TOKIO),
+            roles: [bit(OUTER_SERVER), bit(INNER_SERVER)].map(Endpoint::from_server_bit),
+            versions: [bit(OUTER_13), bit(INNER_13)].map(|v| {
                 if v {
                     ProtocolVersion::TLSv1_3
                 } else {
@@ -437,7 +471,7 @@ impl Script {
             finale: finales[usize::from(end % 4)],
             // Before TLS 1.3 a goodbye of ours ends the outer session both ways, and nothing of
             // the inner one arrives any more. Only the asynchronous stream says that one too.
-            closes: end & 4 != 0 && !(bit(0) && !bit(3)),
+            closes: end & CLOSES != 0 && !(bit(TOKIO) && !bit(OUTER_13)),
             answers: answers.to_vec(),
             ops: Vec::new(),
             deeds: VecDeque::new(),
@@ -445,25 +479,28 @@ impl Script {
         let (mut said, mut written, mut updates) = (0, 0, 0);
         for &[tag, argument] in pairs.as_chunks::<2>().0 {
             let small = usize::from(argument);
-            match tag % 7 {
-                0 if written + small * 80 <= BUDGET => {
+            match tag % TAGS {
+                WRITE if written + small * 80 <= BUDGET => {
                     written += small * 80;
                     script.ops.push(Op::Write(small * 80));
                 }
-                1 => script.ops.push(Op::Read(1 + small)),
-                2 => script.ops.push(Op::Flush),
-                3 if said + small * 64 < BUDGET => {
+                READ => script.ops.push(Op::Read(1 + small)),
+                FLUSH => script.ops.push(Op::Flush),
+                SAY if said + small * 64 < BUDGET => {
                     said += 1 + small * 64;
                     script.deeds.push_back(Deed::Say(1 + small * 64));
                 }
-                layer @ (4 | 5)
-                    if script.versions[usize::from(layer - 4)] == ProtocolVersion::TLSv1_3
+                layer @ (OUTER_UPDATE | INNER_UPDATE)
+                    if script.versions[usize::from(layer - OUTER_UPDATE)]
+                        == ProtocolVersion::TLSv1_3
                         && updates < UPDATES =>
                 {
                     updates += 1;
-                    script.deeds.push_back(Deed::Update { inner: layer == 5 });
+                    script.deeds.push_back(Deed::Update {
+                        inner: layer == INNER_UPDATE,
+                    });
                 }
-                6 => script.deeds.push_back(Deed::Gate(small * 16)),
+                GATE => script.deeds.push_back(Deed::Gate(small * 16)),
                 _ => {}
             }
         }
@@ -529,7 +566,7 @@ fn run(data: &[u8], marks: &mut Marks) {
         },
         shaking: !script.tokio,
         starved: false,
-        reader: None,
+        reader: Default::default(),
         sleeper: None,
     }));
     world.borrow_mut().go_on();
@@ -630,10 +667,8 @@ fn run(data: &[u8], marks: &mut Marks) {
 }
 
 fn seeds() -> Vec<Seed> {
-    const TOKIO: u8 = 1;
-    const SERVES: u8 = 1 << 1 | 1 << 2;
-    const TLS13: u8 = 1 << 3 | 1 << 4;
-    const CLOSES: u8 = 4;
+    const SERVES: u8 = OUTER_SERVER | INNER_SERVER;
+    const TLS13: u8 = OUTER_13 | INNER_13;
     // Short, put off, interrupted and yielded.
     use straumr_fuzz_engine::wire::{Cue, code};
     const HOLDS: &[u8] = &[
@@ -646,21 +681,22 @@ fn seeds() -> Vec<Seed> {
         code(150, Cue::Take(7)),
     ];
     let talk = [
-        [0, 200],
-        [3, 90],
-        [1, 40],
-        [4, 0],
-        [5, 0],
-        [6, 9],
-        [3, 255],
-        [2, 0],
-        [0, 3],
-        [1, 255],
-        [3, 0],
+        [WRITE, 200],
+        [SAY, 90],
+        [READ, 40],
+        [OUTER_UPDATE, 0],
+        [INNER_UPDATE, 0],
+        [GATE, 9],
+        [SAY, 255],
+        [FLUSH, 0],
+        [WRITE, 3],
+        [READ, 255],
+        [SAY, 0],
     ];
     let seed = |flags: u8, end: u8, answers: &[u8]| {
         let count = u8::try_from(answers.len()).unwrap();
-        [&[flags, end, count], answers, talk.as_flattened()].concat()
+        assert!(count < ANSWERS);
+        Header { flags, end, count }.with(&[answers, talk.as_flattened()].concat())
     };
     let old = &["opened", "whole", "end"][..];
     vec![
@@ -683,7 +719,11 @@ fn seeds() -> Vec<Seed> {
             &["opened", "whole", "new keys", "closed", "end"],
         ),
         // The server of the outer session is the client of the inner one, of another version.
-        Seed::new("mixed", seed(TOKIO | 1 << 1 | 1 << 3, 1, HOLDS), old),
+        Seed::new(
+            "mixed",
+            seed(TOKIO | OUTER_SERVER | OUTER_13, 1, HOLDS),
+            old,
+        ),
         Seed::new(
             "only the outer goodbye",
             seed(0, 2, HOLDS),

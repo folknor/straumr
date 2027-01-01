@@ -17,11 +17,8 @@ use crate::common::{Args, Failure, Outcome, Report, needs_observer, observe};
 use std::hint::black_box;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, PoisonError};
-use straumr_bench::figure::field;
-#[path = "../../../../crates/straumr-crypto/src/fixture_drbg.rs"]
-mod fixture_drbg;
-use fixture_drbg::FixtureDrbg;
 use straumr_base::entropy::{EntropyError, EntropySource, OsRng};
+use straumr_bench::figure::field;
 use straumr_crypto::ec::{
     Curve, CurveId, EcdhPrivateKey, EcdhPublicKey, EcdsaPrivateKey, P256, P384, X25519PrivateKey,
     X25519PublicKey,
@@ -32,6 +29,7 @@ use straumr_crypto::rng::RngCore as _;
 use straumr_crypto::rsa::RsaPrivateKey;
 use straumr_diagnostics::EventRef;
 use straumr_pki::signature_registry::Use;
+use straumr_test_crypto::FixtureDrbg;
 use straumr_tls::signature_registry::find_by_tls_scheme;
 use straumr_tls::tls::{
     HandshakeSigner as _, LocalSigner, ProtocolVersion, SignProgress, SigningKey,

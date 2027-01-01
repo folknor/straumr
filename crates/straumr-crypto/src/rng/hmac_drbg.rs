@@ -377,7 +377,7 @@ mod tests {
         let broken = straumr_base::entropy::entropy_source(|_| {
             Err(straumr_base::entropy::EntropyError::Unavailable)
         });
-        let mut secure = SecureDrbg::<Sha256>::new(&*source, b"context").unwrap();
+        let mut secure = SecureDrbg::<Sha256>::new(&source, b"context").unwrap();
         let mut reference = HmacDrbg::<Sha256>::new(DrbgInput {
             seed: &[13; 32],
             nonce: &[13; 16],
@@ -385,12 +385,12 @@ mod tests {
         })
         .unwrap();
         assert_eq!(
-            secure.reseed(&*broken, &[]),
+            secure.reseed(&broken, &[]),
             Err(straumr_base::entropy::EntropyError::Unavailable)
         );
         for reseed in [false, true] {
             if reseed {
-                secure.reseed(&*source, b"more").unwrap();
+                secure.reseed(&source, b"more").unwrap();
                 reference.reseed(&[13; 32], b"more").unwrap();
             }
             let (mut a, mut b) = ([0; 48], [0; 48]);

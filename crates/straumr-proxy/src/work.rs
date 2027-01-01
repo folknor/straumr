@@ -509,9 +509,9 @@ pub(crate) struct Errand {
 impl Errand {
     /// Of an owner that is like no other.
     pub(crate) fn new() -> Self {
-        static OWNERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static OWNERS: straumr_base::ids::Numbers = straumr_base::ids::Numbers::new();
         Self {
-            owner: OWNERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            owner: OWNERS.issue_or_abort().get(),
             script: None,
         }
     }

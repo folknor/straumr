@@ -25,6 +25,7 @@ mod pki;
 mod proxy;
 mod server;
 mod sftp;
+mod tls_fixture;
 mod tls_stream;
 mod ws;
 

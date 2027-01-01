@@ -17,17 +17,13 @@ use std::{
 pub(super) enum Ask {
     /// A connection that waits for a request is to run again when there is input, or when the
     /// server stops or wants its place.
-    Idle {
-        times: Times,
-        /// None for a timed retry after interruption, otherwise input
-        /// and possibly room for what TLS still owes the peer.
-        room: Option<bool>,
-    },
+    Idle { times: Times, interest: Interest },
     /// A parked session is to run again when there is input. This also has whatever can have
     /// ended the wait before it began: the session was `rung`, its output failed on
     /// another thread, or the connection was woken by a stop or an eviction that the session
     /// has not been `told` of.
     Session {
+        interest: Interest,
         times: Times,
         rung: Arc<AtomicBool>,
         outbox: Arc<Outbox>,
@@ -43,8 +39,7 @@ pub(super) enum Ask {
     /// progress or has heard of a stop by then says nothing about that.
     #[cfg(feature = "h2")]
     Duplex {
-        input: bool,
-        room: bool,
+        interest: Interest,
         wake: straumr_base::time::Deadline,
         retry: bool,
         told: bool,

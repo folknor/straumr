@@ -115,9 +115,9 @@ impl Premaster {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_util::FixtureDrbg;
     use straumr_crypto::ec::{CurveId, EcPublicKey};
     use straumr_crypto::hash::Sha256;
+    use straumr_test_crypto::FixtureDrbg;
 
     /// With the length of a share and of a secret, and what the points are on.
     const CURVES: [(Curve, usize, usize, Option<CurveId>); 3] = [
@@ -129,7 +129,7 @@ mod tests {
     const CKE: HandshakeMessage = HandshakeMessage::ClientKeyExchange;
 
     fn rng(tag: &[u8]) -> FixtureDrbg<Sha256> {
-        crate::test_util::drbg(tag, b"ecdhe-tests")
+        straumr_test_crypto::drbg(tag, b"ecdhe-tests")
     }
 
     #[test]

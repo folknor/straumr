@@ -396,7 +396,7 @@ fn resume(raw: &mut Vec<u8>) {
 }
 
 /// Puts `list` in place of the extensions at `at`.
-fn end_with(raw: &mut Vec<u8>, at: usize, list: &[u8]) {
+pub(super) fn end_with(raw: &mut Vec<u8>, at: usize, list: &[u8]) {
     let Ok(len) = u16::try_from(list.len()) else {
         return;
     };

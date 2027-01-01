@@ -780,7 +780,7 @@ mod tests {
     #[test]
     fn a_certificate_is_valid_across_the_epoch() {
         use crate::x509::{CertSigner, Certificate, DistinguishedName};
-        let key = crate::test_util::p384_key(b"epoch");
+        let key = straumr_test_crypto::p384_key(b"epoch");
         let before = |second| Time::utc(1969, 12, 31, 23, 59, second);
         let cert = Certificate::fixture_self_hosts(
             &CertSigner::Ecdsa(&key),

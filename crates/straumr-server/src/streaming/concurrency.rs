@@ -1,5 +1,11 @@
 //! A limit on how much of an application runs at once, whose callers can wait
 //! their turn.
+//!
+//! Admission and expiry must see time in lock order. A reading taken before
+//! locking could admit an expired waiter or put it behind a later deadline.
+//! Only the two internal clocks can run under this lock. The queue also
+//! needs to cancel timers and expire tasks that nobody polls, operations
+//! that the base clock alone does not provide.
 mod timers;
 #[derive(Debug, Default, Clone, Copy, Eq, PartialEq, Hash, Ord, PartialOrd)]
 struct WaiterId(u64);
@@ -92,6 +98,9 @@ enum Outcome {
 }
 impl Line {
     /// Settle ties in FIFO order using the clock sampled with the line locked.
+    /// A sample from before the lock can precede a deadline already passed
+    /// when a place is taken, or put deadlines out of order in this line.
+    /// Only our own clocks may run here. A caller clock could reenter the queue.
     fn expire(&mut self, now: straumr_base::time::Reading, wakes: &mut Vec<CallerWaker>) {
         while let Some(first) = self.waiting.first_entry()
             && first.get().end.passed(now).unwrap_or(true)
@@ -447,7 +456,7 @@ impl Drop for Turn<'_> {
     }
 }
 
-/// A 503 with this as its [`refusal`](Reply::refusal).
+/// A 503 with this as its [`refusal`](Reply::outcome).
 impl From<NoPlace> for Reply {
     fn from(error: NoPlace) -> Self {
         super::Refusal::from(error).into()
@@ -869,7 +878,7 @@ mod tests {
         let reply = Reply::from(error);
         assert_eq!(reply.response().status(), 503);
         assert_eq!(
-            reply.refusal().unwrap().diagnostic(),
+            reply.outcome().refusal().unwrap().diagnostic(),
             crate::model::ServerRefusal::PlaceTimerStopped
         );
         assert_eq!(clock.pending(), 0);
@@ -892,8 +901,8 @@ mod tests {
         assert!(cause.is::<io::Error>());
         let reply = Reply::from(io::Error::from(error));
         assert_eq!(reply.response().status(), 503);
-        assert!(reply.error().is_none());
-        let refusal = reply.refusal().unwrap();
+        assert!(reply.outcome().failure().is_none());
+        let refusal = reply.outcome().refusal().unwrap();
         assert!(matches!(
             refusal,
             super::super::Refusal::Place(NoPlace::NoThread(_))

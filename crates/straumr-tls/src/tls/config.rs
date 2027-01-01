@@ -26,14 +26,14 @@ pub(crate) use alpn::AlpnList;
 pub use alpn::{AlpnError, AlpnOffer, InvalidAlpnName};
 use compile::{CompiledClient, ServerEngines};
 pub use error::{ConfigError, Http2Baseline, PlatformConflict};
-use straumr_base::entropy::{EntropySource, OsRng};
+use straumr_base::entropy::EntropySource;
 use straumr_base::time::WallClock;
 use straumr_host::SystemClock;
 
 /// Report at the draw, whether the engine or a device asks. A shared borrow
 /// already implements the generator traits used by the cryptography.
 #[derive(Clone)]
-pub(crate) struct ConfigRng(Arc<dyn EntropySource>);
+pub(crate) struct ConfigRng(straumr_base::entropy::SharedEntropy);
 
 /// For a [`HandshakeSigner`](super::HandshakeSigner), which is given the source itself. The
 /// failure is reported where it was asked for bytes: an error that a signer returns need
@@ -60,7 +60,7 @@ impl Default for Common {
     fn default() -> Self {
         Self {
             clock: Arc::new(SystemClock),
-            rng: ConfigRng(Arc::new(OsRng)),
+            rng: ConfigRng(straumr_base::entropy::SharedEntropy::default()),
             record_size_limit: None,
             require_extended_master_secret: true,
             key_log: None,
@@ -408,7 +408,7 @@ impl ClientConfig {
     pub fn with_runtime(
         mut self,
         require_extended_master_secret: Option<bool>,
-        entropy: Option<Arc<dyn EntropySource>>,
+        entropy: Option<straumr_base::entropy::SharedEntropy>,
         clock: Option<Arc<dyn WallClock>>,
     ) -> Result<Self, ConfigError> {
         let settings = Arc::make_mut(&mut self.settings);
@@ -466,7 +466,7 @@ impl ClientConfig {
     }
 
     /// Where its randomness comes from.
-    pub fn entropy_source(&self) -> &Arc<dyn EntropySource> {
+    pub fn entropy_source(&self) -> &straumr_base::entropy::SharedEntropy {
         &self.engines.common.rng.0
     }
 
@@ -582,7 +582,7 @@ impl ServerConfig {
     }
 
     /// Where its randomness comes from.
-    pub fn entropy_source(&self) -> &Arc<dyn EntropySource> {
+    pub fn entropy_source(&self) -> &straumr_base::entropy::SharedEntropy {
         &self.engines.common.rng.0
     }
 }
@@ -621,8 +621,8 @@ macro_rules! common_settings {
 
             /// Draws all randomness, for keys, randoms and signature salts, from `source`
             /// (e.g. a TPM/HSM RNG) instead of the system's
-            /// [`OsRng`][straumr_base::entropy::OsRng]. See [`EntropySource`].
-            pub fn rng(mut self, source: Arc<dyn EntropySource>) -> Self {
+            /// [`straumr_base::entropy::OsRng`]. See [`EntropySource`].
+            pub fn rng(mut self, source: straumr_base::entropy::SharedEntropy) -> Self {
                 self.settings.common.rng = ConfigRng(source);
                 self
             }
@@ -776,7 +776,7 @@ impl ClientTarget {
     pub fn with_runtime(
         mut self,
         required: Option<bool>,
-        entropy: Option<Arc<dyn EntropySource>>,
+        entropy: Option<straumr_base::entropy::SharedEntropy>,
         clock: Option<Arc<dyn WallClock>>,
     ) -> Result<Self, ConfigError> {
         self.config = self.config.with_runtime(required, entropy, clock)?;
@@ -898,20 +898,16 @@ fn runtime_variants_keep_builder_and_engine_in_agreement() {
     );
     let base = build(ClientPolicy::public());
     let clock: Arc<dyn WallClock> = Arc::new(SystemClock);
-    let rng: Arc<dyn EntropySource> = Arc::new(OsRng);
+    let rng: straumr_base::entropy::SharedEntropy = straumr_base::entropy::SharedEntropy::default();
     let variant = base
         .clone()
-        .with_runtime(
-            Some(false),
-            Some(Arc::clone(&rng)),
-            Some(Arc::clone(&clock)),
-        )
+        .with_runtime(Some(false), Some(rng.clone()), Some(Arc::clone(&clock)))
         .unwrap();
     assert!(Arc::ptr_eq(&base.engines.plan, &variant.engines.plan));
     for config in [variant.clone(), variant.to_builder().build().unwrap()] {
         assert!(!config.engines.common.core.require_extended_master_secret);
         assert!(Arc::ptr_eq(&clock, &config.engines.common.core.clock));
-        assert!(Arc::ptr_eq(&rng, config.entropy_source()));
+        assert!(&rng == config.entropy_source());
     }
     assert!(base.engines.common.core.require_extended_master_secret);
 }

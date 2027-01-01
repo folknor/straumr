@@ -5,7 +5,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 # The code is MIT OR Apache-2.0. The Public Suffix List data
-# (src/pki/public_suffix_list.rs) is MPL-2.0. It is compiled in only with
+# (src/ident/public_suffix_list.rs) is MPL-2.0. It is compiled in only with
 # the `public-suffix` feature, but ships in the published package either way,
 # so the licence names both.
 license = "(MIT OR Apache-2.0) AND MPL-2.0"
@@ -50,6 +50,7 @@ rustix = { workspace = true, features = ["fs"] }
 windows-sys = { workspace = true, features = ["Win32_Foundation"] }
 
 [dev-dependencies]
+straumr-test-crypto.workspace = true
 straumr-diagnostics = { workspace = true, features = ["observer"] }
 straumr-test-support.workspace = true
 # For the format of the x509-limbo corpus, whose objects are read without leeway.

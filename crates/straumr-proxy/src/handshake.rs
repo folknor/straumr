@@ -9,7 +9,6 @@ use crate::secret::SecretBuf;
 use crate::target::Target;
 use crate::tuning::handshake::{HANDSHAKE_BYTES, HEAD_BYTES, LOGIN_REQUESTS};
 use std::{fmt, num::NonZeroUsize, sync::Arc};
-use straumr_base::entropy::EntropySource;
 use straumr_http_core::Limits as HttpLimits;
 
 /// What the driver has to do next. `Debug` shows no bytes, since they can hold a
@@ -191,7 +190,7 @@ impl Phase {
 
 impl Handshake {
     /// Supplies entropy for HTTP Digest client nonces.
-    pub fn with_entropy(mut self, entropy: Arc<dyn EntropySource>) -> Self {
+    pub fn with_entropy(mut self, entropy: straumr_base::entropy::SharedEntropy) -> Self {
         if let Protocol::Connect(connect) = &mut self.protocol {
             connect.entropy = entropy;
         }
@@ -215,7 +214,7 @@ impl Handshake {
             target,
             limits,
             login,
-            Arc::new(straumr_base::entropy::OsRng),
+            straumr_base::entropy::SharedEntropy::default(),
             Arc::default(),
         )
     }
@@ -225,7 +224,7 @@ impl Handshake {
         target: &Target,
         limits: Limits,
         login: crate::auth::RouteLogin,
-        entropy: Arc<dyn EntropySource>,
+        entropy: straumr_base::entropy::SharedEntropy,
         nonces: Arc<Nonces>,
     ) -> Result<Self> {
         let left = limits.total_bytes();

@@ -5,13 +5,7 @@
 //! source of its masking keys. A deadline belongs to one opening, and the clock is chosen with
 //! the driver.
 
-use std::sync::Arc;
-
-use straumr_base::{
-    entropy::{EntropyError, EntropySource, OsRng},
-    ids::ConnectionId,
-    time::Timeout,
-};
+use straumr_base::{entropy::EntropyError, ids::ConnectionId, time::Timeout};
 
 use crate::engine::{Connection, Keepalive, Limits};
 
@@ -171,7 +165,10 @@ impl ConnectionOptions {
     ///
     /// [`EntropyError`] when that source cannot supply the first batch of masking keys.
     pub fn client(&self) -> Result<Connection, EntropyError> {
-        self.client_numbered(ConnectionId::next(), Arc::new(OsRng))
+        self.client_numbered(
+            ConnectionId::next(),
+            straumr_base::entropy::SharedEntropy::default(),
+        )
     }
 
     /// As [`client`](Self::client), with the number that the connection has already and
@@ -185,18 +182,17 @@ impl ConnectionOptions {
     /// # Examples
     ///
     /// ```
-    /// use std::sync::Arc;
-    /// use straumr_ws::{ConnectionId, ConnectionOptions, entropy::OsRng};
+    /// use straumr_ws::{ConnectionId, ConnectionOptions, entropy::SharedEntropy};
     ///
     /// let id = ConnectionId::next();
-    /// let connection = ConnectionOptions::new().client_numbered(id, Arc::new(OsRng))?;
+    /// let connection = ConnectionOptions::new().client_numbered(id, SharedEntropy::default())?;
     /// assert_eq!(connection.id(), id);
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn client_numbered(
         &self,
         id: ConnectionId,
-        masks: Arc<dyn EntropySource>,
+        masks: straumr_base::entropy::SharedEntropy,
     ) -> Result<Connection, EntropyError> {
         Connection::for_client(self, id, masks)
     }

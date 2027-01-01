@@ -658,7 +658,7 @@ fn an_unsigned_certificate_can_be_inspected_and_not_verified() {
     assert_eq!(cert.extensions().unwrap().len(), 1);
     assert_eq!(cert.validity().unwrap().not_after(), at(2));
     assert_eq!(cert.signature_algorithm_oid().unwrap(), private(1));
-    let key = crate::test_util::rsa_test_key_a();
+    let key = straumr_test_crypto::rsa_test_key_a();
     let key = straumr_crypto::keys::AnyPublicKey::Rsa(key.public_key().clone());
     assert_eq!(
         cert.verify_signature_with(&key),

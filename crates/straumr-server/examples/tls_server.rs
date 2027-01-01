@@ -1,10 +1,10 @@
 use straumr_server::{
-    BodyError, Response,
+    ReceiveError, Response,
     blocking::{Config, Decision, Server},
     tls::{Acceptor, Identity},
 };
 
-type HandlerDecision = Decision<fn(Result<Vec<u8>, BodyError>) -> Response>;
+type HandlerDecision = Decision<fn(Result<Vec<u8>, ReceiveError>) -> Response>;
 
 fn main() -> std::io::Result<()> {
     let identity = Identity::self_signed_loopback(&["localhost"])?;

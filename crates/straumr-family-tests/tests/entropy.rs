@@ -10,7 +10,7 @@ use std::{
         mpsc::{Receiver, Sender, channel},
     },
 };
-use straumr_base::entropy::{EntropyError, EntropySource, entropy_source};
+use straumr_base::entropy::{EntropyError, entropy_source};
 use straumr_dial::Dispatch;
 use straumr_http::{Body, Multipart, Request};
 use straumr_pki::RootCertStore;
@@ -57,7 +57,9 @@ impl Write for Requests {
 }
 
 /// The version is asked for with the one session, and nothing of the upload.
-fn upload(source: &Arc<dyn EntropySource>) -> (straumr_base::ids::SessionId, straumr_sftp::Error) {
+fn upload(
+    source: &straumr_base::entropy::SharedEntropy,
+) -> (straumr_base::ids::SessionId, straumr_sftp::Error) {
     let (stop, stopped) = channel();
     let (ask, asked) = channel();
     let server = Server {
@@ -66,7 +68,7 @@ fn upload(source: &Arc<dyn EntropySource>) -> (straumr_base::ids::SessionId, str
         stopped,
     };
     let options = SessionOptions {
-        entropy: Arc::clone(source),
+        entropy: source.clone(),
         ..SessionOptions::default()
     };
     let interrupt = Box::new(move || drop(stop));
@@ -82,17 +84,19 @@ fn upload(source: &Arc<dyn EntropySource>) -> (straumr_base::ids::SessionId, str
     )
 }
 
-fn hello(source: &Arc<dyn EntropySource>) -> Result<Connection, straumr_tls::tls::Error> {
+fn hello(
+    source: &straumr_base::entropy::SharedEntropy,
+) -> Result<Connection, straumr_tls::tls::Error> {
     Connection::client(&config(source))
 }
 
-fn config(source: &Arc<dyn EntropySource>) -> straumr_tls::tls::ClientTarget {
+fn config(source: &straumr_base::entropy::SharedEntropy) -> straumr_tls::tls::ClientTarget {
     let mut roots = RootCertStore::new();
     let identity = straumr_test_tls::server_identity!(&["a.test"]);
     roots.add_pem(&identity.certificate_pem()).unwrap();
     ClientConfig::builder(ClientPolicy::public(), Trust::roots(roots).unwrap())
         .server_name("a.test")
-        .rng(Arc::clone(source))
+        .rng(source.clone())
         .build()
         .unwrap()
 }
@@ -124,7 +128,7 @@ fn exercise() {
     let form = || {
         Multipart::new()
             .part("a", None, "text/plain", Body::empty())
-            .with_entropy(Arc::clone(&source))
+            .with_entropy(source.clone())
     };
     let request = || Request::get("http://a.test/");
     let template = ClientHandshake::template();
@@ -132,7 +136,7 @@ fn exercise() {
         ClientOpening::with_entropy(
             &template,
             straumr_ws::Destination::new("a.test", "/").unwrap(),
-            Arc::clone(&source),
+            source.clone(),
         )
     };
 
@@ -163,7 +167,7 @@ fn exercise() {
         [straumr_diagnostics::EntropyEvent::EntropyUnavailable]
     );
     let masks = straumr_ws::ConnectionOptions::new()
-        .client_numbered(straumr_ws::ConnectionId::next(), Arc::clone(&source))
+        .client_numbered(straumr_ws::ConnectionId::next(), source.clone())
         .unwrap_err();
     assert_eq!(
         told(),

@@ -16,7 +16,7 @@ mod wide_x86;
 pub(crate) use aes::AesKey;
 pub(crate) use aes::{Aes128, Aes256};
 mod tag;
-#[cfg(test)]
+#[cfg(all(test, target_arch = "x86_64"))]
 use cbc::Cbc;
 pub(crate) use cbc::{CBC_BLOCK_LEN, cbc_decrypt_unpad, cbc_pad_encrypt, valid_cbc_ciphertext_len};
 pub(crate) use chacha20poly1305::ChaCha20Poly1305;

@@ -15,6 +15,49 @@ use std::{
     time::Duration,
 };
 
+/// One waiter for the next reply, shared by all operations. Only Nothing
+/// registers one. A later registration replaces it, and the producer takes
+/// it once when a reply arrives, even if other calls made progress meanwhile.
+#[derive(Default)]
+pub struct ReplyWaiter(Option<std::task::Waker>);
+impl ReplyWaiter {
+    pub fn waiting(&self) -> bool {
+        self.0.is_some()
+    }
+
+    pub fn observe<T>(&mut self, cx: &Context<'_>, answer: &Answer<T>) {
+        if matches!(answer, Answer::Nothing) {
+            self.0 = Some(cx.waker().clone());
+        }
+    }
+    pub fn take(&mut self) -> Option<std::task::Waker> {
+        self.0.take()
+    }
+}
+
+#[test]
+fn only_the_latest_waiter_hears_a_reply() {
+    struct Task(std::sync::atomic::AtomicBool);
+    impl std::task::Wake for Task {
+        fn wake(self: std::sync::Arc<Self>) {
+            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    let task = std::sync::Arc::new(Task(false.into()));
+    let latest = std::task::Waker::from(std::sync::Arc::clone(&task));
+    let mut slot = ReplyWaiter::default();
+    for waker in [std::task::Waker::noop(), &latest] {
+        slot.observe(&Context::from_waker(waker), &Answer::<()>::Nothing);
+    }
+    slot.observe(
+        &Context::from_waker(std::task::Waker::noop()),
+        &Answer::Ready(()),
+    );
+    slot.take().unwrap().wake();
+    assert!(task.0.load(std::sync::atomic::Ordering::Relaxed));
+    assert!(slot.take().is_none());
+}
+
 /// The operations of a stream. Each is held off by itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Way {

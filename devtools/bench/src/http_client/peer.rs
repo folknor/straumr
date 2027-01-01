@@ -21,6 +21,7 @@
 //! that point already, and the second comes after a whole one. So everything
 //! that the finished exchanges cause is counted. It ends with its stdin.
 
+use crate::tls_fixture::{FixturePolicy, LOAD};
 use straumr_bench::wire::Version;
 
 use super::content::{Content, PIECE};
@@ -39,7 +40,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 use straumr_bench::procfs::cpu_ticks;
-use straumr_tls::tls::{Connection, ServerConfig, ServerPolicy};
+use straumr_tls::tls::{Connection, ServerConfig};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -452,7 +453,7 @@ pub fn run(args: &mut Args) -> Outcome {
     let tls = tls
         .map(|own| {
             let alpn = script.version.protocol().alpn();
-            ServerConfig::builder(ServerPolicy::public(), own)
+            ServerConfig::builder(LOAD.server_policy(), own)
                 .alpn(vec![alpn.to_vec()])
                 .build()
                 .map_err(|e| format!("server config: {e:?}"))

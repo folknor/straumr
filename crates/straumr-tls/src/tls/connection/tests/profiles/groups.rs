@@ -83,7 +83,7 @@ fn a_key_exchange_has_a_group_of_the_profile() {
 
 /// A share of a server in TLS 1.2 for the group with this number, if it could have one.
 fn share(group: u16) -> Vec<u8> {
-    let mut rng = crate::test_util::drbg(b"share", b"profiles");
+    let mut rng = straumr_test_crypto::drbg(b"share", b"profiles");
     let mut on = |curve| {
         let key = straumr_crypto::ec::EcdsaPrivateKey::try_generate(curve, &mut rng).unwrap();
         key.public_key().to_sec1()

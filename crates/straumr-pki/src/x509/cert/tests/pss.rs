@@ -31,7 +31,7 @@ fn assemble_rsa_cert(
 
 /// The `id-RSASSA-PSS` `AlgorithmIdentifier` naming `params`.
 fn pss_algid(params: straumr_crypto::rsa::PssParams) -> Vec<u8> {
-    crate::pss_fixture::identifier(&params.encode())
+    straumr_test_crypto::pss::identifier(&params.encode())
 }
 
 /// RFC 4055 §3.1: the digest of an `id-RSASSA-PSS` certificate signature
@@ -144,7 +144,7 @@ fn pss_signature_params_select_the_verifier() {
             )),
         )
         .unwrap();
-        let mut rng = crate::test_util::drbg(b"cert-pss-external", b"n");
+        let mut rng = straumr_test_crypto::drbg(b"cert-pss-external", b"n");
         let sig = match hash {
             straumr_crypto::hash::HashId::Sha256 => PssSpec::<Mgf1Scheme<Sha256>>::new(
                 PssSalt::Digest,
@@ -175,7 +175,7 @@ fn pss_params_must_match_between_tbs_and_outer_algid() {
     use straumr_crypto::hash::Sha384;
     use straumr_crypto::rsa::PssParams;
     let key = rsa_test_key_a();
-    let mut rng = crate::test_util::drbg(b"cert-pss-mismatch", b"n");
+    let mut rng = straumr_test_crypto::drbg(b"cert-pss-mismatch", b"n");
     let inner = pss_algid(PssParams::for_hash(straumr_crypto::hash::HashId::Sha256));
     let outer = pss_algid(PssParams::for_hash(straumr_crypto::hash::HashId::Sha384));
     let cert = assemble_rsa_cert(&inner, &outer, |tbs| {
@@ -224,7 +224,7 @@ fn pss_salt_shorter_than_restricted_key_salt_is_refused() {
     use straumr_crypto::rsa::PssParams;
     let key = rsa_test_key_a();
     let pk = key.public_key();
-    let mut rng = crate::test_util::drbg(b"cert-pss-salt", b"n");
+    let mut rng = straumr_test_crypto::drbg(b"cert-pss-salt", b"n");
     let salt = |salt_len| {
         PssParams::new(
             straumr_crypto::rsa::PssDigests {
@@ -288,7 +288,7 @@ fn pss_salt_shorter_than_restricted_key_salt_is_refused() {
 #[test]
 fn pss_signature_without_params_is_unsupported() {
     let key = rsa_test_key_a();
-    let mut rng = crate::test_util::drbg(b"cert-pss-noparams", b"n");
+    let mut rng = straumr_test_crypto::drbg(b"cert-pss-noparams", b"n");
     let bare = encode_sequence(&encode_oid(algorithm_oid::ID_RSASSA_PSS));
     let empty = encode_sequence(
         &[

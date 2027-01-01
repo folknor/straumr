@@ -15,9 +15,10 @@ use super::*;
 use futures_lite::{AsyncRead, Stream};
 #[cfg(feature = "blocking")]
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+#[cfg(any(test, feature = "blocking"))]
+use std::sync::Arc;
 use std::{
     pin::Pin,
-    sync::Arc,
     task::{Context, Poll},
 };
 

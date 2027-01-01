@@ -65,7 +65,7 @@ With default features, the handler inspects the request head and decides whether
 to respond immediately or collect the body:
 
 ```rust,no_run
-use straumr_server::{BodyError, Response, blocking::{Config, Decision, Server}};
+use straumr_server::{ReceiveError, Response, blocking::{Config, Decision, Server}};
 
 fn main() -> std::io::Result<()> {
     let server = Server::bind("127.0.0.1:8080", Config::default())?;
@@ -73,10 +73,10 @@ fn main() -> std::io::Result<()> {
         if head.method_str() != "POST" {
             return Decision::Respond(Response::new(straumr_server::FinalStatus::METHOD_NOT_ALLOWED).header("allow", "POST"));
         }
-        Decision::ReadBody(|body: Result<Vec<u8>, BodyError>| match body {
+        Decision::ReadBody(|body: Result<Vec<u8>, ReceiveError>| match body {
             Ok(bytes) => Response::new(straumr_server::FinalStatus::OK).body(bytes),
-            // Preserve the status of the body error.
-            Err(error) => Response::new(error.status()),
+            // Preserve the status and fields of the body error.
+            Err(error) => error.response(),
         })
     })?;
     Ok(())
@@ -167,9 +167,14 @@ fn main() -> io::Result<()> {
   had no thread to receive the upload, that is a 503 and a `Refusal`, not an error. Ordinary application I/O errors give 500. If the upload has failed by
   the time a handler answers, its own answer is sent only if that is a buffered
   4xx or 5xx, and otherwise the one for the failure. Middleware can inspect
-  returned errors with `Reply::error()`, upload failures with
-  `Reply::upload_failure()`, and with `Reply::refusal()` why the server had no room for a
+  returned errors with `Reply::outcome().failure()`, upload failures with
+  `Reply::outcome().upload`, and with `Reply::outcome().refusal()` why the server had no room for a
   request, which tells its 503 from one of your own.
+- A web route answers QUERY with 400 unless the request has one nonempty
+  `Content-Type`, even for an empty body. The layers see the refusal. Check the
+  syntax, supported types and consistency with the content in your handler.
+  A layer answering directly or a service outside the web app must also
+  enforce the required field itself.
 - **JSON and forms:** `Request::json`, `Request::form` and `Request::multipart` look at
   the `content-type` and answer another one with 415. They take the body and leave the
   rest of the request, such as its captures. `Multipart::next` gives the parts of
@@ -533,6 +538,14 @@ HTTP/2. A WebSocket client uses HTTP/1.1 on the same listener.
 Use `straumr_ws::AcceptPolicy::upgrade` to validate the handshake and build the
 `101` response. For browser-facing servers, set both `with_endpoint` (plain or
 TLS) and `with_hosts`.
+
+Use `app.routes.require_upgrade(UpgradeKind::Session, &[UpgradeKind::Takeover])`
+to require either form of threaded upgrade. Import `UpgradeKind` from
+`straumr_server`. Each declaration needs one supported alternative. Server
+validation and single-connection setup check the whole app, including
+mounted routes and layers. Declare any requirements of a dynamically called
+app on the outer app. In-process exchanges can inspect replies directly.
+The driver still checks the actual handoff and protocol at request time.
 
 On `web::blocking::Server`, `Reply::takeover` runs the upgraded session on the
 connection's thread, while `Reply::session` parks idle sessions on the OS

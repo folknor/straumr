@@ -4,7 +4,6 @@
 use super::*;
 use crate::signature_registry::SignatureScheme;
 use crate::test_dates::validity;
-use crate::test_util::FixtureDrbg;
 use crate::tls::SupportedCipherSuite;
 use crate::tls::codec;
 use crate::tls::codec::{
@@ -25,6 +24,7 @@ use fixtures::*;
 use peer::{Peer, record};
 use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
 use straumr_crypto::hash::Sha256;
+use straumr_test_crypto::FixtureDrbg;
 
 /// Minimal TLS 1.3 server configuration (P-256 ECDSA self-signed leaf for
 /// `tls.example`).

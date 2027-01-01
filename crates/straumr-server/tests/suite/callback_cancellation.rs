@@ -9,8 +9,8 @@ use std::thread;
 use std::time::Duration;
 use straumr_base::time::Timeout;
 use straumr_server::{
-    BodyError, Cancelled, FailureCause, HttpRule, ListenerEvent, NonZeroDuration, Phase, Response,
-    blocking::*,
+    Cancelled, FailureCause, HttpRule, ListenerEvent, NonZeroDuration, Phase, ReceiveError,
+    Response, blocking::*,
 };
 use straumr_test_host::{AskedClock, Peer};
 use straumr_test_support::{HandClock, eventually, patience};
@@ -18,7 +18,8 @@ use straumr_test_support::{HandClock, eventually, patience};
 use crate::support;
 
 const POST: &[u8] = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\n\r\nx";
-type Answer = Decision<fn(Result<Vec<u8>, BodyError>, &Context<'_>) -> Result<Response, Cancelled>>;
+type Answer =
+    Decision<fn(Result<Vec<u8>, ReceiveError>, &Context<'_>) -> Result<Response, Cancelled>>;
 
 fn server() -> Server {
     Server::bind("127.0.0.1:0", Config::default()).unwrap()
@@ -124,20 +125,22 @@ fn exercise(end: End, claim: bool) {
                 let held = std::sync::Arc::<_>::clone(&permit);
                 let enqueue = enqueue.clone();
                 let drop_tx = drop_tx.clone();
-                Decision::ReadBody(move |body: Result<Vec<u8>, BodyError>, ctx: &Context<'_>| {
-                    assert_eq!(body.unwrap(), b"x");
-                    ctx.check()?;
-                    let (send, rx) = reply_channel();
-                    held.store(true, Ordering::SeqCst);
-                    *jobs.lock().unwrap() = Some((Permit(held), send));
-                    let _waiting = Waiting(jobs, drop_tx);
-                    enqueue.send(()).unwrap();
-                    assert_eq!(
-                        ctx.wait(&rx, straumr_base::time::Reading::system() + support::BEYOND)?,
-                        Wait::Ready(())
-                    );
-                    Ok(Response::new(straumr_server::FinalStatus::OK))
-                })
+                Decision::ReadBody(
+                    move |body: Result<Vec<u8>, ReceiveError>, ctx: &Context<'_>| {
+                        assert_eq!(body.unwrap(), b"x");
+                        ctx.check()?;
+                        let (send, rx) = reply_channel();
+                        held.store(true, Ordering::SeqCst);
+                        *jobs.lock().unwrap() = Some((Permit(held), send));
+                        let _waiting = Waiting(jobs, drop_tx);
+                        enqueue.send(()).unwrap();
+                        assert_eq!(
+                            ctx.wait(&rx, straumr_base::time::Reading::system() + support::BEYOND)?,
+                            Wait::Ready(())
+                        );
+                        Ok(Response::new(straumr_server::FinalStatus::OK))
+                    },
+                )
             },
         )
         .unwrap()
@@ -214,7 +217,7 @@ fn truncated_upload_is_a_body_error_even_when_monitoring() {
                 Decision::ReadBody(|body, ctx| {
                     assert!(matches!(
                         body,
-                        Err(BodyError::Peer(HttpRule::UnexpectedEof))
+                        Err(ReceiveError::Peer(HttpRule::UnexpectedEof))
                     ));
                     ctx.check()?;
                     Ok(Response::new(straumr_server::FinalStatus::BAD_REQUEST))

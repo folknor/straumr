@@ -50,21 +50,58 @@ struct Settings {
     /// The provider logs in with the login of the proxy.
     configured: bool,
 }
+const OPENS: u8 = 1;
+const PROVIDER: u8 = 2;
+const NTLM_FIRST: u8 = 4;
+const LOGIN: u8 = 3;
+const PROOF: u8 = 5;
+const CONFIGURED: u8 = 128;
+const PLAIN: u8 = 1 << LOGIN;
+const COLON: u8 = 2 << LOGIN;
+const PARTIAL: u8 = 1 << PROOF;
+const COMPLETE: u8 = 2 << PROOF;
+
+#[test]
+fn packed_settings() {
+    for byte in 0..=u8::MAX {
+        let s = Settings::new(byte);
+        assert_eq!(s.opens, byte & 1 != 0);
+        assert_eq!(s.provider, byte & 2 != 0);
+        assert_eq!(s.schemes[0] == LoginScheme::Ntlm, byte & 4 != 0);
+        assert!(
+            s.login
+                == [Login::None, Login::Plain, Login::Colon, Login::None]
+                    [usize::from(byte >> 3 & 3)]
+        );
+        assert_eq!(
+            s.proof,
+            [Proof::None, Proof::Partial, Proof::Complete, Proof::Partial]
+                [usize::from(byte >> 5 & 3)]
+        );
+        assert_eq!(s.configured, byte >= 128);
+    }
+}
 impl Settings {
     fn new(byte: u8) -> Self {
         Self {
-            opens: byte & 1 != 0,
-            provider: byte & 2 != 0,
-            schemes: if byte & 4 == 0 {
+            opens: byte & OPENS != 0,
+            provider: byte & PROVIDER != 0,
+            schemes: if byte & NTLM_FIRST == 0 {
                 &[LoginScheme::Negotiate, LoginScheme::Ntlm]
             } else {
                 &[LoginScheme::Ntlm, LoginScheme::Negotiate]
             },
-            login: [Login::None, Login::Plain, Login::Colon, Login::None]
-                [usize::from(byte >> 3 & 3)],
-            proof: [Proof::None, Proof::Partial, Proof::Complete, Proof::Partial]
-                [usize::from(byte >> 5 & 3)],
-            configured: byte & 128 != 0,
+            login: match byte & (3 << LOGIN) {
+                PLAIN => Login::Plain,
+                COLON => Login::Colon,
+                _ => Login::None,
+            },
+            proof: match byte & (3 << PROOF) {
+                0 => Proof::None,
+                COMPLETE => Proof::Complete,
+                _ => Proof::Partial,
+            },
+            configured: byte & CONFIGURED != 0,
         }
     }
 }
@@ -234,7 +271,7 @@ fn observed(settings: Settings, replies: &[Vec<&[u8]>]) -> Vec<Event> {
     });
     let mut handshake = Handshake::with(&proxy, &target, Limits::default(), provider)
         .expect("a handshake")
-        .with_entropy(Arc::new(Draws::default()));
+        .with_entropy(straumr_base::entropy::SharedEntropy::new(Draws::default()));
     let mut replies = replies.iter().enumerate().map(|(i, fields)| {
         let last = i + 1 == replies.len();
         reply(settings, last, fields)
@@ -761,54 +798,55 @@ pub const TARGETS: &[Target] = &[Target {
     run: proxy_challenge,
     words: WORDS,
     seeds: || {
+        let input = |flags: u8, body: &[u8]| [&[flags][..], body].concat();
         vec![
             Seed::new(
                 "NTLM, with a last token but no configured login",
-                b"\xa7Basic realm=x\nNTLM\n\nNTLM TlRMTVNTUAAC\n\nntlm YQ==",
+                input(OPENS | PROVIDER | NTLM_FIRST | PARTIAL | CONFIGURED, b"Basic realm=x\nNTLM\n\nNTLM TlRMTVNTUAAC\n\nntlm YQ=="),
                 &["exchange", "token", "last token"],
             ),
             Seed::new(
                 "NTLM, with a last token",
-                b"\xafBasic realm=x\nNTLM\n\nNTLM TlRMTVNTUAAC\n\nntlm YQ==",
+                input(OPENS | PROVIDER | NTLM_FIRST | PLAIN | PARTIAL | CONFIGURED, b"Basic realm=x\nNTLM\n\nNTLM TlRMTVNTUAAC\n\nntlm YQ=="),
                 &["exchange", "token", "last token", "accepted"],
             ),
             Seed::new(
                 "Negotiate, since the token for NTLM is none",
-                b"\x06NTLM YQ=, Negotiate YWI=\n\nNegotiate YQ==, Negotiate",
+                input(PROVIDER | NTLM_FIRST, b"NTLM YQ=, Negotiate YWI=\n\nNegotiate YQ==, Negotiate"),
                 &["exchange", "bad token"],
             ),
             Seed::new(
                 "a field that is broken in an exchange",
-                b"\x02NTLM\n\nNTLM YQ==\nBasic realm=\"x",
+                input(PROVIDER, b"NTLM\n\nNTLM YQ==\nBasic realm=\"x"),
                 &["exchange", "bad token"],
             ),
             Seed::new(
                 "a refused configured proof",
-                b"\xcaNTLM\n\nNTLM YQ==",
+                input(PROVIDER | PLAIN | COMPLETE | CONFIGURED, b"NTLM\n\nNTLM YQ=="),
                 &["exchange","rejected"],
             ),
             Seed::new(
                 "a refused exchange",
-                b"\x42NTLM\n\nNTLM YQ==",
+                input(PROVIDER | COMPLETE, b"NTLM\n\nNTLM YQ=="),
                 &["exchange", "rejected"],
             ),
             Seed::new(
                 "Digest instead of Basic",
-                b"\x09Digest realm=\"a, \\\"b\\\"\", nonce = \"x\\\\y\", qop=\"auth-int, auth\", opaque=\"\"\n\n ",
+                input(OPENS | PLAIN, b"Digest realm=\"a, \\\"b\\\"\", nonce = \"x\\\\y\", qop=\"auth-int, auth\", opaque=\"\"\n\n "),
                 &["digest", "accepted"],
             ),
             Seed::new(
                 "the better Digest, and its renewal",
-                b"\x10Digest realm=r, nonce=n, qop=auth, Digest realm=r, nonce=n, qop=auth, algorithm=SHA-256-sess, userhash=true\n\n\
+                input(COLON, b"Digest realm=r, nonce=n, qop=auth, Digest realm=r, nonce=n, qop=auth, algorithm=SHA-256-sess, userhash=true\n\n\
                   Digest realm=r, nonce=n, qop=auth, algorithm=SHA-256-sess, stale=TRUE\n\n\
-                  Digest realm=r, nonce=m, qop=auth, stale=true",
+                  Digest realm=r, nonce=m, qop=auth, stale=true"),
                 &["digest", "renewal", "exhausted"],
             ),
-            Seed::new("a login that Basic cannot say", b"\x10Basic", &["unsendable"]),
+            Seed::new("a login that Basic cannot say", input(COLON, b"Basic"), &["unsendable"]),
             // HTTP has no other white space than a space and a tab.
             Seed::new(
                 "a qop with a space of Unicode",
-                b"\x10Digest realm=r, nonce=n, qop=\"auth\xc2\xa0\"",
+                input(COLON, b"Digest realm=r, nonce=n, qop=\"auth\xc2\xa0\""),
                 &[],
             ),
         ]

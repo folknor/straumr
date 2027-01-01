@@ -28,6 +28,23 @@ def mldsa_pin_errors(source, expected):
             yield f"straumr-crypto: {name}: expected one matching SHA-256 pin in vectors.rs"
 
 
+def shared_pem_errors(source, declarations):
+    """Each shared key still needs a reader in the crate that owns its bytes."""
+    keys = re.findall(
+        r'pub const (\w+): &str =\s*include_str!\("\.\./\.\./straumr-crypto/testdata/([^"/]+\.pem)"\);',
+        declarations)
+    if len(keys) != declarations.count("include_str!"):
+        yield "pem.rs: unrecognised shared key declaration"
+    seen = set()
+    for name, file in keys:
+        if file in seen:
+            yield f"pem.rs: duplicate key {file}"
+        seen.add(file)
+        path = f"straumr_test_support::pem::{name}"
+        if not re.search(rf"\b{path}\b", source):
+            yield f"straumr-crypto: {file}: reference it as {path}"
+
+
 def inventory_errors(crate):
     # A fixture belongs to a crate whose own tests read it. Those of another crate may too.
     data = crate / "testdata"
@@ -40,6 +57,9 @@ def inventory_errors(crate):
             yield f"{crate.name}: duplicate pin for {name}"
         expected[name] = digest
     if crate == crypto:
+        pem = (crates / "straumr-test-support/src/pem.rs").read_text(encoding="utf-8")
+        yield from shared_pem_errors(source, pem)
+        source += "\n" + pem
         yield from mldsa_pin_errors((crate / "src/mldsa/vectors.rs").read_text(), expected)
     for path in data.rglob("*"):
         if not path.is_file() or path == data / "SHA256SUMS":

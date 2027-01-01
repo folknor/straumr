@@ -5,8 +5,8 @@ use straumr_http_core::h1::UpgradeAnswer;
 
 use crate::engine::{Connection, ConnectionOptions};
 use crate::memory;
+use crate::opening::HeadError;
 use crate::opening::grammar::check_extra;
-use crate::opening::server::RequestRefusal;
 use crate::opening::{AcceptKey, ConfigError, fields};
 
 /// Proof that a particular opening request passed an acceptance policy.
@@ -28,7 +28,7 @@ pub struct Decision<'a> {
     pub(super) options: ConnectionOptions,
     pub(super) connection: ConnectionId,
     pub(super) accept: &'a AcceptKey,
-    pub(super) protocol: Option<crate::opening::server::request::Selection<'a>>,
+    pub(super) protocol: Option<crate::opening::Subprotocol>,
 }
 
 impl core::fmt::Debug for Decision<'_> {
@@ -69,13 +69,12 @@ impl<'a> Decision<'a> {
     ///
     /// See [`AcceptPolicy::check`](crate::AcceptPolicy::check) for an example.
     #[must_use]
-    pub fn protocol(&self) -> Option<&'a str> {
-        self.protocol.map(|selected| selected.token)
+    pub fn protocol(&self) -> Option<&str> {
+        self.protocol.as_deref()
     }
-    pub(in crate::opening::server) fn selected_span(
-        &self,
-    ) -> Option<crate::opening::server::request::Span> {
-        self.protocol.map(|selected| selected.span)
+
+    pub(in crate::opening::server) fn selected(&self) -> Option<&crate::opening::Subprotocol> {
+        self.protocol.as_ref()
     }
 
     /// Writes the `101` with the negotiated subprotocol and `extra` response
@@ -87,7 +86,7 @@ impl<'a> Decision<'a> {
     /// # Errors
     ///
     /// [`ConfigError::Header`] for malformed syntax or a managed field.
-    /// Nothing is written then.
+    /// Allocation failure gives [`HeadError::Allocation`]. Neither error writes anything.
     ///
     /// # Examples
     ///
@@ -103,53 +102,38 @@ impl<'a> Decision<'a> {
     /// decision.write_response_with(&[("x-served-by", b"edge-1")], &mut out)?;
     /// assert!(out.ends_with(b"x-served-by: edge-1\r\n\r\n"));
     /// let bad = decision.write_response_with(&[("Upgrade", b"h2c")], &mut out);
-    /// assert!(matches!(bad, Err(ConfigError::Header { index: 0, .. })));
+    /// assert!(matches!(bad, Err(straumr_ws::HeadError::Config(ConfigError::Header { index: 0, .. }))));
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn write_response_with(
         &self,
         extra: &[(&str, &[u8])],
         out: &mut Vec<u8>,
-    ) -> Result<(), ConfigError> {
-        for (index, (name, value)) in extra.iter().enumerate() {
-            check_extra(index, name, value)?;
-        }
-        self.answer(extra, |answer| append(out, &answer));
-        Ok(())
+    ) -> Result<(), HeadError> {
+        self.write_bounded(extra, usize::MAX, out)
     }
 
     /// Append a response of at most `limit` bytes, excluding the existing prefix.
     ///
     /// # Errors
     ///
-    /// Invalid extra fields or [`ConfigError::ResponseTooLarge`] leave `out` unchanged.
+    /// Invalid fields, [`ConfigError::ResponseTooLarge`] or [`HeadError::Allocation`] leave `out` unchanged.
     pub fn write_bounded(
         &self,
         extra: &[(&str, &[u8])],
         limit: usize,
         out: &mut Vec<u8>,
-    ) -> Result<(), ConfigError> {
+    ) -> Result<(), HeadError> {
         for (index, (name, value)) in extra.iter().enumerate() {
             check_extra(index, name, value)?;
         }
         self.answer(extra, |answer| {
             let bytes = answer.size();
             if bytes > limit {
-                return Err(ConfigError::ResponseTooLarge { bytes, limit });
+                return Err(ConfigError::ResponseTooLarge { bytes, limit }.into());
             }
-            append(out, &answer);
+            append(out, &answer)?;
             Ok(())
-        })
-    }
-
-    pub(in crate::opening::server) fn try_write_response(
-        &self,
-        out: &mut Vec<u8>,
-    ) -> Result<(), RequestRefusal> {
-        self.answer(&[], |answer| {
-            // Fixed fields and the selected protocol, which was a part of the request.
-            memory::try_append(out, answer.size(), |room| answer.write(room))
-                .map_err(|_| RequestRefusal::AllocationFailed)
         })
     }
 
@@ -188,7 +172,7 @@ impl<'a> Decision<'a> {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     #[must_use]
-    pub fn response_fields(&self) -> ResponseFields<'a> {
+    pub fn response_fields(&self) -> ResponseFields<'_> {
         let switch = self.switch();
         ResponseFields {
             hop: fields::switch(switch.product).into_iter(),
@@ -196,7 +180,7 @@ impl<'a> Decision<'a> {
         }
     }
 
-    fn switch(&self) -> Switch<'a> {
+    fn switch(&self) -> Switch<'_> {
         let protocol = self.protocol();
         Switch {
             product: fields::WEBSOCKET,
@@ -238,18 +222,22 @@ impl<'a> Decision<'a> {
     /// ])?;
     /// let decision = straumr_ws::AcceptPolicy::new().check(&h)?;
     /// let mut out = Vec::new();
-    /// decision.write_response(&mut out);
+    /// decision.write_response(&mut out)?;
     /// assert_eq!(out, b"HTTP/1.1 101 Switching Protocols\r\nconnection: upgrade\r\n\
     ///     upgrade: websocket\r\nsec-websocket-accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n");
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
-    pub fn write_response(&self, out: &mut Vec<u8>) {
-        self.answer(&[], |answer| append(out, &answer));
+    ///
+    /// # Errors
+    ///
+    /// Without room for the head returns [`memory::AllocationFailed`] and leaves the buffer unchanged.
+    pub fn write_response(&self, out: &mut Vec<u8>) -> Result<(), memory::AllocationFailed> {
+        self.answer(&[], |answer| append(out, &answer))
     }
 }
 
-fn append(out: &mut Vec<u8>, answer: &UpgradeAnswer<'_>) {
-    memory::append(out, answer.size(), |room| answer.write(room));
+fn append(out: &mut Vec<u8>, answer: &UpgradeAnswer<'_>) -> Result<(), memory::AllocationFailed> {
+    memory::try_append(out, answer.size(), |room| answer.write(room))
 }
 
 /// The header fields of a `101` response, from

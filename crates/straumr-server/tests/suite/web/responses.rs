@@ -279,7 +279,8 @@ fn malformed_preflight_keeps_the_field_problem() {
         assert_eq!(reply.response().status(), 400);
         assert_eq!(
             reply
-                .error()
+                .outcome()
+                .failure()
                 .unwrap()
                 .get_ref()
                 .unwrap()

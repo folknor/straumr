@@ -1,3 +1,7 @@
+mod handoff;
+mod settlement;
+mod source;
+mod trailers;
 use super::{
     MetadataOnly, NoValue, Refusal, SettledErrorTooLarge, Upgraded, Values, blocking,
     blocks::Owed,
@@ -11,6 +15,15 @@ use crate::{
     streaming::upload::UploadState,
 };
 use futures_lite::{AsyncRead, Stream, io::Cursor};
+#[cfg(feature = "tokio")]
+pub(crate) use handoff::TokioTakeover;
+pub(crate) use handoff::{Opening, Takeover, Upgrade};
+pub(crate) use settlement::Rejected;
+pub(super) use settlement::{Decision, Trouble};
+pub use settlement::{ReplyDecision, ReplyOutcome};
+pub(super) use source::Source;
+use source::pour;
+pub(crate) use source::{Home, Origin, Producer, Reader, Streamed, SyncReader, run_empty};
 use std::{
     any::Any,
     io::{self, Write as _},
@@ -19,208 +32,9 @@ use std::{
     task::{Context, Poll},
 };
 use straumr_http_core::fields::validate_trailer;
+pub use trailers::Trailers;
+pub(crate) use trailers::{CheckedTrailers, Closing, Pending};
 
-/// An asynchronous body, or a synchronous one that runs on a worker.
-pub(crate) enum Reader {
-    Plain(Box<dyn AsyncRead + Unpin + Send>),
-    Events(Box<sse::Events>),
-    Filtered(Box<Filtered>),
-}
-impl Reader {
-    pub(super) fn plain(reader: impl AsyncRead + Unpin + Send + 'static) -> Self {
-        Self::Plain(Box::new(reader))
-    }
-    /// The bytes of a buffered reply behind its filters.
-    pub(super) fn held(bytes: Bytes, chain: Option<Box<Chain>>) -> Self {
-        Self::plain(Cursor::new(bytes)).through(chain)
-    }
-    pub(super) fn through(self, chain: Option<Box<Chain>>) -> Self {
-        match chain {
-            Some(chain) => Self::Filtered(Box::new(Filtered::new(self, chain))),
-            None => self,
-        }
-    }
-    /// Whether [`beat`](Self::beat) can do anything.
-    pub(super) fn beats(&self) -> bool {
-        match self {
-            Self::Plain(_) => false,
-            Self::Events(_) => true,
-            Self::Filtered(filtered) => filtered.beats(),
-        }
-    }
-    /// Have the next poll, and only that, give the heartbeat of an event stream
-    /// if there is nothing else and it is between two events.
-    pub(super) fn beat(&mut self) {
-        match self {
-            Self::Plain(_) => {}
-            Self::Events(events) => events.beat(),
-            Self::Filtered(filtered) => filtered.beat(),
-        }
-    }
-}
-impl AsyncRead for Reader {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        out: &mut [u8],
-    ) -> Poll<io::Result<usize>> {
-        match self.get_mut() {
-            Self::Plain(reader) => Pin::new(reader).poll_read(cx, out),
-            Self::Events(events) => Pin::new(events).poll_read(cx, out),
-            Self::Filtered(filtered) => Pin::new(filtered).poll_read(cx, out),
-        }
-    }
-}
-pub(crate) type SyncReader = Box<dyn io::Read + Send>;
-pub(crate) type Producer = Box<dyn FnOnce(&mut dyn io::Write) -> io::Result<()> + Send>;
-pub(crate) type Takeover = Box<dyn FnOnce(Upgraded<blocking::Stream>) -> io::Result<()> + Send>;
-#[cfg(feature = "tokio")]
-pub(crate) type TokioTakeover =
-    Box<dyn FnOnce(Upgraded<super::runtime::Stream>) -> super::Task<io::Result<()>> + Send>;
-pub(crate) type Opening = Box<
-    dyn FnOnce(
-            Upgraded<blocking::Stream>,
-            blocking::Notify,
-        ) -> io::Result<Box<dyn blocking::Session>>
-        + Send,
->;
-/// Where a reply's body comes from.
-pub(super) enum Source {
-    Async(Reader),
-    /// The bytes of a buffered reply behind filters. They need no worker and
-    /// wait for nobody, so no budget for a silent source applies.
-    Held(Bytes),
-    /// Synchronous code. Only the blocking HTTP/1 driver runs it on the connection's thread.
-    Work(Work, Home),
-}
-impl Default for Source {
-    fn default() -> Self {
-        Self::Held(Bytes::new())
-    }
-}
-/// Where synchronous code of a reply runs if somebody has to start it on a worker.
-pub(crate) enum Home {
-    /// No app has had it yet. These are the workers that whoever made it has given it.
-    Unclaimed(Option<sync::Workers>),
-    App(sync::Offload),
-}
-impl Default for Home {
-    fn default() -> Self {
-        Self::Unclaimed(None)
-    }
-}
-impl Home {
-    /// For whoever starts it outside of any exchange, as the public
-    /// [`Reply::into_reader`] says.
-    fn into_offload(self) -> sync::Offload {
-        match self {
-            Self::App(offload) => offload,
-            Self::Unclaimed(workers) => sync::Offload {
-                workers: workers.unwrap_or_else(sync::Workers::shared),
-                whose: super::Whose::default(),
-                ambient: sync::Ambient::here(),
-            },
-        }
-    }
-}
-/// Does this body describe the representation a GET would send?
-/// Keep this through filters, even when settling an upload buffers their output.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Origin {
-    Unspecified,
-    Declared,
-}
-
-/// A source and the filters it goes through, neither of them started.
-/// [`furnish`](super::stage::furnish) takes them out of here for a driver.
-pub(crate) struct Streamed {
-    pub(super) source: Source,
-    /// Boxed, since few replies have one.
-    pub(super) chain: Option<Box<Chain>>,
-    declared: Option<u64>,
-    // Filtering an unspecified representation tells HEAD nothing about GET.
-    origin: Origin,
-}
-impl Streamed {
-    fn new(source: Source, declared: Option<u64>, origin: Origin) -> Box<Self> {
-        Box::new(Self {
-            source,
-            chain: None,
-            declared,
-            origin,
-        })
-    }
-    pub(crate) fn declared(&self) -> Option<u64> {
-        self.declared
-    }
-    pub(crate) fn length(&self) -> Option<u64> {
-        self.chain
-            .as_ref()
-            .map_or(self.declared, |chain| chain.output())
-    }
-    // A filter that discards everything must still run before success.
-    pub(super) fn announced(&self) -> Option<u64> {
-        self.length()
-            .filter(|n| *n != 0 || self.declared == Some(0))
-    }
-}
-fn pour(mut reader: impl io::Read, out: &mut Destination<'_>) -> io::Result<()> {
-    let mut block = vec![0; super::drive::BLOCK];
-    loop {
-        let n = reader.read(&mut block)?;
-        if n == 0 {
-            return Ok(());
-        }
-        out.write_all(&block[..n])?;
-        out.flush()?;
-    }
-}
-/// Run a producer that announced an empty body. A flush asks whether it is
-/// `alive`, that is whether anybody still waits for it. The first failure
-/// counts, whatever the producer makes of it.
-pub(crate) fn run_empty(
-    producer: Producer,
-    alive: &dyn Fn() -> Result<(), Failed>,
-) -> Result<(), Failed> {
-    struct Nothing<'a> {
-        alive: &'a dyn Fn() -> Result<(), Failed>,
-        outcome: Outcome,
-    }
-    impl Nothing<'_> {
-        fn check(&mut self, call: impl FnOnce(&Self) -> Result<(), Failed>) -> io::Result<()> {
-            self.outcome.begin()?;
-            let result = call(self);
-            self.outcome.returned(result)
-        }
-    }
-    impl io::Write for Nothing<'_> {
-        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-            self.check(|_| {
-                let nothing = Owed::NOTHING.check(data.len());
-                nothing.map_err(Failed::application)
-            })?;
-            Ok(0)
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            self.check(|sink| (sink.alive)())
-        }
-    }
-    let mut sink = Nothing {
-        alive,
-        outcome: Outcome::Open,
-    };
-    let done = producer(&mut sink);
-    sink.outcome.end(done)
-}
-/// A driver makes its own [`Handoff`](super::drive::Wire::Handoff) of those that it takes, and
-/// refuses the others before the head is out.
-pub(crate) enum Upgrade {
-    State(Box<dyn Any + Send>),
-    #[cfg(feature = "tokio")]
-    Tokio(TokioTakeover),
-    Takeover(Takeover),
-    Session(Opening),
-}
 // Each source owns its declaration. Filtering a promise can lose the
 // length, but can never turn it into a source of bytes.
 pub(crate) enum ReplyBody {
@@ -263,26 +77,6 @@ impl ReplyBody {
     }
 }
 
-/// What went wrong with a request, beside the reply that came of it.
-#[derive(Default)]
-pub(super) struct Trouble {
-    /// What the handler returned in place of a reply.
-    pub(crate) error: Option<io::Error>,
-    /// What failed ahead of the head and was not the handler: the first filter, while the
-    /// answer to a failed upload was completed, or the encoder of a small reply.
-    pub(crate) spoiled: Option<io::Error>,
-    /// There was no room for the request, or this is what came of one within it.
-    pub(crate) refusal: Option<Refusal>,
-    /// The time for the request was over, and this is what came of it.
-    timed_out: bool,
-    /// How the upload failed of the request that this answers, as seen by
-    /// whoever has the reply now.
-    upload: Option<BodyError>,
-    /// The upload that this is the ordinary answer to, in place of the
-    /// application's: it has failed, or was refused for its size. It may be
-    /// that of a request a layer made, and gone.
-    replaced: Option<Weak<UploadState>>,
-}
 /// What few replies have.
 #[derive(Default)]
 struct Beside {
@@ -291,86 +85,6 @@ struct Beside {
     trouble: Trouble,
     trailers: Option<Pending>,
     values: Values,
-}
-pub(crate) type Pending = Pin<Box<dyn Future<Output = io::Result<Trailers>> + Send>>;
-/// The fields of [`Reply::trailers`]. As on a [`Response`], the first field that
-/// may not be sent is reported when they are, and breaks the reply off. A field
-/// that a recipient needs before the body, such as `content-type`, `set-cookie`
-/// or `date`, is a
-/// [`UsageError::TrailerNotAllowed`](crate::UsageError::TrailerNotAllowed).
-#[derive(Clone, Default)]
-pub struct Trailers {
-    fields: Vec<(String, Vec<u8>)>,
-    error: Option<crate::UsageError>,
-}
-impl Trailers {
-    pub fn new() -> Self {
-        Self::default()
-    }
-    #[must_use]
-    pub fn field(mut self, name: &str, value: impl AsRef<[u8]>) -> Self {
-        let value = value.as_ref();
-        match validate_trailer(name, value) {
-            Ok(()) => self.fields.push((name.to_ascii_lowercase(), value.into())),
-            Err(error) => {
-                self.error.get_or_insert(
-                    error.at(straumr_http_core::FieldSection::Trailers.field(self.fields.len())),
-                );
-            }
-        }
-        self
-    }
-    pub(crate) fn checked(self) -> io::Result<CheckedTrailers> {
-        match self.error {
-            Some(error) => Err(error.into()),
-            None => Ok(CheckedTrailers(self.fields)),
-        }
-    }
-}
-#[derive(Default)]
-pub(crate) struct CheckedTrailers(Vec<(String, Vec<u8>)>);
-impl CheckedTrailers {
-    #[cfg(feature = "h2")]
-    pub(crate) fn nonempty(self) -> Option<Self> {
-        (!self.0.is_empty()).then_some(self)
-    }
-    pub(crate) fn fields(&self) -> impl Iterator<Item = (&str, &[u8])> {
-        self.0.iter().map(|(n, v)| (&n[..], &v[..]))
-    }
-}
-/// Shows the names of the fields and the lengths of the values.
-impl std::fmt::Debug for Trailers {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let fields = self.fields.iter().map(|(name, value)| (name, value.len()));
-        f.debug_map().entries(fields).finish()
-    }
-}
-/// The trailers as the end of a body, so that whatever watches over a source
-/// does so over them.
-pub(crate) struct Closing {
-    trailers: Pending,
-    done: Arc<crate::locks::TrailersLock<Option<Trailers>>>,
-}
-impl Closing {
-    pub fn watch(trailers: Pending) -> (Reader, Arc<crate::locks::TrailersLock<Option<Trailers>>>) {
-        let done = Arc::default();
-        let closing = Self {
-            trailers,
-            done: Arc::clone(&done),
-        };
-        (Reader::plain(closing), done)
-    }
-}
-impl AsyncRead for Closing {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        _: &mut [u8],
-    ) -> Poll<io::Result<usize>> {
-        let trailers = std::task::ready!(self.trailers.as_mut().poll(cx))?;
-        *self.done.lock() = Some(trailers);
-        Poll::Ready(Ok(0))
-    }
 }
 /// A buffered response, a stream, a representation length for HEAD or 304,
 /// or a protocol handoff.
@@ -424,36 +138,33 @@ impl From<crate::RefusalStatus> for Reply {
         Response::from(status).into()
     }
 }
-/// A [refusal](Refusal::of) gives a 503 with its reason in [`Reply::refusal`].
+/// A [refusal](Refusal::of) gives a 503 with its reason in [`Reply::outcome`].
 /// Otherwise a [body error](BodyError::of) gives its [status](BodyError::status)
-/// and everything else a 500. Both keep the error in [`Reply::error`].
+/// and everything else a 500. Both keep the error in [`Reply::outcome`].
 impl From<io::Error> for Reply {
     fn from(error: io::Error) -> Self {
-        if let Some(reason) = Refusal::of(&error) {
-            return reason.into();
+        use crate::issues::HandlerError;
+        match HandlerError::of(&error) {
+            HandlerError::Refused(reason) => reason.into(),
+            HandlerError::Body(body) => {
+                if let Some(reason) = Refusal::upload(body) {
+                    return reason.into();
+                }
+                Self::failed(body.response(), error)
+            }
+            _ => Self::application(error),
         }
-        let response = BodyError::of(&error).map_or_else(
-            || Response::new(crate::FinalStatus::INTERNAL_SERVER_ERROR),
-            unreadable,
-        );
-        Self::failed(response, error)
     }
 }
-/// The answer to a body that a handler could not use. RFC 9110 section 12.5.3 has the header
-/// on a 415 for the coding, and on no other, so that the client can tell them apart.
-fn unreadable(error: &BodyError) -> Response {
-    let response = Response::new(error.status());
-    if matches!(error, BodyError::UnsupportedCoding) {
-        return response.header("accept-encoding", super::request::uncoded_token());
-    }
-    response
-}
-/// Its [`status`](BodyError::status), with [`BodyError::NoThread`] in
-/// [`Reply::refusal`] and all other errors in [`Reply::error`]. A
+/// Its [status](BodyError::status). The [outcome](Reply::outcome) records
+/// [a thread shortage](BodyError::NoThread) as a refusal and every other error as a failure. A
 /// [`BodyError::UnsupportedCoding`] has `accept-encoding: identity` as well.
 impl From<BodyError> for Reply {
     fn from(error: BodyError) -> Self {
-        Self::from(io::Error::from(error))
+        if let Some(reason) = Refusal::upload(&error) {
+            return reason.into();
+        }
+        Self::failed(error.response(), error.into())
     }
 }
 impl From<std::convert::Infallible> for Reply {
@@ -547,7 +258,7 @@ impl Reply {
     /// Announce the size of the corresponding GET on HEAD or 304.
     /// No reader is attached. Reading the reply locally fails with [MetadataOnly].
     /// If the exchange requires bytes, the app returns a 500 with that same
-    /// cause in [Self::error].
+    /// cause in [Self::outcome].
     pub fn promised(head: impl Into<Head>, length: u64) -> Self {
         Self::new(head.into().into(), ReplyBody::Promised(Some(length)))
     }
@@ -555,8 +266,8 @@ impl Reply {
         match &self.body {
             ReplyBody::Promised(_) if *method != Method::HEAD && self.response.status() != 304 => {
                 self.replace(crate::exchange::invalid_response());
-                self.trouble().error =
-                    Some(io::Error::new(io::ErrorKind::InvalidInput, MetadataOnly));
+                self.trouble().decision =
+                    Decision::Failed(io::Error::new(io::ErrorKind::InvalidInput, MetadataOnly));
             }
             ReplyBody::Whole(_, Origin::Unspecified) if *method == Method::HEAD => {
                 self.body = ReplyBody::Unsaid;
@@ -576,9 +287,15 @@ impl Reply {
     pub(super) fn some_trouble(&mut self) -> Option<&mut Trouble> {
         self.beside.as_mut().map(|beside| &mut beside.trouble)
     }
+    pub(crate) fn application(error: io::Error) -> Self {
+        Self::failed(
+            Response::new(crate::FinalStatus::INTERNAL_SERVER_ERROR),
+            error,
+        )
+    }
     pub(crate) fn failed(response: Response, error: io::Error) -> Self {
         let mut reply = Self::from(response);
-        reply.trouble().error = Some(error);
+        reply.trouble().decision = Decision::Failed(error);
         reply
     }
     /// The answer to a request whose time is over. What still runs for it must not hold
@@ -587,13 +304,13 @@ impl Reply {
     pub(crate) fn late() -> Self {
         const REQUEST_EXPIRED: crate::FinalStatus = crate::FinalStatus::SERVICE_UNAVAILABLE;
         let mut reply = Self::from(Response::new(REQUEST_EXPIRED).close());
-        reply.trouble().timed_out = true;
+        reply.trouble().decision = Decision::TimedOut;
         reply
     }
     /// The answer to an `upload` that is over the limit of its route. That is no
     /// failure of the upload, but this does not answer for another one either.
     pub(crate) fn too_large(Rejected(upload): Rejected) -> Self {
-        let mut reply = Self::from(unreadable(&BodyError::TooLarge));
+        let mut reply = Self::from(BodyError::Receive(crate::ReceiveError::TooLarge).response());
         reply.trouble().replaced = Some(upload);
         reply
     }
@@ -764,23 +481,6 @@ impl Reply {
         self.response = self.response.without_header(name);
         self
     }
-    /// Whether this reply is what became of the time that
-    /// `App::request_timeout` allows. The upload may have failed as well.
-    pub fn timed_out(&self) -> bool {
-        self.beside.as_ref().is_some_and(|b| b.trouble.timed_out)
-    }
-    /// Why there was no room for the request, if this is the 503 for that. It tells it
-    /// from a 503 of the application's own. A refusal itself leaves
-    /// [`error`](Self::error) silent. An independent handler or filter error
-    /// is still there if the upload found no thread as well.
-    /// [`ListenerEvent::Refused`](crate::ListenerEvent::Refused) tells of the first refusal.
-    ///
-    /// Like the [values](Self::with_value) it tells of what was decided here: it stays if
-    /// the answer to a failed upload takes the place of the response. A reply that the
-    /// server puts in the place of this one is seen by no layer.
-    pub fn refusal(&self) -> Option<&Refusal> {
-        self.beside.as_ref()?.trouble.refusal.as_ref()
-    }
     /// Attach a value for the layers around this reply, in place of one of the same
     /// type. The client never sees it.
     ///
@@ -820,72 +520,12 @@ impl Reply {
     pub fn values_mut(&mut self) -> &mut Values {
         &mut self.beside().values
     }
-    /// How the upload of the request failed that the layer has passed on, as
-    /// far as was known when the reply came. The
-    /// application's own answer stands if it is a buffered error, and any other
-    /// reply has been replaced by the ordinary one for this failure. The
-    /// HTTP/1 connection closes in either case. On HTTP/2 the other streams
-    /// continue.
-    ///
-    /// Content that a handler cannot use is no failed upload. That is in
-    /// [`error`](Self::error) if the handler has returned it.
-    pub fn upload_failure(&self) -> Option<&BodyError> {
-        self.beside.as_ref()?.trouble.upload.as_ref()
-    }
-    /// The error a handler returned in place of a reply, or else that of a
-    /// [`filter`](Self::filter_body) around the answer to a failed upload, or of an encoder
-    /// that failed ahead of the head. The client never sees it.
-    pub fn error(&self) -> Option<&io::Error> {
-        let trouble = &self.beside.as_ref()?.trouble;
-        trouble.error.as_ref().or(trouble.spoiled.as_ref())
-    }
-    /// See to it that the reply is the one a failed upload gets. Every layer
-    /// has this done for the request it passed on, and so has the app for the
-    /// one it was given. Few have to wait for that, and the task of a request
-    /// is not to carry around what those need.
-    fn settled(
-        mut self,
-        upload: Arc<UploadState>,
-        failure: Option<BodyError>,
-    ) -> Result<Self, super::Task<Self>> {
-        let Some(failure) = failure else {
-            if let Some(trouble) = self.some_trouble() {
-                trouble.upload = None;
-            }
-            return Ok(self);
-        };
-        Err(Box::pin(self.answer_upload(upload, failure)))
-    }
-    async fn answer_upload(mut self, upload: Arc<UploadState>, failure: BodyError) -> Self {
-        let trouble = self.trouble();
-        let deliberate = match &trouble.replaced {
-            // By an inner layer. Those since may have added to it.
-            Some(by) => std::ptr::eq(by.as_ptr(), Arc::as_ptr(&upload)),
-            None => trouble.error.is_none() && trouble.spoiled.is_none(),
-        };
-        // Without a connection there is nobody to run any filters for.
-        let mut kept = deliberate
-            && !upload.lost()
-            && self.buffered()
-            && self.response.status().as_u16() >= 400;
-        // Such an answer must not fail any more once its head is out.
-        if kept && let Err(error) = self.settle().await {
-            self.trouble().spoiled.get_or_insert(error);
-            kept = false;
-        }
-        if !kept {
-            if let Some(reason) = Refusal::upload(&failure) {
-                self.replace_refused(reason.into());
-            } else {
-                self.replace(unreadable(&failure));
-            }
-            self.trouble().replaced = Some(Arc::downgrade(&upload));
-        }
-        self.beside().trailers = None;
-        self.trouble().upload = Some(failure);
-        // It rules out reuse, streaming and handoff.
-        self.response.set_close();
-        self
+    /// The handler failure before any filter or encoder error.
+    pub fn handler_error(&self) -> Option<crate::issues::HandlerError<'_>> {
+        self.outcome()
+            .decision
+            .failure()
+            .map(crate::issues::HandlerError::of)
     }
     /// Send this buffered response in its place. What is known of the request, its
     /// trouble and the values, stays. So does a request to close the connection.
@@ -1063,7 +703,8 @@ impl Reply {
     }
     /// Have [`serve_connection`](crate::web::serve_connection), or the one of the `runtime`
     /// module, return the connection once the handshake response is sent, with this state
-    /// for whoever drives it to downcast. The servers have nobody to return it to and
+    /// for whoever drives it to downcast. A route can choose the type at run time.
+    /// A single key on the connection could not establish which route answered. The servers have nobody to return it to and
     /// answer 500. For them the reply says what is to be done with the connection:
     /// [`takeover`](Self::takeover) or [`session`](Self::session) on [`blocking::Server`](crate::web::blocking::Server),
     /// and `takeover_tokio` on Tokio.
@@ -1292,7 +933,7 @@ impl Reply {
     /// [`App`](crate::web::App) returns it, whatever becomes of the reply or of
     /// the connection. At most 1 MiB of filtered output is collected here.
     /// If filtering fails or exceeds that limit, the reply is the ordinary one for the upload, with the reason in
-    /// [`error`](Self::error), unless the handler has left one there.
+    /// [`error`](Self::outcome), unless the handler has left one there.
     #[must_use]
     pub fn filter_body(mut self, filter: impl BodyFilter) -> Self {
         if !self.response.status().as_status().allows_content() {
@@ -1338,39 +979,6 @@ impl Reply {
             ReplyBody::Stream(body) => matches!(body.source, Source::Held(_)),
             ReplyBody::Promised(_) | ReplyBody::Upgrade(_) => false,
         }
-    }
-    /// Run the filters of a buffered reply now. It is a buffered one again
-    /// then, and nothing can fail any more.
-    pub(crate) async fn settle(&mut self) -> io::Result<()> {
-        use futures_lite::{AsyncReadExt, future::yield_now};
-        let ReplyBody::Stream(body) = &mut self.body else {
-            return Ok(());
-        };
-        let held = match std::mem::take(&mut body.source) {
-            Source::Held(bytes) => bytes,
-            // Nobody has buffered it, and nothing of it may start here.
-            source => {
-                body.source = source;
-                return Ok(());
-            }
-        };
-        let mut reader = Reader::held(held, body.chain.take());
-        let mut bytes = Vec::new();
-        let mut block = vec![0; super::drive::BLOCK];
-        loop {
-            let n = reader.read(&mut block).await?;
-            if n == 0 {
-                break;
-            }
-            if n > crate::tuning::streaming::SETTLED_ERROR_BYTES - bytes.len() {
-                return Err(io::Error::other(SettledErrorTooLarge));
-            }
-            bytes.extend_from_slice(&block[..n]);
-            // It is always ready, and may be long.
-            yield_now().await;
-        }
-        self.body = ReplyBody::Whole(bytes.into(), body.origin);
-        Ok(())
     }
     /// Take the body out, to be read right here. This starts a synchronous
     /// one now, whatever the request's method was. A layer that only passes a
@@ -1534,66 +1142,5 @@ impl Reply {
                 .and_then(|reader| pour(reader, &mut out))
         };
         done.and_then(|()| out.flush()).map_err(sync::terminal)
-    }
-}
-
-/// The upload whose answer this application or layer will return.
-pub(crate) struct Answer(Arc<UploadState>);
-pub(crate) struct Rejected(Weak<UploadState>);
-impl super::Body {
-    pub(crate) fn answer(&self) -> Answer {
-        Answer(Arc::clone(&self.state))
-    }
-
-    /// Only a failed admission can supply the identity that lets an outer
-    /// layer recognize a replacement for this particular body.
-    pub(crate) fn admit(&mut self, limit: crate::BodyLimit) -> Result<(), Rejected> {
-        self.enter(limit).map_err(|_| {
-            self.refuse();
-            Rejected(Arc::downgrade(&self.state))
-        })
-    }
-}
-impl Answer {
-    /// A layer can still hand the body on.
-    pub(crate) fn layer(self, reply: Reply) -> Result<Reply, super::Task<Reply>> {
-        let failure = self.0.failure().cloned();
-        reply.settled(self.0, failure)
-    }
-    /// Freeze the answer before compression or any other decoration.
-    pub(crate) fn finish(self, reply: Reply) -> Result<Reply, super::Task<Reply>> {
-        let failure = self.0.answer();
-        reply.settled(self.0, failure)
-    }
-}
-
-#[test]
-fn layers_observe_an_upload_and_only_the_final_answer_ends_sequential_input() {
-    use crate::{BodyFraming, Deadline, FinalStatus};
-    let clock = crate::clock::system();
-    for duplex in [false, true] {
-        let state = Arc::new(if duplex {
-            UploadState::duplex(BodyFraming::Chunked, Deadline::Never, &clock)
-        } else {
-            UploadState::wire(BodyFraming::Chunked, Deadline::Never, &clock)
-        });
-        let body = super::Body::empty(Arc::clone(&state));
-        let answer = body.answer();
-        let Ok(reply) = body.answer().layer(FinalStatus::OK.into()) else {
-            panic!("healthy upload required a replacement")
-        };
-        assert!(state.open(true).unwrap());
-        let Ok(reply) = answer.finish(reply) else {
-            panic!("healthy upload failed at final dispatch")
-        };
-        assert_eq!(state.closed(), !duplex);
-        let late = state.fail(BodyError::TooLarge);
-        if duplex {
-            assert!(matches!(late, BodyError::TooLarge));
-        } else {
-            assert!(matches!(late, BodyError::Unavailable));
-        }
-        assert!(reply.upload_failure().is_none());
-        assert!(!state.finished());
     }
 }

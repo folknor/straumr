@@ -86,6 +86,49 @@ pub trait EntropySource: Send + Sync {
     fn try_fill(&self, dest: &mut [u8]) -> Result<(), EntropyError>;
 }
 
+/// An owned source. Clones share the same generator and compare by identity.
+/// A panic from the last reference's destructor is contained, including
+/// during unwinding. Draws and their diagnostics remain the caller's business.
+#[derive(Clone)]
+pub struct SharedEntropy(crate::panics::Contained<Arc<dyn EntropySource>>);
+
+impl SharedEntropy {
+    /// Share a new generator.
+    pub fn new(source: impl EntropySource + 'static) -> Self {
+        Self::from_arc(Arc::new(source))
+    }
+
+    /// Take an existing shared reference.
+    pub fn from_arc(source: Arc<dyn EntropySource>) -> Self {
+        Self(crate::panics::Contained::new(source))
+    }
+}
+
+impl Default for SharedEntropy {
+    fn default() -> Self {
+        Self::new(OsRng)
+    }
+}
+
+impl PartialEq for SharedEntropy {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+impl Eq for SharedEntropy {}
+
+impl AsRef<dyn EntropySource> for SharedEntropy {
+    fn as_ref(&self) -> &(dyn EntropySource + 'static) {
+        self.0.as_ref()
+    }
+}
+
+impl EntropySource for SharedEntropy {
+    fn try_fill(&self, dest: &mut [u8]) -> Result<(), EntropyError> {
+        self.as_ref().try_fill(dest)
+    }
+}
+
 /// `fill` as an [`EntropySource`]. To call this is to promise what that trait asks of an
 /// implementation: secure bytes, all of them, or an error.
 ///
@@ -104,7 +147,7 @@ pub trait EntropySource: Send + Sync {
 // entropy then, and nobody would have said so.
 pub fn entropy_source(
     fill: impl Fn(&mut [u8]) -> Result<(), EntropyError> + Send + Sync + 'static,
-) -> Arc<dyn EntropySource> {
+) -> SharedEntropy {
     struct Function<F>(F);
 
     impl<F: Fn(&mut [u8]) -> Result<(), EntropyError> + Send + Sync> EntropySource for Function<F> {
@@ -113,7 +156,7 @@ pub fn entropy_source(
         }
     }
 
-    Arc::new(Function(fill))
+    SharedEntropy::new(Function(fill))
 }
 
 /// The random bytes of the operating system, on every target that this crate compiles

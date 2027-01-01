@@ -332,7 +332,7 @@ mod tests {
     /// both groups have a share of X25519 in them, whichever of them came first.
     #[test]
     fn a_retry_has_a_key_of_its_own() {
-        let mut rng = crate::test_util::drbg(b"retry", b"nonce");
+        let mut rng = straumr_test_crypto::drbg(b"retry", b"nonce");
         // It is behind ML-KEM in the hybrid.
         let x25519 = |(_, share): &PublicShare| share[share.len() - 32..].to_vec();
         for (sent, asked) in [
@@ -376,7 +376,7 @@ mod tests {
     #[test]
     fn first_shares_follow_the_order_of_the_offer() {
         let (x, p) = (Group::X25519, Group::Secp256r1);
-        let mut rng = crate::test_util::drbg(b"first shares", b"nonce");
+        let mut rng = straumr_test_crypto::drbg(b"first shares", b"nonce");
         let mut first = |shares: &[Group]| ClientExchange::new(&[x, p], shares, &mut rng).err();
         assert_eq!(first(&[x, p]), None);
         for shares in [&[p, x][..], &[Group::Secp384r1]] {

@@ -62,7 +62,9 @@ fn only_http2_needs_a_worker_on_the_blocking_connection_thread() {
         straumr_server::web::Handler::future(|_| async { ok().body(&b"ok"[..]) }),
     );
 
-    let server = start_with((Kind::Threads, true), app, |s| s.config = Config::default());
+    let server = start_with((Kind::WebServer, true), app, |s| {
+        s.config = Config::default();
+    });
     let mut client = server.client();
     let held = client.get("/hold");
     busy.recv_timeout(patience()).unwrap();

@@ -6,7 +6,7 @@ use std::{io, sync::Arc};
 impl App {
     /// Add a deadline for inner middleware, upload and handler work. Register
     /// after logging to let the logger observe a 503 on expiry, which
-    /// [`Reply::timed_out`](crate::web::Reply::timed_out) tells from any other. A
+    /// [`Reply::outcome`](crate::web::Reply::outcome) tells from any other. A
     /// returned response stream or upgraded session has its own lifetime. The
     /// filters around an answer to a failed upload run within the budget.
     ///
@@ -17,7 +17,7 @@ impl App {
     /// the end of the time may be the one that waits for the upload, or runs a handler.
     /// If this layer is reached by a nested call on either blocking driver,
     /// or by [`App::call_blocking`], it returns a 500 with
-    /// [`crate::InvalidSetting::RequestTimeoutWithoutTokio`] in [`crate::web::Reply::error`].
+    /// [`crate::InvalidSetting::RequestTimeoutWithoutTokio`] in [`crate::web::Reply::outcome`].
     /// Futures must yield. An interim Continue write has its own write deadline
     /// and can delay the timeout response. A running sync handler keeps its
     /// slot until it returns.
@@ -41,7 +41,7 @@ impl App {
             {
                 return reply;
             }
-            // diagnostics only: the layer answers for it, and `Reply::timed_out` tells the others.
+            // diagnostics only: the layer answers for it, and `Reply::outcome` tells the others.
             straumr_diagnostics::report!(crate::telemetry::Event::ServerRequestTimeout {
                 stream,
                 connection

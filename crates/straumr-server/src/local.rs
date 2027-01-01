@@ -11,9 +11,51 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// A local decision while binding a Unix listener. System errors pass through unchanged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum UnixBindError {
+    MissingParent,
+    UnsafeParent,
+    Replaced,
+    Occupied,
+    Live,
+    InvalidLock,
+    LockBusy,
+    MissingName,
+}
+impl UnixBindError {
+    pub fn of(error: &io::Error) -> Option<Self> {
+        error.get_ref()?.downcast_ref().copied()
+    }
+}
+impl std::fmt::Display for UnixBindError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {Self::MissingParent => "socket path has no parent",
+Self::UnsafeParent => "Unix socket parent must be owned by the server user or root and have no group or world write access",
+Self::Replaced => "the bound path is not a Unix socket",
+Self::Occupied => "the Unix socket path exists and is not a socket",
+Self::Live => "Unix socket path is in use",
+Self::InvalidLock => "the Unix socket lock is not a stable regular file",
+Self::LockBusy => "the Unix socket lock is busy",
+Self::MissingName => "socket path has no file name",
+})
+    }
+}
+impl std::error::Error for UnixBindError
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for UnixBindError {}
 pub(super) fn lock_name(socket: &Path) -> io::Result<PathBuf> {
     let mut name = OsString::from(".");
-    name.push(socket.file_name().ok_or(io::ErrorKind::InvalidInput)?);
+    name.push(
+        socket.file_name().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, UnixBindError::MissingName)
+        })?,
+    );
     name.push(".straumr-lock");
     Ok(socket.with_file_name(name))
 }
@@ -90,7 +132,10 @@ impl PathLock {
             // Even a lock left by a crash is an empty regular file.
             let meta = file.metadata()?;
             if !meta.is_file() || meta.len() != 0 || meta.nlink() > 1 {
-                return Err(io::ErrorKind::AlreadyExists.into());
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    UnixBindError::InvalidLock,
+                ));
             }
             match file.try_lock() {
                 Ok(()) => {
@@ -99,7 +144,10 @@ impl PathLock {
                         || named.nlink() != 1
                         || FileId::of(&meta) != FileId::of(&named)
                     {
-                        return Err(io::ErrorKind::AlreadyExists.into());
+                        return Err(io::Error::new(
+                            io::ErrorKind::AlreadyExists,
+                            UnixBindError::InvalidLock,
+                        ));
                     }
                     return Ok(Self { _file: file });
                 }
@@ -108,7 +156,10 @@ impl PathLock {
                 Err(TryLockError::Error(error)) => return Err(error),
             }
             if elapsed() >= patience {
-                return Err(io::ErrorKind::WouldBlock.into());
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    UnixBindError::LockBusy,
+                ));
             }
         }
     }
@@ -159,7 +210,7 @@ impl SocketFile {
 fn check_parent(path: &Path) -> io::Result<()> {
     let parent = path
         .parent()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "socket path has no parent"))?;
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, UnixBindError::MissingParent))?;
     let directory = std::fs::metadata(parent)?;
     let owner = directory.uid();
     if !directory.is_dir()
@@ -168,7 +219,7 @@ fn check_parent(path: &Path) -> io::Result<()> {
     {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "Unix socket parent must be owned by the server user or root and have no group or world write access",
+            UnixBindError::UnsafeParent,
         ));
     }
     Ok(())
@@ -191,7 +242,7 @@ fn identity(meta: &std::fs::Metadata) -> io::Result<FileId> {
     if !meta.file_type().is_socket() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "the bound path is not a Unix socket",
+            UnixBindError::Replaced,
         ));
     }
     Ok(FileId::of(meta))
@@ -234,7 +285,7 @@ impl SocketFile {
         let start = Instant::now();
         loop {
             match prepare(&self.path, guard) {
-                Err(error) if error.kind() == io::ErrorKind::AddrInUse => {}
+                Err(error) if UnixBindError::of(&error) == Some(UnixBindError::Live) => {}
                 result => return result,
             }
             // real-time: a child of this process is on its way to its exec.
@@ -283,7 +334,7 @@ fn prepare(path: &Path, _guard: &PathLock) -> io::Result<()> {
     if !meta.file_type().is_socket() {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
-            "the Unix socket path exists and is not a socket",
+            UnixBindError::Occupied,
         ));
     }
     // On the BSDs a stream connect is also refused by a live listener whose
@@ -304,7 +355,7 @@ fn stale(result: io::Result<()>) -> io::Result<()> {
     }
     Err(io::Error::new(
         io::ErrorKind::AddrInUse,
-        "Unix socket path is in use",
+        UnixBindError::Live,
     ))
 }
 
@@ -464,7 +515,12 @@ mod tests {
         let dgram = dir.join("dgram.sock");
         let _d = std::os::unix::net::UnixDatagram::bind(&dgram).unwrap();
         for p in [&path, &dgram] {
-            assert_eq!(prepare(p).unwrap_err().kind(), io::ErrorKind::AddrInUse);
+            let error = prepare(p).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
+            assert_eq!(
+                super::UnixBindError::of(&error),
+                Some(super::UnixBindError::Live)
+            );
         }
         std::os::unix::net::UnixStream::connect(&path).unwrap();
         live.accept().unwrap();

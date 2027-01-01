@@ -29,7 +29,7 @@ fn takes(reply: &Reply) -> Option<&[u8]> {
 }
 /// Whether the reply says that it is for the coding, to the client and to a layer.
 fn is_refused(reply: &Reply) -> bool {
-    let error = reply.error().and_then(BodyError::of);
+    let error = reply.outcome().failure().and_then(BodyError::of);
     let refused = matches!(error, Some(BodyError::UnsupportedCoding));
     assert_eq!(refused, status(reply) == 415);
     assert_eq!(refused, takes(reply) == Some(b"identity"));

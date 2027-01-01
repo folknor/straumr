@@ -29,7 +29,7 @@ pub(crate) enum Processing {
     Unsupported,
 }
 
-/// An extension that is marked critical. `CaRole::check_critical_extensions` judges it.
+/// An extension that is marked critical. `CertRole::check_critical_extensions` judges it.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CriticalExtension<'a> {
     pub kind: Kind<'a>,

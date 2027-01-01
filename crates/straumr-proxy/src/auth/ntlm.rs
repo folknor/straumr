@@ -5,7 +5,6 @@ use crate::credentials::Credentials;
 use crate::proxy::Proxy;
 use crate::secret::LoginToken;
 use straumr_base::calendar::FileTime;
-use straumr_base::entropy::{EntropySource, OsRng};
 use straumr_base::time::{UnixSecond, UnixTime, WallClock};
 use straumr_base::wipe::Zeroizing;
 use straumr_crypto::hash::{
@@ -29,7 +28,7 @@ fn hmac_md5(key: &[u8], parts: &[&[u8]]) -> Zeroizing<[u8; 16]> {
 /// `Sspi` on Windows.
 #[derive(Clone)]
 pub struct Ntlm {
-    entropy: std::sync::Arc<dyn EntropySource>,
+    entropy: straumr_base::entropy::SharedEntropy,
     clock: std::sync::Arc<dyn WallClock>,
     policy: LoginPolicy,
 }
@@ -38,7 +37,7 @@ impl Ntlm {
     /// proxy has sent none. A clock that has no time makes that 1970, which a proxy may refuse.
     pub fn with_sources(
         mut self,
-        entropy: std::sync::Arc<dyn EntropySource>,
+        entropy: straumr_base::entropy::SharedEntropy,
         clock: std::sync::Arc<dyn WallClock>,
     ) -> Self {
         self.entropy = entropy;
@@ -49,7 +48,7 @@ impl Ntlm {
     pub fn new(policy: LoginPolicy) -> Self {
         Self {
             policy,
-            entropy: std::sync::Arc::new(OsRng),
+            entropy: straumr_base::entropy::SharedEntropy::default(),
             clock: std::sync::Arc::new(SystemClock),
         }
     }
@@ -76,7 +75,7 @@ impl LoginProvider for Ntlm {
             }
             (LoginScheme::Ntlm, Some(login)) => Ok(Box::new(Client::with_sources(
                 login,
-                std::sync::Arc::clone(&self.entropy),
+                self.entropy.clone(),
                 std::sync::Arc::clone(&self.clock),
             )?)),
             (LoginScheme::Ntlm, None) => Err(Error::AuthenticationRequired),
@@ -131,7 +130,7 @@ fn utf16_of(len: usize, chars: impl Iterator<Item = char>) -> Zeroizing<Vec<u8>>
 
 /// What the client keeps between its two messages.
 struct Client {
-    entropy: std::sync::Arc<dyn EntropySource>,
+    entropy: straumr_base::entropy::SharedEntropy,
     clock: std::sync::Arc<dyn WallClock>,
     user: Zeroizing<Vec<u8>>,
     domain: Zeroizing<Vec<u8>>,
@@ -150,14 +149,14 @@ impl Client {
     fn new(login: &Credentials) -> Result<Self> {
         Self::with_sources(
             login,
-            std::sync::Arc::new(OsRng),
+            straumr_base::entropy::SharedEntropy::default(),
             std::sync::Arc::new(SystemClock),
         )
     }
 
     fn with_sources(
         login: &Credentials,
-        entropy: std::sync::Arc<dyn EntropySource>,
+        entropy: straumr_base::entropy::SharedEntropy,
         clock: std::sync::Arc<dyn WallClock>,
     ) -> Result<Self> {
         fn text(b: &[u8]) -> Result<&str> {

@@ -68,7 +68,7 @@ impl End {
     }
     /// The same, whether or not somebody else can still connect.
     fn leave(self, peer: Peer, driver: Driver) -> Option<Peer> {
-        if self == Self::Reset && driver == Driver::Stream {
+        if self == Self::Reset && driver == Driver::Web {
             drop(peer);
             return None;
         }
@@ -136,21 +136,13 @@ fn config(on_disconnect: OnDisconnect) -> Config {
 }
 
 /// What serves the connections.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Driver {
-    Tokio,
-    /// The blocking server, whose poller watches a connection that waits.
-    Threads,
-    /// `web::serve_connection` over one blocking stream, for one connection.
-    Stream,
-}
-const DRIVERS: [Driver; 3] = [Driver::Tokio, Driver::Threads, Driver::Stream];
+use crate::drivers::Disconnect as Driver;
 impl Driver {
     fn start(self, app: App, config: Config) -> Served {
         match self {
-            Self::Tokio => Served::start(app, config),
-            Self::Threads => Served::threads(app, config),
-            Self::Stream => Served::stream(app, config),
+            Self::TokioServer => Served::start(app, config),
+            Self::WebServer => Served::threads(app, config),
+            Self::Web => Served::stream(app, config),
         }
     }
 }
@@ -413,7 +405,7 @@ fn elsewhere<F: Future<Output = web::Body> + Send + 'static>(
         let _released = released.await;
         drop(held);
     };
-    let finish: FinishReader = if driver == Driver::Tokio {
+    let finish: FinishReader = if driver == Driver::TokioServer {
         let task = tokio::spawn(async move {
             // real-time: the driver has had time to read ahead.
             tokio::time::sleep(after).await;
@@ -481,7 +473,7 @@ async fn work(
     }
     if matches!(does, Does::Spins | Does::SpinsAfterRead) {
         loop {
-            if driver == Driver::Tokio {
+            if driver == Driver::TokioServer {
                 tokio::task::consume_budget().await;
             } else {
                 futures_lite::future::yield_now().await;
@@ -511,8 +503,9 @@ fn a_pending_handler_is_dropped_when_the_client_leaves() {
         (Does::DropsBody, CHUNKED),
         (Does::SpinsAfterRead, HALF),
     ];
-    for (driver, (does, request)) in DRIVERS
-        .into_iter()
+    for (driver, (does, request)) in Driver::ALL
+        .iter()
+        .copied()
         .flat_map(|driver| cases.map(|case| (driver, case)))
     {
         for end in ENDS {
@@ -579,7 +572,7 @@ fn a_pending_handler_is_dropped_when_the_client_leaves() {
 /// Only its reply is given up under the other choice.
 #[test]
 fn a_handler_goes_on_unless_it_is_to_end_as_well() {
-    for driver in DRIVERS {
+    for driver in Driver::ALL.iter().copied() {
         let (tx, mut dropped) = mpsc::unbounded_channel();
         let (release, gate) = oneshot::channel();
         let gate = Mutex::new(Some((gate, Guard(tx))));
@@ -616,7 +609,7 @@ fn a_handler_goes_on_unless_it_is_to_end_as_well() {
 fn a_handler_that_keeps_a_failed_body_goes_on_without_its_client() {
     const LONGER: &[u8] =
         b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\nb\r\n0123456789a\r\n";
-    for driver in DRIVERS {
+    for driver in Driver::ALL.iter().copied() {
         let (failed, seen) = std_mpsc::channel();
         let (finish, told) = oneshot::channel::<()>();
         let (done, finished) = std_mpsc::channel();
@@ -660,7 +653,11 @@ fn a_handler_that_keeps_a_failed_body_goes_on_without_its_client() {
 #[test]
 fn a_handler_that_waits_finds_its_body_and_the_next_request_after_it() {
     const LEN: usize = 100_000;
-    for (driver, waits) in DRIVERS.into_iter().flat_map(|d| [(d, false), (d, true)]) {
+    for (driver, waits) in Driver::ALL
+        .iter()
+        .copied()
+        .flat_map(|d| [(d, false), (d, true)])
+    {
         let (release, gate) = oneshot::channel();
         let gate = Mutex::new(Some(gate));
         let mut app = App::default();

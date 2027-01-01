@@ -11,7 +11,7 @@ use crate::dial::Dial as _;
 #[path = "../support/mod.rs"]
 mod support;
 
-mod moved_bodies;
+mod cross_thread_uploads;
 mod panics;
 mod takeover;
 
@@ -371,14 +371,14 @@ async fn cancelled_demand_and_error_latch() {
             use straumr_server::{BodyError, UploadLimit};
             let reply = next.run(r).await;
             match test {
-                0 => assert!(reply.upload_failure().is_none()),
+                0 => assert!(reply.outcome().upload.is_none()),
                 1 => assert!(matches!(
-                    reply.upload_failure(),
-                    Some(BodyError::Timeout(UploadLimit::Progress))
+                    reply.outcome().upload,
+                    Some(BodyError::Receive(straumr_server::ReceiveError::Timeout(UploadLimit::Progress)))
                 )),
                 _ => assert!(matches!(
-                    reply.upload_failure(),
-                    Some(BodyError::Peer(peer)) if !matches!(peer, straumr_server::HttpRule::OverLimit(_))
+                    reply.outcome().upload,
+                    Some(BodyError::Receive(straumr_server::ReceiveError::Peer(peer))) if !matches!(peer, straumr_server::HttpRule::OverLimit(_))
                 )),
             }
             reply
@@ -548,7 +548,10 @@ async fn request_budget_covers_upload_and_handler_but_not_subscription() {
         let mut app = App::default();
         app.routes.layer(|r, next| async move {
             let reply = next.run(r).await;
-            assert_eq!(reply.timed_out(), reply.response().status() == 503);
+            assert_eq!(
+                reply.outcome().timed_out(),
+                reply.response().status() == 503
+            );
             reply.header("x-observed", "yes")
         });
         app.request_timeout(straumr_base::time::Timeout::After(SHORT));

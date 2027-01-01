@@ -110,7 +110,18 @@ impl Numbers {
         self.try_issue().expect(exhausted)
     }
 
-    /// For lock tracking, where exhaustion must not unwind.
+    /// Last reserved or issued number. A namespace starting at zero
+    /// counts issuance attempts that obtained a number.
+    pub fn last(&self) -> u64 {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// For bookkeeping that must not unwind, even during destruction.
+    pub fn issue_or_abort(&self) -> NonZeroU64 {
+        self.try_issue().unwrap_or_else(|| std::process::abort())
+    }
+
+    /// None permanently once exhausted.
     pub fn try_issue(&self) -> Option<NonZeroU64> {
         use std::sync::atomic::Ordering::SeqCst;
         let previous = self
@@ -124,9 +135,11 @@ impl Numbers {
 #[test]
 fn exhausted_numbers_never_restart() {
     let last = Numbers::after(u64::MAX - 1);
+    assert_eq!(last.last(), u64::MAX - 1);
     assert_eq!(last.issue("full").get(), u64::MAX);
     for _ in 0..2 {
         assert!(std::panic::catch_unwind(|| last.issue("full")).is_err());
+        assert_eq!(last.last(), u64::MAX);
         assert_eq!(last.try_issue(), None);
     }
 }

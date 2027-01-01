@@ -133,7 +133,7 @@ fn a_bare_status_is_a_reply() {
         assert!(out.starts_with(&format!("HTTP/1.1 {status} ")), "{out}");
     }
     let reply = Reply::from(FinalStatus::NOT_FOUND);
-    assert!(reply.error().is_none());
+    assert!(reply.outcome().failure().is_none());
     assert_eq!(reply.response(), &*Response::from(RefusalStatus::NOT_FOUND));
     assert!(FinalStatus::new(101).is_none());
 }
@@ -181,8 +181,8 @@ fn capacity_errors_keep_the_reason_through_io() {
         Reply::from(wrapped),
     ] {
         assert_eq!(reply.response().status(), 503);
-        assert!(reply.error().is_none());
-        let refusal = reply.refusal().unwrap();
+        assert!(reply.outcome().failure().is_none());
+        let refusal = reply.outcome().refusal().unwrap();
         assert!(matches!(refusal, Refusal::Upload(e) if Arc::ptr_eq(e, &cause)));
         assert!(!format!("{refusal:?}").contains("private thread error"));
         let source = refusal
@@ -200,13 +200,16 @@ fn capacity_errors_keep_the_reason_through_io() {
         let reason = Refusal::of(&error).unwrap();
         let reply = Reply::from(error);
         assert_eq!(reply.response().status(), 503);
-        assert_eq!(reply.refusal().unwrap().to_string(), reason.to_string());
-        assert!(reply.error().is_none());
+        assert_eq!(
+            reply.outcome().refusal().unwrap().to_string(),
+            reason.to_string()
+        );
+        assert!(reply.outcome().failure().is_none());
     }
     let nested = io::Error::other(io::Error::other(Refusal::Streams));
     assert!(Refusal::of(&nested).is_none());
     let reply = Reply::from(nested);
     assert_eq!(reply.response().status(), 500);
-    assert!(reply.error().is_some());
-    assert!(reply.refusal().is_none());
+    assert!(reply.outcome().failure().is_some());
+    assert!(reply.outcome().refusal().is_none());
 }

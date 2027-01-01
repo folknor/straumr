@@ -114,7 +114,7 @@ impl straumr_base::QuotesNobody for RngError {}
 ///     RsaPrivateKey::try_generate(3072, &mut source)
 /// }
 /// # let dry = straumr_base::entropy::entropy_source(|_| Err(EntropyError::Unavailable));
-/// # assert_eq!(make(&*dry).err(), Some(GenerationError::Entropy(EntropyError::Unavailable.into())));
+/// # assert_eq!(make(&dry).err(), Some(GenerationError::Entropy(EntropyError::Unavailable.into())));
 /// ```
 pub trait RngCore {
     /// Fills all of `dest` with random bytes.

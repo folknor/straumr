@@ -14,9 +14,9 @@ fn a_deadline_checks_the_driver_even_in_a_nested_app() {
     };
     let check = |reply: &Reply| {
         assert_eq!(reply.response().status(), 500);
-        assert!(!reply.timed_out());
+        assert!(!reply.outcome().timed_out());
         assert_eq!(
-            reply.error().and_then(InvalidSetting::of),
+            reply.outcome().failure().and_then(InvalidSetting::of),
             Some(InvalidSetting::RequestTimeoutWithoutTokio)
         );
     };
@@ -38,7 +38,7 @@ fn a_deadline_checks_the_driver_even_in_a_nested_app() {
         });
         check(&outer.call_blocking(request()));
         let reply = block_on(outer.call(request()));
-        assert_eq!(reply.timed_out(), budget.is_zero());
+        assert_eq!(reply.outcome().timed_out(), budget.is_zero());
         assert_eq!(
             reply.response().status().as_u16(),
             if budget.is_zero() { 503 } else { 200 }
@@ -139,12 +139,7 @@ impl tokio::io::AsyncWrite for Relay {
 /// another has failed.
 #[test]
 fn the_expired_budget_of_another_connection_is_a_failure_of_the_stream() {
-    #[derive(Clone, Copy, Debug)]
-    enum Driver {
-        Plain,
-        Web,
-        Tokio,
-    }
+    use crate::drivers::Caller as Driver;
     let partial = [
         ("GET / HT", Phase::Head),
         (
@@ -152,7 +147,7 @@ fn the_expired_budget_of_another_connection_is_a_failure_of_the_stream() {
             Phase::Body,
         ),
     ];
-    for driver in [Driver::Plain, Driver::Web, Driver::Tokio] {
+    for &driver in Driver::ALL {
         for (input, phase) in partial {
             for fails in [true, false] {
                 let at = format!("{driver:?} {phase:?} fails={fails}");
@@ -184,7 +179,7 @@ fn the_expired_budget_of_another_connection_is_a_failure_of_the_stream() {
                 let info = ContextInfo::default();
                 let events = EventSink::default();
                 let ended = match driver {
-                    Driver::Plain => {
+                    Driver::Callback => {
                         let config = blocking::Config {
                             exchange: config.exchange,
                             transport: config.transport,
@@ -197,9 +192,11 @@ fn the_expired_budget_of_another_connection_is_a_failure_of_the_stream() {
                             straumr_server::ConnectionInfo::default(),
                             events,
                             |_| {
-                                Decision::ReadBody(|body: Result<Vec<u8>, BodyError>| {
-                                    body.map_or_else(|e| Response::new(e.status()), |_| ok())
-                                })
+                                Decision::ReadBody(
+                                    |body: Result<Vec<u8>, straumr_server::ReceiveError>| {
+                                        body.map_or_else(|e| Response::new(e.status()), |_| ok())
+                                    },
+                                )
                             },
                         )
                     }

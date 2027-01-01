@@ -19,11 +19,11 @@ use straumr_crypto::{
 use straumr_tls::tls::ProtocolVersion;
 
 use super::{EXPORTED, Talk};
-use crate::pq::fixture_drbg::FixtureDrbg;
 use crate::tls_peers::{PROTOCOLS, Setup, Short};
 use crate::tls_wire::{
     self as wire, CHANGE_CIPHER_SPEC, HANDSHAKE, Hello, Key, RecordKey, Secrets, kind,
 };
+use straumr_test_crypto::FixtureDrbg;
 
 struct Keys {
     x25519: X25519PrivateKey,

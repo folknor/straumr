@@ -195,11 +195,11 @@ impl<'a> PresentedDns<&'a str> {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct Mailbox<'a> {
+pub(crate) struct MailboxParts<'a> {
     pub(crate) local: &'a str,
     pub(crate) host: ComparableHost<'a>,
 }
-impl<'a> Mailbox<'a> {
+impl<'a> MailboxParts<'a> {
     pub(crate) fn parse(value: &'a str) -> Option<Self> {
         let (local, host) = value.rsplit_once('@')?;
         if local.is_empty() || local.contains('@') || !host.is_ascii() {

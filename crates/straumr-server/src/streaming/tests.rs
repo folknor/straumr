@@ -47,13 +47,13 @@ fn run_web_diagnostics_reach_the_observer() {
         let error = io::Error::from(io::ErrorKind::WouldBlock);
         let scratch = straumr_test_support::Scratch::new("unlocked");
         // It cannot be opened as a file.
-        let lock = super::local::lock_name(&scratch.path().join("s.sock")).unwrap();
+        let lock = crate::local::lock_name(&scratch.path().join("s.sock")).unwrap();
         std::fs::create_dir(&lock).unwrap();
         let kind = io::ErrorKind::IsADirectory;
-        let bound = super::local::bind(scratch.path().join("s.sock")).unwrap();
+        let bound = crate::local::bind(scratch.path().join("s.sock")).unwrap();
         let binding = bound.1.binding;
         drop(bound);
-        super::local::cleanup_failed(binding, &error);
+        crate::local::cleanup_failed(binding, &error);
         // Once to bind the path and once to remove it.
         use crate::model::PathOperation;
         expected.extend(
@@ -94,7 +94,7 @@ fn run_web_diagnostics_reach_the_observer() {
             .build()
             .unwrap()
             .block_on(app.call(request));
-        assert!(reply.timed_out());
+        assert!(reply.outcome().timed_out());
         assert_eq!(reply.response().status(), 503);
         expected.push(Event::ServerRequestTimeout {
             connection: connection(Some(crate::test_id(7)), 2),
@@ -138,6 +138,7 @@ fn run_web_diagnostics_reach_the_observer() {
                 .attach(super::Body::empty(state));
             assert!(
                 futures_lite::future::block_on(app.call(crate::web::Request::delivered(request)))
+                    .outcome()
                     .timed_out()
             );
             expected.push(Event::ServerRequestTimeout {

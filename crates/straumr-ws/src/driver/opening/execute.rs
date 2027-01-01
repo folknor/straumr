@@ -6,7 +6,7 @@ use crate::driver::port;
 use crate::driver::port::{Heard, Port};
 use crate::driver::{Output, ReadFeedback};
 
-impl<P: Phase> Session<Opening<P>> {
+impl<P: OpeningPhase> Session<Opening<P>> {
     pub(crate) fn attempt<T: Port>(
         &mut self,
         port: &mut T,
@@ -80,7 +80,7 @@ impl<P: Phase> Session<Opening<P>> {
 }
 
 #[cfg(any(feature = "dial", feature = "tokio"))]
-pub(crate) async fn drive_polled<P: Phase, S: port::Stream>(
+pub(crate) async fn drive_polled<P: OpeningPhase, S: port::Stream>(
     session: &mut Session<Opening<P>>,
     deadline: &straumr_base::time::Cutoff,
     mut stream: S,
@@ -109,7 +109,7 @@ pub(crate) async fn drive_polled<P: Phase, S: port::Stream>(
             if !budget.spend() {
                 return straumr_host::stream::come_again(cx);
             }
-            let mut port = port::Polled {
+            let mut port = port::PolledPort {
                 stream: &mut stream,
                 cx,
             };

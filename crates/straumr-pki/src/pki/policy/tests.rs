@@ -4,12 +4,12 @@ use crate::pki::search::{ChainPurpose, Verifier};
 use crate::pki::store::RootCertStore;
 use crate::pki::test_support::{now, policy, validity};
 use crate::refusal::expect::*;
-use crate::test_util::{rsa_test_key_a, rsa_test_key_b};
 use crate::x509::extension;
 use crate::x509::{CertSigner, Certificate, DistinguishedName, Extension};
 use alloc::vec;
 use straumr_crypto::der::{Oid, OidBuf};
 use straumr_crypto::rsa::RsaPrivateKey;
+use straumr_test_crypto::{rsa_test_key_a, rsa_test_key_b};
 
 static ANY: PolicyOid = PolicyOid::ANY;
 // Two example policy OIDs and the CA/B-forum DV policy.

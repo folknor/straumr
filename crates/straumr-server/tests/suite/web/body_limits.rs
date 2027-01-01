@@ -282,7 +282,10 @@ fn web_contract_route_limit_keeps_the_probe_byte_private() {
                     Ok(0) => panic!("expected an upload error"),
                     Ok(n) => used += n,
                     Err(error) => {
-                        assert!(matches!(BodyError::of(&error), Some(BodyError::TooLarge)));
+                        assert!(matches!(
+                            BodyError::of(&error),
+                            Some(BodyError::Receive(straumr_server::ReceiveError::TooLarge))
+                        ));
                         assert_eq!(&out[2..], &[0, 0]);
                         break;
                     }

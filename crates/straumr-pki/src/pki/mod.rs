@@ -145,7 +145,6 @@ pub(crate) use error::Fault;
 pub use error::{
     CertificateReason, CertificateRejection, CrlSkips, NameForm, OcspRefusal, PathLimit, StoreError,
 };
-pub use identity::registry_suffix;
 pub use issuers::ChainRules;
 pub use issuers::IssuerPolicy;
 pub use judgement::Judgement;

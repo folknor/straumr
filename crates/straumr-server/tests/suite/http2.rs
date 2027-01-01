@@ -42,19 +42,12 @@ use straumr_tls::{
 
 const MOMENT: Duration = Duration::from_millis(300);
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Kind {
-    Threads,
-    Tokio,
-}
+use crate::drivers::WebListener as Kind;
 type At = (Kind, bool);
 
 /// Run every combination at once, and say which it was that failed, and how.
 fn everywhere(test: impl Fn(At) + Sync) {
-    let all = [Kind::Threads, Kind::Tokio];
-    let all = all
-        .into_iter()
-        .flat_map(|kind| [(kind, false), (kind, true)]);
+    let all = crate::drivers::http2();
     support::everywhere(all, test);
 }
 
@@ -124,7 +117,7 @@ fn start_with((kind, tls): At, app: App, set: impl Fn(&mut Setup)) -> Served {
     }
     let stats;
     let running = match kind {
-        Kind::Threads => {
+        Kind::WebServer => {
             let server = blocking::Server::new(app);
             let mut server = match acceptor {
                 Some(acceptor) => server.tls(listener, acceptor),
@@ -157,7 +150,7 @@ fn start_with((kind, tls): At, app: App, set: impl Fn(&mut Setup)) -> Served {
             });
             Running::on_thread(addr, stop, serve)
         }
-        Kind::Tokio => {
+        Kind::TokioServer => {
             let mut server = runtime::Server::new(app).with_events(tx);
             (server.admission, server.config) = (admission, config);
             stats = server.stats();
@@ -620,8 +613,8 @@ fn a_nested_deadline_uses_the_http2_driver_even_after_request_replacement() {
         let mut client = server.client();
         let stream = client.get("/");
         let status = match at.0 {
-            Kind::Threads => 500,
-            Kind::Tokio => 503,
+            Kind::WebServer => 500,
+            Kind::TokioServer => 503,
         };
         assert_eq!(client.wait(stream).status, status);
         server.stop();
@@ -1153,7 +1146,10 @@ fn an_upload_that_stops_has_a_time() {
         let ListenerEvent::Failure { error, .. } = server.event() else {
             panic!("it is told");
         };
-        assert!(matches!(BodyError::of(&error), Some(BodyError::Timeout(_))));
+        assert!(matches!(
+            BodyError::of(&error),
+            Some(BodyError::Receive(straumr_server::ReceiveError::Timeout(_)))
+        ));
         let get = client.get("/");
         assert_eq!(client.wait(get).status, 200);
         drop(client);
@@ -1413,10 +1409,10 @@ setTimeout(() => fail('too slow'), 8000).unref();
   client.close();
 })().catch(fail);"#;
     for at in [
-        (Kind::Threads, false),
-        (Kind::Threads, true),
-        (Kind::Tokio, false),
-        (Kind::Tokio, true),
+        (Kind::WebServer, false),
+        (Kind::WebServer, true),
+        (Kind::TokioServer, false),
+        (Kind::TokioServer, true),
     ] {
         let server = start(at, app());
         let scratch = straumr_test_support::Scratch::new("server-http2");

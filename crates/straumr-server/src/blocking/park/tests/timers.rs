@@ -98,6 +98,7 @@ fn parking_again_and_again_leaves_one_timer() {
             Interest::Input,
             late,
             Box::new(drop),
+            || crate::blocking::park::Recheck::Keep,
         );
         assert_eq!(poller.table().timers.len(), 1);
         assert!(poller.notify(crate::test_id(1)));

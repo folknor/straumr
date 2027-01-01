@@ -141,7 +141,7 @@ fn a_name_that_no_ca_takes_is_not_requested() {
             &signer,
             &subject,
             exts,
-            &mut crate::test_util::drbg(b"csr", b"sign"),
+            &mut straumr_test_crypto::drbg(b"csr", b"sign"),
         )
         .unwrap();
         let csr = CertificationRequest::from_der(der);
@@ -178,7 +178,7 @@ fn a_name_that_no_ca_takes_is_not_requested() {
             &signer,
             &blank,
             &exts,
-            &mut crate::test_util::drbg(b"csr", b"sign"),
+            &mut straumr_test_crypto::drbg(b"csr", b"sign"),
         )
         .unwrap(),
     )
@@ -201,7 +201,7 @@ fn a_name_that_no_ca_takes_is_not_requested() {
 fn pss_signed_csr_verifies_under_its_parameters() {
     use straumr_crypto::keys::{AnyPublicKey, PssRestriction};
     use straumr_crypto::rsa::PssParams;
-    let key = crate::test_util::rsa_test_key_a();
+    let key = straumr_test_crypto::rsa_test_key_a();
     for hash in [
         straumr_crypto::hash::HashId::Sha256,
         straumr_crypto::hash::HashId::Sha384,
@@ -339,7 +339,7 @@ fn ca_issues_from_csr() {
     )
     .unwrap();
 
-    let mut rng = crate::test_util::drbg(b"ca-key", b"nonce");
+    let mut rng = straumr_test_crypto::drbg(b"ca-key", b"nonce");
     let ca_key = straumr_crypto::ec::EcdsaPrivateKey::try_generate(
         straumr_crypto::ec::CurveId::P384,
         &mut rng,

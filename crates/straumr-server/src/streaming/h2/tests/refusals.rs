@@ -94,7 +94,7 @@ fn h2_an_oversized_request_that_comes_late_is_refused() {
         let (tx, events) = std::sync::mpsc::sync_channel(4);
         let sink = crate::EventSink::new(tx);
         conn.whose.events = sink.weak();
-        let mut link = Quiet(crate::streaming::drive::memory_link(), Vec::new());
+        let mut link = Script::open();
         let mut cx = Context::from_waker(Waker::noop());
         let mut client = ClientConn::new(crate::h2::conn::Config::default());
         if keep_alive {
@@ -113,12 +113,14 @@ fn h2_an_oversized_request_that_comes_late_is_refused() {
         let late = client
             .send_request(&parts(Method::GET), AfterHeaders::End)
             .unwrap();
+        // Stop after writing the refusal. The next settle may itself
+        // start the farewell timer on a single-request connection.
         answer(&mut conn, &mut link, client.output());
         client.consume_output(client.output().len()).unwrap();
         assert_eq!(conn.farewell, before);
         assert!(!conn.has_requests() && conn.draining);
         let refused = (late.value(), Err(ErrorCode::REFUSED_STREAM));
-        let mut seen = read(&mut client, &link.1);
+        let mut seen = read(&mut client, &link.wrote);
         // The refusal goes out at once.
         seen.sort_by_key(|(stream, _)| *stream);
         assert_eq!(seen.pop(), Some(refused));
@@ -228,7 +230,7 @@ fn h2_an_oversized_request_of_an_unknown_method_gets_a_head_alone() {
             .try_max_header_list_size(200)
             .unwrap(),
     );
-    let mut link = Quiet(crate::streaming::drive::memory_link(), Vec::new());
+    let mut link = Script::open();
     let mut client = ClientConn::new(crate::h2::conn::Config::default());
     let method = Method::from_bytes(&[b'M'; 200]).unwrap();
     client
@@ -237,9 +239,10 @@ fn h2_an_oversized_request_of_an_unknown_method_gets_a_head_alone() {
     client
         .send_request(&parts(Method::GET), AfterHeaders::End)
         .unwrap();
-    answer(&mut conn, &mut link, client.output());
+    link.give(client.output());
+    assert!(run(&mut conn, &mut link).is_pending());
     client.consume_output(client.output().len()).unwrap();
-    let mut wire = &link.1[..];
+    let mut wire = &link.wrote[..];
     let mut seen = Vec::new();
     while !wire.is_empty() {
         wire = &wire[client.feed(wire)..];
@@ -289,7 +292,7 @@ fn h2_a_refused_upload_takes_no_room_while_the_answer_waits() {
             let (tx, events) = std::sync::mpsc::sync_channel(4);
             let sink = crate::EventSink::new(tx);
             conn.whose.events = sink.weak();
-            let mut link = Quiet(crate::streaming::drive::memory_link(), Vec::new());
+            let mut link = Script::open();
             let mut client = ClientConn::new(crate::h2::conn::Config::default());
             let mut wire = client.output().to_vec();
             client.consume_output(client.output().len()).unwrap();
@@ -313,7 +316,8 @@ fn h2_a_refused_upload_takes_no_room_while_the_answer_waits() {
             let stream = client.send_request(&request, AfterHeaders::More).unwrap();
             wire.extend_from_slice(client.output());
             client.consume_output(client.output().len()).unwrap();
-            answer(&mut conn, &mut link, &wire);
+            link.give(&wire[..]);
+            assert!(run(&mut conn, &mut link).is_pending());
             assert_eq!(conn.phase(), Phase::Response);
             assert_eq!(events.try_iter().count(), 1);
 
@@ -325,14 +329,15 @@ fn h2_a_refused_upload_takes_no_room_while_the_answer_waits() {
                     data: &[0; 16_384],
                     padding: None,
                 };
-                answer(&mut conn, &mut link, &frame(&data));
+                link.give(frame(&data));
+                assert!(run(&mut conn, &mut link).is_pending());
                 let known = conn.streams.values().next().unwrap();
                 assert!(known.pending() > 0);
                 assert_eq!(known.request.mail.held(), 0);
             }
             // The others have it back, and this one gets nothing to go on with.
             let mut given = 0;
-            let mut out = &link.1[..];
+            let mut out = &link.wrote[..];
             while !out.is_empty() {
                 let frame::Decoded::Frame { frame, len } = frame::decode(out, 16_384).unwrap()
                 else {
@@ -352,8 +357,9 @@ fn h2_a_refused_upload_takes_no_room_while_the_answer_waits() {
                     stream,
                     code: ErrorCode::CANCEL,
                 };
-                answer(&mut conn, &mut link, &frame(&gone));
-                assert_eq!(read(&mut client, &link.1), [(1, Ok(want))]);
+                link.give(frame(&gone));
+                assert!(run(&mut conn, &mut link).is_pending());
+                assert_eq!(read(&mut client, &link.wrote), [(1, Ok(want))]);
             } else {
                 for increment in [3, 1000] {
                     assert!(!conn.streams.is_empty());
@@ -361,10 +367,11 @@ fn h2_a_refused_upload_takes_no_room_while_the_answer_waits() {
                         stream: frame::FlowTarget::Stream(stream),
                         increment: frame::Increment::new(increment).unwrap(),
                     };
-                    answer(&mut conn, &mut link, &frame(&update));
+                    link.give(frame(&update));
+                    assert!(run(&mut conn, &mut link).is_pending());
                 }
                 let reset = (1, Err(ErrorCode::NO_ERROR));
-                assert_eq!(read(&mut client, &link.1), [(1, Ok(want)), reset]);
+                assert_eq!(read(&mut client, &link.wrote), [(1, Ok(want)), reset]);
             }
             assert!(!conn.has_requests());
             // That it has left is no failure of the upload.
@@ -429,7 +436,7 @@ fn final_head_supersedes_a_pending_continue() {
     conn.input = client.output().to_vec().into();
     digest(&mut conn, &mut crate::streaming::drive::memory_link());
     let stream = conn.streams.get_mut(&id).unwrap();
-    stream.continue_due = true;
+    stream.interim = Continue::Due;
     stream.head = Some(
         ReplyHead::new(
             conn.engine.reply_to(id).unwrap(),
@@ -470,7 +477,7 @@ fn interim_send_failure_retains_the_engine_error() {
         PriorityParams::default(),
         false,
     );
-    stream.continue_due = true;
+    stream.interim = Continue::Due;
     conn.keep(stream);
     assert!(conn.fill());
     assert!(!conn.has_requests());

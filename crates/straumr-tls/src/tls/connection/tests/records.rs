@@ -210,7 +210,7 @@ fn fragment_lengths(wire: &[u8]) -> Vec<usize> {
 /// server's `Certificate` cannot fit one record. Plus the DER.
 fn oversized_rsa_server(version: ProtocolVersion) -> Served {
     use crate::x509::{Extension, GeneralName, extension};
-    let key = crate::test_util::rsa_test_key_a();
+    let key = straumr_test_crypto::rsa_test_key_a();
     let name = DistinguishedName::common_name(LOOPBACK);
     // 20 000 bytes of padding as a DER OCTET STRING under a private
     // enterprise arc.

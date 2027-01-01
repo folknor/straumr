@@ -21,3 +21,14 @@ fn handoff_needs_both_state_and_driver_support() {
         assert!(response.starts_with("HTTP/1.1 500"), "{response}");
     }
 }
+
+#[test]
+fn a_listener_rejects_a_layer_that_requires_the_callers_stream() {
+    let mut app = App::default();
+    app.routes
+        .require_upgrade(straumr_server::UpgradeKind::State, &[]);
+    app.routes
+        .layer(|_, _| async { Reply::upgrade(Response::tunnel(), ()) });
+    assert!(matches!(blocking::Server::new(app).validate(),
+        Err(straumr_server::InvalidSetting::UnsupportedUpgrade(group)) if group.state));
+}

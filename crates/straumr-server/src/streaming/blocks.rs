@@ -323,7 +323,7 @@ mod tests {
     #[derive(Default)]
     struct Reads(Vec<usize>);
     impl Runs for Reads {
-        fn alive(&self) -> Result<(), crate::Cancelled> {
+        fn alive(&self) -> Result<(), crate::streaming::drive::Gone> {
             Ok(())
         }
     }
@@ -439,7 +439,7 @@ mod tests {
     ) -> Vec<Result<Block, io::ErrorKind>> {
         struct Plain(Option<(Patience, Arc<dyn Clock>)>);
         impl Runs for Plain {
-            fn alive(&self) -> Result<(), crate::Cancelled> {
+            fn alive(&self) -> Result<(), crate::streaming::drive::Gone> {
                 Ok(())
             }
         }
@@ -657,9 +657,11 @@ mod tests {
         };
         struct Limited(straumr_base::time::Reading);
         impl Runs for Limited {
-            fn alive(&self) -> Result<(), crate::Cancelled> {
+            fn alive(&self) -> Result<(), crate::streaming::drive::Gone> {
                 if hand::now() >= self.0 {
-                    Err(crate::Cancelled::ConnectionDeadline)
+                    Err(crate::streaming::drive::Gone::Cancelled(
+                        crate::Cancelled::ConnectionDeadline,
+                    ))
                 } else {
                     Ok(())
                 }

@@ -39,8 +39,8 @@ fn test_attack_cswsh_foreign_origin_refused_403() {
         RequestRefusal::Policy(straumr_ws::PolicyRefusal::Origin)
     );
     assert_eq!(refused.status(), 403);
-    let mut out = Vec::new();
-    refused.write_response(&mut out);
+    let head = refused.head();
+    let out = head.as_slice();
     assert!(out.starts_with(b"HTTP/1.1 403 Forbidden\r\n"));
     assert!(out.ends_with(b"content-length: 0\r\nconnection: close\r\n\r\n"));
 }

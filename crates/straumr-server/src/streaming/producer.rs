@@ -11,7 +11,7 @@ pub(super) enum Outcome {
     Failed(Recorded),
 }
 fn broken_off() -> io::Error {
-    io::Error::other("a panic has broken off the body")
+    io::Error::other(crate::issues::ProducerPanicked)
 }
 impl Outcome {
     pub fn open(&self) -> io::Result<()> {

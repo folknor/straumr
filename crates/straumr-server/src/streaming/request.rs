@@ -138,9 +138,6 @@ pub(crate) struct DispatchContext {
     busy: Option<Arc<std::sync::atomic::AtomicUsize>>,
     reports: Option<Arc<crate::reports::Reports>>,
 }
-pub(crate) fn uncoded_token() -> &'static str {
-    straumr_http_core::ContentCoding::Identity.token()
-}
 
 impl DispatchContext {
     pub(crate) fn whose(&self, info: &ContextInfo) -> Whose {

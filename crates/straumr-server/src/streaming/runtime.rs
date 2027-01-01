@@ -357,7 +357,7 @@ impl Inlet {
             time::Attempt,
         };
         if self.eof {
-            return Poll::Ready(drive::gone());
+            return Poll::Ready(super::caller::gone());
         }
         let look = poll_fn(|cx| {
             let found = probe(
@@ -486,7 +486,7 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin, O: Owner> Wire for TaskWire<'a, S, O
         if !self
             .cfg
             .on_disconnect
-            .watches(super::drive::WorkPhase::Handler)
+            .watches(super::config::WorkPhase::Handler)
         {
             return Ok(work.await);
         }
@@ -532,8 +532,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin, O> drive::Sources for TaskWire<'_, S, O>
         let watch = self
             .cfg
             .on_disconnect
-            .watches(super::drive::WorkPhase::Source);
-        let alive = || self.life.alive();
+            .watches(super::config::WorkPhase::Source);
+        let alive = || self.life.alive().map_err(super::drive::Gone::Cancelled);
         let stream = &mut self.stream;
         // Most reads find something, and need none.
         let mut alarm = None;
@@ -635,6 +635,8 @@ pub(crate) async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
     info: ContextInfo,
     resources: Resources,
 ) -> Result<Option<Handoff<S>>, ConnectionError> {
+    app.check(super::Entry::TokioStream)
+        .map_err(|error| Failed::from(error).ended(Phase::Setup))?;
     let Resources { threads, events } = resources;
     let (stream, known, cfg) = opened
         .of(None)
@@ -689,6 +691,14 @@ pub(crate) async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
 #[cfg(feature = "h2")]
 mod line;
 mod listener;
+mod tasks;
+use tasks::Tasks;
+mod session;
+use session::Session;
+#[cfg(unix)]
+mod local;
+#[cfg(unix)]
+pub use local::Local;
 mod opening;
 pub(crate) use listener::Accepted;
 use listener::{Listen, Setup, next_accept};
@@ -727,6 +737,7 @@ impl Engine {
         let Listeners(listeners) = listeners;
         self.admission
             .validate_listeners(self.listener, listeners.len())?;
+        self.app.check(super::Entry::TokioServer)?;
         let clock = own_clock(&mut self.config)?;
         let config = Arc::new(self.config.clone());
         let before = Before {
@@ -802,7 +813,8 @@ impl Engine {
                 ..
             } = arrival;
             let Origin { key, peer, start } = origin;
-            // Before the task, which may be dropped without ever running.
+            // The task can be dropped before its first poll. On that poll
+            // Life takes the seat while the handshake and wire need its handle.
             let wake = Arc::clone(&seat.handle);
             let info = ContextInfo {
                 connection: key.info(peer),
@@ -824,88 +836,19 @@ impl Engine {
             let threads = Threads::clone(&threads);
             #[cfg(feature = "h2")]
             let alive = alive.clone();
-            let tcp = self.config.transport.tcp;
+            let session = Session {
+                info,
+                cfg,
+                app,
+                threads,
+                wake,
+                #[cfg(feature = "h2")]
+                alive,
+            };
             tasks.spawn(whose.clone(), events, async move {
-                let life = Life::task(&cfg.transport, start, Arc::new(seat), whose);
-                let mut running = Guard::new(&life);
-                let result = std::panic::AssertUnwindSafe(async {
-                    let task = std::pin::pin!(async {
-                        let stop = life.token();
-                        let setup = stream.setup(tcp, cfg.transport.write_timeout, hides::<S>());
-                        let beside = setup.map_err(Failed::socket_setup)?;
-                        life.phase(Phase::Handshake);
-                        // The hook goes no further once it is not wanted any more.
-                        let opened = tokio::select! {
-                            biased;
-                            _ = stop.stopped() => return Ok(Ended::Cut),
-                            _ = wake.notified() => return Ok(Ended::Cut),
-                            // Boxed, since the connection has no more use for it after that.
-                            r = Box::pin(accept(stream, handshake)) => r?,
-                        };
-                        // The handshake has a budget of its own, which may outlast
-                        // the connection's. No request is served then.
-                        if let Err(over) = life.alive() {
-                            // It may have been called back meanwhile.
-                            if life.woken() {
-                                return Ok(Ended::Cut);
-                            }
-                            return Err(over.into());
-                        }
-                        let (stream, known, _) = opened
-                            .of(Some(key))
-                            .map_err(|elsewhere| Failed::application(elsewhere.into()))?;
-                        #[cfg(feature = "tls")]
-                        if let Some(info) = known.tls() {
-                            life.whose().secured(info);
-                        }
-                        let host = Host {
-                            tcp: Below::of(beside),
-                            life: life.clone(),
-                            wake,
-                            owner: ListenerOwner {
-                                #[cfg(feature = "h2")]
-                                shared: h2::Shared {
-                                    app: Arc::clone(&app),
-                                    alive,
-                                },
-                            },
-                            threads: &threads,
-                            known: &known,
-                        };
-                        let served = connection(stream, app.as_ref(), &cfg, info, host).await?;
-                        if let Some((up, session, beside)) = served {
-                            life.alive()?;
-                            life.phase(Phase::Upgrade);
-                            let up = Upgraded {
-                                stream: Stream::new(up.stream).taken(&cfg.transport, beside),
-                                leftover: up.leftover,
-                                info: up.info,
-                            };
-                            let done = session(up).await;
-                            done.map_err(|e| Failed::application(e).during(Phase::Upgrade))?;
-                        } else if life.evicted() {
-                            return Ok(Ended::Cut);
-                        }
-                        Ok(Ended::Served)
-                    });
-                    let settled = |ended: &Ended| *ended == Ended::Cut;
-                    bounded(&life, settled, task).await
-                })
-                // panic: reported, and dropped below.
-                .catch_unwind()
-                .await;
-                match result {
-                    Ok(Ok(_)) => running.finish(Ok(())),
-                    Ok(Err(unfinished)) => {
-                        let failed = life.interrupted(unfinished);
-                        running.finish(failed.map_or(Ok(()), Err));
-                    }
-                    Err(payload) => {
-                        running.finish(Ok(()));
-                        life.whose().panicked(life.current());
-                        discard(payload);
-                    }
-                }
+                session
+                    .run(seat, start, whose, stream, handshake, accept)
+                    .await;
             });
         }
         let result = term.close(door);
@@ -926,7 +869,7 @@ impl Engine {
         };
         drop(alarm);
         if over.survivors() > 0 {
-            tasks.running.abort_all();
+            tasks.abort_all();
         }
         while tasks.join_next().await {}
         // Those of HTTP/2 were told to end with their connections. Whoever waits
@@ -949,71 +892,6 @@ impl Engine {
         term.finish(result, over)
     }
 }
-/// Attribution stays with the future even if cancelled before its first poll.
-/// The sink stays open until teardown has reported any panic.
-struct ConnectionTask<F> {
-    work: Option<Pin<Box<F>>>,
-    polling: bool,
-    whose: Whose,
-    events: EventSink,
-}
-impl<F: Future<Output = ()>> Future for ConnectionTask<F> {
-    type Output = ();
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        self.polling = true;
-        let Some(work) = self.work.as_mut() else {
-            // Drop already took the work. There is nothing left to poll.
-            return Poll::Ready(());
-        };
-        let result = work.as_mut().poll(cx);
-        self.polling = false;
-        result
-    }
-}
-impl<F> Drop for ConnectionTask<F> {
-    fn drop(&mut self) {
-        let mut dropped = false;
-        straumr_base::panics::contain(|| {
-            drop(self.work.take());
-            dropped = true;
-        });
-        if self.polling || !dropped {
-            let Whose { info, .. } = self.whose;
-            self.events.emit(ListenerEvent::TaskPanicked { info });
-        }
-    }
-}
-#[derive(Default)]
-struct Tasks {
-    running: JoinSet<()>,
-}
-impl Tasks {
-    fn is_empty(&self) -> bool {
-        self.running.is_empty()
-    }
-    fn spawn(
-        &mut self,
-        whose: Whose,
-        events: EventSink,
-        connection: impl Future<Output = ()> + Send + 'static,
-    ) {
-        self.running.spawn(ConnectionTask {
-            work: Some(Box::pin(connection)),
-            polling: false,
-            whose,
-            events,
-        });
-    }
-    async fn join_next(&mut self) -> bool {
-        let Some(result) = self.running.join_next().await else {
-            return false;
-        };
-        if let Err(error) = result {
-            discard(error);
-        }
-        true
-    }
-}
 /// What an accept hook returned.
 fn hooked(error: io::Error) -> Failed {
     #[cfg(feature = "tls")]
@@ -1032,105 +910,8 @@ fn hooked(error: io::Error) -> Failed {
 /// [`Reply::sse`](super::Reply::sse). Writes wait for downstream capacity.
 pub fn sse() -> (tokio::io::DuplexStream, super::Reply) {
     use tokio_util::compat::TokioAsyncReadCompatExt;
-    let (tx, rx) = tokio::io::duplex(super::drive::BLOCK);
+    let (tx, rx) = tokio::io::duplex(crate::tuning::streaming::SSE_PIPE);
     (tx, super::Reply::sse(rx.compat()))
-}
-
-/// A Unix socket with cleanup at shutdown. Reserve the persistent sibling
-/// `.NAME.straumr-lock`. Cleanup requires this lock.
-/// See [`blocking::Server::bind_unix`](crate::web::blocking::Server::bind_unix) for directory
-/// permissions, locking, stale socket replacement and binding errors.
-#[cfg(unix)]
-pub struct Local {
-    listener: tokio::net::UnixListener,
-    // Drop the socket before releasing the path owner, including on cancellation.
-    _release: std::sync::mpsc::Sender<()>,
-    retired: async_channel::Receiver<()>,
-    binding: straumr_base::ids::BindingId,
-}
-#[cfg(unix)]
-impl Local {
-    /// Diagnostic number for path locking and cleanup.
-    pub fn binding(&self) -> straumr_base::ids::BindingId {
-        self.binding
-    }
-
-    /// Requires a Tokio runtime with I/O enabled. Resolve a relative name
-    /// at this call. One dedicated thread per listener binds and later cleans
-    /// up the path. Normal shutdown starts the drain clock before waiting
-    /// for cleanup. Cancellation releases the same owner without waiting for
-    /// filesystem operations.
-    pub fn bind(path: impl Into<std::path::PathBuf>) -> impl Future<Output = io::Result<Self>> {
-        let path = std::path::absolute(path.into());
-        async move {
-            let path = path?;
-            let runtime = tokio::runtime::Handle::try_current()
-                .map_err(straumr_host::TokioUnavailable::NoRuntime)?;
-            let (ready, bound) = tokio::sync::oneshot::channel();
-            let (done, retired) = async_channel::bounded::<()>(1);
-            let (release, wait) = std::sync::mpsc::channel();
-            let owner = straumr_host::NamedThread::new(straumr_host::ThreadRole::Reaper);
-            drop(owner.spawn(move || {
-                let result = super::local::bind(path).and_then(|(listener, file)| {
-                    if let Err(error) = listener.set_nonblocking(true) {
-                        drop(listener);
-                        return Err(error);
-                    }
-                    let _entered = runtime.enter();
-                    let listener =
-                        TokioClock::register(|| tokio::net::UnixListener::from_std(listener))??;
-                    Ok((
-                        Self {
-                            listener,
-                            _release: release,
-                            retired,
-                            binding: file.binding,
-                        },
-                        file,
-                    ))
-                });
-                drop(runtime);
-                match result {
-                    Ok((local, file)) => {
-                        drop(ready.send(Ok(local)));
-                        // The sender has no other owner, even if bind was cancelled.
-                        let _released = wait.recv();
-                        drop(file);
-                    }
-                    Err(error) => drop(ready.send(Err(error))),
-                }
-                drop(done);
-            })?);
-            bound
-                .await
-                .map_err(|_| io::Error::other("Unix listener owner ended during bind"))?
-        }
-    }
-}
-
-#[cfg(all(test, unix))]
-#[tokio::test(flavor = "current_thread")]
-async fn a_locked_path_does_not_delay_the_stop() {
-    let scratch = straumr_test_support::Scratch::new("stop-before-cleanup");
-    let path = scratch.path().join("s.sock");
-    let local = Local::bind(&path).await.unwrap();
-    let name = super::local::lock_name(&path).unwrap();
-    let lock = std::fs::OpenOptions::new().write(true).open(name).unwrap();
-    lock.try_lock().unwrap();
-    let (tx, events) = std::sync::mpsc::sync_channel(8);
-    let server = Server::new(App::default()).with_events(tx);
-    let mut serving = Box::pin(local.serve(server, async {}));
-    assert!(poll_once(serving.as_mut()).await.is_none());
-    assert!(events.try_iter().any(|event| matches!(
-        event,
-        ListenerEvent::Stopping {
-            kind: crate::StopKind::Graceful
-        }
-    )));
-    assert!(path.exists());
-    drop(lock);
-    serving.await.unwrap();
-    assert!(!path.exists());
 }
 
 #[cfg(test)]

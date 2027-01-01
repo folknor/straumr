@@ -6,7 +6,6 @@ use super::*;
 use crate::OcspCheckOptions;
 use crate::issue::fixtures::{ResponseData, ocsp_der, read_back};
 use crate::test_dates::validity;
-use crate::test_util::{rsa_test_key_a, rsa_test_key_b};
 use crate::x509::fault::{NameField, NameRule, TimeField, TimeRule};
 use crate::x509::{
     CertSigner, Certificate, DistinguishedName, Error, Extension, Fault, RevocationReason,
@@ -24,6 +23,7 @@ use straumr_crypto::der::{
 use straumr_crypto::hash::sha1;
 use straumr_crypto::keys::AnyPublicKey;
 use straumr_crypto::rsa::RsaPrivateKey;
+use straumr_test_crypto::{rsa_test_key_a, rsa_test_key_b};
 
 /// Build a self-signed issuer + a leaf certificate it signed. The pair
 /// is the minimum substrate the OCSP code needs to compute CertID

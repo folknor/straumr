@@ -9,7 +9,7 @@ use super::{
 use crate::{
     Phase,
     pace::Pace,
-    streaming::{OnDisconnect, Whose, drive::WorkPhase},
+    streaming::{OnDisconnect, Whose, config::WorkPhase},
     time::Deadline,
     tuning::streaming::KEPT_UPLOADS,
 };
@@ -234,8 +234,7 @@ pub(super) struct Stream<'a> {
     /// All of the request is there.
     pub complete: bool,
     /// It wants to be told to send its body.
-    pub expects: bool,
-    pub continue_due: bool,
+    pub interim: Continue,
     pub urgency: Urgency,
     pub head: Option<ReplyHead>,
     pub block: Vec<u8>,
@@ -298,7 +297,7 @@ impl<'a> Stream<'a> {
     }
     /// Whether it has something that can go out now.
     pub fn is_ready(&self, engine: &ServerConn) -> bool {
-        if self.head.is_some() || self.continue_due {
+        if self.head.is_some() || self.interim == Continue::Due {
             true
         } else if self.pending() > 0 {
             // An invalid offer must reach send_data for its error.
@@ -315,26 +314,28 @@ impl<'a> Stream<'a> {
     pub fn take(&mut self, data: &[u8], last: bool) -> bool {
         self.complete |= last;
         // It has begun by itself.
-        self.expects = false;
-        self.continue_due = false;
+        self.interim = Continue::None;
         self.request.mail.deliver(data, last)
     }
     /// The next block, or whatever else is due.
     pub fn send(&mut self, engine: &mut ServerConn) -> Result<Sent, SendFailure> {
         let stream = self.reply_to.stream();
         // A final reply or a failed job supersedes an unsent 100.
-        if std::mem::take(&mut self.continue_due) && self.head.is_none() && self.end.is_none() {
-            let plan = engine.send_headers(
-                stream,
-                straumr_http_core::status::CONTINUE,
-                &[],
-                AfterHeaders::More,
-            )?;
-            debug_assert_eq!(plan, ResponsePlan::Interim);
-            return Ok(Sent::More);
+        if self.interim == Continue::Due {
+            self.interim = Continue::None;
+            if self.head.is_none() && self.end.is_none() {
+                let plan = engine.send_headers(
+                    stream,
+                    straumr_http_core::status::CONTINUE,
+                    &[],
+                    AfterHeaders::More,
+                )?;
+                debug_assert_eq!(plan, ResponsePlan::Interim);
+                return Ok(Sent::More);
+            }
         }
         if let Some(head) = self.head.take() {
-            self.expects = false;
+            self.interim = Continue::None;
             if head.send(engine)? == ResponsePlan::Ended {
                 return Ok(Sent::Ended);
             }
@@ -429,4 +430,11 @@ impl<'a> Stream<'a> {
         }
         retained
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Continue {
+    None,
+    Expected,
+    Due,
 }

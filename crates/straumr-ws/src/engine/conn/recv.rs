@@ -581,7 +581,7 @@ impl Connection {
     /// ```
     #[must_use = "bytes beyond the returned count were not taken"]
     pub fn feed(&mut self, mut bytes: &[u8]) -> usize {
-        if !self.writer.session.phase.accepts_input() {
+        if !self.writer.send_state.phase.accepts_input() {
             return 0;
         }
         if bytes.is_empty() {
@@ -651,7 +651,7 @@ impl Connection {
     /// # Ok::<(), straumr_ws::WsError>(())
     /// ```
     pub fn feed_all(&mut self, bytes: &[u8]) {
-        if !self.writer.session.phase.accepts_input() {
+        if !self.writer.send_state.phase.accepts_input() {
             return;
         }
         let taken = self.feed(bytes);
@@ -686,10 +686,10 @@ impl Connection {
     /// assert!(matches!(conn.poll().unwrap(), straumr_ws::Event::Ping(bytes) if bytes.as_ref()==b""));
     /// ```
     pub fn read_buf(&mut self) -> &mut [u8] {
-        if !self.writer.session.phase.accepts_input() {
+        if !self.writer.send_state.phase.accepts_input() {
             return &mut [];
         }
-        let limits = &self.writer.session.limits;
+        let limits = &self.writer.send_state.limits;
         self.reader.settle_input(limits.retain());
         self.reader.window.spare(
             limits.input_buffer(),
@@ -703,7 +703,7 @@ impl Connection {
     ///
     /// See [`read_buf`](Self::read_buf).
     pub fn commit(&mut self, n: usize) -> Result<(), straumr_base::BadCount> {
-        if !self.writer.session.phase.accepts_input() {
+        if !self.writer.send_state.phase.accepts_input() {
             return straumr_base::Transfer::Read.check(0, n).map(drop);
         }
         let written = straumr_base::Transfer::Read.check(
@@ -728,7 +728,7 @@ impl Connection {
     /// assert_eq!(conn.poll().unwrap_err(), straumr_ws::WsError::UnexpectedEof);
     /// ```
     pub fn feed_eof(&mut self) {
-        self.writer.session.phase.feed_eof();
+        self.writer.send_state.phase.feed_eof();
     }
 
     /// Advances the parser and reports the next message, control frame, or
@@ -805,7 +805,7 @@ enum Signal<'a> {
     Closed,
 }
 
-trait Delivery<'a> {
+trait EventForm<'a> {
     type Output;
     fn reuse(&self, _: &Limits) -> usize {
         0
@@ -832,9 +832,9 @@ struct Reuse<'a> {
 }
 
 // A borrowed event alone leaves a loan. The caller may lower limits or use
-// the split sender before detaching. A failed detach must fail the session
+// the split sender before detaching. A failed detach must fail the connection
 // immediately, which a handle borrowing only the reader cannot do.
-impl<'a> Delivery<'a> for Borrow {
+impl<'a> EventForm<'a> for Borrow {
     type Output = Event<'a>;
     fn signal(self, signal: Signal<'a>) -> Result<Self::Output, AllocationFailed> {
         Ok(match signal {
@@ -870,7 +870,7 @@ impl<'a> Delivery<'a> for Borrow {
     }
 }
 
-impl Delivery<'_> for Own {
+impl EventForm<'_> for Own {
     type Output = Polled<Message>;
     fn signal(self, signal: Signal<'_>) -> Result<Self::Output, AllocationFailed> {
         signal.owned(Message::Ping, Message::Pong)
@@ -924,7 +924,7 @@ impl Signal<'_> {
     }
 }
 
-impl Delivery<'_> for Reuse<'_> {
+impl EventForm<'_> for Reuse<'_> {
     type Output = Polled<Received>;
     fn reuse(&self, limits: &Limits) -> usize {
         limits.retain()
@@ -971,7 +971,7 @@ impl Reassembly {
 
 /// The receive state machine, over the two halves so that a [`Sender`] can
 /// borrow the writer while the event borrows the reader.
-fn poll_inner<'r, D: Delivery<'r>>(
+fn poll_inner<'r, D: EventForm<'r>>(
     reader: &'r mut Reader,
     writer: &mut impl Replies,
     delivery: D,
@@ -1269,13 +1269,13 @@ fn parse_close(payload: &[u8]) -> Result<Option<CloseFrame<'_>>, WsError> {
 
 impl Replies for Writer {
     fn phase(&self) -> super::lifecycle::Phase {
-        self.session.phase
+        self.send_state.phase
     }
     fn role(&self) -> crate::model::Role {
         self.role()
     }
     fn limits(&self) -> Limits {
-        self.session.limits
+        self.send_state.limits
     }
     fn last_sample(&self) -> Moment {
         self.clock.last_sample()

@@ -187,7 +187,10 @@ fn a_layer_sees_the_status_that_goes_out() {
                 let tx = tx.clone();
                 async move {
                     let reply = next.run(req).await;
-                    let large = matches!(reply.upload_failure(), Some(BodyError::TooLarge));
+                    let large = matches!(
+                        reply.outcome().upload,
+                        Some(BodyError::Receive(straumr_server::ReceiveError::TooLarge))
+                    );
                     tx.send((reply.response().status().as_u16(), large))
                         .unwrap();
                     // It is not lost when the next one looks at it.
@@ -242,7 +245,7 @@ fn an_upload_answers_for_itself_alone() {
             let tx = looks.clone();
             async move {
                 let reply = next.run(req).await;
-                tx.send(reply.upload_failure().is_some()).unwrap();
+                tx.send(reply.outcome().upload.is_some()).unwrap();
                 reply
             }
         });
@@ -254,7 +257,7 @@ fn an_upload_answers_for_itself_alone() {
                 assert_eq!(read.await.is_err(), outer);
                 let data = vec![0; size];
                 let reply = next.run(Request::new(head("POST /"), data).unwrap()).await;
-                tx.send(reply.upload_failure().is_some()).unwrap();
+                tx.send(reply.outcome().upload.is_some()).unwrap();
                 assert_eq!(reply.response().status() == 413, inner);
                 if inner && !outer {
                     // What this layer makes of it is its own affair.
@@ -291,7 +294,7 @@ fn a_filter_around_a_settled_answer_is_done_before_the_head() {
             async move {
                 let reply = next.run(req).await;
                 tx.send((
-                    reply.error().map(io::Error::kind),
+                    reply.outcome().failure().map(io::Error::kind),
                     reply.body_bytes().map(<[u8]>::to_vec),
                 ))
                 .unwrap();
@@ -351,9 +354,16 @@ fn a_late_timeout_and_a_failed_upload_are_both_known() {
         let tx = tx.clone();
         async move {
             let reply = next.run(req).await;
-            let large = matches!(reply.upload_failure(), Some(BodyError::TooLarge));
-            tx.send((reply.timed_out(), large, reply.response().status().as_u16()))
-                .unwrap();
+            let large = matches!(
+                reply.outcome().upload,
+                Some(BodyError::Receive(straumr_server::ReceiveError::TooLarge))
+            );
+            tx.send((
+                reply.outcome().timed_out(),
+                large,
+                reply.response().status().as_u16(),
+            ))
+            .unwrap();
             reply
         }
     });
@@ -404,7 +414,12 @@ fn a_source_that_fails_is_the_applications() {
     let cases: [(Made, Phase, ErrorKind); 10] = [
         // As it may have kept one of another request.
         (
-            || writer(|| Err(BodyError::TooLarge.into()), None),
+            || {
+                writer(
+                    || Err(BodyError::Receive(straumr_server::ReceiveError::TooLarge).into()),
+                    None,
+                )
+            },
             Phase::Response,
             ErrorKind::InvalidData,
         ),
@@ -413,7 +428,7 @@ fn a_source_that_fails_is_the_applications() {
             || {
                 Reply::writer(FinalStatus::OK, Some(0), |_| {
                     let gone = Cancelled::Forced.into();
-                    Err(BodyError::Io(Arc::new(gone)).into())
+                    Err(BodyError::Receive(straumr_server::ReceiveError::Io(Arc::new(gone))).into())
                 })
             },
             Phase::Response,
@@ -471,7 +486,8 @@ fn a_source_that_fails_is_the_applications() {
             ErrorKind::BrokenPipe,
         ),
     ];
-    for tokio in [false, true] {
+    for &driver in crate::drivers::WebListener::ALL {
+        let tokio = driver == crate::drivers::WebListener::TokioServer;
         for (nth, (reply, phase, kind)) in cases.into_iter().enumerate() {
             let mut app = App::default();
             app.routes.add(
@@ -669,7 +685,8 @@ fn a_standalone_driver_says_what_it_answered_and_returns_what_it_could_not() {
 /// A receiver hears the end of the server, not of what an application keeps.
 #[test]
 fn nothing_an_application_keeps_holds_the_channel_open() {
-    for tokio in [false, true] {
+    for &driver in crate::drivers::WebListener::ALL {
+        let tokio = driver == crate::drivers::WebListener::TokioServer;
         let kept = Arc::new(Mutex::new(Vec::new()));
         let keep = Arc::clone(&kept);
         let mut app = App::default();
@@ -809,7 +826,8 @@ fn a_panic_of_an_upgrade_is_reported_wherever_its_stream_is() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_fatal_accept_error_is_told_before_the_drain_ends() {
-    for tokio in [false, true] {
+    for &driver in crate::drivers::WebListener::ALL {
+        let tokio = driver == crate::drivers::WebListener::TokioServer;
         let (started, running) = mpsc::channel();
         let (finish, finished) = mpsc::channel::<()>();
         let finished = Mutex::new(finished);
@@ -878,7 +896,8 @@ fn a_fatal_accept_error_is_told_before_the_drain_ends() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_broken_listener_leaves_the_others_serving() {
-    for tokio in [false, true] {
+    for &driver in crate::drivers::WebListener::ALL {
+        let tokio = driver == crate::drivers::WebListener::TokioServer;
         let mut app = App::default();
         app.routes.add(
             Method::GET,

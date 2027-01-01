@@ -41,7 +41,7 @@ macro_rules! crypto_data {
 /// Explicit parameters of P-256.
 pub const EXPLICIT_P256: &[u8] = include_bytes!(crypto_data!("ec-explicit/params-prime256v1.der"));
 /// What `openssl pkcs8 -topk8` writes: CBC and 2048 iterations.
-const OPENSSL_ENVELOPE: &str = include_str!(crypto_data!("p256_pkcs8_openssl_default.pem"));
+const OPENSSL_ENVELOPE: &str = straumr_test_support::pem::P256_ENCRYPTED;
 /// What `openssl pkcs8` reads out of it.
 const OPENSSL_PLAIN: &str = "-----BEGIN PRIVATE KEY-----
 MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgPWfLPOd/TFwWJTCr
@@ -83,7 +83,7 @@ pub static KEYS: LazyLock<Keys> = LazyLock::new(|| {
         [2, 3, 5, 7].map(|d| EcdsaPrivateKey::from_bytes(CurveId::P256, &[d]).unwrap());
     let AnyPrivateKey::Rsa(rsa512) = PrivateKeyReadOptions::new()
         .rsa_sizes(ModulusSizes::SUPPORTED)
-        .read_pem(include_str!(crypto_data!("rsa512_selfsigned_key.pem")))
+        .read_pem(straumr_test_support::pem::RSA_512)
         .map(|loaded| loaded.key)
         .unwrap()
     else {
@@ -95,10 +95,7 @@ pub static KEYS: LazyLock<Keys> = LazyLock::new(|| {
         log,
         responder,
         rsa512,
-        rsa2048: straumr_crypto::keys::PrivateKeyReadOptions::new()
-            .pem_format(straumr_crypto::keys::PrivateFormat::Pkcs1)
-            .read_pem_as::<RsaPrivateKey>(include_str!(crypto_data!("rsa2048_test_a.pem")))
-            .unwrap(),
+        rsa2048: straumr_test_crypto::rsa_test_key_a(),
     }
 });
 

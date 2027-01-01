@@ -82,8 +82,11 @@ or `Some(PacSource::inline(text))` for a named script. An invalid script keeps
 its place in the lookup order and fails when selected. The manual proxy slots
 and their bypass list come last. With `Origin::Gnome` the bypass list comes first. A reader can return `Ok(Some(rules.into()))`
 or `Ok(Some(SystemSettings::Unreadable { origin, cause }))` when a selected
-source is unreadable. `Resolver::settings()` returns a shared `Arc<SystemSettings>`
-when a snapshot exists. Inspect it with `settings.rules()`.
+source is unreadable. `Resolver::settings()` returns `SettingsSnapshot::Unused` when
+the plan does not consult the system, including when proxy variables take
+precedence. It returns `Absent` when the reader found no settings and
+`Present(settings)` for a fixed or read snapshot. The latter holds a shared
+`Arc<SystemSettings>`. Inspect it with `settings.rules()`.
 
 Each successful read compiles one shared plan. An environment bypass is checked
 before reading settings or asking a script. Inspection, diagnostics and lookup
@@ -869,8 +872,9 @@ same for the resolver of a connector, which keeps what it knows of logins and pr
      message bus) and `8` (NetworkManager not running) mean no lease, not an
      error. They are reported as `ProxyHelperMissing` and `ProxyHelperFailed`.
   2. Searches `http://wpad.<domain>/wpad.dat` from the host's nearest parent
-     domain upward. With `public-suffix` enabled, the search stops before an
-     ICANN public suffix. Without it, the search uses only domains of three
+     domain upward. When any dependency enables `straumr-pki/public-suffix`,
+     the search stops before the ICANN suffix, using the final label for
+     an unlisted domain. Without the list, the search uses only domains of three
      or more labels. That length rule cannot exclude all public suffixes.
      FreeBSD, NetBSD, OpenBSD and DragonFly BSD use
      `gethostname`. A failed call, truncated name or invalid UTF-8 fails discovery with `WpadFailure::Hostname`.

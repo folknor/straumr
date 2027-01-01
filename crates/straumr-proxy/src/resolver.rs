@@ -31,6 +31,17 @@ use builder::Options;
 use config::Table;
 use plan::Plan;
 
+/// What the selected route plan knows of the system settings.
+#[derive(Clone, Debug)]
+pub enum SettingsSnapshot {
+    /// The plan does not consult the system, including when proxy variables win.
+    Unused,
+    /// The selected reader found no settings.
+    Absent,
+    /// Fixed or read settings, including evidence of an unreadable source.
+    Present(Arc<SystemSettings>),
+}
+
 struct Inner {
     selection: Arc<Selection>,
     /// With the scripts that were fetched, which hold for one TLS policy alone.
@@ -323,7 +334,7 @@ impl Resolver {
                 let stages = std::slice::from_ref(stage);
                 snapshot::run(engine, stages, None, target, runner, &mut time).await
             }
-            Plan::System(_) => match self.settings_with(runner, &mut time).await? {
+            Plan::System(system) => match self.settings_with(system, runner, &mut time).await? {
                 None => Ok(vec![Route::Direct]),
                 Some(snapshot) if snapshot.excepts(target) => Ok(vec![Route::Direct]),
                 Some(snapshot) => {
@@ -384,11 +395,17 @@ impl Resolver {
     }
 
     /// The system settings in use, read again once they are old enough.
-    pub fn settings(&self) -> Result<Option<Arc<SystemSettings>>> {
+    pub fn settings(&self) -> Result<SettingsSnapshot> {
+        let Plan::System(system) = &self.0.plan else {
+            return Ok(SettingsSnapshot::Unused);
+        };
         self.check_blocking()?;
         let _caller = self.0.callers.enter()?;
-        block_on(self.settings_with(&Runner::Caller, &mut self.allowance()))
-            .map(|s| s.map(|s| Arc::clone(&s.settings)))
+        block_on(self.settings_with(system, &Runner::Caller, &mut self.allowance())).map(|s| {
+            s.map_or(SettingsSnapshot::Absent, |s| {
+                SettingsSnapshot::Present(Arc::clone(&s.settings))
+            })
+        })
     }
 }
 

@@ -228,7 +228,15 @@ impl Setup {
             http2 = http2.try_connection_window(65_535).expect("the least");
         } else if self.flag(5) {
             http2 = http2.try_max_concurrent_streams(2).expect("a few");
-            http2 = http2.reset_budget(3, 1).control_budget(8, 2);
+            http2 = http2
+                .reset_budget(straumr_server::h2::conn::ResetBudget {
+                    burst: 3,
+                    per_response: 1,
+                })
+                .control_budget(straumr_server::h2::conn::ControlBudget {
+                    burst: 8,
+                    per_work: 2,
+                });
         }
         config.http2 = Some(http2);
         config

@@ -15,7 +15,7 @@ use straumr_crypto::hash::Sha384;
 const SCHEME: SignatureScheme = SignatureScheme::ECDSA_SECP384R1_SHA384;
 
 fn key() -> EcdsaPrivateKey {
-    crate::test_util::p384_key(b"signer")
+    straumr_test_crypto::p384_key(b"signer")
 }
 
 fn leaf() -> Vec<u8> {
@@ -366,7 +366,7 @@ fn a_goodbye_withdraws_the_request() {
 /// another key, over other bytes, no signature at all, or more than a message can hold.
 #[test]
 fn a_wrong_signature_stays_here() {
-    let other = crate::test_util::p384_key(b"other");
+    let other = straumr_test_crypto::p384_key(b"other");
     for at_server in [true, false] {
         let wrong = |message: &[u8]| {
             [

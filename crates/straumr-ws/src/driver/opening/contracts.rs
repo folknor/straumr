@@ -24,12 +24,15 @@ fn guide_opening_cap_respects_the_remaining_budget() {
 }
 
 mod refusals {
+    // Allocation failure must still have a response without growing a buffer.
+    const UNAVAILABLE: &[u8] =
+        b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+
     use super::*;
 
     #[test]
     fn allocation_failure_has_the_same_response_without_allocating() {
-        let mut response = Vec::new();
-        RequestRefusal::AllocationFailed.write_response(&mut response);
+        let response = RequestRefusal::AllocationFailed.head();
         assert_eq!(UNAVAILABLE, response.as_slice());
     }
 
@@ -112,7 +115,7 @@ mod losses {
     const REFUSAL: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 17\r\n\r\n";
     const WRONG: &[u8] = b"HTTP/1.1 101 Switching Protocols\r\n\r\n";
 
-    type Done = <Client as Phase>::Done;
+    type Done = <Client as OpeningPhase>::Done;
 
     /// How the loss is found out.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]

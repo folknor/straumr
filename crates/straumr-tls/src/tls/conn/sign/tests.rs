@@ -25,10 +25,10 @@ fn every_server_key_type_round_trips_certificate_verify() {
     use straumr_crypto::ec::EcdsaPrivateKey;
     use straumr_crypto::keys::AnyPublicKey;
 
-    let mut rng = crate::test_util::drbg(b"cv-all-keys", b"nonce");
+    let mut rng = straumr_test_crypto::drbg(b"cv-all-keys", b"nonce");
     let content = certificate_verify_content(Role::Server, &TranscriptHash::from([0x5a; 32]));
 
-    let rsa = crate::test_util::rsa_test_key_a();
+    let rsa = straumr_test_crypto::rsa_test_key_a();
     let p256 = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
     let p384 = EcdsaPrivateKey::try_generate(CurveId::P384, &mut rng).unwrap();
     let p521 = EcdsaPrivateKey::try_generate(CurveId::P521, &mut rng).unwrap();
@@ -207,9 +207,9 @@ fn every_server_key_type_round_trips_certificate_verify() {
 fn rsa_pss_scheme_families_are_tied_to_the_spki_form() {
     use straumr_crypto::keys::PssRestriction;
 
-    let mut rng = crate::test_util::drbg(b"cv-pss-forms", b"nonce");
+    let mut rng = straumr_test_crypto::drbg(b"cv-pss-forms", b"nonce");
     let content = certificate_verify_content(Role::Server, &TranscriptHash::from([0x5a; 32]));
-    let rsa = crate::test_util::rsa_test_key_a();
+    let rsa = straumr_test_crypto::rsa_test_key_a();
     let policy = SignaturePolicy::modern();
     let rsae_key = AnyPublicKey::Rsa(rsa.public_key().clone());
     let pss_any = AnyPublicKey::RsaPss(rsa.public_key().clone(), PssRestriction::Unrestricted);
@@ -492,7 +492,7 @@ fn tls12_rsa_scheme_prefers_pss_then_pkcs1() {
             .map(|&c| SignatureScheme::numbered(c))
             .collect::<Vec<_>>()
     };
-    let rsa = crate::test_util::rsa_test_key_a();
+    let rsa = straumr_test_crypto::rsa_test_key_a();
     let signing_key = SigningKey::Rsa(rsa.clone());
     let choose = |offered: &[SignatureScheme]| choose_local(&signing_key, TLS12, offered);
     // Only PKCS#1 v1.5 offered (Mbed TLS's 1.2 client): PKCS#1 v1.5.
@@ -519,7 +519,7 @@ fn tls12_rsa_scheme_prefers_pss_then_pkcs1() {
     assert_eq!(choose(&[]), None);
 
     let key = AnyPublicKey::Rsa(rsa.public_key().clone());
-    let mut rng = crate::test_util::drbg(b"tls12-pkcs1", b"nonce");
+    let mut rng = straumr_test_crypto::drbg(b"tls12-pkcs1", b"nonce");
     let msg = b"client_random || server_random || ServerECDHParams";
     let policy = SignaturePolicy::modern();
     for scheme in [
@@ -619,13 +619,13 @@ fn verifiers_refuse_by_cause() {
     use straumr_crypto::{ec, mldsa, rsa};
     let policy = SignaturePolicy::modern();
     let msg = b"client_random || server_random || ServerECDHParams";
-    let p384 = crate::test_util::p384_key(b"verifier-refusals");
+    let p384 = straumr_test_crypto::p384_key(b"verifier-refusals");
     let key = AnyPublicKey::Ecdsa(p384.public_key());
     let good = SignatureScheme::ECDSA_SECP384R1_SHA384;
     let sig = p384.sign::<Sha384>(msg).unwrap().to_der();
-    let rsa_key = crate::test_util::rsa_test_key_a();
+    let rsa_key = straumr_test_crypto::rsa_test_key_a();
     let rsa = AnyPublicKey::Rsa(rsa_key.public_key().clone());
-    let mut rng = crate::test_util::drbg(b"verifier-refusals", b"nonce");
+    let mut rng = straumr_test_crypto::drbg(b"verifier-refusals", b"nonce");
     let pss = SignatureScheme::RSA_PSS_RSAE_SHA256;
     let pss_sig = sign_in_tls12(&rsa_key, pss, msg, &mut rng).unwrap();
     let ml = mldsa::MlDsaPrivateKey::from_seed(mldsa::ParameterSet::MlDsa44, &[7; 32]);
@@ -738,7 +738,7 @@ fn tls12_signs_with_the_peers_hash_while_tls13_binds_the_curve() {
     use crate::signature_registry::AlgorithmId;
     use straumr_crypto::ec::EcdsaPrivateKey;
 
-    let mut rng = crate::test_util::drbg(b"ecdsa-pairs", b"nonce");
+    let mut rng = straumr_test_crypto::drbg(b"ecdsa-pairs", b"nonce");
     let policy = SignaturePolicy::modern().permit(AlgorithmId::EcdsaP521Sha256);
     let msg = b"ServerKeyExchange params";
     for (curve, hash) in [

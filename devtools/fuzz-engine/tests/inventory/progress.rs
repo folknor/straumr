@@ -1,6 +1,6 @@
 //! Every loop of a target that could go on without an end counts its turns.
 
-use std::{fs, path::Path};
+use std::fs;
 
 use syn::{
     Block, Expr, Stmt,
@@ -70,10 +70,7 @@ fn endless(source: &str) -> Vec<String> {
 #[test]
 fn every_loop_counts_its_turns() {
     let mut found = Vec::new();
-    for package in ["fuzz", "fuzz-ws"] {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join(package);
+    for root in crate::packages() {
         let mut files = 0;
         crate::source::each(&root.join("src"), &mut |path| {
             files += 1;
@@ -81,7 +78,7 @@ fn every_loop_counts_its_turns() {
             let of = endless(&text).into_iter();
             found.extend(of.map(|what| format!("{}: {what}", path.display())));
         });
-        assert!(files > 1, "{package}");
+        assert!(files > 1, "{}", root.display());
     }
     assert!(
         found.is_empty(),

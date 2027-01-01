@@ -2,7 +2,6 @@
 mod tests {
     use crate::signature_registry::verify_named;
     use crate::signature_registry::{find_by_oid, resolve, verify};
-    use crate::test_util::rsa_test_key_a;
     use crate::x509::Error;
     use crate::x509::SignatureAlgorithmIdentifier;
     use straumr_crypto::algorithm_oid;
@@ -11,6 +10,7 @@ mod tests {
     use straumr_crypto::keys::AnyPublicKey;
     use straumr_crypto::rsa::{Mgf1Scheme, PssParams, PssSalt, PssSpec, RsaPublicKey, ShakeScheme};
     use straumr_crypto::signature::Signature;
+    use straumr_test_crypto::rsa_test_key_a;
 
     #[test]
     fn pkcs1_oids_resolve_to_pkcs1_entries_only() {
@@ -85,7 +85,7 @@ mod tests {
     #[test]
     fn pss_rsae_entries_require_rsa_encryption_spki() {
         let key = rsa_test_key_a();
-        let mut rng = crate::test_util::drbg(b"reg-rsae-form", b"n");
+        let mut rng = straumr_test_crypto::drbg(b"reg-rsae-form", b"n");
         let sig = PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest)
             .sign(&key, b"hi", &mut rng)
             .unwrap();
@@ -118,7 +118,7 @@ mod tests {
     fn pss_shake_entries_verify_via_registry() {
         use straumr_crypto::hash::{Shake128, Shake256};
         let key = rsa_test_key_a();
-        let mut rng = crate::test_util::drbg(b"reg-pss-shake", b"n");
+        let mut rng = straumr_test_crypto::drbg(b"reg-pss-shake", b"n");
         let sig128 = PssSpec::<ShakeScheme<Shake128>>::new(PssSalt::Digest)
             .sign(&key, b"hi", &mut rng)
             .unwrap();
@@ -207,7 +207,7 @@ mod tests {
         // parameters when the key is `id-RSASSA-PSS`).
         let key = rsa_test_key_a();
         let spki = AnyPublicKey::Rsa(rsa_test_public_key());
-        let mut rng = crate::test_util::drbg(b"reg-pss-pss", b"n");
+        let mut rng = straumr_test_crypto::drbg(b"reg-pss-pss", b"n");
         let sig = PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest)
             .sign(&key, b"hi", &mut rng)
             .unwrap();
@@ -224,14 +224,14 @@ mod tests {
     }
 
     fn pss_spki_der(params: Option<&[u8]>) -> alloc::vec::Vec<u8> {
-        crate::pss_fixture::spki(
+        straumr_test_crypto::pss::spki(
             &rsa_test_public_key().to_pkcs1_der(),
             params.unwrap_or_default(),
         )
     }
 
     fn pss_params(hash: Oid<'_>, mgf1_hash: Oid<'_>, salt_len: u8) -> alloc::vec::Vec<u8> {
-        crate::pss_fixture::params(
+        straumr_test_crypto::pss::params(
             hash,
             Some(mgf1_hash),
             (salt_len != 20).then_some(salt_len),
@@ -243,7 +243,7 @@ mod tests {
     fn pss_pss_sha256_validates_rsassa_pss_params() {
         use straumr_crypto::der::encode_sequence;
         let key = rsa_test_key_a();
-        let mut rng = crate::test_util::drbg(b"reg-pss-params", b"n");
+        let mut rng = straumr_test_crypto::drbg(b"reg-pss-params", b"n");
         let sig = PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest)
             .sign(&key, b"hi", &mut rng)
             .unwrap();
@@ -285,7 +285,7 @@ mod tests {
     #[test]
     fn pss_verification_uses_the_signature_salt_length() {
         let key = rsa_test_key_a();
-        let mut rng = crate::test_util::drbg(b"reg-pss-salt", b"n");
+        let mut rng = straumr_test_crypto::drbg(b"reg-pss-salt", b"n");
         let sig32 = PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest)
             .sign(&key, b"hi", &mut rng)
             .unwrap();
@@ -436,7 +436,7 @@ mod tests {
     #[test]
     fn pss_verification_honours_the_mgf1_digest() {
         let key = rsa_test_key_a();
-        let mut rng = crate::test_util::drbg(b"reg-pss-mgf", b"n");
+        let mut rng = straumr_test_crypto::drbg(b"reg-pss-mgf", b"n");
         let plain = PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest)
             .sign(&key, b"hi", &mut rng)
             .unwrap();
@@ -635,7 +635,7 @@ mod tests {
     #[test]
     fn pss_pss_sha384_and_sha512_follow_the_key_restriction() {
         let key = rsa_test_key_a();
-        let mut rng = crate::test_util::drbg(b"reg-pss-384-512", b"n");
+        let mut rng = straumr_test_crypto::drbg(b"reg-pss-384-512", b"n");
         let sig384 = PssSpec::<Mgf1Scheme<Sha384>>::new(PssSalt::Digest)
             .sign(&key, b"hi", &mut rng)
             .unwrap();

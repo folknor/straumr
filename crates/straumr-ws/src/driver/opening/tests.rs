@@ -11,7 +11,7 @@ fn an_opening_is_judged_by_the_end_it_asked_for() {
         first: Deadline,
         sent: usize,
     }
-    impl Phase for Moves {
+    impl OpeningPhase for Moves {
         /// Whether all was sent.
         type Done = bool;
         fn request(&self, whole: Deadline) -> Need {

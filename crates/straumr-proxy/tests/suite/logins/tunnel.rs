@@ -662,8 +662,9 @@ fn the_step_goes_back_to_the_proxy_after_a_login() {
     let challenge = challenge.address();
     let clock = HandClock::new();
     let prepared = Asked::default();
-    let c = through_on(&clock, &[&format!("http://u:p@{challenge}")])
-        .with_entropy(Arc::new(Prepared(Arc::clone(&prepared))));
+    let c = through_on(&clock, &[&format!("http://u:p@{challenge}")]).with_entropy(
+        straumr_base::entropy::SharedEntropy::new(Prepared(Arc::clone(&prepared))),
+    );
     let target = Target::new("x", "o.x", 1).unwrap();
     let mut attempt = Attempt::new(c.connect(&target));
     attempt.waits_after(|| prepared.load(SeqCst) > 0);

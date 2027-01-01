@@ -2,7 +2,7 @@
 use super::error::{CertificateReason, NameForm};
 #[cfg(test)]
 use crate::CertificateError as Error;
-use crate::x509::presented::{ComparableHost, Mailbox, PresentedDns, UriAuthority};
+use crate::x509::presented::{ComparableHost, MailboxParts, PresentedDns, UriAuthority};
 use crate::x509::{DnsSubtree, EmailSubtree, HostSubtree, cert::CertFields};
 #[cfg(test)]
 use crate::x509::{NameValue, name::canonical::*};
@@ -245,7 +245,7 @@ fn enforce_constraints_on_cert(
             mail.get_or_init(|| {
                 emails
                     .clone()
-                    .map(Mailbox::parse)
+                    .map(MailboxParts::parse)
                     .collect::<Option<Vec<_>>>()
             })
             .as_deref()
@@ -400,10 +400,10 @@ fn host_matches(host: ComparableHost<'_>, base: &HostSubtree) -> bool {
 /// applied to the mailbox's domain part ([`host_matches`]). A name
 /// without an `@` has no domain part and matches no subtree.
 fn email_matches(
-    Mailbox {
+    MailboxParts {
         local,
         host: domain,
-    }: Mailbox<'_>,
+    }: MailboxParts<'_>,
     base: &EmailSubtree,
 ) -> bool {
     match base {
@@ -417,7 +417,7 @@ fn email_matches(
 
 /// Whether `mailbox` falls within the `excluded` rfc822Name subtree `base`,
 /// which excludes every mailbox if it cannot be read.
-fn email_excluded_hit(mailbox: Mailbox<'_>, base: &EmailSubtree) -> bool {
+fn email_excluded_hit(mailbox: MailboxParts<'_>, base: &EmailSubtree) -> bool {
     matches!(base, EmailSubtree::Host(HostSubtree::Invalid)) || email_matches(mailbox, base)
 }
 
@@ -476,5 +476,6 @@ fn host_in_subtree(name: &str, base: &HostSubtree) -> bool {
 }
 #[cfg(test)]
 fn email_in_subtree((local, host): (&str, &str), base: &EmailSubtree) -> bool {
-    ComparableHost::parse(host).is_some_and(|host| email_matches(Mailbox { local, host }, base))
+    ComparableHost::parse(host)
+        .is_some_and(|host| email_matches(MailboxParts { local, host }, base))
 }

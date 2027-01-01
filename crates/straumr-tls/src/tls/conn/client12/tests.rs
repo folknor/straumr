@@ -8,7 +8,7 @@ use crate::tls::connection::tests::fixtures::*;
 
 #[test]
 fn generates_only_offered_ephemerals() {
-    let mut rng = crate::test_util::drbg(b"groups", b"nonce");
+    let mut rng = straumr_test_crypto::drbg(b"groups", b"nonce");
     let keys =
         Ephemerals::try_generate(&mut rng, &[NamedGroup::Secp384r1.tls12().unwrap()]).unwrap();
     let groups: Vec<_> = keys.0.iter().map(|(group, _)| *group).collect();

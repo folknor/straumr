@@ -69,63 +69,35 @@ pub(crate) enum Interest {
         room: bool,
     },
 }
-struct Signals {
-    input: bool,
-    room: bool,
-    notification: bool,
-    calls: bool,
-    pump: bool,
-    deferred: bool,
-}
 impl Interest {
-    fn signals(self) -> Signals {
-        match self {
-            Self::Input => Signals {
-                input: true,
-                room: false,
-                notification: true,
-                calls: false,
-                pump: false,
-                deferred: false,
-            },
-            Self::Room | Self::Later => Signals {
-                input: false,
-                room: true,
-                notification: false,
-                calls: false,
-                pump: true,
-                deferred: self == Self::Later,
-            },
-            Self::Called | Self::Retry => Signals {
-                input: false,
-                room: false,
-                notification: false,
-                calls: true,
-                pump: false,
-                deferred: false,
-            },
-            Self::Duplex { input, room } => Signals {
-                input,
-                room,
-                notification: true,
-                calls: true,
-                pump: false,
-                deferred: false,
-            },
-        }
-    }
     fn input(self) -> bool {
-        self.signals().input
+        matches!(self, Self::Input | Self::Duplex { input: true, .. })
     }
     fn room(self) -> bool {
-        self.signals().room
+        self.pump() || matches!(self, Self::Duplex { room: true, .. })
     }
     fn watches(self) -> bool {
         self.input() || self.room()
     }
     fn hears_calls(self) -> bool {
-        self.signals().calls
+        matches!(self, Self::Called | Self::Retry | Self::Duplex { .. })
     }
+    fn notification(self) -> bool {
+        matches!(self, Self::Input | Self::Duplex { .. })
+    }
+    fn pump(self) -> bool {
+        matches!(self, Self::Room | Self::Later)
+    }
+}
+
+/// What arrived while nobody was registered to hear it.
+pub(crate) enum Recheck {
+    Keep,
+    Notify,
+    Call,
+    Hurry,
+    Recall,
+    Forget,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -493,6 +465,7 @@ impl Poller {
         interest: Interest,
         mut times: Times,
         task: Task,
+        check: impl FnOnce() -> Recheck,
     ) -> Option<Registration> {
         let ConnectionKey { id: key, listener } = connection;
         let mut table = self.table();
@@ -508,7 +481,7 @@ impl Poller {
             // real-time: the socket cannot tell us when to retry.
             times.look_at(SystemWake::after(crate::tuning::PACE));
         }
-        let later = interest.signals().deferred;
+        let later = interest == Interest::Later;
         let mut token = None;
         let watching = !later && interest.watches();
         let refused = if watching {
@@ -600,6 +573,21 @@ impl Poller {
         for report in reports {
             report();
         }
+        // Recheck outside the table lock. The task can already have parked
+        // again, so act only on the registration we just installed.
+        let same = |p: &Parked| p.serial == serial;
+        match check() {
+            Recheck::Keep => (),
+            Recheck::Notify => {
+                self.call(key, |p| same(p) && p.interest.notification());
+            }
+            Recheck::Call => self.rouse_if(key, same),
+            Recheck::Hurry => {
+                self.mark(key, same);
+            }
+            Recheck::Recall => self.recall(Registration { key, serial }),
+            Recheck::Forget => drop(self.take_if(key, |p| same(p) && p.interest.pump())),
+        }
         Some(Registration { key, serial })
     }
 
@@ -643,7 +631,7 @@ impl Poller {
     /// Run a connection now that waits for input. False if there is none: one
     /// whose peer has output to take first is not to be bothered.
     pub fn notify(&self, key: crate::ConnectionId) -> bool {
-        self.call(key, |parked| parked.interest.signals().notification)
+        self.call(key, |parked| parked.interest.notification())
     }
 
     /// Run this very registration now, if it is still there.
@@ -701,7 +689,11 @@ impl Poller {
     /// lock: it starts no thread, reads no clock of the application's, and neither runs nor drops
     /// anything of the application's.
     pub fn rouse(&self, key: crate::ConnectionId) {
-        let waits = |parked: &Parked| parked.interest.hears_calls() && !parked.roused;
+        self.rouse_if(key, |_| true);
+    }
+    fn rouse_if(&self, key: crate::ConnectionId, same: impl Fn(&Parked) -> bool) {
+        let waits =
+            |parked: &Parked| same(parked) && parked.interest.hears_calls() && !parked.roused;
         let mut table = self.table();
         if !table.parked.get(&key).is_some_and(waits) {
             return;
@@ -749,7 +741,7 @@ impl Poller {
 
     /// Drop what waits for room under this key.
     pub fn forget(&self, key: crate::ConnectionId) {
-        let room = |parked: &Parked| parked.interest.signals().pump;
+        let room = |parked: &Parked| parked.interest.pump();
         drop(self.take_if(key, room));
     }
 

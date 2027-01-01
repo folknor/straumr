@@ -4,7 +4,7 @@ use crate::x509::KeyPurpose;
 use straumr_crypto::ec::EcdsaPrivateKey;
 
 pub(crate) fn responder() -> EcdsaPrivateKey {
-    crate::test_util::p384_key(b"ocsp-responder")
+    straumr_test_crypto::p384_key(b"ocsp-responder")
 }
 
 #[test]

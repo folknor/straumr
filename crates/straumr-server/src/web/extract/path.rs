@@ -65,7 +65,10 @@ impl From<PathError> for io::Error {
 }
 impl From<PathError> for Reply {
     fn from(error: PathError) -> Self {
-        io::Error::from(error).into()
+        match error {
+            PathError::Content(content) => content.into(),
+            PathError::Route(_) => Reply::application(io::Error::other(error)),
+        }
     }
 }
 

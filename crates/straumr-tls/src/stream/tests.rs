@@ -591,7 +591,7 @@ fn unsigned(fault: Fault, at_server: bool, blocks: bool) -> (Connection, Pipe) {
 fn watched(fault: Fault, at_server: bool, blocks: bool, watch: &Arc<Watch>) -> (Connection, Pipe) {
     let valid = validity();
     // For either role.
-    let key = crate::test_util::p384_key(b"device");
+    let key = straumr_test_crypto::p384_key(b"device");
     let cert = Certificate::fixture_self_hosts(
         &CertSigner::Ecdsa(&key),
         &DistinguishedName::common_name("localhost"),

@@ -29,7 +29,8 @@ async fn rejects_undeliverable_handoffs_before_switching() {
     assert!(out.starts_with(b"HTTP/1.1 500"));
 
     // Direct callers can take state, but run no session.
-    for tokio in [false, true] {
+    use straumr_server::UpgradeKind;
+    for kind in [UpgradeKind::Takeover, UpgradeKind::Tokio] {
         let mut app = App::default();
         app.routes.add(
             straumr_server::Method::GET,
@@ -37,7 +38,7 @@ async fn rejects_undeliverable_handoffs_before_switching() {
             BodyLimit(0),
             straumr_server::web::Handler::future(move |_| async move {
                 let head = Response::switching_protocols("websocket");
-                if tokio {
+                if kind == UpgradeKind::Tokio {
                     Reply::takeover_tokio(head, |_| async { panic!("wrong driver") })
                 } else {
                     Reply::takeover(head, |_| panic!("wrong driver"))

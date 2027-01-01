@@ -99,7 +99,7 @@ fn request_deadline_is_rejected_before_reading() {
     let _peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let (socket, _) = listener.accept().unwrap();
     let socket = endpoint::Endpoint::Tcp(Arc::new(socket));
-    let Err(error) = crate::streaming::drive::serve_connection(
+    let Err(error) = crate::streaming::caller::serve_connection(
         &socket,
         &app,
         Config::default(),
@@ -257,8 +257,11 @@ fn a_refused_interim_response_is_not_the_connections_failure() {
             BodyLimit(1),
             crate::web::Handler::future(move |req| {
                 let read = req.body().blocking().read(&mut [0]).unwrap_err();
-                tx.send(matches!(BodyError::of(&read), Some(BodyError::Invariant)))
-                    .unwrap();
+                tx.send(matches!(
+                    BodyError::of(&read),
+                    Some(BodyError::Receive(crate::ReceiveError::Invariant))
+                ))
+                .unwrap();
                 assert!(!panics, "on purpose");
                 async { Response::new(FinalStatus::OK) }
             }),
@@ -362,7 +365,7 @@ fn uploading(length: u64, cfg: &Config) -> (Borrowed, straumr_test_host::Peer) {
         lent: lend(Some(upload), state),
         threads: crate::streaming::Threads::default(),
         waiting: None,
-        yield_every: cfg.upload_yield_every.get(),
+        yield_every: crate::tuning::streaming::UPLOAD_READS,
         reads: 0,
     };
     (borrowed, peer)
@@ -408,13 +411,11 @@ fn an_upload_that_has_arrived_takes_no_thread() {
 /// behind it is found only after the application had its turn.
 #[test]
 fn an_upload_that_makes_room_for_others_comes_before_a_look() {
-    let cfg = Config {
-        upload_yield_every: std::num::NonZeroUsize::MIN,
-        ..Config::default()
-    };
+    let cfg = Config::default();
     // Whole, or cut short.
     for (length, whole) in [(3, true), (4, false)] {
         let (mut body, mut peer) = uploading(length, &cfg);
+        body.yield_every = 1;
         body.threads.set_barren(true);
         let signal = Arc::<Flag>::default();
         let waker = Waker::from(Arc::clone(&signal));
@@ -467,7 +468,9 @@ fn a_wait_for_an_upload_begins_with_the_read_that_found_nothing() {
     let failure = body.lent.state.failure();
     assert!(matches!(
         failure,
-        Some(BodyError::Timeout(crate::UploadLimit::Progress))
+        Some(BodyError::Receive(crate::ReceiveError::Timeout(
+            crate::UploadLimit::Progress
+        )))
     ));
 }
 
@@ -571,6 +574,7 @@ fn a_connection_that_waits_too_late_tells_what_it_knows() {
                 Ask::Sent(Times::default(), outbox)
             } else {
                 Ask::Session {
+                    interest: Interest::Input,
                     times: Times::default(),
                     rung: Arc::default(),
                     outbox,
@@ -602,7 +606,7 @@ fn a_connection_that_waits_too_late_tells_what_it_knows() {
         slot.meet(Fate::Forced);
         drop(watcher);
         threads.set_barren(true);
-        exec.run();
+        exec.run(None);
         let expected = vec![(Phase::Upgrade, expected)];
         assert_eq!(failures(&events), expected, "queued={queued} own={own}");
     }
@@ -966,7 +970,9 @@ fn an_immediate_upload_probe_keeps_its_body_deadline() {
     ));
     assert!(matches!(
         body.lent.state.failure(),
-        Some(BodyError::Timeout(crate::UploadLimit::Progress))
+        Some(BodyError::Receive(crate::ReceiveError::Timeout(
+            crate::UploadLimit::Progress
+        )))
     ));
 }
 

@@ -29,6 +29,9 @@ impl Comparisons {
     }
 }
 pub(super) struct Work {
+    // Edges and CRLs together have at most one entry per signature spent.
+    // Scan these short lists by position first. Only matching positions
+    // need a key digest comparison, and neither table needs a hash index.
     edges: Vec<(CandidateId, KeyId, Result<(), SignatureFault>)>,
     pub(super) signatures: SignatureWork,
     pub(super) comparisons: Comparisons,
@@ -63,8 +66,7 @@ impl Work {
         };
         self.signatures.trail.tell(SearchDetail::PathRejected {
             child_index,
-            anchor: issuer.is_anchor(),
-            issuer: issuer.view().fingerprint,
+            issuer: issuer.diagnostic(),
             cause: reason.diagnostic(),
         });
     }
@@ -110,6 +112,7 @@ impl From<Exhausted> for CertificateReason {
 pub(in crate::pki) struct SignatureWork {
     pub(super) trail: Trail,
     pub(super) budget: SignatureBudget,
+    // Shares the bound and lookup order of Work::edges.
     crls: Vec<(PkiCrl, KeyId, bool)>,
     /// Whether one of those the response of a chain entry may be signed by did sign
     /// it: the issuer (`None`) or a certificate in the response, by its position

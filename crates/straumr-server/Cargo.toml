@@ -76,20 +76,12 @@ name = "conformance"
 required-features = ["web", "tokio", "stub", "compression"]
 
 [[test]]
-name = "content_coding"
-required-features = ["web"]
-
-[[test]]
 name = "diagnostics"
 required-features = ["web", "tokio", "tls"]
 
 [[test]]
 name = "established"
 required-features = ["web", "tokio", "tls"]
-
-[[test]]
-name = "in_process"
-required-features = ["web"]
 
 [[test]]
 name = "keepalive"
@@ -116,14 +108,6 @@ name = "projects"
 required-features = ["tokio", "json", "form"]
 
 [[test]]
-name = "router"
-required-features = ["web"]
-
-[[test]]
-name = "routes"
-required-features = ["web"]
-
-[[test]]
 name = "runtime"
 required-features = ["web", "tokio"]
 
@@ -142,10 +126,6 @@ required-features = ["stub"]
 [[test]]
 name = "tls"
 required-features = ["web", "tls", "tokio"]
-
-[[test]]
-name = "watch"
-required-features = ["web"]
 
 [[test]]
 name = "web_alloc"

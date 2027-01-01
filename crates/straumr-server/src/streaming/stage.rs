@@ -246,7 +246,7 @@ mod tests {
 
     struct Never;
     impl Runs for Never {
-        fn alive(&self) -> Result<(), crate::Cancelled> {
+        fn alive(&self) -> Result<(), crate::streaming::drive::Gone> {
             Ok(())
         }
     }

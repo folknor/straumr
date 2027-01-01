@@ -45,7 +45,7 @@ fn plain_handlers_layers_and_errors() {
         let main = thread::current().id();
         let reply = next.run(req);
         assert_eq!(thread::current().id(), main);
-        if let Some(error) = reply.error() {
+        if let Some(error) = reply.outcome().failure() {
             tx.send(error.kind()).unwrap();
         }
         reply.header("seen", "yes")

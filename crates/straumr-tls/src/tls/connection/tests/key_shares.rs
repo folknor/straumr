@@ -140,7 +140,7 @@ impl Forger {
                 };
                 let content = signed_message(randoms, exchange.group, &exchange.point);
                 let (_, key) = rsa_identity();
-                let mut rng = crate::test_util::drbg(b"bad-share", b"signer");
+                let mut rng = straumr_test_crypto::drbg(b"bad-share", b"signer");
                 let signature = key.sign(V12, exchange.scheme, &content, Some(&mut rng));
                 exchange.signature = signature.unwrap();
                 Some(said(&exchange.encode()))

@@ -12,6 +12,8 @@ mod http;
 mod logins;
 mod network;
 mod proxy_tls;
+#[cfg(feature = "pac")]
+mod settings;
 mod shared;
 mod socks;
 mod time;

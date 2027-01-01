@@ -1,14 +1,32 @@
-//! Keys and a random generator that are the same in every run.
-//!
-//! The unit tests of straumr-pki and straumr-tls compile this file too, so it names the crate from outside and
-//! takes its public API alone.
+//! Private fixtures use this unit-test build of crypto. Depending on
+//! straumr-test-crypto would give us keys and traits from a second build.
+use crate::ec::{CurveId, EcdsaPrivateKey};
+use crate::hash::Sha256;
+use crate::rsa::RsaPrivateKey;
 
-use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
-use straumr_crypto::hash::Sha256;
-#[path = "fixture_drbg.rs"]
-mod fixture_drbg;
-pub(crate) use fixture_drbg::FixtureDrbg;
-use straumr_crypto::rsa::RsaPrivateKey;
+use crate::{
+    hash::Digest,
+    rng::{CryptoRng, DrbgInput, HmacDrbg, RngCore, RngError},
+};
+
+#[derive(Clone)]
+pub(crate) struct FixtureDrbg<D: Digest>(HmacDrbg<D>);
+impl<D: Digest> FixtureDrbg<D> {
+    pub(crate) fn new(seed: &[u8], nonce: &[u8]) -> Result<Self, crate::rng::EmptySeed> {
+        HmacDrbg::new(DrbgInput {
+            seed,
+            nonce,
+            personalization: &[],
+        })
+        .map(Self)
+    }
+}
+impl<D: Digest> RngCore for FixtureDrbg<D> {
+    fn try_fill_bytes(&mut self, out: &mut [u8]) -> Result<(), RngError> {
+        self.0.try_fill_bytes(out)
+    }
+}
+impl CryptoRng for FixtureDrbg<Sha256> {}
 
 /// A generator with a fixed seed, which must not be empty.
 #[track_caller]
@@ -21,27 +39,44 @@ pub(crate) fn p384_key(label: &[u8]) -> EcdsaPrivateKey {
     EcdsaPrivateKey::try_generate(CurveId::P384, &mut drbg(label, b"p384")).unwrap()
 }
 
+fn rsa_key(pem: &str) -> RsaPrivateKey {
+    use crate::keys::{PrivateFormat, PrivateKeyReadOptions};
+    PrivateKeyReadOptions::new()
+        .pem_format(PrivateFormat::Pkcs1)
+        .read_pem_as(pem)
+        .expect("parse RSA test key")
+}
+
 /// A fixed 2048-bit RSA key, so that a test does not have to generate one.
 pub(crate) fn rsa_test_key_a() -> RsaPrivateKey {
-    straumr_crypto::keys::PrivateKeyReadOptions::new()
-        .pem_format(straumr_crypto::keys::PrivateFormat::Pkcs1)
-        .read_pem_as::<RsaPrivateKey>(include_str!("../testdata/rsa2048_test_a.pem"))
-        .expect("parse RSA-2048 test key A")
+    rsa_key(straumr_test_support::pem::RSA_2048)
 }
 
 /// A second one.
 pub(crate) fn rsa_test_key_b() -> RsaPrivateKey {
-    straumr_crypto::keys::PrivateKeyReadOptions::new()
-        .pem_format(straumr_crypto::keys::PrivateFormat::Pkcs1)
-        .read_pem_as::<RsaPrivateKey>(include_str!("../testdata/rsa2048_test_b.pem"))
-        .expect("parse RSA-2048 test key B")
+    rsa_key(straumr_test_support::pem::RSA_2048_B)
 }
 
 /// A key that can be read and signs nothing: one of its two factors is no
 /// prime, which no reader tests.
 pub(crate) fn rsa_key_with_a_composite_factor() -> RsaPrivateKey {
-    straumr_crypto::keys::PrivateKeyReadOptions::new()
-        .pem_format(straumr_crypto::keys::PrivateFormat::Pkcs1)
-        .read_pem_as::<RsaPrivateKey>(include_str!("../testdata/rsa2048_composite_factor.pem"))
-        .expect("parse the RSA key with a composite factor")
+    rsa_key(straumr_test_support::pem::RSA_COMPOSITE_FACTOR)
+}
+
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fixture_stream_is_stable() {
+        let mut bytes = [0; 32];
+        drbg(b"fixture", b"nonce")
+            .try_fill_bytes(&mut bytes)
+            .unwrap();
+        assert_eq!(
+            bytes,
+            straumr_test_support::from_hex::<32>(
+                "c48014f195ea16a664b2618a15b83b4cba3728c52c4601c279f74c111c375ab9"
+            )
+        );
+    }
 }

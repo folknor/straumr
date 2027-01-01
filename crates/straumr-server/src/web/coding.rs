@@ -39,12 +39,12 @@ pub(super) struct Quality(u16);
 
 /// What a request accepts, kept without its head.
 #[derive(Clone, Copy)]
-pub(super) enum Preferences {
+pub(super) enum Negotiated {
     /// It has no such field. An empty one is something else: it asks for no coding.
     Unasked,
     Weights([Quality; ContentCoding::ALL.len()]),
 }
-impl Preferences {
+impl Negotiated {
     pub fn of(h: &RequestMessage<'_>) -> Self {
         // The list has no empty elements, so it does not tell an empty field from none.
         if h.header_all("accept-encoding").next().is_none() {
@@ -91,34 +91,57 @@ impl Preferences {
 /// assert_eq!(sent, Some(ContentCoding::Gzip));
 /// ```
 pub fn ranked(h: &RequestMessage<'_>) -> impl Iterator<Item = ContentCoding> + use<> {
-    Preferences::of(h).ranked()
+    Negotiated::of(h).ranked()
 }
 
-#[cfg(feature = "compression")]
-pub(super) fn copy_vary(response: &crate::AnswerHead, replacement: super::Reply) -> super::Reply {
+#[cfg(any(feature = "files", feature = "compression"))]
+fn copy_vary(response: &crate::AnswerHead, replacement: super::Reply) -> super::Reply {
     response
         .header_fields()
         .filter(|(name, _)| name.eq_ignore_ascii_case(b"vary"))
         .fold(replacement, |r, (_, value)| r.header("vary", value))
 }
 
-/// Preserve repeated lines and the spelling of existing list members.
-#[cfg(any(feature = "files", feature = "compression"))]
-pub(super) fn vary<S: Copy>(response: crate::Head<S>) -> crate::Head<S> {
-    let name = "Accept-Encoding";
-    if response
-        .header_list("vary")
-        .any(|item| item == b"*" || item.eq_ignore_ascii_case(name.as_bytes()))
-    {
-        response
-    } else {
-        response.header("vary", name)
+impl Negotiated {
+    /// Preserve repeated lines and the spelling of existing list members.
+    #[cfg(any(feature = "files", feature = "compression"))]
+    pub(super) fn vary<S: Copy>(response: crate::Head<S>) -> crate::Head<S> {
+        let name = "Accept-Encoding";
+        if response
+            .header_list("vary")
+            .any(|item| item == b"*" || item.eq_ignore_ascii_case(name.as_bytes()))
+        {
+            response
+        } else {
+            response.header("vary", name)
+        }
     }
-}
 
-#[cfg(feature = "files")]
-pub(super) fn unavailable() -> super::Reply {
-    vary(crate::Head::new(crate::FinalStatus::NOT_ACCEPTABLE)).into()
+    /// The same 406 whether the missing representation was on disk,
+    /// embedded or to be made by an encoder.
+    #[cfg(any(feature = "files", feature = "compression"))]
+    pub(super) fn unavailable(self, original: Option<&crate::AnswerHead>) -> super::Reply {
+        let reply = super::Reply::from(crate::FinalStatus::NOT_ACCEPTABLE);
+        Self::replacement(original, reply)
+    }
+
+    #[cfg(any(feature = "files", feature = "compression"))]
+    fn replacement(original: Option<&crate::AnswerHead>, reply: super::Reply) -> super::Reply {
+        let reply = match original {
+            Some(head) => copy_vary(head, reply),
+            None => reply,
+        };
+        reply.map_head(Self::vary)
+    }
+
+    /// Only a refusal constructs a 503. Keep its reason when it takes
+    /// the place of a representation the client cannot accept as is.
+    #[cfg(feature = "compression")]
+    pub(super) fn refused(self, reply: &mut super::Reply, reason: super::Refusal) {
+        if !self.accept(ContentCoding::Identity) {
+            reply.replace_refused(Self::replacement(Some(reply.response()), reason.into()));
+        }
+    }
 }
 
 fn weights(h: &RequestMessage<'_>) -> [Quality; ContentCoding::ALL.len()] {

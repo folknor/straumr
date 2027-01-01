@@ -47,14 +47,14 @@ impl ClientHandshake {
     ///     ("Sec-WebSocket-Accept", b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo="), ("Sec-WebSocket-Protocol", b"chat"),
     /// ];
     /// let response = client.verify(straumr_http_core::status::SWITCHING_PROTOCOLS, good)?;
-    /// assert!(matches!(response, Some(straumr_ws::OpeningResponse::Opened { protocol: Some("chat") })));
+    /// assert!(matches!(response, Some(straumr_ws::OpeningResponse::Opened { protocol: Some(p) }) if &*p == "chat"));
     /// # Ok::<(), ResponseRejected>(())
     /// ```
     pub fn verify<'h, I>(
         &self,
         status: straumr_http_core::Status,
         headers: I,
-    ) -> Result<Option<OpeningResponse<'_>>, ResponseRejected>
+    ) -> Result<Option<OpeningResponse>, ResponseRejected>
     where
         I: IntoIterator<Item = (&'h str, &'h [u8])>,
     {
@@ -77,7 +77,7 @@ impl ClientHandshake {
     pub fn verify_http(
         &self,
         response: &ResponseHead<'_>,
-    ) -> Result<Option<OpeningResponse<'_>>, ResponseRejected> {
+    ) -> Result<Option<OpeningResponse>, ResponseRejected> {
         if response.version() != straumr_http_core::h1::Version::Http11 {
             return Err(ResponseRejected::UnsupportedHttpVersion);
         }
@@ -100,7 +100,7 @@ impl ClientHandshake {
         }
         let mut upgrade = false;
         let mut accept = Singleton::default();
-        let mut selected: Option<&str> = None;
+        let mut selected = None;
         let mut protocol = Singleton::default();
         for (name, value) in headers {
             if name.eq_ignore_ascii_case(fields::UPGRADE) {
@@ -118,9 +118,11 @@ impl ClientHandshake {
             } else if name.eq_ignore_ascii_case(fields::PROTOCOL_FIELD) {
                 protocol.add(value);
                 selected = self
+                    .configured()
                     .protocols
                     .iter()
-                    .find(|offered| offered.as_bytes() == value);
+                    .find(|offered| offered.as_bytes() == value)
+                    .cloned();
                 if selected.is_none() {
                     return Err(ResponseRejected::InvalidProtocol);
                 }
@@ -159,7 +161,7 @@ impl ClientHandshake {
     pub fn verify_head(
         &self,
         bytes: &[u8],
-    ) -> Result<Option<(OpeningResponse<'_>, usize)>, ResponseRejected> {
+    ) -> Result<Option<(OpeningResponse, usize)>, ResponseRejected> {
         super::opening::ResponseScan::default().read(self, bytes)
     }
 }
@@ -167,22 +169,22 @@ impl ClientHandshake {
 /// A complete HTTP answer to the opening request. A malformed response
 /// instead yields [`ResponseRejected`].
 #[derive(Clone, PartialEq, Eq)]
-pub enum OpeningResponse<'a> {
+pub enum OpeningResponse {
     /// A verified `101 Switching Protocols`.
     Opened {
-        /// The selected subprotocol, borrowed from the client's offer.
-        protocol: Option<&'a str>,
+        /// The selected subprotocol, shared with the client's offer.
+        protocol: Option<crate::opening::Subprotocol>,
     },
     /// A final HTTP response declining the upgrade, with all its headers.
     Refused(Refusal),
 }
 
-impl core::fmt::Debug for OpeningResponse<'_> {
+impl core::fmt::Debug for OpeningResponse {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Opened { protocol } => f
                 .debug_struct("Opened")
-                .field("protocol_bytes", &protocol.map(str::len))
+                .field("protocol_bytes", &protocol.as_deref().map(str::len))
                 .finish(),
             Self::Refused(r) => f.debug_tuple("Refused").field(r).finish(),
         }
@@ -205,12 +207,10 @@ mod tests {
             ("Sec-WebSocket-Accept", b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo="),
             ("Sec-WebSocket-Protocol", b"chat"),
         ];
-        assert_eq!(
+        assert!(matches!(
             client.verify(straumr_http_core::status::SWITCHING_PROTOCOLS, good),
-            Ok(Some(OpeningResponse::Opened {
-                protocol: Some("chat")
-            }))
-        );
+            Ok(Some(OpeningResponse::Opened {protocol: Some(p)})) if &*p == "chat"
+        ));
         let mut ext = good.to_vec();
         ext.push(("Sec-WebSocket-Extensions", b"permessage-deflate"));
         assert_eq!(

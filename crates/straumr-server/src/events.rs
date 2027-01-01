@@ -15,7 +15,7 @@ pub use crate::model::ServerSecurity as Security;
 pub use crate::model::ServerStreak as Streak;
 /// What the server could not wait for, in [`ListenerEvent::PollWaitFailed`].
 pub use crate::model::ServerWaitsFor as WaitsFor;
-use crate::{BodyError, ConnectionInfo, ConnectionKey, Phase, failure::Failed};
+use crate::{ConnectionInfo, ConnectionKey, Phase, ReceiveError, failure::Failed};
 #[cfg(feature = "web")]
 use crate::{issues::Refusal, reports::Reports};
 pub use event::{ListenerEvent, ListenerTransport, ListensOn};
@@ -525,7 +525,7 @@ impl Whose {
         });
     }
     /// An upload that failed and was answered.
-    pub fn upload_failure(&self, error: &BodyError) {
+    pub fn upload_failure(&self, error: &ReceiveError) {
         self.failure(Phase::Body, error.clone().into());
     }
     /// Report how the upload of the request has failed, if it has and nobody did so
@@ -534,7 +534,7 @@ impl Whose {
     #[cfg(feature = "web")]
     pub fn upload_over(&self) {
         if let Some(error) = self.reports.as_ref().and_then(|e| e.untold()) {
-            self.upload_failure(error);
+            self.failure(Phase::Body, error.clone().into());
         }
     }
     /// There was no room for this request, wherever that has come up. The first to say so

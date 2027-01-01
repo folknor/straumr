@@ -37,6 +37,7 @@ pub(super) fn settings() -> Vec<(&'static str, Value)> {
         decoded_limit,
         user_agent,
     } = Config::default();
+    limits.check_inventory();
     let origins = limits.origins.get();
     let request_fields = limits.request_fields.0;
     let url_bytes = limits.url_bytes.get();

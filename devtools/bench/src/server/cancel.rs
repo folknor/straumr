@@ -41,11 +41,12 @@ async fn cycle(stage: &mut &'static str) -> Result<(u64, u64), String> {
     );
     let cfg = Config {
         on_disconnect: straumr_server::web::OnDisconnect::EndRequest,
-        http2: Some(
-            Http2::default()
-                .with_prior_knowledge(true)
-                .reset_budget(0, 0),
-        ),
+        http2: Some(Http2::default().with_prior_knowledge(true).reset_budget(
+            straumr_server::h2::conn::ResetBudget {
+                burst: 0,
+                per_response: 0,
+            },
+        )),
         ..Config::default()
     };
     let (tx, rx) = mpsc::sync_channel(16);

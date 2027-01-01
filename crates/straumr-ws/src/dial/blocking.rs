@@ -50,7 +50,7 @@ pub fn dial(
 ) -> Result<
     (
         WebSocket<Blocking<Dialled>>,
-        Option<crate::opening::client::SelectedProtocol>,
+        Option<crate::opening::Subprotocol>,
     ),
     DialFailure,
 > {

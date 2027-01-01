@@ -197,7 +197,7 @@ impl EntropySource for Random {
 
 #[test]
 fn a_handshake_keeps_its_read_from_the_code_of_the_application() {
-    let key = crate::test_util::p384_key(b"apart");
+    let key = straumr_test_crypto::p384_key(b"apart");
     let cert = Certificate::fixture_self_hosts(
         &CertSigner::Ecdsa(&key),
         &DistinguishedName::common_name("localhost"),
@@ -239,12 +239,12 @@ fn a_handshake_keeps_its_read_from_the_code_of_the_application() {
         if at_server {
             server = server
                 .certificate_verifier(verifier)
-                .rng(random)
+                .rng(straumr_base::entropy::SharedEntropy::from_arc(random))
                 .key_log(log);
         } else {
             client = client
                 .certificate_verifier(verifier)
-                .rng(random)
+                .rng(straumr_base::entropy::SharedEntropy::from_arc(random))
                 .key_log(log);
         }
         let (server, client) = (server.build().unwrap(), client.build().unwrap());

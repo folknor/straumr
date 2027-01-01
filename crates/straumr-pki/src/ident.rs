@@ -1,6 +1,8 @@
 //! Reference identities shared by certificate issuance and TLS verification.
+mod public_suffix;
 use alloc::string::String;
 use core::net::IpAddr;
+pub use public_suffix::{RegistrySuffix, registry_suffix};
 
 /// A validated TLS reference identity, independent of URL and SNI syntax.
 #[derive(Clone, PartialEq, Eq, Hash)]

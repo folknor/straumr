@@ -159,7 +159,7 @@ fn by_default() -> Result<Cutoff, Error> {
 ///
 /// # Errors
 ///
-/// [`Error::Io`], which [is a timeout](Error::is_timeout) once the time is over, [`Error::Refused`], [`Error::Response`], [`Error::Config`] or
+/// [`Error::Io`], which [is a timeout](Error::is_timeout) once the time is over, [`Error::Refused`], [`Error::Response`], [`Error::Config`], [`Error::Allocation`] or
 /// [`Error::Setup`] if the random source fails. If the request cannot be written, the server has
 /// up to a second to say why, and its refusal is the error then.
 ///
@@ -189,13 +189,7 @@ pub async fn connect_with<S>(
     stream: S,
     to: Destination<'_>,
     handshake: &crate::opening::client::ClientOptions,
-) -> Result<
-    (
-        WebSocket<S>,
-        Option<crate::opening::client::SelectedProtocol>,
-    ),
-    Error,
->
+) -> Result<(WebSocket<S>, Option<crate::opening::Subprotocol>), Error>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -217,13 +211,7 @@ pub async fn connect_until<S>(
     to: Destination<'_>,
     handshake: &crate::opening::client::ClientOptions,
     deadline: &Cutoff,
-) -> Result<
-    (
-        WebSocket<S>,
-        Option<crate::opening::client::SelectedProtocol>,
-    ),
-    Error,
->
+) -> Result<(WebSocket<S>, Option<crate::opening::Subprotocol>), Error>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {

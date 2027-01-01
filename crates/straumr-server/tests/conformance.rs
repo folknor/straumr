@@ -30,8 +30,8 @@ use std::{
 use straumr_server::model::ServerRefusal;
 use straumr_server::telemetry::Event;
 use straumr_server::{
-    Admission, BodyError, BodyLimit, Clocks, ConnectionError, EventSink, ExchangeConfig,
-    FailureCause, FinalStatus, HeadErrors, HeadTimeouts, ListenerEvent, Method, Phase, RequestHead,
+    Admission, BodyLimit, Clocks, ConnectionError, EventSink, ExchangeConfig, FailureCause,
+    FinalStatus, HeadErrors, HeadTimeouts, ListenerEvent, Method, Phase, ReceiveError, RequestHead,
     Response, TransportConfig,
     blocking::{self, Decision},
     router::Router,
@@ -53,44 +53,13 @@ static SKEW: AtomicU64 = AtomicU64::new(0);
 const LIMIT: u64 = 8;
 const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Driver {
-    Callback,
-    CallbackServer,
-    Stub,
-    Web,
-    WebServer,
-    Tokio,
-    TokioServer,
-    Memory,
-}
+#[path = "support/drivers.rs"]
+pub mod drivers;
 use Driver::*;
+use drivers::Driver;
 
-/// How the input reaches the driver.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Delivery {
-    /// Each segment in one read.
-    Whole,
-    /// One byte per read.
-    Drip,
-    /// Over a real socket, in reads nobody controls.
-    Tcp,
-}
 use Delivery::*;
-
-const RUNS: [(Driver, Delivery); 11] = [
-    (Callback, Whole),
-    (Callback, Drip),
-    (CallbackServer, Tcp),
-    (Stub, Tcp),
-    (Web, Whole),
-    (Web, Drip),
-    (WebServer, Tcp),
-    (Tokio, Whole),
-    (Tokio, Drip),
-    (TokioServer, Tcp),
-    (Memory, Whole),
-];
+use drivers::{Delivery, HTTP1};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Needs {
@@ -835,7 +804,7 @@ fn plain(head: &straumr_http_core::RequestMessage<'_>) -> Option<Response> {
     })
 }
 
-type Complete = fn(Result<Vec<u8>, BodyError>) -> Response;
+type Complete = fn(Result<Vec<u8>, ReceiveError>) -> Response;
 fn callback(calls: Calls) -> impl Fn(&RequestHead<'_>) -> Decision<Complete> + Send + Sync {
     let mut routes = Router::default();
     for path in [
@@ -1711,7 +1680,7 @@ fn run_every_driver_serves_the_same_exchange() {
     for row in ROWS {
         let mut ran = 0;
         let mut causes: Option<Vec<FailureCause>> = None;
-        for (driver, delivery) in RUNS {
+        for (driver, delivery) in HTTP1 {
             if !row.runs_on(driver, delivery) {
                 continue;
             }

@@ -16,16 +16,10 @@ use crate::opening::{AcceptKey, accept_key};
 use straumr_base::ids::ConnectionId;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Span {
+struct Span {
     start: usize,
     end: usize,
 }
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct Selection<'a> {
-    pub span: Span,
-    pub token: &'a str,
-}
-
 /// A validated opening request, ready to be accepted.
 ///
 /// It carries what a server decides policy on: the [`target`](Self::target)
@@ -54,7 +48,7 @@ pub(super) struct Selection<'a> {
 /// let policy = straumr_ws::AcceptPolicy::new()
 ///     .with_origins(straumr_ws::OriginPolicy::allow(&["http://example.com"])?)
 ///     .with_protocols(&["chat"])?;
-/// policy.check(&handshake)?.write_response(&mut response);
+/// policy.check(&handshake)?.write_response(&mut response)?;
 /// assert!(response.starts_with(b"HTTP/1.1 101 Switching Protocols\r\n"));
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
@@ -159,7 +153,7 @@ impl ServerHandshake {
     /// [`InvalidExtension`](RequestRefusal::InvalidExtension),
     /// [`InvalidProtocol`](RequestRefusal::InvalidProtocol),
     /// [`UnexpectedBody`](RequestRefusal::UnexpectedBody). Answer with
-    /// [`RequestRefusal::write_response`].
+    /// [`RequestRefusal::head`].
     ///
     /// # Examples
     ///
@@ -493,29 +487,20 @@ impl ServerHandshake {
         &self,
         preference: impl IntoIterator<Item = &'p str>,
     ) -> Option<&str> {
-        self.selection(preference).map(|selection| selection.token)
+        self.selection(preference).map(|(_, token)| token)
     }
-    pub(super) fn at(&self, span: Span) -> &str {
+    fn at(&self, span: Span) -> &str {
         &self.buf[span.start..span.end]
     }
-    pub(super) fn selection<'p>(
+    pub(super) fn selection<T: AsRef<str>>(
         &self,
-        preference: impl IntoIterator<Item = &'p str>,
-    ) -> Option<Selection<'_>> {
-        for preferred in preference {
-            let mut start = self.protocols.start;
-            for token in self.protocols() {
-                let end = start + token.len();
-                if token == preferred {
-                    return Some(Selection {
-                        span: Span { start, end },
-                        token,
-                    });
-                }
-                start = end + 1;
-            }
-        }
-        None
+        preference: impl IntoIterator<Item = T>,
+    ) -> Option<(T, &str)> {
+        preference.into_iter().find_map(|preferred| {
+            self.protocols()
+                .find(|token| *token == preferred.as_ref())
+                .map(|token| (preferred, token))
+        })
     }
 }
 
@@ -527,7 +512,7 @@ impl ServerHandshake {
     /// # Errors
     ///
     /// As [`AcceptPolicy::check`], and [`RequestRefusal::AllocationFailed`]. Nothing is written. Answer with
-    /// [`RequestRefusal::write_response`].
+    /// [`RequestRefusal::head`].
     ///
     /// # Examples
     ///
@@ -541,8 +526,8 @@ impl ServerHandshake {
     /// let mut out = Vec::new();
     /// let refused = h.accept(&AcceptPolicy::new(), &mut out).unwrap_err();
     /// assert_eq!(refused, RequestRefusal::Policy(straumr_ws::PolicyRefusal::Origin));
-    /// refused.write_response(&mut out);
-    /// assert!(out.starts_with(b"HTTP/1.1 403 Forbidden\r\n"));
+    /// let out = refused.head();
+    /// assert!(out.as_slice().starts_with(b"HTTP/1.1 403 Forbidden\r\n"));
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn accept(
@@ -551,8 +536,10 @@ impl ServerHandshake {
         out: &mut Vec<u8>,
     ) -> Result<(Connection, crate::opening::server::Negotiated), RequestRefusal> {
         let decision = policy.check(&self)?;
-        let selected = decision.selected_span();
-        decision.try_write_response(out)?;
+        let selected = decision.selected().cloned();
+        decision
+            .write_response(out)
+            .map_err(|_| RequestRefusal::AllocationFailed)?;
         Ok((
             decision.into_connection(),
             crate::opening::server::Negotiated::new(self, selected),

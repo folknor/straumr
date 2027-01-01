@@ -35,10 +35,11 @@ impl Conversation<'_> {
     fn handshake(&self) -> Vec<&Heard> {
         let tls13 = self.talk.is_tls13();
         let end = self
+            .sender
             .heard
             .iter()
             .position(|heard| heard.is(kind::FINISHED))
-            .map_or(self.heard.len(), |at| at + 1);
+            .map_or(self.sender.heard.len(), |at| at + 1);
         let counts = |heard: &&Heard| {
             if tls13 {
                 heard.raw.is_some()
@@ -46,7 +47,7 @@ impl Conversation<'_> {
                 !(self.engine.role == Endpoint::Client && heard.is(kind::HELLO_REQUEST))
             }
         };
-        self.heard[..end].iter().filter(counts).collect()
+        self.sender.heard[..end].iter().filter(counts).collect()
     }
 
     /// The handshake may be complete now.
@@ -164,8 +165,8 @@ impl Conversation<'_> {
         } else {
             kind::SERVER_HELLO_DONE
         };
-        let end = self.heard.iter().position(|heard| heard.is(last));
-        let flight = &self.heard[..end.expect("an answer before it is due")];
+        let end = self.sender.heard.iter().position(|heard| heard.is(last));
+        let flight = &self.sender.heard[..end.expect("an answer before it is due")];
         let find = |kind| {
             let mut found = flight.iter().filter(|heard| heard.is(kind));
             let one = found.next().expect("the server has not said who it is");
@@ -293,7 +294,7 @@ impl Conversation<'_> {
     fn scheme(&self) -> u16 {
         const SIGNATURE_ALGORITHMS: wire::Extension = wire::Extension(13);
         let by = |kind| {
-            let found = self.heard.iter().find(|heard| heard.is(kind));
+            let found = self.sender.heard.iter().find(|heard| heard.is(kind));
             &found.expect("a signature").raw()[4..]
         };
         let signature = if self.engine.role == Endpoint::Client && !self.talk.is_tls13() {

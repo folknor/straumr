@@ -28,7 +28,7 @@
 use crate::locks::{CallsLock, LedgerLock};
 use crate::model::StubPhase;
 use crate::{
-    BodyError, BodyPlan, OwnedRequestHead, Response, ServerConn,
+    BodyPlan, OwnedRequestHead, ReceiveError, Response, ServerConn,
     blocking::{
         Config, Context, Decision, Driver, Final, Server, ShutdownHandle,
         endpoint::Endpoint,
@@ -1017,7 +1017,7 @@ impl<'a> Incomplete<'a> {
         &mut self,
         connection: crate::model::ServerConnection,
         head: OwnedRequestHead,
-        body: Result<Vec<u8>, BodyError>,
+        body: Result<Vec<u8>, ReceiveError>,
         rules: &[Rule],
         log: &CallLog,
     ) -> PendingReply {
@@ -1026,7 +1026,7 @@ impl<'a> Incomplete<'a> {
             Ok(body) => body,
             Err(error) => {
                 self.cause = IncompleteCause::Body(error.io_kind());
-                return Response::new(error.status()).into();
+                return error.response().into();
             }
         };
         let (call, retained) = {

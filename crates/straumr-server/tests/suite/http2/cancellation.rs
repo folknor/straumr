@@ -55,7 +55,7 @@ fn lost(told: &mpsc::Receiver<BodyError>) -> Arc<io::Error> {
         .recv_timeout(patience())
         .expect("the reader still waits")
     {
-        BodyError::Io(error) => error,
+        BodyError::Receive(straumr_server::ReceiveError::Io(error)) => error,
         other => panic!("{other:?}"),
     }
 }
@@ -132,7 +132,10 @@ fn a_client_that_cancels_too_much_loses_no_other_request() {
             let (app, begun, _) = endless();
             let server = start_with(at, app, |setup| {
                 let http2 = setup.config.http2.as_mut().unwrap();
-                *http2 = http2.reset_budget(burst, 4);
+                *http2 = http2.reset_budget(straumr_server::h2::conn::ResetBudget {
+                    burst,
+                    per_response: 4,
+                });
             });
             let mut client = server.client();
             let call = others.then(|| {
@@ -373,7 +376,7 @@ fn a_whole_upload_outlives_its_stream() {
                             assert!(same);
                             whole += 1;
                         }
-                        Err(BodyError::Io(error)) => {
+                        Err(BodyError::Receive(straumr_server::ReceiveError::Io(error))) => {
                             let cause = payload(&error);
                             assert_eq!(cause, Some(ResetCause::Peer(ErrorCode::CANCEL)));
                         }
@@ -448,7 +451,12 @@ fn a_read_that_was_given_up_leaves_the_time_running() {
             go.send_replace(true);
             let error = read.recv_timeout(patience()).unwrap();
             assert!(
-                matches!(error, BodyError::Timeout(UploadLimit::Progress)),
+                matches!(
+                    error,
+                    BodyError::Receive(straumr_server::ReceiveError::Timeout(
+                        UploadLimit::Progress
+                    ))
+                ),
                 "{at:?} {http2} {error:?}"
             );
             drop(kept);
@@ -457,7 +465,9 @@ fn a_read_that_was_given_up_leaves_the_time_running() {
     });
 }
 
-/// The same over HTTP/1.1, whose driver may be dropped as well.
+/// The same over HTTP/1.1, whose driver may be dropped as well. Keep
+/// this control beside the HTTP/2 case so it uses exactly the same
+/// dual-protocol listeners, body holders and deadlines.
 #[test]
 fn whoever_reads_a_body_over_http1_hears_that_the_time_is_up() {
     everywhere(|at| {
@@ -636,7 +646,7 @@ fn whoever_writes_a_reply_hears_what_has_ended_it() {
                 stream = (end != Ends::Left).then_some(one);
             }
             // On its own thread and ahead of the head it cannot find out.
-            let blind = at.0 == Kind::Threads && !http2 && way == Way::Empty && end == Ends::Left;
+            let blind = at.0 == Kind::WebServer && !http2 && way == Way::Empty && end == Ends::Left;
             if end == Ends::Drain || blind {
                 server.stop();
             }
@@ -696,7 +706,7 @@ fn a_producer_that_was_silent_for_too_long_hears_that() {
     everywhere(|at| {
         for http2 in [false, true] {
             // There it has the thread of the connection, and may take its time.
-            if at.0 == Kind::Threads && !http2 {
+            if at.0 == Kind::WebServer && !http2 {
                 continue;
             }
             let clock = HandClock::new();
@@ -951,7 +961,7 @@ fn whoever_reads_a_body_hears_that_its_reply_was_given_up() {
         assert!(matches!(cause, ResetCause::Peer(ErrorCode::CANCEL)));
         let reader = told.recv_timeout(patience()).unwrap();
         let error = straumr_test_support::joined("body reader", patience(), reader);
-        let BodyError::Io(error) = error else {
+        let BodyError::Receive(straumr_server::ReceiveError::Io(error)) = error else {
             panic!("{error:?}")
         };
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);

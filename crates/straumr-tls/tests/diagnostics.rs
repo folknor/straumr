@@ -126,7 +126,7 @@ fn a_draw_that_fails_is_told_by_the_connection_that_it_is_for() {
         let well = Arc::new(Well::default());
         let source: Arc<dyn EntropySource> = Arc::<Well>::clone(&well);
         let config = ServerConfig::builder(ServerPolicy::public().tls13_only(), identity)
-            .rng(source)
+            .rng(straumr_base::entropy::SharedEntropy::from_arc(source))
             .build()
             .unwrap();
         (well, Connection::server(&config))

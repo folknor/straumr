@@ -166,7 +166,7 @@ fn a_signature_outside_the_policy_names_the_algorithm() {
     let ends = Ends::new();
     let v = ProtocolVersion::TLSv1_2;
     // The server has an RSA key, so that it can sign under both policies.
-    let rsa = crate::test_util::rsa_test_key_a().to_pkcs1_der();
+    let rsa = straumr_test_crypto::rsa_test_key_a().to_pkcs1_der();
     let rsa = straumr_crypto::rsa::RsaPrivateKey::from_pkcs1_der(&rsa).unwrap();
     let leaf = self_signed(&CertSigner::Rsa(&rsa), &validity());
     let server = || server_builder(v, v, vec![leaf.clone()], SigningKey::Rsa(rsa.clone()));
@@ -200,7 +200,7 @@ fn a_client_sends_no_chain_that_the_server_cannot_take() {
     let sha384 = SignaturePolicy::empty()
         .permit(AlgorithmId::EcdsaP256Sha384)
         .permit(AlgorithmId::EcdsaP384Sha384);
-    let key = crate::test_util::p384_key(b"unlisted client");
+    let key = straumr_test_crypto::p384_key(b"unlisted client");
     let public = AnyPublicKey::Ecdsa(key.public_key());
     let leaf = ends.ca.certify(&public, "client.example", 9, &validity());
     let own = self_signed(&CertSigner::Ecdsa(&key), &validity());
@@ -270,8 +270,8 @@ fn a_client_sends_no_chain_that_the_server_cannot_take() {
 fn tls12_shows_a_self_signed_leaf_whatever_it_signed_itself_with() {
     let v = ProtocolVersion::TLSv1_2;
     let ends = Ends::new();
-    let ecdsa = crate::test_util::p384_key(b"self-signed client");
-    let rsa = crate::test_util::rsa_test_key_a().to_pkcs1_der();
+    let ecdsa = straumr_test_crypto::p384_key(b"self-signed client");
+    let rsa = straumr_test_crypto::rsa_test_key_a().to_pkcs1_der();
     let rsa = straumr_crypto::rsa::RsaPrivateKey::from_pkcs1_der(&rsa).unwrap();
     let ec_leaf = self_signed(&CertSigner::Ecdsa(&ecdsa), &validity());
     let rsa_leaf = self_signed(&CertSigner::Rsa(&rsa), &validity());
@@ -319,7 +319,7 @@ fn tls12_shows_a_self_signed_leaf_whatever_it_signed_itself_with() {
 fn tls13_sends_a_fallback_chain_when_the_leaf_can_sign() {
     let v = ProtocolVersion::TLSv1_3;
     let ends = Ends::new();
-    let key = crate::test_util::p384_key(b"fallback");
+    let key = straumr_test_crypto::p384_key(b"fallback");
     let public = AnyPublicKey::Ecdsa(key.public_key());
     let leaf = ends.ca.certify(&public, "client.example", 9, &validity());
     let identity = Identity::new(vec![leaf.clone()], SigningKey::Ecdsa(key.clone())).unwrap();
@@ -347,7 +347,7 @@ fn client_external_signing_with_disjoint_schemes_sends_no_certificate() {
         },
     )
     .unwrap();
-    let key = crate::test_util::p384_key(b"server");
+    let key = straumr_test_crypto::p384_key(b"server");
     let own = self_signed(&CertSigner::Ecdsa(&key), &validity());
     for required in [false, true] {
         let client = unverifying_client(v, v).identity(identity.clone());

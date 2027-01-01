@@ -130,7 +130,7 @@ fn response_builder_rejects_oversize_nonce() {
 #[test]
 fn random_nonce_is_present_and_correct_length() {
     let (issuer, leaf, _) = issuer_and_leaf();
-    let mut rng = crate::test_util::drbg(b"ocsp-nonce", b"n");
+    let mut rng = straumr_test_crypto::drbg(b"ocsp-nonce", b"n");
     let req = OcspRequestBuilder::new(&leaf, &issuer)
         .random_nonce(&mut rng)
         .unwrap()

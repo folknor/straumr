@@ -8,16 +8,16 @@ macro_rules! absent {
             }
             use reserved::*;
             use straumr_server::*;
-            // The callback server always has BodyError.
+            // The callback server always has ReceiveError.
             fn check<T>() {}
-            let _ = check::<BodyError>;
+            let _ = check::<ReceiveError>;
             $(let _ = check::<$name>;)+
         };
     };
 }
 
 #[cfg(not(feature = "web"))]
-absent!(FieldError, Silent, DriverFault);
+absent!(FieldError, Silent, BodyError);
 #[cfg(not(feature = "json"))]
 absent!(JsonPosition);
 #[cfg(not(any(feature = "json", feature = "extract")))]

@@ -51,7 +51,7 @@
 //! A form that is none is a [`BodyError::Content`], and one that is over a
 //! limit [`BodyError::MultipartLimit`]. A reader that has failed says so again, whether that
 //! was in a part or between two, and has let go of the body.
-use super::{Body, Request, media};
+use super::{Body, Request, body::ReadMode, media};
 use crate::tuning::application::{
     DEFAULT_FORM, DEFAULT_PART, DEFAULT_PART_HEADER, DEFAULT_PARTS, FORM_READ, SEARCHED,
 };
@@ -145,32 +145,32 @@ impl Part<'_> {
     /// The next piece, which is never empty, or `None` at the end of the part. It is lent
     /// from the buffer of the reader, until the next call.
     pub async fn data(&mut self) -> Result<Option<&[u8]>, BodyError> {
-        self.form.data().await
+        self.form.data(ReadMode::Async).await
     }
     /// [`data`](Self::data) for a synchronous handler.
     pub fn data_blocking(&mut self) -> Result<Option<&[u8]>, BodyError> {
-        let piece = self.form.wait(async |form| form.piece().await)?;
+        let piece = block_on(self.form.piece(ReadMode::Blocking))?;
         Ok(piece.map(|piece| &self.form.buf[piece]))
     }
     /// All that is still to come of the part, up to this cap and
     /// [`Limits::part`]. More is a [`BodyError::MultipartLimit`], and the end of the form.
     pub async fn collect(self, cap: BodyLimit) -> Result<Vec<u8>, BodyError> {
-        self.form.collect(cap).await
+        self.form.collect(cap, ReadMode::Async).await
     }
     /// [`collect`](Self::collect) for a synchronous handler.
     pub fn collect_blocking(self, cap: BodyLimit) -> Result<Vec<u8>, BodyError> {
-        self.form.wait(async |form| form.collect(cap).await)
+        block_on(self.form.collect(cap, ReadMode::Blocking))
     }
     /// As [`collect`](Self::collect), for text in UTF-8. Anything else is a
     /// [`BodyError::Content`], and the end of the form. Nothing looks at a charset in
     /// the [`raw_content_type`](Self::raw_content_type).
     pub async fn text(self, cap: BodyLimit) -> Result<String, BodyError> {
-        let data = self.form.collect(cap).await?;
+        let data = self.form.collect(cap, ReadMode::Async).await?;
         self.form.text(data)
     }
     /// [`text`](Self::text) for a synchronous handler.
     pub fn text_blocking(self, cap: BodyLimit) -> Result<String, BodyError> {
-        let data = self.form.wait(async |form| form.collect(cap).await)?;
+        let data = block_on(self.form.collect(cap, ReadMode::Blocking))?;
         self.form.text(data)
     }
 }
@@ -403,14 +403,14 @@ impl Multipart {
     /// The next part, or `None` once the whole form has come to a good end. This passes
     /// over whatever is left of the part before.
     pub async fn next(&mut self) -> Result<Option<Part<'_>>, BodyError> {
-        let head = self.open().await?;
+        let head = self.open(ReadMode::Async).await?;
         Ok(self.part(head))
     }
     /// [`next`](Self::next) for a synchronous handler. As with
     /// [`Body::blocking`], never call this or the like of a [`Part`] on the task that
     /// drives a Tokio connection, which supplies the input.
     pub fn next_blocking(&mut self) -> Result<Option<Part<'_>>, BodyError> {
-        let head = self.wait(async |form| form.open().await)?;
+        let head = block_on(self.open(ReadMode::Blocking))?;
         Ok(self.part(head))
     }
     fn part(&mut self, head: Option<Head>) -> Option<Part<'_>> {
@@ -426,18 +426,6 @@ impl Multipart {
             raw_content_type,
         })
     }
-    /// Do it on this thread, which waits for the client itself if the body lets it.
-    fn wait<T>(&mut self, work: impl AsyncFnOnce(&mut Self) -> T) -> T {
-        struct Blocks<'a>(&'a mut Multipart, super::body::ReadMode);
-        impl Drop for Blocks<'_> {
-            fn drop(&mut self) {
-                self.0.body.set_mode(self.1);
-            }
-        }
-        let before = self.body.set_mode(super::body::ReadMode::Blocking);
-        let form = Blocks(self, before);
-        block_on(work(form.0))
-    }
     /// The first failure is the last thing that is read of the form.
     fn settle<T>(&mut self, result: Result<T, BodyError>) -> Result<T, BodyError> {
         if let Err(error) = &result
@@ -450,18 +438,18 @@ impl Multipart {
         }
         result
     }
-    async fn open(&mut self) -> Result<Option<Head>, BodyError> {
-        while self.piece().await?.is_some() {}
-        let head = self.advance().await;
+    async fn open(&mut self, mode: ReadMode) -> Result<Option<Head>, BodyError> {
+        while self.piece(mode).await?.is_some() {}
+        let head = self.advance(mode).await;
         self.settle(head)
     }
-    async fn data(&mut self) -> Result<Option<&[u8]>, BodyError> {
-        let piece = self.piece().await?;
+    async fn data(&mut self, mode: ReadMode) -> Result<Option<&[u8]>, BodyError> {
+        let piece = self.piece(mode).await?;
         Ok(piece.map(|piece| &self.buf[piece]))
     }
-    async fn collect(&mut self, cap: BodyLimit) -> Result<Vec<u8>, BodyError> {
+    async fn collect(&mut self, cap: BodyLimit, mode: ReadMode) -> Result<Vec<u8>, BodyError> {
         let mut data = Vec::new();
-        while let Some(piece) = self.piece().await? {
+        while let Some(piece) = self.piece(mode).await? {
             if piece.len() > room(data.len(), cap.0) {
                 return self.settle(Err(BodyError::MultipartLimit {
                     part: std::num::NonZeroUsize::new(self.parts),
@@ -477,8 +465,8 @@ impl Multipart {
     }
     /// Where in the buffer the next bytes of the open part are, until more is read. They
     /// are not held any more. `None` if no part is open.
-    async fn piece(&mut self) -> Result<Option<Range<usize>>, BodyError> {
-        let piece = self.scan().await;
+    async fn piece(&mut self, mode: ReadMode) -> Result<Option<Range<usize>>, BodyError> {
+        let piece = self.scan(mode).await;
         self.settle(piece)
     }
     /// The bytes that are held.
@@ -491,7 +479,7 @@ impl Multipart {
         self.held.start += n;
         from..self.held.start
     }
-    async fn scan(&mut self) -> Result<Option<Range<usize>>, BodyError> {
+    async fn scan(&mut self, mode: ReadMode) -> Result<Option<Range<usize>>, BodyError> {
         loop {
             let left = match &self.state {
                 State::Data { left } => *left,
@@ -516,11 +504,11 @@ impl Multipart {
                     return Ok(Some(self.pass(n)));
                 }
             }
-            self.fill().await?;
+            self.fill(mode).await?;
         }
     }
     /// From the end of a part, or the start of the form, to the next part.
-    async fn advance(&mut self) -> Result<Option<Head>, BodyError> {
+    async fn advance(&mut self, mode: ReadMode) -> Result<Option<Head>, BodyError> {
         loop {
             let size = self.held.len();
             match &self.state {
@@ -586,10 +574,10 @@ impl Multipart {
                 State::Failed(error) => return Err(error.clone()),
                 State::First | State::Data { .. } => {}
             }
-            self.fill().await?;
+            self.fill(mode).await?;
         }
     }
-    async fn fill(&mut self) -> Result<(), BodyError> {
+    async fn fill(&mut self, mode: ReadMode) -> Result<(), BodyError> {
         let part = if matches!(self.state, State::Headers { .. }) {
             self.parts.saturating_add(1)
         } else {
@@ -625,7 +613,10 @@ impl Multipart {
         if self.buf.len() < end {
             self.buf.resize(end, 0);
         }
-        let n = self.body.read(&mut self.buf[self.held.end..end]).await?;
+        let n = self
+            .body
+            .read(&mut self.buf[self.held.end..end], mode)
+            .await?;
         let total = self.remaining.checked_sub(n as u64);
         self.remaining = total.ok_or(BodyError::MultipartLimit {
             part: std::num::NonZeroUsize::new(part),

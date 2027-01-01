@@ -328,7 +328,7 @@ fn build_chain_with_nc(
     use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
 
     let _ = GeneralName::Dns; // silence unused-import warning if no DNS SAN
-    let mut rng = crate::test_util::drbg(b"nc-chain", b"n");
+    let mut rng = straumr_test_crypto::drbg(b"nc-chain", b"n");
     let root_key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
     let int_key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
     let leaf_key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();

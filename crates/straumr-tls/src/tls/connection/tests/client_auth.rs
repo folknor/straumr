@@ -102,7 +102,7 @@ fn known(version: ProtocolVersion, mode: ClientAuthMode, own: (Vec<u8>, SigningK
 /// RSA client certificates of both forms, and their key. The second one is for PSS with one
 /// digest.
 fn rsa_clients(digest: straumr_crypto::hash::HashId) -> [(Vec<u8>, SigningKey); 2] {
-    let key = crate::test_util::rsa_test_key_b();
+    let key = straumr_test_crypto::rsa_test_key_b();
     let name = DistinguishedName::common_name("mtls-rsa-client");
     [CertSigner::Rsa(&key), CertSigner::RsaPss(&key, digest)].map(|signer| {
         let role = crate::x509::DeclaredRole::EndEntity;
@@ -347,8 +347,8 @@ fn client_honours_certificate_request_signature_algorithms() {
         client.feed(&server.pop()).unwrap();
         if let Some(request) = client.signature_request() {
             assert_eq!(Some(request.scheme), expected);
-            let key = SigningKey::Rsa(crate::test_util::rsa_test_key_b());
-            let mut rng = crate::test_util::drbg(b"cr-rsa", b"nonce");
+            let key = SigningKey::Rsa(straumr_test_crypto::rsa_test_key_b());
+            let mut rng = straumr_test_crypto::drbg(b"cr-rsa", b"nonce");
             let signature = key.sign(V13, request.scheme, &request.message, Some(&mut rng));
             client.provide_signature(signature.unwrap()).unwrap();
         }
@@ -424,7 +424,7 @@ pub(super) fn shown(
 /// it is also its own trust anchor.)
 fn refuses_an_expired_client(version: ProtocolVersion) {
     use crate::x509::{Time, Validity};
-    let key = crate::test_util::p384_key(b"expired-client");
+    let key = straumr_test_crypto::p384_key(b"expired-client");
     let over = Validity::new(
         Time::utc(2020, 1, 1, 0, 0, 0),
         Time::utc(2020, 12, 31, 23, 59, 59),

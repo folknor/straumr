@@ -34,7 +34,7 @@ pub(crate) fn dns(name: &str) -> GeneralName {
 }
 
 pub(crate) fn ec_signer_key() -> EcdsaPrivateKey {
-    let mut rng = crate::test_util::drbg(b"csr-test", b"nonce");
+    let mut rng = straumr_test_crypto::drbg(b"csr-test", b"nonce");
     EcdsaPrivateKey::try_generate(straumr_crypto::ec::CurveId::P256, &mut rng).unwrap()
 }
 
@@ -222,7 +222,7 @@ fn csr_requested_extensions_are_capped() {
                 &signer,
                 &name,
                 &exts,
-                &mut crate::test_util::drbg(b"csr", b"sign"),
+                &mut straumr_test_crypto::drbg(b"csr", b"sign"),
             )
             .unwrap(),
         );
@@ -297,7 +297,7 @@ fn csr_rejects_duplicate_requested_extension() {
             &signer,
             &name,
             &exts,
-            &mut crate::test_util::drbg(b"csr", b"sign"),
+            &mut straumr_test_crypto::drbg(b"csr", b"sign"),
         )
         .unwrap();
         assert_eq!(
@@ -517,7 +517,7 @@ fn a_request_with_unsupported_pss_defaults_preserves_the_cause() {
         ]
         .concat(),
     );
-    let rsa = crate::test_util::rsa_test_key_a();
+    let rsa = straumr_test_crypto::rsa_test_key_a();
     let key = encode_sequence(
         &[
             algorithm,

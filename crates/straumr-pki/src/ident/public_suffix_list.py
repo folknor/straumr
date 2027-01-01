@@ -9,7 +9,7 @@ those operators serve their own subdomains, and browsers accept it.
 Use a local publicsuffix/list repository. Review the three unique counts
 (exact, wildcard, exception) and the commit date independently before updating:
 
-    python3 -I crates/straumr-pki/src/pki/public_suffix_list.py \
+    python3 -I crates/straumr-pki/src/ident/public_suffix_list.py \
         --repository PATH --revision REVISION --date YYYY-MM-DD \
         --counts EXACT WILDCARD EXCEPTION public_suffix_list.dat
 

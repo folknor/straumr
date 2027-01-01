@@ -6,7 +6,7 @@ mod policy;
 mod request;
 mod upgrade;
 
-pub use error::{RequestRefusal, write_refusal};
+pub use error::{RefusalHead, RequestRefusal};
 pub use opening::{Accepted, Negotiated, Requested, ServerOpening};
 pub use policy::{AcceptPolicy, Decision, Endpoint, OriginPolicy, ResponseFields};
 pub use request::ServerHandshake;

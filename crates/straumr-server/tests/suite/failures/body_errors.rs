@@ -14,9 +14,9 @@ fn formats(seen: mpsc::Sender<Seen>) -> App {
         async move {
             let reply = next.run(req).await;
             if reply.response().status() != 200 {
-                let error = reply.error().map(io::Error::kind);
+                let error = reply.outcome().failure().map(io::Error::kind);
                 let status = reply.response().status().as_u16();
-                seen.send((status, reply.upload_failure().cloned(), error))
+                seen.send((status, reply.outcome().upload.cloned(), error))
                     .unwrap();
             }
             reply
@@ -119,15 +119,23 @@ fn sized(path: &str, body: &str) -> Vec<u8> {
 
 #[test]
 fn returned_body_errors_keep_their_status_through_io() {
-    for (error, status) in [(BodyError::TooLarge, 413), (BodyError::Unavailable, 500)] {
+    for (error, status) in [
+        (
+            BodyError::Receive(straumr_server::ReceiveError::TooLarge),
+            413,
+        ),
+        (BodyError::Unavailable, 500),
+    ] {
         let wrapped = io::Error::from(error.clone());
         for reply in [Reply::from(error), Reply::from(wrapped)] {
             assert_eq!(reply.response().status(), status);
             assert_eq!(
-                BodyError::of(reply.error().unwrap()).unwrap().status(),
+                BodyError::of(reply.outcome().failure().unwrap())
+                    .unwrap()
+                    .status(),
                 status
             );
-            assert!(reply.refusal().is_none());
+            assert!(reply.outcome().refusal().is_none());
         }
     }
     // That there was no room is no error of the body.
@@ -137,8 +145,11 @@ fn returned_body_errors_keep_their_status_through_io() {
         Reply::from(io::Error::from(thread)),
     ] {
         assert_eq!(reply.response().status(), 503);
-        assert!(matches!(reply.refusal(), Some(web::Refusal::Upload(_))));
-        assert!(reply.error().is_none());
+        assert!(matches!(
+            reply.outcome().refusal(),
+            Some(web::Refusal::Upload(_))
+        ));
+        assert!(reply.outcome().failure().is_none());
     }
 }
 
@@ -160,7 +171,8 @@ fn a_body_gives_the_status_that_says_whose_fault_it_was() {
         "/form",
         "/sync-form",
     ];
-    for tokio in [false, true] {
+    for &driver in crate::drivers::WebListener::ALL {
+        let tokio = driver == crate::drivers::WebListener::TokioServer;
         for path in paths {
             let run = |wire: Vec<u8>, stay: bool| {
                 let (tx, seen) = mpsc::channel();
@@ -222,7 +234,7 @@ fn a_body_gives_the_status_that_says_whose_fault_it_was() {
             let (out, seen, causes, _) = run(post(path, chunked, "Z\r\n"), false);
             assert_eq!((status(&out), kept(&out)), (400, false), "{at}: {out}");
             assert!(
-                matches!(seen, Some((400, Some(BodyError::Peer(peer)), _)) if !matches!(peer, straumr_server::HttpRule::OverLimit(_))),
+                matches!(seen, Some((400, Some(BodyError::Receive(straumr_server::ReceiveError::Peer(peer))), _)) if !matches!(peer, straumr_server::HttpRule::OverLimit(_))),
                 "{at}"
             );
             let malformed = |cause| matches!(cause, FailureCause::Peer(peer) if !matches!(peer, straumr_server::HttpRule::OverLimit(_)));
@@ -246,7 +258,8 @@ fn a_body_gives_the_status_that_says_whose_fault_it_was() {
             let head = post(path, "Content-Length: 9999", "");
             let (out, seen, causes, _) = run(head[..head.len() - GET.len()].to_vec(), true);
             assert_eq!((status(&out), kept(&out)), (408, false), "{at}: {out}");
-            let progress = BodyError::Timeout(UploadLimit::Progress);
+            let progress =
+                BodyError::Receive(straumr_server::ReceiveError::Timeout(UploadLimit::Progress));
             let (seen, upload, _) = seen.unwrap();
             assert_eq!(seen, 408, "{at}");
             assert_eq!(upload.unwrap().to_string(), progress.to_string(), "{at}");

@@ -6,7 +6,7 @@
 //! whether to respond or allow the driver to collect the body.
 //!
 //! ```no_run
-//! use straumr_server::{BodyError, Response, blocking::{Config, Decision, Server}};
+//! use straumr_server::{ReceiveError, Response, blocking::{Config, Decision, Server}};
 //!
 //! let server = Server::bind("127.0.0.1:8080", Config::default())?;
 //! server.serve(|head| {
@@ -19,9 +19,9 @@
 //!     if head.content_length().is_none() {
 //!         return Decision::Respond(Response::new(straumr_server::FinalStatus::LENGTH_REQUIRED));
 //!     }
-//!     Decision::ReadBody(|body: Result<Vec<u8>, BodyError>| match body {
+//!     Decision::ReadBody(|body: Result<Vec<u8>, ReceiveError>| match body {
 //!         Ok(bytes) => Response::new(straumr_server::FinalStatus::OK).body(bytes),
-//!         Err(error) => Response::new(error.status()),
+//!         Err(error) => error.response(),
 //!     })
 //! })?;
 //! # Ok::<(), std::io::Error>(())
@@ -109,18 +109,26 @@ pub use events::{
     ServerStats, Streak, WaitsFor,
 };
 pub use exchange::{BLOCK, HandoffRefused, HeadErrors};
+pub use failure::DriverFault;
 #[cfg(feature = "h2")]
 pub use failure::Http2Error;
-pub use failure::{
-    BodyError, Cancelled, ConnectionError, FailureCause, ListenerError, ListenerOperation, Phase,
-    UploadLimit,
-};
 #[cfg(feature = "web")]
-pub use failure::{DriverFault, Silent};
+pub use failure::{BodyError, Silent};
+pub use failure::{
+    Cancelled, ConnectionError, FailureCause, ListenerError, ListenerOperation, Phase,
+    ReceiveError, UploadLimit,
+};
+pub use tuning::PROGRESS_BYTES;
+#[cfg(all(unix, feature = "web"))]
+mod local;
+#[cfg(all(unix, feature = "web"))]
+pub use local::UnixBindError;
 pub use straumr_base::StreamId;
 pub use straumr_base::ids::ConnectionId;
 mod setting;
 pub use setting::InvalidSetting;
+#[cfg(feature = "web")]
+pub use setting::{UpgradeKind, Upgrades};
 mod stop;
 pub use stop::{StopSource, StopToken, Stopped};
 /// The HTTP/2 engine, for the limits of [`web::Http2`] and the reasons in an

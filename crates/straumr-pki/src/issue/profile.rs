@@ -1,7 +1,7 @@
 //! What is granted to a subject, and the rules that decide whether this issuer may grant it.
 use super::{IssueError, Issuer};
 use crate::pki::name_constraints::permits_grant;
-use crate::pki::profile::CaRole;
+use crate::pki::profile::CertRole;
 use crate::x509::cert::{Issuance, SigningWindow};
 use crate::x509::extension::{self, check_extensions, parse_basic_constraints, parse_key_usage};
 use crate::x509::fault::{ExtensionsField, NameField};
@@ -120,7 +120,7 @@ impl Profile<'_> {
                 {
                     return Err(IssueError::Usage);
                 }
-                let server = !ca && CaRole::Leaf.permits_eku(eku, &KeyPurpose::SERVER_AUTH);
+                let server = !ca && CertRole::Leaf.permits_eku(eku, &KeyPurpose::SERVER_AUTH);
                 if let Some(nc) = a.certificate().name_constraints()
                     && !permits_grant(&subject, san, server, &nc)
                 {

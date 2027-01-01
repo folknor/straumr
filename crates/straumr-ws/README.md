@@ -193,6 +193,14 @@ The heads of the opening handshake are limited to 16 KiB on a server and to 64 K
 `accept_until`, and `ClientOptions::try_with_max_response_head` for the second.
 Raise the second if a server refuses with a very large page of headers.
 
+When writing an opening into your own vector, handle the result before sending it.
+A failure leaves the vector unchanged. `HeadError` distinguishes invalid settings
+from allocation failure. The plain `Decision::write_response` can fail only for
+allocation. A refusal needs no heap storage. Send `refused.head().as_slice()` or
+use `RefusalHead::new(status, retry_after_seconds)` for a status of your own.
+Building settings and constructing a structured HTTP response can still allocate
+in the ordinary way.
+
 ## Guides
 
 - [Timeouts and errors](https://github.com/folknor/straumr/blob/main/docs/timeouts-and-errors.md):

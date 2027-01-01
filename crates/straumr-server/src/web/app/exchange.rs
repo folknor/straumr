@@ -2,7 +2,7 @@
 use super::App;
 use crate::{
     ConnectionError,
-    streaming::{Config, drive::memory},
+    streaming::{Config, memory},
 };
 impl App {
     /// Exercise the entire HTTP path in memory. Use only with finite replies:

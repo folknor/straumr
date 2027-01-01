@@ -263,7 +263,7 @@ impl Identity {
         match self.0.load(Ordering::Relaxed) {
             0 => {
                 // A panic hook could itself ask for a lock identity.
-                let id = LAST.try_issue().unwrap_or_else(|| std::process::abort());
+                let id = LAST.issue_or_abort();
                 self.settle(LockId(id.get()))
             }
             number => LockId(number),

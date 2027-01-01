@@ -24,7 +24,7 @@ fn party(name: &str, curve: CurveId) -> Party {
 }
 
 fn named(name: &str, seed: &str, curve: CurveId) -> Party {
-    let mut rng = crate::test_util::drbg(seed.as_bytes(), b"n");
+    let mut rng = straumr_test_crypto::drbg(seed.as_bytes(), b"n");
     Party {
         name: Name::common_name(name),
         key: EcdsaPrivateKey::try_generate(curve, &mut rng).unwrap(),

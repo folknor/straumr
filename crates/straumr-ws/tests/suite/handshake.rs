@@ -19,7 +19,7 @@ fn entropy_failure_is_reported_at_construction() {
     let cause = EntropyError::Os(42);
     let fail = entropy_source(move |_| Err(cause));
     assert!(matches!(
-        ClientHandshake::try_with_entropy(std::sync::Arc::clone(&fail)),
+        ClientHandshake::try_with_entropy(fail.clone()),
         Err(error) if error == cause
     ));
     assert!(matches!(
@@ -93,10 +93,12 @@ fn request_budget_excludes_prefix_and_rolls_back_on_overflow() {
                 straumr_ws::Destination::new("a", &(path + "x")).unwrap(),
                 &mut out
             ),
-            Err(ConfigError::RequestTooLarge {
-                bytes: most + 1,
-                limit: most
-            })
+            Err(straumr_ws::HeadError::Config(
+                ConfigError::RequestTooLarge {
+                    bytes: most + 1,
+                    limit: most
+                }
+            ))
         );
         assert_eq!(out, [42]);
     }
@@ -209,7 +211,8 @@ fn test_from_head_rfc6455_request_accepted() {
         .unwrap()
         .check(&hs)
         .unwrap()
-        .write_response(&mut response);
+        .write_response(&mut response)
+        .unwrap();
     assert_eq!(
         response,
         b"HTTP/1.1 101 Switching Protocols\r\nconnection: upgrade\r\nupgrade: websocket\r\n\
@@ -390,31 +393,28 @@ fn test_head_over_budget_refused_431() {
 
 #[test]
 fn test_refusal_each_status_written() {
-    let mut out = Vec::new();
-    RequestRefusal::UnsupportedVersion.write_response(&mut out);
+    let head = RequestRefusal::UnsupportedVersion.head();
+    let out = head.as_slice();
     assert_eq!(
         out,
         b"HTTP/1.1 426 Upgrade Required\r\ncontent-length: 0\r\nconnection: close\r\n\
 connection: upgrade\r\nupgrade: websocket\r\nsec-websocket-version: 13\r\n\r\n"
     );
-    let mut explicit = Vec::new();
-    straumr_ws::write_refusal(
-        RequestRefusal::UnsupportedVersion.status(),
-        None,
-        &mut explicit,
-    );
-    assert_eq!(explicit, out);
-    out.clear();
-    RequestRefusal::InvalidKey.write_response(&mut out);
+    let explicit = straumr_ws::RefusalHead::new(RequestRefusal::UnsupportedVersion.status(), None);
+    assert_eq!(explicit.as_slice(), out);
+    let head = RequestRefusal::InvalidKey.head();
+    let out = head.as_slice();
     assert_eq!(
         out,
         b"HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
     );
-    out.clear();
-    ServerHandshake::from_head(&vec![b'a'; ServerOpening::DEFAULT_MAX_REQUEST_HEAD])
+    let head = ServerHandshake::from_head(&vec![b'a'; ServerOpening::DEFAULT_MAX_REQUEST_HEAD])
         .unwrap_err()
-        .write_response(&mut out);
-    assert!(out.starts_with(b"HTTP/1.1 431 Request Header Fields Too Large\r\n"));
+        .head();
+    assert!(
+        head.as_slice()
+            .starts_with(b"HTTP/1.1 431 Request Header Fields Too Large\r\n")
+    );
 }
 
 #[test]
@@ -449,15 +449,13 @@ fn test_client_handshake_raw_heads_round_trip() {
         .unwrap()
         .check(&server)
         .unwrap()
-        .write_response(&mut response);
+        .write_response(&mut response)
+        .unwrap();
     response.extend_from_slice(&[0x81, 0x00]); // first frame right behind
     let (answer, head_len) = client.verify_head(&response).unwrap().unwrap();
-    assert_eq!(
-        answer,
-        straumr_ws::OpeningResponse::Opened {
-            protocol: Some("superchat")
-        }
-    );
+    assert!(matches!(answer, straumr_ws::OpeningResponse::Opened {
+        protocol: Some(p)
+    } if &*p == "superchat" && !format!("{p:?}").contains("superchat")));
     assert_eq!(&response[head_len..], [0x81, 0x00]);
     for cut in 0..head_len {
         assert_eq!(client.verify_head(&response[..cut]), Ok(None));
@@ -567,7 +565,7 @@ proptest! {
         client.write_request(straumr_ws::Destination::new("h", "/").unwrap(), &mut request).unwrap();
         let (server, _) = ServerHandshake::from_head(&request).unwrap().unwrap();
         let mut response = Vec::new();
-        AcceptPolicy::new().check(&server).unwrap().write_response(&mut response);
+        AcceptPolicy::new().check(&server).unwrap().write_response(&mut response).unwrap();
         prop_assert_eq!(
             client.verify_head(&response),
             Ok(Some((straumr_ws::OpeningResponse::Opened {protocol: None}, response.len())))
@@ -896,10 +894,10 @@ fn test_extra_headers_reserved_and_bad_values_refused() {
     let decision = AcceptPolicy::new().check(&server).unwrap();
     assert_eq!(
         decision.write_response_with(&[("Sec-WebSocket-Accept", b"x")], &mut out),
-        Err(ConfigError::Header {
+        Err(straumr_ws::HeadError::Config(ConfigError::Header {
             index: 0,
             fault: HeaderFault::Handshake
-        })
+        }))
     );
     assert!(out.is_empty());
     decision

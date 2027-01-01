@@ -2,9 +2,6 @@
 //! certificates they give each other, and an in-memory handshake.
 pub use straumr_test_tls::validity;
 
-#[path = "../../../straumr-crypto/src/fixture_drbg.rs"]
-mod fixture_drbg;
-use fixture_drbg::FixtureDrbg;
 use straumr_crypto::{
     ec::{CurveId, EcdsaPrivateKey},
     hash::{Sha256, sha256},
@@ -14,6 +11,7 @@ use straumr_pki::{
     RootCertStore,
     x509::{CertSigner, DistinguishedName, Time},
 };
+use straumr_test_crypto::FixtureDrbg;
 use straumr_tls::tls::{
     ClientAuth, ClientConfig, ClientPolicy, ClientTargetBuilder, Connection, Error, Identity,
     RootTrust, ServerConfig, ServerConfigBuilder, ServerPolicy, SigningKey,

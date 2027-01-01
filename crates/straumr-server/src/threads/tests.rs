@@ -1,5 +1,6 @@
 use super::*;
 use std::cell::Cell;
+use std::sync::atomic::AtomicU64;
 #[cfg(test)]
 use std::time::Duration;
 use straumr_base::time::Timeout;

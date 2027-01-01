@@ -26,7 +26,7 @@ Left out, on purpose:
   proven-infallible internals are written with what they forbid. The exception is
   what a peer talks to: `crates/straumr-tls/src/lib.rs` denies `unwrap_used`, `expect_used`,
   `panic`, `unreachable`, `todo` and `unimplemented` for its modules `tls` and `stream`,
-  `crates/straumr-pki/src/lib.rs` for its modules `pki`, `x509` and `signature_registry`,
+  `crates/straumr-pki/src/lib.rs` for its modules `ident`, `pki`, `x509` and `signature_registry`,
   and `crates/straumr-server/src/{web,streaming}.rs` and `crates/straumr-server/src/blocking/{park,outbox}.rs` for the
   application, the streaming connections and what parked ones rest on. All these modules deny the six lints
   when built for tests too. `keep-lints-in-test-builds` checks for conditional lint attributes that would
@@ -36,6 +36,9 @@ Left out, on purpose:
   overflow or an `assert!`, nor what the functions of other modules and crates do.
 - `print_stdout` and `print_stderr`: event logging goes through the optional
   adapter in `straumr-diagnostics`, which `diagnostic-facade-owner` guards.
+
+Test macros go on their own `#[cfg(test)]` `extern crate` item.
+`test-macro-imports` rejects a test-conditional `macro_use` inside `cfg_attr`.
 
 The workspace check reads Cargo metadata for all targets, including optional dependencies.
 It also follows production feature forwards for each published crate
@@ -490,6 +493,11 @@ packages) list every package and feature.
 
 The `fixtures` script compares the test data of `straumr-crypto`, `straumr-pki` and `straumr-tls` with their
 lists of SHA-256 sums, and checks that some test of the same crate names each file.
+For shared PEM files the reader in crypto spells out `straumr_test_support::pem::NAME`.
+`test-pem-owner` keeps the paths in that module. The keys, deterministic streams and PSS
+fixtures that other crates use come from `straumr-test-crypto`. `crypto-source-owner`
+guards against compiling crypto source files again by path. Crypto unit tests keep their own
+private helpers so their keys and traits belong to the build under test.
 For both ML-DSA binaries it also checks the digest in the Rust tests against the
 checkout's list by filename. This keeps the expected digest independent of
 `STRAUMR_TEST_ROOT` even when the package omits the list. Whether the vectors are those of the

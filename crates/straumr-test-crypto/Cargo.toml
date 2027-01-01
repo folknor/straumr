@@ -1,0 +1,15 @@
+[package]
+name = "straumr-test-crypto"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+straumr-crypto.workspace = true
+# Bench instruments must also be able to use the fixtures without an observer.
+straumr-test-support-unobserved.workspace = true
+
+[lints]
+workspace = true

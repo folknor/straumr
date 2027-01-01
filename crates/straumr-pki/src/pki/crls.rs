@@ -133,12 +133,12 @@ impl StapledCrl {
     }
 
     /// A server must be able to vouch for unlisted serials as well.
-    pub fn check_for_server(der: &[u8]) -> Result<(), crate::ConfigError> {
-        use crate::ConfigError;
-        let Self(list) = Self::from_der(der).map_err(ConfigError::StapledCrl)?;
-        match list.admission.map_err(ConfigError::StapledCrl)? {
+    pub fn check_for_server(der: &[u8]) -> Result<(), crate::StapledCrlError> {
+        use crate::StapledCrlError;
+        let Self(list) = Self::from_der(der).map_err(StapledCrlError::Invalid)?;
+        match list.admission.map_err(StapledCrlError::Invalid)? {
             Expiry::Until(_) => Ok(()),
-            Expiry::RevokesOnly => Err(ConfigError::StapledCrlUndated),
+            Expiry::RevokesOnly => Err(StapledCrlError::Undated),
         }
     }
 }
@@ -523,7 +523,7 @@ mod tests {
 
     #[test]
     fn add_der_and_lookup_by_issuer() {
-        let key = crate::test_util::rsa_test_key_a();
+        let key = straumr_test_crypto::rsa_test_key_a();
         let dn = DistinguishedName::common_name("crl-store-test");
         let mut b = CrlFixture::new(
             &dn,
@@ -653,7 +653,7 @@ mod tests {
     /// and not at all if it is one of them.
     #[test]
     fn a_staple_counts_beside_the_configured_lists() {
-        let key = crate::test_util::rsa_test_key_a();
+        let key = straumr_test_crypto::rsa_test_key_a();
         let list = |issuer: &DistinguishedName, year| {
             let (from, to) = (
                 Time::utc(2026, 1, 1, 0, 0, 0),
@@ -742,7 +742,7 @@ mod tests {
     #[test]
     fn lookup_does_not_depend_on_the_spelling_of_a_name() {
         use straumr_crypto::der::{encode_oid, encode_sequence, encode_string, encode_tlv, tag};
-        let key = crate::test_util::rsa_test_key_a();
+        let key = straumr_test_crypto::rsa_test_key_a();
         let dn = DistinguishedName::common_name("crl-store-test");
         let crl = CrlFixture::new(
             &dn,
@@ -781,7 +781,7 @@ mod tests {
     fn unreadable_parameters_are_refused_before_the_store_changes() {
         let at = Time::utc(2026, 1, 1, 0, 0, 0);
         let name = DistinguishedName::common_name("parameters");
-        let key = crate::test_util::rsa_test_key_a();
+        let key = straumr_test_crypto::rsa_test_key_a();
         let signer = CertSigner::Rsa(&key);
         let list = CrlFixture::new(&name, 1.into(), at, at)
             .unwrap()
@@ -818,7 +818,7 @@ mod tests {
         let name = DistinguishedName::common_name("budget");
         let mut list = CrlFixture::new(&name, 1.into(), at, at).unwrap();
         list.revoke(1u64.into(), at, None);
-        let key = crate::test_util::rsa_test_key_a();
+        let key = straumr_test_crypto::rsa_test_key_a();
         let crl = list.sign(&CertSigner::Rsa(&key)).unwrap();
         let der = crl.to_der();
         let pem = crl.to_pem();

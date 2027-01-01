@@ -20,7 +20,7 @@ fn a_key_of_another_kind_is_refused_by_the_verification() {
         &[],
     )
     .unwrap();
-    let other = AnyPublicKey::Ecdsa(crate::test_util::p384_key(b"namesake").public_key());
+    let other = AnyPublicKey::Ecdsa(straumr_test_crypto::p384_key(b"namesake").public_key());
     let x25519 = straumr_crypto::ec::X25519PublicKey::from_bytes([9; 32]);
     let modern = SignaturePolicy::modern();
 
@@ -140,13 +140,13 @@ fn excluded_curves_are_no_keys_for_any_use() {
 #[test]
 fn legacy_sha1_chain_only_under_opt_in() {
     use crate::issue::fixtures::build_tbs_raw;
-    use crate::test_util::rsa_test_key_a;
     use crate::x509::Certificate;
     use straumr_crypto::der::algorithm_identifier;
     use straumr_crypto::der::{encode_bit_string, encode_sequence};
     use straumr_crypto::hash::Sha1;
     use straumr_crypto::keys::AnyPublicKey;
     use straumr_crypto::rsa::Pkcs1Digest;
+    use straumr_test_crypto::rsa_test_key_a;
 
     // Build a fully-consistent SHA-1-RSA self-signed cert: inner and
     // outer signature AlgorithmIdentifiers are BOTH `sha1WithRSAEncryption`
@@ -230,13 +230,13 @@ fn legacy_sha1_chain_only_under_opt_in() {
 #[test]
 fn rejects_inner_outer_algid_mismatch() {
     use crate::issue::fixtures::build_tbs_raw;
-    use crate::test_util::rsa_test_key_a;
     use crate::x509::Certificate;
     use straumr_crypto::der::algorithm_identifier;
     use straumr_crypto::der::{encode_bit_string, encode_sequence};
     use straumr_crypto::hash::Sha1;
     use straumr_crypto::keys::AnyPublicKey;
     use straumr_crypto::rsa::Pkcs1Digest;
+    use straumr_test_crypto::rsa_test_key_a;
     assert_eq!(Sha1::DIGEST_INFO_PREFIX.len(), 15);
     let key = rsa_test_key_a();
     let subj = DistinguishedName::common_name("mismatch.example");
@@ -366,7 +366,7 @@ fn rsa_encryption_ca_issuing_pss_sha384_chain_validates() {
 
     let ca_key = rsa_test_key_a();
     let int_key = rsa_test_key_b();
-    let mut rng = crate::test_util::drbg(b"pss-rsae-chain", b"n");
+    let mut rng = straumr_test_crypto::drbg(b"pss-rsae-chain", b"n");
     let leaf_key = straumr_crypto::ec::EcdsaPrivateKey::try_generate(
         straumr_crypto::ec::CurveId::P256,
         &mut rng,
@@ -475,7 +475,7 @@ fn pss_restricted_ca_chain_validates_under_modern_policy() {
 
     let ca_key = rsa_test_key_a();
     let int_key = rsa_test_key_b();
-    let mut rng = crate::test_util::drbg(b"pss-ca-chain", b"n");
+    let mut rng = straumr_test_crypto::drbg(b"pss-ca-chain", b"n");
     let leaf_key = straumr_crypto::ec::EcdsaPrivateKey::try_generate(
         straumr_crypto::ec::CurveId::P256,
         &mut rng,

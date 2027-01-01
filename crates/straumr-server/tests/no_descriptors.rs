@@ -126,8 +126,8 @@ fn exercise() {
     let small = blocking::Server::from_listener(small, blocking::Config::default()).unwrap();
     let small = small.with_events(other);
     without_descriptors(|| {
-        use straumr_server::{BodyError, Response, blocking::Decision};
-        type Answer = Decision<fn(Result<Vec<u8>, BodyError>) -> Response>;
+        use straumr_server::{ReceiveError, Response, blocking::Decision};
+        type Answer = Decision<fn(Result<Vec<u8>, ReceiveError>) -> Response>;
         web.serve().unwrap_err();
         let served = small.serve(|_| -> Answer { unreachable!("nobody is served") });
         served.unwrap_err();
@@ -142,7 +142,7 @@ fn exercise() {
 /// What the socket and an answer would wake it by is a descriptor too.
 fn a_handler_finds_that_its_client_has_left() {
     use std::io::Write;
-    use straumr_server::{BodyError, Cancelled, blocking::*};
+    use straumr_server::{Cancelled, ReceiveError, blocking::*};
     let clock = straumr_test_support::HandClock::new();
     let mut config = Config {
         ..Config::default()
@@ -157,7 +157,7 @@ fn a_handler_finds_that_its_client_has_left() {
             straumr_server::blocking::Monitoring::Disconnect(Default::default()),
             move |_, _| {
                 let (enter, tell) = (enter.clone(), tell.clone());
-                Decision::ReadBody(move |_: Result<Vec<u8>, BodyError>, ctx: &Context<'_>| {
+                Decision::ReadBody(move |_: Result<Vec<u8>, ReceiveError>, ctx: &Context<'_>| {
                     let (reply, replied) = reply_channel::<()>();
                     enter.send(reply).unwrap();
                     let waited = ctx.wait(&replied, ctx.now() + support::BEYOND);

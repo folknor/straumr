@@ -11,6 +11,27 @@ compiler comes first. After that each crate has what replaces what, and what els
 
 ### Behaviour to look at first
 
+- A root load that reports an operating system resource shortage now gives a
+  local TLS failure. A failed TLS wait or earlier driver panic on a known TLS
+  stream also counts as local during HTTP and WebSocket opening exchanges.
+  HTTP does not replay the affected request for either failure.
+- Web routes answer QUERY with 400 for a missing, empty or repeated Content-Type.
+  Handlers still check the declared type against the content.
+
+- Owned entropy sources are `straumr_base::entropy::SharedEntropy` across
+  the family. Use `new`, `from_arc` or `entropy_source`. Clones share a
+  generator and contain a panic from its final drop.
+- `straumr_pki::registry_suffix` returns `RegistrySuffix`. Use `as_str()`
+  for the suffix alone. WPAD uses the list whenever PKI has it.
+  `StapledCrl::check_for_server` returns `StapledCrlError`.
+- `straumr_proxy::Resolver::settings` distinguishes `SettingsSnapshot::Unused`,
+  `Absent` and `Present`.
+- `straumr_ws::Subprotocol` replaces `SelectedProtocol`. `OpeningResponse`
+  owns its selection and has no lifetime parameter. Use `as_deref()` on
+  the optional protocol to inspect its text.
+- Callback servers can use `ReceiveError::response()` for the complete reply.
+  Web handlers can inspect `Reply::handler_error()` as a `web::HandlerError`.
+
 **HTTP/2**
 
 - **straumr-server**: **The feature `web` no longer brings HTTP/2. Turn on the new feature `h2`, or your server speaks only HTTP/1.1.** In 0.0.2
@@ -397,7 +418,7 @@ These have changed as well:
 |---|---|
 | `Use::Handshake` | `Use::Proof` |
 | `CertificatePolicy` failing with a `tls::Error` | With a `straumr_pki::CertificateError`, which has a `classification()` in place of `alert()`. It becomes a `tls::CertificateError` with `into()` |
-| `CertificatePolicy::with_issuer_policy` and `with_signature_policy` returning the policy | They return a `Result`, with a `straumr_pki::ConfigError` for a rule on P-256 issuers that the signatures contradict |
+| `CertificatePolicy::with_issuer_policy` and `with_signature_policy` returning the policy | They return a `Result`, with a `straumr_pki::IssuerConflict` for a rule on P-256 issuers that the signatures contradict |
 | `ReferenceName::parse` as an `Option` | A `Result` |
 | `Certificate::issue*`, `prepare*`, `self_signed*` | `issue::Issuer` and `issue::Profile`, with `Profile::from_request` for a request |
 | `CrlBuilder`, `OcspResponseBuilder` | `Issuer::crl`, `Issuer::ocsp` |
@@ -623,9 +644,17 @@ These have changed as well:
 
 - A build without `web` no longer has `router`. If you use a `Router` with the callback server, turn `web` on.
 - `ContentError` and `Format` need one of `json`, `form`, `multipart` or `extract`, and each of their variants the feature that it is for.
-  `line()` and `position()` need `json`. `BodyError` and `InvalidSetting` have only those variants that the features of your build can produce: `BodyError::Unavailable`,
-  `NoThread` and `UnsupportedCoding` need `web`, `UnsupportedType` one of `json`, `form` or `multipart`, and
-  `InvalidSetting::RequestTimeoutWithoutTokio` needs `web` and `tokio`. With the callback server alone, remove their arms from a `match`.
+  `line()` and `position()` need `json`. Callback reads now return `ReceiveError`.
+  `BodyError` needs `web` and wraps receive failures in `BodyError::Receive`.
+- Inspect `Reply::outcome()` for the original decision, upload failure, later refusal
+  and response failure. A handler failure can survive all three.
+- Declare required handoffs with `Routes::require_upgrade`. Unsupported declarations
+  fail setup with `InvalidSetting::UnsupportedUpgrade`.
+- Pass `h2::conn::ResetBudget` and `ControlBudget` to the corresponding `Http2`
+  setters. Setting a reset budget fixes its burst even if the stream limit changes.
+  Upload yielding is now internal. `PROGRESS_BYTES` is the deadline unit.
+- Match `FileError::step` on `FileStep::CloneRoot` or `FileStep::Component`.
+  Only a component has an index, operation and representation.
 
 | Before | Now |
 |---|---|
@@ -657,7 +686,7 @@ These have changed as well:
 | `files::Asset::etag` as text | A `StrongTag` of straumr-http-core, as in `StrongTag::parse(b"\"v1\"")`, also in a constant. An `Asset` is no longer `Copy` |
 | `conditional::Selected::tag` as an `EntityTag` | A reference to one |
 | `Part::data()` as a `Vec` | A `&[u8]` |
-| `FailureCause::Malformed`, `OverLimit`, and the same of `BodyError` | `Peer`, with the `HttpRule` |
+| `FailureCause::Malformed`, `OverLimit`, and the same of `BodyError` | `FailureCause::Peer` and `ReceiveError::Peer` with the `HttpRule` |
 | `ContentError` as a struct | An enum by format, with the `position()` in JSON |
 | `forwarded::client_ip(..)` | `forwarded::Policy::new(field, max_hops, trust_peer, trust_ip)` and `resolve(&req.head(), req.info().connection.peer)`. Match `ClientAddress::Transport` or `Header` |
 | `RouteError` with a text | `RouteProblem` |
@@ -689,6 +718,14 @@ These have changed as well:
 - An application error that only looks like a cancellation of the server is reported as the application's. A request that a panic elsewhere cuts off is reported.
 
 ### straumr-ws
+
+- `ClientHandshake::write_request`, `Decision::write_response_with` and
+  `Decision::write_bounded` return `HeadError` on failure. Match `Config` or
+  `Allocation`. Plain `Decision::write_response` returns `Result<(), AllocationFailed>`.
+  Request preparation, driver and dial errors have an `Allocation` variant.
+- Replace `RequestRefusal::write_response` with `refused.head()` and
+  `write_refusal` with `RefusalHead::new(status, retry_after_seconds)`.
+  Send the bytes from `as_slice()`. Refusals use no heap buffer.
 
 | Before | Now |
 |---|---|

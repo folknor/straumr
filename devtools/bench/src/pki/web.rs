@@ -8,18 +8,17 @@
 //! the built-in verification does, and remembers nothing from one call to the
 //! next. The built-in one has judged the same certificates just before.
 
-use super::{Manifest, key_name, load_key, refuse_p256};
+use super::{Manifest, key_name, load_key};
 use crate::common::{Args, Failure, Report};
+use crate::tls_fixture::{FixturePolicy, WEB};
 use std::hint::black_box;
 use std::sync::{Arc, Mutex, PoisonError};
 use straumr_bench::figure::field;
-use straumr_crypto::keys::AnyPrivateKey;
 use straumr_pki::x509::{Certificate, Time};
-use straumr_pki::{CertificatePolicy, CertificateReason, IssuerPolicy, OcspIndex, RootCertStore};
+use straumr_pki::{CertificatePolicy, CertificateReason, OcspIndex, RootCertStore};
 use straumr_tls::tls::{
-    CertificateError, CertificateVerifier, ClientConfig, ClientPolicy, Connection, Error, Identity,
-    PeerCertificates, RootTrust, ServerConfig, ServerIdentity, ServerPolicy, SigningKey,
-    VerifierError,
+    CertificateError, CertificateVerifier, ClientConfig, Connection, Error, Identity,
+    PeerCertificates, RootTrust, ServerConfig, ServerIdentity, VerifierError,
 };
 
 pub fn verify(
@@ -81,13 +80,7 @@ pub fn verify(
 
     let mut roots = RootCertStore::new();
     roots.add_der(root).map_err(|e| format!("root: {e:?}"))?;
-    let key = match key {
-        AnyPrivateKey::Rsa(key) => SigningKey::Rsa(key),
-        AnyPrivateKey::Ecdsa(key) => SigningKey::Ecdsa(key),
-        AnyPrivateKey::X25519(_) | AnyPrivateKey::MlDsa(_) => {
-            return Err("the leaf's key is neither RSA nor ECDSA".to_owned().into());
-        }
-    };
+    let key = crate::tls_fixture::signer(key)?;
     let server = Server {
         identity: Identity::new(vec![leaf, intermediate], key)
             .map_err(|e| format!("identity: {e:?}"))?,
@@ -103,7 +96,7 @@ pub fn verify(
     }
 
     let window = Arc::new(Window {
-        policy: refuse_p256(CertificatePolicy::new(server.roots.clone())),
+        policy: WEB.verify(CertificatePolicy::new(server.roots.clone())),
         staple: staple.clone(),
         count,
         state: Mutex::new(State::Ready(setup)),
@@ -193,7 +186,7 @@ impl Server {
             let stapled = own.stapled_ocsp_response(staple);
             own = stapled.map_err(|e| format!("staple: {e:?}"))?;
         }
-        let server = ServerConfig::builder(ServerPolicy::public(), own);
+        let server = ServerConfig::builder(WEB.server_policy(), own);
         let server = server.build().map_err(|e| format!("server: {e:?}"))?;
         let mut trust = RootTrust::new(self.roots.clone())
             .map_err(|e| format!("roots: {e:?}"))?
@@ -201,28 +194,23 @@ impl Server {
         if let Some(verifier) = verifier {
             trust = trust.certificate_verifier(verifier);
         }
-        let client = ClientConfig::builder(
-            ClientPolicy::public().issuers(IssuerPolicy::refuse_p256()),
-            trust,
-        )
-        .server_name(&self.hostname);
+        let client = ClientConfig::builder(WEB.client_policy(), trust).server_name(&self.hostname);
         let client = client.build().map_err(|e| format!("client: {e:?}"))?;
         let mut client = Connection::client(&client).map_err(|e| format!("client: {e:?}"))?;
         let mut server = Connection::server(&server);
-        let mut wire = Vec::new();
-        while !(client.is_handshake_complete() && server.is_handshake_complete()) {
-            wire.clear();
-            let sent = client.pop_into(&mut wire);
-            server.feed(&wire).map_err(|e| format!("server: {e:?}"))?;
-            wire.clear();
-            let received = server.pop_into(&mut wire);
-            if let Err(e) = client.feed(&wire) {
-                return Ok(Err(e));
-            }
-            if sent == 0 && received == 0 {
-                return Err("the handshake stalled".to_owned().into());
-            }
+        let exchange =
+            crate::tls_fixture::Exchange::run(&mut client, &mut server, &mut Vec::new())?;
+        if matches!(
+            exchange.server,
+            Some(Error::AlertReceived(
+                straumr_tls::tls::AlertDescription::CertificateRevoked
+            ))
+        ) && exchange.client.as_ref().and_then(reason) == Some(&CertificateReason::Revoked)
+            && let Some(error) = exchange.client
+        {
+            return Ok(Err(error));
         }
+        exchange.complete(&client, &server)?;
         Ok(Ok(()))
     }
 }

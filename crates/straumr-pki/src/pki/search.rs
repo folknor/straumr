@@ -154,6 +154,9 @@ struct Findings<'a> {
     failure: Fault,
     // A staple refusal holds below this exact issuer on every path.
     // Neither a general path constraint nor exhaustion belongs here.
+    // Each completed path can add at most one refusal, even for an exact
+    // pin. The closure allowance bounds this scan. Insertion order gives
+    // the first fault for a repeated edge without a map replacement rule.
     refused: Vec<(CandidateId, IssuerId, Fault)>,
     expansions: usize,
 }
@@ -365,8 +368,12 @@ enum IssuerId {
 }
 
 impl<'a> Issuer<'a> {
-    fn is_anchor(self) -> bool {
-        matches!(self, Self::Anchor(_))
+    fn diagnostic(self) -> crate::pki::judgement::PathIssuer {
+        use crate::pki::judgement::PathIssuer;
+        match self {
+            Self::Anchor(a) => PathIssuer::Anchor(a.cert_sha256),
+            Self::Intermediate(c) => PathIssuer::Intermediate(c.fingerprint),
+        }
     }
 
     fn id(self) -> IssuerId {

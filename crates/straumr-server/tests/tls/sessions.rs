@@ -26,7 +26,12 @@ fn websocket_over_the_threaded_listener() {
     // Also a message that arrives after the stop is still answered.
     for stopping in [false, true] {
         let id = identity();
-        let server = start(Kind::Threads, Acceptor::new(id.clone()).unwrap(), BEYOND, 8);
+        let server = start(
+            Kind::WebServer,
+            Acceptor::new(id.clone()).unwrap(),
+            BEYOND,
+            8,
+        );
         let stream = connect(server.addr, trust(&id)).unwrap();
         let mut ws = websocket(stream, "/wss");
         if stopping {
@@ -280,7 +285,12 @@ fn a_parked_session_over_tls_passes_on_why_its_output_failed() {
 #[tokio::test(flavor = "current_thread")]
 async fn websocket_over_the_tokio_listener() {
     let id = identity();
-    let server = start(Kind::Tokio, Acceptor::new(id.clone()).unwrap(), BEYOND, 8);
+    let server = start(
+        Kind::TokioServer,
+        Acceptor::new(id.clone()).unwrap(),
+        BEYOND,
+        8,
+    );
     let socket = tokio::net::TcpStream::dial(server.addr).await.unwrap();
     let client = Connection::client(&trust(&id).build().unwrap()).unwrap();
     let stream = TlsStream::new_async(socket, client).await.unwrap();

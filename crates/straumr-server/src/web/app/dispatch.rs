@@ -39,7 +39,22 @@ enum Endpoint {
 enum Action {
     Call { handler: Call, coding: CodingPolicy },
     TooLarge(Rejected),
+    MissingQueryType,
 }
+// RFC 10008 sections 2 and 2.1 require a declaration even on an
+// empty QUERY. A handler must still check the syntax and the content.
+fn missing_query_type(req: &Request) -> bool {
+    let head = req.head();
+    if head.method_str() != crate::Method::QUERY.as_str() {
+        return false;
+    }
+    let mut fields = head.header_all("content-type");
+    fields
+        .next()
+        .is_none_or(|value| value.trim_ascii().is_empty())
+        || fields.next().is_some()
+}
+
 impl Endpoint {
     fn next(&mut self) -> Option<Layer> {
         match self {
@@ -53,6 +68,7 @@ impl Endpoint {
             Self::Miss(miss) => miss.reply(),
             Self::Matched { action, .. } => match action {
                 Action::TooLarge(upload) => Reply::too_large(upload),
+                Action::MissingQueryType => crate::FinalStatus::BAD_REQUEST.into(),
                 Action::Call { handler, coding } => {
                     // A layer may have decoded the upload.
                     if matches!(coding, CodingPolicy::Any) || !req.content().is_coded() {
@@ -140,7 +156,7 @@ impl Next {
     /// status the client is going to get, unless a layer further out makes
     /// another, was given another upload that has failed itself, or the reply
     /// turns out to be one that cannot be sent. See
-    /// [`Reply::upload_failure`].
+    /// [`Reply::outcome`].
     ///
     /// The request may be another one than the layer was given. Its body is held
     /// to the limit of the route all the same, see [`crate::web::Routes::add`].
@@ -160,12 +176,17 @@ impl Next {
             action,
             ..
         } = &mut self.endpoint
-            && let Err(rejected) = req.admit(*limit, collection)
         {
-            // Logging and request taps also see this. No layer may demand an
-            // upload we refused, and whatever they pass on instead, the
-            // handler is out of reach.
-            *action = Action::TooLarge(rejected);
+            // A replacement cannot cure a missing declaration or make
+            // a refused upload readable. Check each new request too.
+            if matches!(action, Action::MissingQueryType)
+                || (matches!(action, Action::Call { .. }) && missing_query_type(&req))
+            {
+                req.refuse_upload();
+                *action = Action::MissingQueryType;
+            } else if let Err(rejected) = req.admit(*limit, collection) {
+                *action = Action::TooLarge(rejected);
+            }
         }
         // A layer may have chosen other threads, or replaced the request with
         // one that has none.

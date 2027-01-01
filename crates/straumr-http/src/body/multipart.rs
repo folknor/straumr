@@ -1,6 +1,6 @@
 use super::*;
 use crate::error::Unbuilt;
-use straumr_base::entropy::{EntropySource, OsRng};
+use straumr_base::entropy::EntropySource as _;
 /// Streaming multipart/form-data with per-part length enforcement.
 ///
 /// Its methods do not fail. The first part that cannot be sent takes the place of all
@@ -13,13 +13,13 @@ use straumr_base::entropy::{EntropySource, OsRng};
 /// CR LF first. Any other control character is a mistake.
 #[must_use]
 pub struct Multipart {
-    entropy: Arc<dyn EntropySource>,
+    entropy: straumr_base::entropy::SharedEntropy,
     parts: Result<Vec<(String, Body)>>,
 }
 impl Default for Multipart {
     fn default() -> Self {
         Self {
-            entropy: Arc::new(OsRng),
+            entropy: straumr_base::entropy::SharedEntropy::default(),
             parts: Ok(Vec::new()),
         }
     }
@@ -29,12 +29,12 @@ impl Multipart {
         Self::default()
     }
     /// Draws the boundary between the parts from `source` instead of the system's
-    /// [`OsRng`], once, in [`RequestBuilder::multipart`]. Whoever can predict it can end a part
+    /// [`straumr_base::entropy::OsRng`], once, in [`RequestBuilder::multipart`]. Whoever can predict it can end a part
     /// from inside its content.
     // A setting of the client would come too late. The boundary is in the content type,
     // and a request is complete before a client sees it, so that an application can look
     // at its fields or sign them.
-    pub fn with_entropy(mut self, source: Arc<dyn EntropySource>) -> Self {
+    pub fn with_entropy(mut self, source: straumr_base::entropy::SharedEntropy) -> Self {
         self.entropy = source;
         self
     }
@@ -129,5 +129,62 @@ impl BodySource for Parts {
             self.0.pop_front();
         }
         Poll::Ready(Ok(0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Multipart;
+    use straumr_base::entropy::{EntropyError, EntropySource, SharedEntropy};
+    use straumr_test_support::child;
+
+    struct Hostile(bool);
+    impl EntropySource for Hostile {
+        fn try_fill(&self, _: &mut [u8]) -> Result<(), EntropyError> {
+            assert!(!self.0, "draw");
+            Err(EntropyError::Unavailable)
+        }
+    }
+    impl Drop for Hostile {
+        fn drop(&mut self) {
+            panic!("drop");
+        }
+    }
+
+    #[test]
+    fn replacement_abandonment_and_failed_draw_contain_the_last_drop() {
+        let form = Multipart::new().with_entropy(SharedEntropy::new(Hostile(false)));
+        drop(form.with_entropy(SharedEntropy::new(Hostile(false))));
+        assert!(
+            Multipart::new()
+                .with_entropy(SharedEntropy::new(Hostile(false)))
+                .finish()
+                .is_err()
+        );
+    }
+
+    const NAME: &str = "body::multipart::tests::draw_unwinds";
+
+    #[test]
+    fn dropping_the_source_during_unwind_survives() {
+        let mut command = child::command(NAME, "");
+        command.arg("--ignored");
+        child::run(&mut command, NAME, "");
+    }
+
+    #[test]
+    #[ignore = "double panic would abort the test process"]
+    fn draw_unwinds() {
+        if !child::enter(NAME, "") {
+            return;
+        }
+        let panic = std::panic::catch_unwind(|| {
+            let _result = Multipart::new()
+                .with_entropy(SharedEntropy::new(Hostile(true)))
+                .finish();
+        })
+        .unwrap_err();
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"draw"));
+        child::complete(NAME, "");
     }
 }

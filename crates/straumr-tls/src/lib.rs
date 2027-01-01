@@ -89,10 +89,6 @@ pub use connector::{
 use straumr_pki::CertSha256;
 #[cfg(test)]
 mod test_dates;
-// The same file as in straumr-crypto, over the public API alone.
-#[cfg(test)]
-#[path = "../../straumr-crypto/src/test_util.rs"]
-mod test_util;
 
 use straumr_pki::PlatformCode;
 

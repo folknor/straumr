@@ -156,7 +156,7 @@ impl Party {
     /// The name and the kind give the key, but for RSA, which has two.
     fn new(name: &str, kind: Kind) -> Self {
         let ecdsa = |curve| {
-            let mut rng = crate::test_util::drbg(name.as_bytes(), b"profiles");
+            let mut rng = straumr_test_crypto::drbg(name.as_bytes(), b"profiles");
             let key = EcdsaPrivateKey::try_generate(curve, &mut rng).unwrap();
             Some(SigningKey::Ecdsa(key))
         };
@@ -172,9 +172,9 @@ impl Party {
                 P384 => ecdsa(CurveId::P384),
                 P521 => ecdsa(CurveId::P521),
                 Rsa if name == "issuer" => {
-                    Some(SigningKey::Rsa(crate::test_util::rsa_test_key_b()))
+                    Some(SigningKey::Rsa(straumr_test_crypto::rsa_test_key_b()))
                 }
-                Rsa => Some(SigningKey::Rsa(crate::test_util::rsa_test_key_a())),
+                Rsa => Some(SigningKey::Rsa(straumr_test_crypto::rsa_test_key_a())),
                 Ed25519 | X25519Key => None,
             },
         }

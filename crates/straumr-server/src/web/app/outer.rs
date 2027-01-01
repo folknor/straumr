@@ -6,7 +6,7 @@ use crate::web::{Reply, Request, cors::Cors};
 #[cfg(feature = "compression")]
 use crate::{
     events::Whose,
-    web::{Compression, coding::Preferences},
+    web::{Compression, coding::Negotiated},
 };
 
 #[derive(Default)]
@@ -19,7 +19,7 @@ pub(super) struct Pass<'a> {
     outer: &'a Outer,
     method: crate::Method,
     #[cfg(feature = "compression")]
-    compression: Option<(Preferences, &'a Compression, Whose)>,
+    compression: Option<(Negotiated, &'a Compression, Whose)>,
 }
 impl Outer {
     pub(super) fn begin(&self, req: &Request, allow_preflight: bool) -> Result<Pass<'_>, Reply> {
@@ -37,7 +37,7 @@ impl Outer {
             compression: self
                 .compression
                 .as_ref()
-                .map(|options| (Preferences::of(&head), options, req.whose())),
+                .map(|options| (Negotiated::of(&head), options, req.whose())),
         })
     }
     pub(super) fn decorate(&self, reply: Reply) -> Reply {

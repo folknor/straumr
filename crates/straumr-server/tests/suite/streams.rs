@@ -26,21 +26,7 @@ use tokio::io::AsyncWriteExt as _;
 const SHORT: Duration = Duration::from_millis(100);
 const EVENT: &str = "data: x\n\n";
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Driver {
-    /// The listener on threads.
-    Threads,
-    /// A blocking stream of the caller's own.
-    Blocking,
-    #[cfg(feature = "tokio")]
-    Tokio,
-}
-const DRIVERS: &[Driver] = &[
-    Driver::Threads,
-    Driver::Blocking,
-    #[cfg(feature = "tokio")]
-    Driver::Tokio,
-];
+use crate::drivers::Streaming as Driver;
 
 fn config(
     silence: straumr_base::time::Timeout,
@@ -101,7 +87,7 @@ fn get_seen(
             seen(&body(&out).0);
         }
     };
-    let ended = if driver == Driver::Threads {
+    let ended = if driver == Driver::WebServer {
         let (tx, events) = mpsc::sync_channel(8);
         let mut server = web::blocking::Server::new(app).with_events(tx);
         server.config = config;
@@ -243,7 +229,7 @@ fn led_by_heartbeats(
 
 #[test]
 fn a_quiet_event_stream_goes_on_with_heartbeats() {
-    for &driver in DRIVERS {
+    for &driver in Driver::ALL {
         for config in [
             config(straumr_base::time::Timeout::After(BEYOND), SHORT),
             // Half of the silence comes first.
@@ -270,7 +256,7 @@ fn heartbeats_go_through_the_filters() {
         }
     }
     let changed = beat().replace('v', "V");
-    for &driver in DRIVERS {
+    for &driver in Driver::ALL {
         let (tx, rx) = async_channel::unbounded();
         let mut tx = Some(tx);
         let seen = |out: &str| {
@@ -352,7 +338,7 @@ fn silence_still_ends_what_should_not_be_quiet() {
         }
     }
     let quiet = |pieces| Reply::sse_chunks(stuck(pieces));
-    for &driver in DRIVERS {
+    for &driver in Driver::ALL {
         let silence = SHORT * 4;
         for case in 0..6 {
             let heartbeat = if case == 0 {
@@ -388,7 +374,7 @@ fn silence_still_ends_what_should_not_be_quiet() {
 /// keeps a driver from looking at the time.
 #[test]
 fn a_busy_source_that_says_nothing_is_silent() {
-    for &driver in DRIVERS {
+    for &driver in Driver::ALL {
         for case in 0..2 {
             let config = config(
                 straumr_base::time::Timeout::After(SHORT),
@@ -466,7 +452,7 @@ fn a_heartbeat_notices_that_the_client_is_gone() {
 #[test]
 fn pieces_are_held_to_their_length() {
     let mismatch = Some((FailureCause::Application, ErrorKind::Other));
-    for &driver in DRIVERS {
+    for &driver in Driver::ALL {
         for (length, pieces, body, ended) in [
             (Some(6), &["ab", "", "cd", "ef"][..], "abcdef", None),
             (None, &["ab", "", "cd", ""][..], "abcd", None),
@@ -493,7 +479,7 @@ fn pieces_are_held_to_their_length() {
 /// A piece can be larger than a block.
 #[test]
 fn a_large_piece_goes_out_in_blocks() {
-    for &driver in DRIVERS {
+    for &driver in Driver::ALL {
         let (body, whole, ended) = get(driver, Config::default(), || {
             Reply::chunks(
                 FinalStatus::OK,

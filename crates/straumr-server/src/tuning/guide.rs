@@ -96,7 +96,7 @@ fn guide_server() {
         idle_buffer_bytes,
         upload_timeout,
         upload_total,
-        upload_yield_every,
+        upload_events: _,
         silence,
         heartbeat,
         on_disconnect: _,
@@ -258,7 +258,7 @@ fn guide_server() {
                     ),
                     size!(blocking::Config, collection_limit.0),
                     size!(web::Config, idle_buffer_bytes),
-                    count!(web::Config, upload_yield_every),
+
                     (
                         name!(web::Config, http2),
                         if http2.is_some() { "on" } else { "off" }.into(),

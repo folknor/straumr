@@ -43,12 +43,12 @@ mod polled {
         fn end(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>>;
     }
 
-    pub(crate) struct Polled<'a, 'b, S> {
+    pub(crate) struct PolledPort<'a, 'b, S> {
         pub stream: &'a mut S,
         pub cx: &'a mut Context<'b>,
     }
 
-    impl<S: Stream> Port for Polled<'_, '_, S> {
+    impl<S: Stream> Port for PolledPort<'_, '_, S> {
         type Limit = ();
         fn read(&mut self, (): (), input: Input, buf: &mut [u8]) -> Heard {
             let call = |cx: &mut Context<'_>| self.stream.read(cx, buf);

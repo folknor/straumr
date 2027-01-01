@@ -14,10 +14,17 @@ static HOST_READS: straumr_base::Capacity = straumr_base::Capacity::new(files::R
 /// `wpad` in them, which has to fit in a DNS name with them.
 ///
 /// Anyone could register `wpad.co.uk` and serve every machine under it a PAC
-/// script. With `public-suffix`, stop before the suffix in straumr-tls's
-/// ICANN list. Without it the three-label minimum is only a heuristic and
+/// script. When straumr-pki has the ICANN list, stop before the suffix
+/// it reports, whichever dependency enabled it. Without it the three-label minimum is only a heuristic and
 /// can still reach a public suffix with three or more labels.
 fn domains(fqdn: &str) -> Vec<String> {
+    domains_with(fqdn, straumr_pki::registry_suffix)
+}
+
+fn domains_with(
+    fqdn: &str,
+    suffix: impl FnOnce(&straumr_pki::DnsName) -> straumr_pki::RegistrySuffix<'_>,
+) -> Vec<String> {
     let Some((_, domain)) = fqdn.trim_matches('.').split_once('.') else {
         return Vec::new();
     };
@@ -38,15 +45,14 @@ fn domains(fqdn: &str) -> Vec<String> {
     let Some(&nearest) = candidates.peek() else {
         return Vec::new();
     };
-    let boundary = if cfg!(feature = "public-suffix") {
-        use straumr_pki::{ReferenceName, registry_suffix};
-        let asked = format!("wpad.{nearest}");
-        let Ok(ReferenceName::Dns(name)) = ReferenceName::parse(&asked) else {
-            return Vec::new();
-        };
-        registry_suffix(&name).len()
-    } else {
-        nearest.rsplit('.').take(2).map(str::len).sum::<usize>() + 1
+    use straumr_pki::{ReferenceName, RegistrySuffix};
+    let asked = format!("wpad.{nearest}");
+    let Ok(ReferenceName::Dns(name)) = ReferenceName::parse(&asked) else {
+        return Vec::new();
+    };
+    let boundary = match suffix(&name) {
+        RegistrySuffix::Listed(s) | RegistrySuffix::Unlisted(s) => s.len(),
+        RegistrySuffix::NoList(_) => nearest.rsplit('.').take(2).map(str::len).sum::<usize>() + 1,
     };
     candidates
         .take_while(|domain| domain.len() > boundary)
@@ -615,9 +621,10 @@ mod tests {
         assert!(endless.len() > 100);
     }
 
-    #[cfg(feature = "public-suffix")]
+    // The dev dependency on TLS enables the list even without the proxy feature.
     #[test]
     fn the_search_stays_inside_the_organisation() {
+        assert_eq!(domains("pc.corp.intranet"), ["corp.intranet"]);
         assert_eq!(
             domains("pc.eng.corp.example.com."),
             ["eng.corp.example.com", "corp.example.com", "example.com"]
@@ -655,9 +662,13 @@ mod tests {
             assert!(domains(none).is_empty(), "{none}");
         }
     }
-    #[cfg(not(feature = "public-suffix"))]
     #[test]
     fn without_the_list_only_three_labels_or_more() {
+        let domains = |host: &str| {
+            domains_with(host, |name| {
+                straumr_pki::RegistrySuffix::NoList(name.as_str().rsplit('.').next().unwrap())
+            })
+        };
         assert_eq!(
             domains("pc.eng.corp.example.com"),
             ["eng.corp.example.com", "corp.example.com"]

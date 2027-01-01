@@ -94,9 +94,9 @@ fn a_signature_bit_cannot_excuse_a_forbidden_bit() {
 #[test]
 fn an_unreadable_key_usage_is_a_fault_of_mldsa_issuers_only() {
     use crate::local::{LocalChain, LocalError as IdentityError};
-    let ec = crate::test_util::p384_key(b"usage");
+    let ec = straumr_test_crypto::p384_key(b"usage");
     let ml = MlDsaPrivateKey::from_seed(ParameterSet::MlDsa44, &[5; 32]);
-    let leaf_key = crate::test_util::p384_key(b"usage leaf");
+    let leaf_key = straumr_test_crypto::p384_key(b"usage leaf");
     let ca = DistinguishedName::common_name("authority");
     let ee = DistinguishedName::common_name("host.test");
     // More unused bits than an octet has.

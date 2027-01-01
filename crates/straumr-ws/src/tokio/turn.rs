@@ -77,7 +77,7 @@ impl Turn<'_, '_> {
         buf: &mut [u8],
     ) -> (ReadFeedback, Option<io::Error>) {
         let before = self.wakers.take_fired();
-        let heard = Polled {
+        let heard = PolledPort {
             stream: &mut TokioStream(stream),
             cx: self.cx,
         }

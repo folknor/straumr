@@ -710,7 +710,6 @@ impl From<LocalError> for IdentityError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_util::p384_key;
     use crate::tls::{Error, LocalSigner, SignOp};
     use crate::x509::{CertSigner, DistinguishedName, Extension, Time, Validity};
     use ProtocolVersion::{TLSv1_2, TLSv1_3};
@@ -719,6 +718,7 @@ mod tests {
     use straumr_crypto::der::{algorithm_identifier, encode_bit_string, encode_sequence};
     use straumr_crypto::ec::CurveId;
     use straumr_pki::issue::fixtures::build_tbs_raw;
+    use straumr_test_crypto::p384_key;
 
     fn leaf_of(signer: &CertSigner<'_>) -> Vec<u8> {
         let validity = crate::test_dates::validity();
@@ -996,7 +996,7 @@ mod tests {
         }
 
         // Only one that can be read is known to have signed itself.
-        let rsa = crate::test_util::rsa_test_key_a();
+        let rsa = straumr_test_crypto::rsa_test_key_a();
         let spki = AnyPublicKey::Rsa(rsa.public_key().clone()).to_spki_der();
         let sha1 = algorithm_identifier(
             algorithm_oid::SHA1_WITH_RSA,
@@ -1132,14 +1132,14 @@ mod tests {
     /// The real key with each scheme, by the policies that there are.
     #[test]
     fn an_identity_signs_only_with_what_the_policy_permits_a_peer() {
-        let mut rng = crate::test_util::drbg(b"curves", b"n");
+        let mut rng = straumr_test_crypto::drbg(b"curves", b"n");
         let mut on = |curve| EcdsaPrivateKey::try_generate(curve, &mut rng).unwrap();
         let ecdsa = |key: EcdsaPrivateKey| {
             let leaf = leaf_of(&CertSigner::Ecdsa(&key));
             Identity::new(vec![leaf], SigningKey::Ecdsa(key)).unwrap()
         };
         let (p256, p384, p521) = (on(CurveId::P256), on(CurveId::P384), on(CurveId::P521));
-        let rsa = crate::test_util::rsa_test_key_a().to_pkcs1_der();
+        let rsa = straumr_test_crypto::rsa_test_key_a().to_pkcs1_der();
         let rsa = RsaPrivateKey::from_pkcs1_der(&rsa).unwrap();
         let of_rsa = |leaf| Identity::new(vec![leaf], SigningKey::Rsa(rsa.clone())).unwrap();
         let sha384 = CertSigner::RsaPss(&rsa, straumr_crypto::hash::HashId::Sha384);

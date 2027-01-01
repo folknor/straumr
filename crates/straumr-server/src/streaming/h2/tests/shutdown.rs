@@ -180,24 +180,22 @@ fn h2_the_end_of_reset_credit_needs_confirmation() {
     let (info, threads) = (ContextInfo::default(), Threads::shared());
     let mut conn = conn(&app, clocked(), &info, &threads, hand::now());
     conn.engine = ServerConn::new(crate::h2::conn::Config::default().reset_budget(0, 4));
-    let mut link = Quiet(crate::streaming::drive::memory_link(), Vec::new());
-    let mut cx = Context::from_waker(Waker::noop());
+    let mut link = Script::open();
     let mut client = ClientConn::new(crate::h2::conn::Config::default());
     let stream = client
         .send_request(&parts(Method::GET), AfterHeaders::End)
         .unwrap();
     client.reset(stream, ErrorCode::CANCEL);
-    conn.input = client.output().to_vec().into();
-    client.consume_output(client.output().len()).unwrap();
-    let waits = conn.poll(&mut link, &mut cx, Conn::turn);
-    assert!(waits.is_pending() && conn.last.is_none());
-    assert_eq!(read(&mut client, &link.1), []);
+    link.give(said(&mut client));
+    let waits = run(&mut conn, &mut link);
+    assert!(waits.is_pending() && conn.ending.open());
+    assert_eq!(read(&mut client, &link.wrote), []);
     let goaway = client.peer_goaway().unwrap();
     assert_eq!(goaway.code, ErrorCode::NO_ERROR);
     assert_eq!(goaway.last_stream, Some(stream));
     // The ACK is in there.
-    conn.input = client.output().to_vec().into();
-    let over = conn.poll(&mut link, &mut cx, Conn::turn);
+    link.give(said(&mut client));
+    let over = run(&mut conn, &mut link);
     assert!(matches!(over, Poll::Ready(Over { result: Ok(()), .. })));
 }
 
@@ -207,18 +205,11 @@ fn h2_what_follows_a_failure_that_was_told_is_excused() {
     let app = App::default();
     let (info, threads) = (ContextInfo::default(), Threads::shared());
     let mut conn = conn(&app, clocked(), &info, &threads, hand::now());
-    let mut link = Quiet(crate::streaming::drive::memory_link(), Vec::new());
-    let mut cx = Context::from_waker(Waker::noop());
+    let mut link = Script::open();
     let client = ClientConn::new(crate::h2::conn::Config::default());
-    conn.input = client.output().to_vec().into();
-    // DATA on stream zero.
-    conn.input.extend(&[0, 0, 1, 0, 0, 0, 0, 0, 0, 9]);
-    let over = loop {
-        match conn.turn(&mut link, &mut cx) {
-            Turn::Again => {}
-            Turn::Wait(_) => panic!("nothing is left to wait for"),
-            Turn::Over(over) => break over,
-        }
+    link.give([client.output(), &BROKEN].concat());
+    let Poll::Ready(over) = run(&mut conn, &mut link) else {
+        panic!("nothing is left to wait for");
     };
     // The caller owns the first failure already. Cleanup cannot replace it.
     over.result.unwrap();
@@ -312,7 +303,7 @@ fn h2_a_goodbye_that_nobody_takes_hides_no_failure() {
         let before = link.stuck;
         assert!(run(&mut conn, &mut link).is_pending());
         assert!(link.reads.is_empty() && link.stuck > before);
-        assert!(conn.told && !conn.engine.output().is_empty());
+        assert!(matches!(conn.ending, Ending::Told) && !conn.engine.output().is_empty());
 
         link.life.trial().expire();
         let Poll::Ready(over) = run(&mut conn, &mut link) else {
@@ -407,7 +398,9 @@ fn h2_a_truncated_upload_leaves_no_open_stream_after_the_reply() {
     conn.end_of_input();
     assert!(matches!(
         mail.state.failure(),
-        Some(BodyError::Peer(HttpRule::UnexpectedEof))
+        Some(BodyError::Receive(crate::ReceiveError::Peer(
+            HttpRule::UnexpectedEof
+        )))
     ));
     answer(&mut conn, &mut link, &[]);
     assert!(conn.engine.reply_end() > OutputEnd::default() && !conn.engine.reply_pending());

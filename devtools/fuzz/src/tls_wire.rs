@@ -21,7 +21,7 @@ use straumr_crypto::{
 };
 use straumr_tls::tls::KeyLog;
 
-use crate::pq::fixture_drbg::FixtureDrbg;
+use straumr_test_crypto::FixtureDrbg;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ContentType(pub u8);
@@ -532,7 +532,7 @@ pub struct Hello<'a> {
 type Extensions<'a> = Vec<(usize, &'a [u8])>;
 
 /// The extensions in `list`, if there are only whole ones and each at most once.
-fn extensions(mut list: &[u8]) -> Option<Extensions<'_>> {
+pub(crate) fn extensions(mut list: &[u8]) -> Option<Extensions<'_>> {
     let mut out = Extensions::new();
     while !list.is_empty() {
         straumr_fuzz_engine::turn();
@@ -589,7 +589,7 @@ fn number(rest: &mut &[u8], bytes: usize) -> Option<usize> {
     Some(digits.iter().fold(0, |n, &d| n << 8 | usize::from(d)))
 }
 
-fn vector<'a>(rest: &mut &'a [u8], bytes: usize) -> Option<&'a [u8]> {
+pub(crate) fn vector<'a>(rest: &mut &'a [u8], bytes: usize) -> Option<&'a [u8]> {
     let n = number(rest, bytes)?;
     take(rest, n)
 }

@@ -4,6 +4,7 @@
 //! nobody else's business. So its requests are no changes that a caller is told
 //! about one by one: this is their account, whichever call moves it on.
 use super::*;
+use straumr_base::entropy::EntropySource as _;
 
 impl crate::client::Overwrite {
     pub(crate) fn prepare(self, paths: PathPair<'_>) -> Prepared<'_> {

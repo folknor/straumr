@@ -92,7 +92,9 @@ fn a_login_that_cannot_be_made_gives_up_its_turn() {
                 seen.fetch_add(1, SeqCst);
             }
         })
-        .with_entropy(Arc::clone(&source) as Arc<dyn EntropySource>);
+        .with_entropy(straumr_base::entropy::SharedEntropy::from_arc(
+            Arc::clone(&source) as Arc<dyn EntropySource>,
+        ));
     let connector = HttpConnector::new(routes).forward_http();
     let error = client(connector.clone()).send(get("http://o.test/"));
     let error = error.err().unwrap();

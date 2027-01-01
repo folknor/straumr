@@ -352,7 +352,15 @@ fn local_tls_failures_keep_the_peer_only_as_evidence() {
                 .with_source(io::Error::from(io::ErrorKind::Other));
             let diagnostic = tls_event(peer, TlsCause::Tls(cause.diagnostic()));
             assert_eq!(HttpFailure::from(wrapped.diagnostic()), diagnostic);
-            for error in [Error::from(wrapped), Error::from_tls(peer, source())] {
+            for error in [
+                Error::from(wrapped),
+                Error::from_tls(peer, source()),
+                Error::broken(
+                    Some(peer),
+                    true,
+                    io::Error::new(io::ErrorKind::UnexpectedEof, cause.clone()),
+                ),
+            ] {
                 assert_eq!(error.kind(), ErrorKind::Local(LocalKind::Tls));
                 assert_eq!(error.kind().party(), Party::Host);
                 assert_eq!(error.kind().connection_loss(), None);
@@ -785,4 +793,82 @@ fn pool_capacity_is_a_terminal_quota_with_its_own_payload() {
             .map(Error::kind),
         Some(ErrorKind::PoolFull(limit))
     );
+}
+
+#[test]
+fn a_tls12_goodbye_and_a_driver_panic_have_different_replay_rules() {
+    use std::io::{Read, Write};
+    use straumr_test_host::{Expecting, Peer};
+    use straumr_tls::{
+        StreamFailure, TlsStream,
+        tls::{Connection, ProtocolVersion, ServerConfig, ServerPolicy},
+    };
+
+    struct Panics;
+    impl Read for Panics {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            panic!("driver read")
+        }
+    }
+    impl Write for Panics {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            panic!("driver write")
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            panic!("driver flush")
+        }
+    }
+
+    let cert = straumr_test_tls::ServerCertificate::localhost();
+    let policy = straumr_dial::TlsPolicy::with_trust(cert.trust());
+    let server = ServerConfig::builder(
+        ServerPolicy::public().versions(&[ProtocolVersion::TLSv1_2]),
+        cert.identity(),
+    )
+    .build()
+    .unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let peer = Expecting::new(listener, 2.try_into().unwrap(), move |socket| {
+        let mut stream = TlsStream::new(socket, Connection::server(&server))
+            .map_err(straumr_tls::StreamError::into_io)?;
+        stream.write_all(b"x")?;
+        stream.close()
+    });
+    let open = || {
+        let target = policy
+            .target("localhost", &[straumr_dial::HttpProtocol::Http1])
+            .unwrap();
+        let session = futures_lite::future::block_on(policy.client(target)).unwrap();
+        TlsStream::new(Peer::loopback(peer.address()), session.into_connection()).unwrap()
+    };
+    let mut stream = open();
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).unwrap();
+    assert_eq!(buf, b"x");
+    let closed = stream.write(b"a").unwrap_err();
+    assert!(matches!(StreamFailure::of(&closed), StreamFailure::Closed));
+    let error = Error::broken(Some(TlsPeer::Origin), false, closed);
+    assert_eq!(
+        error.kind().connection_loss(),
+        Some(ConnectionLoss::Transport)
+    );
+
+    let stream = open();
+    peer.finish().unwrap();
+    let mut stream = stream.try_map_transport(|_| Ok(Panics)).unwrap();
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| stream.flush())).is_err());
+    let panic = Arc::new(stream.flush().unwrap_err());
+    assert!(matches!(
+        StreamFailure::of(&panic),
+        StreamFailure::EarlierPanic
+    ));
+    for reading in [true, false] {
+        let error = Error::broken(Some(TlsPeer::Proxy), reading, Arc::clone(&panic));
+        assert_eq!(error.kind(), ErrorKind::Local(LocalKind::Tls));
+        assert_eq!(error.kind().connection_loss(), None);
+        assert_eq!(
+            Error::broken(None, reading, Arc::clone(&panic)).kind(),
+            ErrorKind::Transport
+        );
+    }
 }

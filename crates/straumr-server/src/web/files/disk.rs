@@ -1,4 +1,4 @@
-use super::{Conditions, MediaType, Reply, Representation, method_refusal, ranked, unavailable};
+use super::{Conditions, MediaType, Negotiated, Reply, Representation, method_refusal};
 use std::{
     io::{self, Read, Seek},
     time::SystemTime,
@@ -59,12 +59,13 @@ fn open_child(parent: &File, name: &Component, role: Role) -> io::Result<File> {
 #[cfg(windows)]
 use windows::open_child;
 
-pub use crate::issues::FileOperation;
+pub use crate::issues::{FileOperation, FileStep};
+use std::num::NonZeroUsize;
 #[derive(Clone, Copy)]
 struct Attempt {
     tail_bytes: usize,
     representation: ContentCoding,
-    component: usize,
+    component: NonZeroUsize,
 }
 impl Attempt {
     fn error(self, operation: FileOperation, source: io::Error) -> io::Error {
@@ -72,9 +73,11 @@ impl Attempt {
             source.kind(),
             FileError {
                 tail_bytes: self.tail_bytes,
-                representation: self.representation,
-                component: self.component,
-                operation,
+                step: FileStep::Component {
+                    index: self.component,
+                    operation,
+                    representation: self.representation,
+                },
                 source,
             },
         )
@@ -115,7 +118,7 @@ fn only_component_open_can_turn_failure_into_absence() {
     let attempt = Attempt {
         tail_bytes: 17,
         representation: ContentCoding::Gzip,
-        component: 2,
+        component: NonZeroUsize::new(2).unwrap(),
     };
     assert!(
         attempt
@@ -137,7 +140,14 @@ fn only_component_open_can_turn_failure_into_absence() {
             .unwrap();
         assert_eq!(detail.tail_bytes, 17);
         assert_eq!(detail.source.raw_os_error(), Some(2));
-        assert_eq!((detail.operation, detail.component), (op, 2));
+        assert_eq!(
+            detail.step,
+            FileStep::Component {
+                operation: op,
+                index: attempt.component,
+                representation: attempt.representation
+            }
+        );
     }
 }
 pub struct Directory {
@@ -251,37 +261,43 @@ impl Directory {
         mime: MediaType<'_>,
     ) -> io::Result<Option<Reply>> {
         let h = &conditions.head;
-        let root = Attempt {
-            tail_bytes: raw.as_str().len(),
-            representation: ContentCoding::Identity,
-            component: 0,
-        };
-        let mut parent = self
-            .root
-            .try_clone()
-            .map_err(|e| root.error(FileOperation::CloneRoot, e))?;
+        let tail_bytes = raw.as_str().len();
+        let mut parent = self.root.try_clone().map_err(|source| {
+            io::Error::new(
+                source.kind(),
+                FileError {
+                    step: FileStep::CloneRoot,
+                    tail_bytes,
+                    source,
+                },
+            )
+        })?;
         let mut parts = raw.as_str().split('/');
         let Some(name) = parts.next_back().and_then(segment) else {
             return Ok(None);
         };
-        let mut component = 1;
+        let mut component = NonZeroUsize::MIN;
         for part in parts {
             let Some(part) = segment(part) else {
                 return Ok(None);
             };
-            let Some(dir) =
-                (Attempt { component, ..root }).child(&parent, &part, Role::Directory)?
+            let Some(dir) = (Attempt {
+                component,
+                tail_bytes,
+                representation: ContentCoding::Identity,
+            })
+            .child(&parent, &part, Role::Directory)?
             else {
                 return Ok(None);
             };
             parent = dir;
-            component += 1;
+            component = component.saturating_add(1);
         }
         let open = |representation| -> io::Result<Option<(File, Metadata, Attempt)>> {
             let attempt = Attempt {
                 component,
                 representation,
-                ..root
+                tail_bytes,
             };
             let Some(file) = attempt.child(&parent, &name.sibling(representation), Role::File)?
             else {
@@ -301,7 +317,8 @@ impl Directory {
         let timestamp = self
             .publication
             .modified(|| original.1.modified(), original.2)?;
-        for encoding in ranked(h) {
+        let negotiation = Negotiated::of(h);
+        for encoding in negotiation.ranked() {
             let (mut file, meta, attempt, modified) = if encoding == ContentCoding::Identity {
                 (original.0, original.1, original.2, timestamp)
             } else {
@@ -340,7 +357,7 @@ impl Directory {
                 )
             })));
         }
-        Ok(Some(unavailable()))
+        Ok(Some(negotiation.unavailable(None)))
     }
 }
 

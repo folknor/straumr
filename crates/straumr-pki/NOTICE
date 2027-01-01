@@ -43,11 +43,11 @@ commit 5a527272010712a5f27ba70eaacb3cc3e72f30cd, Apache-2.0
 (see LICENSES/x509-limbo-Apache-2.0). Copyright the x509-limbo contributors.
 Only identifiers are retained. The outcomes and reasons are local observations.
 
-src/pki/public_suffix_list.rs is generated data from the ICANN section of
+src/ident/public_suffix_list.rs is generated data from the ICANN section of
 the Public Suffix List, https://publicsuffix.org/, Mozilla Public License 2.0
 (see LICENSES/PublicSuffixList-MPL-2.0). Copyright the Public Suffix List
 contributors. Rules are converted to lowercase A-labels and sorted. The
-generator, src/pki/public_suffix_list.py, and the matcher are ours.
+generator, src/ident/public_suffix_list.py, and the matcher are ours.
 Source: https://github.com/publicsuffix/list, file public_suffix_list.dat,
 commit fb7b2f6c14cfb03225337305b59adbc9a0fadc1e of 2026-12-23, input SHA-256
 7ecd6f01abce58910eafb7c4c6995ef2110c2bb1c492e25744cc0c9f4546d041.

@@ -13,7 +13,7 @@ allow = [
 # Each exception admits one licence for one crate, never the whole graph.
 exceptions = [
   # The Public Suffix List data embedded in straumr-pki
-  # (src/pki/public_suffix_list.rs). Its manifest says what the rest is under.
+  # (src/ident/public_suffix_list.rs). Its manifest says what the rest is under.
   { crate = "straumr-pki", allow = ["MPL-2.0"] },
   # The Mozilla root certificates, as webpki-root-certs publishes them.
   { crate = "webpki-root-certs", allow = ["CDLA-Permissive-2.0"] },

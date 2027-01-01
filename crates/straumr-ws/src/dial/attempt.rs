@@ -24,7 +24,7 @@ impl Dialer {
             connection: None,
             reason: DialError::Url(e),
         })?;
-        let source = Arc::clone(&self.entropy);
+        let source = self.entropy.clone();
         // One number for the connection and for the WebSocket on it.
         let context = DialContext::new(self.options.clone());
         let client = ClientOpening::numbered(
@@ -37,6 +37,7 @@ impl Dialer {
             connection: Some(context.connection().id),
             reason: match e {
                 crate::opening::client::PreparationError::Config(e) => DialError::Config(e),
+                crate::opening::client::PreparationError::Allocation(e) => DialError::Allocation(e),
                 crate::opening::client::PreparationError::Setup(e) => DialError::ConnectionSetup(e),
             },
         })?;

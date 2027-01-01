@@ -25,13 +25,13 @@ use straumr_http::{
 };
 
 use crate::line::{
-    ANSWER, ByteCount, Call, Came, Faults, Gate, Header, Input, Last, Line, Parts, Said, Story,
-    Time, Virtual, loss_of, ms, read_by, read_of,
+    ANSWER, At, Boundary, ByteCount, Call, Came, Faults, Gate, Header, Input, Last, Line, Parts,
+    Said, Story, Time, Virtual, Written, loss_of, ms, read_by, read_of,
 };
 
 const HEAD: u64 = 6_000;
 const IDLE: u64 = 3_000;
-const TOTAL: u64 = 20_000;
+const TOTAL: At = At(20_000);
 const CONTINUE: u64 = 500;
 /// So many calls that cost time can go by before the pump judges a limit that is over: the step in
 /// which that happened and 32 more, with a read and either a write or a flush in each. As many again
@@ -102,13 +102,17 @@ struct Script {
     exchanges: Vec<Answer>,
 }
 
+/// Position after removing the HTTP/2 SETTINGS prefix from the wire.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct ScriptBytes(usize);
+
 #[derive(Clone, Default, Debug)]
 struct Answer {
     /// The first so many bytes of the script hold the final head.
-    head: usize,
+    head: ScriptBytes,
     /// The same for each piece of the body: from where to where, and its bytes.
-    pieces: Vec<(usize, Vec<u8>)>,
-    complete: Option<usize>,
+    pieces: Vec<(ScriptBytes, Vec<u8>)>,
+    complete: Option<ScriptBytes>,
 }
 
 impl Script {
@@ -120,7 +124,7 @@ impl Script {
     fn piece(&mut self, x: usize, bytes: &[u8]) {
         self.exchanges[x]
             .pieces
-            .push((self.bytes.len(), bytes.to_vec()));
+            .push((ScriptBytes(self.bytes.len()), bytes.to_vec()));
         self.push(Some(x), bytes);
     }
 
@@ -140,7 +144,7 @@ impl Script {
         };
         let head = format!("HTTP/1.1 {} X\r\n{framing}\r\n", plan.status(0));
         script.push(Some(0), head.as_bytes());
-        script.exchanges[0].head = script.bytes.len();
+        script.exchanges[0].head = ScriptBytes(script.bytes.len());
         for (n, &size) in sizes.iter().enumerate() {
             if plan.framing == Framing::Chunked {
                 script.push(Some(0), format!("{size:x}\r\n").as_bytes());
@@ -154,7 +158,7 @@ impl Script {
             script.push(Some(0), b"0\r\n\r\n");
         }
         if plan.framing != Framing::End {
-            script.exchanges[0].complete = Some(script.bytes.len());
+            script.exchanges[0].complete = Some(ScriptBytes(script.bytes.len()));
             if plan.second {
                 script.push(None, b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nwrong");
             }
@@ -180,7 +184,7 @@ impl Script {
                 &[0x88]
             };
             script.frame(x, 1, 4, head);
-            script.exchanges[x].head = script.bytes.len();
+            script.exchanges[x].head = ScriptBytes(script.bytes.len());
         }
         for (n, &size) in sizes.iter().enumerate() {
             for x in 0..count {
@@ -189,7 +193,7 @@ impl Script {
         }
         for x in 0..count {
             script.frame(x, 0, 1, &[]);
-            script.exchanges[x].complete = Some(script.bytes.len());
+            script.exchanges[x].complete = Some(ScriptBytes(script.bytes.len()));
         }
         script
     }
@@ -250,10 +254,10 @@ fn filled(x: usize, n: usize, size: usize) -> Vec<u8> {
 
 impl Answer {
     /// The body in the first `n` bytes of the script: what has to be given on, and what can be.
-    fn body(&self, n: usize) -> (Vec<u8>, Vec<u8>) {
+    fn body(&self, ScriptBytes(n): ScriptBytes) -> (Vec<u8>, Vec<u8>) {
         let (mut whole, mut all) = (Vec::new(), Vec::new());
         for (from, bytes) in &self.pieces {
-            let there = n.saturating_sub(*from).min(bytes.len());
+            let there = n.saturating_sub(from.0).min(bytes.len());
             if there == bytes.len() {
                 whole.extend_from_slice(bytes);
             }
@@ -276,7 +280,7 @@ enum End {
 #[derive(Clone, Copy, Debug)]
 enum Tie {
     /// More of the script, up to here.
-    More(usize),
+    More(ScriptBytes),
     End,
     /// The loss, and it had been looked at the time before that.
     Loss,
@@ -287,10 +291,10 @@ enum Tie {
 struct Expected {
     /// More than one if they come at the same time.
     ends: Vec<End>,
-    at: u64,
+    at: At,
     /// How much of the script was there by then.
-    there: usize,
-    answered: Option<u64>,
+    there: ScriptBytes,
+    answered: Option<At>,
     /// What it can be as well if a limit was over just as something else came.
     ties: Vec<(Tie, Self)>,
 }
@@ -309,9 +313,9 @@ impl Expected {
 
 /// The input as it comes: until when so many bytes are there, and the end.
 struct Arrivals {
-    parts: Vec<(u64, usize)>,
-    end: Option<(u64, Last)>,
-    loss: Option<u64>,
+    parts: Vec<(At, ScriptBytes)>,
+    end: Option<(At, Last)>,
+    loss: Option<At>,
     /// The end was read before the driver heard of the loss.
     ended_first: bool,
     /// The read that brought the end of the answer brought more.
@@ -319,7 +323,38 @@ struct Arrivals {
     /// All of the request's body was taken by then.
     uploaded: bool,
     /// When the transport took output that starts the time without progress again.
-    writes: Vec<u64>,
+    writes: Vec<At>,
+}
+
+#[test]
+fn a_head_arriving_at_the_deadline_leaves_both_readings() {
+    let script = Script {
+        bytes: vec![1],
+        owner: vec![Some(0)],
+        exchanges: vec![Answer {
+            head: ScriptBytes(1),
+            complete: Some(ScriptBytes(1)),
+            pieces: Vec::new(),
+        }],
+    };
+    let arrivals = Arrivals {
+        parts: vec![(At(HEAD), ScriptBytes(1))],
+        end: None,
+        loss: None,
+        ended_first: false,
+        surplus: false,
+        uploaded: true,
+        writes: Vec::new(),
+    };
+    let model = expected(&script, 0, false, &arrivals, 0);
+    assert_eq!(model.answered, Some(At(HEAD)));
+    assert_eq!(model.ends, [End::Done]);
+    let [(Tie::More(ScriptBytes(1)), before)] = model.ties.as_slice() else {
+        panic!("one tie")
+    };
+    assert_eq!(before.at, model.at);
+    assert_eq!(before.answered, None);
+    assert_eq!(before.ends, [End::Failed(ErrorKind::HeadTimeout)]);
 }
 
 /// The reader of the body begins `pause` after the head.
@@ -332,15 +367,15 @@ fn expected(script: &Script, x: usize, refused: bool, arrivals: &Arrivals, pause
         End::Failed(ErrorKind::UploadCutShort)
     };
     let mut answered = None;
-    let mut progress = 0;
-    let mut there = 0;
+    let mut progress = At(0);
+    let mut there = ScriptBytes(0);
     // Once the output is lost.
     let mut wait = None;
     // What is over first, at `now` or before.
-    let limits = |answered: Option<u64>, progress: u64, wait: Option<u64>| {
+    let limits = |answered: Option<At>, progress: At, wait: Option<At>| {
         let mut limits = vec![(TOTAL, End::Failed(ErrorKind::TotalTimeout))];
         limits.push(match answered {
-            None => (HEAD, End::Failed(ErrorKind::HeadTimeout)),
+            None => (At(HEAD), End::Failed(ErrorKind::HeadTimeout)),
             Some(_) => (progress + IDLE, End::Failed(ErrorKind::IdleTimeout)),
         });
         if let Some(wait) = wait {
@@ -351,7 +386,7 @@ fn expected(script: &Script, x: usize, refused: bool, arrivals: &Arrivals, pause
         limits
     };
     // A write that came after the limit does not put it off any more.
-    let gone_on = |progress: u64, until: u64| {
+    let gone_on = |progress: At, until: At| {
         let writes = arrivals.writes.iter().filter(|&&at| at <= until);
         writes.fold(progress, |progress, &at| {
             if at <= progress + IDLE {
@@ -362,7 +397,7 @@ fn expected(script: &Script, x: usize, refused: bool, arrivals: &Arrivals, pause
         })
     };
     let mut ties: Vec<(Tie, Expected)> = Vec::new();
-    let over = |limits: Vec<(u64, End)>, there, answered, ties| {
+    let over = |limits: Vec<(At, End)>, there, answered, ties| {
         let at = limits.iter().map(|&(at, _)| at).min().unwrap();
         let ends = limits.into_iter().filter(|&(end, _)| end == at);
         Expected {
@@ -373,7 +408,7 @@ fn expected(script: &Script, x: usize, refused: bool, arrivals: &Arrivals, pause
             ties,
         }
     };
-    let mut events: Vec<(u64, Option<usize>)> = Vec::new();
+    let mut events: Vec<(At, Option<ScriptBytes>)> = Vec::new();
     events.extend(arrivals.parts.iter().map(|&(at, n)| (at, Some(n))));
     events.extend(arrivals.end.map(|(at, _)| (at, None)));
     let mut loss = arrivals.loss;
@@ -421,9 +456,9 @@ fn expected(script: &Script, x: usize, refused: bool, arrivals: &Arrivals, pause
                 ties,
             };
         };
-        let own = script.owner[there..n].contains(&Some(x));
+        let own = script.owner[there.0..n.0].contains(&Some(x));
         there = n;
-        if answer.head > 0 && n >= answer.head {
+        if answer.head.0 > 0 && n >= answer.head {
             if answered.is_none() {
                 (answered, progress) = (Some(at), at);
             }
@@ -465,7 +500,7 @@ fn expected(script: &Script, x: usize, refused: bool, arrivals: &Arrivals, pause
             wait = Some(lost + ANSWER);
         }
     }
-    progress = gone_on(progress, u64::MAX);
+    progress = gone_on(progress, At(u64::MAX));
     over(limits(answered, progress, wait), there, answered, ties)
 }
 
@@ -491,6 +526,7 @@ impl Time for Counting {
     fn turn(&self) {
         self.clock.turn();
     }
+    // Deferrals consume line time and wake due sleepers, as advances do.
     fn slip(&self, by: Duration) {
         self.clock.slip(by);
     }
@@ -507,14 +543,15 @@ impl Time for Counting {
 struct Bell {
     caller: Waker,
     calls: Arc<AtomicUsize>,
-    rung: OnceLock<usize>,
+    rung: OnceLock<Boundary>,
 }
 impl Wake for Bell {
     fn wake(self: Arc<Self>) {
         self.wake_by_ref();
     }
     fn wake_by_ref(self: &Arc<Self>) {
-        self.rung.get_or_init(|| self.calls.load(Ordering::SeqCst));
+        self.rung
+            .get_or_init(|| Boundary(self.calls.load(Ordering::SeqCst)));
         self.caller.wake_by_ref();
     }
 }
@@ -525,7 +562,7 @@ impl Wake for Bell {
 struct Watch {
     calls: Arc<AtomicUsize>,
     /// The end was not there before so many calls.
-    since: usize,
+    since: Boundary,
     /// It came just then, if what was awaited last is the end.
     just: bool,
     bell: Option<Arc<Bell>>,
@@ -552,7 +589,7 @@ impl Watch {
             let waker = Waker::from(Arc::clone(&bell));
             let polled = future.as_mut().poll(&mut Context::from_waker(&waker));
             if polled.is_pending() && bell.rung.get().is_none() {
-                (self.since, self.just) = (self.calls.load(Ordering::SeqCst), false);
+                (self.since, self.just) = (Boundary(self.calls.load(Ordering::SeqCst)), false);
                 self.bell = Some(bell);
             }
             polled
@@ -585,14 +622,14 @@ struct Witness {
     left: usize,
     asked: Asked,
 }
-type Asked = Arc<Mutex<Vec<(u64, usize)>>>;
+type Asked = Arc<Mutex<Vec<(At, Boundary)>>>;
 impl futures_lite::AsyncRead for Witness {
     fn poll_read(
         mut self: Pin<&mut Self>,
         _: &mut Context<'_>,
         buf: &mut [u8],
     ) -> Poll<io::Result<usize>> {
-        let asked = (self.line.now(), self.line.count());
+        let asked = (At(self.line.now()), Boundary(self.line.count()));
         self.asked.lock().unwrap().push(asked);
         let n = self.left.min(buf.len());
         buf[..n].fill(b'u');
@@ -609,19 +646,19 @@ struct Heard {
     /// With the kind of the stream's error behind it.
     end: Result<(), (ErrorKind, Option<io::ErrorKind>)>,
     unprocessed: bool,
-    at: u64,
+    at: At,
     /// How much there was on the first connection before, and how many calls.
-    before: usize,
-    before_calls: usize,
+    before: Written,
+    before_calls: Boundary,
     /// The same when it was over.
-    after: usize,
-    calls: usize,
+    after: Written,
+    calls: Boundary,
     /// The connection had ended it behind so many calls, from the first to the last. See [`Watch`].
-    ended: (usize, usize),
+    ended: (Boundary, Boundary),
     /// When a piece of the body was taken.
-    taken: Vec<u64>,
+    taken: Vec<At>,
     /// When the reader began if it waited first.
-    resumed: Option<u64>,
+    resumed: Option<At>,
 }
 
 async fn exchange(
@@ -633,7 +670,7 @@ async fn exchange(
 ) -> Heard {
     let mut watch = Watch {
         calls: Arc::clone(made),
-        since: made.load(Ordering::SeqCst),
+        since: Boundary(made.load(Ordering::SeqCst)),
         just: false,
         bell: None,
     };
@@ -642,12 +679,12 @@ async fn exchange(
         body: Vec::new(),
         end: Ok(()),
         unprocessed: false,
-        at: 0,
-        before: line.output().len(),
-        before_calls: line.count(),
-        after: 0,
-        calls: 0,
-        ended: (0, 0),
+        at: At(0),
+        before: Written(line.output().len()),
+        before_calls: Boundary(line.count()),
+        after: Written(0),
+        calls: Boundary(0),
+        ended: (Boundary(0), Boundary(0)),
         taken: Vec::new(),
         resumed: None,
     };
@@ -656,20 +693,20 @@ async fn exchange(
         heard.status = Some(response.status.as_u16());
         if let Some((clock, pause)) = pause {
             clock.sleep_until(clock.now() + ms(pause)).await;
-            heard.resumed = Some(line.now());
+            heard.resumed = Some(At(line.now()));
         }
         while let Some(chunk) = watch.until(response.chunk()).await? {
             straumr_fuzz_engine::turn();
-            heard.taken.push(line.now());
+            heard.taken.push(At(line.now()));
             heard.body.extend(chunk);
         }
         Ok::<_, straumr_http::Error>(())
     };
     let end = result.await;
-    heard.calls = line.count();
+    heard.calls = Boundary(line.count());
     let last = if watch.just { watch.since } else { heard.calls };
     heard.ended = (watch.since, last);
-    heard.after = line.output().len();
+    heard.after = Written(line.output().len());
     heard.end = end.map_err(|error| {
         heard.unprocessed = error.unprocessed();
         let mut next = std::error::Error::source(&error);
@@ -684,7 +721,7 @@ async fn exchange(
         }
         (error.kind(), kind)
     });
-    heard.at = line.now();
+    heard.at = At(line.now());
     heard
 }
 type Pause<'a> = Option<(&'a Virtual, u64)>;
@@ -793,7 +830,7 @@ fn pump(data: &[u8], marks: &mut Marks) {
         protocol: policy,
         head_timeout: straumr_base::time::Timeout::After(ms(HEAD)),
         idle_timeout: straumr_base::time::Timeout::After(ms(IDLE)),
-        total_timeout: straumr_base::time::Timeout::After(ms(TOTAL)),
+        total_timeout: straumr_base::time::Timeout::After(ms(TOTAL.0)),
         continue_timeout: straumr_base::time::Timeout::After(ms(CONTINUE)),
         limits,
         ..Config::default()
@@ -867,20 +904,44 @@ struct Case<'a> {
     line: &'a Line,
     other: &'a Line,
     /// When the body of the request was read.
-    asked: Vec<(u64, usize)>,
+    asked: Vec<(At, Boundary)>,
+}
+
+/// Every exchange must have a reason. What more can be predicted
+/// depends on the cost of deferrals and the room available to the reader.
+enum Prediction {
+    Bounded,
+    Room(Option<At>),
+    Exact(Expected),
 }
 
 impl Case<'_> {
+    fn prediction(&self, x: usize, heard: &Heard) -> Prediction {
+        if !self.faults.timed() {
+            return Prediction::Bounded;
+        }
+        let arrivals = self.arrivals(heard);
+        let pause = if self.plan.slow { self.plan.pause } else { 0 };
+        let mut model = expected(self.script, x, self.plan.status(x) == 413, &arrivals, pause);
+        if self.plan.slow && self.fills(x, &model, &arrivals) && !self.unanswered(x, heard, &model)
+        {
+            Prediction::Room(model.answered)
+        } else {
+            model.read_from(pause);
+            Prediction::Exact(model)
+        }
+    }
+
     /// All as the caller of this exchange could have it.
     fn arrivals(&self, heard: &Heard) -> Arrivals {
-        let calls = &self.line.calls()[..heard.calls];
+        let calls = &self.line.calls()[..heard.calls.0];
         // If it never came to that, nothing comes.
-        let from = self.line.gate_opened();
+        let from = self.line.gate_opened().map(At);
         let mut parts = Vec::new();
-        let mut there = 0;
+        let mut there = ScriptBytes(0);
         for (at, bytes) in &self.parts.0 {
-            there += bytes.len();
-            parts.extend(from.map(|from| (from + at, there)));
+            there.0 += bytes.len();
+            parts.extend(from.map(|from| (from + *at, there)));
         }
         let end = self.parts.last() + self.faults.last_after;
         let ends = from.filter(|_| self.faults.last != Last::Silence);
@@ -891,8 +952,8 @@ impl Case<'_> {
         Arrivals {
             parts,
             end: ends.map(|from| (from + end, self.faults.last)),
-            loss: loss.map(|at| calls[at].at),
-            ended_first: ended.is_some_and(|ended| loss.is_none_or(|loss| loss > ended)),
+            loss: loss.map(|at| At(calls[at.0].at)),
+            ended_first: ended.is_some_and(|ended| loss.is_none_or(|loss| loss.0 > ended)),
             surplus: !self.plan.h2 && self.surplus(calls),
             uploaded: !self.plan.expects || self.sent_body(heard),
             writes: self.writes(calls).collect(),
@@ -903,28 +964,20 @@ impl Case<'_> {
         let _heard = Said(&(heard, again, &self.asked));
         let calls = self.line.calls();
         if let Some(loss) = loss_of(&calls) {
-            for call in &calls[loss + 1..] {
+            for call in &calls[loss.after().0..] {
                 assert_eq!(call.way, Way::Read, "output behind a loss");
             }
         }
         for (x, heard) in heard.iter().enumerate() {
-            let arrivals = self.arrivals(heard);
-            let refused = self.plan.status(x) == 413;
-            let pause = if self.plan.slow { self.plan.pause } else { 0 };
-            let mut expected = expected(self.script, x, refused, &arrivals, pause);
             self.has_a_reason(x, heard, marks);
             if !self.begun_by(x, heard) {
-                // It had not begun, and nobody makes it again.
                 assert!(heard.end.is_err());
-            } else if self.plan.slow
-                && self.exact()
-                && self.fills(x, &expected, &arrivals)
-                && !self.unanswered(x, heard, &expected)
-            {
-                self.read_slowly(x, heard, &expected, marks);
-            } else {
-                expected.read_from(pause);
-                self.follows(x, heard, &expected, marks);
+                continue;
+            }
+            match self.prediction(x, heard) {
+                Prediction::Bounded => self.bounded(x, heard, marks),
+                Prediction::Room(answered) => self.read_slowly(x, heard, answered, marks),
+                Prediction::Exact(model) => self.follows(x, heard, &model, marks),
             }
         }
         if self.plan.expects {
@@ -939,61 +992,55 @@ impl Case<'_> {
     /// any more once more than half of that is taken.
     /// It is `expected` if there is room, and what comes after the end of that fills nothing.
     fn fills(&self, x: usize, expected: &Expected, arrivals: &Arrivals) -> bool {
-        let begins = expected.answered.map_or(0, |at| at + self.plan.pause);
+        let begins = expected.answered.map_or(At(0), |at| at + self.plan.pause);
         let begins = begins.min(expected.at);
         let parts = arrivals.parts.iter();
         let there = parts.take_while(|(at, _)| *at <= begins).last();
-        let there = there.map_or(0, |(_, there)| *there);
+        let there = there.map_or(ScriptBytes(0), |(_, there)| *there);
         self.script.exchanges[x].body(there).1.len() > READ_AHEAD / 2
     }
 
-    /// Calls that are held off take no time, so everything has its own.
-    fn exact(&self) -> bool {
-        self.faults.timed()
-    }
-
     /// How much of the script was read by these calls.
-    fn read(&self, calls: &[Call]) -> usize {
-        let read = calls
-            .len()
-            .checked_sub(1)
-            .map(|last| read_by(calls, crate::line::CallNo(last)).0);
+    fn read(&self, calls: &[Call]) -> ScriptBytes {
+        let read = Boundary(calls.len())
+            .last()
+            .map_or(ByteCount(0), |last| read_by(calls, last));
         let settings = if self.plan.h2 { SETTINGS.len() } else { 0 };
-        read.unwrap_or(0).saturating_sub(settings)
+        ScriptBytes(read.0.saturating_sub(settings))
     }
 
     fn surplus(&self, calls: &[Call]) -> bool {
         let complete = self.script.exchanges[0].complete;
         complete.is_some_and(|complete| {
-            let read = read_of(calls, ByteCount(complete));
-            read.is_some_and(|read| read_by(calls, read) > ByteCount(complete))
+            let read = read_of(calls, ByteCount(complete.0));
+            read.is_some_and(|read| read_by(calls, read) > ByteCount(complete.0))
         })
     }
 
     fn sent_body(&self, heard: &Heard) -> bool {
-        self.line.output()[..heard.after].ends_with(&[b'u'; UPLOAD])
+        self.line.output()[..heard.after.0].ends_with(&[b'u'; UPLOAD])
     }
 
     /// Whether the request had gone out by then. On HTTP/2 they go in their order.
     fn begun_by(&self, x: usize, heard: &Heard) -> bool {
-        !self.plan.h2 || streams(&self.line.output()[..heard.after]) > x
+        !self.plan.h2 || streams(&self.line.output()[..heard.after.0]) > x
     }
 
     fn lost_by(&self, heard: &Heard) -> bool {
-        loss_of(&self.line.calls()[..heard.calls]).is_some()
+        loss_of(&self.line.calls()[..heard.calls.0]).is_some()
     }
 
     /// Whether what was read since puts off the limit.
-    fn goes_on(&self, x: usize, then: &Expected, read: usize) -> bool {
+    fn goes_on(&self, x: usize, then: &Expected, read: ScriptBytes) -> bool {
         if then.answered.is_none() {
             return read >= self.script.exchanges[x].head;
         }
-        let read = read.min(self.script.owner.len()).max(then.there);
-        self.script.owner[then.there..read].contains(&Some(x))
+        let read = read.0.min(self.script.owner.len()).max(then.there.0);
+        self.script.owner[then.there.0..read].contains(&Some(x))
     }
 
     /// When a read brought anything of this exchange.
-    fn progress(&self, x: usize, calls: &[Call]) -> Vec<u64> {
+    fn progress(&self, x: usize, calls: &[Call]) -> Vec<At> {
         let mut skip = if self.plan.h2 { SETTINGS.len() } else { 0 };
         let mut owner = &self.script.owner[..];
         let mut progress = Vec::new();
@@ -1006,7 +1053,7 @@ impl Case<'_> {
             let (read, rest) = owner.split_at(n.min(owner.len()));
             owner = rest;
             if read.contains(&Some(x)) {
-                progress.push(call.at);
+                progress.push(At(call.at));
             }
         }
         progress
@@ -1014,27 +1061,31 @@ impl Case<'_> {
 
     /// When the transport took output that counts as progress. That is what has the connection to
     /// itself, and over HTTP/2 only the body of a request, which no plan has there.
-    fn writes(&self, calls: &[Call]) -> impl Iterator<Item = u64> {
+    fn writes(&self, calls: &[Call]) -> impl Iterator<Item = At> {
         let calls = calls.iter().filter(|_| !self.plan.h2);
         let taken = calls
             .filter(|call| call.way == Way::Write && matches!(call.came, Came::Bytes(n) if n > 0));
-        taken.map(|call| call.at)
+        taken.map(|call| At(call.at))
     }
 
     /// The calls that the connection can have known of when it ended this exchange. What it read
     /// between that and the turn of the caller explains nothing.
     fn verdicts<'c>(&self, heard: &Heard, all: &'c [Call]) -> impl Iterator<Item = &'c [Call]> {
-        (heard.ended.0..=heard.ended.1).map(|calls| &all[..calls])
+        heard
+            .ended
+            .0
+            .through(heard.ended.1)
+            .map(|calls| calls.prefix(all))
     }
 
     /// Whether the connection can have found behind these calls that a limit was over which ended
     /// at `first` or up to `last`. It judges as of the beginning of a step, which is when that step
     /// reads. A step without a read has a body in store, and neither of these limits runs then.
     /// After a loss it is that which is told, and an end is told before any limit.
-    fn out_of_time(&self, calls: &[Call], first: u64, last: u64) -> bool {
+    fn out_of_time(&self, calls: &[Call], first: At, last: At) -> bool {
         let judged = calls.iter().rfind(|call| call.way == Way::Read);
         let judged = judged
-            .is_some_and(|call| (first..=last + STEPS * held(self.faults)).contains(&call.at));
+            .is_some_and(|call| (first..=last + STEPS * held(self.faults)).contains(&At(call.at)));
         judged && loss_of(calls).is_none() && !ended(calls)
     }
 
@@ -1050,21 +1101,21 @@ impl Case<'_> {
         let (whole, all) = answer.body(read);
         let since = self.progress(x, calls).into_iter();
         let since = since.chain(self.writes(calls)).chain(heard.taken.clone());
-        let until = since.max().unwrap_or(0) + IDLE;
+        let until = since.max().unwrap_or_default() + IDLE;
         let still = heard.status.is_some()
             && answer.complete.is_none_or(|complete| read < complete)
             && heard.body.starts_with(&whole)
             && all.starts_with(&heard.body)
             && self.out_of_time(calls, until, until);
         let judged = calls.iter().rfind(|call| call.way == Way::Read);
-        still.then(|| judged.is_some_and(|call| call.at > until))
+        still.then(|| judged.is_some_and(|call| At(call.at) > until))
     }
 
     /// When all of the head was read.
-    fn head_read(&self, x: usize, calls: &[Call]) -> u64 {
+    fn head_read(&self, x: usize, calls: &[Call]) -> At {
         let head = self.script.exchanges[x].head;
         let read = (0..calls.len()).find(|&at| self.read(&calls[..=at]) >= head);
-        calls[read.unwrap()].at
+        At(calls[read.unwrap()].at)
     }
 
     /// Whatever goes wrong and however long it takes, all that is given was read before, and an end
@@ -1072,7 +1123,7 @@ impl Case<'_> {
     fn has_a_reason(&self, x: usize, heard: &Heard, marks: &mut Marks) {
         let answer = &self.script.exchanges[x];
         let all = self.line.calls();
-        let calls = &all[..heard.calls];
+        let calls = &all[..heard.calls.0];
         let read = self.read(calls);
         if let Some(status) = heard.status {
             assert_eq!(status, self.plan.status(x));
@@ -1090,7 +1141,7 @@ impl Case<'_> {
         // How long it can take to judge the time and to tell the caller.
         let late = 2 * STEPS * held(self.faults);
         // Whoever sleeps hears nothing meanwhile.
-        assert!(heard.at <= TOTAL.max(heard.resumed.unwrap_or(0)) + late);
+        assert!(heard.at <= TOTAL.max(heard.resumed.unwrap_or_default()) + late);
         // That limit is the caller's own, and is over whatever the connection has to say.
         let total = matches!(heard.end, Err((ErrorKind::TotalTimeout, _)));
         assert_eq!(heard.at >= TOTAL, total, "the time for all of it");
@@ -1100,7 +1151,7 @@ impl Case<'_> {
                 head <= self.begun(x) + HEAD + late,
                 "a head that is too late"
             );
-            let until = loss.map(|loss| calls[loss].at + ANSWER + late);
+            let until = loss.map(|loss| At(calls[loss.0].at) + ANSWER + late);
             assert!(
                 until.is_none_or(|until| head <= until),
                 "a last answer that is too late"
@@ -1142,7 +1193,7 @@ impl Case<'_> {
                     // this stream would have invalidated the earlier verdict.
                     if self.plan.h2
                         && self.plan.second
-                        && self.script.owner[self.read(then)..read].contains(&Some(x))
+                        && self.script.owner[self.read(then).0..read.0].contains(&Some(x))
                     {
                         marks.reached("stream data after idle timeout");
                     }
@@ -1173,19 +1224,19 @@ impl Case<'_> {
     /// The answer never stood still for longer than it may.
     fn kept_going(&self, x: usize, heard: &Heard, calls: &[Call], late: u64) {
         let head = self.head_read(x, calls);
-        let loss = loss_of(calls).map(|loss| calls[loss].at);
+        let loss = loss_of(calls).map(|loss| At(calls[loss.0].at));
         let mut reads = self.progress(x, calls);
         if self.script.exchanges[x].complete.is_none() {
             // The end of the input is the last word of this answer.
             let end = calls.iter().rfind(|call| call.way == Way::Read);
-            reads.extend(end.map(|call| call.at));
+            reads.extend(end.map(|call| At(call.at)));
         }
         // These start the time without progress again, but not that for the last answer.
-        let others: Vec<u64> = self.writes(calls).chain(heard.taken.clone()).collect();
+        let others: Vec<At> = self.writes(calls).chain(heard.taken.clone()).collect();
         for &at in reads.iter().filter(|&&at| at > head) {
-            let last = |of: &[u64]| {
+            let last = |of: &[At]| {
                 let before = of.iter().copied().filter(|&before| before < at);
-                before.max().unwrap_or(0).max(head)
+                before.max().unwrap_or_default().max(head)
             };
             let before = last(&reads);
             assert!(
@@ -1202,13 +1253,13 @@ impl Case<'_> {
 
     /// When the connection took a request on: once a read had found nothing that was there before
     /// it.
-    fn begun(&self, x: usize) -> u64 {
+    fn begun(&self, x: usize) -> At {
         let (calls, output) = (self.line.calls(), self.line.output());
         let write = calls
             .iter()
             .find(|call| call.way == Way::Write && (x == 0 || streams(&output[..call.output]) > x));
         // If it never did, only the time of the whole call is there to end it.
-        write.map_or(TOTAL, |call| call.at)
+        write.map_or(TOTAL, |call| At(call.at))
     }
 
     fn lost(&self) -> (ErrorKind, Option<io::ErrorKind>) {
@@ -1255,21 +1306,20 @@ impl Case<'_> {
             })
     }
 
-    fn follows(&self, x: usize, heard: &Heard, expected: &Expected, marks: &mut Marks) {
-        if !self.exact() {
-            // Reads that are put off for long do not put off the limits. Only the time for all of it
-            // can keep a head that was read from the caller.
-            let calls = self.line.calls();
-            let total = matches!(heard.end, Err((ErrorKind::TotalTimeout, _)));
-            let kept = total && self.read(&calls[..heard.calls]) >= self.script.exchanges[x].head;
-            if heard.status.is_none() && !kept {
-                let loss = loss_of(&calls).map(|at| calls[at].at + ANSWER);
-                let until = (self.begun(x) + HEAD).min(loss.unwrap_or(u64::MAX));
-                assert!(heard.at <= until + 2 * STEPS * held(self.faults), "{until}");
-                marks.reached("held off");
-            }
-            return;
+    fn bounded(&self, x: usize, heard: &Heard, marks: &mut Marks) {
+        // Reads that are put off for long do not put off the limits. Only the time for all of it
+        // can keep a head that was read from the caller.
+        let calls = self.line.calls();
+        let total = matches!(heard.end, Err((ErrorKind::TotalTimeout, _)));
+        let kept = total && self.read(&calls[..heard.calls.0]) >= self.script.exchanges[x].head;
+        if heard.status.is_none() && !kept {
+            let loss = loss_of(&calls).map(|at| At(calls[at.0].at) + ANSWER);
+            let until = (self.begun(x) + HEAD).min(loss.unwrap_or(At(u64::MAX)));
+            assert!(heard.at <= until + 2 * STEPS * held(self.faults), "{until}");
+            marks.reached("held off");
         }
+    }
+    fn follows(&self, x: usize, heard: &Heard, expected: &Expected, marks: &mut Marks) {
         let end = self.end(heard);
         let fits = |expected: &&Expected| {
             expected.ends.contains(&end)
@@ -1290,7 +1340,7 @@ impl Case<'_> {
             (End::Done, true) => "answer behind a loss",
             (End::Done, false) => "answer",
             (End::Lost, _) if expected.answered.is_some() => "body cut by a loss",
-            (End::Lost, _) if heard.at == HEAD => "head timeout behind a loss",
+            (End::Lost, _) if heard.at == At(HEAD) => "head timeout behind a loss",
             (End::Lost, _) => "no answer behind a loss",
             (End::Failed(ErrorKind::UploadCutShort), _) => "cut short",
             (End::Failed(ErrorKind::HeadTimeout), _) => "head timeout",
@@ -1306,23 +1356,23 @@ impl Case<'_> {
 
     /// While there is no room for more the time of the server stands still, and all that came
     /// meanwhile is given.
-    fn read_slowly(&self, x: usize, heard: &Heard, expected: &Expected, marks: &mut Marks) {
+    fn read_slowly(&self, x: usize, heard: &Heard, answered: Option<At>, marks: &mut Marks) {
         let answer = &self.script.exchanges[x];
-        let Some(answered) = expected.answered else {
+        let Some(answered) = answered else {
             return;
         };
-        let from = self.line.gate_opened().unwrap();
+        let from = self.line.gate_opened().map(At).unwrap();
         let resumed = answered + self.plan.pause;
         let complete = answer
             .complete
-            .filter(|&complete| self.parts.bytes().len() >= complete);
+            .filter(|&complete| self.parts.bytes().len() >= complete.0);
         let Some(complete) = complete else {
             // All that there will ever be has come before the reader begins, and nothing is lost. Then
             // the end is what it would be with room for it, seen from there on.
             let last = from + self.parts.last();
             let silent = self.faults.last == Last::Silence;
             if silent && last <= resumed && resumed + IDLE < TOTAL && !self.lost_by(heard) {
-                let (_, all) = answer.body(self.parts.bytes().len());
+                let (_, all) = answer.body(ScriptBytes(self.parts.bytes().len()));
                 assert_eq!(heard.body, all, "less than there was");
                 assert_eq!(heard.end, Err((ErrorKind::IdleTimeout, None)));
                 assert_eq!(
@@ -1338,10 +1388,10 @@ impl Case<'_> {
             .parts
             .0
             .iter()
-            .take_while(|(at, _)| from + at <= answered);
+            .take_while(|(at, _)| from + *at <= answered);
         let there = came_with.map(|(_, bytes)| bytes.len()).sum();
-        let full = answer.body(there).1.len() >= 32;
-        if full && from + self.parts.arrival(complete) <= resumed && resumed < TOTAL {
+        let full = answer.body(ScriptBytes(there)).1.len() >= 32;
+        if full && from + self.parts.arrival(complete.0) <= resumed && resumed < TOTAL {
             assert_eq!(heard.end, Ok(()), "it was all there");
             assert_eq!(heard.at, resumed);
             if self.lost_by(heard) && resumed > answered + ANSWER {
@@ -1366,9 +1416,9 @@ impl Case<'_> {
                 (until..=last).contains(&asked) && asked < TOTAL,
                 "{asked} {until}"
             );
-            let answered = read_of(&self.line.calls(), ByteCount(head));
+            let answered = read_of(&self.line.calls(), ByteCount(head.0));
             assert!(
-                answered.is_none_or(|read| before <= read.0),
+                answered.is_none_or(|read| !before.includes(read)),
                 "it was answered"
             );
         }
@@ -1382,7 +1432,7 @@ impl Case<'_> {
         if settled.is_none_or(|at| at > last) {
             assert!(asked.is_some(), "the body never goes out");
             marks.reached("upload");
-        } else if self.exact() && settled < Some(until) {
+        } else if self.faults.timed() && settled < Some(until) {
             assert!(self.asked.is_empty(), "a body that nobody wants is read");
             assert!(!self.line.output().ends_with(b"u"));
             marks.reached("no upload");
@@ -1395,17 +1445,17 @@ impl Case<'_> {
             return;
         };
         // Later it cannot be told from an answer.
-        let came = self.parts.bytes().len() > complete;
-        if !came || self.parts.arrival(complete) != self.parts.arrival(complete + 1) {
+        let came = self.parts.bytes().len() > complete.0;
+        if !came || self.parts.arrival(complete.0) != self.parts.arrival(complete.0 + 1) {
             return;
         }
         assert_eq!(
-            self.line.output().len(),
+            Written(self.line.output().len()),
             again.before,
             "sent where nothing can be trusted"
         );
         // Nor was that tried, and refused.
-        let since = &self.line.calls()[again.before_calls..again.calls];
+        let since = &self.line.calls()[again.before_calls.until(again.calls)];
         assert!(
             !since.iter().any(|call| call.way == Way::Write),
             "nothing more is to be sent there"

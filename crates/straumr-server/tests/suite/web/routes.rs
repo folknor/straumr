@@ -678,7 +678,7 @@ fn a_path_that_is_rewritten_into_none_is_a_500() {
         app.routes.sync_layer(|req, next| {
             assert_eq!(req.head().target(), "/a?q");
             let reply = next.run(req);
-            let error = reply.error().unwrap();
+            let error = reply.outcome().failure().unwrap();
             assert!(error.to_string().contains("rewrite_path"));
             let error = error
                 .get_ref()
@@ -718,7 +718,8 @@ fn a_rewrite_that_exceeds_the_line_ceiling_keeps_the_refusal() {
     let reply = ask(&app, "GET /a", "");
     assert_eq!(reply.response().status(), 500);
     let error = reply
-        .error()
+        .outcome()
+        .failure()
         .unwrap()
         .get_ref()
         .unwrap()
@@ -826,7 +827,7 @@ fn values_go_from_a_layer_to_the_handler_and_back() {
     for line in ["GET /without", "GET /io"] {
         let reply = app.call_blocking(request(line, ""));
         assert_eq!(reply.response().status(), 500, "{line}");
-        let error = reply.error().unwrap().get_ref().unwrap();
+        let error = reply.outcome().failure().unwrap().get_ref().unwrap();
         let missing: &NoValue = error.downcast_ref().unwrap();
         assert!(missing.type_name().ends_with("Tenant"), "{missing}");
         // Nothing of it goes out.
@@ -1017,5 +1018,89 @@ fn collected_typed_handlers_keep_the_content_declaration() {
             .body("42")
             .unwrap();
         assert_eq!(app.call_blocking(request).response().status(), expected);
+    }
+}
+
+#[test]
+fn query_needs_one_type_before_any_handler_can_run() {
+    use straumr_server::web::Handler;
+    let log = Log::default();
+    let mut app = App::default();
+    for method in [Method::POST, Method::QUERY] {
+        app.routes
+            .add(
+                method,
+                "/q",
+                BodyLimit(8),
+                Handler::blocking(log.handler("called")),
+            )
+            .sync_layer(log.pass("layer"));
+    }
+    app.routes.add(
+        Method::GET,
+        "/get",
+        NONE,
+        Handler::blocking(log.handler("get")),
+    );
+    check(
+        &app,
+        &log,
+        &[
+            ("QUERY /q", "", 400, &["layer"]),
+            ("POST /q", "", 200, &["layer", "called"]),
+            ("QUERY /get", "", 405, &[]),
+            ("QUERY /gone", "", 404, &[]),
+        ],
+    );
+    let oversized = Request::build(Method::QUERY, "/q")
+        .header("host", "a")
+        .body("123456789")
+        .unwrap();
+    assert_eq!(app.call_blocking(oversized).response().status(), 400);
+    assert_eq!(log.take(), ["layer"]);
+    for (fields, status) in [
+        (&[][..], 400),
+        (&[""][..], 400),
+        (&["text/plain", "text/plain"][..], 400),
+        (&["text/plain"][..], 200),
+    ] {
+        let mut req = Request::build(Method::QUERY, "/q").header("host", "a");
+        for field in fields {
+            req = req.header("content-type", *field);
+        }
+        let reply = app.call_blocking(req.body("x").unwrap());
+        assert_eq!(reply.response().status(), status);
+        assert_eq!(
+            log.take(),
+            if status == 400 {
+                &["layer"][..]
+            } else {
+                &["layer", "called"][..]
+            }
+        );
+    }
+}
+
+#[test]
+fn replacing_a_query_cannot_supply_or_remove_its_required_type() {
+    use straumr_server::web::Handler;
+    for original in [true, false] {
+        let query = move |typed| {
+            let mut req = Request::build(Method::QUERY, "/").header("host", "a");
+            if typed {
+                req = req.header("content-type", "text/plain");
+            }
+            req.body("").unwrap()
+        };
+        let mut app = App::default();
+        app.routes
+            .add(
+                Method::QUERY,
+                "/",
+                NONE,
+                Handler::blocking(|_| -> Response { panic!("called") }),
+            )
+            .sync_layer(move |_, next| next.run(query(!original)));
+        assert_eq!(app.call_blocking(query(original)).response().status(), 400);
     }
 }

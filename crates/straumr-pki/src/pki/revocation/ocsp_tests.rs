@@ -6,11 +6,11 @@ use crate::pki::{
     test_support::validity,
 };
 use crate::refusal::expect::*;
-use crate::test_util::{rsa_test_key_a, rsa_test_key_b};
 use crate::x509::{CertSigner, DistinguishedName, extension};
 use alloc::{vec, vec::Vec};
 use straumr_crypto::keys::AnyPublicKey;
 use straumr_crypto::rsa::RsaPrivateKey;
+use straumr_test_crypto::{rsa_test_key_a, rsa_test_key_b};
 
 /// OCSP fixtures carry their own freshness interval.
 fn window() -> (Time, Time) {
@@ -572,7 +572,7 @@ fn distrusted_delegated_responder_is_refused() {
     use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
     let p = pki();
     let policy = SignaturePolicy::modern();
-    let mut rng = crate::test_util::drbg(b"ocsp-responder", b"n");
+    let mut rng = straumr_test_crypto::drbg(b"ocsp-responder", b"n");
     let responder_key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
     let responder = Certificate::fixture(
         &CertSigner::Rsa(&p.root_key),
@@ -770,7 +770,7 @@ fn delegated_responder_revocation_follows_crls_unless_nocheck() {
     use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
     let p = pki();
     let policy = SignaturePolicy::modern();
-    let mut rng = crate::test_util::drbg(b"ocsp-nocheck", b"n");
+    let mut rng = straumr_test_crypto::drbg(b"ocsp-nocheck", b"n");
     let responder_key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
     let root_name = DistinguishedName::common_name("Stapling Root");
     let responder_with = |serial: u64, more: &[Extension]| {

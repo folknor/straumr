@@ -31,10 +31,19 @@ use std::{
 use source::Reader;
 
 const LIST: &str = include_str!("readers.txt");
-const MILESTONES: [&str; 2] = [
-    include_str!("../../../fuzz/milestones.txt"),
-    include_str!("../../../fuzz-ws/milestones.txt"),
-];
+/// A package declares its targets here. The workspace check independently
+/// requires a declaration for every binary that uses the engine.
+fn packages() -> Vec<std::path::PathBuf> {
+    let tools = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let mut dirs: Vec<_> = std::fs::read_dir(tools)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|dir| dir.join("milestones.txt").is_file())
+        .collect();
+    dirs.sort();
+    assert!(!dirs.is_empty());
+    dirs
+}
 
 /// The marks of all targets, as `TARGET: MARK`.
 fn marks(milestones: &[&str]) -> BTreeSet<String> {
@@ -122,7 +131,12 @@ fn faults(list: &str, readers: &BTreeSet<Reader>, marks: &BTreeSet<String>) -> V
 #[test]
 fn every_reader_is_accounted_for() {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates");
-    let faults = faults(LIST, &source::readers(&crates), &marks(&MILESTONES));
+    let lists: Vec<_> = packages()
+        .iter()
+        .map(|dir| std::fs::read_to_string(dir.join("milestones.txt")).unwrap())
+        .collect();
+    let lists: Vec<_> = lists.iter().map(String::as_str).collect();
+    let faults = faults(LIST, &source::readers(&crates), &marks(&lists));
     assert!(faults.is_empty(), "readers.txt:\n{}", faults.join("\n"));
 }
 

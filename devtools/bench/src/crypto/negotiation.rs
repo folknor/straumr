@@ -4,9 +4,10 @@
 use super::signature::key_name;
 use super::{Identity, put_kernels};
 use crate::common::{Args, Failure, Outcome, Report};
+use crate::tls_fixture::{FixturePolicy, LOAD};
 use straumr_bench::figure::field;
 use straumr_crypto::ec::CurveId;
-use straumr_pki::{CertificateReason, IssuerPolicy};
+use straumr_pki::CertificateReason;
 use straumr_tls::tls::{
     AlertDescription, ClientAuth, ClientConfig, ClientPolicy, Connection, Error, HandshakeInfo,
     Mismatch, NamedGroup, PrivateAuthentication, PrivateExchange, ProtocolVersion, ServerConfig,
@@ -95,44 +96,7 @@ fn pick<'a, T>(
         .ok_or_else(|| format!("unknown --{name}").into())
 }
 
-/// Everything until neither end has more to say, alerts included.
-#[derive(Default)]
-struct Exchange {
-    client: Option<Error>,
-    server: Option<Error>,
-    client_bytes: u64,
-    server_bytes: u64,
-}
-
-impl Exchange {
-    fn run(c: &mut Connection, s: &mut Connection, wire: &mut Vec<u8>) -> Self {
-        let mut all = Self::default();
-        loop {
-            let up = pass(c, s, wire, &mut all.server);
-            let down = pass(s, c, wire, &mut all.client);
-            all.client_bytes += up;
-            all.server_bytes += down;
-            if up == 0 && down == 0 {
-                return all;
-            }
-        }
-    }
-}
-
-/// Hands on what `from` has to say. An end that failed is told nothing more.
-fn pass(
-    from: &mut Connection,
-    to: &mut Connection,
-    wire: &mut Vec<u8>,
-    failed: &mut Option<Error>,
-) -> u64 {
-    wire.clear();
-    let n = from.pop_into(wire);
-    if n > 0 && failed.is_none() {
-        *failed = to.feed(wire).err();
-    }
-    n as u64
-}
+use crate::tls_fixture::Exchange;
 
 /// What both ends say of a handshake that completed.
 type Settled = (Option<HandshakeInfo>, Option<HandshakeInfo>);
@@ -146,7 +110,7 @@ fn check(
 ) -> Result<Settled, Failure> {
     use Error::{AlertReceived, Certificate, CertificateRequired, NothingInCommon, OfferRefused};
     let as_asked = match (ending, &exchange.client, &exchange.server) {
-        (Ending::Completed, None, None) => c.is_handshake_complete() && s.is_handshake_complete(),
+        (Ending::Completed, _, _) => exchange.succeeded(c, s),
         (Ending::NoGroup, Some(OfferRefused(_)), Some(NothingInCommon(Mismatch::Group))) => true,
         (
             Ending::UnknownIssuer,
@@ -228,7 +192,7 @@ impl Setting<'_> {
             Some((exchange, authentication)) => {
                 ClientPolicy::private_with(exchange, authentication)
             }
-            None => ClientPolicy::public().issuers(IssuerPolicy::accept_p256()),
+            None => LOAD.client_policy(),
         };
         policy = policy.versions(self.versions.client);
         if let Some(groups) = self.client_groups() {
@@ -257,7 +221,7 @@ impl Setting<'_> {
             Some((exchange, authentication)) => {
                 ServerPolicy::private_with(exchange, authentication)
             }
-            None => ServerPolicy::public().issuers(IssuerPolicy::accept_p256()),
+            None => LOAD.server_policy(),
         };
         policy = policy.versions(self.versions.server);
         if let Some(group) = self.group {
@@ -369,7 +333,7 @@ pub(super) fn run(
     let mut handshake = || -> Result<(Exchange, Settled), Failure> {
         let mut c = Connection::client(&client_config).map_err(|e| format!("client: {e:?}"))?;
         let mut s = Connection::server(&server_config);
-        let exchange = Exchange::run(&mut c, &mut s, &mut wire);
+        let exchange = Exchange::run(&mut c, &mut s, &mut wire)?;
         let settled = check(ending, &exchange, &c, &s)?;
         Ok((exchange, settled))
     };

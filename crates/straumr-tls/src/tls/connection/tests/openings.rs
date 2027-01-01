@@ -25,7 +25,7 @@ pub(super) fn server(versions: &[ProtocolVersion]) -> Connection {
 }
 
 fn server_config(versions: &[ProtocolVersion]) -> ServerConfig {
-    let key = crate::test_util::p384_key(b"opening");
+    let key = straumr_test_crypto::p384_key(b"opening");
     let validity = validity();
     let name = DistinguishedName::common_name("opening.example");
     let signer = CertSigner::Ecdsa(&key);

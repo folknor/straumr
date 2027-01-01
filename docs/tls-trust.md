@@ -374,7 +374,9 @@ remains `(MIT OR Apache-2.0) AND MPL-2.0`.
   checked with `ClientConfig::builder_without_trust(...).check()`, which cannot be built.
 - **`straumr-http`:** `TlsPolicy::default()` captures the configured root locations at
   construction. It reads them lazily on the first TLS connection. If the source fails,
-  the dial stops with `ErrorKind::TlsSetup` and `TlsSetupError::Roots` carries the `RootsError`.
+  `TlsSetupError::Roots` carries the `RootsError`. The kind is `ErrorKind::TlsSetup`
+  unless the cause selected by the loader reports a shortage of descriptors, buffers
+  or memory on this host. Then it is `ErrorKind::Local(LocalKind::Tls)`.
   If no worker can load them or return a result, the kind is `ErrorKind::Local(LocalKind::TlsWorker(why))`.
   Clones share the roots once they are loaded. Connections that wait for the same
   load share its failure too. The next connection after that loads again, without a pause: a

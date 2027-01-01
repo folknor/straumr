@@ -25,7 +25,7 @@ fn build_propagation_chain(
     };
     use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
 
-    let mut rng = crate::test_util::drbg(b"nc-propagate", b"n");
+    let mut rng = straumr_test_crypto::drbg(b"nc-propagate", b"n");
     let root_key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
     let sub1_key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
     let sub2_key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
@@ -227,7 +227,7 @@ fn build_anchor_nc_chain(
     };
     use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
 
-    let mut rng = crate::test_util::drbg(b"anchor-nc", b"n");
+    let mut rng = straumr_test_crypto::drbg(b"anchor-nc", b"n");
     let root_key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
     let int_key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
     let leaf_key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
@@ -548,7 +548,7 @@ fn nc_self_issued_intermediate_is_skipped() {
         },
     };
     use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
-    let mut rng = crate::test_util::drbg(b"nc-self-issued", b"n");
+    let mut rng = straumr_test_crypto::drbg(b"nc-self-issued", b"n");
     let root_key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
     let int_key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
     let int2_key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
@@ -678,7 +678,7 @@ fn nc_self_issued_intermediate_is_skipped() {
 fn rollover_and_alternate_issuers_keep_independent_path_state() {
     use crate::x509::{CertSigner, extension::*};
     use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
-    let mut rng = crate::test_util::drbg(b"policy-rollover", b"n");
+    let mut rng = straumr_test_crypto::drbg(b"policy-rollover", b"n");
     let mut key = || EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
     let root = key();
     let old = key();

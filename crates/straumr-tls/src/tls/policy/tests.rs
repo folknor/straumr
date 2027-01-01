@@ -677,7 +677,7 @@ fn a_rule_for_issuers_replaces_another_and_never_widens() {
                 .err()
                 .map(|error| {
                     assert_eq!(error, beyond(PolicySetting::Issuers));
-                    straumr_pki::ConfigError::IssuerConflict
+                    straumr_pki::IssuerConflict
                 });
             assert_eq!(
                 offline

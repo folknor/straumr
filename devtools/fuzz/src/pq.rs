@@ -2,11 +2,7 @@
 //! The engine caps inputs at [`MAX_INPUT`](straumr_fuzz_engine::MAX_INPUT) bytes. An offset
 //! reaches even the last
 //! hint of a 4627-byte signature and the end of an expanded private key.
-use std::sync::{Arc, LazyLock};
-#[path = "../../../crates/straumr-crypto/src/fixture_drbg.rs"]
-pub(crate) mod fixture_drbg;
-use fixture_drbg::FixtureDrbg;
-use straumr_base::entropy::{EntropyError, EntropySource};
+use std::sync::LazyLock;
 use straumr_crypto::{
     der::{Reader, encode_integer, encode_octet_string, encode_sequence, encode_tlv},
     hash::Sha256,
@@ -14,11 +10,9 @@ use straumr_crypto::{
     mldsa::{MlDsaPrivateKey, MlDsaPublicKey, MlDsaSignature, ParameterSet},
 };
 use straumr_fuzz_engine::{Marks, Seed, Target};
-use straumr_pki::{RootCertStore, x509::Certificate};
-use straumr_tls::tls::{
-    ClientConfig, ClientPolicy, Connection, Identity, PrivateAuthentication, PrivateExchange,
-    RootTrust, ServerConfig, ServerPolicy, SigningKey,
-};
+use straumr_pki::x509::Certificate;
+use straumr_test_crypto::FixtureDrbg;
+use straumr_tls::tls::{Identity, SigningKey};
 
 pub(super) const TARGETS: &[Target] = &[
     Target {
@@ -62,33 +56,9 @@ pub(super) const TARGETS: &[Target] = &[
         },
         mutate: None,
     },
-    Target {
-        name: "p384_mlkem1024_client_share",
-        run: client_share,
-        words: crate::client_hello::WORDS,
-        seeds: || {
-            vec![
-                Seed::new("whole", [], &["accepted"]),
-                Seed::new("another byte", [0, 0, 1], &[]),
-            ]
-        },
-        mutate: None,
-    },
-    Target {
-        name: "p384_mlkem1024_server_share",
-        run: server_share,
-        words: crate::client_hello::WORDS,
-        seeds: || {
-            vec![
-                Seed::new("whole", [], &["accepted"]),
-                Seed::new("another byte", [0, 0, 1], &[]),
-            ]
-        },
-        mutate: None,
-    },
 ];
 
-fn edited(original: &[u8], edits: &[u8]) -> Vec<u8> {
+pub(super) fn edited(original: &[u8], edits: &[u8]) -> Vec<u8> {
     let mut out = original.to_vec();
     let (chunks, tail) = edits.as_chunks::<3>();
     for change in chunks {
@@ -109,7 +79,7 @@ struct Fixture {
     containers: [Vec<u8>; 5],
 }
 
-use crate::fixtures::{now, validity};
+use crate::fixtures::validity;
 
 static SETS: LazyLock<[Fixture; 3]> = LazyLock::new(|| {
     use ParameterSet::{MlDsa44, MlDsa65, MlDsa87};
@@ -235,106 +205,5 @@ fn der(data: &[u8], marks: &mut Marks) {
                 marks.reached("identity");
             }
         }
-    }
-}
-
-// Reproducible hellos only. No traffic leaves this process.
-struct Fixed;
-impl EntropySource for Fixed {
-    fn try_fill(&self, dest: &mut [u8]) -> Result<(), EntropyError> {
-        dest.fill(1);
-        Ok(())
-    }
-}
-
-static PEERS: LazyLock<(straumr_tls::tls::ClientTarget, ServerConfig)> = LazyLock::new(|| {
-    let mut rng = FixtureDrbg::<Sha256>::new(b"fuzz hybrid", b"fixture").unwrap();
-    let (cert, key) = Certificate::loopback_server_with_rng(
-        &validity(),
-        &[straumr_pki::ReferenceName::parse("localhost").unwrap()],
-        &mut rng,
-    )
-    .unwrap();
-    let mut roots = RootCertStore::new();
-    roots.add_der(cert.to_der()).unwrap();
-    let id = Identity::new(vec![cert.to_der().to_vec()], SigningKey::Ecdsa(key)).unwrap();
-    let exchange = PrivateExchange::Secp384r1MlKem1024;
-    let auth = PrivateAuthentication::P384;
-    let suites = [straumr_tls::tls::SupportedCipherSuite::Aes128GcmSha256];
-    let client = ClientConfig::builder(
-        ClientPolicy::private_with(exchange, auth).cipher_suites(&suites),
-        RootTrust::new(roots).unwrap().verification_time(now()),
-    )
-    .server_name("localhost")
-    .rng(Arc::new(Fixed))
-    .build()
-    .unwrap();
-    let server = ServerConfig::builder(
-        ServerPolicy::private_with(exchange, auth).cipher_suites(&suites),
-        id,
-    )
-    .rng(Arc::new(Fixed))
-    .build()
-    .unwrap();
-    (client, server)
-});
-
-// Keep framing intact for substitutions. A deletion or insertion updates
-// all enclosing lengths so malformed shares reach the group decoder.
-fn mutate_share(mut wire: Vec<u8>, edits: &[u8], speaker: crate::tls_peers::Endpoint) -> Vec<u8> {
-    let at = wire
-        .windows(4)
-        .position(|w| w == [0x11, 0xed, 0x06, 0x81])
-        .unwrap();
-    let start = at + 4;
-    let end = start + 1665;
-    let share = edited(&wire[start..end], edits);
-    let delta = isize::try_from(share.len()).unwrap() - 1665;
-    let mut lengths = vec![3, 7, at + 2];
-    if speaker == crate::tls_peers::Endpoint::Client {
-        let suites = 44 + usize::from(wire[43]);
-        let compression =
-            suites + 2 + usize::from(u16::from_be_bytes([wire[suites], wire[suites + 1]]));
-        lengths.extend([
-            compression + 1 + usize::from(wire[compression]),
-            at - 4,
-            at - 2,
-        ]);
-    } else {
-        lengths.extend([47 + usize::from(wire[43]), at - 2]);
-    }
-    for i in lengths {
-        let n = u16::from_be_bytes([wire[i], wire[i + 1]]);
-        let n = usize::from(n).checked_add_signed(delta).unwrap();
-        wire[i..i + 2].copy_from_slice(&u16::try_from(n).unwrap().to_be_bytes());
-    }
-    drop(wire.splice(start..end, share));
-    wire
-}
-
-fn client_share(data: &[u8], marks: &mut Marks) {
-    let hello = Connection::client(&PEERS.0).unwrap().pop();
-    let mut server = Connection::server(&PEERS.1);
-    let result = server.feed(&mutate_share(
-        hello,
-        data,
-        crate::tls_peers::Endpoint::Client,
-    ));
-    if result.is_ok() {
-        marks.reached("accepted");
-    }
-}
-
-fn server_share(data: &[u8], marks: &mut Marks) {
-    let mut client = Connection::client(&PEERS.0).unwrap();
-    let mut server = Connection::server(&PEERS.1);
-    server.feed(&client.pop()).unwrap();
-    let result = client.feed(&mutate_share(
-        server.pop(),
-        data,
-        crate::tls_peers::Endpoint::Server,
-    ));
-    if result.is_ok() {
-        marks.reached("accepted");
     }
 }

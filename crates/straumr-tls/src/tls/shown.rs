@@ -27,21 +27,19 @@ mod tests {
     use crate::x509::{Certificate, Error};
     use alloc::vec;
     use straumr_crypto::algorithm_oid;
-    use straumr_crypto::der::{
-        Oid, encode_bit_string, encode_context, encode_null, encode_oid, encode_sequence,
-    };
+    use straumr_crypto::der::{Oid, encode_bit_string, encode_null, encode_oid, encode_sequence};
     use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
     use straumr_crypto::hash::Sha1;
     use straumr_crypto::rsa::RsaPrivateKey;
     use straumr_pki::issue::fixtures::{build_tbs_raw, legacy_extensions};
 
     fn ecdsa(curve: CurveId, seed: &[u8]) -> SigningKey {
-        let mut rng = crate::test_util::drbg(seed, b"shown");
+        let mut rng = straumr_test_crypto::drbg(seed, b"shown");
         SigningKey::Ecdsa(EcdsaPrivateKey::try_generate(curve, &mut rng).unwrap())
     }
 
     fn rsa() -> RsaPrivateKey {
-        crate::test_util::rsa_test_key_a()
+        straumr_test_crypto::rsa_test_key_a()
     }
 
     fn signer(key: &SigningKey) -> CertSigner<'_> {
@@ -274,18 +272,10 @@ mod tests {
             let null = if null { encode_null() } else { Vec::new() };
             encode_sequence(&[encode_oid(id), null].concat())
         };
-        let hash = |id: Oid<'_>| plain(id, false);
-        let mgf =
-            |id: Oid<'_>| encode_sequence(&[encode_oid(algorithm_oid::ID_MGF1), hash(id)].concat());
-        let pss = |fields: &[Vec<u8>]| {
-            let params = encode_sequence(&fields.concat());
-            encode_sequence(&[encode_oid(algorithm_oid::ID_RSASSA_PSS), params].concat())
-        };
+        use straumr_test_crypto::pss::{Null::Omitted, hash_field, identifier, mask_field};
+        let pss = |fields: &[Vec<u8>]| identifier(&encode_sequence(&fields.concat()));
         let (sha1, sha256) = (algorithm_oid::ID_SHA1, algorithm_oid::ID_SHA256);
-        let sound = [
-            encode_context::<0>(&hash(sha256)),
-            encode_context::<1>(&mgf(sha256)),
-        ];
+        let sound = [hash_field(sha256, Omitted), mask_field(sha256, Omitted)];
         for (algorithm, broken) in [
             (plain(algorithm_oid::SHA1_WITH_RSA, true), true),
             (
@@ -312,10 +302,7 @@ mod tests {
             (pss(&[]), true),
             (pss(&sound[..1]), true),
             (pss(&sound[1..]), true),
-            (
-                pss(&[encode_context::<0>(&hash(sha1)), sound[1].clone()]),
-                true,
-            ),
+            (pss(&[hash_field(sha1, Omitted), sound[1].clone()]), true),
             (pss(&sound), false),
             (plain(algorithm_oid::SHA256_WITH_RSA, true), false),
             // Others may know what this crate does not.

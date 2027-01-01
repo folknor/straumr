@@ -508,7 +508,10 @@ fn a_handler_without_a_place_answers_503() {
     let request = Request::build(Method::GET, "/").header("host", "a");
     let reply = app.call_blocking(request.body("").unwrap());
     assert_eq!(reply.response().status(), 503);
-    assert_eq!(reply.error().map(std::io::Error::kind), None::<ErrorKind>);
-    let refusal = reply.refusal().unwrap();
+    assert_eq!(
+        reply.outcome().failure().map(std::io::Error::kind),
+        None::<ErrorKind>
+    );
+    let refusal = reply.outcome().refusal().unwrap();
     assert!(matches!(refusal, Refusal::Place(NoPlace::Full)));
 }

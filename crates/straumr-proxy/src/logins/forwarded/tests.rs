@@ -88,7 +88,7 @@ fn a_head_without_a_login_gets_one_before_it_goes_out() {
             &Target::parse("http://o/").unwrap(),
             Limits::default(),
             crate::auth::RouteLogin::select(&proxy, None),
-            Arc::new(straumr_base::entropy::OsRng),
+            straumr_base::entropy::SharedEntropy::default(),
             Arc::clone(&forward.nonces),
         )
         .unwrap()
@@ -302,7 +302,7 @@ fn a_concurrent_digest_challenge_reaches_heads_that_have_not_begun() {
             &Target::parse("http://o/").unwrap(),
             Limits::default(),
             crate::auth::RouteLogin::select(&proxy, None),
-            Arc::new(straumr_base::entropy::OsRng),
+            straumr_base::entropy::SharedEntropy::default(),
             Arc::clone(&nonces),
         )
         .unwrap()

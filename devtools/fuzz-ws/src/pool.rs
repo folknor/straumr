@@ -17,7 +17,7 @@ use std::{
     num::NonZeroUsize,
     pin::Pin,
     sync::{Arc, Mutex},
-    task::{Context, Poll, Waker},
+    task::{Context, Poll},
     time::Duration,
 };
 use straumr_fuzz_engine::wire::{Cue, code};
@@ -105,7 +105,7 @@ struct Server {
     read: usize,
     /// The numbers of the requests, each with the round in which it came.
     asked: Vec<(usize, usize)>,
-    reader: Option<Waker>,
+    waiter: straumr_fuzz_engine::wire::ReplyWaiter,
     open: bool,
     /// It was idle for too long.
     expired: bool,
@@ -177,9 +177,6 @@ impl Server {
                 self.conduct
             );
             self.answer(n);
-            if let Some(reader) = self.reader.take() {
-                reader.wake();
-            }
         }
     }
 
@@ -236,11 +233,17 @@ impl Line {
         let mut world = self.world.lock().unwrap();
         let round = world.round;
         let server = &mut world.servers[self.at];
+        let before = server.asked.len();
         let answer = run(server, round);
-        if matches!(answer, Answer::Nothing) {
-            server.reader = Some(cx.waker().clone());
-        }
+        // A ready flush without a complete request, and WriteZero, wake nobody.
+        let wake = (server.asked.len() != before)
+            .then(|| server.waiter.take())
+            .flatten();
+        server.waiter.observe(cx, &answer);
         drop(world);
+        if let Some(waker) = wake {
+            waker.wake();
+        }
         answer.poll(cx)
     }
 }
@@ -311,7 +314,7 @@ impl Connector for Dialer {
             chunked: conduct & 8 != 0,
             read: 0,
             asked: Vec::new(),
-            reader: None,
+            waiter: Default::default(),
             open: true,
             expired: false,
             refused: None,
@@ -380,16 +383,59 @@ struct Round {
     late: bool,
 }
 
+const REPLAY: u8 = 1;
+// Only the two counted blocks have a length byte. A missing length is
+// zero, and a short block consumes the entire remaining input.
+macro_rules! plan {
+    ($($field:ident % $limit:literal),+) => {
+        struct Plan {
+            replays: bool,
+            $($field: Vec<u8>,)+
+            rounds: Vec<u8>,
+        }
+        impl Plan {
+            fn read(data: &[u8]) -> Self {
+                let mut input = Input(data);
+                let replays = input.byte() & REPLAY != 0;
+                $(let count = usize::from(input.byte() % $limit);
+                  let $field = input.take(count);)+
+                Self { replays, $($field,)+ rounds: input.take(12) }
+            }
+
+            fn encode(&self) -> Vec<u8> {
+                let mut out = vec![if self.replays { REPLAY } else { 0 }];
+                $(let n = u8::try_from(self.$field.len()).unwrap();
+                  assert!(n < $limit);
+                  out.push(n);
+                  out.extend(&self.$field);)+
+                out.extend(&self.rounds);
+                out
+            }
+        }
+    };
+}
+plan!(conducts % 6, answers % 32);
+
+#[test]
+fn pool_counts() {
+    assert_eq!(Plan::read(&[]).encode(), [0, 0, 0]);
+    assert_eq!(Plan::read(&[255, 8, 9]).encode(), [1, 1, 9, 0]);
+    assert_eq!(
+        Plan::read(&[2, 7, 5, 33, 6, 7]).encode(),
+        [0, 1, 5, 1, 6, 7]
+    );
+    assert_eq!(seed(true, &[1, 2], &[4], &[5]), [1, 2, 1, 2, 1, 4, 5]);
+}
+
 fn pool(data: &[u8], marks: &mut Marks) {
-    let mut input = Input(data);
-    let flags = input.byte();
-    let replays = flags & 1 != 0;
-    let count = usize::from(input.byte() % 6);
-    let conducts = input.take(count);
-    let count = usize::from(input.byte() % 32);
-    let answers = input.take(count);
-    let rounds: Vec<Round> = std::iter::from_fn(|| (!input.0.is_empty()).then(|| input.byte()))
-        .take(12)
+    let Plan {
+        replays,
+        conducts,
+        answers,
+        rounds,
+    } = Plan::read(data);
+    let rounds: Vec<Round> = rounds
+        .into_iter()
         .map(|byte| Round {
             requests: 1 + usize::from(byte % 5),
             late: byte & 0x80 != 0,
@@ -431,6 +477,7 @@ fn pool(data: &[u8], marks: &mut Marks) {
         for (at, round) in rounds.iter().enumerate() {
             settled().await;
             if round.late {
+                // Virtual wakes due sleepers here, unlike HandClock::slip.
                 clock.slip(ms(IDLE + 1));
                 for server in &mut world.lock().unwrap().servers {
                     server.expired = true;
@@ -589,15 +636,13 @@ fn check(world: &World, rounds: &[Round], got: &[Vec<Got>], replays: bool, marks
 }
 
 fn seed(replays: bool, conducts: &[u8], answers: &[u8], rounds: &[u8]) -> Vec<u8> {
-    let count = |bytes: &[u8]| u8::try_from(bytes.len()).unwrap();
-    [
-        &[u8::from(replays), count(conducts)][..],
-        conducts,
-        &[count(answers)],
-        answers,
-        rounds,
-    ]
-    .concat()
+    Plan {
+        replays,
+        conducts: conducts.to_vec(),
+        answers: answers.to_vec(),
+        rounds: rounds.to_vec(),
+    }
+    .encode()
 }
 
 fn seeds() -> Vec<Seed> {

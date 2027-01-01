@@ -234,7 +234,7 @@ fn mldsa_signing_entropy_is_fallible_on_either_side() {
             Ok(())
         }
     }
-    let fail = || Arc::new(FailOnSignature(AtomicUsize::new(0)));
+    let fail = || straumr_base::entropy::SharedEntropy::new(FailOnSignature(AtomicUsize::new(0)));
     let ca = Party::new("issuer", ML44);
     let leaf = Party::new("leaf", ML65);
     let exchange = Exchange::Secp384r1MlKem1024;

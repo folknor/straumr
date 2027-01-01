@@ -1,4 +1,4 @@
-//! What is wrong with what a caller has configured.
+//! Configuration and opening head errors.
 
 use std::fmt;
 
@@ -159,3 +159,38 @@ where
     }
 }
 impl straumr_base::QuotesNobody for ConfigError {}
+
+/// An opening head could not be appended. The destination is unchanged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeadError {
+    /// Invalid fields or a head beyond its limit.
+    Config(ConfigError),
+    /// Storage for the head or its field references was unavailable.
+    Allocation(crate::memory::AllocationFailed),
+}
+
+impl From<ConfigError> for HeadError {
+    fn from(error: ConfigError) -> Self {
+        Self::Config(error)
+    }
+}
+impl From<crate::memory::AllocationFailed> for HeadError {
+    fn from(error: crate::memory::AllocationFailed) -> Self {
+        Self::Allocation(error)
+    }
+}
+impl fmt::Display for HeadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Config(error) => error.fmt(f),
+            Self::Allocation(error) => error.fmt(f),
+        }
+    }
+}
+impl std::error::Error for HeadError
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for HeadError {}

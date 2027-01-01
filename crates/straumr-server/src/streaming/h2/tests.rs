@@ -736,43 +736,6 @@ impl<L: Link> Link for Stuck<L> {
     }
 }
 
-/// The client sends nothing more, and stays. With what was written.
-struct Quiet<L>(L, Vec<u8>);
-impl<L: Link> Stay for Quiet<L> {
-    fn poll_wait(&mut self, _: &mut Context<'_>, end: Deadline) -> Poll<()> {
-        if end.passed(hand::now()).unwrap_or(true) {
-            return Poll::Ready(());
-        }
-        Poll::Pending
-    }
-    fn poll_stop(&mut self, cx: &mut Context<'_>) -> Poll<()> {
-        self.0.poll_stop(cx)
-    }
-}
-impl<L: Link> Link for Quiet<L> {
-    type Wire = L::Wire;
-    type Left = L::Left;
-    fn wire(&mut self) -> &mut Self::Wire {
-        self.0.wire()
-    }
-    fn poll_read(&mut self, _: &mut Context<'_>, _: &mut [u8]) -> Operation<usize> {
-        Poll::Pending
-    }
-    fn poll_write(&mut self, _: &mut Context<'_>, data: &[u8]) -> Operation<usize> {
-        self.1.extend_from_slice(data);
-        Poll::Ready(Ok(Step::Done(data.len())))
-    }
-    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Operation<()> {
-        self.0.poll_flush(cx)
-    }
-    fn poll_evicted(&mut self, cx: &mut Context<'_>) -> Poll<()> {
-        self.0.poll_evicted(cx)
-    }
-    fn release(self) -> L::Left {
-        self.0.release()
-    }
-}
-
 /// What a [`Script`] does with output.
 #[derive(Default)]
 enum Room {
@@ -874,7 +837,10 @@ impl Link for Script {
         let Some(read) = self.reads.pop_front() else {
             return Poll::Pending;
         };
-        Poll::Ready(crate::time::step(read.map(|input| {
+        Poll::Ready(crate::time::step(read.map(|mut input| {
+            if input.len() > buf.len() {
+                self.reads.push_front(Ok(input.split_off(buf.len())));
+            }
             buf[..input.len()].copy_from_slice(&input);
             input.len()
         })))
@@ -1005,6 +971,9 @@ fn later(time: Duration) -> Reading {
     hand::pass(time);
     hand::now()
 }
+// Tests that stop between parsing, dispatch and a write supply the exact
+// unread block here. A full turn would also advance the deadline or drain
+// the output whose intermediate state is under test.
 fn digest(conn: &mut Conn<'_>, link: &mut impl Link) {
     let mut cx = Context::from_waker(Waker::noop());
     conn.digest(link, &mut cx).unwrap();
@@ -1121,6 +1090,7 @@ fn the_urgent_go_first_and_equals_take_turns() {
     };
 
     // There is no room for more than four of them at a time.
+    // Start mid-rotation to force wraparound in one fill, before any write.
     conn.turns[3] = StreamId::new(3);
     for stream in [1, 3, 5, 7, 9, 11] {
         give(&mut conn, stream, BLOCK);
@@ -1189,7 +1159,7 @@ fn a_connection_that_waits_has_no_block_for_input() {
         assert_eq!(conn.input.block.capacity(), 0);
         // The next connection of the thread gets the same, and nothing of this one with it.
         let block = READ_INTO.take();
-        assert_eq!(block, [0; BLOCK]);
+        assert_eq!(block, [0; H2_READ]);
         assert_eq!(block.as_ptr(), *shared.get_or_insert(block.as_ptr()));
         READ_INTO.set(block);
     }
@@ -1218,7 +1188,7 @@ fn input_that_is_left_keeps_its_block() {
         input.release();
         assert_eq!(input.block.capacity(), 0);
     }
-    assert_eq!(READ_INTO.take(), [0; BLOCK]);
+    assert_eq!(READ_INTO.take(), [0; H2_READ]);
     // What another driver has read is as long as it is.
     let mut leftover = Input::from(b"abc".to_vec());
     leftover.take(3);

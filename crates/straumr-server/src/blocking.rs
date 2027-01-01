@@ -9,7 +9,7 @@
 //!
 //! ```no_run
 //! use std::{sync::mpsc, time::Duration};
-//! use straumr_server::{BodyError, BodyLimit, Limits, Response, blocking::*};
+//! use straumr_server::{ReceiveError, BodyLimit, Limits, Response, blocking::*};
 //!
 //! fn serve(queue: mpsc::SyncSender<(Vec<u8>, ReplySender<Response>)>) -> std::io::Result<straumr_server::DrainReport> {
 //!     let config = Config {
@@ -37,10 +37,10 @@
 //!             _ => {}
 //!         }
 //!         let queue = queue.clone();
-//!         Decision::ReadBody(move |body: Result<Vec<u8>, BodyError>, ctx: &Context<'_>| {
+//!         Decision::ReadBody(move |body: Result<Vec<u8>, ReceiveError>, ctx: &Context<'_>| {
 //!             let bytes = match body {
 //!                 Ok(bytes) => bytes,
-//!                 Err(error) => return Ok(Response::new(error.status())),
+//!                 Err(error) => return Ok(error.response()),
 //!             };
 //!             ctx.check()?;
 //!             let (reply, replied) = reply_channel();
@@ -96,8 +96,8 @@ impl straumr_base::QuotesNobody for BufferedFinalRequired {}
 #[cfg(test)]
 use crate::exchange::HeadFailure;
 use crate::{
-    BodyError, BodyFraming, BodyLimit, Cancelled, ConnectionError, EventSink, InvalidSetting,
-    Phase, RequestHead, Response, ServerConn,
+    BodyFraming, BodyLimit, Cancelled, ConnectionError, EventSink, InvalidSetting, Phase,
+    ReceiveError, RequestHead, Response, ServerConn,
     events::Whose,
     exchange::{
         BodyBudget, Exchange, UploadNeed, UploadPump, UploadStep, declared_length,
@@ -337,7 +337,7 @@ impl Default for Config {
 /// use straumr_server::{Response, blocking::Decision};
 /// let _: Decision = Decision::Respond(Response::switching_protocols("demo"));
 /// ```
-pub enum Decision<F = fn(Result<Vec<u8>, BodyError>) -> Response> {
+pub enum Decision<F = fn(Result<Vec<u8>, ReceiveError>) -> Response> {
     /// Send a final response immediately, closing if the body is unread.
     Respond(Response),
     /// Collect the body and invoke the callback with its bytes or read error.
@@ -405,12 +405,12 @@ impl Config {
     }
 }
 
-type Collected = Result<Vec<u8>, BodyError>;
+type Collected = Result<Vec<u8>, ReceiveError>;
 type Reply = Result<Response, Cancelled>;
 
 fn simple<F>(decision: Decision<F>) -> Decision<impl FnOnce(Collected, &Context<'_>) -> Reply>
 where
-    F: FnOnce(Result<Vec<u8>, BodyError>) -> Response,
+    F: FnOnce(Result<Vec<u8>, ReceiveError>) -> Response,
 {
     match decision {
         Decision::Respond(response) => Decision::Respond(response),
@@ -446,7 +446,7 @@ pub fn serve_connection<S, H, F>(
 where
     S: Stream,
     H: Fn(&RequestHead<'_>) -> Decision<F>,
-    F: FnOnce(Result<Vec<u8>, BodyError>) -> Response,
+    F: FnOnce(Result<Vec<u8>, ReceiveError>) -> Response,
 {
     let whose = Whose {
         stream: None,
@@ -645,7 +645,7 @@ impl Driver {
                 Err(error) => return Ok(Err(error)),
                 Ok(UploadStep::Data(bytes)) => {
                     if budget.take(bytes.len()).is_err() {
-                        return Ok(Err(BodyError::TooLarge));
+                        return Ok(Err(ReceiveError::TooLarge));
                     }
                     body.extend_from_slice(bytes);
                 }
@@ -730,7 +730,7 @@ impl Driver {
             // Nothing to wait for, so no budget can run out.
             Ok(Vec::new())
         } else if budget.admit(declared_length(framing)).is_err() {
-            Err(BodyError::TooLarge)
+            Err(ReceiveError::TooLarge)
         } else {
             self.collect(stream, conn, deadline, budget)?
         };
@@ -791,7 +791,7 @@ impl Driver {
 
 /// What the application hears of an upload whose `receive` failed, or the failure if
 /// that ends the connection.
-fn cut_off(failed: Failed) -> Result<BodyError, Failed> {
+fn cut_off(failed: Failed) -> Result<ReceiveError, Failed> {
     use crate::exchange::{ReadFailure, ReadOrigin};
     match UploadPump::failed(ReadOrigin::Callback, failed) {
         ReadFailure::Body(error) => Ok(error),
@@ -810,9 +810,12 @@ fn only_what_the_connection_said_is_a_failure_of_the_upload() {
     let late = cut(Failed::from(crate::time::Halt::Budget(Budget::Body(
         UploadLimit::Total,
     ))));
-    assert!(matches!(late, Ok(BodyError::Timeout(UploadLimit::Total))));
+    assert!(matches!(
+        late,
+        Ok(ReceiveError::Timeout(UploadLimit::Total))
+    ));
     let other = cut(Failed::wire(io::Error::other("the stream's own")));
-    assert!(matches!(other, Ok(BodyError::Io(_))));
+    assert!(matches!(other, Ok(ReceiveError::Io(_))));
 }
 
 #[cfg(test)]

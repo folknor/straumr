@@ -14,7 +14,8 @@ mod keys;
 pub(crate) mod server;
 mod url;
 
-pub use error::{ConfigError, HeaderFault, SubprotocolFault};
+pub use error::{ConfigError, HeadError, HeaderFault, SubprotocolFault};
+pub use grammar::Subprotocol;
 pub use keys::{AcceptKey, accept_key};
 pub use url::{Destination, UrlError, WsUrl};
 

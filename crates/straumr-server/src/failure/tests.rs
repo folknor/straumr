@@ -49,7 +49,7 @@ fn registration_errors_redact_input_even_when_printed_directly() {
 
 #[test]
 fn a_foreign_error_is_not_asked_for_its_text() {
-    let body = BodyError::Io(Arc::new(foreign()));
+    let body = ReceiveError::Io(Arc::new(foreign()));
     for nested in [foreign(), body.clone().into()] {
         let ended = Failed::application(nested).ended(Phase::Response);
         let text = format!("{ended:?} {ended} {body:?} {body}");
@@ -75,7 +75,7 @@ fn who_said_it_decides_whose_it_was() {
     }
     #[cfg(feature = "web")]
     {
-        let body = BodyError::Peer(HttpRule::UnexpectedEof);
+        let body = BodyError::Receive(ReceiveError::Peer(HttpRule::UnexpectedEof));
         let cause = FailureCause::Peer(HttpRule::UnexpectedEof);
         assert_eq!(Failed::handler(body.clone().into()).cause, cause);
         // A reply's source that fails with it had it from somewhere else.
@@ -294,14 +294,15 @@ fn only_what_the_server_cannot_have_caused_outlives_its_call() {
 fn a_kept_error_is_recognised_the_same_whoever_holds_it() {
     let cancel = ResetCause::Peer(straumr_http_core::h2::ErrorCode::CANCEL);
     let reset = |e: &io::Error| e.get_ref().and_then(|e| e.downcast_ref()).copied();
-    let shared: [fn() -> io::Error; 6] = [
+    let shared: [fn() -> io::Error; 7] = [
         || {
             let code = straumr_http_core::h2::ErrorCode::CANCEL;
             io::Error::new(io::ErrorKind::ConnectionReset, ResetCause::Peer(code))
         },
         crate::time::expired,
         || io::Error::other(crate::UsageError::BodyIncomplete { remaining: 1 }),
-        || BodyError::TooLarge.into(),
+        || ReceiveError::TooLarge.into(),
+        || BodyError::Receive(ReceiveError::TooLarge).into(),
         || Cancelled::Forced.into(),
         || io::Error::from_raw_os_error(2),
     ];
@@ -328,6 +329,10 @@ fn a_kept_error_is_recognised_the_same_whoever_holds_it() {
             assert_eq!(
                 BodyError::of(&error).is_some(),
                 BodyError::of(&make()).is_some()
+            );
+            assert_eq!(
+                ReceiveError::of(&error).is_some(),
+                ReceiveError::of(&make()).is_some()
             );
             assert_eq!(
                 crate::time::cancelled(&error),
@@ -395,7 +400,11 @@ fn what_is_copied_is_the_payload_on_both_sides() {
             );
         }
     }
-    check(BodyError::TooLarge);
+    check(crate::web::ProducerPanicked);
+    #[cfg(unix)]
+    check(crate::UnixBindError::UnsafeParent);
+    check(ReceiveError::TooLarge);
+    check(BodyError::Receive(ReceiveError::TooLarge));
     #[cfg(feature = "json")]
     check(ContentError::Json {
         problem: crate::ContentProblem::Malformed,
@@ -558,7 +567,7 @@ fn reply_faults_keep_their_reason_in_listener_diagnostics() {
     use crate::web::{MetadataOnly, Reply};
     let mut reply = Reply::promised(crate::FinalStatus::OK, 5);
     reply.for_method(&crate::Method::GET);
-    let error = reply.error().unwrap();
+    let error = reply.outcome().failure().unwrap();
     let reason = error
         .get_ref()
         .unwrap()
@@ -579,7 +588,7 @@ fn reply_faults_keep_their_reason_in_listener_diagnostics() {
 #[test]
 fn head_and_body_report_the_same_wire_limit() {
     let peer = HttpRule::OverLimit(crate::OverLimit::CHUNK_DIGITS);
-    let body = BodyError::Peer(peer);
+    let body = ReceiveError::Peer(peer);
     assert_eq!(
         body.status(),
         FinalStatus::from(straumr_http_core::RefusalStatus::for_request(peer))
@@ -589,7 +598,7 @@ fn head_and_body_report_the_same_wire_limit() {
         body.cause(),
         FailureCause::Peer(HttpRule::OverLimit(crate::OverLimit::CHUNK_DIGITS))
     );
-    assert_ne!(body.cause(), BodyError::TooLarge.cause());
+    assert_ne!(body.cause(), ReceiveError::TooLarge.cause());
 }
 
 #[test]

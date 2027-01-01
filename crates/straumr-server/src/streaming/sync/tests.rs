@@ -282,7 +282,7 @@ fn a_replaced_request_stays_on_the_threads_of_its_call() {
 /// Both drivers of a stream of one's own run the work of a request where they are told to.
 #[test]
 fn a_connection_of_ones_own_has_the_threads_it_is_given() {
-    use crate::streaming::{Config, ContextInfo, Resources, drive::serve_connection, runtime};
+    use crate::streaming::{Config, ContextInfo, Resources, caller::serve_connection, runtime};
     const GET: &[u8] = b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n";
     struct Wire(&'static [u8], Vec<u8>);
     impl crate::blocking::Stream for &mut Wire {

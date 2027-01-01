@@ -23,7 +23,7 @@ fn ecdsa(curve: CurveId) -> Identity {
 }
 
 fn ecdsa_from(seed: &[u8], curve: CurveId) -> Identity {
-    let mut rng = crate::test_util::drbg(seed, b"n");
+    let mut rng = straumr_test_crypto::drbg(seed, b"n");
     let key = EcdsaPrivateKey::try_generate(curve, &mut rng).unwrap();
     let leaf = self_signed(&CertSigner::Ecdsa(&key), &validity());
     Identity::new(vec![leaf], SigningKey::Ecdsa(key)).unwrap()
@@ -31,7 +31,7 @@ fn ecdsa_from(seed: &[u8], curve: CurveId) -> Identity {
 
 /// With 2048 bits.
 fn rsa() -> Identity {
-    let key = crate::test_util::rsa_test_key_a().to_pkcs1_der();
+    let key = straumr_test_crypto::rsa_test_key_a().to_pkcs1_der();
     let key = RsaPrivateKey::from_pkcs1_der(&key).unwrap();
     let leaf = self_signed(&CertSigner::Rsa(&key), &validity());
     Identity::new(vec![leaf], SigningKey::Rsa(key)).unwrap()
@@ -247,7 +247,7 @@ fn a_replaced_identity_starts_from_the_policy() {
         }
     }
     // A signer goes with the identity that it is for.
-    let key = crate::test_util::p384_key(b"plugin");
+    let key = straumr_test_crypto::p384_key(b"plugin");
     let leaf = self_signed(&CertSigner::Ecdsa(&key), &validity());
     let signer = Arc::new(crate::tls::LocalSigner::new(SigningKey::Ecdsa(key)).unwrap());
     let plugin = Identity::with_signer(vec![leaf], signer).unwrap();
@@ -399,7 +399,7 @@ fn unchecked_certificates_are_held_to_the_policy_all_the_same() {
     // It would not be shown to this client by a server that keeps to its offer. So this one
     // shows it and signs with a key that the client does take.
     let p256 = ecdsa(CurveId::P256).chain().as_slice().to_vec();
-    let liar = SigningKey::Ecdsa(crate::test_util::p384_key(b"configs-liar"));
+    let liar = SigningKey::Ecdsa(straumr_test_crypto::p384_key(b"configs-liar"));
     let strict = ClientPolicy::public().no_256_bit_authentication();
     for (identity, policy) in [
         (Identity::unchecked(p256, liar), strict.tls13_only()),

@@ -45,7 +45,7 @@ fn openssl_s_client() {
     else {
         return;
     };
-    for kind in ALL {
+    for &kind in Kind::ALL {
         let id = identity();
         let scratch = straumr_test_support::Scratch::new("server-ca");
         let ca = pem_file(scratch.path(), &format!("s-client-{kind:?}"), &id);
@@ -62,7 +62,7 @@ fn openssl_s_client() {
             exchange(&mut command, input, patience()).unwrap()
         };
         for (flag, version) in [("-tls1_2", "TLSv1_2"), ("-tls1_3", "TLSv1_3")] {
-            let web = cfg!(feature = "h2") && kind != Kind::Blocking && flag == "-tls1_3";
+            let web = cfg!(feature = "h2") && kind != Kind::CallbackServer && flag == "-tls1_3";
             // It has no HTTP/2 to go on with, and is served what it says.
             let offer = if web { "http/1.1" } else { "h2,http/1.1" };
             let out = run(flag, offer, LAST);
@@ -87,7 +87,7 @@ fn openssl_s_client() {
                 "served HTTP/1.1: {}",
                 out.summary()
             );
-            if kind != Kind::Tokio {
+            if kind != Kind::TokioServer {
                 check_console(&out, "no application protocol", false);
             }
         }
@@ -100,7 +100,7 @@ fn node_https() {
     let Some(node) = straumr_test_support::test_peer(straumr_test_support::HostTool::Node) else {
         return;
     };
-    for kind in ALL {
+    for &kind in Kind::ALL {
         let id = identity();
         // Node argv is text. Give it the PEM on stdin so no path needs decoding.
         let ca = id.certificate_pem();
@@ -174,7 +174,7 @@ fn identities_from_openssl() {
         for key in forms {
             let id = Identity::from_pem(&cert, &key).unwrap();
             let server = start(
-                Kind::Blocking,
+                Kind::CallbackServer,
                 Acceptor::new(id.clone()).unwrap(),
                 BEYOND,
                 8,

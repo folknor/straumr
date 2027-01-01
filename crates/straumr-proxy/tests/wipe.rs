@@ -6,7 +6,7 @@
 //! values to look for besides those computed here. The second time `freed::search` looks
 //! at every block freed in the child process.
 use std::sync::{Arc, LazyLock};
-use straumr_base::entropy::{EntropySource, entropy_source};
+use straumr_base::entropy::entropy_source;
 use straumr_proxy::{
     Credentials, Handshake, Limits, LoginPolicy, LoginProvider, Ntlm, Origin, Proxy, ProxyConfig,
     ProxySlot, Resolver, Route, Scheme, SettingsSource, Step, SystemRules, Target,
@@ -51,7 +51,7 @@ fn ends(bytes: &[u8], len: usize) -> [Vec<u8>; 2] {
 
 /// What the client nonces and the challenge of NTLM are made of.
 const RANDOM: u8 = 0x5a;
-fn random() -> Arc<dyn EntropySource> {
+fn random() -> straumr_base::entropy::SharedEntropy {
     entropy_source(|bytes| {
         bytes.fill(RANDOM);
         Ok(())

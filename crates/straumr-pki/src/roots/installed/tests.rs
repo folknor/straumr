@@ -391,7 +391,7 @@ fn text_can_begin_with_the_digit_0_and_der_is_never_text() {
     }
 
     // One with a whole block of PEM in it, and one that is refused besides.
-    let key = crate::test_util::p384_key(b"nested");
+    let key = straumr_test_crypto::p384_key(b"nested");
     let nested = |critical| {
         let comment = Extension {
             oid: straumr_crypto::oid!(1, 2, 3, 4).into(),

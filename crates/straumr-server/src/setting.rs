@@ -10,6 +10,9 @@ use std::{error::Error, fmt, io};
 pub enum InvalidSetting {
     /// The selected clock requires an executor to advance.
     BlockingClock,
+    /// No handoff in this declaration is available on the driver.
+    #[cfg(feature = "web")]
+    UnsupportedUpgrade(Upgrades),
     /// The end of the client's input cannot mean both that it has left and that it sends
     /// no further request.
     CancelWithKeepAlive,
@@ -38,6 +41,8 @@ impl InvalidSetting {
     /// together it is the one that is in the way.
     pub fn setting(self) -> &'static str {
         match self {
+            #[cfg(feature = "web")]
+            Self::UnsupportedUpgrade(_) => "web::Routes::require_upgrade",
             Self::BlockingClock => "Clocks::monotonic",
             Self::CancelWithKeepAlive => "blocking::Monitoring::Disconnect",
             #[cfg(all(feature = "web", feature = "tokio"))]
@@ -53,6 +58,10 @@ impl InvalidSetting {
 impl fmt::Display for InvalidSetting {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            #[cfg(feature = "web")]
+            Self::UnsupportedUpgrade(group) => {
+                return write!(f, "driver supports none of the required upgrades {group:?}");
+            }
             Self::BlockingClock => "a blocking server needs an independent clock",
             Self::CancelWithKeepAlive => {
                 "disconnect monitoring requires exchange.keep_alive to be false"
@@ -82,5 +91,44 @@ impl straumr_base::QuotesNobody for InvalidSetting {}
 impl From<InvalidSetting> for io::Error {
     fn from(error: InvalidSetting) -> Self {
         Self::new(io::ErrorKind::InvalidInput, error)
+    }
+}
+
+#[cfg(feature = "web")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+/// The HTTP/1 handoff a route or layer needs from its driver.
+pub enum UpgradeKind {
+    /// Return the upgraded stream and state to the caller.
+    State,
+    /// Run a blocking takeover on the threaded server.
+    Takeover,
+    /// Run a parked session on the threaded server.
+    Session,
+    /// Run an asynchronous takeover on the Tokio server.
+    #[cfg(feature = "tokio")]
+    Tokio,
+}
+/// Alternatives in one upgrade declaration.
+#[cfg(feature = "web")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Upgrades {
+    pub state: bool,
+    pub takeover: bool,
+    pub session: bool,
+    #[cfg(feature = "tokio")]
+    pub tokio: bool,
+}
+#[cfg(feature = "web")]
+impl Upgrades {
+    pub(crate) fn new(first: UpgradeKind, others: &[UpgradeKind]) -> Self {
+        let has = |kind| first == kind || others.contains(&kind);
+        Self {
+            state: has(UpgradeKind::State),
+            takeover: has(UpgradeKind::Takeover),
+            session: has(UpgradeKind::Session),
+            #[cfg(feature = "tokio")]
+            tokio: has(UpgradeKind::Tokio),
+        }
     }
 }

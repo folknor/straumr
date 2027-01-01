@@ -1,5 +1,6 @@
 //! `server-client --work standing|connect|bodies ...`: the load generator.
 
+use crate::tls_fixture::{FixturePolicy, LOAD};
 use straumr_bench::wire::Transport;
 
 use straumr_bench::wire::Version;
@@ -66,7 +67,7 @@ fn target(args: &mut Args) -> Result<Target, Failure> {
                 .add_der(straumr_bench::fixture::Fixture::Object.read(root.as_ref())?)
                 .map_err(|e| format!("root certificate: {e:?}"))?;
             let config = ClientConfig::builder(
-                crate::pki::load_client_policy().tls13_only(),
+                LOAD.client_policy().tls13_only(),
                 Trust::roots(roots).map_err(|e| format!("roots: {e:?}"))?,
             )
             .server_name("localhost")

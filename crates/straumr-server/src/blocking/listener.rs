@@ -768,7 +768,7 @@ impl Server {
     pub fn serve<H, F>(self, handler: H) -> io::Result<crate::DrainReport>
     where
         H: Fn(&RequestHead<'_>) -> Decision<F> + Send + Sync + 'static,
-        F: FnOnce(Result<Vec<u8>, BodyError>) -> Response,
+        F: FnOnce(Result<Vec<u8>, ReceiveError>) -> Response,
     {
         self.serve_with_context(Monitoring::Off, move |head, _| simple(handler(head)))
     }
@@ -782,7 +782,7 @@ impl Server {
     ) -> io::Result<crate::DrainReport>
     where
         H: Fn(&RequestHead<'_>, &Context<'_>) -> Decision<F> + Send + Sync + 'static,
-        F: FnOnce(Result<Vec<u8>, BodyError>, &Context<'_>) -> Result<Response, Cancelled>,
+        F: FnOnce(Result<Vec<u8>, ReceiveError>, &Context<'_>) -> Result<Response, Cancelled>,
     {
         // The handler may wait for the stop in its destructor. Drop the server first.
         let server = self;

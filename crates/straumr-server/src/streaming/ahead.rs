@@ -1,7 +1,7 @@
 //! What a driver has read of the peer's input before anybody asked for it, to
 //! learn whether the peer is still there. Nothing but a read tells that on
 //! every stream: an end can be behind a pipelined request, and behind TLS.
-use super::drive::BLOCK;
+use crate::tuning::streaming::READ_AHEAD;
 
 /// Input that is still ahead of the parser, as if the system held it. Every
 /// read of the connection takes from this first.
@@ -16,9 +16,6 @@ pub(crate) struct Ahead {
 }
 
 impl Ahead {
-    /// The most to hold.
-    pub const MOST: usize = BLOCK;
-
     pub fn rest(&self) -> &[u8] {
         &self.held[self.at..]
     }
@@ -50,14 +47,14 @@ impl Ahead {
     /// than there is room for.
     pub fn wants(&self, owes: Option<u64>) -> usize {
         let held = self.rest().len();
-        match Self::MOST - held {
+        match READ_AHEAD - held {
             0 if owes.is_some_and(|owes| owes <= held as u64) => usize::MAX,
             room => room,
         }
     }
     /// Take what such a look has read.
     pub fn keep(&mut self, input: &[u8]) {
-        let n = input.len().min(Self::MOST - self.rest().len());
+        let n = input.len().min(READ_AHEAD - self.rest().len());
         if n > 0 {
             self.held.drain(..self.at);
             self.at = 0;
@@ -73,7 +70,7 @@ mod tests {
 
     #[test]
     fn what_is_owed_is_never_lost() {
-        const MOST: usize = Ahead::MOST;
+        const MOST: usize = READ_AHEAD;
         for (owes, more) in [
             (Some(0), usize::MAX),
             (Some(MOST as u64), usize::MAX),
@@ -95,11 +92,11 @@ mod tests {
         let mut ahead = Ahead::default();
         ahead.keep(b"abc");
         assert_eq!(ahead.take(&mut [0; 2]), 2);
-        ahead.keep(&[b'd'; Ahead::MOST]);
+        ahead.keep(&[b'd'; READ_AHEAD]);
         assert!(ahead.lost);
-        assert_eq!(ahead.rest().len(), Ahead::MOST);
+        assert_eq!(ahead.rest().len(), READ_AHEAD);
         assert!(ahead.rest().starts_with(b"cd"));
-        ahead.consume(Ahead::MOST);
+        ahead.consume(READ_AHEAD);
         assert_eq!(ahead.held.capacity(), 0);
         assert!(ahead.lost, "it stays lost");
     }

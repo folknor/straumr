@@ -1,6 +1,5 @@
 //! WebSocket handoff for HTTP servers using straumr-http-core.
 
-use crate::opening::fields;
 use std::any::Any;
 
 use straumr_http_core::{Response, h1::RequestHead};
@@ -15,6 +14,7 @@ use straumr_base::ids::ConnectionId;
 pub struct Upgrade {
     response: Response<straumr_http_core::Handoff>,
     connection: Connection,
+    selected: Option<crate::opening::Subprotocol>,
 }
 
 impl AcceptPolicy {
@@ -53,6 +53,7 @@ impl AcceptPolicy {
         let decision = self.check(&request)?;
         Ok(Upgrade {
             response: decision.response(),
+            selected: decision.selected().cloned(),
             connection: decision.into_connection(),
         })
     }
@@ -82,8 +83,7 @@ impl Upgrade {
     /// The subprotocol authorized by the policy and written into this response.
     #[must_use]
     pub fn selected_protocol(&self) -> Option<&str> {
-        let value = self.response.header_value(fields::PROTOCOL_FIELD)?;
-        core::str::from_utf8(value).ok()
+        self.selected.as_deref()
     }
 
     /// Pass these two values directly to straumr-server's `Reply::upgrade`.
@@ -176,7 +176,7 @@ mod tests {
         ] {
             let decision = policy.check(&request).unwrap();
             let mut raw = Vec::new();
-            decision.write_response(&mut raw);
+            decision.write_response(&mut raw).unwrap();
             compare(&raw, &decision.response());
             let extra = [("x-test", b"value".as_slice())];
             raw.clear();
@@ -203,9 +203,7 @@ mod tests {
             RequestRefusal::HeadTooLarge(crate::opening::head::test_limit()),
             RequestRefusal::Policy(crate::model::PolicyRefusal::Origin),
         ] {
-            let mut raw = Vec::new();
-            cause.write_response(&mut raw);
-            compare(&raw, &cause.response());
+            compare(cause.head().as_slice(), &cause.response());
         }
     }
 }

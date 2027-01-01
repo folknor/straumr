@@ -224,8 +224,8 @@ mod tests {
     fn the_operation_is_worked_out_from_the_real_key() {
         use straumr_crypto::hash::HashId;
         let policy = SignaturePolicy::modern();
-        let p384 = crate::test_util::p384_key(b"path");
-        let rsa = crate::test_util::rsa_test_key_a();
+        let p384 = straumr_test_crypto::p384_key(b"path");
+        let rsa = straumr_test_crypto::rsa_test_key_a();
         let certs = [
             CertSigner::Ecdsa(&p384),
             CertSigner::Rsa(&rsa),
@@ -287,7 +287,7 @@ mod tests {
         let policy = SignaturePolicy::modern()
             .permit(AlgorithmId::PssShake128)
             .permit(AlgorithmId::PssShake256);
-        let key = crate::test_util::rsa_test_key_a().public_key().clone();
+        let key = straumr_test_crypto::rsa_test_key_a().public_key().clone();
         let plain = AnyPublicKey::Rsa(key.clone());
         let pss = AnyPublicKey::RsaPss(key, PssRestriction::Unrestricted);
         for shake in [
@@ -307,7 +307,7 @@ mod tests {
     #[test]
     fn a_key_that_is_not_permitted_by_name_is_none() {
         let policy = SignaturePolicy::modern();
-        let key = crate::test_util::p384_key(b"path").public_key();
+        let key = straumr_test_crypto::p384_key(b"path").public_key();
         let spki = AnyPublicKey::Ecdsa(key).to_spki_der();
         let mut fields = Reader::new(&spki).read_sequence().unwrap();
         fields.read_element().unwrap().encoded();

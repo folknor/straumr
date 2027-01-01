@@ -94,12 +94,12 @@ fn exercise() {
     ] {
         let log: Arc<Log> = Arc::default();
         let client = client(policy, &roots)
-            .rng(Arc::new(CLIENT))
+            .rng(straumr_base::entropy::SharedEntropy::new(CLIENT))
             .key_log(Arc::<Log>::clone(&log))
             .build()
             .unwrap();
         let server = server(ServerPolicy::public(), leaf.under(&ca))
-            .rng(Arc::new(SERVER))
+            .rng(straumr_base::entropy::SharedEntropy::new(SERVER))
             .build()
             .unwrap();
 
@@ -142,7 +142,7 @@ fn exercise() {
         ),
     ] {
         let config = client(policy, &roots)
-            .rng(Arc::new(CLIENT))
+            .rng(straumr_base::entropy::SharedEntropy::new(CLIENT))
             .build()
             .unwrap();
         let found = search(vec![D.to_vec(), Z.to_vec()], || {

@@ -231,9 +231,45 @@ fn op(tag: u8, argument: u8) -> (Op, usize) {
     (op, patience)
 }
 
+prefix!(Header {
+    first,
+    second,
+    low,
+    high
+});
+impl Header {
+    pub(super) fn new(first: u8, second: u8, place: u16) -> Self {
+        let [low, high] = place.to_le_bytes();
+        Self {
+            first,
+            second,
+            low,
+            high,
+        }
+    }
+}
+
+#[test]
+fn header_order_and_aliases() {
+    assert_eq!(Header::new(1, 2, 0x0403).with(&[5]), [1, 2, 3, 4, 5]);
+    assert!(Script::read(&[1, 2, 3]).is_none());
+    let script = Script::read(&[3, 3, 1, 0, 9]).unwrap();
+    assert_eq!(script.driver, Driver::Tokio);
+    assert_eq!(script.bend, Some((0, 1)));
+    assert!(script.ops.is_empty());
+}
+
 impl Script {
     pub fn read(data: &[u8]) -> Option<Self> {
-        let (&[first, second, low, high], pairs) = data.split_first_chunk::<4>()?;
+        let (
+            Header {
+                first,
+                second,
+                low,
+                high,
+            },
+            pairs,
+        ) = Header::read(data)?;
         let driver = match first & 3 {
             encoding::BLOCKING => Driver::Blocking,
             encoding::FUTURES => Driver::Futures,
@@ -307,14 +343,23 @@ impl Script {
 
 /// Keeps the pairs in step, which an edit by bytes hardly does.
 pub fn mutate(input: &mut Vec<u8>, other: &[u8], rng: &mut Rng) {
-    if input.len() < 4 {
-        input.resize(4, 0);
+    if input.len() < Header::LEN {
+        input.resize(Header::LEN, 0);
     }
     for _ in 0..1 + rng.below(4) {
-        let pairs = (input.len() - 4) / 2;
-        let at = 4 + 2 * rng.below(pairs + 1);
+        let pairs = (input.len() - Header::LEN) / 2;
+        let at = Header::LEN + 2 * rng.below(pairs + 1);
         match rng.below(8) {
-            0 => input[rng.below(2)] ^= 1 << rng.below(8),
+            0 => {
+                let (mut header, _) = Header::read(input).unwrap();
+                let flag = if rng.below(2) == 0 {
+                    &mut header.first
+                } else {
+                    &mut header.second
+                };
+                *flag ^= 1 << rng.below(8);
+                input[..Header::LEN].copy_from_slice(&header.bytes());
+            }
             1 => {
                 // A place in the handshake, or none.
                 let place = if rng.below(2) == 0 {
@@ -323,7 +368,10 @@ pub fn mutate(input: &mut Vec<u8>, other: &[u8], rng: &mut Rng) {
                     rng.below(1600)
                 };
                 let [low, high, ..] = place.to_le_bytes();
-                input[2..4].copy_from_slice(&[low, high]);
+                let (mut h, _) = Header::read(input).unwrap();
+                h.low = low;
+                h.high = high;
+                input[..Header::LEN].copy_from_slice(&h.bytes());
             }
             2 if at + 1 < input.len() => input[at + 1] = rng.byte(),
             3 if at + 1 < input.len() => input[at] ^= 4 << rng.below(6),
@@ -333,14 +381,14 @@ pub fn mutate(input: &mut Vec<u8>, other: &[u8], rng: &mut Rng) {
             }
             5 if at + 1 < input.len() => {
                 let pair = [input[at], input[at + 1]];
-                let to = 4 + 2 * rng.below(pairs + 1);
+                let to = Header::LEN + 2 * rng.below(pairs + 1);
                 drop(input.splice(to..to, pair));
             }
-            6 if other.len() >= 6 => {
-                let there = (other.len() - 4) / 2;
+            6 if other.len() >= Header::LEN + 2 => {
+                let there = (other.len() - Header::LEN) / 2;
                 let from = rng.below(there);
                 let many = 1 + rng.below((there - from).min(16));
-                let piece = &other[4 + 2 * from..4 + 2 * (from + many)];
+                let piece = &other[Header::LEN + 2 * from..Header::LEN + 2 * (from + many)];
                 drop(input.splice(at..at, piece.iter().copied()));
             }
             _ => drop(input.splice(at..at, [rng.byte(), rng.byte()])),

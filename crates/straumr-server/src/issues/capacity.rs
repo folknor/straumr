@@ -128,7 +128,7 @@ impl From<NoWorker> for io::Error {
 }
 /// What there was too little of for a request. It has got a 503 for that, or on HTTP/2 its
 /// stream was refused before the application saw it. A layer finds it in
-/// [`Reply::refusal`](crate::web::Reply::refusal), and
+/// [`Reply::outcome`](crate::web::Reply::outcome), and
 /// [`ListenerEvent::Refused`](crate::ListenerEvent::Refused) tells of it.
 #[derive(Clone)]
 #[non_exhaustive]
@@ -148,6 +148,10 @@ impl Refusal {
     /// Recognise a refusal carried directly by an I/O error. A refusal deeper
     /// in the source chain need not be what failed this request.
     pub fn of(error: &io::Error) -> Option<Self> {
+        Self::direct(error).or_else(|| Self::upload(BodyError::of(error)?))
+    }
+
+    pub(super) fn direct(error: &io::Error) -> Option<Self> {
         let payload = error.get_ref()?;
         if let Some(reason) = payload.downcast_ref::<Self>() {
             return Some(reason.clone());
@@ -158,7 +162,7 @@ impl Refusal {
         if let Some(place) = payload.downcast_ref::<NoPlace>() {
             return Some(place.clone().into());
         }
-        Self::upload(BodyError::of(error)?)
+        None
     }
 
     /// The capacity failure that can also arrive through the upload state.

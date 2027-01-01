@@ -10,6 +10,14 @@ use std::sync::Mutex;
 use std::time::Duration;
 use straumr_base::time::Cutoff;
 
+#[test]
+fn a_direct_plan_has_no_reader_to_ask() {
+    assert!(matches!(
+        Resolver::direct().settings(),
+        Ok(SettingsSnapshot::Unused)
+    ));
+}
+
 fn show(result: Result<Vec<Route>>) -> String {
     match result {
         Err(e) => format!("{e}"),
@@ -456,7 +464,10 @@ fn system_read_failure_is_shared_and_expires() {
         assert!(Arc::ptr_eq(&first, &second));
     });
     clock.advance(crate::tuning::SETTINGS_FAILURE_TTL);
-    assert!(resolver.settings().unwrap().is_none());
+    assert!(matches!(
+        resolver.settings().unwrap(),
+        SettingsSnapshot::Absent
+    ));
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
 }
 
@@ -519,7 +530,10 @@ fn a_reader_does_not_begin_itself_on_another_network() {
         }))
         .build();
     own.set(Arc::downgrade(&resolver.0)).unwrap();
-    assert!(resolver.settings().unwrap().is_none());
+    assert!(matches!(
+        resolver.settings().unwrap(),
+        SettingsSnapshot::Absent
+    ));
 }
 
 /// Such a clock cannot wake a thread that waits for a program or a script.
@@ -1106,7 +1120,10 @@ fn refusals_are_shared_by_lookup_and_inspection() {
             .build();
         let (issues, read) = resolver.validate_with_settings();
         read.unwrap();
-        let snapshot = || resolver.settings().unwrap().unwrap();
+        let snapshot = || match resolver.settings().unwrap() {
+            SettingsSnapshot::Present(snapshot) => snapshot,
+            other => panic!("expected a snapshot, got {other:?}"),
+        };
         assert!(Arc::ptr_eq(&snapshot(), &snapshot()));
         let Err(Error::InvalidSystemSettings(problem)) = resolver.lookup(&target) else {
             panic!("source was not refused")

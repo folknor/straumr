@@ -58,7 +58,12 @@ impl Recovery {
     /// supersede a TLS failure already seen on output.
     pub(super) fn reason(&self, found: Error) -> Error {
         match self.loss() {
-            Some(first) if !found.is_peer_alert() || first.tls().is_some() => first.clone(),
+            Some(first)
+                if !found.is_peer_alert()
+                    || matches!(first.reason(), crate::Reason::StreamTls(_)) =>
+            {
+                first.clone()
+            }
             _ => found,
         }
     }

@@ -53,7 +53,6 @@ impl AlgorithmId {
 mod tests {
     use super::super::{AlgorithmId as Id, SignaturePolicy, SignatureRefusal, Use};
     use super::{resolve, verify};
-    use crate::test_util::rsa_test_key_a;
     use crate::x509::SignatureAlgorithmIdentifier as Algorithm;
     use crate::x509::{Error, oid};
     use alloc::vec::Vec;
@@ -65,6 +64,7 @@ mod tests {
     use straumr_crypto::mldsa::{MlDsaPrivateKey, ParameterSet};
     use straumr_crypto::rsa::PssParams;
     use straumr_crypto::rsa::{Mgf1Scheme, PssSalt, PssSpec};
+    use straumr_test_crypto::rsa_test_key_a;
 
     fn rsa() -> AnyPublicKey {
         AnyPublicKey::Rsa(rsa_test_key_a().public_key().clone())
@@ -75,7 +75,7 @@ mod tests {
     }
 
     fn ecdsa(curve: CurveId) -> AnyPublicKey {
-        let mut rng = crate::test_util::drbg(b"resolve", b"n");
+        let mut rng = straumr_test_crypto::drbg(b"resolve", b"n");
         AnyPublicKey::Ecdsa(
             EcdsaPrivateKey::try_generate(curve, &mut rng)
                 .unwrap()
@@ -419,7 +419,7 @@ mod tests {
         );
 
         // The salt that does not fit is refused as a signature.
-        let mut rng = crate::test_util::drbg(b"resolve-salt", b"n");
+        let mut rng = straumr_test_crypto::drbg(b"resolve-salt", b"n");
         let signature = PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest)
             .sign(&rsa_test_key_a(), b"hi", &mut rng)
             .unwrap();
@@ -449,7 +449,7 @@ mod tests {
             (CurveId::P384, algorithm_oid::ECDSA_WITH_SHA384),
             (CurveId::P521, algorithm_oid::ECDSA_WITH_SHA512),
         ] {
-            let mut rng = crate::test_util::drbg(b"spki-ec", b"n");
+            let mut rng = straumr_test_crypto::drbg(b"spki-ec", b"n");
             let sk = EcdsaPrivateKey::try_generate(curve, &mut rng).unwrap();
             let any = AnyPublicKey::Ecdsa(sk.public_key());
 
@@ -495,7 +495,7 @@ mod tests {
     #[test]
     fn rsa_pss_key_dispatches_only_to_matching_pss_entries() {
         let sk = rsa_test_key_a();
-        let mut rng = crate::test_util::drbg(b"spki-pss-dispatch", b"n");
+        let mut rng = straumr_test_crypto::drbg(b"spki-pss-dispatch", b"n");
         let pss256 = PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest)
             .sign(&sk, b"hi", &mut rng)
             .unwrap();
@@ -811,7 +811,7 @@ mod tests {
     #[test]
     fn policy_sees_the_signature_mask_and_exact_salt() {
         use straumr_crypto::signature::SignatureAlgorithm;
-        let key = AnyPublicKey::Rsa(crate::test_util::rsa_test_key_a().public_key().clone());
+        let key = AnyPublicKey::Rsa(straumr_test_crypto::rsa_test_key_a().public_key().clone());
         let policy = SignaturePolicy::modern();
         for (mask, salt) in [
             (HashId::Sha384, 32),

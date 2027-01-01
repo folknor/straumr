@@ -69,9 +69,10 @@ instrument.run = "crypto::tls_handshake"
 instrument.required = "setup_ms window_ms teardown_ms order offered handshakes selected_aes128gcm selected_chacha20 kernel_aes"
 script_file = "../benches/crypto/tls-handshake.lua"
 description = "Fresh full TLS 1.2 ECDHE-ECDSA handshakes offering AES-GCM and ChaCha20 in a chosen order"
-version = 4
+version = 5
 date = 2027-01-01
 changelog = [
+  { version = 5, date = 2027-01-01, note = "Drain both peers until quiet" },
   { version = 4, date = 2027-01-01, note = "Start setup after preflight and isolation, before local preparation" },
   { version = 3, date = 2026-12-31, note = "The key exchange is P-384 and no longer X25519, which public servers refuse, and fewer handshakes by default" },
   { version = 2, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
@@ -89,9 +90,10 @@ instrument.run = "crypto::tls_key_exchange"
 instrument.required = "setup_ms window_ms teardown_ms work shares server identity count retried hello_bytes"
 script_file = "../benches/crypto/tls-key-exchange.lua"
 description = "TLS 1.3 ClientHellos or whole handshakes, by the groups the client sends key shares for"
-version = 3
+version = 4
 date = 2027-01-01
 changelog = [
+  { version = 4, date = 2027-01-01, note = "Drain both peers until quiet for handshake work only. ClientHello work is unchanged" },
   { version = 3, date = 2027-01-01, note = "Start setup after preflight and isolation, before local preparation" },
   { version = 2, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
   { version = 1, date = 2026-12-22, note = "Added: a fixed count of first ClientHellos or full handshakes against a server that takes one group" },

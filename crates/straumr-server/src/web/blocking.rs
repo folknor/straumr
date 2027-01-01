@@ -219,7 +219,7 @@ impl Server {
     /// expire immediately, even when only one kind of reply needs the budget.
     pub fn validate(&self) -> Result<(), InvalidSetting> {
         self.config.transport.clocks.check_blocking()?;
-        self.app.check_blocking()?;
+        self.app.check(crate::streaming::Entry::Threads)?;
         self.admission
             .validate_listeners(self.listener, self.sources.len())
     }

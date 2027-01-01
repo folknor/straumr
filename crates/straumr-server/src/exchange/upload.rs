@@ -1,7 +1,7 @@
 //! Upload budgets, parser progress and recovery after a read.
 use crate::time::{Budget, Halt, Transfer};
 use crate::{
-    BodyError, BodyLimit, FailureCause, ServerConn, ServerEvent, UploadLimit,
+    BodyLimit, FailureCause, ReceiveError, ServerConn, ServerEvent, UploadLimit,
     failure::Failed,
     pace::{self, Pace},
     time::Deadline,
@@ -112,13 +112,13 @@ impl UploadTime {
             clock: std::sync::Arc::clone(clock),
         }
     }
-    fn check(&self, now: straumr_base::time::Reading) -> Result<(), BodyError> {
+    fn check(&self, now: straumr_base::time::Reading) -> Result<(), ReceiveError> {
         if self.end.passed(now).expect("one server clock") {
-            return Err(BodyError::Timeout(UploadLimit::Total));
+            return Err(ReceiveError::Timeout(UploadLimit::Total));
         }
         Ok(())
     }
-    pub fn in_time(&self) -> Result<(), BodyError> {
+    pub fn in_time(&self) -> Result<(), ReceiveError> {
         if self.end == Deadline::Never {
             return Ok(());
         }
@@ -179,7 +179,7 @@ impl UploadPump {
         &mut self,
         conn: &'a mut ServerConn,
         now: straumr_base::time::Reading,
-    ) -> Result<UploadStep<'a>, BodyError> {
+    ) -> Result<UploadStep<'a>, ReceiveError> {
         let step = self.decode(conn, now);
         #[cfg(feature = "web")]
         match &step {
@@ -197,10 +197,10 @@ impl UploadPump {
         &mut self,
         conn: &'a mut ServerConn,
         now: straumr_base::time::Reading,
-    ) -> Result<UploadStep<'a>, BodyError> {
+    ) -> Result<UploadStep<'a>, ReceiveError> {
         self.total.check(now)?;
         let due = conn.continue_due();
-        match conn.poll().map_err(BodyError::from)? {
+        match conn.poll().map_err(ReceiveError::from)? {
             ServerEvent::Body(bytes) => {
                 self.total.in_time()?;
                 self.pace.moved(bytes.len());
@@ -212,7 +212,7 @@ impl UploadPump {
             | ServerEvent::Request(_)
             | ServerEvent::AwaitingResponse
             | ServerEvent::Upgraded
-            | ServerEvent::Closed => Err(BodyError::Invariant),
+            | ServerEvent::Closed => Err(ReceiveError::Invariant),
         }
     }
     /// What to do for the parser once it has asked for input, with its time
@@ -223,7 +223,7 @@ impl UploadPump {
         &self,
         now: straumr_base::time::Reading,
         due: bool,
-    ) -> Result<UploadNeed, BodyError> {
+    ) -> Result<UploadNeed, ReceiveError> {
         self.total.check(now)?;
         Ok(self.next(now, due))
     }
@@ -282,7 +282,7 @@ pub(crate) enum ReadOrigin {
     Gather,
 }
 pub(crate) enum ReadFailure {
-    Body(BodyError),
+    Body(ReceiveError),
     Wire(Failed),
     Fault(Failed),
 }
@@ -321,10 +321,10 @@ impl UploadPump {
             Halt::Budget(Budget::Body(limit)) => match origin {
                 #[cfg(feature = "web")]
                 ReadOrigin::Gather => {}
-                ReadOrigin::Callback => return ReadFailure::Body(BodyError::Timeout(*limit)),
+                ReadOrigin::Callback => return ReadFailure::Body(ReceiveError::Timeout(*limit)),
                 #[cfg(feature = "web")]
                 ReadOrigin::Probed | ReadOrigin::Waited(_) => {
-                    return ReadFailure::Body(BodyError::Timeout(*limit));
+                    return ReadFailure::Body(ReceiveError::Timeout(*limit));
                 }
             },
             Halt::Lost(error) if matches!(origin, ReadOrigin::Callback) => {
@@ -332,7 +332,7 @@ impl UploadPump {
                 if !(straumr_host::failure::departed(crate::time::said(error))
                     || kind == io::ErrorKind::TimedOut)
                 {
-                    return ReadFailure::Body(BodyError::Io(std::sync::Arc::new(
+                    return ReadFailure::Body(ReceiveError::Io(std::sync::Arc::new(
                         failed.into_error(),
                     )));
                 }
@@ -358,7 +358,7 @@ fn gathering_cannot_charge_a_phase_timeout() {
     ] {
         assert!(matches!(
             UploadPump::failed(origin, expired()),
-            ReadFailure::Body(BodyError::Timeout(UploadLimit::Total))
+            ReadFailure::Body(ReceiveError::Timeout(UploadLimit::Total))
         ));
     }
 }
@@ -406,7 +406,9 @@ fn probing_and_gathering_leave_the_wait_budget_to_the_peer() {
     let failure = Failed::from(Halt::Budget(Budget::Body(UploadLimit::Progress)));
     assert!(matches!(
         pump.received(ReadOrigin::Waited(start), Err(failure)),
-        Err(ReadFailure::Body(BodyError::Timeout(UploadLimit::Progress)))
+        Err(ReadFailure::Body(ReceiveError::Timeout(
+            UploadLimit::Progress
+        )))
     ));
     assert_eq!(
         pump.pace.from(hand::now()),

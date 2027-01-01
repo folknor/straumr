@@ -14,7 +14,7 @@
 //! `duplex` splits both Tokio streams and has a task for each half.
 
 use super::transport::{Adapter, Counted, Counts, End, Pace, Reactor, Waiting, loopback, pair};
-use super::{Identity, Options, client_config, failed, handshake, server_config};
+use super::{Identity, Options, client_config, failed, server_config};
 use crate::common::{Args, Failure, Report, millis};
 use crate::common::{Origin, Unit};
 use std::future::{Future, poll_fn};
@@ -75,7 +75,7 @@ pub fn run(
         Connection::client(&client).map_err(|e| format!("client: {e:?}"))?,
         Connection::server(&server),
     );
-    handshake(&mut sessions.0, &mut sessions.1)?;
+    crate::tls_fixture::handshake(&mut sessions.0, &mut sessions.1, &mut Vec::new())?;
     for session in [&sessions.0, &sessions.1] {
         if session.negotiated_cipher_suite() != Some(SUITE) {
             return Err(format!("negotiated {:?}", session.negotiated_cipher_suite_name()).into());

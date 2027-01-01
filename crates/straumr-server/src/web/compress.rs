@@ -1,4 +1,4 @@
-use super::{App, BodyFilter, MediaType, Reply, coding::Preferences};
+use super::{App, BodyFilter, MediaType, Reply, coding::Negotiated};
 use crate::RequestMessage;
 use crate::tuning::application::{DEFAULT_MIN_LENGTH, DEFAULT_ZSTD_LEVEL};
 use straumr_http_core::{ContentCoding, EntityTag, grammar::trim_ows};
@@ -254,10 +254,10 @@ impl Reply {
     /// [`BodyFilter::flush`].
     #[must_use]
     pub fn compress_with(self, h: &RequestMessage<'_>, options: &Compression) -> Self {
-        self.compress_for(Preferences::of(h), options)
+        self.compress_for(Negotiated::of(h), options)
     }
 
-    pub(super) fn compress_for(mut self, accepts: Preferences, options: &Compression) -> Self {
+    pub(super) fn compress_for(mut self, accepts: Negotiated, options: &Compression) -> Self {
         let r = self.response();
         // A 304 has the `vary` that its 200 would have, and nothing to compress.
         let unchanged = r.status() == 304;
@@ -317,22 +317,14 @@ impl Reply {
             Some(Offer::Encode(setup)) => setup,
             Some(Offer::Identity) => return self,
             None => {
-                self.substitute(super::coding::copy_vary(
-                    self.response(),
-                    crate::FinalStatus::NOT_ACCEPTABLE.into(),
-                ));
+                self.substitute(accepts.unavailable(Some(self.response())));
                 return self;
             }
         };
         let lease = match options.pool.reserve() {
             Ok(lease) => lease,
-            Err(_) if accepts.accept(ContentCoding::Identity) => return self,
             Err(reason) => {
-                let refusal = super::coding::copy_vary(
-                    self.response(),
-                    Self::from(super::Refusal::from(reason)),
-                );
-                self.replace_refused(refusal);
+                accepts.refused(&mut self, reason.into());
                 return self;
             }
         };
@@ -391,7 +383,7 @@ mod tests {
                 [b"Origin".as_slice(), b"Accept-Encoding"]
             );
             assert!(reply.response().closes());
-            assert_eq!(reply.refusal().is_some(), expected == 503);
+            assert_eq!(reply.outcome().refusal().is_some(), expected == 503);
             assert!(reply.response().header_value("content-encoding").is_none());
         }
     }

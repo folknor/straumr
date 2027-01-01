@@ -175,7 +175,7 @@ mod tests {
     #[test]
     fn rsa_distrust_spans_restrictions_but_signature_memos_do_not() {
         use straumr_crypto::hash::HashId;
-        let rsa = crate::test_util::rsa_test_key_a().public_key().clone();
+        let rsa = straumr_test_crypto::rsa_test_key_a().public_key().clone();
         let forms = [
             AnyPublicKey::Rsa(rsa.clone()),
             AnyPublicKey::RsaPss(rsa.clone(), PssRestriction::Unrestricted),

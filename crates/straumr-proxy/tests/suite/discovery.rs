@@ -308,7 +308,10 @@ fn settings_are_shared_whoever_is_trusted() {
     let other = one.with_pac_tls(straumr_dial::TlsPolicy::disabled());
     for expected in 1..=3 {
         for resolver in [&other, &one] {
-            assert!(resolver.settings().unwrap().is_none());
+            assert!(matches!(
+                resolver.settings().unwrap(),
+                straumr_proxy::SettingsSnapshot::Absent
+            ));
             assert_eq!(reads.load(SeqCst), expected);
         }
         clock.advance(Duration::from_secs(60));

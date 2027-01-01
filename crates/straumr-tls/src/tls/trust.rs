@@ -618,7 +618,7 @@ impl core::fmt::Debug for ClientAuth {
 pub(crate) fn a_strangers_root() -> RootCertStore {
     use crate::x509::{CertSigner, Certificate, DistinguishedName};
     let validity = crate::test_dates::validity();
-    let key = crate::test_util::p384_key(b"a stranger's root");
+    let key = straumr_test_crypto::p384_key(b"a stranger's root");
     let (signer, name) = (
         CertSigner::Ecdsa(&key),
         DistinguishedName::common_name("a stranger"),

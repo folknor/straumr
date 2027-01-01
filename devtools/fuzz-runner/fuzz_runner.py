@@ -254,12 +254,25 @@ def number(value, low, high):
     return n
 
 
-PACKAGES = {"general": "fuzz", "ws": "fuzz-ws"}
+def packages(root):
+    found = {}
+    for path in sorted((root / "devtools").glob("*/milestones.txt")):
+        if not path.is_file():
+            continue
+        name = path.parent.name
+        selector = "general" if name == "fuzz" else name.removeprefix("fuzz-")
+        if not re.fullmatch(r"fuzz(?:-[a-z0-9][a-z0-9-]*)?", name) or selector in found:
+            raise ValueError(f"invalid or repeated fuzz selector {selector!r}")
+        found[selector] = name
+    if not found:
+        raise ValueError("no fuzz packages")
+    return found
 
 
 def parse(args):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("package", choices=PACKAGES)
+    directories = packages(ROOT)
+    parser.add_argument("package", choices=directories)
     commands = parser.add_subparsers(dest="action", required=True)
     commands.add_parser("list", help="list targets")
     for action, help_text in [
@@ -284,6 +297,7 @@ def parse(args):
         if action == "run":
             cmd.add_argument("--again", action="store_true", help="force even a reusable run")
     opts = parser.parse_args(args)
+    opts.directory = ROOT / "devtools" / directories[opts.package]
     if hasattr(opts, "all") and bool(opts.names) == opts.all:
         parser.error("give targets or --all")
     if hasattr(opts, "seconds"):
@@ -308,7 +322,9 @@ def history(rows, package, name):
 
 def main(args):
     opts = parse(args)
-    directory = ROOT / "devtools" / PACKAGES[opts.package]
+    if opts.action in ("run", "minimise") and "STRAUMR_TEST_CPU" in os.environ:
+        raise SystemExit(f"unset STRAUMR_TEST_CPU before {opts.action}")
+    directory = opts.directory
     package = manifest(directory)["package"]["name"]
     if opts.action == "history":
         with locked_log() as table:

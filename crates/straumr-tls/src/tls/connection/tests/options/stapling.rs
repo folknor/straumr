@@ -52,7 +52,7 @@ fn an_unreadable_stapled_crl_is_refused() {
         assert_eq!(
             ServerIdentity::new(own).stapled_crl(der.clone()).err(),
             Some(crate::tls::StapleError::Crl(
-                straumr_pki::ConfigError::StapledCrl(cause.clone())
+                straumr_pki::StapledCrlError::Invalid(cause.clone())
             ))
         );
         let mut store = store_of(s.crl(9));
@@ -148,7 +148,7 @@ fn an_unreadable_stapled_crl_is_refused() {
         assert_eq!(
             ServerIdentity::new(own).stapled_crl(crl).err(),
             Some(crate::tls::StapleError::Crl(
-                straumr_pki::ConfigError::StapledCrl(refusal)
+                straumr_pki::StapledCrlError::Invalid(refusal)
             ))
         );
     }
@@ -336,7 +336,7 @@ fn staples_are_checked_before_there_is_a_client() {
     assert_eq!(
         undated,
         Some(crate::tls::StapleError::Crl(
-            straumr_pki::ConfigError::StapledCrlUndated
+            straumr_pki::StapledCrlError::Undated
         ))
     );
 

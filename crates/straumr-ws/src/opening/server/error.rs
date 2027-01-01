@@ -4,13 +4,12 @@ use std::fmt;
 
 use straumr_http_core::{HttpRule, OverLimit, RefusalStatus, Response, h1::UpgradeAnswer};
 
-use crate::memory;
 use crate::model::PolicyRefusal;
 use crate::opening::{SubprotocolFault, fields};
 
 /// Why an opening handshake was refused.
 ///
-/// On the server, answer with [`write_response`](RequestRefusal::write_response)
+/// On the server, answer with [`head`](RequestRefusal::head)
 /// (or, behind an HTTP layer, with [`status`](RequestRefusal::status) and
 /// [`response_fields`](RequestRefusal::response_fields)), then
 /// close the connection.
@@ -206,59 +205,88 @@ impl RequestRefusal {
         Refusal::new(self.status(), None).handshake()
     }
 
-    /// Appends the complete HTTP response refusing the request: the
-    /// [`status`](Self::status) line, upgrade and supported version for an
-    /// version that is not the supported one, an empty body, and `connection: close`.
+    /// The complete refusal, ready to send even when allocation failed.
     /// [End the connection](Self#ending-the-connection) after writing it.
     ///
-    /// # Examples
-    ///
     /// ```
-    /// let mut out = Vec::new();
-    /// straumr_ws::RequestRefusal::MissingUpgrade.write_response(&mut out);
-    /// assert_eq!(out, b"HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+    /// let head = straumr_ws::RequestRefusal::MissingUpgrade.head();
+    /// assert_eq!(head.as_slice(), b"HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
     /// ```
-    pub fn write_response(&self, out: &mut Vec<u8>) {
-        Refusal::new(self.status(), None).write(out);
+    #[must_use]
+    pub fn head(&self) -> RefusalHead {
+        RefusalHead::new(self.status(), None)
     }
 }
 
-/// Appends a complete refusal response: `HTTP/1.1 <status> <reason>`,
-/// `content-length: 0`, `connection: close`, and `retry-after` when given.
-/// A 426 also advertises the WebSocket upgrade and supported version.
-/// For refusals a server decides itself: 403 by policy, 429 for a rate
-/// limit, 503 when shedding load. (A [`RequestRefusal`] writes its own
-/// with [`RequestRefusal::write_response`].) How to close behind it is said
-/// [there](RequestRefusal#ending-the-connection).
-///
-/// # Examples
+/// A complete HTTP/1.1 refusal held inline. A 426 advertises the WebSocket
+/// upgrade and supported version. [Close](RequestRefusal#ending-the-connection)
+/// after sending the bytes.
 ///
 /// ```
-/// let mut out = Vec::new();
-/// straumr_ws::write_refusal(straumr_http_core::RefusalStatus::SERVICE_UNAVAILABLE, Some(30), &mut out);
-/// assert_eq!(out, b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\n\
+/// let head = straumr_ws::RefusalHead::new(straumr_http_core::RefusalStatus::SERVICE_UNAVAILABLE, Some(30));
+/// assert_eq!(head.as_slice(), b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\n\
 ///     connection: close\r\nretry-after: 30\r\n\r\n");
 /// assert!(straumr_http_core::RefusalStatus::new(200).is_none());
-/// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
-pub fn write_refusal(status: RefusalStatus, retry_after_seconds: Option<u32>, out: &mut Vec<u8>) {
-    Refusal::new(status, retry_after_seconds).write(out);
+pub struct RefusalHead {
+    // The longest is a 426 with a ten-digit delay. Tests cover all statuses.
+    bytes: [u8; 192],
+    len: usize,
+}
+impl RefusalHead {
+    /// Refuse with the given status and optional Retry-After in seconds.
+    #[must_use]
+    pub fn new(status: RefusalStatus, retry_after_seconds: Option<u32>) -> Self {
+        let mut digits = [0; 10];
+        let delay = retry_after_seconds.map(|mut seconds| {
+            let mut start = digits.len();
+            loop {
+                start -= 1;
+                digits[start] = b'0' + u8::try_from(seconds % 10).expect("decimal digit");
+                seconds /= 10;
+                if seconds == 0 {
+                    break &digits[start..];
+                }
+            }
+        });
+        Refusal::new(status, delay).render()
+    }
+    /// The status line, fields and final blank line.
+    #[must_use]
+    pub fn as_slice(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+}
+impl fmt::Debug for RefusalHead {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RefusalHead")
+            .field("bytes", &self.len)
+            .finish()
+    }
 }
 
-// Every 426 must name the protocol, including one explicitly selected by
-// the caller of write_refusal. No other refusal may advertise a switch.
-struct Refusal {
+// Keep the output capability private. A caller cannot append arbitrary bytes.
+struct Inline(RefusalHead);
+impl straumr_http_core::Output for Inline {
+    fn put(&mut self, bytes: &[u8]) {
+        let head = &mut self.0;
+        let end = head.len + bytes.len();
+        head.bytes[head.len..end].copy_from_slice(bytes);
+        head.len = end;
+    }
+}
+
+struct Refusal<'a> {
     status: RefusalStatus,
     product: Option<&'static str>,
-    delay: Option<String>,
+    delay: Option<&'a [u8]>,
 }
-impl Refusal {
-    fn new(status: RefusalStatus, retry: Option<u32>) -> Self {
+impl<'a> Refusal<'a> {
+    fn new(status: RefusalStatus, delay: Option<&'a [u8]>) -> Self {
         Self {
             status,
             product: (status == RefusalStatus::UPGRADE_REQUIRED).then_some(fields::WEBSOCKET),
-            // configured: at most ten decimal digits
-            delay: retry.map(|seconds| seconds.to_string()),
+            delay,
         }
     }
     fn handshake(&self) -> impl Iterator<Item = (&'static str, &'static str)> + use<> {
@@ -275,13 +303,9 @@ impl Refusal {
         self.version()
             .into_iter()
             .map(|(name, value)| (name, value.as_bytes()))
-            .chain(
-                self.delay
-                    .as_deref()
-                    .map(|delay| ("retry-after", delay.as_bytes())),
-            )
+            .chain(self.delay.map(|delay| ("retry-after", delay)))
     }
-    fn write(&self, out: &mut Vec<u8>) {
+    fn render(&self) -> RefusalHead {
         let mut own = [("", &b""[..]); 2];
         let mut len = 0;
         for field in self.fields() {
@@ -290,7 +314,12 @@ impl Refusal {
         }
         let answer = UpgradeAnswer::refusal(self.status, self.product, &own[..len])
             .expect("fixed fields, a decimal delay, and a protocol for 426 alone");
-        memory::append(out, answer.size(), |room| answer.write(room));
+        let mut out = Inline(RefusalHead {
+            bytes: [0; 192],
+            len: 0,
+        });
+        answer.write(&mut out);
+        out.0
     }
     fn response(&self) -> Response {
         let mut response = match self.product {

@@ -183,10 +183,10 @@ impl Tail {
     }
 }
 
-/// Room for one admitted send, with the session for its masks.
+/// Room for one admitted send, with access to the mask source.
 struct Encoding<'a> {
     room: Grant<'a>,
-    session: &'a mut Session,
+    send_state: &'a mut SendState,
 }
 
 /// When the control reserve is occupied, retain just the latest Ping
@@ -246,11 +246,11 @@ impl OutputQueue {
 
 impl Writer {
     fn frame_size(&self, len: usize) -> usize {
-        control_size(self.session.end.role(), len)
+        control_size(self.send_state.end.role(), len)
     }
 
     fn admit(&self, class: Class, extra: usize) -> Result<Allowance, SendRefusal> {
-        let limits = &self.session.limits;
+        let limits = &self.send_state.limits;
         let automatic = self.queue.tail.automatic;
         let pending = self.queue.pending();
         let fits = match class {
@@ -293,8 +293,8 @@ impl Writer {
         fin: Finality,
         budget: Budget,
     ) -> Result<(), SendRefusal> {
-        let fragments = Fragments::new(first, fin, data, self.session.limits.fragment_size());
-        let encoded = fragments.encoded_len(masks(self.session.end.role()));
+        let fragments = Fragments::new(first, fin, data, self.send_state.limits.fragment_size());
+        let encoded = fragments.encoded_len(masks(self.send_state.end.role()));
         let room = self.admit(Class::Caller(budget), encoded)?;
         let before = self.queue.out.len();
         let mut encoding = self.open(room)?;
@@ -348,7 +348,7 @@ impl Writer {
     }
 }
 
-impl Session {
+impl SendState {
     fn next_mask(&mut self) -> Result<Option<MaskKey>, QueueError> {
         // A client whose key source fails does not send: an unmasked client
         // frame is a protocol error, and a predictable key defeats masking.
@@ -367,7 +367,7 @@ impl Session {
 
 impl Encoding<'_> {
     fn raw_frame(&mut self, piece: Piece<'_>) -> Result<(), QueueError> {
-        let mask = self.session.next_mask()?;
+        let mask = self.send_state.next_mask()?;
         self.append_frame(piece, mask);
         Ok(())
     }
@@ -390,8 +390,10 @@ impl Writer {
     /// bytes already written) it goes straight there, so the old buffer,
     /// held until it is copied and zeroed, is at most half of it.
     fn open(&mut self, room: Allowance) -> Result<Encoding<'_>, QueueError> {
-        let Self { queue, session, .. } = self;
-        let limit = session
+        let Self {
+            queue, send_state, ..
+        } = self;
+        let limit = send_state
             .limits
             .output_capacity()
             .saturating_add(AUTOMATIC + CONTROL_MAX)
@@ -404,19 +406,19 @@ impl Writer {
                 target
             }
         })?;
-        Ok(Encoding { room, session })
+        Ok(Encoding { room, send_state })
     }
 
     /// Queues the automatic Pong for a received Ping.
     fn reply_pong(&mut self, payload: ControlRef<'_>) -> Result<(), QueueError> {
-        let mask = self.session.next_mask()?;
+        let mask = self.send_state.next_mask()?;
         // An earlier automatic Pong that is still last in the queue and
         // unwritten is replaced, not followed. RFC 6455 section 5.5.3
         // allows answering only the latest Ping, and it keeps a peer that
         // pings but never reads from growing the queue without bound.
         self.queue.tail.remove_pong(&mut self.queue.out);
         if self.queue.tail.deferred.is_some() {
-            crate::reports::Report::PongSuppressed.send(self.session.connection);
+            crate::reports::Report::PongSuppressed.send(self.send_state.connection);
         }
         if let Ok(room) = self.admit(Class::Pong, self.frame_size(payload.len())) {
             self.queue.tail.deferred = None;
@@ -461,7 +463,7 @@ impl Writer {
             self.queue.out_pos > OUT_COMPACT && self.queue.out_pos > self.queue.out.len() / 2;
         self.queue.tail.advance(self.queue.pending());
         if self.queue.out_pos == self.queue.out.len() {
-            self.queue.reset(self.session.limits.retain());
+            self.queue.reset(self.send_state.limits.retain());
         } else if compact {
             self.queue.out.discard_prefix(self.queue.out_pos);
             self.queue.out_pos = 0;
@@ -478,7 +480,7 @@ impl Writer {
 
 /// Output side and connection phase, shared with a split sender so it can
 /// queue a Close while the reader lends an event.
-pub(super) struct Session {
+pub(super) struct SendState {
     pub(super) phase: Phase,
     pub(super) limits: Limits,
 
@@ -490,7 +492,7 @@ pub(super) struct Session {
 pub(super) struct Writer {
     pub(super) clock: super::Clock,
     pub(super) transport: super::lifecycle::Transport,
-    pub(super) session: Session,
+    pub(super) send_state: SendState,
     pub(super) queue: OutputQueue,
     pub(super) sending: Option<MessageKind>,
     pub(super) messages_out: u64,
@@ -501,7 +503,7 @@ impl Writer {
         Self {
             clock: super::Clock::new(options),
             transport: Default::default(),
-            session: Session {
+            send_state: SendState {
                 phase: Phase::Open(InputEnd::Reading),
                 limits: *options.limits(),
                 close_search: options.close_search(),
@@ -521,11 +523,11 @@ impl Writer {
     }
 
     pub(super) fn connection(&self) -> ConnectionId {
-        self.session.connection
+        self.send_state.connection
     }
 
     pub(super) fn role(&self) -> Role {
-        self.session.end.role()
+        self.send_state.end.role()
     }
 
     pub(super) fn bytes_out(&self) -> u64 {
@@ -540,7 +542,7 @@ impl Writer {
                 .deferred
                 .as_deref()
                 .map_or(0, core::mem::size_of_val)
-            + match &self.session.end {
+            + match &self.send_state.end {
                 End::Client(masks) => masks.heap(),
                 _ => 0,
             }
@@ -553,7 +555,7 @@ impl Writer {
     }
 
     pub(super) fn release_masks(&mut self) {
-        if let End::Client(masks) = &mut self.session.end {
+        if let End::Client(masks) = &mut self.send_state.end {
             masks.release();
         }
     }
@@ -667,12 +669,12 @@ impl Writer {
         message: &PreparedMessage,
         budget: Budget,
     ) -> Result<(), SendRefusal> {
-        if masks(self.session.end.role()) {
+        if masks(self.send_state.end.role()) {
             return Err(SendRefusal::ClientCannotSendPrepared);
         }
         self.check_whole()?;
         if !self
-            .session
+            .send_state
             .limits
             .accepts_fragment(message.largest_frame())
         {
@@ -692,7 +694,7 @@ impl Writer {
     pub(super) fn wipe(&mut self) {
         self.abandon_output();
 
-        if let End::Client(masks) = &mut self.session.end {
+        if let End::Client(masks) = &mut self.send_state.end {
             masks.wipe();
         }
         self.end(ClosedBy::Wiped);
@@ -714,12 +716,12 @@ impl Writer {
     pub(super) fn fail(&mut self, e: WsError) -> WsError {
         let crate::engine::error::Disposition { close, cause } = e.disposition();
         // A terminal transition must only report the first failure.
-        if matches!(self.session.phase, Phase::Closed { .. }) {
+        if matches!(self.send_state.phase, Phase::Closed { .. }) {
             return e;
         }
         if let Some(code) = close
             && self.transport.loss.is_none()
-            && matches!(self.session.phase, Phase::Open(_))
+            && matches!(self.send_state.phase, Phase::Open(_))
         {
             // A client may fail to obtain a mask for this Close, and then
             // ends without one. The original failure stands, and what was
@@ -742,7 +744,7 @@ impl Writer {
         if self.transport.loss.is_some() {
             return Err(SendRefusal::ConnectionFailed);
         }
-        self.session.phase.check_can_send()
+        self.send_state.phase.check_can_send()
     }
 }
 

@@ -1,6 +1,6 @@
 use super::{
-    Conditions, ContentCoding, MediaType, Reply, Representation, StrongTag, method_refusal, ranked,
-    unavailable,
+    Conditions, ContentCoding, MediaType, Negotiated, Reply, Representation, StrongTag,
+    method_refusal,
 };
 /// Supply a distinct entity tag for each immutable variant.
 /// Supported codings include identity, gzip, br and zstd.
@@ -75,7 +75,7 @@ impl<'a> Embedded<'a> {
         Ok(set)
     }
 
-    /// Serves the variant that the client likes best, by [`ranked`]. If it accepts none
+    /// Serves the variant that the client likes best, by [`ranked`](crate::web::coding::ranked). If it accepts none
     /// of them, that is a 406. A client that sends no `Accept-Encoding` gets the identity variant,
     /// or if there is none a compressed one, with gzip before br and zstd.
     pub fn serve(&self, conditions: Conditions<'_>) -> Reply {
@@ -83,10 +83,12 @@ impl<'a> Embedded<'a> {
         if let Some(reply) = method_refusal(h) {
             return reply;
         }
-        let Some(asset) =
-            ranked(h).find_map(|coding| self.variants.iter().find(|a| a.encoding == coding))
+        let negotiation = Negotiated::of(h);
+        let Some(asset) = negotiation
+            .ranked()
+            .find_map(|coding| self.variants.iter().find(|a| a.encoding == coding))
         else {
-            return unavailable();
+            return negotiation.unavailable(None);
         };
         let meta = Representation {
             negotiated: true,

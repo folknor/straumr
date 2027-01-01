@@ -313,6 +313,68 @@ impl Parts {
     }
 }
 
+/// An instant on the line's millisecond clock. Only offsets may be added.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct At(pub u64);
+impl std::ops::Add<u64> for At {
+    type Output = Self;
+    fn add(self, ms: u64) -> Self {
+        Self(self.0 + ms)
+    }
+}
+impl std::fmt::Display for At {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}ms", self.0)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Written(pub usize);
+
+/// The gap after this many calls, including the gap before the first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Boundary(pub usize);
+impl Boundary {
+    pub fn includes(self, call: CallNo) -> bool {
+        call.0 < self.0
+    }
+    pub fn last(self) -> Option<CallNo> {
+        self.0.checked_sub(1).map(CallNo)
+    }
+    pub fn until(self, end: Self) -> std::ops::Range<usize> {
+        self.0..end.0
+    }
+    pub fn through(self, end: Self) -> impl Iterator<Item = Self> {
+        (self.0..=end.0).map(Self)
+    }
+    pub fn prefix<T>(self, all: &[T]) -> &[T] {
+        &all[..self.0]
+    }
+}
+impl CallNo {
+    pub fn after(self) -> Boundary {
+        Boundary(self.0 + 1)
+    }
+    pub fn before(self) -> Boundary {
+        Boundary(self.0)
+    }
+}
+
+#[test]
+fn empty_and_simultaneous() {
+    let start = Boundary(0);
+    assert!(start.last().is_none());
+    assert!(!start.includes(CallNo(0)));
+    assert!(start.until(start).is_empty());
+    assert_eq!(start.through(start).collect::<Vec<_>>(), [start]);
+    let first = CallNo(0).after();
+    assert!(first.includes(CallNo(0)) && !first.includes(CallNo(1)));
+    assert_eq!(first.last().unwrap().0, 0);
+    let events = [At(7), At(7)];
+    assert_eq!(first.prefix(&events), [At(7)]);
+    assert_eq!(events[first.until(Boundary(2))], [At(7)]);
+}
+
 /// An inclusive index into a call trace or one of its prefixes.
 /// A call count (an exclusive boundary) must first lose one.
 #[derive(Clone, Copy, Debug)]
@@ -349,6 +411,6 @@ pub fn read_of(calls: &[Call], ByteCount(n): ByteCount) -> Option<CallNo> {
 }
 
 /// The first call that told of the loss.
-pub fn loss_of(calls: &[Call]) -> Option<usize> {
-    calls.iter().position(|call| call.loss)
+pub fn loss_of(calls: &[Call]) -> Option<CallNo> {
+    calls.iter().position(|call| call.loss).map(CallNo)
 }

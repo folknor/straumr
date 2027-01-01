@@ -256,6 +256,7 @@ impl Route {
 /// ```
 #[derive(Default)]
 pub struct Routes {
+    pub(super) upgrades: Vec<crate::Upgrades>,
     // Travels with the layers, even if the application hands its routes
     // to another application. A nested call still checks at dispatch.
     #[cfg(feature = "tokio")]
@@ -264,6 +265,24 @@ pub struct Routes {
     pub(super) layers: Layers,
 }
 impl Routes {
+    /// Require a driver that supports at least one of these HTTP/1 handoffs.
+    /// Each call adds a separate requirement for this set, including its layers.
+    /// A successful mount carries them with the routes. Declare requirements of
+    /// dynamically called apps here too, since their handlers are opaque at setup.
+    ///
+    /// Listeners and caller-owned streams check the finished application. An
+    /// in-memory exchange can exercise unrelated routes without a handoff.
+    /// The actual reply is always checked before writing the head, including
+    /// undeclared handoffs and HTTP/2, which refuses every upgrade.
+    pub fn require_upgrade(
+        &mut self,
+        first: crate::UpgradeKind,
+        alternatives: &[crate::UpgradeKind],
+    ) {
+        self.upgrades
+            .push(crate::Upgrades::new(first, alternatives));
+    }
+
     /// Add a layer around all routes of this set. On an application's root
     /// set it runs even on misses, except for preflights handled by
     /// [super::App::permissive_cors]. It can pass on the request with
@@ -275,9 +294,9 @@ impl Routes {
     /// to come before all of these answers. For some of the routes alone there are
     /// the layers of mounted sets and [`Route::layer`], which see none of them.
     ///
-    /// Two answers stand in for the handler of a route, so the layers of that see them as
-    /// well: the 413 to a body over its [limit](Self::add), and the 415 to content in a
-    /// coding, see [`Route::any_content_coding`].
+    /// Route layers also see the 400 for a QUERY without one nonempty Content-Type,
+    /// the 413 for a body over its [limit](Self::add) and the 415 for content in a
+    /// coding (see [`Route::any_content_coding`]). Each stands in for the handler.
     ///
     /// What the server answers without the app meets no layer. If a log or a metric is to
     /// be complete, take these from the [`ListenerEvent`](crate::ListenerEvent)s:
@@ -360,6 +379,12 @@ impl Routes {
     /// all its routes applies. Bytes that were read and put into a new
     /// [`Body`](super::Body) are a new one.
     ///
+    /// A QUERY needs one nonempty Content-Type, even with an empty body. Otherwise
+    /// the upload is refused and a 400 stands in for the handler. This also applies
+    /// to requests passed on by layers. The handler or a layer answering on its own
+    /// must check the syntax and reject content inconsistent with its declared type
+    /// (RFC 10008 sections 2 and 2.1).
+    ///
     /// Content in a coding, such as gzip, is answered with 415 in place of the handler,
     /// unless the route has [`Route::any_content_coding`].
     ///
@@ -414,15 +439,17 @@ impl Routes {
     /// here already or has a capture of the same name as the prefix. Nothing
     /// was added then.
     pub fn try_mount(&mut self, prefix: &str, mut routes: Self) -> Result<(), MountError> {
-        #[cfg(feature = "tokio")]
-        let deadline = routes.has_deadline && routes.table.values_mut().next().is_some();
+        let mounted = routes.table.values_mut().next().is_some();
         for route in routes.table.values_mut() {
             route.layers.put_behind(&routes.layers);
         }
         self.table.try_mount(prefix, routes.table)?;
+        if mounted {
+            self.upgrades.extend(routes.upgrades);
+        }
         #[cfg(feature = "tokio")]
         {
-            self.has_deadline |= deadline;
+            self.has_deadline |= mounted && routes.has_deadline;
         }
         Ok(())
     }

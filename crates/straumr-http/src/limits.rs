@@ -194,6 +194,24 @@ pub struct ClientLimits {
     pub pending_dials: PendingDialCount,
 }
 impl ClientLimits {
+    // Public settings are also discovered by the rustdoc check. Account for
+    // private backing fields here so a new group cannot bypass the inventory.
+    #[cfg(all(test, feature = "h2"))]
+    pub(crate) fn check_inventory(&self) {
+        let Self {
+            h1: _,
+            h2: _,
+            origins: _,
+            request_fields: _,
+            url_bytes: _,
+            request_field_bytes: _,
+            h1_read_ahead: _,
+            buffered_body: _,
+            connections: _,
+            pending_dials: _,
+        } = self;
+    }
+
     pub(crate) fn http1(&self) -> straumr_http_core::Limits {
         self.h1
     }

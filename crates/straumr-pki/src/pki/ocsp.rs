@@ -1,5 +1,5 @@
 //! Authenticate OCSP signers and evaluate a response for one certificate.
-use crate::pki::profile::CaRole;
+use crate::pki::profile::CertRole;
 use crate::signature_registry::{SignaturePolicy, Use};
 use crate::x509::{
     Certificate, Error, KeyPurpose, KeyUsage, NameRef, OcspError, OcspRequest, SerialNumber,
@@ -684,8 +684,8 @@ fn issuer_usage(
     signer: CandidateSigner<'_>,
 ) -> Result<(), OcspCheckError> {
     let role = match signer {
-        CandidateSigner::Delegate(_) => CaRole::Intermediate,
-        CandidateSigner::Issuer => CaRole::OcspResponder,
+        CandidateSigner::Delegate(_) => CertRole::Intermediate,
+        CandidateSigner::Issuer => CertRole::OcspResponder,
     };
     let permitted =
         !needs_usage(key) || (usage.forbidden_for(key).is_none() && role.permits_usage(usage));
@@ -720,7 +720,7 @@ impl<'a> Embedded<'a> {
 /// A serial number of zero is among the faults of [`CandidateSigner::fault`]: it takes nothing
 /// from the authority to revoke.
 fn check_responder_fields(cert: &Certificate, now: &Time) -> Result<(), OcspCheckError> {
-    CaRole::OcspResponder
+    CertRole::OcspResponder
         .check_critical(cert.critical())
         .map_err(OcspCheckError::ResponderCriticalExtension)?;
     cert.validity()
@@ -735,7 +735,7 @@ fn check_responder(
     issuer_name_der: NameRef<'_>,
 ) -> Result<(), OcspCheckError> {
     // RFC 5280 §4.2.1.12 allows digitalSignature or nonRepudiation.
-    let role = CaRole::OcspResponder;
+    let role = CertRole::OcspResponder;
     if responder.issuer_der() != issuer_name_der {
         return Err(OcspCheckError::ResponderIssuer);
     }
@@ -854,7 +854,7 @@ pub(crate) fn authorize_response(
         check_responder(cert, ca.subject_der())?;
         cert.verify_signature_with(ca.decoded_key())
             .map_err(OcspCheckError::ResponderSignature)
-    } else if CaRole::OcspResponder.permits_usage(ca.key_usage()) {
+    } else if CertRole::OcspResponder.permits_usage(ca.key_usage()) {
         Ok(())
     } else {
         Err(OcspCheckError::ResponderKeyUsage)

@@ -67,7 +67,7 @@ fn client_head(data: &[u8], marks: &mut Marks) {
             let straumr_ws::OpeningResponse::Opened { protocol } = answer else {
                 panic!("opened by a refusal")
             };
-            assert_eq!(opened.protocol.as_deref(), *protocol);
+            assert_eq!(opened.protocol.as_ref(), protocol.as_ref());
             assert_eq!(opened.leftover, &data[*len..end]);
         }
         (Ok(Some((answer, _))), Err(NotOpened::Refused(refusal))) => {
@@ -77,7 +77,7 @@ fn client_head(data: &[u8], marks: &mut Marks) {
         (whole, cut) => panic!("{whole:?} {cut:?}"),
     }
     if let Ok(Some((straumr_ws::OpeningResponse::Opened { protocol }, len))) = one_shot {
-        assert!(protocol.is_none_or(|p| p == "chat" || p == "v2"));
+        assert!(protocol.as_deref().is_none_or(|p| p == "chat" || p == "v2"));
         let start = data[..len - 4]
             .windows(4)
             .rposition(|w| w == b"\r\n\r\n")

@@ -18,6 +18,7 @@ mod own_driver;
 mod prepared;
 mod prop;
 mod reassembly;
+mod settings;
 mod storage;
 mod timeouts;
 mod transcript;

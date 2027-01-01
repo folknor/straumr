@@ -26,7 +26,7 @@ pub(crate) fn fixture_time() -> Time {
 
 /// A P-256 key that is the same for the same seed.
 pub(crate) fn p256_key(seed: &[u8]) -> EcdsaPrivateKey {
-    let mut rng = crate::test_util::drbg(seed, b"nonce");
+    let mut rng = straumr_test_crypto::drbg(seed, b"nonce");
     EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap()
 }
 
@@ -52,7 +52,7 @@ fn leaf(signer: &CertSigner<'_>, name: &str) -> Vec<u8> {
 }
 
 pub(crate) fn rsa_identity() -> (Vec<u8>, SigningKey) {
-    let key = crate::test_util::rsa_test_key_a();
+    let key = straumr_test_crypto::rsa_test_key_a();
     (leaf(&CertSigner::Rsa(&key), LOOPBACK), SigningKey::Rsa(key))
 }
 
@@ -62,7 +62,7 @@ pub(crate) fn p256_identity(seed: &[u8], name: &str) -> (Vec<u8>, SigningKey) {
 }
 
 pub(crate) fn p384_identity(seed: &[u8], name: &str) -> (Vec<u8>, SigningKey) {
-    let key = crate::test_util::p384_key(seed);
+    let key = straumr_test_crypto::p384_key(seed);
     (leaf(&CertSigner::Ecdsa(&key), name), SigningKey::Ecdsa(key))
 }
 

@@ -1,7 +1,6 @@
 use super::*;
 use crate::issue::fixtures::CrlFixture;
 use crate::test_dates::validity;
-use crate::test_util::{rsa_test_key_a, rsa_test_key_b};
 use crate::x509::fault::{ExtensionsRule, TimeRule};
 use crate::x509::{CertSigner, DistinguishedName, SignatureAlgorithm, ToName};
 use straumr_base::time::UnixSecond;
@@ -10,10 +9,11 @@ use straumr_crypto::der::algorithm_identifier;
 use straumr_crypto::der::{
     encode_bit_string, encode_integer, encode_octet_string, encode_oid, encode_sequence, encode_tlv,
 };
+use straumr_test_crypto::{rsa_test_key_a, rsa_test_key_b};
 use to_sign::crl_reason_extension;
 
 fn signing_rng() -> impl straumr_crypto::rng::CryptoRng {
-    crate::test_util::drbg(b"crl", b"sign")
+    straumr_test_crypto::drbg(b"crl", b"sign")
 }
 
 fn signer_ski(signer: &CertSigner<'_>) -> crate::x509::KeyIdentifier {

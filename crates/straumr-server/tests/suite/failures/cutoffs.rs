@@ -111,7 +111,8 @@ fn a_tokio_server_says_what_it_has_cut_off() {
 fn a_refused_handoff_says_why() {
     use straumr_server::HandoffRefused;
     const FIELDS: &str = "Host: a:1\r\nConnection: upgrade\r\nUpgrade: demo";
-    for tokio in [false, true] {
+    for &driver in crate::drivers::WebListener::ALL {
+        let tokio = driver == crate::drivers::WebListener::TokioServer;
         for (request, reason) in [
             (
                 "CONNECT a:1 HTTP/1.1\r\nHost: a:1\r\n\r\n".to_owned(),
@@ -183,7 +184,8 @@ fn a_refused_handoff_says_why() {
 #[test]
 fn a_bad_head_is_refused_before_its_handoff() {
     use straumr_server::UsageError;
-    for tokio in [false, true] {
+    for &driver in crate::drivers::WebListener::ALL {
+        let tokio = driver == crate::drivers::WebListener::TokioServer;
         for (request, expected) in [
             (
                 "CONNECT a:1 HTTP/1.1\r\nHost: a:1\r\n\r\n",

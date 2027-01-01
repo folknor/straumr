@@ -9,7 +9,6 @@ use straumr_base::entropy::{EntropyError, EntropySource};
 use straumr_crypto::{
     hash::Sha256,
     mldsa::{MlDsaPrivateKey as MlDsaKey, ParameterSet},
-    rsa::RsaPrivateKey,
 };
 use straumr_pki::{
     RootCertStore,
@@ -28,8 +27,8 @@ use straumr_tls::{
 };
 
 use crate::fixtures::{CERTIFICATES, KEYS, now, staples, validity};
-use crate::pq::fixture_drbg::FixtureDrbg;
 use crate::tls_wire::Key;
+use straumr_test_crypto::FixtureDrbg;
 
 /// The speaker of a TLS message, independent of the key it uses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,11 +121,7 @@ static P256: LazyLock<Parties> = LazyLock::new(|| Parties {
 });
 
 static RSA: LazyLock<Parties> = LazyLock::new(|| {
-    let other = include_str!("../../../crates/straumr-crypto/testdata/rsa2048_test_b.pem");
-    let other = straumr_crypto::keys::PrivateKeyReadOptions::new()
-        .pem_format(straumr_crypto::keys::PrivateFormat::Pkcs1)
-        .read_pem_as::<RsaPrivateKey>(other)
-        .unwrap();
+    let other = straumr_test_crypto::rsa_test_key_b();
     let ca = Issuer::from_certificate(&CERTIFICATES.ca, CertSigner::Ecdsa(&KEYS.ca)).unwrap();
     Parties {
         client: issued(&ca, Endpoint::Client, Key::Rsa(Box::new(other))),
@@ -377,7 +372,7 @@ impl Setup {
         let mut client = ClientConfig::builder(policy, trust)
             .server_name(SERVER_NAME)
             .alpn(PROTOCOLS.map(<[u8]>::to_vec).to_vec())
-            .rng(Arc::new(Fixed(0x11)));
+            .rng(straumr_base::entropy::SharedEntropy::new(Fixed(0x11)));
         if self.client_shows {
             client = client.identity(parties.client.identity(self.client_signs_elsewhere));
         }
@@ -413,7 +408,7 @@ impl Setup {
         }
         let mut server = ServerConfig::builder(policy, own)
             .alpn(PROTOCOLS.map(<[u8]>::to_vec).to_vec())
-            .rng(Arc::new(Fixed(0x22)));
+            .rng(straumr_base::entropy::SharedEntropy::new(Fixed(0x22)));
         if let Some(required) = self.client_auth {
             let mut auth = ClientAuth::new(
                 roots(&parties.ca),

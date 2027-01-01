@@ -837,9 +837,15 @@ fn helpers_without_an_answer(target: &Target, events: impl Fn() -> Vec<Event>) {
         .unwrap()
         .refresh(straumr_base::time::Timeout::After(Duration::ZERO))
         .build();
-    assert!(resolver.settings().unwrap().is_none());
+    assert!(matches!(
+        resolver.settings().unwrap(),
+        straumr_proxy::SettingsSnapshot::Absent
+    ));
     assert_eq!(events().len(), 3);
-    assert!(resolver.settings().unwrap().is_none());
+    assert!(matches!(
+        resolver.settings().unwrap(),
+        straumr_proxy::SettingsSnapshot::Absent
+    ));
     assert_eq!(
         events(),
         [missing(GnomeSettings), missing(NetworkManagerSettings)]

@@ -36,7 +36,7 @@ impl Miss {
         match self {
             Self::Answer(response) => (*response).into(),
             Self::Path(error) => {
-                std::io::Error::new(std::io::ErrorKind::InvalidInput, error).into()
+                Reply::application(std::io::Error::new(std::io::ErrorKind::InvalidInput, error))
             }
         }
     }
@@ -111,7 +111,7 @@ impl App {
     /// start, a `?` or a character that has to be encoded, is a mistake of the
     /// application's: no route gets the request. The layers of the app see it with the
     /// path that was sent, and what they get for it from [`Next::run`] is a 500 with the
-    /// reason in [`Reply::error`].
+    /// reason in [`Reply::outcome`].
     ///
     /// An app that is given the request with [`call`](Self::call) rewrites the path
     /// again, by its own rules.
@@ -269,9 +269,9 @@ fn a_promise_alone_cannot_supply_get() {
         assert_eq!(reply.response().status(), status);
         if status == 200 {
             assert_eq!(reply.outgoing_body(), crate::OutgoingBody::Length(37));
-            assert!(reply.error().is_none());
+            assert!(reply.outcome().failure().is_none());
         } else {
-            assert!(reply.error().is_some());
+            assert!(reply.outcome().failure().is_some());
         }
     }
 }
@@ -307,7 +307,8 @@ fn a_promise_has_no_source_even_if_a_filter_forgets_its_length() {
             assert_eq!(reply.response().status(), 500);
             assert!(
                 reply
-                    .error()
+                    .outcome()
+                    .failure()
                     .unwrap()
                     .get_ref()
                     .unwrap()

@@ -2,13 +2,13 @@
 use super::*;
 use crate::issue::fixtures::{CrlFixture, ResponseData};
 use crate::signature_registry::{AlgorithmId, SignaturePolicy};
-use crate::test_util::FixtureDrbg;
 use crate::{CertificatePolicy, CertificateReason, CrlStore, RootCertStore};
 use crate::{OcspCheckError, OcspCheckOptions};
 use straumr_base::time::UnixSecond;
 use straumr_crypto::keys::AnyPublicKey;
 use straumr_crypto::mldsa::{MlDsaPrivateKey, ParameterSet};
 use straumr_crypto::rng::{CryptoRng, RngCore, RngError};
+use straumr_test_crypto::FixtureDrbg;
 
 const SETS: [(ParameterSet, AlgorithmId); 3] = [
     (ParameterSet::MlDsa44, AlgorithmId::MlDsa44),
@@ -25,7 +25,7 @@ fn validity() -> Validity {
 }
 
 fn rng() -> FixtureDrbg<straumr_crypto::hash::Sha256> {
-    crate::test_util::drbg(b"RFC 9881", b"keys")
+    straumr_test_crypto::drbg(b"RFC 9881", b"keys")
 }
 
 #[test]
@@ -126,7 +126,7 @@ fn loopback_identities_are_for_a_time_that_comes() {
 fn mixed_issuance_and_revocation() {
     let ca = DistinguishedName::common_name("authority");
     let ee = DistinguishedName::common_name("host.test");
-    let ec = crate::test_util::p384_key(b"mixed");
+    let ec = straumr_test_crypto::p384_key(b"mixed");
     let ec = CertSigner::Ecdsa(&ec);
     let now = Time::from_unix(UnixSecond::new(100));
     for (set, id) in SETS {

@@ -28,7 +28,7 @@ fn local_signer_rsa_follows_the_leaf_spki_form() {
         }
     }
 
-    let key = crate::test_util::rsa_test_key_a();
+    let key = straumr_test_crypto::rsa_test_key_a();
     let boxed = key.clone();
     let name = DistinguishedName::common_name("ext.example");
     let validity = validity();
@@ -82,7 +82,7 @@ fn local_signer_rsa_follows_the_leaf_spki_form() {
             ServerPolicy::public(),
             Identity::with_signer(alloc::vec![leaf], Arc::clone(&signer)).unwrap(),
         )
-        .rng(source)
+        .rng(straumr_base::entropy::SharedEntropy::from_arc(source))
         .policy(|p| p.versions(&[ProtocolVersion::TLSv1_3]))
         .build()
         .unwrap();
@@ -305,7 +305,7 @@ fn rsa_pss_spki_server12_signs_rsa_pss_pss() {
 /// (RFC 4055): pinned to `hash` when `Some`, unrestricted when `None`.
 pub(super) fn rsa_pss_server(version: ProtocolVersion, hash: Option<HashId>) -> Served {
     use straumr_crypto::keys::{AnyPublicKey, PssRestriction};
-    let key = crate::test_util::rsa_test_key_a();
+    let key = straumr_test_crypto::rsa_test_key_a();
     let role = crate::x509::DeclaredRole::EndEntity;
     let der = match hash {
         Some(hash) => self_issued(&CertSigner::RsaPss(&key, hash), LOOPBACK, role),
@@ -379,7 +379,7 @@ const ISSUER: &str = "Stapling Test CA";
 
 impl Issued {
     fn new() -> Self {
-        let ca_key = crate::test_util::rsa_test_key_a();
+        let ca_key = straumr_test_crypto::rsa_test_key_a();
         let (signer, ca) = (
             CertSigner::Rsa(&ca_key),
             DistinguishedName::common_name(ISSUER),
@@ -399,7 +399,7 @@ impl Issued {
     }
 
     fn key() -> EcdsaPrivateKey {
-        crate::test_util::p384_key(b"stapling-leaf")
+        straumr_test_crypto::p384_key(b"stapling-leaf")
     }
 
     fn roots(&self) -> RootCertStore {
@@ -428,7 +428,7 @@ impl Issued {
             let revoked = Time::utc(2026, 3, 15, 0, 0, 0);
             ResponseData::revoked(leaf, root, begin, Some(end), revoked, None)
         };
-        let key = crate::test_util::rsa_test_key_a();
+        let key = straumr_test_crypto::rsa_test_key_a();
         let signed = data.unwrap().sign(&CertSigner::Rsa(&key)).unwrap();
         signed.to_der().to_vec()
     }
@@ -456,7 +456,7 @@ fn crl(revokes: bool) -> Vec<u8> {
         let since = Time::utc(2026, 1, 2, 0, 0, 0);
         list.revoke(SerialNumber::from_magnitude(&[7]), since, None);
     }
-    let key = crate::test_util::rsa_test_key_a();
+    let key = straumr_test_crypto::rsa_test_key_a();
     let signed = list.sign(&CertSigner::Rsa(&key)).unwrap();
     signed.to_der().to_vec()
 }

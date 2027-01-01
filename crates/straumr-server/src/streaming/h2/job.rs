@@ -2,7 +2,7 @@
 //! I/O of its own: what it has goes into the [`Mail`], and so do its timers.
 use super::mail::{End, Mail, Over, Part};
 use crate::{
-    BodyError, Cancelled, HandoffRefused,
+    BodyError, HandoffRefused,
     exchange::BLOCK,
     failure::Failed,
     reports::UploadFailure,
@@ -10,7 +10,7 @@ use crate::{
     streaming::{
         Config, Reader, Reply, Service, Whose,
         blocks::{Block, Blocks, LastBlock},
-        drive::{self, Runs, Sources, Unsent, disagree},
+        drive::{self, Gone, Runs, Sources, Unsent, disagree},
         quiet::{self, Patience, Wait},
         reply::CheckedTrailers,
         request::Delivery,
@@ -93,12 +93,7 @@ impl<A: Deref<Target = dyn Service>> Job<A> {
         let mut reply = app.dispatch(req, sync::Leave::default()).await;
         // The loss of the client is told by the connection.
         let state = Arc::clone(&mail.state);
-        if let Some(trouble) = reply.some_trouble()
-            && learned(trouble.error.as_ref(), &state, mail)
-        {
-            trouble.error = None;
-        }
-        drive::tell(whose, &mut reply);
+        reply.report(whose, |error| learned(Some(error), &state, mail));
         let mut stage = Stage::default();
         let sent = if mail.begin_reply() {
             let mut page = Page {
@@ -128,11 +123,17 @@ impl<A: Deref<Target = dyn Service>> Job<A> {
 /// Whether a handler has only passed on what a read of the body has told it of
 /// the end of its stream.
 fn learned(error: Option<&io::Error>, state: &UploadState, mail: &Mail) -> bool {
-    match (error.and_then(BodyError::of), state.first_failure()) {
+    match (
+        error
+            .map(crate::issues::HandlerError::of)
+            .and_then(crate::issues::HandlerError::body),
+        state.first_failure(),
+    ) {
         (Some(BodyError::Unavailable), _) => mail.is_over(),
-        (Some(BodyError::Io(error)), Some(UploadFailure::Connection(BodyError::Io(loss)))) => {
-            Arc::ptr_eq(error, loss)
-        }
+        (
+            Some(BodyError::Receive(crate::ReceiveError::Io(error))),
+            Some(UploadFailure::Connection(BodyError::Receive(crate::ReceiveError::Io(loss)))),
+        ) => Arc::ptr_eq(error, loss),
         _ => false,
     }
 }
@@ -150,8 +151,8 @@ impl Page<'_> {
     }
 }
 /// Never told to anybody: only the connection knows why the stream is over.
-fn gone() -> Cancelled {
-    Cancelled::MailboxClosed
+fn gone() -> Gone {
+    Gone::Unwanted
 }
 impl Sources for Page<'_> {
     /// Whoever polls this has other requests to see to.
@@ -178,7 +179,7 @@ impl Sources for Page<'_> {
     }
 }
 impl Runs for Page<'_> {
-    fn alive(&self) -> Result<(), Cancelled> {
+    fn alive(&self) -> Result<(), Gone> {
         if self.mail.is_over() {
             return Err(gone());
         }
@@ -187,7 +188,7 @@ impl Runs for Page<'_> {
 }
 
 /// The reader of the body stays on the `stage`, so that the caller can say why this
-/// has failed before it goes. `drive::answer` says what it shares with
+/// has failed before it goes. `drive::h1::answer` says what it shares with
 /// this.
 async fn answer(
     page: &mut Page<'_>,
@@ -332,4 +333,4 @@ async fn buffered(
 }
 
 #[cfg(test)]
-mod flow_control;
+mod tests;

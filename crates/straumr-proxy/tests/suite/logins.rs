@@ -385,8 +385,11 @@ fn digest_without_random_numbers_sends_no_answer() {
     });
     let addr = addr.address();
     let source = Arc::new(Halting::default());
-    let c = through(&format!("http://u:p@{addr}"))
-        .with_entropy(Arc::clone(&source) as Arc<dyn EntropySource>);
+    let c = through(&format!("http://u:p@{addr}")).with_entropy(
+        straumr_base::entropy::SharedEntropy::from_arc(
+            Arc::clone(&source) as Arc<dyn EntropySource>
+        ),
+    );
     halts(&c);
     let first = heads.recv_timeout(patience()).unwrap();
     assert_eq!(first.len(), 1, "{first:?}");
@@ -419,7 +422,9 @@ fn ntlm_without_random_numbers_sends_no_answer() {
     let addr = addr.address();
     let source = Arc::new(Halting::default());
     let ntlm = Ntlm::new(LoginPolicy::new(["127.0.0.1"]).unwrap()).with_sources(
-        Arc::clone(&source) as Arc<dyn EntropySource>,
+        straumr_base::entropy::SharedEntropy::from_arc(
+            Arc::clone(&source) as Arc<dyn EntropySource>
+        ),
         straumr_test_support::HandClock::dated(straumr_base::time::UnixSecond::EPOCH),
     );
     let c = through(&format!("http://Domain%5CUser:Password@{addr}")).with_login(Arc::new(ntlm));

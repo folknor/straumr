@@ -171,6 +171,9 @@ fn blocking(data: &[u8], marks: &mut Marks) {
     }
 }
 
+// Poll again even after Pending. This compares delivered messages under
+// repeated polls. The turn limit detects a stall here. The split asynchronous
+// loss check drives woken tasks and checks the wake on loss.
 fn async_driver(data: &[u8], marks: &mut Marks) {
     thread_local! {
         static RUNTIME: tokio::runtime::Runtime = tokio::runtime::Builder::new_current_thread()

@@ -8,8 +8,7 @@ mod send;
 mod timers;
 
 use crate::engine::frame::ControlPayload;
-use std::sync::Arc;
-use straumr_base::entropy::{EntropyError, EntropySource};
+use straumr_base::entropy::EntropyError;
 use straumr_base::ids::ConnectionId;
 use straumr_http_core::Hidden;
 
@@ -237,7 +236,7 @@ impl fmt::Debug for Connection {
             .field("state", &self.state())
             .field("buffered_input", &self.reader.buffered())
             .field("pending_output", &self.buffered_output())
-            .field("limits", &self.writer.session.limits)
+            .field("limits", &self.writer.send_state.limits)
             .finish()
     }
 }
@@ -257,7 +256,7 @@ impl Connection {
     pub(super) fn for_client(
         options: &ConnectionOptions,
         id: ConnectionId,
-        source: Arc<dyn EntropySource>,
+        source: straumr_base::entropy::SharedEntropy,
     ) -> Result<Self, EntropyError> {
         let masks = MaskGen::from_source(source)?;
         Ok(Self::starting(End::Client(masks), options, id))
@@ -314,7 +313,7 @@ impl Connection {
     /// # Ok::<(), straumr_ws::InvalidLimit>(())
     /// ```
     pub fn set_limits(&mut self, limits: Limits) {
-        self.writer.session.limits = limits;
+        self.writer.send_state.limits = limits;
     }
 
     /// The limits.
@@ -326,13 +325,13 @@ impl Connection {
     /// ```
     #[must_use]
     pub fn limits(&self) -> &Limits {
-        &self.writer.session.limits
+        &self.writer.send_state.limits
     }
 
     /// The [read allowance](ConnectionOptions::with_close_search) for a late Close.
     #[must_use]
     pub fn close_search(&self) -> usize {
-        self.writer.session.close_search
+        self.writer.send_state.close_search
     }
 
     /// The number that the diagnostic events about this connection have. Nothing else in the
@@ -370,7 +369,7 @@ impl Connection {
     /// See [`State`].
     #[must_use]
     pub fn state(&self) -> State {
-        self.writer.session.phase.state()
+        self.writer.send_state.phase.state()
     }
 
     /// Whether the connection is [`State::Open`]: neither end has sent a

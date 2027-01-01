@@ -48,13 +48,12 @@
 )]
 use super::{
     endpoint::{Endpoint, PACE, SAMPLE},
-    park::{Interest, Poller, Times, WakeReason},
+    park::{Interest, Poller, Recheck, Times, WakeReason},
 };
 use crate::ConnectionKey;
 use crate::tuning::streaming::DEEPEST_CAUSE;
 use crate::{
     Cancelled,
-    exchange::BLOCK,
     locks::OutboxLock,
     threads::Job,
     time::{Budget, Deadline, Halt, Transfer},
@@ -152,7 +151,7 @@ pub(crate) enum Rest {
 
 impl Outbox {
     pub(crate) fn capacity(limit: usize) -> usize {
-        limit.max(BLOCK)
+        limit.max(crate::tuning::streaming::OUTBOX_MIN)
     }
 
     pub fn new(
@@ -818,27 +817,28 @@ impl Pump {
             ..Times::default()
         };
         let socket = outbox.socket.clone();
-        let Some(registration) = poller.park(
+        poller.park(
             outbox.key,
             socket,
             interest,
             times,
             Box::new(move |reason| self.run(reason == WakeReason::Finished)),
-        ) else {
-            return;
-        };
-        // Whoever stops, fails or gives up in between has found nobody to wake.
-        let (over, failed) = {
-            let state = outbox.lock();
-            (state.over, state.failed.is_some())
-        };
-        if over {
-            poller.forget(outbox.key.id);
-        } else if failed {
-            poller.hurry(outbox.key.id);
-        } else if outbox.limits.deadline() != stop {
-            poller.recall(registration);
-        }
+            || {
+                let (over, failed) = {
+                    let state = outbox.lock();
+                    (state.over, state.failed.is_some())
+                };
+                if over {
+                    Recheck::Forget
+                } else if failed {
+                    Recheck::Hurry
+                } else if outbox.limits.deadline() != stop {
+                    Recheck::Recall
+                } else {
+                    Recheck::Keep
+                }
+            },
+        );
     }
 
     /// Send what there is room for. If this is the `last` time, whatever is left

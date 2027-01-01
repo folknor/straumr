@@ -272,7 +272,7 @@ fn anchor_self_constraints_are_honoured() {
     // `root_exts` varies per case; everything below the root is fixed:
     // root -> intermediate -> leaf, plus a leaf issued directly by the root.
     let build = |root_exts: &[Extension]| {
-        let mut rng = crate::test_util::drbg(b"anchor-constraints", b"n");
+        let mut rng = straumr_test_crypto::drbg(b"anchor-constraints", b"n");
         let root_key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let int_key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let leaf_key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
@@ -432,7 +432,7 @@ fn non_ca_anchor_cannot_issue_other_certificates() {
     };
     use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
 
-    let mut rng = crate::test_util::drbg(b"non-ca-anchor", b"n");
+    let mut rng = straumr_test_crypto::drbg(b"non-ca-anchor", b"n");
     let pinned_key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
     let other_key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
     let pinned_signer = CertSigner::Ecdsa(&pinned_key);
@@ -844,7 +844,7 @@ fn v3_anchor_without_basic_constraints_is_a_pin() {
     };
     use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
 
-    let mut rng = crate::test_util::drbg(b"v3-no-bc-anchor", b"n");
+    let mut rng = straumr_test_crypto::drbg(b"v3-no-bc-anchor", b"n");
     let pinned_key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
     let other_key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
     let pinned_signer = CertSigner::Ecdsa(&pinned_key);

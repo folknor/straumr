@@ -9,10 +9,10 @@ use crate::signature_registry::Use;
 use crate::x509::Certificate;
 use crate::{
     pki::test_support::{now, validity},
-    test_util::{rsa_test_key_a, rsa_test_key_b},
     x509::{DistinguishedName, KeyUsageBit},
 };
 use straumr_crypto::keys::AnyPublicKey;
+use straumr_test_crypto::{rsa_test_key_a, rsa_test_key_b};
 
 #[test]
 fn critical_extension_is_local_to_the_refusal() {
@@ -123,7 +123,7 @@ fn mismatched_issuers_leave_the_signature_allowance_for_the_real_one() {
     let name = DistinguishedName::common_name("same name");
     let ca = DeclaredRole::Ca { path_len: None };
     for i in 0..=VERIFY_LIMITS.signatures {
-        let key = crate::test_util::p384_key(&i.to_be_bytes());
+        let key = straumr_test_crypto::p384_key(&i.to_be_bytes());
         let cert = Certificate::fixture_self_hosts(
             &CertSigner::Ecdsa(&key),
             &name,
@@ -290,7 +290,7 @@ impl Party {
         usage: Option<crate::x509::KeyUsageBits>,
     ) -> Self {
         use crate::x509::{CertSigner, extension::*};
-        let mut rng = crate::test_util::drbg(name.as_bytes(), b"n");
+        let mut rng = straumr_test_crypto::drbg(name.as_bytes(), b"n");
         let key = straumr_crypto::ec::EcdsaPrivateKey::try_generate(curve, &mut rng).unwrap();
         let name = DistinguishedName::common_name(name);
         let mut extensions = alloc::vec![basic_constraints(if ca {

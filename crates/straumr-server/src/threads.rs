@@ -11,7 +11,7 @@ use std::{
     io,
     sync::{
         Arc, Weak,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
         mpsc,
     },
     time::Instant,
@@ -49,7 +49,7 @@ struct Pool {
     host: crate::clock::HostTime,
     idle_timeout: straumr_base::time::Timeout,
     spare: SpareLock<Idle>,
-    ids: AtomicU64,
+    ids: straumr_base::ids::Numbers,
     /// Those of the server whose threads these are. The process-wide default has none.
     events: WeakSink,
     /// The last thread that was asked for did not start.
@@ -127,7 +127,7 @@ impl Threads {
             host: Default::default(),
             idle_timeout,
             spare: SpareLock::default(),
-            ids: AtomicU64::new(0),
+            ids: straumr_base::ids::Numbers::new(),
             events,
             refusing: RefusingLock::default(),
             #[cfg(test)]
@@ -142,7 +142,7 @@ impl Threads {
     /// How many the system was asked for.
     #[cfg(all(test, feature = "web"))]
     pub(crate) fn started(&self) -> u64 {
-        self.0.ids.load(Ordering::Relaxed)
+        self.0.ids.last()
     }
     #[cfg(all(test, feature = "web"))]
     pub(crate) fn owed(&self) -> usize {
@@ -255,7 +255,7 @@ impl Threads {
         if self.0.barren.load(Ordering::Relaxed) {
             return Err(io::ErrorKind::OutOfMemory.into());
         }
-        let id = WorkerId(self.0.ids.fetch_add(1, Ordering::Relaxed));
+        let id = WorkerId(self.0.ids.issue_or_abort().get());
         // One idle notice and one guaranteed slot for the unique reservation.
         let (tx, rx) = mpsc::sync_channel(2);
         let pool = Arc::downgrade(&self.0);

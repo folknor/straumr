@@ -62,13 +62,14 @@ mod reply;
 mod routes;
 mod service;
 mod sync;
+pub use crate::issues::{HandlerError, ProducerPanicked};
 #[cfg(feature = "h2")]
 pub use crate::streaming::Http2;
 pub use crate::streaming::{
     BlockingBody, Body, BodyFilter, BodyWatch, Concurrency, Config, ContextInfo, Handoff,
     ManualQueueClock, MetadataOnly, NoPlace, NoValue, NoWorker, OnDisconnect, OpeningError, Peer,
-    Place, Refusal, Reply, Resources, SettledErrorTooLarge, Threads, Trailers, Upgraded, Values,
-    Workers, field, sse,
+    Place, Refusal, Reply, ReplyDecision, ReplyOutcome, Resources, SettledErrorTooLarge, Threads,
+    Trailers, Upgraded, Values, Workers, field, sse,
 };
 use crate::streaming::{Task, body};
 pub use app::{App, Next, RewriteError};
@@ -173,7 +174,7 @@ pub fn serve_connection<S: crate::blocking::Stream>(
     info: ContextInfo,
     resources: Resources,
 ) -> Result<Option<Handoff<S>>, crate::ConnectionError> {
-    crate::streaming::drive::serve_connection(stream, app, cfg, info, resources)
+    crate::streaming::caller::serve_connection(stream, app, cfg, info, resources)
 }
 
 #[cfg(test)]

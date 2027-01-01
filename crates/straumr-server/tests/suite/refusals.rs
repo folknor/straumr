@@ -15,14 +15,7 @@ use straumr_test_host::Peer;
 use crate::support;
 use support::{End, Running, split};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Kind {
-    /// Its connections have threads of their own, which run synchronous code.
-    Threads,
-    /// Has a worker for that, or none.
-    Tokio,
-}
-const BOTH: [Kind; 2] = [Kind::Threads, Kind::Tokio];
+use crate::drivers::WebListener as Kind;
 
 /// Serve `app` while `client` runs. The events go to a channel with so much room, or
 /// nowhere. With the events come how many requests were refused and how many events lost.
@@ -36,7 +29,7 @@ fn serve(
     let (tx, events) = mpsc::sync_channel(room.unwrap_or(1));
     let tx = room.map(|_| tx);
     let (running, stats) = match kind {
-        Kind::Threads => {
+        Kind::WebServer => {
             let mut server = web::blocking::Server::new(app).tcp(listener);
             if let Some(tx) = tx {
                 server = server.with_events(tx);
@@ -44,7 +37,7 @@ fn serve(
             let stats = server.shutdown_handle().stats();
             (Running::serving(addr, server).any(), stats)
         }
-        Kind::Tokio => {
+        Kind::TokioServer => {
             let mut server = runtime::Server::new(app);
             if let Some(tx) = tx {
                 server = server.with_events(tx);
@@ -169,15 +162,15 @@ fn refusals(events: &[ListenerEvent]) -> Vec<String> {
 
 #[test]
 fn whatever_finds_no_room_is_told_with_the_reason() {
-    for kind in BOTH {
+    for &kind in Kind::ALL {
         let paths = ["/place", "/passed-on", "/worker", "/writer"];
         let (events, counts) = serve(kind, app(), Some(8), |addr| {
             // The blocking server has threads of its own for synchronous code.
-            let worker = if kind == Kind::Tokio { 503 } else { 200 };
+            let worker = if kind == Kind::TokioServer { 503 } else { 200 };
             assert_eq!(ask(addr, &paths), [503, 503, worker, worker], "{kind:?}");
         });
         let mut expected = vec!["Place(Full)"; 2];
-        if kind == Kind::Tokio {
+        if kind == Kind::TokioServer {
             expected.extend(["Worker(Full)"; 2]);
         }
         assert_eq!(refusals(&events), expected, "{kind:?}");
@@ -189,11 +182,11 @@ fn whatever_finds_no_room_is_told_with_the_reason() {
 /// answer to, and a 503 for a reason of its own.
 #[test]
 fn an_application_that_copes_is_not_told_on() {
-    for kind in BOTH {
+    for &kind in Kind::ALL {
         let mut app = app();
         app.routes.layer(|req, next| async move {
             let reply = next.run(req).await;
-            assert!(reply.refusal().is_none());
+            assert!(reply.outcome().refusal().is_none());
             reply
         });
         let (events, counts) = serve(kind, app, Some(8), |addr| {
@@ -208,13 +201,13 @@ fn an_application_that_copes_is_not_told_on() {
 /// is told nevertheless.
 #[test]
 fn a_layer_that_answers_for_the_server_does_not_hide_a_refusal() {
-    for kind in BOTH {
+    for &kind in Kind::ALL {
         let mut app = app();
         app.routes.layer(|req, next| async move {
             let reply = next.run(req).await;
-            match reply.refusal() {
+            match reply.outcome().refusal() {
                 Some(Refusal::Place(NoPlace::Full)) => {
-                    assert!(reply.error().is_none());
+                    assert!(reply.outcome().failure().is_none());
                     Response::new(FinalStatus::TOO_MANY_REQUESTS).into()
                 }
                 _ => reply,
@@ -233,17 +226,17 @@ fn a_layer_that_answers_for_the_server_does_not_hide_a_refusal() {
 /// and what it was refused for first counts.
 #[test]
 fn a_request_that_is_refused_twice_is_told_once() {
-    for kind in BOTH {
+    for &kind in Kind::ALL {
         let mut app = app();
         app.routes.layer(|req, next| async move {
             let reply = next.run(req).await;
-            if reply.refusal().is_some() {
+            if reply.outcome().refusal().is_some() {
                 return written();
             }
             reply
         });
         let (events, counts) = serve(kind, app, Some(8), |addr| {
-            let status = if kind == Kind::Tokio { 503 } else { 200 };
+            let status = if kind == Kind::TokioServer { 503 } else { 200 };
             assert_eq!(ask(addr, &["/place"]), [status], "{kind:?}");
         });
         assert_eq!(refusals(&events), ["Place(Full)"], "{kind:?}");
@@ -255,7 +248,7 @@ fn a_request_that_is_refused_twice_is_told_once() {
 /// client with what came of it.
 #[test]
 fn a_nested_call_counts_only_if_its_reply_is_used() {
-    for kind in BOTH {
+    for &kind in Kind::ALL {
         let inner = Arc::new(app());
         let mut app = App::default();
         for (path, used) in [("/thrown-away", false), ("/used", true)] {
@@ -268,7 +261,7 @@ fn a_nested_call_counts_only_if_its_reply_is_used() {
                     let inner = Arc::clone(&inner);
                     async move {
                         let reply = inner.call(nested()).await;
-                        assert!(reply.refusal().is_some());
+                        assert!(reply.outcome().refusal().is_some());
                         if used { reply } else { ok().into() }
                     }
                 }),
@@ -287,12 +280,12 @@ fn a_nested_call_counts_only_if_its_reply_is_used() {
 fn refusals_are_counted_without_a_channel_and_beyond_its_room() {
     // That the server listens, three refusals, and that it stops and has drained.
     for (kind, room, told, lost) in [
-        (Kind::Threads, None, 0, 0),
-        (Kind::Tokio, None, 0, 0),
-        (Kind::Threads, Some(2), 1, 4),
-        (Kind::Tokio, Some(2), 1, 4),
-        (Kind::Threads, Some(0), 0, 6),
-        (Kind::Tokio, Some(0), 0, 6),
+        (Kind::WebServer, None, 0, 0),
+        (Kind::TokioServer, None, 0, 0),
+        (Kind::WebServer, Some(2), 1, 4),
+        (Kind::TokioServer, Some(2), 1, 4),
+        (Kind::WebServer, Some(0), 0, 6),
+        (Kind::TokioServer, Some(0), 0, 6),
     ] {
         let (events, counts) = serve(kind, app(), room, |addr| {
             assert_eq!(ask(addr, &["/place"; 3]), [503; 3]);

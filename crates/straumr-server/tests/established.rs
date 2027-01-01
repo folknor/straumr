@@ -13,7 +13,7 @@ use straumr_diagnostics::{EventSubject, Level};
 use straumr_server::model::{ServerConnection, ServerPhase};
 use straumr_server::telemetry::Event;
 use straumr_server::{
-    BodyError, BodyLimit, FinalStatus, Method, Response,
+    BodyLimit, FinalStatus, Method, ReceiveError, Response,
     blocking::{self, Decision},
     tls::{Acceptor, Identity},
     web::{self, App, runtime},
@@ -61,6 +61,8 @@ fn established(server: Option<straumr_base::ids::ServerId>) -> Vec<(ServerConnec
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+// These are handshake arrangements. The same driver can use a hook,
+// a separate connection for opening, or a mixture of listeners.
 enum Kind {
     /// One listener, for the callbacks of `blocking`.
     Simple,
@@ -91,7 +93,7 @@ impl Served {
 const FIRST: usize = 4;
 
 fn start(kind: Kind, acceptor: Acceptor, clock: Option<Arc<dyn Clock>>) -> Served {
-    type Answer = Decision<fn(Result<Vec<u8>, BodyError>) -> Response>;
+    type Answer = Decision<fn(Result<Vec<u8>, ReceiveError>) -> Response>;
     let (secure, on_secure) = support::loopback();
     let (plain, on_plain) = support::loopback();
     let mut app = App::default();

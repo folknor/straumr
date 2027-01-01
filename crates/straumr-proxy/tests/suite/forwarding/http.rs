@@ -311,8 +311,11 @@ fn a_forwarded_request_without_random_numbers_is_not_sent() {
     let addr = addr.address();
     let source = Arc::new(Halting::default());
     let c = forward(
-        ProxyConnector::new(explicit(&format!("http://u:p@{addr}")))
-            .with_entropy(Arc::clone(&source) as Arc<dyn EntropySource>),
+        ProxyConnector::new(explicit(&format!("http://u:p@{addr}"))).with_entropy(
+            straumr_base::entropy::SharedEntropy::from_arc(
+                Arc::clone(&source) as Arc<dyn EntropySource>
+            ),
+        ),
     );
     let send = || c.send(Request::get("http://example.invalid/").build().unwrap());
     // That the proxy wants Digest is learned first.

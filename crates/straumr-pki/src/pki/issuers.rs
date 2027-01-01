@@ -8,7 +8,7 @@
 use alloc::collections::BTreeSet;
 use straumr_crypto::{ec::CurveId, keys::AnyPublicKey};
 
-use crate::ConfigError;
+use crate::IssuerConflict;
 use crate::signature_registry::SignaturePolicy;
 
 /// The signatures and the issuer keys that a path may have, as [`CertificatePolicyRef`](super::CertificatePolicyRef) takes them.
@@ -35,18 +35,18 @@ impl ChainRules {
 
     /// With `requested` as the rule for issuers, or the one that goes with the signatures. A rule
     /// that accepts P-256 where no such signature is permitted is
-    /// [`ConfigError::IssuerConflict`].
+    /// [`IssuerConflict`].
     pub fn new(
         signatures: SignaturePolicy,
         requested: Option<IssuerPolicy>,
-    ) -> Result<Self, ConfigError> {
+    ) -> Result<Self, IssuerConflict> {
         let Some(issuers) = requested else {
             return Ok(Self::implicit(signatures));
         };
         if !signatures.permits_curve(crate::signature_registry::Use::Chain, CurveId::P256)
             && !issuers.refuses_p256_always()
         {
-            return Err(ConfigError::IssuerConflict);
+            return Err(IssuerConflict);
         }
         Ok(Self {
             signatures,
@@ -62,11 +62,14 @@ impl ChainRules {
         self
     }
 
-    pub(super) fn with_signatures(self, signatures: SignaturePolicy) -> Result<Self, ConfigError> {
+    pub(super) fn with_signatures(
+        self,
+        signatures: SignaturePolicy,
+    ) -> Result<Self, IssuerConflict> {
         Self::new(signatures, self.explicit.then_some(self.issuers))
     }
 
-    pub(super) fn with_issuers(self, issuers: IssuerPolicy) -> Result<Self, ConfigError> {
+    pub(super) fn with_issuers(self, issuers: IssuerPolicy) -> Result<Self, IssuerConflict> {
         Self::new(self.signatures, Some(issuers))
     }
 

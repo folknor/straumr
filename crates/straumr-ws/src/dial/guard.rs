@@ -32,10 +32,7 @@ impl DialIo {
         &mut self,
         deadline: &Cutoff,
     ) -> Result<
-        (
-            crate::driver::Session,
-            Option<crate::opening::client::SelectedProtocol>,
-        ),
+        (crate::driver::Session, Option<crate::opening::Subprotocol>),
         crate::driver::opening::AnswerError,
     > {
         opening::drive_polled(

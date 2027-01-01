@@ -951,8 +951,14 @@ fn a_filtered_answer_to_a_failed_upload_is_complete() {
             let (inner, tx) = (Arc::clone(&inner), tx.clone());
             async move {
                 let reply = inner.call(req).await;
-                let error = reply.error().map(ToString::to_string);
-                tx.send((reply.upload_failure().cloned(), error)).unwrap();
+                let outcome = reply.outcome();
+                assert!(matches!(
+                    outcome.decision,
+                    straumr_server::web::ReplyDecision::Answered
+                ));
+                let error = outcome.spoiled.map(ToString::to_string);
+                assert_eq!(error, outcome.failure().map(ToString::to_string));
+                tx.send((outcome.upload.cloned(), error)).unwrap();
                 reply
             }
         });
@@ -965,7 +971,7 @@ fn a_filtered_answer_to_a_failed_upload_is_complete() {
         let out = String::from_utf8(out).unwrap();
         let (failure, error) = rx.recv().unwrap();
         assert!(
-            matches!(failure, Some(BodyError::Peer(peer)) if !matches!(peer, straumr_server::HttpRule::OverLimit(_)))
+            matches!(failure, Some(BodyError::Receive(straumr_server::ReceiveError::Peer(peer))) if !matches!(peer, straumr_server::HttpRule::OverLimit(_)))
         );
         assert!(out.contains("connection: close\r\n"), "{out}");
         if fails {

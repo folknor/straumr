@@ -173,9 +173,9 @@ same payload on conversion to `io::Error`.
 | `Admission::head_grace` | 2 s | Time a peer waiting for a head may hold its slot before being evicted for a queued peer. `Timeout::Off` evicts only idle connections. More may be evicted than were needed in the end, because one that is slow to leave is not counted on for peers that come later; the places are free for the next ones. |
 | `Admission::drain_timeout` | 30 s | Time for admitted exchanges to finish after graceful `shutdown()`, or after the `shutdown` future of a Tokio server. It counts from the stop on every server. |
 | `blocking::Config::body_timeout` | 30 s | Total time to collect an admitted request body, including interim responses. |
-| `web::Config::upload_timeout` | 30 s | Wait for each `straumr_server::BLOCK` bytes (16 KiB) of decoded request body progress. It runs from a read that finds nothing until the next bytes or the end of the body come, also if that read was given up, for example by a `select`. It is checked when something comes or the body is read again. On HTTP/2 it no longer counts once the handler has answered. |
+| `web::Config::upload_timeout` | 30 s | Wait for each `straumr_server::PROGRESS_BYTES` bytes (16 KiB) of decoded request body progress. It runs from a read that finds nothing until the next bytes or the end of the body come, also if that read was given up, for example by a `select`. It is checked when something comes or the body is read again. On HTTP/2 it no longer counts once the handler has answered. |
 | `web::Config::upload_total` | off | Total time to read a request body. |
-| `web::App::request_timeout` | not installed | The rest of the layers, the upload and the handler of one request, from where it is registered. On expiry the layer returns a 503 marked by `Reply::timed_out()`. Futures must yield. A running synchronous handler keeps its worker slot until it returns. A reply that streams and an upgraded connection have their own time. Only the Tokio server and `App::call` in the process can keep it. `web::blocking::Server` and `web::serve_connection` refuse to serve an app that has it, also one with `Timeout::Off`. An app that is called by a handler or layer of another one is not seen then: if the request came by one of those two, or by `App::call_blocking`, the layer answers with a 500 and runs nothing behind it. `Reply::error()` has `InvalidSetting::RequestTimeoutWithoutTokio`. |
+| `web::App::request_timeout` | not installed | The rest of the layers, the upload and the handler of one request, from where it is registered. On expiry the layer returns a 503 marked by `Reply::outcome().timed_out()`. Futures must yield. A running synchronous handler keeps its worker slot until it returns. A reply that streams and an upgraded connection have their own time. Only the Tokio server and `App::call` in the process can keep it. `web::blocking::Server` and `web::serve_connection` refuse to serve an app that has it, also one with `Timeout::Off`. An app that is called by a handler or layer of another one is not seen then: if the request came by one of those two, or by `App::call_blocking`, the layer answers with a 500 and runs nothing behind it. `Reply::outcome().failure()` has `InvalidSetting::RequestTimeoutWithoutTokio`. |
 | `web::blocking::Stream::set_read_timeout` | 1 day | Each read of a connection that was taken over with `Reply::takeover`. Zero only looks for input. The reads of a parked session (`Reply::session`) do not wait. For both kinds of stream, `try_set_write_timeout` defaults to `TransportConfig::write_timeout`. It bounds the wait per 16 KiB across writes and flushes including close, and begins anew once the peer has taken everything. A takeover can retry on timeout. A parked session ends on timeout. Already queued output keeps its own allowance. The setter returns an I/O result because it also updates TCP. |
 | `tls::Stream` (`set_read_timeout`, `set_write_timeout`) | 1 day | Each read, and each write or the close, of a stream from `tls::Acceptor::accept`. |
 | `web::Concurrency::queue` (`timeout`) | set by the caller | Wait until this caller takes a place under the limit. A release wakes everyone waiting. A later caller can take the place first, and the time between wake and poll counts. If the wait expires, the answer is 503, and the server reports [`Refused`](#requests-without-room). `connection_timeout` and `drain_timeout` count this wait as well. |
@@ -226,7 +226,6 @@ These are the sizes and counts.
 | `ExchangeConfig::limits` | `Limits::new()`; without a limit on the body in `ExchangeConfig::streaming`, used by `web::Config` | One message, see [`straumr-http-core`](#straumr-http-core). |
 | `blocking::Config::collection_limit` | 1 MiB | The body that is collected for a callback. It does not follow `ExchangeConfig::limits`. |
 | `web::Config::idle_buffer_bytes` | 1 KiB | What each buffer of a connection may keep between two requests. A larger one is released as soon as the connection has to wait for the next. |
-| `web::Config::upload_yield_every` | 128 | Parser events of an upload, or on `blocking::Server` reads that find something, before other tasks get a turn. |
 | `web::Config::http2` | on | HTTP/2, with the limits of `web::Http2`. The setting exists with the feature `h2` alone. |
 | `web::blocking::Server::session_output` | 32 MiB | Output that a parked session can leave to the server. |
 | `web::App::max_workers` | 256 | Synchronous handlers, layers and body sources that run on other threads at once, for one app on all its servers. |
@@ -681,9 +680,11 @@ can name the account, host and key files. Use `error.metadata()` for a log witho
     or a deadline reached before the next attempt gives `None`. `others()` lists
     the other failed routes in the order tried. Some may have started after the reported route.
   - `straumr-server`: `FailureCause` and `Phase` on `ConnectionError` and
-    `ListenerEvent::Failure`; `BodyError::of(&io_err)` on request body reads;
+    `ListenerEvent::Failure`; `ReceiveError::of(&io_err)` on callback body reads
+    and `BodyError::of(&io_err)` on web body reads. On Unix, `UnixBindError::of(&io_err)`
+    identifies the server's own checks on a socket path. Use
     `InvalidSetting::of(&io_err)` on what fails before anybody is served;
-    `Reply::refusal()` for why a request found no room.
+    `Reply::outcome().refusal()` for why a request found no room.
 
 On HTTP/2 a failure of one request is reported like that of a connection, with the
 `id` of the connection, which goes on. A client that cancels a request is
@@ -696,7 +697,7 @@ cancelled too many, or had too many refused, for the responses that were complet
 open go on. See `reset_budget` in [Security](security.md#http2-negotiation-and-limits).
 
 If the connection or the request ends while a handler still reads the body, the
-`BodyError::Io` it gets has that same error as its source: the reset, the failure of TLS,
+`BodyError::Receive(ReceiveError::Io(_))` it gets has that same error as its source: the reset, the failure of TLS,
 the time that ran out, or the `Cancelled` that says how the server ended it. That
 holds over HTTP/1.1 too, also for synchronous code that outlives its connection.
 `BodyError::Unavailable` means that the reply or the work on the request was over first, or
@@ -1522,7 +1523,7 @@ no failure of anybody's code, so there is no `Failure` for it but a `Refused`, w
 `ServerStats` or `EventSink`, with or without a channel.
 
 Each request counts once, for the first reason that comes up. A layer finds that reason in
-`Reply::refusal()`, by which it knows this 503 from one of the application's own, and may answer
+`Reply::outcome().refusal()`, by which it knows this 503 from one of the application's own, and may answer
 with something else: the request still counts. So the count is that of requests that the server
 or its limits had no room for, and not that of the 503s that were sent. These do not count:
 
@@ -1533,7 +1534,7 @@ or its limits had no room for, and not that of the 503s that were sent. These do
 - a stream that is refused since the server stops or the connection has lost its place
 
 An upload that found no thread to be received on is a `Refusal::Upload`. Whoever reads the body gets
-`BodyError::NoThread`, which becomes that refusal if it is returned as the reply, and `Reply::upload_failure()`
+`BodyError::NoThread`, which becomes that refusal if it is returned as the reply, and `Reply::outcome().upload`
 has it too.
 
 `NoThread` says that the system gives a server no more threads. The server goes on: what

@@ -52,6 +52,7 @@ rustix = { workspace = true, features = ["event", "fs", "process"] }
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_SystemServices"]}
 
 [dev-dependencies]
+straumr-test-crypto.workspace = true
 straumr-test-host.workspace = true
 serde_json.workspace = true
 straumr-pki = { workspace = true, features = ["test-support"] }
@@ -67,8 +68,8 @@ tokio = { workspace = true, features = ["io-util", "rt", "sync", "time"]}
 ureq = { workspace = true, features = ["gzip", "json"]}
 
 [[test]]
-name = "abandoned_checks"
-required-features = ["tokio"]
+name = "survey"
+required-features = ["webpki-roots"]
 
 [[test]]
 name = "system"

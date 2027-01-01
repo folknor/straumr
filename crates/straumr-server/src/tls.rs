@@ -5,14 +5,14 @@
 //! sees a later [`Acceptor::set_identity`] or [`Acceptor::replace`].
 //!
 //! ```no_run
-//! use straumr_server::{BodyError, Response, blocking::{Config, Decision, Server}};
+//! use straumr_server::{ReceiveError, Response, blocking::{Config, Decision, Server}};
 //! use straumr_server::tls::{Acceptor, Identity};
 //!
 //! let identity = Identity::self_signed_loopback(&["localhost", "::1"])?;
 //! print!("{}", identity.certificate_pem());
 //! let server = Server::bind("127.0.0.1:8443", Config::default())?
 //!     .with_tls(Acceptor::new(identity)?);
-//! server.serve(|_| -> Decision<fn(Result<Vec<u8>, BodyError>) -> Response> {
+//! server.serve(|_| -> Decision<fn(Result<Vec<u8>, ReceiveError>) -> Response> {
 //!     Decision::Respond(Response::text(straumr_server::FinalStatus::OK, "hello over TLS\n"))
 //! })?;
 //! # Ok::<(), std::io::Error>(())

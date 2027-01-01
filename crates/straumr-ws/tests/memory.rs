@@ -179,12 +179,14 @@ fn run_test_memory_per_connection_matches_formula() {
     straumr_ws::AcceptPolicy::new()
         .check(&handshake)
         .unwrap()
-        .write_response(&mut response);
+        .write_response(&mut response)
+        .unwrap();
     assert_eq!(
         GLOBAL.allocations() - before,
         1,
         "allocations per handshake"
     );
+    head_allocations(&handshake);
     drop(handshake);
 
     // 6. More steady-state paths that allocate nothing once warm:
@@ -486,4 +488,55 @@ fn run_test_memory_per_connection_matches_formula() {
             straumr_ws::ResponseRejected::AllocationFailed
         ))
     ));
+}
+
+fn head_allocations(handshake: &ServerHandshake) {
+    use straumr_ws::{
+        AcceptPolicy, AllocationFailed, ClientHandshake, ClientOpening, Destination, HeadError,
+        PreparationError, RefusalHead, RequestRefusal,
+    };
+    let decision = AcceptPolicy::new().check(handshake).unwrap();
+    let mut out = vec![42];
+    let client = ClientHandshake::with_nonce([0; 16])
+        .with_header("x-large", &[b'a'; 1024])
+        .unwrap();
+    let template = ClientHandshake::template()
+        .with_header("x-test", b"value")
+        .unwrap()
+        .with_origin("null")
+        .unwrap()
+        .with_protocols(&["chat"])
+        .unwrap();
+    let source = straumr_base::entropy::SharedEntropy::default();
+    let to = Destination::new("localhost", "/").unwrap();
+
+    GLOBAL.fail_above(0);
+    let opening = ClientOpening::with_entropy(&template, to, source);
+    let scratch = client.write_request(to, &mut out);
+    let plain = decision.write_response(&mut out);
+    let extra = decision.write_response_with(&[("x-test", b"value")], &mut out);
+    let bounded = decision.write_bounded(&[], 512, &mut out);
+    let refused = RequestRefusal::AllocationFailed.head();
+    let delayed = RefusalHead::new(
+        straumr_http_core::RefusalStatus::UPGRADE_REQUIRED,
+        Some(u32::MAX),
+    );
+    GLOBAL.fail_above(512);
+    let growth = client.write_request(to, &mut out);
+    GLOBAL.fail_above(usize::MAX);
+    assert_eq!(
+        opening.unwrap_err(),
+        PreparationError::Allocation(AllocationFailed)
+    );
+    assert_eq!(plain, Err(AllocationFailed));
+    for result in [scratch, growth, extra, bounded] {
+        assert_eq!(result, Err(HeadError::Allocation(AllocationFailed)));
+    }
+    assert_eq!(out, [42]);
+    assert!(refused.as_slice().starts_with(b"HTTP/1.1 503 "));
+    assert!(
+        delayed
+            .as_slice()
+            .ends_with(b"retry-after: 4294967295\r\n\r\n")
+    );
 }

@@ -16,14 +16,14 @@ net-io | https://github.com/jamesgober/net-io
 Commit 577bc8d416921f028c84f0782ca0e3ca533c3dcb
 License: MIT (LICENSES/net-io-MIT)
 MIT: Copyright (c) 2026 James Gober
-src/local.rs socket identity check adapted in src/streaming/local.rs for Unix listener cleanup.
+src/local.rs socket identity check adapted in src/local.rs for Unix listener cleanup.
 
 rama | https://github.com/plabayo/rama
 Commit 37cda2388c71e8a69851e84309f453f3c923f37e
 License: MIT (LICENSES/rama-MIT)
 MIT: Copyright (c) 2022-2026 Glen Henri J. De Cauwsemaecker
 rama-unix/src/server/listener.rs remove_stale_socket and its tests, made
-synchronous in src/streaming/local.rs as prepare.
+synchronous in src/local.rs as prepare.
 
 compress-lib | https://github.com/jamesgober/compress-lib
 Commit 3e0460b62ac313be6ee8b910ca7cc45f1b4e5267

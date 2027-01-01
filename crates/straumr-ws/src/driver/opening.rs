@@ -5,7 +5,7 @@ use crate::driver::Resume;
 use crate::driver::{Error, InterruptionCause};
 use crate::model::WsCleanup;
 use crate::opening::client::{ClientOpening, ClientOptions};
-use crate::opening::client::{NotOpened, Refusal, ResponseRejected, SelectedProtocol};
+use crate::opening::client::{NotOpened, Refusal, ResponseRejected};
 use crate::opening::server::ServerOpening;
 use crate::opening::server::{AcceptPolicy, Accepted, RequestRefusal};
 use crate::opening::{Destination, Fed};
@@ -44,7 +44,7 @@ fn send(bytes: &[u8], end: Deadline) -> Need {
     )
 }
 
-pub(crate) trait Phase {
+pub(crate) trait OpeningPhase {
     type Done;
     fn request(&self, whole: Deadline) -> Need;
     fn bytes(&self) -> &[u8];
@@ -80,7 +80,7 @@ pub(crate) struct Opening<P> {
     // after a successful flush, and never after transport failure.
     pub(crate) clean: bool,
 }
-impl<P: Phase> Session<Opening<P>> {
+impl<P: OpeningPhase> Session<Opening<P>> {
     pub(crate) fn opening(head: P, whole: Deadline) -> Self {
         Self {
             phase: Opening {
@@ -204,7 +204,7 @@ pub(crate) fn client(
     destination: Destination<'_>,
     options: &ClientOptions,
 ) -> Result<ClientOpening, Error> {
-    let source = std::sync::Arc::new(straumr_base::entropy::OsRng);
+    let source = straumr_base::entropy::SharedEntropy::default();
     Ok(ClientOpening::with_entropy(options, destination, source)?)
 }
 impl Client {
@@ -214,7 +214,7 @@ impl Client {
 }
 
 impl ClientState {
-    fn goes_on(&mut self, next: Self) -> Option<<Client as Phase>::Done> {
+    fn goes_on(&mut self, next: Self) -> Option<<Client as OpeningPhase>::Done> {
         *self = next;
         None
     }
@@ -225,7 +225,7 @@ impl ClientState {
         now: Reading,
         whole: Deadline,
         done: Completion<'_>,
-    ) -> Option<<Client as Phase>::Done> {
+    ) -> Option<<Client as OpeningPhase>::Done> {
         use Completion::{Ended, Expired, Failed, Flushed, Lost, Read, Sent, Stopped};
         let late = |end: Deadline| end.passed(now).unwrap_or(true);
         let state = std::mem::replace(self, Self::Over);
@@ -306,7 +306,7 @@ impl ClientState {
         now: Reading,
         whole: Deadline,
         done: Completion<'_>,
-    ) -> Option<<Client as Phase>::Done> {
+    ) -> Option<<Client as OpeningPhase>::Done> {
         use Completion::{Failed, Lost, Read};
         match done {
             Lost(later) => {
@@ -331,8 +331,8 @@ impl ClientState {
     }
 }
 
-impl Phase for Client {
-    type Done = Result<(Session, Option<SelectedProtocol>), AnswerError>;
+impl OpeningPhase for Client {
+    type Done = Result<(Session, Option<crate::opening::Subprotocol>), AnswerError>;
     fn request(&self, whole: Deadline) -> Need {
         match &self.0 {
             ClientState::Sending { .. } => send(self.bytes(), whole),
@@ -357,9 +357,6 @@ impl Phase for Client {
     }
 }
 
-// Allocation failure must still have a response without growing a buffer.
-const UNAVAILABLE: &[u8] =
-    b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
 pub(crate) struct Server {
     pub(crate) id: ConnectionId,
     state: ServerState,
@@ -369,7 +366,7 @@ pub(crate) struct Server {
 enum ServerState {
     Reading(ServerOpening, AcceptPolicy),
     Switching(Accepted<'static>),
-    Refusing(RequestRefusal, Vec<u8>),
+    Refusing(RequestRefusal, crate::opening::server::RefusalHead),
     Ending(RequestRefusal, Deadline),
     Draining(RequestRefusal, Deadline),
     Over,
@@ -384,14 +381,10 @@ impl Server {
         }
     }
     fn refuse(&mut self, reason: RequestRefusal) {
-        let mut bytes = Vec::new();
-        if reason != RequestRefusal::AllocationFailed {
-            reason.write_response(&mut bytes);
-        }
-        self.state = ServerState::Refusing(reason, bytes);
+        self.state = ServerState::Refusing(reason, reason.head());
     }
 }
-impl Phase for Server {
+impl OpeningPhase for Server {
     type Done = Result<(Session, crate::opening::server::Negotiated), Error>;
     fn request(&self, whole: Deadline) -> Need {
         match self.state {
@@ -407,8 +400,7 @@ impl Phase for Server {
     fn bytes(&self) -> &[u8] {
         let response = match &self.state {
             ServerState::Switching(accepted) => accepted.response.as_slice(),
-            ServerState::Refusing(RequestRefusal::AllocationFailed, _) => UNAVAILABLE,
-            ServerState::Refusing(_, bytes) => bytes,
+            ServerState::Refusing(_, head) => head.as_slice(),
             _ => return &[],
         };
         &response[self.sent..]

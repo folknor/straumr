@@ -5,7 +5,7 @@ use crate::pki::{
     keys::IssuerKey,
     name_constraints::check_names,
     policy::PolicyState,
-    profile::{CaRole, ChainPurpose},
+    profile::{CertRole, ChainPurpose},
     revocation::{check_revocation, check_staple},
     store::{Grant, TrustAnchor},
     verify::{JudgedLeaf, LeafKind, PeerRole, ValidityCheck, decode_peer},
@@ -69,7 +69,7 @@ impl<'a> PathState<'a> {
             policies: PolicyState::new(anchor.policy_limits),
             purpose,
         };
-        state.constrain(&anchor.constraints, anchor.names(), CaRole::Anchor)?;
+        state.constrain(&anchor.constraints, anchor.names(), CertRole::Anchor)?;
         Ok(state)
     }
 
@@ -79,7 +79,7 @@ impl<'a> PathState<'a> {
         &mut self,
         ca: &'a CaConstraints,
         names: impl IntoIterator<Item = &'a NameConstraints>,
-        role: CaRole,
+        role: CertRole,
     ) -> Result<(), CertificateReason> {
         if !role.permits_eku(&ca.eku, &self.purpose.required_eku()) {
             return Err(CertificateReason::Purpose);
@@ -108,7 +108,7 @@ impl<'a> PathState<'a> {
             check_names(&child.cert, &self.names, None, &mut work.comparisons)?;
         }
         let ca = &child.cert.constraints;
-        next.constrain(ca, &ca.names, CaRole::Intermediate)?;
+        next.constrain(ca, &ca.names, CertRole::Intermediate)?;
         next.policies
             .intermediate(&child.cert.policies, child.cert.self_issued())?;
         next.path.push(child);

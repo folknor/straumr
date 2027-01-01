@@ -1,8 +1,9 @@
+use crate::opening::HeadError;
 use crate::opening::fields;
 use crate::opening::head::{HeadBudget, HeadLimit};
 use core::fmt;
 use std::sync::Arc;
-use straumr_base::entropy::{EntropySource, OsRng};
+use straumr_base::entropy::OsRng;
 use straumr_base::ids::ConnectionId;
 use straumr_http_core::{HeaderField, UsageError, h1::UpgradeRequest};
 
@@ -24,15 +25,6 @@ pub type ClientOptions = ClientRequest<()>;
 #[derive(PartialEq, Eq)]
 pub struct Challenge(pub(super) EncodedNonce, pub(super) AcceptKey);
 
-#[derive(Clone)]
-struct Source(Arc<dyn EntropySource>);
-impl PartialEq for Source {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-    }
-}
-impl Eq for Source {}
-
 /// The client side of the opening handshake: the request to send and the
 /// check of the server's response.
 ///
@@ -50,7 +42,7 @@ impl Eq for Source {}
 /// // The server's side, then its response checked from raw bytes.
 /// let (server, _) = ServerHandshake::from_head(&request)?.expect("complete");
 /// let mut response = Vec::new();
-/// straumr_ws::AcceptPolicy::new().check(&server)?.write_response(&mut response);
+/// straumr_ws::AcceptPolicy::new().check(&server)?.write_response(&mut response)?;
 /// let (answer, len) = client.verify_head(&response)?.expect("complete");
 /// let straumr_ws::OpeningResponse::Opened { protocol } = answer else { panic!("refused") };
 /// assert_eq!((protocol, len), (None, response.len()));
@@ -64,14 +56,37 @@ pub type ClientHandshake = ClientRequest<Challenge>;
 #[derive(Clone, PartialEq, Eq)]
 pub struct ClientRequest<K> {
     pub(super) opening: K,
-    source: Option<Source>,
-    pub(super) protocols: SubprotocolOffer,
-    origin: Option<ClientOrigin>,
-    headers: Vec<ExtraHeader>,
+    source: Option<straumr_base::entropy::SharedEntropy>,
+    // Renewing a template only shares its fields, even under memory pressure.
+    configured: Option<Arc<Configured>>,
     max_request_head: HeadLimit,
     max_response_head: HeadLimit,
     /// What the resulting connection starts with.
     connection: ConnectionOptions,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct Configured {
+    pub(super) protocols: SubprotocolOffer,
+    origin: Option<ClientOrigin>,
+    headers: Vec<ExtraHeader>,
+}
+
+const EMPTY: Configured = Configured {
+    protocols: SubprotocolOffer::none(),
+    origin: None,
+    headers: Vec::new(),
+};
+
+impl<K> ClientRequest<K> {
+    pub(super) fn configured(&self) -> &Configured {
+        static DEFAULT: Configured = EMPTY;
+        self.configured.as_deref().unwrap_or(&DEFAULT)
+    }
+    fn configure(&mut self) -> &mut Configured {
+        // configured: only builders change a template
+        Arc::make_mut(self.configured.get_or_insert_with(|| Arc::new(EMPTY)))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -113,7 +128,7 @@ impl ClientHandshake {
     ///
     /// Returns [`straumr_base::entropy::EntropyError`] with the entropy source's error.
     pub fn try_with_entropy(
-        source: Arc<dyn EntropySource>,
+        source: straumr_base::entropy::SharedEntropy,
     ) -> Result<Self, straumr_base::entropy::EntropyError> {
         Self::template().renewed(source)
     }
@@ -124,9 +139,7 @@ impl ClientHandshake {
         ClientOptions {
             opening: (),
             source: None,
-            protocols: SubprotocolOffer::none(),
-            origin: None,
-            headers: Vec::new(),
+            configured: None,
             max_request_head: HeadLimit::fixed(Self::DEFAULT_MAX_REQUEST_HEAD),
             max_response_head: HeadLimit::fixed(Self::DEFAULT_MAX_RESPONSE_HEAD),
             connection: ConnectionOptions::new(),
@@ -149,20 +162,17 @@ impl ClientOptions {
     /// Select a cryptographic source for both the nonce and masking keys.
     /// This overrides the dialer's default source.
     #[must_use]
-    pub fn with_entropy(mut self, source: Arc<dyn EntropySource>) -> Self {
-        self.source = Some(Source(source));
+    pub fn with_entropy(mut self, source: straumr_base::entropy::SharedEntropy) -> Self {
+        self.source = Some(source);
         self
     }
 
     pub(super) fn renewed(
         &self,
-        fallback: Arc<dyn EntropySource>,
+        fallback: straumr_base::entropy::SharedEntropy,
     ) -> Result<ClientHandshake, straumr_base::entropy::EntropyError> {
-        let source = self
-            .source
-            .as_ref()
-            .map_or(fallback, |s| std::sync::Arc::clone(&s.0));
-        let nonce = opening_nonce(&*source)?;
+        let source = self.source.as_ref().map_or(fallback, Clone::clone);
+        let nonce = opening_nonce(source.as_ref())?;
         Ok(self.clone().with_entropy(source).prepare(nonce))
     }
 
@@ -172,9 +182,7 @@ impl ClientOptions {
         ClientHandshake {
             opening: Challenge(key, expected),
             source: self.source,
-            protocols: self.protocols,
-            origin: self.origin,
-            headers: self.headers,
+            configured: self.configured,
             max_request_head: self.max_request_head,
             max_response_head: self.max_response_head,
             connection: self.connection,
@@ -292,7 +300,8 @@ impl<K> ClientRequest<K> {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn with_protocols(mut self, protocols: &[&str]) -> Result<Self, ConfigError> {
-        self.protocols = SubprotocolOffer::new(protocols).map_err(ConfigError::InvalidProtocol)?;
+        self.configure().protocols =
+            SubprotocolOffer::new(protocols).map_err(ConfigError::InvalidProtocol)?;
         self.minimum_size()?;
         Ok(self)
     }
@@ -316,12 +325,12 @@ impl<K> ClientRequest<K> {
         if origin != "null" && grammar::Origin::parse(origin.as_bytes()).is_none() {
             return Err(ConfigError::InvalidOrigin);
         }
-        self.origin = None;
+        self.configure().origin = None;
         self.check_size(self.minimum_size()?.saturating_add(
             HeaderField::new(fields::ORIGIN.as_bytes(), origin.as_bytes()).line_len(),
         ))?;
         // configured: one origin
-        self.origin = Some(ClientOrigin(origin.to_owned()));
+        self.configure().origin = Some(ClientOrigin(origin.to_owned()));
         Ok(self)
     }
 
@@ -347,10 +356,10 @@ impl<K> ClientRequest<K> {
     ///
     /// let bad = ClientHandshake::with_nonce([0; 16]).with_header("Sec-WebSocket-Key", b"x");
     /// assert_eq!(bad, Err(ConfigError::Header { index: 0, fault: HeaderFault::Handshake }));
-    /// # Ok::<(), ConfigError>(())
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn with_header(mut self, name: &str, value: &[u8]) -> Result<Self, ConfigError> {
-        check_extra(self.headers.len(), name, value)?;
+        check_extra(self.configured().headers.len(), name, value)?;
         self.check_size(
             self.minimum_size()?
                 .saturating_add(HeaderField::new(name.as_bytes(), value).line_len()),
@@ -358,7 +367,7 @@ impl<K> ClientRequest<K> {
         // configured: held against the request budget above
         let (name, value) = (name.to_owned(), value.to_vec().into());
         // configured: one entry
-        self.headers.push(ExtraHeader { name, value });
+        self.configure().headers.push(ExtraHeader { name, value });
         Ok(self)
     }
 }
@@ -374,19 +383,20 @@ impl ClientHandshake {
     ///
     /// # Errors
     ///
-    /// [`ConfigError::RequestTooLarge`]
-    /// if the request exceeds [`max_request_head`](Self::max_request_head). Nothing is
-    /// written then.
+    /// [`HeadError::Config`] above [`max_request_head`](Self::max_request_head)
+    /// or [`HeadError::Allocation`] for the field references or output.
+    /// Either leaves the prefix intact.
     ///
     /// # Examples
     ///
     /// See [`ClientHandshake`].
-    pub fn write_request(&self, to: Destination<'_>, out: &mut Vec<u8>) -> Result<(), ConfigError> {
+    pub fn write_request(&self, to: Destination<'_>, out: &mut Vec<u8>) -> Result<(), HeadError> {
         let fields = self.fields(self.opening.0.bytes());
+        let fields = memory::list(fields.clone().count(), fields)?;
         let request = self.request(to, &fields)?;
-        // It is measured first and then written. So the buffer never grows, and leaves no copy
-        // behind, with the credentials of the request in it.
-        memory::append(out, request.size(), |room| request.write(room));
+        self.check_size(request.size())?;
+        // Reserve before copying any credentials.
+        memory::try_append(out, request.size(), |room| request.write(room))?;
         Ok(())
     }
 }
@@ -398,7 +408,8 @@ impl<K> ClientRequest<K> {
         // The nonce always encodes to exactly 24 visible bytes, so this is known
         // before one is drawn.
         let fields = self.fields(b"AAAAAAAAAAAAAAAAAAAAAA==");
-        Ok(self.request(to, &fields)?.size())
+        let base = self.request(to, &[])?.size();
+        self.check_size(fields.fold(base, |size, field| size.saturating_add(field.line_len())))
     }
     fn check_size(&self, bytes: usize) -> Result<usize, ConfigError> {
         if bytes > self.max_request_head.bytes() {
@@ -410,34 +421,36 @@ impl<K> ClientRequest<K> {
         Ok(bytes)
     }
     /// The fields of a request with this key, by reference: they hold credentials.
-    fn fields<'a>(&'a self, key: &'a [u8]) -> Vec<HeaderField<'a>> {
+    fn fields<'a>(&'a self, key: &'a [u8]) -> impl Iterator<Item = HeaderField<'a>> + Clone {
         let own = [
             (fields::KEY_FIELD, Some(key)),
             (fields::VERSION_FIELD, Some(fields::VERSION.as_bytes())),
             (
                 fields::ORIGIN,
-                self.origin.as_ref().map(|origin| origin.0.as_bytes()),
+                self.configured()
+                    .origin
+                    .as_ref()
+                    .map(|origin| origin.0.as_bytes()),
             ),
             (
                 fields::PROTOCOL_FIELD,
-                self.protocols.value().map(str::as_bytes),
+                self.configured().protocols.value().map(str::as_bytes),
             ),
         ];
-        // configured: one reference for each field
-        let mut all = Vec::with_capacity(own.len() + self.headers.len());
         let own = own
             .into_iter()
             .filter_map(|(name, value)| Some((name, value?)));
-        let extra = self.headers.iter().map(|h| (h.name.as_str(), &h.value[..]));
-        // configured: one reference for each field
-        all.extend(
-            own.chain(extra)
-                .map(|(name, value)| HeaderField::new(name.as_bytes(), value)),
-        );
-        all
+        let extra = self
+            .configured()
+            .headers
+            .iter()
+            .map(|h| (h.name.as_str(), &h.value[..]));
+        own.chain(extra)
+            .map(|(name, value)| HeaderField::new(name.as_bytes(), value))
     }
 
-    /// The whole request, checked, and not larger than it may be.
+    /// Measure the supplied fields with HTTP framing. Apply the limit only
+    /// once the caller has counted every field, including in preflight.
     fn request<'a>(
         &self,
         to: Destination<'a>,
@@ -454,7 +467,6 @@ impl<K> ClientRequest<K> {
             }
             Err(error) => panic!("every field was checked when it was set: {error}"),
         };
-        self.check_size(request.size())?;
         Ok(request)
     }
 
@@ -489,10 +501,10 @@ impl<K> ClientRequest<K> {
         &self,
         id: ConnectionId,
     ) -> Result<Connection, straumr_base::entropy::EntropyError> {
-        let source = self.source.as_ref().map_or_else(
-            || Arc::new(OsRng) as Arc<dyn EntropySource>,
-            |s| std::sync::Arc::clone(&s.0),
-        );
+        let source = self
+            .source
+            .as_ref()
+            .map_or_else(straumr_base::entropy::SharedEntropy::default, Clone::clone);
         self.connection.client_numbered(id, source)
     }
 }
@@ -502,14 +514,17 @@ impl<K> fmt::Debug for ClientRequest<K> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ClientRequest")
             // Their number: some servers take a token that way.
-            .field("protocols", &self.protocols.iter().count())
-            .field("origin_bytes", &self.origin.as_ref().map(|o| o.0.len()))
-            .field("headers", &self.headers.len())
+            .field("protocols", &self.configured().protocols.iter().count())
+            .field(
+                "origin_bytes",
+                &self.configured().origin.as_ref().map(|o| o.0.len()),
+            )
+            .field("headers", &self.configured().headers.len())
             .field(
                 "names",
                 &fmt::from_fn(|f| {
                     f.debug_list()
-                        .entries(self.headers.iter().take(8).map(|h| {
+                        .entries(self.configured().headers.iter().take(8).map(|h| {
                             if h.name.len() <= 64 {
                                 h.name.as_str()
                             } else {
@@ -526,6 +541,26 @@ impl<K> fmt::Debug for ClientRequest<K> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_preflight_counts_every_optional_field() {
+        let to = Destination::new("example.com:8080", "/chat?x").unwrap();
+        for fields in 0..8 {
+            let mut client = ClientHandshake::with_nonce([0; 16]);
+            if fields & 1 != 0 {
+                client = client.with_header("x-test", b"value").unwrap();
+            }
+            if fields & 2 != 0 {
+                client = client.with_origin("null").unwrap();
+            }
+            if fields & 4 != 0 {
+                client = client.with_protocols(&["chat", "rpc"]).unwrap();
+            }
+            let mut wire = Vec::new();
+            client.write_request(to, &mut wire).unwrap();
+            assert_eq!(client.request_size(to).unwrap(), wire.len());
+        }
+    }
 
     #[test]
     fn extra_field_budgets_equal_the_written_size() {

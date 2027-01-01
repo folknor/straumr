@@ -33,51 +33,24 @@
 //! fixture has such issuers, `refuse_p256` where it has none.
 
 use crate::common::{Args, Failure, Outcome, Report};
-use crate::manifest::{Issuers, Manifest, instant, reference};
+use crate::manifest::{Manifest, instant, reference};
+use crate::tls_fixture::load_key;
+use crate::tls_fixture::{FixturePolicy, LOAD};
 use std::hint::black_box;
 use std::path::Path;
 use straumr_bench::figure::field;
-use straumr_crypto::keys::{AnyPrivateKey, PrivateKeyReadOptions};
 use straumr_crypto::rsa::RsaPrivateKey;
 use straumr_pki::CertificateError;
 use straumr_pki::x509::{Certificate, CertificateRevocationList, Time};
 use straumr_pki::{
-    CertificatePolicy, CertificateReason, CrlStore, IssuerPolicy, ReferenceName, RootCertStore,
-    VerifiedPath,
+    CertificatePolicy, CertificateReason, CrlStore, ReferenceName, RootCertStore, VerifiedPath,
 };
-use straumr_tls::tls::ClientPolicy;
-
-/// The load fixtures include a P-256 issuer. Keep runs comparable across
-/// changes to the TLS default while preserving each driver's version choices.
-pub(crate) fn load_client_policy() -> ClientPolicy {
-    ClientPolicy::public().issuers(IssuerPolicy::accept_p256())
-}
-
 mod load;
 mod parse;
 mod web;
 
 #[path = "generated/pki.rs"]
 pub(crate) mod commands;
-
-fn refuse_p256(policy: CertificatePolicy) -> CertificatePolicy {
-    policy
-        .with_issuer_policy(IssuerPolicy::refuse_p256())
-        .unwrap()
-}
-
-fn accept_p256(policy: CertificatePolicy) -> CertificatePolicy {
-    policy
-        .with_issuer_policy(IssuerPolicy::accept_p256())
-        .unwrap()
-}
-
-fn load_key(path: &Path) -> Result<AnyPrivateKey, Failure> {
-    PrivateKeyReadOptions::new()
-        .read_der(&straumr_bench::fixture::Fixture::Object.read(path)?)
-        .map(|loaded| loaded.key)
-        .map_err(|e| format!("{}: {e:?}", path.display()).into())
-}
 
 use crate::plan::key_name;
 
@@ -197,10 +170,8 @@ fn crl_verify(
     crls.add_der(crl.clone())
         .map_err(|e| format!("crl: {e:?}"))?;
     let policy = CertificatePolicy::new(roots).with_crls(crls);
-    let policy = match p256_issuers {
-        Issuers::Accepted => accept_p256(policy),
-        Issuers::Refused => refuse_p256(policy),
-    };
+    let policy = p256_issuers.verify(policy);
+
     let time = instant(&verification_time)?;
     let name = reference(&hostname)?;
     let chain = vec![leaf, intermediate];
@@ -293,7 +264,7 @@ fn chain_verify(
         crls.add_der(der.clone())
             .map_err(|e| format!("crl: {e:?}"))?;
     }
-    let policy = accept_p256(CertificatePolicy::new(roots).with_crls(crls));
+    let policy = LOAD.verify(CertificatePolicy::new(roots).with_crls(crls));
     let time = instant(&verification_time)?;
     let name = reference(&hostname)?;
     check_once(&policy, &chain, &name, &time, Result::is_ok, "verified")?;

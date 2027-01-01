@@ -32,19 +32,3 @@ which on a target that is neither x86-64 nor aarch64 answers without a question 
 to ask for. Unless something else on the way asks, the test fails there although the order of the suites is right. The
 probe lanes run on the host, so it takes a run of them on, say, riscv64. A fix is to compile the test only where there are
 kernels.
-
-## BUG-405 - The entropy source of a multipart form can panic as it is dropped
-
-*Paths relative to `crates/straumr-http/src/`. Read, not run.*
-
-`Multipart` in `body.rs` holds the application's `Arc<dyn EntropySource>`, set with `Multipart::with_entropy`, as it is.
-The other things of the application's in that file are in a `Contained`, which stops a panic of their destructor. If
-the form has the last reference to a source whose destructor panics, the panic goes on in the caller of `with_entropy`,
-of `Request::multipart`, or of the drop of an unfinished form. If `try_fill` of the same source panics first, the
-destructor runs while the thread unwinds, and the second panic ends the process. It never reaches the task of a
-connection, since the form is finished before there is a request to send.
-
-The class: an `Arc<dyn EntropySource>` is held bare in other places too, in the proxy's logins and handshakes, the
-configuration of straumr-tls, the WebSocket openings and dialer and the options of straumr-sftp. Which of those can
-drop the last reference where a panic matters is not examined. A type for a held source that contains it would decide
-it once.

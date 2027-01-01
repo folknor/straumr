@@ -10,6 +10,8 @@ import sys
 
 # Brokkr runs Python isolated. Import only from this script directory.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(1, str(Path(__file__).resolve().parents[1] / "devtools/fuzz-runner"))
+import fuzz_runner
 import check_library_features as libraries
 from bench_inventory import errors as registry_errors
 from test_inputs import owner_errors
@@ -316,6 +318,18 @@ def ci_errors(rust):
         yield f"expected one shared nextest version, found {sorted(versions)}"
 
 
+def fuzz_members(inventory):
+    declared = {ROOT / "devtools" / directory for directory in fuzz_runner.packages(ROOT).values()}
+    binaries = {Path(pkg["manifest_path"]).parent for pkg in inventory.values()
+                if any("bin" in target["kind"] for target in pkg["targets"])
+                and any(dep["kind"] is None and dep["name"] == "straumr-fuzz-engine"
+                        for dep in pkg["dependencies"])}
+    for path in sorted(binaries - declared):
+        yield f"{path}: engine binary missing from devtools/*/milestones.txt"
+    for path in sorted(declared - binaries):
+        yield f"{path}: expected a workspace binary depending on straumr-fuzz-engine"
+
+
 def fuzz_errors(load=read):
     target = "x86_64-unknown-linux-gnu"
     flags = ["-Cpasses=sancov-module", "-Cllvm-args=-sanitizer-coverage-level=3",
@@ -325,7 +339,7 @@ def fuzz_errors(load=read):
     profile = load(ROOT / "Cargo.toml").get("profile", {}).get("fuzz", {})
     if profile != {"inherits": "release", "debug-assertions": True, "overflow-checks": True}:
         yield "Cargo.toml: expected fuzz profile with assertions and overflow checks"
-    for directory in ("fuzz", "fuzz-ws"):
+    for directory in fuzz_runner.packages(ROOT).values():
         base = ROOT / "devtools" / directory
         package = load(base / "Cargo.toml")["package"]["name"]
         if load(base / "brokkr.toml") != {"project": package, "bin": {"profile": "fuzz"}}:
@@ -522,6 +536,7 @@ def main():
     errors = list(version_errors(package_info))
     errors.extend(core_foundation_errors(ROOT / "crates"))
     errors.extend(ci_errors(package_info["rust-version"]))
+    errors.extend(fuzz_members(inventory))
     errors.extend(fuzz_errors())
     errors.extend(bench_errors(config))
     errors.extend(environment_errors(config))

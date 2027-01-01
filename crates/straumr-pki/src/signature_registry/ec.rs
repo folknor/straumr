@@ -11,7 +11,7 @@ mod tests {
 
     #[test]
     fn ecdsa_p256_sha256_verify_via_registry() {
-        let mut rng = crate::test_util::drbg(b"reg-ec-p256", b"n");
+        let mut rng = straumr_test_crypto::drbg(b"reg-ec-p256", b"n");
         let sk = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let pk = AnyPublicKey::Ecdsa(sk.public_key());
         let sig = sk.sign::<Sha256>(b"hi").unwrap().to_der();
@@ -43,7 +43,7 @@ mod tests {
     #[test]
     fn modern_policy_names_its_curves() {
         use crate::signature_registry::{AlgorithmId as Id, Use};
-        let mut rng = crate::test_util::drbg(b"reg-ec-floor", b"n");
+        let mut rng = straumr_test_crypto::drbg(b"reg-ec-floor", b"n");
         let modern = SignaturePolicy::modern();
         for &curve in CurveId::ALL {
             let key = EcdsaPrivateKey::try_generate(curve, &mut rng).unwrap();
@@ -75,7 +75,7 @@ mod tests {
     /// maps that to a scheme/key mismatch).
     #[test]
     fn ecdsa_entries_refuse_other_curves_and_key_types() {
-        let mut rng = crate::test_util::drbg(b"reg-ec-p256-2", b"n");
+        let mut rng = straumr_test_crypto::drbg(b"reg-ec-p256-2", b"n");
         let sk = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let pk = AnyPublicKey::Ecdsa(sk.public_key());
         let sig = sk.sign::<Sha256>(b"hi").unwrap().to_der();
@@ -84,7 +84,7 @@ mod tests {
             verify_named(algo, &pk, b"hi", Signature(&sig)).err(),
             Some(Error::KeyMismatch)
         );
-        let rsa = AnyPublicKey::Rsa(crate::test_util::rsa_test_key_a().public_key().clone());
+        let rsa = AnyPublicKey::Rsa(straumr_test_crypto::rsa_test_key_a().public_key().clone());
         for id in [
             crate::signature_registry::AlgorithmId::EcdsaSha256AnyCurve,
             crate::signature_registry::AlgorithmId::EcdsaP256Sha256,

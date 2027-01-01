@@ -98,7 +98,7 @@ impl ProxyConnector {
                 &destinations.current,
                 self.config.limits,
                 login.clone(),
-                Arc::clone(&self.config.entropy),
+                self.config.entropy.clone(),
                 nonces,
             )?;
             let result = loop {

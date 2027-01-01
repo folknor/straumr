@@ -73,7 +73,7 @@ impl Conn {
     pub(crate) fn failure(&self, phase: Phase, failed: Failed) {
         self.life.whose().failure(phase, failed);
     }
-    pub(super) fn upload_failure(&self, error: &BodyError) {
+    pub(super) fn upload_failure(&self, error: &ReceiveError) {
         self.life.whose().upload_failure(error);
     }
 

@@ -1,7 +1,7 @@
 use straumr_base::ids::ConnectionId;
 use straumr_http_core::h1::{Parsed, UpgradeHeadScan};
 
-use super::{AcceptPolicy, RequestRefusal, ServerHandshake, request::Span};
+use super::{AcceptPolicy, RequestRefusal, ServerHandshake};
 use crate::budget::InvalidLimit;
 use crate::engine::Connection;
 use crate::memory::WipedVec;
@@ -9,21 +9,24 @@ use crate::opening::Fed;
 use crate::opening::head::{self, HeadBudget, HeadLimit};
 
 /// An authorized request and the subprotocol chosen in the response.
-/// The selection indexes the packed offer, so no second string is needed.
+/// The selection shares the configured preference.
 #[derive(Debug)]
 pub struct Negotiated {
     request: ServerHandshake,
-    selected: Option<Span>,
+    selected: Option<crate::opening::Subprotocol>,
 }
 
 impl Negotiated {
     /// The selected protocol in server preference order, if any.
     #[must_use]
     pub fn selected_protocol(&self) -> Option<&str> {
-        Some(self.request.at(self.selected?))
+        self.selected.as_deref()
     }
 
-    pub(super) fn new(request: ServerHandshake, selected: Option<Span>) -> Self {
+    pub(super) fn new(
+        request: ServerHandshake,
+        selected: Option<crate::opening::Subprotocol>,
+    ) -> Self {
         Self { request, selected }
     }
 }
@@ -101,7 +104,7 @@ impl<'a> Requested<'a> {
     /// # Errors
     ///
     /// [`RequestRefusal::Policy`], or [`RequestRefusal::AllocationFailed`]. Answer with
-    /// [`RequestRefusal::write_response`] and [end the connection](RequestRefusal#ending-the-connection).
+    /// [`RequestRefusal::head`] and [end the connection](RequestRefusal#ending-the-connection).
     pub fn accept(self, policy: &AcceptPolicy) -> Result<Accepted<'a>, RequestRefusal> {
         let mut response = Vec::new();
         let (connection, handshake) = self.handshake.accept(policy, &mut response)?;
@@ -248,7 +251,7 @@ impl ServerOpening {
     /// # Errors
     ///
     /// Every [`RequestRefusal`] of [`ServerHandshake::from_head`]. Answer with
-    /// [`RequestRefusal::write_response`] and [end the connection](RequestRefusal#ending-the-connection).
+    /// [`RequestRefusal::head`] and [end the connection](RequestRefusal#ending-the-connection).
     pub fn feed(mut self, chunk: &[u8]) -> Result<Fed<Self, Requested<'_>>, RequestRefusal> {
         let before = self.head.0.len();
         head::keep(&mut self.head.0, chunk, self.limit.bytes())

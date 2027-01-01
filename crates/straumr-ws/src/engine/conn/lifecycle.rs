@@ -155,13 +155,13 @@ impl Writer {
     pub(super) fn transition(&mut self, transition: Transition) {
         self.clock.end();
         match transition {
-            Transition::SentClose => self.session.phase.sent_close(),
+            Transition::SentClose => self.send_state.phase.sent_close(),
             Transition::End(by) => {
                 if matches!(by, ClosedBy::Wiped) {
                     self.transport.shutdown = Shutdown::Failed;
                 }
                 self.queue.withdraw_pong();
-                self.session.phase.close(by);
+                self.send_state.phase.close(by);
             }
             Transition::Lost(loss) => {
                 self.transport.loss.get_or_insert(loss);
@@ -172,7 +172,7 @@ impl Writer {
 
     /// Echo only the code, and only if we have not already sent Close.
     pub(super) fn peer_close(&mut self, code: Option<CloseCode>) -> Result<(), WsError> {
-        if self.session.phase.state() == State::Open && self.transport.loss.is_none() {
+        if self.send_state.phase.state() == State::Open && self.transport.loss.is_none() {
             self.queue_close(code.map(Into::into))
                 .map_err(|error| self.reply_failed(error))?;
         }
@@ -185,8 +185,8 @@ impl Connection {
     /// Expiry waiting for EOF is silent. A final shutdown can still fail at
     /// that deadline, even on a later finish, after the engine has stopped.
     pub fn close_timeout(&mut self) -> WsError {
-        if !self.writer.session.close_timeout_reported {
-            self.writer.session.close_timeout_reported = true;
+        if !self.writer.send_state.close_timeout_reported {
+            self.writer.send_state.close_timeout_reported = true;
             crate::reports::Report::CloseTimeout.send(self.id());
         }
         WsError::CloseTimeout
@@ -275,7 +275,7 @@ impl Connection {
     #[must_use]
     pub fn handshake_done(&self) -> bool {
         matches!(
-            self.writer.session.phase,
+            self.writer.send_state.phase,
             Phase::Closed {
                 by: ClosedBy::PeerClose,
                 ..
@@ -288,20 +288,20 @@ impl Connection {
     #[must_use]
     pub fn lingers(&self) -> bool {
         self.output_loss().is_none()
-            && !self.writer.session.phase.eof()
+            && !self.writer.send_state.phase.eof()
             && self.writer.transport.shutdown != Shutdown::Failed
             && !self.writer.clock.expired()
     }
 
     /// Report EOF without a transport goodbye after the final event.
     pub fn departed(&mut self) {
-        self.writer.session.phase.end_input(InputEnd::Departed);
+        self.writer.send_state.phase.end_input(InputEnd::Departed);
     }
 
     /// Whether the peer left without a transport goodbye.
     #[must_use]
     pub fn gone(&self) -> bool {
-        matches!(self.writer.session.phase.input(), InputEnd::Departed)
+        matches!(self.writer.send_state.phase.input(), InputEnd::Departed)
     }
 
     /// Report successful shutdown. A server may still wait for peer EOF.

@@ -35,9 +35,9 @@ pub struct StopFailure {
 #[non_exhaustive]
 pub struct PipeFailure {
     // The pipes and the process record errors independently. Order them before
-    // reporting to an observer, which can delay either side indefinitely. It wraps,
-    // and is no wider since every error of this crate would grow with it.
-    order: u32,
+    // reporting to an observer, which can delay either side indefinitely. Other sessions can report
+    // arbitrarily many failures in between, so a wrapping comparison is unsound.
+    order: std::num::NonZeroU64,
     /// The operation.
     pub operation: PipeOp,
     /// What the system, or a caller's own reader or writer, said. A timeout of the connection
@@ -57,8 +57,7 @@ impl fmt::Debug for PipeFailure {
 
 impl PipeFailure {
     fn precedes(&self, other: &Self) -> bool {
-        // The two are close together, also where the count has wrapped between them.
-        other.order.wrapping_sub(self.order) <= u32::MAX / 2
+        self.order <= other.order
     }
 
     /// Return the discarded error so a caller holding a lock can drop it later.
@@ -95,9 +94,9 @@ impl PipeFailure {
         )
     }
     pub(crate) fn from_fault(operation: PipeOp, source: LocalFault) -> Self {
-        use std::sync::atomic::{AtomicU32, Ordering};
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let order = NEXT.fetch_add(1, Ordering::Relaxed);
+        static NEXT: straumr_base::ids::Numbers = straumr_base::ids::Numbers::new();
+        // Also reached from a guard while unwinding.
+        let order = NEXT.issue_or_abort();
         Self {
             order,
             operation,

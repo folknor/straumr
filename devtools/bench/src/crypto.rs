@@ -32,7 +32,8 @@ mod signature;
 
 #[cfg(straumr_bench)]
 use crate::common::Origin;
-use crate::common::{Args, Failure, Outcome, Report};
+use crate::common::{Args, Failure, Report};
+use crate::tls_fixture::{FixturePolicy, LOAD};
 use std::hint::black_box;
 use std::path::Path;
 use straumr_bench::figure::field;
@@ -41,9 +42,8 @@ use straumr_crypto::ec::CurveId;
 use straumr_crypto::hash::{
     Digest, ExtendableOutput as _, Sha1, Sha3_256, Sha256, Sha384, Sha512, Shake128, XofReader as _,
 };
-use straumr_crypto::keys::{AnyPrivateKey, PrivateKeyReadOptions};
 use straumr_crypto::mlkem::{MlKem768DecapsKey, MlKem1024DecapsKey};
-use straumr_pki::{IssuerPolicy, RootCertStore};
+use straumr_pki::RootCertStore;
 use straumr_tls::{
     tls,
     tls::{
@@ -148,33 +148,15 @@ struct Identity {
 
 impl Identity {
     fn load(root: &Path, leaf: &Path, key: &Path) -> Result<Self, Failure> {
-        let root = straumr_bench::fixture::Fixture::Object.read(root)?;
-        let leaf = straumr_bench::fixture::Fixture::Object.read(leaf)?;
-        let key_der = straumr_bench::fixture::Fixture::Object.read(key)?;
-        let parsed = PrivateKeyReadOptions::new()
-            .read_der(&key_der)
-            .map(|loaded| loaded.key)
-            .map_err(|e| format!("{}: {e:?}", key.display()))?;
-        let kind = crate::plan::key_name(&parsed.public_key());
-        let key = match parsed {
-            AnyPrivateKey::Rsa(k) => SigningKey::Rsa(k),
-            AnyPrivateKey::Ecdsa(k) => SigningKey::Ecdsa(k),
-            AnyPrivateKey::MlDsa(k) => SigningKey::MlDsa(k),
-            other @ AnyPrivateKey::X25519(_) => {
-                return Err(format!("{}: {other:?} cannot sign", key.display()).into());
-            }
-        };
-        let mut roots = RootCertStore::new();
-        roots
-            .add_der(root)
-            .map_err(|e| format!("root certificate: {e:?}"))?;
-        let own =
-            tls::Identity::new(vec![leaf], key.clone()).map_err(|e| format!("identity: {e:?}"))?;
+        let party = crate::tls_fixture::Party::load(root, leaf, key)?;
+        let own = party.identity()?;
+        let kind =
+            crate::plan::key_name(&party.key.public_key().ok_or("fixture has no public key")?);
         Ok(Self {
             own,
-            key,
-            roots,
             kind,
+            roots: party.roots,
+            key: party.key,
         })
     }
 
@@ -215,7 +197,7 @@ fn client_config(
     policy: ClientPolicy,
 ) -> Result<straumr_tls::tls::ClientTarget, Failure> {
     ClientConfig::builder(
-        policy.issuers(IssuerPolicy::accept_p256()),
+        policy,
         Trust::roots(identity.roots.clone()).map_err(|e| format!("roots: {e:?}"))?,
     )
     .server_name("localhost")
@@ -246,17 +228,7 @@ fn flight(
     Ok(n)
 }
 
-/// Runs a fresh handshake to completion on both sides.
-fn handshake(c: &mut Connection, s: &mut Connection, wire: &mut Vec<u8>) -> Outcome {
-    while !(c.is_handshake_complete() && s.is_handshake_complete()) {
-        let a = flight(c, s, wire)?;
-        let b = flight(s, c, wire)?;
-        if a == 0 && b == 0 {
-            return Err("the handshake stalled".to_owned().into());
-        }
-    }
-    Ok(())
-}
+use crate::tls_fixture::handshake;
 
 fn tls_bulk(
     args: &mut Args,
@@ -278,18 +250,12 @@ fn tls_bulk(
         .map(|(_, suite)| *suite)
         .ok_or("unknown suite")?;
     let version = suite.version();
-    let client = client_config(&identity, ClientPolicy::public().cipher_suites(&[suite]))?;
-    let server = server_config(&identity, ServerPolicy::public().cipher_suites(&[suite]))?;
+    let client = client_config(&identity, LOAD.client_policy().cipher_suites(&[suite]))?;
+    let server = server_config(&identity, LOAD.server_policy().cipher_suites(&[suite]))?;
     let mut c = Connection::client(&client).map_err(|e| format!("client: {e:?}"))?;
     let mut s = Connection::server(&server);
     let mut wire = Vec::new();
     handshake(&mut c, &mut s, &mut wire)?;
-    // Whatever follows the handshake, so the window carries only
-    // application data.
-    for _ in 0..2 {
-        flight(&mut s, &mut c, &mut wire)?;
-        flight(&mut c, &mut s, &mut wire)?;
-    }
     for (side, conn) in [("client", &c), ("server", &s)] {
         if conn.negotiated_cipher_suite() != Some(suite) {
             return Err(format!(
@@ -379,11 +345,12 @@ fn tls_handshake(
         [CHACHA, AES]
     };
     let version = ProtocolVersion::TLSv1_2;
-    let client = client_config(&identity, ClientPolicy::public().cipher_suites(&offer))?;
+    let client = client_config(&identity, LOAD.client_policy().cipher_suites(&offer))?;
     // The server keeps its own suite list and order: which suite it picks
     // from the offer is the question. The group is P-384, so that the cost does
     // not follow the server's default.
-    let policy = ServerPolicy::public()
+    let policy = LOAD
+        .server_policy()
         .versions(&[version])
         .key_exchange_groups(&[NamedGroup::Secp384r1]);
     let server = server_config(&identity, policy)?;
@@ -468,9 +435,10 @@ fn tls_key_exchange(
         .map(|(_, group)| *group)
         .ok_or("unknown server group")?;
     // The offer is the default one for all shares.
-    let policy = ClientPolicy::public().cipher_suites(&[SUITE]);
+    let policy = LOAD.client_policy().cipher_suites(&[SUITE]);
     let client = client_config(&identity, policy.first_shares(shares))?;
-    let policy = ServerPolicy::public()
+    let policy = LOAD
+        .server_policy()
         .cipher_suites(&[SUITE])
         .key_exchange_groups(&[accepted]);
     let server = server_config(&identity, policy)?;

@@ -123,7 +123,7 @@ impl UploadState {
     pub fn timer(&self) -> Result<UploadTime, Failed> {
         self.total
             .clone()
-            .ok_or_else(|| BodyError::Invariant.into())
+            .ok_or_else(|| BodyError::Receive(crate::ReceiveError::Invariant).into())
     }
     fn is_late(&self) -> bool {
         self.total
@@ -177,7 +177,9 @@ impl UploadState {
     /// says so to the workers of the reply, with `Writers::end`: it may
     /// still end by a panic before that.
     pub fn lose_track(&self) {
-        let _told = self.record(UploadFailure::Connection(BodyError::Invariant));
+        let _told = self.record(UploadFailure::Connection(BodyError::Receive(
+            crate::ReceiveError::Invariant,
+        )));
     }
     /// The connection failed with `error` while the body was wanted: the
     /// driver returns this, and who still reads the body is told as well.
@@ -205,7 +207,9 @@ impl UploadState {
         }
         drop(flow);
         if self.is_late() {
-            return Err(self.fail(BodyError::Timeout(UploadLimit::Total)));
+            return Err(self.fail(BodyError::Receive(crate::ReceiveError::Timeout(
+                UploadLimit::Total,
+            ))));
         }
         Ok(true)
     }
@@ -222,7 +226,11 @@ impl UploadState {
             return Err(self.gone());
         }
         if expired {
-            let failure = || UploadFailure::Body(BodyError::Timeout(UploadLimit::Total));
+            let failure = || {
+                UploadFailure::Body(BodyError::Receive(crate::ReceiveError::Timeout(
+                    UploadLimit::Total,
+                )))
+            };
             let failure = self.reports.first(failure).error().clone();
             Self::unwanted(flow);
             return Err(failure);
@@ -358,7 +366,6 @@ mod tests {
         for reason in [
             Cancelled::InputEnded,
             Cancelled::PeerDisconnected(io::ErrorKind::ConnectionAborted),
-            Cancelled::MailboxClosed,
             #[cfg(feature = "h2")]
             Cancelled::PeerReset(straumr_http_core::h2::ErrorCode::CANCEL),
             Cancelled::Forced,
@@ -368,7 +375,9 @@ mod tests {
                 Deadline::Never,
                 &crate::clock::system(),
             );
-            drop(state.fail(BodyError::Peer(HttpRule::UnexpectedEof)));
+            drop(state.fail(BodyError::Receive(crate::ReceiveError::Peer(
+                HttpRule::UnexpectedEof,
+            ))));
             state.lose(&Halt::Over(reason));
             assert_eq!(
                 state.reports.untold().is_none(),
@@ -387,8 +396,11 @@ mod tests {
                 &crate::clock::system(),
             );
             assert!(state.open(true).unwrap());
-            drop(state.fail(BodyError::TooLarge));
-            assert!(matches!(state.delivered(n), Err(BodyError::TooLarge)));
+            drop(state.fail(BodyError::Receive(crate::ReceiveError::TooLarge)));
+            assert!(matches!(
+                state.delivered(n),
+                Err(BodyError::Receive(crate::ReceiveError::TooLarge))
+            ));
 
             let state = UploadState::wire(
                 BodyFraming::Chunked,
@@ -397,11 +409,15 @@ mod tests {
             );
             assert!(matches!(
                 state.delivered(n),
-                Err(BodyError::Timeout(UploadLimit::Total))
+                Err(BodyError::Receive(crate::ReceiveError::Timeout(
+                    UploadLimit::Total
+                )))
             ));
             assert!(matches!(
                 state.failure(),
-                Some(BodyError::Timeout(UploadLimit::Total))
+                Some(BodyError::Receive(crate::ReceiveError::Timeout(
+                    UploadLimit::Total
+                )))
             ));
         }
     }
@@ -493,7 +509,7 @@ mod tests {
             );
             state.delivered(if whole { 2 } else { 1 }).unwrap();
             state.lose(&Halt::Lost(crate::failure::Kept::new(
-                BodyError::Invariant.into(),
+                BodyError::Receive(crate::ReceiveError::Invariant).into(),
             )));
             assert!(state.lost());
             assert_eq!(state.failure().is_none(), whole);
@@ -518,7 +534,11 @@ mod tests {
             }
         }
         let dropped = Arc::new(AtomicUsize::new(0));
-        let own = || BodyError::Io(Arc::new(io::Error::other(Own(Arc::clone(&dropped)))));
+        let own = || {
+            BodyError::Receive(crate::ReceiveError::Io(Arc::new(io::Error::other(Own(
+                Arc::clone(&dropped),
+            )))))
+        };
         for closed in [false, true] {
             let state = UploadState::wire(
                 BodyFraming::Chunked,
@@ -528,7 +548,7 @@ mod tests {
             if closed {
                 state.close();
             } else {
-                drop(state.fail(BodyError::TooLarge));
+                drop(state.fail(BodyError::Receive(crate::ReceiveError::TooLarge)));
             }
             let before = dropped.load(Ordering::Relaxed);
             drop(state.fail(own()));
@@ -542,7 +562,9 @@ mod tests {
         type End = fn(&UploadState);
         let ends: [(Deadline, End); 4] = [
             (Deadline::Never, UploadState::close),
-            (Deadline::Never, |s| drop(s.fail(BodyError::TooLarge))),
+            (Deadline::Never, |s| {
+                drop(s.fail(BodyError::Receive(crate::ReceiveError::TooLarge)));
+            }),
             (Deadline::Never, |s| assert!(s.delivered(1).unwrap())),
             (Deadline::At(straumr_base::time::Reading::system()), |s| {
                 assert!(s.delivered(1).is_err());
@@ -679,13 +701,16 @@ fn keeping_the_reports_and_a_worker_does_not_keep_the_upload() {
     let weak = Arc::downgrade(&upload);
     let reports = Arc::clone(&upload.reports);
     let (reader, writer) = crate::reports::Reading::new(Some(Arc::clone(&reports)));
-    drop(upload.fail(BodyError::TooLarge));
+    drop(upload.fail(BodyError::Receive(crate::ReceiveError::TooLarge)));
     let loss = crate::Cancelled::DrainExpired;
     upload.lose(&Halt::Over(loss));
     drop(upload);
     assert!(weak.upgrade().is_none());
     assert!(reports.claim_refusal());
-    assert!(matches!(reports.untold(), Some(BodyError::TooLarge)));
+    assert!(matches!(
+        reports.untold(),
+        Some(BodyError::Receive(crate::ReceiveError::TooLarge))
+    ));
     assert!(!reports.claim_refusal());
     assert!(reports.untold().is_none());
     drop(reader);

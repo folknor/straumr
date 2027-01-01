@@ -62,6 +62,7 @@ straumr-proxy = { version = "=0.0.2", path = "crates/straumr-proxy", default-fea
 straumr-server = { version = "=0.0.2", path = "crates/straumr-server", default-features = false }
 straumr-sftp = { version = "=0.0.2", path = "crates/straumr-sftp", default-features = false }
 # Not published, so without a version: cargo then leaves it out of the packages.
+straumr-test-crypto = { path = "crates/straumr-test-crypto" }
 straumr-test-support = { path = "crates/straumr-test-support" }
 # The same without its defaults, for straumr-bench: a member cannot turn off the
 # defaults of what it inherits.

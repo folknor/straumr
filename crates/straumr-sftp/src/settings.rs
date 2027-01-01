@@ -6,7 +6,6 @@ pub use invalid::{InvalidConfig, RequiredBy, Setting, SettingFault};
 use std::sync::Arc;
 use std::time::Duration;
 
-use straumr_base::entropy::{EntropySource, OsRng};
 use straumr_base::time::Clock;
 
 use crate::limits::{self, MAX_TIMEOUT};
@@ -143,8 +142,8 @@ pub struct SessionOptions {
     /// those polls even while the session clock advances.
     pub clock: Option<Arc<dyn Clock>>,
     /// Where the random part of a temporary name comes from, for an atomic upload.
-    /// Defaults to the system's [`OsRng`].
-    pub entropy: Arc<dyn EntropySource>,
+    /// Defaults to the system's [`straumr_base::entropy::OsRng`].
+    pub entropy: straumr_base::entropy::SharedEntropy,
     /// Time allowed from the call until the session can be used. It covers
     /// the network connection, the key exchange and the login. Starting the
     /// process counts too but cannot be interrupted. Must be positive and at
@@ -201,7 +200,7 @@ impl Default for SessionOptions {
     fn default() -> Self {
         Self {
             clock: None,
-            entropy: Arc::new(OsRng),
+            entropy: straumr_base::entropy::SharedEntropy::default(),
             connect_timeout: SessionTimeout(limits::CONNECT),
             idle_timeout: SessionTimeout(limits::IDLE),
             shutdown_timeout: SessionTimeout(limits::SHUTDOWN),

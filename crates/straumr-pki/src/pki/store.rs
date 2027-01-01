@@ -5,7 +5,7 @@ use super::error::StoreError;
 use super::keys::IssuerKey;
 use super::origin::Origin;
 use crate::CertSha256;
-use crate::pki::profile::CaRole;
+use crate::pki::profile::CertRole;
 use crate::x509::cert::{CaConstraints, CertificateRef};
 use crate::x509::{KeyUsage, NameConstraints};
 use alloc::collections::BTreeMap;
@@ -136,7 +136,7 @@ impl TrustAnchor {
         let CertificateRef {
             fields: cert, key, ..
         } = parsed;
-        CaRole::Anchor
+        CertRole::Anchor
             .check_critical_extensions(&cert)
             .map_err(StoreError::UnsupportedCritical)?;
         Ok(Self {
@@ -146,7 +146,7 @@ impl TrustAnchor {
             spki_der: cert.spki_der().owned(),
             cert_sha256,
             authority: match (
-                CaRole::Anchor.permits(cert.constraints.status, cert.usage),
+                CertRole::Anchor.permits(cert.constraints.status, cert.usage),
                 cert.self_issued(),
             ) {
                 (true, true) => Authority::IssuerAndPin,
@@ -383,7 +383,7 @@ mod tests {
             extension::{basic_constraints, key_usage, name_constraints, subject_alt_name},
         };
         use crate::{CertificatePolicy, NameForm, ReferenceName};
-        let key = |seed| crate::test_util::p384_key(seed);
+        let key = |seed| straumr_test_crypto::p384_key(seed);
         let (ca, middle, leaf) = (key(b"ca"), key(b"middle"), key(b"leaf"));
         let (ca, middle) = (CertSigner::Ecdsa(&ca), CertSigner::Ecdsa(&middle));
         let leaf_key = CertSigner::Ecdsa(&leaf).public_key();
@@ -518,7 +518,7 @@ mod tests {
     fn a_root_is_read_once() {
         use crate::x509::cert::STRICT_READS;
         use crate::x509::{CertSigner, DistinguishedName};
-        let key = crate::test_util::p384_key(b"root");
+        let key = straumr_test_crypto::p384_key(b"root");
         let root = |serial| {
             let name = DistinguishedName::common_name("root");
             let valid = crate::test_dates::validity();

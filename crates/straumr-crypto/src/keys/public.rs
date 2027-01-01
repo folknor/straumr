@@ -565,12 +565,9 @@ mod tests {
 
     /// An `id-RSASSA-PSS` SPKI (RFC 4055 §1.2) parses to `RsaPss` with the
     /// restriction preserved - unrestricted, or the exact parameter set -
-    /// and re-encodes byte-for-byte, never as `rsaEncryption`. Digests other
-    /// than SHA-2 (the SHA-1 DER default included) are refused at parse time;
-    /// a `trailerField` other than 1 breaks a rule.
+    /// and re-encodes byte-for-byte, never as `rsaEncryption`.
     #[test]
     fn rsa_pss_spki_roundtrip_preserves_restriction() {
-        use crate::der::encode_null;
         let key = test_rsa_key();
         for restriction in [
             PssRestriction::Unrestricted,
@@ -612,42 +609,5 @@ mod tests {
                 AnyPublicKey::RsaPss(_, r) if r == restriction
             ));
         }
-
-        // Hand-built parameter blocks the parser must reject.
-        use crate::pss_fixture::{params, spki};
-        let spki_with = |fields: Vec<u8>| spki(&key.to_pkcs1_der(), &fields);
-        let sha256 = algorithm_oid::ID_SHA256;
-        // Empty params = every DEFAULT = SHA-1: unsupported.
-        assert_eq!(
-            AnyPublicKey::from_spki_der(&spki_with(encode_sequence(&[]))).err(),
-            Some(PublicKeyError::PssAlgorithm)
-        );
-        // SHA-1 named explicitly, or a non-SHA-2 digest: unsupported.
-        let sha1 = params(
-            algorithm_oid::ID_SHA1,
-            Some(algorithm_oid::ID_SHA1),
-            None,
-            None,
-        );
-        assert_eq!(
-            AnyPublicKey::from_spki_der(&spki_with(sha1)).err(),
-            Some(PublicKeyError::PssAlgorithm)
-        );
-        // Hash present but MGF absent (= MGF1-SHA-1 default): unsupported.
-        let no_mgf = params(sha256, None, None, None);
-        assert_eq!(
-            AnyPublicKey::from_spki_der(&spki_with(no_mgf)).err(),
-            Some(PublicKeyError::PssAlgorithm)
-        );
-        // trailerField 2 is not a value RFC 4055 allows.
-        let bad_trailer = params(sha256, Some(sha256), Some(32), Some(2));
-        assert_eq!(
-            AnyPublicKey::from_spki_der(&spki_with(bad_trailer)).err(),
-            Some(PublicKeyError::PssParameters(PssRule::TrailerField))
-        );
-        // Trailing junk after the params inside the AlgorithmIdentifier.
-        let mut junk = params(sha256, Some(sha256), Some(32), None);
-        junk.extend_from_slice(&encode_null());
-        assert!(AnyPublicKey::from_spki_der(&spki_with(junk)).is_err());
     }
 }

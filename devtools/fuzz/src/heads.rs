@@ -324,21 +324,47 @@ fn assert_whole(head: &OwnedRequestHead) {
     assert_eq!(&again, head);
 }
 
+prefix!(Build {
+    flags,
+    line,
+    head,
+    count,
+    field,
+    total,
+    high,
+    low
+});
+
 /// A request and a response with the same fields, under limits that the first bytes set.
 fn built_head(data: &[u8], marks: &mut Marks) {
-    let Some((setup, data)) = reference_input(data).split_first_chunk::<8>() else {
+    let Some((setup, data)) = Build::read(reference_input(data)) else {
         return;
     };
-    let [flags, line, head, count, field, total, high, low] = setup.map(usize::from);
+    let Build {
+        flags,
+        line,
+        head,
+        count,
+        field,
+        total,
+        high,
+        low,
+    } = setup;
     let limits = if flags & 1 == 0 {
         Limits::new()
     } else {
         Limits::new()
-            .try_with_max_start_line(straumr_http_core::ByteCount(16 + line))
-            .and_then(|l| l.try_with_max_header_bytes(straumr_http_core::ByteCount(2 + head)))
-            .and_then(|l| l.try_with_max_headers(straumr_http_core::FieldCount(count)))
-            .and_then(|l| l.try_with_max_field_line(straumr_http_core::ByteCount(4 + field)))
-            .and_then(|l| l.try_with_max_head_bytes(straumr_http_core::ByteCount(16 + total)))
+            .try_with_max_start_line(straumr_http_core::ByteCount(16 + usize::from(line)))
+            .and_then(|l| {
+                l.try_with_max_header_bytes(straumr_http_core::ByteCount(2 + usize::from(head)))
+            })
+            .and_then(|l| l.try_with_max_headers(straumr_http_core::FieldCount(usize::from(count))))
+            .and_then(|l| {
+                l.try_with_max_field_line(straumr_http_core::ByteCount(4 + usize::from(field)))
+            })
+            .and_then(|l| {
+                l.try_with_max_head_bytes(straumr_http_core::ByteCount(16 + usize::from(total)))
+            })
             .expect("budgets in range")
     };
     let (line, rest) = cut(data, RECORD);
@@ -377,7 +403,7 @@ fn built_head(data: &[u8], marks: &mut Marks) {
     }
 
     let method = method.unwrap_or(Method::GET);
-    let code = u16::try_from(100 + (high * 256 + low) % 500).expect("under 600");
+    let code = 100 + u16::from_be_bytes([high, low]) % 500;
     let status = Status::new(code).expect("from 100 to 599");
     let parts = Parts {
         start: format!("HTTP/1.1 {code} "),
@@ -424,16 +450,19 @@ fn built_head(data: &[u8], marks: &mut Marks) {
 /// Changes the limits and whole fields, since few changes to single bytes leave a list of them
 /// that a head can be built of.
 fn mutate_parts(input: &mut Vec<u8>, other: &[u8], rng: &mut Rng) {
-    if input.len() < 8 {
-        input.resize(8, 0);
+    if input.len() < Build::LEN {
+        input.resize(Build::LEN, 0);
     }
-    let mut setup = input[..8].to_vec();
-    let mut records: Vec<Vec<u8>> = (input[8..].split(|&b| b == RECORD))
+    let mut setup = input[..Build::LEN].to_vec();
+    let mut records: Vec<Vec<u8>> = (input[Build::LEN..].split(|&b| b == RECORD))
         .map(<[u8]>::to_vec)
         .collect();
-    let others: Vec<&[u8]> = (other.get(8..).unwrap_or_default().split(|&b| b == RECORD))
-        .skip(1)
-        .collect();
+    let others: Vec<&[u8]> = (other
+        .get(Build::LEN..)
+        .unwrap_or_default()
+        .split(|&b| b == RECORD))
+    .skip(1)
+    .collect();
     let words: Vec<&[u8]> = (PART_WORDS.iter())
         .filter_map(|word| word.strip_prefix(&[RECORD]))
         .filter(|word| !word.is_empty())
@@ -443,9 +472,9 @@ fn mutate_parts(input: &mut Vec<u8>, other: &[u8], rng: &mut Rng) {
         let new = 1 + rng.below(records.len());
         let old = rng.below(records.len());
         match rng.below(6) {
-            0 => setup[rng.below(8)] = rng.byte(),
+            0 => setup[rng.below(Build::LEN)] = rng.byte(),
             1 => {
-                let at = rng.below(8);
+                let at = rng.below(Build::LEN);
                 setup[at] = setup[at].wrapping_add(1).wrapping_sub(2 * (rng.byte() & 1));
             }
             2 if old > 0 => drop(records.remove(old)),
@@ -770,10 +799,7 @@ impl Call<'_> {
 /// parsers give for the bytes that are there, and once it has read them the scanner is no
 /// other than a new one that was given the same.
 fn upgrade_scan(data: &[u8], marks: &mut Marks) {
-    let Some((&steps, data)) = reference_input(data).split_first() else {
-        return;
-    };
-    let (script, buffers) = data.split_at(data.len().min(usize::from(steps % 32) * 3));
+    let (script, buffers) = scan_parts(reference_input(data));
     let buffers: Vec<&[u8]> = buffers.split(|&b| b == GROUP).collect();
 
     let mut scan = UpgradeHeadScan::default();
@@ -783,7 +809,6 @@ fn upgrade_scan(data: &[u8], marks: &mut Marks) {
     // Whether the scanner has had a longer buffer, a call without room, and one that refused
     // what a complete head says, since it was new.
     let (mut shorter, mut narrow, mut misread) = (false, false, false);
-    let (script, _) = script.as_chunks();
     for &[action, end, room] in script {
         if action & 0x10 != 0 {
             (scan, known, last) = (UpgradeHeadScan::default(), Known::default(), b"");
@@ -859,13 +884,6 @@ fn upgrade_scan(data: &[u8], marks: &mut Marks) {
 /// Changes a script call by call and a buffer byte by byte, so that neither becomes a part of
 /// the other. Many of the places are at the end of a line, or a byte beside it.
 fn mutate_scan(input: &mut Vec<u8>, other: &[u8], rng: &mut Rng) {
-    fn parts(input: &[u8]) -> (Vec<[u8; 3]>, &[u8]) {
-        let Some((&steps, data)) = input.split_first() else {
-            return (Vec::new(), &[]);
-        };
-        let (steps, buffers) = data.split_at(data.len().min(usize::from(steps % 32) * 3));
-        (steps.as_chunks().0.to_vec(), buffers)
-    }
     /// Near the end of a line of the buffer that the last of `calls` is about.
     fn near(calls: &[[u8; 3]], buffers: &[u8], rng: &mut Rng) -> u8 {
         let which = calls.iter().filter(|call| call[0] & 8 != 0).count();
@@ -878,9 +896,10 @@ fn mutate_scan(input: &mut Vec<u8>, other: &[u8], rng: &mut Rng) {
         let place = end.saturating_sub(1).div_ceil(place(1, buffer.len()));
         u8::try_from(place).unwrap_or(254).min(254)
     }
-    let (mut steps, buffers) = parts(input);
+    let (steps, buffers) = scan_parts(input);
+    let mut steps = steps.to_vec();
     let mut buffers = buffers.to_vec();
-    let (other_steps, other_buffers) = parts(other);
+    let (other_steps, other_buffers) = scan_parts(other);
     for _ in 0..1 + rng.below(4) {
         let new = rng.below(steps.len() + 1);
         let old = rng.below(steps.len());
@@ -902,9 +921,8 @@ fn mutate_scan(input: &mut Vec<u8>, other: &[u8], rng: &mut Rng) {
             _ => edit(&mut buffers, other_buffers, SCAN_WORDS, rng),
         }
     }
-    steps.truncate(31);
-    let count = u8::try_from(steps.len()).expect("at most 31");
-    *input = [&[count][..], steps.as_flattened(), &buffers].concat();
+    steps.truncate(SCAN_LIMIT - 1);
+    *input = scan_bytes(&steps, &buffers);
 }
 
 const PART_WORDS: &[&[u8]] = &[
@@ -984,14 +1002,29 @@ fn built_heads() -> Vec<Seed> {
     let parts = b"POST\x1f/up?q\x1eHost\x1fa.example\x1eX-A\x1f\x1ex-a\x1ftwo \xc3\xa9words\x1eContent-Length\x1f3";
     let long = [&parts[..], b"\x1ex-b\x1f4"].concat();
     // A first line of 21 bytes and 63 behind it, with four fields of up to 19.
-    let exact = [1, 5, 61, 4, 15, 68, 0, 100];
-    let one_less = [1, 5, 61, 4, 15, 67, 0, 100];
-    // The fourth field goes over it, in the request and in the response.
-    let no_more = [1, 5, 255, 9, 255, 59, 0, 100];
-    let seed = |name, setup: &[u8; 8], parts: &[u8], reaches| {
-        Seed::new(name, [&setup[..], parts].concat(), reaches)
+    let default = Build {
+        low: 100,
+        ..Build::default()
     };
-    let default = [0, 0, 0, 0, 0, 0, 0, 100];
+    let exact = Build {
+        flags: 1,
+        line: 5,
+        head: 61,
+        count: 4,
+        field: 15,
+        total: 68,
+        ..default
+    };
+    let one_less = Build { total: 67, ..exact };
+    let no_more = Build {
+        head: 255,
+        count: 9,
+        field: 255,
+        total: 59,
+        ..exact
+    };
+    let seed =
+        |name, setup: &Build, parts: &[u8], reaches| Seed::new(name, setup.with(parts), reaches);
     let both = &["request", "response"];
     vec![
         seed("default limits", &default, parts, both),
@@ -1029,13 +1062,20 @@ fn built_heads() -> Vec<Seed> {
         ),
         seed(
             "a 304",
-            &[0, 0, 0, 0, 0, 0, 0, 204],
+            &Build {
+                low: 204,
+                ..default
+            },
             b"GET\x1f/\x1ehost\x1fa\x1etransfer-encoding\x1fchunked",
             both,
         ),
         seed(
             "a response of 17 bytes",
-            &[1, 0, 0, 0, 0, 1, 0, 100],
+            &Build {
+                flags: 1,
+                total: 1,
+                ..default
+            },
             b"",
             &["response"],
         ),
@@ -1081,9 +1121,39 @@ fn changed_heads() -> Vec<Seed> {
     ]
 }
 
+const SCAN_LIMIT: usize = 32;
+fn scan_parts(input: &[u8]) -> (&[[u8; 3]], &[u8]) {
+    let Some((&count, data)) = input.split_first() else {
+        return (&[], &[]);
+    };
+    let (steps, rest) = data.split_at(data.len().min(usize::from(count) % SCAN_LIMIT * 3));
+    (steps.as_chunks().0, rest)
+}
+fn scan_bytes(steps: &[[u8; 3]], buffers: &[u8]) -> Vec<u8> {
+    assert!(steps.len() < SCAN_LIMIT);
+    let count = u8::try_from(steps.len()).unwrap();
+    [&[count][..], steps.as_flattened(), buffers].concat()
+}
 fn script(steps: &[[u8; 3]], buffers: &[&[u8]]) -> Vec<u8> {
-    let count = u8::try_from(steps.len()).expect("a short script");
-    [&[count][..], steps.as_flattened(), &buffers.join(&GROUP)].concat()
+    scan_bytes(steps, &buffers.join(&GROUP))
+}
+
+#[test]
+fn head_prefixes() {
+    let h = Build {
+        flags: 1,
+        line: 2,
+        head: 3,
+        count: 4,
+        field: 5,
+        total: 6,
+        high: 7,
+        low: 8,
+    };
+    assert_eq!(h.with(&[]), [1, 2, 3, 4, 5, 6, 7, 8]);
+    assert!(Build::read(&[0; 7]).is_none());
+    assert_eq!(scan_parts(&[33, 2, 3, 4, 5]), (&[[2, 3, 4]][..], &[5][..]));
+    assert_eq!(scan_parts(&[2, 2, 3, 4, 5]), (&[[2, 3, 4]][..], &[][..]));
 }
 
 fn upgrade_scans() -> Vec<Seed> {

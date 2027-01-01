@@ -10,7 +10,7 @@ use crate::tls::{ClientAuthMode, Identity, RootCertStore, SigningKey};
 /// The first hello moves into TLS 1.2 as it was sent, and nothing of it is made again.
 #[test]
 fn downgrade_moves_the_original_transcript_and_wire_offer_once() {
-    let mut rng = crate::test_util::drbg(b"handoff", b"nonce");
+    let mut rng = straumr_test_crypto::drbg(b"handoff", b"nonce");
     let versions = [ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_2];
     let target = client_offering(&versions, RootCertStore::new());
     let target = target.build().unwrap();

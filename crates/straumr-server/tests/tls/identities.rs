@@ -22,7 +22,7 @@ fn a_local_signer_serves_every_listener() {
     let config = ServerConfig::builder(ServerPolicy::public(), own)
         .build()
         .unwrap();
-    for kind in ALL {
+    for &kind in Kind::ALL {
         let server = start(kind, Acceptor::with_config(&config).unwrap(), BEYOND, 8);
         let out = ask(&mut connect(server.addr, trust(&id)).unwrap());
         assert!(out.ends_with(&format!("{TLSv1_3:?}")), "{kind:?}: {out}");
@@ -159,7 +159,7 @@ fn device(
 
 #[test]
 fn a_device_signs_on_every_listener() {
-    for kind in ALL {
+    for &kind in Kind::ALL {
         for descriptor in [false, true] {
             let (acceptor, id, heard) = with_device(true, descriptor);
             let server = start(kind, acceptor, BEYOND, 8);
@@ -188,7 +188,7 @@ fn a_device_that_does_not_sign_holds_no_listener() {
         Time,
         Stop,
     }
-    for kind in ALL {
+    for &kind in Kind::ALL {
         for descriptor in [false, true] {
             for over in [Over::Fin, Over::Alert, Over::Time, Over::Stop] {
                 let (acceptor, id, heard) = with_device(false, descriptor);
@@ -238,7 +238,7 @@ fn a_device_that_does_not_sign_holds_no_listener() {
 
 #[test]
 fn swap_affects_only_later_handshakes() {
-    for kind in ALL {
+    for &kind in Kind::ALL {
         let (old, new) = (identity(), identity());
         let acceptor = Acceptor::new(old.clone()).unwrap();
         let server = start(kind, acceptor.clone(), BEYOND, 8);
@@ -266,7 +266,7 @@ fn signed_once(heard: &mpsc::Receiver<DeviceEvent>) {
 /// From a key in memory to one in a device, and to another device.
 #[test]
 fn a_device_takes_over_while_the_server_runs() {
-    for kind in ALL {
+    for &kind in Kind::ALL {
         let mut old = identity();
         let acceptor = Acceptor::new(old.clone()).unwrap();
         let server = start(kind, acceptor.clone(), BEYOND, 8);
@@ -294,7 +294,7 @@ fn a_staple_is_renewed_under_the_same_device() {
     use straumr_pki::x509::{CertSigner, Time};
     // Nobody here checks who has signed the response.
     let key = EcdsaPrivateKey::try_generate(CurveId::P384, &mut OsRng).unwrap();
-    for kind in ALL {
+    for &kind in Kind::ALL {
         let (acceptor, id, heard) = with_device(true, false);
         let server = start(kind, acceptor.clone(), BEYOND, 8);
         let stapled = || {
@@ -404,7 +404,7 @@ fn new_crls_count_for_clients_that_come_later() {
         store.add(crl.sign().unwrap()).unwrap();
         store
     };
-    for kind in ALL {
+    for &kind in Kind::ALL {
         let id = identity();
         let config = ServerConfig::builder(ServerPolicy::public(), id.clone())
             .client_auth(

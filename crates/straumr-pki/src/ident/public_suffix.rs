@@ -22,12 +22,33 @@ mod list;
 
 use crate::ident::DnsName;
 
+/// How the suffix was determined. The implicit single-label rule can
+/// apply either after an unsuccessful lookup or in a build without data.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RegistrySuffix<'a> {
+    /// An ICANN rule matched, including a wildcard or its exception.
+    Listed(&'a str),
+    /// The list was searched and no rule matched.
+    Unlisted(&'a str),
+    /// No list was compiled into this build.
+    NoList(&'a str),
+}
+
+impl<'a> RegistrySuffix<'a> {
+    /// The suffix in normalized DNS form.
+    pub fn as_str(self) -> &'a str {
+        match self {
+            Self::Listed(s) | Self::Unlisted(s) | Self::NoList(s) => s,
+        }
+    }
+}
+
 /// The registry-controlled suffix of this DNS name under the ICANN rules.
 /// For example, both city.kawasaki.jp and its children have the suffix
 /// kawasaki.jp. Private rules are excluded. Without the public-suffix
 /// feature only the final label is known.
 #[must_use]
-pub fn registry_suffix(name: &DnsName) -> &str {
+pub fn registry_suffix(name: &DnsName) -> RegistrySuffix<'_> {
     let mut candidate = name.as_str();
     #[cfg(feature = "public-suffix")]
     let mut longest = None;
@@ -36,7 +57,7 @@ pub fn registry_suffix(name: &DnsName) -> &str {
         {
             let found = |table: &[&str], key: &str| table.binary_search(&key).is_ok();
             if found(list::EXCEPTION, candidate) {
-                return parent;
+                return RegistrySuffix::Listed(parent);
             }
             if longest.is_none() && (found(list::EXACT, candidate) || found(list::WILDCARD, parent))
             {
@@ -46,10 +67,17 @@ pub fn registry_suffix(name: &DnsName) -> &str {
         candidate = parent;
     }
     #[cfg(feature = "public-suffix")]
-    if let Some(suffix) = longest {
-        return suffix;
+    {
+        if let Some(suffix) = longest {
+            return RegistrySuffix::Listed(suffix);
+        }
+        if list::EXACT.binary_search(&candidate).is_ok() {
+            return RegistrySuffix::Listed(candidate);
+        }
+        RegistrySuffix::Unlisted(candidate)
     }
-    candidate
+    #[cfg(not(feature = "public-suffix"))]
+    RegistrySuffix::NoList(candidate)
 }
 
 #[cfg(test)]
@@ -66,7 +94,7 @@ mod tests {
 
     fn is_public_suffix(input: &str) -> bool {
         let name = dns(input);
-        registry_suffix(&name) == name.as_str()
+        registry_suffix(&name).as_str() == name.as_str()
     }
 
     #[cfg(feature = "public-suffix")]
@@ -125,6 +153,10 @@ mod tests {
     #[cfg(not(feature = "public-suffix"))]
     #[test]
     fn implicit_rule_only_without_the_list() {
+        assert!(matches!(
+            registry_suffix(&dns("example.com")),
+            RegistrySuffix::NoList("com")
+        ));
         for suffix in ["com", "uk", "intranet", "xn--p1ai"] {
             assert!(is_public_suffix(suffix), "{suffix}");
         }
@@ -136,8 +168,22 @@ mod tests {
     #[cfg(feature = "public-suffix")]
     #[test]
     fn psl_algorithm() {
-        assert_eq!(registry_suffix(&dns("PC.City.Kawasaki.JP.")), "kawasaki.jp");
-        assert_eq!(registry_suffix(&dns("example.公司.cn")), "xn--55qx5d.cn");
+        assert!(matches!(
+            registry_suffix(&dns("example.com")),
+            RegistrySuffix::Listed("com")
+        ));
+        assert!(matches!(
+            registry_suffix(&dns("corp.intranet")),
+            RegistrySuffix::Unlisted("intranet")
+        ));
+        assert_eq!(
+            registry_suffix(&dns("PC.City.Kawasaki.JP.")).as_str(),
+            "kawasaki.jp"
+        );
+        assert_eq!(
+            registry_suffix(&dns("example.公司.cn")).as_str(),
+            "xn--55qx5d.cn"
+        );
         for suffix in [
             "com",
             "uk",

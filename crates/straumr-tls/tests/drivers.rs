@@ -204,6 +204,9 @@ fn drivers_refuse_plain_text() {
     );
 }
 
+#[cfg(feature = "tokio")]
+#[path = "drivers/abandoned_checks.rs"]
+mod abandoned_checks;
 #[path = "drivers/certificates.rs"]
 mod certificates;
 #[cfg(feature = "ureq")]

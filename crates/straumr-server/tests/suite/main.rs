@@ -11,12 +11,14 @@ mod bind;
 ))]
 #[path = "../support/dial.rs"]
 mod dial;
+#[path = "../support/drivers.rs"]
+pub mod drivers;
 #[path = "../support/mod.rs"]
 mod support;
 
-mod blocking;
 mod callback;
-mod cancellation;
+mod callback_cancellation;
+mod callback_server;
 mod concurrency;
 mod disconnect;
 mod extract;

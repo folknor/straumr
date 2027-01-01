@@ -166,7 +166,7 @@ fn the_limit_that_is_kept_is_the_one_that_was_sent() {
     use super::{ClientConnection, ClientConnection12};
     use crate::tls::connection::tests::fixtures::{V12, V13, client_offering};
     use crate::tls::{RootCertStore, config::compile::CompiledClient};
-    let mut rng = crate::test_util::drbg(b"limits", b"nonce");
+    let mut rng = straumr_test_crypto::drbg(b"limits", b"nonce");
     let limits = [64, 512, 16384, 16385].map(|n| RecordSizeLimit::new(n).unwrap());
     for versions in [&[V12][..], &[V13], &[V13, V12]] {
         for limit in [None].into_iter().chain(limits.map(Some)) {

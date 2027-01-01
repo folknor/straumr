@@ -331,7 +331,7 @@ fn h2_head_budget_expires_before_a_late_completion_is_dispatched() {
     conn.input.extend(&[last]);
     conn.turn(&mut link, &mut cx);
     assert!(!conn.served);
-    assert!(conn.last.is_some());
+    assert!(!conn.ending.open());
 }
 
 #[test]
@@ -393,7 +393,7 @@ fn h2_a_late_head_leaves_the_last_reply_its_time() {
 
     let now = later(cfg.exchange.head_timeouts.head.expect("finite test budget"));
     conn.head_timeout(&mut link, &mut Context::from_waker(Waker::noop()), now);
-    assert!(conn.last.is_none());
+    assert!(conn.ending.open());
     assert!(matches!(settle(&mut conn, &mut link), Turn::Wait(_)));
     let end = Deadline::after(now, cfg.transport.linger_timeout);
     assert_eq!(conn.farewell, Some(end));
@@ -432,7 +432,6 @@ fn h2_a_late_head_lets_an_open_request_finish() {
         let (info, threads) = (ContextInfo::default(), Threads::shared());
         let cfg = clocked();
         let mut conn = conn(&app, cfg.clone(), &info, &threads, hand::now());
-        let mut cx = Context::from_waker(Waker::noop());
         let mut client = ClientConn::new(crate::h2::conn::Config::default());
         let first = client
             .send_request(&parts(Method::GET), AfterHeaders::End)
@@ -443,33 +442,32 @@ fn h2_a_late_head_lets_an_open_request_finish() {
         let mut input = client.output().to_vec();
         client.consume_output(client.output().len()).unwrap();
         let last = input.pop().unwrap();
-        conn.input = input.into();
-        let mut link = Quiet(crate::streaming::drive::memory_link(), Vec::new());
-        let mut turn = |conn: &mut Conn<'_>| conn.poll(&mut link, &mut cx, Conn::turn);
-        assert!(turn(&mut conn).is_pending());
+        let mut link = Script::open();
+        link.give(input);
+        assert!(run(&mut conn, &mut link).is_pending());
 
         later(cfg.exchange.head_timeouts.head.expect("finite test budget"));
-        assert!(turn(&mut conn).is_pending());
-        assert!(conn.draining && conn.last.is_none() && conn.farewell.is_none());
+        assert!(run(&mut conn, &mut link).is_pending());
+        assert!(conn.draining && conn.ending.open() && conn.farewell.is_none());
         // Nothing more has a time while the request is open.
         later(cfg.exchange.head_timeouts.head.expect("finite test budget") * 2);
         if !stays {
-            conn.input.extend(&[last]);
+            link.give([last]);
         }
-        assert!(turn(&mut conn).is_pending());
+        assert!(run(&mut conn, &mut link).is_pending());
         assert!(conn.farewell.is_none());
         answer.try_send(()).unwrap();
-        assert!(turn(&mut conn).is_pending());
+        assert!(run(&mut conn, &mut link).is_pending());
         let end = Deadline::after(hand::now(), cfg.transport.linger_timeout);
         assert_eq!(conn.farewell, Some(end));
         assert!(!conn.has_requests());
         later(cfg.transport.linger_timeout.expect("finite test budget"));
         assert!(matches!(
-            turn(&mut conn),
+            run(&mut conn, &mut link),
             Poll::Ready(Over { result: Ok(()), .. })
         ));
 
-        let mut rest = &link.1[..];
+        let mut rest = &link.wrote[..];
         let (mut replied, mut refused) = (false, false);
         while !rest.is_empty() {
             rest = &rest[client.feed(rest)..];

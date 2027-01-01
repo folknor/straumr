@@ -326,7 +326,7 @@ fn nc_non_ascii_mail_host_cannot_escape_excluded_subtree() {
     use straumr_crypto::der::{encode_bit_string, encode_sequence, tag::UTF8_STRING};
     use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
     // The key of the intermediate, the second that `build_nc_chain` draws.
-    let mut rng = crate::test_util::drbg(b"nc-forms", b"n");
+    let mut rng = straumr_test_crypto::drbg(b"nc-forms", b"n");
     let mut draw = || EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
     let (_, int_key) = (draw(), draw());
     let signer = CertSigner::Ecdsa(&int_key);
