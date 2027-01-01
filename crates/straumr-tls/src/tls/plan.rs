@@ -6,12 +6,15 @@
 //! suites beside it. RSA sizes cannot be said in any version, nor the curve of a
 //! client's key in TLS 1.2. Those are checked on the real key and nowhere else.
 
-use super::codec::SignatureScheme;
-use super::config::{ConfigError, Versions};
-use super::crypto::{SigKind, SuiteParams, default_suites};
-use super::groups::{self, NamedGroup};
+use super::config::ConfigError;
+use super::crypto::{SuiteParams, default_suites};
+use super::groups::NamedGroup;
+use super::policy::groups;
 use super::{ProtocolVersion, SupportedCipherSuite};
-use crate::signature_registry::{SCHEMES, SignaturePolicy, Use, find_by_tls_scheme, operations};
+use crate::signature_registry::{
+    SCHEMES, SigKind, SignaturePolicy, SignatureScheme, Use, find_by_tls_scheme, operations,
+};
+use crate::version::Versions;
 use alloc::vec::Vec;
 use straumr_crypto::ec::CurveId;
 use straumr_pki::IssuerPolicy;
@@ -326,7 +329,7 @@ mod tests {
     const P384: u16 = 0x0503;
     const PSS: [u16; 6] = [0x0804, 0x0805, 0x0806, 0x0809, 0x080a, 0x080b];
     const PKCS1: [u16; 2] = [0x0401, 0x0501];
-    const PUBLIC: &[NamedGroup] = &NamedGroup::CLIENT;
+    const PUBLIC: &[NamedGroup] = &groups::CLIENT;
 
     /// PUBLIC without P-256 for authentication.
     fn no_p256() -> SignaturePolicy {
@@ -375,7 +378,7 @@ mod tests {
         ] {
             let wanted = Wanted {
                 versions,
-                groups: &NamedGroup::CLIENT,
+                groups: &groups::CLIENT,
                 suites: None,
                 signatures: &SignaturePolicy::modern(),
                 issuers: &IssuerPolicy::accept_p256(),
@@ -696,10 +699,10 @@ mod tests {
         };
         let plan = Offer::new(&wanted, None).unwrap();
         assert_eq!(plan.signature_schemes, [SignatureScheme::numbered(P256)]);
-        assert!(certificate_schemes(&plan.advice).is_none());
+        assert!(certificate_schemes(plan.advice.list()).is_none());
         let request = Request13::new(&only, &refuse);
-        assert!(certificate_schemes(&request.certificate_schemes).is_none());
-        assert!(certificate_schemes(&Advice::new(plan.signature_schemes)).is_some());
+        assert!(certificate_schemes(request.certificate_schemes.list()).is_none());
+        assert!(certificate_schemes(Advice::new(plan.signature_schemes).list()).is_some());
     }
 
     /// Advice about authorities follows the rule for them, as far as one list can.

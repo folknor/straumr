@@ -10,11 +10,12 @@
 //! Two records can then have the same key and number. That is for keys that only tests have,
 //! and says nothing about the nonces of the engines.
 use super::pair::{Endpoint, obey};
+use crate::tls::codec::Randoms;
 use crate::tls::codec::{self, hs_type};
+use crate::tls::crypto::MasterSecret;
 use crate::tls::crypto::aead12::{RecordCrypter12, Slot};
-use crate::tls::crypto::prf::{Randoms, finished_verify_data};
+use crate::tls::crypto::prf::finished_verify_data;
 use crate::tls::crypto::{RecordCrypter, TrafficSecret, TranscriptHash};
-use crate::tls::secret::MasterSecret;
 use crate::tls::{
     ClientTargetBuilder, Connection, ContentType, Error, KeyLog, KeyLogRecord, ProtocolVersion,
     Role, ServerConfigBuilder, Step,

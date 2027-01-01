@@ -13,20 +13,23 @@
 //! a client's `session_ticket` extension is ignored, and its session id is
 //! never echoed.
 
-use super::common::ServerSetup;
 use super::completion::{Established, PeerFinished};
-use super::engine::Input;
-use super::engine::{Cx, Engine, Progress, Received, Side, Step, send};
+use super::engine::{Cx, Engine, Progress, Side, Step};
+use super::input::{Branch, Input, Received};
 use super::keys12::{Hello12, Keys12};
 use super::peer::{CertificateRequested, ClientAnswer, ClientIdentity, Demand, JudgedClient};
 use super::record12::Records12;
+use super::records::send;
+use super::selection::{choose_suite, select_alpn};
+use super::setup::ServerSetup;
+use crate::signature_registry::SignatureScheme;
 use crate::tls::codec::extension as ext;
 use crate::tls::codec::handshake12::{
     CertificateRequest12, ClientKeyExchange, ServerHelloDone, ServerKeyExchange, signed_message,
 };
 use crate::tls::codec::offer::{DecodedHello, OfferedHello};
 use crate::tls::codec::{
-    CertificateFormat, CertificateList, ExtensionType, ServerHello, ServerRandom, SignatureScheme,
+    CertificateFormat, CertificateList, ExtensionType, ServerHello, ServerRandom,
 };
 use crate::tls::config::AlpnList;
 use crate::tls::crypto::aead12::RecordCrypter12;
@@ -181,7 +184,7 @@ impl<R: CryptoRng> Side for Server12<R> {
         cx: &mut Cx<'_, Self>,
         state: ServerState12,
         message: Received<'_>,
-        _: super::engine::Branch,
+        _: Branch,
     ) -> Step<Self> {
         match state {
             ServerState12::ClientHello(alpn, offer) => on_client_hello(cx, &alpn, &offer, message),
@@ -256,7 +259,7 @@ fn on_client_hello<R: CryptoRng>(
     let formats = fields.point_formats()?;
 
     cx.observed.server_name = fields.server_name()?;
-    let alpn = super::common::select_alpn(
+    let alpn = select_alpn(
         fields.alpn()?.as_deref(),
         protocols,
         ProtocolVersion::TLSv1_2,
@@ -315,8 +318,7 @@ fn on_client_hello<R: CryptoRng>(
     let group = ours
         .find(|g| groups.accepts(*g))
         .ok_or(Error::NothingInCommon(Mismatch::Group))?;
-    let suite = ch
-        .choose_suite(&config.cipher_suites, common.suite_order())
+    let suite = choose_suite(ch, &config.cipher_suites, common.suite_order())
         .ok_or(Error::NothingInCommon(Mismatch::CipherSuite))?;
 
     // Pin the transcript hash now that we know the suite.
@@ -399,7 +401,7 @@ impl ServerConfig12 {
         &self,
         hello: &Hello12,
         wants: &Wanted12,
-        alpn: Option<&crate::tls::config::AlpnName>,
+        alpn: Option<&ext::AlpnName>,
     ) -> Vec<u8> {
         let mut extensions: Vec<(ExtensionType, Vec<u8>)> = Vec::new();
         if wants.renegotiation {

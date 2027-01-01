@@ -7,28 +7,25 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+pub(crate) mod alpn;
 pub(crate) mod compile;
 mod error;
-mod evidence;
+pub(crate) mod staples;
 #[cfg(test)]
 mod test_settings;
-use super::groups::NamedGroup;
 use super::identity::{Identity, ServerIdentity};
 use super::keylog::KeyLog;
 pub use super::limits::{CertificateMessageLimit, RecordSizeLimit};
 use super::plan::ServerPlan;
 use super::policy::{ClientPolicy, Offer, PolicySetting, Resolved, ServerPolicy};
 use super::trust::{ClientAuth, NameCheck, ServerAuth, Trust};
-use super::version::ProtocolVersion;
-pub(crate) use super::version::Versions;
 use crate::model::TlsRole;
-use crate::tls::SupportedCipherSuite;
+use crate::tls::{NamedGroup, SupportedCipherSuite};
+use crate::version::{ProtocolVersion, Versions};
+pub(crate) use alpn::AlpnList;
+pub use alpn::AlpnOffer;
 use compile::{CompiledClient, ServerEngines};
 pub use error::{ConfigError, Http2Baseline, PlatformConflict};
-pub use evidence::{
-    CertificateVerification, CertificateVerifier, PeerCertificates, PeerCheckError, PeerKind,
-};
-pub(crate) use evidence::{PeerRole, ServerEvidence};
 use straumr_base::entropy::{EntropySource, OsRng};
 use straumr_base::time::WallClock;
 use straumr_host::SystemClock;
@@ -75,108 +72,6 @@ impl Common {
     }
 }
 
-/// The protocols that a server selects from, best first, each with a name that fits. It is
-/// apart from the rest, which does not depend on it, so that configurations with different
-/// lists can share that.
-#[derive(Clone)]
-pub(crate) struct AlpnList(Arc<[Vec<u8>]>);
-
-impl AlpnList {
-    fn new(protocols: Vec<Vec<u8>>) -> Result<Self, ConfigError> {
-        super::codec::extension::alpn_names(&protocols)?;
-        Ok(Self(protocols.into()))
-    }
-
-    pub(crate) fn as_slice(&self) -> &[Vec<u8>] {
-        &self.0
-    }
-}
-
-/// The selected member of a checked preference list. Each name fits
-/// one u8 prefix even if the whole list would not fit in a ClientHello.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct AlpnName(Vec<u8>);
-impl core::ops::Deref for AlpnName {
-    type Target = [u8];
-    fn deref(&self) -> &[u8] {
-        self.bytes()
-    }
-}
-impl AlpnName {
-    pub(crate) fn checked(name: &[u8]) -> Option<Self> {
-        (1..=usize::from(u8::MAX))
-            .contains(&name.len())
-            .then(|| Self(name.to_vec()))
-    }
-    /// RFC 9113 §9.2.2 requires support for a baseline, even when
-    /// another suite or group wins. Server configurations do not guarantee
-    /// that support, so selection skips names that require it.
-    pub(crate) fn requires_http2_baseline(name: &[u8], version: ProtocolVersion) -> bool {
-        version == ProtocolVersion::TLSv1_2 && name == crate::ALPN_H2
-    }
-
-    /// Check either the compiled offer or the ClientHello that was sent, once TLS 1.2 is chosen.
-    /// The RFC has P-256 alone, and we take P-384 in its place. X25519 is no substitute.
-    pub(crate) fn check_http2_baseline(
-        mut groups: impl Iterator<Item = NamedGroup>,
-        mut suites: impl Iterator<Item = SupportedCipherSuite>,
-    ) -> Result<(), ConfigError> {
-        let missing_curve =
-            !groups.any(|g| matches!(g, NamedGroup::Secp256r1 | NamedGroup::Secp384r1));
-        let baseline = SupportedCipherSuite::EcdheRsaAes128GcmSha256;
-        let missing_suite = !suites.any(|s| s == baseline);
-        Err(ConfigError::Http2Baseline(
-            match (missing_curve, missing_suite) {
-                (true, true) => Http2Baseline::Both,
-                (true, false) => Http2Baseline::Curve,
-                (false, true) => Http2Baseline::Suite,
-                (false, false) => return Ok(()),
-            },
-        ))
-    }
-
-    pub(crate) fn bytes(&self) -> &[u8] {
-        &self.0
-    }
-    pub(crate) fn into_bytes(self) -> Vec<u8> {
-        self.0
-    }
-}
-impl AlpnList {
-    pub(crate) fn select(&self, mut accept: impl FnMut(&Vec<u8>) -> bool) -> Option<AlpnName> {
-        self.0
-            .iter()
-            .find(|name| accept(name))
-            .cloned()
-            .map(AlpnName)
-    }
-}
-
-/// The ALPN protocols that a client offers, best first, checked and encoded once.
-#[derive(Clone, Default)]
-pub struct AlpnOffer {
-    names: Arc<[Vec<u8>]>,
-    encoded: Option<Arc<super::codec::RawExtension>>,
-}
-impl AlpnOffer {
-    /// Check every name and the total wire length, then encode the offer once.
-    pub fn new(protocols: Vec<Vec<u8>>) -> Result<Self, ConfigError> {
-        let names: Arc<[Vec<u8>]> = protocols.into();
-        let encoded = super::codec::extension::alpn_offer(&names)?.map(Arc::new);
-        Ok(Self { names, encoded })
-    }
-    pub(crate) fn contains(&self, name: &AlpnName) -> bool {
-        self.names.contains(&name.0)
-    }
-    /// Protocols in preference order.
-    pub fn names(&self) -> &[Vec<u8>] {
-        &self.names
-    }
-    pub(crate) fn extension(&self) -> Option<super::codec::RawExtension> {
-        self.encoded.as_deref().cloned()
-    }
-}
-
 /// What a client was asked to be, but for whom it trusts.
 #[derive(Clone)]
 pub(crate) struct ClientSettings {
@@ -206,14 +101,14 @@ impl ClientSettings {
         Ok((resolved, alpn))
     }
 
-    fn check_alpn(plan: &Offer, alpn: &AlpnOffer) -> Result<(), ConfigError> {
+    fn check_alpn(plan: &Offer, offer: &AlpnOffer) -> Result<(), ConfigError> {
         if plan.versions != Versions::Tls13
-            && alpn
+            && offer
                 .names()
                 .iter()
-                .any(|name| AlpnName::requires_http2_baseline(name, ProtocolVersion::TLSv1_2))
+                .any(|name| alpn::requires_http2_baseline(name, ProtocolVersion::TLSv1_2))
         {
-            AlpnName::check_http2_baseline(
+            alpn::check_http2_baseline(
                 plan.groups.iter().copied(),
                 plan.cipher_suites.iter().copied(),
             )?;
@@ -287,7 +182,7 @@ impl ServerSettings {
         match versions {
             // The response has a message of its own, and the CRL is not sent.
             Versions::Tls12 => Ok(()),
-            Versions::Tls13 | Versions::Both => super::codec::extension::check_staples(ocsp, crl),
+            Versions::Tls13 | Versions::Both => staples::check_staples(ocsp, crl),
         }
     }
 }
@@ -532,7 +427,7 @@ impl ClientConfig {
     ///
     /// The policy holds no time and no name. A
     /// [time that is fixed](super::RootTrust::verification_time), a hostname exemption and an
-    /// additional [`CertificateVerifier`] stay with the trust.
+    /// additional [`CertificateVerifier`](super::CertificateVerifier) stay with the trust.
     pub fn server_policy(&self) -> Option<super::CertificatePolicy> {
         let trust = self.trust().as_roots()?;
         Some(trust.anchored.policy(&self.engines.common.rules))
@@ -626,7 +521,7 @@ impl ServerConfig {
 
     /// What client certificates are checked against, or `None` without
     /// [`ServerConfigBuilder::client_auth`]. It holds no time, and that and an additional
-    /// [`CertificateVerifier`] stay with the [`ClientAuth`].
+    /// [`CertificateVerifier`](super::CertificateVerifier) stay with the [`ClientAuth`].
     pub fn client_policy(&self) -> Option<super::CertificatePolicy> {
         let common = &self.engines.common;
         let auth = common.client_auth.as_ref()?;

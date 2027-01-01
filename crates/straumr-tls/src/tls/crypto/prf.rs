@@ -19,10 +19,12 @@
 //! secret derivation, `key_block` expansion (writing the read/write keys and
 //! salts for `RecordCrypter12`), and Finished `verify_data`.
 
+use super::MasterSecret;
 use super::schedule::{HashAlg, with_suite_hash};
 use super::{TranscriptHash, kex::ecdhe::Premaster};
-use crate::tls::Error;
-use crate::tls::secret::MasterSecret;
+use crate::model::TlsRole as Role;
+use crate::tls::codec::{Randoms, VerifyData};
+use crate::tls::error::Error;
 use straumr_crypto::hash::{Digest, PreparedHmac};
 
 /// Runs `P_hash` for one digest `D`, writing exactly `out.len()` bytes.
@@ -68,8 +70,6 @@ handshake_labels! {
     EXTENDED_MASTER_SECRET = b"extended master secret",
     KEY_EXPANSION = b"key expansion",
 }
-
-pub(crate) type VerifyData = [u8; 12];
 
 fn prf(hash: HashAlg, secret: &[u8], label: Label, seed: &[u8], out: &mut [u8]) {
     prf_bytes(hash, secret, label.0, seed, out);
@@ -134,26 +134,12 @@ pub(crate) fn extended_master_secret(
     })
 }
 
-/// The PRF owns serialization order for this pair.
-#[derive(Clone, Copy)]
-pub(crate) struct Randoms<'a> {
-    pub(crate) client: &'a crate::tls::codec::ClientRandom,
-    pub(crate) server: &'a crate::tls::codec::ServerRandom,
-}
-
-impl Randoms<'_> {
-    pub(crate) fn hello_order(self) -> [u8; 64] {
-        let mut seed = [0; 64];
-        seed[..32].copy_from_slice(&self.client.0);
-        seed[32..].copy_from_slice(&self.server.0);
-        seed
-    }
-    fn expansion_order(self) -> [u8; 64] {
-        let mut seed = [0; 64];
-        seed[..32].copy_from_slice(&self.server.0);
-        seed[32..].copy_from_slice(&self.client.0);
-        seed
-    }
+/// The server's first, as nothing but the key expansion has them.
+fn expansion_order(randoms: Randoms<'_>) -> [u8; 64] {
+    let mut seed = [0; 64];
+    seed[..32].copy_from_slice(&randoms.server.0);
+    seed[32..].copy_from_slice(&randoms.client.0);
+    seed
 }
 
 /// Derives the `key_block` (RFC 5246 §6.3):
@@ -173,7 +159,7 @@ pub(crate) fn key_block(
     randoms: Randoms<'_>,
     out: &mut [u8],
 ) {
-    let seed = randoms.expansion_order();
+    let seed = expansion_order(randoms);
     prf(hash, master.bytes(), Label::KEY_EXPANSION, &seed, out);
 }
 
@@ -191,12 +177,14 @@ impl<'a> ExporterInput<'a> {
     /// and RFC 7627 reserve for it, and a context has a `uint16` for its length (RFC 5705 §4).
     pub(crate) fn new(label: &'a [u8], context: Option<&'a [u8]>) -> Result<Self, Error> {
         if Label::RESERVED.contains(&label) {
-            return Err(Error::Exporter(crate::tls::ExporterFault::ReservedLabel));
+            return Err(Error::Exporter(
+                crate::tls::error::ExporterFault::ReservedLabel,
+            ));
         }
         let context = context
             .map(|c| u16::try_from(c.len()).map(|len| (len, c)))
             .transpose()
-            .map_err(|_| Error::Exporter(crate::tls::ExporterFault::ContextLength))?;
+            .map_err(|_| Error::Exporter(crate::tls::error::ExporterFault::ContextLength))?;
         Ok(Self { label, context })
     }
 }
@@ -233,8 +221,6 @@ pub(crate) fn tls12_exporter(
     }
     prf_bytes(hash, master.bytes(), input.label, &seed, out);
 }
-
-use crate::tls::Role;
 
 /// Computes a TLS 1.2 Finished `verify_data` (RFC 5246 §7.4.9):
 ///

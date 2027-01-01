@@ -17,8 +17,10 @@
 
 use super::schedule::TrafficSecret;
 use crate::tls::codec::{RECORD_HEADER_LEN, RecordHeader, encode_header};
+use crate::tls::error::{Error, InternalFault};
+use crate::tls::fault::RecordRule;
 use crate::tls::limits::{Bound, MAX_READ_KEY_RECORDS};
-use crate::tls::{ContentType, Error, InternalFault, RecordRule};
+use crate::version::ContentType;
 use alloc::vec::Vec;
 use straumr_crypto::cipher::{Aead, AeadLengthError, AeadTag, Nonce96};
 
@@ -115,7 +117,7 @@ impl RecordCrypter {
         let fragment_len = crate::tls::limits::protected_fragment(content.len());
         let header = encode_header(
             ContentType::ApplicationData,
-            crate::tls::ProtocolVersion::TLSv1_2,
+            crate::version::ProtocolVersion::TLSv1_2,
             u16::try_from(fragment_len).map_err(|_| TOO_LONG)?,
         );
         let nonce = self.next_nonce()?;
@@ -225,7 +227,7 @@ impl RecordCrypter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tls::TlsLimit;
+    use crate::tls::error::TlsLimit;
     use straumr_base::wipe::Zeroizing;
     use straumr_crypto::cipher::AeadAlgorithm;
     use straumr_test_support::from_hex;
@@ -507,7 +509,7 @@ mod tests {
             assert_eq!(refused, RecordRule::NoContentType.into(), "{len}");
             assert_eq!(
                 refused.alert(),
-                crate::tls::AlertDescription::UnexpectedMessage
+                crate::version::AlertDescription::UnexpectedMessage
             );
             assert_eq!(reader.seq().0, 1, "it is authentic and uses its number");
         }

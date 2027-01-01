@@ -111,7 +111,7 @@ impl dyn KeyLog {
     pub(crate) fn log_master_secret(
         &self,
         random: &crate::tls::codec::ClientRandom,
-        master: &crate::tls::secret::MasterSecret,
+        master: &crate::tls::crypto::MasterSecret,
     ) {
         self.log(KeyLogRecord {
             random: &random.0,

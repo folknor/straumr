@@ -5,16 +5,16 @@
 //! policies for them are in [`straumr_pki::signature_registry`].
 #![deny(clippy::wildcard_enum_match_arm)]
 pub(crate) use straumr_pki::signature_registry::*;
+mod code;
 mod scheme;
+pub use code::SignatureScheme;
 pub use scheme::find_by_tls_scheme;
-pub(crate) use scheme::{SCHEMES, ecdsa_scheme, in_tls12, tls12_names};
-
-pub use crate::tls::codec::SignatureScheme;
+pub(crate) use scheme::{SCHEMES, SigKind, ecdsa_scheme, in_tls12, tls12_names};
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tls::ProtocolVersion;
+    use crate::version::ProtocolVersion;
     use alloc::vec::Vec;
     use straumr_crypto::{
         der::Oid,
@@ -96,9 +96,9 @@ mod tests {
     /// What a server has to list for a certificate, for every kind of signature.
     #[test]
     fn a_certificate_needs_the_scheme_of_the_key_that_signed_it() {
-        use crate::x509::SignatureAlgorithmIdentifier as Algorithm;
         use straumr_crypto::algorithm_oid;
         use straumr_crypto::rsa::PssParams;
+        use straumr_pki::x509::SignatureAlgorithmIdentifier as Algorithm;
         let rsa = AnyPublicKey::Rsa(rsa_key_of(2048));
         let pss = AnyPublicKey::RsaPss(rsa_key_of(2048), PssRestriction::Unrestricted);
         let names = |algorithm: &Algorithm, issuer: Option<&AnyPublicKey>| {

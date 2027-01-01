@@ -1,6 +1,6 @@
 //! One judgement for path verification and the configured callback.
 use super::*;
-use crate::tls::config::ServerEvidence;
+use crate::tls::evidence::ServerEvidence;
 use crate::tls::trust::{NameCheck, ServerAuth};
 use crate::tls::{CertificateVerifier, PeerCertificates, ReferenceName};
 use crate::x509::Time;

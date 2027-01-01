@@ -232,7 +232,7 @@ fn default_server_after_ch(
     shares: &[(GroupCode, Vec<u8>)],
 ) -> (Peer, Result<(), Error>) {
     let config = rsa_server(V13).0;
-    let config = config.policy(|p| p.with_groups(&NamedGroup::SERVER));
+    let config = config.policy(|p| p.with_groups(&crate::tls::policy::groups::SERVER));
     let mut server = Peer::server(config);
     let result = hears(&mut server, &sharing(groups, shares));
     (server, result)

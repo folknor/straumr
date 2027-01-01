@@ -4,14 +4,16 @@
 //! construction/parsing of individual extensions lives in the handshake logic.
 
 use super::{
-    CipherSuite, Cursor, ExtensionType, SignatureScheme, extension as ext, put_u8, put_u16,
-    with_len_u8, with_len_u16, with_len_u24,
+    CipherSuite, Cursor, ExtensionType, extension as ext, put_u8, put_u16, with_len_u8,
+    with_len_u16, with_len_u24,
+};
+use crate::signature_registry::SignatureScheme;
+use crate::tls::error::Error;
+use crate::tls::fault::{
+    ExtensionRule, FormRule, HandshakeField as Field, HandshakeMessage as Message, ProtocolFault,
+    VersionFault,
 };
 use crate::tls::limits::MAX_EXTENSIONS;
-use crate::tls::{
-    Error, ExtensionRule, FormRule, HandshakeField as Field, HandshakeMessage as Message,
-    ProtocolFault, VersionFault,
-};
 use alloc::vec::Vec;
 
 /// Handshake message type codes.
@@ -123,6 +125,9 @@ pub(super) fn encode_handshake(
     out
 }
 
+/// What is in a Finished of TLS 1.2.
+pub(crate) type VerifyData = [u8; 12];
+
 /// The body is the verify_data itself. TLS 1.3 checks its length against
 /// the negotiated hash during verification. TLS 1.2 has a fixed width.
 pub(crate) struct Finished<'a>(pub(crate) &'a [u8]);
@@ -134,7 +139,7 @@ impl Finished<'_> {
         })
     }
 
-    pub(crate) fn decode_tls12(body: &[u8]) -> Result<&crate::tls::crypto::prf::VerifyData, Error> {
+    pub(crate) fn decode_tls12(body: &[u8]) -> Result<&VerifyData, Error> {
         body.try_into().map_err(|_| {
             Message::Finished
                 .field(Field::Body)
@@ -199,7 +204,7 @@ pub(crate) fn encode_certificate_request(extensions: &[RawExtension]) -> Vec<u8>
 pub(crate) struct CertificateRequest13 {
     /// The `signature_algorithms` the client's `CertificateVerify` scheme is
     /// chosen from (§4.4.3).
-    pub(crate) signature_algorithms: Vec<crate::tls::codec::SignatureScheme>,
+    pub(crate) signature_algorithms: Vec<SignatureScheme>,
 }
 
 /// Parses a TLS 1.3 `CertificateRequest` body received during the
@@ -260,7 +265,7 @@ pub(super) fn encode_extensions(out: &mut Vec<u8>, extensions: &[RawExtension]) 
 }
 
 fn try_extensions(out: &mut Vec<u8>, extensions: &[RawExtension]) -> Result<(), Error> {
-    use crate::tls::InternalFault as I;
+    use crate::tls::error::InternalFault as I;
     super::framed::<2, _>(
         out,
         || Error::Internal(I::ExtensionsLength),
@@ -332,6 +337,24 @@ pub(crate) struct ClientRandom(pub(crate) [u8; 32]);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ServerRandom(pub(crate) [u8; 32]);
 
+/// The randoms of both hellos, by whose they are.
+#[derive(Clone, Copy)]
+pub(crate) struct Randoms<'a> {
+    pub(crate) client: &'a ClientRandom,
+    pub(crate) server: &'a ServerRandom,
+}
+
+impl Randoms<'_> {
+    /// As the hellos come, which is what a `ServerKeyExchange` is signed over (RFC 5246 section
+    /// 7.4.3) and the seed of the master secret and of exporters.
+    pub(crate) fn hello_order(self) -> [u8; 64] {
+        let mut seed = [0; 64];
+        seed[..32].copy_from_slice(&self.client.0);
+        seed[32..].copy_from_slice(&self.server.0);
+        seed
+    }
+}
+
 fn read_random(c: &mut Cursor<'_>, message: Message) -> Result<[u8; 32], Error> {
     c.array(message.field(Field::Random))
 }
@@ -375,7 +398,7 @@ impl core::fmt::Debug for ClientHello {
 
 impl ClientHello {
     fn encode_fields(&self) -> Result<Vec<u8>, Error> {
-        use crate::tls::InternalFault as I;
+        use crate::tls::error::InternalFault as I;
         // Two u16 vectors and fixed fields together always fit u24.
         let mut result = Ok(());
         let bytes = encode_handshake(hs_type::CLIENT_HELLO, 0, |b| {
@@ -403,7 +426,9 @@ impl ClientHello {
     /// A retry cookie comes from the peer and can overflow the extension block.
     pub(crate) fn try_encode(&self) -> Result<Vec<u8>, Error> {
         if self.session_id.len() > crate::tls::limits::SESSION_ID_BYTES {
-            return Err(Error::Internal(crate::tls::InternalFault::SessionIdLength));
+            return Err(Error::Internal(
+                crate::tls::error::InternalFault::SessionIdLength,
+            ));
         }
         self.encode_fields()
     }
@@ -495,22 +520,11 @@ impl core::fmt::Debug for ServerHello {
 }
 
 impl ServerHello {
-    /// Signalling values and unknown suites never select parameters.
-    pub(crate) fn selected(
-        &self,
-        offered: &[crate::tls::SupportedCipherSuite],
-    ) -> Option<crate::tls::crypto::SuiteParams> {
-        offered
-            .iter()
-            .find(|s| s.wire() == self.cipher_suite)
-            .map(|s| s.params())
-    }
-
     /// Encodes the full handshake message (type + length + body) with the TLS
     /// `legacy_version` `0x0303`.
     pub(crate) fn encode(&self) -> Vec<u8> {
         encode_handshake(hs_type::SERVER_HELLO, 0, |b| {
-            put_u16(b, crate::tls::ProtocolVersion::TLSv1_2.as_u16());
+            put_u16(b, crate::version::ProtocolVersion::TLSv1_2.as_u16());
             b.extend_from_slice(&self.random.0);
             with_len_u8(b, |b| b.extend_from_slice(&self.session_id));
             put_u16(b, self.cipher_suite.codepoint());
@@ -530,7 +544,7 @@ impl ServerHello {
         const THIS: Message = Message::ServerHello;
         let mut c = Cursor::new(body);
         let version = c.u16(THIS.field(Field::LegacyVersion))?;
-        if version != crate::tls::ProtocolVersion::TLSv1_2.as_u16() {
+        if version != crate::version::ProtocolVersion::TLSv1_2.as_u16() {
             return Err(VersionFault::ServerHello.into());
         }
         let random = ServerRandom(read_random(&mut c, THIS)?);
@@ -712,9 +726,9 @@ mod tests {
 
     #[test]
     fn encoding_checks_individual_extensions_before_the_list() {
-        use crate::tls::InternalFault as I;
+        use crate::tls::error::InternalFault as I;
         let mut ch = ClientHello {
-            legacy_version: crate::tls::ProtocolVersion::TLSv1_2.into(),
+            legacy_version: crate::version::ProtocolVersion::TLSv1_2.into(),
             random: crate::tls::codec::ClientRandom([0; 32]),
             session_id: SessionId::of(alloc::vec![0;33]),
             cipher_suites: alloc::vec![CipherSuite::AES_128_GCM_SHA256;32768],
@@ -737,7 +751,7 @@ mod tests {
     #[test]
     fn client_hello_roundtrip() {
         let ch = ClientHello {
-            legacy_version: crate::tls::ProtocolVersion::TLSv1_2.into(),
+            legacy_version: crate::version::ProtocolVersion::TLSv1_2.into(),
             random: crate::tls::codec::ClientRandom([0x11; 32]),
             session_id: SessionId::of(alloc::vec![0xab; 32]),
             cipher_suites: alloc::vec![
@@ -784,7 +798,7 @@ mod tests {
     fn rejects_session_id_longer_than_32_bytes() {
         let ch = |n: usize| {
             ClientHello {
-                legacy_version: crate::tls::ProtocolVersion::TLSv1_2.into(),
+                legacy_version: crate::version::ProtocolVersion::TLSv1_2.into(),
                 random: crate::tls::codec::ClientRandom([0x11; 32]),
                 session_id: SessionId::of(alloc::vec![0xab; n]),
                 cipher_suites: alloc::vec![CipherSuite::AES_128_GCM_SHA256],
@@ -866,7 +880,7 @@ mod tests {
         // Exactly MAX_EXTENSIONS distinct types decode fine. One more is over our
         // bound on the duplicate scan, which is no rule of TLS.
         let most = MAX_EXTENSIONS.max();
-        let over = Err(Error::Limit(crate::tls::TlsLimit::Extensions));
+        let over = Err(Error::Limit(crate::tls::error::TlsLimit::Extensions));
         let encode_n = |n: usize| {
             let mut bytes = Vec::new();
             for i in 0..n {
@@ -1017,7 +1031,7 @@ mod tests {
 #[test]
 fn debug_omits_payloads() {
     let hello = ClientHello {
-        legacy_version: crate::tls::ProtocolVersion::TLSv1_2.into(),
+        legacy_version: crate::version::ProtocolVersion::TLSv1_2.into(),
         random: crate::tls::codec::ClientRandom([219; 32]),
         session_id: SessionId::of(alloc::vec![219;32]),
         cipher_suites: Vec::new(),

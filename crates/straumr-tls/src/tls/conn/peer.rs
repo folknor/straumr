@@ -9,13 +9,15 @@
 //! A handshake cannot be completed without one of the two.
 
 use super::completion::{PeerEvidence, Shown};
-use super::engine::Received;
+use super::input::Received;
 use super::keys12::Hello12;
+use super::sign::{certificate_verify_content, verify_signature};
+use crate::signature_registry::{SigKind, SignatureScheme};
 use crate::tls::Role;
 use crate::tls::codec::handshake12::{ServerKeyExchange, signed_message};
-use crate::tls::codec::{CertificateFormat, CertificateList, CertificateVerify, SignatureScheme};
-use crate::tls::config::PeerRole;
-use crate::tls::crypto::{SigKind, Transcript, certificate_verify_content, verify_signature};
+use crate::tls::codec::{CertificateFormat, CertificateList, CertificateVerify};
+use crate::tls::crypto::Transcript;
+use crate::tls::evidence::PeerRole;
 use crate::tls::opts::{ClientCommon, ServerCommon};
 use crate::tls::{
     CertChain, CertificateMessageLimit, ClientAuth, Error, HandshakeMessage, ProtocolFault,

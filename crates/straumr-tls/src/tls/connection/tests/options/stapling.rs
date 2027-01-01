@@ -83,7 +83,10 @@ fn an_unreadable_stapled_crl_is_refused() {
     let mut inverted = {
         let from = Time::utc(2030, 1, 1, 0, 0, 0);
         let until = Time::utc(2031, 1, 1, 0, 0, 0);
-        s.signed(crate::x509::CrlFixture::new(&s.ca.ca_name, 1.into(), from, until).unwrap())
+        s.signed(
+            straumr_pki::issue::fixtures::CrlFixture::new(&s.ca.ca_name, 1.into(), from, until)
+                .unwrap(),
+        )
     };
     let next = inverted.windows(13).position(|w| w == b"310101000000Z");
     inverted[next.unwrap()..][..2].copy_from_slice(b"29");
@@ -269,7 +272,7 @@ fn a_crl_is_stapled_on_request_only() {
 #[test]
 fn staples_are_checked_before_there_is_a_client() {
     use crate::tls::ConfigError;
-    use crate::tls::codec::extension::check_staples;
+    use crate::tls::config::staples::check_staples;
     let der = vec![0u8; 65535];
     let fits = |ocsp: Option<usize>, crl: Option<usize>| {
         check_staples(ocsp.map(|n| &der[..n]), crl.map(|n| &der[..n])).is_ok()

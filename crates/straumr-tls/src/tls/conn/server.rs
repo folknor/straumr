@@ -6,24 +6,25 @@
 //! `Finished`). It then verifies the client's `Finished` and switches to the
 //! application traffic keys.
 
-use super::common::ServerSetup;
 use super::completion::{Established, PeerFinished};
-use super::engine::Input;
-use super::engine::{Cx, Engine, Progress, Received, Side, Step, Unsigned, send};
+use super::engine::{Cx, Engine, Progress, Side, Step};
+use super::input::{Branch, Input, Received, Unsigned};
 use super::peer::{CertificateRequested, ClientAnswer, ClientIdentity, Demand, JudgedClient};
 use super::record13::ConnectionCore;
+use super::records::send;
+use super::selection::{choose_suite, select_alpn};
+use super::setup::ServerSetup;
+use super::sign::certificate_verify_content;
+use crate::signature_registry::SignatureScheme;
 use crate::tls::InternalFault;
 use crate::tls::codec::extension as ext;
 use crate::tls::codec::offer::{Choice, ClientShare, DecodedHello, OfferedHello};
 use crate::tls::codec::{
     CertificateFormat, CertificateList, CertificateVerify, ClientHello, EncryptedExtensions,
-    ExtensionType, Finished, HRR_RANDOM, ServerHello, ServerRandom, SignatureScheme,
+    ExtensionType, Finished, HRR_RANDOM, ServerHello, ServerRandom,
 };
 use crate::tls::config::AlpnList;
-use crate::tls::crypto::{
-    ExporterSecret, KeySchedule, Suite13, TrafficSecret, Transcript, certificate_verify_content,
-    kex,
-};
+use crate::tls::crypto::{ExporterSecret, KeySchedule, Suite13, TrafficSecret, Transcript, kex};
 use crate::tls::limits::REJECTED_EARLY_DATA_BUDGET;
 use crate::tls::plan::{Request13, ServerPlan};
 use crate::tls::{
@@ -285,7 +286,7 @@ impl<R: CryptoRng> Side for Server13<R> {
         cx: &mut Cx<'_, Self>,
         state: ServerState,
         message: Received<'_>,
-        _: super::engine::Branch,
+        _: Branch,
     ) -> Step<Self> {
         match state {
             ServerState::ClientHello(alpn, read) => {
@@ -400,8 +401,7 @@ fn on_client_hello<R: CryptoRng>(
     // The second hello has the same suites, so the choice stands.
     let suite = match &asked {
         Some(asked) => asked.suite,
-        None => ch
-            .choose_suite(&config.cipher_suites, config.common.suite_order())
+        None => choose_suite(ch, &config.cipher_suites, config.common.suite_order())
             .ok_or(Error::NothingInCommon(Mismatch::CipherSuite))?,
     };
 
@@ -425,7 +425,7 @@ fn on_client_hello<R: CryptoRng>(
         .ok_or(Error::NothingInCommon(Mismatch::SignatureScheme))?;
 
     cx.observed.server_name = fields.server_name()?;
-    let alpn = super::common::select_alpn(
+    let alpn = select_alpn(
         fields.alpn()?.as_deref(),
         &protocols,
         ProtocolVersion::TLSv1_3,
@@ -470,7 +470,7 @@ fn on_client_hello<R: CryptoRng>(
     // instead of getting its ordinary handshake.
     if early_data {
         cx.records
-            .skip_rejected_early_data(REJECTED_EARLY_DATA_BUDGET);
+            .skip_rejected_early_data(REJECTED_EARLY_DATA_BUDGET)?;
     }
     let share = match choice {
         Choice::Share(share) => share,
@@ -544,7 +544,7 @@ fn ask_again<R: CryptoRng>(
 struct Wanted {
     ocsp: bool,
     crl: bool,
-    alpn: Option<crate::tls::config::AlpnName>,
+    alpn: Option<ext::AlpnName>,
 }
 
 /// Our flight as far as our Certificate, for the `share` of the client.
@@ -564,14 +564,17 @@ fn start_flight<R: CryptoRng>(
         .try_fill_bytes(&mut random.0)
         .map_err(Error::Entropy)?;
     let group = share.group;
-    let answer = kex::tls13::server(share, &mut cx.side.rng)?;
+    let answer = kex::tls13::server(group, share.bytes, &mut cx.side.rng)?;
 
     // ServerHello with the selected suite and key share.
     let server_hello = ServerHello {
         random,
         session_id: ch.session_id.clone(),
         cipher_suite: suite.id.wire(),
-        extensions: alloc::vec![answer.share, ext::server_supported_versions(),],
+        extensions: alloc::vec![
+            ext::server_key_share(group, &answer.share),
+            ext::server_supported_versions(),
+        ],
     }
     .encode();
 
@@ -593,11 +596,10 @@ fn start_flight<R: CryptoRng>(
         server: secrets.server,
     });
     let config = cx.side.config.active()?;
-    cx.records.set_write(keys.server.crypter());
     let inbound_limit = config.common.record_size_limit;
     let inbound_limit = inbound_limit.filter(|_| cx.records.record_size_limits().send.is_some());
     cx.records
-        .install_handshake_read(Message::ClientHello, client.crypter(), inbound_limit)?;
+        .enter_handshake(Message::ClientHello, &client, &keys.server, inbound_limit)?;
     // Send one dummy CCS after ServerHello unless we already sent it
     // after HelloRetryRequest for a nonempty legacy session ID.
     cx.records.emit_ccs()?;
@@ -665,7 +667,7 @@ impl ServerConfig {
     fn certificate_request(&self) -> Vec<u8> {
         let request = &self.request;
         let mut extensions = alloc::vec![ext::signature_algorithms_list(&request.schemes)];
-        extensions.extend(ext::certificate_schemes(&request.certificate_schemes));
+        extensions.extend(ext::certificate_schemes(request.certificate_schemes.list()));
         crate::tls::codec::encode_certificate_request(&extensions)
     }
 }

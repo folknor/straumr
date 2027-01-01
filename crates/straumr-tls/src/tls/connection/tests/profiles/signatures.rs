@@ -306,7 +306,7 @@ fn every_engine_holds_the_signature_to_its_own_policy() {
 /// A policy says no to a signature that is good, and nothing else gets as far as a policy.
 #[test]
 fn a_signature_counts_by_scheme_key_and_version() {
-    use crate::tls::crypto::sign::verify_signature_under;
+    use crate::tls::conn::sign::verify_signature_under;
     use straumr_crypto::hash::HashId;
     use straumr_crypto::keys::PssRestriction;
     let party = |kind| Party::new("table", kind);

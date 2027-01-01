@@ -3,16 +3,15 @@
 
 use crate::tls::Error;
 use crate::tls::Role;
-use crate::tls::codec::{ClientRandom, Finished, ServerRandom};
+use crate::tls::codec::{ClientRandom, Finished, Randoms, ServerRandom};
 use crate::tls::crypto::aead12::{Pair12, RecordCrypter12};
 use crate::tls::crypto::kex::ecdhe::Premaster;
 use crate::tls::crypto::prf::{
-    ExporterInput, Randoms, extended_master_secret, finished_verify_data, master_secret,
-    tls12_exporter, verify_finished,
+    ExporterInput, extended_master_secret, finished_verify_data, master_secret, tls12_exporter,
+    verify_finished,
 };
-use crate::tls::crypto::{Suite12, Transcript};
+use crate::tls::crypto::{MasterSecret, Suite12, Transcript};
 use crate::tls::keylog::KeyLog;
-use crate::tls::secret::MasterSecret;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;

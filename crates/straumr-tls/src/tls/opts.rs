@@ -5,10 +5,9 @@
 
 use super::ProtocolVersion;
 use super::SigningKey;
-use super::codec::SignatureScheme;
 use super::config::Common;
 use super::{CertificateMessageLimit, ClientAuth, Error, Identity, Trust};
-use crate::signature_registry::{Use, find_by_tls_scheme};
+use crate::signature_registry::{SignatureScheme, Use, find_by_tls_scheme};
 use straumr_pki::ChainRules;
 
 use alloc::{sync::Arc, vec::Vec};

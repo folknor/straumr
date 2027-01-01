@@ -1,19 +1,14 @@
 //! ECDHE over one curve, for both versions and both roles. Nobody else reads the share of
 //! a peer, so the same bad one is refused in the same way everywhere.
 
-use crate::tls::{Error, HandshakeMessage, InternalFault, KeyShareRule, ProtocolFault};
+use crate::tls::error::{Error, InternalFault};
+use crate::tls::fault::{HandshakeMessage, KeyShareRule, ProtocolFault};
+use crate::tls::groups::Curve;
 use alloc::vec::Vec;
 use straumr_base::wipe::Zeroizing;
 use straumr_crypto::ec::{CurveId, EcPublicKey, EcdhPrivateKey};
 use straumr_crypto::ec::{X25519PrivateKey, X25519PublicKey};
 use straumr_crypto::rng::CryptoRng;
-
-/// What an exchange, or the classical half of a hybrid, is done over.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Curve {
-    X25519,
-    Nist(CurveId),
-}
 
 /// Our ephemeral key. This is a handle, so moving it leaves no scalar behind: the
 /// crypto key types own their scalar allocations.

@@ -1,4 +1,4 @@
-use crate::tls::ProtocolVersion;
+use crate::version::ProtocolVersion;
 
 /// RFC 8449 protected plaintext limit from 64 through 16,385 bytes.
 /// TLS 1.3 includes the inner content type. A connection that is for TLS 1.2 alone

@@ -1,6 +1,8 @@
 //! Alert framing and inbound semantics (RFC 5246 §7.2, RFC 8446 §6).
 
-use crate::tls::{Alert, AlertDescription, AlertLevel, Error, RecordRule};
+use crate::tls::error::{Alert, AlertLevel, Error};
+use crate::tls::fault::RecordRule;
+use crate::version::AlertDescription;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InboundAlertPolicy {
@@ -126,7 +128,7 @@ mod tests {
     #[test]
     fn only_a_cancellation_by_warning_precedes_a_hello() {
         for code in 0..=255 {
-            let desc = crate::tls::AlertDescription::from_u8(code);
+            let desc = crate::version::AlertDescription::from_u8(code);
             for alert in [Alert::warning(desc), Alert::fatal(desc)] {
                 let expected = if alert == Alert::warning(UserCanceled) {
                     Continue
@@ -160,7 +162,7 @@ mod tests {
                     policy.classify(alert(CloseNotify), Handshaking),
                     Fatal(CloseNotify)
                 );
-                for desc in [BadRecordMac, crate::tls::AlertDescription::from_u8(255)] {
+                for desc in [BadRecordMac, crate::version::AlertDescription::from_u8(255)] {
                     assert_eq!(policy.classify(alert(desc), Established), Fatal(desc));
                 }
             }

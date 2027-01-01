@@ -15,6 +15,7 @@ use straumr_pki::x509;
 #[cfg(any(feature = "tokio", feature = "futures-io"))]
 mod locks;
 pub mod signature_registry;
+mod version;
 pub use straumr_base::WithCauses;
 /// The sources of randomness, for those that a configuration takes and a signer is given.
 pub use straumr_base::entropy;

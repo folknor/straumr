@@ -42,9 +42,11 @@
 
 use super::prf;
 use super::schedule::HashAlg;
-use crate::tls::codec::{RECORD_HEADER_LEN, RecordHeader, encode_header};
+use crate::tls::codec::{RECORD_HEADER_LEN, Randoms, RecordHeader, encode_header};
+use crate::tls::error::{Error, InternalFault};
+use crate::tls::fault::RecordRule;
 use crate::tls::limits::{MAX_READ_KEY_RECORDS, write_key_records};
-use crate::tls::{ContentType, Error, InternalFault, ProtocolVersion, RecordRule};
+use crate::version::{ContentType, ProtocolVersion};
 use alloc::vec::Vec;
 use straumr_crypto::cipher::AeadAlgorithm;
 use straumr_crypto::cipher::{Aead, AeadKey, AeadLengthError, AeadTag, Nonce96};
@@ -161,8 +163,8 @@ impl RecordCrypter12 {
     pub(crate) fn derive_pair(
         hash: HashAlg,
         alg: AeadAlgorithm,
-        master: &crate::tls::secret::MasterSecret,
-        randoms: prf::Randoms<'_>,
+        master: &super::MasterSecret,
+        randoms: Randoms<'_>,
     ) -> Pair12 {
         let key_len = alg.key_len();
         let layout = NonceLayout::of(alg);
@@ -651,8 +653,8 @@ mod tests {
         } = RecordCrypter12::derive_pair(
             HashAlg::Sha256,
             AeadAlgorithm::ChaCha20Poly1305,
-            &crate::tls::secret::MasterSecret::from(master),
-            prf::Randoms {
+            &crate::tls::crypto::MasterSecret::from(master),
+            Randoms {
                 server: &crate::tls::codec::ServerRandom(server_random),
                 client: &crate::tls::codec::ClientRandom(client_random),
             },
@@ -701,8 +703,8 @@ mod tests {
         } = RecordCrypter12::derive_pair(
             HashAlg::Sha256,
             AeadAlgorithm::ChaCha20Poly1305,
-            &crate::tls::secret::MasterSecret::from(master),
-            prf::Randoms {
+            &crate::tls::crypto::MasterSecret::from(master),
+            Randoms {
                 server: &crate::tls::codec::ServerRandom(server_random),
                 client: &crate::tls::codec::ClientRandom(client_random),
             },
@@ -757,8 +759,8 @@ mod tests {
                 straumr_base::wipe::Zeroizing::new(alloc::vec![0u8; 2 * key_len + 2 * iv_len]);
             prf::key_block(
                 hash,
-                &crate::tls::secret::MasterSecret::from(master),
-                prf::Randoms {
+                &crate::tls::crypto::MasterSecret::from(master),
+                Randoms {
                     server: &crate::tls::codec::ServerRandom(sr),
                     client: &crate::tls::codec::ClientRandom(cr),
                 },
@@ -778,8 +780,8 @@ mod tests {
             } = RecordCrypter12::derive_pair(
                 hash,
                 alg,
-                &crate::tls::secret::MasterSecret::from(master),
-                prf::Randoms {
+                &crate::tls::crypto::MasterSecret::from(master),
+                Randoms {
                     server: &crate::tls::codec::ServerRandom(sr),
                     client: &crate::tls::codec::ClientRandom(cr),
                 },
@@ -814,9 +816,10 @@ mod tests {
     const MAX_RECORDS_GCM: u64 =
         crate::tls::limits::write_records_per_key(AeadAlgorithm::Aes128Gcm).max();
 
-    const WRITE_FULL: Error =
-        Error::Limit(crate::tls::TlsLimit::WriteKeyRecords(MAX_RECORDS_GCM - 1));
-    const READ_FULL: Error = Error::Limit(crate::tls::TlsLimit::ReadKeyRecords);
+    const WRITE_FULL: Error = Error::Limit(crate::tls::error::TlsLimit::WriteKeyRecords(
+        MAX_RECORDS_GCM - 1,
+    ));
+    const READ_FULL: Error = Error::Limit(crate::tls::error::TlsLimit::ReadKeyRecords);
 
     /// The per-key record cap is the AEAD's own bound: 2^24.5 for AES-GCM,
     /// effectively unbounded for ChaCha20-Poly1305 (RFC 8446 §5.5). The last
@@ -932,7 +935,7 @@ mod tests {
             let n = wire.len();
             assert_eq!(
                 w.encrypt_into(ty, &[1, 0], Slot::Ordinary, &mut wire),
-                Err(Error::Limit(crate::tls::TlsLimit::WriteKeyRecords(
+                Err(Error::Limit(crate::tls::error::TlsLimit::WriteKeyRecords(
                     u64::MAX
                 )))
             );

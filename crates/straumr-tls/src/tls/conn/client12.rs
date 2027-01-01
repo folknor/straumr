@@ -21,25 +21,26 @@
 //! §7.4.1.4 allows only in answer to a client that asked).
 
 use super::completion::{Established, PeerFinished};
-use super::engine::{Branch, Input};
-use super::engine::{Cx, Engine, Progress, Received, RecordLayer, Side, Step, send};
+use super::engine::{Cx, Engine, Progress, Side, Step};
 use super::hello::{Advertisement, Mode, Proposal};
+use super::input::{Branch, Input, Received};
 use super::keys12::{Hello12, Keys12};
 use super::peer::{ServerCertificates, VerifiedServer};
 use super::record12::Records12;
+use super::records::{RecordLayer, send};
+use super::sign::PreparedSigner;
+use crate::signature_registry::SignatureScheme;
 use crate::tls::InternalFault;
 use crate::tls::ProtocolVersion;
 use crate::tls::Role;
 use crate::tls::codec::extension as ext;
 use crate::tls::codec::handshake12::{CertificateRequest12, ClientKeyExchange, ServerHelloDone};
 use crate::tls::codec::{
-    CertificateFormat, CertificateList, CertificateVerify, ClientRandom, ExtensionType,
-    ServerHello, SignatureScheme,
+    CertificateFormat, CertificateList, CertificateVerify, ClientRandom, ExtensionType, ServerHello,
 };
-use crate::tls::config::AlpnName;
+use crate::tls::config::alpn;
 use crate::tls::crypto::Transcript;
 use crate::tls::crypto::kex::ecdhe::EcdheKey;
-use crate::tls::crypto::sign::PreparedSigner;
 use crate::tls::groups::Group12;
 use crate::tls::limits::RecordLimits;
 use crate::tls::opts::{ClientCommon, EngineIdentity};
@@ -339,8 +340,7 @@ fn on_server_hello(
     // Selected suite must be one we offered AND one we recognise. (The
     // SCSV pseudo-suite 0x5600 is never among those, so a server
     // echoing it as the selected suite gets rejected here.)
-    let suite = sh
-        .selected(&offer.suites)
+    let suite = super::selection::selected_suite(&sh, &offer.suites)
         .and_then(crate::tls::crypto::SuiteParams::tls12)
         .ok_or(Fault::UnofferedSuite12)?;
     // RFC 5746 §3.4: if the client included `renegotiation_info` (which
@@ -348,16 +348,16 @@ fn on_server_hello(
     let reneg = renegotiation.ok_or(Fault::NoSecureRenegotiation)?;
     ext::check_renegotiation_info(reneg, THIS)?;
 
-    let alpn = protocol
-        .map(|body| super::common::check_alpn(body, &offer.alpn, THIS))
+    let chosen = protocol
+        .map(|body| super::selection::check_alpn(body, &offer.alpn, THIS))
         .transpose()?;
-    if alpn
+    if chosen
         .as_deref()
-        .is_some_and(|name| AlpnName::requires_http2_baseline(name, ProtocolVersion::TLSv1_2))
+        .is_some_and(|name| alpn::requires_http2_baseline(name, ProtocolVersion::TLSv1_2))
     {
         // Configuration checked this before sending. A discrepancy in our
         // actual offer is a local error, even if the peer chose h2.
-        AlpnName::check_http2_baseline(offer.groups.iter().copied(), offer.suites.iter().copied())
+        alpn::check_http2_baseline(offer.groups.iter().copied(), offer.suites.iter().copied())
             .map_err(|_| InternalFault::HandshakeState)?;
     }
     // Optional record_size_limit echo (RFC 8449): the server's value
@@ -402,7 +402,7 @@ fn on_server_hello(
     if let Some(limits) = limits {
         cx.records.install_limits(limits);
     }
-    cx.observed.alpn = alpn;
+    cx.observed.alpn = chosen;
     cx.observed.suite = Some(suite.id);
     let running = Running12 {
         hello: Hello12 {

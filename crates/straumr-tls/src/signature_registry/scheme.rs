@@ -1,9 +1,8 @@
 //! What the signature schemes of TLS stand for, in each version, for what is offered and for
 //! what is checked alike.
 
-use super::{Use, find_by_oid};
-use crate::tls::ProtocolVersion;
-use crate::tls::codec::SignatureScheme;
+use super::{SignatureScheme, Use, find_by_oid};
+use crate::version::ProtocolVersion;
 use alloc::vec::Vec;
 use straumr_crypto::hash::HashId;
 use straumr_crypto::keys::AnyPublicKey;
@@ -293,11 +292,38 @@ impl SignatureScheme {
     }
 }
 
+/// What authenticates a suite of TLS 1.2, which a `CertificateRequest` of that version names too.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SigKind {
+    Ecdsa,
+    Rsa,
+}
+
+impl SigKind {
+    /// A PSS-restricted leaf still authenticates ECDHE-RSA. Its
+    /// restrictions are enforced on the actual proof.
+    pub(crate) fn of(key: &straumr_crypto::keys::AnyPublicKey) -> Option<Self> {
+        use straumr_crypto::keys::AnyPublicKey::*;
+        match key {
+            Ecdsa(_) => Some(Self::Ecdsa),
+            Rsa(_) | RsaPss(..) => Some(Self::Rsa),
+            MlDsa(_) | X25519(_) => None,
+        }
+    }
+
+    pub(crate) fn accepts(self, scheme: SignatureScheme) -> bool {
+        match self {
+            Self::Rsa => scheme.is_rsa(),
+            Self::Ecdsa => scheme.is_ecdsa(),
+        }
+    }
+}
+
 /// The schemes that a TLS 1.2 `CertificateRequest` has to list for this signature on
 /// a certificate, or `None` if the wire has no name for it. For PSS that depends on
 /// the kind of key that made it, so if `issuer` is not known both have to be there.
 pub(crate) fn tls12_names(
-    algorithm: &crate::x509::SignatureAlgorithmIdentifier<'_>,
+    algorithm: &straumr_pki::x509::SignatureAlgorithmIdentifier<'_>,
     issuer: Option<&AnyPublicKey>,
 ) -> Option<Vec<SignatureScheme>> {
     if let Some(params) = algorithm.pss_params() {

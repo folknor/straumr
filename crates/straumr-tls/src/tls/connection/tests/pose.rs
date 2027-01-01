@@ -7,7 +7,8 @@
 use super::pair::{Endpoint, Outcome, attempt};
 use super::peer::{Peer, Sent, message, records};
 use crate::tls::codec::{self, hs_type};
-use crate::tls::crypto::{TranscriptHash, certificate_verify_content};
+use crate::tls::conn::sign::certificate_verify_content;
+use crate::tls::crypto::TranscriptHash;
 use crate::tls::limits::MAX_PLAINTEXT_FRAGMENT;
 use crate::tls::{Connection, ContentType, Error, Role};
 use alloc::vec::Vec;

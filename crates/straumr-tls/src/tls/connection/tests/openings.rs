@@ -42,7 +42,7 @@ fn server_config(versions: &[ProtocolVersion]) -> ServerConfig {
     let config = ServerConfig::builder(
         ServerPolicy::public()
             .versions(versions)
-            .with_groups(&crate::tls::NamedGroup::CLIENT),
+            .with_groups(&crate::tls::policy::groups::CLIENT),
         identity,
     );
     config.build().unwrap()

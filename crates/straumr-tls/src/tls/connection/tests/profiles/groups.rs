@@ -69,7 +69,7 @@ fn a_key_exchange_has_a_group_of_the_profile() {
                     .versions(&[version])
                     .with_groups(&[group]);
                 let one = client(one, &roots).build().unwrap();
-                // No server takes standalone 256-bit curves, on purpose: see `NamedGroup::SERVER`.
+                // No server takes standalone 256-bit curves, on purpose: see `policy::groups::SERVER`.
                 judge(
                     &one,
                     &ours,

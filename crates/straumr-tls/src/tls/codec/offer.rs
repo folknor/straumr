@@ -2,10 +2,12 @@
 //! judges it. Keep the version result until the point where each path needs
 //! it. Peeking only needs the routing fields. In particular a TLS 1.2 server
 //! must never enforce TLS 1.3 extension dependencies.
-use super::{ClientHello, ExtensionType as Ty, GroupCode, SignatureScheme, extension as ext};
-use crate::tls::{
-    Error, ExtensionRule, HandshakeMessage, ProtocolFault, ProtocolVersion, VersionFault,
-};
+use super::extension::{AlpnName, OfferedName};
+use super::{ClientHello, ExtensionType as Ty, GroupCode, extension as ext};
+use crate::signature_registry::SignatureScheme;
+use crate::tls::error::Error;
+use crate::tls::fault::{ExtensionRule, HandshakeMessage, ProtocolFault, VersionFault};
+use crate::version::ProtocolVersion;
 use alloc::vec::Vec;
 
 const THIS: HandshakeMessage = HandshakeMessage::ClientHello;
@@ -47,23 +49,6 @@ impl ClientHello {
     pub(crate) fn signals_renegotiation(&self) -> bool {
         self.cipher_suites
             .contains(&super::CipherSuite::EMPTY_RENEGOTIATION_INFO_SCSV)
-    }
-    /// Keep the local parameters and use peer code points only for matching.
-    pub(crate) fn choose_suite<V: Copy>(
-        &self,
-        candidates: &[crate::tls::crypto::SuiteParams<V>],
-        order: crate::tls::Role,
-    ) -> Option<crate::tls::crypto::SuiteParams<V>> {
-        match order {
-            crate::tls::Role::Client => self
-                .cipher_suites
-                .iter()
-                .find_map(|s| candidates.iter().copied().find(|c| c.id.wire() == *s)),
-            crate::tls::Role::Server => candidates
-                .iter()
-                .copied()
-                .find(|c| self.cipher_suites.contains(&c.id.wire())),
-        }
     }
 }
 
@@ -159,20 +144,23 @@ pub(crate) struct KeyExchange {
 }
 #[derive(Clone, Copy)]
 pub(crate) struct ClientShare<'a> {
-    pub(crate) group: crate::tls::NamedGroup,
+    pub(crate) group: crate::tls::groups::NamedGroup,
     pub(crate) bytes: &'a [u8],
 }
 pub(crate) enum Choice<'a> {
     Share(ClientShare<'a>),
-    Retry(crate::tls::NamedGroup),
+    Retry(crate::tls::groups::NamedGroup),
 }
 impl KeyExchange {
-    pub(crate) fn select(&self, ours: &[crate::tls::NamedGroup]) -> Result<Choice<'_>, Error> {
+    pub(crate) fn select(
+        &self,
+        ours: &[crate::tls::groups::NamedGroup],
+    ) -> Result<Choice<'_>, Error> {
         let group = ours
             .iter()
             .copied()
             .find(|g| self.groups.contains(&g.to_wire()))
-            .ok_or(Error::NothingInCommon(crate::tls::Mismatch::Group))?;
+            .ok_or(Error::NothingInCommon(crate::tls::error::Mismatch::Group))?;
 
         Ok(match self.shares.iter().find(|s| s.0 == group.to_wire()) {
             Some((_, bytes)) => Choice::Share(ClientShare { group, bytes }),
@@ -181,7 +169,7 @@ impl KeyExchange {
     }
     pub(crate) fn after_retry(
         &self,
-        expected: crate::tls::NamedGroup,
+        expected: crate::tls::groups::NamedGroup,
     ) -> Result<ClientShare<'_>, Error> {
         let [(wire, bytes)] = self.shares.as_slice() else {
             return Err(ProtocolFault::RetryShareCount.into());
@@ -229,14 +217,14 @@ impl<'a> OfferedHello<'a> {
         fields
     }
 
-    pub(crate) fn server_name(&self) -> Result<Option<crate::tls::OfferedName>, Error> {
+    pub(crate) fn server_name(&self) -> Result<Option<OfferedName>, Error> {
         self.sni
             .map(ext::parse_server_name)
             .transpose()
-            .map(|name| name.flatten().map(crate::tls::OfferedName))
+            .map(Option::flatten)
     }
 
-    pub(crate) fn alpn(&self) -> Result<Option<Vec<crate::tls::config::AlpnName>>, Error> {
+    pub(crate) fn alpn(&self) -> Result<Option<Vec<AlpnName>>, Error> {
         self.alpn
             .map(|body| ext::parse_alpn(body, THIS))
             .transpose()

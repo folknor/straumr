@@ -5,11 +5,12 @@
 //! connection is complete only after the Finished of its peer was verified, with the evidence of
 //! who that is in hand, and after our own last flight was queued.
 
-use super::engine::{Received, RecordLayer, send};
+use super::input::Received;
 use super::keys12::Keys12;
 use super::peer::{ClientIdentity, VerifiedServer};
 use super::record12::Records12;
 use super::record13::ConnectionCore;
+use super::records::{RecordLayer, send};
 use crate::tls::Role;
 use crate::tls::codec::Finished;
 use crate::tls::crypto::aead12::RecordCrypter12;

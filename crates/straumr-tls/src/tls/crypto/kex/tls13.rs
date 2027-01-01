@@ -1,11 +1,13 @@
 //! TLS 1.3 key shares. RFC 10024 §§4.1-4.3 puts ML-KEM first in
 //! X25519MLKEM768 and P-384 first in SecP384r1MLKEM1024. The same
 //! order applies to both shares and the input to HKDF-Extract.
+//!
+//! Shares come and go as bytes. The extensions that they travel in are for the handshakes.
 
-use super::ecdhe::{Curve, EcdheKey};
-use crate::tls::codec::{RawExtension, extension};
-use crate::tls::{Error, HandshakeMessage, InternalFault, KeyShareRule, ProtocolFault};
-use crate::tls::{NamedGroup as Group, groups::Exchange};
+use super::ecdhe::EcdheKey;
+use crate::tls::error::{Error, InternalFault};
+use crate::tls::fault::{HandshakeMessage, KeyShareRule, ProtocolFault};
+use crate::tls::groups::{Curve, Exchange, NamedGroup as Group};
 use alloc::vec::Vec;
 use straumr_base::wipe::Zeroizing;
 use straumr_crypto::SharedSecret;
@@ -105,15 +107,17 @@ impl Reserved {
     }
 }
 
-/// Only these keys can answer a ServerHello. The encoded extension
-/// travels with them to replay the identical bytes on a cookie-only HRR.
+/// The public half of a key, as a hello names it.
+pub(crate) type PublicShare = (Group, Vec<u8>);
+
+/// The keys of the shares that are in our last hello. Only these can answer a ServerHello.
 pub(crate) struct Shares {
     keys: Vec<Entry<Sent>>,
-    extension: RawExtension,
 }
 
 impl Shares {
-    fn new(entries: impl ExactSizeIterator<Item = Entry<Reserved>>) -> Self {
+    /// With what has to be sent for them.
+    fn new(entries: impl ExactSizeIterator<Item = Entry<Reserved>>) -> (Self, Vec<PublicShare>) {
         let mut shares = Vec::with_capacity(entries.len());
         let mut keys = Vec::with_capacity(entries.len());
         for Entry {
@@ -125,10 +129,7 @@ impl Shares {
             shares.push((group, share));
             keys.push(Entry { group, key });
         }
-        Self {
-            keys,
-            extension: extension::client_key_shares(&shares),
-        }
+        (Self { keys }, shares)
     }
 }
 
@@ -138,11 +139,12 @@ pub(crate) struct ClientExchange {
 }
 
 impl ClientExchange {
+    /// A key for each of `groups`, and the shares of the `first` ones for the first hello.
     pub(crate) fn new(
         groups: &[Group],
         first: &[Group],
         rng: &mut impl CryptoRng,
-    ) -> Result<Self, Error> {
+    ) -> Result<(Self, Vec<PublicShare>), Error> {
         let mut reserved = Vec::with_capacity(groups.len().saturating_sub(first.len()));
         let mut send = Vec::with_capacity(first.len());
         for &group in groups {
@@ -159,45 +161,45 @@ impl ClientExchange {
         if !send.iter().map(|e| e.group).eq(first.iter().copied()) {
             return Err(InternalFault::FirstShares.into());
         }
-        Ok(Self {
-            reserved,
-            sent: Shares::new(send.into_iter()),
-        })
-    }
-
-    pub(crate) fn extension(&self) -> RawExtension {
-        self.sent.extension.clone()
+        let (sent, shares) = Shares::new(send.into_iter());
+        Ok((Self { reserved, sent }, shares))
     }
 
     /// RFC 9846 §§4.2.4 and 4.3.8. Only an offered group without a share can be
     /// requested. No second retry is possible, even after just a cookie.
-    pub(crate) fn retry(mut self, group: Option<Group>) -> Result<Shares, Error> {
-        let unused = self.reserved;
-        if let Some(group) = group {
-            let selected = unused
-                .into_iter()
-                .find(|key| key.group == group)
-                .ok_or_else(|| {
-                    if self.sent.keys.iter().any(|key| key.group == group) {
-                        ProtocolFault::RetryShared
-                    } else {
-                        ProtocolFault::RetryUnoffered
-                    }
-                })?;
-            self.sent = Shares::new(core::iter::once(selected));
-        }
-        Ok(self.sent)
+    ///
+    /// For a group it has the one share of the second hello. Without one, after a mere cookie, the
+    /// first shares stand, and the second hello repeats them as they were sent.
+    pub(crate) fn retry(
+        self,
+        group: Option<Group>,
+    ) -> Result<(Shares, Option<PublicShare>), Error> {
+        let Some(group) = group else {
+            return Ok((self.sent, None));
+        };
+        let selected = self
+            .reserved
+            .into_iter()
+            .find(|key| key.group == group)
+            .ok_or_else(|| {
+                if self.sent.keys.iter().any(|key| key.group == group) {
+                    ProtocolFault::RetryShared
+                } else {
+                    ProtocolFault::RetryUnoffered
+                }
+            })?;
+        let (share, key) = selected.key.share();
+        let keys = alloc::vec![Entry { group, key }];
+        Ok((Shares { keys }, Some((group, share))))
     }
     pub(crate) fn sent(self) -> Shares {
         self.sent
     }
 }
 impl Shares {
-    pub(crate) fn extension(&self) -> RawExtension {
-        self.extension.clone()
-    }
-    pub(crate) fn agree(self, share: extension::ServerShare<'_>) -> Result<Shared, Error> {
-        self.secret(share.group, share.bytes).map(Shared)
+    /// With the owner of the share `peer`, which a ServerHello has for `group`.
+    pub(crate) fn agree(self, group: Group, peer: &[u8]) -> Result<Shared, Error> {
+        self.secret(group, peer).map(Shared)
     }
     fn secret(&self, group: Group, peer: &[u8]) -> Result<EcdheSecret, Error> {
         const FROM: HandshakeMessage = HandshakeMessage::ServerHello;
@@ -227,19 +229,16 @@ impl Shares {
     }
 }
 
-/// The share and the secret of a server, for the share `peer` of the ClientHello.
+/// The share and the secret of a server.
 pub(crate) struct Answer {
-    pub(crate) share: RawExtension,
+    pub(crate) share: Vec<u8>,
     pub(crate) shared: Shared,
 }
-pub(crate) fn server(
-    share: crate::tls::codec::offer::ClientShare<'_>,
-    rng: &mut impl CryptoRng,
-) -> Result<Answer, Error> {
-    let group = share.group;
-    let (bytes, secret) = answer(group, share.bytes, rng)?;
+/// For the share `peer`, which the ClientHello has for `group`.
+pub(crate) fn server(group: Group, peer: &[u8], rng: &mut impl CryptoRng) -> Result<Answer, Error> {
+    let (share, secret) = answer(group, peer, rng)?;
     Ok(Answer {
-        share: extension::server_key_share(group, &bytes),
+        share,
         shared: Shared(secret),
     })
 }
@@ -324,34 +323,37 @@ mod tests {
     #[test]
     fn a_retry_has_a_key_of_its_own() {
         let mut rng = crate::test_util::drbg(b"retry", b"nonce");
-        let only = |(ty, body): RawExtension| {
-            assert_eq!(ty, crate::tls::codec::ExtensionType::KEY_SHARE);
-            let shares = extension::parse_client_key_shares(&body).unwrap();
-            let [(group, bytes)] = &shares[..] else {
-                panic!("one share and not {}", shares.len());
-            };
-            // X25519 is behind ML-KEM in the hybrid.
-            (*group, bytes.clone(), bytes[bytes.len() - 32..].to_vec())
-        };
+        // It is behind ML-KEM in the hybrid.
+        let x25519 = |(_, share): &PublicShare| share[share.len() - 32..].to_vec();
         for (sent, asked) in [
             (Group::X25519, Group::X25519MlKem768),
             (Group::X25519MlKem768, Group::X25519),
         ] {
-            let exchange = ClientExchange::new(&[sent, asked], &[sent], &mut rng).unwrap();
-            let first = only(exchange.extension());
-            assert_eq!(first.0, sent.to_wire());
-            let shares = exchange.retry(Some(asked)).unwrap();
-            let second = only(shares.extension());
-            assert_eq!(second.0, asked.to_wire());
-            assert_ne!(first.2, second.2, "the key of {sent:?} was sent again");
-
-            let share = crate::tls::codec::offer::ClientShare {
-                group: asked,
-                bytes: &second.1,
+            let both = [sent, asked];
+            let (exchange, first) = ClientExchange::new(&both, &[sent], &mut rng).unwrap();
+            let [first] = &first[..] else {
+                panic!("one share and not {}", first.len());
             };
-            let answer = server(share, &mut rng).unwrap();
-            let share = extension::parse_server_key_share(&answer.share.1).unwrap();
-            let agreed = shares.agree(share).unwrap();
+            assert_eq!(first.0, sent);
+            let (shares, second) = exchange.retry(Some(asked)).unwrap();
+            let second = second.unwrap();
+            assert_eq!(second.0, asked);
+            assert_ne!(
+                x25519(first),
+                x25519(&second),
+                "the key of {sent:?} was sent again"
+            );
+
+            let answer = server(asked, &second.1, &mut rng).unwrap();
+            let agreed = shares.agree(asked, &answer.share).unwrap();
+            assert_eq!(agreed.bytes(), answer.shared.bytes());
+
+            // A mere cookie leaves the key and its share as they are.
+            let (exchange, first) = ClientExchange::new(&both, &[sent], &mut rng).unwrap();
+            let (shares, second) = exchange.retry(None).unwrap();
+            assert_eq!(second, None);
+            let answer = server(sent, &first[0].1, &mut rng).unwrap();
+            let agreed = shares.agree(sent, &answer.share).unwrap();
             assert_eq!(agreed.bytes(), answer.shared.bytes());
         }
     }

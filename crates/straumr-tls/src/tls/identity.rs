@@ -1,11 +1,11 @@
 //! Who this end is: a certificate chain and what signs for its leaf.
 
-use super::codec::SignatureScheme;
 use super::config::ConfigError;
-use super::crypto::SigKind;
 use super::signer::HandshakeSigner;
 use super::{CertChain, ProtocolVersion};
-use crate::signature_registry::{SignaturePolicy, Use, find_by_tls_scheme, in_tls12};
+use crate::signature_registry::{
+    SigKind, SignaturePolicy, SignatureScheme, Use, find_by_tls_scheme, in_tls12,
+};
 #[cfg(test)]
 use crate::x509::Certificate;
 #[cfg(test)]
@@ -19,6 +19,8 @@ use alloc::vec::Vec;
 use straumr_crypto::ec::EcdsaPrivateKey;
 use straumr_crypto::keys::{AnyPrivateKey, AnyPublicKey};
 use straumr_crypto::rsa::RsaPrivateKey;
+
+pub(in crate::tls) mod signing;
 
 /// A signing key for the local endpoint (server certificate signing, or
 /// client mTLS signing).
@@ -567,7 +569,7 @@ impl ServerIdentity {
     /// `build` of the server to say.
     pub fn stapled_ocsp_response(mut self, der: Vec<u8>) -> Result<Self, ConfigError> {
         // Size first: it bounds what is parsed.
-        super::codec::extension::check_status(&der)?;
+        super::config::staples::check_status(&der)?;
         let der = straumr_pki::local::ocsp_staple(der).map_err(ConfigError::StapledOcsp)?;
         self.ocsp_response = Some(der.into());
         Ok(self)
@@ -585,7 +587,7 @@ impl ServerIdentity {
     /// certificates the issuer signed.
     pub fn stapled_crl(mut self, der: Vec<u8>) -> Result<Self, ConfigError> {
         // Size first: it bounds what is parsed.
-        super::codec::extension::check_staples(None, Some(&der))?;
+        super::config::staples::check_staples(None, Some(&der))?;
         StapledCrl::check_for_server(&der)?;
         self.crl = Some(der.into());
         Ok(self)
@@ -650,7 +652,7 @@ impl ServerIdentity {
     // Exercise the message length limits independently of the OCSP encoding.
     pub(super) fn with_ocsp_size(mut self, size: usize) -> Self {
         let der = alloc::vec![0; size];
-        super::codec::extension::check_status(&der).unwrap();
+        super::config::staples::check_status(&der).unwrap();
         self.ocsp_response = Some(der.into());
         self
     }
@@ -677,13 +679,13 @@ mod tests {
     use super::*;
     use crate::test_util::p384_key;
     use crate::tls::{Error, LocalSigner, SignOp};
-    use crate::x509::cert::build_tbs_raw;
     use crate::x509::{CertSigner, DistinguishedName, Extension, Time, Validity};
     use ProtocolVersion::{TLSv1_2, TLSv1_3};
     use alloc::vec;
     use straumr_base::entropy::EntropySource;
     use straumr_crypto::der::{algorithm_identifier, encode_bit_string, encode_sequence};
     use straumr_crypto::ec::CurveId;
+    use straumr_pki::issue::fixtures::build_tbs_raw;
 
     fn leaf_of(signer: &CertSigner<'_>) -> Vec<u8> {
         let validity = crate::test_dates::validity();
@@ -979,7 +981,7 @@ mod tests {
         let leaf = Certificate::fixture(
             &CertSigner::Ecdsa(&p384_key(b"authority")),
             &DistinguishedName::common_name("ca"),
-            Ok(crate::x509::Profile::from_extensions(
+            Ok(straumr_pki::issue::Profile::from_extensions(
                 &DistinguishedName::new(),
                 &AnyPublicKey::Ecdsa(key.public_key()),
                 &Validity::new(Time::from_unix(1), Time::from_unix(2)).unwrap(),

@@ -19,7 +19,7 @@ use super::config::ClientConfig;
 use super::config::ServerConfig;
 use super::error::{AlertDescription, Error, InternalFault};
 use super::groups::NamedGroup;
-use super::version::ProtocolVersion;
+use crate::version::ProtocolVersion;
 use alloc::sync::Arc;
 
 /// Disposition of a local fatal alert. Queueing does not imply delivery.
@@ -638,12 +638,12 @@ impl Connection {
     }
 
     pub(crate) fn reply_required(&self) -> bool {
-        self.session.seen().reply_required()
+        self.session.seen().close_state().reply_required()
     }
 
     /// Whether [`close`](Self::close) has queued a close_notify, by whatever driver it was called.
     pub(crate) fn said_goodbye(&self) -> bool {
-        self.session.seen().sent_close_notify()
+        self.session.seen().close_state().sent
     }
 
     /// Forgets the secrets of a connection that its driver knows to be over, although
@@ -716,7 +716,7 @@ impl Connection {
     /// EOF-delimited application framing should treat that as a
     /// truncation attack and reject the data.
     pub fn received_close_notify(&self) -> bool {
-        self.session.seen().received_close_notify()
+        self.session.seen().close_state().received
     }
 
     /// The facts observed together, including those preserved after failure.

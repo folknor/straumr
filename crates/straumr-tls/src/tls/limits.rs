@@ -2,8 +2,8 @@
 //! make them hold, and every number and time that they go by. Each one is documented here,
 //! beside the relationships between them, which are checked at compile time. In the rest of
 //! `tls/` and in `stream/` a constant that is a number or a time is part of a wire format
-//! (`brokkr.toml` checks). What a certificate may hold and what a path may cost is in
-//! `x509/limits.rs`. The number of certificates in a message follows from that and is
+//! (`brokkr.toml` checks). What a certificate may hold and what a path may cost is for
+//! `straumr-pki` to say, and with it the number of certificates in a message,
 //! `straumr_pki::MAX_CERTIFICATE_ENTRIES`.
 //!
 //! # A peer that sends nothing useful
@@ -47,7 +47,7 @@
 //! below the looser layer it backs up, and keep a real handshake well inside
 //! all of them.
 
-use super::{Error, TlsLimit};
+use crate::tls::error::{Error, TlsLimit};
 
 mod sizes;
 pub use sizes::{
@@ -57,7 +57,7 @@ pub use sizes::{
 pub(crate) use sizes::{PeerLimit, RecordLimits};
 pub(crate) mod scheduling {
     //! Driver budgets, polling and worker lifetimes.
-    use super::{MAX_FRAGMENT, MAX_PLAINTEXT_FRAGMENT, RECORD_HEADER_LEN};
+    use crate::tls::limits::{MAX_FRAGMENT, MAX_PLAINTEXT_FRAGMENT, RECORD_HEADER_LEN};
     use core::{num::NonZeroU32, time::Duration};
     /// Reads on an open connection.
     #[cfg(any(feature = "tokio", feature = "futures-io"))]
@@ -382,6 +382,9 @@ pub(crate) const MAX_HRR_COOKIE_LEN: Bound<usize> = Bound::new(8 * 1024, TlsLimi
 
 /// Leave room for the retry cookie and the other ClientHello extensions.
 pub(crate) const MAX_ALPN_BYTES: usize = u16::MAX as usize - MAX_HRR_COOKIE_LEN.max() - 8 * 1024;
+// An extension has 16 bits for its length, and the list in it two bytes for its own. The offer is
+// encoded without another check, so whoever raises the budget above that is told here.
+const _: () = assert!(MAX_ALPN_BYTES <= u16::MAX as usize - 2);
 
 /// Upper bound on the number of extensions accepted in a single list, of which a
 /// TLS 1.3 Certificate has one for each entry. Real hellos carry well under 30 even with GREASE + ECH
@@ -443,7 +446,7 @@ const _: () = {
 // fits inside the driver's quiet budget.
 const _: () = assert!(MAX_QUIET_BYTES.max() >= 4 * MAX_HANDSHAKE_MESSAGE.max());
 pub(crate) const fn protected_fragment(bytes: usize) -> usize {
-    bytes + 1 + super::crypto::AEAD_TAG_LEN
+    bytes + 1 + straumr_crypto::cipher::AeadTag::LEN
 }
 
 pub(crate) const fn unpadded_wire(bytes: usize) -> usize {
@@ -571,7 +574,7 @@ fn published_limits_match_the_engines() {
     for source in [
         config,
         include_str!("config/error.rs"),
-        include_str!("codec/extension.rs"),
+        include_str!("config/alpn.rs"),
     ] {
         assert!(source.contains(&format!("{MAX_ALPN_BYTES} bytes")));
     }

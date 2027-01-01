@@ -2,8 +2,8 @@
 
 use super::handshake::{encode_extensions, encode_handshake, hs_type};
 use super::{Cursor, Error, RawExtension, parse_extensions, with_len_u24};
-use crate::tls::Role;
-use crate::tls::{FormRule, HandshakeField, HandshakeMessage, ProtocolFault};
+use crate::model::TlsRole as Role;
+use crate::tls::fault::{FormRule, HandshakeField, HandshakeMessage, ProtocolFault};
 use alloc::vec::Vec;
 use straumr_pki::ChainBudget;
 
@@ -34,11 +34,11 @@ impl<'a> CertificateList<'a> {
     /// Send DER directly from the configured chain. Only a TLS 1.3
     /// server has per-entry extensions to supply.
     pub(crate) fn encode(
-        chain: Option<&crate::tls::CertChain>,
+        chain: Option<&straumr_pki::CertChain>,
         format: CertificateFormat,
         extensions: impl Fn(usize) -> Vec<RawExtension>,
     ) -> Vec<u8> {
-        let chain = chain.map_or(&[][..], crate::tls::CertChain::as_slice);
+        let chain = chain.map_or(&[][..], straumr_pki::CertChain::as_slice);
         // Reserve the list and its length prefixes. Staple sizes are
         // known only when the server supplies the entry extensions.
         let tls13 = usize::from(!matches!(format, CertificateFormat::Tls12(_)));
@@ -131,7 +131,7 @@ impl<'a> CertificateList<'a> {
 mod tests {
     use super::{CertificateFormat::*, CertificateList, Role};
     use crate::tls::codec::ExtensionType;
-    use crate::tls::{
+    use crate::tls::fault::{
         FormRule as R, HandshakeField as F, HandshakeMessage as M, ProtocolFault as P,
     };
     use alloc::vec::Vec;
@@ -139,7 +139,7 @@ mod tests {
     #[test]
     fn only_tls13_frames_context_and_entry_extensions() {
         let chain =
-            crate::tls::CertChain::new(alloc::vec![alloc::vec![1], alloc::vec![2]]).unwrap();
+            straumr_pki::CertChain::new(alloc::vec![alloc::vec![1], alloc::vec![2]]).unwrap();
         assert_eq!(
             CertificateList::encode(Some(&chain), Tls12(Role::Server), |_| unreachable!()),
             [11, 0, 0, 11, 0, 0, 8, 0, 0, 1, 1, 0, 0, 1, 2]
@@ -203,7 +203,7 @@ mod tests {
     /// Before anything reads it, whoever is trusted. The entries around it are fine.
     #[test]
     fn a_certificate_has_its_limit_in_the_list() {
-        use crate::tls::Error;
+        use crate::tls::error::Error;
         use straumr_pki::{CertificateError as Fault, CertificateReason, PathLimit};
         let most = straumr_pki::MAX_CERTIFICATE_BYTES;
         for format in [
@@ -212,7 +212,7 @@ mod tests {
             Tls13(Role::Client),
         ] {
             for (len, fits) in [(most, true), (most + 1, false)] {
-                let chain = crate::tls::CertChain::new(alloc::vec![
+                let chain = straumr_pki::CertChain::new(alloc::vec![
                     alloc::vec![1],
                     alloc::vec![2; len],
                     alloc::vec![3]
@@ -221,7 +221,7 @@ mod tests {
                 let message = CertificateList::encode(Some(&chain), format, |_| Vec::new());
                 let list = CertificateList::decode(&message[4..], format).map(|list| list.len());
                 let reason = CertificateReason::Limit(PathLimit::CertificateBytes);
-                let over = Error::from(Fault::positioned(reason, crate::tls::ChainIndex(1)));
+                let over = Error::from(Fault::positioned(reason, crate::model::ChainIndex(1)));
                 assert_eq!(list, if fits { Ok(3) } else { Err(over) });
             }
         }
@@ -250,9 +250,10 @@ mod tests {
     fn chain_limit_matches_path_builder() {
         let limit = straumr_pki::MAX_CERTIFICATE_ENTRIES;
         assert_eq!(limit, 64);
-        let over = crate::tls::PathLimit::CertificateCount;
-        let over =
-            crate::tls::Error::Certificate(crate::tls::CertificateReason::Limit(over).into());
+        let over = straumr_pki::PathLimit::CertificateCount;
+        let over = crate::tls::error::Error::Certificate(
+            straumr_pki::CertificateReason::Limit(over).into(),
+        );
         for count in [17, limit - 1, limit, limit + 1] {
             for (format, front, entry) in [
                 (Tls12(Role::Server), &[][..], &[0, 0, 1, 42][..]),

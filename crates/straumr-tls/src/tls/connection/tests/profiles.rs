@@ -26,8 +26,7 @@ use crate::tls::{
 };
 use crate::tls::{PrivateAuthentication as Auth, PrivateExchange as Exchange};
 use crate::x509::{
-    CertSigner, Certificate, DistinguishedName, Extension, ResponseData, SignatureAlgorithm,
-    extension, oid,
+    CertSigner, Certificate, DistinguishedName, Extension, SignatureAlgorithm, extension, oid,
 };
 use alloc::{format, string::String, sync::Arc, vec, vec::Vec};
 use straumr_crypto::algorithm_oid;
@@ -36,6 +35,7 @@ use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
 use straumr_crypto::hash::{Sha256, Sha384, Sha512};
 use straumr_crypto::keys::AnyPublicKey;
 use straumr_crypto::mldsa::{ParameterSet, PrivateKey};
+use straumr_pki::issue::fixtures::ResponseData;
 
 /// What a policy starts from and what was taken away.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -241,7 +241,7 @@ impl Party {
         sign: impl Fn(&[u8]) -> Vec<u8>,
     ) -> Vec<u8> {
         use straumr_crypto::der::{encode_bit_string, encode_sequence};
-        let tbs = crate::x509::cert::build_tbs_raw(
+        let tbs = straumr_pki::issue::fixtures::build_tbs_raw(
             serial,
             &self.name.to_der(),
             &subject.name.to_der(),
@@ -266,7 +266,7 @@ impl Party {
     }
 
     fn leaf(&self, subject: &Self) -> Vec<u8> {
-        let extensions = crate::x509::cert::legacy_extensions(false, &[HOST]);
+        let extensions = straumr_pki::issue::fixtures::legacy_extensions(false, &[HOST]);
         self.certify(subject, 7, &extensions)
     }
 
@@ -387,7 +387,7 @@ fn lying_server(client: &crate::tls::ClientTarget, server: &ServerConfig, lie: &
                 }
                 if let Some((scheme, key)) = lie.signs {
                     let mut over = codec::signed_message(
-                        crate::tls::crypto::prf::Randoms {
+                        crate::tls::codec::Randoms {
                             client: &ours,
                             server: &theirs,
                         },
@@ -876,7 +876,7 @@ fn a_profile_takes_more_certificates_than_it_can_name() {
     let judge = client(ClientPolicy::private(), &roots).build().unwrap();
     let advice = judge.offer().certificate_schemes().map(<[_]>::to_vec);
     assert_eq!(advice, Some(vec![SignatureScheme::numbered(0x0503)]));
-    let extensions = crate::x509::cert::legacy_extensions(false, &[HOST]);
+    let extensions = straumr_pki::issue::fixtures::legacy_extensions(false, &[HOST]);
     for (algorithm, scheme) in [
         (algorithm_oid::ECDSA_WITH_SHA256, 0x0403),
         (algorithm_oid::ECDSA_WITH_SHA384, 0x0503),
@@ -1027,8 +1027,8 @@ fn the_exact_terms_of_each_server_profile() {
                 (request.cert_types, request.cas),
                 (
                     vec![
-                        crate::tls::crypto::SigKind::Rsa,
-                        crate::tls::crypto::SigKind::Ecdsa
+                        crate::signature_registry::SigKind::Rsa,
+                        crate::signature_registry::SigKind::Ecdsa
                     ],
                     vec![]
                 )

@@ -10,6 +10,10 @@ use crate::tls::{
 use alloc::vec::Vec;
 use straumr_base::wipe::Bytes;
 
+mod layer;
+pub(crate) use layer::RecordLayer;
+pub(super) use layer::{Incoming, KeyUpdates, send};
+
 /// Bound consecutive empty records separately from the bytes awaiting
 /// collection by the application. Reading must not reset the empty count.
 /// The other quiet-peer bounds, and how they relate, are in `tls::limits`.
@@ -107,6 +111,37 @@ pub(crate) struct RecordBuffers {
     /// Decrypted application data awaiting the application.
     pub(super) app_in: Bytes,
     pub(super) budget: ReceiveBudget,
+    /// The peer's `close_notify` was processed: nothing it sends afterwards
+    /// is read (RFC 8446 §6.1). Lets callers tell a graceful shutdown from
+    /// an abrupt transport close (truncation), which the engine's closed
+    /// state alone cannot. One before the handshake completes ends it with an error instead.
+    pub(super) received_close_notify: bool,
+}
+
+/// Which goodbyes there were.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CloseState {
+    /// Ours is queued.
+    pub(crate) sent: bool,
+    /// The peer's was read.
+    pub(crate) received: bool,
+    /// The one calls for the other.
+    mutual: bool,
+}
+
+impl CloseState {
+    /// Before the hello of the peer, in whose place a `close_notify` is an error.
+    pub(crate) fn opening(sent: bool) -> Self {
+        Self {
+            sent,
+            ..Self::default()
+        }
+    }
+    /// The peer has closed, and this protocol requires our write side to close too. That stays so
+    /// once it has.
+    pub(crate) fn reply_required(self) -> bool {
+        self.received && self.mutual
+    }
 }
 
 /// The queued prefix remains readable after a gap. No subsequent flight
@@ -248,10 +283,6 @@ impl RecordBuffers {
 
     pub(crate) fn write_tls_into(&mut self, out: &mut Vec<u8>) -> usize {
         drain_into(&mut self.output.bytes, out)
-    }
-
-    pub(crate) fn wants_write(&self) -> bool {
-        !self.output.bytes.is_empty()
     }
 
     pub(crate) fn pending_output(&self) -> usize {

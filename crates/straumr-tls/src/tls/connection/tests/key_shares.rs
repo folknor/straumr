@@ -1,9 +1,9 @@
 //! A bad key share gets one answer, whichever version, role and group it is for.
 use super::peer::records;
 use super::*;
+use crate::tls::codec::Randoms;
 use crate::tls::codec::handshake12::{ClientKeyExchange, ServerKeyExchange, signed_message};
 use crate::tls::codec::{ClientRandom, ServerRandom};
-use crate::tls::crypto::prf::Randoms;
 use alloc::boxed::Box;
 
 /// The part of a share that is a point or an X25519 key. The rest is of ML-KEM.

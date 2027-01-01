@@ -30,7 +30,7 @@
 
 use super::aead::RecordCrypter;
 use super::suite::Suite13;
-use crate::tls::{Error, ExporterFault};
+use crate::tls::error::{Error, ExporterFault};
 use alloc::vec::Vec;
 use straumr_base::wipe::Zeroizing;
 use straumr_crypto::cipher::{AeadAlgorithm, AeadKey};
@@ -583,7 +583,7 @@ mod tests {
         ));
 
         let mut ks = Chain::new(
-            crate::tls::SupportedCipherSuite::Aes128GcmSha256
+            crate::tls::crypto::SupportedCipherSuite::Aes128GcmSha256
                 .params()
                 .tls13()
                 .unwrap(),

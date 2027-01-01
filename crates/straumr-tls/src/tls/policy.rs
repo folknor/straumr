@@ -10,16 +10,19 @@
 //! or a first key share for one. The profile is no type parameter: every holder of a
 //! configuration would have to carry it, for checks that `build` makes as well.
 
-use super::codec::SignatureScheme;
-use super::config::{ConfigError, Versions};
-use super::groups::{self, NamedGroup, PrivateExchange};
+use super::config::ConfigError;
+use super::groups::NamedGroup;
 use super::identity::Identity;
 use super::plan::{ServerPlan, Wanted};
 use super::{ProtocolVersion, SupportedCipherSuite};
-use crate::signature_registry::SignaturePolicy;
+use crate::signature_registry::{SigKind, SignaturePolicy, SignatureScheme};
+use crate::version::Versions;
 use alloc::vec::Vec;
 use straumr_crypto::ec::CurveId;
 use straumr_pki::IssuerPolicy;
+
+pub(super) mod groups;
+pub use groups::PrivateExchange;
 
 /// Authentication at both ends of a private connection, including issuers
 /// and revocation evidence. ML-DSA includes the 44, 65 and 87 parameter sets.
@@ -102,8 +105,8 @@ impl Profile {
     /// Best first.
     const fn groups(self) -> &'static [NamedGroup] {
         match self {
-            Self::PublicClient => &NamedGroup::CLIENT,
-            Self::PublicServer => &NamedGroup::SERVER,
+            Self::PublicClient => &groups::CLIENT,
+            Self::PublicServer => &groups::SERVER,
             Self::Private(exchange, _) => exchange.groups(),
         }
     }
@@ -380,7 +383,7 @@ impl<T> Capability<T> {
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub(crate) struct SigningSchemes {
-    pub tls12: Option<Capability<super::crypto::SigKind>>,
+    pub tls12: Option<Capability<SigKind>>,
     pub tls13: Option<Capability<()>>,
 }
 impl SigningSchemes {

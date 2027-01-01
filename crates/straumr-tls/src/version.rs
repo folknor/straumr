@@ -1,4 +1,6 @@
 //! TLS wire identifiers. Connections accept only TLS 1.2 and TLS 1.3.
+//!
+//! Every layer of this crate uses them, so this imports none of those.
 
 /// A code without a protocol spelling. The identifier type prevents
 /// moving an unknown code from one registry to another.

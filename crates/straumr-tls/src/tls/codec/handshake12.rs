@@ -7,18 +7,20 @@
 //! cannot accidentally cross-pollinate.
 
 use super::{
-    Cursor, SignatureScheme,
+    Cursor, Randoms,
     handshake::{encode_handshake, hs_type},
     put_u8, put_u16, with_len_u8, with_len_u16,
 };
-use crate::tls::{
-    Error, FormRule, HandshakeField as Field, HandshakeMessage as Message, ProtocolFault,
+use crate::signature_registry::{SigKind, SignatureScheme};
+use crate::tls::error::Error;
+use crate::tls::fault::{
+    FormRule, HandshakeField as Field, HandshakeMessage as Message, ProtocolFault,
 };
+use crate::tls::groups::Group12;
 use alloc::vec::Vec;
 
 /// `ECCurveType` for a curve given by its name (RFC 8422 §5.4).
 const NAMED_CURVE: u8 = 3;
-use crate::tls::crypto::SigKind;
 
 impl SigKind {
     fn certificate_type(self) -> u8 {
@@ -63,7 +65,7 @@ pub(crate) fn encode_certificate_status(ocsp: &[u8]) -> Vec<u8> {
 /// the value as a [`SignatureScheme`] u16 round-trips losslessly.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ServerKeyExchange {
-    pub(crate) group: crate::tls::groups::Group12,
+    pub(crate) group: Group12,
     pub(crate) point: Vec<u8>,
     pub(crate) scheme: SignatureScheme,
     pub(crate) signature: Vec<u8>,
@@ -96,8 +98,8 @@ impl ServerKeyExchange {
         let signature = c.vec_u16(THIS.field(Field::Signature))?.to_vec();
         c.end(THIS.field(Field::Body))?;
         Ok(ServerKeyExchange {
-            group: crate::tls::NamedGroup::from_codepoint(code)
-                .and_then(crate::tls::NamedGroup::tls12)
+            group: crate::tls::groups::NamedGroup::from_codepoint(code)
+                .and_then(crate::tls::groups::NamedGroup::tls12)
                 .ok_or(ProtocolFault::UnofferedGroup12)?,
             point,
             scheme: SignatureScheme::from_codepoint(signature_code)
@@ -118,18 +120,14 @@ impl ServerKeyExchange {
 ///
 /// This is exposed because the message lives in the codec but the
 /// `client_random` / `server_random` come from the connection state.
-pub(crate) fn signed_message(
-    randoms: crate::tls::crypto::prf::Randoms<'_>,
-    group: crate::tls::groups::Group12,
-    point: &[u8],
-) -> Vec<u8> {
+pub(crate) fn signed_message(randoms: Randoms<'_>, group: Group12, point: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(32 + 32 + 1 + 2 + 1 + point.len());
     out.extend_from_slice(&randoms.hello_order());
     write_parameters(&mut out, group, point);
     out
 }
 
-fn write_parameters(out: &mut Vec<u8>, group: crate::tls::groups::Group12, point: &[u8]) {
+fn write_parameters(out: &mut Vec<u8>, group: Group12, point: &[u8]) {
     put_u8(out, NAMED_CURVE);
     put_u16(out, group.name().codepoint());
     with_len_u8(out, |p| p.extend_from_slice(point));
@@ -329,7 +327,7 @@ mod tests {
     #[test]
     fn server_key_exchange_roundtrip() {
         let ske = ServerKeyExchange {
-            group: crate::tls::NamedGroup::Secp256r1.tls12().unwrap(),
+            group: crate::tls::groups::NamedGroup::Secp256r1.tls12().unwrap(),
             point: alloc::vec![0x04; 65], // uncompressed P-256 point shape
             scheme: SignatureScheme::ECDSA_SECP256R1_SHA256,
             signature: alloc::vec![0xab; 72],
@@ -522,9 +520,15 @@ mod tests {
     #[test]
     fn signed_message_layout() {
         for (group, length) in [
-            (crate::tls::NamedGroup::Secp256r1.tls12().unwrap(), 65),
-            (crate::tls::NamedGroup::Secp384r1.tls12().unwrap(), 97),
-            (crate::tls::NamedGroup::X25519.tls12().unwrap(), 32),
+            (
+                crate::tls::groups::NamedGroup::Secp256r1.tls12().unwrap(),
+                65,
+            ),
+            (
+                crate::tls::groups::NamedGroup::Secp384r1.tls12().unwrap(),
+                97,
+            ),
+            (crate::tls::groups::NamedGroup::X25519.tls12().unwrap(), 32),
         ] {
             let exchange = ServerKeyExchange {
                 group,
@@ -533,7 +537,7 @@ mod tests {
                 signature: alloc::vec![2; 72],
             };
             let signed = signed_message(
-                crate::tls::crypto::prf::Randoms {
+                Randoms {
                     client: &crate::tls::codec::ClientRandom([11; 32]),
                     server: &crate::tls::codec::ServerRandom([22; 32]),
                 },
@@ -547,11 +551,11 @@ mod tests {
         let sr = [0x22u8; 32];
         let point = [0x04u8, 0xaa, 0xbb, 0xcc];
         let m = signed_message(
-            crate::tls::crypto::prf::Randoms {
+            Randoms {
                 client: &crate::tls::codec::ClientRandom(cr),
                 server: &crate::tls::codec::ServerRandom(sr),
             },
-            crate::tls::NamedGroup::Secp256r1.tls12().unwrap(),
+            crate::tls::groups::NamedGroup::Secp256r1.tls12().unwrap(),
             &point,
         );
 
@@ -559,7 +563,11 @@ mod tests {
         expected.extend_from_slice(&cr);
         expected.extend_from_slice(&sr);
         expected.push(0x03); // curve_type
-        expected.extend_from_slice(&crate::tls::NamedGroup::Secp256r1.codepoint().to_be_bytes());
+        expected.extend_from_slice(
+            &crate::tls::groups::NamedGroup::Secp256r1
+                .codepoint()
+                .to_be_bytes(),
+        );
         expected.push(u8::try_from(point.len()).unwrap());
         expected.extend_from_slice(&point);
 

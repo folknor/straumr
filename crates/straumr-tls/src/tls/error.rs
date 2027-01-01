@@ -49,7 +49,7 @@ pub(crate) struct Alert {
     pub(crate) description: AlertDescription,
 }
 
-pub use super::version::AlertDescription;
+pub use crate::version::AlertDescription;
 
 impl core::fmt::Display for AlertDescription {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -236,10 +236,6 @@ pub enum InternalFault {
     ExtensionsLength,
     /// Our server name exceeds the SNI extension length.
     ServerNameLength,
-    /// The engine has no traffic secrets for KeyUpdate.
-    MissingTrafficSecrets,
-    /// The engine has no application read key for KeyUpdate.
-    MissingApplicationEpoch,
     /// The peer's point was read for one curve, and our key is on another.
     KeyExchangeCurve,
     /// A record we built is longer than TLS allows.
@@ -482,8 +478,6 @@ impl core::fmt::Display for InternalFault {
             Self::ExtensionLength => "a ClientHello extension we built exceeds its wire length",
             Self::ExtensionsLength => "our ClientHello extension list exceeds its wire length",
             Self::ServerNameLength => "our server name exceeds the SNI extension length",
-            Self::MissingTrafficSecrets => "the engine has no traffic secrets for KeyUpdate",
-            Self::MissingApplicationEpoch => "the engine has no application read key for KeyUpdate",
             Self::KeyExchangeCurve => "our key and the peer's point were read for two curves",
             Self::RecordLength => "a TLS record we built is longer than TLS allows",
             Self::RecordSeal(_) => "could not seal an outgoing TLS record",

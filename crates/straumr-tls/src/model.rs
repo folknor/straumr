@@ -2,8 +2,9 @@
 use straumr_base::ids::*;
 // How TLS with a peer failed, in the words that the events of every crate share.
 
-use crate::tls::CertificateRejection;
-use crate::tls::{AlertDescription, Mismatch, RetryRequest};
+use crate::tls::error::{Mismatch, RetryRequest, TlsLimit};
+use crate::version::AlertDescription;
+use straumr_pki::CertificateRejection;
 /// A local failure while scheduling or retrieving asynchronous TLS work.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -102,7 +103,7 @@ pub enum TlsFailure {
     /// The peer's `Finished` is not the one of this handshake.
     Finished,
     /// A bound on what this side takes or keeps, or on what one key may protect.
-    Limit(crate::tls::TlsLimit),
+    Limit(TlsLimit),
     /// The connection ended without the peer's `close_notify`.
     Truncated,
     /// Nobody could check the certificate of the peer. That says nothing about it.

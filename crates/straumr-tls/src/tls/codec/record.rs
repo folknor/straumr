@@ -5,8 +5,10 @@
 //! `application_data` and protects the fragment with AEAD (handled in the
 //! record-protection layer); here we only frame the opaque payload.
 
+use crate::tls::error::{Error, InternalFault};
+use crate::tls::fault::RecordRule;
 use crate::tls::limits::{MAX_FRAGMENT, MAX_PLAINTEXT_FRAGMENT, RECORD_HEADER_LEN};
-use crate::tls::{ContentType, Error, InternalFault, ProtocolVersion, RecordRule};
+use crate::version::{ContentType, ProtocolVersion};
 use alloc::vec::Vec;
 
 /// Preserve the received legacy version for authentication.

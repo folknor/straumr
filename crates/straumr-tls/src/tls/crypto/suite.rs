@@ -2,37 +2,11 @@
 //! and AEAD.
 
 use super::schedule::HashAlg;
-use crate::tls::ProtocolVersion;
+use crate::signature_registry::SigKind;
 use crate::tls::codec::{CipherSuite, legacy_suite_name};
+use crate::version::ProtocolVersion;
 use alloc::vec::Vec;
 use straumr_crypto::cipher::AeadAlgorithm;
-
-/// The TLS 1.2 suite's authentication family.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(crate) enum SigKind {
-    Ecdsa,
-    Rsa,
-}
-
-impl SigKind {
-    /// A PSS-restricted leaf still authenticates ECDHE-RSA. The signature
-    /// registry enforces its restrictions on the actual proof.
-    pub(crate) fn of(key: &straumr_crypto::keys::AnyPublicKey) -> Option<Self> {
-        use straumr_crypto::keys::AnyPublicKey::*;
-        match key {
-            Ecdsa(_) => Some(Self::Ecdsa),
-            Rsa(_) | RsaPss(..) => Some(Self::Rsa),
-            MlDsa(_) | X25519(_) => None,
-        }
-    }
-
-    pub(crate) fn accepts(self, scheme: crate::tls::codec::SignatureScheme) -> bool {
-        match self {
-            Self::Rsa => scheme.is_rsa(),
-            Self::Ecdsa => scheme.is_ecdsa(),
-        }
-    }
-}
 
 /// The parameters of a supported TLS cipher suite.
 #[derive(Copy, Clone)]
@@ -102,7 +76,7 @@ macro_rules! implemented_suites {
             }
 
             /// The TLS version that negotiates this suite.
-            pub fn version(self) -> crate::tls::ProtocolVersion {
+            pub fn version(self) -> crate::version::ProtocolVersion {
                 self.params().version()
             }
 

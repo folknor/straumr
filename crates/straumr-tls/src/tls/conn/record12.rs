@@ -8,9 +8,8 @@
 //!
 //! [`ConnectionCore`]: super::record13::ConnectionCore
 
-use super::engine::{Inbound, Incoming, RecordLayer};
-use super::records::RecordBuffers;
-use super::records::{Output, Writer};
+use super::input::{Inbound, Received};
+use super::records::{Incoming, Output, RecordBuffers, RecordLayer, Writer};
 use crate::tls::InternalFault;
 use crate::tls::codec::{
     AlertAction, Framing, InboundAlertPolicy, MAX_PLAINTEXT_FRAGMENT, ParsedRecord,
@@ -59,7 +58,6 @@ pub(crate) struct Records12 {
     read: ReadEpoch12,
     /// The first byte of a two-byte alert split across records.
     alert_level: Option<AlertLevel>,
-    received_close_notify: bool,
     /// We have answered a request to renegotiate. There is one answer in the life of a
     /// connection, so that a peer that goes on asking cannot make us queue without bound.
     declined_renegotiation: bool,
@@ -68,7 +66,7 @@ pub(crate) struct Records12 {
 
 /// RFC 5246 §7.4.1.1 excludes a HelloRequest during the handshake
 /// from both the state machine and the transcript.
-pub(super) fn hello_request(message: super::engine::Received<'_>) -> Result<bool, Error> {
+pub(super) fn hello_request(message: Received<'_>) -> Result<bool, Error> {
     if message.name() != crate::tls::HandshakeMessage::HelloRequest {
         return Ok(false);
     }
@@ -88,7 +86,6 @@ impl Records12 {
             write: None,
             read: ReadEpoch12::Plaintext,
             alert_level: None,
-            received_close_notify: false,
             declined_renegotiation: false,
             limits: Default::default(),
         }
@@ -127,8 +124,11 @@ impl Records12 {
     }
 
     /// Sends our `ChangeCipherSpec` and protects everything after it under
-    /// `write`.
+    /// `write`. This happens once, and a second time changes and sends nothing.
     pub(super) fn change_write_key(&mut self, write: Box<RecordCrypter12>) -> Result<(), Error> {
+        if self.write.is_some() {
+            return Err(Error::Internal(InternalFault::RecordEpoch));
+        }
         self.io.output.plain(ContentType::ChangeCipherSpec, &[1])?;
         self.write = Some(write);
         Ok(())
@@ -266,7 +266,7 @@ impl Records12 {
             {
                 AlertAction::Continue => {}
                 action => {
-                    self.received_close_notify = action == AlertAction::Close;
+                    self.io.received_close_notify = action == AlertAction::Close;
                     return Ok(action);
                 }
             }
@@ -296,7 +296,7 @@ impl RecordLayer for Records12 {
         &mut self.io
     }
 
-    fn post_handshake(&mut self, message: super::engine::Received<'_>) -> Result<(), Error> {
+    fn post_handshake(&mut self, message: Received<'_>) -> Result<(), Error> {
         use crate::tls::HandshakeMessage as M;
         match (self.role, message.name()) {
             (Role::Client, M::HelloRequest) => {
@@ -357,13 +357,6 @@ impl RecordLayer for Records12 {
     }
 
     const VERSION: ProtocolVersion = ProtocolVersion::TLSv1_2;
-
-    fn reply_required(&self) -> bool {
-        self.received_close_notify
-    }
-    fn received_close_notify(&self) -> bool {
-        self.received_close_notify
-    }
 
     fn record_size_limit_negotiated(&self) -> bool {
         self.limits.receive.is_some()
@@ -638,5 +631,19 @@ mod tests {
         assert_eq!(records.open_application(), state);
         assert!(records.check_changed().is_err());
         assert!(!records.reads_application());
+    }
+
+    /// Ours would begin again with the same nonces.
+    #[test]
+    fn our_key_changes_once() {
+        let mut records = Records12::new(Role::Client, RecordBuffers::default());
+        assert_eq!(records.change_write_key(key()), Ok(()));
+        records.emit_handshake(&[20, 0, 0, 0]).unwrap();
+        assert!(!records.io.write_tls().is_empty());
+        let state = Err(Error::Internal(InternalFault::RecordEpoch));
+        assert_eq!(records.change_write_key(key()), state);
+        assert!(records.io.write_tls().is_empty());
+        assert_eq!(records.write.as_ref().unwrap().seq().0, 1);
+        records.check_write_error().unwrap();
     }
 }

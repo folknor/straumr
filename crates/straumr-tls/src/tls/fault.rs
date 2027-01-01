@@ -9,8 +9,9 @@
 //! The alert follows from the rule in one place, [`ProtocolFault::alert`]. So there is no way
 //! to refuse a message without saying why, or to give one rule two alerts.
 
-use super::codec::ExtensionType;
-use super::{AlertDescription, Error};
+use crate::tls::codec::ExtensionType;
+use crate::tls::error::Error;
+use crate::version::AlertDescription;
 use straumr_base::described;
 
 described! {
@@ -258,10 +259,10 @@ described! {
         FragmentLength = "a record says that it is longer than any record may be",
         PlaintextLength = "The record exceeds the plaintext limit."
             => "a record is longer than the {} bytes that plaintext may have"
-                [super::limits::MAX_PLAINTEXT_FRAGMENT],
+                [crate::tls::limits::MAX_PLAINTEXT_FRAGMENT],
         InnerPlaintextLength = "The protected record exceeds the inner plaintext limit."
             => "what a protected record holds is longer than {} bytes"
-                [super::limits::MAX_PLAINTEXT_FRAGMENT + 1],
+                [crate::tls::limits::MAX_PLAINTEXT_FRAGMENT + 1],
         NegotiatedLength = "a record is longer than the record_size_limit of this side",
         Version = "a record has another version than the one that was negotiated",
         ShortProtected = "a protected record is too short for what its cipher adds",
@@ -476,7 +477,7 @@ mod tests {
         ExtensionRule as E, ExtensionType as Ty, FormRule as R, HandshakeField as F,
         HandshakeMessage as M, KeyShareRule as K, ProtocolFault as P, RecordRule, VersionFault,
     };
-    use crate::tls::Error;
+    use crate::tls::error::Error;
     use alloc::string::ToString;
 
     #[test]

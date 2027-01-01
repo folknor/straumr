@@ -270,7 +270,7 @@ fn a_verifier_with_a_policy_judges_clients_too() {
     let client_leaf = Certificate::fixture(
         &CertSigner::Ecdsa(&ca.ca_key),
         &ca.ca_name,
-        Ok(crate::x509::Profile::from_extensions(
+        Ok(straumr_pki::issue::Profile::from_extensions(
             &DistinguishedName::common_name("client.example"),
             &straumr_crypto::keys::AnyPublicKey::Ecdsa(client_key.public_key()),
             &validity(),
@@ -331,7 +331,7 @@ fn a_verifier_with_a_policy_judges_clients_too() {
 /// no other time or exemption takes its place.
 #[test]
 fn a_policy_does_not_supply_a_missing_time_or_name() {
-    use crate::tls::config::{PeerRole, ServerEvidence};
+    use crate::tls::evidence::{PeerRole, ServerEvidence};
     use straumr_pki::ExpectedName;
     let ca = CaFixture::new(b"policy-gap-ca");
     let (leaf, _) = ca.issue(b"policy-gap", HOST, 5, &validity());

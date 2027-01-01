@@ -1,6 +1,6 @@
 //! The TLS 1.2 schemes that a certificate chain of our own asks of a peer.
 
-use super::codec::SignatureScheme;
+use crate::signature_registry::SignatureScheme;
 use alloc::vec::Vec;
 use straumr_pki::local::ShownChain;
 
@@ -22,7 +22,6 @@ mod tests {
         ClientConfig, ClientPolicy, ConfigError, Identity, IdentityError, ServerConfig, Trust,
     };
     use crate::tls::{ServerPolicy, SigningKey};
-    use crate::x509::cert::{build_tbs_raw, legacy_extensions};
     use crate::x509::extension::{basic_constraints, key_usage};
     use crate::x509::{CertSigner, DistinguishedName, Extension, KeyUsageBits};
     use crate::x509::{Certificate, Error};
@@ -34,6 +33,7 @@ mod tests {
     use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
     use straumr_crypto::hash::Sha1;
     use straumr_crypto::rsa::RsaPrivateKey;
+    use straumr_pki::issue::fixtures::{build_tbs_raw, legacy_extensions};
 
     fn ecdsa(curve: CurveId, seed: &[u8]) -> SigningKey {
         let mut rng = crate::test_util::drbg(seed, b"shown");
@@ -63,7 +63,7 @@ mod tests {
         Certificate::fixture(
             &signer(by.1),
             &name(by.0),
-            Ok(crate::x509::Profile::from_extensions(
+            Ok(straumr_pki::issue::Profile::from_extensions(
                 &name(to.0),
                 &key,
                 &validity(),

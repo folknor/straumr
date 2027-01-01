@@ -1,3 +1,5 @@
+//! What a verifier of the caller's is told about a peer, and what it answers with.
+
 use crate::x509::Time;
 use straumr_pki::ExpectedName;
 

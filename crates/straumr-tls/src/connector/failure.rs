@@ -423,7 +423,7 @@ mod tests {
             (RecordRule::EmptyHandshake.into(), true),
             (VersionFault::Tls13NotSelected.into(), true),
             (
-                Error::Internal(crate::tls::InternalFault::MissingTrafficSecrets),
+                Error::Internal(crate::tls::InternalFault::RecordEpoch),
                 false,
             ),
             (

@@ -307,7 +307,7 @@ fn tls12_client_refuses_a_second_certificate_request() {
 
     // One CertificateRequest is legal.
     let cr = CertificateRequest12 {
-        cert_types: alloc::vec![crate::tls::crypto::SigKind::Rsa], // rsa_sign
+        cert_types: alloc::vec![crate::signature_registry::SigKind::Rsa], // rsa_sign
         sig_schemes: alloc::vec![SignatureScheme::RSA_PSS_RSAE_SHA256],
         cas: Vec::new(),
     }

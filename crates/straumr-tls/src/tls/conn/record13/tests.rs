@@ -1,5 +1,8 @@
 use super::*;
+use crate::tls::TlsLimit;
 use crate::tls::codec::write_record;
+use crate::tls::crypto::RecordCrypter;
+use crate::tls::limits::KEY_UPDATE_SOFT_LIMIT;
 use crate::tls::{AlertDescription, AlertOutcome};
 use crate::tls::{FormRule, HandshakeField, ProtocolFault};
 use alloc::vec::Vec;
@@ -16,17 +19,20 @@ const AT: Inbound = Inbound {
 };
 
 impl ConnectionCore {
-    fn traffic(&self) -> Option<&UpdateState> {
-        self.traffic.as_ref()
+    fn updates_sent(&self) -> u64 {
+        self.protection.key_updates().sent
+    }
+    fn updates(&mut self) -> &mut epoch::ApplicationWrite {
+        self.protection.application_write().unwrap()
     }
     fn skipping_early_data(&self) -> bool {
-        match &self.read {
-            ReadEpoch::Plaintext { skip } | ReadEpoch::Handshake { skip, .. } => skip.is_some(),
-            ReadEpoch::Application { .. } => false,
-        }
+        self.protection.is_skipping()
+    }
+    fn write_seq(&mut self) -> Option<u64> {
+        self.protection.writer().map(|writer| writer.seq().0)
     }
     fn set_write_seq(&mut self, seq: u64) {
-        self.write.crypter().unwrap().set_seq_for_test(seq);
+        self.protection.writer().unwrap().set_seq_for_test(seq);
     }
     fn read_tls(&mut self, bytes: &[u8]) {
         self.io.feed(bytes);
@@ -44,7 +50,7 @@ impl ConnectionCore {
 
 /// The proof that a Finished was verified, which nothing else gives.
 fn finished() -> PeerFinished<crate::tls::conn::peer::ClientIdentity> {
-    use crate::tls::conn::engine::Received;
+    use crate::tls::conn::input::Received;
     use crate::tls::conn::peer::Demand;
     use crate::tls::connection::tests::fixtures::{V13, p256_server};
     let server = p256_server(V13).0.build().unwrap();
@@ -118,7 +124,9 @@ fn a_failed_fragment_stops_the_flight() {
     let mut core = ConnectionCore::new(Role::Client, RecordBuffers::default());
     core.emit_handshake(b"hello").unwrap();
     let prefix = core.io.output.buffer().clone();
-    core.set_write(crypter(&TrafficSecret::aes128([1; 32])));
+    let handshake = Box::new(TrafficSecret::aes128([1; 32]));
+    core.enter_handshake(HELLO, &handshake, &handshake, None)
+        .unwrap();
     let attempts = core::cell::Cell::new(0);
     core.emit_record_with(
         ContentType::Handshake,
@@ -131,11 +139,13 @@ fn a_failed_fragment_stops_the_flight() {
     let first = core.check_write_error().unwrap_err();
     // Only the first of three fragments was attempted, and that has used its number.
     assert_eq!(attempts.get(), 1);
-    assert_eq!(core.write_seq().map(|n| n.0), Some(1));
-    core.set_write(crypter(&TrafficSecret::aes128([2; 32])));
+    assert_eq!(core.write_seq(), Some(1));
+    core.install_application(&finished(), handshake).unwrap();
+    let fresh = Box::new(TrafficSecret::aes128([2; 32]));
+    assert_eq!(core.open_application_write(fresh), Err(first.clone()));
     core.emit_ccs().unwrap_err();
     core.emit_handshake(b"later").unwrap_err();
-    assert_eq!(core.write_seq().map(|n| n.0), Some(0));
+    assert_eq!(core.write_seq(), Some(0));
     assert_eq!(core.write_tls(), prefix);
     assert_eq!(core.check_write_error(), Err(first));
 }
@@ -145,7 +155,7 @@ fn a_failed_fragment_stops_the_flight() {
 #[test]
 fn a_write_that_no_key_carries_is_refused_before_the_queue() {
     let mut core = application_core(&TrafficSecret::aes128([8; 32]));
-    core.traffic.as_mut().unwrap().sent = MAX_SENT_KEY_UPDATES.max();
+    core.updates().set_sent(MAX_SENT_KEY_UPDATES.max());
     core.set_write_seq(crate::tls::limits::write_records_per_key(AeadAlgorithm::Aes128Gcm).max());
     core.io
         .output
@@ -163,22 +173,170 @@ fn crypter(secret: &TrafficSecret) -> RecordCrypter {
     secret.crypter()
 }
 
-/// A client core whose read side is the handshake key under `secret`.
-fn handshake_reader(secret: &TrafficSecret) -> ConnectionCore {
-    let mut core = ConnectionCore::new(Role::Client, RecordBuffers::default());
-    core.install_handshake_read(HELLO, crypter(secret), None)
-        .unwrap();
+/// A core that reads and writes its handshake under `secret`.
+fn handshake_core(role: Role, secret: &TrafficSecret) -> ConnectionCore {
+    let mut core = ConnectionCore::new(role, RecordBuffers::default());
+    core.enter_handshake(HELLO, secret, secret, None).unwrap();
     core
 }
 
+/// That of a client.
+fn handshake_reader(secret: &TrafficSecret) -> ConnectionCore {
+    handshake_core(Role::Client, secret)
+}
+
 /// A core in the application epoch, reading and writing under `secret`.
-fn application_core(secret: &TrafficSecret) -> ConnectionCore {
-    let mut core = handshake_reader(secret);
-    core.set_write(crypter(secret));
-    let read = Box::new(secret.clone());
-    core.install_application(&finished(), read.clone()).unwrap();
-    core.open_application_write(read).unwrap();
+fn application_core_of(role: Role, secret: &TrafficSecret) -> ConnectionCore {
+    let mut core = handshake_core(role, secret);
+    let secret = Box::new(secret.clone());
+    if role == Role::Server {
+        core.finish_write(secret.clone()).unwrap();
+        core.install_application(&finished(), secret).unwrap();
+    } else {
+        core.install_application(&finished(), secret.clone())
+            .unwrap();
+        core.open_application_write(secret).unwrap();
+    }
     core
+}
+fn application_core(secret: &TrafficSecret) -> ConnectionCore {
+    application_core_of(Role::Client, secret)
+}
+
+type Transition = fn(&mut ConnectionCore, Box<TrafficSecret>) -> Result<(), Error>;
+
+/// Every way to change the epoch.
+const TRANSITIONS: [(&str, Transition); 4] = [
+    ("handshake", |core, secret| {
+        core.enter_handshake(HELLO, &secret, &secret, None)
+    }),
+    ("server's flight", |core, secret| core.finish_write(secret)),
+    ("application", |core, secret| {
+        core.install_application(&finished(), secret)
+    }),
+    ("client's flight", |core, secret| {
+        core.open_application_write(secret)
+    }),
+];
+
+/// Each role goes through its epochs in one order. Whatever is out of turn is refused, and
+/// leaves both keys, their numbers and the queue as they were.
+#[test]
+fn each_role_has_one_order_of_epochs() {
+    let state = Err(Error::Internal(InternalFault::RecordEpoch));
+    let (old, other) = (
+        TrafficSecret::aes128([1; 32]),
+        TrafficSecret::aes128([2; 32]),
+    );
+    for (role, order) in [
+        (
+            Role::Client,
+            ["handshake", "application", "client's flight"],
+        ),
+        (
+            Role::Server,
+            ["handshake", "server's flight", "application"],
+        ),
+    ] {
+        let mut core = ConnectionCore::new(role, RecordBuffers::default());
+        for step in 0..=order.len() {
+            let due = order.get(step);
+            let began = core.write_seq();
+            for (name, transition) in TRANSITIONS {
+                if Some(&name) == due {
+                    continue;
+                }
+                core.emit_handshake(&[4, 0, 0, 0]).unwrap();
+                let read =
+                    |core: &mut ConnectionCore| core.protection.reader().map(|key| key.seq());
+                let before = (core.write_seq(), read(&mut core), core.pending_output());
+                let context = alloc::format!("{role:?} {step} {name}");
+                assert_eq!(
+                    transition(&mut core, Box::new(other.clone())),
+                    state,
+                    "{context}"
+                );
+                assert_eq!(
+                    (core.write_seq(), read(&mut core), core.pending_output()),
+                    before,
+                    "{context}"
+                );
+            }
+            // What was queued is all under the key that was in use.
+            let wire = core.write_tls();
+            if step > 0 {
+                let mut peer = crypter(&old);
+                peer.set_seq_for_test(began.unwrap());
+                let mut at = 0;
+                while let Some(record) = read_record(&wire[at..]).unwrap() {
+                    peer.decrypt(&record.header, record.fragment).unwrap();
+                    at += record.len;
+                }
+                assert!(at > 0 && at == wire.len());
+                // The read key is the old one too.
+                let mut peer = crypter(&old);
+                peer.set_seq_for_test(core.protection.reader().unwrap().seq().0);
+                core.read_tls(&peer.encrypt(ContentType::Alert, &[1, 90]).unwrap());
+                let heard = core.next_message(AT);
+                assert!(
+                    matches!(heard, Ok(Some(Incoming::Alerts(AlertAction::Continue)))),
+                    "{role:?} {step}"
+                );
+            }
+            if let Some(name) = due {
+                let (_, transition) = TRANSITIONS.iter().find(|t| t.0 == *name).unwrap();
+                transition(&mut core, Box::new(old.clone())).unwrap();
+            }
+        }
+        assert!(core.protection.is_open());
+    }
+}
+
+/// A budget for early data is for a server without a key, and there is one.
+#[test]
+fn early_data_is_skipped_by_a_server_without_a_key_alone() {
+    let secret = TrafficSecret::aes128([1; 32]);
+    let state = Err(Error::Internal(InternalFault::RecordEpoch));
+    let mut server = ConnectionCore::new(Role::Server, RecordBuffers::default());
+    assert_eq!(server.skip_rejected_early_data(64), Ok(()));
+    assert_eq!(server.skip_rejected_early_data(64), state);
+    assert!(server.skipping_early_data());
+    for mut core in [
+        ConnectionCore::new(Role::Client, RecordBuffers::default()),
+        handshake_core(Role::Server, &secret),
+        application_core_of(Role::Server, &secret),
+    ] {
+        assert_eq!(core.skip_rejected_early_data(64), state);
+        assert!(!core.skipping_early_data());
+    }
+}
+
+/// Between its own Finished and that of the client a server has its application key. An alert
+/// goes out under that, and neither data nor an update does. It still takes the plaintext alert
+/// of a client that refuses its certificate.
+#[test]
+fn a_server_whose_flight_is_out_sends_no_more_than_alerts() {
+    let (handshake, application) = (
+        TrafficSecret::aes128([1; 32]),
+        TrafficSecret::aes128([2; 32]),
+    );
+    let state = Err(Error::Internal(InternalFault::RecordEpoch));
+    let mut core = handshake_core(Role::Server, &handshake);
+    core.finish_write(Box::new(application.clone())).unwrap();
+    assert_eq!(core.send_application_data(b"x"), state);
+    assert_eq!(core.request_key_update(), state);
+    assert_eq!(core.receive_key_update(&[1]), state);
+    assert_eq!(core.hold_replies(), state);
+    assert_eq!(core.discharge_key_update_reply(), Ok(()));
+    assert!(core.write_tls().is_empty());
+    core.send_close_notify().unwrap();
+    let wire = core.write_tls();
+    let record = read_record(&wire).unwrap().unwrap();
+    let opened = crypter(&application).decrypt(&record.header, record.fragment);
+    assert_eq!(opened, Ok((ContentType::Alert, alloc::vec![1, 0])));
+    core.read_tls(&[21, 3, 3, 0, 2, 2, 42]);
+    let refused = AlertAction::Fatal(AlertDescription::BadCertificate);
+    assert!(matches!(core.next_message(AT), Ok(Some(Incoming::Alerts(a))) if a == refused));
 }
 
 /// The same key again would start with the nonces that it began with.
@@ -188,7 +346,6 @@ fn our_application_key_is_installed_once() {
     let mut core = handshake_reader(&secret);
     let state = Err(Error::Internal(InternalFault::RecordEpoch));
     assert_eq!(core.open_application_write(secret.clone()), state);
-    core.set_write(crypter(&secret));
     core.install_application(&finished(), secret.clone())
         .unwrap();
     assert_eq!(core.send_application_data(b"x"), state);
@@ -196,7 +353,7 @@ fn our_application_key_is_installed_once() {
     assert_eq!(core.open_application_write(secret.clone()), Ok(()));
     core.send_application_data(b"x").unwrap();
     assert_eq!(core.open_application_write(secret.clone()), state);
-    assert_eq!(core.write_seq().map(|n| n.0), Some(1));
+    assert_eq!(core.write_seq(), Some(1));
     // Nor is there another epoch behind this one.
     let again = core.install_application(&finished(), secret);
     assert_eq!(again, state);
@@ -204,7 +361,6 @@ fn our_application_key_is_installed_once() {
 
 #[test]
 fn key_update_checks_the_peer_before_the_epoch() {
-    use crate::tls::InternalFault as I;
     let mut core = ConnectionCore::new(Role::Client, RecordBuffers::default());
     let body = HandshakeMessage::KeyUpdate.field(HandshakeField::Body);
     assert_eq!(
@@ -217,14 +373,9 @@ fn key_update_checks_the_peer_before_the_epoch() {
     );
     assert_eq!(
         core.receive_key_update(&[0]),
-        Err(Error::Internal(I::MissingTrafficSecrets))
+        Err(Error::Internal(InternalFault::RecordEpoch))
     );
     let mut core = application_core(&TrafficSecret::aes128([7; 32]));
-    core.read = ReadEpoch::Plaintext { skip: None };
-    assert_eq!(
-        core.receive_key_update(&[0]),
-        Err(Error::Internal(I::MissingApplicationEpoch))
-    );
     core.io.hs_pending.push(&[0]);
     let behind = RecordRule::BehindMessage(HandshakeMessage::KeyUpdate);
     assert_eq!(core.receive_key_update(&[0]), Err(behind.into()));
@@ -241,8 +392,7 @@ fn legacy_record_version_is_ignored_but_authenticated() {
         Ok(Some(Incoming::Handshake(_)))
     ));
     let secret = TrafficSecret::aes128([7; 32]);
-    core.install_handshake_read(HELLO, crypter(&secret), None)
-        .unwrap();
+    core.enter_handshake(HELLO, &secret, &secret, None).unwrap();
     let mut wire = crypter(&secret)
         .encrypt(ContentType::ApplicationData, b"test")
         .unwrap();
@@ -297,7 +447,7 @@ fn emit_paths_fragment_at_the_record_cap() {
     // Protected: the same message under a peer limit of 100 goes out in
     // records whose content is at most 99 bytes (+ type byte + tag).
     let secret = TrafficSecret::aes128([0x77u8; 32]);
-    core.set_write(crypter(&secret));
+    core.enter_handshake(HELLO, &secret, &secret, None).unwrap();
     core.set_peer_record_size_limit(crate::tls::limits::PeerLimit::decode(100).unwrap());
     core.emit_handshake(&alloc::vec![0u8; 1000]).unwrap();
     assert!(core.check_write_error().is_ok());
@@ -419,15 +569,12 @@ fn records_interleaved_into_a_partial_handshake_message_are_refused() {
 /// reporting success. The failure must latch and be observable.
 #[test]
 fn write_side_cap_latches_instead_of_silently_dropping() {
-    let mut core = ConnectionCore::new(Role::Client, RecordBuffers::default());
-    let secret = TrafficSecret::aes128([0x5au8; 32]);
-    let mut c = crypter(&secret);
+    let mut core = handshake_reader(&TrafficSecret::aes128([0x5au8; 32]));
     // Park the counter one record below the cap: the first record still
     // goes out, the second cannot be protected.
-    c.set_seq_for_test(
+    core.set_write_seq(
         crate::tls::limits::write_records_per_key(AeadAlgorithm::Aes128Gcm).max() - 1,
     );
-    core.set_write(c);
 
     core.emit_record(ContentType::ApplicationData, b"last one through");
     assert!(core.check_write_error().is_ok());
@@ -469,8 +616,8 @@ fn skip_early_data_discards_records_without_burning_read_sequence_numbers() {
     // The skip window is armed in plaintext (on the ClientHello) and
     // carries into the handshake epoch.
     let mut core = ConnectionCore::new(Role::Server, RecordBuffers::default());
-    core.skip_rejected_early_data(64 * 1024);
-    core.install_handshake_read(HELLO, crypter(&real_secret), None)
+    core.skip_rejected_early_data(64 * 1024).unwrap();
+    core.enter_handshake(HELLO, &real_secret, &real_secret, None)
         .unwrap();
 
     // Three records the reader cannot decrypt (the "early data"), then a
@@ -532,10 +679,9 @@ fn a_server_takes_a_plaintext_alert_until_a_record_opens() {
     let server = |skip: Option<usize>| {
         let mut core = ConnectionCore::new(Role::Server, RecordBuffers::default());
         if let Some(budget) = skip {
-            core.skip_rejected_early_data(budget);
+            core.skip_rejected_early_data(budget).unwrap();
         }
-        core.install_handshake_read(HELLO, crypter(&secret), None)
-            .unwrap();
+        core.enter_handshake(HELLO, &secret, &secret, None).unwrap();
         core
     };
     let hears = |core: &mut ConnectionCore, action: &AlertAction| {
@@ -597,8 +743,7 @@ fn a_server_takes_a_plaintext_alert_until_a_record_opens() {
     breaks(&mut core, RecordRule::PlaintextAlert);
     // The key of the application starts to count again, and that changes nothing.
     for role in [Role::Client, Role::Server] {
-        let mut core = application_core(&secret);
-        core.role = role;
+        let mut core = application_core_of(role, &secret);
         core.read_tls(&fatal);
         breaks(&mut core, RecordRule::PlaintextAlert);
     }
@@ -610,9 +755,9 @@ fn a_server_takes_a_plaintext_alert_until_a_record_opens() {
 #[test]
 fn skip_early_data_budget_is_bounded() {
     let mut core = ConnectionCore::new(Role::Server, RecordBuffers::default());
-    core.skip_rejected_early_data(64);
-    core.install_handshake_read(HELLO, crypter(&TrafficSecret::aes128([0x11u8; 32])), None)
-        .unwrap();
+    core.skip_rejected_early_data(64).unwrap();
+    let secret = TrafficSecret::aes128([0x11u8; 32]);
+    core.enter_handshake(HELLO, &secret, &secret, None).unwrap();
     let mut stale = crypter(&TrafficSecret::aes128([0x22u8; 32]));
     let mut wire = Vec::new();
     for _ in 0..4 {
@@ -634,10 +779,9 @@ fn skip_early_data_budget_is_bounded() {
         let mut record = alloc::vec![23, 3, 3, 0, len];
         record.resize(RECORD_HEADER_LEN + usize::from(len), 0);
         let mut core = ConnectionCore::new(Role::Server, RecordBuffers::default());
-        core.skip_rejected_early_data(3 * record.len());
+        core.skip_rejected_early_data(3 * record.len()).unwrap();
         if keyed {
-            core.install_handshake_read(HELLO, crypter(&TrafficSecret::aes128([0x11u8; 32])), None)
-                .unwrap();
+            core.enter_handshake(HELLO, &secret, &secret, None).unwrap();
         }
         for _ in 0..3 {
             core.read_tls(&record);
@@ -664,7 +808,7 @@ fn the_second_hello_ends_the_early_data() {
     let early = [23, 3, 3, 0, 4, 1, 2, 3, 4];
     for whole in [false, true] {
         let mut core = ConnectionCore::new(Role::Server, RecordBuffers::default());
-        core.skip_rejected_early_data(1024);
+        core.skip_rejected_early_data(1024).unwrap();
         core.read_tls(&early);
         assert!(matches!(core.next_message(AT), Ok(None)));
         let hello = [22, 3, 3, 0, 5, 1, 0, 0, 1, 7];
@@ -756,52 +900,35 @@ fn what_a_protected_record_may_not_have() {
 fn key_update_reply_is_not_sent_after_close_notify() {
     let secret = TrafficSecret::aes128([0x99u8; 32]);
     let mut core = application_core(&secret);
-    core.traffic.as_mut().unwrap().reply_pending = true;
+    core.updates().set_reply_owed();
     core.send_close_notify().unwrap();
     let queued = core.write_tls();
     core.discharge_key_update_reply().unwrap();
     assert!(core.write_tls().is_empty());
     assert!(!queued.is_empty());
-    assert_eq!(core.traffic().unwrap().sent, 0);
+    assert_eq!(core.updates_sent(), 0);
 }
 
 #[test]
 fn sealed_output_plans_multiple_updates_and_the_final_key() {
     let mut core = application_core(&TrafficSecret::aes128([16; 32]));
-    let traffic = core.traffic.as_mut().unwrap();
     let interval = usize::try_from(KEY_UPDATE_SOFT_LIMIT).unwrap();
     let hard =
         usize::try_from(crate::tls::limits::write_records_per_key(AeadAlgorithm::Aes128Gcm).max())
             .unwrap();
     let seq = KEY_UPDATE_SOFT_LIMIT - 1;
-    traffic.sent = MAX_SENT_KEY_UPDATES.max() - 2;
+    core.set_write_seq(seq);
+    let write = core.updates();
+    write.set_sent(MAX_SENT_KEY_UPDATES.max() - 2);
     let count = 1 + interval + hard;
-    let updates = traffic
-        .updates_for_write(&core.write, crate::tls::crypto::RecordNumber(seq), count)
-        .unwrap();
+    let updates = write.updates_for_write(count).unwrap();
     assert_eq!(updates.len(), 2);
     assert!(updates.eq([1, 1 + interval]));
-    assert!(matches!(
-        traffic.updates_for_write(
-            &core.write,
-            crate::tls::crypto::RecordNumber(seq),
-            count + 1
-        ),
-        Err(FULL)
-    ));
-    traffic.reply_pending = true;
-    let updates = traffic
-        .updates_for_write(
-            &core.write,
-            crate::tls::crypto::RecordNumber(seq),
-            count - 1,
-        )
-        .unwrap();
+    assert!(matches!(write.updates_for_write(count + 1), Err(FULL)));
+    write.set_reply_owed();
+    let updates = write.updates_for_write(count - 1).unwrap();
     assert!(updates.eq([0, interval]));
-    assert!(matches!(
-        traffic.updates_for_write(&core.write, crate::tls::crypto::RecordNumber(seq), count),
-        Err(FULL)
-    ));
+    assert!(matches!(write.updates_for_write(count), Err(FULL)));
 }
 
 #[test]
@@ -810,7 +937,9 @@ fn sealed_output_includes_a_key_update_even_between_fragments() {
     for reply in [false, true] {
         let mut core = application_core(&TrafficSecret::aes128([17; 32]));
         core.set_peer_record_size_limit(crate::tls::limits::PeerLimit::decode(64).unwrap());
-        core.traffic.as_mut().unwrap().reply_pending = reply;
+        if reply {
+            core.updates().set_reply_owed();
+        }
         let seq = if reply { 0 } else { KEY_UPDATE_SOFT_LIMIT - 1 };
         core.set_write_seq(seq);
         // Two records of 63 and 1 bytes, plus one five-byte KeyUpdate.
@@ -822,28 +951,25 @@ fn sealed_output_includes_a_key_update_even_between_fragments() {
             Err(Error::OutputBufferFull)
         );
         assert_eq!(core.pending_output(), pending);
-        assert_eq!(core.write_seq().map(|n| n.0), Some(seq));
-        assert_eq!(core.traffic().unwrap().sent, 0);
+        assert_eq!(core.write_seq(), Some(seq));
+        assert_eq!(core.updates_sent(), 0);
         core.send_application_data(&[0; 64]).unwrap();
         assert_eq!(core.pending_output(), MAX_PENDING_OUTPUT);
-        assert_eq!(core.traffic().unwrap().sent, 1);
-        assert_eq!(
-            core.write_seq().map(|n| n.0),
-            Some(if reply { 2 } else { 1 })
-        );
+        assert_eq!(core.updates_sent(), 1);
+        assert_eq!(core.write_seq(), Some(if reply { 2 } else { 1 }));
     }
 }
 
 #[test]
 fn sealed_output_at_the_last_key_refuses_a_whole_write() {
     let mut core = application_core(&TrafficSecret::aes128([18; 32]));
-    core.traffic.as_mut().unwrap().sent = MAX_SENT_KEY_UPDATES.max();
+    core.updates().set_sent(MAX_SENT_KEY_UPDATES.max());
     let seq = crate::tls::limits::write_records_per_key(AeadAlgorithm::Aes128Gcm).max() - 1;
     core.set_write_seq(seq);
     let data = alloc::vec![0; MAX_PLAINTEXT_FRAGMENT + 1];
     assert_eq!(core.send_application_data(&data), Err(FULL.before_write()));
     assert_eq!(core.pending_output(), 0);
-    assert_eq!(core.write_seq().map(|n| n.0), Some(seq));
+    assert_eq!(core.write_seq(), Some(seq));
     core.send_close_notify().unwrap();
     core.check_write_error().unwrap();
     assert!(!core.write_tls().is_empty());
@@ -855,7 +981,7 @@ fn sealed_output_at_the_last_key_refuses_a_whole_write() {
 fn there_is_a_last_key_update() {
     let secret = TrafficSecret::aes128([0x9au8; 32]);
     let mut core = application_core(&secret);
-    core.traffic.as_mut().unwrap().sent = MAX_SENT_KEY_UPDATES.max() - 1;
+    core.updates().set_sent(MAX_SENT_KEY_UPDATES.max() - 1);
     core.request_key_update().unwrap();
     let spent = Err(Error::WriteRefused(crate::tls::WriteLimit::KeyUpdates));
     assert_eq!(core.request_key_update(), spent);
@@ -863,10 +989,10 @@ fn there_is_a_last_key_update() {
     core.io.output.fail(FULL);
     assert_eq!(core.request_key_update(), spent);
     core.io.output = Default::default();
-    assert_eq!(core.traffic().unwrap().sent, MAX_SENT_KEY_UPDATES.max());
+    assert_eq!(core.updates_sent(), MAX_SENT_KEY_UPDATES.max());
     core.write_tls();
     for _ in 0..2 {
-        core.traffic.as_mut().unwrap().reply_pending = true;
+        core.updates().set_reply_owed();
         core.discharge_key_update_reply().unwrap();
         assert!(core.write_tls().is_empty());
         core.send_application_data(b"x").unwrap();
@@ -877,10 +1003,7 @@ fn there_is_a_last_key_update() {
     core.set_write_seq(KEY_UPDATE_SOFT_LIMIT);
     let data = alloc::vec![7; 3 * MAX_PLAINTEXT_FRAGMENT];
     core.send_application_data(&data).unwrap();
-    assert_eq!(
-        core.write_seq().map(|n| n.0),
-        Some(KEY_UPDATE_SOFT_LIMIT + 3)
-    );
+    assert_eq!(core.write_seq(), Some(KEY_UPDATE_SOFT_LIMIT + 3));
 }
 
 /// An update split over two records is not the only one under the key it
@@ -944,9 +1067,9 @@ fn split_key_updates_end_at_the_quiet_budget() {
         for _ in 0..MAX_QUIET_MESSAGES.max() {
             take(&mut core, &peer.update(request_update)).unwrap();
         }
-        core.traffic.as_mut().unwrap().asked = true;
+        core.updates().set_asked();
         take(&mut core, &peer.update(false)).unwrap();
-        assert!(core.traffic.as_ref().unwrap().consecutive <= MAX_CONSECUTIVE_KEY_UPDATES.max());
+        assert!(core.protection.run_of_updates() <= MAX_CONSECUTIVE_KEY_UPDATES.max());
         assert_eq!(
             take(&mut core, &peer.update(request_update)),
             Err(Error::Limit(TlsLimit::QuietMessages))
@@ -959,7 +1082,7 @@ fn split_key_updates_end_at_the_quiet_budget() {
         write: crypter(&secret),
     };
     for _ in 0..2 * MAX_QUIET_MESSAGES.max() {
-        core.traffic.as_mut().unwrap().asked = true;
+        core.updates().set_asked();
         take(&mut core, &peer.update(false)).unwrap();
     }
 }
@@ -1019,7 +1142,7 @@ fn deferred_key_update_reply_precedes_next_application_record() {
     }
     assert_eq!(at, wire.len());
     core.send_application_data(b"more").unwrap();
-    assert_eq!(core.traffic().unwrap().sent, 1);
+    assert_eq!(core.updates_sent(), 1);
 }
 
 /// The write side used to drop records silently once the
@@ -1032,8 +1155,8 @@ fn write_side_rekeys_before_the_per_key_record_cap() {
     core.set_write_seq(KEY_UPDATE_SOFT_LIMIT - 1);
     core.send_application_data(&alloc::vec![0; MAX_PLAINTEXT_FRAGMENT + 1])
         .unwrap();
-    assert_eq!(core.write_seq().map(|n| n.0), Some(1));
-    assert_eq!(core.traffic().unwrap().sent, 1);
+    assert_eq!(core.write_seq(), Some(1));
+    assert_eq!(core.updates_sent(), 1);
 
     // The first application fragment and KeyUpdate use the old key,
     // and the final fragment uses the new key.
@@ -1061,7 +1184,7 @@ fn write_past_the_cap_reports_instead_of_dropping() {
         core.send_application_data(b"never reaches the wire"),
         Err(FULL.before_write())
     );
-    assert_eq!(core.write_seq().map(|n| n.0), Some(u64::MAX));
+    assert_eq!(core.write_seq(), Some(u64::MAX));
     assert!(core.write_tls().is_empty());
     assert_eq!(core.request_key_update(), Err(FULL));
     assert!(core.write_tls().is_empty());

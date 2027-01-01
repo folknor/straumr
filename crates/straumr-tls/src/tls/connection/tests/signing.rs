@@ -58,7 +58,7 @@ fn auto_server_p384_serves_tls13_and_tls12() {
         let suite = c12.negotiated_cipher_suite().unwrap();
         assert_eq!(
             suite.params().authentication(),
-            Some(crate::tls::crypto::SigKind::Ecdsa)
+            Some(crate::signature_registry::SigKind::Ecdsa)
         );
         assert_eq!(
             suite,
@@ -444,7 +444,7 @@ fn tls12_p384_identities_both_ends() {
     );
     assert_eq!(
         suite.params().authentication(),
-        Some(crate::tls::crypto::SigKind::Ecdsa)
+        Some(crate::signature_registry::SigKind::Ecdsa)
     );
     let scheme = Some(SignatureScheme::ECDSA_SECP384R1_SHA384);
     assert_eq!(client.peer_signature_scheme(), scheme);

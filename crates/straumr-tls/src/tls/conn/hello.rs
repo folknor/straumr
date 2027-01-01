@@ -1,10 +1,10 @@
 //! Keep the exact advertisement through authentication. A retry
 //! changes the shares and appends a cookie, leaving all other bytes alone.
+use crate::signature_registry::SignatureScheme;
 use crate::tls::InternalFault;
-use crate::tls::codec::{
-    ClientHello, ClientRandom, ExtensionType, RawExtension, SignatureScheme, extension as ext,
-};
+use crate::tls::codec::{ClientHello, ClientRandom, ExtensionType, RawExtension, extension as ext};
 use crate::tls::config::AlpnOffer;
+use crate::tls::crypto::kex::tls13::PublicShare;
 use crate::tls::opts::ClientCommon;
 use crate::tls::plan::Advice;
 
@@ -49,7 +49,7 @@ impl Proposal<'_> {
             advice,
         } = self;
         let mut extensions = Vec::new();
-        if let Some(host) = super::common::sni_host_name(name) {
+        if let Some(host) = sni_host_name(name) {
             extensions.push(ext::try_server_name(host)?);
         }
         extensions.push(ext::local_groups(&groups));
@@ -66,7 +66,7 @@ impl Proposal<'_> {
             });
             extensions.push(shares);
         }
-        extensions.extend(ext::certificate_schemes(advice));
+        extensions.extend(ext::certificate_schemes(advice.list()));
         if old {
             extensions.push(ext::ec_point_formats());
             // Preserve the distinct historical wire orders and the version-specific limit.
@@ -108,6 +108,19 @@ impl Proposal<'_> {
         ))
     }
 }
+/// The `server_name` extension's host name for a connection to
+/// `server_name`, or `None` when the ClientHello must omit the extension.
+///
+/// RFC 6066 §3: "Literal IPv4 and IPv6 addresses are not permitted in
+/// HostName", so an IP-literal reference identity - still verified against
+/// the certificate's iPAddress SAN entries - is never sent.
+fn sni_host_name(server_name: Option<&ReferenceName>) -> Option<&str> {
+    match server_name {
+        Some(ReferenceName::Dns(name)) => Some(name.as_str()),
+        Some(ReferenceName::Ip(_)) | None => None,
+    }
+}
+
 impl Advertisement {
     pub(super) fn random(&self) -> ClientRandom {
         self.wire.random
@@ -115,9 +128,10 @@ impl Advertisement {
     pub(super) fn extensions(&self) -> &[RawExtension] {
         &self.wire.extensions
     }
+    /// Without a new `share` the first ones are repeated as they are.
     pub(super) fn retry(
         mut self,
-        shares: RawExtension,
+        share: Option<PublicShare>,
         cookie: Option<RawExtension>,
     ) -> Result<(Vec<u8>, Self), Error> {
         let slot = self
@@ -126,7 +140,9 @@ impl Advertisement {
             .iter_mut()
             .find(|e| e.0 == ExtensionType::KEY_SHARE)
             .ok_or(InternalFault::MissingKeyShare)?;
-        *slot = shares;
+        if let Some(share) = share {
+            *slot = ext::client_key_shares(&[share]);
+        }
         self.wire.extensions.extend(cookie);
         Ok((self.wire.try_encode()?, self))
     }

@@ -11,7 +11,7 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use straumr_base::wipe::Bytes;
 
-use super::super::conn::drain_into;
+use super::super::conn::{CloseState, drain_into};
 use super::super::error::{AlertDescription, Error};
 use super::engine::{EngineReport, Observed, Running, SessionEngine};
 
@@ -194,9 +194,7 @@ struct Remains {
     peer_server_name: Option<crate::tls::OfferedName>,
     complete: bool,
     alert_outcome: AlertOutcome,
-    sent_close_notify: bool,
-    received_close_notify: bool,
-    reply_required: bool,
+    close: CloseState,
 }
 
 impl Remains {
@@ -204,9 +202,7 @@ impl Remains {
         let mut remains = Self {
             complete: engine.is_handshake_complete(),
             alert_outcome: engine.fatal_alert_outcome(),
-            sent_close_notify: engine.sent_close_notify(),
-            received_close_notify: engine.received_close_notify(),
-            reply_required: engine.reply_required(),
+            close: engine.close_state(),
             peer_server_name: engine.peer_server_name().cloned(),
             ..Self::default()
         };
@@ -234,23 +230,14 @@ impl Observed for Remains {
     fn pending_output(&self) -> usize {
         self.output.len()
     }
-    fn wants_write(&self) -> bool {
-        !self.output.is_empty()
-    }
     fn is_handshake_complete(&self) -> bool {
         self.complete
     }
     fn fatal_alert_outcome(&self) -> AlertOutcome {
         self.alert_outcome
     }
-    fn sent_close_notify(&self) -> bool {
-        self.sent_close_notify
-    }
-    fn reply_required(&self) -> bool {
-        self.reply_required
-    }
-    fn received_close_notify(&self) -> bool {
-        self.received_close_notify
+    fn close_state(&self) -> CloseState {
+        self.close
     }
     fn negotiated(&self) -> EngineReport<'_> {
         EngineReport {

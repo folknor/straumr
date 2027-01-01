@@ -20,12 +20,12 @@ impl VersionCode {
     pub(crate) const fn as_u16(self) -> u16 {
         self.0
     }
-    pub(crate) const fn supported(self) -> Option<crate::tls::ProtocolVersion> {
-        crate::tls::ProtocolVersion::from_codepoint(self.0)
+    pub(crate) const fn supported(self) -> Option<crate::version::ProtocolVersion> {
+        crate::version::ProtocolVersion::from_codepoint(self.0)
     }
 }
-impl From<crate::tls::ProtocolVersion> for VersionCode {
-    fn from(version: crate::tls::ProtocolVersion) -> Self {
+impl From<crate::version::ProtocolVersion> for VersionCode {
+    fn from(version: crate::version::ProtocolVersion) -> Self {
         Self(version.as_u16())
     }
 }
@@ -34,25 +34,28 @@ pub(crate) use alert::{AlertAction, InboundAlertPolicy, ReceivePhase};
 pub(crate) use certificate::{CertificateFormat, CertificateList};
 
 pub(crate) use crate::tls::limits::{MAX_PLAINTEXT_FRAGMENT, RECORD_HEADER_LEN};
+pub use extension::OfferedName;
 pub(crate) use handshake::{
     CertificateVerify, ClientHello, ClientRandom, DOWNGRADE_SENTINEL_TLS11_OR_BELOW,
     DOWNGRADE_SENTINEL_TLS12, EncryptedExtensions, Finished, HANDSHAKE_HEADER_LEN, HRR_RANDOM,
-    KeyUpdate, RawExtension, ServerHello, ServerRandom, encode_certificate_request,
-    handshake_header, message_hash, parse_certificate_request_13, parse_extensions, read_handshake,
-    validate_new_session_ticket,
+    KeyUpdate, Randoms, RawExtension, ServerHello, ServerRandom, VerifyData,
+    encode_certificate_request, handshake_header, message_hash, parse_certificate_request_13,
+    parse_extensions, read_handshake, validate_new_session_ticket,
 };
 #[cfg(test)]
 pub(crate) use handshake::{NewSessionTicket, SessionId, hs_type};
 #[cfg(test)]
 pub(crate) use handshake12::{CertificateRequest12, ServerKeyExchange, signed_message};
+pub use primitives::ExtensionType;
 pub(crate) use primitives::{CipherSuite, GroupCode, legacy_suite_name};
-pub use primitives::{ExtensionType, SignatureScheme};
 pub(crate) use record::{
     Framing, ParsedRecord, RecordHeader, encode_header, fragments, read_record, read_record_with,
     write_record,
 };
 
-use super::{ContentType, Error, FormRule, Place};
+use crate::tls::error::Error;
+use crate::tls::fault::{FormRule, Place};
+use crate::version::ContentType;
 use alloc::vec::Vec;
 
 /// Checks whether the first byte is a recognized TLS record content type.

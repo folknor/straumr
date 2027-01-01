@@ -11,9 +11,9 @@ use crate::tls::conn::Writer;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
-use super::super::conn::{Engine, Established, Observations, RecordLayer, Side};
+use super::super::conn::{CloseState, Engine, Established, Observations, RecordLayer, Side};
 use super::super::error::{AlertDescription, Error};
-use super::super::version::ProtocolVersion;
+use crate::version::ProtocolVersion;
 
 /// What an engine has negotiated so far. Each field follows its engine's own
 /// timing (a suite is known from the hello on, a group from the key
@@ -121,14 +121,13 @@ pub(super) trait Observed: Send {
     /// Appends received application data to `out`, as `write_into` does.
     fn take_received_into(&mut self, out: &mut Vec<u8>) -> usize;
     fn pending_output(&self) -> usize;
-    fn wants_write(&self) -> bool;
+    fn wants_write(&self) -> bool {
+        self.pending_output() != 0
+    }
     /// Only a handshake that really finished, never one that closed first.
     fn is_handshake_complete(&self) -> bool;
     fn fatal_alert_outcome(&self) -> AlertOutcome;
-    fn sent_close_notify(&self) -> bool;
-    /// The peer has closed and this protocol requires our write side to close too.
-    fn reply_required(&self) -> bool;
-    fn received_close_notify(&self) -> bool;
+    fn close_state(&self) -> CloseState;
     fn negotiated(&self) -> EngineReport<'_>;
     fn peer_server_name(&self) -> Option<&crate::tls::OfferedName> {
         None
@@ -179,23 +178,14 @@ where
     fn pending_output(&self) -> usize {
         self.records().io().pending_output()
     }
-    fn wants_write(&self) -> bool {
-        self.records().io().wants_write()
-    }
     fn is_handshake_complete(&self) -> bool {
         Engine::is_handshake_complete(self)
     }
     fn fatal_alert_outcome(&self) -> AlertOutcome {
         self.records().fatal_alert_outcome()
     }
-    fn sent_close_notify(&self) -> bool {
-        self.records().sent_close_notify()
-    }
-    fn reply_required(&self) -> bool {
-        self.records().reply_required()
-    }
-    fn received_close_notify(&self) -> bool {
-        self.records().received_close_notify()
+    fn close_state(&self) -> CloseState {
+        self.records().close_state()
     }
     fn negotiated(&self) -> EngineReport<'_> {
         let Observations {
@@ -278,23 +268,14 @@ impl Observed for Start {
     fn pending_output(&self) -> usize {
         self.io.pending_output()
     }
-    fn wants_write(&self) -> bool {
-        self.io.wants_write()
-    }
     fn is_handshake_complete(&self) -> bool {
         false
     }
     fn fatal_alert_outcome(&self) -> AlertOutcome {
         self.io.fatal_alert_outcome()
     }
-    fn sent_close_notify(&self) -> bool {
-        self.io.sent_close_notify()
-    }
-    fn reply_required(&self) -> bool {
-        false
-    }
-    fn received_close_notify(&self) -> bool {
-        false
+    fn close_state(&self) -> CloseState {
+        CloseState::opening(self.io.sent_close_notify())
     }
     fn negotiated(&self) -> EngineReport<'_> {
         EngineReport::default()

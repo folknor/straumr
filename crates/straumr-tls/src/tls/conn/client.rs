@@ -8,23 +8,23 @@
 //! traffic keys.
 
 use super::completion::{Established, PeerFinished};
-use super::engine::{Branch, Input};
-use super::engine::{Cx, Engine, Progress, Received, Side, Step, Unsigned, send};
+use super::engine::{Cx, Engine, Progress, Side, Step};
 use super::hello::{Advertisement, Mode, Proposal};
+use super::input::{Branch, Input, Received, Unsigned};
 use super::peer::{ServerCertificates, VerifiedServer};
 use super::record13::ConnectionCore;
+use super::records::send;
+use super::sign::{PreparedSigner, certificate_verify_content};
+use crate::signature_registry::SignatureScheme;
 use crate::tls::Offer;
 use crate::tls::Role;
 use crate::tls::codec::extension as ext;
 use crate::tls::codec::{
     CertificateFormat, CertificateList, CertificateVerify, ClientRandom, EncryptedExtensions,
-    ExtensionType, ServerHello, SignatureScheme,
+    ExtensionType, ServerHello,
 };
 use crate::tls::crypto::kex::tls13::{ClientExchange, Shares};
-use crate::tls::crypto::sign::PreparedSigner;
-use crate::tls::crypto::{
-    ExporterSecret, KeySchedule, Suite13, TrafficSecret, Transcript, certificate_verify_content,
-};
+use crate::tls::crypto::{ExporterSecret, KeySchedule, Suite13, TrafficSecret, Transcript};
 use crate::tls::opts::{ClientCommon, EngineIdentity};
 use crate::tls::{
     Error, ExtensionRule, HandshakeMessage as Message, InternalFault, ProtocolFault as Fault,
@@ -138,7 +138,8 @@ impl ClientConnection {
         server_name: Option<ReferenceName>,
         rng: &mut R,
     ) -> Result<(Client13, super::opening::Flight<ClientExchange>, Vec<u8>), Error> {
-        let exchange = ClientExchange::new(&config.plan.groups, &config.plan.first_shares, rng)?;
+        let (exchange, shares) =
+            ClientExchange::new(&config.plan.groups, &config.plan.first_shares, rng)?;
         let mut random = ClientRandom([0; 32]);
         rng.try_fill_bytes(&mut random.0).map_err(Error::Entropy)?;
         let prepared_signer = PreparedSigner::reserve(config.common.identity.as_ref(), rng)?;
@@ -152,7 +153,7 @@ impl ClientConnection {
             name: server_name.as_ref(),
             mode: Mode::Modern {
                 versions: config.plan.versions,
-                shares: exchange.extension(),
+                shares: ext::client_key_shares(&shares),
             },
         }
         .encode(random)?;
@@ -272,7 +273,7 @@ impl Side for Client13 {
             content,
             straumr_crypto::signature::Signature(signature),
         )?;
-        cx.records.hold_replies();
+        cx.records.hold_replies()?;
         flight.finish(cx, signature)
     }
 }
@@ -341,7 +342,7 @@ fn on_server_hello(
     let share = ext::parse_server_key_share(ks_ext)?;
     let group = share.group;
     // Only keys in the last ClientHello can complete the exchange.
-    let shared = shares.agree(share)?;
+    let shared = shares.agree(group, share.bytes)?;
     cx.observed.group = Some(group);
 
     transcript.update(message.raw());
@@ -356,8 +357,7 @@ fn on_server_hello(
         secret: secrets.server,
     });
     cx.records
-        .install_handshake_read(Message::ServerHello, server.secret.crypter(), None)?;
-    cx.records.set_write(client.crypter());
+        .enter_handshake(Message::ServerHello, &server.secret, &client, None)?;
     // Even with our empty legacy session ID, send one dummy CCS for
     // middleboxes after the final ServerHello, including after a retry.
     cx.records.emit_ccs()?;
@@ -406,7 +406,7 @@ fn on_hello_retry_request(
     // change and per RFC §4.1.4 the client MUST abort with
     // illegal_parameter (otherwise we'd loop).
     let cookie = ext::retry_cookie(&hrr.extensions)?;
-    let exchange = exchange.retry(selected_group)?;
+    let (shares, share) = exchange.retry(selected_group)?;
     let request = match (selected_group, cookie.is_some()) {
         (None, false) => return Err(Fault::EmptyRetry.into()),
         (None, true) => RetryRequest::Cookie,
@@ -418,7 +418,7 @@ fn on_hello_retry_request(
     transcript.replace_with_message_hash();
     transcript.update(message.raw());
 
-    let (hello, offer) = offer.retry(exchange.extension(), cookie)?;
+    let (hello, offer) = offer.retry(share, cookie)?;
     send(cx.records, &mut transcript, &hello)?;
 
     cx.observed.retried = true;
@@ -426,7 +426,7 @@ fn on_hello_retry_request(
         prepared_signer,
         plan,
         offer,
-        round: Round::Retried(transcript, suite, exchange, request),
+        round: Round::Retried(transcript, suite, shares, request),
     };
     Ok(Progress::Continue(ClientState::ServerHello(Box::new(
         offered,
@@ -455,7 +455,7 @@ fn on_encrypted_extensions(
                 ext::parse_supported_groups(body, THIS)?;
             }
             ext::Encrypted::Alpn => {
-                let chosen = super::common::check_alpn(body, &keyed.offer.alpn, THIS)?;
+                let chosen = super::selection::check_alpn(body, &keyed.offer.alpn, THIS)?;
                 alpn = Some(chosen);
             }
             ext::Encrypted::RecordLimit => {
@@ -616,8 +616,7 @@ fn check_hello13(
     if !hello.session_id.is_empty() {
         return Err(Fault::SessionIdEcho(kind).into());
     }
-    hello
-        .selected(&offer.suites)
+    super::selection::selected_suite(hello, &offer.suites)
         .ok_or(Fault::UnofferedSuite(kind))?
         .tls13()
         .ok_or_else(|| Fault::SuiteOfTls12(kind).into())
