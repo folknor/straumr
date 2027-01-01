@@ -1,5 +1,6 @@
 //! The clock of the operating system, and the one thread that keeps its timers.
 use crate::locks::TimersLock;
+use crate::tuning::{FALLBACK_POLL as STEP, THREAD_RETRY as RETRY};
 use std::{
     cell::Cell,
     collections::BTreeMap,
@@ -86,11 +87,6 @@ static TIMERS: Timers = Timers::new(|run| {
         .spawn(run)
         .map(drop)
 });
-
-/// How long to wait after the system has refused the thread.
-const RETRY: Duration = crate::tuning::THREAD_RETRY;
-/// How long a poll waits by itself while there is no thread to do it.
-const STEP: Duration = crate::tuning::FALLBACK_POLL;
 
 thread_local! {
     /// This thread is the one that keeps the time, and cannot wait for itself.
@@ -487,8 +483,8 @@ mod tests {
         }
         impl Drop for Old {
             fn drop(&mut self) {
-                crate::put_off();
-                crate::say_loss(|| io::ErrorKind::BrokenPipe.into());
+                crate::stream::put_off();
+                crate::stream::say_loss(|| io::ErrorKind::BrokenPipe.into());
                 panic!("old registration");
             }
         }
@@ -498,11 +494,11 @@ mod tests {
         let at = Instant::now() + BEYOND;
         assert!(timers.enter(&mut key, at, Waker::from(Arc::new(Old))));
         let mut cx = Context::from_waker(Waker::noop());
-        let (asked, loss) = crate::ask_past_loss::<()>(&mut cx, |_| {
+        let (asked, loss) = crate::stream::ask_past_loss::<()>(&mut cx, |_| {
             assert!(timers.enter(&mut key, at, Waker::noop().clone()));
             Poll::Pending
         });
-        assert!(matches!(asked, crate::Asked::Nothing));
+        assert!(matches!(asked, crate::stream::Asked::Nothing));
         assert!(loss.is_none());
         timers.leave(key.unwrap());
     }

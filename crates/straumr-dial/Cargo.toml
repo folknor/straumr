@@ -19,8 +19,8 @@ public-suffix = ["straumr-tls/public-suffix"]
 webpki-roots = ["straumr-tls/webpki-roots"]
 native-roots = ["straumr-tls/native-roots"]
 system-trust = ["straumr-tls/system-trust"]
-blocking = ["straumr-host/dns", "straumr-host/socket", "dep:futures-lite", "dep:async-io", "dep:async-net", "dep:socket2", "dep:rustix"]
-tokio = ["straumr-host/dns", "straumr-host/tokio-socket", "dep:futures-lite", "dep:socket2", "dep:rustix", "dep:tokio", "dep:tokio-util", "straumr-tls/tokio"]
+blocking = ["straumr-host/dns", "straumr-host/tcp", "straumr-host/async-io-socket", "dep:futures-lite", "dep:async-io", "dep:async-net", "dep:socket2", "dep:rustix"]
+tokio = ["straumr-host/dns", "straumr-host/tcp", "straumr-host/tokio-socket", "dep:futures-lite", "dep:socket2", "dep:rustix", "dep:tokio", "dep:tokio-util", "straumr-tls/tokio"]
 
 [dependencies]
 straumr-pki.workspace = true

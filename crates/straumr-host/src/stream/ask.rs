@@ -17,10 +17,10 @@ pub enum Asked<T> {
 /// interrupted too often or to give other tasks a turn: wakes the task and returns `Pending`.
 /// Whoever polls through [`ask`] is told that this is no sign of an empty stream.
 ///
-/// [`poll_again`](crate::poll_again) does it for a call that was interrupted.
+/// [`poll_again`](crate::stream::poll_again) does it for a call that was interrupted.
 ///
 /// ```
-/// use straumr_host::{Asked, ask, come_again};
+/// use straumr_host::stream::{Asked, ask, come_again};
 /// use std::task::{Context, Poll, Waker};
 ///
 /// let mut cx = Context::from_waker(Waker::noop());
@@ -33,8 +33,8 @@ pub fn come_again<T>(cx: &Context<'_>) -> Poll<T> {
     Poll::Pending
 }
 
-/// [`come_again`] for a stream whose task is sure to be woken already, once its poll is over.
-#[doc(hidden)]
+/// [`come_again`] for a stream whose task is sure to be woken already, once its poll is over. If
+/// nobody wakes it, whoever asks again only when woken never does.
 pub fn put_off() {
     straumr_base::ambient::put_off();
 }
@@ -48,7 +48,7 @@ pub fn put_off() {
 ///
 /// What is heard here goes no further. A stream that asks another one and then puts off its own
 /// caller says so again, and one that polls something else on the side, such as output during a
-/// read, does that within an `ask` of its own, or [`apart`](crate::apart) if it is nothing to
+/// read, does that within an `ask` of its own, or [`apart`](crate::stream::apart) if it is nothing to
 /// this stream.
 pub fn ask<T>(cx: &mut Context<'_>, poll: impl FnOnce(&mut Context<'_>) -> Poll<T>) -> Asked<T> {
     let (result, put_off) = straumr_base::ambient::poll(|| poll(cx));
@@ -82,7 +82,7 @@ mod tests {
         let mut cx = Context::from_waker(Waker::noop());
         let pending = |_: &mut Context<'_>| Poll::<()>::Pending;
         let cut = |cx: &mut Context<'_>| {
-            crate::poll_again::<()>(
+            crate::stream::poll_again::<()>(
                 Poll::Ready(Err(io::Error::from(ErrorKind::Interrupted))),
                 cx,
             )

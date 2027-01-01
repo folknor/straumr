@@ -796,7 +796,7 @@ impl From<Error> for io::Error {
     fn from(error: Error) -> Self {
         let kind = match &error {
             Error::InvalidLocalPath(LocalPathFault::Unresolved(source)) => {
-                straumr_host::lasting(source.kind())
+                straumr_host::stream::lasting(source.kind())
             }
             Error::InvalidConfig(_)
             | Error::InvalidPath(_)
@@ -806,9 +806,9 @@ impl From<Error> for io::Error {
             Error::WorkerCapacity { .. } => io::ErrorKind::QuotaExceeded,
             Error::WorkerSpawn { source, .. }
             | Error::Spawn { source, .. }
-            | Error::Pipes { source, .. } => straumr_host::lasting(source.kind()),
+            | Error::Pipes { source, .. } => straumr_host::stream::lasting(source.kind()),
             Error::Local { source, .. } | Error::LocalFile { source, .. } => {
-                straumr_host::lasting(source.kind())
+                straumr_host::stream::lasting(source.kind())
             }
             Error::Authentication(_) => io::ErrorKind::PermissionDenied,
             Error::TimedOut { .. } => io::ErrorKind::TimedOut,

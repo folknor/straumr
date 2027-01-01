@@ -77,7 +77,7 @@ impl From<Retirement> for Stop {
 
 use crate::goaway::PeerGoAway;
 use straumr_base::{StreamId, time::Reading};
-use straumr_host::{Asked, LAST_ANSWER_TIME, ask_past_loss};
+use straumr_host::stream::{Asked, LAST_ANSWER_TIME, ask_past_loss};
 
 use crate::tuning::{FAREWELL_BYTES, FAREWELL_TIME, PUMP_STEPS_PER_POLL};
 mod home;
@@ -1430,7 +1430,7 @@ impl<E: Engine> Session<E> {
 /// Whether a socket says with this that the peer has gone. After a time without an answer, for one,
 /// it says something else. An error with a payload is no socket's, but one of what lies over it.
 fn is_reset(error: &io::Error) -> bool {
-    error.get_ref().is_none() && straumr_host::departed(error)
+    error.get_ref().is_none() && straumr_host::failure::departed(error)
 }
 fn was_interrupted(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::Interrupted

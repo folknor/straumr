@@ -397,7 +397,7 @@ impl Inner {
     ) -> Answer<T> {
         straumr_fuzz_engine::turn();
         let now = self.elapsed();
-        let listens = straumr_host::waits_past_loss();
+        let listens = straumr_host::stream::waits_past_loss();
         let answer = run(&mut self.wire, now);
         let came = match &answer {
             Answer::Ready(done) => done.came(),
@@ -791,7 +791,7 @@ impl Faults {
 
 /// `kind` as a driver tells it, to which a timeout of the stream is its end.
 pub fn told(kind: io::ErrorKind) -> io::ErrorKind {
-    straumr_host::over(kind.into()).kind()
+    straumr_host::stream::over(kind.into()).kind()
 }
 
 /// This much more in the number of parts says that what is left never comes.
@@ -908,7 +908,7 @@ mod tests {
         let read = |mut line: Line| async move {
             poll_fn(move |cx| {
                 let read = futures_lite::AsyncRead::poll_read(Pin::new(&mut line), cx, &mut [0]);
-                straumr_host::poll_again(read, cx)
+                straumr_host::stream::poll_again(read, cx)
             })
             .await
         };
@@ -939,7 +939,7 @@ mod tests {
                 return Poll::Pending;
             }
             let read = futures_lite::AsyncRead::poll_read(Pin::new(&mut line), cx, &mut [0]);
-            straumr_host::poll_again(read, cx)
+            straumr_host::stream::poll_again(read, cx)
         });
         let cutoff = Cutoff::after(Arc::<Virtual>::clone(&clock), ms(1000));
         let read = cutoff.race(read, io::ErrorKind::TimedOut.into());

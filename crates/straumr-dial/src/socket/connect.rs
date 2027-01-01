@@ -3,7 +3,7 @@
 use super::{Driver, Socket};
 use crate::Cutoff;
 use std::{io, net::SocketAddr, time::Duration};
-use straumr_host::tcp::{Keepalive, no_family};
+use straumr_host::{failure::no_family, socket::Keepalive};
 #[cfg(feature = "tokio")]
 use tokio_util::compat::TokioAsyncReadCompatExt;
 
@@ -289,11 +289,13 @@ pub(crate) async fn connect_unix(
     let stream = std::os::unix::net::UnixStream::from(std::os::fd::OwnedFd::from(socket));
     Ok(match reactor {
         #[cfg(feature = "blocking")]
-        Driver::Blocking => Box::new(super::AsyncIoUnixStream::from(on_async_io!(stream).0)),
+        Driver::Blocking => Box::new(straumr_host::socket::async_io::UnixStream::from(
+            on_async_io!(stream).0,
+        )),
         #[cfg(feature = "tokio")]
         Driver::Tokio => {
             let socket = on_tokio!(stream, tokio::net::UnixStream).0;
-            Box::new(straumr_host::UnixStream::from(socket).compat())
+            Box::new(straumr_host::socket::tokio::UnixStream::from(socket).compat())
         }
     })
 }
@@ -371,11 +373,13 @@ mod tests {
         ] {
             assert_eq!(class(DialError::of_system(kind.into())), expected, "{kind}");
         }
-        for &code in straumr_host::tcp::EXHAUSTED {
-            let e = || io::Error::from_raw_os_error(code);
-            assert_eq!(class(DialError::of_system(e())), "local", "{}", e());
-            assert_eq!(class(DialError::from(e())), "local", "{}", e());
-        }
+        #[cfg(unix)]
+        let shortage = rustix::io::Errno::MFILE.raw_os_error();
+        #[cfg(windows)]
+        let shortage = 10024; // WSAEMFILE
+        let shortage = || io::Error::from_raw_os_error(shortage);
+        assert_eq!(class(DialError::of_system(shortage())), "local");
+        assert_eq!(class(DialError::from(shortage())), "local");
         #[cfg(unix)]
         let unsupported = rustix::io::Errno::AFNOSUPPORT.raw_os_error();
         #[cfg(windows)]

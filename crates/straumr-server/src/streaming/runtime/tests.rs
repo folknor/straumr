@@ -136,7 +136,10 @@ async fn a_goodbye_that_fails_during_a_stop_is_no_failure() {
         (|| io::ErrorKind::NotConnected.into(), true),
         (|| io::ErrorKind::ConnectionReset.into(), true),
         (|| io::ErrorKind::BrokenPipe.into(), true),
-        (|| straumr_host::over(io::ErrorKind::TimedOut.into()), false),
+        (
+            || straumr_host::stream::over(io::ErrorKind::TimedOut.into()),
+            false,
+        ),
         (|| io::ErrorKind::PermissionDenied.into(), false),
     ];
     for (error, left) in errors {

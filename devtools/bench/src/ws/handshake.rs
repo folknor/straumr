@@ -389,7 +389,7 @@ impl Work {
         Ok(ws)
     }
 
-    fn connect<S: straumr_host::BoundedIo>(
+    fn connect<S: straumr_host::stream::BoundedIo>(
         &self,
         stream: S,
         offers: &[&str],
@@ -401,7 +401,7 @@ impl Work {
         Ok(ws)
     }
 
-    fn blocking<S: straumr_host::BoundedIo>(
+    fn blocking<S: straumr_host::stream::BoundedIo>(
         &self,
         mut stream: S,
         phases: &mut Phases<'_>,

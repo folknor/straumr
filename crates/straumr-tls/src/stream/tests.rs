@@ -27,7 +27,7 @@ use std::{
 };
 use straumr_base::entropy::EntropySource;
 use straumr_base::time::Deadline;
-use straumr_host::{TransportWaits, Until, Way};
+use straumr_host::stream::transport::{TransportWaits, Until, Way};
 use straumr_test_support::HandClock;
 
 const TLS12: ProtocolVersion = ProtocolVersion::TLSv1_2;
@@ -139,7 +139,7 @@ struct Watching {
     clock: Arc<HandClock>,
     watches: Rc<Cell<usize>>,
 }
-impl straumr_host::Watch for Watching {
+impl straumr_host::stream::transport::Watch for Watching {
     fn now(&self) -> straumr_base::time::Reading {
         self.clock.time()
     }
@@ -229,8 +229,8 @@ impl Pipe {
         }
         match cue {
             Cue::Go => Ok(()),
-            Cue::Deferred => Err(straumr_host::deferred()),
-            Cue::Recalled => Err(straumr_host::recalled()),
+            Cue::Deferred => Err(straumr_host::stream::deferred()),
+            Cue::Recalled => Err(straumr_host::stream::recalled()),
             Cue::Interrupted => {
                 self.interrupted[way] += 1;
                 assert!(self.interrupted[way] < 100_000, "one poll never ends");

@@ -5,7 +5,7 @@ use crate::{
 };
 use port::Blocking;
 use straumr_base::time::Cutoff;
-use straumr_host::{TransportTimeout, WritePolicy};
+use straumr_host::stream::{TransportTimeout, WritePolicy};
 
 fn run<S: BoundedIo, P: Phase>(
     phase: P,
@@ -174,7 +174,7 @@ fn accept_by<S: Punctual>(
                 }
                 stream
                     .shut_output()
-                    .and_then(straumr_host::WriteEnd::reported)
+                    .and_then(straumr_host::stream::WriteEnd::reported)
             },
         },
     )?;
@@ -351,11 +351,11 @@ mod tests {
             fn stop(&mut self) -> io::Error {
                 self.calls += 1;
                 if self.interrupt {
-                    assert!(self.calls <= straumr_host::Budget::LIMIT);
+                    assert!(self.calls <= straumr_host::stream::Budget::LIMIT);
                     return io::ErrorKind::Interrupted.into();
                 }
                 self.clock.advance(Duration::from_secs(1));
-                straumr_host::deferred()
+                straumr_host::stream::deferred()
             }
         }
         impl Read for Stops {
@@ -405,7 +405,7 @@ mod tests {
                 assert_eq!(
                     stream.calls,
                     if interrupt {
-                        straumr_host::Budget::LIMIT
+                        straumr_host::stream::Budget::LIMIT
                     } else {
                         1
                     }
@@ -444,7 +444,7 @@ mod tests {
         impl Read for Recalls {
             fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
                 self.clock.advance(Duration::from_secs(9));
-                Err(straumr_host::recalled())
+                Err(straumr_host::stream::recalled())
             }
         }
         impl Write for Recalls {
@@ -459,10 +459,10 @@ mod tests {
             }
         }
         impl Punctual for Recalls {
-            fn say_goodbye(&mut self, _: straumr_host::Confirmation) -> io::Result<()> {
+            fn say_goodbye(&mut self, _: straumr_host::stream::Confirmation) -> io::Result<()> {
                 panic!("nothing was refused")
             }
-            fn shut_output(&self) -> io::Result<straumr_host::WriteEnd> {
+            fn shut_output(&self) -> io::Result<straumr_host::stream::WriteEnd> {
                 panic!("nothing was refused")
             }
             fn discard(&mut self, _: &mut [u8]) -> io::Result<usize> {
@@ -607,7 +607,7 @@ mod tests {
                                 crate::IoOperation::Write
                             }
                         );
-                        let first = straumr_host::ended_by(&error);
+                        let first = straumr_host::stream::ended_by(&error);
                         assert_eq!(first.is_some(), kind == TimedOut);
                         let first = first.unwrap_or(&error);
                         let told = if flush { "flush" } else { "write" };
@@ -633,7 +633,7 @@ mod tests {
             (SHORT.into(), SHORT * 2),
             (
                 straumr_base::time::Timeout::Off,
-                straumr_host::LAST_ANSWER_TIME + SHORT,
+                straumr_host::stream::LAST_ANSWER_TIME + SHORT,
             ),
         ] {
             let clock = straumr_test_support::HandClock::new();

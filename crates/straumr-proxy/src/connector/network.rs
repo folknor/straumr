@@ -604,7 +604,7 @@ macro_rules! each {
     ($this:expr, $cx:expr, $s:ident => $do:expr) => {
         match &mut $this.get_mut().0 {
             Kind::Socket($s) => $do,
-            Kind::Other($s) => straumr_host::poll_stream($do, $cx),
+            Kind::Other($s) => straumr_host::stream::poll_stream($do, $cx),
         }
     };
 }

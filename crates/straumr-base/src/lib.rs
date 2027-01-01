@@ -17,6 +17,7 @@ mod described;
 pub mod entropy;
 mod line;
 mod lock;
+mod locks;
 #[doc(hidden)]
 pub mod panics;
 mod peer;

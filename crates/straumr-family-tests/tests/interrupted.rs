@@ -516,7 +516,7 @@ impl<S: futures_lite::AsyncRead + Unpin> futures_lite::AsyncRead for Held<S> {
             return if self.bare {
                 cut
             } else {
-                straumr_host::poll_again(cut, cx)
+                straumr_host::stream::poll_again(cut, cx)
             };
         }
         Pin::new(&mut self.io).poll_read(cx, buf)

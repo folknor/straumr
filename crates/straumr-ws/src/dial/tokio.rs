@@ -2,7 +2,6 @@ use super::*;
 use crate::tokio::WebSocket;
 use ::tokio::io::ReadBuf;
 use std::task::ready;
-use straumr_base::wakers::CallerWaker;
 
 /// Opens a connection to a `ws://` or `wss://` URL and returns it ready
 /// to use, with the subprotocol the server selected. Call it in a runtime
@@ -97,11 +96,7 @@ impl ::tokio::io::AsyncRead for Stream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        let read = Pin::new(&mut self.connected.io).poll_read(cx, buf.initialize_unfilled());
-        let n = ready!(poll_stream(
-            read.map(|r| straumr_base::Transfer::Read.count(buf.remaining(), r)),
-            cx
-        ))?;
+        let n = ready!(self.connected.read(cx, buf.initialize_unfilled()))?;
         buf.advance(n);
         Poll::Ready(Ok(()))
     }
@@ -113,19 +108,15 @@ impl ::tokio::io::AsyncWrite for Stream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let written = Pin::new(&mut self.connected.io).poll_write(cx, buf);
-        poll_stream(
-            written.map(|r| straumr_base::Transfer::Write.count(buf.len(), r)),
-            cx,
-        )
+        self.connected.write(cx, buf)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        poll_stream(Pin::new(&mut self.connected.io).poll_flush(cx), cx)
+        self.connected.flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        poll_stream(Pin::new(&mut self.connected.io).poll_close(cx), cx)
+        self.connected.close(cx)
     }
 }
 
@@ -165,49 +156,6 @@ fn the_tokio_stream_never_invites_retry_after_a_transport_timeout() {
     }
 }
 
-/// Between the work of a future that can be dropped at any time and the task that polls it.
-///
-/// Whatever that work registers for a wake, at any depth, is the waker of this. A TLS driver
-/// wakes who last waited for a read when it is closed, and with the last close of [`DialIo`]
-/// that can come in the middle of the drop of the future. Its executor may hold a lock then. So
-/// this is dropped before the work, and from then on there is nobody to wake.
-#[derive(Default)]
-pub(super) struct Relay(Arc<Slot>);
-
-/// The task to wake. No waker is called, cloned or dropped with this locked.
-#[derive(Default)]
-struct Slot(crate::locks::DialingLock<Option<CallerWaker>>);
-
-impl Relay {
-    pub(super) fn poll<F: Future>(&self, cx: &Context<'_>, work: Pin<&mut F>) -> Poll<F::Output> {
-        // Before the poll, since that can wake at once.
-        let task = CallerWaker::new(cx.waker());
-        let before = self.0.0.lock().replace(task);
-        drop(before);
-        let waker = Waker::from(Arc::clone(&self.0));
-        work.poll(&mut Context::from_waker(&waker))
-    }
-}
-
-/// Of the one handle and not of the slot, which lives as long as anybody has its waker.
-impl Drop for Relay {
-    fn drop(&mut self) {
-        let task = self.0.0.lock().take();
-        drop(task);
-    }
-}
-
-impl std::task::Wake for Slot {
-    fn wake(self: Arc<Self>) {
-        self.wake_by_ref();
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        let task = self.0.lock().take();
-        straumr_base::wakers::wake_all(task);
-    }
-}
-
 /// Both pumps see the same interrupted flush after disconnection. Only a
 /// completed handshake excuses a flush that still has no answer.
 #[cfg(test)]
@@ -219,6 +167,8 @@ async fn close_after_disconnect_checks_the_buffered_stream() {
     struct Disconnected {
         closed: bool,
         interrupted: bool,
+        /// It does not say that it was put off, and only wakes its task.
+        silent: bool,
         failed: bool,
     }
     impl AsyncRead for Disconnected {
@@ -243,12 +193,16 @@ async fn close_after_disconnect_checks_the_buffered_stream() {
             self.closed = true;
             Poll::Ready(Err(NotConnected.into()))
         }
-        fn poll_flush(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
             if !self.closed {
                 return Poll::Ready(Ok(()));
             }
             if !self.interrupted {
                 self.interrupted = true;
+                if self.silent {
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
                 return Poll::Ready(Err(Interrupted.into()));
             }
             if self.failed {
@@ -260,26 +214,36 @@ async fn close_after_disconnect_checks_the_buffered_stream() {
 
     let close = &[0x88, 0x80, 0, 0, 0, 0][..];
     let violation = &[0x81, 0][..];
-    for (input, failed) in [(close, false), (close, true), (violation, false)] {
+    for (input, failed, silent) in [
+        (close, false, false),
+        (close, true, false),
+        (close, true, true),
+        (violation, false, false),
+    ] {
         let io = || Disconnected {
             failed,
+            silent,
             ..Disconnected::default()
         };
+        // budget: fixed: two scripted streams
+        let connected = || Connected {
+            io: Box::new(io()),
+            tls_peer: None,
+            handshake: None,
+        };
         let stream = Stream {
-            // budget: fixed: one scripted stream
-            connected: Connected {
-                io: Box::new(io()),
-                tls_peer: None,
-                handshake: None,
-            },
+            connected: connected(),
         };
         let mut polled =
             WebSocket::from_upgraded(stream, input, crate::Connection::server()).unwrap();
-        let mut ws = crate::blocking::WebSocket::from_upgraded(
-            super::blocking::stream(io()),
-            input,
-            crate::Connection::server(),
+        let clock = Arc::clone(straumr_host::SystemClock::shared());
+        let mut stream = straumr_host::stream::Blocking::new(
+            super::blocking::Dialled(connected()),
+            straumr_host::BlockingClock::require(clock),
         );
+        stream.set_write_timeout(Timeout::After(Duration::ZERO));
+        let mut ws =
+            crate::blocking::WebSocket::from_upgraded(stream, input, crate::Connection::server());
         let start = ::tokio::time::Instant::now();
         if input == violation {
             for result in [ws.read(), polled.recv().await.unwrap()] {

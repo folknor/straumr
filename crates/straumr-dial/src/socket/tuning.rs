@@ -1,7 +1,7 @@
 //! Defaults and bounds of lookups, dials and loads of roots.
 use std::{num::NonZeroUsize, time::Duration};
 
-pub use straumr_host::tcp::DEFAULT_TCP_KEEPALIVE;
+pub use straumr_host::socket::DEFAULT_TCP_KEEPALIVE;
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_ATTEMPT_DELAY: Duration = Duration::from_millis(250);
 pub(crate) const DEFAULT_LOOKUPS: usize = 16;
@@ -14,11 +14,6 @@ pub(super) use straumr_host::dns::MAX_ADDRESSES as ANSWERS;
 pub(super) const LIVE: usize = 8;
 /// New attempts per poll, including immediate failures.
 pub(super) const STARTS: usize = 8;
-
-/// How often an interrupted read is made again at once. After that it is left to the next
-/// poll, so that timers have their turn.
-#[cfg(all(unix, feature = "blocking"))]
-pub(crate) const READS: usize = 16;
 
 /// How many sockets are tried for one address before an unusable port is a
 /// failure.

@@ -166,14 +166,15 @@ impl Write for Wire {
             .map_err(|error| {
                 self.write_failed = true;
                 let error = error.into_io();
-                match straumr_host::after_write(&error) {
-                    straumr_host::AfterWrite::Final => error,
+                match straumr_host::stream::after_write(&error) {
+                    straumr_host::stream::AfterWrite::Final => error,
                     // TLS would come back with the rest of a block that is given up.
-                    straumr_host::AfterWrite::Interrupted
-                    | straumr_host::AfterWrite::NoRoom
-                    | straumr_host::AfterWrite::Deferred => {
-                        io::Error::new(straumr_host::lasting(error.kind()), Error::Io(error))
-                    }
+                    straumr_host::stream::AfterWrite::Interrupted
+                    | straumr_host::stream::AfterWrite::NoRoom
+                    | straumr_host::stream::AfterWrite::Deferred => io::Error::new(
+                        straumr_host::stream::lasting(error.kind()),
+                        Error::Io(error),
+                    ),
                 }
             })?;
         Ok(n)
@@ -293,7 +294,7 @@ mod tests {
             }
         }
         for (error, limit) in [
-            (Error::Io(straumr_host::deferred()), None),
+            (Error::Io(straumr_host::stream::deferred()), None),
             (Error::Io(io::ErrorKind::WouldBlock.into()), None),
             (Error::Io(io::ErrorKind::Interrupted.into()), None),
             (Error::Timeout(Timeout::Await100), Some(Timeout::Await100)),
@@ -313,8 +314,8 @@ mod tests {
             };
             let error = wire.write(b"x").unwrap_err();
             assert!(matches!(
-                straumr_host::after_write(&error),
-                straumr_host::AfterWrite::Final
+                straumr_host::stream::after_write(&error),
+                straumr_host::stream::AfterWrite::Final
             ));
             let known = match failure::carried(&error) {
                 Some(Error::Timeout(reason)) => Some(*reason),

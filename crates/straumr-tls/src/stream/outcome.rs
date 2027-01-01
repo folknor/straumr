@@ -13,7 +13,7 @@ pub enum Needs {
     /// The caller must observe a simultaneous output failure first.
     Loss,
     /// The transport ended the read for a reason of its own, and nobody looked for input. Whoever
-    /// called is to hear of it at once. See `straumr_host::recalled`.
+    /// called is to hear of it at once. See `straumr_host::stream::recalled`.
     Recalled,
 }
 

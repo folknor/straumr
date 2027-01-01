@@ -486,7 +486,7 @@ impl Pipe {
             match result {
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {
                     straumr_base::panics::discard(error);
-                    return straumr_host::come_again(cx);
+                    return straumr_host::stream::come_again(cx);
                 }
                 Err(error) => return Poll::Ready(Err(Error::reader(error))),
                 Ok(count) => self.available = 0..count.map_err(Error::impossible_count)?,

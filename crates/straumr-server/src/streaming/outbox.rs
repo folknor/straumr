@@ -64,7 +64,7 @@ use std::{
 use straumr_base::nothing_locked;
 use straumr_base::time::Clock;
 use straumr_base::{RankedGuard, Signal, panics::let_go};
-use straumr_host::{Sleeper, Watched, sockets::Vain};
+use straumr_host::{Sleeper, Watched, stream::transport::Vain};
 
 pub(crate) struct Outbox {
     socket: Endpoint,

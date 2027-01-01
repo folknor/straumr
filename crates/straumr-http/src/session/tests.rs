@@ -392,7 +392,7 @@ impl AsyncRead for Script {
         s.now += stall;
         if let Some(kind) = s.loses {
             s.broke = true;
-            straumr_host::say_loss(|| kind.into());
+            straumr_host::stream::say_loss(|| kind.into());
         }
         s.interrupt(|calls| &mut calls.read)?;
         if s.excess == Some(false) {
@@ -406,7 +406,7 @@ impl AsyncRead for Script {
         }
         if s.puts_off > 0 {
             s.puts_off -= 1;
-            return straumr_host::come_again(cx);
+            return straumr_host::stream::come_again(cx);
         }
         let Some(mut part) = s.input.pop_front() else {
             let broken = s.breaks.is_none();

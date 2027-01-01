@@ -1,10 +1,10 @@
 //! Poll rebuilds the set for each wait, so its cost grows with parked connections.
 
 use super::{Bell, Duration, Endpoint, HashMap, Interest, io};
-use crate::locks::WatchedLock;
+use crate::{locks::WatchedLock, tuning::PACE};
 use rustix::event::{PollFd, PollFlags, poll};
 use std::collections::HashSet;
-use straumr_host::sockets::{PACE, READABLE, no_room_yet, timespec};
+use straumr_host::socket::{READABLE, no_room_yet, timespec};
 
 type Watched = (Endpoint, Interest);
 

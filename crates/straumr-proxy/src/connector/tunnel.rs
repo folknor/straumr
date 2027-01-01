@@ -14,7 +14,7 @@ use std::{
     pin::Pin,
     task::{Context, Poll},
 };
-use straumr_host::TimedSocket;
+use straumr_host::socket::TimedSocket;
 
 pub(crate) enum Inner {
     Plain(NetworkStream),
@@ -287,9 +287,9 @@ impl BlockingTunnel {
             // It keeps its failure by itself.
             stream.close()?;
         }
-        if let Err(e) =
-            straumr_host::WriteEnd::finish(|| self.socket().shutdown(std::net::Shutdown::Write))
-        {
+        if let Err(e) = straumr_host::stream::WriteEnd::finish(|| {
+            self.socket().shutdown(std::net::Shutdown::Write)
+        }) {
             self.end = End::Failed(e.kind());
             return Err(e);
         }

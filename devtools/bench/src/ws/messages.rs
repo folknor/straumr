@@ -37,7 +37,7 @@ use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 use straumr_bench::figure::field;
-use straumr_host::BoundedIo;
+use straumr_host::stream::BoundedIo;
 use straumr_ws::{
     Connection, Keepalive, Limits, Message, MessageKind, NonZeroDuration, PreparedMessage,
     Received, blocking, tokio as ws,

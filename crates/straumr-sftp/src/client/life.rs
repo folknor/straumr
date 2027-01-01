@@ -251,7 +251,7 @@ fn end_reason(error: &Error) -> SessionEnd {
 /// Used by the workspace conformance tests.
 #[doc(hidden)]
 pub fn read_login<'a>(
-    pid: straumr_host::ProcessId,
+    pid: straumr_host::process::ProcessId,
     keys: crate::ssh::HostKeyPolicy,
     parts: impl IntoIterator<Item = &'a [u8]>,
 ) -> (crate::ssh::LoginMarks, Option<ErrorKind>) {

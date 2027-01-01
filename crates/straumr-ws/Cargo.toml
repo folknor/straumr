@@ -23,7 +23,7 @@ tokio = ["dep:tokio", "dep:futures-core", "dep:futures-sink", "dep:sync_wrapper"
 # without this. Only this and `dial` bring in straumr-tls.
 tls = ["dep:straumr-tls"]
 # Open connections from a URL, with the sockets and TLS of straumr-dial.
-dial = ["tls", "dep:straumr-dial", "dep:futures-lite"]
+dial = ["tls", "dep:straumr-dial", "dep:futures-lite", "straumr-host/blocking"]
 # Whom `dial` trusts by default.
 webpki-roots = ["straumr-dial?/webpki-roots"]
 native-roots = ["straumr-dial?/native-roots"]

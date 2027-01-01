@@ -13,25 +13,29 @@ categories = ["os", "network-programming"]
 all-features = true
 
 [features]
-process = ["dep:rustix", "rustix/fs", "rustix/process", "dep:windows-sys"]
+failure = ["dep:rustix"]
+process = ["failure", "rustix/event", "rustix/fs", "rustix/process", "dep:windows-sys"]
 tokio = ["dep:tokio"]
 tokio-process = ["process", "tokio", "tokio/signal", "tokio/net", "tokio/io-util"]
 stream = []
-socket = ["stream", "dep:rustix", "rustix/net"]
+blocking = ["stream", "dep:futures-lite"]
+socket = ["stream", "failure", "rustix/event", "rustix/net"]
+tcp = ["socket", "dep:socket2"]
 tokio-socket = ["tokio", "socket", "tokio/net"]
-tcp = ["dep:rustix", "rustix/net", "dep:socket2"]
-dns = ["tcp", "dep:libc", "dep:errno"]
+async-io-socket = ["socket", "dep:async-io", "dep:futures-lite"]
+dns = ["failure", "dep:libc", "dep:errno"]
 observer = ["straumr-diagnostics/observer"]
 
 [dependencies]
 straumr-base.workspace = true
 tokio = { workspace = true, optional = true, features = ["rt", "time"] }
 straumr-diagnostics.workspace = true
-
+futures-lite = { workspace = true, optional = true }
 socket2 = { workspace = true, optional = true }
-rustix = { workspace = true, optional = true, features = ["event"] }
+rustix = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
+async-io = { workspace = true, optional = true }
 libc = { workspace = true, optional = true }
 errno = { workspace = true, optional = true }
 

@@ -46,7 +46,7 @@ use std::{
     time::{Duration, Instant},
 };
 use straumr_base::time::Clock;
-use straumr_host::{BoundedIo, TransportWaits};
+use straumr_host::stream::{BoundedIo, transport::TransportWaits};
 
 mod asks;
 use asks::{Ask, ParkCell};
@@ -464,14 +464,14 @@ impl Notify {
 /// run again and again.
 struct Crowd {
     /// How many waits for room in a row have ended at once and for nothing.
-    vain: straumr_host::sockets::Vain,
+    vain: straumr_host::stream::transport::Vain,
     /// When the last one began. None after a pause.
     since: Option<Instant>,
 }
 impl Default for Crowd {
     fn default() -> Self {
         Self {
-            vain: straumr_host::sockets::Vain::new(endpoint::PACE),
+            vain: straumr_host::stream::transport::Vain::new(endpoint::PACE),
             since: None,
         }
     }
@@ -1369,7 +1369,7 @@ impl Feed for Borrowed {
 /// hears why the peer has left although a write has failed.
 ///
 /// When the server stops, one read of a session that took over returns
-/// [`ErrorKind::TimedOut`] early, which [`straumr_host::after_read`] tells from a timeout: there
+/// [`ErrorKind::TimedOut`] early, which [`straumr_host::stream::after_read`] tells from a timeout: there
 /// may be input. Look at [`ContextInfo::stop`] after a
 /// timeout and say goodbye: later reads and writes work until the drain time
 /// ends. A parked session gets [`Event::Stopping`] for that, and its reads
@@ -1490,8 +1490,8 @@ impl Stream {
         if let Err(error) = &done
             && !self.waits.suspended()
         {
-            use straumr_host::AfterWrite;
-            match straumr_host::after_write(error) {
+            use straumr_host::stream::AfterWrite;
+            match straumr_host::stream::after_write(error) {
                 AfterWrite::NoRoom => self.pace.renew(),
                 AfterWrite::Interrupted | AfterWrite::Deferred | AfterWrite::Final => {}
             }
@@ -1541,8 +1541,8 @@ impl Stream {
 /// judge: a peer that takes no more may still send.
 fn over(outbox: &Outbox, error: Halt) -> io::Error {
     match error {
-        Halt::Lost(e) => straumr_host::over(e),
-        other => straumr_host::over(outbox.reported(outbox.fail(other))),
+        Halt::Lost(e) => straumr_host::stream::over(e),
+        other => straumr_host::stream::over(outbox.reported(outbox.fail(other))),
     }
 }
 impl Read for Stream {
@@ -1645,12 +1645,12 @@ impl Write for Stream {
 #[cfg(test)]
 mod tests;
 
-impl straumr_host::Punctual for Stream {
-    fn say_goodbye(&mut self, _: straumr_host::Confirmation) -> io::Result<()> {
+impl straumr_host::stream::Punctual for Stream {
+    fn say_goodbye(&mut self, _: straumr_host::stream::Confirmation) -> io::Result<()> {
         self.close()
     }
-    fn shut_output(&self) -> io::Result<straumr_host::WriteEnd> {
-        Ok(straumr_host::WriteEnd::Sent)
+    fn shut_output(&self) -> io::Result<straumr_host::stream::WriteEnd> {
+        Ok(straumr_host::stream::WriteEnd::Sent)
     }
     fn discard(&mut self, chunk: &mut [u8]) -> io::Result<usize> {
         if self.outbox.is_some() {

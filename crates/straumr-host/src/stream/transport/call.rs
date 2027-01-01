@@ -1,21 +1,12 @@
 //! One call of a blocking transport, from its first attempt to the error that says why it ended.
-use super::{Budget, Opportunity, Own, TransportWaits, Until, Vain, Watch, Way};
+use super::{Own, TransportWaits, Until, Vain, Watch, Way};
+use crate::stream::Budget;
 use std::{
     io::{self, ErrorKind},
     sync::Arc,
     time::Duration,
 };
 use straumr_base::time::{Clock, Deadline, Reading, Remaining, Timeout, now};
-
-/// What came of an attempt that never waits.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Attempt<T> {
-    Done(T),
-    /// There is no input, or no room.
-    NotNow,
-    /// It was cut short, or put off, and says nothing. It is made again at once, for a turn at most.
-    Interrupted,
-}
 
 /// How long a transport is left alone that said twice in a row that it is ready and was not. A wait
 /// that took at least as long is one that waited.
@@ -35,10 +26,50 @@ impl Pacing {
         self.0
     }
 }
+/// What the sample immediately before an I/O attempt permits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::stream) enum Opportunity {
+    Barred,
+    AttemptOnly,
+    AttemptAndWait,
+}
+
+impl Opportunity {
+    /// A hard barrier takes precedence over the ordinary last look.
+    /// Unrelated limits cannot authorize an attempt.
+    pub(in crate::stream) fn at(
+        now: straumr_base::time::Reading,
+        end: Deadline,
+        bar: Deadline,
+        may_wait: bool,
+    ) -> Option<Self> {
+        let (barred, expired) = (bar.passed(now)?, end.passed(now)?);
+        Some(if barred {
+            Self::Barred
+        } else if !may_wait || expired {
+            Self::AttemptOnly
+        } else {
+            Self::AttemptAndWait
+        })
+    }
+}
+
+/// What came of an attempt that never waits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Attempt<T> {
+    Done(T),
+    /// There is no input, or no room.
+    NotNow,
+    /// It was cut short, or put off, and says nothing. It is made again at once, for a turn at most.
+    Interrupted,
+}
 
 /// What a read or a write of a blocking transport is made of, for [`TransportWaits::read`] and
 /// [`TransportWaits::write`]. They decide how often it is attempted and for how long, and what its
 /// error says. A transport only knows how to do each step.
+///
+/// The steps are part of the call. None of them is done [`apart`](crate::stream::apart): an attempt would
+/// then no longer know that it may not wait, and nobody else can end it.
 pub trait Attempts {
     type Done;
     const PACING: Pacing;
@@ -52,8 +83,8 @@ pub trait Attempts {
 
     /// The call itself, which never waits. It can repeat a system call that was interrupted, for
     /// a turn at most. Nobody looks at the time during an attempt: one that began in time counts,
-    /// however late it ends. An error ends the call as it is, also [`deferred`](crate::deferred) and
-    /// [`recalled`](crate::recalled), after which the caller can make another.
+    /// however late it ends. An error ends the call as it is, also [`deferred`](crate::stream::deferred) and
+    /// [`recalled`](crate::stream::recalled), after which the caller can make another.
     fn attempt(&mut self) -> io::Result<Attempt<Self::Done>>;
 
     /// Waits until the transport may be ready for what the last attempt lacked, or until `end` on its
@@ -67,7 +98,7 @@ pub trait Attempts {
     /// Errors as in [`wait`](Self::wait).
     fn pause(&mut self, length: Duration) -> io::Result<()>;
 
-    /// How an [`exchange`](crate::exchange) waits in place of a read that may not. `outer` is what the last
+    /// How an [`exchange`](crate::stream::exchange) waits in place of a read that may not. `outer` is what the last
     /// [`look`](Self::look) said.
     fn watch(&self, outer: Deadline) -> Box<dyn Watch>;
 
@@ -109,14 +140,14 @@ impl TransportWaits {
     /// end, since the process can have been stopped at any point. It is a
     /// [`WouldBlock`](ErrorKind::WouldBlock), whichever end it was, and the same read can be made again. A
     /// full turn of [interrupted](Attempt::Interrupted) attempts in a row is
-    /// [`deferred`](crate::deferred), also with time left. While the waits are
+    /// [`deferred`](crate::stream::deferred), also with time left. While the waits are
     /// [suspended](Self::suspended) nothing waits. And a read that has found nothing ends with the
     /// [news](Self::news_of_loss), if there is any.
     ///
     /// ```
     /// use std::{io, sync::{Arc, mpsc}, time::Duration};
     /// use straumr_base::time::{Clock, Deadline, Timeout, now};
-    /// use straumr_host::{Attempt, Attempts, Pacing, SystemClock, TransportWaits, Watch};
+    /// use straumr_host::{SystemClock, stream::transport::{Attempt, Attempts, Pacing, TransportWaits, Watch}};
     ///
     /// struct Bytes<'a>(&'a mpsc::Receiver<u8>, Option<u8>);
     /// impl Attempts for Bytes<'_> {
@@ -179,7 +210,7 @@ impl TransportWaits {
         self.write_by(Own::set(end), clock, steps)
     }
 
-    pub(super) fn read_by<A: Attempts>(
+    pub(in crate::stream) fn read_by<A: Attempts>(
         &self,
         own: Own,
         clock: &Arc<dyn Clock>,
@@ -201,7 +232,7 @@ impl TransportWaits {
         }
     }
 
-    pub(super) fn write_by<A: Attempts>(
+    pub(in crate::stream) fn write_by<A: Attempts>(
         &self,
         own: Own,
         clock: &Arc<dyn Clock>,
@@ -303,9 +334,11 @@ fn complete<A: Attempts>(
             Ok(()) => {}
             // It has waited all the same, and the end stays where it is. A profiler or a timer with
             // a handler does this many times a second for as long as nothing comes.
-            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == ErrorKind::Interrupted => {
+                straumr_base::panics::discard(error);
+            }
             // The system cannot wait, and may never again. That is no want of input or room.
-            Err(error) => return Err(crate::conclude(error)),
+            Err(error) => return Err(crate::stream::conclude(error)),
         }
     }
 }

@@ -118,6 +118,53 @@ pub async fn quietly<F: Future>(work: F) -> F::Output {
     .await
 }
 
+/// Wait for `work`, which can be dropped at any time, and wake nobody once it is given up.
+///
+/// Whatever the work registers for a wake, at any depth, is a waker of this. A stream can wake who
+/// last waited for it as it is closed or dropped, and with that in the middle of the drop of the
+/// whole future. Its executor may hold a lock then. So the task is forgotten before the work goes, and
+/// from then on those wakers have nobody to wake. [`quietly`] is for work that only must not hear a
+/// panic: its waker keeps the task.
+pub async fn relayed<F: Future>(work: F) -> F::Output {
+    let mut work = pin!(work);
+    // Declared after the work, so that it is dropped before it.
+    let relay = Relay::default();
+    std::future::poll_fn(|cx| {
+        // Before the poll, since that can wake at once.
+        let task = CallerWaker::new(cx.waker());
+        let before = relay.0.0.lock().replace(task);
+        drop(before);
+        let waker = Waker::from(Arc::clone(&relay.0));
+        work.as_mut().poll(&mut Context::from_waker(&waker))
+    })
+    .await
+}
+
+#[derive(Default)]
+struct Relay(Arc<Slot>);
+
+/// The task to wake. No waker is called, cloned or dropped with this locked.
+#[derive(Default)]
+struct Slot(crate::locks::RelayedLock<Option<CallerWaker>>);
+
+/// Of the one handle and not of the slot, which lives as long as anybody has its waker.
+impl Drop for Relay {
+    fn drop(&mut self) {
+        let task = self.0.0.lock().take();
+        drop(task);
+    }
+}
+
+impl Wake for Slot {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+    fn wake_by_ref(self: &Arc<Self>) {
+        let task = self.0.lock().take();
+        wake_all(task);
+    }
+}
+
 thread_local! {
     /// Who is to be woken by this thread, while a [`Together`] is there.
     static WAKES: RefCell<Option<VecDeque<CallerWaker>>> = const { RefCell::new(None) };
@@ -180,7 +227,80 @@ pub fn handoff(wakers: impl IntoIterator<Item = CallerWaker>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    use std::{
+        cell::Cell,
+        sync::atomic::{AtomicUsize, Ordering::Relaxed},
+        task::Poll,
+    };
+
+    #[derive(Default)]
+    struct Counted(AtomicUsize);
+    impl Wake for Counted {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Relaxed);
+            crate::ambient::say_loss(|| std::io::ErrorKind::BrokenPipe.into());
+            panic!("executor failed");
+        }
+    }
+
+    #[test]
+    fn a_relayed_wake_keeps_its_loss_and_its_panic_to_itself() {
+        let task = Arc::new(Counted::default());
+        let waker = Waker::from(Arc::clone(&task));
+        let mut work = pin!(relayed(std::future::poll_fn(|cx| {
+            cx.waker().wake_by_ref();
+            // One poll is one wake.
+            cx.waker().wake_by_ref();
+            Poll::<()>::Pending
+        })));
+        for count in 1..=2 {
+            let poll = || work.as_mut().poll(&mut Context::from_waker(&waker));
+            let (result, loss) = crate::ambient::listen(false, poll);
+            assert!(result.is_pending() && loss.is_none());
+            assert_eq!(task.0.load(Relaxed), count);
+        }
+    }
+
+    /// As a TLS stream does, which wakes its reader when it is closed.
+    #[test]
+    fn work_that_wakes_as_it_is_dropped_wakes_nobody() {
+        struct Wakes<'a>(Option<Waker>, &'a Cell<bool>);
+        impl Drop for Wakes<'_> {
+            fn drop(&mut self) {
+                self.0.take().expect("it was polled").wake();
+                self.1.set(true);
+            }
+        }
+        impl Future for Wakes<'_> {
+            type Output = ();
+            fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+                let again = self.0.replace(cx.waker().clone()).is_some();
+                if again {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            }
+        }
+        let task = Arc::new(Counted::default());
+        let waker = Waker::from(Arc::clone(&task));
+        let mut cx = Context::from_waker(&waker);
+        for finished in [false, true] {
+            let dropped = Cell::new(false);
+            // budget: fixed: one future of a test
+            let mut work = Box::pin(relayed(Wakes(None, &dropped)));
+            assert!(work.as_mut().poll(&mut cx).is_pending());
+            if finished {
+                assert!(work.as_mut().poll(&mut cx).is_ready());
+            }
+            drop(work);
+            assert!(dropped.get());
+        }
+        assert_eq!(task.0.load(Relaxed), 0);
+        // Nobody keeps the task either.
+        drop(waker);
+        assert_eq!(Arc::strong_count(&task), 1);
+    }
 
     #[test]
     fn handoffs_drain_at_constant_depth_even_after_a_panic() {

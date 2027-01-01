@@ -1,6 +1,6 @@
 //! Readiness is advisory. Always probe again after registration.
 #[cfg(any(target_os = "linux", feature = "tokio-process"))]
-use crate::ProcessId;
+use crate::process::ProcessId;
 #[cfg(all(feature = "tokio-process", unix))]
 use std::task::Poll;
 use std::time::Duration;
@@ -73,8 +73,7 @@ fn end_of(pid: ProcessId) -> Result<std::os::fd::OwnedFd, WatchFallback> {
     descriptor(|| rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()))
 }
 
-/// The longest pause between two looks at a child that somebody waits for.
-pub const LIVE_POLL_MAX: Duration = crate::tuning::process::LIVE_POLL_MAX;
+pub use crate::tuning::process::LIVE_POLL_MAX;
 
 /// Polling fallback shared by live callers. A detached reaper can wait longer.
 pub(super) fn live_pauses() -> Backoff {

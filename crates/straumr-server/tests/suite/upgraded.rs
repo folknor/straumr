@@ -34,7 +34,7 @@ const BLOCK: usize = 1 << 18;
 /// Sends messages until one of them ends in an error, to a peer that reads nothing. The system
 /// takes some of them, however many. How many there are with the last one, which is not out yet
 /// and which nobody has to send again.
-fn flood(ws: &mut WebSocket<impl straumr_host::BoundedIo>) -> (usize, Error) {
+fn flood(ws: &mut WebSocket<impl straumr_host::stream::BoundedIo>) -> (usize, Error) {
     let block = vec![7; BLOCK];
     let mut sent = 1;
     loop {
@@ -102,7 +102,9 @@ impl Sessions {
         }
     }
 
-    fn connect(&self) -> WebSocket<blocking::Untimed<Box<dyn straumr_host::Punctual + Send>>> {
+    fn connect(
+        &self,
+    ) -> WebSocket<blocking::Untimed<Box<dyn straumr_host::stream::Punctual + Send>>> {
         let socket = self.running.connect().into_timed();
         let stream = secured(socket, self.tls.as_ref());
         let handshake = ClientHandshake::template();
@@ -150,7 +152,10 @@ fn with_security(server: Server, listener: TcpListener, _: bool) -> (Server, Opt
 }
 
 #[cfg(feature = "tls")]
-fn secured(socket: TimedSocket, tls: Option<&Client>) -> Box<dyn straumr_host::Punctual + Send> {
+fn secured(
+    socket: TimedSocket,
+    tls: Option<&Client>,
+) -> Box<dyn straumr_host::stream::Punctual + Send> {
     use straumr_tls::{TlsStream, tls::Connection};
     match tls {
         Some(config) => {
@@ -160,7 +165,10 @@ fn secured(socket: TimedSocket, tls: Option<&Client>) -> Box<dyn straumr_host::P
     }
 }
 #[cfg(not(feature = "tls"))]
-fn secured(socket: TimedSocket, _: Option<&Client>) -> Box<dyn straumr_host::Punctual + Send> {
+fn secured(
+    socket: TimedSocket,
+    _: Option<&Client>,
+) -> Box<dyn straumr_host::stream::Punctual + Send> {
     Box::new(socket)
 }
 
@@ -240,7 +248,7 @@ fn a_session_goes_on_with_output_that_was_cut() {
         client
             .get_mut()
             .0
-            .say_goodbye(straumr_host::Confirmation::Wait)
+            .say_goodbye(straumr_host::stream::Confirmation::Wait)
             .unwrap();
         drop(client);
         server.finish();
@@ -291,8 +299,8 @@ fn a_stop_is_told_wherever_a_session_reads() {
                     panic!("no word of the stop")
                 };
                 let recalled = matches!(
-                    straumr_host::after_read(&error),
-                    straumr_host::AfterRead::Recalled
+                    straumr_host::stream::after_read(&error),
+                    straumr_host::stream::AfterRead::Recalled
                 );
                 tell.send(recalled).unwrap();
                 // The client takes what is left, in its own time.
@@ -319,7 +327,7 @@ fn a_stop_is_told_wherever_a_session_reads() {
             client
                 .get_mut()
                 .0
-                .say_goodbye(straumr_host::Confirmation::Wait)
+                .say_goodbye(straumr_host::stream::Confirmation::Wait)
                 .unwrap();
             drop(client);
             assert!(next(&told));
@@ -517,8 +525,8 @@ fn a_stop_is_told_through_a_tls_of_the_session() {
         tell.send(true).unwrap();
         let error = tls.read(&mut [0]).unwrap_err();
         let recalled = matches!(
-            straumr_host::after_read(&error),
-            straumr_host::AfterRead::Recalled
+            straumr_host::stream::after_read(&error),
+            straumr_host::stream::AfterRead::Recalled
         );
         tell.send(recalled).unwrap();
         let mut byte = [0];

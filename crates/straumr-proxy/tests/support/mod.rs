@@ -169,7 +169,7 @@ struct Peers {
 
 impl Peers {
     fn record(&self, operation: &'static str, error: &io::Error) {
-        if straumr_host::departed(error) || error.kind() == io::ErrorKind::UnexpectedEof {
+        if straumr_host::failure::departed(error) || error.kind() == io::ErrorKind::UnexpectedEof {
             return;
         }
         // Never include the handshake bytes or credentials in a failure.
@@ -493,8 +493,8 @@ fn transfer(
         Err(error)
             if error.kind() == io::ErrorKind::Interrupted
                 || matches!(
-                    straumr_host::after_read(&error),
-                    straumr_host::AfterRead::NotReady
+                    straumr_host::stream::after_read(&error),
+                    straumr_host::stream::AfterRead::NotReady
                 ) =>
         {
             return true;

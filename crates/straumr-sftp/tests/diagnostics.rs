@@ -314,7 +314,7 @@ fn run_both_drivers_report_session_and_pipe_events() {
             let events = events();
             let late = Event::SftpShutdownTimedOut { session, timeout };
             assert_eq!(events.iter().filter(|event| **event == late).count(), 1);
-            let killed = |event: &&Event| matches!(event, Event::SftpProcessStopRequested { session: whose, pid: straumr_host::ProcessId(1..) } if *whose == session);
+            let killed = |event: &&Event| matches!(event, Event::SftpProcessStopRequested { session: whose, pid: straumr_host::process::ProcessId(1..) } if *whose == session);
             assert_eq!(events.iter().filter(killed).count(), 1, "{events:?}");
         };
         let sftp = Sftp::from_command(stays(), options.clone()).unwrap();

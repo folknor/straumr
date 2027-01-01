@@ -7,7 +7,7 @@ struct Choked {
     full: io::ErrorKind,
 }
 
-impl straumr_host::BoundedIo for Choked {
+impl straumr_host::stream::BoundedIo for Choked {
     fn bounded(&self) -> bool {
         false
     }

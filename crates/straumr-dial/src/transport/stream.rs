@@ -3,7 +3,7 @@ use super::*;
 /// The next HTTP/1.1 request goes out once a read of this has found nothing, or what lies
 /// there already would pass for its answer. So a `Pending` means that there is nothing. A
 /// stream of your own that ends a read for another reason, to give other tasks a turn, does
-/// it with `straumr_host::come_again`. The sockets and the TLS of this family do, and a
+/// it with `straumr_host::stream::come_again`. The sockets and the TLS of this family do, and a
 /// stream that hands each call on to one of them has nothing to add.
 ///
 /// A parked connection must report the peer's end promptly. Leave every
@@ -21,12 +21,12 @@ use super::*;
 /// former for this client, also one that you open yourself, and also below a stream of yours that
 /// hands each read on. A stream
 /// that polls another connection in its own `poll_read` does that within
-/// `straumr_host::apart`, or a loss there is taken for one of this connection.
+/// `straumr_host::stream::apart`, or a loss there is taken for one of this connection.
 /// For a forwarder every accepted byte counts towards proxy authorization.
 ///
 /// A write that is `Pending` or fails with `ErrorKind::Interrupted` has taken
 /// nothing. The next one can offer other bytes, since a request that waits for a
-/// forward proxy may get a new head.
+/// forward proxy may get a new head. One for [`Driver::Blocking`] promises [more](Target::driver).
 pub trait Duplex: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Duplex for T {}
 /// The proxy of a connection that carries requests in absolute form, one after the other and all

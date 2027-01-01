@@ -34,7 +34,7 @@ use std::time::{Duration, Instant};
 use straumr_bench::figure::field;
 
 use ::tokio::runtime::Handle;
-use straumr_host::{AfterRead, after_read};
+use straumr_host::stream::{AfterRead, after_read};
 use straumr_sftp::{SessionOptions, SessionTimeout, Sftp, tokio};
 
 use super::open::{Driver, Holders, WORKER, runtime, say, sftp_server};

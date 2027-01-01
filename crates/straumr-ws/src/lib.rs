@@ -12,7 +12,7 @@
 //! takes a `ws://` or `wss://` URL and opens the stream itself, with TLS,
 //! through proxies, and within a deadline: see `Dialer`.
 //!
-//! [`blocking::accept`] and layered shutdown use [`straumr_host::Punctual`].
+//! [`blocking::accept`] and layered shutdown use [`straumr_host::stream::Punctual`].
 //! Timed sockets, TLS over them and server takeovers implement it.
 //! Without `tls` and `dial` this crate does not depend on straumr-tls.
 //!

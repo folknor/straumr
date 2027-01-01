@@ -40,7 +40,7 @@ impl Child {
         let runtime = Handle::try_current().map_err(io::Error::other)?;
         let (process, stdio) = reaper.spawn(
             &mut command,
-            straumr_host::ProcessOwner::SftpSession(session),
+            straumr_host::process::ProcessOwner::SftpSession(session),
             None,
         )?;
         let child = Self {
@@ -278,7 +278,7 @@ mod tests {
                 straumr_test_support::HostTool::Cat
                     .command()
                     .stdin(std::process::Stdio::piped()),
-                straumr_host::ProcessOwner::SftpSession(crate::session::next_id()),
+                straumr_host::process::ProcessOwner::SftpSession(crate::session::next_id()),
                 None,
             )
             .unwrap();

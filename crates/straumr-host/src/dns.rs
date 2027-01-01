@@ -2,7 +2,6 @@
 //! lookup that failed on Unix, and with it whether the name is missing or nobody could say.
 use std::{fmt, io, net::SocketAddr};
 
-/// Count before deduplication. No consumer may act on a partial result.
 pub use crate::tuning::MAX_ADDRESSES;
 
 /// Why there is no address.
@@ -110,7 +109,7 @@ fn bounded(found: impl Iterator<Item = SocketAddr>) -> Found {
 fn windows_error(error: io::Error) -> LookupError {
     const WSAHOST_NOT_FOUND: i32 = 11001;
     const WSANO_DATA: i32 = 11004;
-    if crate::tcp::exhausted(&error)
+    if crate::failure::exhausted(&error)
         || matches!(
             error.kind(),
             io::ErrorKind::PermissionDenied | io::ErrorKind::InvalidInput
@@ -253,7 +252,7 @@ mod unix {
 
     /// Whatever the code is, a shortage of this host goes before it.
     pub(super) fn of_failure(code: c_int, left: io::Error) -> LookupError {
-        let system = (code == libc::EAI_SYSTEM || crate::tcp::exhausted(&left)).then_some(left);
+        let system = (code == libc::EAI_SYSTEM || crate::failure::exhausted(&left)).then_some(left);
         let cause = ResolverFailure { code, system };
         if let Some(os) = &cause.system {
             return LookupError::Local(io::Error::new(os.kind(), cause));
@@ -369,7 +368,7 @@ mod tests {
                     .downcast_ref::<ResolverFailure>()
                     .unwrap();
                 assert_eq!(pair.code, code);
-                assert!(crate::tcp::exhausted(pair.system.as_ref().unwrap()));
+                assert!(crate::failure::exhausted(pair.system.as_ref().unwrap()));
             }
         }
         #[cfg(any(target_os = "linux", target_vendor = "apple"))]

@@ -275,7 +275,7 @@ impl UploadPump {
             },
             Halt::Lost(error) if matches!(origin, ReadOrigin::Callback) => {
                 let kind = crate::time::said(error).kind();
-                if !(straumr_host::departed(crate::time::said(error))
+                if !(straumr_host::failure::departed(crate::time::said(error))
                     || kind == io::ErrorKind::TimedOut)
                 {
                     return ReadFailure::Body(BodyError::Io(std::sync::Arc::new(

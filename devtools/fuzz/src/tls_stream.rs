@@ -49,9 +49,9 @@ use straumr_fuzz_engine::{
     Marks, Target,
     wire::{Side, Wire},
 };
-use straumr_host::{
-    AfterRead, Asked, TransportWaits, after_read, ask, ask_past_loss, read_past_loss,
-    read_until_loss,
+use straumr_host::stream::{
+    AfterRead, Asked, after_read, ask, ask_past_loss, read_past_loss, read_until_loss,
+    transport::TransportWaits,
 };
 use straumr_tls::{
     TlsStream,

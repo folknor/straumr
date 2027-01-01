@@ -2,7 +2,7 @@
 use super::LookupError;
 use crate::model::{SocketFailure, SocketOperation as Op};
 use std::{fmt, io, sync::Arc};
-use straumr_host::tcp::{exhausted, no_family};
+use straumr_host::failure::{exhausted, no_family};
 pub(super) struct Step {
     pub(super) operation: Op,
     pub(super) cause: io::Error,

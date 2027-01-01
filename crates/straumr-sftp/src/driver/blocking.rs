@@ -965,7 +965,7 @@ impl Sftp {
         let (child, streams) = reaper
             .spawn(
                 &mut command,
-                straumr_host::ProcessOwner::SftpSession(session),
+                straumr_host::process::ProcessOwner::SftpSession(session),
                 None,
             )
             .map_err(|source| crate::process::spawn_error(source, program_choice))?;

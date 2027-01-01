@@ -62,5 +62,5 @@ pub use straumr_base::WithCauses;
 /// For `entropy::EntropySource`, which [`SessionOptions::entropy`] takes.
 pub use straumr_base::entropy;
 pub use straumr_base::time::{Clock, Sleep};
-pub use straumr_host::{ProcessId, ProcessStopOp as StopOp};
+pub use straumr_host::process::{ProcessId, ProcessStopOp as StopOp};
 pub use text::ForeignText;

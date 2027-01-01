@@ -762,7 +762,7 @@ fn normalize_helpers(mut events: Vec<Event>) -> Vec<Event> {
     for event in &mut events {
         if let Event::ProxyHelperFailed { pid, .. } = event {
             assert_ne!(pid.0, 0);
-            *pid = straumr_host::ProcessId(1);
+            *pid = straumr_host::process::ProcessId(1);
         }
         if let Event::ProxyHelperMissing { helper } | Event::ProxyHelperFailed { helper, .. } =
             event
@@ -810,7 +810,7 @@ fn helpers_without_an_answer(target: &Target, events: impl Fn() -> Vec<Event>) {
             query,
             number: *HELPER_NUMBER,
         },
-        pid: straumr_host::ProcessId(1),
+        pid: straumr_host::process::ProcessId(1),
         code,
     };
     let missing = |query| Event::ProxyHelperMissing {

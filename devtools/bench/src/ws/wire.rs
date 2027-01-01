@@ -67,7 +67,7 @@ impl<S> Counted<S> {
     }
 }
 
-impl<S: straumr_host::BoundedIo> straumr_host::BoundedIo for Counted<S> {
+impl<S: straumr_host::stream::BoundedIo> straumr_host::stream::BoundedIo for Counted<S> {
     fn bounded(&self) -> bool {
         self.stream.bounded()
     }
@@ -147,7 +147,7 @@ impl Impatient for TimedSocket {
 }
 
 /// Never waits: nobody could bring it anything meanwhile.
-impl straumr_host::BoundedIo for Memory {
+impl straumr_host::stream::BoundedIo for Memory {
     fn bounded(&self) -> bool {
         false
     }

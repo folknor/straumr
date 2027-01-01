@@ -150,7 +150,7 @@ fn echo_with_timeout(timeout: Timeout, clock: Option<Arc<HandClock>>) {
     assert_eq!(ws.read().unwrap(), Message::text("hi"));
     ws.finish().unwrap();
     ws.into_inner()
-        .shutdown(straumr_host::Confirmation::Wait)
+        .shutdown(straumr_host::stream::Confirmation::Wait)
         .unwrap();
 }
 

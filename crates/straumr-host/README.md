@@ -9,6 +9,9 @@ Timers, waits, sockets, named threads and bounded child process supervision for 
 `NamedThread` assigns the role and reports startup failure. Observers can
 read the typed payload with `event.get::<straumr_host::telemetry::Event>()`.
 
+Clocks, timers and threads are at the root. Each other role is a module: `stream`, with `stream::transport` for whoever
+makes a blocking transport, `socket`, with one Unix stream each for Tokio and async-io, `dns`, `process`, `failure` and `telemetry`.
+
 ## Clocks and timers
 
 The time types and clock traits live in `straumr_base::time`. Applications can
@@ -28,7 +31,8 @@ Multi-thread Tokio runtimes read system time.
 ## Stream timeouts
 
 The `stream` feature adds the shared stream protocol. Every adapter uses the same
-thread-local poll observations and blocking bounds, including across forwarding layers.
+thread-local poll observations and blocking bounds, including across forwarding layers. They hold for the call they were
+made for, and for nothing that is done `apart` from it in the same thread, such as a logger with a socket of its own.
 
 What an error of a blocking stream lets its caller do is decided by `after_read` for a read, and by
 `after_write` for a write, a flush or the end of the output. Match their answers, `AfterRead` and
@@ -54,7 +58,7 @@ for what it will never get. `read_past_loss` is for a caller that has a limit of
 goes on to wait, and the caller is told of the loss beside it. `ask_past_loss` is that for whoever
 polls, and `LAST_ANSWER_TIME` how long the clients here wait then. A stream takes part with
 `waits_past_loss` and `say_loss`, and a blocking one with `news_of_loss`, by which it returns to
-a caller that does not know yet and reads with `read_until_loss`. What a stream polls or wakes on the side it does `apart`.
+a caller that does not know yet and reads with `read_until_loss`. What a stream polls or wakes on the side it does `apart`, and it must not use the transport of the call around it in there.
 
 `without_waiting` lets a layered blocking stream (such as TLS) look for input
 without blocking when its output has no room, and `TransportWaits` lets custom blocking
@@ -70,25 +74,30 @@ cannot be written so asks `TransportWaits::until` before it waits, and begins no
 with the bound, and otherwise it can end a little late. A stream that promises all of this, for
 whatever it does within a call, is a `BoundedIo`.
 
+`Blocking` is one over a stream that is polled, for any blocking protocol. That stream has to go on by itself while the
+thread is parked, and says so as a `SelfDriven`.
+
 ## Features
 
 - `stream` adds stream coordination, timeout errors and loss observation.
 - `tokio` adds `TokioClock`. It requires a running runtime with timers enabled.
   `try_current` checks this at construction. Keep the runtime alive through all sleeps.
-- `dns` enables `tcp` and the blocking system resolver used by HTTP and PAC.
+- `blocking` enables `stream` and adds `stream::Blocking`, a blocking stream over one with the traits of `futures-io`.
+- `failure` adds to the module of that name what tells a shortage of this host, and a missing address family, from other errors of the system.
+- `dns` enables `failure` and the blocking system resolver used by HTTP and PAC.
   Its Unix adapter calls `getaddrinfo` to
   preserve the distinction between a negative answer and a resolver failure.
-- `tcp` -- enables the internal TCP keepalive and socket error helpers shared by
-  diallers and listeners.
-- `socket` -- enables `stream` and adds `TimedSocket`, a `TcpStream` (or the standard library's `UnixStream` on
+- `tcp` enables `socket` and adds the TCP keepalive that diallers and listeners share.
+- `socket` enables `stream` and `failure`, and adds `TimedSocket`, a `TcpStream` (or the standard library's `UnixStream` on
   Unix) for blocking code whose timeouts hold across signals and leave the socket usable
   after a timeout. Keep `SO_RCVLOWAT` at one and leave nonblocking mode alone on all
   duplicates until handoff. The safe socket APIs here cannot inspect that threshold or
   prevent another owner from changing these options.
-- `tokio-socket` enables `tokio`, `socket` and Tokio networking. On Unix it adds `straumr_host::UnixStream` around Tokio's. A
+- `tokio-socket` enables `tokio`, `socket` and Tokio networking. On Unix it adds `socket::tokio::UnixStream` around Tokio's. A
   write that waits for room finds out that there will never be any, also without a timeout,
   which Linux tells nobody.
-- `process` enables shared child supervision for SFTP and proxy discovery, including
+- `async-io-socket` enables `socket` and adds the same for the reactor of async-io, `socket::async_io::UnixStream`.
+- `process` enables `failure` and shared child supervision for SFTP and proxy discovery, including
   Unix error handling and Linux process descriptors through `rustix`.
   Reserve a reaper before spawning. The returned `Supervised` owns cleanup
   even on setup failure. It remembers an exit, lost ownership or a wait

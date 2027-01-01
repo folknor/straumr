@@ -1,7 +1,7 @@
 use crate::{SocksReply, model::ProxyPacShortage as Shortage};
 use std::{fmt, io, sync::Arc};
 use straumr_dial::{TlsPeer, socket::DialError};
-use straumr_host::tcp::exhausted;
+use straumr_host::failure::exhausted;
 use straumr_http_core::{HttpRule, InvalidLimit, UsageError};
 
 impl ScriptFailure {

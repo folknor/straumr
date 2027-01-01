@@ -81,7 +81,7 @@ async fn goodbye(
             }
             closed = plain(Pin::new(&mut *io).poll_close(cx));
         }
-        match straumr_host::poll_again(closed, cx) {
+        match straumr_host::stream::poll_again(closed, cx) {
             Poll::Ready(Ok(())) => Poll::Ready(Outcome::Complete),
             Poll::Ready(Err(e)) => Poll::Ready(Outcome::Failed(e.kind())),
             Poll::Pending if hurry || slot.wanted() => Poll::Ready(Outcome::Yielded),

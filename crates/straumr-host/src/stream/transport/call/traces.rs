@@ -1,6 +1,6 @@
 //! Scripted observations and elapsed-time traces of the one loop, independent of any transport.
 use super::*;
-use crate::waits::tests::{asked, hand, start_time};
+use crate::stream::tests::{asked, hand, start_time};
 use ErrorKind::{Interrupted, WouldBlock};
 use std::{cell::RefCell, collections::VecDeque, rc::Rc, sync::Mutex};
 const MS: Duration = Duration::from_millis(1);
@@ -393,7 +393,7 @@ fn a_loss_is_told_before_any_wait() {
         play(
             steps,
             |_| {
-                crate::say_loss(|| ErrorKind::BrokenPipe.into());
+                crate::stream::say_loss(|| ErrorKind::BrokenPipe.into());
                 Ok(Deadline::Never)
             },
             |_, clock, script| waits.read(Timeout::After(MS * 50), clock, script),
@@ -402,19 +402,21 @@ fn a_loss_is_told_before_any_wait() {
     };
     let waits = TransportWaits::default();
     for first in [NOT_NOW, CUT] {
-        let mut call = crate::Operation::default();
+        let mut call = crate::stream::Operation::default();
         let (told, lost) = call
-            .within(None, || crate::read_until_loss(|| read(&waits, &[first])))
+            .within(None, || {
+                crate::stream::read_until_loss(|| read(&waits, &[first]))
+            })
             .unwrap();
         let told = told.unwrap_err();
         assert!(matches!(
-            crate::after_read(&told),
-            crate::AfterRead::NewsOfLoss
+            crate::stream::after_read(&told),
+            crate::stream::AfterRead::NewsOfLoss
         ));
         assert_eq!(lost.unwrap().kind(), ErrorKind::BrokenPipe);
-        assert_eq!(call.cut(&told), Some(crate::Cut::OutputLost));
+        assert_eq!(call.cut(&told), Some(crate::stream::Cut::OutputLost));
     }
-    let (read, _) = crate::read_until_loss(|| read(&waits, &[Try(0, Ok(7))]));
+    let (read, _) = crate::stream::read_until_loss(|| read(&waits, &[Try(0, Ok(7))]));
     assert_eq!(read.unwrap(), 7);
 }
 
@@ -426,7 +428,7 @@ fn a_deferral_ends_the_call_as_it_is() {
         type Done = ();
         const PACING: Pacing = Pacing::LAYERED;
         fn attempt(&mut self) -> io::Result<Attempt<()>> {
-            Err(crate::deferred())
+            Err(crate::stream::deferred())
         }
         fn wait(&mut self, _: Deadline) -> io::Result<bool> {
             panic!("it waits")
@@ -439,14 +441,14 @@ fn a_deferral_ends_the_call_as_it_is() {
         }
     }
     let (waits, (_, clock)) = (TransportWaits::default(), hand(start_time()));
-    let ended = crate::exchange(&waits.no_room(), |_| {
-        crate::Step::Done(waits.read(Timeout::Off, &clock, Defers))
+    let ended = crate::stream::exchange(&waits.no_room(), |_| {
+        crate::stream::Step::Done(waits.read(Timeout::Off, &clock, Defers))
     });
-    let crate::Exchanged::Done(Err(error)) = ended else {
+    let crate::stream::Exchanged::Done(Err(error)) = ended else {
         panic!("{ended:?}")
     };
     assert!(matches!(
-        crate::after_read(&error),
-        crate::AfterRead::Deferred
+        crate::stream::after_read(&error),
+        crate::stream::AfterRead::Deferred
     ));
 }

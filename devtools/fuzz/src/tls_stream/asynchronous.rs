@@ -377,7 +377,7 @@ impl Tasks<'_> {
                     };
                     end.into_poll().map_ok(|delivery| {
                         assert_eq!(
-                            delivery == straumr_host::Delivery::Disconnected,
+                            delivery == straumr_host::stream::Delivery::Disconnected,
                             run.world.borrow().gone,
                         );
                     })

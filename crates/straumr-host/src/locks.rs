@@ -10,6 +10,9 @@ straumr_base::lock_classes! {
     Timers: TimersLock under [];
     /// Nothing. Whoever is woken by its waker alone sleeps on it, and wakers can come from anywhere.
     Alone: AloneLock under [];
+    /// What has woken a stream whose calls wait.
+    #[cfg(feature = "blocking")]
+    Woken: WokenLock under [];
     /// The processes that nobody has taken over yet.
     #[cfg(any(feature = "process", test))]
     Arrivals: ArrivalsLock under [];

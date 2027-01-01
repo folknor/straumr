@@ -14,8 +14,6 @@ mod options;
 #[cfg(feature = "blocking")]
 mod reactor;
 pub(crate) mod tuning;
-#[cfg(all(unix, feature = "blocking"))]
-mod unix;
 #[cfg(unix)]
 pub(crate) use connect::{connect_unix, unix_address};
 pub use failure::{
@@ -26,8 +24,6 @@ pub use options::{DialContext, DialOptions};
 pub use reactor::{AsyncIoStream, SharedSocket};
 use tuning::{ANSWERS, LIVE, STARTS};
 pub use tuning::{DEFAULT_ATTEMPT_DELAY, DEFAULT_CONNECT_TIMEOUT, DEFAULT_TCP_KEEPALIVE};
-#[cfg(all(unix, feature = "blocking"))]
-pub use unix::AsyncIoUnixStream;
 
 use std::{
     future::Future,
@@ -67,7 +63,7 @@ macro_rules! each {
             #[cfg(feature = "blocking")]
             Socket::AsyncIo($s) => $do,
             #[cfg(feature = "tokio")]
-            Socket::Tokio($s) => straumr_host::poll_stream($do, $cx),
+            Socket::Tokio($s) => straumr_host::stream::poll_stream($do, $cx),
         }
     };
 }
@@ -87,7 +83,7 @@ impl AsyncWrite for Socket {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         each!(self, cx, s => Pin::new(s).poll_write(cx, buf))
-            .map_err(straumr_host::sockets::write_failed)
+            .map_err(straumr_host::socket::write_failed)
     }
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         each!(self, cx, s => Pin::new(s).poll_flush(cx))

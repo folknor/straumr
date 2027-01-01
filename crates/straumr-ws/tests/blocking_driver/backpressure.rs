@@ -3,7 +3,10 @@ use std::{
     cell::{Cell, RefCell},
     rc::Rc,
 };
-use straumr_host::{TransportWaits, Watch, Way, without_waiting};
+use straumr_host::stream::{
+    transport::{TransportWaits, Watch, Way},
+    without_waiting,
+};
 
 type Event = Box<dyn FnOnce(&Wire)>;
 
@@ -65,7 +68,7 @@ impl Watch for Watching {
     }
 }
 
-impl straumr_host::BoundedIo for BothWays {
+impl straumr_host::stream::BoundedIo for BothWays {
     fn bounded(&self) -> bool {
         false
     }
@@ -231,7 +234,7 @@ fn test_blocking_an_idle_close_follows_output_that_was_stuck() {
 #[test]
 fn test_blocking_a_panic_of_the_stream_ends_the_connection() {
     struct Brittle(Vec<u8>, bool);
-    impl straumr_host::BoundedIo for Brittle {
+    impl straumr_host::stream::BoundedIo for Brittle {
         fn bounded(&self) -> bool {
             true
         }
@@ -298,8 +301,8 @@ fn test_blocking_a_wait_that_fails_ends_the_connection() {
     for error in [
         io::ErrorKind::TimedOut.into(),
         io::ErrorKind::WouldBlock.into(),
-        straumr_host::deferred(),
-        straumr_host::recalled(),
+        straumr_host::stream::deferred(),
+        straumr_host::stream::recalled(),
     ] {
         let (mut ws, wire) = stuck(FOREVER);
         wire.broken.set(Some(error));
@@ -387,7 +390,7 @@ fn interrupted_read(deferred: bool) {
         bare: bool,
         clock: Arc<HandClock>,
     }
-    impl straumr_host::BoundedIo for Recalls {
+    impl straumr_host::stream::BoundedIo for Recalls {
         fn bounded(&self) -> bool {
             false
         }
@@ -397,9 +400,9 @@ fn interrupted_read(deferred: bool) {
             if !std::mem::replace(&mut self.told, true) {
                 self.clock.advance(Duration::from_secs(60));
                 return Err(if self.deferred {
-                    straumr_host::deferred()
+                    straumr_host::stream::deferred()
                 } else {
-                    straumr_host::recalled()
+                    straumr_host::stream::recalled()
                 });
             }
             let piece = self.reads.pop_front().unwrap_or_default();
@@ -447,13 +450,13 @@ fn interrupted_read(deferred: bool) {
         let Error::Io(e) = error else {
             panic!("missing I/O error")
         };
-        let verdict = straumr_host::after_read(&e);
+        let verdict = straumr_host::stream::after_read(&e);
         assert_eq!(
-            matches!(verdict, straumr_host::AfterRead::Recalled),
+            matches!(verdict, straumr_host::stream::AfterRead::Recalled),
             !deferred
         );
         assert_eq!(
-            matches!(verdict, straumr_host::AfterRead::Deferred),
+            matches!(verdict, straumr_host::stream::AfterRead::Deferred),
             deferred
         );
     };
@@ -487,7 +490,7 @@ fn test_blocking_deferred_output_resumes_without_repeating_the_message() {
         sent: Vec<u8>,
         deferred: bool,
     }
-    impl straumr_host::BoundedIo for Once {
+    impl straumr_host::stream::BoundedIo for Once {
         fn bounded(&self) -> bool {
             false
         }
@@ -500,7 +503,7 @@ fn test_blocking_deferred_output_resumes_without_repeating_the_message() {
     impl Write for Once {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
             if !std::mem::replace(&mut self.deferred, true) {
-                return Err(straumr_host::deferred());
+                return Err(straumr_host::stream::deferred());
             }
             self.sent.extend_from_slice(bytes);
             Ok(bytes.len())
@@ -552,7 +555,7 @@ fn test_blocking_write_timeout_begins_with_the_pong_of_a_read() {
 fn test_blocking_timers_run_behind_a_write_without_a_mark() {
     /// It takes only so much. How much a socket takes is known to nobody.
     struct Bare(TimedSocket, usize);
-    impl straumr_host::BoundedIo for Bare {
+    impl straumr_host::stream::BoundedIo for Bare {
         fn bounded(&self) -> bool {
             false
         }
@@ -671,7 +674,7 @@ fn test_blocking_interrupted_exchange_keeps_the_time() {
         })
     );
     assert!(
-        matches!(error, Error::Io(e) if matches!(straumr_host::after_read(&e), straumr_host::AfterRead::Deferred))
+        matches!(error, Error::Io(e) if matches!(straumr_host::stream::after_read(&e), straumr_host::stream::AfterRead::Deferred))
     );
     assert!(ws.connection().is_open());
     wire.interrupt.take();

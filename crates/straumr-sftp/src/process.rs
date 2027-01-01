@@ -26,7 +26,7 @@ pub use failure::{Failure, PipeFailure, StopFailure};
 pub(crate) use launch::{LaunchError, check_stderr, prepare_process, reaper, spawn_error, streams};
 pub use launch::{PipeStage, Stream};
 
-pub(crate) use straumr_host::ProcessId;
+pub(crate) use straumr_host::process::ProcessId;
 
 /// Both drivers freeze process evidence and the first I/O error before
 /// shutdown. Waking or killing a worker can itself produce a pipe failure.
@@ -577,7 +577,7 @@ pub(crate) fn stop(
 #[cfg(test)]
 pub(crate) fn failed_ops(
     events: &[straumr_diagnostics::Event],
-) -> (Vec<PipeOp>, Vec<straumr_host::ProcessStopOp>) {
+) -> (Vec<PipeOp>, Vec<straumr_host::process::ProcessStopOp>) {
     use crate::telemetry::Event;
     let mut ops = (Vec::new(), Vec::new());
     for event in events {

@@ -4,7 +4,7 @@
 
 use std::{io, time::Duration};
 
-use straumr_host::{LAST_ANSWER_TIME, conclude};
+use straumr_host::stream::{LAST_ANSWER_TIME, conclude};
 
 use crate::{
     CloseFrame, IoFailure, IoOperation, OwnedCloseFrame, Resume,
@@ -25,8 +25,6 @@ mod receive;
 mod teardown;
 #[cfg(test)]
 use crate::keepalive::Epoch;
-#[cfg(any(feature = "dial", feature = "tokio"))]
-pub(crate) use port::OutputEnd;
 use receive::Search;
 
 /// A request suspends the operation. A completed error belongs to its caller.
@@ -49,7 +47,7 @@ impl<T> From<Suspension<T>> for Step<T> {
     }
 }
 use std::num::NonZeroUsize;
-use straumr_host::{Way, WritePolicy};
+use straumr_host::stream::{WritePolicy, transport::Way};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 /// Deadline and retry policy for one blocking attempt.
 pub struct Limit {
@@ -336,7 +334,7 @@ impl Session {
         ) {
             return self.phase.conn.handshake_done();
         }
-        straumr_host::departed(error)
+        straumr_host::failure::departed(error)
             && (self.phase.conn.gone() || self.phase.conn.handshake_done())
     }
 

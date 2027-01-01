@@ -52,7 +52,7 @@ fn unbudgeted<T>(
     poll: impl FnMut(&mut Context<'_>) -> Poll<io::Result<T>>,
 ) -> h2::Operation<T> {
     let polled = std::pin::pin!(tokio::task::unconstrained(poll_fn(poll))).poll(cx);
-    straumr_host::poll_again(polled, cx).map(crate::time::step)
+    straumr_host::stream::poll_again(polled, cx).map(crate::time::step)
 }
 impl<S: AsyncRead + AsyncWrite + Unpin, O: Owner> h2::Stay for Line<'_, S, O> {
     fn poll_wait(&mut self, cx: &mut Context<'_>, end: Deadline) -> Poll<()> {

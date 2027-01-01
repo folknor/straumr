@@ -58,7 +58,7 @@ pub(super) enum Output {
     Finishing,
     Said,
     #[cfg(any(feature = "tokio", feature = "futures-io"))]
-    Transport(straumr_host::OutputEnd),
+    Transport(straumr_host::stream::OutputEnd),
     Lost(Failure),
     GoodbyeLost(Failure),
 }

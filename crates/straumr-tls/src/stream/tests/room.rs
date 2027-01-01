@@ -1,6 +1,6 @@
 //! A blocking read while the output has no room.
 use super::*;
-use straumr_host::{Bound, Exchanged, Operation, Step, exchange, without_waiting};
+use straumr_host::stream::{Bound, Exchanged, Operation, Step, exchange, without_waiting};
 
 #[test]
 fn deferred_calls_leave_both_directions_open() {
@@ -10,8 +10,8 @@ fn deferred_calls_leave_both_directions_open() {
     let mut buf = [0; 6];
     let error = stream.read(&mut buf).unwrap_err();
     assert!(matches!(
-        straumr_host::after_read(&error),
-        straumr_host::AfterRead::Deferred
+        straumr_host::stream::after_read(&error),
+        straumr_host::stream::AfterRead::Deferred
     ));
     stream.read_exact(&mut buf).unwrap();
     assert_eq!(&buf, b"answer");
@@ -21,8 +21,8 @@ fn deferred_calls_leave_both_directions_open() {
     stream.get_mut().room = usize::MAX;
     stream.get_mut().cues(WRITE, [(1, Cue::Deferred)]);
     assert!(matches!(
-        straumr_host::after_write(&stream.flush().unwrap_err()),
-        straumr_host::AfterWrite::Deferred
+        straumr_host::stream::after_write(&stream.flush().unwrap_err()),
+        straumr_host::stream::AfterWrite::Deferred
     ));
     stream.flush().unwrap();
     assert_eq!(stream.get_mut().peer.recv(), b"once");
@@ -30,7 +30,7 @@ fn deferred_calls_leave_both_directions_open() {
 
 fn recalled(read: &Attempt<Received>) -> bool {
     matches!(read, Attempt::Later { needs: Needs::Recalled, reason }
-        if matches!(straumr_host::after_read(reason), straumr_host::AfterRead::Recalled))
+        if matches!(straumr_host::stream::after_read(reason), straumr_host::stream::AfterRead::Recalled))
 }
 
 /// The transport says it once and has not looked for input, so the loss does not end that.
@@ -127,8 +127,8 @@ fn a_deferral_of_output_that_was_stuck_ends_the_read() {
     assert_eq!(s.get_ref().refusals, refused + 1);
     assert_eq!(needs, Needs::Retry);
     assert!(matches!(
-        straumr_host::after_read(&reason),
-        straumr_host::AfterRead::Deferred
+        straumr_host::stream::after_read(&reason),
+        straumr_host::stream::AfterRead::Deferred
     ));
     assert_eq!(s.read(&mut out).unwrap(), 6);
 }
@@ -185,7 +185,7 @@ fn a_read_for_a_stream_without_room_does_not_wait() {
     stream.get_mut().waited = [0; 2];
     stream.get_mut().room_after_read = Some(usize::MAX);
     let reads = stream.get_ref().reads;
-    let read = straumr_host::without_waiting(&above, || kind(stream.read(&mut [0])));
+    let read = straumr_host::stream::without_waiting(&above, || kind(stream.read(&mut [0])));
     assert_eq!(read, Some(ErrorKind::WouldBlock));
     assert_eq!(stream.get_ref().reads, reads + 2, "it looked again");
     assert!(!stream.output_owed());
@@ -259,8 +259,8 @@ fn bound(pipe: &Pipe) -> Bound {
             pipe.clock.handle(),
             Deadline::after(pipe.clock.time(), Duration::from_secs(10)),
         ),
-        write: straumr_host::WritePolicy::FinalAttempt,
-        transport: straumr_host::TransportTimeout::Keep,
+        write: straumr_host::stream::WritePolicy::FinalAttempt,
+        transport: straumr_host::stream::TransportTimeout::Keep,
     }
 }
 

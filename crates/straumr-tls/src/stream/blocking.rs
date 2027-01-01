@@ -5,7 +5,7 @@ use super::*;
 use std::io::{Read, Write};
 use straumr_base::time::Clock;
 use straumr_host::SystemClock;
-use straumr_host::{
+use straumr_host::stream::{
     AfterRead, AfterWrite, BoundedIo, after_read, after_write, news_of_loss, without_waiting,
 };
 
@@ -161,7 +161,7 @@ impl<S: Read + Write> TlsStream<S> {
     /// The handshake has no deadline of its own: it blocks in the
     /// transport's `read` and `write`, which a generic `Read + Write` gives
     /// this driver no way to interrupt. Bound it on the transport before the
-    /// call, with the timeouts of a `straumr_host::TimedSocket` or a
+    /// call, with the timeouts of a `straumr_host::socket::TimedSocket` or a
     /// wrapper that fails after a deadline; a timeout surfaces as that
     /// I/O error and ends the handshake. The timeouts of a socket bound each
     /// read and write by itself, and those of a `TcpStream` start over after a signal: see
@@ -423,7 +423,7 @@ impl<S: Read + Write> TlsStream<S> {
     /// sends first, so two peers that both write until neither has room would
     /// wait for each other for ever. This is the way out.
     ///
-    /// Over a `straumr_host::TimedSocket` a plain read does that by itself, once
+    /// Over a `straumr_host::socket::TimedSocket` a plain read does that by itself, once
     /// there was no room in time.
     ///
     /// A transport that waits for input would do so while the peer waits for
@@ -463,12 +463,12 @@ impl<S: BoundedIo> BoundedIo for TlsStream<S> {
     }
 }
 
-impl<S: straumr_host::Punctual> straumr_host::Punctual for TlsStream<S> {
-    fn say_goodbye(&mut self, confirmation: straumr_host::Confirmation) -> io::Result<()> {
+impl<S: straumr_host::stream::Punctual> straumr_host::stream::Punctual for TlsStream<S> {
+    fn say_goodbye(&mut self, confirmation: straumr_host::stream::Confirmation) -> io::Result<()> {
         self.close()?;
         self.io.say_goodbye(confirmation)
     }
-    fn shut_output(&self) -> io::Result<straumr_host::WriteEnd> {
+    fn shut_output(&self) -> io::Result<straumr_host::stream::WriteEnd> {
         self.io.shut_output()
     }
     fn discard(&mut self, chunk: &mut [u8]) -> io::Result<usize> {

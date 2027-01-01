@@ -65,7 +65,7 @@ straumr_diagnostics::events! {Event {
         /// Session that owns this operation.
         session: SessionId,
         /// The number that the system gave the process.
-        pid: straumr_host::ProcessId,
+        pid: straumr_host::process::ProcessId,
     } => Meta::new(Debug, Some(Subject::Session(session))),
     /// A child exited unsuccessfully after the server answered all requests.
     SftpUnsuccessfulExit {

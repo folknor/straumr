@@ -22,6 +22,11 @@ impl BlockingClock {
     pub fn new(clock: Arc<dyn Clock>) -> Option<Self> {
         Self::supports(clock.as_ref()).then_some(Self(clock))
     }
+    /// The clock itself, for what takes any.
+    #[must_use]
+    pub fn into_inner(self) -> Arc<dyn Clock> {
+        self.0
+    }
     /// # Panics
     /// If the clock requires a runtime to advance. Use [new](Self::new)
     /// to validate an application-supplied clock before starting work.

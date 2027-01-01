@@ -355,7 +355,7 @@ fn perform<T, W>(
 /// may not return these two kinds, which would call for another try. The cause
 /// stays the same, since a [`NoWorker`] is recognised by it.
 pub(super) fn terminal(error: io::Error) -> io::Error {
-    let kind = straumr_host::lasting(error.kind());
+    let kind = straumr_host::stream::lasting(error.kind());
     if kind == error.kind() {
         return error;
     }

@@ -1,11 +1,10 @@
 //! Who ends the wait for input once a stream can send nothing any more.
 #[cfg(test)]
-use crate::{AfterRead, after_read, apart, news_of_loss};
-use crate::{Asked, ask};
+use crate::stream::{AfterRead, after_read, apart, news_of_loss};
+use crate::stream::{Asked, ask};
 use std::{
     io,
     task::{Context, Poll},
-    time::Duration,
 };
 #[cfg(test)]
 use straumr_base::time::repoll;
@@ -13,16 +12,6 @@ use straumr_base::{
     ambient::{listen, listener},
     panics::discard,
 };
-
-/// How long a client waits for an answer once it can send nothing any more. The peer can have
-/// said why, in a refusal or a goodbye that is still on its way. But the failure is known
-/// by then, and a caller that has turned all its times off is to hear of it too.
-///
-/// HTTP can renew this allowance once the answer has started. WebSocket
-/// opening counts from the failed write, capped by its opening deadline.
-/// An open WebSocket starts on the first receive needing input. Neither
-/// WebSocket wait renews. The protocol decides when it can still use an answer.
-pub const LAST_ANSWER_TIME: Duration = crate::tuning::LAST_ANSWER_TIME;
 
 /// Makes a read for a caller that has a limit of its own for how long it waits, also after the
 /// output of the stream was lost. Beside what came of `read` it gives the error of the output, if
@@ -35,16 +24,16 @@ pub const LAST_ANSWER_TIME: Duration = crate::tuning::LAST_ANSWER_TIME;
 /// beside that. An answer that the peer still sends is found so. The loss is said again by each
 /// read, so whoever reads on has to know it already.
 ///
-/// It reaches as far as [`ask`](crate::ask) does: through any streams that only hand the
+/// It reaches as far as [`ask`](crate::stream::ask) does: through any streams that only hand the
 /// read on, and not to one that is read by another task. A stream that also polls something
-/// that has nothing to do with this read does that [`crate::apart`].
+/// that has nothing to do with this read does that [`crate::stream::apart`].
 ///
 /// A read that blocks tells nobody anything before it returns. So this is for one whose caller
 /// has the loss already and has begun its limit, over a stream that a limit can end, see
-/// [`BoundedIo`](crate::BoundedIo). Before that there is [`read_until_loss`].
+/// [`BoundedIo`](crate::stream::BoundedIo). Before that there is [`read_until_loss`].
 ///
 /// ```
-/// use straumr_host::{read_past_loss, say_loss, waits_past_loss};
+/// use straumr_host::stream::{read_past_loss, say_loss, waits_past_loss};
 /// use std::{io::ErrorKind, task::Poll};
 ///
 /// let (read, lost) = read_past_loss(|| {
@@ -62,7 +51,7 @@ pub fn read_past_loss<T>(read: impl FnOnce() -> T) -> (T, Option<io::Error>) {
 
 /// [`read_past_loss`] for a blocking read whose caller does not know of a loss yet. If the
 /// stream finds one and would keep the thread waiting, it ends the read with the
-/// [news](crate::news_of_loss) instead. The caller begins its limit then and makes the read again, past
+/// [news](crate::stream::news_of_loss) instead. The caller begins its limit then and makes the read again, past
 /// the loss.
 pub fn read_until_loss<T>(read: impl FnOnce() -> T) -> (T, Option<io::Error>) {
     listen(false, read)
@@ -76,7 +65,7 @@ pub fn read_until_loss<T>(read: impl FnOnce() -> T) -> (T, Option<io::Error>) {
 /// as an alert of the peer. So nothing is said beside that.
 ///
 /// ```
-/// use straumr_host::{Asked, ask_past_loss, say_loss};
+/// use straumr_host::stream::{Asked, ask_past_loss, say_loss};
 /// use std::{io::{self, ErrorKind}, task::{Context, Poll, Waker}};
 ///
 /// let mut cx = Context::from_waker(Waker::noop());
@@ -244,14 +233,14 @@ mod tests {
         struct Inline;
         impl std::task::Wake for Inline {
             fn wake(self: Arc<Self>) {
-                crate::put_off();
+                crate::stream::put_off();
                 say(BrokenPipe);
                 panic!("inline task");
             }
         }
         impl Drop for Inline {
             fn drop(&mut self) {
-                crate::put_off();
+                crate::stream::put_off();
                 say(ConnectionReset);
             }
         }
@@ -270,7 +259,7 @@ mod tests {
         assert!(lost.is_none());
 
         let (asked, lost) = ask_past_loss(&mut cx, |_| {
-            crate::put_off();
+            crate::stream::put_off();
             say(WriteZero);
             task().wake();
             Poll::<io::Result<()>>::Pending
@@ -340,7 +329,7 @@ mod tests {
         assert_eq!(around, None);
         let around = heard(|| {
             let cut = io::Error::new(ErrorKind::Interrupted, Speaks);
-            assert!(crate::poll_again::<()>(Poll::Ready(Err(cut)), &cx).is_pending());
+            assert!(crate::stream::poll_again::<()>(Poll::Ready(Err(cut)), &cx).is_pending());
         });
         assert_eq!(around, None);
         let made = heard(|| {
@@ -358,11 +347,11 @@ mod tests {
             struct Deferred;
             impl Drop for Deferred {
                 fn drop(&mut self) {
-                    crate::put_off();
+                    crate::stream::put_off();
                 }
             }
             say_loss(|| {
-                crate::put_off();
+                crate::stream::put_off();
                 BrokenPipe.into()
             });
             let unused = Deferred;

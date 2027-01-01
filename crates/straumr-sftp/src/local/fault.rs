@@ -72,7 +72,7 @@ impl LocalFault {
         }
     }
     pub(crate) fn transport(error: io::Error) -> Self {
-        straumr_host::over(error).into()
+        straumr_host::stream::over(error).into()
     }
 
     /// Classification for conversion to standard I/O errors.

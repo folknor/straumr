@@ -263,7 +263,7 @@ async fn test_async_failed_send_does_not_hide_the_peers_close() {
 /// nothing that comes starts that over.
 #[tokio::test(start_paused = true)]
 async fn a_receive_waits_a_second_for_the_peers_close() {
-    let second = straumr_host::LAST_ANSWER_TIME;
+    let second = straumr_host::stream::LAST_ANSWER_TIME;
     let mut close = client_frame(0x8, true, &close_payload(1000, ""));
     let rest = close.split_off(3);
     // When the rest comes, and how long after the failure the receive begins.
@@ -331,7 +331,7 @@ async fn a_loss_beside_a_read_ends_both_halves() {
     );
     assert_eq!(start.elapsed(), Duration::ZERO);
     assert!(matches!(recv.recv().await, Some(Err(Error::Io(_)))));
-    assert_eq!(start.elapsed(), straumr_host::LAST_ANSWER_TIME);
+    assert_eq!(start.elapsed(), straumr_host::stream::LAST_ANSWER_TIME);
 }
 
 /// It has nobody to give an answer to.

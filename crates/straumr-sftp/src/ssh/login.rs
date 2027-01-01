@@ -35,8 +35,8 @@ pub(crate) enum Marking {
 
 enum Marks {
     Disabled,
-    Unseen(straumr_host::ProcessId),
-    Seen(straumr_host::ProcessId),
+    Unseen(straumr_host::process::ProcessId),
+    Seen(straumr_host::process::ProcessId),
 }
 use crate::ssh::rejected::RejectedOption;
 
@@ -194,7 +194,7 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
-    pub(crate) fn bind(self, pid: straumr_host::ProcessId) -> Login {
+    pub(crate) fn bind(self, pid: straumr_host::process::ProcessId) -> Login {
         Login {
             evidence: LoginEvidence::default(),
             marks: match self.marking {
@@ -432,7 +432,11 @@ impl<'a> Said<'a> {
     /// OpenSSH log.c sshlogv: `file:function():line (pid=1): `, since 10.0 with
     /// `bin=program, ` in front of the ID, and do_log puts the level before that if it
     /// is one for debugging.
-    fn parse(line: &'a str, pid: straumr_host::ProcessId, keys: HostKeyPolicy) -> Option<Self> {
+    fn parse(
+        line: &'a str,
+        pid: straumr_host::process::ProcessId,
+        keys: HostKeyPolicy,
+    ) -> Option<Self> {
         let marked = ["debug1: ", "debug2: ", "debug3: "]
             .iter()
             .find_map(|level| line.strip_prefix(level));
@@ -483,7 +487,7 @@ mod tests {
                 config: ConfigSource::Files,
                 marking: Marking::Disabled,
             }
-            .bind(straumr_host::ProcessId(PID));
+            .bind(straumr_host::process::ProcessId(PID));
 
             let text = format!("command-line: line 0: Bad configuration option: {option}");
             for byte in text.as_bytes() {
@@ -537,7 +541,7 @@ mod tests {
 
     fn login() -> Login {
         crate::ssh::login::Plan::marked(crate::ssh::HostKeyPolicy::AcceptNew)
-            .bind(straumr_host::ProcessId(PID))
+            .bind(straumr_host::process::ProcessId(PID))
     }
 
     /// As OpenSSH 8.7 and as 10.0 mark it.
@@ -650,7 +654,7 @@ mod tests {
         assert_eq!(verdict(&format!("{debug}\r\n")), None);
         // A line with an unrelated PID is never evidence.
         let mut unknown = crate::ssh::login::Plan::marked(crate::ssh::HostKeyPolicy::AcceptNew)
-            .bind(straumr_host::ProcessId(PID));
+            .bind(straumr_host::process::ProcessId(PID));
         unknown.read(format!("{}Host key verification failed.\n", marks(KEY, 0)[0]).as_bytes());
         assert_eq!(unknown.verdict(), None);
     }
@@ -724,7 +728,7 @@ mod tests {
             login.read(format!("{mark}{added}").as_bytes());
             assert!(!login.new_host_key.take());
             let mut unasked = crate::ssh::login::Plan::marked(crate::ssh::HostKeyPolicy::Strict)
-                .bind(straumr_host::ProcessId(PID));
+                .bind(straumr_host::process::ProcessId(PID));
 
             let line = format!("{mark}{added}");
             assert_eq!(unasked.read(line.as_bytes()), line.as_bytes());
@@ -850,12 +854,15 @@ mod tests {
                 for mark in marks(&label, PID) {
                     let line = format!("{mark}test");
                     assert!(
-                        Said::parse(&line, straumr_host::ProcessId(PID), keys)
+                        Said::parse(&line, straumr_host::process::ProcessId(PID), keys)
                             .unwrap()
                             .function
                             == place
                     );
-                    assert!(Said::parse(&line, straumr_host::ProcessId(PID + 1), keys).is_none());
+                    assert!(
+                        Said::parse(&line, straumr_host::process::ProcessId(PID + 1), keys)
+                            .is_none()
+                    );
                 }
             }
         }

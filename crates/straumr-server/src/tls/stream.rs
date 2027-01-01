@@ -19,8 +19,8 @@ use std::{
 };
 use straumr_base::time::Clock;
 use straumr_host::{
-    BoundedIo, TransportWaits,
-    sockets::{at_once, write_failed},
+    socket::{at_once, write_failed},
+    stream::{BoundedIo, transport::TransportWaits},
 };
 use straumr_tls::{Attempt as Call, Awaited, Needs, SignerInput, SignerWait, TlsStream};
 
@@ -370,7 +370,7 @@ pub(crate) struct Channel {
 /// attempt.
 ///
 /// A driver with timers of its own, such as the blocking WebSocket of `straumr-ws`, can have a call
-/// return for them (`straumr_host::Operation`), and needs no timeout here. If this stream was given
+/// return for them (`straumr_host::stream::Operation`), and needs no timeout here. If this stream was given
 /// [a clock](super::Acceptor::accept_with_clock), that has to go on together with the driver's.
 ///
 /// Dropping it sends nothing. Call [`close`](Self::close) to end a connection
@@ -786,12 +786,12 @@ impl blocking::Stream for Channel {
 #[cfg(test)]
 mod tests;
 
-impl straumr_host::Punctual for Stream {
-    fn say_goodbye(&mut self, _: straumr_host::Confirmation) -> io::Result<()> {
+impl straumr_host::stream::Punctual for Stream {
+    fn say_goodbye(&mut self, _: straumr_host::stream::Confirmation) -> io::Result<()> {
         self.close()
     }
-    fn shut_output(&self) -> io::Result<straumr_host::WriteEnd> {
-        Ok(straumr_host::WriteEnd::Sent)
+    fn shut_output(&self) -> io::Result<straumr_host::stream::WriteEnd> {
+        Ok(straumr_host::stream::WriteEnd::Sent)
     }
     fn discard(&mut self, chunk: &mut [u8]) -> io::Result<usize> {
         let timeout = self.timeouts.read;

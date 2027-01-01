@@ -94,7 +94,7 @@ pub fn socks(stream: &mut Peer) -> io::Result<u16> {
 
 fn allow_disconnect(result: io::Result<()>) -> io::Result<()> {
     match result {
-        Err(error) if straumr_host::departed(&error) => Ok(()),
+        Err(error) if straumr_host::failure::departed(&error) => Ok(()),
         result => result,
     }
 }

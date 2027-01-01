@@ -1617,6 +1617,7 @@ dependencies = [
 name = "straumr-host"
 version = "0.0.2"
 dependencies = [
+ "async-io",
  "errno",
  "futures-lite",
  "libc",

@@ -31,7 +31,7 @@ use crate::{
 
 const IDLE: u64 = 30_000;
 const CLOSE: u64 = 5_000;
-/// `straumr_host::LAST_ANSWER_TIME`.
+/// `straumr_host::stream::LAST_ANSWER_TIME`.
 const ANSWER: u64 = 1_000;
 /// The dialled stream's own.
 const READ_TIMEOUT: u64 = 700;
@@ -200,7 +200,10 @@ impl Socket for Polled<'_> {
     }
 }
 
-struct Dialled<'a>(blocking::WebSocket<blocking::Stream>, &'a mut Marks);
+struct Dialled<'a>(
+    blocking::WebSocket<blocking::Blocking<blocking::Dialled>>,
+    &'a mut Marks,
+);
 impl Dialled<'_> {
     /// A call that was only ever put off gives control back, and goes on with `again`. That is no
     /// result, so nobody writes it down.
@@ -208,15 +211,17 @@ impl Dialled<'_> {
         &mut self,
         how: Resume,
         mut result: Result<T, Error>,
-        again: impl Fn(&mut blocking::WebSocket<blocking::Stream>) -> Result<T, Error>,
+        again: impl Fn(
+            &mut blocking::WebSocket<blocking::Blocking<blocking::Dialled>>,
+        ) -> Result<T, Error>,
     ) -> Result<T, Error> {
         loop {
             straumr_fuzz_engine::turn();
             match &result {
                 Err(error @ Error::Io(e))
                     if matches!(
-                        straumr_host::after_read(e),
-                        straumr_host::AfterRead::Deferred
+                        straumr_host::stream::after_read(e),
+                        straumr_host::stream::AfterRead::Deferred
                     ) =>
                 {
                     assert_eq!(
@@ -472,7 +477,7 @@ fn output_lost(calls: &[Call]) -> Option<usize> {
 /// Whether an error of this kind says that the peer has left, which nobody is told once both Closes
 /// are through.
 fn leaves(kind: io::ErrorKind) -> bool {
-    straumr_host::departed(&kind.into())
+    straumr_host::failure::departed(&kind.into())
 }
 
 /// All that is known behind a run.

@@ -671,7 +671,7 @@ fn a_failure_is_known_again_as_a_cause_and_by_nothing_else() {
         }
     }
     let wrapped = |error| {
-        let websocket = straumr_ws::Error::from(straumr_host::over(error));
+        let websocket = straumr_ws::Error::from(straumr_host::stream::over(error));
         io::Error::other(Context(Some(io::Error::other(websocket))))
     };
     let rig = Rig::new(usize::MAX, patience());

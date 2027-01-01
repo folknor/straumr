@@ -8,7 +8,7 @@ use std::{
     task::{Poll, ready},
 };
 use straumr_base::Transfer;
-use straumr_host::{AfterRead, AfterWrite, after_read, after_write};
+use straumr_host::stream::{AfterRead, AfterWrite, after_read, after_write};
 
 /// Why [`drive`] has stopped before the handshake was over, with the error of the stream. The next
 /// call goes on in every case. Closed on purpose, as [`Progress`] is.
@@ -17,11 +17,11 @@ pub enum Suspended {
     Input(io::Error),
     /// A write or a flush has found no room in its time.
     Room(io::Error),
-    /// The stream put the call off. Go on in a later turn, see [`straumr_host::deferred`].
+    /// The stream put the call off. Go on in a later turn, see [`straumr_host::stream::deferred`].
     Deferred(io::Error),
-    /// The stream ended a read for a reason of its own, see [`straumr_host::recalled`].
+    /// The stream ended a read for a reason of its own, see [`straumr_host::stream::recalled`].
     Recalled(io::Error),
-    /// The stream told of lost output in place of waiting, see [`straumr_host::news_of_loss`].
+    /// The stream told of lost output in place of waiting, see [`straumr_host::stream::news_of_loss`].
     NewsOfLoss(io::Error),
 }
 
@@ -242,7 +242,7 @@ fn a_deferred_operation_returns_control_and_keeps_its_step() {
     impl Write for Stream {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
             match self.next_attempt() {
-                1 => Err(straumr_host::deferred()),
+                1 => Err(straumr_host::stream::deferred()),
                 2 => Ok(bytes.len()),
                 _ => panic!("repeated a completed write"),
             }
@@ -250,7 +250,7 @@ fn a_deferred_operation_returns_control_and_keeps_its_step() {
 
         fn flush(&mut self) -> io::Result<()> {
             match self.next_attempt() {
-                3 => Err(straumr_host::deferred()),
+                3 => Err(straumr_host::stream::deferred()),
                 4 => Ok(()),
                 _ => panic!("flush out of turn"),
             }
@@ -260,7 +260,7 @@ fn a_deferred_operation_returns_control_and_keeps_its_step() {
     impl Read for Stream {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
             match self.next_attempt() {
-                5 => Err(straumr_host::deferred()),
+                5 => Err(straumr_host::stream::deferred()),
                 6.. => self.reply.read(buf),
                 _ => panic!("read out of turn"),
             }
@@ -332,7 +332,7 @@ fn a_count_that_cannot_be_ends_the_handshake() {
 fn other_errors_and_write_timeouts_still_end_the_handshake() {
     for error in [
         io::ErrorKind::Other.into(),
-        io::Error::other(straumr_host::deferred()),
+        io::Error::other(straumr_host::stream::deferred()),
         io::ErrorKind::TimedOut.into(),
     ] {
         let mut error = Some(error);
@@ -355,7 +355,7 @@ fn a_read_says_why_it_has_stopped() {
         assert!(matches!(stops(kind.into()), Suspended::Input(e) if e.kind() == kind));
     }
     assert!(matches!(
-        stops(straumr_host::recalled()),
+        stops(straumr_host::stream::recalled()),
         Suspended::Recalled(_)
     ));
 }

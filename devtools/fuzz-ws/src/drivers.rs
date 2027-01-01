@@ -294,7 +294,7 @@ pub fn open(
     line: Line,
     clock: Arc<dyn Clock>,
     keepalive: Keepalive,
-) -> blocking::WebSocket<blocking::Stream> {
+) -> blocking::WebSocket<blocking::Blocking<blocking::Dialled>> {
     let handshake = straumr_ws::ClientHandshake::template().with_keepalive(keepalive);
     let opened = blocking::dial(URL, &handshake, &dialer(line, true, clock));
     opened.unwrap().0
@@ -343,7 +343,9 @@ fn dialled(line: Line) {
             Err(_) => break,
         }
     }
-    let _outcome = ws.get_mut().shutdown(straumr_host::Confirmation::Wait);
+    let _outcome = ws
+        .get_mut()
+        .shutdown(straumr_host::stream::Confirmation::Wait);
 }
 
 pub const TARGETS: &[Target] = &[

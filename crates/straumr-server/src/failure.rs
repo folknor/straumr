@@ -14,7 +14,7 @@ use crate::time::{Budget, Halt, Transfer};
 use crate::{FinalStatus, HttpRule};
 use std::{error::Error, fmt, io, sync::Arc};
 use straumr_base::Shown;
-use straumr_host::lasting;
+use straumr_host::stream::lasting;
 #[cfg(feature = "h2")]
 use straumr_http_core::h2::conn::{ConnError, Rejection, ResetCause};
 
@@ -496,7 +496,7 @@ impl FailureCause {
         // which go by another kind. Whether a read permits a 408 is
         // decided by the typed budget, since the socket may be dead.
         let said = crate::time::said(error);
-        if straumr_host::timed_out(said) {
+        if straumr_host::stream::timed_out(said) {
             Self::Timeout
         } else {
             Self::Transport
@@ -790,7 +790,9 @@ impl Failed {
                 match crate::time::said(error).kind() {
                     // TLS without a close_notify. Whoever leaves need not send one.
                     io::ErrorKind::UnexpectedEof => Some(io::ErrorKind::ConnectionAborted),
-                    kind => straumr_host::departed(crate::time::said(error)).then_some(kind),
+                    kind => {
+                        straumr_host::failure::departed(crate::time::said(error)).then_some(kind)
+                    }
                 }
             }
             _ => None,
@@ -882,7 +884,7 @@ pub(crate) fn stands(error: &Halt) -> bool {
         return true;
     }
     let error = crate::time::said(error);
-    error.raw_os_error().is_some() && !straumr_host::departed(error)
+    error.raw_os_error().is_some() && !straumr_host::failure::departed(error)
 }
 /// What a read of a head comes to on a socket that this server may have shut.
 /// Ask last, after every look at a clock: if the server has called the

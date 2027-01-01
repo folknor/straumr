@@ -157,7 +157,7 @@ impl HandshakeError {
                 // The diagnostics name what the system said. An `io::Error` has to keep the outer
                 // kind, or a stream that a timeout has ended would seem to go on.
                 let transport = straumr_tls::transport_error(e).unwrap_or(e);
-                let kind = straumr_host::ended_by(transport)
+                let kind = straumr_host::stream::ended_by(transport)
                     .unwrap_or(transport)
                     .kind();
                 (exchange, Cause::Io(kind), Unreachable, Fault::Io(e.kind()))

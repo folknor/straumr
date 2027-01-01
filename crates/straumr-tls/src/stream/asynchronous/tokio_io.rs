@@ -103,6 +103,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for TlsStream<S> {
         self.get_mut()
             .attempt_end::<Tokio>(cx)
             .into_poll()
-            .map(|result| result.and_then(straumr_host::Delivery::reported))
+            .map(|result| result.and_then(straumr_host::stream::Delivery::reported))
     }
 }

@@ -1,6 +1,12 @@
 //! Ending a transport output, including the check for buffered errors.
-use crate::BoundedIo;
-use std::io;
+use super::{Asked, ask};
+use crate::stream::BoundedIo;
+use std::{
+    io,
+    ops::ControlFlow,
+    task::{Context, Poll},
+};
+use straumr_base::panics::discard;
 
 /// Preserve the socket's own error through queued and immediate completion.
 /// Only the caller knows whether an already disconnected peer suffices.
@@ -13,7 +19,7 @@ impl WriteEnd {
     pub fn finish(mut shutdown: impl FnMut() -> io::Result<()>) -> io::Result<Self> {
         loop {
             match shutdown() {
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => discard(e),
                 result => return Self::classify(result),
             }
         }
@@ -80,6 +86,13 @@ pub enum Confirmation {
     Probe,
 }
 
+/// Which call the end of an output needs next, see [`OutputEnd::poll_step`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EndCall {
+    Shutdown,
+    Flush,
+}
+
 /// A shutdown must never be restarted once the transport has disconnected.
 #[derive(Clone, Copy, Default, Debug, Eq, PartialEq)]
 pub enum OutputEnd {
@@ -103,7 +116,10 @@ impl OutputEnd {
                 {
                     Self::Complete(Delivery::Disconnected)
                 }
-                WriteEnd::Disconnected(_) => Self::Flush,
+                WriteEnd::Disconnected(e) => {
+                    discard(e);
+                    Self::Flush
+                }
             },
             Self::Flush => {
                 result?;
@@ -111,6 +127,42 @@ impl OutputEnd {
             }
         };
         Ok(())
+    }
+
+    /// Takes one step towards the end of a stream that is polled, with one `call` of it at most.
+    ///
+    /// `Continue` says that the peer has left, and that the flush is due now which finds a failure
+    /// that the stream still holds. So whoever counts its calls charges one, and comes back.
+    /// Once all is sent there may be nobody to wait for, and then that flush is
+    /// [only tried](Confirmation::Probe). `Break` has what the whole end came to, a
+    /// call that was put off as [`Interrupted`](io::ErrorKind::Interrupted): it has yet to say whether there is a failure.
+    /// A stream can also give up its turn by no more than a wake of its task. Only the driver
+    /// sees that, and marks it with [`put_off`](super::put_off) within `call`.
+    pub fn poll_step(
+        &mut self,
+        cx: &mut Context<'_>,
+        confirmation: Confirmation,
+        call: impl FnOnce(EndCall, &mut Context<'_>) -> Poll<io::Result<()>>,
+    ) -> ControlFlow<Poll<io::Result<()>>> {
+        let next = match *self {
+            Self::Shutdown => EndCall::Shutdown,
+            Self::Flush => EndCall::Flush,
+            Self::Complete(delivery) => {
+                return ControlFlow::Break(Poll::Ready(delivery.reported()));
+            }
+        };
+        ControlFlow::Break(match ask(cx, |cx| call(next, cx)) {
+            Asked::Ready(result) => match (self.advance(result), *self) {
+                (Err(error), _) => Poll::Ready(Err(error)),
+                (Ok(()), Self::Complete(delivery)) => Poll::Ready(delivery.reported()),
+                (Ok(()), Self::Shutdown | Self::Flush) => return ControlFlow::Continue(()),
+            },
+            Asked::Nothing if next == EndCall::Flush && confirmation == Confirmation::Probe => {
+                Poll::Ready(Err(io::ErrorKind::NotConnected.into()))
+            }
+            Asked::Nothing => Poll::Pending,
+            Asked::PutOff => Poll::Ready(Err(io::ErrorKind::Interrupted.into())),
+        })
     }
 }
 
@@ -126,7 +178,7 @@ pub trait Punctual: BoundedIo {
 }
 
 #[cfg(feature = "socket")]
-impl<S: crate::Socket> Punctual for crate::TimedSocket<S> {
+impl<S: crate::socket::Socket> Punctual for crate::socket::TimedSocket<S> {
     fn say_goodbye(&mut self, _: Confirmation) -> io::Result<()> {
         Ok(())
     }

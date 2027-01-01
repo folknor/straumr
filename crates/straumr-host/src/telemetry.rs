@@ -1,6 +1,9 @@
 //! Structured observations of host operations.
-use crate::ProcessId;
-use crate::{ProcessOwner, ProcessStopOp, ThreadRole};
+use crate::process::ProcessId;
+use crate::{
+    ThreadRole,
+    process::{ProcessOwner, ProcessStopOp},
+};
 use straumr_diagnostics::{EventSubject as Subject, Level::Warn, Metadata as Meta};
 straumr_diagnostics::events! {Event {
     /// The system timer keeper ended unexpectedly.

@@ -440,7 +440,7 @@ fn accept_failure(error: &io::Error) -> AcceptFailure {
     if matches!(error.raw_os_error(), Some(10022 | 10038)) {
         return AcceptFailure::Listener;
     }
-    if straumr_host::tcp::exhausted(error) {
+    if straumr_host::failure::exhausted(error) {
         return AcceptFailure::Host;
     }
     // Only skip the pause for a failed connection. A network outage, a policy

@@ -121,6 +121,7 @@ use std::{
     fmt,
     future::poll_fn,
     io,
+    ops::ControlFlow,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     pin::Pin,
     sync::Arc,
@@ -137,7 +138,7 @@ use ::tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::driver::{
     HandBack, Output,
-    port::{Input, Polled, Port},
+    port::{Input, Polled, Port, Stream as _},
 };
 use handshake::TokioStream;
 #[cfg(test)]
@@ -145,7 +146,8 @@ use std::pin::pin;
 use straumr_base::time::{Clock, Deadline};
 pub use straumr_host::TokioClock;
 #[cfg(unix)]
-pub use straumr_host::UnixStream;
+pub use straumr_host::socket::tokio::UnixStream;
+use straumr_host::stream::EndCall;
 use sync_wrapper::SyncWrapper;
 
 use crate::locks::{ParkedLock, SlotsLock};
@@ -200,7 +202,7 @@ struct Turn<'a, 'b> {
     wakers: &'a Wakers,
     split: bool,
     side: Side,
-    budget: straumr_host::Budget,
+    budget: straumr_host::stream::Budget,
     /// This side used its budget or has newly queued output to drive.
     again: bool,
     /// The other side may have something to do now.
@@ -275,7 +277,7 @@ struct Core<S> {
     stream: S,
     driver: Session,
     refusal: Option<Error>,
-    output_end: crate::driver::OutputEnd,
+    output_end: straumr_host::stream::OutputEnd,
     /// A poll did. The driver is at its end, and the clock may be what panicked.
     panicked: Option<crate::DriverAborted>,
     clock: Arc<dyn Clock>,
@@ -446,12 +448,24 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
                 }
                 Step::Need(Request::Shutdown(goodbye, _)) => loop {
                     ready!(turn.spend());
-                    let done = self.output_end.poll(
-                        turn.cx,
-                        goodbye.confirmation(),
-                        &mut TokioStream(&mut self.stream),
-                    );
-                    if let Some(done) = done {
+                    let stream = &mut TokioStream(&mut self.stream);
+                    let confirmation = goodbye.confirmation();
+                    let step = self
+                        .output_end
+                        .poll_step(turn.cx, confirmation, |call, cx| match call {
+                            EndCall::Shutdown => stream.end(cx),
+                            EndCall::Flush => {
+                                // One that only wakes its task has yet to say what is left.
+                                let before = turn.wakers.take_fired();
+                                let flushed = stream.flush(cx);
+                                if turn.wakers.restore_fired(before) && flushed.is_pending() {
+                                    straumr_host::stream::put_off();
+                                }
+                                flushed
+                            }
+                        });
+                    // A flush that is due is another call, with a turn of its own.
+                    if let ControlFlow::Break(done) = step {
                         ready!(turn.active());
                         attempts.ended(match done {
                             Poll::Ready(r) => Output::polled(r),
@@ -753,7 +767,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
                 ),
                 driver,
                 refusal: None,
-                output_end: crate::driver::OutputEnd::default(),
+                output_end: straumr_host::stream::OutputEnd::default(),
                 panicked: None,
 
                 clock,

@@ -108,7 +108,10 @@ fn h2_a_client_that_has_ended_its_input_may_be_gone() {
         (|| io::ErrorKind::ConnectionReset.into(), true),
         (|| io::ErrorKind::BrokenPipe.into(), true),
         (crate::time::expired, false),
-        (|| straumr_host::over(io::ErrorKind::TimedOut.into()), false),
+        (
+            || straumr_host::stream::over(io::ErrorKind::TimedOut.into()),
+            false,
+        ),
         (|| io::ErrorKind::PermissionDenied.into(), false),
     ];
     for (error, leaves) in errors {

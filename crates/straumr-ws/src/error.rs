@@ -40,8 +40,8 @@ impl fmt::Debug for Error {
 /// Whether `e` says "not now" rather than "broken". That includes a recall, which an application
 /// answers in the same way. A deferral has no time in it, and news of a loss is the driver's.
 pub(crate) fn is_timeout(e: &io::Error) -> bool {
-    use straumr_host::AfterRead;
-    match straumr_host::after_read(e) {
+    use straumr_host::stream::AfterRead;
+    match straumr_host::stream::after_read(e) {
         AfterRead::NotReady | AfterRead::Recalled => true,
         AfterRead::Interrupted | AfterRead::Deferred | AfterRead::NewsOfLoss | AfterRead::Final => {
             false

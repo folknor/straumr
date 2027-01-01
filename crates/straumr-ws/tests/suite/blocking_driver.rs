@@ -20,7 +20,7 @@ use std::{
 };
 
 use common::{client_frame, close_payload, server_frame};
-use straumr_host::TimedSocket;
+use straumr_host::socket::TimedSocket;
 use straumr_test_support::{HandClock, Peer};
 use straumr_ws::frame::ControlPayload;
 use straumr_ws::{
@@ -58,7 +58,7 @@ impl Script {
     }
 }
 
-impl straumr_host::BoundedIo for Script {
+impl straumr_host::stream::BoundedIo for Script {
     fn bounded(&self) -> bool {
         false
     }
@@ -182,7 +182,7 @@ impl Deadline {
     }
 }
 
-impl straumr_host::BoundedIo for Deadline {
+impl straumr_host::stream::BoundedIo for Deadline {
     fn bounded(&self) -> bool {
         false
     }
@@ -344,7 +344,7 @@ fn test_blocking_timed_out_write_resumes() {
 fn test_blocking_timed_out_send_is_completed_by_flush() {
     /// All bytes are taken; the first flushes would block.
     struct Unflushed(Vec<u8>, u32);
-    impl straumr_host::BoundedIo for Unflushed {
+    impl straumr_host::stream::BoundedIo for Unflushed {
         fn bounded(&self) -> bool {
             false
         }
@@ -416,7 +416,7 @@ fn test_blocking_write_that_times_out_ends_the_connection() {
         60
     };
     struct Late;
-    impl straumr_host::BoundedIo for Late {
+    impl straumr_host::stream::BoundedIo for Late {
         fn bounded(&self) -> bool {
             false
         }
@@ -473,7 +473,7 @@ fn test_blocking_read_of_a_dead_connection_is_no_timeout() {
     let Error::Io(error) = error else {
         panic!("{error:?}")
     };
-    let first = straumr_host::ended_by(&error).unwrap();
+    let first = straumr_host::stream::ended_by(&error).unwrap();
     assert_eq!(first.raw_os_error(), Some(code));
     assert!(matches!(ws.read(), Err(Error::Closed)));
 }
@@ -533,7 +533,7 @@ fn test_blocking_unanswered_close_times_out() {
 const CLOSING: Duration = Duration::from_secs(5);
 
 /// It has that long to close, on the clock that comes with it.
-fn closing<S: straumr_host::BoundedIo>(stream: S) -> (WebSocket<S>, Arc<HandClock>) {
+fn closing<S: straumr_host::stream::BoundedIo>(stream: S) -> (WebSocket<S>, Arc<HandClock>) {
     let clock = HandClock::new();
     let time = Arc::clone(&clock);
     let conn = Connection::server().with_keepalive(Keepalive::new().with_close_timeout(CLOSING));
@@ -624,7 +624,7 @@ fn test_blocking_failed_send_is_final() {
 #[test]
 fn test_blocking_deadline_within_a_write_still_finds_the_close() {
     struct Slow(Script, Option<Arc<HandClock>>);
-    impl straumr_host::BoundedIo for Slow {
+    impl straumr_host::stream::BoundedIo for Slow {
         fn bounded(&self) -> bool {
             false
         }
@@ -869,7 +869,7 @@ fn test_driver_finish_reads_past_a_stuck_pong() {
 #[test]
 fn test_driver_clock_includes_first_wait_after_upgrade() {
     struct SlowRead(Arc<HandClock>, Vec<u8>);
-    impl straumr_host::BoundedIo for SlowRead {
+    impl straumr_host::stream::BoundedIo for SlowRead {
         fn bounded(&self) -> bool {
             false
         }

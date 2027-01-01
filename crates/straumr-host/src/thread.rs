@@ -8,7 +8,60 @@ use std::{
 };
 use straumr_base::panics::Contained;
 
-use crate::ThreadRole;
+use crate::{telemetry::Event, tuning::SHOWN};
+use straumr_base::ids::ConnectionId;
+
+macro_rules! prefix {
+    () => {
+        "straumr-"
+    };
+}
+
+const PREFIX: &str = prefix!();
+
+macro_rules! roles {
+    ($($role:ident => $name:literal),+) => {
+        /// A process-wide thread role. Only HTTP pumps carry a connection number.
+        #[derive(Clone,Copy,Debug,PartialEq,Eq)]
+        pub enum ThreadRole { Http(ConnectionId), $($role),+ }
+        impl ThreadRole {
+            /// Prefix of numbered HTTP pump names.
+            pub const HTTP_PREFIX: &'static str = concat!(prefix!(), "http-");
+
+            /// The name given to the thread builder, including the HTTP connection number.
+            pub fn thread_name(self) -> std::borrow::Cow<'static, str> {
+                match self {
+                    Self::Http(id) => format!("{}{id}", Self::HTTP_PREFIX).into(),
+                    $(Self::$role => concat!(prefix!(), $name).into()),+
+                }
+            }
+
+            pub const fn name(self)->&'static str {
+                match self { Self::Http(_)=>"http", $(Self::$role=>$name),+ }
+            }
+        }
+        const _: () = {
+            let names=["http",$($name),+];
+            let mut i=0;
+            while i<names.len() {
+                let name=names[i].as_bytes();
+                assert!(name.len()+PREFIX.len()<=SHOWN);
+                let mut k=0;
+                while k<name.len(){assert!(name[k]!=0);k+=1;}
+                let mut j=0;
+                while j<i {
+                    let other=names[j].as_bytes();
+                    let mut n=0;
+                    while n<name.len() && n<other.len() && name[n]==other[n]{n+=1;}
+                    assert!(n!=name.len() || n!=other.len());
+                    j+=1;
+                }
+                i+=1;
+            }
+        };
+    }
+}
+roles!(Read=>"read",Write=>"write",Stderr=>"stderr",Intr=>"intr",Timer=>"timer",Reaper=>"reaper",Report=>"report",Stub=>"stub",Verify=>"verify",Worker=>"worker",Aside=>"aside",Lookup=>"lookup",Poll=>"poll",Pac=>"pac",Offload=>"offload",TlsJob=>"tls-job");
 
 /// A thread of the family, to be started under the name `straumr-<name>`.
 #[derive(Clone, Copy, Debug)]
@@ -46,8 +99,8 @@ impl NamedThread {
         straumr_diagnostics::report!(self.refusal(error));
     }
 
-    pub(crate) fn refusal(self, error: &io::Error) -> crate::Event {
-        crate::Event::ThreadStartFailed {
+    pub(crate) fn refusal(self, error: &io::Error) -> Event {
+        Event::ThreadStartFailed {
             role: self.role,
             kind: error.kind(),
         }
@@ -105,7 +158,7 @@ mod tests {
     #[test]
     fn a_refused_pump_keeps_its_full_identity() {
         let error = io::ErrorKind::PermissionDenied.into();
-        let id = crate::ConnectionId::next();
+        let id = ConnectionId::next();
         let event = NamedThread::new(ThreadRole::Http(id)).refusal(&error);
         assert_eq!(
             event.subject(),
@@ -122,14 +175,10 @@ mod tests {
     #[test]
     fn a_thread_has_its_whole_name() {
         let name = || thread::current().name().map(str::to_owned);
-        let plain = NamedThread::new(crate::ThreadRole::Read)
-            .spawn(name)
-            .unwrap();
+        let plain = NamedThread::new(ThreadRole::Read).spawn(name).unwrap();
         assert_eq!(plain.join().unwrap().as_deref(), Some("straumr-read"));
-        let id = crate::ConnectionId::next();
-        let numbered = NamedThread::new(crate::ThreadRole::Http(id))
-            .spawn(name)
-            .unwrap();
+        let id = ConnectionId::next();
+        let numbered = NamedThread::new(ThreadRole::Http(id)).spawn(name).unwrap();
         assert_eq!(
             numbered.join().unwrap().as_deref(),
             Some(format!("straumr-http-{id}").as_str())
@@ -185,11 +234,7 @@ mod tests {
                     }
                     bomb
                 };
-                let mut handle = Some(
-                    NamedThread::new(crate::ThreadRole::Read)
-                        .spawn(run)
-                        .unwrap(),
-                );
+                let mut handle = Some(NamedThread::new(ThreadRole::Read).spawn(run).unwrap());
                 if handle_first {
                     handle = None;
                 }
@@ -210,7 +255,7 @@ mod tests {
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     #[test]
     fn the_system_refuses_a_thread() {
-        let greedy = NamedThread::new(crate::ThreadRole::Read).with_stack_size(1 << 60);
+        let greedy = NamedThread::new(ThreadRole::Read).with_stack_size(1 << 60);
         let (dropped, drops) = mpsc::channel();
         let bomb = Bomb(dropped, 1);
         let (started, events) = straumr_diagnostics::gather(|| greedy.spawn(move || drop(bomb)));
@@ -220,8 +265,8 @@ mod tests {
         if straumr_diagnostics::REPORTING {
             assert_eq!(
                 events,
-                [crate::Event::ThreadStartFailed {
-                    role: crate::ThreadRole::Read,
+                [Event::ThreadStartFailed {
+                    role: ThreadRole::Read,
                     kind: error.kind(),
                 }]
             );
@@ -241,9 +286,7 @@ mod tests {
                 }
                 bomb
             };
-            let handle = NamedThread::new(crate::ThreadRole::Read)
-                .spawn(run)
-                .unwrap();
+            let handle = NamedThread::new(ThreadRole::Read).spawn(run).unwrap();
             assert_eq!(handle.thread().name(), Some("straumr-read"));
             let own = match handle.join() {
                 Ok(bomb) => {

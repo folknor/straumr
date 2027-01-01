@@ -127,7 +127,7 @@ fn guide_websocket() {
     macro_rules! opening {
         ($($name:ident),+) => {{
             $(
-                let _ = blocking::$name::<straumr_host::TimedSocket>;
+                let _ = blocking::$name::<straumr_host::socket::TimedSocket>;
                 let _ = tokio::$name::<::tokio::io::DuplexStream>;
             )+
         }};

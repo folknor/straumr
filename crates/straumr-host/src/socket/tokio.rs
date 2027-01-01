@@ -1,5 +1,6 @@
 //! A Unix socket on Tokio, whose writer hears that there will never be room again.
-use crate::{poll_again, sockets::Look};
+use super::look::Look;
+use crate::stream::poll_again;
 use rustix::net::{SendFlags, send};
 use std::{
     io::{self, IoSlice},
@@ -16,7 +17,7 @@ use tokio::{
 ///
 /// Linux tells nobody who waits for room that the write side was shut down, or that the peer
 /// has shut down reading and keeps the socket. A write to Tokio's own waits for ever then,
-/// unless a timeout ends it. One to this looks again at intervals of [crate::SAMPLE], and fails with
+/// unless a timeout ends it. One to this looks again at intervals of [`SAMPLE`](crate::SAMPLE), and fails with
 /// [`BrokenPipe`](io::ErrorKind::BrokenPipe).
 ///
 /// Only what holds the socket itself can look. So put a Unix socket into this before anything
@@ -24,7 +25,7 @@ use tokio::{
 ///
 /// ```no_run
 /// # async fn run(listener: tokio::net::UnixListener) -> std::io::Result<()> {
-/// use straumr_host::UnixStream;
+/// use straumr_host::socket::tokio::UnixStream;
 ///
 /// let (socket, _) = listener.accept().await?;
 /// let stream = UnixStream::from(socket);
@@ -42,6 +43,10 @@ impl UnixStream {
     /// Tokio's socket alone. A write to that can wait for ever.
     pub fn into_inner(self) -> tokio::net::UnixStream {
         self.socket
+    }
+    #[cfg(all(test, feature = "async-io-socket"))]
+    pub(super) fn waits(&self) -> bool {
+        self.look.is_set()
     }
     /// Who the peer is, as the system says.
     pub fn peer_cred(&self) -> io::Result<tokio::net::unix::UCred> {
@@ -150,7 +155,7 @@ impl AsyncWrite for UnixStream {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sockets::SAMPLE;
+    use crate::SAMPLE;
     use std::{
         future::{Future, poll_fn},
         net::Shutdown,
@@ -191,7 +196,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_socket_that_is_shut_down_ends_a_wait_for_room() {
+    async fn a_socket_that_is_shut_down_ends_a_vectored_wait_for_room() {
         // On macOS the peer's end of reading says nothing to whoever writes.
         let peers: &[bool] = if cfg!(target_os = "linux") {
             &[false, true]
@@ -199,38 +204,34 @@ mod tests {
             &[false]
         };
         for &by_the_peer in peers {
-            for vectored in [false, true] {
-                let (mut near, far, _) = full().await;
-                let own = near.as_fd().try_clone_to_owned().unwrap();
-                let peer = far.as_fd().try_clone_to_owned().unwrap();
-                let (socket, side) = if by_the_peer {
-                    (peer, Shutdown::Read)
-                } else {
-                    (own, Shutdown::Write)
-                };
-                let mut vain = 0;
-                // It has found no room twice and a look is set. No timer of the test can wake it.
-                let write = poll_fn(move |cx| {
-                    let near = Pin::new(&mut near);
-                    let written = if vectored {
-                        near.poll_write_vectored(cx, &[IoSlice::new(b""), IoSlice::new(b"x")])
-                    } else {
-                        near.poll_write(cx, b"x")
-                    };
-                    // Without budget it has not been to the socket.
-                    if written.is_pending() && has_budget_remaining() {
-                        vain += 1;
-                        if vain == 2 {
-                            socket2::SockRef::from(&socket).shutdown(side).unwrap();
-                        }
+            let (mut near, far, _) = full().await;
+            let own = near.as_fd().try_clone_to_owned().unwrap();
+            let peer = far.as_fd().try_clone_to_owned().unwrap();
+            let (socket, side) = if by_the_peer {
+                (peer, Shutdown::Read)
+            } else {
+                (own, Shutdown::Write)
+            };
+            let mut vain = 0;
+            // It has found no room twice and a look is set. No timer of the test can wake it.
+            let write = poll_fn(move |cx| {
+                let data = [IoSlice::new(b""), IoSlice::new(b"x")];
+                let written = Pin::new(&mut near).poll_write_vectored(cx, &data);
+                // Without budget it has not been to the socket.
+                if written.is_pending() && has_budget_remaining() {
+                    vain += 1;
+                    if vain == 2 {
+                        let socket =
+                            std::os::unix::net::UnixStream::from(socket.try_clone().unwrap());
+                        socket.shutdown(side).unwrap();
                     }
-                    written
-                });
-                let ended = woken_within(patience(), write).await;
-                let ended = ended.expect("nobody noticed");
-                drop(far);
-                assert_eq!(ended.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
-            }
+                }
+                written
+            });
+            let ended = woken_within(patience(), write).await;
+            let ended = ended.expect("nobody noticed");
+            drop(far);
+            assert_eq!(ended.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
         }
     }
 

@@ -32,7 +32,7 @@ use crate::tls::limits::MAX_QUIET_BYTES as MAX_QUIET;
 ///
 /// The blocking `try_*` and asynchronous `poll_tokio_*` and `poll_futures_*`
 /// calls return [`Attempt`]. A read distinguishes [`Received::End`] from an
-/// empty buffer. A polled shutdown reports [`straumr_host::Delivery`].
+/// empty buffer. A polled shutdown reports [`straumr_host::stream::Delivery`].
 /// The asynchronous I/O traits report a disconnected shutdown as `NotConnected`
 /// after checking for a buffered failure.
 ///
@@ -42,7 +42,7 @@ use crate::tls::limits::MAX_QUIET_BYTES as MAX_QUIET;
 /// `io::Error` of this stream, and [`transport_error`] what the transport said
 /// where it is not the error itself.
 ///
-/// Blocking calls can also return [`straumr_host::deferred`] when attempts
+/// Blocking calls can also return [`straumr_host::stream::deferred`] when attempts
 /// were inconclusive. Resume the same call on a later turn.
 ///
 /// Otherwise a write, flush or close that can go on gives
@@ -62,7 +62,7 @@ use crate::tls::limits::MAX_QUIET_BYTES as MAX_QUIET;
 /// A blocking read hands out only what was already decrypted, since the transport
 /// could wait, and the peer for what it will never get.
 /// Both wait for a caller that ends the wait by itself and reads
-/// through `straumr_host::ask_past_loss`, or `read_past_loss` if the read blocks, as the HTTP client
+/// through `straumr_host::stream::ask_past_loss`, or `read_past_loss` if the read blocks, as the HTTP client
 /// and the WebSockets do. Then a loss that the transport
 /// reported does not end the reads, and is said beside each of them. A goodbye of ours that could
 /// not be delivered is no such loss. A transport that says
@@ -82,8 +82,8 @@ use crate::tls::limits::MAX_QUIET_BYTES as MAX_QUIET;
 /// transport has ended that, and is `ConnectionAborted` as for a write. A read sends what is owed before it waits for input. If a
 /// blocking one finds no room for that in the time that the transport gives a write, it takes
 /// what input there is, and does not wait for more while the output is stuck. That takes a transport that can be
-/// asked so, as a `straumr_host::TimedSocket` can, also with another blocking `TlsStream`
-/// between: see `straumr_host::without_waiting`. `WouldBlock` then says that what has come holds
+/// asked so, as a `straumr_host::socket::TimedSocket` can, also with another blocking `TlsStream`
+/// between: see `straumr_host::stream::without_waiting`. `WouldBlock` then says that what has come holds
 /// no data and no end. Over any other transport it can be for want of room, and nobody has looked for input:
 /// see [`output_owed`](Self::output_owed). A read that failed otherwise fails the
 /// same way from then on, after the data that was decrypted before. Unless TLS
@@ -92,13 +92,13 @@ use crate::tls::limits::MAX_QUIET_BYTES as MAX_QUIET;
 /// A transport that says [`Interrupted`](ErrorKind::Interrupted) is asked again, and nobody
 /// hears of it. An asynchronous stream does that a limited number of times in a poll and goes on
 /// in the next, so a timeout around it still holds. Its `Pending` means then that nobody knows whether
-/// there is input, and `straumr_host::ask` tells whoever polls it. A blocking one asks at once each time. It
+/// there is input, and `straumr_host::stream::ask` tells whoever polls it. A blocking one asks at once each time. It
 /// does not know what timeout the transport has, so the transport has to keep the time across interruptions. A
 /// `TcpStream` does not: each call has the whole timeout again, and on Linux every
 /// signal with a handler ends the wait of a socket that has a timeout, even with
 /// `SA_RESTART`, and so does stopping the process and continuing it. If that happens more
 /// often than the timeout passes, no call ever ends. Put the socket into a
-/// `straumr_host::TimedSocket`, as the README does: its timeouts hold, and it is still good
+/// `straumr_host::socket::TimedSocket`, as the README does: its timeouts hold, and it is still good
 /// after one, on Windows too.
 ///
 /// Constructors return [`StreamError`] on failure. Its origin preserves
@@ -189,11 +189,11 @@ impl<S> TlsStream<S> {
         self.say_loss();
         error
     }
-    /// Tells whoever [listens](straumr_host::read_past_loss) to a read that this stream is a part
+    /// Tells whoever [listens](straumr_host::stream::read_past_loss) to a read that this stream is a part
     /// of. A stream above may send as well in the middle of that, and need not ask what has failed.
     fn say_loss(&self) {
         if let Some(lost) = self.lost_output().filter(|lost| lost.of_transport()) {
-            straumr_host::say_loss(|| lost.error());
+            straumr_host::stream::say_loss(|| lost.error());
         }
     }
     /// The error of a constructor, which nobody can ask for again.

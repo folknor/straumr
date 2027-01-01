@@ -1,10 +1,7 @@
 use super::*;
-use crate::blocking::{Punctual, WebSocket};
-use std::task::Wake;
-use straumr_base::time::Deadline;
-use straumr_base::time::Timeout;
-use straumr_base::wakers::{CallerWaker, wake_all};
-use straumr_host::{Asked, Attempt, Attempts, BoundedIo, Pacing, TransportWaits, Watch, ask};
+use crate::blocking::WebSocket;
+pub use straumr_host::stream::Blocking;
+use straumr_host::{BlockingClock, stream::SelfDriven};
 
 /// Opens a connection to a `ws://` or `wss://` URL and returns it ready
 /// to use, with the subprotocol the server selected.
@@ -18,8 +15,9 @@ use straumr_host::{Asked, Attempt, Attempts, BoundedIo, Pacing, TransportWaits, 
 /// that must yield before a TLS read can resume.
 ///
 /// The deadline of `dialer` ends with this call. After it the keepalive runs by itself
-/// while [`WebSocket::read`] waits. [`Stream::set_read_timeout`] on
-/// [`get_mut`](WebSocket::get_mut) is for a read that is to return before anything comes.
+/// while [`WebSocket::read`] waits. [`Blocking::set_read_timeout`] on
+/// [`get_mut`](WebSocket::get_mut) is for a read that is to return before anything comes. The
+/// timeouts of the stream go by the clock of the [`Dialer`](Dialer::with_clock).
 ///
 /// # Errors
 ///
@@ -49,23 +47,22 @@ pub fn dial(
     url: &str,
     handshake: &crate::ClientOptions,
     dialer: &Dialer,
-) -> Result<(WebSocket<Stream>, Option<crate::SelectedProtocol>), DialFailure> {
+) -> Result<
+    (
+        WebSocket<Blocking<Dialled>>,
+        Option<crate::SelectedProtocol>,
+    ),
+    DialFailure,
+> {
     let opened = dialer.open_blocking(url, handshake)?;
-    let stream = Stream {
-        connected: opened.stream,
-        clock: Arc::clone(&opened.clock),
-        read_timeout: Timeout::Off,
-        write_timeout: Timeout::Off,
-        output_end: crate::driver::OutputEnd::default(),
-        waits: TransportWaits::default(),
-        wakes: Arc::default(),
-        room_awaited: false,
-    };
+    // The same one that was looked at before the dial.
+    let clock = BlockingClock::require(Arc::clone(&opened.clock));
+    let stream = Blocking::new(Dialled(opened.stream), clock);
     let ws = WebSocket::opened(stream, opened.driver, opened.clock);
     Ok((ws, opened.protocol))
 }
 
-/// The stream of a connection made by [`dial`].
+/// What a connection made by [`dial`] runs over. [`Blocking`] makes a blocking stream of it.
 ///
 /// # Examples
 ///
@@ -73,7 +70,8 @@ pub fn dial(
 /// # use straumr_ws::{ClientHandshake, Dialer, blocking};
 /// use std::time::Duration;
 ///
-/// let (mut ws, _) = blocking::dial("ws://a.example/", &ClientHandshake::template(), &Dialer::new())?;
+/// let (mut ws, _) = blocking::dial("wss://a.example/", &ClientHandshake::template(), &Dialer::new())?;
+/// println!("{:?}", ws.get_ref().get_ref().handshake());
 /// ws.get_mut().set_read_timeout(straumr_base::time::Timeout::After(Duration::from_secs(5)));
 /// match ws.read() {
 ///     Err(e) if e.is_timeout() => println!("nothing yet"),
@@ -81,119 +79,19 @@ pub fn dial(
 /// }
 /// # Ok::<(), straumr_ws::DialFailure>(())
 /// ```
-pub struct Stream {
-    connected: Connected,
-    clock: Arc<dyn Clock>,
-    read_timeout: Timeout,
-    write_timeout: Timeout,
-    output_end: crate::driver::OutputEnd,
-    waits: TransportWaits,
-    wakes: Arc<Wakes>,
-    /// Output has pended and not gone on since.
-    room_awaited: bool,
-}
+pub struct Dialled(pub(super) Connected);
 
-/// Counts what wakes the polls of the stream. Nobody polls or wakes anything with this locked.
-#[derive(Default)]
-struct Wakes(crate::locks::WokenLock<Count>);
-#[derive(Default)]
-struct Count {
-    wakes: u64,
-    /// Of these a wait of an exchange has told already. Nobody else may take a wake for told: it
-    /// can be for the output, of which a read that looks meanwhile knows nothing.
-    told: u64,
-    waiter: Option<CallerWaker>,
-}
+/// A connector is asked for no less when it gets a target of the blocking driver, see
+/// [`Connector`]. Nobody else can make one of these.
+impl SelfDriven for Dialled {}
 
-impl Wakes {
-    fn with<T>(&self, look: impl FnOnce(&mut Count) -> T) -> T {
-        look(&mut self.0.lock())
-    }
-
-    fn count(&self) -> u64 {
-        self.with(|count| count.wakes)
-    }
-
-    /// Ready if there was a wake since this was last ready, however long ago.
-    fn poll_new(&self, cx: &Context<'_>) -> Poll<()> {
-        self.poll_by(cx, |count| {
-            std::mem::replace(&mut count.told, count.wakes) != count.wakes
-        })
-    }
-
-    /// Ready if there was a wake since so many were [counted](Self::count).
-    fn poll_since(&self, seen: u64, cx: &Context<'_>) -> Poll<()> {
-        self.poll_by(cx, |count| count.wakes != seen)
-    }
-
-    /// It looks and begins to wait at once, so that no wake falls in between.
-    fn poll_by(&self, cx: &Context<'_>, new: impl FnOnce(&mut Count) -> bool) -> Poll<()> {
-        let waiter = Some(CallerWaker::new(cx.waker()));
-        let (new, before) =
-            self.with(|count| (new(count), std::mem::replace(&mut count.waiter, waiter)));
-        drop(before);
-        if new { Poll::Ready(()) } else { Poll::Pending }
-    }
-}
-
-impl Wake for Wakes {
-    fn wake(self: Arc<Self>) {
-        self.wake_by_ref();
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        let waiter = self.with(|count| {
-            count.wakes = count.wakes.wrapping_add(1);
-            count.waiter.take()
-        });
-        wake_all(waiter);
-    }
-}
-
-/// Waits for a wake of either direction, or for the time on the stream's clock, in an exchange.
-struct Woken {
-    wakes: Arc<Wakes>,
-    clock: Arc<dyn Clock>,
-}
-
-impl Watch for Woken {
-    fn now(&self) -> straumr_base::time::Reading {
-        straumr_base::time::now(self.clock.as_ref())
-    }
-
-    fn pause(&self, length: Duration) {
-        // real-time: a clock that stands still must not hold up what has come by now.
-        std::thread::sleep(length);
-    }
-
-    fn wait(&self, end: Deadline) -> io::Result<bool> {
-        let mut alarm = straumr_base::time::Alarm::off(Arc::clone(&self.clock));
-        alarm.set(end);
-        Ok(future::block_on(poll_fn(|cx| {
-            if self.wakes.poll_new(cx).is_ready() {
-                return Poll::Ready(true);
-            }
-            alarm.poll(cx).map(|()| false)
-        })))
-    }
-}
-
-impl fmt::Debug for Stream {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Stream")
-            .field("read_timeout", &self.read_timeout)
-            .field("write_timeout", &self.write_timeout)
-            .finish_non_exhaustive()
-    }
-}
-
-impl Stream {
+impl Dialled {
     /// Whose TLS [`crate::Error::tls`] is about for this stream: the server's for
     /// `wss`, that of the proxy for `ws` through an `https` proxy. `None`
     /// without TLS, or if the connector did not say.
     #[must_use]
     pub fn tls_peer(&self) -> Option<TlsPeer> {
-        self.connected.tls_peer
+        self.0.tls_peer
     }
 
     /// What the TLS handshake with the server settled: the version, the cipher
@@ -201,783 +99,40 @@ impl Stream {
     /// connector did not say.
     #[must_use]
     pub fn handshake(&self) -> Option<HandshakeInfo> {
-        self.connected.handshake
-    }
-
-    /// The longest one read waits on the clock of the
-    /// [`Dialer`](Dialer::with_clock), after which it is
-    /// [`WouldBlock`](io::ErrorKind::WouldBlock) and can be made again.
-    /// `straumr_base::time::Timeout::Off` waits without a limit.
-    ///
-    /// A stream of a [`Connector`] may be interrupted, or pend and wake itself to give others
-    /// a turn, though it has input. When the time is up a read looks once more, and again
-    /// each time that happens, but only so often. Exhaustion returns
-    /// [`straumr_host::deferred`]. Retry on a later turn.
-    ///
-    /// # Examples
-    ///
-    /// See [`Stream`].
-    pub fn set_read_timeout(&mut self, timeout: Timeout) {
-        self.read_timeout = timeout;
-    }
-
-    /// The same for one write or flush, which then took no bytes. Apart from
-    /// [`straumr_host::deferred`], any other error of theirs is the end of the stream.
-    ///
-    /// # Examples
-    ///
-    /// See [`Stream`].
-    pub fn set_write_timeout(&mut self, timeout: Timeout) {
-        self.write_timeout = timeout;
-    }
-
-    /// Ends the stream: a TLS close, then that of the socket, within the
-    /// write timeout. [`WebSocket::shutdown`] does this in its place, and waits
-    /// for the peer too. When that timeout passes the close may have begun:
-    /// nothing more can be written, and another call goes on with it.
-    ///
-    /// # Errors
-    ///
-    /// [`WouldBlock`](io::ErrorKind::WouldBlock) for the timeout, or what
-    /// the stream reports, as the failure of an earlier write.
-    ///
-    /// # Examples
-    ///
-    /// ```no_run
-    /// # use straumr_ws::{ClientHandshake, Dialer, blocking};
-    /// let (mut ws, _) = blocking::dial("ws://a.example/", &ClientHandshake::template(), &Dialer::new())?;
-    /// ws.finish()?;
-    /// ws.into_inner().shutdown(straumr_host::Confirmation::Wait)?;
-    /// # Ok::<(), Box<dyn std::error::Error>>(())
-    /// ```
-    pub fn shutdown(&mut self, confirmation: straumr_host::Confirmation) -> io::Result<()> {
-        let mut end = self.output_end;
-        let result = self.output(|io, cx| {
-            let mut stream = io.get_mut();
-            loop {
-                let done = end.poll(cx, confirmation, &mut stream);
-                if let Some(done) = done {
-                    return done;
-                }
-            }
-        });
-        self.output_end = end;
-        result
-    }
-
-    fn output<T>(
-        &mut self,
-        mut poll: impl FnMut(Pin<&mut Box<dyn Duplex>>, &mut Context<'_>) -> Poll<io::Result<T>>,
-    ) -> io::Result<T> {
-        let io = &mut self.connected.io;
-        let steps = Polled::new(&self.wakes, &self.clock, |cx: &mut Context<'_>| {
-            poll(Pin::new(&mut *io), cx)
-        });
-        let done = self.waits.write(self.write_timeout, &self.clock, steps);
-        match &done {
-            Err(error)
-                if matches!(
-                    straumr_host::after_write(error),
-                    straumr_host::AfterWrite::NoRoom
-                ) =>
-            {
-                self.room_awaited = true;
-            }
-            // The success takes the wake with it that a wait for room counts
-            // on, and more may be waiting for that room than this call knows.
-            Ok(_) if self.room_awaited => {
-                self.room_awaited = false;
-                self.wakes.wake_by_ref();
-            }
-            _ => {}
-        }
-        done
+        self.0.handshake
     }
 }
 
-/// One call of a stream that is polled.
-///
-/// Only a poll is ever abandoned. One that was pending took none of the
-/// caller's bytes and gave none, but the stream may have moved: TLS sends
-/// what it still holds and begins its close before it waits. It keeps how
-/// far it got, so the same call made again goes on from there. What the stream itself calls a
-/// timeout is its end.
-struct Polled<'a, P> {
-    wakes: &'a Arc<Wakes>,
-    /// That of the stream, which counts the wakes.
-    waker: Waker,
-    alarm: straumr_base::time::Alarm,
-    clock: &'a Arc<dyn Clock>,
-    /// How many wakes there were when the last poll began, which has made up for them.
-    seen: u64,
-    poll: P,
-}
-
-impl<'a, P> Polled<'a, P> {
-    fn new(wakes: &'a Arc<Wakes>, clock: &'a Arc<dyn Clock>, poll: P) -> Self {
-        Self {
-            waker: Waker::from(Arc::clone(wakes)),
-            wakes,
-            alarm: straumr_base::time::Alarm::off(Arc::clone(clock)),
-            clock,
-            seen: 0,
-            poll,
-        }
+impl fmt::Debug for Dialled {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Dialled").finish_non_exhaustive()
     }
 }
 
-impl<T, P: FnMut(&mut Context<'_>) -> Poll<io::Result<T>>> Attempts for Polled<'_, P> {
-    type Done = T;
-    const PACING: Pacing = Pacing::LAYERED;
-
-    /// A stream that was interrupted or gives up its turn has not said that there is nothing. It
-    /// says so itself, or only wakes whoever polls it. One that has done neither waits for its peer,
-    /// and however often that sends a little, the row is over.
-    fn attempt(&mut self) -> io::Result<Attempt<T>> {
-        self.seen = self.wakes.count();
-        let mut cx = Context::from_waker(&self.waker);
-        Ok(match ask(&mut cx, |cx| poll_stream((self.poll)(cx), cx)) {
-            Asked::Ready(done) => Attempt::Done(done?),
-            Asked::PutOff => Attempt::Interrupted,
-            Asked::Nothing if self.wakes.count() != self.seen => Attempt::Interrupted,
-            Asked::Nothing => Attempt::NotNow,
-        })
-    }
-
-    fn wait(&mut self, end: Deadline) -> io::Result<bool> {
-        self.alarm.set(end);
-        Ok(future::block_on(poll_fn(|cx| {
-            if self.wakes.poll_since(self.seen, cx).is_ready() {
-                return Poll::Ready(true);
-            }
-            self.alarm.poll(cx).map(|()| false)
-        })))
-    }
-
-    fn pause(&mut self, length: Duration) -> io::Result<()> {
-        // real-time: it is about a thread that would spin.
-        std::thread::sleep(length);
-        Ok(())
-    }
-
-    fn watch(&self, _: Deadline) -> Box<dyn Watch> {
-        // budget: fixed: two handles in a box
-        Box::new(Woken {
-            wakes: Arc::clone(self.wakes),
-            clock: Arc::clone(self.clock),
-        })
-    }
-}
-
-impl BoundedIo for Stream {
-    fn bounded(&self) -> bool {
-        true
-    }
-}
-impl Punctual for Stream {
-    /// That of the socket too, which cannot be reached by itself.
-    fn say_goodbye(&mut self, confirmation: straumr_host::Confirmation) -> io::Result<()> {
-        self.shutdown(confirmation)
-    }
-    fn shut_output(&self) -> io::Result<straumr_host::WriteEnd> {
-        Ok(straumr_host::WriteEnd::Sent)
-    }
-    fn discard(&mut self, chunk: &mut [u8]) -> io::Result<usize> {
-        io::Read::read(self, chunk)
-    }
-}
-
-impl io::Read for Stream {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let io = &mut self.connected.io;
-        let steps = Polled::new(&self.wakes, &self.clock, |cx: &mut Context<'_>| {
-            // The stream is also usable on its own, outside the driver.
-            Pin::new(&mut *io)
-                .poll_read(cx, buf)
-                .map(|read| straumr_base::Transfer::Read.count(buf.len(), read))
-        });
-        self.waits.read(self.read_timeout, &self.clock, steps)
-    }
-}
-
-impl io::Write for Stream {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.output(|io, cx| {
-            io.poll_write(cx, buf)
-                .map(|written| straumr_base::Transfer::Write.count(buf.len(), written))
-        })
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.output(AsyncWrite::poll_flush)
-    }
-}
-
-/// Its own time running out is a call to go on, and what the stream below
-/// calls a timeout is not. TLS says it in a read too, of an answer that it
-/// could not send.
-#[test]
-fn only_its_own_time_can_be_waited_out() {
-    use io::{ErrorKind, Read, Write};
-
-    let over = Some(ErrorKind::ConnectionAborted);
-    for (says, read, write, close) in [
-        (
-            None,
-            Some(ErrorKind::WouldBlock),
-            Some(ErrorKind::WouldBlock),
-            Some(ErrorKind::WouldBlock),
-        ),
-        (
-            Some(ErrorKind::Interrupted),
-            Some(ErrorKind::Other),
-            Some(ErrorKind::Other),
-            Some(ErrorKind::Other),
-        ),
-        (Some(ErrorKind::TimedOut), over, over, over),
-        (Some(ErrorKind::WouldBlock), over, over, over),
-        // A failed write that nobody has heard of, and no mere late close.
-        (
-            Some(ErrorKind::NotConnected),
-            Some(ErrorKind::NotConnected),
-            Some(ErrorKind::NotConnected),
-            Some(ErrorKind::NotConnected),
-        ),
-    ] {
-        // budget: fixed: one error kind in a box
-        let mut stream = Stream {
-            connected: Connected {
-                io: Box::new(Says(says)),
-                tls_peer: None,
-                handshake: None,
-            },
-            clock: Driver::Blocking.clock(),
-            read_timeout: Timeout::After(Duration::from_millis(1)),
-            write_timeout: Timeout::After(Duration::from_millis(1)),
-            output_end: crate::driver::OutputEnd::default(),
-            waits: TransportWaits::default(),
-            wakes: Arc::default(),
-            room_awaited: false,
-        };
-        let kind = |result: io::Result<()>| result.err().map(|e| e.kind());
-        assert_eq!(kind(stream.read(&mut [0]).map(drop)), read);
-        assert_eq!(kind(stream.write(b"x").map(drop)), write);
-        assert_eq!(kind(stream.flush()), write);
-        assert_eq!(
-            kind(stream.shutdown(straumr_host::Confirmation::Wait)),
-            close
-        );
-    }
-}
-
-#[cfg(test)]
-pub(super) fn stream(io: impl Duplex + 'static) -> Stream {
-    Stream {
-        // budget: fixed: one stream of a test
-        connected: Connected {
-            io: Box::new(io),
-            tls_peer: None,
-            handshake: None,
-        },
-        clock: Driver::Blocking.clock(),
-        read_timeout: Timeout::Off,
-        write_timeout: Timeout::After(Duration::ZERO),
-        output_end: crate::driver::OutputEnd::default(),
-        waits: TransportWaits::default(),
-        wakes: Arc::default(),
-        room_awaited: false,
-    }
-}
-
-/// How a stream puts its caller off.
-#[cfg(test)]
-#[derive(Clone, Copy)]
-enum Off {
-    /// It pends, and only wakes whoever polls it.
-    Silent,
-    Said,
-    Cut,
-}
-/// It does so this often, and then has a byte.
-#[cfg(test)]
-struct Yields(usize, Off);
-#[cfg(test)]
-impl Yields {
-    fn poll(&mut self, cx: &Context<'_>) -> Poll<io::Result<usize>> {
-        if self.0 == 0 {
-            return Poll::Ready(Ok(1));
-        }
-        self.0 -= 1;
-        match self.1 {
-            Off::Silent => {
-                cx.waker().wake_by_ref();
-                Poll::Pending
-            }
-            Off::Said => straumr_host::come_again(cx),
-            Off::Cut => Poll::Ready(Err(io::ErrorKind::Interrupted.into())),
-        }
-    }
-}
-#[cfg(test)]
-impl AsyncRead for Yields {
+impl AsyncRead for Dialled {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-        _: &mut [u8],
+        buf: &mut [u8],
     ) -> Poll<io::Result<usize>> {
-        self.poll(cx)
-    }
-}
-#[cfg(test)]
-impl AsyncWrite for Yields {
-    fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, _: &[u8]) -> Poll<io::Result<usize>> {
-        Poll::Pending
-    }
-    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(Ok(()))
-    }
-    fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Pending
+        self.0.read(cx, buf)
     }
 }
 
-/// A stream that gives up its turn has said nothing yet, and one that does
-/// nothing else ends the call all the same.
-#[test]
-fn a_yield_is_no_silence_and_no_trap() {
-    use io::{ErrorKind, Read, Write};
-    for (yields, found) in [(straumr_host::Budget::LIMIT - 1, true), (usize::MAX, false)] {
-        let mut stream = stream(Yields(yields, Off::Silent));
-        let no_room = stream.write(b"x").unwrap_err();
-        let read = straumr_host::without_waiting(&no_room, || stream.read(&mut [0])).unwrap();
-        if found {
-            assert_eq!(read.unwrap(), 1);
-        } else {
-            assert!(matches!(
-                straumr_host::after_read(&read.unwrap_err()),
-                straumr_host::AfterRead::Deferred
-            ));
-        }
+impl AsyncWrite for Dialled {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.0.write(cx, buf)
     }
-    let mut stream = stream(Says(Some(ErrorKind::Interrupted)));
-    assert!(matches!(
-        straumr_host::after_write(&stream.write(b"x").unwrap_err()),
-        straumr_host::AfterWrite::Deferred
-    ));
-    let no_room = stream.waits.no_room();
-    let read = straumr_host::without_waiting(&no_room, || stream.read(&mut [0])).unwrap();
-    assert!(matches!(
-        straumr_host::after_read(&read.unwrap_err()),
-        straumr_host::AfterRead::Deferred
-    ));
-}
 
-/// Only this stream can put a call off. To one that is polled a deferral is an error like any other,
-/// and its mark must not come out as leave to go on.
-#[test]
-fn a_deferral_from_below_is_the_end() {
-    use io::{Read, Write};
-    use straumr_host::{AfterRead, AfterWrite, after_read, after_write};
-    struct Defers;
-    impl AsyncRead for Defers {
-        fn poll_read(
-            self: Pin<&mut Self>,
-            _: &mut Context<'_>,
-            _: &mut [u8],
-        ) -> Poll<io::Result<usize>> {
-            Poll::Ready(Err(straumr_host::deferred()))
-        }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.0.flush(cx)
     }
-    impl AsyncWrite for Defers {
-        fn poll_write(
-            self: Pin<&mut Self>,
-            _: &mut Context<'_>,
-            _: &[u8],
-        ) -> Poll<io::Result<usize>> {
-            Poll::Ready(Err(straumr_host::deferred()))
-        }
-        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Poll::Ready(Err(straumr_host::deferred()))
-        }
-        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Poll::Ready(Err(straumr_host::deferred()))
-        }
-    }
-    let mut stream = stream(Defers);
-    let no_room = stream.waits.no_room();
-    for error in [
-        stream.read(&mut [0]).unwrap_err(),
-        straumr_host::without_waiting(&no_room, || stream.read(&mut [0]))
-            .unwrap()
-            .unwrap_err(),
-    ] {
-        assert!(matches!(after_read(&error), AfterRead::Final), "{error:?}");
-    }
-    for error in [
-        stream.write(b"x").unwrap_err(),
-        stream.flush().unwrap_err(),
-        stream
-            .shutdown(straumr_host::Confirmation::Wait)
-            .unwrap_err(),
-    ] {
-        assert!(
-            matches!(after_write(&error), AfterWrite::Final),
-            "{error:?}"
-        );
-        assert!(straumr_host::ended_by(&error).is_none(), "no timeout");
-    }
-}
 
-/// Also if the time is up already. One that says nothing else still has an end.
-#[test]
-fn a_read_that_was_put_off_is_no_silence_at_the_end() {
-    use io::{ErrorKind, Read};
-    for off in [Off::Silent, Off::Said, Off::Cut] {
-        for (times, found) in [(3, Ok(1)), (usize::MAX, Err(ErrorKind::Other))] {
-            let mut stream = stream(Yields(times, off));
-            stream.set_read_timeout(Timeout::After(Duration::ZERO));
-            assert_eq!(stream.read(&mut [0]).map_err(|e| e.kind()), found);
-        }
-    }
-}
-
-/// TLS says that its output is lost, and goes on to wait. The read comes back with that once, and
-/// what is left of its timeout is there for the next one.
-#[test]
-fn a_loss_below_ends_one_read() {
-    use io::{ErrorKind, Read};
-    use straumr_host::{AfterRead, after_read, read_past_loss, read_until_loss};
-    struct Lost(Arc<straumr_test_support::HandClock>);
-    impl AsyncRead for Lost {
-        fn poll_read(
-            self: Pin<&mut Self>,
-            _: &mut Context<'_>,
-            _: &mut [u8],
-        ) -> Poll<io::Result<usize>> {
-            // Each look takes a while.
-            self.0.advance(Duration::from_secs(3));
-            straumr_host::say_loss(|| ErrorKind::BrokenPipe.into());
-            Poll::Pending
-        }
-    }
-    impl AsyncWrite for Lost {
-        fn poll_write(
-            self: Pin<&mut Self>,
-            _: &mut Context<'_>,
-            _: &[u8],
-        ) -> Poll<io::Result<usize>> {
-            Poll::Ready(Err(ErrorKind::BrokenPipe.into()))
-        }
-        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Poll::Ready(Err(ErrorKind::BrokenPipe.into()))
-        }
-        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Poll::Ready(Ok(()))
-        }
-    }
-    let hand = straumr_test_support::HandClock::new();
-    let start = hand.time();
-    let mut stream = stream(Lost(Arc::clone(&hand)));
-    stream.clock = hand.handle();
-    stream.read_timeout = Timeout::After(Duration::from_secs(5));
-    let mut read = straumr_host::Operation::default();
-    let (told, loss) = read
-        .within(None, || read_until_loss(|| stream.read(&mut [0])))
-        .unwrap();
-    let told = told.unwrap_err();
-    assert!(matches!(after_read(&told), AfterRead::NewsOfLoss));
-    assert_eq!(loss.unwrap().kind(), ErrorKind::BrokenPipe);
-    assert_eq!((hand.time() - start).unwrap(), Duration::from_secs(3));
-    assert!(read.resume(&told));
-    let (told, _) = read
-        .within(None, || read_past_loss(|| stream.read(&mut [0])))
-        .unwrap();
-    let told = told.unwrap_err();
-    assert!(matches!(after_read(&told), AfterRead::NotReady) && crate::error::is_timeout(&told));
-    // The second look was over the end already, and the last one is made after it.
-    assert_eq!((hand.time() - start).unwrap(), Duration::from_secs(9));
-}
-
-#[cfg(test)]
-fn call<T>(
-    poll: impl FnMut(&mut Context<'_>) -> Poll<io::Result<T>>,
-    hand: &Arc<dyn Clock>,
-) -> io::Result<T> {
-    let second = Timeout::After(Duration::from_secs(1));
-    let wakes = Arc::default();
-    TransportWaits::default().read(second, hand, Polled::new(&wakes, hand, poll))
-}
-
-/// The process can have been stopped behind a look that found nothing.
-#[test]
-fn what_came_by_the_end_is_found_there() {
-    let hand = straumr_test_support::HandClock::new();
-    let mut looks = 0;
-    let done = call(
-        |_| {
-            looks += 1;
-            if looks == 1 {
-                hand.advance(Duration::from_secs(1));
-                return Poll::Pending;
-            }
-            Poll::Ready(Ok(looks))
-        },
-        &hand.handle(),
-    );
-    assert_eq!(done.unwrap(), 2);
-}
-
-/// The wake of a yield has been made up for by the poll behind it. A wait that took it for
-/// news would never wait.
-#[test]
-fn a_yield_before_silence_ends_no_wait() {
-    let hand = straumr_test_support::HandClock::new();
-    let (quiet, is_quiet) = std::sync::mpsc::channel();
-    let time = Arc::clone(&hand);
-    let peer = std::thread::spawn(move || {
-        is_quiet.recv().unwrap();
-        // real-time: a wait that ends by itself has this long to show it.
-        std::thread::sleep(Duration::from_millis(20));
-        time.advance(Duration::from_secs(1));
-    });
-    let mut polls = 0;
-    let done = call::<()>(
-        |cx| {
-            polls += 1;
-            if polls % 2 == 1 {
-                cx.waker().wake_by_ref();
-            } else if polls == 2 {
-                quiet.send(()).unwrap();
-            }
-            Poll::Pending
-        },
-        &hand.handle(),
-    );
-    assert_eq!(done.unwrap_err().kind(), io::ErrorKind::WouldBlock);
-    // Two before the wait, and the last look behind it.
-    assert_eq!(polls, 4);
-    peer.join().unwrap();
-}
-
-/// It can come from another thread before this one has begun to wait.
-#[test]
-fn a_wake_between_a_look_and_the_wait_ends_that() {
-    use std::sync::Mutex;
-    let (clock, wakes) = (Driver::Blocking.clock(), Arc::<Wakes>::default());
-    let given = Mutex::new(None::<Waker>);
-    let mut line = Polled::new(&wakes, &clock, |cx: &mut Context<'_>| {
-        *given.lock().unwrap() = Some(cx.waker().clone());
-        Poll::<io::Result<()>>::Pending
-    });
-    assert_eq!(line.attempt().unwrap(), Attempt::NotNow);
-    given.lock().unwrap().take().unwrap().wake();
-    // A wake that was lost would be waited for to the end.
-    let end = Deadline::after(
-        straumr_base::time::now(&*clock),
-        straumr_test_support::patience(),
-    );
-    assert!(line.wait(end).unwrap());
-    // And a read that looks meanwhile does not take it from the exchange.
-    assert_eq!(line.attempt().unwrap(), Attempt::NotNow);
-    assert!(line.watch(Deadline::Never).wait(end).unwrap());
-}
-
-/// The time can run out during the attempt that is interrupted.
-#[test]
-fn an_interrupted_write_is_not_made_again_past_the_bar() {
-    let hand = straumr_test_support::HandClock::new();
-    let clock = hand.handle();
-    let bound = straumr_host::Bound {
-        cutoff: Cutoff::after(Arc::clone(&clock), Duration::from_secs(1)),
-        write: straumr_host::WritePolicy::HardStop,
-        transport: straumr_host::TransportTimeout::Keep,
-    };
-    let (wakes, mut calls) = (Arc::default(), 0);
-    let steps = Polled::new(&wakes, &clock, |_: &mut Context<'_>| {
-        calls += 1;
-        hand.advance(Duration::from_secs(1));
-        Poll::Ready(Err::<(), _>(io::ErrorKind::Interrupted.into()))
-    });
-    let mut operation = straumr_host::Operation::default();
-    let written = operation.within(Some(bound), || {
-        TransportWaits::default().write(Timeout::Off, &clock, steps)
-    });
-    let error = written.unwrap().unwrap_err();
-    assert!(operation.resume(&error));
-    assert_eq!(calls, 1);
-}
-
-/// A call in between may send what pended. With that the wake is gone that a wait
-/// for room would need, so the wait has to end by itself.
-#[test]
-fn output_that_went_on_ends_the_next_wait() {
-    use io::{Read, Write};
-    use straumr_host::{Exchanged, Step, exchange};
-    struct Quiet;
-    impl AsyncRead for Quiet {
-        fn poll_read(
-            self: Pin<&mut Self>,
-            _: &mut Context<'_>,
-            _: &mut [u8],
-        ) -> Poll<io::Result<usize>> {
-            Poll::Pending
-        }
-    }
-    impl AsyncWrite for Quiet {
-        fn poll_write(
-            self: Pin<&mut Self>,
-            _: &mut Context<'_>,
-            bytes: &[u8],
-        ) -> Poll<io::Result<usize>> {
-            if bytes.is_empty() {
-                return Poll::Pending;
-            }
-            Poll::Ready(Ok(bytes.len()))
-        }
-        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Poll::Ready(Ok(()))
-        }
-        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Poll::Ready(Ok(()))
-        }
-    }
-    let mut stream = stream(Quiet);
-    let no_room = stream.write(b"").unwrap_err();
-    let mut steps = 0;
-    // No read timeout is set: without the wake this would be for ever.
-    let ended = exchange(&no_room, |_| {
-        steps += 1;
-        if steps == 2 {
-            return Step::Done(());
-        }
-        assert!(stream.write(b"").is_err());
-        stream.write_all(b"x").unwrap();
-        assert!(stream.read(&mut [0]).is_err());
-        Step::Blocked
-    });
-    assert!(matches!(ended, Exchanged::Done(())));
-}
-
-/// Past the close deadline nothing more is written, and the peer's Close is still found.
-#[test]
-fn a_bound_that_bars_writes_bars_no_read() {
-    use io::{ErrorKind, Read, Write};
-    let clock = Driver::Blocking.clock();
-    let passed = straumr_host::Bound {
-        cutoff: straumr_base::time::Cutoff::after(clock, Duration::ZERO),
-        write: straumr_host::WritePolicy::HardStop,
-        transport: straumr_host::TransportTimeout::Keep,
-    };
-    // budget: fixed: one byte of a test
-    let mut stream = stream(futures_lite::io::Cursor::new(vec![42]));
-    stream.write_timeout = Timeout::Off;
-    let mut operation = straumr_host::Operation::default();
-    let mut byte = [0];
-    let read = operation
-        .within(Some(passed.clone()), || stream.read(&mut byte))
-        .unwrap();
-    assert_eq!((read.unwrap(), byte), (1, [42]));
-    let error = operation
-        .within(Some(passed), || stream.write(b"x"))
-        .unwrap()
-        .unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::WouldBlock);
-    assert!(operation.resume(&error));
-}
-
-#[test]
-fn ready_io_wins_even_with_zero_time_left() {
-    use std::io::{Read, Write};
-
-    // budget: fixed: a boxed cursor over one byte, with one byte appended
-    let mut stream = Stream {
-        connected: Connected {
-            io: Box::new(futures_lite::io::Cursor::new(vec![42])),
-            tls_peer: None,
-            handshake: None,
-        },
-        clock: Driver::Blocking.clock(),
-        read_timeout: Timeout::After(Duration::ZERO),
-        write_timeout: Timeout::After(Duration::ZERO),
-        output_end: crate::driver::OutputEnd::default(),
-        waits: TransportWaits::default(),
-        wakes: Arc::default(),
-        room_awaited: false,
-    };
-    let mut byte = [0];
-    stream.read_exact(&mut byte).unwrap();
-    assert_eq!(byte, [42]);
-    stream.write_all(&byte).unwrap();
-    stream.flush().unwrap();
-    stream.shutdown(straumr_host::Confirmation::Wait).unwrap();
-}
-
-/// A record of TLS can come in any number of pieces, each of which wakes the reader for nothing.
-#[test]
-fn a_wait_outlasts_any_number_of_wakes_by_the_peer() {
-    use io::Read;
-    use std::sync::mpsc;
-    struct Trickle {
-        left: usize,
-        wakers: mpsc::Sender<Waker>,
-    }
-    impl AsyncRead for Trickle {
-        fn poll_read(
-            mut self: Pin<&mut Self>,
-            cx: &mut Context<'_>,
-            _: &mut [u8],
-        ) -> Poll<io::Result<usize>> {
-            if self.left == 0 {
-                return Poll::Ready(Ok(1));
-            }
-            self.left -= 1;
-            self.wakers.send(cx.waker().clone()).unwrap();
-            Poll::Pending
-        }
-    }
-    impl AsyncWrite for Trickle {
-        fn poll_write(
-            self: Pin<&mut Self>,
-            _: &mut Context<'_>,
-            _: &[u8],
-        ) -> Poll<io::Result<usize>> {
-            unreachable!()
-        }
-        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-            unreachable!()
-        }
-        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-            unreachable!()
-        }
-    }
-    let (wakers, sent) = mpsc::channel::<Waker>();
-    let peer = std::thread::spawn(move || {
-        for waker in sent {
-            // A turn has room for the polls that have not returned by then.
-            // real-time: nothing tells when the poll that has given the waker away returns.
-            std::thread::sleep(Duration::from_micros(200));
-            waker.wake();
-        }
-    });
-    let mut line = stream(Trickle {
-        left: straumr_host::Budget::LIMIT * 3,
-        wakers,
-    });
-    assert_eq!(line.read(&mut [0]).unwrap(), 1);
-    drop(line);
-    peer.join().unwrap();
-}
-
-#[test]
-fn a_wait_without_a_deadline_yields_after_one_turn() {
-    use io::Read;
-    for off in [Off::Silent, Off::Said, Off::Cut] {
-        let mut line = stream(Yields(straumr_host::Budget::LIMIT, off));
-        let error = line.read(&mut [0]).unwrap_err();
-        assert!(matches!(
-            straumr_host::after_write(&error),
-            straumr_host::AfterWrite::Deferred
-        ));
-        assert_eq!(line.read(&mut [0]).unwrap(), 1);
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.0.close(cx)
     }
 }

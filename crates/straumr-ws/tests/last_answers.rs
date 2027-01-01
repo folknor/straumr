@@ -10,7 +10,7 @@ use std::{
     thread,
     time::Instant,
 };
-use straumr_host::{BoundedIo, LAST_ANSWER_TIME};
+use straumr_host::stream::{BoundedIo, LAST_ANSWER_TIME};
 use straumr_test_support::{patience, watched};
 use straumr_tls::{TlsStream, tls::Connection as Session};
 use straumr_ws::{
@@ -228,7 +228,8 @@ fn a_blocking_opening_hears_a_late_refusal() {
         let (ws, _) = blocking::dial(&url, &handshake, &dialer).unwrap();
         let mut near = ws.into_inner();
         let mut far = straumr_test_support::joined("the peer", patience(), peer);
-        near.shutdown(straumr_host::Confirmation::Wait).unwrap();
+        near.shutdown(straumr_host::stream::Confirmation::Wait)
+            .unwrap();
         let before = clock.mark();
         let peer = thread::spawn(move || {
             clock.sleep_after(Some(before)).unwrap();

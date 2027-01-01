@@ -19,7 +19,10 @@ use std::{
 };
 use straumr_base::time::Clock;
 use straumr_base::{panics::run_both, wakers::CallerWaker};
-use straumr_host::{Asked, SystemClock, ask, put_off};
+use straumr_host::{
+    SystemClock,
+    stream::{Asked, ask, put_off},
+};
 
 /// How the driver reaches a transport of type `S`.
 pub(super) trait Wire<S> {
@@ -354,13 +357,13 @@ impl<S> TlsStream<S> {
     pub(super) fn attempt_end<W: Wire<S>>(
         &mut self,
         cx: &mut Context<'_>,
-    ) -> Attempt<straumr_host::Delivery, ()> {
+    ) -> Attempt<straumr_host::stream::Delivery, ()> {
         self.attend::<W, _>(cx, Side::Writer, |s, port| {
             // The transport is not closed after a failure: closing sends what
             // it still holds, such as the rest of a record that was given up.
             // Dropping it ends the connection.
             s.finish(port)?;
-            use straumr_host::OutputEnd;
+            use straumr_host::stream::OutputEnd;
             port.alone();
             loop {
                 let mut end = match s.output {
@@ -418,7 +421,10 @@ macro_rules! calls {
             self.attempt_flush::<$wire>(cx)
         }
         /// A disconnect is reported only after a successful fallback flush.
-        pub fn $end(&mut self, cx: &mut Context<'_>) -> Attempt<straumr_host::Delivery, ()> {
+        pub fn $end(
+            &mut self,
+            cx: &mut Context<'_>,
+        ) -> Attempt<straumr_host::stream::Delivery, ()> {
             self.attempt_end::<$wire>(cx)
         }
         /// Once accepted the update is queued exactly once. Flush to ensure delivery.

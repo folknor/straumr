@@ -60,7 +60,7 @@ pub enum Answer<T> {
     Ready(T),
     /// Nothing until the time of [`Wire::next`], or until the other side does something.
     Nothing,
-    /// The caller is put off, and is told so by `straumr_host::come_again`.
+    /// The caller is put off, and is told so by `straumr_host::stream::come_again`.
     PutOff,
     /// The caller is put off without a word. It is only woken.
     Yielded,
@@ -76,7 +76,7 @@ impl<T> Answer<T> {
         match self {
             Self::Ready(done) => Poll::Ready(Ok(done)),
             Self::Nothing => Poll::Pending,
-            Self::PutOff => straumr_host::come_again(cx),
+            Self::PutOff => straumr_host::stream::come_again(cx),
             Self::Yielded => {
                 cx.waker().wake_by_ref();
                 Poll::Pending
@@ -416,7 +416,7 @@ impl Wire {
             .is_some_and(|breaks| breaks.found == Found::Reading)
             && let Some(error) = self.broken(now, Found::Reading)
         {
-            straumr_host::say_loss(|| error);
+            straumr_host::stream::say_loss(|| error);
         }
         self.after_end += usize::from(self.ended);
         let there = self.there(now);
@@ -581,7 +581,8 @@ mod tests {
                     assert!(matches!(wire.flush(SECOND), Answer::Failed(_)));
                 }
                 Found::Reading => {
-                    let (_, loss) = straumr_host::read_past_loss(|| read(&mut wire, SECOND));
+                    let (_, loss) =
+                        straumr_host::stream::read_past_loss(|| read(&mut wire, SECOND));
                     assert_eq!(loss.unwrap().kind(), io::ErrorKind::BrokenPipe);
                 }
             }

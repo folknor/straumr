@@ -900,7 +900,11 @@ fn finish_discards_until_eof_or_expiry_then_shuts_down() {
 }
 
 fn refused(kind: io::ErrorKind) -> Output<()> {
-    Output::blocked(Err(kind.into()), &mut straumr_host::Operation::default()).unwrap()
+    Output::blocked(
+        Err(kind.into()),
+        &mut straumr_host::stream::Operation::default(),
+    )
+    .unwrap()
 }
 
 /// The timeouts of the stream come first, wherever they strike, and the violation is

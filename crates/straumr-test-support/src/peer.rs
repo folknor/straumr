@@ -11,7 +11,7 @@ use std::{
 };
 use straumr_base::time::Timeout;
 use straumr_base::time::{Deadline, Reading, Remaining};
-use straumr_host::{TimedSocket, sockets};
+use straumr_host::socket::{self as sockets, TimedSocket};
 use straumr_test_wait::patience;
 
 /// A connected socket for tests, whose timeouts can be set at any time.
@@ -35,7 +35,7 @@ pub struct Peer<S = TcpStream>(TimedSocket<S>);
 mod family {
     use super::*;
 
-    pub trait Family: straumr_host::Socket + Sized {
+    pub trait Family: straumr_host::socket::Socket + Sized {
         fn try_clone(&self) -> io::Result<Self>;
     }
     macro_rules! family {
@@ -293,13 +293,13 @@ impl Peer {
     }
 }
 
-impl<S: straumr_host::Socket> Read for Peer<S> {
+impl<S: straumr_host::socket::Socket> Read for Peer<S> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.0.read(buf)
     }
 }
 
-impl<S: straumr_host::Socket> Write for Peer<S> {
+impl<S: straumr_host::socket::Socket> Write for Peer<S> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         self.0.write(data)
     }

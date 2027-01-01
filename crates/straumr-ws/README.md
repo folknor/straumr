@@ -25,7 +25,7 @@ is not a dependency.
 | `public-suffix` (default) | With `tls` or `dial`, enables the ICANN Public Suffix List in `straumr-pki` so `*.co.uk` cannot match `example.co.uk` |
 
 Without `dial` and `tls` this crate depends on neither `straumr-tls` nor `straumr-pki`. The blocking client
-and `from_upgraded` use the stream's `straumr_host::BoundedIo` implementation to decide
+and `from_upgraded` use the stream's `straumr_host::stream::BoundedIo` implementation to decide
 whether a read can wait for a peer's explanation after a failed write. Wrap a plain
 `Read + Write` in `blocking::Untimed(stream)` to check deadlines only between calls and
 skip that wait. The Tokio driver accepts any `AsyncRead + AsyncWrite + Unpin` stream.

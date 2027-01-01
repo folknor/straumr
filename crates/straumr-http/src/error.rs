@@ -848,7 +848,7 @@ impl Error {
         let kind = error.kind().classification().terminal.unwrap_or_else(|| {
             match below().unwrap_or(Io::Other) {
                 Io::Interrupted => Io::ConnectionAborted,
-                kind => straumr_host::terminal_timeout(kind).unwrap_or(kind),
+                kind => straumr_host::stream::terminal_timeout(kind).unwrap_or(kind),
             }
         });
         io::Error::new(kind, error)

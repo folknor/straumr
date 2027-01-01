@@ -32,7 +32,7 @@ const HEAD: u64 = 6_000;
 const IDLE: u64 = 3_000;
 const TOTAL: u64 = 20_000;
 const CONTINUE: u64 = 500;
-/// `straumr_host::LAST_ANSWER_TIME`.
+/// `straumr_host::stream::LAST_ANSWER_TIME`.
 const ANSWER: u64 = 1_000;
 /// So many calls that cost time can go by before the pump judges a limit that is over: the step in
 /// which that happened and 32 more, with a read and either a write or a flush in each. As many again

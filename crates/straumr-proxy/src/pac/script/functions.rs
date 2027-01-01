@@ -234,7 +234,7 @@ fn own_address(v6: bool) -> Option<IpAddr> {
         {
             None
         }
-        Err(e) if straumr_host::tcp::no_family(&e) => None,
+        Err(e) if straumr_host::failure::no_family(&e) => None,
         // It is not known. A script that was loaded with this is not loaded again: where
         // sockets are forbidden that would never end.
         Err(_) => {

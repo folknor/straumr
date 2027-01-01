@@ -25,7 +25,7 @@ use crate::{
     },
 };
 
-/// `straumr_host::LAST_ANSWER_TIME`, and the longest goodbye behind a refusal.
+/// `straumr_host::stream::LAST_ANSWER_TIME`, and the longest goodbye behind a refusal.
 const SECOND: u64 = 1_000;
 const HOST: &str = "peer.invalid";
 /// The budget of one poll, for the request, the answer and the last answer.
@@ -213,7 +213,7 @@ impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> Behind for ws::Web
         self.recv().await
     }
 }
-impl<S: straumr_host::BoundedIo> Behind for blocking::WebSocket<S> {
+impl<S: straumr_host::stream::BoundedIo> Behind for blocking::WebSocket<S> {
     async fn next(&mut self) -> Option<Result<Message, Error>> {
         match self.read() {
             Err(Error::Closed) => None,
@@ -433,7 +433,7 @@ impl Case {
             assert_eq!(settled, None, "it was settled");
             let off = calls.iter().rev();
             let off = off.take_while(|call| call.came == Came::Off).count();
-            assert_eq!(off, straumr_host::Budget::LIMIT, "not a whole turn");
+            assert_eq!(off, straumr_host::stream::Budget::LIMIT, "not a whole turn");
             assert_eq!(self.done.at, calls.last().unwrap().at + step);
             return marks.reached("deferred");
         }

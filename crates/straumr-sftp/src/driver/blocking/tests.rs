@@ -47,7 +47,7 @@ fn reaped_without_another_thread() {
             .unwrap()
             .spawn(
                 &mut command,
-                straumr_host::ProcessOwner::SftpSession(pipes.shared.session),
+                straumr_host::process::ProcessOwner::SftpSession(pipes.shared.session),
                 None,
             )
             .unwrap();
@@ -127,7 +127,7 @@ fn pipes_of(
         .unwrap()
         .spawn(
             &mut command,
-            straumr_host::ProcessOwner::SftpSession(pipes.shared.session),
+            straumr_host::process::ProcessOwner::SftpSession(pipes.shared.session),
             None,
         )
         .unwrap();

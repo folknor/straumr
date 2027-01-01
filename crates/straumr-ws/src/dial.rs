@@ -2,9 +2,7 @@
 //! are those of `straumr-dial`; this adds the deadline and the upgrade.
 
 use std::{
-    fmt,
-    future::poll_fn,
-    io,
+    fmt, io,
     net::SocketAddr,
     pin::Pin,
     sync::Arc,
@@ -22,7 +20,7 @@ use straumr_dial::{
     socket::DnsPool,
     straumr_tls::tls::{Error as TlsError, HandshakeInfo},
 };
-use straumr_host::poll_stream;
+use straumr_host::stream::poll_stream;
 
 use crate::{
     ClientOpening, Refusal,
@@ -263,7 +261,7 @@ impl Dialer {
 
     /// The clock of a connection for as long as it lives, in both drivers: for
     /// opening it, for its [`Keepalive`](crate::Keepalive), and for the
-    /// timeouts of [`blocking::Stream`](crate::blocking::Stream). A connector
+    /// timeouts of the [blocking stream](crate::blocking::Blocking). A connector
     /// gets it with the deadline, and judges its own limits for the connection
     /// on it too.
     ///
@@ -540,10 +538,9 @@ impl Dialer {
         handshake: &crate::ClientOptions,
     ) -> Result<Opened, DialFailure> {
         let opening = self.prepare(url, handshake, Driver::Tokio)?;
-        let mut work = std::pin::pin!(self.attempt(opening));
-        // Declared after the work, so that it is dropped before it.
-        let relay = Relay::default();
-        poll_fn(|cx| relay.poll(cx, work.as_mut())).await
+        // A TLS driver wakes who last waited for a read when it is closed, and with the last close
+        // of `DialIo` that can come in the middle of the drop of this future.
+        straumr_base::wakers::relayed(self.attempt(opening)).await
     }
 
     async fn attempt(&self, opening: Opening) -> Result<Opened, DialFailure> {
@@ -608,8 +605,6 @@ struct Opening {
 
 mod guard;
 use guard::DialIo;
-#[cfg(feature = "tokio")]
-use tokio::Relay;
 
 /// A server checks our side of a TLS 1.3 handshake only after we are done with it.
 /// So what it says then is a failure of TLS too, unlike an end of the stream.
@@ -634,14 +629,34 @@ fn upgrade_error(peer: Option<TlsPeer>, error: crate::client::AnswerError) -> Di
     }
 }
 
-// During the opening, the shared driver validates counts and tells DialIo
-// about a violation before drop. After upgrade both public Stream types
-// must check their own results: into_inner exposes them directly, and the
-// generic WebSocket driver can receive any implementation of the I/O traits.
+/// What a dial has come to. Each driver has a public type of its own over it, since a stream of a
+/// Tokio runtime is of no use to a thread that blocks.
+///
+/// During the opening, the shared driver validates counts and tells [`DialIo`]
+/// about a violation before drop. After the upgrade these calls check what the stream says, and make
+/// its timeouts final: `into_inner` of a WebSocket gives the public types away.
 struct Connected {
     io: Box<dyn Duplex>,
     tls_peer: Option<TlsPeer>,
     handshake: Option<HandshakeInfo>,
+}
+impl Connected {
+    fn read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
+        let read = Pin::new(&mut self.io).poll_read(cx, buf);
+        let read = read.map(|read| straumr_base::Transfer::Read.count(buf.len(), read));
+        poll_stream(read, cx)
+    }
+    fn write(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        let written = Pin::new(&mut self.io).poll_write(cx, buf);
+        let written = written.map(|n| straumr_base::Transfer::Write.count(buf.len(), n));
+        poll_stream(written, cx)
+    }
+    fn flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        poll_stream(Pin::new(&mut self.io).poll_flush(cx), cx)
+    }
+    fn close(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        poll_stream(Pin::new(&mut self.io).poll_close(cx), cx)
+    }
 }
 struct Opened {
     stream: Connected,

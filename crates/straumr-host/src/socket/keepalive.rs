@@ -1,9 +1,7 @@
-//! Socket policy shared by diallers and listeners.
+//! The keepalive of TCP, for diallers and listeners.
 use socket2::{Socket, TcpKeepalive};
 use std::{io, time::Duration};
 use straumr_base::time::Timeout;
-
-pub const DEFAULT_TCP_KEEPALIVE: Duration = crate::tuning::DEFAULT_TCP_KEEPALIVE;
 
 /// Idle time for a fresh socket. The maximum leaves the setting of the system as it is.
 #[derive(Clone, Copy, Debug)]
@@ -86,50 +84,12 @@ impl Keepalive {
     }
 }
 
-#[cfg(unix)]
-pub const EXHAUSTED: &[i32] = &[
-    rustix::io::Errno::MFILE.raw_os_error(),
-    rustix::io::Errno::NFILE.raw_os_error(),
-    rustix::io::Errno::NOBUFS.raw_os_error(),
-];
-#[cfg(windows)]
-pub const EXHAUSTED: &[i32] = &[10024, 10055]; // WSAEMFILE, WSAENOBUFS
-
-/// A shortage of descriptors, socket buffers or memory on this host.
-#[must_use]
-pub fn exhausted(error: &io::Error) -> bool {
-    error.kind() == io::ErrorKind::OutOfMemory
-        || error
-            .raw_os_error()
-            .is_some_and(|code| EXHAUSTED.contains(&code))
-}
-
-#[cfg(unix)]
-const NO_FAMILY: i32 = rustix::io::Errno::AFNOSUPPORT.raw_os_error();
-#[cfg(windows)]
-const NO_FAMILY: i32 = 10047; // WSAEAFNOSUPPORT
-
-/// Whether this host does without that kind of address, such as one whose kernel has
-/// no IPv6.
-#[must_use]
-pub fn no_family(error: &io::Error) -> bool {
-    error.raw_os_error() == Some(NO_FAMILY)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn local_shortages() {
-        assert!(no_family(&io::Error::from_raw_os_error(NO_FAMILY)));
-        assert!(!no_family(&io::Error::from_raw_os_error(EXHAUSTED[0])));
-        for &code in EXHAUSTED {
-            assert!(exhausted(&io::Error::from_raw_os_error(code)));
-        }
-        assert!(exhausted(&io::ErrorKind::OutOfMemory.into()));
-        assert!(!exhausted(&io::ErrorKind::NotFound.into()));
-    }
+    /// Any that the system has.
+    const CODE: i32 = 1;
 
     #[test]
     fn keepalive_without_an_idle_setter_leaves_the_socket_alone() {
@@ -142,10 +102,9 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::Unsupported);
     }
 
-    #[cfg(feature = "socket")]
     #[test]
     fn keepalive_failure_after_enable_keeps_the_option_and_cause() {
-        use crate::sockets::{OptionName, SetupError, Stage, set_option};
+        use crate::socket::{OptionName, SetupError, Stage, set_option};
         let socket = Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
         let result = Keepalive::new(Duration::ZERO).apply_with(true, |_| {
             #[expect(
@@ -153,7 +112,7 @@ mod tests {
                 reason = "simulate socket2 enabling probes before idle fails"
             )]
             socket.set_keepalive(true)?;
-            Err(io::Error::from_raw_os_error(EXHAUSTED[0]))
+            Err(io::Error::from_raw_os_error(CODE))
         });
         let error = set_option(OptionName::Keepalive, result).unwrap_err();
         let setup = error
@@ -162,7 +121,7 @@ mod tests {
             .downcast_ref::<SetupError>()
             .unwrap();
         assert_eq!(setup.stage, Stage::Set(OptionName::Keepalive));
-        assert_eq!(setup.cause.raw_os_error(), Some(EXHAUSTED[0]));
+        assert_eq!(setup.cause.raw_os_error(), Some(CODE));
         assert!(socket.keepalive().unwrap());
     }
 

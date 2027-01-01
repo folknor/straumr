@@ -1,24 +1,53 @@
 //! Wait budgets and platform bounds. Unit rounding stays in the OS adapters.
+//!
+//! Each is declared and explained here alone. Those that others may know are exported from here by
+//! the module they belong to.
 use std::time::Duration;
+
+/// How many addresses a lookup may give, counted before duplicates go. No consumer may act on a
+/// partial result.
 #[cfg(feature = "dns")]
 pub const MAX_ADDRESSES: usize = 64;
-pub(crate) const SAMPLE: Duration = Duration::from_millis(100);
+
+/// How often a wait that nothing may wake looks for a reason to end, such as room in a socket that
+/// the system tells nobody of.
+pub const SAMPLE: Duration = Duration::from_millis(100);
+
+/// How long a client waits for an answer once it can send nothing any more. The peer can have
+/// said why, in a refusal or a goodbye that is still on its way. But the failure is known
+/// by then, and a caller that has turned all its times off is to hear of it too.
+///
+/// HTTP can renew this allowance once the answer has started. WebSocket
+/// opening counts from the failed write, capped by its opening deadline.
+/// An open WebSocket starts on the first receive needing input. Neither
+/// WebSocket wait renews. The protocol decides when it can still use an answer.
 #[cfg(feature = "stream")]
-pub(crate) const LAST_ANSWER_TIME: Duration = Duration::from_secs(1);
+pub const LAST_ANSWER_TIME: Duration = Duration::from_secs(1);
+
+/// How long to wait after the system has refused the thread that keeps the time.
 pub(crate) const THREAD_RETRY: Duration = Duration::from_millis(100);
+/// How long a poll waits by itself while there is no thread to do it.
 pub(crate) const FALLBACK_POLL: Duration = Duration::from_millis(1);
+/// [`Pacing::SOCKET`](crate::stream::transport::Pacing::SOCKET).
 #[cfg(feature = "stream")]
 pub(crate) const PACE: Duration = Duration::from_millis(10);
+/// [`Pacing::LAYERED`](crate::stream::transport::Pacing::LAYERED).
 #[cfg(feature = "stream")]
 pub(crate) const LAYERED_PACE: Duration = Duration::from_millis(1);
+/// [`Budget::LIMIT`](crate::stream::Budget::LIMIT).
 #[cfg(feature = "stream")]
 pub(crate) const ATTEMPTS: usize = 64;
+
+/// Idle time before the system probes the peer of a TCP connection, unless the application says
+/// otherwise.
 #[cfg(feature = "tcp")]
-pub(crate) const DEFAULT_TCP_KEEPALIVE: Duration = Duration::from_secs(60);
+pub const DEFAULT_TCP_KEEPALIVE: Duration = Duration::from_secs(60);
 
 /// Two consecutive immediate readiness misses trigger a pause.
 #[cfg(feature = "stream")]
 pub(crate) const MISSES: u8 = 2;
+/// The longest wait at a time. Shutting a socket down ends no wait for it on
+/// Windows, so whoever waits there has to look up now and then.
 #[cfg(feature = "socket")]
 pub(crate) const WAIT_STEP: Duration = if cfg!(windows) {
     SAMPLE
@@ -28,6 +57,10 @@ pub(crate) const WAIT_STEP: Duration = if cfg!(windows) {
 /// Bound what Winsock can accept before the next deadline check.
 #[cfg(feature = "socket")]
 pub(crate) const SEND_SLICE: usize = if cfg!(windows) { 1 << 16 } else { usize::MAX };
+/// How often an interrupted read of a Unix socket on async-io is made again at once. After that it
+/// is left to the next poll, so that timers have their turn.
+#[cfg(all(unix, feature = "async-io-socket"))]
+pub(crate) const READS: usize = 16;
 /// Apply the Linux ceiling on all platforms.
 #[cfg(feature = "tcp")]
 pub(crate) const KEEPALIVE_MAX: Duration = Duration::from_secs(32_767);
@@ -42,7 +75,8 @@ pub(crate) mod process {
     use super::Duration;
     use std::num::NonZeroU32;
     use straumr_base::time::Backoff;
-    pub(crate) const LIVE_POLL_MAX: Duration = Duration::from_millis(50);
+    /// The longest pause between two looks at a child that somebody waits for.
+    pub const LIVE_POLL_MAX: Duration = Duration::from_millis(50);
     #[derive(Clone, Copy)]
     pub(crate) struct Policy {
         pub(crate) first: Duration,
@@ -80,7 +114,7 @@ fn settings_sampling() {
     );
     #[cfg(feature = "socket")]
     assert_eq!(
-        crate::sockets::first(&[0; 65537]).len(),
+        crate::socket::first(&[0; 65537]).len(),
         if cfg!(windows) { 65536 } else { 65537 }
     );
 }

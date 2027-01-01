@@ -2,7 +2,7 @@
 
 use std::{fmt, io};
 
-use straumr_host::ProcessStopOp;
+use straumr_host::process::ProcessStopOp;
 
 use super::{Capture, Collection, ProcessReport, Termination};
 use crate::cause::IoCause;
@@ -42,7 +42,7 @@ pub struct PipeFailure {
     pub operation: PipeOp,
     /// What the system, or a caller's own reader or writer, said. A timeout of the connection
     /// itself has ended that, and is a `ConnectionAborted` with the original as its source: it is
-    /// no limit of the session. [`straumr_host::ended_by`] finds it.
+    /// no limit of the session. [`straumr_host::stream::ended_by`] finds it.
     pub source: LocalFault,
 }
 

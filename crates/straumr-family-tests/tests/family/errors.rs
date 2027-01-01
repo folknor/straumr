@@ -99,14 +99,14 @@ fn debugs(make: &dyn Fn() -> io::Error) -> Vec<(&'static str, String)> {
     let errors: Vec<(&str, Box<dyn StdError + Send + Sync>)> = vec![
         (
             "time",
-            Box::new(straumr_host::over(io::Error::new(
+            Box::new(straumr_host::stream::over(io::Error::new(
                 io::ErrorKind::TimedOut,
                 make(),
             ))),
         ),
         (
             "setup",
-            straumr_host::sockets::Stage::Nonblocking
+            straumr_host::socket::Stage::Nonblocking
                 .check::<()>(Err(make()))
                 .unwrap_err()
                 .into_inner()
@@ -114,9 +114,7 @@ fn debugs(make: &dyn Fn() -> io::Error) -> Vec<(&'static str, String)> {
         ),
         (
             "handoff",
-            Box::new(straumr_host::HandoffError::<std::net::TcpStream>::Restore(
-                make(),
-            )),
+            Box::new(straumr_host::socket::HandoffError::<std::net::TcpStream>::Restore(make())),
         ),
         #[cfg(unix)]
         (
@@ -242,14 +240,14 @@ fn no_debug_asks_a_foreign_error_and_every_one_shows_our_own() {
         &foreign,
         &|| io::Error::other(foreign()),
         &|| io::Error::other(Arc::new(foreign())),
-        &|| io::Error::other(straumr_host::over(foreign())),
+        &|| io::Error::other(straumr_host::stream::over(foreign())),
     ];
     for make in layers {
         for (name, shown) in debugs(make) {
             assert!(shown.contains("NotFound"), "{name}: {shown}");
         }
     }
-    let wrapped = || straumr_host::over(io::Error::new(io::ErrorKind::TimedOut, foreign()));
+    let wrapped = || straumr_host::stream::over(io::Error::new(io::ErrorKind::TimedOut, foreign()));
     for (name, shown) in debugs(&wrapped) {
         assert!(shown.contains("NotFound"), "{name}: {shown}");
     }
@@ -263,7 +261,7 @@ fn no_debug_asks_a_foreign_error_and_every_one_shows_our_own() {
     type Make = fn() -> io::Error;
     let ours: [(&str, Make); 7] = [
         ("Over", || {
-            straumr_host::over(io::ErrorKind::TimedOut.into())
+            straumr_host::stream::over(io::ErrorKind::TimedOut.into())
         }),
         ("InvalidDns", || {
             io::Error::other(straumr_pki::ReferenceNameError::InvalidDns)
@@ -317,7 +315,7 @@ fn a_long_chain_of_our_own_errors_is_cut_off() {
         straumr_proxy::LookupError::SystemRead(Arc::new(error))
     });
     let mixed = (0..100).fold(io::Error::other(TlsError::BadRecordMac), |error, _| {
-        io::Error::other(ws::Error::from(straumr_host::over(io::Error::new(
+        io::Error::other(ws::Error::from(straumr_host::stream::over(io::Error::new(
             io::ErrorKind::TimedOut,
             DialError::Unreachable(error),
         ))))
@@ -560,7 +558,7 @@ fn a_printed_chain_has_every_cause() {
     assert_eq!(printer.to_string(), text);
 
     // The payload of an `io::Error` is no link of its own.
-    let ended = straumr_host::over(io::Error::new(io::ErrorKind::TimedOut, "silence"));
+    let ended = straumr_host::stream::over(io::Error::new(io::ErrorKind::TimedOut, "silence"));
     let text = straumr_base::WithCauses(&ended).to_string();
     assert_eq!(text.matches("silence").count(), 1, "{text}");
 

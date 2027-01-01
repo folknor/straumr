@@ -5,8 +5,8 @@
 //!
 //! What the HTTP engines go by is in `straumr-http-core`: its `Limits` and `h2::conn::Config`
 //! have defaults and ranges. How often a wait looks for a reason to end, and how long a socket
-//! is left alone that says it is ready and is not, are `SAMPLE` and `PACE` of
-//! `straumr_host::sockets`, and [`MAX_WAIT`] is how far ahead a timer is armed.
+//! is left alone that says it is ready and is not, are `SAMPLE` and
+//! `Pacing::SOCKET` of straumr-host, and [`MAX_WAIT`] is how far ahead a timer is armed.
 //!
 //! Two values that are equal here have nothing to do with each other unless one is made from
 //! the other.
@@ -120,7 +120,10 @@ pub(crate) const PROBE_READS: usize = 16;
 pub(crate) const DISCARD_BLOCK: usize = 4096;
 /// The least that a wait takes which comes to nothing, or a thread would spin. Here a wait can
 /// also be over early because a stream of the application waits in shorter steps than it may.
-pub(crate) const PAUSE: Duration = straumr_host::Pacing::LAYERED.length();
+pub(crate) const PAUSE: Duration = straumr_host::stream::transport::Pacing::LAYERED.length();
+/// How soon a socket is looked at again that says it is ready and is not.
+#[cfg(feature = "web")]
+pub(crate) const PACE: Duration = straumr_host::stream::transport::Pacing::SOCKET.length();
 /// How often the bytes that wake an accept loop are read in a row. Churn cannot delay accepting
 /// or servicing connections for longer.
 pub(crate) const WAKE_READS: usize = 64;

@@ -1,6 +1,6 @@
 //! What a blocking read does once output was lost, for a caller that ends its wait.
 use super::*;
-use straumr_host::{AfterRead, after_read, read_past_loss, read_until_loss};
+use straumr_host::stream::{AfterRead, after_read, read_past_loss, read_until_loss};
 
 const LOST: Option<ErrorKind> = Some(ErrorKind::BrokenPipe);
 

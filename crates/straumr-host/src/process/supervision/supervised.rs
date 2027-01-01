@@ -1,7 +1,7 @@
 //! A single owner from spawn through handoff, including setup failures.
 use super::observation::{Probe, look};
 use super::{Child, DESK, ExitStatus, Kept, Lease, ProcessOwner, Reaper, Stopped, io};
-use crate::ProcessId;
+use crate::process::ProcessId;
 use std::sync::Arc;
 
 /// A terminal observation. An ordinary wait failure ends observation but still

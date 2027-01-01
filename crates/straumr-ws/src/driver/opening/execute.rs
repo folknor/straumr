@@ -40,7 +40,7 @@ impl<P: Phase> Session<Opening<P>> {
                     }
                     Ok(ReadFeedback::Pending) => return Progress::Wait,
                     Ok(ReadFeedback::Yielded) => {
-                        straumr_host::put_off();
+                        straumr_host::stream::put_off();
                         return Progress::Wait;
                     }
                     Ok(_) => return Progress::More,
@@ -89,7 +89,7 @@ pub(crate) async fn drive_polled<P: Phase, S: port::Stream>(
 ) -> P::Done {
     let mut alarm = deadline.alarm();
     std::future::poll_fn(|cx| {
-        let mut budget = straumr_host::Budget::default();
+        let mut budget = straumr_host::stream::Budget::default();
         // Register this task once per deadline in a poll. Immediate progress
         // only needs a clock check. Polling a sleep again signals a wait to
         // clocks that advance when every task is idle.
@@ -109,7 +109,7 @@ pub(crate) async fn drive_polled<P: Phase, S: port::Stream>(
                 Err(done) => return std::task::Poll::Ready(done),
             };
             if !budget.spend() {
-                return straumr_host::come_again(cx);
+                return straumr_host::stream::come_again(cx);
             }
             let mut port = port::Polled {
                 stream: &mut stream,

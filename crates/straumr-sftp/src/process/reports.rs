@@ -57,7 +57,7 @@ impl Report {
         let source = &self.failure.source;
         let kind = source
             .as_io()
-            .and_then(straumr_host::ended_by)
+            .and_then(straumr_host::stream::ended_by)
             .map_or_else(|| source.kind(), std::io::Error::kind);
         straumr_diagnostics::report!(crate::telemetry::Event::SftpPipeFailed {
             session: self.session,

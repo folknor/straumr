@@ -243,7 +243,7 @@ async fn timed<T>(
     // of immediately ready operations before the outer timer runs again.
     let (_, d) = life.until(Wait(d, budget))?;
     // Retry inside the original wait.
-    let work = poll_fn(|cx| straumr_host::poll_again(task(cx), cx));
+    let work = poll_fn(|cx| straumr_host::stream::poll_again(task(cx), cx));
     let result = within(life.limits().clock(), d, work).await;
     // A supplied stream cannot be shut by this server. Keep its head failure.
     if matches!(budget, Budget::Head | Budget::Idle)
@@ -730,7 +730,7 @@ pub use listener::{Listener, Listeners};
 pub use opening::{Opened, Opening};
 mod stream;
 #[cfg(unix)]
-pub use straumr_host::UnixStream;
+pub use straumr_host::socket::tokio::UnixStream;
 pub use stream::Stream;
 use stream::{Below, hides};
 

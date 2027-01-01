@@ -49,7 +49,7 @@ features = ["observer"]
 name = "library-feature-blocking"
 resolve = "alone"
 when = "off"
-packages = ["straumr-dial", "straumr-http"]
+packages = ["straumr-dial", "straumr-host", "straumr-http"]
 no_default_features = true
 features = ["blocking"]
 
@@ -94,12 +94,28 @@ no_default_features = true
 features = ["webpki-roots"]
 
 [[lint_sweep]]
+name = "library-feature-async-io-socket"
+resolve = "alone"
+when = "off"
+packages = ["straumr-host"]
+no_default_features = true
+features = ["async-io-socket"]
+
+[[lint_sweep]]
 name = "library-feature-dns"
 resolve = "alone"
 when = "off"
 packages = ["straumr-host"]
 no_default_features = true
 features = ["dns"]
+
+[[lint_sweep]]
+name = "library-feature-failure"
+resolve = "alone"
+when = "off"
+packages = ["straumr-host"]
+no_default_features = true
+features = ["failure"]
 
 [[lint_sweep]]
 name = "library-feature-process"

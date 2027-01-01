@@ -1,5 +1,13 @@
 //! Drive one exchange using the scopes of the forwarding stream.
-use super::*;
+use super::{
+    bounds::{self, Mark},
+    suspension::{Kind, scoped},
+    transport::{Pacing, Vain},
+    verdict::{nothing, transport},
+};
+use std::io::{self, ErrorKind};
+use straumr_base::time::Deadline;
+
 /// What came of one step of an [`exchange`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step<T> {
@@ -19,39 +27,21 @@ pub enum Exchanged<T> {
     /// As the step said.
     Done(T),
     /// The time of the read has passed and the last look found no input, or nobody may
-    /// wait here: because of a [`without_waiting`] around this, or because the
-    /// transport does not say how, see [`TransportWaits::no_input`]. The error is the `WouldBlock`
-    /// of that read, and [`Operation::cut`] knows it if a bound was the first to end.
+    /// wait here: because of a [`without_waiting`](super::without_waiting) around this, or because the
+    /// transport does not say how, see [`TransportWaits::no_input`](super::transport::TransportWaits::no_input). The error is the `WouldBlock`
+    /// of that read, and [`Operation::cut`](super::Operation::cut) knows it if a bound was the first to end.
     NotNow(io::Error),
     /// The error is not from a transport that can do this. No step was made.
     Unable,
     /// A whole turn was interrupted, or the last look and its retry were
     /// inconclusive. Resume on a later turn.
     Deferred,
-    /// The wait itself failed, for good: this is [concluded](crate::conclude).
+    /// The wait itself failed, for good: this is [concluded](crate::stream::conclude).
     Failed(io::Error),
 }
 
 pub(super) fn expired_bound() -> Option<Mark> {
-    let mut index = 0;
-    loop {
-        let (bound, mark) = BOUNDS
-            .try_with(|all| {
-                let all = all.borrow();
-                all.get(index)
-                    .map(|active| (active.bound.clone(), active.call))
-            })
-            .ok()??;
-        if let Some(bound) = bound
-            && bound.cutoff.expired()
-        {
-            return Some(Mark {
-                call: mark,
-                saved: None,
-            });
-        }
-        index += 1;
-    }
+    bounds::find(|bound, call| bound.cutoff.expired().then_some(Mark { call, saved: None }))
 }
 
 /// Goes on in both directions at once, with the transport that found no room and
@@ -59,7 +49,7 @@ pub(super) fn expired_bound() -> Option<Mark> {
 /// middle of a message: a read that simply went on would not notice when there is room,
 /// and the peer may say nothing until it has the rest.
 ///
-/// Each `step` is made as in [`without_waiting`]. It offers some output, unless it is told
+/// Each `step` is made as in [`without_waiting`](super::without_waiting). It offers some output, unless it is told
 /// that this is the last look, and then reads. If both directions are blocked, this waits
 /// between the steps, where no stream above the transport is in the way, until there may be
 /// input or room. That lasts until the first of the ends that the reads of the transport
@@ -76,7 +66,7 @@ pub(super) fn expired_bound() -> Option<Mark> {
 /// # #[cfg(feature = "socket")]
 /// # fn main() -> std::io::Result<()> {
 /// use std::{io::{self, Read, Write}, net::{TcpListener, TcpStream}, time::Duration};
-/// use straumr_host::{Exchanged, Step, TimedSocket, exchange};
+/// use straumr_host::{stream::{Exchanged, Step, exchange}, socket::TimedSocket};
 ///
 /// let listener = TcpListener::bind("127.0.0.1:0")?;
 /// let mut socket = TimedSocket::new(TcpStream::connect(listener.local_addr()?)?)?;
@@ -121,10 +111,10 @@ pub(super) fn exchange_measured<T>(
     };
     let mut last = false;
     let mut retried = false;
-    let mut interruptions = crate::Budget::default();
+    let mut interruptions = crate::stream::Budget::default();
     let mut outer = None;
     let mut observed = None;
-    let mut vain = Vain::new(PACE);
+    let mut vain = Vain::new(Pacing::SOCKET.length());
     loop {
         let Some((made, silence)) = scoped(waits, Kind::Exchange(None), || step(last)) else {
             return Exchanged::Unable;
@@ -147,7 +137,7 @@ pub(super) fn exchange_measured<T>(
             }
             Step::Again | Step::Interrupted if last => retried = true,
             Step::Again => {
-                interruptions = crate::Budget::default();
+                interruptions = crate::stream::Budget::default();
                 vain.moved();
             }
             Step::Interrupted => {
@@ -159,7 +149,7 @@ pub(super) fn exchange_measured<T>(
             Step::Blocked if !found => return Exchanged::NotNow(nothing(None)),
             Step::Blocked => {
                 // Both directions have said something, so the row of interruptions is over.
-                interruptions = crate::Budget::default();
+                interruptions = crate::stream::Budget::default();
                 let left = || {
                     watch
                         .as_ref()
@@ -174,7 +164,7 @@ pub(super) fn exchange_measured<T>(
                         continue;
                     }
                     if vain.failed() {
-                        watch.pause(length.capped(PACE));
+                        watch.pause(length.capped(Pacing::SOCKET.length()));
                         // What came meanwhile is found by a step, and not waited for.
                         last = left().is_zero();
                         continue;
@@ -190,8 +180,10 @@ pub(super) fn exchange_measured<T>(
                             vain.waited(ready, took.max(real.expect("one measure")));
                         }
                         // It has waited all the same. The end of the first read bounds this.
-                        Err(error) if error.kind() == ErrorKind::Interrupted => {}
-                        Err(error) => return Exchanged::Failed(crate::conclude(error)),
+                        Err(error) if error.kind() == ErrorKind::Interrupted => {
+                            straumr_base::panics::discard(error);
+                        }
+                        Err(error) => return Exchanged::Failed(crate::stream::conclude(error)),
                     }
                 }
             }

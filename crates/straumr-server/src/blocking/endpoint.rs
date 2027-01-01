@@ -5,6 +5,8 @@
 //! Windows leaves a socket unusable once one of them ran out. Nor would a
 //! flag per call, since macOS ignores `MSG_DONTWAIT` in a send.
 use super::{Duration, Shutdown, Stream, TcpStream, io};
+#[cfg(feature = "web")]
+pub(crate) use crate::tuning::PACE;
 use crate::{ListenerTransport, ListensOn, Peer};
 use rustix::event::{PollFd, PollFlags};
 #[cfg(unix)]
@@ -17,15 +19,13 @@ use std::{
     },
     task::{Wake, Waker},
 };
-#[cfg(feature = "web")]
-pub(crate) use straumr_host::sockets::PACE;
 #[cfg(any(feature = "tls", feature = "web"))]
-pub(crate) use straumr_host::sockets::SAMPLE;
-pub(crate) use straumr_host::sockets::{READABLE, at_once, first, timespec, wait};
+pub(crate) use straumr_host::SAMPLE;
+pub(crate) use straumr_host::socket::{READABLE, at_once, first, timespec, wait};
 
 /// Do `op` on a non-blocking socket, and once more after a [`wait`] if it has
 /// to. [`WouldBlock`](io::ErrorKind::WouldBlock) can come back early too.
-fn once_ready<S: straumr_host::Socket, T>(
+fn once_ready<S: straumr_host::socket::Socket, T>(
     socket: &S,
     flags: PollFlags,
     limit: Duration,
@@ -43,7 +43,7 @@ fn once_ready<S: straumr_host::Socket, T>(
     }
 }
 
-pub(crate) fn read<S: straumr_host::Socket>(
+pub(crate) fn read<S: straumr_host::socket::Socket>(
     socket: &S,
     buf: &mut [u8],
     limit: Duration,
@@ -51,7 +51,7 @@ pub(crate) fn read<S: straumr_host::Socket>(
     once_ready(socket, READABLE, limit, || socket.read(buf))
 }
 
-pub(crate) fn write<S: straumr_host::Socket>(
+pub(crate) fn write<S: straumr_host::socket::Socket>(
     socket: &S,
     data: &[u8],
     limit: Duration,
@@ -74,7 +74,7 @@ pub(crate) fn has_left(socket: &impl rustix::fd::AsFd) -> bool {
     let mut fds = [PollFd::new(socket, PollFlags::OUT)];
     // real-time: it waits for nothing.
     match rustix::event::poll(&mut fds, Some(&timespec(Duration::ZERO))) {
-        Ok(ready) => ready != 0 && !straumr_host::sockets::no_room_yet(fds[0].revents()),
+        Ok(ready) => ready != 0 && !straumr_host::socket::no_room_yet(fds[0].revents()),
         Err(_) => false,
     }
 }
@@ -96,7 +96,7 @@ fn unsent(socket: &impl rustix::fd::AsFd) -> Option<std::ffi::c_int> {
 fn linger(socket: &socket2::SockRef<'_>, time: Option<Duration>) -> io::Result<()> {
     #[expect(clippy::disallowed_methods, reason = "a refusal is dealt with here")]
     let set = socket.set_linger(time);
-    straumr_host::sockets::set_option(straumr_host::sockets::OptionName::Linger, set).map(drop)
+    straumr_host::socket::set_option(straumr_host::socket::OptionName::Linger, set).map(drop)
 }
 
 /// A connected socket for [`serve_connection`](super::serve_connection), here
@@ -106,11 +106,11 @@ fn linger(socket: &socket2::SockRef<'_>, time: Option<Duration>) -> io::Result<(
 /// over already. Keep SO_RCVLOWAT at one and never wrap a duplicate that
 /// could be handed back to blocking code while this wrapper is live. Shutting a clone down ends whatever the driver waits for.
 #[derive(Debug)]
-pub struct Socket<S = TcpStream>(straumr_host::Prepared<S>);
+pub struct Socket<S = TcpStream>(straumr_host::socket::Prepared<S>);
 
-impl<S: straumr_host::Socket> Socket<S> {
+impl<S: straumr_host::socket::Socket> Socket<S> {
     pub fn new(socket: S) -> io::Result<Self> {
-        straumr_host::Prepared::new(socket).map(Self)
+        straumr_host::socket::Prepared::new(socket).map(Self)
     }
     pub fn get_ref(&self) -> &S {
         self.0.get_ref()
@@ -126,7 +126,7 @@ impl<S: straumr_host::Socket> Socket<S> {
     }
 }
 
-impl<S: straumr_host::Socket> Stream for Socket<S> {
+impl<S: straumr_host::socket::Socket> Stream for Socket<S> {
     fn read_within(
         &mut self,
         buf: &mut [u8],
@@ -196,13 +196,13 @@ fn interrupt(
     how: Option<Shutdown>,
     mut shutdown: impl FnMut(Shutdown) -> io::Result<()>,
 ) -> io::Result<bool> {
-    let mut finish = |side| straumr_host::WriteEnd::finish(|| shutdown(side));
+    let mut finish = |side| straumr_host::stream::WriteEnd::finish(|| shutdown(side));
     match how {
         None => Ok(false),
         Some(Shutdown::Both) => {
             match finish(Shutdown::Both) {
-                Ok(straumr_host::WriteEnd::Sent) => {}
-                Ok(straumr_host::WriteEnd::Disconnected(_)) => {
+                Ok(straumr_host::stream::WriteEnd::Sent) => {}
+                Ok(straumr_host::stream::WriteEnd::Disconnected(_)) => {
                     finish(Shutdown::Write)?;
                 }
                 Err(first) => {
@@ -320,7 +320,7 @@ impl Endpoint {
         }
     }
     /// How long to wait for room at a time where nobody may be told that there will
-    /// be none, see [`room_step`](straumr_host::sockets::room_step). For a TCP socket
+    /// be none, see [`room_step`](straumr_host::socket::room_step). For a TCP socket
     /// the poller needs no such look: whoever of this server ends one tells it.
     #[cfg(feature = "web")]
     pub(crate) fn room_look(&self) -> straumr_base::time::Timeout {
@@ -328,7 +328,7 @@ impl Endpoint {
             Self::Tcp(..) => straumr_base::time::Timeout::Off,
             #[cfg(unix)]
             Self::Unix(socket) => {
-                straumr_base::time::Timeout::After(straumr_host::sockets::room_step(&**socket))
+                straumr_base::time::Timeout::After(straumr_host::socket::room_step(&**socket))
             }
         }
     }
@@ -336,7 +336,7 @@ impl Endpoint {
     pub(crate) fn wait_for_room(&self, limit: Duration) -> io::Result<bool> {
         self.wait(PollFlags::OUT, limit)
     }
-    /// See [`wait`](straumr_host::sockets::wait), also for how early it can come back.
+    /// See [`wait`](straumr_host::socket::wait), also for how early it can come back.
     #[cfg(any(feature = "tls", feature = "web"))]
     pub(crate) fn wait(&self, flags: PollFlags, limit: Duration) -> io::Result<bool> {
         each!(self, s => wait(s, flags, limit))
@@ -383,7 +383,7 @@ impl Endpoint {
 impl crate::admission::AcceptedSocket for Endpoint {
     fn no_linger(&self) -> io::Result<()> {
         match self {
-            Self::Tcp(socket, _) => straumr_host::sockets::no_linger(&**socket),
+            Self::Tcp(socket, _) => straumr_host::socket::no_linger(&**socket),
             #[cfg(unix)]
             Self::Unix(_) => Ok(()),
         }

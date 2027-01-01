@@ -1,4 +1,4 @@
-use crate::waits::Mark;
+use super::bounds::Mark;
 use std::{
     error::Error,
     fmt,
@@ -151,7 +151,7 @@ pub fn after_write(error: &io::Error) -> AfterWrite {
 /// the original as its source, since no time has run out. Any other error is returned as it is.
 ///
 /// ```
-/// use straumr_host::{AfterRead, after_read, conclude, deferred, ended_by};
+/// use straumr_host::stream::{AfterRead, after_read, conclude, deferred, ended_by};
 ///
 /// let error = conclude(deferred());
 /// assert!(matches!(after_read(&error), AfterRead::Final));
@@ -244,12 +244,12 @@ pub fn terminal_timeout(kind: ErrorKind) -> Option<ErrorKind> {
 /// ```
 /// use std::{error::Error, io};
 ///
-/// let over = straumr_host::over(io::ErrorKind::TimedOut.into());
+/// let over = straumr_host::stream::over(io::ErrorKind::TimedOut.into());
 /// assert_eq!(over.kind(), io::ErrorKind::ConnectionAborted);
 /// let original = over.source().unwrap().downcast_ref::<io::Error>();
 /// assert_eq!(original.unwrap().kind(), io::ErrorKind::TimedOut);
 ///
-/// let reset = straumr_host::over(io::ErrorKind::ConnectionReset.into());
+/// let reset = straumr_host::stream::over(io::ErrorKind::ConnectionReset.into());
 /// assert_eq!(reset.kind(), io::ErrorKind::ConnectionReset);
 /// ```
 #[must_use]
@@ -266,9 +266,9 @@ pub fn over(error: io::Error) -> io::Error {
 /// ```
 /// use std::io::{Error, ErrorKind};
 ///
-/// let over = straumr_host::over(ErrorKind::TimedOut.into());
-/// assert_eq!(straumr_host::ended_by(&over).unwrap().kind(), ErrorKind::TimedOut);
-/// assert!(straumr_host::ended_by(&Error::other(over)).is_none(), "not further down");
+/// let over = straumr_host::stream::over(ErrorKind::TimedOut.into());
+/// assert_eq!(straumr_host::stream::ended_by(&over).unwrap().kind(), ErrorKind::TimedOut);
+/// assert!(straumr_host::stream::ended_by(&Error::other(over)).is_none(), "not further down");
 /// ```
 #[must_use]
 pub fn ended_by(error: &io::Error) -> Option<&io::Error> {
@@ -281,12 +281,12 @@ pub fn ended_by(error: &io::Error) -> Option<&io::Error> {
 /// also if every call is interrupted. Any other result is returned as it is.
 ///
 /// This `Pending` does not say that there was nothing. Whoever concludes something from that,
-/// such as that the peer is silent, polls through [`ask`](crate::ask), which tells the two apart.
+/// such as that the peer is silent, polls through [`ask`](crate::stream::ask), which tells the two apart.
 pub fn poll_again<T>(result: Poll<io::Result<T>>, cx: &Context<'_>) -> Poll<io::Result<T>> {
     match result {
         Poll::Ready(Err(error)) if error.kind() == ErrorKind::Interrupted => {
             straumr_base::panics::discard(error);
-            crate::come_again(cx)
+            crate::stream::come_again(cx)
         }
         other => other,
     }
@@ -346,7 +346,7 @@ pub(crate) fn nothing(mark: Option<Mark>) -> io::Error {
     }
 }
 
-/// The payload of [`news_of_loss`](crate::news_of_loss).
+/// The payload of [`news_of_loss`](crate::stream::news_of_loss).
 #[derive(Debug)]
 pub(crate) struct News(Option<Mark>);
 
@@ -390,7 +390,7 @@ impl straumr_base::QuotesNobody for Deferred {}
 /// turn. Using `Other` prevents automatic retries by `read_exact` and friends.
 ///
 /// ```
-/// use straumr_host::{AfterRead, AfterWrite, after_read, after_write, deferred};
+/// use straumr_host::stream::{AfterRead, AfterWrite, after_read, after_write, deferred};
 /// assert!(matches!(after_read(&deferred()), AfterRead::Deferred));
 /// assert!(matches!(after_write(&deferred()), AfterWrite::Deferred));
 /// assert!(matches!(after_read(&std::io::ErrorKind::Other.into()), AfterRead::Final));
@@ -424,15 +424,15 @@ impl straumr_base::QuotesNobody for Recalled {}
 ///
 /// Unlike a timeout it says nothing about the peer: there may be input that nobody has looked
 /// for. So a driver that judges the silence of its peer must not take it for that. It returns to
-/// its caller at once, out of an [`exchange`](crate::exchange) too, whose step is then
-/// [`Done`](crate::Step::Done). A transport may say it once only, so whoever swallows it takes
+/// its caller at once, out of an [`exchange`](crate::stream::exchange) too, whose step is then
+/// [`Done`](crate::stream::Step::Done). A transport may say it once only, so whoever swallows it takes
 /// the news from the application.
 ///
 /// ```
 /// use std::io::ErrorKind;
-/// use straumr_host::{AfterRead, after_read};
+/// use straumr_host::stream::{AfterRead, after_read};
 ///
-/// let error = straumr_host::recalled();
+/// let error = straumr_host::stream::recalled();
 /// assert_eq!(error.kind(), ErrorKind::TimedOut);
 /// assert!(matches!(after_read(&error), AfterRead::Recalled));
 /// assert!(matches!(after_read(&ErrorKind::TimedOut.into()), AfterRead::NotReady));
@@ -458,16 +458,16 @@ pub(crate) fn transport(error: &io::Error) -> Option<&Arc<()>> {
     Some(waits)
 }
 
-/// For a blocking stream that has [said](crate::say_loss) a loss and would now wait for input: what to
-/// return in place of that, if the caller reads only [until a loss](crate::read_until_loss). It is a
+/// For a blocking stream that has [said](crate::stream::say_loss) a loss and would now wait for input: what to
+/// return in place of that, if the caller reads only [until a loss](crate::stream::read_until_loss). It is a
 /// [`WouldBlock`](io::ErrorKind::WouldBlock) that [`after_read`] knows as [`AfterRead::NewsOfLoss`], so every layer in
 /// between hands it on, and the read can be made again. What was read is never given up for it.
 ///
-/// A transport that has waited gives [`TransportWaits::news_of_loss`](crate::TransportWaits::news_of_loss),
+/// A transport that has waited gives [`TransportWaits::news_of_loss`](crate::stream::transport::TransportWaits::news_of_loss),
 /// so that the timeout of the read goes on.
 #[must_use]
 pub fn news_of_loss() -> Option<io::Error> {
-    crate::loss::is_news().then(|| news(None))
+    super::loss::is_news().then(|| news(None))
 }
 
 #[cfg(test)]
@@ -509,7 +509,7 @@ mod tests {
 
     fn every_mark() -> [(io::Error, AfterRead, AfterWrite); 9] {
         use {AfterRead as R, AfterWrite as W};
-        let no_room = || crate::TransportWaits::default().no_room();
+        let no_room = || crate::stream::transport::TransportWaits::default().no_room();
         [
             (
                 ErrorKind::Interrupted.into(),
@@ -603,16 +603,16 @@ mod tests {
         impl std::error::Error for Interrupted {}
         impl Drop for Interrupted {
             fn drop(&mut self) {
-                crate::say_loss(|| ErrorKind::BrokenPipe.into());
+                crate::stream::say_loss(|| ErrorKind::BrokenPipe.into());
                 panic!("interrupted error dropped");
             }
         }
         let mut cx = Context::from_waker(Waker::noop());
-        let (asked, loss) = crate::ask_past_loss(&mut cx, |cx| {
+        let (asked, loss) = crate::stream::ask_past_loss(&mut cx, |cx| {
             let error = io::Error::new(ErrorKind::Interrupted, Interrupted);
             poll_again::<()>(Poll::Ready(Err(error)), cx)
         });
-        assert!(matches!(asked, crate::Asked::PutOff));
+        assert!(matches!(asked, crate::stream::Asked::PutOff));
         assert!(loss.is_none());
     }
 

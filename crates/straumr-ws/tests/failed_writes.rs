@@ -43,7 +43,7 @@ struct Broken<'a> {
     reads: Arc<AtomicUsize>,
 }
 
-impl straumr_host::BoundedIo for Broken<'_> {
+impl straumr_host::stream::BoundedIo for Broken<'_> {
     fn bounded(&self) -> bool {
         false
     }

@@ -109,7 +109,7 @@ pub(crate) fn look(clock: &dyn Clock) -> straumr_base::time::Remaining {
     if straumr_base::time::keeps_system_time(clock) {
         straumr_base::time::Remaining::Unlimited
     } else {
-        straumr_base::time::Remaining::For(straumr_host::sockets::SAMPLE)
+        straumr_base::time::Remaining::For(straumr_host::SAMPLE)
     }
 }
 

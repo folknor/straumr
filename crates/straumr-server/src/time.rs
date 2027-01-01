@@ -225,9 +225,9 @@ pub(crate) fn retry_in_steps<T>(
 pub(crate) fn for_application(halt: Halt) -> io::Error {
     match halt {
         Halt::Over(reason) => io::Error::new(io::ErrorKind::ConnectionAborted, reason),
-        Halt::CalledBack => straumr_host::recalled(),
+        Halt::CalledBack => straumr_host::stream::recalled(),
         Halt::Budget(_) => expired(),
-        Halt::Lost(error) => straumr_host::over(error),
+        Halt::Lost(error) => straumr_host::stream::over(error),
     }
 }
 
@@ -307,8 +307,8 @@ mod tests {
         );
         let recalled = for_application(Halt::CalledBack);
         assert!(matches!(
-            straumr_host::after_read(&recalled),
-            straumr_host::AfterRead::Recalled
+            straumr_host::stream::after_read(&recalled),
+            straumr_host::stream::AfterRead::Recalled
         ));
         let over = for_application(Cancelled::ConnectionDeadline.into());
         assert_eq!(over.kind(), io::ErrorKind::ConnectionAborted);

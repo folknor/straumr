@@ -3,7 +3,7 @@
 use super::{IoOperation, OutputOp, ReadFeedback};
 use crate::InterruptionCause;
 use std::io;
-use straumr_host::{AfterRead, AfterWrite, Operation, after_read, after_write, conclude};
+use straumr_host::stream::{AfterRead, AfterWrite, Operation, after_read, after_write, conclude};
 
 /// Whether the closing handshake has already delivered both Closes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,7 +23,10 @@ impl HandBack {
         Self(error, InterruptionCause::Timeout)
     }
     pub(crate) fn deferred() -> Self {
-        Self(straumr_host::deferred(), InterruptionCause::Deferred)
+        Self(
+            straumr_host::stream::deferred(),
+            InterruptionCause::Deferred,
+        )
     }
 }
 
@@ -143,10 +146,10 @@ impl ReadFeedback {
 }
 
 impl Goodbye {
-    pub(crate) fn confirmation(self) -> straumr_host::Confirmation {
+    pub(crate) fn confirmation(self) -> straumr_host::stream::Confirmation {
         match self {
-            Self::Exchanged => straumr_host::Confirmation::Probe,
-            Self::Required => straumr_host::Confirmation::Wait,
+            Self::Exchanged => straumr_host::stream::Confirmation::Probe,
+            Self::Required => straumr_host::stream::Confirmation::Wait,
         }
     }
 }

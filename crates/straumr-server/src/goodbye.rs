@@ -5,7 +5,7 @@ use crate::{Phase, TransportConfig, failure::Failed, life::Life, time::Deadline}
 use std::io;
 use std::time::Duration;
 
-pub(crate) use straumr_host::WriteEnd;
+pub(crate) use straumr_host::stream::WriteEnd;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Purpose {

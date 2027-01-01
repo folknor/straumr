@@ -20,16 +20,17 @@ use crate::telemetry::Event;
 use straumr_base::time::Cutoff;
 use straumr_base::wipe::Zeroizing;
 use straumr_diagnostics::report;
-use straumr_host::{
-    ProcessOwner,
-    process::{Cancellation, End, ReaperRefused, cancellation},
-};
+use straumr_host::process::{Cancellation, End, ProcessOwner, ReaperRefused, cancellation};
 
 use crate::model::ProxyHelperQuery;
 use straumr_base::{Capacity, Lease};
 static HELPERS: Capacity = Capacity::new(helper::READERS);
 
-pub(super) type Ended = (Zeroizing<Vec<u8>>, ExitStatus, straumr_host::ProcessId);
+pub(super) type Ended = (
+    Zeroizing<Vec<u8>>,
+    ExitStatus,
+    straumr_host::process::ProcessId,
+);
 pub(super) type Output = Result<Option<Ended>, Failure>;
 
 #[cfg(any(feature = "pac", not(target_os = "macos")))]

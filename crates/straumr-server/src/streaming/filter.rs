@@ -153,7 +153,7 @@ impl Chain {
         owed.check(more)
     }
     fn fail(&mut self, kind: io::ErrorKind) {
-        self.failed = Some(straumr_host::lasting(kind));
+        self.failed = Some(straumr_host::stream::lasting(kind));
     }
     /// What a call that fails has put into `out` goes nowhere.
     fn guard(

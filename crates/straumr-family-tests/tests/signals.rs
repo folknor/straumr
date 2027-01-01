@@ -17,7 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 use straumr_base::time::Deadline;
-use straumr_host::TimedSocket;
+use straumr_host::socket::TimedSocket;
 use straumr_pki::RootCertStore;
 use straumr_server::tls::Acceptor;
 use straumr_test_support::{Peer, eventually, patience};

@@ -34,57 +34,13 @@ pub(crate) use polled::*;
 mod polled {
     use super::*;
     use std::task::{Context, Poll};
-    use straumr_host::{Asked, ask, ask_past_loss};
+    use straumr_host::stream::{Asked, ask, ask_past_loss};
 
     pub(crate) trait Stream {
         fn read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>>;
         fn write(&mut self, cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>>;
         fn flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>>;
         fn end(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>>;
-    }
-
-    /// A buffered stream can repeat an earlier write error on flush after
-    /// shutdown reports NotConnected. Never restart shutdown between attempts.
-    #[derive(Clone, Copy, Default)]
-    pub(crate) struct OutputEnd(straumr_host::OutputEnd);
-
-    impl OutputEnd {
-        /// None requests the fallback flush immediately. Once both Closes
-        /// are through, check for a ready error but do not wait for a peer
-        /// that has already left. Report the result through [`crate::driver::Attempts::ended`].
-        pub(crate) fn poll(
-            &mut self,
-            cx: &mut std::task::Context<'_>,
-            confirmation: straumr_host::Confirmation,
-            stream: &mut impl Stream,
-        ) -> Option<Poll<io::Result<()>>> {
-            // A dialled stream maps Interrupted to a yield. It has yet to
-            // check for a stored error, even after both Closes.
-            use straumr_host::{Confirmation, OutputEnd as End};
-            if let End::Complete(delivery) = self.0 {
-                return Some(Poll::Ready(delivery.reported()));
-            }
-            match ask(cx, |cx| {
-                if self.0 == End::Flush {
-                    stream.flush(cx)
-                } else {
-                    stream.end(cx)
-                }
-            }) {
-                Asked::Ready(result) => match self.0.advance(result) {
-                    Ok(()) => match self.0 {
-                        End::Complete(delivery) => Some(Poll::Ready(delivery.reported())),
-                        End::Flush | End::Shutdown => None,
-                    },
-                    Err(error) => Some(Poll::Ready(Err(error))),
-                },
-                Asked::Nothing if self.0 == End::Flush && confirmation == Confirmation::Probe => {
-                    Some(Poll::Ready(Err(io::ErrorKind::NotConnected.into())))
-                }
-                Asked::Nothing => Some(Poll::Pending),
-                Asked::PutOff => Some(Poll::Ready(Err(io::ErrorKind::Interrupted.into()))),
-            }
-        }
     }
 
     pub(crate) struct Polled<'a, 'b, S> {

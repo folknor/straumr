@@ -35,7 +35,7 @@ use ::tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use ::tokio::process::{ChildStdin, ChildStdout};
 use straumr_base::time::{Alarm, Deadline};
 pub use straumr_host::TokioClock;
-use straumr_host::poll_again;
+use straumr_host::stream::poll_again;
 
 use super::{Launch, Program, connect_expired};
 use crate::api::{shared_debug, shared_methods};
@@ -217,7 +217,7 @@ impl Pipes {
                     if !session.output().is_empty() {
                         // Neither a ready writer nor a pending local source has
                         // promised to wake us for the rest of this output.
-                        return straumr_host::come_again(cx);
+                        return straumr_host::stream::come_again(cx);
                     }
                 }
                 // Replies to earlier requests may still come, and then the end

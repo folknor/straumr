@@ -42,7 +42,7 @@ fn main() -> Result<()> {
     }
 }
 
-fn blocking_echo<S: straumr_host::BoundedIo>(mut ws: blocking::WebSocket<S>) {
+fn blocking_echo<S: straumr_host::stream::BoundedIo>(mut ws: blocking::WebSocket<S>) {
     while let Ok(message) = ws.read() {
         if message.is_data() && ws.send(&message).is_err() {
             break;

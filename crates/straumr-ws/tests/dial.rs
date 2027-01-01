@@ -36,7 +36,7 @@ fn serve(f: impl Fn(Peer) + Send + Sync + 'static) -> Server {
 }
 
 fn disconnected(e: &io::Error) -> bool {
-    straumr_host::departed(e)
+    straumr_host::failure::departed(e)
 }
 
 /// Once the answer is out, a client may leave without reading the rest.
@@ -613,8 +613,8 @@ fn test_a_dialled_stream_says_whose_tls_it_runs() {
     ] {
         let dialer = Dialer::new().with_connector(Arc::new(straumr_dial::Direct(policy.clone())));
         let (mut ws, _) = blocking::dial(&url, &request(), &dialer).unwrap();
-        assert_eq!(ws.get_mut().tls_peer(), peer);
-        assert_eq!(ws.get_mut().handshake().is_some(), peer.is_some());
+        assert_eq!(ws.get_ref().get_ref().tls_peer(), peer);
+        assert_eq!(ws.get_ref().get_ref().handshake().is_some(), peer.is_some());
         assert!(Error::Closed.tls().is_none());
         ws.shutdown().unwrap();
     }

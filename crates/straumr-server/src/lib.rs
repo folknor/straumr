@@ -382,8 +382,8 @@ pub struct TcpOptions {
 impl Default for TcpOptions {
     fn default() -> Self {
         Self {
-            keepalive: if straumr_host::tcp::Keepalive::SUPPORTS_IDLE {
-                Timeout::After(straumr_host::tcp::DEFAULT_TCP_KEEPALIVE)
+            keepalive: if straumr_host::socket::Keepalive::SUPPORTS_IDLE {
+                Timeout::After(straumr_host::socket::DEFAULT_TCP_KEEPALIVE)
             } else {
                 Timeout::Off
             },
@@ -402,7 +402,7 @@ impl TcpOptions {
     /// Rounded keepalive idle time. Off leaves the socket setting unchanged.
     #[must_use]
     pub fn effective_keepalive(self) -> Timeout {
-        use straumr_host::tcp::Keepalive;
+        use straumr_host::socket::Keepalive;
         match Keepalive::new(self.keepalive) {
             Keepalive::Inherit => Timeout::Off,
             Keepalive::Set(idle) => Timeout::After(idle.duration()),
@@ -430,7 +430,7 @@ impl TcpOptions {
     ///
     /// A connection that is over takes no option on macOS. There it goes on without them.
     fn apply(self, socket: &socket2::SockRef<'_>, write_timeout: Timeout) -> std::io::Result<()> {
-        use straumr_host::sockets::{OptionName, set_option};
+        use straumr_host::socket::{OptionName, set_option};
         #[expect(
             clippy::disallowed_methods,
             reason = "`apply` knows what a refusal means"
@@ -438,7 +438,7 @@ impl TcpOptions {
         set_option(OptionName::NoDelay, socket.set_tcp_nodelay(true))?;
         set_option(
             OptionName::Keepalive,
-            straumr_host::tcp::Keepalive::new(self.keepalive).apply(socket),
+            straumr_host::socket::Keepalive::new(self.keepalive).apply(socket),
         )?;
         self.apply_write(socket, write_timeout)
     }
@@ -446,7 +446,7 @@ impl TcpOptions {
     fn apply_write(self, socket: &socket2::Socket, write_timeout: Timeout) -> std::io::Result<()> {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
-            use straumr_host::sockets::{OptionName, set_option};
+            use straumr_host::socket::{OptionName, set_option};
             let bound = match self.effective_user_timeout(write_timeout) {
                 UserTimeout::Set(bound) => Some(bound),
                 UserTimeout::Clear => None,

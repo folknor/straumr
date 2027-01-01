@@ -336,7 +336,7 @@ impl AsyncRead for Line {
             return Poll::Ready(Err(io::ErrorKind::Interrupted.into()));
         }
         if matches!(self.then, Then::Loses | Then::LosesAndRefuses) {
-            straumr_host::say_loss(|| io::ErrorKind::BrokenPipe.into());
+            straumr_host::stream::say_loss(|| io::ErrorKind::BrokenPipe.into());
         }
         match self.then {
             Then::Refuses | Then::BreaksAndRefuses | Then::LosesAndRefuses => {
@@ -362,7 +362,7 @@ impl AsyncRead for Line {
                 self.seen.waits(cx);
                 if self.then == Then::BreaksInFlush || self.then == Then::Loses && self.impatient {
                     // Nothing comes in the time that is left for an answer.
-                    self.clock.advance(straumr_host::LAST_ANSWER_TIME);
+                    self.clock.advance(straumr_host::stream::LAST_ANSWER_TIME);
                 }
                 return Poll::Pending;
             }
@@ -685,7 +685,7 @@ fn the_end_of_an_open_connection_is_its_users_business() {
 #[test]
 fn a_supplied_stream_rejects_impossible_byte_counts() {
     struct Excess;
-    impl straumr_host::BoundedIo for Excess {
+    impl straumr_host::stream::BoundedIo for Excess {
         fn bounded(&self) -> bool {
             false
         }

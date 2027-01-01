@@ -60,7 +60,7 @@ fn a_goodbye_to_a_client_that_has_left_is_no_failure() {
         assert!(ended.is_none() && told == 0, "{ended:?}");
     }
     // Anything else has failed as before.
-    let late = || straumr_host::over(io::ErrorKind::TimedOut.into());
+    let late = || straumr_host::stream::over(io::ErrorKind::TimedOut.into());
     let denied = || io::ErrorKind::PermissionDenied.into();
     let others: [(&dyn Fn() -> io::Error, crate::FailureCause); 2] = [
         (&late, crate::FailureCause::Timeout),

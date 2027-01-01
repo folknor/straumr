@@ -214,7 +214,7 @@ impl AsyncRead for Eager {
             s = self.0.lock().unwrap();
         }
         if s.lost {
-            straumr_host::say_loss(|| io::ErrorKind::WriteZero.into());
+            straumr_host::stream::say_loss(|| io::ErrorKind::WriteZero.into());
         }
         if s.fail_read {
             return Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()));
@@ -410,7 +410,7 @@ async fn test_async_read_that_says_it_was_put_off_is_no_silence() {
             buf: &mut ReadBuf<'_>,
         ) -> Poll<io::Result<()>> {
             if self.1.load(Ordering::SeqCst) {
-                straumr_host::put_off();
+                straumr_host::stream::put_off();
                 return pin!(tokio::task::yield_now()).poll(cx).map(Ok);
             }
             Pin::new(&mut self.0).poll_read(cx, buf)

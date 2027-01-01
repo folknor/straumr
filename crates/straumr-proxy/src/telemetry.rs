@@ -84,7 +84,7 @@ straumr_diagnostics::events! {Event {
     /// A program that knows proxy settings said that it failed, and that was taken for
     /// having nothing to say. What comes after it decides, which can be to go direct.
     ProxyHelperFailed {
-        pid: straumr_host::ProcessId,
+        pid: straumr_host::process::ProcessId,
         helper: HelperInvocation,
         /// The exit code. `nmcli` ends with 8 if NetworkManager does not run.
         code: i32,

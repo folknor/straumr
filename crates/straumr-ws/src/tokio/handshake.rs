@@ -263,5 +263,5 @@ async fn test_opening_shares_one_turn_across_write_flush_and_read() {
                 .is_pending()
         );
     }
-    assert_eq!(stream.0, straumr_host::Budget::LIMIT);
+    assert_eq!(stream.0, straumr_host::stream::Budget::LIMIT);
 }

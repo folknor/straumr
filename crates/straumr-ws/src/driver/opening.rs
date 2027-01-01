@@ -8,7 +8,7 @@ use crate::{
 };
 use std::{convert::Infallible, io, time::Duration};
 use straumr_base::time::{Deadline, Reading};
-use straumr_host::LAST_ANSWER_TIME;
+use straumr_host::stream::LAST_ANSWER_TIME;
 use straumr_http_core::RefusalDrain;
 
 mod execute;
@@ -165,7 +165,7 @@ impl Client {
                 .earlier(Deadline::after(now, LAST_ANSWER_TIME))
                 .unwrap_or(Deadline::At(now)),
             op,
-            error: straumr_host::conclude(error),
+            error: straumr_host::stream::conclude(error),
         };
     }
     fn failure(&mut self, now: Reading, whole: Deadline) -> AnswerError {

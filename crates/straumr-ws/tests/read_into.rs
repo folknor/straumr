@@ -14,7 +14,7 @@ static GLOBAL: Counting = Counting;
 
 /// Reads the peer's frames; what this end writes goes nowhere.
 struct Wire(Cursor<Vec<u8>>);
-impl straumr_host::BoundedIo for Wire {
+impl straumr_host::stream::BoundedIo for Wire {
     fn bounded(&self) -> bool {
         false
     }

@@ -469,7 +469,7 @@ fn too_many_addresses_are_no_wrong_setting() {
 #[test]
 fn an_ended_stream_has_the_kind_of_its_layer() {
     use crate::model::ProxyRouteFailure as Cause;
-    let ended = straumr_host::over(io::ErrorKind::TimedOut.into());
+    let ended = straumr_host::stream::over(io::ErrorKind::TimedOut.into());
     assert_eq!(ended.kind(), io::ErrorKind::ConnectionAborted);
     let error = H::Io(ended);
     assert_eq!(error.io_kind(), io::ErrorKind::ConnectionAborted);

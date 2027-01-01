@@ -1,11 +1,20 @@
-use super::*;
+use super::{
+    bounds::Own,
+    transport::{Opportunity, Pacing, TransportWaits, Until, Vain, Watch, Way},
+    *,
+};
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
+    io::{self, ErrorKind},
     panic::{self, AssertUnwindSafe},
     rc::Rc,
-    sync::Mutex,
+    sync::{Arc, Mutex},
+    thread,
+    time::Duration,
 };
-use straumr_base::time::{Reading, Sleep, TimeBase, TimeSource, Timeout};
+use straumr_base::time::{Clock, Cutoff, Deadline, Reading, Sleep, TimeBase, TimeSource, Timeout};
+
+const PACE: Duration = Pacing::SOCKET.length();
 
 #[test]
 fn scopes_nest_and_end_also_with_a_panic() {
@@ -404,8 +413,8 @@ fn bound(left: Duration) -> Bound {
     let begun = start_time();
     Bound {
         cutoff: Cutoff::after(other(move || begun), left),
-        write: crate::WritePolicy::FinalAttempt,
-        transport: crate::TransportTimeout::Keep,
+        write: crate::stream::WritePolicy::FinalAttempt,
+        transport: crate::stream::TransportTimeout::Keep,
     }
 }
 
@@ -417,14 +426,14 @@ fn bounded(end: Reading, clock: &Arc<dyn Clock>, last_look: bool, alone: bool) -
             Deadline::At(clock.base().reading(end.on(end.base()).unwrap())),
         ),
         write: if last_look {
-            crate::WritePolicy::FinalAttempt
+            crate::stream::WritePolicy::FinalAttempt
         } else {
-            crate::WritePolicy::HardStop
+            crate::stream::WritePolicy::HardStop
         },
         transport: if alone {
-            crate::TransportTimeout::Ignore
+            crate::stream::TransportTimeout::Ignore
         } else {
-            crate::TransportTimeout::Keep
+            crate::stream::TransportTimeout::Keep
         },
     }
 }
@@ -672,19 +681,19 @@ fn a_bound_without_an_end_has_no_mark() {
             asked(start, move || start),
             Deadline::At(start + PACE * length),
         ),
-        write: crate::WritePolicy::FinalAttempt,
-        transport: crate::TransportTimeout::Keep,
+        write: crate::stream::WritePolicy::FinalAttempt,
+        transport: crate::stream::TransportTimeout::Keep,
     };
     let never = |alone| Bound {
         cutoff: Cutoff::from_engine(
             other(|| panic!("there is nothing to ask it for")),
             Deadline::Never,
         ),
-        write: crate::WritePolicy::HardStop,
+        write: crate::stream::WritePolicy::HardStop,
         transport: if alone {
-            crate::TransportTimeout::Ignore
+            crate::stream::TransportTimeout::Ignore
         } else {
-            crate::TransportTimeout::Keep
+            crate::stream::TransportTimeout::Keep
         },
     };
     let until = || waits.until(Way::Read, own, &asked(start, move || start));
@@ -1041,4 +1050,208 @@ fn opportunity_rejects_a_deadline_from_another_timeline() {
         Opportunity::at(now, Deadline::At(other), Deadline::Never, false),
         None
     );
+}
+
+/// A logger with a socket of its own waits as long as that says, and leaves what was kept for the
+/// call around it.
+#[test]
+fn work_apart_has_no_part_in_the_call_around_it() {
+    let start = start_time();
+    let [stream, logger] = [3, 7].map(|n| Timed {
+        waits: TransportWaits::default(),
+        now: Rc::new(Cell::new(start)),
+        own: PACE * n,
+    });
+    let clock = asked(start, move || start);
+    let mut read = Operation::default();
+    let cut = read.within(Some(bound(PACE)), || stream.read()).unwrap();
+    assert!(read.resume(&cut));
+    let (aside, error) = read
+        .within(Some(bound(PACE)), || {
+            let aside = apart(|| {
+                // It does not go on with what a call of this transport has left either.
+                let late = Deadline::At(start + PACE * 9);
+                let until = stream.waits.until(Way::Read, late, &clock);
+                assert!(until.end() == late && !until.bounded());
+                let panicked = panic::catch_unwind(AssertUnwindSafe(|| {
+                    apart(|| panic::resume_unwind(Box::new(())))
+                }));
+                assert!(panicked.is_err());
+                logger.read()
+            });
+            (aside, stream.read())
+        })
+        .unwrap();
+    assert_eq!(logger.now.get(), start + logger.own);
+    assert!(read.cut(&aside).is_none());
+    assert!(read.resume(&error));
+    let error = read.within(None, || stream.read()).unwrap();
+    assert!(!read.resume(&error));
+    assert_eq!(stream.now.get(), start + stream.own);
+}
+
+/// Whoever waits is the innermost one on its own side of `apart`. The one around it neither forbids
+/// that nor takes its silence, also if they end together.
+#[test]
+fn an_exchange_apart_from_another_waits_for_itself() {
+    let (waits, start) = (TransportWaits::default(), start_time());
+    let error = waits.no_room();
+    let inner = |own: Option<&mut Operation>| {
+        let fake = Fake::default();
+        let clock = asked(start, move || start);
+        // Of its own, or of the bound.
+        let end = match &own {
+            None => at(start, 2),
+            Some(_) => Deadline::Never,
+        };
+        let silent = || {
+            let until = waits.until(Way::Read, end, &clock);
+            waits.no_input(&until, || {
+                Box::new(FakeWatch(start, Rc::clone(&fake.seconds), None))
+            });
+        };
+        let ended = apart(|| {
+            assert!(!waits.suspended());
+            let all = || {
+                exchange(&error, |_| {
+                    silent();
+                    Step::<()>::Blocked
+                })
+            };
+            match own {
+                Some(operation) => operation
+                    .within(Some(bound(Duration::from_secs(2))), all)
+                    .unwrap(),
+                None => all(),
+            }
+        });
+        assert_eq!(fake.seconds.get(), 2);
+        let Exchanged::NotNow(error) = ended else {
+            panic!("{ended:?}")
+        };
+        error
+    };
+    without_waiting(&error, || {
+        inner(None);
+        assert!(waits.suspended());
+    })
+    .unwrap();
+
+    // That it has is no mark of the one around it.
+    let (mut around, mut within) = (Operation::default(), Operation::default());
+    let (own, no_room) = around
+        .within(Some(bound(Duration::ZERO)), || {
+            let clock = asked(start, move || start);
+            let until = waits.until(Way::Write, Deadline::Never, &clock);
+            let no_room = waits.no_room_by(&until);
+            let own = without_waiting(&no_room, || inner(Some(&mut within))).unwrap();
+            (own, no_room)
+        })
+        .unwrap();
+    assert!(around.cut(&own).is_none() && within.resume(&own));
+    assert!(around.resume(&no_room));
+
+    let mut steps = 0;
+    let ended = around
+        .within(Some(bound(Duration::from_secs(2))), || {
+            exchange(&error, |_| {
+                steps += 1;
+                let error = inner(Some(&mut within));
+                assert!(within.resume(&error));
+                // A scope that suspends the transport there leaves nothing here either.
+                apart(|| {
+                    without_waiting(&waits.no_room(), || {
+                        Fake::default().silent(&waits, start, 2);
+                    })
+                })
+                .unwrap();
+                Step::<()>::Blocked
+            })
+        })
+        .unwrap();
+    // No read of this one has found nothing, so it knows no wait.
+    let Exchanged::NotNow(error) = ended else {
+        panic!("{ended:?}")
+    };
+    assert!(steps == 1 && around.cut(&error).is_none());
+}
+
+/// Before its first silence an exchange asks the bounds around it, which are not those of whoever
+/// it is apart from.
+#[test]
+fn a_bound_that_is_over_does_not_end_an_exchange_apart() {
+    let waits = TransportWaits::default();
+    let mut looks = 0;
+    let ended = Operation::default()
+        .within(Some(bound(Duration::ZERO)), || {
+            apart(|| {
+                exchange(&waits.no_room(), |last| {
+                    assert!(!last);
+                    looks += 1;
+                    if looks == 3 {
+                        Step::Done(())
+                    } else {
+                        Step::Again
+                    }
+                })
+            })
+        })
+        .unwrap();
+    assert!(matches!(ended, Exchanged::Done(())));
+}
+
+/// A watch is somebody else's. Its drop comes in the middle of an exchange, of which it sees
+/// nothing and which it does not end.
+#[test]
+fn a_watch_that_goes_wrong_as_it_is_dropped_harms_no_exchange() {
+    struct Bad(FakeWatch, Rc<TransportWaits>, Rc<Cell<u32>>);
+    impl Watch for Bad {
+        fn now(&self) -> Reading {
+            self.0.now()
+        }
+        fn pause(&self, length: Duration) {
+            self.0.pause(length);
+        }
+        fn wait(&self, end: Deadline) -> io::Result<bool> {
+            self.0.wait(end)
+        }
+    }
+    impl Drop for Bad {
+        fn drop(&mut self) {
+            let waits = &self.1;
+            let apart = !waits.suspended() && exchange::expired_bound().is_none();
+            let again = exchange(&waits.no_room(), |_| Step::Done(waits.suspended()));
+            if apart && matches!(again, Exchanged::Done(true)) {
+                self.2.set(self.2.get() + 1);
+            }
+            panic!("on purpose");
+        }
+    }
+    let waits = Rc::new(TransportWaits::default());
+    let (start, fake, good) = (start_time(), Fake::default(), Rc::new(Cell::new(0)));
+    let mut made = 0;
+    let ended = Operation::default()
+        .within(Some(bound(Duration::ZERO)), || {
+            exchange(&waits.no_room(), |_| {
+                // Twice in a step: the second one takes the place of the first inside of it.
+                for _ in 0..2 {
+                    let end = at(start, 2);
+                    let until = waits.until(Way::Read, end, &asked(start, move || start));
+                    waits.no_input(&until, || {
+                        made += 1;
+                        Box::new(Bad(
+                            FakeWatch(start, Rc::clone(&fake.seconds), None),
+                            Rc::clone(&waits),
+                            Rc::clone(&good),
+                        ))
+                    });
+                    assert!(waits.suspended());
+                }
+                Step::<()>::Blocked
+            })
+        })
+        .unwrap();
+    assert!(matches!(ended, Exchanged::NotNow(_)), "{ended:?}");
+    assert!(made >= 2);
+    assert_eq!(good.get(), made);
 }

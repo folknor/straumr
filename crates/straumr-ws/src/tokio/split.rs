@@ -496,7 +496,7 @@ impl<S> Access<'_, S> {
             wakers,
             split: shared.is_some(),
             side,
-            budget: straumr_host::Budget::default(),
+            budget: straumr_host::stream::Budget::default(),
             again: false,
             tell_other: false,
         };

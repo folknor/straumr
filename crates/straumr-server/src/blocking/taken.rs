@@ -11,7 +11,7 @@ use rustix::event::PollFlags;
 use std::{io, sync::Arc, thread, time::Duration};
 use straumr_base::time::Clock;
 use straumr_base::time::Timeout;
-use straumr_host::{Attempt as Came, Attempts, Pacing, TransportWaits, Watch};
+use straumr_host::stream::transport::{Attempt as Came, Attempts, Pacing, TransportWaits, Watch};
 
 /// What came of an attempt, or what the socket has to be ready for before the next.
 pub(crate) enum Attempt<T> {
@@ -292,7 +292,7 @@ mod tests {
             ));
         };
         calls();
-        straumr_host::without_waiting(&waits.no_room(), calls).unwrap();
+        straumr_host::stream::without_waiting(&waits.no_room(), calls).unwrap();
     }
 
     #[test]
@@ -311,7 +311,7 @@ mod tests {
                     Timeout::After(Duration::ZERO),
                     || Ok(Deadline::Never),
                     || {
-                        straumr_host::sockets::at_once(|| {
+                        straumr_host::socket::at_once(|| {
                             Err::<Attempt<()>, _>(ErrorKind::Interrupted.into())
                         })
                         .map_err(crate::time::Halt::Lost)
@@ -319,12 +319,12 @@ mod tests {
                 )
                 .unwrap_err();
             assert!(matches!(
-                straumr_host::after_read(&error),
-                straumr_host::AfterRead::Deferred
+                straumr_host::stream::after_read(&error),
+                straumr_host::stream::AfterRead::Deferred
             ));
         };
         read();
-        straumr_host::without_waiting(&waits.no_room(), read).unwrap();
+        straumr_host::stream::without_waiting(&waits.no_room(), read).unwrap();
     }
 
     /// TLS has found out in the attempt that it can send nothing any more, and nothing has come.
@@ -345,7 +345,7 @@ mod tests {
                 Timeout::After(HOUR),
                 || Ok(Deadline::Never),
                 || {
-                    straumr_host::say_loss(|| ErrorKind::BrokenPipe.into());
+                    straumr_host::stream::say_loss(|| ErrorKind::BrokenPipe.into());
                     tries.set(tries.get() + 1);
                     if tries.get() == 3 {
                         clock.advance(HOUR);
@@ -357,16 +357,16 @@ mod tests {
         };
         for suspended in [false, true] {
             tries.set(0);
-            let until_loss = || straumr_host::read_until_loss(read);
+            let until_loss = || straumr_host::stream::read_until_loss(read);
             let (told, lost) = if suspended {
-                straumr_host::without_waiting(&waits.no_room(), until_loss).unwrap()
+                straumr_host::stream::without_waiting(&waits.no_room(), until_loss).unwrap()
             } else {
                 until_loss()
             };
             assert!(
                 matches!(
-                    straumr_host::after_read(&told),
-                    straumr_host::AfterRead::NewsOfLoss
+                    straumr_host::stream::after_read(&told),
+                    straumr_host::stream::AfterRead::NewsOfLoss
                 ),
                 "{suspended}: {told:?}"
             );
@@ -375,7 +375,7 @@ mod tests {
         }
         // From then on it has the whole time of the stream.
         tries.set(0);
-        let (over, _) = straumr_host::read_past_loss(read);
+        let (over, _) = straumr_host::stream::read_past_loss(read);
         assert_eq!(over.kind(), ErrorKind::WouldBlock);
         assert!(tries.get() > 3);
     }
@@ -530,11 +530,11 @@ mod tests {
                     if !exchanged {
                         return read();
                     }
-                    let ended = straumr_host::exchange(&waits.no_room(), |_| {
+                    let ended = straumr_host::stream::exchange(&waits.no_room(), |_| {
                         assert_eq!(read(), ErrorKind::WouldBlock);
-                        straumr_host::Step::<()>::Blocked
+                        straumr_host::stream::Step::<()>::Blocked
                     });
-                    assert!(matches!(ended, straumr_host::Exchanged::NotNow(_)));
+                    assert!(matches!(ended, straumr_host::stream::Exchanged::NotNow(_)));
                     ErrorKind::WouldBlock
                 });
                 // It comes back from its waits and goes on, while the clock stands still.

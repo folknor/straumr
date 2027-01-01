@@ -189,7 +189,7 @@ impl crate::admission::AcceptedSocket for Accepted {
 }
 impl crate::admission::AcceptedSocket for TcpStream {
     fn no_linger(&self) -> io::Result<()> {
-        straumr_host::sockets::no_linger(self)
+        straumr_host::socket::no_linger(self)
     }
 }
 #[cfg(unix)]

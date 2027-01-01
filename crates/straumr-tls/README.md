@@ -42,7 +42,7 @@ anchors needed beyond 2028. See [transition dates and primary sources](https://g
 
 ```rust,no_run
 use straumr_tls::{TlsStream, tls::{ClientConfig, ClientPolicy, Connection, Trust}};
-use straumr_host::TimedSocket;
+use straumr_host::socket::TimedSocket;
 use std::{io::Write, net::TcpStream, time::Duration};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -279,11 +279,11 @@ The keys that this crate takes are those of `straumr-crypto`, which it exports w
 `straumr_tls::straumr_crypto`. There `keys::AnyPrivateKey` reads plaintext and
 PBES2-encrypted PKCS#8 keys (RSA, ECDSA, ML-DSA, X25519), and `keys::AnyPublicKey` reads and
 writes `SubjectPublicKeyInfo`. `straumr_tls::entropy::EntropySource` is the trait for randomness of
-your own. Certificates are in `straumr_tls::straumr_pki::x509`:
+your own. Certificates are in `straumr_tls::straumr_pki`:
 
 - `x509::Certificate` supports DER/PEM parsing (`from_der`,
   `from_pem`) and loopback test pairs.
-- `x509::Issuer` issues certificates, CRLs and OCSP responses, also for an approved
+- `issue::Issuer` issues certificates, CRLs and OCSP responses, also for an approved
   request (`Profile::from_request`).
 - `x509::CertSigner::try_from` takes an `AnyPrivateKey` to issue with.
 

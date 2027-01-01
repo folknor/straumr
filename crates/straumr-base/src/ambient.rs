@@ -10,6 +10,25 @@ struct Listener {
 thread_local! {
     static PUT_OFF: Cell<bool> = const { Cell::new(false) };
     static LOSS: Cell<Option<Listener>> = const { Cell::new(None) };
+    /// How deep this thread is in work that is apart from what surrounds it.
+    static DEPTH: Cell<u32> = const { Cell::new(0) };
+}
+
+/// The work that runs in this thread. What somebody keeps for the length of a call, beside the
+/// marks in here, holds only within the work that it was kept in: compare. It says nothing once
+/// that call has returned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Within(u32);
+
+pub fn within() -> Within {
+    Within(DEPTH.get())
+}
+
+struct Depth(u32);
+impl Drop for Depth {
+    fn drop(&mut self) {
+        DEPTH.set(self.0);
+    }
 }
 
 struct Mark(bool);
@@ -71,8 +90,11 @@ pub fn say_loss(error: impl FnOnce() -> io::Error) {
     }
 }
 
-/// Suspend both marks for unrelated work. Blocking bounds remain active.
+/// Run unrelated work. It hears and leaves no marks, and is not [`within`] what surrounds it.
 pub fn apart<T>(work: impl FnOnce() -> T) -> T {
+    let depth = DEPTH.get();
+    let _depth = Depth(depth);
+    DEPTH.set(depth.checked_add(1).expect("nested without end"));
     let _mark = Mark(PUT_OFF.replace(false));
     let _scope = Restore(replace(None));
     work()
@@ -83,4 +105,21 @@ pub fn apart<T>(work: impl FnOnce() -> T) -> T {
 pub fn foreign<T>(work: impl FnOnce() -> T) -> T {
     crate::nothing_locked();
     apart(work)
+}
+
+#[test]
+fn work_apart_is_within_nothing_else_and_ends_with_a_panic() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    let around = within();
+    apart(|| {
+        let inner = within();
+        assert_ne!(inner, around);
+        // A poll and a read are parts of the work that makes them.
+        assert_eq!(poll(within).0, inner);
+        assert_eq!(listen(true, within).0, inner);
+        let panic = || foreign(|| panic!("on purpose"));
+        assert!(catch_unwind(AssertUnwindSafe(panic)).is_err());
+        assert_eq!(within(), inner);
+    });
+    assert_eq!(within(), around);
 }

@@ -1,7 +1,7 @@
 use std::sync::Mutex;
 use straumr_base::ids::{ClientConnection, ClientPurpose};
 use straumr_diagnostics::{Event, LOG_TARGET, Level, emit, enabled, enabled_for, gather};
-use straumr_host::{ProcessOwner, ProcessStopOp};
+use straumr_host::process::{ProcessOwner, ProcessStopOp};
 use straumr_proxy::model::{ProxyHelperQuery as Query, ProxyPacShortage as Shortage};
 use straumr_server::FailureCause;
 use straumr_server::model::{ServerConnection, ServerPhase, ServerStreak};
@@ -42,7 +42,7 @@ fn each_event_level_can_enable_diagnostics() {
                 query,
                 number: straumr_base::ids::HelperId::next(),
             },
-            pid: straumr_host::ProcessId(1),
+            pid: straumr_host::process::ProcessId(1),
             code,
         })
     };
@@ -116,7 +116,7 @@ fn each_event_level_can_enable_diagnostics() {
                     number: straumr_base::ids::HelperId::next(),
                     name: "gsettings",
                 },
-                pid: straumr_host::ProcessId(7),
+                pid: straumr_host::process::ProcessId(7),
                 count: 1,
             }),
         ),
@@ -124,7 +124,7 @@ fn each_event_level_can_enable_diagnostics() {
             log::Level::Warn,
             Event::new(straumr_host::telemetry::Event::ProcessStopFailed {
                 owner: ProcessOwner::SftpSession(session),
-                pid: straumr_host::ProcessId(7),
+                pid: straumr_host::process::ProcessId(7),
                 op: ProcessStopOp::Kill,
                 kind: std::io::ErrorKind::PermissionDenied,
             }),

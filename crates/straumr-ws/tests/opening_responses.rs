@@ -30,7 +30,7 @@ fn assert_refused(error: Error) {
 #[derive(Debug)]
 struct Scripted(Cursor<Vec<u8>>);
 
-impl straumr_host::BoundedIo for Scripted {
+impl straumr_host::stream::BoundedIo for Scripted {
     fn bounded(&self) -> bool {
         false
     }
@@ -62,7 +62,7 @@ fn protocol_contract_opening_retries_flush_without_replaying_request() {
         overreport: Option<Transfer>,
     }
 
-    impl straumr_host::BoundedIo for Stream {
+    impl straumr_host::stream::BoundedIo for Stream {
         fn bounded(&self) -> bool {
             false
         }
@@ -371,7 +371,7 @@ async fn a_dead_stream_is_not_the_deadline_of_the_opening() {
             panic!("{error:?}")
         };
         assert_eq!(error.kind(), ErrorKind::ConnectionAborted);
-        let timeout = straumr_host::ended_by(&error).unwrap();
+        let timeout = straumr_host::stream::ended_by(&error).unwrap();
         assert_eq!(timeout.kind(), ErrorKind::TimedOut);
     }
 }
@@ -774,7 +774,7 @@ fn client_opening_terminal_results_and_budget() {
 #[cfg(feature = "tokio")]
 #[tokio::test(start_paused = true)]
 async fn failed_opening_write_waits_a_second_for_the_answer() {
-    use straumr_host::LAST_ANSWER_TIME as SECOND;
+    use straumr_host::stream::LAST_ANSWER_TIME as SECOND;
     use tokio::io::{AsyncWriteExt, duplex, join, split};
     use tokio::time::{Duration, Instant};
 
@@ -849,7 +849,7 @@ async fn a_loss_beside_a_read_is_a_failed_write() {
             buf: &mut ReadBuf<'_>,
         ) -> Poll<io::Result<()>> {
             let kind = self.1;
-            straumr_host::say_loss(|| kind.into());
+            straumr_host::stream::say_loss(|| kind.into());
             if self.0.is_empty() {
                 return Poll::Pending;
             }
@@ -873,7 +873,7 @@ async fn a_loss_beside_a_read_is_a_failed_write() {
         }
     }
     let handshake = sample_options();
-    let second = straumr_host::LAST_ANSWER_TIME;
+    let second = straumr_host::stream::LAST_ANSWER_TIME;
     let (reset, aborted) = (ErrorKind::ConnectionReset, ErrorKind::ConnectionAborted);
     for (reply, wait, says, told) in [
         (REFUSAL, std::time::Duration::ZERO, reset, reset),
@@ -920,7 +920,7 @@ async fn an_opening_that_has_ended_both_ways_waits_for_nothing() {
             buf: &mut ReadBuf<'_>,
         ) -> Poll<io::Result<()>> {
             assert!(!self.1, "it is read past its end");
-            straumr_host::say_loss(|| ErrorKind::BrokenPipe.into());
+            straumr_host::stream::say_loss(|| ErrorKind::BrokenPipe.into());
             self.1 = self.0.is_empty();
             buf.put_slice(std::mem::take(&mut self.0));
             Poll::Ready(Ok(()))
@@ -1050,12 +1050,12 @@ async fn failed_opening_write_searches_past_reads_that_say_nothing() {
             }
             self.1 -= 1;
             if usize::MAX - self.1 == 1000 {
-                self.2.advance(straumr_host::LAST_ANSWER_TIME);
+                self.2.advance(straumr_host::stream::LAST_ANSWER_TIME);
             }
             if self.0[self.1 % self.0.len()] {
                 Poll::Ready(Err(ErrorKind::Interrupted.into()))
             } else {
-                straumr_host::come_again(cx)
+                straumr_host::stream::come_again(cx)
             }
         }
     }

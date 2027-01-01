@@ -1,4 +1,4 @@
-use straumr_host::ProcessOwner;
+use straumr_host::process::ProcessOwner;
 #[cfg(test)]
 mod tests {
     use super::ProcessOwner;
@@ -234,7 +234,7 @@ mod tests {
             Event::new(straumr_host::telemetry::Event::ProcessOutlivesKill {
                 refused: None,
                 owner,
-                pid: straumr_host::ProcessId(1),
+                pid: straumr_host::process::ProcessId(1),
                 count: 1,
             })
         };
@@ -251,7 +251,7 @@ mod tests {
             Event::new(straumr_proxy::telemetry::Event::ProxyHelperFailed {
                 exit: helper.query.exit(Some(8)),
                 helper,
-                pid: straumr_host::ProcessId(1),
+                pid: straumr_host::process::ProcessId(1),
                 code: 8,
             })
         };

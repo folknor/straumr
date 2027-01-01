@@ -64,6 +64,10 @@ pub struct Target {
     /// included. A connector that has another one do the work passes it on with the
     /// target.
     pub context: DialContext,
+    /// What the stream will be driven by. For [`Driver::Blocking`] that can be a thread which parks
+    /// between two polls. So the stream has to go on by itself there: nothing that leads to the
+    /// wake of a poll may need the thread that polled, as the tasks of a Tokio runtime can. And a
+    /// `poll_close` that is through has ended the output for good.
     pub driver: Driver,
     /// The time for resolution, every route and both TLS layers together,
     /// with the clock that all of them are judged by.
@@ -75,7 +79,8 @@ pub struct Target {
 pub type Connect<'a> = Pin<Box<dyn Future<Output = ConnectResult<Transport>> + Send + 'a>>;
 /// Establish a ready origin stream. A TLS connector authenticates the URL
 /// host even if the physical address is overridden. Proxy setup, including
-/// any CONNECT negotiation, finishes before returning.
+/// any CONNECT negotiation, finishes before returning. The stream keeps to what [`Duplex`] and
+/// [`Target::driver`] ask of it.
 ///
 /// Whoever wants a connection calls [`Target::connect`], which holds the connector
 /// to the deadline. A connector around another one calls that one's
@@ -95,8 +100,9 @@ pub trait Connector: Send + Sync {
 
     /// Select routing once per request from its origin alone. None permits reuse
     /// across paths. The router sees a path only when the pool cannot reuse a
-    /// remembered connection. Wrappers can preserve identity with [Routed::wrap].
-    fn router(&self, _origin: RouteOrigin<'_>) -> Option<&dyn Router> {
+    /// remembered connection. Wrappers can preserve identity with [Routed::wrap], and what makes
+    /// the answers void with [`RouteSource::with_router`].
+    fn router(&self, _origin: RouteOrigin<'_>) -> Option<RouteSource<'_>> {
         None
     }
 

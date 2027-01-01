@@ -37,7 +37,7 @@ pub enum SettingsProgramFailure {
     /// The profile disappeared between enumeration and a settings query.
     Vanished {
         helper: crate::model::HelperInvocation,
-        pid: straumr_host::ProcessId,
+        pid: straumr_host::process::ProcessId,
         code: i32,
     },
     Spawn(io::Error),
@@ -167,6 +167,8 @@ pub enum NativeSettingsFailure {
     Store(i64),
     /// What it gave cannot be read.
     Unreadable,
+    /// A text could not be copied to or from Core Foundation, most likely for want of memory.
+    CoreFoundationCopy,
     /// The time for the lookup was over.
     Deadline,
     /// That of the thread that read them.
@@ -176,7 +178,7 @@ impl NativeSettingsFailure {
     pub(super) fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Worker(why) => why.source(),
-            Self::Store(_) | Self::Unreadable | Self::Deadline => None,
+            Self::Store(_) | Self::Unreadable | Self::CoreFoundationCopy | Self::Deadline => None,
         }
     }
 
@@ -184,6 +186,7 @@ impl NativeSettingsFailure {
         match self {
             Self::Worker(why) => why.says(),
             Self::Deadline => Says::Time,
+            Self::CoreFoundationCopy => Says::Host,
             Self::Store(_) | Self::Unreadable => Says::Source,
         }
     }
@@ -194,6 +197,7 @@ impl fmt::Debug for NativeSettingsFailure {
             Self::Store(code) => return f.debug_tuple("Store").field(code).finish(),
             Self::Worker(why) => return f.debug_tuple("Worker").field(why).finish(),
             Self::Unreadable => "Unreadable",
+            Self::CoreFoundationCopy => "CoreFoundationCopy",
             Self::Deadline => "Deadline",
         })
     }
@@ -205,6 +209,7 @@ impl fmt::Display for NativeSettingsFailure {
                 return write!(f, "could not be asked for (status {status})");
             }
             Self::Unreadable => "cannot be read",
+            Self::CoreFoundationCopy => "could not be copied to or from Core Foundation",
             Self::Deadline => "were not read within the deadline",
             Self::Worker(why) => return why.fmt(f),
         })

@@ -34,7 +34,7 @@ impl Wire<Pipe> for Lone {
             if *left == 0 {
                 io.script[READ].pop_front();
             }
-            return straumr_host::come_again(cx);
+            return straumr_host::stream::come_again(cx);
         }
         Self::poll(io, cx, 0, |io| Read::read(io, buf))
     }
@@ -656,7 +656,7 @@ fn interruptions_without_end_give_others_a_turn() {
 /// else that is pending meanwhile.
 #[test]
 fn a_read_says_whether_it_found_nothing_or_was_put_off() {
-    use straumr_host::{Asked, ask};
+    use straumr_host::stream::{Asked, ask};
     let (tasks, mut s) = (Tasks::new(), open(TLS13));
     let put_off = |s: &mut TlsStream<Pipe>| {
         let mut cx = Context::from_waker(Waker::noop());
@@ -699,7 +699,7 @@ fn a_read_says_whether_it_found_nothing_or_was_put_off() {
 /// Nor does the end of a peer that said goodbye put anything off, while our answer waits.
 #[test]
 fn an_end_that_waits_for_its_answer_is_not_put_off() {
-    use straumr_host::{Asked, ask};
+    use straumr_host::stream::{Asked, ask};
     let (tasks, mut s) = (Tasks::new(), open(TLS12));
     s.wait_for_answer();
     s.get_mut().peer.close().unwrap();
@@ -774,8 +774,8 @@ fn an_end_waits_for_an_answer_that_is_interrupted() {
     for _ in 0..2 {
         let mut cx = Context::from_waker(Waker::noop());
         // It says nothing about the input, and the reader is woken all the same.
-        let asked = straumr_host::ask(&mut cx, |_| tasks.read(&mut s));
-        assert!(matches!(asked, straumr_host::Asked::Nothing));
+        let asked = straumr_host::stream::ask(&mut cx, |_| tasks.read(&mut s));
+        assert!(matches!(asked, straumr_host::stream::Asked::Nothing));
         assert!(tasks.woken().0);
     }
     assert!(matches!(tasks.read(&mut s), Poll::Ready(Ok(()))));
@@ -1083,11 +1083,11 @@ fn handoff_refuses_pending_and_completed_transport_shutdown() {
 
 #[test]
 fn shutdown_prevents_detaching_parts_or_a_final_alert() {
-    use straumr_host::OutputEnd as TransportEnd;
+    use straumr_host::stream::OutputEnd as TransportEnd;
     for ending in [
         TransportEnd::Shutdown,
         TransportEnd::Flush,
-        TransportEnd::Complete(straumr_host::Delivery::Sent),
+        TransportEnd::Complete(straumr_host::stream::Delivery::Sent),
     ] {
         let mut stream = open(TLS13);
         stream.output = Output::Transport(ending);
@@ -1105,7 +1105,7 @@ fn a_disconnected_transport_is_distinct_even_after_a_successful_flush() {
     for _ in 0..2 {
         assert!(matches!(
             s.attempt_end::<Lone>(&mut cx),
-            Attempt::Done(straumr_host::Delivery::Disconnected)
+            Attempt::Done(straumr_host::stream::Delivery::Disconnected)
         ));
     }
     assert_eq!(s.get_ref().closes, 1);
