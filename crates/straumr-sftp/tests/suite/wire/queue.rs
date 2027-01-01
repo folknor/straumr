@@ -200,3 +200,64 @@ fn the_end_can_be_told_twice_with_a_lost_write_on_output_that_was_not_taken() {
         assert_eq!(queue.session.delivery(ticket), Some(Delivery::MaybeSent));
     }
 }
+
+/// With no result at all from the final write, the boundary is the end of
+/// the offer. A retry after a short write moves it by exactly one byte.
+#[test]
+fn the_write_carrying_the_last_byte_never_returns() {
+    for reaches_end in [false, true] {
+        let mut queue = Queue::new();
+        let (ticket, end) = queue.ask();
+        let (later, _) = queue.ask();
+        queue.offer(end);
+        queue.settle(end - 2);
+        queue.offer(if reaches_end { 2 } else { 1 });
+        queue.end();
+        let expected = if reaches_end {
+            Delivery::MaybeSent
+        } else {
+            Delivery::NotSent
+        };
+        assert_eq!(queue.session.delivery(ticket), Some(expected));
+        assert_eq!(queue.session.delivery(later), Some(Delivery::NotSent));
+    }
+}
+
+/// The first length byte decides even when it sat in a transport buffer
+/// through a retry, or was already handed to the decoder.
+#[test]
+fn an_early_first_byte_cannot_be_made_timely_by_finishing_the_request() {
+    for racing in [false, true] {
+        for buffered in [false, true] {
+            let mut queue = Queue::new();
+            let (ticket, end) = queue.ask();
+            if racing {
+                queue.offer(end);
+            }
+            let first = queue.log.arrival();
+            let reply = status(0, 0);
+            let mut prefix = &reply[..1];
+            if !buffered {
+                queue.session.receive_at(&mut prefix, &first).unwrap();
+            }
+            if racing {
+                queue.settle(end - 1);
+            }
+            let left = queue.waiting.len();
+            queue.offer(left);
+            queue.settle(left);
+            if buffered {
+                queue.session.receive_at(&mut prefix, &first).unwrap();
+            }
+            assert!(prefix.is_empty());
+            assert!(matches!(
+                queue.hear(&reply[1..]),
+                Err(SessionError::Protocol {
+                    violation: Violation::EarlyReply(Op::Remove),
+                    ..
+                })
+            ));
+            assert!(queue.session.take_reply(ticket).unwrap().is_none());
+        }
+    }
+}

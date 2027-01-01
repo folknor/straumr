@@ -245,3 +245,37 @@ mod on_tokio {
         assert_eq!(said, "a day later");
     }
 }
+
+#[cfg(all(straumr_sftp_peer, feature = "tokio"))]
+#[test]
+fn repository_peer_opens_both_drivers() {
+    use crate::common::{quick, version};
+    use straumr_sftp::test_peer;
+    let (_peer, read, write) = super::served::play(|read, write| {
+        super::check_opening(super::read_request(read)?)?;
+        write.write_all(&version(&[]))?;
+        assert!(super::read_request(read)?.is_none());
+        Ok(())
+    });
+    test_peer::blocking(read, write, None, quick())
+        .unwrap()
+        .close()
+        .unwrap();
+
+    crate::common::with_peers(async |peers| {
+        let (client, mut server) = tokio::io::duplex(100);
+        peers.start(async move {
+            super::take_opening_async(&mut server).await?;
+            assert!(super::send_async(&mut server, &version(&[])).await?);
+            assert!(super::read_request_async(&mut server).await?.is_none());
+            Ok(())
+        });
+        let (read, write) = tokio::io::split(client);
+        test_peer::tokio(read, write, quick())
+            .await
+            .unwrap()
+            .close()
+            .await
+            .unwrap();
+    });
+}

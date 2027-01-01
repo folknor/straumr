@@ -4,12 +4,15 @@
 //!
 //! What both drivers promise is tested on both: `hostile`, `upload_mode` and `delivery` against a
 //! server that the test plays, `process` against a child. `on_blocking` and `on_tokio` have what
-//! only one of them can do, `wire` the codec and the session without either, and `interop` and
-//! `openssh` the programs of OpenSSH.
+//! only one of them can do, `wire` the codec and the session without either,
+//! `interop` the filesystem peer over pipes and `openssh` the SSH process.
+//! `diagnostics` listens process-wide in an isolated child.
 
 mod common;
 
 mod delivery;
+#[cfg(feature = "tokio")]
+mod diagnostics;
 mod hostile;
 #[cfg(unix)]
 mod interop;

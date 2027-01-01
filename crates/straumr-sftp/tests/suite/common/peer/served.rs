@@ -319,7 +319,7 @@ impl std::fmt::Debug for Served {
 }
 
 #[cfg(feature = "tokio")]
-mod on_tokio {
+pub(super) mod on_tokio {
     use std::io::{self, Read, Write};
     use std::pin::Pin;
     use std::task::{Context, Poll};
@@ -369,7 +369,7 @@ mod on_tokio {
         (peer, client_read, client_write)
     }
 
-    pub fn connect(
+    pub(super) fn connect(
         read: impl AsyncRead + Send + 'static,
         write: impl AsyncWrite + Send + 'static,
         options: SessionOptions,

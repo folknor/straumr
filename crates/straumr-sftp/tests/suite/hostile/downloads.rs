@@ -1,6 +1,7 @@
 use super::*;
 
 on_both! {
+    a_short_reply_is_delivered_before_the_last_words,
     a_fresh_download_without_fstat_reads_to_eof,
     short_reads_are_completed,
     replies_out_of_order_are_put_in_order,
@@ -344,4 +345,39 @@ fn the_last_deliverable_byte_is_separate_from_the_eof_probe(driver: Driver) {
         .unwrap();
     assert_eq!(got, b"x");
     assert_eq!(checkpoint.offset().get(), u64::MAX);
+}
+
+/// EOF follows a short DATA immediately. Deliver every byte of it and advance
+/// the checkpoint before reporting the missing remainder.
+fn a_short_reply_is_delivered_before_the_last_words(driver: Driver) {
+    let options = SessionOptions {
+        chunk_size: straumr_sftp::ChunkSize::new(4).unwrap(),
+        ..quick()
+    };
+    let mut sftp = scripted(driver, options, |read, write| {
+        write.write_all(&version(&[]))?;
+        for (kind, reply) in [
+            (OPEN, handle(0, b"h")),
+            (FSTAT, attrs(1, 8, 1)),
+            (READ, data(2, b"abcd")),
+            (READ, data(3, b"ef")),
+        ] {
+            assert_eq!(expect_request(read)?.kind, kind);
+            write.write_all(&reply)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let (mut got, mut checkpoint) = (Vec::new(), DownloadCheckpoint::default());
+    let result = sftp.download_with(
+        remote("/a"),
+        &mut got,
+        &DownloadOptions::default(),
+        &mut checkpoint,
+    );
+    assert!(matches!(result, Err(Error::Closed(_))), "{result:?}");
+    assert_eq!(
+        (got.as_slice(), checkpoint.offset().get()),
+        (&b"abcdef"[..], 6)
+    );
 }

@@ -21,6 +21,8 @@ use super::{split, version};
 #[cfg(feature = "tokio")]
 pub use on_tokio::*;
 
+#[cfg(unix)]
+pub mod filesystem;
 mod served;
 mod tests;
 

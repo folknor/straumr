@@ -6,11 +6,6 @@ use std::process::{Command, Stdio};
 
 use super::Scratch;
 
-/// The installed OpenSSH server side. These tests need it.
-pub fn sftp_server() -> Command {
-    straumr_test_base::HostTool::SftpServer.command()
-}
-
 use super::shell::VERSION;
 use super::shell::shell;
 

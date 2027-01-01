@@ -1,7 +1,7 @@
 //! Both drivers of straumr-sftp over a process, on every platform. The crate's
 //! own process tests need a Unix shell or an OpenSSH server, so they say nothing
 //! about Windows, where each driver watches stderr in a way of its own. The
-//! process is `src/bin/sftp_peer.rs`, which a published crate could not carry.
+//! process is `src/bin/sftp_peer/main.rs`, which a published crate could not carry.
 
 use std::io::{Read, Write};
 use std::net::TcpListener;

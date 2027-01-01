@@ -1,7 +1,3 @@
-#[cfg(unix)]
-#[path = "suite/common/shell.rs"]
-mod shell;
-
 use std::io::{self, ErrorKind};
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -306,7 +302,7 @@ fn run_both_drivers_report_session_and_pipe_events() {
             ..SessionOptions::default()
         };
         // Takes the opening message, answers it, and outlives its input.
-        let stays = || shell::process("exec sleep 20", std::path::Path::new("."));
+        let stays = || crate::common::process("exec sleep 20", std::path::Path::new("."));
         // The process was killed for it, and all that is told has the number of the session.
         let check = |session| {
             let events = events();

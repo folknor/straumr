@@ -173,5 +173,4 @@ fn heir(callback: Callback) {
 }
 
 #[cfg(test)]
-#[path = "sftp_peer/tests.rs"]
 mod tests;

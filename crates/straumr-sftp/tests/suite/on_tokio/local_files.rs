@@ -1,6 +1,6 @@
 use super::server::connect;
 use super::*;
-use crate::common::{Scratch, sftp_server};
+use crate::common::{Peer, Scratch, filesystem};
 use std::fs;
 use straumr_sftp::tokio::local_file_at_rest;
 use straumr_sftp::{DownloadCheckpoint, DownloadOptions, UploadCheckpoint};
@@ -10,7 +10,7 @@ use straumr_test_wait::{WhenWoken, patience, when_woken, woken_within};
 fn named_transfer_preflight_precedes_io() {
     run(async {
         let scratch = Scratch::new();
-        let mut sftp = connect().await;
+        let (_peer, mut sftp) = connect().await;
         let remote = scratch.remote("remote");
         let mut checkpoint = UploadCheckpoint::resume(
             scratch.remote("other"),
@@ -56,7 +56,7 @@ fn named_transfer_preflight_precedes_io() {
 fn local_files_resume_and_preserve_unopened_destination() {
     run(async {
         let scratch = Scratch::new();
-        let mut sftp = connect().await;
+        let (_peer, mut sftp) = connect().await;
         let remote = scratch.remote("remote");
         let source = scratch.path("source");
         let target = scratch.path("target");
@@ -165,10 +165,10 @@ fn drain(runtime: &tokio::runtime::Runtime) {
 const HOUR: Duration = Duration::from_secs(3600);
 
 /// A session for `stuck`.
-async fn on_hand(clock: &Arc<HandClock>) -> Sftp {
-    let mut sftp = Sftp::from_command(sftp_server(), on(clock)).await.unwrap();
+async fn on_hand(clock: &Arc<HandClock>) -> (Peer, Sftp) {
+    let (peer, mut sftp) = filesystem::asynchronous(on(clock)).await;
     sftp.set_deadline(HOUR);
-    sftp
+    (peer, sftp)
 }
 
 /// Poll `future` until it waits for something local that it got to after `ready`
@@ -220,7 +220,7 @@ fn a_write_of_a_call_given_up_does_not_land_in_the_next_one() {
         let mut hold = None;
         first.block_on(async {
             let clock = HandClock::new();
-            let mut sftp = on_hand(&clock).await;
+            let (_peer, mut sftp) = on_hand(&clock).await;
             let options = DownloadOptions::default();
             let mut checkpoint = DownloadCheckpoint::default();
             let download = sftp.download_file(&remote, &local, &options, &mut checkpoint);
@@ -241,9 +241,8 @@ fn a_write_of_a_call_given_up_does_not_land_in_the_next_one() {
         run(async {
             let mut checkpoint = DownloadCheckpoint::default();
             let options = DownloadOptions::default();
-            connect()
-                .await
-                .download_file(&remote, &local, &options, &mut checkpoint)
+            let (_peer, mut sftp) = connect().await;
+            sftp.download_file(&remote, &local, &options, &mut checkpoint)
                 .await
                 .unwrap();
         });
@@ -260,9 +259,8 @@ fn a_download_given_up_does_not_make_its_file_later() {
         let (remote, local) = (dir.remote("remote"), common::local(dir.path("local")));
         fs::write(dir.path("remote"), "content").unwrap();
         let runtime = with_blocking_threads(1);
-        // Process launch also needs the blocking thread. Occupy it only for the file step.
         let clock = HandClock::new();
-        let mut sftp = runtime.block_on(on_hand(&clock));
+        let (_peer, mut sftp) = runtime.block_on(on_hand(&clock));
         let hold = occupy(&runtime);
         runtime.block_on(async {
             let options = DownloadOptions::default();
@@ -284,14 +282,9 @@ fn named_transfers_refuse_a_fifo_without_a_peer() {
     let dir = Scratch::new();
     let path = dir.path("fifo");
     fs::write(dir.path("remote"), "content").unwrap();
-    let made = straumr_test_base::HostTool::Mkfifo
-        .command()
-        .arg(&path)
-        .status()
-        .unwrap();
-    assert!(made.success());
+    straumr_test_base::program::fifo(&path);
     run(async {
-        let mut sftp = connect().await;
+        let (_peer, mut sftp) = connect().await;
         let upload = sftp
             .upload_file(
                 &common::local(&path),
@@ -323,12 +316,12 @@ fn a_step_without_a_thread_is_not_waited_for() {
     fs::write(dir.path("remote"), "content").unwrap();
     let runtime = with_blocking_threads(1);
     let clock = HandClock::new();
-    let mut sftp = runtime.block_on(on_hand(&clock));
+    let (_peer, mut sftp) = runtime.block_on(on_hand(&clock));
     let (go, wait) = std::sync::mpsc::channel();
     let (from, to) = (remote.clone(), path.clone());
     let blocking = runtime.spawn_blocking(move || {
         wait.recv().unwrap();
-        let mut sftp = straumr_sftp::Sftp::from_command(sftp_server(), quick()).unwrap();
+        let (_peer, mut sftp) = filesystem::blocking(quick());
         let options = DownloadOptions::default();
         sftp.download_file(from, &to, &options, &mut DownloadCheckpoint::default())
             .unwrap()
@@ -351,7 +344,7 @@ fn a_local_path_is_opened_as_it_was_given() {
     fs::write(dir.path("remote"), "content").unwrap();
     fs::write(dir.path("precious"), "precious").unwrap();
     run(async {
-        let mut sftp = connect().await;
+        let (_peer, mut sftp) = connect().await;
         // Nothing says beforehand that this is a file, so what is below it is only refused
         // when it is opened.
         let path = common::local(dir.path("precious/below"));

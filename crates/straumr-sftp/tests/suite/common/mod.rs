@@ -1,5 +1,5 @@
 //! What the tests of sessions share: the messages of a server, servers that a test plays, a
-//! scratch directory and the real `sftp-server`.
+//! scratch directory and a filesystem peer.
 
 mod peer;
 #[cfg(unix)]

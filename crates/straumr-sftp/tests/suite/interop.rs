@@ -1,4 +1,4 @@
-//! Against OpenSSH's `sftp-server`, over pipes.
+//! Transfers against a filesystem peer over pipes.
 
 use crate::common;
 
@@ -8,20 +8,24 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use common::{Scratch, pattern, quick, sftp_server};
+use common::{Peer, Scratch, filesystem, pattern, quick};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use straumr_sftp::{
     AttrPatch, ChunkSize, DownloadCheckpoint, DownloadOptions, Error, Length, SessionOptions, Sftp,
     Times, TransferWindow, UploadCheckpoint, UploadMode, UploadOptions,
 };
 use straumr_sftp::{Extension, Mode, OpenOptions, Owner, PathPair, SymlinkTarget};
 
-fn connect() -> Sftp {
-    Sftp::from_command(sftp_server(), quick()).unwrap()
+fn connect() -> (Peer, Sftp) {
+    filesystem::blocking(quick())
 }
 
 #[test]
 fn the_server_offers_what_we_use() {
-    let sftp = connect();
+    let (_peer, sftp) = connect();
     assert!(
         sftp.limits()
             .read
@@ -43,7 +47,7 @@ fn the_server_offers_what_we_use() {
 #[test]
 fn files_of_every_awkward_size_survive_the_round_trip() {
     let dir = Scratch::new();
-    let mut sftp = connect();
+    let (_peer, mut sftp) = connect();
     let limits = sftp.transfer_limits();
     let chunk = limits.write_bytes.get();
     let window = limits.requests.get();
@@ -113,7 +117,7 @@ fn transfers_work_up_to_the_chunk_and_window_maxima() {
             window: TransferWindow::new(window).unwrap(),
             ..quick()
         };
-        let mut sftp = Sftp::from_command(sftp_server(), options).unwrap();
+        let (_peer, mut sftp) = filesystem::blocking(options);
         let content = if chunk_size == 1 {
             &content[..500]
         } else {
@@ -128,24 +132,19 @@ fn transfers_work_up_to_the_chunk_and_window_maxima() {
     }
 }
 
-// `hostile.rs` has the same against a scripted server, for systems without
-// `/proc`.
-#[cfg(target_os = "linux")]
 #[test]
 fn files_without_a_meaningful_size_can_be_read() {
-    // Newer servers open nothing there unless they are told to, and older ones do not know
-    // the option. The query ends the server once it has read its options.
-    let allowed = ["-O", "allow-procfs"];
-    let query = sftp_server()
-        .args(allowed)
-        .args(["-Q", "requests"])
-        .output()
-        .unwrap();
-    let mut server = sftp_server();
-    if query.status.success() {
-        server.args(allowed);
-    }
-    let mut sftp = Sftp::from_command(server, quick()).unwrap();
+    let mut sftp = common::answering(common::Driver::Blocking, quick(), &[], |r| {
+        use straumr_sftp::proto::kinds::*;
+        Some(match r.kind {
+            OPEN => common::handle(r.id, b"h"),
+            FSTAT => common::attrs(r.id, 0, 1),
+            READ if r.range().0 == 0 => common::data(r.id, b"Name:\tsftp-server"),
+            READ => common::status(r.id, straumr_sftp::StatusCode::Eof),
+            CLOSE => common::status(r.id, straumr_sftp::StatusCode::Ok),
+            _ => panic!("{r:?}"),
+        })
+    });
     assert_eq!(
         sftp.read(
             common::remote("/proc/self/status"),
@@ -173,7 +172,7 @@ fn files_without_a_meaningful_size_can_be_read() {
 #[test]
 fn metadata_and_names() {
     let dir = Scratch::new();
-    let mut sftp = connect();
+    let (_peer, mut sftp) = connect();
     let file = dir.remote("file");
     sftp.upload(&file, &b"12345"[..]).unwrap();
 
@@ -200,23 +199,34 @@ fn metadata_and_names() {
     assert!(attrs.is_file());
     assert_eq!(attrs.times, times.times);
     // Look past the server too: fields swapped both in the request and in the
-    // reply would agree with each other. The owners show a swap only where
-    // these device files have a group whose number is not the owner's.
+    // reply would agree with each other. Give the two owner fields distinct values.
     let seen = fs::metadata(dir.path("file")).unwrap();
     assert_eq!((seen.atime(), seen.mtime()), (1_000_000_000, 1_100_000_000));
-    for path in ["/dev/tty", "/dev/null"] {
-        let seen = fs::metadata(path).unwrap();
-        let owner = sftp.stat(common::remote(path)).unwrap().owner;
-        let (uid, gid) = (seen.uid(), seen.gid());
-        assert_eq!(
-            owner,
-            Some(Owner {
-                uid: straumr_sftp::UserId::new(uid),
-                gid: straumr_sftp::GroupId::new(gid)
-            }),
-            "{path}"
-        );
-    }
+    assert_eq!(
+        attrs.owner,
+        Some(Owner {
+            uid: straumr_sftp::UserId::new(seen.uid()),
+            gid: straumr_sftp::GroupId::new(seen.gid())
+        })
+    );
+    let mut owner_peer = common::answering(common::Driver::Blocking, quick(), &[], |r| {
+        assert_eq!(r.kind, straumr_sftp::proto::kinds::STAT);
+        Some(
+            common::fields()
+                .u32(r.id)
+                .u32(2)
+                .u32(71)
+                .u32(93)
+                .message(straumr_sftp::proto::kinds::ATTRS),
+        )
+    });
+    assert_eq!(
+        owner_peer.stat(&file).unwrap().owner,
+        Some(Owner {
+            uid: straumr_sftp::UserId::new(71),
+            gid: straumr_sftp::GroupId::new(93)
+        })
+    );
 
     sftp.symlink(&SymlinkTarget::new("file").unwrap(), &dir.remote("link"))
         .unwrap();
@@ -253,7 +263,7 @@ fn metadata_and_names() {
 #[test]
 fn directories_and_listings() {
     let dir = Scratch::new();
-    let mut sftp = connect();
+    let (_peer, mut sftp) = connect();
     let deep = dir.remote("a//b/c/");
     sftp.create_dir_all(&deep).unwrap();
     sftp.create_dir_all(&deep).unwrap();
@@ -316,7 +326,7 @@ fn directories_and_listings() {
 #[test]
 fn the_two_renames_differ_on_an_existing_target() {
     let dir = Scratch::new();
-    let mut sftp = connect();
+    let (_peer, mut sftp) = connect();
     let (a, b) = (dir.remote("a"), dir.remote("b"));
     sftp.upload(&a, &b"a"[..]).unwrap();
     sftp.upload(&b, &b"b"[..]).unwrap();
@@ -337,7 +347,7 @@ fn the_two_renames_differ_on_an_existing_target() {
 #[test]
 fn open_files_are_read_and_written_in_place() {
     let dir = Scratch::new();
-    let mut sftp = connect();
+    let (_peer, mut sftp) = connect();
     let flags = OpenOptions::read_write().create_new();
     let mode = AttrPatch::with_permissions(Mode::new(0o600));
     let file = sftp.open(dir.remote("f"), flags, &mode).unwrap();
@@ -378,7 +388,7 @@ fn open_files_are_read_and_written_in_place() {
 #[test]
 fn an_atomic_upload_leaves_the_target_or_the_new_file() {
     let dir = Scratch::new();
-    let mut sftp = connect();
+    let (_peer, mut sftp) = connect();
     let target = dir.remote("target");
     let options = UploadOptions {
         mode: UploadMode::Exact(Mode::new(0o604)),
@@ -426,25 +436,19 @@ fn an_atomic_upload_leaves_the_target_or_the_new_file() {
 }
 
 #[test]
-fn transfers_resume_after_the_server_is_killed() {
+fn transfers_resume_after_the_peer_stops() {
     let dir = Scratch::new();
     let content = pattern(20_000_000);
     fs::write(dir.path("remote"), &content).unwrap();
     fs::write(dir.path("source"), &content).unwrap();
 
     // Ends the server once `left` bytes have gone through.
-    struct Fuse<T>(T, usize, Option<u32>);
+    struct Fuse<T>(T, usize, Arc<AtomicBool>);
     impl<T> Fuse<T> {
         fn burn(&mut self, count: usize) {
             self.1 = self.1.saturating_sub(count);
-            if self.1 == 0
-                && let Some(pid) = self.2.take()
-            {
-                let status = straumr_test_base::HostTool::Kill
-                    .command()
-                    .args(["-9", &pid.to_string()])
-                    .status();
-                assert!(status.unwrap().success());
+            if self.1 == 0 {
+                self.2.store(true, Ordering::Release);
             }
         }
     }
@@ -465,39 +469,29 @@ fn transfers_resume_after_the_server_is_killed() {
             self.0.flush()
         }
     }
-    // The shell prints its own process id as the server's, then becomes it.
     let start = || {
-        let pid = dir.path("pid");
-        let mut command = straumr_test_base::HostTool::Sh.command();
-        command
-            .args(["-c", "echo $$ > \"$1\"; exec \"$2\"", "sh"])
-            .arg(&pid)
-            .arg(sftp_server().get_program());
-        let sftp = Sftp::from_command(command, quick()).unwrap();
-        let pid = fs::read_to_string(pid).unwrap().trim().parse().unwrap();
-        (sftp, pid)
+        let stop = Arc::default();
+        let (peer, sftp) = filesystem::interruptible(quick(), Arc::clone(&stop));
+        (peer, sftp, stop)
     };
 
-    let (mut sftp, pid) = start();
+    let (_first, mut sftp, stop) = start();
     let mut down = DownloadCheckpoint::default();
     let local = fs::File::create(dir.path("local")).unwrap();
     let options = DownloadOptions::default();
     let error = sftp
         .download_with(
             dir.remote("remote"),
-            Fuse(local, 5_000_000, Some(pid)),
+            Fuse(local, 5_000_000, stop),
             &options,
             &mut down,
         )
         .unwrap_err();
-    assert!(
-        matches!(&error, Error::Closed(f) if f.signal() == Some(straumr_sftp::SignalNumber::new(9))),
-        "{error}"
-    );
+    assert!(matches!(&error, Error::Closed(_)), "{error}");
     assert!(!sftp.is_usable());
     assert!(down.offset().get() >= 5_000_000 && down.offset().get() < 20_000_000);
 
-    let (mut sftp, pid) = start();
+    let (_second, mut sftp, stop) = start();
     let size = sftp
         .download_file(
             dir.remote("remote"),
@@ -516,7 +510,7 @@ fn transfers_resume_after_the_server_is_killed() {
     let error = sftp
         .upload_with(
             dir.remote("up"),
-            Fuse(source, 5_000_000, Some(pid)),
+            Fuse(source, 5_000_000, stop),
             &options,
             &mut up,
         )
@@ -524,7 +518,7 @@ fn transfers_resume_after_the_server_is_killed() {
     assert!(matches!(error, Error::Closed(_)), "{error}");
     assert!(up.offset().get() < 5_100_000);
 
-    let (mut sftp, _) = start();
+    let (_third, mut sftp) = connect();
     let size = sftp
         .upload_file(
             &common::local(dir.path("source")),
@@ -548,7 +542,7 @@ fn a_resume_drops_what_lies_beyond_the_checkpoint() {
         straumr_sftp::Offset::new(30_000),
         straumr_sftp::Provenance::MadeByThisUpload,
     );
-    let mut sftp = connect();
+    let (_peer, mut sftp) = connect();
     fs::write(dir.path("short"), b"short").unwrap();
     let before = checkpoint.clone();
     let error = sftp
@@ -579,7 +573,7 @@ fn a_download_does_not_resume_onto_another_version() {
     let dir = Scratch::new();
     let path = dir.remote("f");
     fs::write(dir.path("f"), pattern(1000)).unwrap();
-    let mut sftp = connect();
+    let (_peer, mut sftp) = connect();
     let mut checkpoint = DownloadCheckpoint::resume(
         path.clone(),
         straumr_sftp::Offset::new(500),
@@ -606,7 +600,7 @@ fn a_refused_download_leaves_the_local_file_alone() {
     let local = dir.path("local");
     fs::write(&local, "precious").unwrap();
     fs::write(dir.path("remote"), "").unwrap();
-    let mut sftp = connect();
+    let (_peer, mut sftp) = connect();
     let options = DownloadOptions::default();
     let mut fresh = DownloadCheckpoint::default();
     sftp.download_file(
@@ -642,6 +636,17 @@ fn a_refused_download_leaves_the_local_file_alone() {
         fs::read(&local).unwrap(),
         b"",
         "an empty file is copied too"
+    );
+}
+
+#[test]
+fn a_killed_server_reports_its_signal() {
+    let command = common::process("take 1 >/dev/null; kill -9 $$", std::path::Path::new("."));
+    let mut sftp = Sftp::from_command(command, quick()).unwrap();
+    let error = sftp.stat(common::remote("/a")).unwrap_err();
+    assert!(
+        matches!(&error, Error::Closed(f) if f.signal() == Some(straumr_sftp::SignalNumber::new(9))),
+        "{error}"
     );
 }
 
@@ -708,7 +713,7 @@ fn resume_respects_exclusive_creation_even_with_a_saved_offset() {
     let dir = Scratch::new();
     let path = dir.remote("file");
     fs::write(dir.path("file"), b"original").unwrap();
-    let mut sftp = connect();
+    let (_peer, mut sftp) = connect();
     let options = UploadOptions {
         overwrite: straumr_sftp::Overwrite::Exclusive,
         ..UploadOptions::default()
@@ -745,7 +750,7 @@ fn write_at_respects_append_even_at_the_largest_offset() {
         chunk_size: ChunkSize::new(2).unwrap(),
         ..quick()
     };
-    let mut sftp = Sftp::from_command(sftp_server(), options).unwrap();
+    let (_peer, mut sftp) = filesystem::blocking(options);
     let file = sftp
         .open(
             dir.remote("file"),

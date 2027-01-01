@@ -64,3 +64,14 @@ pub use straumr_base::time::{Clock, Sleep};
 pub use straumr_base::{OperatorError, WithCauses};
 pub use straumr_host::process::{ProcessId, ProcessStopOp as StopOp};
 pub use text::ForeignText;
+
+/// Connect a repository fixture directly to SFTP, outside SSH.
+#[cfg(straumr_sftp_peer)]
+pub mod test_peer;
+
+/// The repository entry must be absent even with every Cargo feature.
+/// ```compile_fail,E0432
+/// use straumr_sftp::test_peer;
+/// ```
+#[cfg(doctest)]
+struct OrdinaryBuild;

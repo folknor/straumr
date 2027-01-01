@@ -19,7 +19,11 @@ SDK header test uses xcrun. Resolve host tools with `straumr_test_base` in unit 
 The `test-peer-resolution` lint checks bare program literals in these trees. On Unix
 `host_peers_are_installed` in `straumr-test-base` looks for every peer in the full
 sweep, and the Linux and macOS workflows require that test. Its resolver searches PATH and the customary OpenSSH
-server directories. The SFTP tests need an ssh that marks messages with its
+server directories. The host inventory still requires `sftp-server`. The
+SFTP transfer tests use a Rust peer over pipes and in-memory streams. The
+`sftp-peer` sweep sets `--cfg straumr_sftp_peer` for the repository entry
+`straumr_sftp::test_peer`. The ordinary doctest build checks that it is absent.
+The OpenSSH process tests need an ssh that marks messages with its
 process ID for login failure classification. See the version requirements in
 [straumr-sftp](../crates/straumr-sftp/README.md). Use `straumr_test_base::test_peer` for cross-platform
 interop tests. A missing program fails even an individual test on Unix. On Windows

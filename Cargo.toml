@@ -114,11 +114,13 @@ unfulfilled_lint_expectations = "deny"
 # `straumr_bench` is passed only by the script benches' rustflags
 # (devtools/bench): the CPU mask and kernel report. `straumr_probe` is passed only
 # for one test target of straumr-tls, tests/probe.rs, which looks from there into
-# straumr-crypto. The two exclude one another.
+# straumr-crypto. The two exclude one another. The sftp-peer lane sets
+# `straumr_sftp_peer` to connect repository peers directly to the SFTP drivers.
 unexpected_cfgs = { level = "warn", check-cfg = [
     "cfg(straumr_bench)",
     "cfg(straumr_bench_allocations)",
     "cfg(straumr_probe)",
+    "cfg(straumr_sftp_peer)",
 ] }
 
 [workspace.lints.clippy]

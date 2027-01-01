@@ -393,30 +393,28 @@ fn an_exclusive_atomic_upload_needs_no_extension(driver: Driver) {
     }
 }
 
-/// Against OpenSSH's server, whose umask is its own here.
+/// The peer applies a fixed umask to each creation.
 #[cfg(unix)]
-mod openssh {
+mod filesystem_modes {
     use std::fs;
     use std::io::{self, Read};
     use std::os::unix::fs::PermissionsExt;
 
     use straumr_sftp::TransferWindow;
 
-    use super::common::{Scratch, quick, sftp_server};
+    use super::common::{Peer, Scratch, filesystem, quick};
     use straumr_sftp::{
         Error, Mode, Op, SessionOptions, Sftp, UploadCheckpoint, UploadMode, UploadOptions,
     };
 
-    fn connect() -> Sftp {
-        let mut command = sftp_server();
-        command.args(["-u", "027"]);
+    fn connect() -> (Peer, Sftp) {
         // With one write at a time, the first has its answer before the source is
         // asked for more than the second.
         let options = SessionOptions {
             window: TransferWindow::new(1).unwrap(),
             ..quick()
         };
-        Sftp::from_command(command, options).unwrap()
+        filesystem::blocking(options)
     }
 
     fn with(mode: UploadMode, exclusive: bool) -> UploadOptions {
@@ -438,7 +436,7 @@ mod openssh {
     #[test]
     fn only_a_new_file_gets_the_bits_for_creation_and_the_umask_applies() {
         let all = Mode::new(0o777);
-        let mut sftp = connect();
+        let (_peer, mut sftp) = connect();
         for (mode, new, existing) in [
             (UploadMode::ServerDefault, 0o640, 0o604),
             (UploadMode::OnCreate(all), 0o750, 0o604),
@@ -492,7 +490,7 @@ mod openssh {
     #[test]
     fn an_upload_that_got_nowhere_starts_over_if_its_file_can_be_written() {
         let dir = Scratch::new();
-        let mut sftp = connect();
+        let (_peer, mut sftp) = connect();
         let read_only = Mode::new(0o444);
         for (name, mode, between) in [
             ("exact", UploadMode::Exact(read_only), 0o600),
@@ -527,7 +525,7 @@ mod openssh {
         let read_only = Mode::new(0o444);
         let exact = UploadMode::Exact(read_only);
         let dir = Scratch::new();
-        let mut sftp = connect();
+        let (_peer, mut sftp) = connect();
         for exclusive in [false, true] {
             // The mode of either attempt, and what the file has after each.
             for (name, first, between, second, after) in [

@@ -361,8 +361,8 @@ has no room for, see [Timeouts and errors](timeouts-and-errors.md#requests-witho
   [test-environment.md](test-environment.md)).
 - **Interop suites:** automated tests against external peers -- OpenSSL 3.6+
   (including hybrid key exchange, EMS, client certificates, and whole-chain
-  OCSP stapling), `curl`, Node.js, `gzip`, `zstd`, OpenSSH (`ssh`, `sshd`,
-  `sftp-server`), and the Autobahn WebSocket test suite (both in-tree derived
+  OCSP stapling), `curl`, Node.js, `gzip`, `zstd`, OpenSSH (`ssh`, `sshd`
+  with `internal-sftp`), and the Autobahn WebSocket test suite (both in-tree derived
   cases and an external runner against pinned upstream cases).
 - **Property-based tests:** `proptest` suites in `straumr-http-core` (including
   differential checks against an independent reference HTTP/1.1 parser and

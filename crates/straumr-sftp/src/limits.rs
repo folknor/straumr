@@ -42,15 +42,17 @@ pub(crate) const CLOSE_RESERVE: usize = 1024;
 pub const MAX_PACKET: usize = MAX_PACKET_BYTES as usize;
 pub(crate) const MAX_PACKET_BYTES: u32 = 256 * 1024;
 /// The longest handle the protocol allows.
-pub const MAX_HANDLE: usize = 256;
+pub const MAX_HANDLE: usize = MAX_HANDLE_BYTES as usize;
+const MAX_HANDLE_BYTES: u32 = 256;
 /// What a write with the longest handle has besides its data: type, request number, handle,
 /// offset and length. The codec asserts it.
-pub(crate) const WRITE_HEADER: u32 = 1 + 4 + (4 + 256) + 8 + 4;
+pub(crate) const WRITE_HEADER: u32 = 1 + 4 + (4 + MAX_HANDLE_BYTES) + 8 + 4;
 /// The most data that any write can carry.
 pub(crate) const MAX_CHUNK: u32 = MAX_PACKET_BYTES - WRITE_HEADER;
 // Recycle a few large DATA buffers to avoid an allocation per read reply.
 pub(crate) const SPARE_DATA: usize = 4;
 
+// Session policy is independent of the maximum interval a clock can wait.
 pub(crate) const MAX_TIMEOUT: Duration = Duration::from_secs(86_400);
 pub(crate) const CONNECT: Duration = Duration::from_secs(30);
 pub(crate) const IDLE: Duration = Duration::from_secs(60);
@@ -105,31 +107,5 @@ mod tests {
             assert_eq!(n, expected);
             n = ramp(n, 7);
         }
-    }
-
-    #[test]
-    fn guide_sftp() {
-        use straumr_test_support::guide::{TIMEOUTS, tables, time};
-        let options = crate::settings::SessionOptions::default();
-        macro_rules! field {
-            ($field:ident) => {
-                (
-                    concat!("`", stringify!($field), "`"),
-                    time(options.$field.get()),
-                )
-            };
-        }
-        tables(
-            "sftp",
-            &[(
-                TIMEOUTS,
-                &[
-                    field!(connect_timeout),
-                    field!(idle_timeout),
-                    field!(shutdown_timeout),
-                    field!(last_words_timeout),
-                ],
-            )],
-        );
     }
 }

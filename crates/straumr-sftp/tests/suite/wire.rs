@@ -361,30 +361,37 @@ fn examples() -> Headers {
 
 #[test]
 fn write_accepts_a_full_packet_and_rejects_one_extra_byte() {
-    let handle = decoded(b"h");
-    let data = vec![0; MAX_PACKET];
-    let fit = MAX_PACKET - 22;
-    let mut out = b"before".to_vec();
-    Request::Write {
-        handle: &handle,
-        offset: straumr_sftp::Offset::default(),
-        data: &data[..fit],
-    }
-    .encode(straumr_sftp::RequestId::new(1), &mut out)
-    .unwrap();
-    assert_eq!(out.len(), 6 + 4 + MAX_PACKET);
+    for (length, fit) in [
+        (1, MAX_PACKET - 22),
+        (
+            straumr_sftp::proto::MAX_HANDLE,
+            straumr_sftp::ChunkSize::MAX as usize,
+        ),
+    ] {
+        let handle = decoded(&vec![b'h'; length]);
+        let data = vec![0; MAX_PACKET];
+        let mut out = b"before".to_vec();
+        Request::Write {
+            handle: &handle,
+            offset: straumr_sftp::Offset::default(),
+            data: &data[..fit],
+        }
+        .encode(straumr_sftp::RequestId::new(1), &mut out)
+        .unwrap();
+        assert_eq!(out.len(), 6 + 4 + MAX_PACKET);
 
-    let before = out.clone();
-    let error = Request::Write {
-        handle: &handle,
-        offset: straumr_sftp::Offset::default(),
-        data: &data[..fit + 1],
+        let before = out.clone();
+        let error = Request::Write {
+            handle: &handle,
+            offset: straumr_sftp::Offset::default(),
+            data: &data[..fit + 1],
+        }
+        .encode(straumr_sftp::RequestId::new(2), &mut out)
+        .unwrap_err();
+        let (operation, limit) = (Op::Write, MAX_PACKET);
+        assert_eq!(error, RequestTooLong { operation, limit });
+        assert_eq!(out, before);
     }
-    .encode(straumr_sftp::RequestId::new(2), &mut out)
-    .unwrap_err();
-    let (operation, limit) = (Op::Write, MAX_PACKET);
-    assert_eq!(error, RequestTooLong { operation, limit });
-    assert_eq!(out, before);
 }
 
 #[test]

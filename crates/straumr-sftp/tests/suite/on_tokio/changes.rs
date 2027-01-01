@@ -4,7 +4,7 @@ use crate::common;
 
 mod closes;
 mod pipes;
-// Its peers are shell scripts.
+// Checks the process wait as well as the portable download case.
 #[cfg(unix)]
 mod process;
 mod publication;
