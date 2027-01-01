@@ -4,14 +4,12 @@
 //! request, so a change that brings the allocation back fails here. The
 //! counters are per thread.
 
-#[cfg(all(feature = "tokio", feature = "h2"))]
-#[path = "support/bind.rs"]
-mod bind;
-#[cfg(all(feature = "tokio", feature = "h2"))]
-#[path = "support/dial.rs"]
-mod dial;
 use straumr_server::BLOCK;
 use straumr_test_base::{Counting, measure};
+#[cfg(all(feature = "tokio", feature = "h2"))]
+use straumr_test_server::bind;
+#[cfg(all(feature = "tokio", feature = "h2"))]
+use straumr_test_server::dial;
 
 /// A block of an upload, as `a_packet_goes_back_to_be_filled_again` sends it.
 const PACKET: usize = 512;

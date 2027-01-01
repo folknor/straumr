@@ -138,7 +138,10 @@ fn config(on_disconnect: OnDisconnect) -> Config {
 
 /// What serves the connections.
 use crate::drivers::Disconnect as Driver;
-impl Driver {
+trait Start {
+    fn start(self, app: App, config: Config) -> Served;
+}
+impl Start for Driver {
     fn start(self, app: App, config: Config) -> Served {
         match self {
             Self::TokioServer => Served::start(app, config),
@@ -169,7 +172,7 @@ impl Served {
         server.config = config;
         server.admission.drain_timeout =
             straumr_base::time::Timeout::After(Duration::from_millis(100));
-        Self::new(Running::start(server).any(), events)
+        Self::new(crate::start(server).any(), events)
     }
     /// What ended the connection is told as a listener would.
     fn stream(app: App, config: Config) -> Self {
@@ -1025,7 +1028,7 @@ fn the_blocking_server_keeps_a_pipelined_upload() {
     );
     let mut server = web::blocking::Server::new(app);
     server.config = config(OnDisconnect::EndReply);
-    let server = Running::start(server);
+    let server = crate::start(server);
     let mut peer = server.connect();
     peer.write_all(GET).unwrap();
     read_head(&mut peer);
@@ -1245,7 +1248,7 @@ fn a_client_that_leaves_tls_ends_its_request() {
                 .tls(socket, Acceptor::new(identity).unwrap())
                 .with_events(tx);
             server.config = config(OnDisconnect::EndRequest);
-            let server = Running::serving(addr, server);
+            let server = crate::serving(addr, server);
             let tcp = server.connect();
             let mut peer = TlsStream::new(tcp, Connection::client(&client).unwrap()).unwrap();
             if body == Body::No {
@@ -1303,7 +1306,7 @@ fn a_client_that_leaves_tls_has_left() {
                 .tls(socket, acceptor)
                 .with_events(tx);
             server.config = config(OnDisconnect::EndReply);
-            Running::serving(addr, server).any()
+            crate::serving(addr, server).any()
         } else {
             let mut server = runtime::Server::new(app).with_events(tx);
             server.config = config(OnDisconnect::EndReply);

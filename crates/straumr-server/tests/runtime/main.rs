@@ -1,15 +1,8 @@
-#[path = "../support/bind.rs"]
-mod bind;
 use crate::bind::Loopback as _;
-#[path = "../support/dial.rs"]
-mod dial;
 use crate::dial::Dial as _;
-#[expect(
-    dead_code,
-    reason = "isolated binary uses part of the fixtures checked in suite"
-)]
-#[path = "../support/mod.rs"]
-mod support;
+use straumr_test_server as support;
+use straumr_test_server::bind;
+use straumr_test_server::dial;
 
 mod cross_thread_uploads;
 mod panics;

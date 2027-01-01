@@ -16,7 +16,7 @@ use straumr_test_support::HandClock;
 use straumr_test_wait::{eventually, patience};
 
 use crate::support;
-use support::{BEYOND, Running};
+use support::BEYOND;
 
 const SHORT: Duration = Duration::from_millis(150);
 
@@ -104,7 +104,7 @@ fn shared_limit() {
     );
     let mut server = Server::new(app);
     server.worker_idle_timeout = straumr_base::time::Timeout::After(Duration::from_millis(20));
-    let server = Running::start(server);
+    let server = crate::start(server);
     let mut running = server.send(get("/one"));
     seen.recv_timeout(patience()).unwrap();
     let mut waiting: Vec<_> = (0..WAITING)
@@ -168,7 +168,7 @@ fn a_wait_that_takes_too_long_is_a_503() {
         BodyLimit(0),
         straumr_server::web::Handler::limited(&limit, |_| Response::new(FinalStatus::NO_CONTENT)),
     );
-    let server = Running::start(Server::new(app));
+    let server = crate::start(Server::new(app));
     let mut peers = [server.send(get("/")), server.send(get("/"))];
     eventually("both queue timers", || clock.pending() == 2);
     clock.advance_to(start + SHORT);
@@ -198,7 +198,7 @@ fn an_upload_is_received_before_the_wait() {
             Response::new(FinalStatus::OK).body(body)
         }),
     );
-    let server = Running::start(Server::new(app));
+    let server = crate::start(Server::new(app));
     let whole = post("/", "Expect: 100-continue\r\n", "abcde");
     let (head, body) = whole.split_at(whole.len() - 5);
     let mut slow = server.send(head);
@@ -302,7 +302,7 @@ fn a_client_that_leaves_gives_up_its_place_in_the_queue() {
     );
     let mut server = Server::new(app);
     server.config.on_disconnect = OnDisconnect::EndRequest;
-    let server = Running::start(server);
+    let server = crate::start(server);
     let waits_for = |full: bool| {
         eventually(&format!("full: {full}"), || is_full(&limit) == full);
     };
@@ -375,7 +375,7 @@ fn an_async_handler_that_never_ends_goes_with_its_connection() {
             server.config.transport.connection_timeout = straumr_base::time::Timeout::After(SHORT);
             server.config.transport.clocks.monotonic = Some(clock.handle());
         }
-        let server = Running::start(server);
+        let server = crate::start(server);
         let start = Instant::now();
         let mut peer = server.send(&if body { post("/", "", "abc") } else { get("/") });
         seen.recv_timeout(patience()).unwrap();
@@ -445,7 +445,7 @@ fn an_async_wait_goes_on_when_it_is_woken() {
             Response::new(FinalStatus::OK).body(body)
         }),
     );
-    let server = Running::start(Server::new(app));
+    let server = crate::start(Server::new(app));
     let mut peers: Vec<_> = (0..16).map(|_| server.send(post("/", "", "abc"))).collect();
     for peer in &mut peers {
         assert!(status(peer, 200).ends_with("abc"));

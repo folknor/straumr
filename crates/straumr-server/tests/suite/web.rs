@@ -1,5 +1,4 @@
 #![cfg(feature = "web")]
-use crate::support;
 
 mod body_limits;
 #[cfg(feature = "multipart")]
@@ -15,7 +14,6 @@ use straumr_server::{
     OwnedRequestHead, Response,
     web::{App, Config, blocking},
 };
-use support::Running;
 fn fails() -> Response {
     panic!("test handler panic")
 }
@@ -38,7 +36,7 @@ fn wire(app: &Arc<App>, msg: &str) -> String {
     let out = String::from_utf8(out).unwrap();
     let mut server = blocking::Server::new(App::default());
     server.app = Arc::clone(app);
-    let running = Running::start(server);
+    let running = crate::start(server);
     let live = running.ask(msg);
     running.finish();
     let undated = |s: &str| {

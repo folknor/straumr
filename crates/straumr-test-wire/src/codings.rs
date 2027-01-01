@@ -28,7 +28,7 @@ pub enum Verdict {
     Stricter(&'static str),
     Dictionary,
     Window(u64),
-    /// More than `MAX_BYTES`. Nothing is known of the rest.
+    /// More than the output limit. Nothing is known of the rest.
     Large,
     /// A block of zstd has literals that are not coded as RFC 8878 has it, and that mzstd, the
     /// client's decoder, can take all the same, as the C decoder does: see `zstd`. It was
@@ -47,6 +47,7 @@ pub type Patches = Vec<(usize, Vec<u8>)>;
 /// passes. Each is worked out from what the second reading decoded before it.
 pub struct Reading<'a> {
     content: &'a [u8],
+    limit: usize,
     at: usize,
     pub bytes: Vec<u8>,
     pub parts: usize,
@@ -59,6 +60,7 @@ impl<'a> Reading<'a> {
     pub fn new(content: &'a [u8]) -> Self {
         Self {
             content,
+            limit: MAX_BYTES,
             at: 0,
             bytes: Vec::new(),
             parts: 0,
@@ -102,7 +104,7 @@ impl<'a> Reading<'a> {
     }
     fn give(&mut self, bytes: &[u8]) -> Result<(), Verdict> {
         self.bytes.extend_from_slice(bytes);
-        if self.bytes.len() > MAX_BYTES {
+        if self.bytes.len() > self.limit {
             return Err(Verdict::Large);
         }
         Ok(())
@@ -148,7 +150,7 @@ impl<'a> Reading<'a> {
     fn inflate(&mut self) -> Result<(), Verdict> {
         use inflate::Stop;
         let mut bits = inflate::Bits::new(&self.content[self.at..]);
-        let end = inflate::stream(&mut bits, &mut self.bytes, MAX_BYTES);
+        let end = inflate::stream(&mut bits, &mut self.bytes, self.limit);
         self.at += bits.bytes();
         end.map_err(|stop| match stop {
             Stop::Short => Verdict::Short,
@@ -194,5 +196,73 @@ impl<'a> Reading<'a> {
             return Err(Verdict::Bad);
         }
         Ok(())
+    }
+}
+
+/// Check a server encoder against known nonempty plaintext. A prefix must already
+/// yield every byte supplied so far, even if the frame trailer is absent.
+/// At EOF require a real member and a conclusive reading of the entire wire.
+pub fn matches_output(coding: Coding, wire: &[u8], expected: &[u8], end: End) -> bool {
+    if wire.is_empty() || expected.is_empty() {
+        return false;
+    }
+    let mut reading = Reading::new(wire);
+    reading.limit = expected.len();
+    let verdict = reading.run(coding);
+    reading.bytes == expected
+        && match end {
+            End::Prefix => matches!(verdict, Verdict::Short | Verdict::Whole),
+            End::Complete => {
+                verdict == Verdict::Whole && reading.parts > 0 && reading.at == wire.len()
+            }
+        }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum End {
+    Prefix,
+    Complete,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn visible_plaintext_does_not_prove_completion() {
+        // A stored DEFLATE block with CRC and size, and a raw zstd block
+        // followed by an empty last block. Both give the byte before EOF.
+        let gzip = b"\x1f\x8b\x08\0\0\0\0\0\0\xff\x01\x01\0\xfe\xffx\x83\x16\xdc\x8c\x01\0\0\0";
+        let zstd = b"\x28\xb5\x2f\xfd\x20\x01\x08\0\0x\x01\0\0";
+        for (coding, wire, trailer) in [
+            (Coding::Gzip, gzip.as_slice(), 8),
+            (Coding::Zstd, zstd.as_slice(), 3),
+        ] {
+            let prefix = &wire[..wire.len() - trailer];
+            assert!(matches_output(coding, prefix, b"x", End::Prefix));
+            assert!(!matches_output(coding, prefix, b"x", End::Complete));
+            assert!(matches_output(coding, wire, b"x", End::Complete));
+            let mut bad = wire.to_vec();
+            bad[prefix.len()] ^= 6;
+            for end in [End::Prefix, End::Complete] {
+                assert!(!matches_output(coding, &bad, b"x", end));
+                assert!(!matches_output(coding, wire, b"y", end));
+                assert!(!matches_output(coding, &[], b"", end));
+            }
+        }
+        // A dictionary request after a valid frame is inconclusive even when
+        // the decoded bytes so far agree.
+        let dictionary = [zstd.as_slice(), b"\x28\xb5\x2f\xfd\x21\x01\x01"].concat();
+        assert!(!matches_output(
+            Coding::Zstd,
+            &dictionary,
+            b"x",
+            End::Prefix
+        ));
+        assert!(!matches_output(
+            Coding::Zstd,
+            &dictionary,
+            b"x",
+            End::Complete
+        ));
     }
 }

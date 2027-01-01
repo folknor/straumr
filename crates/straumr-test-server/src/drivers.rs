@@ -40,12 +40,6 @@ subset!(Caller {
     Web,
     Tokio
 });
-subset!(Streaming {
-    WebServer,
-    Web,
-    #[cfg(feature = "tokio")]
-    Tokio
-});
 subset!(Disconnect {
     TokioServer,
     WebServer,

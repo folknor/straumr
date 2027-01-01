@@ -912,7 +912,7 @@ fn typed_handlers_on_both_servers() {
     };
     let paths = ["/async", "/sync", "/awaits", "/unread"];
 
-    let running = support::Running::start(straumr_server::web::blocking::Server::new(app()));
+    let running = crate::start(straumr_server::web::blocking::Server::new(app()));
     for path in paths {
         ask(running.addr, path);
     }

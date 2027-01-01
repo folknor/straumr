@@ -21,11 +21,7 @@ use straumr_test_base::limits::Limit;
 use straumr_test_host::{Peer, read_head};
 use straumr_test_wait::patience;
 
-#[expect(
-    dead_code,
-    reason = "isolated binary uses part of the fixtures checked in suite"
-)]
-mod support;
+use straumr_test_server as support;
 use support::{Running, loopback, until_open, until_over};
 
 /// How many connections had a place as each of these was told.
@@ -106,7 +102,9 @@ fn run_a_connection_without_a_thread_is_told_of_while_it_has_its_place() {
         .tcp(listener)
         .with_events(tx);
     let stats = server.shutdown_handle().stats();
-    let server = Running::serving(addr, server);
+    let server = Running::on_thread(addr, server.shutdown_handle(), move || {
+        server.serve().unwrap().survivors()
+    });
     refuses(&events, &stats, addr);
     server.finish();
 

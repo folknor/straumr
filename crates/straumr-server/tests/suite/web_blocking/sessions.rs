@@ -76,7 +76,7 @@ fn websocket_refusals_preserve_policy_and_version() {
 
 #[test]
 fn websocket_sessions_drain() {
-    let server = Running::start(Server::new(sockets()));
+    let server = crate::start(Server::new(sockets()));
     // A frame in the same packet as the handshake.
     let mut peer = server.connect();
     peer.write_all(b"GET /ws HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n\x81\x81\x01\x02\x03\x04Y").unwrap();
@@ -112,7 +112,7 @@ fn foreign_upgrades_and_abort() {
         sockets().exchange(request("/ws").as_bytes(), Default::default()),
     );
     assert!(memory.unwrap().starts_with(b"HTTP/1.1 500"));
-    let server = Running::start(Server::new(sockets()));
+    let server = crate::start(Server::new(sockets()));
     let refused = server.ask(request("/tokio").as_bytes());
     assert!(refused.starts_with("HTTP/1.1 500"), "{refused}");
     let mut ws = straumr_ws::blocking::connect(
@@ -178,7 +178,7 @@ fn parked(subscribers: std::sync::Arc<std::sync::Mutex<Vec<Notify>>>) -> App {
 #[test]
 fn parked_sessions_echo_hear_news_and_drain() {
     let subscribers = std::sync::Arc::default();
-    let server = Running::start(Server::new(parked(std::sync::Arc::clone(&subscribers))));
+    let server = crate::start(Server::new(parked(std::sync::Arc::clone(&subscribers))));
     // A frame in the same packet as the handshake.
     let mut peer = server.connect();
     peer.write_all(b"GET /ws HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n\x81\x81\x01\x02\x03\x04Y").unwrap();
@@ -242,7 +242,7 @@ fn small_buffers(server: Server) -> Running {
     socket2::SockRef::from(&listener)
         .set_send_buffer_size(1 << 16)
         .unwrap();
-    Running::serving(addr, server.tcp(listener))
+    crate::serving(addr, server.tcp(listener))
 }
 
 /// A server of parked sessions, and connections that have switched to one.
@@ -777,7 +777,7 @@ fn connection_timeout_ends_the_waits_of_a_silent_peer() {
     server.admission.max_pending = 1;
     server.admission.admission_timeout =
         straumr_base::time::Timeout::After(Duration::from_secs(3600));
-    let server = Running::start(server);
+    let server = crate::start(server);
     let mut session = straumr_ws::blocking::connect(
         server.connect().into_timed(),
         straumr_ws::Destination::new("a", "/ws").unwrap(),
@@ -867,7 +867,7 @@ fn a_session_that_took_over_hears_that_its_time_is_up() {
     let clock = HandClock::new();
     server.config.transport.connection_timeout = straumr_base::time::Timeout::After(BEYOND);
     server.config.transport.clocks.monotonic = Some(clock.handle());
-    let server = Running::start(server);
+    let server = crate::start(server);
     let _session = straumr_ws::blocking::connect(
         server.connect().into_timed(),
         straumr_ws::Destination::new("a", "/ws").unwrap(),
@@ -912,7 +912,7 @@ fn a_session_that_took_over_hears_that_it_is_cut_off() {
             })
         }),
     );
-    let server = Running::start(Server::new(app));
+    let server = crate::start(Server::new(app));
     let mut peer = server.connect();
     peer.write_all(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: demo\r\n\r\n")
         .unwrap();

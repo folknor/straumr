@@ -9,8 +9,6 @@ impl Loopback for std::net::TcpListener {
 }
 impl Loopback for tokio::net::TcpListener {
     fn loopback() -> Self {
-        let listener = std::net::TcpListener::loopback();
-        listener.set_nonblocking(true).unwrap();
-        Self::from_std(listener).unwrap()
+        crate::on_tokio(std::net::TcpListener::loopback())
     }
 }

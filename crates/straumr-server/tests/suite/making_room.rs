@@ -151,7 +151,7 @@ fn start_with(
             server.admission = admission;
             set(&mut server.config.transport);
             stats = server.shutdown_handle().stats();
-            Running::serving(addr, server).any()
+            crate::serving(addr, server).any()
         }
         Kind::TokioServer => {
             let mut server = runtime::Server::new(app).with_events(tx);

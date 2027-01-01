@@ -26,7 +26,21 @@ use tokio::io::AsyncWriteExt as _;
 const SHORT: Duration = Duration::from_millis(100);
 const EVENT: &str = "data: x\n\n";
 
-use crate::drivers::Streaming as Driver;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Driver {
+    WebServer,
+    Web,
+    #[cfg(feature = "tokio")]
+    Tokio,
+}
+impl Driver {
+    const ALL: &[Self] = &[
+        Self::WebServer,
+        Self::Web,
+        #[cfg(feature = "tokio")]
+        Self::Tokio,
+    ];
+}
 
 fn config(
     silence: straumr_base::time::Timeout,
@@ -91,7 +105,7 @@ fn get_seen(
         let (tx, events) = mpsc::sync_channel(8);
         let mut server = web::blocking::Server::new(app).with_events(tx);
         server.config = config;
-        let running = support::Running::start(server);
+        let running = crate::start(server);
         read(&mut running.send(request));
         running.finish();
         events.iter().find_map(|event| match event {
@@ -423,7 +437,7 @@ fn a_heartbeat_notices_that_the_client_is_gone() {
     let (events_tx, events) = mpsc::sync_channel(8);
     let mut server = web::blocking::Server::new(app).with_events(events_tx);
     server.config = config(straumr_base::time::Timeout::Off, SHORT);
-    let running = support::Running::start(server);
+    let running = crate::start(server);
     let mut peer = running.send(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
     let mut out = Vec::new();
     while !String::from_utf8_lossy(&out).contains(beat()) {

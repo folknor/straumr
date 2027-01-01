@@ -280,17 +280,5 @@ pub(crate) mod certificate {
 #[cfg(feature = "compression")]
 pub(crate) const ZSTD_OUTPUT: usize = 16 * 1024;
 
-#[cfg(all(
-    test,
-    feature = "web",
-    feature = "tls",
-    feature = "tokio",
-    feature = "stub",
-    feature = "multipart",
-    feature = "compression"
-))]
-#[cfg(feature = "h2")]
-mod guide_tests;
-
 #[cfg(test)]
 mod tests;

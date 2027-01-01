@@ -1,5 +1,3 @@
-#[path = "support/bind.rs"]
-mod bind;
 use crate::bind::Loopback as _;
 use std::{
     io::{self, Read, Write},
@@ -13,6 +11,7 @@ use straumr_server::{
     blocking::{Socket, Stream},
     web::*,
 };
+use straumr_test_server::bind;
 
 fn socket() -> (TcpListener, std::net::SocketAddr) {
     let l = TcpListener::loopback();
@@ -56,7 +55,7 @@ fn app() -> App {
     app
 }
 /// Serves one connection, and gives the URL that echoes.
-fn echo_once() -> (thread::JoinHandle<()>, String) {
+fn echo_once() -> (thread::JoinHandle<()>, straumr_test_host::Peer) {
     let (listener, addr) = socket();
     let server = thread::spawn(move || {
         let stream = Socket::new(listener.accept().unwrap().0).unwrap();
@@ -69,57 +68,38 @@ fn echo_once() -> (thread::JoinHandle<()>, String) {
         )
         .unwrap();
     });
-    (server, format!("http://{addr}/echo"))
+    (server, straumr_test_host::Peer::loopback(addr))
 }
-#[test]
-fn curl_posts() {
-    let Some(curl) = straumr_test_base::test_peer(straumr_test_base::HostTool::Curl) else {
-        return;
-    };
-    let (server, url) = echo_once();
-    let curl = curl
-        .command()
-        .args([
-            "--noproxy",
-            "*",
-            "--max-time",
-            "5",
-            "--fail",
-            "--silent",
-            "--show-error",
-            "-H",
-            "Expect: 100-continue",
-            "--data-binary",
-            "abc",
-            &url,
-        ])
-        .output()
-        .unwrap();
-    assert!(curl.status.success(), "{curl:?}");
-    assert_eq!(curl.stdout, b"abc");
+fn echoed(server: thread::JoinHandle<()>, mut peer: straumr_test_host::Peer, body: &[u8]) {
+    let mut wire = Vec::new();
+    peer.read_to_end(&mut wire).unwrap();
+    let answer = straumr_test_wire::http1::answer(&wire, b"POST", None).unwrap();
+    assert_eq!(answer.status, 200);
+    assert!(answer.complete && answer.consumed == wire.len());
+    assert_eq!(answer.data, body);
     straumr_test_wait::joined("server", straumr_test_wait::patience(), server);
 }
+
 #[test]
-fn node_posts() {
-    let Some(node) = straumr_test_base::test_peer(straumr_test_base::HostTool::Node) else {
-        return;
-    };
-    let (server, url) = echo_once();
-    let node = node
-        .command()
-        .args([
-            "-e",
-            r#"const http=require('http');
- const req=http.request(process.argv[1],{method:'POST',agent:false},r=>r.pipe(process.stdout));
- req.setTimeout(5000,()=>req.destroy());req.write('one');req.end('two');"#,
-            &url,
-        ])
-        .output()
-        .unwrap();
-    assert!(node.status.success(), "{node:?}");
-    assert_eq!(node.stdout, b"onetwo");
-    straumr_test_wait::joined("server", straumr_test_wait::patience(), server);
+fn expect_before_post() {
+    let (server, mut peer) = echo_once();
+    peer.write_all(b"POST /echo HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 3\r\n\r\n").unwrap();
+    assert!(straumr_test_host::read_head(&mut peer).starts_with("HTTP/1.1 100 "));
+    peer.write_all(b"abc").unwrap();
+    echoed(server, peer, b"abc");
 }
+
+#[test]
+fn chunked_post() {
+    let (server, mut peer) = echo_once();
+    peer.write_all(
+        b"POST /echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n3\r\none\r\n",
+    )
+    .unwrap();
+    peer.write_all(b"3\r\ntwo\r\n0\r\n\r\n").unwrap();
+    echoed(server, peer, b"onetwo");
+}
+
 #[test]
 fn websocket() {
     use straumr_ws::{Connection, ServerHandshake, blocking::WebSocket};

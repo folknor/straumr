@@ -3,11 +3,7 @@
 //! platform.
 #![cfg(any(target_os = "linux", target_os = "macos", windows))]
 
-#[path = "support/bind.rs"]
-mod bind;
 use crate::bind::Loopback as _;
-#[path = "support/dial.rs"]
-mod dial;
 use crate::dial::Dial as _;
 use std::time::Duration;
 #[cfg(target_os = "linux")]
@@ -16,6 +12,8 @@ use straumr_server::web::{
     App,
     runtime::{Opened, Server},
 };
+use straumr_test_server::bind;
+use straumr_test_server::dial;
 use tokio::net::{TcpListener, TcpStream};
 
 #[cfg(unix)]

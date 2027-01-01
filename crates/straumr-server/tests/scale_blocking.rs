@@ -1,7 +1,5 @@
 #![cfg(target_os = "linux")]
 //! What idle connections cost on the blocking application server.
-#[path = "support/bind.rs"]
-mod bind;
 use crate::bind::Loopback as _;
 use std::{
     io::{Read, Write},
@@ -12,6 +10,7 @@ use straumr_server::{
     BodyLimit, Response,
     web::{App, blocking::Server},
 };
+use straumr_test_server::bind;
 
 fn status(key: &str) -> usize {
     std::fs::read_to_string("/proc/self/status")

@@ -35,7 +35,7 @@ fn serve(
                 server = server.with_events(tx);
             }
             let stats = server.shutdown_handle().stats();
-            (Running::serving(addr, server).any(), stats)
+            (crate::serving(addr, server).any(), stats)
         }
         Kind::TokioServer => {
             let mut server = runtime::Server::new(app);

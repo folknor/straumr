@@ -1,5 +1,12 @@
 //! What the tests of the servers share: one that runs, how it is stopped and what it tells of
 //! that, and the clients that trust it.
+#![forbid(unsafe_code)]
+pub mod bind;
+pub mod coding;
+pub mod dial;
+pub mod drivers;
+pub mod script;
+use bind::Loopback as _;
 use std::{
     io::{ErrorKind, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
@@ -33,7 +40,6 @@ impl Stop for AnyStop {
         self();
     }
 }
-#[cfg(feature = "tokio")]
 impl Stop for tokio::sync::watch::Sender<bool> {
     fn stop(&self) {
         self.send_replace(true);
@@ -88,7 +94,6 @@ impl<S: Stop> Running<S> {
     }
 
     /// Everything the server sends for one request before it closes.
-    #[cfg(feature = "web")]
     pub fn ask(&self, request: impl AsRef<[u8]>) -> String {
         let mut peer = self.send(request);
         peer.shutdown(std::net::Shutdown::Write).unwrap();
@@ -100,7 +105,6 @@ impl<S: Stop> Running<S> {
 
 impl<S: Stop + Send + Sync + 'static> Running<S> {
     /// The same for every kind of server.
-    #[cfg(all(feature = "web", feature = "tokio"))]
     pub fn any(self) -> Running<AnyStop> {
         let Self { addr, stop, join } = self;
         let stop = Box::new(move || stop.stop());
@@ -108,26 +112,9 @@ impl<S: Stop + Send + Sync + 'static> Running<S> {
     }
 }
 
-#[cfg(feature = "web")]
-impl Running {
-    /// With a listener of its own, behind those that it has.
-    pub fn start(server: straumr_server::web::blocking::Server) -> Self {
-        let (listener, addr) = loopback();
-        Self::serving(addr, server.tcp(listener))
-    }
-
-    /// It has all its listeners. The clients here use the one at `addr`.
-    pub fn serving(addr: SocketAddr, server: straumr_server::web::blocking::Server) -> Self {
-        let stop = server.shutdown_handle();
-        Self::on_thread(addr, stop, move || server.serve().unwrap().survivors())
-    }
-}
-
 /// Ends once a server on Tokio is to stop.
-#[cfg(feature = "tokio")]
 pub type Stopped = std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
 
-#[cfg(feature = "tokio")]
 impl Running<tokio::sync::watch::Sender<bool>> {
     /// On a runtime of its own, with one thread. The listeners are made in there, by
     /// [`on_tokio`].
@@ -159,7 +146,6 @@ pub fn connect(addr: SocketAddr) -> Peer {
 }
 
 /// A client and the stream for a driver that takes one connection.
-#[cfg(feature = "web")]
 pub fn connection() -> (Peer, TcpStream) {
     let (listener, addr) = loopback();
     let peer = connect(addr);
@@ -169,12 +155,11 @@ pub fn connection() -> (Peer, TcpStream) {
 }
 
 pub fn loopback() -> (TcpListener, SocketAddr) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = TcpListener::loopback();
     let addr = listener.local_addr().unwrap();
     (listener, addr)
 }
 
-#[cfg(feature = "tokio")]
 pub fn on_tokio(listener: TcpListener) -> tokio::net::TcpListener {
     listener.set_nonblocking(true).unwrap();
     tokio::net::TcpListener::from_std(listener).unwrap()
@@ -191,9 +176,7 @@ pub fn until_open(stats: &ServerStats, open: u32, idle: u32) {
 }
 
 /// A connection, with TLS or without.
-#[cfg(all(feature = "web", feature = "tls", feature = "tokio"))]
 pub trait Stream: Read + Write + Send {}
-#[cfg(all(feature = "web", feature = "tls", feature = "tokio"))]
 impl<S: Read + Write + Send> Stream for S {}
 
 /// What still comes until the connection is over, however that ends. A read that only takes too
@@ -215,10 +198,9 @@ pub fn is_over(error: &std::io::Error) {
 }
 
 /// A client of `localhost` that trusts this certificate alone.
-#[cfg(feature = "tls")]
 pub fn trusting(
     policy: straumr_tls::tls::ClientPolicy,
-    identity: &straumr_server::tls::Identity,
+    identity: &straumr_tls::tls::Identity,
 ) -> straumr_tls::tls::ClientTargetBuilder {
     use straumr_pki::RootCertStore;
     use straumr_tls::tls::{ClientConfig, Trust};
@@ -229,7 +211,6 @@ pub fn trusting(
 
 /// Runs all of them at once, and says which it was that failed, and how.
 #[track_caller]
-#[cfg(all(feature = "web", feature = "tls", feature = "tokio"))]
 pub fn everywhere<T: Copy + std::fmt::Debug + Send>(
     all: impl IntoIterator<Item = T>,
     test: impl Fn(T) + Sync,
@@ -264,6 +245,7 @@ pub enum End {
 pub fn next(events: &Receiver<ListenerEvent>) -> ListenerEvent {
     loop {
         match events
+            // real-time: bound the test harness wait for a listener thread.
             .recv_timeout(patience())
             .expect("nothing was reported")
         {

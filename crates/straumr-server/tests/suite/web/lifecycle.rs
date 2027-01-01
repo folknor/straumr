@@ -1,5 +1,5 @@
 use super::fails;
-use crate::support::{self, Running};
+use crate::support;
 use straumr_server::{BodyLimit, Response, web::*};
 #[test]
 fn blocking_web_handler_panic_reports_connection_identity() {
@@ -14,7 +14,7 @@ fn blocking_web_handler_panic_reports_connection_identity() {
         straumr_server::web::Handler::future(|_| async { fails() }),
     );
     let (tx, rx) = mpsc::sync_channel(4);
-    let running = Running::start(blocking::Server::new(app).with_events(tx));
+    let running = crate::start(blocking::Server::new(app).with_events(tx));
     let mut conn = running.connect();
     let peer_addr = conn.local_addr().unwrap();
     conn.write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
@@ -54,7 +54,7 @@ fn blocking_shutdown_counts_the_accepted_peer_waiting_for_admission() {
     server.admission.max_connections = 1;
     server.admission.max_pending = 1;
     server.admission.admission_timeout = straumr_base::time::Timeout::After(support::BEYOND);
-    let running = Running::start(server);
+    let running = crate::start(server);
     let stats = running.stop.stats();
     let _active = running.send(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
     ready.recv_timeout(straumr_test_wait::patience()).unwrap();

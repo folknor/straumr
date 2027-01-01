@@ -2,8 +2,6 @@
 //!
 //! The limit holds for the whole process, so the tests set it in a child.
 #![cfg(target_os = "linux")]
-#[path = "support/bind.rs"]
-mod bind;
 use crate::bind::Loopback as _;
 use std::{
     net::{SocketAddr, TcpListener},
@@ -16,13 +14,10 @@ use straumr_server::{
     web::{self, App, runtime},
 };
 use straumr_test_base::limits::without_descriptors;
+use straumr_test_server::bind;
 use straumr_test_wait::patience;
 
-#[expect(
-    dead_code,
-    reason = "isolated binary uses part of the fixtures checked in suite"
-)]
-mod support;
+use straumr_test_server as support;
 use support::until_open;
 
 fn recovers(

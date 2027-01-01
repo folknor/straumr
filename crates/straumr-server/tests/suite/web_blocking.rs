@@ -82,7 +82,7 @@ fn plain_handlers_layers_and_errors() {
             Response::text(straumr_server::FinalStatus::OK, "async")
         }),
     );
-    let server = Running::start(Server::new(app));
+    let server = crate::start(Server::new(app));
 
     // An upload larger than any buffer, after a Continue, on one connection.
     let mut peer = server.connect();
@@ -155,11 +155,11 @@ fn several_listeners_share_one_server() {
     #[cfg(unix)]
     let server = server.bind_unix(&path).unwrap();
     // Listeners count from the first number in the order they were added, and
-    // `Running::start` adds the last one.
+    // `crate::start` adds the last one.
     let last = if cfg!(unix) { 12 } else { 11 };
     let mut server = server;
     server.listener = straumr_server::ListenerId(10);
-    let mut server = Running::start(server);
+    let mut server = crate::start(server);
     let mut ids = Vec::new();
     // The number of the connection is between the two others.
     let mut answered = |out: &str, peer: &str, listener: usize| {
@@ -215,7 +215,7 @@ fn a_socket_path_goes_with_its_listener_and_not_after_the_drain() {
     let path = scratch.path().join("s.sock");
     let mut server = Server::new(app).bind_unix(&path).unwrap();
     server.admission.drain_timeout = straumr_base::time::Timeout::After(BEYOND);
-    let server = Running::start(server);
+    let server = crate::start(server);
     let mut peer = server.connect();
     peer.write_all(&get("/")).unwrap();
     seen.recv_timeout(patience()).unwrap();
@@ -267,7 +267,7 @@ fn shutdown_with_requests_in_flight() {
             Response::new(straumr_server::FinalStatus::NO_CONTENT)
         }),
     );
-    let server = Running::start(Server::new(app));
+    let server = crate::start(Server::new(app));
     let mut idle = server.connect();
     idle.write_all(&get("/")).unwrap();
     read_head(&mut idle);
@@ -324,7 +324,7 @@ fn async_code_awaits_the_stop_without_a_runtime() {
             }
         }),
     );
-    let server = Running::start(Server::new(app));
+    let server = crate::start(Server::new(app));
     let token = server.stop.token();
     let mut peers = [server.connect(), server.connect()];
     for peer in &mut peers {
@@ -371,7 +371,7 @@ fn drain_ends_on_time() {
     );
     let mut server = Server::new(app);
     server.admission.drain_timeout = straumr_base::time::Timeout::After(SHORT);
-    let server = Running::start(server);
+    let server = crate::start(server);
     let mut stuck = server.connect();
     stuck.write_all(&get("/stuck")).unwrap();
     seen.recv_timeout(patience()).unwrap();
@@ -430,7 +430,7 @@ fn slow_clients() {
     server.config.transport.linger_timeout = straumr_base::time::Timeout::After(SHORT);
     let clock = HandClock::new();
     server.config.transport.clocks.monotonic = Some(clock.handle());
-    let server = Running::start(server);
+    let server = crate::start(server);
 
     // Drips do not extend the budget of a head or a body. They never make a whole one, however
     // late the server gets to look.
@@ -516,7 +516,7 @@ fn idle_peers_make_room_and_busy_ones_do_not() {
     server.admission.admission_timeout = straumr_base::time::Timeout::After(SHORT);
     let clock = HandClock::new();
     server.config.transport.clocks.monotonic = Some(clock.handle());
-    let server = Running::start(server);
+    let server = crate::start(server);
     let mut idle = server.connect();
     idle.write_all(&get("/")).unwrap();
     read_head(&mut idle);
@@ -631,7 +631,7 @@ fn producers() -> App {
 #[test]
 fn written_bodies_end_only_on_success() {
     let memory = producers();
-    let server = Running::start(Server::new(producers()));
+    let server = crate::start(Server::new(producers()));
     let both = |request: &[u8], check: &dyn Fn(&str, bool)| {
         check(&server.ask(request), true);
         let out = futures_lite::future::block_on(memory.exchange(request, Default::default()));
@@ -692,7 +692,7 @@ fn event_stream_ends_with_the_server() {
             })
         }),
     );
-    let server = Running::start(Server::new(app));
+    let server = crate::start(Server::new(app));
     let mut peer = server.connect();
     peer.write_all(&get("/events")).unwrap();
     assert!(read_head(&mut peer).contains("content-type: text/event-stream"));
@@ -727,7 +727,7 @@ fn a_body_does_not_outlive_its_handler() {
     );
     let mut server = Server::new(app);
     server.config.transport.linger_timeout = straumr_base::time::Timeout::After(SHORT);
-    let server = Running::start(server);
+    let server = crate::start(server);
     let mut peer = server.connect();
     let start = Instant::now();
     peer.write_all(
@@ -777,7 +777,7 @@ fn one_worker_serves_nested_synchronous_calls() {
     app.max_workers(0);
     assert!(ask(&app).starts_with("HTTP/1.1 503"));
     // The blocking server has no use for workers.
-    let server = Running::start(Server::new(app));
+    let server = crate::start(Server::new(app));
     assert!(server.ask(request).ends_with("\r\n\r\nabc"));
     server.finish();
 }
@@ -801,7 +801,7 @@ fn limited_routes_share_the_app_offload_budget() {
     let reply = futures_lite::future::block_on(app.exchange(&request, Default::default())).unwrap();
     assert!(reply.starts_with(b"HTTP/1.1 204"));
     app.max_workers(0);
-    let server = Running::start(Server::new(app));
+    let server = crate::start(Server::new(app));
     assert!(server.ask(&request).starts_with("HTTP/1.1 204"));
     server.finish();
 }
@@ -851,7 +851,7 @@ fn a_layer_that_wraps_a_body_stays_under_the_worker_limit() {
         assert!(ask(&app, path).contains("escaped"));
     }
     app.max_workers(0);
-    let server = Running::start(Server::new(app));
+    let server = crate::start(Server::new(app));
     assert!(server.ask(get("/body")).starts_with("HTTP/1.1 503"));
     server.finish();
 }
@@ -876,7 +876,7 @@ fn compressed_writer_runs_on_the_thread_of_its_connection() {
             .compress(&req.head())
         }),
     );
-    let server = Running::start(Server::new(app));
+    let server = crate::start(Server::new(app));
     let reply = server.ask(b"HEAD / HTTP/1.1\r\nHost: a\r\nAccept-Encoding: gzip\r\n\r\n");
     assert!(reply.starts_with("HTTP/1.1 200"));
     assert!(reply.contains("content-encoding: gzip"));
@@ -889,31 +889,15 @@ fn compressed_writer_runs_on_the_thread_of_its_connection() {
     peer.read_to_end(&mut wire).unwrap();
     assert!(wire.starts_with(b"HTTP/1.1 200"));
     assert!(wire.ends_with(b"\r\n0\r\n\r\n"));
-    let head = wire.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
-    let (mut rest, mut member) = (&wire[head..], Vec::new());
-    loop {
-        let line = rest.windows(2).position(|w| w == b"\r\n").unwrap();
-        let size = std::str::from_utf8(&rest[..line]).unwrap();
-        let size = usize::from_str_radix(size, 16).unwrap();
-        if size == 0 {
-            break;
-        }
-        member.extend_from_slice(&rest[line + 2..][..size]);
-        rest = &rest[line + 2 + size + 2..];
-    }
-    if let Some(decoder) = straumr_test_base::test_peer(straumr_test_base::HostTool::Gzip) {
-        let mut gzip = decoder
-            .command()
-            .arg("-dc")
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        gzip.stdin.take().unwrap().write_all(&member).unwrap();
-        let plain = gzip.wait_with_output().unwrap();
-        assert!(plain.status.success());
-        assert_eq!(plain.stdout, b"in place");
-    }
+    let answer = straumr_test_wire::http1::answer(&wire, b"GET", None).unwrap();
+    assert!(answer.complete && answer.consumed == wire.len());
+    use straumr_test_wire::codings::{Coding, End, matches_output};
+    assert!(matches_output(
+        Coding::Gzip,
+        &answer.data,
+        b"in place",
+        End::Complete
+    ));
     assert!(rx.recv().unwrap());
     assert!(rx.try_recv().is_err(), "HEAD ran the body");
     server.finish();
@@ -995,7 +979,7 @@ fn fixed_writer_cannot_flush_the_last_block_on_an_empty_write() {
             })
         }),
     );
-    let server = Running::start(Server::new(app));
+    let server = crate::start(Server::new(app));
     let wire = server.ask(get("/full"));
     assert!(wire.starts_with("HTTP/1.1 200") && wire.ends_with("\r\n\r\n"));
     assert!(server.ask(get("/ignored")).starts_with("HTTP/1.1 500"));
@@ -1019,7 +1003,7 @@ fn connection_deadline_ends_upload_without_retrying_the_read_slice() {
     let (tx, events) = mpsc::sync_channel(4);
     let mut server = Server::new(app).with_events(tx);
     server.config.transport.connection_timeout = straumr_base::time::Timeout::After(SHORT);
-    let server = Running::start(server);
+    let server = crate::start(server);
     let mut peer = server.connect();
     peer.write_all(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\n\r\n")
         .unwrap();
@@ -1059,7 +1043,7 @@ fn connection_timeout_ends_the_wait_for_a_slot() {
         straumr_base::time::Timeout::After(Duration::from_secs(3600));
     let clock = HandClock::new();
     server.config.transport.clocks.monotonic = Some(clock.handle());
-    let server = Running::start(server);
+    let server = crate::start(server);
     let mut busy = server.connect();
     busy.write_all(&get("/hold")).unwrap();
     seen.recv_timeout(patience()).unwrap();
@@ -1097,7 +1081,7 @@ fn the_blocking_server_needs_no_worker_whatever_thread_it_is_on() {
                 .body(req.body().blocking().collect(BodyLimit(10))?))
         }),
     );
-    let server = Running::start(Server::new(app));
+    let server = crate::start(Server::new(app));
     let mut peer = server.connect();
     for (request, status) in [
         (

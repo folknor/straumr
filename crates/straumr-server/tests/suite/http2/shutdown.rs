@@ -361,7 +361,7 @@ fn an_abort_is_told_of_those_with_a_request_alone() {
     let (tx, events) = mpsc::sync_channel(16);
     let mut server = blocking::Server::new(app).with_events(tx);
     server.config.http2.as_mut().unwrap().prior_knowledge = true;
-    let server = Running::start(server);
+    let server = crate::start(server);
     let connect = || Client::new(Box::new(server.connect()), conn::Config::default());
     let (mut idle, mut busy) = (connect(), connect());
     let first = idle.get("/");

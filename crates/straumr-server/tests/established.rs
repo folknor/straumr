@@ -26,11 +26,7 @@ use straumr_tls::{
     tls::{ClientPolicy, ClientTarget, Connection, NamedGroup, ProtocolVersion},
 };
 
-#[expect(
-    dead_code,
-    reason = "isolated binary uses part of the fixtures checked in suite"
-)]
-mod support;
+use straumr_test_server as support;
 use support::{AnyStop, BEYOND, Running};
 
 fn seen<T>(of: impl Fn(Event) -> Option<T>) -> Vec<T> {
@@ -136,7 +132,9 @@ fn start(kind: Kind, acceptor: Acceptor, clock: Option<straumr_base::Shared<dyn 
             server.listener = straumr_server::ListenerId(FIRST);
             server.config.transport.clocks.monotonic = clock;
             server.admission.handshake_timeout = straumr_base::time::Timeout::After(BEYOND);
-            let running = Running::serving(on_secure, server);
+            let running = Running::on_thread(on_secure, server.shutdown_handle(), move || {
+                server.serve().unwrap().survivors()
+            });
             let number = running.stop.stats().server();
             served(number, Some(on_plain), running.any())
         }

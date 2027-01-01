@@ -71,7 +71,7 @@ fn serve<T>(
             .tcp(listener)
             .with_events(tx);
         config(&mut server.config);
-        Running::serving(addr, server).any()
+        crate::serving(addr, server).any()
     };
     let done = client(addr);
     running.finish();

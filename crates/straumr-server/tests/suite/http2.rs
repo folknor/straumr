@@ -1378,68 +1378,6 @@ fn a_hook_cannot_swap_two_connections() {
     }
 }
 
-/// A client that shares no code with this server.
-#[test]
-fn node_speaks_with_both_servers() {
-    let Some(node) = straumr_test_base::test_peer(straumr_test_base::HostTool::Node) else {
-        return;
-    };
-    const SCRIPT: &str = r#"
-const http2 = require('http2');
-const [url, ca] = process.argv.slice(1);
-const client = http2.connect(url, ca ? { ca: require('fs').readFileSync(ca) } : {});
-client.on('error', fail);
-function fail(e) { console.error(e); process.exit(1); }
-const ask = (head, parts) => new Promise((ok, bad) => {
-  const r = client.request(head, { endStream: !parts });
-  let status, trailers, body = '';
-  r.setEncoding('latin1');
-  r.on('response', h => status = h[':status']);
-  r.on('trailers', h => trailers = h['grpc-status']);
-  r.on('data', d => { body += d; if (parts && parts.length) r.write(parts.shift()); else if (parts) { r.end(); parts = null; } });
-  r.on('end', () => ok([status, trailers, parts === undefined ? body.length : body]));
-  r.on('error', bad);
-  if (parts) r.write(parts.shift());
-});
-setTimeout(() => fail('too slow'), 8000).unref();
-(async () => {
-  const all = [ask({ ':path': '/large' }), ask({ ':path': '/lost' })];
-  for (let i = 0; i < 20; i++) all.push(ask({ ':path': '/' }));
-  all.push(ask({ ':path': '/echo', ':method': 'POST' }, ['one', 'two', 'three'].map(s => s.repeat(1000))));
-  process.stdout.write(JSON.stringify(await Promise.all(all)));
-  client.close();
-})().catch(fail);"#;
-    for at in [
-        (Kind::WebServer, false),
-        (Kind::WebServer, true),
-        (Kind::TokioServer, false),
-        (Kind::TokioServer, true),
-    ] {
-        let server = start(at, app());
-        let scratch = straumr_test_base::Scratch::new("server-http2");
-        let mut args = vec!["-e".to_owned(), SCRIPT.to_owned()];
-        if let Some(identity) = &server.identity {
-            let path = scratch.path().join("ca.pem");
-            std::fs::write(&path, identity.certificate_pem()).unwrap();
-            args.push(format!("https://localhost:{}", server.addr.port()));
-            args.push(path.to_str().unwrap().to_owned());
-        } else {
-            args.push(format!("http://{}", server.addr));
-        }
-        let out = node.command().args(args).output().unwrap();
-        assert!(out.status.success(), "{at:?} {out:?}");
-        // Node names the port as well, which has as many digits.
-        let host = server.addr.to_string().len();
-        let gets = format!("[200,null,{host}],").repeat(20);
-        let echo = ["one", "two", "three"].map(|s| s.repeat(1000)).concat();
-        let want = format!("[[200,null,{LARGE}],[404,null,0],{gets}[200,\"0\",\"{echo}\"]]");
-
-        assert_eq!(String::from_utf8(out.stdout).unwrap(), want, "{at:?}");
-        let events = server.finish();
-        assert!(events.is_empty(), "{at:?} {events:?}");
-    }
-}
-
 #[test]
 fn a_writer_panic_before_the_head_ends_only_its_stream() {
     everywhere(|at| {

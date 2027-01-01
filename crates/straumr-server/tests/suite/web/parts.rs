@@ -1,5 +1,4 @@
 use super::head;
-use crate::support::Running;
 use futures_lite::future::block_on;
 #[cfg(feature = "multipart")]
 use straumr_server::MultipartLimit as Bound;
@@ -201,7 +200,7 @@ fn a_form_can_be_read_in_both_ways_by_turns() {
                 blocking.send(()).unwrap();
             }
         })));
-    let running = Running::start(server);
+    let running = crate::start(server);
     let mut peer = running.connect();
     let length: usize = pieces.iter().map(String::len).sum();
     write!(

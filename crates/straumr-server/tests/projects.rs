@@ -1,15 +1,13 @@
 //! Combinations used by the HTTP services, over local transports.
 
-#[path = "support/bind.rs"]
-mod bind;
 use crate::bind::Loopback as _;
-#[path = "support/dial.rs"]
-mod dial;
 use crate::dial::Dial as _;
 use straumr_server::{
     BodyLimit, Response,
     web::{runtime::Server, *},
 };
+use straumr_test_server::bind;
+use straumr_test_server::dial;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},

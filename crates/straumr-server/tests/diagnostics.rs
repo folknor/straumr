@@ -1,6 +1,4 @@
 //! What the process-wide diagnostics hear of several servers, and whose it is.
-#[path = "support/bind.rs"]
-mod bind;
 use crate::bind::Loopback as _;
 use std::{
     io::{Read, Write},
@@ -22,6 +20,7 @@ use straumr_server::{
 };
 use straumr_test_events::process_events;
 use straumr_test_host::Peer;
+use straumr_test_server::bind;
 use straumr_test_support::HandClock;
 use straumr_test_wait::patience;
 use straumr_tls::tls::{ClientAuth, ClientAuthMode, ServerPolicy};

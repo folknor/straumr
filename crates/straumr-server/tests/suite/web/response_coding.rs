@@ -76,11 +76,7 @@ fn compression_preserves_policy_and_existing_vary() {
 #[cfg(feature = "compression")]
 #[test]
 fn independent_codecs() {
-    use std::{io::Write, process::Stdio};
-    for (coding, tool) in [
-        ("gzip", straumr_test_base::HostTool::Gzip),
-        ("zstd", straumr_test_base::HostTool::Zstd),
-    ] {
+    for (coding, decoder) in [("gzip", Coding::Gzip), ("zstd", Coding::Zstd)] {
         let h = head(&format!("Accept-Encoding: {coding}\r\n"));
         let data = b"abcdefghijk".repeat(100000);
         let mut out = vec![];
@@ -96,21 +92,19 @@ fn independent_codecs() {
         );
         block_on(reply.into_reader().unwrap().read_to_end(&mut out)).unwrap();
         assert!(out.len() < data.len() / 10);
-        if let Some(decoder) = straumr_test_base::test_peer(tool) {
-            let mut cmd = decoder
-                .command()
-                .arg("-dc")
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .spawn()
-                .unwrap();
-            let mut stdin = cmd.stdin.take().unwrap();
-            let sender = std::thread::spawn(move || stdin.write_all(&out).unwrap());
-            let got = cmd.wait_with_output().unwrap();
-            straumr_test_wait::joined("sender", straumr_test_wait::patience(), sender);
-            assert!(got.status.success());
-            assert!(got.stdout == data);
-        }
+        assert!(
+            matches_output(decoder, &out, &data, End::Complete),
+            "{coding}"
+        );
+        let complete = |wire: &[u8]| matches_output(decoder, wire, &data, End::Complete);
+        assert!(!complete(&[]));
+        assert!(!complete(&out[..out.len() - 1]));
+        out.push(0);
+        assert!(!complete(&out));
+        out.pop();
+        out[0] ^= 1;
+        assert!(!complete(&out));
+        assert!(!matches_output(decoder, &out, &data, End::Prefix));
         for r in [
             Response::new(straumr_server::FinalStatus::PARTIAL_CONTENT),
             Response::new(straumr_server::FinalStatus::OK)
@@ -428,19 +422,8 @@ fn http10_compression_ends_at_close() {
     }
 }
 
-/// Bytes without any repetition to speak of.
 #[cfg(feature = "compression")]
-fn noise(len: usize) -> Vec<u8> {
-    let mut x = 0x2545_F491_u32;
-    std::iter::repeat_with(|| {
-        x ^= x << 13;
-        x ^= x >> 17;
-        x ^= x << 5;
-        x.to_le_bytes()[1]
-    })
-    .take(len)
-    .collect()
-}
+use straumr_test_server::coding::noise;
 
 /// A small body that is there is encoded before the head, so the head tells its length, and
 /// one that would get no shorter goes out as it is.
@@ -512,109 +495,32 @@ fn gunzip(packed: &[u8], most: usize) -> Vec<u8> {
     plain.truncate(usize::try_from(dec.total_out()).unwrap());
     plain
 }
-/// Whether that is `whole`. Without a decoder nobody can tell, and it is.
 #[cfg(feature = "compression")]
-fn decodes(coding: &str, packed: &[u8], whole: &[u8]) -> bool {
-    use std::{io::Write, process::Stdio};
-    if coding == "gzip" {
-        return gunzip(packed, whole.len() + 1) == whole;
-    }
-    let Some(peer) = straumr_test_base::test_peer(straumr_test_base::HostTool::Zstd) else {
-        return true;
-    };
-    let mut child = peer
-        .command()
-        .arg("-dc")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    child.stdin.take().unwrap().write_all(packed).unwrap();
-    // It fails over what is missing, after all that it could decode.
-    child.wait_with_output().unwrap().stdout == whole
-}
+use straumr_test_wire::codings::{Coding, End, matches_output};
 
 /// Whatever has been given is with the client while the source waits for it to say so.
 #[cfg(feature = "compression")]
 #[test]
 fn a_compressed_stream_holds_nothing_back_while_its_source_waits() {
-    use futures_lite::future::poll_once;
-    use std::sync::{Mutex, mpsc};
-    use straumr_server::{BLOCK, FinalStatus};
-    use straumr_test_wait::patience;
-    /// Gives a piece, and the next once somebody has seen it.
-    struct Turns(mpsc::Receiver<()>, usize, Vec<u8>);
-    impl std::io::Read for Turns {
-        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            if self.1 > 0 {
-                self.0
-                    .recv_timeout(patience())
-                    .map_err(|_| std::io::Error::other("nobody saw it"))?;
-            }
-            self.1 += 1;
-            if self.1 == 4 {
-                return Ok(0);
-            }
-            buf[..self.2.len()].copy_from_slice(&self.2);
-            Ok(self.2.len())
-        }
-    }
-    for coding in ["gzip", "zstd"] {
-        for kind in ["reader", "writer", "stream"] {
-            for piece in [noise(5), noise(BLOCK)] {
-                let what = format!("{coding}, {kind}, {}", piece.len());
-                let (seen, turn) = mpsc::channel();
-                let mut turns = Turns(turn, 0, piece.clone());
-                let reply = match kind {
-                    "reader" => Reply::reader(FinalStatus::OK, None, turns),
-                    "writer" => Reply::writer(FinalStatus::OK, None, move |out| {
-                        let mut block = vec![0; BLOCK];
-                        loop {
-                            let n = std::io::Read::read(&mut turns, &mut block)?;
-                            if n == 0 {
-                                return Ok(());
-                            }
-                            out.write_all(&block[..n])?;
-                            out.flush()?;
-                        }
-                    }),
-                    _ => {
-                        let (turn, piece) = (Mutex::new(turns.0), piece.clone());
-                        let mut given = 0;
-                        let pieces = futures_lite::stream::poll_fn(move |_| {
-                            if given > 0 && turn.lock().unwrap().try_recv().is_err() {
-                                return std::task::Poll::Pending;
-                            }
-                            given += 1;
-                            let piece = (given < 4).then(|| Ok(piece.clone()));
-                            std::task::Poll::Ready(piece)
-                        });
-                        Reply::chunks(FinalStatus::OK, None, pieces)
+    for (coding, decoder) in [("gzip", Coding::Gzip), ("zstd", Coding::Zstd)] {
+        let h = head(&format!("Accept-Encoding: {coding}\r\n"));
+        use straumr_server::FinalStatus;
+        use straumr_test_server::coding::{Source, progress};
+        progress(
+            coding,
+            |source, turns| {
+                let reply = match source {
+                    Source::Reader => Reply::reader(FinalStatus::OK, None, turns),
+                    Source::Writer => {
+                        Reply::writer(FinalStatus::OK, None, move |out| turns.write(out))
                     }
+                    Source::Stream => Reply::chunks(FinalStatus::OK, None, turns.chunks()),
                 };
-                let h = head(&format!("Accept-Encoding: {coding}\r\n"));
-                let mut reader = reply.compress(&h.view()).into_reader().unwrap();
-                let (mut packed, mut block) = (Vec::new(), vec![0; BLOCK]);
-                let mut whole = Vec::new();
-                for _ in 0..3 {
-                    whole.extend_from_slice(&piece);
-                    while let Some(n) = block_on(poll_once(reader.read(&mut block))) {
-                        packed.extend_from_slice(&block[..n.unwrap()]);
-                    }
-                    // On a worker the rest of it may still be on its way.
-                    while kind != "stream" && !decodes(coding, &packed, &whole) {
-                        let n = block_on(reader.read(&mut block)).unwrap();
-                        assert!(n > 0, "{what}");
-                        packed.extend_from_slice(&block[..n]);
-                    }
-                    assert!(decodes(coding, &packed, &whole), "{what}");
-                    seen.send(()).unwrap();
-                }
-                block_on(reader.read_to_end(&mut packed)).unwrap();
-                assert!(decodes(coding, &packed, &whole), "{what}");
-            }
-        }
+                reply.compress(&h.view()).into_reader().unwrap()
+            },
+            |wire, plain| matches_output(decoder, wire, plain, End::Prefix),
+            |wire, plain| matches_output(decoder, wire, plain, End::Complete),
+        );
     }
 }
 

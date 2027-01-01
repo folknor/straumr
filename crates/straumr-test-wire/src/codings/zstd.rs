@@ -8,7 +8,7 @@
 //! mzstd, the client's decoder, takes nothing that the one of the zstd project refuses. Where it
 //! departs from the format, it says so below, and what this reader makes of it: it takes the same,
 //! it refuses with [`Verdict::Stricter`], or it gives up with [`Verdict::Disputed`].
-use super::{MAX_BYTES, MAX_WINDOW, Reading, Verdict};
+use super::{MAX_WINDOW, Reading, Verdict};
 
 /// What is wrong with the content of a block.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -132,7 +132,7 @@ impl Reading<'_> {
                 self.bytes.truncate(before);
                 return end;
             }
-            if self.bytes.len() > MAX_BYTES {
+            if self.bytes.len() > self.limit {
                 return Err(Verdict::Large);
             }
             if last {

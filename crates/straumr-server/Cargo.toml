@@ -14,6 +14,7 @@ exclude = ["/tests"]
 all-features = true
 
 [dev-dependencies]
+straumr-test-server.workspace = true
 straumr-test-host.workspace = true
 straumr-pki.workspace = true
 proptest = { workspace = true, features = ["std"] }

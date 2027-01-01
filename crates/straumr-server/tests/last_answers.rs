@@ -1,6 +1,4 @@
 //! What a WebSocket on an upgraded TLS stream still hears once the server can send nothing.
-#[path = "support/bind.rs"]
-mod bind;
 use crate::bind::Loopback as _;
 use std::{
     io::{ErrorKind, Read, Write},
@@ -10,6 +8,7 @@ use std::{
 };
 use straumr_host::stream::{LAST_ANSWER_TIME, read_until_loss};
 use straumr_server::tls::{Acceptor, Identity, Stream};
+use straumr_test_server::bind;
 use straumr_test_wait::{eventually, patience, watched};
 use straumr_tls::{
     TlsStream,

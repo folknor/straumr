@@ -1,7 +1,7 @@
-//! Shared fixtures are checked for unused code here. Tests that own process state run separately.
+//! Tests that own process state run separately.
 
-#[path = "../support/bind.rs"]
-mod bind;
+use straumr_test_server as support;
+use straumr_test_server::bind;
 #[cfg(all(
     feature = "web",
     feature = "tokio",
@@ -9,12 +9,9 @@ mod bind;
     feature = "form",
     feature = "multipart"
 ))]
-#[path = "../support/dial.rs"]
-mod dial;
-#[path = "../support/drivers.rs"]
-pub mod drivers;
-#[path = "../support/mod.rs"]
-mod support;
+use straumr_test_server::dial;
+#[cfg(all(feature = "web", feature = "tokio"))]
+use straumr_test_server::drivers;
 
 mod callback;
 mod callback_cancellation;
@@ -28,10 +25,27 @@ mod filter;
 mod http2;
 mod making_room;
 mod refusals;
-#[path = "../support/script.rs"]
-mod script;
+use straumr_test_server::script;
 mod streams;
 mod stub;
 mod upgraded;
 mod web;
 mod web_blocking;
+
+// These constructors need the web feature. The shared kit must leave the
+// features of straumr-server to the target being tested.
+#[cfg(feature = "web")]
+fn start(server: straumr_server::web::blocking::Server) -> support::Running {
+    let (listener, addr) = support::loopback();
+    serving(addr, server.tcp(listener))
+}
+
+#[cfg(feature = "web")]
+fn serving(
+    addr: std::net::SocketAddr,
+    server: straumr_server::web::blocking::Server,
+) -> support::Running {
+    support::Running::on_thread(addr, server.shutdown_handle(), move || {
+        server.serve().unwrap().survivors()
+    })
+}

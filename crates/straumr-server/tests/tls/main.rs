@@ -1,9 +1,5 @@
-//! HTTPS over every listener, against our own client, OpenSSL and Node.
-#[path = "../support/bind.rs"]
-mod bind;
+//! HTTPS over every listener, against our own client.
 use crate::bind::Loopback as _;
-#[path = "../support/dial.rs"]
-mod dial;
 use crate::dial::Dial as _;
 use std::{
     io::{self, ErrorKind, Read, Write},
@@ -25,6 +21,8 @@ use straumr_server::{
     web::{self, App, ContextInfo, Reply, runtime},
 };
 use straumr_test_host::Peer;
+use straumr_test_server::bind;
+use straumr_test_server::dial;
 use straumr_test_support::HandClock;
 use straumr_test_wait::{eventually, patience};
 use straumr_tls::{
@@ -37,14 +35,8 @@ use straumr_tls::{
 };
 use straumr_ws::ServerHandshake;
 
-#[path = "../support/drivers.rs"]
-pub mod drivers;
-#[expect(
-    dead_code,
-    reason = "the TLS observer needs a process of its own, fixtures are checked in suite"
-)]
-#[path = "../support/mod.rs"]
-mod support;
+use straumr_test_server as support;
+use straumr_test_server::drivers;
 use support::{AnyStop, BEYOND, PROMPT, Running};
 
 mod identities;
@@ -253,7 +245,10 @@ fn timed(
             server.admission.max_pending = 1;
             server.config.transport.clocks.monotonic = clock;
             stats = server.shutdown_handle().stats();
-            Running::serving(addr, server).any()
+            Running::on_thread(addr, server.shutdown_handle(), move || {
+                server.serve().unwrap().survivors()
+            })
+            .any()
         }
         Kind::TokioServer => {
             let (listener, addr) = support::loopback();

@@ -755,7 +755,7 @@ fn serve(app: App, server: bool, config: Config) -> (Peer, Box<dyn FnOnce()>) {
     if server {
         let mut server = Server::new(app);
         server.config = config;
-        let running = support::Running::start(server);
+        let running = crate::start(server);
         let peer = running.connect();
         return (peer, Box::new(move || running.finish()));
     }

@@ -1,7 +1,7 @@
 use super::*;
 
 /// Every field is named, so that a new one does not compile until somebody has decided whether
-/// `docs/timeouts-and-errors.md` lists it. `tuning::guide::guide_server` compares the numbers there.
+/// `docs/timeouts-and-errors.md` lists it.
 #[test]
 fn every_setting_of_the_server_is_known() {
     let Server {
@@ -26,4 +26,8 @@ fn every_setting_of_the_server_is_known() {
     );
     assert_eq!(poll_retry.get(), std::time::Duration::from_millis(25));
     assert_eq!(session_output, 32 << 20);
+    assert_eq!(
+        session_output as u64,
+        straumr_ws::Limits::DEFAULT_MAX_OUTPUT
+    );
 }

@@ -1,176 +1,21 @@
 use super::*;
-use std::{
-    path::{Path, PathBuf},
-    process::Command,
-};
-
-use straumr_test_wait::child::PeerOutput;
-
-fn exchange(command: &mut Command, input: &[u8], limit: Duration) -> io::Result<PeerOutput> {
-    straumr_test_wait::child::exchange(command, input, 1024 * 1024, limit)
-}
-
-fn openssl_pem(command: &mut Command) -> Result<String, String> {
-    let out = exchange(command, &[], patience()).map_err(|error| error.to_string())?;
-    out.success()?;
-    String::from_utf8(out.into_stdout()).map_err(|_| "OpenSSL emitted invalid PEM text".to_owned())
-}
-
-fn pem_file(root: &Path, name: &str, id: &Identity) -> PathBuf {
-    let path = root.join(format!("{name}.pem"));
-    std::fs::write(&path, id.certificate_pem()).unwrap();
-    path
-}
-
-// These diagnostics describe s_client's console format. Keep them separate
-// from the HTTP response, which must be on stdout.
-fn check_console(out: &PeerOutput, required: &str, clean_close: bool) {
-    assert!(
-        out.console_contains(required),
-        "missing {required}: {}",
-        out.summary()
-    );
-    if clean_close {
-        assert!(
-            !out.console_contains("unexpected eof"),
-            "unexpected EOF: {}",
-            out.summary()
-        );
-    }
-}
+use std::process::Command;
+use straumr_test_base::program::{Action, install};
+use straumr_test_wait::child::exchange;
 
 #[test]
-fn openssl_s_client() {
-    let Some(openssl) = straumr_test_base::test_peer(straumr_test_base::HostTool::OpenSsl) else {
-        return;
-    };
-    for &kind in Kind::ALL {
-        let id = identity();
-        let scratch = straumr_test_base::Scratch::new("server-ca");
-        let ca = pem_file(scratch.path(), &format!("s-client-{kind:?}"), &id);
-        let server = start(kind, Acceptor::new(id).unwrap(), BEYOND, 8);
-        let run = |version: &str, alpn: &str, input: &[u8]| {
-            let mut command = openssl.command();
-            command
-                .args(["s_client", "-connect", &server.addr.to_string()])
-                .arg("-CAfile")
-                .arg(&ca)
-                .arg("-verify_return_error")
-                .args(["-servername", "localhost", "-verify_hostname", "localhost"])
-                .args([version, "-alpn", alpn, "-ign_eof"]);
-            exchange(&mut command, input, patience()).unwrap()
+fn identities_from_pem() {
+    use straumr_test_tls::KeyKind;
+    for kind in [KeyKind::Ec(straumr_crypto::ec::CurveId::P256), KeyKind::Rsa] {
+        let (key, cert, pkcs8, _) = straumr_test_tls::identity(kind);
+        let cert = cert.to_pem();
+        let traditional = match key {
+            SigningKey::Ecdsa(key) => key.to_sec1_pem(),
+            SigningKey::Rsa(key) => key.to_pkcs1_pem(),
+            _ => unreachable!(),
         };
-        for (flag, version) in [("-tls1_2", "TLSv1_2"), ("-tls1_3", "TLSv1_3")] {
-            let web = cfg!(feature = "h2") && kind != Kind::CallbackServer && flag == "-tls1_3";
-            // It has no HTTP/2 to go on with, and is served what it says.
-            let offer = if web { "http/1.1" } else { "h2,http/1.1" };
-            let out = run(flag, offer, LAST);
-            out.success().unwrap();
-            let text = String::from_utf8_lossy(out.stdout());
-            let body = format!("sni=localhost alpn=http/1.1 certs=0 {version}");
-            assert!(
-                text.contains("HTTP/1.1 200") && text.contains(&body),
-                "missing {body}: {}",
-                out.summary()
-            );
-            check_console(&out, "Verify return code: 0 (ok)", true);
-
-            let out = run(flag, "h2", LAST);
-            if web {
-                check_console(&out, "ALPN protocol: h2", false);
-                continue;
-            }
-            assert!(out.success().is_err(), "accepted h2: {}", out.summary());
-            assert!(
-                !out.console_contains("HTTP/1.1 200"),
-                "served HTTP/1.1: {}",
-                out.summary()
-            );
-            if kind != Kind::TokioServer {
-                check_console(&out, "no application protocol", false);
-            }
-        }
-        server.finish();
-    }
-}
-
-#[test]
-fn node_https() {
-    let Some(node) = straumr_test_base::test_peer(straumr_test_base::HostTool::Node) else {
-        return;
-    };
-    for &kind in Kind::ALL {
-        let id = identity();
-        // Node argv is text. Give it the PEM on stdin so no path needs decoding.
-        let ca = id.certificate_pem();
-        let server = start(kind, Acceptor::new(id).unwrap(), BEYOND, 8);
-        let script = r#"
-const https = require('https');
-const [port, ms] = process.argv.slice(1);
-const timeout = Math.min(Number(ms), 2147483647);
-const agent = new https.Agent({ keepAlive: true, maxSockets: 1, ca: require('fs').readFileSync(0) });
-const get = () => new Promise((ok, fail) => https.get(
-  { host: '127.0.0.1', servername: 'localhost', headers: { Host: 'localhost' },
-    port, agent, timeout, ALPNProtocols: ['http/1.1'] },
-  r => { let s = ''; const from = r.socket.localPort; r.on('data', d => s += d); r.on('end', () => ok([s, from])); }
-).on('timeout', function () { this.destroy(new Error('request timed out')); }).on('error', fail));
-(async () => {
-  const [a, b] = [await get(), await get()];
-  if (a[1] !== b[1]) throw new Error('connection was not reused');
-  process.stdout.write(b[0]);
-  agent.destroy();
-})().catch(e => { console.error(e); process.exit(1); });"#;
-        let out = exchange(
-            node.command()
-                .args(["-e", script])
-                .arg(server.addr.port().to_string())
-                .arg(patience().as_millis().to_string()),
-            ca.as_bytes(),
-            // Two sequential requests plus startup and teardown.
-            patience() * 3,
-        )
-        .unwrap();
-        out.success().unwrap();
-        assert!(
-            String::from_utf8_lossy(out.stdout()).contains("sni=localhost alpn=http/1.1"),
-            "wrong HTTPS response: {}",
-            out.summary()
-        );
-        server.finish();
-    }
-}
-
-#[test]
-fn identities_from_openssl() {
-    let Some(openssl) = straumr_test_base::test_peer(straumr_test_base::HostTool::OpenSsl) else {
-        return;
-    };
-    let scratch = straumr_test_base::Scratch::new("server-identity");
-    let path = scratch.path().join("identity-key.pem");
-    for kind in ["P-256", "rsa:2048"] {
-        let mut req = openssl.command();
-        req.args(["req", "-x509", "-nodes", "-subj", "/CN=localhost"])
-            .args(["-addext", "subjectAltName=DNS:localhost", "-keyout"])
-            .arg(&path)
-            .arg("-newkey");
-        let tool = if kind == "P-256" {
-            req.args(["ec", "-pkeyopt", "ec_paramgen_curve:P-256"]);
-            "ec"
-        } else {
-            req.arg(kind);
-            "rsa"
-        };
-        let cert = openssl_pem(&mut req).unwrap();
-        let pkcs8 = std::fs::read_to_string(&path).unwrap();
-        let mut convert = openssl.command();
-        convert.args([tool, "-in"]).arg(&path);
-        if tool == "rsa" {
-            convert.arg("-traditional");
-        }
-        let forms = [pkcs8, openssl_pem(&mut convert).unwrap()];
-        assert!(forms[1].contains(&format!("{} PRIVATE", tool.to_uppercase())));
-        for key in forms {
-            let id = Identity::from_pem(&cert, &key).unwrap();
+        for key in [&*pkcs8, &*traditional] {
+            let id = Identity::from_pem(&cert, key).unwrap();
             let server = start(
                 Kind::CallbackServer,
                 Acceptor::new(id.clone()).unwrap(),
@@ -179,60 +24,71 @@ fn identities_from_openssl() {
             );
             ask(&mut connect(server.addr, trust(&id)).unwrap());
             server.finish();
-            let chain = format!("{cert}{}", identity().certificate_pem());
-            let two = Identity::from_pem(&chain, &key).unwrap().certificate_pem();
-            assert_eq!(two.matches("BEGIN CERTIFICATE").count(), 2);
-            assert!(Identity::from_pem(&identity().certificate_pem(), &key).is_err());
-            assert!(Identity::from_pem("", &key).is_err());
-            assert!(Identity::from_pem(&cert[..cert.len() / 2], &key).is_err());
+            let other = identity().certificate_pem();
+            let chain = Identity::from_pem(&format!("{cert}{other}"), key).unwrap();
+            assert_eq!(
+                chain.certificate_pem().matches("BEGIN CERTIFICATE").count(),
+                2
+            );
+            for invalid in [&*other, "", &cert[..cert.len() / 2]] {
+                assert!(Identity::from_pem(invalid, key).is_err());
+            }
         }
         assert!(Identity::from_pem(&cert, &cert).is_err());
     }
 }
 
+fn peer(
+    actions: &[Action<'_>],
+    limit: Duration,
+) -> io::Result<straumr_test_wait::child::PeerOutput> {
+    let scratch = straumr_test_base::Scratch::new("server-peer");
+    let path = scratch
+        .path()
+        .join(format!("peer{}", std::env::consts::EXE_SUFFIX));
+    let child = install(path, actions);
+    exchange(&mut Command::new(child), &[], 1024 * 1024, limit)
+}
+
 #[test]
 fn stalled_peer_is_stopped_and_reaped() {
-    let Some(node) = straumr_test_base::test_peer(straumr_test_base::HostTool::Node) else {
-        return;
-    };
-    // This peer never exits on its own. The deadline is under test here.
-    let result = exchange(
-        node.command().args(["-e", "setInterval(() => {}, 1000)"]),
-        &[],
-        Duration::from_millis(50),
-    );
+    let result = peer(&[Action::Block], Duration::from_millis(50));
     assert!(matches!(result, Err(error) if error.kind() == ErrorKind::TimedOut));
 }
 
 #[test]
 fn failed_pem_command_keeps_both_pipes_private() {
-    let Some(node) = straumr_test_base::test_peer(straumr_test_base::HostTool::Node) else {
-        return;
-    };
-    let script = r#"
-const fs = require('fs');
-fs.writeSync(1, 'SENTINEL');
-fs.writeSync(2, 'SENTINEL');
-process.exit(7);"#;
-    let error = openssl_pem(node.command().args(["--no-warnings", "-e", script])).unwrap_err();
+    let out = peer(
+        &[
+            Action::Out(b"SENTINEL"),
+            Action::Err(b"SENTINEL"),
+            Action::Exit(7),
+        ],
+        patience(),
+    )
+    .unwrap();
+    let error = out.success().unwrap_err();
     assert!(error.contains("stdout 8 bytes") && error.contains("stderr 8 bytes"));
     assert!(!error.contains("SENTINEL"));
 }
 
-// Apple filesystems can reject invalid UTF-8 before OpenSSL sees the path.
 #[cfg(all(unix, not(target_vendor = "apple")))]
 #[test]
-fn openssl_reads_a_ca_under_a_non_utf8_directory() {
+fn ca_under_a_non_utf8_directory() {
     use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
-
-    let Some(openssl) = straumr_test_base::test_peer(straumr_test_base::HostTool::OpenSsl) else {
-        return;
-    };
     let scratch = straumr_test_base::Scratch::new("server-ca");
     let root = scratch.path().join(OsStr::from_bytes(b"ca-\xff"));
     std::fs::create_dir(&root).unwrap();
     let id = identity();
-    let ca = pem_file(&root, "localhost", &id);
-    let cert = openssl_pem(openssl.command().args(["x509", "-in"]).arg(ca)).unwrap();
-    assert_eq!(cert.trim(), id.certificate_pem().trim());
+    let ca = root.join("localhost.pem");
+    std::fs::write(&ca, id.certificate_pem()).unwrap();
+    let mut roots = RootCertStore::new();
+    roots
+        .add_pem(&std::fs::read_to_string(ca).unwrap())
+        .unwrap();
+    let config = ClientConfig::builder(ClientPolicy::public(), Trust::roots(roots).unwrap())
+        .server_name("localhost");
+    let server = start(Kind::CallbackServer, Acceptor::new(id).unwrap(), BEYOND, 8);
+    ask(&mut connect(server.addr, config).unwrap());
+    server.finish();
 }

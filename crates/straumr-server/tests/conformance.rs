@@ -7,10 +7,6 @@
 //! all of them, and why a driver lacks it is said at [`Needs`].
 //!
 //! One test, because the diagnostics observer belongs to the whole process.
-#[path = "support/bind.rs"]
-mod bind;
-#[path = "support/script.rs"]
-mod script;
 use crate::bind::Loopback as _;
 use futures_lite::{AsyncReadExt as _, future::block_on};
 use std::{
@@ -39,6 +35,8 @@ use straumr_server::{
     web::{self, App, ContextInfo, Reply, runtime},
 };
 use straumr_test_host::{Peer, SkewedClock};
+use straumr_test_server::bind;
+use straumr_test_server::script;
 use straumr_test_support::HandClock;
 use straumr_test_wait::{eventually, join_woken, patience, woken_within};
 
@@ -54,10 +52,9 @@ static SKEW: AtomicU64 = AtomicU64::new(0);
 const LIMIT: u64 = 8;
 const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
 
-#[path = "support/drivers.rs"]
-pub mod drivers;
 use Driver::*;
 use drivers::Driver;
+use straumr_test_server::drivers;
 
 use Delivery::*;
 use drivers::{Delivery, HTTP1};

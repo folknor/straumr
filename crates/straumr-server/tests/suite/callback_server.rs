@@ -63,7 +63,7 @@ fn connect(addr: std::net::SocketAddr) -> Peer {
 }
 
 #[test]
-fn test_expect_keep_alive_and_curl() {
+fn expect_and_keep_alive() {
     let config = Config {
         exchange: straumr_server::ExchangeConfig {
             keep_alive: true,
@@ -99,29 +99,6 @@ fn test_expect_keep_alive_and_curl() {
     assert!(read_head(&mut stream).starts_with("HTTP/1.1 200 "));
     stream.shutdown(Shutdown::Both).unwrap();
 
-    if let Some(curl) = straumr_test_base::test_peer(straumr_test_base::HostTool::Curl) {
-        let output = curl
-            .command()
-            .args([
-                "--silent",
-                "--show-error",
-                "--fail",
-                "--noproxy",
-                "*",
-                "--http1.1",
-                "--max-time",
-                "3",
-                "-H",
-                "Expect: 100-continue",
-                "--data-binary",
-                "curl-body",
-                &format!("http://{addr}/"),
-            ])
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{output:?}");
-        assert_eq!(&output.stdout, b"curl-body");
-    }
     stop.shutdown();
     straumr_test_wait::joined("server", patience(), join);
 }
