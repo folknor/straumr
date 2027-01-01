@@ -34,18 +34,11 @@ Two questions on how to read 2 and 4, decided the same day:
   Everything else needs one.
 - To 4: the compiler that built the tests is no program of the host in this sense. A test may ask `rustc` what it turns on for a CPU.
 
-What follows from this for the two reports:
-
-- A2.8 and A2.9 are deletions. The tables called UNSURE in A2.9 are generated if a wrong number would hurt
-  someone, else the check goes.
-- A7: 79 of the 122 includes do not pass the proposed rule by their form.
-
 ## What goes wrong today
 
 - B1.1: SFTP can take `ssh` from the working directory and give it the password.
 - B11.1: SFTP prefers `/usr/bin/ssh` to the PATH that a caller has set, and passwords need a `printenv` in
   one of two fixed places.
-- A2.8, A2.9: unit tests of published crates do not compile from the package.
 - C: a test fails or passes by what is installed here.
 
 ## Part A. Files read as text, and ways round the module system
@@ -56,10 +49,6 @@ Searches were `git grep` on 4ee1f08c; line numbers are from that commit. Paths b
 `crates/straumr-` where it is clear (`tls/src/...` is `crates/straumr-tls/src/...`).
 "Packaged" means the file is in the crate that would be published; manifests exclude `/tests`,
 and crypto, pki and tls also exclude `testdata`. Symlinks in the tree were not searched for.
-
-### A1. `include!`
-
-No uses. The textlint `no-included-code` in brokkr.toml denies it in crates/ and devtools/.
 
 ### A2. `include_str!` and `include_bytes!` (122 uses)
 
@@ -83,15 +72,6 @@ There is no other way to doctest a file.
 `cfg(doctest)`. Same reason and same requirement as 2.1. Only an unpublished crate may leave its
 directory like this.
 
-#### A2.9 Docs and README read as text by tests - 16
-
-HACK (14), phrases of prose asserted:
-
-- `test-support/src/guide.rs:4,5` (`GUIDE`, `SECURITY`: the hub, used from many crates)
-
-Packaging: a `docs/` path never ships, so each such unit test in a published `src/` fails to
-compile from the package. README and NOTICE paths inside the own crate are fine.
-
 ### A4. Run-time reads of the repository from Rust
 
 | Sites | What | Verdict |
@@ -114,105 +94,8 @@ the package; no `option_env!`. The only build script is `test-compiler/build.rs`
 - Custom cfgs (`straumr_probe`, bench) and `#[no_mangle]` in the fuzz engine's coverage hook:
   instrumentation, not reads of files.
 
-### A7. Denying by default
-
-#### Mechanism
-
-brokkr textlint. It reads all text, so it also sees code under inactive cfgs, other platforms,
-`cfg(doctest)` items, tests and macro bodies. The repository already uses it for `include!`.
-
-Clippy is not recommended:
-
-- `disallowed-macros` (a style lint, active only when configured) is not used here. Its upstream
-  UI test covers `println`, `vec`, `cfg`, derives and own macros, none of the include family. By
-  the rustc source of `include_str!`/`include_bytes!` an expression use probably is caught;
-  `include!` of items and `#[doc = include_str!(..)]` are doubtful. None of this was tested.
-- It sees only what is compiled, reads only the nearest clippy.toml
-  (`crates/straumr-sftp/clippy.toml` would need a copy, and `check_workspace.py` compares only
-  `disallowed-methods` between them).
-- `disallowed-methods` on `std::fs` reads would hit legitimate run-time code and says nothing
-  about which file is read.
-
-#### Proposed rules
-
-The first replaces `no-included-code`. Not run through brokkr; in particular check how
-`multiline` combines with `except`, as assumed here (any line of the match may excuse it, which
-is what `test_textlint_examples` models).
-
-```toml
-# A file is a module or the data of a test. Nothing else takes a file in.
-[[textlint]]
-name = "no-included-files"
-pattern = '\binclude(?:_str|_bytes)?!\s*[(\[{][^)\]}]*[)\]}]|\buse\s+(?:::)?(?:std|core)::[^;]*\binclude(?:_str|_bytes)?\b'
-multiline = true
-require_live_paths = true
-paths = ["crates/**/*.rs", "devtools/**/*.rs"]
-except = [
-    # The crate's README as its documentation and doctests.
-    'doc\s*=\s*include_str!\("\.\./README\.md"\)',
-    # Test data of the crate itself.
-    '"(?:\.\./)+testdata/',
-]
-allow_marker = "// embedded:"
-allow_marker_above = 1
-message = "a test does not read source or docs, and a crate does not take another's files; share fixtures through straumr-test-base, or state after '// embedded:' why this file is data of the program"
-
-[[textlint]]
-name = "no-path-modules"
-pattern = '#!?\[\s*(?:cfg_attr\s*\([^\]]*?)?\bpath\s*='
-multiline = true
-require_live_paths = true
-paths = ["crates/**/*.rs", "devtools/**/*.rs"]
-allow_marker = "// path:"
-allow_marker_above = 1
-message = "a module is where its name says; a test root with parts is tests/NAME/main.rs, and shared test code is a kit crate"
-```
-
-Add to the textlint cases in `scripts/tests/test_checks.py` (rejected unless noted):
-`include_str!("../model.rs")`, `include!("x.rs")`,
-`include_str!("../../straumr-pki/testdata/a.pem")`, `include_str!(\n    "../../../docs/a.md"\n)`,
-`use core::include_str as text;`, `#[path = "support/bind.rs"]`,
-`#[cfg_attr(unix, path = "a.rs")]`; accepted: the README attribute and
-`include_str!("../testdata/a.pem")`.
-
-#### How many
-
-- Passing by form: 44 (13 README, 24 own testdata, 6 `pem.rs`, 1 `SHA256SUMS`).
-- Markers that are certain: 7 (`family-tests/src/lib.rs` 2, test-compiler 4,
-  `node.mjs` 1).
-- Up to 9 more if the UNSURE sites of 2.10 and 2.11 stay: 16 in all.
-- `#[path]`: three CPU module selections in crypto, each with its reason at the site.
-
-#### What the rules cannot see
-
-- Macros from elsewhere or procedural macros that read files, and generated code outside the
-  tree (`OUT_DIR`).
-- A renamed macro reached other than by `use std::` or `use core::` as written above.
-- Whether `testdata/` after `../` is really the crate's own: a path that climbed above the crate
-  to a `testdata/` higher up would pass. There is none today. The stronger check is a script that
-  resolves every include path and rejects one leaving the crate.
-- Run-time reads (`fs::read_to_string` of a source file). A test could swap `include_str!` for
-  that. Worth a second look after the clean-up; a textlint on `CARGO_MANIFEST_DIR` with the
-  current owners would narrow it (18 sites).
-- Sharing through `mod support;` from several test roots, `[[bin]]`/`[[test]]` `path` keys in
-  manifests, symlinks.
-- Doc checks in Python (section 5).
-
-#### Size of the clean-up
-
-- Includes: 58 HACK sites (32 source, 20 docs, 6 cross-crate). The 6 are a small move of three
-  files' constants. The 52 others are mostly test assertions to delete or replace by generation;
-  that is the part that needs the owner's decision on docs checking, and it takes the
-  `straumr-test-support` guide helpers and their callers with it.
-- `#[path]`: 104 HACK sites. The 65 layout ones are file moves and renames. The 39 shared ones
-  need kit crates or merged test targets, which is real work.
-- The rules should land with the conversion, or with markers naming each remaining site, since
-  the gate fails otherwise. Several agents were editing the affected crates during this audit.
-
 ### A8. Not established
 
-- Whether clippy `disallowed-macros` catches each include macro, including in doc attributes.
-- The proposed textlints were not run.
 - Whether each source or doc assertion has a behavioural test that already covers it.
 - Whether shared test support can move to kit crates as it is.
 - Symlinks; `git log -S` history for each single site (reasons above come from comments, code and
@@ -231,27 +114,11 @@ directory and give it the askpass secret. Ends with straumr#251.
 
 Not findings: wpad test literals pin `HostFile::path` on purpose; the proxy helper and SFTP environment allowlists serve different programs.
 
-### B2. Values nobody can find, change or trust
-
-What works: per-crate `tuning.rs`/`limits.rs` with textlint owners, and guide tests that hold docs tables to constants (proxy, http, host, family `settings.rs`).
-
-#### B2.2 Process limits table
-- Brief 16 generates the table in docs/timeouts-and-errors.md. Use host `process::Reaper::{CHILD_LIMIT, REPORT_CAPACITY, WARN_AFTER}` (feature `process`), dial `socket::DnsPool::{DEFAULT_CAPACITY, WAITER_LIMIT}` and `tls::RootPool::{PROCESS_LIMIT, WAITER_LIMIT}`, and TLS `VerifierStats::current()` with either async driver.
-- Child reservations and queued reports are independent fixed limits. The last reporter start failure and omission counts are kept separately. The default DNS pool is shared. `DialOptions::dns` can select an independent pool. Waiters are bounded per pool. Dial configured root loads have one fixed process ceiling and optional additional group limits via `TlsPolicy::lazy`. The fixed waiter bound applies separately to each admission queue and each shared load. Direct PKI calls are outside these pools.
-- TLS verifier checks and signer descriptor waits share one fixed crew. Use `thread_limit`, `guaranteed` per purpose, `at_once_limit`, `signer_limit`, `abandoned_limit` (threshold for refusing new checks), `idle_limit` and `idle_timeout`.
-
 ### B3. One channel, one implementation
 
 Searched: `print!`/`eprint!`/`dbg!`/`io::stderr`, `log::`/`tracing::`, every `telemetry.rs`.
 
 Production output is clean. What matched is test, probe or generator code (`crypto/src/cpu.rs`, `probe.rs`, `point.rs` table generator, `memcheck.rs`, `proxy/src/pac/engine/cfnetwork.rs:705`) and the deliberate stderr of the lock order check (`base/src/lock/order.rs`). Levels are typed per event and consistent where read (peer-caused Debug, local shortage Warn, invariant Error), and events carry connection, server or binding numbers.
-
-#### B3.1 Nothing holds "no direct output"
-- `docs/lints.md:37` lists `print_stdout`/`print_stderr` as left out; only `crates/straumr-crypto/src/lib.rs:17` denies one, in tests. `diagnostic-facade-owner` covers `log`/`tracing` only.
-- Shape: deny both (and `dbg_macro`) in `[workspace.lints]`, with `expect` at the probe and bench sites. Enforce: Cargo.toml lints.
-
-#### B3.2 Proxy summaries
-- In `crates/straumr-proxy/src/model.rs`, four variants of `ProxySettingsFailure` and six of `ProxyRouteFailure` still carry a bare I/O kind. Change these to `straumr_base::IoCode` with the projections in `error/discovery.rs` and `error/stage.rs`. Keep the existing grouping by kind in `resolver/changes.rs` so distinct raw codes do not consume extra slots. Test settings and route delivery with system and synthetic failures.
 
 ### B4. Errors
 
@@ -376,9 +243,8 @@ outcomes over our own SSH client, including the OpenSSH 10.7 run of straumr#245.
 
 ## Part D. Per-agent tasks
 
-Give one numbered brief to one agent. The decisions at the top govern every brief, including the
-exceptions proposed in A7. Start by finding the current
-callers, including indirect ones. The counts at 4ee1f08c are search aids. For each B finding,
+Give one numbered brief to one agent. The decisions at the top govern every brief.
+Start by finding the current callers, including indirect ones. The counts at 4ee1f08c are search aids. For each B finding,
 verify the behaviour before changing it. If it has gone away, report the evidence. Where a proposal
 would change a public policy, identify the choice and its consequences before treating it as settled.
 
@@ -408,7 +274,7 @@ From the review of both plans on 2027-01-01 (Codex, write-l4), attached to strau
 | B. Contracts | SSH 1 with 10 and 21. 02 designs the recorder with SSH. 03, 04. 13-15 begin | Write and read accounting, waits, signer wake, test entry, recording format |
 | C. Parts | SSH 2. 06-12 as soon as their fixtures, CPU work and helpers are there. | SSH's work in crypto goes in turn with 06, in the fuzzers with 04. The new crate is in the gate from its first commit |
 | D. Transport | SSH 3, then 4. 18. 23 after 11, on its own. 13-15 end | The recording with RSA and GCM. The clock changes of 21 |
-| E. Services | SSH 5. 17 after 18 and 07. The rest of 21. 16 prepares | |
+| E. Services | SSH 5. 17 after 18 and 07. The rest of 21. | |
 | F. Preparation | SSH 6. 10 ends. 13, 15 and 24 prepare what replaces the SFTP benches, family tests and CI rules | Both drivers and every behaviour that survives are shown to work |
 | G. Switch | SSH 7, with one owner for everything that it touches | Old constructors, process code, fixtures and required tests go together |
 | H. End | 16 ends against the final constants. 24 retires HostTool and ends. SSH 8 and 02 finish the live runs | |
@@ -426,7 +292,7 @@ From the same review. **They win over the briefs below**, so read the row of you
 | 16 | 16 waits for the last SFTP constants |
 | 18-21 | 18 before 16, 17 and 21. An error keeps its kind and the system's cause where host wraps it |
 | 22 | Stays dropped. The choice of an askpass mechanism named under "Production behaviour" is gone too |
-| 24 | The draft rule in A7 misses spaces before `!` and some aliases, and does not show that a path stays in its crate. Package checks are not in `brokkr check`: name the gate, the package checks and the release checks apart |
+| 24 | Package checks are not in `brokkr check`: name the gate, the package checks and the release checks apart |
 
 ### Dispatch and ownership
 
@@ -435,7 +301,7 @@ From the same review. **They win over the briefs below**, so read the row of you
   change what it reads.
 - Start 01-04 together. Once 01 gives the child program interface and 02 gives the replay
   interface, dispatch 06-12 by crate. They can prepare cases while the helpers are being built.
-  Run 12-15 on separate paths alongside them. Finish 16 after 18 and the last guide caller.
+  Run 12-15 on separate paths alongside them. Finish 16 after the SSH switch.
 - The scope of a crate includes its tests and manifest. Each owner updates the callers and
   documentation of their change. Schedule edits to the same file in sequence, including
   manifests, Cargo.lock, shared guides and scripts. Hand off the actual paths and test names
@@ -496,19 +362,12 @@ in `crates/straumr-family-tests/tests/{family/errors,log,subjects}.rs` with the
 surviving behaviours. Keep the stream checks in `entropy.rs`, `interrupted.rs` and
 `settings.rs` working across the switch. Coordinate with 10 on the peer and its tests.
 
-**16. Guide cleanup and generation - test-support, table generator and affected guides
-(A2.9, B2.2).** Inventory indirect users before deletion and remove the entire unused guide
-API and dependencies. Decide each candidate including PBES2 and proxy variables. Generate the HTTP client defaults
-and timeout tables in `docs/timeouts-and-errors.md` from `straumr_http::Config::default()`
-with h2 enabled, including its ClientLimits getters and embedded DialOptions. The time and
-memory budgets affect deployment sizing.
-The portable proxy comparisons are `PORTABLE` in `crates/straumr-family-tests/tests/proxy_variables/cases.rs`.
-Keep the Unix-only simultaneous spellings separate. Proxy timeout and limit defaults come from
-`ProxyConnector::settings`, `ResolverBuilder::times` and `PacTuning::default` with PAC enabled.
-Generate consequential tables directly from owning constants, including the process limits
-in B2.2. Verify reproducible generation without parsing prose. Check published unit-test
-sources no longer require checkout-only docs, tools or sibling data. Report any packaging
-limitations separately.
+**16. SFTP guide tables after the SSH switch.** Once the client has its final
+constants, add its tables in `docs/timeouts-and-errors.md` to the family example
+`guide_tables`. Supply the named tables from the SFTP defaults and mark their regions
+like those of the other crates. Keep the SFTP timeout ceiling separate from
+`MAX_WAIT`. Run `brokkr run --debug guide_tables` and verify a repeat with
+`brokkr run --debug guide_tables -- --check`.
 
 ### Production behaviour
 
@@ -516,14 +375,12 @@ These are proposed work packages. The decisions at the top do not settle the cho
 askpass mechanism, a PAC engine or a new public API. Keep those choices separate from the
 test conversions so they can be reviewed on their own merits.
 
-**19. Proxy diagnostic summaries (B3.2).** Finish the two nested failure types after 23.
-
 **22. Password delivery - dropped (B9.1, B11.1).** straumr#251 logs in by itself and needs no askpass.
 
 ### Integration and acceptance
 
-**24. Gate and release - workspace lints, brokkr configuration, common script tests, CI,
-remaining test-base lookup and release reference (A1-2, A7-8, B3.1, C1-5).** Start by
+**24. Gate and release - brokkr configuration, common script tests, CI,
+remaining test-base lookup and release reference (A2, A8, C1-5).** Start by
 recording current targets, gate commands and foreign peers. Finish after the other owners
 hand back their paths.
 Use `python3 -IB scripts/test_scratch.py check` for per-run cleanup, with a short
@@ -536,10 +393,6 @@ as a directory argument. Resolve those with the SSH switch before tightening the
    discovery, skip logic and gate installation steps. Keep build tools, script checks, manual
    instruments, benches and live peers distinct. Verify tests with peer tools absent and with
    controlled stand-ins that report any attempted launch. Check platform-specific paths too.
-2. Exercise A7's examples against the actual lint engine, including multiline forms, aliases,
-   cfg attributes and paths escaping the crate. Require a reason at each surviving exception.
-   Check for runtime substitutes. Deny direct production output with narrow justified exceptions.
-   Include rejecting cases for every new rule.
 3. Run the full brokkr gate, including seed replay, doctests and package checks. Compare
    discovered cases with the initial inventory. Record platform or package checks that could
    not run locally. Document the separate pre-release live matrix with versions, commands,

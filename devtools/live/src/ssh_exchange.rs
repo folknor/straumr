@@ -7,7 +7,13 @@ use std::{
     num::NonZeroUsize,
 };
 #[cfg(any(unix, test))]
+use straumr_base::time::Deadline;
+#[cfg(any(unix, test))]
+use straumr_host::BlockingClock;
+#[cfg(any(unix, test))]
 use straumr_live::ssh::{self, Fixture};
+#[cfg(any(unix, test))]
+use straumr_ssh::{blocking::Client, trust::HostTrust, wait::Blocking};
 use straumr_ssh::{exchange::Cipher, settings::Scheme};
 #[cfg(any(unix, test))]
 use straumr_ssh::{
@@ -20,8 +26,10 @@ use straumr_ssh::{
 };
 
 #[cfg(any(unix, test))]
+// embedded: replay the RSA exchanges with the same SSH key used for capture.
 const RSA: &[u8] = include_bytes!("../../../crates/straumr-ssh/testdata/rsa");
 #[cfg(any(unix, test))]
+// embedded: replay the P-384 exchange with the same SSH key used for capture.
 const EC: &[u8] = include_bytes!("../../../crates/straumr-ssh/testdata/p384");
 const CASES_DATA: [Case; 3] = [
     Case("ssh.openssh.aes128-gcm", Scheme::RsaSha512, Cipher::Aes128),
@@ -64,12 +72,7 @@ impl Case {
     }
 }
 #[cfg(any(unix, test))]
-fn drive(
-    case: Case,
-    mut fixture: Fixture,
-    io: &mut (impl Read + Write),
-    fragment: usize,
-) -> io::Result<()> {
+fn destination(case: Case) -> io::Result<(Server, HostTrust)> {
     let server = Server {
         host: "fixture".into(),
         port: 22.try_into().map_err(failed)?,
@@ -79,6 +82,25 @@ fn drive(
         .pin(Scope::exact(&server).map_err(failed)?, case.pin()?)
         .map_err(failed)?;
     let trust = store.freeze().map_err(failed)?;
+    Ok((server, trust))
+}
+#[cfg(any(unix, test))]
+fn verify(case: Case, e: &straumr_ssh::exchange::Evidence<'_>) -> io::Result<()> {
+    if e.scheme != case.1 || e.send != case.2 || e.receive != case.2 || e.server_sig_algs.is_none()
+    {
+        return Err(Error::other("unexpected SSH service evidence"));
+    }
+    Ok(())
+}
+
+#[cfg(any(unix, test))]
+fn drive(
+    case: Case,
+    mut fixture: Fixture,
+    io: &mut (impl Read + Write),
+    fragment: usize,
+) -> io::Result<()> {
+    let (server, trust) = destination(case)?;
     let mut exchange = Exchange::start(&trust, &server, fixture.now()).map_err(failed)?;
     let mut buf = [0; 8192];
     let mut pending = &[][..];
@@ -122,15 +144,10 @@ fn drive(
                 }
             }
             Turn::Accepted(e) => {
-                if e.scheme != case.1
-                    || e.send != case.2
-                    || e.receive != case.2
-                    || e.server_sig_algs.is_none()
-                    || !pending.is_empty()
-                {
-                    return Err(Error::other("unexpected SSH service evidence"));
+                if !pending.is_empty() {
+                    return Err(Error::other("extra SSH input"));
                 }
-                return Ok(());
+                return verify(case, &e);
             }
         }
     }
@@ -161,46 +178,61 @@ fn run(case: Case) -> io::Result<Evidence> {
         .mode(0o600)
         .open(dir.path().join("host"))?
         .write_all(case.key())?;
-    let (stream, peer) = UnixStream::pair()?;
-    let interrupt = stream.try_clone()?;
-    let guard = straumr_test_wait::Guard::new(patience(), move || {
-        let _closed = interrupt.shutdown(std::net::Shutdown::Both);
-    });
-    let mut cmd = Command::new(path);
-    let cipher = match case.2 {
-        Cipher::Aes128 => "aes128-gcm@openssh.com",
-        Cipher::Aes256 => "aes256-gcm@openssh.com",
-    };
-    cmd.current_dir(dir.path())
-        .args([
-            "-i",
-            "-e",
-            "-f",
-            "/dev/null",
-            "-h",
-            "host",
-            "-o",
-            "UsePAM=no",
-            "-o",
-            &format!("Ciphers={cipher}"),
-            "-o",
-            &format!("HostKeyAlgorithms={}", case.1.name()),
-        ])
-        .stdin(Stdio::from(OwnedFd::from(peer.try_clone()?)))
-        .stdout(Stdio::from(OwnedFd::from(peer)));
-    let (fixture, mut recorder) = ssh::capture(case.0, version, &cmd)?;
-    let mut child = child::Running::spawn(&mut cmd)?;
-    drop(cmd);
-    drive(case, fixture, &mut recorder.tap(stream), 8192)?;
-    guard.disarm();
-    // The client stops before authentication. sshd reports pre-auth EOF.
-    let status = child.wait(patience())?;
-    if status.code() != Some(255) {
-        return Err(failed(status));
+    // Exercise the production clock and entropy independently of capture.
+    let mut recording = None;
+    for capture in [false, true] {
+        let (stream, peer) = UnixStream::pair()?;
+        let interrupt = stream.try_clone()?;
+        let guard = straumr_test_wait::Guard::new(patience(), move || {
+            let _closed = interrupt.shutdown(std::net::Shutdown::Both);
+        });
+        let mut cmd = Command::new(path);
+        let cipher = match case.2 {
+            Cipher::Aes128 => "aes128-gcm@openssh.com",
+            Cipher::Aes256 => "aes256-gcm@openssh.com",
+        };
+        cmd.current_dir(dir.path())
+            .args([
+                "-i",
+                "-e",
+                "-f",
+                "/dev/null",
+                "-h",
+                "host",
+                "-o",
+                "UsePAM=no",
+                "-o",
+                &format!("Ciphers={cipher}"),
+                "-o",
+                &format!("HostKeyAlgorithms={}", case.1.name()),
+            ])
+            .stdin(Stdio::from(OwnedFd::from(peer.try_clone()?)))
+            .stdout(Stdio::from(OwnedFd::from(peer)));
+        let fixture = capture
+            .then(|| ssh::capture(case.0, version, &cmd))
+            .transpose()?;
+        let mut child = child::Running::spawn(&mut cmd)?;
+        drop(cmd);
+        if let Some((fixture, mut recorder)) = fixture {
+            drive(case, fixture, &mut recorder.tap(stream), 8192)?;
+            recording = Some(recorder.finish()?);
+        } else {
+            let (server, trust) = destination(case)?;
+            let socket = straumr_host::socket::TimedSocket::new(stream)?;
+            let io = Blocking::new(socket, BlockingClock::system()).map_err(failed)?;
+            let mut client = Client::start(io, &trust, &server, Deadline::Never).map_err(failed)?;
+            verify(case, &client.handshake().map_err(failed)?)?;
+        }
+        guard.disarm();
+        // The client stops before authentication. sshd reports pre-auth EOF.
+        let status = child.wait(patience())?;
+        if status.code() != Some(255) {
+            return Err(failed(status));
+        }
     }
     Ok(Evidence {
         version: version.into(),
-        recording: Some(recorder.finish()?),
+        recording,
     })
 }
 #[cfg(not(unix))]
@@ -222,6 +254,27 @@ fn check_replay(case: Case, recording: &[u8]) -> io::Result<()> {
         let result = drive(case, fixture, &mut stream, fragment);
         stream.finish()?;
         result?;
+        let (fixture, mut stream) = ssh::replay(case.0, recording)?;
+        let (server, trust) = destination(case)?;
+        let mut pending = std::collections::VecDeque::new();
+        let result = (|| {
+            let io = Blocking::new(
+                Fragments {
+                    stream: &mut stream,
+                    fragment,
+                    pending: &mut pending,
+                },
+                BlockingClock::system(),
+            )
+            .map_err(failed)?;
+            let mut client =
+                Client::with_rng(io, &trust, &server, Deadline::Never, fixture.entropy)
+                    .map_err(failed)?;
+            verify(case, &client.handshake().map_err(failed)?)
+        })();
+        stream.finish()?;
+        result?;
+        assert!(pending.is_empty());
     }
     Ok(())
 }
@@ -234,4 +287,39 @@ fn openssh_rsa_sha256() -> io::Result<()> {
 #[test]
 fn openssh_p384() -> io::Result<()> {
     check_replay(CASES_DATA[2], include_bytes!("../testdata/sshp384.wire"))
+}
+
+// A finite in-memory script. No call can wait. Preserve each original
+// read, which may straddle an intervening outbound NEWKEYS.
+#[cfg(test)]
+struct Fragments<'a, 'b> {
+    stream: &'a mut straumr_test_wire::replay::Replay<'b>,
+    fragment: usize,
+    pending: &'a mut std::collections::VecDeque<u8>,
+}
+#[cfg(test)]
+impl straumr_host::stream::BoundedIo for Fragments<'_, '_> {
+    fn bounded(&self) -> bool {
+        true
+    }
+}
+#[cfg(test)]
+impl Read for Fragments<'_, '_> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        if self.pending.is_empty() {
+            let n = self.stream.read(bytes)?;
+            self.pending.extend(&bytes[..n]);
+        }
+        let n = bytes.len().min(self.fragment);
+        self.pending.read(&mut bytes[..n])
+    }
+}
+#[cfg(test)]
+impl Write for Fragments<'_, '_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.stream.write(&bytes[..bytes.len().min(self.fragment)])
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
 }
