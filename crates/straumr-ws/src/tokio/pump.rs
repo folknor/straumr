@@ -113,7 +113,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
                 Step::Need(Request::Exchange(e, _)) => {
                     return Poll::Ready(Err(Error::transport(
                         crate::transport::IoOperation::Write,
-                        e,
+                        e.into_io(),
                     )));
                 }
                 Step::Need(Request::Wait(at)) => {
@@ -171,7 +171,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
         };
         if let Some(loss) = loss {
             let now = self.observe(turn);
-            self.driver.lost(now, attempts, loss);
+            self.driver.lost(now, attempts, loss.into_io());
         }
         read
     }

@@ -4,7 +4,7 @@ use super::*;
 fn body_responses_agree_across_handler_boundaries() {
     use crate::BodyError;
     use crate::issues::{HandlerError, Refusal};
-    use std::{io, sync::Arc};
+    use std::io;
     let callback = Reply::from(BodyError::UnsupportedCoding.response());
     for reply in [
         callback,
@@ -32,15 +32,15 @@ fn body_responses_agree_across_handler_boundaries() {
             )))
         ));
     }
-    let cause = Arc::new(io::Error::other("worker"));
-    let body = BodyError::NoThread(Arc::clone(&cause));
+    let cause = straumr_base::Shared::from(io::Error::other("worker"));
+    let body = BodyError::NoThread(cause.clone());
     for reply in [
         Reply::from(body.clone()),
         Reply::from(io::Error::from(body)),
     ] {
         assert_eq!(reply.response().status(), 503);
         assert!(
-            matches!(reply.outcome().refusal(), Some(Refusal::Upload(e)) if Arc::ptr_eq(e, &cause))
+            matches!(reply.outcome().refusal(), Some(Refusal::Upload(e)) if straumr_base::Shared::ptr_eq(e, &cause))
         );
         assert!(reply.outcome().failure().is_none());
     }

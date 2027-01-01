@@ -188,7 +188,7 @@ impl Stream {
 /// judge: a peer that takes no more may still send.
 fn over(outbox: &Outbox, error: Halt) -> io::Error {
     match error {
-        Halt::Lost(e) => straumr_host::stream::over(e),
+        Halt::Lost(e) => straumr_host::stream::over(e.into_io()),
         other => straumr_host::stream::over(outbox.reported(outbox.fail(other))),
     }
 }

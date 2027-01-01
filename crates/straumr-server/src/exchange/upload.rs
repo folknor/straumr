@@ -332,9 +332,7 @@ impl UploadPump {
                 if !(straumr_host::failure::departed(crate::time::said(error))
                     || kind == io::ErrorKind::TimedOut)
                 {
-                    return ReadFailure::Body(ReceiveError::Io(std::sync::Arc::new(
-                        failed.into_error(),
-                    )));
+                    return ReadFailure::Body(ReceiveError::Io(failed.into_error().into()));
                 }
             }
             Halt::Lost(_) | Halt::Over(_) | Halt::CalledBack | Halt::Budget(_) => {}

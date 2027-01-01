@@ -19,12 +19,12 @@ pub(super) enum Failure {
     TlsMismatch,
     /// Buffer sizes must be positive.
     ZeroBuffer(super::UreqBuffer),
-    Lookup(io::Error),
-    Dial(io::Error),
+    Lookup(straumr_base::IoCause),
+    Dial(straumr_base::IoCause),
     /// As the [`TlsStream`](crate::TlsStream) returned it.
     Stream {
         during: Operation,
-        error: io::Error,
+        error: straumr_base::IoCause,
     },
 }
 
@@ -300,7 +300,7 @@ impl fmt::Debug for Failure {
             Self::Dial(error) => ("Dial", error),
             Self::Stream { error, .. } => ("Stream", error),
         };
-        f.debug_tuple(name).field(&Shown::new(error)).finish()
+        f.debug_tuple(name).field(error).finish()
     }
 }
 impl core::error::Error for Failure
@@ -462,7 +462,7 @@ mod tests {
     fn handshake(error: io::Error) -> Failure {
         Failure::Stream {
             during: Operation::Handshake,
-            error,
+            error: error.into(),
         }
     }
 
@@ -620,8 +620,8 @@ mod tests {
     fn nobody_else_is_quoted() {
         let secret = || io::Error::other("secret");
         for failure in [
-            Failure::Lookup(secret()),
-            Failure::Dial(secret()),
+            Failure::Lookup(secret().into()),
+            Failure::Dial(secret().into()),
             handshake(secret()),
         ] {
             assert_eq!(failure.source().unwrap().to_string(), "secret");
@@ -631,7 +631,13 @@ mod tests {
         }
         // Nor is anybody of ours left out.
         let ours = || io::Error::other(Error::BadRecordMac);
-        for failure in [Failure::Lookup, Failure::Dial, handshake].map(|of| of(ours())) {
+        for failure in [
+            |e: io::Error| Failure::Lookup(e.into()),
+            |e: io::Error| Failure::Dial(e.into()),
+            handshake,
+        ]
+        .map(|of| of(ours()))
+        {
             let shown = format!("{:?}", failure.at(UreqRole::Unknown));
             assert!(shown.contains("BadRecordMac"), "{shown}");
         }
@@ -656,7 +662,7 @@ mod tests {
             }
             let outer = Failure::Stream {
                 during: Operation::Read,
-                error: crate::stream::marked_transport(io::Error::other(inner)),
+                error: crate::stream::marked_transport(io::Error::other(inner)).into(),
             }
             .at(UreqRole::Origin);
             let body = io::Error::other(outer);

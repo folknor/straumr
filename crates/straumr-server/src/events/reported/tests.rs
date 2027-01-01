@@ -25,5 +25,5 @@ fn what_is_printed_is_not_what_others_wrote() {
             .is_some_and(<dyn std::error::Error + Send + Sync>::is::<Theirs>)
     );
     let again = shared.shared();
-    assert!(Arc::ptr_eq(&again, &shared.into_inner()));
+    assert!(std::ptr::eq(&*again, &*shared.into_inner()));
 }

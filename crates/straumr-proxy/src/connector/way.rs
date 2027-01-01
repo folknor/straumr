@@ -17,7 +17,7 @@ impl Way {
         self,
         result: io::Result<BlockingTunnel>,
     ) -> Result<BlockingTunnel, ConnectError> {
-        result.map_err(|error| self.failed(RouteError::BlockingSetup(error)))
+        result.map_err(|error| self.failed(RouteError::BlockingSetup(error.into())))
     }
     pub fn failed(self, error: impl Into<RouteError>) -> ConnectError {
         ConnectError::new(

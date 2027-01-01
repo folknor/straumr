@@ -1,6 +1,6 @@
 //! What a driver says that has failed.
 
-use std::{fmt, io, sync::Arc};
+use std::{fmt, io};
 
 use straumr_base::Shown;
 use straumr_base::entropy::EntropyError;
@@ -169,7 +169,7 @@ pub struct IoFailure {
     /// Which operation failed.
     pub operation: IoOperation,
     /// The original error including any TLS or transport payload.
-    pub source: Arc<io::Error>,
+    pub source: straumr_base::Shared<io::Error>,
     interruption: Option<Interruption>,
 }
 impl std::ops::Deref for IoFailure {
@@ -215,7 +215,7 @@ impl Error {
         crate::driver::HandBack(e, cause): crate::driver::HandBack,
         resume: Resume,
     ) -> Self {
-        let mut failure = IoFailure::from(TransportFailure::new(operation, e));
+        let mut failure = IoFailure::from(TransportFailure::new(operation, e.into_io()));
         failure.interruption = Some(Interruption { resume, cause });
         Self::Io(failure)
     }

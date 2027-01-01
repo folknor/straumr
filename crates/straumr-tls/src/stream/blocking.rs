@@ -312,7 +312,7 @@ impl<S: Read + Write> TlsStream<S> {
                 Err(error) => return Err(failure::wait(error)),
             };
             let signed = match awaited {
-                Awaited::Failed(e) => Some(Err(e)),
+                Awaited::Failed(e) => Some(Err(e.into_io())),
                 Awaited::Ready => Some(Ok(())),
                 Awaited::Waiting => None,
             };
@@ -342,7 +342,7 @@ impl<S: Read + Write> TlsStream<S> {
                 Ok(t) => Attempt::Done(t),
                 Err(Stop::Later(Pause { needs, reason })) => Attempt::Later {
                     needs,
-                    reason: reason.take(),
+                    reason: reason.take().into(),
                 },
                 Err(Stop::Failed(e)) => Attempt::Failed(StreamError(e.take())),
             }

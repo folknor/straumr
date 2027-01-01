@@ -1,6 +1,6 @@
 //! Failures shared by worker threads and bounded file reads.
 use super::Says;
-use std::{fmt, io};
+use std::fmt;
 use straumr_host::failure::exhausted;
 /// Why nothing came of work on a thread of its own, which such work gets where nothing would
 /// interrupt it. It says nothing about what was to be read or asked. Another try can succeed,
@@ -13,7 +13,7 @@ pub enum WorkerFailure {
     /// The thread is gone without a result.
     Stopped,
     /// The system refused the thread.
-    Start(io::Error),
+    Start(straumr_base::IoCause),
 }
 impl WorkerFailure {
     pub(super) fn says(&self) -> Says {
@@ -24,7 +24,7 @@ impl WorkerFailure {
     }
     pub(super) fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Start(error) => Some(error),
+            Self::Start(error) => Some(&**error),
             Self::Capacity | Self::Stopped => None,
         }
     }
@@ -33,10 +33,7 @@ impl fmt::Debug for WorkerFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Start(e) => {
-                return f
-                    .debug_tuple("Start")
-                    .field(&straumr_base::Shown::new(e))
-                    .finish();
+                return f.debug_tuple("Start").field(e).finish();
             }
             Self::Capacity => "Capacity",
             Self::Stopped => "Stopped",
@@ -59,9 +56,9 @@ impl fmt::Display for WorkerFailure {
 #[non_exhaustive]
 pub enum FileFailure {
     /// What the system said. A `TimedOut` in it is the system's as well.
-    Open(io::Error),
+    Open(straumr_base::IoCause),
     /// The same, after it was opened.
-    Read(io::Error),
+    Read(straumr_base::IoCause),
     /// That of the thread that read it.
     Worker(WorkerFailure),
     /// The time for the lookup was over.
@@ -74,7 +71,7 @@ pub enum FileFailure {
 impl FileFailure {
     pub(super) fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Open(error) | Self::Read(error) => Some(error),
+            Self::Open(error) | Self::Read(error) => Some(&**error),
             Self::Worker(why) => why.source(),
             Self::Deadline | Self::TooLong | Self::InvalidUtf8 => None,
         }
@@ -94,16 +91,10 @@ impl fmt::Debug for FileFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Open(e) => {
-                return f
-                    .debug_tuple("Open")
-                    .field(&straumr_base::Shown::new(e))
-                    .finish();
+                return f.debug_tuple("Open").field(e).finish();
             }
             Self::Read(e) => {
-                return f
-                    .debug_tuple("Read")
-                    .field(&straumr_base::Shown::new(e))
-                    .finish();
+                return f.debug_tuple("Read").field(e).finish();
             }
             Self::Worker(why) => return f.debug_tuple("Worker").field(why).finish(),
             Self::Deadline => "Deadline",

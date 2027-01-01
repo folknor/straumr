@@ -313,7 +313,7 @@ mod tests {
             wire.finish = || {
                 let mut calls =
                     [io::ErrorKind::Interrupted, io::ErrorKind::NotConnected].into_iter();
-                WriteEnd::send(|| Err(calls.next().unwrap().into())).map_err(Halt::Lost)
+                WriteEnd::send(|| Err(calls.next().unwrap().into())).map_err(Halt::from)
             };
             let (result, told) = run(
                 &mut wire,

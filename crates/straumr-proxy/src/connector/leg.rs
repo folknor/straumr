@@ -58,7 +58,7 @@ fn broken(over_tls: bool) -> impl Fn(io::Error) -> Error {
         if over_tls {
             super::proxy_tls::failure(error, super::proxy_tls::Stage::Established)
         } else {
-            crate::error::HandshakeError::Io(error).into()
+            crate::error::HandshakeError::Io(error.into()).into()
         }
     }
 }

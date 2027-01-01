@@ -276,7 +276,7 @@ fn only_the_wires_own_wait_expires_the_handshake() {
     wire.opening = Some(Arc::new(std::sync::OnceLock::new()));
     let other = io::Error::new(ErrorKind::TimedOut, "transport timeout");
     assert_eq!(
-        wire.bridge(Halt::Lost(other)).to_string(),
+        wire.bridge(Halt::from(other)).to_string(),
         "transport timeout"
     );
     assert!(wire.opening.as_ref().unwrap().get().is_none());
@@ -814,13 +814,13 @@ fn a_driver_panic_stands_even_after_a_recall() {
     assert_eq!(panic.unwrap_err().downcast_ref(), Some(&"flush"));
     let check = |error: io::Error| {
         assert_eq!(FailureCause::wire(&error), FailureCause::Internal);
-        assert!(stands(&Halt::Lost(error)));
+        assert!(stands(&Halt::from(error)));
     };
     check(stream.flush().unwrap_err());
     #[cfg(feature = "web")]
     {
         let kept = crate::failure::Kept::new(stream.flush().unwrap_err());
         check(kept.told());
-        check(kept.into_error());
+        check(kept.into_cause().into_io());
     }
 }

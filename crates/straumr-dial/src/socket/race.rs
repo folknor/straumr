@@ -271,10 +271,10 @@ mod tests {
             let connect = |addr: SocketAddr, _| -> Attempt<()> {
                 let e = || io::Error::other(addr.to_string());
                 match steps[usize::from(addr.port()) - 1] {
-                    Local => Box::pin(ready(Err(DialError::Local(e())))),
-                    NoRoute => Box::pin(ready(Err(DialError::NoRoute(e())))),
-                    Refuse => Box::pin(ready(Err(DialError::Unreachable(e())))),
-                    Silence => Box::pin(ready(Err(DialError::Silent(e())))),
+                    Local => Box::pin(ready(Err(DialError::Local(e().into())))),
+                    NoRoute => Box::pin(ready(Err(DialError::NoRoute(e().into())))),
+                    Refuse => Box::pin(ready(Err(DialError::Unreachable(e().into())))),
+                    Silence => Box::pin(ready(Err(DialError::Silent(e().into())))),
                     Stall => Box::pin(pending()),
                     Win => Box::pin(ready(Ok(()))),
                 }
@@ -349,7 +349,7 @@ mod tests {
         use std::sync::Mutex;
         use straumr_test_support::HandClock;
         type Fail = fn() -> DialError;
-        let local: Fail = || DialError::Local(io::Error::other("no socket"));
+        let local: Fail = || DialError::Local(io::Error::other("no socket").into());
         let refused: Fail = || DialError::Unreachable(io::ErrorKind::ConnectionRefused.into());
         let silent: Fail = || DialError::Silent(io::ErrorKind::TimedOut.into());
         // The time there is, how the first try fails, how many begin, and

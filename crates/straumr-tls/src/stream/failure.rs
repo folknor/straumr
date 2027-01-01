@@ -2,7 +2,6 @@
 //! `io::Error` is not `Clone`, and rebuilding one from its kind and text
 //! would lose its cause.
 use crate::tls::Error;
-use alloc::sync::Arc;
 use core::fmt;
 use std::io::{self, ErrorKind};
 
@@ -10,7 +9,7 @@ use straumr_base::Shown;
 
 /// The payload of an error that is about the transport under TLS. Its source
 /// is what the transport said.
-struct TransportError(Arc<io::Error>);
+struct TransportError(straumr_base::Shared<io::Error>);
 
 impl fmt::Display for TransportError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -283,7 +282,7 @@ impl Failure {
 
 /// Mark a transport failure at the opening boundary, even over nested TLS.
 pub(super) fn opening(error: io::Error) -> io::Error {
-    io::Error::new(error.kind(), TransportError(Arc::new(error)))
+    io::Error::new(error.kind(), TransportError(error.into()))
 }
 
 #[cfg(test)]

@@ -300,7 +300,7 @@ fn a_short_deadline_is_only_shared_with_the_current_readers() {
     let late = Error::MacOsSettings(crate::NativeSettingsFailure::Deadline);
     assert_eq!(Budget::Shortened.keeps(late.says(), ttl), once);
     assert_eq!(Budget::Whole.keeps(late.says(), ttl), ttl);
-    let start = || crate::WorkerFailure::Start(std::io::Error::other("thread"));
+    let start = || crate::WorkerFailure::Start(std::io::Error::other("thread").into());
     for here in [
         Error::KdeSettings {
             root: None,

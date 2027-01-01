@@ -65,7 +65,7 @@ fn prepare(addr: SocketAddr, keepalive: Keepalive) -> Result<socket2::Socket, Di
     )
     .map_err(|e| {
         if no_family(&e) {
-            DialError::NoRoute(e)
+            DialError::NoRoute(e.into())
         } else {
             local(Op::Create)(e)
         }
@@ -87,7 +87,7 @@ fn prepare(addr: SocketAddr, keepalive: Keepalive) -> Result<socket2::Socket, Di
 enum Fault {
     /// The local port that the system chose will not do, and another socket gets
     /// another.
-    Port(io::Error),
+    Port(straumr_base::IoCause),
     Final(DialError),
 }
 impl From<DialError> for Fault {
@@ -179,14 +179,14 @@ fn check(socket: &socket2::SockRef<'_>, peer: &socket2::SockAddr) -> Result<(), 
         reason = "it is its own peer, and is given up either way"
     )]
     let cleanup = socket.set_linger(Some(Duration::ZERO)).err();
-    Err(Fault::Port(self_connection(cleanup)))
+    Err(Fault::Port(self_connection(cleanup).into()))
 }
 
 fn self_connection(cleanup: Option<io::Error>) -> io::Error {
     SocketError {
         operation: Op::SelfConnection,
         cause: io::ErrorKind::AddrInUse.into(),
-        cleanup,
+        cleanup: cleanup.map(Into::into),
     }
     .wrap()
 }
@@ -349,9 +349,8 @@ mod tests {
         assert_ne!(a.diagnostic(), b.diagnostic());
         assert_ne!(a.to_string(), b.to_string());
         assert_eq!(a.raw_os_error(), Some(13));
-        let rejected = DialError::Local(self_connection(Some(
-            io::ErrorKind::PermissionDenied.into(),
-        )));
+        let rejected =
+            DialError::Local(self_connection(Some(io::ErrorKind::PermissionDenied.into())).into());
         assert_eq!(rejected.io().unwrap().kind(), io::ErrorKind::AddrInUse);
         assert_eq!(
             rejected.cleanup_error().unwrap().kind(),

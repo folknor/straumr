@@ -184,7 +184,7 @@ impl Cache {
         let joined = self.join(&entry, runner, time, load).await;
         let judged = joined.map_err(|error| {
             error.into_error(|e| {
-                let why = crate::error::WorkerFailure::Start(e);
+                let why = crate::error::WorkerFailure::Start(e.into());
                 source.failure(Cause::Evaluate(ScriptFailure::Worker(why)))
             })
         })?;

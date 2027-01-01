@@ -89,7 +89,7 @@ fn resolver_failure_does_not_bypass_a_system_script() {
 fn a_search_for_a_name_that_does_not_exist_goes_on() {
     use std::sync::Mutex;
     use straumr_dial::socket::LookupError;
-    struct Names(Mutex<Vec<String>>, fn(std::io::Error) -> LookupError);
+    struct Names(Mutex<Vec<String>>, fn(straumr_base::IoCause) -> LookupError);
     impl straumr_dial::Resolver for Names {
         fn resolve(&self, host: &str, _: u16) -> straumr_dial::Resolve {
             self.0.lock().unwrap().push(host.into());

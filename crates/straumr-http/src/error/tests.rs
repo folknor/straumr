@@ -323,7 +323,7 @@ fn a_tls_failure_is_named_by_its_owner() {
 
 #[test]
 fn a_root_worker_that_failed_is_no_policy_error() {
-    let cause = crate::TlsSetupError::Worker(io::Error::from(io::ErrorKind::QuotaExceeded));
+    let cause = crate::TlsSetupError::Worker(io::Error::from(io::ErrorKind::QuotaExceeded).into());
     let failure = ConnectError::setup(cause);
     let expected = HttpFailure::Local(Some(io::ErrorKind::Other));
     assert_eq!(HttpFailure::from(failure.diagnostic()), expected);
@@ -592,12 +592,12 @@ fn a_dial_is_named_by_whose_failure_it_was() {
     let socket = ErrorKind::Local(LocalKind::Socket);
     for (error, kind, reader) in [
         (
-            DialError::Local(io()),
+            DialError::Local(io().into()),
             socket,
             io::ErrorKind::ConnectionRefused,
         ),
         (
-            DialError::NoRoute(io()),
+            DialError::NoRoute(io().into()),
             ErrorKind::Connect,
             io::ErrorKind::ConnectionRefused,
         ),

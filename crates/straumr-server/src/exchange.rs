@@ -46,7 +46,7 @@ pub(crate) fn probe<S, E: From<Halt>>(
             Attempt::Done(received) => {
                 let count = straumr_base::Transfer::Read
                     .check(n, received)
-                    .map_err(|error| Halt::Lost(error.into()))?;
+                    .map_err(|error| Halt::from(io::Error::from(error)))?;
                 keep(state, &block[..count]);
                 found = Found::More;
             }

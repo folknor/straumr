@@ -6,13 +6,14 @@ use std::{borrow::Borrow, fmt, io, ops::Deref, sync::Arc};
 /// own, with any text in it, and a log prints events with `Debug`. So that of this shows its
 /// kind and no such text. Whoever wants all of it takes the error itself, by [`Deref`] or
 /// [`into_inner`](Self::into_inner).
-pub struct Reported<E = io::Error>(E);
+pub struct Reported<E = io::Error>(straumr_base::panics::Contained<E>);
 impl<E> Reported<E> {
     pub fn new(error: E) -> Self {
-        Self(error)
+        Self(straumr_base::panics::Contained::new(error))
     }
+    /// Take the error and responsibility for dropping its payload.
     pub fn into_inner(self) -> E {
-        self.0
+        self.0.into_inner()
     }
 }
 impl<E> From<E> for Reported<E> {
@@ -23,7 +24,7 @@ impl<E> From<E> for Reported<E> {
 impl<E: Borrow<io::Error>> Deref for Reported<E> {
     type Target = io::Error;
     fn deref(&self) -> &io::Error {
-        self.0.borrow()
+        E::borrow(&self.0)
     }
 }
 impl<E: Borrow<io::Error>> fmt::Debug for Reported<E> {
@@ -33,8 +34,8 @@ impl<E: Borrow<io::Error>> fmt::Debug for Reported<E> {
 }
 impl Reported<Arc<io::Error>> {
     /// Another owner of the same error.
-    pub fn shared(&self) -> Arc<io::Error> {
-        Arc::clone(&self.0)
+    pub fn shared(&self) -> straumr_base::Shared<io::Error> {
+        straumr_base::Shared::new(Arc::clone(&self.0))
     }
 }
 

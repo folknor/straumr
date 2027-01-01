@@ -124,7 +124,7 @@ fn spawn<T: Send + 'static>(
     });
     straumr_host::NamedThread::new(straumr_host::ThreadRole::Aside)
         .spawn(run)
-        .map_err(|error| Unanswered::Worker(WorkerFailure::Start(error)))?;
+        .map_err(|error| Unanswered::Worker(WorkerFailure::Start(error.into())))?;
     Ok(Underway(rx))
 }
 

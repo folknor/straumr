@@ -47,7 +47,7 @@ impl<T: Transport> Connector<T> for TlsConnector {
         let conn = conn.map_err(|error| {
             Failure::Stream {
                 during: Operation::Handshake,
-                error,
+                error: error.into(),
             }
             .at(role)
         })?;
@@ -230,7 +230,7 @@ fn reported(error: io::Error, role: UreqRole, stage: Operation) -> Error {
         // limit would be the signal to send the body, on a stream that is over.
         Some(Timeout::Await100) | None => Failure::Stream {
             during: stage,
-            error,
+            error: error.into(),
         }
         .at(role),
         Some(reason) => Error::Timeout(reason),

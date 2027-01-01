@@ -89,7 +89,8 @@ impl Session {
                 if lingering && e.kind() == io::ErrorKind::UnexpectedEof {
                     // Still end our output even if the peer omitted close_notify.
                     if !self.departed(&e) {
-                        self.phase.cut_short = Some(TransportFailure::new(IoOperation::Read, e));
+                        self.phase.cut_short =
+                            Some(TransportFailure::new(IoOperation::Read, e.into_io()));
                     }
                     self.phase.conn.departed();
                 } else if lingering && self.departed(&e) {
@@ -99,13 +100,14 @@ impl Session {
                     self.phase.conn.give_up(GiveUp::Transport);
                     // The Close has already been delivered. Only finish
                     // is still reading, and it owns this failure.
-                    self.phase.cut_short = Some(TransportFailure::new(IoOperation::Read, e));
+                    self.phase.cut_short =
+                        Some(TransportFailure::new(IoOperation::Read, e.into_io()));
                 } else {
                     // A blocking timeout is a `Timeout`, so this is the end.
                     self.give_up(
                         now,
                         GiveUp::Transport,
-                        Error::transport(IoOperation::Read, e),
+                        Error::transport(IoOperation::Read, e.into_io()),
                     );
                 }
             }

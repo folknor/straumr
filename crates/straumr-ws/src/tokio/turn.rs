@@ -75,7 +75,7 @@ impl Turn<'_, '_> {
         stream: &mut S,
         input: Input,
         buf: &mut [u8],
-    ) -> (ReadFeedback, Option<io::Error>) {
+    ) -> (ReadFeedback, Option<straumr_base::IoCause>) {
         let before = self.wakers.take_fired();
         let heard = PolledPort {
             stream: &mut TokioStream(stream),

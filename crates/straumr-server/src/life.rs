@@ -168,14 +168,19 @@ impl Record {
     pub fn current(&self) -> Phase {
         self.0.lock().phase
     }
-    pub fn failure(&self, whose: &Whose, stopping: bool, failed: Failed) {
+    pub fn failure(
+        &self,
+        whose: &Whose,
+        stopping: bool,
+        failed: Failed,
+    ) -> Option<crate::Reported> {
         let phase = self.current();
         if failed.phase.unwrap_or(phase) == Phase::Handshake
             && failed.handshake_interrupted(stopping)
         {
-            return;
+            return None;
         }
-        whose.failure(phase, failed);
+        whose.report_failure(phase, failed)
     }
 }
 
@@ -492,7 +497,28 @@ impl Life {
         state.end = End::Settled(None);
         drop(state);
         if let Some(failed) = failure {
-            self.record().failure(self.whose(), self.stopping(), failed);
+            let unsent = self.record().failure(self.whose(), self.stopping(), failed);
+            // Teardown belongs to this task until a receiver takes the event.
+            // Keep its panic report even though the panic no longer escapes.
+            #[cfg(feature = "tokio")]
+            if self.is_task()
+                && let Some(error) = unsent
+            {
+                let mut dropped = false;
+                straumr_base::panics::contain(|| {
+                    straumr_base::panics::let_go(error.into_inner());
+                    dropped = true;
+                });
+                if !dropped {
+                    self.whose()
+                        .events
+                        .emit(crate::ListenerEvent::TaskPanicked {
+                            info: self.whose().info,
+                        });
+                }
+            }
+            #[cfg(not(feature = "tokio"))]
+            drop(unsent);
         }
     }
     pub fn result(&self) -> Option<Result<(), Failed>> {

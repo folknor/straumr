@@ -230,7 +230,7 @@ impl Shared {
             .run(time, move |worker, budget| worker.ask(&target, budget))
             .await
             .unwrap_or_else(|error| {
-                let why = WorkerFailure::Start(error);
+                let why = WorkerFailure::Start(error.into());
                 Err(Error::Script(ScriptFailure::Worker(why)))
             })
     }

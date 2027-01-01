@@ -1,8 +1,8 @@
 //! Script discovery, transport and evaluation failures.
 use super::{FileFailure, Says, SettingsHelper, SettingsProgramFailure, WorkerFailure};
+use std::fmt;
 #[cfg(feature = "pac")]
 use std::sync::Arc;
-use std::{fmt, io};
 
 /// How the PAC script was selected.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,7 +116,7 @@ where
             Self::Unreachable(PacUnreachable::Http(error)) => Some(error.as_ref()),
             #[cfg(feature = "pac")]
             Self::Fetch(PacFetchFailure::Http(error)) => Some(error),
-            Self::Discovery(WpadFailure::Hostname(error)) => Some(error),
+            Self::Discovery(WpadFailure::Hostname(error)) => Some(&**error),
             Self::Discovery(WpadFailure::Lease(why)) => why.source(),
             Self::Discovery(WpadFailure::Domain { cause, .. })
             | Self::Fetch(PacFetchFailure::File(cause)) => cause.source(),
@@ -262,7 +262,7 @@ impl fmt::Display for ScriptPosition {
 #[non_exhaustive]
 pub enum WpadFailure {
     /// The system could not supply a complete UTF-8 host name.
-    Hostname(io::Error),
+    Hostname(straumr_base::IoCause),
     /// `nmcli` did not give the DHCP lease.
     Lease(SettingsProgramFailure),
     /// The domain of this host is not known.
@@ -275,10 +275,7 @@ pub enum WpadFailure {
 impl fmt::Debug for WpadFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Hostname(e) => f
-                .debug_tuple("Hostname")
-                .field(&straumr_base::Shown::new(e))
-                .finish(),
+            Self::Hostname(e) => f.debug_tuple("Hostname").field(e).finish(),
             Self::Lease(why) => f.debug_tuple("Lease").field(why).finish(),
             Self::Domain { file, cause } => f
                 .debug_struct("Domain")

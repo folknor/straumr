@@ -266,8 +266,9 @@ impl Reply {
         match &self.body {
             ReplyBody::Promised(_) if *method != Method::HEAD && self.response.status() != 304 => {
                 self.replace(crate::exchange::invalid_response());
-                self.trouble().decision =
-                    Decision::Failed(io::Error::new(io::ErrorKind::InvalidInput, MetadataOnly));
+                self.trouble().decision = Decision::Failed(
+                    io::Error::new(io::ErrorKind::InvalidInput, MetadataOnly).into(),
+                );
             }
             ReplyBody::Whole(_, Origin::Unspecified) if *method == Method::HEAD => {
                 self.body = ReplyBody::Unsaid;
@@ -295,7 +296,7 @@ impl Reply {
     }
     pub(crate) fn failed(response: Response, error: io::Error) -> Self {
         let mut reply = Self::from(response);
-        reply.trouble().decision = Decision::Failed(error);
+        reply.trouble().decision = Decision::Failed(error.into());
         reply
     }
     /// The answer to a request whose time is over. What still runs for it must not hold
@@ -545,7 +546,7 @@ impl Reply {
     /// It could not be made ready to be sent, by no fault of the handler's.
     #[cfg(feature = "compression")]
     pub(crate) fn spoil(&mut self, error: io::Error) {
-        self.trouble().spoiled.get_or_insert(error);
+        self.trouble().spoiled.get_or_insert(error.into());
         self.replace(Response::new(crate::FinalStatus::INTERNAL_SERVER_ERROR));
     }
     pub(super) fn body(head: impl Into<Head>, len: Option<u64>, source: Source) -> Self {

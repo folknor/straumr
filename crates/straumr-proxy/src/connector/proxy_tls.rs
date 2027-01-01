@@ -18,9 +18,9 @@ pub(super) fn failure(source: io::Error, stage: Stage) -> crate::error::RouteErr
     use straumr_dial::TlsFault;
     // After opening, an end of the transport interrupts the proxy protocol.
     if matches!(stage, Stage::Established) && TlsFault::of(&source) == TlsFault::Transport {
-        crate::error::HandshakeError::Io(source).into()
+        crate::error::HandshakeError::Io(source.into()).into()
     } else {
-        crate::error::RouteError::ProxyTls(source)
+        crate::error::RouteError::ProxyTls(source.into())
     }
 }
 
@@ -222,7 +222,7 @@ mod tests {
     #[test]
     fn a_write_that_times_out_in_the_handshake_is_the_transports() {
         let source = opening_error(io::ErrorKind::TimedOut);
-        let error = Error::ProxyTls(source);
+        let error = Error::ProxyTls(source.into());
         let standing = at(Reach::Dialing, WaitPhase::Network);
         assert_eq!(standing.evidence(&error), Evidence::Failed);
         assert!(standing.leaves_next(&error));

@@ -26,8 +26,8 @@ fn a_full_channel_is_told_at_each_doubling_and_one_without_a_reader_never() {
     };
     let mut told = Vec::new();
     for _ in 0..9 {
-        assert!(send(&gone, Some(&counts), event()).is_none());
-        if let Some(loss) = send(&tx, Some(&counts), event()) {
+        assert!(send(&gone, Some(&counts), event()).loss.is_none());
+        if let Some(loss) = send(&tx, Some(&counts), event()).loss {
             assert_eq!(loss.server, counts.server());
             told.push(loss.total);
         }
@@ -69,4 +69,34 @@ fn only_a_streak_has_an_end() {
             matches!(ended, Some(ListenerEvent::Recovered { from: told, since_first_failure }) if told == from && since_first_failure==Duration::from_secs(3))
         );
     }
+}
+
+#[cfg(feature = "web")]
+#[test]
+fn a_streak_releases_unsent_and_suppressed_errors_after_unlocking() {
+    let (tx, rx) = std::sync::mpsc::sync_channel(0);
+    let sink = EventSink::new(tx);
+    let (closed, gone) = std::sync::mpsc::sync_channel(1);
+    drop(gone);
+    let disconnected = EventSink::new(closed);
+    let table = crate::locks::TableLock::new(Failing::default());
+    for weak in [WeakSink::default(), sink.weak(), disconnected.weak()] {
+        let mut streak = table.lock();
+        *streak = Failing::default();
+        let mut reports = Vec::new();
+        for _ in 0..2 {
+            let event = ListenerEvent::PollRegistrationFailed {
+                key: crate::test_key(1, 0),
+                error: Reported::new(io::Error::other("registration")),
+            };
+            reports.extend(streak.defer(&weak, Err(event)));
+        }
+        drop(streak);
+        for report in reports {
+            report();
+        }
+    }
+    assert_eq!(sink.dropped_events(), 1);
+    assert_eq!(disconnected.dropped_events(), 1);
+    drop(rx);
 }

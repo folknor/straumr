@@ -73,7 +73,10 @@ impl<S: BoundedIo, F: FnMut(&mut S, Goodbye) -> io::Result<()>> Port for Blockin
         } else {
             loss
         };
-        Heard { read, loss }
+        Heard {
+            read,
+            loss: loss.map(Into::into),
+        }
     }
     fn output(
         &mut self,

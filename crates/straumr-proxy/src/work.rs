@@ -757,12 +757,12 @@ mod tests {
     fn admission_and_thread_refusal_have_distinct_causes() {
         use crate::LookupError as Error;
         assert!(matches!(
-            NotRun::NoPlace.into_error(Error::SettingsThread),
+            NotRun::NoPlace.into_error(|e| Error::SettingsThread(e.into())),
             Error::LookupCapacity
         ));
         let refused = NotRun::Thread(io::ErrorKind::QuotaExceeded.into());
         assert!(matches!(
-            refused.into_error(Error::SettingsThread),
+            refused.into_error(|e| Error::SettingsThread(e.into())),
             Error::SettingsThread(_)
         ));
     }

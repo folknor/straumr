@@ -133,7 +133,7 @@ fn learned(error: Option<&io::Error>, state: &UploadState, mail: &Mail) -> bool 
         (
             Some(BodyError::Receive(crate::ReceiveError::Io(error))),
             Some(UploadFailure::Connection(BodyError::Receive(crate::ReceiveError::Io(loss)))),
-        ) => Arc::ptr_eq(error, loss),
+        ) => straumr_base::Shared::ptr_eq(error, loss),
         _ => false,
     }
 }

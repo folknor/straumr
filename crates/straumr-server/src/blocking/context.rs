@@ -135,7 +135,7 @@ impl<'a> Context<'a> {
         // A shutdown waking the probe is local cancellation, not peer EOF.
         self.live()?;
         result.map_err(|halt| match halt {
-            crate::time::Halt::Lost(error) => self.probe_error(error),
+            crate::time::Halt::Lost(error) => self.probe_error(error.into_io()),
             crate::time::Halt::Over(reason) => self.cancel(reason),
             other => self.probe_failed(other.into()),
         })

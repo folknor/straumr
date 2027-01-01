@@ -58,11 +58,11 @@ pub(crate) trait OpeningPhase {
 
 pub(crate) enum Completion<'a> {
     Sent(usize),
-    Lost(io::Error),
+    Lost(straumr_base::IoCause),
     Flushed,
     Ended,
-    Read(&'a [u8], Option<io::Error>),
-    Failed(IoOperation, io::Error),
+    Read(&'a [u8], Option<straumr_base::IoCause>),
+    Failed(IoOperation, straumr_base::IoCause),
     Stopped(IoOperation, HandBack),
     Expired,
 }
@@ -144,22 +144,21 @@ enum ClientState {
 struct Loss {
     end: Deadline,
     op: IoOperation,
-    error: io::Error,
+    error: straumr_base::IoCause,
 }
 impl Loss {
-    fn new(now: Reading, whole: Deadline, op: IoOperation, error: io::Error) -> Self {
+    fn new(now: Reading, whole: Deadline, op: IoOperation, error: straumr_base::IoCause) -> Self {
         Self {
             end: whole
                 .earlier(Deadline::after(now, LAST_ANSWER_TIME))
                 .unwrap_or(Deadline::At(now)),
             op,
-            error: straumr_host::stream::conclude(error),
+            error: straumr_host::stream::conclude(error.into_io()).into(),
         }
     }
     /// The failure that began the search, unless the time for the whole opening is over.
     fn told(self, now: Reading, whole: Deadline) -> AnswerError {
         if whole.passed(now).unwrap_or(true) {
-            straumr_base::panics::discard(self.error);
             AnswerError::Expired
         } else {
             AnswerError::Io(self.op, self.error)
@@ -171,7 +170,7 @@ impl Loss {
 pub(crate) enum AnswerError {
     Refused(Refusal),
     Response(ResponseRejected),
-    Io(IoOperation, io::Error),
+    Io(IoOperation, straumr_base::IoCause),
     Stopped(IoOperation, HandBack),
     Expired,
 }
@@ -186,7 +185,7 @@ impl From<NotOpened> for AnswerError {
 impl From<AnswerError> for Error {
     fn from(error: AnswerError) -> Self {
         match error {
-            AnswerError::Io(op, e) => Self::transport(op, e),
+            AnswerError::Io(op, e) => Self::transport(op, e.into_io()),
             AnswerError::Stopped(op, e) => Self::interrupted(op, e, Resume::RestartOpening),
             AnswerError::Refused(refusal) => Self::Refused(refusal),
             AnswerError::Response(e) => Self::Response(e),
@@ -314,13 +313,11 @@ impl ClientState {
                 return self.goes_on(Self::Last { opening, loss });
             }
             Failed(op, e) if crate::driver::error::peer_explained(&e) => {
-                straumr_base::panics::discard(loss.error);
                 return Some(Err(AnswerError::Io(op, e)));
             }
             Read(chunk, None) if !chunk.is_empty() => match opening.feed(chunk) {
                 Ok(Fed::More(opening)) => return self.goes_on(Self::Last { opening, loss }),
                 Err(NotOpened::Refused(refusal)) => {
-                    straumr_base::panics::discard(loss.error);
                     return Some(Err(AnswerError::Refused(refusal)));
                 }
                 Ok(Fed::Done(_)) | Err(NotOpened::Response(_)) => {}
@@ -480,7 +477,7 @@ impl OpeningPhase for Server {
                     )
                     .into()));
                 }
-                Failed(op, e) => return Some(Err(Error::transport(op, e))),
+                Failed(op, e) => return Some(Err(Error::transport(op, e.into_io()))),
                 Stopped(op, e) => return Some(Err(AnswerError::Stopped(op, e).into())),
                 Read([], _) => {
                     return Some(Err(Error::transport(

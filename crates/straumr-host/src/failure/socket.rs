@@ -40,15 +40,15 @@ pub enum OptionName {
 
 pub struct SocketError {
     pub operation: SocketOperation,
-    pub cause: io::Error,
-    pub cleanup: Option<io::Error>,
+    pub cause: straumr_base::IoCause,
+    pub cleanup: Option<straumr_base::IoCause>,
 }
 impl SocketError {
     pub fn summary(&self) -> SocketFailure {
         SocketFailure {
             operation: self.operation,
             kind: self.cause.kind(),
-            cleanup: self.cleanup.as_ref().map(io::Error::kind),
+            cleanup: self.cleanup.as_deref().map(io::Error::kind),
         }
     }
     pub fn wrap(self) -> io::Error {
@@ -57,11 +57,10 @@ impl SocketError {
 }
 impl fmt::Debug for SocketError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let cleanup = self.cleanup.as_ref();
         f.debug_struct("SocketError")
             .field("operation", &self.operation)
-            .field("cause", &straumr_base::Shown::new(&self.cause))
-            .field("cleanup", &cleanup.map(|e| straumr_base::Shown::new(e)))
+            .field("cause", &self.cause)
+            .field("cleanup", &self.cleanup)
             .finish()
     }
 }
@@ -80,7 +79,7 @@ where
 {
     straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.cause)
+        Some(&*self.cause)
     }
 }
 impl straumr_base::QuotesNobody for SocketError {}
@@ -95,7 +94,7 @@ impl SocketOperation {
     pub fn failed(self, cause: io::Error) -> io::Error {
         SocketError {
             operation: self,
-            cause,
+            cause: cause.into(),
             cleanup: None,
         }
         .wrap()

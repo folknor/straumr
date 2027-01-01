@@ -139,7 +139,7 @@ fn returned_body_errors_keep_their_status_through_io() {
         }
     }
     // That there was no room is no error of the body.
-    let thread = BodyError::NoThread(Arc::new(io::Error::other("no thread")));
+    let thread = BodyError::NoThread(io::Error::other("no thread").into());
     for reply in [
         Reply::from(thread.clone()),
         Reply::from(io::Error::from(thread)),

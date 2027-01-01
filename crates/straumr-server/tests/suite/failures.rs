@@ -428,8 +428,8 @@ fn a_source_that_fails_is_the_applications() {
         (
             || {
                 Reply::writer(FinalStatus::OK, Some(0), |_| {
-                    let gone = Cancelled::Forced.into();
-                    Err(BodyError::Receive(straumr_server::ReceiveError::Io(Arc::new(gone))).into())
+                    let gone = io::Error::from(Cancelled::Forced);
+                    Err(BodyError::Receive(straumr_server::ReceiveError::Io(gone.into())).into())
                 })
             },
             Phase::Response,

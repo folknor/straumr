@@ -1428,7 +1428,7 @@ fn both_entries_require_a_timer_only_for_the_default_clock() {
                 };
                 assert_eq!(error.phase, straumr_server::Phase::Setup);
                 assert_eq!(error.cause, straumr_server::FailureCause::Internal);
-                for error in [error.error, listener.unwrap_err()] {
+                for error in [error.into_inner(), listener.unwrap_err()] {
                     assert!(error.get_ref().is_some_and(
                         <dyn std::error::Error + Send + Sync>::is::<straumr_host::TokioUnavailable>
                     ));

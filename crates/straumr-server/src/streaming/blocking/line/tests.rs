@@ -10,7 +10,7 @@ fn interrupted_operations_ask_for_time_without_socket_readiness() {
     let mut cx = Context::from_waker(std::task::Waker::noop());
     for _ in 0..crate::tuning::PROBE_READS {
         line.begin();
-        let cut = || crate::time::Halt::Lost(straumr_host::stream::deferred());
+        let cut = || crate::time::Halt::from(straumr_host::stream::deferred());
         assert!(line.tried::<ReadNow>(Err(cut())).is_pending());
         assert!(line.output::<usize>(Err(cut())).is_pending());
         assert!(line.output::<()>(Err(cut())).is_pending());

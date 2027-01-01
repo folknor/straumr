@@ -73,7 +73,7 @@ impl Resolver {
         );
         match read
             .await
-            .map_err(|e| e.into_error(Error::SettingsThread))?
+            .map_err(|e| e.into_error(|e| Error::SettingsThread(e.into())))?
         {
             Ok(settings) => Ok(settings.clone()),
             Err(error) => Err(Error::SystemRead(Arc::clone(error))),

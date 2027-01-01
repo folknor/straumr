@@ -128,7 +128,7 @@ mod tests {
         use straumr_tls::{TlsWorkerFault, tls::Error as Tls};
         for (error, kind) in [
             (
-                TlsSetupError::Worker(Io::from(std::io::ErrorKind::QuotaExceeded)),
+                TlsSetupError::Worker(Io::from(std::io::ErrorKind::QuotaExceeded).into()),
                 LocalKind::TlsWorker(TlsWorkerFault::Failure),
             ),
             (
@@ -177,13 +177,13 @@ mod tests {
             for (peer, error) in [
                 (
                     TlsPeer::Proxy,
-                    failed(RouteError::ProxyTls(cause.clone().into_io())),
+                    failed(RouteError::ProxyTls(cause.clone().into_io().into())),
                 ),
                 (
                     TlsPeer::Origin,
                     ConnectError::before(Failure::OriginTls {
                         route: crate::RouteTaken::Direct,
-                        source: cause.clone().into_io(),
+                        source: cause.clone().into_io().into(),
                     }),
                 ),
             ] {
@@ -333,7 +333,7 @@ mod tests {
         let provider =
             Error::LoginProvider(straumr_base::SharedCause::from_error(Failure::OriginTls {
                 route: crate::RouteTaken::Direct,
-                source: io::Error::other("private"),
+                source: io::Error::other("private").into(),
             }));
         for (error, kind) in [
             (failed(provider), LocalKind::LoginProvider),
@@ -347,7 +347,9 @@ mod tests {
                 LocalKind::ProxyCapacity,
             ),
             (
-                ConnectError::lookup(LookupError::SettingsThread(io::Error::other("private"))),
+                ConnectError::lookup(LookupError::SettingsThread(
+                    io::Error::other("private").into(),
+                )),
                 LocalKind::ProxyLookup,
             ),
         ] {

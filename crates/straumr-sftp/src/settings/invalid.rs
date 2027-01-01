@@ -229,7 +229,7 @@ impl InvalidConfig {
         let absent = |c: &InvalidConfig| {
             c.source
                 .as_ref()
-                .is_some_and(|e| e.0.kind() == io::ErrorKind::NotFound)
+                .is_some_and(|e| e.kind() == io::ErrorKind::NotFound)
         };
         if self
             .candidate()

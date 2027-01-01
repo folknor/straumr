@@ -43,7 +43,7 @@ pub enum ConnectFailure {
     Route(FailedRoute),
     OriginTls {
         route: RouteTaken,
-        source: io::Error,
+        source: straumr_base::IoCause,
     },
     OriginTimeout {
         route: RouteTaken,
@@ -98,7 +98,7 @@ impl fmt::Debug for ConnectFailure {
             Self::OriginTls { source, route } => f
                 .debug_struct("OriginTls")
                 .field("route", route)
-                .field("source", &straumr_base::Shown::new(source))
+                .field("source", source)
                 .finish(),
             Self::Route(failed) => failed.fmt(f),
             Self::Lookup(e) => e.fmt(f),
@@ -149,7 +149,7 @@ where
             Self::Clock(e) => Some(e),
             Self::Lookup(e) => Some(e),
             Self::Route(f) => Some(&f.error),
-            Self::OriginTls { source, .. } => Some(source),
+            Self::OriginTls { source, .. } => Some(&**source),
             Self::OriginTlsSetup(e) | Self::ProxyTlsSetup(e) => Some(e.as_ref()),
             Self::OriginTimeout { .. }
             | Self::LookupTimeout(_)
@@ -265,6 +265,63 @@ impl From<ConnectError> for io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_cause_survives_until_the_last_connector_report() {
+        use std::error::Error;
+        use straumr_test_wait::hostile::Payload;
+
+        for unwind in [false, true] {
+            let (cause, drops) = Payload::counted();
+            let previous = |error| FailedRoute {
+                route: RouteTaken::Direct,
+                error,
+            };
+            let routes = Arc::new(vec![
+                previous(RouteError::BlockingSetup(
+                    io::Error::other(cause.another()).into(),
+                )),
+                previous(RouteError::Handshake(crate::HandshakeError::Io(
+                    io::Error::other(cause.another()).into(),
+                ))),
+                previous(RouteError::ProxyTls(
+                    io::Error::from_raw_os_error(13).into(),
+                )),
+            ]);
+            let report = Arc::new(ConnectError::new(
+                ConnectFailure::OriginTls {
+                    route: RouteTaken::Direct,
+                    source: io::Error::new(io::ErrorKind::BrokenPipe, cause).into(),
+                },
+                Arc::clone(&routes),
+            ));
+            let last = Arc::clone(&report);
+            drop(routes);
+            drop(report);
+            assert_eq!(drops.count(), 0);
+            let original = last.source().unwrap().downcast_ref::<io::Error>().unwrap();
+            assert_eq!(original.kind(), io::ErrorKind::BrokenPipe);
+            assert!(original.get_ref().unwrap().is::<Payload>());
+            let os = last.others()[2]
+                .error
+                .source()
+                .unwrap()
+                .downcast_ref::<io::Error>()
+                .unwrap();
+            assert_eq!(os.raw_os_error(), Some(13));
+            if unwind {
+                let outer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    let _report = last;
+                    panic!("outer");
+                }))
+                .unwrap_err();
+                assert_eq!(outer.downcast_ref::<&str>(), Some(&"outer"));
+            } else {
+                drop(last);
+            }
+            assert_eq!(drops.count(), 3);
+        }
+    }
 
     #[test]
     fn a_failure_of_routes_stays_small() {

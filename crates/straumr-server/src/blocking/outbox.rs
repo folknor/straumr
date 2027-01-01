@@ -316,7 +316,8 @@ impl Outbox {
 
     /// Give a session the identity of the failure its own outbox recorded.
     pub fn reported(&self, error: Halt) -> io::Error {
-        match self.lock().failed.clone() {
+        let failed = self.lock().failed.clone();
+        match failed {
             Some(failure) => failure.told(),
             None => error.into_error(),
         }
@@ -493,14 +494,20 @@ impl Outbox {
             let wrote = state
                 .usable()
                 .and_then(|()| Ok(self.cutoff(now)?))
-                .and_then(|_| self.send_now(&data[sent..]).map_err(Halt::Lost));
+                .and_then(|_| self.send_now(&data[sent..]).map_err(Halt::from));
             match wrote {
                 Ok(Some(n)) => {
                     state.pace.moved(n);
                     sent += n;
                 }
                 Ok(None) => break,
-                Err(_) if sent > 0 => return Ok(Some(sent)),
+                Err(error) if sent > 0 => {
+                    // A failure recorded while we sampled the clock can carry
+                    // an application cause. Return the short count unlocked.
+                    drop(state);
+                    drop(error);
+                    return Ok(Some(sent));
+                }
                 Err(error) => return Err(error),
             }
             if sent < data.len() {
@@ -700,7 +707,7 @@ impl fmt::Debug for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut out = f.debug_struct("Failure");
         match &*self.0 {
-            Halt::Lost(e) => out.field("source", &straumr_base::Shown::new(e)),
+            Halt::Lost(e) => out.field("source", e),
             Halt::Over(reason) => out.field("source", reason),
             Halt::Budget(budget) => out.field("budget", budget),
             Halt::CalledBack => out.field("called_back", &true),
@@ -720,7 +727,7 @@ where
     straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match &*self.0 {
-            Halt::Lost(e) => Some(e),
+            Halt::Lost(e) => Some(&**e),
             Halt::Over(reason) => Some(reason),
             Halt::CalledBack | Halt::Budget(_) => None,
         }
@@ -734,7 +741,7 @@ impl Failure {
             Halt::Over(r) => Halt::Over(*r),
             Halt::CalledBack => Halt::CalledBack,
             Halt::Budget(b) => Halt::Budget(*b),
-            Halt::Lost(e) => Halt::Lost(io::Error::new(e.kind(), self.clone())),
+            Halt::Lost(e) => Halt::from(io::Error::new(e.kind(), self.clone())),
         }
     }
     /// Keep the identity of this failure across a session callback.
@@ -937,7 +944,8 @@ impl Drop for Pump {
         let cut = outbox.limits.drain().err();
         let mut state = outbox.lock();
         if let Some(reason) = cut
-            && state.usable().is_ok()
+            && !state.over
+            && state.failed.is_none()
         {
             state.failed = Some(Failure(Arc::new(reason.into())));
         }

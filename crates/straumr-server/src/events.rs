@@ -121,19 +121,24 @@ impl ListenerEvent {
 pub(crate) struct Failing(Option<Instant>);
 impl Failing {
     /// Keep the caller's exclusive access through the send. Registration needs
-    /// the whole table locked, since one success ends several streaks. Only the
-    /// diagnostic callbacks may run after unlocking.
+    /// the whole table locked, since one success ends several streaks. Diagnostics and the
+    /// release of any suppressed or undelivered event wait for the unlock.
     pub fn defer(
         &mut self,
         sink: &WeakSink,
         attempt: Result<Streak, ListenerEvent>,
     ) -> Option<impl FnOnce() + use<>> {
         let event = match attempt {
-            Ok(from) => self.succeeded(from)?,
-            Err(event) if self.failed() => event,
-            Err(_) => return None,
+            Ok(from) => Ok(self.succeeded(from)?),
+            Err(event) if self.failed() => Ok(event),
+            Err(event) => Err(event),
         };
-        Some(sink.defer(event))
+        let report = event.map(|event| sink.defer(event));
+        Some(move || {
+            if let Ok(tell) = report {
+                tell();
+            }
+        })
     }
 
     /// Whether this is the first one.
@@ -295,18 +300,43 @@ impl Loss {
 /// then each time that their number has doubled: whoever falls behind for good is told of it
 /// a few times and not with every event. That it is gone is the application's own doing, and
 /// told would be a warning at the end of nearly every server.
-fn send(channel: &Channel, counts: Option<&Counts>, event: ListenerEvent) -> Option<Loss> {
-    let refused = channel.try_send(event).err()?;
-    let counts = counts?;
-    count(&counts.dropped);
-    let TrySendError::Full(_) = refused else {
-        return None;
-    };
-    let total = count(&counts.full);
-    total.is_power_of_two().then_some(Loss {
-        server: counts.server,
-        total,
-    })
+fn send(channel: &Channel, counts: Option<&Counts>, event: ListenerEvent) -> Delivery {
+    match channel.try_send(event) {
+        Ok(()) => Delivery::default(),
+        Err(refused) => {
+            let loss = counts.and_then(|counts| {
+                count(&counts.dropped);
+                let TrySendError::Full(_) = &refused else {
+                    return None;
+                };
+                let total = count(&counts.full);
+                total.is_power_of_two().then_some(Loss {
+                    server: counts.server,
+                    total,
+                })
+            });
+            let (TrySendError::Full(event) | TrySendError::Disconnected(event)) = refused;
+            Delivery {
+                unsent: Some(event),
+                loss,
+            }
+        }
+    }
+}
+
+/// Keep both the event and any diagnostic until the caller releases its lock.
+#[derive(Default)]
+struct Delivery {
+    unsent: Option<ListenerEvent>,
+    loss: Option<Loss>,
+}
+impl Delivery {
+    fn finish(self) -> Option<ListenerEvent> {
+        if let Some(loss) = self.loss {
+            loss.report();
+        }
+        self.unsent
+    }
 }
 /// Where a driver of a single connection, such as
 /// [`blocking::serve_connection`](crate::blocking::serve_connection), reports
@@ -370,10 +400,8 @@ impl EventSink {
     }
     pub(crate) fn emit(&self, event: ListenerEvent) {
         event.report(self.counts.server);
-        if let Some(channel) = &self.channel
-            && let Some(loss) = send(channel, Some(&self.counts), event)
-        {
-            loss.report();
+        if let Some(channel) = &self.channel {
+            drop(send(channel, Some(&self.counts), event).finish());
         }
     }
     /// A peer that got no place on the server.
@@ -440,13 +468,20 @@ impl WeakSink {
         Hold(self.channel())
     }
     pub fn emit(&self, event: ListenerEvent) {
-        event.report(self.counts.as_ref().and_then(|counts| counts.server));
-        if let Some(loss) = self.send(event) {
-            loss.report();
-        }
+        drop(self.deliver(event));
     }
-    fn send(&self, event: ListenerEvent) -> Option<Loss> {
-        send(&*self.channel()?, self.counts.as_deref(), event)
+    fn deliver(&self, event: ListenerEvent) -> Option<ListenerEvent> {
+        event.report(self.counts.as_ref().and_then(|counts| counts.server));
+        self.send(event).finish()
+    }
+    fn send(&self, event: ListenerEvent) -> Delivery {
+        match self.channel() {
+            Some(channel) => send(&channel, self.counts.as_deref(), event),
+            None => Delivery {
+                unsent: Some(event),
+                loss: None,
+            },
+        }
     }
     /// Serialize local sends with the streak transition. Invoke callbacks only afterwards.
     pub fn defer(&self, event: ListenerEvent) -> impl FnOnce() + use<> {
@@ -454,14 +489,12 @@ impl WeakSink {
             .counts
             .as_ref()
             .and_then(|counts| event.diagnostic(counts.server));
-        let loss = self.send(event);
+        let delivery = self.send(event);
         move || {
             if let Some(event) = diagnostic {
                 straumr_diagnostics::report!(event);
             }
-            if let Some(loss) = loss {
-                loss.report();
-            }
+            drop(delivery.finish());
         }
     }
 }
@@ -516,13 +549,21 @@ impl Whose {
         });
     }
     pub fn failure(&self, phase: Phase, failed: Failed) {
-        self.events.emit(ListenerEvent::Failure {
+        drop(self.report_failure(phase, failed));
+    }
+    /// Whoever ends the connection releases the cause if nobody took it.
+    pub fn report_failure(&self, phase: Phase, failed: Failed) -> Option<Reported> {
+        let unsent = self.events.deliver(ListenerEvent::Failure {
             stream: self.stream,
             info: self.info,
             phase: failed.phase.unwrap_or(phase),
             cause: failed.cause,
             error: Reported::new(failed.into_error()),
         });
+        match unsent {
+            Some(ListenerEvent::Failure { error, .. }) => Some(error),
+            _ => None,
+        }
     }
     /// An upload that failed and was answered.
     pub fn upload_failure(&self, error: &ReceiveError) {

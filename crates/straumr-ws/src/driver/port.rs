@@ -1,6 +1,7 @@
 //! Each call crosses the transport boundary once. The session sees the
 //! same outcomes during HTTP, framed traffic and transport teardown.
 use super::{Goodbye, HandBack, Output, OutputOp, ReadFeedback};
+#[cfg(any(feature = "tokio", feature = "dial"))]
 use std::io;
 
 #[derive(Clone, Copy, Debug)]
@@ -13,7 +14,7 @@ pub(crate) enum Input {
 
 pub(crate) struct Heard {
     pub read: Result<ReadFeedback, HandBack>,
-    pub loss: Option<io::Error>,
+    pub loss: Option<straumr_base::IoCause>,
 }
 
 pub(crate) trait Port {
@@ -63,7 +64,10 @@ mod polled {
                 Asked::Nothing => Ok(ReadFeedback::Pending),
                 Asked::PutOff => Ok(ReadFeedback::Yielded),
             };
-            Heard { read, loss }
+            Heard {
+                read,
+                loss: loss.map(Into::into),
+            }
         }
         fn output(
             &mut self,

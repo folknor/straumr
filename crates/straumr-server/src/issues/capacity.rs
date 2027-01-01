@@ -1,6 +1,6 @@
 //! What a server can have too little of for a request.
 use crate::{BodyError, model::ServerRefusal};
-use std::{error::Error, fmt, io, sync::Arc};
+use std::{error::Error, fmt, io};
 
 /// There is no place under a [`Concurrency`](crate::web::Concurrency) limit. A handler or layer that
 /// returns this, or an [`io::Error`] with it as its cause, answers 503.
@@ -12,7 +12,7 @@ pub enum NoPlace {
     /// None was free in time.
     TimedOut,
     /// The system has no thread to give that would keep the time of the wait.
-    NoThread(Arc<io::Error>),
+    NoThread(straumr_base::Shared<io::Error>),
     /// The timer stopped before the wait ended.
     TimerStopped,
 }
@@ -24,7 +24,7 @@ impl fmt::Debug for NoPlace {
             Self::TimerStopped => f.write_str("TimerStopped"),
             Self::NoThread(error) => f
                 .debug_tuple("NoThread")
-                .field(&straumr_base::Shown::new(error))
+                .field(&straumr_base::Shown::new(&**error))
                 .finish(),
         }
     }
@@ -73,13 +73,13 @@ pub enum NoWorker {
     /// As many run as [`App::max_workers`](crate::web::App::max_workers) or the limit of the [`Workers`](crate::web::Workers) allows.
     Full,
     /// The system has no thread to give.
-    NoThread(Arc<io::Error>),
+    NoThread(straumr_base::Shared<io::Error>),
     /// The result channel closed without delivering a result.
     NoResult,
 }
 impl NoWorker {
     pub(crate) fn thread(error: io::Error) -> Self {
-        Self::NoThread(Arc::new(error))
+        Self::NoThread(error.into())
     }
 }
 impl fmt::Debug for NoWorker {
@@ -89,7 +89,7 @@ impl fmt::Debug for NoWorker {
             Self::NoResult => f.write_str("NoResult"),
             Self::NoThread(error) => f
                 .debug_tuple("NoThread")
-                .field(&straumr_base::Shown::new(error))
+                .field(&straumr_base::Shown::new(&**error))
                 .finish(),
         }
     }
@@ -138,7 +138,7 @@ pub enum Refusal {
     /// A place under a [`Concurrency`](crate::web::Concurrency) limit.
     Place(NoPlace),
     /// A thread to wait for the next bytes of the upload.
-    Upload(Arc<io::Error>),
+    Upload(straumr_base::Shared<io::Error>),
     /// Streams of its HTTP/2 connection. The client has not opened more than
     /// `max_concurrent_streams`, but work goes on
     /// for some that it has cancelled.
@@ -168,7 +168,7 @@ impl Refusal {
     /// The capacity failure that can also arrive through the upload state.
     pub(crate) fn upload(error: &BodyError) -> Option<Self> {
         match error {
-            BodyError::NoThread(error) => Some(Self::Upload(Arc::clone(error))),
+            BodyError::NoThread(error) => Some(Self::Upload(error.clone())),
             _ => None,
         }
     }
@@ -204,7 +204,7 @@ impl fmt::Debug for Refusal {
             Self::Place(error) => f.debug_tuple("Place").field(error).finish(),
             Self::Upload(error) => f
                 .debug_tuple("Upload")
-                .field(&straumr_base::Shown::new(error))
+                .field(&straumr_base::Shown::new(&**error))
                 .finish(),
             Self::Streams => f.write_str("Streams"),
         }

@@ -533,9 +533,9 @@ mod tests {
         }
         let dropped = Arc::new(AtomicUsize::new(0));
         let own = || {
-            BodyError::Receive(crate::ReceiveError::Io(Arc::new(io::Error::other(Own(
-                Arc::clone(&dropped),
-            )))))
+            BodyError::Receive(crate::ReceiveError::Io(
+                io::Error::other(Own(Arc::clone(&dropped))).into(),
+            ))
         };
         for closed in [false, true] {
             let state = UploadState::wire(

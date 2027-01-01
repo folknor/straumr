@@ -126,14 +126,14 @@ impl Shared {
         let wake = Waker::from(Arc::new(Due(Arc::downgrade(self), id)));
         let Some(clock) = &self.clock else {
             return straumr_host::SystemClock::register(at, wake)
-                .map_err(|error| NoPlace::NoThread(Arc::new(error.into())));
+                .map_err(|error| NoPlace::NoThread(std::io::Error::from(error).into()));
         };
         let mut state = clock.0.lock();
         #[cfg(test)]
         if state.refuse {
-            return Err(NoPlace::NoThread(Arc::new(std::io::Error::other(
-                "timer refused",
-            ))));
+            return Err(NoPlace::NoThread(
+                std::io::Error::other("timer refused").into(),
+            ));
         }
         if state.now >= at {
             drop(state);

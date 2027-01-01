@@ -80,10 +80,12 @@ where
 impl straumr_base::QuotesNobody for StreamError {}
 
 /// A blocking suspension retains the transport's exact retry token.
+/// Dropping the attempt contains a panic from the token. Calling
+/// [`Attempt::into_io`] transfers that responsibility to the caller.
 /// A polled suspension has already arranged a wake.
 #[must_use]
 #[derive(Debug)]
-pub enum Attempt<T, H = io::Error> {
+pub enum Attempt<T, H = straumr_base::IoCause> {
     Done(T),
     Later { needs: Needs, reason: H },
     Failed(StreamError),
@@ -92,7 +94,7 @@ impl<T> Attempt<T> {
     pub fn into_io(self) -> io::Result<T> {
         match self {
             Self::Done(t) => Ok(t),
-            Self::Later { reason, .. } => Err(reason),
+            Self::Later { reason, .. } => Err(reason.into_io()),
             Self::Failed(e) => Err(e.into_io()),
         }
     }

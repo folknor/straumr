@@ -19,17 +19,17 @@ pub fn lasting(kind: ErrorKind) -> ErrorKind {
 }
 
 /// What is said of a stream that a timeout has ended, in place of the timeout.
-struct Over(std::sync::Arc<io::Error>, Option<std::any::TypeId>);
+struct Over(straumr_base::Shared<io::Error>, Option<std::any::TypeId>);
 
 /// An error retained by a failed direction. Only final timeouts change kind.
 /// Repeated reports share the original, including any operating system code.
 #[derive(Clone)]
-pub struct Terminal(std::sync::Arc<io::Error>);
+pub struct Terminal(straumr_base::Shared<io::Error>);
 impl Terminal {
     pub fn new(error: io::Error) -> Self {
-        Self(std::sync::Arc::new(error))
+        Self(error.into())
     }
-    pub fn into_original(self) -> std::sync::Arc<io::Error> {
+    pub fn into_original(self) -> straumr_base::Shared<io::Error> {
         self.0
     }
     pub fn original(&self) -> &io::Error {
@@ -41,17 +41,14 @@ impl Terminal {
     }
     pub fn report<T: 'static>(
         &self,
-        wrap: impl FnOnce(std::sync::Arc<io::Error>) -> io::Error,
+        wrap: impl FnOnce(straumr_base::Shared<io::Error>) -> io::Error,
     ) -> io::Error {
         match terminal_timeout(self.0.kind()) {
             Some(kind) => io::Error::new(
                 kind,
-                Over(
-                    std::sync::Arc::clone(&self.0),
-                    Some(std::any::TypeId::of::<T>()),
-                ),
+                Over(self.0.clone(), Some(std::any::TypeId::of::<T>())),
             ),
-            None => wrap(std::sync::Arc::clone(&self.0)),
+            None => wrap(self.0.clone()),
         }
     }
 }
@@ -162,12 +159,12 @@ pub fn conclude(error: io::Error) -> io::Error {
     // Somebody can have put the payload of a mark into an error of another kind.
     match (after_read(&error), after_write(&error)) {
         (AfterRead::Final, AfterWrite::Final) => error,
-        _ => io::Error::other(Concluded(error)),
+        _ => io::Error::other(Concluded(error.into())),
     }
 }
 
 /// What [`conclude`] puts around an error that was no timeout.
-struct Concluded(io::Error);
+struct Concluded(straumr_base::IoCause);
 
 impl fmt::Display for Concluded {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -178,7 +175,7 @@ impl fmt::Display for Concluded {
 impl fmt::Debug for Concluded {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Concluded")
-            .field("source", &Shown::new(&self.0))
+            .field("source", &self.0)
             .finish()
     }
 }
@@ -189,7 +186,7 @@ where
 {
     straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn Error + 'static)> {
-        Some(&self.0)
+        Some(&*self.0)
     }
 }
 impl straumr_base::QuotesNobody for Concluded {}
@@ -254,7 +251,7 @@ pub fn terminal_timeout(kind: ErrorKind) -> Option<ErrorKind> {
 #[must_use]
 pub fn over(error: io::Error) -> io::Error {
     match terminal_timeout(error.kind()) {
-        Some(kind) => io::Error::new(kind, Over(std::sync::Arc::new(error), None)),
+        Some(kind) => io::Error::new(kind, Over(error.into(), None)),
         None => error,
     }
 }

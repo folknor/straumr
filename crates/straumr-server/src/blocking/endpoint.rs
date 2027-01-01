@@ -703,6 +703,27 @@ mod tests {
     }
 
     #[test]
+    fn shutdown_retries_and_disconnects_under_the_registry_lock() {
+        let registry = crate::locks::RegistryLock::new(());
+        let _held = registry.lock();
+        let mut calls = [Shutdown::Both, Shutdown::Write, Shutdown::Write]
+            .into_iter()
+            .enumerate();
+        let shut = interrupt(Shut::Both, |side| {
+            let (index, expected) = calls.next().unwrap();
+            assert_eq!(side, expected);
+            Err(if index == 1 {
+                io::ErrorKind::Interrupted
+            } else {
+                io::ErrorKind::NotConnected
+            }
+            .into())
+        });
+        assert_eq!(shut.unwrap(), Shut::Both);
+        assert!(calls.next().is_none());
+    }
+
+    #[test]
     fn wake_keeps_unexpected_shutdown_errors() {
         use io::ErrorKind::{NotConnected, PermissionDenied};
         assert_eq!(

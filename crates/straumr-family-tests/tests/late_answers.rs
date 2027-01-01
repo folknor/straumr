@@ -101,7 +101,8 @@ impl straumr_proxy::Network for Network {
         let (address, output) = (self.0, Arc::clone(&self.1));
         ask.trying(straumr_dial::socket::Coverage::All, async move {
             let socket = TcpStream::connect(address).await;
-            let socket = socket.map_err(straumr_dial::socket::DialError::Unreachable)?;
+            let socket =
+                socket.map_err(|e| straumr_dial::socket::DialError::Unreachable(e.into()))?;
             Ok(straumr_proxy::NetworkStream::new(Near(socket, output)))
         })
     }

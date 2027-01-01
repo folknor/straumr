@@ -146,7 +146,7 @@ impl From<Unanswered> for Failure {
 fn reaper_failure(reason: ReaperRefused) -> Failure {
     Failure::Worker(match reason {
         ReaperRefused::Full(_) => WorkerFailure::Capacity,
-        ReaperRefused::Thread(error) => WorkerFailure::Start(error),
+        ReaperRefused::Thread(error) => WorkerFailure::Start(error.into()),
     })
 }
 
@@ -179,7 +179,7 @@ fn supervise(
     {
         Ok(child) => child,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(Failure::Spawn(error)),
+        Err(error) => return Err(Failure::Spawn(error.into())),
     };
     let pid = child.id();
     let stdout = streams.stdout.ok_or(Failure::MissingOutput)?;
@@ -212,8 +212,8 @@ fn supervise(
     match ended {
         None => Err(Failure::Deadline),
         Some(End::Exited(status)) => Ok(Some((out, status, pid))),
-        Some(End::Failed(error)) => Err(Failure::Wait(original(error))),
-        Some(End::Lost(error)) => Err(Failure::Reaped(original(error))),
+        Some(End::Failed(error)) => Err(Failure::Wait(original(error).into())),
+        Some(End::Lost(error)) => Err(Failure::Reaped(original(error).into())),
     }
 }
 

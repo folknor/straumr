@@ -3,6 +3,21 @@ use super::*;
 use crate::engine::{Message, State};
 
 #[test]
+fn retained_io_causes_are_released_independently_by_a_turn() {
+    use straumr_test_wait::hostile::Payload;
+    let (cause, drops) = Payload::counted();
+    let mut turn = Attempts::blocking(true);
+    turn.blocked(OutputOp::Write, io::Error::other(cause.another()).into());
+    turn.read = Some(ReadFeedback::Timeout(
+        io::Error::other(cause.another()).into(),
+    ));
+    turn.ended(Output::Failed(io::Error::other(cause).into()));
+    assert_eq!(drops.count(), 0);
+    drop(turn);
+    assert_eq!(drops.count(), 3);
+}
+
+#[test]
 fn test_ending_search_is_bounded_in_bytes_and_reads() {
     for (n, reads) in [(0, 1024), (1, 1024), (64 * 1024, 16)] {
         let mut e = Search::new(1024 * 1024);
@@ -437,7 +452,7 @@ fn a_blocking_read_waits_for_an_answer_only_if_it_ends_in_time() {
         NOW + (LAST_ANSWER_TIME - MS),
         t,
         ReadPlan::Frame,
-        ReadFeedback::Due(nothing()),
+        ReadFeedback::Due(nothing().into()),
     );
     assert!(matches!(
         receive(&mut d, NOW + (LAST_ANSWER_TIME - MS), t),
@@ -448,7 +463,7 @@ fn a_blocking_read_waits_for_an_answer_only_if_it_ends_in_time() {
         NOW + (LAST_ANSWER_TIME - MS),
         t,
         ReadPlan::Frame,
-        ReadFeedback::Timeout(nothing()),
+        ReadFeedback::Timeout(nothing().into()),
     );
     assert!(
         matches!(receive(&mut d, NOW + (LAST_ANSWER_TIME - MS), t), Ok(Err(e)) if e.is_timeout())
@@ -457,7 +472,12 @@ fn a_blocking_read_waits_for_an_answer_only_if_it_ends_in_time() {
         receive(&mut d, NOW + (LAST_ANSWER_TIME - MS), t),
         Err(Request::Read(_, _))
     ));
-    d.read(ANSWER, t, ReadPlan::Frame, ReadFeedback::Due(nothing()));
+    d.read(
+        ANSWER,
+        t,
+        ReadPlan::Frame,
+        ReadFeedback::Due(nothing().into()),
+    );
     assert!(gone(&receive(&mut d, ANSWER, t)));
 }
 
@@ -500,7 +520,7 @@ fn an_alert_explains_a_failed_write() {
         io::ErrorKind::InvalidData,
         Alert(straumr_base::SaidByPeer::by::<Alert>()),
     );
-    d.read(NOW, t, ReadPlan::Frame, ReadFeedback::Failed(alert));
+    d.read(NOW, t, ReadPlan::Frame, ReadFeedback::Failed(alert.into()));
     let told = receive(&mut d, NOW, t).unwrap().unwrap_err();
     assert!(matches!(told, Error::Io(e) if e.to_string() == "an alert"));
     assert!(matches!(d.sendable(NOW), Err(Error::Io(e)) if e.kind() == io::ErrorKind::BrokenPipe));
@@ -849,10 +869,15 @@ fn check_transport_end(cut: fn() -> io::Error, accepted: bool) {
             d.finish(NOW, t),
             Err(Request::Read(ReadPlan::Discard, _))
         ));
-        d.read(NOW, t, ReadPlan::Discard, ReadFeedback::Failed(cut()));
+        d.read(
+            NOW,
+            t,
+            ReadPlan::Discard,
+            ReadFeedback::Failed(cut().into()),
+        );
         if client {
             assert!(matches!(d.finish(NOW, t), Err(Request::Shutdown(..))));
-            t.ended(Output::Failed(cut()));
+            t.ended(Output::Failed(cut().into()));
         }
         let result = d.finish(NOW, t).unwrap();
         if accepted {
@@ -869,9 +894,9 @@ fn check_transport_end(cut: fn() -> io::Error, accepted: bool) {
     let mut d = closing(1024, &[]);
     let t = &mut Attempts::polled();
     assert!(matches!(d.finish(NOW, t), Err(Request::Read(_, _))));
-    d.read(NOW, t, ReadPlan::Frame, ReadFeedback::Failed(cut()));
+    d.read(NOW, t, ReadPlan::Frame, ReadFeedback::Failed(cut().into()));
     assert!(matches!(d.finish(NOW, t), Err(Request::Shutdown(..))));
-    t.ended(Output::Failed(cut()));
+    t.ended(Output::Failed(cut().into()));
     assert!(matches!(
         d.finish(NOW, t),
         Ok(Err(Error::Io(e))) if e.kind() == io::ErrorKind::UnexpectedEof
@@ -1214,7 +1239,7 @@ fn a_connection_that_the_system_has_aborted_is_a_peer_that_has_left() {
         NOW,
         &mut t,
         ReadPlan::Frame,
-        ReadFeedback::Failed(aborted()),
+        ReadFeedback::Failed(aborted().into()),
     );
     d.finish(NOW, &mut t).unwrap().unwrap();
 
@@ -1222,7 +1247,7 @@ fn a_connection_that_the_system_has_aborted_is_a_peer_that_has_left() {
     let cut = ReadFeedback::Failed(io::ErrorKind::UnexpectedEof.into());
     d.read(NOW, &mut t, ReadPlan::Frame, cut);
     assert!(matches!(d.finish(NOW, &mut t), Err(Request::Shutdown(..))));
-    t.ended(Output::Failed(aborted()));
+    t.ended(Output::Failed(aborted().into()));
     assert!(
         matches!(d.finish(NOW, &mut t), Ok(Err(Error::Io(e))) if e.kind() == io::ErrorKind::UnexpectedEof)
     );
@@ -1256,11 +1281,11 @@ fn a_reset_is_told_unless_both_closes_are_through() {
         ));
         assert!(matches!(d.finish(NOW, t), Err(Request::Shutdown(..))));
         if in_goodbye {
-            t.ended(Output::Failed(says()));
+            t.ended(Output::Failed(says().into()));
         } else {
             t.ended(Output::Done(()));
             assert!(matches!(d.finish(NOW, t), Err(Request::Read(_, _))));
-            d.read(NOW, t, ReadPlan::Frame, ReadFeedback::Failed(says()));
+            d.read(NOW, t, ReadPlan::Frame, ReadFeedback::Failed(says().into()));
         }
         assert!(matches!(d.finish(NOW, t), Ok(Err(Error::Io(_)))));
         d.finish(NOW, t).unwrap().unwrap();

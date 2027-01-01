@@ -23,14 +23,14 @@ pub enum Awaited {
     /// The signer can be polled again.
     Ready,
     /// Waiting on the signing device failed.
-    Failed(io::Error),
+    Failed(straumr_base::IoCause),
 }
 
 impl From<io::Result<()>> for Awaited {
     fn from(result: io::Result<()>) -> Self {
         match result {
             Ok(()) => Self::Ready,
-            Err(e) => Self::Failed(e),
+            Err(e) => Self::Failed(e.into()),
         }
     }
 }

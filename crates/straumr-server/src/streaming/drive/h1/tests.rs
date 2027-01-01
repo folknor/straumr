@@ -423,8 +423,8 @@ async fn a_connection_that_fails_behind_some_of_an_upload_is_not_read_again() {
 
 #[test]
 fn no_upload_thread_counts_once_even_without_a_reply() {
-    let cause = Arc::new(io::Error::other("no upload thread"));
-    let failure = BodyError::NoThread(Arc::clone(&cause));
+    let cause = straumr_base::Shared::from(io::Error::other("no upload thread"));
+    let failure = BodyError::NoThread(cause.clone());
     for (reply, status) in [
         (None, 0),
         (Some(Reply::from(FinalStatus::OK)), 503),
@@ -479,7 +479,7 @@ fn no_upload_thread_counts_once_even_without_a_reply() {
                 refusal: Refusal::Upload(error),
                 total: 1,
                 ..
-            } if Arc::ptr_eq(&error, &cause)
+            } if straumr_base::Shared::ptr_eq(&error, &cause)
         ));
         assert!(events.try_recv().is_err());
     }

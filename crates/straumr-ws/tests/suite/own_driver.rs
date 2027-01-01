@@ -3,7 +3,7 @@
 //! handshake, and the end of a stream that fails. A connection goes from it to a driver of the
 //! crate with all that it knows.
 
-use std::{collections::VecDeque, io, sync::Arc, time::Duration};
+use std::{collections::VecDeque, io, time::Duration};
 
 use straumr_ws::{
     AcceptPolicy, ClientHandshake, ClientOpening, CloseCode, Connection, ConnectionOptions,
@@ -214,7 +214,7 @@ impl io::Write for Unused {
 }
 
 /// A connection behind a failed write, which has something to read all the same.
-fn lost() -> (Connection, Arc<io::Error>) {
+fn lost() -> (Connection, straumr_base::Shared<io::Error>) {
     let (mut client, mut server) = opened(64);
     client.conn.send_text("last words").unwrap();
     server.conn.send_text("unheard").unwrap();
@@ -222,7 +222,7 @@ fn lost() -> (Connection, Arc<io::Error>) {
         IoOperation::Write,
         io::Error::new(io::ErrorKind::BrokenPipe, "the peer is gone"),
     );
-    let cause = Arc::clone(&failure.source);
+    let cause = failure.source.clone();
     server.conn.abandon(OutputLoss::Write(failure));
     assert!(!server.conn.pending());
     // Input goes on.
@@ -234,12 +234,15 @@ fn lost() -> (Connection, Arc<io::Error>) {
 }
 
 #[track_caller]
-fn same(error: &Error, cause: &Arc<io::Error>) {
+fn same(error: &Error, cause: &straumr_base::Shared<io::Error>) {
     let Error::Io(failure) = error else {
         panic!("{error:?}")
     };
     assert_eq!(failure.operation, IoOperation::Write);
-    assert!(Arc::ptr_eq(&failure.source, cause), "another error");
+    assert!(
+        straumr_base::Shared::ptr_eq(&failure.source, cause),
+        "another error"
+    );
     assert_eq!(error.interruption(), None);
 }
 
@@ -247,7 +250,7 @@ fn same(error: &Error, cause: &Arc<io::Error>) {
 fn a_loss_goes_along_to_the_driver_that_takes_over() {
     let (conn, cause) = lost();
     assert!(
-        matches!(conn.write_failure(), Some(OutputLoss::Write(kept)) if Arc::ptr_eq(&kept.source, &cause))
+        matches!(conn.write_failure(), Some(OutputLoss::Write(kept)) if straumr_base::Shared::ptr_eq(&kept.source, &cause))
     );
     let mut ws = WebSocket::from_upgraded(Untimed(Unused), &[], conn);
     for _ in 0..2 {

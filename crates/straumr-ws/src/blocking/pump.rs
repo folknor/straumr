@@ -121,7 +121,7 @@ impl<S: BoundedIo> WebSocket<S> {
                 Ok(ReadFeedback::Bytes(n)) => {
                     let now = self.elapsed();
                     if let Err(e) = self.driver.phase.conn.at(now).commit(n) {
-                        return Ok(ReadFeedback::Failed(io::Error::other(e)));
+                        return Ok(ReadFeedback::Failed(io::Error::other(e).into()));
                     }
                 }
                 Ok(ReadFeedback::Timeout(_) | ReadFeedback::Due(_)) | Err(_) => {
@@ -131,7 +131,7 @@ impl<S: BoundedIo> WebSocket<S> {
             }
         }
         if let Some(loss) = heard.loss {
-            self.driver.lost(self.elapsed(), turn, loss);
+            self.driver.lost(self.elapsed(), turn, loss.into_io());
         }
         heard
             .read
@@ -142,7 +142,7 @@ impl<S: BoundedIo> WebSocket<S> {
         &mut self,
         calls: &mut Operations,
         turn: &mut Attempts<true>,
-        no_room: io::Error,
+        no_room: straumr_base::IoCause,
         limit: Option<Bound>,
     ) -> Result<(), Error> {
         let ended = calls
@@ -150,7 +150,7 @@ impl<S: BoundedIo> WebSocket<S> {
             .within(limit.clone(), || {
                 exchange(&no_room, |look| self.both_ways(turn, look))
             })
-            .unwrap_or_else(|error| Exchanged::Failed(error.into()));
+            .unwrap_or_else(|error| Exchanged::Failed(io::Error::from(error).into()));
         let result = match ended {
             Exchanged::Done(Ok(None)) => {
                 turn.unblocked();

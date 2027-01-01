@@ -267,11 +267,14 @@ mod tests {
         ] {
             let dialing = at(Reach::Dialing, WaitPhase::Network);
             let answered = at(Reach::Answered, WaitPhase::Network);
-            let error = proxy_dial(dialled(io()));
+            let error = proxy_dial(dialled(io().into()));
             assert_eq!(dialing.evidence(&error), evidence);
             assert_eq!(dialing.leaves_next(&error), next);
             assert!(!answered.leaves_next(&error));
-            assert_eq!(dialing.leaves_next(&origin_dial(dialled(io()))), next);
+            assert_eq!(
+                dialing.leaves_next(&origin_dial(dialled(io().into()))),
+                next
+            );
         }
         // An address that was dropped to make room for later ones might have answered.
         let dialing = at(Reach::Dialing, WaitPhase::Network);
@@ -288,7 +291,7 @@ mod tests {
     fn proxy_tls_faults_route_by_where_they_came_from() {
         use straumr_tls::{model::TlsWorkerFailure, tls::Error as Tls};
         let broken = || io::Error::from(io::ErrorKind::ConnectionReset);
-        let tls = |error: Tls| Error::ProxyTls(error.into_io());
+        let tls = |error: Tls| Error::ProxyTls(error.into_io().into());
         for (error, next) in [
             (tls(Tls::Truncated), true),
             (

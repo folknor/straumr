@@ -69,7 +69,7 @@ fn a_foreign_error_is_dropped_without_the_lock() {
     let failure = || {
         let foreign = Foreign(Arc::clone(&place), told.clone());
         let error = std::io::Error::other(foreign);
-        Loaded::failed(Cause::Discovery(crate::WpadFailure::Hostname(error)))
+        Loaded::failed(Cause::Discovery(crate::WpadFailure::Hostname(error.into())))
     };
     let fill = |source: &Source, loaded| {
         let entry = cache.entry(source).unwrap();
@@ -290,9 +290,18 @@ fn a_failure_in_a_hurry_is_not_kept() {
         (file(FileFailure::Worker(Worker::Capacity)), Says::Full),
         (domain(FileFailure::Worker(Worker::Capacity)), Says::Full),
         (lease(Program::Worker(Worker::Capacity)), Says::Full),
-        (domain(FileFailure::Worker(Worker::Start(io()))), Says::Host),
-        (lease(Program::Worker(Worker::Start(io()))), Says::Host),
-        (file(FileFailure::Worker(Worker::Start(io()))), Says::Host),
+        (
+            domain(FileFailure::Worker(Worker::Start(io().into()))),
+            Says::Host,
+        ),
+        (
+            lease(Program::Worker(Worker::Start(io().into()))),
+            Says::Host,
+        ),
+        (
+            file(FileFailure::Worker(Worker::Start(io().into()))),
+            Says::Host,
+        ),
         (file(FileFailure::Worker(Worker::Stopped)), Says::Host),
         (
             Cause::Evaluate(ScriptFailure::Worker(Worker::Capacity)),
@@ -301,7 +310,7 @@ fn a_failure_in_a_hurry_is_not_kept() {
         (Cause::Evaluate(ScriptFailure::Engine), Says::Host),
         (Cause::Evaluate(ScriptFailure::ExecutionLimit), Says::Source),
         (
-            Cause::Evaluate(ScriptFailure::Worker(Worker::Start(io()))),
+            Cause::Evaluate(ScriptFailure::Worker(Worker::Start(io().into()))),
             Says::Host,
         ),
         (
@@ -321,12 +330,15 @@ fn a_failure_in_a_hurry_is_not_kept() {
             Says::Host,
         ),
         // Nor does a host that is out of something, or a TLS policy that cannot be used.
-        (file(FileFailure::Open(short())), Says::Host),
-        (domain(FileFailure::Read(short())), Says::Host),
-        (Cause::Discovery(WpadFailure::Hostname(short())), Says::Host),
-        (lease(Program::Spawn(short())), Says::Host),
-        (lease(Program::ReadOutput(short())), Says::Host),
-        (lease(Program::Wait(short())), Says::Host),
+        (file(FileFailure::Open(short().into())), Says::Host),
+        (domain(FileFailure::Read(short().into())), Says::Host),
+        (
+            Cause::Discovery(WpadFailure::Hostname(short().into())),
+            Says::Host,
+        ),
+        (lease(Program::Spawn(short().into())), Says::Host),
+        (lease(Program::ReadOutput(short().into())), Says::Host),
+        (lease(Program::Wait(short().into())), Says::Host),
         (lease(Program::Worker(Worker::Stopped)), Says::Host),
         (
             http(Connection::setup(straumr_dial::TlsSetupError::TlsDisabled).into()),
@@ -338,7 +350,7 @@ fn a_failure_in_a_hurry_is_not_kept() {
         ),
         // What loads its roots got no thread.
         (
-            http(Connection::setup(straumr_dial::TlsSetupError::Worker(io())).into()),
+            http(Connection::setup(straumr_dial::TlsSetupError::Worker(io().into())).into()),
             Says::Host,
         ),
         // The same goes for the threads of a handshake.
@@ -369,7 +381,7 @@ fn a_failure_in_a_hurry_is_not_kept() {
             Says::Host,
         ),
         (handshake(Tls::NoVerificationTime), Says::Host),
-        (dialled(DialError::Local(io())), Says::Host),
+        (dialled(DialError::Local(io().into())), Says::Host),
         (
             dialled(DialError::Invalid(InvalidAddress::TooMany)),
             Says::Host,
@@ -382,8 +394,8 @@ fn a_failure_in_a_hurry_is_not_kept() {
             dialled(DialError::UnknownName(Kind::TimedOut.into())),
             Says::Here,
         ),
-        (dialled(DialError::NoRoute(io())), Says::Here),
-        (dialled(DialError::Silent(io())), Says::Time),
+        (dialled(DialError::NoRoute(io().into())), Says::Here),
+        (dialled(DialError::Silent(io().into())), Says::Time),
         (
             http(
                 Connection::from_tls(
@@ -396,7 +408,7 @@ fn a_failure_in_a_hurry_is_not_kept() {
             ),
             Says::Source,
         ),
-        (lease(Program::ReadOutput(io())), Says::Source),
+        (lease(Program::ReadOutput(io().into())), Says::Source),
         (Cause::Evaluate(ScriptFailure::Inconclusive), Says::Here),
         (
             Cause::Evaluate(ScriptFailure::Shortage(Shortage::WorkLimit)),
@@ -420,9 +432,12 @@ fn a_failure_in_a_hurry_is_not_kept() {
             Says::Source,
         ),
         (http(Http::new(Reason::Truncated)), Says::Source),
-        (lease(Program::Spawn(io())), Says::Source),
-        (Cause::Discovery(WpadFailure::Hostname(io())), Says::Source),
-        (domain(FileFailure::Open(io())), Says::Source),
+        (lease(Program::Spawn(io().into())), Says::Source),
+        (
+            Cause::Discovery(WpadFailure::Hostname(io().into())),
+            Says::Source,
+        ),
+        (domain(FileFailure::Open(io().into())), Says::Source),
     ] {
         assert_eq!(why.says(), says, "{why:?}");
         let failed = Loaded::failed(why);

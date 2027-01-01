@@ -117,11 +117,15 @@ struct Collector {
 }
 
 impl Collector {
-    fn snapshot(&self) -> Capture {
+    fn tail(&self) -> Tail {
         let mut tail = self.tail.clone();
         if let Some(login) = &self.login {
             tail.push(login.pending());
         }
+        tail
+    }
+    fn snapshot(&self) -> Capture {
+        let tail = self.tail();
         Capture {
             state: self.state.clone(),
             retention: tail.retention,
@@ -316,14 +320,18 @@ pub(crate) fn record(
     result: Result<usize, crate::local::LocalFault>,
 ) -> CollectionStep {
     let result = result.map_err(|error| PipeFailure::from_fault(PipeOp::ReadStderr, error));
-    let failure = result.as_ref().err().cloned();
+    // Keep the original outside the guard, including when a late read
+    // is rejected. Only the report and the collector need their own copies.
     let mut state = state.lock();
     if state.phase != Phase::Running {
         return CollectionStep::Stop;
     }
     let session = state.session;
-    let failed = failure.map(|failure| Report::begin(&failure, session));
-    let step = state.record_read(buf, result);
+    let failed = result
+        .as_ref()
+        .err()
+        .map(|failure| Report::begin(failure, session));
+    let step = state.record_read(buf, result.as_ref().copied());
     #[cfg(all(test, unix, feature = "tokio"))]
     if step == CollectionStep::Stop
         && let Some(flag) = state.collected.take()
@@ -479,7 +487,7 @@ impl ProcessRecord {
         )
     }
 
-    fn record_read(&mut self, buf: &[u8], result: Result<usize, PipeFailure>) -> CollectionStep {
+    fn record_read(&mut self, buf: &[u8], result: Result<usize, &PipeFailure>) -> CollectionStep {
         let Some(collector) = &mut self.collector else {
             return CollectionStep::Stop;
         };
@@ -492,7 +500,7 @@ impl ProcessRecord {
                 self.push(&buf[..n]);
                 return CollectionStep::Continue;
             }
-            Err(error) => collector.state = Collection::Failed(error),
+            Err(error) => collector.state = Collection::Failed(error.clone()),
         }
         CollectionStep::Stop
     }
@@ -535,7 +543,7 @@ impl ProcessRecord {
     pub(crate) fn messages(&self) -> ForeignText {
         self.collector
             .as_ref()
-            .map(|collector| collector.snapshot().message)
+            .map(|collector| collector.tail().text())
             .unwrap_or_default()
     }
 
@@ -726,7 +734,7 @@ mod tests {
         assert_eq!(
             state.record_read(
                 &[],
-                Err(PipeFailure::untold(
+                Err(&PipeFailure::untold(
                     PipeOp::ReadStderr,
                     io::ErrorKind::Other.into()
                 ))
@@ -819,6 +827,7 @@ mod tests {
         assert_eq!(state.record_read(&[], Ok(0)), CollectionStep::Stop);
         assert!(state.is_complete());
         let failure = state.failure();
+        drop(state);
         assert_eq!(failure.message(), "detail");
         assert_eq!(
             failure.io().unwrap().source.kind(),
@@ -861,8 +870,25 @@ mod tests {
             }
             let mut state = state.lock();
             assert!(state.is_complete());
-            assert_eq!(state.last_words().io().unwrap().operation, first);
+            let failure = state.last_words();
+            drop(state);
+            assert_eq!(failure.io().unwrap().operation, first);
         }
+    }
+
+    #[test]
+    fn reading_messages_and_rejecting_late_errors_leave_the_first_failure_intact() {
+        let state = KnownLock::new(ProcessRecord::default());
+        assert_eq!(record(&state, b"detail", Ok(6)), CollectionStep::Continue);
+        for kind in [io::ErrorKind::InvalidData, io::ErrorKind::BrokenPipe] {
+            assert_eq!(record(&state, &[], Err(kind.into())), CollectionStep::Stop);
+            assert_eq!(state.lock().messages(), "detail");
+        }
+        let failure = state.lock().last_words();
+        assert_eq!(
+            failure.io().unwrap().source.kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 
     #[test]
@@ -873,7 +899,9 @@ mod tests {
         let (asked, heard) = (Rc::clone(&state), Rc::clone(&told));
         let observer = move |event| {
             let state = asked.try_lock().expect("observer runs unlocked");
-            assert_eq!(state.failure().io().unwrap().operation, PipeOp::ReadStderr);
+            let failure = state.failure();
+            drop(state);
+            assert_eq!(failure.io().unwrap().operation, PipeOp::ReadStderr);
             heard.borrow_mut().push(event);
         };
         straumr_test_events::observe(observer, || {
@@ -928,7 +956,8 @@ mod tests {
                 });
                 call.recv().unwrap();
                 // Everybody can see it already, and another session has no part in this.
-                assert_eq!(state.lock().failure().io().unwrap().operation, op);
+                let failure = state.lock().failure();
+                assert_eq!(failure.io().unwrap().operation, op);
                 crate::process::reports::told(crate::session::next_id());
                 let (tells, told) = mpsc::channel();
                 let caller = std::thread::spawn(move || {

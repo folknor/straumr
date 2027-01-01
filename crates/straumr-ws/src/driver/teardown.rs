@@ -20,7 +20,7 @@ impl Session {
         match turn.shutdown.take() {
             None => Err(self.end_request()),
             Some(Output::Done(())) => Ok(self.said_goodbye(Ok(()))),
-            Some(Output::Failed(e)) => Ok(self.said_goodbye(Err(e))),
+            Some(Output::Failed(e)) => Ok(self.said_goodbye(Err(e.into_io()))),
             Some(_) if late => Ok(Err(self.phase.conn.close_timeout().into())),
             Some(Output::Blocked(e)) => Ok(Err(
                 turn.interrupted(IoOperation::Shutdown, HandBack::timeout(e))

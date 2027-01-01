@@ -50,7 +50,7 @@ fn payload<E: std::error::Error + Copy + 'static>(error: &io::Error) -> Option<E
     error.get_ref()?.downcast_ref().copied()
 }
 /// What the reader of a body was told of the end of its connection.
-fn lost(told: &mpsc::Receiver<BodyError>) -> Arc<io::Error> {
+fn lost(told: &mpsc::Receiver<BodyError>) -> straumr_base::Shared<io::Error> {
     match told
         .recv_timeout(patience())
         .expect("the reader still waits")

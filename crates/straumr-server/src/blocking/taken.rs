@@ -318,7 +318,7 @@ mod tests {
                         straumr_host::socket::at_once(|| {
                             Err::<Attempt<()>, _>(ErrorKind::Interrupted.into())
                         })
-                        .map_err(crate::time::Halt::Lost)
+                        .map_err(crate::time::Halt::from)
                     },
                 )
                 .unwrap_err();

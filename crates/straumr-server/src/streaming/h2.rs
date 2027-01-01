@@ -359,7 +359,7 @@ impl<'a> Conn<'a> {
             Found::End => self.end_of_input(),
             Found::Failed(error) => {
                 let failed = match error {
-                    Halt::Lost(e) if self.idle.is_none() => departed(e),
+                    Halt::Lost(e) if self.idle.is_none() => departed(Halt::Lost(e)),
                     halt => halt.into(),
                 };
                 return Turn::Over(self.cut_off(link, failed));

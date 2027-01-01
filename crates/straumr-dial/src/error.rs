@@ -641,8 +641,8 @@ mod tests {
             foreign(),
             io::Error::other(foreign()),
             io::Error::other(Arc::new(foreign())),
-            crate::socket::DialError::Local(foreign()).into(),
-            io::Error::other(crate::socket::DialError::Local(foreign())),
+            crate::socket::DialError::Local(foreign().into()).into(),
+            io::Error::other(crate::socket::DialError::Local(foreign().into())),
         ] {
             let shown = format!("{:?}", Shown::new(&error));
             assert!(!shown.contains(MARKER), "{shown}");

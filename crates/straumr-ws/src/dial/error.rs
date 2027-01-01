@@ -117,9 +117,9 @@ pub(super) fn upgrade_error(
             if let Some(owner) = peer
                 && (matches!(failure, StreamFailure::Tls(_)) || failure.local())
             {
-                return ConnectError::from_tls(owner, e).into();
+                return ConnectError::from_tls(owner, e.into_io()).into();
             }
-            DialError::Io(operation, UpgradeIo::from_stream(peer, e))
+            DialError::Io(operation, UpgradeIo::from_stream(peer, e.into_io()))
         }
         AnswerError::Refused(r) => DialError::Refused(r),
         AnswerError::Response(e) => DialError::Response(e),

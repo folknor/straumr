@@ -492,3 +492,18 @@ fn typed_reads_distinguish_room_input_retry_data_end_and_truncation() {
         assert!(matches!(error.origin(), StreamFailure::Truncated(_)));
     }
 }
+
+#[test]
+fn a_suspended_read_keeps_its_token_until_release() {
+    let mut stream = open(TLS13);
+    stream.get_mut().brittle = true;
+    let Attempt::Later {
+        needs: Needs::Input,
+        reason,
+    } = stream.try_read(&mut [0])
+    else {
+        panic!("expected a suspended read")
+    };
+    assert!(reason.get_ref().unwrap().is::<BrittleError>());
+    drop(reason);
+}

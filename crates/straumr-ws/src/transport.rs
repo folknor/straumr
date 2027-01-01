@@ -2,7 +2,7 @@
 //! that whoever takes the connection over knows why nothing more can be sent. How a call that was
 //! only interrupted goes on is for the drivers alone.
 
-use std::{fmt, io, sync::Arc};
+use std::{fmt, io};
 use straumr_base::Shown;
 
 /// The stream operation that reported a failure.
@@ -43,7 +43,7 @@ pub struct TransportFailure {
     /// Which operation failed.
     pub operation: IoOperation,
     /// The original error including any TLS or transport payload.
-    pub source: Arc<io::Error>,
+    pub source: straumr_base::Shared<io::Error>,
 }
 
 impl TransportFailure {
@@ -52,7 +52,7 @@ impl TransportFailure {
     pub fn new(operation: IoOperation, error: io::Error) -> Self {
         Self {
             operation,
-            source: Arc::new(error),
+            source: error.into(),
         }
     }
 }

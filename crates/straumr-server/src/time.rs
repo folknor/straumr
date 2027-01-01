@@ -47,7 +47,7 @@ pub(crate) enum Budget {
 /// What ended an operation. Only Lost contains an error from the transport.
 /// Sharing changes its owner without changing any control decision.
 #[derive(Debug, Clone)]
-pub(crate) enum Halt<E = io::Error> {
+pub(crate) enum Halt<E = straumr_base::IoCause> {
     Budget(Budget),
     CalledBack,
     Over(Cancelled),
@@ -63,7 +63,7 @@ impl<E> From<Cancelled> for Halt<E> {
 }
 impl From<io::Error> for Halt {
     fn from(e: io::Error) -> Self {
-        Self::Lost(e)
+        Self::Lost(e.into())
     }
 }
 impl From<io::ErrorKind> for Halt {
@@ -103,7 +103,7 @@ impl Halt {
                 "the server ended the connection",
             ),
             Self::Over(r) => r.into(),
-            Self::Lost(e) => e,
+            Self::Lost(e) => e.into_io(),
         }
     }
 }
@@ -193,9 +193,14 @@ pub(crate) fn attempt<T>(result: io::Result<T>) -> Transfer<Attempt<T>> {
     match result {
         Ok(t) => Ok(Attempt::Done(t)),
         Err(e) => match retryable(&e) {
-            Some(Retry::Interrupted) => Ok(Attempt::Interrupted),
-            Some(Retry::Blocked) => Ok(Attempt::Blocked),
-            None => Err(Halt::Lost(e)),
+            Some(retry) => {
+                straumr_base::panics::discard(e);
+                Ok(match retry {
+                    Retry::Interrupted => Attempt::Interrupted,
+                    Retry::Blocked => Attempt::Blocked,
+                })
+            }
+            None => Err(Halt::Lost(e.into())),
         },
     }
 }
@@ -260,7 +265,7 @@ pub(crate) fn for_application(halt: Halt) -> io::Error {
         Halt::Over(reason) => io::Error::new(io::ErrorKind::ConnectionAborted, reason),
         Halt::CalledBack => straumr_host::stream::recalled(),
         Halt::Budget(_) => expired(),
-        Halt::Lost(error) => straumr_host::stream::over(error),
+        Halt::Lost(error) => straumr_host::stream::over(error.into_io()),
     }
 }
 

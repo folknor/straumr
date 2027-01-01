@@ -125,7 +125,7 @@ impl Link<Transport> {
     /// The one way from here to a call of the stream that waits for nothing, so that no error of
     /// one gets out before it is [resolved](Conn::resolve).
     fn at_once<T>(&self, op: impl FnOnce(&Transport) -> io::Result<T>) -> Transfer<T> {
-        op(&self.stream).map_err(|error| self.io.resolve(Halt::Lost(error)))
+        op(&self.stream).map_err(|error| self.io.resolve(Halt::from(error)))
     }
     /// Read without waiting, including any input held by the driver.
     #[cfg(feature = "h2")]

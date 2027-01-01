@@ -188,7 +188,7 @@ impl Served {
                     info: connection,
                     phase: ended.phase,
                     cause: ended.cause,
-                    error: ended.error.into(),
+                    error: ended.into_inner().into(),
                 });
             }
             0

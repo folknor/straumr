@@ -16,15 +16,15 @@ pub enum Goodbye {
 
 /// The blocking stream gave control back without attempting more I/O.
 #[derive(Debug)]
-pub(crate) struct HandBack(pub io::Error, pub InterruptionCause);
+pub(crate) struct HandBack(pub straumr_base::IoCause, pub InterruptionCause);
 
 impl HandBack {
-    pub(crate) fn timeout(error: io::Error) -> Self {
+    pub(crate) fn timeout(error: straumr_base::IoCause) -> Self {
         Self(error, InterruptionCause::Timeout)
     }
     pub(crate) fn deferred() -> Self {
         Self(
-            straumr_host::stream::deferred(),
+            straumr_host::stream::deferred().into(),
             InterruptionCause::Deferred,
         )
     }
@@ -40,11 +40,11 @@ pub enum Output<T> {
     /// Wake registered.
     Pending,
     /// The stream ran out of room.
-    Blocked(io::Error),
+    Blocked(straumr_base::IoCause),
     /// A session timer stopped the attempt.
-    Due(io::Error),
+    Due(straumr_base::IoCause),
     /// This operation cannot be retried.
-    Failed(io::Error),
+    Failed(straumr_base::IoCause),
 }
 
 impl<T> Output<T> {
@@ -57,7 +57,7 @@ impl<T> Output<T> {
                 straumr_base::panics::discard(e);
                 Self::Interrupted
             }
-            Err(e) => Self::Failed(conclude(e)),
+            Err(e) => Self::Failed(conclude(e).into()),
         }
     }
 
@@ -74,10 +74,10 @@ impl<T> Output<T> {
                 straumr_base::panics::discard(e);
                 Self::Interrupted
             }
-            AfterWrite::Deferred => return Err(HandBack(e, InterruptionCause::Deferred)),
-            AfterWrite::NoRoom if operation.resume_paced(&e) => Self::Due(e),
-            AfterWrite::NoRoom => Self::Blocked(e),
-            AfterWrite::Final => Self::Failed(conclude(e)),
+            AfterWrite::Deferred => return Err(HandBack(e.into(), InterruptionCause::Deferred)),
+            AfterWrite::NoRoom if operation.resume_paced(&e) => Self::Due(e.into()),
+            AfterWrite::NoRoom => Self::Blocked(e.into()),
+            AfterWrite::Final => Self::Failed(conclude(e).into()),
         })
     }
 }
@@ -114,7 +114,7 @@ impl ReadFeedback {
                 straumr_base::panics::discard(e);
                 Self::Interrupted
             }
-            Err(e) => Self::Failed(conclude(e)),
+            Err(e) => Self::Failed(conclude(e).into()),
         }
     }
 
@@ -132,15 +132,15 @@ impl ReadFeedback {
                 straumr_base::panics::discard(e);
                 Self::Interrupted
             }
-            AfterRead::Recalled => return Err(HandBack(e, InterruptionCause::Recalled)),
-            AfterRead::Deferred => return Err(HandBack(e, InterruptionCause::Deferred)),
+            AfterRead::Recalled => return Err(HandBack(e.into(), InterruptionCause::Recalled)),
+            AfterRead::Deferred => return Err(HandBack(e.into(), InterruptionCause::Deferred)),
             AfterRead::NewsOfLoss => {
                 operation.resume(&e);
-                Self::News(e)
+                Self::News(e.into())
             }
-            AfterRead::NotReady if operation.resume_paced(&e) => Self::Due(e),
-            AfterRead::NotReady => Self::Timeout(e),
-            AfterRead::Final => Self::Failed(conclude(e)),
+            AfterRead::NotReady if operation.resume_paced(&e) => Self::Due(e.into()),
+            AfterRead::NotReady => Self::Timeout(e.into()),
+            AfterRead::Final => Self::Failed(conclude(e).into()),
         })
     }
 }

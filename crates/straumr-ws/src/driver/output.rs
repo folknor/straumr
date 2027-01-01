@@ -30,7 +30,7 @@ impl Session {
                     }
                 },
             },
-            Output::Failed(e) => self.failed(now, turn, op, e),
+            Output::Failed(e) => self.failed(now, turn, op, e.into_io()),
             stalled => {
                 if self.phase.conn.at(now).output_stalled(begun) {
                     turn.reconsider();

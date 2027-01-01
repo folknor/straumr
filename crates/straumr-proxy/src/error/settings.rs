@@ -1,6 +1,6 @@
 //! Failures reading settings from desktop and native providers.
 use super::{InvalidInput, Says, WorkerFailure};
-use std::{fmt, io};
+use std::fmt;
 use straumr_host::failure::exhausted;
 /// A program of the system that knows its proxy settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -42,17 +42,17 @@ pub enum SettingsProgramFailure {
         pid: straumr_host::process::ProcessId,
         code: i32,
     },
-    Spawn(io::Error),
+    Spawn(straumr_base::IoCause),
     /// That of the thread that ran it, or of one more that it needed. Too many others are
     /// also programs whose output is not over yet.
     Worker(WorkerFailure),
     MissingOutput,
-    ReadOutput(io::Error),
-    Wait(io::Error),
+    ReadOutput(straumr_base::IoCause),
+    Wait(straumr_base::IoCause),
     /// It has ended and nobody can say how, so what it printed is not used. An application
     /// that ignores `SIGCHLD` never learns it, and one that reaps every child can be faster
     /// than this crate.
-    Reaped(io::Error),
+    Reaped(straumr_base::IoCause),
     Deadline,
     OutputLimit,
     InvalidUtf8,
@@ -66,7 +66,7 @@ impl SettingsProgramFailure {
             Self::Spawn(error)
             | Self::ReadOutput(error)
             | Self::Wait(error)
-            | Self::Reaped(error) => Some(error),
+            | Self::Reaped(error) => Some(&**error),
             Self::Worker(why) => why.source(),
             Self::Environment(_)
             | Self::Vanished { .. }
@@ -107,31 +107,19 @@ impl fmt::Debug for SettingsProgramFailure {
             }
             Self::Vanished { code, .. } => return f.debug_tuple("Vanished").field(code).finish(),
             Self::Spawn(e) => {
-                return f
-                    .debug_tuple("Spawn")
-                    .field(&straumr_base::Shown::new(e))
-                    .finish();
+                return f.debug_tuple("Spawn").field(e).finish();
             }
             Self::Worker(why) => return f.debug_tuple("Worker").field(why).finish(),
             Self::Exit(code) => return f.debug_tuple("Exit").field(code).finish(),
             Self::MissingOutput => "MissingOutput",
             Self::ReadOutput(e) => {
-                return f
-                    .debug_tuple("ReadOutput")
-                    .field(&straumr_base::Shown::new(e))
-                    .finish();
+                return f.debug_tuple("ReadOutput").field(e).finish();
             }
             Self::Wait(e) => {
-                return f
-                    .debug_tuple("Wait")
-                    .field(&straumr_base::Shown::new(e))
-                    .finish();
+                return f.debug_tuple("Wait").field(e).finish();
             }
             Self::Reaped(e) => {
-                return f
-                    .debug_tuple("Reaped")
-                    .field(&straumr_base::Shown::new(e))
-                    .finish();
+                return f.debug_tuple("Reaped").field(e).finish();
             }
             Self::Deadline => "Deadline",
             Self::OutputLimit => "OutputLimit",
@@ -286,8 +274,8 @@ mod tests {
         let (mut input, _writer) = std::os::unix::net::UnixStream::pair().unwrap();
         input.set_nonblocking(true).unwrap();
         let mut again = || input.read(&mut [0]).unwrap_err();
-        assert_eq!(Program::Spawn(again()).says(), Says::Host);
-        assert_eq!(Program::ReadOutput(again()).says(), Says::Source);
-        assert_eq!(Program::Wait(again()).says(), Says::Source);
+        assert_eq!(Program::Spawn(again().into()).says(), Says::Host);
+        assert_eq!(Program::ReadOutput(again().into()).says(), Says::Source);
+        assert_eq!(Program::Wait(again().into()).says(), Says::Source);
     }
 }

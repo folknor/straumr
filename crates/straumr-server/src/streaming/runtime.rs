@@ -210,7 +210,7 @@ async fn timed<T>(
     if matches!(budget, Budget::Head | Budget::Idle)
         && let Some(Err(e)) = result
     {
-        return Err(Halt::Lost(e));
+        return Err(Halt::from(e));
     }
     let (now, _) = life.budget()?;
     let result = result.ok_or(Halt::Budget(budget))??;

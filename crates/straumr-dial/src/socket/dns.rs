@@ -106,7 +106,7 @@ impl DnsPool {
 fn local_lookup(
     operation: straumr_host::failure::SocketOperation,
 ) -> impl FnOnce(io::Error) -> LookupError {
-    move |cause| LookupError::Local(operation.failed(cause))
+    move |cause| LookupError::Local(operation.failed(cause).into())
 }
 
 fn excess() -> ResolutionError {
@@ -421,14 +421,14 @@ mod tests {
         let code = rustix::io::Errno::MFILE.raw_os_error();
         let failure = ResolverFailure {
             code: -1,
-            system: Some(io::Error::from_raw_os_error(code)),
+            system: Some(io::Error::from_raw_os_error(code).into()),
         };
-        let dial = DialError::from(LookupError::Local(io::Error::other(failure)));
+        let dial = DialError::from(LookupError::Local(io::Error::other(failure).into()));
         assert_eq!(dial.raw_os_error(), Some(code));
         let DialError::Local(local) = dial else {
             panic!("expected local failure")
         };
-        let pair = local.downcast::<ResolverFailure>().unwrap();
+        let pair = local.into_io().downcast::<ResolverFailure>().unwrap();
         assert_eq!(pair.code, -1);
         assert_eq!(pair.system.unwrap().raw_os_error(), Some(code));
     }

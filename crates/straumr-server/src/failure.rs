@@ -25,7 +25,7 @@ pub enum ReceiveError {
     Timeout(UploadLimit),
     TooLarge,
     Peer(HttpRule),
-    Io(Arc<io::Error>),
+    Io(straumr_base::Shared<io::Error>),
     Invariant,
 }
 #[cfg(feature = "web")]
@@ -74,7 +74,7 @@ pub enum BodyError {
     Unavailable,
     /// The system gave this server no thread to wait for the client on.
     #[cfg(feature = "web")]
-    NoThread(Arc<io::Error>),
+    NoThread(straumr_base::Shared<io::Error>),
 }
 
 /// The budget that ended an upload. A wait names the one that bounded it, the
@@ -162,7 +162,7 @@ impl fmt::Debug for ReceiveError {
             Self::Timeout(limit) => f.debug_tuple("Timeout").field(limit).finish(),
             Self::TooLarge => f.write_str("TooLarge"),
             Self::Peer(error) => f.debug_tuple("Peer").field(error).finish(),
-            Self::Io(error) => f.debug_tuple("Io").field(&Shown::new(error)).finish(),
+            Self::Io(error) => f.debug_tuple("Io").field(&Shown::new(&**error)).finish(),
             Self::Invariant => f.write_str("Invariant"),
         }
     }
@@ -325,7 +325,10 @@ impl fmt::Debug for BodyError {
             #[cfg(feature = "web")]
             Self::Unavailable => f.write_str("Unavailable"),
             #[cfg(feature = "web")]
-            Self::NoThread(error) => f.debug_tuple("NoThread").field(&Shown::new(error)).finish(),
+            Self::NoThread(error) => f
+                .debug_tuple("NoThread")
+                .field(&Shown::new(&**error))
+                .finish(),
         }
     }
 }
@@ -633,14 +636,14 @@ pub struct ConnectionError {
     /// What the connection was doing.
     pub phase: Phase,
     pub cause: FailureCause,
-    pub error: io::Error,
+    pub error: straumr_base::IoCause,
 }
 impl fmt::Debug for ConnectionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ConnectionError")
             .field("phase", &self.phase)
             .field("cause", &self.cause)
-            .field("error", &Shown::new(&self.error))
+            .field("error", &self.error)
             .finish()
     }
 }
@@ -667,7 +670,7 @@ where
 {
     straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn Error + 'static)> {
-        Some(&self.error)
+        Some(&*self.error)
     }
 }
 impl straumr_base::QuotesNobody for ConnectionError {}
@@ -679,7 +682,7 @@ impl From<ConnectionError> for io::Error {
 impl ConnectionError {
     /// Discard the connection phase and classification explicitly.
     pub fn into_inner(self) -> io::Error {
-        self.error
+        self.error.into_io()
     }
 }
 
@@ -803,12 +806,12 @@ pub(crate) type Loss = Halt<Kept>;
 #[cfg(feature = "web")]
 impl Loss {
     pub fn told(&self) -> io::Error {
-        self.clone().map(|k| k.told()).into_error()
+        self.clone().map(|k| k.told().into()).into_error()
     }
     pub fn body(&self) -> BodyError {
         BodyError::Receive(ReceiveError::Io(match self {
             Self::Lost(k) => k.share(),
-            _ => Arc::new(self.told()),
+            _ => self.told().into(),
         }))
     }
 }
@@ -823,7 +826,7 @@ impl Recorded {
         Failed(Box::new(Report {
             phase: self.0,
             cause: self.1,
-            error: self.2.map(Kept::into_error),
+            error: self.2.map(Kept::into_cause),
         }))
     }
 }
@@ -834,10 +837,14 @@ impl Failed {
     }
     #[cfg(feature = "web")]
     pub fn record(self) -> Recorded {
-        Recorded(self.phase, self.cause, self.0.error.map(Kept::new))
+        Recorded(
+            self.phase,
+            self.cause,
+            self.0.error.map(|e| Kept::new(e.into_io())),
+        )
     }
     fn new(cause: FailureCause, error: io::Error) -> Self {
-        Self::halt(cause, Halt::Lost(error))
+        Self::halt(cause, Halt::Lost(error.into()))
     }
     fn halt(cause: FailureCause, error: Halt) -> Self {
         Self(Box::new(Report {
@@ -941,7 +948,7 @@ impl Failed {
         ConnectionError {
             phase: self.phase.unwrap_or(current),
             cause: self.cause,
-            error: self.into_error(),
+            error: self.into_error().into(),
         }
     }
 }
@@ -1113,14 +1120,14 @@ impl From<Silent> for Failed {
 /// it, has to be told as well.
 #[cfg(feature = "web")]
 #[derive(Clone)]
-pub(crate) struct Kept(Arc<io::Error>);
+pub(crate) struct Kept(straumr_base::Shared<io::Error>);
 #[cfg(feature = "web")]
 impl Kept {
     pub fn new(error: io::Error) -> Self {
-        Self(Arc::new(error))
+        Self(error.into())
     }
-    pub fn share(&self) -> Arc<io::Error> {
-        Arc::clone(&self.0)
+    pub fn share(&self) -> straumr_base::Shared<io::Error> {
+        self.0.clone()
     }
     /// For the side that does not report it. An error that [`copied_types!`] lists has
     /// a copy as its payload here, so everybody finds it where it was. Of any other the
@@ -1146,8 +1153,10 @@ impl Kept {
     }
     /// The original for the side that does, unless the other has it still.
     /// What the server recognises it by is the same then.
-    pub fn into_error(self) -> io::Error {
-        Arc::try_unwrap(self.0).unwrap_or_else(|shared| Self(shared).told())
+    pub fn into_cause(self) -> straumr_base::IoCause {
+        self.0
+            .try_into_cause()
+            .unwrap_or_else(|shared| Self(shared).told().into())
     }
 }
 #[cfg(feature = "web")]

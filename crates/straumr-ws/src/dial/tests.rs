@@ -132,7 +132,7 @@ fn a_dialled_stream_that_calls_its_end_a_timeout_is_not_out_of_time() {
             let first = straumr_host::stream::ended_by(&error);
             assert_eq!(first.is_some(), kind != BrokenPipe);
             assert_eq!(first.unwrap_or(&error).kind(), kind);
-            assert!(!crate::driver::Error::from(error).is_timeout());
+            assert!(!crate::driver::Error::from(error.into_io()).is_timeout());
         }
     }
 }

@@ -405,7 +405,7 @@ impl<S: Stream> Closes for Closing<'_, S> {
                 end,
                 end.left(now).expect("one server clock"),
             ))
-            .map_err(|error| conn.resolve(Halt::Lost(error)))?;
+            .map_err(|error| conn.resolve(Halt::from(error)))?;
         conn.left(Wait(end, Budget::Write))?;
         Ok(now)
     }
@@ -663,7 +663,7 @@ impl Conn {
                     Ok(None) if *reads == 0 => Ok(Attempt::Blocked),
                     Ok(None) => match stream.offer() {
                         Err(e) if crate::time::interrupted(&e) => Ok(Attempt::Interrupted),
-                        Err(e) => Err(Halt::Lost(e)),
+                        Err(e) => Err(Halt::from(e)),
                         Ok(more) => {
                             if more {
                                 *reads = 0;
@@ -672,7 +672,7 @@ impl Conn {
                         }
                     },
                     Err(e) if crate::time::interrupted(&e) => Ok(Attempt::Interrupted),
-                    Err(e) => Err(Halt::Lost(e)),
+                    Err(e) => Err(Halt::from(e)),
                 }
             },
             |(), _| self.discarded.set(true),

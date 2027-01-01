@@ -169,9 +169,9 @@ fn capacity_errors_keep_the_reason_through_io() {
     use std::{error::Error, io};
     use straumr_server::BodyError;
 
-    let cause = Arc::new(io::Error::other("private thread error"));
-    let upload = BodyError::NoThread(Arc::clone(&cause));
-    let reason = Refusal::Upload(Arc::clone(&cause));
+    let cause = straumr_base::Shared::from(io::Error::other("private thread error"));
+    let upload = BodyError::NoThread(cause.clone());
+    let reason = Refusal::Upload(cause.clone());
     let wrapped = io::Error::other(reason.clone());
     assert!(matches!(Refusal::of(&wrapped), Some(Refusal::Upload(_))));
     for reply in [
@@ -183,7 +183,7 @@ fn capacity_errors_keep_the_reason_through_io() {
         assert_eq!(reply.response().status(), 503);
         assert!(reply.outcome().failure().is_none());
         let refusal = reply.outcome().refusal().unwrap();
-        assert!(matches!(refusal, Refusal::Upload(e) if Arc::ptr_eq(e, &cause)));
+        assert!(matches!(refusal, Refusal::Upload(e) if straumr_base::Shared::ptr_eq(e, &cause)));
         assert!(!format!("{refusal:?}").contains("private thread error"));
         let source = refusal
             .source()

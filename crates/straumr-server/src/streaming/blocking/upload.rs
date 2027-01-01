@@ -401,7 +401,7 @@ impl Feed for Borrowed {
             };
             // The driver reports it, as it does any failure of an upload.
             let thread = self.threads.reserve().map_err(|error| {
-                let failure = BodyError::NoThread(Arc::new(error));
+                let failure = BodyError::NoThread(error.into());
                 self.lent.state.fail(failure)
             })?;
             thread.run(Box::new(move || fetching.run(begun)));

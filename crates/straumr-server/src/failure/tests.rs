@@ -49,7 +49,7 @@ fn registration_errors_redact_input_even_when_printed_directly() {
 
 #[test]
 fn a_foreign_error_is_not_asked_for_its_text() {
-    let body = ReceiveError::Io(Arc::new(foreign()));
+    let body = ReceiveError::Io(foreign().into());
     for nested in [foreign(), body.clone().into()] {
         let ended = Failed::application(nested).ended(Phase::Response);
         let text = format!("{ended:?} {ended} {body:?} {body}");
@@ -310,7 +310,7 @@ fn a_kept_error_is_recognised_the_same_whoever_holds_it() {
         for held in [false, true] {
             let kept = Kept::new(make());
             let told = held.then(|| kept.clone());
-            let error = kept.into_error();
+            let error = kept.into_cause().into_io();
             assert_eq!(error.kind(), make().kind());
             assert_eq!(error.raw_os_error(), make().raw_os_error());
             let usage = |e: &io::Error| {
@@ -364,7 +364,7 @@ fn both_sides(error: io::Error) -> [io::Error; 2] {
     let told = kept.told();
     // Whoever holds it on, the other side has something else.
     let _holds = kept.clone();
-    [told, kept.into_error()]
+    [told, kept.into_cause().into_io()]
 }
 
 #[cfg(all(feature = "web", any(unix, windows)))]
@@ -627,6 +627,27 @@ fn source_silence_survives_sharing_and_differs_from_an_application_timeout() {
 }
 
 #[test]
+fn retained_io_causes_follow_the_last_server_owner() {
+    use straumr_test_wait::hostile::Payload;
+    let (cause, drops) = Payload::counted();
+    let failed = Failed::application(io::Error::other(cause));
+    #[cfg(feature = "web")]
+    let failed = {
+        let saved = failed.record();
+        let body = saved.2.body();
+        let failed = saved.restore();
+        drop(body);
+        failed
+    };
+    let ended = failed.ended(Phase::Handler);
+    assert!(unshared(&ended.error).get_ref().unwrap().is::<Payload>());
+    let event = crate::Reported::new(ended.into_inner());
+    assert_eq!(drops.count(), 0);
+    drop(event);
+    assert_eq!(drops.count(), 1);
+}
+
+#[test]
 fn converting_connection_failure_preserves_the_report() {
     let error = io::Error::from(Failed::application(foreign()).ended(Phase::Handler));
     assert_eq!(error.kind(), io::ErrorKind::NotFound);
@@ -654,7 +675,7 @@ fn only_the_listener_attributes_the_socket_operation() {
     let reset = operation.failed(io::ErrorKind::ConnectionReset.into());
     assert_eq!(FailureCause::socket_setup(&reset), FailureCause::Transport);
     let refused = operation.failed(io::Error::from_raw_os_error(13));
-    assert!(stands(&Halt::Lost(refused)));
+    assert!(stands(&Halt::from(refused)));
 }
 
 #[cfg(feature = "tls")]

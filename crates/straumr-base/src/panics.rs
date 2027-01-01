@@ -59,6 +59,11 @@ impl<T> Contained<T> {
     pub fn new(value: T) -> Self {
         Self(Some(value))
     }
+
+    /// Transfer responsibility for dropping the value to the caller.
+    pub fn into_inner(mut self) -> T {
+        self.0.take().expect("owned value")
+    }
 }
 
 impl<T: ?Sized> Clone for Contained<Arc<T>> {
@@ -70,19 +75,83 @@ impl<T: ?Sized> Clone for Contained<Arc<T>> {
 impl<T> Deref for Contained<T> {
     type Target = T;
     fn deref(&self) -> &T {
-        self.0.as_ref().expect("taken only by the drop")
+        self.0.as_ref().expect("borrowed value is still owned")
     }
 }
 
 impl<T> DerefMut for Contained<T> {
     fn deref_mut(&mut self) -> &mut T {
-        self.0.as_mut().expect("taken only by the drop")
+        self.0.as_mut().expect("borrowed value is still owned")
     }
 }
 
 impl<T> Drop for Contained<T> {
     fn drop(&mut self) {
-        discard(self.0.take());
+        if let Some(value) = self.0.take() {
+            discard(value);
+        }
+    }
+}
+
+/// An original I/O error retained as a cause. Each error is protected separately
+/// so a panic on release cannot unwind through another application's destructor.
+/// Borrow the inner error directly for `Error::source` and payload inspection.
+///
+/// A socket may be shut down under a lock. A bare OS code or kind has no
+/// payload to release. Every custom payload, even on an interruption or
+/// disconnect, must be released outside locks.
+pub struct IoCause(Option<std::io::Error>);
+
+impl Drop for IoCause {
+    fn drop(&mut self) {
+        if let Some(error) = self.0.take()
+            && error.get_ref().is_some()
+        {
+            discard(error);
+        }
+    }
+}
+
+impl From<std::io::Error> for IoCause {
+    fn from(error: std::io::Error) -> Self {
+        Self(Some(error))
+    }
+}
+impl From<std::io::ErrorKind> for IoCause {
+    fn from(kind: std::io::ErrorKind) -> Self {
+        std::io::Error::from(kind).into()
+    }
+}
+impl Deref for IoCause {
+    type Target = std::io::Error;
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref().expect("borrowed cause is still owned")
+    }
+}
+impl std::fmt::Debug for IoCause {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        crate::Shown::new(&**self).fmt(f)
+    }
+}
+impl IoCause {
+    /// Hand the original error back to an I/O caller, including responsibility
+    /// for dropping its payload.
+    pub fn into_io(mut self) -> std::io::Error {
+        self.0.take().expect("owned cause")
+    }
+}
+
+impl From<std::io::Error> for Shared<std::io::Error> {
+    fn from(error: std::io::Error) -> Self {
+        Self::new(Arc::new(error))
+    }
+}
+impl Shared<std::io::Error> {
+    /// Recover a sole owner's original error, keeping it protected.
+    pub fn try_into_cause(self) -> Result<IoCause, Self> {
+        Arc::try_unwrap(self.0.into_inner())
+            .map(IoCause::from)
+            .map_err(Self::new)
     }
 }
 

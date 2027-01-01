@@ -170,7 +170,7 @@ impl Elsewhere {
                 straumr_proxy::HandshakeError::AuthenticationRejected { remembered: false },
             );
         }
-        Error::ProxyTls(io::Error::other(TlsError::BadRecordMac))
+        Error::ProxyTls(io::Error::other(TlsError::BadRecordMac).into())
     }
 }
 impl LoginProvider for Elsewhere {

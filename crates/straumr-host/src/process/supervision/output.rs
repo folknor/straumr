@@ -8,7 +8,7 @@ use straumr_base::time::Backoff;
 pub enum Unread {
     Expired,
     TooLong,
-    Failed(io::Error),
+    Failed(straumr_base::IoCause),
 }
 
 /// Read to EOF into a buffer with one extra byte to distinguish an exact
@@ -26,8 +26,8 @@ pub fn bounded(
         match source.read(&mut out[len..]) {
             Ok(0) => return Ok(len),
             Ok(n) => len += n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(Unread::Failed(e)),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => straumr_base::panics::discard(e),
+            Err(e) => return Err(Unread::Failed(e.into())),
         }
     }
     Err(Unread::TooLong)

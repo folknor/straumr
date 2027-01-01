@@ -5,7 +5,7 @@ pub(in crate::streaming) struct Trouble {
     pub(in crate::streaming) decision: Decision,
     /// What failed ahead of the head and was not the handler: the first filter, while the
     /// answer to a failed upload was completed, or the encoder of a small reply.
-    pub(crate) spoiled: Option<io::Error>,
+    pub(crate) spoiled: Option<straumr_base::IoCause>,
     pub(in crate::streaming) later: Option<Refusal>,
     /// How the upload failed of the request that this answers, as seen by
     /// whoever has the reply now.
@@ -20,7 +20,7 @@ pub(in crate::streaming) struct Trouble {
 pub(in crate::streaming) enum Decision {
     #[default]
     Answered,
-    Failed(io::Error),
+    Failed(straumr_base::IoCause),
     Refused(Refusal),
     #[cfg(feature = "tokio")]
     TimedOut,
@@ -85,7 +85,7 @@ impl Reply {
                 Some(Decision::TimedOut) => ReplyDecision::TimedOut,
             },
             later_refusal: trouble.and_then(|t| t.later.as_ref()),
-            spoiled: trouble.and_then(|t| t.spoiled.as_ref()),
+            spoiled: trouble.and_then(|t| t.spoiled.as_deref()),
             upload: trouble.and_then(|t| t.upload.as_ref()),
         }
     }
@@ -98,11 +98,11 @@ impl Reply {
         if let Decision::Failed(error) = trouble.decision
             && !learned(&error)
         {
-            whose.failure(crate::Phase::Handler, Failed::handler(error));
+            whose.failure(crate::Phase::Handler, Failed::handler(error.into_io()));
         }
         whose.upload_over();
         if let Some(error) = trouble.spoiled {
-            whose.failure(crate::Phase::Response, Failed::application(error));
+            whose.failure(crate::Phase::Response, Failed::application(error.into_io()));
         }
     }
     /// See to it that the reply is the one a failed upload gets. Every layer
@@ -136,7 +136,7 @@ impl Reply {
             && self.response.status().as_u16() >= 400;
         // Such an answer must not fail any more once its head is out.
         if kept && let Err(error) = self.settle().await {
-            self.trouble().spoiled.get_or_insert(error);
+            self.trouble().spoiled.get_or_insert(error.into());
             kept = false;
         }
         if !kept {

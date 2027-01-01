@@ -65,7 +65,7 @@ impl Wire {
     /// from the decision returned to the server.
     fn signal(&self, halt: Halt, kind: ErrorKind) -> io::Error {
         if let Halt::Lost(error) = halt {
-            return error;
+            return error.into_io();
         }
         if let Some(opening) = &self.opening {
             let _first = opening.set(halt.map(drop));
@@ -469,8 +469,8 @@ impl Channel {
                 wire.await_signer(signer, buf)
             });
         let mut tls = tls.map_err(|e| match opening.get() {
-            Some(halt) => halt.clone().map(|()| e.into_io()),
-            None => Halt::Lost(e.into_io()),
+            Some(halt) => halt.clone().map(|()| e.into_io().into()),
+            None => Halt::from(e.into_io()),
         })?;
         tls.get_mut().opening = None;
         // The last flight can be done just too late.
@@ -499,7 +499,7 @@ impl Channel {
         self.start(straumr_base::time::Remaining::For(Duration::ZERO), left);
         self.tls.get_mut().closing = true;
         match self.tls.try_close() {
-            Call::Later { reason, .. } => Err(reason),
+            Call::Later { reason, .. } => Err(reason.into_io()),
             said => self.end_socket(said.into_io()),
         }
     }
@@ -511,7 +511,7 @@ impl Channel {
             Call::Later {
                 needs: Needs::Room, ..
             } => Ok(None),
-            Call::Later { reason, .. } => Err(reason),
+            Call::Later { reason, .. } => Err(reason.into_io()),
             said => self.end_socket(said.into_io()).map(Some),
         }
     }
@@ -574,7 +574,7 @@ impl Channel {
                 // Taken attaches its own wait token to the loss before polling.
                 Needs::Input | Needs::Loss => endpoint::READABLE,
                 Needs::Either => endpoint::READABLE | PollFlags::OUT,
-                Needs::Retry | Needs::Recalled => return Err(reason),
+                Needs::Retry | Needs::Recalled => return Err(reason.into_io()),
             })),
             Call::Failed(e) => Err(e.into_io()),
         }

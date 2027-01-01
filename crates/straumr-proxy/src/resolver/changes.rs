@@ -179,9 +179,9 @@ mod tests {
                 .settings_summary()
                 .1
         };
-        let reaped = told(SettingsProgramFailure::Reaped(gone()));
+        let reaped = told(SettingsProgramFailure::Reaped(gone().into()));
         assert_eq!(reaped, Failure::Reaped(io::ErrorKind::NotFound));
-        let waited = told(SettingsProgramFailure::Wait(gone()));
+        let waited = told(SettingsProgramFailure::Wait(gone().into()));
         assert_eq!(waited, Failure::Io(io::ErrorKind::NotFound));
     }
 }

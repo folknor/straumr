@@ -131,7 +131,7 @@ mod losses {
         whole: Deadline,
         client: Client,
         /// To be said with the next read.
-        loss: Option<io::Error>,
+        loss: Option<straumr_base::IoCause>,
     }
     impl Case {
         fn new(found: Found) -> Self {
@@ -148,7 +148,7 @@ mod losses {
                 clock,
                 loss: None,
             };
-            let loss = io::Error::from(io::ErrorKind::BrokenPipe);
+            let loss = straumr_base::IoCause::from(io::ErrorKind::BrokenPipe);
             if found == Found::Write {
                 // A part is out.
                 assert!(case.comes(Completion::Sent(10)).is_none());
@@ -268,7 +268,7 @@ mod losses {
                 } else {
                     io::ErrorKind::ConnectionReset.into()
                 };
-                let done = case.comes(Completion::Failed(IoOperation::Read, error));
+                let done = case.comes(Completion::Failed(IoOperation::Read, error.into()));
                 if explained {
                     let Some(Err(AnswerError::Io(IoOperation::Read, error))) = done else {
                         panic!("the alert is to be told")

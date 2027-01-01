@@ -93,7 +93,7 @@ fn read_file(
 ) -> Result<Vec<u8>, FileFailure> {
     let end = budget.clone();
     let mut bytes = aside(budget, &FILE_READS, move |_slot| {
-        let file = std::fs::File::open(path.path()).map_err(FileFailure::Open)?;
+        let file = std::fs::File::open(path.path()).map_err(|e| FileFailure::Open(e.into()))?;
         Ok::<_, FileFailure>(read_within(file, limits::SCRIPT_BYTES, &end)?)
     })??;
     Ok(std::mem::take(&mut *bytes))

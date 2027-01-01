@@ -65,7 +65,9 @@ pub struct DialFailure(DialError);
 impl DialFailure {
     pub(crate) fn new(source: DialError) -> Self {
         Self(match source {
-            expired @ DialError::Expired(_) => DialError::Local(expired.into()),
+            expired @ DialError::Expired(_) => {
+                DialError::Local(std::io::Error::from(expired).into())
+            }
             other => other,
         })
     }

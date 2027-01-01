@@ -642,6 +642,13 @@ can name the account, host and key files. Use `error.metadata()` for a log witho
   `straumr_base::QuotesNobody`. For an error of your own whose `Debug` quotes nobody, implement that and put
   `straumr_base::quotes_nobody!()` into its `impl Error`. Then it is shown where straumr holds it as a cause. `source()` keeps the original error. The
   `Debug` of an `io::Error` itself shows its payload.
+- **Borrow a retained I/O cause to inspect it.** Both `straumr_base::IoCause` and
+  `straumr_base::Shared<io::Error>` dereference to the original error. Its `kind()`,
+  `raw_os_error()` and `get_ref()` describe that error even when the outer report has
+  a different kind. Construct a cause with `error.into()`. Cloning a shared cause keeps
+  the same payload and protects its final release against an unwinding destructor.
+  Taking the original with `IoCause::into_io()`, `ConnectionError::into_inner()` or
+  `Reported::into_inner()` gives the caller responsibility for dropping it.
 - **Branch on types and accessors, not strings.**
   - A proxy that did not take the login: `login_refusal()` of the errors of `straumr-http`, `straumr-dial`, `straumr-proxy` and `straumr-ws`. Ask it before any
     retry, also after a timeout: it sees a refusal that came as the total timeout ran out.

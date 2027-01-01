@@ -9,22 +9,22 @@ fn reachability_for_route_selection_and_pac_fetches() {
     let broken = || io::Error::from(io::ErrorKind::ConnectionReset);
     use crate::testing::routes::{origin_dial, proxy_dial, timed_out};
     for (error, unreachable) in [
-        (origin_dial(DialError::Unreachable(broken())), true),
-        (proxy_dial(DialError::Unreachable(broken())), true),
-        (proxy_dial(DialError::Silent(broken())), true),
-        (proxy_dial(DialError::NoRoute(broken())), true),
-        (origin_dial(DialError::NoRoute(broken())), true),
+        (origin_dial(DialError::Unreachable(broken().into())), true),
+        (proxy_dial(DialError::Unreachable(broken().into())), true),
+        (proxy_dial(DialError::Silent(broken().into())), true),
+        (proxy_dial(DialError::NoRoute(broken().into())), true),
+        (origin_dial(DialError::NoRoute(broken().into())), true),
         (
             proxy_dial(DialError::Expired(straumr_dial::socket::DialWait::Local)),
             false,
         ),
-        (proxy_dial(DialError::Local(broken())), false),
-        (origin_dial(DialError::Local(broken())), false),
-        (R::Handshake(H::Io(broken())), true),
+        (proxy_dial(DialError::Local(broken().into())), false),
+        (origin_dial(DialError::Local(broken().into())), false),
+        (R::Handshake(H::Io(broken().into())), true),
         (timed_out(), true),
         (R::Handshake(H::Closed), true),
         (
-            R::ProxyTls(straumr_tls::tls::Error::Truncated.into_io()),
+            R::ProxyTls(straumr_tls::tls::Error::Truncated.into_io().into()),
             true,
         ),
         (
@@ -32,11 +32,12 @@ fn reachability_for_route_selection_and_pac_fetches() {
                 straumr_tls::tls::Error::Certificate(
                     straumr_pki::CertificateReason::Expired.into(),
                 )
-                .into_io(),
+                .into_io()
+                .into(),
             ),
             false,
         ),
-        (R::ProxyTls(broken()), false),
+        (R::ProxyTls(broken().into()), false),
         (
             R::ProxyTlsSetup(straumr_dial::TlsSetupError::factory(broken()).into()),
             false,
@@ -46,7 +47,9 @@ fn reachability_for_route_selection_and_pac_fetches() {
     }
     for (error, unreachable) in [
         (
-            H::LoginProvider(straumr_base::SharedCause::from_error(H::Io(broken()))),
+            H::LoginProvider(straumr_base::SharedCause::from_error(H::Io(
+                broken().into(),
+            ))),
             false,
         ),
         (H::AuthenticationRequired, false),
@@ -97,38 +100,42 @@ fn foreign_text_is_in_no_debug_and_no_display() {
     const MARKER: &str = "hunter2";
     let foreign = || io::Error::other(MARKER);
     for error in [
-        lookup(PacFailureCause::Discovery(WpadFailure::Hostname(foreign()))),
+        lookup(PacFailureCause::Discovery(WpadFailure::Hostname(
+            foreign().into(),
+        ))),
         Error::SystemRead(std::sync::Arc::new(Error::SettingsProgram {
             program: SettingsHelper::Nmcli,
-            cause: SettingsProgramFailure::Spawn(foreign()),
+            cause: SettingsProgramFailure::Spawn(foreign().into()),
         })),
         Error::KdeSettings {
             root: None,
-            cause: FileFailure::Read(foreign()),
+            cause: FileFailure::Read(foreign().into()),
         },
-        Error::SettingsThread(foreign()),
+        Error::SettingsThread(foreign().into()),
         lookup(PacFailureCause::Discovery(WpadFailure::Lease(
-            SettingsProgramFailure::Wait(foreign()),
+            SettingsProgramFailure::Wait(foreign().into()),
         ))),
         lookup(PacFailureCause::Discovery(WpadFailure::Lease(
-            SettingsProgramFailure::Reaped(foreign()),
+            SettingsProgramFailure::Reaped(foreign().into()),
         ))),
         lookup(PacFailureCause::Discovery(WpadFailure::Domain {
             file: Some(HostFile::ResolvConf),
-            cause: FileFailure::Open(foreign()),
+            cause: FileFailure::Open(foreign().into()),
         })),
         lookup(PacFailureCause::Fetch(PacFetchFailure::File(
-            FileFailure::Worker(WorkerFailure::Start(foreign())),
+            FileFailure::Worker(WorkerFailure::Start(foreign().into())),
         ))),
         Error::MacOsSettings(NativeSettingsFailure::Worker(WorkerFailure::Start(
-            foreign(),
+            foreign().into(),
         ))),
-        Error::Script(ScriptFailure::Worker(WorkerFailure::Start(foreign()))),
+        Error::Script(ScriptFailure::Worker(WorkerFailure::Start(
+            foreign().into(),
+        ))),
         lookup(PacFailureCause::Evaluate(ScriptFailure::Worker(
-            WorkerFailure::Start(foreign()),
+            WorkerFailure::Start(foreign().into()),
         ))),
         lookup(PacFailureCause::Native(NativePacFailure::Worker(
-            WorkerFailure::Start(foreign()),
+            WorkerFailure::Start(foreign().into()),
         ))),
     ] {
         let shown = format!("{error:?} {error:#?} {error}");
@@ -139,13 +146,13 @@ fn foreign_text_is_in_no_debug_and_no_display() {
     }
     for error in [
         R::ProxyTlsSetup(straumr_dial::TlsSetupError::factory(foreign()).into()),
-        R::ProxyTls(foreign()),
+        R::ProxyTls(foreign().into()),
         R::Dial {
             target: DialTarget::Proxy,
             step: DialStep::Connect,
-            source: crate::DialFailure::new(DialError::Local(foreign())),
+            source: crate::DialFailure::new(DialError::Local(foreign().into())),
         },
-        R::Handshake(H::Io(foreign())),
+        R::Handshake(H::Io(foreign().into())),
         R::Handshake(H::LoginProvider(straumr_base::SharedCause::from_error(
             foreign(),
         ))),
@@ -162,7 +169,7 @@ fn foreign_text_is_in_no_debug_and_no_display() {
         F::OriginTlsSetup(straumr_dial::TlsSetupError::factory(foreign()).into()),
         F::OriginTls {
             route: RouteTaken::Direct,
-            source: foreign(),
+            source: foreign().into(),
         },
     ] {
         assert!(!format!("{failure:?} {failure:#?} {failure}").contains(MARKER));
@@ -177,16 +184,16 @@ fn foreign_text_is_in_no_debug_and_no_display() {
     }
     let known = F::OriginTls {
         route: RouteTaken::Direct,
-        source: io::Error::other(straumr_tls::tls::Error::BadRecordMac),
+        source: io::Error::other(straumr_tls::tls::Error::BadRecordMac).into(),
     };
     assert_eq!(
         known.tls(),
         Some((TlsPeer::Origin, &straumr_tls::tls::Error::BadRecordMac))
     );
     assert!(format!("{known:?}").contains("BadRecordMac"));
-    let unowned = R::Handshake(H::Io(io::Error::other(
-        straumr_tls::tls::Error::BadRecordMac,
-    )));
+    let unowned = R::Handshake(H::Io(
+        io::Error::other(straumr_tls::tls::Error::BadRecordMac).into(),
+    ));
     assert_eq!(unowned.tls(), None);
 }
 
@@ -194,14 +201,14 @@ fn foreign_text_is_in_no_debug_and_no_display() {
 #[test]
 fn a_refused_thread_keeps_its_cause() {
     let refused = || io::Error::other("no thread");
-    let worker = || WorkerFailure::Start(refused());
+    let worker = || WorkerFailure::Start(refused().into());
     let native = || NativePacFailure::Worker(worker());
     for error in [
         Error::KdeSettings {
             root: None,
             cause: FileFailure::Worker(worker()),
         },
-        Error::SettingsThread(refused()),
+        Error::SettingsThread(refused().into()),
         Error::MacOsSettings(NativeSettingsFailure::Worker(worker())),
         Error::SettingsProgram {
             program: SettingsHelper::Gsettings,
@@ -318,7 +325,7 @@ fn a_message_does_not_repeat_its_source() {
 fn a_provider_failure_keeps_its_own_stage_even_with_a_nested_connection_error() {
     let origin = F::OriginTls {
         route: RouteTaken::Direct,
-        source: io::Error::other("private"),
+        source: io::Error::other("private").into(),
     };
     assert_eq!(origin.step(), Some(ConnectStep::OriginTls));
     let nested = crate::ConnectError::before(origin);
@@ -457,7 +464,7 @@ fn an_ended_stream_has_the_kind_of_its_layer() {
     use crate::model::ProxyRouteFailure as Cause;
     let ended = straumr_host::stream::over(io::ErrorKind::TimedOut.into());
     assert_eq!(ended.kind(), io::ErrorKind::ConnectionAborted);
-    let error = H::Io(ended);
+    let error = H::Io(ended.into());
     assert_eq!(error.io_kind(), io::ErrorKind::ConnectionAborted);
     let cause = error.assess().0.cause;
     assert_eq!(cause, Cause::Io(io::ErrorKind::TimedOut));

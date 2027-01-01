@@ -518,7 +518,7 @@ impl Slot {
         self.record.current()
     }
     pub fn failure(&self, failed: Failed) {
-        self.record.failure(&self.whose, self.stopping(), failed);
+        drop(self.record.failure(&self.whose, self.stopping(), failed));
     }
     /// Report a panic, once: whoever unwinds may not be the last to hold this.
     pub fn panicked(&self, phase: Phase) {

@@ -58,7 +58,7 @@ fn read_kde(
                 {
                     return Ok(None);
                 }
-                Err(error) => return Err(Failure::Open(error)),
+                Err(error) => return Err(Failure::Open(error.into())),
             };
             let bytes = read_within(file, left, &until)?;
             left -= bytes.len();

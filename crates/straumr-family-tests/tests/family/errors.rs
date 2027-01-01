@@ -61,6 +61,38 @@ fn the_last_report_of_a_tls_failure_owns_the_original_cause() {
 }
 
 #[test]
+fn retained_io_causes_survive_lookup_and_stream_reports() {
+    use straumr_host::stream::Terminal;
+    use straumr_test_wait::hostile::Payload;
+
+    let (cause, drops) = Payload::counted();
+    let lookup = straumr_host::dns::LookupError::Unknown(io::Error::other(cause.another()).into());
+    let dial = DialError::from(lookup);
+    let original = dial.source().unwrap().downcast_ref::<io::Error>().unwrap();
+    assert!(original.get_ref().unwrap().is::<Payload>());
+    assert!(std::ptr::eq(dial.io().unwrap(), original));
+    drop(dial);
+    assert_eq!(drops.count(), 1);
+
+    let terminal = Terminal::new(io::Error::new(io::ErrorKind::TimedOut, cause.another()));
+    let report = terminal.report::<Payload>(|_| unreachable!());
+    let original = Terminal::reported_by::<Payload>(&report).unwrap();
+    assert!(std::ptr::eq(original, terminal.original()));
+    drop(terminal);
+    assert_eq!(drops.count(), 1);
+    drop(report);
+    assert_eq!(drops.count(), 2);
+
+    let held = straumr_sftp::IoCause::from(io::Error::other(cause));
+    let last = held.clone();
+    drop(held);
+    assert_eq!(drops.count(), 2);
+    assert!(last.get_ref().unwrap().is::<Payload>());
+    drop(last);
+    assert_eq!(drops.count(), 3);
+}
+
+#[test]
 fn sharing_a_cause_preserves_its_type_and_allocation() {
     use straumr_dial::TlsSetupError;
     use straumr_test_wait::hostile::Payload;
@@ -217,12 +249,12 @@ fn debugs(make: &dyn Fn() -> io::Error) -> Vec<(&'static str, String)> {
             "resolver",
             Box::new(straumr_host::dns::ResolverFailure {
                 code: 1,
-                system: Some(make()),
+                system: Some(make().into()),
             }),
         ),
         (
             "lookup",
-            Box::new(straumr_host::dns::LookupError::Local(make())),
+            Box::new(straumr_host::dns::LookupError::Local(make().into())),
         ),
         (
             "factory",
@@ -230,7 +262,7 @@ fn debugs(make: &dyn Fn() -> io::Error) -> Vec<(&'static str, String)> {
         ),
         (
             "worker",
-            Box::new(straumr_dial::TlsSetupError::Worker(make())),
+            Box::new(straumr_dial::TlsSetupError::Worker(make().into())),
         ),
         (
             "request body",
@@ -257,7 +289,7 @@ fn debugs(make: &dyn Fn() -> io::Error) -> Vec<(&'static str, String)> {
             )),
         ),
         ("skipped", Box::new(SkipReason::Io(shared()))),
-        ("dial", Box::new(DialError::Unreachable(make()))),
+        ("dial", Box::new(DialError::Unreachable(make().into()))),
         (
             "http",
             Box::new(Error::from(
@@ -268,25 +300,28 @@ fn debugs(make: &dyn Fn() -> io::Error) -> Vec<(&'static str, String)> {
             "http dial",
             Box::new(Error::from(ConnectError::from_dial(
                 straumr_dial::ConnectorStage::Dial,
-                DialError::Unreachable(make()),
+                DialError::Unreachable(make().into()),
                 straumr_http::Deadline::Never,
             ))),
         ),
-        ("proxy", Box::new(straumr_proxy::HandshakeError::Io(make()))),
+        (
+            "proxy",
+            Box::new(straumr_proxy::HandshakeError::Io(make().into())),
+        ),
         ("ws", Box::new(ws::Error::from(make()))),
         (
             "server",
             Box::new(straumr_server::BodyError::Receive(
-                straumr_server::ReceiveError::Io(shared()),
+                straumr_server::ReceiveError::Io(make().into()),
             )),
         ),
         (
             "server worker",
-            Box::new(straumr_server::web::NoWorker::NoThread(shared())),
+            Box::new(straumr_server::web::NoWorker::NoThread(make().into())),
         ),
         (
             "server place",
-            Box::new(straumr_server::web::NoPlace::NoThread(shared())),
+            Box::new(straumr_server::web::NoPlace::NoThread(make().into())),
         ),
         (
             "signer",
@@ -322,7 +357,7 @@ fn debugs(make: &dyn Fn() -> io::Error) -> Vec<(&'static str, String)> {
     for (name, error) in errors {
         all.extend([(name, format!("{error:?}")), (name, format!("{error:#?}"))]);
         let holder = straumr_server::BodyError::Receive(straumr_server::ReceiveError::Io(
-            Arc::new(io::Error::other(error)),
+            io::Error::other(error).into(),
         ));
         if name != "sftp" {
             all.push((name, format!("{holder:?}")));
@@ -419,11 +454,10 @@ fn a_long_chain_of_our_own_errors_is_cut_off() {
     let mixed = (0..100).fold(io::Error::other(TlsError::BadRecordMac), |error, _| {
         io::Error::other(ws::Error::from(straumr_host::stream::over(io::Error::new(
             io::ErrorKind::TimedOut,
-            DialError::Unreachable(error),
+            DialError::Unreachable(error.into()),
         ))))
     });
-    let mixed =
-        straumr_server::BodyError::Receive(straumr_server::ReceiveError::Io(Arc::new(mixed)));
+    let mixed = straumr_server::BodyError::Receive(straumr_server::ReceiveError::Io(mixed.into()));
     for text in [
         format!("{refused:?}"),
         format!("{stapled:?}"),
@@ -490,9 +524,9 @@ fn a_foreign_cause_is_shown_if_its_type_makes_the_promise() {
     // The errors of a route hold its pattern, which can come from anywhere, and do not show it.
     let mut routes = straumr_server::router::Router::default();
     let refused = routes.try_insert(straumr_http::Method::GET, SECRET, ());
-    let body = straumr_server::BodyError::Receive(straumr_server::ReceiveError::Io(Arc::new(
-        io::Error::other(refused.unwrap_err()),
-    )));
+    let body = straumr_server::BodyError::Receive(straumr_server::ReceiveError::Io(
+        io::Error::other(refused.unwrap_err()).into(),
+    ));
     let shown = format!("{body:?}");
     assert!(
         shown.contains("route") && !shown.contains(SECRET),
@@ -526,7 +560,7 @@ fn errors_of_installed_roots_read_well() {
         let system = io::Error::from(SystemTrustError::from(error.clone()));
         assert!(system.get_ref().unwrap().is::<RootsError>());
         let holder =
-            straumr_server::BodyError::Receive(straumr_server::ReceiveError::Io(Arc::new(held)));
+            straumr_server::BodyError::Receive(straumr_server::ReceiveError::Io(held.into()));
         for shown in [format!("{error:?}"), format!("{holder:?}")] {
             assert!(shown.contains(reason), "{shown}");
             assert!(!shown.contains(SECRET), "{shown}");

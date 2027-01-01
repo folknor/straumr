@@ -316,7 +316,10 @@ impl HttpConnector {
             let (cause, failure) = match error {
                 Some(source) => (
                     ProxyOriginTlsFailure::Failed(failure_cause(&source)),
-                    Failure::OriginTls { route, source },
+                    Failure::OriginTls {
+                        route,
+                        source: source.into(),
+                    },
                 ),
                 None => (
                     ProxyOriginTlsFailure::Timeout(limit),

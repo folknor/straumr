@@ -235,7 +235,7 @@ pub enum LookupError {
     SystemRead(std::sync::Arc<LookupError>),
     /// The system refused the thread that would have read its settings. Nothing was read, and
     /// the next lookup tries again.
-    SettingsThread(io::Error),
+    SettingsThread(straumr_base::IoCause),
     /// WinHTTP could not return the current user's proxy configuration.
     WinHttpSettings(NativeSettingsFailure),
     /// A standalone `PacScript` failed or `parse_pac_result` found no usable route.
@@ -252,7 +252,7 @@ pub enum LookupError {
     MissingEngine,
     /// Discovery returned a search result for a configured script.
     NamedSearch,
-    Io(io::Error),
+    Io(straumr_base::IoCause),
 }
 impl fmt::Debug for LookupError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -273,9 +273,9 @@ impl fmt::Debug for LookupError {
             Self::KdeSettings { root, cause } => one(f, "KdeSettings", &(root, cause)),
             Self::MacOsSettings(why) => one(f, "MacOsSettings", why),
             Self::SystemRead(e) => one(f, "SystemRead", &straumr_base::Shown::new(&**e)),
-            Self::SettingsThread(e) => one(f, "SettingsThread", &straumr_base::Shown::new(e)),
+            Self::SettingsThread(e) => one(f, "SettingsThread", e),
             Self::WinHttpSettings(code) => one(f, "WinHttpSettings", code),
-            Self::Io(e) => one(f, "Io", &straumr_base::Shown::new(e)),
+            Self::Io(e) => one(f, "Io", e),
             Self::LookupCapacity => f.write_str("LookupCapacity"),
             Self::NamedSearch => f.write_str("NamedSearch"),
             Self::Script(what) => one(f, "Script", what),
@@ -363,7 +363,7 @@ where
             Self::KdeSettings { cause, .. } => cause.source(),
             Self::MacOsSettings(cause) | Self::WinHttpSettings(cause) => cause.source(),
             Self::Script(why) => why.source(),
-            Self::Io(e) | Self::SettingsThread(e) => Some(e),
+            Self::Io(e) | Self::SettingsThread(e) => Some(&**e),
             Self::Invalid(_)
             | Self::Unsupported(_)
             | Self::InvalidEnvironment(_)
@@ -461,7 +461,7 @@ pub enum HandshakeError {
     InvalidConnect(UsageError),
     InvalidLimit(InvalidLimit),
     Unsupported(Incompatibility),
-    Io(io::Error),
+    Io(straumr_base::IoCause),
     /// The proxy called even the renewed Digest nonce stale. An outstanding
     /// success can lift this block without clearing the login.
     DigestRenewalExhausted {
@@ -543,7 +543,7 @@ impl fmt::Debug for HandshakeError {
                 .debug_struct("DigestRenewalExhausted")
                 .field("remembered", remembered)
                 .finish(),
-            Self::Io(e) => one(f, "Io", &straumr_base::Shown::new(e)),
+            Self::Io(e) => one(f, "Io", e),
             Self::AuthenticationRequired => f.write_str("AuthenticationRequired"),
             Self::Entropy(e) => one(f, "Entropy", e),
             Self::HeaderRejected => f.write_str("HeaderRejected"),
@@ -621,7 +621,7 @@ where
             Self::Protocol(ProxyViolation::HttpResponse(error)) => Some(error),
             Self::Entropy(error) => Some(error),
             Self::LoginProvider(error) | Self::LoginDenied { cause: error, .. } => Some(&**error),
-            Self::Io(e) => Some(e),
+            Self::Io(e) => Some(&**e),
             Self::Invalid(_)
             | Self::Unsupported(_)
             | Self::AuthenticationRequired
@@ -664,7 +664,7 @@ pub enum RouteError {
         source: DialFailure,
     },
     /// Local socket setup failed after the tunnel was established.
-    BlockingSetup(io::Error),
+    BlockingSetup(straumr_base::IoCause),
     /// A blocking caller needed a socket and the network returned a custom stream.
     BlockingStream,
     /// The time ran out in `step`, the last one that began in time.
@@ -683,7 +683,7 @@ pub enum RouteError {
     /// TLS to an `https://` proxy failed while opening or asking for a tunnel.
     /// [`straumr_dial::TlsFault::of`] gives the reason. Only a transport
     /// failure can fall through to the next route.
-    ProxyTls(io::Error),
+    ProxyTls(straumr_base::IoCause),
     Handshake(HandshakeError),
 }
 impl fmt::Debug for RouteError {
@@ -703,7 +703,7 @@ impl fmt::Debug for RouteError {
                 .field("source", source)
                 .finish(),
             Self::BlockingStream => f.write_str("BlockingStream"),
-            Self::BlockingSetup(e) => one(f, "BlockingSetup", &straumr_base::Shown::new(e)),
+            Self::BlockingSetup(e) => one(f, "BlockingSetup", e),
             Self::Timeout { step, limit, .. } => f
                 .debug_struct("Timeout")
                 .field("step", step)
@@ -712,7 +712,7 @@ impl fmt::Debug for RouteError {
             Self::ProxyTlsSetup(e) => one(f, "ProxyTlsSetup", e),
             Self::ProxyTls(source) => f
                 .debug_struct("ProxyTls")
-                .field("source", &straumr_base::Shown::new(source))
+                .field("source", source)
                 .field("fault", &straumr_dial::TlsFault::of(source))
                 .finish(),
             Self::Handshake(error) => one(f, "Handshake", error),
@@ -754,7 +754,7 @@ where
         match self {
             Self::Dial { source, .. } => Some(source.error()),
             Self::ProxyTlsSetup(e) => Some(e.as_ref()),
-            Self::BlockingSetup(e) | Self::ProxyTls(e) => Some(e),
+            Self::BlockingSetup(e) | Self::ProxyTls(e) => Some(&**e),
             Self::Timeout { .. } | Self::BlockingStream => None,
             Self::Handshake(error) => Some(error),
         }

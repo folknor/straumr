@@ -6,20 +6,20 @@ use std::{
     ops::ControlFlow,
     task::{Context, Poll},
 };
-use straumr_base::panics::discard;
+use straumr_base::IoCause;
 
 /// Preserve the socket's own error through queued and immediate completion.
 /// Only the caller knows whether an already disconnected peer suffices.
 #[derive(Debug)]
 pub enum WriteEnd {
     Sent,
-    Disconnected(io::Error),
+    Disconnected(IoCause),
 }
 impl WriteEnd {
     pub fn finish(mut shutdown: impl FnMut() -> io::Result<()>) -> io::Result<Self> {
         loop {
             match shutdown() {
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => discard(e),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => drop(IoCause::from(e)),
                 result => return Self::classify(result),
             }
         }
@@ -27,7 +27,7 @@ impl WriteEnd {
     fn classify(result: io::Result<()>) -> io::Result<Self> {
         match result {
             Ok(()) => Ok(Self::Sent),
-            Err(e) if e.kind() == io::ErrorKind::NotConnected => Ok(Self::Disconnected(e)),
+            Err(e) if e.kind() == io::ErrorKind::NotConnected => Ok(Self::Disconnected(e.into())),
             Err(e) => Err(e),
         }
     }
@@ -40,7 +40,7 @@ impl WriteEnd {
     pub fn reported(self) -> io::Result<()> {
         match self {
             Self::Sent => Ok(()),
-            Self::Disconnected(error) => Err(error),
+            Self::Disconnected(error) => Err(error.into_io()),
         }
     }
 }
@@ -107,7 +107,10 @@ impl OutputEnd {
     /// flush. Any error from that flush wins, even another disconnect.
     pub fn advance(&mut self, result: io::Result<()>) -> io::Result<()> {
         *self = match *self {
-            Self::Complete(_) => return Ok(()),
+            Self::Complete(_) => {
+                drop(result.map_err(IoCause::from));
+                return Ok(());
+            }
             Self::Shutdown => match WriteEnd::classify(result)? {
                 WriteEnd::Sent => Self::Complete(Delivery::Sent),
                 WriteEnd::Disconnected(e)
@@ -116,10 +119,7 @@ impl OutputEnd {
                 {
                     Self::Complete(Delivery::Disconnected)
                 }
-                WriteEnd::Disconnected(e) => {
-                    discard(e);
-                    Self::Flush
-                }
+                WriteEnd::Disconnected(_) => Self::Flush,
             },
             Self::Flush => {
                 result?;

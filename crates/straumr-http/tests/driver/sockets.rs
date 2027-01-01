@@ -6,7 +6,7 @@ fn resolver_failure_keeps_its_cause_and_origin() {
         fn resolve(&self, host: &str, port: u16) -> Resolve {
             assert_eq!((host, port), ("example.invalid", 80));
             let missing = io::Error::new(io::ErrorKind::NotFound, "test resolver");
-            Box::pin(async { Err(socket::LookupError::Missing(missing)) })
+            Box::pin(async { Err(socket::LookupError::Missing(missing.into())) })
         }
     }
 
@@ -73,9 +73,9 @@ fn a_resolver_says_whose_failure_it_was() {
         ),
         (
             || {
-                Err(socket::LookupError::Local(io::Error::from(
-                    io::ErrorKind::PermissionDenied,
-                )))
+                Err(socket::LookupError::Local(
+                    io::Error::from(io::ErrorKind::PermissionDenied).into(),
+                ))
             },
             socket,
             Failure::Local,

@@ -169,7 +169,7 @@ fn opened<T>(file: io::Result<T>) -> Result<Option<T>, FileFailure> {
     match file {
         Ok(file) => Ok(Some(file)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(FileFailure::Open(e)),
+        Err(e) => Err(FileFailure::Open(e.into())),
     }
 }
 // The BSDs need neither procfs nor a hostname file. Use the fallible
@@ -234,7 +234,7 @@ fn read_name(
         if end.expired() {
             return Err(deadline());
         }
-        result.map_err(WpadFailure::Hostname)?;
+        result.map_err(|e| WpadFailure::Hostname(e.into()))?;
         let invalid = || WpadFailure::Hostname(io::ErrorKind::InvalidData.into());
         let n = bytes
             .iter()
@@ -316,7 +316,7 @@ pub(super) fn discover(
 ) -> impl Iterator<Item = Found> {
     let domain = move || {
         match host {
-            Some(read) => read(end).map_err(WpadFailure::Hostname),
+            Some(read) => read(end).map_err(|e| WpadFailure::Hostname(e.into())),
             None => host_name(end),
         }
         .map(|name| {

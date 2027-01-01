@@ -82,7 +82,7 @@ impl<'a, W: io::Write + Send> Wire for Memory<'a, W> {
         Err(upgrade)
     }
     async fn read(&mut self, b: &mut [u8], _: crate::time::Wait) -> Transfer<usize> {
-        io::Read::read(&mut self.0, b).map_err(Halt::Lost)
+        io::Read::read(&mut self.0, b).map_err(Halt::from)
     }
     async fn idle_read(
         &mut self,
@@ -95,7 +95,7 @@ impl<'a, W: io::Write + Send> Wire for Memory<'a, W> {
         self.read(b, deadline).await
     }
     async fn write(&mut self, b: &[u8], _: &mut crate::blocking::WriteLimit) -> Transfer<()> {
-        self.append(b).map_err(Halt::Lost)
+        self.append(b).map_err(Halt::from)
     }
     async fn close(&mut self, _: Goodbye) -> Result<(), Failed> {
         Ok(())

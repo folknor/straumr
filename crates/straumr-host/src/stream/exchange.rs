@@ -46,7 +46,7 @@ pub enum Exchanged<T> {
     /// inconclusive. Resume on a later turn.
     Deferred,
     /// The wait itself failed, for good: this is [concluded](crate::stream::conclude).
-    Failed(io::Error),
+    Failed(straumr_base::IoCause),
 }
 
 pub(super) fn expired_bound() -> Option<Mark> {
@@ -192,7 +192,9 @@ pub(super) fn exchange_measured<T>(
                         Err(error) if error.kind() == ErrorKind::Interrupted => {
                             straumr_base::panics::discard(error);
                         }
-                        Err(error) => return Exchanged::Failed(crate::stream::conclude(error)),
+                        Err(error) => {
+                            return Exchanged::Failed(crate::stream::conclude(error).into());
+                        }
                     }
                 }
             }

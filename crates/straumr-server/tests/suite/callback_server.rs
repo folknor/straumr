@@ -476,7 +476,7 @@ async fn a_setting_that_cannot_be_used_is_found_in_the_error() {
     )
     .unwrap_err();
     assert_eq!(driven.cause, straumr_server::FailureCause::Application);
-    for error in [served, driven.error] {
+    for error in [served, driven.into_inner()] {
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         let setting = InvalidSetting::of(&error);
         assert_eq!(setting, Some(InvalidSetting::BlockingClock));

@@ -31,7 +31,7 @@ pub(super) async fn on_a_thread(
         .await
         .unwrap_or_else(|error| {
             // The engine of the system was not asked, for want of a thread.
-            let why = NativePacFailure::Worker(WorkerFailure::Start(error));
+            let why = NativePacFailure::Worker(WorkerFailure::Start(error.into()));
             Err(discovery.failure(PacFailureCause::Native(why)))
         })
         .map_err(|error| match error {

@@ -659,7 +659,7 @@ fn a_failure_that_does_not_count_is_dropped_without_the_lock() {
     let (dropped, drops) = mpsc::channel();
     // After another failure, and instead of the end of the connection's time.
     for outbox in [&rig.outbox, &over] {
-        drop(outbox.fail(Halt::Lost(io::Error::other(Own(dropped.clone())))));
+        drop(outbox.fail(Halt::from(io::Error::other(Own(dropped.clone())))));
         drops.try_recv().unwrap();
     }
     rig.finish();
@@ -800,6 +800,22 @@ fn an_abandoned_queue_leaves_nothing_behind() {
         assert!(outbox.hear().is_err());
         assert!(matches!(outbox.rest(), Rest::Failed(_)));
     }
+    rig.finish();
+}
+
+#[test]
+fn a_pump_dropped_after_a_cut_keeps_the_first_io_failure() {
+    let rig = Rig::new(usize::MAX, patience());
+    rig.outbox.lock().pumping = true;
+    let pump = Pump {
+        outbox: Arc::downgrade(&rig.outbox),
+        paused: false,
+        done: false,
+    };
+    drop(rig.outbox.fail(io::Error::other("first").into()));
+    rig.outbox.limits.hall().abort();
+    drop(pump);
+    assert_eq!(rig.outbox.check().unwrap_err().kind(), ErrorKind::Other);
     rig.finish();
 }
 
@@ -985,7 +1001,7 @@ fn every_failure_of_an_outbox_shows_its_reason() {
     let quotes = std::io::Error::new(ErrorKind::BrokenPipe, "hunter2");
     for (halt, shown) in [
         (
-            Halt::Lost(quotes),
+            Halt::from(quotes),
             "Failure { source: Custom { kind: BrokenPipe, .. } }",
         ),
         (

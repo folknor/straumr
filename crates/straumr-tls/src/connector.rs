@@ -306,7 +306,7 @@ impl Resolver for NamedHosts {
 }
 fn looked_up(error: Error, role: UreqRole) -> Error {
     match error {
-        Error::Io(error) => Failure::Lookup(error).at(role),
+        Error::Io(error) => Failure::Lookup(error.into()).at(role),
         error => error,
     }
 }
@@ -356,7 +356,7 @@ impl<In: Transport, C: Connector<In>> Connector<In> for Dialler<C> {
 /// for reasons of its own, so it is not made a reset here.
 fn dialled(error: Error, role: UreqRole) -> Error {
     match error {
-        Error::Io(error) if error.raw_os_error().is_some() => Failure::Dial(error).at(role),
+        Error::Io(error) if error.raw_os_error().is_some() => Failure::Dial(error.into()).at(role),
         error => error,
     }
 }

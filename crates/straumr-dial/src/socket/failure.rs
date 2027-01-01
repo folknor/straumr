@@ -4,11 +4,11 @@ use std::{fmt, io, sync::Arc};
 use straumr_host::failure::{SocketError, SocketFailure, SocketOperation as Op};
 use straumr_host::failure::{exhausted, no_family};
 pub(super) fn local(operation: Op) -> impl FnOnce(io::Error) -> DialError {
-    move |cause| DialError::Local(operation.failed(cause))
+    move |cause| DialError::Local(operation.failed(cause).into())
 }
 pub(super) fn system(operation: Op, e: io::Error) -> DialError {
     match DialError::of_system(e) {
-        DialError::Local(e) => local(operation)(e),
+        DialError::Local(e) => local(operation)(e.into_io()),
         other => other,
     }
 }
@@ -24,18 +24,18 @@ pub enum DialError {
     /// address, or connected to themselves. A name lookup that failed while this
     /// host was seen to be out of descriptors or memory is here too, whatever the
     /// resolver said of the name.
-    Local(io::Error),
+    Local(straumr_base::IoCause),
     /// No address can be used from this host, such as an IPv6 address on a
     /// host without IPv6, or the network is down. It says nothing about the
     /// peer. Linux reports an exhausted range of local ports in the same way,
     /// and nothing tells the two apart.
-    NoRoute(io::Error),
+    NoRoute(straumr_base::IoCause),
     /// A negative name answer, or a failure reaching an address.
-    Unreachable(io::Error),
+    Unreachable(straumr_base::IoCause),
     /// The resolver could not say whether the name has an address.
-    UnknownName(io::Error),
+    UnknownName(straumr_base::IoCause),
     /// The system gave up waiting for an address that was tried.
-    Silent(io::Error),
+    Silent(straumr_base::IoCause),
     /// What the caller was waiting for when its deadline passed.
     Expired(DialWait),
     /// We stopped waiting to admit a later address.
@@ -110,6 +110,7 @@ impl From<LookupError> for DialError {
 impl DialError {
     /// Classify a socket operation. Name service has its own codes.
     pub(super) fn of_system(e: io::Error) -> Self {
+        let e = straumr_base::IoCause::from(e);
         match e.kind() {
             _ if exhausted(&e) => Self::Local(e),
             _ if no_family(&e) => Self::NoRoute(e),
@@ -184,7 +185,7 @@ impl DialError {
     }
     /// The failed abortive linger setting, if any.
     pub fn cleanup_error(&self) -> Option<&io::Error> {
-        SocketError::of(self.io()?)?.cleanup.as_ref()
+        SocketError::of(self.io()?)?.cleanup.as_deref()
     }
 
     /// The OS code, including a shortage observed alongside a failed lookup.
@@ -228,9 +229,7 @@ impl fmt::Debug for DialError {
         if let Some(info) = SocketError::of(error) {
             return f.debug_tuple(name).field(info).finish();
         }
-        f.debug_tuple(name)
-            .field(&straumr_base::Shown::new(error))
-            .finish()
+        f.debug_tuple(name).field(error).finish()
     }
 }
 impl fmt::Display for DialError {
@@ -396,11 +395,11 @@ mod tests {
         use std::error::Error as _;
         let io = || io::Error::from(io::ErrorKind::ConnectionRefused);
         for error in [
-            DialError::Local(io()),
-            DialError::NoRoute(io()),
-            DialError::Unreachable(io()),
-            DialError::UnknownName(io()),
-            DialError::Silent(io()),
+            DialError::Local(io().into()),
+            DialError::NoRoute(io().into()),
+            DialError::Unreachable(io().into()),
+            DialError::UnknownName(io().into()),
+            DialError::Silent(io().into()),
         ] {
             assert!(!error.to_string().contains(&io().to_string()), "{error}");
             let source = error.source().unwrap().downcast_ref::<io::Error>();

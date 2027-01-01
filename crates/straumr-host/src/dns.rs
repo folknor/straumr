@@ -20,9 +20,9 @@ pub enum Unresolved {
 /// A failed lookup with its original cause. Only an explicit negative
 /// answer can establish that there is no address for the name.
 pub enum LookupError {
-    Missing(io::Error),
-    Unknown(io::Error),
-    Local(io::Error),
+    Missing(straumr_base::IoCause),
+    Unknown(straumr_base::IoCause),
+    Local(straumr_base::IoCause),
     TooMany,
 }
 impl LookupError {
@@ -60,9 +60,7 @@ impl fmt::Debug for LookupError {
             Self::Local(e) => ("Local", e),
             Self::TooMany => return f.write_str("TooMany"),
         };
-        f.debug_tuple(name)
-            .field(&straumr_base::Shown::new(error))
-            .finish()
+        f.debug_tuple(name).field(error).finish()
     }
 }
 impl std::error::Error for LookupError
@@ -115,11 +113,11 @@ fn windows_error(error: io::Error) -> LookupError {
             io::ErrorKind::PermissionDenied | io::ErrorKind::InvalidInput
         )
     {
-        return LookupError::Local(error);
+        return LookupError::Local(error.into());
     }
     match error.raw_os_error() {
-        Some(WSAHOST_NOT_FOUND | WSANO_DATA) => LookupError::Missing(error),
-        _ => LookupError::Unknown(error),
+        Some(WSAHOST_NOT_FOUND | WSANO_DATA) => LookupError::Missing(error.into()),
+        _ => LookupError::Unknown(error.into()),
     }
 }
 
@@ -127,7 +125,7 @@ fn windows_error(error: io::Error) -> LookupError {
 #[cfg(unix)]
 pub struct ResolverFailure {
     pub code: i32,
-    pub system: Option<io::Error>,
+    pub system: Option<straumr_base::IoCause>,
 }
 #[cfg(unix)]
 impl fmt::Debug for ResolverFailure {
@@ -135,10 +133,7 @@ impl fmt::Debug for ResolverFailure {
         let system = self.system.as_ref();
         f.debug_struct("ResolverFailure")
             .field("code", &self.code)
-            .field(
-                "system",
-                &system.map(|error| straumr_base::Shown::new(error)),
-            )
+            .field("system", &system)
             .finish()
     }
 }
@@ -155,7 +150,7 @@ where
 {
     straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(self.system.as_ref()?)
+        Some(self.system.as_deref()?)
     }
 }
 #[cfg(unix)]
@@ -253,12 +248,15 @@ mod unix {
     /// Whatever the code is, a shortage of this host goes before it.
     pub(super) fn of_failure(code: c_int, left: io::Error) -> LookupError {
         let system = (code == libc::EAI_SYSTEM || crate::failure::exhausted(&left)).then_some(left);
-        let cause = ResolverFailure { code, system };
+        let cause = ResolverFailure {
+            code,
+            system: system.map(Into::into),
+        };
         if let Some(os) = &cause.system {
-            return LookupError::Local(io::Error::new(os.kind(), cause));
+            return LookupError::Local(io::Error::new(os.kind(), cause).into());
         }
         let missing =
-            |failure| LookupError::Missing(io::Error::new(io::ErrorKind::NotFound, failure));
+            |failure| LookupError::Missing(io::Error::new(io::ErrorKind::NotFound, failure).into());
         match code {
             libc::EAI_NONAME => missing(cause),
             // Not every system has a code for a name without an address.
@@ -278,10 +276,10 @@ mod unix {
             ))]
             libc::EAI_NODATA => missing(cause),
             libc::EAI_MEMORY => {
-                LookupError::Local(io::Error::new(io::ErrorKind::OutOfMemory, cause))
+                LookupError::Local(io::Error::new(io::ErrorKind::OutOfMemory, cause).into())
             }
             // `EAI_AGAIN`, and `EAI_FAIL` for a server that refuses to answer.
-            _ => LookupError::Unknown(io::Error::other(cause)),
+            _ => LookupError::Unknown(io::Error::other(cause).into()),
         }
     }
 }

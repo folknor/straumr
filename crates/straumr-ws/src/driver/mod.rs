@@ -85,7 +85,7 @@ impl ReadPlan {
 }
 #[derive(Debug, Clone, Copy)]
 /// One operation for the transport.
-pub enum Request<R = ReadPlan, L = Option<Limit>, X = io::Error, W = Option<Moment>> {
+pub enum Request<R = ReadPlan, L = Option<Limit>, X = straumr_base::IoCause, W = Option<Moment>> {
     /// Write or flush.
     Output(OutputOp, L),
     /// Read according to the plan.
@@ -109,17 +109,17 @@ pub enum ReadFeedback {
     /// Retry without inferring silence.
     Interrupted,
     /// Permanent read failure.
-    Failed(io::Error),
+    Failed(straumr_base::IoCause),
     /// The stream reached its own timeout.
-    Timeout(io::Error),
+    Timeout(straumr_base::IoCause),
     /// Poll the engine for an allocation failure.
     NoRoom,
     /// A blocking read was given up to tell of a [loss](Session::lost), and is made again. A pump
     /// sees to what is left of the stream's timeout.
-    News(io::Error),
+    News(straumr_base::IoCause),
     /// A blocking read has found nothing by the time of a timer. That is the driver's
     /// to see to, and nothing to return.
-    Due(io::Error),
+    Due(straumr_base::IoCause),
     /// A poll found no bytes and registered a wake.
     Pending,
     /// The stream asked to be polled again.
@@ -141,8 +141,8 @@ enum Room {
     #[default]
     Ready,
     Pending,
-    Timeout(OutputOp, io::Error),
-    Exchange(io::Error),
+    Timeout(OutputOp, straumr_base::IoCause),
+    Exchange(straumr_base::IoCause),
 }
 
 /// A single blocking call or poll. Only the session changes its scheduling state.
@@ -211,7 +211,7 @@ impl Attempts<true> {
     pub(crate) fn reply() -> Self {
         Self::new(false, Call::Reply)
     }
-    pub(crate) fn stalled(&mut self) -> Option<io::Error> {
+    pub(crate) fn stalled(&mut self) -> Option<straumr_base::IoCause> {
         match std::mem::take(&mut self.room) {
             Room::Exchange(e) => Some(e),
             _ => None,
@@ -222,10 +222,10 @@ impl Attempts<true> {
     pub(crate) fn unblocked(&mut self) {
         self.room = Room::Ready;
     }
-    pub(crate) fn exchanged(&mut self, e: io::Error) {
+    pub(crate) fn exchanged(&mut self, e: straumr_base::IoCause) {
         self.room = Room::Exchange(e);
     }
-    pub(crate) fn blocked(&mut self, op: OutputOp, e: io::Error) {
+    pub(crate) fn blocked(&mut self, op: OutputOp, e: straumr_base::IoCause) {
         self.room = Room::Timeout(op, e);
     }
 }

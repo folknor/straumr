@@ -78,7 +78,7 @@ impl From<Gone> for Failed {
             // The mailbox never reopens. This stops preparation as a lost
             // transport and Job::work discards it before reporting anything.
             #[cfg(feature = "h2")]
-            Gone::Unwanted => Self::from(crate::time::Halt::Lost(io::Error::from(
+            Gone::Unwanted => Self::from(crate::time::Halt::from(io::Error::from(
                 io::ErrorKind::BrokenPipe,
             ))),
         }

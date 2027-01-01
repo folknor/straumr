@@ -13,15 +13,15 @@ use straumr_host::stream::{AfterRead, AfterWrite, after_read, after_write};
 /// call goes on in every case. Closed on purpose, as [`Progress`] is.
 pub enum Suspended {
     /// A read has found no input in its time.
-    Input(io::Error),
+    Input(straumr_base::IoCause),
     /// A write or a flush has found no room in its time.
-    Room(io::Error),
+    Room(straumr_base::IoCause),
     /// The stream put the call off. Go on in a later turn, see [`straumr_host::stream::deferred`].
-    Deferred(io::Error),
+    Deferred(straumr_base::IoCause),
     /// The stream ended a read for a reason of its own, see [`straumr_host::stream::recalled`].
-    Recalled(io::Error),
+    Recalled(straumr_base::IoCause),
     /// The stream told of lost output in place of waiting, see [`straumr_host::stream::news_of_loss`].
-    NewsOfLoss(io::Error),
+    NewsOfLoss(straumr_base::IoCause),
 }
 
 impl Suspended {
@@ -32,7 +32,7 @@ impl Suspended {
             | Self::Room(e)
             | Self::Deferred(e)
             | Self::Recalled(e)
-            | Self::NewsOfLoss(e) => e,
+            | Self::NewsOfLoss(e) => e.into_io(),
         }
     }
 }
@@ -160,7 +160,7 @@ impl<S> Plain<S> {
         loop {
             let error = match op(&mut self.0) {
                 Ok(n) => return Poll::Ready(Ok(n)),
-                Err(error) => error,
+                Err(error) => straumr_base::IoCause::from(error),
             };
             self.1 = Some(match after_read(&error) {
                 AfterRead::Interrupted => continue,
@@ -177,7 +177,7 @@ impl<S> Plain<S> {
         loop {
             let error = match op(&mut self.0) {
                 Ok(value) => return Poll::Ready(Ok(value)),
-                Err(error) => error,
+                Err(error) => straumr_base::IoCause::from(error),
             };
             self.1 = Some(match after_write(&error) {
                 AfterWrite::Interrupted => continue,

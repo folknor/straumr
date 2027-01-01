@@ -12,17 +12,17 @@ use straumr_base::Shown;
 /// that is known to quote nobody. The payload is there for who asks
 /// with `get_ref()`.
 #[derive(Clone)]
-pub struct IoCause(pub(crate) Arc<io::Error>);
+pub struct IoCause(straumr_base::Shared<io::Error>);
 
 impl From<io::Error> for IoCause {
     fn from(error: io::Error) -> Self {
-        Self(Arc::new(error))
+        Self(error.into())
     }
 }
 
 impl From<Arc<io::Error>> for IoCause {
     fn from(error: Arc<io::Error>) -> Self {
-        Self(error)
+        Self(straumr_base::Shared::new(error))
     }
 }
 

@@ -384,7 +384,7 @@ pub enum TlsSetupError {
     ManualSigner(straumr_tls::tls::ManualSigner),
     Config(straumr_tls::tls::ConfigError),
     Roots(straumr_pki::RootsError),
-    Worker(io::Error),
+    Worker(straumr_base::IoCause),
     Factory(straumr_base::Shared<io::Error>),
     Session(straumr_tls::tls::Error),
 }
@@ -446,7 +446,7 @@ impl TlsSetupError {
     fn roots(error: io::Error) -> Self {
         match error.downcast() {
             Ok(e) => Self::Roots(e),
-            Err(e) => Self::Worker(e),
+            Err(e) => Self::Worker(e.into()),
         }
     }
 }
@@ -476,7 +476,7 @@ impl fmt::Debug for TlsSetupError {
             Self::UnofferedProtocol => f.write_str("UnofferedProtocol"),
             Self::Worker(e) => f
                 .debug_tuple("Worker")
-                .field(&straumr_base::Shown::new(e))
+                .field(&straumr_base::Shown::new(&**e))
                 .finish(),
             Self::Factory(e) => f
                 .debug_tuple("Factory")
@@ -497,7 +497,7 @@ where
     straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Worker(e) => Some(e),
+            Self::Worker(e) => Some(&**e),
             Self::Factory(e) => Some(e.as_ref()),
             Self::EmptyRoots(e) => Some(e),
             Self::ManualSigner(e) => Some(e),
@@ -512,7 +512,7 @@ impl straumr_base::QuotesNobody for TlsSetupError {}
 impl From<TlsSetupError> for io::Error {
     fn from(e: TlsSetupError) -> Self {
         match e {
-            TlsSetupError::Worker(e) => e,
+            TlsSetupError::Worker(e) => e.into_io(),
             // The factory may have reported TLS of a different connection.
             e @ TlsSetupError::Factory(_) => Self::new(e.fault().io_kind(), e),
             TlsSetupError::Roots(e) => e.into(),

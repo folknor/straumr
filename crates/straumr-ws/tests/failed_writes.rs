@@ -259,7 +259,7 @@ fn connect(fault: Fault<'_>, input: Result<&'static [u8], Fault<'_>>) -> Vec<(Er
     told
 }
 
-fn io_error(error: Error) -> Arc<io::Error> {
+fn io_error(error: Error) -> straumr_base::Shared<io::Error> {
     match error {
         Error::Io(error) => error.source,
         other => panic!("{other:?}"),
