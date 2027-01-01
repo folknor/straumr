@@ -56,6 +56,10 @@ impl<I> Login<I> {
         Ok(Self { user, attempts })
     }
 
+    pub(crate) fn into_parts(self) -> (String, Vec<Credential<I>>) {
+        (self.user, self.attempts)
+    }
+
     pub fn user(&self) -> &str {
         &self.user
     }
@@ -105,6 +109,8 @@ pub trait LoginSigner: Send + Sync {
 }
 
 /// Scheme signature bytes without the outer SSH algorithm and string.
+/// P-384 returns the two positive SSH mpints r and s. RSA returns the
+/// PKCS#1 v1.5 signature octets with the selected SHA-2 digest.
 /// Verify against the request before sending.
 pub type Answer = Result<Zeroizing<Vec<u8>>, SignError>;
 
