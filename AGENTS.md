@@ -46,7 +46,7 @@ So do not be timid:
 
 | Path | Role |
 |---|---|
-| `crates/straumr-family-tests` | Unpublished cross-crate integration tests, and the doctests of the examples in `docs/` |
+| `crates/straumr-family-tests` | Unpublished cross-crate integration tests, doctests of the examples in `docs/` and the guide table generator |
 | `crates/straumr-crypto` | AEADs, digests, ECDH and ML-KEM, ECDSA, RSA and ML-DSA, deterministic generators, constant time and vector register wiping, keys and their DER |
 | `crates/straumr-pki` | X.509, names, certificate paths, issuer and signature policy, revocation and trust roots including the operating system |
 | `crates/straumr-tls` | TLS 1.2 + 1.3, streams and ureq connector |
@@ -64,7 +64,7 @@ So do not be timid:
 | `crates/straumr-test-base` | Unpublished host tools, scratch directories, test settings, shared PEM files, allocation probes, socket backpressure, hex and deterministic numbers |
 | `crates/straumr-test-compiler` | Unpublished compiler and target probes for the CPU tests of straumr-crypto |
 | `crates/straumr-test-events` | Unpublished observers for one thread or one process |
-| `crates/straumr-test-support` | Unpublished manual clock, test certificate dates, guide checks and isolated machine trust |
+| `crates/straumr-test-support` | Unpublished manual clock, test certificate dates and isolated machine trust |
 | `crates/straumr-test-wire` | Unpublished HTTP wire references, including optional content codings |
 | `crates/straumr-test-host` | Unpublished test helpers built on straumr-host, including socket peers and servers, HTTP heads, closed ports, thread roles and clocks that use the system timer |
 | `crates/straumr-test-http1` | Unpublished drivers of HTTP/1.1 connections and the reference parser that they are held to, for the tests of straumr-http-core and the fuzzers |
@@ -113,6 +113,11 @@ The dependency direction is one-way. `notes/` may cite `docs/` and
 `reference/`; nothing durable may cite `notes/` - not a code comment, not
 `docs/`, not `reference/`. A code comment must carry its full context, because
 it outlives the note.
+
+For tables marked `guide_tables`, edit the templates in
+`crates/straumr-family-tests/examples/guide_tables/`. Run
+`brokkr run --debug guide_tables` to regenerate them from the owning crates and
+`brokkr run --debug guide_tables -- --check` to check freshness without writing.
 
 Root-level convention files (`AGENTS.md`, `CLAUDE.md`, `README.md`, ...) stay
 at the root. In `notes/`, `docs/` and `reference/`, avoid citing source line

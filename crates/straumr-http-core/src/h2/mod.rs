@@ -30,6 +30,10 @@ mod tuning;
 
 pub use error::{ErrorCode, FrameError};
 pub use hpack::HpackError;
+pub use tuning::{
+    CONTROLS_PER_STREAM, LEAST_HEADER_BLOCK, LEAST_STREAMS, OUTGOING_SECTION, RESETS_PER_STREAM,
+    SPARE_CONTINUATIONS,
+};
 
 #[cfg(test)]
 mod tests {

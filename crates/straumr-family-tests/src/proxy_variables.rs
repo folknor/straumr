@@ -1,5 +1,5 @@
 //! One isolated environment per comparison. The target is the URL before any routing.
-pub(super) struct Row {
+pub struct Row {
     pub variables: &'static [(&'static str, &'static str)],
     pub target: &'static str,
     pub ours: &'static str,
@@ -26,7 +26,7 @@ const HTTP: &str = "http://example.com";
 const HTTPS: &str = "https://example.com";
 const DIRECT: &str = "direct";
 
-pub(super) const PORTABLE: &[Row] = &[
+pub const PORTABLE: &[Row] = &[
     row(&[("HTTP_PROXY", "")], HTTP, DIRECT, DIRECT),
     row(&[("HTTP_PROXY", ONE)], HTTPS, DIRECT, ONE),
     row(&[("HTTPS_PROXY", ONE)], HTTP, DIRECT, ONE),
@@ -140,7 +140,7 @@ const BOTH_SPELLINGS: &[Row] = &[
     ),
 ];
 
-pub(super) fn rows() -> impl Iterator<Item = &'static Row> {
+pub fn rows() -> impl Iterator<Item = &'static Row> {
     let rows = PORTABLE.iter();
     #[cfg(unix)]
     let rows = rows.chain(BOTH_SPELLINGS);

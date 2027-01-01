@@ -15,6 +15,7 @@ extern crate std;
 #[macro_use(vec, format)]
 extern crate std as test_macros;
 use straumr_pki::x509;
+pub mod limits;
 mod locks;
 pub mod signature_registry;
 mod version;

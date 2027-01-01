@@ -20,7 +20,7 @@ mod user_timeout;
 mod waiting;
 
 #[cfg(feature = "tcp")]
-pub use crate::tuning::DEFAULT_TCP_KEEPALIVE;
+pub use crate::tuning::{DEFAULT_TCP_KEEPALIVE, KEEPALIVE_MAX, USER_TIMEOUT_MAX};
 pub use drain::DrainBudget;
 #[cfg(feature = "tcp")]
 pub use keepalive::{Idle, Keepalive};

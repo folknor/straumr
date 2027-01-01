@@ -46,6 +46,26 @@ There are two exceptions to keep in mind:
   stays fixed. A successful accept or poll resets its own delay. Shutdown and
   earlier deadlines still take precedence over a poll pause.
 
+## Process limits
+
+<!-- guide_tables process -->
+
+| Resource | Limit | Scope |
+| --- | --- | --- |
+| Child reservations | 256 | Fixed across the process. |
+| Reaper reports | 256 | Queued independently of child reservations. The last reporter start failure and omission counts are kept separately. |
+| Reaper warning | 5 s | Time after a kill request with the child still unreaped. |
+| DNS lookups | 16 | Shared default. `DialOptions::dns` can select an independent pool. |
+| DNS waiters | 1,024 | Per pool. |
+| Configured root loads | 16 | Process-wide in dial. `TlsPolicy::lazy` can impose a further group limit. Direct PKI calls are outside these pools. |
+| Root waiters | 1,024 | Separately for each admission queue and each shared load. |
+| TLS workers | 1,024 | Async drivers share these threads between blocking verifier checks and signer descriptor waits until the handshake is woken. At capacity a check fails with `Error::VerifierUnavailable` and a signer wait with `Error::Worker`. |
+| Guaranteed TLS workers | 64 each | Neither purpose can take the other's share. At most 960 workers for checks and 960 for signer waits. |
+| Abandoned checks | 64 | At this threshold new checks fail with `Error::VerifierUnavailable`. |
+| Idle TLS workers | 32 | Retained for up to 5 s. |
+
+<!-- /guide_tables process -->
+
 ## Timeouts and limits by crate
 
 The tables have what a caller can set, with its default. What a crate goes by besides, such as
@@ -58,6 +78,8 @@ or `Client::try_tokio`). Set a timeout to `Timeout::Off` to turn it off.
 `connect_timeout`, `ping_interval`, `ping_timeout` and `IdlePool::timeout` are of the type
 `Timeout<NonZeroDuration>`, so none of them can be zero.
 
+<!-- guide_tables http -->
+
 | Setting | Default | What it counts |
 | --- | --- | --- |
 | `connect_timeout` | 10 s | Pool wait, DNS lookup, dial, TLS handshake, and proxy handshake (capped by `total_timeout` and any caller `Cutoff`). |
@@ -69,6 +91,8 @@ or `Client::try_tokio`). Set a timeout to `Timeout::Off` to turn it off.
 | `idle_pool` (`IdlePool::timeout`) | 60 s | How long an idle connection may stay in the pool. `Timeout::Off` removes this time limit. Pool limits still apply. A connection over `IdlePool::max_per_host` has at most 1 s to find room or be used again. Setting `idle_pool` to `None` disables reuse. |
 | `dial.keepalive` | 60 s | OS TCP keepalive idle time (not on `Config::clock`). `Timeout::Off` keeps the OS default. Finite settings fail as unsupported on OpenBSD, Haiku and Vita. Elsewhere the idle time is rounded up to a positive whole second (Windows: millisecond) and capped at 32,767 s, the most that Linux takes. Windows also sets a one-second probe interval. A failed idle setter can leave probes enabled. |
 | `dial.attempt_delay` | 250 ms | Delay before starting the next concurrent attempt at another address of the origin or, through `HttpConnector`, of a proxy. With `Timeout::Off` the next attempt waits for a failure. |
+
+<!-- /guide_tables http -->
 
 While the body reader has buffered bytes to take, the idle limit does not
 end the exchange. The total limit still applies. On HTTP/2, bytes of an
@@ -102,6 +126,8 @@ For `Limits`, supply `ByteCount(usize)` for lines, sections and the `for_head` p
 informational responses and `BodyLimit(u64)` for the body. The getters return the same
 units. The HTTP/2 decoded list size includes a charge for every field and has its own setting.
 
+<!-- guide_tables messages -->
+
 | Limit | Default | What determines it |
 | --- | --- | --- |
 | `Limits::try_with_max_start_line` | 8 KiB | The setting. |
@@ -117,6 +143,8 @@ units. The HTTP/2 decoded list size includes a charge for every field and has it
 | `Limits::with_max_interim` | 16 | The setting, for one request. |
 | `Limits::with_max_body` | 1 MiB | HTTP/1.1 bodies and HTTP/2 request bodies, including requests without a declared length. |
 
+<!-- /guide_tables messages -->
+
 Lowering only `max_head_bytes` leaves the separate settings unchanged. Until explicitly
 set, the chunk line follows a lower `max_start_line`, trailer fields follow a lower
 `max_headers`, and trailer bytes, chunk extension bytes and interim bytes follow a lower
@@ -125,6 +153,8 @@ set, the chunk line follows a lower `max_start_line`, trailer fields follow a lo
 The shared settings of `h2::conn::Config` apply to `ServerConfig` and `ClientConfig`.
 `web::Http2` in `straumr-server` has setters of the same names for most of them. [Security](security.md#http2-negotiation-and-limits) says what each
 is for, and what the client and the servers use in place of these defaults.
+
+<!-- guide_tables h2 -->
 
 | HTTP/2 setting | Default | What determines it |
 | --- | --- | --- |
@@ -135,14 +165,16 @@ is for, and what the client and the servers use in place of these defaults.
 | `Config::try_max_frame_size` | 16 KiB | The setting. |
 | `Config::try_header_table_size` | 4 KiB | The setting. |
 | `Config::try_encoder_table_size` | 4 KiB | The setting. |
-| `Config::try_max_header_list_size` | 39424 B | Until it is set, as much as the request limits need. |
+| `Config::try_max_header_list_size` | 39,424 B | Until it is set, as much as the request limits need. |
 | `Config::try_max_header_block` | 64 KiB | Until it is set, 64 KiB, or the header list size if that is more. |
 | `Config::max_continuations` | 36 | Until it is set, 32 and one more for each full 16 KiB of the header block. |
 | `ClientConfig::max_interim` | 16 | The setting. It does not follow the request limits. |
-| `Config::reset_budget` | 200, 4 for each response | Until it is set, two for each concurrent stream, as if there were at least 100. |
-| `Config::control_budget` | 1000, 10 for each piece of work | Until it is set, ten for each concurrent stream, as if there were at least 100. |
+| `Config::reset_budget` | 200, 4 for each response | Until it is set, 2 for each concurrent stream, as if there were at least 100. |
+| `Config::control_budget` | 1000, 10 for each piece of work | Until it is set, 10 for each concurrent stream, as if there were at least 100. |
 | `Config::try_max_unread_answers` | 1000 | As the control budget. |
 | `Config::try_max_output` | 256 KiB | The setting. Body data has to fit. A field section, of up to 256 KiB decoded, may begin below it and go over it. |
+
+<!-- /guide_tables h2 -->
 
 ### `straumr-server`
 
@@ -161,6 +193,8 @@ or single connection driver that fails for that reason returns an `io::Error` of
 kind `InvalidInput`, with the reason available through `InvalidSetting::of(&error)`.
 An incompatible ALPN list gives `tls::AcceptorError::Setting`, which preserves the
 same payload on conversion to `io::Error`.
+
+<!-- guide_tables server -->
 
 | Setting | Default | What it counts |
 | --- | --- | --- |
@@ -188,6 +222,8 @@ same payload on conversion to `io::Error`.
 | `web::runtime::Server::worker_idle_timeout` | 10 s | How long to keep an idle worker for synchronous work. |
 | `web::Threads::new` | 10 s (`Threads::default`, and `Threads::shared` of the process) | The same for work that no server drives. |
 
+<!-- /guide_tables server -->
+
 Without a configured monotonic clock the Tokio server needs a running runtime with timers.
 If that clock is unavailable, the listener returns an I/O error with `straumr_host::TokioUnavailable`
 and `web::runtime::serve_connection` reports an internal failure during setup. Tokio can panic
@@ -204,6 +240,8 @@ the idle time cannot be set.
 These intervals control how often the server checks or retries something.
 `Duration::MAX` does not turn off the checks.
 
+<!-- guide_tables retries -->
+
 | Interval | Default | What it controls |
 | --- | --- | --- |
 | `TransportConfig::read_slice` | 100 ms | Interval at which a blocking read looks for what cannot end its wait (capped at one day): a stop of your own on a connection that you drive yourself, the calls of a stream that was taken over, and a clock that does not keep the system's time. |
@@ -213,12 +251,16 @@ These intervals control how often the server checks or retries something.
 | `blocking::Disconnect::poll_interval` | 5 ms | With `Monitoring::Disconnect`, how long a waiting handler leaves its client alone after something has come from it that is not its end, or while TLS has something for it that finds no room, and how often it looks for that end if the system has no descriptor left to wait for the client with. A failed wake descriptor or poll also triggers sampling. `ServerStats::sampled_waits` counts these waits. `HandlerSampling` tells of the first of a streak, and `Recovered` from `Streak::HandlerWait` that a later wait had its descriptor again. Otherwise the end wakes it at once. |
 | `web::blocking::Server::poll_retry` | 25 ms | First pause after a failed poll. Deferred dispatch and checks of connections the poller cannot watch keep the fixed interval. |
 
+<!-- /guide_tables retries -->
+
 A stop of a blocking server ends the reads of its connections that wait for a request at once, or on Windows within a tenth of a second,
 and an abort or the end of the drain time does the same with a handler in `blocking::Context::wait`. A read that has to look for a stop hears of it only at the next
 `read_slice`. Neither bounds how long a stop takes: work of the application cannot be interrupted, and other waits have
 their own steps.
 
 These are the sizes and counts.
+
+<!-- guide_tables resources -->
 
 | Limit | Default | What it bounds |
 | --- | --- | --- |
@@ -228,7 +270,7 @@ These are the sizes and counts.
 | `ExchangeConfig::limits` | `Limits::new()`; without a limit on the body in `ExchangeConfig::streaming`, used by `web::Config` | One message, see [`straumr-http-core`](#straumr-http-core). |
 | `blocking::Config::collection_limit` | 1 MiB | The body that is collected for a callback. It does not follow `ExchangeConfig::limits`. |
 | `web::Config::idle_buffer_bytes` | 1 KiB | What each buffer of a connection may keep between two requests. A larger one is released as soon as the connection has to wait for the next. |
-| `web::Config::http2` | on | HTTP/2, with the limits of `web::Http2`. The setting exists with the feature `h2` alone. |
+| `web::Config::http2` | on | HTTP/2, with the limits of `web::Http2`. The setting requires the `straumr-server/h2` feature. |
 | `web::blocking::Server::session_output` | 32 MiB | Output that a parked session can leave to the server. |
 | `web::App::max_workers` | 256 | Synchronous handlers, layers and body sources that run on other threads at once, for one app on all its servers. |
 | `web::Workers::new` | 256 (what a reply gets that no app has yet) | The same for the bodies of replies that share it. |
@@ -238,6 +280,8 @@ These are the sizes and counts.
 | `web::multipart::Limits::total` | 52 MiB | The whole form as it is sent. The `BodyLimit` of the route holds as well. |
 | `web::Compression::min_length` | 256 B | When the client accepts identity, shorter bodies of known length stay plain, as do buffered bodies up to 16 KiB that do not shrink. If identity is excluded, neither check prevents compression. |
 | `stub::DEFAULT_RETAINED_CALLS` | 64 | Calls that a stub keeps to be looked at. |
+
+<!-- /guide_tables resources -->
 
 ### `straumr-tls`
 
@@ -255,16 +299,22 @@ that they make or accept, under the timeouts above and below.
 
 These can be set, in `ClientConfigBuilder`, `ServerConfigBuilder`, `ClientAuth` and `OcspCheckOptions`:
 
+<!-- guide_tables tls -->
+
 | Setting | Default | What it bounds |
 | --- | --- | --- |
 | `record_size_limit` | not sent | The records that the peer may send, by `RecordSizeLimit`. |
 | `ClientConfigBuilder::max_certificate_message`, `ClientAuth::max_certificate_message` | 128 KiB | The Certificate message of a server or of a client, with the whole chain and what is stapled to it. From 1 KiB to 512 KiB. A longer one is `TlsLimit::CertificateMessage`, and the peer hears `certificate_unknown`. |
-| `OcspCheckOptions::with_max_age` | 24 hours (`OcspCheckOptions::DEFAULT_MAX_AGE`) | Age of an OCSP response that names no `nextUpdate`, when you check it yourself. A handshake always goes by the default. |
+| `OcspCheckOptions::with_max_age` | 1 day (`OcspCheckOptions::DEFAULT_MAX_AGE`) | Age of an OCSP response that names no `nextUpdate`, when you check it yourself. A handshake always goes by the default. |
+
+<!-- /guide_tables tls -->
 
 No setting changes the other bounds of the engines and drivers. A connection that reaches one has failed
 with `Error::Limit`, whose `TlsLimit` names it, unless the table says otherwise.
 [HANDSHAKE.md](../crates/straumr-tls/HANDSHAKE.md#limits) has more on them, and
 [TLS trust](tls-trust.md#path-limits-and-search-budgets) has those on certificates.
+
+<!-- guide_tables bounds -->
 
 | Bound | Value | What it bounds |
 | --- | --- | --- |
@@ -274,19 +324,20 @@ with `Error::Limit`, whose `TlsLimit` names it, unless the table says otherwise.
 | Retry cookie | 8 KiB | The cookie of a HelloRetryRequest. |
 | Extensions | 64 | Extensions in one list. |
 | Quiet bytes | 1 MiB | Bytes in a row from the peer that bring the driver no application data. |
-| Quiet messages | 1024 | Messages in a row without application data. |
+| Quiet messages | 1,024 | Messages in a row without application data. |
 | Empty records | 32 | A nonempty application record or a handshake fragment resets this count. Only nonempty application data resets the quiet-message count. |
 | Key updates | 64 | Key updates of the peer in a row. |
 | Unread plaintext | 4 MiB | Received data that nobody has taken from the `Connection`. |
 | Pending output | 4 MiB | Sealed bytes after `Connection::send` adds to a nonempty queue. On `Error::OutputBufferFull` nothing was accepted. Drain and retry the whole write. An empty queue accepts one larger write. This limit does not apply to handshake output. |
 | Input during a signature | 512 KiB | After so much a driver that waits for a signer reads no more until it is done. No error. |
-| Signer polling | 50 µs to 10 ms | Without a descriptor the driver waits 50 µs before asking again. Each pause grows by 1/8 up to 10 ms. |
+| Signer polling | 50 µs to 10 ms | Without a descriptor the driver waits before asking again. Each pause grows by 1/8 up to the stated maximum. |
 | Skipped early data | 32 KiB | Early data that a server has declined. |
-| TLS workers | 1024 | On async drivers, in the whole process: threads for checks by verifiers that block, and for waits for the descriptor of a signer, each until the handshake is woken. At most 32 idle workers stay for up to five seconds. At capacity a check fails at once with `Error::VerifierUnavailable`, and a signer wait with `Error::Worker`. |
-| Guaranteed workers | 64 | So many TLS workers are kept for checks, and as many for signer waits. The rest is for whichever needs them first. |
-| Abandoned checks | 64 | With so many of these for handshakes that were given up no other begins. More is refused with `Error::VerifierUnavailable`. |
+
+<!-- /guide_tables bounds -->
 
 ### `straumr-ws`
+
+<!-- guide_tables ws -->
 
 | Setting | Default | What it counts |
 | --- | --- | --- |
@@ -301,6 +352,8 @@ with `Error::Limit`, whose `TlsLimit` names it, unless the table says otherwise.
 | `ConnectionOptions::with_write_timeout` | off | Output, or a flush, for which the stream has no room and has taken nothing meanwhile: `WsError::WriteTimeout`, and nothing more is sent. It covers the Pongs and Pings that a receive writes. Over TLS it can last up to twice as long. |
 | `Keepalive::with_message_timeout` | 60 s (`Keepalive::DEFAULT_MESSAGE_TIMEOUT`) | Time a data message, frame header, or control frame may remain incomplete (`WsError::MessageTimeout`, queues Close 1008). Raise it along with `Limits::with_max_message`. |
 
+<!-- /guide_tables ws -->
+
 The engine measures time in nanoseconds from a fixed origin per connection.
 Samples and finite deadlines saturate at `Moment::MAX` (about 584 years).
 Keepalive Pings still carry elapsed whole milliseconds.
@@ -311,6 +364,8 @@ The WebSocket `Limits` setters use bytes. Pass the result to `ConnectionOptions:
 `with_keepalive` and `with_write_timeout`, and the options to `with_connection` of `AcceptPolicy` or
 `ClientOptions`. `Connection::set_limits` changes them later.
 
+<!-- guide_tables frames -->
+
 | Setter | Default | Controls |
 |---|---:|---|
 | `try_with_max_frame` | 16 MiB | Incoming frame payload |
@@ -320,15 +375,15 @@ The WebSocket `Limits` setters use bytes. Pass the result to `ConnectionOptions:
 | `try_with_input_buffer` | 64 KiB | Input buffer (256 B to 1 MiB) |
 | `with_retain` | 64 KiB | Capacity that the input, reassembly and output buffers each keep after use |
 | `with_send_ahead` | 64 KiB | Tokio queued message allowance |
+| `ConnectionOptions::with_close_search` | 1 MiB | Input searched for Close after the close timeout, charged at least 1 KiB per read |
+| `ServerOpening::try_new` | 16 KiB | Request head received |
+| `ClientOptions::try_with_max_request_head` | 16 KiB | Request head sent |
+| `ClientOptions::try_with_max_response_head` | 64 KiB | Response head including informational responses |
 
-Past the close timeout the peer's Close is still looked for in 1 MiB of input
-(`ConnectionOptions::with_close_search`), charged at least 1 KiB per read.
+<!-- /guide_tables frames -->
 
-The HTTP heads of the opening have budgets of their own, from 256 B to 16 MiB. A server reads a
-request of 16 KiB (`ServerOpening::try_new`, and `accept_until` takes one), and so much does a client send
-(`ClientOptions::try_with_max_request_head`). For the answer a client has 64 KiB, with all
-informational responses in front of it (`ClientOptions::try_with_max_response_head`). A larger
-one is rejected with `ResponseRejected::HeadTooLarge` whatever its status, also a refusal that
+The HTTP heads of the opening have budgets of their own, from 256 B to 16 MiB. A response
+over the client limit is rejected with `ResponseRejected::HeadTooLarge` whatever its status, also a refusal that
 would be `Error::Refused` otherwise. A parsed head of an HTTP server or client, as for
 `AcceptPolicy::upgrade`, has only the limits of whoever read it. One that is put together from
 single fields (`ServerHandshake::from_request`, `ClientHandshake::verify`) may have a start line of
@@ -384,12 +439,14 @@ are unavailable. This includes `WebSocket::from_upgraded`.
 
 ### `straumr-proxy`
 
+<!-- guide_tables proxy -->
+
 | Setting | Default | What it counts |
 | --- | --- | --- |
 | `ProxyConnector::with_timeout` | 9 s | Whole connection attempt from route lookup to open stream, without what the request waits in the pool of an HTTP client between the two. The wait for the login of a forwarded request has as much for itself. Bounded by any shorter HTTP/caller deadline. Each route gets an equal share of the time left among routes yet to start. If the network is silent when that share expires, [the next route can start beside it](proxy-discovery.md#failover-between-routes). A local wait or a proxy that has answered keeps the remaining time. With no deadline, silence alone never starts another route. Default is 1 s under `straumr-http`'s 10 s `connect_timeout` so proxy timeouts report themselves first. |
 | `ProxyConnector::with_down_ttl` | 300 s | How long a proxy that did not answer goes behind the other proxies of its group, for all targets or for one. [Proxy discovery](proxy-discovery.md#failover-between-routes) says when, and that it is still asked if another one refuses. |
 | `ProxyConnector::with_login_backoff` | 64 s | Maximum wait after password attempts that received no clear verdict. |
-| `ProxyConnector::with_limits` | 16384 bytes per head, 131072 bytes total, 6 requests | `Limits` for a [tunnel handshake](proxy-discovery.md#tunnels-http-forwarding-and-failover). Total reads include reconnections. Head and request counts apply to CONNECT, including the initial request. |
+| `ProxyConnector::with_limits` | 16 KiB per head, 128 KiB total, 6 requests | `Limits` for a [tunnel handshake](proxy-discovery.md#tunnels-http-forwarding-and-failover). Total reads include reconnections. Head and request counts apply to CONNECT, including the initial request. |
 | `ProxyConnector::with_socks_addresses` | 4 | Origin addresses actually tried with local DNS and SOCKS 5. A skipped family costs no attempts. |
 | `ProxyConnector::with_keepalive` | 60 s | OS TCP keepalive idle time (overridden by `straumr-http`'s `dial.keepalive` when used through `HttpConnector`). |
 | `ResolverBuilder::lookup_timeout` | 3 s | Time allowed for system proxy settings reads and PAC lookups, including script fetching and evaluation. |
@@ -397,6 +454,8 @@ are unavailable. This includes `WebSocket::from_upgraded`.
 | `ResolverBuilder::settings_failure_ttl` | 30 s | How long a failed system-settings read is cached. A read that failed for want of a reader, a thread or a process is tried again at once. |
 | `PacScriptTuning` (`straumr-proxy/pac` feature) | `dns_timeout` 2 s, `dns_ttl` 30 s, `quarantine` 30 s | Name lookups and the quarantine of one script on the portable PAC engine, for a `PacScript` and as `PacTuning::script`; any field may be `Timeout::Off`. |
 | `PacTuning` (`straumr-proxy/pac` feature) | `script_ttl` 300 s, `failure_ttl` 30 s | How long a resolver keeps a script on that engine, and a failure to load one; both may be `Timeout::Off`. |
+
+<!-- /guide_tables proxy -->
 
 ### `straumr-sftp`
 
@@ -418,6 +477,8 @@ Pass `Timeout::Off` to remove it.
 
 ### HTTP client defaults
 
+<!-- guide_tables client -->
+
 | Setting | Default |
 | --- | --- |
 | `limits` | `ClientLimits::default()` |
@@ -431,7 +492,7 @@ Pass `Timeout::Off` to remove it.
 | `dial` | `DialOptions::default()` |
 | `ping_interval` | 30 s |
 | `ping_timeout` | 10 s |
-| `idle_pool` | 60 s, up to 8 idle connections per host |
+| `idle_pool` | 60 s for up to 8 idle connections per host |
 | `max_connections_per_host` | 64 across the 256 total connections allowed by default |
 | `addresses` | empty |
 | `connector` | direct |
@@ -450,9 +511,9 @@ Pass `Timeout::Off` to remove it.
 | `limits.response_fields` | 100 |
 | `limits.interim` | 16 |
 | `limits.h2_response_header_list_size` | 64 KiB |
-| `limits.h1_read_ahead` | 65,535 bytes |
+| `limits.h1_read_ahead` | 65,535 B |
 | `limits.h2_streams` | 32 |
-| `limits.h2_stream_window` | 65,535 bytes |
+| `limits.h2_stream_window` | 65,535 B |
 | `limits.h2_connection_window` | 8 MiB |
 | `limits.buffered_body` | 32 MiB |
 | `limits.connections` | 256 total, with 64 per host by default |
@@ -461,6 +522,8 @@ Pass `Timeout::Off` to remove it.
 | `dial.dns` | the 16 that are shared |
 | `dial.attempt_delay` | 250 ms |
 | `dial.keepalive` | 60 s |
+
+<!-- /guide_tables client -->
 
 ## Deadlines and clocks
 

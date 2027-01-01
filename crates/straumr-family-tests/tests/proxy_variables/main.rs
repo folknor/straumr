@@ -13,7 +13,7 @@ use straumr_tls::{
 };
 use ureq::http::Uri;
 
-mod cases;
+use straumr_family_tests::proxy_variables as cases;
 
 fn run_again(case: child::Case<'_>, variables: &[(&str, &str)]) {
     let mut command = case.command();

@@ -69,7 +69,7 @@ pub(crate) const DRAIN_BYTES: usize = 1024 * 1024;
 pub(crate) const READS: usize = 16;
 /// Apply the Linux ceiling on all platforms.
 #[cfg(feature = "tcp")]
-pub(crate) const KEEPALIVE_MAX: Duration = Duration::from_secs(32_767);
+pub const KEEPALIVE_MAX: Duration = Duration::from_secs(32_767);
 /// What the system counts the idle time in.
 #[cfg(feature = "tcp")]
 pub(crate) const KEEPALIVE_TICK: Duration = if cfg!(windows) {
@@ -79,7 +79,7 @@ pub(crate) const KEEPALIVE_TICK: Duration = if cfg!(windows) {
 };
 /// The kernel has a signed number of milliseconds for `TCP_USER_TIMEOUT`.
 #[cfg(feature = "tcp")]
-pub(crate) const USER_TIMEOUT_MAX: Duration = Duration::from_millis(i32::MAX as u64);
+pub const USER_TIMEOUT_MAX: Duration = Duration::from_millis(i32::MAX as u64);
 #[cfg(feature = "tcp")]
 pub(crate) const USER_TIMEOUT_TICK: Duration = Duration::from_millis(1);
 #[cfg(all(windows, feature = "tcp"))]

@@ -72,6 +72,10 @@ pub use crate::streaming::{
     Trailers, Upgraded, Values, Workers, field, sse,
 };
 use crate::streaming::{Task, body};
+pub use crate::tuning::DEFAULT_WORKER_IDLE_TIMEOUT;
+#[cfg(feature = "compression")]
+pub use crate::tuning::EAGER_COMPRESSION;
+pub use crate::tuning::streaming::{DEFAULT_MAX_WORKERS, SHARED_WORKERS};
 pub use app::{App, Next, RewriteError};
 pub use build::RequestBuilder;
 pub use params::{Params, RawPath};

@@ -373,7 +373,7 @@ mod blocking;
 #[cfg(any(feature = "tokio", feature = "futures-io"))]
 mod crew;
 mod drive;
-mod limits;
+pub(crate) mod limits;
 #[cfg(any(feature = "tokio", feature = "futures-io"))]
 pub use crew::{TlsWorkerFault, VerifierLimit, VerifierStats};
 #[cfg(any(feature = "tokio", feature = "futures-io"))]

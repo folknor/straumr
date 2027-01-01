@@ -49,7 +49,7 @@ pub(crate) const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 
 // Shared default for callback and web servers and for `Threads`.
 
-pub(crate) const DEFAULT_WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+pub const DEFAULT_WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 
 // Those of `blocking::Config`.
 
@@ -156,9 +156,9 @@ pub(crate) mod streaming {
     pub(crate) use super::DEFAULT_WORKER_IDLE_TIMEOUT;
     pub(crate) const DEFAULT_POLL_RETRY: Duration = Duration::from_millis(25);
     /// For the synchronous work of an app.
-    pub(crate) const DEFAULT_MAX_WORKERS: usize = 256;
+    pub const DEFAULT_MAX_WORKERS: usize = 256;
     /// For the bodies of replies that belong to no app and were given no workers.
-    pub(crate) const SHARED_WORKERS: usize = 256;
+    pub const SHARED_WORKERS: usize = 256;
     /// As much as a WebSocket queues for its peer by default.
     pub(crate) const DEFAULT_SESSION_OUTPUT: usize = 32 << 20;
 
@@ -271,7 +271,7 @@ pub(crate) mod application {
 pub(crate) const COPY_REPLY: usize = 16 * 1024;
 /// Bound eager work even for HEAD. Larger bodies stream without a size comparison.
 #[cfg(feature = "compression")]
-pub(crate) const EAGER_COMPRESSION: usize = 16 * 1024;
+pub const EAGER_COMPRESSION: usize = 16 * 1024;
 
 #[cfg(feature = "tls")]
 pub(crate) mod certificate {

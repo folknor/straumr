@@ -1,5 +1,6 @@
 //! Shared contracts for the process peers and integration tests.
 
+pub mod proxy_variables;
 pub mod sftp_contract;
 
 /// The examples of the guides compile, and run unless they say `no_run`. The `workspace` script

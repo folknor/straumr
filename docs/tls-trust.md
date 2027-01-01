@@ -524,10 +524,14 @@ A path that Windows or macOS has chosen is held to the limits on the peer pool a
 certificates in it that the peer did not send. Encrypted private keys have limits of their own,
 `Pbes2Limits` in `straumr-crypto`.
 
+<!-- guide_tables pbes2 -->
+
 | PBES2 profile | PBKDF2 iterations | Salt bytes | Ciphers |
 |---|---|---|---|
 | Default reader | 1,000-10,000,000 | 8-1,024 | AES-256-GCM and AES-256-CBC |
 | Writer | 10,000-10,000,000 | 8-1,024 | AES-256-GCM and AES-256-CBC |
+
+<!-- /guide_tables pbes2 -->
 
 The writer defaults to HMAC-SHA-256, 600,000 iterations, a 16-byte salt and
 AES-256-GCM. Both profiles also support HMAC-SHA-512. CBC provides no

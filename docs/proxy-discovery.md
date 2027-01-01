@@ -321,6 +321,8 @@ The table has what each reader makes of some environments in which no other prox
 settings then if none of the three proxy variables is set, and so does `ureq` on Windows if it was
 built with `win-system-proxy`.
 
+<!-- guide_tables variables -->
+
 | Variables | Target | `straumr-proxy` | `ureq` |
 | --- | --- | --- | --- |
 | `HTTP_PROXY=` | `http://example.com` | direct | direct |
@@ -344,6 +346,8 @@ built with `win-system-proxy`.
 | `ALL_PROXY=http://one.test:8080`, `NO_PROXY=other.test example.com` | `https://example.com` | direct | `http://one.test:8080` |
 | `ALL_PROXY=http://one.test:8080`, `NO_PROXY=other.test` | `https://example.com` | `http://one.test:8080` | `http://one.test:8080` |
 | `ALL_PROXY=socks://one.test:1080` | `https://example.com` | `socks4://one.test:1080` | `socks5://one.test:1080` |
+
+<!-- /guide_tables variables -->
 
 ## Proxy URLs, schemes, and percent-encoding
 

@@ -3,7 +3,6 @@
 
 mod clock;
 mod dates;
-pub mod guide;
 mod machine;
 pub use clock::{HandClock, Mover, Readings, SleepMark, Wait};
 pub use dates::{EXPIRED, FIXTURE, UnixValidity, VALID_FROM, VALID_UNTIL, recent_validity};

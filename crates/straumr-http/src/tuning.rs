@@ -1,4 +1,9 @@
 //! Driver budgets grouped by the component that spends them.
+impl crate::IdlePool {
+    /// Grace period for an idle connection beyond the per-host limit.
+    pub const EXCESS_TIME: std::time::Duration = crate::tuning::pool::EXCESS_TIME;
+}
+
 pub(crate) mod pool {
     /// How long an idle connection beyond [`IdlePool::max_per_host`](crate::IdlePool::max_per_host)
     /// is there for the next burst of requests. Without this each burst dials for all but those few,

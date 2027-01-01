@@ -19,17 +19,17 @@ pub(crate) const STREAMS: u32 = 100;
 pub(crate) const STREAM_WINDOW: u32 = 256 * 1024;
 pub(crate) const CONNECTION_WINDOW: u32 = 1024 * 1024;
 /// A field block may take this much, or as much as the field list if that is more.
-pub(crate) const LEAST_HEADER_BLOCK: u32 = 64 * 1024;
+pub const LEAST_HEADER_BLOCK: u32 = 64 * 1024;
 /// The `CONTINUATION` frames of a block beside those that its size needs.
-pub(crate) const SPARE_CONTINUATIONS: u32 = 32;
+pub const SPARE_CONTINUATIONS: u32 = 32;
 /// Default high-water mark for queued HTTP/2 output.
 pub(crate) const OUTPUT: u32 = 256 * 1024;
 /// Decoded bytes in one atomic outgoing HTTP/2 field section.
-pub(crate) const OUTGOING_SECTION: usize = 256 * 1024;
+pub const OUTGOING_SECTION: usize = 256 * 1024;
 /// The three budgets below are for each concurrent stream, as if there were at least so many.
-pub(crate) const LEAST_STREAMS: u32 = 100;
-pub(crate) const RESETS_PER_STREAM: u32 = 2;
-pub(crate) const CONTROLS_PER_STREAM: u32 = 10;
+pub const LEAST_STREAMS: u32 = 100;
+pub const RESETS_PER_STREAM: u32 = 2;
+pub const CONTROLS_PER_STREAM: u32 = 10;
 pub(crate) const UNREAD_PER_STREAM: u32 = 10;
 /// The resets that a completed response pays for.
 pub(crate) const RESETS_PER_RESPONSE: u32 = 4;
