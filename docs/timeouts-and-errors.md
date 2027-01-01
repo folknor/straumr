@@ -808,7 +808,10 @@ On a blocking stream, a write, flush, or close can be repeated only after
 `WouldBlock`; a read can be repeated after `WouldBlock` or `TimedOut`, except that
 on Unix a `TimedOut` with a code of the system is a dead connection. Any
 other error ends that direction, except those with a mark of ours: a call that was put off
-can be made again later, and so can a read that was given up to tell of lost output.
+can be made again later, and so can a read that was given up to tell of lost output, or
+that a server ended early because it stops. `TimedSocket`, the stream of a `Reply::takeover`, that of
+`tls::Acceptor::accept` and the one that `blocking::dial` returns say `WouldBlock` of their own
+timeouts, for a read too. A blocking `TlsStream` passes on what its transport says of a read.
 `straumr_host::after_read` and `straumr_host::after_write` decide all of this for a given error. Whenever a timeout ends a stream (for example,
 an OS-reported timeout on a dead connection, a polled stream returning
 `TimedOut`, or a write timeout on `TlsStream`), `straumr_host::over` wraps it as

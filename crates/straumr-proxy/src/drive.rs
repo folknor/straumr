@@ -144,6 +144,8 @@ fn advance<E: From<Error>>(
 }
 
 struct Plain<S>(S, Option<Suspended>);
+/// Both repeat an interrupted call without a count. It can be a wait that a signal has cut short, which
+/// nobody can tell from here, and the stream keeps the time. See [`drive`].
 impl<S> Plain<S> {
     fn receive(&mut self, mut op: impl FnMut(&mut S) -> io::Result<usize>) -> Poll<Result<usize>> {
         loop {

@@ -68,8 +68,8 @@ pub use verdict::{
 };
 #[cfg(feature = "stream")]
 pub use waits::{
-    Bound, BoundedIo, Budget, Cut, Exchanged, Operation, Opportunity, Step, TransportTimeout,
-    TransportWaits, Until, Watch, Way, WritePolicy, exchange, without_waiting,
+    Attempt, Attempts, Bound, BoundedIo, Budget, Cut, Exchanged, Operation, Pacing, Step,
+    TransportTimeout, TransportWaits, Until, Watch, Way, WritePolicy, exchange, without_waiting,
 };
 
 /// How often a wait that nothing may wake looks for a reason to end. Sibling crates depend on it.

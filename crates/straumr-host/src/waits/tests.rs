@@ -75,7 +75,7 @@ fn own(waits: &TransportWaits, end: Deadline) -> Until {
     )
 }
 /// A clock that says what the function does.
-fn start_time() -> Reading {
+pub(super) fn start_time() -> Reading {
     TimeSource::new(())
         .base()
         .reading(std::time::Instant::now())
@@ -93,14 +93,17 @@ impl<F: Fn() -> Reading + Send + Sync> Clock for Asked<F> {
         unreachable!("nobody waits for it")
     }
 }
-fn asked(start: Reading, now: impl Fn() -> Reading + Send + Sync + 'static) -> Arc<dyn Clock> {
+pub(super) fn asked(
+    start: Reading,
+    now: impl Fn() -> Reading + Send + Sync + 'static,
+) -> Arc<dyn Clock> {
     Arc::new(Asked(now, start.base()))
 }
 /// A clock that is set.
 fn other(now: impl Fn() -> Reading + Send + Sync + 'static) -> Arc<dyn Clock> {
     Arc::new(Asked(now, TimeSource::new(()).base()))
 }
-fn hand(now: Reading) -> (Arc<Mutex<Reading>>, Arc<dyn Clock>) {
+pub(super) fn hand(now: Reading) -> (Arc<Mutex<Reading>>, Arc<dyn Clock>) {
     let hand = Arc::new(Mutex::new(now));
     let time = Arc::clone(&hand);
     (hand, asked(now, move || *time.lock().unwrap()))
@@ -285,7 +288,7 @@ fn only_readiness_that_leads_nowhere_twice_costs_a_pause() {
 }
 
 /// A transport that waits in short steps is not paused, and after a pause there is a step before
-/// the next wait.
+/// the next wait. Nor is one that has waited while its own clock stood still.
 #[test]
 fn an_exchange_pauses_for_a_lie_alone_and_looks_again_after_it() {
     #[derive(Default)]
@@ -307,10 +310,19 @@ fn an_exchange_pauses_for_a_lie_alone_and_looks_again_after_it() {
         }
     }
     let start = start_time();
-    for (ready, log) in [(false, "swswswsw"), (true, "swswspsw")] {
+    for (ready, took, log) in [
+        (false, Duration::ZERO, "swswswsw"),
+        (true, Duration::ZERO, "swswspsw"),
+        (true, PACE, "swswswsw"),
+    ] {
+        let real = Cell::new(start);
+        let measure = || {
+            real.set(real.get() + took);
+            real.get()
+        };
         let (waits, seen) = (TransportWaits::default(), Rc::new(Seen::default()));
         seen.ready.set(ready);
-        let ended = exchange(&waits.no_room(), |_| {
+        let ended = exchange::exchange_measured(&waits.no_room(), measure, |_| {
             if seen.log.borrow().len() == log.len() {
                 return Step::Done(());
             }
@@ -537,7 +549,7 @@ fn a_deadline_that_a_call_was_given_holds_in_every_bound() {
         ..bounded(start, &clock, true, true)
     };
     let set = |end: u32| waits.until(Way::Write, Deadline::At(at(end)), &clock);
-    let given = |end: u32| waits.until_given(Way::Write, Deadline::At(at(end)), &clock);
+    let given = |end: u32| waits.until_by(Way::Write, Own::given(Deadline::At(at(end))), &clock);
     let soft = || bounded(at(30), &clock, true, true);
     for bound in [&never as &dyn Fn() -> Bound, &soft] {
         let until = Operation::default()
@@ -1026,7 +1038,7 @@ fn opportunity_rejects_a_deadline_from_another_timeline() {
         .base()
         .reading(std::time::Instant::now());
     assert_eq!(
-        crate::Opportunity::at(now, Deadline::At(other), Deadline::Never, false),
+        Opportunity::at(now, Deadline::At(other), Deadline::Never, false),
         None
     );
 }

@@ -6,18 +6,12 @@
 //! same call goes on later. An exchange of HTTP has it the other way round: there a record that is
 //! not sent in time is the end of the connection.
 use super::endpoint::{Endpoint, READABLE, SAMPLE};
-use crate::time::{Deadline, Transfer, expired, for_application};
-use crate::tuning::PAUSE;
+use crate::time::{Deadline, Transfer, for_application};
 use rustix::event::PollFlags;
-use std::{
-    io::{self, ErrorKind},
-    sync::Arc,
-    thread,
-    time::{Duration, Instant},
-};
+use std::{io, sync::Arc, thread, time::Duration};
 use straumr_base::time::Clock;
 use straumr_base::time::Timeout;
-use straumr_host::{TransportWaits, Until, Watch, Way, sockets::Vain};
+use straumr_host::{Attempt as Came, Attempts, Pacing, TransportWaits, Watch};
 
 /// What came of an attempt, or what the socket has to be ready for before the next.
 pub(crate) enum Attempt<T> {
@@ -84,34 +78,11 @@ impl Taken<'_> {
     pub fn read<T>(
         &self,
         timeout: Timeout,
-        mut look: impl FnMut() -> Transfer<Deadline>,
-        mut attempt: impl FnMut() -> Transfer<Attempt<T>>,
+        look: impl FnMut() -> Transfer<Deadline>,
+        attempt: impl FnMut() -> Transfer<Attempt<T>>,
     ) -> io::Result<T> {
-        let until = self.until(Way::Read, timeout);
-        if self.waits.suspended() {
-            let outer = self.begin(&mut look)?.1;
-            return match attempt().map_err(for_application)? {
-                Attempt::Done(done) => Ok(done),
-                // Not to be waited for by an exchange, which would tell of it only after that.
-                Attempt::Later(_) if let Some(news) = self.waits.news_of_loss(&until) => Err(news),
-                Attempt::Later(_) => {
-                    self.waits.no_input(&until, || {
-                        Box::new(BothWays {
-                            socket: self.socket.clone(),
-                            clock: Arc::clone(&self.clock),
-                            slice: self.slice,
-                            outer,
-                        })
-                    });
-                    Err(self.waits.nothing_by(&until))
-                }
-            };
-        }
-        match self.complete(&until, Deadline::Never, look, attempt)? {
-            Some(done) => Ok(done),
-            None if until.bounded() => Err(self.waits.nothing_by(&until)),
-            None => Err(expired()),
-        }
+        let steps = self.steps(look, attempt);
+        self.waits.read(timeout, &self.clock, steps)
     }
 
     /// A write, a flush or the end of the output, in the same way. Without room in time it can be
@@ -119,19 +90,11 @@ impl Taken<'_> {
     pub fn write<T>(
         &self,
         timeout: Timeout,
-        mut look: impl FnMut() -> Transfer<Deadline>,
-        mut attempt: impl FnMut() -> Transfer<Attempt<T>>,
+        look: impl FnMut() -> Transfer<Deadline>,
+        attempt: impl FnMut() -> Transfer<Attempt<T>>,
     ) -> io::Result<T> {
-        if self.waits.suspended() {
-            self.begin(&mut look)?;
-            return match attempt().map_err(for_application)? {
-                Attempt::Done(done) => Ok(done),
-                Attempt::Later(_) => Err(self.waits.no_room()),
-            };
-        }
-        let until = self.until(Way::Write, timeout);
-        self.complete(&until, until.bar(), look, attempt)?
-            .ok_or_else(|| self.waits.no_room_by(&until))
+        let steps = self.steps(look, attempt);
+        self.waits.write(timeout, &self.clock, steps)
     }
 
     /// A write to what may take it and not send it all, as TLS does. The rest is offered for as
@@ -157,86 +120,74 @@ impl Taken<'_> {
         taken.map_or(written, Ok)
     }
 
-    fn until(&self, way: Way, timeout: Timeout) -> Until {
-        let own = Deadline::after(straumr_base::time::now(self.clock.as_ref()), timeout);
-        self.waits.until(way, own, &self.clock)
-    }
-
-    /// The time an attempt begins at, and when the connection ends, which is later.
-    fn begin(
-        &self,
-        look: &mut impl FnMut() -> Transfer<Deadline>,
-    ) -> io::Result<(straumr_base::time::Reading, Deadline)> {
-        loop {
-            let outer = look().map_err(for_application)?;
-            let now = straumr_base::time::now(self.clock.as_ref());
-            // If it has just passed, the next look says why.
-            if !outer.passed(now).expect("one server clock") {
-                return Ok((now, outer));
-            }
+    fn steps<L, A>(&self, look: L, attempt: A) -> Steps<'_, L, A> {
+        Steps {
+            call: self,
+            look,
+            attempt,
+            wants: PollFlags::empty(),
         }
     }
+}
 
-    /// None once the time is over. That is only said of an attempt that began after the end,
-    /// since the process can have been stopped meanwhile. But after `bar`, which is not before
-    /// the end, no attempt is begun.
-    fn complete<T>(
-        &self,
-        until: &Until,
-        bar: Deadline,
-        mut look: impl FnMut() -> Transfer<Deadline>,
-        mut attempt: impl FnMut() -> Transfer<Attempt<T>>,
-    ) -> io::Result<Option<T>> {
-        let mut vain = Vain::new(PAUSE);
-        loop {
-            let (began, outer) = self.begin(&mut look)?;
-            let turn = straumr_host::Opportunity::at(began, until.end(), bar, true)
-                .unwrap_or(straumr_host::Opportunity::Barred);
-            if turn == straumr_host::Opportunity::Barred {
-                return Ok(None);
+/// How long to wait at once, for the sake of what is looked at in between.
+fn step(clock: &dyn Clock, slice: Duration, wants: PollFlags, end: Deadline) -> Duration {
+    let left = end.left(straumr_base::time::now(clock));
+    let step = left.expect("one server clock").capped(slice);
+    if wants.contains(PollFlags::OUT) {
+        // Nobody may be told that there will never be room.
+        step.min(SAMPLE)
+    } else {
+        step
+    }
+}
+
+struct Steps<'a, L, A> {
+    call: &'a Taken<'a>,
+    look: L,
+    attempt: A,
+    /// What the last attempt lacked.
+    wants: PollFlags,
+}
+
+impl<T, L, A> Attempts for Steps<'_, L, A>
+where
+    L: FnMut() -> Transfer<Deadline>,
+    A: FnMut() -> Transfer<Attempt<T>>,
+{
+    type Done = T;
+    const PACING: Pacing = Pacing::LAYERED;
+
+    fn look(&mut self) -> io::Result<Deadline> {
+        (self.look)().map_err(for_application)
+    }
+    /// What was interrupted below was made again there, for a turn at most.
+    fn attempt(&mut self) -> io::Result<Came<T>> {
+        Ok(match (self.attempt)().map_err(for_application)? {
+            Attempt::Done(done) => Came::Done(done),
+            Attempt::Later(wants) => {
+                self.wants = wants;
+                Came::NotNow
             }
-            let over = turn == straumr_host::Opportunity::AttemptOnly;
-            let flags = match attempt().map_err(for_application)? {
-                Attempt::Done(done) => return Ok(Some(done)),
-                // Only a read is ever asked to tell of one.
-                Attempt::Later(_)
-                    if until.way() == Way::Read
-                        && let Some(news) = self.waits.news_of_loss(until) =>
-                {
-                    return Err(news);
-                }
-                Attempt::Later(flags) => flags,
-            };
-            if over {
-                return Ok(None);
-            }
-            let left = until
-                .end()
-                .earlier(outer)
-                .expect("one connection clock")
-                .left(straumr_base::time::now(self.clock.as_ref()))
-                .expect("one server clock");
-            let mut step = left.capped(self.slice);
-            if vain.failed() {
-                // real-time: it is about a thread that would spin.
-                thread::sleep(PAUSE.min(step));
-                // What is there by now is taken, and not waited for.
-                continue;
-            }
-            if flags.contains(PollFlags::OUT) {
-                // Nobody may be told that there will never be room.
-                step = step.min(SAMPLE);
-            }
-            // real-time: it is about a thread that would spin.
-            let start = Instant::now();
-            let ready = match self.socket.wait(flags, step) {
-                Ok(ready) => ready,
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) => return Err(straumr_host::over(e)),
-            };
-            // real-time: as above.
-            vain.waited(ready, start.elapsed());
-        }
+        })
+    }
+    fn wait(&mut self, end: Deadline) -> io::Result<bool> {
+        let call = self.call;
+        let step = step(call.clock.as_ref(), call.slice, self.wants, end);
+        call.socket.wait(self.wants, step)
+    }
+    fn pause(&mut self, length: Duration) -> io::Result<()> {
+        // real-time: it is about a thread that would spin.
+        thread::sleep(length.min(self.call.slice));
+        Ok(())
+    }
+    fn watch(&self, outer: Deadline) -> Box<dyn Watch> {
+        Box::new(BothWays {
+            socket: self.call.socket.clone(),
+            clock: Arc::clone(&self.call.clock),
+            slice: self.call.slice,
+            outer,
+        })
     }
 }
 
@@ -250,10 +201,11 @@ struct BothWays {
 }
 
 impl BothWays {
+    const WANTS: PollFlags = READABLE.union(PollFlags::OUT);
+
     fn step(&self, end: Deadline) -> Duration {
-        self.left(end.earlier(self.outer).expect("one connection clock"))
-            .capped(self.slice)
-            .min(SAMPLE)
+        let end = end.earlier(self.outer).expect("one connection clock");
+        step(self.clock.as_ref(), self.slice, Self::WANTS, end)
     }
 }
 
@@ -263,23 +215,26 @@ impl Watch for BothWays {
     }
     /// The step behind it looks at the server too, so it comes as soon as after a wait.
     fn pause(&self, length: Duration) {
-        let most = self.left(self.outer).capped(self.slice).min(PAUSE);
+        let most = self.left(self.outer).capped(self.slice);
         // real-time: as above.
-        thread::sleep(length.min(most));
+        thread::sleep(length.min(most).min(Pacing::LAYERED.length()));
     }
     fn wait(&self, end: Deadline) -> io::Result<bool> {
-        self.socket.wait(READABLE | PollFlags::OUT, self.step(end))
+        self.socket.wait(Self::WANTS, self.step(end))
     }
 }
 
 #[cfg(all(test, feature = "web"))]
 mod tests {
     use super::*;
+    use crate::tuning::PAUSE;
     use crate::{Cancelled, blocking::endpoint::Security, clock::system};
     use std::{
         cell::Cell,
+        io::ErrorKind,
         net::{TcpListener, TcpStream},
         sync::atomic::{AtomicUsize, Ordering},
+        time::Instant,
     };
     use straumr_test_support::{HandClock, eventually, patience, watched};
 
@@ -421,7 +376,7 @@ mod tests {
         // From then on it has the whole time of the stream.
         tries.set(0);
         let (over, _) = straumr_host::read_past_loss(read);
-        assert_eq!(over.kind(), ErrorKind::TimedOut);
+        assert_eq!(over.kind(), ErrorKind::WouldBlock);
         assert!(tries.get() > 3);
     }
 
@@ -580,14 +535,14 @@ mod tests {
                         straumr_host::Step::<()>::Blocked
                     });
                     assert!(matches!(ended, straumr_host::Exchanged::NotNow(_)));
-                    ErrorKind::TimedOut
+                    ErrorKind::WouldBlock
                 });
                 // It comes back from its waits and goes on, while the clock stands still.
                 eventually("more tries", || tries.load(Ordering::SeqCst) > 3);
                 assert!(!waiting.is_finished(), "by the time of the system");
                 assert!(!end.passed(clock.time()).expect("one server clock"));
                 clock.slip(HOUR);
-                assert_eq!(waiting.join().unwrap(), ErrorKind::TimedOut);
+                assert_eq!(waiting.join().unwrap(), ErrorKind::WouldBlock);
             }
         });
     }

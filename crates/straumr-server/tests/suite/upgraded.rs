@@ -483,7 +483,7 @@ fn a_stream_with_no_time_takes_what_is_there() {
                         assert!(n > 0, "the client gave up");
                         got.extend_from_slice(&buf[..n]);
                     }
-                    Err(error) => assert_eq!(error.kind(), ErrorKind::TimedOut),
+                    Err(error) => assert_eq!(error.kind(), ErrorKind::WouldBlock),
                 }
                 thread::yield_now();
             }

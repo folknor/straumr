@@ -23,8 +23,9 @@ pub(super) struct Pause {
     reason: io::Error,
 }
 
-/// Makes a read again for as long as it is interrupted. The transport keeps the time across that:
-/// see [`TlsStream`].
+/// Makes a read again for as long as it is interrupted. Nothing counts that: a signal can have cut
+/// a wait short, which nobody can tell from here, and that many of them is no failure of a
+/// silent peer. The transport keeps the time across it: see [`TlsStream`].
 fn reading(mut call: impl FnMut() -> io::Result<usize>) -> Result<usize, Stop<Pause>> {
     loop {
         let reason = match call() {

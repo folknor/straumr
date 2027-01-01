@@ -1,7 +1,9 @@
+mod call;
 mod exchange;
 mod plan;
 mod scope;
 use crate::verdict::{News, NoRoom, is, marked, news, nothing, transport};
+pub use call::{Attempt, Attempts, Pacing};
 pub use exchange::{Exchanged, Step, exchange};
 use scope::scoped;
 use std::{
@@ -230,6 +232,22 @@ struct Own {
 }
 
 impl Own {
+    /// By the timeout that is set on the transport, and no deadline of the call.
+    fn set(timeout: Deadline) -> Self {
+        Self {
+            timeout,
+            given: Deadline::Never,
+        }
+    }
+
+    #[cfg(any(feature = "socket", test))]
+    fn given(given: Deadline) -> Self {
+        Self {
+            timeout: Deadline::Never,
+            given,
+        }
+    }
+
     /// A call that goes on has what the one before had left.
     fn min(self, before: Self) -> Self {
         Self {
@@ -421,7 +439,7 @@ impl Operation {
 
 /// What the sample immediately before an I/O attempt permits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Opportunity {
+enum Opportunity {
     Barred,
     AttemptOnly,
     AttemptAndWait,
@@ -430,7 +448,7 @@ pub enum Opportunity {
 impl Opportunity {
     /// A hard barrier takes precedence over the ordinary last look.
     /// Unrelated limits cannot authorize an attempt.
-    pub fn at(
+    fn at(
         now: straumr_base::time::Reading,
         end: Deadline,
         bar: Deadline,
@@ -585,24 +603,36 @@ impl TransportWaits {
     /// that it returns in time for the driver of an [`Operation`]. If the time then runs
     /// out, the error is that of [`no_room_by`](Self::no_room_by) or
     /// [`nothing_by`](Self::nothing_by).
+    ///
+    /// [`read`](Self::read) and [`write`](Self::write) do all of it. This and the methods below are
+    /// for a transport that cannot be put into [`Attempts`].
     #[must_use]
     pub fn until(&self, way: Way, own: Deadline, clock: &Arc<dyn Clock>) -> Until {
-        let own = Own {
-            timeout: own,
-            given: Deadline::Never,
-        };
-        self.until_by(way, own, clock)
+        self.until_by(way, Own::set(own), clock)
     }
 
-    /// As [`until`](Self::until) for a call that has its deadline from whoever makes it. A
-    /// write begins nothing after that.
-    #[cfg(any(feature = "socket", test))]
-    pub(crate) fn until_given(&self, way: Way, given: Deadline, clock: &Arc<dyn Clock>) -> Until {
-        let own = Own {
-            timeout: Deadline::Never,
-            given,
-        };
-        self.until_by(way, own, clock)
+    /// As [`read`](Self::read) until a deadline that the call was given, which no bound leaves
+    /// out.
+    #[cfg(feature = "socket")]
+    pub(crate) fn read_until<A: Attempts>(
+        &self,
+        given: Deadline,
+        clock: &Arc<dyn Clock>,
+        steps: A,
+    ) -> io::Result<A::Done> {
+        self.read_by(Own::given(given), clock, steps)
+    }
+
+    /// As [`write`](Self::write) until a deadline that the call was given. It begins nothing
+    /// after that, also while the waits are suspended.
+    #[cfg(feature = "socket")]
+    pub(crate) fn write_until<A: Attempts>(
+        &self,
+        given: Deadline,
+        clock: &Arc<dyn Clock>,
+        steps: A,
+    ) -> io::Result<A::Done> {
+        self.write_by(Own::given(given), clock, steps)
     }
 
     fn until_by(&self, way: Way, own: Own, clock: &Arc<dyn Clock>) -> Until {
@@ -741,7 +771,8 @@ impl TransportWaits {
 /// While [`bounded`](Self::bounded) is true that is a promise for every read, write and flush,
 /// whatever it does inside:
 ///
-/// - It asks [`TransportWaits::until`] before it waits, and returns by then, on a clock that goes on
+/// - It waits by [`TransportWaits::read`] and [`write`](TransportWaits::write), or asks
+///   [`TransportWaits::until`] before it waits, and returns by then, on a clock that goes on
 ///   together with the driver's. Interruptions do not keep it longer: it makes those calls
 ///   again itself, and gives up once the time is over.
 /// - Want of room is [`TransportWaits::no_room`], and in [`without_waiting`] nothing waits.

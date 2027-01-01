@@ -118,11 +118,9 @@ pub const BLOCK: usize = 16 * 1024;
 pub(crate) const PROBE_READS: usize = 16;
 /// Bytes that one read takes of input that nobody wants.
 pub(crate) const DISCARD_BLOCK: usize = 4096;
-/// The least that a wait takes which comes to nothing, or a thread would spin. It is less than
-/// the [`PACE`](straumr_host::sockets::PACE) of a bare socket, because here a wait can be over
-/// early and for nothing with no fault of the stream: part of a TLS record has come, which nobody
-/// is told, or a stream of the application waits in shorter steps than it may.
-pub(crate) const PAUSE: Duration = Duration::from_millis(1);
+/// The least that a wait takes which comes to nothing, or a thread would spin. Here a wait can
+/// also be over early because a stream of the application waits in shorter steps than it may.
+pub(crate) const PAUSE: Duration = straumr_host::Pacing::LAYERED.length();
 /// How often the bytes that wake an accept loop are read in a row. Churn cannot delay accepting
 /// or servicing connections for longer.
 pub(crate) const WAKE_READS: usize = 64;

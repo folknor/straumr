@@ -363,8 +363,8 @@ pub(crate) struct Channel {
 /// by the timeout last set for its direction. A peer that disappears without
 /// close_notify gives [`ErrorKind::UnexpectedEof`].
 ///
-/// A read that gives [`ErrorKind::TimedOut`] can be made again, and so can a write, a flush or
-/// a close that gives [`ErrorKind::WouldBlock`]. A write returns what TLS has taken, and the next
+/// A read, a write, a flush or a close that gives [`ErrorKind::WouldBlock`] has run out of time
+/// and can be made again. A write returns what TLS has taken, and the next
 /// call sends what is left of that first. One that gives an error has taken nothing, but
 /// `write_all` does not say how much it had written before it. A timeout of zero makes one
 /// attempt.

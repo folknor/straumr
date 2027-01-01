@@ -64,8 +64,9 @@ transports participate in that mechanism. When a write finds no room,
 
 `Operation` lets a driver with timers of its own have a blocking read or write return by a
 `Bound`, through the same layers, and tells that from a timeout of the transport, which is
-kept for the next call. A transport takes part by asking `TransportWaits::until` before it waits, and
-begins no write after `Until::bar`. If driver and transport go by the `same_time`, a wait ends exactly
+kept for the next call. A transport takes part by making its calls through `TransportWaits::read` and
+`write`, which attempt, wait, pace and give up for it. It only has the steps, as an `Attempts`. One that
+cannot be written so asks `TransportWaits::until` before it waits, and begins no write after `Until::bar`. If driver and transport go by the `same_time`, a wait ends exactly
 with the bound, and otherwise it can end a little late. A stream that promises all of this, for
 whatever it does within a call, is a `BoundedIo`.
 

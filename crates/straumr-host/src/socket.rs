@@ -1,8 +1,8 @@
 #[cfg(unix)]
 use crate::sockets::{SAMPLE, timespec};
 use crate::{
-    SystemClock, TransportWaits, Until, Watch, Way, over,
-    sockets::{PACE, READABLE, STEP, Stage, Vain, first, no_linger, wait, write_failed},
+    Attempt, Attempts, Pacing, SystemClock, TransportWaits, Watch, over,
+    sockets::{READABLE, STEP, Stage, first, no_linger, poll_failure, wait, write_failed},
 };
 use rustix::event::PollFlags;
 #[cfg(unix)]
@@ -119,10 +119,11 @@ family!(UnixStream, SAMPLE, |_: &UnixStream| Ok(()));
 ///
 /// Here a call has its timeout once, whatever interrupts it, and
 /// [`WouldBlock`](ErrorKind::WouldBlock) says that it has passed. The same call can be
-/// made again then, on every system. A read that says so has looked for input after
-/// the end of its time. If the process was stopped meanwhile, what came is found, but
+/// made again then, on every system. A read that has run out of time has looked for input after
+/// the end of it. If the process was stopped meanwhile, what came is found, but
 /// the time that it was stopped may not count. A connection that the system has given
-/// up is [`ConnectionAborted`](ErrorKind::ConnectionAborted), see [`over`].
+/// up is [`ConnectionAborted`](ErrorKind::ConnectionAborted), see [`over`]. A `WouldBlock` that comes
+/// earlier is for a driver that asked for it: [`after_read`](crate::after_read) knows the one that tells of lost output.
 ///
 /// If a full turn of attempts in a row is interrupted, even before expiry,
 /// the call returns [`crate::deferred`]. Retry on a later turn. A wait that is interrupted
@@ -280,82 +281,42 @@ impl<S: Socket> TimedSocket<S> {
 
     /// A read that waits until `end` and not for the read timeout. It takes what is
     /// there even if `end` has passed.
+    ///
+    /// # Panics
+    /// If `end` is not of the system's clock.
     pub fn read_until(&mut self, buf: &mut [u8], end: Deadline) -> io::Result<usize> {
         if buf.is_empty() {
             return Ok(0);
         }
-        self.read_by(
-            buf,
-            &self
-                .waits
-                .until_given(Way::Read, end, SystemClock::shared()),
-        )
-    }
-
-    fn read_by(&self, buf: &mut [u8], until: &Until) -> io::Result<usize> {
-        let read = self.call(READABLE, until.end(), Deadline::Never, |socket| {
-            socket.read(buf)
-        });
-        read.map_err(|error| match error.kind() {
-            ErrorKind::WouldBlock => {
-                self.waits
-                    .no_input(until, || Box::new(BothWays(Arc::downgrade(&self.socket))));
-                self.waits.nothing_by(until)
-            }
-            _ => error,
-        })
+        let steps = self.steps(READABLE, |socket| socket.read(buf));
+        self.waits.read_until(end, SystemClock::shared(), steps)
     }
 
     /// A write that waits until `end` and not for the write timeout. Once it has seen that
     /// `end` has passed it begins nothing, though there may be room by now. What it had
     /// begun by then can still succeed.
+    ///
+    /// # Panics
+    /// If `end` is not of the system's clock.
     pub fn write_until(&mut self, data: &[u8], end: Deadline) -> io::Result<usize> {
-        self.write_by(data, end, true)
-    }
-
-    /// By a deadline that the call was `given`, or by the write timeout.
-    fn write_by(&mut self, data: &[u8], end: Deadline, given: bool) -> io::Result<usize> {
         if data.is_empty() {
             return Ok(0);
         }
         let data = first(data);
-        if self.waits.suspended() {
-            // It does not wait, so nothing but the socket ends it.
-            let bar = if given { end } else { Deadline::Never };
-            let written = self.call(PollFlags::OUT, end, bar, |socket| socket.write(data));
-            return written.map_err(|error| match error.kind() {
-                ErrorKind::WouldBlock => self.waits.no_room(),
-                _ => error,
-            });
-        }
-        let clock = SystemClock::shared();
-        let until = if given {
-            self.waits.until_given(Way::Write, end, clock)
-        } else {
-            self.waits.until(Way::Write, end, clock)
-        };
-        let written = self.call(PollFlags::OUT, until.end(), until.bar(), |socket| {
-            socket.write(data)
-        });
-        written.map_err(|error| match error.kind() {
-            ErrorKind::WouldBlock => self.waits.no_room_by(&until),
-            _ => error,
-        })
+        let steps = self.steps(PollFlags::OUT, |socket| socket.write(data));
+        self.waits.write_until(end, SystemClock::shared(), steps)
     }
 
-    fn call(
+    fn steps<F: FnMut(&S) -> io::Result<usize>>(
         &self,
         flags: PollFlags,
-        end: Deadline,
-        bar: Deadline,
-        op: impl FnMut(&S) -> io::Result<usize>,
-    ) -> io::Result<usize> {
-        let steps = OnSocket {
-            socket: &*self.socket,
+        op: F,
+    ) -> OnSocket<'_, S, F> {
+        OnSocket {
+            socket: &self.socket,
             flags,
             op,
-        };
-        complete(steps, end, bar, !self.waits.suspended())
+        }
     }
 }
 
@@ -377,20 +338,14 @@ impl<S: Socket> Watch for BothWays<S> {
     }
 }
 
-fn end(timeout: Timeout) -> Deadline {
-    timeout.starting(Reading::system())
-}
-
 impl<S: Socket> Read for TimedSocket<S> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if buf.is_empty() {
             return Ok(0);
         }
-        let end = end(self.read_timeout);
-        self.read_by(
-            buf,
-            &self.waits.until(Way::Read, end, SystemClock::shared()),
-        )
+        let steps = self.steps(READABLE, |socket| socket.read(buf));
+        self.waits
+            .read(self.read_timeout, SystemClock::shared(), steps)
     }
 }
 
@@ -402,7 +357,13 @@ impl<S: Socket> crate::BoundedIo for TimedSocket<S> {
 
 impl<S: Socket> Write for TimedSocket<S> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        self.write_by(data, end(self.write_timeout), false)
+        if data.is_empty() {
+            return Ok(0);
+        }
+        let data = first(data);
+        let steps = self.steps(PollFlags::OUT, |socket| socket.write(data));
+        self.waits
+            .write(self.write_timeout, SystemClock::shared(), steps)
     }
     /// A socket keeps nothing back.
     fn flush(&mut self) -> io::Result<()> {
@@ -410,112 +371,62 @@ impl<S: Socket> Write for TimedSocket<S> {
     }
 }
 
-/// What [`complete`] is made of.
-trait Steps<T> {
-    fn now(&self) -> Reading;
-    /// The call itself, which never waits.
-    fn attempt(&mut self) -> io::Result<T>;
-    /// Until the socket may be ready, `limit` at most. False can come back early.
-    fn wait(&mut self, limit: Duration) -> io::Result<bool>;
-    /// Leave the socket alone. It can end early.
-    fn pause(&mut self, length: Duration) -> io::Result<()>;
-}
-
-/// Attempts until one says more than "not now", or `end` has passed. An interruption
-/// comes back to here, where `end` is known, and starts nothing over.
-///
-/// "Not now" is only said of an attempt that began after `end`: the process can have
-/// been stopped at any point, and what came meanwhile is no silence. But no attempt is
-/// begun once `bar` was seen to have passed, which is not before `end`. If it `may_wait` not, the first "not now" is the answer.
-fn complete<T>(
-    mut steps: impl Steps<T>,
-    end: Deadline,
-    bar: Deadline,
-    may_wait: bool,
-) -> io::Result<T> {
-    let not_now = || Err(ErrorKind::WouldBlock.into());
-    // An error queue that nobody empties says for ever that the socket is ready.
-    let mut vain = Vain::new(PACE);
-    let mut cuts = crate::Budget::default();
-    loop {
-        let turn = crate::Opportunity::at(steps.now(), end, bar, may_wait)
-            .unwrap_or(crate::Opportunity::Barred);
-        if turn == crate::Opportunity::Barred {
-            return not_now();
-        }
-        match steps.attempt() {
-            Err(error) if error.kind() == ErrorKind::Interrupted => {
-                cuts.retry()?;
-                continue;
-            }
-            // It has said something, so the row of interruptions is over.
-            Err(error) if error.kind() == ErrorKind::WouldBlock => cuts = crate::Budget::default(),
-            result => return result.map_err(over),
-        }
-        if turn == crate::Opportunity::AttemptOnly {
-            return not_now();
-        }
-        if vain.failed()
-            && let Err(error) =
-                steps.pause(end.left(steps.now()).expect("one timer clock").capped(PACE))
-        {
-            if error.kind() == ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(crate::sockets::poll_failure(error));
-        }
-        let start = steps.now();
-        let left = end.left(start).expect("one timer clock");
-        if left.is_zero() {
-            continue;
-        }
-        let ready = match steps.wait(left.capped(MAX_WAIT)) {
-            Ok(ready) => ready,
-            // It has waited all the same, and `end` stays where it is. A profiler or a timer with
-            // a handler does this many times a second for as long as nothing comes.
-            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-            Err(error) => return Err(crate::sockets::poll_failure(error)),
-        };
-        let now = steps.now();
-        vain.waited(
-            ready,
-            now.saturating_duration_since(start)
-                .expect("one socket clock"),
-        );
-    }
-}
-
+/// One call of a socket. All that is left to it is the system.
 struct OnSocket<'a, S, F> {
-    socket: &'a S,
+    socket: &'a Arc<S>,
     flags: PollFlags,
     op: F,
 }
 
-impl<T, S: Socket, F: FnMut(&S) -> io::Result<T>> Steps<T> for OnSocket<'_, S, F> {
-    fn now(&self) -> Reading {
-        // real-time: the system does the waiting.
-        Reading::system()
+/// The system can say that the connection is dead, and then nobody can go on.
+fn said<T>(result: io::Result<T>) -> io::Result<Attempt<T>> {
+    match result {
+        Ok(done) => Ok(Attempt::Done(done)),
+        Err(error) => match error.kind() {
+            ErrorKind::Interrupted => Ok(Attempt::Interrupted),
+            ErrorKind::WouldBlock => Ok(Attempt::NotNow),
+            _ => Err(over(error)),
+        },
     }
-    fn attempt(&mut self) -> io::Result<T> {
-        (self.op)(self.socket)
+}
+
+impl<S: Socket, F: FnMut(&S) -> io::Result<usize>> Attempts for OnSocket<'_, S, F> {
+    type Done = usize;
+    const PACING: Pacing = Pacing::SOCKET;
+
+    fn attempt(&mut self) -> io::Result<Attempt<usize>> {
+        said((self.op)(self.socket))
     }
-    fn wait(&mut self, limit: Duration) -> io::Result<bool> {
-        wait(self.socket, self.flags, limit)
+    fn wait(&mut self, end: Deadline) -> io::Result<bool> {
+        let left = end.left(Reading::system()).expect("the system's clock");
+        wait(&**self.socket, self.flags, left.capped(MAX_WAIT))
     }
     fn pause(&mut self, length: Duration) -> io::Result<()> {
         // A sleep of the standard library goes on after a signal.
         #[cfg(unix)]
-        // real-time: so does `now`.
-        poll(&mut [], Some(&timespec(length)))?;
+        // real-time: it is the system's time.
+        poll(&mut [], Some(&timespec(length))).map_err(|error| poll_failure(error.into()))?;
         #[cfg(not(unix))]
-        // real-time: so does `now`.
+        // real-time: as above.
         std::thread::sleep(length);
         Ok(())
+    }
+    fn watch(&self, _: Deadline) -> Box<dyn Watch> {
+        Box::new(BothWays(Arc::downgrade(self.socket)))
     }
 }
 
 #[cfg(test)]
-mod traces;
+#[test]
+fn only_the_system_can_say_that_the_connection_is_lost() {
+    let lost = said::<()>(Err(ErrorKind::TimedOut.into())).unwrap_err();
+    assert_eq!(lost.kind(), ErrorKind::ConnectionAborted);
+    let refused = poll_failure(ErrorKind::WouldBlock.into());
+    assert_eq!(refused.kind(), ErrorKind::Other);
+    let cause = refused.get_ref().unwrap().downcast_ref::<io::Error>();
+    assert_eq!(cause.unwrap().kind(), ErrorKind::WouldBlock);
+}
+
 const _: () = {
     const fn shared<T: Send + Sync + 'static>() {}
     const fn check<S: Send + Sync + 'static>() {
@@ -796,10 +707,6 @@ mod tests {
             near.set_read_timeout(timeout);
             near.set_write_timeout(timeout);
             assert_eq!([near.read_timeout(), near.write_timeout()], [timeout; 2]);
-            assert_eq!(
-                end(near.read_timeout()) == Deadline::Never,
-                timeout == Timeout::Off
-            );
         }
     }
 

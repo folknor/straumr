@@ -118,14 +118,25 @@ An answer to one call alone
 ends nothing: the rustdoc of `TlsStream` names the two it has.
 
 `Interrupted` says nothing: not that anything moved, nor that there is no input or no room. It
-is dealt with inside, by making the call again. Blocking code does that at once, for a turn at most. So whoever has the
+is dealt with inside, by making the call again. A transport that blocks does that at once. It counts the attempts that were
+cut short, which never wait, for a turn at most, and not the waits. Blocking TLS and the proxy handshake repeat what their stream
+says was interrupted without a count. Over a bare `TcpStream` the signals of a profiler can cut one wait after the other, which nobody above
+can tell from attempts, and a count would end a healthy connection. The blocking WebSocket does count over such a stream, since it has
+timers to look at, and its caller can resume the operation. So whoever has the
 timeout has to keep it across interruptions, and a driver over somebody else's stream
 cannot. A `TcpStream` does not either. `straumr_host::TimedSocket` does, for sockets under
-blocking code: one call has its timeout once. A read says `WouldBlock` only after a look at
+blocking code: one call has its timeout once. A read says that it has timed out only after a look at
 the socket that began when the time was up, since the process can have been stopped meanwhile,
 and what came by then is no silence. Whatever timeout the system reports of such a socket is the
-end of the connection, as with one that is polled. The blocking servers have a clock of their
-own and look for a stop between two waits, so they have their own loops. In an exchange of HTTP
+end of the connection, as with one that is polled.
+
+How long and how often a call is attempted is decided in one loop for every blocking transport, `TransportWaits::read` and
+`TransportWaits::write`: the last look at the end, the bar for writes, the turn of interrupted attempts, the pause for a transport that
+says it is ready and is not, and what the error says. `TimedSocket`, the streams that a blocking server has handed over and the
+dialled WebSocket stream only have the steps of it (`straumr_host::Attempts`), and so a timeout of their own
+is `WouldBlock` from each, for a read as for a write. An `exchange` has a loop of its own, since it learns its end and its clock only
+from what its steps find, and so does a blocking server within an exchange of HTTP, which looks at the stop and at its own times
+before each repetition. In an exchange of HTTP
 the wait is below TLS, and a record that is not sent in time ends the connection. Once an
 application has taken a stream over, reads, writes and flushes are attempted at once and
 waited for on top of TLS, so such a call can end at any moment, and a later one sends the rest of
@@ -167,7 +178,7 @@ after such a step. Without the mark the WebSocket waits for input alone.
 
 A driver can have timers of its own, as the blocking WebSocket has, and a call that waits has to
 return for them. It makes the call within a `straumr_host::Operation`, whose `Bound` holds for this
-thread. The transport asks `TransportWaits::until` before it waits and gets the earlier of that end and its
+thread. The transport, or `TransportWaits::read` and `write` for it, asks `TransportWaits::until` before it waits and gets the earlier of that end and its
 own. If the bound was first, the `WouldBlock` carries a mark for that one use of it, also through a
 `TlsStream`, and so does that of the read that a write without room leads to. Only the driver
 that set the bound knows the mark. `Operation::cut` distinguishes expiry from news of lost

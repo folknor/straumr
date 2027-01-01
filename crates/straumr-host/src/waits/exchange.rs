@@ -104,7 +104,18 @@ pub(super) fn expired_bound() -> Option<Mark> {
 /// # #[cfg(not(feature = "socket"))]
 /// # fn main() {}
 /// ```
-pub fn exchange<T>(error: &io::Error, mut step: impl FnMut(bool) -> Step<T>) -> Exchanged<T> {
+pub fn exchange<T>(error: &io::Error, step: impl FnMut(bool) -> Step<T>) -> Exchanged<T> {
+    // real-time: it is about a thread that would spin.
+    exchange_measured(error, straumr_base::time::Reading::system, step)
+}
+
+/// `measure` gives the lengths of the waits beside the clock of the transport. Only a scripted test
+/// has another one than the system's.
+pub(super) fn exchange_measured<T>(
+    error: &io::Error,
+    measure: impl Fn() -> straumr_base::time::Reading,
+    mut step: impl FnMut(bool) -> Step<T>,
+) -> Exchanged<T> {
     let Some(waits) = transport(error) else {
         return Exchanged::Unable;
     };
@@ -169,14 +180,14 @@ pub fn exchange<T>(error: &io::Error, mut step: impl FnMut(bool) -> Step<T>) -> 
                         continue;
                     }
                     let start = watch.now();
+                    let begun = measure();
                     match watch.wait(end) {
                         Ok(ready) => {
-                            let now = watch.now();
-                            vain.waited(
-                                ready,
-                                now.saturating_duration_since(start)
-                                    .expect("one watch clock"),
-                            );
+                            let took = watch.now().saturating_duration_since(start);
+                            let took = took.expect("one watch clock");
+                            // It has waited also if the clock of the transport stands still.
+                            let real = measure().saturating_duration_since(begun);
+                            vain.waited(ready, took.max(real.expect("one measure")));
                         }
                         // It has waited all the same. The end of the first read bounds this.
                         Err(error) if error.kind() == ErrorKind::Interrupted => {}
