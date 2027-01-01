@@ -415,7 +415,7 @@ its place after the caller gives up.
   for that. The events
   `ProcessStopFailed` and `ProcessOutlivesKill` of `straumr-host` tell of it, with the name of the program. On macOS the limit of
   256 concurrent CFNetwork evaluations is separate (`NativePacFailure::Worker`).
-- Boa has 64 script workers with 16 MiB of stack each and
+- The portable engine has 64 script workers with 16 MiB of stack each and
   16 DNS workers. Without a script worker the load fails with
   `ScriptFailure::Worker(WorkerFailure::Capacity)`. A shortage of DNS workers raises an
   exception the script can catch.
@@ -646,8 +646,7 @@ for every target: settings of two sources are never combined.
 
 Windows (WinHTTP) and macOS (CFNetwork) fetch and run system PAC scripts and
 `Resolver::pac_url` natively. On other platforms, enable the `pac` feature,
-which embeds the Boa JavaScript engine. **The dependency on Boa is probably
-temporary.** Without `pac` on those platforms, a configured PAC script fails
+which includes a portable PAC interpreter. Without `pac` on those platforms, a configured PAC script fails
 with `LookupError::MissingEngine`, and WPAD discovery counts as having found nothing,
 which the resolver reports as `ProxyDiscovery` with cause `MissingEngine`.
 The event identifies the search stage, candidate position if available, and the
@@ -671,19 +670,76 @@ CFNetwork on macOS, also with the `pac` feature on. On every other platform,
 Windows included, it requires `pac`. Without it the lookup fails with
 `LookupError::MissingEngine`.
 
-### Security and resource limits in Boa
+### Portable PAC language and resource limits
 
-Boa bounds execution time, loop iterations (20,000,000), recursion depth (400),
-`shExpMatch` glob work, and DNS lookups per call (32), and quarantines
-timed-out script workers (`PacScriptTuning::quarantine`, default 30 seconds). A panic on the thread of a
-script, in the engine or in a clock of yours, ends one question with `ScriptFailure::Worker(WorkerFailure::Stopped)`,
-and the next one gets a new worker at once. A failure that the engine reports itself is `ScriptFailure::Engine`. **Boa
-has no memory limit**, and scripts run inside your process. With WPAD enabled,
-anyone who answers DHCP or `http://wpad.<domain>/wpad.dat` (without TLS)
-supplies that script. Leave `pac` or WPAD discovery disabled on untrusted
-networks.
+The portable interpreter runs a **subset of JavaScript** in the application.
+Check each script before rollout, including hosts that reach rarely used rules.
+Unsupported syntax fails during loading. Calling an unavailable method can
+fail only when the script reaches that call.
+
+Use function declarations or expressions, `var`, conditionals, `switch`,
+`for`, `while`, `do ... while`, `break`, `return`, `throw` and
+`try`/`catch`/`finally`. Scripts can keep state between calls, including
+closures, arrays and records. Use the PAC predicates, string methods such as
+`toLowerCase`, `indexOf`, `substring`, `endsWith` and `split`, and array
+methods such as `push` and `join`. A regular expression can test an anchored
+run of one positive ASCII character class, as in `/^[0-9.]+$/.test(host)`.
+For wildcard patterns use `shExpMatch`.
+
+This is a change from the previous full JavaScript engine. Use explicit
+semicolons and ASCII identifiers. There are no modules, dynamic code
+evaluation, general regular expressions, typed arrays or asynchronous jobs.
+The interpreter has its own built-ins. Prototype changes do not override
+them. Coercion, object descriptors, variable scoping and string indexing
+outside ASCII can differ from browser JavaScript.
+
+Each worker admits up to **32 MiB of script heap**. Parsing and execution
+share it. It covers syntax nodes, strings, records, array storage, closures,
+arguments, temporary tables in host functions and the answer copy. Growing
+a table requires room for both capacities. Unreachable objects, including
+cycles, are reclaimed after loading and after each call, even on failure.
+Globals remain charged. A failed call can leave mutations in place. If a script
+retains too much, later calls can also fail until the script is reloaded.
+
+These other resources have separate bounds per worker.
+
+- The stack is 16 MiB. Parsing and evaluation each allow 64 nested interpreter
+  frames. Each load or call gets 1,000,000 evaluation steps. Calls into
+  `shExpMatch` also share a glob work budget.
+- The source is at most 1 MiB before decoding and at most 2 MiB decoded.
+  The worker checks the visible URL against a 1 MiB allowance before copying
+  it and its host, allowing space for a port and punctuation.
+- The DNS cache holds up to 256 names of at most 1,024 bytes and up to
+  64 addresses each. A load or call can start 32 new lookups. The worker
+  also remembers unresolved answers during that evaluation.
+- One `ArrayBuffer` reserves up to 1 MiB, including growth. Only its length
+  is available. A string passed to a PAC helper can have up to 8,388,608
+  UTF-16 code units. Exceeding either limit throws a catchable exception.
+  The final string can have up to 65,536 UTF-16 code units.
+
+Heap exhaustion stops the evaluation with `ScriptFailure::ExecutionLimit`
+even inside a `try` block. The same failure covers excessive depth, steps,
+question size or answer length. The load failure rules below apply when a
+host function also lacked resources. These bounds apply to storage requested
+by the interpreter. Allow separately for allocator overhead, the operating
+system, application callbacks and other workers.
+
+A timeout quarantines the worker (`PacScriptTuning::quarantine`, default
+30 seconds). A panic on its thread ends one question with
+`ScriptFailure::Worker(WorkerFailure::Stopped)`. The next question gets a
+new worker at once. With WPAD enabled, anyone who answers DHCP or
+`http://wpad.<domain>/wpad.dat` can supply routing rules. Leave discovery
+disabled on untrusted networks.
 
 ### What scripts see and return
+
+In the portable engine, JavaScript `Date`, `timeRange`, `dateRange` and
+`weekdayRange` use the system wall clock and the host's local offset at the
+requested instant. If the offset is unavailable, they use UTC. A final
+`"GMT"` argument to a range function selects UTC. Use `PacInputs::dates` to
+supply Unix milliseconds and the offset in seconds east of UTC at a given Unix
+second. These sources apply during loading, calls and worker restarts.
+They do not change lookup deadlines.
 
 Scripts never receive userinfo, query strings, or fragments. For secure schemes
 (`https`, `wss`) and non-web schemes, scripts receive only the origin
@@ -710,10 +766,10 @@ engine ran the script. They [share the time](#failover-between-routes) for the c
 entries. It reports `ScriptFailure::UnusableAnswer` if none remain or skipping an earlier
 entry would put `DIRECT` first.
 
-Boa remembers a failure to fetch or load a script for `PacTuning::failure_ttl`.
+The portable engine remembers a failure to fetch or load a script for `PacTuning::failure_ttl`.
 An exception or unusable answer from a call to `FindProxyForURL` fails that
 lookup. The next lookup can ask the loaded script again. A timed-out worker
-has a separate [quarantine](#security-and-resource-limits-in-boa).
+has a separate [quarantine](#portable-pac-language-and-resource-limits).
 
 The next lookup retries immediately if the script server lookup was inconclusive,
 returned too many addresses, or this host had no route to the server.
@@ -722,14 +778,14 @@ a reader, worker, thread, descriptor or memory, the TLS policy could not be
 used, or the load timed out after earlier work spent part of its allowance.
 The same applies if a host function could not do its part during loading, whether its
 exception ended the load (`ScriptFailure::Shortage`, with the cause) or the script did not load
-after it in another way (`ScriptFailure::Inconclusive`). Hitting Boa's execution limits during loading, such
+after it in another way (`ScriptFailure::Inconclusive`). Hitting the portable engine's execution limits during loading, such
 as the loop count, without such a shortage before it, produces `ScriptFailure::ExecutionLimit` and the failure
 TTL applies.
 
 ### Names that a script asks for
 
 `dnsResolve`, `dnsResolveEx`, `isResolvable`, `isResolvableEx` and `isInNet` ask the
-system's resolver in Boa, except for literal IP addresses and names at or below
+system's resolver in the portable engine, except for literal IP addresses and names at or below
 `localhost`. Those use the same addresses as the dialer even with DNS disabled
 (IPv4 loopback then IPv6 loopback for names). A name that the resolver says does not exist, one that it says nothing about within
 `PacScriptTuning::dns_timeout`, and one that no name server says anything about are the same to the
@@ -778,9 +834,9 @@ nearest domain. Its `cause` has the stage and the evidence:
 - `PacFailureCause::Discovery`: why `nmcli` gave no lease, or which file with the name or
   the domain of this host could not be read and why, or on the BSDs why the system gave no
   usable name (`WpadFailure::Hostname`).
-- `PacFailureCause::Evaluate`: what became of the script. In Boa, `ScriptFailure::Threw` and
+- `PacFailureCause::Evaluate`: what became of the script. In the portable engine, `ScriptFailure::Threw` and
   `DoesNotLoad` have the line and column, if the engine tells them. For an `Error` that is
-  where it was made. Boa places some errors of its own, such as for a name that is not
+  where it was made. The portable engine places some errors of its own, such as for a name that is not
   defined, only at the expression or the function around them. What the script threw, and what it gives to `alert()`, is dropped, since
   it can quote the URL. A thrown object that is no `Error` has no place.
 
@@ -791,7 +847,7 @@ it is remembered, get the same cause.
 
 ### Whom scripts are fetched from
 
-Where Boa runs the scripts, `Resolver::with_pac_tls(policy)` says how their HTTPS servers are
+Where the portable engine runs the scripts, `Resolver::with_pac_tls(policy)` says how their HTTPS servers are
 authenticated, for a script server with a certificate of a private authority for one. It works on
 every resolver, also that of `Resolver::pac_url`. `ProxyConnector::with_pac_tls(policy)` does the
 same for the resolver of a connector, which keeps what it knows of logins and proxies.
@@ -816,13 +872,13 @@ same for the resolver of a connector, which keeps what it knows of logins and pr
 
 - **Target schemes**: WinHTTP and CFNetwork only accept web URLs. `ws` is shown
   as `http`, `wss` as `https`, and every other scheme (such as `imap`) as
-  `https` with its own host and port. Boa passes the target's actual scheme,
+  `https` with its own host and port. The portable engine passes the target's actual scheme,
   except when `straumr-ws` dials through `HttpConnector`, where `straumr-ws`
-  supplies an `http` or `https` target so even Boa sees the HTTP scheme.
-- **Empty answers and top-level throws**: Boa treats an empty string from
+  supplies an `http` or `https` target so even the portable engine sees the HTTP scheme.
+- **Empty answers and top-level throws**: The portable engine treats an empty string from
   `FindProxyForURL` as `DIRECT`. On macOS, a script that throws at top level
   after declaring `function FindProxyForURL` can still return an answer,
-  whereas Boa rejects it.
+  whereas the portable engine rejects it.
 - **Unreachable scripts and fallback**: When a *system-configured* PAC script
   cannot be reached, `PacFailure::NextSource` (default) falls back to manual
   proxies and then direct; `PacFailure::Error` forbids fallback. For
@@ -841,13 +897,13 @@ same for the resolver of a connector, which keeps what it knows of logins and pr
   connection (URL and CFNetwork codes `-1003`, `-1004`, `-1005`, and CFNetwork
   code `1`). Resolver errors (`2` or `-1006`) and offline status (`-1009`)
   stop discovery. A script given as text has no server and never permits fallback.
-- **Redirects to unreachable hosts**: Boa follows up to 3 redirects. When a reachable
+- **Redirects to unreachable hosts**: The portable engine follows up to 3 redirects. When a reachable
   PAC server redirects to an unreachable destination, that is a
   `PacFetchFailure::Http` whose error says `redirected()`, and never permits fallback.
   One redirect too many, or one to no usable URL, is a `PacFetchFailure::Redirect`.
   WinHTTP and CFNetwork do not distinguish an unreachable destination from an
   unreachable PAC server.
-- **Fetching and TLS**: Boa fetches `http://`, `https://`, and `file://`
+- **Fetching and TLS**: The portable engine fetches `http://`, `https://`, and `file://`
   scripts directly (up to 1 MiB, without proxy credentials). It sends no
   `User-Agent`. HTTPS servers of scripts are authenticated by the default
   `TlsPolicy`, which trusts the root sets that the build has, or by the one given to
@@ -858,7 +914,7 @@ same for the resolver of a connector, which keeps what it knows of logins and pr
   WinHTTP to authenticate as the current Windows user when fetching a PAC
   script (off by default, because whoever answers discovery can prompt for a
   login; enabling it also disables WinHTTP's PAC cache).
-- **Host functions in Boa**: DNS helpers (`dnsResolve`, `isResolvable`, and
+- **Host functions in the portable engine**: DNS helpers (`dnsResolve`, `isResolvable`, and
   their `Ex` variants) use the system resolver; `myIpAddress` queries the local
   routing table for a route to `192.0.2.1` via a UDP socket without sending
   packets and returns `127.0.0.1` if no source address is available.

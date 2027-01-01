@@ -4,8 +4,6 @@ use std::time::Duration;
 
 #[cfg(feature = "pac")]
 mod inputs;
-#[cfg(feature = "pac")]
-pub(crate) use inputs::DateSources;
 #[cfg(all(feature = "pac", any(test, not(any(windows, target_os = "macos")))))]
 pub(crate) use inputs::HostName;
 #[cfg(feature = "pac")]
@@ -165,7 +163,7 @@ pub(crate) const CONNECT_MARGIN: Duration = Duration::from_secs(1);
 pub(crate) mod pac {
     use std::time::Duration;
 
-    /// Longer thrown strings are not rendered to locate an exception.
+    /// Only report a position for primitive string exceptions up to this many bytes.
     pub(crate) const THROWN_TEXT: usize = 64 << 10;
     // Documentation addresses for local routing decisions. No datagram is sent.
     pub(crate) const PROBE_V4: (&str, &str) = ("0.0.0.0:0", "192.0.2.1:9");
@@ -174,9 +172,20 @@ pub(crate) mod pac {
     /// Every permitted Latin-1 source can expand to two UTF-8 bytes per byte.
     #[cfg(any(test, not(any(windows, target_os = "macos"))))]
     pub(crate) const DECODED_SCRIPT_BYTES: usize = 2 * SCRIPT_BYTES;
+    /// UTF-16 units, at most three UTF-8 bytes each. Even 32 routes of 300
+    /// bytes each leave room for schemes, separators and whitespace.
+    pub(crate) const ANSWER_UNITS: usize = 64 << 10;
+    /// Allow the large literal searches supported by shExpMatch.
+    pub(crate) const ARGUMENT_UNITS: usize = 8 << 20;
+    /// One backing store, including capacity reserved for later growth.
+    pub(crate) const BUFFER_BYTES: usize = 1 << 20;
     pub(crate) const SCRIPT_STACK: usize = 16 << 20;
-    pub(crate) const LOOP_ITERATIONS: u64 = 20_000_000;
-    pub(crate) const RECURSION: usize = 400;
+    /// Combined scheme, authority and visible path before the question
+    /// crosses the worker channel. Includes room for brackets and port.
+    pub(crate) const QUESTION_BYTES: usize = 1 << 20;
+    pub(crate) const HEAP_BYTES: usize = 32 << 20;
+    pub(crate) const STEPS: u64 = 1_000_000;
+    pub(crate) const RECURSION: usize = 64;
     #[cfg(any(test, not(target_os = "macos")))]
     pub(crate) const CACHED_SCRIPTS: usize = 8;
     pub(crate) const CACHED_NAMES: usize = 256;

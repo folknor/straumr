@@ -11,6 +11,40 @@ use std::sync::{
 };
 use straumr_base::time::Cutoff;
 use straumr_diagnostics::{gather, report};
+/// Bound the caller's copy before formatting it. Never take a clone
+/// of the target, which could include a hidden path of arbitrary length.
+pub(super) struct Input {
+    url: String,
+    host: String,
+}
+impl Input {
+    pub(super) fn of(target: &Target) -> Result<Self> {
+        let name = match target.host.identity() {
+            url::Host::Domain(name) => name.len(),
+            _ => 47,
+        };
+        let path = if target.shows_path() {
+            target.path.len()
+        } else {
+            1
+        };
+        if target
+            .scheme()
+            .as_str()
+            .len()
+            .saturating_add(name)
+            .saturating_add(path)
+            .saturating_add(9)
+            > limits::QUESTION_BYTES
+        {
+            return Err(Error::Script(ScriptFailure::ExecutionLimit));
+        }
+        Ok(Self {
+            url: target.pac_url(),
+            host: target.host(),
+        })
+    }
+}
 pub(super) struct Question {
     url: String,
     host: String,
@@ -94,6 +128,9 @@ impl Worker {
     /// the very context that did not answer. Whoever calls this holds the turn, and gathers
     /// what is reported until that is over.
     pub(super) fn ask(&mut self, target: &Target, budget: &Cutoff) -> Result<String> {
+        self.ask_input(Input::of(target)?, budget)
+    }
+    pub(super) fn ask_input(&mut self, input: Input, budget: &Cutoff) -> Result<String> {
         if budget.expired() {
             return Err(Error::Script(ScriptFailure::BudgetSpent));
         }
@@ -119,8 +156,8 @@ impl Worker {
         }
         let (reply, rx) = async_channel::bounded(1);
         let question = Question {
-            url: target.pac_url(),
-            host: target.host(),
+            url: input.url,
+            host: input.host,
             reply,
             budget: budget.clone(),
         };

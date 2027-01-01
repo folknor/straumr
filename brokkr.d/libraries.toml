@@ -126,6 +126,14 @@ no_default_features = true
 features = ["failure"]
 
 [[lint_sweep]]
+name = "library-feature-local-time"
+resolve = "alone"
+when = "off"
+packages = ["straumr-host"]
+no_default_features = true
+features = ["local-time"]
+
+[[lint_sweep]]
 name = "library-feature-process"
 resolve = "alone"
 when = "off"

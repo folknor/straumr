@@ -12,7 +12,7 @@ pub(crate) type HostName = dyn Fn(&Cutoff) -> std::io::Result<Option<String>> + 
 /// lookups are separate from the DNS answers visible to JavaScript.
 #[derive(Clone, Default)]
 pub struct PacInputs {
-    pub(crate) dates: Option<Arc<DateSources>>,
+    pub(crate) dates: Arc<DateSources>,
     pub(crate) dns: Option<straumr_base::Shared<Resolve>>,
     pub(crate) probe: Option<straumr_base::Shared<Probe>>,
     pub(crate) host: Option<straumr_base::Shared<HostName>>,
@@ -21,7 +21,7 @@ pub struct PacInputs {
 impl std::fmt::Debug for PacInputs {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PacInputs")
-            .field("dates", &self.dates.is_some())
+            .field("dates", &self.dates.supplied)
             .field("dns", &self.dns.is_some())
             .field("probe", &self.probe.is_some())
             .field("host", &self.host.is_some())
@@ -32,19 +32,18 @@ impl std::fmt::Debug for PacInputs {
 impl PacInputs {
     /// JavaScript Date and the PAC date functions use these sources on load,
     /// on each call and on restart. They do not affect deadlines. By default
-    /// Boa uses system time and zone, falling back to UTC for an unknown offset.
+    /// the host supplies system time and zone, falling back to UTC for an unknown offset.
     /// Supply Unix milliseconds and offset east of UTC in seconds at Unix seconds.
-    /// Boa also asks for offsets at local civil timestamps, so constructors and
-    /// setters can disagree with getters at daylight saving transitions.
     pub fn dates(
         mut self,
         millis: impl Fn() -> i64 + Send + Sync + 'static,
         offset: impl Fn(i64) -> i32 + Send + Sync + 'static,
     ) -> Self {
-        self.dates = Some(Arc::new(DateSources {
+        self.dates = Arc::new(DateSources {
+            supplied: true,
             millis: straumr_base::panics::Contained::new(Box::new(millis)),
             offset: straumr_base::panics::Contained::new(Box::new(offset)),
-        }));
+        });
         self
     }
     pub fn dns(
@@ -78,6 +77,27 @@ impl PacInputs {
 }
 
 pub(crate) struct DateSources {
+    supplied: bool,
     pub(crate) millis: straumr_base::panics::Contained<Box<dyn Fn() -> i64 + Send + Sync>>,
     pub(crate) offset: straumr_base::panics::Contained<Box<dyn Fn(i64) -> i32 + Send + Sync>>,
+}
+
+impl Default for DateSources {
+    fn default() -> Self {
+        use straumr_base::time::{UnixSecond, unix};
+        Self {
+            supplied: false,
+            millis: straumr_base::panics::Contained::new(Box::new(|| {
+                let now =
+                    unix(&straumr_host::SystemClock).expect("system clock before the Unix epoch");
+                now.second()
+                    .get()
+                    .saturating_mul(1000)
+                    .saturating_add(i64::from(now.subsec_nanos() / 1_000_000))
+            })),
+            offset: straumr_base::panics::Contained::new(Box::new(|seconds| {
+                straumr_host::local_time::offset_seconds(UnixSecond::new(seconds))
+            })),
+        }
+    }
 }

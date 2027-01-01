@@ -1,4 +1,4 @@
-//! PAC scripts on the Boa engine. Each script has its own thread, so one that
+//! PAC scripts on the portable interpreter. Each script has its own thread, so one that
 //! does not finish is left behind and its caller goes on.
 // CFNetwork runs even inline scripts on macOS.
 #[cfg(test)]
@@ -10,6 +10,7 @@ mod document;
 #[cfg(any(test, not(target_os = "macos")))]
 mod load;
 mod names;
+#[cfg(test)]
 mod place;
 
 use crate::error::{LookupError as Error, LookupResult as Result};
@@ -18,11 +19,9 @@ use crate::target::Target;
 use crate::work::Turn;
 #[cfg(any(test, not(target_os = "macos")))]
 use crate::work::{Allowance, Runner};
-use boa_engine::{Context, JsError, JsObject, JsString, JsValue, Source as Code};
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
-    marker::PhantomData,
     sync::Arc,
 };
 
@@ -31,14 +30,11 @@ use crate::error::ScriptFailure;
 use crate::error::WorkerFailure;
 use crate::model::ProxyPacShortage as Shortage;
 use crate::telemetry::Event;
-use crate::tuning::{DateSources, pac as limits};
+use crate::tuning::pac as limits;
 use names::Told;
 use straumr_base::time::Cutoff;
 use straumr_diagnostics::report;
 
-/// The date and time functions, which follow Chromium.
-// embedded: JavaScript evaluated before every PAC script.
-const PRELUDE: &str = include_str!("prelude.js");
 /// The function that every script defines.
 const ENTRY_POINT: &str = "FindProxyForURL";
 
@@ -102,27 +98,6 @@ impl Runtime {
     }
 }
 
-struct ScriptClock {
-    monotonic: boa_engine::context::time::StdClock,
-    dates: Arc<DateSources>,
-}
-
-impl boa_engine::context::Clock for ScriptClock {
-    fn now(&self) -> boa_engine::context::time::JsInstant {
-        self.monotonic.now()
-    }
-
-    fn system_time_millis(&self) -> i64 {
-        (self.dates.millis)()
-    }
-}
-
-impl boa_engine::context::HostHooks for ScriptClock {
-    fn local_timezone_offset_seconds(&self, seconds: i64) -> i32 {
-        (self.dates.offset)(seconds)
-    }
-}
-
 mod functions;
 mod program;
 mod worker;
@@ -130,8 +105,8 @@ use worker::Worker;
 
 /// A loaded script. Calls run one at a time.
 ///
-/// Loops, recursion and the time of each call are bounded. Memory is not:
-/// Boa offers no limit, so a hostile script can exhaust it.
+/// The portable interpreter accepts a subset of JavaScript. Its 32 MiB heap
+/// includes syntax, retained values, temporary values and the answer copy.
 pub struct PacScript {
     callers: crate::work::Callers,
     timeout: straumr_base::time::Timeout,
@@ -192,6 +167,8 @@ impl PacScript {
     /// What the script answers, such as `PROXY a:1; DIRECT`. It sees no
     /// query or login, and only the origin of a secure URL.
     ///
+    /// Answers longer than 65,536 UTF-16 code units fail with
+    /// [`ScriptFailure::ExecutionLimit`].
     /// Waiting for the calls before this one takes of its time too.
     pub fn find_proxy(&self, target: &Target) -> Result<String> {
         straumr_diagnostics::told_after(|| {
@@ -222,13 +199,13 @@ impl Shared {
             .admit(runner, runner.claim_turn(&self.worker))
             .await
             .map_err(|_| Error::LookupCapacity)?;
-        let target = target.clone();
+        let input = worker::Input::of(target)?;
         // The script can hang, and the caller can stop polling without dropping
         // the future. A third party must return the turn and report quarantine
         // even if no other question follows. Reporting on the script thread
         // could also deadlock a logger that asks the same script.
         claim
-            .run(time, move |worker, budget| worker.ask(&target, budget))
+            .run(time, move |worker, budget| worker.ask_input(input, budget))
             .await
             .unwrap_or_else(|error| {
                 let why = WorkerFailure::Start(error.into());
@@ -247,8 +224,8 @@ fn evaluate<T>(deadline: Cutoff, loading: bool, run: impl FnOnce() -> T) -> T {
     result
 }
 
-/// What one call may spend in the host functions. Boa's loop and recursion
-/// limits count bytecode, and the caller's timeout only stops waiting, so
+/// What one call may spend in the host functions. The interpreter's step and recursion
+/// limits count syntax nodes, and the caller's timeout only stops waiting, so
 /// native work has to bound itself or it keeps the worker thread busy after
 /// the caller has gone on. Running out throws instead of answering false: a
 /// false would let a client pad its own URL until a rule stops matching.
@@ -330,48 +307,6 @@ enum Refused {
     /// For want of this, which [`fell_short`] was told.
     Short(Shortage),
 }
-enum OfHost {}
-/// What the exception holds, out of the script's reach: that it is ours, the number of
-/// the load or call that it belongs to, and the place of its cause in [`WorkBudget::short`] of that
-/// one, or none if it was late. Nothing that the script can read or make tells it apart from an
-/// exception of its own.
-type Exception = (PhantomData<OfHost>, u64, Option<usize>);
-
-impl Refused {
-    fn thrown(self, context: &Context) -> JsError {
-        let cause = match self {
-            Self::Late => None,
-            Self::Short(cause) => {
-                let noted = BUDGET.with_borrow(|budget| {
-                    let short = &budget.as_ref()?.short;
-                    short.iter().position(|one| *one == cause)
-                });
-                Some(noted.expect("a shortage is noted before it is thrown"))
-            }
-        };
-        let data: Exception = (PhantomData, EVALUATIONS.get(), cause);
-        let error = context.intrinsics().constructors().error().prototype();
-        JsError::from_opaque(JsObject::from_proto_and_data(error, data).into())
-    }
-
-    /// Whether what ended the present call is such an exception. One that was kept from an
-    /// earlier call is the script's.
-    fn of(error: &JsError) -> Option<Self> {
-        let thrown = error.as_opaque()?.as_object()?;
-        let data = thrown.downcast_ref::<Exception>()?;
-        if data.1 != EVALUATIONS.get() {
-            return None;
-        }
-        let Some(cause) = data.2 else {
-            return Some(Self::Late);
-        };
-        BUDGET.with_borrow(|budget| {
-            let cause = budget.as_ref()?.short.get(cause)?;
-            Some(Self::Short(*cause))
-        })
-    }
-}
-
 /// Run `work` against this call's budget; None from it means spent.
 fn spend<T>(work: impl FnOnce(&mut WorkBudget) -> Option<T>) -> std::result::Result<T, Refused> {
     let done = BUDGET.with_borrow_mut(|budget| {

@@ -111,7 +111,7 @@ locally resolving SOCKS 5 tunnel can try (four by default).
 | `native-roots` | no | Root certificates installed on Unix; elsewhere only `SSL_CERT_FILE` / `SSL_CERT_DIR` |
 | `system-trust` | no | `shared_system` of both connectors, and `Trust::system` for `TlsPolicy::with_trust` |
 | `tokio` | no | `ProxyConnector::connect_tokio` on Tokio sockets |
-| `pac` | no | Enables `http-connector` and portable PAC script evaluation via Boa (see [PAC scripts](#pac-scripts)) |
+| `pac` | no | Enables `http-connector` and portable PAC script evaluation (see [PAC scripts](#pac-scripts)) |
 
 The portable WPAD search also uses `public-suffix` to stop before an ICANN
 public suffix. With this feature off on `straumr-proxy`, it searches only
@@ -181,18 +181,20 @@ and `socks5h://` delegate DNS resolution to the proxy.
 ## PAC scripts
 
 Windows (WinHTTP) and macOS (CFNetwork) evaluate system PAC scripts natively.
-On other platforms, enable the `pac` feature (Boa engine); without it, a
+On other platforms, enable the `pac` feature; without it, a
 system-configured PAC script fails and WPAD discovery finds nothing.
 A script given as text (`Resolver::pac_script`, `PacSource::inline`) runs natively
-on macOS and requires `pac` on every other platform, Windows included. The
-dependency on Boa is probably temporary.
+on macOS and requires `pac` on every other platform, Windows included.
 
-Boa bounds execution time and loop iterations, but not memory, and scripts run
-in-process. With WPAD auto-discovery enabled, the script URL may come from DHCP
+The portable interpreter runs a subset of JavaScript in the application.
+Each worker has a 32 MiB script heap covering parsing, globals and calls,
+a 16 MiB stack and separate bounds on inputs, DNS and output. Unsupported
+syntax fails to load. Check your script with the portable interpreter before
+enabling discovery. With WPAD auto-discovery enabled, the script URL may come from DHCP
 or unauthenticated `http://wpad.<domain>/wpad.dat`. Leave `pac` or discovery
 disabled on untrusted networks.
 
-Boa's scripts are fetched here. `Resolver::with_pac_tls(policy)` says whom to trust for one at an
+The portable engine fetches its own scripts. `Resolver::with_pac_tls(policy)` says whom to trust for one at an
 `https` location, such as a server with a certificate of a private authority. What is set for
 proxies and origins does not apply to it.
 

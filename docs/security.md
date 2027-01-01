@@ -63,7 +63,7 @@ limits.
   including compression (`permessage-deflate`), are not implemented.
 - **`straumr-proxy`:** proxy discovery, `NO_PROXY` matching, HTTP `CONNECT`,
   SOCKS4/4a/5/5h, TLS to `https` proxies, Basic/Digest/NTLM/SSPI proxy
-  authentication, and PAC evaluation (native on Windows/macOS, opt-in Boa
+  authentication, and PAC evaluation (native on Windows/macOS, opt-in portable interpreter
   elsewhere).
 - **`straumr-sftp`:** SFTP version 3 client over the system `ssh` binary. The
   external `ssh` process performs SSH key exchange, authentication and
@@ -460,7 +460,7 @@ Every published crate sets either `#![forbid(unsafe_code)]` or
   (`src/web/files/disk/windows.rs`).
 
 Third-party Rust dependencies such as `getrandom`, `rustix`, `socket2`, `tokio`,
-`windows-sys`, and `boa_engine` contain `unsafe` of their own. TLS uses
+and `windows-sys` contain `unsafe` of their own. TLS uses
 `straumr_base::entropy::OsRng` by default, which draws from `getrandom`.
 Applications can supply their own `EntropySource`. Pass it to
 `straumr_base::entropy::SharedEntropy::new`, or use `SharedEntropy::from_arc`
@@ -540,9 +540,8 @@ These stay as they are:
 - **PAC scripts and WPAD (`straumr-proxy`):** on Windows and macOS, system PAC
   scripts are evaluated by WinHTTP and CFNetwork, on macOS also every script given
   as text. Elsewhere, and for a text on Windows, enabling the `pac`
-  feature runs untrusted JavaScript in-process on Boa; time, recursion, and
-  loop iterations are bounded, but memory is not, so a hostile script can
-  exhaust process memory. With WPAD auto-discovery enabled, the script URL may
+  feature runs a JavaScript subset in-process. Each worker has a 32 MiB
+  script heap and [separate bounds on stack, inputs, DNS and execution](proxy-discovery.md#portable-pac-language-and-resource-limits). With WPAD auto-discovery enabled, the script URL may
   come from DHCP or unauthenticated `http://wpad.<domain>/wpad.dat`. If a
   system PAC script is unreachable, resolution falls back to manual proxies and
   then direct unless `PacFailure::Error` is configured. Leave `pac` and

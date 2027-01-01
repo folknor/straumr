@@ -7,6 +7,8 @@ mod clock;
 #[cfg(feature = "dns")]
 pub mod dns;
 pub mod failure;
+#[cfg(feature = "local-time")]
+pub mod local_time;
 mod locks;
 pub mod process;
 mod sleeper;

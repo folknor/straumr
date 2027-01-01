@@ -157,7 +157,7 @@ straumr-proxy/src/bypass.rs
 straumr-proxy/src/matching/
 straumr-proxy/src/target.rs
 
-= not: Boa reads a script and runs it, on a thread of its own that goes on after a call. The counters of the engine have no place for that. The tests of the crate have the limits, and hold the functions that a script calls to what the reference of PAC says
+= not: The portable PAC interpreter reads a script and runs it, on a thread of its own that goes on after a call. The counters of the engine have no place for that. The tests of the crate have the limits, and hold the functions that a script calls to what the reference of PAC says
 straumr-proxy: PacScript::new PacScript::with_runtime
 straumr-proxy/src/pac/
 

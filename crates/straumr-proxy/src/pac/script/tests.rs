@@ -1,8 +1,8 @@
 use super::worker::State;
 use super::*;
 use super::{
-    functions::FUNCTIONS,
     names::{NAMES, resolve},
+    program::host::FUNCTIONS,
     program::load,
     testing::SCRIPT_TIME,
 };
@@ -353,21 +353,15 @@ fn no_host_function_begins_past_the_deadline() {
         let list = vec![IpAddr::from([192, 0, 2, 1])];
         names.know("cached.x", straumr_base::time::now(&*clock), list);
     });
-    arm(time(long), false);
-    let mut program = load(
-        "var seen = 0; var arg = { toString: function () { seen++; return 'cached.x'; } };
-         function FindProxyForURL(u, h) { return ''; }",
-    )
-    .unwrap();
-    let context = &mut program.context;
-    for (name, _, _) in FUNCTIONS {
-        let call = format!("seen = 0; {name}(arg, '192.0.2.0', '255.255.255.0'); seen");
+    for &(name, _) in FUNCTIONS {
+        let script = format!("var seen = 0; var arg = {{ toString: function () {{ seen++; return 'cached.x'; }} }};
+         function FindProxyForURL(u, h) {{ if (u) return String(seen); seen = 0; {name}(arg, '192.0.2.0', '255.255.255.0'); return String(seen); }}");
         arm(time(long), false);
-        assert!(context.eval(Code::from_bytes(&call)).is_ok(), "{name}");
+        let mut program = load(&script).unwrap();
+        assert!(program.ask("", "").is_ok(), "{name}");
         arm(time(Duration::ZERO), false);
-        assert!(context.eval(Code::from_bytes(&call)).is_err(), "{name}");
-        let seen = context.eval(Code::from_bytes("seen")).unwrap();
-        assert_eq!(seen.as_number(), Some(0.0), "{name}");
+        assert!(program.ask("", "").is_err(), "{name}");
+        assert_eq!(program.ask("read", "").unwrap(), "0", "{name}");
     }
     // Nor for the top level of a script.
     let text = "getClientVersion(); function FindProxyForURL(u, h) { return ''; }";
@@ -423,4 +417,232 @@ fn standalone_script_rejects_discovery_callbacks_before_loading() {
         result,
         Err(Error::Script(ScriptFailure::DiscoveryInputs))
     ));
+}
+
+#[test]
+fn portable_limits_refuse_oversize_values_and_keep_the_worker_usable() {
+    let text = format!(
+        "var calls = 0;
+         function FindProxyForURL() {{
+            switch (++calls) {{
+                case 1: return String.fromCodePoint(128512).repeat({half});
+                case 2: return String.fromCodePoint(128512).repeat({half}) + 'x';
+                case 3: return String(new ArrayBuffer({buffer}).byteLength);
+                case 4: new ArrayBuffer(1, {{maxByteLength: {buffer} + 1}}); break;
+                case 5: shExpMatch('a'.repeat({argument} + 1), '*'); break;
+                default: return 'DIRECT';
+            }}
+            return 'unexpected';
+         }}",
+        half = limits::ANSWER_UNITS / 2,
+        buffer = limits::BUFFER_BYTES,
+        argument = limits::ARGUMENT_UNITS,
+    );
+    let script = PacScript::new(&text, Timeout::After(SCRIPT_TIME)).unwrap();
+    let target = Target::parse("http://a.x/").unwrap();
+    let ask = || script.find_proxy(&target);
+    assert_eq!(ask().unwrap(), "\u{1f600}".repeat(limits::ANSWER_UNITS / 2));
+    assert!(matches!(
+        ask(),
+        Err(Error::Script(ScriptFailure::ExecutionLimit))
+    ));
+    assert_eq!(ask().unwrap(), limits::BUFFER_BYTES.to_string());
+    for _ in 0..2 {
+        assert!(matches!(
+            ask(),
+            Err(Error::Script(ScriptFailure::Threw { .. }))
+        ));
+    }
+    assert_eq!(ask().unwrap(), "DIRECT");
+}
+
+#[test]
+fn a_western_offset_is_still_in_december_at_the_epoch() {
+    let script = PacScript::with_runtime(
+        "function FindProxyForURL() {
+           return [Date.now(), timeRange(23), timeRange(0,'GMT'),
+                   weekdayRange('WED'), weekdayRange('THU','GMT'),
+                   dateRange(1969), dateRange(1970,'GMT')].join(' ');
+         }",
+        Timeout::After(SCRIPT_TIME),
+        Arc::new(straumr_host::SystemClock).into(),
+        crate::PacScriptTuning {
+            inputs: crate::PacInputs::default().dates(|| 0, |_| -1800),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        script
+            .find_proxy(&Target::parse("http://a.x/").unwrap())
+            .unwrap(),
+        "0 true true true true true true"
+    );
+}
+
+#[test]
+fn small_heap_bounds_parsing_loading_and_host_temporaries() {
+    use program::bounded;
+    const BYTES: usize = 32 << 10;
+    let arm_load = || {
+        arm(
+            Cutoff::after(Arc::new(straumr_host::SystemClock), SCRIPT_TIME),
+            true,
+        );
+    };
+    for setup in [
+        "var x=1;".repeat(500),
+        "var keep=[]; while(true) keep.push('x'.repeat(2048));".into(),
+        "var a=[]; for(var i=0;i<40;i++) a.push(new ArrayBuffer(1024));".into(),
+        "var a={}; for(var i=0;i<500;i++) a[i]={next:a};".into(),
+        "sortIpAddressList('::1;'.repeat(2000));".into(),
+        "var s='a'.repeat(16000); var t=s+s;".into(),
+    ] {
+        arm_load();
+        let source = format!("{setup} function FindProxyForURL(){{return 'DIRECT';}}");
+        assert!(
+            matches!(bounded(&source, BYTES), Err(ScriptFailure::ExecutionLimit)),
+            "{setup}"
+        );
+    }
+    arm_load();
+    let mut program = bounded("function FindProxyForURL(){return 'DIRECT';}", BYTES).unwrap();
+    assert_eq!(program.ask("", "").unwrap(), "DIRECT");
+}
+
+#[test]
+fn retained_values_stay_charged_and_cycles_are_reclaimed_after_failure() {
+    let mut program = program::bounded(
+        "var kept=[];
+         function FindProxyForURL(url,host){
+             if(host==='grow') kept.push('x'.repeat(4096));
+             if(host==='reset') kept=[];
+             if(host==='loop'){
+               var tmp=[];
+               try{while(true){tmp.push([tmp,'x'.repeat(1024)]);}}
+               catch(e){return 'DIRECT';}
+             }
+             return String(kept.length);
+         }",
+        64 << 10,
+    )
+    .unwrap();
+    for _ in 0..20 {
+        let mut accepted = 0;
+        for _ in 0..16 {
+            match program.ask("", "grow") {
+                Ok(n) => {
+                    accepted += 1;
+                    assert_eq!(n, accepted.to_string());
+                }
+                Err(ScriptFailure::ExecutionLimit) => break,
+                Err(e) => panic!("{e:?}"),
+            }
+        }
+        assert!((2..16).contains(&accepted));
+        assert_eq!(program.ask("", "reset").unwrap(), "0");
+        assert!(matches!(
+            program.ask("", "loop"),
+            Err(ScriptFailure::ExecutionLimit)
+        ));
+        assert_eq!(program.ask("", "ok").unwrap(), "0");
+    }
+}
+
+#[test]
+fn syntax_and_runtime_depth_are_independently_bounded() {
+    for expression in [
+        "(".repeat(10000) + "true" + &")".repeat(10000),
+        "1+".repeat(10000) + "1",
+    ] {
+        let source = format!("var x={expression};function FindProxyForURL(){{return 'DIRECT';}}");
+        assert!(matches!(load(&source), Err(ScriptFailure::ExecutionLimit)));
+    }
+}
+
+#[test]
+fn a_large_pac_table_survives_repeated_questions_on_one_heap() {
+    use std::fmt::Write;
+    let mut s = String::from("var domains={");
+    for i in 0..2600 {
+        write!(s, "'office-{i}.corp.example':1,").unwrap();
+    }
+    s.push_str("};var patterns=[");
+    for i in 0..300 {
+        write!(s, "'http://cdn-{i}.example/*',").unwrap();
+    }
+    s.push_str(
+        "];
+        var known=Object.prototype.hasOwnProperty;
+        function listed(host){
+            var at=0;
+            do {
+                if(known.call(domains,host.substring(at))) return true;
+                at=host.indexOf('.',at)+1;
+            } while(at>0);
+            return false;
+        }
+        function FindProxyForURL(url,host){
+            if(listed(host.toLowerCase())) return 'DIRECT';
+            for(var i=0;i<patterns.length;i++){
+                if(shExpMatch(url,patterns[i])) return 'PROXY cdn:80';
+            }
+            return 'PROXY other:80';
+        }",
+    );
+    let mut program = program::bounded(&s, 2 << 20).unwrap();
+    for _ in 0..3 {
+        arm(
+            Cutoff::after(Arc::new(straumr_host::SystemClock), SCRIPT_TIME),
+            false,
+        );
+        assert_eq!(
+            program.ask("", "X.OFFICE-0.CORP.EXAMPLE").unwrap(),
+            "DIRECT"
+        );
+        assert_eq!(
+            program
+                .ask("http://cdn-299.example/a", "cdn-299.example")
+                .unwrap(),
+            "PROXY cdn:80"
+        );
+        assert_eq!(
+            program
+                .ask("http://other.example/a", "other.example")
+                .unwrap(),
+            "PROXY other:80"
+        );
+    }
+}
+
+#[test]
+fn only_visible_target_bytes_cost_the_question_budget() {
+    let path = "x".repeat(limits::QUESTION_BYTES);
+    let script = PacScript::new(testing::PAC, Timeout::After(SCRIPT_TIME)).unwrap();
+    let ask = |scheme| {
+        script.find_proxy(&Target::parse(&format!("{scheme}://example.org/{path}")).unwrap())
+    };
+    assert!(matches!(
+        ask("http"),
+        Err(Error::Script(ScriptFailure::ExecutionLimit))
+    ));
+    assert_eq!(ask("https").unwrap(), "DIRECT");
+}
+
+#[test]
+fn retained_closures_keep_only_reachable_scopes() {
+    let mut p = program::bounded(
+        "var read;
+        function make(value){return function(){return value;};}
+        function FindProxyForURL(url,host){
+            if(host)read=make(host.repeat(4096));
+            return read();
+        }",
+        32 << 10,
+    )
+    .unwrap();
+    for ch in ["x", "y"].into_iter().cycle().take(40) {
+        assert_eq!(p.ask("", ch).unwrap(), ch.repeat(4096));
+        assert_eq!(p.ask("", "").unwrap(), ch.repeat(4096));
+    }
 }

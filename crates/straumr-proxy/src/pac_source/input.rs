@@ -110,12 +110,31 @@ impl ScriptLocation {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct ScriptText(Arc<SecretText>);
+#[derive(Clone, PartialEq, Eq)]
+pub struct ScriptText(Arc<Inline>);
+
+#[derive(PartialEq, Eq)]
+struct Inline {
+    // Only a filter. Equal hashes still require identical source text.
+    hash: u64,
+    text: SecretText,
+}
+
+impl std::fmt::Debug for ScriptText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ScriptText(..)")
+    }
+}
+
+impl std::hash::Hash for ScriptText {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_u64(self.0.hash);
+    }
+}
 impl Deref for ScriptText {
     type Target = str;
     fn deref(&self) -> &str {
-        &self.0
+        &self.0.text
     }
 }
 impl ScriptText {
@@ -126,7 +145,14 @@ impl ScriptText {
         }
         #[cfg(not(feature = "pac"))]
         let _ = backend;
-        Some(Self(Arc::new(text.into())))
+        use std::hash::{BuildHasher, RandomState};
+        // Independently supplied copies need the same key. Do the linear work
+        // here, before the script cache lock, including for eviction.
+        static KEYS: std::sync::LazyLock<RandomState> = std::sync::LazyLock::new(RandomState::new);
+        Some(Self(Arc::new(Inline {
+            hash: KEYS.hash_one(text),
+            text: text.into(),
+        })))
     }
 }
 
@@ -163,5 +189,37 @@ impl From<&str> for ScriptLocation {
 impl From<&str> for ScriptText {
     fn from(raw: &str) -> Self {
         Self::checked(raw, ScriptKind::Text.backend()).unwrap()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inline_keys_hash_one_word_and_compare_the_whole_text_on_collision() {
+        use std::hash::{Hash, Hasher};
+        #[derive(Default)]
+        struct Count(usize);
+        impl Hasher for Count {
+            fn write(&mut self, bytes: &[u8]) {
+                self.0 += bytes.len();
+            }
+            fn finish(&self) -> u64 {
+                self.0 as u64
+            }
+        }
+        let text = "a".repeat(4096);
+        let key = ScriptText::from(text.as_str());
+        let mut count = Count::default();
+        key.hash(&mut count);
+        assert_eq!(count.finish(), 8);
+        let other = ScriptText(Arc::new(Inline {
+            hash: key.0.hash,
+            text: "b".repeat(text.len()).into(),
+        }));
+        let keys = std::collections::HashSet::from([key]);
+        assert!(keys.contains(&ScriptText::from(text.as_str())));
+        assert!(!keys.contains(&other));
     }
 }

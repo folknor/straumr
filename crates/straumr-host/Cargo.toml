@@ -13,6 +13,7 @@ categories = ["os", "network-programming"]
 all-features = true
 
 [features]
+local-time = ["dep:time"]
 failure = ["dep:rustix", "straumr-base/shortage"]
 process = ["failure", "rustix/event", "rustix/fs", "rustix/process", "dep:windows-sys"]
 tokio = ["dep:tokio"]
@@ -27,6 +28,7 @@ dns = ["failure", "dep:libc", "dep:errno"]
 observer = ["straumr-diagnostics/observer"]
 
 [dependencies]
+time = { workspace = true, optional = true }
 straumr-base.workspace = true
 tokio = { workspace = true, optional = true, features = ["rt", "time"] }
 straumr-diagnostics.workspace = true

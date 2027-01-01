@@ -154,6 +154,7 @@ pub enum ScriptFailure {
     /// While it was loaded the script had to do without something, and then it did not load.
     /// Whether that is why, and whether it works, is not known. The event `ProxyPacShortage` says what it was.
     Inconclusive,
+    /// A portable script exceeded its memory, depth, work, question or answer limit.
     ExecutionLimit,
     /// The engine failed, and says so itself.
     Engine,
@@ -223,7 +224,7 @@ impl fmt::Display for ScriptFailure {
             }
             Self::Shortage(_) => ("this host could not do what the script asked for", None),
             Self::Inconclusive => ("the script did not load without what it lacked", None),
-            Self::ExecutionLimit => ("the script exceeded an engine execution limit", None),
+            Self::ExecutionLimit => ("the script exceeded an execution or answer limit", None),
             Self::Engine => ("the script engine failed", None),
             Self::DoesNotLoad { at } => ("the script does not load", at.as_ref()),
             Self::Threw { at } => ("the script failed", at.as_ref()),
@@ -239,13 +240,9 @@ impl fmt::Display for ScriptFailure {
     }
 }
 
-/// A place in a PAC script, both counted from one, as its engine tells it. That is a
-/// hint for whoever maintains the script: one that wants to can make it up.
-///
-/// For an `Error` it is where that was made. For what fails in one of the date functions,
-/// in a function of this host or in `eval` it is the place in the script that called.
-/// Some errors that the engine raises itself, such as for a name that is not defined, it
-/// places only at the expression or the function around them.
+/// A position in the script, counting lines and columns from one.
+/// Errors carry the position where they were made. A missing name can
+/// point to its enclosing function. The engine never parses thrown text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct ScriptPosition {

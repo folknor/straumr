@@ -2,8 +2,9 @@ coqui-proxy | https://github.com/Boriken-Dev/coqui-proxy
 Commit 91191c86ac4bf093dcfa721131b572f3a75ec3e6
 License: MIT OR Apache-2.0 (LICENSES/coqui-proxy-APACHE, LICENSES/coqui-proxy-MIT)
 MIT: Copyright (c) 2026 jose-pr <jose-pr@coqui.dev>
-src/pac/prelude.js is taken from it. Changed there: the date is read directly and
-not through a replaceable __clock. Adapted and largely rewritten from upstream:
+The PAC date predicates from its JavaScript prelude were rewritten in Rust
+in src/pac/script/program/dates.rs, using injected clocks and calendar fields.
+Adapted and largely rewritten from upstream:
 src/bypass.rs, src/matching/prefix.rs, src/auth/sspi.rs, src/system, src/helpers, src/pac and the
 settings dumps in their tests. Changed:
 values that cannot be read are errors, address rules have their own matcher and
@@ -18,9 +19,9 @@ License: MIT (LICENSES/rama-MIT)
 MIT: Copyright (c) 2022-2026 Glen Henri J. De Cauwsemaecker
 rama-pac/src/env/predicate.rs glob_match, adapted as the test oracle of the glob
 matcher in src/matching/glob.rs (the matcher itself is not derived from it), and
-convert_addr and localHostOrDomainIs, adapted in src/pac/script/functions.rs; the
+convert_addr and localHostOrDomainIs, adapted in src/pac/script/functions.rs and src/pac/script/program/host.rs; the
 per-evaluation budget idea of
-rama-pac/src/env/budget.rs, rewritten for one Boa thread. tests/pac.rs ports cases
+rama-pac/src/env/budget.rs, rewritten for one interpreter thread. tests/pac.rs ports cases
 from rama-pac/tests/suites/hostile.rs and env.rs, and testdata/representative.pac
 is rama-pac/tests/fixtures/representative.pac unchanged. tests/ and testdata/ are in the
 repository and not in the published package.

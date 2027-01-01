@@ -234,8 +234,8 @@ fn a_padded_url_cannot_stop_a_rule_from_matching() {
     );
 }
 
-/// A runaway call is cut off, by Boa's loop limit or by the timeout. After
-/// the loop limit the worker goes on serving; after a timeout later calls are
+/// A runaway call is cut off, by the interpreter step limit or by the timeout. After
+/// the step limit the worker goes on serving; after a timeout later calls are
 /// refused for a while, so a looping script costs one thread. Either way no
 /// call waits much past the timeout.
 #[test]
@@ -354,7 +354,7 @@ fn a_microtask_chain_is_not_run() {
     still_direct(&s, "chain");
 }
 
-/// `alert` writes nowhere, so spamming it costs only the loop. Boa may refuse
+/// `alert` writes nowhere, so spamming it costs only the loop. The interpreter may refuse
 /// a call with 100,000 arguments past any `try`; that fails the call, never
 /// routes it, and the next host is served.
 #[test]

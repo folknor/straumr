@@ -369,7 +369,9 @@ fn ask(host: &str, deadline: &Cutoff, runtime: &Runtime) -> Result<Asked, Lack> 
             if list.len() > limits::DNS_ADDRESSES {
                 Err(Unresolved::TooMany)
             } else {
-                Ok(list)
+                // A supplied resolver may return a tiny answer with an
+                // arbitrarily large capacity. Retain only the bounded slice.
+                Ok(Vec::from(&list[..]))
             }
         });
         (straumr_base::time::now(runtime.clock.as_ref()), answer)

@@ -20,9 +20,9 @@ public-suffix = ["straumr-dial/public-suffix", "straumr-http?/public-suffix"]
 http-connector = []
 # Dial on tokio sockets. The caller's runtime needs IO and time enabled.
 tokio = ["dep:tokio", "straumr-dial/tokio", "straumr-http?/tokio"]
-# Run PAC scripts with the Boa engine. macOS runs them natively, and Windows
+# Run PAC scripts with the portable interpreter. macOS runs them natively, and Windows
 # all but those given as text.
-pac = ["http-connector", "dep:straumr-http", "dep:boa_engine", "dep:straumr-pki", "straumr-host/dns"]
+pac = ["http-connector", "dep:straumr-http", "dep:straumr-pki", "straumr-host/dns", "straumr-host/local-time"]
 webpki-roots = ["straumr-dial/webpki-roots", "straumr-http?/webpki-roots"]
 native-roots = ["straumr-dial/native-roots", "straumr-http?/native-roots"]
 # Trust what the machine trusts, see `straumr_tls::tls::Trust::system`.
@@ -47,7 +47,6 @@ bytes.workspace = true
 http.workspace = true
 percent-encoding.workspace = true
 tokio = { workspace = true, optional = true, features = ["net", "rt"] }
-boa_engine = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
