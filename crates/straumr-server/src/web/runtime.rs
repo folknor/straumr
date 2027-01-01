@@ -284,7 +284,7 @@ impl Local {
 }
 
 /// Every field is named, so that a new one does not compile until somebody has decided whether
-/// `docs/timeouts-and-errors.md` lists it. A test of the family compares the numbers there.
+/// `docs/timeouts-and-errors.md` lists it. `tuning::guide::guide_server` compares the numbers there.
 #[test]
 fn every_setting_of_the_server_is_known() {
     let Server {

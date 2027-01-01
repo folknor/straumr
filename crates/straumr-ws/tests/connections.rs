@@ -127,9 +127,9 @@ async fn measure() {
     assert!(idle <= 1536, "{idle} bytes per idle connection");
 
     // Idle means idle: nothing is polled, nothing allocated.
-    let allocations = GLOBAL.allocations();
+    let allocations = GLOBAL.requests();
     paused::pass(Duration::from_millis(200)).await;
-    let idle_allocations = GLOBAL.allocations() - allocations;
+    let idle_allocations = GLOBAL.requests() - allocations;
     assert!(idle_allocations < 10, "{idle_allocations} while idle");
 
     let update = PreparedMessage::new(r#"{"type":"entity","id":1}"#, &Default::default()).unwrap();

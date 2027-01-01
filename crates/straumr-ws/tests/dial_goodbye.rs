@@ -34,9 +34,7 @@ const DIAL_TIME: Duration = Duration::from_secs(10);
 const WRONG: &[u8] = b"HTTP/1.1 101 OK\r\nUpgrade: websocket\r\nConnection: upgrade\r\n\
     Sec-WebSocket-Accept: AAAAAAAAAAAAAAAAAAAAAAAAAAA=\r\n\r\n";
 
-#[path = "dial/closing.rs"]
-mod closing;
-use closing::{REFUSAL, announced, identity};
+use straumr_test_ws::closing::{REFUSAL, announced, identity};
 
 /// The server hands a connection over with a route that no WebSocket can take.
 struct Misled(Direct);

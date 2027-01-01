@@ -111,13 +111,17 @@ fn checked_envelope_profiles() {
     }
     assert!(Pbes2Limits::new(1024, 1..=1, crate::keys::pbes2::CipherPolicy::GcmOnly).is_ok());
     let docs = include_str!("../../../../../docs/tls-trust.md");
-    assert!(
-        docs.contains(
-            "| Default reader | 1,000-10,000,000 | 8-1,024 | AES-256-GCM and AES-256-CBC |"
-        )
+    let header = "| PBES2 profile | PBKDF2 iterations | Salt bytes | Ciphers |";
+    assert_eq!(docs.lines().filter(|line| *line == header).count(), 1);
+    let mut rows = docs.lines().skip_while(|line| *line != header).skip(1);
+    assert_eq!(rows.next(), Some("|---|---|---|---|"));
+    assert_eq!(
+        rows.next(),
+        Some("| Default reader | 1,000-10,000,000 | 8-1,024 | AES-256-GCM and AES-256-CBC |")
     );
-    assert!(
-        docs.contains("| Writer | 10,000-10,000,000 | 8-1,024 | AES-256-GCM and AES-256-CBC |")
+    assert_eq!(
+        rows.next(),
+        Some("| Writer | 10,000-10,000,000 | 8-1,024 | AES-256-GCM and AES-256-CBC |")
     );
     let write = Pbes2Limits::WRITE;
     let read = Pbes2Limits::DEFAULT;

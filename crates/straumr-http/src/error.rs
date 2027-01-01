@@ -530,10 +530,8 @@ impl Error {
     ) -> Self {
         let error: Arc<io::Error> = error.into();
         let origin = straumr_tls::StreamFailure::of(&error);
-        // Only shutdown closes our output. Until then Closed can be a
-        // stale connection, while a driver panic or failed wait is local.
         if let Some(peer) = peer
-            && straumr_dial::TlsFault::local_during_exchange(&origin)
+            && origin.local()
         {
             return Self::from_tls(peer, error);
         }

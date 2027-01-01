@@ -6,7 +6,10 @@ struct TimerId(u64);
 use super::*;
 use crate::locks::QueueTimeLock;
 use std::task::{Wake, Waker};
-use straumr_base::{time::Reading, wakers::wake_all};
+use straumr_base::{
+    time::{Reading, TimeBase},
+    wakers::wake_all,
+};
 
 pub(super) type Registration = Box<dyn Send>;
 
@@ -110,24 +113,28 @@ impl Shared {
         self: &Arc<Self>,
         id: WaiterId,
         at: Reading,
-    ) -> io::Result<Registration> {
+    ) -> Result<Registration, NoPlace> {
+        let base = self
+            .clock
+            .as_ref()
+            .map_or(TimeBase::System, |clock| clock.0.base());
+        #[expect(
+            clippy::expect_used,
+            reason = "the queue makes every deadline from its own clock"
+        )]
+        let at = at.on(base).expect("foreign queue deadline");
         let wake = Waker::from(Arc::new(Due(Arc::downgrade(self), id)));
         let Some(clock) = &self.clock else {
-            return straumr_host::SystemClock::register(
-                at.on(straumr_base::time::TimeBase::System)
-                    .ok_or_else(|| io::Error::other("foreign queue deadline"))?,
-                wake,
-            )
-            .map_err(io::Error::from);
+            return straumr_host::SystemClock::register(at, wake)
+                .map_err(|error| NoPlace::NoThread(Arc::new(error.into())));
         };
         let mut state = clock.0.lock();
         #[cfg(test)]
         if state.refuse {
-            return Err(io::Error::other("timer refused"));
+            return Err(NoPlace::NoThread(Arc::new(std::io::Error::other(
+                "timer refused",
+            ))));
         }
-        let at = at
-            .on(clock.0.base())
-            .ok_or_else(|| io::Error::other("foreign queue deadline"))?;
         if state.now >= at {
             drop(state);
             straumr_base::wakers::wake(wake);

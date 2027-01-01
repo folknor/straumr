@@ -7,7 +7,7 @@ use std::io::{self, Cursor, Read, Write};
 
 use straumr_ws::{Connection, MessageKind, Received, blocking::WebSocket};
 
-use straumr_test_base::{Counting, allocations};
+use straumr_test_base::{Counting, allocation_requests};
 
 #[global_allocator]
 static GLOBAL: Counting = Counting;
@@ -91,7 +91,7 @@ fn test_read_into_reused_buffer_allocates_nothing() {
     for i in 0..warm * KINDS {
         expect(&mut ws, &mut buf, i);
     }
-    let n = allocations(|| {
+    let n = allocation_requests(|| {
         for i in 0..measured * KINDS {
             expect(&mut ws, &mut buf, i);
         }
@@ -103,7 +103,7 @@ fn test_read_into_reused_buffer_allocates_nothing() {
 fn test_read_still_returns_owned_messages() {
     let wire = Wire(Cursor::new(frames(1)));
     let mut ws = WebSocket::from_upgraded(wire, &[], Connection::server());
-    let n = allocations(|| {
+    let n = allocation_requests(|| {
         for _ in 0..KINDS {
             assert!(!ws.read().unwrap().is_close());
         }

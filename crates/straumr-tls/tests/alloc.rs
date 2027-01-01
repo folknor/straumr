@@ -21,7 +21,7 @@ use straumr_tls::{
 
 use straumr_tls::TlsStream;
 
-use straumr_test_base::{Counting, allocations, live_bytes, measure};
+use straumr_test_base::{Counting, allocation_requests, live_bytes, measure};
 
 #[global_allocator]
 static GLOBAL: Counting = Counting;
@@ -80,16 +80,16 @@ fn one_way(
     wire: &mut Vec<u8>,
     plain: &mut Vec<u8>,
 ) -> [usize; 3] {
-    let sealing = allocations(|| {
+    let sealing = allocation_requests(|| {
         from.send(data).unwrap();
         wire.clear();
         let n = from.pop_into(wire);
         assert!(n > data.len() && n == wire.len(), "no record popped");
     });
-    let feeding = allocations(|| {
+    let feeding = allocation_requests(|| {
         assert!(to.feed(wire).unwrap() == wire.len(), "record not taken");
     });
-    let collecting = allocations(|| {
+    let collecting = allocation_requests(|| {
         plain.clear();
         assert!(to.recv_into(plain) == data.len(), "short read");
     });
@@ -536,7 +536,7 @@ fn x509_document_budget_rejects_before_allocating() {
         ($ty:ty) => {{
             let der = vec![0x30, 0];
             assert_eq!(
-                allocations(|| {
+                allocation_requests(|| {
                     assert!(<$ty>::from_der_with_budget(der, budget).is_err());
                     assert!(<$ty>::from_pem_with_budget(&pem, budget).is_err());
                 }),
@@ -554,7 +554,7 @@ fn x509_document_budget_rejects_before_allocating() {
         ($ty:ty) => {{
             let der = vec![0; most + 1];
             assert_eq!(
-                allocations(|| {
+                allocation_requests(|| {
                     assert!(<$ty>::from_der(der).is_err());
                     assert!(<$ty>::from_pem(&pem).is_err());
                 }),

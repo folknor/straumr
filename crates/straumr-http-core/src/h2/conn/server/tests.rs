@@ -1438,7 +1438,10 @@ fn a_stream_that_is_always_ready_leaves_the_others_their_turn() {
 #[test]
 fn an_answer_that_was_read_no_longer_counts() {
     let config = Config::new()
-        .control_budget(u32::MAX, u32::MAX)
+        .control_budget(ControlBudget {
+            burst: u32::MAX,
+            per_work: u32::MAX,
+        })
         .try_max_unread_answers(2)
         .unwrap();
     let (mut conn, _) = open(config);
@@ -1644,7 +1647,10 @@ fn a_reset_counts_unread_informational_responses() {
 
 #[test]
 fn a_request_pays_for_a_control_frame() {
-    let (mut conn, _) = open(Config::new().control_budget(1, 1));
+    let (mut conn, _) = open(Config::new().control_budget(ControlBudget {
+        burst: 1,
+        per_work: 1,
+    }));
     let mut c = Client::bare();
     let ping = c
         .frame(&Frame::Ping {
@@ -1658,9 +1664,10 @@ fn a_request_pays_for_a_control_frame() {
     assert_eq!(
         run(&mut conn, &ping),
         [Ev::Error(ConnErrorKind::Budget(ConnectionBudget::Control(
-            ServerConfig::new()
-                .control_budget(1, 1)
-                .get_control_budget()
+            ControlBudget {
+                burst: 1,
+                per_work: 1
+            }
         )))]
     );
 }

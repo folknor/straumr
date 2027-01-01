@@ -76,7 +76,10 @@ fn every_control_frame_costs_the_same() {
         zero_update(3),
     ];
     for (i, frame) in frames.iter().enumerate() {
-        let (mut conn, _) = open(Config::new().control_budget(5, 1));
+        let (mut conn, _) = open(Config::new().control_budget(ControlBudget {
+            burst: 5,
+            per_work: 1,
+        }));
         let mut c = Client::bare();
         let wire = c.post(1, &[]).get(3, "/").take();
         assert_eq!(run(&mut conn, &wire).len(), 2);
@@ -87,11 +90,10 @@ fn every_control_frame_costs_the_same() {
             passes(&mut conn, frame),
             (
                 5,
-                ConnErrorKind::Budget(ConnectionBudget::Control(
-                    ServerConfig::new()
-                        .control_budget(5, 1)
-                        .get_control_budget()
-                ))
+                ConnErrorKind::Budget(ConnectionBudget::Control(ControlBudget {
+                    burst: 5,
+                    per_work: 1
+                }))
             ),
             "{i}"
         );
@@ -111,7 +113,10 @@ fn every_control_frame_costs_the_same() {
 /// One is due from every peer.
 #[test]
 fn the_first_goaway_is_free() {
-    let (mut conn, _) = open(Config::new().control_budget(2, 0));
+    let (mut conn, _) = open(Config::new().control_budget(ControlBudget {
+        burst: 2,
+        per_work: 0,
+    }));
     let goaway = Frame::GoAway {
         last_stream: None,
         code: ErrorCode::NO_ERROR,
@@ -123,11 +128,10 @@ fn the_first_goaway_is_free() {
         passes(&mut conn, &wire),
         (
             3,
-            ConnErrorKind::Budget(ConnectionBudget::Control(
-                ServerConfig::new()
-                    .control_budget(2, 0)
-                    .get_control_budget()
-            ))
+            ConnErrorKind::Budget(ConnectionBudget::Control(ControlBudget {
+                burst: 2,
+                per_work: 0
+            }))
         )
     );
 }
@@ -136,7 +140,10 @@ fn the_first_goaway_is_free() {
 /// of a shutdown.
 #[test]
 fn acknowledgments_that_are_due_are_free() {
-    let (mut conn, _) = open(Config::new().control_budget(0, 0));
+    let (mut conn, _) = open(Config::new().control_budget(ControlBudget {
+        burst: 0,
+        per_work: 0,
+    }));
     let mut c = Client::bare();
     run_ok(&mut conn, &c.get(1, "/").take());
     run_ok(
@@ -155,11 +162,10 @@ fn acknowledgments_that_are_due_are_free() {
         passes(&mut conn, &ack),
         (
             1,
-            ConnErrorKind::Budget(ConnectionBudget::Control(
-                ServerConfig::new()
-                    .control_budget(0, 0)
-                    .get_control_budget()
-            ))
+            ConnErrorKind::Budget(ConnectionBudget::Control(ControlBudget {
+                burst: 0,
+                per_work: 0
+            }))
         )
     );
 }
@@ -182,17 +188,19 @@ fn work_pays_for_control_frames() {
         let config = Config::new()
             .try_max_header_list_size(200)
             .unwrap()
-            .control_budget(5, 2);
+            .control_budget(ControlBudget {
+                burst: 5,
+                per_work: 2,
+            });
         let (mut conn, _) = open(config);
         assert!(run(&mut conn, &ping().repeat(5)).is_empty());
         assert!(!run(&mut conn, wire).is_empty());
         let end = (
             *paid,
-            ConnErrorKind::Budget(ConnectionBudget::Control(
-                ServerConfig::new()
-                    .control_budget(5, 2)
-                    .get_control_budget(),
-            )),
+            ConnErrorKind::Budget(ConnectionBudget::Control(ControlBudget {
+                burst: 5,
+                per_work: 2,
+            })),
         );
         assert_eq!(passes(&mut conn, &ping()), end, "{i}");
     }
@@ -205,7 +213,13 @@ fn resets_in_a_row_are_allowed_up_to_the_burst() {
     for (config, burst) in [
         (Config::new(), 200),
         (Config::new().try_max_concurrent_streams(300).unwrap(), 600),
-        (Config::new().reset_budget(7, 4), 7),
+        (
+            Config::new().reset_budget(ResetBudget {
+                burst: 7,
+                per_response: 4,
+            }),
+            7,
+        ),
     ] {
         assert!(rapid_reset(config, burst).is_empty());
         assert_eq!(rapid_reset(config, burst + 1), [Ev::ResetsSpent]);
@@ -216,7 +230,10 @@ fn resets_in_a_row_are_allowed_up_to_the_burst() {
 #[test]
 fn completed_responses_pay_for_resets_up_to_the_burst() {
     for (good, resets) in [(1, 2), (2, 4), (3, 5), (50, 5)] {
-        let (mut conn, _) = open(Config::new().reset_budget(5, 2));
+        let (mut conn, _) = open(Config::new().reset_budget(ResetBudget {
+            burst: 5,
+            per_response: 2,
+        }));
         let mut c = Client::bare();
         let mut id = 1;
         let mut cancelled = |conn: &mut ServerConn, id: &mut u32| {
@@ -245,13 +262,17 @@ fn a_control_frame_without_credit_has_no_effect() {
     )
     .unwrap();
     for wire in [ping(), settings] {
-        let (mut conn, mut reader) = open(Config::new().control_budget(0, 0));
+        let (mut conn, mut reader) = open(Config::new().control_budget(ControlBudget {
+            burst: 0,
+            per_work: 0,
+        }));
         let mut c = Client::bare();
         run_ok(&mut conn, &c.post(1, &[]).data(1, &[0; 10], false).take());
         let end = [Ev::Error(ConnErrorKind::Budget(ConnectionBudget::Control(
-            ServerConfig::new()
-                .control_budget(0, 0)
-                .get_control_budget(),
+            ControlBudget {
+                burst: 0,
+                per_work: 0,
+            },
         )))];
         assert_eq!(run(&mut conn, &wire), end);
         let code = ErrorCode::ENHANCE_YOUR_CALM;
@@ -317,8 +338,14 @@ fn without_reset_credit_the_open_requests_go_on() {
         let config = Config::new()
             .try_max_header_list_size(300)
             .unwrap()
-            .reset_budget(0, 4)
-            .control_budget(3, 0);
+            .reset_budget(ResetBudget {
+                burst: 0,
+                per_response: 4,
+            })
+            .control_budget(ControlBudget {
+                burst: 3,
+                per_work: 0,
+            });
         let (mut conn, mut reader) = open(config);
         let mut c = Client::bare();
         let open = c.post(1, &[]).get(3, "/").get(5, "/").take();
@@ -385,7 +412,10 @@ fn the_end_of_reset_credit_is_told_though_its_request_is_gone() {
     let config = Config::new()
         .try_max_header_list_size(300)
         .unwrap()
-        .reset_budget(0, 4);
+        .reset_budget(ResetBudget {
+            burst: 0,
+            per_response: 4,
+        });
     let (mut conn, _) = open(config);
     let wire = Client::bare()
         .headers(1, &[(b"x", &[b'a'; 400])], true)
@@ -411,8 +441,14 @@ fn first_flight_refusals_use_control_credit_until_the_first_ack() {
     let config = Config::new()
         .try_max_concurrent_streams(1)
         .unwrap()
-        .reset_budget(0, 0)
-        .control_budget(1, 0);
+        .reset_budget(ResetBudget {
+            burst: 0,
+            per_response: 0,
+        })
+        .control_budget(ControlBudget {
+            burst: 1,
+            per_work: 0,
+        });
     for acknowledge in [false, true] {
         let (mut conn, _) = open(config);
         let mut c = Client::bare();
@@ -443,11 +479,10 @@ fn first_flight_refusals_use_control_credit_until_the_first_ack() {
             assert_eq!(
                 run(&mut conn, &c.get(5, "/").take()).last(),
                 Some(&Ev::Error(ConnErrorKind::Budget(
-                    ConnectionBudget::Control(
-                        ServerConfig::new()
-                            .control_budget(1, 0)
-                            .get_control_budget()
-                    )
+                    ConnectionBudget::Control(ControlBudget {
+                        burst: 1,
+                        per_work: 0
+                    })
                 )))
             );
         }
@@ -461,7 +496,10 @@ fn the_end_of_reset_credit_comes_before_a_stream_too_many() {
     let config = Config::new()
         .try_max_concurrent_streams(1)
         .unwrap()
-        .reset_budget(0, 4);
+        .reset_budget(ResetBudget {
+            burst: 0,
+            per_response: 4,
+        });
     let (mut conn, _) = open(config);
     let mut c = Client::bare();
     run_ok(
@@ -487,7 +525,15 @@ fn a_shutdown_and_the_end_of_reset_credit_agree_on_the_last_stream() {
             payload: SHUTDOWN_PING,
         })
         .take();
-    let config = Config::new().reset_budget(0, 4).control_budget(0, 0);
+    let config = Config::new()
+        .reset_budget(ResetBudget {
+            burst: 0,
+            per_response: 4,
+        })
+        .control_budget(ControlBudget {
+            burst: 0,
+            per_work: 0,
+        });
     let begin = || {
         let (mut conn, mut reader) = open(config);
         let mut c = Client::bare();
@@ -576,7 +622,10 @@ fn queued_probes_cannot_confirm_delivery() {
 #[test]
 fn an_ack_confirms_the_output_before_its_ping() {
     for probe_first in [false, true] {
-        let (mut conn, _) = open(Config::new().control_budget(0, 0));
+        let (mut conn, _) = open(Config::new().control_budget(ControlBudget {
+            burst: 0,
+            per_work: 0,
+        }));
         run_ok(&mut conn, &Client::bare().get(1, "/").take());
         assert_eq!(conn.acknowledged(), OutputEnd::default());
         conn.shutdown();
@@ -615,7 +664,10 @@ fn an_ack_confirms_the_output_before_its_ping() {
 #[test]
 fn an_error_of_the_connection_is_all_that_is_told() {
     let config = Config::new()
-        .reset_budget(0, 4)
+        .reset_budget(ResetBudget {
+            burst: 0,
+            per_response: 4,
+        })
         .try_max_unread_answers(1)
         .unwrap();
     let mut conn = ServerConn::new(config);
@@ -678,7 +730,10 @@ fn an_oversized_request_costs_one_reset() {
             Config::new()
                 .try_max_header_list_size(50)
                 .unwrap()
-                .reset_budget(3, 4),
+                .reset_budget(ResetBudget {
+                    burst: 3,
+                    per_response: 4,
+                }),
         );
         let mut c = Client::bare();
         let mut n = 0;
@@ -749,7 +804,10 @@ fn updates_for_a_body_can_all_come_after_it() {
 #[test]
 fn updates_beyond_the_body_sent_are_control_frames() {
     for stream in [0, 1, 5] {
-        let (mut conn, _) = open(Config::new().control_budget(3, 0));
+        let (mut conn, _) = open(Config::new().control_budget(ControlBudget {
+            burst: 3,
+            per_work: 0,
+        }));
         let mut c = Client::bare();
         run_ok(&mut conn, &c.get(5, "/").take());
         let sent = conn.send_headers(sid(5), crate::status::OK, &[], AfterHeaders::More);
@@ -762,11 +820,10 @@ fn updates_beyond_the_body_sent_are_control_frames() {
         conn.consume_output(conn.output().len()).unwrap();
         let end = (
             4 + 3,
-            ConnErrorKind::Budget(ConnectionBudget::Control(
-                ServerConfig::new()
-                    .control_budget(3, 0)
-                    .get_control_budget(),
-            )),
+            ConnErrorKind::Budget(ConnectionBudget::Control(ControlBudget {
+                burst: 3,
+                per_work: 0,
+            })),
         );
         assert_eq!(passes(&mut conn, &update(stream, 1)), end);
     }
@@ -776,7 +833,10 @@ fn updates_beyond_the_body_sent_are_control_frames() {
 #[test]
 fn updates_of_both_windows_share_their_credit() {
     for order in [[1, 1, 0], [0, 0, 1], [0, 1, 1]] {
-        let (mut conn, _) = open(Config::new().control_budget(0, 0));
+        let (mut conn, _) = open(Config::new().control_budget(ControlBudget {
+            burst: 0,
+            per_work: 0,
+        }));
         run_ok(&mut conn, &Client::bare().get(1, "/").take());
         let sent = conn.send_headers(sid(1), crate::status::OK, &[], AfterHeaders::More);
         assert_eq!(sent, Ok(ResponsePlan::Body));
@@ -788,9 +848,10 @@ fn updates_of_both_windows_share_their_credit() {
         let [first, second, third] = order.map(|stream| update(stream, 1));
         assert!(run(&mut conn, &[first, second].concat()).is_empty());
         let end = [Ev::Error(ConnErrorKind::Budget(ConnectionBudget::Control(
-            ServerConfig::new()
-                .control_budget(0, 0)
-                .get_control_budget(),
+            ControlBudget {
+                burst: 0,
+                per_work: 0,
+            },
         )))];
         assert_eq!(run(&mut conn, &third), end, "{order:?}");
     }
@@ -805,15 +866,19 @@ fn nothing_follows_refused_trailers_for_free() {
         Client::bare().headers(1, &[(b"x", b"1")], true).take(),
     ];
     for frame in after {
-        let (mut conn, _) = open(Config::new().control_budget(0, 0));
+        let (mut conn, _) = open(Config::new().control_budget(ControlBudget {
+            burst: 0,
+            per_work: 0,
+        }));
         let mut c = Client::bare();
         run_ok(&mut conn, &c.post(1, &[]).take());
         let evs = run(&mut conn, &bad(&mut c));
         assert!(matches!(evs.as_slice(), [Ev::Reset { .. }]), "{evs:?}");
         let end = [Ev::Error(ConnErrorKind::Budget(ConnectionBudget::Control(
-            ServerConfig::new()
-                .control_budget(0, 0)
-                .get_control_budget(),
+            ControlBudget {
+                burst: 0,
+                per_work: 0,
+            },
         )))];
         assert_eq!(run(&mut conn, &frame), end);
     }
@@ -834,15 +899,17 @@ fn a_refused_goaway_is_not_the_latest() {
     for (last, error) in [
         (
             3,
-            ConnErrorKind::Budget(ConnectionBudget::Control(
-                ServerConfig::new()
-                    .control_budget(0, 0)
-                    .get_control_budget(),
-            )),
+            ConnErrorKind::Budget(ConnectionBudget::Control(ControlBudget {
+                burst: 0,
+                per_work: 0,
+            })),
         ),
         (7, ConnErrorKind::Protocol(Violation::GoAwayRaised)),
     ] {
-        let (mut conn, _) = open(Config::new().control_budget(0, 0));
+        let (mut conn, _) = open(Config::new().control_budget(ControlBudget {
+            burst: 0,
+            per_work: 0,
+        }));
         run_ok(&mut conn, &goaway(5, ErrorCode::NO_ERROR));
         run_ok(&mut conn, &Client::bare().get(1, "/").take());
         let refused = goaway(last, ErrorCode::INTERNAL_ERROR);
@@ -879,7 +946,10 @@ fn what_is_still_to_come_of_a_stream_is_free_once() {
     ];
     for refused in [false, true] {
         let config = Config::new()
-            .control_budget(0, 0)
+            .control_budget(ControlBudget {
+                burst: 0,
+                per_work: 0,
+            })
             .try_max_concurrent_streams(1)
             .unwrap();
         for (name, open_body, frames) in &cases {
@@ -906,9 +976,10 @@ fn what_is_still_to_come_of_a_stream_is_free_once() {
                 assert!(run(&mut conn, frame).is_empty(), "{name}, {refused}");
             }
             let end = [Ev::Error(ConnErrorKind::Budget(ConnectionBudget::Control(
-                ServerConfig::new()
-                    .control_budget(0, 0)
-                    .get_control_budget(),
+                ControlBudget {
+                    burst: 0,
+                    per_work: 0,
+                },
             )))];
             assert_eq!(run(&mut conn, last), end, "{name}, {refused}");
         }
@@ -920,7 +991,15 @@ fn what_is_still_to_come_of_a_stream_is_free_once() {
 #[test]
 fn a_reset_after_the_response_is_free_once() {
     for (end, unread) in [(true, true), (false, true), (false, false)] {
-        let config = Config::new().control_budget(0, 0).reset_budget(0, 0);
+        let config = Config::new()
+            .control_budget(ControlBudget {
+                burst: 0,
+                per_work: 0,
+            })
+            .reset_budget(ResetBudget {
+                burst: 0,
+                per_response: 0,
+            });
         let (mut conn, _) = open(config);
         let mut c = Client::bare();
         let request = if end { c.get(1, "/") } else { c.post(1, &[]) };
@@ -933,9 +1012,10 @@ fn a_reset_after_the_response_is_free_once() {
         run_ok(&mut conn, &rst(1));
         assert_eq!(conn.out.unread_answers.len(), usize::from(unread));
         let end = [Ev::Error(ConnErrorKind::Budget(ConnectionBudget::Control(
-            ServerConfig::new()
-                .control_budget(0, 0)
-                .get_control_budget(),
+            ControlBudget {
+                burst: 0,
+                per_work: 0,
+            },
         )))];
         assert_eq!(run(&mut conn, &rst(1)), end);
     }
@@ -943,7 +1023,10 @@ fn a_reset_after_the_response_is_free_once() {
 
 #[test]
 fn unread_answers_are_allowed_up_to_their_limit() {
-    let free = Config::new().control_budget(u32::MAX, 0);
+    let free = Config::new().control_budget(ControlBudget {
+        burst: u32::MAX,
+        per_work: 0,
+    });
     for (config, limit) in [
         (free, 1000),
         (free.try_max_concurrent_streams(200).unwrap(), 2000),
@@ -1169,7 +1252,10 @@ fn response_ends_retire_in_wire_order_even_when_requests_finish_in_reverse() {
 #[test]
 fn a_peer_reset_retires_both_claims_on_a_local_reset() {
     for sent in [false, true] {
-        let (mut conn, _) = open(Config::new().control_budget(0, 0));
+        let (mut conn, _) = open(Config::new().control_budget(ControlBudget {
+            burst: 0,
+            per_work: 0,
+        }));
         run_ok(&mut conn, &Client::bare().post(1, &[]).take());
         conn.reset(sid(1), ErrorCode::CANCEL);
         let boundary = conn.output().len();
@@ -1184,9 +1270,10 @@ fn a_peer_reset_retires_both_claims_on_a_local_reset() {
         assert!(conn.out.unread_answers.is_empty());
 
         let end = [Ev::Error(ConnErrorKind::Budget(ConnectionBudget::Control(
-            ServerConfig::new()
-                .control_budget(0, 0)
-                .get_control_budget(),
+            ControlBudget {
+                burst: 0,
+                per_work: 0,
+            },
         )))];
         assert_eq!(run(&mut conn, &rst(1)), end);
     }

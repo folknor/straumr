@@ -103,9 +103,10 @@ mod tests {
     fn settings_certificate_warning() {
         use crate::tuning::certificate::WARNING_DIVISOR;
         assert_eq!(WARNING_DIVISOR, 10);
-        assert!(
-            include_str!("../../../../docs/timeouts-and-errors.md")
-                .contains("less than a tenth of its time left")
+        straumr_test_support::guide::contains_in(
+            straumr_test_support::guide::GUIDE,
+            "`ServerIdentityAges`, at `Warn`",
+            "less than a tenth of its time left",
         );
         assert!(include_str!("../model.rs").contains("Less than a tenth of it is left"));
     }

@@ -354,6 +354,7 @@ fn close_notify_sets_received_flag_12() {
     assert!(client.received_close_notify());
     assert!(!server.received_close_notify());
     assert!(client.reply_required());
+    assert!(client.peer_closed_writes());
     assert!(matches!(
         client.send(b"too late"),
         Err(Error::InappropriateState)
@@ -363,6 +364,8 @@ fn close_notify_sets_received_flag_12() {
     let c = client.pop();
     server.feed(&c).unwrap();
     assert!(server.received_close_notify());
+    assert!(client.peer_closed_writes());
+    assert!(!server.peer_closed_writes());
 }
 
 /// RFC 5246 §7.2.1: after sending `close_notify` the sender MUST NOT

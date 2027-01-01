@@ -115,8 +115,7 @@ pub(super) fn upgrade_error(
             use straumr_dial::straumr_tls::StreamFailure;
             let failure = StreamFailure::of(&e);
             if let Some(owner) = peer
-                && (matches!(failure, StreamFailure::Tls(_))
-                    || straumr_dial::TlsFault::local_during_exchange(&failure))
+                && (matches!(failure, StreamFailure::Tls(_)) || failure.local())
             {
                 return ConnectError::from_tls(owner, e).into();
             }

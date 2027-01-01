@@ -1,8 +1,6 @@
 use std::time::Duration;
 use straumr_base::time::Timeout;
-use straumr_test_support::guide::{
-    SECURITY, TIMEOUTS, bytes, contains_once, optional, tables, time,
-};
+use straumr_test_support::guide::{SECURITY, TIMEOUTS, bytes, contains_in, optional, tables, time};
 macro_rules! method {
     ($path:path) => {{
         let _ = $path;
@@ -282,8 +280,9 @@ fn guide_server() {
             ),
         ],
     );
-    contains_once(
+    contains_in(
         SECURITY,
+        "**HTTP server (`straumr-server`):**",
         &format!(
             "`Admission` limits ({} concurrent connections, {} queued, {} handshake timeout, {} admission timeout, {} head grace, {} drain timeout by default)",
             max_connections,
@@ -294,8 +293,9 @@ fn guide_server() {
             time(drain_timeout)
         ),
     );
-    contains_once(
+    contains_in(
         include_str!("../../README.md"),
+        "Listeners share `Admission`",
         &format!(
             "`Admission` ({max_connections} active connections and {max_pending} queued by default)"
         ),

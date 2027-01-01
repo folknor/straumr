@@ -6,7 +6,21 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+# Fuzz targets use frames and streams without the loopback servers.
+dial = [
+    "straumr-ws/dial", "straumr-ws/tokio", "dep:straumr-dial", "dep:straumr-tls",
+    "dep:straumr-test-host", "dep:straumr-test-support", "dep:straumr-test-tls",
+    "dep:straumr-test-wait", "tokio/rt",
+]
+
 [dependencies]
+straumr-dial = { workspace = true, optional = true }
+straumr-tls = { workspace = true, optional = true }
+straumr-test-host = { workspace = true, optional = true }
+straumr-test-support = { workspace = true, optional = true }
+straumr-test-tls = { workspace = true, optional = true }
+straumr-test-wait = { workspace = true, optional = true, features = ["tokio"] }
 straumr-base.workspace = true
 straumr-host = { workspace = true, features = ["stream"] }
 straumr-fuzz-engine.workspace = true

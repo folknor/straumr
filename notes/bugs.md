@@ -32,3 +32,15 @@ which on a target that is neither x86-64 nor aarch64 answers without a question 
 to ask for. Unless something else on the way asks, the test fails there although the order of the suites is right. The
 probe lanes run on the host, so it takes a run of them on, say, riscv64. A fix is to compile the test only where there are
 kernels.
+
+## BUG-434 - A load of installed roots can succeed without the sources that a shortage kept from it
+
+*Read, not run.*
+
+In `crates/straumr-pki/src/roots/installed/load.rs` a usual place that cannot be opened, and a file of a directory that
+cannot be read, are recorded as skips, whatever the error, a shortage of descriptors or memory included. With any usable
+root the load succeeds (`Recorder::finish` in `report.rs`), and `crates/straumr-dial/src/tls/roots.rs` keeps that partial
+store for the life of the policy. With no usable root, an earlier I/O error is the one reported and can hide the
+shortage, so that `root_shortage` in `straumr-dial/src/tls.rs` does not see it. Let a proven shortage stop the load.
+`straumr-pki` may not depend on `straumr-host`, where `exhausted` is, so the classifier has to move lower. An accessor on
+`RootsError` for the I/O error that it chose would spare dial the reading of two shapes of sources.

@@ -160,7 +160,10 @@ fn the_last_frame_of_an_upload_returns_all_that_was_held() {
 /// named. What the reset gives back is not part of that.
 #[test]
 fn the_end_of_reset_credit_freezes_the_window_before_anything_is_returned() {
-    let (mut conn, _) = open(Config::new().reset_budget(0, 0));
+    let (mut conn, _) = open(Config::new().reset_budget(ResetBudget {
+        burst: 0,
+        per_response: 0,
+    }));
     let mut c = Client::bare();
     let _ = c
         .post(1, &[(b"content-length", b"10")])

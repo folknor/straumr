@@ -21,7 +21,12 @@ impl TlsCause {
     pub const fn diagnostic(self) -> (Level, Option<JudgementId>) {
         match self {
             Self::Tls(failure) => (failure.level(), failure.judgement()),
-            Self::Closed | Self::Transport(_) | Self::Unknown => (Level::Debug, None),
+            Self::EarlierPanic => (Level::Error, None),
+            Self::Closed
+            | Self::PeerClosed
+            | Self::Wait(_)
+            | Self::Transport(_)
+            | Self::Unknown => (Level::Debug, None),
         }
     }
 }

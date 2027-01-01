@@ -141,29 +141,38 @@ fn settings_tables() {
             ("keepalive".into(), time(dial.keepalive)),
         ]
     );
-    let table = DOCUMENT
-        .split_once("### `straumr-http`")
-        .unwrap()
-        .1
-        .split_once("While the body")
-        .unwrap()
-        .0;
+    use straumr_test_support::guide::contains_in;
     let excess = straumr_test_support::guide::time(EXCESS_TIME);
-    straumr_test_support::guide::contains_once(table, &format!("at most {excess} to find room"));
+    contains_in(
+        DOCUMENT,
+        "| `idle_pool` (`IdlePool::timeout`) |",
+        &format!("at most {excess} to find room"),
+    );
     straumr_test_support::guide::contains_once(
         include_str!("config.rs"),
         &format!("stays for {excess}, for the next"),
     );
     let guide = include_str!("../../../../docs/proxy-discovery.md");
-    assert!(guide.contains(&format!("{KNOWN_PATHS} paths of an origin")));
-    assert!(guide.contains(&format!("than {} bytes", count(KNOWN_PATH_BYTES as u64))));
+    let paths = "A connection can be reused for any path";
+    contains_in(guide, paths, &format!("{KNOWN_PATHS} paths of an origin"));
+    contains_in(
+        guide,
+        paths,
+        &format!("than {} bytes", count(KNOWN_PATH_BYTES as u64)),
+    );
     let readme = include_str!("../../README.md");
-    assert!(readme.contains(&format!("default {} lookups", dial.dns.capacity())));
+    contains_in(
+        readme,
+        "**Threads for blocking calls**",
+        &format!("default {} lookups", dial.dns.capacity()),
+    );
 }
 
 #[test]
 fn guide_http() {
-    use straumr_test_support::guide::{SECURITY, TIMEOUTS, bytes, contains_once, tables};
+    use straumr_test_support::guide::{
+        SECURITY, TIMEOUTS, bytes, contains_in, contains_once, tables,
+    };
     let c = Config::default();
     macro_rules! field {
         ($field:ident) => {
@@ -199,32 +208,48 @@ fn guide_http() {
     );
     let limits = c.limits;
     let buffered = bytes(limits.buffered_body.0);
-    contains_once(
+    contains_in(
         include_str!("../../README.md"),
+        "**Limits**",
         &format!("`ClientLimits::buffered_body` (default {buffered})"),
     );
-    for claim in [
-        format!("`ClientLimits::buffered_body` ({buffered} default)"),
-        format!(
-            "may take {} on the client (`ClientLimits::h2_response_header_list_size`)",
-            bytes(limits.get_h2_response_header_list_size().0)
+    for (anchor, claim) in [
+        (
+            "**HTTP parsing, redirects, and limits",
+            format!("`ClientLimits::buffered_body` ({buffered} default)"),
         ),
-        format!(
-            "`ClientLimits::h2_streams` ({} by default)",
-            limits.get_h2_streams().0
+        (
+            "**Header lists:**",
+            format!(
+                "may take {} on the client (`ClientLimits::h2_response_header_list_size`)",
+                bytes(limits.get_h2_response_header_list_size().0)
+            ),
+        ),
+        (
+            "**Concurrent streams**",
+            format!(
+                "`ClientLimits::h2_streams` ({} by default)",
+                limits.get_h2_streams().0
+            ),
         ),
         // The security overview rounds to KiB. The client table gives exact bytes.
-        format!(
-            "The client starts with {} KiB and {} (`ClientLimits::h2_stream_window` and `h2_connection_window`)",
-            (u64::from(limits.get_h2_stream_window().0) + 512) / 1024,
-            bytes(limits.get_h2_connection_window().0)
+        (
+            "**Received body data**",
+            format!(
+                "The client starts with {} KiB and {} (`ClientLimits::h2_stream_window` and `h2_connection_window`)",
+                (u64::from(limits.get_h2_stream_window().0) + 512) / 1024,
+                bytes(limits.get_h2_connection_window().0)
+            ),
         ),
-        format!(
-            "Across {} live HTTP/2 connections (the default client limit)",
-            limits.connections.get()
+        (
+            "**Received body data**",
+            format!(
+                "Across {} live HTTP/2 connections (the default client limit)",
+                limits.connections.get()
+            ),
         ),
     ] {
-        contains_once(SECURITY, &claim);
+        contains_in(SECURITY, anchor, &claim);
     }
     let lines = straumr_http_core::Limits::default();
     assert_eq!(lines.max_start_line().0, lines.max_field_line().0);

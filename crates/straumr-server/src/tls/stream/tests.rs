@@ -789,3 +789,38 @@ fn each_block_of_a_record_has_its_own_time() {
     wire.write_all(&vec![7; block]).unwrap();
     assert_eq!(wire.write_end, end);
 }
+
+#[test]
+fn a_driver_panic_stands_even_after_a_recall() {
+    use crate::failure::{FailureCause, stands};
+    struct Panics;
+    impl Read for Panics {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            panic!("unexpected read")
+        }
+    }
+    impl Write for Panics {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            panic!("unexpected write")
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            panic!("flush")
+        }
+    }
+
+    let (_server, client) = accepted(straumr_tls::tls::ProtocolVersion::TLSv1_3);
+    let mut stream = client.try_map_transport(|_| Ok(Panics)).unwrap();
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| stream.flush()));
+    assert_eq!(panic.unwrap_err().downcast_ref(), Some(&"flush"));
+    let check = |error: io::Error| {
+        assert_eq!(FailureCause::wire(&error), FailureCause::Internal);
+        assert!(stands(&Halt::Lost(error)));
+    };
+    check(stream.flush().unwrap_err());
+    #[cfg(feature = "web")]
+    {
+        let kept = crate::failure::Kept::new(stream.flush().unwrap_err());
+        check(kept.told());
+        check(kept.into_error());
+    }
+}

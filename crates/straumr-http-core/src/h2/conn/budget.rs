@@ -167,6 +167,7 @@ impl Ledger {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::h2::conn::{ControlBudget, ResetBudget};
 
     fn spendable(budget: &mut Budget) -> u32 {
         let mut n = 0;
@@ -208,18 +209,22 @@ mod tests {
 
     #[test]
     fn updates_beyond_the_bytes_sent_are_control_frames() {
-        let mut ledger = Ledger::new(&super::super::ServerConfig::new().control_budget(3, 0));
+        let mut ledger = Ledger::new(&super::super::ServerConfig::new().control_budget(
+            ControlBudget {
+                burst: 3,
+                per_work: 0,
+            },
+        ));
         ledger.sent(1);
         for _ in 0..2 + 3 {
             let _paid = ledger.update().unwrap();
         }
         assert_eq!(
             ledger.update().unwrap_err(),
-            ConnErrorKind::Budget(crate::h2::conn::ConnectionBudget::Control(
-                super::super::ServerConfig::new()
-                    .control_budget(3, 0)
-                    .get_control_budget()
-            ))
+            ConnErrorKind::Budget(crate::h2::conn::ConnectionBudget::Control(ControlBudget {
+                burst: 3,
+                per_work: 0
+            }))
         );
 
         ledger.sent(usize::MAX);
@@ -243,7 +248,16 @@ mod tests {
             assert_eq!(ledger.control.credit, others);
             assert_eq!(config.unread_limit(), others);
         }
-        let set = |c: Config| c.reset_budget(1, 2).control_budget(3, 4);
+        let set = |c: Config| {
+            c.reset_budget(ResetBudget {
+                burst: 1,
+                per_response: 2,
+            })
+            .control_budget(ControlBudget {
+                burst: 3,
+                per_work: 4,
+            })
+        };
         let first = set(super::super::ServerConfig::new())
             .try_max_unread_answers(5)
             .unwrap()

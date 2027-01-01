@@ -12,7 +12,7 @@ impl<S> TlsStream<S> {
         }
         #[cfg(any(feature = "tokio", feature = "futures-io"))]
         if matches!(self.output, Output::Transport(_)) {
-            return Err(failure::closed());
+            return Err(failure::closed(false));
         }
         Ok(())
     }

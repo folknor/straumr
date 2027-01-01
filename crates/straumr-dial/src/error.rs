@@ -173,13 +173,6 @@ impl TlsFault {
         Self::classify(&straumr_tls::StreamFailure::of(error))
     }
 
-    /// For a driver that has not shut down its established stream. A closed
-    /// write side can then be the mandatory reply to a TLS 1.2 peer's
-    /// close_notify. It does not establish a failure of this host.
-    pub fn local_during_exchange(failure: &straumr_tls::StreamFailure<'_>) -> bool {
-        failure.local() && !matches!(failure, straumr_tls::StreamFailure::Closed)
-    }
-
     fn classify(failure: &straumr_tls::StreamFailure<'_>) -> Self {
         if failure.transport_loss() {
             return Self::Transport;

@@ -50,7 +50,7 @@ fn receive_growing_messages_reuse_both_buffers() {
                 })
                 .collect();
             let _ = conn.read_buf();
-            let count = straumr_test_base::allocations(|| {
+            let count = straumr_test_base::allocation_requests(|| {
                 for (i, wire) in frames.iter().enumerate() {
                     assert_eq!(conn.feed(wire), wire.len());
                     assert!(matches!(conn.poll_into(&mut into), Ok(Polled::Message(_))));

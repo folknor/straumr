@@ -4,7 +4,7 @@
 
 use straumr_sftp::proto::{Decoder, Message, Reply};
 
-use straumr_test_base::{Counting, allocations};
+use straumr_test_base::{Counting, allocation_requests};
 
 #[global_allocator]
 static GLOBAL: Counting = Counting;
@@ -64,14 +64,14 @@ fn test_recycled_data_replies_allocate_nothing() {
         }
     };
     round(true);
-    let n = allocations(|| {
+    let n = allocation_requests(|| {
         for _ in 0..100 {
             round(true);
         }
     });
     assert_eq!(n, 0, "1,600 recycled DATA replies allocated {n} times");
     // The counter is live: a reply nobody hands back costs a new buffer.
-    let n = allocations(|| round(false));
+    let n = allocation_requests(|| round(false));
     assert!(n > 0);
 }
 
@@ -86,7 +86,7 @@ fn a_body_in_one_piece_is_not_joined_first() {
         let mut decoder = Decoder::default();
         one(&mut decoder, &data_packet(1, b"small"), 5, b"small", false);
         decoder.recycle(Vec::with_capacity(large.len()));
-        allocations(|| one(&mut decoder, &packet, cut, &large, true))
+        allocation_requests(|| one(&mut decoder, &packet, cut, &large, true))
     };
     assert_eq!(cut_at(packet.len()), 0, "whole");
     assert_eq!(cut_at(4), 0, "the length prefix on its own");

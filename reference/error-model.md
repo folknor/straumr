@@ -445,11 +445,20 @@ direct source of `VerifierUnavailable`. Every other `Worker` is a failure to get
 faults are local, whatever the peer. So are the other failures that `tls::Error::class` calls
 local, including a verifier that could not check for a reason of its own. The peer still
 identifies the TLS stream in diagnostics. An earlier driver panic and a failed wait
-are local too. A bare I/O kind proves none of these. During connection setup a closed
-write side counts as local. During an HTTP exchange or a WebSocket upgrade the
-driver has yet to close its output. A TLS 1.2 peer's close_notify can force that
-output closed, so the driver reports transport loss. The ordinary replay rules
-apply to that loss. A local TLS failure cannot itself trigger replay.
+are local too. A bare I/O kind proves none of these.
+
+`StreamFailure::Closed` means local shutdown. A TLS 1.2 peer can also end our
+write side with close_notify. If it did so before we asked to close, a write
+gives `StreamFailure::PeerClosed` even after the reply or a change of driver.
+This counts as transport loss. The ordinary replay rules apply, and an HTTPS
+proxy that has already answered still rules out the next route. A local TLS
+failure cannot itself trigger replay.
+
+The server reports an earlier TLS driver panic as `FailureCause::Internal`
+even during shutdown. A wait can end for a timeout or a stop. An accept hook
+owns its local shutdown and its wait callback. The ureq connector gives
+`UreqFailure::LocalDriver` for local shutdown, an earlier panic or a failed
+wait, and `Connection` for a write cut off by the peer's close_notify.
 
 Before a dial, `TlsSetupError::fault` distinguishes failures of this host from policy
 and factory failures. A root load fails locally if its selected I/O cause reports

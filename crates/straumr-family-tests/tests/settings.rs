@@ -1,5 +1,5 @@
 //! Settings shared across crates and checks of public configurations.
-use straumr_test_support::guide::{GUIDE, contains_once, time};
+use straumr_test_support::guide::{GUIDE, contains_in, time};
 
 /// What the last column of those two tables says of the defaults that go by another setting.
 #[test]
@@ -119,8 +119,9 @@ fn proxy_leaves_room_in_the_http_connect_timeout() {
     let margin = DEFAULT_CONNECT_TIMEOUT
         .checked_sub(timeout.expect("finite connector timeout"))
         .unwrap();
-    contains_once(
+    contains_in(
         GUIDE,
+        "| `ProxyConnector::with_timeout` |",
         &format!(
             "Default is {} under `straumr-http`'s {} `connect_timeout`",
             time(margin),
@@ -142,7 +143,7 @@ async fn a_blocking_driver_refuses_a_clock_that_needs_its_executor() {
     let clock: Arc<dyn straumr_base::time::Clock> =
         Arc::new(straumr_host::TokioClock::try_current().unwrap());
     let config = straumr_http::Config {
-        clock: Some(Arc::clone(&clock)),
+        clock: Some(straumr_base::Shared::new(Arc::clone(&clock))),
         ..Default::default()
     };
     let error = BlockingClient::try_new(config).err().unwrap();
@@ -154,13 +155,15 @@ async fn a_blocking_driver_refuses_a_clock_that_needs_its_executor() {
     );
 
     let mut server = straumr_server::blocking::Config::default();
-    server.transport.clocks.monotonic = Some(Arc::clone(&clock));
+    server.transport.clocks.monotonic = Some(straumr_base::Shared::new(Arc::clone(&clock)));
     assert_eq!(
         server.validate(),
         Err(straumr_server::InvalidSetting::BlockingClock)
     );
 
-    let resolver = Resolver::builder().clock(Arc::clone(&clock)).build();
+    let resolver = Resolver::builder()
+        .clock(straumr_base::Shared::new(Arc::clone(&clock)))
+        .build();
     let target = Target::parse("http://example.invalid/").unwrap();
     assert!(matches!(
         resolver.lookup(&target),
@@ -169,7 +172,7 @@ async fn a_blocking_driver_refuses_a_clock_that_needs_its_executor() {
         ))
     ));
 
-    let dialer = Dialer::new().with_clock(Arc::clone(&clock));
+    let dialer = Dialer::new().with_clock(straumr_base::Shared::new(Arc::clone(&clock)));
     let failure = blocking::dial(
         "ws://example.invalid/",
         &ClientHandshake::template(),
@@ -179,11 +182,26 @@ async fn a_blocking_driver_refuses_a_clock_that_needs_its_executor() {
     assert!(matches!(failure.reason, DialError::BlockingClock));
 
     let options = SessionOptions {
-        clock: Some(clock),
+        clock: Some(straumr_base::Shared::new(clock)),
         ..Default::default()
     };
     let result = Sftp::from_io(std::io::empty(), std::io::sink(), None, options);
     assert!(
         matches!(result, Err(straumr_sftp::Error::InvalidConfig(error)) if error.fault()==SettingFault::BlockingClock)
     );
+}
+
+#[test]
+fn http_documents_the_process_limit_on_root_loads() {
+    let loads = straumr_dial::tls::RootPool::PROCESS_LIMIT;
+    for claim in [
+        format!("and {loads} loads"),
+        format!("all {loads} loads hang"),
+    ] {
+        contains_in(
+            include_str!("../../straumr-http/README.md"),
+            "**Threads for blocking calls**",
+            &claim,
+        );
+    }
 }

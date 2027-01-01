@@ -165,7 +165,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin, O> Closes for TaskWire<'_, S, O> {
 /// Run `task` until `end`, None if that came first. The clock is asked before every poll of
 /// the task, which may always have something to do, and never get to the timer otherwise.
 pub(crate) async fn within<T>(
-    clock: &Arc<dyn Clock>,
+    clock: &straumr_base::Shared<dyn Clock>,
     end: Deadline,
     task: impl Future<Output = T>,
 ) -> Option<T> {
@@ -173,7 +173,7 @@ pub(crate) async fn within<T>(
         return Some(task.await);
     }
     let mut task = std::pin::pin!(task);
-    let mut alarm = Alarm::off(Arc::clone(clock));
+    let mut alarm = Alarm::off(clock.clone());
     alarm.set(end);
     poll_fn(|cx| {
         // Check expiry before starting work. A result from that poll wins,
@@ -220,7 +220,7 @@ async fn timed<T>(
 /// The time a transport may take to become a stream of requests. Only one
 /// that shakes hands spends it, so a plain connection cannot run out of it.
 pub(crate) struct Handshake {
-    clock: Arc<dyn Clock>,
+    clock: straumr_base::Shared<dyn Clock>,
     budget: straumr_base::time::Timeout,
     opening: Opening,
 }
@@ -523,7 +523,7 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin, O: Owner> Wire for TaskWire<'a, S, O
 }
 impl<S: AsyncRead + AsyncWrite + Unpin, O> drive::Sources for TaskWire<'_, S, O> {
     type Inline = Infallible;
-    fn patience(&self) -> Option<(Patience, Arc<dyn Clock>)> {
+    fn patience(&self) -> Option<(Patience, straumr_base::Shared<dyn Clock>)> {
         Some(Patience::terms(self.cfg))
     }
     async fn source(&mut self, r: &mut Reader, b: &mut [u8]) -> Result<usize, Failed> {
@@ -548,7 +548,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin, O> drive::Sources for TaskWire<'_, S, O>
             let again = match quiet.wait() {
                 QuietWait::Again => true,
                 QuietWait::Until(end) => {
-                    let alarm = alarm.get_or_insert_with(|| Alarm::off(Arc::clone(clock)));
+                    let alarm = alarm.get_or_insert_with(|| Alarm::off(clock.clone()));
                     alarm.set(end);
                     // The source is polled before it, and may use up the budget of the task every
                     // time. The timer would never be seen to end then.
@@ -620,14 +620,16 @@ fn connection<'a, S: AsyncRead + AsyncWrite + Unpin, O: Owner>(
     }
 }
 /// The clock that everything of a driver goes by: that of its runtime, if there is no other.
-fn own_clock(cfg: &mut Config) -> Result<Arc<dyn Clock>, straumr_host::TokioUnavailable> {
+fn own_clock(
+    cfg: &mut Config,
+) -> Result<straumr_base::Shared<dyn Clock>, straumr_host::TokioUnavailable> {
     let clock = &mut cfg.transport.clocks.monotonic;
     if let Some(clock) = clock {
-        return Ok(Arc::clone(clock));
+        return Ok(clock.clone());
     }
-    Ok(Arc::clone(
-        clock.insert(Arc::new(TokioClock::try_current()?)),
-    ))
+    Ok(clock
+        .insert(Arc::new(TokioClock::try_current()?).into())
+        .clone())
 }
 pub(crate) async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
     opened: Opened<S>,
@@ -744,12 +746,7 @@ impl Engine {
             counts: Arc::clone(&self.counts),
             ..Before::default()
         };
-        let hall = Hall::new(
-            Tokio::default(),
-            Arc::clone(&clock),
-            &self.admission,
-            before,
-        );
+        let hall = Hall::new(Tokio::default(), clock.clone(), &self.admission, before);
         let hall = Arc::new(hall);
         // They are the application's, and their drop may look at the stop or wait for it.
         let mut shutdown = Box::pin(shutdown);
@@ -774,7 +771,7 @@ impl Engine {
             |_, _| Arc::default(),
         );
         let threads = Threads::of_server(self.worker_idle_timeout, self.events.weak());
-        let mut alarm = Alarm::off(Arc::clone(&clock));
+        let mut alarm = Alarm::off(clock.clone());
         loop {
             // A queue that gets many places at once would hold up the runtime. Nobody is
             // accepted here whom nothing is decided of.
@@ -826,9 +823,9 @@ impl Engine {
             };
             let events = self.events.clone();
             let app = std::sync::Arc::<_>::clone(&self.app);
-            let (cfg, clock) = (Arc::clone(&config), Arc::clone(&clock));
+            let (cfg, clock) = (Arc::clone(&config), clock.clone());
             let handshake = Handshake {
-                clock: Arc::clone(&clock),
+                clock: clock.clone(),
                 budget: self.admission.handshake_timeout,
                 opening: Opening::admitted(key, &config),
             };
@@ -895,13 +892,19 @@ impl Engine {
 /// What an accept hook returned.
 fn hooked(error: io::Error) -> Failed {
     #[cfg(feature = "tls")]
-    if crate::tls::SelectionFault::is(&error)
-        || !matches!(
-            straumr_tls::StreamFailure::of(&error),
-            straumr_tls::StreamFailure::Unmarked
-        )
     {
-        return Failed::wire(error);
+        use straumr_tls::StreamFailure;
+        let original = crate::failure::unshared(&error);
+        // The hook owns its shutdown and its wait callback.
+        let wire = match StreamFailure::of(original) {
+            StreamFailure::Unmarked => crate::tls::SelectionFault::is(original),
+            StreamFailure::Closed => false,
+            StreamFailure::Wait(wait) => crate::failure::wait_timed_out(wait),
+            _ => true,
+        };
+        if wire {
+            return Failed::wire(error);
+        }
     }
     Failed::application(error)
 }

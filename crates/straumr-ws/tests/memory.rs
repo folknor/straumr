@@ -108,9 +108,9 @@ fn run_test_memory_per_connection_matches_formula() {
         (&mut narrow, None),
         (&mut closing, Some(SendRefusal::CloseAlreadySent)),
     ] {
-        let before = GLOBAL.allocations();
+        let before = GLOBAL.requests();
         let results = [conn.send(text.as_str()), conn.send(text.as_bytes())];
-        assert_eq!(GLOBAL.allocations(), before);
+        assert_eq!(GLOBAL.requests(), before);
         for result in results {
             match refused {
                 Some(refused) => assert_eq!(result, Err(refused)),
@@ -150,7 +150,7 @@ fn run_test_memory_per_connection_matches_formula() {
     }
     let n = conn.output().len();
     conn.advance_output(n).unwrap();
-    let before = GLOBAL.allocations();
+    let before = GLOBAL.requests();
     for _ in 0..10 {
         drive(&mut conn, &wire, 3_000, "small messages");
         for _ in 0..100 {
@@ -159,11 +159,7 @@ fn run_test_memory_per_connection_matches_formula() {
         let n = conn.output().len();
         conn.advance_output(n).unwrap();
     }
-    assert_eq!(
-        GLOBAL.allocations() - before,
-        0,
-        "allocations in steady state"
-    );
+    assert_eq!(GLOBAL.requests() - before, 0, "allocations in steady state");
 
     // 5. The handshake record takes one allocation: a browser's
     //    request, validated from raw bytes, and the 101 written into a
@@ -174,18 +170,14 @@ fn run_test_memory_per_connection_matches_formula() {
         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: rpc.v1, rpc.v2\r\n\
         Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits\r\n\r\n";
     let mut response = Vec::with_capacity(512);
-    let before = GLOBAL.allocations();
+    let before = GLOBAL.requests();
     let (handshake, _) = ServerHandshake::from_head(request).unwrap().unwrap();
     straumr_ws::AcceptPolicy::new()
         .check(&handshake)
         .unwrap()
         .write_response(&mut response)
         .unwrap();
-    assert_eq!(
-        GLOBAL.allocations() - before,
-        1,
-        "allocations per handshake"
-    );
+    assert_eq!(GLOBAL.requests() - before, 1, "allocations per handshake");
     head_allocations(&handshake);
     drop(handshake);
 
@@ -212,7 +204,7 @@ fn run_test_memory_per_connection_matches_formula() {
     }
     let n = conn.output().len();
     conn.advance_output(n).unwrap();
-    let before = GLOBAL.allocations();
+    let before = GLOBAL.requests();
     for round in 0..10 {
         drive(&mut conn, &fragments, 200, "fragments and pings");
         assert_eq!(conn.on_time(Moment::from_millis(round)), Ok(Tick::Nothing));
@@ -223,7 +215,7 @@ fn run_test_memory_per_connection_matches_formula() {
         conn.advance_output(n).unwrap();
     }
     assert_eq!(
-        GLOBAL.allocations() - before,
+        GLOBAL.requests() - before,
         0,
         "allocations on fragments, pings, ticks, prepared"
     );
@@ -231,13 +223,13 @@ fn run_test_memory_per_connection_matches_formula() {
     //    And the Close echo.
     let mut close = Vec::new();
     frame_into(&mut close, 0x88, &[0x03, 0xE8]);
-    let before = GLOBAL.allocations();
+    let before = GLOBAL.requests();
     assert_eq!(conn.feed(&close), close.len());
     assert!(matches!(conn.poll(), Ok(Event::Close(Some(_)))));
     assert!(matches!(conn.poll(), Ok(Event::Closed)));
     assert_eq!(conn.output(), [0x88, 0x02, 0x03, 0xE8]);
     assert_eq!(
-        GLOBAL.allocations() - before,
+        GLOBAL.requests() - before,
         0,
         "allocations on the Close echo"
     );

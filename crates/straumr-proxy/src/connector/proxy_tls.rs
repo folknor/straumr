@@ -141,6 +141,46 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_tls12_goodbye_breaks_the_exchange_after_the_proxy_answered() {
+        use std::io::{Read, Write};
+        use straumr_test_host::{Expecting, Peer};
+        use straumr_test_tls::{ServerCertificate, localhost_client};
+        use straumr_tls::{
+            TlsStream,
+            tls::{Connection, ProtocolVersion, ServerConfig, ServerPolicy},
+        };
+        let cert = ServerCertificate::localhost();
+        let client = localhost_client(cert.trust());
+        let server = ServerConfig::builder(
+            ServerPolicy::public().versions(&[ProtocolVersion::TLSv1_2]),
+            cert.identity(),
+        )
+        .build()
+        .unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = Expecting::new(listener, 1.try_into().unwrap(), move |socket| {
+            TlsStream::new(socket, Connection::server(&server))
+                .map_err(straumr_tls::StreamError::into_io)?
+                .close()
+        });
+        let mut stream = TlsStream::new(
+            Peer::loopback(peer.address()),
+            Connection::client(&client).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+        peer.finish().unwrap();
+        let error = failure(stream.write(b"x").unwrap_err(), Stage::Established);
+        assert!(matches!(
+            error,
+            Error::Handshake(crate::error::HandshakeError::Io(_))
+        ));
+        let standing = at(Reach::Answered, WaitPhase::Network);
+        assert!(!standing.leaves_next(&error));
+        assert_eq!(standing.evidence(&error), Evidence::Nothing);
+    }
+
     fn opening_error(kind: io::ErrorKind) -> io::Error {
         struct Late(io::ErrorKind);
         impl AsyncRead for Late {

@@ -228,7 +228,7 @@ impl<'a> Layer<'a> {
                 Failure::Lookup(error) => return Some(Err(UreqFailure::Lookup(Some(error)))),
                 Failure::Dial(error) => return Some(Err(UreqFailure::Connection(error))),
                 Failure::Stream { error, .. } => match StreamFailure::of(error) {
-                    StreamFailure::Truncated(_) => {
+                    StreamFailure::Truncated(_) | StreamFailure::PeerClosed => {
                         return Some(Err(UreqFailure::Connection(error)));
                     }
                     StreamFailure::Tls(tls) => {
@@ -242,7 +242,7 @@ impl<'a> Layer<'a> {
                     StreamFailure::Unmarked => Layer::Transport(error),
                     StreamFailure::EarlierPanic
                     | StreamFailure::Closed
-                    | StreamFailure::Wait(_) => return Some(Err(UreqFailure::Io(error))),
+                    | StreamFailure::Wait(_) => return Some(Err(UreqFailure::LocalDriver(error))),
                 },
             },
             Layer::Transport(said) => match carried(said) {
@@ -281,9 +281,11 @@ impl fmt::Display for Failure {
             Self::ServerName => f.write_str("invalid TLS server name"),
             Self::Lookup(_) => f.write_str("the lookup of the host failed"),
             Self::Dial(_) => f.write_str("the connection could not be set up"),
-            Self::Stream { .. } => match self.tls() {
-                Some(tls) => tls.fmt(f),
-                None => f.write_str("the connection under TLS failed"),
+            Self::Stream { error, .. } => match StreamFailure::of(error) {
+                StreamFailure::Tls(tls) | StreamFailure::Truncated(tls) => tls.fmt(f),
+                StreamFailure::PeerClosed => f.write_str("the peer closed both sides of TLS"),
+                failure if failure.local() => f.write_str("the local TLS driver failed"),
+                _ => f.write_str("the connection under TLS failed"),
             },
         }
     }
@@ -387,6 +389,9 @@ pub enum UreqFailure<'a> {
     /// TLS on this side: no entropy, no time to check a certificate at, a verifier that could
     /// not check, or a key that is used up.
     Local(&'a Error),
+    /// Local shutdown, an earlier panic or a failed wait. Inspect with
+    /// [StreamFailure::of] for the precise cause.
+    LocalDriver(&'a io::Error),
     /// An I/O error of which nobody knows what it is about. The connection is not ruled out.
     ///
     /// The reader of a request body can fail with it, a TLS error included, and one that
@@ -433,6 +438,7 @@ impl fmt::Debug for UreqFailure<'_> {
                 .finish(),
             Self::Connection(error) => f.debug_tuple("Connection").field(&shown(*error)).finish(),
             Self::Peer(error) => f.debug_tuple("Peer").field(error).finish(),
+            Self::LocalDriver(error) => f.debug_tuple("LocalDriver").field(&shown(*error)).finish(),
             Self::Local(error) => f.debug_tuple("Local").field(error).finish(),
             Self::Io(error) => f.debug_tuple("Io").field(&shown(*error)).finish(),
         }
@@ -472,7 +478,9 @@ mod tests {
         told(
             handshake(crate::stream::earlier_panic()).at(UreqRole::Origin),
             |failure| {
-                assert!(matches!(failure, Some(UreqFailure::Io(_))));
+                assert!(
+                    matches!(failure, Some(UreqFailure::LocalDriver(e)) if matches!(StreamFailure::of(e), StreamFailure::EarlierPanic))
+                );
             },
         );
         for (error, peer) in [

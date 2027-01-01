@@ -151,7 +151,10 @@ fn a_sample_whose_answer_has_no_time_is_dropped() {
     let now = Instant::now();
     pump(&mut c, &mut s);
     // From here on a control frame that is not paid for would end the connection.
-    c.config = c.config.control_budget(0, 0);
+    c.config = c.config.control_budget(ControlBudget {
+        burst: 0,
+        per_work: 0,
+    });
     c.ledger = Ledger::new(&c.config);
     let stream = c.send_request(&get("/big"), AfterHeaders::End).unwrap();
     to_server(&mut c, &mut s);

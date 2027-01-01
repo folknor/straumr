@@ -191,14 +191,14 @@ impl Http2 {
     /// This fixes the burst even across later changes to the stream limit.
     #[must_use]
     pub const fn reset_budget(mut self, budget: crate::h2::conn::ResetBudget) -> Self {
-        self.engine = self.engine.reset_budget(budget.burst, budget.per_response);
+        self.engine = self.engine.reset_budget(budget);
         self
     }
 
     /// Set [`control_budget`](crate::h2::conn::Config::control_budget).
     #[must_use]
     pub const fn control_budget(mut self, budget: crate::h2::conn::ControlBudget) -> Self {
-        self.engine = self.engine.control_budget(budget.burst, budget.per_work);
+        self.engine = self.engine.control_budget(budget);
         self
     }
 

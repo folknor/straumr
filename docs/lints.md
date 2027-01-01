@@ -267,90 +267,59 @@ first two. What a format or a system gives stays where it is used, and is an exc
 The [guide](timeouts-and-errors.md#timeouts-and-limits-by-crate) lists what callers meet of them. The tests in
 `straumr-family-tests/tests/settings.rs` and the script check `tls-evidence` hold it to the code.
 
-## Layers of straumr-sftp
+## Module layers
 
-The modules of `straumr-sftp` are layers, in the order that its `lib.rs` gives. Up to `transport` each
-uses only those before it, so the codec does not know the session, the session no client, and neither of them a
-process or a runtime. `sftp-layer-proto`, `sftp-layer-session`, `sftp-layer-local`, `sftp-layer-ssh` and
-`sftp-layer-process` hold them to it: each finds a path to a module behind its own, and any import from the
-root of the crate, where everything can be had and no layer shows. Tests are left out. In the crate
-`tests-in-modules` finds a test that stands between production items, as it does in `straumr-pki`.
+Read each crate's `lib.rs` for the order of its modules. In TLS the engine layers are in
+`src/tls/mod.rs`. A layer can use earlier layers. The textlints in `brokkr.toml` look for paths to
+later modules and for imports that hide the owner. At a layer's root, even `super` can reach
+everything the crate exports. The rules generally skip tests, which can exercise several layers together.
 
-## Layers of straumr-pki
+The table gives the suffixes of the rules. For example, `sftp-layer-` and `proto` name
+`sftp-layer-proto`. The last column gives the extra check at the roots covered by each rule.
 
-`straumr-pki` has three layers, and its `lib.rs` says what each is for: documents, what they are worth, and
-issuing. `pki-layer-documents` and `pki-layer-judgement` find a path to a later one, and the first also an import
-from the root of the crate, which `pki-layer-root` finds in the files that are the roots of the first layer. Tests are left out, as they may have their certificates issued, and so are links in comments. The
-rules go by paths, and do not see that `pki` gives `OcspResponse` the methods that judge it.
-`pki-names-what-it-uses` finds a file outside of tests that takes all that its parent has with `use super::*`.
+| Crate | Rule prefix | Layers checked, in order | Root rule |
+| --- | --- | --- | --- |
+| `straumr-sftp` | `sftp-layer-` | `proto`, `session`, `local`, `ssh`, `process` | The layer rules themselves check crate imports. |
+| `straumr-pki` | `pki-layer-` | `documents`, `judgement`, then issuing | `pki-layer-root` rejects `use super::` in document roots. |
+| `straumr-tls` | `tls-layer-` | `registry`, `names`, `codec`, `crypto` | `tls-layer-root` rejects `super::`. |
+| `straumr-http-core` | `http-core-layer-` | `shared`, `h1`, `head` (owned request head), `h2` | `http-core-layer-root` rejects `use super::`. |
+| `straumr-server` | `server-` | `streaming-boundary`, `application-boundary` | The boundaries apply across modules. |
+| `straumr-ws` | `ws-layer-` | `shared`, `engine`, `opening`, then drivers | `ws-layer-root` rejects even `pub(super)`. |
+| `straumr-proxy` | `proxy-layer-` | `words`, `endpoints`, `protocols`, `work`, `system`, `pac`, `resolver`, `memory`, `connector`, then HTTP | `proxy-layer-root` rejects `super::`. |
 
-## Layers of straumr-tls
+A path check cannot see a type returned by a method or a method or constant added to an earlier
+type in a later layer. For example, `pki` gives `OcspResponse` methods that judge it. In TLS, keep
+preferred groups in `tls/policy/groups.rs` so they cannot slip through as constants of `NamedGroup`.
 
-So are those under the engines of `straumr-tls`, in the order that `src/tls/mod.rs` gives: the names, the
-codec, and the cryptography. `tls-layer-registry`, `tls-layer-names`, `tls-layer-codec` and `tls-layer-crypto`
-find a path to a module of a later layer, an import from the root of the crate or of `tls`, where a name
-does not show its layer, and a path over two parents, which nobody can read off. In the file that is the root of a
-layer `tls-layer-root` finds every `super`, which is `tls` or the crate there. Tests are left out, since they ask
-the codec what a configuration or an engine makes of it. The rules go by paths, and do not see an inherent method or constant
-that a later layer gives to a type of an earlier one. So the preferred groups are constants of `tls/policy/groups.rs` and not of `NamedGroup`. Two identifiers of the codec are
-excepted in `tls-layer-names`, and `error.rs`, which tells the faults of all layers, belongs to none.
-What stands above the cryptography has no rule for its order.
+### Exceptions and related checks
 
-## Layers of straumr-http-core
+- **SFTP** keeps processes and runtimes out of the codec and session. The checks stop before `transport`.
+- **PKI** checks crate imports in the document layer and crate globs in judgement.
+  `pki-names-what-it-uses` rejects `use super::*` outside tests.
+- **TLS** checks imports from the crate and `tls` roots and paths over two parents.
+  `tls-layer-names` permits the codec's `GroupCode as Wire` and `ExtensionType`. The common
+  `error.rs` spans layers. The rules impose no order above cryptography.
+- **HTTP core** rejects whole-crate imports, including `super::super::*`. Only
+  `h2/conn/forward_http1.rs`, which translates proxy requests, may reach from `h2` into `h1`.
+- **Server** keeps `web` and `router` above the connection code. The streaming boundary also covers
+  tests in the shared and callback code. The streaming server drives connections from `blocking/`.
+  `server-event-errors` requires a `Reported` wrapper to keep application text out of event
+  `Debug` output. It sees `io::Error` on the field line and misses aliases.
+- **WebSocket** treats new files as shared until assigned to a later layer. The engine and opening
+  rules reject crate imports and paths over two parents. `ws-names-what-it-uses` rejects parent
+  globs there. The engine also forbids crate-only visibility so external drivers have the same API.
+  `ws-growth-owner` directs buffer growth to `src/memory.rs`, which checks limits and wipes released
+  storage. A preceding `// configured:` explains a bound independent of the peer. The rule checks
+  call names and misses allocations inside another crate or through `into`.
+- **Proxy** assigns new files to the first layer. Errors can refer to the first two layers and vice
+  versa. `proxy-layer-errors` excludes later modules from `error`. `proxy-layer-protocols` also
+  excludes `straumr-dial` and connection, route and lookup errors and results. Convert those errors
+  in the connector. `proxy-names-the-owner` catches imports through the crate root, several modules
+  in one import, parent globs and paths over two parents. `proxy-platform-owners` keeps OS selection
+  for connections and routes in `pac/engine`, `pac_source` and `system`.
 
-Its `lib.rs` gives their order: what both versions of HTTP share, `h1`, the owned request head, and `h2`.
-`http-core-layer-shared`, `http-core-layer-h1`, `http-core-layer-head` and `http-core-layer-h2` find a path to a layer
-that the file may not know, and an import of the whole crate, also as `super::super::*`. `h2` may not know `h1` either, but for
-`h2/conn/forward_http1.rs`, which translates a request for a proxy. In the files that are the root of a layer
-`http-core-layer-root` finds every `use super::`. Tests are left out, as they put a message through both. The rules go by paths, and
-do not see a type of `h1` that comes in through a method.
-
-## Layers of straumr-server
-
-The application is above the streaming server, and that is above what both servers use, such as the admission, the
-events, the endpoints and the poller. `server-application-boundary` finds a path to `web` or `router` in
-anything else, and `server-streaming-boundary` one to `streaming`. The second holds for tests too. The callback server does not
-know the streaming one, nor the reverse, but the streaming one drives the connections of `blocking/`. Neither rule sees
-a type that comes in through a method.
-
-`server-event-errors` has the errors in events wrapped in a `Reported`, so that the derived `Debug` of an event
-shows no text of the application's. It goes by `io::Error` in the line of the field, and does not see one that is imported
-under another name.
-
-## Layers of straumr-ws
-
-`straumr-ws` has four, and its `lib.rs` gives their order: what all share, the `engine`, the `opening`, and the
-drivers. `ws-layer-shared`, `ws-layer-engine` and `ws-layer-opening` find a path to a later one, an import from
-the root of the crate, and a path over two parents. The first holds for every file that its rule does not name as
-belonging to a later layer, so a new one is held to it. In the engine nothing is visible to the crate alone, so
-whoever writes a driver of his own has all that the two here have. In the files that are the root of a layer
-`ws-layer-root` finds every `super`, a `pub(super)` among them, and `ws-names-what-it-uses` finds a `use super::*`
-in the engine and the openings outside of tests. The rules do not see an inherent method that a later layer gives to a
-type of the engine. `tests-in-modules` holds for the engine and the openings too.
-
-What a peer or a send makes grow there is reserved by `src/memory.rs`, which asks for the limit first and wipes
-what it gives up. `ws-growth-owner` finds the other ways to make memory grow, unless `// configured:` says on the line
-above what bounds one without any peer, such as a list that the application sets. It knows calls by name, and does not
-see memory that a function of another crate allocates, nor a conversion by `into`.
-
-## Layers of straumr-proxy
-
-The modules of `straumr-proxy` are layers too, in the order that its `lib.rs` gives. There is one rule
-for each, `proxy-layer-words` to `proxy-layer-connector`, and it finds a path to a module of a later layer.
-A file that no rule names is held to the first layer, so a new module gets its place in `brokkr.toml`.
-What failed is told in the words of the first two, so `error` stands beside them: it names them, they name
-it, and `proxy-layer-errors` finds the name of anything later in it.
-`proxy-layer-protocols` also catches references to straumr-dial and the error and result
-types of connections, routes and lookups. Conversions from those errors belong with
-the connector. `tests-in-modules` applies throughout the proxy crate.
-
-They go by the module that a path names. So `proxy-names-the-owner` finds whatever does not show it: an
-item by way of the root of the crate, a `use` of several modules at once, all that a parent has, and a path over
-two parents. In the files that are the root of a layer `proxy-layer-root` finds every `super`. Tests are left
-out. The rules do not see a method that a later layer gives to a type of an earlier one.
-
-`proxy-platform-owners` finds a `cfg` of an operating system in what opens connections and finds routes. Which
-engine and which settings a system has is decided in `pac/engine`, `pac_source` and `system`.
+`tests-in-modules` catches tests between production items in HTTP, SFTP, PKI, proxy and the
+WebSocket engine and opening modules.
 
 ## Base64 and the calendar
 
@@ -380,6 +349,11 @@ again. `panics::retained_payloads` counts those cases without invoking another c
 The same happens to code of others where a check stands before it. A new place that calls such code
 asks `straumr_base::nothing_locked()` first, unless one of these does so already:
 
+- Keep shared application callbacks in `straumr_base::Shared`. It lends the object and clones only
+  the protected handle. Release every handle outside locks, since any clone can be the last.
+  `shared-callback-owner` checks for raw `Arc` owners of clock, TLS, login and dialing traits.
+  Use `// shared:` at an entry point that immediately takes the reference into `Shared`.
+  Keep an owned exchange in `panics::Contained` through its final call.
 - The waker of a caller is kept as a `CallerWaker`, or cloned with `wakers::waker_of` and dropped
   with `panics::discard` or `let_go`, and woken with `wakers::wake` or `wake_all`. The wakes, `discard` and the
   drop of a `CallerWaker` keep a panic of it to themselves. `Waker::wake` would drop the waker as it unwinds,

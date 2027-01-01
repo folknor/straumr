@@ -500,7 +500,10 @@ fn settings_classes() {
         assert_eq!(class(Remaining::For(t)), i + 1);
         assert_eq!(class(Remaining::For(t + tick)), i + 1);
     }
-    let guide = include_str!("../../../../docs/proxy-discovery.md");
+    let guide = straumr_test_support::guide::paragraph_with(
+        include_str!("../../../../docs/proxy-discovery.md"),
+        "Shorter waits add up",
+    );
     let list = BUDGETS.map(|t| t.as_millis().to_string()).join(", ");
     assert!(guide.contains(&format!("Classes start at 0, {list} ms")));
     assert!(guide.contains(&format!("within {} seconds", SHORT_GAP.as_secs())));

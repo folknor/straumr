@@ -17,7 +17,6 @@ use std::{
     collections::BTreeMap,
     fmt,
     future::Future,
-    io,
     pin::Pin,
     sync::{Arc, OnceLock},
     task::{Context, Poll},
@@ -102,8 +101,12 @@ impl Line {
     /// when a place is taken, or put deadlines out of order in this line.
     /// Only our own clocks may run here. A caller clock could reenter the queue.
     fn expire(&mut self, now: straumr_base::time::Reading, wakes: &mut Vec<CallerWaker>) {
+        #[expect(
+            clippy::expect_used,
+            reason = "all waits in a line use the same queue clock"
+        )]
         while let Some(first) = self.waiting.first_entry()
-            && first.get().end.passed(now).unwrap_or(true)
+            && first.get().end.passed(now).expect("foreign queue deadline")
         {
             let (id, waiter) = first.remove_entry();
             assert!(waiter.outcome.set(Outcome::Late).is_ok());
@@ -428,7 +431,7 @@ impl Future for Turn<'_> {
                         drop(line);
                         drop(old);
                         self.ticket = None;
-                        return Poll::Ready(Err(NoPlace::NoThread(Arc::new(error))));
+                        return Poll::Ready(Err(error));
                     }
                 }
             }
@@ -467,6 +470,7 @@ impl From<NoPlace> for Reply {
 mod tests {
     use super::*;
     use futures_lite::future::poll_once;
+    use std::io;
     use std::{
         sync::{
             atomic::{AtomicUsize, Ordering},
@@ -884,6 +888,36 @@ mod tests {
         assert_eq!(clock.pending(), 0);
         drop(place);
         assert_eq!(counts(&limit), (0, 0, 0));
+    }
+
+    #[test]
+    #[should_panic(expected = "foreign queue deadline")]
+    fn the_system_timer_rejects_a_manual_deadline() {
+        let manual =
+            Concurrency::new(1).queue_clock(ManualQueueClock::new(Instant::now()), 1, SHORT.into());
+        let system = Concurrency::new(1).queue(1, SHORT.into());
+        drop(system.0.register(WaiterId(0), manual.0.queue_time()));
+    }
+
+    #[test]
+    #[should_panic(expected = "foreign queue deadline")]
+    fn a_manual_timer_rejects_another_manual_clocks_deadline() {
+        let now = Instant::now();
+        let queue = || Concurrency::new(1).queue_clock(ManualQueueClock::new(now), 1, SHORT.into());
+        drop(queue().0.register(WaiterId(0), queue().0.queue_time()));
+    }
+
+    #[test]
+    #[should_panic(expected = "foreign queue deadline")]
+    fn expiry_rejects_a_sample_from_another_clock() {
+        let limit =
+            Concurrency::new(1).queue_clock(ManualQueueClock::new(Instant::now()), 1, SHORT.into());
+        let _place = limit.acquire_blocking().unwrap();
+        let _turn = join(&limit, &Arc::default());
+        limit
+            .0
+            .line()
+            .expire(straumr_base::time::Reading::system(), &mut Vec::new());
     }
 
     #[test]

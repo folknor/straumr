@@ -595,11 +595,16 @@ impl FailureCause {
         }
         #[cfg(feature = "tls")]
         {
+            use straumr_tls::StreamFailure;
+            let error = unshared(error);
             if crate::tls::SelectionFault::is(error) {
                 return Self::Internal;
             }
-            if let straumr_tls::StreamFailure::Tls(error) = straumr_tls::StreamFailure::of(error) {
-                return Self::Tls(error.diagnostic());
+            match StreamFailure::of(error) {
+                StreamFailure::Tls(tls) => return Self::Tls(tls.diagnostic()),
+                StreamFailure::Wait(wait) if wait_timed_out(wait) => return Self::Timeout,
+                failure if failure.local() => return Self::Internal,
+                _ => {}
             }
         }
         // The system's own timeouts as well, and those that have ended a stream,
@@ -612,6 +617,13 @@ impl FailureCause {
             Self::Transport
         }
     }
+}
+
+// The wait callback may also stop the handshake for a recall.
+#[cfg(feature = "tls")]
+pub(crate) fn wait_timed_out(wait: &io::Error) -> bool {
+    use straumr_host::stream::{AfterRead, after_read, timed_out};
+    !matches!(after_read(wait), AfterRead::Recalled) && timed_out(wait)
 }
 
 /// Why a connection ended, from a driver that was given just that one. It
@@ -993,7 +1005,7 @@ pub(crate) fn goodbye(result: Transfer<()>) -> Result<(), Failed> {
     }
 }
 /// Whether `error` is something that neither this server nor a clock can have
-/// caused by ending the connection: TLS has judged what the peer sent, or the
+/// caused by ending the connection: the TLS driver panicked, TLS judged the input, or the
 /// system says something else than that the socket has ended. Once this server
 /// has shut a socket, the system can call it reset if the peer goes on sending,
 /// and nobody can tell that from a reset by the peer.
@@ -1002,8 +1014,12 @@ pub(crate) fn stands(error: &Halt) -> bool {
         return false;
     };
     #[cfg(feature = "tls")]
-    if straumr_tls::StreamFailure::of(error).tls().is_some() {
-        return true;
+    {
+        use straumr_tls::StreamFailure;
+        let failure = StreamFailure::of(unshared(error));
+        if failure.tls().is_some() || matches!(failure, StreamFailure::EarlierPanic) {
+            return true;
+        }
     }
     let error = crate::time::said(error);
     straumr_host::failure::raw_os_error(error).is_some() && !straumr_host::failure::departed(error)

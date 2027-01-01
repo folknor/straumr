@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 use straumr_base::time::Timeout;
-use straumr_dial::{TlsPeer, TlsPolicy};
+use straumr_dial::{HttpProtocol, TlsPeer, TlsPolicy};
 use straumr_test_host::{Peer, Server, read_head};
 use straumr_test_support::HandClock;
 use straumr_test_tls::ServerCertificate;
@@ -19,22 +19,22 @@ use straumr_ws::{
     AcceptPolicy, ClientHandshake, DialError, Dialer, Error, Message, Stage, blocking, tokio as ws,
 };
 
-pub(super) fn serve(f: impl Fn(Peer) + Send + Sync + 'static) -> Server {
+pub fn serve(f: impl Fn(Peer) + Send + Sync + 'static) -> Server {
     Server::concurrent(TcpListener::bind("127.0.0.1:0").unwrap(), f)
 }
 
-pub(super) fn disconnected(e: &io::Error) -> bool {
+pub fn disconnected(e: &io::Error) -> bool {
     straumr_host::failure::departed(e)
 }
 
 /// Once the answer is out, a client may leave without reading the rest.
-pub(super) fn until_disconnect<T>(result: io::Result<T>) {
+pub fn until_disconnect<T>(result: io::Result<T>) {
     if let Err(e) = result {
         assert!(disconnected(&e), "unexpected server error: {e:?}");
     }
 }
 
-pub(super) fn greet<S: blocking::Punctual>(stream: S) -> blocking::WebSocket<S> {
+pub fn greet<S: blocking::Punctual>(stream: S) -> blocking::WebSocket<S> {
     let policy = AcceptPolicy::new().with_protocols(&["jmap"]).unwrap();
     let (mut ws, request) = blocking::accept_with(stream, &policy).unwrap();
     ws.send_text(request.target()).unwrap();
@@ -42,7 +42,7 @@ pub(super) fn greet<S: blocking::Punctual>(stream: S) -> blocking::WebSocket<S> 
 }
 
 /// Says which target was asked for, then echoes until the closing handshake.
-pub(super) fn echo_on<S: blocking::Punctual>(stream: S) -> S {
+pub fn echo_on<S: blocking::Punctual>(stream: S) -> S {
     let mut ws = greet(stream);
     loop {
         match ws.read() {
@@ -54,12 +54,12 @@ pub(super) fn echo_on<S: blocking::Punctual>(stream: S) -> S {
     }
 }
 
-pub(super) fn echo(peer: Peer) {
+pub fn echo(peer: Peer) {
     drop(echo_on(peer.into_timed()));
 }
 
 /// A server certificate for localhost and the policy that trusts only it.
-pub(super) fn identity(alpn: &[&[u8]]) -> (ServerConfig, TlsPolicy) {
+pub fn identity(alpn: &[&[u8]]) -> (ServerConfig, TlsPolicy) {
     let own = ServerCertificate::localhost();
     let config = ServerConfig::builder(ServerPolicy::public(), own.identity())
         .alpn(alpn.iter().map(|p| p.to_vec()).collect())
@@ -68,9 +68,9 @@ pub(super) fn identity(alpn: &[&[u8]]) -> (ServerConfig, TlsPolicy) {
     (config, TlsPolicy::with_trust(own.trust()))
 }
 
-pub(super) fn secure_echo() -> (Server, TlsPolicy) {
+pub fn secure_echo() -> (Server, TlsPolicy) {
     // Prefers HTTP/2, which a client must not have offered.
-    let (config, policy) = identity(&[b"h2", b"http/1.1"]);
+    let (config, policy) = identity(&[HttpProtocol::Http2.alpn(), HttpProtocol::Http1.alpn()]);
     let server = serve(move |s| {
         use straumr_tls::tls::Error as TlsError;
         let s = match TlsStream::new(s.into_timed(), Connection::server(&config)) {
@@ -87,13 +87,16 @@ pub(super) fn secure_echo() -> (Server, TlsPolicy) {
             }
             Err(e) => panic!("server handshake failed: {e:?}"),
         };
-        assert_eq!(s.connection().alpn_selected(), Some(&b"http/1.1"[..]));
+        assert_eq!(
+            s.connection().alpn_selected(),
+            Some(HttpProtocol::Http1.alpn())
+        );
         echo_on(s).close().unwrap();
     });
     (server, policy)
 }
 
-pub(super) fn request() -> straumr_ws::ClientOptions {
+pub fn request() -> straumr_ws::ClientOptions {
     ClientHandshake::template()
         .with_protocols(&["jmap"])
         .unwrap()
@@ -101,7 +104,7 @@ pub(super) fn request() -> straumr_ws::ClientOptions {
         .unwrap()
 }
 
-pub(super) fn runtime() -> tokio::runtime::Runtime {
+pub fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -109,7 +112,7 @@ pub(super) fn runtime() -> tokio::runtime::Runtime {
 }
 
 /// Dials in both drivers and wants the same kind of failure from each.
-pub(super) fn fails(
+pub fn fails(
     url: &str,
     request: &straumr_ws::ClientOptions,
     dialer: &Dialer,
@@ -127,7 +130,7 @@ pub(super) fn fails(
 }
 
 /// Dials twice through the blocking route and exchanges messages.
-pub(super) fn works_blocking(url: &str, dialer: &Dialer) {
+pub fn works_blocking(url: &str, dialer: &Dialer) {
     let large = "x".repeat(200_000);
     let request = request();
     // Twice: the request and the dialer can be used again.
@@ -148,7 +151,7 @@ pub(super) fn works_blocking(url: &str, dialer: &Dialer) {
     }
 }
 
-pub(super) fn works_tokio(url: &str, dialer: &Dialer) {
+pub fn works_tokio(url: &str, dialer: &Dialer) {
     let large = "x".repeat(200_000);
     let request = request();
     runtime().block_on(async {
@@ -167,11 +170,11 @@ pub(super) fn works_tokio(url: &str, dialer: &Dialer) {
 }
 
 /// The time there is to dial, on a clock that is moved once the dial waits.
-pub(super) const DIAL_TIME: Duration = Duration::from_secs(1);
+pub const DIAL_TIME: Duration = Duration::from_secs(1);
 
 /// Takes a request, or the first of a TLS handshake, and lets the time pass
 /// instead of answering. The client does not wait for that before it has said all.
-pub(super) fn silent_while(clock: &Arc<HandClock>) -> Server {
+pub fn silent_while(clock: &Arc<HandClock>) -> Server {
     let clock = Arc::clone(clock);
     serve(move |mut s| {
         // However long either takes: only the clock counts.
@@ -190,7 +193,7 @@ pub(super) fn silent_while(clock: &Arc<HandClock>) -> Server {
     })
 }
 
-pub(super) fn deadline(clock: &Arc<HandClock>, url: &str, dialer: Dialer, stage: Stage) {
+pub fn deadline(clock: &Arc<HandClock>, url: &str, dialer: Dialer, stage: Stage) {
     let short = |d: Dialer| {
         d.with_timeout(Timeout::After(DIAL_TIME))
             .with_clock(clock.handle())
@@ -205,9 +208,9 @@ pub(super) fn deadline(clock: &Arc<HandClock>, url: &str, dialer: Dialer, stage:
 }
 
 /// The server looks for our certificate after we are done with the handshake.
-pub(super) fn missing_certificate(dial: impl FnOnce(TlsPolicy) -> Dialer) {
+pub fn missing_certificate(dial: impl FnOnce(TlsPolicy) -> Dialer) {
     use straumr_tls::tls::{ClientAuth, Error as TlsError};
-    let (server, _) = identity(&[b"http/1.1"]);
+    let (server, _) = identity(&[HttpProtocol::Http1.alpn()]);
     let roots = ServerCertificate::loopback(&[]).roots();
     // Every client needs a certificate, and these have none.
     let strict = server
@@ -231,7 +234,7 @@ pub(super) fn missing_certificate(dial: impl FnOnce(TlsPolicy) -> Dialer) {
     });
 }
 
-pub(super) fn unusable_policy(dial: impl Fn(TlsPolicy) -> Dialer) {
+pub fn unusable_policy(dial: impl Fn(TlsPolicy) -> Dialer) {
     let unusable = || TlsPolicy::custom(|_, _| Err(io::Error::other("hunter2")));
     let dialer = dial(unusable());
     // A factory is not run before there is a name to run it for.

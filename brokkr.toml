@@ -86,11 +86,12 @@ features = [
     "straumr-server/files", "straumr-server/form", "straumr-server/h2", "straumr-server/json",
     "straumr-server/multipart", "straumr-server/stub", "straumr-server/tls",
     "straumr-server/tokio", "straumr-server/web", "straumr-sftp/tokio",
-    "straumr-test-wait/tokio", "straumr-test-wire/codings", "straumr-tls/futures-io",
-    "straumr-tls/native-roots", "straumr-tls/public-suffix", "straumr-tls/system-trust",
-    "straumr-tls/tokio", "straumr-tls/ureq", "straumr-tls/webpki-roots", "straumr-ws/dial",
-    "straumr-ws/native-roots", "straumr-ws/public-suffix", "straumr-ws/system-trust",
-    "straumr-ws/tls", "straumr-ws/tokio", "straumr-ws/webpki-roots",
+    "straumr-test-wait/tokio", "straumr-test-wire/codings", "straumr-test-ws/dial",
+    "straumr-tls/futures-io", "straumr-tls/native-roots", "straumr-tls/public-suffix",
+    "straumr-tls/system-trust", "straumr-tls/tokio", "straumr-tls/ureq",
+    "straumr-tls/webpki-roots", "straumr-ws/dial", "straumr-ws/native-roots",
+    "straumr-ws/public-suffix", "straumr-ws/system-trust", "straumr-ws/tls", "straumr-ws/tokio",
+    "straumr-ws/webpki-roots",
 ]
 parallel = { budget = 32 }
 # Explicit native flags for local builds. CI builds for the baseline CPU, where
@@ -156,11 +157,12 @@ features = [
     "straumr-server/files", "straumr-server/form", "straumr-server/h2", "straumr-server/json",
     "straumr-server/multipart", "straumr-server/stub", "straumr-server/tls",
     "straumr-server/tokio", "straumr-server/web", "straumr-sftp/tokio",
-    "straumr-test-wait/tokio", "straumr-test-wire/codings", "straumr-tls/futures-io",
-    "straumr-tls/native-roots", "straumr-tls/public-suffix", "straumr-tls/system-trust",
-    "straumr-tls/tokio", "straumr-tls/ureq", "straumr-tls/webpki-roots", "straumr-ws/dial",
-    "straumr-ws/native-roots", "straumr-ws/public-suffix", "straumr-ws/system-trust",
-    "straumr-ws/tls", "straumr-ws/tokio", "straumr-ws/webpki-roots",
+    "straumr-test-wait/tokio", "straumr-test-wire/codings", "straumr-test-ws/dial",
+    "straumr-tls/futures-io", "straumr-tls/native-roots", "straumr-tls/public-suffix",
+    "straumr-tls/system-trust", "straumr-tls/tokio", "straumr-tls/ureq",
+    "straumr-tls/webpki-roots", "straumr-ws/dial", "straumr-ws/native-roots",
+    "straumr-ws/public-suffix", "straumr-ws/system-trust", "straumr-ws/tls", "straumr-ws/tokio",
+    "straumr-ws/webpki-roots",
 ]
 rustflags = ["-Ctarget-cpu=native"]
 env = { STRAUMR_NATIVE_BUILD = "1" }
@@ -1309,11 +1311,12 @@ features = [
     "straumr-server/files", "straumr-server/form", "straumr-server/h2", "straumr-server/json",
     "straumr-server/multipart", "straumr-server/stub", "straumr-server/tls",
     "straumr-server/tokio", "straumr-server/web", "straumr-sftp/tokio",
-    "straumr-test-wait/tokio", "straumr-test-wire/codings", "straumr-tls/futures-io",
-    "straumr-tls/native-roots", "straumr-tls/public-suffix", "straumr-tls/system-trust",
-    "straumr-tls/tokio", "straumr-tls/ureq", "straumr-tls/webpki-roots", "straumr-ws/dial",
-    "straumr-ws/native-roots", "straumr-ws/public-suffix", "straumr-ws/system-trust",
-    "straumr-ws/tls", "straumr-ws/tokio", "straumr-ws/webpki-roots",
+    "straumr-test-wait/tokio", "straumr-test-wire/codings", "straumr-test-ws/dial",
+    "straumr-tls/futures-io", "straumr-tls/native-roots", "straumr-tls/public-suffix",
+    "straumr-tls/system-trust", "straumr-tls/tokio", "straumr-tls/ureq",
+    "straumr-tls/webpki-roots", "straumr-ws/dial", "straumr-ws/native-roots",
+    "straumr-ws/public-suffix", "straumr-ws/system-trust", "straumr-ws/tls", "straumr-ws/tokio",
+    "straumr-ws/webpki-roots",
 ]
 
 # macOS without its target installed: cargo builds the standard library from
@@ -1387,11 +1390,12 @@ features = [
     "straumr-server/files", "straumr-server/form", "straumr-server/h2", "straumr-server/json",
     "straumr-server/multipart", "straumr-server/stub", "straumr-server/tls",
     "straumr-server/tokio", "straumr-server/web", "straumr-sftp/tokio",
-    "straumr-test-wait/tokio", "straumr-test-wire/codings", "straumr-tls/futures-io",
-    "straumr-tls/native-roots", "straumr-tls/public-suffix", "straumr-tls/system-trust",
-    "straumr-tls/tokio", "straumr-tls/ureq", "straumr-tls/webpki-roots", "straumr-ws/dial",
-    "straumr-ws/native-roots", "straumr-ws/public-suffix", "straumr-ws/system-trust",
-    "straumr-ws/tls", "straumr-ws/tokio", "straumr-ws/webpki-roots",
+    "straumr-test-wait/tokio", "straumr-test-wire/codings", "straumr-test-ws/dial",
+    "straumr-tls/futures-io", "straumr-tls/native-roots", "straumr-tls/public-suffix",
+    "straumr-tls/system-trust", "straumr-tls/tokio", "straumr-tls/ureq",
+    "straumr-tls/webpki-roots", "straumr-ws/dial", "straumr-ws/native-roots",
+    "straumr-ws/public-suffix", "straumr-ws/system-trust", "straumr-ws/tls", "straumr-ws/tokio",
+    "straumr-ws/webpki-roots",
 ]
 
 [[lint_sweep]]
@@ -1590,6 +1594,19 @@ exclude = ["crates/straumr-host/src/process/supervision/observation.rs", "crates
 region = "code"
 test_code = "skip"
 message = "end it with straumr_host::process::Supervised::stop"
+
+# Releasing the final reference can run application code during another unwind.
+[[textlint]]
+name = "shared-callback-owner"
+pattern = '\bArc\s*<\s*dyn\s+(?:\w+\s*::\s*)*(?:Clock|WallClock|KeyLog|HandshakeSigner|CertificateVerifier|LoginProvider|Connector|Resolver|Network)\b'
+require_live_paths = true
+paths = ["crates/*/src/**/*.rs"]
+exclude = ["crates/straumr-family-tests/src/**", "crates/straumr-test-*/src/**"]
+region = "code"
+test_code = "skip"
+allow_marker = "// shared:"
+allow_marker_above = 2
+message = "store application callbacks in straumr_base::Shared or mark the immediate conversion at entry with // shared:"
 
 # What a panic was thrown with can panic too when it is dropped, and a catch that forgets
 # that ends the process or a connection of others. The four functions there have it right.

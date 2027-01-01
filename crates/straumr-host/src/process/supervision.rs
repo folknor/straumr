@@ -973,7 +973,7 @@ fn settings_process_docs() {
     let telemetry = include_str!("../telemetry.rs");
     let (telemetry, _) = telemetry.split_once("    ProcessOutlivesKill {").unwrap();
     let (_, telemetry) = telemetry.rsplit_once("Meta::new").unwrap();
-    let guide = crate::tuning::paragraph_with(
+    let guide = straumr_test_support::guide::paragraph_with(
         include_str!("../../../../docs/timeouts-and-errors.md"),
         "`ProcessOutlivesKill`, at `Warn`",
     );

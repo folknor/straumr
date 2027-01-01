@@ -522,7 +522,11 @@ mod tests {
     #[test]
     fn settings_zstd_window() {
         let mib = (1usize << crate::tuning::decode::ZSTD_WINDOW_LOG) >> 20;
-        assert!(include_str!("../README.md").contains(&format!("windows up to {mib} MiB")));
+        straumr_test_support::guide::contains_in(
+            include_str!("../README.md"),
+            "**Compression**",
+            &format!("windows up to {mib} MiB"),
+        );
         let frame = vec![0x28u8, 0xb5, 0x2f, 0xfd, 0, 0x70, 1, 0, 0];
         let mut body = reader(&mut map(&["zstd"]), bytes(&frame), connection());
         assert_eq!(block_on(body.read_to_end(&mut Vec::new())).unwrap(), 0);

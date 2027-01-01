@@ -537,7 +537,7 @@ mod drive {
             let out = String::from_utf8(out.unwrap()).unwrap();
             assert_eq!(out.matches("HTTP/1.1 200").count(), 10);
             assert_eq!(ran.swap(0, Ordering::Relaxed), 10 * (app_wide + own));
-            m.allocations
+            m.requests()
         };
         // The first one also pays for what the thread keeps.
         run(0, 0, 0);
@@ -574,7 +574,7 @@ mod drive {
         };
         let few = run(10, 2);
         let many = run(40, 2);
-        let allocations = (many.allocations - few.allocations) / 30;
+        let allocations = (many.requests() - few.requests()) / 30;
         // What a request and its streamed reply cost whatever the chunks, the box
         // of the stream that keeps every other reply small included.
         // On Apple's systems the standard library also allocates every mutex
@@ -586,14 +586,14 @@ mod drive {
         };
         assert!(
             allocations < most,
-            "{allocations} allocations per request ({few:?}, {many:?})"
+            "{allocations} allocator requests per HTTP request ({few:?}, {many:?})"
         );
         // The same requests in twice as many chunks, 32 more for each.
         let split = run(40, 1);
-        let more = split.allocations.saturating_sub(many.allocations) / 40;
+        let more = split.requests().saturating_sub(many.requests()) / 40;
         assert!(
             more < 4,
-            "{more} more allocations for 32 more chunks ({many:?}, {split:?})"
+            "{more} more allocator requests for 32 more chunks ({many:?}, {split:?})"
         );
     }
 

@@ -201,6 +201,12 @@ pub enum TlsFailureClass {
 pub enum TlsCause {
     /// A write after local closure.
     Closed,
+    /// A TLS 1.2 peer closed both directions.
+    PeerClosed,
+    /// An earlier driver call unwound.
+    EarlierPanic,
+    /// The wait for a signature ended.
+    Wait(std::io::ErrorKind),
     /// TLS itself.
     Tls(TlsFailure),
     /// The connection under it.

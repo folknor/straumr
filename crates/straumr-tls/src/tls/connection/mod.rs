@@ -175,6 +175,9 @@ pub struct Connection {
     blocks: bool,
     /// The caller has signed by hand. No handshake needs a second signature.
     signed: bool,
+    // A driver can request shutdown before it can flush the preceding records.
+    // Keep that order across later input and changes of driver.
+    local_close: bool,
 }
 
 impl Connection {
@@ -193,6 +196,7 @@ impl Connection {
                 received: 0,
                 blocks: engines.common.trust.auth().blocks(),
                 signed: false,
+                local_close: false,
             })
         })
     }
@@ -224,6 +228,7 @@ impl Connection {
             // As in `client`.
             blocks: foreign(|| judge.is_some_and(|auth| auth.anchored.blocks())),
             signed: false,
+            local_close: false,
         }
     }
 
@@ -562,8 +567,21 @@ impl Connection {
         if !self.session.is_live() {
             return Ok(());
         }
+        self.request_close();
         self.session
             .advance(|engine| engine.get_mut().close_notify())
+    }
+
+    pub(crate) fn request_close(&mut self) {
+        if self.session.is_live() && !self.reply_required() {
+            self.local_close = true;
+        }
+    }
+
+    /// Whether the peer's TLS 1.2 close_notify ended our ability to write.
+    /// This remains true after our reply. An earlier local shutdown takes precedence.
+    pub fn peer_closed_writes(&self) -> bool {
+        !self.local_close && self.reply_required()
     }
 
     pub(crate) fn reply_required(&self) -> bool {

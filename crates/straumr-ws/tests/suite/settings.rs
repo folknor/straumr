@@ -3,23 +3,35 @@ use straumr_ws::{ClientHandshake, ConfigError, ConnectionOptions, Limits};
 
 #[test]
 fn settings_guide() {
-    let guide = include_str!("../../../../docs/timeouts-and-errors.md");
+    use straumr_test_support::guide::{GUIDE, contains_in};
     let ConfigError::Limit(head) = ClientHandshake::template()
         .try_with_max_request_head(0)
         .unwrap_err()
     else {
         panic!("expected the request head bounds")
     };
-    assert!(guide.contains(&format!("from {} B to {} MiB", head.min, head.max >> 20)));
-    assert!(guide.contains(&format!(
-        "Input buffer ({} B to {} MiB)",
-        Limits::MIN_INPUT_BUFFER,
-        Limits::MAX_INPUT_BUFFER >> 20
-    )));
-    assert!(guide.contains(&format!(
-        "at least {} KiB per read",
-        ConnectionOptions::MIN_CLOSE_SEARCH_READ >> 10
-    )));
+    contains_in(
+        GUIDE,
+        "The HTTP heads of the opening",
+        &format!("from {} B to {} MiB", head.min, head.max >> 20),
+    );
+    contains_in(
+        GUIDE,
+        "| `try_with_input_buffer` |",
+        &format!(
+            "Input buffer ({} B to {} MiB)",
+            Limits::MIN_INPUT_BUFFER,
+            Limits::MAX_INPUT_BUFFER >> 20
+        ),
+    );
+    contains_in(
+        GUIDE,
+        "Past the close timeout",
+        &format!(
+            "at least {} KiB per read",
+            ConnectionOptions::MIN_CLOSE_SEARCH_READ >> 10
+        ),
+    );
 }
 
 #[cfg(all(feature = "dial", feature = "tokio"))]
@@ -27,7 +39,7 @@ mod drivers {
     use std::time::Duration;
     use straumr_base::time::Timeout;
     use straumr_test_support::guide::{
-        GUIDE, SECURITY, TIMEOUTS, bytes, contains_once, tables, time,
+        GUIDE, SECURITY, TIMEOUTS, bytes, contains_in, contains_once, tables, time,
     };
 
     // Bind the printed name to the same tokens Rust resolves.
@@ -99,24 +111,27 @@ mod drivers {
         );
         let (server, client) = (ServerOpening::new(), ClientHandshake::template());
         assert_eq!(server.max_request_head(), client.max_request_head());
-        contains_once(
+        contains_in(
             GUIDE,
+            "The HTTP heads of the opening",
             &format!(
                 "A server reads a request of {} (`ServerOpening::try_new`, and `accept_until` takes one), and so much does a client send (`ClientOptions::try_with_max_request_head`). For the answer a client has {}, with all informational responses in front of it (`ClientOptions::try_with_max_response_head`)",
                 bytes(server.max_request_head()),
                 bytes(client.max_response_head())
             ),
         );
-        contains_once(
+        contains_in(
             SECURITY,
+            "**WebSocket (`straumr-ws`):**",
             &format!(
                 "A server that reads the opening request itself takes {} of it, and a client {} of response heads",
                 bytes(server.max_request_head()),
                 bytes(client.max_response_head())
             ),
         );
-        contains_once(
+        contains_in(
             GUIDE,
+            "charged at least",
             &format!(
                 "Past the close timeout the peer's Close is still looked for in {} of input (`ConnectionOptions::with_close_search`)",
                 bytes(ConnectionOptions::new().close_search())
@@ -203,20 +218,23 @@ mod drivers {
             Dialer::with_entropy,
             Dialer::with_connector,
         );
-        contains_once(
+        contains_in(
             GUIDE,
+            "`Dialer` also accepts",
             "`Dialer` also accepts `with_address`, `with_resolver`, `with_dns_pool`, `with_clock`, `with_entropy` and `with_connector`.",
         );
-        contains_once(
+        contains_in(
             SECURITY,
+            "**WebSocket (`straumr-ws`):**",
             &format!(
                 "`Limits` default to {} per message and a {} output buffer",
                 bytes(l.max_message()),
                 bytes(l.max_output())
             ),
         );
-        contains_once(
+        contains_in(
             SECURITY,
+            "**WebSocket (`straumr-ws`):**",
             &format!(
                 "An incomplete message times out after {} (`Keepalive::DEFAULT_MESSAGE_TIMEOUT`), and the wait for the peer's Close after {} (`Keepalive::DEFAULT_CLOSE_TIMEOUT`)",
                 time(Keepalive::DEFAULT_MESSAGE_TIMEOUT),

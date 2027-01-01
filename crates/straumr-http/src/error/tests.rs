@@ -828,9 +828,15 @@ fn a_tls12_goodbye_and_a_driver_panic_have_different_replay_rules() {
     .build()
     .unwrap();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let peer = Expecting::new(listener, 2.try_into().unwrap(), move |socket| {
+    let mut first = true;
+    let peer = Expecting::new(listener, 3.try_into().unwrap(), move |socket| {
         let mut stream = TlsStream::new(socket, Connection::server(&server))
             .map_err(straumr_tls::StreamError::into_io)?;
+        if first {
+            first = false;
+            assert_eq!(stream.read(&mut [0])?, 0);
+            return Ok(());
+        }
         stream.write_all(b"x")?;
         stream.close()
     });
@@ -841,12 +847,23 @@ fn a_tls12_goodbye_and_a_driver_panic_have_different_replay_rules() {
         let session = futures_lite::future::block_on(policy.client(target)).unwrap();
         TlsStream::new(Peer::loopback(peer.address()), session.into_connection()).unwrap()
     };
+    let mut local = open();
+    local.close().unwrap();
+    let closed = local.write(b"a").unwrap_err();
+    assert!(matches!(StreamFailure::of(&closed), StreamFailure::Closed));
+    let error = Error::broken(Some(TlsPeer::Origin), false, closed);
+    assert_eq!(error.kind(), ErrorKind::Local(LocalKind::Tls));
+    assert_eq!(error.kind().connection_loss(), None);
+
     let mut stream = open();
     let mut buf = Vec::new();
     stream.read_to_end(&mut buf).unwrap();
     assert_eq!(buf, b"x");
     let closed = stream.write(b"a").unwrap_err();
-    assert!(matches!(StreamFailure::of(&closed), StreamFailure::Closed));
+    assert!(matches!(
+        StreamFailure::of(&closed),
+        StreamFailure::PeerClosed
+    ));
     let error = Error::broken(Some(TlsPeer::Origin), false, closed);
     assert_eq!(
         error.kind().connection_loss(),

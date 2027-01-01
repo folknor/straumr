@@ -28,9 +28,9 @@ fn report(kind: &str, rows: usize, bytes: usize, m: Measured, before: usize, aft
     let retained = usize::try_from(m.net_bytes).unwrap();
     assert!(retained >= bytes + before);
     println!(
-        "{kind} rows={rows} der={bytes} retained={retained} peak={} allocations={} projected={}",
+        "{kind} rows={rows} der={bytes} retained={retained} peak={} allocation_requests={} projected={}",
         m.peak_bytes,
-        m.allocations,
+        m.requests(),
         retained - before + after
     );
 }

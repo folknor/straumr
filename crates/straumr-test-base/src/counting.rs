@@ -8,8 +8,10 @@ use std::{
 
 #[derive(Debug, Clone, Copy)]
 pub struct Measured {
-    /// Successful allocations and reallocations on the measured thread.
+    /// New blocks, as in the bench allocator.
     pub allocations: usize,
+    /// Successful resizes, including those in place.
+    pub reallocations: usize,
     /// Largest positive net increase above the starting balance.
     pub peak_bytes: usize,
     /// Signed change from successful operations on this thread, regardless of ownership.
@@ -22,6 +24,7 @@ impl Default for Measured {
     fn default() -> Self {
         Self {
             allocations: 0,
+            reallocations: 0,
             peak_bytes: 0,
             net_bytes: 0,
             sizes: [0; usize::BITS as usize],
@@ -30,7 +33,12 @@ impl Default for Measured {
 }
 
 impl Measured {
-    /// How many allocations could hold `bytes`, which is a power of two.
+    /// Include resizes in budgets so a growing buffer cannot pass a zero-request test.
+    pub fn requests(&self) -> usize {
+        self.allocations.saturating_add(self.reallocations)
+    }
+
+    /// How many requests (including resizes) could hold `bytes`, which is a power of two.
     pub fn at_least(&self, bytes: usize) -> usize {
         assert!(bytes.is_power_of_two());
         self.sizes[rank(bytes)..].iter().sum()
@@ -81,15 +89,20 @@ pub fn live_bytes() -> usize {
         .expect("negative net allocation balance")
 }
 
-pub fn allocations(work: impl FnOnce()) -> usize {
-    measure(work).1.allocations
+pub fn allocation_requests(work: impl FnOnce()) -> usize {
+    measure(work).1.requests()
 }
 
 fn record(size: usize, old: usize) {
     let _result = ACTIVE.try_with(|active| {
         if let Some(mut count) = active.get() {
             if size != 0 {
-                count.allocations = count.allocations.saturating_add(1);
+                let calls = if old == 0 {
+                    &mut count.allocations
+                } else {
+                    &mut count.reallocations
+                };
+                *calls = calls.saturating_add(1);
                 let bucket = &mut count.sizes[rank(size)];
                 *bucket = bucket.saturating_add(1);
             }
@@ -143,7 +156,8 @@ unsafe impl GlobalAlloc for Counting {
 pub struct Heap {
     current: AtomicUsize,
     peak: AtomicUsize,
-    count: AtomicUsize,
+    allocations: AtomicUsize,
+    reallocations: AtomicUsize,
     limit: AtomicUsize,
 }
 
@@ -152,7 +166,8 @@ impl Heap {
         Self {
             current: AtomicUsize::new(0),
             peak: AtomicUsize::new(0),
-            count: AtomicUsize::new(0),
+            allocations: AtomicUsize::new(0),
+            reallocations: AtomicUsize::new(0),
             limit: AtomicUsize::new(usize::MAX),
         }
     }
@@ -162,7 +177,15 @@ impl Heap {
     }
 
     pub fn allocations(&self) -> usize {
-        self.count.load(SeqCst)
+        self.allocations.load(SeqCst)
+    }
+
+    pub fn reallocations(&self) -> usize {
+        self.reallocations.load(SeqCst)
+    }
+
+    pub fn requests(&self) -> usize {
+        self.allocations().saturating_add(self.reallocations())
     }
 
     /// Start before spawning workers, while heap activity is quiescent.
@@ -185,7 +208,12 @@ impl Heap {
             let delta = size.wrapping_sub(old);
             let now = self.current.fetch_add(delta, SeqCst).wrapping_add(delta);
             let _peak = self.peak.fetch_max(now, SeqCst);
-            let _count = self.count.fetch_add(1, SeqCst);
+            let calls = if old == 0 {
+                &self.allocations
+            } else {
+                &self.reallocations
+            };
+            let _count = calls.fetch_add(1, SeqCst);
         }
     }
 }
@@ -230,7 +258,7 @@ unsafe impl GlobalAlloc for Heap {
 #[should_panic(expected = "install Counting as global allocator")]
 fn an_unobserved_allocation_is_not_a_zero_count() {
     // The test-base unit test binary uses the system allocator directly.
-    allocations(|| {});
+    allocation_requests(|| {});
 }
 
 #[test]
@@ -269,4 +297,30 @@ fn failed_reallocation_leaves_the_balance_on_the_allocating_thread() {
     let allocating = ACTIVE.take().unwrap();
     assert_eq!((allocating.allocations, allocating.net_bytes), (1, 64));
     assert_eq!((freeing.allocations, freeing.net_bytes), (0, -64));
+}
+
+#[test]
+fn resizing_counts_as_a_request_but_only_the_first_call_makes_a_block() {
+    let heap = Heap::new();
+    ACTIVE.set(Some(Measured::default()));
+    for (size, old) in [(64, 0), (128, 64), (32, 128)] {
+        record(size, old);
+        heap.added(std::ptr::dangling_mut(), size, old);
+    }
+    heap.added(std::ptr::null_mut(), 256, 32);
+    let measured = ACTIVE.take().unwrap();
+    assert_eq!(
+        (
+            measured.allocations,
+            measured.reallocations,
+            measured.requests()
+        ),
+        (1, 2, 3)
+    );
+    assert_eq!(
+        (heap.allocations(), heap.reallocations(), heap.requests()),
+        (1, 2, 3)
+    );
+    assert_eq!(measured.at_least(64), 2);
+    assert_eq!((heap.current(), measured.net_bytes), (32, 32));
 }

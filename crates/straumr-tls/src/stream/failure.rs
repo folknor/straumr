@@ -95,11 +95,17 @@ where
 impl straumr_base::QuotesNobody for Panicked {}
 
 #[derive(Debug)]
-struct Closed;
+struct Closed {
+    by_peer: bool,
+}
 
 impl fmt::Display for Closed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("the TLS write side is closed")
+        if self.by_peer {
+            f.write_str("the peer closed both sides of TLS")
+        } else {
+            f.write_str("the TLS write side is closed")
+        }
     }
 }
 impl core::error::Error for Closed
@@ -110,15 +116,18 @@ where
 }
 impl straumr_base::QuotesNobody for Closed {}
 
-pub(super) fn closed() -> io::Error {
-    io::Error::new(ErrorKind::BrokenPipe, Closed)
+pub(super) fn closed(by_peer: bool) -> io::Error {
+    io::Error::new(ErrorKind::BrokenPipe, Closed { by_peer })
 }
 
 /// Why an operation of this TLS stream failed. Only the immediate layer
 /// is inspected. Pass errors obtained from the stream itself.
 #[non_exhaustive]
 pub enum StreamFailure<'a> {
+    /// Local shutdown prevents the operation.
     Closed,
+    /// A TLS 1.2 peer's close_notify ended our write side.
+    PeerClosed,
     EarlierPanic,
     /// The transport ended before the authenticated end.
     Truncated(&'a Error),
@@ -139,7 +148,10 @@ impl<'a> StreamFailure<'a> {
     }
     /// Transport evidence for routing decisions. A bare I/O kind is insufficient.
     pub fn transport_loss(&self) -> bool {
-        matches!(self, Self::Transport(_) | Self::Truncated(_))
+        matches!(
+            self,
+            Self::PeerClosed | Self::Transport(_) | Self::Truncated(_)
+        )
     }
     /// Whether this stream failed locally. An earlier panic says nothing
     /// about whose code panicked. It still happened on this host.
@@ -147,7 +159,7 @@ impl<'a> StreamFailure<'a> {
         match self {
             Self::Closed | Self::Wait(_) | Self::EarlierPanic => true,
             Self::Tls(e) => e.class() == crate::tls::TlsFailureClass::Local,
-            Self::Transport(_) | Self::Truncated(_) | Self::Unmarked => false,
+            Self::PeerClosed | Self::Transport(_) | Self::Truncated(_) | Self::Unmarked => false,
         }
     }
     pub fn of(error: &'a io::Error) -> Self {
@@ -162,8 +174,12 @@ impl<'a> StreamFailure<'a> {
             if let Some(Wait(e)) = cause.downcast_ref() {
                 return Self::Wait(e);
             }
-            if cause.is::<Closed>() {
-                return Self::Closed;
+            if let Some(Closed { by_peer }) = cause.downcast_ref() {
+                return if *by_peer {
+                    Self::PeerClosed
+                } else {
+                    Self::Closed
+                };
             }
             if cause.is::<Panicked>() {
                 return Self::EarlierPanic;
@@ -202,9 +218,10 @@ pub fn failure_cause(error: &io::Error) -> crate::model::TlsCause {
             TlsCause::Tls(error.diagnostic())
         }
         StreamFailure::Transport(error) => TlsCause::Transport(error.kind()),
-        StreamFailure::Wait(_) | StreamFailure::Unmarked | StreamFailure::EarlierPanic => {
-            TlsCause::Unknown
-        }
+        StreamFailure::Wait(e) => TlsCause::Wait(e.kind()),
+        StreamFailure::EarlierPanic => TlsCause::EarlierPanic,
+        StreamFailure::Unmarked => TlsCause::Unknown,
+        StreamFailure::PeerClosed => TlsCause::PeerClosed,
         StreamFailure::Closed => TlsCause::Closed,
     }
 }
@@ -319,10 +336,18 @@ mod tests {
     #[test]
     fn local_markers_belong_only_to_the_stream_that_created_them() {
         use crate::model::TlsCause;
-        assert_eq!(failure_cause(&Failure::Panicked.error()), TlsCause::Unknown);
-        assert_eq!(failure_cause(&closed()), TlsCause::Closed);
+        assert_eq!(
+            failure_cause(&Failure::Panicked.error()),
+            TlsCause::EarlierPanic
+        );
+        assert_eq!(failure_cause(&closed(true)), TlsCause::PeerClosed);
+        assert_eq!(
+            failure_cause(&wait(ErrorKind::TimedOut.into())),
+            TlsCause::Wait(ErrorKind::TimedOut)
+        );
+        assert_eq!(failure_cause(&closed(false)), TlsCause::Closed);
         for error in [
-            closed(),
+            closed(false),
             Failure::Panicked.error(),
             wait(io::Error::other("wait")),
         ] {
@@ -331,7 +356,7 @@ mod tests {
         }
         for error in [
             Failure::Panicked.error(),
-            closed(),
+            closed(false),
             io::Error::other("transport"),
         ] {
             let expected = TlsCause::Transport(error.kind());

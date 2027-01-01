@@ -3,7 +3,7 @@
 
 #[allow(unsafe_code)]
 mod counting;
-pub use counting::{Counting, Heap, Measured, allocations, live_bytes, measure};
+pub use counting::{Counting, Heap, Measured, allocation_requests, live_bytes, measure};
 #[allow(unsafe_code)]
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub mod freed;

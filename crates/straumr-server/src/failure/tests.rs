@@ -656,3 +656,12 @@ fn only_the_listener_attributes_the_socket_operation() {
     let refused = operation.failed(io::Error::from_raw_os_error(13));
     assert!(stands(&Halt::Lost(refused)));
 }
+
+#[cfg(feature = "tls")]
+#[test]
+fn a_wait_can_end_for_a_timeout_or_a_recall() {
+    use straumr_host::stream::{over, recalled};
+    assert!(wait_timed_out(&io::ErrorKind::TimedOut.into()));
+    assert!(wait_timed_out(&over(io::ErrorKind::TimedOut.into())));
+    assert!(!wait_timed_out(&recalled()));
+}

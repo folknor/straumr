@@ -4,6 +4,10 @@
 //! tests and fuzz targets.
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "dial")]
+pub mod closing;
+#[cfg(feature = "dial")]
+pub mod dial;
 pub mod frames;
 pub mod line;
 

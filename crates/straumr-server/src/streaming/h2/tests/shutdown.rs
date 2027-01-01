@@ -179,7 +179,12 @@ fn h2_the_end_of_reset_credit_needs_confirmation() {
     let app = App::default();
     let (info, threads) = (ContextInfo::default(), Threads::shared());
     let mut conn = conn(&app, clocked(), &info, &threads, hand::now());
-    conn.engine = ServerConn::new(crate::h2::conn::Config::default().reset_budget(0, 4));
+    conn.engine = ServerConn::new(crate::h2::conn::Config::default().reset_budget(
+        crate::h2::conn::ResetBudget {
+            burst: 0,
+            per_response: 4,
+        },
+    ));
     let mut link = Script::open();
     let mut client = ClientConn::new(crate::h2::conn::Config::default());
     let stream = client

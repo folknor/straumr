@@ -7,9 +7,6 @@ mod connector;
 #[path = "dial/deadlines.rs"]
 mod deadlines;
 
-#[path = "dial/shared.rs"]
-mod shared;
-use shared::*;
 use std::{
     io::{self, Read, Write},
     net::{Shutdown, SocketAddr, TcpListener, TcpStream},
@@ -17,6 +14,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use straumr_test_ws::dial::*;
 
 use straumr_dial::{Connect, HttpProtocol, Target, TlsPeer, Transport};
 use straumr_dial::{Connector, TlsPolicy};

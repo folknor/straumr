@@ -218,7 +218,7 @@ impl<S> TlsStream<S> {
     pub(super) fn writable(&self) -> io::Result<()> {
         self.output.check()?;
         if !self.writes_open() {
-            return Err(failure::closed());
+            return Err(failure::closed(self.conn.peer_closed_writes()));
         }
         Ok(())
     }
@@ -233,6 +233,7 @@ impl<S> TlsStream<S> {
     }
     pub(super) fn ask_goodbye(&mut self) {
         if matches!(self.output, Output::Open) {
+            self.conn.request_close();
             self.output = Output::Finishing;
         }
     }

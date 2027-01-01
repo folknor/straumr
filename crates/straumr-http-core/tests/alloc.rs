@@ -30,7 +30,7 @@ fn test_counter_sees_allocations_so_zero_is_not_vacuous() {
     });
     assert!(v.0);
     // At least the buffer, the field index, and the vector above.
-    assert!(m.allocations >= 3, "{m:?}");
+    assert!(m.requests() >= 3, "{m:?}");
     assert!(m.peak_bytes >= 4096 + 64, "{m:?}");
 }
 
@@ -109,7 +109,8 @@ fn test_server_keep_alive_steady_state_allocates_nothing() {
         }
     });
     assert_eq!(
-        m.allocations, 0,
+        m.requests(),
+        0,
         "10,000 keep-alive requests allocated {m:?}"
     );
 }
@@ -153,7 +154,7 @@ fn test_server_pipelined_steady_state_allocates_nothing() {
             run(&mut conn, &mut out);
         }
     });
-    assert_eq!(m.allocations, 0, "pipelined requests allocated {m:?}");
+    assert_eq!(m.requests(), 0, "pipelined requests allocated {m:?}");
 }
 
 const RESPONSE_JSON: &[u8] = b"HTTP/1.1 200 OK\r\n\
@@ -221,7 +222,8 @@ fn test_client_keep_alive_steady_state_allocates_nothing() {
         }
     });
     assert_eq!(
-        m.allocations, 0,
+        m.requests(),
+        0,
         "10,000 keep-alive responses allocated {m:?}"
     );
 }
@@ -423,7 +425,7 @@ fn test_server_reported_trailers_steady_state_allocates_nothing() {
             run(&mut conn);
         }
     });
-    assert_eq!(m.allocations, 0, "requests with trailers allocated {m:?}");
+    assert_eq!(m.requests(), 0, "requests with trailers allocated {m:?}");
 }
 
 /// `commit` writes five borrowed fields into a reused `Vec` without
@@ -479,7 +481,7 @@ fn test_prepare_borrowed_head_into_reused_vec_allocates_nothing() {
             run(&mut conn);
         }
     });
-    assert_eq!(m.allocations, 0, "prepare_borrowed_head allocated {m:?}");
+    assert_eq!(m.requests(), 0, "prepare_borrowed_head allocated {m:?}");
 }
 
 /// Writing only the head of a prebuilt full-body response, for a
@@ -522,7 +524,7 @@ fn test_prepare_stored_head_allocates_nothing() {
             run(&mut conn);
         }
     });
-    assert_eq!(m.allocations, 0, "prepare_stored_head allocated {m:?}");
+    assert_eq!(m.requests(), 0, "prepare_stored_head allocated {m:?}");
 }
 
 /// The head of a response on HTTP/2 is two blocks, one for its bytes and one for where they
@@ -540,7 +542,7 @@ fn test_an_http_2_head_has_two_blocks() {
         });
         let (head, m) = measure(|| ReplyHead::new(token, &response, Some(&date)));
         assert!(head.is_ok());
-        assert_eq!(m.allocations, 2, "{count}: {m:?}");
+        assert_eq!(m.requests(), 2, "{count}: {m:?}");
     }
 }
 
@@ -616,7 +618,7 @@ fn test_sending_an_http_2_head_allocates_nothing() {
     let head = ReplyHead::new(server.reply_to(last).unwrap(), &response, None).unwrap();
     let (sent, m) = measure(|| head.send(&mut server));
     assert!(sent.is_ok());
-    assert_eq!(m.allocations, 0, "{m:?}");
+    assert_eq!(m.requests(), 0, "{m:?}");
 }
 #[cfg(feature = "h2")]
 fn requests() -> (
@@ -675,7 +677,7 @@ fn test_chunked_decoder_allocates_nothing() {
             assert!(body == 11 && &WIRE[pos..] == b"NEXT");
         }
     });
-    assert_eq!(m.allocations, 0, "ChunkedDecoder allocated {m:?}");
+    assert_eq!(m.requests(), 0, "ChunkedDecoder allocated {m:?}");
 }
 
 const RESPONSE_HINTS_TRAILERS: &[u8] = b"HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </b.js>; rel=preload\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\nServer-Timing: db;dur=5\r\n\r\n";
@@ -725,7 +727,8 @@ fn test_client_reported_interim_and_trailers_steady_state_allocates_nothing() {
         }
     });
     assert_eq!(
-        m.allocations, 0,
+        m.requests(),
+        0,
         "responses with hints and trailers allocated {m:?}"
     );
 }
@@ -745,7 +748,7 @@ fn test_server_reset_reuse_allocates_nothing() {
             serve_one(&mut conn, BROWSER_GET, &response, &mut out);
         }
     });
-    assert_eq!(m.allocations, 0, "1,000 reset connections allocated {m:?}");
+    assert_eq!(m.requests(), 0, "1,000 reset connections allocated {m:?}");
 }
 
 /// The stateless parsers allocate nothing at all, not even on the
@@ -776,7 +779,7 @@ fn test_stateless_parsers_allocate_nothing_ever() {
             assert!(matches!(parsed, Ok(Parsed::Complete { .. })));
         }
     });
-    assert_eq!(m.allocations, 0, "stateless parsing allocated {m:?}");
+    assert_eq!(m.requests(), 0, "stateless parsing allocated {m:?}");
 }
 
 /// Copying heads out into reused vectors allocates
@@ -817,5 +820,5 @@ fn test_copy_into_reused_vectors_allocates_nothing() {
             }
         }
     });
-    assert_eq!(m.allocations, 0, "copying heads out allocated {m:?}");
+    assert_eq!(m.requests(), 0, "copying heads out allocated {m:?}");
 }

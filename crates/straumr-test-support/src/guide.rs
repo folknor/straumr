@@ -104,3 +104,61 @@ pub fn contains_once(text: &str, claim: &str) {
     let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
     assert_eq!(flat.matches(claim).count(), 1, "expected once: {claim}");
 }
+
+/// Select one paragraph, list item or table row by a unique literal on one line.
+/// Wrapped lines belong to the preceding item. A nested item starts its own block.
+pub fn paragraph_with<'a>(document: &'a str, anchor: &str) -> &'a str {
+    assert!(!anchor.trim().is_empty() && !anchor.contains('\n'));
+    let mut hits = document.match_indices(anchor);
+    let (at, _) = hits.next().unwrap_or_else(|| panic!("missing {anchor}"));
+    assert!(hits.next().is_none(), "ambiguous {anchor}");
+    let mut start = 0;
+    let mut offset = 0;
+    for line in document.split_inclusive('\n') {
+        let text = line.trim_start();
+        let numbered = text.trim_start_matches(|c: char| c.is_ascii_digit());
+        if text.is_empty()
+            || text.starts_with("- ")
+            || text.starts_with("* ")
+            || text.starts_with('|')
+            || text.starts_with('#')
+            || (numbered.len() < text.len() && numbered.starts_with(". "))
+        {
+            if offset > at {
+                return &document[start..offset];
+            }
+            start = offset;
+        }
+        offset += line.len();
+    }
+    &document[start..]
+}
+
+/// Keep the document-wide uniqueness check as well as checking placement.
+pub fn contains_in(document: &str, anchor: &str, claim: &str) {
+    contains_once(document, claim);
+    contains_once(paragraph_with(document, anchor), claim);
+}
+
+#[test]
+fn claims_cannot_move_to_a_neighbour() {
+    let doc = "first\r\n\r\nsecond\r\n  continued\r\n- third\n  - fourth\n* fifth\n  2. sixth\n| seventh |\n| eighth |";
+    contains_in(doc, "second", "second continued");
+    for (anchor, next) in [
+        ("first", "second"),
+        ("second", "third"),
+        ("third", "fourth"),
+        ("fourth", "fifth"),
+        ("fifth", "sixth"),
+        ("sixth", "seventh"),
+        ("seventh", "eighth"),
+    ] {
+        assert!(!paragraph_with(doc, anchor).contains(next));
+    }
+}
+
+#[test]
+#[should_panic(expected = "ambiguous")]
+fn a_repeated_anchor_is_no_choice() {
+    paragraph_with("a\n\na", "a");
+}

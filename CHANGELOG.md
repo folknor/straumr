@@ -15,9 +15,21 @@ compiler comes first. After that each crate has what replaces what, and what els
   local TLS failure. A failed TLS wait or earlier driver panic on a known TLS
   stream also counts as local during HTTP and WebSocket opening exchanges.
   HTTP does not replay the affected request for either failure.
+- `StreamFailure::PeerClosed` means a TLS 1.2 peer ended our write side.
+  `Closed` now means local shutdown. Use `StreamFailure::local()` in place
+  of `TlsFault::local_during_exchange`. The server reports an earlier driver
+  panic as `FailureCause::Internal` and ureq reports `UreqFailure::LocalDriver`.
 - Web routes answer QUERY with 400 for a missing, empty or repeated Content-Type.
   Handlers still check the declared type against the content.
 
+- Shared clocks, connectors, resolvers and TLS and proxy callbacks contain
+  a panic on final drop. A key log destructor can no longer interrupt TLS
+  teardown. `WriterKeyLog` also contains a panic dropping its writer during
+  a write or observer unwind. Use `straumr_base::Shared::new(arc)` for fields that take a
+  shared handle. Clone the handle with `.clone()`.
+- `Exchange::finish`, `ForwardRequest::authorize` and `ForwardExchange::response`
+  now borrow `&mut self`. The driver drops the object after the call. Wrap
+  a `PreparedForward` exchange in `straumr_base::panics::Contained::new`.
 - Owned entropy sources are `straumr_base::entropy::SharedEntropy` across
   the family. Use `new`, `from_arc` or `entropy_source`. Clones share a
   generator and contain a panic from its final drop.
@@ -526,6 +538,7 @@ These have changed as well:
 | `ClientConn::send_connect` | `send_request` with a `Request::connect`, which takes a `grammar::TunnelAuthority`: a `WebAuthority` with its port |
 | `consume_output(n)` of HTTP/2, which cut a number larger than the output | A `Result`, with a `BadCount` for such a number. Nothing changes then. For all of it pass `output().len()` |
 | `h2::conn::Config` for both roles | `ClientConfig` and `ServerConfig`. `request_limits` is `message_limits` |
+| `reset_budget(burst, per_response)`, `control_budget(burst, per_work)` | Pass `ResetBudget { burst, per_response }` and `ControlBudget { burst, per_work }` from `h2::conn` |
 | `send_data(stream, data, end)`, `send_headers(.., end)` | `DataOffer` and `AfterHeaders` in place of the flag. `send_data` returns a `SendProgress` |
 | `StreamId::ZERO` for the connection | `FlowTarget`. A `StreamId` is never zero |
 | `ContinuationFlood`, `ControlFlood`, `HeaderBlockTooLarge`, `OutputBacklog` | `ConnErrorKind::Budget`, which names the budget |
@@ -563,6 +576,9 @@ These have changed as well:
 - HPACK decodes Huffman strings of ASCII in 60 to 75% of the time.
 
 ### straumr-dial
+
+- `tls::RootPool::PROCESS_LIMIT` gives the maximum number of configured root loads
+  that can run at once across all policies in the process.
 
 - `TlsPolicy::client` takes a `tls::TlsTarget`. Use `policy.target(name, protocols)` with HTTP protocols
   or `TlsTarget::new` with a checked reference name and ALPN offer.

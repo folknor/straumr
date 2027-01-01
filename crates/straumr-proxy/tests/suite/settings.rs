@@ -1,6 +1,6 @@
 //! Settings in the proxy guide, API documentation and timeout tables.
 use straumr_base::time::Timeout;
-use straumr_test_support::guide::{TIMEOUTS, contains_once, tables, time};
+use straumr_test_support::guide::{TIMEOUTS, contains_in, contains_once, tables, time};
 
 // Bind the printed name to the same tokens Rust resolves.
 macro_rules! method {
@@ -122,28 +122,43 @@ fn guide_proxy() {
             .subsec_nanos(),
         0
     );
-    for claim in [
-        format!(
-            "`refresh`, default {} seconds",
-            refresh.expect("finite test budget").as_secs()
+    for (anchor, claim) in [
+        (
+            "To bypass environment and system discovery",
+            format!(
+                "`refresh`, default {} seconds",
+                refresh.expect("finite test budget").as_secs()
+            ),
         ),
-        format!(
-            "`settings_failure_ttl`, default {} seconds",
-            failure.expect("finite test budget").as_secs()
+        (
+            "To bypass environment and system discovery",
+            format!(
+                "`settings_failure_ttl`, default {} seconds",
+                failure.expect("finite test budget").as_secs()
+            ),
         ),
-        format!(
-            "`PacScriptTuning::quarantine`, default {} seconds",
-            script.quarantine.expect("finite test budget").as_secs()
+        (
+            "Boa bounds execution time",
+            format!(
+                "`PacScriptTuning::quarantine`, default {} seconds",
+                script.quarantine.expect("finite test budget").as_secs()
+            ),
         ),
-        format!(
-            "`with_down_ttl` (default {} seconds)",
-            down.expect("finite test budget").as_secs()
+        (
+            "Clones of `ProxyConnector` share",
+            format!(
+                "`with_down_ttl` (default {} seconds)",
+                down.expect("finite test budget").as_secs()
+            ),
         ),
-        format!(
-            "`ProxyConnector::with_login_backoff` (default {} seconds)",
-            backoff.expect("finite test budget").as_secs()
+        (
+            "If an attempt with an unproven password",
+            format!(
+                "`ProxyConnector::with_login_backoff` (default {} seconds)",
+                backoff.expect("finite test budget").as_secs()
+            ),
         ),
     ] {
-        contains_once(DISCOVERY, &claim);
+        contains_in(DISCOVERY, anchor, &claim);
     }
 }

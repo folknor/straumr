@@ -19,21 +19,12 @@ pub(super) const STARTS: usize = 8;
 /// failure.
 pub(super) const PORT_TRIES: NonZeroUsize = NonZeroUsize::new(3).unwrap();
 
-/// How many loads there can be at a time in the process. Nothing ends one that hangs, and a
-/// program can make a policy for each of its clients. If all of them hang, others wait.
-pub(crate) const LOADS: usize = 16;
+impl crate::tls::RootPool {
+    /// Maximum simultaneous configured root loads across all policies in the process.
+    /// A load that hangs keeps its place even after its callers give up.
+    pub const PROCESS_LIMIT: usize = 16;
+}
 
 /// Wake Windows polling after enqueuing a wait, see reactor::Rearm.
 #[cfg(feature = "blocking")]
 pub(super) const REARM: Duration = Duration::from_millis(1);
-
-#[test]
-fn the_guide_of_the_client_has_the_bounds_of_loads() {
-    let guide = include_str!("../../../straumr-http/README.md");
-    for claim in [
-        format!("and {LOADS} loads"),
-        format!("all {LOADS} loads hang"),
-    ] {
-        straumr_test_support::guide::contains_once(guide, &claim);
-    }
-}

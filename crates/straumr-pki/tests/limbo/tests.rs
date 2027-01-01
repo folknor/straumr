@@ -4,7 +4,11 @@ use super::*;
 #[test]
 fn the_documents_name_the_pinned_corpus() {
     let docs = include_str!("../../../../docs/test-environment.md");
-    assert!(docs.contains(&format!("[limbo.json]({})", PIN.url())));
+    straumr_test_support::guide::contains_in(
+        docs,
+        "`compare_limbo` checks the pinned corpus",
+        &format!("[limbo.json]({})", PIN.url()),
+    );
     assert_eq!(docs.matches("/C2SP/x509-limbo/").count(), 1);
     let notice = include_str!("../../NOTICE").replace("\r\n", "\n");
     let source = format!(

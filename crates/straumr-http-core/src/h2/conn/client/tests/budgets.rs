@@ -26,7 +26,10 @@ const PING: Frame<'static> = Frame::Ping {
 /// not waited for are paid for. The response does not pay again.
 #[test]
 fn a_request_and_its_body_pay_for_control_frames() {
-    let mut c = client(Config::new().control_budget(1, 1));
+    let mut c = client(Config::new().control_budget(ControlBudget {
+        burst: 1,
+        per_work: 1,
+    }));
     let ping = encoded(&PING);
     assert_eq!(error_of(&mut c, &ping), None);
     let id = c
@@ -42,13 +45,17 @@ fn a_request_and_its_body_pay_for_control_frames() {
     assert_eq!(
         error_of(&mut c, &ping),
         Some(ConnErrorKind::Budget(ConnectionBudget::Control(
-            ClientConfig::new()
-                .control_budget(1, 1)
-                .get_control_budget()
+            ControlBudget {
+                burst: 1,
+                per_work: 1
+            }
         )))
     );
 
-    let mut c = client(Config::new().control_budget(1, 1));
+    let mut c = client(Config::new().control_budget(ControlBudget {
+        burst: 1,
+        per_work: 1,
+    }));
     let id = c
         .send_request(&get("/"), AfterHeaders::End)
         .unwrap()
@@ -58,9 +65,10 @@ fn a_request_and_its_body_pay_for_control_frames() {
     assert_eq!(
         error_of(&mut c, &ping),
         Some(ConnErrorKind::Budget(ConnectionBudget::Control(
-            ClientConfig::new()
-                .control_budget(1, 1)
-                .get_control_budget()
+            ControlBudget {
+                burst: 1,
+                per_work: 1
+            }
         )))
     );
 }
@@ -104,7 +112,10 @@ fn answers_to_cancelled_requests_are_no_flood() {
 fn a_cancelled_request_has_only_so_many_sections_to_come() {
     // Interim heads, the final one, and the trailers, less what has come.
     for (come, due) in [(0, 4), (1, 3), (2, 2), (3, 1)] {
-        let mut c = client(Config::new().max_interim(2).control_budget(0, 0));
+        let mut c = client(Config::new().max_interim(2).control_budget(ControlBudget {
+            burst: 0,
+            per_work: 0,
+        }));
         let id = c
             .send_request(&get("/"), AfterHeaders::End)
             .unwrap()
@@ -123,9 +134,10 @@ fn a_cancelled_request_has_only_so_many_sections_to_come() {
         assert_eq!(
             headers(&mut c, &mut enc, id, &[(b"x", b"1")], false),
             [C::Error(ConnErrorKind::Budget(ConnectionBudget::Control(
-                ClientConfig::new()
-                    .control_budget(0, 0)
-                    .get_control_budget()
+                ControlBudget {
+                    burst: 0,
+                    per_work: 0
+                }
             )))]
         );
     }
@@ -134,7 +146,10 @@ fn a_cancelled_request_has_only_so_many_sections_to_come() {
 /// Like any other reset for a fault of the server.
 #[test]
 fn too_many_interim_heads_are_charged_as_a_reset() {
-    let mut c = client(Config::new().max_interim(0).reset_budget(1, 0));
+    let mut c = client(Config::new().max_interim(0).reset_budget(ResetBudget {
+        burst: 1,
+        per_response: 0,
+    }));
     let mut enc = initial_encoder();
     let early = [(&b":status"[..], &b"103"[..])];
     for last in [false, true] {
@@ -164,7 +179,10 @@ fn too_many_interim_heads_are_charged_as_a_reset() {
 /// asking for more, and costs it nothing that it has asked for.
 #[test]
 fn a_client_without_reset_credit_finishes_what_it_has_begun() {
-    let mut c = client(Config::new().reset_budget(0, 4));
+    let mut c = client(Config::new().reset_budget(ResetBudget {
+        burst: 0,
+        per_response: 4,
+    }));
     let mut enc = initial_encoder();
     let ids: Vec<u32> = (0..3)
         .map(|_| {
@@ -208,7 +226,10 @@ fn a_client_without_reset_credit_finishes_what_it_has_begun() {
 /// Every response received allows for the resets it is set to, up to the burst.
 #[test]
 fn received_responses_pay_for_resets() {
-    let mut c = client(Config::new().reset_budget(3, 2));
+    let mut c = client(Config::new().reset_budget(ResetBudget {
+        burst: 3,
+        per_response: 2,
+    }));
     let mut enc = initial_encoder();
     let mut respond = |status: &[u8]| {
         let id = c
@@ -289,7 +310,10 @@ fn a_client_that_ends_sends_nothing_that_had_not_begun() {
 
 #[test]
 fn eviction_follows_reset_order_and_keeps_the_highest_forgotten_id() {
-    let mut c = client(Config::new().control_budget(0, 0));
+    let mut c = client(Config::new().control_budget(ControlBudget {
+        burst: 0,
+        per_work: 0,
+    }));
     for _ in 0..300 {
         c.send_request(&get("/"), AfterHeaders::End).unwrap();
     }

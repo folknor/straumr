@@ -21,13 +21,13 @@ use std::{
 use straumr_diagnostics::report;
 use straumr_pki::{RootCertStore, RootsError};
 
-static PLACES: LazyLock<Arc<Places>> = LazyLock::new(|| Places::new(crate::socket::tuning::LOADS));
+static PLACES: LazyLock<Arc<Places>> = LazyLock::new(|| Places::new(RootPool::PROCESS_LIMIT));
 
 /// One load, for everybody who came before it was over. `None` if nothing came of it, not even
 /// a failure to load: its caller gave up before it began, there was no thread, or it panicked.
 type Attempt = Shared<Result<RootCertStore, RootsError>>;
 
-/// A limit for a group of policies, in addition to the process limit of 16
+/// A limit for a group of policies, in addition to the [process limit](Self::PROCESS_LIMIT) on
 /// configured root loads. Share clones to isolate one slow group of sources.
 #[derive(Clone)]
 pub struct RootPool(Arc<Group>);

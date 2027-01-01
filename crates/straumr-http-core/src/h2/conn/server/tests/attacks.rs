@@ -15,7 +15,16 @@ const NO_MORE: [Ev; 2] = [
 #[test]
 fn test_attack_rapid_reset() {
     assert_eq!(rapid_reset(Config::new(), 1000), NO_MORE);
-    assert!(rapid_reset(Config::new().reset_budget(u32::MAX, u32::MAX), 1000).is_empty());
+    assert!(
+        rapid_reset(
+            Config::new().reset_budget(ResetBudget {
+                burst: u32::MAX,
+                per_response: u32::MAX
+            }),
+            1000
+        )
+        .is_empty()
+    );
 }
 
 #[test]
@@ -69,7 +78,13 @@ fn test_attack_provoked_resets() {
         evs
     };
     assert_eq!(attack(Config::new()), NO_MORE);
-    assert!(attack(Config::new().reset_budget(u32::MAX, u32::MAX)).is_empty());
+    assert!(
+        attack(Config::new().reset_budget(ResetBudget {
+            burst: u32::MAX,
+            per_response: u32::MAX
+        }))
+        .is_empty()
+    );
 }
 
 #[test]
@@ -212,7 +227,10 @@ fn test_attack_ping_flood() {
     );
     assert!(
         control_flood(
-            Config::new().control_budget(u32::MAX, u32::MAX),
+            Config::new().control_budget(ControlBudget {
+                burst: u32::MAX,
+                per_work: u32::MAX
+            }),
             &ping,
             20_000
         )
@@ -231,7 +249,10 @@ fn test_attack_settings_flood() {
     );
     assert!(
         control_flood(
-            Config::new().control_budget(u32::MAX, u32::MAX),
+            Config::new().control_budget(ControlBudget {
+                burst: u32::MAX,
+                per_work: u32::MAX
+            }),
             &settings,
             20_000
         )
@@ -258,7 +279,13 @@ fn test_attack_empty_data_flood() {
             ServerConfig::new().get_control_budget()
         )))]
     );
-    assert!(attack(Config::new().control_budget(u32::MAX, u32::MAX)).is_empty());
+    assert!(
+        attack(Config::new().control_budget(ControlBudget {
+            burst: u32::MAX,
+            per_work: u32::MAX
+        }))
+        .is_empty()
+    );
 }
 
 #[test]
@@ -285,7 +312,10 @@ fn test_attack_ping_without_reading() {
             ServerConfig::new().get_control_budget()
         )))]
     );
-    let no_control = Config::new().control_budget(u32::MAX, u32::MAX);
+    let no_control = Config::new().control_budget(ControlBudget {
+        burst: u32::MAX,
+        per_work: u32::MAX,
+    });
     let (evs, out) = attack(no_control);
     assert_eq!(
         evs,

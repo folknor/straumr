@@ -204,3 +204,46 @@ fn a_detached_goodbye_is_only_a_fresh_alert_after_flushed_output() {
         }
     }
 }
+
+#[test]
+fn the_first_close_survives_a_reply_and_a_change_of_driver() {
+    for peer_first in [true, false] {
+        let mut stream = open(TLS12);
+        if !peer_first {
+            stream.close().unwrap();
+        }
+        say_goodbye(&mut stream);
+        take_in(&mut stream).unwrap();
+        let check = |stream: &mut TlsStream<Pipe>| {
+            let error = stream.write(b"x").unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::BrokenPipe);
+            let origin = StreamFailure::of(&error);
+            assert_eq!(origin.transport_loss(), peer_first);
+            assert_eq!(origin.local(), !peer_first);
+            assert_eq!(stream.connection().peer_closed_writes(), peer_first);
+        };
+        check(&mut stream);
+        stream.close().unwrap();
+        assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+        check(&mut stream);
+        let mut stream = stream.try_map_transport(Ok).unwrap();
+        check(&mut stream);
+        let (pipe, conn, _) = stream.into_parts().unwrap();
+        check(&mut TlsStream::new(pipe, conn).unwrap());
+    }
+}
+
+#[test]
+fn a_pending_local_close_precedes_a_peer_goodbye() {
+    let mut stream = open(TLS12);
+    stream.get_mut().room = 0;
+    stream.write_all(b"queued").unwrap();
+    assert_eq!(kind(stream.close()), ErrorKind::WouldBlock);
+    say_goodbye(&mut stream);
+    assert_eq!(stream.read_past_output(&mut [0]).unwrap(), 0);
+    assert!(stream.connection().received_close_notify());
+    assert!(matches!(
+        StreamFailure::of(&stream.write(b"x").unwrap_err()),
+        StreamFailure::Closed
+    ));
+}

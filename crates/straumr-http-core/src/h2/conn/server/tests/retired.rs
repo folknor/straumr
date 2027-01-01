@@ -99,7 +99,16 @@ fn test_late_window_updates_after_a_close_are_not_a_flood() {
         evs
     };
     // One update for each DATA frame: within a strict budget.
-    assert!(late(Config::new().control_budget(10, 1), 80).is_empty());
+    assert!(
+        late(
+            Config::new().control_budget(ControlBudget {
+                burst: 10,
+                per_work: 1
+            }),
+            80
+        )
+        .is_empty()
+    );
     // A flood of them still ends the connection.
     assert_eq!(
         late(Config::new(), 20_000),

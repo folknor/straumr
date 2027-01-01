@@ -378,31 +378,51 @@ const _: () = {
 fn published_limits_match_the_engines() {
     use alloc::format;
 
-    let readme = include_str!("../../README.md");
+    use straumr_test_support::guide::paragraph_with;
+    let readme = paragraph_with(
+        include_str!("../../README.md"),
+        "the asynchronous ones all cut off a peer",
+    );
     assert_eq!(MAX_QUIET_BYTES.max() % (1024 * 1024), 0);
     let quiet = MAX_QUIET_BYTES.max() / (1024 * 1024);
     assert!(readme.contains(&format!("{quiet} MiB without")));
 
     let handbook = include_str!("../../HANDSHAKE.md");
-    for (bytes, suffix) in [
-        (REJECTED_EARLY_DATA_BUDGET, ", record headers"),
-        (MAX_CLIENT_HELLO.max(), " ClientHello"),
-        (MAX_HANDSHAKE_MESSAGE.max(), " for any other message"),
-        (DEFAULT_CERTIFICATE_MESSAGE, " for the Certificate"),
-        (MAX_CERTIFICATE_MESSAGE, " at most"),
+    let hello_limits = paragraph_with(handbook, "Servers and the public peeker");
+    let messages = paragraph_with(handbook, "The other handshake messages");
+    let records = paragraph_with(handbook, "The receiver permits");
+    let output_limit = paragraph_with(handbook, "Once output is queued");
+    for (item, bytes, suffix) in [
+        (
+            paragraph_with(handbook, "A server skips early data"),
+            REJECTED_EARLY_DATA_BUDGET,
+            ", record headers",
+        ),
+        (hello_limits, MAX_CLIENT_HELLO.max(), " ClientHello"),
+        (
+            messages,
+            MAX_HANDSHAKE_MESSAGE.max(),
+            " for any other message",
+        ),
+        (
+            messages,
+            DEFAULT_CERTIFICATE_MESSAGE,
+            " for the Certificate",
+        ),
+        (messages, MAX_CERTIFICATE_MESSAGE, " at most"),
     ] {
         assert_eq!(bytes % 1024, 0);
-        assert!(handbook.contains(&format!("{} KiB{suffix}", bytes / 1024)));
+        assert!(item.contains(&format!("{} KiB{suffix}", bytes / 1024)));
     }
     let certificates = straumr_pki::MAX_CERTIFICATE_ENTRIES;
-    assert!(handbook.contains(&format!("{certificates} certificates")));
-    assert!(handbook.contains(&format!(
+    assert!(messages.contains(&format!("{certificates} certificates")));
+    assert!(records.contains(&format!(
         "{} empty application records without",
         MAX_EMPTY_RECORDS.max()
     )));
     let events = MAX_QUIET_MESSAGES.max();
-    assert!(handbook.contains(&format!("{},{:03}-event", events / 1000, events % 1000)));
-    assert!(handbook.contains(&format!("{} key", MAX_CONSECUTIVE_KEY_UPDATES.max())));
+    assert!(records.contains(&format!("{},{:03}-event", events / 1000, events % 1000)));
+    assert!(records.contains(&format!("{} key", MAX_CONSECUTIVE_KEY_UPDATES.max())));
 
     let connection = include_str!("connection/mod.rs");
     let errors = include_str!("error.rs");
@@ -410,8 +430,8 @@ fn published_limits_match_the_engines() {
     let plaintext = format!("{} MiB", MAX_PENDING_PLAINTEXT.max() / (1024 * 1024));
     assert_eq!(MAX_PENDING_OUTPUT % (1024 * 1024), 0);
     assert_eq!(MAX_PENDING_PLAINTEXT.max() % (1024 * 1024), 0);
-    assert!(handbook.contains(&format!("queue past {output}")));
-    assert!(handbook.contains(&format!("{plaintext} of plaintext")));
+    assert!(output_limit.contains(&format!("queue past {output}")));
+    assert!(messages.contains(&format!("{plaintext} of plaintext")));
     assert!(
         format!("{}", TlsLimit::UnreadPlaintext)
             .contains(&format!("{} bytes", MAX_PENDING_PLAINTEXT.max()))
@@ -433,7 +453,7 @@ fn published_limits_match_the_engines() {
         + MAX_PLAINTEXT_FRAGMENT;
     assert_eq!(wire % 1024, 0);
     assert!(peek.contains(&format!("{} KiB or more", wire / 1024)));
-    assert!(handbook.contains(&format!("can approach {} KiB", wire / 1024)));
+    assert!(hello_limits.contains(&format!("can approach {} KiB", wire / 1024)));
     let identity = include_str!("identity.rs");
     assert!(identity.contains(&format!("{certificates} certificates")));
     assert!(identity.contains(&format!("{} KiB", DEFAULT_CERTIFICATE_MESSAGE / 1024)));

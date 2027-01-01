@@ -411,9 +411,9 @@ impl<P: Options> Config<P> {
     /// interrupt what the server has taken from it, and the next requests need a new
     /// connection.
     #[must_use]
-    pub const fn reset_budget(mut self, burst: u32, per_response: u32) -> Self {
-        self.reset_burst = Some(burst);
-        self.reset_rate = per_response;
+    pub const fn reset_budget(mut self, budget: ResetBudget) -> Self {
+        self.reset_burst = Some(budget.burst);
+        self.reset_rate = budget.per_response;
         self
     }
 
@@ -448,9 +448,9 @@ impl<P: Options> Config<P> {
     /// - `DATA` that was on its way when a server's final `GOAWAY` left its
     ///   stream out, up to the connection window of that moment.
     #[must_use]
-    pub const fn control_budget(mut self, burst: u32, per_work: u32) -> Self {
-        self.control_burst = Some(burst);
-        self.control_rate = per_work;
+    pub const fn control_budget(mut self, budget: ControlBudget) -> Self {
+        self.control_burst = Some(budget.burst);
+        self.control_rate = budget.per_work;
         self
     }
 
@@ -600,7 +600,7 @@ impl<P: Options> Config<P> {
         self.growth
     }
 
-    /// Effective [`reset_budget`](Self::reset_budget) as (burst, rate).
+    /// Effective [`reset_budget`](Self::reset_budget).
     #[must_use]
     pub const fn get_reset_budget(&self) -> ResetBudget {
         ResetBudget {
@@ -609,7 +609,7 @@ impl<P: Options> Config<P> {
         }
     }
 
-    /// Effective [`control_budget`](Self::control_budget) as (burst, rate).
+    /// Effective [`control_budget`](Self::control_budget).
     #[must_use]
     pub const fn get_control_budget(&self) -> ControlBudget {
         ControlBudget {
