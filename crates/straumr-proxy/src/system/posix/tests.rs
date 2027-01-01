@@ -363,14 +363,7 @@ fn a_kioslaverc_that_cannot_be_read_in_time_is_left_behind() {
     use std::time::Duration;
     let scratch = straumr_test_base::Scratch::new("kde-pipe");
     let file = scratch.path().join("kioslaverc");
-    assert!(
-        straumr_test_base::HostTool::Mkfifo
-            .command()
-            .arg(&file)
-            .status()
-            .unwrap()
-            .success()
-    );
+    straumr_test_base::program::fifo(&file);
     let budget = Duration::from_secs(2);
     let result = straumr_test_support::expire_fifo(&file, budget, |clock| {
         let resolver = Resolver::builder()

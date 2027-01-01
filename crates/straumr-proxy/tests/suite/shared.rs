@@ -2,14 +2,12 @@
 //! since the proxy settings and the roots are named by the environment.
 #![cfg(feature = "http-connector")]
 #[cfg(all(feature = "system-trust", not(any(windows, target_os = "macos"))))]
-#[path = "../shared/files.rs"]
 mod files;
-use crate::support;
 use std::sync::Arc;
 use straumr_http::{BlockingClient, Config, Request};
 use straumr_proxy::{ConnectError, HttpConnector, ProxyConnector, Resolver, Target};
+use straumr_test_proxy::*;
 use straumr_test_wait::child;
-use support::*;
 
 fn run_application(case: child::Case<'_>, environment: &[(&str, &str)], changes: &[&dyn Fn()]) {
     let mut run = case.command();

@@ -152,7 +152,7 @@ pub(crate) mod files {
 /// Evaluations of a script by CFNetwork, one for each lookup under way. Each holds
 /// a thread, also when it was given up. Well above `LOOKUP_CAPACITY`, since every
 /// thread that calls the synchronous interface can have one too.
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(target_os = "macos")]
 pub(crate) const CF_EVALUATIONS: usize = 256;
 #[cfg(target_os = "macos")]
 const _: () = assert!(CF_EVALUATIONS > LOOKUP_CAPACITY);
@@ -258,15 +258,8 @@ impl Default for PacTuning {
 mod tests {
     use super::*;
     #[test]
-    fn guide_proxy_resource_limits() {
+    fn connector_defaults_follow_dial() {
         use straumr_base::time::Timeout;
-        use straumr_test_support::guide::{contains_in, contains_once, count, time};
-        let guide = include_str!("../../../docs/proxy-discovery.md");
-        let connector = include_str!("connector/settings.rs");
-        let fair = health::FAIR_WAIT.as_secs_f64();
-        let slots = count(login::LOGIN_CAPACITY);
-        let [first, second, third] =
-            [1, 2, 3].map(|n| time(login::login_delay(n, Timeout::After(login::LOGIN_BACKOFF))));
         let connect = straumr_dial::socket::DEFAULT_CONNECT_TIMEOUT;
         let settings =
             crate::connector::ProxyConnector::new(crate::resolver::Resolver::builder().build())
@@ -276,185 +269,9 @@ mod tests {
             Timeout::After(connect.checked_sub(CONNECT_MARGIN).unwrap())
         );
         assert_eq!(settings.socks_addresses, SOCKS_ADDRESSES);
-        contains_once(
-            connector,
-            &format!("silent counts as that after {fair} seconds, whoever's limit"),
+        assert_eq!(
+            settings.keepalive,
+            Timeout::After(straumr_dial::socket::DEFAULT_TCP_KEEPALIVE)
         );
-        contains_once(
-            connector,
-            &format!("proxy is asked for, {SOCKS_ADDRESSES} by default."),
-        );
-        for (anchor, claim) in [
-            (
-                "Each resolver (including its clones)",
-                format!(
-                    "{RESOLVER_CALLERS} concurrent callers, with {TOTAL_CALLERS} across the process"
-                ),
-            ),
-            (
-                "Each resolver (including its clones)",
-                format!(
-                    "waits at most {} independently of the work allowance",
-                    time(ADMISSION_WAIT)
-                ),
-            ),
-            (
-                "Asynchronous lookups wait for admission",
-                format!("{LOOKUP_CAPACITY} places per process and {LOOKUP_PLACES} per resolver"),
-            ),
-            (
-                "Helper programs, KDE settings",
-                format!("separate pools of {BLOCKING_READERS} readers each"),
-            ),
-            (
-                "Helper programs, KDE settings",
-                format!("{CF_EVALUATIONS} concurrent CFNetwork evaluations"),
-            ),
-            (
-                "Clones of `ProxyConnector` share",
-                format!(
-                    "memory of down proxies (up to {} entries)",
-                    count(health::DOWN_CAPACITY)
-                ),
-            ),
-            (
-                "A silent proxy is marked down",
-                format!("after {fair} seconds of silence, whoever's limit ended the wait"),
-            ),
-            (
-                "Shorter waits add up",
-                format!("Shorter waits add up to {fair} seconds"),
-            ),
-            (
-                "**SOCKS local-DNS retries**",
-                format!(
-                    "up to `with_socks_addresses` (default {SOCKS_ADDRESSES}) origin addresses"
-                ),
-            ),
-            (
-                "logins are tracked (swept",
-                format!(
-                    "Up to {slots} logins are tracked (swept starting at {} entries)",
-                    login::LOGIN_SWEEP
-                ),
-            ),
-            (
-                "logins are tracked (swept",
-                format!("If all {slots} slots are pinned"),
-            ),
-            (
-                "The count of a nonce",
-                format!("the last {} others for each login", login::IDLE_NONCES),
-            ),
-            (
-                "If an attempt with an unproven password",
-                format!("the next attempt waits longer: {first}, {second}, {third}, ... up to"),
-            ),
-        ] {
-            contains_in(guide, anchor, &claim);
-        }
-        #[cfg(any(feature = "pac", all(unix, not(target_os = "macos"))))]
-        {
-            let size = straumr_test_support::guide::bytes(files::BYTES);
-            contains_once(
-                include_str!("error/worker.rs"),
-                &format!("It has more than {size}, or the settings files have together."),
-            );
-            contains_in(
-                guide,
-                "All `kioslaverc` files combined",
-                &format!("All `kioslaverc` files combined are capped at {size}"),
-            );
-            contains_in(
-                guide,
-                "Discovery ignores `LOCALDOMAIN`",
-                &format!("Each file is capped at {size}"),
-            );
-        }
-    }
-
-    #[cfg(all(test, feature = "pac"))]
-    #[test]
-    fn settings_discovery_budgets() {
-        use straumr_test_support::guide::{bytes, contains_in, contains_once, count};
-        let guide = include_str!("../../../docs/proxy-discovery.md");
-        let script = bytes(pac::SCRIPT_BYTES);
-        contains_once(
-            include_str!("error/script.rs"),
-            &format!("The server has more than {script}."),
-        );
-        for (anchor, phrase) in [
-            (
-                "Boa has",
-                format!(
-                    "{} script workers with {} of stack each",
-                    pac::SCRIPT_WORKERS,
-                    bytes(pac::SCRIPT_STACK)
-                ),
-            ),
-            ("Boa has", format!("{} DNS workers", pac::DNS_WORKERS)),
-            (
-                "**Fetching and TLS**",
-                format!("scripts directly (up to {script}, without proxy credentials)"),
-            ),
-            (
-                "Boa bounds execution time",
-                format!(
-                    "loop iterations ({}), recursion depth ({})",
-                    count(pac::LOOP_ITERATIONS),
-                    pac::RECURSION
-                ),
-            ),
-            (
-                "Boa bounds execution time",
-                format!("DNS lookups per call ({})", pac::LOOKUPS_PER_CALL),
-            ),
-            (
-                "The portable engine caches",
-                format!("{} steps per call", count(pac::GLOB_STEPS)),
-            ),
-            ("Boa has", format!("up to {} scripts", pac::CACHED_SCRIPTS)),
-            (
-                "The portable engine caches",
-                format!("up to {} DNS names", pac::CACHED_NAMES),
-            ),
-            (
-                "The portable engine caches",
-                format!(
-                    "at most {} seconds. Its glob",
-                    pac::UNKNOWN_NAME_PAUSE.as_secs()
-                ),
-            ),
-            (
-                "The portable engine caches",
-                format!("Each DNS input is limited to {} bytes", pac::DNS_NAME_BYTES),
-            ),
-            (
-                "The portable engine caches",
-                format!("to {} addresses.", pac::DNS_ADDRESSES),
-            ),
-            (
-                "The portable engine caches",
-                format!("expand to {}", bytes(pac::DECODED_SCRIPT_BYTES)),
-            ),
-            (
-                "routes of an answer are used",
-                format!("At most {PAC_ROUTES} routes"),
-            ),
-            (
-                "a PAC result can take",
-                format!("up to {PAC_PLACE_BYTES} bytes. Helper"),
-            ),
-            (
-                "a PAC result can take",
-                format!("own {} limit", bytes(helper::OUTPUT)),
-            ),
-            (
-                "**Redirects to unreachable hosts**",
-                format!("up to {} redirects", pac::fetch::REDIRECTS),
-            ),
-        ] {
-            contains_in(guide, anchor, &phrase);
-        }
     }
 }

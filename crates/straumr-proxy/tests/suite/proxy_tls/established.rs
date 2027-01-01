@@ -1,6 +1,5 @@
 //! What the diagnostics hear of TLS with a proxy that is set up.
 #![cfg(feature = "http-connector")]
-use crate::support;
 
 use futures_lite::{AsyncRead, AsyncWrite, future::block_on};
 use std::{
@@ -31,10 +30,10 @@ use straumr_proxy::{
 };
 use straumr_test_events::{observe, observed};
 use straumr_test_host::Peer;
+use straumr_test_proxy::*;
 use straumr_test_support::HandClock;
 use straumr_test_wait::patience;
 use straumr_tls::tls::Negotiated;
-use support::*;
 
 const CONNECT_TIME: Duration = Duration::from_secs(10);
 

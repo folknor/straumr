@@ -470,7 +470,7 @@ root's list, that the two fuzz packages build and run alike, that the table in
 feature (`all`, `doctests`, `windows-all`, `macos-all`, and any other that names all
 packages) list every package and feature.
 
-The `fixtures` script compares the test data of `straumr-test-base`, `straumr-crypto`, `straumr-pki` and `straumr-tls` with their
+The `fixtures` script compares the test data of `straumr-test-base`, `straumr-crypto`, `straumr-pki`, `straumr-proxy` and `straumr-tls` with their
 lists of SHA-256 sums. It checks the Wycheproof converter inventory, both converter revisions
 in `upstream.json`, the Limbo pin and the generated suffix rules against their origin record.
 Rust tests compare the compiled Wycheproof registry and explicit EC parameters with their

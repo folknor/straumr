@@ -42,7 +42,7 @@ fn shown(text: &str) -> straumr_proxy::LookupResult<String> {
 
 #[test]
 fn the_representative_corporate_script() {
-    let script = script(include_str!("support/representative.pac"));
+    let script = script(include_str!("../testdata/representative.pac"));
     for _ in 0..3 {
         for (url, expected) in [
             ("http://printer/status", "DIRECT"),

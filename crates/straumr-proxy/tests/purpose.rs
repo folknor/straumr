@@ -1,11 +1,6 @@
 //! Whose client the diagnostics say that a connection is of: that of the application, or the one that
 //! fetches a PAC script. The observer hears all threads, so the test runs in a child.
 #![cfg(not(any(windows, target_os = "macos")))]
-#[expect(
-    dead_code,
-    reason = "isolated binary uses part of the fixtures checked in suite"
-)]
-mod support;
 
 use std::{
     io::Write,
@@ -27,8 +22,8 @@ use straumr_proxy::{
     },
 };
 use straumr_test_events::process_events;
+use straumr_test_proxy::*;
 use straumr_test_wait::patience;
-use support::*;
 
 const SCRIPT: &str = "function FindProxyForURL() { return 'DIRECT'; }";
 

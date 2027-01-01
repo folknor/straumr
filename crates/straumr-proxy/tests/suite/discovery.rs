@@ -1,11 +1,11 @@
 #![cfg(all(feature = "pac", not(windows), not(target_os = "macos")))]
 use crate::http::client;
-use crate::support::*;
 use std::sync::{Arc, atomic::Ordering::SeqCst};
 use std::{io::Write, time::Duration};
 use straumr_http::Request;
 use straumr_proxy::{LookupError as Error, Origin, PacFailure, Route, SystemRules, Target};
 use straumr_proxy::{ProxyConnector, Resolver, straumr_tls};
+use straumr_test_proxy::*;
 
 pub(crate) fn script_server(reply: String) -> (straumr_test_host::Server, String) {
     let addr = serve(move |mut s| {
@@ -322,15 +322,21 @@ fn settings_are_shared_whoever_is_trusted() {
 #[cfg(all(unix, not(target_os = "macos")))]
 #[test]
 fn a_pinned_environment_reaches_the_lease() {
-    use std::os::unix::fs::PermissionsExt;
+    use straumr_test_base::program::{
+        Action::{Env, Out},
+        install,
+    };
     let scratch = straumr_test_base::Scratch::new("pinned-lease");
-    let program = scratch.path().join("nmcli");
-    std::fs::write(
-        &program,
-        "#!/bin/sh\n[ -z \"$HOME\" ] && echo \"DHCP4.OPTION[1]:wpad = $LEASED\"\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // An inherited HOME would corrupt the lease URL.
+    install(
+        scratch.path().join("nmcli"),
+        &[
+            Out(b"DHCP4.OPTION[1]:wpad = "),
+            Env("HOME"),
+            Env("LEASED"),
+            Out(b"\n"),
+        ],
+    );
     let target = Target::parse("https://a.x/").unwrap();
     let resolver = |leased: &str| {
         let mut s = SystemRules::new(Origin::Application);

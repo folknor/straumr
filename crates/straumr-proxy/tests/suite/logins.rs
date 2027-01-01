@@ -1,5 +1,4 @@
 //! Digest and NTLM against local proxies that check what they are sent.
-use crate::support;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::{
     io::{Read, Write},
@@ -14,8 +13,8 @@ use straumr_proxy::{
     straumr_crypto::hash::{Digest, Sha256},
 };
 use straumr_test_host::Peer;
+use straumr_test_proxy::*;
 use straumr_test_wait::patience;
-use support::*;
 
 fn through(url: &str) -> ProxyConnector {
     let route = Route::Proxy(Proxy::parse(url).unwrap());

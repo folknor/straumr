@@ -62,14 +62,7 @@ fn file_size_is_checked_before_latin1_decoding() {
 fn a_file_that_cannot_be_read_in_time_is_left_behind() {
     let scratch = straumr_test_base::Scratch::new("pac-pipe");
     let path = scratch.path().join("proxy.pac");
-    assert!(
-        straumr_test_base::HostTool::Mkfifo
-            .command()
-            .arg(&path)
-            .status()
-            .unwrap()
-            .success()
-    );
+    straumr_test_base::program::fifo(&path);
     let source = Source::Location(url::Url::from_file_path(&path).unwrap().as_str().into());
     let time = Duration::from_secs(2);
     let loaded = straumr_test_support::expire_fifo(&path, time, |clock| {

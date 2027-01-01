@@ -1,6 +1,5 @@
 //! How an `https` proxy sees the end of a connection, whether or not it got to its user.
 #![cfg(feature = "http-connector")]
-use crate::support;
 use futures_lite::{AsyncRead, AsyncWrite, future::block_on};
 use std::{
     io::{self, Read, Write},
@@ -29,10 +28,10 @@ use straumr_proxy::{
     },
 };
 use straumr_test_host::Peer;
+use straumr_test_host::head_so_far;
 use straumr_test_support::HandClock;
 use straumr_test_tls::ServerCertificate;
 use straumr_test_wait::patience;
-use support::head_so_far;
 
 const CONNECT_TIME: Duration = Duration::from_secs(10);
 const OPEN: &[u8] = b"HTTP/1.1 200 OK\r\n\r\n";

@@ -62,17 +62,26 @@ fn by_ureq(target: &str) -> String {
 #[test]
 fn proxy_variable_readers() {
     const TEST: &str = "proxy_variable_readers";
-    let rows = cases::ROWS;
     if let Some(entered) = child::enter_selected(TEST) {
         let id = entered.id();
-        let row = &rows[id.parse::<usize>().unwrap()];
-        assert_eq!(ours(row.target), row.ours, "straumr-proxy");
-        assert_eq!(by_ureq(row.target), row.ureq, "ureq");
+        let row = cases::rows().nth(id.parse().unwrap()).unwrap();
+        assert_eq!(
+            ours(row.target),
+            row.ours,
+            "straumr-proxy row {id} for {}",
+            row.target
+        );
+        assert_eq!(
+            by_ureq(row.target),
+            row.ureq,
+            "ureq row {id} for {}",
+            row.target
+        );
         entered.complete();
         return;
     }
-    assert!(!rows.is_empty());
-    for (n, row) in rows.iter().enumerate() {
+    assert!(!cases::PORTABLE.is_empty());
+    for (n, row) in cases::rows().enumerate() {
         run_again(child::Case::new(TEST, &n.to_string()), row.variables);
     }
 }

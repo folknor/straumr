@@ -26,7 +26,7 @@ const HTTP: &str = "http://example.com";
 const HTTPS: &str = "https://example.com";
 const DIRECT: &str = "direct";
 
-pub(super) const ROWS: &[Row] = &[
+pub(super) const PORTABLE: &[Row] = &[
     row(&[("HTTP_PROXY", "")], HTTP, DIRECT, DIRECT),
     row(&[("HTTP_PROXY", ONE)], HTTPS, DIRECT, ONE),
     row(&[("HTTPS_PROXY", ONE)], HTTP, DIRECT, ONE),
@@ -118,8 +118,11 @@ pub(super) const ROWS: &[Row] = &[
         "socks4://one.test:1080",
         "socks5://one.test:1080",
     ),
-    // Only Unix can represent both spellings at once.
-    #[cfg(unix)]
+];
+
+// Only Unix can represent both spellings at once.
+#[cfg(unix)]
+const BOTH_SPELLINGS: &[Row] = &[
     row(
         &[
             ("HTTP_PROXY", "http://upper.test:80"),
@@ -129,7 +132,6 @@ pub(super) const ROWS: &[Row] = &[
         "http://upper.test:80",
         "http://upper.test:80",
     ),
-    #[cfg(unix)]
     row(
         &[("HTTP_PROXY", ""), ("http_proxy", "http://lower.test:80")],
         HTTP,
@@ -137,3 +139,10 @@ pub(super) const ROWS: &[Row] = &[
         "http://lower.test:80",
     ),
 ];
+
+pub(super) fn rows() -> impl Iterator<Item = &'static Row> {
+    let rows = PORTABLE.iter();
+    #[cfg(unix)]
+    let rows = rows.chain(BOTH_SPELLINGS);
+    rows
+}

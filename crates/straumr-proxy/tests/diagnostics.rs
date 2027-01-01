@@ -1,9 +1,4 @@
 //! One process-wide observer. Each operation has one terminal event at its own layer.
-#[expect(
-    dead_code,
-    reason = "isolated binary uses part of the fixtures checked in suite"
-)]
-mod support;
 use std::{
     io::{Read, Write},
     sync::{Arc, Mutex},
@@ -21,9 +16,9 @@ use straumr_proxy::telemetry::Event;
 use straumr_proxy::{HttpConnector, Proxy, ProxyConnector, Resolver, Route, Target};
 use straumr_test_events::process_events;
 use straumr_test_host::Peer;
+use straumr_test_proxy::{head_so_far, serve};
 use straumr_test_wait::patience;
 use straumr_tls::model::{TlsCause, TlsFailure};
-use support::{head_so_far, serve};
 
 // The observer stands for an application logger, which may make a synchronous lookup from an
 // event. That is the one thing it may have straumr do.
@@ -785,15 +780,15 @@ fn normalize_helpers(mut events: Vec<Event>) -> Vec<Event> {
 /// The settings are read as if the programs had nothing to say, and only this tells.
 #[cfg(all(unix, not(target_os = "macos")))]
 fn helpers_without_an_answer(target: &Target, events: impl Fn() -> Vec<Event>) {
-    use std::os::unix::fs::PermissionsExt;
     use straumr_proxy::model::ProxyHelperQuery::{GnomeSettings, NetworkManagerSettings};
-    let events = || normalize_helpers(events());
-    let scratch = straumr_test_base::Scratch::new("helpers");
-    let install = |name: &str, script: &str| {
-        let program = scratch.path().join(name);
-        std::fs::write(&program, format!("#!/bin/sh\n{script}\n")).unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    use straumr_test_base::program::{
+        Action::{Exit, Out, RequireLast},
+        install,
     };
+    let scratch = straumr_test_base::Scratch::new("helpers");
+    let gsettings = scratch.path().join("gsettings");
+    let nmcli = scratch.path().join("nmcli");
+    let events = || normalize_helpers(events());
     let read = || {
         let path = scratch.path().to_str().unwrap();
         let resolver = Resolver::builder()
@@ -850,18 +845,15 @@ fn helpers_without_an_answer(target: &Target, events: impl Fn() -> Vec<Event>) {
         events(),
         [missing(GnomeSettings), missing(NetworkManagerSettings)]
     );
-    install("gsettings", "exit 1");
-    install("nmcli", "exit 8");
+    install(&gsettings, &[Exit(1)]);
+    install(&nmcli, &[Exit(8)]);
     assert_eq!(
         read(),
         [failed(GnomeSettings, 1), failed(NetworkManagerSettings, 8)]
     );
     // It is asked again after the first time, which nobody has to know.
-    install("gsettings", "exit 0");
-    install(
-        "nmcli",
-        "case \"$*\" in *--active) echo gone ;; *) exit 10 ;; esac",
-    );
+    install(&gsettings, &[Exit(0)]);
+    install(&nmcli, &[RequireLast("--active", 10), Out(b"gone\n")]);
     assert!(resolver.settings().is_err());
     let told = events();
     assert!(told.contains(&failed(NetworkManagerSettings, 10)));
@@ -1061,7 +1053,6 @@ fn a_logger_can_use_the_shared_connector_that_it_hears_of() {
 ))]
 #[test]
 fn a_helper_that_somebody_else_reaped_gives_no_settings() {
-    use std::os::unix::fs::PermissionsExt;
     use straumr_proxy::{LookupError as Error, SettingsHelper, SettingsProgramFailure};
     const TEST: &str = "a_helper_that_somebody_else_reaped_gives_no_settings";
     const SIGCHLD: std::ffi::c_int = 17;
@@ -1074,9 +1065,12 @@ fn a_helper_that_somebody_else_reaped_gives_no_settings() {
     };
     let scratch = straumr_test_base::Scratch::new("reaped");
     let program = scratch.path().join("gsettings");
-    let says = "#!/bin/sh\necho \"org.gnome.system.proxy mode 'none'\"\n";
-    std::fs::write(&program, says).unwrap();
-    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    straumr_test_base::program::install(
+        program,
+        &[straumr_test_base::program::Action::Out(
+            b"org.gnome.system.proxy mode 'none'\n",
+        )],
+    );
     let read = || {
         Resolver::builder()
             .environment([("XDG_CURRENT_DESKTOP", "GNOME")])

@@ -37,6 +37,7 @@ use straumr_base::time::Cutoff;
 use straumr_diagnostics::report;
 
 /// The date and time functions, which follow Chromium.
+// embedded: JavaScript evaluated before every PAC script.
 const PRELUDE: &str = include_str!("prelude.js");
 /// The function that every script defines.
 const ENTRY_POINT: &str = "FindProxyForURL";

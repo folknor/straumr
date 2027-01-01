@@ -1,6 +1,5 @@
 //! The connector over a network of the caller's. Only the last test has sockets.
 #![cfg(feature = "http-connector")]
-pub(crate) use crate::support;
 
 pub(crate) use futures_lite::{
     AsyncRead, AsyncWrite,
@@ -170,10 +169,29 @@ pub(crate) fn get(url: &str) -> Request {
     Request::get(url).build().unwrap()
 }
 
-pub(crate) fn own(error: &dyn std::error::Error) -> &Error {
-    let source = std::error::Error::source(error).unwrap();
-    let source = source.downcast_ref::<straumr_proxy::ConnectError>();
-    source.unwrap().route_error().unwrap()
+#[track_caller]
+pub(crate) fn own<'a>(error: &'a (dyn std::error::Error + 'static)) -> &'a Error {
+    let source = error.source();
+    source
+        .and_then(|cause| cause.downcast_ref::<straumr_proxy::ConnectError>())
+        .and_then(straumr_proxy::ConnectError::route_error)
+        .unwrap_or_else(|| {
+            if let Some(http) = error.downcast_ref::<straumr_http::Error>() {
+                panic!(
+                    "missing route error for {:?} at {:?}: {http:?}, source {source:?}",
+                    http.kind(),
+                    http.connect_stage()
+                );
+            }
+            if let Some(dial) = error.downcast_ref::<straumr_dial::ConnectError>() {
+                panic!(
+                    "missing route error for {:?} at {:?}: {dial:?}, source {source:?}",
+                    dial.kind(),
+                    dial.stage()
+                );
+            }
+            panic!("missing route error for {error:?}, source {source:?}");
+        })
 }
 
 /// A failure keeps its step on the way through the client.
@@ -418,7 +436,7 @@ fn a_request_can_be_passed_on_to_the_system() {
             })
         }
     }
-    let greeter = support::greeter();
+    let greeter = straumr_test_proxy::greeter();
     let at = greeter.address();
     let target = Target::new("x", &at.ip().to_string(), at.port()).unwrap();
     let c = ProxyConnector::new(Resolver::routes(vec![Route::Direct]));

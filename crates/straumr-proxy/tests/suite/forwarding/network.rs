@@ -73,9 +73,10 @@ fn a_login_that_cannot_be_made_gives_up_its_turn() {
     use straumr_base::entropy::EntropySource;
     use straumr_dial::{Connector, TransportParts};
     use straumr_http::Cutoff;
-    let (fake, _) =
-        Fake::peers(|| Peer::new(support::asks("Digest realm=r, nonce=n, qop=auth").as_bytes()));
-    let source = Arc::new(support::Halting::default());
+    let (fake, _) = Fake::peers(|| {
+        Peer::new(straumr_test_proxy::asks("Digest realm=r, nonce=n, qop=auth").as_bytes())
+    });
+    let source = Arc::new(straumr_test_proxy::Halting::default());
     // One clock for the login's backoff and the deadlines, which stands still.
     let clock = HandClock::new();
     let route = Route::Proxy(Proxy::parse("http://u:p@proxy.test").unwrap());
@@ -196,7 +197,8 @@ fn a_head_that_waits_goes_out_with_the_login_that_is_wanted_by_then() {
             Dialling::local(async { Ok(NetworkStream::new(stream)) })
         }
         _ => open(Peer::new(
-            support::asks("Digest realm=r, nonce=n, qop=auth, algorithm=SHA-256").as_bytes(),
+            straumr_test_proxy::asks("Digest realm=r, nonce=n, qop=auth, algorithm=SHA-256")
+                .as_bytes(),
         )),
     });
     let routes = through(&["http://u:p@proxy.test"], &fake)
@@ -269,7 +271,7 @@ fn a_head_without_a_login_gets_the_password_with_its_turn() {
                     ..Peer::new(OPEN)
                 }
             } else {
-                Peer::new(support::asks("Digest realm=r, nonce=n, qop=auth").as_bytes())
+                Peer::new(straumr_test_proxy::asks("Digest realm=r, nonce=n, qop=auth").as_bytes())
             })
         });
         let clock = HandClock::new();

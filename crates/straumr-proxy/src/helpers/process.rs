@@ -157,6 +157,8 @@ pub(crate) fn classify(
         }
         Failed => return Err(Failure::Exit(code)),
     }
+    // Only the bytes are observable here. Invalid UTF-8 does not establish
+    // which locale the helper used, and valid substitutions cannot be detected.
     std::str::from_utf8(&out)
         .map(|text| Some(Zeroizing::new(text.to_owned())))
         .map_err(|_| Failure::InvalidUtf8)
@@ -483,6 +485,46 @@ mod tests {
         time: impl Into<straumr_base::time::Timeout>,
     ) -> Ran {
         run_at(actions, &Cutoff::after(Arc::new(SystemClock), time))
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn helper_output_requires_utf8_even_with_a_conflicting_locale() {
+        let scratch = Scratch::new("helper-encoding");
+        let environment = HelperEnvironment::pinned(
+            [
+                ("PATH", scratch.path().to_str().unwrap()),
+                ("LC_ALL", "C"),
+                ("CHARSET", "ASCII"),
+                ("LANGUAGE", "de"),
+            ]
+            .map(|(name, value)| (name.into(), value.into()))
+            .into(),
+        )
+        .unwrap();
+        let read = |bytes: &[u8]| {
+            install(
+                scratch.path().join("gsettings"),
+                &[
+                    Env("LC_ALL"),
+                    Out(b"|"),
+                    Env("CHARSET"),
+                    Out(b"|"),
+                    Env("LANGUAGE"),
+                    Out(b"|"),
+                    Out(bytes),
+                ],
+            );
+            ask(
+                &environment,
+                &Cutoff::after(Arc::new(SystemClock), Duration::from_secs(10)),
+            )
+        };
+        assert_eq!(
+            read("blå.例".as_bytes()).unwrap().unwrap().as_str(),
+            "C.UTF-8|UTF-8||blå.例"
+        );
+        assert!(matches!(read(b"bl\xe5"), Err(Failure::InvalidUtf8)));
     }
 
     #[test]

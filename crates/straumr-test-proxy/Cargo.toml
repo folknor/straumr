@@ -1,0 +1,19 @@
+[package]
+name = "straumr-test-proxy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+straumr-base = { workspace = true, features = ["entropy"] }
+straumr-dial = { workspace = true, features = ["blocking"] }
+straumr-host = { workspace = true, features = ["socket"] }
+straumr-test-host.workspace = true
+straumr-test-tls.workspace = true
+straumr-test-wait.workspace = true
+straumr-tls.workspace = true
+
+[lints]
+workspace = true

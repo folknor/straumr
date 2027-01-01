@@ -232,7 +232,7 @@ fn nothing_held_back_is_sent_too_late() {
     let route = Route::Proxy(Proxy::parse("https://localhost").unwrap());
     let c = ProxyConnector::new_with_clock(Resolver::routes(vec![route]), clock.handle())
         .with_timeout(straumr_base::time::Timeout::After(second))
-        .with_proxy_tls(support::identity(&[]).1)
+        .with_proxy_tls(straumr_test_proxy::identity(&[]).1)
         .with_network(fake);
     let target = origin();
     let mut connect = Box::pin(c.connect(&target));

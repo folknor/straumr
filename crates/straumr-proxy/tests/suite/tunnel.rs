@@ -1,5 +1,4 @@
 //! Tunnels through real proxies, and proxies that misbehave.
-pub(crate) use crate::support;
 
 pub(crate) use futures_lite::{AsyncReadExt, AsyncWriteExt, future::block_on};
 pub(crate) use std::{
@@ -21,9 +20,9 @@ pub(crate) use straumr_proxy::{
     straumr_tls::tls::Trust,
 };
 pub(crate) use straumr_test_host::{ClosedPort, Peer};
+pub(crate) use straumr_test_proxy::*;
 pub(crate) use straumr_test_support::HandClock;
 pub(crate) use straumr_test_wait::eventually;
-pub(crate) use support::*;
 
 pub(crate) fn resolver(routes: &[&str]) -> Resolver {
     let routes = routes

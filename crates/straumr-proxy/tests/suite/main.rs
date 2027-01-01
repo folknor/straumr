@@ -1,8 +1,6 @@
-//! Shared fixtures are checked for unused code here. Tests that own process state run separately.
+//! Tests that own process state run separately.
 
 mod scripted;
-#[path = "../support/mod.rs"]
-pub(crate) mod support;
 
 mod discovery;
 mod failover;

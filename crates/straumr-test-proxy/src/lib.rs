@@ -13,13 +13,13 @@ use std::{
 };
 use straumr_base::entropy::{EntropyError, EntropySource, OsRng};
 use straumr_dial::TlsPolicy;
-use straumr_proxy::straumr_tls::{
-    TlsStream,
-    tls::{Connection, ServerConfig, ServerPolicy},
-};
 pub use straumr_test_host::head_so_far;
 use straumr_test_host::{Peer, Server};
 use straumr_test_tls::ServerCertificate;
+use straumr_tls::{
+    TlsStream,
+    tls::{Connection, ServerConfig, ServerPolicy},
+};
 
 /// A server certificate for localhost and the policy that trusts only it.
 pub fn identity(alpn: &[&[u8]]) -> (ServerConfig, TlsPolicy) {
@@ -99,7 +99,6 @@ pub fn greeter() -> Server {
         }
     })
 }
-#[cfg(feature = "http-connector")]
 fn http(io: &mut (impl Read + Write), log: &Log) {
     loop {
         let request = head_so_far(io);
@@ -116,19 +115,16 @@ fn http(io: &mut (impl Read + Write), log: &Log) {
         }
     }
 }
-#[cfg(feature = "http-connector")]
 pub fn http_origin() -> (Server, Log) {
     let log = Log::default();
     let seen = std::sync::Arc::<_>::clone(&log);
     (serve(move |mut s| http(&mut s, &seen)), log)
 }
-#[cfg(feature = "http-connector")]
 pub fn https_origin() -> (Server, Log, TlsPolicy) {
-    let (config, policy) = identity(&[b"http/1.1"]);
+    let (config, policy) = identity(&[straumr_dial::HttpProtocol::Http1.alpn()]);
     let (addr, log) = https_origin_as(config);
     (addr, log, policy)
 }
-#[cfg(feature = "http-connector")]
 pub fn https_origin_as(config: ServerConfig) -> (Server, Log) {
     let log = Log::default();
     let seen = std::sync::Arc::<_>::clone(&log);
@@ -221,7 +217,7 @@ impl Drop for LoopbackProxy {
 /// A proxy that speaks HTTP and SOCKS 4, 4a and 5, by the first byte. The log
 /// holds what clients sent to open tunnels.
 pub fn proxy(rules: Rules) -> (LoopbackProxy, Log) {
-    use straumr_proxy::straumr_tls::tls::{AlertDescription, Error};
+    use straumr_tls::tls::{AlertDescription, Error};
     let log = Log::default();
     let seen = Arc::clone(&log);
     let peers = Arc::new(Peers::default());

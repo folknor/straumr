@@ -1,13 +1,12 @@
 //! The connector under a straumr-http client.
 #![cfg(feature = "http-connector")]
-pub(crate) use crate::support;
 pub(crate) use std::sync::{Arc, Mutex, atomic::Ordering::SeqCst};
 pub(crate) use straumr_dial::TlsPolicy;
 pub(crate) use straumr_http::{BlockingClient, Config, Request};
 pub(crate) use straumr_proxy::{
     ConnectError, HttpConnector, ProxyConfig, ProxyConnector, Resolver, straumr_tls,
 };
-pub(crate) use support::*;
+pub(crate) use straumr_test_proxy::*;
 
 pub(crate) fn client(c: ProxyConnector) -> BlockingClient {
     BlockingClient::try_new(Config {
@@ -576,53 +575,49 @@ fn public_https_through_local_tunnels() {
 }
 
 #[test]
-fn node_forward_and_curl_through_local_routes() {
-    use std::{
-        io::{BufRead, BufReader},
-        process::Stdio,
-    };
-    let Some(node) = straumr_test_base::test_peer(straumr_test_base::HostTool::Node) else {
-        return;
-    };
-    // Our client goes the same ways without it.
-    let curl = straumr_test_base::test_peer(straumr_test_base::HostTool::Curl);
-    let mut node = node
-        .command()
-        .args([
-            "-e",
-            r#"
-const http = require('node:http')
-const origin = http.createServer((req,res) => {
-    res.end(req.headers['proxy-authorization'] ? 'leaked' : req.url)
-})
-origin.listen(0,'127.0.0.1',()=>{
-    const base = 'http://127.0.0.1:'+origin.address().port
-    const proxy = http.createServer((req,res)=>{
-        if(req.url !== base+'/test?q=1' || req.headers['proxy-authorization'] !== 'Basic dTpw') {
-            res.writeHead(407).end()
-            return
-        }
-        http.get(req.url,up=>up.pipe(res))
-    })
-    proxy.listen(0,'127.0.0.1',()=>console.log(base+' '+proxy.address().port))
-})
-process.stdin.resume()
-process.stdin.on('end',()=>process.exit(0))
-"#,
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
+fn forwarding_and_tunnels_preserve_the_origin_request() {
+    use std::io::{Read, Write};
+    use straumr_test_host::read_head;
+
+    let origin = serve(|mut peer| {
+        let head = read_head(&mut peer);
+        assert_eq!(head.lines().next(), Some("GET /test?q=1 HTTP/1.1"));
+        assert!(!head.to_ascii_lowercase().contains("proxy-authorization:"));
+        peer.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\n/test?q=1",
+        )
         .unwrap();
-    let mut line = String::new();
-    BufReader::new(node.stdout.take().unwrap())
-        .read_line(&mut line)
+    });
+    let address = origin.address();
+    let url = format!("http://{address}/test?q=1");
+    let expected = format!("GET {url} HTTP/1.1");
+    let forwarding = serve(move |mut peer| {
+        let head = read_head(&mut peer);
+        assert_eq!(head.lines().next(), Some(expected.as_str()));
+        let credentials = head
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .filter(|(name, _)| name.eq_ignore_ascii_case("proxy-authorization"))
+            .map(|(_, value)| value.trim())
+            .collect::<Vec<_>>();
+        assert_eq!(credentials, ["Basic dTpw"]);
+        let mut upstream = straumr_test_host::Peer::loopback(address);
+        let path = head
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .strip_prefix(&format!("http://{address}"))
+            .unwrap();
+        write!(
+            upstream,
+            "GET {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
+        )
         .unwrap();
-    let (origin, port) = line.trim().split_once(' ').unwrap();
-    let url = format!("{origin}/test?q=1");
+        std::io::copy(&mut upstream.take(4096), &mut peer).unwrap();
+    });
     let (addr, log) = proxy(Rules::default());
     for (route, tunnel) in [
-        (format!("http://u:p@127.0.0.1:{port}"), false),
+        (format!("http://u:p@{}", forwarding.address()), false),
         (format!("http://{addr}"), true),
         (format!("socks5h://{addr}"), true),
     ] {
@@ -634,26 +629,11 @@ process.stdin.on('end',()=>process.exit(0))
         };
         let r = c.send(Request::get(&url).build().unwrap()).unwrap();
         assert_eq!(r.text().unwrap(), "/test?q=1");
-        let Some(curl) = &curl else {
-            continue;
-        };
-        let mut curl = curl.command();
-        curl.args(["-q", "-fsS", "--noproxy", "", "--proxy", &route]);
-        if tunnel && route.starts_with("http:") {
-            curl.arg("--proxytunnel");
-        }
-        let output = curl.arg(&url).output().unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert_eq!(output.stdout, b"/test?q=1");
     }
-    drop(node.stdin.take());
-    assert!(node.wait().unwrap().success());
-    let clients = 1 + usize::from(curl.is_some());
-    assert_eq!(log.lock().unwrap().len(), 2 * clients);
+    let tunnels = log.lock().unwrap();
+    assert_eq!(tunnels.len(), 2);
+    assert!(tunnels[0].starts_with(format!("CONNECT {address} HTTP/1.1\r\n").as_bytes()));
+    assert_eq!(tunnels[1][0], 5);
 }
 
 /// The same trouble has the same name whether there is a proxy in between or not.

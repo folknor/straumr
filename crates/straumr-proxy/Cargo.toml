@@ -8,7 +8,7 @@ license.workspace = true
 repository.workspace = true
 keywords = ["proxy", "socks", "socks5", "pac", "wpad"]
 categories = ["network-programming"]
-exclude = ["/tests"]
+exclude = ["/tests", "/testdata"]
 
 [package.metadata.docs.rs]
 all-features = true
@@ -63,6 +63,7 @@ rustix = { workspace = true, features = ["process"] }
 
 [dev-dependencies]
 straumr-test-host.workspace = true
+straumr-test-proxy.workspace = true
 straumr-pki.workspace = true
 # Unit tests as well as integration tests run the client through the connector.
 straumr-http = { workspace = true, features = ["blocking", "h2"] }
