@@ -17,6 +17,7 @@ import check_features as features
 import check_library_features as libraries
 import check_package_files as package
 import check_release as release
+import check_tls_evidence as evidence
 import check_workspace as workspace
 import ci_doctest_runner as runner
 import ci_required_tests as required
@@ -306,6 +307,9 @@ class Checks(unittest.TestCase):
             other = crates / "client/src/system/mac.rs"
             for path in (owner, other):
                 path.parent.mkdir(parents=True)
+            owner.write_text("", encoding="utf-8")
+            self.assertEqual(list(workspace.core_foundation_errors(crates)),
+                             [f"{owner}: no Core Foundation declarations found"])
             owner.write_text("fn CFRelease(value: Ref);", encoding="utf-8")
             other.write_text("pub fn CFNewBinding();", encoding="utf-8")
             self.assertEqual(list(workspace.core_foundation_errors(crates)), [])
@@ -315,7 +319,7 @@ class Checks(unittest.TestCase):
 
     def test_patience_of_the_environment(self):
         import json
-        rows = release.ROOT / "crates/straumr-test-wait/patience.txt"
+        rows = release.ROOT / "crates/straumr-test-wait/testdata/patience.txt"
         for row in rows.read_text(encoding="utf-8").splitlines():
             seconds, raw = row.split("|")
             with self.subTest(row=row):
@@ -360,10 +364,10 @@ class Checks(unittest.TestCase):
         self.assertTrue(list(workspace.mask_errors(mask | {"default": "portable"}, levels)))
 
     def test_environment_of_lanes_and_guide(self):
-        rows = {"STRAUMR_NATIVE_BUILD": "Unset or `1`. Text.", "STRAUMR_TEST_CPU": "A level.", "STRAUMR_EXPECT_CPU": "A level."}
+        rows = {"STRAUMR_NATIVE_BUILD": "A switch.", "STRAUMR_TEST_CPU": "A level.", "STRAUMR_EXPECT_CPU": "A level."}
         source = "".join(f'"{name}"' for name in rows)
 
-        def errors(rows, env):
+        def errors(rows, env, declarations=source):
             guide = "".join(f"| `{name}` | Owner | {meaning} |\n" for name, meaning in rows)
             config = {
                 "textlint": [{"name": "test-environment-owners", "exclude": ["owner.rs"]}],
@@ -372,7 +376,7 @@ class Checks(unittest.TestCase):
             def read(path):
                 if path == workspace.CPU_PROFILES:
                     return 'profiles! { shared PORTABLE "portable" [], shared HASWELL "haswell" ["avx2"], arm NEON "neon" [], unmasked HOST "host" [], }'
-                return guide if path.endswith(".md") else source
+                return guide if path.endswith(".md") else declarations
             return list(workspace.environment_errors(config, read))
 
         for env, wrong in [
@@ -388,10 +392,13 @@ class Checks(unittest.TestCase):
             [*rows.items(), ("STRAUMR_TEST_CPU", "Again.")],
             [*rows.items(), ("STRAUMR_OTHER_2", "Stale.")],
             list(rows.items())[:-1],
-            (rows | {"STRAUMR_NATIVE_BUILD": "Only `1` does."}).items(),
         ]:
             with self.subTest(rows=changed):
                 self.assertEqual(len(errors(changed, {})), 1)
+
+        extra = [*rows.items(), ("STRAUMR_OTHER_2", "Extra.")]
+        self.assertEqual(errors(extra, {}, source + '"STRAUMR_OTHER_2"'),
+                         ["STRAUMR_OTHER_2: no test input owner declared"])
 
     def test_package_contents(self):
         files = dict.fromkeys(package.GENERATED)
@@ -547,7 +554,10 @@ class Checks(unittest.TestCase):
 
     def test_capture_protocol(self):
         case = '<testcase classname="straumr-test-base" name="tests::capture_skip_protocol"><system-err>{}</system-err></testcase>'
-        for output, code in [("", 1), ("capture-v1 SKIPPED:", 0), ("capture-v1 SKIPPED:\ncapture-v1 SKIPPED:", 1)]:
+        for output, code in [
+            ("", 1), ("capture-v1 SKIPPED:", 0), ("capture-v1 SKIP:", 1),
+            ("capture-v1 SKIPPED:\ncapture-v1 SKIPPED:", 1),
+        ]:
             xml = "<testsuite>" + case.format(output) + '<testcase classname="optional" name="other"><system-err>SKIPPED: private</system-err></testcase></testsuite>'
             with patch.dict(required.KINDS["workspace"], {("linux", "x86_64"): [required.CAPTURE]}), \
                     patch.object(sys, "platform", "linux"), \
@@ -622,7 +632,7 @@ class Checks(unittest.TestCase):
         for name, pattern, replacement in [
             ("sftp.lua", "mib = 1048576", "mib = 1000000"),
             ("catalog.lua", '["sftp-list"] = "lists"', '["sftp-list"] = "count"'),
-            ("plan.rs", "1024, 261120", "1, 261120"),
+            ("schema.rs", "1024, 261120", "1, 261120"),
         ]:
             def mutate(path):
                 source = path.read_text(encoding="utf-8")
@@ -631,10 +641,18 @@ class Checks(unittest.TestCase):
             self.assertEqual(len(errors), 1)
             self.assertIn(name + ": refresh", errors[0])
 
+    def test_orphaned_bench_module(self):
+        import bench_inventory as inventory
+        config = workspace.read(release.ROOT / "brokkr.toml")
+        orphan = inventory.SRC / "server/load/commands.rs"
+        remaining = [(path, data) for path, data in inventory.projections() if path != orphan]
+        with patch.object(inventory, "projections", return_value=remaining):
+            self.assertEqual(list(inventory.errors(config)), [f"{orphan}: no longer projected by the catalog"])
+
     def test_bench_projections(self):
         config = workspace.read(release.ROOT / "brokkr.toml")
-        for name in ("ws.rs", "roles.rs", "lib/catalog.lua", "tests/catalog.lua", "plan.rs",
-                     "fields.rs", "needs.rs", "dispatch.rs", "schemes.lua", "benches-ws.toml"):
+        for name in ("ws/commands.rs", "roles.rs", "lib/catalog.lua", "tests/catalog.lua", "schema.rs",
+                     "field.rs", "network/bootstrap.rs", "needs.rs", "dispatch.rs", "schemes.lua", "benches-ws.toml"):
             def mutate(path):
                 source = path.read_text(encoding="utf-8")
                 return source + "drift" if path.match(name) else source
@@ -752,10 +770,56 @@ class Checks(unittest.TestCase):
         source = "cargo nextest run -E 'binary_id(=some-crate::suite) & test(=module::check)'"
         self.assertEqual(list(required.workflow_filters(source)), ["some-crate::suite module::check"])
 
+    def test_required_helpers_do_not_count_as_tests(self):
+        with tempfile.TemporaryDirectory(dir=scratch()) as directory:
+            root = Path(directory)
+            target = root / "lib.rs"
+            target.write_text("fn helper() {}", encoding="utf-8")
+            inventory = {"app": {"targets": [{"kind": ["lib"], "src_path": str(target)}]}}
+            kinds = {"workspace": {("linux", "x86_64"): ["app helper"]}}
+            with patch("workspace.ROOT", root), patch("workspace.workspace", return_value=inventory), \
+                    patch.object(required, "KINDS", kinds), patch.object(required, "check_probe", return_value=[]), \
+                    redirect_stderr(StringIO()) as errors:
+                self.assertEqual(required.check_sources(), 1)
+                self.assertIn("required CI test missing from sources: app helper", errors.getvalue())
+
+    def test_tls_evidence_references(self):
+        header = evidence.HEADING + "\n| A | B | C |\n| --- | --- | --- |\n"
+        row = "| rule | `groups.rs`, `pki/verify.rs` | `sample` |\n"
+        tests = {"sample"}
+        with patch.object(Path, "exists", return_value=True) as exists:
+            self.assertEqual(evidence.evidence_errors(header + row, tests), [])
+            self.assertEqual(exists.call_count, 2)
+        for table, error in [
+            (header, "no table"),
+            (header + "| only | two |", "expected three cells"),
+            (header + row.replace("`groups.rs`, `pki/verify.rs`", ""), "names no implementation"),
+            (header + row.replace("groups.rs", "missing.rs"), "no file missing.rs"),
+            (header + row.replace("`sample`", ""), "names no test"),
+            (header + row.replace("sample", "other"), "no test other"),
+            (header + "## Next\n" + row, "no table"),
+        ]:
+            with self.subTest(table=table), patch.object(
+                    Path, "exists", autospec=True, side_effect=lambda path: path.name != "missing.rs"):
+                self.assertIn(error, evidence.evidence_errors(table, tests)[0])
+
     def test_required_test_in_an_inline_module(self):
-        source = "mod tests {\n    fn check() {}\n}\nfn other() {}"
+        source = """mod tests {
+    #[test]
+    fn check() {}
+    fn helper() {}
+}
+#[tokio::test(flavor = "current_thread")]
+#[ignore]
+async fn other() {}
+backend!(native, sys::Sys);
+crate::cpu::observed::kernel_suite! {
+    fn dispatch => digests;
+    "x86_64" { KERNEL: LEVEL; }
+}"""
         names = required.source_names(Path("src/lib.rs"), Path("src/system/decision.rs"), source)
-        self.assertEqual(list(names), ["system::decision::tests::check", "system::decision::other"])
+        self.assertEqual(list(names), ["system::decision::tests::check", "system::decision::other",
+                                       "system::decision::native", "system::decision::dispatch"])
 
     def test_probe_names(self):
         self.assertEqual(list(required.check_probe(release.ROOT)), [])

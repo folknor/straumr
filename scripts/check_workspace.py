@@ -14,7 +14,7 @@ sys.path.insert(1, str(Path(__file__).resolve().parents[1] / "devtools/fuzz-runn
 import fuzz_runner
 import check_library_features as libraries
 from bench_inventory import errors as registry_errors
-from test_inputs import owner_errors
+from test_inputs import INPUTS, owner_errors
 from workspace import DEPENDENCY_TABLES, LICENSES, ROOT, published, read, report, workspace
 
 # The gate's sweep over everything, and its shape for the foreign targets.
@@ -232,6 +232,8 @@ def crate_roots(paths):
 
 
 def core_foundation_errors(crates):
+    # Separate extern blocks can redeclare the same C symbol without any
+    # compiler diagnostic. Compare their intersection with base dynamically.
     # PKI and proxy also have private bindings. Only the declarations in
     # straumr-base are shared, and each new one must have a single owner.
     owner = crates / "straumr-base/src/cf.rs"
@@ -362,6 +364,8 @@ def fuzz_errors(load=read):
 
 
 def instrument_errors(path, source):
+    # These ownership rules also cover strings, method chains and files
+    # outside a given bench build. Cargo metadata exposes none of these.
     # Workload deadlines and simulated clocks have domain-specific names.
     # Process ownership belongs to the shared launcher. Commands returned
     # to the SFTP drivers and namespace execs don't spawn a child here.
@@ -514,21 +518,20 @@ def environment_errors(config, read_text=lambda path: (ROOT / path).read_text(en
     for path in rule["exclude"]:
         used.update(re.findall(r'"(STRAUMR_[A-Z0-9_]+)"', read_text(path)))
     page = "docs/test-environment.md"
-    rows = re.findall(r"^\| `(STRAUMR_[A-Z0-9_]+)` \|[^|]*\| (.*)", read_text(page), re.M)
-    listed = {name for name, _ in rows}
-    twice = {name for name in listed if [row for row, _ in rows].count(name) > 1}
+    rows = re.findall(r"^\| `(STRAUMR_[A-Z0-9_]+)` \|", read_text(page), re.M)
+    listed = set(rows)
+    twice = {name for name in listed if rows.count(name) > 1}
     for label, names in (("missing", used - listed), ("stale", listed - used), ("repeated", twice)):
         if names:
             yield f"{page}: {label} variables: {', '.join(sorted(names))}"
-    for name, meaning in rows:
-        if name in SWITCHES and not meaning.startswith("Unset or `1`. "):
-            yield f"{page}: {name} has to begin with: Unset or `1`."
+    for name in sorted(used - INPUTS.keys()):
+        yield f"{name}: no test input owner declared"
 
     # A test that a lane leaves out cannot find a wrong value there.
     levels = cpu_profiles(read_text(CPU_PROFILES))
     for lane in config["check"] + config["lint_sweep"]:
         for name, value in lane.get("env", {}).items():
-            if name.startswith("STRAUMR_") and name not in listed:
+            if name.startswith("STRAUMR_") and name not in INPUTS:
                 yield f"{lane['name']} sweep: unknown variable {name}"
             elif name in SWITCHES and value != "1":
                 yield f"{lane['name']} sweep: {name} is unset or 1, not {value!r}"

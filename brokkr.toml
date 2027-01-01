@@ -160,6 +160,7 @@ packages = [
     "straumr-proxy",
     "straumr-server",
     "straumr-sftp",
+    "straumr-ssh",
     "straumr-test-base",
     "straumr-test-compiler",
     "straumr-test-crypto",
@@ -206,6 +207,15 @@ parallel = { budget = 32, overlap = true }
 # straumr-crypto's `build_stays_within_sandy_bridge` holds them to it.
 rustflags = ["-Ctarget-cpu=native"]
 env = { STRAUMR_NATIVE_BUILD = "1" }
+
+# The SFTP stream entry for repository peers. Ordinary doctests check its absence.
+[[check]]
+name = "sftp-peer"
+resolve = "group"
+packages = ["straumr-sftp"]
+features = ["straumr-sftp/tokio"]
+rustflags = ["--cfg", "straumr_sftp_peer"]
+only = ["repository_peer_opens_both_drivers"]
 
 # Exercise reaper ownership and scheduling with event delivery compiled out.
 [[check]]
@@ -352,6 +362,7 @@ packages = [
     "straumr-proxy",
     "straumr-server",
     "straumr-sftp",
+    "straumr-ssh",
     "straumr-test-base",
     "straumr-test-compiler",
     "straumr-test-crypto",
@@ -1285,6 +1296,7 @@ packages = [
     "straumr-proxy",
     "straumr-server",
     "straumr-sftp",
+    "straumr-ssh",
     "straumr-test-base",
     "straumr-test-compiler",
     "straumr-test-crypto",
@@ -1365,6 +1377,7 @@ packages = [
     "straumr-proxy",
     "straumr-server",
     "straumr-sftp",
+    "straumr-ssh",
     "straumr-test-base",
     "straumr-test-compiler",
     "straumr-test-crypto",

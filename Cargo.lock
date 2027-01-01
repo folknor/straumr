@@ -1655,7 +1655,6 @@ dependencies = [
  "socket2",
  "straumr-base",
  "straumr-diagnostics",
- "straumr-test-support",
  "straumr-test-wait",
  "tokio",
  "windows-sys 0.101.0",
@@ -1758,6 +1757,7 @@ dependencies = [
  "http",
  "percent-encoding",
  "proptest",
+ "rustix",
  "straumr-base",
  "straumr-crypto",
  "straumr-diagnostics",
@@ -1827,6 +1827,14 @@ dependencies = [
  "straumr-test-support",
  "straumr-test-wait",
  "tokio",
+]
+
+[[package]]
+name = "straumr-ssh"
+version = "0.0.2"
+dependencies = [
+ "straumr-base",
+ "straumr-host",
 ]
 
 [[package]]
