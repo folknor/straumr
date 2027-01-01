@@ -20,7 +20,7 @@ use crate::tls::codec::{RECORD_HEADER_LEN, RecordHeader, encode_header};
 use crate::tls::limits::{Bound, MAX_READ_KEY_RECORDS};
 use crate::tls::{ContentType, Error, InternalFault, RecordRule};
 use alloc::vec::Vec;
-use straumr_crypto::cipher::{Aead, AeadTag, Nonce96};
+use straumr_crypto::cipher::{Aead, AeadLengthError, AeadTag, Nonce96};
 
 /// Authentication-tag length of every TLS 1.3 AEAD this crate negotiates
 /// (AES-GCM and ChaCha20-Poly1305 both use 16-byte tags).
@@ -35,8 +35,6 @@ pub(crate) struct RecordCrypter {
     /// The write-side per-key ceiling for this AEAD
     /// ([`crate::tls::limits::write_records_per_key`]).
     max_write: Bound<u64>,
-    #[cfg(test)]
-    fail_seals: bool,
 }
 
 impl RecordCrypter {
@@ -51,8 +49,6 @@ impl RecordCrypter {
             iv: *iv,
             seq: super::RecordNumber(0),
             max_write: crate::tls::limits::write_records_per_key(secret.aead()),
-            #[cfg(test)]
-            fail_seals: false,
         }
     }
 
@@ -94,48 +90,23 @@ impl RecordCrypter {
         self.seq
     }
 
-    /// Test hook: fast-forward the sequence counter so the per-key cap and
-    /// the automatic-`KeyUpdate` threshold can be exercised without actually
-    /// protecting millions of records.
-    #[cfg(test)]
-    pub(crate) fn set_seq_for_test(&mut self, seq: u64) {
-        self.seq = super::RecordNumber(seq);
-    }
-
-    /// Test hook: from now on every seal is taken for a failed one, which no length that TLS
-    /// allows brings about.
-    #[cfg(test)]
-    pub(crate) fn fail_seals_for_test(&mut self) {
-        self.fail_seals = true;
-    }
-
-    /// Encrypts one record, returning the complete wire `TLSCiphertext`
-    /// (5-byte header included). `content_type` is the true inner content type;
-    /// no padding is added.
+    /// Encrypts one record and appends the complete wire `TLSCiphertext`
+    /// (5-byte header included) to `out`, where it is encrypted in place.
+    /// `content_type` is the true inner content type; no padding is added. On error
+    /// nothing is appended.
     ///
     /// Fails with `TlsLimit::WriteKeyRecords` once the per-key record cap is hit and
     /// with `InternalFault::RecordLength` if `content` would exceed the `2^14` plaintext
-    /// fragment limit (RFC 8446 §5.1). The engines use
-    /// [`Self::encrypt_into`]; this wrapper serves the tests.
-    #[cfg(test)]
-    pub(crate) fn encrypt(
-        &mut self,
-        content_type: ContentType,
-        content: &[u8],
-    ) -> Result<Vec<u8>, Error> {
-        let mut out = Vec::new();
-        self.encrypt_into(content_type, content, &mut out)?;
-        Ok(out)
-    }
-
-    /// [`Self::encrypt`], appending the record to `out` and encrypting it
-    /// there in place (no intermediate buffers). On error nothing is
-    /// appended.
-    pub(crate) fn encrypt_into(
+    /// fragment limit (RFC 8446 §5.1).
+    ///
+    /// `seal` is [`Aead::seal`]. That fails for no length that TLS allows, so what follows a
+    /// failure is tested with another.
+    pub(crate) fn encrypt_with(
         &mut self,
         content_type: ContentType,
         content: &[u8],
         out: &mut Vec<u8>,
+        seal: impl FnOnce(&Aead, Nonce96, &[u8], &mut [u8]) -> Result<AeadTag, AeadLengthError>,
     ) -> Result<(), Error> {
         const TOO_LONG: Error = Error::Internal(InternalFault::RecordLength);
         if content.len() > crate::tls::codec::MAX_PLAINTEXT_FRAGMENT {
@@ -154,13 +125,7 @@ impl RecordCrypter {
         let inner_start = out.len();
         out.extend_from_slice(content);
         out.push(content_type.as_u8());
-        let sealed = self.aead.seal(nonce, &header, &mut out[inner_start..]);
-        #[cfg(test)]
-        let sealed = if self.fail_seals {
-            Err(straumr_crypto::cipher::AeadLengthError::Payload(0))
-        } else {
-            sealed
-        };
+        let sealed = seal(&self.aead, nonce, &header, &mut out[inner_start..]);
         let sealed = sealed.map_err(|cause| Error::Internal(InternalFault::RecordSeal(cause)));
         // Never leave the plaintext in what goes to the peer.
         let tag = sealed.inspect_err(|_| out.truncate(inner_start - RECORD_HEADER_LEN))?;
@@ -168,25 +133,8 @@ impl RecordCrypter {
         Ok(())
     }
 
-    /// Decrypts one record. `header` is the 5-byte `TLSCiphertext` header
-    /// (used as AEAD additional data) and `fragment` is the encrypted record
-    /// (ciphertext followed by the 16-byte tag). Returns the true content type
-    /// and the recovered content (padding stripped). The engines use
-    /// [`Self::decrypt_in_place`]; this wrapper serves the tests.
-    #[cfg(test)]
-    pub(crate) fn decrypt(
-        &mut self,
-        header: &RecordHeader,
-        fragment: &[u8],
-    ) -> Result<(ContentType, Vec<u8>), Error> {
-        let mut buf = fragment.to_vec();
-        let (content_type, len) = self.decrypt_in_place(header, &mut buf)?;
-        buf.truncate(len);
-        Ok((content_type, buf))
-    }
-
-    /// [`Self::decrypt`] in place: `fragment` (ciphertext ‖ tag) is
-    /// decrypted where it lies, and the content is `fragment[..len]` for the
+    /// Decrypts one record. `header` is the 5-byte `TLSCiphertext` header, the AEAD
+    /// additional data. `fragment` (ciphertext ‖ tag) is decrypted where it lies, and the content is `fragment[..len]` for the
     /// returned `(content type, len)`. On an authentication failure the
     /// bytes are left as they were.
     pub(crate) fn decrypt_in_place(
@@ -236,6 +184,44 @@ impl Drop for RecordCrypter {
     }
 }
 
+/// A record by itself, and any number for the next one without that many records before it.
+#[cfg(test)]
+impl RecordCrypter {
+    pub(crate) fn encrypt_into(
+        &mut self,
+        content_type: ContentType,
+        content: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<(), Error> {
+        self.encrypt_with(content_type, content, out, Aead::seal)
+    }
+
+    pub(crate) fn set_seq_for_test(&mut self, seq: u64) {
+        self.seq = super::RecordNumber(seq);
+    }
+
+    pub(crate) fn encrypt(
+        &mut self,
+        content_type: ContentType,
+        content: &[u8],
+    ) -> Result<Vec<u8>, Error> {
+        let mut out = Vec::new();
+        self.encrypt_into(content_type, content, &mut out)?;
+        Ok(out)
+    }
+
+    pub(crate) fn decrypt(
+        &mut self,
+        header: &RecordHeader,
+        fragment: &[u8],
+    ) -> Result<(ContentType, Vec<u8>), Error> {
+        let mut buf = fragment.to_vec();
+        let (content_type, len) = self.decrypt_in_place(header, &mut buf)?;
+        buf.truncate(len);
+        Ok((content_type, buf))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -252,7 +238,6 @@ mod tests {
     /// seal costs its own. Neither leaves anything behind, the plaintext least of all.
     #[test]
     fn a_record_that_is_not_built_leaves_no_trace() {
-        use straumr_crypto::cipher::AeadLengthError;
         let secret = TrafficSecret::aes128([0x77; 32]);
         let mut writer = secret.crypter();
         let mut out = alloc::vec![1, 2, 3];
@@ -270,9 +255,9 @@ mod tests {
             Err(Error::Internal(InternalFault::RecordLength))
         );
         assert_eq!((writer.seq().0, &out[..]), (7, &[1, 2, 3][..]));
-        writer.fail_seals_for_test();
+        let fails = |_: &Aead, _, _: &[u8], _: &mut [u8]| Err(AeadLengthError::Payload(0));
         assert_eq!(
-            writer.encrypt_into(ct, b"secret", &mut out),
+            writer.encrypt_with(ct, b"secret", &mut out, fails),
             Err(Error::Internal(InternalFault::RecordSeal(
                 AeadLengthError::Payload(0)
             )))

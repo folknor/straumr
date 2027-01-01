@@ -1,11 +1,18 @@
 //! Changes to what a helper of a test has made. The trust in there has its type erased, so
 //! these find it again, and panic where a program could not have made the setting.
 
-use super::{ClientConfigBuilder, Common, ServerConfigBuilder};
+use super::{
+    ClientConfigBuilder, ClientTarget, Common, ConfigError, ServerConfigBuilder, ServerIdentity,
+};
+use crate::tls::codec::{CipherSuite, GroupCode};
+use crate::tls::config::compile::CompiledClient;
 use crate::tls::trust::ServerAuth;
 use crate::tls::{CertificateVerifier, ClientAuth, CrlStore, RootTrust, SoleVerifier, Trust};
+use crate::tls::{ClientPolicy, ServerPolicy};
+use crate::tls::{NamedGroup, SupportedCipherSuite};
 use crate::x509::Time;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 
 impl Common {
     /// Stops the calendar at `time`.
@@ -56,5 +63,49 @@ impl ServerConfigBuilder {
     }
     pub(crate) fn certificate_verifier(self, verifier: Arc<dyn CertificateVerifier>) -> Self {
         self.clients(|auth| auth.certificate_verifier(verifier))
+    }
+}
+
+impl ClientTarget {
+    /// The same target with engines that no policy gives.
+    pub(crate) fn with_engines(mut self, engines: CompiledClient) -> Self {
+        self.config.engines = Arc::new(engines);
+        self
+    }
+}
+
+impl ServerConfigBuilder {
+    /// Another policy, to start from what a test's helper made.
+    pub(crate) fn policy(mut self, change: impl FnOnce(ServerPolicy) -> ServerPolicy) -> Self {
+        self.settings.policy = change(self.settings.policy);
+        self
+    }
+    /// Changes what is stapled.
+    pub(crate) fn staple(
+        mut self,
+        change: impl FnOnce(ServerIdentity) -> Result<ServerIdentity, ConfigError>,
+    ) -> Self {
+        self.settings.identity = change(self.settings.identity).unwrap();
+        self
+    }
+}
+
+impl<T, P> ClientConfigBuilder<T, P> {
+    /// Another policy, to start from what a test's helper made.
+    pub(crate) fn policy(mut self, change: impl FnOnce(ClientPolicy) -> ClientPolicy) -> Self {
+        self.settings.policy = change(self.settings.policy);
+        self
+    }
+    /// Exactly these suites and groups, in this order.
+    pub(crate) fn offering(self, suites: &[CipherSuite], groups: &[GroupCode]) -> Self {
+        let suite = |s: &CipherSuite| SupportedCipherSuite::from_codepoint(s.codepoint());
+        let suites: Vec<_> = suites.iter().map(|s| suite(s).expect("a suite")).collect();
+        self.policy(|p| p.cipher_suites(&suites)).grouped(groups)
+    }
+    /// Exactly these groups, in this order.
+    pub(crate) fn grouped(self, groups: &[GroupCode]) -> Self {
+        let group = |g: &GroupCode| NamedGroup::from_wire(*g).expect("a group");
+        let groups: Vec<_> = groups.iter().map(group).collect();
+        self.policy(|p| p.with_groups(&groups))
     }
 }

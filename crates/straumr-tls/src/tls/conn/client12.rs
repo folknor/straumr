@@ -28,8 +28,6 @@ use super::keys12::{Hello12, Keys12};
 use super::peer::{ServerCertificates, VerifiedServer};
 use super::record12::Records12;
 use crate::tls::InternalFault;
-#[cfg(test)]
-use crate::tls::Offer;
 use crate::tls::ProtocolVersion;
 use crate::tls::Role;
 use crate::tls::codec::extension as ext;
@@ -40,11 +38,7 @@ use crate::tls::codec::{
 };
 use crate::tls::config::AlpnName;
 use crate::tls::crypto::Transcript;
-#[cfg(test)]
-use crate::tls::crypto::default_suites;
 use crate::tls::crypto::kex::ecdhe::EcdheKey;
-#[cfg(test)]
-use crate::tls::crypto::lookup_tls12;
 use crate::tls::crypto::sign::PreparedSigner;
 use crate::tls::groups::Group12;
 use crate::tls::limits::RecordLimits;
@@ -53,32 +47,12 @@ use crate::tls::{
     Error, HandshakeField as Field, HandshakeMessage as Message, ProtocolFault as Fault,
     ReferenceName,
 };
-#[cfg(test)]
-use crate::tls::{RootCertStore, Versions};
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use straumr_crypto::rng::CryptoRng;
 
 use super::CompiledClient;
-impl CompiledClient {
-    #[cfg(test)]
-    pub fn trusting12(roots: RootCertStore) -> Self {
-        let mut config = Self::trusting(roots);
-        config.plan = Arc::new(Offer::of_defaults(&config.common, Versions::Tls12));
-        config
-    }
-
-    /// The `signature_algorithms` a 1.2 ClientHello built from this config
-    /// carries.
-    fn tls12_signature_schemes(&self) -> Vec<SignatureScheme> {
-        #[cfg(test)]
-        if let Some(list) = &self.test_signature_algorithms {
-            return list.clone();
-        }
-        self.plan.signature_schemes.clone()
-    }
-}
 
 /// A TLS 1.2 client connection.
 pub(crate) type ClientConnection12 = Engine<Client12>;
@@ -110,7 +84,7 @@ pub(crate) enum ClientState12 {
 /// Our hello is out.
 pub(crate) struct Offered12 {
     first: super::opening::Flight<Ephemerals>,
-    reply: super::opening::First<ServerHello>,
+    reply: Box<ServerHello>,
 }
 
 /// Both hellos are known.
@@ -182,46 +156,10 @@ impl Ephemerals {
     }
 }
 
-#[cfg(test)]
-use crate::tls::codec::{CipherSuite, GroupCode};
-
 impl ClientConnection12 {
-    #[cfg(test)]
-    pub(crate) fn new_with_offer<R: CryptoRng>(
-        mut config: CompiledClient,
-        server_name: Option<ReferenceName>,
-        rng: &mut R,
-        suites: &[CipherSuite],
-        groups: &[GroupCode],
-    ) -> Self {
-        let plan = Arc::make_mut(&mut config.plan);
-        plan.cipher_suites = suites
-            .iter()
-            .filter_map(|s| crate::tls::SupportedCipherSuite::from_codepoint(s.codepoint()))
-            .collect();
-        plan.groups = super::fixture_groups(groups);
-        Self::new(config, server_name, rng).expect("ClientHello encodes")
-    }
-
-    /// Starts a client handshake to `server_name`, emitting the `ClientHello`.
+    /// Makes the hello for `server_name`.
     /// The configuration plan supplies the suites and groups. Entropy
     /// for the client random and ephemeral keys comes from `rng`.
-    #[cfg(test)]
-    pub fn new<R: CryptoRng>(
-        config: CompiledClient,
-        server_name: Option<ReferenceName>,
-        rng: &mut R,
-    ) -> Result<Self, Error> {
-        let (side, first, hello) = Self::prepare(config, server_name, rng)?;
-        let mut io = super::records::RecordBuffers::default();
-        io.output
-            .plain(crate::tls::ContentType::Handshake, &hello)?;
-        Ok(
-            Self::opened(side, first, super::opening::First::Fixture, io)
-                .before_hello(Role::Client, crate::tls::Versions::Tls12),
-        )
-    }
-
     pub(super) fn prepare<R: CryptoRng>(
         config: CompiledClient,
         server_name: Option<ReferenceName>,
@@ -238,10 +176,8 @@ impl ClientConnection12 {
                 .copied()
                 .filter(|s| s.version() == ProtocolVersion::TLSv1_2)
                 .collect(),
-            #[cfg(test)]
-            wire_suites: None,
             groups: config.plan.groups.clone(),
-            schemes: config.tls12_signature_schemes(),
+            schemes: config.plan.signature_schemes.clone(),
             advice: &config.plan.advice,
             common: &config.common,
             name: server_name.as_ref(),
@@ -270,7 +206,7 @@ impl ClientConnection12 {
     pub(super) fn opened(
         side: Client12,
         first: super::opening::Flight<Ephemerals>,
-        reply: super::opening::First<ServerHello>,
+        reply: Box<ServerHello>,
         io: super::records::RecordBuffers,
     ) -> Self {
         Engine::at(
@@ -372,11 +308,8 @@ fn on_server_hello(
         prepared_signer,
     } = offered.first;
     let common = &cx.side.common;
-    let sh = offered.reply.get(message, |body| {
-        let hello = ServerHello::decode(body)?;
-        super::client::server_version(&hello, crate::tls::Versions::Tls12, false)?;
-        Ok(hello)
-    })?;
+    // The opening has read it, and its version.
+    let sh = *offered.reply;
 
     // RFC 5246 §7.4.1.4. No body can be interpreted until the response
     // has been checked against this ClientHello, including on a mixed offer.
@@ -555,7 +488,7 @@ fn on_server_hello_done(
     let premaster = exchanged
         .own
         .premaster(&exchanged.point, Message::ServerKeyExchange)?;
-    let point = crate::tls::crypto::kex::outgoing(exchanged.own.share());
+    let point = exchanged.own.share();
     let Exchanged12 {
         group,
         hello,

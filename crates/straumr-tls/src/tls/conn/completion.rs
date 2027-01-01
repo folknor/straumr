@@ -66,14 +66,6 @@ impl<P: PeerEvidence> PeerFinished<P> {
     }
 }
 
-#[cfg(test)]
-impl<P> PeerFinished<P> {
-    /// For a Finished that nobody verified.
-    pub(super) fn for_test(peer: P) -> Self {
-        Self(peer)
-    }
-}
-
 /// The exchange that supplied the keys. It accompanies them through
 /// verification, including a pause for an external signature.
 #[derive(Clone, Copy)]
@@ -209,28 +201,12 @@ impl Established {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn peer_stapled_crl(&self) -> Option<&[u8]> {
-        match &self.shown {
-            Shown::Server(server) => server.crl(),
-            _ => None,
-        }
-    }
-
     /// Whether RFC 7627 was negotiated, in TLS 1.2.
     pub(crate) fn extended_master_secret(&self) -> Option<bool> {
         match self.exporter {
             Exporter::Tls13(_) => None,
             Exporter::Tls12(_) => Some(true),
             Exporter::Unbound => Some(false),
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn master_secret(&self) -> Option<&crate::tls::secret::MasterSecret> {
-        match &self.exporter {
-            Exporter::Tls12(keys) => Some(&keys.master),
-            _ => None,
         }
     }
 

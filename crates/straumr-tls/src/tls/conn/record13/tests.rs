@@ -2,6 +2,7 @@ use super::*;
 use crate::tls::codec::write_record;
 use crate::tls::{AlertDescription, AlertOutcome};
 use crate::tls::{FormRule, HandshakeField, ProtocolFault};
+use alloc::vec::Vec;
 use straumr_crypto::cipher::AeadAlgorithm;
 
 const FULL: Error = Error::Limit(TlsLimit::WriteKeyRecords(23_726_566));
@@ -14,6 +15,67 @@ const AT: Inbound = Inbound {
     phase: crate::tls::codec::ReceivePhase::Handshaking,
 };
 
+impl ConnectionCore {
+    fn traffic(&self) -> Option<&UpdateState> {
+        self.traffic.as_ref()
+    }
+    fn skipping_early_data(&self) -> bool {
+        match &self.read {
+            ReadEpoch::Plaintext { skip } | ReadEpoch::Handshake { skip, .. } => skip.is_some(),
+            ReadEpoch::Application { .. } => false,
+        }
+    }
+    fn set_write_seq(&mut self, seq: u64) {
+        self.write.crypter().unwrap().set_seq_for_test(seq);
+    }
+    fn read_tls(&mut self, bytes: &[u8]) {
+        self.io.feed(bytes);
+    }
+    fn write_tls(&mut self) -> Vec<u8> {
+        self.io.write_tls()
+    }
+    fn pending_output(&self) -> usize {
+        self.io.pending_output()
+    }
+    fn take_received(&mut self) -> Vec<u8> {
+        self.io.take_received()
+    }
+}
+
+/// The proof that a Finished was verified, which nothing else gives.
+fn finished() -> PeerFinished<crate::tls::conn::peer::ClientIdentity> {
+    use crate::tls::conn::engine::Received;
+    use crate::tls::conn::peer::Demand;
+    use crate::tls::connection::tests::fixtures::{V13, p256_server};
+    let server = p256_server(V13).0.build().unwrap();
+    let Demand::Nobody(client) = Demand::of(&server.engines.common) else {
+        panic!("it asks for no certificate");
+    };
+    let suite = crate::tls::SupportedCipherSuite::Aes128GcmSha256.params();
+    let mut transcript = crate::tls::crypto::Transcript::new().with_alg(suite.hash);
+    let secret = TrafficSecret::aes128([5; 32]);
+    let data = secret.finished_verify_data(&transcript.current_hash());
+    let message = crate::tls::codec::Finished(data.as_slice()).encode();
+    let message = Received::read(&message).unwrap();
+    PeerFinished::tls13(client, &secret, &mut transcript, message).unwrap()
+}
+
+/// A close that cannot be queued is reported as often as it is asked for.
+#[test]
+fn sealed_output_reports_a_close_that_could_not_be_queued() {
+    let mut core = application_core(&TrafficSecret::aes128([6; 32]));
+    core.set_write_seq(u64::MAX);
+    for _ in 0..2 {
+        assert_eq!(core.send_close_notify(), Err(FULL));
+        assert!(core.write_tls().is_empty());
+    }
+}
+
+/// A cipher that seals nothing.
+fn fails(_: &Aead, _: Nonce96, _: &[u8], _: &mut [u8]) -> Result<AeadTag, AeadLengthError> {
+    Err(AeadLengthError::Payload(0))
+}
+
 #[track_caller]
 fn breaks(core: &mut ConnectionCore, rule: RecordRule) {
     assert_eq!(core.next_message(AT).err(), Some(rule.into()));
@@ -24,20 +86,19 @@ fn breaks(core: &mut ConnectionCore, rule: RecordRule) {
 #[test]
 fn a_record_that_was_not_built_is_the_first_failure() {
     use crate::tls::InternalFault as I;
-    use straumr_crypto::cipher::AeadLengthError;
     let length = Error::Internal(I::RecordLength);
     let seal = Error::Internal(I::RecordSeal(AeadLengthError::Payload(0)));
     let long = alloc::vec![0; MAX_PLAINTEXT_FRAGMENT + 1];
     for seal_first in [false, true] {
         let mut core = application_core(&TrafficSecret::aes128([7; 32]));
-        core.write.crypter().unwrap().fail_seals_for_test();
+        let data = ContentType::ApplicationData;
         let first = if seal_first {
-            assert_eq!(core.send_application_data(b"x"), Err(seal.clone()));
-            core.emit_unfragmented_application_data_for_test(&long);
+            core.emit_one_record_with(data, b"x", fails);
+            core.emit_one_record(data, &long);
             &seal
         } else {
-            core.emit_unfragmented_application_data_for_test(&long);
-            core.emit_record(ContentType::ApplicationData, b"x");
+            core.emit_one_record(data, &long);
+            core.emit_record_with(data, b"x", fails);
             &length
         };
         assert_eq!(core.check_write_error().as_ref(), Err(first));
@@ -57,13 +118,19 @@ fn a_failed_fragment_stops_the_flight() {
     let mut core = ConnectionCore::new(Role::Client, RecordBuffers::default());
     core.emit_handshake(b"hello").unwrap();
     let prefix = core.io.output.buffer().clone();
-    let mut key = crypter(&TrafficSecret::aes128([1; 32]));
-    key.fail_seals_for_test();
-    core.set_write(key);
-    core.emit_handshake(&alloc::vec![0; MAX_PLAINTEXT_FRAGMENT + 1])
-        .unwrap_err();
+    core.set_write(crypter(&TrafficSecret::aes128([1; 32])));
+    let attempts = core::cell::Cell::new(0);
+    core.emit_record_with(
+        ContentType::Handshake,
+        &alloc::vec![0; 2 * MAX_PLAINTEXT_FRAGMENT + 1],
+        |_: &Aead, _, _: &[u8], _: &mut [u8]| {
+            attempts.set(attempts.get() + 1);
+            Err(AeadLengthError::Payload(0))
+        },
+    );
     let first = core.check_write_error().unwrap_err();
-    // Only the first fragment attempted a seal.
+    // Only the first of three fragments was attempted, and that has used its number.
+    assert_eq!(attempts.get(), 1);
     assert_eq!(core.write_seq().map(|n| n.0), Some(1));
     core.set_write(crypter(&TrafficSecret::aes128([2; 32])));
     core.emit_ccs().unwrap_err();
@@ -79,15 +146,13 @@ fn a_failed_fragment_stops_the_flight() {
 fn a_write_that_no_key_carries_is_refused_before_the_queue() {
     let mut core = application_core(&TrafficSecret::aes128([8; 32]));
     core.traffic.as_mut().unwrap().sent = MAX_SENT_KEY_UPDATES.max();
-    core.set_write_seq_for_test(
-        crate::tls::limits::write_records_per_key(AeadAlgorithm::Aes128Gcm).max(),
-    );
+    core.set_write_seq(crate::tls::limits::write_records_per_key(AeadAlgorithm::Aes128Gcm).max());
     core.io
         .output
         .buffer()
         .resize(crate::tls::limits::MAX_PENDING_OUTPUT, 0);
     assert_eq!(core.send_application_data(b"x"), Err(FULL.before_write()));
-    core.set_write_seq_for_test(0);
+    core.set_write_seq(0);
     assert_eq!(
         core.send_application_data(b"x"),
         Err(Error::OutputBufferFull)
@@ -111,8 +176,7 @@ fn application_core(secret: &TrafficSecret) -> ConnectionCore {
     let mut core = handshake_reader(secret);
     core.set_write(crypter(secret));
     let read = Box::new(secret.clone());
-    core.install_application(&PeerFinished::for_test(()), read.clone())
-        .unwrap();
+    core.install_application(&finished(), read.clone()).unwrap();
     core.open_application_write(read).unwrap();
     core
 }
@@ -125,7 +189,7 @@ fn our_application_key_is_installed_once() {
     let state = Err(Error::Internal(InternalFault::RecordEpoch));
     assert_eq!(core.open_application_write(secret.clone()), state);
     core.set_write(crypter(&secret));
-    core.install_application(&PeerFinished::for_test(()), secret.clone())
+    core.install_application(&finished(), secret.clone())
         .unwrap();
     assert_eq!(core.send_application_data(b"x"), state);
     assert_eq!(core.request_key_update(), state);
@@ -134,7 +198,7 @@ fn our_application_key_is_installed_once() {
     assert_eq!(core.open_application_write(secret.clone()), state);
     assert_eq!(core.write_seq().map(|n| n.0), Some(1));
     // Nor is there another epoch behind this one.
-    let again = core.install_application(&PeerFinished::for_test(()), secret);
+    let again = core.install_application(&finished(), secret);
     assert_eq!(again, state);
 }
 
@@ -748,7 +812,7 @@ fn sealed_output_includes_a_key_update_even_between_fragments() {
         core.set_peer_record_size_limit(crate::tls::limits::PeerLimit::decode(64).unwrap());
         core.traffic.as_mut().unwrap().reply_pending = reply;
         let seq = if reply { 0 } else { KEY_UPDATE_SOFT_LIMIT - 1 };
-        core.set_write_seq_for_test(seq);
+        core.set_write_seq(seq);
         // Two records of 63 and 1 bytes, plus one five-byte KeyUpdate.
         let overhead = RECORD_HEADER_LEN + 1 + AEAD_TAG_LEN;
         let pending = MAX_PENDING_OUTPUT - (64 + KeyUpdate::ENCODED_LEN + 3 * overhead);
@@ -775,7 +839,7 @@ fn sealed_output_at_the_last_key_refuses_a_whole_write() {
     let mut core = application_core(&TrafficSecret::aes128([18; 32]));
     core.traffic.as_mut().unwrap().sent = MAX_SENT_KEY_UPDATES.max();
     let seq = crate::tls::limits::write_records_per_key(AeadAlgorithm::Aes128Gcm).max() - 1;
-    core.set_write_seq_for_test(seq);
+    core.set_write_seq(seq);
     let data = alloc::vec![0; MAX_PLAINTEXT_FRAGMENT + 1];
     assert_eq!(core.send_application_data(&data), Err(FULL.before_write()));
     assert_eq!(core.pending_output(), 0);
@@ -810,7 +874,7 @@ fn there_is_a_last_key_update() {
     }
     // The key it is left with has its whole budget, and a write of several
     // records does not stop within it.
-    core.set_write_seq_for_test(KEY_UPDATE_SOFT_LIMIT);
+    core.set_write_seq(KEY_UPDATE_SOFT_LIMIT);
     let data = alloc::vec![7; 3 * MAX_PLAINTEXT_FRAGMENT];
     core.send_application_data(&data).unwrap();
     assert_eq!(
@@ -912,4 +976,93 @@ fn oversized_plaintext_record_is_record_overflow() {
     wire.extend(core::iter::repeat_n(0u8, MAX_PLAINTEXT_FRAGMENT + 1));
     core.read_tls(&wire);
     breaks(&mut core, RecordRule::PlaintextLength);
+}
+
+/// The reply that is owed still goes out before our next application record when no drain
+/// ends in between (RFC 8446 §4.6.3: "prior to sending its next Application Data record"),
+/// and only once.
+#[test]
+fn deferred_key_update_reply_precedes_next_application_record() {
+    let mut secret = TrafficSecret::aes128([0x31; 32]);
+    let mut core = application_core(&secret);
+    for _ in 0..2 {
+        let update = KeyUpdate::Requested.encode();
+        core.read_tls(
+            &crypter(&secret)
+                .encrypt(ContentType::Handshake, &update)
+                .unwrap(),
+        );
+        assert!(matches!(
+            core.next_message(AT),
+            Ok(Some(Incoming::PostHandshake))
+        ));
+        secret = secret.next();
+    }
+    assert!(core.write_tls().is_empty(), "the reply is deferred");
+    core.send_application_data(b"data").unwrap();
+    // One update under the first key, and the data under the next.
+    let wire = core.write_tls();
+    let mut key = TrafficSecret::aes128([0x31; 32]);
+    let mut at = 0;
+    for (kind, content) in [
+        (
+            ContentType::Handshake,
+            &KeyUpdate::NotRequested.encode()[..],
+        ),
+        (ContentType::ApplicationData, b"data"),
+    ] {
+        let record = read_record(&wire[at..]).unwrap().unwrap();
+        let opened = crypter(&key).decrypt(&record.header, record.fragment);
+        assert_eq!(opened, Ok((kind, content.to_vec())));
+        at += record.len;
+        key = key.next();
+    }
+    assert_eq!(at, wire.len());
+    core.send_application_data(b"more").unwrap();
+    assert_eq!(core.traffic().unwrap().sent, 1);
+}
+
+/// The write side used to drop records silently once the
+/// per-key sequence cap was hit. It must now rekey itself before that
+/// point (RFC 8446 §5.5) so a long-lived connection keeps transmitting.
+#[test]
+fn write_side_rekeys_before_the_per_key_record_cap() {
+    let mut core = application_core(&TrafficSecret::aes128([0x32; 32]));
+    // The first fragment reaches the threshold. The second must rekey.
+    core.set_write_seq(KEY_UPDATE_SOFT_LIMIT - 1);
+    core.send_application_data(&alloc::vec![0; MAX_PLAINTEXT_FRAGMENT + 1])
+        .unwrap();
+    assert_eq!(core.write_seq().map(|n| n.0), Some(1));
+    assert_eq!(core.traffic().unwrap().sent, 1);
+
+    // The first application fragment and KeyUpdate use the old key,
+    // and the final fragment uses the new key.
+    let wire = core.write_tls();
+    let mut at = 0;
+    let mut lengths = Vec::new();
+    while let Some(record) = read_record(&wire[at..]).unwrap() {
+        lengths.push(record.fragment.len() - AEAD_TAG_LEN - 1);
+        at += record.len;
+    }
+    assert_eq!(at, wire.len());
+    assert_eq!(lengths, [MAX_PLAINTEXT_FRAGMENT, KeyUpdate::ENCODED_LEN, 1]);
+}
+
+/// With rekeying impossible (the cap already reached), a send
+/// must report the failure instead of returning `Ok(())` for bytes that
+/// never left the process.
+#[test]
+fn write_past_the_cap_reports_instead_of_dropping() {
+    let mut core = application_core(&TrafficSecret::aes128([0x33; 32]));
+    // Past the cap outright: `next_nonce` refuses, so even the automatic
+    // KeyUpdate cannot be emitted.
+    core.set_write_seq(u64::MAX);
+    assert_eq!(
+        core.send_application_data(b"never reaches the wire"),
+        Err(FULL.before_write())
+    );
+    assert_eq!(core.write_seq().map(|n| n.0), Some(u64::MAX));
+    assert!(core.write_tls().is_empty());
+    assert_eq!(core.request_key_update(), Err(FULL));
+    assert!(core.write_tls().is_empty());
 }

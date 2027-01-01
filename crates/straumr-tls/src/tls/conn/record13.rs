@@ -22,10 +22,9 @@ use crate::tls::{
     TlsLimit,
 };
 use alloc::boxed::Box;
-#[cfg(test)]
-use alloc::vec::Vec;
 
 use crate::tls::Role;
+use straumr_crypto::cipher::{Aead, AeadLengthError, AeadTag, Nonce96};
 
 /// Which key opens the peer's records, and so what those records may carry.
 ///
@@ -285,6 +284,11 @@ impl UpdateState {
     }
 }
 
+/// What [`Aead::seal`] does. No record of TLS can make it fail, so tests put another in its
+/// place.
+trait Seal: Fn(&Aead, Nonce96, &[u8], &mut [u8]) -> Result<AeadTag, AeadLengthError> {}
+impl<F: Fn(&Aead, Nonce96, &[u8], &mut [u8]) -> Result<AeadTag, AeadLengthError>> Seal for F {}
+
 /// The TLS 1.3 record layer of one connection.
 pub(crate) struct ConnectionCore {
     pub(super) io: RecordBuffers,
@@ -338,12 +342,6 @@ impl ConnectionCore {
             send: self.peer_record_size_limit,
             receive: inbound,
         }
-    }
-
-    /// The update counters, once installed.
-    #[cfg(test)]
-    pub(crate) fn traffic(&self) -> Option<&UpdateState> {
-        self.traffic.as_ref()
     }
 
     /// Arms the RFC 8446 §4.2.10 "skip rejected early data" mode with a
@@ -471,45 +469,12 @@ impl ConnectionCore {
         !self.sent_close_notify() || (self.traffic.is_some() && self.write.installed().is_ok())
     }
 
-    /// Whether the "skip rejected early data" window is still open (test and
-    /// diagnostic hook).
-    #[cfg(test)]
-    pub(crate) fn skipping_early_data(&self) -> bool {
-        match &self.read {
-            ReadEpoch::Plaintext { skip } | ReadEpoch::Handshake { skip, .. } => skip.is_some(),
-            _ => false,
-        }
-    }
-
-    /// Test hook: fast-forward the write-side record sequence counter.
-    #[cfg(test)]
-    pub(crate) fn set_write_seq_for_test(&mut self, seq: u64) {
-        if let Some(c) = self.write.crypter() {
-            c.set_seq_for_test(seq);
-        }
-    }
-
     /// Sets the peer-advertised record-size limit (RFC 8449); subsequent
     /// protected records - application data and handshake messages alike -
     /// carry at most `limit - 1` plaintext bytes (the extra byte is the
     /// inner content type); see [`Self::outbound_fragment_cap`].
     pub(crate) fn set_peer_record_size_limit(&mut self, limit: crate::tls::limits::PeerLimit) {
         self.peer_record_size_limit = Some(limit);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn read_tls(&mut self, bytes: &[u8]) {
-        self.io.feed(bytes);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn write_tls(&mut self) -> Vec<u8> {
-        self.io.write_tls()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn pending_output(&self) -> usize {
-        self.io.pending_output()
     }
 
     /// The record that carried the message preceding a key change ends with
@@ -546,12 +511,6 @@ impl ConnectionCore {
         Ok(())
     }
 
-    /// Drains any received application plaintext.
-    #[cfg(test)]
-    pub(crate) fn take_received(&mut self) -> Vec<u8> {
-        self.io.take_received()
-    }
-
     /// Send at most one plaintext compatibility CCS, even if both the retry
     /// and ServerHello paths request it. RFC 8446 §5 requires plaintext
     /// even when the handshake write key is installed.
@@ -563,25 +522,6 @@ impl ConnectionCore {
             self.sent_ccs = true;
         }
         self.check_write_error()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn forge_after_close(&mut self, kind: ContentType, data: &[u8]) {
-        assert!(self.sent_close_notify());
-        self.write
-            .crypter()
-            .unwrap()
-            .encrypt_into(kind, data, self.io.output.buffer())
-            .unwrap();
-    }
-
-    /// Test hook: emits `data` as a single protected `application_data`
-    /// record without the `record_size_limit` fragmentation of
-    /// [`Self::send_application_data`], to exercise the peer's receive-side
-    /// enforcement.
-    #[cfg(test)]
-    pub(crate) fn emit_unfragmented_application_data_for_test(&mut self, data: &[u8]) {
-        self.emit_one_record(ContentType::ApplicationData, data);
     }
 
     /// Answers, with one `KeyUpdate`, every request of the drain that just
@@ -607,18 +547,6 @@ impl ConnectionCore {
             return Ok(());
         }
         self.emit_key_update(KeyUpdate::NotRequested)
-    }
-
-    /// Test hook: a `KeyUpdate(update_requested)` with none of the sender-side
-    /// checks, for a peer that asks again and again, or after its goodbye.
-    #[cfg(test)]
-    pub(crate) fn emit_key_update_for_test(&mut self) -> Result<(), Error> {
-        self.emit_key_update(KeyUpdate::Requested)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn emit_eager_key_update_for_test(&mut self) {
-        self.emit_key_update(KeyUpdate::NotRequested).unwrap();
     }
 
     /// Emits a `KeyUpdate` under the *current* write key, then steps the
@@ -764,24 +692,32 @@ impl ConnectionCore {
     /// and the message would never reach the wire. Alerts are two bytes and
     /// never split.
     pub(crate) fn emit_record(&mut self, ct: ContentType, payload: &[u8]) {
+        self.emit_record_with(ct, payload, Aead::seal);
+    }
+
+    fn emit_record_with(&mut self, ct: ContentType, payload: &[u8], seal: impl Seal) {
         // Stop at the first
         // gap, even if the next message would use a fresh key.
         for chunk in fragments(payload, self.outbound_fragment_cap()) {
             if self.check_write_error().is_err() {
                 break;
             }
-            self.emit_one_record(ct, chunk);
+            self.emit_one_record_with(ct, chunk, &seal);
         }
     }
 
     /// Frames exactly one record carrying all of `payload`; the caller has
     /// already bounded it (see [`Self::emit_record`]).
     fn emit_one_record(&mut self, ct: ContentType, payload: &[u8]) {
+        self.emit_one_record_with(ct, payload, Aead::seal);
+    }
+
+    fn emit_one_record_with(&mut self, ct: ContentType, payload: &[u8], seal: impl Seal) {
         let result = match self.write.crypter() {
             Some(crypter) => self
                 .io
                 .output
-                .append(|out| crypter.encrypt_into(ct, payload, out)),
+                .append(|out| crypter.encrypt_with(ct, payload, out, seal)),
             None => self.io.output.plain_fragment(ct, payload),
         };
         // A gap in a flight makes all later records unusable, including
@@ -1101,17 +1037,6 @@ impl RecordLayer for ConnectionCore {
         })
     }
 
-    #[cfg(test)]
-    fn insist_on_key_update(&mut self) -> Result<(), Error> {
-        self.emit_key_update_for_test()
-    }
-
-    #[cfg(test)]
-    fn send_early(&mut self, data: &[u8]) -> Result<(), Error> {
-        self.emit_unfragmented_application_data_for_test(data);
-        self.check_write_error()
-    }
-
     /// TLS 1.3 closes each direction independently (RFC 8446 §6.1).
     fn reply_required(&self) -> bool {
         false
@@ -1174,6 +1099,20 @@ impl RecordLayer for ConnectionCore {
                 return Ok(Some(msg));
             }
         }
+    }
+}
+
+/// What a peer may not do and ours does not.
+#[cfg(test)]
+impl ConnectionCore {
+    /// Asks for an update whether or not an earlier request was answered.
+    pub(crate) fn insist_on_key_update(&mut self) -> Result<(), Error> {
+        self.emit_key_update(KeyUpdate::Requested)
+    }
+    /// One record of application data, whatever the state is.
+    pub(crate) fn send_early(&mut self, data: &[u8]) -> Result<(), Error> {
+        self.emit_one_record(ContentType::ApplicationData, data);
+        self.check_write_error()
     }
 }
 

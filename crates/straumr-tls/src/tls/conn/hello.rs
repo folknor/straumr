@@ -1,8 +1,6 @@
 //! Keep the exact advertisement through authentication. A retry
 //! changes the shares and appends a cookie, leaving all other bytes alone.
 use crate::tls::InternalFault;
-#[cfg(test)]
-use crate::tls::codec::CipherSuite;
 use crate::tls::codec::{
     ClientHello, ClientRandom, ExtensionType, RawExtension, SignatureScheme, extension as ext,
 };
@@ -18,15 +16,11 @@ pub(super) enum Mode {
     Modern {
         versions: crate::tls::Versions,
         shares: RawExtension,
-        #[cfg(test)]
-        limit: Option<u16>,
     },
 }
 
 pub(super) struct Proposal<'a> {
     pub suites: Vec<crate::tls::SupportedCipherSuite>,
-    #[cfg(test)]
-    pub wire_suites: Option<Vec<CipherSuite>>,
     pub groups: Vec<crate::tls::NamedGroup>,
     pub schemes: Vec<SignatureScheme>,
     pub advice: &'a Advice,
@@ -47,8 +41,6 @@ impl Proposal<'_> {
     pub(super) fn encode(self, random: ClientRandom) -> Result<(Vec<u8>, Advertisement), Error> {
         let Self {
             suites,
-            #[cfg(test)]
-            wire_suites,
             groups,
             schemes,
             common,
@@ -64,21 +56,9 @@ impl Proposal<'_> {
         extensions.push(ext::signature_algorithms_list(&schemes));
         let mut old = true;
         let mut version = ProtocolVersion::TLSv1_2;
-        #[cfg(test)]
-        let mut override_limit = None;
-        if let Mode::Modern {
-            versions,
-            shares,
-            #[cfg(test)]
-            limit,
-        } = mode
-        {
+        if let Mode::Modern { versions, shares } = mode {
             old = versions == crate::tls::Versions::Both;
             version = ProtocolVersion::TLSv1_3;
-            #[cfg(test)]
-            {
-                override_limit = limit;
-            }
             extensions.push(if old {
                 ext::client_supported_versions_with_tls12()
             } else {
@@ -99,19 +79,8 @@ impl Proposal<'_> {
             });
         }
         extensions.extend(common.alpn_protocols.extension());
-        let advertised = common.record_size_limit;
-        #[cfg(test)]
-        let advertised = match (advertised, override_limit) {
-            (Some(_), Some(n)) => {
-                RecordSizeLimit::checked(n.min(crate::tls::limits::MAX_RECORD_SIZE_LIMIT))
-            }
-            _ => advertised,
-        };
         if let Some(limit) = common.record_size_limit {
-            let field = ext::record_size_limit(limit, version);
-            #[cfg(test)]
-            let field = override_limit.map_or(field, ext::test_record_limit);
-            extensions.push(field);
+            extensions.push(ext::record_size_limit(limit, version));
         }
         if common.trust.auth().requests_ocsp() {
             extensions.push(ext::status_request_ocsp());
@@ -119,14 +88,11 @@ impl Proposal<'_> {
         if version == ProtocolVersion::TLSv1_3 && common.trust.auth().requests_stapled_crl() {
             extensions.push(ext::stapled_crl_request());
         }
-        let cipher_suites = suites.iter().map(|s| s.wire()).collect();
-        #[cfg(test)]
-        let cipher_suites = wire_suites.unwrap_or(cipher_suites);
         let wire = ClientHello {
             legacy_version: ProtocolVersion::TLSv1_2.into(),
             random,
             session_id: Default::default(),
-            cipher_suites,
+            cipher_suites: suites.iter().map(|s| s.wire()).collect(),
             extensions,
         };
         Ok((
@@ -137,7 +103,7 @@ impl Proposal<'_> {
                 groups,
                 schemes,
                 alpn: common.alpn_protocols.clone(),
-                limit: advertised,
+                limit: common.record_size_limit,
             },
         ))
     }
@@ -145,14 +111,6 @@ impl Proposal<'_> {
 impl Advertisement {
     pub(super) fn random(&self) -> ClientRandom {
         self.wire.random
-    }
-    #[cfg(test)]
-    pub(super) fn suites(&self) -> &[CipherSuite] {
-        &self.wire.cipher_suites
-    }
-    #[cfg(test)]
-    pub(super) fn offered(&self, ty: ExtensionType) -> bool {
-        self.wire.extensions.iter().any(|e| e.0 == ty)
     }
     pub(super) fn extensions(&self) -> &[RawExtension] {
         &self.wire.extensions
@@ -171,5 +129,53 @@ impl Advertisement {
         *slot = shares;
         self.wire.extensions.extend(cookie);
         Ok((self.wire.try_encode()?, self))
+    }
+}
+
+#[cfg(test)]
+impl Advertisement {
+    pub(super) fn suites(&self) -> &[crate::tls::codec::CipherSuite] {
+        &self.wire.cipher_suites
+    }
+    pub(super) fn offered(&self, ty: ExtensionType) -> bool {
+        self.wire.extensions.iter().any(|e| e.0 == ty)
+    }
+}
+
+/// Whoever confirms a limit has nothing of it but what is kept here, so that has to be what
+/// the hello says.
+#[cfg(test)]
+#[test]
+fn the_limit_that_is_kept_is_the_one_that_was_sent() {
+    use super::{ClientConnection, ClientConnection12};
+    use crate::tls::connection::tests::fixtures::{V12, V13, client_offering};
+    use crate::tls::{RootCertStore, config::compile::CompiledClient};
+    let mut rng = crate::test_util::drbg(b"limits", b"nonce");
+    let limits = [64, 512, 16384, 16385].map(|n| RecordSizeLimit::new(n).unwrap());
+    for versions in [&[V12][..], &[V13], &[V13, V12]] {
+        for limit in [None].into_iter().chain(limits.map(Some)) {
+            let target = client_offering(versions, RootCertStore::new());
+            let target = match limit {
+                Some(limit) => target.record_size_limit(limit),
+                None => target,
+            };
+            let target = target.build().unwrap();
+            let engines = CompiledClient::clone(&target.engines);
+            let name = target.server_name.clone();
+            let offer = if versions == [V12] {
+                let made = ClientConnection12::prepare(engines, name, &mut rng);
+                made.unwrap().1.offer
+            } else {
+                let made = ClientConnection::prepare(engines, name, &mut rng);
+                made.unwrap().1.offer
+            };
+            if limit.is_some() {
+                assert_eq!(offer.limit, limit);
+            }
+            let sent = ext::find(offer.extensions(), ExtensionType::RECORD_SIZE_LIMIT);
+            let sent = sent.map(|body| u16::from_be_bytes(body.try_into().unwrap()));
+            let kept = offer.limit.map(|limit| limit.announced(versions[0]));
+            assert_eq!(sent, kept, "{versions:?} {limit:?}");
+        }
     }
 }

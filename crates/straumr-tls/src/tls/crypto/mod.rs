@@ -24,7 +24,7 @@ pub use suite::SupportedCipherSuite;
 pub(crate) use suite::{SigKind, Suite12, Suite13, SuiteParams, default_suites};
 
 #[cfg(test)]
-pub(crate) use suite::{lookup as lookup_suite, lookup_any as lookup_any_suite, lookup_tls12};
+pub(crate) use suite::lookup as lookup_suite;
 
 /// Zero-based position of a record under the current traffic key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

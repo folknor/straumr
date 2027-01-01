@@ -13,12 +13,12 @@ use straumr_base::wipe::Bytes;
 
 use super::super::conn::drain_into;
 use super::super::error::{AlertDescription, Error};
-use super::engine::{EngineReport, Observed, SessionEngine};
+use super::engine::{EngineReport, Observed, Running, SessionEngine};
 
 type Operation = Option<Box<dyn crate::tls::signer::SignOp>>;
 
 struct Live {
-    engine: Box<dyn SessionEngine>,
+    engine: Running,
     op: Operation,
 }
 
@@ -31,9 +31,12 @@ pub(super) struct Session {
 }
 
 impl Session {
-    pub(super) fn new(engine: Box<dyn SessionEngine>) -> Self {
+    pub(super) fn new(start: crate::tls::conn::Start) -> Self {
         Self {
-            state: Some(Live { engine, op: None }),
+            state: Some(Live {
+                engine: Running::Opening(Box::new(start)),
+                op: None,
+            }),
             remains: Remains::default(),
         }
     }
@@ -46,15 +49,7 @@ impl Session {
     pub(super) fn live(&self) -> Result<&dyn SessionEngine, Error> {
         self.state
             .as_ref()
-            .map(|live| live.engine.as_ref())
-            .ok_or(Error::InappropriateState)
-    }
-
-    #[cfg(test)]
-    pub(super) fn live_mut(&mut self) -> Result<&mut Box<dyn SessionEngine>, Error> {
-        self.state
-            .as_mut()
-            .map(|live| &mut live.engine)
+            .map(|live| live.engine.get())
             .ok_or(Error::InappropriateState)
     }
 
@@ -62,22 +57,17 @@ impl Session {
         self.state.as_ref().is_some_and(|live| live.op.is_some())
     }
 
-    #[cfg(test)]
-    pub(super) fn set_operation(&mut self, op: Operation) {
-        self.state.as_mut().unwrap().op = op;
-    }
-
     /// What can be asked in every state.
     pub(super) fn seen(&self) -> &dyn Observed {
         match &self.state {
-            Some(live) => live.engine.as_ref(),
+            Some(live) => live.engine.get(),
             None => &self.remains,
         }
     }
 
     pub(super) fn seen_mut(&mut self) -> &mut dyn Observed {
         match &mut self.state {
-            Some(live) => live.engine.as_mut(),
+            Some(live) => live.engine.get_mut(),
             None => &mut self.remains,
         }
     }
@@ -86,7 +76,7 @@ impl Session {
     /// what was complete on entry, before the step can change the handshake.
     fn take(&mut self) -> Option<Live> {
         let live = self.state.take()?;
-        self.remains.complete = live.engine.is_handshake_complete();
+        self.remains.complete = live.engine.get().is_handshake_complete();
         Some(live)
     }
 
@@ -97,17 +87,14 @@ impl Session {
     /// and not left half way for whoever catches that. Only prior handshake completion survives.
     pub(super) fn advance<T>(
         &mut self,
-        step: impl FnOnce(
-            Box<dyn SessionEngine>,
-            &mut Operation,
-        ) -> (Box<dyn SessionEngine>, Result<T, Error>),
+        step: impl FnOnce(Running, &mut Operation) -> (Running, Result<T, Error>),
     ) -> Result<T, Error> {
         let Live { engine, mut op } = self.take().ok_or(Error::InappropriateState)?;
         let (engine, done) = step(engine, &mut op);
         if done.is_ok() {
             // Restore the engine before dropping a completed or cancelled
             // operation. Its destructor can panic.
-            let pending = engine.pending_signature().is_some();
+            let pending = engine.get().pending_signature().is_some();
             self.state = Some(Live {
                 engine,
                 op: if pending { op.take() } else { None },
@@ -126,10 +113,10 @@ impl Session {
     ) -> Result<(), Error> {
         use crate::tls::Disposition;
         self.advance(|mut engine, _| {
-            let result = write(engine.as_mut());
+            let result = write(engine.get_mut());
             let outcome = match result {
                 Err(error) if error.disposition() != Disposition::Unchanged => {
-                    engine.abort(error.alert());
+                    engine.get_mut().abort(error.alert());
                     Err(error)
                 }
                 refused_or_done => Ok(refused_or_done),
@@ -146,9 +133,9 @@ impl Session {
         step: impl FnOnce(&mut dyn SessionEngine, &mut Operation) -> Result<T, Error>,
     ) -> Result<T, Error> {
         self.advance(|mut engine, op| {
-            let result = step(engine.as_mut(), op);
+            let result = step(engine.get_mut(), op);
             if let Err(error) = &result {
-                engine.abort(error.alert());
+                engine.get_mut().abort(error.alert());
             }
             (engine, result)
         })
@@ -161,7 +148,7 @@ impl Session {
             op: _op,
         }) = self.take()
         {
-            engine.abort(description);
+            engine.get_mut().abort(description);
             self.end(engine);
         }
     }
@@ -175,9 +162,23 @@ impl Session {
 
     /// What remains is in its place before the engine is dropped: that can run
     /// destructors of the caller, which may panic.
-    fn end(&mut self, mut engine: Box<dyn SessionEngine>) {
-        self.remains = Remains::of(engine.as_mut());
+    fn end(&mut self, mut engine: Running) {
+        self.remains = Remains::of(engine.get_mut());
         drop(engine);
+    }
+}
+
+#[cfg(test)]
+impl Session {
+    /// The engine that the hello of the peer selected.
+    pub(super) fn selected(&mut self) -> Result<&mut crate::tls::conn::Started, Error> {
+        match &mut self.state {
+            Some(Live {
+                engine: Running::Selected(started),
+                ..
+            }) => Ok(started),
+            _ => Err(Error::InappropriateState),
+        }
     }
 }
 

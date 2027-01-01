@@ -313,7 +313,11 @@ mod tests {
                 server: &crate::tls::codec::ServerRandom(sr),
             },
         );
-        assert_eq!(ms1, ms2, "master_secret must be deterministic");
+        assert_eq!(
+            ms1.bytes(),
+            ms2.bytes(),
+            "master_secret must be deterministic"
+        );
         assert_eq!(ms1.bytes().len(), 48);
 
         // Different premaster -> different secret.
@@ -326,7 +330,7 @@ mod tests {
                 server: &crate::tls::codec::ServerRandom(sr),
             },
         );
-        assert_ne!(ms1, ms3);
+        assert_ne!(ms1.bytes(), ms3.bytes());
 
         // Swapping client_random and server_random changes the result (the
         // master-secret seed is cr||sr, so order matters).
@@ -338,7 +342,7 @@ mod tests {
                 server: &crate::tls::codec::ServerRandom(cr),
             },
         );
-        assert_ne!(ms1, ms4);
+        assert_ne!(ms1.bytes(), ms4.bytes());
 
         // SHA-384 dispatch gives a different (still 48-byte) value.
         let ms_sha384 = master_secret(
@@ -349,7 +353,7 @@ mod tests {
                 server: &crate::tls::codec::ServerRandom(sr),
             },
         );
-        assert_ne!(ms1, ms_sha384);
+        assert_ne!(ms1.bytes(), ms_sha384.bytes());
     }
 
     /// `extended_master_secret` is deterministic, 48 bytes, and differs from
@@ -362,14 +366,14 @@ mod tests {
 
         let ems1 = extended_master_secret(HashAlg::Sha256, &premaster, &session_hash.into());
         let ems2 = extended_master_secret(HashAlg::Sha256, &premaster, &session_hash.into());
-        assert_eq!(ems1, ems2, "EMS must be deterministic");
+        assert_eq!(ems1.bytes(), ems2.bytes(), "EMS must be deterministic");
         assert_eq!(ems1.bytes().len(), 48);
 
         // A different session_hash flips the output.
         let mut other = session_hash;
         other[0] ^= 1;
         let ems3 = extended_master_secret(HashAlg::Sha256, &premaster, &other.into());
-        assert_ne!(ems1, ems3);
+        assert_ne!(ems1.bytes(), ems3.bytes());
 
         // Legacy and EMS derivations must differ for the same inputs that
         // happen to map onto each other (cr||sr = 64B; we just compare label
@@ -386,8 +390,8 @@ mod tests {
         );
         // Use a 48-byte SHA-384 session hash for a sanity check across hashes.
         let ems_sha384 = extended_master_secret(HashAlg::Sha384, &premaster, &[0xa5u8; 48].into());
-        assert_ne!(ems1, legacy);
-        assert_ne!(ems1, ems_sha384);
+        assert_ne!(ems1.bytes(), legacy.bytes());
+        assert_ne!(ems1.bytes(), ems_sha384.bytes());
     }
 
     /// `finished_verify_data` is exactly 12 bytes and depends on its inputs.

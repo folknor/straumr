@@ -87,11 +87,6 @@ impl AlpnList {
         Ok(Self(protocols.into()))
     }
 
-    #[cfg(test)]
-    pub(crate) fn of(protocols: &[&[u8]]) -> Self {
-        Self::new(protocols.iter().map(|name| name.to_vec()).collect()).unwrap()
-    }
-
     pub(crate) fn as_slice(&self) -> &[Vec<u8>] {
         &self.0
     }
@@ -180,10 +175,6 @@ impl AlpnOffer {
     pub(crate) fn extension(&self) -> Option<super::codec::RawExtension> {
         self.encoded.as_deref().cloned()
     }
-    #[cfg(test)]
-    pub(crate) fn of(names: &[&[u8]]) -> Self {
-        Self::new(names.iter().map(|n| n.to_vec()).collect()).unwrap()
-    }
 }
 
 /// What a client was asked to be, but for whom it trusts.
@@ -270,13 +261,6 @@ pub(crate) struct ServerSettings {
     pub(crate) common: Common,
     pub(crate) identity: ServerIdentity,
     pub(crate) client_auth: Option<ClientAuth>,
-    /// What a TLS 1.3 server staples on each certificate of its chain besides
-    /// that, for tests of clients: this server staples on the leaf alone.
-    #[cfg(test)]
-    pub(crate) chain_ocsp_responses: Vec<Option<Vec<u8>>>,
-    /// Staples whatever it was given, for tests of clients.
-    #[cfg(test)]
-    unchecked_staples: bool,
 }
 
 impl ServerSettings {
@@ -299,10 +283,6 @@ impl ServerSettings {
     /// Whether each can be read by itself, and fits a message at all, was settled when the
     /// identity was given it.
     fn check_staples(&self, versions: Versions) -> Result<(), ConfigError> {
-        #[cfg(test)]
-        if self.unchecked_staples {
-            return Ok(());
-        }
         let (ocsp, crl) = (self.identity.ocsp_response(), self.identity.crl());
         match versions {
             // The response has a message of its own, and the CRL is not sent.
@@ -388,10 +368,6 @@ impl core::fmt::Debug for ServerConfig {
             common,
             identity,
             client_auth,
-            #[cfg(test)]
-                chain_ocsp_responses: _,
-            #[cfg(test)]
-                unchecked_staples: _,
         } = self.settings.as_ref();
         f.debug_struct("ServerConfig")
             .field("common", common)
@@ -619,10 +595,6 @@ impl ServerConfig {
                 common: Common::default(),
                 identity: identity.into(),
                 client_auth: None,
-                #[cfg(test)]
-                chain_ocsp_responses: Vec::new(),
-                #[cfg(test)]
-                unchecked_staples: false,
             },
             alpn_protocols: Vec::new(),
         }
@@ -715,7 +687,7 @@ pub struct ServerConfigBuilder {
 
 /// The settings of [`Common`] for a builder.
 macro_rules! common_settings {
-    ($builder:ident $(<$trust:ident,$peer:ident>)?, $policy:ident) => {
+    ($builder:ident $(<$trust:ident,$peer:ident>)?) => {
         impl $(<$trust,$peer>)? $builder $(<$trust,$peer>)? {
             /// Where the date comes from, for whoever needs one: the clock certificates are
             /// checked by, unless the trust fixes another time for that. A platform verifier
@@ -761,19 +733,12 @@ macro_rules! common_settings {
                 self.settings.common.key_log = Some(sink);
                 self
             }
-
-            /// Another policy, to start from what a test's helper made.
-            #[cfg(test)]
-            pub(crate) fn policy(mut self, change: impl FnOnce($policy) -> $policy) -> Self {
-                self.settings.policy = change(self.settings.policy);
-                self
-            }
         }
     };
 }
 
-common_settings!(ClientConfigBuilder<T,P>, ClientPolicy);
-common_settings!(ServerConfigBuilder, ServerPolicy);
+common_settings!(ClientConfigBuilder<T,P>);
+common_settings!(ServerConfigBuilder);
 
 impl<T, P> ClientConfigBuilder<T, P> {
     /// Decide about servers as `trust` says, in place of an earlier one as a whole, with the
@@ -863,12 +828,6 @@ impl core::ops::Deref for ClientTarget {
         &self.config
     }
 }
-#[cfg(test)]
-impl core::ops::DerefMut for ClientTarget {
-    fn deref_mut(&mut self) -> &mut ClientConfig {
-        &mut self.config
-    }
-}
 impl core::fmt::Debug for ClientTarget {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("ClientTarget")
@@ -955,13 +914,6 @@ impl ClientConfig {
 }
 
 impl ServerConfigBuilder {
-    /// A deliberately malformed peer for tests of the receiving client.
-    #[cfg(test)]
-    pub(crate) fn with_unchecked_crl(mut self, crl: Option<Vec<u8>>) -> Self {
-        self.settings.unchecked_staples = true;
-        self.settings.identity.staple_unchecked(crl);
-        self
-    }
     /// Be `identity` instead, with what that staples and nothing of what the one before did.
     ///
     /// The policy as it was given decides anew what the server can do: after an RSA
@@ -989,16 +941,6 @@ impl ServerConfigBuilder {
     /// Stops requesting client certificates, and drops all that they were to be judged by.
     pub fn without_client_auth(mut self) -> Self {
         self.settings.client_auth = None;
-        self
-    }
-
-    /// Changes what is stapled.
-    #[cfg(test)]
-    pub(crate) fn staple(
-        mut self,
-        change: impl FnOnce(ServerIdentity) -> Result<ServerIdentity, ConfigError>,
-    ) -> Self {
-        self.settings.identity = change(self.settings.identity).unwrap();
         self
     }
 

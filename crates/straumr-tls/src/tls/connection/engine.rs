@@ -138,10 +138,6 @@ pub(super) trait Observed: Send {
 /// One TLS engine as the facade sees it. Methods with a default are those
 /// only some versions or roles have; the default is what the others answer.
 pub(super) trait SessionEngine: Observed {
-    /// Takes wire bytes from the peer and processes every complete record.
-    /// Return the successor even on failure. Only it owns the authenticated
-    /// input and the output queued while processing this chunk.
-    fn feed(self: Box<Self>, wire: &[u8]) -> (Box<dyn SessionEngine>, Result<(), Error>);
     fn send(&mut self, app: &[u8]) -> Result<(), Error>;
     /// Only a client past version selection can go back into a client pool.
     #[cfg(feature = "ureq")]
@@ -167,20 +163,6 @@ pub(super) trait SessionEngine: Observed {
     }
     fn request_key_update(&mut self) -> Result<(), Error> {
         Err(Error::InappropriateState)
-    }
-    /// Asks for an update whether or not an earlier request was answered.
-    #[cfg(test)]
-    fn insist_on_key_update(&mut self) -> Result<(), Error> {
-        Err(Error::InappropriateState)
-    }
-    #[cfg(test)]
-    fn send_early(&mut self, _: &[u8]) -> Result<(), Error> {
-        Err(Error::InappropriateState)
-    }
-    /// Whether a TLS 1.3 client could still derive application secrets again.
-    #[cfg(test)]
-    fn holds_key_schedule(&self) -> bool {
-        false
     }
 }
 
@@ -255,11 +237,6 @@ impl<S: Side> SessionEngine for Engine<S>
 where
     Self: Send + 'static,
 {
-    fn feed(mut self: Box<Self>, wire: &[u8]) -> (Box<dyn SessionEngine>, Result<(), Error>) {
-        self.read_tls(wire);
-        let result = self.process_new_packets();
-        (self, result)
-    }
     fn send(&mut self, app: &[u8]) -> Result<(), Error> {
         self.send_application_data(app)
     }
@@ -287,18 +264,6 @@ where
     }
     fn request_key_update(&mut self) -> Result<(), Error> {
         Engine::request_key_update(self)
-    }
-    #[cfg(test)]
-    fn insist_on_key_update(&mut self) -> Result<(), Error> {
-        self.records_mut().insist_on_key_update()
-    }
-    #[cfg(test)]
-    fn send_early(&mut self, data: &[u8]) -> Result<(), Error> {
-        self.records_mut().send_early(data)
-    }
-    #[cfg(test)]
-    fn holds_key_schedule(&self) -> bool {
-        Engine::holds_key_schedule(self)
     }
 }
 
@@ -337,17 +302,6 @@ impl Observed for Start {
 }
 
 impl SessionEngine for Start {
-    fn feed(mut self: Box<Self>, wire: &[u8]) -> (Box<dyn SessionEngine>, Result<(), Error>) {
-        let engine: Box<dyn SessionEngine> = match self.advance(wire) {
-            Err(e) => return (self, Err(e)),
-            Ok(None) => return (self, Ok(())),
-            Ok(Some(Started::Client13(engine))) => engine,
-            Ok(Some(Started::Client12(engine))) => engine,
-            Ok(Some(Started::Server13(engine))) => engine,
-            Ok(Some(Started::Server12(engine))) => engine,
-        };
-        engine.feed(&[])
-    }
     fn send(&mut self, _: &[u8]) -> Result<(), Error> {
         Err(Error::InappropriateState)
     }
@@ -368,4 +322,57 @@ impl SessionEngine for Start {
             ExporterFault::Ended
         }))
     }
+}
+
+/// What a connection runs in: the opening, until the hello of the peer has selected an engine.
+pub(super) enum Running {
+    Opening(Box<Start>),
+    Selected(Started),
+}
+
+impl Running {
+    pub(super) fn get(&self) -> &dyn SessionEngine {
+        match self {
+            Self::Opening(start) => start.as_ref(),
+            Self::Selected(Started::Client13(engine)) => engine.as_ref(),
+            Self::Selected(Started::Client12(engine)) => engine.as_ref(),
+            Self::Selected(Started::Server13(engine)) => engine.as_ref(),
+            Self::Selected(Started::Server12(engine)) => engine.as_ref(),
+        }
+    }
+
+    pub(super) fn get_mut(&mut self) -> &mut dyn SessionEngine {
+        match self {
+            Self::Opening(start) => start.as_mut(),
+            Self::Selected(Started::Client13(engine)) => engine.as_mut(),
+            Self::Selected(Started::Client12(engine)) => engine.as_mut(),
+            Self::Selected(Started::Server13(engine)) => engine.as_mut(),
+            Self::Selected(Started::Server12(engine)) => engine.as_mut(),
+        }
+    }
+
+    /// Takes wire bytes from the peer and processes every complete record.
+    /// Return the successor even on failure. Only it owns the authenticated
+    /// input and the output queued while processing this chunk.
+    pub(super) fn feed(self, wire: &[u8]) -> (Self, Result<(), Error>) {
+        let (mut started, wire) = match self {
+            Self::Opening(mut start) => match start.advance(wire) {
+                Ok(Some(started)) => (started, &[][..]),
+                waits => return (Self::Opening(start), waits.map(drop)),
+            },
+            Self::Selected(started) => (started, wire),
+        };
+        let result = match &mut started {
+            Started::Client13(engine) => read(engine, wire),
+            Started::Client12(engine) => read(engine, wire),
+            Started::Server13(engine) => read(engine, wire),
+            Started::Server12(engine) => read(engine, wire),
+        };
+        (Self::Selected(started), result)
+    }
+}
+
+fn read<S: Side>(engine: &mut Engine<S>, wire: &[u8]) -> Result<(), Error> {
+    engine.read_tls(wire);
+    engine.process_new_packets()
 }

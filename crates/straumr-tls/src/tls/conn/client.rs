@@ -26,49 +26,16 @@ use crate::tls::crypto::{
     ExporterSecret, KeySchedule, Suite13, TrafficSecret, Transcript, certificate_verify_content,
 };
 use crate::tls::opts::{ClientCommon, EngineIdentity};
-#[cfg(test)]
-use crate::tls::{CertChain, FormRule, HandshakeField as Field};
 use crate::tls::{
     Error, ExtensionRule, HandshakeMessage as Message, InternalFault, ProtocolFault as Fault,
     ProtocolVersion, ReferenceName, RetryRequest, VersionFault, Versions,
 };
-#[cfg(test)]
-use crate::tls::{RootCertStore, crypto::default_suites};
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use straumr_crypto::rng::CryptoRng;
 
 use super::CompiledClient;
-#[cfg(test)]
-impl CompiledClient {
-    #[cfg(test)]
-    pub fn trusting(roots: RootCertStore) -> Self {
-        let common = ClientCommon {
-            trust: crate::tls::Trust::over(roots),
-            ..Default::default()
-        };
-        let plan = Offer::of_defaults(&common, Versions::Tls13);
-        Self::new(Arc::new(common), Arc::new(plan))
-    }
-
-    /// The same with TLS 1.2 beside it.
-    #[cfg(test)]
-    pub(crate) fn spanning(mut self) -> Self {
-        self.plan = Arc::new(Offer::of_defaults(&self.common, Versions::Both));
-        self
-    }
-    pub(crate) fn new(common: Arc<ClientCommon>, plan: Arc<Offer>) -> Self {
-        CompiledClient {
-            common,
-            plan,
-            #[cfg(test)]
-            test_wire_record_limit: None,
-            test_signature_algorithms: None,
-        }
-    }
-}
-
 /// A TLS 1.3 client connection.
 pub(crate) type ClientConnection = Engine<Client13>;
 
@@ -76,9 +43,6 @@ pub(crate) type ClientConnection = Engine<Client13>;
 pub(crate) struct Client13 {
     pub(super) common: Arc<ClientCommon>,
     pub(super) server_name: Option<ReferenceName>,
-    /// The body of the `CertificateRequest`, of which only one list is of use here.
-    #[cfg(test)]
-    pub(super) certificate_request: Vec<u8>,
 }
 
 /// The client handshake progress, by what is due.
@@ -94,28 +58,6 @@ pub(crate) enum ClientState {
     Signature(Box<UnsignedFlight>),
 }
 
-impl ClientState {
-    #[cfg(test)]
-    pub(super) fn client_handshake_secret(&self) -> Option<&TrafficSecret> {
-        match self {
-            // Our Finished still needs this while the signer is working.
-            Self::Signature(flight) => Some(&flight.tail.handshake),
-            _ => self.keyed().map(|keyed| keyed.client.as_ref()),
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn keyed(&self) -> Option<&Keyed> {
-        match self {
-            Self::ServerHello(_) | Self::Signature(_) => None,
-            Self::EncryptedExtensions(keyed)
-            | Self::Certificate(keyed, _)
-            | Self::CertificateVerify(keyed, ..)
-            | Self::Finished(keyed, ..) => Some(keyed),
-        }
-    }
-}
-
 /// Our hello is out.
 pub(crate) struct Offered {
     prepared_signer: Option<PreparedSigner>,
@@ -126,11 +68,7 @@ pub(crate) struct Offered {
 
 /// Which hello the server has to answer.
 pub(super) enum Round {
-    First(
-        Transcript<()>,
-        ClientExchange,
-        super::opening::First<ServerHello>,
-    ),
+    First(Transcript<()>, ClientExchange, Box<ServerHello>),
     /// RFC 8446 section 4.1.4 pins the suite even on a cookie-only retry.
     Retried(Transcript, Suite13, Shares, RetryRequest),
 }
@@ -192,90 +130,13 @@ pub(crate) struct UnsignedFlight {
     tail: Tail,
 }
 
-#[cfg(test)]
-use crate::tls::codec::{CipherSuite, GroupCode, hs_type};
-#[cfg(test)]
-use crate::tls::crypto::lookup_suite;
 impl ClientConnection {
-    /// Starts a client handshake to `server_name`, emitting the `ClientHello`.
+    /// Makes the first hello for `server_name`.
     /// Reserve entropy for every group in the offer, including possible retries.
-    #[cfg(test)]
-    pub fn new<R: CryptoRng>(
-        config: CompiledClient,
-        server_name: Option<ReferenceName>,
-        rng: &mut R,
-    ) -> Result<Self, Error> {
-        Self::new_with_offer_inner(
-            config,
-            server_name,
-            rng,
-            #[cfg(test)]
-            None,
-        )
-    }
-
-    /// Offers `groups` and shares a key for each.
-    #[cfg(test)]
-    pub(crate) fn new_with_offer<R: CryptoRng>(
-        config: CompiledClient,
-        server_name: Option<ReferenceName>,
-        rng: &mut R,
-        suites: &[CipherSuite],
-        groups: &[GroupCode],
-    ) -> Self {
-        Self::new_with_offer_partial_shares(config, server_name, rng, suites, groups, groups)
-    }
-
-    /// Like [`new_with_offer`](Self::new_with_offer) but only includes `key_share` entries for
-    /// the groups listed in `share_groups` (a subset of `groups`). Lets a test
-    /// drive a deployment where the client advertises more groups in
-    /// `supported_groups` than it ships shares for - the configuration HRR
-    /// exists to fix.
-    #[cfg(test)]
-    pub(crate) fn new_with_offer_partial_shares<R: CryptoRng>(
-        config: CompiledClient,
-        server_name: Option<ReferenceName>,
-        rng: &mut R,
-        suites: &[CipherSuite],
-        groups: &[GroupCode],
-        share_groups: &[GroupCode],
-    ) -> Self {
-        let mut config = config;
-        let plan = Arc::make_mut(&mut config.plan);
-        plan.groups = super::fixture_groups(groups);
-        plan.first_shares = super::fixture_groups(share_groups);
-        plan.cipher_suites = suites
-            .iter()
-            .filter_map(|s| crate::tls::SupportedCipherSuite::from_codepoint(s.codepoint()))
-            .collect();
-        // Test peers can include signalling values such as TLS_FALLBACK_SCSV.
-        Self::new_with_offer_inner(config, server_name, rng, Some(suites.to_vec()))
-            .expect("could not build ClientHello")
-    }
-
-    #[cfg(test)]
-    fn new_with_offer_inner<R: CryptoRng>(
-        config: CompiledClient,
-        server_name: Option<ReferenceName>,
-        rng: &mut R,
-        wire_suites: Option<Vec<CipherSuite>>,
-    ) -> Result<Self, Error> {
-        let plan = Arc::clone(&config.plan);
-        let (side, first, hello) = Self::prepare(config, server_name, rng, wire_suites)?;
-        let mut io = super::records::RecordBuffers::default();
-        io.output
-            .plain(crate::tls::ContentType::Handshake, &hello)?;
-        Ok(
-            Self::opened(side, first, plan, super::opening::First::Fixture, io)
-                .before_hello(Role::Client, crate::tls::Versions::Tls13),
-        )
-    }
-
     pub(super) fn prepare<R: CryptoRng>(
         config: CompiledClient,
         server_name: Option<ReferenceName>,
         rng: &mut R,
-        #[cfg(test)] wire_suites: Option<Vec<CipherSuite>>,
     ) -> Result<(Client13, super::opening::Flight<ClientExchange>, Vec<u8>), Error> {
         let exchange = ClientExchange::new(&config.plan.groups, &config.plan.first_shares, rng)?;
         let mut random = ClientRandom([0; 32]);
@@ -284,8 +145,6 @@ impl ClientConnection {
 
         let (hello, offer) = Proposal {
             suites: config.plan.cipher_suites.clone(),
-            #[cfg(test)]
-            wire_suites,
             groups: config.plan.groups.clone(),
             schemes: config.plan.signature_schemes.clone(),
             advice: &config.plan.advice,
@@ -294,16 +153,12 @@ impl ClientConnection {
             mode: Mode::Modern {
                 versions: config.plan.versions,
                 shares: exchange.extension(),
-                #[cfg(test)]
-                limit: config.test_wire_record_limit,
             },
         }
         .encode(random)?;
         let side = Client13 {
             common: config.common,
             server_name,
-            #[cfg(test)]
-            certificate_request: Vec::new(),
         };
         let mut transcript = Transcript::new();
         transcript.update(&hello);
@@ -323,7 +178,7 @@ impl ClientConnection {
         side: Client13,
         first: super::opening::Flight<ClientExchange>,
         plan: Arc<Offer>,
-        reply: super::opening::First<ServerHello>,
+        reply: Box<ServerHello>,
         io: super::records::RecordBuffers,
     ) -> Self {
         let offered = Offered {
@@ -405,11 +260,6 @@ impl Side for Client13 {
         }
     }
 
-    #[cfg(test)]
-    fn holds_key_schedule(state: &ClientState) -> bool {
-        state.keyed().is_some()
-    }
-
     /// If it is by the key of our leaf, the
     /// certificate, the signature and the rest of the flight go out.
     fn on_signature(cx: &mut Cx<'_, Self>, state: ClientState, signature: &[u8]) -> Step<Self> {
@@ -448,11 +298,8 @@ fn on_server_hello(
     let retried = matches!(round, Round::Retried(..));
     let (sh, suite, mut transcript, shares) = match round {
         Round::First(transcript, exchange, first) => {
-            let sh = first.get(message, |body| {
-                let sh = ServerHello::decode(body)?;
-                server_version(&sh, Versions::Tls13, false)?;
-                Ok(sh)
-            })?;
+            // The opening has read it, and its version.
+            let sh = *first;
             if sh.random == crate::tls::codec::HRR_RANDOM {
                 cx.records
                     .require_handshake_boundary(Message::HelloRetryRequest)?;
@@ -644,10 +491,6 @@ fn on_certificate(
             let scheme = own.negotiate(ProtocolVersion::TLSv1_3, &request.signature_algorithms)?;
             Some(CertificateAnswer::Under(scheme))
         });
-        #[cfg(test)]
-        cx.side
-            .certificate_request
-            .extend_from_slice(message.body());
         keyed.transcript.update(message.raw());
         let answer = answer.unwrap_or(CertificateAnswer::Without);
         return Ok(Progress::Continue(ClientState::Certificate(keyed, answer)));

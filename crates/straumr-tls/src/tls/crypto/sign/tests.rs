@@ -1,7 +1,10 @@
 use super::*;
 use crate::test_dates::validity;
 use crate::x509::Certificate;
+use crate::x509::Error as X509Error;
+use straumr_crypto::ec::CurveId;
 use straumr_crypto::hash::{Digest, HashId, Sha256, Sha384};
+use straumr_crypto::rsa::RsaPrivateKey;
 use straumr_test_support::from_hex_vec;
 
 const TLS12: ProtocolVersion = ProtocolVersion::TLSv1_2;
@@ -72,7 +75,7 @@ fn a_wrong_rsa_signature_is_not_handed_out() {
 }
 
 /// Every in-process `SigningKey` type round-trips through
-/// `SigningKey::sign` -> `verify_signature`: the scheme the
+/// `SigningKey::sign` -> `verify_signature_under`: the scheme the
 /// signer reports resolves in the registry, is permitted by the default
 /// `modern()` policy, and its `verify` accepts the signature over the
 /// SPKI re-encoded from the matching `AnyPublicKey`. This pins the
@@ -99,11 +102,11 @@ fn every_server_key_type_round_trips_certificate_verify() {
         let key = AnyPublicKey::Ecdsa(p384.public_key());
         let policy = SignaturePolicy::modern();
         assert!(
-            verify_signature(
+            verify_signature_under(
                 TLS12,
                 SIGNED,
                 SignatureScheme::ECDSA_SECP256R1_SHA256,
-                ProofKey::Fixture(&key),
+                &key,
                 msg,
                 straumr_crypto::signature::Signature(&sig),
                 &policy
@@ -111,11 +114,11 @@ fn every_server_key_type_round_trips_certificate_verify() {
             .is_ok()
         );
         assert!(matches!(
-            verify_signature(
+            verify_signature_under(
                 TLS13,
                 SIGNED,
                 SignatureScheme::ECDSA_SECP256R1_SHA256,
-                ProofKey::Fixture(&key),
+                &key,
                 msg,
                 straumr_crypto::signature::Signature(&sig),
                 &policy
@@ -126,11 +129,11 @@ fn every_server_key_type_round_trips_certificate_verify() {
         // does not verify as (sha256, ecdsa).
         let sig384 = p384.sign::<Sha384>(msg).unwrap().to_der();
         assert!(
-            verify_signature(
+            verify_signature_under(
                 TLS12,
                 SIGNED,
                 SignatureScheme::ECDSA_SECP256R1_SHA256,
-                ProofKey::Fixture(&key),
+                &key,
                 msg,
                 straumr_crypto::signature::Signature(&sig384),
                 &policy
@@ -202,11 +205,11 @@ fn every_server_key_type_round_trips_certificate_verify() {
             policy.permits_name(Use::Proof, algo, pk),
             "the policy must permit {algo}"
         );
-        verify_signature(
+        verify_signature_under(
             TLS13,
             SIGNED,
             scheme,
-            ProofKey::Fixture(pk),
+            pk,
             &content,
             straumr_crypto::signature::Signature(&sig),
             &policy,
@@ -215,11 +218,11 @@ fn every_server_key_type_round_trips_certificate_verify() {
         // Wrong content: a bad signature, never a decode/misbehaviour error.
         let other = certificate_verify_content(Role::Client, &TranscriptHash::from([0x5a; 32]));
         assert!(matches!(
-            verify_signature(
+            verify_signature_under(
                 TLS13,
                 SIGNED,
                 scheme,
-                ProofKey::Fixture(pk),
+                pk,
                 &other,
                 straumr_crypto::signature::Signature(&sig),
                 &policy
@@ -238,11 +241,11 @@ fn every_server_key_type_round_trips_certificate_verify() {
             );
             if other_scheme != want_scheme && !(unrestricted_pss && is_pss_pss) {
                 assert!(
-                    verify_signature(
+                    verify_signature_under(
                         TLS13,
                         SIGNED,
                         scheme,
-                        ProofKey::Fixture(other_pk),
+                        other_pk,
                         &content,
                         straumr_crypto::signature::Signature(&sig),
                         &policy
@@ -308,42 +311,42 @@ fn rsa_pss_scheme_families_are_tied_to_the_spki_form() {
         }
         // One PSS signature serves both code points; the key form decides.
         let sig = sign_in_tls12(&rsa, rsae, &content, &mut rng).unwrap();
-        verify_signature(
+        verify_signature_under(
             TLS13,
             SIGNED,
             rsae,
-            ProofKey::Fixture(&rsae_key),
+            &rsae_key,
             &content,
             straumr_crypto::signature::Signature(&sig),
             &policy,
         )
         .unwrap();
-        verify_signature(
+        verify_signature_under(
             TLS13,
             SIGNED,
             pss,
-            ProofKey::Fixture(&pss_any),
+            &pss_any,
             &content,
             straumr_crypto::signature::Signature(&sig),
             &policy,
         )
         .unwrap();
-        verify_signature(
+        verify_signature_under(
             TLS13,
             SIGNED,
             pss,
-            ProofKey::Fixture(&pss_for(hash)),
+            &pss_for(hash),
             &content,
             straumr_crypto::signature::Signature(&sig),
             &policy,
         )
         .unwrap();
         assert!(matches!(
-            verify_signature(
+            verify_signature_under(
                 TLS13,
                 SIGNED,
                 rsae,
-                ProofKey::Fixture(&pss_any),
+                &pss_any,
                 &content,
                 straumr_crypto::signature::Signature(&sig),
                 &policy
@@ -351,11 +354,11 @@ fn rsa_pss_scheme_families_are_tied_to_the_spki_form() {
             Err(Error::Protocol(ProtocolFault::SchemeKey(SIGNED)))
         ));
         assert!(matches!(
-            verify_signature(
+            verify_signature_under(
                 TLS13,
                 SIGNED,
                 rsae,
-                ProofKey::Fixture(&pss_for(hash)),
+                &pss_for(hash),
                 &content,
                 straumr_crypto::signature::Signature(&sig),
                 &policy
@@ -363,11 +366,11 @@ fn rsa_pss_scheme_families_are_tied_to_the_spki_form() {
             Err(Error::Protocol(ProtocolFault::SchemeKey(SIGNED)))
         ));
         assert!(matches!(
-            verify_signature(
+            verify_signature_under(
                 TLS13,
                 SIGNED,
                 pss,
-                ProofKey::Fixture(&rsae_key),
+                &rsae_key,
                 &content,
                 straumr_crypto::signature::Signature(&sig),
                 &policy
@@ -381,11 +384,11 @@ fn rsa_pss_scheme_families_are_tied_to_the_spki_form() {
             HashId::Sha256
         };
         assert!(matches!(
-            verify_signature(
+            verify_signature_under(
                 TLS13,
                 SIGNED,
                 pss,
-                ProofKey::Fixture(&pss_for(other)),
+                &pss_for(other),
                 &content,
                 straumr_crypto::signature::Signature(&sig),
                 &policy
@@ -418,21 +421,21 @@ fn rsa_pss_scheme_families_are_tied_to_the_spki_form() {
             ),
             Err(Error::Internal(InternalFault::SigningMode))
         );
-        verify_signature(
+        verify_signature_under(
             TLS13,
             SIGNED,
             pss,
-            ProofKey::Fixture(&pss_any),
+            &pss_any,
             &content,
             straumr_crypto::signature::Signature(&d1),
             &policy,
         )
         .unwrap();
-        verify_signature(
+        verify_signature_under(
             TLS13,
             SIGNED,
             rsae,
-            ProofKey::Fixture(&rsae_key),
+            &rsae_key,
             &content,
             straumr_crypto::signature::Signature(&d1),
             &policy,
@@ -622,11 +625,11 @@ fn rfc8448_certificate_verify() {
     // RFC 8448 uses an RSA-1024 server key; the modern default policy
     // floors RSA at 2048. Loosen for this single legacy fixture.
     let policy = SignaturePolicy::modern().with_min_rsa_bits(1024);
-    verify_signature(
+    verify_signature_under(
         TLS13,
         SIGNED,
         scheme,
-        ProofKey::Fixture(&key),
+        &key,
         &content,
         straumr_crypto::signature::Signature(sig),
         &policy,
@@ -637,11 +640,11 @@ fn rfc8448_certificate_verify() {
     let mut bad = content.clone();
     *bad.last_mut().unwrap() ^= 0x01;
     assert!(matches!(
-        verify_signature(
+        verify_signature_under(
             TLS13,
             SIGNED,
             scheme,
-            ProofKey::Fixture(&key),
+            &key,
             &bad,
             straumr_crypto::signature::Signature(sig),
             &policy
@@ -653,11 +656,11 @@ fn rfc8448_certificate_verify() {
 
     // Wrong scheme for an RSA key (ECDSA) is a misbehavior, not a bad sig.
     assert!(matches!(
-        verify_signature(
+        verify_signature_under(
             TLS13,
             SIGNED,
             SignatureScheme::ECDSA_SECP256R1_SHA256,
-            ProofKey::Fixture(&key),
+            &key,
             &content,
             straumr_crypto::signature::Signature(sig),
             &policy,
@@ -763,11 +766,11 @@ fn tls12_rsa_scheme_prefers_pss_then_pkcs1() {
         SignatureScheme::RSA_PSS_RSAE_SHA256,
     ] {
         let sig = sign_in_tls12(&rsa, scheme, msg, &mut rng).unwrap();
-        verify_signature(
+        verify_signature_under(
             TLS12,
             SIGNED,
             scheme,
-            ProofKey::Fixture(&key),
+            &key,
             msg,
             straumr_crypto::signature::Signature(&sig),
             &policy,
@@ -782,11 +785,11 @@ fn tls12_rsa_scheme_prefers_pss_then_pkcs1() {
         )
         .unwrap()
         .unwrap();
-        verify_signature(
+        verify_signature_under(
             TLS12,
             SIGNED,
             scheme,
-            ProofKey::Fixture(&key),
+            &key,
             msg,
             straumr_crypto::signature::Signature(&det),
             &policy,
@@ -800,11 +803,11 @@ fn tls12_rsa_scheme_prefers_pss_then_pkcs1() {
     // policy refuses it; one that admits it accepts the signature.
     let sig = sign_in_tls12(&rsa, SignatureScheme::RSA_PKCS1_SHA512, msg, &mut rng).unwrap();
     assert!(matches!(
-        verify_signature(
+        verify_signature_under(
             TLS12,
             SIGNED,
             SignatureScheme::RSA_PKCS1_SHA512,
-            ProofKey::Fixture(&key),
+            &key,
             msg,
             straumr_crypto::signature::Signature(&sig),
             &policy
@@ -816,11 +819,11 @@ fn tls12_rsa_scheme_prefers_pss_then_pkcs1() {
     ));
     let with512 =
         SignaturePolicy::empty().permit(crate::signature_registry::AlgorithmId::Pkcs1Sha512);
-    verify_signature(
+    verify_signature_under(
         TLS12,
         SIGNED,
         SignatureScheme::RSA_PKCS1_SHA512,
-        ProofKey::Fixture(&key),
+        &key,
         msg,
         straumr_crypto::signature::Signature(&sig),
         &with512,
@@ -830,11 +833,11 @@ fn tls12_rsa_scheme_prefers_pss_then_pkcs1() {
     // the reverse) does not verify.
     let pkcs1 = sign_in_tls12(&rsa, SignatureScheme::RSA_PKCS1_SHA256, msg, &mut rng).unwrap();
     assert!(
-        verify_signature(
+        verify_signature_under(
             TLS12,
             SIGNED,
             SignatureScheme::RSA_PSS_RSAE_SHA256,
-            ProofKey::Fixture(&key),
+            &key,
             msg,
             straumr_crypto::signature::Signature(&pkcs1),
             &policy
@@ -870,11 +873,11 @@ fn verifiers_refuse_by_cause() {
 
     for (what, version) in [("1.2", TLS12), ("1.3", TLS13)] {
         let verify = |scheme, key: &AnyPublicKey, message: &[u8], signature: &[u8], policy: &_| {
-            verify_signature(
+            verify_signature_under(
                 version,
                 SIGNED,
                 scheme,
-                ProofKey::Fixture(key),
+                key,
                 message,
                 straumr_crypto::signature::Signature(signature),
                 policy,
@@ -990,11 +993,11 @@ fn tls12_signs_with_the_peers_hash_while_tls13_binds_the_curve() {
         assert_eq!(choose(TLS12, &[other, natural]), Some(natural));
         assert_eq!(choose(TLS12, &[other]), Some(other));
         let sig = key.sign(TLS12, other, msg, Some(&mut rng)).unwrap();
-        verify_signature(
+        verify_signature_under(
             TLS12,
             SIGNED,
             other,
-            ProofKey::Fixture(&public),
+            &public,
             msg,
             straumr_crypto::signature::Signature(&sig),
             &policy,

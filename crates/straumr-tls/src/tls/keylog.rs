@@ -259,10 +259,8 @@ fn write_line(
 }
 
 #[cfg(test)]
-impl<W> core::ops::Deref for Output<W> {
-    type Target = W;
-
-    fn deref(&self) -> &W {
+impl<W> Output<W> {
+    pub(crate) fn sink(&self) -> &W {
         self.sink.as_ref().unwrap()
     }
 }
@@ -302,10 +300,11 @@ impl<W: std::io::Write + Send> WriterKeyLog<W> {
             }),
         }
     }
+}
 
-    /// Test-only access to the inner writer. Used by loopback tests to
-    /// inspect captured key material.
-    #[cfg(test)]
+#[cfg(test)]
+impl<W: std::io::Write + Send> WriterKeyLog<W> {
+    /// The inner writer, to look at the key material that it was given.
     pub(crate) fn writer_lock_for_test(&self) -> std::sync::MutexGuard<'_, Output<W>> {
         self.writer.lock()
     }
@@ -573,7 +572,7 @@ mod tests {
             },
         );
         let out = sink.writer_lock_for_test();
-        let mut lines = core::str::from_utf8(&out).unwrap().lines();
+        let mut lines = core::str::from_utf8(out.sink()).unwrap().lines();
         for (label, value) in [
             ("CLIENT_HANDSHAKE_TRAFFIC_SECRET", "01"),
             ("SERVER_HANDSHAKE_TRAFFIC_SECRET", "02"),
@@ -697,7 +696,7 @@ mod tests {
         let output = sink.writer_lock_for_test();
         let line = keylog_line("CLIENT_RANDOM", &[3; 32], &[4; 48]);
         assert_eq!(
-            output.bytes.strip_prefix(b"CLIENT\n"),
+            output.sink().bytes.strip_prefix(b"CLIENT\n"),
             Some(line.as_bytes())
         );
         assert!(output.status.failure.is_none());
@@ -797,7 +796,7 @@ mod tests {
             log.status().failure,
             Some(KeyLogFailure::Write(std::io::ErrorKind::Interrupted))
         );
-        assert_eq!(log.writer_lock_for_test().0, 9);
+        assert_eq!(log.writer_lock_for_test().sink().0, 9);
     }
 
     #[test]
@@ -978,7 +977,7 @@ mod tests {
         // We cannot recover the `Vec<u8>` from the Mutex-wrapped sink
         // without consuming it; instead lock and inspect.
         let got = sink.writer_lock_for_test();
-        let line = core::str::from_utf8(&got).unwrap();
+        let line = core::str::from_utf8(got.sink()).unwrap();
         let expected_cr = "ab".repeat(32);
         let expected_secret = "cd".repeat(48);
         let expected = alloc::format!("CLIENT_RANDOM {expected_cr} {expected_secret}\n");

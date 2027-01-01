@@ -112,25 +112,13 @@ fn the_public_profile_is_what_a_configuration_offers_by_default() {
     assert_eq!(config.offer().cipher_suites, suites);
 }
 
-/// The hello that the engine of `plan` sends, read again.
-fn sent(plan: Offer) -> Numbers {
+/// The hello that a client of this policy sends, read again.
+fn sent(policy: ClientPolicy) -> Numbers {
     use crate::tls::HandshakeMessage;
     use crate::tls::codec::{ClientHello, ExtensionType as Ext, extension as ext};
-    use crate::tls::config::compile::CompiledClient;
-    use crate::tls::conn::{ClientConnection, ClientConnection12};
-    let common = alloc::sync::Arc::new(crate::tls::opts::ClientCommon::default());
-    let mut rng = crate::test_util::drbg(b"offer", b"n");
-    let record = if plan.versions == Versions::Tls12 {
-        let config = CompiledClient::new(common, plan.into());
-        ClientConnection12::new(config, None, &mut rng)
-            .unwrap()
-            .write_tls()
-    } else {
-        let config = CompiledClient::new(common, plan.into());
-        ClientConnection::new(config, None, &mut rng)
-            .unwrap()
-            .write_tls()
-    };
+    let config = crate::tls::ClientConfig::builder(policy, crate::tls::Trust::in_a_stranger());
+    let config = config.server_name("offer.example").build().unwrap();
+    let record = crate::tls::Connection::client(&config).unwrap().pop();
     let hello = ClientHello::decode(&record[9..]).unwrap();
     let find = |ty| ext::find(&hello.extensions, ty);
     let schemes = |ty| {
@@ -208,11 +196,7 @@ fn an_offer_is_what_the_hello_says() {
         ),
     ] {
         let offer = in_numbers(&policy.offer().unwrap());
-        assert_eq!(
-            sent(policy.resolve(None).unwrap().plan),
-            offer,
-            "{policy:?}"
-        );
+        assert_eq!(sent(policy.clone()), offer, "{policy:?}");
     }
 }
 

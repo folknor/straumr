@@ -139,7 +139,7 @@ fn a_leaf_that_says_ca_has_to_be_a_supplied_root() {
             .unwrap();
         let mut client = Connection::client(&client).unwrap();
         let mut server = Connection::server(&server);
-        let out = crate::tls::pair::run(&mut client, &mut server);
+        let out = crate::tls::connection::tests::pair::run(&mut client, &mut server);
         assert_eq!(out.client, expected, "{supplied} {name}");
     }
 }
@@ -207,8 +207,9 @@ fn a_fault_of_the_path_is_not_taken_for_a_self_signed_server() {
             .unwrap();
         let mut client = Connection::client(&client).unwrap();
         let mut server = Connection::server(&server);
-        let (out, events) =
-            straumr_test_support::observed(|| crate::tls::pair::run(&mut client, &mut server));
+        let (out, events) = straumr_test_support::observed(|| {
+            crate::tls::connection::tests::pair::run(&mut client, &mut server)
+        });
         assert_eq!(
             out.client,
             Err(Fault::positioned(reason, crate::tls::ChainIndex(0)).into())
@@ -238,7 +239,7 @@ fn system_trust_applies_the_rule_in_a_handshake() {
             ServerPolicy::public(),
             Identity::new(vec![der.clone()], SigningKey::Ecdsa(key.clone())).unwrap(),
         )
-        .policy(|p| p.between(version, version))
+        .policy(|p| p.versions(&[version]))
         .build()
         .unwrap();
         for (issuers, expected) in [
@@ -254,7 +255,7 @@ fn system_trust_applies_the_rule_in_a_handshake() {
             let replaced = ClientConfig::builder(policy, Trust::in_a_stranger());
             for client in [first, replaced.trust(trust.clone())] {
                 let client = client
-                    .policy(|p| p.between(version, version))
+                    .policy(|p| p.versions(&[version]))
                     .server_name("localhost")
                     .build()
                     .unwrap();
@@ -262,7 +263,7 @@ fn system_trust_applies_the_rule_in_a_handshake() {
                 let mut server = Connection::server(&server);
                 assert!(client.verifier_blocks());
                 let (out, events) = straumr_test_support::observed(|| {
-                    crate::tls::pair::run(&mut client, &mut server)
+                    crate::tls::connection::tests::pair::run(&mut client, &mut server)
                 });
                 assert_eq!(out.client, expected, "{version:?}");
                 // Whoever looks into it learns that the machine had no objection.
@@ -309,7 +310,8 @@ fn the_system_misses_a_time_as_the_built_in_check_does() {
                 .build()
                 .unwrap();
             let mut client = Connection::client(&client).unwrap();
-            crate::tls::pair::run(&mut client, &mut Connection::server(&server)).client
+            crate::tls::connection::tests::pair::run(&mut client, &mut Connection::server(&server))
+                .client
         };
         let system = || fixture(Fixture::Pin, [leaf.clone()]);
         for trust in [system(), Trust::roots(roots.clone()).unwrap()] {

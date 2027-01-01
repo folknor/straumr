@@ -9,7 +9,6 @@
 
 use crate::signature_registry::SignatureScheme;
 use crate::tls::SupportedCipherSuite;
-use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use straumr_base::entropy::EntropySource;
@@ -39,17 +38,9 @@ pub enum AlertOutcome {
 }
 
 mod engine;
-#[cfg(test)]
-mod fixtures;
-#[cfg(test)]
-pub(super) mod opening_tests;
-
 mod session;
 #[cfg(test)]
-mod signer_tests;
-#[cfg(test)]
-#[path = "../tests/mod.rs"]
-mod tests;
+pub(crate) mod tests;
 
 pub use engine::Negotiation;
 use engine::SessionEngine;
@@ -228,9 +219,9 @@ impl Connection {
     /// Randomness for the first hello can fail with [`Error::Entropy`].
     pub fn client(config: &super::ClientTarget) -> Result<Self, Error> {
         let engines = &config.engines;
-        let engine = Box::new(super::conn::Start::client(config)?);
+        let start = super::conn::Start::client(config)?;
         Ok(Connection {
-            session: Session::new(engine),
+            session: Session::new(start),
             broker: engines.broker(),
             signer_entropy: ConfigRng::new(&engines.common.rng),
             received: 0,
@@ -260,9 +251,8 @@ impl Connection {
     ) -> Self {
         let engines = &config.engines;
         let judge = engines.common.client_auth.as_ref();
-        let engine = Box::new(start);
         Connection {
-            session: Session::new(engine),
+            session: Session::new(start),
             broker: engines.broker.clone(),
             signer_entropy: ConfigRng::new(&engines.common.rng),
             received,
@@ -642,7 +632,7 @@ impl Connection {
             return Ok(());
         }
         self.session.advance(|mut engine, _| {
-            let result = engine.close_notify();
+            let result = engine.get_mut().close_notify();
             (engine, result)
         })
     }
@@ -829,20 +819,6 @@ impl Connection {
         self.session.write(|engine| engine.request_key_update())
     }
 
-    /// Test hook: a TLS 1.3 server that asks again and again, which
-    /// [`request_key_update`](Self::request_key_update) does not.
-    #[cfg(test)]
-    pub(crate) fn insist_on_key_update(&mut self) -> Result<(), Error> {
-        self.session.live_mut()?.insist_on_key_update()
-    }
-
-    /// Test hook: a TLS 1.3 server that sends a record of data behind its Finished,
-    /// without waiting for the client's as [`send`](Self::send) does.
-    #[cfg(test)]
-    pub(crate) fn send_early(&mut self, data: &[u8]) -> Result<(), Error> {
-        self.session.live_mut()?.send_early(data)
-    }
-
     /// Number of TLS 1.3 `KeyUpdate` messages received from the peer so
     /// far.
     pub fn peer_key_updates(&self) -> u64 {
@@ -890,9 +866,9 @@ impl Connection {
 /// Wire bytes into the engine, by the chunk: a large slice of the caller stays out of the
 /// buffers for records and version selection. An empty one still drives what is pending.
 fn feed_engine(
-    mut engine: Box<dyn SessionEngine>,
+    mut engine: engine::Running,
     wire_in: &[u8],
-) -> (Box<dyn SessionEngine>, Result<(), Error>) {
+) -> (engine::Running, Result<(), Error>) {
     let mut rest = wire_in;
     loop {
         let (chunk, tail) = rest.split_at(rest.len().min(super::limits::FEED_CHUNK));
@@ -904,7 +880,7 @@ fn feed_engine(
             // the flight for a hello in the same chunk. That leaves a gap
             // in the records, behind which nothing is sent any more.
             if matches!(e.disposition(), super::Disposition::Peer(_)) {
-                engine.write_into(&mut Vec::new());
+                engine.get_mut().write_into(&mut Vec::new());
             }
             return (engine, Err(e));
         }
@@ -945,6 +921,32 @@ impl StreamStop {
         Self {
             send: Self::answers(&error),
             error,
+        }
+    }
+}
+
+/// A TLS 1.3 peer that does what [`Connection`] does not, for tests of whoever drives the
+/// other end.
+#[cfg(test)]
+impl Connection {
+    /// Asks for a key update again and again, which
+    /// [`request_key_update`](Self::request_key_update) does not.
+    pub(crate) fn insist_on_key_update(&mut self) -> Result<(), Error> {
+        self.records13()?.insist_on_key_update()
+    }
+
+    /// Sends a record of data behind its Finished, without waiting for that of the client as
+    /// [`send`](Self::send) does.
+    pub(crate) fn send_early(&mut self, data: &[u8]) -> Result<(), Error> {
+        self.records13()?.send_early(data)
+    }
+
+    fn records13(&mut self) -> Result<&mut super::conn::ConnectionCore, Error> {
+        use super::conn::Started;
+        match self.session.selected()? {
+            Started::Client13(engine) => Ok(engine.records_mut()),
+            Started::Server13(engine) => Ok(engine.records_mut()),
+            Started::Client12(_) | Started::Server12(_) => Err(Error::InappropriateState),
         }
     }
 }

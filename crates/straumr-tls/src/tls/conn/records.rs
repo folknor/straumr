@@ -19,14 +19,6 @@ pub(crate) struct ReceiveBudget {
     quiet: u16,
 }
 
-#[test]
-fn handshake_fragment_resets_only_the_empty_run() {
-    let mut budget = ReceiveBudget::default();
-    budget.account(0, 0).unwrap();
-    budget.handshake_fragment();
-    assert_eq!((budget.empty, budget.quiet), (0, 1));
-}
-
 impl ReceiveBudget {
     // TLS 1.2 charges each assembled alert before acting on it. In the
     // opening and TLS 1.3 a terminal alert wins even at the quiet limit.
@@ -227,11 +219,6 @@ impl Output {
         }
         Ok(())
     }
-
-    #[cfg(test)]
-    pub(super) fn buffer(&mut self) -> &mut Vec<u8> {
-        &mut self.bytes
-    }
 }
 
 impl RecordBuffers {
@@ -259,11 +246,6 @@ impl RecordBuffers {
         self.hs_pending.clear();
     }
 
-    #[cfg(test)]
-    pub(super) fn write_tls(&mut self) -> Vec<u8> {
-        core::mem::take(&mut self.output.bytes)
-    }
-
     pub(crate) fn write_tls_into(&mut self, out: &mut Vec<u8>) -> usize {
         drain_into(&mut self.output.bytes, out)
     }
@@ -286,11 +268,6 @@ impl RecordBuffers {
             return Err(Error::OutputBufferFull);
         }
         Ok(())
-    }
-
-    #[cfg(test)]
-    pub(super) fn take_received(&mut self) -> Vec<u8> {
-        core::mem::take(&mut self.app_in).into_vec()
     }
 
     pub(super) fn take_received_into(&mut self, out: &mut Vec<u8>) -> usize {
@@ -420,11 +397,69 @@ impl HandshakeReassembly {
     }
 }
 
+/// What is queued, also to fill it, and what has come, each in a buffer of its own.
+#[cfg(test)]
+impl Output {
+    pub(super) fn buffer(&mut self) -> &mut Vec<u8> {
+        &mut self.bytes
+    }
+}
+#[cfg(test)]
+impl RecordBuffers {
+    pub(super) fn write_tls(&mut self) -> Vec<u8> {
+        core::mem::take(&mut self.output.bytes)
+    }
+    pub(super) fn take_received(&mut self) -> Vec<u8> {
+        core::mem::take(&mut self.app_in).into_vec()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::tls::TlsLimit;
     use crate::tls::codec::hs_type;
+
+    #[test]
+    fn handshake_fragment_resets_only_the_empty_run() {
+        let mut budget = ReceiveBudget::default();
+        budget.account(0, 0).unwrap();
+        budget.handshake_fragment();
+        assert_eq!((budget.empty, budget.quiet), (0, 1));
+    }
+
+    #[test]
+    fn receive_limits_and_progress() {
+        use crate::tls::TlsLimit as L;
+        use crate::tls::limits::{MAX_EMPTY_RECORDS, MAX_QUIET_MESSAGES};
+        let empty = u16::from(MAX_EMPTY_RECORDS.max());
+        let quiet = MAX_QUIET_MESSAGES.max();
+        assert_eq!((empty, quiet), (32, 1024));
+        let mut budget = ReceiveBudget::default();
+        for _ in 0..empty {
+            budget.account(0, 0).unwrap();
+        }
+        let over = |limit| Err(Error::Limit(limit));
+        assert_eq!(budget.account(0, 0), over(L::EmptyApplicationRecords));
+        budget.account(0, 1).unwrap();
+        for _ in 0..quiet {
+            budget.control().unwrap();
+        }
+        assert_eq!(budget.control(), over(L::QuietMessages));
+        // An empty record that is one too many for both is charged as a message first.
+        budget.account(0, 1).unwrap();
+        for _ in 0..quiet - empty {
+            budget.control().unwrap();
+        }
+        for _ in 0..empty {
+            budget.account(0, 0).unwrap();
+        }
+        assert_eq!(budget.account(0, 0), over(L::QuietMessages));
+        let limit = crate::tls::limits::MAX_PENDING_PLAINTEXT.max();
+        budget.account(limit - 1, 1).unwrap();
+        budget.account(limit, 0).unwrap();
+        assert_eq!(budget.account(limit, 1), over(L::UnreadPlaintext));
+    }
 
     #[test]
     fn compaction_and_collection_keep_only_the_unread_bytes() {

@@ -255,9 +255,6 @@ pub struct Identity {
     shown: Arc<ShownChain>,
     /// The entire transmitted list must be eligible, even beyond a pin.
     tls12_exclusion: Option<IdentityExclusion>,
-    /// Signs under this whatever anybody permits or asks for.
-    #[cfg(test)]
-    insists: Option<SignatureScheme>,
 }
 
 /// Why none of the requested versions can use this identity.
@@ -453,17 +450,7 @@ impl Identity {
             leaf,
             shown: Arc::new(shown),
             tls12_exclusion,
-            #[cfg(test)]
-            insists: None,
         })
-    }
-
-    #[cfg(test)]
-    fn test_validity(chain: &[Vec<u8>]) -> crate::x509::Validity {
-        use crate::x509::{Time, Validity};
-        Certificate::from_der(chain[0].clone())
-            .map(|cert| cert.validity())
-            .unwrap_or_else(|_| Validity::new(Time::from_unix(0), Time::from_unix(0)).unwrap())
     }
 
     /// The leaf's validity as read when this identity was checked. The owner
@@ -499,29 +486,14 @@ impl Identity {
         &self.shown
     }
 
-    #[cfg(not(test))]
+    /// The key that a peer checks the handshake with.
     pub(crate) fn leaf_key(&self) -> &AnyPublicKey {
         &self.leaf
-    }
-
-    #[cfg(test)]
-    /// The key that a peer checks the handshake with. `None` for one that means to be
-    /// caught.
-    pub(crate) fn leaf_key(&self) -> Option<&AnyPublicKey> {
-        #[cfg(test)]
-        if self.insists.is_some() {
-            return None;
-        }
-        Some(&self.leaf)
     }
 
     /// The certificate whose issuer, as the chain shows it, `policy` does not permit. Neither
     /// end can authenticate with less than it asks for.
     pub(crate) fn forbidden_issuer(&self, policy: &SignaturePolicy) -> Option<IdentityIndex> {
-        #[cfg(test)]
-        if self.insists.is_some() {
-            return None;
-        }
         self.shown.forbidden_by(policy)
     }
 
@@ -538,65 +510,12 @@ impl Identity {
         version: ProtocolVersion,
         policy: &SignaturePolicy,
     ) -> Vec<SignatureScheme> {
-        #[cfg(test)]
-        if let Some(scheme) = self.insists {
-            return if version == ProtocolVersion::TLSv1_3 {
-                alloc::vec![scheme]
-            } else {
-                Vec::new()
-            };
-        }
         if version == ProtocolVersion::TLSv1_2 && self.tls12_exclusion.is_some() {
             return Vec::new();
         }
         // Intrinsic preferences first. The registry binds each operation to the
         // checked leaf, including its RSA family and PSS restrictions.
         self.key.schemes(version, &self.leaf, policy)
-    }
-
-    /// An identity whose leaf is somebody else's or no certificate at all, to see what
-    /// the peer makes of it.
-    #[cfg(test)]
-    pub(crate) fn unchecked(chain: Vec<Vec<u8>>, key: SigningKey) -> Self {
-        Self {
-            // Test fixtures may deliberately present an unreadable leaf.
-            validity: Self::test_validity(&chain),
-            shown: Arc::new(ShownChain::fixture(&chain)),
-            tls12_exclusion: None,
-            chain: CertChain::new(chain).unwrap(),
-            leaf: key.public_key().unwrap(),
-            key: Arc::new(key),
-            insists: None,
-        }
-    }
-
-    /// One that shows `chain`, whatever that is, and says in TLS 1.3 that it signs under
-    /// `scheme`, whatever the peer offered. The bytes come from `signer`.
-    #[cfg(test)]
-    pub(crate) fn hostile(
-        chain: Vec<Vec<u8>>,
-        scheme: SignatureScheme,
-        signer: Arc<dyn HandshakeSigner>,
-    ) -> Self {
-        let leaf = crate::test_util::p384_key(b"hostile").public_key();
-        Self {
-            // Test fixtures may deliberately present an unreadable leaf.
-            validity: Self::test_validity(&chain),
-            shown: Arc::new(ShownChain::fixture(&chain)),
-            tls12_exclusion: None,
-            chain: CertChain::new(chain).unwrap(),
-            key: Arc::new(SigningKey::Device {
-                schemes: alloc::vec![scheme],
-                signer,
-            }),
-            leaf: AnyPublicKey::Ecdsa(leaf),
-            insists: Some(scheme),
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn insists(&self) -> bool {
-        self.insists.is_some()
     }
 }
 
@@ -654,15 +573,6 @@ impl ServerIdentity {
         Ok(self)
     }
 
-    // Exercise the message length limits independently of the OCSP encoding.
-    #[cfg(test)]
-    pub(super) fn with_ocsp_size(mut self, size: usize) -> Self {
-        let der = alloc::vec![0; size];
-        super::codec::extension::check_status(&der).unwrap();
-        self.ocsp_response = Some(der.into());
-        self
-    }
-
     /// DER bytes of a CRL to staple to the leaf certificate in TLS 1.3, for
     /// clients that [ask for one](super::RootTrust::request_stapled_crl). A server
     /// for TLS 1.2 alone does not send it.
@@ -709,9 +619,43 @@ impl ServerIdentity {
     pub fn crl(&self) -> Option<&[u8]> {
         self.crl.as_deref()
     }
+}
+
+#[cfg(test)]
+impl Identity {
+    /// An identity whose leaf is somebody else's or no certificate at all, to see what
+    /// the peer makes of it.
+    pub(crate) fn unchecked(chain: Vec<Vec<u8>>, key: SigningKey) -> Self {
+        Self {
+            // Test fixtures may deliberately present an unreadable leaf.
+            validity: Self::test_validity(&chain),
+            shown: Arc::new(ShownChain::fixture(&chain)),
+            tls12_exclusion: None,
+            chain: CertChain::new(chain).unwrap(),
+            leaf: key.public_key().unwrap(),
+            key: Arc::new(key),
+        }
+    }
+
+    fn test_validity(chain: &[Vec<u8>]) -> crate::x509::Validity {
+        use crate::x509::{Time, Validity};
+        Certificate::from_der(chain[0].clone())
+            .map(|cert| cert.validity())
+            .unwrap_or_else(|_| Validity::new(Time::from_unix(0), Time::from_unix(0)).unwrap())
+    }
+}
+
+#[cfg(test)]
+impl ServerIdentity {
+    // Exercise the message length limits independently of the OCSP encoding.
+    pub(super) fn with_ocsp_size(mut self, size: usize) -> Self {
+        let der = alloc::vec![0; size];
+        super::codec::extension::check_status(&der).unwrap();
+        self.ocsp_response = Some(der.into());
+        self
+    }
 
     /// Staples whatever it is given, for tests of clients.
-    #[cfg(test)]
     pub(crate) fn staple_unchecked(&mut self, crl: Option<Vec<u8>>) {
         self.crl = crl.map(Arc::from);
     }

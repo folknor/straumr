@@ -73,10 +73,6 @@ impl ExporterSecret {
     pub(crate) fn as_slice(&self) -> &[u8] {
         self.0.as_slice()
     }
-    #[cfg(test)]
-    pub(crate) fn fixture(bytes: [u8; 32]) -> Self {
-        Self(Secret::from(Zeroizing::new(bytes)))
-    }
 }
 
 /// A secret of the key schedule, held inline.
@@ -314,18 +310,6 @@ pub(crate) struct TrafficSecret {
 }
 
 impl TrafficSecret {
-    #[cfg(test)]
-    pub(crate) fn of(aead: AeadAlgorithm, secret: impl Into<Secret>) -> Self {
-        let secret = secret.into();
-        Self { secret, aead }
-    }
-
-    /// For TLS_AES_128_GCM_SHA256.
-    #[cfg(test)]
-    pub(crate) fn aes128(secret: [u8; 32]) -> Self {
-        Self::of(AeadAlgorithm::Aes128Gcm, Zeroizing::new(secret))
-    }
-
     pub(crate) fn as_slice(&self) -> &[u8] {
         self.secret.as_slice()
     }
@@ -540,6 +524,26 @@ pub(crate) fn tls_exporter(
         let info = Label::EXPORTER.info(length.to_be_bytes(), Some(&context));
         hkdf_expand::<D>(&Prk::from_output(export), &info, out).map_err(|_| TOO_LONG)
     })
+}
+
+/// Secrets that come from no handshake.
+#[cfg(test)]
+impl ExporterSecret {
+    pub(crate) fn fixture(bytes: [u8; 32]) -> Self {
+        Self(Secret::from(Zeroizing::new(bytes)))
+    }
+}
+#[cfg(test)]
+impl TrafficSecret {
+    pub(crate) fn of(aead: AeadAlgorithm, secret: impl Into<Secret>) -> Self {
+        let secret = secret.into();
+        Self { secret, aead }
+    }
+
+    /// For TLS_AES_128_GCM_SHA256.
+    pub(crate) fn aes128(secret: [u8; 32]) -> Self {
+        Self::of(AeadAlgorithm::Aes128Gcm, Zeroizing::new(secret))
+    }
 }
 
 #[cfg(test)]

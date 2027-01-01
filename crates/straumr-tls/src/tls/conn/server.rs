@@ -12,18 +12,13 @@ use super::engine::Input;
 use super::engine::{Cx, Engine, Progress, Received, Side, Step, Unsigned, send};
 use super::peer::{CertificateRequested, ClientAnswer, ClientIdentity, Demand, JudgedClient};
 use super::record13::ConnectionCore;
-use super::records::RecordBuffers;
 use crate::tls::InternalFault;
-#[cfg(test)]
-use crate::tls::SigningKey;
 use crate::tls::codec::extension as ext;
 use crate::tls::codec::offer::{Choice, ClientShare, DecodedHello, OfferedHello};
 use crate::tls::codec::{
     CertificateFormat, CertificateList, CertificateVerify, ClientHello, EncryptedExtensions,
     ExtensionType, Finished, HRR_RANDOM, ServerHello, ServerRandom, SignatureScheme,
 };
-#[cfg(test)]
-use crate::tls::codec::{CipherSuite, GroupCode};
 use crate::tls::config::AlpnList;
 use crate::tls::crypto::{
     ExporterSecret, KeySchedule, Suite13, TrafficSecret, Transcript, certificate_verify_content,
@@ -39,15 +34,7 @@ use crate::tls::{ProtocolVersion, Role};
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-#[cfg(test)]
-use straumr_crypto::ec::EcdsaPrivateKey;
-#[cfg(test)]
-use straumr_crypto::ec::X25519PrivateKey;
-#[cfg(test)]
-use straumr_crypto::ec::{CurveId, EcdhPrivateKey};
 use straumr_crypto::rng::CryptoRng;
-#[cfg(test)]
-use straumr_crypto::rsa::RsaPrivateKey;
 
 /// Configuration for a TLS server: a certificate chain and its signing key.
 ///
@@ -61,9 +48,6 @@ pub(crate) struct ServerConfig {
     /// The `build` of the configuration made sure that a client can read it and that it
     /// fits.
     pub(crate) stapled_crl: Option<Arc<[u8]>>,
-    /// See the field of the same name in the settings of [`crate::tls::ServerConfig`].
-    #[cfg(test)]
-    pub(crate) chain_ocsp_responses: Vec<Option<Vec<u8>>>,
     /// Key-exchange groups this server accepts, in its preference order, as
     /// its plan has them. The first one the client supports
     /// is used. If the client sent no share for it, the server asks for one
@@ -77,19 +61,6 @@ pub(crate) struct ServerConfig {
 }
 
 impl ServerConfig {
-    #[cfg(test)]
-    pub(crate) fn with_groups(mut self, groups: Vec<crate::tls::NamedGroup>) -> Self {
-        self.groups = groups;
-        self
-    }
-
-    #[cfg(test)]
-    pub(crate) fn from_key(cert_chain: Vec<Vec<u8>>, key: SigningKey) -> Self {
-        let identity = crate::tls::opts::EngineIdentity::from_key(cert_chain, key);
-        let plan = ServerPlan::for_engine_tests(crate::tls::Versions::Tls13);
-        Self::new(Arc::default(), Arc::new(identity), &plan, None, Vec::new())
-    }
-
     /// The groups and suites are those of the `plan` and never a default: a server whose
     /// policy is narrower would accept what that leaves out.
     pub(crate) fn new(
@@ -97,51 +68,16 @@ impl ServerConfig {
         identity: Arc<crate::tls::opts::EngineIdentity>,
         plan: &ServerPlan,
         stapled_crl: Option<Arc<[u8]>>,
-        #[cfg(test)] chain_ocsp_responses: Vec<Option<Vec<u8>>>,
     ) -> Self {
         ServerConfig {
             request: Request13::new(common.rules.signatures(), common.rules.issuers()),
             common,
             identity,
             stapled_crl,
-            #[cfg(test)]
-            chain_ocsp_responses,
 
             groups: plan.groups.clone(),
             cipher_suites: plan.suites13(),
         }
-    }
-
-    /// A configuration presenting `cert_chain` (leaf first) and signing with an
-    /// RSA private `key` (RSA-PSS: `rsa_pss_rsae_*` when the leaf
-    /// certifies the key as `rsaEncryption`, `rsa_pss_pss_*` when as
-    /// `id-RSASSA-PSS`).
-    #[cfg(test)]
-    pub fn with_rsa(cert_chain: Vec<Vec<u8>>, key: RsaPrivateKey) -> Self {
-        Self::from_key(cert_chain, SigningKey::Rsa(key))
-    }
-
-    /// A configuration presenting `cert_chain` (leaf first) and signing with an
-    /// ECDSA private `key` (the scheme follows the key's curve).
-    #[cfg(test)]
-    pub fn with_ecdsa(cert_chain: Vec<Vec<u8>>, key: EcdsaPrivateKey) -> Self {
-        Self::from_key(cert_chain, SigningKey::Ecdsa(key))
-    }
-
-    /// A configuration presenting `cert_chain` (leaf first) whose
-    /// `CertificateVerify` is signed out-of-band by the caller. `schemes` are
-    /// the IANA `SignatureScheme` code points the external key can produce,
-    /// most-preferred first. See [`SigningKey::External`].
-    #[cfg(test)]
-    pub fn with_external(cert_chain: Vec<Vec<u8>>, schemes: Vec<SignatureScheme>) -> Self {
-        Self::from_key(cert_chain, SigningKey::External { schemes })
-    }
-
-    #[cfg(test)]
-    /// Staples `crl_der` for a client that asks for a CRL.
-    pub fn with_stapled_crl(mut self, crl_der: Vec<u8>) -> Self {
-        self.stapled_crl = Some(crl_der.into());
-        self
     }
 
     /// No overlap with the client offer aborts the certificate handshake.
@@ -158,18 +94,12 @@ pub(crate) type ServerConnection<R> = Engine<Server13<R>>;
 pub(crate) struct Server13<R> {
     config: ServerSetup<ServerConfig>,
     rng: R,
-    #[cfg(test)]
-    server_secret: Option<TrafficSecret>,
-    /// Which our `CertificateVerify` was signed under.
-    #[cfg(test)]
-    pub(super) signed_under: Option<SignatureScheme>,
 }
 
 /// The server handshake progress, by what is due.
 pub(crate) enum ServerState {
-    /// The hello can have been read already, to find its version. It is the message that comes
-    /// first.
-    ClientHello(AlpnList, super::opening::First<DecodedHello>),
+    /// The hello was read to find its version, and comes as a message only now.
+    ClientHello(AlpnList, Box<DecodedHello>),
     /// After our HelloRetryRequest.
     SecondHello(Box<Asked>),
     /// The flight is out through our Certificate, and the caller owes us the signature of our
@@ -320,60 +250,18 @@ fn first_change(first: &ClientHello, second: &ClientHello) -> Option<Field> {
 mod retry_tests;
 
 impl<R: CryptoRng> ServerConnection<R> {
-    /// Creates a server awaiting a `ClientHello`.
-    /// The configuration is shared, unchanged, by every connection built
-    /// from the same `Arc`. It selects from the protocols of `alpn`.
-    #[cfg(test)]
-    pub(crate) fn fixture(config: Arc<ServerConfig>, alpn: AlpnList, rng: R) -> Self {
-        Self::reading(
-            config,
-            alpn,
-            rng,
-            RecordBuffers::default(),
-            super::opening::First::Fixture,
-        )
-        .before_hello(Role::Server, crate::tls::Versions::Tls13)
-    }
-
-    /// One that has no protocols to select from.
-    #[cfg(test)]
-    pub fn new(config: impl Into<Arc<ServerConfig>>, rng: R) -> Self {
-        Self::fixture(config.into(), AlpnList::of(&[]), rng)
-    }
-
     pub(crate) fn opened(
         config: Arc<ServerConfig>,
         alpn: AlpnList,
         rng: R,
         opened: super::Opened,
     ) -> Self {
-        let hello = super::opening::First::Decoded(Box::new(opened.offer));
-        Self::reading(config, alpn, rng, opened.io, hello)
-    }
-
-    fn reading(
-        config: Arc<ServerConfig>,
-        alpn: AlpnList,
-        rng: R,
-        io: RecordBuffers,
-        hello: super::opening::First<DecodedHello>,
-    ) -> Self {
         let side = Server13 {
             config: ServerSetup::Handshake(config),
             rng,
-            #[cfg(test)]
-            server_secret: None,
-            #[cfg(test)]
-            signed_under: None,
         };
-        let state = ServerState::ClientHello(alpn, hello);
-        Engine::at(side, ConnectionCore::new(Role::Server, io), state)
-    }
-
-    /// Test hook: the server handshake traffic secret, for KAT comparison.
-    #[cfg(test)]
-    pub(crate) fn server_handshake_traffic_secret(&self) -> Option<&TrafficSecret> {
-        self.side.server_secret.as_ref()
+        let state = ServerState::ClientHello(alpn, Box::new(opened.offer));
+        Engine::at(side, ConnectionCore::new(Role::Server, opened.io), state)
     }
 }
 
@@ -400,13 +288,9 @@ impl<R: CryptoRng> Side for Server13<R> {
         _: super::engine::Branch,
     ) -> Step<Self> {
         match state {
-            ServerState::ClientHello(alpn, read) => on_client_hello(
-                cx,
-                alpn,
-                || read.get(message, DecodedHello::decode),
-                None,
-                message,
-            ),
+            ServerState::ClientHello(alpn, read) => {
+                on_client_hello(cx, alpn, || Ok(*read), None, message)
+            }
             ServerState::SecondHello(asked) => {
                 let alpn = asked.alpn.clone();
                 on_client_hello(
@@ -601,10 +485,6 @@ fn on_client_hello<R: CryptoRng>(
     // through Certificate.
     let th = signing.transcript.current_hash();
     let content = certificate_verify_content(Role::Server, &th);
-    #[cfg(test)]
-    {
-        cx.side.signed_under = Some(scheme);
-    }
     let Some(signature) = config.identity.key().sign_or_suspend(
         ProtocolVersion::TLSv1_3,
         scheme,
@@ -775,13 +655,6 @@ impl ServerConfig {
             {
                 extensions.push((ExtensionType::STAPLED_CRL, crl.to_vec()));
             }
-            #[cfg(test)]
-            if let Some(Some(ocsp)) = self.chain_ocsp_responses.get(i) {
-                extensions.push((
-                    ExtensionType::STATUS_REQUEST,
-                    ext::certificate_status_ocsp(ocsp),
-                ));
-            }
             extensions
         })
     }
@@ -830,10 +703,6 @@ impl Signing {
         let read = Box::new(secrets.client);
         let write = Box::new(secrets.server);
         cx.records.finish_write(write)?;
-        #[cfg(test)]
-        {
-            cx.side.server_secret = Some(keys.server.clone());
-        }
         let flown = Box::new(Flown {
             exchange,
             transcript,
@@ -848,6 +717,3 @@ impl Signing {
         }))
     }
 }
-
-#[cfg(test)]
-mod tests;

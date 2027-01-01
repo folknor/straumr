@@ -858,6 +858,33 @@ class Checks(unittest.TestCase):
                 with self.subTest(rule=name, text=text):
                     self.assertEqual(len(re.findall(rules[name], text)), count)
 
+    def test_switches_that_only_tests_would_have(self):
+        config = tomllib.loads((release.ROOT / "brokkr.toml").read_text(encoding="utf-8"))
+        rules = {rule["name"]: rule for rule in config["textlint"]}
+        switches = [
+            ("struct Engine {\n    #[cfg(test)]\n    fixture: bool,", 1),
+            ("fn new(#[cfg(test)] limit: u16) {", 1), ("    #[cfg(not(test))]\n    leaf: Key,", 1),
+            ("    #[cfg(all(test, unix))]\n    Fixture,", 1), ("#[cfg_attr(test, derive(Default))]", 1),
+            ("if cfg!(test) {", 1),
+            ("}\n\n#[cfg(test)]\nimpl Engine {\n    fn look(&self) {}", 0), ("}\n#[cfg(test)]\nmod tests;", 0),
+            ("struct Engine {\n    #[cfg(feature = \"ureq\")]\n    role: Role,", 0),
+        ]
+        impls = [
+            ("#[cfg(test)]\nimpl PartialEq for Secret {", 1), ("#[cfg(test)]\n#[expect(x)]\nimpl<W> Deref for Output<W> {", 1),
+            ("#[cfg(all(test, unix))]\nimpl Endpoint for Secret {", 1),
+            ("#[cfg(test)]\nimpl Secret {\n    fn all(&self) { for x in y {} }", 0), ("impl PartialEq for Secret {", 0),
+        ]
+        for name, examples in [("tls-no-test-switches", switches), ("pki-no-test-switches", switches),
+                               ("tls-no-test-trait-impls", impls)]:
+            for text, count in examples:
+                with self.subTest(rule=name, text=text):
+                    self.assertEqual(len(re.findall(rules[name]["pattern"], text, re.M)), count)
+        # The one exception is for the trust of an operating system, and for that whole condition.
+        excepted = rules["tls-no-test-switches"]["except"]
+        systems = '#[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]'
+        self.assertEqual([bool(re.search(e, systems)) for e in excepted], [True])
+        self.assertFalse(re.search(excepted[0], "#[cfg(any(windows, test))]"))
+
     def test_doctest_exit_and_timeout(self):
         with tempfile.TemporaryDirectory(dir=scratch()) as directory, \
                 patch.dict(runner.os.environ, DOCTEST_TIMEOUTS=str(Path(directory) / "log"), CARGO_PKG_NAME="app"), \

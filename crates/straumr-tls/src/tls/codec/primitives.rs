@@ -11,12 +11,6 @@ macro_rules! wire_id {
             $vis const fn codepoint(self) -> u16 {
                 self.0
             }
-
-            /// Any number, for tests of what is unknown or wrong.
-            #[cfg(test)]
-            pub(crate) const fn numbered(number: u16) -> Self {
-                Self(number)
-            }
         }
     };
 }
@@ -369,3 +363,17 @@ fn only_a_number_with_a_name_makes_an_identifier() {
         assert!(extension(number).is_none_or(|known| known.codepoint() == number));
     }
 }
+
+#[cfg(test)]
+macro_rules! any_number {
+    ($($name:ident),+) => {
+        $(impl $name {
+            /// Any number, for tests of what is unknown or wrong.
+            pub(crate) const fn numbered(number: u16) -> Self {
+                Self(number)
+            }
+        })+
+    };
+}
+#[cfg(test)]
+any_number!(CipherSuite, ExtensionType, GroupCode, SignatureScheme);

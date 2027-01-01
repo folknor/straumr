@@ -25,8 +25,6 @@ pub(crate) struct ClientKey(Checked<straumr_pki::ClientPurpose>);
 pub(crate) enum ProofKey<'a> {
     Server(&'a ServerKey),
     Client(&'a ClientKey),
-    #[cfg(test)]
-    Fixture(&'a AnyPublicKey),
 }
 
 impl<'a> ProofKey<'a> {
@@ -42,8 +40,6 @@ impl<'a> ProofKey<'a> {
             Self::Server(ServerKey(Source::Opaque(key))) => key.key(),
             Self::Server(ServerKey(Source::Unchecked(key))) => key.key(),
             Self::Client(ClientKey(key)) => key.key(),
-            #[cfg(test)]
-            Self::Fixture(key) => key,
         })
     }
 }
@@ -250,8 +246,8 @@ fn verification_time(
 #[cfg(test)]
 #[test]
 fn the_same_leaf_keeps_the_source_of_its_verdict() {
-    use crate::tls::conn::{LOOPBACK, loopback};
-    use crate::tls::{RootCertStore, RootTrust, SoleVerifier, Trust};
+    use crate::tls::connection::tests::fixtures::LOOPBACK;
+    use crate::tls::{ClientConfig, ClientPolicy, RootCertStore, RootTrust, SoleVerifier, Trust};
     use crate::x509::{Certificate, DistinguishedName};
     use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -276,12 +272,13 @@ fn the_same_leaf_keeps_the_source_of_its_verdict() {
         ServerCertificates::bare(CertChain::new(alloc::vec![cert.to_der().to_vec()]).unwrap());
     let verifier = Arc::new(Accept::default());
     let judge = |trust: Trust| {
-        let mut common = ClientCommon {
-            trust,
-            ..Default::default()
-        };
-        common.date(Time::from_unix(straumr_test_support::VALID_FROM));
-        judge_server(&common, loopback().as_ref(), &evidence, |_| Ok(()))
+        let target = ClientConfig::builder(ClientPolicy::public(), trust)
+            .server_name(LOOPBACK)
+            .dated(Time::from_unix(straumr_test_support::VALID_FROM))
+            .build()
+            .unwrap();
+        let common = &target.engines.common;
+        judge_server(common, target.server_name(), &evidence, |_| Ok(()))
             .unwrap()
             .0
     };

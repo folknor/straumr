@@ -16,19 +16,13 @@ use crate::tls::opts::EngineIdentity;
 use crate::tls::{
     Error, HandshakeMessage, InternalFault, ProtocolFault, ProtocolVersion, SigningKey,
 };
-#[cfg(test)]
-use crate::x509::Error as X509Error;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use straumr_base::wipe::Zeroizing;
-#[cfg(test)]
-use straumr_crypto::ec::CurveId;
 use straumr_crypto::hash::Sha256;
 use straumr_crypto::keys::AnyPublicKey;
 use straumr_crypto::rng::CryptoRng;
-#[cfg(test)]
-use straumr_crypto::rsa::RsaPrivateKey;
 
 /// The 64 `0x20` (space) octets that prefix the signed content (RFC 8446
 /// §4.4.3), guarding against cross-protocol signature reuse.
@@ -284,9 +278,23 @@ pub(crate) fn verify_signature(
     signature: straumr_crypto::signature::Signature<'_>,
     policy: &SignaturePolicy,
 ) -> Result<(), Error> {
+    let fit = |algorithm| key.fit(algorithm);
+    verify_fitted(version, signed, scheme, fit, message, signature, policy)
+}
+
+/// All of [`verify_signature`] but for where the key is from.
+fn verify_fitted<'a>(
+    version: ProtocolVersion,
+    signed: HandshakeMessage,
+    scheme: SignatureScheme,
+    fit: impl FnOnce(AlgorithmId) -> Option<straumr_crypto::signature::Fitting<&'a AnyPublicKey>>,
+    message: &[u8],
+    signature: straumr_crypto::signature::Signature<'_>,
+    policy: &SignaturePolicy,
+) -> Result<(), Error> {
     let algorithm = find_by_tls_scheme(version, Use::Proof, scheme)
         .ok_or(ProtocolFault::SchemeVersion(signed))?;
-    let pair = key.fit(algorithm).ok_or(ProtocolFault::SchemeKey(signed))?;
+    let pair = fit(algorithm).ok_or(ProtocolFault::SchemeKey(signed))?;
     if policy.check(Use::Proof, pair).is_err() {
         return Err(Error::DisallowedSignature {
             scheme,
@@ -295,6 +303,21 @@ pub(crate) fn verify_signature(
     }
     pair.verify(message, signature)
         .map_err(|e| Error::PeerSignatureInvalid(e.into()))
+}
+
+/// [`verify_signature`] under a key that nobody has judged.
+#[cfg(test)]
+pub(crate) fn verify_signature_under(
+    version: ProtocolVersion,
+    signed: HandshakeMessage,
+    scheme: SignatureScheme,
+    key: &AnyPublicKey,
+    message: &[u8],
+    signature: straumr_crypto::signature::Signature<'_>,
+    policy: &SignaturePolicy,
+) -> Result<(), Error> {
+    let fit = |algorithm: AlgorithmId| algorithm.with_key(key);
+    verify_fitted(version, signed, scheme, fit, message, signature, policy)
 }
 
 #[cfg(test)]

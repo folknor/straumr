@@ -23,25 +23,6 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-/// Tests can inject a framed message straight into a single handshake.
-pub(crate) enum First<T> {
-    Decoded(Box<T>),
-    #[cfg(test)]
-    Fixture,
-}
-impl<T> First<T> {
-    pub(super) fn get(
-        self,
-        _message: Received<'_>,
-        _decode: impl FnOnce(&[u8]) -> Result<T, Error>,
-    ) -> Result<T, Error> {
-        match self {
-            Self::Decoded(value) => Ok(*value),
-            #[cfg(test)]
-            Self::Fixture => _decode(_message.body()),
-        }
-    }
-}
 /// Keep the decoded offer paired with the exact message the engine will
 /// charge, check for a handshake boundary and add to its transcript.
 pub(crate) struct Opened {
@@ -66,9 +47,6 @@ pub(crate) struct Opening {
     /// First record-version or compatibility CCS violation to enforce
     /// if the selected version is TLS 1.2.
     invalid_for_12: Option<Error>,
-    /// Work counter.
-    #[cfg(test)]
-    pub(crate) records: usize,
 }
 
 impl Opening {
@@ -152,10 +130,6 @@ impl Opening {
                 // fragments. A peer could have us parse them forever.
                 ContentType::Handshake if !record.fragment.is_empty() => {
                     self.hello.push(record.fragment);
-                    #[cfg(test)]
-                    {
-                        self.records += 1;
-                    }
                 }
                 ContentType::Handshake => return Err(RecordRule::EmptyHandshake.into()),
                 ContentType::ApplicationData => {
@@ -316,13 +290,8 @@ impl Start {
                 (ClientOpening::Legacy(side, flight), hello)
             }
             Versions::Both | Versions::Tls13 => {
-                let (side, flight, hello) = ClientConnection::prepare(
-                    (**engines).clone(),
-                    name,
-                    &mut rng,
-                    #[cfg(test)]
-                    None,
-                )?;
+                let (side, flight, hello) =
+                    ClientConnection::prepare((**engines).clone(), name, &mut rng)?;
                 (ClientOpening::Modern(side, flight), hello)
             }
         };
@@ -424,7 +393,7 @@ impl Start {
                                     side,
                                     flight,
                                     plan,
-                                    First::Decoded(Box::new(hello)),
+                                    Box::new(hello),
                                     self.take_buffers(),
                                 ),
                             ))));
@@ -442,7 +411,7 @@ impl Start {
                 Started::Client12(Box::new(ClientConnection12::opened(
                     side,
                     flight,
-                    First::Decoded(Box::new(hello)),
+                    Box::new(hello),
                     self.take_buffers(),
                 )))
             }

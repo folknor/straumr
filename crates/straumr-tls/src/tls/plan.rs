@@ -224,21 +224,6 @@ impl Offer {
     }
 }
 
-#[cfg(test)]
-impl Offer {
-    /// That of the default groups and suites, for tests of a single engine.
-    pub(crate) fn of_defaults(common: &super::opts::EngineCommon, versions: Versions) -> Self {
-        let wanted = Wanted {
-            versions,
-            groups: &NamedGroup::CLIENT,
-            suites: None,
-            signatures: common.rules.signatures(),
-            issuers: common.rules.issuers(),
-        };
-        Self::new(&wanted, None).unwrap()
-    }
-}
-
 /// What a server serves.
 #[derive(Clone, Debug)]
 pub(crate) struct ServerPlan {
@@ -283,24 +268,6 @@ impl ServerPlan {
             .copied()
             .filter_map(SuiteParams::tls13)
             .collect()
-    }
-}
-
-#[cfg(test)]
-impl ServerPlan {
-    /// Includes X25519 for tests with a non-public peer and every suite for a
-    /// single engine.
-    pub(crate) fn for_engine_tests(versions: Versions) -> Self {
-        Self {
-            versions,
-            groups: [NamedGroup::SERVER.as_slice(), &[NamedGroup::X25519]].concat(),
-            suites: versions
-                .each()
-                .iter()
-                .copied()
-                .flat_map(default_suites)
-                .collect(),
-        }
     }
 }
 
@@ -774,5 +741,29 @@ mod tests {
         let one = |id| types(&SignaturePolicy::empty().permit(id));
         assert_eq!(one(Id::PssRsaeSha256), [SigKind::Rsa]);
         assert_eq!(one(Id::EcdsaP384Sha256), [SigKind::Ecdsa]);
+    }
+
+    /// PKCS#1 v1.5 signs chains, and in TLS 1.2 handshakes as well. In TLS 1.3 no handshake.
+    #[test]
+    fn signature_lists_have_distinct_scopes() {
+        use crate::tls::ProtocolVersion::{TLSv1_2, TLSv1_3};
+        let offer = |versions: &[_]| {
+            let policy = crate::tls::ClientPolicy::public().versions(versions);
+            policy.offer().unwrap()
+        };
+        let [new, old, both] = [&[TLSv1_3][..], &[TLSv1_2], &[TLSv1_2, TLSv1_3]].map(offer);
+        let chain = new.advice.list().unwrap();
+        assert_eq!(old.signature_schemes, both.signature_schemes);
+        for scheme in [
+            SignatureScheme::RSA_PKCS1_SHA256,
+            SignatureScheme::RSA_PKCS1_SHA384,
+        ] {
+            assert!(!new.signature_schemes.contains(&scheme));
+            assert!(both.signature_schemes.contains(&scheme));
+            assert!(chain.contains(&scheme));
+        }
+        let long = SignatureScheme::RSA_PKCS1_SHA512;
+        assert!(!both.signature_schemes.contains(&long));
+        assert!(chain.contains(&long));
     }
 }

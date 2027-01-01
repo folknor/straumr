@@ -1,4 +1,5 @@
 use super::*;
+use crate::tls::codec::{CipherSuite, SessionId};
 
 #[test]
 fn retry_keeps_unknown_extensions_and_psk_order() {
@@ -105,7 +106,10 @@ fn the_first_change_is_named() {
             Field::Extension(A),
         ),
         (|ch| ch.cipher_suites.reverse(), Field::CipherSuites),
-        (|ch| ch.session_id = alloc::vec![1].into(), Field::SessionId),
+        (
+            |ch| ch.session_id = SessionId::of(alloc::vec![1]),
+            Field::SessionId,
+        ),
         (|ch| ch.random.0[0] ^= 1, Field::Random),
         (
             |ch| ch.legacy_version = crate::tls::codec::VersionCode::from_u16(0x0302),

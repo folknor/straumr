@@ -48,18 +48,6 @@ impl VerifiedServer {
     }
 }
 
-#[cfg(test)]
-impl VerifiedServer {
-    /// One that has proved nothing.
-    pub(super) fn for_test() -> Self {
-        let chain = CertChain::new(alloc::vec![alloc::vec![0x30, 0]]).unwrap();
-        Self {
-            certificates: ServerCertificates::bare(chain),
-            scheme: SignatureScheme::ECDSA_SECP256R1_SHA256,
-        }
-    }
-}
-
 impl PeerEvidence for VerifiedServer {
     fn signature(&self) -> Option<SignatureScheme> {
         Some(self.scheme())
@@ -290,11 +278,6 @@ pub(crate) struct JudgedClient {
 }
 
 impl JudgedClient {
-    #[cfg(test)]
-    pub(super) fn chain(&self) -> &CertChain {
-        &self.chain
-    }
-
     /// By the `CertificateVerify` of TLS 1.3, over the transcript as far as that, and under one
     /// of the schemes that our `CertificateRequest` `offered`.
     pub(super) fn prove13(

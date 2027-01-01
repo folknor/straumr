@@ -1,8 +1,5 @@
 //! The TLS 1.2 master secret.
 
-#[cfg(test)]
-use straumr_crypto::ct::ConstantTimeEq;
-
 /// TLS 1.2 master material, wiped on drop. Finished, exporters and key setup
 /// borrow it.
 #[derive(Clone, Debug)]
@@ -22,11 +19,5 @@ impl MasterSecret {
 
     pub(crate) fn bytes(&self) -> &[u8; 48] {
         &self.0
-    }
-}
-#[cfg(test)]
-impl PartialEq for MasterSecret {
-    fn eq(&self, other: &Self) -> bool {
-        self.bytes().ct_eq(other.bytes()).declassify()
     }
 }

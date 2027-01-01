@@ -24,6 +24,7 @@ use crate::tls::{
 };
 use alloc::boxed::Box;
 use core::ops::Range;
+use straumr_crypto::cipher::{Aead, AeadLengthError, AeadTag, Nonce96};
 
 /// What opens the peer's records, and so what those records may be.
 enum ReadEpoch12 {
@@ -78,10 +79,6 @@ pub(super) fn hello_request(message: super::engine::Received<'_>) -> Result<bool
 impl Records12 {
     pub(super) fn install_limits(&mut self, limits: crate::tls::limits::RecordLimits) {
         self.limits = limits;
-    }
-    #[cfg(test)]
-    pub(super) fn limits(&self) -> crate::tls::limits::RecordLimits {
-        self.limits
     }
 
     pub(super) fn new(role: Role, io: RecordBuffers) -> Self {
@@ -152,11 +149,23 @@ impl Records12 {
         self.protect(ct, payload, Slot::Ordinary)
     }
     fn protect(&mut self, ct: ContentType, payload: &[u8], slot: Slot) -> Result<(), Error> {
+        self.protect_with(ct, payload, slot, Aead::seal)
+    }
+
+    /// [`Self::protect`] with `seal` in the place of [`Aead::seal`], see
+    /// [`RecordCrypter12::encrypt_with`].
+    fn protect_with(
+        &mut self,
+        ct: ContentType,
+        payload: &[u8],
+        slot: Slot,
+        seal: impl FnOnce(&Aead, Nonce96, &[u8], &mut [u8]) -> Result<AeadTag, AeadLengthError>,
+    ) -> Result<(), Error> {
         self.check_write_error()?;
         let crypter = self.write.as_mut().ok_or(InternalFault::RecordEpoch)?;
         self.io
             .output
-            .append(|out| crypter.encrypt_into(ct, payload, slot, out))
+            .append(|out| crypter.encrypt_with(ct, payload, slot, out, seal))
     }
 
     /// Queues an alert, protected once our write key is in.
@@ -347,11 +356,6 @@ impl RecordLayer for Records12 {
         Ok(())
     }
 
-    #[cfg(test)]
-    fn send_early(&mut self, data: &[u8]) -> Result<(), Error> {
-        self.emit_encrypted(ContentType::ApplicationData, data)
-    }
-
     const VERSION: ProtocolVersion = ProtocolVersion::TLSv1_2;
 
     fn reply_required(&self) -> bool {
@@ -454,28 +458,36 @@ mod tests {
     /// ask is kept. The first of those is not replaced.
     #[test]
     fn a_kept_write_failure_is_the_first() {
-        use crate::tls::{InternalFault as I, WriteLimit};
-        use straumr_crypto::cipher::AeadLengthError;
+        use crate::tls::{InternalFault as I, TlsLimit, WriteLimit};
+        let fails = |_: &Aead, _, _: &[u8], _: &mut [u8]| Err(AeadLengthError::Payload(0));
         let seal = Err(Error::Internal(I::RecordSeal(AeadLengthError::Payload(0))));
         let length = Err(Error::Internal(I::RecordLength));
         let long = alloc::vec![0; MAX_PLAINTEXT_FRAGMENT + 1];
         let data = ContentType::ApplicationData;
+        let most = crate::tls::limits::write_records_per_key(AeadAlgorithm::Aes128Gcm).max();
         for flight in [false, true] {
-            let mut write = key();
-            write.fail_seals_for_test();
             let mut records = Records12::new(Role::Client, RecordBuffers::default());
-            records.write = Some(write);
+            records.write = Some(key());
             assert_eq!(records.emit_encrypted(data, &long), length);
-            assert_eq!(records.send_application_data(b"x"), seal);
+            let failed = records.protect_with(data, b"x", Slot::Ordinary, fails);
+            assert_eq!(failed, seal);
             records.check_write_error().unwrap();
+            // Neither has used a number or left anything in the queue.
+            assert_eq!(records.write.as_ref().unwrap().seq().0, 0);
+            assert!(records.io.write_tls().is_empty());
+
+            records.write.as_mut().unwrap().set_seq_for_test(most);
+            let spent = Err(Error::Limit(TlsLimit::WriteKeyRecords(23_726_565)));
             if flight {
-                assert_eq!(records.emit_handshake(&[20, 0, 0, 0]), seal);
+                assert_eq!(records.emit_handshake(&[20, 0, 0, 0]), spent);
             } else {
-                assert_eq!(records.send_close_notify(), seal);
+                assert_eq!(records.send_close_notify(), spent);
             }
-            assert_eq!(records.check_write_error(), seal);
-            assert_eq!(records.emit_encrypted(data, &long), seal);
-            assert_eq!(records.send_close_notify(), seal);
+            assert_eq!(records.check_write_error(), spent);
+            assert_eq!(records.emit_encrypted(data, &long), spent);
+            let failed = records.protect_with(data, b"x", Slot::Ordinary, fails);
+            assert_eq!(failed, spent);
+            assert_eq!(records.send_close_notify(), spent);
             assert!(records.io.write_tls().is_empty());
         }
 

@@ -20,7 +20,6 @@ use super::engine::{Cx, Engine, Progress, Received, Side, Step, send};
 use super::keys12::{Hello12, Keys12};
 use super::peer::{CertificateRequested, ClientAnswer, ClientIdentity, Demand, JudgedClient};
 use super::record12::Records12;
-use super::records::RecordBuffers;
 use crate::tls::codec::extension as ext;
 use crate::tls::codec::handshake12::{
     CertificateRequest12, ClientKeyExchange, ServerHelloDone, ServerKeyExchange, signed_message,
@@ -43,11 +42,7 @@ use crate::tls::{ProtocolVersion, Role};
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-#[cfg(test)]
-use straumr_crypto::ec::EcdsaPrivateKey;
 use straumr_crypto::rng::CryptoRng;
-#[cfg(test)]
-use straumr_crypto::rsa::RsaPrivateKey;
 
 /// Configuration for a TLS 1.2 server connection.
 ///
@@ -72,15 +67,6 @@ pub(crate) struct ServerConfig12 {
 }
 
 impl ServerConfig12 {
-    #[cfg(test)]
-    pub(crate) fn from_key(cert_chain: Vec<Vec<u8>>, key: SigningKey) -> Self {
-        let identity = crate::tls::opts::EngineIdentity::from_key(cert_chain, key);
-        let mut plan = ServerPlan::for_engine_tests(crate::tls::Versions::Tls12);
-        let kind = identity.signing.tls12.as_ref().map(|cap| cap.source);
-        plan.suites.retain(|suite| suite.authentication() == kind);
-        Self::new(Arc::default(), Arc::new(identity), &plan)
-    }
-
     /// The groups and suites are those of the `plan` and never a default: a server whose
     /// policy is narrower would accept what that leaves out.
     pub(crate) fn new(
@@ -98,28 +84,6 @@ impl ServerConfig12 {
             cipher_suites: plan.suites12(),
             groups: plan.groups.iter().filter_map(|g| g.tls12()).collect(),
         }
-    }
-
-    #[cfg(test)]
-    /// Marks this 1.2 engine as the downgrade target of a 1.3-capable
-    /// deployment (RFC 8446 §4.1.3 - see [`supports_tls13`](Self::supports_tls13)).
-    pub(crate) fn with_supports_tls13(mut self, yes: bool) -> Self {
-        self.supports_tls13 = yes;
-        self
-    }
-
-    /// A configuration presenting `cert_chain` and signing with an RSA private
-    /// `key` (RSA-PSS preferred, PKCS#1 v1.5 fallback).
-    #[cfg(test)]
-    pub fn with_rsa(cert_chain: Vec<Vec<u8>>, key: RsaPrivateKey) -> Self {
-        Self::from_key(cert_chain, SigningKey::Rsa(key))
-    }
-
-    /// A configuration presenting `cert_chain` and signing with an ECDSA
-    /// private `key` (scheme follows the curve).
-    #[cfg(test)]
-    pub fn with_ecdsa(cert_chain: Vec<Vec<u8>>, key: EcdsaPrivateKey) -> Self {
-        Self::from_key(cert_chain, SigningKey::Ecdsa(key))
     }
 
     /// RFC 5246 §7.4.3 requires a pair from the client's signature_algorithms.
@@ -141,19 +105,12 @@ pub(crate) type ServerConnection12<R> = Engine<Server12<R>>;
 pub(crate) struct Server12<R> {
     config: ServerSetup<ServerConfig12>,
     rng: R,
-    /// Test-only: when `true`, the server pretends it does NOT support
-    /// EMS - it ignores the client's offer and never echoes the
-    /// extension. Lets the loopback tests drive the legacy fallback
-    /// derivation against an EMS-offering client.
-    #[cfg(test)]
-    force_no_ems: bool,
 }
 
 /// The server handshake progress, by what is due.
 pub(crate) enum ServerState12 {
-    /// The hello can have been read already, to find its version. It is the message that comes
-    /// first.
-    ClientHello(AlpnList, super::opening::First<DecodedHello>),
+    /// The hello was read to find its version, and comes as a message only now.
+    ClientHello(AlpnList, Box<DecodedHello>),
     /// mTLS only: after our `ServerHelloDone`, the client's first message
     /// MUST be `Certificate` (RFC 5246 §7.3).
     ClientCertificate(Box<Exchanging12>, CertificateRequested),
@@ -183,57 +140,18 @@ pub(crate) struct Keyed12 {
 }
 
 impl<R: CryptoRng> ServerConnection12<R> {
-    /// Creates a server awaiting a `ClientHello`.
-    /// The configuration is shared, unchanged, by every connection built
-    /// from the same `Arc`. It selects from the protocols of `alpn`.
-    #[cfg(test)]
-    pub(crate) fn fixture(config: Arc<ServerConfig12>, alpn: AlpnList, rng: R) -> Self {
-        Self::reading(
-            config,
-            alpn,
-            rng,
-            RecordBuffers::default(),
-            super::opening::First::Fixture,
-        )
-        .before_hello(Role::Server, crate::tls::Versions::Tls12)
-    }
-
-    /// One that has no protocols to select from.
-    #[cfg(test)]
-    pub fn new(config: impl Into<Arc<ServerConfig12>>, rng: R) -> Self {
-        Self::fixture(config.into(), AlpnList::of(&[]), rng)
-    }
-
     pub(crate) fn opened(
         config: Arc<ServerConfig12>,
         alpn: AlpnList,
         rng: R,
         opened: super::Opened,
     ) -> Self {
-        let hello = super::opening::First::Decoded(Box::new(opened.offer));
-        Self::reading(config, alpn, rng, opened.io, hello)
-    }
-
-    fn reading(
-        config: Arc<ServerConfig12>,
-        alpn: AlpnList,
-        rng: R,
-        io: RecordBuffers,
-        hello: super::opening::First<DecodedHello>,
-    ) -> Self {
         let side = Server12 {
             config: ServerSetup::Handshake(config),
             rng,
-            #[cfg(test)]
-            force_no_ems: false,
         };
-        let state = ServerState12::ClientHello(alpn, hello);
-        Engine::at(side, Records12::new(Role::Server, io), state)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn force_no_ems_for_test(&mut self) {
-        self.side.force_no_ems = true;
+        let state = ServerState12::ClientHello(alpn, Box::new(opened.offer));
+        Engine::at(side, Records12::new(Role::Server, opened.io), state)
     }
 }
 
@@ -266,7 +184,7 @@ impl<R: CryptoRng> Side for Server12<R> {
         _: super::engine::Branch,
     ) -> Step<Self> {
         match state {
-            ServerState12::ClientHello(alpn, read) => on_client_hello(cx, &alpn, read, message),
+            ServerState12::ClientHello(alpn, offer) => on_client_hello(cx, &alpn, &offer, message),
             ServerState12::ClientCertificate(mut exchanging, requested) => {
                 let format = ProtocolVersion::TLSv1_2;
                 let answer = requested.receive(format, &mut exchanging.transcript, message)?;
@@ -318,12 +236,9 @@ struct Wanted12 {
 fn on_client_hello<R: CryptoRng>(
     cx: &mut Cx<'_, Server12<R>>,
     protocols: &AlpnList,
-    read: super::opening::First<DecodedHello>,
+    offer: &DecodedHello,
     message: Received<'_>,
 ) -> Step<Server12<R>> {
-    // RFC 5246 §7.4.1.2: `SessionID<0..32>`. The shared codec rejects a
-    // longer one with `decode_error`.
-    let offer = read.get(message, DecodedHello::decode)?;
     let ch = &offer.hello;
     let fields = OfferedHello::parse(ch);
     let config = Arc::clone(cx.side.config.active()?);
@@ -378,8 +293,6 @@ fn on_client_hello<R: CryptoRng>(
     if common.require_extended_master_secret && !extended {
         return Err(Error::ExtendedMasterSecretRequired);
     }
-    #[cfg(test)]
-    let extended = extended && !cx.side.force_no_ems;
 
     // First, or a client that has no curve for our certificate and so offers no scheme
     // for it either would be told of the schemes.
@@ -531,7 +444,7 @@ impl ServerConfig12 {
     ) -> Result<(EcdheKey, Vec<u8>), Error> {
         let curve = group.curve();
         let own = EcdheKey::generate(curve, rng)?;
-        let point = crate::tls::crypto::kex::outgoing(own.share());
+        let point = own.share();
         let to_sign = signed_message(hello.randoms(), group, &point);
         let version = ProtocolVersion::TLSv1_2;
         let signature = self
@@ -613,6 +526,3 @@ fn on_client_key_exchange<R: CryptoRng>(
 fn apply_downgrade_sentinel(sr: &mut ServerRandom) {
     sr.0[24..].copy_from_slice(&crate::tls::codec::DOWNGRADE_SENTINEL_TLS12);
 }
-
-#[cfg(test)]
-mod tests;

@@ -13,8 +13,6 @@ use straumr_pki::ChainRules;
 
 use alloc::{sync::Arc, vec::Vec};
 use straumr_crypto::keys::AnyPublicKey;
-#[cfg(test)]
-use straumr_crypto::{ec::EcdsaPrivateKey, rsa::RsaPrivateKey};
 
 /// What the engines of both roles have.
 #[derive(Clone)]
@@ -28,14 +26,7 @@ impl core::ops::Deref for EngineCommon {
         &self.settings
     }
 }
-#[cfg(test)]
-impl core::ops::DerefMut for EngineCommon {
-    fn deref_mut(&mut self) -> &mut Common {
-        &mut self.settings
-    }
-}
-
-/// What the client engines have. There is no value to start from but in tests: a setting
+/// What the client engines have. There is no value to start from: a setting
 /// that was forgotten would come out as its default, and nobody would see it.
 #[derive(Clone)]
 pub(crate) struct ClientCommon {
@@ -50,7 +41,6 @@ pub(crate) struct ClientCommon {
 /// What the server engines have, as [`ClientCommon`]. Without `client_auth` a server asks
 /// nobody for a certificate, so that one least of all may be forgotten.
 #[derive(Clone)]
-#[cfg_attr(test, derive(Default))]
 pub(crate) struct ServerCommon {
     pub core: EngineCommon,
     pub client_auth: Option<ClientAuth>,
@@ -66,13 +56,6 @@ macro_rules! has_core {
                 &self.core
             }
         }
-
-        #[cfg(test)]
-        impl core::ops::DerefMut for $ty {
-            fn deref_mut(&mut self) -> &mut EngineCommon {
-                &mut self.core
-            }
-        }
     )* };
 }
 has_core!(ClientCommon, ServerCommon);
@@ -82,29 +65,6 @@ impl EngineCommon {
         Self {
             settings: common.clone(),
             rules,
-        }
-    }
-}
-
-#[cfg(test)]
-impl Default for EngineCommon {
-    fn default() -> Self {
-        Self::new(
-            &Common::default(),
-            ChainRules::implicit(crate::signature_registry::SignaturePolicy::modern()),
-        )
-    }
-}
-
-#[cfg(test)]
-impl Default for ClientCommon {
-    fn default() -> Self {
-        Self {
-            core: EngineCommon::default(),
-            alpn_protocols: Default::default(),
-            trust: Trust::over(super::RootCertStore::new()),
-            certificate_message: CertificateMessageLimit::DEFAULT,
-            identity: None,
         }
     }
 }
@@ -121,14 +81,8 @@ pub(crate) struct EngineIdentity {
     /// See [`chain_is_listed`](Self::chain_is_listed). `None` within if nothing that a
     /// server lists would do.
     needed: Option<Vec<SignatureScheme>>,
-    /// The key of the leaf. `None` only in tests, for one that signs with another key.
-    #[cfg(test)]
-    leaf: Option<AnyPublicKey>,
-    #[cfg(not(test))]
+    /// The key of the leaf.
     leaf: AnyPublicKey,
-    /// Signs with the first scheme it has, whatever the peer offered.
-    #[cfg(test)]
-    insists: bool,
 }
 
 impl EngineIdentity {
@@ -138,45 +92,8 @@ impl EngineIdentity {
             chain: identity.chain().clone(),
             key: Arc::clone(identity.key()),
             needed: super::shown::schemes(identity.shown()),
-            #[cfg(test)]
-            leaf: identity.leaf_key().cloned(),
-            #[cfg(not(test))]
             leaf: identity.leaf_key().clone(),
-            #[cfg(test)]
-            insists: identity.insists(),
         }
-    }
-
-    /// Engine fixtures allow all implemented schemes. Even malformed chain
-    /// fixtures use the production selection path with a concrete key.
-    #[cfg(test)]
-    pub(crate) fn from_key(chain: Vec<Vec<u8>>, key: SigningKey) -> Self {
-        use crate::signature_registry::{AlgorithmId, SignaturePolicy};
-        let policy = AlgorithmId::ALL
-            .iter()
-            .fold(SignaturePolicy::empty().with_min_rsa_bits(256), |p, &id| {
-                p.permit(id)
-            });
-        let identity = Identity::new(chain.clone(), key.clone())
-            .unwrap_or_else(|_| Identity::unchecked(chain, key));
-        let signing =
-            super::policy::SigningSchemes::new(Some(&identity), super::Versions::Both, &policy);
-        Self::new(&identity, signing)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_rsa(chain: Vec<Vec<u8>>, key: RsaPrivateKey) -> Self {
-        Self::from_key(chain, SigningKey::Rsa(key))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_ecdsa(chain: Vec<Vec<u8>>, key: EcdsaPrivateKey) -> Self {
-        Self::from_key(chain, SigningKey::Ecdsa(key))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_external(chain: Vec<Vec<u8>>, schemes: Vec<SignatureScheme>) -> Self {
-        Self::from_key(chain, SigningKey::External { schemes })
     }
 
     /// What to sign a handshake of `version` with, for a peer that takes `offered`. With
@@ -186,13 +103,7 @@ impl EngineIdentity {
         version: ProtocolVersion,
         offered: &[SignatureScheme],
     ) -> Option<SignatureScheme> {
-        let accepted = |scheme: &SignatureScheme| {
-            #[cfg(test)]
-            if self.insists {
-                return true;
-            }
-            offered.contains(scheme)
-        };
+        let accepted = |scheme: &SignatureScheme| offered.contains(scheme);
         match version {
             ProtocolVersion::TLSv1_2 => self.signing.tls12.as_ref()?.schemes().find(accepted),
             ProtocolVersion::TLSv1_3 => self.signing.tls13.as_ref()?.schemes().find(accepted),
@@ -209,16 +120,10 @@ impl EngineIdentity {
         content: &[u8],
         signature: straumr_crypto::signature::Signature<'_>,
     ) -> Result<(), Error> {
-        #[cfg(test)]
-        let Some(leaf) = &self.leaf else {
-            return Ok(());
-        };
-        #[cfg(not(test))]
-        let leaf = &self.leaf;
         // Only TLS 1.3 waits for one. Whether the policy permits it was settled when the
         // scheme was chosen. The message has 16 bits for the length.
         let algorithm = find_by_tls_scheme(ProtocolVersion::TLSv1_3, Use::Proof, scheme)
-            .and_then(|algorithm| algorithm.with_key(leaf))
+            .and_then(|algorithm| algorithm.with_key(&self.leaf))
             .filter(|_| u16::try_from(signature.0.len()).is_ok())
             .ok_or(Error::OwnSignatureInvalid)?;
         algorithm
@@ -243,7 +148,7 @@ impl EngineIdentity {
         &self.chain
     }
 
-    /// Access for the TLS 1.2 client.
+    /// What it signs with.
     pub(crate) fn key(&self) -> &SigningKey {
         &self.key
     }
@@ -256,5 +161,24 @@ impl ServerCommon {
         } else {
             crate::tls::Role::Server
         }
+    }
+}
+
+#[cfg(test)]
+impl EngineIdentity {
+    /// Engine fixtures allow all implemented schemes. Even malformed chain
+    /// fixtures use the production selection path with a concrete key.
+    pub(crate) fn from_key(chain: Vec<Vec<u8>>, key: SigningKey) -> Self {
+        use crate::signature_registry::{AlgorithmId, SignaturePolicy};
+        let policy = AlgorithmId::ALL
+            .iter()
+            .fold(SignaturePolicy::empty().with_min_rsa_bits(256), |p, &id| {
+                p.permit(id)
+            });
+        let identity = Identity::new(chain.clone(), key.clone())
+            .unwrap_or_else(|_| Identity::unchecked(chain, key));
+        let signing =
+            super::policy::SigningSchemes::new(Some(&identity), super::Versions::Both, &policy);
+        Self::new(&identity, signing)
     }
 }

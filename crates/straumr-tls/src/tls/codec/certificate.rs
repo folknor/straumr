@@ -244,4 +244,33 @@ mod tests {
             Some(P::ClientCertificateExtension(ExtensionType::STATUS_REQUEST).into())
         );
     }
+
+    /// A list can have as many certificates as a path is looked for in, and no more.
+    #[test]
+    fn chain_limit_matches_path_builder() {
+        let limit = straumr_pki::MAX_CERTIFICATE_ENTRIES;
+        assert_eq!(limit, 64);
+        let over = crate::tls::PathLimit::CertificateCount;
+        let over =
+            crate::tls::Error::Certificate(crate::tls::CertificateReason::Limit(over).into());
+        for count in [17, limit - 1, limit, limit + 1] {
+            for (format, front, entry) in [
+                (Tls12(Role::Server), &[][..], &[0, 0, 1, 42][..]),
+                (Tls13(Role::Server), &[0], &[0, 0, 1, 42, 0, 0]),
+                (Tls13(Role::Client), &[0], &[0, 0, 1, 42, 0, 0]),
+            ] {
+                let mut body = front.to_vec();
+                crate::tls::codec::with_len_u24(&mut body, |list| {
+                    list.extend_from_slice(&entry.repeat(count));
+                });
+                let read = CertificateList::decode(&body, format).map(|list| list.len());
+                let expected = if count <= limit {
+                    Ok(count)
+                } else {
+                    Err(over.clone())
+                };
+                assert_eq!(read, expected);
+            }
+        }
+    }
 }

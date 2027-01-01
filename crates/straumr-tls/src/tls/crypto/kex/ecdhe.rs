@@ -34,10 +34,6 @@ impl Premaster {
     pub(in crate::tls::crypto) fn bytes(&self) -> &[u8] {
         &self.0
     }
-    #[cfg(test)]
-    pub(crate) fn fixture(bytes: &[u8]) -> Self {
-        Self(bytes.to_vec().into())
-    }
 }
 impl EcdheKey {
     pub(crate) fn premaster(
@@ -120,6 +116,13 @@ impl EcdheKey {
                     .map_err(|_| Error::Internal(InternalFault::KeyExchangeCurve))
             }
         }
+    }
+}
+
+#[cfg(test)]
+impl Premaster {
+    pub(crate) fn fixture(bytes: &[u8]) -> Self {
+        Self(bytes.to_vec().into())
     }
 }
 

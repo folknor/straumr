@@ -314,14 +314,6 @@ impl core::ops::Deref for SessionId {
     }
 }
 
-// Malformed wire fixtures also exercise IDs beyond the protocol bound.
-#[cfg(test)]
-impl From<Vec<u8>> for SessionId {
-    fn from(bytes: Vec<u8>) -> Self {
-        Self(bytes)
-    }
-}
-
 /// Reads a `legacy_session_id<0..32>` (RFC 8446 §4.1.2/§4.1.3, RFC 5246
 /// §7.4.1.2/§7.4.1.3). The wire vector allows 255 bytes, the field 32; a
 /// longer one is out of the specified range - `decode_error` (RFC 8446 §6.2)
@@ -382,12 +374,6 @@ impl core::fmt::Debug for ClientHello {
 }
 
 impl ClientHello {
-    /// Fixtures may deliberately violate the session ID protocol limit.
-    #[cfg(test)]
-    pub(crate) fn encode(&self) -> Vec<u8> {
-        self.encode_fields().unwrap()
-    }
-
     fn encode_fields(&self) -> Result<Vec<u8>, Error> {
         use crate::tls::InternalFault as I;
         // Two u16 vectors and fixed fields together always fit u24.
@@ -414,33 +400,12 @@ impl ClientHello {
         result.map(|()| bytes)
     }
 
-    /// Replace the null method in an encoded ClientHello, keeping the
-    /// enclosing handshake length exact even for an empty vector.
-    #[cfg(test)]
-    pub(crate) fn replace_compression(message: &[u8], methods: &[u8]) -> Vec<u8> {
-        let body = &message[HANDSHAKE_HEADER_LEN..];
-        let suites = 2 + 32 + 1 + usize::from(body[34]);
-        let len = u16::from_be_bytes([body[suites], body[suites + 1]]);
-        let at = suites + 2 + usize::from(len);
-        assert_eq!(&body[at..at + 2], &[1, 0]);
-        encode_handshake(hs_type::CLIENT_HELLO, body.len(), |b| {
-            b.extend_from_slice(&body[..at]);
-            with_len_u8(b, |v| v.extend_from_slice(methods));
-            b.extend_from_slice(&body[at + 2..]);
-        })
-    }
-
     /// A retry cookie comes from the peer and can overflow the extension block.
     pub(crate) fn try_encode(&self) -> Result<Vec<u8>, Error> {
         if self.session_id.len() > crate::tls::limits::SESSION_ID_BYTES {
             return Err(Error::Internal(crate::tls::InternalFault::SessionIdLength));
         }
         self.encode_fields()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn decode(body: &[u8]) -> Result<Self, Error> {
-        Self::decode_with_compression(body).map(|(hello, _)| hello)
     }
 
     pub(super) fn decode_with_compression(body: &[u8]) -> Result<(Self, &[u8]), Error> {
@@ -471,6 +436,42 @@ impl ClientHello {
             },
             compression,
         ))
+    }
+}
+
+// Malformed wire fixtures also exercise IDs beyond the protocol bound.
+#[cfg(test)]
+impl SessionId {
+    pub(crate) fn of(bytes: impl Into<Vec<u8>>) -> Self {
+        Self(bytes.into())
+    }
+}
+
+/// What a server never does with a hello.
+#[cfg(test)]
+impl ClientHello {
+    /// Fixtures may deliberately violate the session ID protocol limit.
+    pub(crate) fn encode(&self) -> Vec<u8> {
+        self.encode_fields().unwrap()
+    }
+
+    /// Replace the null method in an encoded ClientHello, keeping the
+    /// enclosing handshake length exact even for an empty vector.
+    pub(crate) fn replace_compression(message: &[u8], methods: &[u8]) -> Vec<u8> {
+        let body = &message[HANDSHAKE_HEADER_LEN..];
+        let suites = 2 + 32 + 1 + usize::from(body[34]);
+        let len = u16::from_be_bytes([body[suites], body[suites + 1]]);
+        let at = suites + 2 + usize::from(len);
+        assert_eq!(&body[at..at + 2], &[1, 0]);
+        encode_handshake(hs_type::CLIENT_HELLO, body.len(), |b| {
+            b.extend_from_slice(&body[..at]);
+            with_len_u8(b, |v| v.extend_from_slice(methods));
+            b.extend_from_slice(&body[at + 2..]);
+        })
+    }
+
+    pub(crate) fn decode(body: &[u8]) -> Result<Self, Error> {
+        Self::decode_with_compression(body).map(|(hello, _)| hello)
     }
 }
 
@@ -715,7 +716,7 @@ mod tests {
         let mut ch = ClientHello {
             legacy_version: crate::tls::ProtocolVersion::TLSv1_2.into(),
             random: crate::tls::codec::ClientRandom([0; 32]),
-            session_id: alloc::vec![0;33].into(),
+            session_id: SessionId::of(alloc::vec![0;33]),
             cipher_suites: alloc::vec![CipherSuite::AES_128_GCM_SHA256;32768],
             extensions: alloc::vec![
                 (ExtensionType::ALPN, alloc::vec![0;65532]),
@@ -738,7 +739,7 @@ mod tests {
         let ch = ClientHello {
             legacy_version: crate::tls::ProtocolVersion::TLSv1_2.into(),
             random: crate::tls::codec::ClientRandom([0x11; 32]),
-            session_id: alloc::vec![0xab; 32].into(),
+            session_id: SessionId::of(alloc::vec![0xab; 32]),
             cipher_suites: alloc::vec![
                 CipherSuite::AES_128_GCM_SHA256,
                 CipherSuite::AES_256_GCM_SHA384,
@@ -764,7 +765,7 @@ mod tests {
     fn server_hello_roundtrip() {
         let sh = ServerHello {
             random: crate::tls::codec::ServerRandom([0x22; 32]),
-            session_id: alloc::vec![0xcd; 32].into(),
+            session_id: SessionId::of(alloc::vec![0xcd; 32]),
             cipher_suite: CipherSuite::AES_256_GCM_SHA384,
             extensions: alloc::vec![(ExtensionType::SUPPORTED_VERSIONS, alloc::vec![0x03, 0x04])],
         };
@@ -785,7 +786,7 @@ mod tests {
             ClientHello {
                 legacy_version: crate::tls::ProtocolVersion::TLSv1_2.into(),
                 random: crate::tls::codec::ClientRandom([0x11; 32]),
-                session_id: alloc::vec![0xab; n].into(),
+                session_id: SessionId::of(alloc::vec![0xab; n]),
                 cipher_suites: alloc::vec![CipherSuite::AES_128_GCM_SHA256],
                 extensions: alloc::vec![(
                     ExtensionType::SUPPORTED_VERSIONS,
@@ -804,7 +805,7 @@ mod tests {
         let sh = |n: usize| {
             ServerHello {
                 random: crate::tls::codec::ServerRandom([0x22; 32]),
-                session_id: alloc::vec![0xcd; n].into(),
+                session_id: SessionId::of(alloc::vec![0xcd; n]),
                 cipher_suite: CipherSuite::AES_128_GCM_SHA256,
                 extensions: alloc::vec![(
                     ExtensionType::SUPPORTED_VERSIONS,
@@ -937,6 +938,80 @@ mod tests {
             assert_eq!(validate_new_session_ticket(&message[4..]), expected);
         }
     }
+
+    /// A server may put into a `CertificateRequest` and a `NewSessionTicket`
+    /// what we never sent. Unknown extensions are ignored there, among them
+    /// the private code point of the stapled CRL, and known ones that have no
+    /// place are refused (RFC 8446 §4.2).
+    #[test]
+    fn requests_and_tickets_refuse_only_misplaced_extensions() {
+        use ExtensionType as Ty;
+        const SIGNED_CERTIFICATE_TIMESTAMP: Ty = Ty::numbered(0x0012);
+        const GREASE: Ty = Ty::numbered(0x1a1a);
+        let block = |extensions: &[(Ty, &[u8])]| {
+            let all: Vec<_> = extensions.iter().map(|(ty, b)| (*ty, b.to_vec())).collect();
+            let mut out = Vec::new();
+            encode_extensions(&mut out, &all);
+            out
+        };
+        let requested = |extra: &[(Ty, &[u8])]| {
+            let mut extensions = alloc::vec![(Ty::SIGNATURE_ALGORITHMS, &[0, 2, 8, 7][..])];
+            extensions.extend_from_slice(extra);
+            let body = [&[0][..], &block(&extensions)].concat();
+            parse_certificate_request_13(&body).map(drop)
+        };
+        let ticket = |extensions: &[(Ty, &[u8])]| {
+            let mut body = alloc::vec![0, 0, 0, 60, 0, 0, 0, 0, 1, 7, 0, 1, 9];
+            body.extend_from_slice(&block(extensions));
+            validate_new_session_ticket(&body)
+        };
+        // Go's server asks for a staple and for timestamps like this.
+        for (ty, body) in [
+            (Ty::STATUS_REQUEST, &[][..]),
+            (SIGNED_CERTIFICATE_TIMESTAMP, &[]),
+            (Ty::COMPRESS_CERTIFICATE, &[2, 0, 1]),
+            (GREASE, &[]),
+            (Ty::STAPLED_CRL, &[]),
+        ] {
+            assert_eq!(requested(&[(ty, body)]), Ok(()), "{ty:?}");
+        }
+        let cert = Ty::SIGNATURE_ALGORITHMS_CERT;
+        let empty = Message::CertificateRequest.extension(cert);
+        assert_eq!(
+            requested(&[(cert, &[0, 0])]),
+            Err(empty.breaks(FormRule::Empty))
+        );
+        let early = (Ty::EARLY_DATA, &[0, 0, 1, 0][..]);
+        assert_eq!(ticket(&[early]), Ok(()));
+        let short = Message::NewSessionTicket.extension(Ty::EARLY_DATA);
+        assert_eq!(
+            ticket(&[(Ty::EARLY_DATA, &[0, 1, 0])]),
+            Err(short.breaks(FormRule::Length))
+        );
+        let misplaced = |message, ty| {
+            let rule = ExtensionRule::Misplaced;
+            Err(ProtocolFault::Extension(message, ty, rule).into())
+        };
+        let in_request = |ty| misplaced(Message::CertificateRequest, ty);
+        let in_ticket = |ty| misplaced(Message::NewSessionTicket, ty);
+        for ty in [GREASE, Ty::STAPLED_CRL] {
+            assert_eq!(ticket(&[(ty, &[])]), Ok(()), "{ty:?}");
+        }
+        for ty in [Ty::KEY_SHARE, Ty::SERVER_NAME, Ty::ALPN] {
+            assert_eq!(requested(&[(ty, &[])]), in_request(ty));
+            assert_eq!(ticket(&[(ty, &[])]), in_ticket(ty));
+        }
+        assert_eq!(requested(&[early]), in_request(Ty::EARLY_DATA));
+        let status = ticket(&[(Ty::STATUS_REQUEST, &[])]);
+        assert_eq!(status, in_ticket(Ty::STATUS_REQUEST));
+        // Nor does one come twice, known or not.
+        let other = Ty::numbered(0xff05);
+        let twice = ExtensionRule::Twice;
+        assert_eq!(
+            requested(&[(other, &[]), (other, &[])]),
+            Err(ProtocolFault::Extension(Message::CertificateRequest, other, twice).into())
+        );
+    }
 }
 
 #[test]
@@ -944,7 +1019,7 @@ fn debug_omits_payloads() {
     let hello = ClientHello {
         legacy_version: crate::tls::ProtocolVersion::TLSv1_2.into(),
         random: crate::tls::codec::ClientRandom([219; 32]),
-        session_id: alloc::vec![219;32].into(),
+        session_id: SessionId::of(alloc::vec![219;32]),
         cipher_suites: Vec::new(),
         extensions: Vec::new(),
     };

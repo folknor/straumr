@@ -9,7 +9,7 @@
 pub(crate) mod codec;
 pub(crate) mod config;
 pub(crate) mod conn;
-mod connection;
+pub(crate) mod connection;
 pub(crate) mod crypto;
 mod error;
 mod fault;
@@ -20,9 +20,6 @@ mod judgement;
 pub(crate) mod keylog;
 pub(crate) mod limits;
 pub(crate) mod opts;
-#[cfg(test)]
-#[path = "tests/pair.rs"]
-pub(crate) mod pair;
 pub(crate) mod peek;
 #[cfg(test)]
 pub(crate) use straumr_pki::{OcspCheckError, VerifiedStaple};

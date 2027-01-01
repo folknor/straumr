@@ -37,10 +37,6 @@ impl Shared {
     pub(in crate::tls::crypto) fn bytes(&self) -> &[u8] {
         &self.0
     }
-    #[cfg(test)]
-    pub(crate) fn fixture(bytes: &[u8]) -> Self {
-        Self(Zeroizing::new(bytes.to_vec()))
-    }
 }
 
 /// The input to HKDF-Extract that a group makes.
@@ -126,7 +122,7 @@ impl Shares {
         } in entries
         {
             let (share, key) = reservation.share();
-            shares.push((group, super::outgoing(share)));
+            shares.push((group, share));
             keys.push(Entry { group, key });
         }
         Self {
@@ -243,7 +239,7 @@ pub(crate) fn server(
     let group = share.group;
     let (bytes, secret) = answer(group, share.bytes, rng)?;
     Ok(Answer {
-        share: extension::server_key_share(group, &super::outgoing(bytes)),
+        share: extension::server_key_share(group, &bytes),
         shared: Shared(secret),
     })
 }
@@ -322,6 +318,43 @@ fn joined(first: &[u8], second: &[u8]) -> EcdheSecret {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A retry sends a key that was not sent before, and only that one can answer: also where
+    /// both groups have a share of X25519 in them, whichever of them came first.
+    #[test]
+    fn a_retry_has_a_key_of_its_own() {
+        let mut rng = crate::test_util::drbg(b"retry", b"nonce");
+        let only = |(ty, body): RawExtension| {
+            assert_eq!(ty, crate::tls::codec::ExtensionType::KEY_SHARE);
+            let shares = extension::parse_client_key_shares(&body).unwrap();
+            let [(group, bytes)] = &shares[..] else {
+                panic!("one share and not {}", shares.len());
+            };
+            // X25519 is behind ML-KEM in the hybrid.
+            (*group, bytes.clone(), bytes[bytes.len() - 32..].to_vec())
+        };
+        for (sent, asked) in [
+            (Group::X25519, Group::X25519MlKem768),
+            (Group::X25519MlKem768, Group::X25519),
+        ] {
+            let exchange = ClientExchange::new(&[sent, asked], &[sent], &mut rng).unwrap();
+            let first = only(exchange.extension());
+            assert_eq!(first.0, sent.to_wire());
+            let shares = exchange.retry(Some(asked)).unwrap();
+            let second = only(shares.extension());
+            assert_eq!(second.0, asked.to_wire());
+            assert_ne!(first.2, second.2, "the key of {sent:?} was sent again");
+
+            let share = crate::tls::codec::offer::ClientShare {
+                group: asked,
+                bytes: &second.1,
+            };
+            let answer = server(share, &mut rng).unwrap();
+            let share = extension::parse_server_key_share(&answer.share.1).unwrap();
+            let agreed = shares.agree(share).unwrap();
+            assert_eq!(agreed.bytes(), answer.shared.bytes());
+        }
+    }
 
     #[test]
     fn unknown_groups_cannot_enter_the_exchange() {

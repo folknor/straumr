@@ -15,11 +15,6 @@ use alloc::sync::Arc;
 pub(crate) struct CompiledClient {
     pub(crate) common: Arc<ClientCommon>,
     pub(crate) plan: Arc<Offer>,
-    #[cfg(test)]
-    pub(crate) test_wire_record_limit: Option<u16>,
-    #[cfg(test)]
-    pub(crate) test_signature_algorithms:
-        Option<alloc::vec::Vec<super::super::codec::SignatureScheme>>,
 }
 
 impl CompiledClient {
@@ -55,10 +50,6 @@ impl CompiledClient {
                 identity: own,
             }),
             plan: Arc::new(plan),
-            #[cfg(test)]
-            test_wire_record_limit: None,
-            #[cfg(test)]
-            test_signature_algorithms: None,
         })
     }
 }
@@ -99,10 +90,6 @@ impl ServerEngines {
             common,
             identity,
             client_auth,
-            #[cfg(test)]
-            chain_ocsp_responses,
-            #[cfg(test)]
-                unchecked_staples: _,
         } = settings;
         let own = Arc::new(EngineIdentity::new(identity.identity(), signing));
         let shared = Arc::new(ServerCommon {
@@ -117,8 +104,6 @@ impl ServerEngines {
                 Arc::clone(&own),
                 &plan,
                 identity.crl.clone(),
-                #[cfg(test)]
-                chain_ocsp_responses.clone(),
             ))
         };
         let tls12 = || {

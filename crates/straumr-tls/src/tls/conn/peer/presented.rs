@@ -96,9 +96,147 @@ impl ServerCertificates {
         self.crl.as_deref()
     }
     pub(super) fn for_reporting(self) -> Self {
-        #[cfg(not(test))]
-        return Self { crl: None, ..self };
-        #[cfg(test)]
-        self
+        Self { crl: None, ..self }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tls::ExtensionRule::{self, Misplaced, Unasked};
+    use crate::tls::codec::{ExtensionType, with_len_u16, with_len_u24};
+
+    type Extensions<'a> = &'a [(ExtensionType, &'a [u8])];
+
+    /// A server's `Certificate` body, one entry for each list of extensions.
+    fn body(entries: &[Extensions<'_>]) -> Vec<u8> {
+        let mut body = alloc::vec![0u8];
+        with_len_u24(&mut body, |list| {
+            for extensions in entries {
+                with_len_u24(list, |der| der.extend_from_slice(&[0x30, 0x00]));
+                with_len_u16(list, |block| {
+                    for (ty, body) in *extensions {
+                        block.extend_from_slice(&ty.codepoint().to_be_bytes());
+                        with_len_u16(block, |b| b.extend_from_slice(body));
+                    }
+                });
+            }
+        });
+        body
+    }
+
+    fn fault(ty: ExtensionType, rule: ExtensionRule) -> Error {
+        Fault::Extension(Message::Certificate, ty, rule).into()
+    }
+
+    /// What a client that wants OCSP responses says in its hello, and perhaps a CRL.
+    fn offered(crl: bool) -> Vec<RawExtension> {
+        let mut all = alloc::vec![
+            ext::status_request_ocsp(),
+            ext::client_supported_versions(),
+            ext::signature_algorithms(),
+        ];
+        if crl {
+            all.push(ext::stapled_crl_request());
+        }
+        all
+    }
+
+    /// A stapled CRL counts on an X.509 leaf whose client asked for one.
+    /// Unasked it is `unsupported_extension` wherever it is (RFC 8446 §4.2),
+    /// and asked for but on another entry it is refused rather than
+    /// overlooked. Verification does not come into it.
+    #[test]
+    fn a_stapled_crl_is_taken_from_an_x509_leaf_that_was_asked() {
+        const CRL: Extensions<'_> = &[(ExtensionType::STAPLED_CRL, &[0xaa])];
+        let unasked = || fault(ExtensionType::STAPLED_CRL, Unasked);
+        for (asked, entries, expected) in [
+            (true, [&[][..], &[]], Ok(None)),
+            (true, [CRL, &[]], Ok(Some(&[0xaa][..]))),
+            (true, [&[], CRL], Err(Fault::CrlAboveLeaf.into())),
+            (false, [&[], &[]], Ok(None)),
+            (false, [CRL, &[]], Err(unasked())),
+            (false, [&[], CRL], Err(unasked())),
+        ] {
+            let shown = ServerCertificates::tls13(&body(&entries), &offered(asked));
+            let crl = shown.as_ref().map(ServerCertificates::crl);
+            assert_eq!(crl, expected.as_ref().copied(), "{asked} {entries:?}");
+        }
+    }
+
+    const SIGNED_CERTIFICATE_TIMESTAMP: ExtensionType = ExtensionType::numbered(0x0012);
+    const GREASE: ExtensionType = ExtensionType::numbered(0x1a1a);
+
+    /// Every extension of every entry in a server's `Certificate` is judged:
+    /// one we did not send is `unsupported_extension`, one that has no place
+    /// there `illegal_parameter` (RFC 8446 §4.2). An OCSP response may be on
+    /// any certificate, and its framing is read wherever it is.
+    #[test]
+    fn every_extension_of_a_server_certificate_is_judged() {
+        type Entry<'a> = Extensions<'a>;
+        type Case<'a> = (&'a [Entry<'a>], Result<&'a [Option<u8>], Error>);
+        const STATUS: ExtensionType = ExtensionType::STATUS_REQUEST;
+        const PLAIN: Entry<'_> = &[];
+        const OCSP: Entry<'_> = &[(STATUS, &[1, 0, 0, 1, 0xaa])];
+        const OTHER_OCSP: Entry<'_> = &[(STATUS, &[1, 0, 0, 1, 0xbb])];
+        const EMPTY_OCSP: Entry<'_> = &[(STATUS, &[1, 0, 0, 0])];
+        const CUT_OCSP: Entry<'_> = &[(STATUS, &[1, 0, 0, 2, 0xaa])];
+        const CUT_OCSP_UNKNOWN: Entry<'_> = &[(STATUS, &[1, 0, 0, 2, 0xaa]), (GREASE, &[])];
+        const NO_OCSP: Entry<'_> = &[(STATUS, &[2, 0, 0, 1, 0xaa])];
+        const SCT: Entry<'_> = &[(SIGNED_CERTIFICATE_TIMESTAMP, &[0, 0])];
+        const UNKNOWN: Entry<'_> = &[(GREASE, &[])];
+        const ALPN: Entry<'_> = &[(ExtensionType::ALPN, &[0, 3, 2, b'h', b'2'])];
+        const COOKIE: Entry<'_> = &[(ExtensionType::COOKIE, &[0, 1, 1])];
+        const KEY_SHARE: Entry<'_> = &[(ExtensionType::KEY_SHARE, &[0, 29])];
+        const VERSIONS: Entry<'_> = &[(ExtensionType::SUPPORTED_VERSIONS, &[3, 4])];
+        let unasked = |ty| Err(fault(ty, Unasked));
+        let misplaced = |ty| Err(fault(ty, Misplaced));
+        let form = |field, rule| Err(Message::Certificate.field(field).breaks(rule));
+        let foreign = || Err(Fault::StatusType(Message::Certificate).into());
+        let cases: &[Case<'_>] = &[
+            (&[], form(Field::Certificates, FormRule::Empty)),
+            (&[PLAIN, PLAIN], Ok(&[None, None])),
+            (&[OCSP, OTHER_OCSP], Ok(&[Some(0xaa), Some(0xbb)])),
+            (&[PLAIN, OTHER_OCSP], Ok(&[None, Some(0xbb)])),
+            (&[CUT_OCSP], form(Field::StatusResponse, FormRule::Short)),
+            (
+                &[PLAIN, CUT_OCSP],
+                form(Field::StatusResponse, FormRule::Short),
+            ),
+            (
+                &[PLAIN, EMPTY_OCSP],
+                form(Field::StatusResponse, FormRule::Empty),
+            ),
+            (&[NO_OCSP], foreign()),
+            (&[PLAIN, NO_OCSP], foreign()),
+            (&[SCT], unasked(SIGNED_CERTIFICATE_TIMESTAMP)),
+            (&[OCSP, SCT], unasked(SIGNED_CERTIFICATE_TIMESTAMP)),
+            (&[UNKNOWN], unasked(GREASE)),
+            (&[PLAIN, UNKNOWN], unasked(GREASE)),
+            // Whether all of an entry may be there comes before what is in any.
+            (&[CUT_OCSP_UNKNOWN], unasked(GREASE)),
+            (&[ALPN], unasked(ExtensionType::ALPN)),
+            // It has no place there either.
+            (&[COOKIE], unasked(ExtensionType::COOKIE)),
+            (&[KEY_SHARE], misplaced(ExtensionType::KEY_SHARE)),
+            (
+                &[PLAIN, VERSIONS],
+                misplaced(ExtensionType::SUPPORTED_VERSIONS),
+            ),
+        ];
+        let mut offered = offered(false);
+        offered.push((ExtensionType::KEY_SHARE, Vec::new()));
+        for (index, (entries, expected)) in cases.iter().enumerate() {
+            let shown = ServerCertificates::tls13(&body(entries), &offered);
+            let staples = shown.map(|shown| {
+                let of = |i| shown.chain().ocsp_response(crate::tls::OcspIndex(i));
+                let all = (0..entries.len()).map(|i| of(i).map(<[u8]>::to_vec));
+                all.collect::<Vec<_>>()
+            });
+            let expected = expected
+                .clone()
+                .map(|staples| staples.iter().map(|s| s.map(|b| alloc::vec![b])).collect());
+            assert_eq!(staples, expected, "case {index}");
+        }
     }
 }

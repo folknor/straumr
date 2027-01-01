@@ -106,14 +106,6 @@ pub(crate) trait RecordLayer: super::records::Writer {
     fn request_key_update(&mut self) -> Result<(), Error> {
         Err(Error::InappropriateState)
     }
-    /// Asks for an update whether or not an earlier request was answered.
-    #[cfg(test)]
-    fn insist_on_key_update(&mut self) -> Result<(), Error> {
-        Err(Error::InappropriateState)
-    }
-    /// One record of application data, whatever the state is.
-    #[cfg(test)]
-    fn send_early(&mut self, data: &[u8]) -> Result<(), Error>;
 }
 
 /// How many `KeyUpdate`s there were. TLS 1.2 has none.
@@ -312,11 +304,6 @@ pub(crate) trait Side: Sized {
         message: Received<'_>,
         branch: Branch,
     ) -> Step<Self>;
-    /// Whether `state` could still derive application secrets.
-    #[cfg(test)]
-    fn holds_key_schedule(_state: &Self::State) -> bool {
-        false
-    }
     fn on_signature(_cx: &mut Cx<'_, Self>, _state: Self::State, _signature: &[u8]) -> Step<Self> {
         Err(Error::Internal(InternalFault::HandshakeState))
     }
@@ -346,8 +333,6 @@ pub(crate) struct Engine<S: Side> {
     observed: Observations,
 
     pub(super) phase: Phase<S>,
-    #[cfg(test)]
-    fixture: Option<(crate::tls::Role, crate::tls::Versions, super::Opening)>,
 }
 
 impl<S: Side> Engine<S> {
@@ -358,8 +343,6 @@ impl<S: Side> Engine<S> {
             observed: Observations::default(),
 
             phase: Phase::Handshaking(Box::new(state)),
-            #[cfg(test)]
-            fixture: None,
         }
     }
 
@@ -514,10 +497,6 @@ impl<S: Side> Engine<S> {
     }
 
     fn drain(&mut self) -> Result<(), Error> {
-        #[cfg(test)]
-        if !self.read_fixture()? {
-            return Ok(());
-        }
         loop {
             // Asked for each message, since the one before it can have changed the answer.
             let next = self.records.next_message(self.inbound());
@@ -649,6 +628,3 @@ impl Inbound {
         Ok(())
     }
 }
-
-#[cfg(test)]
-mod hooks;

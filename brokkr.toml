@@ -528,6 +528,32 @@ region = "code"
 multiline = true
 message = "put #[cfg(test)] at the left margin, on an item of its own, or tests run another verifier than ships"
 
+# The same for the handshakes. A peer that misbehaves is made in `connection/tests`, out of what an
+# honest one sent, and no engine has a mode for it. The tests run the trust of the operating system
+# everywhere, with a machine of their own, so that one `cfg` names `test` beside the systems.
+[[textlint]]
+name = "tls-no-test-switches"
+pattern = '''[^\n][ \t]*#!?\[\s*cfg\b[^\]]*\btest\b|\bcfg_attr\s*\([^\]]*\btest\b|\bnot\s*\(\s*test\b|\bcfg!\s*\([^;{]*\btest\b'''
+except = ['#\[cfg\(all\(feature = "system-trust", any\(windows, target_os = "macos", test\)\)\)\]']
+require_live_paths = true
+paths = ["crates/straumr-tls/src/tls/**/*.rs"]
+region = "code"
+multiline = true
+message = "put #[cfg(test)] at the left margin, on an item of its own, or tests run another TLS than ships"
+
+# An impl of a trait is there for all code, whatever module it is in: with one for tests alone a
+# call in production code can mean something else, or compile, under test alone.
+# The traits and types that only tests have are in the modules of the tests, and this does not look
+# in there: no impl of a trait of production for a type of production belongs in them either.
+[[textlint]]
+name = "tls-no-test-trait-impls"
+pattern = '^#\[cfg\([^\]]*\btest\b[^\]]*\]\s*(?:#\[[^\]]*\]\s*)*(?:unsafe\s+)?impl\b[^{;]*\bfor\b'
+require_live_paths = true
+paths = ["crates/straumr-tls/src/tls/**/*.rs"]
+region = "code"
+multiline = true
+message = "give tests an inherent function in place of the impl of a trait that production code does not have"
+
 # The record-size limits are derived from the 2^14 plaintext fragment cap in
 # one place; elsewhere name `MAX_PLAINTEXT_FRAGMENT` and its relatives.
 [[textlint]]
@@ -1739,7 +1765,7 @@ name = "tls-tests-one-pump"
 pattern = '\b(?:for\s+\w+\s+in\s+\d+\.\.[^{;]*|while\b[^{;]*|loop\s*)\{\s*(?:loop\s*\{\s*)?(?:(?:let\s+(?:mut\s+)?\w+\s*=|drop\(|match)\s*)?\w+\.(?:write_tls|pop|drive|outgoing)\(\)'
 require_live_paths = true
 paths = ["crates/straumr-tls/src/**/*.rs"]
-exclude = ["crates/straumr-tls/src/tls/tests/pair.rs"]
+exclude = ["crates/straumr-tls/src/tls/connection/tests/pair.rs"]
 region = "code"
 multiline = true
 test_code = "only"

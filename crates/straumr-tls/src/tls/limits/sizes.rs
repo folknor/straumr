@@ -42,7 +42,10 @@ impl PeerLimit {
     pub(crate) fn send_cap(self, version: ProtocolVersion) -> usize {
         usize::from(self.0.announced(version) - version.inner_type())
     }
-    #[cfg(test)]
+}
+
+#[cfg(test)]
+impl PeerLimit {
     pub(crate) fn bytes(self) -> u16 {
         self.0.bytes()
     }

@@ -6,8 +6,6 @@ mod certificate;
 pub(crate) mod extension;
 mod handshake;
 pub(crate) mod handshake12;
-#[cfg(test)]
-mod hello_tests;
 pub(crate) mod offer;
 mod primitives;
 mod record;
@@ -44,7 +42,7 @@ pub(crate) use handshake::{
     validate_new_session_ticket,
 };
 #[cfg(test)]
-pub(crate) use handshake::{NewSessionTicket, hs_type};
+pub(crate) use handshake::{NewSessionTicket, SessionId, hs_type};
 #[cfg(test)]
 pub(crate) use handshake12::{CertificateRequest12, ServerKeyExchange, signed_message};
 pub(crate) use primitives::{CipherSuite, GroupCode, legacy_suite_name};
