@@ -408,20 +408,41 @@ fn acceptable_requires_policy() {
     run(&file, |_, _| Outcome::Accepted);
 }
 
-#[test]
-fn vector_inventory() {
-    use std::collections::BTreeSet;
-
-    let mut found = BTreeSet::new();
-    for entry in std::fs::read_dir(vector_directory()).unwrap() {
-        let path = entry.unwrap().path();
-        if path.extension().is_some_and(|ext| ext == "txt") {
-            found.insert(path.file_stem().unwrap().to_str().unwrap().to_string());
-        }
+fn check_inventory(found: &[String], suites: &[(&str, &[&str])]) {
+    let mut registered = Vec::new();
+    for &(suite, names) in suites {
+        assert!(!names.is_empty(), "empty suite {suite}");
+        registered.extend_from_slice(names);
     }
-    let registered = files::ALL.iter().map(ToString::to_string).collect();
+    // Keep duplicates so that two suites claiming a file also fail.
+    registered.sort_unstable();
     assert_eq!(
         found, registered,
         "vector files differ from the suite registry"
     );
+}
+
+#[test]
+fn vector_inventory() {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(vector_directory()).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|ext| ext == "txt") {
+            found.push(path.file_stem().unwrap().to_str().unwrap().to_string());
+        }
+    }
+    found.sort_unstable();
+    check_inventory(&found, files::ALL);
+}
+
+#[test]
+#[should_panic(expected = "vector files differ")]
+fn an_unregistered_vector_fails_inventory() {
+    check_inventory(&["a".into(), "ab".into()], &[("suite", &["a"])]);
+}
+
+#[test]
+#[should_panic(expected = "vector files differ")]
+fn overlapping_suites_fail_inventory() {
+    check_inventory(&["a".into()], &[("one", &["a"]), ("two", &["a"])]);
 }

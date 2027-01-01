@@ -47,40 +47,32 @@ fn macs<D: Digest>() {
     assert!(all_hidden(&okm));
 }
 
-#[test]
-#[ignore = "requires Valgrind Memcheck and a release build"]
-fn hmac_and_hkdf() {
-    check("hash::memcheck::hmac_and_hkdf", || {
-        at_every_level("HMAC and HKDF", || {
-            macs::<Sha1>();
-            macs::<Sha256>();
-            macs::<Sha384>();
-            macs::<Sha512>();
-        })
-        .expect_all(&[
-            (Level::WESTMERE, Kernel::SHA256_XMM_COMPRESS_BLOCKS_SSSE3),
-            (Level::SANDYBRIDGE, Kernel::SHA512_XMM_COMPRESS_BLOCKS_AVX),
-            (Level::HASWELL, Kernel::SHA512_X86_COMPRESS_BLOCKS_AVX2),
-        ]);
-    });
-}
+check!(hmac_and_hkdf, || {
+    at_every_level("HMAC and HKDF", || {
+        macs::<Sha1>();
+        macs::<Sha256>();
+        macs::<Sha384>();
+        macs::<Sha512>();
+    })
+    .expect_all(&[
+        (Level::WESTMERE, Kernel::SHA256_XMM_COMPRESS_BLOCKS_SSSE3),
+        (Level::SANDYBRIDGE, Kernel::SHA512_XMM_COMPRESS_BLOCKS_AVX),
+        (Level::HASWELL, Kernel::SHA512_X86_COMPRESS_BLOCKS_AVX2),
+    ]);
+});
 
-#[test]
-#[ignore = "requires Valgrind Memcheck and a release build"]
-fn passwords() {
-    check("hash::memcheck::passwords", || {
-        at_every_level("PBKDF2", || {
-            let password = bytes(20, true);
-            let mut key = [0; 48];
-            assert_eq!(hidden(&key), 0);
-            kdf::pbkdf2::<Sha256>(
-                crate::kdf::Password(&password),
-                kdf::Salt(b"salt"),
-                core::num::NonZeroU32::new(3).unwrap(),
-                &mut key,
-            )
-            .unwrap();
-            assert!(all_hidden(&key));
-        });
+check!(passwords, || {
+    at_every_level("PBKDF2", || {
+        let password = bytes(20, true);
+        let mut key = [0; 48];
+        assert_eq!(hidden(&key), 0);
+        kdf::pbkdf2::<Sha256>(
+            crate::kdf::Password(&password),
+            kdf::Salt(b"salt"),
+            core::num::NonZeroU32::new(3).unwrap(),
+            &mut key,
+        )
+        .unwrap();
+        assert!(all_hidden(&key));
     });
-}
+});

@@ -1,6 +1,6 @@
 //! DER ECDSA signatures and SPKI public keys on the TLS curves.
 use super::common::{Fields, Outcome, check, outcome_of};
-use super::files;
+use super::files::ecdsa as files;
 use crate::ec::{EcPublicKey, EcdsaSignature};
 use crate::hash::{Sha256, Sha384, Sha512};
 use core::panic;
@@ -34,7 +34,7 @@ fn verify(pk: &EcPublicKey, sha: &str, msg: &[u8], sig: &EcdsaSignature) -> Outc
     })
 }
 
-fn ecdsa_file(file: files::File) {
+fn ecdsa_file(file: super::files::File) {
     check(file, |group, case| {
         let pk = public_key(group);
         match EcdsaSignature::from_der(&case.hex("sig"), pk.curve()) {

@@ -17,6 +17,7 @@ use std::sync::OnceLock;
 #[cfg(any(test, straumr_probe))]
 pub(super) mod machine;
 #[cfg(not(any(test, straumr_probe)))]
+// path: Select the whole machine module here so benchmarks never read test expectations.
 #[path = "process/any_machine.rs"]
 mod machine;
 

@@ -193,7 +193,7 @@ pub(in crate::cpu) use cap::with_only;
 pub(super) fn answer(host: Features, needed: Features) -> bool {
     let yes = cap::capped(host, needed);
     #[cfg(test)]
-    harness::answered(needed, yes);
+    harness_tests::answered(needed, yes);
     yes
 }
 
@@ -212,8 +212,7 @@ pub(crate) mod runs;
 pub(crate) use runs::{Kernel, Runs, returned};
 
 #[cfg(test)]
-pub(crate) use harness::*;
+pub(crate) use harness_tests::*;
 
 #[cfg(test)]
-#[path = "observed/harness_tests.rs"]
-mod harness;
+mod harness_tests;

@@ -13,13 +13,11 @@ pub(crate) mod agreement;
 mod curve25519;
 mod curves;
 #[cfg(test)]
-#[path = "tests/ecdh.rs"]
 mod ecdh_tests;
 mod ecdsa;
 mod key;
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
-#[path = "memcheck_tests.rs"]
-mod memcheck;
+mod memcheck_tests;
 #[cfg(straumr_bench)]
 pub use weierstrass::bench::P256Work;
 mod parameters;

@@ -6,22 +6,18 @@ use super::*;
 use crate::memcheck::{all_hidden, check, hide};
 use alloc::vec;
 
-#[test]
-#[ignore = "requires Valgrind Memcheck and a release build"]
-fn searches() {
-    check("ct::memcheck::searches", || {
-        // Around the words and the blocks of the search.
-        for len in [1, 7, 8, 9, 127, 128, 129, 300, 16385] {
-            for at in [None, Some(0), Some(len / 2), Some(len - 1)] {
-                let mut bytes = vec![0; len];
-                if let Some(at) = at {
-                    bytes[at] = 23;
-                }
-                hide(&mut bytes[..]);
-                let found = last_nonzero(&bytes);
-                assert_eq!(found, at.map(|offset| LastNonzero { byte: 23, offset }));
-                assert!(all_hidden(&bytes));
+check!(searches, || {
+    // Around the words and the blocks of the search.
+    for len in [1, 7, 8, 9, 127, 128, 129, 300, 16385] {
+        for at in [None, Some(0), Some(len / 2), Some(len - 1)] {
+            let mut bytes = vec![0; len];
+            if let Some(at) = at {
+                bytes[at] = 23;
             }
+            hide(&mut bytes[..]);
+            let found = last_nonzero(&bytes);
+            assert_eq!(found, at.map(|offset| LastNonzero { byte: 23, offset }));
+            assert!(all_hidden(&bytes));
         }
-    });
-}
+    }
+});

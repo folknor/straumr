@@ -67,65 +67,53 @@ fn sign(set: ParameterSet, secret: Secret, seed: u8) -> (usize, [bool; 3]) {
     (REJECTED.get(), ACCEPTED.get().map(|hidden| hidden > 0))
 }
 
-#[test]
-#[ignore = "requires Valgrind Memcheck and a release build"]
-fn signing() {
-    check("mldsa::memcheck::signing", || {
-        at_every_level("ML-DSA signing", || {
-            for &set in ParameterSet::ALL {
-                let mut first = false;
-                let mut retried = false;
-                for seed in 0..32 {
-                    let (rejected, accepted) = sign(set, Secret::All, seed);
-                    assert_eq!(accepted, [true; 3], "{set:?}");
-                    first |= rejected == 0;
-                    retried |= rejected >= 2;
-                    if first && retried {
-                        break;
-                    }
+check!(signing, || {
+    at_every_level("ML-DSA signing", || {
+        for &set in ParameterSet::ALL {
+            let mut first = false;
+            let mut retried = false;
+            for seed in 0..32 {
+                let (rejected, accepted) = sign(set, Secret::All, seed);
+                assert_eq!(accepted, [true; 3], "{set:?}");
+                first |= rejected == 0;
+                retried |= rejected >= 2;
+                if first && retried {
+                    break;
                 }
-                assert!(first && retried, "{set:?}");
             }
-        });
-    });
-}
-
-/// The masks by themselves, since making a key and verifying use the same kernels.
-#[test]
-#[ignore = "requires Valgrind Memcheck and a release build"]
-fn masks_of_a_hidden_seed() {
-    check("mldsa::memcheck::masks_of_a_hidden_seed", || {
-        at_every_level("ML-DSA masks", || {
-            for &set in ParameterSet::ALL {
-                let p = set.params();
-                let mut seed = MaskSeed(Zeroizing::new([7; 64]));
-                hide(&mut seed.0[..]);
-                let mut out = vector(p.l, Poly::zero);
-                sample::masks(p, &seed, 0, &mut out);
-                assert_eq!(hidden_in(&out), p.l * N, "{set:?}");
-            }
-        })
-        .expect(
-            crate::cpu::levels::Level::HASWELL,
-            crate::cpu::observed::Kernel::KECCAK_BATCH_AVX2_KECCAK_P_X4,
-        );
-    });
-}
-
-/// One secret at a time, so that none of them hides behind the marks of another.
-#[test]
-#[ignore = "requires Valgrind Memcheck and a release build"]
-fn each_secret_of_a_signature() {
-    check("mldsa::memcheck::each_secret_of_a_signature", || {
-        for (secret, expected) in [
-            (Secret::K, [true; 3]),
-            (Secret::Randomness, [true; 3]),
-            (Secret::S1, [false, true, false]),
-            (Secret::S2, [false, false, true]),
-            (Secret::T0, [false, false, true]),
-        ] {
-            let (_, accepted) = sign(ParameterSet::MlDsa44, secret, 0);
-            assert_eq!(accepted, expected, "{secret:?}");
+            assert!(first && retried, "{set:?}");
         }
     });
-}
+});
+
+// The masks by themselves, since making a key and verifying use the same kernels.
+check!(masks_of_a_hidden_seed, || {
+    at_every_level("ML-DSA masks", || {
+        for &set in ParameterSet::ALL {
+            let p = set.params();
+            let mut seed = MaskSeed(Zeroizing::new([7; 64]));
+            hide(&mut seed.0[..]);
+            let mut out = vector(p.l, Poly::zero);
+            sample::masks(p, &seed, 0, &mut out);
+            assert_eq!(hidden_in(&out), p.l * N, "{set:?}");
+        }
+    })
+    .expect(
+        crate::cpu::levels::Level::HASWELL,
+        crate::cpu::observed::Kernel::KECCAK_BATCH_AVX2_KECCAK_P_X4,
+    );
+});
+
+// One secret at a time, so that none of them hides behind the marks of another.
+check!(each_secret_of_a_signature, || {
+    for (secret, expected) in [
+        (Secret::K, [true; 3]),
+        (Secret::Randomness, [true; 3]),
+        (Secret::S1, [false, true, false]),
+        (Secret::S2, [false, false, true]),
+        (Secret::T0, [false, false, true]),
+    ] {
+        let (_, accepted) = sign(ParameterSet::MlDsa44, secret, 0);
+        assert_eq!(accepted, expected, "{secret:?}");
+    }
+});

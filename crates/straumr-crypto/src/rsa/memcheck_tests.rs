@@ -92,64 +92,52 @@ fn sign(key: &RsaPrivateKey) {
         .unwrap();
 }
 
-#[test]
-#[ignore = "requires Valgrind Memcheck and a release build"]
-fn signing() {
-    check("rsa::memcheck::signing", || {
-        at_every_level("RSA signing", || {
-            sign(&hidden_key(&crate::test_util::rsa_test_key_a()));
-            // More than two factors have more of a CRT.
-            sign(&hidden_key(&fixtures::three_prime_key(b"memcheck")));
-        });
+check!(signing, || {
+    at_every_level("RSA signing", || {
+        sign(&hidden_key(&crate::test_util::rsa_test_key_a()));
+        // More than two factors have more of a CRT.
+        sign(&hidden_key(&fixtures::three_prime_key(b"memcheck")));
     });
-}
+});
 
-/// The ways that are taken when the blinding pair is in use elsewhere and after a fault,
-/// and that the result of each depends on the key until it is released.
-#[test]
-#[ignore = "requires Valgrind Memcheck and a release build"]
-fn the_other_private_operations() {
-    check("rsa::memcheck::the_other_private_operations", || {
-        at_every_level("RSA private operation", || {
-            let mut key = hidden_key(&crate::test_util::rsa_test_key_a());
-            let c = BoxedUint::from_u64(2);
-            let salt = salt_from(&mut rng()).unwrap();
-            let pair = Blinder::draw(&key, 1, &salt, &c).unwrap();
-            assert!(is_secret(pair.a.stored()) && is_secret(pair.b.stored()));
-            assert!(is_secret(&full_for_test(&key, &c, &pair)));
-            let work = || raw_private_checked(&key, &c, &salt).unwrap();
-            let m = key.blinding.cache.held_during(work);
-            assert!(is_secret(&m));
+// The ways that are taken when the blinding pair is in use elsewhere and after a fault,
+// and that the result of each depends on the key until it is released.
+check!(the_other_private_operations, || {
+    at_every_level("RSA private operation", || {
+        let mut key = hidden_key(&crate::test_util::rsa_test_key_a());
+        let c = BoxedUint::from_u64(2);
+        let salt = salt_from(&mut rng()).unwrap();
+        let pair = Blinder::draw(&key, 1, &salt, &c).unwrap();
+        assert!(is_secret(pair.a.stored()) && is_secret(pair.b.stored()));
+        assert!(is_secret(&full_for_test(&key, &c, &pair)));
+        let work = || raw_private_checked(&key, &c, &salt).unwrap();
+        let m = key.blinding.cache.held_during(work);
+        assert!(is_secret(&m));
 
-            key.crt
-                .p
-                .power
-                .corrupt(secret(&BoxedUint::from_u64(0x1337)));
-            let (m, told) = observed(|| raw_private_checked(&key, &c, &salt).unwrap());
-            assert_eq!(told, [Event::RsaFault { recovered: true }]);
-            assert!(is_secret(&m));
-        });
+        key.crt
+            .p
+            .power
+            .corrupt(secret(&BoxedUint::from_u64(0x1337)));
+        let (m, told) = observed(|| raw_private_checked(&key, &c, &salt).unwrap());
+        assert_eq!(told, [Event::RsaFault { recovered: true }]);
+        assert!(is_secret(&m));
     });
-}
+});
 
-#[test]
-#[ignore = "requires Valgrind Memcheck and a release build"]
-fn generation() {
-    check("rsa::memcheck::generation", || {
-        at_every_level("RSA key generation", || {
-            let e = BoxedUint::from_u64(65537);
-            let key = generate(512, &e, &mut rng(), ModulusSizes::SUPPORTED).unwrap();
-            assert_eq!(key.public.modulus().bit_len(), 512);
-            assert!(
-                [
-                    key.crt.p.value.arithmetic(),
-                    key.crt.q.value.arithmetic(),
-                    key.d.arithmetic()
-                ]
-                .into_iter()
-                .all(is_secret)
-            );
-            assert_derived(&key);
-        });
+check!(generation, || {
+    at_every_level("RSA key generation", || {
+        let e = BoxedUint::from_u64(65537);
+        let key = generate(512, &e, &mut rng(), ModulusSizes::SUPPORTED).unwrap();
+        assert_eq!(key.public.modulus().bit_len(), 512);
+        assert!(
+            [
+                key.crt.p.value.arithmetic(),
+                key.crt.q.value.arithmetic(),
+                key.d.arithmetic()
+            ]
+            .into_iter()
+            .all(is_secret)
+        );
+        assert_derived(&key);
     });
-}
+});

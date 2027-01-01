@@ -57,6 +57,7 @@ pub(crate) mod levels;
 #[cfg(any(test, straumr_probe))]
 pub(crate) mod observed;
 #[cfg(not(any(test, straumr_probe)))]
+// path: Select the whole observer module here so production kernels compile without recording.
 #[path = "cpu/unobserved.rs"]
 pub(crate) mod observed;
 #[cfg(target_arch = "aarch64")]
@@ -66,6 +67,7 @@ mod ops_x86;
 #[cfg(any(test, straumr_bench, straumr_probe))]
 pub(crate) mod process;
 #[cfg(not(any(test, straumr_bench, straumr_probe)))]
+// path: Select the whole process module here so shipped builds never read a CPU mask.
 #[path = "cpu/unmasked.rs"]
 mod process;
 

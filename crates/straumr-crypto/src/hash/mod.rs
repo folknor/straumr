@@ -11,8 +11,7 @@ pub(crate) mod keccak;
 #[cfg(feature = "legacy-digests")]
 pub mod legacy;
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
-#[path = "memcheck_tests.rs"]
-mod memcheck;
+mod memcheck_tests;
 mod merkle_damgard;
 #[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64")))]
 mod retention_tests;

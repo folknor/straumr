@@ -44,42 +44,34 @@ macro_rules! round_trip {
     }};
 }
 
-#[test]
-#[ignore = "requires Valgrind Memcheck and a release build"]
-fn key_encapsulation() {
-    check("mlkem::memcheck::key_encapsulation", || {
-        at_every_level("ML-KEM", || {
-            round_trip!(MlKem768, MlKem768DecapsKey, MlKem768Ciphertext);
-            round_trip!(MlKem1024, MlKem1024DecapsKey, MlKem1024Ciphertext);
-        })
-        .expect(
-            crate::cpu::levels::Level::HASWELL,
-            crate::cpu::observed::Kernel::KECCAK_BATCH_AVX2_KECCAK_P_X4,
-        );
-    });
-}
+check!(key_encapsulation, || {
+    at_every_level("ML-KEM", || {
+        round_trip!(MlKem768, MlKem768DecapsKey, MlKem768Ciphertext);
+        round_trip!(MlKem1024, MlKem1024DecapsKey, MlKem1024Ciphertext);
+    })
+    .expect(
+        crate::cpu::levels::Level::HASWELL,
+        crate::cpu::observed::Kernel::KECCAK_BATCH_AVX2_KECCAK_P_X4,
+    );
+});
 
-/// Both seeds by themselves: `d` gives the secret of a sound ciphertext and `z` that of
-/// a refused one.
-#[test]
-#[ignore = "requires Valgrind Memcheck and a release build"]
-fn each_seed_of_a_key() {
-    check("mlkem::memcheck::each_seed_of_a_key", || {
-        let mut refused = [7; MlKem768Ciphertext::BYTES];
-        refused[0] = 0;
-        let refused = MlKem768Ciphertext::from_bytes(refused);
-        // The selection between the two secrets depends on ŝ, and so do both results.
-        let (dk, ek) = MlKem768DecapsKey::from_seeds(&KeySeeds::import(SeedMaterial {
-            d: &secret(1),
-            z: &[2; 32],
-        }));
-        let (ct, _) = ek.encapsulate_deterministic(EncapsulationRandomness(&[3; 32]));
-        assert!(all_hidden(&dk.decapsulate(&ct)[..]));
-        assert!(all_hidden(&dk.decapsulate(&refused)[..]));
-        let (dk, _) = MlKem768DecapsKey::from_seeds(&KeySeeds::import(SeedMaterial {
-            d: &[1; 32],
-            z: &secret(2),
-        }));
-        assert!(all_hidden(&dk.decapsulate(&refused)[..]));
-    });
-}
+// Both seeds by themselves: `d` gives the secret of a sound ciphertext and `z` that of
+// a refused one.
+check!(each_seed_of_a_key, || {
+    let mut refused = [7; MlKem768Ciphertext::BYTES];
+    refused[0] = 0;
+    let refused = MlKem768Ciphertext::from_bytes(refused);
+    // The selection between the two secrets depends on ŝ, and so do both results.
+    let (dk, ek) = MlKem768DecapsKey::from_seeds(&KeySeeds::import(SeedMaterial {
+        d: &secret(1),
+        z: &[2; 32],
+    }));
+    let (ct, _) = ek.encapsulate_deterministic(EncapsulationRandomness(&[3; 32]));
+    assert!(all_hidden(&dk.decapsulate(&ct)[..]));
+    assert!(all_hidden(&dk.decapsulate(&refused)[..]));
+    let (dk, _) = MlKem768DecapsKey::from_seeds(&KeySeeds::import(SeedMaterial {
+        d: &[1; 32],
+        z: &secret(2),
+    }));
+    assert!(all_hidden(&dk.decapsulate(&refused)[..]));
+});

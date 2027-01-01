@@ -113,7 +113,8 @@ mod secret_debug {
 #[cfg(test)]
 mod test_util;
 #[cfg(test)]
-#[path = "tests/wycheproof/mod.rs"]
-mod wycheproof;
+mod tests {
+    mod wycheproof;
+}
 
 pub mod telemetry;

@@ -124,7 +124,7 @@ impl MlDsaPrivateKey {
             bad |= u64::from(weight > limit);
             let rejected = declassify(opaque(bad) != 0);
             #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
-            memcheck::candidate(rejected, digest, &z, &hints);
+            memcheck_tests::candidate(rejected, digest, &z, &hints);
             if rejected {
                 return Ok(None);
             }

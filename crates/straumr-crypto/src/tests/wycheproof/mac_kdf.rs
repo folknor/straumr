@@ -1,5 +1,5 @@
 use super::common::{Fields, Outcome, check, check_at_every_level, check_eq, load, run};
-use super::files;
+use super::files::mac_kdf as files;
 use crate::{
     cipher::{Aes128, Aes256, AesKey, cbc_decrypt_unpad, cbc_pad_encrypt},
     hash::{Digest, Hmac, Sha1, Sha3_256, Sha3_512, Sha256, Sha384, Sha512},

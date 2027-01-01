@@ -1,6 +1,6 @@
 //! PKCS#1 v1.5 signing and verification, and PSS verification including mixed MGF1 digests.
 use super::common::{Expected, Fields, Outcome, check_eq, load, outcome_of, run_with};
-use super::files;
+use super::files::rsa as files;
 use crate::hash::{Sha1, Sha256, Sha384, Sha512};
 use crate::rsa::{Mgf1Scheme, PssSalt, PssSpec};
 use crate::rsa::{RsaPrivateKey, RsaPublicKey};

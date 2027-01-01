@@ -4,13 +4,11 @@ mod codec;
 mod digest_info;
 mod emsa;
 #[cfg(test)]
-#[path = "tests/fixtures.rs"]
 pub(crate) mod fixtures;
 mod key;
 mod keygen;
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
-#[path = "memcheck_tests.rs"]
-mod memcheck;
+mod memcheck_tests;
 mod pkcs1v15;
 pub(crate) mod private_op;
 mod pss;

@@ -7,7 +7,7 @@
 //! give away ([`reveal`]). The client requests are adapted from purecrypto.
 //!
 //! The tests are ignored and started by hand, in a release build. They are the
-//! modules called `memcheck`, one for each family of algorithms, beside what that
+//! modules called `memcheck_tests`, one for each family of algorithms, beside what that
 //! family has to say: which values are secret, and where it can be seen ([`hidden`])
 //! that the marks went into the result. Without that, a test that lost them on the
 //! way would pass.
@@ -122,19 +122,25 @@ impl<R: RngCore> RngCore for HiddenRng<R> {
 }
 impl<R: CryptoRng> CryptoRng for HiddenRng<R> {}
 
-/// Runs `suite` under Memcheck, which must have nothing to report. Call it from a test
-/// with a closure, and with nothing before it.
-pub(crate) fn check<F: Fn()>(test: &str, suite: F) {
-    launch(test, suite, None);
+// Derive the exact libtest child filter from the declaration, including the
+// enclosing module. Libtest omits the crate name from module_path!().
+macro_rules! check {
+    ($name:ident, $suite:expr $(, $expected:literal)? $(,)?) => {
+        #[test]
+        #[ignore = "requires Valgrind Memcheck and a release build"]
+        fn $name() {
+            let (_, test) = concat!(module_path!(), "::", stringify!($name))
+                .split_once("::").expect("test inside a module");
+            $crate::memcheck::launch(test, $suite, check!(@expected $($expected)?));
+        }
+    };
+    (@expected) => { None };
+    (@expected $text:literal) => { Some($text) };
 }
-
-/// The same for a `suite` that Memcheck must report `expected` about.
-pub(crate) fn check_reports<F: Fn()>(test: &str, expected: &str, suite: F) {
-    launch(test, suite, Some(expected));
-}
+pub(crate) use check;
 
 /// Runs the calling test again in a child process under Valgrind, and `suite` there.
-fn launch<F: Fn()>(test: &str, suite: F, expected: Option<&str>) {
+pub(crate) fn launch<F: Fn()>(test: &str, suite: F, expected: Option<&str>) {
     const REPORT: i32 = 97;
     let case = child::Case::new(test, "memcheck");
     if let Some(entered) = case.enter() {
@@ -200,65 +206,49 @@ mod instrument {
         black_box(bytes[at & 255]);
     }
 
-    #[test]
-    #[ignore = "requires Valgrind Memcheck and a release build"]
-    fn a_branch_on_a_secret_is_reported() {
-        check_reports(
-            "memcheck::instrument::a_branch_on_a_secret_is_reported",
-            "Conditional jump",
-            || branch(secret(1)),
-        );
-    }
+    check!(
+        a_branch_on_a_secret_is_reported,
+        || branch(secret(1)),
+        "Conditional jump"
+    );
 
-    #[test]
-    #[ignore = "requires Valgrind Memcheck and a release build"]
-    fn an_address_from_a_secret_is_reported() {
-        check_reports(
-            "memcheck::instrument::an_address_from_a_secret_is_reported",
-            "Use of uninitialised value",
-            || look_up(secret(1)),
-        );
-    }
+    check!(
+        an_address_from_a_secret_is_reported,
+        || look_up(secret(1)),
+        "Use of uninitialised value"
+    );
 
-    /// The one that was handed in, though the one that came back is public.
-    #[test]
-    #[ignore = "requires Valgrind Memcheck and a release build"]
-    fn a_copy_made_before_the_release_is_still_secret() {
-        check_reports(
-            "memcheck::instrument::a_copy_made_before_the_release_is_still_secret",
-            "Conditional jump",
-            || {
-                let value = secret(1);
-                branch(declassify(value));
-                branch(value);
-            },
-        );
-    }
+    // The one that was handed in, though the one that came back is public.
+    check!(
+        a_copy_made_before_the_release_is_still_secret,
+        || {
+            let value = secret(1);
+            branch(declassify(value));
+            branch(value);
+        },
+        "Conditional jump"
+    );
 
-    #[test]
-    #[ignore = "requires Valgrind Memcheck and a release build"]
-    fn a_released_value_is_public_and_its_neighbours_are_not() {
-        check(
-            "memcheck::instrument::a_released_value_is_public_and_its_neighbours_are_not",
-            || {
-                let value = declassify(secret(1));
-                branch(value);
-                look_up(value);
+    check!(
+        a_released_value_is_public_and_its_neighbours_are_not,
+        || {
+            let value = declassify(secret(1));
+            branch(value);
+            look_up(value);
 
-                let mut bytes = [7u8; 600];
-                assert_eq!(hidden(&bytes), 0);
-                hide(&mut bytes);
-                assert!(all_hidden(&bytes));
-                let (_, count, lengths) = released(|| declassify_mut(&mut bytes[100..400]));
-                assert!(all_hidden(&bytes[..100]) && all_hidden(&bytes[400..]));
-                assert_eq!(hidden(&bytes[100..400]), 0);
-                assert_eq!((count, lengths), (1, [0, 300]));
-                for &byte in &bytes[100..400] {
-                    branch(byte.into());
-                }
-            },
-        );
-    }
+            let mut bytes = [7u8; 600];
+            assert_eq!(hidden(&bytes), 0);
+            hide(&mut bytes);
+            assert!(all_hidden(&bytes));
+            let (_, count, lengths) = released(|| declassify_mut(&mut bytes[100..400]));
+            assert!(all_hidden(&bytes[..100]) && all_hidden(&bytes[400..]));
+            assert_eq!(hidden(&bytes[100..400]), 0);
+            assert_eq!((count, lengths), (1, [0, 300]));
+            for &byte in &bytes[100..400] {
+                branch(byte.into());
+            }
+        }
+    );
 }
 
 #[cfg(test)]

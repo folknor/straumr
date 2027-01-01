@@ -3,8 +3,6 @@ use crate::der::{encode_integer, encode_octet_string, encode_sequence, encode_tl
 use crate::hash::sha256;
 use crate::rng::RngCore;
 use crate::test_util::drbg;
-use std::fs;
-use straumr_test_base::Scratch;
 use straumr_test_base::from_hex;
 const SETS: &[ParameterSet] = ParameterSet::ALL;
 
@@ -670,8 +668,6 @@ fn first_verifications_at_once_keep_one_matrix() {
         assert_eq!(places, [kept; 4]);
     }
 }
-
-mod interop;
 
 #[test]
 fn small_stack() {

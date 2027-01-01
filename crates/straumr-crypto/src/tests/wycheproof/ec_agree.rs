@@ -5,7 +5,7 @@
 use super::common::{
     Expected, Fields, Outcome, TestFile, check, check_eq, load, run_at_every_level, run_with,
 };
-use super::files;
+use super::files::ec_agree as files;
 use crate::bignum::BoxedUint;
 use crate::ec::agreement::on_named_curve;
 use crate::ec::{
