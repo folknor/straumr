@@ -13,6 +13,7 @@ publish = false
 license.workspace = true
 
 [dependencies]
+straumr-ssh.workspace = true
 # Exercise event gathering in standalone runs even without a listener.
 # This feature selection is the sole use of the dependency.
 straumr-diagnostics = { workspace = true, features = ["observer"] }

@@ -116,3 +116,5 @@ impl<T: Write> Write for Tap<'_, '_, T> {
 
 #[cfg(test)]
 mod tests;
+
+pub mod ssh;

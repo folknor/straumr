@@ -9,6 +9,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+straumr-crypto.workspace = true
 straumr-base.workspace = true
 straumr-host = { workspace = true, features = ["socket"] }
 

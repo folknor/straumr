@@ -176,7 +176,7 @@ The application fills a store before anything is sent. There is no callback that
 
 ```rust
 let mut hosts = HostStore::new();
-hosts.pin(Scope::exact(&server), key)?;             // this key
+hosts.pin(Scope::exact(&server)?, key)?;             // this key
 hosts.revoke(Scope::any(), old_key)?;               // never this one
 let hosts = hosts.import_known_hosts(text)?;        // text, never a path. Takes the store and gives it back only if all went well
 let trust: HostTrust = hosts.freeze()?;
@@ -184,6 +184,10 @@ let trust: HostTrust = hosts.freeze()?;
 
 - `start` takes the name and port that the application means. A proxy's address or the address that won a race says nothing of trust.
 - Without a usable entry for that server it fails before a byte is sent.
+- Call `HostTrust::resolve` before identification and keep its snapshot for the exchange.
+  `Candidates::schemes` gives the offer order. Check `Candidates::source` with the negotiated
+  scheme and parsed key. The returned entry tells where the pin came from and proves no signature.
+  `HostStore::records` reports import decisions with one-based file and line numbers.
 - Only algorithms that an entry could satisfy are offered. So a server with several keys shows one that we can judge.
 - `HostMatch` can only be made by the verifier, after signature, revocation and entry. Without one there is no way to login in the types.
   It belongs to one exchange and one server, and cannot be carried to another connection.
@@ -191,13 +195,16 @@ let trust: HostTrust = hosts.freeze()?;
 - No host certificates in the first version, so no certificate algorithm is offered. The host trust report has the rules for the day
   that somebody needs them.
 - `known_hosts` text is taken whole or not at all, with the line that failed. A line left out could have been a revocation.
-  A well-formed line with a key of a kind that we do not accept, such as Ed25519, is no failure: ordinary files are full of them. It
-  grants nothing and is reported. Lines with `@cert-authority` are passed over in the same way. Both mean trusting less. A
-  `@revoked` line counts whatever its kind. If it holds a certificate, the key inside is what is revoked, as with OpenSSH. If that key
-  cannot be read, the text is refused.
+  A plain line for a key kind we do not accept grants nothing, is reported and lets the import continue.
+  The same holds for `@cert-authority`. The line must parse, the Base64 must decode and the kind on the
+  line must match the kind inside the blob. For an unknown kind those checks suffice. The rest of the
+  blob is opaque. This also applies to plain `ssh-mldsa87-p384` until we implement it.
+- An unknown kind on a `@revoked` line fails the whole import. Read the fields of known revoked keys,
+  including `ssh-mldsa87-p384`. A revoked key of a kind we never grant may remain reporting metadata alone.
+  If the line holds a certificate, revoke the key inside it, as with OpenSSH. Refuse the text if that key
+  cannot be read. Whenever the fields are parsed, nothing may follow them.
 - Names match as in OpenSSH: lists with commas, `*`, `?`, `!` before a name, which wins within its line, `[host]:port`, and hashed names.
   The last need HMAC-SHA1, for this alone. A hashed line that we could not match might be a revocation, so they are not optional.
-- The kind named in a line has to be the kind inside the key. Nothing may follow the key's own fields.
 - A failed import uses up the store. Else a program that ignores the error would go on without the revocations of that text.
 - Keys are compared as keys, whatever the spelling or the signature's hash. A revoked RSA key is revoked for both.
 - Usable entries are counted after the revocations, before a byte is sent.
@@ -345,6 +352,12 @@ Use the same packetization for both drivers, one data packet per accepted prefix
 the packet cap. Replay through the core with explicit read marks, including EOF only when recorded.
 A replay stream alone has no blocking wait contract. Require finish even for expected refusals.
 
+For SSH capture and replay use `straumr_live::ssh::{capture, replay}`. Call `Fixture::completed`
+once at the end of each identification or packet in either direction. Fragments never advance
+the clock. Use the fixture's entropy and P-384 signer. The five targets for the unpublished
+wire and trust readers are `ssh_wire`, `ssh_clear`, `ssh_identification`, `ssh_key` and `ssh_hosts`.
+Register their readers in the published inventory when changing the package status.
+
 The conformance report lists 68 requirements with the section and the test for each. That table is the plan.
 
 - **Foreign evidence first.** A client that is tested against a server of ours proves little: both can be wrong in the same way. No
@@ -377,8 +390,7 @@ Step 1 is the contract in crates/straumr-ssh and above. Keep the crate unpublish
 construction and in all four workspace sweeps. Switch to the published library lanes with the
 family integration. Remaining steps keep their numbers. Each is done when its tests pass.
 
-2. Side by side: wire types and identification, the trust store with `known_hosts` and the key inside a revoked certificate, the key file decoder, and the
-   recorder with its fixed entropy, clock and signer. Each parser comes with its fuzz target. In straumr-crypto: AES-CTR, bcrypt-pbkdf, the two
+2. Remaining in SSH2b: the key file decoder and its fuzz target. In straumr-crypto: AES-CTR, bcrypt-pbkdf, the two
    parts of an ECDSA signature as numbers, and RSA keys from the fields of OpenSSH's file, which lacks two that ours asks for.
 3. The first exchange whole: negotiation, the hybrid, strict key exchange, the host key judged, `NEWKEYS`, AES-GCM and the first `EXT_INFO`, with
    every message number in every state. Against the two fixtures, then a recording from OpenSSH up to the accepted login service.
