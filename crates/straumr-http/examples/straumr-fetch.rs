@@ -1,6 +1,10 @@
 //! Stream a response to stdout. With the `h2` feature, --h2 offers HTTP/2 to an `https`
 //! server, and --h2-prior-knowledge also speaks it to an `http` one without asking.
 use straumr_http::{BlockingClient, Config, ProtocolPolicy, Request};
+#[expect(
+    clippy::print_stderr,
+    reason = "show status separately from the downloaded body"
+)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(not(feature = "h2"))]
     let protocol = ProtocolPolicy::Http1;

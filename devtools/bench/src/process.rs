@@ -108,6 +108,10 @@ impl std::ops::DerefMut for Process {
 // instead originate in the measured library, so a racing process exit
 // is only additional evidence and cannot override that error.
 impl Drop for Process {
+    #[expect(
+        clippy::print_stderr,
+        reason = "report peer exit status during cleanup"
+    )]
     fn drop(&mut self) {
         if let Ok(Some(status)) = self.0.try_wait()
             && !status.success()

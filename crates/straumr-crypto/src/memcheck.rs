@@ -140,6 +140,7 @@ macro_rules! check {
 pub(crate) use check;
 
 /// Runs the calling test again in a child process under Valgrind, and `suite` there.
+#[expect(clippy::print_stderr, reason = "show the Valgrind child report")]
 pub(crate) fn launch<F: Fn()>(test: &str, suite: F, expected: Option<&str>) {
     const REPORT: i32 = 97;
     let case = child::Case::new(test, "memcheck");

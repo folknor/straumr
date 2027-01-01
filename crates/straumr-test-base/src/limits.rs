@@ -33,6 +33,10 @@ impl Limit {
 }
 
 impl Drop for Limit {
+    #[expect(
+        clippy::print_stderr,
+        reason = "report a failed test limit restoration during drop"
+    )]
     fn drop(&mut self) {
         if let Err(error) = setrlimit(self.0, self.1) {
             if thread::panicking() {

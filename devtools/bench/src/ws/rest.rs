@@ -321,6 +321,10 @@ struct Seen {
 
 /// `ws-blocking-peer`: raw frames on one thread. A byte of its stdin begins the
 /// traffic, the next one ends it, and the end of the input ends the connections.
+#[expect(
+    clippy::print_stdout,
+    reason = "return exchange and keepalive counts to the runner"
+)]
 pub fn peer(args: &mut Args) -> Outcome {
     let quiet = Quiet::parse(args)?;
     args.finish()?;

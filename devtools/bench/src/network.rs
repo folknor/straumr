@@ -22,6 +22,10 @@ use crate::figure::field;
 
 mod bootstrap;
 
+#[expect(
+    clippy::print_stderr,
+    reason = "signal the end of network bootstrap to the runner"
+)]
 pub fn entered() {
     if outside().is_some() {
         eprintln!("{}", bootstrap::END);
@@ -39,6 +43,10 @@ pub(crate) fn outside() -> Option<String> {
 }
 
 #[cfg(target_os = "linux")]
+#[expect(
+    clippy::print_stderr,
+    reason = "signal the start of network bootstrap to the runner"
+)]
 pub fn restart(cmd: &mut std::process::Command, outside: &str) -> crate::common::Failure {
     use std::os::unix::process::CommandExt as _;
     cmd.env(LEFT, format!("{}:{outside}", std::process::id()));

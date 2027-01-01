@@ -9,6 +9,7 @@ use straumr_test_ws::test_env::{MODEL_SEEDS, SOAK_PAIRS, SOAK_ROUNDS};
 
 /// Too short to say anything about growth.
 #[test]
+#[expect(clippy::print_stdout, reason = "report soak workload totals")]
 fn soak_workload_stays_within_bounds() {
     let mut soak = Soak::new(100);
     let mut seen = Seen::default();

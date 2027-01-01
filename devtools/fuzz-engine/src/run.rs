@@ -176,6 +176,7 @@ fn end(initial: usize, left: usize, runs: u64) -> End {
 /// `milestones.txt` lists each target followed by its required marks, sorted and
 /// separated by ` | `. Change the list only when the coverage goal changes.
 /// The caller supplies the exact libtest name so the worker runs this test alone.
+#[expect(clippy::print_stderr, reason = "surface smoke test failures")]
 pub fn smoke(test: &str, targets: &[Target], root: &Path) -> io::Result<()> {
     watchdog::supervise(
         root,
@@ -196,6 +197,7 @@ pub fn smoke(test: &str, targets: &[Target], root: &Path) -> io::Result<()> {
     )
 }
 
+#[expect(clippy::print_stderr, reason = "identify the input before replay")]
 fn replay(
     watch: &mut Watch,
     targets: &[Target],

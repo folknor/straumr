@@ -70,6 +70,10 @@ impl Outcome {
     // The runner accepts a pass only after the supervisor exits successfully.
     // A missing, truncated or duplicated record gives no result. A separate
     // file would need the same protocol plus ownership and cleanup.
+    #[expect(
+        clippy::print_stdout,
+        reason = "emit the terminal record for the fuzz runner"
+    )]
     pub(crate) fn terminal(self, command: Command, name: &str, detail: &str) {
         let (action, seed) = match command {
             Command::Run(seed) => ("run", seed.to_string()),
@@ -105,6 +109,7 @@ impl Outcome {
     }
 }
 
+#[expect(clippy::print_stderr, reason = "report worker failure to the runner")]
 fn complete(command: Command, name: &str, part: Part, result: Result<String, RunError>) {
     let (outcome, detail) = match result {
         Ok(detail) => (Outcome::Passed, detail),
@@ -116,6 +121,10 @@ fn complete(command: Command, name: &str, part: Part, result: Result<String, Run
     outcome.finish(command, name, part, &detail);
 }
 
+#[expect(
+    clippy::print_stdout,
+    reason = "send target discovery records to the runner"
+)]
 fn inventory(targets: &[Target]) {
     println!("max-seconds:{MAX_SECONDS}");
     for target in targets {
@@ -124,6 +133,7 @@ fn inventory(targets: &[Target]) {
 }
 
 /// The run has passed only with its last part, which says so for all of them.
+#[expect(clippy::print_stdout, reason = "emit the completed fuzz run report")]
 fn finish(name: &str, random: u64, part: Part, report: Result<Report, RunError>) {
     let command = Command::Run(random);
     let report = match report {
@@ -143,6 +153,11 @@ fn finish(name: &str, random: u64, part: Part, report: Result<Report, RunError>)
 /// Runs from the package root supplied by the caller for corpus and artifact paths.
 /// `BINARY run TARGET SECONDS [SEED]`, `BINARY minimise TARGET`, or
 /// `BINARY replay TARGET FILE`.
+#[expect(
+    clippy::print_stderr,
+    clippy::print_stdout,
+    reason = "emit CLI results and reproduction seeds"
+)]
 pub fn main(targets: &[Target], root: &Path) -> io::Result<()> {
     check_names(targets)?;
     // Validate before any supervisor or worker can start a target, including
@@ -272,6 +287,10 @@ mod tests {
     // actual exits, worker recovery and stdout without starting an interpreter.
     #[cfg(target_os = "linux")]
     #[test]
+    #[expect(
+        clippy::print_stdout,
+        reason = "exercise the runner transcript protocol"
+    )]
     fn runner_protocol() {
         use std::{
             env,

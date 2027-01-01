@@ -34,8 +34,14 @@ Left out, on purpose:
   there says with `panic!` what it found. State there is held in a type that has what it needs, or its lack is
   an `Error`. The lints do not see an index out of range, a slice of the wrong length, an
   overflow or an `assert!`, nor what the functions of other modules and crates do.
-- `print_stdout` and `print_stderr`: event logging goes through the optional
-  adapter in `straumr-diagnostics`, which `diagnostic-facade-owner` guards.
+
+The workspace denies `print_stdout`, `print_stderr` and `dbg_macro`. Library
+events go through `straumr-diagnostics`. The `no-output-handles` textlint
+also checks library source for direct access to stdout and stderr. The
+lock-order check makes one best-effort write before aborting because it
+cannot safely call an observer. Mark such an exception with `// direct output:`
+and its reason. A test, example or tool that needs a print macro puts a
+reasoned `#[expect]` on the statement or function that produces the output.
 
 Test macros go on their own `#[cfg(test)]` `extern crate` item.
 `test-macro-imports` rejects a test-conditional `macro_use` inside `cfg_attr`.
@@ -96,6 +102,29 @@ things to know:
 
 The release check, `scripts/check_release.py`, builds the pages of the published crates once
 more, with every feature, and takes no exceptions.
+
+## Files embedded in Rust
+
+In `crates/` and `devtools/`, use modules for code and a test kit for
+fixtures shared across crates. The rules cover tests, macro bodies and
+inactive configurations. Two forms need no explanation.
+
+- `#[doc = include_str!("../README.md")]` keeps the crate's front page
+  and its doctests together. It also works inside `cfg_attr`.
+- `include_bytes!` and `include_str!` can load the crate's own `testdata/`
+  so tests have their inputs regardless of the working directory.
+
+Use a plain literal with exactly enough `../` components to reach the crate
+root. Brokkr checks the macro names, including imports and aliases.
+The script tests check each path from the source file against the nearest
+Cargo manifest. A symlink, a computed path or a path into another crate
+needs a reason even if its spelling contains `testdata/`.
+
+For any other include, put `// embedded:` followed by the reason on the
+line immediately above it. For `#[path]`, including a conditional selection,
+use `// path:` there and explain why ordinary module lookup will not do.
+Keep each exception on its own line. These source checks cannot see files
+read by an external procedural macro or at run time.
 
 ## Options of connected sockets
 

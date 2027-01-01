@@ -26,6 +26,7 @@ impl Iteration {
 }
 
 impl Drop for Iteration {
+    #[expect(clippy::print_stderr, reason = "report benchmark cleanup failure")]
     fn drop(&mut self) {
         if let Err(error) = std::fs::remove_dir_all(&self.0) {
             if std::thread::panicking() {

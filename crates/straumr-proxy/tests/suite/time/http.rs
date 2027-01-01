@@ -117,6 +117,10 @@ fn a_deadline_of_the_client_is_reported_with_its_cause() {
 /// a second later. A limit of the connector ends the wait of both. The deadline
 /// of the first is only its own, and the second goes on to dial.
 #[test]
+#[expect(
+    clippy::print_stderr,
+    reason = "explain the forced exit before threads can hang"
+)]
 fn only_the_connectors_own_limit_ends_the_wait_of_others() {
     use straumr_http::{ErrorKind, ProtocolPolicy};
     let second = Duration::from_secs(1);

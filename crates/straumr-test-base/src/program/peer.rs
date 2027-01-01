@@ -30,6 +30,10 @@ fn close_stdout() {
     }
 }
 
+#[expect(
+    clippy::print_stdout,
+    reason = "return the requested environment value to the parent test"
+)]
 fn main() {
     let exe = env::current_exe().unwrap();
     let bytes = fs::read(plan(&exe)).unwrap();

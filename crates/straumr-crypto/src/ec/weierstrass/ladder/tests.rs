@@ -564,7 +564,7 @@ fn derive_table<C: CurveParams<L>, const L: usize>(
 /// Print the Rust constants with `brokkr test -p straumr-crypto --sweep all generate_prime_tables`.
 #[test]
 #[ignore = "prints the generator tables"]
-#[allow(
+#[expect(
     clippy::print_stdout,
     reason = "the generated Rust source is the output"
 )]

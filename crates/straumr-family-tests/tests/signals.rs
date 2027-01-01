@@ -334,6 +334,10 @@ impl Reader {
 const READER: child::Case<'static> = child::Case::new("the_child_reads", "read");
 
 #[test]
+#[expect(
+    clippy::print_stdout,
+    reason = "send the read result to the parent test"
+)]
 fn the_child_reads() {
     let Some(entered) = READER.enter() else {
         return;

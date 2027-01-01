@@ -59,6 +59,7 @@ pub(super) fn violated(next: &str, held: &Held, at: &Location<'_>) -> ! {
     let (names, of) = (names.join(", "), held.of.get().1);
     // One best-effort write. A backtrace can itself need locks.
     let message = format!("straumr: {next} with a lock held: {names} of {of}\nat {at}\n");
+    // direct output: a lock violation must abort without invoking a logger or observer.
     end(std::io::stderr(), message.as_bytes())
 }
 

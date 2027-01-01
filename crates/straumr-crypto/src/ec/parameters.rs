@@ -174,6 +174,7 @@ mod tests {
         ($name:literal) => {
             (
                 $name,
+                // embedded: each curve name selects its matching explicit parameter fixture.
                 include_bytes!(concat!("../../testdata/ec-explicit/params-", $name, ".der"))
                     as &[u8],
             )

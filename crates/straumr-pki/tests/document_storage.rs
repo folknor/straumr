@@ -24,6 +24,7 @@ type Status = (
     Result<Option<SctList>, Error>,
 );
 
+#[expect(clippy::print_stdout, reason = "report document storage measurements")]
 fn report(kind: &str, rows: usize, bytes: usize, m: Measured, before: usize, after: usize) {
     let retained = usize::try_from(m.net_bytes).unwrap();
     assert!(retained >= bytes + before);

@@ -474,6 +474,10 @@ fn listen(stream: TcpStream, counts: &Counts) {
 }
 
 /// One connection. That its client has gone is no failure.
+#[expect(
+    clippy::print_stderr,
+    reason = "diagnose unexpected traffic at the benchmark peer"
+)]
 fn serve(stream: TcpStream, place: Place, warm: u16, counts: &Counts) {
     let mut wire = BufReader::with_capacity(64 * 1024, stream);
     let mut route = None;
@@ -715,6 +719,7 @@ fn bulk(wire: &mut Wire, down: bool, count: u64) -> Result<(), Trouble> {
 
 /// Answers from two threads: one takes questions, and one gives each answer when
 /// it is due, which is in the order that they came.
+#[expect(clippy::print_stderr, reason = "report lost benchmark DNS replies")]
 fn name_server(delay: Duration, counts: Arc<Counts>) -> Outcome {
     let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 53)).map_err(io_text("the name server"))?;
     let answers = socket.try_clone().map_err(io_text("the name server"))?;

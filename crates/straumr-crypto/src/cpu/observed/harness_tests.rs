@@ -112,6 +112,10 @@ impl Coverage {
     /// reaching a kernel is no evidence about it. A call with nothing to do
     /// counts too, so the suite must give it enough input.
     #[track_caller]
+    #[expect(
+        clippy::print_stderr,
+        reason = "report which kernel the CPU test reached"
+    )]
     pub(crate) fn expect(&self, required: Level, entry: Kernel) -> &Self {
         let level = required.name;
         let kernel = entry.path;
@@ -150,6 +154,10 @@ impl Coverage {
 /// A state keeps the kernel it was made with, and one made outside would
 /// carry it into every level. A suite must not spawn threads (the level is this
 /// thread's) or nest.
+#[expect(
+    clippy::print_stderr,
+    reason = "record the CPU levels exercised or skipped"
+)]
 pub(crate) fn at_every_level(what: &'static str, suite: impl Fn()) -> Coverage {
     struct StopTracing;
     impl Drop for StopTracing {

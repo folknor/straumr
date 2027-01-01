@@ -163,6 +163,8 @@ cast_possible_truncation = "deny"
 cast_possible_wrap = "deny"
 # Safety: no debug/placeholder code
 dbg_macro = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
 todo = "deny"
 
 [profile.dev.package."*"]

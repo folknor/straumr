@@ -4,6 +4,7 @@ use std::process::ExitCode;
 use straumr_bench::{common, manifest};
 mod fixtures;
 
+#[expect(clippy::print_stderr, reason = "report fixture generator errors")]
 fn main() -> ExitCode {
     let words = std::env::args_os().skip(1).collect::<Vec<_>>();
     let mut args = match common::Args::parse(&words) {

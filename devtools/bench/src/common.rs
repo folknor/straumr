@@ -51,6 +51,10 @@ impl Failure {
     pub fn terminate(self, peer: bool) -> ! {
         std::process::exit(i32::from(self.print(peer)))
     }
+    #[expect(
+        clippy::print_stderr,
+        reason = "report the bench failure to the runner"
+    )]
     fn print(self, peer: bool) -> u8 {
         let prefix = if peer { "peer-error" } else { "error" };
         eprintln!(

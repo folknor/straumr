@@ -316,6 +316,7 @@ fn test_client_conn_and_stateless_parser_agree_on_every_mutation() {
 }
 
 #[test]
+#[expect(clippy::print_stderr, reason = "report the mutation distribution")]
 fn test_every_single_byte_mutation_agrees_or_is_a_documented_refusal() {
     let mut failures = Vec::new();
     let mut tally: BTreeMap<String, usize> = BTreeMap::new();
@@ -349,6 +350,10 @@ fn test_every_single_byte_mutation_agrees_or_is_a_documented_refusal() {
 }
 
 #[test]
+#[expect(
+    clippy::print_stderr,
+    reason = "report differences from the reference parser"
+)]
 fn test_stricter_refusals_are_counted_by_variant() {
     // Where this crate refuses what httparse accepts, grouped by variant: the
     // published "where this crate is stricter than httparse" numbers for
@@ -398,6 +403,7 @@ fn test_stricter_refusals_are_counted_by_variant() {
 }
 
 #[test]
+#[expect(clippy::print_stderr, reason = "report the differential test outcomes")]
 fn test_targeted_smuggling_shapes_never_disagree() {
     // Shapes that split a client from an intermediary in the wild. Either
     // both accept the same head, or this crate refuses for a documented

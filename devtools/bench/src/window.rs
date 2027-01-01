@@ -72,6 +72,10 @@ impl Markers {
             && !self.lost.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    #[expect(
+        clippy::print_stderr,
+        reason = "report a missing measurement marker channel"
+    )]
     pub fn mark(&self, name: &str) {
         let Some(path) = &self.path else { return };
         let Some(fifo) = self.fifo.get_or_init(|| {

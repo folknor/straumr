@@ -29,6 +29,41 @@ import vectors
 from test_scratch import SETTING, main as scratch_main, run_directory, scratch
 
 
+def file_exceptions(crate, source, text):
+    """Check each candidate separately, even when brokkr excused the whole line.
+
+    Require a plain spelling for automatic exceptions. Code regions, including
+    comments between tokens, are checked by brokkr with the Rust lexer.
+    """
+    lines = text.splitlines()
+    used = set()
+    sites = re.compile(r'\binclude(?:_str|_bytes)?\b(?=\s*(?:!|/|as\b|[,;}]))'
+                       r'|#\s*!?\s*\[\s*(?:r#)?(?:cfg_attr\s*\([^\]]*?\b)?path\s*=')
+    for site in sites.finditer(text):
+        start = site.start()
+        line = text.count("\n", 0, start)
+        if lines[line].lstrip().startswith("//"):
+            continue
+        marker = "path" if site[0].startswith("#") else "embedded"
+        if site[0] in ("include_str", "include_bytes"):
+            literal = re.match(r'\s*!\s*\(\s*"([^"\\:]+)"\s*,?\s*\)', text[site.end():])
+            if literal:
+                # Climb exactly to the package root. Even a path that leaves
+                # and comes back or traverses a symlink needs a reason.
+                prefix = "../" * len(source.parent.relative_to(crate).parts)
+                name = literal[1].removeprefix(prefix)
+                readme = (site[0] == "include_str" and name == "README.md"
+                          and re.search(r'\bdoc\s*=\s*$', text[:start]))
+                if literal[1].startswith(prefix) and (readme or name.startswith("testdata/")):
+                    target = crate / name
+                    if ".." not in Path(name).parts and target.resolve() == target and target.is_file():
+                        continue
+        if line and line not in used and re.fullmatch(rf"\s*// {marker}:\s*\S.*", lines[line - 1]):
+            used.add(line)
+            continue
+        yield f"{source}:{line + 1}: explain this exception on the preceding line with // {marker}:"
+
+
 class Checks(unittest.TestCase):
     def test_converter_inventory_rejects_extra_missing_and_repeated_files(self):
         expected = {"wycheproof/a.txt", "wycheproof/ab.txt", "mldsa/full.bin"}
@@ -841,6 +876,49 @@ crate::cpu::observed::kernel_suite! {
             with self.subTest(count=count):
                 self.assertEqual(len(list(required.check_probe(root))), count)
 
+    def test_file_exceptions(self):
+        errors = []
+        for root in ("crates", "devtools"):
+            for source in (release.ROOT / root).rglob("*.rs"):
+                text = source.read_text(encoding="utf-8")
+                if "include" in text or "path" in text:
+                    crate = next(parent for parent in source.parents if (parent / "Cargo.toml").is_file())
+                    errors.extend(file_exceptions(crate, source, text))
+        self.assertFalse(errors, "\n".join(errors))
+
+    def test_file_exception_scope(self):
+        with tempfile.TemporaryDirectory(dir=scratch()) as folder:
+            crate = Path(folder).resolve() / "crate"
+            source = crate / "src/lib.rs"
+            source.parent.mkdir(parents=True)
+            for file in ("README.md", "testdata/a.pem", "../testdata/a.pem", "../other/testdata/a.pem"):
+                path = crate / file
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.touch()
+            if sys.platform != "win32":
+                (crate / "testdata/link").symlink_to(crate.parent / "testdata/a.pem")
+                self.assertTrue(list(file_exceptions(crate, source, 'include_bytes!("../testdata/link")')))
+            for text, count in [
+                ('#[doc = include_str!("../README.md")]', 0),
+                ('write!(out, "These include examples")', 0),
+                ('use renamed::{include_bytes as data};', 1),
+                ('include_str!("../README.md")', 1),
+                ('include_bytes !(\n "../testdata/a.pem"\n)', 0),
+                ('include!("../testdata/a.pem")', 1),
+                ('include_str!("../../testdata/a.pem")', 1),
+                ('include_bytes!("../../other/testdata/a.pem")', 1),
+                ('include_str!("../testdata/../../testdata/a.pem")', 1),
+                ('include_str!("../testdata/a.pem"); include!("x.rs")', 1),
+                ('include_str!(concat!("../testdata/", NAME))', 1),
+                ('// embedded:  \ninclude_str!("../model.rs")', 1),
+                ('// embedded: generated input\ninclude_bytes!(FILE)', 0),
+                ('// embedded: generated input\ninclude_bytes!(FILE); include!(OTHER)', 1),
+                ('// path:\n#[path = "a.rs"]', 1),
+                ('// path: select the platform\n#[cfg_attr(unix, path = "a.rs")]', 0),
+            ]:
+                with self.subTest(text=text):
+                    self.assertEqual(len(list(file_exceptions(crate, source, text))), count)
+
     def test_textlint_examples(self):
         """Check patterns and exceptions with Python re. Brokkr handles paths and Rust regions."""
         config = tomllib.loads((release.ROOT / "brokkr.toml").read_text(encoding="utf-8"))
@@ -1076,7 +1154,30 @@ crate::cpu::observed::kernel_suite! {
             (["crypto-source-owner"], [('#[path = "../../straumr-crypto/src/test_util.rs"]', 1),
                                        ('use straumr_test_crypto::drbg;', 0)]),
             (["server-test-harness-owner"], [("struct Running {", 1)]),
-            (["no-included-code"], [('include!("generated.rs");', 1)]),
+            (["no-included-files"], [
+                ('include!("x.rs")', 1), ('include ! {"x.rs"}', 1),
+                ('include_str!("../model.rs")', 1),
+                ('include_str!("../../straumr-pki/testdata/a.pem")', 1),
+                ('include_str!(\n    "../../../docs/a.md"\n)', 1),
+                ('include_bytes \n ! ["data"]', 1),
+                ('use core::include_str as text;', 1),
+                ('use ::std::{self, include_bytes as data};', 1),
+                ('use renamed::{\n r#include as items,\n};', 1),
+                ('#[doc = include_str!("../README.md")]', 0),
+                ('include_str!("../testdata/a.pem")', 0),
+                ('include_bytes!(\n "../../testdata/a.pem"\n)', 0),
+            ]),
+            (["no-path-modules"], [
+                ('#[path = "support/bind.rs"]', 1),
+                ('#[cfg_attr(unix, path = "a.rs")]', 1),
+                ('#! [cfg_attr(\nany(unix, windows),\n cfg_attr(test, path = "a.rs"))]', 1),
+                ('#[r#path="a.rs"]', 1), ('let path = "a.rs";', 0),
+            ]),
+            (["no-output-handles"], [
+                ("let open = io::stderr;", 1), ("std::io::stdout().lock()", 1), ("io::stderr \n ()", 1),
+                ("use std::io::{self, stdout as output};", 1),
+                ("command.stderr(Stdio::null())", 0),
+            ]),
             (["base64-owner"], [('b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"', 1)]),
             (["calendar-owner"], [("let days = days + 719_468;", 1)]),
             (["proxy-login-status-name"], [("if status == 407 {", 1)]),

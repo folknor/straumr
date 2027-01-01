@@ -476,6 +476,10 @@ mod tests {
 
     // A fresh process per setting, as the dispatcher caches both success and failure.
     #[test]
+    #[expect(
+        clippy::print_stdout,
+        reason = "confirm that the child checked the CPU mask"
+    )]
     fn only_an_unset_mask_defaults_to_host() {
         const CASE: &str = "STRAUMR_FUZZ_MASK_CASE";
         if let Ok(case) = env::var(CASE) {

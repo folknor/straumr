@@ -510,6 +510,10 @@ fn check(
     );
 }
 
+#[expect(
+    clippy::print_stderr,
+    reason = "identify inputs without a second decoder verdict"
+)]
 fn bodies(data: &[u8], marks: &mut Marks) {
     let Some(script) = Script::read(data) else {
         return;

@@ -1,6 +1,7 @@
 use straumr_http::{Client, Config, Request};
 
 #[tokio::main(flavor = "current_thread")]
+#[expect(clippy::print_stdout, reason = "show the response body in the example")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let url = std::env::args()
         .nth(1)

@@ -1,5 +1,6 @@
 use straumr_sftp::{LocalPath, RemotePath, Sftp, SshConfig, UploadCheckpoint, UploadOptions};
 
+#[expect(clippy::print_stdout, reason = "show the completed upload size")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let [host, user, known_hosts, local, remote] = args.as_slice() else {

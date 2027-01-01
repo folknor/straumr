@@ -480,6 +480,10 @@ impl Work {
 }
 
 /// `ws-opening-peer`: the other end over TCP.
+#[expect(
+    clippy::print_stdout,
+    reason = "send verified handshake totals to the runner"
+)]
 pub fn peer(args: &mut Args) -> Outcome {
     let plan = Plan::parse(args)?;
     args.finish()?;

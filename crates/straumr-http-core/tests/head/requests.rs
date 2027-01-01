@@ -276,6 +276,10 @@ fn test_every_single_byte_mutation_agrees_or_is_a_documented_refusal() {
 }
 
 #[test]
+#[expect(
+    clippy::print_stdout,
+    reason = "report differences from the reference parser"
+)]
 fn test_stricter_refusals_are_counted_by_variant() {
     // Where this crate refuses what httparse accepts, grouped by variant: the
     // published "where this crate is stricter than httparse" numbers.

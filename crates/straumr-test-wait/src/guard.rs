@@ -198,6 +198,10 @@ fn text(payload: &(dyn Any + Send)) -> &str {
 }
 
 impl Drop for Guard {
+    #[expect(
+        clippy::print_stderr,
+        reason = "report watchdog failure during another panic"
+    )]
     fn drop(&mut self) {
         // If the watchdog was first, the process ends while this waits for it below.
         let _first = self.state.compare_exchange(RUNS, OVER, SeqCst, SeqCst);

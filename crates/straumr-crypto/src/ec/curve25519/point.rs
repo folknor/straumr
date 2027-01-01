@@ -450,7 +450,7 @@ mod tests {
     /// test keeps the pasted constants honest on every test run.
     #[test]
     #[ignore = "table generator; emits Rust source on stdout"]
-    #[allow(
+    #[expect(
         clippy::print_stdout,
         reason = "the generated Rust source is the output"
     )]

@@ -539,6 +539,7 @@ fn one_connection_serves_every_path_without_a_script() {
 
 #[test]
 #[ignore = "requires public Internet and trusted roots"]
+#[expect(clippy::print_stderr, reason = "record live proxy interop results")]
 fn public_https_through_local_tunnels() {
     use straumr_dial::HttpProtocol;
     use straumr_http::ProtocolPolicy;

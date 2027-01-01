@@ -14,6 +14,7 @@ use straumr_test_tls::validity;
 /// CAs keep a site with an expired certificate online.
 #[test]
 #[ignore = "requires public internet"]
+#[expect(clippy::print_stderr, reason = "record each live handshake verdict")]
 fn pki_public_hosts() {
     use std::sync::{Arc, Mutex};
     use straumr_pki::CertificateReason;
@@ -151,6 +152,10 @@ fn pki_public_hosts() {
 /// and a second apart, under `policy`, with `trust` and what `configure` changes. It prints
 /// what comes of them and judges nothing, but that the list can be read. A line of
 /// the list is `host:port`, with `/smtp` behind it for STARTTLS.
+#[expect(
+    clippy::print_stderr,
+    reason = "emit survey results as each visit finishes"
+)]
 fn survey(
     policy: &ClientPolicy,
     trust: &Trust,

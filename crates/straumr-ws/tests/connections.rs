@@ -86,6 +86,10 @@ straumr_test_wait::isolated_test!(
 );
 
 #[tokio::main(flavor = "current_thread", start_paused = true)]
+#[expect(
+    clippy::print_stdout,
+    reason = "report heap measurements per connection"
+)]
 async fn measure() {
     let (send, _) = broadcast::channel::<PreparedMessage>(4);
     let done = Arc::new(AtomicUsize::new(0));

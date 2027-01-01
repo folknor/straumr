@@ -343,6 +343,7 @@ mod tests {
     const NAME: &str = "child::tests::child_protocol";
 
     #[test]
+    #[expect(clippy::print_stdout, reason = "exercise child output capture")]
     fn child_protocol() {
         if let Some(entered) = enter_selected(NAME) {
             match entered.id() {

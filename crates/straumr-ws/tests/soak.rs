@@ -28,6 +28,7 @@ static GLOBAL: Heap = Heap::new();
 
 #[test]
 #[ignore = "long-running: a soak, see STRAUMR_WS_SOAK_PAIRS and STRAUMR_WS_SOAK_ROUNDS"]
+#[expect(clippy::print_stdout, reason = "report soak results and heap growth")]
 fn test_soak_memory_bounded_no_growth() {
     let pairs = usize::try_from(test_env::SOAK_PAIRS.read()).unwrap();
     let rounds = test_env::SOAK_ROUNDS.read();

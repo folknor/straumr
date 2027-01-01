@@ -4,6 +4,7 @@ use straumr_ws::{ClientHandshake, Dialer, blocking};
 const ADDRESS: &str = "127.0.0.1:8081";
 const TIMEOUT: Duration = Duration::from_secs(5);
 
+#[expect(clippy::print_stdout, reason = "display the echo reply")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dialer = Dialer::new().with_timeout(straumr_base::time::Timeout::After(TIMEOUT));
     let url = format!("ws://{ADDRESS}/ws");

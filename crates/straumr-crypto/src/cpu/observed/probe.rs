@@ -46,6 +46,10 @@ pub fn at_level<R>(level: Level, f: impl FnOnce() -> R) -> R {
 /// Runs `suite` at every level, but once for those that leave the same of
 /// this CPU. It has to make its keys and connections itself.
 #[cfg(all(straumr_probe, target_arch = "x86_64"))]
+#[expect(
+    clippy::print_stderr,
+    reason = "record which CPU level the probe exercises"
+)]
 pub(crate) fn probe_every_level(what: &str, suite: impl Fn()) {
     assert!(cap().is_none(), "{what}: started under a level");
     let mut seen = std::vec::Vec::new();

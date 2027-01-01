@@ -107,6 +107,7 @@ fn watch_dog(port: u16) {
 
 /// Say what the system has of the connections, both ends of them: who owes whom, for
 /// a run that is stuck.
+#[expect(clippy::print_stderr, reason = "diagnose a stalled load run")]
 fn sockets(port: u16) {
     let table = match std::fs::read_to_string("/proc/net/tcp") {
         Ok(table) => table,

@@ -42,6 +42,7 @@ async fn head(peer: &mut TcpStream) -> String {
 }
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "20,000 descriptors, run with brokkr test -p straumr-server scale_idle_tokio"]
+#[expect(clippy::print_stdout, reason = "report idle server measurements")]
 async fn scale_idle_tokio() {
     let listener = TcpListener::loopback();
     let addr = listener.local_addr().unwrap();
@@ -101,6 +102,7 @@ async fn scale_idle_tokio() {
 }
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "2 GiB loopback, run with brokkr test -p straumr-server scale_stream"]
+#[expect(clippy::print_stdout, reason = "report streaming server measurements")]
 async fn scale_stream() {
     const N: u64 = 1 << 30;
     let listener = TcpListener::loopback();

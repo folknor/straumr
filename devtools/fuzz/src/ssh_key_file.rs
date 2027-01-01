@@ -8,8 +8,11 @@ use straumr_ssh::{
     settings::Passphrase,
 };
 
+// embedded: seed the decoder with the SSH crate's valid P-384 key.
 const EC: &[u8] = include_bytes!("../../../crates/straumr-ssh/testdata/p384");
+// embedded: seed the decoder with the SSH crate's valid RSA key.
 const RSA: &[u8] = include_bytes!("../../../crates/straumr-ssh/testdata/rsa");
+// embedded: reuse the SSH crate's encrypted fixture and its known KDF cost.
 const LOCKED: &[u8] = include_bytes!("../../../crates/straumr-ssh/testdata/protected");
 
 fn binary(file: &[u8]) -> Vec<u8> {

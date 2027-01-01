@@ -199,6 +199,7 @@ impl std::fmt::Display for LoopbackProxy {
 }
 
 impl Drop for LoopbackProxy {
+    #[expect(clippy::print_stderr, reason = "report peer failures while unwinding")]
     fn drop(&mut self) {
         // An idle pooled client can outlive the test on its runtime.
         self.peers.stopping.store(true, SeqCst);

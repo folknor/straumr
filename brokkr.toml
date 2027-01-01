@@ -2095,15 +2095,48 @@ region = "code"
 multiline = true
 message = "use the test loopback listener and bounded dial or Peer::loopback"
 
-# Shared code is a module, with a path of its own if need be. An included text takes its names from wherever
-# it lands.
+# Match the names even in grouped imports, renames and macro arguments.
+# A line exception cannot tell where a relative path lands or separate two
+# calls on one line. The file checks in scripts/tests/test_checks.py do both.
 [[textlint]]
-name = "no-included-code"
-pattern = '\binclude!\('
+name = "no-included-files"
+pattern = '\binclude(?:_str|_bytes)?\b(?:\s*!\s*\([^)]*\))?'
 require_live_paths = true
 paths = ["crates/**/*.rs", "devtools/**/*.rs"]
 region = "code"
-message = "make it a module or put shared test code in the kit crate that owns its subject"
+multiline = true
+except = [
+    '\bdoc\s*=\s*include_str\s*!\s*\("\.\./README\.md"\)',
+    '"(?:\.\./)*testdata/[^"\\]+"',
+]
+allow_marker = "// embedded:"
+allow_marker_above = 1
+message = "use a module or the owning test kit, or state why this file is embedded after // embedded:"
+
+[[textlint]]
+name = "no-path-modules"
+pattern = '#\s*!?\s*\[\s*(?:r#)?(?:cfg_attr\s*\([^\]]*?\b)?path\s*='
+require_live_paths = true
+paths = ["crates/**/*.rs", "devtools/**/*.rs"]
+region = "code"
+multiline = true
+allow_marker = "// path:"
+allow_marker_above = 1
+message = "use the module's own file, tests/NAME/main.rs or a shared test kit, or explain the selection after // path:"
+
+# The print lints cover macros. A library must not open the handles either.
+[[textlint]]
+name = "no-output-handles"
+pattern = '::\s*(?:r#)?std(?:out|err)\b|\bstd(?:out|err)\s*\(\s*\)|\buse\s+[^;]*\bstd(?:out|err)\b'
+paths = ["crates/*/src/**/*.rs"]
+exclude = ["crates/straumr-test-*/src/**", "crates/straumr-family-tests/src/**"]
+require_live_paths = true
+region = "code"
+multiline = true
+test_code = "skip"
+allow_marker = "// direct output:"
+allow_marker_above = 1
+message = "report events through straumr-diagnostics"
 
 # One alphabet of Base64 and one calendar for the family. Both rules go by what no other text has:
 # the alphabet in a row, and the days of 400 years. The grammar of a structured field in

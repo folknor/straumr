@@ -675,6 +675,10 @@ mod tests {
     /// `*.example.com` above all. Every case is asked before any is judged, so
     /// the output holds the whole answer of this macOS.
     #[test]
+    #[expect(
+        clippy::print_stdout,
+        reason = "preserve the last CFNetwork result if the next call aborts"
+    )]
     fn exceptions_cover_what_cfnetwork_says() {
         let mut controls = Vec::new();
         let mut differences = Vec::new();

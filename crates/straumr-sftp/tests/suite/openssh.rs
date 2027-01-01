@@ -34,6 +34,10 @@ const HOST: &str = "Sftp.Test.Invalid";
 /// The interop peer comes from test support. Independently exercise the
 /// default SSH selection, which prefers the system installation.
 #[test]
+#[expect(
+    clippy::print_stderr,
+    reason = "identify the SSH peer used by the test"
+)]
 fn default_and_fixture_ssh_programs_accept_the_test_host() {
     let fixture = straumr_test_base::HostTool::Ssh.path();
     let command = SshConfig::new(HOST)

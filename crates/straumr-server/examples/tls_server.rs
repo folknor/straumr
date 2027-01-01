@@ -6,6 +6,10 @@ use straumr_server::{
 
 type HandlerDecision = Decision<fn(Result<Vec<u8>, ReceiveError>) -> Response>;
 
+#[expect(
+    clippy::print_stdout,
+    reason = "give the client the example server certificate"
+)]
 fn main() -> std::io::Result<()> {
     let identity = Identity::self_signed_loopback(&["localhost"])?;
     print!("{}", identity.certificate_pem());

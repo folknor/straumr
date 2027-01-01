@@ -172,6 +172,7 @@ impl From<RunError> for io::Error {
 
 /// Runs every seed of `target`, which has to reach what it states, and returns all the marks
 /// that they state together. Each is named before it runs, for one that ends the process.
+#[expect(clippy::print_stderr, reason = "identify the seed under test")]
 pub(crate) fn check_seeds(
     watch: &mut Watch,
     target: &Target,

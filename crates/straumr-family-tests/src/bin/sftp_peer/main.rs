@@ -11,6 +11,10 @@ use std::{io, thread};
 use straumr_family_tests::sftp_contract::*;
 use straumr_sftp::{StatusCode, proto::kinds};
 
+#[expect(
+    clippy::print_stderr,
+    reason = "stderr is part of the scripted SFTP peer protocol"
+)]
 fn main() -> ExitCode {
     let Some(Invocation { role, life }) = Invocation::parse(std::env::args_os().skip(1)) else {
         eprintln!("usage: sftp_peer ROLE LIFE_MS [ADDRESS PAUSE_MS]");

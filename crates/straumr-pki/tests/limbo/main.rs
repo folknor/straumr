@@ -34,6 +34,10 @@ fn pinned_instant() -> Time {
 }
 
 /// `label` says what was compared, so that no output passes for that of another comparison.
+#[expect(
+    clippy::print_stderr,
+    reason = "record the corpus identity and verdicts"
+)]
 fn run_corpus(label: &str, bytes: &[u8], digest: &str, clock: &Time) {
     std::eprintln!("{label}, SHA-256 {digest}, cases without a time at {clock}");
     let entries = corpus::read(bytes)

@@ -47,6 +47,10 @@ fn runtime(args: &mut Args) -> Result<(usize, tokio::runtime::Runtime)> {
     Ok((count, crate::runtime::host().enable_all().build()?))
 }
 pub fn peer(args: &mut Args) -> Outcome {
+    #[expect(
+        clippy::print_stdout,
+        reason = "report the worker count for the idle benchmark"
+    )]
     fn client_run(args: &mut Args) -> Result<()> {
         let addr = args.string("address")?.parse()?;
         let (count, rt) = runtime(args)?;
@@ -262,6 +266,10 @@ fn spans(arrivals: &[[Instant; BROADCASTS]]) -> [Duration; BROADCASTS] {
     })
 }
 
+#[expect(
+    clippy::print_stdout,
+    reason = "report broadcast latency to the runner"
+)]
 async fn client(addr: SocketAddr, count: usize) -> Result<()> {
     let mut tasks = JoinSet::new();
     let expected = Arc::new(std::array::from_fn::<_, BROADCASTS, _>(payload));

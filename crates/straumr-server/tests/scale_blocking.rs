@@ -32,6 +32,7 @@ fn exchange(s: &mut (impl Read + Write)) {
 
 #[test]
 #[ignore = "24,000 descriptors, run with brokkr test -p straumr-server scale_idle_blocking"]
+#[expect(clippy::print_stdout, reason = "report blocking server measurements")]
 fn scale_idle_blocking() {
     const N: usize = 12000;
     let listener = TcpListener::loopback();

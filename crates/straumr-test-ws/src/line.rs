@@ -664,6 +664,7 @@ impl io::Write for Blocking {
 /// Tells what happened if a check fails, for whoever replays the input.
 pub struct Story<'a>(pub &'a Line);
 impl Drop for Story<'_> {
+    #[expect(clippy::print_stderr, reason = "trace the scripted stream on failure")]
     fn drop(&mut self) {
         if std::thread::panicking() {
             let calls = self.0.calls();
@@ -680,6 +681,7 @@ impl Drop for Story<'_> {
 /// The same for what a target knows.
 pub struct Said<'a, T: std::fmt::Debug>(pub &'a T);
 impl<T: std::fmt::Debug> Drop for Said<'_, T> {
+    #[expect(clippy::print_stderr, reason = "show the failing stream state")]
     fn drop(&mut self) {
         if std::thread::panicking() {
             eprintln!("{:?}", self.0);

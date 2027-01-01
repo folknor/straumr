@@ -52,6 +52,11 @@ fn audit(cases: &Cases, required: &[&str]) -> io::Result<()> {
     }
 }
 
+#[expect(
+    clippy::print_stderr,
+    clippy::print_stdout,
+    reason = "report live case progress and peer versions"
+)]
 fn execute(cases: &Cases, name: &str, destination: Option<&str>) -> io::Result<()> {
     let run = cases
         .get(name)
@@ -71,6 +76,10 @@ fn execute(cases: &Cases, name: &str, destination: Option<&str>) -> io::Result<(
     Ok(())
 }
 
+#[expect(
+    clippy::print_stdout,
+    reason = "list available live cases for the operator"
+)]
 fn main() -> io::Result<()> {
     let cases = registry(&[
         crypto::CASES,

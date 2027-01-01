@@ -507,6 +507,7 @@ pub(crate) use memory::*;
 /// allowed: `what: RUNNING isa` or `SKIPPED: what: isa (not supported here)`.
 /// `what` is what the kernels are held to.
 #[cfg(test)]
+#[expect(clippy::print_stderr, reason = "record accelerated test coverage")]
 pub(crate) fn report(what: &str, isa: Isa, runs: bool) {
     let isa = isa.name();
     if runs {

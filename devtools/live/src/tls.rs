@@ -399,6 +399,10 @@ fn openssl_mldsa() {
     }
 }
 
+#[expect(
+    clippy::print_stderr,
+    reason = "identify the current live TLS scenario"
+)]
 fn scenario(code: u16, suite: &str, group: &str, kind: KeyKind, scheme: &str, case: Case) {
     use straumr_tls::tls::{AlertDescription, ClientAuth, Error, Mismatch, NamedGroup};
     eprintln!("{suite} {group} {scheme} {case:?}");

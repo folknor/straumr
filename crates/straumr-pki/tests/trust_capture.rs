@@ -12,6 +12,10 @@ fn select(file: &str, dirs: &str) {
 
 // This harness has a single case. Support text discovery and libtest's
 // event stream so the runner can supervise it just like a threaded test.
+#[expect(
+    clippy::print_stdout,
+    reason = "supply libtest discovery and events to the runner"
+)]
 fn main() {
     use serde_json::json;
     let name = "locations_survive_process_changes";

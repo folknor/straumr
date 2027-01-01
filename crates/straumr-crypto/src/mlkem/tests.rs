@@ -35,6 +35,7 @@ struct Fixture(&'static str, &'static str);
 
 macro_rules! fixture {
     ($path:literal) => {
+        // embedded: retain the vector filename with its contents for row diagnostics.
         Fixture($path, include_str!($path))
     };
 }

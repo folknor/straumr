@@ -52,6 +52,10 @@ fn blocking_echo<S: straumr_host::stream::BoundedIo>(mut ws: blocking::WebSocket
     }
 }
 
+#[expect(
+    clippy::print_stdout,
+    reason = "announce the listening port to the test driver"
+)]
 fn blocking_server(port: u16) -> Result<()> {
     let listener = TcpListener::bind(("127.0.0.1", port))?;
     println!("listening {}", listener.local_addr()?.port());
@@ -85,6 +89,10 @@ async fn tokio_echo(mut ws: ws::WebSocket<tokio::net::TcpStream>) {
     drop(ws.finish().await);
 }
 
+#[expect(
+    clippy::print_stdout,
+    reason = "announce the listening port to the test driver"
+)]
 async fn tokio_server(port: u16) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
     println!("listening {}", listener.local_addr()?.port());

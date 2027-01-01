@@ -4,6 +4,10 @@ use straumr_http::*;
 
 #[test]
 #[ignore = "requires public Internet and trusted roots"]
+#[expect(
+    clippy::print_stderr,
+    reason = "identify the public server and response in the live test"
+)]
 fn interop_public_https() {
     for (host, policy, protocol) in [
         (

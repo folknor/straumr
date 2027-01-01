@@ -136,6 +136,10 @@ pub fn timed(stream: TcpStream) -> std::io::Result<TimedSocket> {
 }
 
 /// Prints the `p50` and the `p99` of `times` in microseconds.
+#[expect(
+    clippy::print_stdout,
+    reason = "emit latency percentiles for the benchmark"
+)]
 pub fn percentiles(name: &str, times: &mut [Duration]) {
     times.sort_unstable();
     for (key, per_mille) in straumr_bench::stats::TAIL {
@@ -146,6 +150,10 @@ pub fn percentiles(name: &str, times: &mut [Duration]) {
 }
 
 /// `ws-peer`: the plan of `ws-messages`, from the other side.
+#[expect(
+    clippy::print_stdout,
+    reason = "return verified peer totals to the runner"
+)]
 pub fn run(args: &mut Args) -> Outcome {
     let plan = Plan::parse(args)?;
     args.finish()?;
