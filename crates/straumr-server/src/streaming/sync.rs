@@ -1,6 +1,7 @@
 //! Synchronous handlers, layers and body producers. A thread that may block,
 //! the connection's own or a worker, runs them in place. Anything else hands
 //! them to a worker, and what is nested in one stays there.
+use super::held::Held;
 use super::{
     Reader, Reply, Whose,
     blocks::Owed,
@@ -16,7 +17,7 @@ use crate::{
 };
 #[cfg(test)]
 use futures_lite::future::block_on;
-use futures_lite::{AsyncRead, Stream as _, io::Cursor};
+use futures_lite::{AsyncRead, Stream as _};
 use std::{
     any::Any,
     cell::Cell,
@@ -554,7 +555,7 @@ struct Piped {
     block: Arc<BlockLock<Vec<u8>>>,
     ready: Pin<Box<async_channel::Receiver<()>>>,
     free: async_channel::Sender<()>,
-    current: Cursor<Vec<u8>>,
+    current: Held,
     end: Checked,
 }
 impl AsyncRead for Piped {
@@ -567,7 +568,7 @@ impl AsyncRead for Piped {
             return Poll::Ready(Ok(0));
         }
         loop {
-            let n = ready!(Pin::new(&mut self.current).poll_read(cx, out))?;
+            let n = self.current.take(out);
             if n > 0 {
                 return Poll::Ready(Ok(n));
             }
@@ -575,10 +576,9 @@ impl AsyncRead for Piped {
                 return Pin::new(&mut self.end).poll_read(cx, out);
             }
             // The spent block goes back to be filled again.
-            let mut spent = std::mem::take(self.current.get_mut());
-            spent.clear();
+            let mut spent = std::mem::take(&mut self.current).recycle();
             std::mem::swap(&mut *self.block.lock(), &mut spent);
-            self.current = Cursor::new(spent);
+            self.current = Held::new(spent);
             // A worker that is done wants no answer to its last block.
             let told = self.free.try_send(());
             debug_assert!(!told.is_err_and(|e| e.is_full()), "two blocks under way");
@@ -609,7 +609,7 @@ fn ends(
         block,
         ready: Box::pin(ready_rx),
         free: free_tx,
-        current: Cursor::new(Vec::new()),
+        current: Held::default(),
         end: Checked::new(None, end),
     };
     (writer, reader)

@@ -210,7 +210,8 @@ impl Endpoint {
 /// Every RFC 6455 rule is enforced: masking direction, reserved bits and
 /// opcodes, control-frame size and fragmentation, minimal length encoding,
 /// fragmentation order, UTF-8 validity of text (checked incrementally, so a
-/// bad byte fails the connection as soon as it arrives), and close codes.
+/// bad byte fails the connection as soon as it arrives, and a cut character as soon
+/// as the length of the final frame has no room for the rest of it), and close codes.
 /// A violation fails the connection with the matching close code (see
 /// [`crate::WsError::close_code`]).
 ///

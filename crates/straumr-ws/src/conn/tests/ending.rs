@@ -102,6 +102,122 @@ fn protocol_contract_early_close_errors() {
     ));
 }
 
+/// What a declared length makes impossible fails without the bytes that are still to come,
+/// and with the byte that decides it, however the input was cut. The end of the input can be
+/// known before that is read, or only after it.
+#[test]
+fn a_payload_that_cannot_become_valid_is_not_waited_for() {
+    // The frames, each with its first byte, its declared length and what there is of its
+    // payload. Then the error, or `None` if the rest can still make it valid.
+    type Frames = &'static [(u8, u8, &'static [u8])];
+    let cases: &[(Frames, Option<WsError>)] = &[
+        (&[(0x88, 4, b"\x03\xe8\xf0")], Some(WsError::InvalidUtf8)),
+        (&[(0x88, 6, b"\x03\xe8\xf0")], None),
+        (&[(0x88, 5, b"\x03\xe8a\xf0")], Some(WsError::InvalidUtf8)),
+        (&[(0x88, 7, b"\x03\xe8a\xf0")], None),
+        (&[(0x88, 2, b"\x00")], Some(WsError::InvalidCloseCode)),
+        (&[(0x88, 2, b"\x03")], None),
+        (&[(0x81, 2, b"\xf0")], Some(WsError::InvalidUtf8)),
+        (&[(0x81, 4, b"\xf0")], None),
+        // More may come in another frame.
+        (&[(0x01, 2, b"\xf0")], None),
+        (
+            &[(0x01, 1, b"\xe2"), (0x80, 1, b"")],
+            Some(WsError::InvalidUtf8),
+        ),
+        (
+            &[(0x01, 1, b"\xe2"), (0x80, 0, b"")],
+            Some(WsError::InvalidUtf8),
+        ),
+        (&[(0x01, 1, b"\xe2"), (0x80, 2, b"")], None),
+        (&[(0x01, 1, b"\xe2"), (0x80, 2, b"\x82")], None),
+        (&[(0x01, 1, b"\xe2"), (0x00, 1, b"")], None),
+        (
+            &[(0x01, 1, b"\xe2"), (0x00, 0, b""), (0x80, 1, b"")],
+            Some(WsError::InvalidUtf8),
+        ),
+    ];
+    for &(frames, error) in cases {
+        for key in [None, Some([0x37, 0xfa, 0x21, 0x3d])] {
+            let mut wire = Vec::new();
+            for &(first, declared, payload) in frames {
+                wire.push(first);
+                wire.push(declared | if key.is_some() { 0x80 } else { 0 });
+                wire.extend(
+                    key.unwrap_or_default()
+                        .iter()
+                        .take(key.map_or(0, |k| k.len())),
+                );
+                let start = wire.len();
+                wire.extend_from_slice(payload);
+                crate::frame::apply_mask(&mut wire[start..], key.unwrap_or_default(), 0);
+            }
+            let last = frames[frames.len() - 1].0;
+            for cut in 0..=wire.len() {
+                for (eof, known) in [(false, false), (true, false), (true, true)] {
+                    let mut conn = match key {
+                        Some(_) => Connection::server(),
+                        None => Connection::try_client().unwrap(),
+                    };
+                    if cut < wire.len() {
+                        conn.feed_all(&wire[..cut]);
+                        assert!(
+                            matches!(conn.poll(), Ok(Event::NeedInput)),
+                            "{frames:x?} {cut}"
+                        );
+                    }
+                    conn.feed_all(&wire[if cut < wire.len() { cut } else { 0 }..]);
+                    if known {
+                        conn.feed_eof();
+                    }
+                    let mut expected = error.or(known.then_some(WsError::UnexpectedEof));
+                    if eof && expected.is_none() {
+                        assert!(matches!(conn.poll(), Ok(Event::NeedInput)));
+                        conn.feed_eof();
+                        expected = Some(WsError::UnexpectedEof);
+                    }
+                    match expected {
+                        Some(error) => assert_eq!(conn.poll().unwrap_err(), error),
+                        None => assert!(matches!(conn.poll(), Ok(Event::NeedInput))),
+                    }
+                    let sent = crate::frame::FrameHeader::decode(conn.output()).unwrap();
+                    let sent = sent.map(|(header, len)| {
+                        let mut payload = conn.output()[len..].to_vec();
+                        crate::frame::apply_mask(&mut payload, header.mask.unwrap_or_default(), 0);
+                        assert_eq!(header.opcode, crate::frame::Opcode::Close);
+                        assert_eq!(header.mask.is_some(), key.is_none());
+                        payload
+                    });
+                    let code = error.map(|e| e.close_code().unwrap().as_u16());
+                    assert_eq!(sent, code.map(|code| code.to_be_bytes().to_vec()));
+                    let stats = conn.stats();
+                    let closes = u64::from(last == 0x88 && error.is_some());
+                    assert_eq!(stats.closes_in, closes);
+                    let partial = u64::from(last == 0x88 && error.is_none());
+                    assert_eq!(stats.frames_in, frames.len() as u64 - partial);
+                    assert_eq!(stats.messages_in, 0);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_character_goes_on_behind_an_empty_fragment_and_a_ping() {
+    let mut conn = Connection::server();
+    conn.feed_all(
+        &[
+            masked(1, false, b"\xe2"),
+            masked(0, false, b""),
+            masked(9, true, b""),
+            masked(0, true, b"\x82\xac"),
+        ]
+        .concat(),
+    );
+    assert!(matches!(conn.poll(), Ok(Event::Ping(_))));
+    assert!(matches!(conn.poll(), Ok(Event::Text("\u{20ac}"))));
+}
+
 /// 1002 for the code and not 1007 for the reason, wherever the input is cut.
 #[test]
 fn a_bad_close_code_is_told_before_a_bad_reason() {

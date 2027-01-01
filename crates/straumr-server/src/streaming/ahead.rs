@@ -24,8 +24,10 @@ impl Ahead {
     }
     /// The first `n` bytes of the rest have found their place.
     pub fn consume(&mut self, n: usize) {
+        let left = self.rest().len();
+        assert!(n <= left, "no more than is there");
         self.at += n;
-        if self.at >= self.held.len() {
+        if n == left {
             // An idle connection keeps no buffer.
             self.clear();
         }

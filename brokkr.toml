@@ -411,7 +411,7 @@ pattern = 'eprintln!\(\s*"[^"]*\b(?:RUNNING|SKIPPED)\b'
 require_live_paths = true
 paths = ["crates/straumr-crypto/src/**/*.rs"]
 exclude = ["crates/straumr-crypto/src/cpu.rs"]
-message = "report kernel coverage with crate::cpu::report_kernel"
+message = "report kernel coverage with crate::cpu::granted"
 
 # The CPU is asked in one place, so a kernel can only run on the proof its
 # token is (`src/cpu.rs` of straumr-crypto). TLS asks nothing of it.
@@ -451,8 +451,7 @@ allow_marker_above = 1
 message = "take the source as a parameter, or call the form that does and name it in `// system source: ...`"
 
 # An intrinsic inside `unsafe` escapes the compiler's check that the kernel is
-# compiled with the features it needs. An attributed kernel is a safe function,
-# and `unsafe` is for memory.
+# compiled with the features it needs. An attributed kernel is a safe function.
 [[textlint]]
 name = "crypto-attributed-kernels-are-safe"
 pattern = '#\[target_feature\([^\]]*\)\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?(?:const\s+)?unsafe\s+fn|allow\([^)]*unused_unsafe'
@@ -460,20 +459,34 @@ require_live_paths = true
 paths = ["crates/straumr-crypto/src/**/*.rs", "crates/straumr-tls/src/**/*.rs", "crates/straumr-pki/src/**/*.rs"]
 region = "code"
 multiline = true
-message = "make the kernel a safe fn and keep unsafe to the memory access"
+message = "make the kernel a safe fn"
 
-# Kernels that are passed a token call every intrinsic on it, so they may name
-# vector types and nothing else. `deny(unsafe_code)` does not see to that: most
-# of these files walk their buffers with raw pointers and allow `unsafe`, and
-# without it an intrinsic of the baseline can still be called.
+# Nor does a kernel have `unsafe` inside. The crate denies it, and these are the places with
+# a word against that: the crossing into a kernel, the loads, stores and wipes of vectors,
+# the barrier, and the requests to Valgrind. An intrinsic that its surroundings do not
+# cover then does not compile, whichever file it is in.
 [[textlint]]
-name = "crypto-token-kernels-import-no-intrinsics"
-pattern = '\b(?:core|std)\s*::\s*arch\b'
-except = ['^use core::arch::x86_64::(?:__m\w+|\{(?:__m\w+(?:, )?)+\});$']
+name = "crypto-unsafe-owners"
+pattern = '\bunsafe_code\b'
+except = ['^#!\[deny\(unsafe_code\)\]$']
 require_live_paths = true
-paths = ["crates/straumr-crypto/src/cipher/aes/x86_wide.rs", "crates/straumr-crypto/src/cipher/gcm/fused/x86.rs", "crates/straumr-crypto/src/cipher/gcm/ghash/clmul_x86.rs", "crates/straumr-crypto/src/cipher/wide_x86.rs"]
+paths = ["crates/straumr-crypto/src/**/*.rs"]
+exclude = ["crates/straumr-crypto/src/cpu.rs", "crates/straumr-crypto/src/cpu/**", "crates/straumr-crypto/src/ct/barrier.rs", "crates/straumr-crypto/src/memcheck.rs"]
 region = "code"
-message = "list the intrinsic in src/cpu/ops_*.rs and call it on the token"
+message = "read and write vectors with cpu::from_array and cpu::to_array, and cross into kernels with cpu::entry!"
+
+# Which builds can be looked into is decided where a module is chosen. The code beside it calls
+# that module, or the empty one that other builds have in its place, and does not ask. This
+# finds a condition on both kinds of such builds. Two conditions on one each get by.
+[[textlint]]
+name = "crypto-observers-are-modules"
+pattern = '#!?\[cfg(?:_attr)?\([^\]]*?\b(?:test\b[^\]]*?\bstraumr_probe|straumr_probe\b[^\]]*?\btest)\b[^\]]*\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?\w*|\bcfg\s*!\s*[(\[{][^;{}\]]*?\b(?:test\b[^\]]*?\bstraumr_probe|straumr_probe\b[^\]]*?\btest)\b'
+except = ['^\s*(?:#\[.*\]\s*)?(?:pub(?:\([^)]*\))?\s+)?mod \w+;$']
+require_live_paths = true
+paths = ["crates/straumr-crypto/src/**/*.rs"]
+region = "code"
+multiline = true
+message = "choose a module by this condition, with an empty one for the other builds if they call it"
 
 # One optimisation barrier for secret-derived masks, so its strength and its
 # fallback cannot diverge between backends again.
@@ -1312,7 +1325,7 @@ name = "test-environment-owners"
 pattern = '"STRAUMR_[A-Z0-9_]+"'
 require_live_paths = true
 paths = ["crates/**/*.rs"]
-exclude = ["crates/straumr-crypto/src/cpu/process.rs", "crates/straumr-test-support/src/lib.rs", "crates/straumr-test-support/src/machine.rs", "crates/straumr-test-wait/src/patience.rs", "crates/straumr-ws/tests/support/test_env.rs"]
+exclude = ["crates/straumr-crypto/src/cpu/process.rs", "crates/straumr-crypto/src/cpu/process/machine.rs", "crates/straumr-test-support/src/lib.rs", "crates/straumr-test-support/src/machine.rs", "crates/straumr-test-wait/src/patience.rs", "crates/straumr-ws/tests/support/test_env.rs"]
 message = "declare the variable in its test environment owner and document it in docs/test-environment.md"
 
 # CI lists what a run has skipped, and goes by how such a line begins. One helper writes
@@ -1927,18 +1940,32 @@ region = "string"
 test_code = "skip"
 message = "use CONTINUE_EXPECTATION or is_continue of straumr_http_core::fields"
 
-# A range that is not in the bytes is a bug of ours in the parsers. Read as no bytes, as all
-# of them or as a default it becomes a message that nobody sent. An index panics there. What a
-# peer can cause is checked and named with an error. A cut to a length is a `min`.
+# A range that is not in the bytes is a bug of ours. Read as no bytes, as all of them or as a
+# default it becomes a message that nobody sent. An index panics there. What a peer or a caller
+# can cause is checked and named with an error. A cut to a length is a `min`.
 [[textlint]]
-name = "http-core-no-range-fallback"
+name = "no-range-fallback"
 pattern = '\.get(?:_mut)?\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*?\.\.(?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)\s*\.(?:unwrap_or|map_or)\w*\('
 require_live_paths = true
-paths = ["crates/straumr-http-core/src/**/*.rs"]
+paths = ["crates/*/src/**/*.rs"]
 region = "code"
 multiline = true
 test_code = "skip"
 message = "index the range, or return an error if a peer or a caller can cause it"
+
+# The same where the work is left out: a payload stays masked, or is not copied, and nobody
+# hears of it. `let .. else`, `match` and `?` say what happens without the range and are
+# not meant. It sees a range that is asked for directly or through a `filter`, no further.
+[[textlint]]
+name = "no-range-skip"
+pattern = '\blet\s[^=;{}]*\bSome\([^=;{}]*=[^;{}]*?\.get(?:_mut)?\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*?\.\.(?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)(?:\s*\.filter\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\))?\s*(?:,[^;{}]*\))?[\s)]*(?:\{|&&)'
+except = ['=\s*match\b']
+require_live_paths = true
+paths = ["crates/*/src/**/*.rs"]
+region = "code"
+multiline = true
+test_code = "skip"
+message = "index the range, or say with let-else or match what happens without it"
 
 # A request line and a field line are put together from parts in one place, so what is
 # between the parts cannot differ. A line that is constant is written out where it is sent.
@@ -2180,6 +2207,80 @@ exclude = ["crates/straumr-sftp/src/limits.rs"]
 region = "code"
 test_code = "skip"
 message = "declare the limit in crates/straumr-sftp/src/limits.rs"
+
+# The modules of straumr-sftp are layers, and lib.rs has their order. One that reaches past its own, or takes
+# an item from the root of the crate, where the layer does not show, turns the order into a circle.
+[[textlint]]
+name = "sftp-layer-proto"
+pattern = '\b(?:crate|super)::(?:session|locks|local|settings|ssh|process|transport|client|driver|api)\b|\bcrate::(?:\{|\*|[A-Z])'
+require_live_paths = true
+paths = ["crates/straumr-sftp/src/limits.rs", "crates/straumr-sftp/src/text.rs", "crates/straumr-sftp/src/cause.rs", "crates/straumr-sftp/src/model.rs", "crates/straumr-sftp/src/model/**/*.rs", "crates/straumr-sftp/src/telemetry.rs", "crates/straumr-sftp/src/proto/**/*.rs"]
+exclude = ["crates/straumr-sftp/src/**/tests.rs", "crates/straumr-sftp/src/**/*_tests.rs"]
+region = "code"
+test_code = "skip"
+message = "a layer uses only those before it, by the module that owns the item: see the order in crates/straumr-sftp/src/lib.rs"
+
+[[textlint]]
+name = "sftp-layer-session"
+pattern = '\b(?:crate|super)::(?:locks|local|settings|ssh|process|transport|client|driver|api)\b|\bcrate::(?:\{|\*|[A-Z])'
+require_live_paths = true
+paths = ["crates/straumr-sftp/src/session.rs", "crates/straumr-sftp/src/session/**/*.rs"]
+exclude = ["crates/straumr-sftp/src/**/tests.rs", "crates/straumr-sftp/src/**/*_tests.rs"]
+region = "code"
+test_code = "skip"
+message = "a layer uses only those before it, by the module that owns the item: see the order in crates/straumr-sftp/src/lib.rs"
+
+[[textlint]]
+name = "sftp-layer-local"
+pattern = '\b(?:crate|super)::(?:ssh|process|transport|client|driver|api)\b|\bcrate::(?:\{|\*|[A-Z])'
+require_live_paths = true
+paths = ["crates/straumr-sftp/src/locks.rs", "crates/straumr-sftp/src/local.rs", "crates/straumr-sftp/src/local/**/*.rs", "crates/straumr-sftp/src/settings.rs", "crates/straumr-sftp/src/settings/**/*.rs"]
+exclude = ["crates/straumr-sftp/src/**/tests.rs", "crates/straumr-sftp/src/**/*_tests.rs"]
+region = "code"
+test_code = "skip"
+message = "a layer uses only those before it, by the module that owns the item: see the order in crates/straumr-sftp/src/lib.rs"
+
+[[textlint]]
+name = "sftp-layer-ssh"
+pattern = '\b(?:crate|super)::(?:process|transport|client|driver|api)\b|\bcrate::(?:\{|\*|[A-Z])'
+require_live_paths = true
+paths = ["crates/straumr-sftp/src/ssh.rs", "crates/straumr-sftp/src/ssh/**/*.rs"]
+exclude = ["crates/straumr-sftp/src/**/tests.rs", "crates/straumr-sftp/src/**/*_tests.rs"]
+region = "code"
+test_code = "skip"
+message = "a layer uses only those before it, by the module that owns the item: see the order in crates/straumr-sftp/src/lib.rs"
+
+[[textlint]]
+name = "sftp-layer-process"
+pattern = '\b(?:crate|super)::(?:client|driver|api)\b|\bcrate::(?:\{|\*|[A-Z])'
+require_live_paths = true
+paths = ["crates/straumr-sftp/src/process.rs", "crates/straumr-sftp/src/process/**/*.rs", "crates/straumr-sftp/src/transport.rs"]
+exclude = ["crates/straumr-sftp/src/**/tests.rs", "crates/straumr-sftp/src/**/*_tests.rs"]
+region = "code"
+test_code = "skip"
+message = "a layer uses only those before it, by the module that owns the item: see the order in crates/straumr-sftp/src/lib.rs"
+
+# A test between production items is easily taken for one, and its imports are theirs.
+[[textlint]]
+name = "sftp-tests-in-modules"
+pattern = '^#\[(?:::tokio::)?test\]'
+require_live_paths = true
+paths = ["crates/straumr-sftp/src/**/*.rs"]
+exclude = ["crates/straumr-sftp/src/**/tests.rs", "crates/straumr-sftp/src/**/*_tests.rs"]
+region = "code"
+message = "put it into `mod tests`, or into a file tests.rs or *_tests.rs"
+
+# The places of a pool that all sessions share are limits like the others.
+[[textlint]]
+name = "sftp-pools-owner"
+pattern = '\b(?:Capacity::new|Semaphore::(?:const_)?new)\(\s*\d'
+require_live_paths = true
+paths = ["crates/straumr-sftp/src/**/*.rs"]
+exclude = ["crates/straumr-sftp/src/limits.rs"]
+region = "code"
+multiline = true
+test_code = "skip"
+message = "declare the number of places in crates/straumr-sftp/src/limits.rs"
 
 # Only the parent-side scratch helpers change the shared connector's trust files.
 [[textlint]]

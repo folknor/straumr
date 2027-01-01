@@ -125,39 +125,11 @@ pub(super) struct DataReceiver {
     // A suffix length survives compaction and delivery of earlier events.
     unscanned: usize,
 }
-impl Controls {
-    fn receive<'a>(
-        &mut self,
-        writer: &mut Writer,
-        control: Control,
-        payload: &'a [u8],
-    ) -> Result<Event<'a>, WsError> {
-        let bytes = ControlRef::new(payload).map_err(|_| writer.fail(WsError::ControlTooLong))?;
-        match control {
-            Control::Ping => {
-                self.pings_in = self.pings_in.saturating_add(1);
-                // RFC 6455 section 5.5.2 ends this duty on receipt
-                // of the peer's Close, even if we sent ours first.
-                writer.queue_pong(bytes)?;
-                Ok(Event::Ping(bytes))
-            }
-            Control::Pong => {
-                self.pongs_in = self.pongs_in.saturating_add(1);
-                Ok(Event::Pong(bytes))
-            }
-            Control::Close => {
-                self.closes_in = self.closes_in.saturating_add(1);
-                let frame = match parse_close(payload) {
-                    Ok(frame) => frame,
-                    Err(e) => return Err(writer.fail(e)),
-                };
-                writer.peer_close(frame.map(|f| f.code()))?;
-                Ok(Event::Close(frame))
-            }
-        }
-    }
-}
 impl InputWindow {
+    fn unread(&self) -> &[u8] {
+        &self.input[self.pos..self.filled]
+    }
+
     fn release_input(&mut self) {
         self.promote = false;
         self.input = WipedVec::default();
@@ -189,7 +161,7 @@ impl InputWindow {
                 return &mut [];
             };
             let target = target.min(fresh.capacity());
-            fresh.extend_from_slice(self.input.get(self.pos..self.filled).unwrap_or(&[]));
+            fresh.extend_from_slice(self.unread());
             // budget: input_buffer: within the capacity just allocated
             fresh.resize(target, 0);
             self.input.replace(fresh);
@@ -226,8 +198,7 @@ impl InputWindow {
                 self.input.fill_to(grown);
             }
         }
-        let filled = self.filled;
-        self.input.get_mut(filled..).unwrap_or(&mut [])
+        &mut self.input[self.filled..]
     }
 
     /// Bulk input may outgrow the read window. Keep spare capacity private
@@ -258,7 +229,7 @@ impl InputWindow {
             *failed = true;
             return;
         };
-        fresh.extend_from_slice(&self.input[self.pos..self.filled]);
+        fresh.extend_from_slice(self.unread());
         // budget: capacity
         fresh.extend_from_slice(rest);
         self.input.replace(fresh);
@@ -268,6 +239,20 @@ impl InputWindow {
     }
 }
 impl Reader {
+    /// Counts a frame, once: a data frame when its header is accepted, a control frame when
+    /// all of it is here, or when what is here of a Close is refused.
+    fn record_frame(&mut self, kind: Kind) {
+        self.data.partial_since = None;
+        self.frames_in = self.frames_in.saturating_add(1);
+        let of_kind = match kind {
+            Kind::Control(Control::Ping) => &mut self.controls.pings_in,
+            Kind::Control(Control::Pong) => &mut self.controls.pongs_in,
+            Kind::Control(Control::Close) => &mut self.controls.closes_in,
+            Kind::Start(_) | Kind::Continue => return,
+        };
+        *of_kind = of_kind.saturating_add(1);
+    }
+
     fn appended(&mut self, n: usize) {
         if n == 0 {
             return;
@@ -280,7 +265,7 @@ impl Reader {
     /// Bytes of the message in progress.
     fn message_len(&self) -> usize {
         match &self.data.message {
-            Reassembly::Text(carry, text) => text.len() + usize::from(carry.len),
+            Reassembly::Text(carry, text) => text.len() + carry.held().len(),
             Reassembly::Binary(bytes) => bytes.len(),
         }
     }
@@ -377,7 +362,7 @@ impl Reader {
         if self.data.frame.is_some() || self.window.pos == self.window.filled {
             return false;
         }
-        let unread = &self.window.input[self.window.pos..self.window.filled];
+        let unread = self.window.unread();
         match FrameHeader::decode(unread) {
             Ok(None) => true,
             Ok(Some((header, len))) => header.payload_len > (unread.len() - len) as u64,
@@ -437,6 +422,7 @@ impl Reader {
 #[derive(Default)]
 pub(super) struct Utf8Stream {
     carry: [u8; 4],
+    /// Fewer than the sequence in `carry` needs, so at most three.
     len: u8,
 }
 
@@ -447,59 +433,78 @@ impl Drop for Utf8Stream {
 }
 
 impl Utf8Stream {
-    /// Appends the unmasked bytes of a text message, validating each byte
-    /// once. A sequence cut at the end of `chunk` waits in `carry` for the
-    /// next chunk; it is checked as a prefix right away, so an invalid byte
-    /// fails the moment it arrives. With `complete`, nothing follows, so a
-    /// cut sequence is an error too.
+    fn held(&self) -> &[u8] {
+        &self.carry[..usize::from(self.len)]
+    }
+
+    fn hold(&mut self, len: usize) {
+        self.len = u8::try_from(len).expect("less than a sequence");
+    }
+
+    /// Appends the unmasked bytes of a text message, which are not looked at
+    /// again once they are text. A sequence cut at the end of `chunk` waits in
+    /// `carry` for the next chunk; it is checked as a prefix right away, so an
+    /// invalid byte fails the moment it arrives. At most `to_come` bytes of the message
+    /// follow, and a sequence that needs more fails now as well.
     fn push_text(
         &mut self,
         text: &mut WipedText,
         chunk: &[u8],
-        complete: bool,
+        to_come: u64,
     ) -> Result<(), WsError> {
         let mut rest = chunk;
         if self.len > 0 {
-            let have = usize::from(self.len);
+            let have = self.held().len();
             let width = utf8_width(self.carry[0]);
-            let take = width.saturating_sub(have).min(rest.len());
-            let (head, tail) = rest.split_at(take);
-            if let Some(dst) = self.carry.get_mut(have..have + take) {
-                dst.copy_from_slice(head);
-            }
+            let (head, tail) = rest.split_at((width - have).min(rest.len()));
+            let end = have + head.len();
+            self.carry[have..end].copy_from_slice(head);
             rest = tail;
-            let have = have + take;
-            let seq = self.carry.get(..have).unwrap_or(&[]);
-            if have < width {
-                self.len = u8::try_from(have).map_err(|_| WsError::InvalidUtf8)?;
-                return match core::str::from_utf8(seq) {
-                    Err(e) if e.error_len().is_none() && !complete => Ok(()),
-                    _ => Err(WsError::InvalidUtf8),
-                };
+            if end < width {
+                self.hold(end);
+                return self.check_carry(to_come);
             }
-            let c = core::str::from_utf8(seq).map_err(|_| WsError::InvalidUtf8)?;
+            let c = core::str::from_utf8(&self.carry[..end]).map_err(|_| WsError::InvalidUtf8)?;
             // budget: max_message: `WipedText::grow` made the room first
             text.push_str(c);
             self.len = 0;
         }
-        let cut = incomplete_tail(rest);
-        let (body, tail) = rest.split_at(rest.len() - cut);
-        let valid = core::str::from_utf8(body).map_err(|_| WsError::InvalidUtf8)?;
+        let (whole, cut) = whole_sequences(rest, to_come)?;
         // budget: capacity
-        text.push_str(valid);
-        if cut > 0 {
-            match core::str::from_utf8(tail) {
-                Err(e) if e.error_len().is_none() && !complete => {}
-                _ => return Err(WsError::InvalidUtf8),
-            }
-            if let Some(dst) = self.carry.get_mut(..cut) {
-                dst.copy_from_slice(tail);
-            }
-            self.len = u8::try_from(cut).map_err(|_| WsError::InvalidUtf8)?;
-        } else if complete && self.len > 0 {
-            return Err(WsError::InvalidUtf8);
-        }
+        text.push_str(whole);
+        self.carry[..cut.len()].copy_from_slice(cut);
+        self.hold(cut.len());
         Ok(())
+    }
+
+    /// Whether what is carried can still become a character, with at most `to_come` bytes
+    /// of the message to follow.
+    fn check_carry(&self, to_come: u64) -> Result<(), WsError> {
+        check_cut(self.held(), to_come)
+    }
+}
+
+/// Divides `bytes` into text and the sequence that is cut at their end, if one is. Fails if
+/// nothing of at most `to_come` bytes behind them could make all of it valid.
+fn whole_sequences(bytes: &[u8], to_come: u64) -> Result<(&str, &[u8]), WsError> {
+    let (whole, cut) = bytes.split_at(bytes.len() - incomplete_tail(bytes));
+    let whole = core::str::from_utf8(whole).map_err(|_| WsError::InvalidUtf8)?;
+    check_cut(cut, to_come)?;
+    Ok((whole, cut))
+}
+
+/// The one rule for a sequence that has only partly arrived: its bytes have to begin a valid
+/// one, and the missing ones have to fit into what still comes. Nothing else can go wrong
+/// for certain, since any bytes behind the sequence can be ASCII.
+/// `cut` begins with the lead byte and is shorter than its sequence, or is empty.
+fn check_cut(cut: &[u8], to_come: u64) -> Result<(), WsError> {
+    let Some(&lead) = cut.first() else {
+        return Ok(());
+    };
+    let missing = utf8_width(lead) - cut.len();
+    match core::str::from_utf8(cut) {
+        Err(e) if e.error_len().is_none() && missing as u64 <= to_come => Ok(()),
+        _ => Err(WsError::InvalidUtf8),
     }
 }
 
@@ -521,7 +526,7 @@ const fn utf8_width(lead: u8) -> usize {
 fn incomplete_tail(bytes: &[u8]) -> usize {
     let len = bytes.len();
     for back in 1..=len.min(3) {
-        let b = bytes.get(len - back).copied().unwrap_or(0);
+        let b = bytes[len - back];
         if b & 0xC0 != 0x80 {
             return if utf8_width(b) > back { back } else { 0 };
         }
@@ -657,7 +662,8 @@ impl Connection {
             return;
         }
         let taken = self.feed(bytes);
-        if let Some(rest) = bytes.get(taken..).filter(|r| !r.is_empty()) {
+        let rest = &bytes[taken..];
+        if !rest.is_empty() {
             self.reader
                 .window
                 .hold(rest, &mut self.reader.data.allocation_failed);
@@ -870,12 +876,11 @@ fn poll_inner<'r>(
                 let start = reader.window.pos;
                 let offset = f.payload_len - f.remaining;
                 f.remaining -= n as u64;
-                let complete = f.remaining == 0 && f.fin;
-                if let Some(chunk) = reader.window.input.get_mut(start..start + n) {
-                    if let Some(key) = f.mask {
-                        // The key repeats every four bytes, so the low byte suffices.
-                        apply_mask(chunk, key, usize::from(offset.to_le_bytes()[0]));
-                    }
+                // An empty fragment adds nothing. What is carried was held against its
+                // length when its header was read.
+                if n > 0 {
+                    let filled = &mut reader.window.input[..reader.window.filled];
+                    let chunk = unmasked(&mut filled[start..start + n], f.mask, offset);
                     let claim = Claim {
                         ahead: usize::try_from(f.remaining).unwrap_or(usize::MAX),
                         last: f.fin,
@@ -896,10 +901,10 @@ fn poll_inner<'r>(
                             bytes.extend_from_slice(chunk);
                         }
                         Reassembly::Text(carry, text) => {
-                            let need = chunk.len() + usize::from(carry.len);
+                            let need = chunk.len() + carry.held().len();
                             text.grow(need, max, claim).map_err(|e| writer.fail(e))?;
                             carry
-                                .push_text(text, chunk, complete)
+                                .push_text(text, chunk, to_come(f.fin, f.remaining))
                                 .map_err(|e| writer.fail(e))?;
                         }
                     }
@@ -927,11 +932,7 @@ fn poll_inner<'r>(
                 });
             }
 
-            let unread = reader
-                .window
-                .input
-                .get(reader.window.pos..reader.window.filled)
-                .unwrap_or(&[]);
+            let unread = reader.window.unread();
             let (header, header_len) = match CheckedHeader::decode(unread, writer.role(), &limits) {
                 Ok(Some(h)) => h,
                 Ok(None) if writer.session.phase.eof() => {
@@ -955,15 +956,10 @@ fn poll_inner<'r>(
                         let mut scratch = [0; crate::frame::MAX_CONTROL_PAYLOAD];
                         let prefix = &mut scratch[..available];
                         prefix.copy_from_slice(&unread[header_len..]);
-                        if let Some(key) = header.mask {
-                            apply_mask(prefix, key, 0);
-                        }
-                        if let Err(e) = check_close_prefix(prefix, len) {
+                        if let Err(e) = close_so_far(unmasked(prefix, header.mask, 0), len) {
                             // Terminal, so this header cannot be counted again.
                             // Count the same as a malformed Close read in one go.
-                            reader.data.partial_since = None;
-                            reader.frames_in = reader.frames_in.saturating_add(1);
-                            reader.controls.closes_in = reader.controls.closes_in.saturating_add(1);
+                            reader.record_frame(header.kind);
                             return Err(writer.fail(e));
                         }
                     }
@@ -975,28 +971,16 @@ fn poll_inner<'r>(
                 }
                 // Counted once whole: the header is decoded again on every
                 // poll until the payload is here.
-                reader.data.partial_since = None;
-                reader.frames_in = reader.frames_in.saturating_add(1);
+                reader.record_frame(header.kind);
                 let start = reader.window.pos + header_len;
                 reader.window.pos = start + len;
                 reader.note_partial(writer.clock.point());
-                let payload = reader
-                    .window
-                    .input
-                    .get_mut(start..start + len)
-                    .unwrap_or(&mut []);
-                if let Some(key) = header.mask {
-                    apply_mask(payload, key, 0);
-                }
-                let payload = reader.window.input.get(start..start + len).unwrap_or(&[]);
-                return reader
-                    .controls
-                    .receive(writer, control, payload)
-                    .map(Parsed::Event);
+                let filled = &mut reader.window.input[..reader.window.filled];
+                let payload = unmasked(&mut filled[start..start + len], header.mask, 0);
+                return writer.receive(control, payload).map(Parsed::Event);
             }
 
-            reader.data.partial_since = None;
-            reader.frames_in = reader.frames_in.saturating_add(1);
+            reader.record_frame(header.kind);
             let kind = match (
                 header.kind,
                 reader.in_message().then(|| reader.data.message.kind()),
@@ -1015,6 +999,12 @@ fn poll_inner<'r>(
             if !limits.accepts_message(total) {
                 return Err(writer.fail(WsError::MessageTooLarge));
             }
+            // The header alone can say that a sequence cut in an earlier fragment stays cut.
+            if let Reassembly::Text(carry, _) = &reader.data.message {
+                carry
+                    .check_carry(to_come(header.fin, header.payload_len))
+                    .map_err(|e| writer.fail(e))?;
+            }
 
             if matches!(header.kind, Kind::Start(_))
                 && header.fin
@@ -1028,11 +1018,8 @@ fn poll_inner<'r>(
                 let end = start + len;
                 reader.window.pos = end;
                 reader.note_partial(writer.clock.point());
-                let payload = reader.window.input.get_mut(start..end).unwrap_or(&mut []);
-                if let Some(key) = header.mask {
-                    apply_mask(payload, key, 0);
-                }
-                let payload = reader.window.input.get(start..end).unwrap_or(&[]);
+                let filled = &mut reader.window.input[..reader.window.filled];
+                let payload = unmasked(&mut filled[start..end], header.mask, 0);
                 // Validated once; counted and lent (for `detach_message`)
                 // only once it is valid.
                 let event = match kind {
@@ -1080,39 +1067,73 @@ fn poll_inner<'r>(
     }
 }
 
-fn close_status(hi: u8, lo: u8) -> Result<CloseCode, WsError> {
-    CloseCode::new(u16::from_be_bytes([hi, lo])).ok_or(WsError::InvalidCloseCode)
+/// The most bytes of a message that can follow, where its frame still brings `remaining`.
+/// Behind a frame that is not the last there can be any number. The message limit does not
+/// count: it has an error of its own, and the caller can raise it in between.
+const fn to_come(fin: bool, remaining: u64) -> u64 {
+    if fin { remaining } else { u64::MAX }
 }
-/// Reject a known-invalid prefix immediately. A split UTF-8 scalar may still complete.
-fn check_close_prefix(prefix: &[u8], declared: usize) -> Result<(), WsError> {
+
+/// Takes the mask off a payload, or a piece of it that begins `offset` bytes into it.
+fn unmasked(payload: &mut [u8], mask: Option<[u8; 4]>, offset: u64) -> &[u8] {
+    if let Some(key) = mask {
+        // The key repeats every four bytes, so the low byte suffices.
+        apply_mask(payload, key, usize::from(offset.to_le_bytes()[0]));
+    }
+    payload
+}
+
+/// The status and the whole characters of the reason of a Close, as far as they are in
+/// `arrived`, the first bytes of a payload of `declared`. `None` while there is no status.
+/// Fails as soon as nothing that could follow would make the payload valid. The status is
+/// judged first, so that the error does not depend on how the input was cut.
+fn close_so_far(arrived: &[u8], declared: usize) -> Result<Option<(CloseCode, &str)>, WsError> {
     if declared == 1 {
         return Err(WsError::InvalidClosePayload);
     }
-    if let [hi, lo, reason @ ..] = prefix {
-        close_status(*hi, *lo)?;
-        if core::str::from_utf8(reason).is_err_and(|e| e.error_len().is_some()) {
-            return Err(WsError::InvalidUtf8);
-        }
-    }
-    Ok(())
-}
-fn parse_close(payload: &[u8]) -> Result<Option<CloseFrame<'_>>, WsError> {
-    match payload {
+    let status = |hi, lo| CloseCode::new(u16::from_be_bytes([hi, lo]));
+    match *arrived {
         [] => Ok(None),
-        [_] => Err(WsError::InvalidClosePayload),
-        [hi, lo, reason @ ..] => {
-            // The status first, as for a prefix, so that the error does not
-            // depend on how the input was cut.
-            let code = close_status(*hi, *lo)?;
-            let reason = core::str::from_utf8(reason).map_err(|_| WsError::InvalidUtf8)?;
-            CloseFrame::new(code, reason)
-                .map(Some)
-                .map_err(|_| WsError::ControlTooLong)
+        [hi] => (0..=u8::MAX)
+            .any(|lo| status(hi, lo).is_some())
+            .then_some(None)
+            .ok_or(WsError::InvalidCloseCode),
+        [hi, lo, ref reason @ ..] => {
+            let code = status(hi, lo).ok_or(WsError::InvalidCloseCode)?;
+            let (reason, _) = whole_sequences(reason, (declared - arrived.len()) as u64)?;
+            Ok(Some((code, reason)))
         }
     }
 }
 
+/// A whole Close payload. With nothing to follow no part of the reason is left out, and only
+/// an empty payload has no status.
+fn parse_close(payload: &[u8]) -> Result<Option<CloseFrame<'_>>, WsError> {
+    close_so_far(payload, payload.len())?
+        .map(|(code, reason)| CloseFrame::new(code, reason).map_err(|_| WsError::ControlTooLong))
+        .transpose()
+}
+
 impl Writer {
+    /// Acts on a whole control frame.
+    fn receive<'a>(&mut self, control: Control, payload: &'a [u8]) -> Result<Event<'a>, WsError> {
+        let bytes = ControlRef::new(payload).map_err(|_| self.fail(WsError::ControlTooLong))?;
+        match control {
+            Control::Ping => {
+                // RFC 6455 section 5.5.2 ends this duty on receipt
+                // of the peer's Close, even if we sent ours first.
+                self.queue_pong(bytes)?;
+                Ok(Event::Ping(bytes))
+            }
+            Control::Pong => Ok(Event::Pong(bytes)),
+            Control::Close => {
+                let frame = parse_close(payload).map_err(|e| self.fail(e))?;
+                self.peer_close(frame.map(|f| f.code()))?;
+                Ok(Event::Close(frame))
+            }
+        }
+    }
+
     // An owned receive has consumed the event. Losing its copy would
     // silently skip a message, so only this path makes the failure terminal.
     fn deliver<T>(&mut self, copy: Result<T, crate::AllocationFailed>) -> Result<T, WsError> {
@@ -1287,4 +1308,58 @@ fn many_completions_between_samples_cannot_reuse_a_deadline() {
         c.next_deadline(),
         first.map(|at| at + core::time::Duration::from_secs(1))
     );
+}
+
+/// Held against the standard library's verdict on every way to go on. The bytes after the
+/// first are those at which a second byte of a sequence becomes valid or stops being so, and
+/// the endings need no others: each sequence that can be completed can be with one of these.
+#[test]
+fn a_cut_sequence_is_refused_exactly_when_nothing_can_complete_it() {
+    const BYTES: [u8; 13] = [
+        0x61, 0x80, 0x90, 0xa0, 0xc1, 0xc3, 0xe0, 0xe1, 0xed, 0xf0, 0xf1, 0xf4, 0xff,
+    ];
+    fn all(alphabet: &[u8], len: usize) -> Vec<Vec<u8>> {
+        (0..len).fold(vec![Vec::new()], |begun, _| {
+            begun
+                .iter()
+                .flat_map(|b| alphabet.iter().map(move |&next| [&b[..], &[next]].concat()))
+                .collect()
+        })
+    }
+    let endings: Vec<_> = (0..=3)
+        .map(|len| all(&[0x61, 0x80, 0x90, 0xa0], len))
+        .collect();
+    for len in 0..=4 {
+        for bytes in all(&BYTES, len) {
+            for (endings, to_come) in endings.iter().zip(0..) {
+                let possible = endings
+                    .iter()
+                    .any(|end| core::str::from_utf8(&[&bytes[..], end].concat()).is_ok());
+                let whole = whole_sequences(&bytes, to_come);
+                assert_eq!(whole.is_ok(), possible, "{bytes:x?} and {to_come} more");
+                // The same in two pieces, wherever they are cut.
+                for cut in 0..=len {
+                    let (first, second) = bytes.split_at(cut);
+                    let mut text = WipedText::with_room(len).unwrap();
+                    let mut carry = Utf8Stream::default();
+                    let pushed = carry
+                        .push_text(&mut text, first, to_come + second.len() as u64)
+                        .and_then(|()| carry.check_carry(to_come + second.len() as u64))
+                        .and_then(|()| carry.push_text(&mut text, second, to_come));
+                    assert_eq!(pushed.is_ok(), possible, "{bytes:x?} cut at {cut}");
+                    if let Ok((whole, cut)) = whole {
+                        assert_eq!((&*text, carry.held()), (whole, cut));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_first_status_byte_is_refused_if_no_code_begins_with_it() {
+    for hi in 0..=u8::MAX {
+        let possible = matches!(hi, 0x03 | 0x0b..=0x13);
+        assert_eq!(close_so_far(&[hi], 2).is_ok(), possible, "{hi:#x}");
+    }
 }

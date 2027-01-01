@@ -1,4 +1,4 @@
-use super::drive;
+use super::{drive, held::Held};
 use crate::{
     BodyError, BodyLimit,
     exchange::{BodyBudget, TooLarge},
@@ -7,7 +7,6 @@ use crate::{
 use futures_lite::{
     AsyncRead, Stream,
     future::{block_on, poll_fn},
-    io::Cursor,
 };
 use std::{
     io::{self, Read},
@@ -44,12 +43,26 @@ pub(super) type Receiver = Pin<Box<async_channel::Receiver<Packet>>>;
 
 /// The upload a driver feeds, packet by packet.
 pub(super) struct Incoming {
-    pub(super) demand: async_channel::Sender<Demand>,
-    pub(super) data: Receiver,
-    pub(super) pending: bool,
+    demand: async_channel::Sender<Demand>,
+    data: Receiver,
+    pending: bool,
     /// Nothing comes behind the current packet.
-    pub(super) last: bool,
-    pub(super) current: Cursor<Vec<u8>>,
+    last: bool,
+    current: Held,
+}
+impl Incoming {
+    pub(super) fn new(
+        demand: async_channel::Sender<Demand>,
+        data: async_channel::Receiver<Packet>,
+    ) -> Self {
+        Self {
+            demand,
+            data: Box::pin(data),
+            pending: false,
+            last: false,
+            current: Held::default(),
+        }
+    }
 }
 impl Feed for Incoming {
     fn poll_feed(
@@ -62,14 +75,12 @@ impl Feed for Incoming {
             return Poll::Ready(Ok(0));
         }
         loop {
-            let n = take(&mut self.current, out);
+            let n = self.current.take(out);
             if n > 0 || self.last {
                 return Poll::Ready(Ok(n));
             }
             if !self.pending {
-                let mut spent = std::mem::take(self.current.get_mut());
-                self.current.set_position(0);
-                spent.clear();
+                let spent = std::mem::take(&mut self.current).recycle();
                 self.demand
                     .try_send(Demand { spent, mode })
                     .map_err(|_| BodyError::Unavailable)?;
@@ -79,18 +90,9 @@ impl Feed for Incoming {
                 ready!(self.data.as_mut().poll_next(cx)).ok_or(BodyError::Unavailable)??;
             self.pending = false;
             self.last = last;
-            self.current = Cursor::new(data);
+            self.current = Held::new(data);
         }
     }
-}
-
-fn take(from: &mut Cursor<Vec<u8>>, out: &mut [u8]) -> usize {
-    let at = usize::try_from(from.position()).unwrap_or(usize::MAX);
-    let rest = from.get_ref().get(at..).unwrap_or_default();
-    let n = rest.len().min(out.len());
-    out[..n].copy_from_slice(&rest[..n]);
-    from.set_position((at + n) as u64);
-    n
 }
 
 /// Where the bytes of a request body come from.
@@ -108,14 +110,14 @@ pub(super) trait Feed: Send {
     fn park(&mut self, _on: bool) {}
 }
 /// A body that is all there.
-impl Feed for Cursor<Vec<u8>> {
+impl Feed for Held {
     fn poll_feed(
         &mut self,
         _: &mut Context<'_>,
         buf: &mut [u8],
         _: ReadMode,
     ) -> Poll<Result<usize, BodyError>> {
-        Poll::Ready(Ok(take(self, buf)))
+        Poll::Ready(Ok(self.take(buf)))
     }
 }
 
@@ -234,10 +236,7 @@ impl AsyncRead for Body {
 impl From<Vec<u8>> for Body {
     fn from(data: Vec<u8>) -> Self {
         let len = data.len() as u64;
-        Self::new(
-            Box::new(Cursor::new(data)),
-            Arc::new(UploadState::held(len)),
-        )
+        Self::new(Box::new(Held::new(data)), Arc::new(UploadState::held(len)))
     }
 }
 impl Body {
@@ -574,7 +573,7 @@ mod tests {
             Deadline::Never,
             &system(),
         ));
-        let mut body = Body::new(Box::new(Cursor::new(vec![1])), state);
+        let mut body = Body::new(Box::new(Held::new(vec![1])), state);
         body.state.close();
         let watcher = Watch(Arc::new(()));
         let kept = Arc::downgrade(&watcher.0);

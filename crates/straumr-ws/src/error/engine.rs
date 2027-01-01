@@ -43,7 +43,8 @@ pub enum WsError {
     /// Close code 1002.
     ExpectedContinuation,
     /// A text message (or close reason) that is not valid UTF-8, detected as
-    /// soon as the offending byte arrives. Close code 1007.
+    /// soon as the offending byte arrives, or as soon as the length of the final frame has
+    /// no room for the rest of a character. Close code 1007.
     InvalidUtf8,
     /// A frame larger than [`Limits::max_frame`](crate::Limits::max_frame),
     /// refused from its header. Close code 1009.

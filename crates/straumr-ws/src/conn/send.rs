@@ -386,17 +386,15 @@ impl Encoding<'_> {
         let frame = piece.header(mask);
         let payload = piece.body;
         let mut header = [0u8; MAX_HEADER_LEN];
-        let n = frame.encode_header_into(&mut header);
+        let header = frame.encode_header_into(&mut header);
         // budget: max_output: every caller checked the frame against it,
         // plus `CONTROL_HEADROOM` for the automatic Pong and Close.
-        self.queue
-            .out
-            .extend_from_slice(header.get(..n).unwrap_or(&[]));
+        self.queue.out.extend_from_slice(header);
         let start = self.queue.out.len();
         // budget: capacity
         self.queue.out.extend_from_slice(payload);
-        if let (Some(k), Some(body)) = (frame.mask, self.queue.out.get_mut(start..)) {
-            apply_mask(body, k, 0);
+        if let Some(key) = frame.mask {
+            apply_mask(&mut self.queue.out[start..], key, 0);
         }
     }
 }

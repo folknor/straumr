@@ -153,10 +153,10 @@ impl PreparedMessage {
             .try_reserve_exact(size)
             .map_err(|_| crate::ValueError::AllocationFailed)?;
         for piece in fragments {
-            let mut header = [0; crate::frame::MAX_HEADER_LEN];
-            let n = piece.header(None).encode_header_into(&mut header);
+            let mut stack = [0; crate::frame::MAX_HEADER_LEN];
+            let header = piece.header(None);
             // budget: capacity
-            frames.extend_from_slice(&header[..n]);
+            frames.extend_from_slice(header.encode_header_into(&mut stack));
             // budget: capacity
             frames.extend_from_slice(piece.body);
         }

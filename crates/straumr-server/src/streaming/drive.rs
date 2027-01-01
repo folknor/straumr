@@ -23,7 +23,7 @@ use crate::{
     time::Deadline,
 };
 use futures_lite::future::{block_on, or, poll_fn};
-use futures_lite::{AsyncReadExt, FutureExt as _, io::Cursor};
+use futures_lite::{AsyncReadExt, FutureExt as _};
 use std::{
     any::Any,
     cell::Cell,
@@ -657,16 +657,7 @@ impl Upload {
     fn new(cfg: &Config, state: Arc<UploadState>) -> Result<(Self, Body), Failed> {
         let (tx, demand) = async_channel::bounded(1);
         let (send, rx) = async_channel::bounded(1);
-        let body = Body::new(
-            Box::new(Incoming {
-                demand: tx,
-                data: Box::pin(rx),
-                pending: false,
-                last: false,
-                current: Cursor::new(Vec::new()),
-            }),
-            Arc::clone(&state),
-        );
+        let body = Body::new(Box::new(Incoming::new(tx, rx)), Arc::clone(&state));
         Ok((
             Self {
                 demand,

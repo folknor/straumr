@@ -277,9 +277,8 @@ impl Acceptor {
         };
         let mut response = Vec::new();
         let (connection, handshake) = handshake.accept(&self.policy, &mut response)?;
-        let rest = bytes.get(head_len..).unwrap_or(&[]);
         Ok(Some(Accepted {
-            leftover: rest,
+            leftover: &bytes[head_len..],
             response,
             connection,
             handshake,

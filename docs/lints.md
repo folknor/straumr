@@ -243,7 +243,7 @@ for the engines. Trust limits live in `straumr-pki` in `src/x509/limits.rs` and 
 `src/tuning.rs`. `ws-tuning-owner` covers qualified durations, public declarations
 and literal reservation hints. HTTP client defaults live in `src/limits.rs` and `src/tuning.rs`, socket defaults in
 `straumr-dial/src/socket/tuning.rs` under `http-client-tuning-owner`. `straumr-sftp` has `src/limits.rs` and the rule
-`sftp-limits-owner`, `straumr-proxy` and `straumr-host` have `src/tuning.rs` with `proxy-tuning-owner` and
+`sftp-limits-owner`, with `sftp-pools-owner` for the places of a shared pool, `straumr-proxy` and `straumr-host` have `src/tuning.rs` with `proxy-tuning-owner` and
 `host-tuning-owner`. In `straumr-crypto` the thresholds between kernels are in `src/tuning.rs` and the work on
 an RSA key in `src/rsa/work.rs`, by `crypto-kernel-tuning-owner` and `rsa-work-owner`. `http-core-tuning-owner`, `server-tuning-owner`,
 `tls-limits-owner` and `pki-limits-owner` find a constant of a number or a time anywhere else in
@@ -251,6 +251,15 @@ them, and `http-named-times`, `http-named-sizes` and `http-named-defaults` one w
 first two. What a format or a system gives stays where it is used, and is an exception in the rule.
 The [guide](timeouts-and-errors.md#timeouts-and-limits-by-crate) lists what callers meet of them. The tests in
 `straumr-family-tests/tests/settings.rs` and the script check `tls-evidence` hold it to the code.
+
+## Layers of straumr-sftp
+
+The modules of `straumr-sftp` are layers, in the order that its `lib.rs` gives. Up to `transport` each
+uses only those before it, so the codec does not know the session, the session no client, and neither of them a
+process or a runtime. `sftp-layer-proto`, `sftp-layer-session`, `sftp-layer-local`, `sftp-layer-ssh` and
+`sftp-layer-process` hold them to it: each finds a path to a module behind its own, and any import from the
+root of the crate, where everything can be had and no layer shows. Tests are left out. In the crate
+`sftp-tests-in-modules` finds a test that stands between production items.
 
 ## Base64 and the calendar
 
@@ -318,6 +327,10 @@ are `#[allow(unsafe_code)]` on the one module or item that needs it, each with
 its `SAFETY` comments: CPU instructions, assembly, wiping memory, and calls into
 the operating system that have no safe wrapper. [Security](security.md) says which
 crate has which. A new exception is as narrow as those, never crate-wide.
+
+The kernels of `straumr-crypto` have none, and the rule `crypto-unsafe-owners` keeps it so. A
+CPU intrinsic that a kernel's features do not cover compiles only inside `unsafe`, so
+without that the compiler finds it.
 
 Wiping memory needs none of its own. `straumr_base::wipe` has safe functions whose stores the
 compiler cannot leave out, and `Zeroizing` in the same module is a guard on top of them. The

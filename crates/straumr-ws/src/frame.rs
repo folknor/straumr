@@ -766,7 +766,7 @@ impl FrameHeader {
         let mut stack = [0u8; MAX_HEADER_LEN];
         let n = self.encode_to_slice(&mut stack)?;
         // budget: fixed: `MAX_HEADER_LEN` bytes
-        out.extend_from_slice(stack.get(..n).unwrap_or(&[]));
+        out.extend_from_slice(&stack[..n]);
         Ok(())
     }
 
@@ -806,31 +806,32 @@ impl FrameHeader {
         if self.payload_len > MAX_PAYLOAD_LEN {
             return Err(EncodeError::InvalidLength);
         }
-        let len = self.encoded_len();
-        let Some(out) = out.get_mut(..len) else {
+        let mut header = [0u8; MAX_HEADER_LEN];
+        let header = self.encode_header_into(&mut header);
+        let Some(out) = out.get_mut(..header.len()) else {
             return Err(EncodeError::HeaderBufferShort);
         };
-        let mut header = [0u8; MAX_HEADER_LEN];
-        self.encode_header_into(&mut header);
-        out.copy_from_slice(&header[..len]);
-        Ok(len)
+        out.copy_from_slice(header);
+        Ok(header.len())
     }
 
     /// Write a validated header. The connection constructs only valid
-    /// headers and can write straight into its stack buffer.
-    pub(crate) fn encode_header_into(&self, header: &mut [u8; MAX_HEADER_LEN]) -> usize {
+    /// headers and can write straight into its stack buffer. Returns what was
+    /// written.
+    pub(crate) fn encode_header_into<'h>(&self, header: &'h mut [u8; MAX_HEADER_LEN]) -> &'h [u8] {
         header[0] = (u8::from(self.fin) << 7) | (self.rsv << 4) | self.opcode.as_u8();
         let mask_bit = if self.mask.is_some() { 0x80 } else { 0 };
         let form = Length::canonical(self.payload_len);
         let at = 2 + form.width();
         header[1] = mask_bit | form.marker();
         header[2..at].copy_from_slice(&self.payload_len.to_be_bytes()[8 - form.width()..]);
-        if let Some(key) = self.mask {
+        let end = if let Some(key) = self.mask {
             header[at..at + 4].copy_from_slice(&key);
             at + 4
         } else {
             at
-        }
+        };
+        &header[..end]
     }
 }
 

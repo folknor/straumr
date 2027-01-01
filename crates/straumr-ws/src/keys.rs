@@ -127,6 +127,7 @@ pub(crate) fn opening_nonce(source: &dyn EntropySource) -> Result<Nonce, Entropy
 
 pub(crate) struct MaskGen {
     pool: Zeroizing<Vec<u8>>,
+    /// How many keys of the batch are spent.
     used: usize,
     source: Arc<dyn EntropySource>,
 }
@@ -163,7 +164,7 @@ impl MaskGen {
     /// The next key, or an error when the source fails on a refill.
     pub(crate) fn next_key(&mut self) -> Result<Mask, EntropyError> {
         let Self { pool, used, source } = self;
-        if *used + WIDTH > pool.len() {
+        if *used == pool.as_chunks::<WIDTH>().0.len() {
             if pool.len() < OS_BATCH {
                 // budget: fixed: `OS_BATCH`
                 pool.resize(OS_BATCH, 0);
@@ -175,14 +176,10 @@ impl MaskGen {
                 return Err(error);
             }
         }
-        let spent: &mut Mask = pool
-            .get_mut(*used..*used + WIDTH)
-            .ok_or(EntropyError::Unavailable)?
-            .try_into()
-            .map_err(|_| EntropyError::Unavailable)?;
+        let spent: &mut Mask = &mut pool.as_chunks_mut::<WIDTH>().0[*used];
         let key = *spent;
         spent.zeroize();
-        *used += WIDTH;
+        *used += 1;
         Ok(key)
     }
 }

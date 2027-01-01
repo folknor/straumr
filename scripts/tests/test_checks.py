@@ -772,13 +772,27 @@ class Checks(unittest.TestCase):
                 ("fn serve(app: crate::web::App) {}", 1),
                 ("pub mod web;", 0),
             ]),
-            (["http-core-no-range-fallback"], [
+            (["no-range-fallback"], [
                 ("self.data.get(self.pos..self.filled).unwrap_or(&[])", 1), ("input.get(..len).unwrap_or(input)", 1),
                 ("self.data.get_mut(filled..).unwrap_or(&mut [])", 1), ("b.get(at..at + f(g(1))).unwrap_or_default()", 1),
                 ("head.get(self.start as usize..self.end as usize)\n    .unwrap_or(&[])", 1),
                 ("msg.get(from..msg.len().min(limit)).unwrap_or_else(|| &[])", 1), ("b.get(..n).map_or(0, <[u8]>::len)", 1),
                 ("&self.data[self.pos..self.filled]", 0), ("b.get(..4)?", 0), ("b.get(..4).ok_or(Error::Short)?", 0),
                 ("fields.get(at + 1).unwrap_or(last)", 0), ("b.get(0).copied().unwrap_or(0) + c[1..].len()", 0),
+            ]),
+            (["no-range-skip"], [
+                ("if let Some(chunk) = input.get_mut(start..start + n) {", 1),
+                ("if let (Some(k), Some(body)) = (frame.mask, self.out.get_mut(start..)) {", 1),
+                ("if let (Some(body), Some(k)) = (self.out.get_mut(start..), frame.mask) {", 1),
+                ("if let (Some(k), Some(body)) = (\n    frame.mask,\n    self.out.get_mut(start..),\n) {", 1),
+                ("if let Some(x) = match b.get(..4) {", 0), ("let (Some(a), Some(b)) = (bytes.get(..4), other) else {", 0),
+                ("if let Some(rest) = bytes.get(taken..).filter(|r| !r.is_empty()) {", 1),
+                ("if n > 0\n    && let Some(dst) = self.carry.get_mut(..cut)\n{", 1),
+                ("if let Some(dst) = b.get(at..at + f(g(1))) && ready {", 1),
+                ("while let Some(next) = b.get(at..at + 2) {", 1),
+                ("let Some(out) = out.get_mut(..len) else {", 0), ("match b.get(..4) {", 0), ("let head = b.get(..4)?;", 0),
+                ("if let Some(last) = fields.get(at) {", 0), ("if let Some(x) = map.get(&key) { b[1..].len() }", 0),
+                ("if b.get(..4).is_some_and(|b| b == PREFIX) {", 0),
             ]),
             (["secret-digest-rewrap"], [
                 ("let nt = Zeroizing::new(Md4::digest(&utf16(password)));", 1), ("Zeroizing::from(D::digest(key))", 1),
@@ -805,6 +819,23 @@ class Checks(unittest.TestCase):
                 # The promise beside an impl that takes it back for one feature is for whoever reads it to see.
                 ("impl QuotesNobody for Mine {}\n#[cfg(unix)]\nimpl Error for Mine {}", 1),
             ]),
+            (["crypto-unsafe-owners"], [
+                ("#![allow(unsafe_code)]", 1), ("    #[expect(unsafe_code, reason = \"x\")]", 1),
+                ("#[allow(\n    clippy::x,\n    unsafe_code,\n)]", 1), ("#![deny(unsafe_code)]", 0),
+            ]),
+            (["crypto-observers-are-modules"], [
+                ("#[cfg(any(test, straumr_probe))]\nfn look() {}", 1), ("#[cfg(any(straumr_probe, test))]\nuse a::b;", 1),
+                ("#[cfg(not(any(test, straumr_bench, straumr_probe)))]\nlet a = b;", 1),
+                ("#[cfg(any(test, straumr_probe))]\n#[inline]\npub(crate) fn look() {}", 1),
+                ("#[cfg(any(\n    test,\n    straumr_probe,\n))]\nimpl A {", 1), ("if cfg!(any(test, straumr_probe)) {", 1),
+                ("if cfg! { any(test, straumr_probe) } {", 1), ("let a = cfg![any(straumr_probe, test)];", 1),
+                ("if cfg! (any(test, straumr_probe)) {", 1), ("let a = cfg!(test);", 0),
+                ("#[cfg(any(test, straumr_probe))] model();", 1),
+                ("#[cfg(any(test, straumr_probe))]\nmod look;", 0),
+                ("#[cfg(not(any(test, straumr_probe)))]\n#[path = \"a/b.rs\"]\npub(crate) mod look;", 0),
+                ("#[cfg(all(any(test, straumr_probe), unix))]\nmod look;", 0),
+                ("#[cfg(straumr_probe)]\nuse a::b;\n#[cfg(test)]\nmod tests;", 0),
+            ]),
             (["foreign-error-debug-owner"], [
                 ('f.debug_struct("Custom")', 1), ('f.debug_struct(\n    "Custom",\n)', 0), ('f.debug_struct("Kept")', 0),
             ]),
@@ -816,6 +847,35 @@ class Checks(unittest.TestCase):
             ]),
             (["real-clock-wait"], real),
             (["sftp-test-spawn-owner"], spawns),
+            (["sftp-layer-proto"], [
+                ("use crate::session::SessionId;", 1), ("error: crate::client::Error,", 1), ("use super::settings::Port;", 1),
+                ("use super::super::transport::Output;", 1), ("use crate::{model, Error};", 1), ("use crate::*;", 1),
+                ("use crate::RemotePath;", 1), ("use crate::model::RemotePath;", 0), ("use super::{Op, StatusCode};", 0),
+                ("use crate::limits::MAX_PACKET;", 0), ("use crate::text::Hidden;", 0), ("let sessions = 1;", 0),
+            ]),
+            (["sftp-layer-session"], [
+                ("use crate::settings::SessionOptions;", 1), ("use crate::locks::KnownLock;", 1),
+                ("use crate::session::Arrival;", 0), ("use crate::proto::Op;", 0), ("crate::telemetry::Event::A", 0),
+            ]),
+            (["sftp-layer-local"], [
+                ("use crate::ssh::SshConfig;", 1), ("use crate::client::Error;", 1), ("use crate::Error;", 1),
+                ("use crate::session::LimitNegotiation;", 0), ("use crate::local::LocalFault;", 0),
+            ]),
+            (["sftp-layer-ssh"], [
+                ("use crate::process::Failure;", 1), ("use crate::driver::tokio::Sftp;", 1), ("use crate::settings::Port;", 0),
+            ]),
+            (["sftp-layer-process"], [
+                ("use crate::client::Error;", 1), ("use crate::driver::Launch;", 1), ("use crate::ssh::login::Plan;", 0),
+                ("use crate::transport::Output;", 0),
+            ]),
+            (["sftp-tests-in-modules"], [
+                ("}\n\n#[test]\nfn a() {}", 1), ("#[::tokio::test]\nasync fn a() {}", 1),
+                ("mod tests {\n    #[test]\n    fn a() {}\n}", 0),
+            ]),
+            (["sftp-pools-owner"], [
+                ("static JOBS: Semaphore = Semaphore::const_new(64);", 1), ("straumr_base::Capacity::new(\n    1024,\n)", 1),
+                ("Semaphore::const_new(crate::limits::STARTS)", 0),
+            ]),
             (["tests-no-sleep", "unit-tests-no-sleep"], sleeps),
             (["sftp-bans-have-no-module-wide-exception"], module),
             (["tests-no-own-wait"], waits),
