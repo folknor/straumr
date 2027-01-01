@@ -71,6 +71,9 @@ pub(crate) mod login {
     pub(crate) const DIGEST_HEADER_BYTES: usize = 512;
     pub(crate) const LOGIN_SWEEP: usize = 64;
     pub(crate) const LOGIN_CAPACITY: usize = 1024;
+    /// Of the Digest challenges that a login knows and nobody uses, this many are kept, and as
+    /// many nonces with their counts.
+    pub(crate) const IDLE_NONCES: usize = 16;
     pub(crate) const LOGIN_BACKOFF: Duration = Duration::from_secs(64);
 
     /// The first doubt costs two seconds, then twice as much each time.
@@ -299,6 +302,7 @@ fn guide_proxy_resource_limits() {
             login::LOGIN_SWEEP
         ),
         format!("If all {slots} slots are pinned"),
+        format!("the last {} others for each login", login::IDLE_NONCES),
         format!("the next attempt waits longer: {first}, {second}, {third}, ... up to"),
     ] {
         contains_once(guide, &claim);

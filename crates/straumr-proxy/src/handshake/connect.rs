@@ -4,8 +4,8 @@ use crate::{
     HandshakeError as Error, HandshakeResult as Result, HttpViolation, Invariant, Limits, Proxy,
     ProxyViolation, Target,
     auth::{
-        Active, Attempt, Challenges, LoginVerdict, News, Nonces, Plan, PreparedStep, Seen,
-        Selected, Unsent,
+        Active, Attempt, Challenges, LoginVerdict, News, Nonces, Plan, PreparedStep, Selected,
+        Unsent,
     },
     handshake::Phase,
     secret::SecretBuf,
@@ -26,8 +26,6 @@ pub(super) struct Connect {
     /// What is known of the proxy's Digest nonces, together with everybody else
     /// who has this login.
     nonces: Arc<Nonces>,
-    /// The same as it was when the last request was made.
-    seen: Seen,
     retry: Option<http::HeaderValue>,
 }
 
@@ -80,7 +78,6 @@ impl Connect {
         let crate::auth::Prepared {
             login,
             authorization,
-            seen,
         } = Attempt::initial(
             http,
             &nonces,
@@ -98,7 +95,6 @@ impl Connect {
             login,
             news: News::none(),
             nonces,
-            seen,
             retry: None,
         };
         let bytes = this.request(authorization.as_ref())?;
@@ -169,8 +165,7 @@ impl Connect {
                             let reusable = self.conn.reusable_after_drain();
                             let bound = self.login.connection_bound();
                             // First, so that no limit of ours hides a refusal.
-                            let judgement =
-                                self.login.take().judge(&offers, &self.nonces, &self.seen)?;
+                            let judgement = self.login.take().judge(&offers, &self.nonces)?;
                             self.news.is(judgement.verdict());
                             let plan = judgement.answer()?;
                             let http = |v| Error::Protocol(ProxyViolation::Http(v));
@@ -232,8 +227,7 @@ impl Connect {
     }
 
     /// If nothing of the request was sent and others have learned since of the
-    /// answer that the proxy wants, this is the same request with that. `seen` stays:
-    /// a Digest answer has its own record of what was known.
+    /// answer that the proxy wants, this is the same request with that.
     pub fn before_write(&mut self, untouched: bool) -> Result<Option<SecretBuf>> {
         let unsent = untouched.then(|| Unsent {
             method: "CONNECT",
@@ -250,7 +244,6 @@ impl Connect {
     pub fn log_in(&mut self, due: Due) -> Result<Phase> {
         match due {
             Due::Answer { plan, retry } => {
-                self.seen = self.nonces.look();
                 let answer = plan.carry_out(
                     &self.proxy,
                     self.authority.view().as_str(),
@@ -288,5 +281,183 @@ impl Connect {
                 Ok(Phase::Open)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        Exchange, Handshake, HandshakeError, Limits, LoginError, LoginIdentity, LoginProvider,
+        LoginScheme, Proxy, Step, Target,
+        auth::{Nonces, RouteLogin},
+    };
+    use std::sync::Arc;
+
+    /// It wants a proxy that never offers a scheme of its own.
+    struct Idle;
+    impl LoginProvider for Idle {
+        fn select(&self, _: &Proxy) -> Option<LoginIdentity> {
+            Some(LoginIdentity::INDEPENDENT)
+        }
+        fn start(
+            &self,
+            _: LoginScheme,
+            _: &Proxy,
+        ) -> std::result::Result<Box<dyn Exchange>, LoginError> {
+            panic!("the proxy offers no scheme of a provider's");
+        }
+    }
+
+    fn tunnel(nonces: &Arc<Nonces>, provided: bool) -> Handshake {
+        let proxy = Proxy::parse("http://u:p@p").unwrap();
+        let provider = provided.then(|| -> Arc<dyn LoginProvider> { Arc::new(Idle) });
+        Handshake::selected(
+            &proxy,
+            &Target::parse("https://o/").unwrap(),
+            Limits::default(),
+            RouteLogin::select(&proxy, provider),
+            Arc::new(straumr_base::entropy::OsRng),
+            Arc::clone(nonces),
+        )
+        .unwrap()
+    }
+    fn nonce(head: &str) -> Option<&str> {
+        let (_, rest) = head.split_once(" nonce=\"")?;
+        rest.split('"').next()
+    }
+    /// Sends the request and says which nonce it has.
+    fn asks(tunnel: &mut Handshake) -> Option<String> {
+        tunnel.before_write().unwrap();
+        let Step::Send(head) = tunnel.step() else {
+            panic!("it has a request")
+        };
+        let text = String::from_utf8(head.to_vec()).unwrap();
+        tunnel.sent(text.len()).unwrap();
+        tunnel.flushed().unwrap();
+        nonce(&text).map(str::to_owned)
+    }
+    fn answers(tunnel: &mut Handshake, reply: &str) -> crate::HandshakeResult<()> {
+        for byte in reply.as_bytes().chunks(1) {
+            tunnel.received(byte)?;
+        }
+        Ok(())
+    }
+    /// No word of `stale`, as from a proxy that binds its nonces to connections.
+    fn offers(tunnel: &mut Handshake, nonce: &str) -> crate::HandshakeResult<()> {
+        answers(
+            tunnel,
+            &format!(
+                "HTTP/1.1 407 Login\r\nContent-Length: 0\r\n\
+                 Proxy-Authenticate: Digest realm=r, nonce={nonce}, qop=auth\r\n\r\n"
+            ),
+        )
+    }
+    fn opens(tunnel: &mut Handshake) {
+        answers(tunnel, "HTTP/1.1 200 OK\r\n\r\n").unwrap();
+        assert!(tunnel.accepted());
+    }
+
+    /// The other connection is challenged first, before the head of this one goes out or after.
+    /// With a provider neither had a login in it.
+    #[test]
+    fn a_tunnel_answers_the_challenge_of_its_own_connection() {
+        for waits in [false, true] {
+            let nonces = Arc::<Nonces>::default();
+            let [mut other, mut own] = [(); 2].map(|()| tunnel(&nonces, true));
+            assert_eq!(asks(&mut other), None);
+            if !waits {
+                assert_eq!(asks(&mut own), None);
+            }
+            offers(&mut other, "b").unwrap();
+            if waits {
+                assert_eq!(asks(&mut own), None);
+            }
+            offers(&mut own, "c").unwrap();
+            for (tunnel, nonce) in [(&mut own, "c"), (&mut other, "b")] {
+                tunnel.log_in().unwrap();
+                assert_eq!(asks(tunnel).as_deref(), Some(nonce));
+                opens(tunnel);
+            }
+        }
+    }
+
+    /// The proxy takes a nonce back, and offers it again to a request without a login. That is
+    /// news only if the request began after the end of the nonce.
+    #[test]
+    fn a_head_that_waits_is_as_new_as_its_first_byte() {
+        for waits in [false, true] {
+            let nonces = Arc::<Nonces>::default();
+            let mut first = tunnel(&nonces, true);
+            assert_eq!(asks(&mut first), None);
+            offers(&mut first, "a").unwrap();
+            first.log_in().unwrap();
+            assert_eq!(asks(&mut first).as_deref(), Some("a"));
+            opens(&mut first);
+
+            let (mut own, mut other) = (tunnel(&nonces, true), tunnel(&nonces, false));
+            if !waits {
+                assert_eq!(asks(&mut own), None);
+            }
+            assert_eq!(asks(&mut other).as_deref(), Some("a"));
+            offers(&mut other, "b").unwrap();
+            if waits {
+                assert_eq!(asks(&mut own), None);
+            }
+            offers(&mut own, "a").unwrap();
+            own.log_in().unwrap();
+            let expected = if waits { "a" } else { "b" };
+            assert_eq!(asks(&mut own).as_deref(), Some(expected));
+        }
+    }
+
+    /// A nonce that works is used on two new connections at once, and the proxy takes it on
+    /// neither. Each has its own again, in whatever order they go on.
+    #[test]
+    fn tunnels_that_lose_a_nonce_together_keep_their_own_challenges() {
+        for turned in [false, true] {
+            let nonces = Arc::<Nonces>::default();
+            let mut first = tunnel(&nonces, true);
+            assert_eq!(asks(&mut first), None);
+            offers(&mut first, "a").unwrap();
+            first.log_in().unwrap();
+            assert_eq!(asks(&mut first).as_deref(), Some("a"));
+            opens(&mut first);
+
+            let [mut one, mut two] = [(); 2].map(|()| tunnel(&nonces, false));
+            for tunnel in [&mut one, &mut two] {
+                assert_eq!(asks(tunnel).as_deref(), Some("a"));
+            }
+            for (tunnel, nonce) in [(&mut one, "b"), (&mut two, "c")] {
+                offers(tunnel, nonce).unwrap();
+                tunnel.log_in().unwrap();
+            }
+            let mut both = [(&mut one, "b"), (&mut two, "c")];
+            if turned {
+                both.reverse();
+            }
+            for (tunnel, nonce) in &mut both {
+                assert_eq!(asks(tunnel).as_deref(), Some(*nonce));
+            }
+            for (tunnel, _) in both {
+                opens(tunnel);
+            }
+        }
+    }
+
+    /// A password that is wrong is refused at its first proof, whose nonce others know as well.
+    #[test]
+    fn a_wrong_password_is_refused_with_its_own_challenge() {
+        let nonces = Arc::<Nonces>::default();
+        let [mut other, mut own] = [(); 2].map(|()| tunnel(&nonces, true));
+        assert_eq!(asks(&mut other), None);
+        assert_eq!(asks(&mut own), None);
+        offers(&mut other, "b").unwrap();
+        offers(&mut own, "c").unwrap();
+        own.log_in().unwrap();
+        assert_eq!(asks(&mut own).as_deref(), Some("c"));
+        assert!(matches!(
+            offers(&mut own, "d"),
+            Err(HandshakeError::AuthenticationRejected { remembered: false })
+        ));
     }
 }

@@ -8,7 +8,7 @@ use std::{
     fmt,
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
+        atomic::{AtomicU32, Ordering::Relaxed},
     },
 };
 use straumr_base::entropy::EntropySource;
@@ -86,9 +86,9 @@ impl Algorithm {
     }
 }
 
-/// What the requests with one nonce have in common.
-#[derive(Default)]
-struct Shared {
+/// What the requests with one nonce have in common, also if it comes in another challenge.
+pub(super) struct Shared {
+    nonce: String,
     /// The last `nc`.
     count: AtomicU32,
     /// The client nonce of a `-sess` algorithm. A proxy can compute the key of the
@@ -96,19 +96,14 @@ struct Shared {
     cnonce: OnceLock<String>,
 }
 
-/// One nonce of one proxy.
+/// One challenge of one proxy.
+#[derive(Clone)]
 pub(crate) struct Session {
     realm: String,
-    nonce: String,
     opaque: Option<String>,
     algorithm: Algorithm,
     userhash: bool,
-    /// Goes on in the next session if that has the same nonce. One that the proxy
-    /// comes back to after another begins again.
     shared: Arc<Shared>,
-    /// A request answered with it was let through, so the password is right
-    /// and a later 407 only means the nonce has gone.
-    proven: AtomicBool,
 }
 impl std::fmt::Debug for Session {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -148,14 +143,16 @@ impl Session {
             }
             let session = Self {
                 realm: realm.to_owned(),
-                nonce: nonce.to_owned(),
                 opaque: c.param("opaque").map(str::to_owned),
                 algorithm,
                 userhash: c
                     .param("userhash")
                     .is_some_and(|v| v.eq_ignore_ascii_case("true")),
-                shared: Arc::default(),
-                proven: AtomicBool::new(false),
+                shared: Arc::new(Shared {
+                    nonce: nonce.to_owned(),
+                    count: AtomicU32::default(),
+                    cnonce: OnceLock::new(),
+                }),
             };
             let stale = c
                 .param("stale")
@@ -169,38 +166,24 @@ impl Session {
         }
         best
     }
-    /// Go on with the count of `known` if that has the same nonce.
-    pub fn counting_with(mut self, known: &Self) -> Self {
-        if self.nonce == known.nonce {
-            self.shared = Arc::clone(&known.shared);
+    /// Go on with the count of `known` if that has the same nonce. Returns whether it has.
+    pub(super) fn count_with(&mut self, known: &Arc<Shared>) -> bool {
+        let same = self.shared.nonce == known.nonce;
+        if same {
+            self.shared = Arc::clone(known);
         }
-        self
+        same
     }
-    /// The same challenge, of which nothing is known but the count.
-    pub fn afresh(&self) -> Self {
-        Self {
-            realm: self.realm.clone(),
-            nonce: self.nonce.clone(),
-            opaque: self.opaque.clone(),
-            algorithm: self.algorithm,
-            userhash: self.userhash,
-            shared: Arc::clone(&self.shared),
-            proven: AtomicBool::new(false),
-        }
+    pub(super) fn shared(&self) -> &Arc<Shared> {
+        &self.shared
     }
     /// Whether it is the same challenge.
     pub fn is_same(&self, other: &Self) -> bool {
         let of = |s: &Self| (s.algorithm, s.userhash);
-        self.nonce == other.nonce
+        self.shared.nonce == other.shared.nonce
             && self.realm == other.realm
             && self.opaque == other.opaque
             && of(self) == of(other)
-    }
-    pub fn prove(&self) {
-        self.proven.store(true, Relaxed);
-    }
-    pub fn proven(&self) -> bool {
-        self.proven.load(Relaxed)
     }
     /// The `Proxy-Authorization` value for one request.
     pub fn authorization(
@@ -253,7 +236,7 @@ impl Session {
             ha1 = h(&[
                 ha1.as_bytes(),
                 b":",
-                self.nonce.as_bytes(),
+                self.shared.nonce.as_bytes(),
                 b":",
                 cnonce.as_bytes(),
             ]);
@@ -263,7 +246,7 @@ impl Session {
         let response = h(&[
             ha1.as_bytes(),
             b":",
-            self.nonce.as_bytes(),
+            self.shared.nonce.as_bytes(),
             b":",
             nc.as_bytes(),
             b":",
@@ -280,7 +263,7 @@ impl Session {
              cnonce={}, qop=auth, response={}",
             Quoted(&self.realm),
             Quoted(uri),
-            Quoted(&self.nonce),
+            Quoted(&self.shared.nonce),
             Quoted(cnonce),
             Quoted(&response),
         );
@@ -517,7 +500,8 @@ mod tests {
             let c = format!("Digest realm=r, nonce=n, qop=auth, algorithm={algorithm}");
             let pick = || Session::pick(&Challenges::new([c.as_bytes()])).unwrap().0;
             let first = pick();
-            let again = pick().counting_with(&first);
+            let mut again = pick();
+            assert!(again.count_with(first.shared()));
             let a = first
                 .authorization(&login, "GET", "/", &straumr_base::entropy::OsRng)
                 .unwrap();
@@ -549,7 +533,8 @@ mod tests {
         };
         let login = Credentials::new("u", "p");
         let first = pick("SHA-256-sess");
-        let ordinary = pick("SHA-256").counting_with(&first);
+        let mut ordinary = pick("SHA-256");
+        assert!(ordinary.count_with(first.shared()));
         let a = first.authorization(&login, "GET", "/", &Fixed(1)).unwrap();
         let b = ordinary
             .authorization(&login, "GET", "/", &Fixed(2))

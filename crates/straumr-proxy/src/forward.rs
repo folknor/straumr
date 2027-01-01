@@ -4,7 +4,7 @@ pub(crate) mod adapter;
 #[cfg(feature = "http-connector")]
 use crate::{
     HandshakeError as Error,
-    auth::{Attempt, Disclosure, Nonces, Prepared, Seen, Unsent},
+    auth::{Attempt, Disclosure, Nonces, Prepared, Unsent},
     logins::Permit,
 };
 use crate::{HandshakeResult as Result, Proxy, ProxyConnector};
@@ -89,7 +89,6 @@ pub(crate) struct Forwarded {
     permit: Option<Permit>,
     nonces: Arc<Nonces>,
     used: Attempt,
-    seen: Seen,
     /// That of [`Watched`].
     taken: Arc<Writing>,
 }
@@ -194,7 +193,6 @@ impl Admitted {
         let Prepared {
             login: used,
             authorization: header,
-            seen,
         } = Attempt::initial(self.login, &self.nonces, method.as_str(), uri, entropy)?;
         if used.disclosure() == Disclosure::Password {
             watch(&mut self.permit, &self.taken)?;
@@ -205,7 +203,6 @@ impl Admitted {
                 permit: self.permit,
                 nonces: self.nonces,
                 used,
-                seen,
                 taken: self.taken,
             },
         ))
@@ -288,7 +285,6 @@ impl Forwarded {
             mut permit,
             nonces,
             used,
-            mut seen,
             taken: _,
         } = self;
         if whole && let Some(permit) = &mut permit {
@@ -301,13 +297,9 @@ impl Forwarded {
             return Assessment::Passed;
         }
         let offers = Challenges::new(fields.iter().copied());
-        let sent = if whole {
-            used
-        } else {
-            used.interrupted(&mut seen, &nonces)
-        };
+        let sent = if whole { used } else { used.interrupted() };
         let unnamed = sent.disclosure() == Disclosure::Public;
-        let judgement = match sent.judge(&offers, &nonces, &seen) {
+        let judgement = match sent.judge(&offers, &nonces) {
             Ok(j) => j,
             Err(error) => return challenged(Login::Inconclusive, error),
         };

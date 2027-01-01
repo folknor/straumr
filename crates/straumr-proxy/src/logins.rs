@@ -791,9 +791,9 @@ mod tests {
                 permit.answered();
                 let nonces = permit.nonces();
                 let sent = if sent {
-                    crate::auth::Sent::Basic
+                    crate::auth::Sent::Basic(nonces.look())
                 } else {
-                    crate::auth::Sent::Anonymous
+                    crate::auth::Sent::Anonymous(nonces.look())
                 };
                 let verdict =
                     sent.response(straumr_http_core::Status::new(status).unwrap(), &nonces);
@@ -1026,17 +1026,13 @@ mod tests {
         let proxy = |i| Proxy::parse(&format!("http://u:p{i}@p:1")).unwrap();
         let challenge = Challenges::new([&b"Digest realm=r, nonce=n, qop=auth, stale=true"[..]]);
         let challenged = |nonces: &Nonces, sent: Sent<'_>| {
-            sent.challenge(
-                Arc::new(Credentials::new("u", "p")),
-                &challenge,
-                nonces,
-                &nonces.look(),
-            )
+            sent.challenge(Arc::new(Credentials::new("u", "p")), &challenge, nonces)
         };
+        let first = |nonces: &Nonces| challenged(nonces, Sent::Anonymous(nonces.look()));
         let (wants, spent) = (proxy(0), proxy(1));
-        challenged(&logins.history(&wants).unwrap(), Sent::Anonymous);
+        first(&logins.history(&wants).unwrap());
         let nonces = logins.history(&spent).unwrap();
-        challenged(&nonces, Sent::Anonymous);
+        first(&nonces);
         challenged(&nonces, Sent::Digest(&nonces.unasked().unwrap()));
         drop(nonces);
         for i in 2..4 * LOGIN_SWEEP {
@@ -1046,7 +1042,7 @@ mod tests {
         assert!(logins.history(&wants).unwrap().wants_digest());
         assert!(logins.history(&spent).unwrap().is_spent());
         for i in 4 * LOGIN_SWEEP..4 * LOGIN_SWEEP + LOGIN_CAPACITY {
-            challenged(&logins.history(&proxy(i)).unwrap(), Sent::Anonymous);
+            first(&logins.history(&proxy(i)).unwrap());
         }
         assert!(logins.history(&spent).unwrap().is_spent());
         assert!(!logins.history(&wants).unwrap().wants_digest());

@@ -1,7 +1,7 @@
 //! A CONNECT request can receive a challenge only after its entire head
 //! has gone out. Its selected scheme therefore also identifies what was sent.
 use super::{
-    Answer, Challenges, Exchange, HttpLogin, Judgement, LoginScheme, LoginVerdict, Next, Nonces,
+    Answer, Challenges, Exchange, HttpLogin, Judgement, LoginScheme, LoginVerdict, Nonces, Offer,
     Proof, Refusal, Seen, Selected, Sent,
 };
 use crate::{HandshakeError as Error, HandshakeResult as Result, Proxy};
@@ -18,12 +18,14 @@ pub(crate) enum Disclosure {
     Password,
 }
 
+/// Whoever can be asked for Digest without having sent an answer to it has with it what was
+/// known when its request began.
 pub(crate) enum Attempt {
     Anonymous,
-    Waiting(Password),
-    Provider(Selected),
+    Waiting(Password, Seen),
+    Provider(Selected, Seen),
     Custom,
-    Basic(Password),
+    Basic(Password, Seen),
     Digest(Password, Answer),
     Exchange(Active),
 }
@@ -50,7 +52,7 @@ pub(crate) enum Plan {
     Start(Selected, LoginScheme),
     Initial(Active),
     Continue(Active, Vec<u8>),
-    Digest(Password, Next),
+    Digest(Password, Offer),
     Basic(Password),
 }
 pub(crate) enum PreparedStep {
@@ -61,7 +63,6 @@ pub(crate) enum PreparedStep {
 pub(crate) struct Prepared {
     pub login: Attempt,
     pub authorization: Option<http::HeaderValue>,
-    pub seen: Seen,
 }
 
 /// The request line of a head that can still be replaced as a whole.
@@ -81,26 +82,24 @@ impl Attempt {
         uri: &str,
         entropy: &dyn EntropySource,
     ) -> Result<Prepared> {
-        let seen = nonces.look();
         let (login, authorization) = match route {
             HttpLogin::Anonymous => (Self::Anonymous, None),
             HttpLogin::Header(header) => (Self::Custom, Some(header)),
-            HttpLogin::Provider(selected) => (Self::Provider(selected), None),
-            HttpLogin::Password(login) => {
-                if let Some(answer) = nonces.unasked() {
+            HttpLogin::Provider(selected) => (Self::Provider(selected, nonces.look()), None),
+            HttpLogin::Password(login) => match nonces.unasked() {
+                Ok(answer) => {
                     let value = answer.authorization(&login, method, uri, entropy)?;
                     (Self::Digest(login, answer), Some(value))
-                } else if let Ok(value) = login.basic() {
-                    (Self::Basic(login), Some(value))
-                } else {
-                    (Self::Waiting(login), None)
                 }
-            }
+                Err(seen) => match login.basic() {
+                    Ok(value) => (Self::Basic(login, seen), Some(value)),
+                    Err(_) => (Self::Waiting(login, seen), None),
+                },
+            },
         };
         Ok(Prepared {
             login,
             authorization,
-            seen,
         })
     }
 
@@ -108,6 +107,8 @@ impl Attempt {
     /// another one learned something of this login. A password goes out with the
     /// answer that a request made now would have. If that is another one, this
     /// returns its header, which has to take the place of the old one or of none.
+    /// What the reply will be held against is as new as the first byte as well,
+    /// also for a request without a password.
     ///
     /// Once a part of the head is out, its credentials stay. The rest of Basic
     /// is held back from a proxy that wants Digest, as it would disclose the
@@ -120,17 +121,25 @@ impl Attempt {
     ) -> Result<Option<http::HeaderValue>> {
         let Some(Unsent { method, uri }) = unsent else {
             return match self {
-                Self::Basic(_) if nonces.wants_digest() => Err(Error::AuthenticationRequired),
+                Self::Basic(..) if nonces.wants_digest() => Err(Error::AuthenticationRequired),
                 _ => Ok(None),
             };
         };
         let (password, answer) = match self {
-            Self::Basic(c) | Self::Waiting(c) => (c, nonces.unasked()),
+            Self::Basic(c, seen) | Self::Waiting(c, seen) => match nonces.unasked() {
+                Ok(answer) => (c, Some(answer)),
+                Err(now) => {
+                    *seen = now;
+                    return Ok(None);
+                }
+            },
             Self::Digest(c, answer) => (c, nonces.refresh(answer)),
             // A provider that was chosen is not passed over.
-            Self::Anonymous | Self::Provider(_) | Self::Custom | Self::Exchange(_) => {
+            Self::Provider(_, seen) => {
+                *seen = nonces.look();
                 return Ok(None);
             }
+            Self::Anonymous | Self::Custom | Self::Exchange(_) => return Ok(None),
         };
         let Some(answer) = answer else {
             return Ok(None);
@@ -142,8 +151,8 @@ impl Attempt {
 
     pub fn disclosure(&self) -> Disclosure {
         match self {
-            Self::Anonymous | Self::Waiting(_) | Self::Provider(_) => Disclosure::Public,
-            Self::Basic(_) | Self::Digest(..) => Disclosure::Password,
+            Self::Anonymous | Self::Waiting(..) | Self::Provider(..) => Disclosure::Public,
+            Self::Basic(..) | Self::Digest(..) => Disclosure::Password,
             Self::Exchange(active) if active.disclosed() => Disclosure::Password,
             Self::Exchange(_) | Self::Custom => Disclosure::Private,
         }
@@ -156,7 +165,7 @@ impl Attempt {
             {
                 LoginVerdict::Accepted
             }
-            Self::Basic(_) => Sent::Basic.response(status, nonces),
+            Self::Basic(_, seen) => Sent::Basic(*seen).response(status, nonces),
             Self::Digest(_, answer) => Sent::Digest(answer).response(status, nonces),
             _ => LoginVerdict::Unknown,
         }
@@ -169,20 +178,16 @@ impl Attempt {
     /// Only a complete head gives evidence of disclosure. Keep the
     /// password available for checking offers on an interrupted request.
     #[cfg(feature = "http-connector")]
-    pub fn interrupted(self, seen: &mut Seen, nonces: &Nonces) -> Self {
+    pub fn interrupted(self) -> Self {
         match self {
-            Self::Digest(c, _) => {
-                *seen = nonces.look();
-                Self::Waiting(c)
-            }
-            Self::Basic(c) | Self::Waiting(c) => Self::Waiting(c),
+            Self::Digest(c, answer) => Self::Waiting(c, answer.seen()),
+            Self::Basic(c, seen) | Self::Waiting(c, seen) => Self::Waiting(c, seen),
             _ => Self::Anonymous,
         }
     }
 
     /// What a 407 says about the credentials that were sent, and how to answer it.
-    /// `seen` is what was known when the request was made.
-    pub fn judge(self, offers: &Challenges, nonces: &Nonces, seen: &Seen) -> Result<Judgement> {
+    pub fn judge(self, offers: &Challenges, nonces: &Nonces) -> Result<Judgement> {
         use Judgement::{Continue, Refused, Required};
         let (password, sent) = match self {
             Self::Anonymous => return Ok(Required),
@@ -195,7 +200,7 @@ impl Attempt {
                 }
                 return Ok(Refused(Refusal::exchange(active.disclosed())));
             }
-            Self::Provider(selected) => {
+            Self::Provider(selected, seen) => {
                 let scheme = selected
                     .provider
                     .schemes()
@@ -208,13 +213,13 @@ impl Attempt {
                 let Some(c) = selected.fallback() else {
                     return Ok(Required);
                 };
-                (c, Sent::Anonymous)
+                (c, Sent::Anonymous(seen))
             }
-            Self::Waiting(c) => (c, Sent::Anonymous),
-            Self::Basic(c) => (c, Sent::Basic),
+            Self::Waiting(c, seen) => (c, Sent::Anonymous(seen)),
+            Self::Basic(c, seen) => (c, Sent::Basic(seen)),
             Self::Digest(c, ref answer) => (c, Sent::Digest(answer)),
         };
-        Ok(sent.challenge(password, offers, nonces, seen))
+        Ok(sent.challenge(password, offers, nonces))
     }
 
     pub fn take(&mut self) -> Self {
@@ -244,7 +249,7 @@ impl Plan {
             Self::Digest(login, _) => {
                 let answer = nonces
                     .unasked()
-                    .ok_or(Error::Internal(crate::Invariant::LoginPlan))?;
+                    .map_err(|_| Error::Internal(crate::Invariant::LoginPlan))?;
                 answer.check_user(login)
             }
             Self::Start(..) | Self::Initial(_) | Self::Continue(..) => {
@@ -300,14 +305,12 @@ impl Plan {
             Self::Basic(c) => {
                 // This is an answer to a Basic-only challenge. A cached
                 // Digest nonce cannot turn that into a Digest challenge.
-                let mut login = Attempt::Basic(Arc::clone(&c));
+                let mut login = Attempt::Basic(Arc::clone(&c), nonces.look());
                 login.recheck(nonces, None, entropy).map(drop)?;
                 PreparedStep::Send(login, c.basic()?)
             }
-            Self::Digest(c, next) => {
-                let answer = nonces
-                    .answer(next)
-                    .ok_or(Error::Internal(crate::Invariant::LoginPlan))?;
+            Self::Digest(c, offer) => {
+                let answer = nonces.answer(offer);
                 let value = answer.authorization(&c, "CONNECT", authority, entropy)?;
                 PreparedStep::Send(Attempt::Digest(c, answer), value)
             }

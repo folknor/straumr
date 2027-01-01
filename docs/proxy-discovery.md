@@ -1223,10 +1223,16 @@ Supports RFC 7616 with `qop=auth` only, UTF-8 charset, and `SHA-256` /
   and Digest, the login is refused. The connector will not try the same
   password again with Digest. A supported Digest challenge alone can switch
   the login from Basic to Digest.
-- The connector caches the chosen Digest nonce with the login and uses it
-  preemptively on later tunnels and forwarded requests, incrementing `nc`.
+- The connector caches a Digest nonce with the login and uses it
+  preemptively on later tunnels and forwarded requests, incrementing `nc`. One that
+  works stays until the proxy rejects it.
+- A tunnel that the proxy challenges answers that challenge, and not one that another connection got
+  meanwhile. Only if the login knows that the proxy has rejected the same challenge, and the offer can be from before
+  that, does the tunnel use another one that the login knows.
+- The count of a nonce goes on if the proxy comes back to it. The connector keeps the counts of the nonces in use and of
+  the last 16 others for each login.
 - When `nc` reaches `ffffffff`, further requests with that nonce fail with
-  `HandshakeError::DigestCountExhausted` until `clear_refusals()`.
+  `HandshakeError::DigestCountExhausted`. `clear_refusals()` forgets the nonce.
 - A nonce can be renewed once (on `stale=true`, or after a previously proven
   nonce is challenged) before a request must succeed, across requests and
   connections. If the renewed nonce is also called stale, the login is marked

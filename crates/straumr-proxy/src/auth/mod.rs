@@ -22,7 +22,7 @@ pub(crate) use challenge::Challenges;
 pub use credentials::Credentials;
 pub(crate) use credentials::{ConfiguredLogins, SocksPassword, SocksUser};
 use digest::Session;
-pub(crate) use nonces::{Answer, Next, Nonces, Seen, Stale};
+pub(crate) use nonces::{Answer, Nonces, Offer, Seen, Stale};
 pub use ntlm::Ntlm;
 pub use policy::LoginPolicy;
 pub(crate) use route::{Decision, Gate, HttpLogin, Login, RouteLogin, Selected};
