@@ -68,6 +68,9 @@ pub(crate) type Writing = crate::locks::WritingLock<Weak<AtomicBool>>;
 
 /// The stream that forwarded requests are written to, one after the other. It sees for itself
 /// whether the last one can have left, whoever writes it and however that ends.
+/// Approval precedes the write. Only here can we distinguish a poll that
+/// took nothing from one that unwound, even for a third-party driver that
+/// never reports a response. A wrapper must preserve byte acceptance.
 #[cfg(feature = "http-connector")]
 pub(crate) struct Watched<T> {
     io: T,

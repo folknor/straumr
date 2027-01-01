@@ -9,7 +9,7 @@ use super::{
 use crate::{Head, Method, RequestMessage, methods::MethodSet};
 use std::io::{self, Read, Seek};
 use std::time::SystemTime;
-use straumr_base::time::{UnixSecond, UnixTime};
+use straumr_base::time::UnixTime;
 use straumr_http_core::{ContentCoding, StrongTag};
 
 // Check the method before choosing a coding. The resource supports the
@@ -53,8 +53,8 @@ impl Meta<'_> {
             // the publisher's clock runs ahead (RFC 9110 section 8.8.2.1).
             .map(|t| t.min(now.unwrap_or(t)))
             .map(UnixTime::second)
-            .filter(|t| (UnixSecond::EPOCH..=HttpDate::MAX).contains(t));
-        let modified = m.map(HttpDate::at);
+            .filter(|t| HttpDate::is_representable(*t));
+        let modified = m.map(HttpDate::clamped);
         let response = |code| {
             let mut r = super::coding::vary(Head::new(code)).header("etag", self.tag);
             if let Some(d) = &modified {

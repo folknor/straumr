@@ -337,7 +337,7 @@ pub fn retry_after(
     let now = now.into();
     Ok(Some(
         match RetryAfter::parse(s, now.second()).ok_or(RetryAfterError::Invalid)? {
-            RetryAfter::DelaySeconds(delay) => Duration::from_secs(delay),
+            RetryAfter::Delay(delay) => delay,
             RetryAfter::At(when) => UnixTime::from(when).since(now).unwrap_or_default(),
         },
     ))

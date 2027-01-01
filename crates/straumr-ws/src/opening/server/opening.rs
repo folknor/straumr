@@ -6,7 +6,7 @@ use crate::budget::InvalidLimit;
 use crate::engine::Connection;
 use crate::memory::WipedVec;
 use crate::opening::Fed;
-use crate::opening::head::{self, HeadBudget};
+use crate::opening::head::{self, HeadBudget, HeadLimit};
 
 /// An authorized request and the subprotocol chosen in the response.
 /// The selection indexes the packed offer, so no second string is needed.
@@ -152,7 +152,7 @@ impl<'a> Requested<'a> {
 #[derive(Debug)]
 pub struct ServerOpening {
     connection: ConnectionId,
-    limit: usize,
+    limit: HeadLimit,
     scan: UpgradeHeadScan,
     head: Head,
 }
@@ -187,7 +187,12 @@ impl ServerOpening {
     /// As [`new`](Self::new), for the connection that has this number already.
     #[must_use]
     pub fn numbered(connection: ConnectionId) -> Self {
-        Self::reading(connection, Self::DEFAULT_MAX_REQUEST_HEAD)
+        Self::reading(
+            connection,
+            HeadBudget::Request
+                .head(Self::DEFAULT_MAX_REQUEST_HEAD)
+                .expect("valid default"),
+        )
     }
 
     /// As [`numbered`](Self::numbered), for a request of at most so many bytes: its line and
@@ -217,7 +222,7 @@ impl ServerOpening {
             .map(|limit| Self::reading(connection, limit))
     }
 
-    fn reading(connection: ConnectionId, limit: usize) -> Self {
+    fn reading(connection: ConnectionId, limit: HeadLimit) -> Self {
         Self {
             connection,
             limit,
@@ -235,7 +240,7 @@ impl ServerOpening {
     /// The most bytes of the request.
     #[must_use]
     pub const fn max_request_head(&self) -> usize {
-        self.limit
+        self.limit.bytes()
     }
 
     /// Supply the next bytes, and go on with the opening in [`Fed::More`].
@@ -246,11 +251,11 @@ impl ServerOpening {
     /// [`RequestRefusal::write_response`] and [end the connection](RequestRefusal#ending-the-connection).
     pub fn feed(mut self, chunk: &[u8]) -> Result<Fed<Self, Requested<'_>>, RequestRefusal> {
         let before = self.head.0.len();
-        head::keep(&mut self.head.0, chunk, self.limit)
+        head::keep(&mut self.head.0, chunk, self.limit.bytes())
             .map_err(|_| RequestRefusal::AllocationFailed)?;
         let Parsed::Complete { head, len } = self
             .scan
-            .request(&self.head.0, self.limit)
+            .request(&self.head.0, self.limit.bytes())
             .map_err(head::request_error)?
         else {
             return Ok(Fed::More(self));

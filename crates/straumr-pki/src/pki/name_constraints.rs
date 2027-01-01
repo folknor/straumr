@@ -85,7 +85,7 @@ pub(super) fn check_names(
     cert: &CertFields<'_>,
     in_scope: &[&crate::x509::NameConstraints],
     leaf: Option<ChainPurpose>,
-    work: &mut super::search::Work,
+    work: &mut super::search::work::Comparisons,
 ) -> Result<(), CertificateReason> {
     if in_scope.is_empty() {
         return Ok(());

@@ -4,12 +4,12 @@ use std::{fmt, num::NonZeroU64, sync::atomic::AtomicU64};
 
 macro_rules! numbers {
     ($counter:ident: $($name:ident),+) => {
-        static $counter:AtomicU64=AtomicU64::new(0);
+        static $counter:Numbers=Numbers::new();
         $(
             #[derive(Clone,Copy,PartialEq,Eq,PartialOrd,Ord,Hash)]
             pub struct $name(NonZeroU64);
             impl $name {
-                pub fn next()->Self { Self(allocate(&$counter)) }
+                pub fn next()->Self { Self($counter.issue("diagnostic identifiers exhausted")) }
                 pub const fn get(self)->u64 { self.0.get() }
             }
             impl fmt::Display for $name {
@@ -89,21 +89,44 @@ pub enum ClientPurpose {
     PacScript,
 }
 
-/// Allocate within one namespace. Exhaustion is permanent, even if a panic is caught.
+/// A namespace of non-recycled identities. Also used for stamps that
+/// order events across threads, so issuance is sequentially consistent.
 #[doc(hidden)]
-pub fn allocate(last: &std::sync::atomic::AtomicU64) -> NonZeroU64 {
-    use std::sync::atomic::Ordering::Relaxed;
-    let previous = last
-        .try_update(Relaxed, Relaxed, |n| n.checked_add(1))
-        .expect("diagnostic identifiers exhausted");
-    NonZeroU64::new(previous + 1).expect("checked increment")
+#[derive(Debug, Default)]
+pub struct Numbers(AtomicU64);
+
+impl Numbers {
+    pub const fn new() -> Self {
+        Self::after(0)
+    }
+
+    /// Start a fresh namespace with the first given number of values reserved.
+    pub const fn after(last: u64) -> Self {
+        Self(AtomicU64::new(last))
+    }
+
+    /// Exhaustion is permanent even if the panic is caught.
+    pub fn issue(&self, exhausted: &'static str) -> NonZeroU64 {
+        self.try_issue().expect(exhausted)
+    }
+
+    /// For lock tracking, where exhaustion must not unwind.
+    pub fn try_issue(&self) -> Option<NonZeroU64> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let previous = self
+            .0
+            .try_update(SeqCst, SeqCst, |n| n.checked_add(1))
+            .ok()?;
+        NonZeroU64::new(previous + 1)
+    }
 }
 
 #[test]
 fn exhausted_numbers_never_restart() {
-    let last = std::sync::atomic::AtomicU64::new(u64::MAX - 1);
-    assert_eq!(allocate(&last).get(), u64::MAX);
+    let last = Numbers::after(u64::MAX - 1);
+    assert_eq!(last.issue("full").get(), u64::MAX);
     for _ in 0..2 {
-        assert!(std::panic::catch_unwind(|| allocate(&last)).is_err());
+        assert!(std::panic::catch_unwind(|| last.issue("full")).is_err());
+        assert_eq!(last.try_issue(), None);
     }
 }

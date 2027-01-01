@@ -58,20 +58,6 @@ impl fmt::Display for RouteStep {
 
 pub use crate::model::ProxyLimit as TimeLimit;
 
-/// Why TLS to a proxy failed, by where the failure came from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum ProxyTlsFault {
-    /// The proxy could not be authenticated. Never falls through.
-    Certificate,
-    /// The socket under TLS failed or closed: the path to the proxy does
-    /// not work, as when dialling it fails.
-    Transport,
-    /// Anything else: what the proxy sent, or the handshake machinery on
-    /// this side. Never falls through.
-    Handshake,
-}
-
 /// A completed dial failure. Expiry belongs to the attempt whose deadline
 /// was passed. An implementation that gives up earlier failed locally.
 #[derive(Debug)]

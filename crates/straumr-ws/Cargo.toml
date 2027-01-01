@@ -8,7 +8,7 @@ license.workspace = true
 repository.workspace = true
 keywords = ["websocket", "rfc6455", "sans-io", "tokio"]
 categories = ["web-programming::websocket", "network-programming"]
-exclude = ["/autobahn", "/tools", "/tests"]
+exclude = ["/tests"]
 
 [package.metadata.docs.rs]
 all-features = true
@@ -43,11 +43,6 @@ tokio = { workspace = true, optional = true, features = ["rt", "time"] }
 futures-core = { workspace = true, optional = true }
 futures-sink = { workspace = true, optional = true }
 sync_wrapper = { workspace = true, optional = true }
-
-[[example]]
-name = "autobahn"
-path = "tools/autobahn.rs"
-required-features = ["tokio"]
 
 [[test]]
 name = "dial"

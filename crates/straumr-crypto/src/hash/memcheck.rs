@@ -2,6 +2,7 @@
 //! below and above a block and messages of no, one and several blocks.
 use super::*;
 use crate::cpu::observed::at_every_level;
+use crate::cpu::{levels::Level, observed::Kernel};
 use crate::kdf;
 use crate::memcheck::{all_hidden, check, hidden, hide, reveal};
 use alloc::{vec, vec::Vec};
@@ -56,18 +57,11 @@ fn hmac_and_hkdf() {
             macs::<Sha384>();
             macs::<Sha512>();
         })
-        .expect(
-            crate::cpu::levels::Level::WESTMERE,
-            crate::cpu::observed::Kernel::SHA256_XMM_COMPRESS_BLOCKS_SSSE3,
-        )
-        .expect(
-            crate::cpu::levels::Level::SANDYBRIDGE,
-            crate::cpu::observed::Kernel::SHA512_XMM_COMPRESS_BLOCKS_AVX,
-        )
-        .expect(
-            crate::cpu::levels::Level::HASWELL,
-            crate::cpu::observed::Kernel::SHA512_X86_COMPRESS_BLOCKS_AVX2,
-        );
+        .expect_all(&[
+            (Level::WESTMERE, Kernel::SHA256_XMM_COMPRESS_BLOCKS_SSSE3),
+            (Level::SANDYBRIDGE, Kernel::SHA512_XMM_COMPRESS_BLOCKS_AVX),
+            (Level::HASWELL, Kernel::SHA512_X86_COMPRESS_BLOCKS_AVX2),
+        ]);
     });
 }
 
@@ -80,7 +74,7 @@ fn passwords() {
             let mut key = [0; 48];
             assert_eq!(hidden(&key), 0);
             kdf::pbkdf2::<Sha256>(
-                &password,
+                crate::kdf::Password(&password),
                 kdf::Salt(b"salt"),
                 core::num::NonZeroU32::new(3).unwrap(),
                 &mut key,

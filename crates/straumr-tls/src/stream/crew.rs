@@ -2,6 +2,10 @@
 //! that waits on disk or network, and a signing device's readiness. They need no runtime,
 //! so they serve every executor alike.
 //!
+//! Publishing a result releases its reserved place in the same locked step.
+//! A queue for dial work or a proxy deadline cannot decide when that place
+//! is free or how many abandoned verifiers count against it.
+//!
 //! One crew serves the whole process. A handshake has a thread only while it has work for
 //! one, so a peer that says nothing costs none. A thread that is done is used again,
 //! and ends after a while without work.
@@ -9,14 +13,14 @@
 //! Work that begins cannot be stopped. A handshake that is given up leaves it behind, and a
 //! check that hangs keeps its thread and its session until it returns. So the crew counts
 //! the checks, and refuses one more before it could be the next to hang.
-use super::reactorless::promise;
+use super::promise::promise;
 use crate::locks::CrewLock;
 use crate::model::{TlsVerifierLimit, TlsWorkerFailure};
-use crate::telemetry::Event;
-use crate::tls::limits::scheduling::{
+use crate::stream::limits::{
     ABANDONED_VERIFIER_THREADS, CREW_IDLE, CREW_THREADS, GUARANTEED_THREADS, IDLE_THREAD,
     WORKER_REFUSALS_QUIET,
 };
+use crate::telemetry::Event;
 use crate::tls::{Error, Readiness, VerifierUnavailable};
 use alloc::boxed::Box;
 use alloc::sync::Arc;
@@ -373,6 +377,54 @@ impl Drop for Place {
     }
 }
 
+/// What prevented the asynchronous TLS driver from getting a worker result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TlsWorkerFault {
+    /// All places for this work were taken.
+    Capacity,
+    /// The worker could not start or its result could not be obtained.
+    Failure,
+}
+
+impl fmt::Display for TlsWorkerFault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Capacity => "the TLS worker limit was reached",
+            Self::Failure => "this host could not get a TLS worker result",
+        })
+    }
+}
+
+impl TlsWorkerFault {
+    /// Only a direct [`VerifierLimit`] identifies a check refused by the crew.
+    /// Another verifier can be unavailable for reasons of its own.
+    pub fn of(error: &Error) -> Option<Self> {
+        use TlsWorkerFailure::*;
+        match error {
+            Error::Worker(worker) => Some(match worker {
+                SignerWaits => Self::Capacity,
+                Start { .. } | Lost | AlreadyTaken | MissingDeadline => Self::Failure,
+            }),
+            Error::VerifierUnavailable(why)
+                if core::error::Error::source(why)
+                    .is_some_and(<dyn core::error::Error>::is::<VerifierLimit>) =>
+            {
+                Some(Self::Capacity)
+            }
+            _ => None,
+        }
+    }
+
+    /// The I/O kind for clients reporting a failed connection. The TLS stream
+    /// itself reports every local failure as [`io::ErrorKind::Other`].
+    pub fn io_kind(self) -> io::ErrorKind {
+        match self {
+            Self::Capacity => io::ErrorKind::QuotaExceeded,
+            Self::Failure => io::ErrorKind::Other,
+        }
+    }
+}
+
 /// Why a handshake got no thread to verify its peer on: the process has too many at work for
 /// that already. It is the source of a [`VerifierUnavailable`], and says nothing about the peer.
 ///
@@ -491,7 +543,7 @@ async fn in_slices(
 
 #[cfg(test)]
 mod tests {
-    use super::super::reactorless::tests::*;
+    use super::super::promise::tests::*;
     use super::*;
     use alloc::sync::Weak;
     use alloc::vec::Vec;

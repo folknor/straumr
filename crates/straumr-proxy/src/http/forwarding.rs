@@ -72,7 +72,7 @@ struct Prepared {
 impl ForwardProxy for Forwarding {
     fn request(&mut self, origin: &OriginHost, deadline: &Cutoff) -> Box<dyn ForwardRequest> {
         let mut call = self.call.clone();
-        let turn = match Target::from_url(origin.url()) {
+        let turn = match Target::for_path(origin.route_path()) {
             Ok(target) => {
                 call.target = target;
                 let turn = self.login.clone();
@@ -138,7 +138,7 @@ impl ForwardRequest for Ready {
         // before the dial. It is the same for one that is used again.
         let admitted = call.report(admitted);
         let login = admitted.map_err(|e| connector_error(e, limit))?;
-        let authorized = login.authorize(method, uri, call.routes.entropy.as_ref());
+        let authorized = login.authorize(method, uri, call.routes.config.entropy.as_ref());
         let (header, login) = call.report(authorized).map_err(unstaged_error)?;
         Ok(PreparedForward {
             header,
@@ -156,7 +156,7 @@ impl Prepared {
     ) -> straumr_dial::ConnectResult<Option<http::HeaderValue>> {
         let call = &self.call;
         let login = self.login.as_mut().ok_or_else(|| call.ended())?;
-        let approved = login.before_write(unsent, call.routes.entropy.as_ref());
+        let approved = login.before_write(unsent, call.routes.config.entropy.as_ref());
         if approved.is_err() {
             // End the turn before the observer can ask for the same login.
             drop(self.login.take());

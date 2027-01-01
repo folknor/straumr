@@ -3,7 +3,7 @@
 //! failed spawn and worker unwind.
 
 use super::bell::Bell;
-use super::endpoint::{Endpoint, WakeBy};
+use super::endpoint::{Endpoint, Shut, WakeBy};
 #[cfg(feature = "web")]
 use super::park::Poller;
 use super::source::{Inbound, Source};
@@ -35,7 +35,7 @@ pub(crate) use crate::admission::Origin;
 /// sides of any socket.
 #[derive(Clone, Copy)]
 enum Interruption {
-    /// By its socket.
+    /// The socket wake determines whether the worker still owes a goodbye.
     Direct(WakeBy),
     /// The connection waits on the poller alone, which tells it, and says goodbye itself.
     #[cfg(feature = "h2")]
@@ -46,8 +46,8 @@ pub(crate) struct Entry {
     whose: Whose,
     socket: Endpoint,
     interruption: Interruption,
-    /// This server has shut both sides of the socket.
-    shut: bool,
+    /// What this server has shut so far.
+    shut: Shut,
     /// Wakes a handler that waits for an answer, on something else than the socket. It is always
     /// one of this server's own.
     waiting: Option<Waker>,
@@ -61,7 +61,7 @@ impl Entry {
             whose,
             socket: inbound.endpoint(),
             interruption: Interruption::Direct(inbound.wake_by()),
-            shut: false,
+            shut: Shut::Nothing,
             waiting: None,
         }
     }
@@ -73,7 +73,7 @@ impl Entry {
         }
     }
     fn shut(&mut self, by: WakeBy) -> io::Result<()> {
-        self.shut |= self.socket.wake(by)?;
+        self.shut = self.shut.max(self.socket.wake(by)?);
         Ok(())
     }
 }
@@ -536,7 +536,7 @@ impl Slot {
     /// can still have a goodbye to say.
     pub fn closing(&self) -> Disposition {
         let (evicted, shut) = self.seat.close(|entry| entry.shut);
-        match (shut, evicted) {
+        match (shut == Shut::Both, evicted) {
             (true, _) => Disposition::Shut,
             (false, true) => Disposition::Wanted,
             (false, false) => Disposition::Kept,
@@ -553,7 +553,7 @@ impl Slot {
         drop(before);
     }
     pub fn reading_head(&self) -> bool {
-        self.seat.reading(Entry::direct).0
+        self.seat.reading(Entry::direct) != crate::admission::HeadRead::NotInterruptible
     }
 
     /// See [`Life::never_waits`](crate::life::Life::never_waits).
@@ -582,7 +582,7 @@ impl Slot {
     /// Whoever sees what came of that is told so here: both happen under the
     /// lock.
     pub fn called_back(&self) -> bool {
-        self.seat.reading(Entry::direct).1
+        self.seat.reading(Entry::direct) == crate::admission::HeadRead::CalledBack
     }
 
     pub fn stopping(&self) -> bool {
@@ -597,6 +597,13 @@ impl Slot {
     }
 }
 
+#[cfg(all(test, feature = "tls"))]
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Registration {
+    Head,
+    Claimed,
+}
+
 /// What becomes of a registered connection, without a listener to do it.
 #[cfg(all(test, feature = "tls"))]
 #[derive(Clone, Copy, Debug)]
@@ -607,12 +614,12 @@ pub(crate) enum Fate {
 }
 #[cfg(all(test, feature = "tls"))]
 impl Slot {
-    pub fn register(inbound: &Inbound, reading_head: bool, clock: Arc<dyn Clock>) -> Self {
+    pub fn register(inbound: &Inbound, registration: Registration, clock: Arc<dyn Clock>) -> Self {
         let hall = Hall::detached_on(clock);
         let entry = Entry::new(inbound, Whose::default());
         let seat = hall.enter(crate::test_key(1, 0), hall.now(), entry);
         let seat = seat.expect("nobody has stopped it");
-        if !reading_head {
+        if matches!(registration, Registration::Claimed) {
             assert!(seat.claim());
         }
         Self {
@@ -666,9 +673,9 @@ impl Unopened {
         (self.inbound, self.slot)
     }
     /// Without an accept loop.
-    #[cfg(all(test, feature = "tls"))]
-    pub fn register(inbound: Inbound, reading_head: bool, clock: Arc<dyn Clock>) -> Self {
-        let slot = Arc::new(Slot::register(&inbound, reading_head, clock));
+    #[cfg(all(test, feature = "web", feature = "tls"))]
+    pub fn register(inbound: Inbound, registration: Registration, clock: Arc<dyn Clock>) -> Self {
+        let slot = Arc::new(Slot::register(&inbound, registration, clock));
         Self { inbound, slot }
     }
 }
@@ -677,7 +684,7 @@ impl Unopened {
 /// finished with a connection serves others until it has been idle for
 /// [`Config::worker_idle_timeout`] (ten seconds by default). Whatever a handler leaves in a
 /// thread local is there for connections of other peers, and may be for good. With
-/// [`Config::cancel_on_disconnect`] a handler in [`Context::wait`] has another descriptor on Linux and
+/// [`Monitoring::Disconnect`] a handler in [`Context::wait`] has another descriptor on Linux and
 /// Android, and two on other systems, and the server keeps those of up to 32 handlers for the next ones.
 pub struct Server {
     startup: Startup,
@@ -763,25 +770,28 @@ impl Server {
         H: Fn(&RequestHead<'_>) -> Decision<F> + Send + Sync + 'static,
         F: FnOnce(Result<Vec<u8>, BodyError>) -> Response,
     {
-        // Drop the server before the handler on validation failure. The
-        // handler can own something that waits for the stop in its destructor.
-        let server = self;
-        server.config.validate_for(Mode::SimpleListener)?;
-        server.serve_with_context(move |head, _| simple(handler(head)))
+        self.serve_with_context(Monitoring::Off, move |head, _| simple(handler(head)))
     }
 
     /// Like [serve](Self::serve), with cancellation and connection identity.
     /// Call [Context::check] during work and [Context::wait] for queued work.
-    pub fn serve_with_context<H, F>(self, handler: H) -> io::Result<crate::DrainReport>
+    pub fn serve_with_context<H, F>(
+        self,
+        monitoring: Monitoring,
+        handler: H,
+    ) -> io::Result<crate::DrainReport>
     where
         H: Fn(&RequestHead<'_>, &Context<'_>) -> Decision<F> + Send + Sync + 'static,
         F: FnOnce(Result<Vec<u8>, BodyError>, &Context<'_>) -> Result<Response, Cancelled>,
     {
-        // Both constructors validated the immutable listener configuration.
-        let (listen, config) = self.into_listener();
+        // The handler may wait for the stop in its destructor. Drop the server first.
+        let server = self;
+        server.config.validate_context(monitoring)?;
+        let (listen, config) = server.into_listener();
         listen.ready()?.serve(move |unopened, origin| {
             let slot = Arc::clone(unopened.slot());
-            let driver = Driver::attached(config.clone(), origin.start, &slot);
+            let mut driver = Driver::attached(config.clone(), origin.start, &slot);
+            driver.monitoring = monitoring;
             match Transport::open(
                 &driver.io,
                 unopened,
@@ -817,6 +827,7 @@ impl Server {
             events: self.events,
             transport: config.transport.clone(),
             admission: config.admission,
+            retries: config.retries,
             behind: Box::new(()),
         };
         (listen, config)
@@ -833,6 +844,7 @@ pub(crate) struct Listen {
     pub events: Events,
     pub transport: crate::TransportConfig,
     pub admission: crate::Admission,
+    pub retries: HostRetries,
     /// Where each connection gets its first thread.
     pub threads: Threads,
     /// Dropped once the sources are closed, before the drain. The paths of Unix
@@ -903,6 +915,7 @@ impl Ready {
             events: Events { stop, sink },
             transport,
             admission,
+            retries,
             threads: workers,
         } = listen;
         // Whoever runs the server needs no handle of it.
@@ -922,8 +935,7 @@ impl Ready {
             hall: Arc::clone(&hall),
             sink,
             transport,
-            listener_poll_retry: admission.listener_poll_retry,
-            worker_retry: admission.worker_retry,
+            retries,
         };
         let bells = Bells(&hall.driver);
         let mut door = Door::new(
@@ -962,8 +974,7 @@ struct Starter<R> {
     hall: Arc<Hall<Blocking>>,
     sink: EventSink,
     transport: crate::TransportConfig,
-    listener_poll_retry: crate::NonZeroDuration,
-    worker_retry: crate::NonZeroDuration,
+    retries: HostRetries,
 }
 
 impl<R, N> Starter<R>
@@ -1029,7 +1040,7 @@ where
                 Err(rustix::io::Errno::INTR) => {}
                 Err(error) => {
                     let error = io::Error::from(error);
-                    if !retryable_wait(&error) {
+                    if !straumr_host::failure::poll_shortage(&error) {
                         let kind = error.kind();
                         sink.emit(ListenerEvent::PollWaitFatal { kind });
                         return Err(error);
@@ -1042,7 +1053,7 @@ where
                     }
                     // Without a wait nobody is accepted either, whatever a listener's own
                     // pause says.
-                    hall.pause(wait.until, self.retry_at(self.listener_poll_retry));
+                    hall.pause(wait.until, self.retry_at(self.retries.listener_poll_retry));
                     continue;
                 }
             }
@@ -1088,7 +1099,7 @@ where
             // nothing that fails afterwards is worth a word. And that is no reason
             // to keep everybody else waiting: it costs one accepted peer each time.
             if slot.closing() != Disposition::Shut {
-                slot.failure(Failed::wire(error));
+                slot.failure(Failed::socket_setup(error));
             }
             return;
         }
@@ -1117,18 +1128,13 @@ where
                 drop(inbound);
                 drop(slot);
                 // Not past the end of anybody's wait.
-                self.hall
-                    .pause(door.next_deadline(), self.retry_at(self.worker_retry));
+                self.hall.pause(
+                    door.next_deadline(),
+                    self.retry_at(self.retries.worker_retry),
+                );
             }
         }
     }
-}
-
-fn retryable_wait(error: &io::Error) -> bool {
-    matches!(
-        error.kind(),
-        io::ErrorKind::OutOfMemory | io::ErrorKind::WouldBlock
-    )
 }
 
 #[cfg(test)]

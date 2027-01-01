@@ -30,7 +30,7 @@ const PEM_LABEL: PemLabel = PemLabel::CertificateRequest;
 pub struct CertificationRequest {
     signed: KeptSignature,
     subject: Name,
-    key: Option<AnyPublicKey>,
+    key: Result<AnyPublicKey, Error>,
     names: Option<Vec<GeneralName>>,
     /// What is asked for in the `extensionRequest`.
     extensions: Vec<Extension>,
@@ -289,8 +289,7 @@ impl CertificationRequest {
         subject.check_for_signing(NameField::Subject)?;
         check_extensions(ExtensionsField::Request, extensions)?;
         super::Prepared::new(
-            request_info(&subject, subject_key, extensions),
-            sig_alg,
+            super::Tbs::request(request_info(&subject, subject_key, extensions), sig_alg),
             subject_key,
             |fields| Self::from_der(encode_sequence(&fields)),
         )
@@ -319,8 +318,10 @@ impl CertificationRequest {
             extensions,
         } = Frame::read(&der)?;
         let key = match AnyPublicKey::from_spki_der(spki.as_bytes()).map_err(Error::from) {
-            Ok(key) => Some(key),
-            Err(Error::UnsupportedAlgorithm) => None,
+            Ok(key) => Ok(key),
+            Err(error @ (Error::UnsupportedAlgorithm | Error::UnsupportedPssParameters)) => {
+                Err(error)
+            }
             Err(error) => return Err(error),
         };
         let names = match extensions
@@ -366,7 +367,7 @@ impl CertificationRequest {
 
     /// An unknown key algorithm can be inspected but cannot prove possession.
     pub fn public_key(&self) -> Option<&AnyPublicKey> {
-        self.key.as_ref()
+        self.key.as_ref().ok()
     }
 
     /// All requested names in order. An unsupported form makes the whole list
@@ -401,7 +402,7 @@ impl CertificationRequest {
     /// imposes no further strength policy on the signature algorithm. A caller
     /// must separately decide which keys and algorithms to trust.
     pub fn verify_self_signed(&self) -> Result<VerifiedRequest<'_>, Error> {
-        let key = self.public_key().ok_or(Error::UnsupportedAlgorithm)?;
+        let key = self.key.as_ref().map_err(|e| *e)?;
         self.signed.evidence().verify(key)?;
         Ok(VerifiedRequest { request: self, key })
     }

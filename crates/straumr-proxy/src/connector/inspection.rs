@@ -5,12 +5,11 @@ use crate::logins::Key;
 use crate::target::Target;
 use std::net::SocketAddr;
 use straumr_base::time::Cutoff;
-use straumr_dial::socket::Driver;
 
 impl ProxyConnector {
     /// Inspect the resolver snapshot and connector limits without I/O.
     pub fn validate(&self) -> Vec<crate::resolver::ConfigIssue> {
-        self.check_timeout(self.resolver.validate())
+        self.check_timeout(self.config.resolver.validate())
     }
     /// Also check one system settings snapshot. May block and run helpers.
     pub fn validate_with_settings(
@@ -19,14 +18,14 @@ impl ProxyConnector {
         Vec<crate::resolver::ConfigIssue>,
         crate::error::LookupResult<()>,
     ) {
-        let (issues, read) = self.resolver.validate_with_settings();
+        let (issues, read) = self.config.resolver.validate_with_settings();
         (self.check_timeout(issues), read)
     }
     fn check_timeout(
         &self,
         mut issues: Vec<crate::resolver::ConfigIssue>,
     ) -> Vec<crate::resolver::ConfigIssue> {
-        if self.timeout.is_zero() {
+        if self.config.timeout.is_zero() {
             issues.push(crate::resolver::ConfigIssue::ZeroTimeout(
                 crate::resolver::ConfigOption::Timeout,
             ));
@@ -42,10 +41,11 @@ impl ProxyConnector {
     /// this does not fail. The connector timeout bounds discovery.
     pub async fn check(&self, target: &Target) -> Connected<()> {
         let clock = self
+            .config
             .clock
             .clone()
-            .unwrap_or_else(|| Driver::Blocking.clock());
-        let end = Cutoff::after(clock, self.timeout);
+            .unwrap_or_else(|| std::sync::Arc::clone(straumr_host::SystemClock::shared()));
+        let end = Cutoff::after(clock, self.config.timeout);
         self.check_routes(target, None, Mode::Tunnel, end, TimeLimit::Connector)
             .await
     }
@@ -64,7 +64,7 @@ impl ProxyConnector {
         search::check(order, |choice, p| {
             // With no block to explain, a tunnel check need not call a
             // stateful provider that would otherwise see only the dial.
-            let error = self.memory.logins.blocked(&Key::configured(p)?)?;
+            let error = self.config.memory.logins.blocked(&Key::configured(p)?)?;
             choice.select(self, p).needs_turn().then_some(error.into())
         })
     }
@@ -73,7 +73,8 @@ impl ProxyConnector {
     /// proxies counts only if one with TLS is known already.
     #[cfg(feature = "http-connector")]
     pub(crate) fn check_policies(&self) -> std::result::Result<(), ConnectFailure> {
-        self.origin_tls
+        self.config
+            .origin_tls
             .check()
             .map_err(|e| ConnectFailure::OriginTlsSetup(e.into()))?;
         self.prepare()
@@ -82,8 +83,9 @@ impl ProxyConnector {
     /// Standalone tunnels leave origin TLS to their caller. Dynamic routes are
     /// checked when selected. Unlike validation this can invoke policy callbacks.
     pub fn prepare(&self) -> std::result::Result<(), ConnectFailure> {
-        if self.resolver.names_https_proxy() {
-            self.proxy_tls
+        if self.config.resolver.names_https_proxy() {
+            self.config
+                .proxy_tls
                 .check()
                 .map_err(|e| ConnectFailure::ProxyTlsSetup(e.into()))?;
         }

@@ -105,7 +105,10 @@ mod tests {
 
     #[test]
     fn keepalive_failure_after_enable_keeps_the_option_and_cause() {
-        use crate::socket::{OptionName, SetupError, Stage, set_option};
+        use crate::{
+            failure::{OptionName, SocketError, SocketOperation},
+            socket::set_option,
+        };
         let socket = Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
         let result = Keepalive::new(Duration::ZERO).apply_with(true, |_| {
             #[expect(
@@ -119,9 +122,9 @@ mod tests {
         let setup = error
             .get_ref()
             .unwrap()
-            .downcast_ref::<SetupError>()
+            .downcast_ref::<SocketError>()
             .unwrap();
-        assert_eq!(setup.stage, Stage::Set(OptionName::Keepalive));
+        assert_eq!(setup.operation, SocketOperation::Set(OptionName::Keepalive));
         assert_eq!(setup.cause.raw_os_error(), Some(CODE));
         assert!(socket.keepalive().unwrap());
     }

@@ -16,13 +16,6 @@ fn decoded(units: &[u16]) -> Result<SecretText, Unpaired> {
     Ok(std::mem::take(&mut *text).into())
 }
 
-#[test]
-fn native_strings_require_complete_surrogate_pairs() {
-    assert!(decoded(&[65, 0xd800]).is_err());
-    assert!(decoded(&[0xdc00]).is_err());
-    assert_eq!(&*decoded(&[0xd83d, 0xde00]).unwrap(), "\u{1f600}");
-}
-
 #[cfg(windows)]
 pub(crate) use native::{copy, take, wide};
 #[cfg(windows)]
@@ -81,5 +74,16 @@ mod native {
         wide.extend(text.encode_utf16());
         wide.push(0);
         wide
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn native_strings_require_complete_surrogate_pairs() {
+        assert!(decoded(&[65, 0xd800]).is_err());
+        assert!(decoded(&[0xdc00]).is_err());
+        assert_eq!(&*decoded(&[0xd83d, 0xde00]).unwrap(), "\u{1f600}");
     }
 }

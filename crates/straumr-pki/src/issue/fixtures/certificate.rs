@@ -1,6 +1,6 @@
 use super::{Unsigned, signed};
 use crate::issue::Profile;
-use crate::x509::cert::{Issuance, SigningWindow, TbsInput, check_tbs_for_signing, encode_tbs};
+use crate::x509::cert::{Issuance, SigningWindow, TbsInput, encode_tbs};
 use crate::x509::extension::{self, check_extensions, uri_dns_host};
 use crate::x509::fault::{ExtensionsField, NameField};
 use crate::x509::signer::check_issuance;
@@ -144,7 +144,6 @@ impl Certificate {
         let grant = grant?;
         let issuer = issuer.to_field(NameField::Issuer)?;
         let subject = grant.subject.to_field(NameField::Subject)?;
-        let algid = algorithm.algorithm_identifier();
         let serial = grant.serial.for_issuance()?;
         issuer.check_for_signing(NameField::Issuer)?;
         subject.check_for_signing(NameField::Subject)?;
@@ -157,9 +156,8 @@ impl Certificate {
             validity: SigningWindow::new(grant.validity)?,
             extensions: &grant.extensions,
         }
-        .encode(&algid);
-        check_tbs_for_signing(&tbs, &algid, |_, _, _, _| Ok::<_, Error>(()))?;
-        Ok(Unsigned::new(tbs, algorithm, |fields| {
+        .checked_tbs(algorithm, |_, _, _, _| Ok::<_, Error>(()))?;
+        Ok(Unsigned::new(tbs, |fields| {
             Certificate::from_der(encode_sequence(&fields))
         }))
     }

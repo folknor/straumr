@@ -15,12 +15,10 @@ raised to the message limit; limits and keepalive set on the client handshake;
 messages moved out instead of copied; frames the connection queues by itself
 (Pongs, keepalive Pings) not counted against the caller's output budget; the
 blocking driver's timeouts, write failures, idle clock, and close deadline
-rewritten. New: src/tokio.rs, src/driver/, src/opening/url.rs, the examples,
-src/tokio/handshake.rs, src/driver/tests.rs, everything in autobahn/,
-tools/, tests/async_driver/ and tests/blocking_driver/, and
-tests/{async_driver,async_model,blocking_driver,connections,node}.rs.
-autobahn/, tools/ and tests/ are in the repository and not in the published
-package.
+rewritten. New code includes src/tokio.rs, src/tokio/, src/driver/,
+src/opening/url.rs, the examples, tests/suite/async_driver/ and
+tests/suite/blocking_driver/, and tests/{async_model,connections,node}.rs.
+Tests are in the repository and excluded from the published package.
 
 parse-net | https://github.com/jamesgober/parse-net
 Commit 611f4182c624537bb958d5cc060bcdb5f4c9deaf

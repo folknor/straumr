@@ -324,6 +324,9 @@ impl Connection<Client> {
 
 /// A checked target. Classic CONNECT has a port and no scheme or path.
 #[derive(Clone)]
+// An outbound extended CONNECT would need to wait for negotiated support
+// and carry the protocol through admission and tunnel handoff. Never turn
+// a received extended request into an ordinary CONNECT by losing :protocol.
 pub struct RequestTarget<'a>(Target<'a>);
 #[derive(Clone)]
 enum Target<'a> {

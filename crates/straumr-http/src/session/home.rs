@@ -47,12 +47,14 @@ impl Home {
     }
 
     /// The driver's own clock, that of this runtime.
-    pub(crate) fn clock(&self) -> Option<Arc<dyn Clock>> {
+    pub(crate) fn clock(&self) -> crate::Result<Arc<dyn Clock>> {
         match self {
             #[cfg(feature = "blocking")]
-            Self::Thread => Driver::Blocking.try_clock(),
+            Self::Thread => Ok(Arc::clone(straumr_host::SystemClock::shared())),
             #[cfg(feature = "tokio")]
-            Self::Runtime(runtime) => straumr_dial::runtime_clock(runtime),
+            Self::Runtime(runtime) => straumr_host::TokioClock::try_new(runtime.clone())
+                .map(|clock| Arc::new(clock) as Arc<dyn Clock>)
+                .map_err(|_| crate::Error::context(crate::ContextError::Runtime)),
         }
     }
 

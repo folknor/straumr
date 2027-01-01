@@ -15,6 +15,8 @@
 ))]
 #[path = "support/bind.rs"]
 mod bind;
+#[path = "support/script.rs"]
+mod script;
 use crate::bind::Loopback as _;
 use futures_lite::{AsyncReadExt as _, future::block_on};
 use std::{
@@ -37,7 +39,7 @@ use straumr_server::{
     Admission, BodyError, BodyLimit, Clocks, ConnectionError, EventSink, ExchangeConfig,
     FailureCause, FinalStatus, HeadErrors, HeadTimeouts, ListenerEvent, Method, Phase, RequestHead,
     Response, TransportConfig,
-    blocking::{self, Decision, Stream},
+    blocking::{self, Decision},
     router::Router,
     stub::{self, Rule, Stub},
     web::{self, App, ContextInfo, Reply, runtime},
@@ -611,7 +613,11 @@ impl Row {
         };
         let mut cfg = ExchangeConfig {
             head_errors: self.head_errors,
-            route_unknown_expectations: self.route_expect,
+            unknown_expectations: if self.route_expect {
+                straumr_server::UnknownExpectations::Route
+            } else {
+                straumr_server::UnknownExpectations::Refuse
+            },
             head_timeouts: HeadTimeouts {
                 head: straumr_base::time::Timeout::After(wait(Phase::Head)),
                 idle: Some(straumr_base::time::Timeout::After(wait(Phase::Setup))),
@@ -1205,13 +1211,8 @@ impl Script {
         self.out.lock().unwrap()
     }
 }
-impl Stream for Script {
-    fn read_within(
-        &mut self,
-        buf: &mut [u8],
-        wait: Duration,
-        _: straumr_base::time::Remaining,
-    ) -> io::Result<usize> {
+impl crate::script::Script for Script {
+    fn receive(&mut self, buf: &mut [u8], wait: Duration) -> io::Result<usize> {
         if self.segments.front().is_some_and(Vec::is_empty) {
             self.segments.pop_front();
             if !self.segments.is_empty() && !self.finished {
@@ -1235,16 +1236,12 @@ impl Stream for Script {
         next.drain(..n);
         Ok(n)
     }
-    fn write_within(&mut self, data: &[u8], _: straumr_base::time::Remaining) -> io::Result<usize> {
+    fn send(&mut self, data: &[u8], _: straumr_base::time::Remaining) -> io::Result<usize> {
         self.output().extend_from_slice(data);
         Ok(data.len())
     }
-    fn flush_within(&mut self, _: straumr_base::time::Remaining) -> io::Result<()> {
-        Ok(())
-    }
-    fn finish_writing(&mut self, _: straumr_base::time::Remaining) -> io::Result<()> {
+    fn finish(&mut self) {
         self.finished = true;
-        Ok(())
     }
 }
 
@@ -1424,7 +1421,7 @@ fn run(row: &Row, driver: Driver, delivery: Delivery, calls: &Calls) -> Outcome 
         Callback => {
             let handler = callback(Arc::clone(calls));
             let result = blocking::serve_connection(
-                script(),
+                script::Wire(script()),
                 row.callback(),
                 straumr_server::ConnectionInfo::default(),
                 sink(),
@@ -1439,7 +1436,7 @@ fn run(row: &Row, driver: Driver, delivery: Delivery, calls: &Calls) -> Outcome 
         Web => {
             let app = app(row, calls);
             let result = web::serve_connection(
-                script(),
+                script::Wire(script()),
                 &app,
                 row.web(),
                 ContextInfo::default(),
@@ -1483,7 +1480,7 @@ fn run(row: &Row, driver: Driver, delivery: Delivery, calls: &Calls) -> Outcome 
             assert_eq!(
                 straumr_test_support::joined("task", patience(), task)
                     .unwrap()
-                    .survivors,
+                    .survivors(),
                 0
             );
             Outcome::new(out, Some(events))
@@ -1507,7 +1504,7 @@ fn run(row: &Row, driver: Driver, delivery: Delivery, calls: &Calls) -> Outcome 
             assert_eq!(
                 straumr_test_support::joined("task", patience(), task)
                     .unwrap()
-                    .survivors,
+                    .survivors(),
                 0
             );
             Outcome::new(out, Some(events))

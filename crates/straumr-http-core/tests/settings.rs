@@ -28,47 +28,47 @@ fn guide_http_core() {
                 &[
                     (
                         method!(Limits::try_with_max_start_line),
-                        bytes(l.max_start_line()),
+                        bytes(l.max_start_line().0),
                     ),
                     (
                         method!(Limits::try_with_max_header_bytes),
-                        bytes(l.max_header_bytes()),
+                        bytes(l.max_header_bytes().0),
                     ),
                     (
                         method!(Limits::try_with_max_headers),
-                        l.max_headers().to_string(),
+                        l.max_headers().0.to_string(),
                     ),
                     (
                         method!(Limits::try_with_max_field_line),
-                        bytes(l.max_field_line()),
+                        bytes(l.max_field_line().0),
                     ),
                     (
                         method!(Limits::try_with_max_head_bytes),
-                        bytes(l.max_head_bytes()),
+                        bytes(l.max_head_bytes().0),
                     ),
                     (
                         method!(Limits::try_with_max_trailer_bytes),
-                        bytes(l.max_trailer_bytes()),
+                        bytes(l.max_trailer_bytes().0),
                     ),
                     (
                         method!(Limits::try_with_max_trailer_fields),
-                        l.max_trailer_fields().to_string(),
+                        l.max_trailer_fields().0.to_string(),
                     ),
                     (
                         method!(Limits::try_with_max_chunk_line),
-                        bytes(l.max_chunk_line()),
+                        bytes(l.max_chunk_line().0),
                     ),
                     (
                         method!(Limits::try_with_max_chunk_extension_bytes),
-                        bytes(l.max_chunk_extension_bytes()),
+                        bytes(l.max_chunk_extension_bytes().0),
                     ),
                     (
                         method!(Limits::try_with_max_interim_bytes),
-                        bytes(l.max_interim_bytes()),
+                        bytes(l.max_interim_bytes().0),
                     ),
                     (
                         method!(Limits::with_max_interim),
-                        l.max_interim().to_string(),
+                        l.max_interim().0.to_string(),
                     ),
                     (method!(Limits::with_max_body), bytes(l.max_body().0)),
                 ],

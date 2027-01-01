@@ -25,7 +25,10 @@ fn a_key_of_another_kind_is_refused_by_the_verification() {
     let modern = SignaturePolicy::modern();
 
     let fields = Certificate::decode_checked(cert.to_der()).unwrap().fields;
-    let judged = |key: &AnyPublicKey, policy| verify_cert_against_issuer(&fields, key, policy);
+    let judged = |key: &AnyPublicKey, policy| {
+        admit_certificate(&fields, key, policy)
+            .and_then(|pair| pair.verify().map_err(SignatureFault::Invalid))
+    };
     assert_eq!(judged(&signer.public_key(), &modern), Ok(()));
     let private = SignaturePolicy::private();
     assert_eq!(
@@ -55,8 +58,8 @@ fn a_key_of_another_kind_is_refused_by_the_verification() {
         Err(OcspCheckError::SignaturePolicy)
     );
     use straumr_crypto::keys::PssRestriction;
-    use straumr_crypto::mldsa::{ParameterSet, PrivateKey};
-    let ml = PrivateKey::from_seed(ParameterSet::MlDsa44, &[7; 32]);
+    use straumr_crypto::mldsa::{MlDsaPrivateKey, ParameterSet};
+    let ml = MlDsaPrivateKey::from_seed(ParameterSet::MlDsa44, &[7; 32]);
     let mismatch = crate::x509::Error::KeyMismatch;
     for key in [
         other,
@@ -67,7 +70,14 @@ fn a_key_of_another_kind_is_refused_by_the_verification() {
         assert_eq!(crl.verify_signature_with(&key), Err(mismatch));
         assert_eq!(response.verify_signature_with(&key), Err(mismatch));
         for policy in [&modern, &private] {
-            assert_eq!(judged(&key, policy), Err(SignatureFault::Invalid(mismatch)));
+            assert_eq!(
+                judged(&key, policy),
+                Err(SignatureFault::Refused(SignatureRefusal::Mismatch))
+            );
+            assert_eq!(
+                Fault::signature(SignatureRefusal::Mismatch, None, None).reason,
+                Reason::InvalidSignature(Some(mismatch))
+            );
             let failed = Err(crate::x509::Unverified::Failed(mismatch));
             assert_eq!(cert.verify_signature_with_policy(&key, policy), failed);
             assert_eq!(crl.verify_signature_with_policy(&key, policy), failed);
@@ -535,6 +545,13 @@ fn pss_restricted_ca_chain_validates_under_modern_policy() {
     .map(|path| path.leaf_key)
     .unwrap();
     assert!(matches!(leaf_pub, AnyPublicKey::Ecdsa(_)));
+    for (rsa, cert) in [(&ca_key, &root), (&int_key, &int)] {
+        let mut list = DistrustList::new();
+        list.add_key(&AnyPublicKey::Rsa(rsa.public_key().clone()));
+        assert!(list.is_distrusted(cert.to_der()).unwrap());
+        assert!(verify_distrusting(&store, &list, &chain).is_err());
+        assert_eq!(store.has_issuer(&list), cert == &int);
+    }
     // The chain's signatures are gated as `rsa-pss-pss-sha256`, which a
     // policy without it refuses. No other signature is possible with these keys.
     let no_pss = SignaturePolicy::empty()

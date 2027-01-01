@@ -7,7 +7,7 @@
 
 use straumr_base::entropy::OsRng;
 use straumr_crypto::keys::AnyPublicKey;
-use straumr_crypto::mldsa::{ParameterSet, PrivateKey, VerifyError};
+use straumr_crypto::mldsa::{MlDsaPrivateKey, ParameterSet, VerifyError};
 use straumr_crypto::signature::{self, Signature, SignatureAlgorithm};
 use straumr_pki::issue::{Issuer, Profile};
 use straumr_pki::signature_registry::{AlgorithmId, SignaturePolicy};
@@ -25,7 +25,7 @@ fn validity() -> Validity {
     Validity::new(from, until).unwrap()
 }
 
-fn root(key: &PrivateKey) -> Certificate {
+fn root(key: &MlDsaPrivateKey) -> Certificate {
     let signer = CertSigner::MlDsa(key);
     let role = DeclaredRole::Ca { path_len: None };
     let name = DistinguishedName::common_name("root");
@@ -54,7 +54,7 @@ fn check(policy: &CertificatePolicy, leaf: &[u8]) -> (bool, Measured) {
 #[test]
 fn a_signature_of_the_wrong_form_expands_no_matrix() {
     let set = ParameterSet::MlDsa65;
-    let key = PrivateKey::from_seed(set, &[1; 32]);
+    let key = MlDsaPrivateKey::from_seed(set, &[1; 32]);
     let public = AnyPublicKey::MlDsa(key.public_key().clone()).for_reuse();
     let pair = SignatureAlgorithm::MlDsa(set).with_key(&public).unwrap();
     let good = key.try_sign(&mut OsRng, b"message").unwrap().into_bytes();
@@ -81,8 +81,8 @@ fn a_signature_of_the_wrong_form_expands_no_matrix() {
 
 #[test]
 fn an_mldsa_root_keeps_its_matrix_from_the_first_good_path() {
-    let key = PrivateKey::from_seed(ParameterSet::MlDsa65, &[1; 32]);
-    let other = PrivateKey::from_seed(ParameterSet::MlDsa65, &[2; 32]);
+    let key = MlDsaPrivateKey::from_seed(ParameterSet::MlDsa65, &[1; 32]);
+    let other = MlDsaPrivateKey::from_seed(ParameterSet::MlDsa65, &[2; 32]);
     let (root, other) = (root(&key), root(&other));
     let (_, subject) = Certificate::loopback_server(&validity(), &[]).unwrap();
     let issuer = Issuer::from_certificate(&root, CertSigner::MlDsa(&key)).unwrap();

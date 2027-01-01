@@ -35,11 +35,16 @@ impl EcdheKey {
 
     pub(crate) fn generate(curve: Curve, rng: &mut impl CryptoRng) -> Result<Self, Error> {
         match curve {
-            Curve::X25519 => X25519PrivateKey::try_generate(rng).map(Self::X25519),
-            Curve::P256 => EcdhPrivateKey::try_generate(rng).map(Self::P256),
-            Curve::P384 => EcdhPrivateKey::try_generate(rng).map(Self::P384),
+            Curve::X25519 => X25519PrivateKey::try_generate(rng)
+                .map(Self::X25519)
+                .map_err(Error::Entropy),
+            Curve::P256 => EcdhPrivateKey::try_generate(rng)
+                .map(Self::P256)
+                .map_err(Error::from),
+            Curve::P384 => EcdhPrivateKey::try_generate(rng)
+                .map(Self::P384)
+                .map_err(Error::from),
         }
-        .map_err(Error::Entropy)
     }
 
     /// Our public key as it is sent. Points are uncompressed (RFC 8446 section 4.2.8.2, RFC

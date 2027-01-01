@@ -497,10 +497,11 @@ fn glance<S: Stream>(
     _: &mut usize,
 ) -> Transfer<Attempt<usize>> {
     let write = left.min(socket.io.write_timeout().budget());
-    socket.stream.end_at(socket.io.clock(), end);
-    let read = socket
-        .stream
-        .read_within(buf, left.capped(tuning::GLANCE), write);
+    let read = socket.stream.read_within(
+        buf,
+        left.capped(tuning::GLANCE),
+        crate::blocking::Bounds::new(socket.io.clock(), end, write),
+    );
     socket.io.note(&read);
     crate::time::attempt(read).map_err(|e| socket.io.resolve(e))
 }
@@ -1097,7 +1098,8 @@ async fn commit<W: Wire>(
     if w.life().woken() || lost(w) {
         prepared.close();
     }
-    let allowed = prepared.accepts_trailers();
+    // Send optional metadata whenever framing permits it, even without TE.
+    let allowed = prepared.can_write_trailers();
     let plan = prepared.commit(date.as_ref(), out);
     Ok((plan, reply.take_trailers(allowed)))
 }

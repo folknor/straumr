@@ -137,7 +137,7 @@ pub enum AnyPrivateKey {
     /// An X25519 key-agreement private key.
     X25519(X25519PrivateKey),
     /// An RFC 9881 ML-DSA signing key.
-    MlDsa(crate::mldsa::PrivateKey),
+    MlDsa(crate::mldsa::MlDsaPrivateKey),
 }
 
 /// A local key that can sign. Certification restrictions are supplied separately.
@@ -145,7 +145,7 @@ pub enum AnyPrivateKey {
 pub enum SigningKeyRef<'a> {
     Rsa(&'a RsaPrivateKey),
     Ecdsa(&'a EcdsaPrivateKey),
-    MlDsa(&'a crate::mldsa::PrivateKey),
+    MlDsa(&'a crate::mldsa::MlDsaPrivateKey),
 }
 impl SigningKeyRef<'_> {
     /// Bare public material. An RSA key alone says nothing about PSS restrictions.
@@ -187,10 +187,11 @@ impl core::fmt::Debug for AnyPrivateKey {
     }
 }
 
-#[derive(Clone, Copy)]
-struct KeyBudget {
-    input: usize,
-    decoded: usize,
+/// Byte limits applied before and after PEM decoding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeyBudget {
+    pub input: usize,
+    pub decoded: usize,
 }
 impl Default for KeyBudget {
     fn default() -> Self {
@@ -256,7 +257,7 @@ enum Requirement {
 /// ask for. Build with [`PrivateKeyReadOptions::new`] and the chained setters.
 #[derive(Clone, Default)]
 pub struct PrivateKeyReadOptions<'a> {
-    password: Option<&'a [u8]>,
+    password: Option<crate::kdf::Password<'a>>,
     budget: KeyBudget,
     requirement: Requirement,
     format: Option<PrivateFormat>,
@@ -274,8 +275,8 @@ impl<'a> PrivateKeyReadOptions<'a> {
     /// Limit input bytes (default 16 MiB) and DER bytes (default 8 MiB).
     /// DER input must fit both. PEM decoding checks the selected block
     /// before reserving memory. An encrypted envelope includes its headers.
-    pub fn byte_limits(mut self, input: usize, decoded: usize) -> Self {
-        self.budget = KeyBudget { input, decoded };
+    pub fn byte_limits(mut self, budget: KeyBudget) -> Self {
+        self.budget = budget;
         self
     }
 
@@ -288,13 +289,13 @@ impl<'a> PrivateKeyReadOptions<'a> {
 
     /// Sets the password used to decrypt an encrypted PKCS#8 key. Ignored for a
     /// plaintext key.
-    pub fn password(mut self, password: &'a [u8]) -> Self {
+    pub fn password(mut self, password: crate::kdf::Password<'a>) -> Self {
         self.password = Some(password);
         self
     }
 
     /// Require a password-protected envelope, permitting CBC if the limits allow it.
-    pub fn encrypted(password: &'a [u8]) -> Self {
+    pub fn encrypted(password: crate::kdf::Password<'a>) -> Self {
         Self {
             requirement: Requirement::Encrypted,
             ..Self::new().password(password)
@@ -303,7 +304,7 @@ impl<'a> PrivateKeyReadOptions<'a> {
 
     /// Require a successfully authenticated GCM envelope. Changing the limits
     /// cannot re-enable CBC on this reader.
-    pub fn authenticated(password: &'a [u8]) -> Self {
+    pub fn authenticated(password: crate::kdf::Password<'a>) -> Self {
         Self {
             requirement: Requirement::Authenticated,
             ..Self::new().password(password)
@@ -388,7 +389,7 @@ families! {
     X25519(X25519PrivateKey) k => (
         k.public_key(), Codec::X25519.fixed(), SecretWriter::tlv(tag::OCTET_STRING, k.as_bytes())
     );
-    MlDsa(mldsa::PrivateKey) k => (
+    MlDsa(mldsa::MlDsaPrivateKey) k => (
         k.public_key().clone(), Codec::MlDsa(k.parameter_set()).fixed(),
         match k.seed() {
             Some(seed) => SecretWriter::tlv(tag::context_primitive::<0>(), seed),
@@ -411,21 +412,24 @@ impl EcdsaPrivateKey {
 }
 
 // RFC 9881 permits a seed, an expanded key or a consistent pair.
-fn ml_dsa(set: mldsa::ParameterSet, bytes: &[u8]) -> Result<mldsa::PrivateKey, PrivateKeyError> {
+fn ml_dsa(
+    set: mldsa::ParameterSet,
+    bytes: &[u8],
+) -> Result<mldsa::MlDsaPrivateKey, PrivateKeyError> {
     let seed = |bytes: &[u8]| -> Result<_, mldsa::Error> {
         let seed = bytes.try_into().map_err(|_| mldsa::Error::InvalidKey {
             set,
             form: mldsa::KeyForm::Seed,
             fault: mldsa::ImportFault::Length,
         })?;
-        Ok(mldsa::PrivateKey::from_seed(set, seed))
+        Ok(mldsa::MlDsaPrivateKey::from_seed(set, seed))
     };
     let mut inner = Reader::new(bytes);
     let (kind, value) = inner.read_element()?.parts();
     inner.finish()?;
     Ok(match kind {
         t if t == tag::context_primitive::<0>() => seed(value)?,
-        tag::OCTET_STRING => mldsa::PrivateKey::from_expanded_bytes(set, value)?,
+        tag::OCTET_STRING => mldsa::MlDsaPrivateKey::from_expanded_bytes(set, value)?,
         tag::SEQUENCE => {
             let mut pair = Reader::new(value);
             let short = pair.read_octet_string()?;
@@ -710,7 +714,12 @@ mod tests {
     #[test]
     fn budgets_precede_parsing_and_decryption() {
         let pem = crate::der::pem_encode(PemLabel::EncryptedPrivateKey, &[1, 2, 3]);
-        let options = || PrivateKeyReadOptions::new().byte_limits(pem.len(), 2);
+        let options = || {
+            PrivateKeyReadOptions::new().byte_limits(KeyBudget {
+                input: pem.len(),
+                decoded: 2,
+            })
+        };
         assert_eq!(
             options().read_pem(&pem).unwrap_err(),
             PrivateKeyError::TooLarge { limit: 2 }
@@ -719,7 +728,10 @@ mod tests {
             options().read_der(&[1, 2, 3]).unwrap_err(),
             PrivateKeyError::TooLarge { limit: 2 }
         );
-        let short = options().byte_limits(1, 100);
+        let short = options().byte_limits(KeyBudget {
+            input: 1,
+            decoded: 100,
+        });
         assert_eq!(
             short.read_pem(&pem).unwrap_err(),
             PrivateKeyError::TooLarge { limit: 1 }
@@ -816,7 +828,7 @@ mod tests {
         let envelope = encode_sequence(&[alg, encode_octet_string(&[0; 16])].concat());
         assert!(matches!(
             PrivateKeyReadOptions::new()
-                .password(b"pw")
+                .password(crate::kdf::Password(b"pw"))
                 .read_der(&envelope)
                 .map(|loaded| loaded.key),
             Err(PrivateKeyError::Decryption(pbes2::Error::UnsupportedScheme))
@@ -832,15 +844,27 @@ mod tests {
         assert!(opts.read_der(&der).is_err());
         let params = pbes2::test_params(CipherChoice::Aes256Gcm);
         let pem = key
-            .to_pkcs8_pem_encrypted(b"pw", &params, &mut rng(b"rsa-policy"))
+            .to_pkcs8_pem_encrypted(
+                crate::kdf::Password(b"pw"),
+                &params,
+                &mut rng(b"rsa-policy"),
+            )
             .unwrap();
-        assert!(opts.password(b"pw").read_pem(&pem).is_err());
+        assert!(
+            opts.password(crate::kdf::Password(b"pw"))
+                .read_pem(&pem)
+                .is_err()
+        );
         let encrypted = key
-            .to_pkcs8_der_encrypted(b"pw", &params, &mut rng(b"rsa-policy-der"))
+            .to_pkcs8_der_encrypted(
+                crate::kdf::Password(b"pw"),
+                &params,
+                &mut rng(b"rsa-policy-der"),
+            )
             .unwrap();
         let default = crate::rsa::ModulusSizes::DEFAULT;
         let read = |sizes| {
-            crate::keys::PrivateKeyReadOptions::encrypted(b"pw")
+            crate::keys::PrivateKeyReadOptions::encrypted(crate::kdf::Password(b"pw"))
                 .rsa_sizes(sizes)
                 .read_der_as::<RsaPrivateKey>(&encrypted)
         };
@@ -848,7 +872,7 @@ mod tests {
         let public = key.public_key().to_pkcs1_pem();
         let read = |sizes| crate::rsa::RsaPublicKey::from_pkcs1_pem_with_sizes(&public, sizes);
         assert!(read(strict).is_err() && read(default).is_ok());
-        let defaults = PrivateKeyReadOptions::new().password(b"pw");
+        let defaults = PrivateKeyReadOptions::new().password(crate::kdf::Password(b"pw"));
         assert!(defaults.read_pem(&pem).is_ok());
         assert!(matches!(
             PrivateKeyReadOptions::new().read_der(&der).unwrap().key,
@@ -862,11 +886,11 @@ mod tests {
         let sk = EcdsaPrivateKey::try_generate(CurveId::P256, &mut r).unwrap();
         let params = pbes2::test_params(CipherChoice::Aes256Gcm);
         let pem = sk
-            .to_pkcs8_pem_encrypted(b"swordfish", &params, &mut r)
+            .to_pkcs8_pem_encrypted(crate::kdf::Password(b"swordfish"), &params, &mut r)
             .unwrap();
 
         // Correct password decrypts and dispatches.
-        let opts = PrivateKeyReadOptions::new().password(b"swordfish");
+        let opts = PrivateKeyReadOptions::new().password(crate::kdf::Password(b"swordfish"));
         assert!(matches!(
             opts.read_pem(&pem).unwrap().key,
             AnyPrivateKey::Ecdsa(_)
@@ -881,7 +905,7 @@ mod tests {
         // Wrong password fails to decrypt.
         assert!(matches!(
             PrivateKeyReadOptions::new()
-                .password(b"wrong")
+                .password(crate::kdf::Password(b"wrong"))
                 .read_pem(&pem)
                 .map(|loaded| loaded.key),
             Err(PrivateKeyError::Decryption(
@@ -898,7 +922,7 @@ mod tests {
         let mut r = rng(b"refused-envelope");
         let read = |der: &[u8]| {
             PrivateKeyReadOptions::new()
-                .password(b"p")
+                .password(crate::kdf::Password(b"p"))
                 .read_der(der)
                 .map(|loaded| loaded.key)
         };
@@ -907,7 +931,7 @@ mod tests {
             // It decrypts, and there is no key in it.
             let envelope = pbes2::encrypt(
                 pbes2::Plaintext(b"not a key"),
-                pbes2::Password(b"p"),
+                crate::kdf::Password(b"p"),
                 &params,
                 &mut r,
             )
@@ -958,15 +982,16 @@ x2dqVh/sT12MnE=\n\
 -----END ENCRYPTED PRIVATE KEY-----\n";
         let a = PrivateKeyReadOptions::new().read_pem(PLAIN).unwrap().key;
         let b = PrivateKeyReadOptions::new()
-            .password(b"swordfish")
+            .password(crate::kdf::Password(b"swordfish"))
             .read_pem(ENC)
             .unwrap()
             .key;
         // The same key as `openssl pkcs8 -topk8` writes it by itself: PBKDF2
         // with 2048 iterations, and CBC.
         const DEFAULT: &str = include_str!("../../testdata/p256_pkcs8_openssl_default.pem");
-        let opts = || PrivateKeyReadOptions::new().password(b"swordfish");
-        let der = crate::der::pem_decode_secret(DEFAULT, "ENCRYPTED PRIVATE KEY").unwrap();
+        let opts = || PrivateKeyReadOptions::new().password(crate::kdf::Password(b"swordfish"));
+        let der = crate::der::pem_decode_secret(DEFAULT, crate::der::PemLabel::EncryptedPrivateKey)
+            .unwrap();
         let c = opts().read_pem(DEFAULT).unwrap().key;
         let d = opts().read_der(&der).unwrap().key;
         let point = |key: &AnyPrivateKey| match key {
@@ -981,7 +1006,12 @@ x2dqVh/sT12MnE=\n\
         }
 
         // Whoever wants better files says so.
-        let strict = Pbes2Limits::new(8, 10_000, 10_000_000, true).unwrap();
+        let strict = Pbes2Limits::new(
+            8,
+            10_000..=10_000_000,
+            crate::keys::pbes2::CipherPolicy::GcmAndCbc,
+        )
+        .unwrap();
         assert!(matches!(
             opts()
                 .limits(strict)

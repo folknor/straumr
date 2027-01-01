@@ -276,7 +276,7 @@ impl<'a> Basic<'a> {
                 other => other,
             })?);
         }
-        let extensions = Extensions::read_last_field(ExtensionsField::OcspResponse, data, 1)?;
+        let extensions = Extensions::read_last_field::<1>(ExtensionsField::OcspResponse, data)?;
         let mut nonce = Ok(None);
         for extension in extensions.iter() {
             if extension.id == oid::ID_PKIX_OCSP_NONCE {
@@ -583,7 +583,7 @@ pub(super) fn read_single_response(
     // `unknown`), so any critical one must reject rather than be
     // laundered into an unqualified answer. That goes for a nonce as well:
     // it belongs to the response (§4.4.1), and nobody compares one that is here.
-    let extensions = Extensions::read_last_field(ExtensionsField::OcspSingleResponse, s, 1)?;
+    let extensions = Extensions::read_last_field::<1>(ExtensionsField::OcspSingleResponse, s)?;
     if let Some(extension) = extensions.iter().find(|extension| extension.critical) {
         return Err(OcspError::UnsupportedSingleExtension(
             index,

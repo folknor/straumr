@@ -360,7 +360,13 @@ fn ask(host: &str, deadline: &Cutoff, runtime: &Runtime) -> Result<Asked, Lack> 
     let places = &runtime.capacity.lookups;
     let (name, runtime) = (host.to_string(), runtime.clone());
     let lookup = begin(&until, places, move |_slot| {
-        let answer = (runtime.resolver)(&name).and_then(|list| {
+        let lookup = runtime
+            .tuning
+            .inputs
+            .dns
+            .as_deref()
+            .unwrap_or(&system::lookup);
+        let answer = lookup(&name).and_then(|list| {
             if list.len() > limits::DNS_ADDRESSES {
                 Err(Unresolved::TooMany)
             } else {

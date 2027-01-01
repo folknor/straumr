@@ -209,7 +209,11 @@ fn the_close_timeout_ends_a_goodbye_of_a_session_without_room() {
             |acceptor, socket, clock| {
                 socket.set_nonblocking(true).unwrap();
                 let inbound = Inbound::Tls(Arc::new(socket), acceptor.clone());
-                let unopened = Unopened::register(inbound, false, clock.handle());
+                let unopened = Unopened::register(
+                    inbound,
+                    crate::blocking::listener::Registration::Claimed,
+                    clock.handle(),
+                );
                 let mut config = Config::default();
                 config.transport.clocks.monotonic = Some(clock.handle());
                 let admission = crate::Admission::default();

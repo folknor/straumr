@@ -76,7 +76,7 @@ impl ServerConfig {
             identity,
             stapled_crl,
 
-            groups: plan.groups.clone(),
+            groups: plan.groups.offered().to_vec(),
             cipher_suites: plan.suites13(),
         }
     }
@@ -269,8 +269,6 @@ impl<R: CryptoRng> ServerConnection<R> {
 impl<R: CryptoRng> Side for Server13<R> {
     type Records = ConnectionCore;
     type State = ServerState;
-    #[cfg(feature = "ureq")]
-    const ROLE: Role = Role::Server;
 
     fn input<'a>(&self, state: &'a ServerState) -> Input<'a> {
         use ServerState::*;

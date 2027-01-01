@@ -44,8 +44,8 @@ pub fn verify(
 
 impl AlgorithmId {
     /// The configuration name of an X.509 signature under its issuer key.
-    pub fn certificate(pair: Fitting<&AnyPublicKey>) -> Self {
-        super::find_by_oid(pair.algorithm().oid()).unwrap_or_else(|| Self::fitted(pair))
+    pub fn certificate(pair: Fitting<&AnyPublicKey>) -> Option<Self> {
+        super::find_by_oid(pair.algorithm().oid()).or_else(|| Self::fitted(pair))
     }
 }
 
@@ -62,7 +62,7 @@ mod tests {
     use straumr_crypto::ec::{CurveId, EcdsaPrivateKey, X25519PublicKey};
     use straumr_crypto::hash::{HashId, Sha256, Sha384, Sha512};
     use straumr_crypto::keys::{AnyPublicKey, PssRestriction};
-    use straumr_crypto::mldsa::{ParameterSet, PrivateKey};
+    use straumr_crypto::mldsa::{MlDsaPrivateKey, ParameterSet};
     use straumr_crypto::rsa::PssParams;
     use straumr_crypto::rsa::{Mgf1Scheme, PssSalt, PssSpec};
 
@@ -88,12 +88,48 @@ mod tests {
     }
 
     fn mldsa(set: ParameterSet) -> AnyPublicKey {
-        AnyPublicKey::MlDsa(PrivateKey::from_seed(set, &[7; 32]).public_key().clone())
+        AnyPublicKey::MlDsa(
+            MlDsaPrivateKey::from_seed(set, &[7; 32])
+                .public_key()
+                .clone(),
+        )
+    }
+
+    #[test]
+    fn every_fitted_pair_has_a_concrete_registry_entry() {
+        let keys = [
+            rsa(),
+            pss(PssRestriction::Unrestricted),
+            ecdsa(CurveId::P256),
+            ecdsa(CurveId::P384),
+            ecdsa(CurveId::P521),
+            mldsa(ParameterSet::MlDsa44),
+            mldsa(ParameterSet::MlDsa65),
+            mldsa(ParameterSet::MlDsa87),
+        ];
+        for &id in Id::ALL {
+            let mut found = false;
+            for key in &keys {
+                if let Ok(pair) = id.algorithm().with_key(key) {
+                    let concrete = Id::fitted(pair).unwrap();
+                    assert_eq!(concrete.algorithm(), id.algorithm());
+                    assert!(concrete.with_key(key).is_some());
+                    found |= concrete == id || id.concrete().is_none();
+                }
+            }
+            assert!(found, "{id}");
+        }
     }
 
     /// `id-RSASSA-PSS` over SHA-256.
     fn pss_sha256(mgf1_hash: HashId, salt_len: u32) -> Algorithm<'static> {
-        Algorithm::rsa_pss(PssParams::new(HashId::Sha256, mgf1_hash, salt_len))
+        Algorithm::rsa_pss(PssParams::new(
+            straumr_crypto::rsa::PssDigests {
+                message: HashId::Sha256,
+                mask: mgf1_hash,
+            },
+            salt_len,
+        ))
     }
 
     /// Every identifier against every kind of key, including keys the
@@ -181,7 +217,7 @@ mod tests {
         let modern = SignaturePolicy::modern();
         let check = |key: &AnyPublicKey, algorithm: &Algorithm, id: Option<Id>| {
             assert_eq!(
-                resolve(key, algorithm).ok().map(Id::certificate),
+                resolve(key, algorithm).ok().and_then(Id::certificate),
                 id,
                 "{key:?} {algorithm:?}"
             );
@@ -468,10 +504,16 @@ mod tests {
         let key = sk.public_key();
         let alg256 = Algorithm::rsa_pss(PssParams::for_hash(HashId::Sha256));
         let alg384 = Algorithm::rsa_pss(PssParams::for_hash(HashId::Sha384));
-        let alg256_salt20 = Algorithm::rsa_pss(PssParams::new(HashId::Sha256, HashId::Sha256, 20));
+        let alg256_salt20 = Algorithm::rsa_pss(PssParams::new(
+            straumr_crypto::rsa::PssDigests {
+                message: HashId::Sha256,
+                mask: HashId::Sha256,
+            },
+            20,
+        ));
         assert_eq!(
             Algorithm::from_oid(algorithm_oid::ID_RSASSA_PSS),
-            Err(Error::UnsupportedAlgorithm)
+            Err(Error::UnsupportedPssParameters)
         );
 
         let unrestricted = AnyPublicKey::RsaPss(key.clone(), PssRestriction::Unrestricted);
@@ -495,7 +537,7 @@ mod tests {
             (&plain, &alg256_salt20, Some(Id::PssRsaeSha256)),
         ] {
             assert_eq!(
-                resolve(k, alg).ok().map(Id::certificate),
+                resolve(k, alg).ok().and_then(Id::certificate),
                 id,
                 "{k:?} / {alg:?}"
             );
@@ -613,7 +655,14 @@ mod tests {
         let salt20_key = AnyPublicKey::RsaPss(
             key.clone(),
             PssRestriction::Restricted(
-                PssParams::new(HashId::Sha256, HashId::Sha256, 20).minimum(),
+                PssParams::new(
+                    straumr_crypto::rsa::PssDigests {
+                        message: HashId::Sha256,
+                        mask: HashId::Sha256,
+                    },
+                    20,
+                )
+                .minimum(),
             ),
         );
         verify(
@@ -630,7 +679,13 @@ mod tests {
             straumr_crypto::signature::Signature(&pss256_salt20),
         )
         .unwrap();
-        let alg256_salt16 = Algorithm::rsa_pss(PssParams::new(HashId::Sha256, HashId::Sha256, 16));
+        let alg256_salt16 = Algorithm::rsa_pss(PssParams::new(
+            straumr_crypto::rsa::PssDigests {
+                message: HashId::Sha256,
+                mask: HashId::Sha256,
+            },
+            16,
+        ));
         assert_eq!(
             resolve(&salt20_key, &alg256_salt16).err(),
             Some(Error::KeyMismatch)
@@ -642,7 +697,13 @@ mod tests {
         // so the plain-profile signature fails under it and a signature
         // made with that pair succeeds, under the plain, the unrestricted
         // and the matching restricted key alike.
-        let odd_params = PssParams::new(HashId::Sha256, HashId::Sha384, 32);
+        let odd_params = PssParams::new(
+            straumr_crypto::rsa::PssDigests {
+                message: HashId::Sha256,
+                mask: HashId::Sha384,
+            },
+            32,
+        );
         let odd = AnyPublicKey::RsaPss(
             key.clone(),
             PssRestriction::Restricted(odd_params.minimum()),
@@ -666,7 +727,7 @@ mod tests {
             (&unrestricted, Id::PssPssSha256),
             (&odd, Id::PssPssSha256),
         ] {
-            assert_eq!(Id::certificate(resolve(k, &odd_alg).unwrap()), id);
+            assert_eq!(Id::certificate(resolve(k, &odd_alg).unwrap()), Some(id));
             verify(
                 k,
                 &odd_alg,
@@ -738,7 +799,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             Id::certificate(resolve(&plain, &pkcs1_alg).unwrap()),
-            Id::Pkcs1Sha256
+            Some(Id::Pkcs1Sha256)
         );
     }
 
@@ -752,7 +813,13 @@ mod tests {
             (HashId::Sha256, 0),
             (HashId::Sha256, 32),
         ] {
-            let exact = SignatureAlgorithm::Pss(PssParams::new(HashId::Sha256, mask, salt));
+            let exact = SignatureAlgorithm::Pss(PssParams::new(
+                straumr_crypto::rsa::PssDigests {
+                    message: HashId::Sha256,
+                    mask,
+                },
+                salt,
+            ));
             let der = exact.algorithm_identifier();
             let id = Algorithm::from_der(&der).unwrap();
             let pair = policy.check_chain_signature(&key, &id).unwrap();

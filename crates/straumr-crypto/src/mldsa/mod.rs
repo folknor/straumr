@@ -43,6 +43,8 @@ pub enum Search {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+// ML-DSA admits two private encodings. ML-KEM instead distinguishes
+// encapsulation from decapsulation, with different validity checks.
 pub enum KeyForm {
     Public,
     Seed,
@@ -183,16 +185,16 @@ fn hash(parts: &[&[u8]]) -> [u8; 64] {
 }
 
 /// A signature of one parameter set, of the exact length of that set and with hints in their
-/// only encoding. That it belongs to a message and a key is what [`PublicKey::verify`] finds
+/// only encoding. That it belongs to a message and a key is what [`MlDsaPublicKey::verify`] finds
 /// out.
 // The bytes stay packed. Unpacked they would take more than three times the memory, and a
 // verification needs the response one polynomial at a time.
 #[derive(Debug, PartialEq, Eq, Clone)]
-pub struct Signature {
+pub struct MlDsaSignature {
     set: ParameterSet,
     bytes: Vec<u8>,
 }
-impl Signature {
+impl MlDsaSignature {
     /// Reads the FIPS 204 encoding of a signature.
     pub fn from_bytes(set: ParameterSet, bytes: &[u8]) -> Result<Self, MalformedSignature> {
         if bytes.len() != set.signature_len() {
@@ -228,7 +230,7 @@ struct Expansion<'a> {
 
 /// A verification key. Retaining one never retains private key material.
 #[derive(Clone)]
-pub struct PublicKey {
+pub struct MlDsaPublicKey {
     set: ParameterSet,
     bytes: Arc<[u8]>,
     tr: [u8; 64],
@@ -238,23 +240,23 @@ pub struct PublicKey {
 }
 
 /// Whether a key keeps its matrix makes no difference. The set and the bytes determine the rest.
-impl PartialEq for PublicKey {
+impl PartialEq for MlDsaPublicKey {
     fn eq(&self, other: &Self) -> bool {
         self.set == other.set && self.bytes == other.bytes
     }
 }
-impl Eq for PublicKey {}
+impl Eq for MlDsaPublicKey {}
 
-impl core::fmt::Debug for PublicKey {
+impl core::fmt::Debug for MlDsaPublicKey {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("PublicKey")
+        f.debug_struct("MlDsaPublicKey")
             .field("set", &self.set)
             .field("tr_prefix", &&self.tr[..8])
             .finish()
     }
 }
 
-impl PublicKey {
+impl MlDsaPublicKey {
     /// Imports rho and packed t1. Every 10-bit t1 value is representable.
     pub fn from_bytes(set: ParameterSet, bytes: &[u8]) -> Result<Self, Error> {
         if bytes.len() != set.public_key_len() {
@@ -276,7 +278,7 @@ impl PublicKey {
     /// verification expands the matrix again. It takes 16, 30 or 56 KiB for ML-DSA-44, -65 and
     /// -87. Until there is one, every verification that needs it has one of its own, also
     /// several at once, and one that fails keeps nothing. Clones of the result share the
-    /// matrix. The public key that a [`PrivateKey`] gives does not keep one.
+    /// matrix. The public key that a [`MlDsaPrivateKey`] gives does not keep one.
     #[must_use]
     pub fn for_reuse(mut self) -> Self {
         self.matrix.get_or_insert_default();
@@ -302,10 +304,10 @@ impl PublicKey {
 
 /// An immutable prepared signing key. Clones share its allocation.
 #[derive(Clone)]
-pub struct PrivateKey(Arc<Prepared>);
+pub struct MlDsaPrivateKey(Arc<Prepared>);
 
 // The last owner drops the prepared secret. The matrix is public.
-crate::secret_type!(PrivateKey => |key, wipes| {
+crate::secret_type!(MlDsaPrivateKey => |key, wipes| {
     let Prepared { public:_, matrix:_,seed,expanded,s1,s2,t0 } = &*key.0;
     if let Some(value) = seed {wipes(value);}
     wipes(expanded);
@@ -315,7 +317,7 @@ crate::secret_type!(PrivateKey => |key, wipes| {
 });
 
 struct Prepared {
-    public: PublicKey,
+    public: MlDsaPublicKey,
     seed: Option<SecretArray<u8, 32>>,
     expanded: Zeroizing<Vec<u8>>,
     matrix: Vec<Ntt>,
@@ -324,7 +326,7 @@ struct Prepared {
     t0: Zeroizing<Vec<Ntt>>,
 }
 
-impl PrivateKey {
+impl MlDsaPrivateKey {
     /// Generates a fresh key with a cryptographic random source.
     pub fn try_generate<R: CryptoRng>(set: ParameterSet, rng: &mut R) -> Result<Self, RngError> {
         let mut seed = SecretArray::new();
@@ -490,7 +492,7 @@ impl PrivateKey {
             low.pack_t0(&mut packed_low[i * T0_BYTES..][..T0_BYTES]);
             t0[i].transform(&low);
         }
-        let public = PublicKey::from_bytes(set, &pk).expect("exact public key size");
+        let public = MlDsaPublicKey::from_bytes(set, &pk).expect("exact public key size");
         expanded[fields.tr].copy_from_slice(&public.tr);
         Self(Arc::new(Prepared {
             public,
@@ -508,7 +510,7 @@ impl PrivateKey {
         self.0.public.set
     }
     /// The corresponding verification key.
-    pub fn public_key(&self) -> &PublicKey {
+    pub fn public_key(&self) -> &MlDsaPublicKey {
         &self.0.public
     }
     /// Secret seed, absent for expanded-only imports.

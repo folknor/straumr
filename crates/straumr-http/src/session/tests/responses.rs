@@ -217,7 +217,7 @@ fn small_http1_body_reads_refill_in_blocks() {
         p.push(&vec![b'x'; n]);
         p.run();
         let (_, mut reader) = call.answer().unwrap();
-        let refill = crate::limits::refill(limit);
+        let refill = refill(limit);
         for taken in 1..=refill {
             assert_eq!(take(&mut reader, 1).unwrap(), b"x");
             p.run();
@@ -360,4 +360,16 @@ fn each_stream_of_a_broken_connection_ends_for_itself() {
     assert!(!evidence(&second).unprocessed);
     assert_eq!(evidence(&second).reused(), Some(true));
     assert_eq!(evidence(&first).reused(), Some(false));
+}
+
+#[test]
+fn settings_refill() {
+    for (pipe, expected) in [
+        (1, 0),
+        (7, 3),
+        (2 * READ_BLOCK - 1, READ_BLOCK - 1),
+        (2 * READ_BLOCK + 2, READ_BLOCK),
+    ] {
+        assert_eq!(refill(pipe), expected);
+    }
 }

@@ -429,37 +429,39 @@ fn mlkem1024_checked_imports() {
 #[test]
 fn mlkem1024_rng_errors() {
     use crate::rng::{CryptoRng, RngError};
-    struct FailAfter(usize);
-    impl CryptoRng for FailAfter {}
-    impl RngCore for FailAfter {
+    struct FailAfter<const N: usize>(usize);
+    impl<const N: usize> CryptoRng for FailAfter<N> {}
+    impl<const N: usize> RngCore for FailAfter<N> {
         fn try_fill_bytes(&mut self, out: &mut [u8]) -> Result<(), RngError> {
+            assert_eq!(out.len(), N);
             out.fill(0x55);
+            out[32..].fill(0xaa);
             self.0 = self.0.checked_sub(1).ok_or(RngError::Entropy(
                 straumr_base::entropy::EntropyError::Unavailable,
             ))?;
             Ok(())
         }
     }
-    let mut once = FailAfter(1);
-    let seeds = KeySeeds::reserve(&mut once).unwrap();
+    let mut once = FailAfter::<64>(1);
+    let (generated, _) = MlKem1024DecapsKey::try_generate(&mut once).unwrap();
     assert_eq!(once.0, 0);
-    let (_, reserved) = MlKem1024DecapsKey::from_seeds(&seeds);
-    let (_, generated) = MlKem1024DecapsKey::try_generate(&mut FailAfter(2)).unwrap();
-    assert_eq!(reserved, generated);
-    for n in [0, 1] {
-        assert!(matches!(
-            MlKem1024DecapsKey::try_generate(&mut FailAfter(n)),
-            Err(RngError::Entropy(
-                straumr_base::entropy::EntropyError::Unavailable
-            ))
-        ));
-    }
+    let (expected, _) = MlKem1024DecapsKey::from_seeds(&KeySeeds::import(SeedMaterial {
+        d: &[0x55; 32],
+        z: &[0xaa; 32],
+    }));
+    assert!(generated.as_bytes() == expected.as_bytes());
+    assert!(matches!(
+        MlKem1024DecapsKey::try_generate(&mut FailAfter::<64>(0)),
+        Err(RngError::Entropy(
+            straumr_base::entropy::EntropyError::Unavailable
+        ))
+    ));
     let (_, ek) = MlKem1024DecapsKey::from_seeds(&KeySeeds::import(SeedMaterial {
         d: &[0; 32],
         z: &[1; 32],
     }));
     assert!(matches!(
-        ek.try_encapsulate(&mut FailAfter(0)),
+        ek.try_encapsulate(&mut FailAfter::<32>(0)),
         Err(RngError::Entropy(
             straumr_base::entropy::EntropyError::Unavailable
         ))
@@ -479,4 +481,25 @@ fn compact_debug() {
     check(MlKem1024Ciphertext::from_bytes(
         [0; MlKem1024Ciphertext::BYTES],
     ));
+}
+
+#[test]
+fn fips_203_byte_lengths() {
+    assert_eq!(
+        ParameterSet::ALL,
+        &[ParameterSet::MlKem768, ParameterSet::MlKem1024]
+    );
+    for (&set, sizes) in ParameterSet::ALL
+        .iter()
+        .zip([(1184, 2400, 1088), (1568, 3168, 1568)])
+    {
+        assert_eq!(
+            (
+                set.encaps_key_len(),
+                set.decaps_key_len(),
+                set.ciphertext_len()
+            ),
+            sizes
+        );
+    }
 }

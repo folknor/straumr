@@ -23,18 +23,6 @@ pub(super) fn decode(bytes: Vec<u8>) -> Result<String, PacFetchFailure> {
         }
     }
 }
-#[test]
-fn the_script_limit_also_applies_after_latin1_conversion() {
-    let half = limits::DECODED_SCRIPT_BYTES / 2;
-    assert_eq!(
-        decode(vec![0xff; half]).unwrap().len(),
-        limits::DECODED_SCRIPT_BYTES
-    );
-    assert!(matches!(
-        decode(vec![0xff; half + 1]),
-        Err(PacFetchFailure::TooLong)
-    ));
-}
 pub(super) struct Document {
     pub(super) bytes: Vec<u8>,
     /// Whether the server says that it is a PAC script.
@@ -182,6 +170,19 @@ pub(super) fn fetch(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_script_limit_also_applies_after_latin1_conversion() {
+        let half = limits::DECODED_SCRIPT_BYTES / 2;
+        assert_eq!(
+            decode(vec![0xff; half]).unwrap().len(),
+            limits::DECODED_SCRIPT_BYTES
+        );
+        assert!(matches!(
+            decode(vec![0xff; half + 1]),
+            Err(PacFetchFailure::TooLong)
+        ));
+    }
+
     use super::super::load::Loaded;
     use super::*;
     use crate::{PacUnreachable, error::Says};

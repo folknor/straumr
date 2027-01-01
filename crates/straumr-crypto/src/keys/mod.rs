@@ -22,7 +22,7 @@ mod pss;
 mod public;
 
 pub use private::{
-    AnyPrivateKey, KeyOrigin, LoadedPrivateKey, PrivateKeyError, PrivateKeyKind,
+    AnyPrivateKey, KeyBudget, KeyOrigin, LoadedPrivateKey, PrivateKeyError, PrivateKeyKind,
     PrivateKeyReadOptions, PrivateKeyType, SigningKeyRef,
 };
 pub use pss::{NamedDigests, PssParamsError, PssRestriction, PssRule};

@@ -7,7 +7,7 @@
 
 use crate::tls::codec::{KeyUpdate, RECORD_HEADER_LEN};
 use crate::tls::conn::records::KeyUpdates;
-use crate::tls::crypto::{RecordCrypter, RecordNumber, TrafficSecret};
+use crate::tls::crypto::{Opener, RecordCrypter, RecordNumber, Sealer, TrafficSecret};
 use crate::tls::limits::{
     KEY_UPDATE_SOFT_LIMIT, MAX_CONSECUTIVE_KEY_UPDATES, MAX_SENT_KEY_UPDATES,
 };
@@ -32,19 +32,19 @@ enum Epoch {
     /// The ServerHello gave both directions their handshake keys.
     Handshake {
         read: Box<HandshakeRead>,
-        write: Box<RecordCrypter>,
+        write: Box<RecordCrypter<Sealer>>,
     },
     /// A server whose flight is out. The peer's Finished is due, and until then this side may
     /// send alerts, but neither application data nor a `KeyUpdate`.
     ServerFlown {
         read: Box<HandshakeRead>,
-        write: Box<ApplicationKey>,
+        write: Box<ApplicationKey<Sealer>>,
     },
     /// A client that verified the server's Finished and still owes its own flight, for which a
     /// signature can be missing. The server goes on meanwhile, and can ask for a `KeyUpdate`.
     ClientOwes {
         read: ApplicationRead,
-        write: Box<RecordCrypter>,
+        write: Box<RecordCrypter<Sealer>>,
         replies: Replies,
     },
     Application {
@@ -56,7 +56,7 @@ enum Epoch {
 /// The peer's handshake traffic key. Application data is refused under it: the
 /// peer is not authenticated. Its verified Finished ends this.
 struct HandshakeRead {
-    crypter: RecordCrypter,
+    crypter: RecordCrypter<Opener>,
     skip: Option<usize>,
     inbound_limit: Option<RecordSizeLimit>,
     /// The client learns the limit only inside EncryptedExtensions.
@@ -65,15 +65,15 @@ struct HandshakeRead {
 }
 
 /// An application traffic secret and the key of the generation that it is at.
-struct ApplicationKey {
+struct ApplicationKey<D> {
     secret: Box<TrafficSecret>,
-    crypter: RecordCrypter,
+    crypter: RecordCrypter<D>,
 }
 
-impl ApplicationKey {
+impl<D> ApplicationKey<D> {
     fn new(secret: Box<TrafficSecret>) -> Box<Self> {
         Box::new(Self {
-            crypter: secret.crypter(),
+            crypter: RecordCrypter::new(&secret),
             secret,
         })
     }
@@ -81,14 +81,14 @@ impl ApplicationKey {
     /// The next generation (RFC 8446 §7.2).
     fn step(&mut self) {
         *self.secret = self.secret.next();
-        self.crypter = self.secret.crypter();
+        self.crypter = RecordCrypter::new(&self.secret);
     }
 }
 
 /// The peer's application traffic key, stepped by each `KeyUpdate`. The
 /// peer uses it right behind its Finished, wherever our own flight is.
 struct ApplicationRead {
-    key: Box<ApplicationKey>,
+    key: Box<ApplicationKey<Opener>>,
     /// The `record_size_limit` we advertised and the peer
     /// acknowledged: the largest `TLSInnerPlaintext` (content + type byte +
     /// padding) a record may carry. It survives `KeyUpdate`.
@@ -103,7 +103,7 @@ struct ApplicationRead {
 
 /// Our application traffic key, with the right to send data and `KeyUpdate`s.
 pub(super) struct ApplicationWrite {
-    key: Box<ApplicationKey>,
+    key: Box<ApplicationKey<Sealer>>,
     /// How many `KeyUpdate`s we sent.
     sent: u64,
     /// We asked the peer for an update and have received none since. We may not
@@ -163,12 +163,12 @@ impl Protection {
         };
         self.epoch = Epoch::Handshake {
             read: Box::new(HandshakeRead {
-                crypter: read.crypter(),
+                crypter: RecordCrypter::new(read),
                 skip,
                 inbound_limit,
                 largest: 0,
             }),
-            write: Box::new(write.crypter()),
+            write: Box::new(RecordCrypter::new(write)),
         };
         Ok(())
     }
@@ -317,7 +317,7 @@ impl Protection {
     }
 
     /// The key for the peer's records.
-    pub(super) fn reader(&mut self) -> Option<&mut RecordCrypter> {
+    pub(super) fn reader(&mut self) -> Option<&mut RecordCrypter<Opener>> {
         match &mut self.epoch {
             Epoch::Plain { .. } => None,
             Epoch::Handshake { read, .. } | Epoch::ServerFlown { read, .. } => {
@@ -474,7 +474,7 @@ impl Protection {
 /// Our own records.
 impl Protection {
     /// The key for our records, whatever they may be.
-    pub(super) fn writer(&mut self) -> Option<&mut RecordCrypter> {
+    pub(super) fn writer(&mut self) -> Option<&mut RecordCrypter<Sealer>> {
         match &mut self.epoch {
             Epoch::Plain { .. } => None,
             Epoch::Handshake { write, .. } | Epoch::ClientOwes { write, .. } => Some(write),
@@ -501,7 +501,7 @@ impl Protection {
 }
 
 impl ApplicationWrite {
-    fn new(key: Box<ApplicationKey>, replies: Replies) -> Self {
+    fn new(key: Box<ApplicationKey<Sealer>>, replies: Replies) -> Self {
         Self {
             key,
             sent: 0,

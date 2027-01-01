@@ -1298,8 +1298,14 @@ async fn a_server_says_that_it_has_drained_once_it_has_ended_everything() {
         server.admission.drain_timeout = straumr_base::time::Timeout::After(Duration::ZERO);
         let mut serving = Box::pin(server.tcp(listener, async { entered.await.unwrap() }));
         let mut told = Vec::new();
-        let forced =
-            |event: &ListenerEvent| matches!(event, ListenerEvent::Stopping { forced: true });
+        let forced = |event: &ListenerEvent| {
+            matches!(
+                event,
+                ListenerEvent::Stopping {
+                    kind: crate::StopKind::Forced
+                }
+            )
+        };
         let run = async {
             loop {
                 let ended = poll_once(serving.as_mut()).await;
@@ -1337,14 +1343,18 @@ async fn a_server_says_that_it_has_drained_once_it_has_ended_everything() {
             .iter()
             .map(|event| match event {
                 ListenerEvent::Listening { .. } => "listening",
-                ListenerEvent::Stopping { forced: false } => "stopping",
-                ListenerEvent::Stopping { forced: true } => "forced",
+                ListenerEvent::Stopping {
+                    kind: crate::StopKind::Graceful,
+                } => "stopping",
+                ListenerEvent::Stopping {
+                    kind: crate::StopKind::Forced,
+                } => "forced",
                 ListenerEvent::Failure {
                     phase: Phase::Handler,
                     cause: crate::FailureCause::Cancelled(Cancelled::DrainExpired),
                     ..
                 } => "failure",
-                ListenerEvent::Drained { survivors: 1, .. } => "drained",
+                ListenerEvent::Drained { report } if report.survivors() == 1 => "drained",
                 other => panic!("{other:?}"),
             })
             .collect();

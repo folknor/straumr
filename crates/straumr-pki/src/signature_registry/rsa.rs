@@ -181,7 +181,10 @@ mod tests {
             for pk in [&rsae_spki, &unrestricted] {
                 assert_eq!(
                     resolve(pk, &algid)
-                        .map(crate::signature_registry::AlgorithmId::certificate)
+                        .map(
+                            |pair| crate::signature_registry::AlgorithmId::certificate(pair)
+                                .unwrap()
+                        )
                         .unwrap(),
                     id
                 );
@@ -313,7 +316,15 @@ mod tests {
             .sign(&key, b"hi", &mut rng)
             .unwrap();
         let algo = crate::signature_registry::AlgorithmId::PssPssSha256;
-        let params = |salt_len| PssParams::new(HashId::Sha256, HashId::Sha256, salt_len);
+        let params = |salt_len| {
+            PssParams::new(
+                straumr_crypto::rsa::PssDigests {
+                    message: HashId::Sha256,
+                    mask: HashId::Sha256,
+                },
+                salt_len,
+            )
+        };
         let unrestricted = pss_spki(None);
         for (sig, salt) in [(&sig32, 32), (&sig20, 20), (&sig0, 0)] {
             verify(
@@ -365,8 +376,10 @@ mod tests {
             verify(
                 &unrestricted,
                 &SignatureAlgorithmIdentifier::rsa_pss(PssParams::new(
-                    HashId::Sha256,
-                    HashId::Sha384,
+                    straumr_crypto::rsa::PssDigests {
+                        message: HashId::Sha256,
+                        mask: HashId::Sha384
+                    },
                     32
                 )),
                 b"hi",
@@ -451,7 +464,15 @@ mod tests {
             .sign(&key, b"hi", &mut rng)
             .unwrap();
         let algo = crate::signature_registry::AlgorithmId::PssPssSha256;
-        let params = |mgf1_hash| PssParams::new(HashId::Sha256, mgf1_hash, 32);
+        let params = |mgf1_hash| {
+            PssParams::new(
+                straumr_crypto::rsa::PssDigests {
+                    message: HashId::Sha256,
+                    mask: mgf1_hash,
+                },
+                32,
+            )
+        };
         let unrestricted = pss_spki(None);
         let r_mixed = pss_spki(Some(pss_params(
             algorithm_oid::ID_SHA256,
@@ -563,7 +584,13 @@ mod tests {
         let sig = PssSpec::<Mgf1Scheme<Sha512, Sha256>>::new(PssSalt::Exact(32))
             .sign(&key, b"hi", &mut rng)
             .unwrap();
-        let p = PssParams::new(HashId::Sha512, HashId::Sha256, 32);
+        let p = PssParams::new(
+            straumr_crypto::rsa::PssDigests {
+                message: HashId::Sha512,
+                mask: HashId::Sha256,
+            },
+            32,
+        );
         verify(
             &unrestricted,
             &SignatureAlgorithmIdentifier::rsa_pss(p),
@@ -604,13 +631,15 @@ mod tests {
         // The same through the identifier.
         let any = r;
         let alg = SignatureAlgorithmIdentifier::rsa_pss(PssParams::new(
-            HashId::Sha512,
-            HashId::Sha256,
+            straumr_crypto::rsa::PssDigests {
+                message: HashId::Sha512,
+                mask: HashId::Sha256,
+            },
             32,
         ));
         assert_eq!(
             resolve(&any, &alg)
-                .map(crate::signature_registry::AlgorithmId::certificate)
+                .map(|pair| crate::signature_registry::AlgorithmId::certificate(pair).unwrap())
                 .unwrap(),
             crate::signature_registry::AlgorithmId::PssPssSha512
         );
@@ -679,7 +708,7 @@ mod tests {
         let alg512 = SignatureAlgorithmIdentifier::rsa_pss(PssParams::for_hash(HashId::Sha512));
         assert_eq!(
             resolve(&any, &alg384)
-                .map(crate::signature_registry::AlgorithmId::certificate)
+                .map(|pair| crate::signature_registry::AlgorithmId::certificate(pair).unwrap())
                 .unwrap(),
             crate::signature_registry::AlgorithmId::PssPssSha384
         );

@@ -127,7 +127,13 @@ impl PssParams {
         if !matches!(written.trailer_field, None | Some([1])) {
             return Err(PssParamsError::Rule(PssRule::TrailerField));
         }
-        Ok(Self::new(hash, mgf1_hash, salt_len))
+        Ok(Self::new(
+            crate::rsa::PssDigests {
+                message: hash,
+                mask: mgf1_hash,
+            },
+            salt_len,
+        ))
     }
 
     /// The digests that the parameters of `algorithm` name, supported or not: the one over
@@ -285,7 +291,13 @@ mod tests {
         for hash in hashes {
             for mask in hashes {
                 for len in [0, 20, 32, u32::MAX] {
-                    let params = PssParams::new(hash, mask, len);
+                    let params = PssParams::new(
+                        crate::rsa::PssDigests {
+                            message: hash,
+                            mask,
+                        },
+                        len,
+                    );
                     let encoded = params.encode();
                     let element = crate::der::Parameters::element(&encoded).unwrap();
                     let der = algorithm_identifier(algorithm_oid::ID_RSASSA_PSS, element);

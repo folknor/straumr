@@ -80,11 +80,11 @@ impl Reserved {
             Exchange::Classical(curve) => Self::Ecdhe(EcdheKey::generate(curve, rng)?),
             Exchange::Kem768ThenX => Self::X25519MlKem768(
                 X25519PrivateKey::try_generate(rng).map_err(Error::Entropy)?,
-                KeySeeds::reserve(rng).map_err(Error::Entropy)?,
+                KeySeeds::try_generate(rng).map_err(Error::Entropy)?,
             ),
             Exchange::P384ThenKem1024 => Self::P384MlKem1024(
-                EcdhPrivateKey::try_generate(rng).map_err(Error::Entropy)?,
-                KeySeeds::reserve(rng).map_err(Error::Entropy)?,
+                EcdhPrivateKey::try_generate(rng)?,
+                KeySeeds::try_generate(rng).map_err(Error::Entropy)?,
             ),
         })
     }
@@ -268,7 +268,7 @@ fn answer(
                 Layout::P1024.split::<P384_POINT, { MlKem1024EncapsKey::BYTES }>(peer, FROM)?;
             // RFC 10024 §4.2 requires the FIPS 203 §7.2 encapsulation key check.
             let ek = MlKem1024EncapsKey::from_bytes_validated(ek).map_err(|_| bad_key())?;
-            let key = EcdhPrivateKey::try_generate(rng).map_err(Error::Entropy)?;
+            let key = EcdhPrivateKey::try_generate(rng)?;
             let dh = agree_on(&key, &p, FROM)?;
             let (ct, kem) = ek.try_encapsulate(rng).map_err(Error::Entropy)?;
             Ok((p_share(&key, &ct.to_bytes()), p_combined(&dh, &kem)))

@@ -205,7 +205,7 @@ impl Flight<ClientExchange> {
     ) -> Result<Flight<Ephemerals>, Error> {
         // TLS 1.2 uses fresh keys in ClientKeyExchange. Only the first
         // transcript, signing reservation and exact advertisement survive.
-        let keys = Ephemerals::try_generate(rng, &self.offer.groups)?;
+        let keys = Ephemerals::try_generate(rng, self.offer.groups.tls12())?;
         Ok(Flight {
             keys,
             offer: self.offer,

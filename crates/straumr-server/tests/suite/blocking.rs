@@ -3,11 +3,12 @@ use std::net::Shutdown;
 use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
-use straumr_base::time::Remaining;
 
-use straumr_server::blocking::{Config, Decision, Server, Stream, serve_connection};
+use straumr_server::blocking::{
+    Config, Context, Decision, Disconnect, Monitoring, Server, serve_connection,
+};
 use straumr_server::{
-    BodyError, BodyLimit, FailureCause, InvalidSetting, ListenerEvent, Phase, RequestHead, Response,
+    BodyError, BodyLimit, InvalidSetting, ListenerEvent, Phase, RequestHead, Response,
 };
 use straumr_test_support::{HandClock, Peer, patience, read_head};
 
@@ -39,7 +40,7 @@ fn a_stop_from_before_the_channel_is_told_in_order() {
             }
         }
         let (tx, events) = mpsc::sync_channel(8);
-        assert_eq!(server.with_events(tx).serve(echo).unwrap().survivors, 0);
+        assert_eq!(server.with_events(tx).serve(echo).unwrap().survivors(), 0);
         // The handle is still there, and holds nothing open.
         let (rest, end) = support::split(events);
         assert!(rest.is_empty(), "{rest:?}");
@@ -137,8 +138,8 @@ impl Dripping<'_> {
     /// As many as fit into the time for them, the last of them just not.
     const MOST: u32 = 6;
 }
-impl Stream for Dripping<'_> {
-    fn read_within(&mut self, buf: &mut [u8], _: Duration, _: Remaining) -> io::Result<usize> {
+impl crate::script::Script for Dripping<'_> {
+    fn receive(&mut self, buf: &mut [u8], _: Duration) -> io::Result<usize> {
         if !self.start.is_empty() {
             return self.start.read(buf);
         }
@@ -152,15 +153,9 @@ impl Stream for Dripping<'_> {
         buf[0] = self.drip;
         Ok(1)
     }
-    fn write_within(&mut self, data: &[u8], _: Remaining) -> io::Result<usize> {
+    fn send(&mut self, data: &[u8], _: straumr_base::time::Remaining) -> io::Result<usize> {
         self.out.extend_from_slice(data);
         Ok(data.len())
-    }
-    fn flush_within(&mut self, _: Remaining) -> io::Result<()> {
-        Ok(())
-    }
-    fn finish_writing(&mut self, _: Remaining) -> io::Result<()> {
-        Ok(())
     }
 }
 
@@ -199,7 +194,7 @@ fn test_slow_head_and_body_use_total_deadlines() {
         let info = straumr_server::ConnectionInfo::default();
         let events = straumr_server::EventSink::default();
         // What it makes of the connection after its answer is not asked here.
-        let _ended = serve_connection(stream, config, info, events, echo);
+        let _ended = serve_connection(crate::script::Wire(stream), config, info, events, echo);
         let out = String::from_utf8(out).unwrap();
         assert!(out.starts_with("HTTP/1.1 408 "), "{out}");
         assert_eq!(drips, Dripping::MOST);
@@ -314,23 +309,17 @@ struct SlowWriter<'a> {
     clock: Arc<HandClock>,
 }
 
-impl Stream for SlowWriter<'_> {
-    fn read_within(&mut self, buf: &mut [u8], _: Duration, _: Remaining) -> io::Result<usize> {
+impl crate::script::Script for SlowWriter<'_> {
+    fn receive(&mut self, buf: &mut [u8], _: Duration) -> io::Result<usize> {
         self.request.read(buf)
     }
-    fn write_within(&mut self, bytes: &[u8], left: Remaining) -> io::Result<usize> {
+    fn send(&mut self, bytes: &[u8], left: straumr_base::time::Remaining) -> io::Result<usize> {
         let cost = Duration::from_millis(5);
         self.clock.advance(left.capped(cost));
         if left < cost.into() {
             return Err(io::ErrorKind::WouldBlock.into());
         }
         Ok(self.part.min(bytes.len()))
-    }
-    fn flush_within(&mut self, _: Remaining) -> io::Result<()> {
-        Ok(())
-    }
-    fn finish_writing(&mut self, _: Remaining) -> io::Result<()> {
-        Ok(())
     }
 }
 
@@ -352,7 +341,7 @@ fn a_trickle_cannot_renew_the_write_deadline() {
         config.transport.clocks.monotonic = Some(clock.handle());
         let start = clock.time();
         let result = serve_connection(
-            stream,
+            crate::script::Wire(stream),
             config,
             straumr_server::ConnectionInfo::default(),
             straumr_server::EventSink::default(),
@@ -441,43 +430,57 @@ fn test_unaccepted_expectation_and_oversize_never_send_continue() {
     straumr_test_support::joined("server", patience(), join);
 }
 
-/// Whichever way a setting comes in, the reason is found in the same way.
 #[test]
-fn a_setting_that_cannot_be_used_is_found_in_the_error() {
+fn monitoring_and_persistence_are_incompatible() {
+    type Completion =
+        fn(Result<Vec<u8>, BodyError>, &Context<'_>) -> Result<Response, straumr_server::Cancelled>;
+    let mut config = Config::default();
+    config.exchange.keep_alive = true;
+    let monitoring = Monitoring::Disconnect(Disconnect::default());
+    let fault = InvalidSetting::CancelWithKeepAlive;
+    assert_eq!(config.validate_context(monitoring), Err(fault));
+    let listening = Server::bind("127.0.0.1:0", config).unwrap();
+    let error = listening
+        .serve_with_context(monitoring, |_, _| -> Decision<Completion> {
+            panic!("nothing is served")
+        })
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(InvalidSetting::of(&error), Some(fault));
+}
+
+#[cfg(feature = "tokio")]
+#[tokio::test]
+async fn a_setting_that_cannot_be_used_is_found_in_the_error() {
     let handler = |_: &RequestHead<'_>| -> Answer { panic!("nothing is served") };
-    let config = Config {
-        cancel_on_disconnect: true,
-        ..Config::default()
-    };
-    let listening = Server::bind("127.0.0.1:0", config.clone()).unwrap();
-    let served = listening.serve(handler).unwrap_err();
-    let mut standalone = config.clone();
-    standalone.transport.clocks.monotonic = Some(straumr_test_support::AskedClock::new(|| {
-        panic!("validated too late")
-    }));
+    let mut config = Config::default();
+    config.transport.clocks.monotonic =
+        Some(std::sync::Arc::new(straumr_host::TokioClock::current()));
+    let served = Server::bind("127.0.0.1:0", config.clone()).err().unwrap();
+    let standalone = config.clone();
     let driven = serve_connection(
-        SlowWriter {
+        crate::script::Wire(SlowWriter {
             part: 1,
             request: GET,
             clock: HandClock::new(),
-        },
+        }),
         standalone,
         straumr_server::ConnectionInfo::default(),
         straumr_server::EventSink::default(),
         handler,
     )
     .unwrap_err();
-    assert_eq!(driven.cause, FailureCause::Application);
+    assert_eq!(driven.cause, straumr_server::FailureCause::Application);
     for error in [served, driven.error] {
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         let setting = InvalidSetting::of(&error);
-        assert_eq!(setting, Some(InvalidSetting::CancelWithoutContext));
+        assert_eq!(setting, Some(InvalidSetting::BlockingClock));
     }
     #[cfg(feature = "stub")]
     {
         let error = straumr_server::stub::Stub::start_with_config(vec![], config).err();
         let setting = InvalidSetting::of(&error.unwrap());
-        assert_eq!(setting, Some(InvalidSetting::CancelWithoutContext));
+        assert_eq!(setting, Some(InvalidSetting::BlockingClock));
     }
     assert_eq!(
         InvalidSetting::of(&io::ErrorKind::InvalidInput.into()),
@@ -540,7 +543,9 @@ fn combined_head_budget_is_split_invariant() {
     let wire = b"\r\nGET / HTTP/1.1\r\nHost: a\r\nX: b\r\n\r\nextra";
     let end = wire.len() - 5;
     for cap in [end - 1, end] {
-        let limits = Limits::new().try_with_max_head_bytes(cap).unwrap();
+        let limits = Limits::new()
+            .try_with_max_head_bytes(straumr_http_core::ByteCount(cap))
+            .unwrap();
         let mut fields = [FieldSpan::default(); 4];
         let parsed = parse_request_head(wire, &limits, &mut fields);
         if cap == end {
@@ -575,16 +580,16 @@ fn large_declared_length_and_unknown_expectation_can_reach_application_policy() 
     let config = Config {
         exchange: straumr_server::ExchangeConfig {
             limits: straumr_server::Limits::new()
-                .try_with_max_start_line(size)
+                .try_with_max_start_line(straumr_http_core::ByteCount(size))
                 .unwrap()
-                .try_with_max_header_bytes(size)
+                .try_with_max_header_bytes(straumr_http_core::ByteCount(size))
                 .unwrap()
-                .try_with_max_head_bytes(size)
+                .try_with_max_head_bytes(straumr_http_core::ByteCount(size))
                 .unwrap()
-                .try_with_max_field_line(size)
+                .try_with_max_field_line(straumr_http_core::ByteCount(size))
                 .unwrap()
                 .with_max_body(BodyLimit(u64::MAX)),
-            route_unknown_expectations: true,
+            unknown_expectations: straumr_server::UnknownExpectations::Route,
             ..Default::default()
         },
         collection_limit: BodyLimit(256 * 1024 * 1024),
@@ -662,7 +667,7 @@ fn shutdown_during_active_response_never_dispatches_pipeline_or_waits_for_idle()
         assert!(tail.is_empty());
         drop(c);
         assert_eq!(
-            straumr_test_support::joined("server", patience(), join).survivors,
+            straumr_test_support::joined("server", patience(), join).survivors(),
             0
         );
         assert_eq!(rx.iter().count(), 1);
@@ -726,7 +731,7 @@ fn idle_partial_and_keep_alive_readers_wake_without_dispatch() {
         }
         assert_eq!(stop.wait(straumr_base::time::Timeout::After(patience())), 0);
         let left = straumr_test_support::joined("server", patience(), join);
-        assert!(left.survivors == 0 || abort || drain.is_zero());
+        assert!(left.survivors() == 0 || abort || drain.is_zero());
         assert_eq!(rx.iter().count(), 1);
         // The server closed them itself, which is no failure of theirs.
         let failures = support::without_the_end(failures);
@@ -748,7 +753,7 @@ fn the_time_of_a_connection_is_up_while_nothing_is_asked() {
         let server = Server::bind("127.0.0.1:0", config).unwrap().with_events(tx);
         let addr = server.local_addr().unwrap();
         let stop = server.shutdown_handle();
-        let serve = move || server.serve(echo).unwrap().survivors;
+        let serve = move || server.serve(echo).unwrap().survivors();
         let server = support::Running::on_thread(addr, stop, serve);
         let stats = server.stop.stats();
         let mut client = connect(addr);
@@ -811,7 +816,7 @@ fn aborted_body_drops_completion_and_stuck_handler_is_counted() {
         stop.abort();
         let survivors = straumr_test_support::joined("server", patience(), join);
         if stuck {
-            assert_eq!(survivors.survivors, 1);
+            assert_eq!(survivors.survivors(), 1);
             assert_eq!(
                 stop.wait(straumr_base::time::Timeout::After(Duration::ZERO)),
                 1

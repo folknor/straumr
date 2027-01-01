@@ -65,7 +65,9 @@ compile_error!("straumr-server requires Unix or Windows sockets");
 
 pub mod blocking;
 mod config;
-pub use config::{Admission, ExchangeConfig, HeadTimeouts, TcpOptions, TransportConfig};
+pub use config::{
+    Admission, ExchangeConfig, HeadTimeouts, TcpOptions, TransportConfig, UnknownExpectations,
+};
 mod connection;
 pub use connection::{ConnectionInfo, ConnectionKey, Peer};
 #[cfg(test)]
@@ -77,6 +79,8 @@ mod exchange;
 mod failure;
 #[cfg(feature = "web")]
 mod issues;
+#[cfg(any(feature = "json", feature = "extract"))]
+pub use content::ContentProblem;
 #[cfg(feature = "web")]
 pub use content::FieldError;
 #[cfg(feature = "json")]
@@ -95,12 +99,11 @@ pub use content::{MultipartLimit, MultipartProblem};
 mod goodbye;
 mod life;
 mod locks;
-#[cfg(feature = "web")]
+#[cfg(any(feature = "web", feature = "stub"))]
 mod methods;
 mod pace;
-pub use crate::model::DrainReason;
 pub use crate::model::ListenerId;
-pub use admission::DrainReport;
+pub use crate::model::{DrainReason, DrainReport, StopKind};
 pub use events::{
     Connections, EventSink, ListenerEvent, ListenerTransport, ListensOn, Reported, Security,
     ServerStats, Streak, WaitsFor,

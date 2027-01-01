@@ -7,6 +7,19 @@ use crate::memory::{AllocationFailed, Allowance, WipedVec};
 use crate::opening::{client::ResponseRejected, server::RequestRefusal};
 use crate::tuning::{HEAD_MIN, HEAD_MOST};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct HeadLimit(usize);
+impl HeadLimit {
+    pub(super) const fn fixed(bytes: usize) -> Self {
+        assert!(bytes >= HEAD_MIN && bytes <= HEAD_MOST);
+        Self(bytes)
+    }
+
+    pub(super) const fn bytes(self) -> usize {
+        self.0
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum HeadBudget {
     Request,
@@ -14,7 +27,7 @@ pub(super) enum HeadBudget {
 }
 impl HeadBudget {
     /// `bytes`, if it can be one of the two for the heads of an opening.
-    pub(super) const fn head(self, bytes: usize) -> Result<usize, InvalidLimit> {
+    pub(super) const fn head(self, bytes: usize) -> Result<HeadLimit, InvalidLimit> {
         if bytes < HEAD_MIN || bytes > HEAD_MOST {
             return Err(InvalidLimit {
                 budget: match self {
@@ -26,7 +39,7 @@ impl HeadBudget {
                 max: HEAD_MOST as u64,
             });
         }
-        Ok(bytes)
+        Ok(HeadLimit(bytes))
     }
 }
 
@@ -105,7 +118,7 @@ mod tests {
     #[test]
     fn start_line_and_whole_head_keep_their_distinct_http_statuses() {
         let limits = straumr_http_core::Limits::new()
-            .try_with_max_start_line(16)
+            .try_with_max_start_line(straumr_http_core::ByteCount(16))
             .unwrap();
         let mut http = straumr_http_core::h1::ServerConn::with_limits(limits);
         let wire = b"GET /too-long HTTP/1.1\r\nHost: a\r\n\r\n";

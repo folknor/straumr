@@ -7,7 +7,7 @@ use super::curves::{
 };
 use super::values::{Affine, Sec1Point, SecretScalar};
 use super::{CurveMismatch, EcPublicKey, Error};
-use crate::rng::{CryptoRng, RngError};
+use crate::rng::{CryptoRng, DrawError};
 use crate::secret::{Agreement, SharedSecret};
 use alloc::vec::Vec;
 
@@ -20,7 +20,7 @@ mod backend {
         type Secret: Clone;
         type Point: Clone;
 
-        fn draw<R: CryptoRng>(rng: &mut R) -> Result<Self::Secret, RngError>;
+        fn draw<R: CryptoRng>(rng: &mut R) -> Result<Self::Secret, DrawError>;
         fn public(secret: &Self::Secret) -> Self::Point;
         /// Writes the secret, as wide as the field.
         fn agree(secret: &Self::Secret, peer: &Self::Point, out: &mut [u8]);
@@ -70,7 +70,7 @@ macro_rules! curves {
             type Secret = $module::Secret;
             type Point = $module::Point;
 
-            fn draw<R: CryptoRng>(rng: &mut R) -> Result<Self::Secret, RngError> {
+            fn draw<R: CryptoRng>(rng: &mut R) -> Result<Self::Secret, DrawError> {
                 SecretScalar::try_generate(rng).map($module::Secret)
             }
             fn public(secret: &Self::Secret) -> Self::Point {
@@ -155,8 +155,8 @@ impl<C: Curve> EcdhPrivateKey<C> {
     /// Generates a new private key from `rng`.
     ///
     /// Returns the entropy source's error on failure.
-    /// Returns [`RngError::RetryLimitExceeded`] if all allowed draws are rejected.
-    pub fn try_generate<R: CryptoRng>(rng: &mut R) -> Result<Self, RngError> {
+    /// Returns [`DrawError::Exhausted`] if all allowed draws are rejected.
+    pub fn try_generate<R: CryptoRng>(rng: &mut R) -> Result<Self, DrawError> {
         C::draw(rng).map(Self)
     }
 

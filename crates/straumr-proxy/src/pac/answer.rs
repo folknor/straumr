@@ -115,30 +115,30 @@ fn parse_entry(entry: &str) -> Entry {
     endpoint(scheme, host, port)
 }
 
-#[test]
-fn skipped_answers_preserve_order_and_stop_at_capacity() {
-    let answer = decode_pac_result(&format!(
-        "PROXY a;PROXY b:0;bad;{}",
-        "DIRECT;".repeat(crate::tuning::PAC_ROUTES)
-    ))
-    .unwrap();
-    assert_eq!(answer.skipped, 2);
-    assert_eq!(
-        answer.first_rejected,
-        Some((crate::model::PacEntryIndex::new(1), PacRejection::Port))
-    );
-    assert!(answer.truncated);
-    assert_eq!(
-        answer.routes()[0],
-        Route::Proxy(Proxy::new(Scheme::Http, "a", 80).unwrap())
-    );
-    assert!(decode_pac_result(" ; ").is_err());
-    assert!(decode_pac_result("PROXY b:0; DIRECT").is_err());
-    assert!(endpoint(Scheme::Http, "a", Some(0)).is_err());
-}
-
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn skipped_answers_preserve_order_and_stop_at_capacity() {
+        let answer = decode_pac_result(&format!(
+            "PROXY a;PROXY b:0;bad;{}",
+            "DIRECT;".repeat(crate::tuning::PAC_ROUTES)
+        ))
+        .unwrap();
+        assert_eq!(answer.skipped, 2);
+        assert_eq!(
+            answer.first_rejected,
+            Some((crate::model::PacEntryIndex::new(1), PacRejection::Port))
+        );
+        assert!(answer.truncated);
+        assert_eq!(
+            answer.routes()[0],
+            Route::Proxy(Proxy::new(Scheme::Http, "a", 80).unwrap())
+        );
+        assert!(decode_pac_result(" ; ").is_err());
+        assert!(decode_pac_result("PROXY b:0; DIRECT").is_err());
+        assert!(endpoint(Scheme::Http, "a", Some(0)).is_err());
+    }
+
     use super::*;
 
     #[test]

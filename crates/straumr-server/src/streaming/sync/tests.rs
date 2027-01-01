@@ -268,25 +268,31 @@ fn a_connection_of_ones_own_has_the_threads_it_is_given() {
     const GET: &[u8] = b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n";
     struct Wire(&'static [u8], Vec<u8>);
     impl crate::blocking::Stream for &mut Wire {
+        fn write_policy(&self) -> crate::blocking::WritePolicy {
+            crate::blocking::WritePolicy::Whole
+        }
+        fn has_left(&self) -> bool {
+            true
+        }
         fn read_within(
             &mut self,
             b: &mut [u8],
             _: Duration,
-            _: straumr_base::time::Remaining,
+            _: crate::blocking::Bounds<'_>,
         ) -> io::Result<usize> {
             io::Read::read(&mut self.0, b)
         }
         fn write_within(
             &mut self,
             data: &[u8],
-            _: straumr_base::time::Remaining,
+            _: crate::blocking::Bounds<'_>,
         ) -> io::Result<usize> {
             self.1.write(data)
         }
-        fn flush_within(&mut self, _: straumr_base::time::Remaining) -> io::Result<()> {
+        fn flush_within(&mut self, _: crate::blocking::Bounds<'_>) -> io::Result<()> {
             Ok(())
         }
-        fn finish_writing(&mut self, _: straumr_base::time::Remaining) -> io::Result<()> {
+        fn finish_writing(&mut self, _: crate::blocking::Bounds<'_>) -> io::Result<()> {
             Ok(())
         }
     }

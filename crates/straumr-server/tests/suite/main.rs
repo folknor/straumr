@@ -15,6 +15,7 @@ mod dial;
 mod support;
 
 mod blocking;
+mod callback;
 mod cancellation;
 mod concurrency;
 mod disconnect;
@@ -25,8 +26,10 @@ mod filter;
 mod http2;
 mod making_room;
 mod refusals;
+#[path = "../support/script.rs"]
+mod script;
 mod streams;
 mod stub;
-mod threads;
 mod upgraded;
 mod web;
+mod web_blocking;

@@ -33,10 +33,10 @@ pub struct Unsigned<D, E = Error> {
 
 impl<D, E: From<Error>> Unsigned<D, E> {
     fn new(
-        tbs: Vec<u8>,
-        algorithm: SignatureAlgorithm,
+        input: crate::x509::Tbs<D>,
         read_back: impl FnOnce(Vec<u8>) -> Result<D, E> + Send + Sync + 'static,
     ) -> Self {
+        let (tbs, algorithm) = input.parts();
         Self {
             tbs,
             algorithm,

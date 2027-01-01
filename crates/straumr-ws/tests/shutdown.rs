@@ -2,11 +2,7 @@
 //! the stream, over TLS with its goodbye. A clone of each socket is held, so that only a
 //! real shutdown ends it, and not the drop of the WebSocket.
 
-#[expect(
-    dead_code,
-    reason = "isolated binary uses part of the fixtures checked in suite"
-)]
-mod common;
+use straumr_test_ws::frames as common;
 #[path = "support/tls.rs"]
 mod tls;
 

@@ -357,7 +357,14 @@ impl RecordKey {
         } else {
             self.data12(content, version, body.len())
         };
-        let tag = self.aead.seal(nonce, &associated, &mut text).unwrap();
+        let tag = self
+            .aead
+            .seal_with_nonce(
+                straumr_crypto::cipher::SealNonce(nonce.0),
+                &associated,
+                &mut text,
+            )
+            .unwrap();
         self.number.0 += 1;
         [&header[..], &explicit, &text, &tag.0].concat()
     }
@@ -733,7 +740,7 @@ pub enum Key {
     /// On P-256.
     Ecdsa(EcdsaPrivateKey),
     Rsa(Box<RsaPrivateKey>),
-    MlDsa(mldsa::PrivateKey),
+    MlDsa(mldsa::MlDsaPrivateKey),
 }
 
 impl Key {
@@ -800,7 +807,7 @@ impl Key {
                     MlDsa65 => 5,
                     MlDsa87 => 6,
                 };
-                let read = mldsa::Signature::from_bytes(key.parameter_set(), signature.0);
+                let read = mldsa::MlDsaSignature::from_bytes(key.parameter_set(), signature.0);
                 let right = |read| key.public_key().verify(content, &read).is_ok();
                 tls13 && set == own && read.is_ok_and(right)
             }

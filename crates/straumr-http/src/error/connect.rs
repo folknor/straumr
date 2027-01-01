@@ -18,6 +18,7 @@ impl From<straumr_dial::ErrorKind> for ErrorKind {
             D::Local(local) => Self::Local({
                 use straumr_dial::LocalKind as D;
                 match local {
+                    D::TlsWorker(why) => LocalKind::TlsWorker(why),
                     D::Random => LocalKind::Random,
                     D::Socket => LocalKind::Socket,
                     D::Invariant => LocalKind::Invariant,

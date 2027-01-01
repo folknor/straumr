@@ -96,7 +96,15 @@ impl Rule {
 #[must_use]
 pub enum Script {
     Send(Reply),
-    Disconnect { delay: Duration, reset: bool },
+    Handoff {
+        head: Response<crate::Handoff>,
+        delay: Duration,
+        reset: bool,
+    },
+    Disconnect {
+        delay: Duration,
+        reset: bool,
+    },
 }
 impl From<Reply> for Script {
     fn from(reply: Reply) -> Self {
@@ -107,12 +115,18 @@ impl Script {
     pub fn head_delay(self, delay: Duration) -> Self {
         match self {
             Self::Send(reply) => Self::Send(reply.head_delay(delay)),
+            Self::Handoff { head, reset, .. } => Self::Handoff { head, reset, delay },
             Self::Disconnect { reset, .. } => Self::Disconnect { delay, reset },
         }
     }
     pub fn reset(self) -> Self {
         match self {
             Self::Send(reply) => Self::Send(reply.reset()),
+            Self::Handoff { head, delay, .. } => Self::Handoff {
+                head,
+                delay,
+                reset: true,
+            },
             Self::Disconnect { delay, .. } => Self::Disconnect { delay, reset: true },
         }
     }
@@ -130,7 +144,6 @@ pub struct Reply {
 enum Answer {
     Whole(Response),
     Stream(crate::Head, Option<u64>, Vec<Vec<u8>>),
-    Handoff(Response<crate::Handoff>),
 }
 
 impl Reply {
@@ -219,10 +232,21 @@ impl Reply {
 
     /// Send a scripted 101, or a 2xx to CONNECT, and close where the other
     /// protocol would begin.
-    pub fn hand_off(head: Response<crate::Handoff>) -> Self {
-        Self::answer(Answer::Handoff(head))
+    ///
+    /// A handoff has no payload on which to set a cutoff or chunk delay.
+    /// ```compile_fail
+    /// use straumr_server::{Response,stub::Reply};
+    /// Reply::hand_off(Response::tunnel()).cut_off(1);
+    /// ```
+    pub fn hand_off(head: Response<crate::Handoff>) -> Script {
+        Script::Handoff {
+            head,
+            delay: Duration::ZERO,
+            reset: false,
+        }
     }
-
+}
+impl Script {
     fn reply(
         self,
         driver: &Driver,
@@ -232,17 +256,29 @@ impl Reply {
     ) -> Result<ControlFlow<()>, Failed> {
         let deadline = driver.io.write_deadline();
         let pause = |delay| driver.io.pause(delay, deadline).map_err(Failed::from);
-        pause(self.head_delay)?;
-        let (response, chunks, offered) = match self.answer {
-            Answer::Whole(response) => (response.into_wire(), Vec::new(), false),
-            Answer::Stream(head, length, chunks) => {
-                let response = match length {
-                    Some(n) => head.content_length(n),
-                    None => head.chunked(),
-                };
-                (response, chunks, false)
+        let (response, chunks, offered, chunk_delay, cut_off) = match self {
+            Self::Disconnect { delay, .. } => {
+                pause(delay)?;
+                return Ok(ControlFlow::Break(()));
             }
-            Answer::Handoff(head) => (head.into_wire(), Vec::new(), true),
+            Self::Handoff { head, delay, .. } => {
+                pause(delay)?;
+                (head.into_wire(), Vec::new(), true, Duration::ZERO, None)
+            }
+            Self::Send(reply) => {
+                pause(reply.head_delay)?;
+                let (response, chunks) = match reply.answer {
+                    Answer::Whole(response) => (response.into_wire(), Vec::new()),
+                    Answer::Stream(head, length, chunks) => {
+                        let response = match length {
+                            Some(n) => head.content_length(n),
+                            None => head.chunked(),
+                        };
+                        (response, chunks)
+                    }
+                };
+                (response, chunks, false, reply.chunk_delay, reply.cut_off)
+            }
         };
         let takeover = crate::exchange::Takeover {
             offered,
@@ -262,7 +298,7 @@ impl Reply {
         };
         let engine = |error| Failed::application(io::Error::other(error));
         output(stream, &out)?;
-        if self.cut_off == Some(0) {
+        if cut_off == Some(0) {
             return Ok(ControlFlow::Break(()));
         }
         // The plan alone says whether a body follows (none for HEAD).
@@ -271,11 +307,11 @@ impl Reply {
             BodyPlan::Stream(_) => chunks.iter().map(Vec::as_slice).collect(),
             BodyPlan::None => return Ok(ControlFlow::Continue(())),
         };
-        let mut remaining = self.cut_off;
+        let mut remaining = cut_off;
         for chunk in chunks {
             let data = &chunk[..chunk.len().min(remaining.unwrap_or(usize::MAX))];
             if !data.is_empty() {
-                pause(self.chunk_delay)?;
+                pause(chunk_delay)?;
                 if let BodyPlan::Stream(token) = plan {
                     out.clear();
                     conn.send_body(token, data, &mut out).map_err(engine)?;
@@ -429,29 +465,17 @@ impl Final<&Endpoint> for PendingReply {
     ) -> Result<ControlFlow<()>, Failed> {
         let delivery = self.delivery.take();
         let mut failure = None;
-        let (reset, result) = match self.script {
-            Script::Disconnect { delay, reset } => {
-                let deadline = driver.io.write_deadline();
-                (
-                    reset,
-                    driver
-                        .io
-                        .pause(delay, deadline)
-                        .map(|()| ControlFlow::Break(()))
-                        .map_err(Failed::from),
-                )
-            }
-            Script::Send(reply) => (
-                reply.reset,
-                reply.reply(driver, stream, conn, |failed| {
-                    failure = Some(DeliveryFailure::report(
-                        driver.io.connection(),
-                        crate::Phase::Response,
-                        &failed,
-                    ));
-                }),
-            ),
+        let reset = match &self.script {
+            Script::Disconnect { reset, .. } | Script::Handoff { reset, .. } => *reset,
+            Script::Send(reply) => reply.reset,
         };
+        let result = self.script.reply(driver, stream, conn, |failed| {
+            failure = Some(DeliveryFailure::report(
+                driver.io.connection(),
+                crate::Phase::Response,
+                &failed,
+            ));
+        });
         let result = if reset {
             // A normal half-close would turn the intended reset into a FIN.
             finish_reset(result, stream.reset_on_close(), |secondary| {
@@ -498,24 +522,8 @@ struct Ledger {
 pub struct Unmatched {
     pub sequence: CallId,
     pub retained: bool,
-    /// Standard method name or "extension". Never contains arbitrary request bytes.
-    pub method: &'static str,
-}
-
-fn method_name(method: &crate::Method) -> &'static str {
-    match method.as_str() {
-        "GET" => "GET",
-        "POST" => "POST",
-        "PUT" => "PUT",
-        "DELETE" => "DELETE",
-        "HEAD" => "HEAD",
-        "CONNECT" => "CONNECT",
-        "OPTIONS" => "OPTIONS",
-        "TRACE" => "TRACE",
-        "PATCH" => "PATCH",
-        "QUERY" => "QUERY",
-        _ => "extension",
-    }
+    /// The registered method, or None for a redacted extension token.
+    pub method: Option<&'static crate::Method>,
 }
 
 /// Bounded verification summary. See [Stub::remaining] for every rule.
@@ -605,7 +613,7 @@ impl Stub {
         config: Config,
         limit: usize,
     ) -> io::Result<Self> {
-        config.validate_for(crate::blocking::Mode::SimpleListener)?;
+        config.validate()?;
         let server = Server::bind(&loopback_addresses()[..], config)?;
         Self::start_on(server, rules, limit, Listen::ready)
     }
@@ -617,9 +625,9 @@ impl Stub {
         config: Config,
         limit: usize,
     ) -> io::Result<Self> {
-        config.validate_for(crate::blocking::Mode::SimpleListener)?;
+        config.validate()?;
         if !listener.local_addr()?.ip().is_loopback() {
-            return Err(io::ErrorKind::InvalidInput.into());
+            return Err(crate::InvalidSetting::NotLoopback.into());
         }
         Self::start_on(
             Server::from_listener(listener, config)?,
@@ -724,7 +732,7 @@ fn listener_setup_failure_reaches_the_stub_caller() {
     let fail = |listener: Listen| {
         listener.ready_with(|| {
             Err(crate::blocking::WakeError::wrap(
-                "open test bell",
+                crate::blocking::WakeOperation::EventFd,
                 io::ErrorKind::OutOfMemory.into(),
             ))
         })
@@ -732,7 +740,13 @@ fn listener_setup_failure_reaches_the_stub_caller() {
     let error = Stub::start_on(server, Vec::new(), 0, fail).err().unwrap();
     assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
     let payload = error.get_ref().unwrap();
-    assert!(payload.to_string().contains("open test bell"));
+    assert_eq!(
+        payload
+            .downcast_ref::<crate::blocking::WakeError>()
+            .unwrap()
+            .operation(),
+        crate::blocking::WakeOperation::EventFd
+    );
     assert_eq!(
         payload
             .source()
@@ -1062,7 +1076,9 @@ impl<'a> Incomplete<'a> {
                 counts.first_unmatched.get_or_insert_with(|| Unmatched {
                     sequence: call.sequence,
                     retained,
-                    method: method_name(&call.head.view().method()),
+                    method: crate::methods::REGISTERED
+                        .iter()
+                        .find(|m| **m == call.head.view().method()),
                 });
             }
         }

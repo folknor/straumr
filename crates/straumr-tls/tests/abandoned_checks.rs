@@ -347,7 +347,9 @@ fn run_abandoned_checks_have_a_limit() {
             .enable_time()
             .build()
             .unwrap();
-        let (key, cert, _, roots) = straumr_test_tls::identity("p384");
+        let (key, cert, _, roots) = straumr_test_tls::identity(straumr_test_tls::KeyKind::Ec(
+            straumr_crypto::ec::CurveId::P384,
+        ));
         let own = Identity::new(vec![cert.to_der().to_vec()], key).unwrap();
         let versions = [ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_3];
         runtime.block_on(both_limits_hold(versions.map(|version| Ends {

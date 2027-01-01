@@ -7,7 +7,7 @@ use std::{collections::VecDeque, io, sync::Arc, time::Duration};
 
 use straumr_ws::{
     AcceptPolicy, ClientHandshake, ClientOpening, CloseCode, Connection, ConnectionOptions,
-    Destination, Error, Event, Fed, IoOperation, Keepalive, Limits, Message, Millis, OutputLoss,
+    Destination, Error, Event, Fed, IoOperation, Keepalive, Limits, Message, Moment, OutputLoss,
     Role, ServerOpening, State, TransportAction, TransportFailure, WsError,
     blocking::{Untimed, WebSocket},
 };
@@ -51,7 +51,7 @@ impl End {
     }
 
     /// One operation on the wire. Whether there was anything to do.
-    fn turn(&mut self, now: Duration, to: &mut Pipe, from: &mut Pipe) -> bool {
+    fn turn(&mut self, now: Moment, to: &mut Pipe, from: &mut Pipe) -> bool {
         self.conn.at(now);
         match self.conn.transport_action() {
             TransportAction::Write => {
@@ -120,7 +120,7 @@ fn opened(step: usize) -> (End, End) {
     server.conn.send_text("welcome").unwrap();
     let mut pipe = Pipe::default();
     while server.conn.pending() {
-        server.turn(Duration::ZERO, &mut pipe, &mut Pipe::default());
+        server.turn(Moment::ZERO, &mut pipe, &mut Pipe::default());
     }
     let wire = [&accepted.response[..], pipe.bytes.make_contiguous()].concat();
     let mut pieces = wire.chunks(step);
@@ -150,16 +150,22 @@ fn it_opens_talks_and_ends_by_the_public_engine_alone() {
             (Role::Client, Role::Server)
         );
         assert_eq!(client.conn.limits(), server.conn.limits());
-        client.conn.send_text_fragment("a", false).unwrap();
+        client
+            .conn
+            .send_text_fragment("a", straumr_ws::frame::Finality::More)
+            .unwrap();
         client.conn.send_ping(b"there?").unwrap();
-        client.conn.send_text_fragment("b", true).unwrap();
+        client
+            .conn
+            .send_text_fragment("b", straumr_ws::frame::Finality::Last)
+            .unwrap();
         client.conn.send(vec![7; 300]).unwrap();
         server.conn.send("and back").unwrap();
         client.conn.close(CloseCode::NORMAL).unwrap();
         let (mut up, mut down) = (Pipe::default(), Pipe::default());
         loop {
-            let moved = client.turn(Duration::ZERO, &mut up, &mut down);
-            if !server.turn(Duration::ZERO, &mut down, &mut up) && !moved {
+            let moved = client.turn(Moment::ZERO, &mut up, &mut down);
+            if !server.turn(Moment::ZERO, &mut down, &mut up) && !moved {
                 break;
             }
         }
@@ -182,7 +188,7 @@ fn it_opens_talks_and_ends_by_the_public_engine_alone() {
 fn its_timers_are_those_of_the_engine() {
     let (_, mut server) = opened(64);
     let deadline = server.conn.next_deadline().unwrap();
-    assert_eq!(deadline, Millis(9_000));
+    assert_eq!(deadline, Moment::from_millis(9_000));
     assert_eq!(server.conn.on_time(deadline), Err(WsError::IdleTimeout));
     assert_eq!(server.conn.state(), State::Closed);
     assert!(

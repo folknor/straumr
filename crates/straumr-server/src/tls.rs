@@ -60,8 +60,46 @@ pub use stream::Stream;
 #[cfg(feature = "tokio")]
 pub type AsyncStream = straumr_tls::TlsStream<tokio::net::TcpStream>;
 
-fn invalid(error: impl Into<Box<dyn Error + Send + Sync>>) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, error)
+/// A refusal before any connection has been opened.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum AcceptorError {
+    Setting(crate::InvalidSetting),
+    Config(tls::ConfigError),
+    ManualSigner(tls::ManualSigner),
+}
+impl AcceptorError {
+    fn reason(&self) -> &(dyn Error + 'static) {
+        match self {
+            Self::Setting(e) => e,
+            Self::Config(e) => e,
+            Self::ManualSigner(e) => e,
+        }
+    }
+}
+impl std::fmt::Display for AcceptorError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self.reason(), f)
+    }
+}
+impl Error for AcceptorError
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        self.reason().source()
+    }
+}
+impl straumr_base::QuotesNobody for AcceptorError {}
+impl From<AcceptorError> for io::Error {
+    fn from(error: AcceptorError) -> Self {
+        match error {
+            AcceptorError::Setting(e) => e.into(),
+            AcceptorError::Config(e) => Self::new(io::ErrorKind::InvalidInput, e),
+            AcceptorError::ManualSigner(e) => Self::new(io::ErrorKind::InvalidInput, e),
+        }
+    }
 }
 
 /// The best protocol that a server of this build speaks.
@@ -212,7 +250,7 @@ pub enum ReplaceError {
     Changed,
     /// The new configuration cannot be served, for the reason that
     /// [`Acceptor::with_config`] would give.
-    Invalid(io::Error),
+    Invalid(AcceptorError),
 }
 
 impl std::fmt::Debug for ReplaceError {
@@ -275,7 +313,7 @@ impl Acceptor {
     ///
     /// Fails if the policy does not let `identity` sign: one with a P-521 key, or RSA below
     /// 2048 bits.
-    pub fn new(identity: Identity) -> io::Result<Self> {
+    pub fn new(identity: Identity) -> Result<Self, AcceptorError> {
         Self::under(ServerPolicy::public(), identity)
     }
 
@@ -286,13 +324,13 @@ impl Acceptor {
     /// send the share after a retry. For clients that have X25519MLKEM768 and not this
     /// group, build a [`ServerConfig`] with [`ServerPolicy::private_with`] for
     /// [`with_config`](Self::with_config).
-    pub fn private(identity: Identity) -> io::Result<Self> {
+    pub fn private(identity: Identity) -> Result<Self, AcceptorError> {
         Self::under(ServerPolicy::private(), identity)
     }
 
-    fn under(policy: ServerPolicy, identity: Identity) -> io::Result<Self> {
+    fn under(policy: ServerPolicy, identity: Identity) -> Result<Self, AcceptorError> {
         let config = ServerConfig::builder(policy, identity).alpn(names(SPOKEN.offer()));
-        Self::with_config(&config.build().map_err(invalid)?)
+        Self::with_config(&config.build().map_err(AcceptorError::Config)?)
     }
 
     /// Serve with a policy and settings of your own, such as `ClientAuth`. The identity is
@@ -307,7 +345,7 @@ impl Acceptor {
     /// [waits](straumr_tls::tls::SignOp) in one of its methods holds all of that up, and on Tokio
     /// whatever else the thread runs. Nobody here would sign by hand for a
     /// [`SigningKey::External`](straumr_tls::tls::SigningKey::External), so that is an error.
-    pub fn with_config(config: &ServerConfig) -> io::Result<Self> {
+    pub fn with_config(config: &ServerConfig) -> Result<Self, AcceptorError> {
         let offers = prepare(config, None)?;
         offers.look();
         Ok(Self(Arc::new(OffersLock::new(offers))))
@@ -327,7 +365,10 @@ impl Acceptor {
     /// It does not matter which identity is there before. So do not renew a staple with a changed
     /// copy of an earlier identity: that would bring back an old certificate, or an old staple
     /// beside the new one, if somebody has replaced it since. [`replace`](Self::replace) notices.
-    pub fn set_identity(&self, identity: impl Into<tls::ServerIdentity>) -> io::Result<()> {
+    pub fn set_identity(
+        &self,
+        identity: impl Into<tls::ServerIdentity>,
+    ) -> Result<(), AcceptorError> {
         let identity = identity.into();
         self.change(|config| config.to_builder().identity(identity.clone()).build())
     }
@@ -380,10 +421,13 @@ impl Acceptor {
     fn change(
         &self,
         change: impl Fn(&ServerConfig) -> Result<ServerConfig, tls::ConfigError>,
-    ) -> io::Result<()> {
+    ) -> Result<(), AcceptorError> {
         loop {
             let since = self.offers();
-            let next = prepare(&change(&since.all).map_err(invalid)?, Some(&since))?;
+            let next = prepare(
+                &change(&since.all).map_err(AcceptorError::Config)?,
+                Some(&since),
+            )?;
             if self.publish(&since, &next) {
                 return Ok(());
             }
@@ -511,10 +555,14 @@ impl Offers {
 }
 
 /// `since` is what is served before.
-fn prepare(config: &ServerConfig, since: Option<&Offers>) -> io::Result<Arc<Offers>> {
-    config.check_automatic_signing().map_err(invalid)?;
-    let http1 = restricted(config.alpn_protocols())?;
-    let http1 = config.with_alpn(http1).map_err(invalid)?;
+fn prepare(config: &ServerConfig, since: Option<&Offers>) -> Result<Arc<Offers>, AcceptorError> {
+    config
+        .check_automatic_signing()
+        .map_err(AcceptorError::ManualSigner)?;
+    let http1 = restricted(config.alpn_protocols()).map_err(AcceptorError::Setting)?;
+    let http1 = config
+        .with_alpn(http1)
+        .map_err(|e| AcceptorError::Config(e.into()))?;
     let all = if config.alpn_protocols().is_empty() {
         http1.clone()
     } else {
@@ -542,9 +590,12 @@ mod tests {
     };
     use straumr_tls::tls::SigningKey;
 
-    fn config_error(error: &io::Error) -> Option<&tls::ConfigError> {
-        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-        error.get_ref()?.downcast_ref()
+    fn config_error(error: &AcceptorError) -> Option<&tls::ConfigError> {
+        if let AcceptorError::Config(config) = error {
+            Some(config)
+        } else {
+            None
+        }
     }
 
     /// One with a P-256 key, which the public profile takes and the private one does not.
@@ -662,7 +713,9 @@ mod tests {
             let config = ServerConfig::builder(ServerPolicy::private(), identity);
             config.build().unwrap()
         };
-        let refused = |error: io::Error| {
+        let refused = |error: AcceptorError| {
+            assert!(matches!(error, AcceptorError::ManualSigner(_)));
+            let error = io::Error::from(error);
             assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
             assert_eq!(
                 error.get_ref().unwrap().downcast_ref(),
@@ -747,26 +800,35 @@ mod tests {
     #[test]
     fn a_blocking_driver_refuses_a_stream_that_has_agreed_on_http2() {
         use crate::web::{App, OpeningError, serve_connection};
-        use straumr_base::time::Remaining;
         use straumr_pki::RootCertStore;
         use tls::{ClientConfig, ClientPolicy, Trust};
         struct Says(Arc<Info>);
         impl crate::blocking::Stream for Says {
+            fn write_policy(&self) -> crate::blocking::WritePolicy {
+                crate::blocking::WritePolicy::Whole
+            }
+            fn has_left(&self) -> bool {
+                true
+            }
             fn read_within(
                 &mut self,
                 _: &mut [u8],
                 _: std::time::Duration,
-                _: Remaining,
+                _: crate::blocking::Bounds<'_>,
             ) -> io::Result<usize> {
                 unreachable!()
             }
-            fn write_within(&mut self, _: &[u8], _: Remaining) -> io::Result<usize> {
+            fn write_within(
+                &mut self,
+                _: &[u8],
+                _: crate::blocking::Bounds<'_>,
+            ) -> io::Result<usize> {
                 unreachable!()
             }
-            fn flush_within(&mut self, _: Remaining) -> io::Result<()> {
+            fn flush_within(&mut self, _: crate::blocking::Bounds<'_>) -> io::Result<()> {
                 unreachable!()
             }
-            fn finish_writing(&mut self, _: Remaining) -> io::Result<()> {
+            fn finish_writing(&mut self, _: crate::blocking::Bounds<'_>) -> io::Result<()> {
                 unreachable!()
             }
             fn tls(&self) -> Option<&Arc<Info>> {
@@ -898,7 +960,8 @@ mod tests {
         let missing = crate::InvalidSetting::Http11Missing;
         #[cfg(not(feature = "h2"))]
         let missing = crate::InvalidSetting::UnknownProtocol;
-        assert_eq!(crate::InvalidSetting::of(&error), Some(missing));
+        assert!(matches!(error, AcceptorError::Setting(value) if value == missing));
+        assert_eq!(crate::InvalidSetting::of(&error.into()), Some(missing));
         assert!(Arc::ptr_eq(&before, &acceptor.offers()));
     }
 

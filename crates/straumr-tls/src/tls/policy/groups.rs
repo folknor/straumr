@@ -2,7 +2,7 @@
 //!
 //! The engines get lists for their role and version. An empty list means nothing special to them.
 
-use crate::tls::groups::{Group12, NamedGroup};
+use crate::tls::groups::NamedGroup;
 use alloc::vec::Vec;
 
 /// Each private policy starts with exactly one hybrid. Narrowing a policy
@@ -72,14 +72,6 @@ fn filtered(groups: &[NamedGroup], keep: impl Fn(NamedGroup) -> bool) -> Vec<Nam
     groups.iter().copied().filter(|&g| keep(g)).collect()
 }
 
-pub(crate) fn in_tls12(groups: &[NamedGroup]) -> Vec<NamedGroup> {
-    groups
-        .iter()
-        .filter_map(|g| g.tls12())
-        .map(Group12::name)
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -89,6 +81,11 @@ mod tests {
 
     #[test]
     fn each_role_has_its_own_defaults() {
+        let in_tls12 = |groups: &[_]| {
+            crate::tls::plan::Groups::new(groups, crate::tls::Versions::Tls12)
+                .offered()
+                .to_vec()
+        };
         let client = CLIENT;
         assert_eq!(
             client,

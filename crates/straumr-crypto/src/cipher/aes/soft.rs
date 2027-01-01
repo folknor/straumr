@@ -169,7 +169,7 @@ pub(super) fn crypt_blocks<S: Schedule, D: super::Transform>(rk: &S, blocks: &mu
 
 #[cfg(test)]
 /// Table-free constant-time AES round: `MixColumns(ShiftRows(SubBytes(state)))`
-/// ⊕ `round_key`, the AESENC primitive (the software arm of [`super::AesRounds::round`]).
+/// ⊕ `round_key`, the AESENC primitive.
 pub(super) fn aes_round_soft(state: [u8; 16], round_key: [u8; 16]) -> [u8; 16] {
     let mut s = [u128::from_le_bytes(state)];
     sub_layer::<crate::cipher::aes::Forward, _>(&mut s);

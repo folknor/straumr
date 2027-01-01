@@ -2,23 +2,20 @@
 use std::{
     cmp::Ordering,
     ops::{Add, AddAssign, Sub, SubAssign},
-    sync::atomic::{AtomicUsize, Ordering::Relaxed},
     time::{Duration, Instant},
 };
 
 /// Opaque identity and progress policy of a custom source.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct Timeline {
-    id: usize,
+    id: u64,
     runtime: bool,
 }
 
 impl Timeline {
     fn unique(runtime: bool) -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(1);
-        let id = NEXT
-            .try_update(Relaxed, Relaxed, |id| id.checked_add(1))
-            .expect("clock identity space exhausted");
+        static NEXT: crate::ids::Numbers = crate::ids::Numbers::new();
+        let id = NEXT.issue("clock identity space exhausted").get();
         Self { id, runtime }
     }
 }

@@ -270,7 +270,7 @@ impl Certificate {
         self.0.counters
     }
     /// The skip count for anyPolicy, if specified.
-    pub fn inhibit_any_policy(&self) -> Option<u32> {
+    pub fn inhibit_any_policy(&self) -> Option<crate::x509::CertificateCount> {
         self.0.policies.limits.any
     }
     /// The decoded signed certificate timestamp list, if present. One that cannot be read, or

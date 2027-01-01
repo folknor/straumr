@@ -11,7 +11,7 @@ use straumr_crypto::{
     der::{Reader, encode_integer, encode_octet_string, encode_sequence, encode_tlv},
     hash::Sha256,
     keys::AnyPublicKey,
-    mldsa::{ParameterSet, PrivateKey, PublicKey, Signature},
+    mldsa::{MlDsaPrivateKey, MlDsaPublicKey, MlDsaSignature, ParameterSet},
 };
 use straumr_fuzz_engine::{Marks, Seed, Target};
 use straumr_pki::{RootCertStore, x509::Certificate};
@@ -104,7 +104,7 @@ fn edited(original: &[u8], edits: &[u8]) -> Vec<u8> {
 }
 
 struct Fixture {
-    key: PrivateKey,
+    key: MlDsaPrivateKey,
     signature: Vec<u8>,
     containers: [Vec<u8>; 5],
 }
@@ -118,7 +118,7 @@ static SETS: LazyLock<[Fixture; 3]> = LazyLock::new(|| {
         let (cert, key) =
             Certificate::loopback_mldsa_with_rng(set, &validity(), &[], &mut rng).unwrap();
         let signature = key.try_sign(&mut rng, b"m").unwrap().into_bytes();
-        let expanded = PrivateKey::from_expanded_bytes(set, key.expanded_bytes()).unwrap();
+        let expanded = MlDsaPrivateKey::from_expanded_bytes(set, key.expanded_bytes()).unwrap();
         let spki = key.public_key().to_spki_der();
         let algorithm = Reader::new(&spki)
             .read_sequence()
@@ -145,7 +145,7 @@ static SETS: LazyLock<[Fixture; 3]> = LazyLock::new(|| {
         );
         assert!(
             straumr_crypto::keys::PrivateKeyReadOptions::new()
-                .read_der_as::<PrivateKey>(&both)
+                .read_der_as::<MlDsaPrivateKey>(&both)
                 .is_ok()
         );
         let containers = [
@@ -174,13 +174,13 @@ fn keys(data: &[u8], marks: &mut Marks) {
     let key = &fixture.key;
     let set = key.parameter_set();
     for input in [data, &edited(key.expanded_bytes(), edits)] {
-        if let Ok(read) = PrivateKey::from_expanded_bytes(set, input) {
+        if let Ok(read) = MlDsaPrivateKey::from_expanded_bytes(set, input) {
             assert_eq!(read.expanded_bytes(), input);
             marks.reached("expanded");
         }
     }
     for input in [data, &edited(key.public_key().as_bytes(), edits)] {
-        if let Ok(read) = PublicKey::from_bytes(set, input) {
+        if let Ok(read) = MlDsaPublicKey::from_bytes(set, input) {
             assert_eq!(read.as_bytes(), input);
             marks.reached("public");
         }
@@ -192,7 +192,7 @@ fn signature(data: &[u8], marks: &mut Marks) {
     let key = fixture.key.public_key();
     let set = key.parameter_set();
     for input in [data, &edited(&fixture.signature, edits)] {
-        let Ok(read) = Signature::from_bytes(set, input) else {
+        let Ok(read) = MlDsaSignature::from_bytes(set, input) else {
             continue;
         };
         // Whether it is right or wrong, it has one encoding.
@@ -212,15 +212,15 @@ fn der(data: &[u8], marks: &mut Marks) {
         super::keys::public_keys(input, &mut Marks::default());
         super::x509::certificate(input, &mut Marks::default());
         if let Ok(key) =
-            straumr_crypto::keys::PrivateKeyReadOptions::new().read_der_as::<PrivateKey>(input)
+            straumr_crypto::keys::PrivateKeyReadOptions::new().read_der_as::<MlDsaPrivateKey>(input)
         {
             let read = straumr_crypto::keys::PrivateKeyReadOptions::new()
-                .read_der_as::<PrivateKey>(&key.to_pkcs8_der())
+                .read_der_as::<MlDsaPrivateKey>(&key.to_pkcs8_der())
                 .unwrap();
             assert_eq!(read.expanded_bytes(), key.expanded_bytes());
             marks.reached("private");
         }
-        if let Ok(key) = PublicKey::from_spki_der(input) {
+        if let Ok(key) = MlDsaPublicKey::from_spki_der(input) {
             assert_eq!(input, key.to_spki_der());
             marks.reached("public");
         }

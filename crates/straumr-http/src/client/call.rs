@@ -84,7 +84,7 @@ impl Client {
             call.stage = Some(ConnectStage::Pool);
             let view = host.route_path();
             let question = Question {
-                path: view.url().path().into(),
+                path: view.path().into(),
                 changes: source.changes(),
             };
             let recalled = self
@@ -103,7 +103,7 @@ impl Client {
             call.stage = Some(ConnectStage::Connector);
             let routed = home
                 .run(async {
-                    held_to(&deadline, router.route(&view, &deadline))
+                    held_to(&deadline, router.route(view, &deadline))
                         .await
                         .map_err(Error::from)
                 })
@@ -192,11 +192,8 @@ impl Client {
             .cfg
             .clock
             .clone()
-            .or_else(|| home.clock())
-            .ok_or_else(|| {
-                call.hop
-                    .failure(crate::Error::context(crate::ContextError::Runtime))
-            })?;
+            .map_or_else(|| home.clock(), Ok)
+            .map_err(|error| call.hop.failure(error))?;
         let timeout = req.request().timeout.unwrap_or(self.cfg.total_timeout);
         let total = match outer {
             None => Cutoff::after(clock, timeout),

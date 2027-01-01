@@ -67,7 +67,7 @@ the working directory at first use. Each survey group must have a nonempty name.
 | `STRAUMR_SURVEY_HOSTS` | Test support | Required path to the server list for the ignored public internet surveys. |
 | `STRAUMR_SURVEY_GROUPS` | Test support | Comma-separated UTF-8 group names for the custom survey. Unset uses the public policy. |
 | `STRAUMR_TEST_PATIENCE` | `straumr-test-wait` | Positive whole number of seconds that a test waits for what has to happen before it calls it stuck, default 10. Some wait a multiple of it. Raise it on a slow or busy machine. No limit that is itself under test depends on it. `brokkr check` refuses any other value before it runs a test. Otherwise the first test that needs the number fails. |
-| `STRAUMR_TEST_CPU` | CPU probes of `straumr-crypto` | Capability level for the unit tests of `straumr-crypto`, for builds that tests look into from outside (`--cfg straumr_probe`, the `tls-probe` lanes of `brokkr.toml` and the fuzzers, whose engine sets it for each worker) and for bench builds (`--cfg straumr_bench`, see `brokkr.d/benches.toml`). Unset uses the host. Use a name from `LEVELS` in `crates/straumr-crypto/src/cpu/levels.rs` to cap detected features. Unknown names fail, whatever asks for the CPU first, and so does an empty value. The Memcheck checks take `haswell` if it is unset and refuse a level that has more. The shared `crypto_mask` in `brokkr.d/benches-crypto.toml` offers a subset across architectures. Its `none` sets `host` explicitly so an inherited mask cannot cap the child. Outside x86-64 its x86 masks select portable paths. Other builds ignore it, those of the unit tests of `straumr-tls` included. The unit tests of `straumr-crypto` and the probe also walk levels by themselves, and never above this one. |
+| `STRAUMR_TEST_CPU` | CPU probes of `straumr-crypto` | Capability level for the unit tests of `straumr-crypto`, for builds that tests look into from outside (`--cfg straumr_probe`, the `tls-probe` lanes of `brokkr.toml` and the fuzzers, whose engine sets it for each worker) and for bench builds (`--cfg straumr_bench`, see `brokkr.d/benches.toml`). Unset uses the host. Use `host` or a name from `crates/straumr-crypto/src/cpu/levels/profiles.rs` to cap detected features. Unknown names fail, whatever asks for the CPU first, and so does an empty value. The Memcheck checks take `haswell` if it is unset and refuse a level that has more. The shared `crypto_mask` in `brokkr.d/benches-crypto.toml` offers a subset across architectures. Its `none` sets `host` explicitly so an inherited mask cannot cap the child. Outside x86-64 its x86 masks select portable paths. Other builds ignore it, those of the unit tests of `straumr-tls` included. The unit tests of `straumr-crypto` and the probe also walk levels by themselves, and never above this one. |
 | `STRAUMR_EXPECT_CPU` | CPU probes of `straumr-crypto` | For a run by hand on a real machine: the level, from the same `LEVELS`, that its CPU is. The unit tests of `straumr-crypto` and the builds with `--cfg straumr_probe` read it, bench builds do not. What it asks for is below. |
 | `STRAUMR_NATIVE_BUILD` | CPU probes of `straumr-crypto` | Unset or `1`. `1` declares the test build native, so the baseline-CPU unit test accepts target features beyond Sandy Bridge (AVX2, BMI, SHA, AVX-512 and the others it lists). Local native lanes set it alongside the explicit build flag `-Ctarget-cpu=native`; leave it unset for builds that ship. |
 | `STRAUMR_WS_MODEL_SEEDS` | WebSocket test environment | Number of async model seeds, default 3000 and at least 6, one for each test that shares them. |
@@ -127,15 +127,15 @@ they print:
 
 The full gate runs the in-tree Autobahn-derived tests. For an independent
 run of the upstream case files, build the peer with
-`brokkr build autobahn --features straumr-ws/tokio`. Pass the printed binary
+`brokkr build autobahn`. Pass the printed binary
 path to `brokkr run autobahn-suite CASES BINARY`. This runs the
 Python 3 harness under the global lock.
 `CASES` is the `autobahntestsuite/autobahntestsuite/case` directory from the
 [upstream checkout](https://github.com/crossbario/autobahn-testsuite).
 The harness accepts only the revision that `SUITE_REVISION` in
-`crates/straumr-ws/autobahn/all.py` names, and uses ephemeral loopback ports.
+`devtools/autobahn/all.py` names, and uses ephemeral loopback ports.
 The gate runs the unit tests of the harness itself,
-`crates/straumr-ws/autobahn/test_all.py`, which need neither the suite nor a peer.
+`devtools/autobahn/test_all.py`, which need neither the suite nor a peer.
 
 The gate also runs a client that is not ours: `crates/straumr-ws/tests/node.rs` starts
 Node.js, whose `WebSocket` sends messages of several sizes to an echo server on the

@@ -371,8 +371,8 @@ fn the_drain_survives_a_listener_failure_and_a_closed_channel() {
     let error = term.finish(admission, over).unwrap_err();
     assert_eq!(error.kind(), broken().kind());
     let failure = crate::blocking::ServeFailure::of(&error).unwrap();
-    assert_eq!(failure.drain.reason, crate::DrainReason::Expired);
-    assert_eq!(failure.drain.survivors, 1);
+    assert_eq!(failure.drain.reason(), crate::DrainReason::Expired);
+    assert_eq!(failure.drain.survivors(), 1);
     let listener = failure
         .error
         .get_ref()
@@ -489,7 +489,9 @@ fn whoever_has_come_is_counted_however_the_server_ends() {
                 reason: AdmissionRejection::DriverDropped,
                 ..
             },
-            ListenerEvent::Stopping { forced: true }
+            ListenerEvent::Stopping {
+                kind: crate::StopKind::Forced
+            }
         ]
     ));
     assert_eq!(server.hall.lock().deadline(), Err(Cancelled::Forced));
@@ -524,9 +526,9 @@ fn a_drain_ends_with_the_last_connection_or_cuts_it_off() {
         let Drain::Over(over) = term.drain(clock.time()) else {
             panic!("it is over")
         };
-        assert_eq!(over.survivors, usize::from(late));
+        assert_eq!(over.survivors(), usize::from(late));
         assert_eq!(
-            over.reason,
+            over.reason(),
             if late {
                 crate::DrainReason::Expired
             } else {
@@ -544,13 +546,13 @@ fn a_drain_ends_with_the_last_connection_or_cuts_it_off() {
             }
         );
         assert_eq!(
-            term.finish(Ok(()), over).unwrap().survivors,
+            term.finish(Ok(()), over).unwrap().survivors(),
             usize::from(late)
         );
         drop(first);
         let told = server.events.try_iter().map(|event| match event {
-            ListenerEvent::Stopping { forced } => usize::from(forced),
-            ListenerEvent::Drained { survivors, .. } => 10 + survivors,
+            ListenerEvent::Stopping { kind } => usize::from(kind == crate::StopKind::Forced),
+            ListenerEvent::Drained { report } => 10 + report.survivors(),
             other => panic!("{other:?}"),
         });
         let woken = WOKEN.take();

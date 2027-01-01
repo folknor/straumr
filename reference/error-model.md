@@ -58,7 +58,7 @@ knows both. Most faults this model was made for were in such conversions.
 8. **A stream says "go on" in one way**, see below.
 9. **An error type that can grow is `#[non_exhaustive]`, and every one that ships, public or
    not, is `Send`, `Sync` and `'static`**, one with a parameter whenever that is. `Dispatch`,
-   `VerifierError`, `PublicKeyError` and `PssParamsError` are closed on purpose:
+   `VerifierError`, `PublicKeyError`, `PssParamsError` and `straumr_crypto::rng::DrawError` are closed on purpose:
    whoever matches them has to deal with every case. So is `straumr_proxy::Step`, since
    a caller that passes over a step gets no further. Settings and other enums that are no errors are not
    bound by this.
@@ -138,8 +138,19 @@ How long and how often a call is attempted is decided in one loop for every bloc
 says it is ready and is not, and what the error says. `TimedSocket`, the streams that a blocking server has handed over and
 `stream::Blocking`, which makes a blocking stream of one that is polled, such as that of a dialled WebSocket, only have the steps of it (`straumr_host::stream::transport::Attempts`), and so a timeout of their own
 is `WouldBlock` from each, for a read as for a write. An `exchange` has a loop of its own, since it learns its end and its clock only
-from what its steps find, and so does a blocking server within an exchange of HTTP, which looks at the stop and at its own times
-before each repetition. In an exchange of HTTP
+from what its steps find.
+
+Within an HTTP exchange the blocking server gets control back after each interrupted step.
+It checks the remaining budget before trying again, including any limit on the connection.
+A step can include a socket wait, so a signal that cuts a wait short counts just like one that
+cuts an attempt short. After a full turn of consecutive interruptions, `retry_in_steps` allows
+the same short pause as for `WouldBlock`, bounded by the step and the time left. This keeps
+a stream that always reports interruptions from spinning with timeouts off. The count never
+ends a healthy exchange or hands a deferral to a caller that cannot resume one.
+The idle read between requests checks for recall and expiry on each interruption without a
+count. HTTP/2 bounds the rounds per poll and wakes itself for another.
+
+In an exchange of HTTP
 the wait is below TLS, and a record that is not sent in time ends the connection. Once an
 application has taken a stream over, reads, writes and flushes are attempted at once and
 waited for on top of TLS, so such a call can end at any moment, and a later one sends the rest of
@@ -374,10 +385,12 @@ that it is about. The `purpose` of a `ClientConnection` says whose client dialle
 no request and no connector can change it, and it is given out together with the number. A login provider, a body's reader or a TLS factory can fail with the
 TLS error of another connection, which is why nothing searches for one.
 
-A connection cannot fail over its configuration. What is wrong with one is a `ConfigError`, of
-the constructor of the identity, the staple, the trust or the limit that is at fault by itself,
-of `build` for how the policy, the identity and the trust go together, and of whatever cannot
-work with the configuration it was given, such as the ureq connector. So roots that hold no
+A connection cannot fail over its configuration. The constructors of identities, trust and limits
+have their own errors. Installing a staple returns `StapleError`, checking an ALPN offer
+`AlpnError` and constructing the ureq connector `ConnectorError`. A server replacing its
+protocols checks each name (`InvalidAlpnName`). A client takes an already checked offer
+and checks the HTTP/2 baseline (`Http2Baseline`). The builder reports deferred input errors
+and combinations of policy, identity, trust and effective versions through `ConfigError`. So roots that hold no
 certificate are refused where they are handed over, and not by the first peer, whom that would
 blame. Whoever has settings and no roots yet can have the settings checked, and gets no
 configuration. What is left for
@@ -421,6 +434,12 @@ The asynchronous driver does blocking work on threads of its own. What goes wron
 could be started, or one ended without its result. The exception is a check that is refused for a limit, which stays a
 `VerifierUnavailable`, since to its caller that is one more verifier that could not check. An error of the wait
 itself, on the descriptor of the signer, is `SignerFailed`.
+
+`TlsWorkerFault::of` recognises a full crew by `SignerWaits` or a `VerifierLimit` that is the
+direct source of `VerifierUnavailable`. Every other `Worker` is a failure to get the result.
+`straumr_dial::TlsFault` gives the same judgement to the proxy and to the client. Both worker
+faults are local, whatever the peer. The peer still identifies the TLS stream in diagnostics.
+A timeout can carry the same evidence without changing its kind.
 
 What a peer did against TLS is `Error::Protocol`, and its `ProtocolFault` is the rule that it broke, with the
 message and the field where the rule holds for several. The alert goes by the rule, in one
@@ -639,6 +658,10 @@ system has that, a socket that is not connected any more is as good as shut. Tok
 A setting that cannot be used is an `InvalidSetting`, with one variant for each reason, whether
 it is found by a `validate`, before binding, when serving or in a driver of one connection. It is
 the direct payload of the `io::Error` there, and the cause is the application.
+The TLS acceptor distinguishes `AcceptorError::Setting` from `Config` and
+`ManualSigner`. Conversion to `io::Error` puts the inner error directly in
+the payload in all three cases. A failed replacement carries the same
+`AcceptorError` in `ReplaceError::Invalid`.
 
 What a handshake has settled is no setting. A driver speaks only what its own configuration let the
 handshake offer, so the two cannot disagree. What comes from outside is held to that where it comes in,

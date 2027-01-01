@@ -41,15 +41,18 @@
 //! back to the caller alongside the recovered plaintext.
 
 use super::prf;
+use super::record_key::{Frame, NonceScheme, Reads, RecordKey, Unbound, Writes};
 use super::schedule::HashAlg;
-use crate::tls::codec::{RECORD_HEADER_LEN, Randoms, RecordHeader, encode_header};
+#[cfg(test)]
+use crate::tls::codec::RECORD_HEADER_LEN;
+use crate::tls::codec::{Randoms, RecordHeader, encode_header};
 use crate::tls::error::{Error, InternalFault};
 use crate::tls::fault::RecordRule;
-use crate::tls::limits::{MAX_READ_KEY_RECORDS, write_key_records};
+use crate::tls::limits::write_key_records;
 use crate::version::{ContentType, ProtocolVersion};
 use alloc::vec::Vec;
 use straumr_crypto::cipher::AeadAlgorithm;
-use straumr_crypto::cipher::{Aead, AeadKey, AeadLengthError, AeadTag, Nonce96};
+use straumr_crypto::cipher::{Aead, AeadKey, AeadLengthError, AeadTag, Nonce96, SealNonce};
 
 #[derive(Clone, Copy)]
 enum NonceLayout {
@@ -93,15 +96,6 @@ impl NonceLayout {
     }
 }
 
-/// How a suite turns the record sequence number into the 12-byte AEAD nonce.
-enum NonceScheme {
-    /// RFC 5288: `salt(4) || explicit_nonce(8)`, the explicit nonce on the
-    /// wire ahead of the ciphertext.
-    Explicit { salt: [u8; 4] },
-    /// RFC 7905: `write_iv(12) XOR (0x00^4 || seq(8))`, nothing on the wire.
-    Xor { iv: [u8; Nonce96::LEN] },
-}
-
 /// One direction's TLS 1.2 record protection: an AEAD keyed from the
 /// `key_block` slice for this direction, that direction's write IV, and a
 /// monotonic 64-bit record sequence counter.
@@ -109,20 +103,9 @@ enum NonceScheme {
 /// The same struct serves both the client→server and server→client directions;
 /// [`RecordCrypter12::derive_pair`] builds the two instances from the
 /// handshake's master secret and randoms.
-pub(crate) struct RecordCrypter12 {
-    aead: Aead,
-    /// Per-key record cap for the negotiated AEAD
-    /// ([`crate::tls::limits::write_records_per_key`], shared with TLS 1.3).
-    /// TLS 1.2 has no `KeyUpdate`, so a connection that reaches it must be
-    /// torn down rather than rekeyed.
-    max_records: u64,
-    /// The suite's nonce construction and the write IV it draws on.
-    nonce: NonceScheme,
-    /// Record sequence number, monotonically incremented per record. In TLS
-    /// 1.2 the seq_num is implicit (not on the wire) but appears in the AAD
-    /// and - as the explicit nonce for GCM, XORed into the write IV for
-    /// ChaCha20 - in the nonce.
-    seq: super::RecordNumber,
+pub(crate) struct RecordCrypter12<D = Unbound> {
+    key: RecordKey,
+    direction: core::marker::PhantomData<D>,
 }
 
 pub(crate) struct Pair12 {
@@ -138,15 +121,17 @@ pub(crate) enum Slot {
 
 impl RecordCrypter12 {
     fn bound(key: AeadKey, nonce: NonceScheme) -> Self {
-        let alg = key.algorithm();
-        let aead = Aead::new(&key);
-        // The cipher holds its own schedule; wipe the raw key now.
-        drop(key);
+        Self {
+            key: RecordKey::new(key, nonce),
+            direction: core::marker::PhantomData,
+        }
+    }
+
+    /// Bind a key from the key block once the connection role is known.
+    pub(crate) fn into_direction<D>(self) -> RecordCrypter12<D> {
         RecordCrypter12 {
-            aead,
-            max_records: crate::tls::limits::write_records_per_key(alg).max(),
-            nonce,
-            seq: super::RecordNumber(0),
+            key: self.key,
+            direction: core::marker::PhantomData,
         }
     }
 
@@ -191,49 +176,18 @@ impl RecordCrypter12 {
             server: server.into(),
         }
     }
+}
 
-    /// The bytes of explicit nonce at the front of each record fragment for
-    /// this suite (8 for GCM, 0 for ChaCha20-Poly1305).
-    fn explicit_len(&self) -> usize {
-        match self.nonce {
-            NonceScheme::Explicit { .. } => 8,
-            NonceScheme::Xor { .. } => 0,
-        }
-    }
-
+impl<D> RecordCrypter12<D> {
     /// Bytes added to the plaintext inside each TLSCiphertext fragment.
     pub(crate) fn expansion(&self) -> usize {
-        self.explicit_len() + AeadTag::LEN
-    }
-
-    /// Builds the 12-byte AEAD nonce for the record numbered `seq` (the
-    /// 64-bit TLS sequence number).
-    ///
-    /// For GCM `explicit` is the 8-byte explicit nonce - the record's own on
-    /// the read side, `seq` on the write side - and the nonce is `salt ||
-    /// explicit`. For ChaCha20-Poly1305 `explicit` is ignored and the nonce
-    /// is `write_iv XOR (0^4 || seq)` (RFC 7905 §2).
-    fn aead_nonce(&self, seq: super::RecordNumber, explicit: &[u8]) -> Nonce96 {
-        let mut nonce = [0u8; Nonce96::LEN];
-        match &self.nonce {
-            NonceScheme::Explicit { salt } => {
-                nonce[..4].copy_from_slice(salt);
-                nonce[4..].copy_from_slice(explicit);
-            }
-            NonceScheme::Xor { iv } => {
-                nonce.copy_from_slice(iv);
-                for (n, s) in nonce[4..].iter_mut().zip(seq.0.to_be_bytes()) {
-                    *n ^= s;
-                }
-            }
-        }
-        Nonce96(nonce)
+        self.key.explicit_len() + AeadTag::LEN
     }
 
     /// Reserve space for an entire application write before the first
     /// fragment is emitted. A failed write cannot queue a partial prefix.
     pub(crate) fn check_application_capacity(&self, count: usize) -> Result<(), Error> {
-        write_key_records(self.ordinary_limit()).check_add(self.seq.0, count as u64)
+        write_key_records(self.ordinary_limit()).check_add(self.key.seq().0, count as u64)
     }
 
     /// The sequence numbers ordinary records may use: everything below the
@@ -243,17 +197,17 @@ impl RecordCrypter12 {
     /// (ChaCha20-Poly1305) the cap is the sequence wrap guard and nothing is
     /// held back.
     fn ordinary_limit(&self) -> u64 {
-        if self.max_records == u64::MAX {
+        if self.key.limit() == u64::MAX {
             u64::MAX
         } else {
-            self.max_records - 1
+            self.key.limit() - 1
         }
     }
 
     fn check_write(&self, slot: Slot) -> Result<(), Error> {
         // The reserved last slot below the GCM cap takes a terminal alert
         // (close_notify or a fatal alert) and nothing else.
-        if self.seq.0 < self.max_records && slot == Slot::Closing {
+        if self.key.seq().0 < self.key.limit() && slot == Slot::Closing {
             return Ok(());
         }
         self.check_application_capacity(1)
@@ -261,7 +215,7 @@ impl RecordCrypter12 {
 
     fn check_read(&self, header: &RecordHeader) -> Result<(), Error> {
         // The local write policy does not specify the peer's send limit.
-        MAX_READ_KEY_RECORDS.check_next(self.seq.0)?;
+        self.key.check_read()?;
         if header[1..3] != ProtocolVersion::TLSv1_2.as_u16().to_be_bytes() {
             return Err(RecordRule::Version.into());
         }
@@ -278,41 +232,16 @@ impl RecordCrypter12 {
         aad
     }
 
-    /// Appends a sealed fragment to `out`: the explicit nonce (GCM only),
-    /// then the payload, encrypted where it lands, then the tag. One copy
-    /// of the payload, into its final place.
-    fn seal_into(
-        &self,
-        seq: super::RecordNumber,
-        aad: &[u8],
-        payload: &[u8],
-        out: &mut Vec<u8>,
-        seal: impl FnOnce(&Aead, Nonce96, &[u8], &mut [u8]) -> Result<AeadTag, AeadLengthError>,
-    ) -> Result<(), Error> {
-        let explicit = seq.0.to_be_bytes();
-        let explicit = &explicit[..self.explicit_len()];
-        let nonce = self.aead_nonce(seq, explicit);
-        out.reserve(explicit.len() + payload.len() + AeadTag::LEN);
-        out.extend_from_slice(explicit);
-        let start = out.len();
-        out.extend_from_slice(payload);
-        let sealed = seal(&self.aead, nonce, aad, &mut out[start..]);
-        let tag = sealed.map_err(|cause| Error::Internal(InternalFault::RecordSeal(cause)))?;
-        out.extend_from_slice(&tag.0);
-        Ok(())
-    }
-
     /// Opens in place: on success the plaintext occupies
     /// `fragment[r]` for the returned range `r` (the explicit nonce and the
     /// tag stay around it), so a record is decrypted where it was read
     /// rather than copied out first.
     fn open_in_place<A: AsRef<[u8]>>(
-        &self,
-        seq: super::RecordNumber,
+        &mut self,
         fragment: &mut [u8],
         aad_for: impl FnOnce(u16) -> A,
     ) -> Result<core::ops::Range<usize>, Error> {
-        let explicit_len = self.explicit_len();
+        let explicit_len = self.key.explicit_len();
         let (explicit, body) = fragment
             .split_at_mut_checked(explicit_len)
             .ok_or(RecordRule::ShortProtected)?;
@@ -324,14 +253,8 @@ impl RecordCrypter12 {
             Ok(len) if plaintext_len <= crate::tls::codec::MAX_PLAINTEXT_FRAGMENT => aad_for(len),
             _ => return Err(RecordRule::PlaintextLength.into()),
         };
-        let nonce = self.aead_nonce(seq, explicit);
-        if self
-            .aead
-            .open(nonce, aad.as_ref(), body, &AeadTag(*tag))
-            .is_err()
-        {
-            return Err(Error::BadRecordMac);
-        }
+        self.key
+            .open(explicit, aad.as_ref(), body, &AeadTag(*tag))?;
         Ok(explicit_len..explicit_len + plaintext_len)
     }
 
@@ -341,7 +264,7 @@ impl RecordCrypter12 {
     /// payload is copied once, into the output buffer, instead of into a
     /// fragment and then into the record.
     ///
-    /// `seal` is [`Aead::seal`]. That fails for no length that TLS allows, so what follows a
+    /// `seal` is [`Aead::seal_with_nonce`]. That fails for no length that TLS allows, so what follows a
     /// failure is tested with another.
     pub(crate) fn encrypt_with(
         &mut self,
@@ -349,29 +272,27 @@ impl RecordCrypter12 {
         payload: &[u8],
         slot: Slot,
         out: &mut Vec<u8>,
-        seal: impl FnOnce(&Aead, Nonce96, &[u8], &mut [u8]) -> Result<AeadTag, AeadLengthError>,
-    ) -> Result<(), Error> {
-        const TOO_LONG: Error = Error::Internal(InternalFault::RecordLength);
-        if payload.len() > crate::tls::codec::MAX_PLAINTEXT_FRAGMENT {
-            return Err(TOO_LONG);
-        }
+        seal: impl FnOnce(&Aead, SealNonce, &[u8], &mut [u8]) -> Result<AeadTag, AeadLengthError>,
+    ) -> Result<(), Error>
+    where
+        D: Writes,
+    {
+        let len = RecordKey::plaintext_len(payload)?;
         self.check_write(slot)?;
-        let aad = Self::aad(
-            self.seq,
-            content_type,
-            u16::try_from(payload.len()).map_err(|_| TOO_LONG)?,
-        );
-        let fragment_len = self.expansion() + payload.len();
-        let wire_len = u16::try_from(fragment_len).map_err(|_| TOO_LONG)?;
-        out.reserve(RECORD_HEADER_LEN + fragment_len);
+        let aad = Self::aad(self.key.seq(), content_type, len);
+        let wire_len = u16::try_from(self.expansion() + payload.len())
+            .map_err(|_| Error::Internal(InternalFault::RecordLength))?;
         let header = encode_header(content_type, ProtocolVersion::TLSv1_2, wire_len);
-        let start = out.len();
-        out.extend_from_slice(&header);
-        // Never leave the plaintext in what goes to the peer.
-        self.seal_into(self.seq, &aad, payload, out, seal)
-            .inspect_err(|_| out.truncate(start))?;
-        self.seq.0 += 1;
-        Ok(())
+        self.key.seal(
+            &Frame {
+                header,
+                aad: &aad,
+                payload,
+                inner_type: None,
+            },
+            out,
+            seal,
+        )
     }
 
     /// Decrypts one record's fragment in place. `record_header` is the 5-byte
@@ -383,25 +304,15 @@ impl RecordCrypter12 {
         &mut self,
         record_header: &RecordHeader,
         fragment: &mut [u8],
-    ) -> Result<(ContentType, core::ops::Range<usize>), Error> {
+    ) -> Result<(ContentType, core::ops::Range<usize>), Error>
+    where
+        D: Reads,
+    {
         let content_type = ContentType::from_u8(record_header[0]);
         self.check_read(record_header)?;
-        let seq = self.seq;
-        let r = self.open_in_place(seq, fragment, |len| Self::aad(seq, content_type, len))?;
-        self.seq.0 += 1;
+        let seq = self.key.seq();
+        let r = self.open_in_place(fragment, |len| Self::aad(seq, content_type, len))?;
         Ok((content_type, r))
-    }
-}
-
-impl Drop for RecordCrypter12 {
-    /// Wipes the write IV on teardown: the ChaCha20 IV is 12 bytes of key
-    /// material, and even the GCM salt is a `key_block` secret. The AEAD's
-    /// expanded key schedule is owned by `straumr_crypto::cipher` and wiped there.
-    fn drop(&mut self) {
-        match &mut self.nonce {
-            NonceScheme::Explicit { salt } => straumr_base::wipe::Zeroize::zeroize(salt),
-            NonceScheme::Xor { iv } => straumr_base::wipe::Zeroize::zeroize(iv),
-        }
     }
 }
 
@@ -409,31 +320,36 @@ impl Drop for RecordCrypter12 {
 /// that many records before it.
 #[cfg(test)]
 impl RecordCrypter12 {
-    pub(crate) fn encrypt_into(
-        &mut self,
-        content_type: ContentType,
-        payload: &[u8],
-        slot: Slot,
-        out: &mut Vec<u8>,
-    ) -> Result<(), Error> {
-        self.encrypt_with(content_type, payload, slot, out, Aead::seal)
-    }
-
     /// The write IV must match the key's algorithm (4 bytes for GCM or 12 for
     /// ChaCha20-Poly1305).
     pub(crate) fn new(key: AeadKey, write_iv: &[u8]) -> Self {
         let nonce = NonceLayout::of(key.algorithm()).bind(write_iv);
         Self::bound(key, nonce)
     }
+}
+#[cfg(test)]
+impl<D> RecordCrypter12<D> {
+    pub(crate) fn encrypt_into(
+        &mut self,
+        content_type: ContentType,
+        payload: &[u8],
+        slot: Slot,
+        out: &mut Vec<u8>,
+    ) -> Result<(), Error>
+    where
+        D: Writes,
+    {
+        self.encrypt_with(content_type, payload, slot, out, Aead::seal_with_nonce)
+    }
 
     /// The next record's `seq_num`.
     pub(crate) fn seq(&self) -> super::RecordNumber {
-        self.seq
+        self.key.seq()
     }
 
     /// A counter that went back would repeat a nonce.
     pub(crate) fn set_seq_for_test(&mut self, seq: u64) {
-        self.seq = super::RecordNumber(seq);
+        self.key.set_seq(seq);
     }
 
     /// The fragment without the header of its record.
@@ -441,7 +357,10 @@ impl RecordCrypter12 {
         &mut self,
         content_type: ContentType,
         payload: &[u8],
-    ) -> Result<Vec<u8>, Error> {
+    ) -> Result<Vec<u8>, Error>
+    where
+        D: Writes,
+    {
         let mut record = Vec::new();
         self.encrypt_into(content_type, payload, Slot::Ordinary, &mut record)?;
         Ok(record.split_off(RECORD_HEADER_LEN))
@@ -451,7 +370,10 @@ impl RecordCrypter12 {
         &mut self,
         record_header: &RecordHeader,
         fragment: &[u8],
-    ) -> Result<(ContentType, Vec<u8>), Error> {
+    ) -> Result<(ContentType, Vec<u8>), Error>
+    where
+        D: Reads,
+    {
         let mut buf = fragment.to_vec();
         let (ct, range) = self.decrypt_in_place(record_header, &mut buf)?;
         Ok((ct, buf[range].to_vec()))
@@ -461,8 +383,12 @@ impl RecordCrypter12 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tls::crypto::{Opener, Sealer};
 
-    fn closing_alert(crypter: &mut RecordCrypter12, payload: &[u8]) -> Result<Vec<u8>, Error> {
+    fn closing_alert(
+        crypter: &mut RecordCrypter12<Sealer>,
+        payload: &[u8],
+    ) -> Result<Vec<u8>, Error> {
         let mut record = Vec::new();
         crypter.encrypt_into(ContentType::Alert, payload, Slot::Closing, &mut record)?;
         Ok(record.split_off(RECORD_HEADER_LEN))
@@ -475,10 +401,14 @@ mod tests {
         alg.import_key(bytes).unwrap()
     }
 
-    fn pair(alg: AeadAlgorithm, key: &[u8], iv: &[u8]) -> (RecordCrypter12, RecordCrypter12) {
+    fn pair(
+        alg: AeadAlgorithm,
+        key: &[u8],
+        iv: &[u8],
+    ) -> (RecordCrypter12<Sealer>, RecordCrypter12<Opener>) {
         (
-            RecordCrypter12::new(test_key(alg, key), iv),
-            RecordCrypter12::new(test_key(alg, key), iv),
+            RecordCrypter12::new(test_key(alg, key), iv).into_direction::<Sealer>(),
+            RecordCrypter12::new(test_key(alg, key), iv).into_direction::<Opener>(),
         )
     }
 
@@ -509,7 +439,11 @@ mod tests {
             let (mut enc, mut dec) = pair(alg, &key, &iv_for(alg));
 
             let wire = enc.encrypt(ContentType::ApplicationData, &payload).unwrap();
-            assert_eq!(wire.len(), enc.explicit_len() + payload.len() + 16);
+            let overhead = match alg {
+                AeadAlgorithm::Aes128Gcm | AeadAlgorithm::Aes256Gcm => 24,
+                AeadAlgorithm::ChaCha20Poly1305 => 16,
+            };
+            assert_eq!(wire.len(), payload.len() + overhead);
 
             let (ct, plain) = dec
                 .decrypt(&header(ContentType::ApplicationData, &wire), &wire)
@@ -581,7 +515,8 @@ mod tests {
     fn explicit_nonce_matches_seq_counter() {
         let payload = alloc::vec![0u8; 4];
         let key = [0u8; 16];
-        let mut enc = RecordCrypter12::new(test_key(AeadAlgorithm::Aes128Gcm, &key), &[0; 4]);
+        let mut enc = RecordCrypter12::new(test_key(AeadAlgorithm::Aes128Gcm, &key), &[0; 4])
+            .into_direction::<Sealer>();
 
         // Emit a few records and check each explicit nonce.
         for expected_seq in 0u64..5 {
@@ -608,7 +543,8 @@ mod tests {
         let aead = Aead::new(&test_key(AeadAlgorithm::ChaCha20Poly1305, &key));
 
         // TLS: records 0, 1, 2 under one crypter.
-        let mut enc = RecordCrypter12::new(test_key(AeadAlgorithm::ChaCha20Poly1305, &key), &iv);
+        let mut enc = RecordCrypter12::new(test_key(AeadAlgorithm::ChaCha20Poly1305, &key), &iv)
+            .into_direction::<Sealer>();
         for seq in 0u64..3 {
             let wire = enc.encrypt(ContentType::ApplicationData, payload).unwrap();
             assert_eq!(wire.len(), payload.len() + 16, "no explicit nonce");
@@ -617,13 +553,15 @@ mod tests {
             for (n, s) in nonce[4..].iter_mut().zip(seq.to_be_bytes()) {
                 *n ^= s;
             }
-            let aad = RecordCrypter12::aad(
+            let aad = RecordCrypter12::<Unbound>::aad(
                 crate::tls::crypto::RecordNumber(seq),
                 ContentType::ApplicationData,
                 u16::try_from(payload.len()).unwrap(),
             );
             let mut expect = payload.to_vec();
-            let tag = aead.seal(Nonce96(nonce), &aad, &mut expect).unwrap();
+            let tag = aead
+                .seal_with_nonce(SealNonce(nonce), &aad, &mut expect)
+                .unwrap();
             expect.extend_from_slice(&tag.0);
             assert_eq!(wire, expect, "record {seq}");
         }
@@ -647,10 +585,7 @@ mod tests {
             "e8e28391119fef9c3476f3d04aaa22f0dba4b71040a9349161b4e8da0c6595b2\
              2d532f486fafcc8e8628b6db7b77fc1b",
         );
-        let Pair12 {
-            mut client,
-            mut server,
-        } = RecordCrypter12::derive_pair(
+        let Pair12 { client, server } = RecordCrypter12::derive_pair(
             HashAlg::Sha256,
             AeadAlgorithm::ChaCha20Poly1305,
             &crate::tls::crypto::MasterSecret::from(master),
@@ -659,6 +594,8 @@ mod tests {
                 client: &crate::tls::codec::ClientRandom(client_random),
             },
         );
+        let mut client = client.into_direction::<Opener>();
+        let mut server = server.into_direction::<Opener>();
         // Client → server: Finished, then close_notify - under the client
         // write keys, which are the server's read side.
         let records = [
@@ -697,10 +634,7 @@ mod tests {
 
         // And the same keys seal what OpenSSL sent, byte for byte: the
         // construction is deterministic in the sequence number.
-        let Pair12 {
-            mut client,
-            mut server,
-        } = RecordCrypter12::derive_pair(
+        let Pair12 { client, server } = RecordCrypter12::derive_pair(
             HashAlg::Sha256,
             AeadAlgorithm::ChaCha20Poly1305,
             &crate::tls::crypto::MasterSecret::from(master),
@@ -709,6 +643,8 @@ mod tests {
                 client: &crate::tls::codec::ClientRandom(client_random),
             },
         );
+        let mut client = client.into_direction::<Sealer>();
+        let mut server = server.into_direction::<Sealer>();
         assert_eq!(
             client
                 .encrypt(
@@ -769,15 +705,16 @@ mod tests {
             let (c_key, s_key) = (&kb[..key_len], &kb[key_len..2 * key_len]);
             let (c_iv, s_iv) = kb[2 * key_len..].split_at(iv_len);
             // One by-hand instance per direction to write, one to read.
-            let mut by_hand_client = RecordCrypter12::new(test_key(alg, c_key), c_iv);
-            let mut by_hand_server = RecordCrypter12::new(test_key(alg, s_key), s_iv);
-            let mut reads_client = RecordCrypter12::new(test_key(alg, c_key), c_iv);
-            let mut reads_server = RecordCrypter12::new(test_key(alg, s_key), s_iv);
+            let mut by_hand_client =
+                RecordCrypter12::new(test_key(alg, c_key), c_iv).into_direction::<Sealer>();
+            let mut by_hand_server =
+                RecordCrypter12::new(test_key(alg, s_key), s_iv).into_direction::<Sealer>();
+            let mut reads_client =
+                RecordCrypter12::new(test_key(alg, c_key), c_iv).into_direction::<Opener>();
+            let mut reads_server =
+                RecordCrypter12::new(test_key(alg, s_key), s_iv).into_direction::<Opener>();
 
-            let Pair12 {
-                mut client,
-                mut server,
-            } = RecordCrypter12::derive_pair(
+            let Pair12 { client, server } = RecordCrypter12::derive_pair(
                 hash,
                 alg,
                 &crate::tls::crypto::MasterSecret::from(master),
@@ -786,6 +723,8 @@ mod tests {
                     client: &crate::tls::codec::ClientRandom(cr),
                 },
             );
+            let mut client = client.into_direction::<Sealer>();
+            let mut server = server.into_direction::<Sealer>();
             let payload = b"layout";
             let a = client
                 .encrypt(ContentType::ApplicationData, payload)
@@ -834,7 +773,8 @@ mod tests {
         );
         let key = [0x11u8; 32];
 
-        let mut gcm = RecordCrypter12::new(test_key(AeadAlgorithm::Aes256Gcm, &key), &[0; 4]);
+        let mut gcm = RecordCrypter12::new(test_key(AeadAlgorithm::Aes256Gcm, &key), &[0; 4])
+            .into_direction::<Sealer>();
         gcm.set_seq_for_test(MAX_RECORDS_GCM - 2);
         assert!(gcm.encrypt(ContentType::ApplicationData, &[0u8; 8]).is_ok());
         assert!(matches!(
@@ -852,7 +792,8 @@ mod tests {
         ));
         // The alert is read in its slot.
         let mut gcm_reader =
-            RecordCrypter12::new(test_key(AeadAlgorithm::Aes256Gcm, &key), &[0; 4]);
+            RecordCrypter12::new(test_key(AeadAlgorithm::Aes256Gcm, &key), &[0; 4])
+                .into_direction::<Opener>();
         gcm_reader.set_seq_for_test(MAX_RECORDS_GCM - 1);
         assert!(
             gcm_reader
@@ -863,7 +804,8 @@ mod tests {
         // ChaCha20-Poly1305 has no such limit: the old shared 2^23 cap does
         // not apply to it.
         let mut chacha =
-            RecordCrypter12::new(test_key(AeadAlgorithm::ChaCha20Poly1305, &key), &[0; 12]);
+            RecordCrypter12::new(test_key(AeadAlgorithm::ChaCha20Poly1305, &key), &[0; 12])
+                .into_direction::<Sealer>();
         chacha.set_seq_for_test((1 << 23) + 1);
         assert!(
             chacha
@@ -899,16 +841,19 @@ mod tests {
         // A peer can use a different send policy. Its record still has to
         // authenticate at exactly the expected sequence and record version.
         let seq = MAX_RECORDS_GCM + 1;
-        let mut data = Vec::new();
-        writer
-            .seal_into(
-                crate::tls::crypto::RecordNumber(seq),
-                &RecordCrypter12::aad(crate::tls::crypto::RecordNumber(seq), ct, 1),
-                b"x",
-                &mut data,
-                Aead::seal,
+        // In particular, the explicit nonce need not equal the sequence.
+        let mut data = [9; 8].to_vec();
+        data.push(b'x');
+        let mut nonce = [0; 12];
+        nonce[4..].copy_from_slice(&data[..8]);
+        let tag = test_key(AeadAlgorithm::Aes128Gcm, &[1; 16])
+            .seal_once(
+                SealNonce(nonce),
+                &RecordCrypter12::<Unbound>::aad(super::super::RecordNumber(seq), ct, 1),
+                &mut data[8..],
             )
             .unwrap();
+        data.extend_from_slice(&tag.0);
         reader.set_seq_for_test(seq);
         let mut wrong = header(ct, &data);
         wrong[2] = 1;
@@ -966,10 +911,10 @@ mod tests {
         assert_eq!(reader.decrypt(&header(ct, &[]), &[]), Err(READ_FULL));
     }
 
-    /// Unlike in TLS 1.3 the sequence number is not used then. What was queued before stays,
+    /// A seal attempt consumes its number. What was queued before stays,
     /// and nothing of the plaintext does.
     #[test]
-    fn a_failed_seal_leaves_no_trace() {
+    fn a_failed_seal_spends_only_its_number() {
         let fails = |_: &Aead, _, _: &[u8], _: &mut [u8]| Err(AeadLengthError::Payload(0));
         for (alg, key, iv) in [
             (AeadAlgorithm::Aes128Gcm, &[7; 16][..], &[0; 4][..]),
@@ -990,7 +935,7 @@ mod tests {
                     AeadLengthError::Payload(0)
                 )))
             );
-            assert_eq!((writer.seq().0, &out[..]), (7, &[1, 2, 3][..]));
+            assert_eq!((writer.seq().0, &out[..]), (8, &[1, 2, 3][..]));
         }
     }
 
@@ -999,14 +944,16 @@ mod tests {
     #[test]
     fn short_fragment_rejected() {
         let key = [0u8; 32];
-        let mut gcm = RecordCrypter12::new(test_key(AeadAlgorithm::Aes256Gcm, &key), &[0; 4]);
+        let mut gcm = RecordCrypter12::new(test_key(AeadAlgorithm::Aes256Gcm, &key), &[0; 4])
+            .into_direction::<Opener>();
         let short = [0u8; 23];
         assert_eq!(
             gcm.decrypt(&header(ContentType::ApplicationData, &short), &short),
             Err(RecordRule::ShortProtected.into())
         );
         let mut chacha =
-            RecordCrypter12::new(test_key(AeadAlgorithm::ChaCha20Poly1305, &key), &[0; 12]);
+            RecordCrypter12::new(test_key(AeadAlgorithm::ChaCha20Poly1305, &key), &[0; 12])
+                .into_direction::<Opener>();
         let short = [0u8; 15];
         assert_eq!(
             chacha.decrypt(&header(ContentType::ApplicationData, &short), &short),

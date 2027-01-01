@@ -98,6 +98,8 @@ fn check<'a>(server: &Server<'_>, extras: &'a [Extra]) -> Result<PlatformPath<'a
         dwHighDateTime: time.high(),
     };
     let mut name = decide::wide(&server.name().to_string())?;
+    // This store includes peer intermediates and per-connection OCSP properties.
+    // Reuse would need a separate store containing only the extra roots.
     let store = Store::new()?;
     let leaf = store.add(&chain[0])?.ok_or_else(|| {
         CertificateError::new(CertificateReason::Malformed(None)).at(crate::ChainIndex(0))

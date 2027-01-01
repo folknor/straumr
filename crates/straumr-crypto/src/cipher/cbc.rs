@@ -6,14 +6,51 @@
 //! A (key, IV) pair must never be reused, and the IV must be unpredictable.
 
 mod pkcs7;
-pub(crate) use pkcs7::pkcs7_unpad;
+pub(super) use pkcs7::pkcs7_unpad;
 
-use super::{InvalidLength, aes::AesKey};
+use super::aes::{AesKey, InvalidLength};
 use straumr_base::wipe::Zeroize;
+
+use alloc::vec::Vec;
+use straumr_base::wipe::Zeroizing;
+
+pub(crate) const CBC_BLOCK_LEN: usize = Cbc::BLOCK_LEN;
+
+pub(crate) fn valid_cbc_ciphertext_len(len: usize) -> bool {
+    len != 0 && len.is_multiple_of(CBC_BLOCK_LEN)
+}
+
+/// Reserve once before copying any plaintext. Growing a secret Vec could
+/// release the old allocation without wiping it.
+pub(crate) fn cbc_pad_encrypt(
+    key: impl Into<AesKey>,
+    iv: &[u8; CBC_BLOCK_LEN],
+    msg: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, alloc::collections::TryReserveError> {
+    let pad = CBC_BLOCK_LEN - msg.len() % CBC_BLOCK_LEN;
+    let mut buf = Zeroizing::new(Vec::new());
+    // A byte slice is at most isize::MAX bytes long.
+    buf.try_reserve_exact(msg.len() + pad)?;
+    buf.extend_from_slice(msg);
+    Cbc::new(key, iv).finish_padded(&mut buf, pad);
+    Ok(buf)
+}
+
+pub(crate) fn cbc_decrypt_unpad(
+    key: impl Into<AesKey>,
+    iv: &[u8; CBC_BLOCK_LEN],
+    mut buf: Zeroizing<Vec<u8>>,
+) -> Option<Zeroizing<Vec<u8>>> {
+    Cbc::new(key, iv).decrypt(&mut buf).ok()?;
+    let len = pkcs7_unpad(&buf)?;
+    buf[len..].zeroize();
+    buf.truncate(len);
+    Some(buf)
+}
 
 /// AES-CBC with a running chaining value.
 #[derive(Clone)]
-pub struct Cbc {
+pub(super) struct Cbc {
     cipher: AesKey,
     /// Chaining value: the previous ciphertext block (IV initially).
     chain: [u8; Cbc::BLOCK_LEN],
@@ -30,6 +67,12 @@ impl Cbc {
             cipher: cipher.into(),
             chain: *iv,
         }
+    }
+
+    fn finish_padded(&mut self, buf: &mut Vec<u8>, pad: usize) {
+        let value = u8::try_from(pad).expect("at most one AES block");
+        buf.extend(core::iter::repeat_n(value, pad));
+        self.encrypt(buf).expect("PKCS#7 pads to whole blocks");
     }
 
     /// Encrypts `data` in place. May be called repeatedly to continue the

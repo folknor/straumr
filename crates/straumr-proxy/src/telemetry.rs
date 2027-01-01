@@ -254,18 +254,22 @@ straumr_diagnostics::events! {Event {
     ProxyWpadHostUnknown => Meta::new(Debug, None),
 }}
 
-#[test]
-fn a_lookup_that_failed_here_warns() {
-    use ProxyLookupFailure as Cause;
-    for (cause, level) in [
-        (Cause::Capacity, Warn),
-        (Cause::Host, Warn),
-        (Cause::Internal, Error),
-        (Cause::PacFetch, Debug),
-        (Cause::SettingsRead, Debug),
-    ] {
-        let connection = None;
-        let event = Event::ProxyLookupFailed { connection, cause };
-        assert_eq!(straumr_diagnostics::Event::new(event).level(), level);
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_lookup_that_failed_here_warns() {
+        use ProxyLookupFailure as Cause;
+        for (cause, level) in [
+            (Cause::Capacity, Warn),
+            (Cause::Host, Warn),
+            (Cause::Internal, Error),
+            (Cause::PacFetch, Debug),
+            (Cause::SettingsRead, Debug),
+        ] {
+            let connection = None;
+            let event = Event::ProxyLookupFailed { connection, cause };
+            assert_eq!(straumr_diagnostics::Event::new(event).level(), level);
+        }
     }
 }

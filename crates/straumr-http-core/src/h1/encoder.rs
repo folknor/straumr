@@ -13,34 +13,24 @@ pub struct BodyToken(u64);
 #[cfg(not(target_has_atomic = "64"))]
 compile_error!("HTTP body identities require 64-bit atomic operations");
 
-struct BodyIdentities(std::sync::atomic::AtomicU64);
-
-impl BodyIdentities {
-    fn next(&self) -> Option<BodyToken> {
-        use std::sync::atomic::Ordering::Relaxed;
-        self.0
-            .try_update(Relaxed, Relaxed, |id| id.checked_add(1))
-            .ok()
-            .map(BodyToken)
-    }
-}
+use straumr_base::ids::Numbers;
 
 impl BodyToken {
     pub(crate) fn issue() -> Self {
         // Plans can be abandoned, and a connection can be reset or replaced.
         // No identity is ever recycled, even on exhaustion.
-        static IDS: BodyIdentities = BodyIdentities(std::sync::atomic::AtomicU64::new(0));
-        IDS.next().expect("HTTP body identity space exhausted")
+        static IDS: Numbers = Numbers::new();
+        Self(IDS.issue("HTTP body identity space exhausted").get())
     }
 }
 
 #[test]
 fn abandoned_body_identities_do_not_wrap() {
-    let ids = BodyIdentities(std::sync::atomic::AtomicU64::new(u64::MAX - 2));
-    let abandoned = ids.next().unwrap();
-    assert_ne!(abandoned, ids.next().unwrap());
-    assert_eq!(ids.next(), None);
-    assert_eq!(ids.next(), None);
+    let ids = Numbers::after(u64::MAX - 2);
+    let abandoned = ids.try_issue().unwrap();
+    assert_ne!(abandoned, ids.try_issue().unwrap());
+    assert_eq!(ids.try_issue(), None);
+    assert_eq!(ids.try_issue(), None);
 }
 
 /// How an outgoing body is written.
@@ -50,9 +40,38 @@ pub(crate) enum Encoder {
     Chunked,
     /// HTTP/1.0 peer and unknown length: raw bytes, end by closing.
     CloseDelimited,
-    /// A client request with no body to send: bytes are dropped. (A server
-    /// answer without content never streams: it completes at its head.)
-    Discard,
+}
+
+/// The immutable declaration on this hop. Absence is distinct from an
+/// explicit zero length. Only an open stream needs a running counter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StreamFraming {
+    Length(u64),
+    Chunked,
+    UntilClose,
+}
+
+impl StreamFraming {
+    pub(super) fn resolve(
+        announced: crate::message::Announced,
+        version: super::Version,
+    ) -> Option<Self> {
+        use crate::message::Announced;
+        match announced {
+            Announced::Length(n) => Some(Self::Length(n)),
+            Announced::Unmeasured if version == super::Version::Http10 => Some(Self::UntilClose),
+            Announced::Unmeasured => Some(Self::Chunked),
+            Announced::Nothing => None,
+        }
+    }
+
+    pub(super) fn start(self) -> Encoder {
+        match self {
+            Self::Length(n) => Encoder::Length(BodyLength::new(n)),
+            Self::Chunked => Encoder::Chunked,
+            Self::UntilClose => Encoder::CloseDelimited,
+        }
+    }
 }
 
 impl Encoder {
@@ -76,7 +95,6 @@ impl Encoder {
                 }
             }
             Self::CloseDelimited => out.put(data),
-            Self::Discard => {}
         }
         Ok(())
     }
@@ -92,7 +110,6 @@ impl Encoder {
             Self::CloseDelimited => check_trailers(trailers),
             _ if !trailers.is_empty() => Err(UsageError::TrailerNotAllowed),
             Self::Length(length) => length.finish(),
-            Self::Discard => Ok(()),
         }
     }
 }

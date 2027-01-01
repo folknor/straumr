@@ -1,6 +1,6 @@
 //! WinHTTP finds and fetches PAC scripts and runs them, so no engine is needed here.
 #![allow(unsafe_code)]
-use super::{Setup, native::on_a_thread};
+use super::{Setup, native::on_a_thread, windows_verdict::failed};
 use crate::error::{LookupError as Error, LookupResult as Result};
 use crate::locks::WinHttpLock;
 use crate::network_change::PerNetwork;
@@ -148,17 +148,6 @@ struct Session {
 unsafe impl Send for Session {}
 // SAFETY: as above.
 unsafe impl Sync for Session {}
-fn failed(source: &Source, code: u32) -> Result<Pac> {
-    if source.passed_over(code) {
-        Ok(Pac::Unreachable(
-            crate::error::PacUnreachable::WinHttp(code),
-            Default::default(),
-        ))
-    } else {
-        Err(source.native_failure(crate::error::NativePacFailure::WinHttp(code)))
-    }
-}
-
 fn start_error(source: &Source) -> Error {
     // SAFETY: called immediately after a failed WinHTTP call on this thread.
     let code = unsafe { GetLastError() };
@@ -310,6 +299,12 @@ mod tests {
 
     #[test]
     fn an_empty_search_and_connection_failures_permit_fallback() {
+        assert_eq!(ERROR_WINHTTP_CANNOT_CONNECT, 12029);
+        assert_eq!(ERROR_WINHTTP_CONNECTION_ERROR, 12030);
+        assert_eq!(
+            ERROR_WINHTTP_AUTODETECTION_FAILED,
+            crate::error::WINHTTP_FOUND_NO_SCRIPT
+        );
         let named = || Source::Location("http://w.test/p".into());
         for (source, code) in [
             (named(), ERROR_WINHTTP_AUTODETECTION_FAILED),

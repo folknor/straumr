@@ -9,7 +9,7 @@ use straumr_base::{
     time::{UnixSecond, WallClock},
 };
 use straumr_crypto::{
-    der::{PemBlock, PemLabel, pem_blocks, pem_encode},
+    der::{PemLabel, pem_encode},
     keys::{AnyPrivateKey, PrivateKeyReadOptions},
     rng::CryptoRng,
 };
@@ -90,13 +90,11 @@ impl Identity {
     /// or of another kind, such as OpenSSL's `TRUSTED CERTIFICATE`, is an error: the chain would
     /// lack it.
     pub fn from_pem(chain: &str, key: &str) -> Result<Self, IdentityError> {
-        let certs = pem_blocks(chain)
-            .filter(PemBlock::is_certificate)
-            .enumerate()
+        let certs = straumr_pki::x509::bundle::Candidates::certificates(chain)
             .map(|(index, block)| {
                 let der = block.decode_as(PemLabel::Certificate);
                 der.map_err(|cause| IdentityError::CertificatePem {
-                    index: IdentityIndex(index),
+                    index: IdentityIndex(index.0),
                     cause,
                 })
             })

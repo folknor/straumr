@@ -1,25 +1,48 @@
 use super::*;
 
-#[cfg(feature = "ureq")]
 #[test]
 fn reuse_requires_every_input_buffer_to_be_empty() {
     for version in [TLS12, TLS13] {
         let mut s = open(version);
-        assert!(s.reusable_client());
+        assert!(s.is_quiescent());
         s.get_mut().say(b"ab");
         let rest = s.get_mut().inbox.split_off(1);
         take_in(&mut s).unwrap();
-        assert!(!s.reusable_client(), "partial record");
+        assert!(!s.is_quiescent(), "partial record");
         s.get_mut().inbox = rest;
         take_in(&mut s).unwrap();
-        assert!(!s.reusable_client(), "application data in the engine");
+        assert!(!s.is_quiescent(), "application data in the engine");
         let mut byte = [0];
         s.read_exact(&mut byte).unwrap();
         assert_eq!(byte, [b'a']);
-        assert!(!s.reusable_client(), "application data in the stream");
+        assert!(!s.is_quiescent(), "application data in the stream");
         s.read_exact(&mut byte).unwrap();
         assert_eq!(byte, [b'b']);
-        assert!(s.reusable_client());
+        assert!(s.is_quiescent());
+    }
+}
+
+#[test]
+fn both_roles_need_open_directions_and_drained_output() {
+    for version in [TLS12, TLS13] {
+        let (mut client, server) = ends(version, Arc::new(Silent));
+        let hello = client.pop();
+        let mut pipe = Pipe::new(client);
+        pipe.inbox = hello;
+        let mut s = TlsStream::new(pipe, server).unwrap();
+        assert!(s.is_quiescent());
+        s.get_mut().room = 0;
+        assert_eq!(s.write(b"x").unwrap(), 1);
+        assert!(!s.is_quiescent());
+        s.get_mut().room = usize::MAX;
+        s.flush().unwrap();
+        assert!(s.is_quiescent());
+        s.close().unwrap();
+        assert!(!s.is_quiescent());
+        let mut s = open(version);
+        say_goodbye(&mut s);
+        assert_eq!(s.read(&mut [0]).unwrap(), 0);
+        assert!(!s.is_quiescent());
     }
 }
 

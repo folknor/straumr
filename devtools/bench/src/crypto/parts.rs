@@ -41,8 +41,12 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let mut buffer: Vec<u8> = (0..len).map(filler).collect();
     // The AEAD encrypts as the cipher alone does, outside the window.
     let mut sealed = buffer.clone();
-    aead.seal(nonce(0), &AAD, &mut sealed)
-        .map_err(|e| format!("seal: {e:?}"))?;
+    aead.seal_with_nonce(
+        straumr_crypto::cipher::SealNonce(nonce(0).0),
+        &AAD,
+        &mut sealed,
+    )
+    .map_err(|e| format!("seal: {e:?}"))?;
     let mut encrypted = buffer.clone();
     parts.chacha20(nonce(0), &mut encrypted);
     if sealed != encrypted {
@@ -71,7 +75,11 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         _ => {
             for i in 0..messages {
                 let tag = aead
-                    .seal(nonce(i), &AAD, black_box(&mut buffer))
+                    .seal_with_nonce(
+                        straumr_crypto::cipher::SealNonce(nonce(i).0),
+                        &AAD,
+                        black_box(&mut buffer),
+                    )
                     .map_err(|e| format!("seal: {e:?}"))?;
                 fold ^= tag.0[0];
             }

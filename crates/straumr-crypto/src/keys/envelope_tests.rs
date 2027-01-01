@@ -61,7 +61,9 @@ impl Kind {
             Self::Rsa => opts.read_der_as::<RsaPrivateKey>(der)?.to_pkcs8_der(),
             Self::Ec => opts.read_der_as::<EcdsaPrivateKey>(der)?.to_pkcs8_der(),
             Self::X25519 => opts.read_der_as::<X25519PrivateKey>(der)?.to_pkcs8_der(),
-            Self::MlDsa => opts.read_der_as::<mldsa::PrivateKey>(der)?.to_pkcs8_der(),
+            Self::MlDsa => opts
+                .read_der_as::<mldsa::MlDsaPrivateKey>(der)?
+                .to_pkcs8_der(),
         };
         Ok(written.to_vec())
     }
@@ -128,7 +130,7 @@ impl Sample {
 }
 
 fn read_any(der: &[u8]) -> Result<Vec<u8>, PrivateKeyError> {
-    let options = PrivateKeyReadOptions::new().password(b"p");
+    let options = PrivateKeyReadOptions::new().password(crate::kdf::Password(b"p"));
     let key = options.read_der(der).map(|loaded| loaded.key)?;
     Ok(key.to_pkcs8_der().to_vec())
 }
@@ -137,7 +139,7 @@ fn samples() -> [Sample; 4] {
     let rsa = [rsa_test_key_a(), rsa_test_key_b()];
     let ec = [7, 8].map(|d| EcdsaPrivateKey::from_bytes(CurveId::P256, &[d]).unwrap());
     let x25519 = [7, 8].map(|d| X25519PrivateKey::from_bytes(&[d; 32]));
-    let mldsa = [7, 8].map(|d| mldsa::PrivateKey::from_seed(ParameterSet::MlDsa44, &[d; 32]));
+    let mldsa = [7, 8].map(|d| mldsa::MlDsaPrivateKey::from_seed(ParameterSet::MlDsa44, &[d; 32]));
     let [public, foreign] = rsa.each_ref().map(|key| key.public_key().to_pkcs1_der());
     let written = rsa[0].to_pkcs8_der().to_vec();
     let oid = algorithm_oid::RSA_ENCRYPTION;
@@ -472,7 +474,7 @@ fn encryption_hides_only_a_broken_envelope() {
                 let plain = sample.wrapped(V2, tail);
                 let sealed = pbes2::encrypt(
                     pbes2::Plaintext(&plain),
-                    pbes2::Password(b"p"),
+                    crate::kdf::Password(b"p"),
                     &params,
                     &mut rng,
                 )
@@ -482,7 +484,10 @@ fn encryption_hides_only_a_broken_envelope() {
                 assert_eq!(read_any(&sealed), expected, "{kind:?} {cipher:?}");
                 assert_eq!(PARSES.get(), 1);
                 PARSES.set(0);
-                let typed = kind.typed(&sealed, &PrivateKeyReadOptions::encrypted(b"p"));
+                let typed = kind.typed(
+                    &sealed,
+                    &PrivateKeyReadOptions::encrypted(crate::kdf::Password(b"p")),
+                );
                 assert_eq!(typed, expected, "{kind:?} {cipher:?}");
                 assert_eq!(PARSES.get(), 1);
             }
@@ -503,31 +508,31 @@ fn every_type_of_key_is_written_in_every_form() {
             assert_eq!(*any.to_pkcs8_pem(), *pem);
             let rng = || drbg(b"every form", b"nonce");
             let sealed = key
-                .to_pkcs8_der_encrypted(b"p", &params, &mut rng())
+                .to_pkcs8_der_encrypted(crate::kdf::Password(b"p"), &params, &mut rng())
                 .unwrap();
             assert_eq!(
-                any.to_pkcs8_der_encrypted(b"p", &params, &mut rng())
+                any.to_pkcs8_der_encrypted(crate::kdf::Password(b"p"), &params, &mut rng())
                     .as_ref(),
                 Ok(&sealed)
             );
             let sealed_pem = key
-                .to_pkcs8_pem_encrypted(b"p", &params, &mut rng())
+                .to_pkcs8_pem_encrypted(crate::kdf::Password(b"p"), &params, &mut rng())
                 .unwrap();
             assert_eq!(
-                any.to_pkcs8_pem_encrypted(b"p", &params, &mut rng())
+                any.to_pkcs8_pem_encrypted(crate::kdf::Password(b"p"), &params, &mut rng())
                     .as_ref(),
                 Ok(&sealed_pem)
             );
 
             assert_eq!(
-                *pbes2::decrypt(&sealed, pbes2::Password(b"p")).unwrap(),
+                *pbes2::decrypt(&sealed, crate::kdf::Password(b"p")).unwrap(),
                 *der
             );
             assert_eq!(
-                *pbes2::decrypt_pem(&sealed_pem, pbes2::Password(b"p")).unwrap(),
+                *pbes2::decrypt_pem(&sealed_pem, crate::kdf::Password(b"p")).unwrap(),
                 *der
             );
-            let required = PrivateKeyReadOptions::authenticated(b"p");
+            let required = PrivateKeyReadOptions::authenticated(crate::kdf::Password(b"p"));
             let restored = required.read_pem_as::<$ty>(&sealed_pem).unwrap();
             assert_eq!(*restored.to_pkcs8_der(), *der);
             for plain in [required.read_der(&der), required.read_pem(&pem)] {
@@ -539,8 +544,14 @@ fn every_type_of_key_is_written_in_every_form() {
                     KeyOrigin::Encrypted(CipherChoice::Aes256Gcm)
                 );
             }
-            let strict =
-                required.limits(pbes2::Pbes2Limits::new(8, 20_000, 30_000, false).unwrap());
+            let strict = required.limits(
+                pbes2::Pbes2Limits::new(
+                    8,
+                    20_000..=30_000,
+                    crate::keys::pbes2::CipherPolicy::GcmOnly,
+                )
+                .unwrap(),
+            );
             for read in [strict.read_der(&sealed), strict.read_pem(&sealed_pem)] {
                 assert!(matches!(
                     read,
@@ -549,7 +560,7 @@ fn every_type_of_key_is_written_in_every_form() {
                     )))
                 ));
             }
-            let options = || PrivateKeyReadOptions::new().password(b"p");
+            let options = || PrivateKeyReadOptions::new().password(crate::kdf::Password(b"p"));
             for read in [
                 options().read_der(&der).map(|loaded| loaded.key),
                 options().read_pem(&pem).map(|loaded| loaded.key),
@@ -575,16 +586,17 @@ fn every_type_of_key_is_written_in_every_form() {
         X25519PrivateKey
     );
     let set = ParameterSet::MlDsa44;
-    let seeded = mldsa::PrivateKey::from_seed(set, &[7; 32]);
-    let expanded = mldsa::PrivateKey::from_expanded_bytes(set, seeded.expanded_bytes()).unwrap();
+    let seeded = mldsa::MlDsaPrivateKey::from_seed(set, &[7; 32]);
+    let expanded =
+        mldsa::MlDsaPrivateKey::from_expanded_bytes(set, seeded.expanded_bytes()).unwrap();
     assert!(expanded.seed().is_none());
     for key in [seeded, expanded] {
         let read = crate::keys::PrivateKeyReadOptions::new()
             .pem_format(crate::keys::PrivateFormat::Pkcs8)
-            .read_pem_as::<mldsa::PrivateKey>(&key.to_pkcs8_pem())
+            .read_pem_as::<mldsa::MlDsaPrivateKey>(&key.to_pkcs8_pem())
             .unwrap();
         assert_eq!(*read.to_pkcs8_der(), *key.to_pkcs8_der());
-        check!(key, AnyPrivateKey::MlDsa, mldsa::PrivateKey);
+        check!(key, AnyPrivateKey::MlDsa, mldsa::MlDsaPrivateKey);
     }
 }
 
@@ -598,9 +610,9 @@ fn a_private_key_leaves_only_in_a_guarded_buffer() {
         ($($key:ty),+) => {$(
             let _: fn(&$key) -> SecretBytes = <$key>::to_pkcs8_der;
             let _: fn(&$key) -> SecretPem = <$key>::to_pkcs8_pem;
-            let _: fn(&$key, &[u8], &Pbes2Params, &mut Rng) -> Sealed<Vec<u8>> =
+            let _: fn(&$key, crate::kdf::Password<'_>, &Pbes2Params, &mut Rng) -> Sealed<Vec<u8>> =
                 <$key>::to_pkcs8_der_encrypted;
-            let _: fn(&$key, &[u8], &Pbes2Params, &mut Rng) -> Sealed<String> =
+            let _: fn(&$key, crate::kdf::Password<'_>, &Pbes2Params, &mut Rng) -> Sealed<String> =
                 <$key>::to_pkcs8_pem_encrypted;
         )+};
     }
@@ -608,7 +620,7 @@ fn a_private_key_leaves_only_in_a_guarded_buffer() {
         RsaPrivateKey,
         EcdsaPrivateKey,
         X25519PrivateKey,
-        mldsa::PrivateKey,
+        mldsa::MlDsaPrivateKey,
         AnyPrivateKey
     );
     let _: fn(&RsaPrivateKey) -> SecretBytes = RsaPrivateKey::to_pkcs1_der;
@@ -626,8 +638,10 @@ fn a_private_key_leaves_only_in_a_guarded_buffer() {
         )+};
     }
     lent!(MlKem768DecapsKey, MlKem1024DecapsKey);
-    let _: fn(&[u8], pbes2::Password<'_>) -> Result<SecretBytes, pbes2::Error> = pbes2::decrypt;
-    let _: fn(&str, pbes2::Password<'_>) -> Result<SecretBytes, pbes2::Error> = pbes2::decrypt_pem;
+    let _: fn(&[u8], crate::kdf::Password<'_>) -> Result<SecretBytes, pbes2::Error> =
+        pbes2::decrypt;
+    let _: fn(&str, crate::kdf::Password<'_>) -> Result<SecretBytes, pbes2::Error> =
+        pbes2::decrypt_pem;
 }
 
 fn raw_identifier(oid: Oid<'_>, parameters: &[u8]) -> Vec<u8> {

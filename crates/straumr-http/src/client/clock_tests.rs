@@ -181,7 +181,7 @@ fn a_request_within_a_cutoff_ends_with_it() {
     assert_eq!(send(Timeout::After(secs(1)), &cutoff), ErrorKind::Connect);
     clock.advance(secs(3));
     assert_eq!(send(Timeout::Off, &cutoff), ErrorKind::TotalTimeout);
-    let other = Cutoff::after(Driver::Blocking.clock(), secs(5));
+    let other = Cutoff::after(Driver::Blocking.try_clock().unwrap(), secs(5));
     assert_eq!(send(Timeout::Off, &other), ErrorKind::Invalid);
     let ends = [5, 3].map(|s| straumr_base::time::Deadline::At(start + secs(s)));
     assert_eq!(*asked.0.lock().unwrap(), ends);
@@ -189,7 +189,7 @@ fn a_request_within_a_cutoff_ends_with_it() {
     // Without a clock of its own the client is on its driver's.
     let client = BlockingClient::default();
     assert!(Arc::ptr_eq(
-        &Driver::Blocking.clock(),
+        &Driver::Blocking.try_clock().unwrap(),
         straumr_host::SystemClock::shared()
     ));
     let spent = Cutoff::after(Arc::new(straumr_host::SystemClock), Duration::ZERO);

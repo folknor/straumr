@@ -266,7 +266,9 @@ fn build_anchor_nc_chain(
             &validity(),
             2,
             &[
-                basic_constraints(crate::x509::DeclaredRole::Ca { path_len: Some(0) }),
+                basic_constraints(crate::x509::DeclaredRole::Ca {
+                    path_len: Some(crate::x509::CertificateCount(0)),
+                }),
                 key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN).unwrap(),
                 subject_alt_name(&[GeneralName::Dns(int_san.into())]).unwrap(),
             ],
@@ -693,7 +695,7 @@ fn rollover_and_alternate_issuers_keep_independent_path_state() {
         &validity(),
         1,
         &[basic_constraints(crate::x509::DeclaredRole::Ca {
-            path_len: Some(1),
+            path_len: Some(crate::x509::CertificateCount(1)),
         })],
     )
     .unwrap();
@@ -708,9 +710,11 @@ fn rollover_and_alternate_issuers_keep_independent_path_state() {
             &validity(),
             2,
             &[
-                basic_constraints(crate::x509::DeclaredRole::Ca { path_len: Some(0) }),
+                basic_constraints(crate::x509::DeclaredRole::Ca {
+                    path_len: Some(crate::x509::CertificateCount(0)),
+                }),
                 policy_constraints(crate::x509::extension::PolicyCounters {
-                    require_explicit: Some(2),
+                    require_explicit: Some(crate::x509::CertificateCount(2)),
                     inhibit_mapping: None,
                 })
                 .unwrap(),
@@ -740,7 +744,7 @@ fn rollover_and_alternate_issuers_keep_independent_path_state() {
         3,
         &ca,
         &[policy_constraints(crate::x509::extension::PolicyCounters {
-            require_explicit: Some(0),
+            require_explicit: Some(crate::x509::CertificateCount(0)),
             inhibit_mapping: None,
         })
         .unwrap()],

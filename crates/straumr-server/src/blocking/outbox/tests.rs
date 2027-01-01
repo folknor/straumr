@@ -364,11 +364,14 @@ fn a_write_behind_the_queue_goes_by_the_end_of_the_driver() {
     let mut link = Transport::Plain(Plain::new(rig.socket.clone()));
     link.queue(Arc::clone(&rig.outbox));
     let mut stream = &link;
-    stream.end_at(&system(), rig.after(SHORT));
     let error = stream
         .write_within(
             b"x",
-            straumr_base::time::Remaining::For(Duration::from_secs(3600)),
+            crate::blocking::Bounds::new(
+                &system(),
+                rig.after(SHORT),
+                straumr_base::time::Remaining::For(Duration::from_secs(3600)),
+            ),
         )
         .unwrap_err();
     assert!(rig.outbox.is_behind(&error));

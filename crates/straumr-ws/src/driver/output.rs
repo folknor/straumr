@@ -4,9 +4,9 @@ impl Session {
     /// attempt even if the adapter was descheduled during the call.
     pub fn output<const B: bool>(
         &mut self,
-        now: Duration,
+        now: Moment,
         turn: &mut Attempts<B>,
-        begun: Duration,
+        begun: Moment,
         op: OutputOp,
         result: Output<usize>,
     ) {
@@ -48,7 +48,7 @@ impl Session {
 
     fn failed<const B: bool>(
         &mut self,
-        now: Duration,
+        now: Moment,
         turn: &mut Attempts<B>,
         op: OutputOp,
         e: io::Error,
@@ -62,7 +62,7 @@ impl Session {
 
     pub(super) fn abandon<const B: bool>(
         &mut self,
-        now: Duration,
+        now: Moment,
         turn: &mut Attempts<B>,
         why: OutputLoss,
     ) {
@@ -71,7 +71,7 @@ impl Session {
     }
     /// What there is to send, if anything still may be sent and the driver still
     /// reads for a message.
-    pub fn offer(&mut self, now: Duration) -> Option<OutputOp> {
+    pub fn offer(&mut self, now: Moment) -> Option<OutputOp> {
         let offers = !self.phase.conn.watch(now)
             && self.phase.conn.pending()
             && matches!(self.phase.delivery, Delivery::Reading);
@@ -86,11 +86,7 @@ impl Session {
     }
 
     /// An explicit flush reaches the transport even with no WebSocket output.
-    pub fn flush<const B: bool>(
-        &mut self,
-        now: Duration,
-        turn: &mut Attempts<B>,
-    ) -> Suspension<()> {
+    pub fn flush<const B: bool>(&mut self, now: Moment, turn: &mut Attempts<B>) -> Suspension<()> {
         turn.call = Call::ExplicitFlush;
         self.drain(now, turn)
     }
@@ -107,7 +103,7 @@ impl Session {
     #[cfg(feature = "tokio")]
     pub(crate) fn flush_since(
         &mut self,
-        now: Duration,
+        now: Moment,
         turn: &mut Attempts,
         begun: u64,
     ) -> Suspension<()> {
@@ -116,11 +112,7 @@ impl Session {
     }
 
     /// Sender entry. Never consumes an outcome belonging to receive.
-    pub fn drain<const B: bool>(
-        &mut self,
-        now: Duration,
-        turn: &mut Attempts<B>,
-    ) -> Suspension<()> {
+    pub fn drain<const B: bool>(&mut self, now: Moment, turn: &mut Attempts<B>) -> Suspension<()> {
         let late = self.phase.conn.watch(now);
         if let Some(why) = self.phase.conn.output_loss() {
             return Ok(Err(why.into()));

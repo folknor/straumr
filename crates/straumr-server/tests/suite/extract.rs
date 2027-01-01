@@ -676,7 +676,17 @@ fn json_that_is_none_differs_from_json_that_does_not_fit() {
         assert_eq!(both[0], both[1]);
         both[0]
     }
-    let place = |error: ContentError| (error.line().unwrap(), error.column().unwrap());
+    assert_eq!(read::<Fields>(b"").position().unwrap().column, None);
+    let place = |error: ContentError| {
+        (
+            error.line().unwrap(),
+            error
+                .position()
+                .unwrap()
+                .column
+                .map_or(0, std::num::NonZeroUsize::get),
+        )
+    };
 
     for text in [
         "",

@@ -42,8 +42,7 @@ impl LookupError {
                 | InvalidInput::HelperPath
                 | InvalidInput::ConflictingLogin
                 | InvalidInput::DuplicateProxyAuthorization
-                | InvalidInput::LoginHeaders
-                | InvalidInput::LoginHost,
+                | InvalidInput::LoginHeaders,
             )
             | Self::InvalidConnect(_)
             | Self::Unsupported(_)

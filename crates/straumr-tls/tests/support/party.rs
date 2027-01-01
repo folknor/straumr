@@ -8,7 +8,7 @@ use fixture_drbg::FixtureDrbg;
 use straumr_crypto::{
     ec::{CurveId, EcdsaPrivateKey},
     hash::{Sha256, sha256},
-    mldsa::{ParameterSet, PrivateKey},
+    mldsa::{MlDsaPrivateKey, ParameterSet},
 };
 use straumr_pki::{
     RootCertStore,
@@ -46,7 +46,7 @@ impl Party {
 
     /// The name gives the key.
     pub fn mldsa87(name: &str) -> Self {
-        let key = PrivateKey::from_seed(ParameterSet::MlDsa87, &sha256(name.as_bytes()));
+        let key = MlDsaPrivateKey::from_seed(ParameterSet::MlDsa87, &sha256(name.as_bytes()));
         Self::new(name, SigningKey::MlDsa(key))
     }
 

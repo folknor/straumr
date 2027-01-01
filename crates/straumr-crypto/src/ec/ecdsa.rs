@@ -54,7 +54,7 @@ pub(super) fn sign<D: Digest, const L: usize, C: CurveParams<L>>(
     c: &Engine<C, L>,
     d: &Scalar<C, L>,
     hash: &[u8],
-) -> Result<Signature<C, L>, crate::rng::RngError> {
+) -> Result<Signature<C, L>, crate::rng::ReseedRequired> {
     let n = C::N;
     let bits = C::N_BITS;
     let z = Order::digest(hash);
@@ -243,43 +243,6 @@ pub(super) mod tests {
         assert_eq!(
             Integer::from_be_bytes(&pk.to_sec1()[33..]),
             fe_from_hex(RFC6979_UY)
-        );
-    }
-
-    #[test]
-    fn rfc6979_sample_signature() {
-        // "sample" / SHA-256 known answer.
-        let sig = priv_key().sign::<Sha256>(b"sample").unwrap();
-        assert_eq!(
-            components(&sig).0,
-            fe_from_hex("efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716")
-        );
-        assert_eq!(
-            components(&sig).1,
-            fe_from_hex("f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8")
-        );
-    }
-
-    #[test]
-    fn sign_prehash_matches_message() {
-        // sign_prehash::<Sha256>(SHA256("sample")) reproduces the RFC 6979
-        // vector and equals sign::<Sha256>("sample"); verify_prehash agrees.
-        let sk = priv_key();
-        let by_msg = sk.sign::<Sha256>(b"sample").unwrap();
-        let by_hash = sk
-            .sign_prehash::<Sha256>(&crate::ec::Prehash::<Sha256>::digest(b"sample"))
-            .unwrap();
-        assert_eq!(by_msg, by_hash);
-        assert_eq!(
-            components(&by_hash).0,
-            fe_from_hex("efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716")
-        );
-        let pk = sk.public_key();
-        pk.verify_prehash(&crate::ec::Prehash::<Sha256>::digest(b"sample"), &by_msg)
-            .unwrap();
-        assert!(
-            pk.verify_prehash(&crate::ec::Prehash::<Sha256>::digest(b"other"), &by_msg)
-                .is_err()
         );
     }
 

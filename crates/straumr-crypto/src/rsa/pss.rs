@@ -11,6 +11,13 @@ pub struct ExactSalt;
 /// A key's minimum salt length.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MinimumSalt;
+/// The digest roles in an MGF1 signature.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PssDigests {
+    pub message: HashId,
+    pub mask: HashId,
+}
+
 /// Supported RSASSA-PSS parameters. RFC 4055 fixes the trailer to 1.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PssParams<S = ExactSalt> {
@@ -21,10 +28,10 @@ pub struct PssParams<S = ExactSalt> {
 }
 impl PssParams {
     /// A signature with these exact parameters.
-    pub const fn new(hash: HashId, mgf1_hash: HashId, salt_len: u32) -> Self {
+    pub const fn new(digests: PssDigests, salt_len: u32) -> Self {
         Self {
-            hash,
-            mgf1_hash,
+            hash: digests.message,
+            mgf1_hash: digests.mask,
             salt_len,
             role: PhantomData,
         }
@@ -88,10 +95,16 @@ impl<D: crate::hash::IdentifiedDigest> DigestPss<D> {
         reason = "the assertion checks the cast in const contexts too"
     )]
     pub const fn parameters() -> PssParams {
-        PssParams::new(D::ID, D::ID, {
-            assert!(Self::SPEC.salt_len() <= u32::MAX as usize);
-            Self::SPEC.salt_len() as u32
-        })
+        PssParams::new(
+            crate::rsa::PssDigests {
+                message: D::ID,
+                mask: D::ID,
+            },
+            {
+                assert!(Self::SPEC.salt_len() <= u32::MAX as usize);
+                Self::SPEC.salt_len() as u32
+            },
+        )
     }
 
     /// Sign with one digest of salt supplied by the signer.

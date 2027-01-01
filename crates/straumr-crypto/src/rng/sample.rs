@@ -4,11 +4,35 @@ use crate::bignum::BoxedUint;
 use crate::ct::ConstantTimeLess;
 use straumr_base::wipe::Zeroizing;
 
+/// A bounded draw fails either at its source or after a full run of rejected
+/// candidates. Closed so that callers must distinguish these outcomes.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
-pub(crate) enum DrawError {
+pub enum DrawError {
     Source(RngError),
     Exhausted,
 }
+
+impl core::fmt::Display for DrawError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Source(_) => f.write_str("random draw failed"),
+            Self::Exhausted => f.write_str("random sampling retry limit exceeded"),
+        }
+    }
+}
+impl core::error::Error for DrawError
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Source(error) => Some(error),
+            Self::Exhausted => None,
+        }
+    }
+}
+impl straumr_base::QuotesNobody for DrawError {}
 
 pub(crate) const DRAW_LIMIT: usize = 128;
 

@@ -12,7 +12,7 @@ pub enum PlatformConflict {
 /// A setting or a combination of them that cannot be used.
 ///
 /// It comes from the `build` of [`ClientConfigBuilder`] and [`ServerConfigBuilder`],
-/// [`ClientPolicy::offer`], staple validation and the ureq connector.
+/// and [`ClientPolicy::offer`].
 #[derive(Clone, PartialEq, Eq, Debug)]
 #[non_exhaustive]
 pub enum ConfigError {
@@ -59,60 +59,32 @@ pub enum ConfigError {
     /// [`IssuerPolicy`](straumr_pki::IssuerPolicy) that refuses anything is
     /// a conflict too, except beside `SystemTrust`, which applies it.
     PlatformVerifierConflict(PlatformConflict),
-    /// [`ServerIdentity::stapled_crl`] is no CRL a client of this crate would
-    /// read, and why not.
-    StapledCrl(crate::x509::CrlError),
-    /// [`ServerIdentity::stapled_crl`] has no `nextUpdate`. It can revoke,
-    /// but tells no client that the server's certificate is good.
-    StapledCrlUndated,
-    /// Why [`ServerIdentity::stapled_ocsp_response`] could not read a successful response.
-    StapledOcsp(crate::x509::OcspError),
     /// What is stapled, a CRL, an OCSP response or both together, does not fit into the
     /// leaf's extensions in a TLS 1.3 `Certificate` message: 65535 bytes, with 4 bytes of
     /// framing for the CRL and 8 for the response. A server for TLS 1.2 alone has room for a
     /// response of 16777211 bytes. [`ServerIdentity`] refuses a CRL or a response that is too
     /// large for every version, and `build` what is too large for those of the server.
     StaplesTooLarge { size: usize, maximum: usize },
-    /// Framed TLS 1.2 CertificateStatus message body exceeds its 24-bit length.
-    StatusTooLarge { size: usize, maximum: usize },
     /// The policy does not permit the signature on this certificate of the [`Identity`], by
     /// the issuer that the chain shows, and the chain has no other way around it. A peer with
     /// the same policy would refuse it. Whoever trusts the leaf as itself does not need its
     /// issuers, and what is not in the chain is not judged.
     IdentityIssuerNotPermitted { index: crate::tls::IdentityIndex },
-    /// A connector for any server was given an [`Identity`]. Each of them could ask for it,
-    /// wherever a redirect leads.
-    ConnectorIdentity,
-    /// A connector for HTTP/1.1 was given another ALPN protocol.
-    ConnectorAlpn,
 }
 
 impl core::fmt::Display for ConfigError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let text = match self {
-            ConfigError::StapledCrl(_) => "stapled_crl cannot be used",
-            ConfigError::StapledCrlUndated => "stapled_crl does not say when it expires",
-            ConfigError::StapledOcsp(_) => "stapled_ocsp_response cannot be used",
             ConfigError::IdentityIssuerNotPermitted { index } => {
                 return write!(
                     f,
                     "the policy does not permit the issuer of certificate {index} of the identity"
                 );
             }
-            ConfigError::ConnectorIdentity => {
-                "a connector for any server cannot have a client identity"
-            }
-            ConfigError::ConnectorAlpn => "the connector speaks http/1.1 alone",
             ConfigError::StaplesTooLarge { size, maximum } => {
                 return write!(
                     f,
                     "TLS 1.3 leaf extensions have {size} bytes, maximum {maximum}"
-                );
-            }
-            ConfigError::StatusTooLarge { size, maximum } => {
-                return write!(
-                    f,
-                    "TLS 1.2 CertificateStatus has {size} bytes, maximum {maximum}"
                 );
             }
             ConfigError::InvalidServerName(_) => "the server name cannot be used",
@@ -140,17 +112,7 @@ impl core::fmt::Display for ConfigError {
                 );
             }
             ConfigError::NoUsableCipherSuites => "the policy leaves no usable cipher suite",
-            ConfigError::Http2Baseline(missing) => match missing {
-                Http2Baseline::Both => {
-                    "offering h2 with TLS 1.2 requires P-256 or P-384 and TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"
-                }
-                Http2Baseline::Curve => {
-                    "the h2 baseline for TLS 1.2 requires P-256 or P-384 and TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, missing both curves"
-                }
-                Http2Baseline::Suite => {
-                    "the h2 baseline for TLS 1.2 requires P-256 or P-384 and TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, missing the cipher suite"
-                }
-            },
+            ConfigError::Http2Baseline(missing) => return missing.fmt(f),
             ConfigError::NameRequired => "verification requires a reference name",
             ConfigError::FirstSharesWithoutTls13 => "first key shares require TLS 1.3",
             ConfigError::CrlWithoutTls13 => "a stapled CRL requires TLS 1.3",
@@ -187,8 +149,6 @@ where
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::InvalidServerName(reason) => Some(reason),
-            Self::StapledCrl(cause) => Some(cause),
-            Self::StapledOcsp(cause) => Some(cause),
             _ => None,
         }
     }
@@ -203,13 +163,39 @@ pub enum Http2Baseline {
     Both,
 }
 
-impl From<straumr_pki::ConfigError> for ConfigError {
-    fn from(error: straumr_pki::ConfigError) -> Self {
-        use straumr_pki::ConfigError as E;
+impl From<InvalidAlpnName> for ConfigError {
+    fn from(InvalidAlpnName { index, length }: InvalidAlpnName) -> Self {
+        Self::AlpnName { index, length }
+    }
+}
+impl From<AlpnError> for ConfigError {
+    fn from(error: AlpnError) -> Self {
         match error {
-            E::IssuerConflict => Self::NotInProfile(crate::tls::PolicySetting::Issuers),
-            E::StapledCrl(e) => Self::StapledCrl(e),
-            E::StapledCrlUndated => Self::StapledCrlUndated,
+            AlpnError::Name(e) => e.into(),
+            AlpnError::TooLarge { size, maximum } => Self::AlpnOffer { size, maximum },
         }
     }
 }
+
+impl core::fmt::Display for Http2Baseline {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+                Http2Baseline::Both => {
+                    "offering h2 with TLS 1.2 requires P-256 or P-384 and TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"
+                }
+                Http2Baseline::Curve => {
+                    "the h2 baseline for TLS 1.2 requires P-256 or P-384 and TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, missing both curves"
+                }
+                Http2Baseline::Suite => {
+                    "the h2 baseline for TLS 1.2 requires P-256 or P-384 and TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, missing the cipher suite"
+                }
+            })
+    }
+}
+impl core::error::Error for Http2Baseline
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for Http2Baseline {}

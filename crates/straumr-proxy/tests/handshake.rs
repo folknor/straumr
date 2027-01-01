@@ -136,7 +136,7 @@ fn nothing_of_the_tunnel_is_read() {
                     Progress::Open
                 ));
                 assert_eq!(io.rest(), injected, "{proxy} {reply:?}");
-                assert_eq!(handshake.step(), Step::Open);
+                assert_eq!(handshake.step().unwrap(), Step::Open);
             }
         }
     }
@@ -259,7 +259,7 @@ fn socks_login_lengths_on_explicit_and_default_routes() {
             h.sent(4).unwrap();
             h.flushed().unwrap();
             h.received(&[5, 2]).unwrap();
-            let Step::Send(bytes) = h.step() else {
+            let Step::Send { bytes, .. } = h.step().unwrap() else {
                 panic!()
             };
             assert_eq!(bytes.len(), user + password + 3);
@@ -346,7 +346,7 @@ fn refusals() {
         // The rest of a refusal is often missing.
         let result = run("socks5h://p", [5, 0, 5, code]).0;
         assert!(
-            matches!(result, Err(Error::Socks(c)) if c == SocksReply::V5(straumr_proxy::Socks5Reply::decode(code).unwrap_err()))
+            matches!(result, Err(Error::Socks(c)) if c == SocksReply::V5(straumr_proxy::Socks5Reply::refusal(code).unwrap()))
         );
     }
     assert!(matches!(
@@ -684,26 +684,27 @@ fn misuse_is_an_error() {
             2 => h.flushed(),
             3 => h.reconnected(),
             _ => {
-                let Step::Send(bytes) = h.step() else {
+                let Step::Send { bytes, .. } = h.step().unwrap() else {
                     panic!()
                 };
-                h.sent(bytes.len()).unwrap();
+                let n = bytes.len();
+                h.sent(n).unwrap();
                 h.sent(1)
             }
         };
         assert!(matches!(result, Err(Error::Misuse(_))));
-        assert_eq!(h.step(), Step::Failed);
+        assert_eq!(h.step().unwrap(), Step::Failed);
     }
     let mut handshake = shake("http://p", "https://o.x/");
     assert!(handshake.received(b"H").is_err());
     let mut handshake = shake("http://p", "https://o.x/");
-    while let Step::Send(bytes) = handshake.step() {
+    while let Step::Send { bytes, .. } = handshake.step().unwrap() {
         let n = bytes.len();
         handshake.sent(n).unwrap();
     }
-    assert_eq!(handshake.step(), Step::Flush);
+    assert_eq!(handshake.step().unwrap(), Step::Flush);
     handshake.flushed().unwrap();
-    assert_eq!(handshake.step(), Step::Receive(4));
+    assert_eq!(handshake.step().unwrap(), Step::Receive(4));
     assert!(handshake.received(b"HTTP/").is_err());
     assert!(handshake.received(b"H").is_err(), "an error is final");
     assert!(!format!("{:?}", shake("http://u:hunter2@p", "http://o.x/")).contains("hunter2"));
@@ -758,7 +759,7 @@ fn malformed_connect_fields_are_never_skipped() {
             straumr_http_core::h1::parse_response_head(
                 reply.as_bytes(),
                 &straumr_http_core::Limits::new(),
-                straumr_http_core::Method::CONNECT,
+                straumr_http_core::h1::ResponseContext::origin(straumr_http_core::Method::CONNECT),
                 &mut fields
             )
             .is_err()
@@ -846,8 +847,8 @@ fn no_new_leg_after_the_last_byte_of_the_budget() {
         ));
         assert_eq!(io.rest(), &login[bound..]);
         assert_eq!(io.written.len(), if bound == 2 { 4 } else { 9 });
-        assert_eq!(handshake.step(), Step::Failed);
-        assert!(!handshake.holds_secret());
+        assert_eq!(handshake.step().unwrap(), Step::Failed);
+        assert!(!holds_secret(&mut handshake));
     }
     let challenge = "HTTP/1.1 407 No\r\nProxy-Authenticate: NTLM\r\nContent-Length: 0\r\n\r\n";
     let mut handshake = Handshake::with(
@@ -960,13 +961,13 @@ fn socks_never_consults_the_http_provider_and_only_the_login_is_secret() {
         }
         let target = Target::parse("https://o.x").unwrap();
         let mut handshake = Handshake::new(&proxy, &target).unwrap();
-        assert_eq!(handshake.holds_secret(), secret);
-        let Step::Send(bytes) = handshake.step() else {
+        assert_eq!(holds_secret(&mut handshake), secret);
+        let Step::Send { bytes, .. } = handshake.step().unwrap() else {
             panic!("the request comes first")
         };
         let len = bytes.len();
         handshake.sent(len).unwrap();
-        assert!(!handshake.holds_secret());
+        assert!(!holds_secret(&mut handshake));
     }
     for url in ["socks4a://p", "socks5h://u:p@p"] {
         let mut handshake = Handshake::with(
@@ -976,20 +977,20 @@ fn socks_never_consults_the_http_provider_and_only_the_login_is_secret() {
             Some(Arc::new(HttpOnly)),
         )
         .unwrap();
-        assert!(!handshake.holds_secret());
+        assert!(!holds_secret(&mut handshake));
         if url.starts_with("socks5") {
             handshake.sent(4).unwrap();
             handshake.flushed().unwrap();
             handshake.received(&[5, 2]).unwrap();
-            assert!(handshake.holds_secret());
+            assert!(holds_secret(&mut handshake));
             handshake.sent(1).unwrap();
-            assert!(handshake.holds_secret());
+            assert!(holds_secret(&mut handshake));
             handshake.sent(4).unwrap();
-            assert!(!handshake.holds_secret());
+            assert!(!holds_secret(&mut handshake));
             handshake.flushed().unwrap();
             handshake.received(&[1, 0]).unwrap();
             assert!(handshake.accepted());
-            assert!(!handshake.holds_secret());
+            assert!(!holds_secret(&mut handshake));
         }
     }
 }
@@ -1049,7 +1050,7 @@ fn connect_limits_apply_to_whole_heads_and_interim_sequences() {
                     kind.setting()
                 )
             );
-            assert_eq!(handshake.step(), Step::Failed);
+            assert_eq!(handshake.step().unwrap(), Step::Failed);
         } else {
             assert!(matches!(result.unwrap(), Progress::Open));
             assert_eq!(io.rest(), b"tunnel");
@@ -1192,7 +1193,7 @@ fn a_driver_goes_on_where_the_stream_was_not_ready() {
             matches!(&error, Error::Io(e) if e.kind() == kind),
             "{error:?}"
         );
-        assert_eq!(handshake.step(), Step::Failed);
+        assert_eq!(handshake.step().unwrap(), Step::Failed);
         assert!(matches!(
             drive(&mut io, &mut handshake),
             Err(Error::Misuse(_))
@@ -1223,16 +1224,16 @@ fn a_driver_goes_on_where_the_stream_was_not_ready() {
 #[test]
 fn no_step_shows_what_it_sends() {
     let mut handshake = shake("http://u:hunter2@p", "https://o.x/");
-    let Step::Send(bytes) = handshake.step() else {
+    let Step::Send { bytes, .. } = handshake.step().unwrap() else {
         panic!("nothing to send")
     };
     let n = bytes.len();
     assert_eq!(
-        format!("{:?}", handshake.step()),
+        format!("{:?}", handshake.step().unwrap()),
         format!("Send({n} bytes)")
     );
     handshake.sent(n).unwrap();
-    assert_eq!(format!("{:?}", handshake.step()), "Flush");
+    assert_eq!(format!("{:?}", handshake.step().unwrap()), "Flush");
 }
 
 #[test]
@@ -1247,7 +1248,7 @@ fn socks5_invalid_reply_fields_never_open_or_judge_a_login() {
                 Err(Error::Protocol(_))
             ));
             assert_eq!(login.accepted(), version == 1);
-            assert_eq!(login.step(), Step::Failed);
+            assert_eq!(login.step().unwrap(), Step::Failed);
         }
     }
 }
@@ -1287,14 +1288,15 @@ fn socks4a_marker_addresses_include_the_name_after_the_user() {
 #[test]
 fn socks4_user_is_secret_until_the_request_is_sent() {
     let mut login = shake("socks4a://alice@p", "https://o.x/");
-    assert!(login.holds_secret());
+    assert!(holds_secret(&mut login));
     login.sent(8).unwrap();
-    assert!(login.holds_secret());
-    let Step::Send(rest) = login.step() else {
+    assert!(holds_secret(&mut login));
+    let Step::Send { bytes: rest, .. } = login.step().unwrap() else {
         panic!()
     };
-    login.sent(rest.len()).unwrap();
-    assert!(!login.holds_secret());
+    let n = rest.len();
+    login.sent(n).unwrap();
+    assert!(!holds_secret(&mut login));
 }
 
 #[test]
@@ -1312,23 +1314,45 @@ fn ambiguous_exchange_tokens_do_not_open_a_tunnel() {
 
 #[test]
 fn socks_distinguishes_partial_method_and_refused_password() {
-    use straumr_proxy::{LoginVerdict, Reply};
+    use straumr_proxy::{LoginVerdict, Observation::*, Reply};
     let mut h = shake("socks5h://u:p@p", "http://o.x/");
     let send = |h: &mut Handshake| {
-        let Step::Send(bytes) = h.step() else {
+        let Step::Send { bytes, .. } = h.step().unwrap() else {
             panic!()
         };
-        h.sent(bytes.len()).unwrap();
+        let n = bytes.len();
+        h.sent(n).unwrap();
         h.flushed().unwrap();
     };
     send(&mut h);
     h.received(&[5]).unwrap();
-    assert!(h.observation().reply.is_none());
+    assert!(h.observations().next().is_none());
     h.received(&[2]).unwrap();
-    assert_eq!(h.observation().reply, Some(Reply::SocksMethod));
-    assert!(!h.observation().release_turn);
+    assert!(h.observations().eq([Answered(Reply::SocksMethod)]));
     send(&mut h);
     h.received(&[1, 1]).unwrap_err();
-    assert_eq!(h.observation().reply, Some(Reply::SocksPassword));
-    assert_eq!(h.observation().login, Some(LoginVerdict::Refused));
+    assert!(h.observations().eq([
+        Answered(Reply::SocksPassword),
+        Judged(LoginVerdict::Refused)
+    ]));
+    let mut h = shake("socks5h://u:p@p", "http://o.x/");
+    send(&mut h);
+    h.received(&[5, 2]).unwrap();
+    send(&mut h);
+    h.received(&[1, 0]).unwrap();
+    assert!(h.observations().eq([
+        Answered(Reply::SocksPassword),
+        Judged(LoginVerdict::Accepted),
+        PasswordDone
+    ]));
+}
+
+fn holds_secret(handshake: &mut Handshake) -> bool {
+    matches!(
+        handshake.step().unwrap(),
+        Step::Send {
+            disclosure: straumr_proxy::Disclosure::Private | straumr_proxy::Disclosure::Password,
+            ..
+        }
+    )
 }

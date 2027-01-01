@@ -78,7 +78,9 @@ impl Target {
         Self::at_path(scheme, host, port, "/")
     }
     fn at_path(scheme: &str, host: &str, port: u16, path: &str) -> Result<Self> {
-        let scheme = TargetScheme::parse(scheme)?;
+        Self::checked(TargetScheme::parse(scheme)?, host, port, path)
+    }
+    fn checked(scheme: TargetScheme, host: &str, port: u16, path: &str) -> Result<Self> {
         let port = std::num::NonZeroU16::new(port)
             .ok_or(Error::Invalid(crate::error::InvalidInput::TargetPort))?;
         Ok(Self {
@@ -91,10 +93,25 @@ impl Target {
     pub fn from_url(url: &Url) -> Result<Self> {
         Self::of_url(url, url.path())
     }
-    /// The same without the path, for what goes by the rest: the path can be long.
+    // HTTP admits names that proxy routing rejects. Keep the proxy host
+    // check and normalization even when the authority was checked by HTTP.
     #[cfg(feature = "http-connector")]
-    pub(crate) fn of_origin(url: &Url) -> Result<Self> {
-        Self::of_url(url, "/")
+    pub(crate) fn for_http(origin: straumr_dial::RouteOrigin<'_>, path: &str) -> Result<Self> {
+        use straumr_http_core::{Transport, WebScheme};
+        let scheme = match origin.scheme().transport() {
+            Transport::Plain => WebScheme::Http,
+            Transport::Tls => WebScheme::Https,
+        };
+        Self::checked(
+            TargetScheme::Web(scheme),
+            origin.host_str(),
+            origin.port(),
+            path,
+        )
+    }
+    #[cfg(feature = "http-connector")]
+    pub(crate) fn for_path(path: straumr_dial::RoutePath<'_>) -> Result<Self> {
+        Self::for_http(path.origin(), path.path())
     }
     fn of_url(url: &Url, path: &str) -> Result<Self> {
         Self::at_path(
@@ -184,14 +201,15 @@ impl Target {
     }
     /// Whether the engine of a PAC script is given more of the URL than its origin. CFNetwork shows
     /// the script no more than that all the same.
-    #[cfg(any(test, windows, target_os = "macos", feature = "pac"))]
-    fn shows_path(&self) -> bool {
+    #[cfg(any(
+        test,
+        windows,
+        target_os = "macos",
+        feature = "pac",
+        feature = "http-connector"
+    ))]
+    pub(crate) fn shows_path(&self) -> bool {
         matches!(self.scheme, TargetScheme::Web(web) if in_the_open(web))
-    }
-    /// The same of the target of this URL, without making one.
-    #[cfg(feature = "http-connector")]
-    pub(crate) fn would_show_path(url: &Url) -> bool {
-        straumr_http_core::WebScheme::parse(url.scheme()).is_some_and(in_the_open)
     }
     #[cfg(any(test, windows, target_os = "macos", feature = "pac"))]
     fn shown_as(&self, scheme: &str, default_port: u16) -> String {
@@ -217,15 +235,23 @@ impl fmt::Debug for Target {
 mod tests {
     use super::*;
     #[test]
-    fn isolated_tests_clear_every_route_variable() {
-        let mut names: Vec<_> = crate::RouteSlot::ALL
-            .iter()
-            .filter_map(|slot| slot.variable())
-            .collect();
-        names.extend(["NO_PROXY", "REQUEST_METHOD"]);
-        assert_eq!(names, straumr_test_support::PROXY_VARIABLES);
+    #[cfg(feature = "http-connector")]
+    fn checked_http_origins_preserve_proxy_identity_and_only_the_path() {
+        for url in [
+            "http://example.test./p?q",
+            "https://[::1]:444/a%2Fb?x",
+            "http://[::ffff:127.0.0.1]/",
+        ] {
+            let origin = straumr_dial::OriginHost::from_url(Url::parse(url).unwrap()).unwrap();
+            let target = Target::for_path(origin.route_path()).unwrap();
+            assert_eq!(target, Target::from_url(origin.url()).unwrap());
+            assert_eq!(target.path, origin.url().path());
+            assert_eq!(
+                Target::for_http(origin.routing_origin(), "/").unwrap().path,
+                "/"
+            );
+        }
     }
-
     #[test]
     fn discovery_schemes_follow_url_syntax() {
         let target = Target::parse("git+ssh://repo.test:22/path").unwrap();

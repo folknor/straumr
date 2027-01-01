@@ -53,6 +53,39 @@ fn accepted_over(
     (stream, connecting.join().unwrap())
 }
 
+#[test]
+fn paced_channel_returns_the_remainder_of_the_wire_block() {
+    use crate::{blocking::Stream as _, exchange::BLOCK};
+    let (mut server, mut client) = accepted(straumr_tls::tls::ProtocolVersion::TLSv1_3);
+    let clock = system();
+    let mut pace = Paced(Pace::new(Timeout::After(DRAIN)));
+    pace.0.watch(true, straumr_base::time::now(clock.as_ref()));
+    assert!(!pace.0.moved(BLOCK - 2));
+    let bounds = blocking::Bounds::new(
+        &clock,
+        Deadline::Never,
+        straumr_base::time::Remaining::For(DRAIN),
+    );
+    // Drain any post-handshake tickets before measuring one application record.
+    server.write_all(b"ready").unwrap();
+    let mut ready = [0; 5];
+    client.read_exact(&mut ready).unwrap();
+    assert_eq!(&ready, b"ready");
+    let before = client.get_mut().1.len();
+    assert_eq!(
+        server.channel.write_paced(b"x", bounds, &mut pace).unwrap(),
+        1
+    );
+    assert!(server.channel.tls.get_ref().pace.is_none());
+    let mut plain = [0];
+    client.read_exact(&mut plain).unwrap();
+    assert_eq!(&plain, b"x");
+    let sent = client.get_mut().1.len() - before;
+    assert!((3..BLOCK).contains(&sent));
+    assert!(!pace.0.moved(BLOCK - (sent - 2) - 1));
+    assert!(pace.0.moved(1));
+}
+
 /// The client takes nothing until the server has tried to close more than once. Over TCP there
 /// can be room for the goodbye by then, and the rest has to hold all the same.
 #[test]
@@ -127,9 +160,11 @@ fn a_socket_that_cannot_be_shut_is_told_again() {
     // Also to a driver, and although it would work now.
     stream.channel.tls.get_mut().socket = socket;
     assert_eq!(stream.close().unwrap_err().raw_os_error(), failed);
-    let again =
-        blocking::Stream::finish_writing(&mut stream, straumr_base::time::Remaining::For(DRAIN))
-            .unwrap_err();
+    let again = blocking::Stream::finish_writing(
+        &mut stream,
+        straumr_base::time::Remaining::For(DRAIN).into(),
+    )
+    .unwrap_err();
     assert_eq!(again.raw_os_error(), failed);
     assert_eq!(client.read(&mut [0]).unwrap(), 0);
 }
@@ -166,10 +201,14 @@ fn a_read_that_finds_the_end_answers_it() {
     assert_eq!(client.get_mut().read(&mut [0]).unwrap(), 0);
 }
 
-fn wire(reading_head: bool) -> (TcpStream, Wire) {
-    wire_to(reading_head, |address| TcpStream::connect(address).unwrap())
+use crate::blocking::listener::Registration;
+fn wire(registration: Registration) -> (TcpStream, Wire) {
+    wire_to(registration, |address| TcpStream::connect(address).unwrap())
 }
-fn wire_to<P>(reading_head: bool, connect: impl FnOnce(std::net::SocketAddr) -> P) -> (P, Wire) {
+fn wire_to<P>(
+    registration: Registration,
+    connect: impl FnOnce(std::net::SocketAddr) -> P,
+) -> (P, Wire) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let peer = connect(listener.local_addr().unwrap());
     let socket = blocking::Socket::new(listener.accept().unwrap().0).unwrap();
@@ -182,7 +221,7 @@ fn wire_to<P>(reading_head: bool, connect: impl FnOnce(std::net::SocketAddr) -> 
         opening: None,
         clock: system(),
         socket,
-        slot: Some(Arc::new(Slot::register(&inbound, reading_head, system()))),
+        slot: Some(Arc::new(Slot::register(&inbound, registration, system()))),
         read_end: Deadline::Never,
         write_end: Deadline::Never,
         pace: None,
@@ -208,7 +247,7 @@ fn fill(wire: &mut Wire) -> ErrorKind {
 
 #[test]
 fn only_the_wires_own_wait_expires_the_handshake() {
-    let (_peer, mut wire) = wire(false);
+    let (_peer, mut wire) = wire(Registration::Claimed);
     let end = Deadline::At(Reading::system());
     wire.read_end = end;
     wire.write_end = end;
@@ -247,7 +286,9 @@ fn only_the_wires_own_wait_expires_the_handshake() {
 #[test]
 fn a_peer_that_is_gone_is_reported_to_the_closer() {
     use straumr_test_support::{Peer, eventually, patience};
-    let (peer, mut wire) = wire_to(false, |address| Peer::connect_to_reset(address, patience()));
+    let (peer, mut wire) = wire_to(Registration::Claimed, |address| {
+        Peer::connect_to_reset(address, patience())
+    });
     drop(peer);
     eventually("the reset", || match wire.socket.peek(&mut [0]) {
         Err(error) if error.kind() == ErrorKind::WouldBlock => false,
@@ -278,7 +319,7 @@ fn a_peer_that_is_gone_is_reported_to_the_closer() {
 
 #[test]
 fn a_read_goes_on_after_its_time_but_a_record_does_not() {
-    let (mut peer, mut wire) = wire(false);
+    let (mut peer, mut wire) = wire(Registration::Claimed);
     wire.read_end = soon();
     let mut buf = [0; 4];
     let error = wire.read(&mut buf).unwrap_err();
@@ -311,7 +352,7 @@ fn a_read_goes_on_after_its_time_but_a_record_does_not() {
 fn a_read_on_a_clock_that_stands_still_comes_back() {
     const HOUR: Duration = Duration::from_secs(3600);
     straumr_test_support::watched(straumr_test_support::patience(), || {
-        let (_peer, mut wire) = wire(false);
+        let (_peer, mut wire) = wire(Registration::Claimed);
         let clock = straumr_test_support::HandClock::new();
         wire.clock = clock.handle();
         wire.slot = None;
@@ -356,7 +397,11 @@ fn a_stop_ends_the_wait_for_output_unless_that_is_the_goodbye() {
         (Fate::Forced, false, false, ConnectionAborted),
     ] {
         let at = format!("{fate:?} head={head} closing={closing}");
-        let (_peer, mut wire) = wire(head);
+        let (_peer, mut wire) = wire(if head {
+            Registration::Head
+        } else {
+            Registration::Claimed
+        });
         wire.closing = closing;
         wire.write_end = Deadline::after(Reading::system(), WRITE_TIME);
         let slot = Arc::clone(wire.slot.as_ref().unwrap());
@@ -438,7 +483,7 @@ fn a_look_does_not_wait_for_a_client_that_takes_nothing() {
             assert!(start.elapsed() < LOOK_TIME / 2, "{at}: not heard");
             let read = stream.try_read(
                 &mut buf,
-                straumr_base::time::Remaining::For(LOOK_TIME),
+                straumr_base::time::Remaining::For(LOOK_TIME).into(),
                 &mut { crate::tuning::PROBE_READS },
             );
             if ends && read.as_ref().is_ok_and(Option::is_some) {
@@ -509,14 +554,17 @@ fn a_stream_goes_by_the_clock_of_whoever_drives_it() {
             )
             .unwrap();
             let _peer = connecting.join().unwrap();
-            blocking::Stream::end_at(&mut stream, &drivers, end);
             let read = std::thread::scope(|scope| {
                 let reading = scope.spawn(|| {
                     blocking::Stream::read_within(
                         &mut stream,
                         &mut [0],
                         straumr_base::time::MAX_WAIT,
-                        straumr_base::time::Remaining::For(HOUR * 9),
+                        blocking::Bounds::new(
+                            &drivers,
+                            end,
+                            straumr_base::time::Remaining::For(HOUR * 9),
+                        ),
                     )
                 });
                 if !straumr_base::time::keeps_system_time(&*drivers) {
@@ -536,7 +584,7 @@ fn a_stream_goes_by_the_clock_of_whoever_drives_it() {
 /// peer that takes a little now and then would hold the place for ever.
 #[test]
 fn an_evicted_peer_gets_what_it_takes_at_once() {
-    let (_peer, mut wire) = wire(true);
+    let (_peer, mut wire) = wire(Registration::Head);
     wire.closing = true;
     wire.write_end = Deadline::after(Reading::system(), Duration::from_secs(5));
     let slot = Arc::clone(wire.slot.as_ref().unwrap());
@@ -556,7 +604,11 @@ fn an_evicted_peer_gets_what_it_takes_at_once() {
 fn a_connection_cut_off_did_not_lose_its_peer() {
     for (fate, drain) in [(Fate::Forced, DRAIN), (Fate::Stopped, Duration::ZERO)] {
         for head in [false, true] {
-            let (_peer, mut wire) = wire(head);
+            let (_peer, mut wire) = wire(if head {
+                Registration::Head
+            } else {
+                Registration::Claimed
+            });
             wire.closing = true;
             let slot = wire.slot.as_ref().unwrap();
             slot.set_drain(Timeout::After(drain));
@@ -590,7 +642,7 @@ fn a_record_not_sent_in_time_fails_the_outbox() {
         blocking::{outbox::Outbox, park::Poller},
         threads::Threads,
     };
-    let (_peer, mut wire) = wire(false);
+    let (_peer, mut wire) = wire(Registration::Claimed);
     let (poller, watcher) = Poller::start(
         system(),
         Threads::default(),
@@ -633,7 +685,7 @@ fn a_failed_queue_is_not_taken_for_the_end_of_the_peer() {
         blocking::{outbox::Outbox, park::Poller},
         threads::Threads,
     };
-    let (_peer, mut wire) = wire(false);
+    let (_peer, mut wire) = wire(Registration::Claimed);
     let (poller, watcher) = Poller::start(
         system(),
         Threads::default(),
@@ -668,7 +720,11 @@ fn a_failed_queue_is_not_taken_for_the_end_of_the_peer() {
 #[test]
 fn a_stop_is_not_taken_for_the_end_of_the_peer() {
     for head in [true, false] {
-        let (peer, mut wire) = wire(head);
+        let (peer, mut wire) = wire(if head {
+            Registration::Head
+        } else {
+            Registration::Claimed
+        });
         let slot = Arc::clone(wire.slot.as_ref().unwrap());
         slot.meet(Fate::Stopped);
         assert!(wire.remaining().is_ok());

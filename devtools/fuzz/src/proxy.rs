@@ -28,13 +28,13 @@ fn proxy_reply(data: &[u8], marks: &mut Marks) {
     // CONNECT may ask for as little as one byte at a time.
     loop {
         straumr_fuzz_engine::turn();
-        match h.step() {
-            Step::Send(bytes) => {
+        match h.step().unwrap() {
+            Step::Send { bytes, .. } => {
                 let n = bytes.len();
                 h.sent(n).unwrap();
             }
             Step::Flush => h.flushed().unwrap(),
-            Step::Login => {
+            Step::Login { .. } => {
                 if h.log_in().is_err() {
                     return;
                 }

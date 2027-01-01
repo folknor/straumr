@@ -5,7 +5,7 @@
 -- each part is by itself, so a change of one shows in full. chacha20 encrypts from block
 -- 1, as in a record, with one cipher for all messages. poly1305 is everything for one
 -- message: the state from its key, the message in one piece, the tag and the wiping.
--- both is Aead::seal with the five bytes of a record header, which adds the block that
+-- both is Aead::seal_with_nonce with the five bytes of a record header, which adds the block that
 -- the Poly1305 key comes from, and stitches the two together where the CPU has IFMA and
 -- the message 1 KiB. So both is not the sum of the parts.
 --

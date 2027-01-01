@@ -311,7 +311,7 @@ fn test_a_426_names_its_protocols_and_stays_in_http() {
 
 #[test]
 fn test_write_head_date_unless_set() {
-    let date = HttpDate::at(UnixSecond::new(0));
+    let date = HttpDate::clamped(UnixSecond::new(0));
     let mut conn = conn_after(GET);
     let mut out = Vec::new();
     let head = ResponseHeadRef::new(crate::FinalStatus::NO_CONTENT, &[], OutgoingBody::Empty);

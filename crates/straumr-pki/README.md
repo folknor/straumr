@@ -40,13 +40,13 @@ the client purpose and leaves authorization to the caller. A refusal carries
 its reason and, where known, the position in the original chain.
 
 For a chain that came with stapled OCSP responses or a CRL, make a `CertChain`
-with `CertChain::presented` and give it to `policy.trust().server(..)`.
+with `CertChain::presented` and give it to `policy.borrowed().server(..)`.
 
 ## What is here
 
 | Where | Contents |
 | --- | --- |
-| `CertificatePolicy`, `Trust` | Path validation with name constraints, certificate policies and revocation |
+| `CertificatePolicy`, `CertificatePolicyRef` | Path validation with name constraints, certificate policies and revocation |
 | `RootCertStore`, `DistrustList`, `CrlStore` | Trust anchors and exact pins, what is refused whatever they say, and revocation lists |
 | `ReferenceName` | The host that is asked for, matched against the names of a certificate |
 | `IssuerPolicy`, `signature_registry` | Which keys may issue, and which signatures count |

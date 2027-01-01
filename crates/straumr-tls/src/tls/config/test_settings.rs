@@ -1,9 +1,7 @@
 //! Changes to what a helper of a test has made. The trust in there has its type erased, so
 //! these find it again, and panic where a program could not have made the setting.
 
-use super::{
-    ClientConfigBuilder, ClientTarget, Common, ConfigError, ServerConfigBuilder, ServerIdentity,
-};
+use super::{ClientConfigBuilder, ClientTarget, Common, ServerConfigBuilder, ServerIdentity};
 use crate::tls::codec::{CipherSuite, GroupCode};
 use crate::tls::config::compile::CompiledClient;
 use crate::tls::trust::ServerAuth;
@@ -82,7 +80,7 @@ impl ServerConfigBuilder {
     /// Changes what is stapled.
     pub(crate) fn staple(
         mut self,
-        change: impl FnOnce(ServerIdentity) -> Result<ServerIdentity, ConfigError>,
+        change: impl FnOnce(ServerIdentity) -> Result<ServerIdentity, crate::tls::StapleError>,
     ) -> Self {
         self.settings.identity = change(self.settings.identity).unwrap();
         self

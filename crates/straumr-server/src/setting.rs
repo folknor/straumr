@@ -4,7 +4,7 @@ use std::{error::Error, fmt, io};
 /// A setting that cannot be used, or two that do not go together. Each variant is one
 /// reason. The `validate` methods return it, and it is the direct payload of the
 /// [`io::Error`] with the kind [`InvalidInput`](io::ErrorKind::InvalidInput) that
-/// binding, serving or making an acceptor fails with for it, see [`of`](Self::of).
+/// binding or serving returns for it, see [`of`](Self::of).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum InvalidSetting {
@@ -13,12 +13,12 @@ pub enum InvalidSetting {
     /// The end of the client's input cannot mean both that it has left and that it sends
     /// no further request.
     CancelWithKeepAlive,
-    /// The handler has no way to hear that the client has left. That takes
-    /// [`serve_with_context`](crate::blocking::Server::serve_with_context).
-    CancelWithoutContext,
     /// `web::App::request_timeout` cannot interrupt work on a blocking driver.
     #[cfg(all(feature = "web", feature = "tokio"))]
     RequestTimeoutWithoutTokio,
+    /// A stub may only serve loopback clients.
+    #[cfg(feature = "stub")]
+    NotLoopback,
     /// The server was given no listener.
     NoListener,
     /// The last listener would have a number above [`usize::MAX`].
@@ -39,11 +39,11 @@ impl InvalidSetting {
     pub fn setting(self) -> &'static str {
         match self {
             Self::BlockingClock => "Clocks::monotonic",
-            Self::CancelWithKeepAlive | Self::CancelWithoutContext => {
-                "blocking::Config::cancel_on_disconnect"
-            }
+            Self::CancelWithKeepAlive => "blocking::Monitoring::Disconnect",
             #[cfg(all(feature = "web", feature = "tokio"))]
             Self::RequestTimeoutWithoutTokio => "web::App::request_timeout",
+            #[cfg(feature = "stub")]
+            Self::NotLoopback => "stub::Stub::from_listener",
             Self::NoListener => "listeners",
             Self::ListenerNumbers => "listener",
             Self::UnknownProtocol | Self::Http11Missing => "tls::ServerConfig::alpn_protocols",
@@ -55,11 +55,12 @@ impl fmt::Display for InvalidSetting {
         f.write_str(match self {
             Self::BlockingClock => "a blocking server needs an independent clock",
             Self::CancelWithKeepAlive => {
-                "cancel_on_disconnect requires exchange.keep_alive to be false"
+                "disconnect monitoring requires exchange.keep_alive to be false"
             }
-            Self::CancelWithoutContext => "cancel_on_disconnect requires a handler with a context",
             #[cfg(all(feature = "web", feature = "tokio"))]
             Self::RequestTimeoutWithoutTokio => "request_timeout cannot run on a blocking driver",
+            #[cfg(feature = "stub")]
+            Self::NotLoopback => "a stub requires a loopback address",
             Self::NoListener => "the server needs at least one listener",
             Self::ListenerNumbers => {
                 "the number of the first listener leaves too few for the others"

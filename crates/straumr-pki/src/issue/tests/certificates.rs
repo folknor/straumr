@@ -100,7 +100,10 @@ fn an_authority_has_a_subject() {
         (alloc::vec![usage(Ku::DIGITAL_SIGNATURE)], false),
         (alloc::vec![basic(true, None)], true),
         (
-            alloc::vec![basic(true, Some(0)), usage(Ku::DIGITAL_SIGNATURE)],
+            alloc::vec![
+                basic(true, Some(crate::x509::CertificateCount(0))),
+                usage(Ku::DIGITAL_SIGNATURE)
+            ],
             true,
         ),
         (

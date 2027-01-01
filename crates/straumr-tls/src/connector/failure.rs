@@ -15,12 +15,25 @@ use straumr_base::Shown;
 pub(super) enum Failure {
     /// The host in the URL is no name or address that a certificate can be checked for.
     ServerName,
+    /// The resolver and transport disagree about whether TLS is required.
+    TlsMismatch,
     /// Buffer sizes must be positive.
     ZeroBuffer(super::UreqBuffer),
     Lookup(io::Error),
     Dial(io::Error),
     /// As the [`TlsStream`](crate::TlsStream) returned it.
-    Stream(io::Error),
+    Stream {
+        during: Operation,
+        error: io::Error,
+    },
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Operation {
+    Handshake,
+    Read,
+    Write,
+    Flush,
 }
 
 /// The destination of a connector operation.
@@ -63,14 +76,12 @@ pub struct UreqReport<'a> {
     pub role: UreqRole,
     /// The operation, when marked by the connector.
     pub stage: Option<UreqStage>,
-    /// Number of enclosing marked streams.
-    pub depth: usize,
+    start: Layer<'a>,
     /// The original I/O error, when available. It can include sensitive text.
     pub cause: Option<&'a io::Error>,
 }
 struct Marked {
     role: UreqRole,
-    stage: UreqStage,
     failure: Failure,
 }
 impl fmt::Debug for Marked {
@@ -94,24 +105,25 @@ where
 }
 impl straumr_base::QuotesNobody for Marked {}
 impl Failure {
-    pub(super) fn at(self, role: UreqRole, stage: UreqStage) -> ureq::Error {
+    pub(super) fn at(self, role: UreqRole) -> ureq::Error {
         ureq::Error::Other(Box::new(Marked {
             role,
-            stage,
             failure: self,
         }))
     }
-}
-impl From<Failure> for ureq::Error {
-    fn from(failure: Failure) -> Self {
-        let stage = match failure {
-            Failure::ZeroBuffer(_) => UreqStage::Configuration,
-            Failure::ServerName => UreqStage::Name,
-            Failure::Dial(_) => UreqStage::Dial,
-            Failure::Lookup(_) => UreqStage::Lookup,
-            Failure::Stream(_) => UreqStage::Handshake,
-        };
-        failure.at(UreqRole::Unknown, stage)
+    fn stage(&self) -> UreqStage {
+        match self {
+            Self::ZeroBuffer(_) | Self::TlsMismatch => UreqStage::Configuration,
+            Self::ServerName => UreqStage::Name,
+            Self::Dial(_) => UreqStage::Dial,
+            Self::Lookup(_) => UreqStage::Lookup,
+            Self::Stream { during, .. } => match during {
+                Operation::Handshake => UreqStage::Handshake,
+                Operation::Read => UreqStage::Read,
+                Operation::Write => UreqStage::Write,
+                Operation::Flush => UreqStage::Flush,
+            },
+        }
     }
 }
 
@@ -124,21 +136,22 @@ impl Failure {
     /// Somebody else's error goes no further than `source()`: it may quote anything.
     fn cause(&self) -> Option<&io::Error> {
         match self {
-            Self::ZeroBuffer(_) | Self::ServerName => None,
+            Self::ZeroBuffer(_) | Self::TlsMismatch | Self::ServerName => None,
             Self::Lookup(error) | Self::Dial(error) => Some(error),
-            Self::Stream(error) => Some(transport_error(error).unwrap_or(error)),
+            Self::Stream { error, .. } => Some(transport_error(error).unwrap_or(error)),
         }
     }
 
     /// The error of the TLS over this very connection.
     fn tls(&self) -> Option<&Error> {
         match self {
-            Self::Stream(error) => StreamFailure::of(error).tls(),
+            Self::Stream { error, .. } => StreamFailure::of(error).tls(),
             _ => None,
         }
     }
 }
 
+#[derive(Clone, Copy)]
 enum Layer<'a> {
     Request(&'a ureq::Error),
     Body(&'a io::Error),
@@ -154,70 +167,99 @@ impl<'a> UreqReport<'a> {
     pub fn of_body(error: &'a io::Error) -> Option<Self> {
         Self::walk(Layer::Body(error))
     }
-    fn walk(mut layer: Layer<'a>) -> Option<Self> {
-        let mut role = UreqRole::Unknown;
-        let mut stage = None;
-        let mut depth = 0;
-        let mut cause = None;
+    fn walk(start: Layer<'a>) -> Option<Self> {
+        let mut layer = start;
+        let mut last = None;
         let failure = loop {
-            layer = match layer {
-                Layer::Request(error) => match error {
-                    ureq::Error::Timeout(reason) => break UreqFailure::Timeout(*reason),
-                    ureq::Error::HostNotFound => break UreqFailure::Lookup(None),
-                    ureq::Error::Io(error) => Layer::Body(error),
-                    ureq::Error::Other(other) => Layer::Mark(other.downcast_ref()?),
-                    _ => return None,
-                },
-                Layer::Body(error) => match carried(error) {
-                    Some(error) => Layer::Request(error),
-                    None => break UreqFailure::Io(error),
-                },
-                Layer::Mark(mark) => {
-                    if stage.is_some() {
-                        depth += 1;
-                    }
-                    role = mark.role;
-                    stage = Some(mark.stage);
-                    cause = mark.failure.cause();
-                    match &mark.failure {
-                        Failure::ZeroBuffer(buffer) => break UreqFailure::ZeroBuffer(*buffer),
-                        Failure::ServerName => break UreqFailure::ServerName,
-                        Failure::Lookup(error) => break UreqFailure::Lookup(Some(error)),
-                        Failure::Dial(error) => break UreqFailure::Connection(error),
-                        Failure::Stream(error) => match StreamFailure::of(error) {
-                            StreamFailure::Truncated(_) => break UreqFailure::Connection(error),
-                            StreamFailure::Tls(tls) => {
-                                break if tls.class() == TlsFailureClass::Peer {
-                                    UreqFailure::Peer(tls)
-                                } else {
-                                    UreqFailure::Local(tls)
-                                };
-                            }
-                            StreamFailure::Transport(e) => Layer::Transport(e),
-                            _ => Layer::Transport(error),
-                        },
-                    }
-                }
-                Layer::Transport(said) => match carried(said) {
-                    Some(ureq::Error::Timeout(reason)) => break UreqFailure::Timeout(*reason),
-                    Some(ureq::Error::Io(error)) => Layer::Transport(error),
-                    Some(ureq::Error::Other(other)) => match other.downcast_ref() {
-                        Some(mark) => Layer::Mark(mark),
-                        None => break UreqFailure::Io(said),
-                    },
-                    Some(_) => break UreqFailure::Io(said),
-                    None if Error::of(said).is_some() => break UreqFailure::Io(said),
-                    None => break UreqFailure::Connection(said),
-                },
+            if let Layer::Mark(mark) = layer {
+                last = Some(mark);
+            }
+            match layer.step()? {
+                Ok(next) => layer = next,
+                Err(failure) => break failure,
             }
         };
         Some(Self {
             failure,
-            role,
-            stage,
-            depth,
-            cause,
+            start,
+            role: last.map_or(UreqRole::Unknown, |m| m.role),
+            stage: last.map(|m| m.failure.stage()),
+            cause: last.and_then(|m| m.failure.cause()),
         })
+    }
+
+    /// Enclosing connector operations, outermost first. The innermost
+    /// operation is reported separately by [`Self::role`] and [`Self::stage`].
+    pub fn enclosing(&self) -> impl Iterator<Item = (UreqRole, UreqStage)> + 'a {
+        let mut layer = Some(self.start);
+        let mut prior = None;
+        core::iter::from_fn(move || {
+            loop {
+                let current = layer.take()?;
+                layer = current.step()?.ok();
+                if let Layer::Mark(mark) = current
+                    && let Some(pair) = prior.replace((mark.role, mark.failure.stage()))
+                {
+                    return Some(pair);
+                }
+            }
+        })
+    }
+}
+
+impl<'a> Layer<'a> {
+    fn step(self) -> Option<Result<Self, UreqFailure<'a>>> {
+        let next = match self {
+            Layer::Request(error) => match error {
+                ureq::Error::Timeout(reason) => return Some(Err(UreqFailure::Timeout(*reason))),
+                ureq::Error::HostNotFound => return Some(Err(UreqFailure::Lookup(None))),
+                ureq::Error::Io(error) => Layer::Body(error),
+                ureq::Error::Other(other) => Layer::Mark(other.downcast_ref()?),
+                _ => return None,
+            },
+            Layer::Body(error) => match carried(error) {
+                Some(error) => Layer::Request(error),
+                None => return Some(Err(UreqFailure::Io(error))),
+            },
+            Layer::Mark(mark) => match &mark.failure {
+                Failure::ZeroBuffer(buffer) => return Some(Err(UreqFailure::ZeroBuffer(*buffer))),
+                Failure::TlsMismatch => return Some(Err(UreqFailure::TlsMismatch)),
+                Failure::ServerName => return Some(Err(UreqFailure::ServerName)),
+                Failure::Lookup(error) => return Some(Err(UreqFailure::Lookup(Some(error)))),
+                Failure::Dial(error) => return Some(Err(UreqFailure::Connection(error))),
+                Failure::Stream { error, .. } => match StreamFailure::of(error) {
+                    StreamFailure::Truncated(_) => {
+                        return Some(Err(UreqFailure::Connection(error)));
+                    }
+                    StreamFailure::Tls(tls) => {
+                        return Some(Err(match tls.class() {
+                            TlsFailureClass::Peer => UreqFailure::Peer(tls),
+                            TlsFailureClass::Local => UreqFailure::Local(tls),
+                            TlsFailureClass::Truncated => UreqFailure::Connection(error),
+                        }));
+                    }
+                    StreamFailure::Transport(e) => Layer::Transport(e),
+                    StreamFailure::Unmarked => Layer::Transport(error),
+                    StreamFailure::EarlierPanic
+                    | StreamFailure::Closed
+                    | StreamFailure::Wait(_) => return Some(Err(UreqFailure::Io(error))),
+                },
+            },
+            Layer::Transport(said) => match carried(said) {
+                Some(ureq::Error::Timeout(reason)) => {
+                    return Some(Err(UreqFailure::Timeout(*reason)));
+                }
+                Some(ureq::Error::Io(error)) => Layer::Transport(error),
+                Some(ureq::Error::Other(other)) => match other.downcast_ref() {
+                    Some(mark) => Layer::Mark(mark),
+                    None => return Some(Err(UreqFailure::Io(said))),
+                },
+                Some(_) => return Some(Err(UreqFailure::Io(said))),
+                None if Error::of(said).is_some() => return Some(Err(UreqFailure::Io(said))),
+                None => return Some(Err(UreqFailure::Connection(said))),
+            },
+        };
+        Some(Ok(next))
     }
 }
 
@@ -235,10 +277,11 @@ impl fmt::Display for Failure {
             Self::ZeroBuffer(super::UreqBuffer::Output) => {
                 f.write_str("zero ureq output buffer size")
             }
+            Self::TlsMismatch => f.write_str("inconsistent TLS requirement"),
             Self::ServerName => f.write_str("invalid TLS server name"),
             Self::Lookup(_) => f.write_str("the lookup of the host failed"),
             Self::Dial(_) => f.write_str("the connection could not be set up"),
-            Self::Stream(_) => match self.tls() {
+            Self::Stream { .. } => match self.tls() {
                 Some(tls) => tls.fmt(f),
                 None => f.write_str("the connection under TLS failed"),
             },
@@ -248,11 +291,12 @@ impl fmt::Display for Failure {
 impl fmt::Debug for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let (name, error) = match self {
+            Self::TlsMismatch => return f.write_str("TlsMismatch"),
             Self::ServerName => return f.write_str("ServerName"),
             Self::ZeroBuffer(buffer) => return f.debug_tuple("ZeroBuffer").field(buffer).finish(),
             Self::Lookup(error) => ("Lookup", error),
             Self::Dial(error) => ("Dial", error),
-            Self::Stream(error) => ("Stream", error),
+            Self::Stream { error, .. } => ("Stream", error),
         };
         f.debug_tuple(name).field(&Shown::new(error)).finish()
     }
@@ -316,6 +360,8 @@ pub enum UreqFailure<'a> {
     Timeout(ureq::Timeout),
     /// The host is no name or address that a certificate can be checked for.
     ServerName,
+    /// The resolver and transport disagree about whether TLS is required.
+    TlsMismatch,
     /// Buffer sizes must be positive.
     ZeroBuffer(super::UreqBuffer),
     /// The host was not found, or has no address of the family that ureq is to use, which is
@@ -379,6 +425,7 @@ impl fmt::Debug for UreqFailure<'_> {
         match self {
             Self::Timeout(reason) => f.debug_tuple("Timeout").field(reason).finish(),
             Self::ZeroBuffer(buffer) => f.debug_tuple("ZeroBuffer").field(buffer).finish(),
+            Self::TlsMismatch => f.write_str("TlsMismatch"),
             Self::ServerName => f.write_str("ServerName"),
             Self::Lookup(error) => f
                 .debug_tuple("Lookup")
@@ -406,6 +453,13 @@ mod tests {
 
     /// As it reaches the caller, straight and by way of a body's reader, whose error is of
     /// the kind that ends no body and goes back to what it was.
+    fn handshake(error: io::Error) -> Failure {
+        Failure::Stream {
+            during: Operation::Handshake,
+            error,
+        }
+    }
+
     fn told(error: ureq::Error, check: impl Fn(Option<UreqFailure<'_>>)) {
         check(UreqFailure::of(&error));
         let read = error.into_io();
@@ -415,6 +469,12 @@ mod tests {
 
     #[test]
     fn every_failure_of_a_stream_has_its_layer() {
+        told(
+            handshake(crate::stream::earlier_panic()).at(UreqRole::Origin),
+            |failure| {
+                assert!(matches!(failure, Some(UreqFailure::Io(_))));
+            },
+        );
         for (error, peer) in [
             (Error::Certificate(CertificateReason::Expired.into()), true),
             (Error::AlertReceived(AlertDescription::InternalError), true),
@@ -461,15 +521,15 @@ mod tests {
             ),
             (Error::Limit(TlsLimit::WriteKeyRecords(23_726_566)), false),
         ] {
-            let stream = Failure::Stream(error.clone().into_io());
-            told(stream.into(), |failure| match failure {
+            let stream = handshake(error.clone().into_io());
+            told(stream.at(UreqRole::Unknown), |failure| match failure {
                 Some(UreqFailure::Peer(found)) if peer => assert_eq!(*found, error),
                 Some(UreqFailure::Local(found)) if !peer => assert_eq!(*found, error),
                 other => panic!("{error:?}: {other:?}"),
             });
         }
         let end = || Error::Truncated.into_io();
-        told(Failure::Stream(end()).into(), |failure| {
+        told(handshake(end()).at(UreqRole::Unknown), |failure| {
             let Some(UreqFailure::Connection(found)) = failure else {
                 panic!("{failure:?}");
             };
@@ -488,6 +548,12 @@ mod tests {
             }
         };
         let reset = || io::Error::from(ErrorKind::ConnectionReset);
+        let marked = |e| handshake(crate::stream::marked_transport(e)).at(UreqRole::Origin);
+        assert_eq!(kind(marked(reset())), Ok(ErrorKind::ConnectionReset));
+        assert!(matches!(
+            UreqFailure::of(&marked(Error::BadRecordMac.into_io())),
+            Some(UreqFailure::Io(_))
+        ));
         assert_eq!(kind(reset().into()), Ok(ErrorKind::ConnectionReset));
         // As the adapter for TLS wraps what a block's second try could repeat.
         let whole = ureq::Error::Other(Box::new(io::Error::other("secret")));
@@ -500,7 +566,7 @@ mod tests {
         // The layer below was a connector of ours, and knows.
         let mac = || Error::BadRecordMac.into_io();
         assert_eq!(
-            kind(Failure::Stream(mac()).into()).unwrap_err(),
+            kind(handshake(mac()).at(UreqRole::Unknown)).unwrap_err(),
             "Peer(BadRecordMac)"
         );
         // One of others knows, and cannot tell us.
@@ -548,24 +614,24 @@ mod tests {
         for failure in [
             Failure::Lookup(secret()),
             Failure::Dial(secret()),
-            Failure::Stream(secret()),
+            handshake(secret()),
         ] {
             assert_eq!(failure.source().unwrap().to_string(), "secret");
-            let error = ureq::Error::from(failure);
+            let error = failure.at(UreqRole::Unknown);
             let shown = format!("{error} {error:?} {:?}", UreqFailure::of(&error));
             assert!(!shown.contains("secret"), "{shown}");
         }
         // Nor is anybody of ours left out.
         let ours = || io::Error::other(Error::BadRecordMac);
-        for failure in [Failure::Lookup, Failure::Dial, Failure::Stream].map(|of| of(ours())) {
-            let shown = format!("{:?}", ureq::Error::from(failure));
+        for failure in [Failure::Lookup, Failure::Dial, handshake].map(|of| of(ours())) {
+            let shown = format!("{:?}", failure.at(UreqRole::Unknown));
             assert!(shown.contains("BadRecordMac"), "{shown}");
         }
         // One that only passes a TLS error on is no link of its own.
         let tls = Error::Entropy(straumr_crypto::rng::RngError::Entropy(
             straumr_base::entropy::EntropyError::Unavailable,
         ));
-        let failure = Failure::Stream(tls.clone().into_io());
+        let failure = handshake(tls.clone().into_io());
         assert_eq!(failure.to_string(), tls.to_string());
         assert_eq!(
             failure.source().unwrap().to_string(),
@@ -576,18 +642,24 @@ mod tests {
     #[test]
     fn wrapped_handshakes_keep_their_role_and_stage() {
         for role in [UreqRole::Proxy, UreqRole::Origin] {
-            let inner =
-                Failure::Stream(Error::BadRecordMac.into_io()).at(role, UreqStage::Handshake);
-            let outer =
-                Failure::Stream(io::Error::other(inner)).at(UreqRole::Origin, UreqStage::Read);
+            let mut inner = handshake(Error::BadRecordMac.into_io()).at(role);
+            for _ in 0..256 {
+                inner = ureq::Error::Io(io::Error::other(inner));
+            }
+            let outer = Failure::Stream {
+                during: Operation::Read,
+                error: crate::stream::marked_transport(io::Error::other(inner)),
+            }
+            .at(UreqRole::Origin);
             let body = io::Error::other(outer);
             for report in [
                 UreqReport::of_body(&body),
                 UreqReport::of(carried(&body).unwrap()),
             ] {
                 let report = report.unwrap();
+                assert!(report.enclosing().eq([(UreqRole::Origin, UreqStage::Read)]));
                 assert_eq!(
-                    (report.role, report.stage, report.depth),
+                    (report.role, report.stage, report.enclosing().count()),
                     (role, Some(UreqStage::Handshake), 1)
                 );
                 assert!(matches!(

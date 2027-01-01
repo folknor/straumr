@@ -14,7 +14,7 @@ use std::time::Duration;
 use straumr_bench::figure::field;
 use straumr_server::tls::{Acceptor, Identity};
 use straumr_server::web::{App, Config, Http2, blocking, runtime};
-use straumr_server::{Admission, ListenerEvent};
+use straumr_server::{Admission, DrainReport, ListenerEvent};
 
 /// A server on a thread of its own, and how to end it.
 struct Serving {
@@ -51,7 +51,7 @@ impl Serving {
                 };
                 let handle = server.shutdown_handle();
                 let thread = name
-                    .spawn(move || server.serve().map(|report| report.survivors))
+                    .spawn(move || server.serve().map(DrainReport::survivors))
                     .map_err(failed)?;
                 (Box::new(move || handle.shutdown()), None, thread)
             } else {
@@ -111,9 +111,10 @@ impl Serving {
                 !matches!(
                     event,
                     ListenerEvent::Listening { .. }
-                        | ListenerEvent::Stopping { forced: false }
-                        | ListenerEvent::Drained { survivors: 0, .. }
-                )
+                        | ListenerEvent::Stopping {
+                            kind: straumr_server::StopKind::Graceful
+                        }
+                ) && !matches!(event, ListenerEvent::Drained { report } if report.survivors() == 0)
             })
             .collect();
         if let Some(event) = events.iter().find(|event| !may(event)) {
@@ -130,7 +131,7 @@ fn identity(common: &Common) -> Result<Acceptor, Failure> {
     let (leaf, key) = (read_fixture(&common.leaf)?, read_fixture(&common.key)?);
     Identity::from_der(vec![leaf], &key)
         .map_err(io::Error::from)
-        .and_then(Acceptor::new)
+        .and_then(|identity| Acceptor::new(identity).map_err(io::Error::from))
         .map_err(|e| format!("the server's identity: {e}"))
 }
 

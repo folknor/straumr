@@ -123,6 +123,9 @@ impl<S> TlsStream<S> {
         conn: Connection,
         clock: &dyn Clock,
     ) -> io::Result<Self> {
+        // Even a current Tokio runtime can lack I/O support. Registering
+        // a descriptor there panics. Callers with a reactor can supply its
+        // wait explicitly, while the bounded crew works on every executor.
         Self::handshake_with::<W, _>(io, conn, clock, |r| wait_ready(r, straumr_host::SAMPLE)).await
     }
     /// With a wait of the application for the descriptor of the signer. What that owns goes apart from
@@ -148,7 +151,10 @@ impl<S> TlsStream<S> {
                 .map_err(StreamError)
         }
     }
-    async fn handshake_with<W: Wire<S>, F: Future<Output = Result<(), Error>>>(
+    pub(in crate::stream) async fn handshake_with<
+        W: Wire<S>,
+        F: Future<Output = Result<(), Error>>,
+    >(
         io: S,
         conn: Connection,
         clock: &dyn Clock,
@@ -195,11 +201,8 @@ impl<S> TlsStream<S> {
                         .await_signer_async::<W>(wait, turn, &mut shaking.storage)
                         .await?;
                     if let Err(error) = signed {
-                        stream.conn.abort_with_alert(error.alert());
-                        return Err(at_once::<W, _>(|port| {
-                            stream.unsigned(port, StreamStop::send(error))
-                        })
-                        .await);
+                        let failure = stream.conn.fail_locally(error);
+                        return Err(at_once::<W, _>(|port| stream.unsigned(port, failure)).await);
                     }
                 }
                 Err(error) => return Err(stream.never_opened(error)),
@@ -315,8 +318,7 @@ impl<S> TlsStream<S> {
                     result = done.result;
                 }
                 Err(error) => {
-                    self.conn.abort_with_alert(error.alert());
-                    result = Err(StreamStop::send(error));
+                    result = Err(self.conn.fail_locally(error));
                 }
             }
         } else {

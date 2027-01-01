@@ -242,8 +242,8 @@ fn observed(settings: Settings, replies: &[Vec<&[u8]>]) -> Vec<Event> {
     let (mut incoming, mut request) = (Vec::new(), Vec::new());
     let end = loop {
         straumr_fuzz_engine::turn();
-        let result = match handshake.step() {
-            Step::Send(bytes) => {
+        let result = match handshake.step().unwrap() {
+            Step::Send { bytes, .. } => {
                 request.extend_from_slice(bytes);
                 let n = bytes.len();
                 handshake.sent(n).unwrap();
@@ -265,7 +265,7 @@ fn observed(settings: Settings, replies: &[Vec<&[u8]>]) -> Vec<Event> {
                 let now: Vec<u8> = incoming.drain(..max.min(incoming.len())).collect();
                 handshake.received(&now)
             }
-            Step::Login => handshake.log_in(),
+            Step::Login { .. } => handshake.log_in(),
             Step::Open => {
                 assert!(incoming.is_empty(), "the tunnel begins after the reply");
                 break End::Open {
@@ -275,7 +275,7 @@ fn observed(settings: Settings, replies: &[Vec<&[u8]>]) -> Vec<Event> {
             step @ (Step::Reconnect | Step::Failed) => panic!("{step:?}"),
         };
         if let Err(error) = result {
-            assert_eq!(handshake.step(), Step::Failed);
+            assert_eq!(handshake.step().unwrap(), Step::Failed);
             break ended(error);
         }
     };

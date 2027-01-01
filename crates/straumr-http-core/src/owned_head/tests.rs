@@ -366,7 +366,7 @@ fn a_changed_head_stays_within_the_ceilings() {
     let mut head = received("GET / HTTP/1.0\r\n\r\n");
 
     let rest = "GET / HTTP/1.0\r\n".len();
-    let path = format!("/{}", "p".repeat(ceilings.max_start_line() - rest));
+    let path = format!("/{}", "p".repeat(ceilings.max_start_line().0 - rest));
     assert_eq!(
         head.set_path(&format!("{path}p")),
         over(ceilings.over_start_line().into())
@@ -377,14 +377,14 @@ fn a_changed_head_stays_within_the_ceilings() {
     assert_eq!(head.view().path(), path);
     head.set_path("/").unwrap();
 
-    let value = vec![b'v'; ceilings.max_header_bytes() - "x: \r\n\r\n".len()];
+    let value = vec![b'v'; ceilings.max_header_bytes().0 - "x: \r\n\r\n".len()];
     head.set_headers(&[("x", Some(&value))]).unwrap();
     let all = head.clone();
     let more = head.set_headers(&[("y", Some(b""))]);
     assert_eq!(more, over(ceilings.over_header_bytes().into()));
     assert_eq!(head, all);
 
-    let mut many = vec![("X", Some(&b""[..])); ceilings.max_headers()];
+    let mut many = vec![("X", Some(&b""[..])); ceilings.max_headers().0];
     head.set_headers(&many).unwrap();
     assert_eq!(head.view().headers().len(), many.len());
     many.push(("x", None));
@@ -461,10 +461,10 @@ fn a_built_head_is_refused_for_what_the_parser_refuses() {
 #[test]
 fn a_built_head_has_the_budgets_of_the_parser() {
     let limits = Limits::new()
-        .try_with_max_start_line(24)
-        .and_then(|l| l.try_with_max_header_bytes(40))
-        .and_then(|l| l.try_with_max_field_line(20))
-        .and_then(|l| l.try_with_max_headers(3));
+        .try_with_max_start_line(crate::ByteCount(24))
+        .and_then(|l| l.try_with_max_header_bytes(crate::ByteCount(40)))
+        .and_then(|l| l.try_with_max_field_line(crate::ByteCount(20)))
+        .and_then(|l| l.try_with_max_headers(crate::FieldCount(3)));
     let limits = limits.unwrap();
     let method = crate::Method::GET;
     for path in 0..12 {
@@ -480,7 +480,9 @@ fn a_built_head_has_the_budgets_of_the_parser() {
                 }
                 wire.extend_from_slice(b"\r\n");
                 for total in [30, 45, 64] {
-                    let limits = limits.try_with_max_head_bytes(total).unwrap();
+                    let limits = limits
+                        .try_with_max_head_bytes(crate::ByteCount(total))
+                        .unwrap();
                     let mut slots = [FieldSpan::default(); 8];
                     let parsed = match parse_request_head(&wire, &limits, &mut slots) {
                         Ok(Parsed::Complete { head, .. }) => Ok(head.view().to_owned()),
@@ -497,10 +499,10 @@ fn a_built_head_has_the_budgets_of_the_parser() {
     }
     // It takes no more fields than it has room for.
     let many = Limits::new()
-        .try_with_max_headers(crate::tuning::MAX_FIELDS)
+        .try_with_max_headers(crate::FieldCount(crate::tuning::MAX_FIELDS))
         .unwrap();
     for limits in [limits, many] {
-        let mut left = limits.max_head_bytes() - b"GET / HTTP/1.1\r\n".len();
+        let mut left = limits.max_head_bytes().0 - b"GET / HTTP/1.1\r\n".len();
         let mut over = false;
         let endless = std::iter::from_fn(|| {
             assert!(!over, "there is no room for it");

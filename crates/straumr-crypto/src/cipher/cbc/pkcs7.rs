@@ -5,11 +5,11 @@ use crate::ct::{ConstantTimeEq, ConstantTimeLess, declassify};
 /// The input length is public. For aligned, nonempty inputs the entire last
 /// block is checked before releasing the verdict and, on success, the length.
 /// The caller owns the buffer and handles rejection and wiping.
-pub(crate) fn pkcs7_unpad(buf: &[u8]) -> Option<usize> {
+pub(in crate::cipher) fn pkcs7_unpad(buf: &[u8]) -> Option<usize> {
     let block_octets = u8::try_from(super::Cbc::BLOCK_LEN).ok()?;
     let block_size = usize::from(block_octets);
     let len = buf.len();
-    if len == 0 || !len.is_multiple_of(block_size) {
+    if !super::valid_cbc_ciphertext_len(len) {
         return None;
     }
 

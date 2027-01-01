@@ -176,6 +176,37 @@ pub enum PathOperation {
     Cleanup,
 }
 
+/// The stop the listener has acted on. A graceful stop may be followed by a forced one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopKind {
+    Graceful,
+    Forced,
+}
+
+/// The count at the end of the drain, before lingering work can leave or be
+/// cancelled by the runtime. A forced or expired drain can also have no survivors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrainReport {
+    Clean,
+    Expired { survivors: usize },
+    Forced { survivors: usize },
+}
+impl DrainReport {
+    pub const fn survivors(self) -> usize {
+        match self {
+            Self::Clean => 0,
+            Self::Expired { survivors } | Self::Forced { survivors } => survivors,
+        }
+    }
+    pub const fn reason(self) -> DrainReason {
+        match self {
+            Self::Clean => DrainReason::Clean,
+            Self::Expired { .. } => DrainReason::Expired,
+            Self::Forced { .. } => DrainReason::Forced,
+        }
+    }
+}
+
 /// How the server finished draining its connections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DrainReason {

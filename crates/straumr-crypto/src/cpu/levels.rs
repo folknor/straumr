@@ -19,97 +19,37 @@ const fn level(name: &'static str, features: &[&str]) -> Level {
     }
 }
 
-// The typed constants and the list used by the environment parser share rows.
+// The shared masks are x86 profiles on the bench host and portable
+// everywhere else. Never ask another target to resolve an x86 feature.
 macro_rules! profiles {
-    ($($(#[$attr:meta])* $id:ident = $row:expr,)+) => {
+    ($($kind:ident $id:ident $name:literal $features:tt,)+) => {
+        profiles!(@collect [] $($kind $id $name $features,)+);
+    };
+    (@collect [$($rows:tt)*] shared $id:ident $name:literal $features:tt, $($tail:tt)*) => {
+        profiles!(@collect [$($rows)* $id = level($name, if cfg!(target_arch="x86_64") { &$features } else { &[] }),] $($tail)*);
+    };
+    (@collect [$($rows:tt)*] x86 $id:ident $name:literal $features:tt, $($tail:tt)*) => {
+        profiles!(@collect [$($rows)* #[cfg(target_arch="x86_64")] $id = level($name, &$features),] $($tail)*);
+    };
+    (@collect [$($rows:tt)*] arm $id:ident $name:literal $features:tt, $($tail:tt)*) => {
+        profiles!(@collect [$($rows)* #[cfg(target_arch="aarch64")] $id = level($name, &$features),] $($tail)*);
+    };
+    (@collect [$($(#[$attr:meta])* $id:ident = $row:expr,)+]) => {
+        use super::{Level, level};
         impl Level {
             /// Takes nothing away.
             pub const HOST: Self = Level { name: "host", features: None };
             $($(#[$attr])* pub const $id: Self = $row;)+
         }
-        pub(crate) const LEVELS: &[Level] = &[$($(#[$attr])* Level::$id,)+ Level::HOST];
+        pub(crate) const LEVELS: &[Level] = &[
+            $($(#[$attr])* Level::$id,)+
+            Level::HOST
+        ];
     };
 }
 
-// From nothing to everything. The rows that name no real CPU separate
-// features that usually come together, so that no kernel leans on a
-// neighbour's.
-#[cfg(target_arch = "x86_64")]
-profiles! {
-    PORTABLE = level("portable", &[]),
-    AES_ONLY = level("aes-only", &["aes"]),
-    CLMUL_ONLY = level("clmul-only", &["pclmulqdq", "ssse3"]),
-    WESTMERE = level("westmere", &["sse4.2", "aes", "pclmulqdq"]),
-    SANDYBRIDGE = level("sandybridge", &["avx", "aes", "pclmulqdq"]),
-    AVX2_NO_AES = level("avx2-no-aes", &["avx2"]),
-    AVX2_ONLY = level("avx2-only", &["avx2", "aes", "pclmulqdq"]),
-    HASWELL = level(
-        "haswell",
-        &["avx2", "fma", "f16c", "bmi1", "bmi2", "aes", "pclmulqdq"],
-    ),
-    ALDERLAKE = level(
-        "alderlake",
-        &[
-            "avx2",
-            "fma",
-            "f16c",
-            "bmi1",
-            "bmi2",
-            "sha",
-            "vaes",
-            "vpclmulqdq",
-        ],
-    ),
-    AVX512F_ONLY = level("avx512f-only", &["avx512f", "aes", "pclmulqdq"]),
-    SKYLAKE_X = level(
-        "skylake-x",
-        &[
-            "avx512f",
-            "avx512bw",
-            "avx512vl",
-            "bmi1",
-            "bmi2",
-            "aes",
-            "pclmulqdq",
-        ],
-    ),
-    IFMA_WITHOUT_VL = level(
-        "ifma-without-vl",
-        &["avx512ifma", "bmi1", "bmi2", "aes", "pclmulqdq"],
-    ),
-    ICELAKE = level(
-        "icelake",
-        &[
-            "avx512ifma",
-            "avx512bw",
-            "avx512vl",
-            "bmi1",
-            "bmi2",
-            "sha",
-            "vaes",
-            "vpclmulqdq",
-        ],
-    ),
-}
-
-// The workspace sweeps and benches use x86 profile names on every
-// target. Elsewhere those profiles select the portable paths.
-#[cfg(not(target_arch = "x86_64"))]
-profiles! {
-    PORTABLE = level("portable", &[]),
-    WESTMERE = level("westmere", &[]),
-    SANDYBRIDGE = level("sandybridge", &[]),
-    HASWELL = level("haswell", &[]),
-    ALDERLAKE = level("alderlake", &[]),
-    #[cfg(target_arch = "aarch64")]
-    NEON_ONLY = level("neon-only", &["neon"]),
-    #[cfg(target_arch = "aarch64")]
-    ARMV8_CRYPTO = level("armv8-crypto", &["aes", "sha2"]),
-    #[cfg(target_arch = "aarch64")]
-    SHA512_ONLY = level("sha512-only", &["sha3"]),
-    #[cfg(target_arch = "aarch64")]
-    ARMV8_SHA512 = level("armv8-sha512", &["aes", "sha3"]),
-}
+mod profiles;
+pub(crate) use profiles::LEVELS;
 
 /// The level called `name`.
 pub(super) fn find(name: &str) -> Result<Level, std::string::String> {

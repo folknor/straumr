@@ -8,7 +8,7 @@ use std::{
 use straumr_test_support::HandClock;
 use straumr_test_support::process_events;
 use straumr_ws::telemetry::Event;
-use straumr_ws::{Connection, Keepalive, Millis, Role, State, blocking, tokio as asynchronous};
+use straumr_ws::{Connection, Keepalive, Moment, Role, State, blocking, tokio as asynchronous};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 /// How far the answer to the peer's Close gets.
@@ -104,10 +104,10 @@ fn engine(role: Role, room: Room) {
         conn.output_flushed();
     }
     let limit = u64::try_from(Keepalive::DEFAULT_CLOSE_TIMEOUT.as_millis()).unwrap();
-    conn.on_time(Millis(0)).unwrap();
+    conn.on_time(Moment::ZERO).unwrap();
     assert_eq!(reported(), 0, "{role:?} {room:?}");
     for late in [limit, limit + 1, 2 * limit] {
-        conn.on_time(Millis(late)).unwrap();
+        conn.on_time(Moment::from_millis(late)).unwrap();
     }
     assert!(conn.should_close_transport());
 }

@@ -85,10 +85,14 @@ fn send_all(sender: &mut Connection, msgs: &[Msg]) -> Vec<u8> {
                 } else {
                     let mut last = 0;
                     for p in points {
-                        sender.send_text_fragment(&s[last..p], false).unwrap();
+                        sender
+                            .send_text_fragment(&s[last..p], straumr_ws::frame::Finality::More)
+                            .unwrap();
                         last = p;
                     }
-                    sender.send_text_fragment(&s[last..], true).unwrap();
+                    sender
+                        .send_text_fragment(&s[last..], straumr_ws::frame::Finality::Last)
+                        .unwrap();
                 }
             }
             Msg::Binary(b, cuts) => {
@@ -98,7 +102,9 @@ fn send_all(sender: &mut Connection, msgs: &[Msg]) -> Vec<u8> {
                     let pieces = split(b, cuts);
                     let n = pieces.len();
                     for (i, piece) in pieces.into_iter().enumerate() {
-                        sender.send_binary_fragment(piece, i + 1 == n).unwrap();
+                        sender
+                            .send_binary_fragment(piece, (i + 1 == n).into())
+                            .unwrap();
                     }
                 }
             }
@@ -130,12 +136,12 @@ proptest! {
         mask in proptest::option::of(any::<[u8; 4]>()),
     ) {
         let (fin, len) = if op.is_control() { (true, len % 126) } else { (fin, len) };
-        let mut header = FrameHeader::new(op, fin, len);
+        let mut header = FrameHeader::try_new(op, fin.into(), len).unwrap();
         if let Some(k) = mask {
             header = header.with_mask(k);
         }
         let mut wire = Vec::new();
-        header.encode(&mut wire).unwrap();
+        header.encode(&mut wire);
         prop_assert_eq!(wire.len(), header.encoded_len());
         let (decoded, n) = FrameHeader::decode(&wire).unwrap().unwrap();
         prop_assert_eq!(decoded, header);
@@ -163,12 +169,12 @@ proptest! {
         } else {
             (fin, payload)
         };
-        let mut header = FrameHeader::new(op, fin, payload.len() as u64);
+        let mut header = FrameHeader::try_new(op, fin.into(), payload.len() as u64).unwrap();
         if let Some(k) = mask {
             header = header.with_mask(k);
         }
         let mut wire = Vec::new();
-        header.encode(&mut wire).unwrap();
+        header.encode(&mut wire);
         let start = wire.len();
         wire.extend_from_slice(&payload);
         if let Some(k) = mask {
@@ -178,8 +184,8 @@ proptest! {
         prop_assert_eq!(decoded, header);
         prop_assert_eq!(n, start);
         let mut body = wire[n..].to_vec();
-        prop_assert_eq!(body.len() as u64, decoded.payload_len);
-        if let Some(k) = decoded.mask {
+        prop_assert_eq!(body.len() as u64, decoded.payload_len());
+        if let Some(k) = decoded.mask() {
             apply_mask(&mut body, k, 0);
         }
         prop_assert_eq!(body, payload);
@@ -614,8 +620,8 @@ proptest! {
             let (mut at, mut counted) = (0, 0);
             while at < all.len() {
                 let (h, n) = FrameHeader::decode(&all[at..]).unwrap().unwrap();
-                at += n + usize::try_from(h.payload_len).unwrap();
-                if h.opcode != Opcode::Pong {
+                at += n + usize::try_from(h.payload_len()).unwrap();
+                if h.opcode() != Opcode::Pong {
                     counted = at.saturating_sub(written.len());
                 }
             }
@@ -673,9 +679,9 @@ proptest! {
             Connection::server()
         };
         conn.set_limits(Limits::new().with_max_output(budget));
-        conn.set_keepalive(keepalive, core::time::Duration::ZERO);
+        conn.set_keepalive(keepalive, straumr_ws::Moment::ZERO);
         let mut now = 0;
-        let _on_time_result = conn.on_time(straumr_ws::Millis(now));
+        let _on_time_result = conn.on_time(straumr_ws::Moment::from_millis(now));
         let mut wire = Vec::new();
         for (ping, written, wait) in steps {
             let payload = vec![7; ping];
@@ -686,9 +692,9 @@ proptest! {
             };
             let _feed_result = conn.feed(&frame);
             drop(conn.poll());
-            let _on_time_result = conn.on_time(straumr_ws::Millis(now));
+            let _on_time_result = conn.on_time(straumr_ws::Moment::from_millis(now));
             now += wait;
-            let _on_time_result = conn.on_time(straumr_ws::Millis(now));
+            let _on_time_result = conn.on_time(straumr_ws::Moment::from_millis(now));
             prop_assert!(conn.buffered_output() as u64 <= budget + Limits::AUTOMATIC_HEADROOM);
             let n = written.min(conn.output().len());
             wire.extend_from_slice(&conn.output()[..n]);
@@ -756,7 +762,7 @@ proptest! {
             .with_idle_timeout(Duration::from_millis(idle));
         let mut conn = ConnectionOptions::new().with_keepalive(k).server();
         let mut now = 0u64;
-        prop_assert_eq!(conn.on_time(straumr_ws::Millis(now)), Ok(straumr_ws::Tick::Nothing));
+        prop_assert_eq!(conn.on_time(straumr_ws::Moment::from_millis(now)), Ok(straumr_ws::Tick::Nothing));
         for (advance, input) in steps {
             if input {
                 let _feed_result = conn.feed(&client_frame(0xA, true, b""));
@@ -764,7 +770,7 @@ proptest! {
             }
             now += advance;
             let deadline = conn.next_deadline();
-            match conn.on_time(straumr_ws::Millis(now)) {
+            match conn.on_time(straumr_ws::Moment::from_millis(now)) {
                 Err(_) => {
                     // Closed: only the wait for the unsent Close stays
                     // armed, and it lies in the future.
@@ -772,7 +778,7 @@ proptest! {
                         None => prop_assert_eq!(conn.buffered_output(), 0),
                         Some(d) => {
                             prop_assert!(conn.buffered_output() > 0);
-                            prop_assert!(d.as_u64() > now);
+                            prop_assert!(d > straumr_ws::Moment::from_millis(now));
                         }
                     }
                     break;
@@ -780,8 +786,8 @@ proptest! {
                 Ok(_) => {
                     if let (Some(before), Some(after)) = (deadline, conn.next_deadline()) {
                         // A tick at or past a deadline moves it on.
-                        if before.as_u64() <= now && !input {
-                            prop_assert!(after > before || after.as_u64() > now);
+                        if before <= straumr_ws::Moment::from_millis(now) && !input {
+                            prop_assert!(after > before || after > straumr_ws::Moment::from_millis(now));
                         }
                     }
                 }

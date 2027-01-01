@@ -48,6 +48,8 @@ pub enum PoolLimit {
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LocalKind {
+    /// No worker was free for TLS or the driver could not get its result.
+    TlsWorker(straumr_tls::TlsWorkerFault),
     /// The system gave no random numbers.
     Random,
     /// No thread could be started for the connection.
@@ -282,6 +284,7 @@ impl ErrorKind {
             Self::PingTimeout => (Fallback(F::PingTimeout), Some(Io::ConnectionAborted)),
             Self::Local(local) => {
                 let terminal = match local {
+                    LocalKind::TlsWorker(why) => Some(why.io_kind()),
                     LocalKind::Socket | LocalKind::ReaderAdmission => None,
                     LocalKind::ProxyCapacity => Some(Io::QuotaExceeded),
                     LocalKind::Random
@@ -620,6 +623,7 @@ impl Error {
                 LocalKind::Thread => HttpFailure::WorkerRefused(io.map(io::Error::kind)),
                 LocalKind::Task => HttpFailure::TaskCancelled,
                 LocalKind::Random
+                | LocalKind::TlsWorker(_)
                 | LocalKind::ReaderAdmission
                 | LocalKind::ReaderThread
                 | LocalKind::Socket
@@ -700,6 +704,7 @@ impl fmt::Display for ErrorKind {
         f.write_str(match self {
             Self::Invalid => "the request or the client's configuration cannot be used",
             Self::Limit(limit) => return limit.fmt(f),
+            Self::Local(LocalKind::TlsWorker(why)) => return why.fmt(f),
             Self::Local(LocalKind::Random) => "the system gave no random numbers",
             Self::Local(LocalKind::Thread) => "no thread could be started for the connection",
             Self::Local(LocalKind::ReaderAdmission) => {

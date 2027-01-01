@@ -39,8 +39,8 @@ fn ranges(raw: &RawHead<'_>) -> Vec<FieldRanges> {
         .iter()
         .map(|f| {
             (
-                f.name.start as usize..f.name.end as usize,
-                f.value.start as usize..f.value.end as usize,
+                f.name.start() as usize..f.name.end() as usize,
+                f.value.start() as usize..f.value.end() as usize,
             )
         })
         .collect()
@@ -98,9 +98,9 @@ fn is_framing(error: HttpRule) -> bool {
 /// Budgets no input of `len` bytes reaches.
 fn roomy(len: usize) -> Limits {
     let bytes = len + 1024;
-    Limits::for_head(bytes)
-        .and_then(|l| l.try_with_max_trailer_bytes(bytes))
-        .and_then(|l| l.try_with_max_trailer_fields(bytes))
+    Limits::for_head(straumr_http_core::ByteCount(bytes))
+        .and_then(|l| l.try_with_max_trailer_bytes(straumr_http_core::ByteCount(bytes)))
+        .and_then(|l| l.try_with_max_trailer_fields(straumr_http_core::FieldCount(bytes)))
         .expect("budgets in range")
         .with_max_body(BodyLimit(u64::MAX))
 }
@@ -138,16 +138,25 @@ fn check_heads(data: &[u8], section: &Section, said: &[NameValue], limits: &Limi
     const TUNNEL: &[u8] = b"HTTP/1.1 200 OK\r\n";
     let wire = [TUNNEL, data].concat();
     let right = expected(section, TUNNEL.len(), &[]);
-    let read = parse_response_head(&wire, limits, Method::CONNECT, &mut slots)
-        .map_err(fault)
-        .map(|p| match p {
-            Parsed::Complete { head, len } => Some((ranges(&head.view().raw()), len)),
-            Parsed::Partial => None,
-        });
+    let read = parse_response_head(
+        &wire,
+        limits,
+        straumr_http_core::h1::ResponseContext::origin(Method::CONNECT),
+        &mut slots,
+    )
+    .map_err(fault)
+    .map(|p| match p {
+        Parsed::Complete { head, len } => Some((ranges(&head.view().raw()), len)),
+        Parsed::Partial => None,
+    });
     assert_eq!(read, right, "response");
     check_upgrade("response", data, section, &right, |state, end| {
         state
-            .response(&wire[..TUNNEL.len() + end], wire.len() + 1, Method::CONNECT)
+            .response(
+                &wire[..TUNNEL.len() + end],
+                wire.len() + 1,
+                straumr_http_core::h1::ResponseContext::origin(Method::CONNECT),
+            )
             .map(|p| match p {
                 Parsed::Complete { head, len } => Some((ranges(&head.view().raw()), len)),
                 Parsed::Partial => None,

@@ -202,7 +202,11 @@ pub struct Multipart {
     eof: bool,
 }
 fn invalid(part: usize, problem: Problem) -> BodyError {
-    ContentError::Multipart { part, problem }.into()
+    ContentError::Multipart {
+        part: std::num::NonZeroUsize::new(part),
+        problem,
+    }
+    .into()
 }
 /// A part can be streamed past the size of one Vec on a narrow target.
 /// Only the headers and a part collected in memory need to fit in one.
@@ -458,7 +462,7 @@ impl Multipart {
         while let Some(piece) = self.piece().await? {
             if piece.len() > room(data.len(), cap.0) {
                 return self.settle(Err(BodyError::MultipartLimit {
-                    part: self.parts,
+                    part: std::num::NonZeroUsize::new(self.parts),
                     limit: Limit::Collection,
                 }));
             }
@@ -503,7 +507,7 @@ impl Multipart {
                     let left = left
                         .checked_sub(n as u64)
                         .ok_or(BodyError::MultipartLimit {
-                            part: self.parts,
+                            part: std::num::NonZeroUsize::new(self.parts),
                             limit: Limit::Part,
                         })?;
                     self.state = State::Data { left };
@@ -541,13 +545,13 @@ impl Multipart {
                     if let Some(n) = end.map(|n| from + n) {
                         if n > self.limits.header.0 {
                             return Err(BodyError::MultipartLimit {
-                                part,
+                                part: std::num::NonZeroUsize::new(part),
                                 limit: Limit::Header,
                             });
                         }
                         if self.parts == self.limits.parts.0 {
                             return Err(BodyError::MultipartLimit {
-                                part,
+                                part: std::num::NonZeroUsize::new(part),
                                 limit: Limit::Parts,
                             });
                         }
@@ -561,7 +565,7 @@ impl Multipart {
                     }
                     if size > self.limits.header.0.saturating_add(3) {
                         return Err(BodyError::MultipartLimit {
-                            part,
+                            part: std::num::NonZeroUsize::new(part),
                             limit: Limit::Header,
                         });
                     }
@@ -611,7 +615,7 @@ impl Multipart {
         let space = room(self.held.end, u64::MAX);
         if space == 0 {
             return Err(BodyError::MultipartLimit {
-                part,
+                part: std::num::NonZeroUsize::new(part),
                 limit: Limit::Collection,
             });
         }
@@ -622,7 +626,7 @@ impl Multipart {
         let n = self.body.read(&mut self.buf[self.held.end..end]).await?;
         let total = self.remaining.checked_sub(n as u64);
         self.remaining = total.ok_or(BodyError::MultipartLimit {
-            part,
+            part: std::num::NonZeroUsize::new(part),
             limit: Limit::Total,
         })?;
         self.held.end += n;

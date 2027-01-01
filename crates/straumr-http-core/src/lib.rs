@@ -89,7 +89,10 @@ pub use forward::HopByHop;
 pub use grammar::{Authority, OriginForm};
 pub use headers::{HeaderValues, Headers, ListElements};
 pub use http_types::{HeaderInput, HeaderMapError};
-pub use limits::{BodyLimit, InvalidLimit, LimitKind, Limits, OverLimit, Setting};
+pub use limits::{
+    BodyLimit, ByteCount, FieldCount, InterimCount, InvalidLimit, LimitKind, Limits, OverLimit,
+    Setting,
+};
 pub use message::{
     BodyLength, BodySize, ContinueState, FIELD_OVERHEAD, HeaderField, OutgoingBody, ResponseMessage,
 };

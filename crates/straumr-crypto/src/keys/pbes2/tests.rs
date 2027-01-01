@@ -104,9 +104,12 @@ fn encrypt_rejects_weak_parameters_without_drawing_randomness() {
 #[test]
 fn checked_envelope_profiles() {
     for (salt, min, max) in [(0, 1, 1), (1025, 1, 1), (1, 0, 1), (1, 2, 1)] {
-        assert_eq!(Pbes2Limits::new(salt, min, max, false), Err(InvalidLimits));
+        assert_eq!(
+            Pbes2Limits::new(salt, min..=max, crate::keys::pbes2::CipherPolicy::GcmOnly),
+            Err(InvalidLimits)
+        );
     }
-    assert!(Pbes2Limits::new(1024, 1, 1, false).is_ok());
+    assert!(Pbes2Limits::new(1024, 1..=1, crate::keys::pbes2::CipherPolicy::GcmOnly).is_ok());
     let docs = include_str!("../../../../../docs/tls-trust.md");
     assert!(
         docs.contains(
@@ -146,7 +149,7 @@ fn envelope_defaults_and_boundaries() {
         min_salt_len: 8,
         min_iterations: 1_000,
         max_iterations: 10_000_000,
-        allow_cbc: true,
+        ciphers: CipherPolicy::GcmAndCbc,
     };
     assert_eq!(Pbes2Limits::DEFAULT, limits);
     assert_eq!(Pbes2Limits::default(), limits);
@@ -272,7 +275,7 @@ fn a_wrong_password_can_open_a_cbc_envelope() {
         assert_ne!(*opened.unwrap(), inner);
     }
     assert_eq!(
-        decrypt_private_key(&blob, wrong, &limits, |_, _| ()),
+        decrypt_private_key(&blob, Password(wrong), &limits, |_, _| ()),
         Err(Error::Decryption)
     );
 }
@@ -287,11 +290,11 @@ fn a_changed_cbc_envelope_can_hold_another_key() {
         let params = test_params(cipher);
         let mut rng = test_rng(b"another-key");
         let mut blob = key
-            .to_pkcs8_der_encrypted(b"pass", &params, &mut rng)
+            .to_pkcs8_der_encrypted(crate::kdf::Password(b"pass"), &params, &mut rng)
             .unwrap();
         let read = |blob: &[u8]| {
             PrivateKeyReadOptions::new()
-                .password(b"pass")
+                .password(crate::kdf::Password(b"pass"))
                 .read_der(blob)
                 .map(|loaded| loaded.key)
                 .map(|key| match key {
@@ -385,7 +388,7 @@ fn the_iteration_floor_of_reading_is_exact() {
         Err(Error::Decryption)
     );
     let gcm_only = Pbes2Limits {
-        allow_cbc: false,
+        ciphers: CipherPolicy::GcmOnly,
         ..lenient
     };
     assert_eq!(

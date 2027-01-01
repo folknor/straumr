@@ -77,12 +77,13 @@ pub use stream::{
     StreamError, StreamFailure, TlsStream, transport_error,
 };
 #[cfg(any(feature = "tokio", feature = "futures-io"))]
-pub use stream::{VerifierLimit, VerifierStats};
+pub use stream::{TlsWorkerFault, VerifierLimit, VerifierStats};
 #[cfg(feature = "ureq")]
 mod connector;
 #[cfg(feature = "ureq")]
 pub use connector::{
-    Secured, TlsConnector, UreqBuffer, UreqFailure, UreqReport, UreqRole, UreqRouting, UreqStage,
+    ConnectorError, Secured, TlsConnector, UreqBuffer, UreqFailure, UreqReport, UreqRole,
+    UreqRouting, UreqStage,
 };
 #[cfg(test)]
 use straumr_pki::CertSha256;

@@ -131,7 +131,7 @@ fn a_parked_session_over_tls_leaves_its_output_to_the_server() {
     assert_eq!(
         straumr_test_support::joined("server", patience(), join)
             .unwrap()
-            .survivors,
+            .survivors(),
         0
     );
 }
@@ -196,7 +196,7 @@ fn a_record_that_is_not_sent_in_time_ends_a_parked_session() {
     assert_eq!(
         straumr_test_support::joined("server", patience(), join)
             .unwrap()
-            .survivors,
+            .survivors(),
         0
     );
 }
@@ -256,7 +256,7 @@ fn a_parked_session_over_tls_passes_on_why_its_output_failed() {
     assert_eq!(
         straumr_test_support::joined("server", patience(), join)
             .unwrap()
-            .survivors,
+            .survivors(),
         0
     );
     assert!(support::without_the_end(events).is_empty());

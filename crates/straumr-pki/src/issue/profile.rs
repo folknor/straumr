@@ -2,7 +2,7 @@
 use super::{IssueError, Issuer};
 use crate::pki::name_constraints::permits_grant;
 use crate::pki::profile::CaRole;
-use crate::x509::cert::{Issuance, SigningWindow, check_tbs_for_signing};
+use crate::x509::cert::{Issuance, SigningWindow};
 use crate::x509::extension::{self, check_extensions, parse_basic_constraints, parse_key_usage};
 use crate::x509::fault::{ExtensionsField, NameField};
 use crate::x509::{
@@ -93,7 +93,6 @@ impl Profile<'_> {
         subject.check_for_signing(NameField::Subject)?;
         check_extensions(ExtensionsField::Certificate, &self.extensions)?;
         let ca = self.complete(authority)?;
-        let algid = algorithm.algorithm_identifier();
         let tbs = Issuance {
             issuer: &issuer,
             subject: &subject,
@@ -102,8 +101,7 @@ impl Profile<'_> {
             serial: self.serial.for_issuance()?,
             extensions: &self.extensions,
         }
-        .encode(&algid);
-        check_tbs_for_signing(&tbs, &algid, |san, ca_only, eku, names| {
+        .checked_tbs(algorithm, |san, ca_only, eku, names| {
             if (!ca && (ca_only || names.is_some())) || names.is_some_and(|nc| !nc.valid_bases()) {
                 return Err(IssueError::Constraints);
             }
@@ -132,7 +130,7 @@ impl Profile<'_> {
             Ok(())
         })?;
         let key = authority.map_or(self.key, |a| a.certificate().decoded_key());
-        Ok(Prepared::new(tbs, algorithm, key, |fields| {
+        Ok(Prepared::new(tbs, key, |fields| {
             Ok(Certificate::from_der(encode_sequence(&fields))?)
         })?)
     }
@@ -156,7 +154,7 @@ impl Profile<'_> {
                         return Err(IssueError::Constraints);
                     }
                     if let Some(n) = limit {
-                        let max = n.checked_sub(1).ok_or(IssueError::PathLength)?;
+                        let max = n.predecessor().ok_or(IssueError::PathLength)?;
                         if path_len.is_some_and(|p| p > max) {
                             return Err(IssueError::PathLength);
                         }

@@ -2,7 +2,7 @@
 use super::*;
 use crate::model::HttpShutdown as Outcome;
 
-use crate::tuning::SHUTDOWN_STEPS;
+use crate::tuning::session::SHUTDOWN_STEPS;
 
 pub(super) enum Shutdown {
     Skip,

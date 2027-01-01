@@ -139,7 +139,7 @@ impl ClientConnection {
         rng: &mut R,
     ) -> Result<(Client13, super::opening::Flight<ClientExchange>, Vec<u8>), Error> {
         let (exchange, shares) =
-            ClientExchange::new(&config.plan.groups, &config.plan.first_shares, rng)?;
+            ClientExchange::new(config.plan.groups(), &config.plan.first_shares, rng)?;
         let mut random = ClientRandom([0; 32]);
         rng.try_fill_bytes(&mut random.0).map_err(Error::Entropy)?;
         let prepared_signer = PreparedSigner::reserve(config.common.identity.as_ref(), rng)?;
@@ -199,8 +199,6 @@ impl ClientConnection {
 impl Side for Client13 {
     type Records = ConnectionCore;
     type State = ClientState;
-    #[cfg(feature = "ureq")]
-    const ROLE: Role = Role::Client;
 
     fn peer_alert(state: &ClientState, alert: crate::tls::AlertDescription) -> Error {
         if let ClientState::ServerHello(offer) = state

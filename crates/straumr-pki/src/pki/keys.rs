@@ -5,6 +5,11 @@ use straumr_crypto::keys::AnyPublicKey;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct KeyId([u8; 32]);
+impl KeyId {
+    pub(super) fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
 
 /// An issuer's key with the digest that names it in the signature memos:
 /// SHA-256 of the key's canonical SPKI encoding, so one key sent in two
@@ -27,12 +32,6 @@ impl IssuerKey {
     }
     pub(crate) fn into_key(self) -> AnyPublicKey {
         self.key
-    }
-    pub(super) fn matches_pin(
-        &self,
-        pins: &alloc::collections::BTreeSet<crate::SpkiSha256>,
-    ) -> bool {
-        pins.contains(&self.digest.0)
     }
     pub(super) fn digest(&self) -> KeyId {
         self.digest

@@ -71,10 +71,40 @@ impl fmt::Debug for TlsPolicy {
         f.write_str("TlsPolicy(..)")
     }
 }
-fn alpn(offer: &[&[u8]]) -> Vec<Vec<u8>> {
-    offer.iter().map(|p| p.to_vec()).collect()
+/// The checked reference name and exact ordered offer for one TLS route.
+pub struct TlsTarget {
+    name: ReferenceName,
+    offer: AlpnOffer,
+}
+impl TlsTarget {
+    /// Pair a checked reference name with its encoded ALPN offer.
+    pub fn new(name: ReferenceName, offer: AlpnOffer) -> Self {
+        Self { name, offer }
+    }
 }
 impl TlsPolicy {
+    /// Check only a route that needs TLS. Disabled TLS takes precedence over bad input.
+    pub fn target(
+        &self,
+        name: &str,
+        protocols: &[crate::HttpProtocol],
+    ) -> Result<TlsTarget, TlsSetupError> {
+        self.checked_target(name, protocols.iter().map(|p| p.alpn()))
+    }
+    fn checked_target<'a>(
+        &self,
+        name: &str,
+        protocols: impl Iterator<Item = &'a [u8]>,
+    ) -> Result<TlsTarget, TlsSetupError> {
+        if matches!(self.source, Source::Disabled) {
+            return Err(TlsSetupError::TlsDisabled);
+        }
+        let name = ReferenceName::parse(name)
+            .map_err(|e| unusable(straumr_tls::tls::ConfigError::InvalidServerName(e)))?;
+        let offer = AlpnOffer::new(protocols.map(<[u8]>::to_vec).collect())
+            .map_err(|e| unusable(e.into()))?;
+        Ok(TlsTarget::new(name, offer))
+    }
     /// Select lazy configured roots with a shared group limit.
     pub fn lazy(pool: RootPool) -> Self {
         Self::of(Source::Configured(
@@ -242,13 +272,13 @@ impl TlsPolicy {
     /// whose signature the caller would have to provide by hand is
     /// [`TlsSetupError::ManualSigner`], since the
     /// drivers have nobody to ask. One with a `HandshakeSigner` is fine.
-    pub async fn client(&self, name: &str, offer: &[&[u8]]) -> Result<TlsSession, TlsSetupError> {
+    pub async fn client(&self, target: TlsTarget) -> Result<TlsSession, TlsSetupError> {
         // A factory can fail with an error about the certificate of somebody else.
-        let config = self.config(name, offer).await?;
+        let config = self.config(&target).await?;
         config
             .check_automatic_signing()
             .map_err(TlsSetupError::ManualSigner)?;
-        let asked = |p: &Vec<u8>| offer.contains(&p.as_slice());
+        let asked = |p: &Vec<u8>| target.offer.names().contains(p);
         if !config.alpn_protocols().iter().all(asked) {
             return Err(TlsSetupError::UnofferedProtocol);
         }
@@ -265,32 +295,28 @@ impl TlsPolicy {
         name: &str,
         offer: &[&[u8]],
     ) -> io::Result<TlsStream<S>> {
-        self.client(name, offer).await?.open(io).await
+        self.client(self.checked_target(name, offer.iter().copied())?)
+            .await?
+            .open(io)
+            .await
     }
     async fn config(
         &self,
-        name: &str,
-        offer: &[&[u8]],
+        target: &TlsTarget,
     ) -> Result<straumr_tls::tls::ClientTarget, TlsSetupError> {
-        let parse = || {
-            straumr_pki::ReferenceName::parse(name).map_err(|reason| {
-                unusable(straumr_tls::tls::ConfigError::InvalidServerName(reason))
-            })
-        };
+        let TlsTarget { name, offer } = target;
         let compile = |policy: &ClientPolicy, trust| {
             self.compiled.get_or_init(|| {
                 self.overridden(ClientConfig::builder(policy.clone(), trust))
                     .build()
             })
         };
-        let (expected, base) = match &self.source {
+        let base = match &self.source {
             Source::Disabled => {
                 return Err(TlsSetupError::TlsDisabled);
             }
             Source::Factory(make) => {
-                let expected = parse()?;
-                let checked = AlpnOffer::new(alpn(offer)).map_err(unusable)?;
-                let config = make(&expected, &checked).map_err(TlsSetupError::Factory)?;
+                let config = make(name, offer).map_err(TlsSetupError::Factory)?;
                 let config = if let Some(settings) = &self.overrides {
                     config
                         .with_runtime(
@@ -302,12 +328,11 @@ impl TlsPolicy {
                 } else {
                     config
                 };
-                return Ok(config.with_server_name(expected));
+                return Ok(config.with_server_name(name.clone()));
             }
             Source::Configured(cache, policy) => {
-                let expected = parse()?;
                 // A failed load is retryable. Keep the wait outside initialization.
-                let base = match self.compiled.get() {
+                match self.compiled.get() {
                     Some(base) => base,
                     None => {
                         let roots = cache.load().await.map_err(TlsSetupError::roots)?;
@@ -316,15 +341,14 @@ impl TlsPolicy {
                             Trust::roots(roots).map_err(TlsSetupError::EmptyRoots)?,
                         )
                     }
-                };
-                (expected, base)
+                }
             }
-            Source::Trust(trust, policy) => (parse()?, compile(policy, trust.clone())),
+            Source::Trust(trust, policy) => compile(policy, trust.clone()),
         };
         let base = base.as_ref().map_err(|error| unusable(error.clone()))?;
-        base.with_alpn(alpn(offer))
-            .map(|config| config.with_server_name(expected))
-            .map_err(unusable)
+        base.with_alpn(offer.clone())
+            .map(|config| config.with_server_name(name.clone()))
+            .map_err(|e| unusable(straumr_tls::tls::ConfigError::Http2Baseline(e)))
     }
 
     fn overridden<T>(&self, mut builder: ClientConfigBuilder<T>) -> ClientConfigBuilder<T> {
@@ -544,9 +568,16 @@ mod tests {
         assert!(off.check_required().is_err());
         for policy in [off.clone(), off.require_extended_master_secret(false)] {
             assert!(policy.overrides.is_none());
+            assert!(matches!(
+                policy.target("", &[]),
+                Err(TlsSetupError::TlsDisabled)
+            ));
             policy.check().unwrap();
             futures_lite::future::block_on(policy.preload()).unwrap();
-            let session = futures_lite::future::block_on(policy.client("a.test", &[]));
+            let session = futures_lite::future::block_on(policy.client(TlsTarget::new(
+                ReferenceName::parse("a.test").unwrap(),
+                AlpnOffer::default(),
+            )));
             let error = session.unwrap_err();
             assert!(matches!(error, TlsSetupError::TlsDisabled));
         }
@@ -600,7 +631,10 @@ mod tests {
     #[cfg(feature = "blocking")]
     async fn dial(address: std::net::SocketAddr) -> crate::socket::Socket {
         use crate::{Cutoff, Driver, socket};
-        let long = Cutoff::after(Driver::Blocking.clock(), straumr_base::time::Timeout::Off);
+        let long = Cutoff::after(
+            Driver::Blocking.try_clock().unwrap(),
+            straumr_base::time::Timeout::Off,
+        );
         let observer = socket::DialWaitObserver::default();
         socket::DialContext::new(socket::DialOptions::default())
             .dial(
@@ -662,7 +696,10 @@ mod tests {
         });
         for policy in [policy.clone(), policy.require_extended_master_secret(true)] {
             for name in ["a.test", "b.test", "A.TEST."] {
-                let target = futures_lite::future::block_on(policy.config(name, &[])).unwrap();
+                let target = futures_lite::future::block_on(
+                    policy.config(&policy.target(name, &[]).unwrap()),
+                )
+                .unwrap();
                 assert_eq!(
                     target.server_name(),
                     Some(&straumr_pki::ReferenceName::parse(name).unwrap())
@@ -695,7 +732,11 @@ mod tests {
             });
             // The settings of the policy come on top.
             for policy in [policy.clone(), policy.require_extended_master_secret(true)] {
-                let session = policy.client("a.test", &[H1]);
+                let session = policy.client(
+                    policy
+                        .target("a.test", &[crate::HttpProtocol::Http1])
+                        .unwrap(),
+                );
                 let error = futures_lite::future::block_on(session).err();
                 assert_eq!(error.is_none(), allowed);
                 if let Some(error) = error {
@@ -737,7 +778,10 @@ mod tests {
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
             });
             for policy in [policy.clone(), policy.require_extended_master_secret(true)] {
-                let session = futures_lite::future::block_on(policy.client("a.test", &[]));
+                let session = futures_lite::future::block_on(policy.client(TlsTarget::new(
+                    ReferenceName::parse("a.test").unwrap(),
+                    AlpnOffer::default(),
+                )));
                 let error = session.err();
                 assert_eq!(error.is_some(), refused);
                 if let Some(error) = error {
@@ -797,7 +841,10 @@ mod tests {
         .require_extended_master_secret(false);
         let ((), events) = straumr_diagnostics::gather(|| {
             for name in ["a.test", "b.test"] {
-                let config = futures_lite::future::block_on(policy.config(name, &[])).unwrap();
+                let config = futures_lite::future::block_on(
+                    policy.config(&policy.target(name, &[]).unwrap()),
+                )
+                .unwrap();
                 assert!(config.logs_keys());
                 assert!(!config.requires_extended_master_secret());
             }
@@ -819,8 +866,18 @@ mod tests {
             };
             cache.get(|| Ok(root_store())).await.unwrap();
             let clone = policy.clone();
-            let first = policy.config("a.test", &[]).await.unwrap();
-            let next = clone.config("b.test", &[b"h2"]).await.unwrap();
+            let first = policy
+                .config(&policy.target("a.test", &[]).unwrap())
+                .await
+                .unwrap();
+            let next = clone
+                .config(
+                    &clone
+                        .target("b.test", &[crate::HttpProtocol::Http2])
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
             assert!(std::ptr::eq(first.offer(), next.offer()));
             assert_ne!(first.server_name(), next.server_name());
             assert!(first.alpn_protocols().is_empty());
@@ -833,21 +890,37 @@ mod tests {
         use futures_lite::future::block_on;
         let policy = TlsPolicy::with_trust(a_root());
         let clone = policy.clone();
-        let first = block_on(policy.config("a.test", &[b"h2"])).unwrap();
-        let next = block_on(clone.config("b.test", &[])).unwrap();
+        let first = block_on(
+            policy.config(
+                &policy
+                    .target("a.test", &[crate::HttpProtocol::Http2])
+                    .unwrap(),
+            ),
+        )
+        .unwrap();
+        let next = block_on(clone.config(&clone.target("b.test", &[]).unwrap())).unwrap();
         assert!(std::ptr::eq(first.offer(), next.offer()));
         assert_ne!(first.server_name(), next.server_name());
         assert_eq!(first.alpn_protocols(), [b"h2".as_slice()]);
         assert!(next.alpn_protocols().is_empty());
         let lax = clone.require_extended_master_secret(false);
-        let changed = block_on(lax.config("b.test", &[])).unwrap();
+        let changed = block_on(lax.config(&lax.target("b.test", &[]).unwrap())).unwrap();
         assert!(!changed.requires_extended_master_secret());
         assert!(next.requires_extended_master_secret());
         let narrow = policy
             .with_client_policy(ClientPolicy::public().no_256_bit_key_exchange())
             .unwrap();
-        assert!(block_on(narrow.config("a.test", &[b"h2"])).is_ok());
-        assert!(block_on(narrow.config("a.test", &[])).is_ok());
+        assert!(
+            block_on(
+                narrow.config(
+                    &narrow
+                        .target("a.test", &[crate::HttpProtocol::Http2])
+                        .unwrap()
+                )
+            )
+            .is_ok()
+        );
+        assert!(block_on(narrow.config(&narrow.target("a.test", &[]).unwrap())).is_ok());
     }
 
     #[test]
@@ -863,7 +936,10 @@ mod tests {
             }),
         ] {
             let policy = policy.with_entropy(Arc::clone(&entropy));
-            let config = futures_lite::future::block_on(policy.config("example.com", &[])).unwrap();
+            let config = futures_lite::future::block_on(
+                policy.config(&policy.target("example.com", &[]).unwrap()),
+            )
+            .unwrap();
             assert!(Arc::ptr_eq(config.entropy_source(), &entropy));
         }
     }
@@ -880,9 +956,11 @@ mod tests {
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
         };
         let ems = |policy: &TlsPolicy| {
-            futures_lite::future::block_on(policy.config("example.com", &[]))
-                .unwrap()
-                .requires_extended_master_secret()
+            futures_lite::future::block_on(
+                policy.config(&policy.target("example.com", &[]).unwrap()),
+            )
+            .unwrap()
+            .requires_extended_master_secret()
         };
         let roots = || TlsPolicy::with_trust(a_root());
         assert!(ems(&roots()));
@@ -901,7 +979,7 @@ mod tests {
     /// factory stays through everything that can be set over it.
     #[test]
     #[cfg(feature = "blocking")]
-    fn issuers_are_judged_by_the_client_policy_alone() {
+    fn dial_propagates_issuer_policy_through_trust_and_factory_settings() {
         use straumr_base::entropy::OsRng;
         use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
         use straumr_pki::{
@@ -1020,8 +1098,15 @@ mod tests {
     #[test]
     fn a_client_policy_goes_with_every_trust_but_a_factorys() {
         use straumr_tls::tls::{ConfigError, NamedGroup, PolicySetting};
-        let config =
-            |policy: &TlsPolicy| futures_lite::future::block_on(policy.config("a.test", &[b"h2"]));
+        let config = |policy: &TlsPolicy| {
+            futures_lite::future::block_on(
+                policy.config(
+                    &policy
+                        .target("a.test", &[crate::HttpProtocol::Http2])
+                        .unwrap(),
+                ),
+            )
+        };
         let roots = || TlsPolicy::with_trust(a_root());
         let public = ClientPolicy::public().offer().unwrap();
         let hybrid = [NamedGroup::X25519MlKem768, NamedGroup::Secp384r1MlKem1024];
@@ -1029,11 +1114,11 @@ mod tests {
             roots(),
             TlsPolicy::with_trust(Trust::dangerously_accept_invalid_certificates()),
         ] {
-            assert_eq!(config(&policy).unwrap().offer().groups, public.groups);
+            assert_eq!(config(&policy).unwrap().offer().groups(), public.groups());
             let narrow = policy
                 .with_client_policy(ClientPolicy::public().hybrid_only())
                 .unwrap();
-            assert_eq!(config(&narrow).unwrap().offer().groups, hybrid);
+            assert_eq!(config(&narrow).unwrap().offer().groups(), hybrid);
         }
         #[cfg(feature = "system-trust")]
         straumr_test_support::on_test_machine(
@@ -1041,11 +1126,11 @@ mod tests {
             || {
                 let policy =
                     TlsPolicy::with_trust(Trust::system(&straumr_test_support::test_trust!([])));
-                assert_eq!(config(&policy).unwrap().offer().groups, public.groups);
+                assert_eq!(config(&policy).unwrap().offer().groups(), public.groups());
                 let narrow = policy
                     .with_client_policy(ClientPolicy::public().hybrid_only())
                     .unwrap();
-                assert_eq!(config(&narrow).unwrap().offer().groups, hybrid);
+                assert_eq!(config(&narrow).unwrap().offer().groups(), hybrid);
             },
         );
         let private = roots().with_client_policy(ClientPolicy::private()).unwrap();
@@ -1057,7 +1142,7 @@ mod tests {
             }
         };
         assert_eq!(
-            config(&private).unwrap().offer().groups,
+            config(&private).unwrap().offer().groups(),
             [NamedGroup::Secp384r1MlKem1024]
         );
         assert_eq!(

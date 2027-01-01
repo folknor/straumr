@@ -136,7 +136,7 @@ impl Opcode {
 /// ```
 /// use straumr_ws::frame::{FrameHeader, MAX_HEADER_LEN, MAX_PAYLOAD_LEN, Opcode};
 ///
-/// let h = FrameHeader::new(Opcode::Binary, true, MAX_PAYLOAD_LEN).with_mask([1, 2, 3, 4]);
+/// let h = FrameHeader::try_new(Opcode::Binary, straumr_ws::frame::Finality::Last, MAX_PAYLOAD_LEN).unwrap().with_mask([1, 2, 3, 4]);
 /// assert_eq!(h.encoded_len(), MAX_HEADER_LEN);
 /// ```
 pub const MAX_HEADER_LEN: usize = header_len(MAX_PAYLOAD_LEN, true);
@@ -339,6 +339,30 @@ impl AsRef<[u8]> for ControlPayload {
 /// ```
 pub const MAX_PAYLOAD_LEN: u64 = i64::MAX as u64;
 
+use crate::engine::masks::MaskKey;
+
+/// Whether a data fragment ends its message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Finality {
+    /// More fragments follow.
+    More,
+    /// The last or only fragment.
+    Last,
+}
+
+impl From<bool> for Finality {
+    fn from(fin: bool) -> Self {
+        if fin { Self::Last } else { Self::More }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) enum Fragment {
+    Start(crate::engine::MessageKind),
+    #[default]
+    Continue,
+}
+
 /// A frame header.
 ///
 /// [`decode`](FrameHeader::decode) enforces every rule that holds whatever
@@ -353,40 +377,29 @@ pub const MAX_PAYLOAD_LEN: u64 = i64::MAX as u64;
 /// ```
 /// use straumr_ws::frame::{FrameHeader, Opcode};
 ///
-/// let header = FrameHeader::new(Opcode::Text, true, 5).with_mask([1, 2, 3, 4]);
+/// let header = FrameHeader::try_new(Opcode::Text, straumr_ws::frame::Finality::Last, 5).unwrap().with_mask([1, 2, 3, 4]);
 /// let mut wire = Vec::new();
-/// header.encode(&mut wire).unwrap();
+/// header.encode(&mut wire);
 /// assert_eq!(wire, [0x81, 0x85, 1, 2, 3, 4]);
 ///
 /// let (decoded, len) = FrameHeader::decode(&wire).unwrap().unwrap();
 /// assert_eq!(decoded, header);
+/// assert!(decoded.is_final());
+/// assert_eq!(decoded.opcode(), Opcode::Text);
+/// assert_eq!(decoded.rsv(), 0);
+/// assert_eq!(decoded.payload_len(), 5);
+/// assert_eq!(decoded.mask(), Some([1, 2, 3, 4]));
+/// let mut buf = [0; straumr_ws::frame::MAX_HEADER_LEN];
+/// assert_eq!(decoded.encode_header_into(&mut buf), wire);
 /// assert_eq!(len, 6);
 /// ```
-#[non_exhaustive]
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FrameHeader {
-    /// Whether this is the final frame of its message.
-    pub fin: bool,
-    /// The RSV1, RSV2, RSV3 bits (in the low three bits).
-    pub rsv: u8,
-    /// The opcode.
-    pub opcode: Opcode,
-    /// The masking key, present on every frame a client sends.
-    pub mask: Option<[u8; 4]>,
-    /// The payload length.
-    pub payload_len: u64,
-}
-
-impl core::fmt::Debug for FrameHeader {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("FrameHeader")
-            .field("fin", &self.fin)
-            .field("rsv", &self.rsv)
-            .field("opcode", &self.opcode)
-            .field("masked", &self.mask.is_some())
-            .field("payload_len", &self.payload_len)
-            .finish()
-    }
+    fin: Finality,
+    rsv: u8,
+    opcode: Opcode,
+    mask: Option<MaskKey>,
+    payload_len: u64,
 }
 
 const SHORT: u8 = 126;
@@ -436,9 +449,9 @@ pub(super) const fn masks(role: crate::model::Role) -> bool {
 }
 
 pub(super) struct CheckedHeader {
-    pub fin: bool,
+    pub fin: Finality,
     pub kind: Kind,
-    pub mask: Option<[u8; 4]>,
+    pub mask: Option<MaskKey>,
     pub payload_len: u64,
 }
 impl CheckedHeader {
@@ -502,19 +515,20 @@ impl Control {
 #[derive(Clone, Copy)]
 pub(super) struct Piece<'a> {
     opcode: Opcode,
-    fin: bool,
+    fin: Finality,
     pub(super) body: &'a [u8],
 }
 impl<'a> Piece<'a> {
     pub(super) fn control(control: Control, bytes: ControlRef<'a>) -> Self {
         Self {
             opcode: control.opcode(),
-            fin: true,
+            fin: Finality::Last,
             body: bytes.0,
         }
     }
-    pub(super) fn header(&self, mask: Option<[u8; 4]>) -> FrameHeader {
-        let mut h = FrameHeader::new(self.opcode, self.fin, self.body.len() as u64);
+    pub(super) fn header(&self, mask: Option<MaskKey>) -> FrameHeader {
+        let mut h = FrameHeader::try_new(self.opcode, self.fin, self.body.len() as u64)
+            .expect("bounded piece");
         h.mask = mask;
         h
     }
@@ -527,17 +541,17 @@ pub(super) struct Fragments<'a> {
     empty: bool,
     len: usize,
     max: usize,
-    first: Option<crate::engine::MessageKind>,
-    fin: bool,
+    first: Fragment,
+    fin: Finality,
 }
 impl<'a> Fragments<'a> {
     pub(super) fn new(
-        first: Option<crate::engine::MessageKind>,
-        fin: bool,
+        first: Fragment,
+        fin: Finality,
         data: &'a [u8],
-        max: u64,
+        max: core::num::NonZeroU64,
     ) -> Self {
-        let max = usize::try_from(max).unwrap_or(usize::MAX);
+        let max = usize::try_from(max.get()).unwrap_or(usize::MAX);
         Self {
             chunks: data.chunks(max),
             empty: data.is_empty(),
@@ -569,37 +583,123 @@ impl<'a> Iterator for Fragments<'a> {
             self.chunks.next()?
         };
         self.len -= body.len();
-        let opcode = match self.first.take() {
-            None => Opcode::Continuation,
-            Some(crate::engine::MessageKind::Text) => Opcode::Text,
-            Some(crate::engine::MessageKind::Binary) => Opcode::Binary,
+        let opcode = match core::mem::take(&mut self.first) {
+            Fragment::Continue => Opcode::Continuation,
+            Fragment::Start(crate::engine::MessageKind::Text) => Opcode::Text,
+            Fragment::Start(crate::engine::MessageKind::Binary) => Opcode::Binary,
         };
         Some(Piece {
             body,
             opcode,
-            fin: self.fin && self.chunks.len() == 0,
+            fin: if self.chunks.len() == 0 {
+                self.fin
+            } else {
+                Finality::More
+            },
         })
     }
+}
+
+// Control frames cannot use an extended length. Check the seven-bit
+// indicator directly when reading, even before a mask or length arrives.
+enum BadControl {
+    Fragmented,
+    TooLong,
+}
+
+const fn check_control(opcode: Opcode, fin: Finality, length: u64) -> Result<(), BadControl> {
+    if opcode.is_control() {
+        if matches!(fin, Finality::More) {
+            return Err(BadControl::Fragmented);
+        }
+        if length > MAX_CONTROL_PAYLOAD as u64 {
+            return Err(BadControl::TooLong);
+        }
+    }
+    Ok(())
 }
 
 impl FrameHeader {
     /// A header with no RSV bits and no mask.
     ///
+    /// # Errors
+    ///
+    /// Rejects fragmented or oversized controls and lengths above 2^63 - 1.
+    ///
     /// # Examples
     ///
-    /// ```
-    /// let h = straumr_ws::frame::FrameHeader::new(straumr_ws::frame::Opcode::Ping, true, 0);
-    /// assert_eq!(h.encoded_len(), 2);
-    /// ```
-    #[must_use]
-    pub const fn new(opcode: Opcode, fin: bool, payload_len: u64) -> Self {
-        Self {
+    /// See [`FrameHeader`].
+    pub const fn try_new(
+        opcode: Opcode,
+        fin: Finality,
+        payload_len: u64,
+    ) -> Result<Self, EncodeError> {
+        if let Err(error) = check_control(opcode, fin, payload_len) {
+            return Err(match error {
+                BadControl::Fragmented => EncodeError::FragmentedControl,
+                BadControl::TooLong => EncodeError::ControlTooLong,
+            });
+        }
+        if payload_len > MAX_PAYLOAD_LEN {
+            return Err(EncodeError::InvalidLength);
+        }
+        Ok(Self {
             fin,
             rsv: 0,
             opcode,
             mask: None,
             payload_len,
-        }
+        })
+    }
+
+    /// Whether this frame ends its message.
+    ///
+    /// # Examples
+    ///
+    /// See [`FrameHeader`].
+    #[must_use]
+    pub const fn is_final(self) -> bool {
+        matches!(self.fin, Finality::Last)
+    }
+
+    /// The frame opcode.
+    ///
+    /// # Examples
+    ///
+    /// See [`FrameHeader`].
+    #[must_use]
+    pub const fn opcode(self) -> Opcode {
+        self.opcode
+    }
+
+    /// The three reserved bits.
+    ///
+    /// # Examples
+    ///
+    /// See [`FrameHeader`].
+    #[must_use]
+    pub const fn rsv(self) -> u8 {
+        self.rsv
+    }
+
+    /// The payload length in bytes.
+    ///
+    /// # Examples
+    ///
+    /// See [`FrameHeader`].
+    #[must_use]
+    pub const fn payload_len(self) -> u64 {
+        self.payload_len
+    }
+
+    /// Expose the four wire bytes for unmasking.
+    ///
+    /// # Examples
+    ///
+    /// See [`FrameHeader`].
+    #[must_use]
+    pub fn mask(self) -> Option<[u8; 4]> {
+        self.mask.map(|key| key.0)
     }
 
     /// Sets the masking key.
@@ -607,36 +707,38 @@ impl FrameHeader {
     /// # Examples
     ///
     /// ```
-    /// let h = straumr_ws::frame::FrameHeader::new(straumr_ws::frame::Opcode::Text, true, 0).with_mask([9; 4]);
-    /// assert_eq!(h.mask, Some([9; 4]));
+    /// let h = straumr_ws::frame::FrameHeader::try_new(straumr_ws::frame::Opcode::Text, straumr_ws::frame::Finality::Last, 0).unwrap().with_mask([9; 4]);
+    /// assert_eq!(h.mask(), Some([9; 4]));
     /// ```
     #[must_use]
     pub const fn with_mask(mut self, key: [u8; 4]) -> Self {
-        self.mask = Some(key);
+        self.mask = Some(MaskKey(key));
         self
     }
 
     /// Sets the RSV1-3 bits (the low three bits of `rsv`), for an extension
     /// that defines them. The raw encoder can build extension test vectors.
     /// The connection negotiates no extensions and rejects reserved bits.
-    /// A value above 7 is refused by
-    /// [`encode`](Self::encode) with [`EncodeError::ReservedBits`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EncodeError::ReservedBits`] above seven.
     ///
     /// # Examples
     ///
     /// ```
-    /// use straumr_ws::{frame::EncodeError, frame::{FrameHeader, Opcode}};
-    ///
+    /// use straumr_ws::frame::{FrameHeader, Opcode, Finality};
     /// let mut out = Vec::new();
-    /// FrameHeader::new(Opcode::Text, true, 0).with_rsv(0b100).encode(&mut out)?;
-    /// assert_eq!(out, [0xC1, 0x00]); // FIN, RSV1, text
-    /// assert_eq!(FrameHeader::new(Opcode::Text, true, 0).with_rsv(8).encode(&mut out), Err(EncodeError::ReservedBits));
-    /// # Ok::<(), EncodeError>(())
+    /// FrameHeader::try_new(Opcode::Text, Finality::Last, 0)?.try_with_rsv(4)?.encode(&mut out);
+    /// assert_eq!(out, [0xc1, 0]);
+    /// # Ok::<(), straumr_ws::frame::EncodeError>(())
     /// ```
-    #[must_use]
-    pub const fn with_rsv(mut self, rsv: u8) -> Self {
+    pub const fn try_with_rsv(mut self, rsv: u8) -> Result<Self, EncodeError> {
+        if rsv > 7 {
+            return Err(EncodeError::ReservedBits);
+        }
         self.rsv = rsv;
-        self
+        Ok(self)
     }
 
     /// Decodes a header from the start of `bytes`: `Ok(None)` if more bytes
@@ -664,14 +766,10 @@ impl FrameHeader {
         let fin = b0 & 0x80 != 0;
         let masked = b1 & 0x80 != 0;
         let len7 = b1 & 0x7f;
-        if opcode.is_control() {
-            if !fin {
-                return Err(DecodeError::FragmentedControl);
-            }
-            if usize::from(len7) > MAX_CONTROL_PAYLOAD {
-                return Err(DecodeError::ControlTooLong);
-            }
-        }
+        check_control(opcode, fin.into(), u64::from(len7)).map_err(|error| match error {
+            BadControl::Fragmented => DecodeError::FragmentedControl,
+            BadControl::TooLong => DecodeError::ControlTooLong,
+        })?;
         let form = match len7 {
             SHORT => Length::Short,
             LONG => Length::Long,
@@ -695,11 +793,11 @@ impl FrameHeader {
         }
         let mask = masked.then(|| {
             let k = &header[2 + ext..total];
-            [k[0], k[1], k[2], k[3]]
+            MaskKey([k[0], k[1], k[2], k[3]])
         });
         Ok(Some((
             Self {
-                fin,
+                fin: fin.into(),
                 rsv: (b0 >> 4) & 0x07,
                 opcode,
                 mask,
@@ -715,43 +813,22 @@ impl FrameHeader {
     ///
     /// ```
     /// use straumr_ws::frame::{FrameHeader, Opcode};
-    /// assert_eq!(FrameHeader::new(Opcode::Binary, true, 126).encoded_len(), 4);
-    /// assert_eq!(FrameHeader::new(Opcode::Binary, true, 65_536).encoded_len(), 10);
+    /// assert_eq!(FrameHeader::try_new(Opcode::Binary, straumr_ws::frame::Finality::Last, 126).unwrap().encoded_len(), 4);
+    /// assert_eq!(FrameHeader::try_new(Opcode::Binary, straumr_ws::frame::Finality::Last, 65_536).unwrap().encoded_len(), 10);
     /// ```
     #[must_use]
     pub const fn encoded_len(&self) -> usize {
         header_len(self.payload_len, self.mask.is_some())
     }
 
-    /// Appends the header to `out`, with the payload length in its shortest
-    /// encoding.
-    ///
-    /// # Errors
-    ///
-    /// The same rules [`decode`](Self::decode) enforces, so every encoded
-    /// header decodes: [`EncodeError::FragmentedControl`] and
-    /// [`EncodeError::ControlTooLong`] for control frames,
-    /// [`EncodeError::InvalidLength`] above 2^63 - 1, and
-    /// [`EncodeError::ReservedBits`] when `rsv` uses more than three bits.
+    /// Appends the validated header with the shortest length encoding.
     ///
     /// # Examples
     ///
-    /// ```
-    /// use straumr_ws::{frame::{FrameHeader, Opcode}, frame::EncodeError};
-    ///
-    /// let mut out = Vec::new();
-    /// FrameHeader::new(Opcode::Binary, false, 300).encode(&mut out).unwrap();
-    /// assert_eq!(out, [0x02, 126, 0x01, 0x2c]);
-    /// let ping = FrameHeader::new(Opcode::Ping, true, 126);
-    /// let error = ping.encode(&mut out).unwrap_err();
-    /// assert_eq!(error, EncodeError::ControlTooLong);
-    /// ```
-    pub fn encode(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
-        let mut stack = [0u8; MAX_HEADER_LEN];
-        let n = self.encode_to_slice(&mut stack)?;
+    /// See [`FrameHeader`].
+    pub fn encode(&self, out: &mut Vec<u8>) {
         // configured: one header, for the caller's own buffer
-        out.extend_from_slice(&stack[..n]);
-        Ok(())
+        out.extend_from_slice(self.encode_header_into(&mut [0; MAX_HEADER_LEN]));
     }
 
     /// Encodes the header into the front of `out`, with no allocation, and
@@ -761,7 +838,7 @@ impl FrameHeader {
     ///
     /// # Errors
     ///
-    /// As [`encode`](Self::encode); [`EncodeError::HeaderBufferShort`] when `out`
+    /// [`EncodeError::HeaderBufferShort`] when `out`
     /// is too short. Nothing is written on error.
     ///
     /// # Examples
@@ -770,26 +847,12 @@ impl FrameHeader {
     /// use straumr_ws::frame::{FrameHeader, MAX_HEADER_LEN, Opcode};
     ///
     /// let mut buf = [0u8; MAX_HEADER_LEN];
-    /// let n = FrameHeader::new(Opcode::Text, true, 5).encode_to_slice(&mut buf)?;
+    /// let n = FrameHeader::try_new(Opcode::Text, straumr_ws::frame::Finality::Last, 5).unwrap().encode_to_slice(&mut buf)?;
     /// assert_eq!(&buf[..n], [0x81, 0x05]);
-    /// assert!(FrameHeader::new(Opcode::Text, true, 500).encode_to_slice(&mut buf[..3]).is_err());
+    /// assert!(FrameHeader::try_new(Opcode::Text, straumr_ws::frame::Finality::Last, 500).unwrap().encode_to_slice(&mut buf[..3]).is_err());
     /// # Ok::<(), straumr_ws::frame::EncodeError>(())
     /// ```
     pub fn encode_to_slice(&self, out: &mut [u8]) -> Result<usize, EncodeError> {
-        if self.rsv > 0x07 {
-            return Err(EncodeError::ReservedBits);
-        }
-        if self.opcode.is_control() {
-            if !self.fin {
-                return Err(EncodeError::FragmentedControl);
-            }
-            if self.payload_len > MAX_CONTROL_PAYLOAD as u64 {
-                return Err(EncodeError::ControlTooLong);
-            }
-        }
-        if self.payload_len > MAX_PAYLOAD_LEN {
-            return Err(EncodeError::InvalidLength);
-        }
         let mut header = [0u8; MAX_HEADER_LEN];
         let header = self.encode_header_into(&mut header);
         let Some(out) = out.get_mut(..header.len()) else {
@@ -802,15 +865,19 @@ impl FrameHeader {
     /// Write a validated header. The connection constructs only valid
     /// headers and can write straight into its stack buffer. Returns what was
     /// written.
-    pub(super) fn encode_header_into<'h>(&self, header: &'h mut [u8; MAX_HEADER_LEN]) -> &'h [u8] {
-        header[0] = (u8::from(self.fin) << 7) | (self.rsv << 4) | self.opcode.as_u8();
+    ///
+    /// # Examples
+    ///
+    /// See [`FrameHeader`].
+    pub fn encode_header_into<'h>(&self, header: &'h mut [u8; MAX_HEADER_LEN]) -> &'h [u8] {
+        header[0] = (u8::from(self.is_final()) << 7) | (self.rsv << 4) | self.opcode.as_u8();
         let mask_bit = if self.mask.is_some() { 0x80 } else { 0 };
         let form = Length::canonical(self.payload_len);
         let at = 2 + form.width();
         header[1] = mask_bit | form.marker();
         header[2..at].copy_from_slice(&self.payload_len.to_be_bytes()[8 - form.width()..]);
         let end = if let Some(key) = self.mask {
-            header[at..at + 4].copy_from_slice(&key);
+            header[at..at + 4].copy_from_slice(&key.0);
             at + 4
         } else {
             at
@@ -866,12 +933,12 @@ mod tests {
         let bytes = [0; 257];
         for max in [125, 126, 256] {
             for n in [0, 1, 124, 125, 126, 250, 256, 257] {
-                for mask in [None, Some([1; 4])] {
+                for mask in [None, Some(MaskKey([1; 4]))] {
                     let pieces = super::Fragments::new(
-                        Some(crate::engine::MessageKind::Binary),
-                        true,
+                        Fragment::Start(crate::engine::MessageKind::Binary),
+                        Finality::Last,
                         &bytes[..n],
-                        max,
+                        core::num::NonZeroU64::new(max).unwrap(),
                     );
                     let admitted = pieces.encoded_len(mask.is_some());
                     let mut actual = 0;
@@ -879,7 +946,7 @@ mod tests {
                     for piece in pieces {
                         let h = piece.header(mask);
                         actual += h.encoded_len() + piece.body.len();
-                        finals += usize::from(h.fin);
+                        finals += usize::from(h.is_final());
                     }
                     assert_eq!(finals, 1);
                     assert_eq!(admitted, actual);
@@ -892,7 +959,7 @@ mod tests {
 
     #[test]
     fn header_debug_hides_the_key() {
-        let header = FrameHeader::new(Opcode::Text, true, 5);
+        let header = FrameHeader::try_new(Opcode::Text, Finality::Last, 5).unwrap();
         let a = header.with_mask([11; 4]);
         let b = header.with_mask([22; 4]);
         assert_eq!(format!("{a:?} {a:#?}"), format!("{b:?} {b:#?}"));
@@ -933,8 +1000,8 @@ mod tests {
             ),
         ] {
             let mut out = Vec::new();
-            let header = FrameHeader::new(Opcode::Binary, true, length);
-            header.encode(&mut out).unwrap();
+            let header = FrameHeader::try_new(Opcode::Binary, Finality::Last, length).unwrap();
+            header.encode(&mut out);
             assert_eq!(out, expected);
             assert_eq!(
                 FrameHeader::decode(expected)
@@ -954,14 +1021,14 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(
-            (h.fin, h.opcode, h.payload_len, h.mask, n),
+            (h.is_final(), h.opcode, h.payload_len, h.mask, n),
             (true, Opcode::Text, 5, None, 2)
         );
         // Fragmented unmasked "Hel" + "lo".
         let (h, _) = FrameHeader::decode(&[0x01, 0x03]).unwrap().unwrap();
-        assert_eq!((h.fin, h.opcode), (false, Opcode::Text));
+        assert_eq!((h.is_final(), h.opcode), (false, Opcode::Text));
         let (h, _) = FrameHeader::decode(&[0x80, 0x02]).unwrap().unwrap();
-        assert_eq!((h.fin, h.opcode), (true, Opcode::Continuation));
+        assert_eq!((h.is_final(), h.opcode), (true, Opcode::Continuation));
         // 256-byte and 64 KiB binary messages.
         let (h, n) = FrameHeader::decode(&[0x82, 0x7E, 0x01, 0x00])
             .unwrap()
@@ -1029,20 +1096,27 @@ mod tests {
 
     #[test]
     fn test_frame_encode_invalid_headers_refused() {
-        let mut out = Vec::new();
-        let oversized = FrameHeader::new(Opcode::Ping, true, 126)
-            .encode(&mut out)
-            .unwrap_err();
-        assert_eq!(oversized, EncodeError::ControlTooLong);
-        assert!(out.is_empty());
-        let mut h = FrameHeader::new(Opcode::Close, false, 0);
-        assert_eq!(h.encode(&mut out), Err(EncodeError::FragmentedControl));
-        h = FrameHeader::new(Opcode::Binary, true, MAX_PAYLOAD_LEN + 1);
-        assert_eq!(h.encode(&mut out), Err(EncodeError::InvalidLength));
-        h = FrameHeader::new(Opcode::Binary, true, 0);
-        h.rsv = 8;
-        assert_eq!(h.encode(&mut out), Err(EncodeError::ReservedBits));
-        assert!(out.is_empty());
+        use Finality::{Last, More};
+        assert_eq!(
+            FrameHeader::try_new(Opcode::Ping, Last, 126),
+            Err(EncodeError::ControlTooLong)
+        );
+        assert_eq!(
+            FrameHeader::try_new(Opcode::Close, More, 0),
+            Err(EncodeError::FragmentedControl)
+        );
+        assert_eq!(
+            FrameHeader::try_new(Opcode::Binary, Last, MAX_PAYLOAD_LEN + 1),
+            Err(EncodeError::InvalidLength)
+        );
+        let h = FrameHeader::try_new(Opcode::Binary, Last, 0).unwrap();
+        assert_eq!(h.try_with_rsv(8), Err(EncodeError::ReservedBits));
+        let mut short = [0xaa];
+        assert_eq!(
+            h.encode_to_slice(&mut short),
+            Err(EncodeError::HeaderBufferShort)
+        );
+        assert_eq!(short, [0xaa]);
     }
 
     #[test]

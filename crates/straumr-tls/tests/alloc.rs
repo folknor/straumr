@@ -27,7 +27,9 @@ use straumr_test_support::{Counting, allocations, live_bytes, measure};
 static GLOBAL: Counting = Counting;
 
 fn pair(version: straumr_tls::tls::ProtocolVersion) -> (Connection, Connection) {
-    let (key, cert, _, roots) = straumr_test_tls::identity("p256");
+    let (key, cert, _, roots) = straumr_test_tls::identity(straumr_test_tls::KeyKind::Ec(
+        straumr_crypto::ec::CurveId::P256,
+    ));
     let server = ServerConfig::builder(
         ServerPolicy::public(),
         Identity::new(vec![cert.to_der().to_vec()], key).unwrap(),
@@ -110,7 +112,9 @@ fn test_an_endless_hello_is_kept_without_its_records() {
     wire.extend([22, 3, 1, 0x40, 0]);
     wire.resize(wire.len() + 16383, 0);
 
-    let (key, cert, _, _) = straumr_test_tls::identity("p256");
+    let (key, cert, _, _) = straumr_test_tls::identity(straumr_test_tls::KeyKind::Ec(
+        straumr_crypto::ec::CurveId::P256,
+    ));
     let identity = Identity::new(vec![cert.to_der().to_vec()], key).unwrap();
     for versions in [&[TLSv1_2][..], &[TLSv1_3], &[TLSv1_2, TLSv1_3]] {
         let policy = ServerPolicy::public().versions(versions);
@@ -135,7 +139,9 @@ fn test_an_endless_hello_is_kept_without_its_records() {
 /// from the ALPN names, of which a server without any of its own keeps none.
 #[test]
 fn test_a_long_hello_leaves_nothing_behind() {
-    let (key, cert, _, roots) = straumr_test_tls::identity("p256");
+    let (key, cert, _, roots) = straumr_test_tls::identity(straumr_test_tls::KeyKind::Ec(
+        straumr_crypto::ec::CurveId::P256,
+    ));
     let identity = Identity::new(vec![cert.to_der().to_vec()], key).unwrap();
     let long: Vec<Vec<u8>> = (0..195)
         .map(|n| format!("{n:0>250}").into_bytes())
@@ -226,7 +232,9 @@ fn test_a_hello_between_two_records_is_kept_once() {
     const PART: usize = 16 * 1024;
     let mut wire = vec![22, 3, 1, 0x40, 0, 1, 0, 0xff, 0xfc];
     wire.resize(5 + PART, 0);
-    let (key, cert, _, _) = straumr_test_tls::identity("p256");
+    let (key, cert, _, _) = straumr_test_tls::identity(straumr_test_tls::KeyKind::Ec(
+        straumr_crypto::ec::CurveId::P256,
+    ));
     let identity = Identity::new(vec![cert.to_der().to_vec()], key).unwrap();
     for versions in [&[TLSv1_2][..], &[TLSv1_3], &[TLSv1_2, TLSv1_3]] {
         let policy = ServerPolicy::public().versions(versions);
@@ -353,7 +361,9 @@ fn held_after(
 ) -> usize {
     // One for all, since the length of a certificate is not always the same.
     static IDENTITY: LazyLock<(SigningKey, Vec<u8>, RootCertStore)> = LazyLock::new(|| {
-        let (key, cert, _, roots) = straumr_test_tls::identity("p256");
+        let (key, cert, _, roots) = straumr_test_tls::identity(straumr_test_tls::KeyKind::Ec(
+            straumr_crypto::ec::CurveId::P256,
+        ));
         (key, cert.to_der().to_vec(), roots)
     });
     let (key, leaf, roots) = &*IDENTITY;
@@ -486,7 +496,14 @@ fn test_a_stream_keeps_no_room_of_an_earlier_driver() {
 #[test]
 fn test_a_chain_is_held_once_by_whoever_received_it() {
     let extra: Vec<Vec<u8>> = (0..8)
-        .map(|_| straumr_test_tls::identity("p384").1.to_der().to_vec())
+        .map(|_| {
+            straumr_test_tls::identity(straumr_test_tls::KeyKind::Ec(
+                straumr_crypto::ec::CurveId::P384,
+            ))
+            .1
+            .to_der()
+            .to_vec()
+        })
         .collect();
     let bytes: usize = extra.iter().map(Vec::len).sum();
     for version in [TLSv1_2, TLSv1_3] {

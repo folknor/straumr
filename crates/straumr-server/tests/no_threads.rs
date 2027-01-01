@@ -119,7 +119,7 @@ fn run_a_connection_without_a_thread_is_told_of_while_it_has_its_place() {
     let server = Running::on_thread(addr, stop, move || {
         let served = server
             .serve(|_| -> Answer { Decision::Respond(Response::new(FinalStatus::NO_CONTENT)) });
-        served.unwrap().survivors
+        served.unwrap().survivors()
     });
     refuses(&events, &stats, addr);
     server.finish();

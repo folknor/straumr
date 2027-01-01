@@ -108,7 +108,7 @@ impl Program {
 }
 /// All that a script finds there.
 fn engine() -> JsResult<Context> {
-    let dates = RUNTIME.with_borrow(|runtime| runtime.dates.as_ref().map(Arc::clone));
+    let dates = RUNTIME.with_borrow(|runtime| runtime.tuning.inputs.dates.as_ref().map(Arc::clone));
     let mut builder = Context::builder();
     if let Some(dates) = dates {
         let clock = std::rc::Rc::new(ScriptClock {

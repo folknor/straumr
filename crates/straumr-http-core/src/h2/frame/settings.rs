@@ -387,6 +387,7 @@ pub struct SettingValues {
     /// `SETTINGS_HEADER_TABLE_SIZE` (initially 4096).
     pub header_table_size: u32,
     /// `SETTINGS_ENABLE_PUSH` (initially on).
+    /// The frame codec tracks this even though neither connection role sends push promises.
     pub enable_push: bool,
     /// `SETTINGS_MAX_CONCURRENT_STREAMS` (initially unlimited, `None`).
     pub max_concurrent_streams: Option<u32>,
@@ -395,6 +396,8 @@ pub struct SettingValues {
     /// `SETTINGS_MAX_FRAME_SIZE` (initially 16,384).
     pub max_frame_size: FrameSize,
     /// `SETTINGS_MAX_HEADER_LIST_SIZE` (initially unlimited, `None`).
+    /// Advisory only. Connections record this value but neither reject nor flag
+    /// outgoing sections on its account. Local receive budgets apply independently.
     pub max_header_list_size: Option<u32>,
     /// `SETTINGS_ENABLE_CONNECT_PROTOCOL` (initially off).
     pub enable_connect_protocol: bool,

@@ -1,6 +1,6 @@
 //! The lines that only HTTP/1 writes.
 
-use super::encoder::Encoder;
+use super::encoder::StreamFraming;
 use crate::{
     Output, Status, UsageError,
     field_line::{push_decimal, write_field},
@@ -42,15 +42,15 @@ pub(crate) fn push_hex<O: Output + ?Sized>(out: &mut O, n: u64) {
 }
 
 /// Writes the framing header line(s) for a body.
-pub(crate) fn push_framing<O: Output + ?Sized>(out: &mut O, encoder: Encoder) {
-    match encoder {
-        Encoder::Chunked => out.put(b"transfer-encoding: chunked\r\n"),
-        Encoder::Length(length) => {
+pub(super) fn push_framing<O: Output + ?Sized>(out: &mut O, framing: Option<StreamFraming>) {
+    match framing {
+        Some(StreamFraming::Chunked) => out.put(b"transfer-encoding: chunked\r\n"),
+        Some(StreamFraming::Length(length)) => {
             out.put(b"content-length: ");
-            push_decimal(out, length.remaining());
+            push_decimal(out, length);
             out.put(b"\r\n");
         }
-        _ => {}
+        Some(StreamFraming::UntilClose) | None => {}
     }
 }
 

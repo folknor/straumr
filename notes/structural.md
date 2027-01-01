@@ -20,114 +20,15 @@ entry with several accounts was reported from several scopes. `BUG`, `CON` and `
 are in `bugs.md`, `consolidations.md` and `structural.md`. The raw report of a scope is
 `git show 8c91961c:notes/hunt-SCOPE.md`.
 
-## STR-004 - Nonces and sequence numbers: one sealer that counts
+## STR-008 - Random sources in the TLS engines
 
-*Hunter `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
+*Hunter `crypto-symmetric`; paths relative to `crates/straumr-tls/src/tls/`.*
 
-`Nonce96` says that whoever makes one guarantees at most one message under its key. The type is `Copy`,
-its field is public, and `seal` and `open` take the same type. Nothing distinguishes a nonce that was
-counted, drawn or read from the wire.
-
-The counting is done above, twice:
-
-- `RecordCrypter::{peek_nonce, next_nonce}` in `crates/straumr-tls/src/tls/crypto/aead.rs` XORs the
-  sequence number into the IV.
-- `RecordCrypter12::aead_nonce` in `aead12.rs` has the same XOR in its ChaCha20 arm, and
-  `salt || seq` for GCM.
-
-Both carry `aead`, IV, `seq` and a limit from `limits::write_records_per_key`. That limit depends only
-on the `AeadAlgorithm` (and the record size), so it is a fact about the cipher that lives in TLS.
-
-Do: `straumr-crypto` offers `Sealer` and `Opener`, each made from an `AeadKey`, a `NonceScheme` (`Xor` or
-`SaltAndCounter`) and a message limit. `Sealer` owns the counter and has no method that takes a nonce.
-`Opener` advances only on success, as TLS 1.3 needs. For one-shot use, `AeadKey::seal_once(self, ..)`
-consumes the key, which is what PBES2 does in effect. `Aead::seal` with a caller's nonce can then become
-private or `#[doc(hidden)]`. The reserved last slot for an alert in TLS 1.2 stays a policy of TLS, through
-a `remaining()` query.
-
-A smaller step, if that is too much at once: split `SealNonce` (not `Copy`, consumed) from `OpenNonce`.
-
-*Hunter `tls-protocol`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`RecordCrypter` (`crypto/aead.rs`) and `RecordCrypter12` (`crypto/aead12.rs`) each have the XOR nonce, the bound on writes and reads, the length check, the removal of plaintext after a failed seal, and the rule for the counter. The last one differs: a failed seal uses up its number in TLS 1.3 and not in TLS 1.2. Neither is unsafe as written, since nothing was emitted. But it is the most delicate rule in the layer, and it should have one answer.
-
-Owner: one `Sealer { aead, nonce scheme, seq, bound }`, with `NonceScheme` as it is in `aead12.rs`. The versions keep their framing and additional data.
-
-## STR-008 - The traits and errors of randomness
-
-*Hunter `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-**`EntropySource` is a third trait for the same thing.** `ConfigRng` in
-`crates/straumr-tls/src/tls/connection/mod.rs` implements all three by hand, though
-`&dyn EntropySource` already is an `RngCore + CryptoRng`. If the drawing functions took
-`&dyn EntropySource`, or `impl EntropySource + ?Sized`, only the generators with mutable state would
-need the other traits, and the engines could drop their type parameter `R`.
-
-**`RngError` mixes three domains.** `Os`, `System` and `Unavailable` are about a source. `EmptyEntropy`
-and `ReseedRequired` are about a DRBG. `RetryLimitExceeded` is about a caller whose source returned
-unusable values. `OsRng` can give only the first group, but its type says otherwise. A caller that
-would retry the first, reseed for the second and give up on the third has to know which is which. Split
-into `SourceError` and `DrbgError`, with `KeygenError::Exhausted` where sampling happens.
-
-**`TrustedSeed`** is described as an assertion by the caller, but is a struct with public fields, as easy
-to write as `DrbgInput`. Give it a constructor whose name says what is promised.
-
-## STR-009 - Where Password belongs
-
-*Hunter `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-`Salt` is a type, while `password`, `ikm` and `info` are `&[u8]`. `Password` exists, but in
-`keys::pbes2`. It belongs in `kdf`.
-
-## STR-014 - One layout for kernels
-
-*Hunter `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-`hash/` grew by accretion:
-
-- SHA-256: portable and SSSE3/AVX in `sha256.rs`, SHA-NI and Arm in `sha_hw.rs`.
-- SHA-1: portable in `sha1.rs`, both hardware kernels in `sha_hw.rs`.
-- SHA-512: portable, AVX, AVX2 and AVX-512 in `sha512.rs` (over a thousand lines), Arm in
-  `sha512_arm.rs`.
-- Keccak: the sponge in `keccak.rs`, two kernels and a second sponge in `keccak_batch.rs`, the schedule
-  in `batches.rs`.
-
-In `cipher/`, names say little about the content: `simd.rs` is AVX2, `simd512.rs` is AVX-512F, `xmm.rs` is
-two builds, `imp.rs` is radix 2^44, and the documentation of each kernel is on its `mod` line in the
-parent, away from the code.
-
-Use one rule, a directory for each primitive and a file for each kernel, named after its token:
-
-```text
-hash/sha256/{mod,portable,x86_ssse3_avx,x86_sha_ni,arm_sha2}.rs
-hash/sha512/{mod,portable,x86_avx,x86_avx2_avx512,arm,arm_model}.rs
-hash/sha1/{mod,portable,x86_sha_ni,arm_sha2}.rs
-hash/keccak/{mod,sponge,batch,portable,x86_avx2,x86_avx512f}.rs
-hash/{digest,registry,merkle_damgard,hmac}.rs
-```
-
-`mod.rs` of each has the dispatcher and nothing else. Kernel documentation moves into the kernel.
-`hash/mod.rs` today holds the traits, the registry macros and the sealing, which `digest.rs` and `registry.rs` would separate.
-
-## STR-015 - `secret.rs` is two modules
-
-*Hunter `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-It has the containers for exported keys (`SecretBytes`, `SecretPem`) and `SharedSecret` with the `Agreement`
-behind it, which X25519, ECDH and ML-KEM return. Make a `secret/` module: `export.rs` and `agreement.rs`, with
-the macro of CON-004. The wiping traits are in `straumr_base::wipe`.
-
-## STR-016 - Dependency edges of the symmetric code that point up
-
-*Hunter `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-- **`hash` depends on `der`.** `HashId::oid` returns `der::Oid`, so digests need the DER module.
-  Object identifiers are how others name an algorithm. Put `HashId -> Oid` into `algorithm_oid.rs`,
-  which already depends on `der`.
-- **`poly1305` depends on `chacha20poly1305`** for `OneTimeKey`, and the AEAD depends on `poly1305`. The key
-  type belongs to the authenticator that consumes it. The AEAD is then its only maker by visibility.
-- **`cipher` returns errors from several files.** `InvalidLength`, `TagMismatch` and `CounterOverflow` in
-  `cipher/mod.rs` each have one producer. Move them there.
+`connection::ConfigRng` implements `EntropySource`, `RngCore` and `CryptoRng`. It owns the
+diagnostic on a failed fill. A borrowed source already implements the latter two traits.
+Decide whether to have the TLS engines hold the diagnostic source directly and borrow it for
+each draw, removing their generator parameter where no mutable generator is needed. Keep the
+diagnostic and the shared source passed to the handshake signer.
 
 ## STR-017 - Test sources and keys of straumr-crypto are shared by path
 
@@ -170,103 +71,22 @@ crate's `testdata`. A source file of a published crate is thus compiled into two
 The RSA test keys have two owners, `test_support::pem::RSA_2048` and `rsa_test_key_a()` in
 `straumr-crypto/src/test_util.rs`, a file that `straumr-tls` compiles a second time by path.
 
-## STR-018 - Tests of the symmetric code
+## STR-021 - Measure single-block x86 GHASH against the last POLYVAL power
 
 *Hunter `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
 
-- **`gcm/mod.rs` is about 40% code.** Known answers, differential tests and x86 tier tests are in one
-  module of nearly 700 lines, with `cfg` on imports. Move them to `gcm/tests/{vectors,engines}.rs`.
-- **Each `expect` chain repeats full paths** such as `crate::cpu::levels::Level::WESTMERE`, and most suites
-  end with `let _ = ran;` for other architectures. If `Coverage` took a table of
-  `(Level, Kernel)` rows that is empty where there are no kernels, both would go.
-- **Which kernels have to be covered is listed by hand in each suite.** A new kernel without an `expect` is not
-  noticed. Every `entry!` declares an identity, so one test could compare "all declared" with
-  "all expected".
-- **`cfg(test)` API on production types:** `Gcm::{j0, encrypt_with_variable_nonce,
-  decrypt_with_variable_nonce, validate_nonce}`, `AesRounds` and the hardware `aes_round` entries. The
-  last two test one round that nothing else uses. The key schedules and FIPS vectors cover the
-  permutation, so I would delete them. If something needs a single round, I did not find it.
+Measure the existing `gf_mul_x86` path and a version that calls `clmul_x86::dot` through
+a `WideXmm` entry with the last table element read little-endian. That element already
+holds the first power. Use the same host and build for both measurements:
 
-## STR-020 - Portable GHASH is slow
+```sh
+brokkr bench --versus mask --rounds 5 tls-bulk --build x86-64 --suite tls13-aes128-gcm --record-bytes 4 --bytes 4194304 --mask westmere,sandybridge
+```
 
-*Hunter `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-`ghash/soft.rs` does 128 steps with two masks per step, so 256 passes through the barrier for each 16-byte
-block. That is what makes AES-GCM so slow without PCLMULQDQ or PMULL. The TLS default order avoids it,
-but a peer that offers only AES-GCM, or a PBES2 file, does not. BearSSL's `ghash_ctmul64` is constant time
-through integer multiplication with holes, and BearSSL is already among the credited sources in
-`LICENSES/`. It needs a constant-time 64-bit multiply, which the portable Poly1305 already assumes. The
-bitwise version would remain as the oracle.
-
-## STR-021 - Two GHASH representations on x86
-
-*Hunter `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-`clmul_x86.rs` works in the POLYVAL form, `gf_mul_x86.rs` in the older shifted form, and `Hash::Clmul` of `gcm/engine.rs`
-stores `h` beside the table for the second. The header of `gf_mul_x86.rs` names the benchmark that would
-decide whether it can go. A one-block call of `ghash_chunk::<Xmm>` with the last table entry would do. That
-benchmark is worth running: a file, a kernel, an entry point and a stored secret depend on it.
-
-## STR-037 - ML-KEM and ML-DSA have no common shape
-
-*Hunter `crypto-public-key`; paths relative to `crates/straumr-crypto/src/`, and `tls:` is `crates/straumr-tls/src/`.*
-
-ML-KEM uses const generics, stack arrays and one type per set. ML-DSA uses a run-time enum, `Vec`s and
-one type for all sets. Either can be defended, and I would not unify the arithmetic. The vocabulary is
-another matter: both export `ParameterSet`, `KeyForm` and `ImportFault`, with different meanings. The
-names of the types follow four styles (`EcPublicKey`, `RsaPublicKey`, `X25519PublicKey`,
-`mldsa::PublicKey`, `MlKem768EncapsKey`). In a crate whose modules are all public, pick one.
-
-`mlkem::ParameterSet` has no `ALL`, no lengths and no use beyond the text of an error.
-
-## STR-038 - Tests of the public-key code mirror an earlier design
-
-*Hunter `crypto-public-key`; paths relative to `crates/straumr-crypto/src/`, and `tls:` is `crates/straumr-tls/src/`.*
-
-- `rsa/tests/encoding.rs` and `rsa/tests/key_encoding.rs` both test PKCS#1 parsing. Five tests have
-  the same name in both: `from_pkcs1_der_rejects_nonzero_version`, `.._even_exponent`,
-  `.._mismatched_modulus`, `.._equal_primes` and `.._private_exponent_out_of_range`. This looks like
-  the remains of two key types. Merge them.
-- RSA tests are attached at three levels: `encoding_tests` and `pkcs1` from `rsa/mod.rs`, and five more
-  files as children of `tests/key.rs`. `tests/pkcs1.rs` wraps its content in a further `mod tests`.
-- `ec/ecdsa.rs` has RFC 6979 tests for P-256 through the public key types, and so has
-  `ec/key/tests.rs`.
-- `ec/mod.rs` mounts `tests/ecdh.rs` as a module called `ecdh`, a name that the production function
-  should have.
-- `mlkem/tests/interop.rs::openssl_interop_768_unchanged_after_refactor` is named after an event.
-- `rsa/emsa.rs` tests raise the private field `k` by 8 to reach a path. That builds a key that no
-  constructor can make. A modulus with a bit length of 1 modulo 8 reaches the shorter encoding
-  honestly.
-
-The vocabulary for the Wycheproof suites is good: undecided `acceptable` cases fail, unused vector
-files fail, and the policy sits with the family. One gap: there are no Wycheproof suites for ML-DSA in
-`wycheproof/pq.rs`. ML-DSA has its own corpus in `mldsa/vectors.rs`, so this may be intended. I did not
-check what the upstream set offers.
-
-## STR-039 - Miller-Rabin leaves the Montgomery domain, and builds more than it uses
-
-*Hunter `crypto-public-key`; paths relative to `crates/straumr-crypto/src/`, and `tls:` is `crates/straumr-tls/src/`.*
-
-**Miller-Rabin leaves the Montgomery domain and enters it again** in each round
-(`bignum/prime.rs`: `pow`, then `to_mont`). A power that returns `Montgomery` saves two
-multiplications for each round, and the comparison with 1 and `n − 1` could be done in the domain. The
-gain is tiny beside the exponentiation.
-
-**Attribution of work.** `BoxedMontModulus::new` builds the IFMA form of every modulus on capable
-CPUs, including one for each Miller-Rabin candidate. Those do use it, for the ladder but not for the
-squarings after it, which are portable.
-
-## STR-041 - `HashId` has no comparison in constants
-
-*Hunter `crypto-public-key`; paths relative to `crates/straumr-crypto/src/`, and `tls:` is `crates/straumr-tls/src/`.*
-
-**`HashId` has no const equality**, so `tls:signature_registry/scheme.rs` compares
-`curve.natural_hash() as u8 != hash as u8`. A `const fn same(self, other)` on `HashId` says it
-better.
-
-*Hunter `crypto-keys`; paths relative to `crates/`, or the crate's `src/` where no crate is named.*
-
-`HashId` has no `const` comparison, so `scheme.rs` compares `as u8`. Give it one.
+Compare each mask with itself across builds. A mask on a newer host checks dispatch
+and measures that host only. If small records hold their speed, remove `gf_mul_x86.rs`
+and the extra `h` in `gcm/engine.rs` and its wipe. Keep the table wipe and cover the
+new entry in `gcm/tests/engines.rs` and against the bitwise oracle in `gcm/ghash/mod.rs`.
 
 ## STR-043 - `ident.rs` holds two different things
 
@@ -277,482 +97,125 @@ use as well, such as `straumr-proxy` (`pac/wpad.rs`). The rest (`strip_trailing_
 `has_empty_dns_label`, `is_plain_host`, `ComparableHost`, `PresentedDns`) serves names found *in certificates*. They
 are together because both are about DNS. The second group belongs in `x509`, as the constructor of a type.
 
-## STR-044 - Files and tests of keys and the signature registry
+## STR-044 - Signature policy, test builders and the PEM boundary
 
-*Hunter `crypto-keys`; paths relative to `crates/`, or the crate's `src/` where no crate is named.*
+*Hunter `crypto-keys`; paths relative to `crates/`.*
 
-- `signature_registry/mod.rs` has the module's docs, `find_by_oid`, room in a modulus, three policy methods on
-  `SignaturePolicy`, then `mod policy` inline with the rest of `SignaturePolicy`, then 600 lines of
-  tests. The policy is one type with its implementation in two places. It should be a file.
-- The tests in `signature_registry/rsa.rs` build PSS SPKIs and parameters by hand (`pss_spki_der`, `pss_params`).
-  `x509/sigalg.rs`, `keys/pss.rs`, `keys/public.rs`, `keys/envelope_tests.rs` and `tls/shown.rs` have builders of
-  their own for the same bytes. That is only repetition, but it repeats because reading of one structure is
-  tested through four layers. The shared parameter grammar lives in `keys/pss.rs`.
-- The test helper `rsa_key_of`, a key of a given size that no private half has to fit, is written in the tests of
-  `straumr-pki/src/signature_registry/mod.rs` and again in those of `straumr-tls/src/signature_registry/mod.rs`, one
-  under `ModulusSizes::SUPPORTED` and one under the default sizes.
-- `SignaturePolicy::MAX_RSA_BITS` is a public constant computed in a block from two constants, one of which,
-  `signature_registry/limits.rs::MAX_RSA_BITS`, has the same name. The textlint on where numbers are declared needs an
-  exception for the pair. One of the two names could go.
-- `der/mod.rs` is reader, tags, errors, integer helpers and elements in one. `pem` is under `der` and shares
-  only `Error::Pem`, which is there so that `?` works. PEM is a container around any bytes and would do better
-  as a sibling with its own error. Then `der::Error` no longer says "invalid DER" for a missing block.
-- `SignaturePolicy` keeps a sorted `Vec<(Operation, Use)>` over a closed set of 24 operations and two uses. A
-  `u64` of bits (or two) would make it `Copy`, usable in `const`, and equality, `without_curve`,
-  `has_public_chains` and `permits_curve` one mask each. `has_public_chains` now builds a whole `modern()` and two
-  `Vec`s to compare. The indices can come from `AlgorithmId::ALL`.
+- In `straumr-pki/src/signature_registry/mod.rs`, collect the two implementations of
+  `SignaturePolicy` in a policy file and separate the tests. Replace the sorted
+  `Vec<(AlgorithmId, Use)>` with masks indexed from the registry. Keep the RSA floor in
+  equality and check chain permissions without building two vectors in `has_public_chains`.
+- The policy and `signature_registry/limits.rs` both name `MAX_RSA_BITS`. Remove the duplicate
+  name and its lint exception while retaining the check against the generation limit.
+- Share the synthetic `rsa_key_of` fixture between PKI and TLS, keeping the two size policies
+  explicit. Consolidate PSS parameter and SPKI fixtures across the two registries, X.509,
+  crypto key tests and TLS presentation tests. Preserve the ability to encode malformed inputs.
+- Evaluate moving PEM out of `straumr-crypto/src/der`. The current `der::Error::Pem` forwards
+  the PEM message. A separate error would change the contract in `reference/error-model.md`
+  and requires changes to X.509, key readers, lint paths and the fuzz inventory together.
 
-## STR-047 - What a buffer of DER is
+## STR-047 - Whole elements, contents and tags in the crypto DER writer
 
-*Hunter `crypto-keys`; paths relative to `crates/`, or the crate's `src/` where no crate is named.*
+In `straumr-crypto`, distinguish owned whole elements from contents and runs of elements, including
+secret elements. Have algorithm parameters take a whole element without parsing encoder output again
+(including in the PKI signer). Type the two arguments of `pkcs8::encode` so a secret cannot be
+put in the algorithm slot. Constrain universal and context tags to encodable forms and the string
+and unsigned writers to their tag sets. Separate fixed and variable parameter codecs in
+`keys/identifier.rs` so only a fixed codec can call `fixed` and `check_fixed`.
 
-`encode_sequence(content)`, `encode_context`, `SecretWriter::concat`, `pkcs8::encode(algorithm, private_key)`,
-`TbsInput` (seven slices) and `check_tbs_for_signing(tbs, sig_algid)` take `&[u8]` that is sometimes the contents of an
-element, sometimes one whole element, sometimes a run of them. `Vec<u8>` comes back in each case. The reader has
-`DerElement` for a whole element, and the writer does not return it. So `Parameters::element` parses what the previous
-line encoded, with `expect` in `keys/pss.rs`, three times in `keys/pbes2/wire.rs`, twice in `keys/identifier.rs` and in
-`x509/signer.rs`, and in `pbes2::encrypt` with a `?` that makes "the encoder is broken" an `Error::Der` of the envelope.
+## STR-049 - Handshake signers returning public keys
 
-- An owned `Element` (public and secret form) that the encoders return. `sequence([&Element])` takes elements.
-  `Parameters::Element` takes one without a check, and the seven `expect`s go.
-- `pkcs8::encode(algorithm: &[u8], private_key: &[u8])` can be called the wrong way round, which would put a secret in
-  the algorithm field. With `Element` and a secret type it cannot.
-- Tags are `u8`. `encode_tlv(0x1f, ..)` writes a header that the reader here rejects, and `encode_string(tag, s)`
-  and `encode_unsigned(tag, n)` accept any tag. `ShortTag` exists for context numbers only. A `Tag` type with
-  universal constants closes this, and `Error::UnexpectedTag` can print names instead of hex.
-- `Codec::fixed()` has an `unreachable!` and `check_fixed` returns `Malformed` for codecs with variable parameters.
-  Split the enum into fixed and variable codecs and neither exists.
+*Hunter `crypto-keys`; paths relative to `crates/straumr-tls/src/tls/`.*
 
-## STR-049 - Smaller axes of keys and algorithms
+`HandshakeSigner::public_key_spki() -> Option<Vec<u8>>` returns DER that `LocalSigner` encodes
+from an `AnyPublicKey` and `Identity::with_signer` parses back. Returning a typed key moves the
+parse into the device driver. Keep a failed read distinct from a signer without a readable
+key, preserve the cause now carried by `IdentityError::SignerKey`, and retain the comparison
+of the key and its PSS restrictions with the leaf.
 
-*Hunter `crypto-keys`; paths relative to `crates/`, or the crate's `src/` where no crate is named.*
+## STR-050 - Locate key and DER failures and retain unknown identifiers
 
-- `PrivateKeyReadOptions::byte_limits(input: usize, decoded: usize)`, `Pbes2Limits::new(usize, u32, u32, bool)` and
-  `PssParams::new(hash, mgf1_hash, salt_len)` have neighbours that can be swapped. For PSS the pair is named when read
-  (`NamedDigests { message, mask }`) and not when written. `allow_cbc: bool` could be the set of `CipherChoice`s.
-- `pbes2::Password` and `Plaintext` exist so that the two cannot be confused. The typed layer above drops
-  them: `to_pkcs8_der_encrypted(password: &[u8], ..)`, `from_pkcs8_der_encrypted(der: &[u8], password: &[u8])`,
-  `PrivateKeyReadOptions::password(&[u8])`. The one call where DER and password are adjacent is the unprotected one.
-- PEM labels: writing takes `Into<CheckedPemLabel>`, reading takes `AsRef<str>`. A label that no block can have
-  (`"PRIVATE KEY "`) is a silent "not found" when reading and an error when writing. Use one type for both.
-- `HandshakeSigner::public_key_spki() -> Option<Vec<u8>>` returns DER that `LocalSigner` encodes from an
-  `AnyPublicKey` and `Identity::with_signer` parses back. `Option<AnyPublicKey>` moves the parse error
-  (`ConfigError::SignerKey`) to the driver that read the bytes.
+In `straumr-crypto`, distinguish reserved tags, integer encoding errors, bad BOOLEANs, unsorted
+sets and field errors such as PKCS#8 version and PSS OID. Carry position and expected construct
+through key loading. Separate unknown public key algorithms from unknown curves, preserving
+their OIDs as typed data with bounded diagnostics. Preserve those distinctions in X.509 key errors.
 
-## STR-050 - Failures of keys and X.509 that are too coarse to branch on
+## STR-065 - Compare compact X.509 document views with the measured baseline
 
-*Hunter `crypto-keys`; paths relative to `crates/`, or the crate's `src/` where no crate is named.*
+Measure actual compact layouts against `crates/straumr-pki/tests/document_storage.rs`.
+On 64-bit Linux, requested heap bytes including one DER, with a projection for validated u32
+ranges into shared DER and u32 CRL positions, were
 
-- `der::Error::Malformed` covers a reserved tag, a negative integer, a leading zero, a bad BOOLEAN, unsorted sets, an
-  unsupported PKCS#8 version and a wrong OID for PSS. A key file that fails says "malformed DER value", without a
-  position or a field. X.509 has `Fault` for this. An offset and the expected construct would do for keys.
-- `x509::Error::KeyMismatch` distinguishes a known signature algorithm with an incompatible key.
-  `UnsupportedAlgorithm` still covers unknown OIDs, unsupported PSS defaults and a request to sign with X25519.
-- `PublicKeyError` has `UnsupportedAlgorithm` for an unknown kind of key and for an unknown curve. The OID is known at
-  that point and is not handed on, so an operator is not told which one. Printing it needs the usual care, a typed
-  field does not.
+| input | rows | retained | peak | projected retained |
+|---|---:|---:|---:|---:|
+| standard CRL | 262144 | 25133420 | 25133420 | 19890540 |
+| large CRL | 4194304 | 402620783 | 402620783 | 318734703 |
+| OCSP with SHA-1 sized hashes | 212368 | 70373990 | 70373990 | 44040214 |
+| dense OCSP with empty hashes | 262144 | 55574694 | 55574694 | 37486758 |
+| Name | 986894 | 82899138 | 150008002 | 44410267 |
 
-*Hunter `tls-x509`; paths relative to `crates/straumr-pki/src/`.*
-
-The certificate, CRL and OCSP writers now have `IssueError` and verify each prepared
-signature against its bound key. The following distinctions remain open.
-
-- Signature policy refusals pass directly to OCSP during delegation. General verification
-  folds `AdmissionFailure` into `Unverified::Unchecked(Error)`. Platform diagnostics
-  have to classify it again.
-- `Malformed(Fault)` covers both caller input and peer documents. Rules such as
-  `WildcardAddress` and `BlankPart` still appear in the vocabulary of peer diagnostics,
-  which is that of `x509/fault.rs`.
-
-## STR-055 - Durations and skip counts
-
-*Hunter `tls-x509`; paths relative to `crates/straumr-pki/src/`.*
-
-- `OcspCheckOptions::with_max_age(u64)`, `DEFAULT_MAX_AGE: u64` and `MissingNextUpdate::AtMostSeconds(u64)` are
-  seconds by comment only. SCT timestamps are milliseconds. Use `Duration`.
-- `path_len: Option<u32>`, `require_explicit`, `inhibit_mapping`, `inhibit_any_policy(u32)` and `PolicyLimits` are all
-  RFC 5280 certificate counts that saturate at `u32::MAX`. `certificate_count` applies that, and every doc comment
-  repeats it. A `CertificateCount` would carry it. `PolicyCounters`, `PolicyConstraints` and `PolicyLimits` are three
-  shapes of the same numbers.
-
-## STR-057 - `x509` and `signature_registry` are outside the panic lints
-
-*Hunter `tls-x509`; paths relative to `crates/straumr-pki/src/`.*
-
-**`x509` is outside the panic lints.** `lib.rs` denies `expect_used`, `panic`, `unreachable` and `unwrap_used` for
-`pki`, because what a peer sends must not end in a panic. `x509` and `signature_registry` parse the
-peer's bytes and are not covered. `x509` has non-test `expect` in the readers of its documents, such as in `name.rs`,
-`serial.rs` and `time.rs`, and may have more in what it encodes. I found none that a peer can reach.
-
-## STR-065 - Measure resident storage for large X.509 lists
-
-Measure memory at the document limits. An OCSP row owns its hash vectors, OID and serial. CRLs now retain
-decoded entries with a sorted index of entry positions. Measure the effect of keeping variable-length fields
-as ranges into shared DER and of compacting the index, keeping all validation at admission and lookups infallible.
-Name attributes retain an OID and offsets per attribute. Include very large names in the measurements.
+Index alone projects 24084844 and 385843567 bytes for the CRLs. Try ranges with the index,
+which together clear 20% savings, and measure peak during construction too. Cost the change
+from public owned rows to borrowed views, including callers that need an owned copy. Keep
+wide offsets for larger custom budgets, all validation at admission and infallible lookups.
 
 ## STR-072 - Smaller axes of trust
 
-*Hunter `tls-trust`; paths relative to `crates/straumr-pki/src/`.*
+In `straumr-pki/src/pki`, carry the diagnostic issuer as a unit into
+`judgement.rs::SearchDetail::PathRejected` from `search/work.rs`. Compare the bounded linear
+caches in `Work::edges`, `SignatureWork::crls` and `search.rs::Findings::refused` with compound
+key maps, preserving first refusal, order and charging. Rename `profile.rs::CaRole` to reflect
+all certificate roles, including leaf and OCSP responder.
 
-- `SearchDetail::PathRejected { issuer: CertSha256, anchor: bool, .. }` could take the `Issuer` it came from.
-- `Work::edges` and `Work::refused`, and `SignatureWork::crls`, are `Vec`s of tuples searched linearly. They are
-  small maps with a compound key.
-- `CaRole` has the variants `Leaf` and `OcspResponder`. It is a certificate's role, not a CA's: `CertRole`.
+## STR-077 - Name the path pool meter
 
-## STR-073 - `search.rs` does five jobs
-
-*Hunter `tls-trust`; paths relative to `crates/straumr-pki/src/pki/`.*
-
-1300 lines: the state and budget of a search (`Work`, `SignatureWork`), RFC 5280 path state (`PathState`),
-discovery (`Discovery`), the walk, and the judgement of a finished or foreign path (`start`, `step`, `check_edge`,
-`check_completed`, `verify_chosen`).
-
-The seam is already visible: `verify_chosen` uses `start`, `step` and `check_completed` without any searching. So
-split into:
-
-- `judge.rs`: "does this path hold", with `PathState`, edges, staples and issuer rule. The search and the platforms
-  both use it.
-- `search.rs`: which paths to try, in what order, within which bounds.
-- `work.rs`: budgets and memo tables. `SignatureWork` is used by `revocation.rs` and `platform_staples.rs`, and
-  `name_constraints.rs` takes the whole `Work` for one counter.
-
-`search_anchors` is the hardest function in the scope. It finds paths, and when it fails it runs a second,
-differently ordered search to find out *why* (`Phase::Explain`), because the first one leaves out what the issuer
-policy forbids. In that phase `Outcome::Holds` "cannot happen" and is a `debug_assert!`. Split it into
-`find_path(..) -> Result<Path, Findings>` and `explain(findings) -> Fault`, where the second cannot return an
-accept by its type.
-
-## STR-075 - The platform code: good seam, too many gates
-
-*Hunter `tls-trust`; paths relative to `crates/straumr-pki/src/`.*
-
-The split into `binding.rs` (unsafe) and `decision.rs` (pure, tested on any host) is right, and so is
-`PathVerifier`. What disturbs:
-
-- **One condition is written out everywhere:** `all(feature = "system-trust", any(windows, target_os = "macos",
-  test))` in `pki/`, `x509/`, `system/`, `refusal.rs`, `signature_registry` and in
-  `crates/straumr-tls/src/tls/` (`trust.rs`, `config.rs`, `conn/peer/evaluate.rs`). Its `test` term also means that
-  the types that tests compile on Linux have a variant, `Backend::Platform`, that the shipped crate has not; it
-  could go if `Machine` and the variant existed on every system and only the binding depended on it. Put everything the platforms need from `pki` into one module
-  `pki/platform.rs` (it would hold `platform_leaf`, `supplied_path`, `SuppliedPath`, `StapleChecks`, `Pair::platform`
-  and the two `Judgement` methods) and gate that once.
-- **`Extra` has fields that exist per platform**, and `Extra::from_input` contains `drop(der)` and
-  `let _ = validity` to silence the others. `validity` serves only the check for an expired pin in
-  `macos::decision::anchors`. That check looks redundant: if macOS accepts because of the pin, `verify_chosen`
-  checks the leaf's validity at the same time. Without it the only change should be the reason, in the case that
-  macOS refuses by itself. It needs a run on macOS to confirm.
-- **`Backend::BuiltIn` and `Backend::Platform` in one `SystemTrust`:** on Linux it is a `RootCertStore` with a list
-  of skipped files. `Trust::installed` exists only for it. Fine as public API, but it could be
-  `Trust::roots(..)` directly.
-
-## STR-077 - Two things called `Trust`, and other names
-
-*Hunter `tls-trust`; paths relative to `crates/`.*
-
-- `Trust` in `straumr-tls/src/tls/trust.rs` (whom a client trusts) and `Trust` in `straumr-pki/src/pki/verify.rs`
-  (rules for one check). The second could be `Rules`, and would then absorb `Rules` of
-  `straumr-pki/src/pki/revocation.rs`, which has the same fields plus the time.
-- `CrlStore::has`, `push` and `add` against `RootCertStore::admit`, `insert`, `merge` and `add_anchor`: one
-  operation, two vocabularies.
-- `pki::Collection` says nothing. It is a meter: `PoolMeter`.
+In `straumr-pki/src/pki/mod.rs`, give `Collection` a name that identifies its role in
+metering the search pool, such as `PoolMeter`, and change its callers together.
 
 ## STR-078 - Tests of trust
 
-*Hunter `tls-trust`; paths relative to `crates/`.*
-
-- **`straumr-tls/tests/abandoned_checks.rs`** has nothing to do with trust. It tests the limits of the thread crew in
-  `stream/crew`. Its place is beside `tests/drivers.rs`.
-- **`straumr-pki/tests/pki.rs`** mixes subjects: PS256 and thumbprints, RSA key generation checked by OpenSSL (both
-  belong to `straumr-crypto`), installed roots, and a differential and a mutation test of path validation.
-  `straumr-tls/tests/pki.rs` has loopback names beside live surveys of public servers with their own SMTP client
-  (`pki/visit.rs`).
-- **`straumr-pki/tests/limbo.rs`** holds tests of the comparison harness itself. That is worth having, and would be
-  clearer as a unit of its own beside the harness.
-- **`straumr-pki/src/pki/issuers.rs`** has many tests of the order and the budget of the search. They sit there
-  because the issuer rule was the occasion. They belong to the search.
-- **`straumr-pki/src/pki/rule.rs`** is a module of tests alone, which its name does not show. Its two tests, that
-  every detail of a refusal survives into the diagnostic, would stand beside what they check in `pki/error.rs`.
-- Two tests of the order of refusals in `straumr-pki/src/x509/cert/tests.rs` and `x509/cert/tests/tbs.rs` also ask
-  `RootCertStore` whether it refuses the same bytes with the same error. A property test of the store, that `add_der`
-  refuses exactly what `Certificate::from_der` does, would replace those rows.
-- **Many builders of a small PKI:** `Party` in `pki/issuers.rs`, `Party` in `pki/search/tests.rs`, `Pki` in
-  `system/tests.rs`, another `Pki` in `pki/revocation/ocsp_tests.rs`, `Graph` in `tests/pki.rs`, `Fixture` in
-  `tests/limbo.rs` (all `straumr-pki`), `Ca` in `straumr-tls/src/tls/tests`, plus the `build_*_chain` functions. As
-  copies they are harmless. But each new test of a rule starts by choosing one, and none of them can express staples,
-  CRLs, constraints and odd encodings together. One declarative builder would let most tests be tables.
-- The tests of the built-in search and those of `verify_chosen` check the same rules on different inputs. With STR-073
-  every rule could be run through both entry points from one table, and that would replace the "agree" tests.
+- Move the RSA generation and OpenSSL test in `straumr-pki/tests/pki/signing.rs` to crypto.
+- In TLS separate live surveys and their SMTP client from loopback name tests. Keep crew limit
+  tests grouped with driver tests and preserve the evidence script's link to abandoned checks.
+- In PKI move search order and budget tests from `pki/issuers.rs` to search, and the diagnostic
+  preservation tests in `pki/rule.rs` beside the errors. Exercise the shared path judge through
+  built-in search and supplied paths from a common table. Share construction where the two
+  cases need the same certificates, constraints, CRLs and staples.
 
 ## STR-079 - Work per handshake on platforms with many extra roots
 
-*Hunter `tls-trust`; paths relative to `crates/straumr-pki/src/`.*
+Measure handshakes with up to 4096 extras on native Windows and macOS. Before sharing a
+Windows extras store, demonstrate isolation from each call's peer chain, stapled responses
+and mutable certificate properties under concurrent validation. Check collection order and
+chain selection. On macOS establish a safe shared lifetime and thread contract for retained
+SecCertificate objects before caching them. Re-read trust settings in every domain per check.
+Compare expired pins, changed settings, errors and concurrent use on both native bindings.
 
-`with_extra_roots` admits up to 4096 roots. On Windows each handshake opens a new store and adds all of them. On
-macOS each handshake makes a `SecCertificate` of every root that may issue and asks for its trust settings in up to
-three domains: thousands of system calls for each connection. The Windows memory store with the extras, and the
-macOS certificate objects, could be made once in `Machine::new`. Only the settings have to be read anew.
+## STR-148 - Shared HTTP/2 test peers and tests of both roles
 
-## STR-080 - The issuer rule is written for one curve
+The HTTP/2 unit tests of straumr-http-core still maintain role-specific peer adapters in
+`h2/conn/client/tests.rs` and `h2/conn/server/tests.rs`. The fuzz and benchmark peers in
+`devtools/fuzz/src/server/h2.rs`, `devtools/bench/src/server/load/h2.rs` and
+`devtools/bench/src/http_client/peer_h2.rs` have their own scripts and event handling.
+Identify the shared driver operations that can live alongside the independent frame and HPACK
+readers in straumr-test-support, keeping access to private state in the unit tests.
 
-*Hunter `tls-trust`; paths relative to `crates/straumr-tls/src/`, and `tests/` is that of the crate.*
-
-`BoundIssuers::refuses`, `needs_exception` and the `Explain` phase exist for one curve. If the rule is ever to
-cover another algorithm (RSA below some size, or everything classical), the enum `P256` has to be opened up. A
-rule stated as "which keys may issue below this anchor" would make that data.
-
-## STR-097 - Separate ALPN, stapling and connector errors from policy compilation
-
-Identity construction, trust anchors, size limits, local keys and automatic
-signing checks now have specific errors. The remaining standalone operations
-that return the whole TLS ConfigError are AlpnOffer::new, the with_alpn
-variants, ServerIdentity staple installation and the ureq connector. Separate
-their local input errors while keeping the checks that depend on effective
-versions and policy in configuration compilation.
-
-The staple installation also ties two modules in a circle. `tls/identity.rs` takes `check_staples`, `check_status` and
-`ConfigError` from `config`, while `config` holds an `Identity`, so neither can be read, moved or tested without the
-other. The textlints of the layers give an order to codec, cryptography, names and registry, and the modules above those
-have none that anything checks. An error of its own for the staples of a `ServerIdentity` would undo the circle.
-
-## STR-098 - Carry checked names and ALPN through HTTP routing
-
-The TLS factory receives a ReferenceName and an AlpnOffer. The HTTP dialer
-still takes a string and protocol byte slices at TlsPolicy::client. Consider
-carrying those types from the origin and protocol selection to that boundary.
-
-## STR-101 - `limits.rs` does four jobs
-
-*Hunter `tls-surface`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-It holds sizes of the wire format (`RECORD_HEADER_LEN`, `SESSION_ID_BYTES`, `MAX_PLAINTEXT_FRAGMENT`),
-bounds on peers, bounds on our own configuration (`MAX_OWN_*`, `MAX_ALPN_BYTES`), and tuning of the
-stream drivers and the key log (`scheduling`, `KEY_LOG_*`). `scheduling` is used by `stream/` only and
-half of it is compiled only with its features. Its test reads a file of `stream/`. Keeping related
-bounds together so that they can be checked at compile time is worth it for the second group. The first
-belongs in the codec, `scheduling` in `stream/`, and the key log's two numbers in `keylog`. The few
-assertions that relate a driver's budget to an engine's bound can live in `stream/`, which depends on
-both.
-
-## STR-102 - `keylog.rs` has three parts
-
-*Hunter `tls-surface`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-The trait and record views, the writer that batches and bounds, and the opening of private files on
-Unix and Windows. The last has nothing to do with TLS and is most of the code. Use `keylog/{mod, writer,
-file, file_unix, file_windows}`.
-
-## STR-106 - Each read of a TLS stream zeroes a whole buffer
-
-*Hunter `tls-streams`; paths relative to `crates/straumr-tls/src/`.*
-
-**A cost for each read.** `receive` in `stream/drive.rs` zeroes a stack buffer of `DRIVER_READ_CHUNK`, some 16.6
-KiB, for every read of an open stream, and the engine copies what came into `RecordBuffers::inbuf`. A read
-of a few bytes pays the whole fill. Reading straight into spare room of the engine (`conn.read_room(max)`,
-then `commit(n)`) saves both. It also lets `Accepted` and `QuietBudget` be part of that commit. Worth a
-measurement with small records first.
-
-## STR-107 - The ureq connector is an HTTP client's adapter in the TLS crate
-
-*Hunter `tls-streams`; paths relative to `crates/straumr-tls/src/`.*
-
-**Crate.** `connector.rs`, `connector/bridge.rs` and `connector/failure.rs` are an adapter for an HTTP client.
-They pull ureq, SOCKS and proxy behaviour into the TLS crate, and depend on `ureq::unversioned`, which by its
-name promises no stability. A new ureq release can so force a new release of the TLS crate for everybody.
-Apart from this crate only two tests of `straumr-family-tests` use it (`family.rs`, `proxy_variables.rs`). It should be its own crate (`straumr-ureq`). Of the private API it
-needs only: whether a configuration has an identity, what `ServerAuth` says for `Debug`,
-`with_server_name`, and "may this stream be reused". The last is useful to every pool and is now hidden
-behind `cfg(feature = "ureq")` from `RecordBuffers::input_drained` up to `TlsStream::reusable_client`. Make it
-public as `is_quiescent()`.
-
-**Whether a request needs TLS** is decided by `destination()` from the URI and by ureq's
-`ConnectionDetails::needs_tls`. The comment says "keep this in step", and `ureq_destination_matches_the_transport`
-checks three URLs. The resolver sees only a URI, so one use has to stay. `Connector::connect` and `Dialler`
-have the details and can use ureq's answer, with an explicit error if the two differ. Now a difference in
-one direction would pass a connection on without TLS.
-
-**Role by pointer.** `NamedHosts::role` finds out whether a connection is to the proxy by comparing the address
-of the resolver (`core::ptr::addr_eq`). `NamedHosts` also stores a `UreqRole`, and `resolve` uses that. So one
-type has two answers about its role, and calling `role` on the origin's instance would return `Proxy`. If
-ureq ever wraps or clones the resolver, every proxy failure silently becomes the origin's. If ureq offers no
-place to carry the role, keep the trick in one named type, `ProxyMarker`, that has nothing but `is_marked`.
-
-**Stage and failure.** `Marked { role, stage, failure }` allows a `ZeroBuffer` at stage `Dial`.
-`From<Failure> for ureq::Error` contains a table from failure to stage, and the call sites give the stage
-again. That conversion is used only by tests as far as I can find. Only `Failure::Stream` needs a stage.
-Make it `Stream { during: Handshake | Read | Write | Flush, error }`, derive the others, and remove the `From`.
-
-**Smaller.** `check_buffers` is called in `agent`, `Dialler` and `TlsConnector`; one `CheckedConfig` would do.
-`Secure` wraps the stream in a `Lock` that nobody locks, only to be `Sync`; requiring `Sync` of `SignOp`, or an
-`Exclusive<T>` type in `straumr-base`, says what is meant and ends the two "unranked" exceptions that
-`locks.rs` has to mention. `UreqReport.depth: usize` counts marks, and callers cannot tell from it which
-layer is which. A list of layers would.
-
-**`Transfer::Read` for the ureq bridge:** `Wire::write` in `bridge.rs` can return 0 if ureq's output buffer is
-empty, which TLS then reports as `WriteZero`. `check_buffers` rules that out for ureq's configuration, not for
-a custom transport below, as the documentation of `agent` says. A typed failure here would be clearer.
-
-## STR-108 - Module layout of the TLS streams
-
-*Hunter `tls-streams`; paths relative to `crates/straumr-tls/src/`.*
-
-- **`crew.rs`, `crew/workers.rs`, `reactorless.rs`** are a general facility: run a blocking job on a thread,
-  await it from any executor, contain panics, carry diagnostics. `straumr-http/src/offload.rs` has the same
-  (`run`, `channel`, `Place`, lost-sender handling), and `straumr-proxy/src/work/aside.rs` a third form. Their
-  admission policies differ for stated reasons: refuse, queue in order, or refuse with a deadline. The
-  cell with one result and one waker need not differ, and "the worker was lost" is already reported three ways:
-  `Other` with text, `BrokenPipe`, and `WorkerFailure::Stopped`. Move the promise and the thread handoff to
-  one crate, parameterised by admission. `WorkerFailure` of the proxy is the best model for the error.
-- **`Reactorless`** is a name for what the file is not. `promise.rs` would do.
-- **Driver limits are in the engine.** `tls/limits.rs`, module `scheduling`, holds poll budgets, thread counts
-  and idle times that only `stream/` uses. The engine has no executor and no threads. A test there even
-  includes `../stream/asynchronous/tokio_io.rs`. Move them to `stream/limits.rs`. `MAX_QUIET_BYTES` and the
-  compile-time relations between driver and engine bounds can be asserted from the driver's side.
-- **`StreamStop { error, send: bool }`** is defined at the end of `tls/connection/mod.rs` and says what the driver
-  should do with pending output. The bool should be `Pending::{Deliver, Abandon}`. `take_in_async` and both
-  signer paths construct it by hand after `abort_with_alert(InternalError)`, so "local fault: tell the peer
-  internal_error, then report" is written at each. One `Connection::fail_locally(error) -> StreamStop` would
-  own it, and `Error::alert()` would choose the alert.
-- **Feature gates.** `any(feature = "tokio", feature = "futures-io")` stands in more than fifty lines of the
-  crate (12 in `stream.rs`, 7 in `drive.rs`, 13 in `tls/limits.rs`, 17 in `stream/tests.rs`). The async core
-  needs neither crate, apart from the yield in `look_again`. Compile it always, or gate it by one internal
-  `async` feature that both enable.
-- **`stream.rs`** begins with over a hundred lines of rules about errors, retries and splitters. Much of that
-  explains what the types do not say. Review which details are now covered by Attempt, StreamFailure and the prompt end default.
-
-## STR-109 - Tests and examples of the TLS streams
-
-*Hunter `tls-streams`; paths relative to `crates/straumr-tls/src/`.*
-
-- **`tests/drivers.rs` is not about drivers.** `drivers_reject_bad_name_and_dates`,
-  `drivers_tell_certificate_failures_apart`, `drivers_tell_platform_failures_apart`, `drivers_tamper` and
-  `drivers_excluded_configuration` use no `TlsStream` at all. They test certificate judgement, records and
-  the group registry over a bare `Connection`. `drivers/http.rs` is a ureq test beside `ureq_projects.rs`. Split by
-  subject, and let the ureq tests move with the connector.
-- **The async handshake tests** are in `stream/tests/handshake_async.rs` but are mounted with `#[path]` below
-  `sides.rs`, to inherit its `Wire` impls and wakers. `sides.rs` has over a thousand lines and covers wakers,
-  budgets, closing, loss, handoff and Tokio's budget. Extract the async fixtures, then make the topics
-  siblings: `wakers`, `budgets`, `closing`, `loss`, `handshake`. The blocking and async tests of one rule could then
-  stand side by side, which is how the code is organised.
-- **`Pipe`** in `stream/tests.rs` has some thirty fields, many of which exclude each other (`room`, `full`,
-  `flushes`, `slow`, `void`, `broken`, `brittle`, `silence`, `ended`, `script`), and `script` indexes directions by
-  `usize` constants. The `script` of `Cue`s is the better design and could absorb most of the others.
-- **`support::identity(kind: &str)`** and the string parameters of `openssl.rs` (`suite`, `group`, `kind`, `scheme`)
-  take any two in the wrong order. An enum `KeyKind` would be enough.
-- **Not covered**, as far as I could find: that the process-wide verifier cap and the crew's cap interact as
-  documented (BUG-041), since the unit tests of `Checks` use small limits of their own over the real crew;
-  `into_parts` after an async shutdown (BUG-043); a constructor whose worker is lost (BUG-042).
-
-**`examples/https_get.rs`** is fine. There is no example of `TlsStream` itself, blocking or async, though it is
-the main type here.
-
-## STR-113 - Units for the settings of Limits
-
-*Hunter `http1-core`; paths relative to `crates/straumr-http-core/src/`.*
-
-`BodyLimit` is the only limit with a type. The other setters and getters of `Limits` take and return plain numbers,
-bytes and counts alike (`try_with_max_headers(count)` beside `try_with_max_header_bytes(bytes)`).
-Decide which units the public API should distinguish and how the callers will supply them.
-
-## STR-116 - `Encoder` is both a header value and a running counter
-
-*Hunter `http1-core`; paths relative to `crates/straumr-http-core/src/`.*
-
-`push_framing(out, encoder)` prints `content-length` from `BodyLength::remaining()`. That is the declared length only
-because it is always called before the first `write`. The type permits the wrong order. The header should be written
-from the declaration (`Announced`), and the counter made from it afterwards.
-
-Around it are seven types for the body of a message: `OutBody` with an inner `Framing`, `OutgoingBody`, `Announced`,
-`Encoder`, `Delivery`, `BodyPlan`, and `BodyFraming` for the receiving side (h2 adds `ResponseFraming`). `OutBody` and
-`OutgoingBody` differ only in whether the bytes are there. Three would do: what the application declares, what the head
-announces, and the counter of an open stream.
-
-## STR-117 - Smaller axes of the HTTP/1.1 core
-
-*Hunter `http1-core`; paths relative to `crates/straumr-http-core/src/`.*
-
-- `RetryAfter::{DelaySeconds(u64), UnixSeconds(u64)}`, `HttpDate::parse_unix_seconds(&str, now: impl Into<Option<u64>>) -> Option<u64>`,
-  `from_unix_seconds(u64)`, `DateCache::update(u64)`: a moment is a bare `u64`, as is a duration beside it. The parser
-  may return a moment that the formatter cannot show, which is only documented, and `web/files.rs` filters against
-  `MAX_SECONDS` by hand. `DelaySeconds` should be a `Duration`, and the moment a `UnixSeconds` in `straumr_base::calendar`.
-- `set_report_trailers(bool)`, `set_report_informational(bool)`.
-- `Span` has public fields and is shared by every head. A span of one head used on another gives other bytes, or `None`
-  if it lies outside.
-- `ResponseContext` has `From<Method>`, which quietly means "no proxy". For an absolute-form request that ignores
-  `Proxy-Connection: close`, as its documentation has to explain. An explicit constructor would make the caller say it.
-
-## STR-125 - The HTTP/1.1 test crate and the tests
-
-*Hunter `http1-core`; paths relative to `crates/straumr-http-core/src/`.*
-
-- **The cycle.** `straumr-test-http1` depends on `straumr-http-core`, which has it as a dev-dependency. Unit tests of the core
-  therefore see two copies of the crate, and can use the reference only where it returns primitives (`chunk_size`,
-  `TRAILER_FORBIDDEN`). `reference.rs` says that it must be independent, but returns the crate's `PeerError`. Split it: a
-  crate with the reference and its own error type and *no* dependency, usable from unit tests, and the drivers.
-- **Two of everything in the drivers.** `run_server` with `Ev` and `observe_server` with `Seen` both drive a `ServerConn` and
-  answer each request. One driver and a conversion would do. `first_offered` filters with `is_protocol` what
-  `upgrade_protocols()` has already filtered.
-- **Copies.** `Op`, `op` and `mutate` in `tests/prop_reference.rs` are those of `tests/support/differential.rs`.
-- **Layout by technique, not subject.** `adversarial`, `smuggling`, `conformance`, `rfc_cases` and `prop_*` say how a test was
-  written. `Expect: 100-continue` is tested in `interim.rs`, `adversarial/early_responses.rs`, `connection_control.rs`,
-  `conformance.rs` and `forwarding.rs`; upgrades in `tests/upgrade.rs` (which is about `UpgradeHeadScan`),
-  `adversarial/upgrade.rs`, `h1/client/tests.rs`, `h1/server/tests/responses.rs` and `connection_control.rs`. Names such as
-  `test_reserved_names_0_4_are_refused_in_any_case` record a release. `alloc.rs` and `redaction.rs` test h2 as well. Directories
-  by subject (head, body, expect, upgrade, persistence, forwarding), with the technique in the file name, would show gaps.
-
-## STR-129 - Trailers are written whether or not the request said `TE: trailers`
-
-*Hunter `http1-core`; paths relative to `crates/straumr-http-core/src/`.*
-
-**Trailers without `TE`.** `end_body_with_trailers` writes them whether or not the request said `TE: trailers`, and the
-engine does not expose the question. Allowed, but a driver cannot see that it is making the choice.
-
-## STR-148 - Tests of HTTP/2
-
-*Hunter `http2-core`; paths relative to `crates/straumr-http-core/src/`, and `conn/` is `h2/conn/`.*
-
-- **Every connection test is inside the crate and uses private fields.** There is no HTTP/2 test under
-  `crates/straumr-http-core/tests/`, where HTTP/1.1 has conformance, adversarial, property and differential
-  suites. The published API of the engine is exercised from outside only by the drivers and the fuzzers.
-- **There is no independent reference.** HTTP/1.1 has `straumr-test-http1` with a reference parser.
-  HTTP/2's test peers use the crate's own `frame::encode`, `Encoder` and `Decoder`, so an error made
-  symmetrically in both directions is invisible, except where the RFC 7541 vectors reach. Huffman has
-  property tests, and the connection has none. A small model (stream states, windows, slots, credits)
-  driven by random frame sequences is the obvious missing test, and the table in `conn/retired.rs` would be its specification.
-- **The peer is written several times:** `Client` and `Reader` in `conn/server/tests.rs`, the `C`/`S`
-  mirror enums in `conn/client/tests.rs`, `devtools/fuzz/src/server/h2.rs`,
-  `devtools/bench/src/server/load/h2.rs` and `devtools/bench/src/http_client/peer.rs`. A
-  `straumr-test-http2` crate beside `straumr-test-http1` is the natural owner.
-- **Files follow the role and not the subject.** Flow control, windows, late frames, probes and shutdown are
-  shared code, tested mostly in `server/tests.rs`. Forwarding from a server to a client
-  is under `client/tests/`. Tests should sit with `flow`, `retired` and `shutdown`, for both roles
-  where the behaviour is shared.
-- **`devtools/fuzz/src/http2.rs` repeats the private `BDP_PING` payload** as a literal in a word list and a
-  seed. If the constant changes, the "grown" mark is no longer reached from that seed.
-
-## STR-149 - HTTP/2 settings and published API without workspace consumers
-
-In straumr-http-core, SettingValues holds peer settings. Local settings and the time
-they take effect are split between Config, Windows and the HPACK decoder. The
-peer's advisory max_header_list_size is stored without a send-side warning.
-Check whether callers want one. Also review the uses of enable_push,
-CompleteSection::visible_size and ConnError::is_abuse outside tests.
-
-The engine lends the validated extended CONNECT form on the request event.
-The web server leaves the feature off. Client forwarding still refuses extended
-CONNECT and the HTTP client declines CONNECT at admission. Decide separately
-whether to add outbound support. Lack of an in-tree caller alone says little
-about the value of published APIs such as Event::Writable and auto_release.
+The private flow, retirement and shutdown cases still live under each role. Move shared
+expectations into tests that exercise both roles, including probe and shutdown behaviour.
+The public model in `tests/http2.rs` covers windows, credit, stream counts and late frames.
 
 ## STR-160 - Carry the checked request target into the HTTP/1 writer
 
-`straumr_dial::OriginHost` retains the parsed authority and origin form for the
-lifetime of the URL. HTTP/2 consumes both directly. In `session/http1.rs`,
-`straumr_http_core::Request::new` takes only a string and checks its grammar
-again. Give the core writer a constructor for a checked origin form and one
-for the absolute form used by forward proxies. Preserve the method rules,
-authority and Host agreement, and validation for raw input. An owned core
-target could also let the client dispense with self_cell.
+The client still loses the checked target at the boundary of
+`straumr_http_core::h1::Request::new`. Add writer entry points in
+`straumr-http-core/src/h1/request.rs` for checked origin and absolute forms.
+Carry them through `straumr-http/src/session/http1.rs`, including a replacement
+head after a change of proxy login. The path exposed to a router omits the
+query and cannot substitute for either wire form.
+
+Keep method restrictions and Host agreement in the core and validate raw
+string inputs as before. HTTP/2 already consumes the authority and origin
+form retained by `straumr_dial::OriginHost`.
 
 ## STR-165 - Files of the HTTP client with several jobs
 
@@ -836,160 +299,6 @@ alarm, which can arm a timer. Count bytes for all bodies and yield only below a 
 `io::ErrorKind::QuotaExceeded`, as `Places` does. An application that copies a response to a file and
 looks at the kind alone cannot tell the two apart. The payload can, so this is a remark about the
 choice of kind.
-
-## STR-172 - `Driver::clock` panics and `try_clock` does not
-
-*Hunter `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-**`Driver::clock` panics and `try_clock` does not.** The panicking one is the one that
-`Client::send_within` recommends. `Client` itself uses the fallible path.
-
-## STR-178 - HTTP/2 defaults on the client session interface
-
-The serial-only operations now live on H1Engine. The shared Engine still
-provides defaults for HTTP/2 flow control, pings, stream identifiers, GOAWAY
-and farewell. If a third engine is added, check whether it needs a separate
-multiplexed interface.
-
-## STR-180 - Files of the HTTP transport that do several jobs
-
-*Hunter `http-transport`; paths relative to `crates/straumr-http/src/` unless a crate is named.*
-
-- **`session.rs`**: upload and exchange bookkeeping, the engine trait, session state, spawning, drop order, the pump. Split into `exchange.rs`, `engine.rs`, `state.rs`, `pump.rs`.
-- **`session/pipe.rs`**: not a pipe. It is admission, retirement, places and leases, last words, the deferred-drop bin and the job queue. The pipe is `pipe/buffer.rs`. Rename it `admission` and move `Bin` and `LastWord` out.
-- **`tuning.rs`**: holds the pool's turn times, remembered paths, pump steps and farewell limits. `limits.rs` holds the client's other bounds and the function `refill`. Constants should sit with their owner.
-- **`crates/straumr-dial/src/transport.rs`**: connectors, the deadline wrapper, and tests of its submodules.
-
-## STR-181 - Clarify what TransportParts guarantees to forwarding drivers
-
-The built-in HTTP driver obtains the login turn per request. Its pump keeps
-the stream ahead of an active exchange in drop order, and the shutdown tests
-check whether the socket still exists when the hook goes away. A bare dial
-has no per-request exchange yet.
-
-The public Transport documentation still mentions an authorization turn held
-by the route. Check the guarantee for custom forwarders once into_parts has
-transferred ownership of the two fields to the caller. Coordinate any change
-with the other consumers of that transport API.
-
-## STR-182 - Test layout of the HTTP transport
-
-*Hunter `http-transport`; paths relative to `crates/`.*
-
-- `straumr-dial/src/transport.rs::policy_tests` tests `OriginHost` (that is `transport/endpoint.rs`) and ALPN selection (`transport/negotiation.rs`).
-- `straumr-dial/src/socket/connect.rs` tests `DialError` classification and its `source()`, which belong to `socket/failure.rs`.
-- `straumr-dial/src/tls.rs` contains a full handshake test of issuer policy, whose rule is `straumr-tls`'s.
-- `straumr-http/src/session/tests/shutdown.rs` holds tests of the forward proxy's turns. They have nothing to do with shutdown.
-
-## STR-183 - Smaller observations on the HTTP transport
-
-*Hunter `http-transport`; paths relative to `crates/straumr-dial/src/`.*
-
-- **Reactor types in the public API.** `Socket::Tokio(Compat<TcpStream>)` is a public variant, so `tokio-util` is part of the public contract. An opaque struct with `into_std` would cover the uses I saw.
-- **`TransportFailure::UnexpectedAlpn` looks unreachable** through `TlsPolicy`, which already refuses a factory that offers more than was asked. It is a sound last check, but a caller will not see it.
-- **`TlsPeer::PacServer`** is a value that no connector declares for a transport, says its own comment.
-
-## STR-186 - Two durations and hidden methods in `blocking::Stream`
-
-*Hunter `server-core`; paths relative to `crates/straumr-server/src/`.*
-
-`read_within(&mut self, buf, wait: Duration, left: Duration)` takes two durations of different
-meaning in a row. A swap compiles, and shows only as a TLS record cut short. The trait also has the
-`#[doc(hidden)]` methods `end_at` and `steps`. They matter: `end_at` keeps a TLS stream on the
-driver's clock, and `steps` says whether a write may be cut into slices. A wrapper that an
-application puts around `Socket` or `tls::Stream` cannot know that it has to forward them, and
-silently loses both.
-
-Pass one value, `Bounds { wait: Timeout, end: Deadline, clock: &Arc<dyn Clock> }`, to every
-operation, and make "a cut write breaks me" a visible, documented associated constant or method.
-
-## STR-187 - Booleans of the server that carry a decision
-
-*Hunter `server-core`; paths relative to `crates/straumr-server/src/`.*
-
-- `Slot::transition(reading_head: bool)` picks between `Seat::begin_head` and `Seat::claim`, which
-  have good names. `Conn::reads_head(bool)` and the web wire's `head(bool)` repeat it. Use the two verbs, or
-  `Stage`.
-- `Endpoint::wake(by)` returns a `bool` for "both sides are shut now", which the registry entry of a
-  connection accumulates. An `enum Shut { Read, Both, Nothing }` would say it.
-- `Seat::reading(..) -> (bool, bool)`. Callers take `.0` or `.1`.
-- `Entry::polite: bool` is "who says goodbye when the place is wanted".
-- `ListenerEvent::Stopping { forced: bool }`, and `News { stopping, forced }` behind it.
-- `ContentError::Json { malformed: bool, .. }` and `Path { malformed: bool }`: "malformed" and "not
-  what was expected" are two variants.
-- `ExchangeConfig::route_unknown_expectations: bool` is a policy with two names, refuse or route.
-
-## STR-188 - States of the server that cannot occur but can be written
-
-*Hunter `server-core`; paths relative to `crates/straumr-server/src/`.*
-
-- `DrainReport { reason, survivors }`: `Clean` with survivors is constructible, and one test asserts
-  the pair by hand. `enum Drained { Clean, Expired { survivors }, Forced { survivors } }`.
-- `Slot::tcp() -> Option<..>`: `Transport::open` answers `ErrorKind::Unsupported` for TLS over a Unix
-  socket. The listener types already rule that out, and the slot forgets it.
-- `BodyError::MultipartLimit { part: usize }` and `ContentError::Multipart { part: usize }` are
-  "one-based, or zero before the first delimiter". `JsonPosition::column` has a zero of its own.
-- `stub::Reply` has `response`, `chunks`, `cut_off` and `hand_off` side by side, so a buffered body and
-  chunks, or a tunnel with a cut-off, can be combined. `BodyPlan` decides later which is ignored.
-
-## STR-189 - Failures of the server that reach a caller as prose
-
-*Hunter `server-core`; paths relative to `crates/straumr-server/src/`.*
-
-- `tls::Acceptor::{new, private, with_config, set_identity}` and `ReplaceError::Invalid(io::Error)` are
-  pure functions of their input, and return `io::Error`. The caller has to try `InvalidSetting::of`, and a
-  downcast to `straumr_tls::tls::ConfigError`, which has no `of`. One `AcceptorError` enum with these as
-  variants gives a branch.
-- `WakeError::operation() -> &'static str` ("open eventfd", "bind TCP wake sockets on ..") is an enum
-  written as text. `ListenerOperation` shows how the crate does this elsewhere.
-- `stub::Stub::from_listener` refuses an address that is not loopback with a bare
-  `ErrorKind::InvalidInput`, without a payload. Every other refused setting has `InvalidSetting`.
-- `stub::Unmatched::method: &'static str` with "extension" for anything else.
-- `ListenerEvent::Failure { phase: Head, cause: Timeout }` is what an idle keep-alive connection gives
-  when its idle time is over, on HTTP/1.1 (`Exchange::decide`) and on HTTP/2 (`head_timeout` in
-  `streaming/h2.rs`). The conformance table expects it, so it is deliberate. But with
-  `ExchangeConfig::streaming()` this is the ordinary end of every quiet client, and an operator cannot
-  tell it from a peer that stalls in the middle of a head, which is an attack signature. `Exchange`
-  knows which one it is (`self.idle`), and `HeadErrors::response` works it out again from
-  `conn.progress()`. Split `HeadFailure::Timeout` into `Idle` and `Late`, and carry that to the event,
-  or do not report the first as a failure at all.
-
-## STR-193 - Settings of the server that do not apply
-
-*Hunter `server-core`; paths relative to `crates/straumr-server/src/`.*
-
-`Admission` is "shared by the blocking and Tokio listeners", but the Tokio loop reads neither
-`listener_poll_retry` nor `worker_retry`. `web::blocking::Server` has `poll_retry` as a field of its
-own beside it, and `worker_idle_timeout` is in `blocking::Config` for one server and on the server
-struct for the other two. A setting that is accepted and ignored is worse than one that is missing.
-Split `Admission` into what admission is (`max_connections`, `max_pending`, the times, `head_grace`,
-`drain_timeout`) and `HostRetries`, which each server exposes as far as it has the thing that is retried.
-
-`blocking::Config::cancel_on_disconnect` is valid for one of three entry points, and only without
-keep-alive. Hence `Mode { ContextListener, SimpleListener, Standalone }`, `Config::validate_for`,
-`simple()`, and two `InvalidSetting` variants. `Server::bind` accepts such a configuration, and
-`Server::serve` refuses it after the port is bound. Make it an argument of the entry point that can use it:
-`serve_with_context(Monitoring::..., handler)`, or a `ContextServer` that has the field and no
-keep-alive. All of `Mode` goes.
-
-## STR-200 - Tests of the server's core
-
-*Hunter `server-core`; paths relative to `crates/straumr-server/src/`.*
-
-- `tests/conformance.rs` is the most valuable test of the crate: one table over eight drivers. It is
-  also what holds together the duplicated decisions of chapter 3. Each of those that gets one owner
-  makes a group of rows a check of that owner.
-- The directories mirror how binaries were merged rather than the design. `tests/suite/failures.rs`
-  pulls its parts from `tests/failures/` and `suite/threads.rs` from `tests/threads/` by `#[path]`,
-  while `suite/stub.rs` nests in `suite/stub/`. `tests/tls.rs` is a binary with three `#[path]`
-  modules. Move the parts below their parents and every `#[path]` but those to `support/` can go.
-- `tests/suite/threads.rs` has little to do with `threads.rs`, whose tests are in `src/threads/tests.rs`.
-  It is the suite of `web::blocking::Server`: handlers, listeners, drain, producers, compression.
-- `suite/making_room.rs` and `tests/tls.rs` do run the callback server beside the two web servers, but
-  the files are gated on `web`, `tls` and `tokio` together. In a build without `web`, neither eviction nor TLS of the callback server has an integration test.
-- `src/blocking/tests.rs`, `tests/suite/blocking.rs`, `suite/failures.rs`, `tests/conformance.rs` and
-  `tests/tls.rs` each define scripted `blocking::Stream`s with the same four methods. One scripted
-  stream in a support module would do, and would follow a change of the trait (STR-186) once.
 
 ## STR-203 - Numbers of the web runtime that can be swapped, or mean two things
 
@@ -1335,98 +644,6 @@ pattern alone. If `typed` handlers were registered as values (STR-222), registra
 `check(&Pattern)` and fail at startup, where a duplicate route already does. `Request::param("id")` has the
 same problem without any types: a typing mistake in the name is a `None` that examples `unwrap`.
 
-## STR-232 - Instants and spans share a type in the WebSocket
-
-*Hunter `ws-protocol`; paths relative to `crates/straumr-ws/src/`.*
-
-- `Millis` is "a point on the caller's monotonic clock", but `Millis::ceiling` also converts delays, and
-  `Timeout::After` stores one.
-- The drivers pass a *second* spelling of an instant: `Duration` since an `Epoch`. In `tick(elapsed)`,
-  `record_input(elapsed)`, `start_ending(now)`, `output_stalled(begun)`, `write_end(now)`, `check_progress(elapsed)`
-  a timeout can be passed for the time without an error.
-- `Millis` has a public field, so any `u64` becomes a time anywhere.
-
-Because the two spellings have different resolution, each call site picks a rounding, and they do not agree. See BUG-094.
-
-Proposal: one opaque instant with nanosecond resolution (`Instant` itself, or a `Tick`-like newtype in
-`straumr_base::time` for callers without one), and `Duration` only ever for spans. `Epoch`, `Point`, `Timeout`'s byte array
-and `Millis::{from_duration, ceiling}` go.
-
-*Hunter `ws-drivers`; paths relative to `crates/straumr-ws/src/`.*
-
-In `driver/`, `now: Duration` is a *point* (elapsed since an epoch). It passes through the same signatures as real lengths: `cap(time: Duration)`, `paced(at: Duration, now: Duration, ..)`, `output_stalled(begun: Duration)`. Beside it are `Millis`, `Instant` (`Core::wanted`, `Timer::at`), `Deadline` and `Cutoff`, with hand conversions (`Duration::from_millis(ms.as_u64())` in both pumps). The rounding rule (starts round up, observations round down) is chosen again at each call: `Millis::ceiling(now) + LAST_ANSWER_TIME` in `unanswered`, `Millis::from_duration(now)` in `answer_due`.
-
-Introduce `Reading` for elapsed time on the connection's clock, made only by `Epoch`, with `.as_start()` and `.as_observation()`. Let `Epoch` be the only thing that turns a `Millis` into a `Deadline`.
-
-## STR-234 - Smaller axes of the WebSocket engine
-
-*Hunter `ws-protocol`; paths relative to `crates/straumr-ws/src/`.*
-
-- **`fin: bool`** in `send_text_fragment(text, true)`, `FrameHeader::new(opcode, fin, len)`, `Fragments`, `Streaming`,
-  `CheckedHeader`. On the public send path a message guard is better: `conn.start_text()? -> Fragmented<Text>` with `push` and `finish`. That also
-  makes `OtherKindInProgress` unrepresentable.
-- **`first: Option<MessageKind>`** in `Fragments::new`, where `None` means "a continuation".
-- **`FrameHeader`** has all fields public, with `rsv: u8` of which three bits are legal, so every encode is
-  fallible. A `Rsv` type and constructors `control(Control, len)` / `data(...)` make `encode` infallible.
-- **The masking key** is `[u8; 4]` in `frame.rs`, `recv.rs` and `send.rs`, and an alias `Mask` in `keys.rs`. As `MaskKey` it could hide itself,
-  where `FrameHeader` now does so in a `Debug` written by hand.
-- **Head budgets** are three plain `usize` siblings: `max_request_head` and `max_response_head` in `ClientRequest`, `limit` in
-  `ServerOpening`, checked by `HeadBudget::head` and then unwrapped. A `HeadLimit` would keep the proof. The two client setters even return different
-  error types (`ConfigError` and `InvalidLimit`).
-- **`MessageBytes`, `FragmentBytes`, `QueueBytes`** in `limits.rs` are private wrappers that are unwrapped at the getter, so `room`, `make_room`,
-  `pong_fits` and the Tokio admission compare raw `u64`/`usize`. Either let them out or remove them. Mixed `u64`/`usize`
-  between sibling limits also forces `try_from(..).unwrap_or(MAX)` at each use.
-- **`Tail::pong_at`** is an offset plus one in a `NonZeroUsize`, next to the plain offsets `out_pos` and `data_end`, all rebased by hand. See STR-238.
-
-## STR-238 - Separate session borrows and simplify Pong storage and message delivery
-
-In `crates/straumr-ws/src/engine/conn`, the reader owns input allocation failures and uses one allocation for text or binary reassembly. Output admission gates access to the encoder. Three structural questions remain.
-
-- `Writer` still houses `Session`. A split sender must be able to change the phase while a caller borrows input. Consider borrowing the session and output separately if that also narrows the parser's access to the queue.
-- `Tail` still remembers the offsets of committed bytes and a replaceable Pong, with a separate deferred reply. Investigate keeping the latest reply as a payload and mask until the first write. Preserve the contiguous output view, partial writes, rollback on mask failure, and wiping.
-- `poll_inner` still chooses among borrowing, owning and swapping buffers. A typed handle could replace the revocable loan in `InputWindow` and the translations through `Parsed`, `Event`, `Message`, `Received` and `Polled`. Preserve the allocation and cancellation contracts of all three paths.
-
-## STR-242 - Tests of the WebSocket engine
-
-*Hunter `ws-protocol`; paths relative to `crates/straumr-ws/src/`.*
-
-- `conn/tests/*` and `tests/suite/*` cover the same subjects, divided by whether a test needs private access: closing in `conn/tests/ending.rs` and `suite/closing.rs`, timers in `timing.rs` and `keepalive.rs`, storage in `storage.rs`, `reassembly.rs` and `backpressure.rs`. Most private access is to the driver's
-  door (STR-236), so STR-236 lets most of it move to one place.
-- `suite/backpressure.rs` also holds the tests of `poll_split`, `detach_message`, `PreparedMessage`, `Stats`, `wipe`, `release_memory` and `retain`. `suite/attacks.rs` groups by motive and repeats rules tested elsewhere (origins, unmasked frames, timeouts, UTF-8).
-- `opening_responses.rs` mixes the sans-IO `ClientOpening` with socket deadlines, TLS peers and the dialler. `refusals.rs` tests only drivers.
-- Test frames are built by `masked` in `conn/tests.rs`, with the crate's own encoder, and by `raw`/`client_frame`/`server_frame` in `tests/common/mod.rs`, independently of it. The independent one is the better oracle, but unit tests cannot reach it.
-- `straumr-test-ws` is one function of about fifteen lines. With a core crate, move `tests/common` (builders, `Ev`, `drive`, `split`) into it and it becomes useful to the fuzzers too. Without that, it hardly earns a crate.
-- `tuning.rs::settings_guide` checks numbers in a document outside the crate from a unit test in `src`. It belongs to the workspace tests.
-
-## STR-243 - Defaults of `AcceptPolicy` that a driver could decide better
-
-*Hunter `ws-protocol`; paths relative to `crates/straumr-ws/src/`.*
-
-`AcceptPolicy` accepts any `Host` by default, and `Endpoint::BehindProxy` is the default, so same-origin compares no scheme unless asked. Both are documented. For a server that accepts a raw TCP or TLS stream itself, the driver knows the transport and could set it.
-
-## STR-254 - Files of the WebSocket drivers that do several jobs
-
-*Hunter `ws-drivers`; paths relative to `crates/straumr-ws/src/`.*
-
-| File | Holds | Suggested split |
-|---|---|---|
-| `blocking.rs` | guide, public type, tests | `blocking/socket.rs`; pacing leaves (BUG-102) |
-| `tokio.rs` | guide, `Side`, `Turn`, `Timer`, `Core`, pump, public types, two macros, a long test | `tokio/{core, turn, timer, handles}.rs` |
-| `tokio/split.rs` | the split, but also `Access::poll`, the execution loop of the *unsplit* socket | `tokio/checkout.rs` for the loop, `split.rs` for halves and `Admission` |
-| `dial.rs` | configuration, preparation, attempt, two error types, a shared test stream in the middle | `dial/{config, attempt, error}.rs` |
-
-`WebSocket` with `Access::Whole` and the halves with `Access::Split` also store the same things twice: `Core::refusal` and `Parked::admission`, `Core::panicked` and `Parked::panicked`. If the whole socket always sat in the shared cell, uncontended, `Access`, the two `set_keepalive` paths and `Core::refusal` would merge. Its price is one uncontended lock per poll, which should be measured before deciding.
-
-## STR-256 - Tests of the WebSocket drivers follow the history of the files
-
-*Hunter `ws-drivers`; paths relative to `crates/straumr-ws/src/`.*
-
-- **About forty hand-written scripted streams** in this crate's tests: `Script`, `Deadline`, `Late`, `Slow`, `SlowRead`, `Unflushed`, `Eager`, `Broken` (five of them), `Lost`, `Observed` (two), `Says`, `Fails` and more. Many differ in one line. `devtools/fuzz-ws/src/line.rs` already has what they approximate: one scripted line with sync and async traits, virtual time, faults, and a numbered record of calls. Move `Line` and `Virtual` into a test-support crate and use them in both.
-- **Contract tests are written once per driver.** `last_answers.rs` covers the blocking one, `async_driver/closing.rs` the other, and `opening_responses.rs`, `failed_writes.rs` and `refusals.rs` each contain both in different styles. The divergences above sit in the gaps. `suite/transcript.rs` and `close_after_disconnect_checks_the_buffered_stream` show the better form: one scenario, both adapters, same expectation. Make that the default, as a table of scenarios.
-- **Names mislead.** `suite/backpressure.rs` tests only the engine's output budget, while driver backpressure is in `blocking_driver/backpressure.rs` and `dial/backpressure.rs`. `suite/async_driver.rs` loads `../async_driver/*.rs` through `#[path]`, so one module is spread over two directories.
-- **Unit tests sit in the middle of production files**: `blocking.rs` (two), `dial.rs` (three plus the `Says` stream), `driver/opening.rs`, `tokio/handshake.rs`. `Says` is a `cfg(test)` type at module level in `dial.rs` because two sibling modules use it.
-- `tools/autobahn.rs` is a peer for an external test suite declared as an example of a published crate. It belongs in `devtools/`.
-
 ## STR-265 - Fact and absence collapsed in public results
 
 *Hunter `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`, and `tests/` is that of the crate.*
@@ -1438,89 +655,6 @@ In `crates/straumr-ws/src/engine/conn`, the reader owns input allocation failure
   deserves a name.
 - `Snapshot::named: Option<Result<Named, Origin>>`, where `Err` is "unreadable" and its
   value repeats `settings.origin`.
-
-## STR-273 - Tests of proxy discovery
-
-*Hunter `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`, and `tests/` is that of the crate.*
-
-- `pac/script/load/discovery_tests.rs` is included with `#[path]` from
-  `pac/script/cache/tests.rs` because it borrows that file's fixtures. `cache/tests.rs`
-  also holds tests of the worker, of files, of decoding, of `PacScript` and of
-  retention, and `cache/tests/execution.rs` tests the JavaScript functions. The cache is
-  the subject of perhaps a quarter. A `pac/script/testing.rs` with the server and the
-  runtimes would let each test live beside its subject.
-- `cache.rs` ends with `#[cfg(test)] use` lines that exist for the child module.
-- `tests/parked.rs` is about connections and logins. Nothing in it concerns discovery.
-- `tests/http/pac.rs` is mostly about `Resolver::lookup`. Only one or two cases need an
-  HTTP client on top.
-- Stand-alone `#[test]` functions sit between production items in `system/mod.rs`,
-  `system/wininet.rs`, `pac/mod.rs`, `pac/wpad.rs`, `work.rs` and `tuning.rs`.
-- WinHTTP's error table in `Session::evaluate` is a closure inside an `unsafe` function
-  and can be tested on Windows only. CFNetwork's `judge` is pure and tested everywhere.
-  Do the same for WinHTTP.
-
-## STR-274 - A thread for every question to a script
-
-*Hunter `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`, and `tests/` is that of the crate.*
-
-`Shared::find_on` runs `Worker::ask` through `Claim::run`. For an asynchronous caller
-that starts a new OS thread for each lookup, whose only job is to block on a channel from
-the script's own thread. The reply channel is an `async_channel` and the time limit is an
-`Alarm`, so an asynchronous `ask` could be awaited by the caller. What has to survive a
-dropped caller is the state change of `Worker` (`Stuck`, `Lost`) and the delivery of the
-events. The worker thread can do both, if it returns the turn itself. This removes a
-thread start for each PAC-routed connection, and one of the process-wide places.
-
-A related option: expired settings are read while every lookup waits, so on a desktop
-once a minute a connection pays for `gsettings` and several starts of `nmcli`. Serving
-the old settings during a refresh would hide that. It is a trade, since a proxy that was
-just switched off would be used once more.
-
-## STR-287 - The protocol is a crate of its own that nobody has cut out
-
-*Hunter `proxy-connect`; paths relative to `crates/straumr-proxy/src/`, and `tests/` is that of the crate.*
-
-`handshake*`, `auth/*`, `secret.rs`, `drive.rs` and `util.rs` are a sans-IO engine: bytes in, bytes out, no sockets, no routes. It has its own public API (`Handshake`, `Step`, `drive`), its own fuzz targets and its own test file. Yet whoever wants only that depends on the whole of `straumr-proxy`, with its lookups and connector, and on `straumr-dial`, whose `TlsPeer` and `DialError` `error.rs` imports.
-
-Cut `straumr-proxy-protocol` (or a module that obeys the same rule):
-
-- contents: the handshake engine, the login schemes, `Nonces`, the secret buffers, `Proxy`, `ProxyAddress`, the target endpoint, `SocksReply`, `HandshakeError`
-- depends on `straumr-base`, `straumr-crypto`, `straumr-http-core`, `straumr-diagnostics`
-- `straumr-proxy` depends on it
-
-A test of the cut is that the public API becomes complete. Today `drive` is public, but `before_write`, `needs_credentials`, `sends_credentials` and `share` are crate-private. So a driver written from outside, for its own async I/O, cannot know that `Step::Login` is about to use the password, nor recheck a head before writing it. `Observation::release_turn` is the reverse: a public field that only the connector's own permits can use. Replace the four optional fields and bools of `Observation` by an event: `ProxyAnswered(Reply)`, `Judged(LoginVerdict)`, `PasswordDone`, `NeedsMore`.
-
-## STR-292 - Tests of proxy connections
-
-*Hunter `proxy-connect`; paths relative to `crates/straumr-proxy/src/`, and `tests/` is that of the crate.*
-
-- `tests/suite/` is one binary whose modules pull further files from `tests/http`, `tests/network` and `tests/tunnel` through `#[path = "../..."]`. The split of directories is an accident of how the binaries were merged. Moving them below `tests/suite/` removes ten `path` attributes.
-- The grouping is by fixture (real sockets, or a fake network) and not by subject. So SOCKS address retry is in `tunnel/socks.rs` and `network/socks.rs`, forwarding in `http/forwarding.rs` and `network/forwarding.rs`, and logins in `suite/logins.rs`, `tunnel/login.rs`, `network/forwarding.rs` and `src/logins.rs`. Somebody who changes a login rule has to know four places. Group by failover, time, logins, SOCKS, forwarding, proxy TLS and goodbye.
-- `Network` is implemented by hand in `suite/network.rs` (`Fake`, `Around`), `suite/goodbye.rs`, `suite/established.rs`, `tunnel/socks.rs` (two), `parked.rs`, `diagnostics.rs` and `wipe.rs`, most with a scripted `AsyncRead + AsyncWrite` of its own. One scripted network with scripted peers, in a `straumr-test-proxy` crate beside the other `straumr-test-*` ones, would replace most of them and be of use to the WebSocket and HTTP tests.
-- The literal of `straumr_dial::Target` with all its fields is written out repeatedly in `network/forwarding.rs` and `network/failover.rs`.
-- `Socks5Reply::decode(code).unwrap_err()` is how every test makes a refusal. A constructor `Socks5Reply::refusal(code) -> Option<Self>` would say what is meant.
-- `verdict::cases` is a fixture used by three modules, and well done. The same could serve `error/tests.rs`, which rebuilds the same errors.
-
-## STR-293 - Smaller observations on the proxy connector
-
-*Hunter `proxy-connect`; paths relative to `crates/straumr-proxy/src/`, and `tests/` is that of the crate.*
-
-- `connector/dial.rs`: `nonces` is taken from the first permit and passed to every later `Handshake::selected`, also after `destinations.renew` has fetched a new permit, whose entry can be another one if the refusals were cleared meanwhile. It is harmless today, as only SOCKS renews and SOCKS has no nonces. A permit that carries its nonces into the handshake would make it impossible.
-- `drive.rs::advance` zeroes a 4 KiB buffer on each poll, also when it only writes. SOCKS and CONNECT replies are small.
-- `Search::begin` clones the whole `ProxyConnector` for each attempt: 16 fields, two TLS policies among them. One `Arc<Config>` would do.
-
-## STR-326 - The cost of a sleep, and of sleeping without a timer thread
-
-*Hunter `foundation`; paths relative to `crates/`.*
-
-- **Cost of a sleep.** `SystemSleep::poll` takes the lock of the one process-wide timer table twice
-  (`start`, then `enter`), and clones and replaces the waker on every poll, also if it
-  `will_wake` the same task. `enter` could look at the stored waker first, and `start` could be an
-  atomic load in the running state. This is on the path of every connection with an armed alarm.
-  I have not measured it.
-- **Without a timer thread** each pending sleep blocks its executor's thread for up to a
-  millisecond per poll. That is documented. With many connections on one runtime thread these add
-  up one after the other, so the fallback degrades with the number of sleeps, not by a fixed amount.
 
 ## STR-331 - Host program names in benchmarks and explicit child protocols
 

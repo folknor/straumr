@@ -59,16 +59,7 @@ fn check_path_size<'a>(
     server: &Server<'_>,
     certificates: impl Iterator<Item = &'a Vec<u8>> + Clone,
 ) -> Result<(), CertificateError> {
-    let mut meter = Collection::default();
-    meter
-        .room(certificates.clone().count())
-        .map_err(CertificateError::from)?;
-    for der in certificates {
-        meter
-            .charge(der.len(), || server.sent.first_sent(der))
-            .map_err(CertificateError::from)?;
-    }
-    Ok(())
+    Collection::check(certificates, |_, der| server.sent.first_sent(der)).map_err(Into::into)
 }
 
 fn judge_supplied(
@@ -166,7 +157,14 @@ fn refused_path(
                     && let Some((der, algorithm)) = child
                     && let Some(reason) = refused_signature(algorithm, &key, policy)
                 {
-                    signature = Some(about(server, reason, der));
+                    signature = Some(
+                        crate::pki::Fault::signature(
+                            reason,
+                            server.sent.first_sent(der),
+                            server.sent.first_sent(cert),
+                        )
+                        .into(),
+                    );
                 }
             }
             child = Some((cert.as_slice(), parts.and_then(|p| p.algorithm())));
@@ -182,20 +180,10 @@ fn refused_signature(
     algorithm: Option<SignatureAlgorithmIdentifier<'_>>,
     key: &AnyPublicKey,
     policy: &SignaturePolicy,
-) -> Option<CertificateReason> {
-    let Some(algorithm) = algorithm else {
-        return Some(CertificateReason::UnsupportedAlgorithm);
-    };
-    match policy.check_verified_link(key, &algorithm) {
-        Ok(()) => None,
-        Err(SignatureRefusal::Mismatch) => Some(CertificateReason::InvalidSignature(Some(
-            crate::x509::Error::KeyMismatch,
-        ))),
-        Err(SignatureRefusal::DisallowedKey) => Some(CertificateReason::DisallowedKey),
-        Err(SignatureRefusal::DisallowedAlgorithm) => Some(CertificateReason::DisallowedAlgorithm),
-        Err(SignatureRefusal::UnsupportedAlgorithm) => {
-            Some(CertificateReason::UnsupportedAlgorithm)
-        }
+) -> Option<SignatureRefusal> {
+    match algorithm {
+        None => Some(SignatureRefusal::UnsupportedAlgorithm),
+        Some(algorithm) => policy.check_verified_link(key, &algorithm).err(),
     }
 }
 
@@ -259,6 +247,7 @@ mod tests {
         let judged = |child: &[u8], issuer: &[u8]| {
             let key = Parts::of(issuer).unwrap().key(&policy).unwrap();
             refused_signature(Parts::of(child).and_then(|p| p.algorithm()), &key, &policy)
+                .map(|reason| crate::pki::Fault::signature(reason, None, None).reason)
         };
         for child in &certs {
             assert_eq!(judged(child, child), None);
@@ -325,7 +314,7 @@ mod tests {
             assert_eq!(refused_signature(Some(algorithm), &plain, &policy), None);
             assert_eq!(
                 refused_signature(Some(algorithm), &pss, &policy),
-                Some(CertificateReason::UnsupportedAlgorithm)
+                Some(SignatureRefusal::UnsupportedAlgorithm)
             );
         }
     }

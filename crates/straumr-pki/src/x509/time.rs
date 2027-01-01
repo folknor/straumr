@@ -18,13 +18,7 @@ pub struct Time {
 
 impl Time {
     /// Unix timestamp of 9999-12-31 23:59:59 UTC.
-    #[cfg(any(
-        test,
-        all(
-            feature = "system-trust",
-            any(feature = "test-support", windows, target_os = "macos")
-        )
-    ))]
+    #[cfg(any(test, feature = "system-trust"))]
     pub(crate) const LAST_UTC_SECOND: UnixSecond = calendar::LAST_FOUR_DIGIT_SECOND;
 
     const UTC_YEARS: core::ops::RangeInclusive<i64> = 1950..=2049;
@@ -37,6 +31,10 @@ impl Time {
     /// Panics for an invalid date. Use [Self::utc_checked] for input data.
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
+    #[expect(
+        clippy::expect_used,
+        reason = "test fixture with a documented panic for invalid dates"
+    )]
     pub fn utc(year: u64, month: u8, day: u8, hour: u8, minute: u8, second: u8) -> Self {
         Self::utc_checked(year, month, day, hour, minute, second).expect("valid UTC date")
     }
@@ -134,13 +132,13 @@ impl Time {
         let mut text = [b'0'; 15];
         text[14] = b'Z';
         for (pair, n) in text[..14].as_chunks_mut::<2>().0.iter_mut().zip([
-            year / 100,
-            year % 100,
-            i64::from(date.month().number()),
-            i64::from(date.day()),
-            i64::from(time.hour()),
-            i64::from(time.minute()),
-            i64::from(time.second()),
+            u8::try_from(year / 100).map_err(|_| field.breaks(TimeRule::Year))?,
+            u8::try_from(year % 100).map_err(|_| field.breaks(TimeRule::Year))?,
+            date.month().number(),
+            date.day(),
+            time.hour(),
+            time.minute(),
+            time.second(),
         ]) {
             *pair = two_digits(n);
         }
@@ -183,8 +181,7 @@ fn two(b: &[u8], i: usize) -> Option<u8> {
 }
 
 /// The digits of a number below 100: half of a year up to 9999, or a part of a day.
-fn two_digits(n: i64) -> [u8; 2] {
-    let n = u8::try_from(n).expect("below 100");
+fn two_digits(n: u8) -> [u8; 2] {
     [b'0' + n / 10, b'0' + n % 10]
 }
 
@@ -210,7 +207,7 @@ impl Window {
 
 #[derive(Clone, Copy)]
 pub(crate) enum MissingNextUpdate {
-    AtMostSeconds(u64),
+    AtMost(core::time::Duration),
     Unbounded,
 }
 
@@ -234,9 +231,9 @@ impl Window {
     pub(crate) fn ocsp(start: &Time, next: Option<&Time>, age: MissingNextUpdate) -> Self {
         let end = match (next, age) {
             (Some(next), _) => Bound::Excluded(next.second),
-            (None, MissingNextUpdate::AtMostSeconds(limit)) => {
+            (None, MissingNextUpdate::AtMost(limit)) => {
                 // An age that leads beyond all times leaves none out.
-                let end = start.second.checked_add(limit);
+                let end = start.second.checked_add(limit.as_secs());
                 end.map_or(Bound::Unbounded, Bound::Included)
             }
             (None, MissingNextUpdate::Unbounded) => Bound::Unbounded,
@@ -364,6 +361,14 @@ mod tests {
     use super::*;
     use alloc::string::ToString;
     use straumr_crypto::der::encode_string;
+
+    #[test]
+    fn ocsp_age_does_not_round_up() {
+        let age = MissingNextUpdate::AtMost(core::time::Duration::from_millis(1500));
+        let window = Window::ocsp(&unix(10), None, age);
+        assert_eq!(window.check(&unix(11)), Ok(()));
+        assert_eq!(window.check(&unix(12)), Err(ValidityError::Expired));
+    }
 
     fn unix(second: i64) -> Time {
         Time::from_unix(UnixSecond::new(second))

@@ -8,7 +8,7 @@ use crate::x509::{
 use alloc::{string::ToString, vec, vec::Vec};
 use core::net::Ipv4Addr;
 use straumr_base::entropy::OsRng;
-use straumr_crypto::mldsa::{ParameterSet, PrivateKey};
+use straumr_crypto::mldsa::{MlDsaPrivateKey, ParameterSet};
 use straumr_crypto::{
     ec::{CurveId, EcdsaPrivateKey},
     rng::CryptoRng,
@@ -32,7 +32,7 @@ impl Certificate {
         rng: &mut impl CryptoRng,
     ) -> Result<(Self, EcdsaPrivateKey), IssueError> {
         let (name, extensions) = loopback_profile(extra_names)?;
-        let key = EcdsaPrivateKey::try_generate(CurveId::P384, rng).map_err(Error::Entropy)?;
+        let key = EcdsaPrivateKey::try_generate(CurveId::P384, rng).map_err(Error::from)?;
         let signer = CertSigner::Ecdsa(&key);
         let cert = Issuer::prepare_self_signed(
             &signer,
@@ -54,7 +54,7 @@ impl Certificate {
         set: ParameterSet,
         validity: &Validity,
         extra_names: &[ReferenceName],
-    ) -> Result<(Self, PrivateKey), IssueError> {
+    ) -> Result<(Self, MlDsaPrivateKey), IssueError> {
         // system source: `loopback_mldsa_with_rng` takes another
         Self::loopback_mldsa_with_rng(set, validity, extra_names, &mut OsRng)
     }
@@ -65,9 +65,9 @@ impl Certificate {
         validity: &Validity,
         extra_names: &[ReferenceName],
         rng: &mut impl CryptoRng,
-    ) -> Result<(Self, PrivateKey), IssueError> {
+    ) -> Result<(Self, MlDsaPrivateKey), IssueError> {
         let (name, extensions) = loopback_profile(extra_names)?;
-        let key = PrivateKey::try_generate(set, rng).map_err(Error::Entropy)?;
+        let key = MlDsaPrivateKey::try_generate(set, rng).map_err(Error::Entropy)?;
         let signer = CertSigner::MlDsa(&key);
         let prepared = Issuer::prepare_self_signed(
             &signer,

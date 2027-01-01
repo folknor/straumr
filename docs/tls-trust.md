@@ -228,9 +228,12 @@ are enforced, on every platform (see
 - **Distrust lists:** a `straumr_pki::DistrustList` has what is refused whatever the roots say. It is
   no part of a `RootCertStore`, so exchanging roots leaves it alone. Give it to `distrust(...)` of a
   `RootTrust` or `ClientAuth`, and to `CertificatePolicy::with_distrust`: each of them needs it. To add an entry
-  later, start from a clone of `distrusted()`. `add_spki_sha256` refuses a public key
-  anywhere in a path (including anchors), matching both compressed and
-  uncompressed encodings for EC keys and exact SPKI bytes for other keys.
+  later, start from a clone of `distrusted()`. For a compromised key, use
+  `list.add_key(certificate.decoded_key())`. It covers every supported encoding and
+  restriction anywhere in a path, including anchors. If you have only a hash,
+  `add_spki_sha256` matches the exact SPKI bytes and both EC point encodings.
+  A plain RSA or unrestricted PSS pin also covers all PSS restrictions on the same
+  key. A restricted PSS hash alone covers only that exact SPKI.
   `add_cert_sha256` refuses one exact certificate by DER SHA-256.
   Use `SpkiSha256` for a key and `CertSha256` for a certificate. Both parse
   64 hexadecimal digits and display lowercase hex.
@@ -478,6 +481,8 @@ A shorter path can still succeed within the work limits shared across branches.
 The search fails if it needs more than any of these allowances:
 
 - **64** signature verifications, including CRLs and OCSP responses.
+  A mismatched key or a policy refusal before verification spends none.
+  A signature that fails verification costs one.
 - **512** candidate expansions.
 - **32** complete path closures.
 - **100,000** name-constraint comparisons.
@@ -623,7 +628,9 @@ even when the verifier can give a more precise certificate reason.
 CRLs are opt-in per issuer via `CrlStore`. Use `add_der` or `add_pem` for one
 list, or `add` for one that you have read. Each returns `CrlError` on failure.
 For a bundle, `add_all_pem` reports admitted lists, new
-lists and the zero-based block index and cause of every refusal. Check the skipped blocks
+lists and the zero-based candidate index and cause of every refusal.
+Count X509 CRL blocks and all blocks with damaged boundaries. The latter
+can conceal a list even when its label is unreadable. Check the skipped blocks
 even on success. If no list was admitted, it returns `PemCrlsError` and
 leaves the store unchanged.
 

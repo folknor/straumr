@@ -75,7 +75,8 @@ impl<'a> Parts<'a> {
                     .ok()?;
             }
         }
-        let extensions = Extensions::read_last_field(ExtensionsField::Certificate, rest, 3).ok()?;
+        let extensions =
+            Extensions::read_last_field::<3>(ExtensionsField::Certificate, rest).ok()?;
         match extensions.get(oid::KEY_USAGE) {
             Some(usage) => parse_key_usage(usage.value).ok(),
             None => Some(KeyUsage::Absent),

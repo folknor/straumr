@@ -46,4 +46,20 @@ pub use response_head::{OwnedResponseHead, ResponseContext, ResponseHead};
 pub use server::{PreparedResponse, Progress, ServerConn, ServerEvent};
 pub use upgrade::{UpgradeAnswer, UpgradeRequest};
 pub use upgrade_scan::UpgradeHeadScan;
+
+/// Delivery of validated trailing fields.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Trailers {
+    #[default]
+    Discard,
+    Report,
+}
+
+/// Delivery of interim responses, independent of the Continue handshake.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Informational {
+    #[default]
+    Discard,
+    Report,
+}
 pub use version::Version;

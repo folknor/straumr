@@ -3,15 +3,15 @@
 //! different operation, leaving buffered data and held outcomes intact.
 
 use crate::transport::TransportFailure;
-use std::{io, time::Duration};
+use std::io;
 
 use straumr_host::stream::{LAST_ANSWER_TIME, conclude};
 
 use crate::engine::{
-    CloseCode, CloseFrame, Connection, GiveUp, Millis, OutputLoss, OwnedCloseFrame, Polled, WsError,
+    CloseCode, CloseFrame, Connection, GiveUp, Moment, OutputLoss, OwnedCloseFrame, Polled, WsError,
 };
 use crate::transport::IoOperation;
-use crate::tuning::{SEARCH_READ, SEARCH_RETRIES};
+use crate::tuning::SEARCH_RETRIES;
 
 pub(crate) mod epoch;
 pub(crate) mod error;
@@ -51,7 +51,7 @@ use straumr_host::stream::{WritePolicy, transport::Way};
 /// Deadline and retry policy for one blocking attempt.
 pub struct Limit {
     /// Absolute time on the connection clock.
-    pub at: Millis,
+    pub at: Moment,
     /// Whether to allow an attempt at the deadline.
     pub write: WritePolicy,
 }
@@ -85,7 +85,7 @@ impl ReadPlan {
 }
 #[derive(Debug, Clone, Copy)]
 /// One operation for the transport.
-pub enum Request<R = ReadPlan, L = Option<Limit>, X = io::Error, W = Option<Millis>> {
+pub enum Request<R = ReadPlan, L = Option<Limit>, X = io::Error, W = Option<Moment>> {
     /// Write or flush.
     Output(OutputOp, L),
     /// Read according to the plan.
@@ -270,7 +270,7 @@ pub struct Open {
 
 #[derive(Default)]
 struct Listening {
-    answer_end: Option<Millis>,
+    answer_end: Option<Moment>,
     unheard: usize,
 }
 impl Session {
@@ -290,7 +290,7 @@ impl Session {
         }
     }
 
-    fn wait_for_peer(&mut self, now: Duration) -> bool {
+    fn wait_for_peer(&mut self, now: Moment) -> bool {
         self.phase.conn.lingers() && !self.phase.conn.watch(now)
     }
 
@@ -340,7 +340,7 @@ impl Session {
     /// The stream has found in a read that it can send nothing any more. That is a failed write.
     /// It comes before what was read is parsed, and not beside a read that failed for good: that
     /// knows the reason itself, or a better one.
-    pub fn lost<const B: bool>(&mut self, now: Duration, turn: &mut Attempts<B>, loss: io::Error) {
+    pub fn lost<const B: bool>(&mut self, now: Moment, turn: &mut Attempts<B>, loss: io::Error) {
         if self.phase.conn.output_loss().is_none() {
             self.abandon(
                 now,
@@ -361,34 +361,34 @@ impl Session {
     ///
     /// A call that only ends the connection has nobody to give an answer to. And a blocking
     /// stream that keeps to no time could hold it for ever.
-    fn unanswered<const B: bool>(&mut self, now: Duration, turn: &Attempts<B>) -> bool {
+    fn unanswered<const B: bool>(&mut self, now: Moment, turn: &Attempts<B>) -> bool {
         if self.phase.conn.write_failure().is_none() {
             return false;
         }
         if turn.call == Call::Finish || B && !turn.bounded {
             return true;
         }
-        self.phase.listening.answer_end.get_or_insert_with(|| {
-            // Rounded up, or a part of a millisecond would be missing.
-            Millis::ceiling(now) + LAST_ANSWER_TIME
-        });
-        turn.quiet() && self.answer_due(now) || self.phase.listening.unheard >= SEARCH_RETRIES
-    }
-
-    fn answer_due(&self, now: Duration) -> bool {
         self.phase
             .listening
             .answer_end
-            .is_some_and(|end| end <= Millis::from_duration(now))
+            .get_or_insert_with(|| now + LAST_ANSWER_TIME);
+        turn.quiet() && self.answer_due(now) || self.phase.listening.unheard >= SEARCH_RETRIES
+    }
+
+    fn answer_due(&self, now: Moment) -> bool {
+        self.phase
+            .listening
+            .answer_end
+            .is_some_and(|end| end <= now)
     }
 
     /// A look was put off or cut short, so nobody knows whether there is input. It only counts
     /// once there is no time left.
-    fn unheard(&mut self, now: Duration) {
+    fn unheard(&mut self, now: Moment) {
         self.phase.listening.unheard += usize::from(self.answer_due(now));
     }
 
-    fn next_timer(&self) -> Option<Millis> {
+    fn next_timer(&self) -> Option<Moment> {
         [
             self.phase.conn.next_deadline(),
             self.phase.listening.answer_end,
@@ -401,7 +401,7 @@ impl Session {
     /// Sample time before a send.
     /// # Errors
     /// Returns the stored write failure or a closed connection.
-    pub fn sendable(&mut self, now: Duration) -> Result<(), Error> {
+    pub fn sendable(&mut self, now: Moment) -> Result<(), Error> {
         self.phase.conn.watch(now);
         if let Some(error) = self.phase.conn.write_failure() {
             return Err(error.into());
@@ -415,7 +415,7 @@ impl Session {
 
     /// Until when a blocking call may wait on the stream, and whether past that nothing
     /// more is to be written. `write` is for a write or a flush.
-    fn limit(&self, now: Duration, way: Way, receiving: bool) -> Option<Limit> {
+    fn limit(&self, now: Moment, way: Way, receiving: bool) -> Option<Limit> {
         let write = matches!(way, Way::Write);
         let close = self.phase.conn.close_deadline();
         let timers = if !write || receiving {
@@ -439,13 +439,13 @@ impl Session {
         })
     }
 
-    fn outgoing(&self, now: Duration, receiving: bool) -> Request {
+    fn outgoing(&self, now: Moment, receiving: bool) -> Request {
         Request::Output(
             self.output_request(),
             self.limit(now, Way::Write, receiving),
         )
     }
-    fn incoming(&self, now: Duration, plan: ReadPlan) -> Request {
+    fn incoming(&self, now: Moment, plan: ReadPlan) -> Request {
         Request::Read(plan, self.limit(now, Way::Read, true))
     }
     fn end_request(&self) -> Request {
@@ -467,7 +467,7 @@ impl Session {
     /// Idempotent across retry and cancellation, including Sink::poll_close.
     pub fn close<const B: bool>(
         &mut self,
-        now: Duration,
+        now: Moment,
         turn: &mut Attempts<B>,
         frame: CloseFrame<'_>,
     ) -> Suspension<()> {

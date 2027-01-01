@@ -28,6 +28,8 @@ impl Resolver {
                 reader, read, news, ..
             } => (Arc::clone(reader), read, news),
         };
+        // Join the refresh even when an older snapshot exists. Once its lifetime
+        // is over, a direct route in it may bypass a newly required proxy.
         // The last read may have the error of an application's reader, which can do
         // anything when it is dropped: ask for these settings, for one.
         let mut expired = None;

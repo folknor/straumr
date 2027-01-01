@@ -256,8 +256,43 @@ impl SystemRules {
     }
 }
 
+#[cfg(any(target_os = "macos", windows, test))]
+fn native_read(
+    end: &Cutoff,
+    error: fn(crate::error::NativeSettingsFailure) -> crate::error::LookupError,
+    query: impl FnOnce() -> Result<Option<SystemSettings>> + Send + 'static,
+) -> Result<Option<SystemSettings>> {
+    use crate::error::NativeSettingsFailure as Failure;
+    use crate::work::aside::{Unanswered, aside};
+    static READS: straumr_base::Capacity =
+        straumr_base::Capacity::new(crate::tuning::SETTINGS_READERS);
+    aside(end, &READS, move |_slot| query()).map_err(|why| {
+        error(match why {
+            Unanswered::Expired => Failure::Deadline,
+            Unanswered::Worker(why) => Failure::Worker(why),
+        })
+    })?
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn windows_read_checks_its_budget_before_calling_the_system() {
+        use crate::error::{LookupError::WinHttpSettings, NativeSettingsFailure::Deadline};
+        let clock = straumr_test_support::HandClock::new();
+        let end = Cutoff::after(clock.handle(), std::time::Duration::ZERO);
+        assert!(matches!(
+            native_read(&end, WinHttpSettings, || panic!("expired")),
+            Err(WinHttpSettings(Deadline))
+        ));
+        let end = Cutoff::after(clock.handle(), straumr_base::time::Timeout::Off);
+        assert!(
+            native_read(&end, WinHttpSettings, || Ok(None))
+                .unwrap()
+                .is_none()
+        );
+    }
+
     use super::*;
     #[test]
     fn a_proxy_that_cannot_be_read_never_becomes_direct() {
@@ -298,39 +333,4 @@ mod tests {
             Route::Proxy(_)
         ));
     }
-}
-
-#[cfg(any(target_os = "macos", windows, test))]
-fn native_read(
-    end: &Cutoff,
-    error: fn(crate::error::NativeSettingsFailure) -> crate::error::LookupError,
-    query: impl FnOnce() -> Result<Option<SystemSettings>> + Send + 'static,
-) -> Result<Option<SystemSettings>> {
-    use crate::error::NativeSettingsFailure as Failure;
-    use crate::work::aside::{Unanswered, aside};
-    static READS: straumr_base::Capacity =
-        straumr_base::Capacity::new(crate::tuning::SETTINGS_READERS);
-    aside(end, &READS, move |_slot| query()).map_err(|why| {
-        error(match why {
-            Unanswered::Expired => Failure::Deadline,
-            Unanswered::Worker(why) => Failure::Worker(why),
-        })
-    })?
-}
-
-#[test]
-fn windows_read_checks_its_budget_before_calling_the_system() {
-    use crate::error::{LookupError::WinHttpSettings, NativeSettingsFailure::Deadline};
-    let clock = straumr_test_support::HandClock::new();
-    let end = Cutoff::after(clock.handle(), std::time::Duration::ZERO);
-    assert!(matches!(
-        native_read(&end, WinHttpSettings, || panic!("expired")),
-        Err(WinHttpSettings(Deadline))
-    ));
-    let end = Cutoff::after(clock.handle(), straumr_base::time::Timeout::Off);
-    assert!(
-        native_read(&end, WinHttpSettings, || Ok(None))
-            .unwrap()
-            .is_none()
-    );
 }

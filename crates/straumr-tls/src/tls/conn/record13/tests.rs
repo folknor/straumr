@@ -1,7 +1,7 @@
 use super::*;
 use crate::tls::TlsLimit;
 use crate::tls::codec::write_record;
-use crate::tls::crypto::RecordCrypter;
+use crate::tls::crypto::{Opener, RecordCrypter, Sealer};
 use crate::tls::limits::KEY_UPDATE_SOFT_LIMIT;
 use crate::tls::{AlertDescription, AlertOutcome};
 use crate::tls::{FormRule, HandshakeField, ProtocolFault};
@@ -78,7 +78,7 @@ fn sealed_output_reports_a_close_that_could_not_be_queued() {
 }
 
 /// A cipher that seals nothing.
-fn fails(_: &Aead, _: Nonce96, _: &[u8], _: &mut [u8]) -> Result<AeadTag, AeadLengthError> {
+fn fails(_: &Aead, _: SealNonce, _: &[u8], _: &mut [u8]) -> Result<AeadTag, AeadLengthError> {
     Err(AeadLengthError::Payload(0))
 }
 
@@ -169,8 +169,8 @@ fn a_write_that_no_key_carries_is_refused_before_the_queue() {
     );
 }
 
-fn crypter(secret: &TrafficSecret) -> RecordCrypter {
-    secret.crypter()
+fn crypter(secret: &TrafficSecret) -> RecordCrypter<Sealer> {
+    RecordCrypter::new(secret)
 }
 
 /// A core that reads and writes its handshake under `secret`.
@@ -265,7 +265,7 @@ fn each_role_has_one_order_of_epochs() {
             // What was queued is all under the key that was in use.
             let wire = core.write_tls();
             if step > 0 {
-                let mut peer = crypter(&old);
+                let mut peer = RecordCrypter::<Opener>::new(&old);
                 peer.set_seq_for_test(began.unwrap());
                 let mut at = 0;
                 while let Some(record) = read_record(&wire[at..]).unwrap() {
@@ -332,7 +332,8 @@ fn a_server_whose_flight_is_out_sends_no_more_than_alerts() {
     core.send_close_notify().unwrap();
     let wire = core.write_tls();
     let record = read_record(&wire).unwrap().unwrap();
-    let opened = crypter(&application).decrypt(&record.header, record.fragment);
+    let opened =
+        RecordCrypter::<Opener>::new(&application).decrypt(&record.header, record.fragment);
     assert_eq!(opened, Ok((ContentType::Alert, alloc::vec![1, 0])));
     core.read_tls(&[21, 3, 3, 0, 2, 2, 42]);
     let refused = AlertAction::Fatal(AlertDescription::BadCertificate);
@@ -1016,7 +1017,7 @@ fn split_key_updates_end_at_the_quiet_budget() {
 
     struct Peer {
         secret: TrafficSecret,
-        write: RecordCrypter,
+        write: RecordCrypter<Sealer>,
     }
     impl Peer {
         fn update(&mut self, request_update: bool) -> Vec<u8> {
@@ -1135,7 +1136,7 @@ fn deferred_key_update_reply_precedes_next_application_record() {
         (ContentType::ApplicationData, b"data"),
     ] {
         let record = read_record(&wire[at..]).unwrap().unwrap();
-        let opened = crypter(&key).decrypt(&record.header, record.fragment);
+        let opened = RecordCrypter::<Opener>::new(&key).decrypt(&record.header, record.fragment);
         assert_eq!(opened, Ok((kind, content.to_vec())));
         at += record.len;
         key = key.next();

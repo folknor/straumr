@@ -132,6 +132,9 @@ fn a_reader_is_known_by_its_signature() {
         r#"
         pub fn parse_all(text: &str) {}
         pub fn of(bytes: &[u8]) -> Option<u8> { None }
+        pub fn derive(p: Password<'_>) -> Result<(), ()> { Ok(()) }
+        pub fn check_salt(s: Salt<'_>) {}
+        pub fn read_message(m: Plaintext<'_>) {}
         fn own(from: impl std::io::Read) -> std::io::Result<()> { Ok(()) }
         pub fn length(bytes: &[u8]) -> usize { 0 }
         pub fn fill(room: &mut [u8]) -> Result<(), ()> { Ok(()) }
@@ -165,6 +168,9 @@ fn a_reader_is_known_by_its_signature() {
         [
             "pub parse_all",
             "pub of",
+            "pub derive",
+            "pub check_salt",
+            "pub read_message",
             "own",
             "pub Of::new",
             "pub Of::try_feed",

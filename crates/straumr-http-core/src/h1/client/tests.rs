@@ -175,7 +175,11 @@ fn connect_fields_are_checked_before_admission() {
 fn interim_close_survives_the_final_head() {
     for report in [false, true] {
         let mut conn = ClientConn::new();
-        conn.set_report_informational(report);
+        conn.set_informational(if report {
+            crate::h1::Informational::Report
+        } else {
+            crate::h1::Informational::Discard
+        });
         conn.send_request(&get(), &mut Vec::new()).unwrap();
         let hints = b"HTTP/1.1 103 Early Hints\r\nConnection: close\r\n\r\n";
         assert_eq!(conn.feed(hints), hints.len());

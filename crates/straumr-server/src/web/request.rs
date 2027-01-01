@@ -16,7 +16,7 @@ impl Request {
             head: pending.head,
             info: pending.info,
             threads: Some(pending.threads),
-            route_unknown_expectations: pending.route_unknown_expectations,
+            unknown_expectations: pending.unknown_expectations,
             context: pending.context,
             values: Values::new(),
             params: Params::default(),
@@ -34,7 +34,7 @@ pub struct Request {
     /// What the layers so far have attached for those after them and for the handler,
     /// see [`value`](Self::value). A layer that makes another request moves them over.
     pub values: Values,
-    pub(super) route_unknown_expectations: bool,
+    pub(super) unknown_expectations: crate::UnknownExpectations,
     /// Where offloaded work runs: the serving driver's, or one set by the
     /// caller. None means those of the chain of layers it is given to, or the
     /// process-wide default.
@@ -194,7 +194,7 @@ impl Request {
             info,
             params: Params::default(),
             values: Values::new(),
-            route_unknown_expectations: false,
+            unknown_expectations: crate::UnknownExpectations::Refuse,
             threads: None,
             context: DispatchContext::default(),
         })

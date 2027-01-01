@@ -81,14 +81,14 @@ impl WinSource {
             || matches!(self, Self::Detect) && code == crate::error::WINHTTP_FOUND_NO_SCRIPT
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     pub(crate) fn discovery(&self) -> crate::error::PacDiscovery {
         match self {
             Self::Location(_) => crate::error::PacDiscovery::Named,
             Self::Detect => crate::error::PacDiscovery::Wpad(None),
         }
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     pub(crate) fn native_failure(&self, why: crate::error::NativePacFailure) -> Error {
         self.discovery().failure(PacFailureCause::Native(why))
     }

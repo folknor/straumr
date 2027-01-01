@@ -283,9 +283,16 @@ class Checks(unittest.TestCase):
                 return source
             self.assertTrue(list(workspace.owner_errors(config, moved)))
 
+    def test_cpu_profile_rows(self):
+        data = 'profiles ! { shared A "a" [ ],\n arm B "b" ["sha2",], }'
+        self.assertEqual(workspace.cpu_profiles(data), {"a": "shared", "b": "arm"})
+        for wrong in [data.replace("arm", "other"), data.replace('"b"', '"a"'), data + "extra"]:
+            with self.assertRaises(ValueError):
+                workspace.cpu_profiles(wrong)
+
     def test_environment_of_lanes_and_guide(self):
         rows = {"STRAUMR_NATIVE_BUILD": "Unset or `1`. Text.", "STRAUMR_TEST_CPU": "A level.", "STRAUMR_EXPECT_CPU": "A level."}
-        source = "".join(f'"{name}"' for name in rows) + ' level("portable", &[]), level(\n        "haswell",'
+        source = "".join(f'"{name}"' for name in rows)
 
         def errors(rows, env):
             guide = "".join(f"| `{name}` | Owner | {meaning} |\n" for name, meaning in rows)
@@ -293,7 +300,11 @@ class Checks(unittest.TestCase):
                 "textlint": [{"name": "test-environment-owners", "exclude": ["owner.rs"]}],
                 "check": [{"name": "plain"}, {"name": "lane", "env": env}], "lint_sweep": [],
             }
-            return list(workspace.environment_errors(config, lambda path: guide if path.endswith(".md") else source))
+            def read(path):
+                if path == workspace.CPU_PROFILES:
+                    return 'profiles! { shared PORTABLE "portable" [], shared HASWELL "haswell" ["avx2"], }'
+                return guide if path.endswith(".md") else source
+            return list(workspace.environment_errors(config, read))
 
         for env, wrong in [
             ({}, 0), ({"STRAUMR_NATIVE_BUILD": "1", "STRAUMR_TEST_CPU": "haswell", "CARGO_TERM_COLOR": "0"}, 0),
@@ -799,6 +810,7 @@ class Checks(unittest.TestCase):
             (["tls-limits-owner", "pki-limits-owner", "http-core-tuning-owner", "server-tuning-owner",
               "sftp-limits-owner", "proxy-tuning-owner", "ws-tuning-owner", "http-client-tuning-owner"],
              [("const MAX_BYTES: usize = 1024;", 1)]),
+            (["tls-ureq-owner"], [("use ureq::Agent;", 1), ("use crate::TlsStream;", 0)]),
             (["tls-record-size-owner"], [("let size = 1 << 14;", 1)]),
             (["tls-engine-handshake-framing"], [("out.push(hs_type::CLIENT_HELLO);", 1)]),
             (["oid-owner"], [("Oid::from_arcs(&[1, 2, 3])", 1)]),
@@ -1097,6 +1109,8 @@ class Checks(unittest.TestCase):
                 ("use crate::credentials::Login;", 0), ("use crate::error::LookupError;", 0),
             ]),
             (["proxy-layer-protocols"], [
+                ("use crate::error::{LookupError, HandshakeError};", 1), ("impl From<crate::error::ConnectError> for LoginError {}", 1),
+                ("use straumr_dial::TlsPeer;", 1), ("use crate::error::HandshakeError;", 0),
                 ("use crate::logins::Key;", 1), ("crate::resolver::Resolver::direct()", 1), ("use crate::environment::Environment;", 1),
                 ("use crate::credentials::Login;", 0), ("use crate::auth::Nonces;", 0),
             ]),
@@ -1216,11 +1230,8 @@ class Checks(unittest.TestCase):
                             covered.add(name)
         self.assertEqual(set(rules), covered, "each textlint needs an example it rejects")
 
-        # The one exception is for the trust of an operating system, and for that whole condition.
-        excepted = rules["tls-no-test-switches"]["except"]
-        systems = '#[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]'
-        self.assertEqual([bool(re.search(e, systems)) for e in excepted], [True])
-        self.assertFalse(re.search(excepted[0], "#[cfg(any(windows, test))]"))
+        systems = '    #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]'
+        self.assertEqual(found(rules["tls-no-test-switches"], systems), 1)
 
     def test_doctest_exit_and_timeout(self):
         with tempfile.TemporaryDirectory(dir=scratch()) as directory, \

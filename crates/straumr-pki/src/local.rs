@@ -288,6 +288,9 @@ impl LocalChain {
                     Err(_) => Some((index, true)),
                 };
             }
+            // An opt-in for legacy peer chains never authorizes sending a
+            // broken signature ourselves. A root signing itself vouches
+            // for no other certificate with that signature.
             if broken.map_err(unreadable(index))? && !shown.is_self_signed(index) {
                 return Err(LocalError::WeakSignature { index });
             }

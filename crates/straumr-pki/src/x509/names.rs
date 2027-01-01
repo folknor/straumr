@@ -59,6 +59,8 @@ impl DnsPattern {
         }
         Ok(Self(name))
     }
+    // A wildcard before an address can also come from a request's encoded SAN.
+    // Keep that fault available to both the document reader and the issuer.
     pub(super) fn encoded(text: &str) -> Result<Self, Error> {
         let parsed = Self::parse(text)?;
         if !parsed

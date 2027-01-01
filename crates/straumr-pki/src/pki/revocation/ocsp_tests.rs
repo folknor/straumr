@@ -103,8 +103,8 @@ fn revoked_staple(leaf: &Certificate, issuer: &Certificate, signer: &CertSigner<
 fn mldsa_direct_ocsp_authority_belongs_to_the_certificate() {
     use crate::signature_registry::AlgorithmId;
     use crate::x509::KeyUsageBits as Ku;
-    use straumr_crypto::mldsa::{ParameterSet, PrivateKey};
-    let key = PrivateKey::from_seed(ParameterSet::MlDsa44, &[5; 32]);
+    use straumr_crypto::mldsa::{MlDsaPrivateKey, ParameterSet};
+    let key = MlDsaPrivateKey::from_seed(ParameterSet::MlDsa44, &[5; 32]);
     let signer = CertSigner::MlDsa(&key);
     let name = DistinguishedName::common_name("authority");
     let authority = |usage| {
@@ -165,7 +165,7 @@ fn mldsa_direct_ocsp_authority_belongs_to_the_certificate() {
 
     // A successful path stops the search. Exercise a later restricted
     // issuer explicitly against an already populated signature cache.
-    use super::super::{keys::IssuerKey, search::SignatureWork};
+    use super::super::{keys::IssuerKey, search::work::SignatureWork};
     let mut work = SignatureWork::new(crate::pki::Judgement::begin());
     let issuer = IssuerKey::new(signer.public_key());
     let leaf = Certificate::decode_fields(leaf.to_der()).unwrap();
@@ -201,9 +201,9 @@ fn mldsa_direct_ocsp_authority_belongs_to_the_certificate() {
 fn mldsa_delegation_checks_both_certificates() {
     use crate::signature_registry::AlgorithmId;
     use crate::x509::{KeyUsageBits as Ku, oid};
-    use straumr_crypto::mldsa::{ParameterSet, PrivateKey};
-    let ca = PrivateKey::from_seed(ParameterSet::MlDsa44, &[1; 32]);
-    let delegate = PrivateKey::from_seed(ParameterSet::MlDsa65, &[2; 32]);
+    use straumr_crypto::mldsa::{MlDsaPrivateKey, ParameterSet};
+    let ca = MlDsaPrivateKey::from_seed(ParameterSet::MlDsa44, &[1; 32]);
+    let delegate = MlDsaPrivateKey::from_seed(ParameterSet::MlDsa65, &[2; 32]);
     let signer = CertSigner::MlDsa(&ca);
     let responder = CertSigner::MlDsa(&delegate);
     let name = DistinguishedName::common_name("authority");
@@ -626,6 +626,10 @@ fn distrusted_delegated_responder_is_refused() {
     );
     run(&by_cert, &direct).unwrap();
 
+    let mut by_key = DistrustList::new();
+    by_key.add_key(responder.decoded_key());
+    assert!(run(&by_key, &delegated).is_err());
+    run(&by_key, &direct).unwrap();
     let mut by_key = DistrustList::new();
     by_key.add_spki_sha256(responder.spki_der().fingerprint());
     assert_eq!(

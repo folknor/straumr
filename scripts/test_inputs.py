@@ -29,7 +29,7 @@ PRIVATE = {
     "SSL_CERT_FILE": MACHINE, "SSL_CERT_DIR": MACHINE,
     "PATH": SUPPORT, "CARGO_TARGET_DIR": SUPPORT,
     "OUT_DIR": "crates/straumr-test-support/build.rs",
-    "GITHUB_ACTIONS": "crates/straumr-server/tests/web/static_files.rs",
+    "GITHUB_ACTIONS": "crates/straumr-server/tests/suite/web/static_files.rs",
 }
 
 

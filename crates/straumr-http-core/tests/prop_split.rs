@@ -66,20 +66,20 @@ fn small_limits() -> impl Strategy<Value = Limits> {
     )
         .prop_map(|(line, head, count, field, tb, tf, body, interim)| {
             Limits::new()
-                .try_with_max_start_line(line)
+                .try_with_max_start_line(straumr_http_core::ByteCount(line))
                 .unwrap()
-                .try_with_max_header_bytes(head)
+                .try_with_max_header_bytes(straumr_http_core::ByteCount(head))
                 .unwrap()
-                .try_with_max_headers(count)
+                .try_with_max_headers(straumr_http_core::FieldCount(count))
                 .unwrap()
-                .try_with_max_field_line(field)
+                .try_with_max_field_line(straumr_http_core::ByteCount(field))
                 .unwrap()
-                .try_with_max_trailer_bytes(tb)
+                .try_with_max_trailer_bytes(straumr_http_core::ByteCount(tb))
                 .unwrap()
-                .try_with_max_trailer_fields(tf)
+                .try_with_max_trailer_fields(straumr_http_core::FieldCount(tf))
                 .unwrap()
                 .with_max_body(straumr_http_core::BodyLimit(body))
-                .with_max_interim(interim)
+                .with_max_interim(straumr_http_core::InterimCount(interim))
         })
 }
 
@@ -207,7 +207,9 @@ fn test_header_section_budget_edges_every_split() {
     // header section = field lines + final CRLF must fit max_header_bytes.
     let field = b"X: 0123456789\r\n"; // 15 bytes
     for n in [30usize, 31, 32, 33] {
-        let limits = Limits::new().try_with_max_header_bytes(n).unwrap();
+        let limits = Limits::new()
+            .try_with_max_header_bytes(straumr_http_core::ByteCount(n))
+            .unwrap();
         // Host line 9 bytes + field 15 + final 2 = 26: pad the field value
         let pad = n.saturating_sub(26);
         let mut input = b"GET / HTTP/1.1\r\nHost: a\r\nX: 0123456789".to_vec();
@@ -229,7 +231,9 @@ fn test_header_section_budget_edges_every_split() {
 #[test]
 fn test_field_line_budget_edges_every_split() {
     for n in [10usize, 11, 40] {
-        let limits = Limits::new().try_with_max_field_line(n).unwrap();
+        let limits = Limits::new()
+            .try_with_max_field_line(straumr_http_core::ByteCount(n))
+            .unwrap();
         // "X: " + value + CRLF == n
         let mut input = b"GET / HTTP/1.1\r\nHost: a\r\nX: ".to_vec();
         input.extend(std::iter::repeat_n(b'v', n - 5));
@@ -252,7 +256,7 @@ fn test_start_line_budget_with_leading_empty_lines_every_split() {
     let line = b"GET / HTTP/1.1\r\n"; // 16
     for skip in [0usize, 1, 3] {
         let limits = Limits::new()
-            .try_with_max_start_line(16 + 2 * skip)
+            .try_with_max_start_line(straumr_http_core::ByteCount(16 + 2 * skip))
             .unwrap();
         let mut input = b"\r\n".repeat(skip);
         input.extend_from_slice(line);
@@ -278,7 +282,9 @@ fn test_trailer_budget_edges_every_split() {
             report_informational: false,
         };
         for n in [10usize, 11, 20] {
-            let limits = Limits::new().try_with_max_trailer_bytes(n).unwrap();
+            let limits = Limits::new()
+                .try_with_max_trailer_bytes(straumr_http_core::ByteCount(n))
+                .unwrap();
             // "T: " + v + CRLF + final CRLF == n
             let mut input = head.to_vec();
             input.extend_from_slice(b"T: ");
@@ -301,7 +307,9 @@ fn test_trailer_budget_edges_every_split() {
 fn test_chunk_extension_budget_every_split() {
     let head = b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n";
     // The budget is shared with the head's own field section (39 bytes).
-    let limits = Limits::new().try_with_max_header_bytes(64).unwrap();
+    let limits = Limits::new()
+        .try_with_max_header_bytes(straumr_http_core::ByteCount(64))
+        .unwrap();
     // ";e=" and 61 bytes are 64 bytes of extension: exactly the budget.
     let mut ok = head.to_vec();
     ok.extend_from_slice(b"1;e=");

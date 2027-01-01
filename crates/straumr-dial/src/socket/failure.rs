@@ -1,68 +1,10 @@
 //! Shared dial failure attribution and wait observations.
 use super::LookupError;
-use crate::model::{SocketFailure, SocketOperation as Op};
 use std::{fmt, io, sync::Arc};
+use straumr_host::failure::{SocketError, SocketFailure, SocketOperation as Op};
 use straumr_host::failure::{exhausted, no_family};
-pub(super) struct Step {
-    pub(super) operation: Op,
-    pub(super) cause: io::Error,
-    pub(super) cleanup: Option<io::Error>,
-}
-impl Step {
-    pub(super) fn summary(&self) -> SocketFailure {
-        SocketFailure {
-            operation: self.operation,
-            kind: self.cause.kind(),
-            cleanup: self.cleanup.as_ref().map(io::Error::kind),
-        }
-    }
-    pub(super) fn wrap(self) -> io::Error {
-        io::Error::new(self.cause.kind(), self)
-    }
-}
-impl fmt::Debug for Step {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let cleanup = self.cleanup.as_ref();
-        f.debug_struct("Step")
-            .field("operation", &self.operation)
-            .field("cause", &straumr_base::Shown::new(&self.cause))
-            .field("cleanup", &cleanup.map(|e| straumr_base::Shown::new(e)))
-            .finish()
-    }
-}
-impl fmt::Display for Step {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "socket operation {:?} failed", self.operation)?;
-        if let Some(error) = &self.cleanup {
-            write!(f, ", abortive close also failed ({:?})", error.kind())?;
-        }
-        Ok(())
-    }
-}
-impl std::error::Error for Step
-where
-    Self: Send + Sync + 'static,
-{
-    straumr_base::quotes_nobody!();
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.cause)
-    }
-}
-impl straumr_base::QuotesNobody for Step {}
-pub(super) fn step(error: &io::Error) -> Option<&Step> {
-    error.get_ref()?.downcast_ref()
-}
 pub(super) fn local(operation: Op) -> impl FnOnce(io::Error) -> DialError {
-    move |cause| {
-        DialError::Local(
-            Step {
-                operation,
-                cause,
-                cleanup: None,
-            }
-            .wrap(),
-        )
-    }
+    move |cause| DialError::Local(operation.failed(cause))
 }
 pub(super) fn system(operation: Op, e: io::Error) -> DialError {
     match DialError::of_system(e) {
@@ -238,19 +180,16 @@ impl DialError {
 
     /// The operation and both failure kinds, without addresses.
     pub fn socket_failure(&self) -> Option<SocketFailure> {
-        step(self.io()?).map(Step::summary)
+        SocketError::of(self.io()?).map(SocketError::summary)
     }
     /// The failed abortive linger setting, if any.
     pub fn cleanup_error(&self) -> Option<&io::Error> {
-        step(self.io()?)?.cleanup.as_ref()
+        SocketError::of(self.io()?)?.cleanup.as_ref()
     }
 
     /// The OS code, including a shortage observed alongside a failed lookup.
     pub fn raw_os_error(&self) -> Option<i32> {
         let error = self.io()?;
-        if let Some(step) = step(error) {
-            return step.cause.raw_os_error();
-        }
         #[cfg(unix)]
         if let Some(pair) = error
             .get_ref()
@@ -258,7 +197,7 @@ impl DialError {
         {
             return pair.system.as_ref()?.raw_os_error();
         }
-        error.raw_os_error()
+        straumr_host::failure::raw_os_error(error)
     }
 
     /// What the system or the resolver said, which is the `source()` too.
@@ -286,7 +225,7 @@ impl fmt::Debug for DialError {
             Self::Retired => return f.write_str("Retired"),
             Self::Expired(wait) => return f.debug_tuple("Expired").field(wait).finish(),
         };
-        if let Some(info) = step(error) {
+        if let Some(info) = SocketError::of(error) {
             return f.debug_tuple(name).field(info).finish();
         }
         f.debug_tuple(name)
@@ -296,7 +235,7 @@ impl fmt::Debug for DialError {
 }
 impl fmt::Display for DialError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if let Some(info) = self.io().and_then(step) {
+        if let Some(info) = self.io().and_then(SocketError::of) {
             return fmt::Display::fmt(info, f);
         }
         f.write_str(match self {
@@ -382,5 +321,95 @@ impl DialWaitObserver {
 impl fmt::Debug for DialWaitObserver {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("DialWaitObserver(..)")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn failures_are_classified_by_whose_they_are() {
+        use io::ErrorKind::*;
+        let class = |e: DialError| match e {
+            DialError::Local(_) => "local",
+            DialError::NoRoute(_) => "no route",
+            DialError::Unreachable(_) => "unreachable",
+            DialError::UnknownName(_) => "unknown",
+            DialError::Silent(_) => "silent",
+            DialError::Retired | DialError::Invalid(_) | DialError::Expired(_) => "expired",
+        };
+        for (kind, expected) in [
+            (ConnectionRefused, "unreachable"),
+            (HostUnreachable, "unreachable"),
+            (TimedOut, "silent"),
+            (AddrNotAvailable, "no route"),
+            (NetworkUnreachable, "no route"),
+            (NetworkDown, "no route"),
+            (PermissionDenied, "local"),
+            (AddrInUse, "local"),
+            (OutOfMemory, "local"),
+        ] {
+            assert_eq!(class(DialError::of_system(kind.into())), expected, "{kind}");
+        }
+        #[cfg(unix)]
+        let shortage = rustix::io::Errno::MFILE.raw_os_error();
+        #[cfg(windows)]
+        let shortage = 10024; // WSAEMFILE
+        let shortage = || io::Error::from_raw_os_error(shortage);
+        assert_eq!(class(DialError::of_system(shortage())), "local");
+        assert_eq!(class(DialError::from(shortage())), "local");
+        #[cfg(unix)]
+        let unsupported = rustix::io::Errno::AFNOSUPPORT.raw_os_error();
+        #[cfg(windows)]
+        let unsupported = 10047; // WSAEAFNOSUPPORT
+        let family = || io::Error::from_raw_os_error(unsupported);
+        assert_eq!(class(DialError::from(family())), "no route");
+        assert_eq!(
+            class(DialError::from(io::Error::other("no such name"))),
+            "unreachable"
+        );
+        for (kind, expected) in [
+            (TimedOut, "silent"),
+            (PermissionDenied, "local"),
+            (NetworkDown, "no route"),
+            (AddrNotAvailable, "no route"),
+            (AddrInUse, "local"),
+            (NotFound, "unreachable"),
+        ] {
+            assert_eq!(
+                class(DialError::from(io::Error::from(kind))),
+                expected,
+                "{kind}"
+            );
+        }
+        // Callers that only see the I/O error can still tell.
+        let told = io::Error::from(DialError::of_system(TimedOut.into()));
+        assert_eq!(told.kind(), TimedOut);
+        let local = io::Error::from(DialError::Local(NotFound.into()));
+        assert_eq!(local.kind(), NotFound);
+        assert_eq!(class(DialError::from(local)), "local");
+    }
+
+    /// Each says something of its own, and what the system said comes after it.
+    #[test]
+    fn the_cause_is_the_source() {
+        use std::error::Error as _;
+        let io = || io::Error::from(io::ErrorKind::ConnectionRefused);
+        for error in [
+            DialError::Local(io()),
+            DialError::NoRoute(io()),
+            DialError::Unreachable(io()),
+            DialError::UnknownName(io()),
+            DialError::Silent(io()),
+        ] {
+            assert!(!error.to_string().contains(&io().to_string()), "{error}");
+            let source = error.source().unwrap().downcast_ref::<io::Error>();
+            assert_eq!(source.unwrap().kind(), io::ErrorKind::ConnectionRefused);
+        }
+        assert!(
+            DialError::Expired(crate::socket::DialWait::Local)
+                .source()
+                .is_none()
+        );
     }
 }

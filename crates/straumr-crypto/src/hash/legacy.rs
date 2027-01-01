@@ -2,7 +2,7 @@
 //! `straumr-proxy` uses MD4 and HMAC-MD5 for NTLM.
 
 use super::Digest;
-use super::block::{Compress, MdBuffer};
+use super::merkle_damgard::{Compress, MdBuffer};
 use straumr_base::wipe::Zeroize;
 
 const IV: [u32; 4] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476];
@@ -165,7 +165,7 @@ macro_rules! digest {
         pub struct $name {
             state: MdBuffer<64, $compression>,
         }
-        super::block::keyed_digest!($name, $compression, IV, 64, [u32; 4], 16);
+        super::merkle_damgard::keyed_digest!($name, $compression, IV, 64, [u32; 4], 16);
 
         impl Digest for $name {
             type Output = [u8; 16];

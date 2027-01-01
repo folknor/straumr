@@ -33,11 +33,11 @@ impl Magnitude {
         let Some(dest) = bytes.get_mut(..value.len()) else {
             return Self::Wide(value.into());
         };
+        let Ok(len) = u8::try_from(value.len()) else {
+            return Self::Wide(value.into());
+        };
         dest.copy_from_slice(value);
-        Self::Inline {
-            bytes,
-            len: u8::try_from(value.len()).expect("inline serial length fits u8"),
-        }
+        Self::Inline { bytes, len }
     }
 
     fn bytes(&self) -> &[u8] {

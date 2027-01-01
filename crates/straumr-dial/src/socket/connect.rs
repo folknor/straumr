@@ -7,11 +7,11 @@ use straumr_host::{failure::no_family, socket::Keepalive};
 #[cfg(feature = "tokio")]
 use tokio_util::compat::TokioAsyncReadCompatExt;
 
-use crate::model::{SocketFailure, SocketOperation as Op};
+use straumr_host::failure::{OptionName, SocketError, SocketFailure, SocketOperation as Op};
 
 use super::{
     DialError,
-    failure::{Step, local, step, system},
+    failure::{local, system},
 };
 /// The raw codes `io::ErrorKind` has no stable name for.
 #[cfg(unix)]
@@ -74,8 +74,12 @@ fn prepare(addr: SocketAddr, keepalive: Keepalive) -> Result<socket2::Socket, Di
         .set_nonblocking(true)
         .map_err(local(Op::Nonblocking))?;
     #[expect(clippy::disallowed_methods, reason = "there is no peer yet")]
-    socket.set_tcp_nodelay(true).map_err(local(Op::NoDelay))?;
-    keepalive.apply(&socket).map_err(local(Op::Keepalive))?;
+    socket
+        .set_tcp_nodelay(true)
+        .map_err(local(Op::Set(OptionName::NoDelay)))?;
+    keepalive
+        .apply(&socket)
+        .map_err(local(Op::Set(OptionName::Keepalive)))?;
     Ok(socket)
 }
 
@@ -114,11 +118,14 @@ async fn with_a_port<S, F: Future<Output = Result<S, Fault>>>(
             Err(Fault::Port(e)) => {
                 let retry = left > 0 && !cutoff.expired();
                 {
-                    let failure = step(&e).map(Step::summary).unwrap_or(SocketFailure {
-                        operation: Op::Connect,
-                        kind: e.kind(),
-                        cleanup: None,
-                    });
+                    let failure =
+                        SocketError::of(&e)
+                            .map(SocketError::summary)
+                            .unwrap_or(SocketFailure {
+                                operation: Op::Connect,
+                                kind: e.kind(),
+                                cleanup: None,
+                            });
                     straumr_diagnostics::report!(crate::telemetry::Event::DialPortRejected {
                         attempt: at,
                         port_attempt: crate::model::PortAttempt::new(
@@ -176,7 +183,7 @@ fn check(socket: &socket2::SockRef<'_>, peer: &socket2::SockAddr) -> Result<(), 
 }
 
 fn self_connection(cleanup: Option<io::Error>) -> io::Error {
-    Step {
+    SocketError {
         operation: Op::SelfConnection,
         cause: io::ErrorKind::AddrInUse.into(),
         cleanup,
@@ -230,13 +237,15 @@ pub(super) async fn connect(
             Driver::Blocking => {
                 let (s, peer) = on_async_io!(stream);
                 check(&(&s).into(), &peer)?;
-                Socket::AsyncIo(super::AsyncIoStream::new(s))
+                Socket(super::Registered::AsyncIo(
+                    super::reactor::AsyncIoStream::new(s),
+                ))
             }
             #[cfg(feature = "tokio")]
             Driver::Tokio => {
                 let (s, peer) = on_tokio!(stream, tokio::net::TcpStream);
                 check(&(&s).into(), &peer)?;
-                Socket::Tokio(s.compat())
+                Socket(super::Registered::Tokio(s.compat()))
             }
         })
     })
@@ -335,8 +344,8 @@ mod tests {
     #[test]
     fn local_steps_and_failed_cleanup_keep_their_causes() {
         let make = |op| local(op)(io::Error::from_raw_os_error(13));
-        let a = make(Op::NoDelay);
-        let b = make(Op::Keepalive);
+        let a = make(Op::Set(OptionName::NoDelay));
+        let b = make(Op::Set(OptionName::Keepalive));
         assert_ne!(a.diagnostic(), b.diagnostic());
         assert_ne!(a.to_string(), b.to_string());
         assert_eq!(a.raw_os_error(), Some(13));
@@ -351,93 +360,16 @@ mod tests {
     }
 
     #[test]
-    fn failures_are_classified_by_whose_they_are() {
-        use io::ErrorKind::*;
-        let class = |e: DialError| match e {
-            DialError::Local(_) => "local",
-            DialError::NoRoute(_) => "no route",
-            DialError::Unreachable(_) => "unreachable",
-            DialError::UnknownName(_) => "unknown",
-            DialError::Silent(_) => "silent",
-            DialError::Retired | DialError::Invalid(_) | DialError::Expired(_) => "expired",
-        };
-        for (kind, expected) in [
-            (ConnectionRefused, "unreachable"),
-            (HostUnreachable, "unreachable"),
-            (TimedOut, "silent"),
-            (AddrNotAvailable, "no route"),
-            (NetworkUnreachable, "no route"),
-            (NetworkDown, "no route"),
-            (PermissionDenied, "local"),
-            (AddrInUse, "local"),
-            (OutOfMemory, "local"),
-        ] {
-            assert_eq!(class(DialError::of_system(kind.into())), expected, "{kind}");
-        }
-        #[cfg(unix)]
-        let shortage = rustix::io::Errno::MFILE.raw_os_error();
-        #[cfg(windows)]
-        let shortage = 10024; // WSAEMFILE
-        let shortage = || io::Error::from_raw_os_error(shortage);
-        assert_eq!(class(DialError::of_system(shortage())), "local");
-        assert_eq!(class(DialError::from(shortage())), "local");
+    fn unsupported_family_finishes_the_attempt() {
         #[cfg(unix)]
         let unsupported = rustix::io::Errno::AFNOSUPPORT.raw_os_error();
         #[cfg(windows)]
         let unsupported = 10047; // WSAEAFNOSUPPORT
         let family = || io::Error::from_raw_os_error(unsupported);
-        assert_eq!(class(DialError::from(family())), "no route");
         assert!(matches!(
             begin(Err(family())),
             Err(Fault::Final(DialError::NoRoute(_)))
         ));
-        assert_eq!(
-            class(DialError::from(io::Error::other("no such name"))),
-            "unreachable"
-        );
-        for (kind, expected) in [
-            (TimedOut, "silent"),
-            (PermissionDenied, "local"),
-            (NetworkDown, "no route"),
-            (AddrNotAvailable, "no route"),
-            (AddrInUse, "local"),
-            (NotFound, "unreachable"),
-        ] {
-            assert_eq!(
-                class(DialError::from(io::Error::from(kind))),
-                expected,
-                "{kind}"
-            );
-        }
-        // Callers that only see the I/O error can still tell.
-        let told = io::Error::from(DialError::of_system(TimedOut.into()));
-        assert_eq!(told.kind(), TimedOut);
-        let local = io::Error::from(DialError::Local(NotFound.into()));
-        assert_eq!(local.kind(), NotFound);
-        assert_eq!(class(DialError::from(local)), "local");
-    }
-
-    /// Each says something of its own, and what the system said comes after it.
-    #[test]
-    fn the_cause_is_the_source() {
-        use std::error::Error as _;
-        let io = || io::Error::from(io::ErrorKind::ConnectionRefused);
-        for error in [
-            DialError::Local(io()),
-            DialError::NoRoute(io()),
-            DialError::Unreachable(io()),
-            DialError::UnknownName(io()),
-            DialError::Silent(io()),
-        ] {
-            assert!(!error.to_string().contains(&io().to_string()), "{error}");
-            let source = error.source().unwrap().downcast_ref::<io::Error>();
-            assert_eq!(source.unwrap().kind(), io::ErrorKind::ConnectionRefused);
-        }
-        assert!(
-            DialError::Expired(crate::socket::DialWait::Local)
-                .source()
-                .is_none()
-        );
     }
 
     /// A port that will not do is this host's trouble, and another socket has

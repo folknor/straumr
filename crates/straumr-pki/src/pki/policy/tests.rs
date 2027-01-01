@@ -58,8 +58,8 @@ fn maps(pairs: &[(&PolicyOid, &PolicyOid)]) -> Extension {
 /// `requireExplicitPolicy` and `inhibitPolicyMapping`.
 fn limits(explicit: Option<u32>, mapping: Option<u32>) -> Extension {
     extension::policy_constraints(crate::x509::extension::PolicyCounters {
-        require_explicit: explicit,
-        inhibit_mapping: mapping,
+        require_explicit: explicit.map(crate::x509::CertificateCount),
+        inhibit_mapping: mapping.map(crate::x509::CertificateCount),
     })
     .unwrap()
 }
@@ -116,7 +116,10 @@ fn anchor_policy_fields_are_initial_flags_and_isolated_per_anchor() {
         (vec![explicit()], vec![limits(Some(9), Some(9))], &mapped),
         (
             vec![explicit()],
-            vec![explicit(), extension::inhibit_any_policy(9)],
+            vec![
+                explicit(),
+                extension::inhibit_any_policy(crate::x509::CertificateCount(9)),
+            ],
             &wildcard,
         ),
     ] {
@@ -158,9 +161,9 @@ fn rollover_preserves_counters_and_applies_its_own_limits() {
         oids: vec![POLICY_A.clone()],
         mappings: vec![],
         limits: PolicyLimits {
-            explicit: Some(2),
-            mapping: Some(1),
-            any: Some(1),
+            explicit: Some(crate::x509::CertificateCount(2)),
+            mapping: Some(crate::x509::CertificateCount(1)),
+            any: Some(crate::x509::CertificateCount(1)),
         },
     };
     let mut rekey = Policies {
@@ -191,9 +194,9 @@ fn rollover_preserves_counters_and_applies_its_own_limits() {
     assert_eq!(ordinary.finish(&absent), Err(CertificateReason::Policy));
 
     rekey.limits = PolicyLimits {
-        explicit: Some(0),
-        mapping: Some(0),
-        any: Some(0),
+        explicit: Some(crate::x509::CertificateCount(0)),
+        mapping: Some(crate::x509::CertificateCount(0)),
+        any: Some(crate::x509::CertificateCount(0)),
     };
     prefix.intermediate(&rekey, true).unwrap();
     assert_eq!(
@@ -352,13 +355,19 @@ fn a_demanded_policy_has_to_hold_along_the_whole_path() {
         (anchor(), vec![a()], vec![wild()], true),
         // An anyPolicy that does not count is no policy.
         (
-            vec![explicit(0), extension::inhibit_any_policy(0)],
+            vec![
+                explicit(0),
+                extension::inhibit_any_policy(crate::x509::CertificateCount(0)),
+            ],
             vec![wild()],
             vec![a()],
             false,
         ),
         (
-            vec![explicit(0), extension::inhibit_any_policy(0)],
+            vec![
+                explicit(0),
+                extension::inhibit_any_policy(crate::x509::CertificateCount(0)),
+            ],
             vec![asserts(&[POLICY_A, &ANY])],
             vec![a()],
             true,
@@ -366,13 +375,19 @@ fn a_demanded_policy_has_to_hold_along_the_whole_path() {
         // One that counted above still takes every concrete policy.
         (
             anchor(),
-            vec![wild(), extension::inhibit_any_policy(0)],
+            vec![
+                wild(),
+                extension::inhibit_any_policy(crate::x509::CertificateCount(0)),
+            ],
             vec![a()],
             true,
         ),
         (
             anchor(),
-            vec![wild(), extension::inhibit_any_policy(0)],
+            vec![
+                wild(),
+                extension::inhibit_any_policy(crate::x509::CertificateCount(0)),
+            ],
             vec![wild()],
             false,
         ),
@@ -542,7 +557,7 @@ fn a_saturated_limit_is_still_finite() {
     let mut count = Counter::Unbounded;
     count.advance();
     assert_eq!(count, Counter::Unbounded);
-    count.tighten(Some(u32::MAX));
+    count.tighten(Some(crate::x509::CertificateCount(u32::MAX)));
     count.advance();
     assert_eq!(count, Counter::Finite(u32::MAX - 1));
 }

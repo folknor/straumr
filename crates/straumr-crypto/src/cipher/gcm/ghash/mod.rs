@@ -21,7 +21,7 @@ mod tests {
     use super::gf_mul_x86::gf_mul as gf_mul_hw;
     #[cfg(target_arch = "aarch64")]
     use super::pmull_arm::gf_mul as gf_mul_hw;
-    use super::soft::gf_mul;
+    use super::soft::bitwise as gf_mul;
     #[cfg(target_arch = "aarch64")]
     use crate::cpu::ArmAes as Isa;
     #[cfg(target_arch = "x86_64")]

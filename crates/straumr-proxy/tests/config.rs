@@ -229,7 +229,7 @@ fn unconditional_and_conditional_settings() {
             if count.fetch_add(1, Ordering::SeqCst) != 0 {
                 return Ok(None);
             }
-            Err(Error::Invalid(InvalidInput::LoginHost))
+            Err(Error::Invalid(InvalidInput::ProxyHost))
         }))
         .refresh(straumr_base::time::Timeout::After(Duration::ZERO))
         .settings_failure_ttl(straumr_base::time::Timeout::After(Duration::ZERO))
@@ -237,7 +237,7 @@ fn unconditional_and_conditional_settings() {
     let (issues, read) = live.validate_with_settings();
     assert!(issues.is_empty());
     assert!(
-        matches!(read, Err(Error::SystemRead(e)) if matches!(&*e, Error::Invalid(InvalidInput::LoginHost)))
+        matches!(read, Err(Error::SystemRead(e)) if matches!(&*e, Error::Invalid(InvalidInput::ProxyHost)))
     );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     live.validate_with_settings().1.unwrap();

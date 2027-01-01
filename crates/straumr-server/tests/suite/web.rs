@@ -1,16 +1,12 @@
 #![cfg(feature = "web")]
 use crate::support;
 
-#[path = "../web/body_limits.rs"]
 mod body_limits;
 #[cfg(any(feature = "compression", feature = "files"))]
-#[path = "../web/coding.rs"]
 mod coding;
 #[cfg(feature = "multipart")]
-#[path = "../web/parts.rs"]
 mod parts;
 #[cfg(feature = "files")]
-#[path = "../web/static_files.rs"]
 mod static_files;
 
 #[cfg(any(feature = "compression", all(feature = "files", any(unix, windows))))]
@@ -53,11 +49,7 @@ fn wire(app: &Arc<App>, msg: &str) -> String {
     assert_eq!(undated(&out), undated(&live));
     out
 }
-#[path = "../web/admission.rs"]
 mod admission;
-#[path = "../web/forwarding.rs"]
 mod forwarding;
-#[path = "../web/requests.rs"]
 mod requests;
-#[path = "../web/responses.rs"]
 mod responses;

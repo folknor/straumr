@@ -4,6 +4,7 @@
 //! nonce, associated data and a detached tag. Which cipher object and which
 //! kernel serve it is not part of the interface.
 
+use super::SealNonce;
 use super::{AeadError, AeadLengthError, AeadTag, Aes128, Aes256, ChaCha20Poly1305, Gcm, Nonce96};
 use straumr_base::wipe::Zeroizing;
 
@@ -143,21 +144,38 @@ crate::secret_type!(Aead => |aead, wipes| {
     }
 });
 
+impl AeadKey {
+    /// Seal one message and consume this key. Use freshly generated or
+    /// independently derived key material for each call.
+    ///
+    /// # Errors
+    /// Returns the same length errors as [`Aead::seal_with_nonce`].
+    pub fn seal_once(
+        self,
+        nonce: SealNonce,
+        aad: &[u8],
+        buffer: &mut [u8],
+    ) -> Result<AeadTag, AeadLengthError> {
+        Aead::new(&self).seal_with_nonce(nonce, aad, buffer)
+    }
+}
+
 impl Aead {
     /// Encrypts `buffer` in place and returns the tag over it and `aad`.
     ///
     /// `nonce` must never have sealed another message under this key: see
-    /// [`Nonce96`] for what a repeat gives away.
+    /// [`SealNonce`] for what a repeat gives away.
     ///
     /// # Errors
     /// [`AeadLengthError`] and nothing else, if `buffer` or `aad` is
     /// longer than the algorithm allows. `buffer` is unchanged then.
-    pub fn seal(
+    pub fn seal_with_nonce(
         &self,
-        nonce: Nonce96,
+        nonce: SealNonce,
         aad: &[u8],
         buffer: &mut [u8],
     ) -> Result<AeadTag, AeadLengthError> {
+        let nonce = nonce.into_nonce();
         match &self.0 {
             Cipher::AesGcm(gcm) => gcm.try_encrypt(nonce, aad, buffer),
             Cipher::ChaCha20Poly1305(chacha) => chacha.try_encrypt(nonce, aad, buffer),
@@ -291,7 +309,12 @@ mod tests {
                 let tag = reference(nonce, aad, &mut sealed).unwrap();
 
                 let mut buffer = plain.clone();
-                assert_eq!(aead.seal(nonce, aad, &mut buffer).unwrap().0, tag.0);
+                assert_eq!(
+                    aead.seal_with_nonce(crate::cipher::SealNonce(nonce.0), aad, &mut buffer)
+                        .unwrap()
+                        .0,
+                    tag.0
+                );
                 assert!(buffer == sealed, "{algorithm:?} {len}");
 
                 let mut wrong = tag;

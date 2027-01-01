@@ -15,7 +15,7 @@ use crate::tls::codec::{self, hs_type};
 use crate::tls::crypto::MasterSecret;
 use crate::tls::crypto::aead12::{RecordCrypter12, Slot};
 use crate::tls::crypto::prf::finished_verify_data;
-use crate::tls::crypto::{RecordCrypter, TrafficSecret, TranscriptHash};
+use crate::tls::crypto::{Opener, RecordCrypter, Sealer, TrafficSecret, TranscriptHash};
 use crate::tls::{
     ClientTargetBuilder, Connection, ContentType, Error, KeyLog, KeyLogRecord, ProtocolVersion,
     Role, ServerConfigBuilder, Step,
@@ -73,15 +73,15 @@ pub(crate) struct Sent {
     pub(crate) protected: bool,
 }
 
-enum Keys {
+enum Keys<D> {
     Plain,
-    Tls12(RecordCrypter12),
-    Tls13(TrafficSecret, RecordCrypter),
+    Tls12(RecordCrypter12<D>),
+    Tls13(TrafficSecret, RecordCrypter<D>),
 }
 
 /// Where somebody is in the records of one end.
-struct Position {
-    keys: Keys,
+struct Position<D> {
+    keys: Keys<D>,
     /// The beginning of a handshake message.
     begun: Vec<u8>,
 }
@@ -108,17 +108,17 @@ impl Source {
             _ => TrafficSecret::of(aead, Zeroizing::new(<[u8; 48]>::try_from(secret).unwrap())),
         }
     }
-    fn handshake(&self, conn: &Connection) -> Keys {
+    fn handshake<D>(&self, conn: &Connection) -> Keys<D> {
         let labels = [
             "CLIENT_HANDSHAKE_TRAFFIC_SECRET",
             "SERVER_HANDSHAKE_TRAFFIC_SECRET",
         ];
         Keys::tls13(self.traffic(conn, labels))
     }
-    fn application(&self, conn: &Connection) -> Keys {
+    fn application<D>(&self, conn: &Connection) -> Keys<D> {
         Keys::tls13(self.traffic(conn, ["CLIENT_TRAFFIC_SECRET_0", "SERVER_TRAFFIC_SECRET_0"]))
     }
-    fn tls12(&self, conn: &Connection) -> Keys {
+    fn tls12<D>(&self, conn: &Connection) -> Keys<D> {
         let (random, master) = self.secrets.get("CLIENT_RANDOM");
         let suite = conn.negotiated_cipher_suite().unwrap().params();
         let pair = RecordCrypter12::derive_pair(
@@ -130,16 +130,19 @@ impl Source {
                 server: &codec::ServerRandom(self.server_random.expect("a ServerHello")),
             },
         );
-        Keys::Tls12(match self.role {
-            Role::Client => *pair.client,
-            Role::Server => *pair.server,
-        })
+        Keys::Tls12(
+            match self.role {
+                Role::Client => *pair.client,
+                Role::Server => *pair.server,
+            }
+            .into_direction(),
+        )
     }
 }
 
-impl Keys {
+impl<D> Keys<D> {
     fn tls13(secret: TrafficSecret) -> Self {
-        let crypter = secret.crypter();
+        let crypter = RecordCrypter::new(&secret);
         Self::Tls13(secret, crypter)
     }
     /// What a KeyUpdate leads to.
@@ -149,6 +152,8 @@ impl Keys {
         };
         *self = Self::tls13(secret.next());
     }
+}
+impl Keys<Opener> {
     fn open(&mut self, record: &codec::ParsedRecord<'_>) -> Sent {
         let mut content = record.fragment.to_vec();
         let (kind, protected) = match self {
@@ -172,6 +177,8 @@ impl Keys {
             protected,
         }
     }
+}
+impl Keys<Sealer> {
     fn seal(&mut self, kind: ContentType, content: &[u8], out: &mut Vec<u8>) {
         match self {
             Self::Plain => plain(kind, content, out),
@@ -215,7 +222,7 @@ pub(crate) fn message(begun: &mut Vec<u8>) -> Option<Vec<u8>> {
     (begun.len() >= len).then(|| begun.drain(..len).collect())
 }
 
-impl Position {
+impl<D> Position<D> {
     fn new() -> Self {
         Self {
             keys: Keys::Plain,
@@ -250,8 +257,8 @@ impl Position {
 pub(crate) struct Peer {
     conn: Connection,
     source: Source,
-    own: Position,
-    told: Position,
+    own: Position<Opener>,
+    told: Position<Sealer>,
     /// What goes out next.
     out: Vec<u8>,
     /// In the clear from the other end, as far as its hello.
@@ -416,7 +423,7 @@ impl Peer {
 
     /// What the Finished of TLS 1.3 says of `transcript` in this end's place.
     pub(crate) fn finished13(&self, transcript: &TranscriptHash) -> Vec<u8> {
-        let Keys::Tls13(secret, _) = self.source.handshake(&self.conn) else {
+        let Keys::Tls13(secret, _) = self.source.handshake::<Sealer>(&self.conn) else {
             panic!("this is TLS 1.3")
         };
         let verify = secret.finished_verify_data(transcript);

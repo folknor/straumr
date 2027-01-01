@@ -6,6 +6,7 @@ use straumr_diagnostics::{
     Level::{Debug, Warn},
     Metadata as Meta,
 };
+use straumr_host::failure::SocketFailure;
 impl ConnectFailure {
     /// Local resource and setup failures warn. TLS retains its own severity.
     pub const fn level(self) -> Level {

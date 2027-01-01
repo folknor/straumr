@@ -98,7 +98,7 @@ impl ServerCertificates {
         self,
         common: &ClientCommon,
         name: Option<&crate::tls::ReferenceName>,
-        (groups, schemes): (&[crate::tls::NamedGroup], &[SignatureScheme]),
+        (groups, schemes): (&[crate::tls::groups::Group12], &[SignatureScheme]),
         hello: &Hello12,
         transcript: &mut Transcript,
         message: Received<'_>,
@@ -106,7 +106,7 @@ impl ServerCertificates {
         const THIS: HandshakeMessage = HandshakeMessage::ServerKeyExchange;
         let exchange = ServerKeyExchange::decode(message.body())?;
         // A spanning advertisement also names TLS 1.3-only exchanges.
-        if !groups.contains(&exchange.group.name()) {
+        if !groups.contains(&exchange.group) {
             return Err(ProtocolFault::UnofferedGroup12.into());
         }
         // RFC 5246 §7.4.3: the signature's (hash, signature) pair "MUST be
@@ -128,7 +128,7 @@ impl ServerCertificates {
                 AnyPublicKey::Ecdsa(key)
                     if !groups
                         .iter()
-                        .any(|g| g.signing_curve() == Some(key.curve())) =>
+                        .any(|g| g.name().signing_curve() == Some(key.curve())) =>
                 {
                     Err(ProtocolFault::CertificateCurve.into())
                 }

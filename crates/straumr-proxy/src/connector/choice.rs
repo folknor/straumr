@@ -78,8 +78,8 @@ impl Forward {
             Self::Anonymous => Ok(Admitted::anonymous(writing)),
             Self::Header(header) => Ok(Admitted::header(header, writing)),
             Self::Password(key) => {
-                let logins = &connector.memory.logins;
-                let backoff = connector.login_backoff;
+                let logins = &connector.config.memory.logins;
+                let backoff = connector.config.login_backoff;
                 logins.admit_forward(route, key, backoff, writing).await
             }
         }
@@ -135,7 +135,7 @@ impl Choice {
     }
     pub fn select(&self, connector: &ProxyConnector, proxy: &Proxy) -> &Decision {
         self.decision
-            .get_or_init(|| Decision::select(self.mode, proxy, connector.provider.clone()))
+            .get_or_init(|| Decision::select(self.mode, proxy, connector.config.provider.clone()))
     }
     pub fn tunnels(&self, connector: &ProxyConnector, proxy: &Proxy) -> bool {
         // Ordering alone need not consult a provider on a mandatory tunnel.

@@ -6,7 +6,7 @@ fn refused() -> Error {
     use crate::tls::{Offer, OfferRefused};
     let offer = alloc::sync::Arc::new(Offer {
         versions: crate::tls::Versions::Tls13,
-        groups: alloc::vec::Vec::new(),
+        groups: crate::tls::plan::Groups::new(&[], crate::tls::Versions::Tls13),
         first_shares: alloc::vec::Vec::new(),
         cipher_suites: alloc::vec::Vec::new(),
         signature_schemes: alloc::vec::Vec::new(),
@@ -62,6 +62,7 @@ fn every_error() -> alloc::vec::Vec<Error> {
         Error::CertificateRequired,
         Error::NoVerificationTime,
         Error::MissingServerName,
+        Error::ScalarExhausted,
         Error::Entropy(RngError::Entropy(
             straumr_base::entropy::EntropyError::Unavailable,
         )),
@@ -144,8 +145,9 @@ fn a_failure_of_this_side_is_told_to_the_peer_as_an_internal_error() {
         Error::NotTls => 33,
         Error::WriteRefused(_) => 34,
         Error::HandshakeCancelled => 35,
+        Error::ScalarExhausted => 36,
     };
-    let mut seen = [false; 36];
+    let mut seen = [false; 37];
     for error in every_error() {
         seen[place(&error)] = true;
         assert_eq!(error.diagnostic().class(), error.class());
@@ -581,7 +583,7 @@ fn refused_offers_keep_retry_and_first_share_details() {
             A::HandshakeFailure,
             alloc::sync::Arc::new(Offer {
                 versions: crate::tls::Versions::Tls13,
-                groups: vec![group],
+                groups: crate::tls::plan::Groups::new(&[group], crate::tls::Versions::Tls13),
                 first_shares: shares,
                 cipher_suites: vec![],
                 signature_schemes: vec![],

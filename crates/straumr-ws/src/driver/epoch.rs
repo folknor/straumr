@@ -1,6 +1,6 @@
 //! The time of an engine on the clock of its driver.
 
-use core::time::Duration;
+use crate::engine::Moment;
 use straumr_base::time::{Deadline, Reading};
 
 /// Map an adopted engine's last sample onto the driver's monotonic clock.
@@ -9,7 +9,7 @@ use straumr_base::time::{Deadline, Reading};
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Epoch {
     start: Reading,
-    offset: Duration,
+    offset: Moment,
 }
 
 impl Epoch {
@@ -19,19 +19,19 @@ impl Epoch {
             offset: conn.last_sample(),
         }
     }
-    pub(crate) fn elapsed(self, now: Reading) -> Duration {
+    pub(crate) fn elapsed(self, now: Reading) -> Moment {
         // Use Deadline's own saturation search, with a whole clock second
         // so sub-tick rounding cannot be confused with the end of time.
         if now.saturating_add(crate::tuning::CLOCK_STEP) == now {
-            Duration::MAX
+            Moment::MAX
         } else {
-            self.offset.saturating_add(
-                now.saturating_duration_since(self.start)
-                    .expect("one driver clock"),
-            )
+            self.offset
+                + now
+                    .saturating_duration_since(self.start)
+                    .expect("one driver clock")
         }
     }
-    pub(crate) fn deadline(self, at: Duration) -> Deadline {
-        Deadline::after(self.start, at.saturating_sub(self.offset))
+    pub(crate) fn deadline(self, at: Moment) -> Deadline {
+        Deadline::after(self.start, at.since(self.offset))
     }
 }

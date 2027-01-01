@@ -21,14 +21,14 @@ use alloc::boxed::Box;
 
 use crate::tls::Role;
 use epoch::Protection;
-use straumr_crypto::cipher::{Aead, AeadLengthError, AeadTag, Nonce96};
+use straumr_crypto::cipher::{Aead, AeadLengthError, AeadTag, SealNonce};
 
 mod epoch;
 
-/// What [`Aead::seal`] does. No record of TLS can make it fail, so tests put another in its
+/// What [`Aead::seal_with_nonce`] does. No record of TLS can make it fail, so tests put another in its
 /// place.
-trait Seal: Fn(&Aead, Nonce96, &[u8], &mut [u8]) -> Result<AeadTag, AeadLengthError> {}
-impl<F: Fn(&Aead, Nonce96, &[u8], &mut [u8]) -> Result<AeadTag, AeadLengthError>> Seal for F {}
+trait Seal: Fn(&Aead, SealNonce, &[u8], &mut [u8]) -> Result<AeadTag, AeadLengthError> {}
+impl<F: Fn(&Aead, SealNonce, &[u8], &mut [u8]) -> Result<AeadTag, AeadLengthError>> Seal for F {}
 
 /// The TLS 1.3 record layer of one connection.
 pub(crate) struct ConnectionCore {
@@ -318,7 +318,7 @@ impl ConnectionCore {
     /// and the message would never reach the wire. Alerts are two bytes and
     /// never split.
     pub(crate) fn emit_record(&mut self, ct: ContentType, payload: &[u8]) {
-        self.emit_record_with(ct, payload, Aead::seal);
+        self.emit_record_with(ct, payload, Aead::seal_with_nonce);
     }
 
     fn emit_record_with(&mut self, ct: ContentType, payload: &[u8], seal: impl Seal) {
@@ -335,7 +335,7 @@ impl ConnectionCore {
     /// Frames exactly one record carrying all of `payload`; the caller has
     /// already bounded it (see [`Self::emit_record`]).
     fn emit_one_record(&mut self, ct: ContentType, payload: &[u8]) {
-        self.emit_one_record_with(ct, payload, Aead::seal);
+        self.emit_one_record_with(ct, payload, Aead::seal_with_nonce);
     }
 
     fn emit_one_record_with(&mut self, ct: ContentType, payload: &[u8], seal: impl Seal) {

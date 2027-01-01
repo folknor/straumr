@@ -5,7 +5,7 @@ use crate::{
     client::{dial::Driven, pool::DialLease},
     locks::SchedulerLock,
     session::{Home, Room},
-    tuning::OFFER_TIME,
+    tuning::pool::OFFER_TIME,
     *,
 };
 use std::{

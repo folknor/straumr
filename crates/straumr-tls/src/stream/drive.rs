@@ -209,7 +209,9 @@ impl<S> TlsStream<S> {
     /// with it.
     pub(super) fn told<P: Port<S>>(&mut self, port: &mut P, result: FeedResult) -> io::Result<()> {
         let usable = !self.output.is_set();
-        let send = result.as_ref().is_err_and(|failure| failure.send);
+        let send = result
+            .as_ref()
+            .is_err_and(|failure| failure.pending == crate::tls::connection::Pending::Deliver);
         let fed = self.fed(result);
         if usable && send {
             self.tell_peer(port);
@@ -219,7 +221,7 @@ impl<S> TlsStream<S> {
 
     /// The handshake ends with `error` instead of a signature of ours.
     pub(super) fn unsigned<P: Port<S>>(&mut self, port: &mut P, failure: StreamStop) -> io::Error {
-        if failure.send && !self.output.is_set() {
+        if failure.pending == crate::tls::connection::Pending::Deliver && !self.output.is_set() {
             self.tell_peer(port);
         }
         failure.error.into_io()
@@ -269,6 +271,10 @@ impl<S> TlsStream<S> {
     }
 
     pub(super) fn receive<P: Port<S>>(&mut self, port: &mut P) -> Result<(), Stop<P::Halt>> {
+        // Read may inspect all bytes or report bytes it did not write.
+        // Never expose another connection's scratch space. Growing an engine
+        // buffer also needs initialization, and a pending read must leave
+        // no record allocation on an idle stream.
         let mut buf = [0; DRIVER_READ_CHUNK];
         let size = self.quiet.room();
         let n = self.look(port, &mut buf[..size])?;

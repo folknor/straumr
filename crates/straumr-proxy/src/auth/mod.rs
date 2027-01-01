@@ -24,8 +24,9 @@ pub(crate) use exchange::Active;
 pub(crate) use judgement::{Judgement, LoginAction, Refusal, Sent};
 pub(crate) use nonces::{Answer, FollowUp, Nonces, Offer, Opening, Seen, Stale};
 pub use ntlm::Ntlm;
-pub use policy::LoginPolicy;
-pub(crate) use request::{Change, Disclosure, Prepared, PreparedStep, RequestLogin, Unsent};
+pub use policy::{InvalidLoginHost, LoginPolicy};
+pub use request::Disclosure;
+pub(crate) use request::{Change, Prepared, PreparedStep, RequestLogin, Unsent};
 pub(crate) use route::{Gate, RouteLogin, Selected};
 #[cfg(windows)]
 pub use sspi::{Sspi, SspiFailure, SspiOperation};
@@ -144,16 +145,6 @@ impl LoginError {
         Self::Denied(cause.into())
     }
 }
-impl From<crate::error::ConnectError> for LoginError {
-    fn from(error: crate::error::ConnectError) -> Self {
-        Self::other(error)
-    }
-}
-impl From<crate::error::RouteError> for LoginError {
-    fn from(error: crate::error::RouteError) -> Self {
-        Self::other(error)
-    }
-}
 impl From<crate::error::HandshakeError> for LoginError {
     fn from(error: crate::error::HandshakeError) -> Self {
         Self::other(error)
@@ -270,8 +261,50 @@ pub(crate) fn windows_account(user: &str) -> (&str, &str) {
     user.split_once('\\').unwrap_or(("", user))
 }
 
+/// Always release the resource, including when diagnostics are disabled.
+/// A cleanup status cannot change the outcome of an exchange.
+#[cfg(any(windows, test))]
+fn release(operation: crate::model::SspiCleanup, call: impl FnOnce() -> i32) {
+    let status = call();
+    if status != 0 {
+        straumr_diagnostics::report!(crate::telemetry::Event::ProxySspiCleanupFailed {
+            operation,
+            status
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn each_cleanup_runs_once_and_only_failures_are_reported() {
+        use crate::model::SspiCleanup::*;
+        use crate::telemetry::Event;
+        for operation in [
+            FreeContextBuffer,
+            DeleteSecurityContext,
+            FreeCredentialsHandle,
+        ] {
+            let mut calls = 0;
+            let (_, events) = straumr_diagnostics::gather(|| {
+                for status in [0, -1] {
+                    release(operation, || {
+                        calls += 1;
+                        status
+                    });
+                }
+            });
+            assert_eq!(calls, 2);
+            assert_eq!(
+                &*events,
+                &[Event::ProxySspiCleanupFailed {
+                    operation,
+                    status: -1
+                }]
+            );
+        }
+    }
+
     use super::*;
 
     #[test]
@@ -307,47 +340,5 @@ mod tests {
         ] {
             assert_eq!(begins_ntlm(&token), expected);
         }
-    }
-}
-
-/// Always release the resource, including when diagnostics are disabled.
-/// A cleanup status cannot change the outcome of an exchange.
-#[cfg(any(windows, test))]
-fn release(operation: crate::model::SspiCleanup, call: impl FnOnce() -> i32) {
-    let status = call();
-    if status != 0 {
-        straumr_diagnostics::report!(crate::telemetry::Event::ProxySspiCleanupFailed {
-            operation,
-            status
-        });
-    }
-}
-
-#[test]
-fn each_cleanup_runs_once_and_only_failures_are_reported() {
-    use crate::model::SspiCleanup::*;
-    use crate::telemetry::Event;
-    for operation in [
-        FreeContextBuffer,
-        DeleteSecurityContext,
-        FreeCredentialsHandle,
-    ] {
-        let mut calls = 0;
-        let (_, events) = straumr_diagnostics::gather(|| {
-            for status in [0, -1] {
-                release(operation, || {
-                    calls += 1;
-                    status
-                });
-            }
-        });
-        assert_eq!(calls, 2);
-        assert_eq!(
-            &*events,
-            &[Event::ProxySspiCleanupFailed {
-                operation,
-                status: -1
-            }]
-        );
     }
 }

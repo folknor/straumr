@@ -8,7 +8,7 @@ use straumr_crypto::der::{
 };
 use straumr_crypto::keys::pbes2;
 use straumr_crypto::keys::{AnyPrivateKey, AnyPublicKey, PrivateKeyReadOptions};
-use straumr_crypto::mldsa::{ParameterSet, PrivateKey};
+use straumr_crypto::mldsa::{MlDsaPrivateKey, ParameterSet};
 
 const SETS: [(ParameterSet, AlgorithmId); 3] = [
     (ParameterSet::MlDsa44, AlgorithmId::MlDsa44),
@@ -24,7 +24,7 @@ fn rng() -> FixtureDrbg<straumr_crypto::hash::Sha256> {
 fn containers_preserve_the_set_and_the_strict_public_field() {
     let mut source = rng();
     for (set, id) in SETS {
-        let key = PrivateKey::try_generate(set, &mut source).unwrap();
+        let key = MlDsaPrivateKey::try_generate(set, &mut source).unwrap();
         let spki = key.public_key().to_spki_der();
         let public = AnyPublicKey::from_spki_der(&spki).unwrap();
         assert_eq!(public.to_spki_der(), spki);
@@ -37,7 +37,7 @@ fn containers_preserve_the_set_and_the_strict_public_field() {
         let encoded = key.to_pkcs8_der();
         let load = |pem: &str| {
             PrivateKeyReadOptions::new()
-                .password(b"password")
+                .password(straumr_crypto::kdf::Password(b"password"))
                 .read_pem(pem)
                 .map(|loaded| loaded.key)
         };
@@ -66,7 +66,7 @@ fn containers_preserve_the_set_and_the_strict_public_field() {
         let mut encrypt = |der: &[u8]| {
             pbes2::encrypt_pem(
                 pbes2::Plaintext(der),
-                pbes2::Password(b"password"),
+                straumr_crypto::kdf::Password(b"password"),
                 &pbes2::Pbes2Params::new(
                     pbes2::Prf::Sha256,
                     10_000,
@@ -94,7 +94,7 @@ fn containers_preserve_the_set_and_the_strict_public_field() {
 #[test]
 fn registry_checks_the_set_even_without_policy() {
     for (set, id) in SETS {
-        let key = PrivateKey::from_seed(set, &[7; 32]);
+        let key = MlDsaPrivateKey::from_seed(set, &[7; 32]);
         let public = CertSigner::MlDsa(&key).public_key();
         let sig = key.try_sign(&mut rng(), b"message").unwrap().into_bytes();
         let policy = SignaturePolicy::empty()

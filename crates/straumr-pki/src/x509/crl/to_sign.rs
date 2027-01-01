@@ -41,40 +41,41 @@ pub(crate) fn crl_number_extension(number: &[u8]) -> Extension {
     }
 }
 
-/// Encodes a `TBSCertList`, with the inner `signature` algid set to `algid`
-/// (DER bytes - the outer `signatureAlgorithm` must equal this).
+/// Encodes a `TBSCertList`, binding the inner and outer signature identifiers.
 pub(crate) fn encode_tbs_cert_list(
     issuer_der: NameRef<'_>,
     this_update: &Time,
     next_update: Option<&Time>,
     entries: &[RevokedCertificate],
     extensions: &[Extension],
-    algid: &[u8],
-) -> Result<Vec<u8>, Error> {
-    // A serial listed twice makes a CRL no parser here accepts: refused
-    // before anything is signed.
-    let serials = entries.iter().map(|e| e.serial.magnitude());
-    sort_distinct(serials.map(|s| (SortedSerial::new(s), ())).collect())?;
-    let mut body = Vec::new();
-    // version = v2 (1) - required when extensions or v2 fields are present.
-    body.extend_from_slice(&encode_integer(&[1]));
-    body.extend_from_slice(algid);
-    body.extend_from_slice(issuer_der.as_bytes());
-    body.extend_from_slice(&this_update.to_der_choice(TimeField::ThisUpdate)?);
-    if let Some(n) = next_update {
-        body.extend_from_slice(&n.to_der_choice(TimeField::NextUpdate)?);
-    }
-    if !entries.is_empty() {
-        let mut list = Vec::new();
-        for e in entries {
-            list.extend_from_slice(&encode_revoked(e)?);
+    algorithm: crate::x509::SignatureAlgorithm,
+) -> Result<crate::x509::Tbs<super::CertificateRevocationList>, Error> {
+    crate::x509::Tbs::encode(algorithm, |algid| {
+        // A serial listed twice makes a CRL no parser here accepts: refused
+        // before anything is signed.
+        let serials = entries.iter().map(|e| e.serial.magnitude());
+        sort_distinct(serials.map(|s| (SortedSerial::new(s), ())).collect())?;
+        let mut body = Vec::new();
+        // version = v2 (1) - required when extensions or v2 fields are present.
+        body.extend_from_slice(&encode_integer(&[1]));
+        body.extend_from_slice(algid);
+        body.extend_from_slice(issuer_der.as_bytes());
+        body.extend_from_slice(&this_update.to_der_choice(TimeField::ThisUpdate)?);
+        if let Some(n) = next_update {
+            body.extend_from_slice(&n.to_der_choice(TimeField::NextUpdate)?);
         }
-        body.extend_from_slice(&encode_sequence(&list));
-    }
-    // `crlExtensions [0] EXPLICIT Extensions OPTIONAL`.
-    if !extensions.is_empty() {
-        let exts = encode_extensions(extensions);
-        body.extend_from_slice(&encode_context::<0>(&exts));
-    }
-    Ok(encode_sequence(&body))
+        if !entries.is_empty() {
+            let mut list = Vec::new();
+            for e in entries {
+                list.extend_from_slice(&encode_revoked(e)?);
+            }
+            body.extend_from_slice(&encode_sequence(&list));
+        }
+        // `crlExtensions [0] EXPLICIT Extensions OPTIONAL`.
+        if !extensions.is_empty() {
+            let exts = encode_extensions(extensions);
+            body.extend_from_slice(&encode_context::<0>(&exts));
+        }
+        Ok(encode_sequence(&body))
+    })
 }

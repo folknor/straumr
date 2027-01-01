@@ -124,22 +124,21 @@ pub enum ListenerEvent {
     Evicted {
         ids: Vec<crate::ConnectionId>,
     },
-    /// The server takes nobody any more. With `forced` it cuts off whoever is left as
+    /// The server takes nobody any more. When forced it cuts off whoever is left as
     /// well: it was aborted, the time for the drain is over, or whatever ran it was dropped
     /// or has panicked. A stop that is forced later is told twice, in this order.
     ///
     /// A server that was stopped before it served says so once it does. If it was aborted by
-    /// then, with or without a stop before, that is all it tells, once and with `forced`.
+    /// then, with or without a stop before, that is all it tells, once and as a forced stop.
     Stopping {
-        forced: bool,
+        kind: crate::StopKind,
     },
     /// The server has ended its drain, with this many connections left, which it has cut off. That
     /// is how it was at that moment: some may have been about to end. The tasks of a Tokio
     /// server are over by the time this is told, while the threads of a blocking one can still run
     /// and have more to report. There is none from a server whose run was dropped or has panicked.
     Drained {
-        survivors: usize,
-        reason: crate::DrainReason,
+        report: crate::DrainReport,
     },
     /// The task of a connection has panicked outside of anything that is told as
     /// [`Panicked`](Self::Panicked), such as in the `Drop` of what it held.
@@ -305,14 +304,13 @@ impl ListenerEvent {
                 connection: key.diagnostic(server),
                 kind: error.kind(),
             },
-            Self::Stopping { forced } => Event::ServerStopping {
+            Self::Stopping { kind } => Event::ServerStopping {
                 server,
-                forced: *forced,
+                kind: *kind,
             },
-            Self::Drained { survivors, reason } => Event::ServerDrained {
+            Self::Drained { report } => Event::ServerDrained {
                 server,
-                survivors: *survivors,
-                reason: *reason,
+                report: *report,
             },
             #[cfg(feature = "tokio")]
             Self::TaskPanicked { info, .. } => Event::ServerTaskPanicked {

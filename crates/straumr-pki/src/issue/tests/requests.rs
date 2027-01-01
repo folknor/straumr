@@ -342,7 +342,9 @@ fn ca_issues_from_csr() {
     };
     assert!(
         proof
-            .review(crate::x509::DeclaredRole::Ca { path_len: Some(0) })
+            .review(crate::x509::DeclaredRole::Ca {
+                path_len: Some(crate::x509::CertificateCount(0))
+            })
             .unwrap()
             .authorize(approves)
             .is_none()

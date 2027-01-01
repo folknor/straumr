@@ -341,6 +341,28 @@ def instrument_errors(path, source):
         yield f"{path}: extract callbacks before invoking them"
 
 
+CPU_PROFILES = "crates/straumr-crypto/src/cpu/levels/profiles.rs"
+
+
+def cpu_profiles(source):
+    """Read the data rows consumed by profiles!, independent of Rust layout."""
+    word = r'"[a-z0-9.-]+"'
+    row = re.compile(rf'\s*(shared|arm|x86)\s+([A-Z0-9_]+)\s*({word})\s*'
+                     rf'\[\s*(?:{word}(?:\s*,\s*{word})*\s*,?\s*)?\]\s*,')
+    table = re.fullmatch(r'\s*profiles\s*!\s*\{(.*?)\s*\}\s*', source, re.S)
+    if not table:
+        raise ValueError("expected profiles! table")
+    names = {}
+    pos = 0
+    while pos < len(table[1]):
+        match = row.match(table[1], pos)
+        if not match or match[3][1:-1] in names:
+            raise ValueError(f"invalid or repeated CPU profile at offset {pos}")
+        names[match[3][1:-1]] = match[1]
+        pos = match.end()
+    return names
+
+
 def bench_errors(config):
     yield from registry_errors(config)
     for path in (ROOT / "devtools/bench/src").rglob("*.rs"):
@@ -371,17 +393,13 @@ def bench_errors(config):
         if builds.get(cpu) != flags + ["-Ctarget-cpu=" + ("native" if cpu == "allocations" else cpu)]:
             yield f"{cpu}: wrong bench recipe"
     mask = crypto["bench_params"]["crypto_mask"]["mask"]
-    levels = (ROOT / "crates/straumr-crypto/src/cpu/levels.rs").read_text(encoding="utf-8")
-    tables = re.findall(r"^profiles!\s*\{(.*?)^\}", levels, re.M | re.S)
+    levels = cpu_profiles((ROOT / CPU_PROFILES).read_text(encoding="utf-8"))
     choices = mask["choices"]
-    if (len(tables) != 2 or not re.search(r"const LEVELS: .*?Level::HOST\];", levels)
-            or mask.get("default") != "sandybridge" or "sandybridge" not in choices
+    if (mask.get("default") != "sandybridge" or "sandybridge" not in choices
             or choices.count("none") != 1 or len(set(choices)) != len(choices)):
         yield "invalid bench CPU mask catalogue or default"
-    for table in tables:
-        names = set(re.findall(r'level\(\s*"([\w-]+)"', table))
-        if not set(choices) <= names | {"none"} or len(names) != len(re.findall(r"\blevel\(", table)):
-            yield "bench masks must resolve on every architecture"
+    if any(levels.get(name) != "shared" for name in choices if name != "none"):
+        yield "bench masks must resolve on every architecture"
 
 
 def project_lanes(source, packages, features):
@@ -461,7 +479,7 @@ def environment_errors(config, read_text=lambda path: (ROOT / path).read_text(en
             yield f"{page}: {name} has to begin with: Unset or `1`."
 
     # A test that a lane leaves out cannot find a wrong value there.
-    levels = set(re.findall(r'\blevel\(\s*"([\w-]+)"', read_text("crates/straumr-crypto/src/cpu/levels.rs")))
+    levels = cpu_profiles(read_text(CPU_PROFILES))
     for lane in config["check"] + config["lint_sweep"]:
         for name, value in lane.get("env", {}).items():
             if name.startswith("STRAUMR_") and name not in listed:

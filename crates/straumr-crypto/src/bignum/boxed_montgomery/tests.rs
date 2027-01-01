@@ -670,3 +670,33 @@ fn montgomery_conversion_reduces_high_limbs() {
     let x = BoxedUint::from_limbs(vec![2, 1]);
     assert_eq!(p.demont(&p.to_mont(&x)), BoxedUint::from_u64(3));
 }
+
+#[test]
+fn witness_powers_and_bounds_stay_in_the_same_domain() {
+    let n = BoxedUint::from_be_bytes(&[1, 0, 0, 0, 0, 0, 0, 0, 13]);
+    let m = BoxedMontModulus::new(&n);
+    let (one, minus_one) = m.witness_bounds();
+    let unit = BoxedUint::from_u64(1);
+    assert_eq!(m.demont(&one), unit);
+    assert_eq!(m.demont(&minus_one), n.sub(&unit));
+    let a = n.sub(&unit);
+    assert!(
+        m.pow_to_mont(&a, &BoxedUint::from_u64(3).into_secret())
+            .ct_eq(&minus_one)
+            .declassify()
+    );
+    for n in [7, 65537, u64::MAX - 58] {
+        let m = BoxedMontModulus::new(&BoxedUint::from_u64(n));
+        let (one, minus_one) = m.witness_bounds();
+        assert_eq!(m.demont(&one), BoxedUint::from_u64(1));
+        assert_eq!(m.demont(&minus_one), BoxedUint::from_u64(n - 1));
+        let a = BoxedUint::from_u64(3);
+        for e in [0, 1, 16, 65537] {
+            let exp = BoxedUint::from_u64(e);
+            assert_eq!(
+                m.demont(&m.pow_to_mont(&a, &exp.clone().into_secret())),
+                m.pow_public(&a, PublicExponent(&exp))
+            );
+        }
+    }
+}

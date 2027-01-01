@@ -2,33 +2,7 @@
 use straumr_base::ids::*;
 use straumr_tls::model::TlsCause;
 
-/// Which operation on this host failed while dialing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum SocketOperation {
-    LookupAdmission,
-    LookupWorker,
-    Create,
-    Nonblocking,
-    NoDelay,
-    Keepalive,
-    Register,
-    Wait,
-    TakeError,
-    Connect,
-    PeerAddress,
-    LocalAddress,
-    SelfConnection,
-}
-
-/// An abortive close can fail independently of the original port choice.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SocketFailure {
-    pub operation: SocketOperation,
-    pub kind: std::io::ErrorKind,
-    pub cleanup: Option<std::io::ErrorKind>,
-}
-
+use straumr_host::failure::SocketFailure;
 /// The reportable cause of a failed connection, without foreign text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectFailure {

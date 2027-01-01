@@ -2,6 +2,23 @@ use super::*;
 use crate::opening::client::ClientHandshake;
 
 #[test]
+fn a_missing_tls_worker_says_nothing_about_reaching_the_server() {
+    use straumr_dial::straumr_tls::model::TlsWorkerFailure;
+    for peer in [TlsPeer::Origin, TlsPeer::Proxy] {
+        let tls = TlsError::Worker(TlsWorkerFailure::Lost);
+        let cause = ConnectError::from_tls(peer, tls.clone().into_io());
+        let detail = cause.to_string();
+        let error = DialError::from(cause);
+        assert!(matches!(error, DialError::Connect(_)));
+        assert_eq!(error.tls(), Some((peer, &tls)));
+        assert_eq!(
+            straumr_base::WithCauses(&error).to_string(),
+            format!("the connection failed on this host: {detail}: {tls}")
+        );
+    }
+}
+
+#[test]
 fn connector_rejection_is_specific_to_dial() {
     assert!(matches!(
         connector_origin(&WsUrl::parse("ws://xn--a/").unwrap()),
@@ -89,34 +106,6 @@ fn test_dial_types_are_send_and_sync() {
     send(&Dialer::new().open("", &ClientHandshake::template()));
 }
 
-/// A stream that fails with this in whatever is asked of it.
-struct Fails(io::ErrorKind);
-impl Fails {
-    fn fail<T>(&self) -> Poll<io::Result<T>> {
-        Poll::Ready(Err(io::Error::new(self.0, "gone")))
-    }
-}
-impl AsyncRead for Fails {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        _: &mut Context<'_>,
-        _: &mut [u8],
-    ) -> Poll<io::Result<usize>> {
-        self.fail()
-    }
-}
-impl AsyncWrite for Fails {
-    fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, _: &[u8]) -> Poll<io::Result<usize>> {
-        self.fail()
-    }
-    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.fail()
-    }
-    fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.fail()
-    }
-}
-
 #[test]
 fn a_dialled_stream_that_calls_its_end_a_timeout_is_not_out_of_time() {
     use io::ErrorKind::{BrokenPipe, TimedOut, WouldBlock};
@@ -125,7 +114,7 @@ fn a_dialled_stream_that_calls_its_end_a_timeout_is_not_out_of_time() {
     for kind in [TimedOut, WouldBlock, BrokenPipe] {
         use crate::driver::port::{Input, Polled, Port};
         use crate::driver::{Output, OutputOp, ReadFeedback};
-        let mut io: Box<dyn Duplex> = Box::new(Fails(kind));
+        let mut io: Box<dyn Duplex> = Box::new(Says(Some(kind)));
         let mut port = Polled {
             stream: &mut &mut io,
             cx: &mut cx,
@@ -146,4 +135,100 @@ fn a_dialled_stream_that_calls_its_end_a_timeout_is_not_out_of_time() {
             assert!(!crate::driver::Error::from(error).is_timeout());
         }
     }
+}
+
+pub(super) struct Says(pub(super) Option<io::ErrorKind>);
+impl Says {
+    fn poll<T>(&self) -> Poll<io::Result<T>> {
+        self.0
+            .map_or(Poll::Pending, |kind| Poll::Ready(Err(kind.into())))
+    }
+}
+impl AsyncRead for Says {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        _: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+        self.poll()
+    }
+}
+impl AsyncWrite for Says {
+    fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, _: &[u8]) -> Poll<io::Result<usize>> {
+        self.poll()
+    }
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.poll()
+    }
+    fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.poll()
+    }
+}
+
+#[test]
+fn dialer_debug_hides_override() {
+    let dialer = Dialer::new()
+        .with_address(([192, 0, 2, 7], 29741).into())
+        .with_connector(Arc::new(Direct::default()));
+    let direct = dialer
+        .clone()
+        .with_direct_tls(TlsPolicy::default())
+        .unwrap();
+    assert!(format!("{direct:?}").contains("custom_connector: false"));
+    let text = format!("{dialer:?} {dialer:#?}");
+    assert!(text.contains("custom_connector: true") && text.contains("attempt_delay"));
+    assert!(!text.contains("192.0.2.7") && !text.contains("29741"));
+}
+
+#[test]
+fn upgrade_io_names_the_failed_operation() {
+    let error = UpgradeIo::from_stream(None, std::io::Error::other("peer"));
+    let failure = DialError::Io(crate::transport::IoOperation::Read, error);
+    assert_eq!(failure.to_string(), "reading the WebSocket stream failed");
+}
+
+/// The connector is asked once more when the deadline is over, and what it says then counts.
+#[test]
+fn a_refused_login_is_told_also_when_the_time_is_over() {
+    use straumr_dial::{Connect, ConnectReason, LoginRefusal};
+    struct Refusing(Arc<straumr_test_support::HandClock>);
+    impl Connector for Refusing {
+        fn connect(&self, _: Target) -> Connect<'_> {
+            Box::pin(async move {
+                self.0.advance(Dialer::DEFAULT_TIMEOUT);
+                Err(ConnectError::new(ConnectReason::AuthenticationRejected))
+            })
+        }
+    }
+    let clock = straumr_test_support::HandClock::new();
+    let dialer = Dialer::new()
+        .with_clock(clock.handle())
+        .with_connector(Arc::new(Refusing(clock)));
+    let options = crate::opening::client::ClientHandshake::template();
+    let failure = crate::blocking::dial("ws://a.test/", &options, &dialer).err();
+    let reason = failure.unwrap().reason;
+    assert_eq!(reason.login_refusal(), Some(LoginRefusal::Rejected));
+    assert_eq!(DialError::UpgradeTimeout.login_refusal(), None);
+}
+
+#[test]
+fn upgrade_io_keeps_foreign_payloads_contained() {
+    use straumr_test_support::hostile::Payload;
+    for depth in 0..4 {
+        let error = UpgradeIo::from_stream(None, io::Error::other(Payload::depth(depth)));
+        let source = std::error::Error::source(&error)
+            .unwrap()
+            .downcast_ref::<io::Error>()
+            .unwrap();
+        assert!(source.get_ref().unwrap().is::<Payload>());
+        drop(error);
+    }
+}
+#[test]
+fn settings_dialer() {
+    let d = Dialer::new();
+    let defaults = DialOptions::default();
+    assert_eq!(d.timeout, Timeout::After(Dialer::DEFAULT_TIMEOUT));
+    assert_eq!(d.options.keepalive, defaults.keepalive);
+    assert_eq!(d.options.attempt_delay, defaults.attempt_delay);
 }

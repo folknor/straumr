@@ -29,7 +29,7 @@ use straumr_crypto::ec::{
     X25519PublicKey,
 };
 use straumr_crypto::hash::Sha256;
-use straumr_crypto::mldsa::{ParameterSet, PrivateKey as MlDsaPrivateKey};
+use straumr_crypto::mldsa::{MlDsaPrivateKey, ParameterSet};
 use straumr_crypto::rng::RngCore as _;
 use straumr_crypto::rsa::RsaPrivateKey;
 use straumr_diagnostics::EventRef;

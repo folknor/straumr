@@ -113,7 +113,7 @@ proptest! {
         close in any::<bool>(),
         dated in any::<bool>(),
     ) {
-        let date = HttpDate::at(UnixSecond::new(1_000_000_000));
+        let date = HttpDate::clamped(UnixSecond::new(1_000_000_000));
         let date = dated.then_some(&date);
 
         let Some(status) = straumr_http_core::FinalStatus::new(status) else {
@@ -233,7 +233,7 @@ const HEAD: &[u8] = b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r
 
 fn by_connection(chunked: &[u8], limits: Limits, cuts: &[usize]) -> Result<Decoded, HttpRule> {
     let mut conn = ServerConn::with_limits(limits);
-    conn.set_report_trailers(true);
+    conn.set_trailers(straumr_http_core::h1::Trailers::Report);
     let mut wire = HEAD.to_vec();
     wire.extend_from_slice(chunked);
     let pieces = split(&wire, cuts);
@@ -368,7 +368,7 @@ proptest! {
         small in any::<bool>(),
     ) {
         let limits = if small {
-            Limits::new().with_max_body(straumr_http_core::BodyLimit(32)).try_with_max_trailer_fields(1).unwrap()
+            Limits::new().with_max_body(straumr_http_core::BodyLimit(32)).try_with_max_trailer_fields(straumr_http_core::FieldCount(1)).unwrap()
         } else {
             Limits::new()
         };

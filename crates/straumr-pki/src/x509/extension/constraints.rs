@@ -188,7 +188,7 @@ impl IpSubtree {
 }
 
 fn ones(octet: u8) -> u8 {
-    u8::try_from(octet.count_ones()).expect("an octet has eight bits")
+    octet.count_ones().to_le_bytes()[0]
 }
 
 /// Parsed `nameConstraints` extension (RFC 5280 §4.2.1.10).

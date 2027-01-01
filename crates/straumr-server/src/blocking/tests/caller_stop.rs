@@ -7,22 +7,28 @@ struct Own<'a> {
     output: &'a std::cell::RefCell<Vec<u8>>,
 }
 impl Stream for Own<'_> {
+    fn write_policy(&self) -> crate::blocking::WritePolicy {
+        crate::blocking::WritePolicy::Whole
+    }
+    fn has_left(&self) -> bool {
+        true
+    }
     fn read_within(
         &mut self,
         buf: &mut [u8],
         wait: Duration,
-        _: straumr_base::time::Remaining,
+        _: crate::blocking::Bounds<'_>,
     ) -> io::Result<usize> {
         (self.read)(buf, wait)
     }
-    fn write_within(&mut self, data: &[u8], _: straumr_base::time::Remaining) -> io::Result<usize> {
+    fn write_within(&mut self, data: &[u8], _: crate::blocking::Bounds<'_>) -> io::Result<usize> {
         self.output.borrow_mut().extend_from_slice(data);
         Ok(data.len())
     }
-    fn flush_within(&mut self, _: straumr_base::time::Remaining) -> io::Result<()> {
+    fn flush_within(&mut self, _: crate::blocking::Bounds<'_>) -> io::Result<()> {
         Ok(())
     }
-    fn finish_writing(&mut self, _: straumr_base::time::Remaining) -> io::Result<()> {
+    fn finish_writing(&mut self, _: crate::blocking::Bounds<'_>) -> io::Result<()> {
         (self.finish)()
     }
 }

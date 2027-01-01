@@ -28,7 +28,7 @@ impl Service for std::convert::Infallible {
         match self {}
     }
     fn select(_: &Choice, connector: &ProxyConnector, proxy: &Proxy) -> Decision<Self> {
-        Decision::Tunnel(RouteLogin::select(proxy, connector.provider.clone()))
+        Decision::Tunnel(RouteLogin::select(proxy, connector.config.provider.clone()))
     }
     fn login(&self) -> &Forward {
         match *self {}

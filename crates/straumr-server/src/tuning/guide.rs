@@ -65,7 +65,7 @@ fn guide_server() {
         // In rows with both kinds of defaults.
         head_timeouts: HeadTimeouts { head: _, idle: _ },
         keep_alive: _,
-        route_unknown_expectations: _,
+        unknown_expectations: _,
     } = ExchangeConfig::default();
     let Admission {
         max_connections,
@@ -74,8 +74,6 @@ fn guide_server() {
         handshake_timeout,
         head_grace,
         accept_retry,
-        listener_poll_retry,
-        worker_retry,
         drain_timeout,
     } = a;
     let blocking::Config {
@@ -86,8 +84,11 @@ fn guide_server() {
         worker_idle_timeout,
         collection_limit,
         body_timeout,
-        cancel_on_disconnect: _,
-        disconnect_poll_interval,
+        retries:
+            blocking::HostRetries {
+                listener_poll_retry,
+                worker_retry,
+            },
     } = b;
     let web::Config {
         transport: _,
@@ -117,6 +118,8 @@ fn guide_server() {
         min_length,
         worth_compressing: _,
     } = web::Compression::default();
+    let blocking::Disconnect { poll_interval } = blocking::Disconnect::default();
+    assert_eq!(sync.retries, b.retries);
     let poll_retry = sync.poll_retry;
     assert_eq!(sync.worker_idle_timeout, worker_idle_timeout);
     let session_output = sync.session_output;
@@ -236,9 +239,9 @@ fn guide_server() {
                 &[
                     field!(TransportConfig, read_slice.get()),
                     field!(Admission, accept_retry.get()),
-                    field!(Admission, listener_poll_retry.get()),
-                    field!(Admission, worker_retry.get()),
-                    field!(blocking::Config, disconnect_poll_interval.get()),
+                    field!(blocking::HostRetries, listener_poll_retry.get()),
+                    field!(blocking::HostRetries, worker_retry.get()),
+                    field!(blocking::Disconnect, poll_interval.get()),
                     field!(web::blocking::Server, poll_retry.get()),
                 ],
             ),

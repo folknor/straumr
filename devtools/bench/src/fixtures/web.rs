@@ -163,7 +163,9 @@ impl Authority {
         let name = name(common);
         let public = key.public();
         let extensions = [
-            extension::basic_constraints(straumr_pki::x509::DeclaredRole::Ca { path_len: Some(0) }),
+            extension::basic_constraints(straumr_pki::x509::DeclaredRole::Ca {
+                path_len: Some(straumr_pki::x509::CertificateCount(0)),
+            }),
             extension::key_usage(
                 KeyUsageBits::KEY_CERT_SIGN
                     | KeyUsageBits::CRL_SIGN
@@ -559,7 +561,7 @@ fn encrypted_key(out: &Path, name: &str) -> Result<u64, Failure> {
     let mut rng = drbg(&format!("straumr-bench/pki/keys/{name}"));
     let encrypted = pbes2::encrypt(
         pbes2::Plaintext(&plain),
-        pbes2::Password(PASSWORD.as_bytes()),
+        straumr_crypto::kdf::Password(PASSWORD.as_bytes()),
         &params,
         &mut rng,
     )

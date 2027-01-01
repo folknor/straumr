@@ -82,7 +82,8 @@ impl SettingsProgramFailure {
         match self {
             Self::Worker(why) => why.says(),
             Self::Environment(_) => Says::Here,
-            Self::Spawn(e) | Self::ReadOutput(e) | Self::Wait(e) if exhausted(e) => Says::Host,
+            Self::Spawn(e) if straumr_host::failure::spawn_exhausted(e) => Says::Host,
+            Self::ReadOutput(e) | Self::Wait(e) if exhausted(e) => Says::Host,
             Self::Deadline => Says::Time,
             Self::Spawn(_)
             | Self::MissingOutput
@@ -271,5 +272,22 @@ impl fmt::Display for DesktopRoot {
             Self::ConfigHome => f.write_str("XDG_CONFIG_HOME"),
             Self::Home => f.write_str("HOME"),
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    #[test]
+    fn again_is_a_host_shortage_only_on_spawn() {
+        use SettingsProgramFailure as Program;
+        use std::io::Read;
+        // Obtain the platform's EAGAIN without exhausting processes.
+        let (mut input, _writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        input.set_nonblocking(true).unwrap();
+        let mut again = || input.read(&mut [0]).unwrap_err();
+        assert_eq!(Program::Spawn(again()).says(), Says::Host);
+        assert_eq!(Program::ReadOutput(again()).says(), Says::Source);
+        assert_eq!(Program::Wait(again()).says(), Says::Source);
     }
 }

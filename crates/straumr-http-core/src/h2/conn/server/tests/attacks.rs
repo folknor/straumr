@@ -331,13 +331,16 @@ fn test_attack_stream_exhaustion_is_refused_not_queued() {
 }
 
 #[test]
-fn test_abuse_errors_are_marked() {
-    let e = ConnError::new(ConnErrorKind::Budget(ConnectionBudget::Control(
-        ServerConfig::new().get_control_budget(),
-    )));
-    assert!(e.is_abuse());
+fn control_exhaustion_reports_its_budget() {
+    let budget = ConnectionBudget::Control(ServerConfig::new().get_control_budget());
+    let e = ConnError::new(ConnErrorKind::Budget(budget));
+    assert_eq!(e.budget(), Some(budget));
     assert_eq!(e.code(), ErrorCode::ENHANCE_YOUR_CALM);
-    assert!(!ConnError::new(ConnErrorKind::FlowControl).is_abuse());
+    assert!(
+        ConnError::new(ConnErrorKind::FlowControl)
+            .budget()
+            .is_none()
+    );
 }
 
 /// A client that sends requests and reads no response, which each end their

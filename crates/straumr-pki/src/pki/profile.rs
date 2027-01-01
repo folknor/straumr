@@ -158,7 +158,9 @@ mod tests {
         assert!(!Leaf.permits(EndEntity, signing));
         assert!(!OcspResponder.permits(EndEntity, signing));
         assert!(OcspResponder.permits(EndEntity, missing));
-        let ca = Ca { path_len: Some(0) };
+        let ca = Ca {
+            path_len: Some(crate::x509::CertificateCount(0)),
+        };
         assert!(Intermediate.permits(ca, missing));
         assert!(!Intermediate.permits(ca, digital));
         assert!(!OcspResponder.permits(ca, digital));

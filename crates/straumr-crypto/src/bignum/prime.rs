@@ -155,16 +155,17 @@ pub(crate) fn miller_rabin<R: RngCore>(
     let (d, s) = split_pow2(&n_minus_1);
     let d = d.into_secret();
 
+    // An IFMA context is useful even for a single candidate. Every witness
+    // ladder uses it when available, before the portable squarings.
     let modulus = BoxedMontModulus::new(n);
     // The squarings stay in the Montgomery domain (one CIOS squaring each,
     // against `mul_mod`'s two multiplies), compared with M(n - 1).
-    let n_minus_1_m = modulus.to_mont(&n_minus_1);
+    let (one_m, n_minus_1_m) = modulus.witness_bounds();
     // `d < n`, so the modulus's (public) width bounds the ladder.
     for _ in 0..rounds {
         let a = random_base(&n_minus_1, rng)?;
-        let x = modulus.pow(&a, &d);
-        let mut pass = x.ct_eq(&one) | x.ct_eq(&n_minus_1);
-        let mut x = modulus.to_mont(&x);
+        let mut x = modulus.pow_to_mont(&a, &d);
+        let mut pass = x.ct_eq(&one_m) | x.ct_eq(&n_minus_1_m);
         for j in 1..MR_FIXED_SQUARINGS {
             x = modulus.mont_sqr(&x);
             pass |= j.ct_lt(&s) & x.ct_eq(&n_minus_1_m);

@@ -16,7 +16,9 @@ impl Search {
 
     /// Accounts for one read of `n` bytes after the deadline.
     pub(super) fn searched(&mut self, n: usize) {
-        self.left = self.left.saturating_sub(n.max(SEARCH_READ));
+        self.left = self
+            .left
+            .saturating_sub(n.max(crate::engine::ConnectionOptions::MIN_CLOSE_SEARCH_READ));
     }
 
     /// The maximum size of the next read.
@@ -40,7 +42,7 @@ impl Session {
         }));
     }
 
-    pub(super) fn give_up(&mut self, now: Duration, why: GiveUp, error: Error) {
+    pub(super) fn give_up(&mut self, now: Moment, why: GiveUp, error: Error) {
         self.phase.conn.at(now);
         let error = match self.phase.conn.write_failure() {
             Some(lost) => {
@@ -57,7 +59,7 @@ impl Session {
     /// attempt. A budget skip never spends the search allowance.
     pub fn read<const B: bool>(
         &mut self,
-        now: Duration,
+        now: Moment,
         turn: &mut Attempts<B>,
         plan: ReadPlan,
         result: ReadFeedback,
@@ -137,7 +139,7 @@ impl Session {
     }
 
     /// A read found that nothing had come by `now`.
-    pub(super) fn silent(&mut self, now: Duration) {
+    pub(super) fn silent(&mut self, now: Moment) {
         if !matches!(self.phase.delivery, Delivery::Ended(_))
             && !self.phase.conn.watch(now)
             && let Err(e) = self.phase.conn.on_time(now)
@@ -151,7 +153,7 @@ impl Session {
     /// write itself timed out it does both together.
     pub(super) fn input<const B: bool>(
         &self,
-        now: Duration,
+        now: Moment,
         late: bool,
         turn: &mut Attempts<B>,
     ) -> Request {
@@ -199,7 +201,7 @@ impl Session {
     /// Advance an owned receive until completion or one I/O request.
     pub fn message<const B: bool>(
         &mut self,
-        now: Duration,
+        now: Moment,
         turn: &mut Attempts<B>,
     ) -> Suspension<crate::engine::Message> {
         self.receive(
@@ -213,7 +215,7 @@ impl Session {
     /// As [`Self::message`], reusing caller storage for data.
     pub fn receive_into<const B: bool>(
         &mut self,
-        now: Duration,
+        now: Moment,
         turn: &mut Attempts<B>,
         into: &mut Vec<u8>,
     ) -> Suspension<crate::engine::Received> {
@@ -227,7 +229,7 @@ impl Session {
 
     pub(super) fn receive<const B: bool, T>(
         &mut self,
-        now: Duration,
+        now: Moment,
         turn: &mut Attempts<B>,
         mut poll: impl FnMut(&mut Connection) -> Result<Polled<T>, WsError>,
         wrap_close: impl FnOnce(Option<OwnedCloseFrame>) -> T,
@@ -297,7 +299,7 @@ impl Session {
 
     pub(super) fn deliver<const B: bool>(
         &mut self,
-        now: Duration,
+        now: Moment,
         turn: &mut Attempts<B>,
     ) -> Suspension<Option<OwnedCloseFrame>> {
         if let Delivery::Ended(error) = &mut self.phase.delivery {

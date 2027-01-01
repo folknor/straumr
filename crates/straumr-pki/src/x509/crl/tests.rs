@@ -213,7 +213,7 @@ fn signing_includes_the_issuer_key_identifier() {
         for _ in 0..5 {
             fields.read_element().unwrap();
         }
-        let extensions = Extensions::read_last_field(ExtensionsField::Crl, fields, 0).unwrap();
+        let extensions = Extensions::read_last_field::<0>(ExtensionsField::Crl, fields).unwrap();
         let mut aki = extensions
             .iter()
             .filter(|e| e.id == oid::AUTHORITY_KEY_IDENTIFIER);
@@ -354,15 +354,23 @@ fn a_policy_refuses_before_the_signature_is_checked() {
     for (policy, refusal) in [
         (
             SignaturePolicy::empty().permit(AlgorithmId::EcdsaP384Sha384),
-            Error::DisallowedAlgorithm,
+            crate::x509::Unverified::DisallowedAlgorithm,
         ),
-        (modern.with_min_rsa_bits(4096), Error::DisallowedKey),
+        (
+            modern.with_min_rsa_bits(4096),
+            crate::x509::Unverified::DisallowedKey,
+        ),
     ] {
         for key in &keys {
-            assert_eq!(
-                crl.verify_signature_with_policy(key, &policy),
-                Err(crate::x509::Unverified::Unchecked(refusal))
-            );
+            let error = crl.verify_signature_with_policy(key, &policy).unwrap_err();
+            assert_eq!(error, refusal);
+            let source = core::error::Error::source(&error).unwrap();
+            let expected = if refusal == crate::x509::Unverified::DisallowedAlgorithm {
+                Error::DisallowedAlgorithm
+            } else {
+                Error::DisallowedKey
+            };
+            assert_eq!(source.downcast_ref::<Error>(), Some(&expected));
         }
     }
 }
@@ -412,34 +420,35 @@ fn rejects_inner_outer_algid_mismatch() {
     let signer = CertSigner::Rsa(&key);
     let dn = issuer_dn();
 
-    // Build a TBS with inner = ECDSA-SHA256 (any non-RSA algid will do).
-    // We can't actually *sign* with ECDSA-SHA256 using an RSA key, so we
-    // sign with the matching RSA algid for the wire encoding and then
-    // splice the outer to a different OID.
-    let inner_algid = algorithm_identifier(
-        algorithm_oid::SHA256_WITH_RSA,
-        straumr_crypto::der::Parameters::Null,
-    );
-    let tbs = encode_tbs_cert_list(
+    let (mut tbs, algorithm) = encode_tbs_cert_list(
         crate::x509::NameRef::from_der(&dn.to_der()).unwrap(),
         &Time::utc(2026, 1, 1, 0, 0, 0),
         None,
         &[],
         &[],
-        &inner_algid,
+        signer.algorithm(),
     )
-    .unwrap();
-    let sig = signer.sign_with_rng(&tbs, &mut signing_rng()).unwrap();
-    // Outer = sha1WithRSAEncryption (different OID than inner).
-    let outer_algid = algorithm_identifier(
+    .unwrap()
+    .parts();
+    let correct = algorithm.algorithm_identifier();
+    let wrong = algorithm_identifier(
         algorithm_oid::SHA1_WITH_RSA,
         straumr_crypto::der::Parameters::Null,
     );
-    let der = encode_sequence(&[tbs, outer_algid, encode_bit_string(&sig)].concat());
-    assert_eq!(
-        CertificateRevocationList::from_der(der),
-        Err(CrlError::AlgorithmMismatch)
-    );
+    let start = tbs
+        .windows(correct.len())
+        .position(|w| w == correct)
+        .unwrap();
+    for outer in [wrong.clone(), correct.clone()] {
+        let sig = signer.sign_with_rng(&tbs, &mut signing_rng()).unwrap();
+        let der = encode_sequence(&[tbs.clone(), outer, encode_bit_string(&sig)].concat());
+        assert_eq!(
+            CertificateRevocationList::from_der(der),
+            Err(CrlError::AlgorithmMismatch)
+        );
+        // Also sign a wrong inner identifier with the correct outer one.
+        tbs[start..start + correct.len()].copy_from_slice(&wrong);
+    }
 }
 
 /// The builder cannot make the CRL the parser refuses: a serial listed

@@ -27,7 +27,7 @@ Of ML-KEM-1024 the operation records match
 ad33b3d9504491767f1aa76382464f3b3fa2359e.
 See LICENSES/ML-KEM-NIST.txt for the NIST notice.
 
-SHA-512 with the AArch64 instructions, src/hash/sha512_arm.rs, is a port to Rust
+SHA-512 with the AArch64 instructions, src/hash/sha512/arm_sha512.rs, is a port to Rust
 of crypto/sha512-neon.c in PuTTY, https://git.tartarus.org/simon/putty.git
 commit fca13a17b160da3b5069df3ceab19d4448c4f389, written by Simon Tatham.
 PuTTY is copyright 1997-2021 Simon Tatham. MIT, see LICENSES/PuTTY-MIT, which
@@ -35,7 +35,7 @@ also names the holders of portions of PuTTY.
 Changed: two rounds return the rotated state, the later rounds are a loop over
 the constants, the state is loaded and stored once for all blocks of a call, loads
 and stores take fixed-size arrays, and a token proves the CPU feature. The model
-of the instructions for tests, in src/hash/sha512_arm/, is ours. The port
+of the instructions for tests, in src/hash/sha512/arm_sha512/, is ours. The port
 replaces the function that came with purecrypto.
 
 Wycheproof vectors from https://github.com/C2SP/wycheproof
@@ -81,7 +81,7 @@ checkout. sample.bin selects short examples from both for the CPU level tests.
 Only SHA-256 digests of RFC 9881 Appendix C key encodings are included
 (https://www.rfc-editor.org/rfc/rfc9881.html, IETF Trust, 2025).
 
-src/cipher/poly1305/{imp,radix26,limbs26}.rs via purecrypto above.
+src/cipher/poly1305/{radix44,radix26,limbs26}.rs via purecrypto above.
 The limb layouts, product order and carry chains follow poly1305-donna-64.h
 and poly1305-donna-32.h. The Rust code uses arrays, native wide products
 and interleaved evaluation on 64-bit targets.

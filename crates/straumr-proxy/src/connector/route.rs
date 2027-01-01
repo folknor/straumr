@@ -31,7 +31,7 @@ impl ProxyConnector {
         means: &Means,
     ) -> Result<Reached<F>> {
         let peer = (&*target.host(), target.port());
-        let network = self.network.as_ref();
+        let network = self.config.network.as_ref();
         let stream = attempt.dial(network, DialTarget::Origin, peer, means);
         Ok(Reached::Target(Unclaimed::new(Inner::Plain(stream.await?))))
     }
@@ -73,17 +73,6 @@ impl ProxyConnector {
         } else {
             None
         };
-        let nonces = match (&permit, &key) {
-            (Some(permit), _) => permit.nonces(),
-            (None, None) => Arc::default(),
-            // An independent identity can proceed even at capacity. A
-            // password fallback must still acquire its turn before writing.
-            (None, Some(key)) => match self.memory.logins.nonces(key) {
-                Ok(history) => history,
-                Err(H::LoginCapacity) => Arc::default(),
-                Err(error) => return Err(error.into()),
-            },
-        };
         loop {
             // Before the request is made: that can use up a Digest nonce count.
             attempt.start(RouteStep::Login)?;
@@ -93,13 +82,24 @@ impl ProxyConnector {
                 permit = Some(admit().await?);
                 attempt.start(RouteStep::Login)?;
             }
+            let nonces = match (&permit, &key) {
+                (Some(permit), _) => permit.nonces(),
+                (None, None) => Arc::default(),
+                // An independent identity can proceed even at capacity. A
+                // password fallback must still acquire its turn before writing.
+                (None, Some(key)) => match self.config.memory.logins.nonces(key) {
+                    Ok(history) => history,
+                    Err(H::LoginCapacity) => Arc::default(),
+                    Err(error) => return Err(error.into()),
+                },
+            };
             let mut handshake = Handshake::selected(
                 proxy,
                 &destinations.current,
-                self.limits,
+                self.config.limits,
                 login.clone(),
-                Arc::clone(&self.entropy),
-                Arc::clone(&nonces),
+                Arc::clone(&self.config.entropy),
+                nonces,
             )?;
             let result = loop {
                 let mut tunnel = self.reach(means, seen).await?;
@@ -120,14 +120,19 @@ impl ProxyConnector {
     async fn reach(&self, means: &Means, seen: &AttemptProgress) -> Result<Unclaimed<Inner>> {
         let proxy = &seen.proxy;
         let host = proxy.host();
-        let offer: &[&[u8]] = &[straumr_dial::HttpProtocol::Http1.alpn()];
+        let offer = &[straumr_dial::HttpProtocol::Http1];
         // Built before the proxy is dialled, so a TLS setting that cannot be
         // used (roots that fail to load, a failing factory) reaches nobody
         // and is final.
         let attempt = Arc::clone(&seen.attempt);
         let session = if proxy.scheme().secure() {
             attempt.start(RouteStep::ProxyTls)?;
-            let session = self.proxy_tls.client(&host, offer).await;
+            let target = self
+                .config
+                .proxy_tls
+                .target(&host, offer)
+                .map_err(|e| Error::ProxyTlsSetup(e.into()))?;
+            let session = self.config.proxy_tls.client(target).await;
             Some(session.map_err(|e| Error::ProxyTlsSetup(e.into()))?)
         } else {
             None
@@ -137,7 +142,7 @@ impl ProxyConnector {
         // with the login, and what one found out counts for the next.
         let wait = seen.down.before(proxy, seen.reader.share);
         attempt.dialling(wait);
-        let (network, peer) = (self.network.as_ref(), (&*host, proxy.port()));
+        let (network, peer) = (self.config.network.as_ref(), (&*host, proxy.port()));
         let socket = attempt
             .dial(network, DialTarget::Proxy, peer, means)
             .await?;

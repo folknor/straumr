@@ -7,7 +7,7 @@ use crate::tuning::AHEAD_FACTOR;
 #[derive(Clone, Copy)]
 pub(super) struct Claim {
     pub(super) ahead: usize,
-    pub(super) last: bool,
+    pub(super) last: crate::engine::frame::Finality,
     pub(super) floor: usize,
     /// Capacity worth keeping for repeated delivery into caller buffers.
     pub(super) reuse: usize,
@@ -23,12 +23,11 @@ pub(super) struct Claim {
 /// While replacing a buffer at most half the budget, the two allocations
 /// together cost at most 1.5 budgets. A larger buffer inherited from a
 /// previous delivery or an exact fallback need not meet that peak bound.
-pub(super) fn room(capacity: usize, wanted: usize, max_message: u64, claim: Claim) -> usize {
-    let budget = usize::try_from(max_message).unwrap_or(usize::MAX);
+pub(super) fn room(capacity: usize, wanted: usize, budget: usize, claim: Claim) -> usize {
     let claimed = wanted.saturating_add(claim.ahead);
     let ahead = wanted.saturating_mul(AHEAD_FACTOR).max(claim.floor);
     let doubled = capacity.saturating_mul(2);
-    if claim.last {
+    if claim.last == crate::engine::frame::Finality::Last {
         let end = if claimed <= ahead {
             claimed
         } else {
@@ -50,7 +49,6 @@ pub(super) fn room(capacity: usize, wanted: usize, max_message: u64, claim: Clai
 
 /// Permission for a payload whose frame was held against the message budget when its header came
 /// and again at this poll.
-pub(super) fn payload(used: usize, more: usize, max_message: u64) -> Allowance {
-    let budget = usize::try_from(max_message).unwrap_or(usize::MAX);
+pub(super) fn payload(used: usize, more: usize, budget: usize) -> Allowance {
     Allowance::within(used, more, budget).expect("the header was within the message budget")
 }

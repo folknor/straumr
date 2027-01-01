@@ -93,19 +93,22 @@ struct Pipe {
     /// The peer of a TLS stream over the one that has this. Its records are the data of the peer
     /// here.
     above: Option<Connection>,
-    /// A write takes nothing, and does not say why.
-    void: bool,
     /// The error of a read that finds nothing panics as it is dropped.
     brittle: bool,
     /// How often a read and a write found nothing to do and could have waited.
     waited: [usize; 2],
 }
 
-/// The directions of a script. Writes and flushes are one.
-const READ: usize = 0;
-const WRITE: usize = 1;
-#[cfg(any(feature = "tokio", feature = "futures-io"))]
-const CLOSE: usize = 2;
+/// A script describes calls. Standing conditions such as the remaining room,
+/// a slow flush or the peer reaching EOF must survive an arbitrary number of
+/// retries and can coincide with any cue.
+#[derive(Clone, Copy)]
+enum Direction {
+    Read,
+    Write,
+    #[cfg(any(feature = "tokio", feature = "futures-io"))]
+    Close,
+}
 
 /// What becomes of a call.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -193,7 +196,6 @@ impl Pipe {
             script: Default::default(),
             interrupted: [0; 3],
             above: None,
-            void: false,
             brittle: false,
             waited: [0; 2],
         }
@@ -214,11 +216,12 @@ impl Pipe {
             self.waited[way] += 1;
         }
     }
-    fn cues<const N: usize>(&mut self, way: usize, runs: [(usize, Cue); N]) {
-        self.script[way] = runs.into();
+    fn cues<const N: usize>(&mut self, way: Direction, runs: [(usize, Cue); N]) {
+        self.script[way as usize] = runs.into();
     }
     /// What the script has for this call.
-    fn cue(&mut self, way: usize) -> io::Result<()> {
+    fn cue(&mut self, way: Direction) -> io::Result<()> {
+        let way = way as usize;
         let Some((left, cue)) = self.script[way].front_mut() else {
             return Ok(());
         };
@@ -276,7 +279,7 @@ impl Pipe {
 
 impl Read for Pipe {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        self.cue(READ)?;
+        self.cue(Direction::Read)?;
         if self.excess {
             return Ok(out.len() + 1);
         }
@@ -315,12 +318,9 @@ impl Read for Pipe {
 }
 impl Write for Pipe {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        self.cue(WRITE)?;
+        self.cue(Direction::Write)?;
         if self.excess {
             return Ok(usize::MAX);
-        }
-        if self.void {
-            return Ok(0);
         }
         if self.room == 0 {
             self.wait(1);
@@ -338,7 +338,7 @@ impl Write for Pipe {
     )]
     fn flush(&mut self) -> io::Result<()> {
         self.give_way();
-        self.cue(WRITE)?;
+        self.cue(Direction::Write)?;
         if let Some(kind) = self.flushes.pop_front() {
             return Err(self.refusal(kind));
         }
@@ -688,8 +688,8 @@ fn ends_unsigned(handshake: Handshake, blocks: bool) {
             let told = failed.then_some(AlertDescription::InternalError);
             assert_eq!(pipe.alert, told, "{what}");
             if !at_server || !failed {
-                let last = if failed { REFUSAL } else { 0 };
-                assert_eq!(ROOM - pipe.room, hello + last, "{what}");
+                let sent = if failed { hello + REFUSAL } else { 0 };
+                assert_eq!(ROOM - pipe.room, sent, "{what}");
             }
         }
     }

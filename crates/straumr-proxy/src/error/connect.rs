@@ -31,6 +31,8 @@ pub struct FailedRoute {
 /// The operation that stopped the connector. Only a tried route carries a route identity.
 #[non_exhaustive]
 pub enum ConnectFailure {
+    /// The default driver clock was unavailable before route selection.
+    Clock(straumr_dial::ClockError),
     Lookup(LookupError),
     LookupTimeout(TimeLimit),
     BeforeNextRoute(TimeLimit),
@@ -55,7 +57,7 @@ impl ConnectFailure {
             Self::Lookup(_) | Self::LookupTimeout(_) | Self::BeforeNextRoute(_) => {
                 Some(ConnectStep::Routes)
             }
-            Self::EmptyPlan => None,
+            Self::Clock(_) | Self::EmptyPlan => None,
             Self::ProxyTlsSetup(_) => Some(ConnectStep::Route(crate::error::RouteStep::ProxyTls)),
             Self::OriginTlsSetup(_)
             | Self::OriginSetupTimeout(_)
@@ -81,8 +83,11 @@ impl ConnectFailure {
             | Self::BeforeNextRoute(_)
             | Self::OriginTimeout { .. }
             | Self::OriginSetupTimeout(_) => io::ErrorKind::TimedOut,
-            Self::ProxyTlsSetup(_) | Self::OriginTlsSetup(_) => io::ErrorKind::InvalidInput,
-            Self::EmptyPlan | Self::OriginTls { .. } => io::ErrorKind::Other,
+            Self::Clock(_) | Self::ProxyTlsSetup(_) | Self::OriginTlsSetup(_) => {
+                io::ErrorKind::InvalidInput
+            }
+            Self::OriginTls { source, .. } => super::tls_io_kind(source),
+            Self::EmptyPlan => io::ErrorKind::Other,
         }
     }
 }
@@ -108,6 +113,7 @@ impl fmt::Debug for ConnectFailure {
             Self::BeforeNextRoute(limit) => f.debug_tuple("BeforeNextRoute").field(limit).finish(),
             Self::OriginTlsSetup(e) => f.debug_tuple("OriginTlsSetup").field(e).finish(),
             Self::ProxyTlsSetup(e) => f.debug_tuple("ProxyTlsSetup").field(e).finish(),
+            Self::Clock(e) => f.debug_tuple("Clock").field(e).finish(),
             Self::EmptyPlan => f.write_str("EmptyPlan"),
         }
     }
@@ -118,6 +124,7 @@ impl fmt::Display for ConnectFailure {
             Self::Lookup(_) => "proxy route lookup failed",
             Self::LookupTimeout(_) => "the time ran out looking up proxy routes",
             Self::BeforeNextRoute(_) => "the time ran out before the next route could be tried",
+            Self::Clock(_) => "cannot start the proxy connector",
             Self::EmptyPlan => "proxy connector bug: empty plan",
             Self::ProxyTlsSetup(_) => "the TLS settings for the proxy cannot be used",
             Self::OriginTlsSetup(_) => "the TLS settings for the origin cannot be used",
@@ -138,6 +145,7 @@ where
     straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            Self::Clock(e) => Some(e),
             Self::Lookup(e) => Some(e),
             Self::Route(f) => Some(&f.error),
             Self::OriginTls { source, .. } => Some(source),

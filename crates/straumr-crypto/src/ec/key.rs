@@ -8,7 +8,7 @@ use super::curves::{CurveId, PointOn, SecretOn, SignatureOn, on_curve};
 use super::ecdsa;
 use super::values::{Affine, Sec1Point, SecretScalar, Signature};
 use crate::hash::Digest;
-use crate::rng::{CryptoRng, RngError};
+use crate::rng::{CryptoRng, DrawError, ReseedRequired};
 use crate::secret::SecretBytes;
 use alloc::vec::Vec;
 
@@ -148,8 +148,8 @@ impl EcdsaPrivateKey {
     /// cryptographically secure CSPRNG (see [`CryptoRng`]).
     ///
     /// Returns the entropy source's error on failure.
-    /// Returns [`RngError::RetryLimitExceeded`] if all allowed draws are rejected.
-    pub fn try_generate<R: CryptoRng>(curve: CurveId, rng: &mut R) -> Result<Self, RngError> {
+    /// Returns [`DrawError::Exhausted`] if all allowed draws are rejected.
+    pub fn try_generate<R: CryptoRng>(curve: CurveId, rng: &mut R) -> Result<Self, DrawError> {
         Ok(Self(
             on_curve!(make curve => SecretOn, SecretScalar::try_generate(rng)?),
         ))
@@ -175,12 +175,12 @@ impl EcdsaPrivateKey {
     }
 
     /// Sign with the digest selected by this curve.
-    pub fn sign_natural(&self, msg: &[u8]) -> Result<EcdsaSignature, RngError> {
+    pub fn sign_natural(&self, msg: &[u8]) -> Result<EcdsaSignature, ReseedRequired> {
         crate::with_digest!(self.curve().natural_hash(), D => self.sign::<D>(msg))
     }
 
     /// Signs `msg`, hashing with `D` and deriving the nonce per RFC 6979.
-    pub fn sign<D: Digest>(&self, msg: &[u8]) -> Result<EcdsaSignature, RngError> {
+    pub fn sign<D: Digest>(&self, msg: &[u8]) -> Result<EcdsaSignature, ReseedRequired> {
         self.sign_prehash::<D>(&Prehash::<D>::digest(msg))
     }
 
@@ -207,10 +207,10 @@ impl EcdsaPrivateKey {
     pub fn sign_prehash<D: Digest>(
         &self,
         prehash: &Prehash<D>,
-    ) -> Result<EcdsaSignature, RngError> {
+    ) -> Result<EcdsaSignature, ReseedRequired> {
         self.sign_digest_bytes::<D>(prehash.0.as_ref())
     }
-    fn sign_digest_bytes<D: Digest>(&self, bytes: &[u8]) -> Result<EcdsaSignature, RngError> {
+    fn sign_digest_bytes<D: Digest>(&self, bytes: &[u8]) -> Result<EcdsaSignature, ReseedRequired> {
         // No check, unlike for RSA, and no added randomness, unlike for ML-DSA: a decision,
         // which `docs/security.md` states among the trade-offs. Randomness would be a
         // policy that the caller names, never a consequence of there being a source: the

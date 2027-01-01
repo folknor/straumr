@@ -51,7 +51,9 @@ fn an_unreadable_stapled_crl_is_refused() {
         let own = Identity::new(vec![s.leaf.clone()], s.key.clone()).unwrap();
         assert_eq!(
             ServerIdentity::new(own).stapled_crl(der.clone()).err(),
-            Some(crate::tls::ConfigError::StapledCrl(cause.clone()))
+            Some(crate::tls::StapleError::Crl(
+                straumr_pki::ConfigError::StapledCrl(cause.clone())
+            ))
         );
         let mut store = store_of(s.crl(9));
         let limits = CrlLimits {
@@ -145,7 +147,9 @@ fn an_unreadable_stapled_crl_is_refused() {
         let own = Identity::new(vec![s.leaf.clone()], s.key.clone()).unwrap();
         assert_eq!(
             ServerIdentity::new(own).stapled_crl(crl).err(),
-            Some(crate::tls::ConfigError::StapledCrl(refusal))
+            Some(crate::tls::StapleError::Crl(
+                straumr_pki::ConfigError::StapledCrl(refusal)
+            ))
         );
     }
 
@@ -272,7 +276,7 @@ fn a_crl_is_stapled_on_request_only() {
 #[test]
 fn staples_are_checked_before_there_is_a_client() {
     use crate::tls::ConfigError;
-    use crate::tls::config::staples::check_staples;
+    use crate::tls::identity::staples::check_staples;
     let der = vec![0u8; 65535];
     let fits = |ocsp: Option<usize>, crl: Option<usize>| {
         check_staples(ocsp.map(|n| &der[..n]), crl.map(|n| &der[..n])).is_ok()
@@ -293,7 +297,13 @@ fn staples_are_checked_before_there_is_a_client() {
     };
     let own = || ServerIdentity::new(Identity::new(vec![s.leaf.clone()], s.key.clone()).unwrap());
     // Its size comes first: this is no CRL either.
-    assert_eq!(own().stapled_crl(der.clone()).err(), large(65539));
+    assert_eq!(
+        own().stapled_crl(der.clone()).err(),
+        Some(crate::tls::StapleError::ExtensionsTooLarge {
+            size: 65539,
+            maximum: 65535
+        })
+    );
     let ocsp = |max| {
         let own = own().with_ocsp_size(der.len());
         server(max).identity(own).build()
@@ -323,7 +333,12 @@ fn staples_are_checked_before_there_is_a_client() {
     assert_eq!(both(tls12, 65527), Some(ConfigError::CrlWithoutTls13));
     // One that vouches for nobody.
     let undated = own().stapled_crl(s.undated_crl(9)).err();
-    assert_eq!(undated, Some(ConfigError::StapledCrlUndated));
+    assert_eq!(
+        undated,
+        Some(crate::tls::StapleError::Crl(
+            straumr_pki::ConfigError::StapledCrlUndated
+        ))
+    );
 
     let asking = |max| {
         let client = verifying_client(tls12, max, s.ca.roots());

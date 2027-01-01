@@ -71,6 +71,13 @@ impl Default for Pbes2Params {
     }
 }
 
+/// Ciphers a reader accepts. GCM is always available.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum CipherPolicy {
+    GcmOnly,
+    GcmAndCbc,
+}
+
 /// PBKDF2 parameter limits and the cipher policy for reading envelopes.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct Pbes2Limits {
@@ -84,7 +91,7 @@ pub struct Pbes2Limits {
     pub(super) max_iterations: u32,
     /// Whether unauthenticated `aes256-CBC-PAD` envelopes are opened (see
     /// the module docs on padding oracles).
-    pub(super) allow_cbc: bool,
+    pub(super) ciphers: CipherPolicy,
 }
 
 impl Pbes2Limits {
@@ -100,7 +107,7 @@ impl Pbes2Limits {
         min_salt_len: 8,
         min_iterations: 1_000,
         max_iterations: 10_000_000,
-        allow_cbc: true,
+        ciphers: CipherPolicy::GcmAndCbc,
     };
 
     /// Writer profile. Both supported ciphers may be selected explicitly.
@@ -113,10 +120,10 @@ impl Pbes2Limits {
     /// and salt minima above the absolute cap are configuration errors.
     pub const fn new(
         min_salt_len: usize,
-        min_iterations: u32,
-        max_iterations: u32,
-        allow_cbc: bool,
+        iterations: core::ops::RangeInclusive<u32>,
+        ciphers: CipherPolicy,
     ) -> Result<Self, InvalidLimits> {
+        let (min_iterations, max_iterations) = (*iterations.start(), *iterations.end());
         if min_salt_len == 0
             || min_salt_len > Pbes2Params::MAX_SALT_LEN
             || min_iterations == 0
@@ -128,7 +135,7 @@ impl Pbes2Limits {
             min_salt_len,
             min_iterations,
             max_iterations,
-            allow_cbc,
+            ciphers,
         })
     }
     /// Minimum salt length in bytes.
@@ -145,12 +152,12 @@ impl Pbes2Limits {
     }
     /// Whether unauthenticated CBC envelopes are accepted.
     pub const fn allow_cbc(self) -> bool {
-        self.allow_cbc
+        matches!(self.ciphers, CipherPolicy::GcmAndCbc)
     }
     /// Restrict this reader to authenticated envelopes when decrypting.
     pub const fn gcm_only(self) -> Self {
         Self {
-            allow_cbc: false,
+            ciphers: CipherPolicy::GcmOnly,
             ..self
         }
     }

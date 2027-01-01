@@ -292,8 +292,18 @@ impl Requested {
             self.profile.admit(PolicySetting::Issuers)?;
         }
         // A public profile may have narrowed its chain signatures further.
-        straumr_pki::ChainRules::new(self.signatures.clone(), self.issuers.clone())
-            .map_err(ConfigError::from)
+        straumr_pki::ChainRules::new(self.signatures.clone(), self.issuers.clone()).map_err(
+            |error| {
+                // ChainRules only checks issuers. PKI shares this error with the
+                // CRL reader, which is never called in this operation.
+                use straumr_pki::ConfigError as Pki;
+                match error {
+                    Pki::IssuerConflict | Pki::StapledCrl(_) | Pki::StapledCrlUndated => {
+                        ConfigError::NotInProfile(PolicySetting::Issuers)
+                    }
+                }
+            },
+        )
     }
 
     /// The chosen shares are held against what the groups that are left share by default,
@@ -433,7 +443,7 @@ pub(crate) struct Resolved<P> {
 /// ```
 /// use straumr_tls::tls::{ClientPolicy, NamedGroup, ProtocolVersion};
 /// let offer = ClientPolicy::public().hybrid_only().offer().unwrap();
-/// assert_eq!(offer.groups, [NamedGroup::X25519MlKem768, NamedGroup::Secp384r1MlKem1024]);
+/// assert_eq!(offer.groups(), [NamedGroup::X25519MlKem768, NamedGroup::Secp384r1MlKem1024]);
 /// // TLS 1.2 has no such group.
 /// assert_eq!(offer.versions(), [ProtocolVersion::TLSv1_3]);
 /// ```
@@ -793,7 +803,7 @@ mod widened {
 pub struct Offer {
     pub(crate) versions: Versions,
     /// `supported_groups`.
-    pub groups: Vec<NamedGroup>,
+    pub(crate) groups: super::plan::Groups,
     /// The groups that `key_share` has a key for. Without TLS 1.3 there is no such
     /// extension.
     pub first_shares: Vec<NamedGroup>,
@@ -806,6 +816,11 @@ pub struct Offer {
     pub(crate) advice: super::plan::Advice,
 }
 impl Offer {
+    /// The supported groups in wire order, across all offered versions.
+    pub fn groups(&self) -> &[NamedGroup] {
+        self.groups.offered()
+    }
+
     /// Protocol versions, best first.
     pub fn versions(&self) -> &[ProtocolVersion] {
         self.versions.each()

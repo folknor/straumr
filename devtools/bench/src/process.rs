@@ -2,10 +2,11 @@
 use crate::common::{Failure, Outcome};
 use std::{
     io::{self, BufRead as _, BufReader, Read as _},
-    process::{Child, Command, ExitStatus},
+    process::Command,
     sync::mpsc::{self, Receiver},
     time::{Duration, Instant},
 };
+use straumr_test_support::child::Running;
 
 #[path = "generated/roles.rs"]
 mod roles;
@@ -62,7 +63,7 @@ impl Step {
     }
 }
 
-pub struct Process(Child);
+pub struct Process(Running);
 
 pub trait SpawnPeer {
     fn spawn_peer(&mut self) -> io::Result<Process>;
@@ -84,18 +85,18 @@ impl SpawnPeer for Command {
             crate::plan::validate(role, &args, &mut crate::common::Report::default())
                 .map_err(invalid)?;
         }
-        self.env_remove("BROKKR_MARKER_FIFO").spawn().map(Process)
+        Running::spawn(self.env_remove("BROKKR_MARKER_FIFO")).map(Process)
     }
 }
 
 impl std::ops::Deref for Process {
-    type Target = Child;
-    fn deref(&self) -> &Child {
+    type Target = Running;
+    fn deref(&self) -> &Running {
         &self.0
     }
 }
 impl std::ops::DerefMut for Process {
-    fn deref_mut(&mut self) -> &mut Child {
+    fn deref_mut(&mut self) -> &mut Running {
         &mut self.0
     }
 }
@@ -103,27 +104,13 @@ impl std::ops::DerefMut for Process {
 impl Process {
     pub fn finish(mut self) -> Outcome {
         drop(self.stdin.take());
-        let status = self.wait_until(crate::process::Step::Drain.limit())?;
+        let status = self
+            .wait(crate::process::Step::Drain.limit())
+            .map_err(|e| format!("waiting for peer {}: {e}", self.label()))?;
         if status.success() {
             Ok(())
         } else {
-            Err(format!("peer {} ended with {status}", self.id()))
-        }
-    }
-
-    fn wait_until(&mut self, limit: Duration) -> Result<ExitStatus, Failure> {
-        let start = Instant::now();
-        loop {
-            if let Some(status) = self
-                .try_wait()
-                .map_err(|e| format!("waiting for peer {}: {e}", self.id()))?
-            {
-                return Ok(status);
-            }
-            if start.elapsed() >= limit {
-                return Err(format!("peer {} did not exit within {limit:?}", self.id()));
-            }
-            std::thread::sleep(Duration::from_millis(1));
+            Err(format!("peer {} ended with {status}", self.label()))
         }
     }
 
@@ -133,7 +120,7 @@ impl Process {
     ) -> Result<Lines, Failure> {
         let stdout = self.stdout.take().ok_or("missing peer output pipe")?;
         let (tx, rx) = mpsc::sync_channel(16);
-        let pid = self.id();
+        let pid = self.label();
         std::thread::Builder::new()
             .name("peer-lines".into())
             .spawn(move || {
@@ -153,23 +140,8 @@ impl Process {
                     }
                 }
             })
-            .map_err(|e| format!("starting peer {pid} reader: {e}"))?;
+            .map_err(|e| format!("starting peer {} reader: {e}", self.label()))?;
         Ok(Lines(rx))
-    }
-}
-
-impl Drop for Process {
-    fn drop(&mut self) {
-        if matches!(self.try_wait(), Ok(Some(_))) {
-            return;
-        }
-        let killed = self.kill();
-        if let Err(error) = self.0.wait() {
-            eprintln!(
-                "error: reaping peer {}: {error} (kill: {killed:?})",
-                self.id()
-            );
-        }
     }
 }
 
@@ -275,7 +247,7 @@ fn peer_exit_status_and_abandonment() {
     );
     assert!(child.finish().unwrap_err().contains('7'));
     let mut stalled = start("read line");
-    assert!(stalled.wait_until(Duration::ZERO).is_err());
+    assert!(stalled.wait(Duration::ZERO).unwrap_err().kind() == io::ErrorKind::TimedOut);
     drop(stalled);
     assert!(
         std::panic::catch_unwind(|| {

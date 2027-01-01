@@ -2,45 +2,23 @@
 
 use super::{Connection, GiveUp, State};
 use crate::engine::ConnectionOptions;
-use crate::engine::{Keepalive, Millis, Tick, WsError};
+use crate::engine::{Keepalive, Moment, Tick, WsError};
 use core::time::Duration;
 use straumr_base::time::Timeout;
 
-/// Byte alignment lets optional points and finite delays keep all 64 bits
-/// without seven bytes of padding per timer. Native order, never on the wire.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct Point([u8; 8]);
+type Delay = Timeout<core::num::NonZeroU64>;
 
-impl Point {
-    fn store(at: Millis) -> Self {
-        Self(at.0.to_ne_bytes())
-    }
-    pub(super) fn load(self) -> Millis {
-        Millis(u64::from_ne_bytes(self.0))
+fn delay(timeout: Timeout) -> Delay {
+    match timeout {
+        Timeout::Off => Timeout::Off,
+        Timeout::After(span) => Timeout::After(crate::engine::keepalive::nanos(span)),
     }
 }
 
-/// A configured delay in milliseconds.
-type PackedDelay = Timeout<[u8; 8]>;
-
-trait Delay {
-    fn from_duration(duration: Timeout) -> Self;
-    fn deadline(self, start: Millis) -> Option<Millis>;
-}
-
-impl Delay for PackedDelay {
-    fn from_duration(duration: Timeout) -> Self {
-        match duration {
-            Timeout::Off => Self::Off,
-            Timeout::After(duration) => Self::After(Millis::ceiling(duration).0.to_ne_bytes()),
-        }
-    }
-
-    fn deadline(self, start: Millis) -> Option<Millis> {
-        match self {
-            Self::Off => None,
-            Self::After(delay) => Some(Millis(start.0.saturating_add(u64::from_ne_bytes(delay)))),
-        }
+fn due(start: Option<Moment>, delay: Delay) -> Option<Moment> {
+    match delay {
+        Timeout::Off => None,
+        Timeout::After(span) => Some(start? + Duration::from_nanos(span.get() - 1)),
     }
 }
 
@@ -48,83 +26,71 @@ impl Delay for PackedDelay {
 /// survives both a change of keepalive and a change of connection phase.
 #[derive(Clone, Copy, Debug)]
 enum CloseTimer {
-    Waiting(PackedDelay),
-    Running(Option<Point>),
+    Waiting(Delay),
+    Running(Option<Moment>),
 }
 
-/// The connection's clock state in the caller's milliseconds. A driver
+/// The connection's clock state in the caller's time. A driver
 /// can also supply the instant of a Close or failure between ticks.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Clock {
-    ping: PackedDelay,
-    idle: PackedDelay,
+    ping: Delay,
+    idle: Delay,
     close: CloseTimer,
-    message: PackedDelay,
-    write: PackedDelay,
+    message: Delay,
+    write: Delay,
     /// When the transport first had no room for output, with none taken since.
-    stuck: Option<Point>,
+    stuck: Option<Moment>,
     /// Last input, or the first time sample before any input.
-    last_rx: Option<Point>,
+    last_rx: Option<Moment>,
     /// Whether a keepalive Ping was attempted since the last input.
     ping_attempted: bool,
-    fractional: bool,
     /// The latest time seen; a clock that goes backwards is treated as no
     /// time passing.
-    now: Millis,
+    now: Moment,
 }
 
 impl Clock {
     pub(super) fn new(options: &ConnectionOptions) -> Self {
         let mut clock = Self {
-            ping: PackedDelay::Off,
-            idle: PackedDelay::Off,
-            close: CloseTimer::Waiting(PackedDelay::Off),
-            message: PackedDelay::Off,
-            write: PackedDelay::from_duration(options.write_timeout()),
+            ping: Delay::Off,
+            idle: Delay::Off,
+            close: CloseTimer::Waiting(Delay::Off),
+            message: Delay::Off,
+            write: delay(options.write_timeout()),
             stuck: None,
             last_rx: None,
             ping_attempted: false,
-            fractional: false,
-            now: Millis(0),
+            now: Moment::ZERO,
         };
         clock.set(*options.keepalive());
         clock
     }
 
-    // A wait starts at the next whole millisecond. Only elapsed whole
-    // milliseconds can expire another wait, so never advance now to the
-    // rounded start. A late sample from the other half cannot move us back.
-    pub(super) fn point(&self) -> Point {
-        Point::store(Millis(
-            self.now.0.saturating_add(u64::from(self.fractional)),
-        ))
+    pub(super) fn last_sample(&self) -> Moment {
+        self.now
     }
 
-    fn sample(&mut self, elapsed: Duration) -> Point {
-        let now = Millis::from_duration(elapsed);
-        let fraction = Millis::ceiling(elapsed) > now;
-        if now > self.now || (now == self.now && fraction) {
-            self.now = now;
-            self.fractional = fraction;
-        }
-        self.point()
+    fn sample(&mut self, at: Moment) -> Moment {
+        self.now = self.now.max(at);
+        self.now
     }
 
     pub(super) fn input(&mut self) {
-        self.last_rx = Some(self.point());
+        self.last_rx = Some(self.last_sample());
         self.ping_attempted = false;
     }
 
     pub(super) fn end(&mut self) {
         if let CloseTimer::Waiting(delay) = self.close {
-            self.close = CloseTimer::Running(delay.deadline(self.point().load()).map(Point::store));
+            self.close = CloseTimer::Running(due(Some(self.now), delay));
         }
     }
 
-    fn close_deadline(&self) -> Option<Millis> {
+    fn close_deadline(&self) -> Option<Moment> {
         match self.close {
             CloseTimer::Waiting(_) => None,
-            CloseTimer::Running(at) => at.map(Point::load),
+            CloseTimer::Running(at) => at,
         }
     }
 
@@ -132,18 +98,14 @@ impl Clock {
         self.close_deadline().is_some_and(|at| at <= self.now)
     }
 
-    fn write_end(&self, now: Duration) -> Option<Millis> {
-        let since = self
-            .stuck
-            .map(Point::load)
-            .unwrap_or_else(|| Millis::ceiling(now));
-        self.write.deadline(since)
+    fn write_end(&self, now: Moment) -> Option<Moment> {
+        due(self.stuck.or(Some(now)), self.write)
     }
 
     fn set(&mut self, k: Keepalive) {
-        self.ping = PackedDelay::from_duration(k.ping_interval());
-        self.idle = PackedDelay::from_duration(k.idle_timeout());
-        let close = PackedDelay::from_duration(k.close_timeout());
+        self.ping = delay(k.ping_interval());
+        self.idle = delay(k.idle_timeout());
+        let close = delay(k.close_timeout());
         match self.close {
             CloseTimer::Waiting(_) => self.close = CloseTimer::Waiting(close),
             // The connection is ending with the timeout off. The new one
@@ -154,14 +116,9 @@ impl Clock {
             }
             CloseTimer::Running(Some(_)) => {}
         }
-        self.message = PackedDelay::from_duration(k.message_timeout());
+        self.message = delay(k.message_timeout());
     }
 }
-/// The deadline of an armed timer.
-fn due(at: Option<Point>, timeout: PackedDelay) -> Option<Millis> {
-    timeout.deadline(at?.load())
-}
-
 impl Connection {
     /// Replaces the keepalive and timeout rules at `now`, the time of
     /// [`on_time`](Self::on_time). They count from then on: silence before that is
@@ -174,18 +131,17 @@ impl Connection {
     ///
     /// ```
     /// use core::time::Duration;
-    /// use straumr_ws::{Connection, Keepalive, Millis};
+    /// use straumr_ws::{Connection, Keepalive, Moment};
     ///
     /// let mut conn = Connection::server();
-    /// conn.on_time(Millis(0))?;
+    /// conn.on_time(Moment::ZERO)?;
     /// // An hour later the peer says how often it wants to hear from this end.
     /// let interval = straumr_ws::NonZeroDuration::new(Duration::from_secs(30)).unwrap();
-    /// conn.set_keepalive(Keepalive::new().with_ping_interval(interval), Millis(3_600_000));
-    /// assert_eq!(conn.next_deadline(), Some(Millis(3_630_000)));
+    /// conn.set_keepalive(Keepalive::new().with_ping_interval(interval), Moment::from_millis(3_600_000));
+    /// assert_eq!(conn.next_deadline(), Some(Moment::from_millis(3_630_000)));
     /// # Ok::<(), straumr_ws::WsError>(())
     /// ```
-    pub fn set_keepalive(&mut self, keepalive: Keepalive, elapsed: impl Into<Duration>) {
-        let elapsed = elapsed.into();
+    pub fn set_keepalive(&mut self, keepalive: Keepalive, elapsed: Moment) {
         let clock = &mut self.writer.clock;
         let now = clock.sample(elapsed);
         clock.set(keepalive);
@@ -211,20 +167,20 @@ impl Connection {
     ///
     /// ```
     /// use core::time::Duration;
-    /// use straumr_ws::{ConnectionOptions, Millis, WsError};
+    /// use straumr_ws::{ConnectionOptions, Moment, WsError};
     ///
     /// let mut conn = ConnectionOptions::new().with_write_timeout(Duration::from_secs(10)).server();
     /// conn.send_text("hi")?;
-    /// conn.output_blocked(Millis(0))?;
+    /// conn.output_blocked(Moment::ZERO)?;
     /// conn.advance_output(1).unwrap(); // some room after all
-    /// conn.output_blocked(Millis(7_000))?;
-    /// assert_eq!(conn.next_deadline(), Some(Millis(17_000)));
-    /// assert_eq!(conn.output_blocked(Millis(17_000)), Err(WsError::WriteTimeout));
+    /// conn.output_blocked(Moment::from_millis(7_000))?;
+    /// assert_eq!(conn.next_deadline(), Some(Moment::from_millis(17_000)));
+    /// assert_eq!(conn.output_blocked(Moment::from_millis(17_000)), Err(WsError::WriteTimeout));
     /// assert!(conn.should_close_transport());
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
-    pub fn output_blocked(&mut self, now: Millis) -> Result<(), WsError> {
-        if self.at(now.into()).output_stalled(now.into()) {
+    pub fn output_blocked(&mut self, now: Moment) -> Result<(), WsError> {
+        if self.at(now).output_stalled(now) {
             self.give_up(GiveUp::Transport);
             return Err(WsError::WriteTimeout);
         }
@@ -237,10 +193,10 @@ impl Connection {
     ///
     /// ```
     /// use core::time::Duration;
-    /// use straumr_ws::{ConnectionOptions, Millis};
+    /// use straumr_ws::{ConnectionOptions, Moment};
     ///
     /// let mut conn = ConnectionOptions::new().with_write_timeout(Duration::from_secs(10)).server();
-    /// conn.output_blocked(Millis(0))?; // a flush that waits
+    /// conn.output_blocked(Moment::ZERO)?; // a flush that waits
     /// conn.output_flushed();
     /// assert_eq!(conn.next_deadline(), None);
     /// # Ok::<(), straumr_ws::WsError>(())
@@ -258,12 +214,12 @@ impl Connection {
 
     /// Whether an attempt begun at `begun`, which found no room, was one too many. It
     /// leaves the parser alone: a driver still delivers what was received.
-    pub fn output_stalled(&mut self, begun: Duration) -> bool {
+    pub fn output_stalled(&mut self, begun: Moment) -> bool {
         if self.buffered_output() == 0 {
             self.flushing();
         }
 
-        if matches!(self.writer.clock.write, PackedDelay::Off) {
+        if matches!(self.writer.clock.write, Delay::Off) {
             return false;
         }
         if self.write_overdue(begun) {
@@ -271,30 +227,28 @@ impl Connection {
             crate::reports::Report::WriteTimeout.send(self.id());
             return true;
         }
-        let begun = Millis::ceiling(begun);
-        self.writer.clock.stuck.get_or_insert(Point::store(begun));
+        self.writer.clock.stuck.get_or_insert(begun);
         false
     }
 
     /// Whether the time of output that has found no room is over.
-    pub fn write_overdue(&self, now: Duration) -> bool {
-        due(self.writer.clock.stuck, self.writer.clock.write)
-            .is_some_and(|at| at <= Millis::from_duration(now))
+    pub fn write_overdue(&self, now: Moment) -> bool {
+        due(self.writer.clock.stuck, self.writer.clock.write).is_some_and(|at| at <= now)
     }
 
     /// Until when an attempt begun at `now` may wait for room.
-    pub fn write_end(&self, now: Duration) -> Option<Millis> {
+    pub fn write_end(&self, now: Moment) -> Option<Moment> {
         self.writer.clock.write_end(now)
     }
 
     /// When there is an attempt to make for the write timeout. None if all that waited was
     /// withdrawn.
-    fn write_deadline(&self) -> Option<Millis> {
+    fn write_deadline(&self) -> Option<Moment> {
         due(self.writer.clock.stuck, self.writer.clock.write).filter(|_| self.pending())
     }
 
     /// For whoever only waits for room.
-    pub fn output_deadline(&self) -> Option<Millis> {
+    pub fn output_deadline(&self) -> Option<Moment> {
         let both = [self.close_deadline(), self.write_deadline()];
         both.into_iter().flatten().min()
     }
@@ -321,25 +275,24 @@ impl Connection {
     ///
     /// ```
     /// use core::time::Duration;
-    /// use straumr_ws::{ConnectionOptions, Keepalive, Millis, Tick, WsError};
+    /// use straumr_ws::{ConnectionOptions, Keepalive, Moment, Tick, WsError};
     ///
     /// let keepalive = Keepalive::new()
     ///     .with_ping_interval(straumr_ws::NonZeroDuration::new(Duration::from_secs(30)).unwrap())
     ///     .with_idle_timeout(Duration::from_secs(75));
     /// let mut conn = ConnectionOptions::new().with_keepalive(keepalive).server();
-    /// assert_eq!(conn.on_time(Millis(0))?, Tick::Nothing);
-    /// assert_eq!(conn.next_deadline(), Some(Millis(30_000)));
+    /// assert_eq!(conn.on_time(Moment::ZERO)?, Tick::Nothing);
+    /// assert_eq!(conn.next_deadline(), Some(Moment::from_millis(30_000)));
     ///
     /// // Silence: a Ping carrying the time goes out at 30 s...
-    /// assert_eq!(conn.on_time(Millis(30_000))?, Tick::PingQueued);
+    /// assert_eq!(conn.on_time(Moment::from_millis(30_000))?, Tick::PingQueued);
     /// assert_eq!(conn.output()[..2], [0x89, 0x08]);
     /// // ...and at 75 s the connection gives up, queuing Close 1001.
-    /// assert_eq!(conn.on_time(Millis(75_000)), Err(WsError::IdleTimeout));
+    /// assert_eq!(conn.on_time(Moment::from_millis(75_000)), Err(WsError::IdleTimeout));
     /// # Ok::<(), WsError>(())
     /// ```
-    pub fn on_time(&mut self, now: impl Into<Duration>) -> Result<Tick, WsError> {
-        let elapsed = now.into();
-        if self.watch(elapsed) && self.state() != State::Closed {
+    pub fn on_time(&mut self, now: Moment) -> Result<Tick, WsError> {
+        if self.watch(now) && self.state() != State::Closed {
             self.give_up(GiveUp::CloseTimeout);
             return Err(WsError::CloseTimeout);
         }
@@ -349,7 +302,7 @@ impl Connection {
         let now = self.writer.clock.now;
         let plan = self.plan();
         let writer = &mut self.writer;
-        let is_due = |at: Option<Millis>| at.is_some_and(|at| at <= now);
+        let is_due = |at: Option<Moment>| at.is_some_and(|at| at <= now);
         if is_due(plan.idle) {
             return Err(writer.fail(WsError::IdleTimeout));
         }
@@ -360,7 +313,7 @@ impl Connection {
             // Marked as attempted even when the output is full, so the deadline
             // moves on instead of firing on every tick.
             writer.clock.ping_attempted = true;
-            return Ok(match writer.queue_ping(&now.as_u64().to_be_bytes()) {
+            return Ok(match writer.queue_ping(&now.ping_bytes()) {
                 Ok(true) => Tick::PingQueued,
                 Ok(false) => Tick::PingFull,
                 Err(error) => {
@@ -374,10 +327,10 @@ impl Connection {
         Ok(Tick::Nothing)
     }
 
-    /// Most recent sample rounded down to the clock resolution.
+    /// Most recent monotonic sample.
     #[must_use]
-    pub fn last_sample(&self) -> Duration {
-        Duration::from_millis(self.writer.clock.now.as_u64())
+    pub fn last_sample(&self) -> Moment {
+        self.writer.clock.now
     }
 
     /// Set monotonic time for the following batch of operations, initially zero.
@@ -388,13 +341,13 @@ impl Connection {
     ///
     /// ```
     /// use std::time::Duration;
-    /// use straumr_ws::{CloseCode, Connection, Millis};
+    /// use straumr_ws::{CloseCode, Connection, Moment};
     /// let mut conn = Connection::server();
-    /// conn.at(Duration::from_secs(10)).close(CloseCode::NORMAL)?;
-    /// assert_eq!(conn.next_deadline(), Some(Millis(15_000)));
+    /// conn.at(Moment::since_origin(Duration::from_secs(10))).close(CloseCode::NORMAL)?;
+    /// assert_eq!(conn.next_deadline(), Some(Moment::from_millis(15_000)));
     /// # Ok::<(), straumr_ws::SendRefusal>(())
     /// ```
-    pub fn at(&mut self, elapsed: Duration) -> &mut Self {
+    pub fn at(&mut self, elapsed: Moment) -> &mut Self {
         let start = self.writer.clock.sample(elapsed);
         self.writer.clock.last_rx.get_or_insert(start);
         self
@@ -404,7 +357,7 @@ impl Connection {
     /// The application may have paused between two buffered events.
     /// # Errors
     /// Returns [`WsError::MessageTimeout`] once when a unit is overdue.
-    pub fn check_progress(&mut self, elapsed: Duration) -> Result<(), WsError> {
+    pub fn check_progress(&mut self, elapsed: Moment) -> Result<(), WsError> {
         self.at(elapsed);
         if self.state() != State::Closed
             && !self.ending_expired(elapsed)
@@ -420,15 +373,15 @@ impl Connection {
 
     /// Stays available to a driver through flush and shutdown, even when
     /// there is no more work for `on_time`.
-    pub fn close_deadline(&self) -> Option<Millis> {
+    pub fn close_deadline(&self) -> Option<Moment> {
         self.writer.clock.close_deadline()
     }
 
     /// Whether the close deadline is due at this sample.
     #[must_use]
-    pub fn ending_expired(&self, now: Duration) -> bool {
+    pub fn ending_expired(&self, now: Moment) -> bool {
         self.close_deadline()
-            .is_some_and(|at| at <= Millis::from_duration(now).max(self.writer.clock.now))
+            .is_some_and(|at| at <= now.max(self.writer.clock.now))
     }
 
     /// The earliest time at which [`on_time`](Self::on_time) has work, or
@@ -441,7 +394,7 @@ impl Connection {
     ///
     /// See [`on_time`](Self::on_time).
     #[must_use]
-    pub fn next_deadline(&self) -> Option<Millis> {
+    pub fn next_deadline(&self) -> Option<Moment> {
         if self.should_close_transport() {
             return None;
         }
@@ -465,7 +418,7 @@ impl Connection {
             plan.progress = self
                 .reader
                 .waiting_since()
-                .and_then(|since| c.message.deadline(since));
+                .and_then(|since| due(Some(since), c.message));
         }
         plan
     }
@@ -473,14 +426,14 @@ impl Connection {
 
 #[derive(Default)]
 struct Plan {
-    close: Option<Millis>,
-    idle: Option<Millis>,
-    progress: Option<Millis>,
-    ping: Option<Millis>,
-    retry_write: Option<Millis>,
+    close: Option<Moment>,
+    idle: Option<Moment>,
+    progress: Option<Moment>,
+    ping: Option<Moment>,
+    retry_write: Option<Moment>,
 }
 impl Plan {
-    fn next(&self) -> Option<Millis> {
+    fn next(&self) -> Option<Moment> {
         [
             self.close,
             self.idle,
@@ -498,28 +451,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn finite_waits_round_up_and_preserve_both_last_instants() {
+    fn finite_waits_preserve_both_last_instants() {
         let part = Duration::from_nanos(1);
-        assert_eq!(Millis::from_duration(part), Millis(0));
-        assert_eq!(Millis::ceiling(part) + part, Millis(2));
-        assert_eq!(
-            PackedDelay::from_duration(Timeout::Off).deadline(Millis(0)),
-            None
-        );
-        for at in [Millis(u64::MAX - 1), Millis(u64::MAX)] {
+        let before = Moment::since_origin(Duration::from_nanos(u64::MAX - 2));
+        assert!(before < Moment::MAX);
+        assert_eq!(due(Some(before), Timeout::Off), None);
+        for at in [before, Moment::MAX] {
             assert_eq!(
-                due(Some(Point::store(at)), PackedDelay::After([0; 8])),
+                due(Some(at), delay(Timeout::After(Duration::ZERO))),
                 Some(at)
             );
-            assert_eq!(at + part, Millis(u64::MAX));
+            assert_eq!(at + part, Moment::MAX);
         }
+        let mut conn = ConnectionOptions::new()
+            .with_write_timeout(Duration::from_secs(5))
+            .server();
+        conn.output_blocked(before).unwrap();
+        assert_eq!(conn.output_blocked(Moment::MAX), Err(WsError::WriteTimeout));
     }
 
     #[test]
     fn guide_write_timer_starts_off() {
         assert!(matches!(
             Clock::new(&ConnectionOptions::new()).write,
-            PackedDelay::Off
+            Delay::Off
         ));
     }
 
@@ -530,13 +485,16 @@ mod tests {
             .client()
             .unwrap();
         assert_eq!(c.next_deadline(), None);
-        c.at(Duration::from_millis(5)).feed_all(&[0x89]);
-        assert_eq!(c.next_deadline(), Some(Millis(15)));
-        assert_eq!(c.on_time(Millis(14)), Ok(Tick::Nothing));
-        assert_eq!(c.next_deadline(), Some(Millis(15)));
-        c.at(Duration::from_millis(20)).feed_all(&[0, 0x89]);
+        c.at(Moment::from_millis(5)).feed_all(&[0x89]);
+        assert_eq!(c.next_deadline(), Some(Moment::from_millis(15)));
+        assert_eq!(c.on_time(Moment::from_millis(14)), Ok(Tick::Nothing));
+        assert_eq!(c.next_deadline(), Some(Moment::from_millis(15)));
+        c.at(Moment::from_millis(20)).feed_all(&[0, 0x89]);
         assert!(c.poll().is_ok());
-        assert_eq!(c.next_deadline(), Some(Millis(30)));
-        assert_eq!(c.on_time(Millis(30)), Err(WsError::MessageTimeout));
+        assert_eq!(c.next_deadline(), Some(Moment::from_millis(30)));
+        assert_eq!(
+            c.on_time(Moment::from_millis(30)),
+            Err(WsError::MessageTimeout)
+        );
     }
 }

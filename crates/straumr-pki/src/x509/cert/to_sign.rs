@@ -30,7 +30,9 @@ pub(crate) struct Issuance<'a> {
     pub(crate) extensions: &'a [Extension],
 }
 
-/// The fields as they are written.
+/// Raw fields for the encoder. Only fixtures may supply their own SPKI
+/// and algorithm bytes, including deliberately malformed ones. Production
+/// issuance checks the complete document before releasing the signed part.
 #[derive(Clone, Copy)]
 pub(crate) struct TbsInput<'a> {
     pub(crate) serial: &'a [u8],
@@ -43,15 +45,62 @@ pub(crate) struct TbsInput<'a> {
 }
 
 impl Issuance<'_> {
-    pub(crate) fn encode(&self, algorithm: &[u8]) -> Vec<u8> {
-        encode_tbs(TbsInput {
-            serial: self.serial.magnitude(),
-            issuer: self.issuer.encoded(),
-            subject: self.subject.encoded(),
-            validity: &self.validity,
-            spki: &self.key.to_spki_der(),
-            algorithm,
-            extensions: self.extensions,
+    /// Encode and check before a local or external signer sees the bytes.
+    pub(crate) fn checked_tbs<E>(
+        &self,
+        algorithm: crate::x509::SignatureAlgorithm,
+        inspect: impl FnOnce(
+            &SubjectAltNames<'_>,
+            bool,
+            &ExtendedKeyUsage,
+            Option<&NameConstraints>,
+        ) -> Result<(), E>,
+    ) -> Result<crate::x509::Tbs<super::Certificate>, E>
+    where
+        E: From<Error>,
+    {
+        crate::x509::Tbs::encode(algorithm, |sig_algid| {
+            let tbs = encode_tbs(TbsInput {
+                serial: self.serial.magnitude(),
+                issuer: self.issuer.encoded(),
+                subject: self.subject.encoded(),
+                validity: &self.validity,
+                spki: &self.key.to_spki_der(),
+                algorithm: sig_algid,
+                extensions: self.extensions,
+            });
+            let algorithm = AlgorithmIdentifier::from_der(sig_algid).map_err(Error::from)?;
+            let frame = Frame::read_tbs(&tbs, &algorithm)?;
+            SignatureAlgorithmIdentifier::read(&algorithm)?;
+            let key = read_subject_key(frame.spki)?;
+            // An alternative name that only this crate cannot read is no fault of the certificate, and
+            // others can. `SubjectAltNames::check_for_signing` has looked at all the names beside it.
+            let (contents, _) =
+                frame.contents(|extension, error| match (Kind::of(extension.id), error) {
+                    (Kind::San, Error::UnsupportedName) => Ok(()),
+                    (_, error) => Err(error),
+                })?;
+            check_usage(contents.usage, &key).map_err(AdmissionError::x509)?;
+            // Readers put up with these. Nobody has to sign them.
+            contents.ski.transpose()?;
+            contents.scts.transpose()?;
+            // RFC 5280 §§4.2.1.1-2 require both key identifiers to be non-critical.
+            // A relying party's role is not an issuance profile. Private critical
+            // extensions and the deliberate poison of a precertificate remain possible.
+            for extension in contents.critical {
+                if matches!(extension.kind.criticality(), Criticality::Never) {
+                    return Err(ExtensionsField::Certificate
+                        .breaks(ExtensionsRule::Critical)
+                        .into());
+                }
+            }
+            inspect(
+                &contents.san,
+                contents.ca_only,
+                &contents.eku,
+                contents.names.as_ref(),
+            )?;
+            Ok(tbs)
         })
     }
 }
@@ -82,51 +131,4 @@ pub(crate) fn encode_tbs(input: TbsInput<'_>) -> Vec<u8> {
         body.extend_from_slice(&extension::encode_extensions_field(extensions));
     }
     encode_sequence(&body)
-}
-
-/// Check the assembled bytes before a local or external signer sees them.
-pub(crate) fn check_tbs_for_signing<E>(
-    tbs: &[u8],
-    sig_algid: &[u8],
-    inspect: impl FnOnce(
-        &SubjectAltNames<'_>,
-        bool,
-        &ExtendedKeyUsage,
-        Option<&NameConstraints>,
-    ) -> Result<(), E>,
-) -> Result<(), E>
-where
-    E: From<Error>,
-{
-    let algorithm = AlgorithmIdentifier::from_der(sig_algid).map_err(Error::from)?;
-    let frame = Frame::read_tbs(tbs, &algorithm)?;
-    SignatureAlgorithmIdentifier::read(&algorithm)?;
-    let key = read_subject_key(frame.spki)?;
-    // An alternative name that only this crate cannot read is no fault of the certificate, and
-    // others can. `SubjectAltNames::check_for_signing` has looked at all the names beside it.
-    let (contents, _) =
-        frame.contents(|extension, error| match (Kind::of(extension.id), error) {
-            (Kind::San, Error::UnsupportedName) => Ok(()),
-            (_, error) => Err(error),
-        })?;
-    check_usage(contents.usage, &key).map_err(AdmissionError::x509)?;
-    // Readers put up with these. Nobody has to sign them.
-    contents.ski.transpose()?;
-    contents.scts.transpose()?;
-    // RFC 5280 §§4.2.1.1-2 require both key identifiers to be non-critical.
-    // A relying party's role is not an issuance profile. Private critical
-    // extensions and the deliberate poison of a precertificate remain possible.
-    for extension in contents.critical {
-        if matches!(extension.kind.criticality(), Criticality::Never) {
-            return Err(ExtensionsField::Certificate
-                .breaks(ExtensionsRule::Critical)
-                .into());
-        }
-    }
-    inspect(
-        &contents.san,
-        contents.ca_only,
-        &contents.eku,
-        contents.names.as_ref(),
-    )
 }

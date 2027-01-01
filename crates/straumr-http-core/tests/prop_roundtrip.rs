@@ -280,11 +280,11 @@ fn dictionary_input() -> impl Strategy<Value = Vec<u8>> {
 fn tiny_limits() -> impl Strategy<Value = Limits> {
     (16usize..200, 2usize..200, 0usize..6, 0u64..64).prop_map(|(line, head, count, body)| {
         Limits::new()
-            .try_with_max_start_line(line)
+            .try_with_max_start_line(straumr_http_core::ByteCount(line))
             .unwrap()
-            .try_with_max_header_bytes(head)
+            .try_with_max_header_bytes(straumr_http_core::ByteCount(head))
             .unwrap()
-            .try_with_max_headers(count)
+            .try_with_max_headers(straumr_http_core::FieldCount(count))
             .unwrap()
             .with_max_body(straumr_http_core::BodyLimit(body))
     })
@@ -364,9 +364,11 @@ fn test_hundred_thousand_pipelined_requests() {
 #[test]
 fn test_large_head_fed_one_byte_at_a_time() {
     // Leave room for the final padding field and the empty line.
-    let limits = Limits::new().try_with_max_headers(1000).unwrap();
+    let limits = Limits::new()
+        .try_with_max_headers(straumr_http_core::FieldCount(1000))
+        .unwrap();
     let mut input = b"GET / HTTP/1.1\r\nHost: a\r\n".to_vec();
-    while input.len() + 64 < limits.max_header_bytes() {
+    while input.len() + 64 < limits.max_header_bytes().0 {
         input.extend_from_slice(b"X-Pad: 0123456789abcdef0123456789abcdef\r\n");
     }
     input.extend_from_slice(b"\r\n");
@@ -684,7 +686,7 @@ proptest! {
         let mut cache = straumr_http_core::DateCache::new();
         for s in seconds {
             let s = straumr_base::time::UnixSecond::new(s);
-            let direct = straumr_http_core::HttpDate::at(s);
+            let direct = straumr_http_core::HttpDate::clamped(s);
             prop_assert_eq!(*cache.update(s), direct);
             prop_assert_eq!(*cache.current(), direct);
             prop_assert_eq!(direct.as_bytes().len(), 29);

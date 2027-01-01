@@ -139,7 +139,7 @@ impl KeyUsageBits {
     pub(super) fn to_der(self) -> Vec<u8> {
         let [first, second] = self.0.to_le_bytes();
         let last = if second == 0 { first } else { second };
-        let unused = u8::try_from(last.trailing_zeros()).expect("an octet has eight bits");
+        let unused = last.trailing_zeros().to_le_bytes()[0];
         let value = [unused, first, second];
         let len = if second == 0 { 2 } else { 3 };
         encode_tlv(tag::BIT_STRING, &value[..len])

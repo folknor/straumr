@@ -24,6 +24,10 @@ pub use origin::OriginPolicy;
 pub use reply::{Decision, ResponseFields};
 
 /// What the server knows about its public endpoint.
+///
+/// Even a raw TCP or TLS listener sees only the last hop. A proxy can terminate
+/// TLS or open a new TLS connection. Only the deployment knows the public
+/// scheme and allowed hosts, so neither driver infers them from its stream.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Endpoint {
     /// Pin the same-origin check to the public transport.

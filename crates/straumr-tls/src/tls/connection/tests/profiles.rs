@@ -34,7 +34,7 @@ use straumr_crypto::der::algorithm_identifier;
 use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
 use straumr_crypto::hash::{Sha256, Sha384, Sha512};
 use straumr_crypto::keys::AnyPublicKey;
-use straumr_crypto::mldsa::{ParameterSet, PrivateKey};
+use straumr_crypto::mldsa::{MlDsaPrivateKey, ParameterSet};
 use straumr_pki::issue::fixtures::ResponseData;
 
 /// What a policy starts from and what was taken away.
@@ -164,7 +164,7 @@ impl Party {
             name: DistinguishedName::common_name(name),
             kind,
             key: match kind {
-                MlDsa(set) => Some(SigningKey::MlDsa(PrivateKey::from_seed(
+                MlDsa(set) => Some(SigningKey::MlDsa(MlDsaPrivateKey::from_seed(
                     set,
                     &straumr_crypto::hash::sha256(name.as_bytes()),
                 ))),
@@ -1158,7 +1158,7 @@ fn the_exact_terms_of_each_server_profile() {
             let policy = ClientPolicy::private_with(exchange, auth);
             let offer = policy.offer().unwrap();
             assert_eq!(offer.versions(), [TLSv1_3]);
-            assert_eq!(offer.groups, [group]);
+            assert_eq!(offer.groups(), [group]);
             assert_eq!(offer.first_shares, [group]);
             let names: Vec<_> = schemes
                 .iter()

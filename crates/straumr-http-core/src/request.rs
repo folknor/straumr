@@ -108,6 +108,15 @@ pub struct RequestMessage<'a> {
 }
 
 impl<'a> RequestMessage<'a> {
+    /// Whether this hop advertised trailer support with a bare `trailers`
+    /// member of `TE`. Optional response trailers can still be sent without
+    /// that signal. An intermediary may discard them.
+    #[must_use]
+    pub fn declares_trailers(&self) -> bool {
+        self.header_list("te")
+            .any(|member| member.eq_ignore_ascii_case(b"trailers"))
+    }
+
     pub(crate) const fn new(
         head: &'a [u8],
         fields: &'a [FieldSpan],

@@ -11,7 +11,6 @@ pub(crate) struct Extra {
     /// Original input position before deduplication.
     #[cfg(any(target_os = "macos", test))]
     pub(super) index: crate::ExtraRootIndex,
-    #[cfg(any(windows, target_os = "macos", test, feature = "test-support"))]
     pub(super) der: Vec<u8>,
     /// Whether it may issue, and the limits it sets for what is below it.
     pub(super) anchor: TrustAnchor,
@@ -140,21 +139,16 @@ impl Extra {
     }
 
     fn from_input(
-        index: crate::ExtraRootIndex,
+        _index: crate::ExtraRootIndex,
         der: Vec<u8>,
-        (anchor, validity): (TrustAnchor, Validity),
+        (anchor, _validity): (TrustAnchor, Validity),
     ) -> Self {
-        #[cfg(not(any(windows, target_os = "macos", test, feature = "test-support")))]
-        drop(der);
-        // Windows judges the validity of a pin by itself.
-        #[cfg(not(any(target_os = "macos", test)))]
-        let _ = (index, validity);
         Self {
+            // Only macOS asks us to check a pin before offering it to the system.
             #[cfg(any(target_os = "macos", test))]
-            index,
+            index: _index,
             #[cfg(any(target_os = "macos", test))]
-            validity,
-            #[cfg(any(windows, target_os = "macos", test, feature = "test-support"))]
+            validity: _validity,
             der,
             anchor,
         }

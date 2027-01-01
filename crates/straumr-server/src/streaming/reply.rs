@@ -585,8 +585,8 @@ impl Reply {
     /// up another one, so this closes.
     #[cfg(feature = "tokio")]
     pub(crate) fn late() -> Self {
-        let status = crate::FinalStatus::SERVICE_UNAVAILABLE;
-        let mut reply = Self::from(Response::new(status).close());
+        const REQUEST_EXPIRED: crate::FinalStatus = crate::FinalStatus::SERVICE_UNAVAILABLE;
+        let mut reply = Self::from(Response::new(REQUEST_EXPIRED).close());
         reply.trouble().timed_out = true;
         reply
     }

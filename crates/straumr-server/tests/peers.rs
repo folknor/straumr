@@ -186,7 +186,7 @@ impl Read for Bounded {
                 .expect("one server clock");
             match self
                 .socket
-                .read_within(b, left.capped(straumr_base::time::MAX_WAIT), left)
+                .read_within(b, left.capped(straumr_base::time::MAX_WAIT), left.into())
             {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock && !left.is_zero() => {}
                 result => return result,
@@ -201,7 +201,7 @@ impl Write for Bounded {
                 .write_end
                 .left(straumr_base::time::Reading::system())
                 .expect("one server clock");
-            match self.socket.write_within(b, left) {
+            match self.socket.write_within(b, left.into()) {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     // Half a record is the end of the stream, so it says so.
                     if left.is_zero() {
@@ -226,18 +226,37 @@ impl Tls {
     }
 }
 impl Stream for Tls {
-    fn read_within(&mut self, b: &mut [u8], wait: Duration, left: Remaining) -> io::Result<usize> {
+    fn write_policy(&self) -> straumr_server::blocking::WritePolicy {
+        straumr_server::blocking::WritePolicy::Whole
+    }
+    fn has_left(&self) -> bool {
+        true
+    }
+    fn read_within(
+        &mut self,
+        b: &mut [u8],
+        wait: Duration,
+        left: straumr_server::blocking::Bounds<'_>,
+    ) -> io::Result<usize> {
+        let left = left.left();
         self.within(wait, left).read(b)
     }
-    fn write_within(&mut self, b: &[u8], left: Remaining) -> io::Result<usize> {
+    fn write_within(
+        &mut self,
+        b: &[u8],
+        left: straumr_server::blocking::Bounds<'_>,
+    ) -> io::Result<usize> {
+        let left = left.left();
         self.within(left.capped(straumr_base::time::MAX_WAIT), left)
             .write(b)
     }
-    fn flush_within(&mut self, left: Remaining) -> io::Result<()> {
+    fn flush_within(&mut self, left: straumr_server::blocking::Bounds<'_>) -> io::Result<()> {
+        let left = left.left();
         self.within(left.capped(straumr_base::time::MAX_WAIT), left)
             .flush()
     }
-    fn finish_writing(&mut self, left: Remaining) -> io::Result<()> {
+    fn finish_writing(&mut self, left: straumr_server::blocking::Bounds<'_>) -> io::Result<()> {
+        let left = left.left();
         self.within(left.capped(straumr_base::time::MAX_WAIT), left)
             .close()
     }

@@ -67,8 +67,11 @@ pub(crate) enum TrailerMode {
 }
 
 impl TrailerMode {
-    pub(crate) const fn reporting(report: bool) -> Self {
-        if report { Self::Store } else { Self::Discard }
+    pub(crate) const fn reporting(report: super::Trailers) -> Self {
+        match report {
+            super::Trailers::Report => Self::Store,
+            super::Trailers::Discard => Self::Discard,
+        }
     }
 }
 
@@ -253,7 +256,7 @@ impl Decoder {
                         // general path.
                         let fast = if self.scan == 0 {
                             bare_chunk_line(input)
-                                .filter(|&(_, len)| len <= limits.max_chunk_line())
+                                .filter(|&(_, len)| len <= limits.max_chunk_line().0)
                         } else {
                             None
                         };
@@ -265,7 +268,7 @@ impl Decoder {
                                 input,
                                 0,
                                 &mut self.scan,
-                                limits.max_chunk_line(),
+                                limits.max_chunk_line().0,
                                 || limits.over_chunk_line().into(),
                             )?
                             else {
@@ -277,7 +280,7 @@ impl Decoder {
                             };
                             let (size, ext_len) = parse_chunk_line(&input[..end])?;
                             self.ext_bytes += ext_len;
-                            if self.ext_bytes > limits.max_chunk_extension_bytes() {
+                            if self.ext_bytes > limits.max_chunk_extension_bytes().0 {
                                 return Err(limits.over_chunk_extensions().into());
                             }
                             consumed += end + 2;

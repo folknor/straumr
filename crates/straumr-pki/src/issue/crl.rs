@@ -78,21 +78,15 @@ impl Crl<'_> {
                 crl_number_extension(self.number.magnitude()),
                 authority_key_identifier(self.issuer.identifier()),
             ],
-            &algorithm.algorithm_identifier(),
-        )?;
-        Ok(Prepared::new(
-            tbs,
             algorithm,
-            cert.decoded_key(),
-            move |fields| {
-                let der = encode_sequence(&fields);
-                let budget = ParseBudget {
-                    bytes: der.len(),
-                    records,
-                };
-                CertificateRevocationList::from_der_with_budget(der, budget)
-                    .map_err(IssueError::Crl)
-            },
-        )?)
+        )?;
+        Ok(Prepared::new(tbs, cert.decoded_key(), move |fields| {
+            let der = encode_sequence(&fields);
+            let budget = ParseBudget {
+                bytes: der.len(),
+                records,
+            };
+            CertificateRevocationList::from_der_with_budget(der, budget).map_err(IssueError::Crl)
+        })?)
     }
 }

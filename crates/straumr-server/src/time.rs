@@ -167,12 +167,26 @@ pub(crate) enum Attempt<T> {
     Interrupted,
     Blocked,
 }
+pub(crate) enum Retry {
+    Interrupted,
+    Blocked,
+}
+/// Raw nonblocking sockets and blocking::Stream agree here. TimedOut is final.
+pub(crate) fn retryable(kind: io::ErrorKind) -> Option<Retry> {
+    match kind {
+        io::ErrorKind::Interrupted => Some(Retry::Interrupted),
+        io::ErrorKind::WouldBlock => Some(Retry::Blocked),
+        _ => None,
+    }
+}
 pub(crate) fn attempt<T>(result: io::Result<T>) -> Transfer<Attempt<T>> {
     match result {
         Ok(t) => Ok(Attempt::Done(t)),
-        Err(e) if e.kind() == io::ErrorKind::Interrupted => Ok(Attempt::Interrupted),
-        Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(Attempt::Blocked),
-        Err(e) => Err(Halt::Lost(e)),
+        Err(e) => match retryable(e.kind()) {
+            Some(Retry::Interrupted) => Ok(Attempt::Interrupted),
+            Some(Retry::Blocked) => Ok(Attempt::Blocked),
+            None => Err(Halt::Lost(e)),
+        },
     }
 }
 
@@ -192,27 +206,36 @@ pub(crate) fn retry<T>(
 /// [`retry`] for an `op` that waits for less than it is given: `step` says how long it may at the
 /// moment. No pause is longer than that either, for the sake of what is looked at in between.
 pub(crate) fn retry_in_steps<T>(
-    step: impl Fn() -> Duration,
+    mut step: impl FnMut() -> Duration,
     mut left: impl FnMut() -> Transfer<straumr_base::time::Remaining>,
     mut op: impl FnMut(straumr_base::time::Remaining) -> Transfer<Attempt<T>>,
 ) -> Transfer<T> {
+    // A step can include a wait (once_ready), and this driver already gets
+    // control back to check the budget on each interruption. A whole turn
+    // of them earns the same pause as WouldBlock, never a failed exchange.
+    let mut interrupted = 0;
     loop {
         let budget = left()?;
         // real-time: it is about a thread that would spin, whatever the clock says.
         let start = Instant::now();
         match op(budget)? {
             Attempt::Done(t) => return Ok(t),
-            Attempt::Interrupted => {}
-            Attempt::Blocked => {
-                // real-time: as above.
-                if !owed(step(), start.elapsed()).is_zero() {
-                    // By now less may be left, and by a clock of another pace much less. To ask
-                    // takes time too.
-                    let left = left()?;
-                    // real-time: as above.
-                    thread::sleep(left.capped(owed(step(), start.elapsed())));
+            Attempt::Interrupted => {
+                interrupted += 1;
+                if interrupted < straumr_host::stream::Budget::LIMIT {
+                    continue;
                 }
             }
+            Attempt::Blocked => {}
+        }
+        interrupted = 0;
+        // real-time: as above.
+        if !owed(step(), start.elapsed()).is_zero() {
+            // By now less may be left, and by a clock of another pace much less. To ask
+            // takes time too.
+            let left = left()?;
+            // real-time: as above.
+            thread::sleep(left.capped(owed(step(), start.elapsed())));
         }
     }
 }
@@ -231,7 +254,7 @@ pub(crate) fn for_application(halt: Halt) -> io::Error {
     }
 }
 
-#[cfg(all(test, any(feature = "web", feature = "tls")))]
+#[cfg(all(test, feature = "web"))]
 pub(crate) fn cancelled(error: &io::Error) -> Option<Cancelled> {
     error.get_ref()?.downcast_ref().copied()
 }
@@ -259,6 +282,49 @@ mod tests {
             assert_eq!(result.is_ok(), again, "{kind:?}");
             assert_eq!(calls, if again { 3 } else { 1 }, "{kind:?}");
         }
+    }
+
+    #[test]
+    fn a_turn_of_interruptions_earns_a_pause_and_another_try() {
+        use straumr_base::time::Remaining;
+        use straumr_host::stream::Budget as Turn;
+        let tries = std::cell::Cell::new(0);
+        let mut pauses = Vec::new();
+        // One short of a turn, then a block, a whole turn and success.
+        retry_in_steps(
+            || {
+                pauses.push(tries.get());
+                Duration::ZERO
+            },
+            || Ok(Remaining::Unlimited),
+            |_| {
+                tries.set(tries.get() + 1);
+                Ok(match tries.get() {
+                    Turn::LIMIT => Attempt::Blocked,
+                    n if n > 2 * Turn::LIMIT => Attempt::Done(()),
+                    _ => Attempt::Interrupted,
+                })
+            },
+        )
+        .unwrap();
+        pauses.dedup();
+        assert_eq!(pauses, [Turn::LIMIT, 2 * Turn::LIMIT]);
+    }
+
+    #[test]
+    fn the_budget_can_end_a_run_of_interruptions() {
+        let mut tries = 0;
+        let mut budgets = [straumr_base::time::Remaining::Unlimited; 2].into_iter();
+        let result = retry(
+            || budgets.next().ok_or(Halt::Budget(Budget::Write)),
+            |_| {
+                tries += 1;
+                assert!(tries <= 2);
+                Ok(Attempt::<()>::Interrupted)
+            },
+        );
+        assert!(matches!(result, Err(Halt::Budget(Budget::Write))));
+        assert_eq!(tries, 2);
     }
 
     #[test]

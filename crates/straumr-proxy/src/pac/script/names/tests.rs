@@ -30,14 +30,17 @@ impl Slow {
         let (moved, count) = (Arc::clone(&clock), Arc::clone(&asked));
         let runtime = Runtime {
             clock: clock.handle(),
-            resolver: Arc::new(move |_| {
-                count.fetch_add(1, SeqCst);
-                moved.advance(tuning.dns_timeout.expect("finite test budget"));
-                // The test can be over, and a panic here would be printed beside the one
-                // that ended it.
-                let answer = wait.lock().unwrap().recv();
-                answer.unwrap_or_else(|_| Ok(Vec::new()))
-            }),
+            tuning: crate::PacScriptTuning {
+                inputs: crate::PacInputs::default().dns(move |_| {
+                    count.fetch_add(1, SeqCst);
+                    moved.advance(tuning.dns_timeout.expect("finite test budget"));
+                    // The test can be over, and a panic here would be printed beside the one
+                    // that ended it.
+                    let answer = wait.lock().unwrap().recv();
+                    answer.unwrap_or_else(|_| Ok(Vec::new()))
+                }),
+                ..Default::default()
+            },
             ..Runtime::default()
         };
         Self {
@@ -58,7 +61,10 @@ impl Slow {
 fn quick(resolver: impl Fn(&str) -> Found + Send + Sync + 'static) -> Runtime {
     Runtime {
         clock: HandClock::new().handle(),
-        resolver: Arc::new(resolver),
+        tuning: crate::PacScriptTuning {
+            inputs: crate::PacInputs::default().dns(resolver),
+            ..Default::default()
+        },
         ..Runtime::default()
     }
 }
@@ -494,7 +500,7 @@ fn a_load_without_an_answer_is_done_again_with_it() {
     let slow = Slow::new();
     let script = slow.script(&asks_again);
     block_on(script.shared.worker.enter()).state =
-        super::super::State::Stuck(Cutoff::after(slow.clock.handle(), Duration::ZERO));
+        super::super::worker::State::Stuck(Cutoff::after(slow.clock.handle(), Duration::ZERO));
     // Only the resolver moves the clock. By another hand the time could run out before the
     // lookup has begun, and then none is pending for the question.
     let answered = ask(&script);
@@ -938,7 +944,7 @@ fn a_script_without_a_place_is_refused_until_one_is_free() {
     drop(place);
 
     // The thread before it is gone, and somebody else has its place.
-    block_on(script.shared.worker.enter()).state = super::super::State::Lost;
+    block_on(script.shared.worker.enter()).state = super::super::worker::State::Lost;
     let place = eventually_some("the end of the script", || ONE.scripts.reserve().ok());
     assert!(full(ask(&script).answer.map(drop)));
     drop(place);

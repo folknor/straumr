@@ -102,35 +102,30 @@ fn reference_tag(key: &[u8; 32], msg: &[u8]) -> [u8; 16] {
     h.wrapping_add(s).to_le_bytes()
 }
 
+crate::cpu::observed::kernel_suite! {
+    fn all_lengths_match_reference => poly_vectors;
+    "x86_64" {
+        POLY_SIMD_BLOCKS: HASWELL;
+        POLY_IFMA_BLOCKS: IFMA_WITHOUT_VL;
+    }
+}
 /// Every length in `0..=1024`, one-shot and under chunked streaming that
 /// straddles the leftover buffer, the two-stripe / vector paths and the
 /// single-block tail, must match the independent big-integer reference.
 /// This pins the radix-2⁴⁴ stripe folds and, over the capability levels,
 /// every vector kernel the dispatcher can pick.
-#[test]
-fn all_lengths_match_reference() {
-    let ran = crate::cpu::observed::at_every_level("poly1305", || {
+fn poly_vectors() -> crate::cpu::observed::Coverage {
+    crate::cpu::observed::at_every_level("poly1305", || {
         rfc8439_tag();
         rfc8439_a3_edge_cases();
         streaming_matches_one_shot();
         lengths_match_reference();
-    });
-    #[cfg(target_arch = "x86_64")]
-    ran.expect(
-        crate::cpu::levels::Level::HASWELL,
-        crate::cpu::observed::Kernel::POLY_SIMD_BLOCKS,
-    )
-    .expect(
-        crate::cpu::levels::Level::IFMA_WITHOUT_VL,
-        crate::cpu::observed::Kernel::POLY_IFMA_BLOCKS,
-    );
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = ran;
+    })
 }
 
 #[cfg(target_arch = "x86_64")]
 fn thresholds() -> impl Iterator<Item = usize> {
-    [simd::MIN_LEN.bytes(), ifma::MIN_LEN.bytes()]
+    [x86_avx2::MIN_LEN.bytes(), x86_avx512_ifma::MIN_LEN.bytes()]
         .into_iter()
         .flat_map(|n| [n - 1, n, n + 1, 2 * n + 7])
 }
@@ -140,9 +135,9 @@ fn thresholds() -> impl Iterator<Item = usize> {
 fn vector_thresholds_select_the_expected_kernel() {
     crate::cpu::observed::at_every_level("poly1305 thresholds", || {
         for len in thresholds() {
-            let expected = if ifma::MIN_LEN.admits(len) && Avx512Ifma::get().is_some() {
+            let expected = if x86_avx512_ifma::MIN_LEN.admits(len) && Avx512Ifma::get().is_some() {
                 Selection::of(Avx512Ifma::get())
-            } else if simd::MIN_LEN.admits(len) {
+            } else if x86_avx2::MIN_LEN.admits(len) {
                 Selection::of(Avx2::get())
             } else {
                 Selection::Portable
@@ -219,9 +214,9 @@ fn ifma_kernel_wipes_powers_and_chains() {
     let Some(isa) = crate::cpu::granted("poly1305 wipes", Avx512Ifma::get()) else {
         return;
     };
-    let mut st = imp::State::new(&[0xff; 16]);
+    let mut st = scalar::State::new(&[0xff; 16]);
     let wiped = crate::cpu::count_wiped(|| {
-        super::ifma::blocks(isa, &mut st, &[[0x55; 128]; 8]);
+        super::x86_avx512_ifma::blocks(isa, &mut st, &[[0x55; 128]; 8]);
     });
     st.wipe();
     // Four powers, step and its multiples, four accumulators and fold.
@@ -237,9 +232,9 @@ fn avx2_kernel_wipes_its_powers() {
     let Some(isa) = crate::cpu::granted("poly1305 wipes", Avx2::get()) else {
         return;
     };
-    let mut st = imp::State::new(&[0xff; 16]);
+    let mut st = scalar::State::new(&[0xff; 16]);
     let wiped = crate::cpu::count_wiped(|| {
-        super::simd::blocks(isa, &mut st, &[[0x55; 128]; 2]);
+        super::x86_avx2::blocks(isa, &mut st, &[[0x55; 128]; 2]);
     });
     st.wipe();
     assert_eq!(wiped, 3 * (5 + 4) + 2 * 5);
@@ -250,10 +245,10 @@ fn avx2_kernel_wipes_its_powers() {
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn x86_state_roundtrips_both_vector_formats() {
-    let mut st = imp::State::new(&[0xff; 16]);
+    let mut st = scalar::State::new(&[0xff; 16]);
     st.block(Block::complete(&[0xff; 16]));
     let expected = st.reduce();
-    let mut copy = imp::State::new(&[0xff; 16]);
+    let mut copy = scalar::State::new(&[0xff; 16]);
     copy.set_h26(st.h26());
     assert_eq!(copy.reduce(), expected);
     st.block(Block::complete(&[0x55; 16]));
@@ -297,7 +292,7 @@ fn simd_matches_scalar() {
     // whole 128-byte groups through each kernel, then the rest through
     // the scalar path again.
     let check = |key: &[u8; 32], data: &[u8], pre: usize, want: [u8; 16]| {
-        let forced = |kernel: &dyn Fn(&mut imp::State, &[[u8; 128]])| {
+        let forced = |kernel: &dyn Fn(&mut scalar::State, &[[u8; 128]])| {
             let mut p = Poly1305::new(OneTimeKey::from_test_vector(key));
             let (head, rest) = data.split_at(pre.min(data.len() & !15));
             p.update(head);
@@ -312,11 +307,11 @@ fn simd_matches_scalar() {
         };
         let len = data.len();
         if let Some(isa) = ifma {
-            let got = forced(&|st, groups| super::ifma::blocks(isa, st, groups));
+            let got = forced(&|st, groups| super::x86_avx512_ifma::blocks(isa, st, groups));
             assert_eq!(got, want, "ifma len={len} pre={pre}");
         }
         if let Some(isa) = avx2 {
-            let got = forced(&|st, groups| super::simd::blocks(isa, st, groups));
+            let got = forced(&|st, groups| super::x86_avx2::blocks(isa, st, groups));
             assert_eq!(got, want, "avx2 len={len} pre={pre}");
         }
     };
@@ -489,10 +484,10 @@ fn empty_batches_preserve_the_accumulator() {
     #[cfg(target_arch = "x86_64")]
     {
         if let Some(isa) = Avx2::get() {
-            simd::blocks(isa, &mut mac.st, &[]);
+            x86_avx2::blocks(isa, &mut mac.st, &[]);
         }
         if let Some(isa) = Avx512Ifma::get() {
-            ifma::blocks(isa, &mut mac.st, &[]);
+            x86_avx512_ifma::blocks(isa, &mut mac.st, &[]);
         }
     }
     assert_eq!(mac.finish(), reference_tag(&key, &[42; 16]));

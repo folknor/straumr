@@ -175,7 +175,7 @@ impl HttpConnector {
     /// Check remembered refusals for this dial, including forwarding eligibility,
     /// the address override and the request deadline. Discovery runs again on dial.
     pub async fn check_route(&self, request: &straumr_dial::Target) -> Result<(), ConnectError> {
-        let target = Target::from_url(request.origin.url()).map_err(ConnectError::lookup)?;
+        let target = Target::for_path(request.origin.route_path()).map_err(ConnectError::lookup)?;
         let (end, limit) = self.routes.within(&request.deadline);
         let mode = Mode::for_request(self.forward, request, &target);
         self.routes
@@ -191,8 +191,8 @@ impl HttpConnector {
     ) -> straumr_dial::ConnectResult<Transport> {
         let end = request.deadline.end();
         let failed = |error| connector_error(error, end);
-        let target =
-            Target::from_url(request.origin.url()).map_err(|e| failed(ConnectError::lookup(e)))?;
+        let target = Target::for_path(request.origin.route_path())
+            .map_err(|e| failed(ConnectError::lookup(e)))?;
         let (cutoff, limit) = match given {
             Some((_, left)) => ProxyConnector::capped(&request.deadline, left.timeout()),
             None => self.routes.within(&request.deadline),
@@ -233,7 +233,7 @@ impl HttpConnector {
             OriginPlan::Tls(offer) => {
                 let prepare = async {
                     offer
-                        .prepare(&self.routes.origin_tls)
+                        .prepare(&self.routes.config.origin_tls)
                         .await
                         .map_err(|e| Failure::OriginTlsSetup(e.into()))
                 };
@@ -294,13 +294,16 @@ impl HttpConnector {
                 // finished handshake down.
                 let mut tunnel = Unclaimed::new(tunnel);
                 let claim = tunnel.claim();
-                let opened = end
-                    .race(async { session.open(tunnel).await.map_err(Some) }, None)
-                    .await;
-                if opened.is_ok() {
-                    claim.settle();
-                }
-                opened
+                end.race(
+                    async move {
+                        let transport = session.open(tunnel).await.map_err(Some)?;
+                        // Even a late success is now guarded by Transport.
+                        claim.settle();
+                        Ok(transport)
+                    },
+                    None,
+                )
+                .await
             }
         };
         transport.map_err(|error| {
@@ -341,11 +344,13 @@ impl Connector for HttpConnector {
         use straumr_dial::RouteSource;
         let resolver = self.routes.resolver();
         let changes = resolver.network().of_routes();
-        Some(if resolver.path_dependent(&origin.url()) {
-            RouteSource::by_path(self, changes)
-        } else {
-            RouteSource::of_origin(changes)
-        })
+        Some(
+            if resolver.path_dependent(|| Target::for_http(origin, "/")) {
+                RouteSource::by_path(self, changes)
+            } else {
+                RouteSource::of_origin(changes)
+            },
+        )
     }
     /// Every step of `open` ends at the deadline by itself. Ended from outside
     /// it would leave no error to report, nor to say what took so long.
@@ -354,12 +359,11 @@ impl Connector for HttpConnector {
     }
 }
 impl straumr_dial::Router for HttpConnector {
-    fn route<'a>(&'a self, path: &'a straumr_dial::RoutePath, deadline: &'a Cutoff) -> Routing<'a> {
-        let url = path.url();
+    fn route<'a>(&'a self, path: straumr_dial::RoutePath<'a>, deadline: &'a Cutoff) -> Routing<'a> {
         // The client polls this only where it knows no connection for the path, which is
         // seldom, and the lookup is a future of some kilobytes. So nothing is made before that.
         Box::pin(async move {
-            let target = Target::from_url(url)
+            let target = Target::for_path(path)
                 .map_err(|e| connector_error(ConnectError::lookup(e), deadline.end()))?;
             Box::pin(self.find(target, deadline)).await
         })

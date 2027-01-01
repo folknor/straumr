@@ -132,16 +132,20 @@ impl<'a> Setup<'a> {
             Limits::new()
         } else {
             Limits::new()
-                .try_with_max_start_line(16 + line)
-                .and_then(|l| l.try_with_max_header_bytes(2 + head))
-                .and_then(|l| l.try_with_max_headers(count % 8))
-                .and_then(|l| l.try_with_max_field_line(4 + field))
-                .and_then(|l| l.try_with_max_trailer_bytes(2 + trailer))
-                .and_then(|l| l.try_with_max_trailer_fields(trailers % 8))
-                .and_then(|l| l.try_with_max_head_bytes(24 + total))
+                .try_with_max_start_line(straumr_http_core::ByteCount(16 + line))
+                .and_then(|l| l.try_with_max_header_bytes(straumr_http_core::ByteCount(2 + head)))
+                .and_then(|l| l.try_with_max_headers(straumr_http_core::FieldCount(count % 8)))
+                .and_then(|l| l.try_with_max_field_line(straumr_http_core::ByteCount(4 + field)))
+                .and_then(|l| {
+                    l.try_with_max_trailer_bytes(straumr_http_core::ByteCount(2 + trailer))
+                })
+                .and_then(|l| {
+                    l.try_with_max_trailer_fields(straumr_http_core::FieldCount(trailers % 8))
+                })
+                .and_then(|l| l.try_with_max_head_bytes(straumr_http_core::ByteCount(24 + total)))
                 .expect("budgets in range")
                 .with_max_body(BodyLimit(body as u64))
-                .with_max_interim(u16::from(setup[8]) % 8)
+                .with_max_interim(straumr_http_core::InterimCount(u16::from(setup[8]) % 8))
         };
         Some(Self {
             limits,

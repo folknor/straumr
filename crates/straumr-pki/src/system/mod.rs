@@ -12,12 +12,10 @@ use std::io;
 mod extra;
 mod failure;
 mod limits;
-#[cfg(any(windows, target_os = "macos", test, feature = "test-support"))]
 use extra::Extra;
 use extra::collect_extras;
 pub use extra::{ExtraRootError, ExtraRootFault};
 pub use failure::{PlatformAnswer, PlatformCall, PlatformError, PlatformInput};
-#[cfg(any(windows, target_os = "macos", test, feature = "test-support"))]
 mod machine;
 #[cfg(any(target_os = "macos", test))]
 mod macos {
@@ -25,11 +23,8 @@ mod macos {
     pub(super) mod binding;
     pub(super) mod decision;
 }
-#[cfg(any(windows, target_os = "macos", test, feature = "test-support"))]
 pub(crate) mod partial;
-#[cfg(any(windows, target_os = "macos", test, feature = "test-support"))]
 mod path;
-#[cfg(any(windows, target_os = "macos", test, feature = "test-support"))]
 mod staples;
 #[cfg(any(windows, test))]
 mod windows {
@@ -38,10 +33,8 @@ mod windows {
     pub(super) mod decision;
 }
 
-#[cfg(any(windows, target_os = "macos", test, feature = "test-support"))]
 #[doc(hidden)]
 pub use machine::{Machine, ServerInput, SystemKey};
-#[cfg(any(windows, target_os = "macos", test, feature = "test-support"))]
 use path::judge;
 
 /// Server trust from the operating system.
@@ -75,14 +68,14 @@ use path::judge;
 /// same way: one with SHA-1, or with an RSA key below 2048 bits, is refused although
 /// the system takes it.
 #[derive(Clone)]
-pub struct SystemTrust(Backend);
+pub struct SystemTrust(SystemVerifier);
 
 #[derive(Clone)]
-enum Backend {
-    #[cfg(any(windows, target_os = "macos", test))]
+#[doc(hidden)]
+pub enum SystemVerifier {
     Platform(Arc<Machine>),
     #[cfg(not(any(windows, target_os = "macos")))]
-    BuiltIn {
+    Installed {
         /// With at least one anchor, or loading them has failed.
         roots: RootCertStore,
         report: Arc<crate::RootLoadReport>,
@@ -126,12 +119,12 @@ impl SystemTrust {
         #[cfg(windows)]
         {
             let machine = Machine::new(windows::binding::Verifier, extras);
-            Ok(Self(Backend::Platform(Arc::new(machine))))
+            Ok(Self(SystemVerifier::Platform(Arc::new(machine))))
         }
         #[cfg(target_os = "macos")]
         {
             let machine = Machine::new(macos::binding::Verifier, extras);
-            Ok(Self(Backend::Platform(Arc::new(machine))))
+            Ok(Self(SystemVerifier::Platform(Arc::new(machine))))
         }
         #[cfg(not(any(windows, target_os = "macos")))]
         Self::built_in(extras, &crate::RootPlan::from_env())
@@ -148,17 +141,16 @@ impl SystemTrust {
             roots.add_anchor(extra.anchor);
         }
         let report = Arc::new(plan.load(&mut roots)?.into_report());
-        Ok(Self(Backend::BuiltIn { roots, report }))
+        Ok(Self(SystemVerifier::Installed { roots, report }))
     }
 
     /// Whether feeding a connection during its handshake can block on disk or
     /// network. An async driver then has to do that on another thread.
     pub fn blocks(&self) -> bool {
         match &self.0 {
-            #[cfg(any(windows, target_os = "macos", test))]
-            Backend::Platform(machine) => machine.blocks(),
+            SystemVerifier::Platform(machine) => machine.blocks(),
             #[cfg(not(any(windows, target_os = "macos")))]
-            Backend::BuiltIn { .. } => false,
+            SystemVerifier::Installed { .. } => false,
         }
     }
 
@@ -166,30 +158,17 @@ impl SystemTrust {
     /// `None` with a platform verifier, for which nothing is read here.
     pub fn installed_report(&self) -> Option<&crate::RootLoadReport> {
         match &self.0 {
-            #[cfg(any(windows, target_os = "macos", test))]
-            Backend::Platform(_) => None,
+            SystemVerifier::Platform(_) => None,
             #[cfg(not(any(windows, target_os = "macos")))]
-            Backend::BuiltIn { report, .. } => Some(report),
+            SystemVerifier::Installed { report, .. } => Some(report),
         }
     }
 }
 
-#[doc(hidden)]
-pub enum SystemVerifier {
-    #[cfg(any(windows, target_os = "macos", test))]
-    Platform(Arc<Machine>),
-    #[cfg(not(any(windows, target_os = "macos")))]
-    Installed(RootCertStore),
-}
 impl SystemTrust {
     #[doc(hidden)]
     pub fn verifier(&self) -> SystemVerifier {
-        match &self.0 {
-            #[cfg(any(windows, target_os = "macos", test))]
-            Backend::Platform(machine) => SystemVerifier::Platform(Arc::clone(machine)),
-            #[cfg(not(any(windows, target_os = "macos")))]
-            Backend::BuiltIn { roots, .. } => SystemVerifier::Installed(roots.clone()),
-        }
+        self.0.clone()
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]

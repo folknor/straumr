@@ -1,13 +1,17 @@
+use super::super::limits;
+use super::super::testing::*;
 use super::*;
 use crate::WpadCandidate;
 use crate::pac::wpad::Candidate;
+use crate::telemetry::Event;
+use straumr_test_support::HandClock;
 
 fn search(
     candidates: impl IntoIterator<Item = crate::pac::wpad::Found>,
     budget: &Cutoff,
     runtime: &Runtime,
 ) -> Judged {
-    fetch::search(candidates, budget, runtime, &TlsPolicy::default())
+    discovery::search(candidates, budget, runtime, &TlsPolicy::default())
 }
 
 fn lease(url: String) -> Candidate {
@@ -204,41 +208,6 @@ fn an_answer_is_judged_by_who_named_the_address() {
         let (budget, runtime) = within(SCRIPT_TIME);
         let loaded = load_from(&Source::Location(url.as_str().into()), &budget, &runtime);
         assert_eq!(verdict(&loaded), *leased, "{path}");
-    }
-}
-
-/// A script that discovery found is told apart by its place, also when it is loaded
-/// already and only its answer fails.
-#[test]
-fn a_failed_answer_names_the_candidate_that_gave_the_script() {
-    let server = answering(vec![(
-        "/script".into(),
-        plain("200 OK", "", "function FindProxyForURL() { throw 1; }"),
-    )]);
-    let url = format!("http://{}/script", server.address());
-    let clock: Arc<dyn straumr_base::time::Clock> = Arc::new(straumr_host::SystemClock);
-    let cache = cache(Arc::clone(&clock));
-    let target = Target::parse("https://example.test/").unwrap();
-    let at = WpadCandidate::Guess {
-        index: crate::model::CandidateIndex::new(2),
-    };
-    let runtime = cache.runtime.clone();
-    let load = move |budget: &Cutoff| search([Ok(Candidate::fixture(at, url))], budget, &runtime);
-    let mut time = Allowance::new(Arc::clone(&clock), SCRIPT_TIME);
-    let entry = cache.entry(&Source::Detect).unwrap();
-    block_on(entry.join(&Runner::Caller, &mut time, load)).unwrap();
-    for _ in 0..2 {
-        let mut time = Allowance::new(Arc::clone(&clock), SCRIPT_TIME);
-        let ask = cache.evaluate(&Source::Detect, &target, &Runner::Caller, &mut time);
-        let Err(error) = block_on(ask) else {
-            panic!("the script throws");
-        };
-        assert!(matches!(
-            &error,
-            Error::PacLookup { discovery: crate::PacDiscovery::Wpad(Some(found)), cause }
-                if *found == at && matches!(**cause, Cause::Evaluate(ScriptFailure::Threw { .. }))
-        ));
-        assert!(error.to_string().contains("index 2"), "{error}");
     }
 }
 

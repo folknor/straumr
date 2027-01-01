@@ -1,6 +1,19 @@
 //! One snapshot of the variables, for the proxies named there and for whoever finds out which
 //! desktop runs.
 use std::ffi::OsString;
+
+const CGI: &str = "REQUEST_METHOD";
+pub(crate) const BYPASS: &str = "NO_PROXY";
+
+/// Uppercase names that select environment proxies, bypass them or suppress
+/// request headers under CGI. Proxy and bypass names can also be lowercase.
+pub fn proxy_variables() -> impl Iterator<Item = &'static str> {
+    crate::routing::RouteSlot::ALL
+        .iter()
+        .filter_map(|slot| slot.variable())
+        .chain([BYPASS, CGI])
+}
+
 use straumr_base::wipe::Zeroizing;
 
 /// The value of any of them can be a secret, a login of a proxy or something that has
@@ -42,7 +55,7 @@ impl EnvironmentSnapshot {
                 .is_some_and(|name| seen.insert(canonical(name)))
         });
         // CGI supplies HTTP_* from request headers, including the Proxy header.
-        if seen.contains("REQUEST_METHOD") {
+        if seen.contains(CGI) {
             vars.retain(|(key, _)| {
                 key.to_str()
                     .is_some_and(|name| !canonical(name).starts_with("HTTP_"))

@@ -136,7 +136,11 @@ pub(super) fn ip_address(bytes: &[u8]) -> Option<IpAddr> {
 /// above `0x7E` is not IA5 at all.
 pub(super) fn ia5_name(value: &[u8]) -> Option<&str> {
     let printable = value.iter().all(|b| (0x20..=0x7E).contains(b));
-    printable.then(|| core::str::from_utf8(value).expect("printable ASCII is UTF-8"))
+    if printable {
+        core::str::from_utf8(value).ok()
+    } else {
+        None
+    }
 }
 
 /// Reads a dNSName (`[2] IA5String`, tag 0x82) entry of a `subjectAltName`.
@@ -179,14 +183,77 @@ pub(super) enum DecodedName<'a> {
 impl<'a> FramedName<'a> {
     pub(super) fn decode(self) -> Result<DecodedName<'a>, Error> {
         let Self { form, value } = self;
+        // Unsupported alternatives still have to be well formed. The five
+        // readers below have their own errors for empty contents.
+        let nonempty = || {
+            (!value.is_empty())
+                .then_some(value)
+                .ok_or(Error::Malformed(Fault::EmptyAltName(form)))
+        };
         Ok(match form {
             Form::Dns => DecodedName::Dns(dns_san_name(value)?),
             Form::Ip => DecodedName::Ip(ip_san_name(value)?),
             Form::Email => DecodedName::Email(ia5_san_name(TextName::Email, value)?),
             Form::Uri => DecodedName::Uri(ia5_san_name(TextName::Uri, value)?),
             Form::Directory => DecodedName::Directory(directory_san_name(value)?),
-            Form::RegisteredId | Form::Other | Form::X400 | Form::EdiParty => {
-                check_unread_name(form, value)?;
+            Form::RegisteredId => {
+                let value = nonempty()?;
+                Oid::from_body(value)?;
+                DecodedName::Unsupported
+            }
+            // SEQUENCE { type-id OID, value [0] EXPLICIT ANY }
+            Form::Other => {
+                let value = nonempty()?;
+                let mut r = Reader::new(value);
+                r.read_oid()?;
+                let mut value = Reader::new(r.read_tlv(tag::context::<0>())?);
+                value.read_unknown()?.encoded();
+                value.finish()?;
+                r.finish()?;
+                DecodedName::Unsupported
+            }
+            // SEQUENCE { nameAssigner [0] DirectoryString OPTIONAL,
+            //            partyName    [1] DirectoryString }
+            Form::EdiParty => {
+                let value = nonempty()?;
+                let mut r = Reader::new(value);
+                let string = |field, der| {
+                    let mut string = Reader::new(der);
+                    let (tag, text) = string.read_element()?.parts();
+                    string.finish()?;
+                    check_directory_string(tag, text)
+                        .map_err(|rule| Error::Malformed(Fault::PartyName(field, rule)))
+                };
+                if r.peek_tag() == Some(tag::context::<0>()) {
+                    string(
+                        PartyNameField::NameAssigner,
+                        r.read_tlv(tag::context::<0>())?,
+                    )?;
+                }
+                string(PartyNameField::PartyName, r.read_tlv(tag::context::<1>())?)?;
+                r.finish()?;
+                DecodedName::Unsupported
+            }
+            // SEQUENCE { SEQUENCE, SEQUENCE SIZE (1..) OF OPTIONAL,
+            //            SET SIZE (1..) OF OPTIONAL }
+            Form::X400 => {
+                let value = nonempty()?;
+                let mut r = Reader::new(value);
+                r.read_sequence()?;
+                if r.peek_tag() == Some(tag::SEQUENCE) && r.read_sequence()?.is_empty() {
+                    return Err(Error::Malformed(Fault::X400Attributes));
+                }
+                if r.peek_tag() == Some(tag::SET) {
+                    let mut extended = r.read_set_of()?;
+                    if extended.is_empty() {
+                        return Err(Error::Malformed(Fault::X400Extensions));
+                    }
+                    // ExtensionAttribute ::= SEQUENCE { .. }
+                    while !extended.is_empty() {
+                        extended.read_sequence()?;
+                    }
+                }
+                r.finish()?;
                 DecodedName::Unsupported
             }
         })
@@ -244,69 +311,6 @@ pub(super) fn walk_general_names<'a>(
         return Err(Error::UnsupportedName);
     }
     Ok(())
-}
-
-/// Checks the structure of an entry of a form that is not read here (RFC 5280
-/// §4.2.1.6 and appendix A). What the value of an `otherName` has to be depends on
-/// its type and is not looked into. Of an `x400Address` only the outline is.
-fn check_unread_name(form: Form, value: &[u8]) -> Result<(), Error> {
-    if value.is_empty() {
-        return Err(Error::Malformed(Fault::EmptyAltName(form)));
-    }
-    let mut r = Reader::new(value);
-    match form {
-        Form::RegisteredId => {
-            Oid::from_body(value)?;
-            return Ok(());
-        }
-        // SEQUENCE { type-id OID, value [0] EXPLICIT ANY }
-        Form::Other => {
-            r.read_oid()?;
-            let mut value = Reader::new(r.read_tlv(tag::context::<0>())?);
-            value.read_unknown()?.encoded();
-            value.finish()?;
-        }
-        // SEQUENCE { nameAssigner [0] DirectoryString OPTIONAL,
-        //            partyName    [1] DirectoryString }
-        Form::EdiParty => {
-            let string = |field, der| {
-                let mut string = Reader::new(der);
-                let (tag, text) = string.read_element()?.parts();
-                string.finish()?;
-                check_directory_string(tag, text)
-                    .map_err(|rule| Error::Malformed(Fault::PartyName(field, rule)))
-            };
-            if r.peek_tag() == Some(tag::context::<0>()) {
-                string(
-                    PartyNameField::NameAssigner,
-                    r.read_tlv(tag::context::<0>())?,
-                )?;
-            }
-            string(PartyNameField::PartyName, r.read_tlv(tag::context::<1>())?)?;
-        }
-        // SEQUENCE { SEQUENCE, SEQUENCE SIZE (1..) OF OPTIONAL,
-        //            SET SIZE (1..) OF OPTIONAL }
-        Form::X400 => {
-            r.read_sequence()?;
-            if r.peek_tag() == Some(tag::SEQUENCE) && r.read_sequence()?.is_empty() {
-                return Err(Error::Malformed(Fault::X400Attributes));
-            }
-            if r.peek_tag() == Some(tag::SET) {
-                let mut extended = r.read_set_of()?;
-                if extended.is_empty() {
-                    return Err(Error::Malformed(Fault::X400Extensions));
-                }
-                // ExtensionAttribute ::= SEQUENCE { .. }
-                while !extended.is_empty() {
-                    extended.read_sequence()?;
-                }
-            }
-        }
-        Form::Dns | Form::Ip | Form::Email | Form::Uri | Form::Directory => {
-            unreachable!("the caller reads this form itself: {form:?}");
-        }
-    }
-    Ok(r.finish()?)
 }
 
 /// Validates a SAN entry carried as an IA5String (dNSName, rfc822Name,

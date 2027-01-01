@@ -99,9 +99,13 @@ impl<F: Future<Output = crate::error::HandshakeResult<Permit>>> Line<Error> for 
         }
         read.map_err(broken)
     }
-    fn before_login(&mut self, handshake: &mut Handshake) -> Poll<Result<()>> {
+    fn before_login(
+        &mut self,
+        handshake: &mut Handshake,
+        needs_credentials: bool,
+    ) -> Poll<Result<()>> {
         self.attempt.start(RouteStep::Login)?;
-        if handshake.needs_credentials() {
+        if needs_credentials {
             let permit = match &mut *self.permit {
                 Some(permit) => permit,
                 slot @ None => {
@@ -115,24 +119,22 @@ impl<F: Future<Output = crate::error::HandshakeResult<Permit>>> Line<Error> for 
         }
         Poll::Ready(Ok(()))
     }
-    fn heard(&mut self, evidence: crate::handshake::Observation) -> Result<()> {
+    fn heard(&mut self, handshake: &Handshake) -> Result<()> {
         *self.started = false;
         // Before anything else can fail or wait: other attempts have to know.
         if let Some(permit) = self.permit {
-            if evidence.reply.is_some() {
-                permit.answered();
-            }
-            if let Some(news) = evidence.login {
-                permit.record(news);
-            }
-            // Only the origin is waited for now. Without a password there is no
-            // verdict that would end the turn.
-            if evidence.release_turn {
-                permit.pass_turn();
+            use crate::handshake::Observation;
+            for fact in handshake.observations() {
+                match fact {
+                    Observation::Answered(_) => permit.answered(),
+                    Observation::Judged(news) => permit.record(news),
+                    // Without a password there is no verdict to end the turn.
+                    Observation::PasswordDone => permit.pass_turn(),
+                }
             }
         }
         // For the rest of a reply it is the proxy that is waited for again.
-        if evidence.awaiting_input {
+        if handshake.receiving() {
             if self.attempt.step() == RouteStep::Login {
                 self.attempt.start_message()?;
             } else {

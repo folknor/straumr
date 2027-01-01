@@ -43,14 +43,10 @@ fn a_hall_begins_with_what_was_asked_before_it() {
         let Drain::Over(over) = term.drain(HandClock::new().time()) else {
             panic!("nobody is there")
         };
-        let reason = if forced {
-            crate::DrainReason::Forced
+        let report = if forced {
+            crate::DrainReport::Forced { survivors: 0 }
         } else {
-            crate::DrainReason::Clean
-        };
-        let report = crate::DrainReport {
-            reason,
-            survivors: 0,
+            crate::DrainReport::Clean
         };
         assert_eq!(over, report, "{history:?}");
         assert_eq!(term.finish(Ok(()), over).unwrap(), report);
@@ -60,9 +56,9 @@ fn a_hall_begins_with_what_was_asked_before_it() {
                 told[..],
                 [
                     ListenerEvent::Listening { .. },
-                    ListenerEvent::Stopping { forced: f },
-                    ListenerEvent::Drained { survivors: 0, reason: r },
-                ] if f == forced && r == reason
+                    ListenerEvent::Stopping { kind: f },
+                    ListenerEvent::Drained { report: r },
+                ] if (f == crate::StopKind::Forced) == forced && r == report
             ),
             "{history:?}: {told:?}"
         );
@@ -82,7 +78,9 @@ fn an_abort_of_an_empty_drain_is_told_before_its_report() {
             let told = server.events.try_recv();
             assert!(matches!(
                 told,
-                Ok(ListenerEvent::Stopping { forced: false })
+                Ok(ListenerEvent::Stopping {
+                    kind: crate::StopKind::Graceful
+                })
             ));
         } else {
             server.hall.shutdown();
@@ -91,27 +89,30 @@ fn an_abort_of_an_empty_drain_is_told_before_its_report() {
         let Drain::Over(over) = term.drain(clock.time()) else {
             panic!("nobody is there")
         };
-        let report = crate::DrainReport {
-            reason: crate::DrainReason::Forced,
-            survivors: 0,
-        };
+        let report = crate::DrainReport::Forced { survivors: 0 };
         assert_eq!(over, report);
         assert_eq!(term.finish(Ok(()), over).unwrap(), report);
         let told: Vec<_> = server.events.try_iter().collect();
         let told = if told_before {
             &told[..]
         } else {
-            assert!(matches!(told[0], ListenerEvent::Stopping { forced: false }));
+            assert!(matches!(
+                told[0],
+                ListenerEvent::Stopping {
+                    kind: crate::StopKind::Graceful
+                }
+            ));
             &told[1..]
         };
         assert!(
             matches!(
                 told,
                 [
-                    ListenerEvent::Stopping { forced: true },
+                    ListenerEvent::Stopping {
+                        kind: crate::StopKind::Forced
+                    },
                     ListenerEvent::Drained {
-                        survivors: 0,
-                        reason: crate::DrainReason::Forced
+                        report: crate::DrainReport::Forced { survivors: 0 }
                     },
                 ]
             ),
@@ -188,13 +189,13 @@ fn the_first_reason_survives_a_later_cut() {
             panic!("drain remains open")
         };
         assert_eq!(
-            over.reason,
+            over.reason(),
             if forced {
                 crate::DrainReason::Forced
             } else {
                 crate::DrainReason::Expired
             }
         );
-        assert_eq!(term.finish(Ok(()), over).unwrap().survivors, 1);
+        assert_eq!(term.finish(Ok(()), over).unwrap().survivors(), 1);
     }
 }

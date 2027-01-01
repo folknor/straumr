@@ -16,6 +16,20 @@ pub(crate) enum CertificateFormat {
 }
 
 impl CertificateFormat {
+    /// Entry with no staples. The TLS 1.3 extensions length is present even then.
+    pub(crate) const fn entry_len(self, der: usize) -> usize {
+        der.saturating_add(match self {
+            Self::Tls12(_) => 3,
+            Self::Tls13(_) => 5,
+        })
+    }
+    pub(crate) const fn list_prefix(self) -> usize {
+        match self {
+            Self::Tls12(_) => 3,
+            Self::Tls13(_) => 4,
+        }
+    }
+
     pub(crate) fn receiver(self) -> Role {
         match self {
             Self::Tls12(Role::Client) | Self::Tls13(Role::Client) => Role::Server,
@@ -41,28 +55,31 @@ impl<'a> CertificateList<'a> {
         let chain = chain.map_or(&[][..], straumr_pki::CertChain::as_slice);
         // Reserve the list and its length prefixes. Staple sizes are
         // known only when the server supplies the entry extensions.
-        let tls13 = usize::from(!matches!(format, CertificateFormat::Tls12(_)));
         let entries = chain
             .iter()
-            .map(|der| 3 + der.len() + 2 * tls13)
+            .map(|der| format.entry_len(der.len()))
             .sum::<usize>();
-        encode_handshake(hs_type::CERTIFICATE, tls13 + 3 + entries, |body| {
-            if !matches!(format, CertificateFormat::Tls12(_)) {
-                body.push(0); // empty certificate_request_context
-            }
-            with_len_u24(body, |list| {
-                for (i, cert) in chain.iter().enumerate() {
-                    with_len_u24(list, |entry| entry.extend_from_slice(cert));
-                    match format {
-                        CertificateFormat::Tls12(_) => {}
-                        CertificateFormat::Tls13(Role::Client) => encode_extensions(list, &[]),
-                        CertificateFormat::Tls13(Role::Server) => {
-                            encode_extensions(list, &extensions(i));
+        encode_handshake(
+            hs_type::CERTIFICATE,
+            format.list_prefix() + entries,
+            |body| {
+                if !matches!(format, CertificateFormat::Tls12(_)) {
+                    body.push(0); // empty certificate_request_context
+                }
+                with_len_u24(body, |list| {
+                    for (i, cert) in chain.iter().enumerate() {
+                        with_len_u24(list, |entry| entry.extend_from_slice(cert));
+                        match format {
+                            CertificateFormat::Tls12(_) => {}
+                            CertificateFormat::Tls13(Role::Client) => encode_extensions(list, &[]),
+                            CertificateFormat::Tls13(Role::Server) => {
+                                encode_extensions(list, &extensions(i));
+                            }
                         }
                     }
-                }
-            });
-        })
+                });
+            },
+        )
     }
 
     pub(crate) fn decode(body: &'a [u8], format: CertificateFormat) -> Result<Self, Error> {
@@ -135,6 +152,28 @@ mod tests {
         FormRule as R, HandshakeField as F, HandshakeMessage as M, ProtocolFault as P,
     };
     use alloc::vec::Vec;
+
+    #[test]
+    fn lengths_follow_the_encoder() {
+        for format in [
+            Tls12(Role::Client),
+            Tls12(Role::Server),
+            Tls13(Role::Client),
+            Tls13(Role::Server),
+        ] {
+            for count in 0..=3 {
+                let entries: Vec<_> = (1..=count).map(|n| alloc::vec![1; n * 129]).collect();
+                let len = entries
+                    .iter()
+                    .map(|der| format.entry_len(der.len()))
+                    .sum::<usize>();
+                let chain = straumr_pki::CertChain::new(entries);
+                let encoded = CertificateList::encode(chain.as_ref(), format, |_| Vec::new());
+                assert_eq!(encoded.len(), 4 + format.list_prefix() + len);
+            }
+            assert_eq!(format.entry_len(usize::MAX), usize::MAX);
+        }
+    }
 
     #[test]
     fn only_tls13_frames_context_and_entry_extensions() {

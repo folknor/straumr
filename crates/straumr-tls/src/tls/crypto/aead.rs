@@ -15,14 +15,16 @@
 //! nonce is the static IV XORed with the big-endian record sequence number
 //! (RFC 8446 §5.3).
 
+use super::record_key::{Frame, NonceScheme, Reads, RecordKey, Writes};
 use super::schedule::TrafficSecret;
-use crate::tls::codec::{RECORD_HEADER_LEN, RecordHeader, encode_header};
+use crate::tls::codec::{RecordHeader, encode_header};
 use crate::tls::error::{Error, InternalFault};
 use crate::tls::fault::RecordRule;
-use crate::tls::limits::{Bound, MAX_READ_KEY_RECORDS};
+#[cfg(test)]
+use crate::tls::{codec::RECORD_HEADER_LEN, limits::MAX_READ_KEY_RECORDS};
 use crate::version::ContentType;
 use alloc::vec::Vec;
-use straumr_crypto::cipher::{Aead, AeadLengthError, AeadTag, Nonce96};
+use straumr_crypto::cipher::{Aead, AeadLengthError, AeadTag, SealNonce};
 
 /// Authentication-tag length of every TLS 1.3 AEAD this crate negotiates
 /// (AES-GCM and ChaCha20-Poly1305 both use 16-byte tags).
@@ -30,57 +32,18 @@ pub(crate) const AEAD_TAG_LEN: usize = AeadTag::LEN;
 
 /// One direction's record protection: an AEAD keyed from a traffic secret,
 /// plus the static IV and a record sequence counter.
-pub(crate) struct RecordCrypter {
-    aead: Aead,
-    iv: [u8; Nonce96::LEN],
-    seq: super::RecordNumber,
-    /// The write-side per-key ceiling for this AEAD
-    /// ([`crate::tls::limits::write_records_per_key`]).
-    max_write: Bound<u64>,
+pub(crate) struct RecordCrypter<D> {
+    key: RecordKey,
+    direction: core::marker::PhantomData<D>,
 }
 
-impl RecordCrypter {
-    /// Derives the write/read key and IV from a traffic secret (RFC 8446 §7.3)
-    /// and starts the sequence counter at zero. The raw key is wiped after
-    /// cipher construction and the static IV is wiped on teardown.
-    pub(super) fn new(secret: &TrafficSecret) -> Self {
+impl<D> RecordCrypter<D> {
+    pub(crate) fn new(secret: &TrafficSecret) -> Self {
         let (key, iv) = secret.key_iv();
-        let aead = Aead::new(&key);
-        RecordCrypter {
-            aead,
-            iv: *iv,
-            seq: super::RecordNumber(0),
-            max_write: crate::tls::limits::write_records_per_key(secret.aead()),
+        Self {
+            key: RecordKey::new(key, NonceScheme::Xor { iv: *iv }),
+            direction: core::marker::PhantomData,
         }
-    }
-
-    /// The per-record nonce for the *current* sequence number - static IV XOR
-    /// the 64-bit big-endian sequence number (right-aligned) - WITHOUT
-    /// advancing the counter. Fails once the sequence
-    /// number reaches `cap`: the write side passes the RFC 8446 §5.5 per-key
-    /// limit of the AEAD ("`KeyUpdate` first"), the read side the
-    /// wrap-around guard ([`MAX_READ_KEY_RECORDS`]).
-    ///
-    /// The read path deliberately peeks rather than consumes: a record that
-    /// fails the AEAD check was never accepted, and the RFC 8446 §4.2.10
-    /// "skip rejected early data" path must be able to discard it and try the
-    /// *same* sequence number against the next record.
-    fn peek_nonce(&self, cap: Bound<u64>) -> Result<Nonce96, Error> {
-        cap.check_next(self.seq.0)?;
-        let mut nonce = self.iv;
-        let seq = self.seq.0.to_be_bytes();
-        for i in 0..8 {
-            nonce[4 + i] ^= seq[i];
-        }
-        Ok(Nonce96(nonce))
-    }
-
-    /// [`Self::peek_nonce`] followed by the counter increment (the write-side
-    /// behaviour: a record we emit always consumes its sequence number).
-    fn next_nonce(&mut self) -> Result<Nonce96, Error> {
-        let nonce = self.peek_nonce(self.max_write)?;
-        self.seq.0 += 1;
-        Ok(nonce)
     }
 
     /// The number of records already protected/accepted under this key. Used
@@ -89,7 +52,7 @@ impl RecordCrypter {
     /// per-key ceiling refuses every further
     /// `encrypt`.
     pub(crate) fn seq(&self) -> super::RecordNumber {
-        self.seq
+        self.key.seq()
     }
 
     /// Encrypts one record and appends the complete wire `TLSCiphertext`
@@ -101,38 +64,36 @@ impl RecordCrypter {
     /// with `InternalFault::RecordLength` if `content` would exceed the `2^14` plaintext
     /// fragment limit (RFC 8446 §5.1).
     ///
-    /// `seal` is [`Aead::seal`]. That fails for no length that TLS allows, so what follows a
+    /// `seal` is [`Aead::seal_with_nonce`]. That fails for no length that TLS allows, so what follows a
     /// failure is tested with another.
     pub(crate) fn encrypt_with(
         &mut self,
         content_type: ContentType,
         content: &[u8],
         out: &mut Vec<u8>,
-        seal: impl FnOnce(&Aead, Nonce96, &[u8], &mut [u8]) -> Result<AeadTag, AeadLengthError>,
-    ) -> Result<(), Error> {
+        seal: impl FnOnce(&Aead, SealNonce, &[u8], &mut [u8]) -> Result<AeadTag, AeadLengthError>,
+    ) -> Result<(), Error>
+    where
+        D: Writes,
+    {
+        RecordKey::plaintext_len(content)?;
         const TOO_LONG: Error = Error::Internal(InternalFault::RecordLength);
-        if content.len() > crate::tls::codec::MAX_PLAINTEXT_FRAGMENT {
-            return Err(TOO_LONG);
-        }
         let fragment_len = crate::tls::limits::protected_fragment(content.len());
         let header = encode_header(
             ContentType::ApplicationData,
             crate::version::ProtocolVersion::TLSv1_2,
             u16::try_from(fragment_len).map_err(|_| TOO_LONG)?,
         );
-        let nonce = self.next_nonce()?;
-
-        out.reserve(RECORD_HEADER_LEN + fragment_len);
-        out.extend_from_slice(&header);
-        let inner_start = out.len();
-        out.extend_from_slice(content);
-        out.push(content_type.as_u8());
-        let sealed = seal(&self.aead, nonce, &header, &mut out[inner_start..]);
-        let sealed = sealed.map_err(|cause| Error::Internal(InternalFault::RecordSeal(cause)));
-        // Never leave the plaintext in what goes to the peer.
-        let tag = sealed.inspect_err(|_| out.truncate(inner_start - RECORD_HEADER_LEN))?;
-        out.extend_from_slice(&tag.0);
-        Ok(())
+        self.key.seal(
+            &Frame {
+                header,
+                aad: &header,
+                payload: content,
+                inner_type: Some(content_type.as_u8()),
+            },
+            out,
+            seal,
+        )
     }
 
     /// Decrypts one record. `header` is the 5-byte `TLSCiphertext` header, the AEAD
@@ -143,19 +104,16 @@ impl RecordCrypter {
         &mut self,
         header: &RecordHeader,
         fragment: &mut [u8],
-    ) -> Result<(ContentType, usize), Error> {
+    ) -> Result<(ContentType, usize), Error>
+    where
+        D: Reads,
+    {
         let (buf, tag) = fragment
             .split_last_chunk_mut::<AEAD_TAG_LEN>()
             .ok_or(RecordRule::ShortProtected)?;
         let tag = AeadTag(*tag);
 
-        // Peek, don't consume: the sequence number advances only once the
-        // AEAD has actually accepted the record (see `peek_nonce`).
-        let nonce = self.peek_nonce(MAX_READ_KEY_RECORDS)?;
-        if self.aead.open(nonce, header, buf, &tag).is_err() {
-            return Err(Error::BadRecordMac);
-        }
-        self.seq.0 += 1;
+        self.key.open(&[], header, buf, &tag)?;
 
         // RFC 8446 §5.4 counts the type and all padding in the bound.
         if buf.len() > usize::from(crate::tls::limits::MAX_RECORD_SIZE_LIMIT) {
@@ -177,36 +135,33 @@ impl RecordCrypter {
     }
 }
 
-impl Drop for RecordCrypter {
-    /// Wipes the static per-direction IV on teardown (and on every
-    /// `KeyUpdate`, which drops the superseded crypter). The AEAD's own
-    /// expanded key schedule is owned by `straumr_crypto::cipher` and wiped there.
-    fn drop(&mut self) {
-        straumr_base::wipe::Zeroize::zeroize(&mut self.iv);
-    }
-}
-
 /// A record by itself, and any number for the next one without that many records before it.
 #[cfg(test)]
-impl RecordCrypter {
+impl<D> RecordCrypter<D> {
     pub(crate) fn encrypt_into(
         &mut self,
         content_type: ContentType,
         content: &[u8],
         out: &mut Vec<u8>,
-    ) -> Result<(), Error> {
-        self.encrypt_with(content_type, content, out, Aead::seal)
+    ) -> Result<(), Error>
+    where
+        D: Writes,
+    {
+        self.encrypt_with(content_type, content, out, Aead::seal_with_nonce)
     }
 
     pub(crate) fn set_seq_for_test(&mut self, seq: u64) {
-        self.seq = super::RecordNumber(seq);
+        self.key.set_seq(seq);
     }
 
     pub(crate) fn encrypt(
         &mut self,
         content_type: ContentType,
         content: &[u8],
-    ) -> Result<Vec<u8>, Error> {
+    ) -> Result<Vec<u8>, Error>
+    where
+        D: Writes,
+    {
         let mut out = Vec::new();
         self.encrypt_into(content_type, content, &mut out)?;
         Ok(out)
@@ -216,7 +171,10 @@ impl RecordCrypter {
         &mut self,
         header: &RecordHeader,
         fragment: &[u8],
-    ) -> Result<(ContentType, Vec<u8>), Error> {
+    ) -> Result<(ContentType, Vec<u8>), Error>
+    where
+        D: Reads,
+    {
         let mut buf = fragment.to_vec();
         let (content_type, len) = self.decrypt_in_place(header, &mut buf)?;
         buf.truncate(len);
@@ -241,7 +199,7 @@ mod tests {
     #[test]
     fn a_record_that_is_not_built_leaves_no_trace() {
         let secret = TrafficSecret::aes128([0x77; 32]);
-        let mut writer = secret.crypter();
+        let mut writer = RecordCrypter::<crate::tls::crypto::Sealer>::new(&secret);
         let mut out = alloc::vec![1, 2, 3];
         let long = alloc::vec![0; crate::tls::codec::MAX_PLAINTEXT_FRAGMENT + 1];
         let ct = ContentType::ApplicationData;
@@ -285,7 +243,7 @@ mod tests {
             "../../../testdata/rfc8448_server_flight_record.hex"
         ));
 
-        let mut c = server_hs_secret().crypter();
+        let mut c = RecordCrypter::<crate::tls::crypto::Sealer>::new(&server_hs_secret());
         let out = c.encrypt(ContentType::Handshake, &payload).unwrap();
         assert_eq!(out, record);
     }
@@ -299,7 +257,7 @@ mod tests {
             "../../../testdata/rfc8448_server_flight_record.hex"
         ));
 
-        let mut c = server_hs_secret().crypter();
+        let mut c = RecordCrypter::<crate::tls::crypto::Opener>::new(&server_hs_secret());
         let header: RecordHeader = record[..RECORD_HEADER_LEN].try_into().unwrap();
         let (ct, content) = c.decrypt(&header, &record[RECORD_HEADER_LEN..]).unwrap();
         assert_eq!(ct, ContentType::Handshake);
@@ -314,7 +272,7 @@ mod tests {
         let mut bad = record.clone();
         *bad.last_mut().unwrap() ^= 0x01;
 
-        let mut c = server_hs_secret().crypter();
+        let mut c = RecordCrypter::<crate::tls::crypto::Opener>::new(&server_hs_secret());
         let header: RecordHeader = bad[..RECORD_HEADER_LEN].try_into().unwrap();
         assert!(matches!(
             c.decrypt(&header, &bad[RECORD_HEADER_LEN..]),
@@ -334,9 +292,11 @@ mod tests {
             let [hi, lo] = u16::try_from(size + AEAD_TAG_LEN).unwrap().to_be_bytes();
             // Authenticate the received legacy version even when it differs from 0303.
             let header = [23, 3, 1, hi, lo];
-            let tag = aead.seal(Nonce96(*iv), &header, &mut inner).unwrap();
+            let tag = aead
+                .seal_with_nonce(SealNonce(*iv), &header, &mut inner)
+                .unwrap();
             inner.extend_from_slice(&tag.0);
-            let mut reader = secret.crypter();
+            let mut reader = RecordCrypter::<crate::tls::crypto::Opener>::new(&secret);
             let result = reader.decrypt(&header, &inner);
             if size == 16385 {
                 assert_eq!(result, Ok((ContentType::ApplicationData, alloc::vec![42])));
@@ -358,8 +318,12 @@ mod tests {
         ] {
             for len in [0, 40, 5000, crate::tls::codec::MAX_PLAINTEXT_FRAGMENT] {
                 let content = alloc::vec![0x5a; len];
-                let mut writer = TrafficSecret::of(alg, Zeroizing::new([0x77; 32])).crypter();
-                let mut reader = TrafficSecret::of(alg, Zeroizing::new([0x77; 32])).crypter();
+                let mut writer = RecordCrypter::<crate::tls::crypto::Sealer>::new(
+                    &TrafficSecret::of(alg, Zeroizing::new([0x77; 32])),
+                );
+                let mut reader = RecordCrypter::<crate::tls::crypto::Opener>::new(
+                    &TrafficSecret::of(alg, Zeroizing::new([0x77; 32])),
+                );
                 let mut wire = writer
                     .encrypt(ContentType::ApplicationData, &content)
                     .unwrap();
@@ -389,7 +353,7 @@ mod tests {
     #[test]
     fn the_first_fault_of_a_record_decides() {
         let secret = TrafficSecret::aes128([0x77; 32]);
-        let mut reader = secret.crypter();
+        let mut reader = RecordCrypter::<crate::tls::crypto::Opener>::new(&secret);
         let header = [23, 3, 3, 0, 0];
 
         reader.set_seq_for_test(MAX_READ_KEY_RECORDS.max());
@@ -430,11 +394,13 @@ mod tests {
         let mut inner = b"still readable".to_vec();
         inner.push(ContentType::ApplicationData.as_u8());
         let header = [23u8, 3, 3, 0, u8::try_from(inner.len() + 16).unwrap()];
-        let tag = aead.seal(Nonce96(nonce), &header, &mut inner).unwrap();
+        let tag = aead
+            .seal_with_nonce(SealNonce(nonce), &header, &mut inner)
+            .unwrap();
         let mut fragment = inner;
         fragment.extend_from_slice(&tag.0);
 
-        let mut reader = secret.crypter();
+        let mut reader = RecordCrypter::<crate::tls::crypto::Opener>::new(&secret);
         reader.set_seq_for_test(seq);
         let (ct, content) = reader
             .decrypt(&header, &fragment)
@@ -444,7 +410,7 @@ mod tests {
         assert_eq!(reader.seq().0, seq + 1);
 
         // The write side still stops at the per-key cap.
-        let mut writer = secret.crypter();
+        let mut writer = RecordCrypter::<crate::tls::crypto::Sealer>::new(&secret);
         writer.set_seq_for_test(cap - 1);
         assert!(writer.encrypt(ContentType::ApplicationData, b"x").is_ok());
         assert!(matches!(
@@ -479,7 +445,7 @@ mod tests {
     #[test]
     fn chacha_write_runs_to_the_sequence_wrap() {
         let secret = TrafficSecret::of(AeadAlgorithm::ChaCha20Poly1305, Zeroizing::new([0x42; 32]));
-        let mut w = secret.crypter();
+        let mut w = RecordCrypter::<crate::tls::crypto::Sealer>::new(&secret);
         w.set_seq_for_test(
             crate::tls::limits::write_records_per_key(AeadAlgorithm::Aes128Gcm).max(),
         );
@@ -502,9 +468,11 @@ mod tests {
             let mut inner = alloc::vec![0u8; len];
             let [hi, lo] = u16::try_from(len + AEAD_TAG_LEN).unwrap().to_be_bytes();
             let header = [23, 3, 3, hi, lo];
-            let tag = aead.seal(Nonce96(*iv), &header, &mut inner).unwrap();
+            let tag = aead
+                .seal_with_nonce(SealNonce(*iv), &header, &mut inner)
+                .unwrap();
             inner.extend_from_slice(&tag.0);
-            let mut reader = secret.crypter();
+            let mut reader = RecordCrypter::<crate::tls::crypto::Opener>::new(&secret);
             let refused = reader.decrypt(&header, &inner).unwrap_err();
             assert_eq!(refused, RecordRule::NoContentType.into(), "{len}");
             assert_eq!(

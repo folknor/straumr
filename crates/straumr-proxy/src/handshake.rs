@@ -17,7 +17,10 @@ use straumr_http_core::Limits as HttpLimits;
 #[derive(PartialEq, Eq)]
 pub enum Step<'a> {
     /// Write some of these bytes, then call `sent`.
-    Send(&'a [u8]),
+    Send {
+        bytes: &'a [u8],
+        disclosure: crate::auth::Disclosure,
+    },
     /// Flush the stream, then call `flushed`. The proxy may be waiting for what a
     /// stream still holds, so nothing is read before that.
     Flush,
@@ -28,7 +31,7 @@ pub enum Step<'a> {
     /// Call `log_in`. That can ask the `LoginProvider`, which may take its time and
     /// may try the credentials, so whoever has a limit on either looks at it first.
     /// Several can follow each other.
-    Login,
+    Login { needs_credentials: bool },
     /// Open a fresh connection to the same proxy, then call `reconnected`.
     Reconnect,
     /// The connection is the tunnel.
@@ -40,10 +43,10 @@ pub enum Step<'a> {
 impl fmt::Debug for Step<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Send(bytes) => write!(f, "Send({} bytes)", bytes.len()),
+            Self::Send { bytes, .. } => write!(f, "Send({} bytes)", bytes.len()),
             Self::Flush => f.write_str("Flush"),
             Self::Receive(max) => f.debug_tuple("Receive").field(max).finish(),
-            Self::Login => f.write_str("Login"),
+            Self::Login { .. } => f.write_str("Login"),
             Self::Reconnect => f.write_str("Reconnect"),
             Self::Open => f.write_str("Open"),
             Self::Failed => f.write_str("Failed"),
@@ -86,7 +89,7 @@ impl Limits {
             .ok_or(Error::Invalid(crate::error::HandshakeInput::TotalLimit))?;
         let legs = NonZeroUsize::new(login_requests)
             .ok_or(Error::Invalid(crate::error::HandshakeInput::LoginLimit))?;
-        let response = HttpLimits::for_head(head_bytes)
+        let response = HttpLimits::for_head(straumr_http_core::ByteCount(head_bytes))
             .map_err(Error::InvalidLimit)?
             // The total bounds what is read. As a limit on the declared length it
             // would hide what the head says.
@@ -100,7 +103,7 @@ impl Limits {
 
     /// Maximum bytes in one response head.
     pub fn head_bytes(&self) -> usize {
-        self.response.max_head_bytes()
+        self.response.max_head_bytes().0
     }
 
     /// Maximum bytes read across the handshake.
@@ -134,18 +137,27 @@ pub enum Reply {
     SocksDestination,
 }
 
-/// Evidence from the most recent received bytes or provider operation, even on error.
-#[derive(Default, Clone, Copy, Debug)]
-pub struct Observation {
-    pub reply: Option<Reply>,
-    pub login: Option<LoginVerdict>,
-    pub release_turn: bool,
-    pub awaiting_input: bool,
+/// One fact learned by a handshake. A single reply can establish all three.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Observation {
+    Answered(Reply),
+    Judged(LoginVerdict),
+    /// SOCKS has finished negotiating authentication, possibly without a password.
+    PasswordDone,
 }
 
-/// A tunnel handshake. Only the selected protocol owns its login and reply state.
+#[derive(Default)]
+struct Evidence {
+    reply: Option<Reply>,
+    login: Option<LoginVerdict>,
+    password_done: bool,
+}
+
+/// A standalone tunnel handshake. Separate handshakes do not coordinate password
+/// attempts, remember refusals or share Digest challenges. The connector does that
+/// for attempts with the same login.
 pub struct Handshake {
-    observation: Observation,
+    observation: Evidence,
     protocol: Protocol,
     phase: Phase,
     left: usize,
@@ -233,16 +245,29 @@ impl Handshake {
             }
         };
         Ok(Self {
-            observation: Observation::default(),
+            observation: Evidence::default(),
             protocol,
             phase,
             left,
         })
     }
 
-    pub fn step(&self) -> Step<'_> {
+    /// Ask again immediately before each write, including after a pending write.
+    /// A change to the login can replace a request until its first byte goes out.
+    /// An error ends the handshake.
+    pub fn step(&mut self) -> Result<Step<'_>> {
+        if let Err(error) = self.before_write() {
+            self.fail();
+            return Err(error);
+        }
+        Ok(self.current())
+    }
+    fn current(&self) -> Step<'_> {
         match &self.phase {
-            Phase::Send { bytes, offset } => Step::Send(&bytes[*offset..]),
+            Phase::Send { bytes, offset } => Step::Send {
+                bytes: &bytes[*offset..],
+                disclosure: self.disclosure(),
+            },
             Phase::Read => {
                 let needed = match &self.protocol {
                     Protocol::Connect(h) => h.needed(),
@@ -252,7 +277,9 @@ impl Handshake {
                 Step::Receive(needed.min(self.left))
             }
             Phase::Flush => Step::Flush,
-            Phase::Login(_) => Step::Login,
+            Phase::Login(due) => Step::Login {
+                needs_credentials: due.needs_credentials(),
+            },
             Phase::Reconnect(_) => Step::Reconnect,
             Phase::Open => Step::Open,
             Phase::Failed => Step::Failed,
@@ -289,7 +316,7 @@ impl Handshake {
 
     /// Prepare the answer to the proxy's challenge. An error is final.
     pub fn log_in(&mut self) -> Result<()> {
-        self.observation = Observation::default();
+        self.observation = Evidence::default();
         let result = match (
             std::mem::replace(&mut self.phase, Phase::Failed),
             &mut self.protocol,
@@ -301,6 +328,7 @@ impl Handshake {
     }
 
     /// The login has these nonces, from its turn to use the credentials on.
+    // Only the connector can tie a nonce history to its login and proxy.
     pub(crate) fn share(&mut self, nonces: Arc<Nonces>) {
         if let Protocol::Connect(connect) = &mut self.protocol {
             connect.share(nonces);
@@ -320,7 +348,7 @@ impl Handshake {
     /// An error is final. Do not start another request when the current
     /// reply has already used the last byte of the total budget.
     pub fn received(&mut self, bytes: &[u8]) -> Result<()> {
-        self.observation = Observation::default();
+        self.observation = Evidence::default();
         let result = self.accept(bytes);
         self.settle(result)
     }
@@ -333,7 +361,6 @@ impl Handshake {
             {
                 return Err(Error::Protocol(crate::error::ProxyViolation::ReplyTooLong));
             }
-            self.observation.awaiting_input = matches!(phase, Phase::Read);
             self.phase = phase;
             Ok(())
         });
@@ -348,7 +375,7 @@ impl Handshake {
     }
 
     fn accept(&mut self, bytes: &[u8]) -> Result<Phase> {
-        let max = match self.step() {
+        let max = match self.current() {
             Step::Receive(max) => max,
             Step::Failed => return Err(Error::Misuse(crate::error::Misuse::OutOfOrder)),
             _ => return Err(Error::Misuse(crate::error::Misuse::BytesBeforeRequest)),
@@ -392,27 +419,9 @@ impl Handshake {
         }
     }
 
-    /// The bytes to send next hold a secret. Fields of your own count as one.
-    pub fn holds_secret(&self) -> bool {
-        self.disclosure() != crate::auth::Disclosure::Public
-    }
-
-    /// The next step of the login is one with the proxy's credentials.
-    pub(crate) fn needs_credentials(&self) -> bool {
-        match (&self.phase, &self.protocol) {
-            (Phase::Login(due), Protocol::Connect(_)) => due.needs_credentials(),
-            _ => false,
-        }
-    }
-
-    /// The bytes to send next are made of the proxy's credentials.
-    pub(crate) fn sends_credentials(&self) -> bool {
-        self.disclosure() == crate::auth::Disclosure::Password
-    }
-
     /// Asked right before a write. What is to be sent can have been made before
     /// another request learned something of this login.
-    pub(crate) fn before_write(&mut self) -> Result<()> {
+    fn before_write(&mut self) -> Result<()> {
         let untouched = match &self.phase {
             Phase::Send { offset, .. } => *offset == 0,
             _ => return Ok(()),
@@ -425,9 +434,21 @@ impl Handshake {
         Ok(())
     }
 
-    /// Evidence emitted by the last call to received or log_in.
-    pub fn observation(&self) -> Observation {
-        self.observation
+    /// All facts from the most recent call to `received` or `log_in`, even
+    /// if it failed. Process them in order before acting on that result.
+    pub fn observations(&self) -> impl Iterator<Item = Observation> + use<> {
+        let evidence = &self.observation;
+        [
+            evidence.reply.map(Observation::Answered),
+            evidence.login.map(Observation::Judged),
+            evidence.password_done.then_some(Observation::PasswordDone),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
+    pub(crate) fn receiving(&self) -> bool {
+        matches!(self.phase, Phase::Read)
     }
 
     /// An HTTP proxy may open a tunnel without examining the credentials,
@@ -445,7 +466,7 @@ impl Handshake {
     }
 
     /// What was learned about the credentials since this was last asked.
-    pub(crate) fn news(&mut self) -> Option<LoginVerdict> {
+    fn news(&mut self) -> Option<LoginVerdict> {
         match &mut self.protocol {
             Protocol::Connect(h) => h.news.take(),
             Protocol::Socks4(_) => None,

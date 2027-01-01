@@ -1094,7 +1094,9 @@ fn http_dates_match_the_calendar_reading() {
     ] {
         assert_eq!(
             RetryAfter::parse(text, UnixSecond::EPOCH),
-            delay(text.as_bytes()).map(RetryAfter::DelaySeconds)
+            delay(text.as_bytes())
+                .map(std::time::Duration::from_secs)
+                .map(RetryAfter::Delay)
         );
     }
 }

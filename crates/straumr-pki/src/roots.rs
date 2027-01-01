@@ -24,7 +24,7 @@ pub use installed::{
 };
 #[cfg(feature = "webpki-roots")]
 pub use mozilla::{SkippedRoot, WebpkiRoots};
-pub use pem::{PemIndex, PemRoots, PemRootsError, SkippedPem};
+pub use pem::{PemRoots, PemRootsError};
 
 impl RootCertStore {
     /// Union of enabled sources. Feature unification may add sources.

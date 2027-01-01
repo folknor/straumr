@@ -1,5 +1,5 @@
 //! `basicConstraints` (RFC 5280 §4.2.1.9).
-use super::{Extension, Kind, certificate_count, read_default_false_boolean};
+use super::{CertificateCount, Extension, Kind, read_default_false_boolean};
 use crate::x509::{Error, Fault};
 use alloc::vec::Vec;
 use straumr_crypto::der::{OidBuf, Reader, encode_boolean, encode_integer, encode_sequence, tag};
@@ -8,7 +8,7 @@ use straumr_crypto::der::{OidBuf, Reader, encode_boolean, encode_integer, encode
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeclaredRole {
     EndEntity,
-    Ca { path_len: Option<u32> },
+    Ca { path_len: Option<CertificateCount> },
 }
 
 /// A critical basicConstraints extension.
@@ -20,7 +20,7 @@ pub fn basic_constraints(role: DeclaredRole) -> Extension {
             // pathLenConstraint is INTEGER. Encode as the minimal big-endian
             // unsigned magnitude; encode_integer adds a leading 0x00 if the
             // high bit would otherwise be set.
-            let be = n.to_be_bytes();
+            let be = n.0.to_be_bytes();
             body.extend_from_slice(&encode_integer(&be));
         }
     }
@@ -38,7 +38,7 @@ pub(crate) fn parse_basic_constraints(value: &[u8]) -> Result<DeclaredRole, Erro
     // `cA BOOLEAN DEFAULT FALSE`: an explicit FALSE is not DER.
     let is_ca = read_default_false_boolean(&mut seq, Fault::CaFalse)?;
     let path_len = if !seq.is_empty() {
-        Some(certificate_count(seq.read_tlv(tag::INTEGER)?)?)
+        Some(CertificateCount::read(seq.read_tlv(tag::INTEGER)?)?)
     } else {
         None
     };
@@ -47,7 +47,10 @@ pub(crate) fn parse_basic_constraints(value: &[u8]) -> Result<DeclaredRole, Erro
     Ok(role)
 }
 
-pub(super) fn declared_role(is_ca: bool, path_len: Option<u32>) -> Result<DeclaredRole, Error> {
+pub(super) fn declared_role(
+    is_ca: bool,
+    path_len: Option<CertificateCount>,
+) -> Result<DeclaredRole, Error> {
     if !is_ca && path_len.is_some() {
         return Err(Error::Malformed(Fault::PathLengthWithoutCa));
     }

@@ -34,7 +34,7 @@ pub struct Clocks {
     /// [keep the system's time](straumr_base::time::keeps_system_time) such a thread looks up now and then:
     /// one that reads every [`read_slice`](crate::TransportConfig::read_slice), and one that
     /// writes at least every tenth of a second. A [`Stream`](crate::blocking::Stream) of your
-    /// own is given all the time that is left for a write.
+    /// own gets the full write budget unless it chooses sliced writes.
     pub monotonic: Option<Arc<dyn Clock>>,
     /// Wall time for the HTTP Date field. A server whose clock knows no time adds none, as
     /// RFC 9110 has it (section 6.6.1), and one of the application's goes out as it is. The certificates of TLS clients are judged by the
@@ -113,7 +113,7 @@ pub(crate) fn look(clock: &dyn Clock) -> straumr_base::time::Remaining {
     }
 }
 
-#[cfg(all(test, any(feature = "web", feature = "tls")))]
+#[cfg(test)]
 pub(crate) fn system() -> Arc<dyn Clock> {
     Arc::new(SystemClock)
 }

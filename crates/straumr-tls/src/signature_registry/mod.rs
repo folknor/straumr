@@ -116,7 +116,13 @@ mod tests {
         assert_eq!(names(&sha256, Some(&rsa)).unwrap(), [0x0804]);
         assert_eq!(names(&sha256, Some(&pss)).unwrap(), [0x0809]);
         assert_eq!(names(&sha256, None).unwrap(), [0x0804, 0x0809]);
-        params = PssParams::new(HashId::Sha256, HashId::Sha256, 20);
+        params = PssParams::new(
+            straumr_crypto::rsa::PssDigests {
+                message: HashId::Sha256,
+                mask: HashId::Sha256,
+            },
+            20,
+        );
         assert_eq!(names(&Algorithm::rsa_pss(params), Some(&rsa)), None);
     }
 

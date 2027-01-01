@@ -13,9 +13,8 @@ use super::{
     scanner::HeadScanner,
 };
 use crate::{
-    BodyLength, ContinueState, HandOff, Headers, HttpRule, Limits, TargetForm, UsageError,
+    ContinueState, HandOff, Headers, HttpRule, Limits, TargetForm, UsageError,
     grammar::{Protocol, Selection},
-    out::OutBody,
 };
 
 /// The error for sending a body the server declined (a final status in
@@ -49,14 +48,14 @@ pub enum ClientEvent<'a> {
     /// [`Body`](ClientEvent::Body) events, then
     /// [`ResponseEnd`](ClientEvent::ResponseEnd). Interim (1xx) responses
     /// before it are skipped unless
-    /// [`set_report_informational`](ClientConn::set_report_informational)
+    /// [`set_informational`](ClientConn::set_informational)
     /// asked for them; either way they count against
     /// [`Limits::max_interim`](crate::Limits::max_interim) and, together,
     /// [`Limits::max_interim_bytes`](crate::Limits::max_interim_bytes).
     Response(ResponseHead<'a>),
     /// An interim response other than `101` (for example `103 Early Hints`,
     /// or `102 Processing`), only with
-    /// [`set_report_informational(true)`](ClientConn::set_report_informational).
+    /// [`set_informational(Informational::Report)`](ClientConn::set_informational).
     /// The final response follows.
     Informational(ResponseHead<'a>),
     /// The server answered `100 Continue` to a request built with
@@ -67,7 +66,7 @@ pub enum ClientEvent<'a> {
     Body(&'a [u8]),
     /// The response's trailer fields, just before
     /// [`ResponseEnd`](ClientEvent::ResponseEnd): only with
-    /// [`set_report_trailers(true)`](ClientConn::set_report_trailers) and a
+    /// [`set_trailers(Trailers::Report)`](ClientConn::set_trailers) and a
     /// non-empty trailer section.
     ///
     /// Fields that trailers may not hold are dropped, so there is no event
@@ -155,12 +154,12 @@ struct InterimBudget {
 
 impl InterimBudget {
     fn charge(&mut self, len: usize, limits: &Limits) -> Result<(), HttpRule> {
-        if self.count == limits.max_interim() {
+        if self.count == limits.max_interim().0 {
             return Err(limits.over_interim().into());
         }
         self.count += 1;
         self.bytes = self.bytes.saturating_add(len);
-        if self.bytes > limits.max_interim_bytes() {
+        if self.bytes > limits.max_interim_bytes().0 {
             return Err(limits.over_interim_bytes().into());
         }
         Ok(())
@@ -238,7 +237,7 @@ pub struct ClientConn {
     head: HeadScanner,
     trailers: HeadScanner,
     state: ClientState,
-    report_interim: bool,
+    report_interim: super::Informational,
     trailer_mode: TrailerMode,
 }
 
@@ -302,7 +301,7 @@ impl ClientConn {
             head: HeadScanner::new(),
             trailers: HeadScanner::new(),
             state: ClientState::Idle,
-            report_interim: false,
+            report_interim: super::Informational::Discard,
             trailer_mode: TrailerMode::Discard,
         }
     }
@@ -312,7 +311,7 @@ impl ClientConn {
     /// # Examples
     ///
     /// ```
-    /// assert_eq!(straumr_http_core::h1::ClientConn::new().limits().max_headers(), 100);
+    /// assert_eq!(straumr_http_core::h1::ClientConn::new().limits().max_headers().0, 100);
     /// ```
     #[must_use]
     pub fn limits(&self) -> &Limits {
@@ -748,7 +747,7 @@ impl ClientConn {
                     self.next_head();
                     return Ok(ClientEvent::Continue);
                 }
-                if self.report_interim {
+                if self.report_interim == super::Informational::Report {
                     *phase = ReceivePhase::Interim(*budget, info);
                     return Ok(ClientEvent::Informational(self.view()));
                 }
@@ -933,9 +932,9 @@ impl ClientConn {
         }
     }
 
-    /// When `true`, each interim response other than `101` (for example
+    /// With `Report`, each interim response other than `101` (for example
     /// `103 Early Hints`) is reported as [`ClientEvent::Informational`]
-    /// before the final response; when `false` (the default) they are
+    /// before the final response; when `Discard` (the default) they are
     /// skipped. A `100` that ends a wait is always reported as
     /// [`ClientEvent::Continue`] instead. Interim responses count against
     /// [`Limits::max_interim`](crate::Limits::max_interim) either way.
@@ -946,7 +945,7 @@ impl ClientConn {
     /// use straumr_http_core::h1::{ClientConn, ClientEvent, Request};
     ///
     /// let mut conn = ClientConn::new();
-    /// conn.set_report_informational(true);
+    /// conn.set_informational(straumr_http_core::h1::Informational::Report);
     /// conn.send_request(&Request::get("/").header("host", "a"), &mut Vec::new())?;
     /// let _ = conn.feed(b"HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n");
     /// let ClientEvent::Informational(hints) = conn.poll()? else { panic!() };
@@ -955,14 +954,14 @@ impl ClientConn {
     /// assert!(matches!(conn.poll()?, ClientEvent::Response(r) if r.status() == 204));
     /// # Ok::<(), std::io::Error>(())
     /// ```
-    pub fn set_report_informational(&mut self, report: bool) {
+    pub fn set_informational(&mut self, report: super::Informational) {
         self.report_interim = report;
     }
 
-    /// When `true`, a response's trailer fields are kept (bounded by the
+    /// With `Report`, a response's trailer fields are kept (bounded by the
     /// trailer budgets of [`Limits`]) and reported as
     /// [`ClientEvent::Trailers`] just before [`ClientEvent::ResponseEnd`];
-    /// when `false` (the default) they are validated and discarded.
+    /// when `Discard` (the default) they are validated and discarded.
     /// A proxy needs them to pass them on, and nobody else can tell it of them.
     ///
     /// The setting when the section completes applies to every field in it.
@@ -973,7 +972,7 @@ impl ClientConn {
     /// use straumr_http_core::h1::{ClientConn, ClientEvent, Request};
     ///
     /// let mut conn = ClientConn::new();
-    /// conn.set_report_trailers(true);
+    /// conn.set_trailers(straumr_http_core::h1::Trailers::Report);
     /// conn.send_request(&Request::get("/").header("host", "a"), &mut Vec::new())?;
     /// let _ = conn.feed(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\nServer-Timing: db;dur=5\r\n\r\n");
     /// let mut saw = false;
@@ -987,7 +986,7 @@ impl ClientConn {
     /// assert!(saw);
     /// # Ok::<(), std::io::Error>(())
     /// ```
-    pub fn set_report_trailers(&mut self, report: bool) {
+    pub fn set_trailers(&mut self, report: super::Trailers) {
         self.trailer_mode = TrailerMode::reporting(report);
     }
 

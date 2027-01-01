@@ -1097,17 +1097,19 @@ mod tests {
         let decoded = list(&fields);
         let section = decoded.complete().unwrap();
         let exact = Limits::new()
-            .try_with_max_header_bytes(14)
+            .try_with_max_header_bytes(crate::ByteCount(14))
             .unwrap()
-            .try_with_max_headers(2)
+            .try_with_max_headers(crate::FieldCount(2))
             .unwrap();
         assert_eq!(response_budget(section, &exact), Ok(()));
-        let short = exact.try_with_max_header_bytes(13).unwrap();
+        let short = exact
+            .try_with_max_header_bytes(crate::ByteCount(13))
+            .unwrap();
         assert_eq!(
             response_budget(section, &short),
             Err(short.over_header_bytes())
         );
-        let one = exact.try_with_max_headers(1).unwrap();
+        let one = exact.try_with_max_headers(crate::FieldCount(1)).unwrap();
         assert_eq!(response_budget(section, &one), Err(one.over_headers()));
     }
 
@@ -1115,9 +1117,9 @@ mod tests {
     #[test]
     fn trailers_over_a_limit_of_http1_are_refused_for_the_first_of_them() {
         let limits = Limits::new()
-            .try_with_max_trailer_bytes(40)
-            .and_then(|l| l.try_with_max_trailer_fields(2))
-            .and_then(|l| l.try_with_max_field_line(20))
+            .try_with_max_trailer_bytes(crate::ByteCount(40))
+            .and_then(|l| l.try_with_max_trailer_fields(crate::FieldCount(2)))
+            .and_then(|l| l.try_with_max_field_line(crate::ByteCount(20)))
             .unwrap();
         // As lines of 6 bytes, of 21 and of 41.
         let (short, long, huge) = ([b'v'; 1], [b'v'; 16], [b'v'; 36]);
@@ -1137,7 +1139,9 @@ mod tests {
             assert_eq!(read.err(), over.map(Rejection::OverLimit), "{sent:?}");
         }
         // Where the section has less room left than a line, that is what is too small.
-        let limits = limits.try_with_max_trailer_bytes(20).unwrap();
+        let limits = limits
+            .try_with_max_trailer_bytes(crate::ByteCount(20))
+            .unwrap();
         assert_eq!(
             check_trailer_limits(list(&[long]).complete().unwrap(), &limits),
             Err(Rejection::OverLimit(limits.over_trailer_bytes()))

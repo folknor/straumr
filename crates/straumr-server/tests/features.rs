@@ -20,6 +20,8 @@ macro_rules! absent {
 absent!(FieldError, Silent, DriverFault);
 #[cfg(not(feature = "json"))]
 absent!(JsonPosition);
+#[cfg(not(any(feature = "json", feature = "extract")))]
+absent!(ContentProblem);
 #[cfg(not(feature = "multipart"))]
 absent!(MultipartLimit, MultipartProblem);
 #[cfg(not(any(feature = "json", feature = "form", feature = "multipart")))]

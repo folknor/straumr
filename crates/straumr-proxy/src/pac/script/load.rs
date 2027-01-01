@@ -78,3 +78,9 @@ fn load_text(text: &str, budget: &Cutoff, runtime: &Runtime) -> Loaded {
         Err(_) => Loaded::failed(Cause::Evaluate(ScriptFailure::Engine)),
     }
 }
+
+#[cfg(test)]
+mod tests;
+
+#[cfg(test)]
+mod discovery_tests;

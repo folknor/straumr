@@ -7,7 +7,7 @@ use crate::{CertificatePolicy, CertificateReason, CrlStore, RootCertStore};
 use crate::{OcspCheckError, OcspCheckOptions};
 use straumr_base::time::UnixSecond;
 use straumr_crypto::keys::AnyPublicKey;
-use straumr_crypto::mldsa::{ParameterSet, PrivateKey};
+use straumr_crypto::mldsa::{MlDsaPrivateKey, ParameterSet};
 use straumr_crypto::rng::{CryptoRng, RngCore, RngError};
 
 const SETS: [(ParameterSet, AlgorithmId); 3] = [
@@ -130,7 +130,7 @@ fn mixed_issuance_and_revocation() {
     let ec = CertSigner::Ecdsa(&ec);
     let now = Time::from_unix(UnixSecond::new(100));
     for (set, id) in SETS {
-        let private = PrivateKey::from_seed(set, &[2; 32]);
+        let private = MlDsaPrivateKey::from_seed(set, &[2; 32]);
         let ml = CertSigner::MlDsa(&private);
         let policy = SignaturePolicy::private().permit(id);
         for (issuer, subject) in [(&ml, &ec), (&ec, &ml)] {
@@ -229,7 +229,7 @@ fn mixed_issuance_and_revocation() {
 
 #[test]
 fn external_issuance_binds_the_algorithm_and_the_exact_signed_bytes() {
-    let key = PrivateKey::from_seed(ParameterSet::MlDsa65, &[3; 32]);
+    let key = MlDsaPrivateKey::from_seed(ParameterSet::MlDsa65, &[3; 32]);
     let signer = CertSigner::MlDsa(&key);
     let public = signer.public_key();
     let ca = DistinguishedName::common_name("authority");

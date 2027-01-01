@@ -140,7 +140,7 @@ const fn scheme(id: AlgorithmId) -> Option<Scheme> {
     let (code, family, defined) = match id.algorithm() {
         A::Ecdsa(hash) => {
             if let Some(curve) = id.curve() {
-                if curve.natural_hash() as u8 != hash as u8 {
+                if !curve.natural_hash().same(hash) {
                     return None;
                 }
                 (ecdsa_scheme(hash), Family::Ecdsa, Defined::Tls13)

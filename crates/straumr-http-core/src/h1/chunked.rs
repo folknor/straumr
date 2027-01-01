@@ -384,7 +384,9 @@ mod tests {
             run(b"5\r\nhello\r\n0\r\n\r\n", 64, &limits).err(),
             Some(crate::BodyLimit(4).exceeded().into())
         );
-        let limits = Limits::new().try_with_max_trailer_fields(1).unwrap();
+        let limits = Limits::new()
+            .try_with_max_trailer_fields(crate::FieldCount(1))
+            .unwrap();
         assert_eq!(
             run(b"0\r\nA: 1\r\nB: 2\r\n\r\n", 64, &limits).err(),
             Some(HttpRule::from(limits.over_trailer_fields()).into())

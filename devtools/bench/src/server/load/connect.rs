@@ -48,9 +48,12 @@ fn hear(event: EventRef<'_>) {
             | Server::ServerAccepted { .. }
             | Server::ServerTlsEstablished { .. }
             | Server::ServerEventsDropped { .. }
-            | Server::ServerStopping { forced: false, .. }
-            | Server::ServerDrained { survivors: 0, .. },
+            | Server::ServerStopping {
+                kind: straumr_server::StopKind::Graceful,
+                ..
+            },
         ) => {}
+        Some(Server::ServerDrained { report, .. }) if report.survivors() == 0 => {}
         _ => {
             TROUBLES.fetch_add(1, Relaxed);
             let _first = TROUBLE.set(event.retain());

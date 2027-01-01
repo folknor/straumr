@@ -36,7 +36,7 @@ impl ProxyConnector {
         mode: Mode,
         left: straumr_base::time::Remaining,
     ) -> (DownList, Reader, Vec<RouteCandidate<'a>>) {
-        let down = self.memory.down();
+        let down = self.config.memory.down();
         let reader = self.reader(left, routes);
         let ordered = down.has_winners(asked, reader);
         let candidates = RouteCandidate::list(routes, mode);
@@ -56,7 +56,7 @@ impl ProxyConnector {
     pub(super) fn reader(&self, left: straumr_base::time::Remaining, routes: &[Route]) -> Reader {
         let count = attempt::divisor(routes.len());
         Reader {
-            ttl: self.down_ttl,
+            ttl: self.config.down_ttl,
             share: left.timeout().share(count).budget(),
         }
     }
@@ -64,12 +64,12 @@ impl ProxyConnector {
     /// The time under a deadline from outside, and whose limit it is.
     #[cfg(feature = "http-connector")]
     pub(crate) fn within(&self, outer: &Cutoff) -> (Cutoff, TimeLimit) {
-        Self::capped(outer, self.timeout)
+        Self::capped(outer, self.config.timeout)
     }
     /// This connector's own time from now, whatever limits it from outside.
     #[cfg(feature = "http-connector")]
     pub(crate) fn lookup_budget(&self, outer: &Cutoff) -> (Cutoff, Cutoff, TimeLimit) {
-        Self::budget(outer, self.timeout)
+        Self::budget(outer, self.config.timeout)
     }
     #[cfg(feature = "http-connector")]
     pub(crate) fn capped(outer: &Cutoff, own: straumr_base::time::Timeout) -> (Cutoff, TimeLimit) {
@@ -94,7 +94,8 @@ impl ProxyConnector {
         connection: Option<straumr_base::ids::ClientConnection>,
     ) -> Connected<Vec<Route>> {
         let lookup = async {
-            self.resolver
+            self.config
+                .resolver
                 .lookup_async(target)
                 .await
                 .map_err(SelectionFailure::Lookup)
@@ -137,11 +138,13 @@ impl ProxyConnector {
         key: &Key,
         attempt: Option<Weak<dyn Helped>>,
     ) -> crate::error::HandshakeResult<Permit> {
-        let logins = &self.memory.logins;
-        logins.admit(route, key, self.login_backoff, attempt).await
+        let logins = &self.config.memory.logins;
+        logins
+            .admit(route, key, self.config.login_backoff, attempt)
+            .await
     }
     /// Until a login could have its turn, which it does not take.
     pub(crate) async fn login_is_free(&self, key: &Key) -> crate::error::HandshakeResult<()> {
-        self.memory.logins.free(key).await
+        self.config.memory.logins.free(key).await
     }
 }

@@ -575,11 +575,17 @@ mod drive {
         output: std::rc::Rc<std::cell::RefCell<Vec<u8>>>,
     }
     impl straumr_server::blocking::Stream for Chunks {
+        fn write_policy(&self) -> straumr_server::blocking::WritePolicy {
+            straumr_server::blocking::WritePolicy::Whole
+        }
+        fn has_left(&self) -> bool {
+            true
+        }
         fn read_within(
             &mut self,
             buf: &mut [u8],
             _: Wait,
-            _: straumr_base::time::Remaining,
+            _: straumr_server::blocking::Bounds<'_>,
         ) -> std::io::Result<usize> {
             let Some(next) = self.input.front_mut() else {
                 return Ok(0);
@@ -594,15 +600,18 @@ mod drive {
         fn write_within(
             &mut self,
             data: &[u8],
-            _: straumr_base::time::Remaining,
+            _: straumr_server::blocking::Bounds<'_>,
         ) -> std::io::Result<usize> {
             self.output.borrow_mut().extend_from_slice(data);
             Ok(data.len())
         }
-        fn flush_within(&mut self, _: straumr_base::time::Remaining) -> std::io::Result<()> {
+        fn flush_within(&mut self, _: straumr_server::blocking::Bounds<'_>) -> std::io::Result<()> {
             Ok(())
         }
-        fn finish_writing(&mut self, _: straumr_base::time::Remaining) -> std::io::Result<()> {
+        fn finish_writing(
+            &mut self,
+            _: straumr_server::blocking::Bounds<'_>,
+        ) -> std::io::Result<()> {
             Ok(())
         }
     }

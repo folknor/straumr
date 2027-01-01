@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/*",
+    "devtools/autobahn",
     "devtools/bench",
     "devtools/fuzz",
     "devtools/fuzz-engine",

@@ -242,7 +242,7 @@ fn a_crl_counts_by_its_number() {
 
     // A current, numbered list signed by a namesake with a different
     // kind of key gives the same diagnostic as a spoiled signature.
-    let ml = straumr_crypto::mldsa::PrivateKey::from_seed(
+    let ml = straumr_crypto::mldsa::MlDsaPrivateKey::from_seed(
         straumr_crypto::mldsa::ParameterSet::MlDsa44,
         &[7; 32],
     );
@@ -298,7 +298,13 @@ fn a_crl_counts_by_its_number() {
         assert_eq!(crls.add_der(crl.to_der().to_vec()), Err(refused.clone()));
         assert_eq!(crls.add_pem(&crl.to_pem()), Err(refused.clone()));
         let bundle = crls.add_all_pem(&crl.to_pem()).unwrap_err();
-        assert_eq!(bundle.skipped, [(crate::PemBlockIndex(0), refused.clone())]);
+        assert_eq!(
+            bundle.skipped,
+            [crate::SkippedPem {
+                index: crate::PemIndex(0),
+                reason: refused.clone()
+            }]
+        );
         assert!(crls.is_empty());
 
         let staple = StapledCrl::from_der(crl.to_der()).unwrap();
@@ -322,7 +328,13 @@ fn a_crl_counts_by_its_number() {
         let pem = alloc::format!("{}\n{}", clean.to_pem(), crl.to_pem());
         let report = crls.add_all_pem(&pem).unwrap();
         assert_eq!((report.accepted, report.loaded), (1, 1));
-        assert_eq!(report.skipped, [(crate::PemBlockIndex(1), refused.clone())]);
+        assert_eq!(
+            report.skipped,
+            [crate::SkippedPem {
+                index: crate::PemIndex(1),
+                reason: refused.clone()
+            }]
+        );
         assert_eq!(
             crl.into_list().and_then(|list| crls.add(list)),
             Err(refused)
@@ -994,7 +1006,7 @@ fn crl_verification_budget_is_bounded_but_not_tight() {
 /// good in every other respect, count or do not.
 #[test]
 fn a_crl_is_signed_with_what_the_policy_permits() {
-    use super::super::{keys::IssuerKey, search::SignatureWork};
+    use super::super::{keys::IssuerKey, search::work::SignatureWork};
     use crate::issue::fixtures::CrlFixture;
     use crate::x509::CertSigner;
     use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
@@ -1013,13 +1025,13 @@ fn a_crl_is_signed_with_what_the_policy_permits() {
             .permit(AlgorithmId::MlDsa65)
             .permit(AlgorithmId::MlDsa44)
     };
-    use straumr_crypto::mldsa::{ParameterSet, PrivateKey};
+    use straumr_crypto::mldsa::{MlDsaPrivateKey, ParameterSet};
     let keys = [
         ParameterSet::MlDsa44,
         ParameterSet::MlDsa65,
         ParameterSet::MlDsa87,
     ]
-    .map(|set| PrivateKey::from_seed(set, &[7; 32]));
+    .map(|set| MlDsaPrivateKey::from_seed(set, &[7; 32]));
     for (signer, by_public, by_the_ban, by_private) in [
         (CertSigner::MlDsa(&keys[0]), false, false, false),
         (CertSigner::MlDsa(&keys[1]), false, false, false),

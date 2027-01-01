@@ -238,15 +238,6 @@ pub(super) fn first_message() -> [u8; 12] {
     prefix
 }
 
-#[test]
-fn recognize_generated_negotiate() {
-    let message = negotiate();
-    assert!(super::begins_ntlm(&message));
-    assert!(super::begins_ntlm(
-        &[b"wrapped".as_slice(), &message].concat()
-    ));
-}
-
 fn negotiate() -> Vec<u8> {
     let mut m = first_message().to_vec();
     m.extend_from_slice(&FLAGS.to_le_bytes());
@@ -508,6 +499,15 @@ fn authenticate(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn recognize_generated_negotiate() {
+        let message = negotiate();
+        assert!(crate::auth::begins_ntlm(&message));
+        assert!(crate::auth::begins_ntlm(
+            &[b"wrapped".as_slice(), &message].concat()
+        ));
+    }
+
     use super::*;
     use crate::util::hex;
     use straumr_test_support::{from_hex, from_hex_vec};

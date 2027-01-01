@@ -84,7 +84,6 @@ impl CrlFixture {
         issuer_ski: &KeyIdentifier,
     ) -> Result<Unsigned<CertificateRevocationList, CrlError>, Error> {
         check_issuance(sig_alg)?;
-        let algid = sig_alg.algorithm_identifier();
         let tbs = encode_tbs_cert_list(
             self.issuer.encoded(),
             &self.this_update,
@@ -94,10 +93,10 @@ impl CrlFixture {
                 crl_number_extension(self.crl_number.magnitude()),
                 authority_key_identifier(issuer_ski),
             ],
-            &algid,
+            sig_alg,
         )?;
         let records = self.entries.len();
-        Ok(Unsigned::new(tbs, sig_alg, move |fields| {
+        Ok(Unsigned::new(tbs, move |fields| {
             let der = encode_sequence(&fields);
             let budget = ParseBudget {
                 bytes: der.len(),

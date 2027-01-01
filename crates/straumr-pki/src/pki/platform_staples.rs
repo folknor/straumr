@@ -1,12 +1,12 @@
 //! The stapled OCSP responses on a path that a platform accepted by its own trust.
-use super::error::{CertificateReason, Fault, PathLimit};
+use super::error::{CertificateReason, Fault};
 use super::revocation::{Pair, Staple};
-use super::search::SignatureWork;
+use super::search::work::SignatureWork;
 use super::{Judgement, Presentation};
+use crate::OcspCheckOptions;
 use crate::model::StapleRejection;
 use crate::signature_registry::SignaturePolicy;
-use crate::x509::{Error, OcspCertStatus, OcspError};
-use crate::{OcspCheckError, OcspCheckOptions};
+use crate::x509::{OcspCertStatus, OcspError};
 use alloc::collections::BTreeMap;
 
 /// The checks of one judgement. All of them debit one allowance of signatures, and what they
@@ -65,7 +65,9 @@ impl<'a> StapleChecks<'a> {
                         }
                         OcspCertStatus::Unknown => StapleRejection::StatusUnknown,
                     },
-                    Err(error) => of_check(&error)?,
+                    Err(error) => {
+                        StapleRejection::of_check(&error).map_err(CertificateReason::from)?
+                    }
                 }
             }
         };
@@ -95,39 +97,6 @@ fn of_response(error: &OcspError) -> StapleRejection {
     }
 }
 
-fn of_check(error: &OcspCheckError) -> Result<StapleRejection, Fault> {
-    Ok(match error {
-        OcspCheckError::SignatureLimit => {
-            return Err(CertificateReason::Limit(PathLimit::Signatures).into());
-        }
-        OcspCheckError::KeyPolicy
-        | OcspCheckError::SignaturePolicy
-        | OcspCheckError::X509(Error::UnsupportedAlgorithm) => StapleRejection::Algorithm,
-        OcspCheckError::InvalidSignature(_) => StapleRejection::Signature,
-        // What is left to read once there is a pair are the certificates in the response.
-        OcspCheckError::Embedded(..)
-        | OcspCheckError::X509(_)
-        | OcspCheckError::ResponderId
-        | OcspCheckError::ResponderIssuer
-        | OcspCheckError::ResponderKeyUsage
-        | OcspCheckError::ResponderCa
-        | OcspCheckError::ResponderSignature(_)
-        | OcspCheckError::ResponderPurpose
-        | OcspCheckError::ResponderCriticalExtension(_)
-        | OcspCheckError::ResponderValidity => StapleRejection::Signer,
-        OcspCheckError::NoMatchingResponse => StapleRejection::NoMatchingEntry,
-        OcspCheckError::InvalidTime
-        | OcspCheckError::FutureThisUpdate
-        | OcspCheckError::Stale
-        | OcspCheckError::MaxAgeExceeded => StapleRejection::NotCurrent,
-        OcspCheckError::Extension(_)
-        // No nonce is asked for.
-        | OcspCheckError::NonceMissing
-        | OcspCheckError::InvalidNonce(_)
-        | OcspCheckError::NonceMismatch => StapleRejection::Unreadable,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -135,8 +104,9 @@ mod tests {
     #[test]
     fn exhaustion_is_never_an_algorithm_skip() {
         assert_eq!(
-            of_check(&OcspCheckError::SignatureLimit),
-            Err(CertificateReason::Limit(PathLimit::Signatures).into())
+            StapleRejection::of_check(&crate::OcspCheckError::SignatureLimit)
+                .map_err(CertificateReason::from),
+            Err(CertificateReason::Limit(crate::PathLimit::Signatures))
         );
     }
 }

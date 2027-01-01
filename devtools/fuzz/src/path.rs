@@ -316,12 +316,16 @@ fn some_extension(rng: &mut Rng) -> Option<Extension> {
             policy_mappings(&pairs)
         }
         5 | 6 => policy_constraints(straumr_pki::x509::extension::PolicyCounters {
-            require_explicit: first,
-            inhibit_mapping: second,
+            require_explicit: first.map(straumr_pki::x509::CertificateCount),
+            inhibit_mapping: second.map(straumr_pki::x509::CertificateCount),
         }),
-        7 => Ok(inhibit_any_policy(first.unwrap_or(3))),
+        7 => Ok(inhibit_any_policy(straumr_pki::x509::CertificateCount(
+            first.unwrap_or(3),
+        ))),
         8 => Ok(basic_constraints(if first.is_some() || second.is_some() {
-            straumr_pki::x509::DeclaredRole::Ca { path_len: first }
+            straumr_pki::x509::DeclaredRole::Ca {
+                path_len: first.map(straumr_pki::x509::CertificateCount),
+            }
         } else {
             straumr_pki::x509::DeclaredRole::EndEntity
         })),
@@ -504,7 +508,7 @@ fn seeds() -> Vec<Seed> {
     };
     let demand = || {
         policy_constraints(straumr_pki::x509::extension::PolicyCounters {
-            require_explicit: Some(0),
+            require_explicit: Some(straumr_pki::x509::CertificateCount(0)),
             inhibit_mapping: None,
         })
         .unwrap()
@@ -565,7 +569,10 @@ fn seeds() -> Vec<Seed> {
         root.issue(
             &authority,
             2,
-            &issuing(&[asserts(&[any]), inhibit_any_policy(0)]),
+            &issuing(&[
+                asserts(&[any]),
+                inhibit_any_policy(straumr_pki::x509::CertificateCount(0)),
+            ]),
         ),
         authority.issue(&renewed, 4, &issuing(&[asserts(&[any])])),
     ]
@@ -609,8 +616,8 @@ fn seeds() -> Vec<Seed> {
                 0,
                 &[
                     policy_constraints(straumr_pki::x509::extension::PolicyCounters {
-                        require_explicit: Some(0),
-                        inhibit_mapping: Some(0),
+                        require_explicit: Some(straumr_pki::x509::CertificateCount(0)),
+                        inhibit_mapping: Some(straumr_pki::x509::CertificateCount(0)),
                     })
                     .unwrap(),
                 ],
@@ -624,7 +631,10 @@ fn seeds() -> Vec<Seed> {
             three(
                 0,
                 &[demand()],
-                &[asserts(&[one]), inhibit_any_policy(0)],
+                &[
+                    asserts(&[one]),
+                    inhibit_any_policy(straumr_pki::x509::CertificateCount(0)),
+                ],
                 &[host(), asserts(&[any])],
             ),
             &["refused policy"],

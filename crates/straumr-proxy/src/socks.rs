@@ -47,9 +47,9 @@ macro_rules! replies {
         pub struct $name(u8);
         impl $name {
             $($(#[$vmeta])* pub const $variant: Self = Self($code);)*
-            /// Decode the status of a CONNECT request.
-            pub fn decode(code: u8) -> Result<(), Self> {
-                if code == $success { Ok(()) } else { Err(Self(code)) }
+            /// The refusal represented by this reply, or `None` for success.
+            pub fn refusal(code: u8) -> Option<Self> {
+                (code != $success).then_some(Self(code))
             }
             /// The byte that the proxy sent.
             pub fn code(self) -> u8 { self.0 }
@@ -96,13 +96,13 @@ mod tests {
     #[test]
     fn a_code_means_what_its_version_says() {
         for code in 0..=u8::MAX {
-            let four = Socks4Reply::decode(code);
-            let five = Socks5Reply::decode(code);
-            assert_eq!(four.is_ok(), code == 90);
-            assert_eq!(five.is_ok(), code == 0);
+            let four = Socks4Reply::refusal(code);
+            let five = Socks5Reply::refusal(code);
+            assert_eq!(four.is_none(), code == 90);
+            assert_eq!(five.is_none(), code == 0);
             for (version, refusal, known) in [
-                (4, four.err().map(SocksReply::V4), (91..=93).contains(&code)),
-                (5, five.err().map(SocksReply::V5), (1..=8).contains(&code)),
+                (4, four.map(SocksReply::V4), (91..=93).contains(&code)),
+                (5, five.map(SocksReply::V5), (1..=8).contains(&code)),
             ] {
                 if let Some(reply) = refusal {
                     assert_eq!((reply.version(), reply.code()), (version, code));
@@ -110,7 +110,10 @@ mod tests {
                 }
             }
         }
-        assert_eq!(Socks5Reply::decode(5), Err(Socks5Reply::CONNECTION_REFUSED));
-        assert_eq!(Socks4Reply::decode(91), Err(Socks4Reply::REJECTED));
+        assert_eq!(
+            Socks5Reply::refusal(5),
+            Some(Socks5Reply::CONNECTION_REFUSED)
+        );
+        assert_eq!(Socks4Reply::refusal(91), Some(Socks4Reply::REJECTED));
     }
 }

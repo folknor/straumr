@@ -4,7 +4,9 @@ use std::{
     net::{TcpListener, TcpStream},
     process::{Child, Stdio},
 };
+use straumr_crypto::{ec::CurveId as Curve, hash::HashId, mldsa::ParameterSet};
 use straumr_test_support::{Peer as Socket, eventually};
+use straumr_test_tls::KeyKind;
 use straumr_tls::{
     TlsStream,
     tls::{
@@ -46,7 +48,7 @@ fn bound(s: TcpStream) -> Socket {
     Socket::new(s, straumr_test_support::patience())
 }
 
-fn exchange(code: u16, suite: &str, group: &str, kind: &str, scheme: &str) {
+fn exchange(code: u16, suite: &str, group: &str, kind: KeyKind, scheme: &str) {
     scenario(code, suite, group, kind, scheme, Case::Normal);
 }
 
@@ -157,7 +159,7 @@ fn openssl_secp384r1_mlkem1024() {
             0x1302,
             "TLS_AES_256_GCM_SHA384",
             "SecP384r1MLKEM1024",
-            "p384",
+            KeyKind::Ec(Curve::P384),
             "",
             case,
         );
@@ -175,7 +177,7 @@ fn openssl_clients_meet_the_groups_of_a_public_server() {
     else {
         return;
     };
-    let (key, cert, _, _) = straumr_test_tls::identity("rsa");
+    let (key, cert, _, _) = straumr_test_tls::identity(KeyKind::Rsa);
     let scratch = straumr_test_support::Scratch::new("public-server");
     let dir = scratch.path();
     fs::write(dir.join("cert.pem"), cert.to_pem()).unwrap();
@@ -251,7 +253,7 @@ fn openssl_servers_meet_the_groups_of_a_public_client() {
     else {
         return;
     };
-    let (_, cert, pem, roots) = straumr_test_tls::identity("rsa");
+    let (_, cert, pem, roots) = straumr_test_tls::identity(KeyKind::Rsa);
     let scratch = straumr_test_support::Scratch::new("public-client");
     let dir = scratch.path();
     fs::write(dir.join("cert.pem"), cert.to_pem()).unwrap();
@@ -322,7 +324,7 @@ fn openssl_secp384r1_mlkem1024_malformed_shares() {
             0x1301,
             "TLS_AES_128_GCM_SHA256",
             "SecP384r1MLKEM1024",
-            "p384",
+            KeyKind::Ec(Curve::P384),
             "",
             Case::BadShare(damage),
         );
@@ -331,19 +333,23 @@ fn openssl_secp384r1_mlkem1024_malformed_shares() {
 
 #[test]
 fn openssl_mldsa() {
-    for scheme in ["mldsa44", "mldsa65", "mldsa87"] {
+    for (set, scheme) in [
+        (ParameterSet::MlDsa44, "mldsa44"),
+        (ParameterSet::MlDsa65, "mldsa65"),
+        (ParameterSet::MlDsa87, "mldsa87"),
+    ] {
         for case in [Case::Normal, Case::Mutual, Case::Retry, Case::MutualRetry] {
             for (code, suite, group) in [
                 (0x1302, "TLS_AES_256_GCM_SHA384", "SecP384r1MLKEM1024"),
                 (0x1301, "TLS_AES_128_GCM_SHA256", "X25519MLKEM768"),
             ] {
-                scenario(code, suite, group, scheme, scheme, case);
+                scenario(code, suite, group, KeyKind::MlDsa(set), scheme, case);
             }
         }
     }
 }
 
-fn scenario(code: u16, suite: &str, group: &str, kind: &str, scheme: &str, case: Case) {
+fn scenario(code: u16, suite: &str, group: &str, kind: KeyKind, scheme: &str, case: Case) {
     let openssl = straumr_test_support::test_peer(straumr_test_support::HostTool::OpenSsl);
     use straumr_tls::tls::{AlertDescription, ClientAuth, Error, Mismatch, NamedGroup};
     eprintln!("{suite} {group} {scheme} {case:?}");
@@ -358,9 +364,9 @@ fn scenario(code: u16, suite: &str, group: &str, kind: &str, scheme: &str, case:
     let retry = matches!(case, Case::Retry | Case::MutualRetry);
     let mutual = matches!(case, Case::Mutual | Case::MutualRetry);
     let pq = match kind {
-        "mldsa44" => Some(0x0904),
-        "mldsa65" => Some(0x0905),
-        "mldsa87" => Some(0x0906),
+        KeyKind::MlDsa(ParameterSet::MlDsa44) => Some(0x0904),
+        KeyKind::MlDsa(ParameterSet::MlDsa65) => Some(0x0905),
+        KeyKind::MlDsa(ParameterSet::MlDsa87) => Some(0x0906),
         _ => None,
     };
     let auth = if pq.is_some() {
@@ -380,8 +386,8 @@ fn scenario(code: u16, suite: &str, group: &str, kind: &str, scheme: &str, case:
     // In TLS 1.2 the offer also constrains the certificate's curve.
     if !v13
         && let Some(curve) = match kind {
-            "p256" => Some(NamedGroup::Secp256r1),
-            "p384" => Some(NamedGroup::Secp384r1),
+            KeyKind::Ec(Curve::P256) => Some(NamedGroup::Secp256r1),
+            KeyKind::Ec(Curve::P384) => Some(NamedGroup::Secp384r1),
             _ => None,
         }
         && curve != target
@@ -457,7 +463,7 @@ fn scenario(code: u16, suite: &str, group: &str, kind: &str, scheme: &str, case:
         ) {
             continue;
         }
-        if server && kind == "p521" {
+        if server && kind == KeyKind::Ec(Curve::P521) {
             assert_eq!(
                 ours.as_ref().err(),
                 Some(&straumr_tls::tls::ConfigError::IdentityNotPermitted(
@@ -619,7 +625,7 @@ fn scenario(code: u16, suite: &str, group: &str, kind: &str, scheme: &str, case:
         let handshake = TlsStream::new(socket, conn);
         // No handshake is signed with PKCS#1 and SHA-512 or with P-521, whoever is the
         // server, and ours has neither X25519 nor P-256 for the key exchange.
-        let no_scheme = scheme == "rsa_pkcs1_sha512" || kind == "p521";
+        let no_scheme = scheme == "rsa_pkcs1_sha512" || kind == KeyKind::Ec(Curve::P521);
         if no_scheme || (server && no_group) {
             let error = handshake.expect_err("nothing in common");
             let cause = error.get_ref().and_then(|e| e.downcast_ref::<Error>());
@@ -635,7 +641,7 @@ fn scenario(code: u16, suite: &str, group: &str, kind: &str, scheme: &str, case:
                     panic!("{error:?}")
                 };
                 assert_eq!(refusal.alert(), AlertDescription::HandshakeFailure);
-                assert_eq!(refusal.offer().groups, groups);
+                assert_eq!(refusal.offer().groups(), groups);
                 assert_eq!(refusal.after_retry(), None);
             }
             continue;
@@ -715,15 +721,18 @@ fn scenario(code: u16, suite: &str, group: &str, kind: &str, scheme: &str, case:
     }
 }
 
-const RSA: &[(&str, &str)] = &[
-    ("rsa", "rsa_pss_rsae_sha256"),
-    ("rsa", "rsa_pss_rsae_sha384"),
-    ("rsa", "rsa_pss_rsae_sha512"),
-    ("pss256", "rsa_pss_pss_sha256"),
-    ("pss384", "rsa_pss_pss_sha384"),
-    ("pss512", "rsa_pss_pss_sha512"),
+const RSA: &[(KeyKind, &str)] = &[
+    (KeyKind::Rsa, "rsa_pss_rsae_sha256"),
+    (KeyKind::Rsa, "rsa_pss_rsae_sha384"),
+    (KeyKind::Rsa, "rsa_pss_rsae_sha512"),
+    (KeyKind::Pss(HashId::Sha256), "rsa_pss_pss_sha256"),
+    (KeyKind::Pss(HashId::Sha384), "rsa_pss_pss_sha384"),
+    (KeyKind::Pss(HashId::Sha512), "rsa_pss_pss_sha512"),
 ];
-const EC: &[(&str, &str)] = &[("p256", ""), ("p384", "")];
+const EC: &[(KeyKind, &str)] = &[
+    (KeyKind::Ec(Curve::P256), ""),
+    (KeyKind::Ec(Curve::P384), ""),
+];
 
 macro_rules! suite {
     ($test:ident, $id:expr, $name:expr, $keys:expr) => {
@@ -739,9 +748,9 @@ macro_rules! suite {
                 }
             }
             let kind = if $name.contains("ECDHE-RSA") {
-                "rsa"
+                KeyKind::Rsa
             } else {
-                "p256"
+                KeyKind::Ec(Curve::P256)
             };
             scenario($id, $name, "secp384r1", kind, "", Case::Mutual);
             if v13 {
@@ -751,19 +760,19 @@ macro_rules! suite {
     };
 }
 
-fn rsa12() -> impl Iterator<Item = (&'static str, &'static str)> {
+fn rsa12() -> impl Iterator<Item = (KeyKind, &'static str)> {
     RSA.iter().copied().chain([
-        ("rsa", "rsa_pkcs1_sha256"),
-        ("rsa", "rsa_pkcs1_sha384"),
-        ("rsa", "rsa_pkcs1_sha512"),
+        (KeyKind::Rsa, "rsa_pkcs1_sha256"),
+        (KeyKind::Rsa, "rsa_pkcs1_sha384"),
+        (KeyKind::Rsa, "rsa_pkcs1_sha512"),
     ])
 }
 
-fn keys13() -> impl Iterator<Item = (&'static str, &'static str)> {
+fn keys13() -> impl Iterator<Item = (KeyKind, &'static str)> {
     RSA.iter()
         .chain(EC)
         .copied()
-        .chain([("p521", ""), ("rsa", "")])
+        .chain([(KeyKind::Ec(Curve::P521), ""), (KeyKind::Rsa, "")])
 }
 
 suite!(
@@ -788,19 +797,19 @@ suite!(
     openssl_ec_aes128,
     0xc02b,
     "ECDHE-ECDSA-AES128-GCM-SHA256",
-    EC
+    EC.iter().copied()
 );
 suite!(
     openssl_ec_aes256,
     0xc02c,
     "ECDHE-ECDSA-AES256-GCM-SHA384",
-    EC
+    EC.iter().copied()
 );
 suite!(
     openssl_ec_chacha,
     0xcca9,
     "ECDHE-ECDSA-CHACHA20-POLY1305",
-    EC
+    EC.iter().copied()
 );
 suite!(
     openssl_tls13_aes128,
@@ -828,7 +837,7 @@ fn openssl_extended() {
             0xc02f,
             "ECDHE-RSA-AES128-GCM-SHA256",
             "secp384r1",
-            "rsa",
+            KeyKind::Rsa,
             scheme,
             Case::Mutual,
         );
@@ -838,7 +847,7 @@ fn openssl_extended() {
             0xc02f,
             "ECDHE-RSA-AES128-GCM-SHA256",
             "secp384r1",
-            "rsa",
+            KeyKind::Rsa,
             "rsa_pkcs1_sha256",
             case,
         );
@@ -1053,7 +1062,7 @@ fn openssl_clients_with_a_psk_get_a_full_handshake() {
     use straumr_tls::tls::NamedGroup;
     const PRE_SHARED_KEY: u16 = 41;
     const EARLY_DATA: u16 = 42;
-    let (key, cert, pem, _) = straumr_test_tls::identity("p384");
+    let (key, cert, pem, _) = straumr_test_tls::identity(KeyKind::Ec(Curve::P384));
     let scratch = straumr_test_support::Scratch::new("psk-peer");
     let dir = scratch.path();
     fs::write(dir.join("cert.pem"), cert.to_pem()).unwrap();
@@ -1146,8 +1155,8 @@ fn openssl_clients_that_refuse_the_certificate_are_understood() {
         return;
     };
     use straumr_tls::tls::{AlertDescription, Error};
-    let (key, cert, _, _) = straumr_test_tls::identity("p384");
-    let (_, other, _, _) = straumr_test_tls::identity("p256");
+    let (key, cert, _, _) = straumr_test_tls::identity(KeyKind::Ec(Curve::P384));
+    let (_, other, _, _) = straumr_test_tls::identity(KeyKind::Ec(Curve::P256));
     let scratch = straumr_test_support::Scratch::new("refusing-peer");
     let dir = scratch.path();
     fs::write(dir.join("trusted.pem"), other.to_pem()).unwrap();
@@ -1189,7 +1198,7 @@ fn openssl_ed25519_identities_find_no_scheme() {
         return;
     };
     use straumr_tls::tls::{AlertDescription, ClientAuth, Error};
-    let (key, cert, _, roots) = straumr_test_tls::identity("p384");
+    let (key, cert, _, roots) = straumr_test_tls::identity(KeyKind::Ec(Curve::P384));
     let scratch = straumr_test_support::Scratch::new("ed25519-peer");
     let dir = scratch.path();
     fs::write(dir.join("trusted.pem"), cert.to_pem()).unwrap();

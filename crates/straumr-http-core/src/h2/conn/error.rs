@@ -21,7 +21,7 @@ pub enum ConnectionBudget {
 /// [`code`](Self::code) has been written to the output; flush it and close the
 /// socket.
 ///
-/// [`is_abuse`](Self::is_abuse) says whether a budget was crossed (a
+/// [`budget`](Self::budget) says whether a budget was crossed (a
 /// `CONTINUATION` flood, a control frame flood or too many queued answers).
 /// A backlog can also reflect local scheduling or a stalled transport. Every other refusal but `Closed` is a protocol violation, which no
 /// correct peer commits either; a gate may count those too. Too many resets are
@@ -39,7 +39,7 @@ pub enum ConnectionBudget {
 /// let error = conn.poll().unwrap_err();
 /// assert_eq!(*error.kind(), ConnErrorKind::Preface);
 /// assert_eq!(error.code(), ErrorCode::PROTOCOL_ERROR);
-/// assert!(!error.is_abuse());
+/// assert!(error.budget().is_none());
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ConnError {
@@ -77,12 +77,6 @@ impl ConnError {
             ConnErrorKind::Closed { code } => *code,
             ConnErrorKind::Preface | ConnErrorKind::Protocol(_) => ErrorCode::PROTOCOL_ERROR,
         }
-    }
-
-    /// Whether a budget was crossed.
-    #[must_use]
-    pub const fn is_abuse(&self) -> bool {
-        self.budget().is_some()
     }
 }
 

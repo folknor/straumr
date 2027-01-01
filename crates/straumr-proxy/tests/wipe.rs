@@ -142,13 +142,13 @@ fn shake(
             End::Dropped(at) if at == step => return step,
             End::Closed(at) if at == step => {
                 drop(handshake.eof());
-                assert!(!handshake.holds_secret());
+                assert_eq!(handshake.step().unwrap(), Step::Failed);
                 return step;
             }
             _ => {}
         }
-        match handshake.step() {
-            Step::Send(bytes) => {
+        match handshake.step().unwrap() {
+            Step::Send { bytes, .. } => {
                 note(bytes);
                 // In two parts, as a stream can take it.
                 let half = bytes.len() / 2;
@@ -162,7 +162,7 @@ fn shake(
                 replies = later;
                 handshake.received(now).unwrap();
             }
-            Step::Login => handshake.log_in().unwrap(),
+            Step::Login { .. } => handshake.log_in().unwrap(),
             Step::Reconnect => handshake.reconnected().unwrap(),
             Step::Open => return step,
             Step::Failed => panic!("the handshake failed"),

@@ -1,7 +1,9 @@
 //! ureq 3 transport for use after TCP, a proxy tunnel or a custom transport.
+//! The family releases together. A separate adapter crate would still require
+//! the same release on a ureq change, so the optional dependency stops here.
 use crate::tls::trust::NameCheck;
-use crate::tls::{ClientConfig, ConfigError, HandshakeInfo, ReferenceName};
-use alloc::{sync::Arc, vec};
+use crate::tls::{ClientConfig, HandshakeInfo, ReferenceName};
+use alloc::sync::Arc;
 use std::fmt;
 use ureq::{
     Agent, Error,
@@ -24,6 +26,8 @@ pub enum UreqBuffer {
     Output,
 }
 
+// The agent checks its defaults, a request can override them, and the TLS
+// connector can also be installed on its own in a custom chain.
 fn check_buffers(config: &ureq::config::Config, role: UreqRole) -> Result<(), Error> {
     let buffer = if config.input_buffer_size() == 0 {
         UreqBuffer::Input
@@ -32,7 +36,7 @@ fn check_buffers(config: &ureq::config::Config, role: UreqRole) -> Result<(), Er
     } else {
         return Ok(());
     };
-    Err(Failure::ZeroBuffer(buffer).at(role, UreqStage::Configuration))
+    Err(Failure::ZeroBuffer(buffer).at(role))
 }
 
 /// Agent-wide routing. A per-request proxy can still override this.
@@ -64,7 +68,7 @@ pub enum UreqRouting {
 pub struct TlsConnector {
     config: ClientConfig,
     observer: Option<Arc<Observer>>,
-    proxy_resolver: Option<Arc<NamedHosts>>,
+    proxy_resolver: Option<ProxyMarker>,
 }
 
 type Observer = dyn Fn(&Secured<'_>) + Send + Sync;
@@ -99,12 +103,34 @@ impl fmt::Debug for TlsConnector {
             .finish_non_exhaustive()
     }
 }
+/// Why the configuration cannot be shared by all requests of a ureq agent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ConnectorError {
+    Identity,
+    Alpn,
+}
+impl fmt::Display for ConnectorError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Identity => "a connector for any server cannot have a client identity",
+            Self::Alpn => "the connector speaks http/1.1 alone",
+        })
+    }
+}
+impl core::error::Error for ConnectorError
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for ConnectorError {}
 impl TlsConnector {
     /// Connects with `config`, whose server name is replaced by that in the URL.
     ///
     /// Without ALPN protocols in it `http/1.1` is offered. With any other than that it is
-    /// [`ConfigError::ConnectorAlpn`]. One with an identity is
-    /// [`ConfigError::ConnectorIdentity`]: it would authenticate to whatever server asks.
+    /// [`ConnectorError::Alpn`]. One with an identity is
+    /// [`ConnectorError::Identity`]: it would authenticate to whatever server asks.
     ///
     /// ```
     /// # #[cfg(feature = "webpki-roots")] {
@@ -119,15 +145,15 @@ impl TlsConnector {
     /// # }
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
-    pub fn new(config: &ClientConfig) -> Result<Self, ConfigError> {
+    pub fn new(config: &ClientConfig) -> Result<Self, ConnectorError> {
         if config.settings.identity.is_some() {
-            return Err(ConfigError::ConnectorIdentity);
+            return Err(ConnectorError::Identity);
         }
         let http = crate::ALPN_HTTP_11;
         if config.alpn_protocols().iter().any(|name| name != http) {
-            return Err(ConfigError::ConnectorAlpn);
+            return Err(ConnectorError::Alpn);
         }
-        let config = config.with_alpn(vec![http.to_vec()])?;
+        let config = config.for_http1();
         Ok(Self {
             config,
             observer: None,
@@ -184,8 +210,11 @@ impl TlsConnector {
             ().chain(SocksConnector::default())
                 .chain(ConnectProxyConnector::default())
                 .chain(TcpConnector::default());
-        let proxy = Arc::new(NamedHosts(DefaultResolver::default(), UreqRole::Proxy));
-        self.proxy_resolver = Some(std::sync::Arc::clone(&proxy));
+        let proxy = ProxyMarker(Arc::new(NamedHosts(
+            DefaultResolver::default(),
+            UreqRole::Proxy,
+        )));
+        self.proxy_resolver = Some(proxy.clone());
         Ok(Agent::with_parts(
             config,
             Dialler(way, proxy).chain(self),
@@ -222,7 +251,18 @@ fn reference_name(uri: &ureq::http::Uri) -> Result<ReferenceName, Failure> {
     .ok_or(Failure::ServerName)
 }
 
-/// The resolver sees only the URI. Keep this in step with ConnectionDetails::needs_tls.
+/// Only the resolver has no transport details to consult.
+fn checked_destination(
+    uri: &ureq::http::Uri,
+    needs_tls: bool,
+) -> Result<Option<(ReferenceName, u16)>, Failure> {
+    let target = destination(uri)?;
+    if needs_tls != target.is_some() {
+        return Err(Failure::TlsMismatch);
+    }
+    Ok(target)
+}
+
 fn destination(uri: &ureq::http::Uri) -> Result<Option<(ReferenceName, u16)>, Failure> {
     const HTTPS_PORT: u16 = 443;
     if uri.scheme() != Some(&ureq::http::uri::Scheme::HTTPS) {
@@ -237,9 +277,14 @@ fn destination(uri: &ureq::http::Uri) -> Result<Option<(ReferenceName, u16)>, Fa
 /// Looks up no host for TLS that could not be verified afterwards.
 #[derive(Debug)]
 struct NamedHosts(DefaultResolver, UreqRole);
-impl NamedHosts {
+// CONNECT forwards our resolver by reference to its nested chain. Keep
+// that allocation alive throughout and compare only with the proxy.
+#[derive(Debug, Clone)]
+struct ProxyMarker(Arc<NamedHosts>);
+const _: () = assert!(core::mem::size_of::<NamedHosts>() > 0);
+impl ProxyMarker {
     fn role(&self, d: &ConnectionDetails) -> UreqRole {
-        if core::ptr::addr_eq(self as &dyn Resolver, d.resolver) {
+        if core::ptr::addr_eq(self.0.as_ref() as &dyn Resolver, d.resolver) {
             UreqRole::Proxy
         } else {
             UreqRole::Origin
@@ -253,7 +298,7 @@ impl Resolver for NamedHosts {
         config: &ureq::config::Config,
         timeout: NextTimeout,
     ) -> Result<ResolvedSocketAddrs, Error> {
-        destination(uri).map_err(|e| e.at(self.1, UreqStage::Name))?;
+        destination(uri).map_err(|e| e.at(self.1))?;
         self.0
             .resolve(uri, config, timeout)
             .map_err(|e| looked_up(e, self.1))
@@ -261,7 +306,7 @@ impl Resolver for NamedHosts {
 }
 fn looked_up(error: Error, role: UreqRole) -> Error {
     match error {
-        Error::Io(error) => Failure::Lookup(error).at(role, UreqStage::Lookup),
+        Error::Io(error) => Failure::Lookup(error).at(role),
         error => error,
     }
 }
@@ -271,7 +316,7 @@ fn looked_up(error: Error, role: UreqRole) -> Error {
 /// It asks no proxy for a host that could not be verified afterwards. Most proxies look up the
 /// host themselves, and then [`NamedHosts`] is never asked about it.
 #[derive(Debug)]
-struct Dialler<C>(C, Arc<NamedHosts>);
+struct Dialler<C>(C, ProxyMarker);
 impl<In: Transport, C: Connector<In>> Connector<In> for Dialler<C> {
     type Out = C::Out;
     fn connect(
@@ -281,7 +326,7 @@ impl<In: Transport, C: Connector<In>> Connector<In> for Dialler<C> {
     ) -> Result<Option<Self::Out>, Error> {
         let role = self.1.role(details);
         check_buffers(details.config, role)?;
-        destination(details.uri).map_err(|e| e.at(role, UreqStage::Name))?;
+        checked_destination(details.uri, details.needs_tls()).map_err(|e| e.at(role))?;
         // The target has already been resolved. CONNECT asks this resolver
         // about the proxy and passes it to the nested connector chain. The
         // outer TLS connector still receives the original details.
@@ -289,7 +334,7 @@ impl<In: Transport, C: Connector<In>> Connector<In> for Dialler<C> {
             uri: details.uri,
             addrs: details.addrs.clone(),
             config: details.config,
-            resolver: self.1.as_ref(),
+            resolver: self.1.0.as_ref(),
             request_level: details.request_level,
             now: details.now,
             timeout: details.timeout,
@@ -311,9 +356,7 @@ impl<In: Transport, C: Connector<In>> Connector<In> for Dialler<C> {
 /// for reasons of its own, so it is not made a reset here.
 fn dialled(error: Error, role: UreqRole) -> Error {
     match error {
-        Error::Io(error) if error.raw_os_error().is_some() => {
-            Failure::Dial(error).at(role, UreqStage::Dial)
-        }
+        Error::Io(error) if error.raw_os_error().is_some() => Failure::Dial(error).at(role),
         error => error,
     }
 }
@@ -321,6 +364,7 @@ fn dialled(error: Error, role: UreqRole) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
     use std::io;
     use ureq::Timeout;
 
@@ -348,6 +392,10 @@ mod tests {
             };
             let target = destination(details.uri).unwrap();
             assert_eq!(details.needs_tls(), target.is_some());
+            assert!(matches!(
+                checked_destination(details.uri, !details.needs_tls()),
+                Err(Failure::TlsMismatch)
+            ));
             assert_eq!(target.map(|(_, p)| p), port);
         }
     }
@@ -410,11 +458,11 @@ mod tests {
             TlsConnector::new(&builder.build().unwrap()).err()
         };
         let http1 = || crate::ALPN_HTTP_11.to_vec();
-        let alpn = Some(ConfigError::ConnectorAlpn);
+        let alpn = Some(ConnectorError::Alpn);
         for (protocols, expected) in [
             (vec![], None),
             (vec![http1()], None),
-            (vec![b"h2".to_vec()], alpn.clone()),
+            (vec![b"h2".to_vec()], alpn),
             (vec![b"h2".to_vec(), http1()], alpn),
         ] {
             assert_eq!(refusal(trusting_a_stranger().alpn(protocols)), expected);
@@ -422,7 +470,7 @@ mod tests {
         let (cert, key) =
             crate::x509::Certificate::loopback_server(&crate::test_dates::validity(), &[]).unwrap();
         let own = Identity::new(vec![cert.to_der().to_vec()], SigningKey::Ecdsa(key)).unwrap();
-        let expected = Some(ConfigError::ConnectorIdentity);
+        let expected = Some(ConnectorError::Identity);
         assert_eq!(refusal(trusting_a_stranger().identity(own)), expected);
     }
 

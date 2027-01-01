@@ -1,20 +1,23 @@
-//! Shared fixtures are checked for unused code here. Tests that own process state run separately.
+//! Protocol and driver tests. Tests that own process state run separately.
 
-#[path = "../common/mod.rs"]
-mod common;
+use straumr_test_ws::frames as common;
 
 mod async_driver;
-mod attacks;
 mod autobahn;
-mod backpressure;
 mod blocking_driver;
 mod closing;
+mod delivery;
 mod diagnostics;
 mod feed_all;
+mod frame_errors;
 mod handshake;
 mod keepalive;
+mod opening_policy;
+mod output_budget;
 mod own_driver;
+mod prepared;
 mod prop;
 mod reassembly;
-#[cfg(feature = "tokio")]
+mod storage;
+mod timeouts;
 mod transcript;

@@ -117,7 +117,7 @@ pub(super) fn check_staple(
     cert: &CertFields<'_>,
     issuer: &IssuerView<'_>,
     rules: &Rules<'_>,
-    work: &mut super::search::SignatureWork,
+    work: &mut super::search::work::SignatureWork,
 ) -> Result<(), CertificateReason> {
     use CertificateReason::OcspResponse as Refused;
     let check = |error: OcspCheckError| Refused(OcspRefusal::Check(error));
@@ -200,7 +200,7 @@ pub(super) fn check_revocation(
     position: Option<crate::ChainIndex>,
     issuer: &IssuerView<'_>,
     rules: &Rules<'_>,
-    work: &mut super::search::SignatureWork,
+    work: &mut super::search::work::SignatureWork,
 ) -> Result<bool, Fault> {
     let Coverage::Lists(candidates) = rules
         .crls
@@ -214,7 +214,7 @@ pub(super) fn check_revocation(
     let mut usable = false;
     use crate::model::CrlRejection;
     for (id, crl, admission) in candidates {
-        let mut skipped = |work: &mut super::search::SignatureWork, cause| {
+        let mut skipped = |work: &mut super::search::work::SignatureWork, cause| {
             skips.record(id, cause);
             work.skipped(position, issuer.fingerprint, id, cause);
         };

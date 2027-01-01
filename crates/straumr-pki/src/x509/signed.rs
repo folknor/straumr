@@ -303,13 +303,17 @@ pub(crate) enum AdmissionFailure {
 
 impl From<AdmissionFailure> for Unverified {
     fn from(refusal: AdmissionFailure) -> Self {
-        Self::Unchecked(match refusal {
-            AdmissionFailure::Policy(SignatureRefusal::Mismatch) => {
-                return Self::Failed(Error::KeyMismatch);
-            }
-            AdmissionFailure::Algorithm(error) => error,
-            AdmissionFailure::Policy(reason) => reason.into(),
-        })
+        match refusal {
+            AdmissionFailure::Algorithm(error) => Self::Unchecked(error),
+            AdmissionFailure::Policy(reason) => match reason {
+                SignatureRefusal::Mismatch => Self::Failed(Error::KeyMismatch),
+                SignatureRefusal::UnsupportedAlgorithm => {
+                    Self::Unchecked(Error::UnsupportedAlgorithm)
+                }
+                SignatureRefusal::DisallowedAlgorithm => Self::DisallowedAlgorithm,
+                SignatureRefusal::DisallowedKey => Self::DisallowedKey,
+            },
+        }
     }
 }
 
@@ -351,7 +355,11 @@ impl<'a> Evidence<'a> {
 /// Why a signature does not count.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unverified {
-    /// Nobody here verifies such a signature, or the policy does not permit it.
+    /// The policy refuses this algorithm before verification.
+    DisallowedAlgorithm,
+    /// The policy refuses the signing key before verification.
+    DisallowedKey,
+    /// The document or its algorithm could not be read or supported.
     Unchecked(Error),
     /// It is not a signature of this by the key.
     Failed(Error),
@@ -360,6 +368,8 @@ pub enum Unverified {
 impl core::fmt::Display for Unverified {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
+            Self::DisallowedAlgorithm => "signature algorithm not permitted by policy",
+            Self::DisallowedKey => "signature key not permitted by policy",
             Self::Unchecked(_) => "signature was not checked",
             Self::Failed(_) => "signature verification failed",
         })
@@ -373,6 +383,8 @@ where
     straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
+            Self::DisallowedAlgorithm => Some(&Error::DisallowedAlgorithm),
+            Self::DisallowedKey => Some(&Error::DisallowedKey),
             Self::Unchecked(error) | Self::Failed(error) => Some(error),
         }
     }

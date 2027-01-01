@@ -64,7 +64,7 @@ fn received_requests_show_no_text() {
                 let wire = place(&format!("{target}{mark}"), name, mark);
                 let mut shown = Vec::new();
                 let mut conn = ServerConn::new();
-                conn.set_report_trailers(true);
+                conn.set_trailers(straumr_http_core::h1::Trailers::Report);
                 assert_eq!(conn.feed(wire.as_bytes()), wire.len());
                 shown.extend(both(&conn));
                 let mut kinds = 0;
@@ -122,12 +122,12 @@ fn received_responses_show_no_text() {
             shown.extend(both(&parse_response_head(
                 wire.as_bytes(),
                 &Limits::new(),
-                Method::GET,
+                straumr_http_core::h1::ResponseContext::origin(Method::GET),
                 &mut slots,
             )));
             let mut conn = ClientConn::new();
-            conn.set_report_trailers(true);
-            conn.set_report_informational(true);
+            conn.set_trailers(straumr_http_core::h1::Trailers::Report);
+            conn.set_informational(straumr_http_core::h1::Informational::Report);
             let request = Request::get("/").header("host", "a");
             conn.send_request(&request, &mut Vec::new()).unwrap();
             let wire = hint + &wire;

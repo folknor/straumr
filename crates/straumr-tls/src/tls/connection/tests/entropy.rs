@@ -40,7 +40,6 @@ fn client_reports_entropy_failure_during_key_generation() {
 #[test]
 fn a_source_that_gives_nothing_usable_is_not_called_unavailable() {
     use alloc::string::ToString;
-    use straumr_crypto::rng::RngError;
 
     struct Zeros;
     impl EntropySource for Zeros {
@@ -52,10 +51,10 @@ fn a_source_that_gives_nothing_usable_is_not_called_unavailable() {
     for config in [tls13_client_cfg(), tls12_client_cfg()] {
         let config = config.to_builder().rng(Arc::new(Zeros)).build().unwrap();
         let error = Connection::client(&config).err().unwrap();
-        assert_eq!(error, Error::Entropy(RngError::RetryLimitExceeded));
+        assert_eq!(error, Error::ScalarExhausted);
         assert_eq!(
             error.to_string(),
-            "no usable randomness for the TLS connection"
+            "EC key generation exhausted its scalar draws"
         );
     }
 }

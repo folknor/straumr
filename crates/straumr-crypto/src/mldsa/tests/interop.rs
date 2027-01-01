@@ -17,11 +17,11 @@ fn openssl() {
     {
         let generated = run(8192, &["genpkey", "-algorithm", name, "-outform", "DER"]);
         let imported = crate::keys::PrivateKeyReadOptions::new()
-            .read_der_as::<PrivateKey>(&generated)
+            .read_der_as::<MlDsaPrivateKey>(&generated)
             .unwrap();
         assert_eq!(imported.parameter_set(), set);
         for key in [
-            PrivateKey::try_generate(set, &mut drbg(b"mldsa", b"generate")).unwrap(),
+            MlDsaPrivateKey::try_generate(set, &mut drbg(b"mldsa", b"generate")).unwrap(),
             imported,
         ] {
             let pk = key.public_key();
@@ -40,7 +40,7 @@ fn openssl() {
                 "pkeyutl", "-sign", "-rawin", "-inkey", "sk", "-keyform", "DER", "-in", "msg",
             ];
             let theirs = run(set.signature_len(), &args);
-            pk.verify(msg, &Signature::from_bytes(set, &theirs).unwrap())
+            pk.verify(msg, &MlDsaSignature::from_bytes(set, &theirs).unwrap())
                 .unwrap();
             let ours = key.try_sign(&mut drbg(b"mldsa", b"sign"), msg).unwrap();
             write("sig", ours.as_bytes());

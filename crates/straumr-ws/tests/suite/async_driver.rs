@@ -6,17 +6,11 @@
 
 use crate::common;
 
-#[path = "../async_driver/closing.rs"]
 mod closing;
-#[path = "../async_driver/halves.rs"]
 mod halves;
-#[path = "../async_driver/opening.rs"]
 mod opening;
-#[path = "../async_driver/panics.rs"]
 mod panics;
-#[path = "../async_driver/sink.rs"]
 mod sink;
-#[path = "../async_driver/timers.rs"]
 mod timers;
 
 use std::{
@@ -70,32 +64,7 @@ async fn once<F: Future>(future: Pin<&mut F>) -> Poll<F::Output> {
     poll_fn(|cx| Poll::Ready(future.take().unwrap().poll(cx))).await
 }
 
-type Frame = fn(u8, bool, &[u8]) -> Vec<u8>;
-
-/// Messages of every kind, as one peer writes them.
-fn transcript(frame: Frame) -> (Vec<u8>, Vec<Message>) {
-    let wire = [
-        frame(0x1, true, "κόσμε".as_bytes()),
-        frame(0x9, true, b"ping"),
-        frame(0x2, false, &[1, 2, 3]),
-        frame(0xA, true, b""),
-        frame(0x0, true, &[4]),
-        frame(0x1, true, &[b'a'; 200]),
-        frame(0x8, true, &close_payload(1000, "bye")),
-    ]
-    .concat();
-    let messages = vec![
-        Message::text("κόσμε"),
-        Message::Ping(ControlPayload::new(b"ping").unwrap()),
-        Message::Pong(ControlPayload::default()),
-        Message::Binary(vec![1, 2, 3, 4]),
-        Message::Text("a".repeat(200)),
-        Message::Close(Some(
-            OwnedCloseFrame::new(CloseCode::NORMAL, "bye").unwrap(),
-        )),
-    ];
-    (wire, messages)
-}
+use super::transcript::{Frame, cases};
 
 /// Every cut of the transcript, for both roles, first part as the bytes an
 /// HTTP server read past the head and the rest from the stream.
@@ -103,40 +72,43 @@ fn transcript(frame: Frame) -> (Vec<u8>, Vec<Message>) {
 async fn test_async_every_cut_of_a_transcript() {
     let frames: [Frame; 2] = [client_frame, server_frame];
     for (role, frame) in frames.into_iter().enumerate() {
-        let (wire, expected) = transcript(frame);
-        for cut in 0..=wire.len() {
-            for leftover in [true, false] {
-                let (stream, mut peer) = duplex(wire.len() + 1024);
-                let conn = if role == 0 {
-                    Connection::server()
-                } else {
-                    straumr_test_ws::client([9; 32])
-                };
-                let (first, second) = wire.split_at(cut);
-                let mut ws = if leftover {
-                    WebSocket::from_upgraded(stream, first, conn).unwrap()
-                } else {
-                    let ws = WebSocket::from_upgraded(stream, &[], conn).unwrap();
-                    peer.write_all(first).await.unwrap();
-                    ws
-                };
-                let mut got = Vec::new();
-                // Read what the first part holds before the rest is there.
-                while let Poll::Ready(Some(m)) = once(pin!(ws.recv())).await {
-                    got.push(m.unwrap());
+        for (wire, expected) in cases(frame) {
+            for cut in 0..=wire.len() {
+                for leftover in [true, false] {
+                    let (stream, mut peer) = duplex(wire.len() + 1024);
+                    let conn = if role == 0 {
+                        Connection::server()
+                    } else {
+                        straumr_test_ws::client([9; 32])
+                    };
+                    let (first, second) = wire.split_at(cut);
+                    let mut ws = if leftover {
+                        WebSocket::from_upgraded(stream, first, conn).unwrap()
+                    } else {
+                        let ws = WebSocket::from_upgraded(stream, &[], conn).unwrap();
+                        peer.write_all(first).await.unwrap();
+                        ws
+                    };
+                    let mut got = Vec::new();
+                    // Read what the first part holds before the rest is there.
+                    while let Poll::Ready(Some(m)) = once(pin!(ws.recv())).await {
+                        got.push(m.unwrap());
+                    }
+                    peer.write_all(second).await.unwrap();
+                    while let Some(m) = ws.recv().await {
+                        got.push(m.unwrap());
+                    }
+                    assert_eq!(got, expected, "role {role} cut {cut}");
                 }
-                peer.write_all(second).await.unwrap();
-                while let Some(m) = ws.recv().await {
-                    got.push(m.unwrap());
-                }
-                assert_eq!(got, expected, "role {role} cut {cut}");
             }
         }
     }
 }
 
 /// A stream over shared buffers that wakes whoever polls it from inside the
-/// poll, which a transport may do.
+/// poll, which a transport may do. It also runs caller callbacks inside
+/// a poll to exercise reentrancy while the socket is checked out. A
+/// scheduled wake from the shared Line cannot exercise that boundary.
 #[derive(Clone, Default)]
 struct Eager(Arc<Mutex<EagerState>>);
 

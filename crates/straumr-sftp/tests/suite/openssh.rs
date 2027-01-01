@@ -14,11 +14,12 @@ use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+use straumr_test_support::child::Running;
 
 use common::{Scratch, pattern, quick};
 use straumr_sftp::SessionEnd;
@@ -110,7 +111,7 @@ struct Loopback {
 /// Ended with their connections, however the thread that has them ends. A
 /// process that `sshd` made can still hold a connection, and `nc` waits for its
 /// end once an `ssh` that was killed cannot stop it.
-struct Servers(Vec<(Child, TcpStream)>);
+struct Servers(Vec<(Running, TcpStream)>);
 
 fn cleanup(result: std::io::Result<()>) {
     if let Err(error) = result {
@@ -142,13 +143,8 @@ impl Servers {
             {
                 failures.push(format!("shutdown: {error}"));
             }
-            if !done {
-                if let Err(error) = server.kill() {
-                    failures.push(format!("kill: {error}"));
-                }
-                if let Err(error) = server.wait() {
-                    failures.push(format!("wait: {error}"));
-                }
+            if !done && let Err(error) = server.stop() {
+                failures.push(format!("stopping sshd: {error}"));
             }
         }
         if failures.is_empty() {
@@ -190,11 +186,8 @@ impl Loopback {
                 stream.set_nonblocking(false).unwrap();
                 let input = OwnedFd::from(stream.try_clone().unwrap());
                 let output = input.try_clone().unwrap();
-                let server = sshd()
-                    .stdin(input)
-                    .stdout(output)
-                    .stderr(Stdio::null())
-                    .spawn();
+                let server =
+                    Running::spawn(sshd().stdin(input).stdout(output).stderr(Stdio::null()));
                 servers.0.push((server.unwrap(), stream));
             }
         });

@@ -13,7 +13,7 @@
 use std::time::Duration;
 
 use straumr_ws::{
-    CloseCode, Connection, Event, Keepalive, Limits, Millis, Role, SendRefusal, State, Tick,
+    CloseCode, Connection, Event, Keepalive, Limits, Moment, Role, SendRefusal, State, Tick,
     WsError,
 };
 
@@ -103,7 +103,7 @@ impl End {
     fn new(conn: Connection) -> Self {
         let mut conn = configured(conn);
         // Silence counts from the first look at the clock.
-        assert_eq!(conn.on_time(Millis(0)), Ok(Tick::Nothing));
+        assert_eq!(conn.on_time(Moment::ZERO), Ok(Tick::Nothing));
         Self {
             conn,
             got_close: false,
@@ -165,7 +165,7 @@ impl End {
 
     fn look_at_clock(&mut self, clock: u64, seen: &mut Seen) {
         let state = self.conn.state();
-        match self.conn.on_time(Millis(clock)) {
+        match self.conn.on_time(Moment::from_millis(clock)) {
             Ok(Tick::PingQueued) => seen.pings += 1,
             Ok(_) => {}
             Err(error) => {

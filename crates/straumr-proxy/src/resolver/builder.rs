@@ -57,7 +57,7 @@ impl Options {
         if !plan.helpers() {
             self.helpers.discard();
         }
-        let system = || straumr_dial::Driver::Blocking.clock();
+        let system = || Arc::clone(straumr_host::SystemClock::shared());
         let clock = self.clock.clone().unwrap_or_else(system);
         let network = NetworkChanges::default();
         let engine = plan.runs().then(|| {

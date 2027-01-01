@@ -143,9 +143,10 @@ impl ResponseData {
         check_issuance(algorithm)?;
         let tbs = self.build_tbs_response_data()?;
         let certs = self.embedded();
-        Ok(Unsigned::new(tbs, algorithm, move |fields| {
-            read_back(encode_response(fields, &certs))
-        }))
+        Ok(Unsigned::new(
+            crate::x509::Tbs::response(tbs, algorithm),
+            move |fields| read_back(encode_response(fields, &certs)),
+        ))
     }
 
     fn embedded(self) -> Vec<Vec<u8>> {

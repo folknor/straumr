@@ -12,7 +12,7 @@ mod hall;
 #[cfg(all(feature = "tokio", feature = "web"))]
 pub(crate) use door::Position;
 pub(crate) use door::{AcceptedSocket, Admitted, Arrival, Door, ListenerNumbers, Origin, Step};
-pub use hall::DrainReport;
+pub(crate) use hall::HeadRead;
 #[cfg(test)]
 pub(crate) use hall::Stop;
 pub(crate) use hall::{Before, Change, Drain, Hall, Pending, Reaches, Registry, Seat, Term, Why};
@@ -526,17 +526,19 @@ mod tests {
         let now = Instant::now();
         let config = Admission {
             accept_retry: crate::NonZeroDuration::new(STEP).unwrap(),
+            ..Admission::default()
+        };
+        let retries = crate::blocking::HostRetries {
             listener_poll_retry: crate::NonZeroDuration::new(STEP * 2).unwrap(),
             worker_retry: crate::NonZeroDuration::new(STEP * 3).unwrap(),
-            ..Admission::default()
         };
         let mut first = AcceptBackoff::default();
         let second = AcceptBackoff::default();
         first.fail(now, config.accept_retry);
         assert_eq!(first.until(now), Some(now + STEP));
         assert_eq!(second.until(now), None);
-        assert_eq!(retry_at(now, config.listener_poll_retry), now + STEP * 2);
-        assert_eq!(retry_at(now, config.worker_retry), now + STEP * 3);
+        assert_eq!(retry_at(now, retries.listener_poll_retry), now + STEP * 2);
+        assert_eq!(retry_at(now, retries.worker_retry), now + STEP * 3);
     }
 
     #[test]

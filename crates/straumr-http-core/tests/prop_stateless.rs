@@ -116,13 +116,13 @@ fn small_limits() -> impl Strategy<Value = Limits> {
         Just(Limits::new()),
         (16usize..64, 2usize..96, 0usize..6, 4usize..40).prop_map(|(line, bytes, count, field)| {
             Limits::new()
-                .try_with_max_start_line(line)
+                .try_with_max_start_line(straumr_http_core::ByteCount(line))
                 .unwrap()
-                .try_with_max_header_bytes(bytes)
+                .try_with_max_header_bytes(straumr_http_core::ByteCount(bytes))
                 .unwrap()
-                .try_with_max_headers(count)
+                .try_with_max_headers(straumr_http_core::FieldCount(count))
                 .unwrap()
-                .try_with_max_field_line(field)
+                .try_with_max_field_line(straumr_http_core::ByteCount(field))
                 .unwrap()
         }),
     ]
@@ -197,8 +197,8 @@ fn stateless_request(input: &[u8], limits: Limits) -> Result<Option<RequestFacts
             let (empty, head_bytes) = input[..len].split_at(len - raw.bytes().len());
             assert_eq!(raw.bytes(), head_bytes);
             assert_eq!(empty, b"\r\n".repeat(empty.len() / 2));
-            assert_eq!(raw.start_line().start, 0);
-            assert!(raw.start_line().end > 0);
+            assert_eq!(raw.start_line().start(), 0);
+            assert!(raw.start_line().end() > 0);
             Ok(Some(request_facts(&head.view())))
         }
         Parsed::Partial => Ok(None),
@@ -247,7 +247,7 @@ proptest! {
         };
         let mut fields = [FieldSpan::default(); 64];
         let asked = if head_request { Method::HEAD } else { Method::GET };
-        let stateless = match parse_response_head(&input, &limits, asked, &mut fields) {
+        let stateless = match parse_response_head(&input, &limits, straumr_http_core::h1::ResponseContext::origin(asked), &mut fields) {
             Ok(Parsed::Complete { head, .. }) if head.view().status().is_informational() => {
                 return Ok(());
             }

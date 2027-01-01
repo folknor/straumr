@@ -1,7 +1,7 @@
 //! Why a certificate is refused, from the check that found it out to the
 //! public error: through branch selection and signature memoization.
 use crate::OcspCheckError;
-use crate::model::CrlRejection;
+use crate::model::{CrlRejection, StapleRejection};
 use crate::signature_registry::SignatureRefusal;
 use crate::x509::{KeyUsageBit, OcspError, UnsupportedExtension};
 use alloc::boxed::Box;
@@ -124,7 +124,7 @@ macro_rules! certificate_reasons {
             $($name $(($ty))?,)*
             UnsupportedCritical,
             OcspResponse,
-            OcspCheck,
+            OcspCheck(crate::model::StapleRejection),
             OcspResponder,
             OcspUnknown,
             OcspNoIssuer,
@@ -142,7 +142,10 @@ macro_rules! certificate_reasons {
                     Self::RejectedIssuerCandidate(reason) => reason.diagnostic(),
                     Self::OcspResponse(why) => match why {
                         OcspRefusal::Response(_) => Cause::OcspResponse,
-                        OcspRefusal::Check(_) => Cause::OcspCheck,
+                        OcspRefusal::Check(error) => match crate::model::StapleRejection::of_check(error) {
+                            Ok(reason) => Cause::OcspCheck(reason),
+                            Err(_) => Cause::Limit(PathLimit::Signatures),
+                        },
                         OcspRefusal::Responder(_) => Cause::OcspResponder,
                         OcspRefusal::StatusUnknown => Cause::OcspUnknown,
                         OcspRefusal::NoIssuer => Cause::OcspNoIssuer,
@@ -389,25 +392,40 @@ impl From<crate::x509::ValidityError> for CertificateReason {
     }
 }
 
+/// Priority among alternative paths. Position, alert classification and
+/// whether a particular conformance case got an answer are independent
+/// questions. For example a byte limit may concern one certificate.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Priority {
+    UnknownIssuer,
+    Candidate,
+    SelfSigned,
+    Path,
+    Validity,
+    Completed,
+    Limit,
+    Revoked,
+}
+
 impl CertificateReason {
     /// Failed issuer matches are less informative than a verified self
     /// signature. Neither can displace an actual path constraint failure. A
     /// staple and the keys of the issuers are judged last, on a path that is
     /// complete but for them, so they say more than what stopped the other
     /// paths, a revocation aside. What is nested in a reason never counts.
-    fn severity(&self) -> u8 {
+    fn priority(&self) -> Priority {
         match self {
-            Self::UnknownIssuer => 0,
+            Self::UnknownIssuer => Priority::UnknownIssuer,
             Self::InvalidSignature(_)
             | Self::ExactAnchorRequired
-            | Self::RejectedIssuerCandidate(_) => 1,
-            Self::SelfSigned => 2,
-            Self::Expired | Self::NotYetValid | Self::OutsideValidity => 4,
-            Self::OcspResponse(_) | Self::P256Issuer => 5,
+            | Self::RejectedIssuerCandidate(_) => Priority::Candidate,
+            Self::SelfSigned => Priority::SelfSigned,
+            Self::Expired | Self::NotYetValid | Self::OutsideValidity => Priority::Validity,
+            Self::OcspResponse(_) | Self::P256Issuer => Priority::Completed,
             // A limit stops the search even when a verified revocation
             // already tells us more about the refusal.
-            Self::Limit(_) => 6,
-            Self::Revoked => 7,
+            Self::Limit(_) => Priority::Limit,
+            Self::Revoked => Priority::Revoked,
             Self::Malformed(_)
             | Self::InvalidSerial
             | Self::DisallowedKey
@@ -428,18 +446,18 @@ impl CertificateReason {
             | Self::NameMismatch
             | Self::Missing
             | Self::StapledCrl(_)
-            | Self::Verifier { .. } => 3,
+            | Self::Verifier { .. } => Priority::Path,
         }
     }
 
     pub(super) fn can_explain_as_self_signed(&self) -> bool {
-        self.severity() < Self::SelfSigned.severity()
+        self.priority() < Priority::SelfSigned
     }
 
     /// Whether a certificate or a constraint of a path was at fault, as opposed to
     /// an issuer that is missing or did not fit.
     pub(super) fn is_path_fault(&self) -> bool {
-        self.severity() > Self::SelfSigned.severity()
+        self.priority() > Priority::SelfSigned
     }
 
     /// Whether it can be laid to the certificate at which it came up. A bound
@@ -493,6 +511,7 @@ impl CertificateReason {
         match error {
             Error::RsaKey(rsa::Error::ModulusBits { .. })
             | Error::UnsupportedAlgorithm
+            | Error::UnsupportedPssParameters
             | Error::DisallowedKey => Self::DisallowedKey,
             error => Self::Malformed(Some(error)),
         }
@@ -503,7 +522,8 @@ impl CertificateReason {
     /// certificate.
     pub(crate) fn of_fields(error: crate::x509::Error) -> Self {
         match error {
-            crate::x509::Error::UnsupportedAlgorithm => Self::UnsupportedAlgorithm,
+            crate::x509::Error::UnsupportedAlgorithm
+            | crate::x509::Error::UnsupportedPssParameters => Self::UnsupportedAlgorithm,
             error => Self::Malformed(Some(error)),
         }
     }
@@ -623,20 +643,28 @@ impl Fault {
         }
     }
 
-    // Exhausting diagnostic work preserves a known path refusal.
-    pub(super) fn remember_search(&mut self, other: Self, phase: super::search::Phase) {
-        if !(matches!(phase, super::search::Phase::Explain)
-            && matches!(other.reason, CertificateReason::Limit(_))
-            && self.reason.is_path_fault())
-        {
-            self.remember(other);
-        }
+    /// A key refusal belongs to the issuer. The algorithm and signature are the child's.
+    pub(crate) fn signature(
+        why: SignatureRefusal,
+        child: Option<crate::ChainIndex>,
+        issuer: Option<crate::ChainIndex>,
+    ) -> Self {
+        use CertificateReason as Reason;
+        let reason = match why {
+            SignatureRefusal::Mismatch => {
+                Reason::InvalidSignature(Some(crate::x509::Error::KeyMismatch))
+            }
+            SignatureRefusal::DisallowedKey => return Self::at(Reason::DisallowedKey, issuer),
+            SignatureRefusal::UnsupportedAlgorithm => Reason::UnsupportedAlgorithm,
+            SignatureRefusal::DisallowedAlgorithm => Reason::DisallowedAlgorithm,
+        };
+        Self::at(reason, child)
     }
 
     /// Reason and evidence move together, and the first of two equally grave
     /// faults stays.
     pub(super) fn remember(&mut self, other: Self) {
-        if other.reason.severity() > self.reason.severity() {
+        if other.reason.priority() > self.reason.priority() {
             *self = other;
         }
     }
@@ -682,9 +710,85 @@ where
 }
 impl straumr_base::QuotesNobody for StoreError {}
 
+impl StapleRejection {
+    pub(super) fn of_check(
+        error: &OcspCheckError,
+    ) -> Result<StapleRejection, super::limits::Exhausted> {
+        use crate::x509::Error;
+        Ok(match error {
+            OcspCheckError::SignatureLimit => {
+                return Err(super::limits::Exhausted);
+            }
+            OcspCheckError::KeyPolicy
+            | OcspCheckError::SignaturePolicy
+            | OcspCheckError::X509(Error::UnsupportedAlgorithm | Error::UnsupportedPssParameters) => {
+                StapleRejection::Algorithm
+            }
+            OcspCheckError::InvalidSignature(_) => StapleRejection::Signature,
+            // What is left to read once there is a pair are the certificates in the response.
+            OcspCheckError::Embedded(..)
+            | OcspCheckError::X509(_)
+            | OcspCheckError::ResponderId
+            | OcspCheckError::ResponderIssuer
+            | OcspCheckError::ResponderKeyUsage
+            | OcspCheckError::ResponderCa
+            | OcspCheckError::ResponderSignature(_)
+            | OcspCheckError::ResponderPurpose
+            | OcspCheckError::ResponderCriticalExtension(_)
+            | OcspCheckError::ResponderValidity => StapleRejection::Signer,
+            OcspCheckError::NoMatchingResponse => StapleRejection::NoMatchingEntry,
+            OcspCheckError::InvalidTime
+            | OcspCheckError::FutureThisUpdate
+            | OcspCheckError::Stale
+            | OcspCheckError::MaxAgeExceeded => StapleRejection::NotCurrent,
+            OcspCheckError::Extension(_)
+            // No nonce is asked for.
+            | OcspCheckError::NonceMissing
+            | OcspCheckError::InvalidNonce(_)
+            | OcspCheckError::NonceMismatch => StapleRejection::Unreadable,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staple_diagnostics_preserve_freshness_and_exhaustion() {
+        let event = |error| CertificateReason::from(error).diagnostic();
+        assert_eq!(
+            event(OcspCheckError::Stale),
+            CertificateRejection::OcspCheck(StapleRejection::NotCurrent)
+        );
+        assert_eq!(
+            event(OcspCheckError::SignatureLimit),
+            CertificateRejection::Limit(PathLimit::Signatures)
+        );
+    }
+
+    #[test]
+    fn signature_refusals_belong_to_the_responsible_certificate() {
+        use SignatureRefusal::*;
+        let child = Some(crate::ChainIndex(0));
+        let issuer = Some(crate::ChainIndex(1));
+        for reason in [
+            Mismatch,
+            UnsupportedAlgorithm,
+            DisallowedAlgorithm,
+            DisallowedKey,
+        ] {
+            let fault = Fault::signature(reason, child, issuer);
+            assert_eq!(
+                fault.position,
+                if reason == DisallowedKey {
+                    issuer
+                } else {
+                    child
+                }
+            );
+        }
+    }
 
     #[test]
     fn validity_diagnostics_distinguish_direction_even_for_candidates() {

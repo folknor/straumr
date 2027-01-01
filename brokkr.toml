@@ -57,6 +57,7 @@ packages = [
     "straumr-tls",
     "straumr-ws",
     "straumr-ws-fuzz",
+    "straumr-autobahn",
 ]
 features = [
     "straumr-base/entropy", "straumr-bench/observer", "straumr-bench/pac",
@@ -121,6 +122,7 @@ packages = [
     "straumr-tls",
     "straumr-ws",
     "straumr-ws-fuzz",
+    "straumr-autobahn",
 ]
 features = [
     "straumr-base/entropy", "straumr-bench/observer", "straumr-bench/pac",
@@ -173,7 +175,7 @@ required_tests = [
     { binary = "straumr-http-core", test = "h1::server::tests::a_preface_is_refused_even_without_the_http2_engine" },
 ]
 lib_tests = true
-tests = ["adversarial", "conformance", "redaction", "rfc_cases", "smuggling"]
+tests = ["conformance", "http1", "redaction"]
 skip = ["date::", "field_line::", "forward::", "grammar::", "h1::lines::", "h1::request::", "memchr::", "out::", "output::"]
 parallel = { budget = 32 }
 
@@ -192,7 +194,7 @@ features = [
     "straumr-dial/webpki-roots", "straumr-dial/public-suffix",
 ]
 required_tests = [
-    { binary = "straumr-dial", test = "transport::policy_tests::alpn_selection_follows_the_protocol_offer" },
+    { binary = "straumr-dial", test = "transport::negotiation::tests::alpn_selection_follows_the_protocol_offer" },
 ]
 lib_tests = true
 skip = ["offload::", "socket::", "tls::roots::"]
@@ -238,6 +240,26 @@ lib_tests = true
 tests = ["conformance", "diagnostics", "in_process", "last_answers", "runtime", "suite", "tls"]
 skip = [
     "admission::", "coding::", "router::", "stub::", "web::compress::", "streaming::concurrency::", "blocking::park::",
+]
+parallel = { budget = 32 }
+
+# Callback admission under TLS without the web dispatcher.
+[[check]]
+name = "server-callback"
+resolve = "group"
+without = [
+    "straumr-http-core/h2", "straumr-server/web", "straumr-server/h2",
+    "straumr-server/tokio", "straumr-server/stub", "straumr-server/json",
+    "straumr-server/form", "straumr-server/multipart", "straumr-server/extract",
+    "straumr-server/files", "straumr-server/compression",
+]
+packages = ["straumr-server"]
+no_default_features = true
+features = ["straumr-server/tls"]
+tests = ["suite"]
+required_tests = [
+    { binary = "straumr-server::suite", test = "callback::callback_eviction" },
+    { binary = "straumr-server::suite", test = "callback::callback_tls_eviction" },
 ]
 parallel = { budget = 32 }
 
@@ -497,22 +519,28 @@ paths = ["crates/straumr-crypto/src/**/*.rs", "crates/straumr-tls/src/**/*.rs", 
 exclude = ["crates/straumr-crypto/src/ct/barrier.rs"]
 message = "in straumr-crypto use crate::ct::barrier::{opaque, mask_from_bit}; TLS makes no masks"
 
-# What the TLS engines and drivers go by, above all their bounds on what a peer may send, is in
-# one file, beside the assertions that keep the overlapping ones consistent. This goes by the
-# form, whatever the name: a constant that is a number or a time. What is excepted is part of a
-# wire format and has only the value that its RFC gives it. A number inside of an expression is
-# not seen. Path validation has its own limits, in straumr-pki, and the file of the key log
-# has only sizes of structures of Windows.
+# TLS uses ureq only in the optional HTTP adapter. The crate root gates and exports it.
+[[textlint]]
+name = "tls-ureq-owner"
+pattern = '\bureq\b'
+require_live_paths = true
+paths = ["crates/straumr-tls/src/**/*.rs"]
+exclude = ["crates/straumr-tls/src/connector.rs", "crates/straumr-tls/src/connector/**", "crates/straumr-tls/src/lib.rs"]
+region = "code"
+message = "use ureq only in the optional TLS connector"
+
+# Each TLS layer keeps its budgets and their assertions in limits.rs.
+# Wire sizes shared with those bounds have a module below the codec.
 [[textlint]]
 name = "tls-limits-owner"
 pattern = '^\s*(?:pub(?:\([^)]*\))? )?(?:const|static) \w+: (?:u8|u16|u32|u64|usize|(?:\w+::)*(?:Duration|NonZeroU32)|(?:\w+::)*Bound<\w+>) ='
 except = ['const PRIVATE_MODE: u32 = 0o600;', '\bconst (?:COLON|HTTPS_PORT): u16 =', '\bconst (?:USER_SIZE|ACL_SIZE|HANDSHAKE_HEADER_LEN|ENCODED_LEN|OVERHEAD|AEAD_TAG_LEN|P384_POINT): usize =', '\bconst (?:OCSP|NAMED_CURVE|RSA_SIGN|ECDSA_SIGN|PSK_KE): u8 =', '\bconst (?:HELLO_REQUEST|CLIENT_HELLO|SERVER_HELLO|NEW_SESSION_TICKET|END_OF_EARLY_DATA|ENCRYPTED_EXTENSIONS|CERTIFICATE|SERVER_KEY_EXCHANGE|CERTIFICATE_STATUS|CERTIFICATE_REQUEST|SERVER_HELLO_DONE|CERTIFICATE_VERIFY|CLIENT_KEY_EXCHANGE|FINISHED|KEY_UPDATE|COMPRESSED_CERTIFICATE): u8 =']
 require_live_paths = true
 paths = ["crates/straumr-tls/src/connector.rs", "crates/straumr-tls/src/connector/**/*.rs","crates/straumr-tls/src/tls/**/*.rs", "crates/straumr-tls/src/stream.rs", "crates/straumr-tls/src/stream/**/*.rs"]
-exclude = ["crates/straumr-tls/src/tls/limits.rs"]
+exclude = ["crates/straumr-tls/src/**/limits.rs", "crates/straumr-tls/src/tls/limits/wire.rs"]
 region = "code"
 test_code = "skip"
-message = "declare it in crates/straumr-tls/src/tls/limits.rs, or except it here if a wire format gives it"
+message = "declare it in the limits.rs of its layer, or except it here if a wire format gives it"
 
 # What is chosen about trust has a file limits.rs in each module that goes by it, so that nobody
 # reaches into another layer for a number. The exceptions are the lengths of a nonce in
@@ -588,12 +616,10 @@ test_code = "skip"
 message = "name what the file takes from its parent"
 
 # The same for the handshakes. A peer that misbehaves is made in `connection/tests`, out of what an
-# honest one sent, and no engine has a mode for it. The tests run the trust of the operating system
-# everywhere, with a machine of their own, so that one `cfg` names `test` beside the systems.
+# honest one sent, and no engine has a mode for it.
 [[textlint]]
 name = "tls-no-test-switches"
 pattern = '''[^\n][ \t]*#!?\[\s*cfg\b[^\]]*\btest\b|\bcfg_attr\s*\([^\]]*\btest\b|\bnot\s*\(\s*test\b|\bcfg!\s*\([^;{]*\btest\b'''
-except = ['#\[cfg\(all\(feature = "system-trust", any\(windows, target_os = "macos", test\)\)\)\]']
 require_live_paths = true
 paths = ["crates/straumr-tls/src/**/*.rs"]
 region = "code"
@@ -620,8 +646,8 @@ name = "tls-record-size-owner"
 pattern = '\b1(?:_?[ui]\w+)? << 14\b|\b0x4000\b'
 require_live_paths = true
 paths = ["crates/straumr-tls/src/tls/**/*.rs", "crates/straumr-tls/src/stream.rs", "crates/straumr-tls/src/stream/**/*.rs"]
-exclude = ["crates/straumr-tls/src/tls/limits.rs"]
-message = "name the record-size constant from crates/straumr-tls/src/tls/limits.rs"
+exclude = ["crates/straumr-tls/src/tls/limits/wire.rs"]
+message = "name the record-size constant from crates/straumr-tls/src/tls/limits/wire.rs"
 
 # A peer's ECDHE share is read in one place, so the same bad one gets the same alert in both
 # versions, from both roles and as half of a hybrid. Whatever a type of public key has as an
@@ -692,7 +718,7 @@ message = "a layer uses only those before it, by the module that owns the item: 
 name = "tls-layer-root"
 pattern = '\bsuper::'
 require_live_paths = true
-paths = ["crates/straumr-tls/src/version.rs", "crates/straumr-tls/src/model.rs", "crates/straumr-tls/src/signature_registry/mod.rs", "crates/straumr-tls/src/tls/groups.rs", "crates/straumr-tls/src/tls/fault.rs", "crates/straumr-tls/src/tls/limits.rs", "crates/straumr-tls/src/tls/codec/mod.rs", "crates/straumr-tls/src/tls/crypto/mod.rs"]
+paths = ["crates/straumr-tls/src/version.rs", "crates/straumr-tls/src/model.rs", "crates/straumr-tls/src/signature_registry/mod.rs", "crates/straumr-tls/src/tls/groups.rs", "crates/straumr-tls/src/tls/fault.rs", "crates/straumr-tls/src/tls/limits.rs", "crates/straumr-tls/src/tls/limits/wire.rs", "crates/straumr-tls/src/tls/codec/mod.rs", "crates/straumr-tls/src/tls/crypto/mod.rs"]
 region = "code"
 test_code = "skip"
 message = "above the root of a layer are all of them: name the module that owns the item"
@@ -1203,6 +1229,7 @@ packages = [
     "straumr-tls",
     "straumr-ws",
     "straumr-ws-fuzz",
+    "straumr-autobahn",
 ]
 features = [
     "straumr-base/entropy", "straumr-bench/observer", "straumr-bench/pac",
@@ -1275,6 +1302,7 @@ packages = [
     "straumr-tls",
     "straumr-ws",
     "straumr-ws-fuzz",
+    "straumr-autobahn",
 ]
 features = [
     "straumr-base/entropy", "straumr-bench/observer", "straumr-bench/pac",
@@ -1384,7 +1412,7 @@ needs_lock = false
 
 [[script_check]]
 name = "autobahn-harness"
-command = "python3 -IB crates/straumr-ws/autobahn/test_all.py"
+command = "python3 -IB devtools/autobahn/test_all.py"
 expect = "autobahn harness ok"
 match = "last-line"
 stage = "pre-test"
@@ -2172,7 +2200,7 @@ message = "an endpoint knows neither the protocols nor where settings come from:
 
 [[textlint]]
 name = "proxy-layer-protocols"
-pattern = '\bcrate::(?:environment|work|helpers|system|pac|resolver|network|unclaimed|logins|down|connector|http)\b'
+pattern = '\b(?:crate::(?:environment|work|helpers|system|pac|resolver|network|unclaimed|logins|down|connector|http)|(?:Connect|Route|Lookup)(?:Error|Result)|ConnectFailure|straumr_dial)\b'
 require_live_paths = true
 paths = ["crates/straumr-proxy/src/auth/**/*.rs", "crates/straumr-proxy/src/handshake.rs", "crates/straumr-proxy/src/handshake/**/*.rs", "crates/straumr-proxy/src/drive.rs"]
 region = "code"
@@ -2580,7 +2608,7 @@ message = "a layer uses only those before it, by the module that owns the item: 
 name = "tests-in-modules"
 pattern = '^#\[(?:::tokio::)?test\]'
 require_live_paths = true
-paths = ["crates/straumr-sftp/src/**/*.rs", "crates/straumr-pki/src/**/*.rs", "crates/straumr-ws/src/engine/**/*.rs", "crates/straumr-ws/src/opening/**/*.rs"]
+paths = ["crates/straumr-sftp/src/**/*.rs", "crates/straumr-pki/src/**/*.rs", "crates/straumr-proxy/src/**/*.rs", "crates/straumr-ws/src/engine/**/*.rs", "crates/straumr-ws/src/opening/**/*.rs"]
 exclude = ["crates/*/src/**/tests.rs", "crates/*/src/**/tests/**", "crates/*/src/**/*_tests.rs"]
 region = "code"
 message = "put it into `mod tests`, or into a file tests.rs or *_tests.rs"
@@ -2620,7 +2648,7 @@ name = "proxy-tuning-owner"
 pattern = '^\s*(?:pub(?:\([a-z]+\))? )?const [A-Z_][A-Z_0-9]*: (?:usize|u32|u64|Duration)\b|\[0xff; [0-9]{3,}\]|for _ in 0\.\.[0-9]+ \{'
 require_live_paths = true
 paths = ["crates/straumr-proxy/src/**/*.rs"]
-exclude = ["crates/straumr-proxy/src/tuning.rs", "crates/straumr-proxy/src/testing.rs", "crates/straumr-proxy/src/**/tests.rs", "crates/straumr-proxy/src/pac/script/cache/tests/*.rs"]
+exclude = ["crates/straumr-proxy/src/tuning.rs", "crates/straumr-proxy/src/testing.rs", "crates/straumr-proxy/src/**/tests.rs", "crates/straumr-proxy/src/pac/script/testing.rs"]
 region = "code"
 test_code = "skip"
 except = ['\bconst (?:UNICODE|REQUEST_TARGET|NTLM|ALWAYS_SIGN|EXTENDED_SESSION_SECURITY|TARGET_INFO|VERSION|KEY_128|KEY_56|FLAGS|ERROR_FILE_NOT_FOUND|ERROR_IO_PENDING|WINHTTP_FOUND_NO_SCRIPT|UTF8): u32\b']
@@ -2718,7 +2746,7 @@ message = "declare the constant in crates/straumr-ws/src/tuning.rs"
 command = ["python3", "-IB", "scripts/check_release.py", "--archives"]
 
 [program.autobahn-suite]
-command = ["python3", "crates/straumr-ws/autobahn/all.py"]
+command = ["python3", "devtools/autobahn/all.py"]
 
 # The crates above straumr-dial export it whole. A name of theirs for one of its items would be a
 # second home for it, and the types of two paths look like two types to whoever reads them.

@@ -331,7 +331,7 @@ impl<'a> PeerCertificates<'a> {
         &self,
         policy: &crate::tls::CertificatePolicy,
     ) -> Result<crate::tls::VerifiedPath, PeerCheckError> {
-        let trust = policy.trust();
+        let trust = policy.borrowed();
         match self.role {
             PeerRole::Client(time) => trust
                 .client(self.chain, time, self.judgement)

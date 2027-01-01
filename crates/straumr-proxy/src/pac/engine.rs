@@ -21,6 +21,8 @@ mod native;
 mod portable;
 #[cfg(any(target_os = "macos", test))]
 mod verdict;
+#[cfg(any(windows, test))]
+mod windows_verdict;
 #[cfg(windows)]
 mod winhttp;
 

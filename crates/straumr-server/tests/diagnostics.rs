@@ -103,7 +103,7 @@ fn on_threads(
     let answers = vec![ask(addrs[0]), ask(addrs[0])];
     stop.shutdown();
     assert_eq!(
-        straumr_test_support::joined("server", patience(), serving).survivors,
+        straumr_test_support::joined("server", patience(), serving).survivors(),
         0
     );
     (stop.stats().server(), answers, addrs)
@@ -200,10 +200,10 @@ fn run_servers_that_share_an_app_can_be_told_apart() {
         ];
         assert_eq!(listening, expected);
         let ends = seen(|event| match event {
-            Event::ServerStopping { server: of, forced } if of == server => Some(forced),
+            Event::ServerStopping { server: of, kind } if of == server => Some(kind),
             _ => None,
         });
-        assert_eq!(ends, [false]);
+        assert_eq!(ends, [straumr_server::StopKind::Graceful]);
     }
     for all in [&mut ids, &mut numbers] {
         let len = all.len();

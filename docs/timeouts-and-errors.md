@@ -82,8 +82,8 @@ go on under their own timeouts.
 
 To bound a call by an outer deadline, pass a `Cutoff` to
 `BlockingClient::send_within` or `Client::send_within`. Both preserve dispatch
-evidence on timeout. With the default Tokio clock, call `Driver::Tokio.clock()`
-in the runtime that will send the request. With a configured clock, use its
+evidence on timeout. With the default Tokio clock, call `Driver::Tokio.try_clock()`
+in the runtime that will send the request. It returns `ClockError` if the runtime or its timers are unavailable. With a configured clock, use its
 time source for the cutoff too.
 
 ### `straumr-http-core`
@@ -94,6 +94,11 @@ drive yourself with `straumr_http_core::Limits`, and for the servers, where it i
 `ExchangeConfig::limits`. A server has no use for the settings about interim responses. A
 setter whose name begins with `try_` returns an `InvalidLimit` for a value outside of the range
 that `Setting::bounds` gives.
+
+For `Limits`, supply `ByteCount(usize)` for lines, sections and the `for_head` preset,
+`FieldCount(usize)` for header and trailer counts, `InterimCount(u16)` for the number of
+informational responses and `BodyLimit(u64)` for the body. The getters return the same
+units. The HTTP/2 decoded list size includes a charge for every field and has its own setting.
 
 | Limit | Default | What determines it |
 | --- | --- | --- |
@@ -146,12 +151,14 @@ a zero body budget still lets a request through if it has no body.
 Check listener settings with `blocking::Config::validate()`,
 `web::blocking::Server::validate()` or `web::runtime::Server::validate(count)`.
 The last takes the number of listeners. The servers also check automatically.
-`blocking::Server` checks its `Config` before binding. Its `cancel_on_disconnect` needs
-`exchange.keep_alive` off and a handler passed to `serve_with_context`, which only
-serving can tell. `validate` returns an `InvalidSetting`, whose variants are the reasons.
-A server that fails to bind or to serve because of one, a `tls::Acceptor` that cannot be made of its
-ALPN list, and a driver of a single connection give an `io::Error` of the kind
-`InvalidInput`, and `InvalidSetting::of(&error)` finds the same reason in it.
+`blocking::Server` checks its `Config` before binding. For a handler with a context,
+pass the same `Monitoring` to `Config::validate_context` before binding and to
+`serve_with_context` when serving. Both reject `Monitoring::Disconnect` when
+`exchange.keep_alive` is on. Validation returns an `InvalidSetting`. A bind, serve
+or single connection driver that fails for that reason returns an `io::Error` of
+kind `InvalidInput`, with the reason available through `InvalidSetting::of(&error)`.
+An incompatible ALPN list gives `tls::AcceptorError::Setting`, which preserves the
+same payload on conversion to `io::Error`.
 
 | Setting | Default | What it counts |
 | --- | --- | --- |
@@ -193,9 +200,9 @@ These intervals control how often the server checks or retries something.
 | --- | --- | --- |
 | `TransportConfig::read_slice` | 100 ms | Interval at which a blocking read looks for what cannot end its wait (capped at one day): a stop of your own on a connection that you drive yourself, the calls of a stream that was taken over, and a clock that does not keep the system's time. |
 | `Admission::accept_retry` | 25 ms | Pause on the affected listener after an accept that failed for want of a resource of the host or for an unknown reason. A connection that was aborted before it was accepted causes none. Other listeners can progress. Zero is rejected. |
-| `Admission::listener_poll_retry` | 25 ms | Pause across all blocking listeners after a recoverable listener poll failure. The web connection poller uses its own `poll_retry`. |
-| `Admission::worker_retry` | 25 ms | Pause across all blocking listeners when no worker could be reserved. The failed connection is released before the pause. |
-| `blocking::Config::disconnect_poll_interval` | 5 ms | With `cancel_on_disconnect`, how long a waiting handler leaves its client alone after something has come from it that is not its end, or while TLS has something for it that finds no room, and how often it looks for that end if the system has no descriptor left to wait for the client with. A failed wake descriptor or poll also triggers sampling. `ServerStats::sampled_waits` counts these waits. `HandlerSampling` tells of the first of a streak, and `Recovered` from `Streak::HandlerWait` that a later wait had its descriptor again. Otherwise the end wakes it at once. |
+| `blocking::HostRetries::listener_poll_retry` | 25 ms | Pause across all blocking listeners after a recoverable listener poll failure. The web connection poller uses its own `poll_retry`. |
+| `blocking::HostRetries::worker_retry` | 25 ms | Pause across all blocking listeners when no worker could be reserved. The failed connection is released before the pause. |
+| `blocking::Disconnect::poll_interval` | 5 ms | With `Monitoring::Disconnect`, how long a waiting handler leaves its client alone after something has come from it that is not its end, or while TLS has something for it that finds no room, and how often it looks for that end if the system has no descriptor left to wait for the client with. A failed wake descriptor or poll also triggers sampling. `ServerStats::sampled_waits` counts these waits. `HandlerSampling` tells of the first of a streak, and `Recovered` from `Streak::HandlerWait` that a later wait had its descriptor again. Otherwise the end wakes it at once. |
 | `web::blocking::Server::poll_retry` | 25 ms | Delay before retrying a failed poll or deferred dispatch, or checking a connection the poller cannot watch. |
 
 A stop of a blocking server ends the reads of its connections that wait for a request at once, or on Windows within a tenth of a second,
@@ -287,7 +294,9 @@ with `Error::Limit`, whose `TlsLimit` names it, unless the table says otherwise.
 | `ConnectionOptions::with_write_timeout` | off | Output, or a flush, for which the stream has no room and has taken nothing meanwhile: `WsError::WriteTimeout`, and nothing more is sent. It covers the Pongs and Pings that a receive writes. Over TLS it can last up to twice as long. |
 | `Keepalive::with_message_timeout` | 60 s (`Keepalive::DEFAULT_MESSAGE_TIMEOUT`) | Time a data message, frame header, or control frame may remain incomplete (`WsError::MessageTimeout`, queues Close 1008). Raise it along with `Limits::with_max_message`. |
 
-The engine rounds finite keepalive and write delays up to whole milliseconds.
+The engine measures time in nanoseconds from a fixed origin per connection.
+Samples and finite deadlines saturate at `Moment::MAX` (about 584 years).
+Keepalive Pings still carry elapsed whole milliseconds.
 A write timeout ends the connection when another attempt still finds no room.
 Elapsed time alone cannot tell whether the stream is writable again.
 
@@ -377,7 +386,7 @@ are unavailable. This includes `WebSocket::from_upgraded`.
 | `ProxyConnector::with_keepalive` | 60 s | OS TCP keepalive idle time (overridden by `straumr-http`'s `dial.keepalive` when used through `HttpConnector`). |
 | `ResolverBuilder::lookup_timeout` | 3 s | Time allowed for system proxy settings reads and PAC lookups, including script fetching and evaluation. |
 | `ResolverBuilder::refresh` | 60 s | How long to cache a successful read of system proxy settings. `Timeout::Off` keeps the first one. |
-| `ResolverBuilder::settings_failure_ttl` | 30 s | How long a failed system-settings read is cached. A read that failed for want of a reader or a thread is tried again at once. |
+| `ResolverBuilder::settings_failure_ttl` | 30 s | How long a failed system-settings read is cached. A read that failed for want of a reader, a thread or a process is tried again at once. |
 | `PacScriptTuning` (`straumr-proxy/pac` feature) | `dns_timeout` 2 s, `dns_ttl` 30 s, `quarantine` 30 s | Name lookups and the quarantine of one script on the portable PAC engine, for a `PacScript` and as `PacTuning::script`; any field may be `Timeout::Off`. |
 | `PacTuning` (`straumr-proxy/pac` feature) | `script_ttl` 300 s, `failure_ttl` 30 s | How long a resolver keeps a script on that engine, and a failure to load one; both may be `Timeout::Off`. |
 
@@ -461,6 +470,8 @@ blocking timers, waits and socket adapters live in `straumr_host`.
   blocking code, and `straumr_host::TokioClock` (with the `tokio` feature) for Tokio. A
   blocking driver needs a clock whose timers advance while its thread is
   blocked; do not pass a Tokio runtime's clock to a blocking client or session.
+  If the system refuses the timer thread, polling a system sleep can block for up to a millisecond
+  before asking for another poll. Other pending sleeps can count that pause too.
 - **`WallClock`** tells the time by the calendar (`unix`, a `UnixTime`: a second since 1970
   and the part of it that has passed), or that it has none. `SystemClock` is one too. Without a time a certificate is refused, a server
   adds no `Date` to a response that has none, and the NTLM login of a proxy that sends no
@@ -469,7 +480,7 @@ blocking timers, waits and socket adapters live in `straumr_host`.
   between crates and tasks without mixing clocks (`Cutoff::after`, `within`,
   `share`, `race`). Both HTTP `send_within` methods check that the cutoff and
   client read the same source. Separate readers of one Tokio runtime share
-  a timeline. Blocking clients default to `Driver::Blocking.clock()`. A
+  a timeline. Blocking clients default to the system clock. A
   different source fails with `ErrorKind::Invalid`.
 
 Each crate plugs into clocks at its configuration boundary: `straumr-http` via
@@ -477,7 +488,7 @@ Each crate plugs into clocks at its configuration boundary: `straumr-http` via
 `ProxyConnector::new_with_clock` (through `HttpConnector`, connections run on
 the HTTP client's or WebSocket dialer's clock), `straumr-ws` via
 `Dialer::with_clock`, `WebSocket::from_upgraded_with_clock` and the `Cutoff` of the Tokio
-`accept_until` and `connect_until`, with elapsed time supplied to the sans-IO
+`accept_until` and `connect_until`, with a `Moment` supplied to the sans-IO
 `Connection::at` and `Connection::on_time` (blocking openings over a `TimedSocket`
 always use the system clock),
 `straumr-sftp` via `SessionOptions::clock` (`ssh`'s own connect timeout and
@@ -635,6 +646,11 @@ can name the account, host and key files. Use `error.metadata()` for a log witho
     With `?` an `io::Error` becomes the client's own error again only if its
     payload is one that a `Response` gave as a reader. Any other is
     `ErrorKind::Io` with the original as its source.
+  - `straumr-dial` and `straumr-http` report a failure to get a TLS worker or its result as
+    `ErrorKind::Local(LocalKind::TlsWorker(why))`. The peer and TLS error remain available
+    through `tls()`. For a WebSocket dial this is `DialError::Connect`. In HTTP and proxy
+    I/O errors, `straumr_tls::TlsWorkerFault::Capacity` gives `QuotaExceeded` and
+    `Failure` gives `Other`.
   - `straumr-tls`: `tls::Error::of(&io_err)` checks only the direct payload of
     a `TlsStream` error; `straumr_tls::transport_error(&io_err)` unwraps a
     transport failure beneath TLS (for example, proxy TLS beneath origin TLS).
@@ -737,6 +753,13 @@ parked session of `straumr-server` reports the write failure without another rea
 `Request::expect_continue` gives a server the chance to refuse a request before its body goes out.
 
 ### How the client ends a connection
+
+If a dial finishes too late or nobody takes the connection, dropping its
+`Transport` tries `poll_close` once without waiting, except while unwinding.
+The stream goes before the route. No forward proxy login turn has been taken.
+After `into_parts` or a successful `connect_tunnel`, the driver owns shutdown.
+Dropping the parts alone makes no such attempt, including when a connection
+thread cannot start.
 
 When a connection of `straumr-http` is over and its transport still works, the client tries to
 close that before it drops it. Over TLS this sends a `close_notify`, by which the peer can tell
@@ -1430,7 +1453,9 @@ never began to serve has nothing to drain and returns its error as it is.
 Both drivers check for inherited positive TCP linger before a socket can enter the
 admission queue. If they cannot check or clear it, they drop the socket and report
 `Failure` in `Phase::Setup`. The listener continues accepting. This setup failure
-does not count towards `ServerStats::rejected()`.
+does not count towards `ServerStats::rejected()`. For a socket operation that failed during setup,
+`FailureCause::Socket` identifies the operation in both the local event and `ServerFailed`.
+Timeouts and peer departures retain their usual causes. The original I/O error remains in the local event.
 
 `Stopping` says that the server takes nobody any more, and with `forced` that it cuts off whoever is left.
 The second can follow the first, or come alone, as after an `abort()`. A server that is stopped or aborted before it
@@ -1440,6 +1465,8 @@ before it. The threads of a blocking server can go on, and have more to report. 
 was dropped or has panicked has no `Drained`. Peers that still waited for a place are each
 `Rejected` however the server ends.
 
+An interrupted listener poll is tried again immediately. Resource shortages including a lack of
+buffers on Windows trigger the listener retry delay. Losing the wake channel ends the wait permanently.
 With `PollWaitFatal` the system cannot wait for the listeners at all, and a blocking server
 ends with that error. After a `PollWaitFailed` it tries again: `waits_for` says whether it could
 not wait for new connections (`WaitsFor::Listeners`) or for those that are parked without a thread

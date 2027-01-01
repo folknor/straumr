@@ -51,6 +51,9 @@ impl ConnectionOptions {
     /// Default byte budget for finding Close after the deadline: 1 MiB.
     pub const DEFAULT_CLOSE_SEARCH: usize = crate::tuning::DEFAULT_CLOSE_SEARCH;
 
+    /// Minimum charge per read against the late Close search budget.
+    pub const MIN_CLOSE_SEARCH_READ: usize = crate::tuning::SEARCH_READ;
+
     /// The defaults of [`Limits`] and [`Keepalive`], with no write timeout.
     #[must_use]
     pub const fn new() -> Self {

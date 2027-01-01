@@ -7,7 +7,6 @@ use std::{
     io::{self, BufRead, Read, Write},
     net::{TcpListener, TcpStream},
     os::unix::thread::JoinHandleExt,
-    process::{Child, Command, Stdio},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -20,7 +19,7 @@ use straumr_base::time::Deadline;
 use straumr_host::socket::TimedSocket;
 use straumr_pki::RootCertStore;
 use straumr_server::tls::Acceptor;
-use straumr_test_support::{Peer, eventually, patience};
+use straumr_test_support::{Peer, child, eventually, patience};
 use straumr_tls::{
     TlsStream,
     tls::{ClientConfig, ClientPolicy, Connection, Trust},
@@ -285,39 +284,34 @@ fn a_write_goes_on_after_its_timeout_without_loss_or_repetition() {
 
 /// A process of its own that runs [`the_child_reads`].
 struct Reader {
-    child: Reap,
+    child: child::Captured,
     peer: Peer,
 }
 impl Reader {
     fn new(timeout: Duration) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut child = Reap(
-            Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "the_child_reads", "--ignored", "--nocapture"])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .spawn()
-                .unwrap(),
-        );
-        let mut stdin = child.0.stdin.take().unwrap();
         let port = listener.local_addr().unwrap().port();
-        writeln!(stdin, "{port} {}", timeout.as_millis()).unwrap();
-        // It is about to read once this has something.
-        drop(stdin);
+        let input = format!("{port} {}", timeout.as_millis()).into_bytes();
+        let child = child::Captured::test(READER, "read", input, 8192, patience()).unwrap();
         let mut peer = Peer::accept_within(&listener, patience());
         let mut hello = [0];
         peer.read_exact(&mut hello).unwrap();
         assert_eq!(hello, *b"!");
         Self { child, peer }
     }
-    fn signal(&self, signal: Signal) {
-        // Nobody has waited for the child yet, so the ID is still its own.
-        kill_process(Pid::from_child(&self.child.0), signal).unwrap();
+    fn signal(&mut self, signal: Signal) -> bool {
+        self.child
+            .live(|child| kill_process(Pid::from_child(child), signal).unwrap())
+            .unwrap()
+            .is_some()
     }
     /// Until not one of its threads runs any more.
-    fn stop(&self) {
-        self.signal(Signal::STOP);
-        let threads = format!("/proc/{}/task", self.child.0.id());
+    fn stop(&mut self) {
+        assert!(self.signal(Signal::STOP));
+        let threads = format!(
+            "/proc/{}/task",
+            self.child.live(std::process::Child::id).unwrap().unwrap()
+        );
         let stopped = || {
             let tasks =
                 std::fs::read_dir(&threads).unwrap_or_else(|e| panic!("listing {threads}: {e}"));
@@ -344,65 +338,22 @@ impl Reader {
         };
         eventually("every thread to stop", stopped);
     }
-    fn said(mut self) -> String {
-        let mut status = None;
-        eventually("the signal child to exit", || {
-            status = self.child.0.try_wait().unwrap();
-            status.is_some()
-        });
-        let mut said = String::new();
-        // No descendant inherits this pipe. A writer filling it would
-        // have failed the exit deadline above.
-        self.child
-            .0
-            .stdout
-            .take()
-            .unwrap()
-            .take(8193)
-            .read_to_string(&mut said)
-            .unwrap();
-        assert!(said.len() <= 8192, "oversized child transcript");
-        let status = status.unwrap();
-        assert!(status.success(), "signal child exited {status}: {said}");
-        said
+    fn said(self) -> String {
+        let output = self.child.finish_test().unwrap();
+        output.success().unwrap();
+        String::from_utf8(output.into_stdout()).unwrap()
     }
 }
 
-struct Reap(Child);
-
-impl Drop for Reap {
-    fn drop(&mut self) {
-        let child = &mut self.0;
-        let mut cleanup = || -> io::Result<()> {
-            if child.try_wait()?.is_none() {
-                if let Err(error) = child.kill()
-                    && child.try_wait()?.is_none()
-                {
-                    return Err(error);
-                }
-                child.wait()?;
-            }
-            Ok(())
-        };
-        if let Err(error) = cleanup() {
-            if thread::panicking() {
-                eprintln!("reaping signal child {}: {error}", child.id());
-            } else {
-                panic!("reaping signal child {}: {error}", child.id());
-            }
-        }
-    }
-}
+const READER: &str = "the_child_reads";
 
 #[test]
-#[ignore = "run in a process of its own by the tests that stop it"]
 fn the_child_reads() {
-    let mut line = String::new();
-    io::stdin().lock().read_line(&mut line).unwrap();
-    if line.is_empty() {
-        // Nobody who runs it for its own sake has a peer for it.
+    if !child::enter(READER, "read") {
         return;
     }
+    let mut line = String::new();
+    io::stdin().lock().read_line(&mut line).unwrap();
     let mut words = line.split_whitespace();
     let port: u16 = words.next().unwrap().parse().unwrap();
     let timeout = Duration::from_millis(words.next().unwrap().parse().unwrap());
@@ -412,6 +363,7 @@ fn the_child_reads() {
     socket.write_all(b"!").unwrap();
     let read = socket.read(&mut [0]).map_err(|error| error.kind());
     println!("the read gave {read:?}");
+    child::complete(READER, "read");
 }
 
 /// Job control or a debugger does it, and no handler is needed.
@@ -419,10 +371,9 @@ fn the_child_reads() {
 fn a_process_that_is_stopped_all_the_time_gets_its_timeout() {
     let mut reader = Reader::new(TIMEOUT);
     eventually("the timeout", || {
-        if reader.child.0.try_wait().unwrap().is_some() {
+        if !reader.signal(Signal::STOP) {
             return true;
         }
-        reader.signal(Signal::STOP);
         // real-time: it stays stopped for so long.
         thread::sleep(STOPPED);
         reader.signal(Signal::CONT);

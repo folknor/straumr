@@ -5,7 +5,9 @@
 //! SP 800-90A generator built on our HMAC, and [`OsRng`] draws directly from
 //! the operating system. [`EntropySource`] lets callers share [`OsRng`] or
 //! an application-provided source. [`SecureDrbg`] instantiates and reseeds from such a source. Sharing a [`SecureDrbg`] requires an
-//! adapter that synchronizes access to its mutable state.
+//! adapter that synchronizes access to its mutable state. A shared source
+//! only reports entropy failures. A mutable generator may also need reseeding.
+//! Rejection limits belong to the sampler, which reports [`DrawError`].
 
 mod hmac_drbg;
 pub(crate) mod sample;
@@ -18,18 +20,54 @@ use straumr_base::entropy::{EntropyError, EntropySource, OsRng};
 pub(crate) use hmac_drbg::rfc6979;
 pub use hmac_drbg::{DrbgInput, HmacDrbg, SecureDrbg, TrustedSeed};
 
+pub use sample::DrawError;
+
+/// HMAC-DRBG requires non-empty entropy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EmptySeed;
+impl core::fmt::Display for EmptySeed {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("HMAC-DRBG requires non-empty entropy")
+    }
+}
+impl core::error::Error for EmptySeed
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for EmptySeed {}
+
+/// The generator needs a fresh seed before another request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReseedRequired;
+impl core::fmt::Display for ReseedRequired {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("random generator requires reseeding")
+    }
+}
+impl core::error::Error for ReseedRequired
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for ReseedRequired {}
+
+impl From<ReseedRequired> for RngError {
+    fn from(_: ReseedRequired) -> Self {
+        Self::ReseedRequired
+    }
+}
+
 /// The requested random output could not be produced.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[non_exhaustive]
 pub enum RngError {
     /// The underlying source could not fill the request.
     Entropy(EntropyError),
-    /// Instantiation or reseeding received no entropy.
-    EmptyEntropy,
     /// The deterministic generator must be reseeded before it can generate more bytes.
     ReseedRequired,
-    /// Rejection sampling exhausted its retry limit.
-    RetryLimitExceeded,
 }
 
 impl From<EntropyError> for RngError {
@@ -42,9 +80,7 @@ impl core::fmt::Display for RngError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Entropy(_) => f.write_str("random generation failed"),
-            Self::EmptyEntropy => f.write_str("HMAC-DRBG requires non-empty entropy"),
             Self::ReseedRequired => f.write_str("random generator requires reseeding"),
-            Self::RetryLimitExceeded => f.write_str("random sampling retry limit exceeded"),
         }
     }
 }

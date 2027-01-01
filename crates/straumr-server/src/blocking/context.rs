@@ -13,7 +13,7 @@ pub enum Wait<T> {
 }
 
 /// Borrowed for one callback. Cancellation is cooperative. After a successful
-/// body with [Config::cancel_on_disconnect], a wait also ends when the client
+/// body with [Monitoring::Disconnect], a wait also ends when the client
 /// leaves, and a check looks for that.
 /// A FIN (including a write half-close) counts as disconnect. Extra bytes
 /// cannot be another request in this mode and are discarded in bounded batches.
@@ -23,7 +23,7 @@ pub struct Context<'a> {
     driver: &'a Driver,
     #[cfg(feature = "tls")]
     transport: Option<&'a Transport>,
-    monitor: Option<&'a Transport>,
+    monitor: Option<(&'a Transport, Disconnect)>,
     cancelled: Cell<Option<Cancelled>>,
     probe_failure: Cell<Option<Failed>>,
 }
@@ -71,7 +71,12 @@ impl<'a> Context<'a> {
             driver,
             #[cfg(feature = "tls")]
             transport,
-            monitor: transport.filter(|_| complete && driver.config.cancel_on_disconnect),
+            monitor: match driver.monitoring {
+                Monitoring::Disconnect(policy) if complete => {
+                    transport.map(|stream| (stream, policy))
+                }
+                _ => None,
+            },
             cancelled: Cell::new(None),
             probe_failure: Cell::new(None),
         }
@@ -123,7 +128,7 @@ impl<'a> Context<'a> {
 
     /// Whether the client may have sent more than this has taken, or is owed something.
     fn probe(&self) -> Result<bool, Cancelled> {
-        let Some(stream) = self.monitor else {
+        let Some((stream, _)) = self.monitor else {
             return Ok(false);
         };
         let result = self.driver.io.probe(stream);
@@ -165,7 +170,7 @@ impl<'a> Context<'a> {
     /// of the server's clock, see [`now`](Self::now).
     ///
     /// The thread sleeps until one of these comes.
-    /// [`Config::disconnect_poll_interval`] names the exceptions.
+    /// [`Disconnect::poll_interval`] names the exceptions.
     pub fn wait<T>(
         &self,
         replied: &ReplyReceiver<T>,
@@ -212,13 +217,14 @@ impl<'a> Context<'a> {
             // sends on and on would keep this thread busy, and so would a socket that is ready
             // for nothing. If there may be more, or this rest does not hear of the client, it is time
             // that brings the next look.
-            let leave =
-                self.monitor.is_some() && (quiet.more || roused || !rest.hears_the_client());
-            let cap = leave.then(|| {
-                let interval = self.driver.config.disconnect_poll_interval.get();
-                // real-time: a clock that stands still must not keep anybody from the socket.
-                Instant::now() + straumr_base::time::wait_step(interval)
-            });
+            let cap = self
+                .monitor
+                .filter(|_| quiet.more || roused || !rest.hears_the_client())
+                .map(|(_, policy)| {
+                    let interval = policy.poll_interval.get();
+                    // real-time: a clock that stands still must not keep anybody from the socket.
+                    Instant::now() + straumr_base::time::wait_step(interval)
+                });
             roused = match rest.rest(quiet.until, cap) {
                 Rested::Again => false,
                 Rested::Client => true,

@@ -8,7 +8,7 @@ impl<S: BoundedIo> WebSocket<S> {
     pub(super) fn pump<T>(
         &mut self,
         turn: &mut Attempts<true>,
-        step: impl FnMut(&mut Session, Duration, &mut Attempts<true>) -> Suspension<T>,
+        step: impl FnMut(&mut Session, Moment, &mut Attempts<true>) -> Suspension<T>,
     ) -> Result<T, Error> {
         self.pump_to_the_end(turn, step, |_, _| Err(io::ErrorKind::Unsupported.into()))
     }
@@ -18,7 +18,7 @@ impl<S: BoundedIo> WebSocket<S> {
     pub(super) fn pump_to_the_end<T>(
         &mut self,
         turn: &mut Attempts<true>,
-        step: impl FnMut(&mut Session, Duration, &mut Attempts<true>) -> Suspension<T>,
+        step: impl FnMut(&mut Session, Moment, &mut Attempts<true>) -> Suspension<T>,
         end: impl FnMut(&mut S, Goodbye) -> io::Result<()>,
     ) -> Result<T, Error> {
         let call = AssertUnwindSafe(|| self.drive(turn, step, end));
@@ -33,7 +33,7 @@ impl<S: BoundedIo> WebSocket<S> {
     fn drive<T>(
         &mut self,
         turn: &mut Attempts<true>,
-        mut step: impl FnMut(&mut Session, Duration, &mut Attempts<true>) -> Suspension<T>,
+        mut step: impl FnMut(&mut Session, Moment, &mut Attempts<true>) -> Suspension<T>,
         mut end: impl FnMut(&mut S, Goodbye) -> io::Result<()>,
     ) -> Result<T, Error> {
         let mut calls = Operations::default();

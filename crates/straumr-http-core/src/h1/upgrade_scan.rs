@@ -114,7 +114,7 @@ impl UpgradeHeadScan {
         &'a mut self,
         bytes: &'a [u8],
         max_bytes: usize,
-        method: impl Into<crate::h1::ResponseContext>,
+        method: crate::h1::ResponseContext,
     ) -> Result<crate::h1::Parsed<crate::h1::ParsedResponse<'a>>, HttpRule> {
         self.follow(bytes)?;
         // Said of this reading only: the scan is that of either message, and

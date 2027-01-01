@@ -733,7 +733,7 @@ fn only_a_script_makes_the_route_depend_on_the_path() {
             true,
         ),
     ] {
-        let ask = |url| resolver.path_dependent(&url::Url::parse(url).unwrap());
+        let ask = |url| resolver.path_dependent(|| Target::parse(url));
         let script = script && cfg!(any(windows, target_os = "macos", feature = "pac"));
         // An engine is given the path of these two.
         assert_eq!(ask("HTTP://far.x/a"), script, "{case}");
@@ -812,7 +812,7 @@ fn an_exception_of_gnome_does_not_depend_on_the_path() {
             .environment([("", ""); 0])
             .settings(source)
             .build();
-        let ask = |url| resolver.path_dependent(&url::Url::parse(url).unwrap());
+        let ask = |url| resolver.path_dependent(|| Target::parse(url));
         assert_eq!(ask("http://near.x/a"), near);
         assert_eq!(ask("http://far.x/a"), script);
     }
@@ -1148,6 +1148,6 @@ fn malformed_scripts_never_fall_through_to_manual_routes() {
         assert!(resolver.lookup(&target).is_err());
         assert!(resolver.0.engine.is_none());
         #[cfg(feature = "http-connector")]
-        assert!(!resolver.path_dependent(&url::Url::parse("http://far.test/path").unwrap()));
+        assert!(!resolver.path_dependent(|| Target::parse("http://far.test/path")));
     }
 }

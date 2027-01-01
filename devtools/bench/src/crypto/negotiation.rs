@@ -378,7 +378,7 @@ pub(super) fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Ou
     report.describe(field::PROFILE, profile);
     let offer = client_config.offer();
     report.describe(field::CLIENT_VERSIONS, versions(offer.versions()));
-    report.describe(field::CLIENT_GROUPS, groups(&offer.groups));
+    report.describe(field::CLIENT_GROUPS, groups(offer.groups()));
     report.describe(field::CLIENT_SHARES, groups(&offer.first_shares));
     report.describe(field::SERVER_VERSIONS, versions(server_config.versions()));
     report.describe(

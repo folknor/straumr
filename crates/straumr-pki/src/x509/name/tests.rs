@@ -364,7 +364,7 @@ fn a_name_is_written_from_its_parts() {
             .ends_with(&encode_string(tag::IA5_STRING, "alice@example.com"))
     );
     assert!(DistinguishedName::new().to_name().unwrap().is_empty());
-    use NameRule::{BlankPart, Control, Encoding};
+    use NameRule::{Control, Encoding};
     let cn = DistinguishedName::common_name;
     for (bad, rule) in [
         (cn("two\nlines"), Control),
@@ -373,15 +373,27 @@ fn a_name_is_written_from_its_parts() {
             DistinguishedName::new().with_email_address("a@b\u{fc}cher.example".into()),
             Encoding,
         ),
-        (cn(""), BlankPart),
-        (cn(" \u{a0}"), BlankPart),
-        (dn.clone().with_country(""), BlankPart),
-        (dn.clone().with_organization(""), BlankPart),
-        (dn.clone().with_organizational_unit(" "), BlankPart),
-        (dn.with_email_address("".into()), BlankPart),
+    ] {
+        let named = |field| Err(Error::Malformed(Fault::Name(field, rule)));
+        assert_eq!(bad.to_name(), named(NameField::Name));
+        for written in [&bad as &dyn ToName, &&bad] {
+            assert_eq!(ToName::to_name(written), named(NameField::Name));
+            assert_eq!(
+                written.to_field(NameField::Subject),
+                named(NameField::Subject)
+            );
+        }
+    }
+    for bad in [
+        cn(""),
+        cn(" \u{a0}"),
+        dn.clone().with_country(""),
+        dn.clone().with_organization(""),
+        dn.clone().with_organizational_unit(" "),
+        dn.with_email_address("".into()),
     ] {
         // Whoever writes it for a field hears of the field.
-        let named = |field| Err(Error::Malformed(Fault::Name(field, rule)));
+        let named = |field| Err(Error::BlankNamePart(field));
         assert_eq!(bad.to_name(), named(NameField::Name));
         for written in [&bad as &dyn ToName, &&bad] {
             assert_eq!(ToName::to_name(written), named(NameField::Name));

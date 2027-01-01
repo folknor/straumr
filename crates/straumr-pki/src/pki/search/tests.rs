@@ -1,5 +1,10 @@
 use super::*;
 use crate::CertificateRejection;
+use crate::pki::{
+    error::SignatureFault,
+    limits::{Exhausted, SignatureBudget},
+};
+use crate::signature_registry::SignatureRefusal;
 use crate::signature_registry::Use;
 use crate::x509::Certificate;
 use crate::{
@@ -112,6 +117,57 @@ fn spent_signature_budget_preserves_unknown_issuer() {
 }
 
 #[test]
+fn mismatched_issuers_leave_the_signature_allowance_for_the_real_one() {
+    use crate::x509::{CertSigner, DeclaredRole};
+    let mut roots = RootCertStore::new();
+    let name = DistinguishedName::common_name("same name");
+    let ca = DeclaredRole::Ca { path_len: None };
+    for i in 0..=VERIFY_LIMITS.signatures {
+        let key = crate::test_util::p384_key(&i.to_be_bytes());
+        let cert = Certificate::fixture_self_hosts(
+            &CertSigner::Ecdsa(&key),
+            &name,
+            &validity(),
+            1,
+            ca,
+            &[],
+        )
+        .unwrap();
+        roots.add_der(cert.to_der()).unwrap();
+    }
+    let signer = rsa_test_key_a();
+    let root =
+        Certificate::fixture_self_hosts(&CertSigner::Rsa(&signer), &name, &validity(), 2, ca, &[])
+            .unwrap();
+    roots.add_der(root.to_der()).unwrap();
+    assert_eq!(roots.len(), VERIFY_LIMITS.signatures + 2);
+    let leaf = Certificate::fixture(
+        &CertSigner::Rsa(&signer),
+        &name,
+        crate::issue::Profile::new(
+            &DistinguishedName::common_name("leaf"),
+            &CertSigner::Rsa(&rsa_test_key_b()).public_key(),
+            &validity(),
+            3,
+            DeclaredRole::EndEntity,
+        )
+        .fixture_names(&["test.example"]),
+    )
+    .unwrap();
+    let sent = [leaf.to_der().to_vec()];
+    let path = Verifier::new(
+        &roots,
+        &CrlStore::new(),
+        &now(),
+        &SignaturePolicy::modern(),
+        ChainPurpose::Server,
+    )
+    .verify(&sent)
+    .unwrap();
+    assert_eq!(path.path.anchor(), crate::CertSha256::of_der(root.to_der()));
+}
+
+#[test]
 fn signature_cache_preserves_refusal_and_budget() {
     let cert = Certificate::fixture_self_hosts(
         &crate::x509::CertSigner::Rsa(&rsa_test_key_a()),
@@ -140,6 +196,18 @@ fn signature_cache_preserves_refusal_and_budget() {
     )
     .unwrap();
     let (cert, _) = verifier.target(leaf).unwrap();
+    let mut spent = Work::new(Judgement::begin());
+    spent.signatures.budget.0 = 0;
+    assert_eq!(
+        spent.signature(&cert, &key, &SignaturePolicy::empty()),
+        Ok(Err(SignatureFault::Refused(
+            SignatureRefusal::DisallowedAlgorithm
+        )))
+    );
+    assert_eq!(
+        spent.signature(&cert, &key, &policy),
+        Err(CertificateReason::Limit(PathLimit::Signatures))
+    );
     let stranger = IssuerKey::new(AnyPublicKey::Rsa(rsa_test_key_b().public_key().clone()));
     let wrong = crate::x509::Error::Rsa(straumr_crypto::rsa::VerifyError::Verification);
     for (key, policy, fault) in [
@@ -157,7 +225,10 @@ fn signature_cache_preserves_refusal_and_budget() {
         let mut work = Work::new(Judgement::begin());
         for _ in 0..2 {
             assert_eq!(work.signature(&cert, key, &policy), Ok(Err(fault)));
-            assert_eq!(work.signatures.budget.0, VERIFY_LIMITS.signatures - 1);
+            assert_eq!(
+                work.signatures.spent(),
+                usize::from(matches!(fault, SignatureFault::Invalid(_)))
+            );
         }
     }
 }
@@ -363,10 +434,7 @@ fn signature_budget_stays_exhausted() {
     assert_eq!(budget.charge(), Err(Exhausted));
 }
 
-#[cfg(all(
-    feature = "system-trust",
-    any(windows, target_os = "macos", test, feature = "test-support")
-))]
+#[cfg(feature = "system-trust")]
 #[test]
 fn platform_positions_do_not_identify_peer_entries() {
     assert_ne!(

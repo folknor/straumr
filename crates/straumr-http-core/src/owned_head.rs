@@ -335,7 +335,7 @@ impl OwnedRequestHead {
         let end = start + old;
         let ceilings = Limits::ceilings();
         let line = info.wire.start_line as usize - old + path.len() + b"\r\n".len();
-        if line > ceilings.max_start_line() {
+        if line > ceilings.max_start_line().0 {
             return Err(UsageError::InvalidRequest(
                 ceilings.over_start_line().into(),
             ));
@@ -442,7 +442,7 @@ impl OwnedRequestHead {
         let section = lines
             .chain(added().map(|(name, value)| field_line_len(name.as_bytes(), value)))
             .fold(b"\r\n".len(), usize::saturating_add);
-        if section > limits.max_header_bytes() {
+        if section > limits.max_header_bytes().0 {
             return Err(UsageError::InvalidRequest(
                 limits.over_header_bytes().into(),
             ));

@@ -15,13 +15,20 @@ mod wide_x86;
 #[cfg(test)]
 pub(crate) use aes::AesKey;
 pub(crate) use aes::{Aes128, Aes256};
-pub(crate) use cbc::{Cbc, pkcs7_unpad};
+mod tag;
+#[cfg(test)]
+use cbc::Cbc;
+pub(crate) use cbc::{CBC_BLOCK_LEN, cbc_decrypt_unpad, cbc_pad_encrypt, valid_cbc_ciphertext_len};
 pub(crate) use chacha20poly1305::ChaCha20Poly1305;
 #[cfg(straumr_bench)]
 pub use chacha20poly1305::ChaChaPoly1305Parts;
 pub(crate) use gcm::Gcm;
+#[cfg(test)]
+pub(crate) use gcm::VariableNonce;
 #[cfg(all(straumr_probe, target_arch = "x86_64"))]
 pub use gcm::{GcmBlocks, gcm_at_every_level};
+pub use tag::AeadTag;
+use tag::TagMismatch;
 // What other crates use: the operation on the types below, and the question
 // that follows. The ciphers themselves are for this crate alone.
 pub use aead::{Aead, AeadAlgorithm, AeadKey, KeyLengthError};
@@ -45,53 +52,36 @@ pub(crate) mod selected {
     pub(crate) use super::poly1305::selected as poly1305;
 }
 
-/// Error returned by block-oriented modes (e.g. CBC) when the input length is
-/// not a whole number of blocks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct InvalidLength;
-
-/// Error returned by AEAD decryption when the authentication tag does not
-/// match - the ciphertext is inauthentic and the plaintext must be discarded.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct TagMismatch;
-
-/// A 96-bit nonce for AES-GCM and ChaCha20-Poly1305.
-///
-/// Whoever makes one guarantees that it seals at most one message under its
-/// key. The ciphers keep no record and cannot notice a repeat, which shows
-/// the XOR of the two plaintexts and lets an attacker forge. The TLS record
-/// layer counts records and refuses to pass the last sequence number, and
-/// PBES2 derives a key from a fresh random salt for every envelope.
+/// A nonce read from a message or used to derive a cipher input.
 #[derive(Clone, Copy)]
 pub struct Nonce96(pub [u8; Self::LEN]);
+
+/// A nonce reserved for one seal under a particular key.
+///
+/// The call consumes this value. Whoever constructs it must ensure the
+/// same bytes are never reserved twice under the same key, even if the
+/// key is imported again. Reuse reveals the XOR of the plaintexts and
+/// can allow forgery. TLS counts records and PBES2 derives a fresh key
+/// for each envelope.
+///
+/// ```compile_fail,E0382
+/// use straumr_crypto::cipher::{Aead, SealNonce};
+/// fn twice(cipher: &Aead, nonce: SealNonce, message: &mut [u8]) {
+///     cipher.seal_with_nonce(nonce, &[], message).unwrap();
+///     cipher.seal_with_nonce(nonce, &[], message).unwrap();
+/// }
+/// ```
+pub struct SealNonce(pub [u8; Nonce96::LEN]);
+
+impl SealNonce {
+    fn into_nonce(self) -> Nonce96 {
+        Nonce96(self.0)
+    }
+}
 
 impl Nonce96 {
     /// The encoded nonce length in bytes.
     pub const LEN: usize = 12;
-}
-
-/// A full-width authentication tag for AES-GCM and ChaCha20-Poly1305.
-#[derive(Debug, Clone, Copy)]
-pub struct AeadTag(pub [u8; Self::LEN]);
-
-impl crate::ct::ConstantTimeEq for AeadTag {
-    fn ct_eq(&self, other: &Self) -> crate::ct::Choice {
-        self.0.ct_eq(&other.0)
-    }
-}
-
-impl AeadTag {
-    /// The encoded tag length in bytes.
-    pub const LEN: usize = 16;
-
-    fn verify(&self, expected: &[u8; Self::LEN]) -> Result<(), TagMismatch> {
-        use crate::ct::ConstantTimeEq;
-        if expected.ct_eq(&self.0).declassify() {
-            Ok(())
-        } else {
-            Err(TagMismatch)
-        }
-    }
 }
 
 /// A public mode limit in bytes. No contents or key material are included.
@@ -164,12 +154,3 @@ impl From<TagMismatch> for AeadError {
         AeadError::TagMismatch
     }
 }
-
-/// Error returned by [`ChaCha20::try_apply_keystream`] when the request would
-/// run the block counter past the end of its range.
-///
-/// Wrapping the counter would repeat keystream already used under the same
-/// (key, nonce) - a two-time pad - so these functions refuse instead and leave
-/// the buffer untouched: the check happens before any byte is processed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct CounterOverflow;

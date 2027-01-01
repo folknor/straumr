@@ -356,6 +356,19 @@ fn verify_signature_with_rejects_inner_outer_algid_mismatch() {
         algorithm_oid::SHA1_WITH_RSA,
         straumr_crypto::der::Parameters::Null,
     );
+    // The other direction has a valid signature under the outer algorithm.
+    let mut altered = body;
+    let start = encode_integer(&[1]).len();
+    altered[start..start + inner_algid.len()].copy_from_slice(&outer_algid);
+    let changed = encode_sequence(&altered);
+    let valid = key.sign_pkcs1v15::<Sha256>(&changed).unwrap();
+    let reversed = encode_sequence(&[changed, inner_algid, encode_bit_string(&valid)].concat());
+    let reversed = CertificateInspection::from_der(reversed).unwrap();
+    assert_eq!(
+        reversed.verify_signature_with(&reversed.subject_public_key().unwrap()),
+        Err(Error::Malformed(Fault::SignatureAlgorithms))
+    );
+
     let der = encode_sequence(&[tbs, outer_algid, encode_bit_string(&sig)].concat());
     let cert = CertificateInspection::from_der(der).unwrap();
 
@@ -618,7 +631,7 @@ fn well_formed_does_not_ask_who_can_verify_it() {
     assert_eq!(cert.check_well_formed(), Ok(()));
     assert_eq!(
         Certificate::from_der((cert.to_der()).to_vec()),
-        Err(Error::UnsupportedAlgorithm)
+        Err(Error::UnsupportedPssParameters)
     );
     let cert = build(&validity().reversed_fixture());
     assert_eq!(
@@ -693,7 +706,7 @@ fn self_signing_accepts_non_rsa_and_rejects_key_agreement() {
     let x = AnyPrivateKey::X25519(X25519PrivateKey::try_generate(&mut rng).unwrap());
     assert!(matches!(
         crate::x509::CertSigner::try_from(&x),
-        Err(Error::UnsupportedAlgorithm)
+        Err(Error::NotSigningKey)
     ));
     assert!(matches!(
         Certificate::fixture_private(
@@ -704,7 +717,7 @@ fn self_signing_accepts_non_rsa_and_rejects_key_agreement() {
             crate::x509::DeclaredRole::EndEntity,
             &[]
         ),
-        Err(Error::UnsupportedAlgorithm)
+        Err(Error::NotSigningKey)
     ));
 }
 
@@ -734,7 +747,9 @@ fn issue_with_extensions_round_trip() {
     let name = DistinguishedName::common_name("ext-cert");
 
     let exts = [
-        basic_constraints(crate::x509::DeclaredRole::Ca { path_len: Some(0) }),
+        basic_constraints(crate::x509::DeclaredRole::Ca {
+            path_len: Some(crate::x509::CertificateCount(0)),
+        }),
         key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN).unwrap(),
         extended_key_usage(&[oid::ID_KP_SERVER_AUTH]).unwrap(),
     ];
@@ -743,7 +758,12 @@ fn issue_with_extensions_round_trip() {
 
     // CA status accessor reflects what we encoded.
     let bc = cert.ca_status();
-    assert_eq!(bc, CaStatus::Ca { path_len: Some(0) });
+    assert_eq!(
+        bc,
+        CaStatus::Ca {
+            path_len: Some(crate::x509::CertificateCount(0))
+        }
+    );
     // key_usage accessor sees the same wire mask.
     let ku = cert.key_usage();
     assert_eq!(
@@ -1220,7 +1240,9 @@ fn forge_cert_with_splices(
 // confirm every extension-walking accessor returns `Error::Malformed`.
 #[test]
 fn duplicate_extension_oid_is_rejected() {
-    let dup_a = extension::basic_constraints(crate::x509::DeclaredRole::Ca { path_len: Some(0) });
+    let dup_a = extension::basic_constraints(crate::x509::DeclaredRole::Ca {
+        path_len: Some(crate::x509::CertificateCount(0)),
+    });
     let dup_b = extension::basic_constraints(crate::x509::DeclaredRole::EndEntity);
     // Version 2 (=v3) so the version check is satisfied and the duplicate
     // detection (not the version gate) is what fires.
@@ -1259,7 +1281,9 @@ fn duplicate_extension_oid_is_rejected() {
 fn distinct_extensions_are_accepted() {
     use crate::x509::extension::KeyUsageBits;
     let exts = [
-        extension::basic_constraints(crate::x509::DeclaredRole::Ca { path_len: Some(0) }),
+        extension::basic_constraints(crate::x509::DeclaredRole::Ca {
+            path_len: Some(crate::x509::CertificateCount(0)),
+        }),
         extension::key_usage(KeyUsageBits::KEY_CERT_SIGN).unwrap(),
     ];
     let cert = forge_cert_with_version_and_exts(2, &exts);
@@ -1543,7 +1567,7 @@ fn rsa512_certificate_needs_explicit_policy_opt_in() {
     ] {
         assert_eq!(
             cert.verify_signature_with_policy(&key, &policy),
-            Err(crate::x509::Unverified::Unchecked(Error::DisallowedKey))
+            Err(crate::x509::Unverified::DisallowedKey)
         );
     }
     let legacy = SignaturePolicy::modern().with_min_rsa_bits(512);
@@ -1568,9 +1592,7 @@ fn rsa512_certificate_needs_explicit_policy_opt_in() {
         .with_min_rsa_bits(512);
     assert_eq!(
         cert.verify_signature_with_policy(&key, &narrow),
-        Err(crate::x509::Unverified::Unchecked(
-            Error::DisallowedAlgorithm
-        ))
+        Err(crate::x509::Unverified::DisallowedAlgorithm)
     );
     // A different key never verifies.
     let other = Certificate::fixture_self_hosts(

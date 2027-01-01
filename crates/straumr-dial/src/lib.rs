@@ -29,9 +29,8 @@ macro_rules! driver_items {
 
 #[cfg(any(feature = "blocking", feature = "tokio"))]
 mod clock;
-#[cfg(feature = "tokio")]
-#[doc(hidden)]
-pub use clock::runtime_clock;
+#[cfg(any(feature = "blocking", feature = "tokio"))]
+pub use clock::ClockError;
 #[cfg(any(feature = "blocking", feature = "tokio"))]
 mod locks;
 #[cfg(any(feature = "blocking", feature = "tokio"))]

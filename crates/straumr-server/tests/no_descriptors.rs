@@ -145,7 +145,6 @@ fn a_handler_finds_that_its_client_has_left() {
     use straumr_server::{BodyError, Cancelled, blocking::*};
     let clock = straumr_test_support::HandClock::new();
     let mut config = Config {
-        cancel_on_disconnect: true,
         ..Config::default()
     };
     config.transport.clocks.monotonic = Some(clock.handle());
@@ -154,22 +153,25 @@ fn a_handler_finds_that_its_client_has_left() {
     let (enter, entered) = mpsc::sync_channel(0);
     let (tell, told) = mpsc::channel();
     let serving = thread::spawn(move || {
-        server.serve_with_context(move |_, _| {
-            let (enter, tell) = (enter.clone(), tell.clone());
-            Decision::ReadBody(move |_: Result<Vec<u8>, BodyError>, ctx: &Context<'_>| {
-                let (reply, replied) = reply_channel::<()>();
-                enter.send(reply).unwrap();
-                let waited = ctx.wait(&replied, ctx.now() + support::BEYOND);
-                tell.send(
-                    waited
-                        .as_ref()
-                        .map(|over| matches!(over, Wait::Ready(())))
-                        .map_err(|e| *e),
-                )
-                .unwrap();
-                waited.map(|_| straumr_server::Response::new(straumr_server::FinalStatus::OK))
-            })
-        })
+        server.serve_with_context(
+            straumr_server::blocking::Monitoring::Disconnect(Default::default()),
+            move |_, _| {
+                let (enter, tell) = (enter.clone(), tell.clone());
+                Decision::ReadBody(move |_: Result<Vec<u8>, BodyError>, ctx: &Context<'_>| {
+                    let (reply, replied) = reply_channel::<()>();
+                    enter.send(reply).unwrap();
+                    let waited = ctx.wait(&replied, ctx.now() + support::BEYOND);
+                    tell.send(
+                        waited
+                            .as_ref()
+                            .map(|over| matches!(over, Wait::Ready(())))
+                            .map_err(|e| *e),
+                    )
+                    .unwrap();
+                    waited.map(|_| straumr_server::Response::new(straumr_server::FinalStatus::OK))
+                })
+            },
+        )
     });
     for leaves in [false, true] {
         let mut peer = straumr_test_support::Peer::loopback(addr);
@@ -201,7 +203,7 @@ fn a_handler_finds_that_its_client_has_left() {
     assert_eq!(
         straumr_test_support::joined("server", patience(), serving)
             .unwrap()
-            .survivors,
+            .survivors(),
         0
     );
 }

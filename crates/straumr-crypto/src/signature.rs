@@ -279,7 +279,7 @@ impl<'a> Fitting<&'a AnyPublicKey> {
                     .map_err(VerifyError::Ec);
             }
             (MlDsa(_), K::MlDsa(k)) => {
-                let sig = mldsa::Signature::from_bytes(k.parameter_set(), signature.0)
+                let sig = mldsa::MlDsaSignature::from_bytes(k.parameter_set(), signature.0)
                     .map_err(|e| VerifyError::MlDsa(e.into()))?;
                 return k
                     .verify(message, &sig)
@@ -379,12 +379,12 @@ impl Signer<'_> {
             (Ecdsa(hash), K::Ecdsa(k)) => {
                 return with_digest!(hash, D => k.sign::<D>(message))
                     .map(|s| s.to_der())
-                    .map_err(SignError::Entropy);
+                    .map_err(|e| SignError::Entropy(e.into()));
             }
             (MlDsa(_), K::MlDsa(k)) => {
                 return k
                     .try_sign(rng.ok_or(SignError::Unsupported)?, message)
-                    .map(mldsa::Signature::into_bytes)
+                    .map(mldsa::MlDsaSignature::into_bytes)
                     .map_err(|e| match e {
                         mldsa::SignError::Entropy(e) => SignError::Entropy(e),
                         e => SignError::MlDsa(e),
@@ -407,12 +407,11 @@ fn sign_pss_deterministic<D: crate::hash::IdentifiedDigest>(
 ) -> Result<Vec<u8>, SignError> {
     let seed = Sha256::digest(&key.public_key().to_pkcs1_der());
     let nonce = Sha256::digest(tbs);
-    let mut drbg = crate::rng::HmacDrbg::<Sha256>::new(crate::rng::DrbgInput {
+    let mut drbg = crate::rng::HmacDrbg::<Sha256>::instantiate(crate::rng::DrbgInput {
         seed: seed.as_ref(),
         nonce: nonce.as_ref(),
         personalization: b"straumr x509 RSASSA-PSS salt",
-    })
-    .map_err(SignError::Entropy)?;
+    });
     let mut salt = D::zeroed_output();
     drbg.try_fill_bytes(salt.as_mut())
         .map_err(SignError::Entropy)?;
@@ -444,7 +443,13 @@ const _: () = {
 fn every_identifier_round_trips() {
     for &oid in SignatureAlgorithm::IDENTIFIERS {
         let algorithm = if oid == oid::ID_RSASSA_PSS {
-            Pss(PssParams::new(HashId::Sha384, HashId::Sha256, 0))
+            Pss(PssParams::new(
+                crate::rsa::PssDigests {
+                    message: HashId::Sha384,
+                    mask: HashId::Sha256,
+                },
+                0,
+            ))
         } else {
             SignatureAlgorithm::from_oid(oid).unwrap()
         };
@@ -461,7 +466,15 @@ fn signing_and_verification_fit_the_same_exact_encoding() {
     let mut rng = crate::test_util::drbg(b"signature", b"pss");
     let public = AnyPublicKey::Rsa(key.public_key().clone());
     let private = SigningKeyRef::Rsa(&key);
-    let profile = |salt| Pss(PssParams::new(HashId::Sha256, HashId::Sha384, salt));
+    let profile = |salt| {
+        Pss(PssParams::new(
+            crate::rsa::PssDigests {
+                message: HashId::Sha256,
+                mask: HashId::Sha384,
+            },
+            salt,
+        ))
+    };
     let maximum = key
         .public_key()
         .modulus()

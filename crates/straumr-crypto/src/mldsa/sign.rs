@@ -23,12 +23,16 @@ fn retry<T>(
     Err(SignError::Search(Search::Candidate))
 }
 
-impl PrivateKey {
+impl MlDsaPrivateKey {
     /// Signs a message using pure ML-DSA with empty context. Always hedged. The
     /// signature is not verified before it is returned.
     /// Returns the entropy error or [`SignError::Search`] on
     /// candidate or challenge sampler exhaustion.
-    pub fn try_sign<R: CryptoRng>(&self, rng: &mut R, msg: &[u8]) -> Result<Signature, SignError> {
+    pub fn try_sign<R: CryptoRng>(
+        &self,
+        rng: &mut R,
+        msg: &[u8],
+    ) -> Result<MlDsaSignature, SignError> {
         let mut rnd = Zeroizing::new([0; 32]);
         rng.try_fill_bytes(&mut rnd[..])
             .map_err(SignError::Entropy)?;
@@ -43,7 +47,7 @@ impl PrivateKey {
         &self,
         Representative(mu): &Representative,
         rnd: &[u8; 32],
-    ) -> Result<Signature, SignError> {
+    ) -> Result<MlDsaSignature, SignError> {
         let key = &self.0;
         let set = key.public.set;
         let p = set.params();
@@ -138,7 +142,7 @@ impl PrivateKey {
                 v.pack_z(out, p);
             }
             packed::pack_hints(p, &mut sig, &hints);
-            Ok(Some(Signature { set, bytes: sig }))
+            Ok(Some(MlDsaSignature { set, bytes: sig }))
         })
     }
 }
@@ -147,10 +151,10 @@ impl PrivateKey {
 /// are 8 KiB, and enough streams at once for every kernel, also where a row has fewer.
 const MATRIX_SLAB: usize = 8;
 
-impl PublicKey {
+impl MlDsaPublicKey {
     /// Verifies a pure ML-DSA signature with the empty context. One of another parameter set
     /// than that of this key is wrong, whatever else there is to it.
-    pub fn verify(&self, msg: &[u8], sig: &Signature) -> Result<(), VerificationFailed> {
+    pub fn verify(&self, msg: &[u8], sig: &MlDsaSignature) -> Result<(), VerificationFailed> {
         let mu = self.representative(&[], msg).expect("empty context");
         self.verify_mu(&mu, sig)
     }
@@ -158,7 +162,7 @@ impl PublicKey {
     pub(super) fn verify_mu(
         &self,
         Representative(mu): &Representative,
-        sig: &Signature,
+        sig: &MlDsaSignature,
     ) -> Result<(), VerificationFailed> {
         // Before anything of it is read by the layout of this set.
         if sig.set != self.set {

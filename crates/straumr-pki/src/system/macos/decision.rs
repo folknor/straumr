@@ -37,6 +37,8 @@ fn settings_for(mut settings: impl FnMut(u32) -> i32) -> Settings {
 ///
 /// Query only eligible anchors. An exact pin still needs a valid leaf,
 /// but a CA used solely to issue other certificates is outside the path.
+/// Do this before offering a pin. A check of the chosen path runs only after
+/// acceptance and cannot preserve the refusal for an expired pin here.
 pub(in crate::system) fn anchors<'a, T>(
     extras: &'a [Extra],
     leaf: &[u8],

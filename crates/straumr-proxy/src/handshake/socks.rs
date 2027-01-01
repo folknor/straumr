@@ -74,7 +74,7 @@ impl Socks4 {
     pub fn needed(&self) -> usize {
         8 - self.reply.len()
     }
-    pub fn receive(&mut self, bytes: &[u8], heard: &mut super::Observation) -> Result<Phase> {
+    pub fn receive(&mut self, bytes: &[u8], heard: &mut super::Evidence) -> Result<Phase> {
         self.reply.extend_from_slice(bytes);
         if self.reply[0] != 0 {
             return Err(Error::Protocol(crate::error::ProxyViolation::Socks(
@@ -82,7 +82,7 @@ impl Socks4 {
             )));
         }
         if let Some(&code) = self.reply.get(1)
-            && let Err(reply) = crate::socks::Socks4Reply::decode(code)
+            && let Some(reply) = crate::socks::Socks4Reply::refusal(code)
         {
             heard.reply = Some(super::Reply::SocksDestination);
             return Err(Error::Socks(SocksReply::V4(reply)));
@@ -208,7 +208,7 @@ impl Socks5 {
         total.saturating_sub(self.buf.len())
     }
 
-    pub fn receive(&mut self, bytes: &[u8], heard: &mut super::Observation) -> Result<Phase> {
+    pub fn receive(&mut self, bytes: &[u8], heard: &mut super::Evidence) -> Result<Phase> {
         self.buf.extend_from_slice(bytes);
         // The login has its own subnegotiation version (RFC 1929 section 2), but
         // some servers put that of SOCKS there. Only the status says how it went.
@@ -256,7 +256,7 @@ impl Socks5 {
                 self.connect()
             }
             State::Reply => {
-                if let Err(reply) = crate::socks::Socks5Reply::decode(code) {
+                if let Some(reply) = crate::socks::Socks5Reply::refusal(code) {
                     heard.reply = Some(super::Reply::SocksDestination);
                     return Err(Error::Socks(SocksReply::V5(reply)));
                 }
@@ -277,7 +277,7 @@ impl Socks5 {
                 Phase::Open
             }
         };
-        heard.release_turn =
+        heard.password_done =
             matches!(phase, Phase::Send { .. }) && matches!(self.state, State::Reply);
         self.buf.clear();
         Ok(phase)

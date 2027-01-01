@@ -74,7 +74,9 @@ fn build_nc_chain(
     );
 
     let mut int_exts: alloc::vec::Vec<Extension> = alloc::vec![
-        basic_constraints(crate::x509::DeclaredRole::Ca { path_len: Some(0) }),
+        basic_constraints(crate::x509::DeclaredRole::Ca {
+            path_len: Some(crate::x509::CertificateCount(0))
+        }),
         key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN).unwrap(),
     ];
     int_exts.extend(int_nc);

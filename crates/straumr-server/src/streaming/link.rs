@@ -5,7 +5,6 @@ use super::{OnDisconnect, ahead::Ahead, established::Established, quiet::Patienc
 use crate::{
     Cancelled,
     blocking::{
-        Stream,
         listener::Unopened,
         taken::ReadNow,
         transport::{Conn, Transport},
@@ -104,8 +103,11 @@ impl Link<Transport> {
         (left, end): (straumr_base::time::Remaining, Deadline),
         reads: &mut usize,
     ) -> Transfer<Attempt<usize>> {
-        (&mut &self.stream).end_at(self.io.clock(), end);
-        let read = self.stream.try_read(buf, left, reads);
+        let read = self.stream.try_read(
+            buf,
+            crate::blocking::Bounds::new(self.io.clock(), end, left),
+            reads,
+        );
         // Before anything else is made of it, as `note` asks.
         let read = read.transpose().inspect(|read| self.io.note(read));
         let read = match read {
@@ -184,25 +186,36 @@ fn a_standalone_connection_has_one_deadline() {
     use crate::{streaming::drive::Wire as _, time::Budget};
     use futures_lite::future::block_on;
     use std::time::Duration;
-    use straumr_base::time::{Remaining, Timeout};
+    use straumr_base::time::Timeout;
     use straumr_test_support::HandClock;
 
     const STEP: Duration = Duration::from_millis(6);
     /// Has one byte after each step.
     struct Late(std::sync::Arc<HandClock>);
-    impl Stream for Late {
-        fn read_within(&mut self, buf: &mut [u8], _: Duration, _: Remaining) -> io::Result<usize> {
+    impl crate::blocking::Stream for Late {
+        fn write_policy(&self) -> crate::blocking::WritePolicy {
+            crate::blocking::WritePolicy::Whole
+        }
+        fn has_left(&self) -> bool {
+            true
+        }
+        fn read_within(
+            &mut self,
+            buf: &mut [u8],
+            _: Duration,
+            _: crate::blocking::Bounds<'_>,
+        ) -> io::Result<usize> {
             self.0.advance(STEP);
             buf[0] = b'G';
             Ok(1)
         }
-        fn write_within(&mut self, _: &[u8], _: Remaining) -> io::Result<usize> {
+        fn write_within(&mut self, _: &[u8], _: crate::blocking::Bounds<'_>) -> io::Result<usize> {
             unreachable!("it only reads")
         }
-        fn flush_within(&mut self, _: Remaining) -> io::Result<()> {
+        fn flush_within(&mut self, _: crate::blocking::Bounds<'_>) -> io::Result<()> {
             Ok(())
         }
-        fn finish_writing(&mut self, _: Remaining) -> io::Result<()> {
+        fn finish_writing(&mut self, _: crate::blocking::Bounds<'_>) -> io::Result<()> {
             Ok(())
         }
     }

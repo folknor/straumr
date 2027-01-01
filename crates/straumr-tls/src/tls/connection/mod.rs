@@ -347,9 +347,10 @@ impl Connection {
 
     pub(crate) fn drive_stream(&mut self) -> Result<Step, StreamStop> {
         // An automatic driver has no way to supply a manual signature. Check
-        // before asking for any peer input, even for optional client auth.
+        // before any I/O, even for optional client auth. A caller can hand
+        // over a signed handshake or a pending goodbye for delivery.
         if self.session.is_live()
-            && !self.session.seen().wants_write()
+            && !self.said_goodbye()
             && !self.is_handshake_complete()
             && !self.signed
             && self.session.signs_by_hand()
@@ -357,6 +358,11 @@ impl Connection {
             return Err(StreamStop::abandon(Error::ManualSignatureRequired));
         }
         self.step()
+    }
+
+    pub(crate) fn fail_locally(&mut self, error: Error) -> StreamStop {
+        self.abort_with_alert(error.alert());
+        StreamStop::send(error)
     }
 
     fn step(&mut self) -> Result<Step, StreamStop> {
@@ -519,11 +525,8 @@ impl Connection {
         self.session.seen().pending_output()
     }
 
-    #[cfg(feature = "ureq")]
-    pub(crate) fn client_input_drained(&self) -> bool {
-        self.session
-            .live()
-            .is_ok_and(SessionEngine::client_input_drained)
+    pub(crate) fn input_drained(&self) -> bool {
+        self.session.live().is_ok_and(SessionEngine::input_drained)
     }
 
     /// App bytes out (post-handshake).
@@ -860,25 +863,41 @@ fn debug_omits_payloads() {
     assert!(text.len() < 512 && !text.contains("219"));
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Pending {
+    Deliver,
+    Abandon,
+}
+
 /// A failure and the disposition of all pending ciphertext, including
 /// any suffix the transport has already taken from the engine.
 pub(crate) struct StreamStop {
     pub(crate) error: Error,
-    pub(crate) send: bool,
+    pub(crate) pending: Pending,
 }
 impl StreamStop {
     pub(crate) fn send(error: Error) -> Self {
-        Self { error, send: true }
+        Self {
+            error,
+            pending: Pending::Deliver,
+        }
     }
     pub(crate) fn abandon(error: Error) -> Self {
-        Self { error, send: false }
+        Self {
+            error,
+            pending: Pending::Abandon,
+        }
     }
     fn answers(error: &Error) -> bool {
         matches!(error.disposition(), super::Disposition::Failed)
     }
     fn from_peer(error: Error) -> Self {
         Self {
-            send: Self::answers(&error),
+            pending: if Self::answers(&error) {
+                Pending::Deliver
+            } else {
+                Pending::Abandon
+            },
             error,
         }
     }

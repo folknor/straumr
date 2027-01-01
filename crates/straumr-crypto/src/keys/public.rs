@@ -105,7 +105,7 @@ pub enum AnyPublicKey {
     /// An X25519 key-agreement public key.
     X25519(X25519PublicKey),
     /// An RFC 9881 ML-DSA verification key.
-    MlDsa(crate::mldsa::PublicKey),
+    MlDsa(crate::mldsa::MlDsaPublicKey),
 }
 
 impl AnyPublicKey {
@@ -122,7 +122,7 @@ impl AnyPublicKey {
     }
     /// Keeps what each verification with the key would work out again, for a key that verifies
     /// many signatures, such as that of an authority. Only ML-DSA has such work, see
-    /// [`PublicKey::for_reuse`] for the memory it takes, and when. Other keys stay as they are.
+    /// [`MlDsaPublicKey::for_reuse`] for the memory it takes, and when. Other keys stay as they are.
     #[must_use]
     pub fn for_reuse(self) -> Self {
         match self {
@@ -213,7 +213,7 @@ impl AnyPublicKey {
                 )?;
                 Ok(Self::Ecdsa(EcPublicKey::from_sec1(curve, key)?))
             }
-            Codec::MlDsa(set) => Ok(Self::MlDsa(PublicKey::from_bytes(set, key)?)),
+            Codec::MlDsa(set) => Ok(Self::MlDsa(MlDsaPublicKey::from_bytes(set, key)?)),
             Codec::X25519 => {
                 let Ok(bytes) = <[u8; 32]>::try_from(key) else {
                     return Err(PublicKeyError::X25519Length);
@@ -268,8 +268,8 @@ impl RsaPublicKey {
     }
 }
 
-use crate::mldsa::PublicKey;
-impl PublicKey {
+use crate::mldsa::MlDsaPublicKey;
+impl MlDsaPublicKey {
     /// Read an RFC 9881 SPKI, rejecting other identifiers before decoding their keys.
     pub fn from_spki_der(bytes: &[u8]) -> Result<Self, PublicKeyError> {
         let spki = SubjectPublicKeyInfo::from_der(bytes)?;
@@ -510,7 +510,14 @@ mod tests {
             PssRestriction::for_hash(HashId::Sha384),
             PssRestriction::for_hash(HashId::Sha512),
             PssRestriction::Restricted(
-                PssParams::new(HashId::Sha256, HashId::Sha384, 20).minimum(),
+                PssParams::new(
+                    crate::rsa::PssDigests {
+                        message: HashId::Sha256,
+                        mask: HashId::Sha384,
+                    },
+                    20,
+                )
+                .minimum(),
             ),
         ] {
             let any = AnyPublicKey::RsaPss(key.clone(), restriction);

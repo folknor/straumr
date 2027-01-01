@@ -354,7 +354,10 @@ async fn callers_that_come_back_take_turns_with_those_that_wait() {
         let pool = Pool::new(&cfg, ClientPurpose::Application);
         let a = key("a.test");
         let home = home();
-        let end = Cutoff::after(Driver::Tokio.clock(), straumr_base::time::Timeout::Off);
+        let end = Cutoff::after(
+            Driver::Tokio.try_clock().unwrap(),
+            straumr_base::time::Timeout::Off,
+        );
         let Checkout::Dial(first) = pool
             .test_checkout(&a, HttpProtocol::Http2, Shared, &home, None, &end)
             .await
@@ -702,7 +705,7 @@ async fn parked_turns(turn: Duration) {
     let mut pool = Pool::new(&cfg, ClientPurpose::Application);
     Arc::get_mut(&mut pool).unwrap().turn = turn;
     let (a, home) = (key("a.test"), home());
-    let end = Cutoff::after(Driver::Tokio.clock(), Duration::from_secs(60));
+    let end = Cutoff::after(Driver::Tokio.try_clock().unwrap(), Duration::from_secs(60));
     let [idle, way] = two_ways();
     let checkout = |way: &RouteId| {
         Box::pin(pool.test_checkout(

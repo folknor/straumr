@@ -23,7 +23,7 @@ pub use conn::{
     Connection, Event, GiveUp, Outgoing, OutputLoss, Polled, Sender, State, TransportAction,
 };
 pub use error::WsError;
-pub use keepalive::{Keepalive, Millis, Tick};
+pub use keepalive::{Keepalive, Moment, Tick};
 pub use limits::Limits;
 pub use message::{Data, Message, MessageKind, Received, Stats};
 pub use options::ConnectionOptions;

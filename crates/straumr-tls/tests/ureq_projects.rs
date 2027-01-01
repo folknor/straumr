@@ -102,7 +102,9 @@ fn peer(
         "https://localhost:{}",
         listener.local_addr().unwrap().port()
     );
-    let (key, cert, _, roots) = straumr_test_tls::identity("p384");
+    let (key, cert, _, roots) = straumr_test_tls::identity(straumr_test_tls::KeyKind::Ec(
+        straumr_crypto::ec::CurveId::P384,
+    ));
     let der = cert.to_der().to_vec();
     let config = ServerConfig::builder(
         ServerPolicy::public(),

@@ -34,17 +34,17 @@ pub(super) struct Overrides {
 impl fmt::Debug for ProxyConnector {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ProxyConnector")
-            .field("resolver", &self.resolver)
-            .field("timeout", &self.timeout)
-            .field("standalone_keepalive", &self.keepalive)
-            .field("limits", &self.limits)
-            .field("down_ttl", &self.down_ttl)
-            .field("socks_addresses", &self.socks_addresses)
-            .field("login_backoff", &self.login_backoff)
-            .field("login_provider", &self.provider.is_some())
-            .field("observer", &self.observer.is_some())
-            .field("custom_clock", &self.clock.is_some())
-            .field("overrides", &self.overrides)
+            .field("resolver", &self.config.resolver)
+            .field("timeout", &self.config.timeout)
+            .field("standalone_keepalive", &self.config.keepalive)
+            .field("limits", &self.config.limits)
+            .field("down_ttl", &self.config.down_ttl)
+            .field("socks_addresses", &self.config.socks_addresses)
+            .field("login_backoff", &self.config.login_backoff)
+            .field("login_provider", &self.config.provider.is_some())
+            .field("observer", &self.config.observer.is_some())
+            .field("custom_clock", &self.config.clock.is_some())
+            .field("overrides", &self.config.overrides)
             .finish_non_exhaustive()
     }
 }
@@ -53,12 +53,12 @@ impl ProxyConnector {
     /// Snapshot of the budgets used by this connector.
     pub fn settings(&self) -> ConnectorSettings {
         ConnectorSettings {
-            timeout: self.timeout,
-            keepalive: self.keepalive,
-            limits: self.limits,
-            down_ttl: self.down_ttl,
-            socks_addresses: self.socks_addresses.get(),
-            login_backoff: self.login_backoff,
+            timeout: self.config.timeout,
+            keepalive: self.config.keepalive,
+            limits: self.config.limits,
+            down_ttl: self.config.down_ttl,
+            socks_addresses: self.config.socks_addresses.get(),
+            login_backoff: self.config.login_backoff,
         }
     }
 
@@ -84,29 +84,33 @@ impl ProxyConnector {
     fn on(resolver: Resolver, lists: Arc<dyn Clock>, clock: Option<Arc<dyn Clock>>) -> Self {
         let memory = ConnectorMemory::new(lists, resolver.network().clone());
         Self {
-            clock,
-            resolver,
-            entropy: Arc::new(straumr_base::entropy::OsRng),
-            // Let the proxy report its own timeout before the HTTP client does.
-            timeout: straumr_base::time::Timeout::After(
-                straumr_dial::socket::DEFAULT_CONNECT_TIMEOUT
-                    .saturating_sub(crate::tuning::CONNECT_MARGIN),
-            ),
-            keepalive: straumr_base::time::Timeout::After(
-                straumr_dial::socket::DEFAULT_TCP_KEEPALIVE,
-            ),
-            limits: Limits::default(),
-            down_ttl: straumr_base::time::Timeout::After(crate::tuning::health::DOWN_TTL),
-            socks_addresses: std::num::NonZeroUsize::new(crate::tuning::SOCKS_ADDRESSES)
-                .expect("positive address limit"),
-            login_backoff: straumr_base::time::Timeout::After(crate::tuning::login::LOGIN_BACKOFF),
-            proxy_tls: TlsPolicy::default(),
-            origin_tls: TlsPolicy::default(),
-            provider: None,
-            observer: None,
-            network: Arc::new(SystemNetwork),
-            memory,
-            overrides: Overrides::default(),
+            config: Arc::new(super::Config {
+                clock,
+                resolver,
+                entropy: Arc::new(straumr_base::entropy::OsRng),
+                // Let the proxy report its own timeout before the HTTP client does.
+                timeout: straumr_base::time::Timeout::After(
+                    straumr_dial::socket::DEFAULT_CONNECT_TIMEOUT
+                        .saturating_sub(crate::tuning::CONNECT_MARGIN),
+                ),
+                keepalive: straumr_base::time::Timeout::After(
+                    straumr_dial::socket::DEFAULT_TCP_KEEPALIVE,
+                ),
+                limits: Limits::default(),
+                down_ttl: straumr_base::time::Timeout::After(crate::tuning::health::DOWN_TTL),
+                socks_addresses: std::num::NonZeroUsize::new(crate::tuning::SOCKS_ADDRESSES)
+                    .expect("positive address limit"),
+                login_backoff: straumr_base::time::Timeout::After(
+                    crate::tuning::login::LOGIN_BACKOFF,
+                ),
+                proxy_tls: TlsPolicy::default(),
+                origin_tls: TlsPolicy::default(),
+                provider: None,
+                observer: None,
+                network: Arc::new(SystemNetwork),
+                memory,
+                overrides: Overrides::default(),
+            }),
         }
     }
     /// Make every lookup and every connection of this connector through `network`, also
@@ -116,18 +120,20 @@ impl ProxyConnector {
     ///
     /// Under [`Self::connect_blocking`] only the sockets of [`SystemNetwork`] will do.
     pub fn with_network(mut self, network: Arc<dyn Network>) -> Self {
-        self.overrides.network = true;
-        self.network = network;
-        self.memory = ConnectorMemory::new(
-            Arc::clone(&self.memory.clock),
-            self.resolver.network().clone(),
+        let config = Arc::make_mut(&mut self.config);
+        config.overrides.network = true;
+        config.network = network;
+        config.memory = ConnectorMemory::new(
+            Arc::clone(&config.memory.clock),
+            config.resolver.network().clone(),
         );
         self
     }
     /// Supplies entropy for tunnel and forwarding Digest authentication.
     pub fn with_entropy(mut self, entropy: Arc<dyn straumr_base::entropy::EntropySource>) -> Self {
-        self.overrides.entropy = true;
-        self.entropy = entropy;
+        let config = Arc::make_mut(&mut self.config);
+        config.overrides.entropy = true;
+        config.entropy = entropy;
         self
     }
 
@@ -140,7 +146,7 @@ impl ProxyConnector {
     /// a route that never answers and never fails is waited for without end,
     /// and the routes after it are not tried.
     pub fn with_timeout(mut self, timeout: straumr_base::time::Timeout) -> Self {
-        self.timeout = timeout;
+        Arc::make_mut(&mut self.config).timeout = timeout;
         self
     }
     /// Idle time before TCP probes the peer, 60 seconds by default.
@@ -154,13 +160,13 @@ impl ProxyConnector {
     /// let connector = ProxyConnector::new(Resolver::direct()).with_keepalive(Timeout::Off);
     /// ```
     pub fn with_keepalive(mut self, keepalive: straumr_base::time::Timeout) -> Self {
-        self.keepalive = keepalive;
+        Arc::make_mut(&mut self.config).keepalive = keepalive;
         self
     }
     /// Limits for each tunnel handshake, including any reconnections.
     /// See [`Limits::new`]. Forwarded HTTP responses use the client's limits.
     pub fn with_limits(mut self, limits: Limits) -> Self {
-        self.limits = limits;
+        Arc::make_mut(&mut self.config).limits = limits;
         self
     }
     /// How long a proxy that did not answer is moved behind other proxies. One that is
@@ -172,7 +178,7 @@ impl ProxyConnector {
     /// for being silent then. If another proxy opens a tunnel to the same target in less time,
     /// that is remembered for as long, and that one is preferred for this target.
     pub fn with_down_ttl(mut self, ttl: straumr_base::time::Timeout) -> Self {
-        self.down_ttl = ttl;
+        Arc::make_mut(&mut self.config).down_ttl = ttl;
         self
     }
 
@@ -182,14 +188,14 @@ impl ProxyConnector {
     /// A `socks4` proxy is asked for the first IPv4 address alone, since its reply does
     /// not say why it refused.
     pub fn with_socks_addresses(mut self, addresses: std::num::NonZeroUsize) -> Self {
-        self.socks_addresses = addresses;
+        Arc::make_mut(&mut self.config).socks_addresses = addresses;
         self
     }
 
     /// Maximum wait after attempts with a password that is not known to work and
     /// received no verdict.
     pub fn with_login_backoff(mut self, maximum: straumr_base::time::Timeout) -> Self {
-        self.login_backoff = maximum;
+        Arc::make_mut(&mut self.config).login_backoff = maximum;
         self
     }
 
@@ -201,14 +207,16 @@ impl ProxyConnector {
     }
     /// How an `https://` proxy is authenticated.
     pub fn with_proxy_tls(mut self, policy: TlsPolicy) -> Self {
-        self.overrides.proxy_tls = true;
-        self.proxy_tls = policy;
+        let config = Arc::make_mut(&mut self.config);
+        config.overrides.proxy_tls = true;
+        config.proxy_tls = policy;
         self
     }
     /// How the origin of an HTTPS request is authenticated.
     pub fn with_origin_tls(mut self, policy: TlsPolicy) -> Self {
-        self.overrides.origin_tls = true;
-        self.origin_tls = policy;
+        let config = Arc::make_mut(&mut self.config);
+        config.overrides.origin_tls = true;
+        config.origin_tls = policy;
         self
     }
     /// How the servers of PAC scripts are authenticated: [`Resolver::with_pac_tls`] for the
@@ -216,12 +224,12 @@ impl ProxyConnector {
     /// down. [`Self::with_tls`] says nothing about them.
     #[cfg(feature = "pac")]
     pub fn with_pac_tls(mut self, policy: TlsPolicy) -> Self {
-        self.resolver = self.resolver.with_pac_tls(policy);
+        Arc::make_mut(&mut self.config).resolver = self.config.resolver.with_pac_tls(policy);
         self
     }
     /// Negotiate and NTLM logins.
     pub fn with_login(mut self, provider: Arc<dyn LoginProvider>) -> Self {
-        self.provider = Some(provider);
+        Arc::make_mut(&mut self.config).provider = Some(provider);
         self
     }
     /// Called once with every error that `connect` and its variants return. Under an
@@ -241,10 +249,10 @@ impl ProxyConnector {
         mut self,
         observer: impl Fn(&Target, &ConnectError) + Send + Sync + 'static,
     ) -> Self {
-        self.observer = Some(Arc::new(observer));
+        Arc::make_mut(&mut self.config).observer = Some(Arc::new(observer));
         self
     }
     pub fn resolver(&self) -> &Resolver {
-        &self.resolver
+        &self.config.resolver
     }
 }

@@ -231,15 +231,12 @@ impl<'a> CompleteSection<'a> {
             .find(|f| f.name == name.as_bytes())
             .map(|f| f.value)
     }
-    /// Size of the fields visible to the application, including per-field overhead.
-    #[must_use]
-    pub fn visible_size(self) -> usize {
-        self.iter().map(|field| field.size()).sum()
-    }
 }
 
 impl HeaderList {
     /// Returns no section if the decode budget discarded even one field.
+    /// Measure the decode budget before filtering. Summing visible fields
+    /// would omit fields discarded by message policy.
     #[must_use]
     pub fn complete(&self) -> Option<CompleteSection<'_>> {
         (!self.oversized).then_some(CompleteSection(self))

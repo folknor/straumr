@@ -37,7 +37,7 @@ fn test_counter_sees_allocations_so_zero_is_not_vacuous() {
 /// The most the field index can hold: `max_headers` records of 16 bytes,
 /// rounded up to the doubling growth of a `Vec`.
 fn field_index_bytes(limits: &Limits) -> usize {
-    limits.max_headers().next_power_of_two() * 16
+    limits.max_headers().0.next_power_of_two() * 16
 }
 
 /// A browser GET with twelve fields.
@@ -387,7 +387,7 @@ const POST_TRAILERS: &[u8] = b"POST /api/upload HTTP/1.1\r\nHost: app.example.co
 #[test]
 fn test_server_reported_trailers_steady_state_allocates_nothing() {
     let mut conn = ServerConn::new();
-    conn.set_report_trailers(true);
+    conn.set_trailers(straumr_http_core::h1::Trailers::Report);
     let response = Response::new(straumr_http_core::FinalStatus::NO_CONTENT);
     let mut out = Vec::with_capacity(4096);
     let mut run = |conn: &mut ServerConn| {
@@ -443,7 +443,7 @@ fn test_prepare_borrowed_head_into_reused_vec_allocates_nothing() {
         &fields,
         OutgoingBody::Full(13),
     );
-    let date = HttpDate::at(UnixSecond::new(1_700_000_000));
+    let date = HttpDate::clamped(UnixSecond::new(1_700_000_000));
     let mut out = Vec::with_capacity(4096);
     let mut run = |conn: &mut ServerConn| {
         let mut fed = 0;
@@ -531,7 +531,7 @@ fn test_prepare_stored_head_allocates_nothing() {
 #[cfg(feature = "h2")]
 fn test_an_http_2_head_has_two_blocks() {
     use straumr_http_core::{FinalStatus, h2::conn::ReplyHead};
-    let date = HttpDate::at(UnixSecond::new(1_700_000_000));
+    let date = HttpDate::clamped(UnixSecond::new(1_700_000_000));
     let (server, [id, ..]) = requests();
     let token = server.reply_to(id).unwrap();
     for count in [0, 1, 40] {
@@ -685,8 +685,8 @@ const RESPONSE_HINTS_TRAILERS: &[u8] = b"HTTP/1.1 103 Early Hints\r\nLink: </a.c
 #[test]
 fn test_client_reported_interim_and_trailers_steady_state_allocates_nothing() {
     let mut conn = ClientConn::new();
-    conn.set_report_informational(true);
-    conn.set_report_trailers(true);
+    conn.set_informational(straumr_http_core::h1::Informational::Report);
+    conn.set_trailers(straumr_http_core::h1::Trailers::Report);
     let request = Request::get("/page").header("host", "app.example.com");
     let mut out = Vec::with_capacity(4096);
     let mut run = |conn: &mut ClientConn| {
@@ -767,7 +767,12 @@ fn test_stateless_parsers_allocate_nothing_ever() {
             assert_eq!(refused.err(), Some(ParseError::Peer(HttpRule::MissingHost)));
             let response =
                 b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nok";
-            let parsed = parse_response_head(response, &limits, Method::GET, &mut fields);
+            let parsed = parse_response_head(
+                response,
+                &limits,
+                straumr_http_core::h1::ResponseContext::origin(Method::GET),
+                &mut fields,
+            );
             assert!(matches!(parsed, Ok(Parsed::Complete { .. })));
         }
     });

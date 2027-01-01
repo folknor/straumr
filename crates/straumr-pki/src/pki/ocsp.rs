@@ -137,6 +137,8 @@ impl From<Error> for OcspCheckError {
 impl From<Unverified> for OcspCheckError {
     fn from(error: Unverified) -> Self {
         match error {
+            Unverified::DisallowedAlgorithm => Self::SignaturePolicy,
+            Unverified::DisallowedKey => Self::KeyPolicy,
             Unverified::Unchecked(error) => error.into(),
             Unverified::Failed(cause) => Self::InvalidSignature(cause),
         }
@@ -222,14 +224,14 @@ pub struct OcspCheckOptions<'a> {
 
 impl<'a> OcspCheckOptions<'a> {
     /// How long after its `thisUpdate` a response counts that names no
-    /// `nextUpdate`, in seconds, unless [`with_max_age`](Self::with_max_age) says
+    /// `nextUpdate`, unless [`with_max_age`](Self::with_max_age) says
     /// otherwise. The handshake holds stapled responses to the same.
     ///
     /// Such a response says that newer information is always to be had (RFC 6960
     /// section 4.2.2.1), so whoever hands over an old one keeps something back.
     /// Firefox allows the same day. A revocation ages like the rest, since a hold
     /// can be lifted.
-    pub const DEFAULT_MAX_AGE: u64 = super::limits::OCSP_MAX_AGE;
+    pub const DEFAULT_MAX_AGE: core::time::Duration = super::limits::OCSP_MAX_AGE;
 
     /// New options gating every verified signature - the BasicOCSPResponse
     /// signature and any delegated-responder cert signature - by `policy`.
@@ -246,7 +248,7 @@ impl<'a> OcspCheckOptions<'a> {
             policy,
             now,
             nonce: None,
-            max_age: MissingNextUpdate::AtMostSeconds(Self::DEFAULT_MAX_AGE),
+            max_age: MissingNextUpdate::AtMost(Self::DEFAULT_MAX_AGE),
         }
     }
 
@@ -263,7 +265,7 @@ impl<'a> OcspCheckOptions<'a> {
         self.with_nonce(request.nonce().ok_or(OcspCheckError::NonceMissing)?)
     }
 
-    /// Caps how old a response with **no `nextUpdate`** may be, in seconds, in
+    /// Caps how old a response with **no `nextUpdate`** may be, in
     /// place of [`DEFAULT_MAX_AGE`](Self::DEFAULT_MAX_AGE).
     ///
     /// RFC 6960 §4.2.2.1 makes `nextUpdate` optional, and its absence means
@@ -275,9 +277,10 @@ impl<'a> OcspCheckOptions<'a> {
     /// `now - thisUpdate` exceeds it.
     ///
     /// This only affects responses lacking `nextUpdate`: when the field is
-    /// present it remains the responder-stated bound.
-    pub fn with_max_age(mut self, max_age: u64) -> Self {
-        self.max_age = MissingNextUpdate::AtMostSeconds(max_age);
+    /// present it remains the responder-stated bound. Ages are compared in whole seconds,
+    /// so a fractional limit rounds down.
+    pub fn with_max_age(mut self, max_age: core::time::Duration) -> Self {
+        self.max_age = MissingNextUpdate::AtMost(max_age);
         self
     }
 
@@ -487,10 +490,7 @@ impl SignerFailure for OcspCheckError {
     }
 }
 
-#[cfg(all(
-    feature = "system-trust",
-    any(windows, target_os = "macos", test, feature = "test-support")
-))]
+#[cfg(feature = "system-trust")]
 impl<'a> Pair<'a> {
     pub(crate) fn issuer_digest(&self) -> crate::SpkiSha256 {
         self.authority.spki.fingerprint()
@@ -641,11 +641,23 @@ pub(crate) fn authenticate<'r, E: From<OcspCheckError>>(
 ) -> Result<Option<&'r Certificate>, E> {
     let policy = opts.policy;
     let issuer_key = authority.key.as_ref();
+    // The response owns its signed envelope. Ask the same policy about
+    // its exact algorithm and key before debiting the verification.
+    let verify_response =
+        |key: &AnyPublicKey, charge: &mut dyn FnMut() -> Result<(), E>| -> Result<(), E> {
+            policy
+                .check_chain_signature(key, &response.signature_algorithm())
+                .map_err(crate::x509::AdmissionFailure::Policy)
+                .map_err(Unverified::from)
+                .map_err(OcspCheckError::from)?;
+            charge()?;
+            response
+                .verify_signature_with_policy(key, policy)
+                .map_err(OcspCheckError::from)?;
+            Ok(())
+        };
     let CandidateSigner::Delegate(embedded) = signer else {
-        charge()?;
-        response
-            .verify_signature_with_policy(issuer_key, policy)
-            .map_err(OcspCheckError::from)?;
+        verify_response(issuer_key, &mut charge)?;
         return Ok(None);
     };
     let responder = embedded.checked(opts.now)?;
@@ -654,17 +666,15 @@ pub(crate) fn authenticate<'r, E: From<OcspCheckError>>(
     // §4.2.2.2 requires the delegation come from the same CA that issued
     // the certificate the response covers). Gate the responder cert's own
     // signatureAlgorithm through `policy` before verifying it.
-    charge()?;
-    responder
+    let admitted = responder
         .input()
         .admit(issuer_key, policy)
-        .map_err(OcspCheckError::from)?
+        .map_err(OcspCheckError::from)?;
+    charge()?;
+    admitted
         .verify()
         .map_err(OcspCheckError::ResponderSignature)?;
-    charge()?;
-    response
-        .verify_signature_with_policy(responder.decoded_key(), policy)
-        .map_err(OcspCheckError::from)?;
+    verify_response(responder.decoded_key(), &mut charge)?;
     Ok(Some(responder))
 }
 

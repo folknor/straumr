@@ -593,7 +593,7 @@ fn a_refused_h2_upload_is_not_complete_when_its_queue_empties() {
     let s = &mut w.work.session;
     let n = s.wire.output().len();
     let x = s.active.values_mut().next().unwrap();
-    assert!(x.stop.stopped() && x.span.pending());
+    assert!(x.stopped() && x.span.pending());
     s.written(n, w.now);
     let x = s.active.values().next().unwrap();
     assert!(!x.uploading());

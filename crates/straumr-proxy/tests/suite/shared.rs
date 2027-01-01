@@ -8,7 +8,7 @@ use crate::support;
 use std::sync::Arc;
 use straumr_http::{BlockingClient, Config, Request};
 use straumr_proxy::{ConnectError, HttpConnector, ProxyConnector, Resolver, Target};
-use straumr_test_support::{child, proxy_child};
+use straumr_test_support::{child, child_with_environment};
 use support::*;
 
 fn is_application(test: &str) -> bool {
@@ -16,7 +16,12 @@ fn is_application(test: &str) -> bool {
 }
 
 fn run_application(test: &str, environment: &[(&str, &str)], changes: &[&dyn Fn()]) {
-    let mut run = proxy_child(test, "application", environment);
+    let mut run = child_with_environment(
+        test,
+        "application",
+        straumr_proxy::proxy_variables(),
+        environment,
+    );
     if let Some((_, file)) = environment
         .iter()
         .find(|(name, _)| *name == "SSL_CERT_FILE")

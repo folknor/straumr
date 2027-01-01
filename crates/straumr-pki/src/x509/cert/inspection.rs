@@ -237,8 +237,8 @@ impl CertificateInspection {
     /// RSA of 2048 to 8192 bits, EC on P-256, P-384 or P-521).
     /// A key incompatible with a known signature algorithm gives
     /// [`Unverified::Failed`](crate::x509::Unverified::Failed). For a compatible
-    /// pair the policy can refuse the algorithm or key with [`Error::DisallowedAlgorithm`]
-    /// or [`Error::DisallowedKey`] before verification. An empty signature, and
+    /// pair the policy can refuse the algorithm or key with [`crate::x509::Unverified::DisallowedAlgorithm`]
+    /// or [`crate::x509::Unverified::DisallowedKey`] before verification. An empty signature, and
     /// one with another algorithm inside than outside, is [`Error::Malformed`] before that.
     ///
     /// This is how a caller outside TLS opts in to legacy keys: read the issuer key with
@@ -376,7 +376,6 @@ impl CertificateInspection {
     }
 
     /// Classifies the certificate using its version and basicConstraints.
-    /// Path length limits above [`u32::MAX`] are reported as [`u32::MAX`].
     /// Use [`Self::extensions`] for the original encoding.
     pub fn ca_status(&self) -> Result<CaStatus, Error> {
         let stated = self.read_extension(Kind::Basic)?.role;
@@ -425,9 +424,8 @@ impl CertificateInspection {
 
     /// Returns the `policyConstraints` extension (RFC 5280 §4.2.1.11) as
     /// `(requireExplicitPolicy, inhibitPolicyMapping)` skip-counts, each
-    /// `Option<u32>` (`None` when that field is absent). Returns `None` for the whole extension if the
+    /// `Option<crate::x509::CertificateCount>` (`None` when that field is absent). Returns `None` for the whole extension if the
     /// certificate carries no `policyConstraints` extension.
-    /// Counts above [`u32::MAX`] are reported as [`u32::MAX`].
     /// Use [`Self::extensions`] for the original encoding.
     pub fn policy_constraints(&self) -> Result<Option<PolicyConstraints>, Error> {
         Ok(self.read_extension(Kind::Constraints)?.counters)
@@ -435,9 +433,8 @@ impl CertificateInspection {
 
     /// Returns the `inhibitAnyPolicy` skip-count (RFC 5280 §4.2.1.14), or
     /// `None` if the extension is absent.
-    /// Counts above [`u32::MAX`] are reported as [`u32::MAX`].
     /// Use [`Self::extensions`] for the original encoding.
-    pub fn inhibit_any_policy(&self) -> Result<Option<u32>, Error> {
+    pub fn inhibit_any_policy(&self) -> Result<Option<crate::x509::CertificateCount>, Error> {
         Ok(self.read_extension(Kind::InhibitAny)?.policies.limits.any)
     }
 

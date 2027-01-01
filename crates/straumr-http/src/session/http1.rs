@@ -149,7 +149,7 @@ pub(super) struct H1Engine {
 impl H1Engine {
     pub(super) fn new(cfg: &SessionConfig, forward: Option<Box<dyn ForwardProxy>>) -> Self {
         let mut conn = h1::ClientConn::with_limits(cfg.h1);
-        conn.set_report_informational(true);
+        conn.set_informational(straumr_http_core::h1::Informational::Report);
         Self {
             conn,
             forward: forward.map_or(Forward::Direct, |proxy| {
@@ -391,6 +391,15 @@ impl Engine for H1Engine {
         self.began_at.map(drop)
     }
 
+    fn transmission(&self, _: Self::Key, body: bool) -> Transmission {
+        let head = self.output().len();
+        Transmission::Serial {
+            head,
+            tail: head,
+            started: false,
+            last: !body,
+        }
+    }
     fn output(&self) -> &[u8] {
         &self.out.bytes[self.out.sent..]
     }
@@ -655,11 +664,11 @@ mod tests {
             let host = OriginHost::from_url(request.url.clone()).unwrap();
             begin(&mut wire, &request, &host).unwrap();
             let now = Reading::system();
-            let mut span = WriteSpan {
-                wire: wire.transmission((), true),
-                body: true,
-                progress: Some(Arc::new(Progress::new(connection()))),
-            };
+            let mut span = WriteSpan::new(
+                wire.transmission((), true),
+                true,
+                Arc::new(Progress::new(connection())),
+            );
             for step in steps {
                 match step {
                     Part | Rest => {

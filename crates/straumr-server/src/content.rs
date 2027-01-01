@@ -56,7 +56,8 @@ pub struct DeclarationError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct JsonPosition {
     pub line: usize,
-    pub column: usize,
+    /// None before the first byte of this line.
+    pub column: Option<std::num::NonZeroUsize>,
 }
 
 #[cfg(feature = "multipart")]
@@ -80,6 +81,13 @@ pub enum MultipartProblem {
     Text,
 }
 
+#[cfg(any(feature = "json", feature = "extract"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContentProblem {
+    Malformed,
+    Mismatch,
+}
+
 /// Content, or the query of a request, that is not what it should be. It never
 /// holds any of it, and neither does it say what a parser said, which may quote
 /// it.
@@ -94,7 +102,7 @@ pub enum MultipartProblem {
 pub enum ContentError {
     #[cfg(feature = "json")]
     Json {
-        malformed: bool,
+        problem: ContentProblem,
         position: JsonPosition,
     },
     #[cfg(feature = "form")]
@@ -102,10 +110,11 @@ pub enum ContentError {
     #[cfg(feature = "form")]
     Query,
     #[cfg(feature = "extract")]
-    Path { malformed: bool },
+    Path { problem: ContentProblem },
     #[cfg(feature = "multipart")]
     Multipart {
-        part: usize,
+        /// None before the first delimiter.
+        part: Option<std::num::NonZeroUsize>,
         problem: MultipartProblem,
     },
 }
@@ -120,14 +129,8 @@ pub enum ContentError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Format {
-    #[cfg(feature = "json")]
-    Json,
-    /// `application/x-www-form-urlencoded`.
-    #[cfg(feature = "form")]
-    Form,
-    /// `multipart/form-data`, the boundary in its `content-type` included.
-    #[cfg(feature = "multipart")]
-    Multipart,
+    #[cfg(any(feature = "json", feature = "form", feature = "multipart"))]
+    Body(BodyFormat),
     /// The query of the request's target, which is written as a form is.
     #[cfg(feature = "form")]
     Query,
@@ -146,15 +149,15 @@ impl ContentError {
     pub fn format(&self) -> Format {
         match self {
             #[cfg(feature = "json")]
-            Self::Json { .. } => Format::Json,
+            Self::Json { .. } => Format::Body(BodyFormat::Json),
             #[cfg(feature = "form")]
-            Self::Form => Format::Form,
+            Self::Form => Format::Body(BodyFormat::Form),
             #[cfg(feature = "form")]
             Self::Query => Format::Query,
             #[cfg(feature = "extract")]
             Self::Path { .. } => Format::Path,
             #[cfg(feature = "multipart")]
-            Self::Multipart { .. } => Format::Multipart,
+            Self::Multipart { .. } => Format::Body(BodyFormat::Multipart),
         }
     }
     #[cfg(feature = "json")]
@@ -176,9 +179,9 @@ impl ContentError {
     pub fn is_malformed(&self) -> bool {
         match self {
             #[cfg(feature = "json")]
-            Self::Json { malformed, .. } => *malformed,
+            Self::Json { problem, .. } => *problem == ContentProblem::Malformed,
             #[cfg(feature = "extract")]
-            Self::Path { malformed } => *malformed,
+            Self::Path { problem } => *problem == ContentProblem::Malformed,
             #[cfg(feature = "multipart")]
             Self::Multipart { .. } => true,
             #[cfg(feature = "form")]
@@ -193,11 +196,6 @@ impl ContentError {
     pub fn line(&self) -> Option<usize> {
         self.position().map(|p| p.line)
     }
-    /// The byte in that line, counted from one, or zero ahead of the first.
-    #[cfg(feature = "json")]
-    pub fn column(&self) -> Option<usize> {
-        self.position().map(|p| p.column)
-    }
 }
 #[cfg(any(
     feature = "json",
@@ -207,23 +205,30 @@ impl ContentError {
 ))]
 impl fmt::Display for ContentError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self.format() {
+        f.write_str(match self {
             #[cfg(feature = "json")]
-            Format::Json if self.is_malformed() => "the content is not valid JSON",
+            Self::Json {
+                problem: ContentProblem::Malformed,
+                ..
+            } => "the content is not valid JSON",
             #[cfg(feature = "json")]
-            Format::Json => "the content is not the expected JSON",
+            Self::Json { .. } => "the content is not the expected JSON",
             #[cfg(feature = "form")]
-            Format::Form => "the content is not the expected form",
+            Self::Form => "the content is not the expected form",
             #[cfg(feature = "multipart")]
-            Format::Multipart => "the content is not a valid multipart form",
+            Self::Multipart { .. } => "the content is not a valid multipart form",
             #[cfg(feature = "form")]
-            Format::Query => "the query is not the expected one",
+            Self::Query => "the query is not the expected one",
             #[cfg(feature = "extract")]
-            Format::Path => "the path is not the expected one",
+            Self::Path { .. } => "the path is not the expected one",
         })?;
         #[cfg(feature = "json")]
         if let Some(JsonPosition { line, column }) = self.position() {
-            write!(f, ", at line {line}, column {column}")?;
+            write!(f, ", at line {line}")?;
+            match column {
+                Some(n) => write!(f, ", column {n}")?,
+                None => f.write_str(", before the first byte")?,
+            }
         }
         Ok(())
     }

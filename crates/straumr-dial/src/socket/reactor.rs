@@ -73,7 +73,7 @@ pub(super) async fn rearmed<T>(wait: impl Future<Output = T>) -> T {
 
 /// A TCP connection on the async-io reactor. What is below it is not given out:
 /// on Windows a wait that this type does not know of can be missed.
-pub struct AsyncIoStream {
+pub(super) struct AsyncIoStream {
     socket: async_net::TcpStream,
     rearm: Rearm,
 }

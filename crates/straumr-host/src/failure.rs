@@ -1,6 +1,15 @@
-//! Whose failure the error of a system call is. They ask for the code or the kind of the error
-//! itself, so ask before it is wrapped.
+//! What a system call failed for. Socket operations preserve the system code.
+mod socket;
+pub use socket::{OptionName, SocketError, SocketFailure, SocketOperation};
 use std::io;
+
+/// Look through our operation labels only, always along the primary cause.
+pub fn raw_os_error(mut error: &io::Error) -> Option<i32> {
+    while let Some(step) = SocketError::of(error) {
+        error = &step.cause;
+    }
+    error.raw_os_error()
+}
 
 /// Whether the error says that the peer has left, or that nobody is connected.
 ///
@@ -10,7 +19,7 @@ use std::io;
 pub fn departed(error: &io::Error) -> bool {
     use io::ErrorKind::*;
     matches!(error.kind(), BrokenPipe | ConnectionReset | NotConnected)
-        || (error.kind() == ConnectionAborted && error.raw_os_error().is_some())
+        || (error.kind() == ConnectionAborted && raw_os_error(error).is_some())
 }
 
 #[cfg(all(unix, feature = "failure"))]
@@ -35,9 +44,7 @@ const EXHAUSTED: &[i32] = &[
 #[must_use]
 pub fn exhausted(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::OutOfMemory
-        || error
-            .raw_os_error()
-            .is_some_and(|code| EXHAUSTED.contains(&code))
+        || raw_os_error(error).is_some_and(|code| EXHAUSTED.contains(&code))
 }
 
 #[cfg(all(unix, feature = "failure"))]
@@ -45,12 +52,39 @@ const NO_FAMILY: i32 = rustix::io::Errno::AFNOSUPPORT.raw_os_error();
 #[cfg(all(windows, feature = "failure"))]
 const NO_FAMILY: i32 = 10047; // WSAEAFNOSUPPORT
 
+/// On Unix, EAGAIN can mean a shortage for a call that never reports
+/// socket readiness. In particular fork can hit the process limit.
+#[cfg(feature = "failure")]
+fn shortage(error: &io::Error) -> bool {
+    #[cfg(unix)]
+    if raw_os_error(error) == Some(rustix::io::Errno::AGAIN.raw_os_error()) {
+        return true;
+    }
+    exhausted(error)
+}
+
+/// Whether the host lacked resources to start a process.
+#[cfg(feature = "failure")]
+#[must_use]
+pub fn spawn_exhausted(error: &io::Error) -> bool {
+    shortage(error)
+}
+
+/// A failed poll can report ENOMEM on Linux, EAGAIN on other Unix
+/// systems and WSAENOBUFS on Windows. The driver decides whether it
+/// can retry. A failed wake channel is a separate failure.
+#[cfg(feature = "failure")]
+#[must_use]
+pub fn poll_shortage(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::WouldBlock || shortage(error)
+}
+
 /// Whether this host does without that kind of address, such as one whose kernel has
 /// no IPv6.
 #[cfg(feature = "failure")]
 #[must_use]
 pub fn no_family(error: &io::Error) -> bool {
-    error.raw_os_error() == Some(NO_FAMILY)
+    raw_os_error(error) == Some(NO_FAMILY)
 }
 
 #[cfg(test)]
@@ -67,6 +101,28 @@ mod tests {
         }
         assert!(exhausted(&io::ErrorKind::OutOfMemory.into()));
         assert!(!exhausted(&io::ErrorKind::NotFound.into()));
+    }
+
+    #[cfg(feature = "failure")]
+    #[test]
+    fn operations_keep_the_primary_code() {
+        let op = SocketOperation::Set(OptionName::Keepalive);
+        for code in EXHAUSTED.iter().copied().chain([NO_FAMILY]) {
+            let error = op.failed(op.failed(io::Error::from_raw_os_error(code)));
+            assert_eq!(raw_os_error(&error), Some(code));
+            assert_eq!(exhausted(&error), code != NO_FAMILY);
+            assert_eq!(no_family(&error), code == NO_FAMILY);
+        }
+        #[cfg(windows)]
+        assert!(poll_shortage(&io::Error::from_raw_os_error(10055)));
+        #[cfg(unix)]
+        {
+            let again = io::Error::from(rustix::io::Errno::AGAIN);
+            assert!(spawn_exhausted(&again) && poll_shortage(&again));
+            assert!(!exhausted(&again));
+        }
+        assert!(!spawn_exhausted(&io::ErrorKind::WouldBlock.into()));
+        assert!(!poll_shortage(&io::ErrorKind::InvalidInput.into()));
     }
 
     #[test]

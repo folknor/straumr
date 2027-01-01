@@ -145,7 +145,9 @@ fn a_built_request_is_refused_for_what_a_server_refuses() {
         panic!("{:?}", with(None));
     };
     assert_eq!(over.limit(), straumr_server::LimitKind::FieldLine);
-    let wide = Limits::new().try_with_max_field_line(10_000).unwrap();
+    let wide = Limits::new()
+        .try_with_max_field_line(straumr_http_core::ByteCount(10_000))
+        .unwrap();
     assert_eq!(with(Some(wide)), None);
 }
 

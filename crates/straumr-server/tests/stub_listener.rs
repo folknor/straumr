@@ -31,11 +31,12 @@ fn stub_listener_is_loopback_only_and_urls_follow_the_bound_family() {
         ][..],
     )
     .unwrap();
+    let error = Stub::from_listener(listener, vec![], Default::default(), 0)
+        .err()
+        .unwrap();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
     assert_eq!(
-        Stub::from_listener(listener, vec![], Default::default(), 0)
-            .err()
-            .unwrap()
-            .kind(),
-        std::io::ErrorKind::InvalidInput
+        straumr_server::InvalidSetting::of(&error),
+        Some(straumr_server::InvalidSetting::NotLoopback)
     );
 }

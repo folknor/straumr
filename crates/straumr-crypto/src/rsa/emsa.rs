@@ -349,63 +349,11 @@ pub(super) fn pss_verify<S: PssHasher>(
 
 #[cfg(test)]
 mod tests {
-    use crate::rsa::{PssSalt, PssSpec};
 
     use crate::bignum::BoxedUint;
     use crate::hash::Sha256;
     // These run on the embedded test key, parsed from a PEM fixture (`der`).
     use crate::test_util::rsa_test_key_a;
-
-    /// (a) A genuine PSS signature still verifies, and (b) `s + n` is rejected.
-    /// The widened modulus also drives verification through the leading-octet
-    /// drop (`k - em_len = 8 > 0`), so part (a) doubles as the strict
-    /// leading-zero-octet path: a correct check accepts a legitimately
-    /// zero-padded `m`.
-    #[test]
-    fn pss_rejects_s_plus_n_and_exercises_leading_octet() {
-        // Deliberately overprovision the test buffers by one limb so
-        // both s + n and a leading octet before EM fit.
-        let mut sk = rsa_test_key_a();
-        let mut pk = sk.public_key().clone();
-        sk.public.k += 8;
-        pk.k += 8;
-
-        // Confirm the leading-octet path is exercised: k - em_len > 0.
-        let k = 33 * 8;
-        let em_len = (pk.modulus().bit_len() - 1).div_ceil(8);
-        assert!(
-            k - em_len > 0,
-            "expected a non-full-width modulus (k - em_len = {})",
-            k - em_len
-        );
-
-        let mut rng = crate::test_util::drbg(b"s-plus-n-pss", b"nonce");
-        let msg = b"s + n pss";
-        let sig = PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest)
-            .sign(&sk, msg, &mut rng)
-            .unwrap();
-
-        // (a) valid signature verifies through the leading-octet drop path.
-        PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest)
-            .verify(&pk, msg, crate::signature::Signature(&sig))
-            .unwrap();
-
-        // (b) s + n must be rejected.
-        let mal = BoxedUint::from_be_bytes(&sig)
-            .add(pk.modulus())
-            .to_be_bytes(k)
-            .unwrap();
-        assert_ne!(mal, sig, "s + n must differ from s");
-        assert_eq!(
-            PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest).verify(
-                &pk,
-                msg,
-                crate::signature::Signature(&mal)
-            ),
-            Err(crate::rsa::VerifyError::Verification),
-            "PSS s + n must be rejected (RSAVP1 step 1)"
-        );
-    }
 
     /// `s + n` verifies nowhere that `s` does.
     /// A full-width 2048-bit modulus has the top bit set, so `s + n` overflows

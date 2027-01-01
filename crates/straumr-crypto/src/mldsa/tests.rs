@@ -23,23 +23,29 @@ fn sizes_and_round_trips() {
             ),
             sizes
         );
-        let sk = PrivateKey::try_generate(set, &mut drbg(b"mldsa", b"generate")).unwrap();
+        let sk = MlDsaPrivateKey::try_generate(set, &mut drbg(b"mldsa", b"generate")).unwrap();
         let pk = sk.public_key();
         let sig = sk
             .try_sign(&mut drbg(b"mldsa", b"sign"), b"Message")
             .unwrap();
         assert_eq!(sig.parameter_set(), set);
         let encoded = sig.as_bytes();
-        assert_eq!(Signature::from_bytes(set, encoded).unwrap(), sig);
+        assert_eq!(MlDsaSignature::from_bytes(set, encoded).unwrap(), sig);
         for wrong in [&encoded[1..], &[encoded, &[0]].concat()] {
-            assert_eq!(Signature::from_bytes(set, wrong), Err(MalformedSignature));
+            assert_eq!(
+                MlDsaSignature::from_bytes(set, wrong),
+                Err(MalformedSignature)
+            );
         }
         assert_eq!(pk.verify(b"Message", &sig), Ok(()));
         assert_eq!(pk.verify(b"message", &sig), Err(VerificationFailed));
-        assert_eq!(PublicKey::from_spki_der(&pk.to_spki_der()).unwrap(), *pk);
+        assert_eq!(
+            MlDsaPublicKey::from_spki_der(&pk.to_spki_der()).unwrap(),
+            *pk
+        );
         assert_eq!(
             crate::keys::PrivateKeyReadOptions::new()
-                .read_der_as::<PrivateKey>(&sk.to_pkcs8_der())
+                .read_der_as::<MlDsaPrivateKey>(&sk.to_pkcs8_der())
                 .unwrap()
                 .public_key(),
             pk
@@ -47,22 +53,22 @@ fn sizes_and_round_trips() {
         let mut expanded = sk.expanded_bytes().to_vec();
         for pos in [64, expanded.len() - 1] {
             expanded[pos] ^= 1;
-            assert!(PrivateKey::from_expanded_bytes(set, &expanded).is_err());
+            assert!(MlDsaPrivateKey::from_expanded_bytes(set, &expanded).is_err());
             expanded[pos] ^= 1;
         }
         expanded[32] ^= 1; // K alone cannot be authenticated in expanded form.
-        let changed = PrivateKey::from_expanded_bytes(set, &expanded).unwrap();
+        let changed = MlDsaPrivateKey::from_expanded_bytes(set, &expanded).unwrap();
         assert_eq!(changed.public_key(), pk);
         assert!(changed.seed().is_none());
         assert_eq!(
             crate::keys::PrivateKeyReadOptions::new()
-                .read_der_as::<PrivateKey>(&changed.to_pkcs8_der())
+                .read_der_as::<MlDsaPrivateKey>(&changed.to_pkcs8_der())
                 .unwrap()
                 .expanded_bytes(),
             expanded
         );
         let mixed = crate::keys::PrivateKeyReadOptions::new()
-            .read_der_as::<PrivateKey>(&both(&sk, &expanded));
+            .read_der_as::<MlDsaPrivateKey>(&both(&sk, &expanded));
         assert_eq!(
             mixed.err(),
             Some(
@@ -75,7 +81,7 @@ fn sizes_and_round_trips() {
             )
         );
         expanded[128] = 255;
-        assert!(PrivateKey::from_expanded_bytes(set, &expanded).is_err());
+        assert!(MlDsaPrivateKey::from_expanded_bytes(set, &expanded).is_err());
     }
 }
 
@@ -83,7 +89,7 @@ fn sizes_and_round_trips() {
 /// read by the layout of that one.
 #[test]
 fn a_signature_of_another_set_is_wrong() {
-    let keys = [0, 1, 2].map(|i| PrivateKey::from_seed(SETS[i], &[42; 32]));
+    let keys = [0, 1, 2].map(|i| MlDsaPrivateKey::from_seed(SETS[i], &[42; 32]));
     for (i, signer) in keys.iter().enumerate() {
         let sig = signer.try_sign(&mut drbg(b"mldsa", b"sign"), b"").unwrap();
         for (j, key) in keys.iter().enumerate() {
@@ -136,7 +142,7 @@ fn rows_of_hints_match_the_standard() {
         let fields = p.signature();
         let check = |sig: &[u8]| {
             let expected = unpack_hints(p, sig);
-            let read = Signature::from_bytes(set, sig);
+            let read = MlDsaSignature::from_bytes(set, sig);
             assert_eq!(read.is_ok(), expected.is_some(), "{set:?}");
             let (Ok(read), Some(expected)) = (read, expected) else {
                 return false;
@@ -219,7 +225,7 @@ fn container(set: ParameterSet, version: u8, inner: &[u8], extra: &[u8]) -> Vec<
         .concat(),
     )
 }
-fn both(key: &PrivateKey, expanded: &[u8]) -> Vec<u8> {
+fn both(key: &MlDsaPrivateKey, expanded: &[u8]) -> Vec<u8> {
     let pair = encode_sequence(
         &[
             encode_octet_string(key.seed().unwrap()),
@@ -235,7 +241,7 @@ fn both(key: &PrivateKey, expanded: &[u8]) -> Vec<u8> {
 fn strict_der() {
     use crate::der::Error as DerError;
     let set = SETS[0];
-    let key = PrivateKey::from_seed(set, &[42; 32]);
+    let key = MlDsaPrivateKey::from_seed(set, &[42; 32]);
     let seed = encode_octet_string(&[42; 32]);
     let expanded = encode_octet_string(key.expanded_bytes());
     let pair = |parts: &[&[u8]]| encode_sequence(&parts.concat());
@@ -325,12 +331,8 @@ fn strict_der() {
             Some(crate::keys::PrivateKeyError::Der(DerError::TrailingData)),
         ),
     ] {
-        let read = crate::keys::PrivateKeyReadOptions::new().read_der_as::<PrivateKey>(&container(
-            set,
-            0,
-            inner,
-            &[],
-        ));
+        let read = crate::keys::PrivateKeyReadOptions::new()
+            .read_der_as::<MlDsaPrivateKey>(&container(set, 0, inner, &[]));
         let head = &inner[..inner.len().min(40)];
         assert_eq!(read.as_ref().err(), expected.as_ref(), "{head:02x?}");
         if let Ok(read) = read {
@@ -342,14 +344,14 @@ fn strict_der() {
     let raw = container(set, 0, key.expanded_bytes(), &[]);
     assert!(
         crate::keys::PrivateKeyReadOptions::new()
-            .read_der_as::<PrivateKey>(&raw)
+            .read_der_as::<MlDsaPrivateKey>(&raw)
             .is_err()
     );
 
     // A seed does not say which set it is for. The public key beside it tells them apart.
     let public = encode_tlv(0x81, &[&[0][..], key.public_key().as_bytes()].concat());
     let read = crate::keys::PrivateKeyReadOptions::new()
-        .read_der_as::<PrivateKey>(&container(SETS[1], 1, &inner, &public));
+        .read_der_as::<MlDsaPrivateKey>(&container(SETS[1], 1, &inner, &public));
     assert_eq!(
         read.err(),
         Some(crate::keys::PrivateKeyError::PublicKeyMismatch)
@@ -363,7 +365,7 @@ fn a_public_key_says_what_is_wrong_with_it() {
     use crate::der::{Error as DerError, algorithm_identifier, encode_bit_string};
     use crate::keys::{AnyPublicKey, PublicKeyError};
     use core::error::Error as _;
-    let key = PrivateKey::from_seed(SETS[0], &[42; 32]);
+    let key = MlDsaPrivateKey::from_seed(SETS[0], &[42; 32]);
     let key = key.public_key().as_bytes();
     let oid = SETS[0].oid();
     for (algorithm, key, expected, any) in [
@@ -425,7 +427,7 @@ fn a_public_key_says_what_is_wrong_with_it() {
         ),
     ] {
         let spki = encode_sequence(&[algorithm, encode_bit_string(key)].concat());
-        assert_eq!(PublicKey::from_spki_der(&spki).err(), Some(expected));
+        assert_eq!(MlDsaPublicKey::from_spki_der(&spki).err(), Some(expected));
         if let Some(any) = any {
             let error = AnyPublicKey::from_spki_der(&spki).unwrap_err();
             assert_eq!(error, any);
@@ -469,13 +471,13 @@ fn entropy_failure() {
         }
     }
     assert!(matches!(
-        PrivateKey::try_generate(SETS[0], &mut Fail),
+        MlDsaPrivateKey::try_generate(SETS[0], &mut Fail),
         Err(RngError::Entropy(
             straumr_base::entropy::EntropyError::Unavailable
         ))
     ));
     assert_eq!(
-        PrivateKey::from_seed(SETS[0], &[0; 32]).try_sign(&mut Fail, b""),
+        MlDsaPrivateKey::from_seed(SETS[0], &[0; 32]).try_sign(&mut Fail, b""),
         Err(SignError::Entropy(RngError::Entropy(
             straumr_base::entropy::EntropyError::Unavailable
         )))
@@ -506,12 +508,13 @@ fn rfc9881_encodings() {
         ],
     ];
     for (set, expected) in SETS.iter().copied().zip(digests) {
-        let key = PrivateKey::from_seed(set, &core::array::from_fn(|i| u8::try_from(i).unwrap()));
-        let expanded = PrivateKey::from_expanded_bytes(set, key.expanded_bytes()).unwrap();
+        let key =
+            MlDsaPrivateKey::from_seed(set, &core::array::from_fn(|i| u8::try_from(i).unwrap()));
+        let expanded = MlDsaPrivateKey::from_expanded_bytes(set, key.expanded_bytes()).unwrap();
         let pair = both(&key, key.expanded_bytes());
         assert_eq!(
             crate::keys::PrivateKeyReadOptions::new()
-                .read_der_as::<PrivateKey>(&pair)
+                .read_der_as::<MlDsaPrivateKey>(&pair)
                 .unwrap()
                 .seed(),
             key.seed()
@@ -540,7 +543,7 @@ impl RngCore for OneDraw {
 #[test]
 fn a_signature_takes_one_draw() {
     for &set in SETS {
-        let key = PrivateKey::from_seed(set, &[42; 32]);
+        let key = MlDsaPrivateKey::from_seed(set, &[42; 32]);
         for rnd in [[0; 32], [1; 32]] {
             let mut rng = OneDraw(Some(rnd));
             let sig = key.try_sign(&mut rng, b"Message").unwrap();
@@ -550,7 +553,7 @@ fn a_signature_takes_one_draw() {
     }
 }
 
-impl PublicKey {
+impl MlDsaPublicKey {
     pub(super) fn kept(&self) -> Option<&Vec<Ntt>> {
         self.matrix.as_ref()?.get()
     }
@@ -565,7 +568,7 @@ impl PublicKey {
 #[test]
 fn a_key_for_reuse_keeps_the_matrix_of_the_first_right_signature() {
     for &set in SETS {
-        let key = PrivateKey::from_seed(set, &[42; 32]);
+        let key = MlDsaPrivateKey::from_seed(set, &[42; 32]);
         let good = key.try_sign(&mut drbg(b"mldsa", b"sign"), b"").unwrap();
         let plain = key.public_key().clone();
         let reused = plain.clone().for_reuse();
@@ -573,7 +576,7 @@ fn a_key_for_reuse_keeps_the_matrix_of_the_first_right_signature() {
         assert_eq!(reused.as_bytes(), plain.as_bytes());
         // Asking again keeps the place.
         let again = reused.clone().for_reuse();
-        let place = |key: &PublicKey| Arc::as_ptr(key.matrix.as_ref().unwrap());
+        let place = |key: &MlDsaPublicKey| Arc::as_ptr(key.matrix.as_ref().unwrap());
         assert_eq!(place(&again), place(&reused));
 
         // A response out of range, which is a sound encoding, and one that fails at the
@@ -584,7 +587,7 @@ fn a_key_for_reuse_keeps_the_matrix_of_the_first_right_signature() {
         let mut wrong = good.as_bytes().to_vec();
         wrong[fields.commitment.start] ^= 1;
         let refused = [range, wrong].map(|encoded| {
-            let read = Signature::from_bytes(set, &encoded).unwrap();
+            let read = MlDsaSignature::from_bytes(set, &encoded).unwrap();
             assert_eq!(read.as_bytes(), encoded);
             read
         });
@@ -619,7 +622,7 @@ fn a_key_for_reuse_keeps_the_matrix_of_the_first_right_signature() {
 /// Each may expand the matrix for itself. All of them succeed, and one matrix stays.
 #[test]
 fn first_verifications_at_once_keep_one_matrix() {
-    let key = PrivateKey::from_seed(SETS[0], &[42; 32]);
+    let key = MlDsaPrivateKey::from_seed(SETS[0], &[42; 32]);
     let sig = key.try_sign(&mut drbg(b"mldsa", b"sign"), b"").unwrap();
     for _ in 0..16 {
         let public = key.public_key().clone().for_reuse();
@@ -646,7 +649,7 @@ fn small_stack() {
     std::thread::Builder::new()
         .stack_size(256 * 1024)
         .spawn(|| {
-            let key = PrivateKey::from_seed(SETS[2], &[0; 32]);
+            let key = MlDsaPrivateKey::from_seed(SETS[2], &[0; 32]);
             let sig = key.try_sign(&mut drbg(b"mldsa", b"sign"), b"").unwrap();
             let public = key.public_key().clone();
             let kept = public.clone().for_reuse();
@@ -663,7 +666,7 @@ fn small_stack() {
 #[ignore = "decoder mutation sweep"]
 fn decoder_mutations() {
     for &set in SETS {
-        let sk = PrivateKey::from_seed(set, &[0; 32]);
+        let sk = MlDsaPrivateKey::from_seed(set, &[0; 32]);
         let pk = sk.public_key();
         let sig = sk.try_sign(&mut drbg(b"mldsa", b"sign"), b"").unwrap();
         let der = both(&sk, sk.expanded_bytes());
@@ -671,12 +674,12 @@ fn decoder_mutations() {
         for end in 0..der.len() {
             assert!(
                 crate::keys::PrivateKeyReadOptions::new()
-                    .read_der_as::<PrivateKey>(&der[..end])
+                    .read_der_as::<MlDsaPrivateKey>(&der[..end])
                     .is_err()
             );
         }
         for end in 0..spki.len() {
-            assert!(PublicKey::from_spki_der(&spki[..end]).is_err());
+            assert!(MlDsaPublicKey::from_spki_der(&spki[..end]).is_err());
         }
         for (mut bytes, private) in [(sig.into_bytes(), false), (der, true)] {
             for i in 0..bytes.len() {
@@ -684,11 +687,11 @@ fn decoder_mutations() {
                 if private {
                     assert!(
                         crate::keys::PrivateKeyReadOptions::new()
-                            .read_der_as::<PrivateKey>(&bytes)
+                            .read_der_as::<MlDsaPrivateKey>(&bytes)
                             .is_err()
                     );
                 } else {
-                    let read = Signature::from_bytes(set, &bytes);
+                    let read = MlDsaSignature::from_bytes(set, &bytes);
                     assert!(read.is_err() || pk.verify(b"", &read.unwrap()).is_err());
                 }
                 bytes[i] ^= 1 << (i % 8);
@@ -700,7 +703,7 @@ fn decoder_mutations() {
 #[test]
 fn compact_debug() {
     for &set in SETS {
-        let key = PublicKey::from_bytes(set, &alloc::vec![0; set.public_key_len()]).unwrap();
+        let key = MlDsaPublicKey::from_bytes(set, &alloc::vec![0; set.public_key_len()]).unwrap();
         assert!(alloc::format!("{key:?}").len() < 128);
     }
 }

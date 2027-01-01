@@ -118,7 +118,7 @@ impl Running {
     /// It has all its listeners. The clients here use the one at `addr`.
     pub fn serving(addr: SocketAddr, server: straumr_server::web::blocking::Server) -> Self {
         let stop = server.shutdown_handle();
-        Self::on_thread(addr, stop, move || server.serve().unwrap().survivors)
+        Self::on_thread(addr, stop, move || server.serve().unwrap().survivors())
     }
 }
 
@@ -283,8 +283,12 @@ pub fn split(events: impl IntoIterator<Item = ListenerEvent>) -> (Vec<ListenerEv
             ListenerEvent::Listening { .. } => {
                 assert!(rest.is_empty() && end.is_empty(), "{end:?} {rest:?}");
             }
-            ListenerEvent::Stopping { forced: false } => end.push(End::Stopping),
-            ListenerEvent::Stopping { forced: true } => end.push(End::Forced),
+            ListenerEvent::Stopping {
+                kind: straumr_server::StopKind::Graceful,
+            } => end.push(End::Stopping),
+            ListenerEvent::Stopping {
+                kind: straumr_server::StopKind::Forced,
+            } => end.push(End::Forced),
             ListenerEvent::Drained { .. } => end.push(End::Drained),
             other => rest.push(other),
         }

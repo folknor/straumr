@@ -67,10 +67,7 @@ impl<'a> Presentation<'a> {
             .map(move |&(entry, bytes)| Staple::read(row.first, entry, bytes))
     }
 }
-#[cfg(all(
-    feature = "system-trust",
-    any(windows, target_os = "macos", test, feature = "test-support")
-))]
+#[cfg(feature = "system-trust")]
 impl Presentation<'_> {
     pub(super) fn all_staples(&self) -> BTreeMap<crate::OcspIndex, Staple> {
         self.by_der
@@ -81,10 +78,7 @@ impl Presentation<'_> {
     }
 }
 
-#[cfg(all(
-    feature = "system-trust",
-    any(windows, target_os = "macos", test, feature = "test-support")
-))]
+#[cfg(feature = "system-trust")]
 #[derive(Clone, Copy)]
 pub(crate) struct SuppliedPath<'a> {
     pub(super) sent: &'a Presentation<'a>,
@@ -92,21 +86,14 @@ pub(crate) struct SuppliedPath<'a> {
     pub(super) anchor: &'a super::TrustAnchor,
 }
 
-#[cfg(all(
-    feature = "system-trust",
-    any(windows, target_os = "macos", test, feature = "test-support")
-))]
+#[cfg(feature = "system-trust")]
 impl<'a> Presentation<'a> {
     pub(crate) fn supplied(
         &'a self,
         path: &'a [Vec<u8>],
         anchor: &'a super::TrustAnchor,
     ) -> Result<Option<SuppliedPath<'a>>, Fault> {
-        let mut meter = super::Collection::default();
-        meter.room(path.len())?;
-        for cert in path {
-            meter.charge(cert.len(), || self.first_sent(cert))?;
-        }
+        super::Collection::check(path.iter(), |_, cert| self.first_sent(cert))?;
         let bound = path.first() == self.chain.first()
             && path
                 .last()

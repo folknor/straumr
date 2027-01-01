@@ -170,28 +170,32 @@ fn every_kernel_matches_scalar() {
     #[cfg(target_arch = "x86_64")]
     kernel!(
         Ssse3,
-        super::xmm::MIN_LEN.bytes() - 1,
-        super::xmm::apply_ssse3
+        super::x86_ssse3_avx::MIN_LEN.bytes() - 1,
+        super::x86_ssse3_avx::apply_ssse3
     );
     #[cfg(target_arch = "x86_64")]
-    kernel!(Avx, super::xmm::MIN_LEN.bytes() - 1, super::xmm::apply_avx);
+    kernel!(
+        Avx,
+        super::x86_ssse3_avx::MIN_LEN.bytes() - 1,
+        super::x86_ssse3_avx::apply_avx
+    );
     #[cfg(target_arch = "x86_64")]
     kernel!(
         Avx2,
-        super::simd::MIN_LEN.bytes() - 1,
-        super::simd::apply_keystream
+        super::x86_avx2::MIN_LEN.bytes() - 1,
+        super::x86_avx2::apply_keystream
     );
     #[cfg(target_arch = "x86_64")]
     kernel!(
         Avx512f,
-        super::simd512::MIN_LEN.bytes() - 1,
-        super::simd512::apply_keystream
+        super::x86_avx512f::MIN_LEN.bytes() - 1,
+        super::x86_avx512f::apply_keystream
     );
     #[cfg(target_arch = "aarch64")]
     kernel!(
         Neon,
-        super::neon::MIN_LEN.bytes() - 1,
-        super::neon::apply_keystream
+        super::arm_neon::MIN_LEN.bytes() - 1,
+        super::arm_neon::apply_keystream
     );
 
     let key: [u8; 32] = core::array::from_fn(|i| (i as u8).wrapping_mul(7).wrapping_add(1));
@@ -239,11 +243,22 @@ fn every_kernel_matches_scalar() {
     }
 }
 
+crate::cpu::observed::kernel_suite! {
+    fn dispatch_matches_scalar_at_every_level => dispatched_streams;
+    "x86_64" {
+        CHACHA_XMM_APPLY_SSSE3: WESTMERE;
+        CHACHA_XMM_APPLY_AVX: SANDYBRIDGE;
+        CHACHA_SIMD_APPLY_KEYSTREAM: HASWELL;
+        CHACHA_SIMD512_APPLY_KEYSTREAM: AVX512F_ONLY;
+    }
+    "aarch64" {
+        CHACHA_NEON_APPLY_KEYSTREAM: NEON_ONLY;
+    }
+}
 /// The dispatched cipher against the scalar blocks at every capability
 /// level, over lengths either side of every kernel's threshold and pass.
-#[test]
-fn dispatch_matches_scalar_at_every_level() {
-    let ran = crate::cpu::observed::at_every_level("chacha20", || {
+fn dispatched_streams() -> crate::cpu::observed::Coverage {
+    crate::cpu::observed::at_every_level("chacha20", || {
         rfc8439_encryption();
         ietf_matches_libsodium();
         let c = ChaCha20::new(&straumr_base::wipe::Zeroizing::new([7; 32]));
@@ -264,29 +279,5 @@ fn dispatch_matches_scalar_at_every_level() {
             c.apply_keystream(Nonce96(nonce), BlockCounter(3), &mut got);
             assert_eq!(got, want, "len={len}");
         }
-    });
-    #[cfg(target_arch = "x86_64")]
-    ran.expect(
-        crate::cpu::levels::Level::WESTMERE,
-        crate::cpu::observed::Kernel::CHACHA_XMM_APPLY_SSSE3,
-    )
-    .expect(
-        crate::cpu::levels::Level::SANDYBRIDGE,
-        crate::cpu::observed::Kernel::CHACHA_XMM_APPLY_AVX,
-    )
-    .expect(
-        crate::cpu::levels::Level::HASWELL,
-        crate::cpu::observed::Kernel::CHACHA_SIMD_APPLY_KEYSTREAM,
-    )
-    .expect(
-        crate::cpu::levels::Level::AVX512F_ONLY,
-        crate::cpu::observed::Kernel::CHACHA_SIMD512_APPLY_KEYSTREAM,
-    );
-    #[cfg(target_arch = "aarch64")]
-    ran.expect(
-        crate::cpu::levels::Level::NEON_ONLY,
-        crate::cpu::observed::Kernel::CHACHA_NEON_APPLY_KEYSTREAM,
-    );
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    let _ = ran;
+    })
 }

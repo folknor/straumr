@@ -127,7 +127,9 @@ impl Wish {
 }
 
 fn end_of(error: &BodyError) -> End {
-    let own = |error: &ContentError| error.format() == Format::Multipart;
+    let own = |error: &ContentError| {
+        error.format() == Format::Body(straumr_server::BodyFormat::Multipart)
+    };
     match error {
         BodyError::TooLarge | BodyError::MultipartLimit { .. } => End::TooLarge,
         BodyError::Content(error) if own(error) && error.is_malformed() => End::Malformed,

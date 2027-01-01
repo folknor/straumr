@@ -288,13 +288,14 @@ fn cached_blinding_pairs_are_consistent() {
     let mont = &key.public.mont;
     let c = BoxedUint::from_u64(12345);
     let mut prev: Option<BoxedUint> = None;
-    for i in 0..REFRESH_INTERVAL as usize + 20 {
-        let salt = straumr_base::wipe::Zeroizing::new([i as u8; 16]);
-        let Blinder { a, b } = blinding_pair(&key, crate::bignum::Digit::low(i % 16), || {
-            Blinder::draw(&key, i as u32, &salt, &c)
-        })
-        .unwrap()
-        .unwrap();
+    for i in 0..REFRESH_INTERVAL + 20 {
+        let salt = straumr_base::wipe::Zeroizing::new([i.to_le_bytes()[0]; 16]);
+        let Blinder { a, b } =
+            blinding_pair(&key, crate::bignum::Digit::low((i % 16) as usize), || {
+                Blinder::draw(&key, i, &salt, &c)
+            })
+            .unwrap()
+            .unwrap();
         let (a, b) = (mont.demont(&a), mont.demont(&b));
         let check = mont
             .mul_mod(

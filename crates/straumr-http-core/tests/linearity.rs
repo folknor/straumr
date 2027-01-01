@@ -19,9 +19,9 @@ fn head(size: usize) -> Vec<u8> {
 
 fn limits() -> Limits {
     Limits::new()
-        .try_with_max_header_bytes(64 * 1024)
+        .try_with_max_header_bytes(straumr_http_core::ByteCount(64 * 1024))
         .unwrap()
-        .try_with_max_headers(1024)
+        .try_with_max_headers(straumr_http_core::FieldCount(1024))
         .unwrap()
 }
 

@@ -23,7 +23,7 @@ impl FailureCause {
                     return Meta::new(failure.level(), subject).judged(failure.judgement());
                 }
                 Self::Invariant => Error,
-                Self::Internal | Self::Application => Warn,
+                Self::Internal | Self::Application | Self::Socket(_) => Warn,
                 #[cfg(feature = "h2")]
                 Self::Http2(_) => Debug,
                 #[cfg(feature = "web")]
@@ -62,11 +62,10 @@ straumr_diagnostics::events! {Event {
         connection: ServerConnection,
     } => Meta::new(Debug, connection.id.map(Subject::Connection)),
     ServerDrained {
-        reason: DrainReason,
+        report: DrainReport,
         server: Option<ServerId>,
-        survivors: usize,
     } => Meta::new(
-        if survivors == 0 { Debug } else { Warn },
+        if report.survivors() == 0 { Debug } else { Warn },
         server.map(Subject::Server),
     ),
     /// The channel for the events of a server was full, so its reader has missed some. Told
@@ -195,9 +194,9 @@ straumr_diagnostics::events! {Event {
     } => Meta::new(Warn, Some(Subject::SocketBinding(binding))),
     ServerStopping {
         server: Option<ServerId>,
-        forced: bool,
+        kind: StopKind,
     } => Meta::new(
-        if forced { Warn } else { Debug },
+        if kind==StopKind::Forced { Warn } else { Debug },
         server.map(Subject::Server),
     ),
     /// A waiting handler has no wake descriptor and looks for the end of its client at an interval.

@@ -1,7 +1,7 @@
 //! Types shared by proxy operations and their reports.
 use crate::socks::{Socks4Reply, Socks5Reply};
 use straumr_base::ids::*;
-use straumr_dial::model::SocketFailure;
+use straumr_host::failure::SocketFailure;
 use straumr_tls::model::TlsCause;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HttpStatusCode(pub u16);
@@ -29,13 +29,6 @@ impl RoutePosition {
     pub fn count(self) -> usize {
         self.count.get()
     }
-}
-
-#[test]
-fn a_route_must_belong_to_its_list() {
-    assert!(RoutePosition::new(0, 0).is_none());
-    assert!(RoutePosition::new(2, 2).is_none());
-    assert_eq!(RoutePosition::new(1, 2).unwrap().index(), 1);
 }
 
 /// What the transport had accepted when the proxy replied with 407.
@@ -214,31 +207,6 @@ impl ProxyHelperQuery {
             (_, Some(1)) => WarnedAbsence,
             _ => Failed,
         }
-    }
-}
-
-#[test]
-fn proxy_helper_exits_depend_on_the_query() {
-    use ProxyHelperExit::*;
-    use ProxyHelperQuery::*;
-    for (query, expected) in [
-        (
-            GnomeSettings,
-            [Success, WarnedAbsence, Failed, Failed, Failed, Failed],
-        ),
-        (
-            NetworkManagerSettings,
-            [Success, WarnedAbsence, Failed, Inactive, Vanished, Failed],
-        ),
-        (
-            NetworkManagerLease,
-            [Success, WarnedAbsence, Failed, Inactive, Failed, Failed],
-        ),
-    ] {
-        assert_eq!(
-            [Some(0), Some(1), Some(2), Some(8), Some(10), None].map(|c| query.exit(c)),
-            expected
-        );
     }
 }
 
@@ -435,3 +403,39 @@ straumr_base::positions!(
     /// Zero-based position in a PAC result.
     PacEntryIndex: usize
 );
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_route_must_belong_to_its_list() {
+        assert!(RoutePosition::new(0, 0).is_none());
+        assert!(RoutePosition::new(2, 2).is_none());
+        assert_eq!(RoutePosition::new(1, 2).unwrap().index(), 1);
+    }
+
+    #[test]
+    fn proxy_helper_exits_depend_on_the_query() {
+        use ProxyHelperExit::*;
+        use ProxyHelperQuery::*;
+        for (query, expected) in [
+            (
+                GnomeSettings,
+                [Success, WarnedAbsence, Failed, Failed, Failed, Failed],
+            ),
+            (
+                NetworkManagerSettings,
+                [Success, WarnedAbsence, Failed, Inactive, Vanished, Failed],
+            ),
+            (
+                NetworkManagerLease,
+                [Success, WarnedAbsence, Failed, Inactive, Failed, Failed],
+            ),
+        ] {
+            assert_eq!(
+                [Some(0), Some(1), Some(2), Some(8), Some(10), None].map(|c| query.exit(c)),
+                expected
+            );
+        }
+    }
+}

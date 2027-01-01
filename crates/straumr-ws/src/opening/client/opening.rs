@@ -33,7 +33,11 @@ impl ResponseScan {
             let budget = handshake.max_response_head().saturating_sub(self.interim);
             let Parsed::Complete { head, len } = self
                 .scan
-                .response(remaining, budget, Method::GET)
+                .response(
+                    remaining,
+                    budget,
+                    straumr_http_core::h1::ResponseContext::origin(Method::GET),
+                )
                 .map_err(head::response_error)?
             else {
                 return Ok(None);

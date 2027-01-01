@@ -233,13 +233,16 @@ impl Conn {
     ) -> Transfer<usize> {
         let step = self.read_slice();
         self.attempt(deadline, step, stop, |left, end| {
-            stream.end_at(self.clock(), end);
             let slice = if watched() || self.look != straumr_base::time::Remaining::Unlimited {
                 step
             } else {
                 MAX_WAIT
             };
-            let result = stream.read_within(buf, left.capped(slice), left);
+            let result = stream.read_within(
+                buf,
+                left.capped(slice),
+                super::Bounds::new(self.clock(), end, left),
+            );
             let result = straumr_base::Transfer::Read.count(buf.len(), result);
             if !buf.is_empty() || result.is_err() {
                 self.note(&result);
@@ -251,10 +254,9 @@ impl Conn {
     /// Remember if that was the last there is to read, before anything else is
     /// made of it.
     pub(crate) fn note(&self, read: &io::Result<usize>) {
-        use io::ErrorKind::{Interrupted, WouldBlock};
         let last = match read {
             Ok(n) => *n == 0,
-            Err(error) => !matches!(error.kind(), WouldBlock | Interrupted),
+            Err(error) => crate::time::retryable(error.kind()).is_none(),
         };
         if last {
             self.ended.set(true);
@@ -270,7 +272,7 @@ impl Conn {
         limit.settle(|| stream.has_left());
         for mut data in parts.iter().copied() {
             while !data.is_empty() {
-                if stream.paces()
+                if stream.write_policy() == super::WritePolicy::Paced
                     && let Some(wrote) = self.output_paced(stream, limit, data)?
                 {
                     data = &data[wrote..];
@@ -281,8 +283,7 @@ impl Conn {
                     MAX_WAIT,
                     None,
                     |left, end| {
-                        stream.end_at(self.clock(), end);
-                        self.write_once(stream, data, left)
+                        self.write_once(stream, data, super::Bounds::new(self.clock(), end, left))
                     },
                 )?;
                 if n == 0 {
@@ -296,10 +297,7 @@ impl Conn {
             Wait(limit.end(self.now()), Budget::Write),
             MAX_WAIT,
             None,
-            |left, end| {
-                stream.end_at(self.clock(), end);
-                stream.flush_within(left)
-            },
+            |left, end| stream.flush_within(super::Bounds::new(self.clock(), end, left)),
         )?;
         limit.pause(self.now());
         Ok(())
@@ -317,9 +315,9 @@ impl Conn {
         let Some(wrote) = limit.lend(|pace| {
             // The stream keeps to the pace, and this to the end of the connection.
             let end = Wait(Deadline::Never, Budget::Write);
-            self.attempt(end, MAX_WAIT, None, |_, end| {
-                stream.end_at(self.clock(), end);
-                let wrote = stream.write_paced(data, pace);
+            self.attempt(end, MAX_WAIT, None, |left, end| {
+                let wrote =
+                    stream.write_paced(data, super::Bounds::new(self.clock(), end, left), pace);
                 straumr_base::Transfer::Write.count(data.len(), wrote)
             })
         }) else {
@@ -337,10 +335,10 @@ impl Conn {
         &self,
         stream: &mut impl Stream,
         data: &[u8],
-        left: straumr_base::time::Remaining,
+        left: super::Bounds<'_>,
     ) -> io::Result<usize> {
-        let steps = stream.steps();
-        let wrote = stream.write_within(data, if steps { left.min(self.look) } else { left });
+        let steps = stream.write_policy() == super::WritePolicy::Sliced;
+        let wrote = stream.write_within(data, if steps { left.capped(self.look) } else { left });
         straumr_base::Transfer::Write.count(data.len(), wrote)
     }
 
@@ -400,9 +398,13 @@ impl<S: Stream> Closes for Closing<'_, S> {
         let end = Deadline::after(now, time)
             .earlier(outer)
             .expect("one connection clock");
-        stream.end_at(conn.clock(), end);
+
         stream
-            .finish_writing(end.left(now).expect("one server clock"))
+            .finish_writing(super::Bounds::new(
+                conn.clock(),
+                end,
+                end.left(now).expect("one server clock"),
+            ))
             .map_err(|error| conn.resolve(Halt::Lost(error)))?;
         conn.left(Wait(end, Budget::Write))?;
         Ok(now)
@@ -440,37 +442,36 @@ impl Stream for &Transport {
         &mut self,
         buf: &mut [u8],
         wait: Duration,
-        left: straumr_base::time::Remaining,
+        left: crate::blocking::Bounds<'_>,
     ) -> io::Result<usize> {
         self.with(|s| s.read_within(buf, wait, left))
     }
     fn write_within(
         &mut self,
         data: &[u8],
-        left: straumr_base::time::Remaining,
+        left: crate::blocking::Bounds<'_>,
     ) -> io::Result<usize> {
         self.with(|s| s.write_within(data, left))
     }
-    fn flush_within(&mut self, left: straumr_base::time::Remaining) -> io::Result<()> {
+    fn flush_within(&mut self, left: crate::blocking::Bounds<'_>) -> io::Result<()> {
         self.with(|s| s.flush_within(left))
     }
-    fn finish_writing(&mut self, left: straumr_base::time::Remaining) -> io::Result<()> {
+    fn finish_writing(&mut self, left: crate::blocking::Bounds<'_>) -> io::Result<()> {
         self.with(|s| s.finish_writing(left))
     }
-    fn end_at(&mut self, clock: &Arc<dyn Clock>, end: Deadline) {
-        self.with(|s| s.end_at(clock, end));
-    }
-    fn steps(&self) -> bool {
-        self.with(|s| s.steps())
+    fn write_policy(&self) -> super::WritePolicy {
+        self.with(|s| s.write_policy())
     }
     fn has_left(&self) -> bool {
         self.with(|s| s.has_left())
     }
-    fn paces(&self) -> bool {
-        self.with(|s| s.paces())
-    }
-    fn write_paced(&mut self, data: &[u8], pace: &mut crate::pace::Paced) -> io::Result<usize> {
-        self.with(|s| s.write_paced(data, pace))
+    fn write_paced(
+        &mut self,
+        data: &[u8],
+        bounds: super::Bounds<'_>,
+        pace: &mut crate::pace::Paced,
+    ) -> io::Result<usize> {
+        self.with(|s| s.write_paced(data, bounds, pace))
     }
 }
 
@@ -553,6 +554,7 @@ impl Transport {
         _handshake: straumr_base::time::Timeout,
         _best: crate::HttpProtocol,
     ) -> Result<Self, Failed> {
+        // Inbound::Tls carries TCP itself. A Unix socket can only arrive as Plain.
         let (inbound, _slot) = unopened.into_inbound();
         #[cfg_attr(
             not(feature = "tls"),
@@ -626,7 +628,7 @@ impl Transport {
     pub(crate) fn try_read(
         &self,
         buf: &mut [u8],
-        _left: straumr_base::time::Remaining,
+        _left: super::Bounds<'_>,
         _reads: &mut usize,
     ) -> io::Result<Option<usize>> {
         match self {
@@ -652,12 +654,10 @@ impl Conn {
             |_| usize::MAX,
             |(), buf, reads| {
                 let (now, outer) = self.budget()?;
-                let write = end
-                    .earlier(outer)
-                    .expect("one connection clock")
-                    .left(now)
-                    .expect("one server clock");
-                let read = stream.try_read(buf, write, reads);
+                let hard = end.earlier(outer).expect("one connection clock");
+                let write = hard.left(now).expect("one server clock");
+                let read =
+                    stream.try_read(buf, super::Bounds::new(self.clock(), hard, write), reads);
                 match read {
                     Ok(Some(n)) => Ok(Attempt::Done(n)),
                     Ok(None) if *reads == 0 => Ok(Attempt::Blocked),

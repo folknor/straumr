@@ -134,35 +134,9 @@ pub(super) fn told(error: Error, refusal: Option<Error>) -> Error {
 #[cfg(test)]
 pub(super) mod cases {
     use super::*;
-    use crate::SocksReply;
-    use crate::{DialStep, DialTarget, RouteStep, TimeLimit};
 
     pub const WAITED: Duration = Duration::from_millis(700);
-    pub fn timed_out() -> Error {
-        Error::Timeout {
-            step: RouteStep::Handshake,
-            limit: TimeLimit::Connector,
-            waiting: None,
-        }
-    }
-    pub fn failed_dial(target: DialTarget, source: DialError) -> Error {
-        Error::Dial {
-            target,
-            step: DialStep::Connect,
-            source: crate::DialFailure::new(source),
-        }
-    }
-    pub fn proxy_dial(source: DialError) -> Error {
-        failed_dial(DialTarget::Proxy, source)
-    }
-    pub fn origin_dial(source: DialError) -> Error {
-        failed_dial(DialTarget::Origin, source)
-    }
-    pub fn socks(code: u8) -> Error {
-        Error::Handshake(H::Socks(SocksReply::V5(
-            crate::Socks5Reply::decode(code).unwrap_err(),
-        )))
-    }
+    pub use crate::testing::routes::*;
     pub fn at(reach: Reach, phase: WaitPhase) -> Standing {
         Standing {
             reach,
@@ -220,7 +194,7 @@ mod tests {
             assert_eq!(standing.evidence(&mismatch), Evidence::Nothing);
             assert!(!standing.leaves_next(&Error::Handshake(H::Unsupported(ProviderScheme))));
             standing.refusal = Some(crate::SocksReply::V5(
-                crate::Socks5Reply::decode(3).unwrap_err(),
+                crate::Socks5Reply::NETWORK_UNREACHABLE,
             ));
             assert!(!standing.leaves_next(&mismatch));
         }
@@ -257,7 +231,7 @@ mod tests {
             ] {
                 let standing = Standing {
                     refusal: Some(crate::SocksReply::V5(
-                        crate::Socks5Reply::decode(3).unwrap_err(),
+                        crate::Socks5Reply::NETWORK_UNREACHABLE,
                     )),
                     ..at(reach, phase)
                 };
@@ -312,16 +286,20 @@ mod tests {
     /// either side are final, and only the transport marks the proxy down.
     #[test]
     fn proxy_tls_faults_route_by_where_they_came_from() {
-        use crate::ProxyTlsFault::*;
+        use straumr_tls::{model::TlsWorkerFailure, tls::Error as Tls};
         let broken = || io::Error::from(io::ErrorKind::ConnectionReset);
-        let tls = |fault| Error::ProxyTls {
-            source: broken(),
-            fault,
-        };
+        let tls = |error: Tls| Error::ProxyTls(error.into_io());
         for (error, next) in [
-            (tls(Transport), true),
-            (tls(Certificate), false),
-            (tls(Handshake), false),
+            (tls(Tls::Truncated), true),
+            (
+                tls(Tls::Certificate(
+                    straumr_pki::CertificateReason::Expired.into(),
+                )),
+                false,
+            ),
+            (tls(Tls::BadRecordMac), false),
+            (tls(Tls::Worker(TlsWorkerFailure::Lost)), false),
+            (tls(Tls::Worker(TlsWorkerFailure::SignerWaits)), false),
             (
                 Error::ProxyTlsSetup(straumr_dial::TlsSetupError::Factory(broken()).into()),
                 false,

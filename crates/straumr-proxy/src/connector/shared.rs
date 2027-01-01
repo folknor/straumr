@@ -136,15 +136,14 @@ impl ProxyConnector {
             let read = straumr_pki::SystemTrust::new()?; // machine trust
             let trust = TlsPolicy::with_trust(straumr_tls::tls::Trust::system(&read));
             #[cfg(feature = "pac")]
-            let resolver = shared.resolver.trusting(trust.clone());
+            let resolver = shared.config.resolver.trusting(trust.clone());
             #[cfg(not(feature = "pac"))]
-            let resolver = shared.resolver.clone();
+            let resolver = shared.config.resolver.clone();
             Ok((trust, resolver))
         })?;
-        Ok(Self {
-            resolver: resolver.clone(),
-            ..shared.with_tls(trust.clone())
-        })
+        let mut connector = shared.with_tls(trust.clone());
+        Arc::make_mut(&mut connector.config).resolver = resolver.clone();
+        Ok(connector)
     }
 }
 

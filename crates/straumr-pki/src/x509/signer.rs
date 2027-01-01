@@ -41,8 +41,7 @@ pub(crate) fn check_issuance(algorithm: SignatureAlgorithm) -> Result<(), Error>
 /// RSA and ECDSA issuance is deterministic. ECDSA derives its nonce per
 /// RFC 6979 and PSS derives its public salt from the modulus and message.
 /// ML-DSA mixes fresh randomness into each signature, and RSA blinds its computation with
-/// some, which the signature does not show. If that draw fails, or a key of any kind
-/// exhausts its retries, it is [`Error::Entropy`].
+/// some, which the signature does not show. If that draw fails, it is [`Error::Entropy`].
 ///
 /// What issues in one step draws from the system. To have a source of your own instead,
 /// prepare the document for the [`algorithm`](Self::algorithm) of the signer and sign it
@@ -57,7 +56,7 @@ pub(crate) fn check_issuance(algorithm: SignatureAlgorithm) -> Result<(), Error>
 ///
 /// fn root(mut source: &dyn EntropySource, validity: &Validity) -> Result<Certificate, IssueError> {
 ///     let key = EcdsaPrivateKey::try_generate(CurveId::P384, &mut source)
-///         .map_err(Error::Entropy)?;
+///         .map_err(Error::from)?;
 ///     let signer = CertSigner::Ecdsa(&key);
 ///     let name = DistinguishedName::common_name("My root");
 ///     let prepared = Issuer::prepare_self_signed(&signer,
@@ -89,26 +88,24 @@ pub enum CertSigner<'a> {
     /// An ECDSA signing key.
     Ecdsa(&'a EcdsaPrivateKey),
     /// An ML-DSA signing key with its own parameter set.
-    MlDsa(&'a straumr_crypto::mldsa::PrivateKey),
+    MlDsa(&'a straumr_crypto::mldsa::MlDsaPrivateKey),
 }
 
 /// Borrows a key to issue certificates, CRLs and OCSP responses with, e.g. via
 /// [`crate::issue::Issuer::self_signed`].
 ///
 /// The kinds that sign (RSA, ECDSA, ML-DSA) map directly. X25519 agrees on keys and signs
-/// nothing, which is [`Error::UnsupportedAlgorithm`].
+/// nothing, which is [`Error::NotSigningKey`].
 impl<'a> TryFrom<&'a AnyPrivateKey> for CertSigner<'a> {
     type Error = Error;
 
     fn try_from(key: &'a AnyPrivateKey) -> Result<Self, Error> {
         use straumr_crypto::keys::SigningKeyRef;
-        Ok(
-            match key.signing_key().ok_or(Error::UnsupportedAlgorithm)? {
-                SigningKeyRef::Rsa(k) => Self::Rsa(k),
-                SigningKeyRef::Ecdsa(k) => Self::Ecdsa(k),
-                SigningKeyRef::MlDsa(k) => Self::MlDsa(k),
-            },
-        )
+        Ok(match key.signing_key().ok_or(Error::NotSigningKey)? {
+            SigningKeyRef::Rsa(k) => Self::Rsa(k),
+            SigningKeyRef::Ecdsa(k) => Self::Ecdsa(k),
+            SigningKeyRef::MlDsa(k) => Self::MlDsa(k),
+        })
     }
 }
 
@@ -242,7 +239,7 @@ mod tests {
     /// that draws nothing for it is the same whatever the source gives.
     #[test]
     fn a_signer_draws_from_the_given_source_alone() {
-        use straumr_crypto::mldsa::{ParameterSet, PrivateKey};
+        use straumr_crypto::mldsa::{MlDsaPrivateKey, ParameterSet};
         use straumr_crypto::rng::RngError;
         struct Source(Option<u8>, usize);
         impl CryptoRng for Source {}
@@ -257,7 +254,7 @@ mod tests {
         }
         let rsa = crate::test_util::rsa_test_key_a();
         let ec = crate::test_util::p384_key(b"source");
-        let ml = PrivateKey::from_seed(ParameterSet::MlDsa44, &[7; 32]);
+        let ml = MlDsaPrivateKey::from_seed(ParameterSet::MlDsa44, &[7; 32]);
         use crate::issue::fixtures::{CrlFixture, ResponseData};
         use crate::x509::{Certificate, CertificationRequest, CrlError, DistinguishedName};
         let name = DistinguishedName::common_name("source");
@@ -420,8 +417,20 @@ mod tests {
             Pkcs1Sha1,
             PssShake128,
             PssShake256,
-            Pss(PssParams::new(HashId::Sha256, HashId::Sha384, 32)),
-            Pss(PssParams::new(HashId::Sha256, HashId::Sha256, 0)),
+            Pss(PssParams::new(
+                straumr_crypto::rsa::PssDigests {
+                    message: HashId::Sha256,
+                    mask: HashId::Sha384,
+                },
+                32,
+            )),
+            Pss(PssParams::new(
+                straumr_crypto::rsa::PssDigests {
+                    message: HashId::Sha256,
+                    mask: HashId::Sha256,
+                },
+                0,
+            )),
         ] {
             assert_eq!(check_issuance(algorithm), Err(Error::UnsupportedAlgorithm));
         }

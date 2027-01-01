@@ -481,7 +481,6 @@ impl BoxedMontModulus {
             limbs: self.to_mont_limbs(&self.power_base(x)),
         })
     }
-    #[cfg(test)]
     pub(crate) fn demont(&self, x: &Montgomery) -> BoxedUint {
         BoxedUint {
             limbs: self.demont_limbs(&self.checked(x).limbs_at(self.limbs)),
@@ -589,6 +588,30 @@ impl BoxedMontModulus {
     /// smaller public bound should use [`pow_bits`](Self::pow_bits) to skip
     /// the padding.
     pub(crate) fn pow(&self, base: &BoxedUint, exp: &SecretInt) -> BoxedUint {
+        self.power(base, exp, |x| x, |x| self.demont(&x))
+    }
+
+    pub(super) fn pow_to_mont(&self, base: &BoxedUint, exp: &SecretInt) -> Montgomery {
+        self.power(base, exp, |x| self.to_mont(&x), |x| x)
+    }
+
+    /// M(1) and M(-1) for an odd prime candidate greater than one.
+    pub(super) fn witness_bounds(&self) -> (Montgomery, Montgomery) {
+        let one = self.to_mont(&BoxedUint::from_u64(1));
+        // R is coprime to n, so M(1) is nonzero and n - M(1) is reduced.
+        let (limbs, _) = sbb_limbs(&self.n, one.value.as_limbs(), 0);
+        (one, self.residue(BoxedUint { limbs }))
+    }
+
+    // IFMA returns ordinary limbs from a different radix. The portable
+    // ladder can hand its accumulator directly to the witness squarings.
+    fn power<T>(
+        &self,
+        base: &BoxedUint,
+        exp: &SecretInt,
+        plain: impl FnOnce(BoxedUint) -> T,
+        mont: impl FnOnce(Montgomery) -> T,
+    ) -> T {
         // `exp.limbs()` (the storage width) is public; `significant_limbs()`
         // would scan the secret exponent's leading zero limbs.
         let exp_width = exp.arithmetic().limbs().max(self.limbs);
@@ -596,11 +619,13 @@ impl BoxedMontModulus {
         if self.ifma.is_some()
             && let Some(bits) = exp_width.checked_mul(64)
         {
-            return self.pow_bits(base, exp, bits);
+            return plain(self.pow_bits(base, exp, bits));
         }
-        self.pow_windows(base, nibble_count(exp_width) - 1, |w| {
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = plain;
+        mont(self.pow_windows(base, nibble_count(exp_width) - 1, |w| {
             nibble(exp.arithmetic().as_limbs(), w)
-        })
+        }))
     }
 
     /// Computes `base^exp mod n` in constant time for a secret `exp` known to
@@ -678,9 +703,9 @@ impl BoxedMontModulus {
     /// operation sequence depends only on `bits`.
     fn pow_bits_portable(&self, base: &BoxedUint, exp: &BoxedUint, bits: usize) -> BoxedUint {
         let top = bits.saturating_sub(1) / Digit::BITS;
-        self.pow_windows(base, top, |w| {
+        self.demont(&self.pow_windows(base, top, |w| {
             Digit::low(window(exp.as_limbs(), Digit::BITS * w, Digit::BITS, bits))
-        })
+        }))
     }
 
     fn pow_windows(
@@ -688,7 +713,7 @@ impl BoxedMontModulus {
         base: &BoxedUint,
         mut w: usize,
         digit: impl Fn(usize) -> Digit,
-    ) -> BoxedUint {
+    ) -> Montgomery {
         let l = self.limbs;
         let table = self.raw_powers(&self.power_base_to_mont(base));
         // Reused scratch: accumulator `t` (sized 2·limbs for the squaring's
@@ -709,9 +734,7 @@ impl BoxedMontModulus {
             self.mont_mul_to(&acc, &sel, &mut t, &mut nxt);
             core::mem::swap(&mut acc, &mut nxt);
         }
-        BoxedUint {
-            limbs: self.demont_limbs(&acc),
-        }
+        self.residue(BoxedUint { limbs: acc })
     }
 
     /// Computes `base^exp mod n` for a **public** exponent, sized to the

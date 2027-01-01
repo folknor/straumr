@@ -1,6 +1,6 @@
 use super::common::{Fields, Outcome, check, check_at_every_level, check_eq, load, run};
 use crate::{
-    cipher::{Aes128, Aes256, AesKey, Cbc},
+    cipher::{Aes128, Aes256, AesKey, cbc_decrypt_unpad, cbc_pad_encrypt},
     hash::{Digest, Hmac, Sha1, Sha3_256, Sha3_512, Sha256, Sha384, Sha512},
     kdf::{Salt, hkdf_expand, hkdf_extract, pbkdf2},
 };
@@ -107,7 +107,7 @@ fn pbkdf2_case<D: Digest>(case: &Fields) -> Outcome {
     };
     let mut out = vec![0u8; usize::try_from(case.int("dkLen")).unwrap()];
     match pbkdf2::<D>(
-        &case.hex("password"),
+        crate::kdf::Password(&case.hex("password")),
         Salt(&case.hex("salt")),
         iterations,
         &mut out,
@@ -154,18 +154,11 @@ pbkdf2_tests! {
 // The `PbeTest` vectors are the bare RFC 8018 §6.2 scheme - PBKDF2-HMAC-H
 // derives the AES key, AES-CBC with PKCS#7 padding encrypts `msg` under
 // `iv` - not a PKCS#8 `EncryptedPrivateKeyInfo`. The tests compose
-// `pbkdf2` with the crate-private `Cbc` in both directions. For AES-256
+// `pbkdf2` with the padded CBC operations in both directions. For AES-256
 // with HMAC-SHA-256 or HMAC-SHA-512 they also wrap the parameters and
 // ciphertext in DER and check that the public `keys::pbes2::decrypt`
 // parses the envelope, derives the key, decrypts and unpads to `msg`.
 // The plaintext need not be a private key.
-
-fn pkcs7_pad(msg: &[u8]) -> Vec<u8> {
-    let pad = 16 - msg.len() % 16;
-    let mut out = msg.to_vec();
-    out.extend(std::iter::repeat_n(u8::try_from(pad).unwrap(), pad));
-    out
-}
 
 /// One `PbeTest` case: derive an `N`-byte AES key with PBKDF2-HMAC-`D`,
 /// then decrypt `ct` (must unpad to `msg`) and re-encrypt `msg` (must give
@@ -184,7 +177,7 @@ fn pbes2_case<D: Digest, const N: usize>(new: fn(&[u8; N]) -> AesKey, case: &Fie
     let ct = case.hex("ct");
     let mut key = [0u8; N];
     if pbkdf2::<D>(
-        &case.hex("password"),
+        crate::kdf::Password(&case.hex("password")),
         Salt(&case.hex("salt")),
         iterations,
         &mut key,
@@ -193,20 +186,7 @@ fn pbes2_case<D: Digest, const N: usize>(new: fn(&[u8; N]) -> AesKey, case: &Fie
     {
         return Outcome::Rejected;
     }
-    let mut buf = ct.clone();
-    if Cbc::new(new(&key), &iv).decrypt(&mut buf).is_err() {
-        return Outcome::Rejected;
-    }
-    match crate::cipher::pkcs7_unpad(&buf) {
-        None => return Outcome::Rejected,
-        Some(len) if buf[..len] != msg[..] => return Outcome::Wrong("plaintext"),
-        Some(_) => {}
-    }
-    let mut buf = pkcs7_pad(&msg);
-    Cbc::new(new(&key), &iv)
-        .encrypt(&mut buf)
-        .expect("padded to whole blocks");
-    check_eq(&buf, &ct, "ciphertext")
+    padded_case(new(&key), &iv, &msg, &ct)
 }
 
 /// Wraps a case in an `EncryptedPrivateKeyInfo` with the given PBKDF2 PRF
@@ -254,7 +234,7 @@ fn pbes2_pkcs8_check(prf_oid: crate::der::Oid<'_>, case: &Fields) {
     );
     let blob = encode_sequence(&[algid, encode_octet_string(&case.hex("ct"))].concat());
     assert_eq!(
-        pbes2::decrypt(&blob, pbes2::Password(&case.hex("password"))).as_deref(),
+        pbes2::decrypt(&blob, crate::kdf::Password(&case.hex("password"))).as_deref(),
         Ok(&case.hex("msg")[..]),
         "tcId {}: pbes2::decrypt",
         case.tc_id()
@@ -294,21 +274,22 @@ fn cbc_case(cipher: AesKey, _: &Fields, case: &Fields) -> Outcome {
     };
     let msg = case.hex("msg");
     let ct = case.hex("ct");
-    // Decrypt first: a bad length or bad padding must be rejected outright.
-    let mut buf = ct.clone();
-    if buf.is_empty() || Cbc::new(cipher.clone(), &iv).decrypt(&mut buf).is_err() {
+    padded_case(cipher, &iv, &msg, &ct)
+}
+
+fn padded_case(cipher: AesKey, iv: &[u8; 16], msg: &[u8], ct: &[u8]) -> Outcome {
+    let Some(buf) = cbc_decrypt_unpad(
+        cipher.clone(),
+        iv,
+        straumr_base::wipe::Zeroizing::new(ct.to_vec()),
+    ) else {
         return Outcome::Rejected;
+    };
+    if buf.as_slice() != msg {
+        return Outcome::Wrong("decrypted plaintext");
     }
-    match crate::cipher::pkcs7_unpad(&buf) {
-        None => return Outcome::Rejected,
-        Some(len) if buf[..len] != msg[..] => return Outcome::Wrong("decrypted plaintext"),
-        Some(_) => {}
-    }
-    let mut buf = pkcs7_pad(&msg);
-    match Cbc::new(cipher, &iv).encrypt(&mut buf) {
-        Err(_) => Outcome::Wrong("encrypt refused a decryptable input"),
-        Ok(()) => check_eq(&buf, &ct, "ciphertext"),
-    }
+    let sealed = cbc_pad_encrypt(cipher, iv, msg).unwrap();
+    check_eq(&sealed, ct, "ciphertext")
 }
 
 #[test]

@@ -1,6 +1,6 @@
 //! The four extensions about certificate policies: `certificatePolicies`, `policyMappings`,
 //! `policyConstraints` and `inhibitAnyPolicy` (RFC 5280 §§4.2.1.4, 4.2.1.5, 4.2.1.11, 4.2.1.14).
-use super::{Extension, Kind, Processing, certificate_count};
+use super::{CertificateCount, Extension, Kind, Processing};
 use crate::x509::{Error, Fault, ParseLimit, oid};
 use alloc::vec::Vec;
 use straumr_crypto::der::{Oid, OidBuf, Reader, encode_integer, encode_oid, encode_sequence, tag};
@@ -33,9 +33,9 @@ impl From<OidBuf> for PolicyOid {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct PolicyLimits {
-    pub explicit: Option<u32>,
-    pub mapping: Option<u32>,
-    pub any: Option<u32>,
+    pub explicit: Option<CertificateCount>,
+    pub mapping: Option<CertificateCount>,
+    pub any: Option<CertificateCount>,
 }
 
 #[derive(Debug, Default)]
@@ -152,12 +152,12 @@ fn check_mapping(previous: usize, issuer: Oid<'_>, subject: Oid<'_>) -> Result<(
 /// Skip counts for policyConstraints. Omit a counter to leave it unconstrained.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PolicyCounters {
-    pub require_explicit: Option<u32>,
-    pub inhibit_mapping: Option<u32>,
+    pub require_explicit: Option<CertificateCount>,
+    pub inhibit_mapping: Option<CertificateCount>,
 }
 
-/// At least one counter is present. Counts above u32::MAX saturate on
-/// inspection. Use the original extension bytes to preserve larger integers.
+/// At least one counter is present. The separate inhibitAnyPolicy extension
+/// joins these counts only in the policy limits of a whole document.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PolicyConstraints(PolicyCounters);
 impl PolicyConstraints {
@@ -193,13 +193,13 @@ pub fn policy_constraints(counters: PolicyCounters) -> Result<Extension, Error> 
     if let Some(n) = require_explicit {
         body.extend_from_slice(&straumr_crypto::der::encode_unsigned(
             tag::context_primitive::<0>(),
-            &n.to_be_bytes(),
+            &n.0.to_be_bytes(),
         ));
     }
     if let Some(n) = inhibit_mapping {
         body.extend_from_slice(&straumr_crypto::der::encode_unsigned(
             tag::context_primitive::<1>(),
-            &n.to_be_bytes(),
+            &n.0.to_be_bytes(),
         ));
     }
     Ok(Extension {
@@ -211,11 +211,11 @@ pub fn policy_constraints(counters: PolicyCounters) -> Result<Extension, Error> 
 
 /// `inhibitAnyPolicy` (RFC 5280 §4.2.1.14). The value is a bare `SkipCerts`
 /// INTEGER. Always critical (the RFC mandates it).
-pub fn inhibit_any_policy(skip_certs: u32) -> Extension {
+pub fn inhibit_any_policy(skip_certs: CertificateCount) -> Extension {
     Extension {
         oid: OidBuf::from_static(Kind::InhibitAny.oid()),
         critical: Kind::InhibitAny.write_critical(),
-        value: encode_integer(&skip_certs.to_be_bytes()),
+        value: encode_integer(&skip_certs.0.to_be_bytes()),
     }
 }
 
@@ -305,12 +305,12 @@ pub(super) fn parse_policy_constraints(value: &[u8]) -> Result<PolicyConstraints
     const CTX0: u8 = tag::context_primitive::<0>();
     const CTX1: u8 = tag::context_primitive::<1>();
     let require = if seq.peek_tag() == Some(CTX0) {
-        Some(certificate_count(seq.read_tlv(CTX0)?)?)
+        Some(CertificateCount::read(seq.read_tlv(CTX0)?)?)
     } else {
         None
     };
     let inhibit = if seq.peek_tag() == Some(CTX1) {
-        Some(certificate_count(seq.read_tlv(CTX1)?)?)
+        Some(CertificateCount::read(seq.read_tlv(CTX1)?)?)
     } else {
         None
     };
@@ -324,10 +324,10 @@ pub(super) fn parse_policy_constraints(value: &[u8]) -> Result<PolicyConstraints
     .try_into()
 }
 
-pub(super) fn parse_inhibit_any_policy(value: &[u8]) -> Result<u32, Error> {
+pub(super) fn parse_inhibit_any_policy(value: &[u8]) -> Result<CertificateCount, Error> {
     // InhibitAnyPolicy ::= SkipCerts ::= INTEGER (0..MAX).
     let mut r = Reader::new(value);
-    let n = certificate_count(r.read_tlv(tag::INTEGER)?)?;
+    let n = CertificateCount::read(r.read_tlv(tag::INTEGER)?)?;
     r.finish()?;
 
     Ok(n)

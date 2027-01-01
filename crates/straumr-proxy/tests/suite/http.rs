@@ -1,37 +1,22 @@
-//! The connector under a straumr-http client, and PAC scripts over HTTP.
+//! The connector under a straumr-http client.
 #![cfg(feature = "http-connector")]
-#[path = "../http/forwarding.rs"]
-mod forwarding;
-use crate::support;
-/// Whose TLS a failure is about, where there is TLS with the proxy, with the
-/// origin, or one inside the other.
-#[path = "../http/whose_tls.rs"]
-mod whose_tls;
-
-/// The connector judges the client's deadline on the client's clock.
-#[path = "../http/clocks.rs"]
-mod clocks;
-
-#[cfg(all(feature = "pac", not(windows), not(target_os = "macos")))]
-#[path = "../http/pac.rs"]
-mod pac;
-
-use std::sync::{Arc, Mutex, atomic::Ordering::SeqCst};
-use straumr_dial::TlsPolicy;
-use straumr_http::{BlockingClient, Config, Request};
-use straumr_proxy::{
+pub(crate) use crate::support;
+pub(crate) use std::sync::{Arc, Mutex, atomic::Ordering::SeqCst};
+pub(crate) use straumr_dial::TlsPolicy;
+pub(crate) use straumr_http::{BlockingClient, Config, Request};
+pub(crate) use straumr_proxy::{
     ConnectError, HttpConnector, ProxyConfig, ProxyConnector, Resolver, straumr_tls,
 };
-use support::*;
+pub(crate) use support::*;
 
-fn client(c: ProxyConnector) -> BlockingClient {
+pub(crate) fn client(c: ProxyConnector) -> BlockingClient {
     BlockingClient::try_new(Config {
         connector: Arc::new(HttpConnector::new(c)),
         ..Config::default()
     })
     .unwrap()
 }
-fn explicit(proxy: &str) -> Resolver {
+pub(crate) fn explicit(proxy: &str) -> Resolver {
     Resolver::explicit(&ProxyConfig {
         all: proxy.into(),
         ..Default::default()
@@ -39,14 +24,14 @@ fn explicit(proxy: &str) -> Resolver {
     .unwrap()
 }
 /// What the connector says ended it.
-fn own(error: &straumr_http::Error) -> Option<&straumr_proxy::RouteError> {
+pub(crate) fn own(error: &straumr_http::Error) -> Option<&straumr_proxy::RouteError> {
     connection(error)?.route_error()
 }
-fn connection(error: &straumr_http::Error) -> Option<&ConnectError> {
+pub(crate) fn connection(error: &straumr_http::Error) -> Option<&ConnectError> {
     let source = std::error::Error::source(error)?;
     source.downcast_ref::<ConnectError>()
 }
-fn contains(log: &Log, text: &str) -> bool {
+pub(crate) fn contains(log: &Log, text: &str) -> bool {
     let text = text.as_bytes();
     log.lock()
         .unwrap()
@@ -285,7 +270,7 @@ async fn the_tokio_client() {
     assert_eq!(page.text().await.unwrap(), "origin");
 }
 
-fn forward(routes: ProxyConnector) -> BlockingClient {
+pub(crate) fn forward(routes: ProxyConnector) -> BlockingClient {
     BlockingClient::try_new(Config {
         connector: Arc::new(HttpConnector::new(routes).forward_http()),
         ..Config::default()
@@ -756,4 +741,26 @@ fn a_response_has_the_handshake_of_its_origin() {
             assert_eq!(response.text().unwrap(), "origin");
         }
     }
+}
+
+#[cfg(all(feature = "pac", not(windows), not(target_os = "macos")))]
+#[test]
+fn a_script_picks_the_proxy() {
+    use crate::discovery::{ok, script_server};
+    let (https, _, policy) = https_origin();
+    let https = https.address();
+    let (addr, log) = proxy(Rules::default());
+    let body = format!(
+        "function FindProxyForURL(url, host) {{
+                if (url.indexOf('secret') >= 0) return 'PROXY leak:1';
+                return host == 'localhost' ? 'PROXY {addr}' : 'DIRECT';
+            }}"
+    );
+    let (_script, url) = script_server(ok(&body));
+    let resolver = Resolver::pac_url(&url);
+    let c = client(ProxyConnector::new(resolver).with_origin_tls(policy));
+    let url = format!("https://localhost:{}/secret", https.port());
+    let page = c.send(Request::get(&url).unwrap()).unwrap();
+    assert_eq!(page.text().unwrap(), "origin");
+    assert_eq!(log.lock().unwrap().len(), 1);
 }

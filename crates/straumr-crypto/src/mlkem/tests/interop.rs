@@ -47,9 +47,9 @@ fn implicit_rejection_matches_openssl_768() {
 }
 
 /// ML-KEM-768 byte-compat with OpenSSL 3.5 (deterministic keygen with
-/// `d = z = 0³²`). The refactor must produce identical bytes.
+/// `d = z = 0³²`).
 #[test]
-fn openssl_interop_768_unchanged_after_refactor() {
+fn openssl_interop_768() {
     let (dk, ek) = MlKem768DecapsKey::from_seeds(&KeySeeds::import(SeedMaterial {
         d: &[0u8; 32],
         z: &[0u8; 32],

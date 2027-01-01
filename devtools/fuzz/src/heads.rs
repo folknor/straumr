@@ -154,7 +154,14 @@ impl Response {
 /// The response that `wire` is, no more and no less.
 fn read_response(wire: &[u8], limits: &Limits, method: Method) -> Result<Response, HttpRule> {
     let mut slots = slots(wire);
-    match parse_response_head(wire, limits, method, &mut slots).map_err(fault)? {
+    match parse_response_head(
+        wire,
+        limits,
+        straumr_http_core::h1::ResponseContext::origin(method),
+        &mut slots,
+    )
+    .map_err(fault)?
+    {
         Parsed::Complete { head, len } => {
             assert_eq!(len, wire.len(), "a head ends at its empty line");
             Ok(Response::of(&head.view()))
@@ -213,14 +220,14 @@ fn exceeded(start: usize, fields: &[NameValue<'_>], limits: &Limits) -> Vec<(Lim
     let section = fields.iter().map(line_len).sum::<usize>() + 2;
     let longest = fields.iter().map(line_len).max().unwrap_or(0);
     [
-        (LimitKind::StartLine, start, limits.max_start_line()),
-        (LimitKind::HeaderBytes, section, limits.max_header_bytes()),
-        (LimitKind::Headers, fields.len(), limits.max_headers()),
-        (LimitKind::FieldLine, longest, limits.max_field_line()),
+        (LimitKind::StartLine, start, limits.max_start_line().0),
+        (LimitKind::HeaderBytes, section, limits.max_header_bytes().0),
+        (LimitKind::Headers, fields.len(), limits.max_headers().0),
+        (LimitKind::FieldLine, longest, limits.max_field_line().0),
         (
             LimitKind::HeadBytes,
             start + section,
-            limits.max_head_bytes(),
+            limits.max_head_bytes().0,
         ),
     ]
     .into_iter()
@@ -270,7 +277,7 @@ impl Parts<'_> {
         let start = self.start.len() + 2;
         let written =
             |fields: usize| start + self.fields[..fields].iter().map(line_len).sum::<usize>();
-        let most = self.limits.max_head_bytes();
+        let most = self.limits.max_head_bytes().0;
         assert!(asked == 0 || written(asked - 1) <= most, "{asked} fields");
         let faults: Vec<_> = (self.fields.iter())
             .filter_map(|(name, value)| field_fault(name, value).map(as_peer))
@@ -327,11 +334,11 @@ fn built_head(data: &[u8], marks: &mut Marks) {
         Limits::new()
     } else {
         Limits::new()
-            .try_with_max_start_line(16 + line)
-            .and_then(|l| l.try_with_max_header_bytes(2 + head))
-            .and_then(|l| l.try_with_max_headers(count))
-            .and_then(|l| l.try_with_max_field_line(4 + field))
-            .and_then(|l| l.try_with_max_head_bytes(16 + total))
+            .try_with_max_start_line(straumr_http_core::ByteCount(16 + line))
+            .and_then(|l| l.try_with_max_header_bytes(straumr_http_core::ByteCount(2 + head)))
+            .and_then(|l| l.try_with_max_headers(straumr_http_core::FieldCount(count)))
+            .and_then(|l| l.try_with_max_field_line(straumr_http_core::ByteCount(4 + field)))
+            .and_then(|l| l.try_with_max_head_bytes(straumr_http_core::ByteCount(16 + total)))
             .expect("budgets in range")
     };
     let (line, rest) = cut(data, RECORD);
@@ -380,8 +387,13 @@ fn built_head(data: &[u8], marks: &mut Marks) {
     };
     let built = parts.check(
         |fields| {
-            OwnedResponseHead::build(method.clone(), status, fields, &limits)
-                .map(|head| Response::of(&head.view()))
+            OwnedResponseHead::build(
+                straumr_http_core::h1::ResponseContext::origin(method.clone()),
+                status,
+                fields,
+                &limits,
+            )
+            .map(|head| Response::of(&head.view()))
         },
         |wire| read_response(wire, &limits, method.clone()),
         marks,
@@ -602,7 +614,7 @@ impl From<HttpRule> for Refusal {
 
 impl Refusal {
     fn long(room: usize) -> Self {
-        Self::Long(room.min(Limits::ceilings().max_head_bytes()))
+        Self::Long(room.min(Limits::ceilings().max_head_bytes().0))
     }
 }
 
@@ -718,7 +730,11 @@ enum Message {
 impl Call<'_> {
     fn ask(&self, scan: &mut UpgradeHeadScan) -> Result<Option<(Message, usize)>, Refusal> {
         Ok(match &self.answers {
-            Some(method) => match scan.response(self.bytes, self.room, method.clone())? {
+            Some(method) => match scan.response(
+                self.bytes,
+                self.room,
+                straumr_http_core::h1::ResponseContext::origin(method.clone()),
+            )? {
                 Parsed::Complete { head, len } => {
                     Some((Message::Response(Response::of(&head.view())), len))
                 }

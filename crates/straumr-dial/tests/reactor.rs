@@ -64,7 +64,10 @@ fn no_wait_for_a_socket_is_missed() {
             }
         }
     });
-    let never = Cutoff::after(Driver::Blocking.clock(), straumr_base::time::Timeout::Off);
+    let never = Cutoff::after(
+        Driver::Blocking.try_clock().unwrap(),
+        straumr_base::time::Timeout::Off,
+    );
     let chunk = vec![0; 1 << 16];
     for i in 0..ROUNDS {
         block_on(async {

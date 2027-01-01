@@ -1,7 +1,7 @@
 //! The protocols that an endpoint offers or selects from (RFC 7301), and what HTTP/2 wants of TLS
 //! 1.2.
 
-use super::{ConfigError, Http2Baseline};
+use super::Http2Baseline;
 use crate::tls::codec::RawExtension;
 use crate::tls::codec::extension::{AlpnName, alpn_list, alpn_list_len};
 use crate::tls::crypto::SupportedCipherSuite;
@@ -11,10 +11,59 @@ use crate::version::ProtocolVersion;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+/// An empty or overlong protocol name, counted from zero.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InvalidAlpnName {
+    pub index: usize,
+    pub length: usize,
+}
+
+impl core::fmt::Display for InvalidAlpnName {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "ALPN name at index {} has {} bytes, expected 1 through 255",
+            self.index, self.length
+        )
+    }
+}
+impl core::error::Error for InvalidAlpnName
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for InvalidAlpnName {}
+
+/// Why a client cannot encode this list of protocols.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AlpnError {
+    Name(InvalidAlpnName),
+    TooLarge { size: usize, maximum: usize },
+}
+impl core::fmt::Display for AlpnError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Name(e) => e.fmt(f),
+            Self::TooLarge { size, maximum } => {
+                write!(f, "ALPN offer has {size} bytes, maximum {maximum}")
+            }
+        }
+    }
+}
+impl core::error::Error for AlpnError
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for AlpnError {}
+
 /// Whether each of `protocols` can be named in an ALPN extension.
-fn check_names(protocols: &[Vec<u8>]) -> Result<(), ConfigError> {
+fn check_names(protocols: &[Vec<u8>]) -> Result<(), InvalidAlpnName> {
     match protocols.iter().position(|name| !AlpnName::fits(name)) {
-        Some(index) => Err(ConfigError::AlpnName {
+        Some(index) => Err(InvalidAlpnName {
             index,
             length: protocols[index].len(),
         }),
@@ -27,11 +76,11 @@ fn check_names(protocols: &[Vec<u8>]) -> Result<(), ConfigError> {
 /// have 16 bits for their length (RFC 8446 section 4.1.2). A cookie of the server's can be
 /// among them, and the rest, with the longest name and every key share, is far below
 /// 8 KiB.
-fn check_offer(protocols: &[Vec<u8>]) -> Result<(), ConfigError> {
-    check_names(protocols)?;
+fn check_offer(protocols: &[Vec<u8>]) -> Result<(), AlpnError> {
+    check_names(protocols).map_err(AlpnError::Name)?;
     let size = alpn_list_len(protocols.iter().map(Vec::as_slice));
     if size > MAX_ALPN_BYTES {
-        return Err(ConfigError::AlpnOffer {
+        return Err(AlpnError::TooLarge {
             size,
             maximum: MAX_ALPN_BYTES,
         });
@@ -46,7 +95,7 @@ fn check_offer(protocols: &[Vec<u8>]) -> Result<(), ConfigError> {
 pub(crate) struct AlpnList(Arc<[Vec<u8>]>);
 
 impl AlpnList {
-    pub(super) fn new(protocols: Vec<Vec<u8>>) -> Result<Self, ConfigError> {
+    pub(super) fn new(protocols: Vec<Vec<u8>>) -> Result<Self, InvalidAlpnName> {
         check_names(&protocols)?;
         Ok(Self(protocols.into()))
     }
@@ -70,14 +119,20 @@ pub struct AlpnOffer {
 }
 impl AlpnOffer {
     /// Check every name and the total wire length, then encode the offer once.
-    pub fn new(protocols: Vec<Vec<u8>>) -> Result<Self, ConfigError> {
+    pub fn new(protocols: Vec<Vec<u8>>) -> Result<Self, AlpnError> {
         check_offer(&protocols)?;
+        Ok(Self::encode(protocols))
+    }
+    pub(super) fn http1() -> Self {
+        Self::encode(alloc::vec![crate::ALPN_HTTP_11.to_vec()])
+    }
+    fn encode(protocols: Vec<Vec<u8>>) -> Self {
         let encoded = (!protocols.is_empty())
             .then(|| Arc::new(alpn_list(protocols.iter().map(Vec::as_slice))));
-        Ok(Self {
+        Self {
             names: protocols.into(),
             encoded,
-        })
+        }
     }
     pub(crate) fn contains(&self, name: &AlpnName) -> bool {
         self.names.iter().any(|own| own == name.bytes())
@@ -103,16 +158,14 @@ pub(crate) fn requires_http2_baseline(name: &[u8], version: ProtocolVersion) -> 
 pub(crate) fn check_http2_baseline(
     mut groups: impl Iterator<Item = NamedGroup>,
     mut suites: impl Iterator<Item = SupportedCipherSuite>,
-) -> Result<(), ConfigError> {
+) -> Result<(), Http2Baseline> {
     let missing_curve = !groups.any(|g| matches!(g, NamedGroup::Secp256r1 | NamedGroup::Secp384r1));
     let baseline = SupportedCipherSuite::EcdheRsaAes128GcmSha256;
     let missing_suite = !suites.any(|s| s == baseline);
-    Err(ConfigError::Http2Baseline(
-        match (missing_curve, missing_suite) {
-            (true, true) => Http2Baseline::Both,
-            (true, false) => Http2Baseline::Curve,
-            (false, true) => Http2Baseline::Suite,
-            (false, false) => return Ok(()),
-        },
-    ))
+    Err(match (missing_curve, missing_suite) {
+        (true, true) => Http2Baseline::Both,
+        (true, false) => Http2Baseline::Curve,
+        (false, true) => Http2Baseline::Suite,
+        (false, false) => return Ok(()),
+    })
 }

@@ -244,7 +244,7 @@ fn run(corpus: &Corpus, part: usize, parts: usize) {
         let [sk, pk, der, rnd, mu, sig, ctx, msg, seed] =
             fields.map(|i| &corpus.bytes[corpus.blobs[i].clone()]);
         if op == 0 {
-            let key = PrivateKey::from_seed(set, seed.try_into().unwrap());
+            let key = MlDsaPrivateKey::from_seed(set, seed.try_into().unwrap());
             assert!(
                 key.expanded_bytes() == sk && key.public_key().as_bytes() == pk,
                 "{id:?}"
@@ -252,22 +252,25 @@ fn run(corpus: &Corpus, part: usize, parts: usize) {
             continue;
         }
         let signer = match op {
-            1 | 4 => PrivateKey::from_expanded_bytes(set, sk).ok(),
-            3 => sk.try_into().ok().map(|s| PrivateKey::from_seed(set, s)),
+            1 | 4 => MlDsaPrivateKey::from_expanded_bytes(set, sk).ok(),
+            3 => sk
+                .try_into()
+                .ok()
+                .map(|s| MlDsaPrivateKey::from_seed(set, s)),
             2 | 5 => None,
             _ => panic!(),
         };
         let public = if matches!(op, 2 | 5) {
-            let Ok(key) = PublicKey::from_bytes(set, pk) else {
+            let Ok(key) = MlDsaPublicKey::from_bytes(set, pk) else {
                 assert!(
-                    !der.is_empty() && PublicKey::from_spki_der(der).is_err(),
+                    !der.is_empty() && MlDsaPublicKey::from_spki_der(der).is_err(),
                     "{id:?}"
                 );
                 assert_eq!(want, 3, "{id:?}");
                 continue;
             };
             if !der.is_empty() {
-                assert_eq!(PublicKey::from_spki_der(der).unwrap(), key, "{id:?}");
+                assert_eq!(MlDsaPublicKey::from_spki_der(der).unwrap(), key, "{id:?}");
             }
             key
         } else {
@@ -278,7 +281,7 @@ fn run(corpus: &Corpus, part: usize, parts: usize) {
             if !der.is_empty() {
                 assert_eq!(
                     crate::keys::PrivateKeyReadOptions::new()
-                        .read_der_as::<PrivateKey>(der)
+                        .read_der_as::<MlDsaPrivateKey>(der)
                         .unwrap()
                         .public_key(),
                     key.public_key(),
@@ -316,7 +319,7 @@ fn run(corpus: &Corpus, part: usize, parts: usize) {
             );
         }
         let encoded = sig;
-        let Ok(sig) = Signature::from_bytes(set, sig) else {
+        let Ok(sig) = MlDsaSignature::from_bytes(set, sig) else {
             assert!(matches!(want, 1 | 4), "{id:?}");
             continue;
         };

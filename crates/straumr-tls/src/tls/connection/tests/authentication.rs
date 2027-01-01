@@ -899,7 +899,9 @@ fn tls13_tells_a_broken_message_from_a_broken_signature() {
 /// in the issuer. OpenSSL issued these four, and the root is trusted.
 #[test]
 fn ed25519_is_refused_from_either_role() {
-    let der = |pem: &str| straumr_crypto::der::pem_decode(pem, "CERTIFICATE").unwrap();
+    let der = |pem: &str| {
+        straumr_crypto::der::pem_decode(pem, straumr_crypto::der::PemLabel::Certificate).unwrap()
+    };
     let root = der(include_str!(
         "../../../../testdata/ed25519_refusal_root.pem"
     ));

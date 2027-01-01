@@ -1,6 +1,6 @@
 //! PBKDF2 - Password-Based Key Derivation Function 2 (RFC 8018 §5.2).
 
-use super::Salt;
+use super::{Password, Salt};
 use crate::hash::{Digest, PreparedHmac};
 use core::num::NonZeroU32;
 
@@ -47,14 +47,14 @@ impl straumr_base::QuotesNobody for Error {}
 ///
 /// ```
 /// use straumr_crypto::hash::Sha256;
-/// use straumr_crypto::kdf::{Salt, pbkdf2_array};
+/// use straumr_crypto::kdf::{Password,Salt, pbkdf2_array};
 /// use core::num::NonZeroU32;
 ///
 /// let mut key = [0; 32];
-/// pbkdf2_array::<Sha256, 32>(b"password", Salt(b"salt"), NonZeroU32::new(4096).unwrap(), &mut key);
+/// pbkdf2_array::<Sha256, 32>(Password(b"password"), Salt(b"salt"), NonZeroU32::new(4096).unwrap(), &mut key);
 /// ```
 pub fn pbkdf2<D: Digest>(
-    password: &[u8],
+    Password(password): Password<'_>,
     Salt(salt): Salt<'_>,
     iterations: NonZeroU32,
     out: &mut [u8],
@@ -78,7 +78,7 @@ pub fn pbkdf2<D: Digest>(
 /// Derives a fixed-size key into caller-owned storage. The length must
 /// be positive and fit the RFC 8018 block counter at compile time.
 pub fn pbkdf2_array<D: Digest, const N: usize>(
-    password: &[u8],
+    Password(password): Password<'_>,
     Salt(salt): Salt<'_>,
     iterations: NonZeroU32,
     out: &mut [u8; N],
@@ -166,7 +166,7 @@ mod tests {
     fn sha256_c1() {
         let mut out = [0u8; 32];
         pbkdf2::<Sha256>(
-            b"password",
+            Password(b"password"),
             Salt(b"salt"),
             NonZeroU32::new(1).unwrap(),
             &mut out,
@@ -182,7 +182,7 @@ mod tests {
     fn sha256_c2() {
         let mut out = [0u8; 32];
         pbkdf2::<Sha256>(
-            b"password",
+            Password(b"password"),
             Salt(b"salt"),
             NonZeroU32::new(2).unwrap(),
             &mut out,
@@ -198,7 +198,7 @@ mod tests {
     fn sha256_c4096() {
         let mut out = [0u8; 32];
         pbkdf2::<Sha256>(
-            b"password",
+            Password(b"password"),
             Salt(b"salt"),
             NonZeroU32::new(4096).unwrap(),
             &mut out,
@@ -215,7 +215,7 @@ mod tests {
         // 40-byte output spans two SHA-256 digest blocks.
         let mut out = [0u8; 40];
         pbkdf2::<Sha256>(
-            b"passwordPASSWORDpassword",
+            Password(b"passwordPASSWORDpassword"),
             Salt(b"saltSALTsaltSALTsaltSALTsaltSALTsalt"),
             NonZeroU32::new(4096).unwrap(),
             &mut out,
@@ -233,12 +233,17 @@ mod tests {
     #[test]
     fn request_boundary_requires_positive_key_length() {
         assert_eq!(
-            pbkdf2::<Sha256>(b"pw", Salt(b"salt"), NonZeroU32::new(1).unwrap(), &mut []),
+            pbkdf2::<Sha256>(
+                Password(b"pw"),
+                Salt(b"salt"),
+                NonZeroU32::new(1).unwrap(),
+                &mut []
+            ),
             Err(Error::EmptyOutput)
         );
         let mut byte = [0];
         pbkdf2::<Sha256>(
-            b"password",
+            Password(b"password"),
             Salt(b"salt"),
             NonZeroU32::new(1).unwrap(),
             &mut byte,
@@ -252,7 +257,7 @@ mod tests {
         // Output shorter than one digest must match the prefix of a full block.
         let mut full = [0u8; 32];
         pbkdf2::<Sha256>(
-            b"pw",
+            Password(b"pw"),
             Salt(b"salt"),
             NonZeroU32::new(10).unwrap(),
             &mut full,
@@ -260,7 +265,7 @@ mod tests {
         .unwrap();
         let mut short = [0u8; 20];
         pbkdf2::<Sha256>(
-            b"pw",
+            Password(b"pw"),
             Salt(b"salt"),
             NonZeroU32::new(10).unwrap(),
             &mut short,

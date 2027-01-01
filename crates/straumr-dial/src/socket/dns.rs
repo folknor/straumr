@@ -66,7 +66,9 @@ impl DnsPool {
                 });
             })
             .await
-            .map_err(local_lookup(crate::model::SocketOperation::LookupAdmission))?;
+            .map_err(local_lookup(
+                straumr_host::failure::SocketOperation::LookupAdmission,
+            ))?;
         let host = host.to_owned();
         Self::ask(place, observer.clone(), move || {
             straumr_host::dns::lookup(&host, port)
@@ -96,20 +98,15 @@ impl DnsPool {
         };
         let result = crate::offload::run(place, ask, |_| ()).await;
         drop(waiting);
-        result.map_err(local_lookup(crate::model::SocketOperation::LookupWorker))?
+        result.map_err(local_lookup(
+            straumr_host::failure::SocketOperation::LookupWorker,
+        ))?
     }
 }
-fn local_lookup(operation: crate::model::SocketOperation) -> impl FnOnce(io::Error) -> LookupError {
-    move |cause| {
-        LookupError::Local(
-            failure::Step {
-                operation,
-                cause,
-                cleanup: None,
-            }
-            .wrap(),
-        )
-    }
+fn local_lookup(
+    operation: straumr_host::failure::SocketOperation,
+) -> impl FnOnce(io::Error) -> LookupError {
+    move |cause| LookupError::Local(operation.failed(cause))
 }
 
 fn excess() -> ResolutionError {

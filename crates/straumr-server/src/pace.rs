@@ -100,8 +100,19 @@ impl Pace {
 
 /// The pace of a reply, lent to a stream that sends more than there is room for in one call. Only
 /// that sees a block leave in the middle of a call, and with it the time for the next begin.
-#[doc(hidden)]
 pub struct Paced(pub(crate) Pace);
+impl Paced {
+    /// Count bytes sent on the wire and begin the next block when due.
+    pub fn moved(&mut self, bytes: usize, now: Reading) {
+        if self.0.moved(bytes) {
+            self.0.watch(true, now);
+        }
+    }
+    /// The current block deadline, also subject to the driver's hard end.
+    pub fn end(&self) -> Deadline {
+        self.0.end()
+    }
+}
 
 /// When a read of an upload has to end, and which of its two times that is.
 pub(crate) fn first(progress: Deadline, total: Deadline) -> (Deadline, UploadLimit) {

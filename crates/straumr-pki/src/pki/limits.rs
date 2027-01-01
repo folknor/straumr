@@ -1,4 +1,5 @@
 //! What one verification may take, and tell.
+use core::time::Duration;
 
 /// The limits of the peer pool also apply before platform verification, and once more to the
 /// path that a platform has chosen, which can have certificates that the peer did not send.
@@ -53,9 +54,9 @@ impl SignatureBudget {
     }
 }
 
-/// Seconds that an OCSP response without `nextUpdate` counts for, unless its caller says
+/// How long an OCSP response without `nextUpdate` counts for, unless its caller says
 /// otherwise. The public name is
 /// [`DEFAULT_MAX_AGE`](crate::OcspCheckOptions::DEFAULT_MAX_AGE).
-pub(crate) const OCSP_MAX_AGE: u64 = 24 * 60 * 60;
+pub(crate) const OCSP_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
 pub(crate) const MAX_OWN_LINK_CHECKS: usize = 1024;

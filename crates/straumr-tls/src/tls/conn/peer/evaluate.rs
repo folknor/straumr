@@ -11,7 +11,7 @@ use straumr_pki::{ChainRules, Checked, DelegateKey, DelegateLeaf, UncheckedKey};
 pub(crate) struct ServerKey(Source);
 enum Source {
     Builtin(Checked<straumr_pki::ServerPurpose>),
-    #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
+    #[cfg(feature = "system-trust")]
     System(straumr_pki::system::SystemKey),
     /// A verifier of the caller's accepted the leaf that was checked here.
     Opaque(DelegateKey),
@@ -35,7 +35,7 @@ impl<'a> ProofKey<'a> {
     ) -> Option<straumr_crypto::signature::Fitting<&'a AnyPublicKey>> {
         algorithm.with_key(match self {
             Self::Server(ServerKey(Source::Builtin(key))) => key.key(),
-            #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
+            #[cfg(feature = "system-trust")]
             Self::Server(ServerKey(Source::System(key))) => key.key(),
             Self::Server(ServerKey(Source::Opaque(key))) => key.key(),
             Self::Server(ServerKey(Source::Unchecked(key))) => key.key(),
@@ -105,7 +105,7 @@ fn server_verdict(
             }
             Source::Builtin(key)
         }
-        #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
+        #[cfg(feature = "system-trust")]
         ServerAuth::System { machine, names } => {
             let peer = straumr_pki::system::ServerInput {
                 chain,
@@ -149,7 +149,7 @@ fn server_verdict(
 }
 
 /// What the system said, or that it could not be asked.
-#[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
+#[cfg(feature = "system-trust")]
 fn system_answer(error: straumr_pki::system::VerifierError) -> Error {
     match error {
         straumr_pki::system::VerifierError::Refused(refusal) => refusal.into(),

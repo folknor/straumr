@@ -398,8 +398,11 @@ fn what_is_copied_is_the_payload_on_both_sides() {
     check(BodyError::TooLarge);
     #[cfg(feature = "json")]
     check(ContentError::Json {
-        malformed: true,
-        position: JsonPosition { line: 1, column: 2 },
+        problem: crate::ContentProblem::Malformed,
+        position: JsonPosition {
+            line: 1,
+            column: std::num::NonZeroUsize::new(2),
+        },
     });
     check(Cancelled::Forced);
     check(crate::HandoffRefused::Missing);
@@ -626,4 +629,21 @@ fn converting_connection_failure_preserves_the_report() {
     assert_eq!(report.phase, Phase::Handler);
     assert_eq!(report.cause, FailureCause::Application);
     assert!(report.error.get_ref().unwrap().is::<Foreign>());
+}
+
+#[test]
+fn only_the_listener_attributes_the_socket_operation() {
+    use straumr_host::failure::{OptionName, SocketOperation};
+    let operation = SocketOperation::Set(OptionName::Keepalive);
+    let error = operation.failed(io::ErrorKind::PermissionDenied.into());
+    assert_eq!(FailureCause::wire(&error), FailureCause::Transport);
+    let FailureCause::Socket(failure) = FailureCause::socket_setup(&error) else {
+        panic!()
+    };
+    assert_eq!(failure.operation, operation);
+    assert_eq!(failure.kind, error.kind());
+    let reset = operation.failed(io::ErrorKind::ConnectionReset.into());
+    assert_eq!(FailureCause::socket_setup(&reset), FailureCause::Transport);
+    let refused = operation.failed(io::Error::from_raw_os_error(13));
+    assert!(stands(&Halt::Lost(refused)));
 }

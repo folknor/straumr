@@ -8,7 +8,31 @@ use crate::{CertSha256, SpkiSha256};
 use alloc::collections::BTreeSet;
 use alloc::sync::Arc;
 
-use straumr_crypto::keys::AnyPublicKey;
+use straumr_crypto::keys::{AnyPublicKey, PssRestriction};
+
+/// A distrust pin may name all uses of a key. A signature memo must
+/// always distinguish keys with different signing restrictions.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Pin([u8; 32]);
+
+impl Pin {
+    fn encoded(key: &AnyPublicKey) -> Self {
+        Self(straumr_crypto::hash::sha256(&key.to_spki_der()))
+    }
+
+    fn material(key: &AnyPublicKey) -> Self {
+        match key {
+            AnyPublicKey::RsaPss(rsa, _) => Self::encoded(&AnyPublicKey::Rsa(rsa.clone())),
+            _ => Self::encoded(key),
+        }
+    }
+}
+
+impl From<SpkiSha256> for Pin {
+    fn from(hash: SpkiSha256) -> Self {
+        Self(*hash.as_bytes())
+    }
+}
 
 /// Public keys and certificates that must never be accepted, wherever they appear in a chain, such
 /// as a compromised intermediate or a disabled root that is reached through a cross-sign.
@@ -26,7 +50,7 @@ pub struct DistrustList(Arc<Entries>);
 
 #[derive(Clone, Default)]
 struct Entries {
-    spki_sha256: BTreeSet<SpkiSha256>,
+    spki_sha256: BTreeSet<Pin>,
     cert_sha256: BTreeSet<CertSha256>,
 }
 
@@ -47,10 +71,23 @@ impl DistrustList {
     /// verification refuses such a certificate anywhere in the validated
     /// path, and refuses a trust anchor carrying that key. For EC keys,
     /// either the compressed or the uncompressed point encoding of the
-    /// same key matches an entry made with either encoding. Other key
-    /// types match the exact SPKI bytes, including algorithm restrictions.
+    /// same key matches an entry made with either encoding. A pin on a
+    /// plain RSA or unrestricted PSS key also covers every PSS restriction
+    /// on that key. A restricted PSS hash alone identifies only its exact
+    /// encoding. Use [`add_key`](Self::add_key) for a compromised key.
     pub fn add_spki_sha256(&mut self, spki_sha256: SpkiSha256) {
-        Arc::make_mut(&mut self.0).spki_sha256.insert(spki_sha256);
+        Arc::make_mut(&mut self.0)
+            .spki_sha256
+            .insert(spki_sha256.into());
+    }
+
+    /// Distrust this key under every supported encoding and restriction.
+    /// For example, pass [`Certificate::decoded_key`] even when the
+    /// certificate restricts the key to one PSS parameter set.
+    pub fn add_key(&mut self, key: &AnyPublicKey) {
+        Arc::make_mut(&mut self.0)
+            .spki_sha256
+            .insert(Pin::material(key));
     }
 
     /// Distrusts the one certificate whose DER encoding has this SHA-256
@@ -59,7 +96,7 @@ impl DistrustList {
     /// is a root: a chain that leads only to that root fails, while one that
     /// also reaches another, still-trusted anchor - a re-issued root with
     /// the same key, a cross-sign - keeps verifying through that one. Prefer
-    /// [`add_spki_sha256`](Self::add_spki_sha256) when the key
+    /// [`add_key`](Self::add_key) when the key
     /// itself is compromised: it also catches re-issued certificates.
     pub fn add_cert_sha256(&mut self, cert_sha256: CertSha256) {
         Arc::make_mut(&mut self.0).cert_sha256.insert(cert_sha256);
@@ -109,17 +146,21 @@ impl DistrustList {
             cert_sha256,
         } = &*self.0;
         let key_listed = !spki_sha256.is_empty()
-            && match key.key() {
-                AnyPublicKey::Ecdsa(ec) => {
-                    key.matches_pin(spki_sha256)
-                        || spki_sha256.contains(&SpkiSha256::compressed(ec))
-                }
-                // Listed as they were encoded, the restrictions of a PSS key included.
-                AnyPublicKey::Rsa(_)
-                | AnyPublicKey::RsaPss(..)
-                | AnyPublicKey::X25519(_)
-                | AnyPublicKey::MlDsa(_) => spki_sha256.contains(&spki.fingerprint()),
-            };
+            && (spki_sha256.contains(&spki.fingerprint().into())
+                || match key.key() {
+                    AnyPublicKey::Ecdsa(ec) => {
+                        spki_sha256.contains(&Pin(*key.digest().as_bytes()))
+                            || spki_sha256.contains(&SpkiSha256::compressed(ec).into())
+                    }
+                    AnyPublicKey::Rsa(rsa) | AnyPublicKey::RsaPss(rsa, _) => {
+                        spki_sha256.contains(&Pin::material(key.key()))
+                            || spki_sha256.contains(&Pin::encoded(&AnyPublicKey::RsaPss(
+                                rsa.clone(),
+                                PssRestriction::Unrestricted,
+                            )))
+                    }
+                    AnyPublicKey::X25519(_) | AnyPublicKey::MlDsa(_) => false,
+                });
         if key_listed || cert_sha256.contains(fingerprint) {
             return Err(CertificateReason::Distrusted);
         }
@@ -130,6 +171,44 @@ impl DistrustList {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rsa_distrust_spans_restrictions_but_signature_memos_do_not() {
+        use straumr_crypto::hash::HashId;
+        let rsa = crate::test_util::rsa_test_key_a().public_key().clone();
+        let forms = [
+            AnyPublicKey::Rsa(rsa.clone()),
+            AnyPublicKey::RsaPss(rsa.clone(), PssRestriction::Unrestricted),
+            AnyPublicKey::RsaPss(rsa.clone(), PssRestriction::for_hash(HashId::Sha256)),
+            AnyPublicKey::RsaPss(rsa, PssRestriction::for_hash(HashId::Sha384)),
+        ];
+        let fingerprint = CertSha256::of_der(&[]);
+        for (i, source) in forms.iter().enumerate() {
+            let mut raw = DistrustList::new();
+            raw.add_spki_sha256(
+                crate::x509::SpkiRef::from_der(&source.to_spki_der())
+                    .unwrap()
+                    .fingerprint(),
+            );
+            let mut keys = DistrustList::new();
+            keys.add_key(source);
+            let memo = IssuerKey::new(source.clone());
+            for (j, other) in forms.iter().enumerate() {
+                let key = IssuerKey::new(other.clone());
+                let der = other.to_spki_der();
+                let spki = crate::x509::SpkiRef::from_der(&der).unwrap();
+                assert_eq!(memo.digest() == key.digest(), i == j);
+                assert_eq!(
+                    raw.check_parts(&fingerprint, spki, &key).is_err(),
+                    i < 2 || i == j
+                );
+                assert_eq!(
+                    keys.check_parts(&fingerprint, spki, &key),
+                    Err(CertificateReason::Distrusted)
+                );
+            }
+        }
+    }
 
     #[test]
     fn malformed_certificate_cannot_answer_distrust() {

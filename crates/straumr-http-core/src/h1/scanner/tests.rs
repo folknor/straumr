@@ -178,7 +178,9 @@ fn test_field_line_spans_and_error_precedence() {
 fn test_line_budget_decides_before_the_line_end_and_grammar() {
     // The LF is there, one byte past the budget: the budget decides,
     // before the bare LF does.
-    let limits = Limits::new().try_with_max_field_line(6).unwrap();
+    let limits = Limits::new()
+        .try_with_max_field_line(crate::ByteCount(6))
+        .unwrap();
     for (line, error) in [
         (&b"A: 1\r\n"[..], None),
         (b"A: 12\r\n", Some(limits.over_field_line().into())),
@@ -340,9 +342,16 @@ fn test_a_response_head_is_held_to_the_budget_of_the_whole() {
     let wire = b"HTTP/1.1 200 OK\r\nX: 1\r\n\r\n";
     let mut slots = [crate::FieldSpan::default(); 1];
     for (max, fits) in [(wire.len(), true), (wire.len() - 1, false)] {
-        let limits = Limits::new().try_with_max_head_bytes(max).unwrap();
+        let limits = Limits::new()
+            .try_with_max_head_bytes(crate::ByteCount(max))
+            .unwrap();
         let over = (!fits).then(|| limits.over_head().into());
-        let read = crate::h1::parse_response_head(wire, &limits, crate::Method::GET, &mut slots);
+        let read = crate::h1::parse_response_head(
+            wire,
+            &limits,
+            crate::h1::ResponseContext::origin(crate::Method::GET),
+            &mut slots,
+        );
         assert_eq!(read.err(), over.map(crate::h1::ParseError::Peer));
         let mut conn = crate::h1::ClientConn::with_limits(limits);
         let get = crate::h1::Request::get("/").header("host", "a");
@@ -361,11 +370,13 @@ fn test_upgrade_scanner_reads_a_complete_head_for_each_method() {
     let mut state = UpgradeHeadScan::default();
     for _ in 0..2 {
         assert_eq!(
-            state.response(wire, 99, Method::GET).unwrap_err(),
+            state
+                .response(wire, 99, crate::h1::ResponseContext::origin(Method::GET))
+                .unwrap_err(),
             HttpRule::InvalidContentLength
         );
         assert!(matches!(
-            state.response(wire, 99, Method::CONNECT),
+            state.response(wire, 99, crate::h1::ResponseContext::origin(Method::CONNECT)),
             Ok(crate::h1::Parsed::Complete { len, .. }) if len == wire.len()
         ));
     }
@@ -551,7 +562,13 @@ fn test_upgrade_scanner_refuses_an_empty_line_before_a_response_only() {
     for first in [0, 1, 2, 9, request.len()] {
         let mut state = UpgradeHeadScan::default();
         for end in [first, request.len()] {
-            let error = state.response(&request[..end], 99, Method::GET).err();
+            let error = state
+                .response(
+                    &request[..end],
+                    99,
+                    crate::h1::ResponseContext::origin(Method::GET),
+                )
+                .err();
             assert_eq!(error, (end > 1).then_some(HttpRule::InvalidStartLine));
             assert_eq!(
                 matches!(
@@ -566,14 +583,20 @@ fn test_upgrade_scanner_refuses_an_empty_line_before_a_response_only() {
     let mut state = UpgradeHeadScan::default();
     for (bytes, max) in [(&b"\r"[..], 1), (b"\r\n", 99)] {
         assert_eq!(
-            state.response(bytes, max, Method::GET).unwrap_err(),
+            state
+                .response(bytes, max, crate::h1::ResponseContext::origin(Method::GET))
+                .unwrap_err(),
             Limits::head_left(1).over_head().into()
         );
     }
     // The whole head has a budget, and it decides before a bare CR does.
     assert_eq!(
         UpgradeHeadScan::default()
-            .response(b"HTTP/1.1 101 X\r\nX: abc\rZ", 24, Method::GET)
+            .response(
+                b"HTTP/1.1 101 X\r\nX: abc\rZ",
+                24,
+                crate::h1::ResponseContext::origin(Method::GET)
+            )
             .unwrap_err(),
         Limits::head_left(24).over_head().into()
     );
@@ -587,9 +610,9 @@ fn test_empty_lines_count_against_both_budgets() {
     const GET: &str = "GET / HTTP/1.1\r\nHost: a\r\n\r\n";
     let limits = |start, whole| {
         Limits::new()
-            .try_with_max_start_line(start)
+            .try_with_max_start_line(crate::ByteCount(start))
             .unwrap()
-            .try_with_max_head_bytes(whole)
+            .try_with_max_head_bytes(crate::ByteCount(whole))
             .unwrap()
     };
     let lines = "\r\n".repeat(12);
@@ -670,7 +693,9 @@ fn test_empty_lines_count_against_both_budgets() {
 
 #[test]
 fn test_scanner_enforces_limits_at_boundaries() {
-    let limits = Limits::new().try_with_max_start_line(16).unwrap();
+    let limits = Limits::new()
+        .try_with_max_start_line(crate::ByteCount(16))
+        .unwrap();
     // "GET / HTTP/1.1\r\n" is exactly 16 bytes.
     let mut s = HeadScanner::new();
     assert!(
@@ -691,7 +716,9 @@ fn test_scanner_enforces_limits_at_boundaries() {
         Some(limits.over_start_line().into())
     );
 
-    let limits = Limits::new().try_with_max_headers(1).unwrap();
+    let limits = Limits::new()
+        .try_with_max_headers(crate::FieldCount(1))
+        .unwrap();
     let mut s = HeadScanner::new();
     assert_eq!(
         s.advance(
@@ -704,7 +731,9 @@ fn test_scanner_enforces_limits_at_boundaries() {
     );
 
     // "A: 1\r\n" is 6 bytes; with 8 the final CRLF still fits.
-    let limits = Limits::new().try_with_max_header_bytes(8).unwrap();
+    let limits = Limits::new()
+        .try_with_max_header_bytes(crate::ByteCount(8))
+        .unwrap();
     let mut s = HeadScanner::new();
     assert!(
         s.advance(b"GET / HTTP/1.1\r\nA: 1\r\n\r\n", &limits, HeadKind::Head)

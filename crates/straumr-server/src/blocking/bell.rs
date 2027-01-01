@@ -34,19 +34,19 @@ impl Bell {
     pub(crate) fn new() -> io::Result<Self> {
         use rustix::event::{EventfdFlags, eventfd};
         let counter = eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)
-            .map_err(|error| WakeError::wrap("open eventfd", error.into()))?;
+            .map_err(|error| WakeError::wrap(WakeOperation::EventFd, error.into()))?;
         Ok(Self(counter, AtomicBool::new(false)))
     }
 
     #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
     pub(crate) fn new() -> io::Result<Self> {
         let (read, write) =
-            UnixStream::pair().map_err(|e| WakeError::wrap("open Unix wake sockets", e))?;
+            UnixStream::pair().map_err(|e| WakeError::wrap(WakeOperation::UnixPair, e))?;
         read.set_nonblocking(true)
-            .map_err(|e| WakeError::wrap("configure Unix wake reader", e))?;
+            .map_err(|e| WakeError::wrap(WakeOperation::UnixReader, e))?;
         write
             .set_nonblocking(true)
-            .map_err(|e| WakeError::wrap("configure Unix wake writer", e))?;
+            .map_err(|e| WakeError::wrap(WakeOperation::UnixWriter, e))?;
         Ok(Self(read, AtomicBool::new(false), write))
     }
 
@@ -59,7 +59,7 @@ impl Bell {
             {
                 error
             } else {
-                WakeError::wrap("create TCP wake sockets on loopback", error)
+                WakeError::wrap(WakeOperation::TcpPair, error)
             }
         })?;
         Ok(Self(read, AtomicBool::new(false), write))
@@ -216,28 +216,51 @@ fn a_bell_is_rung_until_it_is_drained() {
     waker.wake();
 }
 
+/// Which operation failed while opening a wake descriptor.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum WakeOperation {
+    EventFd,
+    UnixPair,
+    UnixReader,
+    UnixWriter,
+    TcpPair,
+    TcpBind,
+}
+impl WakeOperation {
+    fn description(self) -> &'static str {
+        match self {
+            Self::EventFd => "open eventfd",
+            Self::UnixPair => "open Unix wake sockets",
+            Self::UnixReader => "configure Unix wake reader",
+            Self::UnixWriter => "configure Unix wake writer",
+            Self::TcpPair => "create TCP wake sockets on loopback",
+            Self::TcpBind => "bind TCP wake sockets on IPv4 and IPv6 loopback",
+        }
+    }
+}
 /// Failure to open the poller's wake mechanism. The final system error
 /// is the source. If both loopback families failed, the first is retained too.
 pub struct WakeError {
-    operation: &'static str,
+    operation: WakeOperation,
     pub(crate) error: io::Error,
     ipv4: Option<io::Error>,
 }
 impl std::fmt::Debug for WakeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct(self.operation)
+        f.debug_struct(self.operation.description())
             .field("source", &straumr_base::Shown::new(&self.error))
             .finish()
     }
 }
 impl WakeError {
-    pub fn operation(&self) -> &'static str {
+    pub fn operation(&self) -> WakeOperation {
         self.operation
     }
     pub fn ipv4_error(&self) -> Option<&io::Error> {
         self.ipv4.as_ref()
     }
-    pub(crate) fn wrap(operation: &'static str, error: io::Error) -> io::Error {
+    pub(crate) fn wrap(operation: WakeOperation, error: io::Error) -> io::Error {
         io::Error::new(
             error.kind(),
             Self {
@@ -250,7 +273,11 @@ impl WakeError {
 }
 impl std::fmt::Display for WakeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "could not {} for the server poller", self.operation)
+        write!(
+            f,
+            "could not {} for the server poller",
+            self.operation.description()
+        )
     }
 }
 impl std::error::Error for WakeError
@@ -272,7 +299,7 @@ fn wake_listener<T>(mut bind: impl FnMut(std::net::SocketAddr) -> io::Result<T>)
             io::Error::new(
                 error.kind(),
                 WakeError {
-                    operation: "bind TCP wake sockets on IPv4 and IPv6 loopback",
+                    operation: WakeOperation::TcpBind,
                     error,
                     ipv4: Some(ipv4),
                 },

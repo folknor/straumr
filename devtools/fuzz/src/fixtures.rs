@@ -202,7 +202,9 @@ pub static CERTIFICATES: LazyLock<Certificates> = LazyLock::new(|| {
     let leaf = server(sct_list(&parse_sct_list(&framed(&framed(&vouched))).unwrap()).unwrap());
 
     let limits = [
-        basic_constraints(straumr_pki::x509::DeclaredRole::Ca { path_len: Some(1) }),
+        basic_constraints(straumr_pki::x509::DeclaredRole::Ca {
+            path_len: Some(straumr_pki::x509::CertificateCount(1)),
+        }),
         key_usage(signs).unwrap(),
         name_constraints(straumr_pki::x509::ConstraintSet {
             permitted: &[
@@ -223,11 +225,11 @@ pub static CERTIFICATES: LazyLock<Certificates> = LazyLock::new(|| {
         }])
         .unwrap(),
         policy_constraints(straumr_pki::x509::extension::PolicyCounters {
-            require_explicit: Some(0),
-            inhibit_mapping: Some(2),
+            require_explicit: Some(straumr_pki::x509::CertificateCount(0)),
+            inhibit_mapping: Some(straumr_pki::x509::CertificateCount(2)),
         })
         .unwrap(),
-        inhibit_any_policy(1),
+        inhibit_any_policy(straumr_pki::x509::CertificateCount(1)),
     ];
     let authority = issue(&name("Fuzz authority"), &keys.leaf, 3, &limits);
 
@@ -418,8 +420,12 @@ pub fn staples() -> [(&'static str, Vec<u8>); 4] {
 /// The envelope that OpenSSL wrote, and what OpenSSL reads out of it.
 pub fn openssl_envelope() -> (Vec<u8>, Vec<u8>) {
     (
-        pem_decode(OPENSSL_ENVELOPE, "ENCRYPTED PRIVATE KEY").unwrap(),
-        pem_decode(OPENSSL_PLAIN, "PRIVATE KEY").unwrap(),
+        pem_decode(
+            OPENSSL_ENVELOPE,
+            straumr_crypto::der::PemLabel::EncryptedPrivateKey,
+        )
+        .unwrap(),
+        pem_decode(OPENSSL_PLAIN, straumr_crypto::der::PemLabel::PrivateKey).unwrap(),
     )
 }
 

@@ -16,7 +16,7 @@ fn key_generation_rejects_a_stuck_rng_at_draw_limit() {
     struct StuckRng(usize);
 
     impl RngCore for StuckRng {
-        fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), RngError> {
+        fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), crate::rng::RngError> {
             self.0 += 1;
             assert!(self.0 <= crate::rng::sample::DRAW_LIMIT);
             dest.fill(0);
@@ -29,14 +29,14 @@ fn key_generation_rejects_a_stuck_rng_at_draw_limit() {
     let mut rng = StuckRng::default();
     assert_eq!(
         EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).err(),
-        Some(RngError::RetryLimitExceeded)
+        Some(DrawError::Exhausted)
     );
     assert_eq!(rng.0, crate::rng::sample::DRAW_LIMIT);
 
     let mut rng = StuckRng::default();
     assert_eq!(
         EcdhPrivateKey::<P521>::try_generate(&mut rng).err(),
-        Some(RngError::RetryLimitExceeded)
+        Some(DrawError::Exhausted)
     );
     assert_eq!(rng.0, crate::rng::sample::DRAW_LIMIT);
 }
@@ -55,7 +55,15 @@ fn rfc6979_p256_sample() {
         sig.s_bytes(),
         from_hex_vec("f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8")
     );
-    sk.public_key().verify::<Sha256>(b"sample", &sig).unwrap();
+    let pk = sk.public_key();
+    pk.verify::<Sha256>(b"sample", &sig).unwrap();
+    let digest = crate::ec::Prehash::<Sha256>::digest(b"sample");
+    assert_eq!(sig, sk.sign_prehash(&digest).unwrap());
+    pk.verify_prehash(&digest, &sig).unwrap();
+    assert!(
+        pk.verify_prehash(&crate::ec::Prehash::<Sha256>::digest(b"other"), &sig)
+            .is_err()
+    );
 }
 
 // Prehash signing matches the message-hashing path (and thus the RFC 6979
@@ -86,16 +94,6 @@ fn sign_prehash_matches_message_signing() {
                 .is_err()
         );
     }
-    // RFC 6979 A.2.5 exact vector via the prehash entry point.
-    let d = from_hex_vec("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721");
-    let sk = EcdsaPrivateKey::from_bytes(CurveId::P256, &d).unwrap();
-    let sig = sk
-        .sign_prehash::<Sha256>(&crate::ec::Prehash::<Sha256>::digest(b"sample"))
-        .unwrap();
-    assert_eq!(
-        sig.r_bytes(),
-        from_hex_vec("efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716")
-    );
 }
 
 // RFC 6979 A.2.6 - P-384, SHA-384, message "sample".
@@ -534,12 +532,12 @@ x2dqVh/sT12MnE=\n\
     assert_eq!(plain.curve(), CurveId::P256);
     assert_eq!(plain.public_key().to_sec1(), expected);
 
-    let enc = crate::keys::PrivateKeyReadOptions::encrypted(b"swordfish")
+    let enc = crate::keys::PrivateKeyReadOptions::encrypted(crate::kdf::Password(b"swordfish"))
         .read_pem_as::<EcdsaPrivateKey>(ENC)
         .unwrap();
     assert_eq!(enc.public_key().to_sec1(), expected);
     assert!(
-        crate::keys::PrivateKeyReadOptions::encrypted(b"bad")
+        crate::keys::PrivateKeyReadOptions::encrypted(crate::kdf::Password(b"bad"))
             .read_pem_as::<EcdsaPrivateKey>(ENC)
             .is_err()
     );
@@ -558,29 +556,30 @@ fn ec_encrypted_pkcs8_roundtrip() {
     .unwrap();
     // PEM round-trip.
     let pem = sk
-        .to_pkcs8_pem_encrypted(b"swordfish", &params, &mut rng)
+        .to_pkcs8_pem_encrypted(crate::kdf::Password(b"swordfish"), &params, &mut rng)
         .unwrap();
     assert!(pem.starts_with("-----BEGIN ENCRYPTED PRIVATE KEY-----"));
-    let parsed = crate::keys::PrivateKeyReadOptions::encrypted(b"swordfish")
+    let parsed = crate::keys::PrivateKeyReadOptions::encrypted(crate::kdf::Password(b"swordfish"))
         .read_pem_as::<EcdsaPrivateKey>(&pem)
         .unwrap();
     assert_eq!(parsed.public_key().to_sec1(), sk.public_key().to_sec1());
     // Wrong password is rejected.
     assert!(
-        crate::keys::PrivateKeyReadOptions::encrypted(b"wrong")
+        crate::keys::PrivateKeyReadOptions::encrypted(crate::kdf::Password(b"wrong"))
             .read_pem_as::<EcdsaPrivateKey>(&pem)
             .is_err()
     );
     // DER round-trip.
     let der = sk
-        .to_pkcs8_der_encrypted(b"swordfish", &params, &mut rng)
+        .to_pkcs8_der_encrypted(crate::kdf::Password(b"swordfish"), &params, &mut rng)
         .unwrap();
-    let parsed_der = crate::keys::PrivateKeyReadOptions::encrypted(b"swordfish")
-        .read_der_as::<EcdsaPrivateKey>(&der)
-        .unwrap();
+    let parsed_der =
+        crate::keys::PrivateKeyReadOptions::encrypted(crate::kdf::Password(b"swordfish"))
+            .read_der_as::<EcdsaPrivateKey>(&der)
+            .unwrap();
     assert_eq!(parsed_der.public_key().to_sec1(), sk.public_key().to_sec1());
     assert_eq!(
-        crate::keys::PrivateKeyReadOptions::encrypted(b"wrong")
+        crate::keys::PrivateKeyReadOptions::encrypted(crate::kdf::Password(b"wrong"))
             .read_der_as::<EcdsaPrivateKey>(&der)
             .err(),
         Some(crate::keys::PrivateKeyError::Decryption(
@@ -890,11 +889,11 @@ fn private_key_encodings_are_pinned() {
     assert_eq!(*sk.to_pkcs8_der(), from_hex_vec(&p8_521));
     // The PEM bodies are the same bytes.
     assert_eq!(
-        crate::der::pem_decode(&sk.to_sec1_pem(), "EC PRIVATE KEY").unwrap(),
+        crate::der::pem_decode(&sk.to_sec1_pem(), crate::der::PemLabel::EcPrivateKey).unwrap(),
         from_hex_vec(&sec1_521)
     );
     assert_eq!(
-        crate::der::pem_decode(&sk.to_pkcs8_pem(), "PRIVATE KEY").unwrap(),
+        crate::der::pem_decode(&sk.to_pkcs8_pem(), crate::der::PemLabel::PrivateKey).unwrap(),
         from_hex_vec(&p8_521)
     );
 }

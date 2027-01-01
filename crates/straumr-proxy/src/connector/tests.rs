@@ -7,6 +7,22 @@ use crate::{
 };
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "tokio")]
+#[test]
+fn a_missing_runtime_is_reported_before_lookup() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let heard = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&heard);
+    let connector = ProxyConnector::new(Resolver::direct()).on_failure(move |_, error| {
+        assert!(matches!(error.error(), ConnectFailure::Clock(_)));
+        assert_eq!(error.error().step(), None);
+        count.fetch_add(1, SeqCst);
+    });
+    let target = Target::parse("http://o.example/").unwrap();
+    assert!(futures_lite::future::block_on(connector.connect_tokio(&target)).is_err());
+    assert_eq!(heard.load(SeqCst), 1);
+}
+
 #[test]
 fn a_clock_that_blocking_code_cannot_use_is_told_to_the_observer() {
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
@@ -50,17 +66,17 @@ fn a_network_change_begins_the_memory_of_proxies_anew() {
     let proxy = Proxy::parse("p.test").unwrap();
     let resolver = Resolver::direct();
     let connector = ProxyConnector::new(resolver.clone()).with_network(Arc::new(SystemNetwork));
-    let reader = connector.reader(connector.timeout.budget(), &[Route::Direct]);
-    let before = connector.memory.down();
+    let reader = connector.reader(connector.config.timeout.budget(), &[Route::Direct]);
+    let before = connector.config.memory.down();
     assert!(before.failed(&proxy, reader));
-    assert!(connector.clone().memory.down().holds(&proxy));
+    assert!(connector.clone().config.memory.down().holds(&proxy));
     resolver.network_changed();
-    let after = connector.memory.down();
+    let after = connector.config.memory.down();
     assert!(before.holds(&proxy) && !after.holds(&proxy));
     assert!(after.failed(&proxy, reader));
     before.answered(&proxy);
     assert!(!before.holds(&proxy) && after.holds(&proxy));
-    assert!(connector.memory.down().holds(&proxy));
+    assert!(connector.config.memory.down().holds(&proxy));
 }
 
 /// The second proxy is dialled after the change and belongs to the same search.
@@ -83,10 +99,10 @@ fn a_search_keeps_its_memory_across_a_network_change() {
     let proxies = ["10.0.0.1", "10.0.0.2"].map(|p| Proxy::parse(p).unwrap());
     let resolver = Resolver::routes(proxies.iter().cloned().map(Route::Proxy).collect());
     let connector = ProxyConnector::new(resolver.clone()).with_network(Arc::new(Changes(resolver)));
-    let before = connector.memory.down();
+    let before = connector.config.memory.down();
     let target = Target::parse("http://o.example/").unwrap();
     assert!(future::block_on(connector.connect(&target)).is_err());
-    let after = connector.memory.down();
+    let after = connector.config.memory.down();
     for proxy in &proxies {
         assert!(before.holds(proxy) && !after.holds(proxy));
     }
@@ -118,8 +134,9 @@ fn check_and_dial_agree_on_which_refusals_count() {
     ];
     let target = Target::parse("http://o.example/").unwrap();
     let c = ProxyConnector::new_with_clock(Resolver::routes(routes.clone()), clock.handle());
-    let reader = c.reader(c.timeout.budget(), &routes);
-    c.memory
+    let reader = c.reader(c.config.timeout.budget(), &routes);
+    c.config
+        .memory
         .down()
         .opened(&target, &winner, [(&first, ())].into_iter(), reader);
     let http = crate::HttpConnector::new(c.clone()).forward_http();
@@ -294,7 +311,7 @@ fn socks4_without_an_ipv4_destination_leaves_the_configured_direct_route() {
             failed.error,
             Error::Handshake(H::Unsupported(crate::Incompatibility::Ipv6ThroughSocks4))
         ));
-        assert!(!connector.memory.down().holds(&proxy));
+        assert!(!connector.config.memory.down().holds(&proxy));
     }
 }
 
@@ -351,7 +368,7 @@ fn a_proxy_with_an_untried_address_stays_up() {
         let routes = vec![Route::Proxy(proxy.clone()), Route::Direct];
         let mut c = ProxyConnector::new(Resolver::routes(routes))
             .with_timeout(straumr_base::time::Timeout::After(Duration::from_secs(10)));
-        c.clock = Some(Arc::new(Jump {
+        Arc::make_mut(&mut c.config).clock = Some(Arc::new(Jump {
             start: straumr_base::time::TimeSource::new(crate::testing::monotonic_now()),
             reads: Mutex::default(),
             at,
@@ -366,8 +383,21 @@ fn a_proxy_with_an_untried_address_stays_up() {
         // The next route would have been tried if there was time for it.
         let retried = |e: ConnectError| e.route().is_none() && e.others().len() == 1;
         let untried = opened.err().is_some_and(retried) && tried == 0;
-        assert!(!untried || !c.memory.down().holds(&proxy), "{at}");
+        assert!(!untried || !c.config.memory.down().holds(&proxy), "{at}");
         untried
     });
     assert!(untried, "the time never ended between the two addresses");
+}
+
+#[test]
+fn builders_detach_the_settings_but_keep_the_login_memory() {
+    let original = ProxyConnector::new(Resolver::direct());
+    let other = original.clone();
+    assert!(std::sync::Arc::ptr_eq(&original.config, &other.config));
+    let changed = other.with_timeout(straumr_base::time::Timeout::Off);
+    assert_ne!(original.settings().timeout, changed.settings().timeout);
+    assert!(std::sync::Arc::ptr_eq(
+        &original.config.memory,
+        &changed.config.memory
+    ));
 }

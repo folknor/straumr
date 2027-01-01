@@ -441,16 +441,16 @@ fn frames(mut bytes: &[u8]) -> (Vec<Frame>, bool) {
     let mut at = 0;
     while let Some((header, n)) = FrameHeader::decode(bytes).expect("legal frames") {
         straumr_fuzz_engine::turn();
-        let end = n + usize::try_from(header.payload_len).unwrap();
+        let end = n + usize::try_from(header.payload_len()).unwrap();
         let Some(payload) = bytes.get(n..end) else {
             break;
         };
         let mut payload = payload.to_vec();
-        if let Some(key) = header.mask {
+        if let Some(key) = header.mask() {
             apply_mask(&mut payload, key, 0);
         }
         at += end;
-        all.push((header.opcode, payload, at));
+        all.push((header.opcode(), payload, at));
         bytes = &bytes[end..];
     }
     (all, !bytes.is_empty())
@@ -1187,7 +1187,7 @@ fn run(data: &[u8], marks: &mut Marks, dialled: bool) {
     let plan = Plan::read(&mut input, dialled);
     let mut faults = Faults::read(&mut input);
     let parts = Parts::read(&mut input);
-    let clock = Virtual::new(dialled);
+    let clock = Virtual::new(dialled, straumr_fuzz_engine::turn);
     let time = Arc::<Virtual>::clone(&clock);
     let line = faults.line(true, &parts, time);
     let _story = Story(&line);

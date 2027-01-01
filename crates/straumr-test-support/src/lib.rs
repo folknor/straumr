@@ -90,18 +90,15 @@ use std::process::Command;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// All proxy selectors, plus the CGI switch. Checked against the route slots.
-pub const PROXY_VARIABLES: &[&str] = &[
-    "HTTP_PROXY",
-    "HTTPS_PROXY",
-    "ALL_PROXY",
-    "NO_PROXY",
-    "REQUEST_METHOD",
-];
-
-pub fn proxy_child(test: &str, case: &str, values: &[(&str, &str)]) -> Command {
+/// Clear both common spellings before supplying the values of the case.
+pub fn child_with_environment<'a>(
+    test: &str,
+    case: &str,
+    clear: impl IntoIterator<Item = &'a str>,
+    values: &[(&str, &str)],
+) -> Command {
     let mut cmd = child::command(test, case);
-    for name in PROXY_VARIABLES {
+    for name in clear {
         cmd.env_remove(name).env_remove(name.to_ascii_lowercase());
     }
     cmd.envs(values.iter().copied());

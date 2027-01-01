@@ -73,7 +73,7 @@ fn stop_before_the_final_clock_accepts_nobody() {
     server.config.transport.clocks.monotonic =
         Some(HandClock::at(Instant::now() + Duration::from_secs(3600)));
     server.admission.drain_timeout = straumr_base::time::Timeout::After(Duration::ZERO);
-    assert_eq!(server.serve().unwrap().survivors, 0);
+    assert_eq!(server.serve().unwrap().survivors(), 0);
     assert_eq!(stop.stats().connections().open, 0);
     assert_eq!(stop.stats().rejected(), 0);
 }
@@ -158,7 +158,11 @@ fn takeover_waits_over_tls_accumulate_until_all_is_taken() {
             let client = Connection::client(&client).unwrap();
             straumr_tls::TlsStream::new(peer, client).unwrap()
         });
-        let unopened = Unopened::register(inbound, false, clock.handle());
+        let unopened = Unopened::register(
+            inbound,
+            crate::blocking::listener::Registration::Claimed,
+            clock.handle(),
+        );
         let life = crate::life::Life::attached(&cfg.transport, clock.time(), unopened.slot());
         let link = Link::open(unopened, crate::Admission::default(), life, cfg);
         let (link, _) = link.map_err(Failed::into_error).unwrap();
@@ -484,7 +488,11 @@ fn admitted() -> (Arc<Slot>, Heard, straumr_test_support::Peer) {
     let inbound = Inbound::Plain(endpoint::Endpoint::Tcp(Arc::new(socket)));
     let (tx, events) = std::sync::mpsc::sync_channel(4);
     let sink = crate::EventSink::new(tx);
-    let mut slot = Slot::register(&inbound, false, crate::clock::system());
+    let mut slot = Slot::register(
+        &inbound,
+        crate::blocking::listener::Registration::Claimed,
+        crate::clock::system(),
+    );
     slot.whose = crate::streaming::Whose {
         events: sink.weak(),
         ..slot.whose.clone()

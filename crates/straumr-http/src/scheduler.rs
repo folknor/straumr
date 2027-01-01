@@ -712,7 +712,7 @@ impl Idle {
             .wire
             .get_or_insert_with(|| Deadline::after(now, timeout));
         if self.needs_timer(unused) {
-            self.excess = Some(Deadline::after(now, crate::limits::EXCESS_TIME));
+            self.excess = Some(Deadline::after(now, crate::tuning::pool::EXCESS_TIME));
         }
         self.excess
             .map_or(end, |other| end.earlier(other).expect("one session clock"))

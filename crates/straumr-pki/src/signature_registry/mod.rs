@@ -87,10 +87,7 @@ impl SignaturePolicy {
     /// follows to reject a namesake of the wrong key type. For PSS-only
     /// keys require explicit parameters as evidence of the platform's
     /// choice, even for unrestricted keys and fixed SHAKE identifiers.
-    #[cfg(all(
-        feature = "system-trust",
-        any(windows, target_os = "macos", test, feature = "test-support")
-    ))]
+    #[cfg(feature = "system-trust")]
     pub(crate) fn check_verified_link(
         &self,
         key: &AnyPublicKey,
@@ -139,7 +136,7 @@ impl SignaturePolicy {
 
     #[doc(hidden)]
     pub fn check(&self, usage: Use, pair: Fitting<&AnyPublicKey>) -> Result<(), SignatureRefusal> {
-        let id = AlgorithmId::fitted(pair);
+        let id = AlgorithmId::fitted(pair).ok_or(SignatureRefusal::UnsupportedAlgorithm)?;
         // Chain permissions deliberately allow every key-compatible MGF1
         // digest and salt. Proofs require the exact named profile.
         if !self.contains(usage, id) || (usage == Use::Proof && pair.algorithm() != id.algorithm())
@@ -506,7 +503,14 @@ mod tests {
     fn a_pss_key_with_other_parameters_signs_certificates_only() {
         use straumr_crypto::keys::PssRestriction;
         use straumr_crypto::rsa::PssParams;
-        let params = PssParams::new(HashId::Sha256, HashId::Sha256, 48).minimum();
+        let params = PssParams::new(
+            straumr_crypto::rsa::PssDigests {
+                message: HashId::Sha256,
+                mask: HashId::Sha256,
+            },
+            48,
+        )
+        .minimum();
         let demanding = AnyPublicKey::RsaPss(rsa_key_of(2048), PssRestriction::Restricted(params));
         let (policy, algo) = (SignaturePolicy::modern(), AlgorithmId::PssPssSha256);
         assert!(policy.permits_name(Use::Chain, algo, &demanding));
@@ -520,7 +524,16 @@ mod tests {
         let sha256 = SignaturePolicy::empty().permit(AlgorithmId::PssPssSha256);
         let shake = SignaturePolicy::empty().permit(AlgorithmId::PssShake128);
         let with = |restriction| AnyPublicKey::RsaPss(rsa_key_of(2048), restriction);
-        let minimum = |n| PssParams::new(HashId::Sha256, HashId::Sha256, n).minimum();
+        let minimum = |n| {
+            PssParams::new(
+                straumr_crypto::rsa::PssDigests {
+                    message: HashId::Sha256,
+                    mask: HashId::Sha256,
+                },
+                n,
+            )
+            .minimum()
+        };
         let long_salt = minimum(222);
         let too_long = minimum(223);
         for (key, by_sha256, by_shake) in [
@@ -769,7 +782,7 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{id}: {e:?}"));
             let alg = cert.signature_algorithm();
             let algo = resolve(&subject, &alg)
-                .map(crate::signature_registry::AlgorithmId::certificate)
+                .map(|pair| crate::signature_registry::AlgorithmId::certificate(pair).unwrap())
                 .unwrap_or_else(|_| panic!("{id}: signature algorithm not in registry"));
             assert_eq!(algo, *id);
             // Every OID but `id-RSASSA-PSS` (whose digest lives in the

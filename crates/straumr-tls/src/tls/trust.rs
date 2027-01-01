@@ -56,7 +56,7 @@ type Check = Arc<dyn CertificateVerifier>;
 pub(crate) enum ServerAuth {
     Builtin(RootTrust),
     /// The verifier of this machine, which also says what path it chose.
-    #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
+    #[cfg(feature = "system-trust")]
     System {
         machine: Arc<straumr_pki::system::Machine>,
         names: NameCheck,
@@ -75,7 +75,7 @@ impl ServerAuth {
     pub(crate) fn blocks(&self) -> bool {
         match self {
             Self::Builtin(trust) => trust.anchored.blocks(),
-            #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
+            #[cfg(feature = "system-trust")]
             Self::System { machine, .. } => machine.blocks(),
             Self::Opaque { verifier, .. } => verifier.blocks(),
             Self::Sole(sole) => sole.verifier.blocks(),
@@ -91,7 +91,7 @@ impl ServerAuth {
     pub(crate) fn names(&self) -> Option<NameCheck> {
         match self {
             Self::Builtin(trust) => Some(trust.names),
-            #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
+            #[cfg(feature = "system-trust")]
             Self::System { names, .. } => Some(*names),
             Self::Opaque { names, .. } => Some(*names),
             Self::Sole(_) | Self::Unchecked => None,
@@ -147,8 +147,11 @@ impl Anchored {
         self.verifier.as_ref().is_some_and(|v| v.blocks())
     }
     /// For the check of a chain that was received.
-    pub(crate) fn under<'a>(&'a self, rules: &'a ChainRules) -> straumr_pki::Trust<'a> {
-        straumr_pki::Trust::new(&self.roots, &self.distrust, &self.crls, rules)
+    pub(crate) fn under<'a>(
+        &'a self,
+        rules: &'a ChainRules,
+    ) -> straumr_pki::CertificatePolicyRef<'a> {
+        straumr_pki::CertificatePolicyRef::new(&self.roots, &self.distrust, &self.crls, rules)
     }
     /// The same to give away.
     pub(crate) fn policy(&self, rules: &ChainRules) -> CertificatePolicy {
@@ -410,10 +413,9 @@ impl Trust {
     #[cfg(feature = "system-trust")]
     pub fn system(trust: &straumr_pki::SystemTrust) -> Self {
         match trust.verifier() {
-            #[cfg(any(windows, target_os = "macos"))]
             straumr_pki::system::SystemVerifier::Platform(machine) => Self::machine(machine),
             #[cfg(not(any(windows, target_os = "macos")))]
-            straumr_pki::system::SystemVerifier::Installed(roots) => Self::installed(roots),
+            straumr_pki::system::SystemVerifier::Installed { roots, .. } => Self::installed(roots),
         }
     }
     /// Authenticate servers with the roots selected by the enabled features.
@@ -468,7 +470,7 @@ impl Trust {
         })
     }
 
-    #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
+    #[cfg(feature = "system-trust")]
     pub(crate) fn machine(machine: Arc<straumr_pki::system::Machine>) -> Self {
         Self::of(ServerAuth::System {
             machine,
@@ -509,7 +511,7 @@ impl Trust {
     pub fn dangerously_accept_invalid_hostnames(mut self) -> Self {
         match Arc::make_mut(&mut self.0) {
             ServerAuth::Builtin(trust) => trust.names = NameCheck::Exempt,
-            #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
+            #[cfg(feature = "system-trust")]
             ServerAuth::System { names, .. } => *names = NameCheck::Exempt,
             ServerAuth::Opaque { names, .. } => *names = NameCheck::Exempt,
             // A wrong name passes already. To a sole verifier it stays the only check there is.
@@ -533,7 +535,7 @@ impl core::fmt::Debug for Trust {
         let mut out = f.debug_struct("Trust");
         let source = match auth {
             ServerAuth::Builtin(_) => "roots",
-            #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
+            #[cfg(feature = "system-trust")]
             ServerAuth::System { .. } => "platform",
             ServerAuth::Opaque { .. } => "platform",
             ServerAuth::Sole(_) => "verifier",

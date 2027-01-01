@@ -26,12 +26,11 @@
 //!             write_timeout: straumr_base::time::Timeout::After(Duration::from_secs(300)),
 //!             ..Default::default()
 //!         },
-//!         cancel_on_disconnect: true,
 //!         body_timeout: straumr_base::time::Timeout::After(Duration::from_secs(120)),
 //!         collection_limit: BodyLimit(1024),
 //!         ..Config::default()
 //!     };
-//!     Server::bind("127.0.0.1:8080", config)?.serve_with_context(move |head, _| {
+//!     Server::bind("127.0.0.1:8080", config)?.serve_with_context(Monitoring::Disconnect(Disconnect::default()), move |head, _| {
 //!         match head.content_length() {
 //!             None => return Decision::Respond(Response::new(straumr_server::FinalStatus::LENGTH_REQUIRED)),
 //!             Some(n) if n > 1024 => return Decision::Respond(Response::new(straumr_server::FinalStatus::CONTENT_TOO_LARGE)),
@@ -119,7 +118,7 @@ pub(crate) mod park;
 mod reply;
 mod rest;
 pub(crate) mod source;
-pub use bell::WakeError;
+pub use bell::{WakeError, WakeOperation};
 pub use context::{Context, Wait};
 use listener::Slot;
 pub use reply::{ReplyReceiver, ReplySender, reply_channel};
@@ -189,6 +188,54 @@ impl WriteLimit {
     }
 }
 
+pub use crate::pace::Paced;
+use straumr_base::time::Remaining;
+
+/// A relative cap and, when driven by a server, the absolute end on its clock.
+/// Both apply. Forward this value intact through wrappers.
+#[derive(Clone, Copy)]
+pub struct Bounds<'a> {
+    left: Remaining,
+    driver: Option<(&'a Arc<dyn Clock>, Deadline)>,
+}
+impl From<Remaining> for Bounds<'_> {
+    fn from(left: Remaining) -> Self {
+        Self { left, driver: None }
+    }
+}
+impl<'a> Bounds<'a> {
+    pub(crate) fn new(clock: &'a Arc<dyn Clock>, end: Deadline, left: Remaining) -> Self {
+        Self {
+            left,
+            driver: Some((clock, end)),
+        }
+    }
+    pub fn left(self) -> Remaining {
+        self.left
+    }
+    pub fn driver(self) -> Option<(&'a Arc<dyn Clock>, Deadline)> {
+        self.driver
+    }
+    /// Shorten a wait without losing the absolute end or changing clocks.
+    pub fn capped(self, cap: Remaining) -> Self {
+        Self {
+            left: self.left.min(cap),
+            ..self
+        }
+    }
+}
+
+/// How the driver may divide a write. A wrapper must report the inner policy.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WritePolicy {
+    /// The driver may shorten the wait to check its clock. A timeout takes no bytes.
+    Sliced,
+    /// A short wait could break the stream, for instance in the middle of a record.
+    Whole,
+    /// Like Whole, but reply writes use Stream::write_paced to count wire bytes.
+    Paced,
+}
+
 /// A stream whose operations can be bounded in time. [`Socket`] makes one of a
 /// TCP or Unix socket.
 ///
@@ -207,22 +254,18 @@ impl WriteLimit {
 /// A time of [`straumr_base::time::Remaining::Unlimited`] is no limit.
 pub trait Stream {
     /// Wait for input for as long as `wait`, a day at most. What has to be
-    /// sent before there is any, by TLS for one, has until `left`.
+    /// sent before there is any, by TLS for one, has the full bounds.
     fn read_within(
         &mut self,
         buf: &mut [u8],
         wait: Duration,
-        left: straumr_base::time::Remaining,
+        bounds: Bounds<'_>,
     ) -> io::Result<usize>;
-    fn write_within(
-        &mut self,
-        data: &[u8],
-        left: straumr_base::time::Remaining,
-    ) -> io::Result<usize>;
-    fn flush_within(&mut self, left: straumr_base::time::Remaining) -> io::Result<()>;
+    fn write_within(&mut self, data: &[u8], bounds: Bounds<'_>) -> io::Result<usize>;
+    fn flush_within(&mut self, bounds: Bounds<'_>) -> io::Result<()>;
     /// Half-close the write side. Called once, so this one waits for all of
-    /// `left` if it has to. Reads must remain usable for lingering close.
-    fn finish_writing(&mut self, left: straumr_base::time::Remaining) -> io::Result<()>;
+    /// its budget if it has to. Reads must remain usable for lingering close.
+    fn finish_writing(&mut self, bounds: Bounds<'_>) -> io::Result<()>;
     /// What the TLS handshake of this stream has settled, which `web::serve_connection` gives to the
     /// handlers. A stream that wraps a `tls::Stream` passes on what that says. `None` if there was
     /// none, or if nothing is known of it.
@@ -230,32 +273,20 @@ pub trait Stream {
     fn tls(&self) -> Option<&Arc<crate::tls::Info>> {
         None
     }
-    /// When the next operation has to end, by this clock of the driver's. A stream of this
-    /// crate that asks a clock goes on by that one, or an operation could wait for one that
-    /// stands still while the driver's runs out.
-    #[doc(hidden)]
-    fn end_at(&mut self, _clock: &Arc<dyn Clock>, _end: Deadline) {}
-    /// Whether the driver may give a write less time than there is, to look at a clock that
-    /// cannot wake it. A stream that is broken after a write that ran out of time says no.
-    #[doc(hidden)]
-    fn steps(&self) -> bool {
-        false
-    }
-    /// Whether all that was written and flushed has left for the peer, by what this stream can
-    /// tell. One that knows of nothing more than its flush leaves it at that.
-    #[doc(hidden)]
-    fn has_left(&self) -> bool {
-        true
-    }
-    /// Whether [`write_paced`](Self::write_paced) is there for the driver.
-    #[doc(hidden)]
-    fn paces(&self) -> bool {
-        false
-    }
-    /// A write that lasts for longer than one block has the time of each block for that, and
-    /// counts what has moved. [`end_at`](Self::end_at) says when it has to end in any case.
-    #[doc(hidden)]
-    fn write_paced(&mut self, _data: &[u8], _pace: &mut crate::pace::Paced) -> io::Result<usize> {
+    /// Checked for each write, since a stream may become queued.
+    fn write_policy(&self) -> WritePolicy;
+    /// Whether all flushed bytes have left for the peer. Forward this through wrappers.
+    /// Return true if the flush is all the stream knows about delivery.
+    fn has_left(&self) -> bool;
+    /// Required for WritePolicy::Paced. Keep to the earlier of the block deadline
+    /// and the driver end. Count wire bytes with Paced::moved even on a partial write.
+    /// A wrapper forwards both the bounds and the loan. The default fails the write.
+    fn write_paced(
+        &mut self,
+        _data: &[u8],
+        _bounds: Bounds<'_>,
+        _pace: &mut Paced,
+    ) -> io::Result<usize> {
         Err(io::ErrorKind::Unsupported.into())
     }
 }
@@ -279,15 +310,7 @@ pub struct Config {
     pub collection_limit: BodyLimit,
     /// Time to collect an admitted body, including interim output.
     pub body_timeout: straumr_base::time::Timeout,
-    /// Treat EOF after successful collection as cancellation. Requires
-    /// [Server::serve_with_context] and a single exchange per connection.
-    pub cancel_on_disconnect: bool,
-    /// How long a waiting handler leaves its client alone after something has come from it that is
-    /// not its end, or while TLS has something for it that finds no room. An end that comes in this time is found late by as much.
-    /// It is also how often the handler looks for that end if the system gives it nothing to
-    /// wait for the client with, for want of descriptors. Apart from these it sleeps until there
-    /// is something, whatever this says. Without monitoring it does nothing.
-    pub disconnect_poll_interval: crate::NonZeroDuration,
+    pub retries: HostRetries,
 }
 
 impl Default for Config {
@@ -302,10 +325,7 @@ impl Default for Config {
             ),
             collection_limit: crate::tuning::DEFAULT_COLLECTION,
             body_timeout: straumr_base::time::Timeout::After(crate::tuning::DEFAULT_BODY_TIMEOUT),
-            cancel_on_disconnect: false,
-            disconnect_poll_interval: const {
-                crate::NonZeroDuration::new(crate::tuning::DEFAULT_DISCONNECT_POLL).unwrap()
-            },
+            retries: HostRetries::default(),
         }
     }
 }
@@ -324,31 +344,62 @@ pub enum Decision<F = fn(Result<Vec<u8>, BodyError>) -> Response> {
     ReadBody(F),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Mode {
-    ContextListener,
-    SimpleListener,
-    Standalone,
+/// Server-wide pauses of a blocking listener. Per-listener accept failures
+/// use Admission::accept_retry on every runtime.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HostRetries {
+    /// After a failed poll of the listening sockets.
+    pub listener_poll_retry: crate::NonZeroDuration,
+    /// After a worker could not be reserved.
+    pub worker_retry: crate::NonZeroDuration,
+}
+impl Default for HostRetries {
+    fn default() -> Self {
+        let pause =
+            const { crate::NonZeroDuration::new(crate::tuning::DEFAULT_ACCEPT_RETRY).unwrap() };
+        Self {
+            listener_poll_retry: pause,
+            worker_retry: pause,
+        }
+    }
+}
+
+/// How a context handler watches for a client leaving.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Monitoring {
+    #[default]
+    Off,
+    /// Treat EOF after successful collection as cancellation. Requires a single exchange.
+    Disconnect(Disconnect),
+}
+/// A waiting handler normally sleeps until the socket wakes it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Disconnect {
+    /// Time between probes after extra input, while TLS output is blocked,
+    /// or when there is no wake descriptor. Detection can be this late.
+    pub poll_interval: crate::NonZeroDuration,
+}
+impl Default for Disconnect {
+    fn default() -> Self {
+        Self {
+            poll_interval: const {
+                crate::NonZeroDuration::new(crate::tuning::DEFAULT_DISCONNECT_POLL).unwrap()
+            },
+        }
+    }
 }
 
 impl Config {
-    /// Check the settings shared by both listener entry points. Monitoring
-    /// also requires [Server::serve_with_context], which receives cancellation.
     /// A zero timeout is an immediate deadline, including for writes and
     /// collection. A request without a body needs no collection time.
     pub fn validate(&self) -> Result<(), InvalidSetting> {
-        self.validate_for(Mode::ContextListener)
+        self.transport.clocks.check_blocking()
     }
-
-    // Listener admission and persistence precede handler compatibility.
-    // A caller-owned stream has no admission policy or context handler.
-    pub(crate) fn validate_for(&self, mode: Mode) -> Result<(), InvalidSetting> {
-        self.transport.clocks.check_blocking()?;
-        if mode != Mode::Standalone && self.cancel_on_disconnect && self.exchange.keep_alive {
+    /// Check the arguments for Server::serve_with_context before binding.
+    pub fn validate_context(&self, monitoring: Monitoring) -> Result<(), InvalidSetting> {
+        self.validate()?;
+        if matches!(monitoring, Monitoring::Disconnect(_)) && self.exchange.keep_alive {
             return Err(InvalidSetting::CancelWithKeepAlive);
-        }
-        if mode != Mode::ContextListener && self.cancel_on_disconnect {
-            return Err(InvalidSetting::CancelWithoutContext);
         }
         Ok(())
     }
@@ -407,7 +458,7 @@ where
         reports: None,
     };
     config
-        .validate_for(Mode::Standalone)
+        .validate()
         .map_err(|error| Failed::from(error).ended(Phase::Setup))?;
     let start = config.transport.clocks.now();
     let driver = Driver::standalone(config, start, whose);
@@ -441,6 +492,7 @@ impl<S: Stream> Final<S> for Response {
 }
 
 pub(crate) struct Driver {
+    monitoring: Monitoring,
     config: Config,
     pub(crate) io: Conn,
 }
@@ -505,10 +557,9 @@ where
     }
     fn dispatch(&mut self, head: RequestHead<'_>) -> Result<Self::Request, Failed> {
         let ctx = Context::new(self.driver, (self.transport)(self.stream), false);
-        let decision = if let Some(response) = expectation_refusal(
-            &head,
-            self.driver.config.exchange.route_unknown_expectations,
-        ) {
+        let decision = if let Some(response) =
+            expectation_refusal(&head, self.driver.config.exchange.unknown_expectations)
+        {
             Decision::Respond(response)
         } else {
             (self.handler)(&head, &ctx)
@@ -535,6 +586,7 @@ fn ready<T>(future: impl Future<Output = T>) -> T {
 impl Driver {
     fn standalone(config: Config, start: straumr_base::time::Reading, whose: Whose) -> Self {
         Self {
+            monitoring: Monitoring::Off,
             io: Conn::standalone(config.transport.clone(), start, whose, config.stop.clone()),
             config,
         }
@@ -546,6 +598,7 @@ impl Driver {
         slot: &std::sync::Arc<Slot>,
     ) -> Self {
         Self {
+            monitoring: Monitoring::Off,
             io: Conn::attached(config.transport.clone(), start, slot),
             config,
         }

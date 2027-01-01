@@ -24,7 +24,7 @@ pub use crate::tuning::DEFAULT_TCP_KEEPALIVE;
 pub use drain::DrainBudget;
 #[cfg(feature = "tcp")]
 pub use keepalive::{Idle, Keepalive};
-pub use options::{Applied, OptionName, SetupError, Stage, no_linger, set_option};
+pub use options::{Applied, no_linger, set_option};
 pub use timed::{HandoffError, NotRestored, Prepared, Socket, TimedSocket};
 #[cfg(feature = "tcp")]
 pub use user_timeout::{Unacknowledged, UserTimeout};

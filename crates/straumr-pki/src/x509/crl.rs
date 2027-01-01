@@ -74,7 +74,7 @@ byte_enum! {
         AaCompromise = 10,
     }
 
-    fn from_u8
+    fn from_u8, fn code
 }
 
 impl RevocationReason {
@@ -93,8 +93,7 @@ impl RevocationReason {
     }
 
     pub(super) fn to_der(self) -> Vec<u8> {
-        use straumr_crypto::der::{SmallCode, encode_enumerated};
-        encode_enumerated(SmallCode::new(self as u8).expect("one-octet revocation reason"))
+        straumr_crypto::der::encode_enumerated(self.code())
     }
 }
 
@@ -380,7 +379,7 @@ impl<'a> Frame<'a> {
                 reason: entry.reason,
             });
         }
-        let extensions = Extensions::read_last_field(ExtensionsField::Crl, seq, 0)?;
+        let extensions = Extensions::read_last_field::<0>(ExtensionsField::Crl, seq)?;
         has_extensions |= !extensions.is_empty();
         // RFC 5280 §5.1.2.1: with extensions the version MUST be there. To a reader that
         // goes by the version there are none in this list, and a critical one is no matter.
@@ -640,8 +639,8 @@ impl CrlInspection {
     }
 
     /// [`verify_signature_with`](Self::verify_signature_with) for what `policy` permits. A
-    /// signature or a key that it does not permit is [`Error::DisallowedAlgorithm`] or
-    /// [`Error::DisallowedKey`], and is not checked. This is about the signature alone: whether
+    /// signature or a key that it does not permit is [`crate::x509::Unverified::DisallowedAlgorithm`] or
+    /// [`crate::x509::Unverified::DisallowedKey`], and is not checked. This is about the signature alone: whether
     /// the list is current and its issuer may sign one is for the caller, or for a
     /// [`CrlStore`](crate::CrlStore) in a verification.
     pub fn verify_signature_with_policy(

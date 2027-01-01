@@ -1,10 +1,11 @@
 //! Run a single test with process-wide settings. A second exact filter
 //! identifies the invocation without relying on inherited environment.
-use crate::{joined, look_until, patience, until};
+mod running;
+use crate::patience;
+pub use running::{Captured, Running, exchange};
 use std::{
     io::{Read, Write},
-    process::{Command, Output, Stdio},
-    thread,
+    process::{Command, Output},
     time::Duration,
 };
 
@@ -69,8 +70,13 @@ pub fn select(cmd: &mut Command, test: &str, case: &str) {
 fn drain(
     mut pipe: impl Read,
     token: &str,
-    step: Option<&std::sync::mpsc::SyncSender<()>>,
-) -> (Vec<u8>, [bool; 2]) {
+    signals: Option<(
+        &std::sync::mpsc::SyncSender<()>,
+        &std::sync::mpsc::SyncSender<()>,
+    )>,
+    max: Option<usize>,
+    overflow: &std::sync::atomic::AtomicBool,
+) -> std::io::Result<(Vec<u8>, [bool; 2])> {
     let records = [format!("start {token}"), format!("done {token}")];
     let mut seen = [false; 2];
     let mut line = Vec::new();
@@ -79,34 +85,44 @@ fn drain(
     loop {
         let n = match pipe.read(&mut buf) {
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            read => read.unwrap(),
+            read => read?,
         };
         if n == 0 {
             break;
         }
-        for &b in &buf[..n] {
-            if b == b'\n' {
-                for (record, found) in records.iter().zip(&mut seen) {
-                    *found |= line == record.as_bytes();
+        if max.is_some_and(|max| n > max - tail.len()) {
+            overflow.store(true, std::sync::atomic::Ordering::Relaxed);
+            return Err(running::too_much());
+        }
+        if !token.is_empty() {
+            for &b in &buf[..n] {
+                if b == b'\n' {
+                    for (record, found) in records.iter().zip(&mut seen) {
+                        *found |= line == record.as_bytes();
+                    }
+                    if let Some((step, begin)) = signals {
+                        if line == b"@step" {
+                            let _result = step.try_send(());
+                        }
+                        if line == records[0].as_bytes() {
+                            let _result = begin.try_send(());
+                        }
+                    }
+                    line.clear();
+                } else if line.len() <= records[0].len() {
+                    line.push(b);
                 }
-                if !token.is_empty()
-                    && line == b"@step"
-                    && let Some(step) = step
-                {
-                    let _result = step.try_send(());
-                }
-                line.clear();
-            } else if line.len() <= records[0].len() {
-                line.push(b);
             }
         }
         tail.extend_from_slice(&buf[..n]);
-        if tail.len() > CAP * 2 {
+        if max.is_none() && tail.len() > CAP * 2 {
             tail.drain(..tail.len() - CAP);
         }
     }
-    tail.drain(..tail.len().saturating_sub(CAP));
-    (tail, seen)
+    if max.is_none() {
+        tail.drain(..tail.len().saturating_sub(CAP));
+    }
+    Ok((tail, seen))
 }
 
 /// Keep process-wide state separate even when a harness gains other tests.
@@ -244,54 +260,9 @@ fn supervise(
     protocol: Option<Ends>,
     steps: &[&dyn Fn()],
 ) -> PeerOutput {
-    let mut child = cmd
-        .stdin(if steps.is_empty() {
-            Stdio::null()
-        } else {
-            Stdio::piped()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap_or_else(|error| panic!("launch {test}: {error}"));
-    let out = child.stdout.take().unwrap();
-    let err = child.stderr.take().unwrap();
     let token = protocol.map_or_else(String::new, |_| marker(test, case));
-    let (ready, requests) = std::sync::mpsc::sync_channel(1);
-    let stdout = thread::spawn(move || drain(out, &token, Some(&ready)));
-    let stderr = thread::spawn(move || drain(err, "", None).0);
-    let mut changes = steps.iter();
-    let waited = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        look_until(until(limit), || {
-            if requests.try_recv().is_ok() {
-                changes.next().expect("unexpected fixture change")();
-                child.stdin.as_mut().unwrap().write_all(b"done\n").unwrap();
-            }
-            child.try_wait().transpose()
-        })
-    }));
-    let status = match waited {
-        Ok(status) => status,
-        Err(panic) => {
-            let _result = child.kill();
-            let _result = child.wait();
-            std::panic::resume_unwind(panic);
-        }
-    };
-    if !matches!(status, Some(Ok(_))) {
-        let _result = child.kill();
-        child.wait().unwrap();
-    }
-    let (stdout, seen) = joined("child stdout", patience(), stdout);
-    let stderr = joined("child stderr", patience(), stderr);
-    let status = status
-        .unwrap_or_else(|| panic!("{test} timed out after {limit:?}"))
-        .unwrap();
-    let result = PeerOutput::new(status, stdout, stderr);
-    assert!(
-        changes.as_slice().is_empty(),
-        "{test}: missed fixture change"
-    );
+    let (result, seen) = running::supervise(cmd, token, limit, steps)
+        .unwrap_or_else(|error| panic!("{test} ({limit:?}): {error}"));
     if let Some(ends) = protocol
         && seen != [true, ends == Ends::Completes]
     {
@@ -312,6 +283,13 @@ mod tests {
             assert!(enter(NAME, &id));
             match id.as_str() {
                 "early" => return,
+                "excess" => {
+                    std::io::stdout().write_all(&[b'x'; 4096]).unwrap();
+                    std::io::stdout().flush().unwrap();
+                    loop {
+                        std::thread::park();
+                    }
+                }
                 "steps" => {
                     step();
                     step();
@@ -350,6 +328,12 @@ mod tests {
             assert!(!message.contains("private"));
         }
         assert!(!checked(&mut command(NAME, "early"), 1024).is_empty());
+        let excess = exchange(&mut command(NAME, "excess"), &[], 1024, patience()).unwrap_err();
+        assert!(excess.to_string().contains("exceeded"));
+        let absent = Captured::test("absent", "missing", vec![], 8192, patience())
+            .err()
+            .unwrap();
+        assert!(absent.to_string().contains("did not announce"));
         let calls = std::cell::Cell::new(0);
         let count = || calls.set(calls.get() + 1);
         run_steps(

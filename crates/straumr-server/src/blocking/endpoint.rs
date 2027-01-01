@@ -89,7 +89,7 @@ fn unsent(socket: &impl rustix::fd::AsFd) -> Option<std::ffi::c_int> {
 fn linger(socket: &socket2::SockRef<'_>, time: Option<Duration>) -> io::Result<()> {
     #[expect(clippy::disallowed_methods, reason = "a refusal is dealt with here")]
     let set = socket.set_linger(time);
-    straumr_host::socket::set_option(straumr_host::socket::OptionName::Linger, set).map(drop)
+    straumr_host::socket::set_option(straumr_host::failure::OptionName::Linger, set).map(drop)
 }
 
 /// A connected socket for [`serve_connection`](super::serve_connection), here
@@ -124,32 +124,33 @@ impl<S: straumr_host::socket::Socket> Stream for Socket<S> {
         &mut self,
         buf: &mut [u8],
         wait: Duration,
-        _: straumr_base::time::Remaining,
+        _: crate::blocking::Bounds<'_>,
     ) -> io::Result<usize> {
         read(self.get_ref(), buf, wait)
     }
     fn write_within(
         &mut self,
         data: &[u8],
-        left: straumr_base::time::Remaining,
+        left: crate::blocking::Bounds<'_>,
     ) -> io::Result<usize> {
+        let left = left.left();
         write(
             self.get_ref(),
             data,
             left.capped(straumr_base::time::MAX_WAIT),
         )
     }
-    fn flush_within(&mut self, _: straumr_base::time::Remaining) -> io::Result<()> {
+    fn flush_within(&mut self, _: crate::blocking::Bounds<'_>) -> io::Result<()> {
         Ok(())
     }
-    fn finish_writing(&mut self, _: straumr_base::time::Remaining) -> io::Result<()> {
+    fn finish_writing(&mut self, _: crate::blocking::Bounds<'_>) -> io::Result<()> {
         crate::goodbye::WriteEnd::send(|| self.0.end_writing())
     }
     fn has_left(&self) -> bool {
         has_left(self.get_ref())
     }
-    fn steps(&self) -> bool {
-        true
+    fn write_policy(&self) -> super::WritePolicy {
+        super::WritePolicy::Sliced
     }
 }
 
@@ -164,27 +165,33 @@ pub(crate) enum WakeBy {
     Steps,
 }
 impl WakeBy {
-    fn side(self) -> Option<Shutdown> {
+    fn side(self) -> Shut {
         match self {
-            Self::Both => Some(Shutdown::Both),
+            Self::Both => Shut::Both,
             #[cfg(all(feature = "tls", not(windows)))]
-            Self::ReadSide => Some(Shutdown::Read),
+            Self::ReadSide => Shut::Read,
             #[cfg(all(feature = "tls", windows))]
-            Self::Steps => None,
+            Self::Steps => Shut::Nothing,
         }
     }
 }
 
+/// Cumulative effect of successful wake operations, ordered by what is shut.
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
+pub(crate) enum Shut {
+    Nothing,
+    #[cfg(any(test, all(feature = "tls", not(windows))))]
+    Read,
+    Both,
+}
+
 /// A read-side interruption still owes the peer a goodbye. macOS may
 /// refuse Both after a half close, so always try Write then as well.
-fn interrupt(
-    how: Option<Shutdown>,
-    mut shutdown: impl FnMut(Shutdown) -> io::Result<()>,
-) -> io::Result<bool> {
+fn interrupt(how: Shut, mut shutdown: impl FnMut(Shutdown) -> io::Result<()>) -> io::Result<Shut> {
     let mut finish = |side| straumr_host::stream::WriteEnd::finish(|| shutdown(side));
     match how {
-        None => Ok(false),
-        Some(Shutdown::Both) => {
+        Shut::Nothing => Ok(Shut::Nothing),
+        Shut::Both => {
             match finish(Shutdown::Both) {
                 Ok(straumr_host::stream::WriteEnd::Sent) => {}
                 Ok(straumr_host::stream::WriteEnd::Disconnected(_)) => {
@@ -195,22 +202,26 @@ fn interrupt(
                     return Err(first);
                 }
             }
-            Ok(true)
+            Ok(Shut::Both)
         }
-        Some(side) => finish(side).map(|_| false),
+        #[cfg(any(test, all(feature = "tls", not(windows))))]
+        Shut::Read => finish(Shutdown::Read).map(|_| Shut::Read),
     }
 }
 #[test]
 fn wake_keeps_unexpected_shutdown_errors() {
     use io::ErrorKind::{NotConnected, PermissionDenied};
-    assert!(interrupt(Some(Shutdown::Both), |_| Err(NotConnected.into())).unwrap());
+    assert_eq!(
+        interrupt(Shut::Both, |_| Err(NotConnected.into())).unwrap(),
+        Shut::Both
+    );
     for side in [Shutdown::Both, Shutdown::Write, Shutdown::Read] {
         let how = if side == Shutdown::Read {
-            side
+            Shut::Read
         } else {
-            Shutdown::Both
+            Shut::Both
         };
-        let result = interrupt(Some(how), |at| {
+        let result = interrupt(how, |at| {
             Err(if at == side {
                 PermissionDenied
             } else {
@@ -249,7 +260,7 @@ macro_rules! each {
 impl Endpoint {
     /// End what the connection waits for. Whether both sides are shut now. If
     /// not, there is still a goodbye to say.
-    pub fn wake(&self, by: WakeBy) -> io::Result<bool> {
+    pub fn wake(&self, by: WakeBy) -> io::Result<Shut> {
         interrupt(by.side(), |how| self.shutdown(how))
     }
     /// Best effort when the connection has already ended.
@@ -349,7 +360,8 @@ impl Endpoint {
         tcp: crate::TcpOptions,
         write_timeout: straumr_base::time::Timeout,
     ) -> io::Result<()> {
-        each!(self, s => s.set_nonblocking(true))?;
+        straumr_host::failure::SocketOperation::Nonblocking
+            .check(each!(self, s => s.set_nonblocking(true)))?;
         match self {
             Self::Tcp(socket) => tcp.apply(&socket2::SockRef::from(&**socket), write_timeout),
             #[cfg(all(unix, feature = "web"))]
@@ -363,28 +375,29 @@ impl Stream for &Endpoint {
         &mut self,
         buf: &mut [u8],
         wait: Duration,
-        _: straumr_base::time::Remaining,
+        _: crate::blocking::Bounds<'_>,
     ) -> io::Result<usize> {
         each!(self, s => read(s, buf, wait))
     }
     fn write_within(
         &mut self,
         data: &[u8],
-        left: straumr_base::time::Remaining,
+        left: crate::blocking::Bounds<'_>,
     ) -> io::Result<usize> {
+        let left = left.left();
         each!(self, s => write(s, data, left.capped(straumr_base::time::MAX_WAIT)))
     }
-    fn flush_within(&mut self, _: straumr_base::time::Remaining) -> io::Result<()> {
+    fn flush_within(&mut self, _: crate::blocking::Bounds<'_>) -> io::Result<()> {
         Ok(())
     }
-    fn finish_writing(&mut self, _: straumr_base::time::Remaining) -> io::Result<()> {
+    fn finish_writing(&mut self, _: crate::blocking::Bounds<'_>) -> io::Result<()> {
         crate::goodbye::WriteEnd::send(|| self.shutdown(Shutdown::Write))
     }
     fn has_left(&self) -> bool {
         Endpoint::has_left(self)
     }
-    fn steps(&self) -> bool {
-        true
+    fn write_policy(&self) -> super::WritePolicy {
+        super::WritePolicy::Sliced
     }
 }
 
@@ -421,7 +434,7 @@ mod tests {
             crate::time::attempt(socket.read_within(
                 &mut buf,
                 left.capped(straumr_base::time::MAX_WAIT),
-                left,
+                left.into(),
             ))
         })
         .unwrap_err();
@@ -436,7 +449,7 @@ mod tests {
             .read_within(
                 &mut buf,
                 straumr_base::time::MAX_WAIT,
-                straumr_base::time::Remaining::Unlimited,
+                straumr_base::time::Remaining::Unlimited.into(),
             )
             .unwrap();
         assert_eq!(&buf[..n], b"in");
@@ -444,7 +457,7 @@ mod tests {
         let block = vec![7; 1 << 16];
         let mut sent = 0;
         let error = loop {
-            match socket.write_within(&block, straumr_base::time::Remaining::For(short)) {
+            match socket.write_within(&block, straumr_base::time::Remaining::For(short).into()) {
                 Ok(n) => sent += n,
                 Err(error) => break error,
             }
@@ -457,11 +470,11 @@ mod tests {
         });
         let left = || Ok(straumr_base::time::Remaining::Unlimited);
         sent += crate::time::retry(left, |left| {
-            crate::time::attempt(socket.write_within(&block, left))
+            crate::time::attempt(socket.write_within(&block, left.into()))
         })
         .unwrap();
         socket
-            .finish_writing(straumr_base::time::Remaining::Unlimited)
+            .finish_writing(straumr_base::time::Remaining::Unlimited.into())
             .unwrap();
         let got = reader.join().unwrap();
         assert!(got.len() == sent && got.iter().all(|b| *b == 7));
@@ -476,7 +489,7 @@ mod tests {
         let mut sent = 0;
         while let Ok(n) = socket.write_within(
             &block,
-            straumr_base::time::Remaining::For(Duration::from_millis(30)),
+            straumr_base::time::Remaining::For(Duration::from_millis(30)).into(),
         ) {
             sent += n;
         }
@@ -549,7 +562,11 @@ mod tests {
         assert_eq!(lingers.is_some(), cfg!(target_vendor = "apple"));
         assert_eq!(
             socket
-                .read_within(&mut [0], limit, straumr_base::time::Remaining::For(limit))
+                .read_within(
+                    &mut [0],
+                    limit,
+                    straumr_base::time::Remaining::For(limit).into()
+                )
                 .unwrap(),
             0
         );
@@ -583,7 +600,7 @@ mod tests {
             }
         };
         let read = |left: straumr_base::time::Remaining| {
-            crate::time::attempt((&socket).read_within(&mut [0], left.capped(limit), left))
+            crate::time::attempt((&socket).read_within(&mut [0], left.capped(limit), left.into()))
         };
         assert_eq!(crate::time::retry(within(), read).unwrap(), 0);
         let writer = socket.clone();
@@ -593,7 +610,9 @@ mod tests {
             // The peer's system may go on taking some of it.
             loop {
                 let short = Duration::from_millis(90);
-                match (&writer).write_within(&block, straumr_base::time::Remaining::For(short)) {
+                match (&writer)
+                    .write_within(&block, straumr_base::time::Remaining::For(short).into())
+                {
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
                     result => assert!(result.unwrap() > 0),
                 }
@@ -601,7 +620,9 @@ mod tests {
             full.send(()).unwrap();
             let left = within();
             loop {
-                let write = |left| crate::time::attempt((&writer).write_within(&block, left));
+                let write = |left: straumr_base::time::Remaining| {
+                    crate::time::attempt((&writer).write_within(&block, left.into()))
+                };
                 if let Err(error) = crate::time::retry(&left, write) {
                     return error;
                 }
@@ -613,16 +634,19 @@ mod tests {
         // It waits at the socket by then, and ends the same if not.
         // real-time: nothing tells when it does.
         std::thread::sleep(Duration::from_millis(50));
-        assert!(socket.wake(WakeBy::Both).unwrap());
+        assert_eq!(socket.wake(WakeBy::Both).unwrap(), Shut::Both);
         let error = waiting.join().unwrap();
         assert!(!matches!(error, crate::time::Halt::Budget(_)), "{error:?}");
         assert!(
             (&socket)
-                .write_within(b"x", straumr_base::time::Remaining::For(Duration::ZERO))
+                .write_within(
+                    b"x",
+                    straumr_base::time::Remaining::For(Duration::ZERO).into()
+                )
                 .is_err()
         );
         // Whoever comes second finds it done.
-        assert!(socket.wake(WakeBy::Both).unwrap());
+        assert_eq!(socket.wake(WakeBy::Both).unwrap(), Shut::Both);
     }
 
     /// Linux tells nobody who waits for room in a Unix socket that this side was shut
@@ -641,7 +665,7 @@ mod tests {
             let full = loop {
                 if let Err(error) = socket.write_within(
                     &[0; 1 << 16],
-                    straumr_base::time::Remaining::For(Duration::ZERO),
+                    straumr_base::time::Remaining::For(Duration::ZERO).into(),
                 ) {
                     break error;
                 }
@@ -662,8 +686,9 @@ mod tests {
                     )
                 };
                 loop {
-                    let write =
-                        |left| crate::time::attempt(socket.write_within(&[0; 1 << 16], left));
+                    let write = |left: straumr_base::time::Remaining| {
+                        crate::time::attempt(socket.write_within(&[0; 1 << 16], left.into()))
+                    };
                     if let Err(error) = crate::time::retry(left, write) {
                         return error;
                     }
@@ -692,7 +717,7 @@ mod tests {
                     crate::time::attempt(socket.read_within(
                         &mut [0; 8],
                         left.capped(straumr_base::time::MAX_WAIT),
-                        left,
+                        left.into(),
                     ))
                 },
             )

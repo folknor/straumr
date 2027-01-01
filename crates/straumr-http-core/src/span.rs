@@ -12,27 +12,41 @@
 /// bytes are moved or copied, which is what makes a head cheap to copy into
 /// a pooled buffer ([`crate::h1::RequestHead::copy_into`]).
 ///
-/// # Examples
+/// Bounds cannot identify a head. Use the original bytes or an exact copy.
+/// A different head can have unrelated bytes at the same offsets.
 ///
 /// ```
-/// use straumr_http_core::Span;
-///
-/// let head = b"GET / HTTP/1.1\r\n";
-/// let method = Span { start: 0, end: 3 };
-/// assert_eq!(method.get(head), Some(&b"GET"[..]));
-/// assert_eq!(method.len(), 3);
-/// // Out of range, as in another head.
-/// assert_eq!(Span { start: 10, end: 99 }.get(head), None);
+/// use straumr_http_core::h1::{ServerConn, ServerEvent};
+/// let mut conn = ServerConn::new();
+/// let _ = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
+/// let ServerEvent::Request(req) = conn.poll().unwrap() else {panic!()};
+/// let raw = req.raw();
+/// let host = raw.fields()[0].name;
+/// assert_eq!(host.end() - host.start(), host.len());
+/// assert_eq!(host.get(raw.bytes()), Some(&b"Host"[..]));
+/// assert_eq!(host.get(b"short"), None);
 /// ```
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Span {
     /// The first byte.
-    pub start: u32,
+    pub(crate) start: u32,
     /// One past the last byte.
-    pub end: u32,
+    pub(crate) end: u32,
 }
 
 impl Span {
+    /// First byte relative to the original head.
+    #[must_use]
+    pub const fn start(self) -> u32 {
+        self.start
+    }
+
+    /// One past the last byte relative to the original head.
+    #[must_use]
+    pub const fn end(self) -> u32 {
+        self.end
+    }
+
     #[inline]
     #[expect(
         clippy::cast_possible_truncation,
@@ -49,20 +63,13 @@ impl Span {
 
     /// The bytes of `head` the span covers; `None` when the span lies
     /// outside `head` or is reversed, so it is not one of this head.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let span = straumr_http_core::Span { start: 4, end: 5 };
-    /// assert_eq!(span.get(b"GET / HTTP/1.1"), Some(&b"/"[..]));
-    /// ```
     #[inline]
     #[must_use]
     pub fn get<'b>(&self, head: &'b [u8]) -> Option<&'b [u8]> {
         head.get(self.start as usize..self.end as usize)
     }
 
-    /// The bytes of `head`, the one that this span was made for. With any other
+    /// The bytes of `head`, the one that this span was made for. Out of bounds
     /// this panics: a field without its name would be a field that nobody
     /// obeys, a `Content-Length` too.
     #[inline]
@@ -77,12 +84,6 @@ impl Span {
     }
 
     /// The span's length in bytes (0 for a reversed span).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// assert_eq!(straumr_http_core::Span { start: 2, end: 7 }.len(), 5);
-    /// ```
     #[inline]
     #[must_use]
     pub const fn len(&self) -> u32 {
@@ -90,12 +91,6 @@ impl Span {
     }
 
     /// Whether the span covers no bytes.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// assert!(straumr_http_core::Span::default().is_empty());
-    /// ```
     #[inline]
     #[must_use]
     pub const fn is_empty(&self) -> bool {

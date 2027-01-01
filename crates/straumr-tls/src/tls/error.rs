@@ -171,7 +171,7 @@ impl core::fmt::Display for OfferRefused {
         for version in self.offer.versions() {
             write!(f, "{version}, ")?;
         }
-        for group in &self.offer.groups {
+        for group in self.offer.groups() {
             write!(f, "{}, ", group.name())?;
         }
         f.write_str("cipher suites [")?;
@@ -619,10 +619,10 @@ pub enum Error {
     /// [`verify_with`](crate::tls::PeerCertificates::verify_with) on an
     /// [unnamed](crate::tls::ClientConfig::unnamed) target.
     MissingServerName,
-    /// There was no usable randomness for a key, a random or a signature. The entropy source
-    /// failed, or what it gave, or what the nonce of an ECDSA signature was derived from, led
-    /// to no usable value. The cause tells which.
+    /// The entropy source failed or the generator required reseeding.
     Entropy(straumr_crypto::rng::RngError),
+    /// Every candidate for an EC private key was outside the scalar range.
+    ScalarExhausted,
     /// The [`HandshakeSigner`](super::HandshakeSigner) of this side did not sign. The cause
     /// is the `source()`, and what it says is about the signer: a TLS error in there is not
     /// this connection's. Maps to `internal_error`.
@@ -706,6 +706,7 @@ impl core::fmt::Display for Error {
             Error::MissingServerName => {
                 f.write_str("the client configuration has no server name to verify")
             }
+            Error::ScalarExhausted => f.write_str("EC key generation exhausted its scalar draws"),
             Error::Entropy(_) => f.write_str("no usable randomness for the TLS connection"),
             Error::SignerFailed(failure) => failure.fmt(f),
             Error::OwnSignatureInvalid => {
@@ -839,6 +840,7 @@ impl Error {
             Self::Worker(_)
             | Self::VerifierUnavailable(_)
             | Self::NoVerificationTime
+            | Self::ScalarExhausted
             | Self::Entropy(_)
             | Self::RsaSigning(_)
             | Self::MlDsaSigning(_)
@@ -962,7 +964,7 @@ impl Error {
             Self::Worker(failure) => internal_error(F::Worker(*failure)),
             Self::VerifierUnavailable(_) => internal_error(F::VerifierUnavailable),
             Self::NoVerificationTime => internal_error(F::NoTime),
-            Self::Entropy(_) => internal_error(F::Entropy),
+            Self::Entropy(_) | Self::ScalarExhausted => internal_error(F::Entropy),
             Self::RsaSigning(_) | Self::MlDsaSigning(_) | Self::SignerFailed(_) => {
                 internal_error(F::Signer)
             }
@@ -986,6 +988,15 @@ impl Error {
         match self {
             Self::CertificateRequired => AlertDescription::HandshakeFailure,
             _ => self.alert(),
+        }
+    }
+}
+
+impl From<straumr_crypto::rng::DrawError> for Error {
+    fn from(error: straumr_crypto::rng::DrawError) -> Self {
+        match error {
+            straumr_crypto::rng::DrawError::Source(cause) => Self::Entropy(cause),
+            straumr_crypto::rng::DrawError::Exhausted => Self::ScalarExhausted,
         }
     }
 }

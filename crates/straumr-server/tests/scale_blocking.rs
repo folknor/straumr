@@ -83,7 +83,7 @@ fn scale_idle_blocking() {
     assert_eq!(
         straumr_test_support::joined("running", straumr_test_support::patience(), running)
             .unwrap()
-            .survivors,
+            .survivors(),
         0
     );
 }

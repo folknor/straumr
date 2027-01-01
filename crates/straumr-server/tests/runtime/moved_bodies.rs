@@ -66,7 +66,7 @@ impl Moved {
         assert_eq!(
             straumr_test_support::joined("server", patience(), self.serving)
                 .unwrap()
-                .survivors,
+                .survivors(),
             0
         );
         drop(self.driven);
@@ -551,7 +551,7 @@ fn a_connection_does_not_outlive_a_panic_in_a_read() {
     assert_eq!(
         straumr_test_support::joined("server", patience(), serving)
             .unwrap()
-            .survivors,
+            .survivors(),
         0
     );
 }
@@ -607,7 +607,7 @@ async fn a_request_that_leaves_its_worker_takes_no_leave_to_block_along() {
     assert_eq!(
         straumr_test_support::joined("task", patience(), task)
             .unwrap()
-            .survivors,
+            .survivors(),
         0
     );
 }

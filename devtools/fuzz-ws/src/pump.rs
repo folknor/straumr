@@ -489,6 +489,9 @@ impl Clock for Counting {
     }
 }
 impl Time for Counting {
+    fn turn(&self) {
+        self.clock.turn();
+    }
     fn slip(&self, by: Duration) {
         self.clock.slip(by);
     }
@@ -731,7 +734,7 @@ fn pump(data: &[u8], marks: &mut Marks) {
         Script::http1(plan, &sizes)
     };
     let parts = Parts::cut(&mut input, &script.bytes);
-    let clock = Virtual::new(false);
+    let clock = Virtual::new(false, straumr_fuzz_engine::turn);
     let shared = || Arc::<Virtual>::clone(&clock);
     let end = faults
         .last

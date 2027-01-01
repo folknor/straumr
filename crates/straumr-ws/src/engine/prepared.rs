@@ -23,7 +23,7 @@ use crate::memory::{Allowance, WipedVec, no_more};
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PreparationLimits {
-    frame: u64,
+    frame: core::num::NonZeroU64,
     encoded: usize,
 }
 
@@ -31,8 +31,8 @@ pub struct PreparationLimits {
 impl From<&Limits> for PreparationLimits {
     fn from(limits: &Limits) -> Self {
         Self {
-            frame: limits.send_frame(),
-            encoded: usize::try_from(limits.max_output()).unwrap_or(usize::MAX),
+            frame: limits.fragment_size(),
+            encoded: limits.output_capacity(),
         }
     }
 }
@@ -54,7 +54,7 @@ impl PreparationLimits {
     /// The largest payload of one frame.
     #[must_use]
     pub const fn send_frame(&self) -> u64 {
-        self.frame
+        self.frame.get()
     }
 
     /// The most bytes of the encoded message.
@@ -134,7 +134,12 @@ impl PreparedMessage {
         limits: &PreparationLimits,
     ) -> Result<Self, ValueError> {
         let data = data.into();
-        let fragments = Fragments::new(Some(data.kind()), true, data.bytes(), limits.frame);
+        let fragments = Fragments::new(
+            crate::engine::frame::Fragment::Start(data.kind()),
+            crate::engine::frame::Finality::Last,
+            data.bytes(),
+            limits.frame,
+        );
         let size = fragments.encoded_len(false);
         let allowed = Allowance::within(0, size, limits.encoded).ok_or(ValueError::TooLarge)?;
         let largest_frame = fragments.largest_frame();

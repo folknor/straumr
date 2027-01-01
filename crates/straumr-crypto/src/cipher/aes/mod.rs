@@ -171,12 +171,17 @@ impl Transform for Inverse {
     const INVERSE: bool = true;
 }
 
-pub(super) fn whole_blocks(bytes: &mut [u8]) -> Result<&mut [[u8; 16]], super::InvalidLength> {
+/// Error returned by block-oriented modes (e.g. CBC) when the input length is
+/// not a whole number of blocks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct InvalidLength;
+
+pub(super) fn whole_blocks(bytes: &mut [u8]) -> Result<&mut [[u8; 16]], InvalidLength> {
     let (blocks, tail) = bytes.as_chunks_mut();
     if tail.is_empty() {
         Ok(blocks)
     } else {
-        Err(super::InvalidLength)
+        Err(InvalidLength)
     }
 }
 
@@ -283,33 +288,6 @@ fn key_expansion<const K: usize, const R: usize>(
 }
 
 #[cfg(test)]
-#[derive(Clone, Copy)]
-pub(crate) struct AesRounds {
-    backend: Backend,
-}
-
-#[cfg(test)]
-impl AesRounds {
-    /// Probes the CPU (cached) and picks the backend.
-    #[inline]
-    pub(crate) fn detect() -> Self {
-        AesRounds {
-            backend: Backend::detect(),
-        }
-    }
-
-    /// One bare AES round (AESENC: `MixColumns(ShiftRows(SubBytes(state))) ⊕ rk`) on the cached backend.
-    #[inline]
-    pub(crate) fn round(self, state: [u8; 16], round_key: [u8; 16]) -> [u8; 16] {
-        match self.backend {
-            Backend::Software => soft::aes_round_soft(state, round_key),
-            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-            Backend::Hardware(isa) => hardware::aes_round(isa, state, round_key),
-        }
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use soft::{aes_round_soft, inv_mix_columns, inv_shift_rows, sub_layer};
@@ -360,36 +338,32 @@ mod tests {
 
     use straumr_test_support::random::Stream;
 
+    crate::cpu::observed::kernel_suite! {
+        fn known_answers_at_every_level => aes_vectors;
+        "x86_64" {
+            AES_ENCRYPT_BLOCK: AES_ONLY;
+            AES_DECRYPT_BLOCK: AES_ONLY;
+            AES_ENCRYPT_BLOCKS: AES_ONLY;
+            AES_DECRYPT_BLOCKS: AES_ONLY;
+            AES_SUB_WORD: AES_ONLY;
+        }
+        "aarch64" {
+            AES_ENCRYPT_BLOCK: ARMV8_CRYPTO;
+            AES_DECRYPT_BLOCK: ARMV8_CRYPTO;
+            AES_ENCRYPT_BLOCKS: ARMV8_CRYPTO;
+            AES_DECRYPT_BLOCKS: ARMV8_CRYPTO;
+            AES_SUB_WORD: ARMV8_CRYPTO;
+        }
+    }
     /// The published answers and the backend comparison at every capability
     /// level, AES instructions without the wide baseline included.
-    #[test]
-    fn known_answers_at_every_level() {
-        let ran = crate::cpu::observed::at_every_level("aes", || {
+    fn aes_vectors() -> crate::cpu::observed::Coverage {
+        crate::cpu::observed::at_every_level("aes", || {
             fips197_aes128();
             fips197_aes256();
             hardware_matches_software();
             sub_word_backends_agree();
-            aes_round_hardware_matches_software();
-        });
-        use crate::cpu::levels::Level;
-        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        use crate::cpu::observed::Kernel;
-        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        for kernel in [
-            Kernel::AES_ENCRYPT_BLOCK,
-            Kernel::AES_DECRYPT_BLOCK,
-            Kernel::AES_ENCRYPT_BLOCKS,
-            Kernel::AES_DECRYPT_BLOCKS,
-            Kernel::AES_SUB_WORD,
-            Kernel::AES_AES_ROUND,
-        ] {
-            #[cfg(target_arch = "x86_64")]
-            ran.expect(Level::AES_ONLY, kernel);
-            #[cfg(target_arch = "aarch64")]
-            ran.expect(Level::ARMV8_CRYPTO, kernel);
-        }
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-        let _ = ran;
+        })
     }
 
     /// The default suite order hangs on this answer: hardware AES-GCM needs
@@ -550,22 +524,6 @@ mod tests {
                 assert_eq!(sub_word(Backend::Software, w), expect, "sw {w:02x?}");
                 assert_eq!(sub_word(hw, w), expect, "hw {w:02x?}");
             }
-        }
-    }
-
-    /// The hardware bare AES round must equal the software round for all inputs.
-    #[test]
-    fn aes_round_hardware_matches_software() {
-        let mut st = [0u8; 16];
-        let mut rk = [0u8; 16];
-        for seed in 0..256u64 {
-            Stream::seeded(seed).fill(&mut st);
-            Stream::seeded(seed ^ 0x5555).fill(&mut rk);
-            assert_eq!(
-                AesRounds::detect().round(st, rk),
-                aes_round_soft(st, rk),
-                "seed {seed}"
-            );
         }
     }
 

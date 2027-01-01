@@ -156,7 +156,8 @@ pub fn key(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     args.finish()?;
     let options = || match form.as_str() {
         "plain" => PrivateKeyReadOptions::new(),
-        _ => PrivateKeyReadOptions::new().password(PASSWORD.as_bytes()),
+        _ => PrivateKeyReadOptions::new()
+            .password(straumr_crypto::kdf::Password(PASSWORD.as_bytes())),
     };
     let input = read_fixture(if form == "plain" { &plain } else { &encrypted })?;
     let load = |der: &[u8]| {

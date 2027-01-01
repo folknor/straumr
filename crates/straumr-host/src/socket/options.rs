@@ -1,4 +1,7 @@
 //! Options of a connected socket, and which of them failed.
+#[cfg(test)]
+use crate::failure::SocketError;
+use crate::failure::{OptionName, SocketOperation};
 use rustix::{
     fd::AsFd,
     io::Errno,
@@ -10,7 +13,7 @@ use std::io;
 /// it wait, past every timeout, and Winsock does not close a non-blocking one at all then.
 /// A linger time of zero, which resets, is no wait and stays.
 pub fn no_linger(socket: &impl AsFd) -> io::Result<()> {
-    if Stage::ReadLinger
+    if SocketOperation::ReadLinger
         .check(socket_linger(socket.as_fd()).map_err(io::Error::from))?
         .is_none_or(|time| time.is_zero())
     {
@@ -21,61 +24,10 @@ pub fn no_linger(socket: &impl AsFd) -> io::Result<()> {
     set_option(OptionName::Linger, set.map_err(io::Error::from)).map(drop)
 }
 
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
-pub enum OptionName {
-    Linger,
-    NoDelay,
-    Keepalive,
-    UserTimeout,
-}
-
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
-pub enum Stage {
-    ReadTimeout,
-    WriteTimeout,
-    ReadLinger,
-    Set(OptionName),
-    Nonblocking,
-    Blocking,
-}
-
-pub struct SetupError {
-    pub stage: Stage,
-    pub cause: io::Error,
-}
-impl std::fmt::Debug for SetupError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SetupError")
-            .field("stage", &self.stage)
-            .field("source", &straumr_base::Shown::new(&self.cause))
-            .finish()
-    }
-}
-impl std::fmt::Display for SetupError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "socket setup failed at {:?}", self.stage)
-    }
-}
-impl std::error::Error for SetupError
-where
-    Self: Send + Sync + 'static,
-{
-    straumr_base::quotes_nobody!();
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.cause)
-    }
-}
-impl straumr_base::QuotesNobody for SetupError {}
-impl Stage {
-    pub fn check<T>(self, result: io::Result<T>) -> io::Result<T> {
-        result.map_err(|cause| io::Error::new(cause.kind(), SetupError { stage: self, cause }))
-    }
-}
-
 #[test]
 fn setup_shows_the_stage_and_only_known_causes() {
     let setup = |cause| {
-        Stage::Set(OptionName::Linger)
+        SocketOperation::Set(OptionName::Linger)
             .check::<()>(Err(cause))
             .unwrap_err()
     };
@@ -84,7 +36,7 @@ fn setup_shows_the_stage_and_only_known_causes() {
         format!("{error:?}"),
         format!("{:?}", straumr_base::Shown::new(&error)),
     ] {
-        assert!(text.contains("stage: Set(Linger)"), "{text}");
+        assert!(text.contains("operation: Set(Linger)"), "{text}");
         assert!(text.contains("Other"), "{text}");
         assert!(!text.contains("foreign text"), "{text}");
     }
@@ -127,7 +79,7 @@ fn classify(name: OptionName, set: io::Result<()>, apple: bool) -> io::Result<Ap
         {
             Ok(Applied::AlreadyOver)
         }
-        Err(error) => Stage::Set(name).check(Err(error)),
+        Err(error) => SocketOperation::Set(name).check(Err(error)),
     }
 }
 
@@ -150,8 +102,8 @@ fn only_eligible_apple_setters_can_report_an_ended_connection() {
                 {
                     assert_eq!(result.unwrap(), Applied::AlreadyOver);
                 } else {
-                    let failure = result.unwrap_err().downcast::<SetupError>().unwrap();
-                    assert_eq!(failure.stage, Stage::Set(name));
+                    let failure = result.unwrap_err().downcast::<SocketError>().unwrap();
+                    assert_eq!(failure.operation, SocketOperation::Set(name));
                     assert_eq!(failure.cause.raw_os_error(), Some(code.raw_os_error()));
                 }
             }
@@ -164,13 +116,13 @@ fn only_eligible_apple_setters_can_report_an_ended_connection() {
         }
     }
     for stage in [
-        Stage::ReadTimeout,
-        Stage::WriteTimeout,
-        Stage::ReadLinger,
-        Stage::Nonblocking,
-        Stage::Blocking,
+        SocketOperation::ReadTimeout,
+        SocketOperation::WriteTimeout,
+        SocketOperation::ReadLinger,
+        SocketOperation::Nonblocking,
+        SocketOperation::Blocking,
     ] {
         let error = stage.check::<()>(Err(Errno::INVAL.into())).unwrap_err();
-        assert_eq!(error.downcast::<SetupError>().unwrap().stage, stage);
+        assert_eq!(error.downcast::<SocketError>().unwrap().operation, stage);
     }
 }

@@ -40,7 +40,7 @@ enum Secret {
 /// was secret.
 fn sign(set: ParameterSet, secret: Secret, seed: u8) -> (usize, [bool; 3]) {
     let is = |which| secret == Secret::All || secret == which;
-    let mut sk = PrivateKey::from_seed(set, &[42; 32]);
+    let mut sk = MlDsaPrivateKey::from_seed(set, &[42; 32]);
     let key = Arc::get_mut(&mut sk.0).expect("a new key is not shared");
     if is(Secret::K) {
         hide(&mut key.expanded[32..64]);

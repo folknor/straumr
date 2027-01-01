@@ -46,49 +46,36 @@ macro_rules! server_identity {
     }};
 }
 
+/// The key and, for restricted RSA, the signature hash of a test identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyKind {
+    Ec(CurveId),
+    Rsa,
+    Pss(straumr_crypto::hash::HashId),
+    MlDsa(straumr_crypto::mldsa::ParameterSet),
+}
+
 /// The certificate, private key and matching trust for an OpenSSL interop case.
-pub fn identity(kind: &str) -> (SigningKey, Certificate, String, RootCertStore) {
-    use straumr_crypto::mldsa::{ParameterSet, PrivateKey};
+pub fn identity(kind: KeyKind) -> (SigningKey, Certificate, String, RootCertStore) {
+    use straumr_crypto::mldsa::MlDsaPrivateKey;
     let key = match kind {
-        "mldsa44" | "mldsa65" | "mldsa87" => {
-            let set = match kind {
-                "mldsa44" => ParameterSet::MlDsa44,
-                "mldsa65" => ParameterSet::MlDsa65,
-                _ => ParameterSet::MlDsa87,
-            };
-            SigningKey::MlDsa(PrivateKey::try_generate(set, &mut OsRng).unwrap())
+        KeyKind::MlDsa(set) => {
+            SigningKey::MlDsa(MlDsaPrivateKey::try_generate(set, &mut OsRng).unwrap())
         }
-        "rsa" | "pss256" | "pss384" | "pss512" => SigningKey::Rsa(
+        KeyKind::Rsa | KeyKind::Pss(_) => SigningKey::Rsa(
             straumr_crypto::keys::PrivateKeyReadOptions::new()
                 .pem_format(straumr_crypto::keys::PrivateFormat::Pkcs1)
                 .read_pem_as::<RsaPrivateKey>(straumr_test_support::pem::RSA_2048)
                 .unwrap(),
         ),
-        curve => SigningKey::Ecdsa(
-            EcdsaPrivateKey::try_generate(
-                match curve {
-                    "p256" => CurveId::P256,
-                    "p384" => CurveId::P384,
-                    "p521" => CurveId::P521,
-                    _ => panic!(),
-                },
-                &mut OsRng,
-            )
-            .unwrap(),
-        ),
+        KeyKind::Ec(curve) => {
+            SigningKey::Ecdsa(EcdsaPrivateKey::try_generate(curve, &mut OsRng).unwrap())
+        }
     };
-    let (signer, pem) = match &key {
-        SigningKey::Rsa(k) if kind.starts_with("pss") => {
-            use straumr_crypto::{der::*, hash::HashId};
-            let signer = CertSigner::RsaPss(
-                k,
-                match kind {
-                    "pss256" => HashId::Sha256,
-                    "pss384" => HashId::Sha384,
-                    "pss512" => HashId::Sha512,
-                    _ => unreachable!(),
-                },
-            );
+    let (signer, pem) = match (&key, kind) {
+        (SigningKey::Rsa(k), KeyKind::Pss(hash)) => {
+            use straumr_crypto::der::*;
+            let signer = CertSigner::RsaPss(k, hash);
             // Give OpenSSL the same PSS restrictions in PrivateKeyInfo and SPKI.
             let spki = signer.public_key().to_spki_der();
             let mut seq = Reader::new(&spki).read_sequence().unwrap();
@@ -106,9 +93,9 @@ pub fn identity(kind: &str) -> (SigningKey, Certificate, String, RootCertStore) 
                 pem_encode_secret(straumr_crypto::der::PemLabel::PrivateKey, &der),
             )
         }
-        SigningKey::MlDsa(k) => (CertSigner::MlDsa(k), k.to_pkcs8_pem()),
-        SigningKey::Rsa(k) => (CertSigner::Rsa(k), k.to_pkcs8_pem()),
-        SigningKey::Ecdsa(k) => (CertSigner::Ecdsa(k), k.to_pkcs8_pem()),
+        (SigningKey::MlDsa(k), _) => (CertSigner::MlDsa(k), k.to_pkcs8_pem()),
+        (SigningKey::Rsa(k), _) => (CertSigner::Rsa(k), k.to_pkcs8_pem()),
+        (SigningKey::Ecdsa(k), _) => (CertSigner::Ecdsa(k), k.to_pkcs8_pem()),
         _ => panic!(),
     };
     let cert = Issuer::self_signed(
@@ -145,7 +132,7 @@ impl ServerCertificate {
         dates: &Validity,
         rng: &mut impl CryptoRng,
     ) -> Result<Self, straumr_pki::issue::IssueError> {
-        let key = EcdsaPrivateKey::try_generate(CurveId::P256, rng).map_err(Error::Entropy)?;
+        let key = EcdsaPrivateKey::try_generate(CurveId::P256, rng).map_err(Error::from)?;
         let certificate = Issuer::self_signed(
             CertSigner::Ecdsa(&key),
             Profile::new(

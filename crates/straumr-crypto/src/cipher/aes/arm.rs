@@ -47,11 +47,6 @@ cpu::entry! { ArmAes => @AES_DECRYPT_BLOCKS
     /// Inverse permutation over the independent blocks of `blocks`.
     pub(super) fn decrypt_blocks{S: Schedule}[S](round_keys: &S, blocks: &mut [[u8; 16]]) = decrypt_many;
 }
-#[cfg(test)]
-cpu::entry! { ArmAes => @AES_AES_ROUND
-    /// One bare AES round.
-    pub(super) fn aes_round(state: [u8; 16], rk: [u8; 16]) -> [u8; 16] = aes_round_kernel;
-}
 
 /// Loads round key `i` as a complete block.
 #[inline]
@@ -124,20 +119,6 @@ fn store_n<const N: usize>(blocks: &mut [[u8; 16]; N], b: &[uint8x16_t; N]) {
     for (bj, block) in b.iter().zip(blocks) {
         cpu::to_array(block, *bj);
     }
-}
-
-/// One bare AES round (AESENC semantics): `MixColumns(ShiftRows(SubBytes(state)))
-/// ⊕ rk`. `vaeseq_u8(x, 0)` gives `ShiftRows(SubBytes(x))` (AddRoundKey with a
-/// zero key is a no-op), `vaesmcq_u8` the MixColumns, then XOR the round key.
-#[target_feature(enable = "aes")]
-#[cfg(test)]
-fn aes_round_kernel(state: [u8; 16], rk: [u8; 16]) -> [u8; 16] {
-    let s = cpu::from_array(&state);
-    let k = cpu::from_array(&rk);
-    let r = veorq_u8(vaesmcq_u8(vaeseq_u8(s, vdupq_n_u8(0))), k);
-    let mut out = [0u8; 16];
-    cpu::to_array(&mut out, r);
-    out
 }
 
 /// SubWord for the key schedule. With the word broadcast to all four columns,

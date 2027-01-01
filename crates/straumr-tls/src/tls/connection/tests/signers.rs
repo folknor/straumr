@@ -614,7 +614,7 @@ fn an_operation_that_panics_on_drop_revives_nothing() {
 }
 
 #[test]
-fn automatic_driving_refuses_manual_signing_before_reading() {
+fn automatic_driving_refuses_manual_signing_before_io() {
     let server = ServerConfig::builder(ServerPolicy::public(), manual())
         .build()
         .unwrap();
@@ -624,11 +624,19 @@ fn automatic_driving_refuses_manual_signing_before_reading() {
         .build()
         .unwrap();
     let mut client = Connection::client(&client).unwrap();
+    assert!(client.pending_output() > 0);
+    assert_eq!(
+        client.drive_stream().err().unwrap().error,
+        Error::ManualSignatureRequired
+    );
     assert!(!client.pop().is_empty());
+    let mut closing = Connection::server(&server);
+    closing.close().unwrap();
+    assert!(matches!(closing.drive_stream(), Ok(Step::WantWrite)));
     for mut conn in [client, Connection::server(&server)] {
         let stop = conn.drive_stream().err().unwrap();
         assert_eq!(stop.error, Error::ManualSignatureRequired);
-        assert!(!stop.send);
+        assert_eq!(stop.pending, crate::tls::connection::Pending::Abandon);
         assert_eq!(conn.wire_received(), 0);
         assert!(matches!(conn.drive(), Ok(Step::WantRead)));
     }

@@ -20,14 +20,7 @@ const POST: &[u8] = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\n\r\nx";
 type Answer = Decision<fn(Result<Vec<u8>, BodyError>, &Context<'_>) -> Result<Response, Cancelled>>;
 
 fn server() -> Server {
-    Server::bind(
-        "127.0.0.1:0",
-        Config {
-            cancel_on_disconnect: true,
-            ..Config::default()
-        },
-    )
-    .unwrap()
+    Server::bind("127.0.0.1:0", Config::default()).unwrap()
 }
 
 fn client(s: &Server) -> Peer {
@@ -99,13 +92,6 @@ fn exercise(end: End, claim: bool) {
                 },
                 ..Default::default()
             },
-            cancel_on_disconnect: true,
-            // Only the client that sends more is looked at again without a word of its socket's.
-            disconnect_poll_interval: if end == End::BufferedFin {
-                Config::default().disconnect_poll_interval
-            } else {
-                NonZeroDuration::new(support::BEYOND).unwrap()
-            },
             ..Config::default()
         },
     )
@@ -125,27 +111,34 @@ fn exercise(end: End, claim: bool) {
     let jobs = std::sync::Arc::<_>::clone(&queue);
     let permit = std::sync::Arc::<_>::clone(&held);
     let join = thread::spawn(move || {
-        s.serve_with_context(move |_, head| {
-            assert!(head.id().is_some());
-            let jobs = std::sync::Arc::<_>::clone(&jobs);
-            let held = std::sync::Arc::<_>::clone(&permit);
-            let enqueue = enqueue.clone();
-            let drop_tx = drop_tx.clone();
-            Decision::ReadBody(move |body: Result<Vec<u8>, BodyError>, ctx: &Context<'_>| {
-                assert_eq!(body.unwrap(), b"x");
-                ctx.check()?;
-                let (send, rx) = reply_channel();
-                held.store(true, Ordering::SeqCst);
-                *jobs.lock().unwrap() = Some((Permit(held), send));
-                let _waiting = Waiting(jobs, drop_tx);
-                enqueue.send(()).unwrap();
-                assert_eq!(
-                    ctx.wait(&rx, straumr_base::time::Reading::system() + support::BEYOND)?,
-                    Wait::Ready(())
-                );
-                Ok(Response::new(straumr_server::FinalStatus::OK))
-            })
-        })
+        s.serve_with_context(
+            if end == End::BufferedFin {
+                Monitoring::Disconnect(Disconnect::default())
+            } else {
+                watching(true)
+            },
+            move |_, head| {
+                assert!(head.id().is_some());
+                let jobs = std::sync::Arc::<_>::clone(&jobs);
+                let held = std::sync::Arc::<_>::clone(&permit);
+                let enqueue = enqueue.clone();
+                let drop_tx = drop_tx.clone();
+                Decision::ReadBody(move |body: Result<Vec<u8>, BodyError>, ctx: &Context<'_>| {
+                    assert_eq!(body.unwrap(), b"x");
+                    ctx.check()?;
+                    let (send, rx) = reply_channel();
+                    held.store(true, Ordering::SeqCst);
+                    *jobs.lock().unwrap() = Some((Permit(held), send));
+                    let _waiting = Waiting(jobs, drop_tx);
+                    enqueue.send(()).unwrap();
+                    assert_eq!(
+                        ctx.wait(&rx, straumr_base::time::Reading::system() + support::BEYOND)?,
+                        Wait::Ready(())
+                    );
+                    Ok(Response::new(straumr_server::FinalStatus::OK))
+                })
+            },
+        )
         .unwrap()
     });
     c.write_all(POST).unwrap();
@@ -214,16 +207,19 @@ fn truncated_upload_is_a_body_error_even_when_monitoring() {
     let stop = s.shutdown_handle();
     let mut c = client(&s);
     let join = thread::spawn(move || {
-        s.serve_with_context(|_, _| -> Answer {
-            Decision::ReadBody(|body, ctx| {
-                assert!(matches!(
-                    body,
-                    Err(BodyError::Peer(HttpRule::UnexpectedEof))
-                ));
-                ctx.check()?;
-                Ok(Response::new(straumr_server::FinalStatus::BAD_REQUEST))
-            })
-        })
+        s.serve_with_context(
+            Monitoring::Disconnect(Disconnect::default()),
+            |_, _| -> Answer {
+                Decision::ReadBody(|body, ctx| {
+                    assert!(matches!(
+                        body,
+                        Err(BodyError::Peer(HttpRule::UnexpectedEof))
+                    ));
+                    ctx.check()?;
+                    Ok(Response::new(straumr_server::FinalStatus::BAD_REQUEST))
+                })
+            },
+        )
         .unwrap()
     });
     c.write_all(&POST[..POST.len() - 1]).unwrap();
@@ -233,7 +229,7 @@ fn truncated_upload_is_a_body_error_even_when_monitoring() {
     assert!(out.starts_with(b"HTTP/1.1 400 "));
     stop.shutdown();
     assert_eq!(
-        straumr_test_support::joined("server", patience(), join).survivors,
+        straumr_test_support::joined("server", patience(), join).survivors(),
         0
     );
 }
@@ -245,18 +241,21 @@ fn swallowed_cancellation_cannot_send_a_response() {
     let mut c = client(&s);
     let (tx, ready) = mpsc::channel();
     let join = thread::spawn(move || {
-        s.serve_with_context(move |_, _| {
-            let tx = tx.clone();
-            Decision::ReadBody(move |_, ctx: &Context<'_>| {
-                let (_send, rx) = reply_channel::<()>();
-                tx.send(()).unwrap();
-                assert!(
-                    ctx.wait(&rx, straumr_base::time::Reading::system() + support::BEYOND)
-                        .is_err()
-                );
-                Ok(Response::new(straumr_server::FinalStatus::OK))
-            })
-        })
+        s.serve_with_context(
+            Monitoring::Disconnect(Disconnect::default()),
+            move |_, _| {
+                let tx = tx.clone();
+                Decision::ReadBody(move |_, ctx: &Context<'_>| {
+                    let (_send, rx) = reply_channel::<()>();
+                    tx.send(()).unwrap();
+                    assert!(
+                        ctx.wait(&rx, straumr_base::time::Reading::system() + support::BEYOND)
+                            .is_err()
+                    );
+                    Ok(Response::new(straumr_server::FinalStatus::OK))
+                })
+            },
+        )
         .unwrap()
     });
     c.write_all(POST).unwrap();
@@ -267,7 +266,7 @@ fn swallowed_cancellation_cannot_send_a_response() {
     assert!(out.is_empty());
     stop.shutdown();
     assert_eq!(
-        straumr_test_support::joined("server", patience(), join).survivors,
+        straumr_test_support::joined("server", patience(), join).survivors(),
         0
     );
 }
@@ -278,17 +277,20 @@ fn wait_distinguishes_reply_expiry_and_worker_side_discard() {
     let stop = s.shutdown_handle();
     let mut c = client(&s);
     let join = thread::spawn(move || {
-        s.serve_with_context(|_, _| -> Answer {
-            Decision::ReadBody(|_, ctx| {
-                let (tx, rx) = reply_channel();
-                let deadline = straumr_base::time::Reading::system();
-                assert_eq!(ctx.wait(&rx, deadline)?, Wait::Expired);
-                tx.send(1).unwrap();
-                assert_eq!(ctx.wait(&rx, deadline)?, Wait::Ready(1));
-                assert_eq!(ctx.wait(&rx, deadline)?, Wait::Closed);
-                Ok(Response::new(straumr_server::FinalStatus::NO_CONTENT))
-            })
-        })
+        s.serve_with_context(
+            Monitoring::Disconnect(Disconnect::default()),
+            |_, _| -> Answer {
+                Decision::ReadBody(|_, ctx| {
+                    let (tx, rx) = reply_channel();
+                    let deadline = straumr_base::time::Reading::system();
+                    assert_eq!(ctx.wait(&rx, deadline)?, Wait::Expired);
+                    tx.send(1).unwrap();
+                    assert_eq!(ctx.wait(&rx, deadline)?, Wait::Ready(1));
+                    assert_eq!(ctx.wait(&rx, deadline)?, Wait::Closed);
+                    Ok(Response::new(straumr_server::FinalStatus::NO_CONTENT))
+                })
+            },
+        )
         .unwrap()
     });
     c.write_all(POST).unwrap();
@@ -297,7 +299,7 @@ fn wait_distinguishes_reply_expiry_and_worker_side_discard() {
     assert!(out.starts_with(b"HTTP/1.1 204 "));
     stop.shutdown();
     assert_eq!(
-        straumr_test_support::joined("server", patience(), join).survivors,
+        straumr_test_support::joined("server", patience(), join).survivors(),
         0
     );
 }
@@ -310,15 +312,19 @@ struct Waits {
     waited: mpsc::Receiver<Result<Wait<()>, Cancelled>>,
 }
 impl Waits {
-    fn start(config: Config, deadline: Duration) -> Self {
-        Self::serve(Server::bind("127.0.0.1:0", config).unwrap(), deadline)
+    fn start(config: Config, monitoring: Monitoring, deadline: Duration) -> Self {
+        Self::serve(
+            Server::bind("127.0.0.1:0", config).unwrap(),
+            monitoring,
+            deadline,
+        )
     }
-    fn serve(server: Server, deadline: Duration) -> Self {
+    fn serve(server: Server, monitoring: Monitoring, deadline: Duration) -> Self {
         let (addr, stop) = (server.local_addr().unwrap(), server.shutdown_handle());
         let (reply, replies) = mpsc::channel();
         let (tell, waited) = mpsc::channel();
         let serve = move || {
-            let served = server.serve_with_context(move |_, _| {
+            let served = server.serve_with_context(monitoring, move |_, _| {
                 let (reply, tell) = (reply.clone(), tell.clone());
                 Decision::ReadBody(move |_: Result<_, _>, ctx: &Context<'_>| {
                     let (sender, replied) = reply_channel();
@@ -330,7 +336,7 @@ impl Waits {
                     answer.map(|()| Response::new(straumr_server::FinalStatus::OK))
                 })
             });
-            served.unwrap().survivors
+            served.unwrap().survivors()
         };
         Self {
             server: support::Running::on_thread(addr, stop, serve),
@@ -355,11 +361,13 @@ impl Waits {
         let _left = self.server.ended();
     }
 }
-fn watching(watched: bool) -> Config {
-    Config {
-        cancel_on_disconnect: watched,
-        disconnect_poll_interval: NonZeroDuration::new(support::BEYOND).unwrap(),
-        ..Config::default()
+fn watching(watched: bool) -> Monitoring {
+    if watched {
+        Monitoring::Disconnect(Disconnect {
+            poll_interval: NonZeroDuration::new(support::BEYOND).unwrap(),
+        })
+    } else {
+        Monitoring::Off
     }
 }
 
@@ -380,11 +388,18 @@ fn whoever_waits_or_rests_sleeps_until_there_is_something() {
         });
     };
     for watched in [false, true] {
-        let mut config = watching(watched);
-        config.disconnect_poll_interval = Config::default().disconnect_poll_interval;
+        let mut config = Config::default();
         config.transport.clocks.monotonic = Some(clock.handle());
         config.exchange.head_timeouts.head = Timeout::After(support::BEYOND);
-        let waits = Waits::start(config, support::BEYOND);
+        let waits = Waits::start(
+            config,
+            if watched {
+                Monitoring::Disconnect(Disconnect::default())
+            } else {
+                Monitoring::Off
+            },
+            support::BEYOND,
+        );
         let (mut peer, reply) = waits.enter();
         sleeps("a handler that sleeps");
         reply.send(()).unwrap();
@@ -425,11 +440,11 @@ fn a_wait_ends_by_the_clock_of_the_server() {
             (far, far * 2, SOON, Err(Cancelled::DrainExpired)),
         ] {
             let clock = HandClock::new();
-            let mut config = watching(watched);
+            let mut config = Config::default();
             config.transport.clocks.monotonic = Some(clock.handle());
             config.transport.connection_timeout = Timeout::After(connection);
             config.admission.drain_timeout = Timeout::After(drain);
-            let waits = Waits::start(config, deadline);
+            let waits = Waits::start(config, watching(watched), deadline);
             let (_peer, _reply) = waits.enter();
             if drain == SOON {
                 eventually("a wait", || {
@@ -452,11 +467,11 @@ fn a_wait_ends_by_the_clock_of_the_server() {
 #[test]
 fn an_abort_ends_a_wait_that_a_stop_has_left_its_time() {
     for watched in [false, true] {
-        let mut config = watching(watched);
+        let mut config = Config::default();
         let clock = HandClock::new();
         config.transport.clocks.monotonic = Some(clock.handle());
         config.admission.drain_timeout = Timeout::After(support::BEYOND);
-        let waits = Waits::start(config, support::BEYOND * 2);
+        let waits = Waits::start(config, watching(watched), support::BEYOND * 2);
         let (_peer, _reply) = waits.enter();
         eventually("a wait", || {
             clock.waiting(straumr_test_support::Wait::One(support::BEYOND * 2))
@@ -475,9 +490,9 @@ fn an_answer_or_the_end_of_the_job_wakes_the_handler() {
     for watched in [false, true] {
         for answers in [false, true] {
             let clock = HandClock::new();
-            let mut config = watching(watched);
+            let mut config = Config::default();
             config.transport.clocks.monotonic = Some(clock.handle());
-            let waits = Waits::start(config, support::BEYOND);
+            let waits = Waits::start(config, watching(watched), support::BEYOND);
             let (_peer, reply) = waits.enter();
             // It has looked, and nothing else will wake it.
             eventually("a wait", || {
@@ -517,7 +532,7 @@ fn an_answer_that_comes_after_an_abort_is_too_late() {
     let (tell, told) = mpsc::channel();
     let aborts = stop.clone();
     let serve = move || {
-        let served = server.serve_with_context(move |_, _| {
+        let served = server.serve_with_context(Monitoring::Off, move |_, _| {
             let (late, stop, tell) = (Arc::clone(&late), aborts.clone(), tell.clone());
             Decision::ReadBody(move |_: Result<_, _>, ctx: &Context<'_>| {
                 let (reply, replied) = reply_channel();
@@ -528,7 +543,7 @@ fn an_answer_that_comes_after_an_abort_is_too_late() {
                 waited.map(|_| Response::new(straumr_server::FinalStatus::OK))
             })
         });
-        served.unwrap().survivors
+        served.unwrap().survivors()
     };
     let server = support::Running::on_thread(addr, stop, serve);
     let _peer = server.send(POST);
@@ -540,7 +555,7 @@ fn an_answer_that_comes_after_an_abort_is_too_late() {
 /// It is left alone for an hour then, and the answer comes all the same.
 #[test]
 fn a_client_that_sends_on_keeps_no_answer_back() {
-    let waits = Waits::start(watching(true), support::BEYOND);
+    let waits = Waits::start(Config::default(), watching(true), support::BEYOND);
     let (mut peer, reply) = waits.enter();
     let sender = peer.try_clone().unwrap();
     let sending = thread::spawn(move || {
@@ -564,9 +579,9 @@ fn a_client_that_sends_on_keeps_no_answer_back() {
 /// others have had.
 #[test]
 fn many_wait_one_after_the_other() {
-    let mut config = watching(true);
+    let mut config = Config::default();
     config.admission.max_connections = 64;
-    let waits = Waits::start(config, support::BEYOND);
+    let waits = Waits::start(config, watching(true), support::BEYOND);
     for round in 0..4 {
         let all: Vec<_> = (0..48).map(|_| waits.enter()).collect();
         for (at, (peer, reply)) in all.into_iter().enumerate() {
@@ -590,13 +605,14 @@ fn many_wait_one_after_the_other() {
 fn a_goodbye_behind_other_records_ends_the_wait() {
     use straumr_tls::{TlsStream, tls::ClientPolicy, tls::Connection};
     let id = straumr_server::tls::Identity::self_signed_loopback(&["localhost"]).unwrap();
-    let config = Config {
-        cancel_on_disconnect: true,
-        ..Config::default()
-    };
+    let config = Config::default();
     let server = Server::bind("127.0.0.1:0", config).unwrap();
     let server = server.with_tls(straumr_server::tls::Acceptor::new(id.clone()).unwrap());
-    let waits = Waits::serve(server, support::BEYOND);
+    let waits = Waits::serve(
+        server,
+        Monitoring::Disconnect(Disconnect::default()),
+        support::BEYOND,
+    );
     let trust = support::trusting(ClientPolicy::public(), &id);
     let trust = trust.build().unwrap();
     for more in [0, 1, 60_000, 66_000, 150_000] {

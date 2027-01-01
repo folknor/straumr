@@ -156,7 +156,7 @@ fn drive(
     false
 }
 
-fn h2_client(data: &[u8], marks: &mut Marks) {
+fn opened_client() -> ClientConn {
     let small = conn::Config::new()
         .try_stream_window(frame::INITIAL_WINDOW_SIZE)
         .unwrap();
@@ -174,6 +174,11 @@ fn h2_client(data: &[u8], marks: &mut Marks) {
     };
     let _outcome = c.send_request(&get, conn::AfterHeaders::End);
     let _outcome = c.send_request(&get, conn::AfterHeaders::More);
+    c
+}
+
+fn h2_client(data: &[u8], marks: &mut Marks) {
+    let mut c = opened_client();
     let expanded = expand_data(data);
     let data = expanded.as_deref().unwrap_or(data);
     let (peer, mut sent) = (peer_of(data), Vec::new());
@@ -350,8 +355,8 @@ const WORDS: &[&[u8]] = &[
     b"\x00\x00\x00\x04\x00\x00\x00\x00\x00",
     b"\x00\x00\x00\x04\x01\x00\x00\x00\x00",
     b"\x00\x00\x08\x06\x00\x00\x00\x00\x00",
-    // The answer to the PING that measures the round trip.
-    b"\x00\x00\x08\x06\x01\x00\x00\x00\x00straum\x00\x02",
+    // A generic ACK. The growth seed echoes the actual probe below.
+    b"\x00\x00\x08\x06\x01\x00\x00\x00\x00abcdefgh",
     b"\x00\x00\x04\x08\x00\x00\x00\x00\x00",
     b"\x01\x04\x00\x00\x00\x01",
     b"\x00\x00\x09\x01\x05\x00\x00\x00\x01",
@@ -383,13 +388,41 @@ fn h2_script(frames: &[Vec<u8>]) -> Vec<u8> {
         .collect()
 }
 
+// Echo the actual probe. Its opaque payload is private to the engine.
+fn probe_payload() -> [u8; 8] {
+    let mut client = opened_client();
+    let script = h2_script(&[
+        wire::built(wire::SETTINGS, wire::ACK, 0, &[]),
+        wire::built(wire::HEADERS, wire::END_HEADERS, 3, &[0x88]),
+        wire::built(wire::DATA, 0, 3, &[0; 16_384]).repeat(3),
+    ]);
+    let mut output = Vec::new();
+    assert!(!drive(
+        &mut client,
+        &script,
+        &peer_of(&script),
+        &mut output,
+        &mut Marks::default()
+    ));
+    let mut frames = output.strip_prefix(H2_PREFACE).unwrap();
+    while !frames.is_empty() {
+        straumr_fuzz_engine::turn();
+        let frame = wire::frame(frames).unwrap();
+        if frame.kind == wire::PING && frame.flags == 0 {
+            return frame.payload.try_into().unwrap();
+        }
+        frames = &frames[frame.len..];
+    }
+    panic!("window growth seed did not elicit a probe")
+}
+
 fn growing_window() -> Vec<u8> {
     let heads = [
         wire::built(wire::SETTINGS, wire::ACK, 0, &[]),
         wire::built(wire::HEADERS, wire::END_HEADERS, 3, &[0x88]),
     ]
     .concat();
-    let ping = wire::built(wire::PING, wire::ACK, 0, b"straum\x00\x02");
+    let ping = wire::built(wire::PING, wire::ACK, 0, &probe_payload());
     let split = u8::try_from(heads.len()).unwrap();
     [REPEAT_DATA, &[3, 0, split], &heads, &ping].concat()
 }
@@ -404,7 +437,7 @@ fn repeated_data_keeps_the_window_script_mutable() {
             wire::built(wire::SETTINGS, wire::ACK, 0, &[]),
             wire::built(wire::HEADERS, wire::END_HEADERS, 3, &[0x88]),
             wire::built(wire::DATA, 0, 3, &[fill; 16_384]).repeat(3),
-            wire::built(wire::PING, wire::ACK, 0, b"straum\x00\x02"),
+            wire::built(wire::PING, wire::ACK, 0, &probe_payload()),
         ]);
         assert_eq!(expand_data(&seed).unwrap(), expected);
     }

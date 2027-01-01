@@ -224,3 +224,6 @@ fn work(
         deliver(&reply, answer.map_err(Error::Script), events);
     }
 }
+
+#[cfg(test)]
+mod tests;

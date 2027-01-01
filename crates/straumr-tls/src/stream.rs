@@ -1,6 +1,6 @@
+use crate::stream::limits::{DRIVER_READ_CHUNK, DRIVER_WRITE_CHUNK, SIGNER_LISTEN_BYTES};
 #[cfg(test)]
 use crate::tls::TlsLimit;
-use crate::tls::limits::scheduling::{DRIVER_READ_CHUNK, DRIVER_WRITE_CHUNK, SIGNER_LISTEN_BYTES};
 use crate::tls::{Connection, Error, Readiness, Step, StreamStop};
 use alloc::vec::Vec;
 use core::fmt;
@@ -8,6 +8,14 @@ use std::io::{self, ErrorKind};
 use straumr_base::wipe;
 
 mod failure;
+#[cfg(all(test, feature = "ureq"))]
+pub(crate) fn marked_transport(error: io::Error) -> io::Error {
+    failure::opening(error)
+}
+#[cfg(all(test, feature = "ureq"))]
+pub(crate) fn earlier_panic() -> io::Error {
+    Failure::Panicked.error()
+}
 mod outcome;
 use drive::WireQueue;
 use failure::Failure;
@@ -38,9 +46,8 @@ use crate::tls::limits::MAX_QUIET_BYTES as MAX_QUIET;
 ///
 /// # Errors, and going on after one
 ///
-/// [`tls::Error::of`](crate::tls::Error::of) gives the TLS error behind an
-/// `io::Error` of this stream, and [`transport_error`] what the transport said
-/// where it is not the error itself.
+/// [`StreamFailure::of`] distinguishes TLS, transport and driver errors.
+/// Use [`Attempt`] to tell a retry from a terminal failure.
 ///
 /// Blocking calls can also return [`straumr_host::stream::deferred`] when attempts
 /// were inconclusive. Resume the same call on a later turn.
@@ -106,8 +113,9 @@ use crate::tls::limits::MAX_QUIET_BYTES as MAX_QUIET;
 /// of the wait callback. If a signer fails, cannot
 /// be waited for, or signs wrongly, that is an error of TLS, and the driver tries to send
 /// `internal_error` before returning the original error. A server has not seen the certificate of its client then. With a
-/// [`SigningKey::External`](crate::tls::SigningKey::External) nobody has failed, and
-/// nothing is sent.
+/// [`SigningKey::External`](crate::tls::SigningKey::External) that still needs a
+/// signature, construction fails before I/O. A caller that already supplied
+/// the signature can hand the rest of the handshake to a stream.
 ///
 /// If the transport panics in a call of an open stream, blocking or asynchronous, the panic goes
 /// on there and the stream has failed in both directions. It does not use the transport again.
@@ -263,10 +271,9 @@ impl<S> TlsStream<S> {
     }
     /// Nobody can wait for the signer, so there will be no signature. That is not
     /// the transport's doing, whose errors a caller may take for a timeout.
-    fn signer_lost(&mut self, error: io::Error) -> Error {
+    fn signer_lost(&mut self, error: io::Error) -> StreamStop {
         self.conn
-            .abort_with_alert(crate::tls::AlertDescription::InternalError);
-        crate::tls::SignerFailure::new(error).into()
+            .fail_locally(crate::tls::SignerFailure::new(error).into())
     }
     /// The TLS session, for what was negotiated and what became of it.
     ///
@@ -344,15 +351,17 @@ impl<S> TlsStream<S> {
     fn backlog(&self) -> usize {
         self.wire.pending().len() + self.conn.pending_output()
     }
-    #[cfg(feature = "ureq")]
-    pub(crate) fn reusable_client(&self) -> bool {
+    /// Whether both directions are open and TLS has no pending input,
+    /// plaintext, or output. A pool must also check its own buffers and
+    /// transport. This cannot predict whether the peer will send more.
+    pub fn is_quiescent(&self) -> bool {
         !self.input.is_set()
             && !self.output.is_set()
             && self.writes_open()
             && !self.conn.received_close_notify()
             && !self.output_owed()
             && self.plain.is_empty()
-            && self.conn.client_input_drained()
+            && self.conn.input_drained()
     }
 }
 
@@ -362,10 +371,11 @@ mod blocking;
 #[cfg(any(feature = "tokio", feature = "futures-io"))]
 mod crew;
 mod drive;
+mod limits;
 #[cfg(any(feature = "tokio", feature = "futures-io"))]
-pub use crew::{VerifierLimit, VerifierStats};
+pub use crew::{TlsWorkerFault, VerifierLimit, VerifierStats};
 #[cfg(any(feature = "tokio", feature = "futures-io"))]
-mod reactorless;
+mod promise;
 #[cfg(test)]
 mod tests;
 

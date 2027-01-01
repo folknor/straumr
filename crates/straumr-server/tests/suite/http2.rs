@@ -60,15 +60,10 @@ fn everywhere(test: impl Fn(At) + Sync) {
 use crate::support;
 use support::{AnyStop, BEYOND, Running, Stream, until_over};
 
-#[path = "../http2/cancellation.rs"]
 mod cancellation;
-#[path = "../http2/flow_control.rs"]
 mod flow_control;
-#[path = "../http2/limits.rs"]
 mod limits;
-#[path = "../http2/shutdown.rs"]
 mod shutdown;
-#[path = "../http2/workers.rs"]
 mod workers;
 
 struct Served {
@@ -142,7 +137,7 @@ fn start_with((kind, tls): At, app: App, set: impl Fn(&mut Setup)) -> Served {
             let first = Arc::clone(&stopped);
             let serve = move || {
                 let timeout = server.admission.drain_timeout;
-                let left = server.serve().unwrap().survivors;
+                let left = server.serve().unwrap().survivors();
                 if expect_expiry {
                     // A worker can discover expiry and unregister before the
                     // listener counts. In either order it owes the full wait.

@@ -36,7 +36,7 @@ pub(crate) fn build<'f>(
         bytes: Vec::new(),
         // One byte over the budget is enough for the scanner to refuse it, by
         // the limit that is broken first.
-        room: limits.max_head_bytes() + 1,
+        room: limits.max_head_bytes().0 + 1,
     };
     for part in start_line {
         out.put(part);

@@ -521,7 +521,7 @@ fn a_server_refuses_an_unsuccessful_or_damaged_ocsp_response() {
     let refused = |der| own.clone().stapled_ocsp_response(der).err().unwrap();
     let cause = OcspError::Unsuccessful(OcspErrorStatus::TryLater);
     let error = refused(vec![0x30, 3, 0x0a, 1, 3]);
-    assert_eq!(error, ConfigError::StapledOcsp(cause.clone()));
+    assert_eq!(error, crate::tls::StapleError::Ocsp(cause.clone()));
     assert_eq!(
         error.source().unwrap().downcast_ref::<OcspError>(),
         Some(&cause)
@@ -530,7 +530,7 @@ fn a_server_refuses_an_unsuccessful_or_damaged_ocsp_response() {
     for der in [vec![], vec![0x30, 3, 0x0a, 1]] {
         assert!(matches!(
             refused(der),
-            ConfigError::StapledOcsp(OcspError::Invalid(_))
+            crate::tls::StapleError::Ocsp(OcspError::Invalid(_))
         ));
     }
 }
@@ -547,14 +547,14 @@ fn an_ocsp_response_is_held_to_the_versions_that_send_it() {
     let refused = |size| own.clone().stapled_ocsp_response(vec![0; size]).err();
     assert_eq!(
         refused((1 << 24) - 4),
-        Some(ConfigError::StatusTooLarge {
+        Some(crate::tls::StapleError::StatusTooLarge {
             size: 1 << 24,
             maximum: (1 << 24) - 1
         })
     );
     assert!(matches!(
         refused((1 << 24) - 5),
-        Some(ConfigError::StapledOcsp(_))
+        Some(crate::tls::StapleError::Ocsp(_))
     ));
 
     let key = p256_key(b"large-ocsp");
@@ -835,7 +835,7 @@ fn a_refusal_of_the_offer_says_what_was_offered() {
         for version in config.offer().versions() {
             assert!(said.contains(&format!("{version}")), "{said}");
         }
-        for group in &config.offer().groups {
+        for group in config.offer().groups() {
             assert!(said.contains(group.name()), "{said}");
         }
         for suite in &config.offer().cipher_suites {

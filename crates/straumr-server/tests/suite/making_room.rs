@@ -128,7 +128,7 @@ fn start_with(
                     }
                     Decision::Respond(answer())
                 });
-                served.unwrap().survivors
+                served.unwrap().survivors()
             };
             Running::on_thread(addr, stop, serve).any()
         }

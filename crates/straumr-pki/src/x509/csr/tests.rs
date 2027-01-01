@@ -507,6 +507,38 @@ fn a_request_with_an_unknown_key_can_be_looked_at() {
 }
 
 #[test]
+fn a_request_with_unsupported_pss_defaults_preserves_the_cause() {
+    let algorithm = encode_sequence(
+        &[
+            encode_oid(straumr_crypto::algorithm_oid::ID_RSASSA_PSS),
+            encode_sequence(&[]),
+        ]
+        .concat(),
+    );
+    let rsa = crate::test_util::rsa_test_key_a();
+    let key = encode_sequence(
+        &[
+            algorithm,
+            encode_bit_string(&rsa.public_key().to_pkcs1_der()),
+        ]
+        .concat(),
+    );
+    let name = DistinguishedName::common_name("request");
+    let info = [encode_integer(&[0]), name.to_der(), key, attributes(&[])];
+    let der = [
+        encode_sequence(&info.concat()),
+        CertSigner::Rsa(&rsa).algorithm_identifier(),
+        encode_bit_string(&[1]),
+    ];
+    let csr = CertificationRequest::from_der(encode_sequence(&der.concat())).unwrap();
+    assert!(csr.public_key().is_none());
+    assert_eq!(
+        csr.verify_self_signed().unwrap_err(),
+        Error::UnsupportedPssParameters
+    );
+}
+
+#[test]
 fn csr_empty_extension_requests() {
     let key = ec_signer_key();
     let csr = CertificationRequest::request_hosts(

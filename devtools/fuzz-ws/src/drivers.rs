@@ -91,9 +91,9 @@ fn frames(mut bytes: &[u8]) -> Frames {
     while !bytes.is_empty() {
         straumr_fuzz_engine::turn();
         let (h, n) = FrameHeader::decode(bytes).unwrap().expect("whole frames");
-        let end = n + usize::try_from(h.payload_len).expect("a payload in memory fits usize");
-        if h.opcode != Opcode::Pong {
-            all.push((h.opcode, bytes[n..end].to_vec()));
+        let end = n + usize::try_from(h.payload_len()).expect("a payload in memory fits usize");
+        if h.opcode() != Opcode::Pong {
+            all.push((h.opcode(), bytes[n..end].to_vec()));
         }
         bytes = &bytes[end..];
     }
@@ -107,7 +107,14 @@ fn stream(data: &[u8]) -> Option<(Line, &[u8])> {
     let mut wire = Wire::new(answers);
     wire.push(Duration::ZERO, input);
     wire.end(Duration::ZERO, Over::Eof);
-    Some((Line::new(wire, Virtual::new(false), Duration::ZERO), input))
+    Some((
+        Line::new(
+            wire,
+            Virtual::new(false, straumr_fuzz_engine::turn),
+            Duration::ZERO,
+        ),
+        input,
+    ))
 }
 
 fn check(input: &[u8], messages: &[Message], end: End, output: &[u8], marks: &mut Marks) {
@@ -306,7 +313,7 @@ pub fn open(
 
 pub fn route(url: &str, host: &str) -> Result<(), straumr_ws::UrlError> {
     // That of the system keeps its timers on a thread, and a target has only its own.
-    let dialer = local(host, None, true).with_clock(Virtual::new(true));
+    let dialer = local(host, None, true).with_clock(Virtual::new(true, straumr_fuzz_engine::turn));
     match blocking::dial(url, &straumr_ws::ClientHandshake::template(), &dialer) {
         Err(e) => match e.reason {
             straumr_ws::DialError::Url(error) => Err(error),
@@ -334,7 +341,7 @@ pub fn refused(url: &str) {
 }
 
 fn dialled(line: Line) {
-    let clock = Virtual::new(false);
+    let clock = Virtual::new(false, straumr_fuzz_engine::turn);
     let mut ws = open(line, clock, Keepalive::new());
     ws.get_mut()
         .set_read_timeout(straumr_base::time::Timeout::After(Duration::ZERO));

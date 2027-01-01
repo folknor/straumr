@@ -21,7 +21,7 @@ pub use failure::{
 };
 pub use options::{DialContext, DialOptions};
 #[cfg(feature = "blocking")]
-pub use reactor::{AsyncIoStream, SharedSocket};
+pub use reactor::SharedSocket;
 use tuning::{ANSWERS, LIVE, STARTS};
 pub use tuning::{DEFAULT_ATTEMPT_DELAY, DEFAULT_CONNECT_TIMEOUT, DEFAULT_TCP_KEEPALIVE};
 
@@ -44,10 +44,11 @@ pub enum Driver {
     #[cfg(feature = "tokio")]
     Tokio,
 }
-#[non_exhaustive]
-pub enum Socket {
+/// A connected TCP stream on the selected reactor.
+pub struct Socket(Registered);
+enum Registered {
     #[cfg(feature = "blocking")]
-    AsyncIo(AsyncIoStream),
+    AsyncIo(reactor::AsyncIoStream),
     #[cfg(feature = "tokio")]
     Tokio(tokio_util::compat::Compat<tokio::net::TcpStream>),
 }
@@ -59,11 +60,11 @@ impl std::fmt::Debug for Socket {
 
 macro_rules! each {
     ($socket:expr, $cx:expr, $s:ident => $do:expr) => {
-        match $socket.get_mut() {
+        match &mut $socket.get_mut().0 {
             #[cfg(feature = "blocking")]
-            Socket::AsyncIo($s) => $do,
+            Registered::AsyncIo($s) => $do,
             #[cfg(feature = "tokio")]
-            Socket::Tokio($s) => straumr_host::stream::poll_stream($do, $cx),
+            Registered::Tokio($s) => straumr_host::stream::poll_stream($do, $cx),
         }
     };
 }
@@ -95,11 +96,11 @@ impl AsyncWrite for Socket {
 impl Socket {
     /// Remove the socket from its reactor and return it in blocking mode.
     pub fn into_std(self) -> io::Result<std::net::TcpStream> {
-        let socket = match self {
+        let socket = match self.0 {
             #[cfg(feature = "blocking")]
-            Self::AsyncIo(s) => s.into_std()?,
+            Registered::AsyncIo(s) => s.into_std()?,
             #[cfg(feature = "tokio")]
-            Self::Tokio(s) => s.into_inner().into_std()?,
+            Registered::Tokio(s) => s.into_inner().into_std()?,
         };
         socket.set_nonblocking(false)?;
         Ok(socket)

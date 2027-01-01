@@ -507,7 +507,3 @@ impl RsaPrivateKey {
         s.signature(em, self.public.k)
     }
 }
-
-#[cfg(test)]
-#[path = "tests/key.rs"]
-mod tests;

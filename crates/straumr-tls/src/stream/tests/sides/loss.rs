@@ -87,7 +87,8 @@ fn an_interrupted_read_after_a_failed_write_is_not_the_end() {
     s.get_mut().full = ErrorKind::BrokenPipe;
     room(&mut s, 0);
     assert!(matches!(tasks.write(&mut s, b"x"), Poll::Ready(Ok(1))));
-    s.get_mut().cues(READ, [(ONCE * 3, Cue::Interrupted)]);
+    s.get_mut()
+        .cues(Direction::Read, [(ONCE * 3, Cue::Interrupted)]);
     for _ in 0..3 {
         tasks.woken();
         assert!(tasks.read(&mut s).is_pending());
@@ -108,14 +109,15 @@ fn a_transport_that_puts_reads_off_hides_no_answer_and_no_failed_write() {
         s.get_mut().full = ErrorKind::BrokenPipe;
         room(&mut s, 0);
         assert!(matches!(tasks.write(&mut s, b"x"), Poll::Ready(Ok(1))));
-        s.get_mut().cues(READ, [(usize::MAX, Cue::PutOff)]);
+        s.get_mut()
+            .cues(Direction::Read, [(usize::MAX, Cue::PutOff)]);
         for _ in 1..ONCE {
             tasks.woken();
             assert!(tasks.read(&mut s).is_pending());
             assert!(tasks.woken().0);
         }
         if found {
-            s.get_mut().cues(READ, []);
+            s.get_mut().cues(Direction::Read, []);
             s.get_mut().say(b"answer");
             assert!(matches!(tasks.read(&mut s), Poll::Ready(Ok(()))));
         } else {
@@ -136,7 +138,7 @@ fn a_turn_for_others_is_no_look_after_a_failed_write() {
     s.get_mut().piece = 1;
     assert!(tasks.read(&mut s).is_pending());
     s.get_mut().piece = usize::MAX;
-    s.get_mut().cues(READ, [(ONCE - 1, Cue::PutOff)]);
+    s.get_mut().cues(Direction::Read, [(ONCE - 1, Cue::PutOff)]);
     for _ in 1..ONCE {
         assert!(tasks.read(&mut s).is_pending());
     }
@@ -189,7 +191,7 @@ fn a_caller_with_a_limit_of_its_own_waits_past_lost_output() {
             assert_eq!(lost, LOST);
             assert!(!tasks.woken().0 && s.get_ref().wakers[0].is_some());
         }
-        s.get_mut().cues(READ, [(1, Cue::PutOff)]);
+        s.get_mut().cues(Direction::Read, [(1, Cue::PutOff)]);
         let mut cx = Context::from_waker(Waker::noop());
         let asked = straumr_host::stream::ask(&mut cx, |_| read_on(&tasks, &mut s).0);
         assert!(matches!(asked, straumr_host::stream::Asked::PutOff));
@@ -401,7 +403,7 @@ fn the_search_for_last_words_is_as_long_as_since_the_last_byte() {
             s.get_mut().inbox.truncate(1);
             let runs: VecDeque<_> = runs.iter().copied().collect();
             let bytes = runs.iter().filter(|(_, cue)| *cue == Go).count();
-            s.get_mut().script[READ] = runs;
+            s.get_mut().script[Direction::Read as usize] = runs;
             for n in 0..pending {
                 let task = &tasks[whose(n, pending)];
                 task.woken();
@@ -412,7 +414,10 @@ fn the_search_for_last_words_is_as_long_as_since_the_last_byte() {
             }
             let task = &tasks[whose(pending, pending)];
             assert_eq!(failed(task.read(&mut s)), ErrorKind::BrokenPipe, "{row}");
-            assert!(s.get_ref().script[READ].is_empty(), "{row}");
+            assert!(
+                s.get_ref().script[Direction::Read as usize].is_empty(),
+                "{row}"
+            );
             assert_eq!(s.get_ref().inbox.is_empty(), bytes == 1, "{row}");
         }
     }

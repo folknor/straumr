@@ -16,14 +16,18 @@ pub(in crate::pac::script) fn lookup(name: &str) -> Found {
         .map_err(|error| error.kind())
 }
 
-#[test]
-fn the_resolver_of_the_system_knows_this_host() {
-    straumr_test_support::require_loopback_lookup();
-    let found = lookup("localhost").unwrap();
-    assert!(found.iter().any(IpAddr::is_loopback), "{found:?}");
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn the_resolver_of_the_system_knows_this_host() {
+        straumr_test_support::require_loopback_lookup();
+        let found = lookup("localhost").unwrap();
+        assert!(found.iter().any(IpAddr::is_loopback), "{found:?}");
+    }
 
-#[test]
-fn what_cannot_be_a_name_is_missing() {
-    assert_eq!(lookup("a\0b"), Err(Unresolved::Missing));
+    #[test]
+    fn what_cannot_be_a_name_is_missing() {
+        assert_eq!(lookup("a\0b"), Err(Unresolved::Missing));
+    }
 }

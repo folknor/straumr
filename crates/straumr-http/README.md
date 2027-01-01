@@ -164,7 +164,7 @@ cfg.addresses.insert("localhost", "127.0.0.1:8080".parse()?)?;
   timeout to `Timeout::Off` disables it without arming a timer, and there is no
   other way to say so. Those that cannot be zero take a `Timeout<NonZeroDuration>`. Pass a caller
   deadline with `BlockingClient::send_within` or `Client::send_within` on Tokio.
-  For Tokio, use `Driver::Tokio.clock()` in the same runtime or share an explicit clock.
+  For Tokio, call `Driver::Tokio.try_clock()` in the same runtime and handle a missing timer driver or share an explicit clock.
 - **Threads for blocking calls**: Every name lookup by the system and every load of the
   roots of a default `TlsPolicy` runs on a thread of its own, `straumr-offload`, with either
   driver and whatever features other crates enable. So neither needs a thread of Tokio's

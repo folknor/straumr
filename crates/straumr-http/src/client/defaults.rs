@@ -114,10 +114,7 @@ fn documented_defaults_are_those_of_the_code() {
 
 #[test]
 fn settings_tables() {
-    use crate::{
-        limits::EXCESS_TIME,
-        tuning::{KNOWN_PATH_BYTES, KNOWN_PATHS},
-    };
+    use crate::tuning::pool::{EXCESS_TIME, KNOWN_PATH_BYTES, KNOWN_PATHS};
     let cfg = Config::default();
     let dial = crate::socket::DialOptions::default();
     assert!(dial.dns.shares_with(&cfg.dial.dns));
@@ -223,7 +220,7 @@ fn guide_http() {
         contains_once(SECURITY, &claim);
     }
     let lines = straumr_http_core::Limits::default();
-    assert_eq!(lines.max_start_line(), lines.max_field_line());
+    assert_eq!(lines.max_start_line().0, lines.max_field_line().0);
     let permits = crate::socket::DnsPool::default().capacity();
     contains_once(
         include_str!("../../../straumr-dial/src/socket/dns.rs"),

@@ -11,6 +11,21 @@ macro_rules! byte_enum {
     ($(#[$attr:meta])* pub enum $name:ident {
         $($(#[$doc:meta])* $variant:ident = $value:expr,)*
     }
+    fn $decode:ident, fn $code:ident) => {
+        byte_enum! { $(#[$attr])* pub enum $name {
+            $($(#[$doc])* $variant = $value,)*
+        } fn $decode }
+        impl $name {
+            fn $code(self) -> straumr_crypto::der::SmallCode {
+                match self {
+                    $(Self::$variant => const { straumr_crypto::der::SmallCode::new($value).expect("one-octet code") },)*
+                }
+            }
+        }
+    };
+    ($(#[$attr:meta])* pub enum $name:ident {
+        $($(#[$doc:meta])* $variant:ident = $value:expr,)*
+    }
     $(#[$method:meta])* $vis:vis fn $decode:ident) => {
         $(#[$attr])*
         #[repr(u8)]
@@ -30,6 +45,8 @@ macro_rules! byte_enum {
     };
 }
 
+#[doc(hidden)]
+pub mod bundle;
 #[doc(hidden)]
 pub mod cert;
 pub(crate) mod crl;
@@ -56,6 +73,7 @@ mod names;
 pub(crate) mod signer;
 pub use names::{DnsBase, DnsPattern, EmailBase, Mailbox, Uri, UriBase};
 pub use prepared::Prepared;
+pub(crate) use prepared::Tbs;
 pub(crate) mod time;
 pub(crate) use time::Window;
 
@@ -66,9 +84,9 @@ pub use crl::{
 pub use csr::{AuthorizedRequest, CertificationRequest, RequestReview, VerifiedRequest};
 pub use error::{DocumentLimit, Error, ParseLimit, UnsupportedExtension};
 pub use extension::{
-    ConstraintSet, DeclaredRole, DnsSubtree, EmailSubtree, ExtendedKeyUsage, Extension,
-    HostSubtree, IpSubtree, KeyIdentifier, KeyPurpose, KeyUsage, KeyUsageBit, KeyUsageBits,
-    NameConstraints, NameSubtrees, PolicyOid, Subtree,
+    CertificateCount, ConstraintSet, DeclaredRole, DnsSubtree, EmailSubtree, ExtendedKeyUsage,
+    Extension, HostSubtree, IpSubtree, KeyIdentifier, KeyPurpose, KeyUsage, KeyUsageBit,
+    KeyUsageBits, NameConstraints, NameSubtrees, PolicyOid, Subtree,
 };
 pub use fault::Fault;
 pub use general_name::{GeneralName, GeneralNameForm, GeneralNameForms};

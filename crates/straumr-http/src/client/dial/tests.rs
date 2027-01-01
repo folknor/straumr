@@ -1,6 +1,6 @@
 //! Callers that are kept and not polled, at each point where others wait for them.
 use super::*;
-use crate::{OriginHost, tuning::OFFER_TIME};
+use crate::{OriginHost, tuning::pool::OFFER_TIME};
 use futures_lite::future::{block_on, poll_once};
 use std::sync::atomic::AtomicUsize;
 use straumr_base::time::Timeout;
@@ -29,6 +29,7 @@ struct Steps {
     go: Semaphore,
     ends: Vec<Ends>,
     dials: AtomicUsize,
+    closes: Arc<AtomicUsize>,
     peers: std::sync::Mutex<Vec<DuplexStream>>,
     /// Called in the middle of a poll, once the dial may go on.
     during: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -39,6 +40,7 @@ struct Steps {
 
 struct Io {
     inner: tokio_util::compat::Compat<DuplexStream>,
+    closes: Arc<AtomicUsize>,
     closing: Option<Box<dyn FnOnce() + Send>>,
 }
 impl Drop for Io {
@@ -69,6 +71,7 @@ impl futures_lite::AsyncWrite for Io {
         Pin::new(&mut self.inner).poll_flush(cx)
     }
     fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.closes.fetch_add(1, SeqCst);
         Pin::new(&mut self.inner).poll_close(cx)
     }
 }
@@ -110,6 +113,7 @@ impl Connector for Steps {
             self.peers.lock().unwrap().push(peer);
             let io = Io {
                 inner: io.compat(),
+                closes: Arc::clone(&self.closes),
                 closing: self.closing.lock().unwrap().take(),
             };
             let mut transport = Transport::origin(io, HttpProtocol::Http2);
@@ -158,6 +162,7 @@ impl Scene {
             go: Semaphore::new(0),
             ends: ends.to_vec(),
             dials: AtomicUsize::new(0),
+            closes: Arc::default(),
             peers: std::sync::Mutex::default(),
             during: std::sync::Mutex::default(),
             closing: std::sync::Mutex::default(),
@@ -520,7 +525,9 @@ async fn what_nobody_takes_over_is_not_kept() {
     let other = || scene.at("b.test", None, straumr_base::time::Timeout::Off);
     let full = ErrorKind::PoolFull(crate::PoolLimit::Connections);
     assert_eq!(kind(other().await), full);
+    assert_eq!(scene.steps.closes.load(SeqCst), 0);
     paused::pass(HANDOVER_TIME).await;
+    assert_eq!(scene.steps.closes.load(SeqCst), 1);
     let mut elsewhere = other();
     assert!(poll_once(&mut elsewhere).await.is_none());
     assert_eq!(scene.dials(), 2);

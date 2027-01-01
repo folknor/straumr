@@ -136,8 +136,7 @@ impl<'a> Response<'a> {
             .map(|issuer| issuer.certificate().to_der().to_vec())
             .collect();
         Ok(Prepared::new(
-            tbs,
-            signer.signer().algorithm(),
+            crate::x509::Tbs::response(tbs, signer.signer().algorithm()),
             signer.certificate().decoded_key(),
             move |fields| {
                 let response = OcspResponse::from_der(encode_response(fields, &certs))

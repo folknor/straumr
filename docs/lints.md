@@ -26,11 +26,11 @@ Left out, on purpose:
   proven-infallible internals are written with what they forbid. The exception is
   what a peer talks to: `crates/straumr-tls/src/lib.rs` denies `unwrap_used`, `expect_used`,
   `panic`, `unreachable`, `todo` and `unimplemented` for its modules `tls` and `stream`,
-  `crates/straumr-pki/src/lib.rs` for its module `pki`,
+  `crates/straumr-pki/src/lib.rs` for its modules `pki`, `x509` and `signature_registry`,
   and `crates/straumr-server/src/{web,streaming}.rs` and `crates/straumr-server/src/blocking/{park,outbox}.rs` for the
   application, the streaming connections and what parked ones rest on,
   outside of tests. `clippy.toml` leaves tests out of the first three, so a module can deny all six in every build. Those of
-  `straumr-tls` do, and the library is held to them as it is built for its tests too. There is no such setting for `unreachable`: a test
+  `straumr-tls` and `straumr-pki` do, and the library is held to them as it is built for its tests too. There is no such setting for `unreachable`: a test
   there says with `panic!` what it found. State there is held in a type that has what it needs, or its lack is
   an `Error`. The lints do not see an index out of range, a slice of the wrong length, an
   overflow or an `assert!`, nor what the functions of other modules and crates do.
@@ -242,7 +242,9 @@ integers and the hex module in test support are outside the rule.
 
 A limit, a default or an interval has one home in each of these crates, with the reason for it beside
 it: `src/tuning.rs` in `straumr-http-core` and `straumr-server`, with `src/h2/tuning.rs` in the former for HTTP/2, and in `straumr-tls` `src/tls/limits.rs`
-for the engines. Trust limits live in `straumr-pki`, in the `limits.rs` of each module that goes by them. WebSocket keeps its public and private choices in
+for the engines, `src/stream/limits.rs` for the drivers and `src/tls/keylog/limits.rs` for the writer.
+Shared wire sizes live in `src/tls/limits/wire.rs`, below the codec. `tls-ureq-owner` keeps the dependency on ureq
+inside the optional connector and its crate root. Trust limits live in `straumr-pki`, in the `limits.rs` of each module that goes by them. WebSocket keeps its public and private choices in
 `src/tuning.rs`. `ws-tuning-owner` covers qualified durations, public declarations
 and literal reservation hints. HTTP client defaults live in `src/limits.rs` and `src/tuning.rs`, socket defaults in
 `straumr-dial/src/socket/tuning.rs` under `http-client-tuning-owner`. `straumr-sftp` has `src/limits.rs` and the rule
@@ -328,6 +330,9 @@ for each, `proxy-layer-words` to `proxy-layer-connector`, and it finds a path to
 A file that no rule names is held to the first layer, so a new module gets its place in `brokkr.toml`.
 What failed is told in the words of the first two, so `error` stands beside them: it names them, they name
 it, and `proxy-layer-errors` finds the name of anything later in it.
+`proxy-layer-protocols` also catches references to straumr-dial and the error and result
+types of connections, routes and lookups. Conversions from those errors belong with
+the connector. `tests-in-modules` applies throughout the proxy crate.
 
 They go by the module that a path names. So `proxy-names-the-owner` finds whatever does not show it: an
 item by way of the root of the crate, a `use` of several modules at once, all that a parent has, and a path over

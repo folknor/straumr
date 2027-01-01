@@ -58,7 +58,7 @@ fn http_date(data: &[u8], marks: &mut Marks) {
     let answer = match (delay(text.as_bytes()), date(text.as_bytes(), Some(now))) {
         (Some(delay), _) => {
             marks.reached("delay");
-            Some(RetryAfter::DelaySeconds(delay))
+            Some(RetryAfter::Delay(std::time::Duration::from_secs(delay)))
         }
         (None, date) => date.map(|(_, seconds)| RetryAfter::At(at(seconds))),
     };
@@ -67,7 +67,7 @@ fn http_date(data: &[u8], marks: &mut Marks) {
     for second in [now, seconds.unwrap_or(0)] {
         let shown = second.min(LAST);
         let shown = write(Form::Fixdate, shown / DAY, &clock(shown % DAY));
-        assert_eq!(HttpDate::at(at(second)).as_str(), shown);
+        assert_eq!(HttpDate::clamped(at(second)).as_str(), shown);
     }
 }
 

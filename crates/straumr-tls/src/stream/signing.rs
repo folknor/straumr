@@ -1,6 +1,6 @@
 //! What a handshake on a thread waits for while a signer works.
+use crate::stream::limits::{SIGNER_FIRST_PAUSE, SIGNER_LONGEST_PAUSE, SIGNER_PAUSE_PART};
 use crate::tls::Readiness;
-use crate::tls::limits::scheduling::{SIGNER_FIRST_PAUSE, SIGNER_LONGEST_PAUSE, SIGNER_PAUSE_PART};
 use core::time::Duration;
 use std::io;
 
@@ -39,6 +39,8 @@ impl From<io::Result<()>> for Awaited {
 /// room, so a read of nothing is the end of the input.
 pub struct SignerInput<'a> {
     buf: &'a mut [u8],
+    // A callback can read and then return Interrupted. The count must
+    // survive independently of its return value so no peer input is lost.
     filled: &'a mut Option<usize>,
 }
 impl<'a> SignerInput<'a> {

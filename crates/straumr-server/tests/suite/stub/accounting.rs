@@ -89,7 +89,7 @@ fn stub_verification_bounds_the_report_and_omits_extension_tokens() {
         (1..=8).map(|i| (i, 1)).collect::<Vec<_>>()
     );
     let first = report.first_unmatched.unwrap();
-    assert_eq!(first.method, "extension");
+    assert_eq!(first.method, None);
     assert!(!first.retained);
     assert_eq!(stub.remaining(), vec![1; 1024]);
     let error = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(stub))).unwrap_err();

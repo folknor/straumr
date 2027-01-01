@@ -95,7 +95,7 @@ fn pss_signature_params_select_the_verifier() {
         assert!(Certificate::from_der(leaf.to_der().to_vec()).is_ok());
         leaf.verify_signature_with(&ca_rsa).unwrap();
         let algo = crate::signature_registry::resolve(&ca_rsa, &alg)
-            .map(crate::signature_registry::AlgorithmId::certificate)
+            .map(|pair| crate::signature_registry::AlgorithmId::certificate(pair).unwrap())
             .unwrap();
         assert_eq!(algo, id);
         assert!(policy.permits_name(crate::signature_registry::Use::Chain, algo, &ca_rsa));
@@ -228,8 +228,10 @@ fn pss_salt_shorter_than_restricted_key_salt_is_refused() {
     let mut rng = crate::test_util::drbg(b"cert-pss-salt", b"n");
     let salt = |salt_len| {
         PssParams::new(
-            straumr_crypto::hash::HashId::Sha256,
-            straumr_crypto::hash::HashId::Sha256,
+            straumr_crypto::rsa::PssDigests {
+                message: straumr_crypto::hash::HashId::Sha256,
+                mask: straumr_crypto::hash::HashId::Sha256,
+            },
             salt_len,
         )
     };
@@ -308,12 +310,12 @@ fn pss_signature_without_params_is_unsupported() {
         );
         assert_eq!(
             cert.signature_algorithm().err(),
-            Some(Error::UnsupportedAlgorithm)
+            Some(Error::UnsupportedPssParameters)
         );
         let pub_key = cert.subject_public_key().unwrap();
         assert_eq!(
             cert.verify_signature_with(&pub_key).err(),
-            Some(Error::UnsupportedAlgorithm)
+            Some(Error::UnsupportedPssParameters)
         );
         // The rest of the certificate remains inspectable.
         assert_eq!(
@@ -365,7 +367,7 @@ fn openssl_pss_sha384_fixtures_verify() {
         cert.verify_signature_with(key).unwrap();
         assert_eq!(
             crate::signature_registry::resolve(key, &want)
-                .map(crate::signature_registry::AlgorithmId::certificate)
+                .map(|pair| crate::signature_registry::AlgorithmId::certificate(pair).unwrap())
                 .unwrap(),
             id
         );

@@ -21,7 +21,7 @@ pub(super) enum Mode {
 
 pub(super) struct Proposal<'a> {
     pub suites: Vec<crate::tls::SupportedCipherSuite>,
-    pub groups: Vec<crate::tls::NamedGroup>,
+    pub groups: crate::tls::plan::Groups,
     pub schemes: Vec<SignatureScheme>,
     pub advice: &'a Advice,
     pub common: &'a ClientCommon,
@@ -32,7 +32,7 @@ pub(super) struct Proposal<'a> {
 pub(super) struct Advertisement {
     wire: ClientHello,
     pub(super) suites: Vec<crate::tls::SupportedCipherSuite>,
-    pub(super) groups: Vec<crate::tls::NamedGroup>,
+    pub(super) groups: crate::tls::plan::Groups,
     pub(super) schemes: Vec<SignatureScheme>,
     pub(super) alpn: AlpnOffer,
     pub(super) limit: Option<RecordSizeLimit>,
@@ -52,7 +52,7 @@ impl Proposal<'_> {
         if let Some(host) = sni_host_name(name) {
             extensions.push(ext::try_server_name(host)?);
         }
-        extensions.push(ext::local_groups(&groups));
+        extensions.push(ext::local_groups(groups.offered()));
         extensions.push(ext::signature_algorithms_list(&schemes));
         let mut old = true;
         let mut version = ProtocolVersion::TLSv1_2;

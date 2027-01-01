@@ -163,7 +163,7 @@ fn websocket_response_corpus_matches_http_client_heads() {
         // A CONNECT client distinguishes a syntactically valid but
         // unsolicited 101 from a malformed response to the same request.
         let mut tunnel = Handshake::new(&proxy, &target).unwrap();
-        let Step::Send(request) = tunnel.step() else {
+        let Step::Send { bytes: request, .. } = tunnel.step().unwrap() else {
             panic!()
         };
         let n = request.len();
@@ -205,7 +205,7 @@ fn websocket_response_corpus_matches_http_client_heads() {
         let result = parse_response_head(
             wire,
             &Limits::new(),
-            straumr_http_core::Method::GET,
+            straumr_http_core::h1::ResponseContext::origin(straumr_http_core::Method::GET),
             &mut fields,
         );
         let mut client = ClientConn::new();

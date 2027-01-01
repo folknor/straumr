@@ -128,7 +128,7 @@ impl Table {
                 table.proxies.set(slot, proxy);
             }
         }
-        if let Some((_, bytes)) = get("NO_PROXY") {
+        if let Some((_, bytes)) = get(crate::environment::BYPASS) {
             table.bypass = Bypass::bytes(bytes, Dialect::NoProxy);
         }
         table

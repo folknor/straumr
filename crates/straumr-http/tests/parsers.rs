@@ -59,7 +59,7 @@ proptest! {
         let mut scratch = [straumr_http_core::FieldSpan::default();64];
         let limits = straumr_http_core::Limits::new();
         drop(h1::parse_request_head(&payload,&limits,&mut scratch));
-        drop(h1::parse_response_head(&payload,&limits,straumr_http_core::Method::GET,&mut scratch));
+        drop(h1::parse_response_head(&payload,&limits,straumr_http_core::h1::ResponseContext::origin(straumr_http_core::Method::GET),&mut scratch));
     }
     #[cfg(any(feature = "blocking", feature = "tokio"))]
     #[test]

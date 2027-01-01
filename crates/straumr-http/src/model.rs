@@ -2,7 +2,7 @@
 use straumr_base::ids::*;
 use straumr_tls::model::TlsCause;
 
-use straumr_dial::model::SocketFailure;
+use straumr_host::failure::SocketFailure;
 
 /// How a client connection ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

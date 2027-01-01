@@ -15,7 +15,7 @@ use straumr_base::time::Reading;
 use straumr_base::{RankedGuard, panics::discard, wakers::wake_all};
 use straumr_diagnostics::report;
 
-use crate::tuning::{KNOWN_PATH_BYTES, KNOWN_PATHS, OFFER_TIME};
+use crate::tuning::pool::{KNOWN_PATH_BYTES, KNOWN_PATHS, OFFER_TIME};
 
 type Origins = HashMap<Arc<url::Origin>, Origin>;
 
@@ -96,7 +96,7 @@ struct Wanted {
 }
 
 /// All that the pool asks of a connection. As a trait object it ends what the compiler looks
-/// through for `Send` in whoever has a client: see `session::pipe::Room`. The box is made once for
+/// through for `Send` in whoever has a client: see `session::admission::Room`. The box is made once for
 /// each connection.
 trait Pooled: Send + Sync {
     fn reserve_at(&self, now: Reading, claim: Claim<'_>) -> Option<Reservation>;
@@ -619,6 +619,7 @@ impl Pool {
                 };
                 own.watch(cx.waker());
                 let now = straumr_base::time::now(clock.as_ref());
+                let finished; // Outlives the lock even on unwind.
                 let origins = self.lock();
                 if let Some(error) = own.failure() {
                     let reused = origins
@@ -642,7 +643,8 @@ impl Pool {
                     return Poll::Ready(Ok(Checkout::Reused(place)));
                 }
                 let hidden = origin.of(route).any(|c| c.entry.has_room());
-                let (action, finished) =
+                let action;
+                (action, finished) =
                     own.decide(scheduler::fell_back(origin.live(route)), hidden, now);
                 match action {
                     Admission::Independent => {

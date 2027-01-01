@@ -13,9 +13,7 @@ use crate::time::Deadline;
 #[cfg(feature = "tls")]
 use crate::time::Halt;
 #[cfg(feature = "web")]
-use std::{cell::Cell, sync::Arc};
-#[cfg(feature = "web")]
-use straumr_base::time::Clock;
+use std::sync::Arc;
 use straumr_base::time::Remaining;
 
 pub(crate) enum Outlet {
@@ -93,23 +91,17 @@ impl Outlet {
 pub(crate) struct Plain {
     socket: Endpoint,
     outlet: Outlet,
-    /// When the next write has to end, if that is queued.
-    #[cfg(feature = "web")]
-    end: Cell<Deadline>,
 }
 impl Plain {
     pub fn new(socket: Endpoint) -> Self {
         Self {
             socket,
             outlet: Outlet::Socket,
-            #[cfg(feature = "web")]
-            end: Cell::new(Deadline::Never),
         }
     }
     #[cfg(feature = "web")]
     pub fn set_outlet(&mut self, outlet: Outlet) {
         self.outlet = outlet;
-        self.end.set(Deadline::Never);
     }
     #[cfg(feature = "web")]
     pub fn outlet(&self) -> &Outlet {
@@ -121,7 +113,7 @@ impl Plain {
     /// The end of the output, which waits for nothing.
     pub fn finish(&self) -> io::Result<()> {
         self.outlet
-            .finish(|| (&self.socket).finish_writing(Remaining::Unlimited))
+            .finish(|| (&self.socket).finish_writing(Remaining::Unlimited.into()))
     }
 }
 impl Stream for &Plain {
@@ -129,46 +121,48 @@ impl Stream for &Plain {
         &mut self,
         buf: &mut [u8],
         wait: Duration,
-        left: Remaining,
+        left: crate::blocking::Bounds<'_>,
     ) -> io::Result<usize> {
         (&self.socket).read_within(buf, wait, left)
     }
-    fn write_within(&mut self, data: &[u8], left: Remaining) -> io::Result<usize> {
+    fn write_within(
+        &mut self,
+        data: &[u8],
+        left: crate::blocking::Bounds<'_>,
+    ) -> io::Result<usize> {
         #[cfg(feature = "web")]
         if let Some(outbox) = self.outlet.queue() {
-            let end = Deadline::after(outbox.now(), left.timeout())
-                .earlier(self.end.replace(Deadline::Never))
+            let end = Deadline::after(outbox.now(), left.left().timeout())
+                .earlier(
+                    left.driver()
+                        .filter(|(clock, _)| outbox.keeps(clock))
+                        .map_or(Deadline::Never, |(_, end)| end),
+                )
                 .expect("one connection clock");
             if let Some(n) = self.outlet.push(data, end)? {
                 return Ok(n);
             }
             // The wait for the queue was a part of it.
             let left = end.left(outbox.now()).expect("one server clock");
-            return (&self.socket).write_within(data, left.min(outbox.look()));
+            return (&self.socket).write_within(data, left.min(outbox.look()).into());
         }
         (&self.socket).write_within(data, left)
     }
-    #[cfg(feature = "web")]
-    fn end_at(&mut self, clock: &Arc<dyn Clock>, end: Deadline) {
-        if self
-            .outlet
-            .queue()
-            .is_some_and(|outbox| outbox.keeps(clock))
-        {
-            self.end.set(end);
-        }
-    }
-    fn flush_within(&mut self, _: Remaining) -> io::Result<()> {
+    fn flush_within(&mut self, _: crate::blocking::Bounds<'_>) -> io::Result<()> {
         self.outlet.check()
     }
-    fn finish_writing(&mut self, _: Remaining) -> io::Result<()> {
+    fn finish_writing(&mut self, _: crate::blocking::Bounds<'_>) -> io::Result<()> {
         self.finish()
     }
     fn has_left(&self) -> bool {
         self.outlet.has_left(|| self.socket.has_left())
     }
     /// A queue has the time of a write for itself, and looks for the end of it on its own.
-    fn steps(&self) -> bool {
-        !self.outlet.is_queued()
+    fn write_policy(&self) -> super::WritePolicy {
+        if self.outlet.is_queued() {
+            super::WritePolicy::Whole
+        } else {
+            super::WritePolicy::Sliced
+        }
     }
 }

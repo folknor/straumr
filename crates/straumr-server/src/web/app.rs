@@ -325,7 +325,7 @@ impl App {
             let refusal = if let Err(error) = rewritten {
                 Some(Miss::Path(error))
             } else {
-                crate::exchange::expectation_refusal(&head, req.route_unknown_expectations)
+                crate::exchange::expectation_refusal(&head, req.unknown_expectations)
                     .map(|response| Miss::Answer(Box::new(response)))
             };
             // The head goes to the layers.

@@ -630,7 +630,9 @@ fn a_full_channel_is_told_at_each_doubling_and_one_without_a_reader_never() {
     let counts = Counts::of_server();
     let (tx, rx) = std::sync::mpsc::sync_channel(0);
     let (gone, _) = std::sync::mpsc::sync_channel(1);
-    let event = || ListenerEvent::Stopping { forced: false };
+    let event = || ListenerEvent::Stopping {
+        kind: crate::StopKind::Graceful,
+    };
     let mut told = Vec::new();
     for _ in 0..9 {
         assert!(send(&gone, Some(&counts), event()).is_none());

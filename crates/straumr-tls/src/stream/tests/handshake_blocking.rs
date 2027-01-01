@@ -254,7 +254,7 @@ fn a_signer_that_nobody_can_wait_for_has_failed() {
         let mut port = Blocking::default();
         let sent = stream.get_ref().room;
         let error = stream.signer_lost(ErrorKind::WouldBlock.into());
-        let error = stream.unsigned(&mut port, StreamStop::send(error));
+        let error = stream.unsigned(&mut port, error);
         assert_eq!(error.kind(), ErrorKind::Other);
         let error = Error::of(&error).unwrap();
         assert!(matches!(error, Error::SignerFailed(_)));

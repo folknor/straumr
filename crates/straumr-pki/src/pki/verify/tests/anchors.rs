@@ -362,7 +362,9 @@ fn anchor_self_constraints_are_honoured() {
 
     // pathlen:0 on the root → no intermediate may sit below it.
     let (root, int, deep, direct) = build(&[
-        basic_constraints(crate::x509::DeclaredRole::Ca { path_len: Some(0) }),
+        basic_constraints(crate::x509::DeclaredRole::Ca {
+            path_len: Some(crate::x509::CertificateCount(0)),
+        }),
         ku.clone(),
     ]);
     assert_eq!(
@@ -376,7 +378,9 @@ fn anchor_self_constraints_are_honoured() {
 
     // pathlen:1 leaves room for exactly that one intermediate.
     let (root, int, deep, _direct) = build(&[
-        basic_constraints(crate::x509::DeclaredRole::Ca { path_len: Some(1) }),
+        basic_constraints(crate::x509::DeclaredRole::Ca {
+            path_len: Some(crate::x509::CertificateCount(1)),
+        }),
         ku.clone(),
     ]);
     assert_eq!(
@@ -786,7 +790,7 @@ fn non_ca_anchor_cannot_issue_other_certificates() {
             l if l < 0x80 => 2,
             0x81 => 3,
             0x82 => 4,
-            _ => unreachable!(),
+            _ => panic!("unexpected TBS length encoding"),
         };
         let body = &tbs[hdr..];
         assert_eq!(&body[..5], &[0xa0, 0x03, 0x02, 0x01, 0x02]);

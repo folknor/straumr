@@ -19,12 +19,9 @@ pub use admission::CertificateRef;
 #[doc(hidden)]
 pub use frame::STRICT_READS;
 pub(crate) use frame::{CaConstraints, CertFields};
-#[cfg(all(
-    feature = "system-trust",
-    any(windows, target_os = "macos", test, feature = "test-support")
-))]
+#[cfg(feature = "system-trust")]
 pub(crate) use tbs::Located;
-pub(crate) use to_sign::{Issuance, SigningWindow, check_tbs_for_signing};
+pub(crate) use to_sign::{Issuance, SigningWindow};
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) use to_sign::{TbsInput, encode_tbs};
 
@@ -98,7 +95,9 @@ pub enum CaStatus {
     /// A v3 certificate without CA authorization.
     EndEntity,
     /// An explicitly authorized CA, with an optional path length limit.
-    Ca { path_len: Option<u32> },
+    Ca {
+        path_len: Option<crate::x509::CertificateCount>,
+    },
     /// A v1 or v2 certificate, from before extensions were supported.
     LegacyUnstated,
 }

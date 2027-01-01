@@ -185,6 +185,8 @@ pub enum Security {
 }
 
 impl Security {
+    // PAC fetches can fail with TlsPeer::PacServer during discovery.
+    // They are never a hop of the resulting connection.
     pub fn tls_peer(self) -> Option<TlsPeer> {
         match self {
             Security::Origin(_) => Some(TlsPeer::Origin),
@@ -203,15 +205,39 @@ impl Security {
     }
 }
 
-/// The stream drops before the forwarder releases its authorization turn.
-pub struct Transport {
-    io: Box<dyn Duplex>,
-    route: TransportRoute,
-    security: Security,
+/// A connected stream awaiting its HTTP driver. Until a driver takes the parts, dropping it
+/// tries one close without waiting (except during unwinding), then drops the
+/// stream before its route. A forwarder has no login turn until a request.
+pub struct Transport(Option<TransportParts>);
+
+impl Drop for Transport {
+    fn drop(&mut self) {
+        let Some(TransportParts { mut io, route, .. }) = self.0.take() else {
+            return;
+        };
+        // No request can be stuck yet. A TLS peer can hear that the end
+        // was meant (RFC 8446 section 6.1). Neither a foreign close nor
+        // either destructor may replace the error that ended the dial.
+        if !std::thread::panicking() {
+            straumr_base::ambient::foreign(|| {
+                contain(|| {
+                    let mut cx = Context::from_waker(Waker::noop());
+                    if let Poll::Ready(Err(error)) = Pin::new(&mut io).poll_close(&mut cx) {
+                        discard(error);
+                    }
+                });
+            });
+        }
+        discard(io);
+        discard(route);
+    }
 }
 
-/// Consuming a transport releases its pieces for a driver. These cannot be
-/// submitted back to the client as an established transport.
+/// The driver owns shutdown from here on. Left together, the fields drop
+/// in declaration order. Once separated, their owner must keep stream and
+/// route paired and stop all possible writes of a request head before
+/// releasing its [ForwardExchange], including on cancellation. Bindings
+/// made by destructuring drop in reverse order.
 pub struct TransportParts {
     pub io: Box<dyn Duplex>,
     pub route: TransportRoute,
@@ -234,7 +260,7 @@ impl Transport {
         let http = scheme == straumr_http_core::Scheme::Http;
         // HTTP needs no origin authentication. A connector can still supply
         // it. For HTTPS, TLS to a proxy alone cannot vouch for the origin.
-        let valid = match &self.route {
+        let valid = match &self.parts().route {
             TransportRoute::Forward(_) => http && requirement != RouteRequirement::Tunnel,
             TransportRoute::Origin(protocol) => {
                 // ProtocolPolicy permits custom connectors to settle on either
@@ -245,7 +271,7 @@ impl Transport {
                     RouteRequirement::Http1 => *protocol == HttpProtocol::Http1,
                 };
                 let secure = matches!(
-                    self.security,
+                    self.parts().security,
                     Security::Origin(_) | Security::Hop(Hop::Opaque)
                 );
                 protocol_ok && (http || secure)
@@ -258,21 +284,8 @@ impl Transport {
         }
     }
 
-    /// For a stream that nobody is going to use. Nothing was sent on it, so one attempt to close
-    /// it can leave nothing half said, and by that a TLS peer knows that the end is meant (RFC
-    /// 8446 section 6.1). The stream can be the caller's, and its panic must not take the place
-    /// of the error that is being returned. It goes before the route, which can hold the turn to
-    /// try a password at a proxy: nothing may go out once another has that.
-    pub(super) fn abandon(self) {
-        let TransportParts { route, mut io, .. } = self.into_parts();
-        contain(|| {
-            let mut cx = Context::from_waker(Waker::noop());
-            if let Poll::Ready(Err(error)) = Pin::new(&mut io).poll_close(&mut cx) {
-                straumr_base::panics::discard(error);
-            }
-        });
-        discard(io);
-        discard(route);
+    fn parts(&self) -> &TransportParts {
+        self.0.as_ref().expect("taken only on consumption")
     }
 
     /// A plain origin stream. Custom streams must follow the [Duplex] contract.
@@ -281,11 +294,11 @@ impl Transport {
     }
     /// A fixed protocol over the indicated underlying stream.
     pub fn tunnel(io: impl Duplex + 'static, protocol: HttpProtocol, hop: Hop) -> Self {
-        Self {
+        Self(Some(TransportParts {
             io: Box::new(io),
             route: TransportRoute::Origin(protocol),
             security: Security::Hop(hop),
-        }
+        }))
     }
     /// An authenticated origin stream with its negotiated protocol.
     pub fn origin_tls(
@@ -293,41 +306,46 @@ impl Transport {
         protocol: HttpProtocol,
         handshake: Option<HandshakeInfo>,
     ) -> Self {
-        Self {
+        Self(Some(TransportParts {
             io: Box::new(io),
             route: TransportRoute::Origin(protocol),
             security: Security::Origin(handshake),
-        }
+        }))
     }
     /// A forwarding stream cannot carry an origin handshake.
     pub fn forward(io: impl Duplex + 'static, proxy: Box<dyn ForwardProxy>, hop: Hop) -> Self {
-        Self {
+        Self(Some(TransportParts {
             io: Box::new(io),
             route: TransportRoute::Forward(proxy),
             security: Security::Hop(hop),
-        }
+        }))
     }
     /// Preserve the route, byte acceptance and TLS attribution when wrapping I/O.
     pub fn wrap<S: Duplex + 'static>(self, wrap: impl FnOnce(Box<dyn Duplex>) -> S) -> Self {
-        Self {
-            io: Box::new(wrap(self.io)),
-            ..self
-        }
+        let TransportParts {
+            io,
+            route,
+            security,
+        } = self.into_parts();
+        let mut route = straumr_base::panics::Contained::new(Some(route));
+        let io = Box::new(wrap(io));
+        Self(Some(TransportParts {
+            io,
+            route: route.take().expect("still held"),
+            security,
+        }))
     }
     pub fn protocol(&self) -> HttpProtocol {
-        self.route.protocol()
+        self.parts().route.protocol()
     }
     pub fn tls_peer(&self) -> Option<TlsPeer> {
-        self.security.tls_peer()
+        self.parts().security.tls_peer()
     }
     pub fn origin_handshake(&self) -> Option<HandshakeInfo> {
-        self.security.origin_handshake()
+        self.parts().security.origin_handshake()
     }
-    pub fn into_parts(self) -> TransportParts {
-        TransportParts {
-            security: self.security,
-            io: self.io,
-            route: self.route,
-        }
+    /// Transfers responsibility for closing the stream to the driver.
+    pub fn into_parts(mut self) -> TransportParts {
+        self.0.take().expect("taken only on consumption")
     }
 }

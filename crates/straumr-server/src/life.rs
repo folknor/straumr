@@ -418,6 +418,7 @@ impl Life {
         }
         .into()
     }
+    /// Claim and begin_head are separate transitions. A claim also sets the phase.
     pub fn claim(&self, phase: Phase) -> Claim {
         let claim = self.change(Change::Claim);
         if claim == Claim::Kept {

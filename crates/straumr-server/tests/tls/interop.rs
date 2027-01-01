@@ -1,87 +1,13 @@
 use super::*;
 use std::{
     path::{Path, PathBuf},
-    process::{Child, Command},
+    process::Command,
 };
 
 use straumr_test_support::child::PeerOutput;
 
-struct RunningPeer(Child);
-
-impl RunningPeer {
-    fn stop(&mut self) -> io::Result<()> {
-        if self.0.try_wait()?.is_none() {
-            // The peer may have exited between try_wait and kill.
-            if let Err(error) = self.0.kill()
-                && self.0.try_wait()?.is_none()
-            {
-                return Err(error);
-            }
-            self.0.wait()?;
-        }
-        Ok(())
-    }
-}
-
-impl Drop for RunningPeer {
-    fn drop(&mut self) {
-        // Also cover an unwind while setting up the pipe workers.
-        drop(self.stop());
-    }
-}
-
-fn capture(pipe: impl Read) -> io::Result<Vec<u8>> {
-    const MAX_BYTES: u64 = 1024 * 1024;
-    let mut bytes = Vec::new();
-    pipe.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_BYTES {
-        return Err(io::Error::other("peer output exceeded one MiB"));
-    }
-    Ok(bytes)
-}
-
-// Drain both pipes while writing the request. Include the workers in the
-// deadline, since even a peer that exits can leave a pipe open in a descendant.
 fn exchange(command: &mut Command, input: &[u8], limit: Duration) -> io::Result<PeerOutput> {
-    let mut peer = RunningPeer(
-        command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?,
-    );
-    let start = Instant::now();
-    let missing = || io::Error::other("missing peer pipe");
-    let mut stdin = peer.0.stdin.take().ok_or_else(missing)?;
-    let stdout = peer.0.stdout.take().ok_or_else(missing)?;
-    let stderr = peer.0.stderr.take().ok_or_else(missing)?;
-    let input = input.to_vec();
-    let writer = thread::spawn(move || stdin.write_all(&input));
-    let output = thread::spawn(move || capture(stdout));
-    let errors = thread::spawn(move || capture(stderr));
-    loop {
-        if let Some(status) = peer.0.try_wait()?
-            && writer.is_finished()
-            && output.is_finished()
-            && errors.is_finished()
-        {
-            // A rejected handshake can close stdin before reading the request.
-            let left = || limit.saturating_sub(start.elapsed());
-            let written = straumr_test_support::joined("peer stdin", left(), writer);
-            let stdout = straumr_test_support::joined("peer stdout", left(), output)?;
-            let stderr = straumr_test_support::joined("peer stderr", left(), errors)?;
-            if status.success() {
-                written?;
-            }
-            return Ok(PeerOutput::new(status, stdout, stderr));
-        }
-        if start.elapsed() >= limit {
-            peer.stop()?;
-            return Err(ErrorKind::TimedOut.into());
-        }
-        // real-time: poll the child and pipe completion until the hang guard expires.
-        thread::sleep(Duration::from_millis(1));
-    }
+    straumr_test_support::child::exchange(command, input, 1024 * 1024, limit)
 }
 
 fn openssl_pem(command: &mut Command) -> Result<String, String> {

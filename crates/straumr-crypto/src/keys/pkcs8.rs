@@ -140,13 +140,13 @@ macro_rules! pkcs8_writers {
             /// [`AnyPrivateKey`]($crate::keys::AnyPrivateKey).
             pub fn to_pkcs8_der_encrypted(
                 &self,
-                password: &[u8],
+                password: $crate::kdf::Password<'_>,
                 params: &$crate::keys::pbes2::Pbes2Params,
                 rng: &mut impl $crate::rng::CryptoRng,
             ) -> Result<alloc::vec::Vec<u8>, $crate::keys::pbes2::EncryptError> {
                 $crate::keys::pbes2::encrypt(
                     $crate::keys::pbes2::Plaintext(&self.to_pkcs8_der()),
-                    $crate::keys::pbes2::Password(password),
+                    password,
                     params,
                     rng,
                 )
@@ -156,13 +156,13 @@ macro_rules! pkcs8_writers {
             /// (`-----BEGIN ENCRYPTED PRIVATE KEY-----`, RFC 7468 §11).
             pub fn to_pkcs8_pem_encrypted(
                 &self,
-                password: &[u8],
+                password: $crate::kdf::Password<'_>,
                 params: &$crate::keys::pbes2::Pbes2Params,
                 rng: &mut impl $crate::rng::CryptoRng,
             ) -> Result<alloc::string::String, $crate::keys::pbes2::EncryptError> {
                 $crate::keys::pbes2::encrypt_pem(
                     $crate::keys::pbes2::Plaintext(&self.to_pkcs8_der()),
-                    $crate::keys::pbes2::Password(password),
+                    password,
                     params,
                     rng,
                 )

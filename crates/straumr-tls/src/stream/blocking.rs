@@ -181,6 +181,9 @@ impl<S: Read + Write> TlsStream<S> {
     /// A single read may also contain application data and a fatal error after
     /// the last handshake message. In that case construction fails and drops
     /// the data. Only a successfully constructed stream can deliver buffered data.
+    // An arbitrary Read + Write has no pollable handle. Even a socket
+    // owner may have its own clock, drain and eviction events to poll
+    // alongside readability, so new_awaiting_on gives it the whole wait.
     pub fn new(io: S, conn: Connection) -> Result<Self, StreamError> {
         Self::new_awaiting(io, conn, |_, signer, _| {
             let signer = match signer {
@@ -265,7 +268,7 @@ impl<S: Read + Write> TlsStream<S> {
                         storage,
                     )? {
                         let error = self.signer_lost(error);
-                        return Err(self.unsigned(&mut port, StreamStop::send(error)));
+                        return Err(self.unsigned(&mut port, error));
                     }
                 }
             }

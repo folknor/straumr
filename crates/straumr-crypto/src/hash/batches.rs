@@ -4,7 +4,7 @@ use super::ExtendableOutput;
 use super::XofReader;
 use super::keccak::Parameters;
 #[cfg(target_arch = "x86_64")]
-use super::keccak_batch::{KeccakXn, LANES, LANES8, Permute};
+use super::keccak::batch::{KeccakXn, LANES, LANES8, Permute};
 #[cfg(target_arch = "x86_64")]
 use crate::cpu::{Avx2, Avx512f};
 use crate::kernels::Selection;
@@ -201,17 +201,7 @@ pub(crate) mod tests {
 
     /// Fails unless the suite had enough streams for both kernels.
     pub(crate) fn expect_both_widths(ran: &Coverage) {
-        #[cfg(target_arch = "x86_64")]
-        ran.expect(
-            crate::cpu::levels::Level::HASWELL,
-            crate::cpu::observed::Kernel::KECCAK_BATCH_AVX2_KECCAK_P_X4,
-        )
-        .expect(
-            crate::cpu::levels::Level::AVX512F_ONLY,
-            crate::cpu::observed::Kernel::KECCAK_BATCH_AVX512_KECCAK_P_X8,
-        );
-        #[cfg(not(target_arch = "x86_64"))]
-        let _ = ran;
+        ran.expect_all(WIDTHS);
     }
 
     #[test]
@@ -246,13 +236,14 @@ pub(crate) mod tests {
         };
         for count in 2..=4 {
             for level in [Level::HASWELL, Level::AVX512F_ONLY] {
-                run(count).expect(level, Kernel::KECCAK_BATCH_AVX2_KECCAK_P_X4);
+                run(count).expect_all(&[(level, Kernel::KECCAK_BATCH_AVX2_KECCAK_P_X4)]);
             }
         }
         for count in 5..=8 {
-            run(count)
-                .expect(Level::HASWELL, Kernel::KECCAK_BATCH_AVX2_KECCAK_P_X4)
-                .expect(Level::AVX512F_ONLY, Kernel::KECCAK_BATCH_AVX512_KECCAK_P_X8);
+            run(count).expect_all(&[
+                (Level::HASWELL, Kernel::KECCAK_BATCH_AVX2_KECCAK_P_X4),
+                (Level::AVX512F_ONLY, Kernel::KECCAK_BATCH_AVX512_KECCAK_P_X8),
+            ]);
         }
     }
 
@@ -347,15 +338,22 @@ pub(crate) mod tests {
         }
     }
 
-    #[test]
-    fn every_stream_gets_its_own_output() {
+    crate::cpu::observed::kernel_suite! {
+        fn every_stream_gets_its_own_output => streams;
+        table WIDTHS;
+        "x86_64" {
+            KECCAK_BATCH_AVX2_KECCAK_P_X4: HASWELL;
+            KECCAK_BATCH_AVX512_KECCAK_P_X8: AVX512F_ONLY;
+        }
+    }
+    fn streams() -> Coverage {
         for suite in [
             check_squeeze::<Shake128, 34, 168>,
             check_squeeze::<Shake256, 66, 136>,
             check_fill::<Shake128, 34, 168>,
-            check_fill::<Shake256, 33, 136>,
         ] {
             expect_both_widths(&at_every_level("SHAKE streams", suite));
         }
+        at_every_level("SHAKE streams", check_fill::<Shake256, 33, 136>)
     }
 }

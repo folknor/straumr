@@ -1,5 +1,5 @@
 //! The boundary shared by streaming callers and checks of an already received chain.
-use super::{CertChain, Collection, Judgement, Presentation, Trust, VerifiedPath};
+use super::{CertChain, CertificatePolicyRef, Collection, Judgement, Presentation, VerifiedPath};
 use crate::{
     CertificateError, ChainIndex, ExpectedName, signature_registry::SignaturePolicy, x509::Time,
 };
@@ -19,11 +19,11 @@ impl ChainBudget {
     }
 }
 
-/// The purpose of a [`Checked`] path that [`Trust::server`] accepted. The name was compared
+/// The purpose of a [`Checked`] path that [`CertificatePolicyRef::server`] accepted. The name was compared
 /// unless the caller chose [`ExpectedName::Exempt`]. There are no values of it.
 #[derive(Debug)]
 pub enum ServerPurpose {}
-/// The purpose of a [`Checked`] path that [`Trust::client`] accepted. There are no values of it.
+/// The purpose of a [`Checked`] path that [`CertificatePolicyRef::client`] accepted. There are no values of it.
 #[derive(Debug)]
 pub enum ClientPurpose {}
 
@@ -64,7 +64,7 @@ impl<P> Checked<P> {
         self.1
     }
 }
-impl Trust<'_> {
+impl CertificatePolicyRef<'_> {
     /// Authenticate a server presentation with its stapled responses and
     /// optional CRL. The caller supplies the name that is expected and the check time.
     pub fn server(
@@ -163,6 +163,9 @@ impl super::JudgedLeaf<'_> {
         policy: &SignaturePolicy,
     ) -> bool {
         use crate::CertificateReason;
+        // We have no search history here to distinguish a mere namesake
+        // from a failed signature on the actual path. Even an untrusted
+        // platform code can cover an explicit denial. Keep that evidence.
         matches!(
             (refusal.reason(), refusal.position()),
             (CertificateReason::UnknownIssuer, None | Some(ChainIndex(0)))

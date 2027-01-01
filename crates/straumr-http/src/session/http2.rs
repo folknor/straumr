@@ -89,6 +89,9 @@ impl Engine for H2Engine {
     fn output_full(&self) -> bool {
         self.conn.output_full()
     }
+    fn feed_eof(&mut self) -> Result<()> {
+        Err(Error::new(crate::Reason::Truncated))
+    }
     fn output(&self) -> &[u8] {
         self.conn.output()
     }

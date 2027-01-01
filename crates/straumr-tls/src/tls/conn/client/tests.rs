@@ -30,7 +30,13 @@ fn downgrade_moves_the_original_transcript_and_wire_offer_once() {
     assert_eq!(hello.offer.random(), sent.random);
     assert_eq!(hello.offer.suites(), sent.cipher_suites);
     let find = |ty| ext::find(&sent.extensions, ty).unwrap();
-    let groups: Vec<_> = hello.offer.groups.iter().map(|g| g.to_wire()).collect();
+    let groups: Vec<_> = hello
+        .offer
+        .groups
+        .offered()
+        .iter()
+        .map(|g| g.to_wire())
+        .collect();
     let listed = find(ExtensionType::SUPPORTED_GROUPS);
     assert_eq!(
         groups,

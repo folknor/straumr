@@ -22,11 +22,18 @@ pub enum Error {
     RsaSigning(straumr_crypto::rsa::SignError),
     RsaGeneration(straumr_crypto::rsa::GenerationError),
     MlDsaSigning(straumr_crypto::mldsa::SignError),
-    /// Key generation, nonce generation or signing failed to obtain randomness
-    /// or exhausted its retries.
+    /// The entropy source failed or the generator required reseeding.
     Entropy(straumr_crypto::rng::RngError),
+    /// Every candidate for an EC private key was outside the scalar range.
+    ScalarExhausted,
     /// An algorithm or a kind of key that this crate does not support.
     UnsupportedAlgorithm,
+    /// The PSS identifier requires unsupported parameters, including implicit SHA-1 defaults.
+    UnsupportedPssParameters,
+    /// A key for agreement cannot sign a document.
+    NotSigningKey,
+    /// A blank component supplied to the distinguished name builder.
+    BlankNamePart(fault::NameField),
     /// This key cannot produce a signature with these parameters.
     KeyMismatch,
     /// The [`SignaturePolicy`](crate::signature_registry::SignaturePolicy) does not permit
@@ -152,9 +159,8 @@ impl From<straumr_crypto::keys::PublicKeyError> for Error {
             PublicKeyError::Rsa(cause) => Error::RsaKey(cause),
             PublicKeyError::Ec(cause) => Error::EcKey(cause),
             PublicKeyError::MlDsa(cause) => Error::MlDsaKey(cause),
-            PublicKeyError::PssAlgorithm | PublicKeyError::UnsupportedAlgorithm => {
-                Error::UnsupportedAlgorithm
-            }
+            PublicKeyError::PssAlgorithm => Error::UnsupportedPssParameters,
+            PublicKeyError::UnsupportedAlgorithm => Error::UnsupportedAlgorithm,
             PublicKeyError::PssParameters(rule) => fault::PssField::PublicKey.breaks(rule),
             PublicKeyError::X25519Length => Error::Malformed(Fault::X25519KeyLength),
         }
@@ -165,9 +171,8 @@ impl core::fmt::Display for Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Error::Der(_) => f.write_str("the X.509 structure cannot be read"),
-            Error::Entropy(_) => {
-                f.write_str("randomness or retries exhausted for the X.509 operation")
-            }
+            Error::ScalarExhausted => f.write_str("EC key generation exhausted its scalar draws"),
+            Error::Entropy(_) => f.write_str("randomness unavailable for the X.509 operation"),
             Error::Ec(_) | Error::EcKey(_) | Error::EcSignature(_) => {
                 f.write_str("an elliptic curve key or signature cannot be used")
             }
@@ -176,6 +181,11 @@ impl core::fmt::Display for Error {
             }
             Error::MlDsa(_) | Error::MlDsaKey(_) | Error::MlDsaSigning(_) => {
                 f.write_str("an ML-DSA key or signature cannot be used")
+            }
+            Error::NotSigningKey => f.write_str("the key cannot sign documents"),
+            Error::BlankNamePart(field) => write!(f, "{field} has a part that is blank"),
+            Error::UnsupportedPssParameters => {
+                f.write_str("the RSA-PSS parameters are not supported")
             }
             Error::UnsupportedAlgorithm => {
                 f.write_str("the algorithm or the kind of key is not supported")
@@ -268,6 +278,15 @@ impl UnsupportedExtension {
 impl core::fmt::Debug for UnsupportedExtension {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str("UnsupportedExtension")
+    }
+}
+
+impl From<straumr_crypto::rng::DrawError> for Error {
+    fn from(error: straumr_crypto::rng::DrawError) -> Self {
+        match error {
+            straumr_crypto::rng::DrawError::Source(cause) => Self::Entropy(cause),
+            straumr_crypto::rng::DrawError::Exhausted => Self::ScalarExhausted,
+        }
     }
 }
 

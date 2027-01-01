@@ -223,7 +223,11 @@ fn a_supplied_root_is_held_to_its_own_limits() {
     .unwrap();
     let mut limits = limits();
     limits.push((None, Some(within), None));
-    limits.push((None, Some(inhibit_any_policy(0)), None));
+    limits.push((
+        None,
+        Some(inhibit_any_policy(crate::x509::CertificateCount(0))),
+        None,
+    ));
     for (path_len, limit, refusal) in limits {
         let pki = Pki::limited(path_len, limit);
         let leaf = pki.leaf(&current(), oid::ID_KP_SERVER_AUTH);

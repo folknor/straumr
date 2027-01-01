@@ -120,7 +120,9 @@ fn grants_check_authority_before_releasing_bytes() {
             &dates,
             1,
             &[
-                basic_constraints(DeclaredRole::Ca { path_len: Some(1) }),
+                basic_constraints(DeclaredRole::Ca {
+                    path_len: Some(crate::x509::CertificateCount(1)),
+                }),
                 key_usage(KeyUsageBits::KEY_CERT_SIGN).unwrap(),
                 name_constraints(ConstraintSet {
                     permitted: &[Subtree::Dns("example.org".into())],
@@ -141,11 +143,18 @@ fn grants_check_authority_before_releasing_bytes() {
     let subject = DistinguishedName::common_name("sub");
     let profile = |role| Profile::new(&subject, &key, &dates, 2, role);
     assert!(matches!(
-        ca.prepare(profile(DeclaredRole::Ca { path_len: Some(1) })),
+        ca.prepare(profile(DeclaredRole::Ca {
+            path_len: Some(crate::x509::CertificateCount(1))
+        })),
         Err(IssueError::PathLength)
     ));
     let sub = ca.issue(profile(CA)).unwrap();
-    assert_eq!(sub.ca_status(), CaStatus::Ca { path_len: Some(0) });
+    assert_eq!(
+        sub.ca_status(),
+        CaStatus::Ca {
+            path_len: Some(crate::x509::CertificateCount(0))
+        }
+    );
     assert!(matches!(
         Issuer::from_certificate(&sub, child)
             .unwrap()

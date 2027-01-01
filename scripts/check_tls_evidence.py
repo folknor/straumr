@@ -30,7 +30,7 @@ TEST = re.compile(r"""^[ ]*\#\[(?:\w+::)?test(?:\([^\]]*\))?\]\s*
                       (?:async\s+)?fn\s+(\w+)""", re.M | re.X)
 CODE = re.compile(r"`([^`]+)`")
 
-LIMITS = (TLS / "src/tls/limits.rs", *sorted((PKI / "src").rglob("limits.rs")))
+LIMITS = (*sorted((TLS / "src").rglob("limits.rs")), *sorted((PKI / "src").rglob("limits.rs")))
 CONSTANT = re.compile(r"\bconst (\w+): ([^=;]+?)\s*=\s*([^;]+);")
 FIELD = re.compile(r"^    (\w+): ([^,]+),$", re.M)
 TRUST = "docs/tls-trust.md"
@@ -150,7 +150,8 @@ def guide_errors():
     guides = {name: " ".join((ROOT / name).read_text(encoding="utf-8").split())
               for name in {EVENTS, *(path for _, path, _ in WORDING)}}
     # Check units as well as the numbers. The comment on the pause has no digits in its fraction.
-    for name, unit in [("SIGNER_FIRST_PAUSE", "micros"), ("SIGNER_LONGEST_PAUSE", "millis")]:
+    for name, unit in [("SIGNER_FIRST_PAUSE", "micros"), ("SIGNER_LONGEST_PAUSE", "millis"),
+                       ("OCSP_MAX_AGE", "secs")]:
         if not limits[name].startswith(f"Duration::from_{unit}("):
             yield f"{name} must be expressed in {unit}"
     first = number(limits["SIGNER_FIRST_PAUSE"])

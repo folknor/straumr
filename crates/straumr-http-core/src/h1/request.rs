@@ -776,7 +776,9 @@ mod tests {
         let compact = "a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p";
         for prefix in ["", "100-continue,"] {
             let line = format!("Expect: {prefix}{compact}\r\n");
-            let limits = Limits::new().try_with_max_field_line(line.len()).unwrap();
+            let limits = Limits::new()
+                .try_with_max_field_line(crate::ByteCount(line.len()))
+                .unwrap();
             let wire = format!("GET / HTTP/1.1\r\nHost: a\r\n{line}\r\n");
             let mut downstream = ServerConn::with_limits(limits);
             assert_eq!(downstream.feed(wire.as_bytes()), wire.len());

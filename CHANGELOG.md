@@ -47,6 +47,12 @@ compiler comes first. After that each crate has what replaces what, and what els
 
 **Refusals and what is trusted**
 
+- **straumr-pki** now applies a plain RSA or unrestricted PSS distrust pin to every PSS restriction on
+  the same key. Use `DistrustList::add_key` to cover all forms when starting from a restricted key.
+- **straumr-pki** charges only signatures admitted for verification against the shared allowance.
+  An incompatible issuer or a policy refusal no longer spends a signature. A chain with many such
+  candidates can now reach its valid issuer.
+
 - **straumr-tls**, **straumr-server**: A server with the public profile refuses a client that has only X25519, or only X25519 and P-256, in
   both versions of TLS. The public client still offers both. SecP384r1MLKEM1024 is second in both public profiles, after
   X25519MLKEM768. A public client sends a share for it after a retry only, unless its policy leaves X25519MLKEM768 out.
@@ -137,6 +143,12 @@ compiler comes first. After that each crate has what replaces what, and what els
 
 **Threads and names**
 
+- **straumr-dial**, **straumr-http**, **straumr-ws**, **straumr-proxy** report TLS worker failures on this host.
+  Match `LocalKind::TlsWorker` in dial and HTTP, and `DialError::Connect` in WebSocket.
+  For `RouteError::ProxyTls(source)`, use `straumr_dial::TlsFault::of(&source)` in place of the
+  `ProxyTlsFault` field. Worker limits give `QuotaExceeded` in HTTP and proxy I/O errors.
+- **straumr-server** paces repeated interruptions during a blocking HTTP exchange, even with timeouts off.
+
 - The crates no longer give work to the pool of the `blocking` crate. Name lookups and loads of roots run on threads named `straumr-offload`, proxy lookups on
   `straumr-lookup`. The connection threads of the blocking servers are used again, and are named `straumr-worker` in place of `straumr-conn`. What a handler leaves in
   a thread local is there for later connections.
@@ -165,6 +177,15 @@ compiler comes first. After that each crate has what replaces what, and what els
 - A stream or a reader that reports more bytes than it was given, or had room for, fails with `InvalidInput` and a `straumr_base::BadCount` everywhere.
 
 ### straumr-diagnostics and straumr-host
+
+- **straumr-host** and **straumr-dial** share `straumr_host::failure::{SocketOperation, OptionName, SocketError, SocketFailure}`.
+  Use `SocketOperation::Set(OptionName::NoDelay)` for example. `SocketError::of` finds the operation and original cause
+  in an I/O error. The server reports accepted socket setup failures as `FailureCause::Socket` when the operation is known
+  and the failure is neither a timeout nor a peer departure.
+- **straumr-server** retries listener polls that fail for lack of buffers, including on Windows.
+- **straumr-proxy** retries a settings lookup on the next request if the process limit prevented starting its helper.
+- **straumr-host** reuses pending timer registrations for the same task. When the timer thread cannot start,
+  pending sleeps can share the delay between polls.
 
 | Before | Now |
 |---|---|
@@ -207,7 +228,7 @@ compiler comes first. After that each crate has what replaces what, and what els
   `WithCauses`, which prints all that the errors say and is for whoever may read that. Both are in **straumr-pki**, **straumr-host** and **straumr-diagnostics** too.
 - `time::UnixSecond` and `time::UnixTime` are points in time by the calendar. All that took or gave seconds since 1970 as a number or a `Duration` has them now:
   `HttpDate` and `RetryAfter` of **straumr-http-core**, `x509::Time::from_unix` of **straumr-pki**, `Clocks::time` and `conditional::plan` of **straumr-server**, and
-  the login with NTLM of **straumr-proxy**. `HttpDate::at` and `HttpDate::parse` are the new names.
+  the login with NTLM of **straumr-proxy**. `HttpDate::clamped` and `HttpDate::parse` are the new names.
 - `BadCount`, `Capacity` for limits that never wait, `OperatorError` and `StreamId` are new and documented.
 - `QuotesNobody` with `quotes_nobody!()` lets an error type say that its `Debug` quotes nobody, and `Shown` is the `Debug` of an error that may be anybody's. `Shown::new` and
   `OperatorError::new` take the error alone.
@@ -265,6 +286,16 @@ These have changed as well:
 
 | Before | Now |
 |---|---|
+| `pbes2::Password` or password bytes | `kdf::Password(bytes)` for PBKDF2, PBES2, private key readers and encrypted PKCS#8 writers |
+| `byte_limits(input, decoded)` | `byte_limits(KeyBudget { input, decoded })` |
+| `Pbes2Limits::new(salt, min, max, allow_cbc)` | `Pbes2Limits::new(salt, min..=max, policy)` with `CipherPolicy::GcmOnly` or `GcmAndCbc` |
+| `PssParams::new(hash, mgf1_hash, salt_len)` | `PssParams::new(PssDigests { message, mask }, salt_len)` |
+| Text labels passed to `pem_decode` or `pem_decode_secret` | `PemLabel` or `CheckedPemLabel::try_from(text)?`. An invalid custom label returns `InvalidPemLabel` |
+| `TrustedSeed` fields | `TrustedSeed::assert_fresh_secret(&seed).nonce(nonce).personalization(context)`. `SecureDrbg::from_trusted_seed` is infallible |
+| `RngError` from deterministic generator methods | `EmptySeed` from HMAC-DRBG construction and reseeding, `ReseedRequired` from generation and ECDSA signing. Seeding `SecureDrbg` from a source returns `EntropyError` |
+| ECDH and ECDSA key generation returning `RngError` | `DrawError::Source(error)` or `DrawError::Exhausted`. TLS and X.509 report the latter as `ScalarExhausted` |
+| `KeySeeds::reserve` | `KeySeeds::try_generate`. All ML-KEM key generators draw both seeds in one 64-byte request, changing deterministic streams that distinguish request boundaries |
+| `mldsa::{PublicKey, PrivateKey, Signature}` | `mldsa::{MlDsaPublicKey, MlDsaPrivateKey, MlDsaSignature}` |
 | `AnyPrivateKey::from_pem`, `from_pkcs8_der`, and `from_pkcs8_*`, `from_pkcs1_pem*`, `from_sec1_pem` of the key types | `PrivateKeyReadOptions::new().read_pem(..)` or `read_der(..)`, and `read_pem_as::<K>`, `read_der_as::<K>` for one type |
 | `from_pkcs8_der_encrypted` | `PrivateKeyReadOptions::encrypted(password)`, or `authenticated(password)` to refuse CBC |
 | Signatures as `&[u8]` | `Signature` |
@@ -273,13 +304,14 @@ These have changed as well:
 | HMAC output as an array | `MacTag`, which is wiped on drop. `verify` compares in constant time, `into_secret` keeps the guard and `into_public` gives a plain array |
 | `Hmac::verify(expected)` | `finalize().verify(expected)` |
 | `AeadKey::aes_256_gcm(..)` and the like | `AeadAlgorithm::import_key`, or `derive_key` to have it filled |
+| `Aead::seal(Nonce96(bytes), ..)` | `Aead::seal_with_nonce(SealNonce(bytes), ..)` consumes the nonce. For a fresh key per message, `AeadKey::seal_once` consumes both. Opening still takes `Nonce96` |
 | `ChaCha20` with a nonce in bytes and a `u32` | `Nonce96` and `BlockCounter` |
 | `RsaPrivateKey::from_crt_components` with eight numbers | `PrivateComponents`, `SuppliedCrt` and `ModulusSizes` |
 | `RsaPolicy` with `DEFAULT`, `LEGACY` and `GENERATION` | `ModulusSizes` with `DEFAULT`, `SUPPORTED` and `GENERATION`, which `at_least` and `up_to` make smaller. An exponent has at most 256 bits and a key at most eight primes, for everybody |
 | `try_new_with_policy`, `from_pkcs1_der_with_policy`, `from_spki_der_with_rsa_policy`, `rsa_policy` and the like, with a `&RsaPolicy` | `.._with_sizes`, `.._with_rsa_sizes` and `rsa_sizes`, with a `ModulusSizes` |
 | `RsaPrivateKey::try_generate` with a `usize`, and `policy` in `ModulusBits` | A `u32`, and `allowed`. `modulus_bits()` of a public key is new |
-| `mldsa::PublicKey::verify` with the bytes of a signature | With a `mldsa::Signature`, from `Signature::from_bytes(set, bytes)`. It fails with a `VerificationFailed` |
-| `mldsa::PrivateKey::try_sign` returning a `Vec<u8>` | It returns a `mldsa::Signature`, with `as_bytes()` and `into_bytes()` |
+| `mldsa::PublicKey::verify` with the bytes of a signature | With a `mldsa::MlDsaSignature`, from `MlDsaSignature::from_bytes(set, bytes)`. It fails with a `VerificationFailed` |
+| `mldsa::PrivateKey::try_sign` returning a `Vec<u8>` | It returns a `mldsa::MlDsaSignature`, with `as_bytes()` and `into_bytes()` |
 | `EcdhPrivateKey::try_generate(CurveId::P384, rng)`, `diffie_hellman(&EcPublicKey)?` | `EcdhPrivateKey::<P384>::try_generate(rng)` and `diffie_hellman(&EcdhPublicKey)`, which cannot fail. An `EcPublicKey` becomes an `EcdhPublicKey` with `try_from` |
 | `SharedSecret<32>`, and a `Zeroizing<Vec<u8>>` from ECDH | `SharedSecret<K>` from X25519, ECDH and ML-KEM, where `K` is the type of the public key. It cannot be changed, and `into_bytes()` gives a `SecretBytes` |
 | The module `bignum` | Gone. `BoxedUint` and `WidthError` are in `rsa` |
@@ -289,11 +321,12 @@ These have changed as well:
 | `kernels()`, pairs of names | `kernels::Primitive` and its `selected()`. A kernel is named after the CPU features that it needs, such as `vaes+vpclmulqdq` for `fused-ymm`, and what was `scalar` or `soft` is `portable` |
 | The rows `ghash` and `keccak_x4` of `kernels()` | GHASH goes with `Primitive::Gcm`. `Primitive::KeccakWidest` |
 
+- Both ML-DSA and ML-KEM expose `ParameterSet::ALL` and encoded lengths. `HashId::same` compares digest identities in constants.
 - Reading an RSA private key is about three times as fast, and signing with one RSA-2048 key on 8 or 16 threads 4 to 8% faster.
 - Memory is wiped by a fill that the compiler cannot leave out, once and not twice. In 0.0.2 the wiping made sending WebSocket messages of 1 MiB almost three times as slow. More
   secrets are wiped where they lie.
 - `Digest` has `finalize_secret` and `digest_secret` for a digest that is a secret, and `finalize_into` for a place of your own.
-- `for_reuse()` of `mldsa::PublicKey` and `AnyPublicKey` is new. A key that verifies many ML-DSA signatures keeps its expanded matrix from the first one that is right,
+- `for_reuse()` of `mldsa::MlDsaPublicKey` and `AnyPublicKey` is new. A key that verifies many ML-DSA signatures keeps its expanded matrix from the first one that is right,
   16 to 56 KiB, where each verification expands it again. The roots of a `RootCertStore` do so. ML-DSA samples several polynomials at once on CPUs with AVX2 or AVX-512, as ML-KEM did.
 - A digest or an HMAC asks for the CPU features when it is made and keeps the answer, a clone included. It asked for every run of blocks, and PBKDF2 twice in each iteration.
 - `SecureDrbg`, `Pbes2Limits::gcm_only` and `BoxedUint::into_secret` are new. Private exponents are a `SecretInt`.
@@ -350,11 +383,24 @@ These have changed as well:
 - `RootPlan` says which files the installed roots come from, and `load_with` can require every one that was named.
 - `CertificatePolicy::with_roots` exchanges the roots of a policy and keeps the rest.
 - Certificates, requests and OCSP responses above 16 MiB are refused with `x509::Error::DocumentLimit`. CRLs above 16 MiB or 262,144 entries load with a `ParseBudget`, and OCSP responses can have one. Reading one takes a quarter less time, or half with random serial numbers.
+- `CertificateRejection::OcspCheck` carries a `StapleRejection`, so the event now says for example
+  when a response was stale. A signature limit is reported as a limit.
 - A certificate that is proven to be revoked is `Revoked`, also if the search then runs into its limit for signatures. A revocation counts beside extensions that have no part in the status.
-- `Trust::server` checks a chain with its stapled OCSP responses and a CRL, as a handshake does. `CertificatePolicy::trust()` gives a `Trust` and `CertChain::presented` the chain.
+- Document limits on path length and policy skips use `CertificateCount`. OCSP maximum age takes a `Duration`.
+- Bundle refusals use `SkippedPem<E>` and a zero-based `PemIndex` among candidates.
+- `AlgorithmId::certificate` and `fitted` return `None` for a missing policy name.
+- Signature errors distinguish unsupported PSS parameters, keys that cannot sign and refusals by algorithm or key policy.
+- `CertificatePolicyRef::server` checks a chain with its stapled OCSP responses and a CRL, as a handshake does. `CertificatePolicy::borrowed()` gives a `CertificatePolicyRef` and `CertChain::presented` the chain.
 - The package `straumr-pki` has the data of the Public Suffix List and is under `(MIT OR Apache-2.0) AND MPL-2.0`. `straumr-tls` is under `MIT OR Apache-2.0` alone now.
 
 ### straumr-tls
+
+- `Offer::groups()` gives the advertised groups. A stream with an unsigned manual key now refuses
+  the handshake before sending a ClientHello. `TlsStream::is_quiescent()` checks TLS buffers and both directions.
+- Client `with_alpn` takes an `AlpnOffer` and can fail with `Http2Baseline`. The server variant returns
+  `InvalidAlpnName`. Constructing the offer, installing a staple and constructing a ureq connector
+  have separate errors (`AlpnError`, `StapleError` and `ConnectorError`).
+- `UreqReport::enclosing()` gives the roles and stages previously counted by `depth`.
 
 - `Trust::configured()?` is new, for the roots of the enabled features.
 - `tls::Identity` has `from_pem`, `from_der`, `certificate_pem` and `self_signed_loopback`, which only straumr-server had, so a client loads its certificate in the same way.
@@ -417,7 +463,14 @@ These have changed as well:
 | `InvalidHead` and the rejections of `UsageError` | `FieldRule` and `FieldFailure`, with the place of the field |
 | `Request::header(name, impl AsRef<[u8]>)` | `impl HeaderInput`, so that an `http::HeaderValue` keeps its mark as sensitive |
 | `h2::hpack::FIELD_OVERHEAD` | `FIELD_OVERHEAD`, which does not need the feature `h2` |
-| `Span::get` returning no bytes for a span of another head | `None` |
+| `Span` fields | `start()` and `end()`. Use `get` with the original bytes or a copy. It returns `None` for an out-of-bounds range |
+| Plain numbers in `Limits` | `ByteCount`, `FieldCount` and `InterimCount` in setters and getters. Body bytes still use `BodyLimit` |
+| A method alone when parsing or building a response head | `h1::ResponseContext::origin(method)` or `absolute(method)`. CONNECT always uses tunnel rules |
+| `set_report_trailers(true)`, `set_report_informational(true)` | `set_trailers(Trailers::Report)`, `set_informational(Informational::Report)`. Use `Discard` to turn reporting off |
+| `PreparedResponse::accepts_trailers` | `can_write_trailers` checks framing. `RequestMessage::declares_trailers` checks the TE field separately |
+| `RetryAfter::DelaySeconds` | `RetryAfter::Delay(Duration)`. Check `HttpDate::is_representable` before formatting a validator |
+| `ConnError::is_abuse` | `budget()` identifies the exhausted budget without assigning blame |
+| `CompleteSection::visible_size` | Removed. The fields visible to the application can omit fields charged to the budget |
 | `ChunkedDecoder::decode` with an `HttpRule` | A `ParseError`: `Peer` with the rule, or `ShortInput` if the caller has lost bytes that it was to keep |
 | `web::conditional::EntityTag` of straumr-server | `EntityTag`, which can own its bytes and be written into a header, and `StrongTag` for one without `W/`. `StrongTag::for_coding` makes one for a version of a resource in a content coding |
 | `Setting::HeaderBytes` and the other variants of `Setting` | Constants such as `Setting::HEADER_BYTES`. Each has its range |
@@ -442,6 +495,9 @@ These have changed as well:
 
 ### straumr-dial
 
+- `TlsPolicy::client` takes a `tls::TlsTarget`. Use `policy.target(name, protocols)` with HTTP protocols
+  or `TlsTarget::new` with a checked reference name and ALPN offer.
+
 **New: the way from an origin to a connected and secured transport.** It was part of **straumr-http**, which exports it whole as
 `straumr_http::straumr_dial`, as **straumr-proxy** and **straumr-ws** (with `dial`) do. Change the paths. Your manifest stays as it is, but for
 [`high-level-client`](#straumr-http): the root features, `public-suffix`, `blocking` and `tokio` go on to it. **straumr-ws**, and **straumr-proxy** without
@@ -461,6 +517,12 @@ These have changed as well:
 | `SocksReply`, `Socks4Reply` and `Socks5Reply` of `straumr_http` | `straumr_proxy` alone |
 | The events `HttpAlternateAddress`, `HttpLookupQueued` and `HttpTlsEstablished` of straumr-diagnostics | `straumr_dial::telemetry::Event`, and they begin with `Dial`. The other events of the client are in `straumr_http::telemetry::Event` |
 
+- Use `Driver::try_clock` in place of `Driver::clock`. Its result now carries `ClockError` on failure.
+  Without a configured clock, `ProxyConnector::connect_tokio` reports `ConnectFailure::Clock` if the runtime or timers are missing.
+- `socket::Socket` hides both reactor implementations. Use `into_std` for a blocking TCP stream.
+- `Router::route` takes a borrowed `RoutePath<'a>` by value. Use `origin()` and `path()` for the checked
+  components or `url()` for an owned URL without the query.
+- Dropping an unclaimed `Transport` now tries to close it once. A driver taking its parts owns shutdown.
 - `OriginHost::from_parts` takes, and `OriginHost::authority` returns, a `WebAuthority` of straumr-http-core.
 - A connector fails with a `straumr_dial::ConnectError`. Its `kind()` is a `straumr_dial::ErrorKind`, which knows nothing of requests, and its `diagnostic()` a
   `ConnectFailure`. The HTTP client makes its own `ErrorKind` and `HttpFailure` of them, and keeps the cause.
@@ -511,12 +573,20 @@ These have changed as well:
 
 - A build without `web` no longer has `router`. If you use a `Router` with the callback server, turn `web` on.
 - `ContentError` and `Format` need one of `json`, `form`, `multipart` or `extract`, and each of their variants the feature that it is for.
-  `line()` and `column()` need `json`. `BodyError` and `InvalidSetting` have only those variants that the features of your build can produce: `BodyError::Unavailable`,
+  `line()` and `position()` need `json`. `BodyError` and `InvalidSetting` have only those variants that the features of your build can produce: `BodyError::Unavailable`,
   `NoThread` and `UnsupportedCoding` need `web`, `UnsupportedType` one of `json`, `form` or `multipart`, and
   `InvalidSetting::RequestTimeoutWithoutTokio` needs `web` and `tokio`. With the callback server alone, remove their arms from a `match`.
 
 | Before | Now |
 |---|---|
+| `blocking::Stream` with separate deadline hooks | Forward each operation's `Bounds`, `write_policy()`, `has_left()` and, for `WritePolicy::Paced`, `write_paced` |
+| `Admission::listener_poll_retry` and `worker_retry` | Both blocking servers have `retries` of type `blocking::HostRetries` |
+| `cancel_on_disconnect`, `disconnect_poll_interval` | `serve_with_context(Monitoring::Disconnect(Disconnect { poll_interval }), handler)` or `Monitoring::Off`. Check with `validate_context` before binding |
+| `route_unknown_expectations` | `unknown_expectations` takes `UnknownExpectations::Route` or `Refuse` |
+| `Stopping { forced }`, drain fields | `Stopping { kind }` with a `StopKind`, `DrainReport::reason()` and `survivors()` |
+| Body variants of `Format`, JSON and path `malformed` flags | `Format::Body(BodyFormat)`, `ContentProblem`. JSON columns and multipart numbers are `Option<NonZeroUsize>` |
+| TLS acceptor configuration as `io::Error`, wake operation as text | `tls::AcceptorError` (also in `ReplaceError::Invalid`) and `blocking::WakeOperation` |
+| `stub::Reply::hand_off` returning a reply, `Unmatched::method` as text | A handoff `Script`, and `Option<&'static Method>` with `None` for an extension |
 | `serve()` returning the number of connections left, or `()` | A `DrainReport`. If the last listener has failed, `ServeFailure::of(&error)` has it too |
 | `req.head`, `req.body`, `req.info` | `req.head()`, `req.body()`, `req.info()` |
 | `info.id`, `info.listener`, `info.peer` | `info.connection`: `id` (an `Option<ConnectionId>`), `listener` (a `ListenerId`) and `peer` |
@@ -550,7 +620,7 @@ These have changed as well:
 | `UserTimeout::Set` with a `Duration` | With an `Unacknowledged`, whose `duration()` it is. The type is in **straumr-host** too, for a socket of your own |
 | The `io::Error` in a `ListenerEvent` | A `Reported`, which derefs to it. Write `&*error` where an `&dyn Error` is asked for, and `shared()` for the `Arc` |
 
-- An abort is told as `Stopping { forced: true }` whenever the `DrainReport` says `Forced`, also if there was a shutdown before it and nobody was left, or the
+- An abort is told as `Stopping { kind: StopKind::Forced }` whenever the `DrainReport` says `Forced`, also if there was a shutdown before it and nobody was left, or the
   server did not serve yet. In the second case the shutdown is not told besides. Only the shutdown was told in both.
 - `HandoffRefused` and `web::runtime::Listener` are `#[non_exhaustive]`, since features add variants to them.
 - Connections of `blocking::Server` that rest, or whose handler waits, cost no CPU. Each woke 10 or 200 times a second.
@@ -568,6 +638,10 @@ These have changed as well:
 
 | Before | Now |
 |---|---|
+| `Millis` or elapsed `Duration` as a connection clock sample | `Moment::from_millis(ms)` or `Moment::since_origin(elapsed)`. Use `later.since(earlier)` for a duration |
+| `InvalidLimit` from the client response head setter | `ConfigError::Limit`, as for the request head |
+| A boolean final fragment flag | `Finality::More` or `Finality::Last` |
+| Public `FrameHeader` fields and fallible `encode` | Construct with `FrameHeader::try_new`, set extensions with `try_with_rsv`, inspect with getters and encode directly |
 | `ClientHandshake::template()` as a `ClientHandshake` | `ClientOptions`, the reusable settings. `ClientHandshake::try_new()` makes a single challenge |
 | `Dialer::with_tls(policy)` | `with_connector(Arc::new(Direct(policy)))`, or `with_direct_tls(policy)?`, which checks it |
 | `blocking::Stream` | `blocking::Blocking<blocking::Dialled>`. It has the timeouts, and its `get_ref()` has `tls_peer()` and `handshake()` |
@@ -619,6 +693,11 @@ These have changed as well:
 
 | Before | Now |
 |---|---|
+| `Handshake::step()` and `holds_secret()` | `step()?` checks the pending write. `Step::Send { bytes, disclosure }` and `Step::Login { needs_credentials }` carry the disclosure and credential requirements |
+| `Handshake::observation()` | Iterate over `observations()` after each input or login, including failures. `Step::Receive` asks for more input |
+| `Socks4Reply::decode` and `Socks5Reply::decode` | `refusal(code)` returns `None` on success |
+| `LoginPolicy::new` returning a lookup error | `InvalidLoginHost` |
+| `PacScript::with_date_sources` | `PacScript::with_runtime` with `PacInputs::dates` in the script tuning |
 | `Error` | `ConfigError` and `InvalidInput` for settings, `LookupError`, `HandshakeError`, `RouteError`, and `ConnectFailure` for how the whole attempt ended |
 | `ConnectError::error()` as an `Error` | A `ConnectFailure`. A failed route has a `RouteError` |
 | `Error::Timeout` | `RouteError::Timeout`, with the step and whose limit it was, `LookupTimeout` and `BeforeNextRoute` |

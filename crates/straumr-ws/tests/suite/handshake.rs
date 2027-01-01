@@ -143,10 +143,13 @@ fn the_request_budget_can_be_set() {
             client.clone().try_with_max_request_head(bytes),
             Err(ConfigError::Limit(request))
         );
-        let response = client
+        let ConfigError::Limit(response) = client
             .clone()
             .try_with_max_response_head(bytes)
-            .unwrap_err();
+            .unwrap_err()
+        else {
+            panic!("expected a response head limit")
+        };
         assert_eq!(request.budget.to_string(), "max_request_head");
         assert_eq!(response.budget.to_string(), "max_response_head");
         for error in [request, response] {

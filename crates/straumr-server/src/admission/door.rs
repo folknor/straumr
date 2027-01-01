@@ -238,7 +238,7 @@ impl<L, S, D: Reaches> Door<L, S, D> {
                 info: key.info(peer),
                 stream: None,
                 phase: crate::Phase::Setup,
-                cause: crate::FailureCause::wire(&error),
+                cause: crate::FailureCause::socket_setup(&error),
                 error: Reported::new(error),
             });
             return None;

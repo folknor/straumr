@@ -3,7 +3,8 @@ use super::*;
 #[test]
 fn test_send_wrong_state_refused() {
     let mut conn = Connection::server();
-    conn.send_text_fragment("a", false).unwrap();
+    conn.send_text_fragment("a", crate::engine::frame::Finality::More)
+        .unwrap();
     assert!(matches!(
         conn.send_text("b"),
         Err(SendRefusal::FragmentInProgress {
@@ -11,10 +12,11 @@ fn test_send_wrong_state_refused() {
         })
     ));
     assert!(matches!(
-        conn.send_binary_fragment(b"b", true),
+        conn.send_binary_fragment(b"b", crate::engine::frame::Finality::Last),
         Err(SendRefusal::OtherKindInProgress)
     ));
-    conn.send_text_fragment("c", true).unwrap();
+    conn.send_text_fragment("c", crate::engine::frame::Finality::Last)
+        .unwrap();
     conn.close(CloseCode::NORMAL).unwrap();
     assert!(matches!(
         conn.close(CloseCode::NORMAL),
@@ -37,18 +39,18 @@ fn test_send_over_send_frame_split_into_frames() {
     let out = conn.output().to_vec();
     let (h1, n1) = FrameHeader::decode(&out).unwrap().unwrap();
     assert_eq!(
-        (h1.opcode, h1.fin, h1.payload_len),
+        (h1.opcode(), h1.is_final(), h1.payload_len()),
         (Opcode::Binary, false, 200)
     );
     let rest = &out[n1 + 200..];
     let (h2, n2) = FrameHeader::decode(rest).unwrap().unwrap();
     assert_eq!(
-        (h2.opcode, h2.fin, h2.payload_len),
+        (h2.opcode(), h2.is_final(), h2.payload_len()),
         (Opcode::Continuation, false, 200)
     );
     let (h3, _) = FrameHeader::decode(&rest[n2 + 200..]).unwrap().unwrap();
     assert_eq!(
-        (h3.opcode, h3.fin, h3.payload_len),
+        (h3.opcode(), h3.is_final(), h3.payload_len()),
         (Opcode::Continuation, true, 50)
     );
 }
@@ -228,11 +230,11 @@ fn ping_mask_failure_is_visible_and_does_not_spin() {
     let interval = core::time::Duration::from_millis(1);
     let interval = straumr_base::time::NonZeroDuration::new(interval).unwrap();
     let keepalive = crate::engine::Keepalive::new().with_ping_interval(interval);
-    conn.set_keepalive(keepalive, core::time::Duration::ZERO);
+    conn.set_keepalive(keepalive, Moment::ZERO);
     conn.release_memory();
-    conn.on_time(Millis(0)).unwrap();
+    conn.on_time(Moment::ZERO).unwrap();
     assert_eq!(
-        conn.on_time(Millis(1)),
+        conn.on_time(Moment::from_millis(1)),
         Ok(Tick::PingFailed(SendRefusal::RandomUnavailable(
             EntropyError::Os(9)
         )))

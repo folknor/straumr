@@ -94,7 +94,7 @@ fn a_head_without_a_login_gets_one_before_it_goes_out() {
         .unwrap()
     });
     begun.sent(1).unwrap();
-    let Step::Send(head) = anonymous.step() else {
+    let Step::Send { bytes: head, .. } = anonymous.step().unwrap() else {
         panic!("it has a request")
     };
     let n = head.len();
@@ -114,8 +114,13 @@ fn a_head_without_a_login_gets_one_before_it_goes_out() {
     assert!(forward.writing.lock().upgrade().is_some());
     assert!(first(&mut forward).unwrap().is_none());
     // A tunnel is better off with a challenge of its own until somebody has proven this one.
-    waits.before_write().unwrap();
-    assert!(!waits.sends_credentials());
+    assert!(matches!(
+        waits.step().unwrap(),
+        crate::Step::Send {
+            disclosure: crate::Disclosure::Public | crate::Disclosure::Private,
+            ..
+        }
+    ));
     drop(forward.response(
         straumr_http_core::status::OK,
         &[],

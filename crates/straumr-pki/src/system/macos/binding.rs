@@ -372,6 +372,8 @@ impl PathVerifier for Verifier {
             )?);
         }
         let certs = array(&certs)?;
+        // Trust settings belong to this evaluation. Retained certificate handles
+        // are thread-local here, whereas the verifier is shared across threads.
         let (given, anchors): (Vec<_>, Vec<_>) = macos_decide::anchors(
             extras,
             leaf,

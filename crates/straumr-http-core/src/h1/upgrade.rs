@@ -8,13 +8,13 @@
 use super::{
     CloseReason, Persistence, ResponseHeadRef, ResponseSource, Version,
     draft::Draft,
-    encoder::Encoder,
+    encoder::StreamFraming,
     plan::{Delivery, HeadPlan},
     request::{Continue, RequestFacts},
 };
 use crate::{
-    AnswerStatus, BodyLength, FieldSection, HandOff, HeaderField, Method, OutgoingBody, Output,
-    RefusalStatus, UsageError,
+    AnswerStatus, FieldSection, HandOff, HeaderField, Method, OutgoingBody, Output, RefusalStatus,
+    UsageError,
     fields::check_upgrade_protocol,
     grammar::{PathAndQuery, WebAuthority},
     method::Kind,
@@ -76,7 +76,7 @@ impl<'a> UpgradeRequest<'a> {
             lines: &[],
             offers: std::iter::once((0, protocol)),
             fields,
-            encoder: Encoder::Discard,
+            framing: None,
             close: false,
             generated: &[],
         };
@@ -184,7 +184,7 @@ impl<'a> UpgradeAnswer<'a> {
         Self::checked(
             head.into(),
             Persistence::CloseAfter(CloseReason::Connection),
-            Delivery::Suppressed(Some(Encoder::Length(BodyLength::new(0)))),
+            Delivery::Suppressed(Some(StreamFraming::Length(0))),
         )
     }
 

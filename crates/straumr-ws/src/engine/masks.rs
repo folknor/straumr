@@ -12,8 +12,22 @@ use straumr_base::wipe::{Zeroize, Zeroizing};
 
 use crate::tuning::OS_BATCH;
 
-type Mask = [u8; 4];
-const WIDTH: usize = size_of::<Mask>();
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(super) struct MaskKey(pub(super) [u8; 4]);
+
+impl core::fmt::Debug for MaskKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("MaskKey(..)")
+    }
+}
+
+impl Zeroize for MaskKey {
+    fn zeroize(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+const WIDTH: usize = size_of::<MaskKey>();
 const _: () = assert!(OS_BATCH > 0 && OS_BATCH.is_multiple_of(WIDTH));
 
 pub(super) struct MaskGen {
@@ -54,7 +68,7 @@ impl MaskGen {
     }
 
     /// The next key, or an error when the source fails on a refill.
-    pub(super) fn next_key(&mut self) -> Result<Mask, EntropyError> {
+    pub(super) fn next_key(&mut self) -> Result<MaskKey, EntropyError> {
         let Self { pool, used, source } = self;
         if *used == pool.as_chunks::<WIDTH>().0.len() {
             if pool.len() < OS_BATCH {
@@ -68,11 +82,11 @@ impl MaskGen {
                 return Err(error);
             }
         }
-        let spent: &mut Mask = &mut pool.as_chunks_mut::<WIDTH>().0[*used];
+        let spent: &mut [u8; 4] = &mut pool.as_chunks_mut::<WIDTH>().0[*used];
         let key = *spent;
         spent.zeroize();
         *used += 1;
-        Ok(key)
+        Ok(MaskKey(key))
     }
 }
 
@@ -116,14 +130,14 @@ mod tests {
         }))
         .unwrap();
         for _ in 0..OS_BATCH / 4 {
-            assert_eq!(masks.next_key(), Ok([1; 4]));
+            assert_eq!(masks.next_key(), Ok(MaskKey([1; 4])));
         }
         assert_eq!(masks.next_key(), Err(EntropyError::Os(7)));
         assert_eq!(masks.next_key(), Err(EntropyError::Os(7)));
-        assert_eq!(masks.next_key(), Ok([4; 4]));
+        assert_eq!(masks.next_key(), Ok(MaskKey([4; 4])));
         // A wiped batch gives none of its keys either.
         masks.wipe();
-        assert_eq!(masks.next_key(), Ok([5; 4]));
+        assert_eq!(masks.next_key(), Ok(MaskKey([5; 4])));
     }
 
     #[test]
@@ -141,9 +155,9 @@ mod tests {
             }
         }))
         .unwrap();
-        assert_eq!(masks.next_key(), Ok([1; 4]));
+        assert_eq!(masks.next_key(), Ok(MaskKey([1; 4])));
         masks.release();
         assert_eq!(masks.next_key(), Err(EntropyError::Os(7)));
-        assert_eq!(masks.next_key(), Ok([3; 4]));
+        assert_eq!(masks.next_key(), Ok(MaskKey([3; 4])));
     }
 }

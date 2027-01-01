@@ -9,7 +9,7 @@
 //!   * `extKeyUsage` must include the purpose that is asked for, `id-kp-serverAuth` where a server
 //!     is judged and `id-kp-clientAuth` where a client is. `anyExtendedKeyUsage` alone does not do.
 //!
-//! The path from there to an anchor is found and checked in `search.rs`, where only the first
+//! The path from there to an anchor is found in `search.rs` and checked in `search/judge.rs`. Only the first
 //! certificate of the peer has a fixed place. The rules for issuers are there too, and it calls
 //! on other modules for revocation, name constraints, certificate policies and issuer keys.
 //!
@@ -32,9 +32,10 @@ use crate::{CertificateError, ExpectedName, ReferenceName};
 use alloc::vec::Vec;
 use straumr_crypto::keys::AnyPublicKey;
 
-/// What a chain is checked against.
+/// A borrowed certificate policy. The revocation check also needs the time
+/// and any staples from this presentation, and has no issuer policy of its own.
 #[derive(Clone, Copy)]
-pub struct Trust<'a> {
+pub struct CertificatePolicyRef<'a> {
     pub(crate) roots: &'a RootCertStore,
     pub(super) distrust: &'a DistrustList,
     /// The configured CRLs, without any the peer stapled.
@@ -46,7 +47,7 @@ pub struct Trust<'a> {
     issuers: &'a IssuerPolicy,
 }
 
-impl<'a> Trust<'a> {
+impl<'a> CertificatePolicyRef<'a> {
     /// The engines and offline setters have validated the pair before storing it.
     pub fn new(
         roots: &'a RootCertStore,
@@ -69,7 +70,7 @@ impl<'a> Trust<'a> {
 }
 
 #[cfg(test)]
-impl<'a> Trust<'a> {
+impl<'a> CertificatePolicyRef<'a> {
     pub(super) fn implicit(
         roots: &'a RootCertStore,
         crls: &'a CrlStore,
@@ -107,7 +108,7 @@ impl<'a> Trust<'a> {
 /// without another the certificates of its issuer fail. A list that cannot be
 /// read is reported last, since any other fault says more about the certificate.
 pub(crate) fn verify_server(
-    trust: &Trust<'_>,
+    trust: &CertificatePolicyRef<'_>,
     sent: &super::Presentation<'_>,
     crl: Option<&[u8]>,
     name: Option<&ReferenceName>,
@@ -134,7 +135,7 @@ pub(crate) fn verify_server(
 /// Validates a client's chain for [`ChainPurpose::Client`] (a leaf carrying
 /// `extKeyUsage` must list `id-kp-clientAuth`) and returns the leaf key.
 pub(crate) fn verify_client(
-    trust: &Trust<'_>,
+    trust: &CertificatePolicyRef<'_>,
     chain: &[Vec<u8>],
     time: &Time,
     judgement: Judgement,
@@ -193,34 +194,26 @@ impl VerifiedLeaf<'_> {
     }
 }
 
-/// Verifies the signature on `cert` under `issuer_key`, gating on `policy`.
+/// Admit the signature before spending any of the verification budget.
 ///
-/// Both take the entry that the certificate's `signatureAlgorithm` resolves to
-/// under the issuer key ([`resolve`](crate::signature_registry::resolve())). Policy refusal and a
-/// failed signature have distinct verdicts, and so do an algorithm and an issuer
-/// key that the policy refuses.
-pub(super) fn verify_cert_against_issuer(
-    cert: &CertFields<'_>,
-    issuer_key: &AnyPublicKey,
+/// A mismatch is an admission refusal here. The path judgement reports
+/// it as an invalid signature on the child, as on platform paths.
+pub(super) fn admit_certificate<'a>(
+    cert: &CertFields<'a>,
+    issuer_key: &'a AnyPublicKey,
     policy: &SignaturePolicy,
-) -> Result<(), SignatureFault> {
+) -> Result<crate::x509::Admitted<'a>, SignatureFault> {
     cert.signed
         .admit(issuer_key, policy)
-        .map_err(|reason| match reason {
-            crate::signature_registry::SignatureRefusal::Mismatch => {
-                SignatureFault::Invalid(crate::x509::Error::KeyMismatch)
-            }
-            other => SignatureFault::Refused(other),
-        })?
-        .verify()
-        .map_err(SignatureFault::Invalid)
+        .map_err(SignatureFault::Refused)
 }
 
 /// Whether `cert` names itself as its issuer and its own key signed it.
 pub(crate) fn is_self_signed(cert: &CertificateRef<'_>, policy: &SignaturePolicy) -> bool {
     cert.fields.self_issued()
         && policy.admit_key(Use::Chain, &cert.key).is_ok()
-        && verify_cert_against_issuer(&cert.fields, &cert.key, policy).is_ok()
+        && admit_certificate(&cert.fields, &cert.key, policy)
+            .is_ok_and(|pair| pair.verify().is_ok())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -338,10 +331,7 @@ pub(crate) fn platform_leaf<'a>(
 ///
 /// `path` goes from the server's own certificate up to that of `anchor`, both included,
 /// with none on it twice.
-#[cfg(all(
-    feature = "system-trust",
-    any(windows, target_os = "macos", test, feature = "test-support")
-))]
+#[cfg(feature = "system-trust")]
 pub(crate) fn supplied_path(
     chosen: super::presentation::SuppliedPath<'_>,
     leaf: JudgedLeaf<'_>,
@@ -353,7 +343,7 @@ pub(crate) fn supplied_path(
     let roots = RootCertStore::new();
     let distrust = DistrustList::new();
     let crls = CrlStore::new();
-    let trust = Trust::new(&roots, &distrust, &crls, rules);
+    let trust = CertificatePolicyRef::new(&roots, &distrust, &crls, rules);
     Verifier::of(&trust, time, ChainPurpose::Server, judgement)
         .verify_chosen(chosen, leaf)
         .map_err(CertificateError::from)
@@ -498,10 +488,10 @@ impl CertificatePolicy {
         Ok(self)
     }
 
-    /// This policy for a chain with stapled evidence: see [`Trust::server`] and
-    /// [`Trust::client`].
-    pub fn trust(&self) -> Trust<'_> {
-        Trust::new(&self.roots, &self.distrust, &self.crls, &self.rules)
+    /// This policy for a chain with stapled evidence: see [`CertificatePolicyRef::server`] and
+    /// [`CertificatePolicyRef::client`].
+    pub fn borrowed(&self) -> CertificatePolicyRef<'_> {
+        CertificatePolicyRef::new(&self.roots, &self.distrust, &self.crls, &self.rules)
     }
 
     fn judge_server(
@@ -513,7 +503,9 @@ impl CertificatePolicy {
         let judgement = Judgement::begin();
         judgement.certificate(
             super::Presentation::bare(chain)
-                .and_then(|sent| verify_server(&self.trust(), &sent, None, name, time, judgement))
+                .and_then(|sent| {
+                    verify_server(&self.borrowed(), &sent, None, name, time, judgement)
+                })
                 .map(|(_, path)| path),
         )
     }
@@ -548,8 +540,9 @@ impl CertificatePolicy {
         time: &Time,
     ) -> Result<VerifiedPath, CertificateError> {
         let judgement = Judgement::begin();
-        judgement
-            .certificate(verify_client(&self.trust(), chain, time, judgement).map(|(_, path)| path))
+        judgement.certificate(
+            verify_client(&self.borrowed(), chain, time, judgement).map(|(_, path)| path),
+        )
     }
 }
 

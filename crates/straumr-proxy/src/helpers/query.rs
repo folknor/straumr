@@ -58,30 +58,6 @@ impl<'a> Query<'a> {
     }
 }
 
-#[test]
-fn each_request_selects_its_program_and_exit_policy() {
-    use ProxyHelperQuery::{GnomeSettings, NetworkManagerLease, NetworkManagerSettings};
-    for (query, command, purpose) in [
-        (Query::Gnome, "gsettings", GnomeSettings),
-        (Query::Active, "nmcli", NetworkManagerSettings),
-        (Query::Methods(&["a", "b"]), "nmcli", NetworkManagerSettings),
-        (Query::Profile("a"), "nmcli", NetworkManagerSettings),
-        (Query::Lease, "nmcli", NetworkManagerLease),
-    ] {
-        assert_eq!(query.program().command(), command);
-        assert_eq!(query.purpose(), purpose);
-        // A report of a hung one names the program.
-        let owner = super::process::owner(crate::model::HelperInvocation::new(purpose));
-        assert!(
-            matches!(owner, straumr_host::process::ProcessOwner::Helper { name, .. } if name == command)
-        );
-    }
-    assert_eq!(
-        Query::Lease.args(),
-        ["-t", "-f", "DHCP4,DHCP6", "device", "show"]
-    );
-}
-
 /// nmcli terse fields escape only colons and backslashes. Decode once.
 pub(crate) fn unescape(value: &str) -> crate::secret::SecretText {
     let mut text = String::with_capacity(value.len());
@@ -94,4 +70,33 @@ pub(crate) fn unescape(value: &str) -> crate::secret::SecretText {
         }
     }
     text.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn each_request_selects_its_program_and_exit_policy() {
+        use ProxyHelperQuery::{GnomeSettings, NetworkManagerLease, NetworkManagerSettings};
+        for (query, command, purpose) in [
+            (Query::Gnome, "gsettings", GnomeSettings),
+            (Query::Active, "nmcli", NetworkManagerSettings),
+            (Query::Methods(&["a", "b"]), "nmcli", NetworkManagerSettings),
+            (Query::Profile("a"), "nmcli", NetworkManagerSettings),
+            (Query::Lease, "nmcli", NetworkManagerLease),
+        ] {
+            assert_eq!(query.program().command(), command);
+            assert_eq!(query.purpose(), purpose);
+            // A report of a hung one names the program.
+            let owner =
+                crate::helpers::process::owner(crate::model::HelperInvocation::new(purpose));
+            assert!(
+                matches!(owner, straumr_host::process::ProcessOwner::Helper { name, .. } if name == command)
+            );
+        }
+        assert_eq!(
+            Query::Lease.args(),
+            ["-t", "-f", "DHCP4,DHCP6", "device", "show"]
+        );
+    }
 }

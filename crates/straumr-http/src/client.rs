@@ -109,7 +109,6 @@ impl Client {
     /// Outside a Tokio runtime a client for Tokio returns
     /// [`ContextError::Runtime`].
     ///
-    /// # Panics
     /// Enable time and I/O on the runtime and keep it running until the request ends.
     pub async fn send(&self, req: impl Into<resume::Outgoing>) -> Result<Response> {
         self.send_until(req.into(), None).await
@@ -117,10 +116,9 @@ impl Client {
 
     /// Like [`Self::send`], with an outer deadline through the last body read.
     /// A timeout preserves the request's dispatch and processing evidence.
-    /// Use [`Driver::clock`] in the same runtime, or clone the configured
+    /// Use [`Driver::try_clock`] in the same runtime, or clone the configured
     /// clock. Independent pausable clocks give [`ContextError::Clock`].
     ///
-    /// # Panics
     /// Enable time and I/O on the runtime and keep it running until the request ends.
     pub async fn send_within(
         &self,
@@ -210,7 +208,7 @@ mod clock_tests;
 #[cfg(all(test, feature = "tokio"))]
 #[tokio::test]
 async fn spent_outer_cutoff_preserves_dispatch() {
-    let clock = Driver::Tokio.clock();
+    let clock = Driver::Tokio.try_clock().unwrap();
     let spent = Cutoff::after(Arc::clone(&clock), Duration::ZERO);
     let client = Client::try_tokio(Config::default()).unwrap();
     let request = Request::get("http://127.0.0.1/").unwrap();

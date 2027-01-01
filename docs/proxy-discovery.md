@@ -382,7 +382,7 @@ its place after the caller gives up.
 
 - Each resolver (including its clones) or standalone script admits 256 concurrent callers,
   with 4096 across the process. Admission to a shared read, script load or script turn
-  waits at most two minutes independently of the work allowance. Standalone script calls
+  waits at most 120 s independently of the work allowance. Standalone script calls
   use the script timeout for the turn and evaluation together. A new asynchronous claim
   that would wait when all 16 process places are occupied fails immediately. This also
   applies to an HTTP request made inside a settings reader, so nested readers cannot
@@ -393,7 +393,7 @@ its place after the caller gives up.
   A lookup from the thread of the reader fails at once with `LookupError::LookupCapacity`. That also goes
   for a task of somebody else that an executor in the reader polls on that thread: it could go on only once the reader has
   returned, and the next lookup finds the result. If the reader waits for another thread that asks,
-  nobody can see that, and that lookup fails after the two minutes or at its own deadline.
+  nobody can see that, and that lookup fails at the admission limit or at its own deadline.
 - Asynchronous lookups wait for admission to work on threads of their own, with 16 places per
   process and 4 per resolver. Waiting uses the connection deadline but leaves
   the lookup allowance intact. Synchronous work on the calling thread takes
@@ -920,6 +920,15 @@ If local socket setup fails while making an established tunnel blocking,
 on both direct and proxied routes.
 
 `ProxyConnector::with_limits` takes `Limits::new(HandshakeBudget { head_bytes, total_bytes, login_requests })`.
+When driving a `Handshake` yourself, call `step()?` immediately before each write,
+including after a wait. A request can change up to its first byte. On `Step::Send`,
+keep both `Disclosure::Private` and `Disclosure::Password` out of logs. The latter
+uses the password. `Step::Login` says whether the operation needs credentials.
+After `received` and `log_in`, read `observations()` even on error. For example,
+one SOCKS reply can both answer a password attempt and refuse it. A standalone
+handshake has no memory of other connections. Use `ProxyConnector` to coordinate
+attempts and remember refusals.
+
 Each tunnel handshake can read 128 KiB by default, including reconnections.
 A new handshake for another SOCKS address gets a fresh budget. For CONNECT,
 each response head gets 16 KiB by default and the initial request counts
@@ -1190,15 +1199,18 @@ across routes and how `ConnectError` reports the other routes that failed.
 Under an HTTP client, a failure of this side is `ErrorKind::Local` and not `ErrorKind::Proxy`, since
 neither the proxy nor its settings are at fault:
 
+- `LocalKind::TlsWorker` means TLS to the proxy or to the origin lacked a worker or its result.
+  For `RouteError::ProxyTls(source)`, `straumr_dial::TlsFault::of(&source)` gives `Worker` in this case.
+  That ends the search without marking the proxy down.
 - `LocalKind::LoginProvider`: a `LoginProvider` failed for a reason of its own (`HandshakeError::LoginProvider`).
 - `LocalKind::ProxyCapacity`: there was no place for another login or lookup, or the count of a Digest
   nonce is used up (`HandshakeError::LoginCapacity`, `LookupError::LookupCapacity`, `HandshakeError::DigestCountExhausted`).
-  That includes a step of the lookup that found no place, such as with `WorkerFailure::Capacity`,
+  That includes a TLS worker limit while fetching a PAC script and other steps that found no place, such as with `WorkerFailure::Capacity`,
   `ScriptFailure::CacheCapacity` or `ProxyPacShortage::NameCapacity`, also within `LookupError::SystemRead`.
 - `LocalKind::ProxyLookup`: this host could not do its part of a lookup, at whichever step. The system refused a thread,
   or one ended without a result (`LookupError::SettingsThread`, `WorkerFailure::Start` and `Stopped`). It was
-  out of descriptors or memory. The request for a PAC script failed with an `ErrorKind::Local` of its own, or for
-  want of a thread for its TLS. The exception that a script got for a name that could not be looked up for such a reason ended it. Or
+  out of descriptors or memory, or a Unix process limit kept a settings program from starting. The request for a PAC script failed with an `ErrorKind::Local` of its own, including
+  a TLS worker that failed. A worker limit goes under `ProxyCapacity` above. The exception that a script got for a name that could not be looked up for such a reason ended it. Or
   an engine failed by itself: `ScriptFailure::Engine`, a WinHTTP that did not start, or the callback of WinHTTP or CFNetwork
   that was lost. Or a text could not be copied to or from Core Foundation (`CoreFoundationCopy`). These are examples, and the source has the failure.
 
@@ -1297,7 +1309,7 @@ Both authenticate only to proxies permitted by their `LoginPolicy`, which is
 empty by default. `LoginPolicy::new` accepts host names, addresses and `*.suffix`
 (subdomains only, not the apex). An entry is read as the host of a proxy URL is,
 so an international name, `[::1]` and `127.1` work. Anything else, such as an entry
-with a port, is refused with `InvalidInput::LoginHost`. Plain `http://` proxies require
+with a port, is refused with `InvalidLoginHost`. Plain `http://` proxies require
 `LoginPolicy::allow_plain_http()`, except at literal loopback IP addresses
 (`127.0.0.1`, `::1`, IPv4-mapped loopback; `localhost` by name does not
 qualify). A proxy disallowed by the policy is skipped by the provider alone:

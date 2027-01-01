@@ -56,7 +56,7 @@ pub(super) fn parse_kdf<'a>(
 
 pub(super) enum CipherParams {
     Aes256Gcm { nonce: Nonce96 },
-    Aes256Cbc { iv: [u8; Cbc::BLOCK_LEN] },
+    Aes256Cbc { iv: [u8; CBC_BLOCK_LEN] },
 }
 
 impl CipherChoice {
@@ -80,7 +80,7 @@ impl CipherParams {
                 Ok(Self::Aes256Gcm { nonce: Nonce96(iv) })
             }
             CipherChoice::Aes256Cbc => {
-                let mut iv = [0u8; Cbc::BLOCK_LEN];
+                let mut iv = [0u8; CBC_BLOCK_LEN];
                 rng.try_fill_bytes(&mut iv)?;
                 Ok(Self::Aes256Cbc { iv })
             }
@@ -173,7 +173,7 @@ pub(super) fn encode_pbkdf2_algid(salt: &[u8], kdf: &ValidatedKdf) -> Vec<u8> {
 }
 
 /// Encodes the AES-256-CBC-PAD cipher AlgorithmIdentifier.
-pub(super) fn encode_aes256_cbc_algid(iv: &[u8; Cbc::BLOCK_LEN]) -> Vec<u8> {
+pub(super) fn encode_aes256_cbc_algid(iv: &[u8; CBC_BLOCK_LEN]) -> Vec<u8> {
     algorithm_identifier(
         CipherChoice::Aes256Cbc.oid(),
         crate::der::Parameters::element(&encode_octet_string(iv)).expect("one encoded parameter"),

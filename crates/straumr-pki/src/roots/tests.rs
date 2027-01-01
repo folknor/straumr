@@ -314,3 +314,35 @@ fn native_bundle() {
     let loaded = plan.load(&mut store).unwrap().loaded();
     assert!(loaded > 0, "loaded {loaded} native certificates");
 }
+
+/// The store may impose additional requirements on an anchor. A malformed
+/// certificate must never reach the store, including through a duplicate.
+#[test]
+fn certificate_refusal_prevents_admission() {
+    use crate::x509::{Certificate, Error, Fault};
+    let (cert, _) = Certificate::loopback_server(&validity(), &[]).unwrap();
+    let der = cert.to_der();
+    let mut original = crate::RootCertStore::new();
+    original.add_der(der).unwrap();
+    let check = |bytes: &[u8]| {
+        let Err(error) = Certificate::from_der(bytes.to_vec()) else {
+            return;
+        };
+        let mut store = original.clone();
+        let refusal = store.add_der(bytes).unwrap_err();
+        match error {
+            Error::Malformed(Fault::MlDsaKeyUsage) => {
+                assert!(matches!(refusal, StoreError::ForbiddenKeyUsage(_)));
+            }
+            _ => assert_eq!(refusal, StoreError::Certificate(error)),
+        }
+        assert_eq!(store.len(), original.len());
+    };
+    let mut changed = der.to_vec();
+    for i in 0..der.len() {
+        check(&der[..i]);
+        changed[i] ^= 0x80;
+        check(&changed);
+        changed[i] ^= 0x80;
+    }
+}

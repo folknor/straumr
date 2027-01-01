@@ -284,10 +284,11 @@ struct ByPath {
     overtaken: Arc<AtomicBool>,
 }
 impl Router for ByPath {
-    fn route<'a>(&'a self, origin: &'a RoutePath, _: &'a Cutoff) -> Routing<'a> {
+    fn route<'a>(&'a self, origin: RoutePath<'a>, _: &'a Cutoff) -> Routing<'a> {
         Box::pin(async move {
             self.lookups.fetch_add(1, Ordering::SeqCst);
-            let first = origin.url().path_segments().unwrap().next();
+            let url = origin.url();
+            let first = url.path_segments().unwrap().next();
             if self.overtaken.swap(false, Ordering::SeqCst) {
                 self.changes.advance();
             }

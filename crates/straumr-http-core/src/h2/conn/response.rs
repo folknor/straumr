@@ -155,7 +155,7 @@ mod tests {
     }
 
     fn date() -> HttpDate {
-        HttpDate::at(UnixSecond::new(784_111_777))
+        HttpDate::clamped(UnixSecond::new(784_111_777))
     }
     fn fields(head: &ReplyHead) -> Vec<(String, String)> {
         let text = |b: &[u8]| String::from_utf8(b.to_vec()).unwrap();

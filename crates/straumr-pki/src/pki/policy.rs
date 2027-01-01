@@ -138,8 +138,8 @@ impl Counter {
             *n = n.saturating_sub(1);
         }
     }
-    fn tighten(&mut self, limit: Option<u32>) {
-        if let Some(n) = limit {
+    fn tighten(&mut self, limit: Option<crate::x509::CertificateCount>) {
+        if let Some(crate::x509::CertificateCount(n)) = limit {
             *self = Self::Finite(match *self {
                 Self::Unbounded => n,
                 Self::Finite(old) => old.min(n),
@@ -200,8 +200,8 @@ impl<'a> PolicyState<'a> {
     /// The last certificate, sections 6.1.3 (f) and 6.1.5. It is never excepted for being
     /// self-issued, neither from a limit on `anyPolicy` nor from the last step of `explicit`.
     pub fn finish(&self, policies: &'a Policies) -> Result<(), CertificateReason> {
-        let demanded =
-            matches!(self.explicit, Counter::Finite(0 | 1)) || policies.limits.explicit == Some(0);
+        let demanded = matches!(self.explicit, Counter::Finite(0 | 1))
+            || policies.limits.explicit == Some(crate::x509::CertificateCount(0));
         if demanded && !self.row.survives(policies, !self.any.due()) {
             return Err(CertificateReason::Policy);
         }

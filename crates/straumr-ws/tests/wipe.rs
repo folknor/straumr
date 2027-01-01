@@ -9,11 +9,7 @@
 //!
 //! [`wipe`]: straumr_ws::Connection::wipe
 
-#[expect(
-    dead_code,
-    reason = "isolated binary uses part of the fixtures checked in suite"
-)]
-mod common;
+use straumr_test_ws::frames as common;
 
 use common::client_frame;
 use straumr_test_support::freed::{Freed, search};

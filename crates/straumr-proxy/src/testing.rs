@@ -48,3 +48,36 @@ impl straumr_base::time::Clock for Late {
         Box::pin(std::future::pending())
     }
 }
+
+pub(crate) mod routes {
+    use crate::{
+        DialStep, DialTarget, HandshakeError as H, RouteError as Error, RouteStep, SocksReply,
+        TimeLimit,
+    };
+    use straumr_dial::socket::DialError;
+    pub fn timed_out() -> Error {
+        Error::Timeout {
+            step: RouteStep::Handshake,
+            limit: TimeLimit::Connector,
+            waiting: None,
+        }
+    }
+    pub fn failed_dial(target: DialTarget, source: DialError) -> Error {
+        Error::Dial {
+            target,
+            step: DialStep::Connect,
+            source: crate::DialFailure::new(source),
+        }
+    }
+    pub fn proxy_dial(source: DialError) -> Error {
+        failed_dial(DialTarget::Proxy, source)
+    }
+    pub fn origin_dial(source: DialError) -> Error {
+        failed_dial(DialTarget::Origin, source)
+    }
+    pub fn socks(code: u8) -> Error {
+        Error::Handshake(H::Socks(SocksReply::V5(
+            crate::Socks5Reply::refusal(code).unwrap(),
+        )))
+    }
+}

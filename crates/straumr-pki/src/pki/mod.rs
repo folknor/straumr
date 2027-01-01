@@ -123,10 +123,7 @@ mod judgement;
 mod keys;
 pub(crate) mod name_constraints;
 mod origin;
-#[cfg(all(
-    feature = "system-trust",
-    any(windows, target_os = "macos", test, feature = "test-support")
-))]
+#[cfg(feature = "system-trust")]
 mod platform_staples;
 mod policy;
 mod presentation;
@@ -141,9 +138,7 @@ mod test_support;
 mod verify;
 
 pub use crls::StapledCrl;
-pub use crls::{
-    CrlInputIndex, CrlLimits, CrlRefreshError, CrlStore, PemBlockIndex, PemCrls, PemCrlsError,
-};
+pub use crls::{CrlInputIndex, CrlLimits, CrlRefreshError, CrlStore, PemCrls, PemCrlsError};
 pub use distrust::DistrustList;
 pub(crate) use error::Fault;
 pub use error::{
@@ -156,28 +151,19 @@ pub use judgement::Judgement;
 #[doc(hidden)]
 pub const MAX_CERTIFICATE_ENTRIES: usize = VERIFY_LIMITS.certificates;
 pub(crate) use origin::Origin;
-#[cfg(all(
-    feature = "system-trust",
-    any(windows, target_os = "macos", test, feature = "test-support")
-))]
+#[cfg(feature = "system-trust")]
 pub(crate) use platform_staples::StapleChecks;
-#[cfg(all(
-    feature = "system-trust",
-    any(windows, target_os = "macos", test, feature = "test-support")
-))]
+#[cfg(feature = "system-trust")]
 pub(crate) use revocation::Pair;
 #[cfg(any(feature = "system-trust", all(test, feature = "webpki-roots")))]
 pub(crate) use store::RootInput;
 #[cfg(feature = "system-trust")]
 pub(crate) use store::TrustAnchor;
 pub use store::{Admission, RootCertStore};
-pub use verify::Trust;
+pub use verify::CertificatePolicyRef;
 #[cfg(test)]
 pub(crate) use verify::is_self_signed;
-#[cfg(all(
-    feature = "system-trust",
-    any(windows, target_os = "macos", test, feature = "test-support")
-))]
+#[cfg(feature = "system-trust")]
 pub(crate) use verify::supplied_path;
 pub use verify::{CertificatePolicy, VerifiedPath};
 pub(crate) use verify::{JudgedLeaf, LeafSource, decode_peer, platform_leaf};
@@ -193,6 +179,21 @@ pub(crate) struct Collection {
 }
 
 impl Collection {
+    /// For an already assembled pool, reject an excess count before
+    /// looking at any entry. The position is in the peer presentation,
+    /// even for paths built elsewhere.
+    pub(crate) fn check<'a>(
+        entries: impl Iterator<Item = &'a alloc::vec::Vec<u8>> + Clone,
+        position: impl Fn(usize, &[u8]) -> Option<crate::ChainIndex>,
+    ) -> Result<(), Fault> {
+        let mut meter = Self::default();
+        meter.room(entries.clone().count())?;
+        for (i, cert) in entries.enumerate() {
+            meter.charge(cert.len(), || position(i, cert))?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn room(&self, more: usize) -> Result<(), Fault> {
         if more > MAX_CERTIFICATE_ENTRIES - self.count {
             return Err(CertificateReason::Limit(PathLimit::CertificateCount).into());
@@ -228,12 +229,7 @@ fn check_chain_size(chain: &[alloc::vec::Vec<u8>]) -> Result<(), Fault> {
 }
 
 fn check_limits(chain: &[alloc::vec::Vec<u8>]) -> Result<(), Fault> {
-    let mut meter = Collection::default();
-    meter.room(chain.len())?;
-    for (index, der) in chain.iter().enumerate() {
-        meter.charge(der.len(), || Some(crate::ChainIndex(index)))?;
-    }
-    Ok(())
+    Collection::check(chain.iter(), |i, _| Some(crate::ChainIndex(i)))
 }
 
 #[cfg(test)]

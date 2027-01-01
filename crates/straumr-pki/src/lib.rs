@@ -1,7 +1,7 @@
 //! X.509 certificates, trust stores and path verification, without a connection.
 //!
 //! [`x509`] reads certificates, CRLs and OCSP responses, and reads and writes requests. A
-//! [`CertificatePolicy`] over a [`RootCertStore`] judges chains, and [`Trust`] does so for a chain
+//! [`CertificatePolicy`] over a [`RootCertStore`] judges chains, and [`CertificatePolicyRef`] does so for a chain
 //! that came with stapled responses. An [`issue::Issuer`] signs certificates, CRLs and OCSP responses. `SystemTrust`, with the feature `system-trust`, is for a TLS
 //! stack that leaves servers to the system.
 // `no_std` with an explicit `extern crate std`: the crate needs std (files, locks) and does not
@@ -34,27 +34,40 @@ pub mod issue;
 #[doc(hidden)]
 pub mod local;
 pub mod model;
-// What a peer sends must not end in a panic: docs/lints.md. Tests are left out, and so is the
-// library as they are built with it.
-#[cfg_attr(
-    not(test),
-    deny(
-        clippy::expect_used,
-        clippy::panic,
-        clippy::todo,
-        clippy::unimplemented,
-        clippy::unreachable,
-        clippy::unwrap_used
-    )
+// Peer input goes through the document readers, the registry and the verifier.
+// The three modules have the same panic lints, also in test builds (docs/lints.md).
+#[deny(
+    clippy::expect_used,
+    clippy::panic,
+    clippy::todo,
+    clippy::unimplemented,
+    clippy::unreachable,
+    clippy::unwrap_used
 )]
 mod pki;
 mod refusal;
 mod roots;
+#[deny(
+    clippy::expect_used,
+    clippy::panic,
+    clippy::todo,
+    clippy::unimplemented,
+    clippy::unreachable,
+    clippy::unwrap_used
+)]
 pub mod signature_registry;
 #[cfg(feature = "system-trust")]
 #[doc(hidden)]
 pub mod system;
 pub mod telemetry;
+#[deny(
+    clippy::expect_used,
+    clippy::panic,
+    clippy::todo,
+    clippy::unimplemented,
+    clippy::unreachable,
+    clippy::unwrap_used
+)]
 pub mod x509;
 
 pub use fingerprint::{CertSha1, CertSha256, InvalidFingerprint, SpkiSha256};
@@ -62,11 +75,11 @@ pub use ident::{DnsName, ReferenceName, ReferenceNameError};
 pub use model::{ChainIndex, ExtraRootIndex, IdentityIndex, OcspIndex, PlatformCode};
 pub use pki::ocsp::{OcspCheckError, OcspCheckOptions, OcspSigner, VerifiedStaple};
 pub use pki::{
-    Admission, CertChain, CertificatePolicy, CertificateReason, CertificateRejection, ChainRules,
-    Checked, ClientPurpose, CrlInputIndex, CrlLimits, CrlRefreshError, CrlSkips, CrlStore,
-    DistrustList, IssuerPolicy, Judgement, NameForm, OcspRefusal, PathLimit, PemBlockIndex,
-    PemCrls, PemCrlsError, PresentedEntry, RootCertStore, ServerPurpose, StoreError, Trust,
-    VerifiedPath, registry_suffix,
+    Admission, CertChain, CertificatePolicy, CertificatePolicyRef, CertificateReason,
+    CertificateRejection, ChainRules, Checked, ClientPurpose, CrlInputIndex, CrlLimits,
+    CrlRefreshError, CrlSkips, CrlStore, DistrustList, IssuerPolicy, Judgement, NameForm,
+    OcspRefusal, PathLimit, PemCrls, PemCrlsError, PresentedEntry, RootCertStore, ServerPurpose,
+    StoreError, VerifiedPath, registry_suffix,
 };
 /// What straumr-tls asks for while a handshake is under way.
 #[doc(hidden)]
@@ -80,7 +93,7 @@ pub use roots::{
     InstalledRootsError, InstalledRootsReason, LoadStop, NativeRoots, RootLimit, RootLoadReport,
     RootPlan, RootRequirement, RootSetting, RootSourceIndex, SkipReason, Skipped,
 };
-pub use roots::{PemIndex, PemRoots, PemRootsError, RootsError, SkippedPem};
+pub use roots::{PemRoots, PemRootsError, RootsError};
 #[cfg(feature = "webpki-roots")]
 pub use roots::{SkippedRoot, WebpkiRoots};
 /// The printers of an error with its causes: for whoever may read all of it, and for a log.
@@ -92,6 +105,7 @@ pub use system::{
     ExtraRootError, ExtraRootFault, PlatformAnswer, PlatformCall, PlatformError, PlatformInput,
     SystemTrust, SystemTrustError,
 };
+pub use x509::bundle::{PemIndex, SkippedPem};
 
 /// Whether a server has to be the one that was asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

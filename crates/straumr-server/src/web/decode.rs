@@ -52,23 +52,38 @@ pub(super) struct Json;
 impl Decoder for Json {
     const FORMAT: BodyFormat = BodyFormat::Json;
     fn parse<T: DeserializeOwned>(data: &[u8]) -> Result<T, ContentError> {
-        let refused = |malformed, line, column| ContentError::Json {
-            malformed,
-            position: crate::JsonPosition { line, column },
+        let refused = |problem, line, column| ContentError::Json {
+            problem,
+            position: crate::JsonPosition {
+                line,
+                column: std::num::NonZeroUsize::new(column),
+            },
         };
         let text = std::str::from_utf8(data).map_err(|error| {
             let before = &data[..error.valid_up_to()];
             let lines = before.split(|&b| b == b'\n');
             let last = lines.clone().next_back().unwrap_or_default();
-            refused(true, lines.count(), last.len() + 1)
+            refused(
+                crate::ContentProblem::Malformed,
+                lines.count(),
+                last.len() + 1,
+            )
         })?;
         serde_json::from_str(text).map_err(|error| {
             // The parser stops at the first thing that does not fit, and has seen
             // nothing of the rest by then. Nor does the category of its error tell: it
             // calls a number that is too large a mistake in the syntax.
             match serde_json::from_str::<serde::de::IgnoredAny>(text) {
-                Ok(_) => refused(false, error.line(), error.column()),
-                Err(error) => refused(true, error.line(), error.column()),
+                Ok(_) => refused(
+                    crate::ContentProblem::Mismatch,
+                    error.line(),
+                    error.column(),
+                ),
+                Err(error) => refused(
+                    crate::ContentProblem::Malformed,
+                    error.line(),
+                    error.column(),
+                ),
             }
         })
     }

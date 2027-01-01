@@ -317,7 +317,7 @@ fn inspection_does_not_change_what_is_refused_first() {
         &encode_null(),
         unsupported,
         &[],
-        Error::UnsupportedAlgorithm,
+        Error::UnsupportedPssParameters,
     );
     // What breaks a rule. A rule names the field that broke it, also to whoever asked for
     // another field.
@@ -504,7 +504,7 @@ fn first_refusals(
             Err(Unchecked(parameters))
         );
     }
-    let refused = Err(Unchecked(Error::DisallowedAlgorithm));
+    let refused = Err(crate::x509::Unverified::DisallowedAlgorithm);
     assert_eq!(verify(&[], &other, &nothing), refused);
     assert!(matches!(
         verify(&[], &other, &modern),

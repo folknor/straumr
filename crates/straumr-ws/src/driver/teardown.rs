@@ -10,7 +10,7 @@ impl Session {
 
     pub(super) fn shutdown<const B: bool>(
         &mut self,
-        now: Duration,
+        now: Moment,
         turn: &mut Attempts<B>,
     ) -> Suspension<()> {
         let late = self.phase.conn.watch(now);
@@ -48,7 +48,7 @@ impl Session {
     /// The closing handshake, up to its outcome. What it failed with is held in
     /// [`Delivery::Ended`], for [`told`](Self::told). An error returned from here has
     /// settled nothing: the Close was refused, or a blocking stream timed out.
-    fn closing<const B: bool>(&mut self, now: Duration, turn: &mut Attempts<B>) -> Suspension<()> {
+    fn closing<const B: bool>(&mut self, now: Moment, turn: &mut Attempts<B>) -> Suspension<()> {
         turn.call = Call::Finish;
         if self.sendable(now).is_ok()
             && let Err(e) = self.phase.conn.close(CloseCode::NORMAL)
@@ -95,7 +95,7 @@ impl Session {
     }
 
     /// Complete the WebSocket exchange and leave transport ownership to the caller.
-    pub fn handshake(&mut self, now: Duration, turn: &mut Attempts<true>) -> Suspension<()> {
+    pub fn handshake(&mut self, now: Moment, turn: &mut Attempts<true>) -> Suspension<()> {
         if let Err(e) = self.closing(now, turn)? {
             return Ok(Err(e));
         }
@@ -104,11 +104,7 @@ impl Session {
 
     /// Finish both directions in the order requested by the connection.
     /// The first failure survives waits and retryable interruptions.
-    pub fn finish<const B: bool>(
-        &mut self,
-        now: Duration,
-        turn: &mut Attempts<B>,
-    ) -> Suspension<()> {
+    pub fn finish<const B: bool>(&mut self, now: Moment, turn: &mut Attempts<B>) -> Suspension<()> {
         if let Err(e) = self.closing(now, turn)? {
             return Ok(Err(e));
         }

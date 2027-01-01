@@ -319,7 +319,7 @@ fn a_revocation_counts_below_an_issuer_that_only_the_platform_reads() {
 
     // An ML-DSA key may sign a response only if its certificate says so.
     let policy = crate::signature_registry::SignaturePolicy::modern().permit(AlgorithmId::MlDsa44);
-    let key = mldsa::PrivateKey::from_seed(mldsa::ParameterSet::MlDsa44, &[7; 32]);
+    let key = mldsa::MlDsaPrivateKey::from_seed(mldsa::ParameterSet::MlDsa44, &[7; 32]);
     let signer = CertSigner::MlDsa(&key);
     let name = Name::common_name("ml-dsa");
     let vet_below = |usage: Ku, change: &dyn Fn(&Certificate) -> Vec<u8>| {

@@ -161,7 +161,7 @@ pub use transport::{IoOperation, TransportFailure};
 
 pub use engine::{
     AdvanceError, CloseCode, CloseFrame, Connection, ConnectionOptions, Data, Event, GiveUp,
-    InvalidControl, Keepalive, Limits, Message, MessageKind, Millis, Outgoing, OutputLoss,
+    InvalidControl, Keepalive, Limits, Message, MessageKind, Moment, Outgoing, OutputLoss,
     OwnedCloseFrame, Polled, PreparationLimits, PreparedMessage, Received, SendRefusal, Sender,
     State, Stats, Tick, TransportAction, ValueError, WsError, frame,
 };

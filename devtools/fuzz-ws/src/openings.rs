@@ -601,7 +601,10 @@ fn openings(data: &[u8], marks: &mut Marks) {
         faults.still();
         parts.0.iter_mut().for_each(|(at, _)| *at = 0);
     }
-    let clock = Virtual::new(mode == Mode::BlockingDial || mode.timed());
+    let clock = Virtual::new(
+        mode == Mode::BlockingDial || mode.timed(),
+        straumr_fuzz_engine::turn,
+    );
     let line = faults.line(true, &parts, Arc::<Virtual>::clone(&clock));
     let _story = Story(&line);
     let known = (mode, deadline, faults.clone(), parts.clone());

@@ -4,27 +4,23 @@ mod codec;
 mod digest_info;
 mod emsa;
 #[cfg(test)]
-#[path = "tests/encoding.rs"]
-mod encoding_tests;
-#[cfg(test)]
 #[path = "tests/fixtures.rs"]
 pub(crate) mod fixtures;
 mod key;
 mod keygen;
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 mod memcheck;
-#[cfg(test)]
-#[path = "tests/pkcs1.rs"]
-mod pkcs1;
 mod pkcs1v15;
 pub(crate) mod private_op;
 mod pss;
 mod sizes;
+#[cfg(test)]
+mod tests;
 mod work;
 pub use crate::bignum::{BoxedUint, SecretInt, WidthError};
 pub use sizes::ModulusSizes;
 
-pub use pss::{DigestPss, ExactSalt, MinimumSalt, PssParams, PssSalt, PssSpec};
+pub use pss::{DigestPss, ExactSalt, MinimumSalt, PssDigests, PssParams, PssSalt, PssSpec};
 
 pub use key::{ExtraCrt, Factors, PrivateComponents, RsaPrivateKey, RsaPublicKey, SuppliedCrt};
 

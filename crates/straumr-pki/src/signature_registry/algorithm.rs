@@ -176,7 +176,7 @@ impl AlgorithmId {
     /// The concrete policy name for a fitted pair. Chain permissions cover
     /// any mask and exact salt accepted by the key for the named digest.
     #[doc(hidden)]
-    pub fn fitted(pair: Fitting<&AnyPublicKey>) -> Self {
+    pub fn fitted(pair: Fitting<&AnyPublicKey>) -> Option<Self> {
         let row = match pair.algorithm() {
             A::Pss(params) => {
                 let form = if matches!(pair.key(), AnyPublicKey::RsaPss(..)) {
@@ -188,7 +188,7 @@ impl AlgorithmId {
             }
             A::Ecdsa(hash) => {
                 let AnyPublicKey::Ecdsa(k) = pair.key() else {
-                    unreachable!("fitted ECDSA")
+                    return None;
                 };
                 (A::Ecdsa(hash), Binding::Curve(k.curve()))
             }
@@ -196,11 +196,7 @@ impl AlgorithmId {
                 (a, Binding::Any)
             }
         };
-        Self::ALL
-            .iter()
-            .copied()
-            .find(|id| id.row() == row)
-            .expect("registered signature")
+        Self::ALL.iter().copied().find(|id| id.row() == row)
     }
 
     /// Local RSA material has no certification form. Both names are
@@ -210,7 +206,7 @@ impl AlgorithmId {
         if matches!(self.row().1, Binding::Rsa(_)) {
             pair.algorithm() == self.algorithm()
         } else {
-            self.includes(Self::fitted(pair))
+            Self::fitted(pair).is_some_and(|id| self.includes(id))
         }
     }
 
@@ -221,7 +217,7 @@ impl AlgorithmId {
 
     fn bind(self, algorithm: A, key: &AnyPublicKey) -> Option<Fitting<&AnyPublicKey>> {
         let pair = algorithm.with_key(key).ok()?;
-        self.includes(Self::fitted(pair)).then_some(pair)
+        self.includes(Self::fitted(pair)?).then_some(pair)
     }
 
     /// For admission without a signature, try a witness with the shortest
@@ -234,9 +230,21 @@ impl AlgorithmId {
         let mut algorithm = self.algorithm();
         if let (super::Use::Chain, A::Pss(p)) = (usage, algorithm) {
             let params = if let AnyPublicKey::RsaPss(_, PssRestriction::Restricted(r)) = key {
-                PssParams::new(p.hash(), r.mgf1_hash(), u32::try_from(r.salt_len()).ok()?)
+                PssParams::new(
+                    straumr_crypto::rsa::PssDigests {
+                        message: p.hash(),
+                        mask: r.mgf1_hash(),
+                    },
+                    u32::try_from(r.salt_len()).ok()?,
+                )
             } else {
-                PssParams::new(p.hash(), p.hash(), 0)
+                PssParams::new(
+                    straumr_crypto::rsa::PssDigests {
+                        message: p.hash(),
+                        mask: p.hash(),
+                    },
+                    0,
+                )
             };
             algorithm = A::Pss(params);
         }

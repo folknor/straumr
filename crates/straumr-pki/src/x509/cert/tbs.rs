@@ -138,7 +138,7 @@ impl<'a> Tbs<'a> {
             }
         }
         let before = &fields[..fields.len() - rest.remaining().len()];
-        let extensions = Extensions::read_last_field(ExtensionsField::Certificate, rest, 3)?;
+        let extensions = Extensions::read_last_field::<3>(ExtensionsField::Certificate, rest)?;
         // RFC 5280 §4.1.2.1: extensions MUST only appear in v3 certificates.
         // Reject any v1 / v2 certificate that carries an `[3] extensions`
         // block - historically a downgrade vector when a verifier was

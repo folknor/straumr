@@ -259,13 +259,12 @@ impl Identity {
     }
 
     fn number(&self) -> LockId {
-        static LAST: AtomicU64 = AtomicU64::new(0);
+        static LAST: crate::ids::Numbers = crate::ids::Numbers::new();
         match self.0.load(Ordering::Relaxed) {
             0 => {
-                let before = LAST
-                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-                    .unwrap_or_else(|_| std::process::abort());
-                self.settle(LockId(before + 1))
+                // A panic hook could itself ask for a lock identity.
+                let id = LAST.try_issue().unwrap_or_else(|| std::process::abort());
+                self.settle(LockId(id.get()))
             }
             number => LockId(number),
         }

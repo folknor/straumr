@@ -23,7 +23,9 @@ fn local() -> (ServerConfig, RootCertStore) {
 }
 
 fn serving(policy: ServerPolicy) -> (ServerConfig, RootCertStore) {
-    let (key, cert, _, roots) = straumr_test_tls::identity("p256");
+    let (key, cert, _, roots) = straumr_test_tls::identity(straumr_test_tls::KeyKind::Ec(
+        straumr_crypto::ec::CurveId::P256,
+    ));
     let identity = Identity::new(vec![cert.to_der().to_vec()], key).unwrap();
     (
         ServerConfig::builder(policy, identity).build().unwrap(),
@@ -83,7 +85,9 @@ fn drivers_close_and_truncation() {
 /// connection open, so the failure cannot be an ordinary transport EOF.
 #[test]
 fn drivers_close_notify_mid_handshake_fails_the_constructor() {
-    let (_, _, _, roots) = straumr_test_tls::identity("p256");
+    let (_, _, _, roots) = straumr_test_tls::identity(straumr_test_tls::KeyKind::Ec(
+        straumr_crypto::ec::CurveId::P256,
+    ));
     let listener = listen();
     let addr = listener.local_addr().unwrap();
     let (done, finished) = std::sync::mpsc::channel::<()>();
@@ -110,45 +114,6 @@ fn drivers_close_notify_mid_handshake_fails_the_constructor() {
     straumr_test_support::joined("the attacker", patience(), attacker);
 }
 #[test]
-fn drivers_reject_bad_name_and_dates() {
-    use straumr_pki::{CertificateReason, x509::Time};
-    // Both endpoints are valid. Each side of the interval has its own refusal.
-    for (name, seconds, reason) in [
-        ("other.example", VALID_FROM, CertificateReason::NameMismatch),
-        (
-            "other.example",
-            VALID_UNTIL,
-            CertificateReason::NameMismatch,
-        ),
-        (
-            "localhost",
-            VALID_FROM.checked_sub(1).unwrap(),
-            CertificateReason::NotYetValid,
-        ),
-        ("localhost", EXPIRED, CertificateReason::Expired),
-    ] {
-        let (cfg, roots) = local();
-        let mut server = Connection::server(&cfg);
-        let trust = RootTrust::new(roots)
-            .unwrap()
-            .verification_time(Time::from_unix(seconds));
-        let mut client = Connection::client(
-            &ClientConfig::builder(ClientPolicy::public(), trust)
-                .server_name(name)
-                .build()
-                .unwrap(),
-        )
-        .unwrap();
-        server.feed(&client.pop()).unwrap();
-        let e = client.feed(&server.pop()).unwrap_err();
-        assert_eq!(
-            e.certificate().unwrap().reason(),
-            &reason,
-            "{name} at {seconds:?}"
-        );
-    }
-}
-#[test]
 fn drivers_untrusted_peer_gets_fatal_alert() {
     use straumr_tls::tls::Error;
     for version in [TLSv1_2, TLSv1_3] {
@@ -167,7 +132,9 @@ fn drivers_untrusted_peer_gets_fatal_alert() {
                 "{err:?}"
             );
         });
-        let (_, _, _, others) = straumr_test_tls::identity("p256");
+        let (_, _, _, others) = straumr_test_tls::identity(straumr_test_tls::KeyKind::Ec(
+            straumr_crypto::ec::CurveId::P256,
+        ));
         let policy = ClientPolicy::public().versions(&[version]);
         let client = ClientConfig::builder(policy, Trust::roots(others).unwrap())
             .server_name("localhost")
@@ -183,205 +150,6 @@ fn drivers_untrusted_peer_gets_fatal_alert() {
             "{err:?}"
         );
         straumr_test_support::joined("the peer", patience(), peer);
-    }
-}
-
-/// Each reason for a refusal has its own name, and the alert RFC 8446 section
-/// 6.2 has for it.
-#[test]
-fn drivers_tell_certificate_failures_apart() {
-    use straumr_base::entropy::OsRng;
-    use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
-    use straumr_pki::{
-        CertificatePolicy, CertificateReason, ReferenceName,
-        x509::{CertSigner, DistinguishedName, Time},
-    };
-    use straumr_tls::tls::{AlertDescription, Error, SigningKey};
-    let validity = straumr_test_tls::validity();
-    let ca_key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut OsRng).unwrap();
-    let ca_name = DistinguishedName::common_name("test CA");
-    let ca_signer = CertSigner::Ecdsa(&ca_key);
-    let ca = Issuer::self_signed(
-        ca_signer,
-        Profile::new(
-            &ca_name,
-            &ca_signer.public_key(),
-            &validity,
-            1,
-            straumr_pki::x509::DeclaredRole::Ca { path_len: None },
-        ),
-    )
-    .unwrap();
-    let mut ca_roots = RootCertStore::new();
-    ca_roots.add_der(ca.to_der()).unwrap();
-    let key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut OsRng).unwrap();
-    let signer = CertSigner::Ecdsa(&key);
-    let localhost = DistinguishedName::common_name("localhost");
-    let issued = Issuer::from_certificate(&ca, ca_signer)
-        .unwrap()
-        .issue(
-            Profile::new(
-                &localhost,
-                &signer.public_key(),
-                &validity,
-                2,
-                straumr_pki::x509::DeclaredRole::EndEntity,
-            )
-            .with_names(&straumr_pki::x509::GeneralName::hosts(["localhost"]).unwrap())
-            .unwrap(),
-        )
-        .unwrap();
-    let own = Issuer::self_signed(
-        signer,
-        Profile::new(
-            &localhost,
-            &signer.public_key(),
-            &validity,
-            3,
-            straumr_pki::x509::DeclaredRole::EndEntity,
-        )
-        .with_names(&straumr_pki::x509::GeneralName::hosts(["localhost"]).unwrap())
-        .unwrap(),
-    )
-    .unwrap();
-    // Trusts another certificate of the same name.
-    let (_, _, _, namesake) = straumr_test_tls::identity("p256");
-    let stranger = EcdsaPrivateKey::try_generate(CurveId::P256, &mut OsRng).unwrap();
-    let stranger = Issuer::self_signed(
-        CertSigner::Ecdsa(&stranger),
-        Profile::new(
-            &DistinguishedName::common_name("another CA"),
-            &CertSigner::Ecdsa(&stranger).public_key(),
-            &validity,
-            1,
-            straumr_pki::x509::DeclaredRole::Ca { path_len: None },
-        ),
-    )
-    .unwrap();
-    let mut elsewhere = RootCertStore::new();
-    elsewhere.add_der(stranger.to_der()).unwrap();
-    let unknown = AlertDescription::UnknownCa;
-    for version in [TLSv1_2, TLSv1_3] {
-        for (cert, roots, name, seconds, reason, alert) in [
-            (
-                &issued,
-                ca_roots.clone(),
-                "other.example",
-                VALID_FROM,
-                CertificateReason::NameMismatch,
-                AlertDescription::BadCertificate,
-            ),
-            (
-                &issued,
-                ca_roots.clone(),
-                "localhost",
-                EXPIRED,
-                CertificateReason::Expired,
-                AlertDescription::CertificateExpired,
-            ),
-            (
-                &issued,
-                elsewhere.clone(),
-                "localhost",
-                VALID_FROM,
-                CertificateReason::UnknownIssuer,
-                unknown,
-            ),
-            (
-                &own,
-                elsewhere.clone(),
-                "localhost",
-                VALID_FROM,
-                CertificateReason::SelfSigned,
-                unknown,
-            ),
-            (
-                &own,
-                namesake.clone(),
-                "localhost",
-                VALID_FROM,
-                CertificateReason::SelfSigned,
-                unknown,
-            ),
-        ] {
-            let server = ServerConfig::builder(
-                ServerPolicy::public(),
-                Identity::new(vec![cert.to_der().to_vec()], SigningKey::Ecdsa(key.clone()))
-                    .unwrap(),
-            )
-            .build()
-            .unwrap();
-            let time = Time::from_unix(seconds);
-            let alone = CertificatePolicy::new(roots.clone())
-                .verify_server_chain(
-                    &[cert.to_der().to_vec()],
-                    &ReferenceName::parse(name).unwrap(),
-                    &time,
-                )
-                .unwrap_err();
-            let client = ClientConfig::builder(
-                ClientPolicy::public().versions(&[version]),
-                RootTrust::new(roots).unwrap().verification_time(time),
-            )
-            .server_name(name)
-            .build()
-            .unwrap();
-            let mut server = Connection::server(&server);
-            let mut client = Connection::client(&client).unwrap();
-            server.feed(&client.pop()).unwrap();
-            let got = client.feed(&server.pop()).unwrap_err();
-            assert_eq!(got, Error::from(alone));
-            let refusal = got.certificate().unwrap();
-            assert_eq!(refusal.reason(), &reason);
-            assert_eq!(refusal.position().map(|i| i.0), Some(0));
-            assert_eq!(refusal.alert(), alert);
-            assert_eq!(
-                server.feed(&client.pop()).unwrap_err(),
-                Error::AlertReceived(alert),
-                "{reason:?}"
-            );
-        }
-    }
-}
-
-/// A platform verifier may answer with an alert only. The wrong name and the
-/// self-signed certificate are still told apart.
-#[test]
-fn drivers_tell_platform_failures_apart() {
-    use std::sync::Arc;
-    use straumr_pki::CertificateReason;
-    use straumr_tls::tls::{
-        AlertDescription, CertificateVerifier, PeerCertificates, VerifierError,
-    };
-    struct Unknown;
-    impl CertificateVerifier for Unknown {
-        fn verify(&self, _: &PeerCertificates<'_>) -> Result<(), VerifierError> {
-            Err(AlertDescription::UnknownCa.into())
-        }
-    }
-    for version in [TLSv1_2, TLSv1_3] {
-        for (name, reason) in [
-            ("other.example", CertificateReason::NameMismatch),
-            ("localhost", CertificateReason::SelfSigned),
-        ] {
-            let (cfg, _) = local();
-            let client = ClientConfig::builder(
-                ClientPolicy::public().versions(&[version]),
-                Trust::platform_verifier(Arc::new(Unknown)),
-            )
-            .server_name(name)
-            .build()
-            .unwrap();
-            let mut server = Connection::server(&cfg);
-            let mut client = Connection::client(&client).unwrap();
-            server.feed(&client.pop()).unwrap();
-            let error = client.feed(&server.pop()).unwrap_err();
-            let refusal = error.certificate().unwrap();
-            assert_eq!(
-                (refusal.reason(), refusal.position().map(|i| i.0)),
-                (&reason, Some(0))
-            );
-        }
     }
 }
 
@@ -435,73 +203,13 @@ fn drivers_refuse_plain_text() {
     );
 }
 
-#[test]
-fn drivers_tamper() {
-    for v in [TLSv1_2, TLSv1_3] {
-        let (cfg, roots) = local();
-        let mut server = Connection::server(&cfg);
-        let mut client = Connection::client(
-            &ClientConfig::builder(
-                ClientPolicy::public().versions(&[v]),
-                Trust::roots(roots).unwrap(),
-            )
-            .server_name("localhost")
-            .build()
-            .unwrap(),
-        )
-        .unwrap();
-        for _ in 0..8 {
-            server.feed(&client.pop()).unwrap();
-            client.feed(&server.pop()).unwrap();
-            if client.is_handshake_complete() && server.is_handshake_complete() {
-                break;
-            }
-        }
-        client.send(b"protected").unwrap();
-        let mut record = client.pop();
-        *record.last_mut().unwrap() ^= 1;
-        assert!(server.feed(&record).is_err());
-        assert!(server.recv().is_empty());
-    }
-}
+#[path = "drivers/certificates.rs"]
+mod certificates;
 #[cfg(feature = "ureq")]
 #[path = "drivers/http.rs"]
 mod http;
-
-#[test]
-fn drivers_excluded_configuration() {
-    use straumr_tls::tls::NamedGroup;
-    let hybrid = NamedGroup::Secp384r1MlKem1024;
-    assert_eq!(NamedGroup::from_codepoint(0x11ed), Some(hybrid));
-    assert_eq!(NamedGroup::from_name("SecP384r1MLKEM1024"), Some(hybrid));
-    assert_eq!(hybrid.name(), "SecP384r1MLKEM1024");
-    assert_eq!(hybrid.codepoint(), 0x11ed);
-    for code in [0x19, 0x11eb, 0x100, 0x101, 0x102, 0x103, 0x104] {
-        assert_eq!(NamedGroup::from_codepoint(code), None);
-    }
-    for code in [0x002f, 0x009c] {
-        assert!(straumr_tls::tls::SupportedCipherSuite::from_codepoint(code).is_none());
-    }
-    use straumr_tls::tls::ProtocolVersion;
-    for bad in [0x0300, 0x0301, 0x0302, 0xaaaa] {
-        for codes in [[bad, 0x0304], [0x0304, bad]] {
-            let mixed: Option<Vec<_>> = codes
-                .into_iter()
-                .map(ProtocolVersion::from_codepoint)
-                .collect();
-            assert_eq!(mixed, None);
-        }
-    }
-    let policy = ClientPolicy::private().versions(&[TLSv1_2, TLSv1_3]);
-    let trust = Trust::dangerously_accept_invalid_certificates();
-    let config = ClientConfig::builder(policy, trust).server_name("localhost");
-    assert_eq!(
-        config.build().err(),
-        Some(straumr_tls::tls::ConfigError::NotInProfile(
-            straumr_tls::tls::PolicySetting::Versions(TLSv1_2)
-        ))
-    );
-}
+#[path = "drivers/records.rs"]
+mod records;
 
 #[cfg(feature = "webpki-roots")]
 const PUBLIC_HOST: &str = "example.com";
@@ -547,7 +255,9 @@ fn tokio_starttls_and_truncation() {
         straumr_test_support::woken_within(patience(), async {
             for version in [TLSv1_2, TLSv1_3] {
                 for clean in [false, true] {
-                    let (key, cert, _, roots) = straumr_test_tls::identity("p384");
+                    let (key, cert, _, roots) = straumr_test_tls::identity(
+                        straumr_test_tls::KeyKind::Ec(straumr_crypto::ec::CurveId::P384),
+                    );
                     let server = ServerConfig::builder(
                         ServerPolicy::public(),
                         Identity::new(vec![cert.to_der().to_vec()], key).unwrap(),
@@ -646,7 +356,9 @@ fn tokio_blocking_verifiers_on_both_ends_do_not_wait_for_each_other() {
         .build()
         .unwrap();
     for version in [TLSv1_2, TLSv1_3] {
-        let (key, cert, _, roots) = straumr_test_tls::identity("p384");
+        let (key, cert, _, roots) = straumr_test_tls::identity(straumr_test_tls::KeyKind::Ec(
+            straumr_crypto::ec::CurveId::P384,
+        ));
         let own = Identity::new(vec![cert.to_der().to_vec()], key).unwrap();
         let server = ServerConfig::builder(ServerPolicy::public(), own.clone())
             .client_auth(
@@ -708,7 +420,9 @@ fn tokio_a_verifiers_panic_ends_the_handshake_that_asked_it() {
         .enable_time()
         .build()
         .unwrap();
-    let (key, cert, _, roots) = straumr_test_tls::identity("p384");
+    let (key, cert, _, roots) = straumr_test_tls::identity(straumr_test_tls::KeyKind::Ec(
+        straumr_crypto::ec::CurveId::P384,
+    ));
     let own = Identity::new(vec![cert.to_der().to_vec()], key).unwrap();
     for (version, blocks, at_client) in [
         (TLSv1_2, true, true),
@@ -789,7 +503,9 @@ fn tokio_blocking_verifier_leaves_the_executor_alone() {
         for version in [TLSv1_2, TLSv1_3] {
             let (tx, rx) = mpsc::channel();
             let (asked, waits) = oneshot::channel();
-            let (key, cert, _, roots) = straumr_test_tls::identity("p384");
+            let (key, cert, _, roots) = straumr_test_tls::identity(straumr_test_tls::KeyKind::Ec(
+                straumr_crypto::ec::CurveId::P384,
+            ));
             let server = ServerConfig::builder(
                 ServerPolicy::public(),
                 Identity::new(vec![cert.to_der().to_vec()], key).unwrap(),
@@ -841,7 +557,9 @@ fn tokio_protocol_error_sends_the_alert() {
     runtime.block_on(async {
         straumr_test_support::woken_within(patience(), async {
             for version in [TLSv1_2, TLSv1_3] {
-                let (key, cert, _, roots) = straumr_test_tls::identity("p384");
+                let (key, cert, _, roots) = straumr_test_tls::identity(
+                    straumr_test_tls::KeyKind::Ec(straumr_crypto::ec::CurveId::P384),
+                );
                 let server = ServerConfig::builder(
                     ServerPolicy::public(),
                     Identity::new(vec![cert.to_der().to_vec()], key).unwrap(),
@@ -967,7 +685,9 @@ fn drivers_end_at_close_notify_when_the_peer_is_gone() {
         runtime.block_on(async {
             straumr_test_support::woken_within(patience(), async {
                 for version in [TLSv1_2, TLSv1_3] {
-                    let (key, cert, _, roots) = straumr_test_tls::identity("p384");
+                    let (key, cert, _, roots) = straumr_test_tls::identity(
+                        straumr_test_tls::KeyKind::Ec(straumr_crypto::ec::CurveId::P384),
+                    );
                     let server = ServerConfig::builder(
                         ServerPolicy::public(),
                         Identity::new(vec![cert.to_der().to_vec()], key).unwrap(),
@@ -1142,7 +862,9 @@ fn tokio_counts_accepted_bytes_when_the_flush_fails() {
         .unwrap();
     runtime.block_on(async {
         straumr_test_support::woken_within(patience(), async {
-            let (key, cert, _, roots) = straumr_test_tls::identity("p384");
+            let (key, cert, _, roots) = straumr_test_tls::identity(straumr_test_tls::KeyKind::Ec(
+                straumr_crypto::ec::CurveId::P384,
+            ));
             let server = ServerConfig::builder(
                 ServerPolicy::public(),
                 Identity::new(vec![cert.to_der().to_vec()], key).unwrap(),

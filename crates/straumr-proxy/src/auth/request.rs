@@ -13,8 +13,8 @@ type Password = Arc<Credentials>;
 
 /// What the next write would disclose. Only the last case spends
 /// a password turn, even when all fields must be kept private.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Disclosure {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Disclosure {
     Public,
     Private,
     Password,

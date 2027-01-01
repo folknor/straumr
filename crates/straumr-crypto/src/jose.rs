@@ -305,7 +305,14 @@ mod tests {
 
         let unsupported = Some(VerifierError::PssRestriction);
         let restricted = |salt_len, hash, mgf1_hash| {
-            let params = PssParams::new(hash, mgf1_hash, salt_len).minimum();
+            let params = PssParams::new(
+                crate::rsa::PssDigests {
+                    message: hash,
+                    mask: mgf1_hash,
+                },
+                salt_len,
+            )
+            .minimum();
             refused(AnyPublicKey::RsaPss(
                 key.clone(),
                 PssRestriction::Restricted(params),

@@ -25,38 +25,55 @@ fn guide_http_core_dependent_defaults() {
     let l = Limits::new();
     let bytes = |l: Limits| {
         [
-            l.max_trailer_bytes(),
-            l.max_chunk_extension_bytes(),
-            l.max_interim_bytes(),
+            l.max_trailer_bytes().0,
+            l.max_chunk_extension_bytes().0,
+            l.max_interim_bytes().0,
         ]
     };
     for (header, dependent) in [(200, 200), (1 << 20, 16 << 10)] {
-        let changed = l.try_with_max_header_bytes(header).unwrap();
+        let changed = l
+            .try_with_max_header_bytes(straumr_http_core::ByteCount(header))
+            .unwrap();
         assert_eq!(bytes(changed), [dependent; 3]);
-        assert_eq!(changed.max_head_bytes(), (8 << 10) + header);
-        let set = changed.try_with_max_trailer_bytes(300).unwrap();
-        assert_eq!(set.max_trailer_bytes(), 300);
+        assert_eq!(changed.max_head_bytes().0, (8 << 10) + header);
+        let set = changed
+            .try_with_max_trailer_bytes(straumr_http_core::ByteCount(300))
+            .unwrap();
+        assert_eq!(set.max_trailer_bytes().0, 300);
     }
     for (fields, dependent) in [(7, 7), (1000, 100)] {
-        let changed = l.try_with_max_headers(fields).unwrap();
-        assert_eq!(changed.max_trailer_fields(), dependent);
+        let changed = l
+            .try_with_max_headers(straumr_http_core::FieldCount(fields))
+            .unwrap();
+        assert_eq!(changed.max_trailer_fields().0, dependent);
     }
     for (line, dependent) in [(100, 100), (1 << 20, 8 << 10)] {
-        let changed = l.try_with_max_start_line(line).unwrap();
-        assert_eq!(changed.max_chunk_line(), dependent);
+        let changed = l
+            .try_with_max_start_line(straumr_http_core::ByteCount(line))
+            .unwrap();
+        assert_eq!(changed.max_chunk_line().0, dependent);
     }
     for (head, effective) in [(1000, 1000), (1 << 20, 24 << 10)] {
-        let changed = l.try_with_max_head_bytes(head).unwrap();
-        assert_eq!(changed.max_head_bytes(), effective);
+        let changed = l
+            .try_with_max_head_bytes(straumr_http_core::ByteCount(head))
+            .unwrap();
+        assert_eq!(changed.max_head_bytes().0, effective);
     }
 
     let c = Config::new();
-    let small = c.message_limits(l.try_with_max_header_bytes(200).unwrap());
-    let large = c.message_limits(l.try_with_max_header_bytes(1 << 20).unwrap());
+    let small = c.message_limits(
+        l.try_with_max_header_bytes(straumr_http_core::ByteCount(200))
+            .unwrap(),
+    );
+    let large = c.message_limits(
+        l.try_with_max_header_bytes(straumr_http_core::ByteCount(1 << 20))
+            .unwrap(),
+    );
     let list = |c: Config| c.get_max_header_list_size();
     for limits in [
         l,
-        l.try_with_max_trailer_bytes(16 << 20).unwrap(),
+        l.try_with_max_trailer_bytes(straumr_http_core::ByteCount(16 << 20))
+            .unwrap(),
         Limits::ceilings(),
     ] {
         let size = list(c.message_limits(limits));
@@ -67,7 +84,7 @@ fn guide_http_core_dependent_defaults() {
     assert!(list(small) < list(c) && list(c) < list(large));
     assert_eq!(
         ClientConfig::new()
-            .message_limits(l.with_max_interim(1))
+            .message_limits(l.with_max_interim(straumr_http_core::InterimCount(1)))
             .get_max_interim(),
         16
     );

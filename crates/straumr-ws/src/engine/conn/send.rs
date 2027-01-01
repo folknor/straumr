@@ -6,9 +6,10 @@ use super::{
 };
 use crate::engine::ConnectionOptions;
 use crate::engine::frame::{
-    Control, ControlRef, Fragments, MAX_CONTROL_PAYLOAD, MAX_HEADER_LEN, Piece, apply_mask,
-    header_len, masks,
+    Control, ControlRef, Finality, Fragment, Fragments, MAX_CONTROL_PAYLOAD, MAX_HEADER_LEN, Piece,
+    apply_mask, header_len, masks,
 };
+use crate::engine::masks::MaskKey;
 use crate::engine::{
     AdvanceError, CloseCode, CloseFrame, Data, Limits, Message, MessageKind, PreparedMessage,
     SendRefusal, WsError,
@@ -43,9 +44,9 @@ pub enum Outgoing<'a> {
     /// A whole text or binary message, which is copied only if there is room for it.
     Data(Data<'a>),
     /// Text fragment and whether it ends the message.
-    TextFragment(&'a str, bool),
+    TextFragment(&'a str, Finality),
     /// Binary fragment and whether it ends the message.
-    BinaryFragment(&'a [u8], bool),
+    BinaryFragment(&'a [u8], Finality),
     /// A pre-encoded broadcast.
     Prepared(&'a PreparedMessage),
 }
@@ -113,8 +114,13 @@ impl Limits {
             Message::Close(_) => return Ok(()),
         };
         self.check_send_size(
-            Fragments::new(Some(data.kind()), true, data.bytes(), self.send_frame())
-                .encoded_len(masks(role)),
+            Fragments::new(
+                Fragment::Start(data.kind()),
+                Finality::Last,
+                data.bytes(),
+                self.fragment_size(),
+            )
+            .encoded_len(masks(role)),
         )
     }
 }
@@ -141,7 +147,7 @@ impl From<QueueError> for SendRefusal {
 }
 
 /// The endpoint determines the masking cost and supplies the keys.
-/// All positions are offsets into this queue, adjusted together on advance.
+/// Only the write cursor is an offset. Automatic replies count from the end.
 pub(super) struct OutputQueue {
     out: WipedVec,
     out_pos: usize,
@@ -151,29 +157,29 @@ pub(super) struct OutputQueue {
 
 #[derive(Default)]
 struct Tail {
-    /// Where the last automatic Pong starts in `out`, while it is the last
-    /// frame queued and none of it has been written. Stores the offset plus one.
-    pong_at: Option<NonZeroUsize>,
+    // A view of the output need not be written. Even with lazy encoding
+    // we would have to track this suffix until the first byte goes out.
+    pong: Option<NonZeroUsize>,
     deferred: Option<Box<DeferredPong>>,
-    /// Where the last frame the caller queued ends in `out`: what follows is
-    /// automatic (Pongs, keepalive Pings).
-    data_end: usize,
+    // Unwritten automatic bytes following the last caller frame. Suffix
+    // lengths survive compaction without rebasing.
+    automatic: usize,
 }
 
 impl Tail {
-    fn commit(&mut self, end: usize) {
-        self.pong_at = None;
-        self.data_end = end;
+    fn commit(&mut self) {
+        self.pong = None;
+        self.automatic = 0;
     }
-    fn replaceable(&mut self) -> Option<usize> {
-        self.pong_at.take().map(|p| p.get() - 1)
+    fn remove_pong(&mut self, out: &mut WipedVec) {
+        if let Some(len) = self.pong.take() {
+            self.automatic -= len.get();
+            out.truncate(out.len() - len.get());
+        }
     }
-    fn advance(&mut self, consumed: usize, rebase: usize) {
-        self.pong_at = self
-            .pong_at
-            .filter(|offset| offset.get() > consumed)
-            .and_then(|offset| NonZeroUsize::new(offset.get() - rebase));
-        self.data_end = self.data_end.saturating_sub(rebase);
+    fn advance(&mut self, pending: usize) {
+        self.pong = self.pong.filter(|len| len.get() <= pending);
+        self.automatic = self.automatic.min(pending);
     }
 }
 
@@ -186,7 +192,7 @@ struct Encoding<'a> {
 /// When the control reserve is occupied, retain just the latest Ping
 /// and a fresh mask for its reply until a write makes room.
 struct DeferredPong {
-    mask: Option<[u8; 4]>,
+    mask: Option<MaskKey>,
     body: ReplyBody,
 }
 struct ReplyBody {
@@ -219,14 +225,12 @@ impl OutputQueue {
     // A local Close commits the caller prefix. Only automatic replies
     // can follow, so this stays true once that Close has been accepted.
     pub(super) fn prefix_written(&self) -> bool {
-        self.tail.data_end <= self.out_pos
+        self.tail.automatic == self.pending()
     }
 
     pub(super) fn withdraw_pong(&mut self) {
         self.tail.deferred = None;
-        if let Some(start) = self.tail.replaceable() {
-            self.out.truncate(start);
-        }
+        self.tail.remove_pong(&mut self.out);
     }
 
     fn reset(&mut self, retain: usize) {
@@ -236,24 +240,18 @@ impl OutputQueue {
             self.out.clear();
         }
         self.out_pos = 0;
-        self.tail.commit(0);
+        self.tail.commit();
     }
 }
 
 impl Writer {
-    /// Unwritten bytes of automatic frames behind the caller's last one, in
-    /// the first `len` bytes of `out`.
-    fn automatic(&self, len: usize) -> usize {
-        len.saturating_sub(self.queue.tail.data_end.max(self.queue.out_pos))
-    }
-
     fn frame_size(&self, len: usize) -> usize {
         control_size(self.session.end.role(), len)
     }
 
     fn admit(&self, class: Class, extra: usize) -> Result<Allowance, SendRefusal> {
         let limits = &self.session.limits;
-        let automatic = self.automatic(self.queue.out.len());
+        let automatic = self.queue.tail.automatic;
         let pending = self.queue.pending();
         let fits = match class {
             Class::Caller(budget) => {
@@ -290,12 +288,12 @@ impl Writer {
     /// last. Refused whole, with nothing written, if it does not fit.
     fn write_fragments(
         &mut self,
-        first: Option<MessageKind>,
+        first: Fragment,
         data: &[u8],
-        fin: bool,
+        fin: Finality,
         budget: Budget,
     ) -> Result<(), SendRefusal> {
-        let fragments = Fragments::new(first, fin, data, self.session.limits.send_frame());
+        let fragments = Fragments::new(first, fin, data, self.session.limits.fragment_size());
         let encoded = fragments.encoded_len(masks(self.session.end.role()));
         let room = self.admit(Class::Caller(budget), encoded)?;
         let before = self.queue.out.len();
@@ -313,7 +311,7 @@ impl Writer {
     }
 
     fn commit_data(&mut self) {
-        self.queue.tail.commit(self.queue.out.len());
+        self.queue.tail.commit();
     }
 
     fn prepared(&mut self, frames: &[u8], budget: Budget) -> Result<(), SendRefusal> {
@@ -332,7 +330,8 @@ impl Writer {
         };
         self.open(room)?
             .raw_frame(Piece::control(Control::Ping, ControlRef::new(payload)?))?;
-        self.queue.tail.pong_at = None;
+        self.queue.tail.pong = None;
+        self.queue.tail.automatic += size;
         Ok(true)
     }
 
@@ -350,7 +349,7 @@ impl Writer {
 }
 
 impl Session {
-    fn next_mask(&mut self) -> Result<Option<[u8; 4]>, QueueError> {
+    fn next_mask(&mut self) -> Result<Option<MaskKey>, QueueError> {
         // A client whose key source fails does not send: an unmasked client
         // frame is a protocol error, and a predictable key defeats masking.
         match &mut self.end {
@@ -374,12 +373,12 @@ impl Encoding<'_> {
     }
 
     /// The caller reserved the whole send, including every header and mask.
-    fn append_frame(&mut self, piece: Piece<'_>, mask: Option<[u8; 4]>) {
+    fn append_frame(&mut self, piece: Piece<'_>, mask: Option<MaskKey>) {
         let frame = piece.header(mask);
         let mut header = [0u8; MAX_HEADER_LEN];
         self.room.add(frame.encode_header_into(&mut header));
         let payload = self.room.add(piece.body);
-        if let Some(key) = frame.mask {
+        if let Some(key) = frame.mask() {
             apply_mask(payload, key, 0);
         }
     }
@@ -392,9 +391,10 @@ impl Writer {
     /// held until it is copied and zeroed, is at most half of it.
     fn open(&mut self, room: Allowance) -> Result<Encoding<'_>, QueueError> {
         let Self { queue, session, .. } = self;
-        let most = session.limits.max_output().saturating_add(CONTROL_HEADROOM);
-        let limit = usize::try_from(most)
-            .unwrap_or(usize::MAX)
+        let limit = session
+            .limits
+            .output_capacity()
+            .saturating_add(AUTOMATIC + CONTROL_MAX)
             .saturating_add(queue.out_pos);
         let room = queue.out.grant(room, |capacity, wanted| {
             let target = capacity.saturating_mul(2).max(wanted);
@@ -414,12 +414,7 @@ impl Writer {
         // unwritten is replaced, not followed. RFC 6455 section 5.5.3
         // allows answering only the latest Ping, and it keeps a peer that
         // pings but never reads from growing the queue without bound.
-        let start = self
-            .queue
-            .tail
-            .replaceable()
-            .unwrap_or(self.queue.out.len());
-        self.queue.out.truncate(start);
+        self.queue.tail.remove_pong(&mut self.queue.out);
         if self.queue.tail.deferred.is_some() {
             crate::reports::Report::PongSuppressed.send(self.session.connection);
         }
@@ -437,6 +432,7 @@ impl Writer {
                 })
             });
             reply.body.replace(payload);
+            reply.mask.zeroize();
             reply.mask = mask;
         }
         Ok(())
@@ -446,32 +442,28 @@ impl Writer {
         &mut self,
         room: Allowance,
         payload: ControlRef<'_>,
-        mask: Option<[u8; 4]>,
+        mask: Option<MaskKey>,
     ) -> Result<(), QueueError> {
         let start = self.queue.out.len();
         self.open(room)?
             .append_frame(Piece::control(Control::Pong, payload), mask);
-        self.queue.tail.pong_at = NonZeroUsize::new(start + 1);
+        let len = self.queue.out.len() - start;
+        self.queue.tail.pong = NonZeroUsize::new(len);
+        self.queue.tail.automatic += len;
         Ok(())
     }
 
-    /// Takes back the automatic Pong that is still owed, if none of it was
-    /// written. `advance` forgets where it starts once a byte of it was.
+    /// Once any byte of a Pong goes out it can no longer be replaced.
     fn advance(&mut self, n: usize) -> Result<(), QueueError> {
-        let before = self.queue.out_pos;
         self.queue.out_pos += n;
-        self.queue.bytes_out = self
-            .queue
-            .bytes_out
-            .saturating_add((self.queue.out_pos - before) as u64);
+        self.queue.bytes_out = self.queue.bytes_out.saturating_add(n as u64);
         let compact =
             self.queue.out_pos > OUT_COMPACT && self.queue.out_pos > self.queue.out.len() / 2;
-        let rebase = if compact { self.queue.out_pos } else { 0 };
-        self.queue.tail.advance(self.queue.out_pos, rebase);
+        self.queue.tail.advance(self.queue.pending());
         if self.queue.out_pos == self.queue.out.len() {
             self.queue.reset(self.session.limits.retain());
         } else if compact {
-            self.queue.out.discard_prefix(rebase);
+            self.queue.out.discard_prefix(self.queue.out_pos);
             self.queue.out_pos = 0;
         }
         if let Some(reply) = self.queue.tail.deferred.as_ref()
@@ -604,29 +596,40 @@ impl Writer {
 
     fn send_message(&mut self, data: Data<'_>, budget: Budget) -> Result<(), SendRefusal> {
         self.check_whole()?;
-        self.write_fragments(Some(data.kind()), data.bytes(), true, budget)?;
+        self.write_fragments(
+            Fragment::Start(data.kind()),
+            data.bytes(),
+            Finality::Last,
+            budget,
+        )?;
         self.messages_out = self.messages_out.saturating_add(1);
         Ok(())
     }
 
+    // Between fragments the caller may poll, answer Pings or receive a
+    // Close. A guard borrowing the connection would forbid all three.
     fn send_fragment(
         &mut self,
         data: Data<'_>,
-        fin: bool,
+        fin: Finality,
         budget: Budget,
     ) -> Result<(), SendRefusal> {
         self.check_can_send()?;
         let kind = data.kind();
         let opcode = match self.sending {
-            None => Some(kind),
-            Some(k) if k == kind => None,
+            None => Fragment::Start(kind),
+            Some(k) if k == kind => Fragment::Continue,
             Some(_) => {
                 return Err(SendRefusal::OtherKindInProgress);
             }
         };
         self.write_fragments(opcode, data.bytes(), fin, budget)?;
-        self.sending = if fin { None } else { Some(kind) };
-        if fin {
+        self.sending = if fin == Finality::Last {
+            None
+        } else {
+            Some(kind)
+        };
+        if fin == Finality::Last {
             self.messages_out = self.messages_out.saturating_add(1);
         }
         Ok(())
@@ -793,12 +796,12 @@ impl Connection {
     ///
     /// ```
     /// let mut conn = straumr_ws::Connection::server();
-    /// conn.send_text_fragment("Hel", false).unwrap();
-    /// conn.send_text_fragment("lo", true).unwrap();
+    /// conn.send_text_fragment("Hel", straumr_ws::frame::Finality::More).unwrap();
+    /// conn.send_text_fragment("lo", straumr_ws::frame::Finality::Last).unwrap();
     /// // RFC 6455 section 5.7: a fragmented unmasked "Hello".
     /// assert_eq!(conn.output(), [0x01, 0x03, b'H', b'e', b'l', 0x80, 0x02, b'l', b'o']);
     /// ```
-    pub fn send_text_fragment(&mut self, text: &str, fin: bool) -> Result<(), SendRefusal> {
+    pub fn send_text_fragment(&mut self, text: &str, fin: Finality) -> Result<(), SendRefusal> {
         self.writer
             .send_fragment(Data::Text(text), fin, Budget::Queue)
     }
@@ -813,12 +816,12 @@ impl Connection {
     ///
     /// ```
     /// let mut conn = straumr_ws::Connection::server();
-    /// conn.send_binary_fragment(&[1], false).unwrap();
+    /// conn.send_binary_fragment(&[1], straumr_ws::frame::Finality::More).unwrap();
     /// conn.send_ping(b"").unwrap();
-    /// conn.send_binary_fragment(&[2], true).unwrap();
+    /// conn.send_binary_fragment(&[2], straumr_ws::frame::Finality::Last).unwrap();
     /// assert_eq!(conn.output(), [0x02, 0x01, 1, 0x89, 0x00, 0x80, 0x01, 2]);
     /// ```
-    pub fn send_binary_fragment(&mut self, data: &[u8], fin: bool) -> Result<(), SendRefusal> {
+    pub fn send_binary_fragment(&mut self, data: &[u8], fin: Finality) -> Result<(), SendRefusal> {
         self.writer
             .send_fragment(Data::Binary(data), fin, Budget::Queue)
     }
@@ -963,7 +966,7 @@ impl Connection {
     ///
     /// let mut conn = Connection::server();
     /// conn.send("hi")?;
-    /// conn.send(Outgoing::TextFragment("a", false))?;
+    /// conn.send(Outgoing::TextFragment("a", straumr_ws::frame::Finality::More))?;
     /// conn.send(Message::Close(None))?;
     /// assert_eq!(conn.output(), [0x81, 0x02, b'h', b'i', 0x01, 0x01, b'a', 0x88, 0x00]);
     /// # Ok::<(), straumr_ws::SendRefusal>(())

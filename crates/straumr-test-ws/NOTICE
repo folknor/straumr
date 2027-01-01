@@ -1,0 +1,8 @@
+ws-net | https://github.com/jamesgober/ws-net
+Commit 0fa0c31867d0b3048cfd8e3df437ee89f118cf0f
+License: Apache-2.0 OR MIT (LICENSES/ws-net-APACHE, LICENSES/ws-net-MIT)
+MIT: Copyright (c) 2026 James Gober
+Apache-2.0: Copyright 2025 James Gober.
+src/frames.rs contains shared test support from the straumr-ws tests.
+Adapted the frame builders, decoder and connection driver for shared use
+in unit tests, integration tests and fuzz targets.

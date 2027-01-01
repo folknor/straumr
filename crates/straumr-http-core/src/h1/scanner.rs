@@ -270,7 +270,7 @@ impl HeadScanner {
             .iter()
             .find(|end| msg.ends_with(end))
             .map_or(0, |end| end.len());
-        (b"\r\n\r\n".len() - there).min(limits.max_head_bytes().saturating_sub(msg.len()))
+        (b"\r\n\r\n".len() - there).min(limits.max_head_bytes().0.saturating_sub(msg.len()))
     }
 
     /// Only trailers may be validated without retaining their fields.
@@ -339,7 +339,7 @@ impl LineScan {
         if self.start_line.is_some() {
             return 0;
         }
-        let budget = limits.max_start_line().min(limits.max_head_bytes());
+        let budget = limits.max_start_line().0.min(limits.max_head_bytes().0);
         let msg = &msg[..msg.len().min(budget.saturating_sub(self.skipped))];
         let (pairs, _) = msg.as_chunks();
         let empty = 2 * pairs.iter().take_while(|&pair| pair == b"\r\n").count();

@@ -22,7 +22,7 @@ struct Node<'a> {
 
 impl<'a> Tree<'a> {
     fn new(anchor: PolicyLimits) -> Self {
-        let initial = |limit: Option<u32>| limit.map_or(u32::MAX, |_| 0);
+        let initial = |limit: Option<crate::x509::CertificateCount>| limit.map_or(u32::MAX, |_| 0);
         Self {
             nodes: vec![Node {
                 valid: &ANY,
@@ -156,7 +156,7 @@ impl<'a> Tree<'a> {
             (&mut self.mapping, limits.mapping),
             (&mut self.any, limits.any),
         ] {
-            if let Some(limit) = limit.filter(|limit| *limit < *counter) {
+            if let Some(limit) = limit.map(|n| n.0).filter(|limit| *limit < *counter) {
                 *counter = limit;
             }
         }
@@ -165,7 +165,7 @@ impl<'a> Tree<'a> {
     /// 6.1.5 (a), (b) and (g), for a user-initial-policy-set of any-policy.
     fn wrap_up(&self, policies: &Policies) -> bool {
         let mut explicit = self.explicit.saturating_sub(1);
-        if policies.limits.explicit == Some(0) {
+        if policies.limits.explicit == Some(crate::x509::CertificateCount(0)) {
             explicit = 0;
         }
         explicit > 0 || !self.is_null()
@@ -275,7 +275,7 @@ fn a_row_is_mapped_as_the_tree_is() {
     for oids in 0..16 {
         for mappings in 0..512 {
             let certificate = policies(3, oids, mappings);
-            for mapping in [None, Some(0)] {
+            for mapping in [None, Some(crate::x509::CertificateCount(0))] {
                 let mut both = Both::new(PolicyLimits {
                     mapping,
                     ..PolicyLimits::default()
@@ -296,12 +296,12 @@ fn a_short_path_is_judged_as_by_the_tree() {
     let leaves: Vec<_> = (0..8)
         .map(|oids| {
             let mut leaf = policies(2, oids, 0);
-            leaf.limits.explicit = Some(0);
+            leaf.limits.explicit = Some(crate::x509::CertificateCount(0));
             leaf
         })
         .collect();
     let mut verdicts = [0; 2];
-    for mapping in [None, Some(0)] {
+    for mapping in [None, Some(crate::x509::CertificateCount(0))] {
         let start = Both::new(PolicyLimits {
             mapping,
             ..PolicyLimits::default()
@@ -329,7 +329,10 @@ fn a_path_with_limits_and_rollovers_is_judged_as_by_the_tree() {
     let mut verdicts = [0; 2];
     for _ in 0..40_000 {
         let mut some = || {
-            let mut limit = || (below(2) == 0).then(|| u32::try_from(below(4)).unwrap());
+            let mut limit = || {
+                (below(2) == 0)
+                    .then(|| crate::x509::CertificateCount(u32::try_from(below(4)).unwrap()))
+            };
             PolicyLimits {
                 explicit: limit(),
                 mapping: limit(),
@@ -378,12 +381,17 @@ fn a_path_with_limits_and_rollovers_is_judged_as_by_the_tree() {
 fn a_demand_can_become_due_with_the_leaf() {
     for missing in [false, true] {
         for explicit in 0..3 {
-            for limit in [None, Some(0), Some(1)] {
+            for limit in [
+                None,
+                Some(crate::x509::CertificateCount(0)),
+                Some(crate::x509::CertificateCount(1)),
+            ] {
                 let mut state = PolicyState::new(PolicyLimits::default().into());
                 state.explicit = Counter::Finite(explicit);
                 let mut leaf = policies(1, u64::from(!missing), 0);
                 leaf.limits.explicit = limit;
-                let refused = missing && (explicit < 2 || limit == Some(0));
+                let refused =
+                    missing && (explicit < 2 || limit == Some(crate::x509::CertificateCount(0)));
                 assert_eq!(
                     state.finish(&leaf).is_err(),
                     refused,

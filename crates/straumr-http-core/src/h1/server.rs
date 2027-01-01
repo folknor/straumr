@@ -55,7 +55,7 @@ pub enum ServerEvent<'a> {
     Body(&'a [u8]),
     /// The request's trailer fields, just before
     /// [`RequestEnd`](ServerEvent::RequestEnd): only with
-    /// [`set_report_trailers(true)`](ServerConn::set_report_trailers) and a
+    /// [`set_trailers(Trailers::Report)`](ServerConn::set_trailers) and a
     /// non-empty trailer section. They never change how the request was
     /// framed. `Debug` shows the names of its fields and no values.
     ///
@@ -879,14 +879,17 @@ impl ServerConn {
                 }
                 exchange.persistence = plan.persistence;
                 exchange.response = match plan.delivery {
-                    Delivery::Stream(token, encoder) => ReplyPhase::Streaming { token, encoder },
+                    Delivery::Stream(token, framing) => ReplyPhase::Streaming {
+                        token,
+                        encoder: framing.start(),
+                    },
                     Delivery::Raw(_) | Delivery::Suppressed(_) => ReplyPhase::Sent,
                 };
             }
             RequestPhase::Failed { .. } => {
                 self.state = match plan.delivery {
-                    Delivery::Stream(token, encoder) => {
-                        RequestPhase::Finishing(plan.persistence, token, encoder)
+                    Delivery::Stream(token, framing) => {
+                        RequestPhase::Finishing(plan.persistence, token, framing.start())
                     }
                     Delivery::Raw(_) | Delivery::Suppressed(_) => {
                         RequestPhase::Closed(plan.persistence)
@@ -1123,10 +1126,10 @@ impl ServerConn {
         }
     }
 
-    /// When `true`, a request's trailer fields are kept (bounded by
+    /// With `Report`, a request's trailer fields are kept (bounded by
     /// [`Limits::max_trailer_fields`] and [`Limits::max_trailer_bytes`]) and
     /// reported as [`ServerEvent::Trailers`] just before
-    /// [`ServerEvent::RequestEnd`]. When `false` (the default) they are
+    /// [`ServerEvent::RequestEnd`]. When `Discard` (the default) they are
     /// validated and discarded. Trailers never change how a message is
     /// framed either way.
     ///
@@ -1138,7 +1141,7 @@ impl ServerConn {
     /// use straumr_http_core::h1::{ServerConn, ServerEvent};
     ///
     /// let mut conn = ServerConn::new();
-    /// conn.set_report_trailers(true);
+    /// conn.set_trailers(straumr_http_core::h1::Trailers::Report);
     /// let _ = conn.feed(b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\nDigest: sha-256=x\r\n\r\n");
     /// let mut digest = None;
     /// loop {
@@ -1150,13 +1153,13 @@ impl ServerConn {
     /// }
     /// assert_eq!(digest.as_deref(), Some(&b"sha-256=x"[..]));
     /// ```
-    pub fn set_report_trailers(&mut self, report: bool) {
+    pub fn set_trailers(&mut self, report: super::Trailers) {
         self.trailer_mode = TrailerMode::reporting(report);
     }
 
     /// Returns the connection to its initial state for a new socket,
     /// keeping the buffer and field-index allocations (and the limits and
-    /// the [`set_report_trailers`](Self::set_report_trailers) setting).
+    /// the [`set_trailers`](Self::set_trailers) setting).
     /// Everything per connection starts over: buffered input, the request in
     /// progress, and keep-alive (allowed again). The parser
     /// reads nothing of the old input again, but its bytes stay in the
@@ -1489,11 +1492,15 @@ impl PreparedResponse<'_> {
         self.plan.persistence.hand_off()
     }
 
+    /// Independent of [the request's TE field](crate::RequestMessage::declares_trailers).
     /// Only a chunked stream can put trailers on this connection. An
     /// HTTP/1.0 request turns the same source into a close-delimited stream.
     #[must_use]
-    pub fn accepts_trailers(&self) -> bool {
-        matches!(self.plan.delivery, Delivery::Stream(_, Encoder::Chunked))
+    pub fn can_write_trailers(&self) -> bool {
+        matches!(
+            self.plan.delivery,
+            Delivery::Stream(_, super::encoder::StreamFraming::Chunked)
+        )
     }
 
     /// Makes this the last response of the connection, for a driver that has

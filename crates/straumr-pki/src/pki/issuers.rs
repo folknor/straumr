@@ -11,7 +11,7 @@ use straumr_crypto::{ec::CurveId, keys::AnyPublicKey};
 use crate::ConfigError;
 use crate::signature_registry::SignaturePolicy;
 
-/// The signatures and the issuer keys that a path may have, as [`Trust`](super::Trust) takes them.
+/// The signatures and the issuer keys that a path may have, as [`CertificatePolicyRef`](super::CertificatePolicyRef) takes them.
 ///
 /// The issuer rule is resolved when a policy is built. An implicit choice
 /// follows a later change of signatures, an explicit one must still fit.
@@ -103,6 +103,9 @@ impl ChainRules {
 pub struct IssuerPolicy(P256);
 
 #[derive(Clone, PartialEq, Eq)]
+// Signature-policy conflict checks and the TLS advertisement both ask specifically
+// about P-256. A general predicate could not answer whether every anchor refuses it.
+// Path selection only needs the decision bound to its anchor.
 enum P256 {
     Accepted,
     /// Only below the anchors with these fingerprints.
@@ -578,7 +581,7 @@ mod tests {
         let judge_staples = |issuers, responses: &[Option<Vec<u8>>]| {
             let rules = policy(issuers, &[weak.root()]).with_crls(crls.clone());
             Verifier::of(
-                &rules.trust(),
+                &rules.borrowed(),
                 &now,
                 ChainPurpose::Server,
                 super::super::Judgement::begin(),
@@ -614,7 +617,7 @@ mod tests {
             use crate::pki::{Judgement, Presentation};
             let path = [sent[0].clone(), weak.root()];
             let rules = policy(IssuerPolicy::accept_p256(), &path[1..]);
-            let trust = rules.trust();
+            let trust = rules.borrowed();
             let anchor = trust
                 .roots
                 .anchors_with_subject(crate::x509::NameRef::from_der(&weak.name.to_der()).unwrap())

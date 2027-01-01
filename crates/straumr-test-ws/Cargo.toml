@@ -7,6 +7,11 @@ license.workspace = true
 publish = false
 
 [dependencies]
+straumr-base.workspace = true
+straumr-host = { workspace = true, features = ["stream"] }
+straumr-fuzz-engine.workspace = true
+futures-lite.workspace = true
+tokio = { workspace = true, features = ["io-util"] }
 straumr-ws.workspace = true
 
 [lints]

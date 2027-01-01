@@ -161,7 +161,7 @@ pub struct Config {
     pub limits: crate::ClientLimits,
     /// Every time here runs on this clock, except what the system does by itself
     /// for [`DialOptions::keepalive`]. Without one it is the driver's own, which
-    /// is [`Driver::clock`]. A connector gets it with
+    /// is [`Driver::try_clock`]. A connector gets it with
     /// [`Target::deadline`](crate::Target::deadline).
     ///
     /// A blocking client needs timers that advance while its thread waits.

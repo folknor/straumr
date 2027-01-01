@@ -1,12 +1,11 @@
 use crate::opening::fields;
-use crate::opening::head::HeadBudget;
+use crate::opening::head::{HeadBudget, HeadLimit};
 use core::fmt;
 use std::sync::Arc;
 use straumr_base::entropy::{EntropySource, OsRng};
 use straumr_base::ids::ConnectionId;
 use straumr_http_core::{HeaderField, UsageError, h1::UpgradeRequest};
 
-use crate::budget::InvalidLimit;
 use crate::engine::{Connection, ConnectionOptions};
 use crate::memory::{self, WipedVec};
 use crate::opening::grammar::{self, SubprotocolOffer, check_extra};
@@ -69,8 +68,8 @@ pub struct ClientRequest<K> {
     pub(super) protocols: SubprotocolOffer,
     origin: Option<ClientOrigin>,
     headers: Vec<ExtraHeader>,
-    max_request_head: usize,
-    max_response_head: usize,
+    max_request_head: HeadLimit,
+    max_response_head: HeadLimit,
     /// What the resulting connection starts with.
     connection: ConnectionOptions,
 }
@@ -128,8 +127,8 @@ impl ClientHandshake {
             protocols: SubprotocolOffer::none(),
             origin: None,
             headers: Vec::new(),
-            max_request_head: Self::DEFAULT_MAX_REQUEST_HEAD,
-            max_response_head: Self::DEFAULT_MAX_RESPONSE_HEAD,
+            max_request_head: HeadLimit::fixed(Self::DEFAULT_MAX_REQUEST_HEAD),
+            max_response_head: HeadLimit::fixed(Self::DEFAULT_MAX_RESPONSE_HEAD),
             connection: ConnectionOptions::new(),
         }
     }
@@ -212,7 +211,7 @@ impl<K> ClientRequest<K> {
     /// The most bytes of the request.
     #[must_use]
     pub const fn max_request_head(&self) -> usize {
-        self.max_request_head
+        self.max_request_head.bytes()
     }
 
     /// Sets how many bytes the answer to the request may have, status line and fields, with all
@@ -222,7 +221,7 @@ impl<K> ClientRequest<K> {
     ///
     /// # Errors
     ///
-    /// [`InvalidLimit`] outside 256 bytes through 16 MiB.
+    /// [`ConfigError::Limit`] outside 256 bytes through 16 MiB.
     ///
     /// # Examples
     ///
@@ -239,15 +238,17 @@ impl<K> ClientRequest<K> {
     /// assert!(matches!(answer, OpeningResponse::Refused(refusal) if refusal.status() == 403));
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
-    pub fn try_with_max_response_head(mut self, bytes: usize) -> Result<Self, InvalidLimit> {
-        self.max_response_head = HeadBudget::Response.head(bytes)?;
+    pub fn try_with_max_response_head(mut self, bytes: usize) -> Result<Self, ConfigError> {
+        self.max_response_head = HeadBudget::Response
+            .head(bytes)
+            .map_err(ConfigError::Limit)?;
         Ok(self)
     }
 
     /// The most bytes of all response heads together.
     #[must_use]
     pub const fn max_response_head(&self) -> usize {
-        self.max_response_head
+        self.max_response_head.bytes()
     }
 
     /// Sets what the resulting connection starts with: its limits, in force from the first
@@ -402,10 +403,10 @@ impl<K> ClientRequest<K> {
         Ok(self.request(to, &fields)?.size())
     }
     fn check_size(&self, bytes: usize) -> Result<usize, ConfigError> {
-        if bytes > self.max_request_head {
+        if bytes > self.max_request_head.bytes() {
             return Err(ConfigError::RequestTooLarge {
                 bytes,
-                limit: self.max_request_head,
+                limit: self.max_request_head.bytes(),
             });
         }
         Ok(bytes)
@@ -450,7 +451,7 @@ impl<K> ClientRequest<K> {
             Err(UsageError::OutputTooLarge) => {
                 return Err(ConfigError::RequestTooLarge {
                     bytes: usize::MAX,
-                    limit: self.max_request_head,
+                    limit: self.max_request_head.bytes(),
                 });
             }
             Err(error) => panic!("every field was checked when it was set: {error}"),

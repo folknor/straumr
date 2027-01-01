@@ -7,14 +7,7 @@ use straumr_dial::socket::DialError;
 #[test]
 fn reachability_for_route_selection_and_pac_fetches() {
     let broken = || io::Error::from(io::ErrorKind::ConnectionReset);
-    let dial = |target| {
-        move |source| R::Dial {
-            target,
-            step: DialStep::Connect,
-            source: crate::DialFailure::new(source),
-        }
-    };
-    let (origin_dial, proxy_dial) = (dial(DialTarget::Origin), dial(DialTarget::Proxy));
+    use crate::testing::routes::{origin_dial, proxy_dial, timed_out};
     for (error, unreachable) in [
         (origin_dial(DialError::Unreachable(broken())), true),
         (proxy_dial(DialError::Unreachable(broken())), true),
@@ -28,36 +21,22 @@ fn reachability_for_route_selection_and_pac_fetches() {
         (proxy_dial(DialError::Local(broken())), false),
         (origin_dial(DialError::Local(broken())), false),
         (R::Handshake(H::Io(broken())), true),
-        (
-            R::Timeout {
-                step: RouteStep::Handshake,
-                limit: TimeLimit::Connector,
-                waiting: None,
-            },
-            true,
-        ),
+        (timed_out(), true),
         (R::Handshake(H::Closed), true),
         (
-            R::ProxyTls {
-                source: broken(),
-                fault: ProxyTlsFault::Transport,
-            },
+            R::ProxyTls(straumr_tls::tls::Error::Truncated.into_io()),
             true,
         ),
         (
-            R::ProxyTls {
-                source: broken(),
-                fault: ProxyTlsFault::Certificate,
-            },
+            R::ProxyTls(
+                straumr_tls::tls::Error::Certificate(
+                    straumr_pki::CertificateReason::Expired.into(),
+                )
+                .into_io(),
+            ),
             false,
         ),
-        (
-            R::ProxyTls {
-                source: broken(),
-                fault: ProxyTlsFault::Handshake,
-            },
-            false,
-        ),
+        (R::ProxyTls(broken()), false),
         (
             R::ProxyTlsSetup(straumr_dial::TlsSetupError::Factory(broken()).into()),
             false,
@@ -85,7 +64,7 @@ fn reachability_for_route_selection_and_pac_fetches() {
             false,
         ),
         (
-            H::Socks(SocksReply::V5(crate::Socks5Reply::decode(3).unwrap_err())),
+            H::Socks(SocksReply::V5(crate::Socks5Reply::NETWORK_UNREACHABLE)),
             false,
         ),
         (H::Protocol(ProxyViolation::ReplyTooLong), false),
@@ -157,10 +136,7 @@ fn foreign_text_is_in_no_debug_and_no_display() {
     }
     for error in [
         R::ProxyTlsSetup(straumr_dial::TlsSetupError::Factory(foreign()).into()),
-        R::ProxyTls {
-            source: foreign(),
-            fault: ProxyTlsFault::Handshake,
-        },
+        R::ProxyTls(foreign()),
         R::Dial {
             target: DialTarget::Proxy,
             step: DialStep::Connect,
@@ -489,7 +465,7 @@ fn a_refusal_keeps_its_code_in_both_reports() {
         Cause::HttpRefusal(crate::model::HttpStatusCode(502))
     );
     assert_eq!(fault, HandshakeFault::Refused(status));
-    let code = crate::Socks5Reply::decode(3).unwrap_err();
+    let code = crate::Socks5Reply::NETWORK_UNREACHABLE;
     let reply = SocksReply::V5(code);
     let (assessment, fault) = H::Socks(reply).assess();
     assert_eq!(assessment.cause, Cause::Socks5Refusal(code));

@@ -204,19 +204,14 @@ impl<'a> Extensions<'a> {
     ///
     /// Any other element is refused. To take it for the end of the structure would hide
     /// every extension that comes after it, critical ones included.
-    pub(crate) fn read_last_field(
+    pub(crate) fn read_last_field<const NUMBER: u8>(
         field: ExtensionsField,
         mut rest: Reader<'a>,
-        number: u8,
     ) -> Result<Self, Error> {
         let Some(found) = rest.peek_tag() else {
             return Ok(Self::default());
         };
-        if found
-            != tag::ShortTag::new(number)
-                .expect("fixed field number")
-                .constructed()
-        {
+        if found != tag::context::<NUMBER>() {
             return Err(field.breaks(ExtensionsRule::Unexpected));
         }
         let mut wrapper = Reader::new(rest.read_tlv(found)?);
@@ -305,10 +300,22 @@ fn read_default_false_boolean(r: &mut Reader<'_>, spelled_out: Fault) -> Result<
     }
 }
 
-/// RFC 5280 pathLenConstraint and SkipCerts count certificates without an
-/// upper bound. No supported path can exhaust a count larger than [`u32::MAX`].
-fn certificate_count(body: &[u8]) -> Result<u32, Error> {
-    Ok(straumr_crypto::der::unsigned_u32(body)?.unwrap_or(u32::MAX))
+/// A path length or policy skip count in RFC 5280. Larger DER integers saturate at
+/// [`u32::MAX`], beyond the length of any supported path. Keep the original DER
+/// to reproduce an integer above that limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct CertificateCount(pub u32);
+
+impl CertificateCount {
+    fn read(body: &[u8]) -> Result<Self, Error> {
+        Ok(Self(
+            straumr_crypto::der::unsigned_u32(body)?.unwrap_or(u32::MAX),
+        ))
+    }
+
+    pub(crate) fn predecessor(self) -> Option<Self> {
+        self.0.checked_sub(1).map(Self)
+    }
 }
 
 /// Encodes a slice of [`Extension`]s as the `[3] EXPLICIT Extensions` field

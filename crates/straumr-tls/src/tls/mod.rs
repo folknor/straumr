@@ -57,9 +57,9 @@ pub(crate) use crate::version::Versions;
 pub use crate::version::{ProtocolVersion, UnknownCode};
 pub use codec::{ExtensionType, OfferedName};
 pub use config::{
-    AlpnOffer, CertificateMessageLimit, ClientConfig, ClientConfigBuilder, ClientTarget,
-    ClientTargetBuilder, ConfigError, Http2Baseline, NoTrustYet, PlatformConflict, RecordSizeLimit,
-    ServerConfig, ServerConfigBuilder,
+    AlpnError, AlpnOffer, CertificateMessageLimit, ClientConfig, ClientConfigBuilder, ClientTarget,
+    ClientTargetBuilder, ConfigError, Http2Baseline, InvalidAlpnName, NoTrustYet, PlatformConflict,
+    RecordSizeLimit, ServerConfig, ServerConfigBuilder,
 };
 pub(crate) use connection::StreamStop;
 pub use connection::{
@@ -81,7 +81,7 @@ pub use fault::{
 pub use groups::NamedGroup;
 pub use identity::{
     Identity, IdentityError, IdentityExclusion, IdentityRefusal, ManualSigner, NotSigningKey,
-    SelfSignedError, ServerIdentity, SigningKey,
+    SelfSignedError, ServerIdentity, SigningKey, StapleError,
 };
 pub use keylog::{KeyLog, KeyLogRecord};
 pub use keylog::{KeyLogMode, KeyLogRefusal, KeyLogStatus, WriterKeyLog, file_keylog};

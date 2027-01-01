@@ -494,6 +494,7 @@ impl Exchange {
         match error.error {
             Halt::CalledBack => Ok(None),
             Halt::Budget(Budget::Head | Budget::Idle) => {
+                // As on HTTP/2, silence is an idle close. Only a started head can stall.
                 Ok((conn.progress() != Progress::Idle).then_some(HeadFailure::Stalled))
             }
             Halt::Budget(_) | Halt::Lost(_) | Halt::Over(_) => Err(error),
@@ -574,6 +575,7 @@ impl Exchange {
         self.cfg
             .limits
             .max_head_bytes()
+            .0
             .max(straumr_http_core::H2_PREFACE.len())
             .saturating_sub(conn.remaining_input().len())
     }
@@ -627,9 +629,9 @@ impl Exchange {
 
 pub(crate) fn expectation_refusal(
     head: &crate::RequestMessage<'_>,
-    route_unknown: bool,
+    policy: crate::UnknownExpectations,
 ) -> Option<Response> {
-    (!route_unknown && head.has_unknown_expectation())
+    (policy == crate::UnknownExpectations::Refuse && head.has_unknown_expectation())
         .then(|| Response::new(crate::FinalStatus::EXPECTATION_FAILED))
 }
 

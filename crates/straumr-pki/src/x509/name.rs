@@ -179,6 +179,10 @@ impl<'a> NameAttribute<'a> {
     }
 
     /// Its value.
+    #[expect(
+        clippy::expect_used,
+        reason = "walk checked the same immutable contents and kind at admission"
+    )]
     pub fn value(&self) -> NameValue<'a> {
         NameValue::read(self.kind, self.tag, self.contents)
             .expect("the value is checked when the name is read")
@@ -317,7 +321,7 @@ impl DistinguishedName {
             self.email_address.as_ref().map(super::Mailbox::as_str),
         ];
         if parts.into_iter().flatten().any(is_blank) {
-            return Err(field.breaks(NameRule::BlankPart));
+            return Err(Error::BlankNamePart(field));
         }
         Name::from_field(field, &self.to_der())
     }

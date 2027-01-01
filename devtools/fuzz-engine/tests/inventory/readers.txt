@@ -58,7 +58,6 @@ straumr-http-core: h2/frame/mod.rs::encode settings_frame
 = bodies: gzip
 straumr-http/src/decode.rs
 straumr-http/src/session/
-straumr-http/src/session.rs
 
 = resume: acknowledged
 straumr-http: parse_acknowledgement
@@ -151,7 +150,7 @@ straumr-proxy/src/matching/
 straumr-proxy/src/target.rs
 
 = not: Boa reads a script and runs it, on a thread of its own that goes on after a call. The counters of the engine have no place for that. The tests of the crate have the limits, and hold the functions that a script calls to what the reference of PAC says
-straumr-proxy: PacScript::new PacScript::with_date_sources PacScript::with_runtime
+straumr-proxy: PacScript::new PacScript::with_runtime
 straumr-proxy/src/pac/
 
 = not: SSPI of Windows reads the token
@@ -312,7 +311,7 @@ straumr-tls: AlpnOffer::new NamedGroup::from_name Identity::new Identity::with_s
 straumr-tls/src/tls/config/
 straumr-tls/src/tls/identity.rs
 straumr-tls/src/tls/identity/loading.rs
-straumr-tls/src/tls/keylog.rs
+straumr-tls/src/tls/keylog/
 straumr-pki/src/roots/
 
 = not: gives a chain to the verifier of the system, and reads what that says in its own types
@@ -373,7 +372,7 @@ straumr-crypto: RsaPublicKey::from_pkcs1_der RsaPublicKey::from_pkcs1_pem
 straumr-crypto: RsaPublicKey::from_pkcs1_der_with_sizes RsaPublicKey::from_pkcs1_pem_with_sizes
 
 = keys: mldsa
-straumr-crypto: PublicKey::from_spki_der
+straumr-crypto: MlDsaPublicKey::from_spki_der
 
 = private_keys: ec
 straumr-crypto: PrivateKeyReadOptions::read_der PrivateKeyReadOptions::read_pem
@@ -395,6 +394,9 @@ straumr-crypto: RsaPrivateKey::from_pkcs1_der_with_sizes
 = private_keys: jose
 straumr-crypto: Ps256Signer::from_pem Ps256Signer::from_pkcs8_der
 
+= not: the writers take opaque plaintext and password bytes. The key envelope tests round-trip both encodings.
+straumr-crypto: encrypt encrypt_pem
+
 = pbes2: opened
 straumr-crypto: decrypt_with_limits
 straumr-crypto/src/keys/pbes2.rs
@@ -404,13 +406,13 @@ straumr-crypto/src/keys/pbes2/
 straumr-crypto: decrypt decrypt_pem decrypt_pem_with_limits
 
 = mldsa_keys: public
-straumr-crypto: PublicKey::from_bytes
+straumr-crypto: MlDsaPublicKey::from_bytes
 
 = mldsa_keys: expanded
-straumr-crypto: PrivateKey::from_expanded_bytes
+straumr-crypto: MlDsaPrivateKey::from_expanded_bytes
 
 = mldsa_signature: verified
-straumr-crypto: Signature::from_bytes PublicKey::verify
+straumr-crypto: MlDsaSignature::from_bytes MlDsaPublicKey::verify
 straumr-crypto/src/mldsa/
 
 = p384_mlkem1024_client_share: accepted

@@ -16,12 +16,10 @@ use std::{
     time::Duration,
 };
 use straumr_dial::TlsPolicy;
-use straumr_dial::{
-    Connector, ConnectorStage, Cutoff, Driver, ErrorKind, HttpProtocol, OriginHost,
-};
+use straumr_dial::{Connector, ConnectorStage, Cutoff, ErrorKind};
 use straumr_proxy::{
-    ConnectError, Dial, Dialling, Found, HttpConnector, Looking, Lookup, Network, NetworkStream,
-    Proxy, ProxyConnector, Resolver, Route, RouteError as Error, Target,
+    ConnectError, Dialling, HttpConnector, NetworkStream, Proxy, ProxyConnector, Resolver, Route,
+    RouteError as Error, Target,
     straumr_tls::{
         TlsStream,
         tls::{
@@ -248,6 +246,8 @@ fn a_tunnel_without_tls_to_the_origin_is_given_up() {
         Silent,
         /// The time runs out in the poll that ends the handshake.
         Late,
+        /// Dropped before a driver takes the stream.
+        Unused,
         Opened,
     }
     struct Slips(Option<Arc<HandClock>>);
@@ -260,7 +260,13 @@ fn a_tunnel_without_tls_to_the_origin_is_given_up() {
         }
     }
     for version in VERSIONS {
-        for case in [Case::NotTrusted, Case::Silent, Case::Late, Case::Opened] {
+        for case in [
+            Case::NotTrusted,
+            Case::Silent,
+            Case::Late,
+            Case::Unused,
+            Case::Opened,
+        ] {
             // Over TLS 1.2 the server ends the handshake, some polls after the certificate.
             if case == Case::Late && version == ProtocolVersion::TLSv1_2 {
                 continue;
@@ -291,21 +297,22 @@ fn a_tunnel_without_tls_to_the_origin_is_given_up() {
             };
             let routes = watching.through(&clock).with_origin_tls(trust);
             let connector = HttpConnector::new(routes);
-            let opened = block_on(connector.connect(straumr_dial::Target {
-                origin: OriginHost::from_url("https://localhost/".parse().unwrap()).unwrap(),
-                address: None,
-                preferred_protocol: HttpProtocol::Http1,
-                context: straumr_dial::DialContext::new(Default::default()),
-                driver: Driver::Blocking,
-                deadline: Cutoff::after(clock.handle(), straumr_base::time::Timeout::Off),
-                requirement: straumr_dial::RouteRequirement::Any,
-            }));
-            let failure = opened.map(drop).err();
+            let opened = block_on(connector.connect(crate::dial_target(
+                "https://localhost/",
+                Cutoff::after(clock.handle(), straumr_base::time::Timeout::Off),
+            )));
+            let failure = opened
+                .map(|transport| {
+                    if case == Case::Opened {
+                        drop(transport.into_parts());
+                    }
+                })
+                .err();
             let failure = failure.map(|e| (e.kind(), e.stage()));
             let expected = match case {
                 Case::NotTrusted => Some(ErrorKind::OriginCertificate),
                 Case::Silent | Case::Late => Some(ErrorKind::ConnectTimeout),
-                Case::Opened => None,
+                Case::Opened | Case::Unused => None,
             };
             let expected = expected.map(|kind| (kind, ConnectorStage::Tls));
             assert_eq!(failure, expected, "{case:?}");
@@ -450,23 +457,19 @@ impl AsyncWrite for Line {
         Poll::Ready(Ok(()))
     }
 }
-struct Lines(ServerConfig, Then, Arc<Seen>);
-impl Network for Lines {
-    fn lookup(&self, _: Lookup) -> Looking {
-        Looking::local(async { Ok(Found::ByName) })
-    }
-    fn connect(&self, _: Dial) -> Dialling {
-        self.2.dials.fetch_add(1, SeqCst);
+fn lines(server: ServerConfig, then: Then, seen: Arc<Seen>) -> Arc<crate::scripted::Fake> {
+    crate::scripted::Fake::new(move |_| {
+        seen.dials.fetch_add(1, SeqCst);
         let line = Line {
-            session: Connection::server(&self.0),
+            session: Connection::server(&server),
             out: Vec::new(),
             head: Vec::new(),
             stalled: false,
-            then: self.1,
-            seen: Arc::clone(&self.2),
+            then,
+            seen: Arc::clone(&seen),
         };
         Dialling::local(async { Ok(NetworkStream::new(line)) })
-    }
+    })
 }
 struct Woken(AtomicBool);
 impl Wake for Woken {
@@ -500,7 +503,7 @@ fn whoever_gives_up_waits_for_nothing_and_wakes_nobody() {
                 let c = ProxyConnector::new_with_clock(routes, clock.handle())
                     .with_timeout(straumr_base::time::Timeout::After(CONNECT_TIME))
                     .with_proxy_tls(policy)
-                    .with_network(Arc::new(Lines(server, then, Arc::clone(&seen))));
+                    .with_network(lines(server, then, Arc::clone(&seen)));
                 let target = origin();
                 let mut connect = Box::pin(c.connect(&target));
                 let woken = Arc::new(Woken(AtomicBool::new(true)));
@@ -533,10 +536,10 @@ fn a_stream_that_panics_at_its_end_does_not_hide_the_refusal() {
     let (server, policy) = identity(ProtocolVersion::TLSv1_3);
     let seen = Arc::<Seen>::default();
     let route = Route::Proxy(Proxy::parse("https://localhost").unwrap());
-    let lines = Lines(server, Then::RefusesAndPanics, Arc::clone(&seen));
+    let lines = lines(server, Then::RefusesAndPanics, Arc::clone(&seen));
     let c = ProxyConnector::new(Resolver::routes(vec![route]))
         .with_proxy_tls(policy)
-        .with_network(Arc::new(lines));
+        .with_network(lines);
     let error = why(block_on(c.connect(&origin())));
     assert!(
         matches!(
@@ -554,10 +557,10 @@ fn the_turn_with_a_password_goes_on_after_the_goodbye() {
     let (server, policy) = identity(ProtocolVersion::TLSv1_3);
     let seen = Arc::<Seen>::default();
     let route = Route::Proxy(Proxy::parse("https://u:p@localhost").unwrap());
-    let lines = Lines(server, Then::Refuses, Arc::clone(&seen));
+    let lines = lines(server, Then::Refuses, Arc::clone(&seen));
     let c = ProxyConnector::new(Resolver::routes(vec![route]))
         .with_proxy_tls(policy)
-        .with_network(Arc::new(lines));
+        .with_network(lines);
     let mut next = Box::pin({
         let c = c.clone();
         async move { c.connect(&origin()).await.map(drop) }

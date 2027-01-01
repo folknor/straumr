@@ -1,5 +1,7 @@
 //! Transport state for TLS over a ureq transport.
-use super::{Failure, Secured, TlsConnector, UreqRole, UreqStage, destination, failure};
+use super::{
+    Failure, Secured, TlsConnector, UreqRole, checked_destination, failure, failure::Operation,
+};
 use crate::{
     Attempt, TlsStream,
     stream::transport_error,
@@ -31,26 +33,33 @@ impl<T: Transport> Connector<T> for TlsConnector {
             .as_ref()
             .map_or(UreqRole::Unknown, |resolver| resolver.role(d));
         super::check_buffers(d.config, role)?;
+        let target = checked_destination(d.uri, d.needs_tls()).map_err(|e| e.at(role))?;
         let Some(t) = previous else { return Ok(None) };
         if t.is_tls() {
             return Ok(Some(t.boxed()));
         }
-        let Some((name, port)) = destination(d.uri).map_err(|e| e.at(role, UreqStage::Name))?
-        else {
+        let Some((name, port)) = target else {
             return Ok(Some(t.boxed()));
         };
         let cfg = self.config.with_server_name(name.clone());
         // The host is the caller's to add to an error.
         let conn = Connection::client(&cfg).map_err(tls::Error::into_io);
-        let conn = conn.map_err(|error| Failure::Stream(error).at(role, UreqStage::Handshake))?;
+        let conn = conn.map_err(|error| {
+            Failure::Stream {
+                during: Operation::Handshake,
+                error,
+            }
+            .at(role)
+        })?;
         let wire = Wire {
+            role,
             transport: t.boxed(),
             budget: Budget::connecting(d),
             write_failed: false,
         };
         wire.budget.remaining()?;
         let mut stream = TlsStream::new(wire, conn)
-            .map_err(|e| reported(e.into_io(), role, UreqStage::Handshake))?;
+            .map_err(|e| reported(e.into_io(), role, Operation::Handshake))?;
         if let Some(observer) = &self.observer
             && let Some(handshake) = stream.connection().handshake_info()
         {
@@ -75,6 +84,7 @@ impl<T: Transport> Connector<T> for TlsConnector {
 /// ureq's transport as TLS needs it. ureq gives its timeouts the kind `Other`,
 /// and what TLS may ask for again goes by the kind.
 struct Wire {
+    role: UreqRole,
     transport: Box<dyn Transport>,
     budget: Budget,
     write_failed: bool,
@@ -163,6 +173,15 @@ impl Write for Wire {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
         let output = self.transport.buffers().output();
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if output.is_empty() {
+            self.write_failed = true;
+            return Err(io::Error::other(
+                Failure::ZeroBuffer(super::UreqBuffer::Output).at(self.role),
+            ));
+        }
         let n = output.len().min(buf.len());
         output[..n].copy_from_slice(&buf[..n]);
         self.budget
@@ -190,22 +209,30 @@ impl Write for Wire {
 }
 
 /// Only a suspended read can give ureq permission to go on after Await100.
-fn project<T>(call: Attempt<T>, role: UreqRole, stage: UreqStage) -> Result<T, Error> {
+fn project<T>(call: Attempt<T>, role: UreqRole, stage: Operation) -> Result<T, Error> {
     match call {
         Attempt::Done(value) => Ok(value),
         Attempt::Later { reason, .. } => match timeout(&reason) {
             Some(limit) => Err(Error::Timeout(limit)),
-            None => Err(Failure::Stream(reason).at(role, stage)),
+            None => Err(Failure::Stream {
+                during: stage,
+                error: reason,
+            }
+            .at(role)),
         },
         Attempt::Failed(error) => Err(reported(error.into_io(), role, stage)),
     }
 }
 
-fn reported(error: io::Error, role: UreqRole, stage: UreqStage) -> Error {
+fn reported(error: io::Error, role: UreqRole, stage: Operation) -> Error {
     match transport_error(&error).and_then(timeout) {
         // An answer to the peer could not be sent in that time. For ureq this
         // limit would be the signal to send the body, on a stream that is over.
-        Some(Timeout::Await100) | None => Failure::Stream(error).at(role, stage),
+        Some(Timeout::Await100) | None => Failure::Stream {
+            during: stage,
+            error,
+        }
+        .at(role),
         Some(reason) => Error::Timeout(reason),
     }
 }
@@ -235,12 +262,12 @@ impl Transport for Secure {
             .get(..n)
             .ok_or(io::Error::from(io::ErrorKind::InvalidInput))?;
         while !bytes.is_empty() {
-            let sent = project(s.try_write(bytes), self.role, UreqStage::Write)?;
+            let sent = project(s.try_write(bytes), self.role, Operation::Write)?;
             bytes = &bytes[sent..];
         }
         // The stream has taken the last record even if the transport has not.
         // ureq starts another clock after this.
-        project(s.try_flush(), self.role, UreqStage::Flush)
+        project(s.try_flush(), self.role, Operation::Flush)
     }
     fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, Error> {
         let s = self.stream.get_mut();
@@ -248,7 +275,7 @@ impl Transport for Secure {
         let n = project(
             s.try_read(self.buffers.input_append_buf()),
             self.role,
-            UreqStage::Read,
+            Operation::Read,
         )?
         .count();
         self.buffers.input_appended(n);
@@ -258,7 +285,7 @@ impl Transport for Secure {
         let s = self.stream.get_mut();
         // ureq probes the socket and checks its HTTP buffer. Account for
         // read-ahead between those two, including the transport under TLS.
-        if !self.buffers.input().is_empty() || !s.reusable_client() {
+        if !self.buffers.input().is_empty() || !s.is_quiescent() {
             return false;
         }
         let wire = &mut s.get_mut().transport;
@@ -277,7 +304,7 @@ mod tests {
     /// another call. The limits of ureq are known as before.
     #[test]
     fn a_block_that_failed_is_not_offered_again() {
-        struct Fails(LazyBuffers, Option<Error>);
+        struct Fails(Box<dyn Buffers + Send + Sync>, Option<Error>);
         impl fmt::Debug for Fails {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str("Fails")
@@ -285,7 +312,7 @@ mod tests {
         }
         impl Transport for Fails {
             fn buffers(&mut self) -> &mut dyn Buffers {
-                &mut self.0
+                self.0.as_mut()
             }
             fn transmit_output(&mut self, _: usize, _: NextTimeout) -> Result<(), Error> {
                 Err(self.1.take().expect("one call"))
@@ -297,6 +324,61 @@ mod tests {
                 true
             }
         }
+        struct Empty;
+        impl Buffers for Empty {
+            fn output(&mut self) -> &mut [u8] {
+                &mut []
+            }
+            fn input(&self) -> &[u8] {
+                &[]
+            }
+            fn input_append_buf(&mut self) -> &mut [u8] {
+                &mut []
+            }
+            fn input_appended(&mut self, _: usize) {
+                panic!("no read")
+            }
+            fn input_consume(&mut self, _: usize) {
+                panic!("no read")
+            }
+            fn tmp_and_output(&mut self) -> (&mut [u8], &mut [u8]) {
+                (&mut [], &mut [])
+            }
+            fn can_use_input(&self) -> bool {
+                false
+            }
+        }
+        let mut empty = Wire {
+            role: UreqRole::Proxy,
+            transport: Box::new(Fails(Box::new(Empty), None)),
+            budget: Budget {
+                clock: Arc::new(Instant::now),
+                started: Instant::now(),
+                timeout: NextTimeout::default(),
+            },
+            write_failed: false,
+        };
+        let failure = empty.write(b"x").unwrap_err();
+        let error = reported(
+            crate::stream::marked_transport(failure),
+            UreqRole::Proxy,
+            Operation::Write,
+        );
+        let report = crate::UreqReport::of(&error).unwrap();
+        assert!(matches!(
+            report.failure,
+            crate::UreqFailure::ZeroBuffer(crate::UreqBuffer::Output)
+        ));
+        assert_eq!(report.role, UreqRole::Proxy);
+        assert!(
+            report
+                .enclosing()
+                .eq([(UreqRole::Proxy, crate::UreqStage::Write)])
+        );
+        assert_eq!(
+            empty.write(b"x").unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
         for (error, limit) in [
             (Error::Io(straumr_host::stream::deferred()), None),
             (Error::Io(io::ErrorKind::WouldBlock.into()), None),
@@ -304,7 +386,8 @@ mod tests {
             (Error::Timeout(Timeout::Await100), Some(Timeout::Await100)),
         ] {
             let mut wire = Wire {
-                transport: Box::new(Fails(LazyBuffers::new(16, 16), Some(error))),
+                role: UreqRole::Origin,
+                transport: Box::new(Fails(Box::new(LazyBuffers::new(16, 16)), Some(error))),
                 budget: Budget {
                     clock: Arc::new(Instant::now),
                     started: Instant::now(),

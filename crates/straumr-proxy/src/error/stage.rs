@@ -5,15 +5,12 @@
 //! status of a refusal, and would have to look at the error again. Nor does it say whether the
 //! next route may be tried. That also depends on how far the proxy had come, so
 //! `Standing::leaves_next` decides it.
-use super::{
-    DialTarget, HandshakeError, HandshakeInput, Incompatibility, ProxyTlsFault, RouteError,
-    RouteStep,
-};
+use super::{DialTarget, HandshakeError, HandshakeInput, Incompatibility, RouteError, RouteStep};
 use crate::model::ProxyRouteFailure as Cause;
 use crate::socks::SocksReply;
 use std::io;
-use straumr_dial::TlsPeer;
 use straumr_dial::{DialKind, socket::InvalidAddress};
+use straumr_dial::{TlsFault, TlsPeer};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Retry {
@@ -81,10 +78,10 @@ impl RouteError {
                 (Some(*step), Cause::Timeout(*limit), Retry::Timeout)
             }
             Self::ProxyTlsSetup(_) => (Some(Step::ProxyTls), Cause::Invalid, Final),
-            Self::ProxyTls { source, fault } => (
+            Self::ProxyTls(source) => (
                 Some(Step::ProxyTls),
                 Cause::ProxyTls(straumr_tls::failure_cause(source)),
-                if *fault == ProxyTlsFault::Transport {
+                if TlsFault::of(source) == TlsFault::Transport {
                     Unreachable
                 } else {
                     Final
@@ -101,7 +98,7 @@ impl RouteError {
         )
     }
     pub fn tls(&self) -> Option<(TlsPeer, &straumr_tls::tls::Error)> {
-        if let Self::ProxyTls { source, .. } = self {
+        if let Self::ProxyTls(source) = self {
             return Some((TlsPeer::Proxy, straumr_tls::tls::Error::of(source)?));
         }
         None

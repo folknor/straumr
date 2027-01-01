@@ -57,7 +57,7 @@ fn idle(socket: &TcpStream) -> Duration {
 async fn check(driver: Driver) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let to = listener.local_addr().unwrap();
-    let cutoff = Cutoff::after(driver.clock(), Duration::from_secs(30));
+    let cutoff = Cutoff::after(driver.try_clock().unwrap(), Duration::from_secs(30));
     // Linux takes no more than the last.
     let longest = Duration::from_secs(32_767);
     for (keepalive, set) in [

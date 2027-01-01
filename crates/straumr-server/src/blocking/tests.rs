@@ -10,6 +10,19 @@ const GET: &[u8] = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n";
 const EXPECT: &[u8] =
     b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\nExpect: 100-continue\r\n\r\n";
 
+#[test]
+fn a_shorter_wait_keeps_the_driver_and_cannot_be_extended() {
+    let source = crate::clock::system();
+    let end = Deadline::after(straumr_base::time::now(source.as_ref()), ms(10));
+    let bounds = Bounds::new(&source, end, Remaining::For(ms(9)))
+        .capped(Remaining::For(ms(3)))
+        .capped(Remaining::For(ms(7)));
+    assert_eq!(bounds.left(), Remaining::For(ms(3)));
+    let (kept, limit) = bounds.driver().unwrap();
+    assert!(Arc::ptr_eq(kept, &source));
+    assert_eq!(limit, end);
+}
+
 fn manual_life() -> crate::life::Life {
     let cfg = crate::TransportConfig {
         clocks: hand::clocks(),
@@ -60,27 +73,40 @@ impl<'a> Script<'a> {
 }
 
 impl Stream for Script<'_> {
+    fn write_policy(&self) -> crate::blocking::WritePolicy {
+        crate::blocking::WritePolicy::Whole
+    }
+    fn has_left(&self) -> bool {
+        true
+    }
     fn read_within(
         &mut self,
         buf: &mut [u8],
         wait: Duration,
-        left: Remaining,
+        left: crate::blocking::Bounds<'_>,
     ) -> io::Result<usize> {
+        let left = left.left();
         assert!(!buf.is_empty() && Remaining::For(wait) <= left);
         self.tick(0, wait)?;
         let cap = buf.len().min(self.read_size);
         self.input.read(&mut buf[..cap])
     }
-    fn write_within(&mut self, data: &[u8], left: Remaining) -> io::Result<usize> {
+    fn write_within(
+        &mut self,
+        data: &[u8],
+        left: crate::blocking::Bounds<'_>,
+    ) -> io::Result<usize> {
+        let left = left.left();
         self.tick(1, left.capped(straumr_base::time::MAX_WAIT))?;
         let n = data.len().min(self.write_size);
         self.output.extend_from_slice(&data[..n]);
         Ok(n)
     }
-    fn flush_within(&mut self, left: Remaining) -> io::Result<()> {
+    fn flush_within(&mut self, left: crate::blocking::Bounds<'_>) -> io::Result<()> {
+        let left = left.left();
         self.tick(2, left.capped(straumr_base::time::MAX_WAIT))
     }
-    fn finish_writing(&mut self, _: Remaining) -> io::Result<()> {
+    fn finish_writing(&mut self, _: crate::blocking::Bounds<'_>) -> io::Result<()> {
         hand::pass(self.finish_delay);
         self.finished = true;
         Ok(())
@@ -128,41 +154,44 @@ fn partial_writes_and_flush_share_the_block_budget() {
 fn a_record_that_goes_whole_has_the_time_of_every_block_in_it() {
     struct Records(Script<'static>, Vec<usize>);
     impl Stream for Records {
+        fn write_policy(&self) -> crate::blocking::WritePolicy {
+            WritePolicy::Paced
+        }
+        fn has_left(&self) -> bool {
+            true
+        }
         fn read_within(
             &mut self,
             buf: &mut [u8],
             wait: Duration,
-            l: Remaining,
+            l: crate::blocking::Bounds<'_>,
         ) -> io::Result<usize> {
             self.0.read_within(buf, wait, l)
         }
-        fn write_within(&mut self, _: &[u8], _: Remaining) -> io::Result<usize> {
+        fn write_within(&mut self, _: &[u8], _: crate::blocking::Bounds<'_>) -> io::Result<usize> {
             panic!("it has a pace")
-        }
-        fn paces(&self) -> bool {
-            true
         }
         fn write_paced(
             &mut self,
             data: &[u8],
-            crate::pace::Paced(pace): &mut crate::pace::Paced,
+            _: Bounds<'_>,
+            pace: &mut Paced,
         ) -> io::Result<usize> {
             let n = data.len().min(crate::BLOCK);
             for _ in 0..n {
                 hand::pass(Duration::from_micros(1));
-                if pace.moved(1) {
-                    pace.watch(true, clock());
-                } else if pace.end().passed(clock()).unwrap() {
+                pace.moved(1, clock());
+                if pace.end().passed(clock()).unwrap() {
                     return Err(io::ErrorKind::TimedOut.into());
                 }
             }
             self.1.push(n);
             Ok(n)
         }
-        fn flush_within(&mut self, left: Remaining) -> io::Result<()> {
+        fn flush_within(&mut self, left: crate::blocking::Bounds<'_>) -> io::Result<()> {
             self.0.flush_within(left)
         }
-        fn finish_writing(&mut self, left: Remaining) -> io::Result<()> {
+        fn finish_writing(&mut self, left: crate::blocking::Bounds<'_>) -> io::Result<()> {
             self.0.finish_writing(left)
         }
     }
@@ -198,25 +227,37 @@ struct Boast {
     input: &'static [u8],
 }
 impl Stream for Boast {
-    fn read_within(&mut self, buf: &mut [u8], _: Duration, _: Remaining) -> io::Result<usize> {
+    fn write_policy(&self) -> crate::blocking::WritePolicy {
+        if self.paces {
+            WritePolicy::Paced
+        } else {
+            WritePolicy::Whole
+        }
+    }
+    fn has_left(&self) -> bool {
+        true
+    }
+    fn read_within(
+        &mut self,
+        buf: &mut [u8],
+        _: Duration,
+        _: crate::blocking::Bounds<'_>,
+    ) -> io::Result<usize> {
         match self.input.read(buf)? {
             0 => Ok(buf.len() + 1),
             n => Ok(n),
         }
     }
-    fn write_within(&mut self, data: &[u8], _: Remaining) -> io::Result<usize> {
+    fn write_within(&mut self, data: &[u8], _: crate::blocking::Bounds<'_>) -> io::Result<usize> {
         Ok(data.len() + 1)
     }
-    fn paces(&self) -> bool {
-        self.paces
-    }
-    fn write_paced(&mut self, data: &[u8], _: &mut crate::pace::Paced) -> io::Result<usize> {
+    fn write_paced(&mut self, data: &[u8], _: Bounds<'_>, _: &mut Paced) -> io::Result<usize> {
         Ok(data.len() + 1)
     }
-    fn flush_within(&mut self, _: Remaining) -> io::Result<()> {
+    fn flush_within(&mut self, _: crate::blocking::Bounds<'_>) -> io::Result<()> {
         Ok(())
     }
-    fn finish_writing(&mut self, _: Remaining) -> io::Result<()> {
+    fn finish_writing(&mut self, _: crate::blocking::Bounds<'_>) -> io::Result<()> {
         Ok(())
     }
 }
@@ -314,20 +355,31 @@ fn absolute_head_budget_includes_drips_and_starts_at_dispatch() {
 fn a_transport_timeout_is_not_the_drivers() {
     struct Dead<'a>(&'a [u8], Duration);
     impl Stream for Dead<'_> {
-        fn read_within(&mut self, buf: &mut [u8], _: Duration, _: Remaining) -> io::Result<usize> {
+        fn write_policy(&self) -> crate::blocking::WritePolicy {
+            crate::blocking::WritePolicy::Whole
+        }
+        fn has_left(&self) -> bool {
+            true
+        }
+        fn read_within(
+            &mut self,
+            buf: &mut [u8],
+            _: Duration,
+            _: crate::blocking::Bounds<'_>,
+        ) -> io::Result<usize> {
             if self.0.is_empty() {
                 hand::pass(self.1);
                 return Err(io::ErrorKind::TimedOut.into());
             }
             self.0.read(buf)
         }
-        fn write_within(&mut self, _: &[u8], _: Remaining) -> io::Result<usize> {
+        fn write_within(&mut self, _: &[u8], _: crate::blocking::Bounds<'_>) -> io::Result<usize> {
             panic!("an answer on a dead connection")
         }
-        fn flush_within(&mut self, _: Remaining) -> io::Result<()> {
+        fn flush_within(&mut self, _: crate::blocking::Bounds<'_>) -> io::Result<()> {
             panic!("an answer on a dead connection")
         }
-        fn finish_writing(&mut self, _: Remaining) -> io::Result<()> {
+        fn finish_writing(&mut self, _: crate::blocking::Bounds<'_>) -> io::Result<()> {
             panic!("a goodbye on a dead connection")
         }
     }
@@ -367,7 +419,18 @@ fn a_transport_timeout_is_not_the_drivers() {
 fn a_stream_that_failed_a_read_is_not_read_again() {
     struct Half<'a>(&'a [u8], bool, Vec<u8>);
     impl Stream for Half<'_> {
-        fn read_within(&mut self, buf: &mut [u8], _: Duration, _: Remaining) -> io::Result<usize> {
+        fn write_policy(&self) -> crate::blocking::WritePolicy {
+            crate::blocking::WritePolicy::Whole
+        }
+        fn has_left(&self) -> bool {
+            true
+        }
+        fn read_within(
+            &mut self,
+            buf: &mut [u8],
+            _: Duration,
+            _: crate::blocking::Bounds<'_>,
+        ) -> io::Result<usize> {
             assert!(!self.1, "read again");
             if self.0.is_empty() {
                 self.1 = true;
@@ -375,14 +438,18 @@ fn a_stream_that_failed_a_read_is_not_read_again() {
             }
             self.0.read(buf)
         }
-        fn write_within(&mut self, data: &[u8], _: Remaining) -> io::Result<usize> {
+        fn write_within(
+            &mut self,
+            data: &[u8],
+            _: crate::blocking::Bounds<'_>,
+        ) -> io::Result<usize> {
             self.2.extend_from_slice(data);
             Ok(data.len())
         }
-        fn flush_within(&mut self, _: Remaining) -> io::Result<()> {
+        fn flush_within(&mut self, _: crate::blocking::Bounds<'_>) -> io::Result<()> {
             Ok(())
         }
-        fn finish_writing(&mut self, _: Remaining) -> io::Result<()> {
+        fn finish_writing(&mut self, _: crate::blocking::Bounds<'_>) -> io::Result<()> {
             Ok(())
         }
     }
@@ -734,9 +801,9 @@ fn empty_policy_closes_on_partial_timeout_and_tiny_heads_still_detect_h2() {
                     idle: None,
                 },
                 limits: crate::Limits::new()
-                    .try_with_max_start_line(16)
+                    .try_with_max_start_line(straumr_http_core::ByteCount(16))
                     .unwrap()
-                    .try_with_max_header_bytes(2)
+                    .try_with_max_header_bytes(straumr_http_core::ByteCount(2))
                     .unwrap(),
                 head_errors: HeadErrors::Empty,
                 ..Default::default()
@@ -821,14 +888,14 @@ fn a_zero_write_budget_never_counts_as_a_disconnect() {
     let socket = listener.accept().unwrap().0;
     socket.set_nonblocking(true).unwrap();
     let config = Config {
-        cancel_on_disconnect: true,
         transport: crate::TransportConfig {
             write_timeout: straumr_base::time::Timeout::After(Duration::ZERO),
             ..Default::default()
         },
         ..Config::default()
     };
-    let driver = driver(config, straumr_base::time::Reading::system());
+    let mut driver = driver(config, straumr_base::time::Reading::system());
+    driver.monitoring = Monitoring::Disconnect(Disconnect::default());
     let socket = endpoint::Endpoint::Tcp(std::sync::Arc::new(socket));
     let transport = Some(Transport::Plain(outlet::Plain::new(socket)));
     Context::new(&driver, transport.as_ref(), true)
@@ -846,20 +913,31 @@ fn a_head_that_the_server_gave_up_has_not_failed() {
     type Read = fn(&mut [u8]) -> io::Result<usize>;
     struct Called(Arc<Slot>, Option<Fate>, Read);
     impl Stream for Called {
-        fn read_within(&mut self, buf: &mut [u8], _: Duration, _: Remaining) -> io::Result<usize> {
+        fn write_policy(&self) -> crate::blocking::WritePolicy {
+            crate::blocking::WritePolicy::Whole
+        }
+        fn has_left(&self) -> bool {
+            true
+        }
+        fn read_within(
+            &mut self,
+            buf: &mut [u8],
+            _: Duration,
+            _: crate::blocking::Bounds<'_>,
+        ) -> io::Result<usize> {
             if let Some(fate) = self.1.take() {
                 self.0.meet(fate);
             }
             hand::pass(Duration::from_secs(3600));
             (self.2)(buf)
         }
-        fn write_within(&mut self, _: &[u8], _: Remaining) -> io::Result<usize> {
+        fn write_within(&mut self, _: &[u8], _: crate::blocking::Bounds<'_>) -> io::Result<usize> {
             panic!("nobody is to be answered");
         }
-        fn flush_within(&mut self, _: Remaining) -> io::Result<()> {
+        fn flush_within(&mut self, _: crate::blocking::Bounds<'_>) -> io::Result<()> {
             Ok(())
         }
-        fn finish_writing(&mut self, _: Remaining) -> io::Result<()> {
+        fn finish_writing(&mut self, _: crate::blocking::Bounds<'_>) -> io::Result<()> {
             Ok(())
         }
     }
@@ -890,7 +968,11 @@ fn a_head_that_the_server_gave_up_has_not_failed() {
         let _peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let socket = Arc::new(listener.accept().unwrap().0);
         let inbound = source::Inbound::Plain(endpoint::Endpoint::Tcp(socket));
-        let mut slot = Slot::register(&inbound, true, hand::clock());
+        let mut slot = Slot::register(
+            &inbound,
+            crate::blocking::listener::Registration::Head,
+            hand::clock(),
+        );
         slot.whose.events = events.weak();
         Arc::new(slot)
     };
@@ -965,11 +1047,17 @@ fn a_connection_that_expires_while_nothing_is_asked_has_not_failed() {
         /// Whoever has said all that it says stays silent until the time is up.
         struct Silent<'a>(&'a [u8]);
         impl Stream for Silent<'_> {
+            fn write_policy(&self) -> crate::blocking::WritePolicy {
+                crate::blocking::WritePolicy::Whole
+            }
+            fn has_left(&self) -> bool {
+                true
+            }
             fn read_within(
                 &mut self,
                 buf: &mut [u8],
                 wait: Duration,
-                _: Remaining,
+                _: crate::blocking::Bounds<'_>,
             ) -> io::Result<usize> {
                 if self.0.is_empty() {
                     hand::pass(wait);
@@ -977,13 +1065,17 @@ fn a_connection_that_expires_while_nothing_is_asked_has_not_failed() {
                 }
                 self.0.read(buf)
             }
-            fn write_within(&mut self, data: &[u8], _: Remaining) -> io::Result<usize> {
+            fn write_within(
+                &mut self,
+                data: &[u8],
+                _: crate::blocking::Bounds<'_>,
+            ) -> io::Result<usize> {
                 Ok(data.len())
             }
-            fn flush_within(&mut self, _: Remaining) -> io::Result<()> {
+            fn flush_within(&mut self, _: crate::blocking::Bounds<'_>) -> io::Result<()> {
                 Ok(())
             }
-            fn finish_writing(&mut self, _: Remaining) -> io::Result<()> {
+            fn finish_writing(&mut self, _: crate::blocking::Bounds<'_>) -> io::Result<()> {
                 Ok(())
             }
         }
@@ -1032,14 +1124,7 @@ fn a_malformed_head_is_malformed_however_late_it_is_found() {
 }
 
 #[test]
-fn listener_configuration_precedes_address_resolution() {
-    struct Unreachable;
-    impl std::net::ToSocketAddrs for Unreachable {
-        type Iter = std::iter::Empty<std::net::SocketAddr>;
-        fn to_socket_addrs(&self) -> io::Result<Self::Iter> {
-            panic!("resolved before validating")
-        }
-    }
+fn only_a_single_exchange_can_monitor_disconnects() {
     for (monitor, persistent, retry, fault) in [
         (false, true, Duration::MAX, None),
         (true, false, Duration::from_nanos(1), None),
@@ -1051,7 +1136,6 @@ fn listener_configuration_precedes_address_resolution() {
         ),
     ] {
         let mut config = Config {
-            cancel_on_disconnect: monitor,
             body_timeout: straumr_base::time::Timeout::After(Duration::ZERO),
             ..Config::default()
         };
@@ -1061,28 +1145,39 @@ fn listener_configuration_precedes_address_resolution() {
         config.transport.connection_timeout = straumr_base::time::Timeout::After(Duration::ZERO);
         config.exchange.head_timeouts.head = straumr_base::time::Timeout::After(Duration::ZERO);
         config.admission.handshake_timeout = straumr_base::time::Timeout::After(Duration::ZERO);
-        let simple = config.validate_for(Mode::Standalone).err();
-        assert_eq!(
-            config.validate_for(Mode::SimpleListener).err(),
-            fault.or(simple)
-        );
-        assert_eq!(
-            simple,
-            monitor.then_some(InvalidSetting::CancelWithoutContext)
-        );
-        let Some(fault) = fault else {
-            config.validate().unwrap();
-            continue;
+        config.validate().unwrap();
+        let monitoring = if monitor {
+            Monitoring::Disconnect(Disconnect::default())
+        } else {
+            Monitoring::Off
         };
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        for error in [
-            config.validate().unwrap_err().into(),
-            Server::bind(Unreachable, config.clone()).err().unwrap(),
-            Server::from_listener(listener, config).err().unwrap(),
-        ] {
-            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-            assert_eq!(InvalidSetting::of(&error), Some(fault));
+        assert_eq!(config.validate_context(monitoring).err(), fault);
+    }
+}
+
+#[cfg(feature = "tokio")]
+#[tokio::test]
+async fn invalid_clock_precedes_address_resolution() {
+    struct Unreachable;
+    impl std::net::ToSocketAddrs for Unreachable {
+        type Iter = std::iter::Empty<std::net::SocketAddr>;
+        fn to_socket_addrs(&self) -> io::Result<Self::Iter> {
+            panic!("resolved before validating")
         }
+    }
+    let mut config = Config::default();
+    config.transport.clocks.monotonic = Some(Arc::new(straumr_host::TokioClock::current()));
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    for error in [
+        config.validate().unwrap_err().into(),
+        Server::bind(Unreachable, config.clone()).err().unwrap(),
+        Server::from_listener(listener, config).err().unwrap(),
+    ] {
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            InvalidSetting::of(&error),
+            Some(InvalidSetting::BlockingClock)
+        );
     }
 }
 

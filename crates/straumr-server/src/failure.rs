@@ -34,9 +34,12 @@ pub enum BodyError {
     /// [`Config::collection_limit`](crate::blocking::Config::collection_limit),
     /// or a cap passed to an individual reader.
     TooLarge,
-    /// The one-based part being read, or zero before the first delimiter.
+    /// The one-based part being read, or None before the first delimiter.
     #[cfg(feature = "multipart")]
-    MultipartLimit { part: usize, limit: MultipartLimit },
+    MultipartLimit {
+        part: Option<std::num::NonZeroUsize>,
+        limit: MultipartLimit,
+    },
     /// A wire limit, a violation of HTTP, or a premature end of input.
     Peer(HttpRule),
     /// The `content-type` of the request is missing, malformed, no UTF-8, there twice, or
@@ -233,7 +236,11 @@ impl fmt::Display for BodyError {
             Self::Timeout(UploadLimit::Progress) => "the request body stalled",
             #[cfg(feature = "multipart")]
             Self::MultipartLimit { part, limit } => {
-                return write!(f, "multipart limit {limit:?} exceeded at part {part}");
+                write!(f, "multipart limit {limit:?} exceeded")?;
+                return match part {
+                    Some(n) => write!(f, " at part {n}"),
+                    None => f.write_str(" before the first part"),
+                };
             }
             Self::TooLarge => "the request body is larger than the application takes",
             Self::Peer(HttpRule::OverLimit(_)) => "the request body is over a limit of this server",
@@ -450,6 +457,8 @@ pub enum FailureCause {
     Limit,
     /// The connection was ended, by this server or because the client left.
     Cancelled(Cancelled),
+    /// Setting up the accepted socket failed before the handshake.
+    Socket(straumr_host::failure::SocketFailure),
     /// The connection broke.
     Transport,
     /// TLS with the client failed, and how. The error beside it says it in full. A
@@ -472,6 +481,17 @@ impl From<HttpRule> for FailureCause {
     }
 }
 impl FailureCause {
+    // Only the listener knows which socket failed. A handler or an
+    // application stream can return an error of another connection.
+    pub(crate) fn socket_setup(error: &io::Error) -> Self {
+        match Self::wire(error) {
+            Self::Transport if !straumr_host::failure::departed(error) => {
+                straumr_host::failure::SocketError::of(error)
+                    .map_or(Self::Transport, |step| Self::Socket(step.summary()))
+            }
+            other => other,
+        }
+    }
     /// What an operation on the client's connection said.
     pub(crate) fn wire(error: &io::Error) -> Self {
         // The client may cancel a request, with whatever code.
@@ -725,6 +745,10 @@ impl Failed {
             error,
         }))
     }
+    /// From preparing an accepted socket before handshake.
+    pub fn socket_setup(error: io::Error) -> Self {
+        Self::new(FailureCause::socket_setup(&error), error)
+    }
     /// From an operation on the client's connection.
     pub fn wire(error: io::Error) -> Self {
         Self::new(FailureCause::wire(&error), error)
@@ -804,7 +828,7 @@ impl Failed {
     pub fn handshake_interrupted(&self, stopping: bool) -> bool {
         let by_stop = match self.cause {
             FailureCause::Cancelled(Cancelled::DrainExpired | Cancelled::Forced) => true,
-            FailureCause::Transport => !stands(&self.error),
+            FailureCause::Transport | FailureCause::Socket(_) => !stands(&self.error),
             _ => false,
         };
         self.cut_short() || (stopping && by_stop)
@@ -884,7 +908,7 @@ pub(crate) fn stands(error: &Halt) -> bool {
         return true;
     }
     let error = crate::time::said(error);
-    error.raw_os_error().is_some() && !straumr_host::failure::departed(error)
+    straumr_host::failure::raw_os_error(error).is_some() && !straumr_host::failure::departed(error)
 }
 /// What a read of a head comes to on a socket that this server may have shut.
 /// Ask last, after every look at a clock: if the server has called the

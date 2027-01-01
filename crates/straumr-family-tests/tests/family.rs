@@ -628,7 +628,7 @@ fn family_http2_without_a_runtime() {
         let left = tokio::task::spawn_blocking(move || {
             straumr_test_support::joined("task", patience(), task)
         });
-        assert_eq!(left.await.unwrap().survivors, 0);
+        assert_eq!(left.await.unwrap().survivors(), 0);
         drop(client);
     });
 }

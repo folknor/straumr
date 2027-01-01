@@ -79,9 +79,13 @@ pub(crate) trait Line<E: From<Error>> {
     fn flush(&mut self) -> Poll<std::result::Result<(), E>>;
     fn read(&mut self, buf: &mut [u8]) -> Poll<std::result::Result<usize, E>>;
     /// Asked before each step of a login.
-    fn before_login(&mut self, handshake: &mut Handshake) -> Poll<std::result::Result<(), E>>;
+    fn before_login(
+        &mut self,
+        handshake: &mut Handshake,
+        needs_credentials: bool,
+    ) -> Poll<std::result::Result<(), E>>;
     /// After what the proxy said was heard, and after each step of a login.
-    fn heard(&mut self, evidence: crate::handshake::Observation) -> std::result::Result<(), E>;
+    fn heard(&mut self, handshake: &Handshake) -> std::result::Result<(), E>;
 }
 
 pub(crate) fn poll_drive<E: From<Error>>(
@@ -99,43 +103,48 @@ fn advance<E: From<Error>>(
     handshake: &mut Handshake,
     line: &mut impl Line<E>,
 ) -> Poll<std::result::Result<Progress<std::convert::Infallible>, E>> {
-    let mut buf = [0; HANDSHAKE_READ_SIZE];
+    fn read_buffer() -> [u8; HANDSHAKE_READ_SIZE] {
+        [0; HANDSHAKE_READ_SIZE]
+    }
+    let mut buffer = None;
     loop {
-        handshake.before_write()?;
-        match handshake.step() {
+        match handshake.step()? {
             Step::Failed => {
                 return Poll::Ready(Err(Error::Misuse(crate::error::Misuse::OutOfOrder).into()));
             }
             Step::Open => return Poll::Ready(Ok(Progress::Open)),
             Step::Reconnect => return Poll::Ready(Ok(Progress::Reconnect)),
-            Step::Send(bytes) => match ready!(line.write(bytes, handshake.sends_credentials())) {
-                Ok(0) => {
-                    return Poll::Ready(Err(Error::Io(io::ErrorKind::WriteZero.into()).into()));
+            Step::Send { bytes, disclosure } => {
+                match ready!(line.write(bytes, disclosure == crate::auth::Disclosure::Password)) {
+                    Ok(0) => {
+                        return Poll::Ready(Err(Error::Io(io::ErrorKind::WriteZero.into()).into()));
+                    }
+                    Ok(n) => handshake.sent(n)?,
+                    Err(e) => return Poll::Ready(Err(e)),
                 }
-                Ok(n) => handshake.sent(n)?,
-                Err(e) => return Poll::Ready(Err(e)),
-            },
+            }
             Step::Flush => match ready!(line.flush()) {
                 Ok(()) => handshake.flushed()?,
                 Err(e) => return Poll::Ready(Err(e)),
             },
             Step::Receive(max) => {
+                let buf = buffer.get_or_insert_with(read_buffer);
                 let max = max.min(buf.len());
                 match ready!(line.read(&mut buf[..max])) {
                     Ok(0) => return Poll::Ready(Err(handshake.eof().into())),
                     Ok(n) => {
                         let result = handshake.received(&buf[..n]);
-                        let heard = line.heard(handshake.observation());
+                        let heard = line.heard(handshake);
                         result?;
                         heard?;
                     }
                     Err(e) => return Poll::Ready(Err(e)),
                 }
             }
-            Step::Login => {
-                ready!(line.before_login(handshake))?;
+            Step::Login { needs_credentials } => {
+                ready!(line.before_login(handshake, needs_credentials))?;
                 let result = handshake.log_in();
-                let heard = line.heard(handshake.observation());
+                let heard = line.heard(handshake);
                 result?;
                 heard?;
             }
@@ -190,10 +199,10 @@ impl<S: Read + Write> Line<Error> for Plain<&mut S> {
     fn read(&mut self, buf: &mut [u8]) -> Poll<Result<usize>> {
         self.receive(|io| Transfer::Read.count(buf.len(), io.read(buf)))
     }
-    fn before_login(&mut self, _: &mut Handshake) -> Poll<Result<()>> {
+    fn before_login(&mut self, _: &mut Handshake, _: bool) -> Poll<Result<()>> {
         Poll::Ready(Ok(()))
     }
-    fn heard(&mut self, _: crate::handshake::Observation) -> Result<()> {
+    fn heard(&mut self, _: &Handshake) -> Result<()> {
         Ok(())
     }
 }
@@ -224,168 +233,172 @@ pub fn drive(io: &mut (impl Read + Write), handshake: &mut Handshake) -> Result<
     }
 }
 
-#[test]
-fn a_deferred_operation_returns_control_and_keeps_its_step() {
-    struct Stream {
-        attempt: u8,
-        reply: &'static [u8],
-    }
-
-    impl Stream {
-        fn next_attempt(&mut self) -> u8 {
-            self.attempt += 1;
-            self.attempt
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_deferred_operation_returns_control_and_keeps_its_step() {
+        struct Stream {
+            attempt: u8,
+            reply: &'static [u8],
         }
-    }
 
-    impl Write for Stream {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            match self.next_attempt() {
-                1 => Err(straumr_host::stream::deferred()),
-                2 => Ok(bytes.len()),
-                _ => panic!("repeated a completed write"),
+        impl Stream {
+            fn next_attempt(&mut self) -> u8 {
+                self.attempt += 1;
+                self.attempt
             }
         }
 
-        fn flush(&mut self) -> io::Result<()> {
-            match self.next_attempt() {
-                3 => Err(straumr_host::stream::deferred()),
-                4 => Ok(()),
-                _ => panic!("flush out of turn"),
+        impl Write for Stream {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                match self.next_attempt() {
+                    1 => Err(straumr_host::stream::deferred()),
+                    2 => Ok(bytes.len()),
+                    _ => panic!("repeated a completed write"),
+                }
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                match self.next_attempt() {
+                    3 => Err(straumr_host::stream::deferred()),
+                    4 => Ok(()),
+                    _ => panic!("flush out of turn"),
+                }
             }
         }
-    }
 
-    impl Read for Stream {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            match self.next_attempt() {
-                5 => Err(straumr_host::stream::deferred()),
-                6.. => self.reply.read(buf),
-                _ => panic!("read out of turn"),
+        impl Read for Stream {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                match self.next_attempt() {
+                    5 => Err(straumr_host::stream::deferred()),
+                    6.. => self.reply.read(buf),
+                    _ => panic!("read out of turn"),
+                }
             }
         }
-    }
 
-    let proxy = crate::proxy::Proxy::parse("http://p").unwrap();
-    let target = crate::target::Target::parse("https://o.x/").unwrap();
-    let mut handshake = Handshake::new(&proxy, &target).unwrap();
-    let mut stream = Stream {
-        attempt: 0,
-        reply: b"HTTP/1.1 200 OK\r\n\r\n",
-    };
-    for attempt in [1, 3, 5] {
-        assert!(matches!(
-            drive(&mut stream, &mut handshake),
-            Ok(Progress::NotReady(Suspended::Deferred(_)))
-        ));
-        assert_eq!(stream.attempt, attempt);
-    }
-    assert!(matches!(
-        drive(&mut stream, &mut handshake).unwrap(),
-        Progress::Open
-    ));
-}
-
-/// The stream is the caller's, and it is at fault and not the proxy.
-#[test]
-fn a_count_that_cannot_be_ends_the_handshake() {
-    struct Stream(Transfer);
-    impl Stream {
-        fn says(&self, transfer: Transfer, room: usize) -> usize {
-            room + usize::from(self.0 == transfer)
-        }
-    }
-    impl Write for Stream {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            Ok(self.says(Transfer::Write, bytes.len()))
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-    impl Read for Stream {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            Ok(self.says(Transfer::Read, buf.len()))
-        }
-    }
-    let proxy = crate::proxy::Proxy::parse("http://p").unwrap();
-    let target = crate::target::Target::parse("https://o.x/").unwrap();
-    for transfer in [Transfer::Write, Transfer::Read] {
+        let proxy = crate::proxy::Proxy::parse("http://p").unwrap();
+        let target = crate::target::Target::parse("https://o.x/").unwrap();
         let mut handshake = Handshake::new(&proxy, &target).unwrap();
-        let ended = drive(&mut Stream(transfer), &mut handshake);
+        let mut stream = Stream {
+            attempt: 0,
+            reply: b"HTTP/1.1 200 OK\r\n\r\n",
+        };
+        for attempt in [1, 3, 5] {
+            assert!(matches!(
+                drive(&mut stream, &mut handshake),
+                Ok(Progress::NotReady(Suspended::Deferred(_)))
+            ));
+            assert_eq!(stream.attempt, attempt);
+        }
+        assert!(matches!(
+            drive(&mut stream, &mut handshake).unwrap(),
+            Progress::Open
+        ));
+    }
+
+    /// The stream is the caller's, and it is at fault and not the proxy.
+    #[test]
+    fn a_count_that_cannot_be_ends_the_handshake() {
+        struct Stream(Transfer);
+        impl Stream {
+            fn says(&self, transfer: Transfer, room: usize) -> usize {
+                room + usize::from(self.0 == transfer)
+            }
+        }
+        impl Write for Stream {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                Ok(self.says(Transfer::Write, bytes.len()))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl Read for Stream {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                Ok(self.says(Transfer::Read, buf.len()))
+            }
+        }
+        let proxy = crate::proxy::Proxy::parse("http://p").unwrap();
+        let target = crate::target::Target::parse("https://o.x/").unwrap();
+        for transfer in [Transfer::Write, Transfer::Read] {
+            let mut handshake = Handshake::new(&proxy, &target).unwrap();
+            let ended = drive(&mut Stream(transfer), &mut handshake);
+            let Err(Error::Io(error)) = ended else {
+                panic!("{ended:?}")
+            };
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            let count = error.get_ref().unwrap();
+            let count = count.downcast_ref::<straumr_base::BadCount>().unwrap();
+            assert_eq!(
+                (count.transfer, count.reported),
+                (transfer, count.offered + 1)
+            );
+            assert!(matches!(handshake.step().unwrap(), Step::Failed));
+        }
+    }
+
+    #[test]
+    fn other_errors_and_write_timeouts_still_end_the_handshake() {
+        for error in [
+            io::ErrorKind::Other.into(),
+            io::Error::other(straumr_host::stream::deferred()),
+            io::ErrorKind::TimedOut.into(),
+        ] {
+            let mut error = Some(error);
+            assert!(matches!(
+                Plain((), None).send::<()>(|_| Err(error.take().unwrap())),
+                Poll::Ready(Err(Error::Io(_)))
+            ));
+        }
+    }
+
+    #[test]
+    fn a_read_says_why_it_has_stopped() {
+        let stops = |error: io::Error| {
+            let mut error = Some(error);
+            let mut plain = Plain((), None);
+            assert!(plain.receive(|_| Err(error.take().unwrap())).is_pending());
+            plain.1.unwrap()
+        };
+        for kind in [io::ErrorKind::WouldBlock, io::ErrorKind::TimedOut] {
+            assert!(matches!(stops(kind.into()), Suspended::Input(e) if e.kind() == kind));
+        }
+        assert!(matches!(
+            stops(straumr_host::stream::recalled()),
+            Suspended::Recalled(_)
+        ));
+    }
+
+    /// The system says so once, and then only that the input has ended.
+    #[cfg(unix)]
+    #[test]
+    fn a_read_of_a_dead_connection_is_no_timeout() {
+        struct Dead(i32);
+        impl Write for Dead {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl Read for Dead {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::from_raw_os_error(self.0))
+            }
+        }
+        let code = if cfg!(target_os = "linux") { 110 } else { 60 };
+        let proxy = crate::proxy::Proxy::parse("http://p").unwrap();
+        let target = crate::target::Target::parse("https://o.x/").unwrap();
+        let mut handshake = Handshake::new(&proxy, &target).unwrap();
+        let ended = drive(&mut Dead(code), &mut handshake);
         let Err(Error::Io(error)) = ended else {
             panic!("{ended:?}")
         };
-        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-        let count = error.get_ref().unwrap();
-        let count = count.downcast_ref::<straumr_base::BadCount>().unwrap();
-        assert_eq!(
-            (count.transfer, count.reported),
-            (transfer, count.offered + 1)
-        );
-        assert!(matches!(handshake.step(), Step::Failed));
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(error.raw_os_error(), Some(code));
+        assert!(matches!(handshake.step().unwrap(), Step::Failed));
     }
-}
-
-#[test]
-fn other_errors_and_write_timeouts_still_end_the_handshake() {
-    for error in [
-        io::ErrorKind::Other.into(),
-        io::Error::other(straumr_host::stream::deferred()),
-        io::ErrorKind::TimedOut.into(),
-    ] {
-        let mut error = Some(error);
-        assert!(matches!(
-            Plain((), None).send::<()>(|_| Err(error.take().unwrap())),
-            Poll::Ready(Err(Error::Io(_)))
-        ));
-    }
-}
-
-#[test]
-fn a_read_says_why_it_has_stopped() {
-    let stops = |error: io::Error| {
-        let mut error = Some(error);
-        let mut plain = Plain((), None);
-        assert!(plain.receive(|_| Err(error.take().unwrap())).is_pending());
-        plain.1.unwrap()
-    };
-    for kind in [io::ErrorKind::WouldBlock, io::ErrorKind::TimedOut] {
-        assert!(matches!(stops(kind.into()), Suspended::Input(e) if e.kind() == kind));
-    }
-    assert!(matches!(
-        stops(straumr_host::stream::recalled()),
-        Suspended::Recalled(_)
-    ));
-}
-
-/// The system says so once, and then only that the input has ended.
-#[cfg(unix)]
-#[test]
-fn a_read_of_a_dead_connection_is_no_timeout() {
-    struct Dead(i32);
-    impl Write for Dead {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-    impl Read for Dead {
-        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
-            Err(io::Error::from_raw_os_error(self.0))
-        }
-    }
-    let code = if cfg!(target_os = "linux") { 110 } else { 60 };
-    let proxy = crate::proxy::Proxy::parse("http://p").unwrap();
-    let target = crate::target::Target::parse("https://o.x/").unwrap();
-    let mut handshake = Handshake::new(&proxy, &target).unwrap();
-    let ended = drive(&mut Dead(code), &mut handshake);
-    let Err(Error::Io(error)) = ended else {
-        panic!("{ended:?}")
-    };
-    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-    assert_eq!(error.raw_os_error(), Some(code));
-    assert!(matches!(handshake.step(), Step::Failed));
 }

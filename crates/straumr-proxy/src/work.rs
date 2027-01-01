@@ -196,7 +196,7 @@ impl Allowance {
                 return Poll::Pending;
             }
             let timer = alarm.get_or_insert_with(|| {
-                Cutoff::after(Arc::clone(&self.clock), Duration::from_secs(120)).alarm()
+                Cutoff::after(Arc::clone(&self.clock), crate::tuning::ADMISSION_WAIT).alarm()
             });
             timer.poll(cx).map(|_| Err(NotRun::NoPlace))
         })
@@ -1319,7 +1319,7 @@ mod tests {
         let time = Allowance::new(clock.handle(), Timeout::Off);
         let mut waiting = Box::pin(time.admit(&Runner::Caller, std::future::pending::<()>()));
         assert!(block_on(poll_once(&mut waiting)).is_none());
-        clock.advance(Duration::from_secs(120));
+        clock.advance(crate::tuning::ADMISSION_WAIT);
         assert!(matches!(block_on(waiting), Err(NotRun::NoPlace)));
         assert_eq!(time.available(), Budget::Whole);
     }
@@ -1372,19 +1372,21 @@ mod tests {
         // The worker's duration is known even when the join cannot be dated.
         assert_eq!(foreign.left, Remaining::For(seconds(6)));
     }
-}
 
-#[test]
-fn unpolled_callers_hold_their_ticket_until_drop() {
-    let owner = Callers::default();
-    let mut held: Vec<_> = (0..256).map(|_| owner.enter().unwrap()).collect();
-    assert!(matches!(
-        owner.enter(),
-        Err(crate::error::LookupError::LookupCapacity)
-    ));
-    drop(held.pop());
-    let _last = owner.enter().unwrap();
-    assert!(owner.enter().is_err());
+    #[test]
+    fn unpolled_callers_hold_their_ticket_until_drop() {
+        let owner = Callers::default();
+        let mut held: Vec<_> = (0..crate::tuning::RESOLVER_CALLERS)
+            .map(|_| owner.enter().unwrap())
+            .collect();
+        assert!(matches!(
+            owner.enter(),
+            Err(crate::error::LookupError::LookupCapacity)
+        ));
+        drop(held.pop());
+        let _last = owner.enter().unwrap();
+        assert!(owner.enter().is_err());
+    }
 }
 
 #[cfg(any(unix, windows, feature = "pac"))]

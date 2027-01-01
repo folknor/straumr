@@ -52,7 +52,10 @@ impl<'a> Issuer<'a> {
             .check(&time)
             .map_err(|_| IssueError::Validity)
     }
-    pub(super) fn ca(&self, bit: KeyUsageBit) -> Result<Option<u32>, IssueError> {
+    pub(super) fn ca(
+        &self,
+        bit: KeyUsageBit,
+    ) -> Result<Option<crate::x509::CertificateCount>, IssueError> {
         let CaStatus::Ca { path_len } = self.certificate.ca_status() else {
             return Err(IssueError::NotCa);
         };

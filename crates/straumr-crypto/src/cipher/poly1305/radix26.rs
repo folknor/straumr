@@ -1,3 +1,6 @@
+//! Radix-2²⁶ polynomial state: `r` and `h` in five
+//! 26-bit limbs, partial products as `u64`, for targets without a fast
+//! 64×64→128 multiply.
 // The limb layout and carry chain follow poly1305-donna via purecrypto (see NOTICE).
 use straumr_base::wipe::Zeroize;
 

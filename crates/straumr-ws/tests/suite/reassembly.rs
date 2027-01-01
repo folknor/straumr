@@ -75,10 +75,10 @@ fn test_budget_maximum_length_header_fails_before_payload() {
 /// A masked binary frame header announcing `len` bytes, with no payload.
 fn header_only(opcode: Opcode, fin: bool, len: u64) -> Vec<u8> {
     let mut out = Vec::new();
-    FrameHeader::new(opcode, fin, len)
+    FrameHeader::try_new(opcode, fin.into(), len)
+        .unwrap()
         .with_mask([1, 2, 3, 4])
-        .encode(&mut out)
-        .unwrap();
+        .encode(&mut out);
     out
 }
 

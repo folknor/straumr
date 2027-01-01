@@ -1,7 +1,8 @@
 //! What an application can set, for every driver.
 use crate::{BodyLimit, Clocks, HeadErrors, Limits, NonZeroDuration, Timeout, tuning};
 use std::time::Duration;
-use straumr_host::socket::{Keepalive, OptionName, UserTimeout, set_option};
+use straumr_host::failure::OptionName;
+use straumr_host::socket::{Keepalive, UserTimeout, set_option};
 
 /// Connection budgets shared by all transports. A zero linger time
 /// disables discarding, while finishing writes retains its write budget.
@@ -58,6 +59,13 @@ impl Default for TransportConfig {
     }
 }
 
+/// Handling of an Expect field the server does not understand.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UnknownExpectations {
+    Refuse,
+    Route,
+}
+
 /// HTTP policy. The default serves a single bounded request.
 #[derive(Clone, Copy, Debug)]
 pub struct ExchangeConfig {
@@ -67,8 +75,8 @@ pub struct ExchangeConfig {
     pub head_errors: HeadErrors,
     pub head_timeouts: HeadTimeouts,
     pub keep_alive: bool,
-    /// Let the handler see unknown expectations instead of sending 417.
-    pub route_unknown_expectations: bool,
+    /// Refuse with 417 or let the handler see unknown expectations.
+    pub unknown_expectations: crate::UnknownExpectations,
 }
 impl Default for ExchangeConfig {
     fn default() -> Self {
@@ -77,7 +85,7 @@ impl Default for ExchangeConfig {
             head_errors: HeadErrors::Detailed,
             head_timeouts: HeadTimeouts::default(),
             keep_alive: false,
-            route_unknown_expectations: false,
+            unknown_expectations: crate::UnknownExpectations::Refuse,
         }
     }
 }
@@ -137,10 +145,6 @@ pub struct Admission {
     /// failed before it was accepted pauses nothing, and a listener that is broken itself
     /// is retired.
     pub accept_retry: NonZeroDuration,
-    /// Server-wide pause when polling blocking listeners fails.
-    pub listener_poll_retry: NonZeroDuration,
-    /// Server-wide pause after failing to reserve a blocking worker.
-    pub worker_retry: NonZeroDuration,
     /// Time for admitted exchanges to finish after the listener stops.
     pub drain_timeout: Timeout,
 }
@@ -153,8 +157,6 @@ impl Default for Admission {
             handshake_timeout: Timeout::After(tuning::DEFAULT_HANDSHAKE_TIMEOUT),
             head_grace: Timeout::After(tuning::DEFAULT_HEAD_GRACE),
             accept_retry: NonZeroDuration::new(tuning::DEFAULT_ACCEPT_RETRY).unwrap(),
-            listener_poll_retry: const { NonZeroDuration::new(tuning::DEFAULT_ACCEPT_RETRY).unwrap() },
-            worker_retry: const { NonZeroDuration::new(tuning::DEFAULT_ACCEPT_RETRY).unwrap() },
             drain_timeout: Timeout::After(tuning::DEFAULT_DRAIN_TIMEOUT),
         }
     }

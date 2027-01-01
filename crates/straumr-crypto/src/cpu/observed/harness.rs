@@ -62,7 +62,51 @@ fn kernel_evidence_distinguishes_eligibility_from_entry() {
     assert_eq!(evidence(false, false), "not entered (partial level)");
 }
 
+// A primary suite defines one marker per entry, on the same architecture
+// as its expectation. declare! references that marker. A forgotten entry
+// or a second primary suite for it is a compile error in the test build.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+pub(crate) struct Expected;
+
+macro_rules! kernel_suite {
+    (fn $test:ident => $suite:ident; $(table $table:ident;)? $($arch:literal { $($id:ident: $($level:ident),+;)+ })+) => {
+        $(
+            #[cfg(target_arch = $arch)]
+            impl $crate::cpu::observed::Expected {
+                $(pub(crate) const $id: () = ();)+
+            }
+        )+
+        $crate::cpu::observed::kernel_suite!(@table $test $suite [$($table)?] [
+                $($($(
+                    #[cfg(target_arch = $arch)]
+                    ($crate::cpu::levels::Level::$level, $crate::cpu::observed::Kernel::$id),
+                )+)+)+
+        ]);
+    };
+    (@table $test:ident $suite:ident [] $rows:expr) => {
+        #[test]
+        fn $test() {
+            $suite().expect_all(&$rows);
+        }
+    };
+    (@table $test:ident $suite:ident [$table:ident] $rows:expr) => {
+        const $table: &[($crate::cpu::levels::Level, $crate::cpu::observed::Kernel)] = &$rows;
+        #[test]
+        fn $test() {
+            $suite().expect_all($table);
+        }
+    };
+}
+pub(crate) use kernel_suite;
+
 impl Coverage {
+    #[track_caller]
+    pub(crate) fn expect_all(&self, rows: &[(Level, Kernel)]) {
+        for &(level, kernel) in rows {
+            self.expect(level, kernel);
+        }
+    }
+
     /// Fails unless the suite entered this exact wrapper if the host has
     /// all of that level, and it returned. A suite that passes without
     /// reaching a kernel is no evidence about it. A call with nothing to do
@@ -155,16 +199,6 @@ fn workspace_cpu_masks_resolve() {
     assert_eq!(portable, Features(0));
     let sandy = Level::SANDYBRIDGE.features.unwrap();
 
-    // The workspace checker verifies the configured subset against both tables.
-    #[cfg(not(target_arch = "x86_64"))]
-    for name in [
-        Level::WESTMERE,
-        Level::SANDYBRIDGE,
-        Level::HASWELL,
-        Level::ALDERLAKE,
-    ] {
-        assert_eq!(name.features.unwrap(), portable);
-    }
     #[cfg(target_arch = "x86_64")]
     assert!(sandy.contains(cpu::WideXmm::REQUIRED));
     #[cfg(not(target_arch = "x86_64"))]

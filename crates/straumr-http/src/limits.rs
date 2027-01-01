@@ -17,10 +17,6 @@ pub(crate) const EMPTY_CHUNKS: usize = 32;
 pub(crate) const DECODE_TURNS: u8 = 16;
 pub(crate) const ZSTD_WINDOW_LOG: u8 = 24;
 
-pub(crate) fn refill(pipe: usize) -> usize {
-    (pipe / 2).min(READ_BLOCK)
-}
-
 /// Socket read buffer and maximum HTTP/1 refill threshold.
 pub(crate) const READ_BLOCK: usize = 16 * 1024;
 /// Scratch space per upload.
@@ -38,10 +34,6 @@ pub(crate) const CHUNK: usize = 16 * 1024;
 #[cfg(feature = "blocking")]
 pub(crate) const BLOCKING_READER_BUFFER: usize = 32 * 1024;
 pub(crate) const DECODE_BUFFER: usize = 8 * 1024;
-/// How long an idle connection beyond [`IdlePool::max_per_host`](crate::IdlePool::max_per_host)
-/// is there for the next burst of requests. Without this each burst dials for all but those few,
-/// however close it comes behind the last.
-pub(crate) const EXCESS_TIME: std::time::Duration = std::time::Duration::from_secs(1);
 pub(crate) const DEFAULT_REPRESENTATION_LIMIT: u64 = 2 << 30;
 /// Bound the number of origin records retained by a client.
 pub(crate) const MAX_ORIGINS: usize = 256;
@@ -237,15 +229,16 @@ impl ClientLimits {
     /// Default: 64 KiB.
     pub fn response_head_bytes(&mut self, value: ResponseHeadBytes) -> Result<(), InvalidSetting> {
         let invalid = InvalidSetting::ResponseHeadBytes;
+        let budget = straumr_http_core::ByteCount(value.0);
         self.h1 = self
             .h1
-            .try_with_max_header_bytes(value.0)
+            .try_with_max_header_bytes(budget)
             .map_err(invalid)?
-            .try_with_max_trailer_bytes(value.0)
+            .try_with_max_trailer_bytes(budget)
             .map_err(invalid)?
-            .try_with_max_chunk_extension_bytes(value.0)
+            .try_with_max_chunk_extension_bytes(budget)
             .map_err(invalid)?
-            .try_with_max_interim_bytes(value.0)
+            .try_with_max_interim_bytes(budget)
             .map_err(invalid)?;
         Ok(())
     }
@@ -254,18 +247,21 @@ impl ClientLimits {
     /// Default: 100.
     pub fn response_fields(&mut self, value: ResponseFields) -> Result<(), InvalidSetting> {
         let invalid = InvalidSetting::ResponseFields;
+        let budget = straumr_http_core::FieldCount(value.0);
         self.h1 = self
             .h1
-            .try_with_max_headers(value.0)
+            .try_with_max_headers(budget)
             .map_err(invalid)?
-            .try_with_max_trailer_fields(value.0)
+            .try_with_max_trailer_fields(budget)
             .map_err(invalid)?;
         Ok(())
     }
     /// Maximum informational responses per request on HTTP/1.1 and HTTP/2.
     /// Default: 16.
     pub fn interim(&mut self, count: InterimCount) {
-        self.h1 = self.h1.with_max_interim(count.0);
+        self.h1 = self
+            .h1
+            .with_max_interim(straumr_http_core::InterimCount(count.0));
         #[cfg(feature = "h2")]
         {
             self.h2 = self.h2.max_interim(count.0);
@@ -335,10 +331,12 @@ impl Default for ClientLimits {
             .unwrap();
         limits
             .response_fields(ResponseFields(
-                straumr_http_core::Limits::new().max_headers(),
+                straumr_http_core::Limits::new().max_headers().0,
             ))
             .unwrap();
-        limits.interim(InterimCount(straumr_http_core::Limits::new().max_interim()));
+        limits.interim(InterimCount(
+            straumr_http_core::Limits::new().max_interim().0,
+        ));
         #[cfg(feature = "h2")]
         {
             limits
@@ -362,13 +360,13 @@ impl Default for ClientLimits {
 
 impl ClientLimits {
     pub fn get_response_head_bytes(&self) -> ResponseHeadBytes {
-        ResponseHeadBytes(self.h1.max_header_bytes())
+        ResponseHeadBytes(self.h1.max_header_bytes().0)
     }
     pub fn get_response_fields(&self) -> ResponseFields {
-        ResponseFields(self.h1.max_headers())
+        ResponseFields(self.h1.max_headers().0)
     }
     pub fn get_interim(&self) -> InterimCount {
-        InterimCount(self.h1.max_interim())
+        InterimCount(self.h1.max_interim().0)
     }
     #[cfg(feature = "h2")]
     pub fn get_h2_response_header_list_size(&self) -> H2ResponseHeaderListSize {
@@ -409,17 +407,5 @@ mod tests {
             assert_eq!(limits.http2(), http2);
         }
         assert_eq!(limits.http1(), before);
-    }
-
-    #[test]
-    fn settings_refill() {
-        for (pipe, expected) in [
-            (1, 0),
-            (7, 3),
-            (2 * READ_BLOCK - 1, READ_BLOCK - 1),
-            (2 * READ_BLOCK + 2, READ_BLOCK),
-        ] {
-            assert_eq!(refill(pipe), expected);
-        }
     }
 }

@@ -488,7 +488,6 @@ impl Running {
                 ExchangeConfig::streaming()
             },
             admission: plan.admission(),
-            cancel_on_disconnect: watched,
             ..callback::Config::default()
         };
         config.exchange.head_timeouts = patient();
@@ -498,22 +497,29 @@ impl Running {
         let shared = Arc::clone(shared);
         let ordinary: Arc<[u8]> = (0..ORDINARY).map(pattern).collect();
         let serve = move || {
-            server.serve_with_context(move |head, ctx| {
-                shared.request(ctx.id());
-                let waits = head.path() == "/wait";
-                let (shared, ordinary) = (Arc::clone(&shared), Arc::clone(&ordinary));
-                Decision::ReadBody(move |_: Result<_, _>, ctx: &callback::Context<'_>| {
-                    if !waits {
-                        return Ok(Response::new(FinalStatus::OK).body(ordinary.to_vec()));
-                    }
-                    let (reply, replied) = callback::reply_channel();
-                    lock(&shared.replies).push(reply);
-                    let mut inside = Inside::enter(&shared);
-                    let waited = ctx.wait(&replied, ctx.now() + DAY)?;
-                    inside.good = matches!(waited, Wait::Ready(()));
-                    Ok(done())
-                })
-            })
+            server.serve_with_context(
+                if watched {
+                    straumr_server::blocking::Monitoring::Disconnect(Default::default())
+                } else {
+                    straumr_server::blocking::Monitoring::Off
+                },
+                move |head, ctx| {
+                    shared.request(ctx.id());
+                    let waits = head.path() == "/wait";
+                    let (shared, ordinary) = (Arc::clone(&shared), Arc::clone(&ordinary));
+                    Decision::ReadBody(move |_: Result<_, _>, ctx: &callback::Context<'_>| {
+                        if !waits {
+                            return Ok(Response::new(FinalStatus::OK).body(ordinary.to_vec()));
+                        }
+                        let (reply, replied) = callback::reply_channel();
+                        lock(&shared.replies).push(reply);
+                        let mut inside = Inside::enter(&shared);
+                        let waited = ctx.wait(&replied, ctx.now() + DAY)?;
+                        inside.good = matches!(waited, Wait::Ready(()));
+                        Ok(done())
+                    })
+                },
+            )
         };
         let thread = thread().spawn(move || serve().map(drop))?;
         Ok((Box::new(move || handle.shutdown()), thread))

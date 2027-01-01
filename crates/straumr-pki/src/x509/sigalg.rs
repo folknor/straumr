@@ -54,7 +54,7 @@ impl<'a> SignatureAlgorithmIdentifier<'a> {
     /// An OID that needs no parameters.
     pub fn from_oid(oid: Oid<'a>) -> Result<Self, Error> {
         if oid == algorithm_oid::ID_RSASSA_PSS {
-            return Err(Error::UnsupportedAlgorithm);
+            return Err(Error::UnsupportedPssParameters);
         }
         Ok(Self(
             SignatureAlgorithm::from_oid(oid).map_or(Identifier::Unknown(oid), Identifier::Known),
@@ -109,7 +109,7 @@ impl<'a> SignatureAlgorithmIdentifier<'a> {
 fn in_signature(error: PssParamsError) -> Error {
     match error {
         PssParamsError::Der(cause) => Error::Der(cause),
-        PssParamsError::UnsupportedAlgorithm => Error::UnsupportedAlgorithm,
+        PssParamsError::UnsupportedAlgorithm => Error::UnsupportedPssParameters,
         PssParamsError::Rule(rule) => PssField::Signature.breaks(rule),
     }
 }
@@ -202,11 +202,11 @@ mod tests {
         // defaults: unsupported, not silently SHA-256.
         assert_eq!(
             SignatureAlgorithmIdentifier::from_der(&pss_algid(&[])).err(),
-            Some(Error::UnsupportedAlgorithm)
+            Some(Error::UnsupportedPssParameters)
         );
         assert_eq!(
             SignatureAlgorithmIdentifier::from_der(&pss_algid(&encode_sequence(&[]))).err(),
-            Some(Error::UnsupportedAlgorithm)
+            Some(Error::UnsupportedPssParameters)
         );
         // Trailing junk after the parameters is rejected.
         let mut junk = pss_params(algorithm_oid::ID_SHA256, algorithm_oid::ID_SHA256, 32);
@@ -241,7 +241,7 @@ mod tests {
                 .map(|alg| *alg.pss_params().unwrap())
         };
         assert_eq!(in_key(&[]), Ok(PssRestriction::Unrestricted));
-        assert_eq!(in_signature(&[]), Err(Error::UnsupportedAlgorithm));
+        assert_eq!(in_signature(&[]), Err(Error::UnsupportedPssParameters));
 
         let good = pss_params(algorithm_oid::ID_SHA256, algorithm_oid::ID_SHA384, 32);
         let hash = encode_sequence(&encode_oid(algorithm_oid::ID_SHA256));
@@ -268,18 +268,26 @@ mod tests {
             ];
             encode_sequence(&fields.concat())
         };
-        let read = |mgf1_hash| Ok(PssParams::new(HashId::Sha256, mgf1_hash, 32));
+        let read = |mgf1_hash| {
+            Ok(PssParams::new(
+                straumr_crypto::rsa::PssDigests {
+                    message: HashId::Sha256,
+                    mask: mgf1_hash,
+                },
+                32,
+            ))
+        };
         for (params, expected) in [
             // The default of the trailer field is written out here, and may be.
             (good.clone(), read(HashId::Sha384)),
-            (encode_sequence(&[]), Err(Error::UnsupportedAlgorithm)),
+            (encode_sequence(&[]), Err(Error::UnsupportedPssParameters)),
             // Another digest can have parameters of its own, over the message as in the mask.
-            (foreign_digest(true), Err(Error::UnsupportedAlgorithm)),
-            (foreign_digest(false), Err(Error::UnsupportedAlgorithm)),
+            (foreign_digest(true), Err(Error::UnsupportedPssParameters)),
+            (foreign_digest(false), Err(Error::UnsupportedPssParameters)),
             (null.clone(), Err(wrong_tag(tag::NULL))),
             (
                 encode_sequence(&[encode_context::<0>(&hash), salt].concat()),
-                Err(Error::UnsupportedAlgorithm),
+                Err(Error::UnsupportedPssParameters),
             ),
             (
                 pss_params(algorithm_oid::ID_SHA256, algorithm_oid::ID_SHA256, 20),

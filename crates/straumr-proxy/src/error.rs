@@ -62,9 +62,12 @@ impl PacFailureCause {
 #[cfg(feature = "pac")]
 fn of_request(error: &straumr_http::Error) -> Says {
     use straumr_dial::{ConnectReason, DialKind, TlsSetupError};
+    use straumr_http::LocalKind;
     use straumr_http::{ErrorKind as Kind, Party};
-    use straumr_tls::{VerifierLimit, model::TlsWorkerFailure, tls::Error as Tls};
     match error.kind() {
+        Kind::Local(LocalKind::TlsWorker(straumr_tls::TlsWorkerFault::Capacity)) => {
+            return Says::Full;
+        }
         Kind::Local(_) => return Says::Host,
         Kind::PoolFull(_) => return Says::Full,
         _ => {}
@@ -81,19 +84,6 @@ fn of_request(error: &straumr_http::Error) -> Says {
     }
     if error.ran_out() {
         return Says::Time;
-    }
-    // The handshake has threads of its own, and the kind names the server all the same.
-    // Asked after the time: what came of it then is only the evidence beside a timeout.
-    match error.tls() {
-        Some((_, Tls::Worker(TlsWorkerFailure::SignerWaits))) => return Says::Full,
-        Some((_, Tls::Worker(_))) => return Says::Host,
-        Some((_, Tls::VerifierUnavailable(why))) => {
-            let cause = std::error::Error::source(why);
-            if matches!(cause, Some(cause) if cause.is::<VerifierLimit>()) {
-                return Says::Full;
-            }
-        }
-        _ => {}
     }
     // A TLS policy that cannot be used. The server of the script has no part in that.
     if error.kind().party() == Party::Host {
@@ -180,8 +170,6 @@ reasons! {
         ConflictingLogin => "credentials conflict with proxy authorization",
         DuplicateProxyAuthorization => "duplicate proxy authorization",
         LoginHeaders => "header fields in a default proxy login",
-        /// An entry of a [`LoginPolicy`](crate::LoginPolicy) is no host.
-        LoginHost => "host in a login policy",
     }
 }
 
@@ -698,13 +686,10 @@ pub enum RouteError {
     /// setting that cannot be used, so the dial it was for is not made and
     /// no route behind this one is tried.
     ProxyTlsSetup(std::sync::Arc<straumr_dial::TlsSetupError>),
-    /// TLS to an `https://` proxy failed, for the reason in `fault`: in the
-    /// handshake, or while the tunnel was asked for. Only a
-    /// [`ProxyTlsFault::Transport`] failure can fall through to the next route.
-    ProxyTls {
-        source: io::Error,
-        fault: ProxyTlsFault,
-    },
+    /// TLS to an `https://` proxy failed while opening or asking for a tunnel.
+    /// [`straumr_dial::TlsFault::of`] gives the reason. Only a transport
+    /// failure can fall through to the next route.
+    ProxyTls(io::Error),
     Handshake(HandshakeError),
 }
 impl fmt::Debug for RouteError {
@@ -731,10 +716,10 @@ impl fmt::Debug for RouteError {
                 .field("limit", limit)
                 .finish(),
             Self::ProxyTlsSetup(e) => one(f, "ProxyTlsSetup", e),
-            Self::ProxyTls { source, fault } => f
+            Self::ProxyTls(source) => f
                 .debug_struct("ProxyTls")
                 .field("source", &straumr_base::Shown::new(source))
-                .field("fault", fault)
+                .field("fault", &straumr_dial::TlsFault::of(source))
                 .finish(),
             Self::Handshake(error) => one(f, "Handshake", error),
         }
@@ -761,7 +746,7 @@ impl fmt::Display for RouteError {
             }
             Self::Timeout { step, .. } => write!(f, "the time ran out {step}"),
             Self::ProxyTlsSetup(_) => f.write_str("the TLS settings for the proxy cannot be used"),
-            Self::ProxyTls { .. } => f.write_str("TLS to the proxy failed"),
+            Self::ProxyTls(_) => f.write_str("TLS to the proxy failed"),
             Self::Handshake(_) => f.write_str("proxy handshake failed"),
         }
     }
@@ -775,13 +760,21 @@ where
         match self {
             Self::Dial { source, .. } => Some(source.error()),
             Self::ProxyTlsSetup(e) => Some(e.as_ref()),
-            Self::BlockingSetup(e) | Self::ProxyTls { source: e, .. } => Some(e),
+            Self::BlockingSetup(e) | Self::ProxyTls(e) => Some(e),
             Self::Timeout { .. } | Self::BlockingStream => None,
             Self::Handshake(error) => Some(error),
         }
     }
 }
 impl straumr_base::QuotesNobody for RouteError {}
+
+fn tls_io_kind(source: &io::Error) -> io::ErrorKind {
+    match straumr_dial::TlsFault::of(source) {
+        straumr_dial::TlsFault::Worker(why) => why.io_kind(),
+        _ => io::ErrorKind::Other,
+    }
+}
+
 impl RouteError {
     pub(crate) fn io_kind(&self) -> io::ErrorKind {
         match self {
@@ -790,7 +783,7 @@ impl RouteError {
             Self::BlockingStream => io::ErrorKind::Unsupported,
             Self::Timeout { .. } => io::ErrorKind::TimedOut,
             Self::ProxyTlsSetup(_) => io::ErrorKind::InvalidInput,
-            Self::ProxyTls { .. } => io::ErrorKind::Other,
+            Self::ProxyTls(source) => tls_io_kind(source),
             Self::Handshake(error) => error.io_kind(),
         }
     }

@@ -827,7 +827,7 @@ impl Engine {
                     let task = std::pin::pin!(async {
                         let stop = life.token();
                         let setup = stream.setup(tcp, cfg.transport.write_timeout, hides::<S>());
-                        let beside = setup.map_err(Failed::wire)?;
+                        let beside = setup.map_err(Failed::socket_setup)?;
                         life.phase(Phase::Handshake);
                         // The hook goes no further once it is not wanted any more.
                         let opened = tokio::select! {
@@ -920,7 +920,7 @@ impl Engine {
             }
         };
         drop(alarm);
-        if over.survivors > 0 {
+        if over.survivors() > 0 {
             tasks.running.abort_all();
         }
         while tasks.join_next().await {}
@@ -1114,11 +1114,12 @@ async fn a_locked_path_does_not_delay_the_stop() {
     let server = Server::new(App::default()).with_events(tx);
     let mut serving = Box::pin(local.serve(server, async {}));
     assert!(poll_once(serving.as_mut()).await.is_none());
-    assert!(
-        events
-            .try_iter()
-            .any(|event| matches!(event, ListenerEvent::Stopping { forced: false }))
-    );
+    assert!(events.try_iter().any(|event| matches!(
+        event,
+        ListenerEvent::Stopping {
+            kind: crate::StopKind::Graceful
+        }
+    )));
     assert!(path.exists());
     drop(lock);
     serving.await.unwrap();

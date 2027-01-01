@@ -242,16 +242,16 @@ pub struct PemCrls {
     pub accepted: usize,
     /// Distinct new CRLs.
     pub loaded: usize,
-    /// Zero-based block positions in the whole input and their errors.
-    pub skipped: Vec<(PemBlockIndex, CrlError)>,
+    /// Zero-based positions among CRL candidates, including all damaged boundaries.
+    pub skipped: Vec<crate::SkippedPem<CrlError>>,
 }
 
 /// A bundle without an admissible CRL leaves the store unchanged.
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct PemCrlsError {
-    /// Rejected blocks in input order. Empty when there was no CRL block.
-    pub skipped: Vec<(PemBlockIndex, CrlError)>,
+    /// Rejected blocks in input order. Empty when there was no candidate.
+    pub skipped: Vec<crate::SkippedPem<CrlError>>,
 }
 impl core::fmt::Display for PemCrlsError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -268,7 +268,7 @@ where
 {
     straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
-        Some(&self.skipped.first()?.1)
+        Some(&self.skipped.first()?.reason)
     }
 }
 impl straumr_base::QuotesNobody for PemCrlsError {}
@@ -358,7 +358,7 @@ impl CrlStore {
             let refused = |cause| CrlRefreshError::List { index, cause };
             let crl = CertificateRevocationList::from_der_with_budget(der, limits.budget)
                 .map_err(refused)?;
-            next.insert(crl).map_err(refused)?;
+            next.add(crl).map_err(refused)?;
         }
         if !approve(self, &next) {
             return Err(CrlRefreshError::Coverage);
@@ -392,10 +392,6 @@ impl CrlStore {
     /// A list without a `nextUpdate` only revokes. By itself it makes every
     /// other certificate of its issuer fail, so add a dated one as well.
     pub fn add(&mut self, crl: CertificateRevocationList) -> Result<(), CrlError> {
-        self.insert(crl)
-    }
-
-    fn insert(&mut self, crl: CertificateRevocationList) -> Result<(), CrlError> {
         let stored = IndexedList::inspect(crl).admitted()?;
         if !self.has(&stored.issuer, stored.crl.to_der()) {
             self.push(stored);
@@ -427,6 +423,7 @@ impl CrlStore {
         *self = retained;
     }
 
+    /// Unlike trust anchors, lists have no local constraints to merge on a duplicate.
     /// Whether the same DER is there. This goes through the lists of the issuer, and there is no
     /// index by a digest on purpose. A digest reads all of every list that is added, and a
     /// comparison mostly ends at the length or at the first bytes that differ. An index
@@ -475,17 +472,14 @@ impl CrlStore {
         pem: &str,
         budget: ParseBudget,
     ) -> Result<PemCrls, PemCrlsError> {
-        use straumr_crypto::der::{self, PemLabel, pem_blocks};
+        use straumr_crypto::der::{self, PemLabel};
         let before = self.len();
         let mut report = PemCrls {
             accepted: 0,
             loaded: 0,
             skipped: Vec::new(),
         };
-        for (index, block) in pem_blocks(pem).enumerate() {
-            if block.label().is_some() && block.known() != Some(PemLabel::X509Crl) {
-                continue;
-            }
+        for (index, block) in crate::x509::bundle::Candidates::crls(pem) {
             let invalid = |cause| CrlError::from(der::Error::from(cause));
             let added = block.decoded_len().map_err(invalid).and_then(|len| {
                 budget.der(len)?;
@@ -494,7 +488,10 @@ impl CrlStore {
             });
             match added {
                 Ok(()) => report.accepted += 1,
-                Err(error) => report.skipped.push((PemBlockIndex(index), error)),
+                Err(error) => report.skipped.push(crate::SkippedPem {
+                    index,
+                    reason: error,
+                }),
             }
         }
         report.loaded = self.len() - before;
@@ -517,10 +514,6 @@ impl CrlStore {
         self.entries.crls.is_empty()
     }
 }
-
-/// Position among all PEM blocks, counting from zero.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PemBlockIndex(pub usize);
 
 #[cfg(test)]
 mod tests {
@@ -598,7 +591,21 @@ mod tests {
             .add_all_pem(&alloc::format!("{other}{pem}\n{bad}{pem}"))
             .unwrap();
         assert_eq!((report.accepted, report.loaded), (2, 1));
-        assert!(matches!(report.skipped.as_slice(), [(PemBlockIndex(2), _)]));
+        assert!(matches!(
+            report.skipped.as_slice(),
+            [crate::SkippedPem {
+                index: crate::PemIndex(1),
+                ..
+            }]
+        ));
+        let broken = "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END OTHER-----\n";
+        let mixed = bundle
+            .add_all_pem(&alloc::format!("{other}{broken}{pem}{bad}"))
+            .unwrap();
+        assert_eq!(
+            mixed.skipped.iter().map(|s| s.index.0).collect::<Vec<_>>(),
+            [0, 2]
+        );
         let error = bundle.add_all_pem(bad).unwrap_err();
         assert_eq!(error.skipped.len(), 1);
         assert!(core::error::Error::source(&error).unwrap().is::<CrlError>());
@@ -842,7 +849,13 @@ mod tests {
                 Err(refused.clone())
             );
             let error = store.add_all_pem_with_budget(&pem, budget).unwrap_err();
-            assert_eq!(error.skipped, [(crate::PemBlockIndex(0), refused)]);
+            assert_eq!(
+                error.skipped,
+                [crate::SkippedPem {
+                    index: crate::PemIndex(0),
+                    reason: refused
+                }]
+            );
             let limits = CrlLimits {
                 lists: 1,
                 bytes,

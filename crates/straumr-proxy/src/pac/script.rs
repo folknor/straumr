@@ -31,7 +31,7 @@ use crate::error::ScriptFailure;
 use crate::error::WorkerFailure;
 use crate::model::ProxyPacShortage as Shortage;
 use crate::telemetry::Event;
-use crate::tuning::{DateSources, Resolve, pac as limits};
+use crate::tuning::{DateSources, pac as limits};
 use names::Told;
 use straumr_base::time::Cutoff;
 use straumr_diagnostics::report;
@@ -73,21 +73,16 @@ impl Capacity {
 
 #[derive(Clone)]
 struct Runtime {
-    dates: Option<Arc<DateSources>>,
     clock: Arc<dyn straumr_base::time::Clock>,
     tuning: crate::tuning::PacScriptTuning,
-    /// The system's, but in tests. It has no time limit.
-    resolver: Arc<Resolve>,
     /// Also of the thread that a script gets after another one.
     capacity: &'static Capacity,
 }
 impl Default for Runtime {
     fn default() -> Self {
         Self {
-            dates: None,
             clock: Arc::new(straumr_host::SystemClock),
             tuning: crate::tuning::PacScriptTuning::default(),
-            resolver: Arc::new(names::system::lookup),
             capacity: Capacity::of_runtime(),
         }
     }
@@ -100,12 +95,6 @@ impl Runtime {
     ) -> Self {
         Self {
             clock,
-            dates: tuning.inputs.dates.clone(),
-            resolver: tuning
-                .inputs
-                .dns
-                .clone()
-                .unwrap_or_else(|| Arc::new(names::system::lookup)),
             tuning,
             capacity: Capacity::of_runtime(),
         }
@@ -136,8 +125,6 @@ impl boa_engine::context::HostHooks for ScriptClock {
 mod functions;
 mod program;
 mod worker;
-#[cfg(test)]
-use worker::State;
 use worker::Worker;
 
 /// A loaded script. Calls run one at a time.
@@ -182,28 +169,6 @@ impl PacScript {
             return Err(Error::Script(ScriptFailure::DiscoveryInputs));
         }
         Self::load_inline(text, timeout, Runtime::configured(clock, tuning))
-    }
-
-    /// Like [`Self::with_runtime`], with explicit sources for JavaScript
-    /// `Date` and the PAC date functions. Otherwise Boa uses system time
-    /// and the system zone, falling back to UTC for an unavailable offset.
-    ///
-    /// The worker calls `unix_millis` for milliseconds since the Unix epoch
-    /// and `offset_seconds` with Unix seconds for the offset east of UTC in
-    /// seconds. Boa also uses that hook on local civil timestamps, so local
-    /// constructors and setters can disagree with getters at DST transitions.
-    /// These sources apply at load and on restart. Deadlines still use `clock`.
-    pub fn with_date_sources(
-        text: &str,
-        timeout: straumr_base::time::Timeout,
-        clock: Arc<dyn straumr_base::time::Clock>,
-        tuning: crate::tuning::PacScriptTuning,
-        unix_millis: impl Fn() -> i64 + Send + Sync + 'static,
-        offset_seconds: impl Fn(i64) -> i32 + Send + Sync + 'static,
-    ) -> Result<Self> {
-        let mut tuning = tuning;
-        tuning.inputs = tuning.inputs.dates(unix_millis, offset_seconds);
-        Self::with_runtime(text, timeout, clock, tuning)
     }
 
     fn load_inline(
@@ -257,6 +222,10 @@ impl Shared {
             .await
             .map_err(|_| Error::LookupCapacity)?;
         let target = target.clone();
+        // The script can hang, and the caller can stop polling without dropping
+        // the future. A third party must return the turn and report quarantine
+        // even if no other question follows. Reporting on the script thread
+        // could also deadlock a logger that asks the same script.
         claim
             .run(time, move |worker, budget| worker.ask(&target, budget))
             .await
@@ -430,3 +399,9 @@ fn ask_once(text: &str) -> Result<String> {
     )?
     .find_proxy(&target)
 }
+
+#[cfg(test)]
+mod testing;
+
+#[cfg(test)]
+mod tests;

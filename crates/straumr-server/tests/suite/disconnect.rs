@@ -989,17 +989,12 @@ fn the_blocking_server_keeps_a_pipelined_upload() {
 fn an_end_that_was_read_is_not_read_again() {
     type Kept = Arc<Mutex<Option<(web::Body, oneshot::Sender<()>)>>>;
     struct Once(io::Cursor<Vec<u8>>, bool, Kept);
-    impl straumr_server::blocking::Stream for Once {
+    impl crate::script::Script for Once {
         #[expect(
             clippy::unwrap_in_result,
             reason = "A broken fixture must not look like a broken stream"
         )]
-        fn read_within(
-            &mut self,
-            buf: &mut [u8],
-            _: Duration,
-            _: straumr_base::time::Remaining,
-        ) -> io::Result<usize> {
+        fn receive(&mut self, buf: &mut [u8], _: Duration) -> io::Result<usize> {
             assert!(!self.1, "read past the end");
             let n = self.0.read(buf)?;
             self.1 = n == 0;
@@ -1010,18 +1005,8 @@ fn an_end_that_was_read_is_not_read_again() {
             }
             Ok(n)
         }
-        fn write_within(
-            &mut self,
-            data: &[u8],
-            _: straumr_base::time::Remaining,
-        ) -> io::Result<usize> {
+        fn send(&mut self, data: &[u8], _: straumr_base::time::Remaining) -> io::Result<usize> {
             Ok(data.len())
-        }
-        fn flush_within(&mut self, _: straumr_base::time::Remaining) -> io::Result<()> {
-            Ok(())
-        }
-        fn finish_writing(&mut self, _: straumr_base::time::Remaining) -> io::Result<()> {
-            Ok(())
         }
     }
     let (tx, mut dropped) = mpsc::unbounded_channel();
@@ -1043,7 +1028,7 @@ fn an_end_that_was_read_is_not_read_again() {
         }
     });
     let request = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 9\r\n\r\n".to_vec();
-    let stream = Once(io::Cursor::new(request), false, body);
+    let stream = crate::script::Wire(Once(io::Cursor::new(request), false, body));
     let mut config = config(OnDisconnect::EndReply);
     config.silence = straumr_base::time::Timeout::After(BEYOND);
     let (info, events) = (ContextInfo::default(), EventSink::default());

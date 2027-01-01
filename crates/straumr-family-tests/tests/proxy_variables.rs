@@ -5,7 +5,7 @@
 use std::{io::Write, net::TcpListener, thread};
 use straumr_pki::RootCertStore;
 use straumr_proxy::{Resolver, Route, SettingsSource, Target};
-use straumr_test_support::{Peer, child, patience, proxy_child, read_head};
+use straumr_test_support::{Peer, child, child_with_environment, patience, read_head};
 use straumr_tls::{
     TlsConnector,
     tls::{ClientConfig, ClientPolicy, Trust},
@@ -16,7 +16,11 @@ const GUIDE: &str = include_str!("../../../docs/proxy-discovery.md");
 const HEADER: &str = "| Variables | Target | `straumr-proxy` | `ureq` |";
 
 fn run_again(test: &str, case: &str, variables: &[(&str, &str)]) {
-    child::run(&mut proxy_child(test, case, variables), test, case);
+    child::run(
+        &mut child_with_environment(test, case, straumr_proxy::proxy_variables(), variables),
+        test,
+        case,
+    );
 }
 
 struct Row<'a> {
@@ -53,7 +57,7 @@ fn rows(guide: &str) -> Vec<Row<'_>> {
                     assert!(!pair.contains('`'));
                     let (name, value) = pair.split_once('=').unwrap();
                     let folded = name.to_ascii_uppercase();
-                    assert!(straumr_test_support::PROXY_VARIABLES.contains(&folded.as_str()));
+                    assert!(straumr_proxy::proxy_variables().any(|name| name == folded));
                     assert!(name == folded || name == name.to_ascii_lowercase());
                     assert!(seen.insert(if cfg!(windows) {
                         folded
@@ -229,4 +233,15 @@ fn ureq_still_takes_http_proxy_under_cgi() {
         "HTTP_PROXY",
         &[("REQUEST_METHOD", "GET")],
     );
+}
+
+#[test]
+fn proxy_environment_includes_bypass_and_cgi() {
+    assert!(straumr_proxy::proxy_variables().eq([
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "REQUEST_METHOD"
+    ]));
 }

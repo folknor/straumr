@@ -34,6 +34,7 @@ impl Connector for Peers {
             let live = Arc::clone(&self.live);
             let io = Io {
                 inner: io.compat(),
+                closes: Arc::default(),
                 closing: Some(Box::new(move || {
                     live.fetch_sub(1, SeqCst);
                 })),

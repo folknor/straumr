@@ -6,21 +6,24 @@ use super::{
     owned_close,
     send::{CONTROL_MAX, Writer},
 };
+use crate::engine::frame::Finality;
 use crate::engine::frame::{
     CheckedHeader, Control, ControlPayload, ControlRef, FrameHeader, Kind, MAX_HEADER_LEN,
     apply_mask,
 };
-use crate::engine::{CloseCode, CloseFrame, Message, MessageKind, Received, WsError};
-use crate::memory::{Allowance, TextGrant, WipedText, WipedVec};
+use crate::engine::{
+    CloseCode, CloseFrame, Data, Limits, Message, MessageKind, Moment, Received, WsError,
+};
+use crate::memory::{AllocationFailed, Allowance, TextGrant, WipedText, WipedVec};
 use crate::tuning::{INPUT_MIN, MOVE_MIN};
 use straumr_base::wipe::Zeroize;
 
 /// A data frame whose payload is being read.
 #[derive(Clone, Copy, Debug)]
 struct Streaming {
-    fin: bool,
+    fin: Finality,
     remaining: u64,
-    mask: Option<[u8; 4]>,
+    mask: Option<crate::engine::masks::MaskKey>,
     /// Original frame size, also used to recover the masking offset.
     payload_len: u64,
 }
@@ -116,8 +119,8 @@ pub(super) struct DataReceiver {
     frame: Option<Streaming>,
     pub(super) message: Reassembly,
     pub(super) allocation_failed: bool,
-    message_since: Option<super::timers::Point>,
-    partial_since: Option<super::timers::Point>,
+    message_since: Option<crate::engine::Moment>,
+    partial_since: Option<crate::engine::Moment>,
     end_buffered: bool,
     // Bytes from the first incomplete frame to the end of the window.
     // A suffix length survives compaction and delivery of earlier events.
@@ -290,21 +293,21 @@ impl Reader {
             else {
                 return;
             };
-            if frame.fin {
+            if frame.fin == Finality::Last {
                 self.data.end_buffered = true;
                 return;
             }
             unread = rest;
         }
         while let Ok(Some((header, len))) = FrameHeader::decode(unread) {
-            let Some(rest) = usize::try_from(header.payload_len)
+            let Some(rest) = usize::try_from(header.payload_len())
                 .ok()
                 .and_then(|size| unread[len..].get(size..))
             else {
                 break;
             };
-            match header.opcode.kind() {
-                Kind::Continue if header.fin => {
+            match header.opcode().kind() {
+                Kind::Continue if header.is_final() => {
                     self.data.end_buffered = true;
                     return;
                 }
@@ -319,7 +322,7 @@ impl Reader {
         self.data.unscanned = unread.len();
     }
 
-    fn note_partial(&mut self, now: super::timers::Point) {
+    fn note_partial(&mut self, now: crate::engine::Moment) {
         if self.in_partial() {
             self.data.partial_since.get_or_insert(now);
         } else {
@@ -327,7 +330,7 @@ impl Reader {
         }
     }
 
-    pub(super) fn restart(&mut self, now: super::timers::Point) {
+    pub(super) fn restart(&mut self, now: crate::engine::Moment) {
         self.data.message_since = self.in_message().then_some(now);
         self.data.partial_since = self.in_partial().then_some(now);
     }
@@ -336,14 +339,13 @@ impl Reader {
         self.buffered() != 0 && self.data.partial_since.is_none()
     }
 
-    pub(super) fn waiting_since(&self) -> Option<crate::engine::Millis> {
+    pub(super) fn waiting_since(&self) -> Option<crate::engine::Moment> {
         [
             self.data.message_since.filter(|_| !self.data.end_buffered),
             self.data.partial_since,
         ]
         .into_iter()
         .flatten()
-        .map(super::timers::Point::load)
         .min()
     }
 
@@ -358,7 +360,7 @@ impl Reader {
         let unread = self.window.unread();
         match FrameHeader::decode(unread) {
             Ok(None) => true,
-            Ok(Some((header, len))) => header.payload_len > (unread.len() - len) as u64,
+            Ok(Some((header, len))) => header.payload_len() > (unread.len() - len) as u64,
             Err(_) => false,
         }
     }
@@ -752,7 +754,7 @@ impl Connection {
     /// assert_eq!(conn.output(), [0x88, 0x02, 0x03, 0xEF]);
     /// ```
     pub fn poll(&mut self) -> Result<Event<'_>, WsError> {
-        Ok(poll_inner(&mut self.reader, &mut self.writer, Delivery::Borrow)?.event())
+        poll_inner(&mut self.reader, &mut self.writer, Borrow)
     }
 
     /// As [`poll`](Self::poll), also returning a [`Sender`] that borrows
@@ -778,51 +780,207 @@ impl Connection {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn poll_split(&mut self) -> Result<(Event<'_>, Sender<'_>), WsError> {
-        let event = poll_inner(&mut self.reader, &mut self.writer, Delivery::Borrow)?.event();
+        let event = poll_inner(&mut self.reader, &mut self.writer, Borrow)?;
         let writer = &mut self.writer;
         Ok((event, Sender { writer }))
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Delivery {
-    Borrow,
-    Own,
-    Reuse,
+// The parser can reply or fail, but cannot admit caller data or manipulate
+// the output queue. A failure needs the phase, timer and Close encoder together.
+trait Replies {
+    fn limits(&self) -> Limits;
+    fn phase(&self) -> super::lifecycle::Phase;
+    fn role(&self) -> crate::model::Role;
+    fn last_sample(&self) -> Moment;
+    fn fail(&mut self, error: WsError) -> WsError;
+    fn receive<'a>(&mut self, control: Control, payload: &'a [u8]) -> Result<Signal<'a>, WsError>;
 }
 
-/// A complete reassembly can move into an owned message. Input slices
-/// already carry validation, including the UTF-8 proof for text.
-enum Parsed<'a> {
-    Loan(Lent),
-    Event(Event<'a>),
-    Text(&'a mut WipedText),
-    Binary(&'a mut WipedVec),
+enum Signal<'a> {
+    Ping(ControlRef<'a>),
+    Pong(ControlRef<'a>),
+    Close(Option<CloseFrame<'a>>),
+    NeedInput,
+    Closed,
 }
 
-impl<'a> Parsed<'a> {
-    fn event(self) -> Event<'a> {
+trait Delivery<'a> {
+    type Output;
+    fn reuse(&self, _: &Limits) -> usize {
+        0
+    }
+    fn signal(self, signal: Signal<'a>) -> Result<Self::Output, AllocationFailed>;
+    fn input(
+        self,
+        data: Data<'a>,
+        start: usize,
+        loan: &mut Option<Lent>,
+    ) -> Result<Self::Output, AllocationFailed>;
+    fn assembled(
+        self,
+        message: &'a mut Reassembly,
+        loan: &mut Option<Lent>,
+    ) -> Result<Self::Output, AllocationFailed>;
+}
+
+struct Borrow;
+struct Own;
+struct Reuse<'a> {
+    into: &'a mut Vec<u8>,
+    budget: usize,
+}
+
+// A borrowed event alone leaves a loan. The caller may lower limits or use
+// the split sender before detaching. A failed detach must fail the session
+// immediately, which a handle borrowing only the reader cannot do.
+impl<'a> Delivery<'a> for Borrow {
+    type Output = Event<'a>;
+    fn signal(self, signal: Signal<'a>) -> Result<Self::Output, AllocationFailed> {
+        Ok(match signal {
+            Signal::NeedInput => Event::NeedInput,
+            Signal::Closed => Event::Closed,
+            Signal::Ping(data) => Event::Ping(data),
+            Signal::Pong(data) => Event::Pong(data),
+            Signal::Close(frame) => Event::Close(frame),
+        })
+    }
+    fn input(
+        self,
+        data: Data<'a>,
+        start: usize,
+        loan: &mut Option<Lent>,
+    ) -> Result<Self::Output, AllocationFailed> {
+        *loan = Some(Lent::Input(data.kind(), start));
+        Ok(match data {
+            Data::Text(text) => Event::Text(text),
+            Data::Binary(bytes) => Event::Binary(bytes),
+        })
+    }
+    fn assembled(
+        self,
+        message: &'a mut Reassembly,
+        loan: &mut Option<Lent>,
+    ) -> Result<Self::Output, AllocationFailed> {
+        *loan = Some(Lent::Reassembled);
+        Ok(match message {
+            Reassembly::Text(_, text) => Event::Text(text),
+            Reassembly::Binary(bytes) => Event::Binary(bytes),
+        })
+    }
+}
+
+impl Delivery<'_> for Own {
+    type Output = Polled<Message>;
+    fn signal(self, signal: Signal<'_>) -> Result<Self::Output, AllocationFailed> {
+        signal.owned(Message::Ping, Message::Pong)
+    }
+    fn input(
+        self,
+        data: Data<'_>,
+        _: usize,
+        _: &mut Option<Lent>,
+    ) -> Result<Self::Output, AllocationFailed> {
+        Ok(Polled::Message(match data {
+            Data::Text(text) => Message::Text(crate::memory::copy_text(text)?),
+            Data::Binary(bytes) => Message::Binary(crate::memory::copy(bytes)?),
+        }))
+    }
+    fn assembled(
+        self,
+        message: &mut Reassembly,
+        _: &mut Option<Lent>,
+    ) -> Result<Self::Output, AllocationFailed> {
+        // Avoid charging a caller for capacity reserved on the peer's claim alone.
+        let tight = |len: usize, capacity: usize| len >= MOVE_MIN && capacity / 2 <= len;
+        Ok(Polled::Message(match message {
+            Reassembly::Text(_, text) => Message::Text(if tight(text.len(), text.capacity()) {
+                text.take()
+            } else {
+                crate::memory::copy_text(text)?
+            }),
+            Reassembly::Binary(bytes) => Message::Binary(if tight(bytes.len(), bytes.capacity()) {
+                bytes.take()
+            } else {
+                crate::memory::copy(bytes)?
+            }),
+        }))
+    }
+}
+
+impl Signal<'_> {
+    fn owned<T>(
+        self,
+        ping: fn(ControlPayload) -> T,
+        pong: fn(ControlPayload) -> T,
+    ) -> Result<Polled<T>, AllocationFailed> {
+        Ok(match self {
+            Self::NeedInput => Polled::NeedInput,
+            Self::Closed => Polled::Closed,
+            Self::Close(frame) => Polled::Close(owned_close(frame)?),
+            Self::Ping(data) => Polled::Message(ping(ControlPayload::try_from(data)?)),
+            Self::Pong(data) => Polled::Message(pong(ControlPayload::try_from(data)?)),
+        })
+    }
+}
+
+impl Delivery<'_> for Reuse<'_> {
+    type Output = Polled<Received>;
+    fn reuse(&self, limits: &Limits) -> usize {
+        limits.retain()
+    }
+    fn signal(self, signal: Signal<'_>) -> Result<Self::Output, AllocationFailed> {
+        signal.owned(Received::Ping, Received::Pong)
+    }
+    fn input(
+        self,
+        data: Data<'_>,
+        _: usize,
+        _: &mut Option<Lent>,
+    ) -> Result<Self::Output, AllocationFailed> {
+        crate::memory::lend(data.bytes(), self.into, self.budget)?;
+        Ok(Polled::Message(Received::Data(data.kind())))
+    }
+    fn assembled(
+        self,
+        message: &mut Reassembly,
+        _: &mut Option<Lent>,
+    ) -> Result<Self::Output, AllocationFailed> {
+        Ok(Polled::Message(Received::Data(
+            message.swap_into(self.into),
+        )))
+    }
+}
+
+impl Reassembly {
+    fn swap_into(&mut self, into: &mut Vec<u8>) -> MessageKind {
         match self {
-            Self::Event(event) => event,
-            Self::Loan(_) => unreachable!("a reusable loan must be detached before conversion"),
-            Self::Text(text) => Event::Text(text),
-            Self::Binary(bytes) => Event::Binary(bytes),
+            Self::Text(_, storage) => {
+                let text = storage.take().into_bytes();
+                storage.reuse(core::mem::replace(into, text));
+                MessageKind::Text
+            }
+            Self::Binary(bytes) => {
+                into.clear();
+                bytes.swap(into);
+                MessageKind::Binary
+            }
         }
     }
 }
 
 /// The receive state machine, over the two halves so that a [`Sender`] can
 /// borrow the writer while the event borrows the reader.
-fn poll_inner<'r>(
+fn poll_inner<'r, D: Delivery<'r>>(
     reader: &'r mut Reader,
-    writer: &mut Writer,
-    delivery: Delivery,
-) -> Result<Parsed<'r>, WsError> {
+    writer: &mut impl Replies,
+    delivery: D,
+) -> Result<D::Output, WsError> {
     reader.window.lent = None;
     if core::mem::take(&mut reader.data.allocation_failed) {
         return Err(writer.fail(WsError::AllocationFailed));
     }
-    let limits = writer.session.limits;
+    let limits = writer.limits();
     if !reader.in_message() {
         reader.data.message.recycle(limits.retain());
     }
@@ -833,8 +991,10 @@ fn poll_inner<'r>(
         reader.window.pos = 0;
         reader.window.filled = 0;
     }
-    if writer.session.phase.state() == State::Closed {
-        return Ok(Parsed::Event(Event::Closed));
+    if writer.phase().state() == State::Closed {
+        return delivery
+            .signal(Signal::Closed)
+            .map_err(|_| writer.fail(WsError::AllocationFailed));
     }
     // Limits can change between polls, after the header was consumed.
     if reader.in_message() {
@@ -856,10 +1016,12 @@ fn poll_inner<'r>(
                 let avail = reader.window.filled - reader.window.pos;
                 if f.remaining > 0 && avail == 0 {
                     reader.data.frame = Some(f);
-                    if writer.session.phase.eof() {
+                    if writer.phase().eof() {
                         return Err(writer.fail(WsError::UnexpectedEof));
                     }
-                    return Ok(Parsed::Event(Event::NeedInput));
+                    return delivery
+                        .signal(Signal::NeedInput)
+                        .map_err(|_| writer.fail(WsError::AllocationFailed));
                 }
                 let n = usize::try_from(f.remaining)
                     .unwrap_or(usize::MAX)
@@ -876,13 +1038,9 @@ fn poll_inner<'r>(
                         ahead: usize::try_from(f.remaining).unwrap_or(usize::MAX),
                         last: f.fin,
                         floor: limits.input_buffer(),
-                        reuse: if delivery == Delivery::Reuse {
-                            limits.retain()
-                        } else {
-                            0
-                        },
+                        reuse: delivery.reuse(&limits),
                     };
-                    let max = limits.max_message();
+                    let max = limits.message_capacity();
                     match &mut reader.data.message {
                         Reassembly::Binary(bytes) => {
                             bytes
@@ -910,33 +1068,28 @@ fn poll_inner<'r>(
                     reader.data.frame = Some(f);
                     continue;
                 }
-                if !f.fin {
+                if f.fin == Finality::More {
                     continue;
                 }
 
                 reader.data.message_since = None;
                 reader.messages_in = reader.messages_in.saturating_add(1);
-                if delivery == Delivery::Reuse {
-                    return Ok(Parsed::Loan(Lent::Reassembled));
-                }
-                if delivery == Delivery::Borrow {
-                    reader.window.lent = Some(Lent::Reassembled);
-                }
-                return Ok(match &mut reader.data.message {
-                    Reassembly::Text(_, text) => Parsed::Text(text),
-                    Reassembly::Binary(bytes) => Parsed::Binary(bytes),
-                });
+                return delivery
+                    .assembled(&mut reader.data.message, &mut reader.window.lent)
+                    .map_err(|_| writer.fail(WsError::AllocationFailed));
             }
 
             let unread = reader.window.unread();
             let (header, header_len) = match CheckedHeader::decode(unread, writer.role(), &limits) {
                 Ok(Some(h)) => h,
-                Ok(None) if writer.session.phase.eof() => {
+                Ok(None) if writer.phase().eof() => {
                     return Err(writer.fail(WsError::UnexpectedEof));
                 }
                 Ok(None) => {
-                    reader.note_partial(writer.clock.point());
-                    return Ok(Parsed::Event(Event::NeedInput));
+                    reader.note_partial(writer.last_sample());
+                    return delivery
+                        .signal(Signal::NeedInput)
+                        .map_err(|_| writer.fail(WsError::AllocationFailed));
                 }
                 Err(e) => return Err(writer.fail(e)),
             };
@@ -959,21 +1112,25 @@ fn poll_inner<'r>(
                             return Err(writer.fail(e));
                         }
                     }
-                    if writer.session.phase.eof() {
+                    if writer.phase().eof() {
                         return Err(writer.fail(WsError::UnexpectedEof));
                     }
-                    reader.note_partial(writer.clock.point());
-                    return Ok(Parsed::Event(Event::NeedInput));
+                    reader.note_partial(writer.last_sample());
+                    return delivery
+                        .signal(Signal::NeedInput)
+                        .map_err(|_| writer.fail(WsError::AllocationFailed));
                 }
                 // Counted once whole: the header is decoded again on every
                 // poll until the payload is here.
                 reader.record_frame(header.kind);
                 let start = reader.window.pos + header_len;
                 reader.window.pos = start + len;
-                reader.note_partial(writer.clock.point());
+                reader.note_partial(writer.last_sample());
                 let filled = &mut reader.window.input[..reader.window.filled];
                 let payload = unmasked(&mut filled[start..start + len], header.mask, 0);
-                return writer.receive(control, payload).map(Parsed::Event);
+                return delivery
+                    .signal(writer.receive(control, payload)?)
+                    .map_err(|_| writer.fail(WsError::AllocationFailed));
             }
 
             reader.record_frame(header.kind);
@@ -1003,7 +1160,7 @@ fn poll_inner<'r>(
             }
 
             if matches!(header.kind, Kind::Start(_))
-                && header.fin
+                && header.fin == Finality::Last
                 && available as u64 >= header.payload_len
             {
                 // The whole single-frame message is buffered: unmask it in
@@ -1013,33 +1170,29 @@ fn poll_inner<'r>(
                     .map_err(|_| writer.fail(WsError::FrameTooLarge))?;
                 let end = start + len;
                 reader.window.pos = end;
-                reader.note_partial(writer.clock.point());
+                reader.note_partial(writer.last_sample());
                 let filled = &mut reader.window.input[..reader.window.filled];
                 let payload = unmasked(&mut filled[start..end], header.mask, 0);
                 // Validated once; counted and lent (for `detach_message`)
                 // only once it is valid.
                 let event = match kind {
                     MessageKind::Text => match core::str::from_utf8(payload) {
-                        Ok(text) => Event::Text(text),
+                        Ok(text) => Data::Text(text),
                         Err(_) => return Err(writer.fail(WsError::InvalidUtf8)),
                     },
-                    MessageKind::Binary => Event::Binary(payload),
+                    MessageKind::Binary => Data::Binary(payload),
                 };
                 reader.data.message_since = None;
                 reader.messages_in = reader.messages_in.saturating_add(1);
-                if delivery == Delivery::Reuse {
-                    return Ok(Parsed::Loan(Lent::Input(kind, start)));
-                }
-                if delivery == Delivery::Borrow {
-                    reader.window.lent = Some(Lent::Input(kind, start));
-                }
-                return Ok(Parsed::Event(event));
+                return delivery
+                    .input(event, start, &mut reader.window.lent)
+                    .map_err(|_| writer.fail(WsError::AllocationFailed));
             }
 
             reader.window.pos += header_len;
             if !reader.in_message() {
                 reader.data.message.start(kind);
-                reader.data.message_since = Some(writer.clock.point());
+                reader.data.message_since = Some(writer.last_sample());
             }
             // Nothing is reserved for the announced length: it is the
             // peer's claim, so 14 bytes of header could hold a frame budget
@@ -1066,15 +1219,19 @@ fn poll_inner<'r>(
 /// The most bytes of a message that can follow, where its frame still brings `remaining`.
 /// Behind a frame that is not the last there can be any number. The message limit does not
 /// count: it has an error of its own, and the caller can raise it in between.
-const fn to_come(fin: bool, remaining: u64) -> u64 {
-    if fin { remaining } else { u64::MAX }
+const fn to_come(fin: Finality, remaining: u64) -> u64 {
+    if matches!(fin, Finality::Last) {
+        remaining
+    } else {
+        u64::MAX
+    }
 }
 
 /// Takes the mask off a payload, or a piece of it that begins `offset` bytes into it.
-fn unmasked(payload: &mut [u8], mask: Option<[u8; 4]>, offset: u64) -> &[u8] {
+fn unmasked(payload: &mut [u8], mask: Option<crate::engine::masks::MaskKey>, offset: u64) -> &[u8] {
     if let Some(key) = mask {
         // The key repeats every four bytes, so the low byte suffices.
-        apply_mask(payload, key, usize::from(offset.to_le_bytes()[0]));
+        apply_mask(payload, key.0, usize::from(offset.to_le_bytes()[0]));
     }
     payload
 }
@@ -1110,26 +1267,43 @@ fn parse_close(payload: &[u8]) -> Result<Option<CloseFrame<'_>>, WsError> {
         .transpose()
 }
 
-impl Writer {
+impl Replies for Writer {
+    fn phase(&self) -> super::lifecycle::Phase {
+        self.session.phase
+    }
+    fn role(&self) -> crate::model::Role {
+        self.role()
+    }
+    fn limits(&self) -> Limits {
+        self.session.limits
+    }
+    fn last_sample(&self) -> Moment {
+        self.clock.last_sample()
+    }
+    fn fail(&mut self, error: WsError) -> WsError {
+        self.fail(error)
+    }
+
     /// Acts on a whole control frame.
-    fn receive<'a>(&mut self, control: Control, payload: &'a [u8]) -> Result<Event<'a>, WsError> {
+    fn receive<'a>(&mut self, control: Control, payload: &'a [u8]) -> Result<Signal<'a>, WsError> {
         let bytes = ControlRef::new(payload).map_err(|_| self.fail(WsError::ControlTooLong))?;
         match control {
             Control::Ping => {
                 // RFC 6455 section 5.5.2 ends this duty on receipt
                 // of the peer's Close, even if we sent ours first.
                 self.queue_pong(bytes)?;
-                Ok(Event::Ping(bytes))
+                Ok(Signal::Ping(bytes))
             }
-            Control::Pong => Ok(Event::Pong(bytes)),
+            Control::Pong => Ok(Signal::Pong(bytes)),
             Control::Close => {
                 let frame = parse_close(payload).map_err(|e| self.fail(e))?;
                 self.peer_close(frame.map(|f| f.code()))?;
-                Ok(Event::Close(frame))
+                Ok(Signal::Close(frame))
             }
         }
     }
-
+}
+impl Writer {
     // An owned receive has consumed the event. Losing its copy would
     // silently skip a message, so only this path makes the failure terminal.
     fn deliver<T>(
@@ -1143,50 +1317,13 @@ impl Writer {
 impl Connection {
     /// Polls for a message, moving large allocations out of the reader.
     pub fn poll_message(&mut self) -> Result<Polled<Message>, WsError> {
-        let parsed = poll_inner(&mut self.reader, &mut self.writer, Delivery::Own)?;
-        // Moving a mostly empty buffer would charge the caller for the
-        // peer's claim. Copy only the validated live data in that case.
-        let tight = |len: usize, capacity: usize| len >= MOVE_MIN && capacity / 2 <= len;
-        let message = match parsed {
-            Parsed::Text(text) if tight(text.len(), text.capacity()) => Message::Text(text.take()),
-            Parsed::Binary(bytes) if tight(bytes.len(), bytes.capacity()) => {
-                Message::Binary(bytes.take())
-            }
-            other => match other.event() {
-                Event::NeedInput => return Ok(Polled::NeedInput),
-                Event::Close(frame) => {
-                    return Ok(Polled::Close(self.writer.deliver(owned_close(frame))?));
-                }
-                Event::Closed => return Ok(Polled::Closed),
-                data @ (Event::Text(_) | Event::Binary(_) | Event::Ping(_) | Event::Pong(_)) => {
-                    self.writer
-                        .deliver(data.to_message())?
-                        .expect("message event")
-                }
-            },
-        };
-        Ok(Polled::Message(message))
+        poll_inner(&mut self.reader, &mut self.writer, Own)
     }
 
     /// Poll with reusable caller storage for data messages.
     pub fn poll_into(&mut self, into: &mut Vec<u8>) -> Result<Polled<Received>, WsError> {
-        let parsed = poll_inner(&mut self.reader, &mut self.writer, Delivery::Reuse)?;
-        if let Parsed::Loan(lent) = parsed {
-            let kind = self.detach(lent, into).map_err(|e| self.writer.fail(e))?;
-            return Ok(Polled::Message(Received::Data(kind)));
-        }
-        Ok(match parsed.event() {
-            Event::Text(_) | Event::Binary(_) => unreachable!("data was detached above"),
-            Event::Close(frame) => Polled::Close(self.writer.deliver(owned_close(frame))?),
-            Event::NeedInput => Polled::NeedInput,
-            Event::Closed => Polled::Closed,
-            Event::Ping(data) => Polled::Message(Received::Ping(
-                self.writer.deliver(ControlPayload::try_from(data))?,
-            )),
-            Event::Pong(data) => Polled::Message(Received::Pong(
-                self.writer.deliver(ControlPayload::try_from(data))?,
-            )),
-        })
+        let budget = self.limits().message_capacity();
+        poll_inner(&mut self.reader, &mut self.writer, Reuse { into, budget })
     }
 
     /// Parse one event, retaining only a Close or an error.
@@ -1243,21 +1380,10 @@ impl Connection {
     }
 
     fn detach(&mut self, lent: Lent, into: &mut Vec<u8>) -> Result<MessageKind, WsError> {
-        let budget = usize::try_from(self.limits().max_message()).unwrap_or(usize::MAX);
+        let budget = self.limits().message_capacity();
         let r = &mut self.reader;
         match lent {
-            Lent::Reassembled => match &mut r.data.message {
-                Reassembly::Text(_, storage) => {
-                    let text = storage.take().into_bytes();
-                    storage.reuse(core::mem::replace(into, text));
-                    Ok(MessageKind::Text)
-                }
-                Reassembly::Binary(bytes) => {
-                    into.clear();
-                    bytes.swap(into);
-                    Ok(MessageKind::Binary)
-                }
-            },
+            Lent::Reassembled => Ok(r.data.message.swap_into(into)),
             Lent::Input(kind, start) => {
                 let data = &r.window.input[start..r.window.pos];
                 crate::memory::lend(data, into, budget).map_err(|_| WsError::AllocationFailed)?;
@@ -1273,7 +1399,7 @@ impl Connection {
             self.writer.clock.input();
             self.reader.appended(n);
             self.reader.scan_end(n);
-            self.reader.note_partial(self.writer.clock.point());
+            self.reader.note_partial(self.writer.clock.last_sample());
         }
     }
 }
@@ -1287,7 +1413,8 @@ mod tests {
         let mut c = Connection::try_client().unwrap();
         c.feed_all(&[0x89]);
         let first = c.next_deadline();
-        c.at(core::time::Duration::from_secs(1)).feed_all(&[0]);
+        c.at(crate::engine::Moment::from_millis(1000))
+            .feed_all(&[0]);
         for _ in 0..512 {
             c.feed_all(&[0x89, 0]);
             assert!(matches!(c.poll(), Ok(Event::Ping(_))));

@@ -330,81 +330,84 @@ impl io::Write for BlockingTunnel {
     }
 }
 
-/// The goodbye goes behind all that was written, and is not cut off by the end of the socket. Over
-/// TCP there can be room for it sooner.
 #[cfg(test)]
-#[test]
-fn a_blocking_close_without_room_goes_on_later() {
-    use io::{Read as _, Write as _};
-    use straumr_test_support::{Connection, Peer, patience};
-    use straumr_tls::tls::{
-        ClientConfig, ClientPolicy, Connection as Session, ProtocolVersion, ServerConfig,
-        ServerPolicy, Trust,
-    };
-    let versions = [ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_3];
-    let cases = versions.map(|version| Connection::each().map(move |ends| (version, ends)));
-    for (version, Connection { near, far, room }) in cases.into_iter().flatten() {
-        let held = room == straumr_test_support::Room::UntilRead;
-        let trust = Trust::dangerously_accept_invalid_certificates();
-        let client = ClientConfig::builder(ClientPolicy::public(), trust);
-        let client = client.server_name("localhost").build().unwrap();
-        let identity = straumr_test_tls::ServerCertificate::loopback(&[]).identity();
-        let policy = ServerPolicy::public().versions(&[version]);
-        let server = ServerConfig::builder(policy, identity).build().unwrap();
-        let (go, reads) = std::sync::mpsc::channel();
-        let proxy = std::thread::spawn(move || {
-            let far = Peer::new(far, patience());
-            let mut session = TlsStream::new(far, Session::server(&server)).unwrap();
-            reads.recv_timeout(patience()).unwrap();
-            let mut heard = Vec::new();
-            session.read_to_end(&mut heard).unwrap();
-            assert!(session.connection().received_close_notify());
-            // Not before the socket has ended too.
-            assert_eq!(session.get_mut().read(&mut [0]).unwrap(), 0);
-            heard
-        });
-        let near = TimedSocket::new(near).unwrap();
-        let stream = TlsStream::new(near, Session::client(&client).unwrap()).unwrap();
-        let mut tunnel = BlockingTunnel {
-            stream: Blocking::Tls(Box::new(stream)),
-            way: Box::new(Way {
-                route: RouteTaken::Direct,
-                #[cfg(feature = "http-connector")]
-                place: crate::model::ProxyRoute {
-                    connection: straumr_dial::DialContext::new(Default::default()).connection(),
-                    position: crate::model::RoutePosition::new(0, 1).unwrap(),
-                    proxy: None,
-                },
-                others: std::sync::Arc::default(),
-            }),
-            end: End::Open,
+mod tests {
+    use super::*;
+    /// The goodbye goes behind all that was written, and is not cut off by the end of the socket. Over
+    /// TCP there can be room for it sooner.
+    #[test]
+    fn a_blocking_close_without_room_goes_on_later() {
+        use io::{Read as _, Write as _};
+        use straumr_test_support::{Connection, Peer, patience};
+        use straumr_tls::tls::{
+            ClientConfig, ClientPolicy, Connection as Session, ProtocolVersion, ServerConfig,
+            ServerPolicy, Trust,
         };
-        tunnel.set_write_timeout(straumr_base::time::Timeout::After(Duration::ZERO));
-        let mut sent = 0;
-        let full = loop {
-            match tunnel.write(&[7; 1 << 14]) {
-                Ok(n) => sent += n,
-                Err(error) => break error,
+        let versions = [ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_3];
+        let cases = versions.map(|version| Connection::each().map(move |ends| (version, ends)));
+        for (version, Connection { near, far, room }) in cases.into_iter().flatten() {
+            let held = room == straumr_test_support::Room::UntilRead;
+            let trust = Trust::dangerously_accept_invalid_certificates();
+            let client = ClientConfig::builder(ClientPolicy::public(), trust);
+            let client = client.server_name("localhost").build().unwrap();
+            let identity = straumr_test_tls::ServerCertificate::loopback(&[]).identity();
+            let policy = ServerPolicy::public().versions(&[version]);
+            let server = ServerConfig::builder(policy, identity).build().unwrap();
+            let (go, reads) = std::sync::mpsc::channel();
+            let proxy = std::thread::spawn(move || {
+                let far = Peer::new(far, patience());
+                let mut session = TlsStream::new(far, Session::server(&server)).unwrap();
+                reads.recv_timeout(patience()).unwrap();
+                let mut heard = Vec::new();
+                session.read_to_end(&mut heard).unwrap();
+                assert!(session.connection().received_close_notify());
+                // Not before the socket has ended too.
+                assert_eq!(session.get_mut().read(&mut [0]).unwrap(), 0);
+                heard
+            });
+            let near = TimedSocket::new(near).unwrap();
+            let stream = TlsStream::new(near, Session::client(&client).unwrap()).unwrap();
+            let mut tunnel = BlockingTunnel {
+                stream: Blocking::Tls(Box::new(stream)),
+                way: Box::new(Way {
+                    route: RouteTaken::Direct,
+                    #[cfg(feature = "http-connector")]
+                    place: crate::model::ProxyRoute {
+                        connection: straumr_dial::DialContext::new(Default::default()).connection(),
+                        position: crate::model::RoutePosition::new(0, 1).unwrap(),
+                        proxy: None,
+                    },
+                    others: std::sync::Arc::default(),
+                }),
+                end: End::Open,
+            };
+            tunnel.set_write_timeout(straumr_base::time::Timeout::After(Duration::ZERO));
+            let mut sent = 0;
+            let full = loop {
+                match tunnel.write(&[7; 1 << 14]) {
+                    Ok(n) => sent += n,
+                    Err(error) => break error,
+                }
+            };
+            assert_eq!(full.kind(), io::ErrorKind::WouldBlock);
+            let mut closed = false;
+            for _ in 0..2 {
+                match tunnel.close() {
+                    Ok(()) => closed = true,
+                    Err(error) => assert!(!closed && error.kind() == io::ErrorKind::WouldBlock),
+                }
+                assert!(!(held && closed), "there is room");
+                let late = tunnel.write(b"x").unwrap_err();
+                assert_ne!(late.kind(), io::ErrorKind::WouldBlock);
             }
-        };
-        assert_eq!(full.kind(), io::ErrorKind::WouldBlock);
-        let mut closed = false;
-        for _ in 0..2 {
-            match tunnel.close() {
-                Ok(()) => closed = true,
-                Err(error) => assert!(!closed && error.kind() == io::ErrorKind::WouldBlock),
+            go.send(()).unwrap();
+            tunnel.set_write_timeout(straumr_base::time::Timeout::After(patience()));
+            for _ in 0..2 {
+                tunnel.close().unwrap();
             }
-            assert!(!(held && closed), "there is room");
-            let late = tunnel.write(b"x").unwrap_err();
-            assert_ne!(late.kind(), io::ErrorKind::WouldBlock);
+            assert!(tunnel.write(b"x").is_err());
+            let heard = proxy.join().unwrap();
+            assert!(heard.len() == sent && heard.iter().all(|byte| *byte == 7));
         }
-        go.send(()).unwrap();
-        tunnel.set_write_timeout(straumr_base::time::Timeout::After(patience()));
-        for _ in 0..2 {
-            tunnel.close().unwrap();
-        }
-        assert!(tunnel.write(b"x").is_err());
-        let heard = proxy.join().unwrap();
-        assert!(heard.len() == sent && heard.iter().all(|byte| *byte == 7));
     }
 }

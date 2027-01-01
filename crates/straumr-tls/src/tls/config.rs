@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 pub(crate) mod alpn;
 pub(crate) mod compile;
 mod error;
-pub(crate) mod staples;
+use super::identity::staples;
 #[cfg(test)]
 mod test_settings;
 use super::identity::{Identity, ServerIdentity};
@@ -23,7 +23,7 @@ use crate::model::TlsRole;
 use crate::tls::{NamedGroup, SupportedCipherSuite};
 use crate::version::{ProtocolVersion, Versions};
 pub(crate) use alpn::AlpnList;
-pub use alpn::AlpnOffer;
+pub use alpn::{AlpnError, AlpnOffer, InvalidAlpnName};
 use compile::{CompiledClient, ServerEngines};
 pub use error::{ConfigError, Http2Baseline, PlatformConflict};
 use straumr_base::entropy::{EntropySource, OsRng};
@@ -77,7 +77,7 @@ impl Common {
 pub(crate) struct ClientSettings {
     pub(crate) policy: ClientPolicy,
     pub(crate) common: Common,
-    alpn_protocols: Result<AlpnOffer, ConfigError>,
+    alpn_protocols: Result<AlpnOffer, AlpnError>,
     pub(crate) identity: Option<Identity>,
     pub(crate) certificate_message: CertificateMessageLimit,
 }
@@ -97,11 +97,11 @@ impl ClientSettings {
         if let Some(trust) = trust {
             self.check_trust(trust.auth(), &resolved)?;
         }
-        Self::check_alpn(&resolved.plan, &alpn)?;
+        Self::check_alpn(&resolved.plan, &alpn).map_err(ConfigError::Http2Baseline)?;
         Ok((resolved, alpn))
     }
 
-    fn check_alpn(plan: &Offer, offer: &AlpnOffer) -> Result<(), ConfigError> {
+    fn check_alpn(plan: &Offer, offer: &AlpnOffer) -> Result<(), Http2Baseline> {
         if plan.versions != Versions::Tls13
             && offer
                 .names()
@@ -109,7 +109,7 @@ impl ClientSettings {
                 .any(|name| alpn::requires_http2_baseline(name, ProtocolVersion::TLSv1_2))
         {
             alpn::check_http2_baseline(
-                plan.groups.iter().copied(),
+                plan.groups().iter().copied(),
                 plan.cipher_suites.iter().copied(),
             )?;
         }
@@ -134,7 +134,7 @@ impl ClientSettings {
             // The rules for a chain are applied here, or by nobody.
             ServerAuth::Builtin(_) | ServerAuth::Sole(_) | ServerAuth::Unchecked => return Ok(()),
             ServerAuth::Opaque { .. } => false,
-            #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
+            #[cfg(feature = "system-trust")]
             ServerAuth::System { .. } => true,
         };
         use PlatformConflict as Conflict;
@@ -182,7 +182,12 @@ impl ServerSettings {
         match versions {
             // The response has a message of its own, and the CRL is not sent.
             Versions::Tls12 => Ok(()),
-            Versions::Tls13 | Versions::Both => staples::check_staples(ocsp, crl),
+            Versions::Tls13 | Versions::Both => {
+                staples::check_staples(ocsp, crl).map_err(|e| ConfigError::StaplesTooLarge {
+                    size: e.size,
+                    maximum: e.maximum,
+                })
+            }
         }
     }
 }
@@ -361,17 +366,23 @@ impl ClientConfig {
     /// Offer another ALPN list with the same compiled policy and identity.
     /// The list must fit the hello and meet the same HTTP/2 rules as at build time.
     /// A variant keeps the existing key log without announcing it again.
-    pub fn with_alpn(&self, protocols: Vec<Vec<u8>>) -> Result<Self, ConfigError> {
-        if self.alpn_protocols() == protocols.as_slice() {
-            return Ok(self.clone());
-        }
-        let alpn = AlpnOffer::new(protocols)?;
+    pub fn with_alpn(&self, alpn: AlpnOffer) -> Result<Self, Http2Baseline> {
         ClientSettings::check_alpn(self.offer(), &alpn)?;
+        Ok(self.replace_alpn(alpn))
+    }
+    /// Use only the HTTP/1.1 ALPN protocol with this configuration.
+    pub fn for_http1(&self) -> Self {
+        self.replace_alpn(AlpnOffer::http1())
+    }
+    fn replace_alpn(&self, alpn: AlpnOffer) -> Self {
+        if self.alpn_protocols() == alpn.names() {
+            return self.clone();
+        }
         let mut variant = self.clone();
         Arc::make_mut(&mut variant.settings).alpn_protocols = Ok(alpn.clone());
         let engines = Arc::make_mut(&mut variant.engines);
         Arc::make_mut(&mut engines.common).alpn_protocols = alpn;
-        Ok(variant)
+        variant
     }
 
     /// Apply driver overrides to a factory's configuration. Each absent override
@@ -463,7 +474,7 @@ impl ServerConfig {
 
     /// Key exchange groups in server preference order.
     pub fn key_exchange_groups(&self) -> &[NamedGroup] {
-        &self.engines.plan.groups
+        self.engines.plan.groups.offered()
     }
 
     /// Suites permitted by the policy and the server signing key.
@@ -506,8 +517,8 @@ impl ServerConfig {
 
     /// The same configuration with other [ALPN protocols](ServerConfigBuilder::alpn), for a
     /// listener that speaks something else. The two share everything but the list. Nothing is
-    /// built, so a key log is not reported again either. It fails with [`ConfigError::AlpnName`] alone.
-    pub fn with_alpn(&self, protocols: Vec<Vec<u8>>) -> Result<Self, ConfigError> {
+    /// built, so a key log is not reported again either. Only the individual name lengths matter.
+    pub fn with_alpn(&self, protocols: Vec<Vec<u8>>) -> Result<Self, InvalidAlpnName> {
         Ok(Self {
             alpn: AlpnList::new(protocols)?,
             ..self.clone()
@@ -740,7 +751,7 @@ impl ClientTarget {
             .to_builder()
             .target(Ok(self.server_name.clone()))
     }
-    pub fn with_alpn(&self, protocols: Vec<Vec<u8>>) -> Result<Self, ConfigError> {
+    pub fn with_alpn(&self, protocols: AlpnOffer) -> Result<Self, Http2Baseline> {
         Ok(Self {
             config: self.config.with_alpn(protocols)?,
             server_name: self.server_name.clone(),

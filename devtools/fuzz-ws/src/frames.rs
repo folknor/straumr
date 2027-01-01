@@ -8,7 +8,7 @@ use std::{
 use straumr_fuzz_engine::{Marks, Seed, Target};
 use straumr_test_ws::client;
 use straumr_ws::{
-    CloseCode, CloseFrame, Connection, ConnectionOptions, Event, Keepalive, Limits, Millis,
+    CloseCode, CloseFrame, Connection, ConnectionOptions, Event, Keepalive, Limits, Moment,
     PreparedMessage, State, WsError, frame::FrameHeader,
 };
 
@@ -17,7 +17,7 @@ use straumr_ws::{
 fn frame_header(data: &[u8], marks: &mut Marks) {
     if let Ok(Some((header, len))) = FrameHeader::decode(data) {
         let mut out = Vec::new();
-        header.encode(&mut out).expect("an accepted header encodes");
+        header.encode(&mut out);
         assert_eq!(out, &data[..len]);
         assert_eq!(header.encoded_len(), len);
         for cut in 0..len {
@@ -135,7 +135,7 @@ fn connection(data: &[u8], marks: &mut Marks, make: fn(u8) -> Connection) {
     while !out.is_empty() {
         straumr_fuzz_engine::turn();
         let (h, n) = FrameHeader::decode(out).unwrap().expect("whole frames");
-        out = &out[n + usize::try_from(h.payload_len).unwrap()..];
+        out = &out[n + usize::try_from(h.payload_len()).unwrap()..];
         marks.reached("answer");
     }
     if select % 3 == 0 {
@@ -176,7 +176,7 @@ fn connection_api(data: &[u8], marks: &mut Marks) {
         client([first; 32])
     };
     conn.set_limits(limits);
-    conn.set_keepalive(keepalive, Duration::ZERO);
+    conn.set_keepalive(keepalive, Moment::ZERO);
     let prepared = PreparedMessage::new("prepared", &Default::default()).unwrap();
     let mut now = 0u64;
     let mut last = conn.state();
@@ -193,10 +193,10 @@ fn connection_api(data: &[u8], marks: &mut Marks) {
                 .map_err(straumr_ws::Error::Send),
             1 => conn.send_binary(arg).map_err(straumr_ws::Error::Send),
             2 => conn
-                .send_text_fragment("frag", op & 0x80 != 0)
+                .send_text_fragment("frag", (op & 0x80 != 0).into())
                 .map_err(straumr_ws::Error::Send),
             3 => conn
-                .send_binary_fragment(arg, op & 0x80 != 0)
+                .send_binary_fragment(arg, (op & 0x80 != 0).into())
                 .map_err(straumr_ws::Error::Send),
             4 => conn.send_ping(arg).map_err(straumr_ws::Error::Send),
             5 => conn.send_pong(arg).map_err(straumr_ws::Error::Send),
@@ -227,7 +227,7 @@ fn connection_api(data: &[u8], marks: &mut Marks) {
             }
             9 => {
                 now += u64::from(op);
-                conn.on_time(Millis(now))
+                conn.on_time(Moment::from_millis(now))
                     .map(drop)
                     .map_err(straumr_ws::Error::Protocol)
             }

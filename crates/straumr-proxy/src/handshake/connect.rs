@@ -160,14 +160,14 @@ impl Connect {
         self.conn.handoff_read_bound().min(HANDSHAKE_READ_SIZE)
     }
 
-    pub fn receive(&mut self, bytes: &[u8], heard: &mut super::Observation) -> Result<Phase> {
+    pub fn receive(&mut self, bytes: &[u8], heard: &mut super::Evidence) -> Result<Phase> {
         if self.conn.feed(bytes) != bytes.len() {
             return Err(Error::Internal(Invariant::HttpInput));
         }
         self.advance(heard)
     }
 
-    fn advance(&mut self, heard: &mut super::Observation) -> Result<Phase> {
+    fn advance(&mut self, heard: &mut super::Evidence) -> Result<Phase> {
         loop {
             let event = self.conn.poll().map_err(response_error)?;
             match event {
@@ -300,7 +300,7 @@ impl Connect {
                             }
                             Retry::Drain => {
                                 self.retry = Some(header);
-                                self.advance(&mut super::Observation::default())
+                                self.advance(&mut super::Evidence::default())
                             }
                         }
                     }
@@ -364,12 +364,12 @@ mod tests {
     }
     /// Sends the request and says which nonce it has.
     fn asks(tunnel: &mut Handshake) -> Option<String> {
-        tunnel.before_write().unwrap();
-        let Step::Send(head) = tunnel.step() else {
+        let Step::Send { bytes: head, .. } = tunnel.step().unwrap() else {
             panic!("it has a request")
         };
         let text = String::from_utf8(head.to_vec()).unwrap();
-        tunnel.sent(text.len()).unwrap();
+        let n = text.len();
+        tunnel.sent(n).unwrap();
         tunnel.flushed().unwrap();
         nonce(&text).map(str::to_owned)
     }
@@ -500,9 +500,14 @@ mod tests {
             assert_eq!(asks(&mut other).as_deref(), Some("a"));
             offers(&mut other, "b").unwrap();
             let mut own = waiting.unwrap_or_else(|| tunnel(&nonces, false));
-            own.before_write().unwrap();
-            assert!(!own.sends_credentials());
-            let Step::Send(head) = own.step() else {
+            assert!(matches!(
+                own.step().unwrap(),
+                Step::Send {
+                    disclosure: crate::Disclosure::Public | crate::Disclosure::Private,
+                    ..
+                }
+            ));
+            let Step::Send { bytes: head, .. } = own.step().unwrap() else {
                 panic!("it has a request")
             };
             assert!(!String::from_utf8_lossy(head).contains("Proxy-Authorization"));

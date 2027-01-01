@@ -190,8 +190,16 @@ fn leaf_spki_form_binds_the_rsa_pss_family() {
             .schemes(TLS13, &policy)
             .is_empty()
     );
-    let params =
-        |mask, len| straumr_crypto::rsa::PssParams::new(HashId::Sha256, mask, len).minimum();
+    let params = |mask, len| {
+        straumr_crypto::rsa::PssParams::new(
+            straumr_crypto::rsa::PssDigests {
+                message: HashId::Sha256,
+                mask,
+            },
+            len,
+        )
+        .minimum()
+    };
     let accepts = |params| {
         policy.permits_name(
             Use::Proof,
@@ -239,7 +247,7 @@ fn tls12_skips_schemes_a_small_key_cannot_sign() {
     assert_eq!(choose(&small, &s(&[0x0804, 0x0601])), None);
     let small_cert = straumr_crypto::der::pem_decode(
         include_str!("../../../../../straumr-pki/testdata/rsa512_selfsigned_cert.pem"),
-        "CERTIFICATE",
+        straumr_crypto::der::PemLabel::Certificate,
     )
     .unwrap();
     let identity =

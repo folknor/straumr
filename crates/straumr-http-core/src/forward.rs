@@ -47,7 +47,7 @@ pub(crate) fn cmp_ignore_case(a: &[u8], b: &[u8]) -> Ordering {
 /// use straumr_http_core::h1::{ServerConn, ServerEvent};
 ///
 /// let mut conn = ServerConn::new();
-/// conn.set_report_trailers(true);
+/// conn.set_trailers(straumr_http_core::h1::Trailers::Report);
 /// let _ = conn.feed(b"POST / HTTP/1.1\r\nHost: a\r\nConnection: X-Trace\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-Trace: 1\r\nX-Sum: 2\r\n\r\n");
 /// let ServerEvent::Request(req) = conn.poll()? else { panic!() };
 /// // Its own copy: the head's borrow ends at the next poll.
@@ -170,11 +170,11 @@ mod tests {
         let sizes = [(1_000, 0usize), (8_000, 0), (250, 500), (2_000, 4_000)];
         for (fields, options) in sizes {
             let limits = Limits::new()
-                .try_with_max_headers(20_000)
+                .try_with_max_headers(crate::FieldCount(20_000))
                 .unwrap()
-                .try_with_max_header_bytes(1 << 20)
+                .try_with_max_header_bytes(crate::ByteCount(1 << 20))
                 .unwrap()
-                .try_with_max_field_line(64 * 1024)
+                .try_with_max_field_line(crate::ByteCount(64 * 1024))
                 .unwrap();
             let mut wire = String::from("GET / HTTP/1.1\r\nHost: a\r\n");
             if options > 0 {

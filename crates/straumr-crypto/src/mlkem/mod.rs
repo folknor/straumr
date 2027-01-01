@@ -50,6 +50,8 @@ impl<const K: usize, const DU: usize, const DV: usize> Params<K, DU, DV> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+// A form and its import faults belong to this family. Unlike ML-DSA,
+// raw ML-KEM key lengths are already checked by the array types.
 pub enum KeyForm {
     Encapsulation,
     Decapsulation,
@@ -106,18 +108,10 @@ impl KeySeeds {
         pair.0[1].copy_from_slice(z);
         pair
     }
-    /// Reserve both halves with a single fill for the TLS driver.
-    pub fn reserve(rng: &mut impl CryptoRng) -> Result<Self, RngError> {
-        let mut pair = Self(SecretArray::new());
-        rng.try_fill_bytes(pair.0.as_flattened_mut())?;
-        Ok(pair)
-    }
-    /// The standalone generator requests each seed independently.
+    /// Draw d and z, in that order, with one 64-byte request.
     pub fn try_generate(rng: &mut impl CryptoRng) -> Result<Self, RngError> {
         let mut pair = Self(SecretArray::new());
-        for seed in pair.0.iter_mut() {
-            rng.try_fill_bytes(seed)?;
-        }
+        rng.try_fill_bytes(pair.0.as_flattened_mut())?;
         Ok(pair)
     }
 }
@@ -298,6 +292,18 @@ macro_rules! families {
     ($($set:ident($k:literal, $du:literal, $dv:literal), $dk:ident, $ek:ident, $ct:ident;)+) => {
         #[derive(Clone,Copy,Debug,PartialEq,Eq)]
         pub enum ParameterSet { $($set,)+ }
+        impl ParameterSet {
+            pub const ALL: &'static [Self] = &[$(Self::$set,)+];
+            pub const fn encaps_key_len(self) -> usize {
+                match self { $(Self::$set => $ek::BYTES,)+ }
+            }
+            pub const fn decaps_key_len(self) -> usize {
+                match self { $(Self::$set => $dk::BYTES,)+ }
+            }
+            pub const fn ciphertext_len(self) -> usize {
+                match self { $(Self::$set => $ct::BYTES,)+ }
+            }
+        }
         const fn supported(k: usize, du: usize, dv: usize) -> bool {
             matches!((k, du, dv), $(($k, $du, $dv))|+)
         }

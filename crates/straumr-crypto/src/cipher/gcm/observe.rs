@@ -123,7 +123,13 @@ mod tests {
                     let mut buffer = plain.clone();
                     // Two keys, as the two ends of a connection have.
                     let tag = blocks
-                        .seal(1024, || Aead::new(&key).seal(nonce, b"header", &mut buffer))
+                        .seal(1024, || {
+                            Aead::new(&key).seal_with_nonce(
+                                crate::cipher::SealNonce(nonce.0),
+                                b"header",
+                                &mut buffer,
+                            )
+                        })
                         .unwrap();
                     blocks
                         .open(1024, || {
@@ -135,14 +141,16 @@ mod tests {
             }
             blocks.assert_checks("stitched gcm", 8);
         });
-        ran.expect(Level::WESTMERE, Kernel::GCM_XMM_SEAL)
-            .expect(Level::WESTMERE, Kernel::GCM_XMM_OPEN)
-            .expect(Level::SANDYBRIDGE, Kernel::GCM_XMM_SEAL)
-            .expect(Level::SANDYBRIDGE, Kernel::GCM_XMM_OPEN)
-            .expect(Level::ALDERLAKE, Kernel::GCM_YMM_SEAL)
-            .expect(Level::ALDERLAKE, Kernel::GCM_YMM_OPEN)
-            .expect(Level::ICELAKE, Kernel::GCM_ZMM_SEAL)
-            .expect(Level::ICELAKE, Kernel::GCM_ZMM_OPEN);
+        ran.expect_all(&[
+            (Level::WESTMERE, Kernel::GCM_XMM_SEAL),
+            (Level::WESTMERE, Kernel::GCM_XMM_OPEN),
+            (Level::SANDYBRIDGE, Kernel::GCM_XMM_SEAL),
+            (Level::SANDYBRIDGE, Kernel::GCM_XMM_OPEN),
+            (Level::ALDERLAKE, Kernel::GCM_YMM_SEAL),
+            (Level::ALDERLAKE, Kernel::GCM_YMM_OPEN),
+            (Level::ICELAKE, Kernel::GCM_ZMM_SEAL),
+            (Level::ICELAKE, Kernel::GCM_ZMM_OPEN),
+        ]);
     }
 
     /// The entry of the kernel is called and returns once, however little there is.
@@ -154,7 +162,11 @@ mod tests {
             for len in [0u8, 1, 15] {
                 let nonce = Nonce96([len; 12]);
                 let mut buf = alloc::vec![42; usize::from(len)];
-                let tag = blocks.seal(0, || aead.seal(nonce, b"", &mut buf)).unwrap();
+                let tag = blocks
+                    .seal(0, || {
+                        aead.seal_with_nonce(crate::cipher::SealNonce(nonce.0), b"", &mut buf)
+                    })
+                    .unwrap();
                 blocks
                     .open(0, || aead.open(nonce, b"", &mut buf, &tag))
                     .unwrap();
@@ -175,8 +187,12 @@ mod tests {
                 let mut done = 0;
                 blocks.seal(1, || {
                     for i in 0..calls {
-                        aead.seal(Nonce96([calls * 2 + i; 12]), b"", &mut [0; 16])
-                            .unwrap();
+                        aead.seal_with_nonce(
+                            crate::cipher::SealNonce([calls * 2 + i; 12]),
+                            b"",
+                            &mut [0; 16],
+                        )
+                        .unwrap();
                         done += 1;
                     }
                 });
@@ -199,7 +215,11 @@ mod tests {
         let seal = |len: usize| {
             let key = AeadAlgorithm::Aes128Gcm.import_key(&[0; 16]).unwrap();
             Aead::new(&key)
-                .seal(Nonce96([2; 12]), b"", &mut alloc::vec![0; len])
+                .seal_with_nonce(
+                    crate::cipher::SealNonce([2; 12]),
+                    b"",
+                    &mut alloc::vec![0; len],
+                )
                 .unwrap();
         };
         assert!(fails(&|blocks| blocks.seal(1024, || {

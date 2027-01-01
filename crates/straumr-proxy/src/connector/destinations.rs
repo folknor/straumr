@@ -26,7 +26,7 @@ impl Destinations {
         let current = if proxy.scheme().resolves_locally() && target.ip().is_none() {
             let peer = (&*target.host(), target.port());
             let (first, rest) = attempt
-                .socks_destination(connector.network.as_ref(), peer, means)
+                .socks_destination(connector.config.network.as_ref(), peer, means)
                 .await?
                 .split();
             addresses = rest;
@@ -52,7 +52,7 @@ impl Destinations {
             addresses,
             rejected_family: None,
             tried: 1,
-            limit: connector.socks_addresses.get(),
+            limit: connector.config.socks_addresses.get(),
         })
     }
     pub fn renew(&self, permit: Option<&Permit>) -> bool {

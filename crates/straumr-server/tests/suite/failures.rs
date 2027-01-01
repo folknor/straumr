@@ -27,21 +27,17 @@ use straumr_http_core::h1::{ServerConn, ServerEvent};
 use straumr_server::{
     BodyError, BodyLimit, Cancelled, ConnectionError, EventSink, FailureCause, FinalStatus, Format,
     ListenerEvent, Method, OwnedRequestHead, Phase, Response, UploadLimit,
-    blocking::{self, Decision, Stream},
+    blocking::{self, Decision},
     web::{self, App, BodyFilter, Config, ContextInfo, Reply, Request, multipart::Limits, runtime},
 };
 use straumr_test_support::{AskedClock, HandClock, Peer, eventually, patience};
 
 use crate::support;
 
-#[path = "../failures/body_errors.rs"]
 mod body_errors;
-#[path = "../failures/cutoffs.rs"]
 mod cutoffs;
-#[path = "../failures/deadlines.rs"]
 mod deadlines;
 #[cfg(feature = "tls")]
-#[path = "../failures/tls_errors.rs"]
 mod tls_errors;
 
 use support::{BEYOND, End, Running, split, without_the_end};
@@ -301,8 +297,8 @@ fn a_filter_around_a_settled_answer_is_done_before_the_head() {
             async move { next.run(req).await.filter_body(tail) }
         });
         let (tx, events) = mpsc::sync_channel(8);
-        let wire = Memory::new(TOO_MUCH);
-        let out = Arc::clone(&wire.out);
+        let wire = crate::script::Wire(Memory::new(TOO_MUCH));
+        let out = Arc::clone(&wire.0.out);
         let info = ContextInfo::default();
         web::serve_connection(
             wire,
@@ -504,19 +500,14 @@ impl Memory {
         }
     }
 }
-impl Stream for Memory {
-    fn read_within(
-        &mut self,
-        buf: &mut [u8],
-        _: Duration,
-        _: straumr_base::time::Remaining,
-    ) -> io::Result<usize> {
+impl crate::script::Script for Memory {
+    fn receive(&mut self, buf: &mut [u8], _: Duration) -> io::Result<usize> {
         let n = buf.len().min(self.input.len());
         buf[..n].copy_from_slice(&self.input[..n]);
         self.input.drain(..n);
         Ok(n)
     }
-    fn write_within(&mut self, data: &[u8], _: straumr_base::time::Remaining) -> io::Result<usize> {
+    fn send(&mut self, data: &[u8], _: straumr_base::time::Remaining) -> io::Result<usize> {
         let mut out = self
             .out
             .lock()
@@ -526,12 +517,6 @@ impl Stream for Memory {
         }
         out.push(data.to_vec());
         Ok(data.len())
-    }
-    fn flush_within(&mut self, _: straumr_base::time::Remaining) -> io::Result<()> {
-        Ok(())
-    }
-    fn finish_writing(&mut self, _: straumr_base::time::Remaining) -> io::Result<()> {
-        Ok(())
     }
 }
 
@@ -584,7 +569,7 @@ fn a_producer_does_not_hide_that_the_client_left() {
             ));
             stop.shutdown();
             assert_eq!(
-                straumr_test_support::joined("server", patience(), serving).survivors,
+                straumr_test_support::joined("server", patience(), serving).survivors(),
                 0
             );
             assert!(without_the_end(events).is_empty());
@@ -602,8 +587,8 @@ fn a_standalone_driver_says_what_it_answered_and_returns_what_it_could_not() {
     });
     let (tx, events) = mpsc::sync_channel(8);
     let sink = EventSink::new(tx);
-    let mut stream = Memory::new(wire);
-    stream.breaks_after = 1;
+    let mut stream = crate::script::Wire(Memory::new(wire));
+    stream.0.breaks_after = 1;
     let mut info = ContextInfo::default();
     let id = straumr_server::ConnectionId::next();
     info.connection.id = Some(id);
@@ -627,8 +612,8 @@ fn a_standalone_driver_says_what_it_answered_and_returns_what_it_could_not() {
     }
     assert!(events.try_recv().is_err());
 
-    let mut stream = Memory::new(b"GET /\xff");
-    stream.breaks_after = 0;
+    let mut stream = crate::script::Wire(Memory::new(b"GET /\xff"));
+    stream.0.breaks_after = 0;
     let config = blocking::Config::default();
     let handler = |_: &straumr_server::RequestHead<'_>| -> Decision { panic!("no request") };
     let info = straumr_server::ConnectionInfo {
@@ -771,7 +756,7 @@ fn a_panic_of_an_upgrade_is_reported_wherever_its_stream_is() {
         drop(stream);
         stop.shutdown();
         assert_eq!(
-            straumr_test_support::joined("server", patience(), serving).survivors,
+            straumr_test_support::joined("server", patience(), serving).survivors(),
             0
         );
         assert!(without_the_end(events).is_empty(), "reported twice");
@@ -902,8 +887,8 @@ fn a_broken_listener_leaves_the_others_serving() {
         let ended = straumr_test_support::joined("server", patience(), serving).unwrap_err();
         let failure = straumr_server::blocking::ServeFailure::of(&ended).unwrap();
         assert_eq!(failure.error.kind(), ended.kind());
-        assert_eq!(failure.drain.reason, straumr_server::DrainReason::Clean);
-        assert_eq!(failure.drain.survivors, 0);
+        assert_eq!(failure.drain.reason(), straumr_server::DrainReason::Clean);
+        assert_eq!(failure.drain.survivors(), 0);
         let ended = failure
             .error
             .get_ref()
@@ -1029,7 +1014,7 @@ fn a_body_of_an_inner_app_is_reported_for_the_connection() {
         },
         ..ContextInfo::default()
     };
-    let wire = Memory::new(GET.as_bytes());
+    let wire = crate::script::Wire(Memory::new(GET.as_bytes()));
     web::serve_connection(
         wire,
         &app,
@@ -1054,8 +1039,10 @@ fn a_body_of_an_inner_app_is_reported_for_the_connection() {
 /// The writes of a reply with this many bytes, on both servers.
 fn writes(length: usize) -> [Vec<usize>; 2] {
     let body = vec![b'x'; length];
-    let wire = Memory::new(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n");
-    let out = Arc::clone(&wire.out);
+    let wire = crate::script::Wire(Memory::new(
+        b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n",
+    ));
+    let out = Arc::clone(&wire.0.out);
     let sizes = |out: &Mutex<Vec<Vec<u8>>>| {
         let out = out.lock().unwrap();
         let all = out.concat();
@@ -1073,8 +1060,10 @@ fn writes(length: usize) -> [Vec<usize>; 2] {
     web::serve_connection(wire, &app, Config::default(), info, Default::default()).unwrap();
     let web = sizes(&out);
 
-    let wire = Memory::new(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n");
-    let out = Arc::clone(&wire.out);
+    let wire = crate::script::Wire(Memory::new(
+        b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n",
+    ));
+    let out = Arc::clone(&wire.0.out);
     let config = blocking::Config::default();
     blocking::serve_connection(
         wire,

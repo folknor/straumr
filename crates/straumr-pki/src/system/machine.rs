@@ -124,6 +124,13 @@ impl<'a> CheckedTime<'a> {
 
 /// The path on which a platform accepted a server, and by whose trust. It goes from the
 /// server's certificate up to a trust anchor, each followed by its issuer.
+#[cfg_attr(
+    not(any(test, feature = "test-support", windows, target_os = "macos")),
+    expect(
+        dead_code,
+        reason = "only native bindings and fixtures construct paths"
+    )
+)]
 pub(crate) enum PlatformPath<'a> {
     /// The machine trusts the anchor, by its own rules and with whatever these make of the
     /// limits in it. More chains follow the first if the anchor is trusted because of
@@ -169,6 +176,7 @@ impl Machine {
         self.verifier.accepted_path(server, &self.extras)
     }
 
+    #[cfg(any(test, feature = "test-support", windows, target_os = "macos"))]
     pub(crate) fn new(verifier: impl PathVerifier + 'static, extras: Vec<Extra>) -> Self {
         Self {
             by_digest: extras

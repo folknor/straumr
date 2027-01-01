@@ -89,9 +89,9 @@ fn a_lost_write_is_kept_before_anything_of_the_transport_is_dropped() {
 #[test]
 fn a_write_that_takes_nothing_is_the_end_of_the_output() {
     let mut s = open(TLS13);
-    s.get_mut().void = true;
+    s.get_mut().write_piece = 0;
     assert_eq!(s.write(b"x").unwrap(), 1);
-    s.get_mut().void = false;
+    s.get_mut().write_piece = usize::MAX;
     for _ in 0..2 {
         assert_eq!(kind(s.write(b"x")), ErrorKind::WriteZero);
         assert_eq!(kind(s.flush()), ErrorKind::WriteZero);

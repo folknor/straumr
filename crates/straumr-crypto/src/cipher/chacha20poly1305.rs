@@ -14,36 +14,20 @@
 
 use super::chacha20::{self, BlockCounter, ChaCha20};
 #[cfg(target_arch = "x86_64")]
-use super::chacha20::{Interleave, PASS_BLOCKS, PASS_BYTES, simd512::xor_pass};
+use super::chacha20::{Interleave, PASS_BLOCKS, PASS_BYTES, x86_avx512f::xor_pass};
 use super::open_guard::{Direction, Open, Progress, Seal};
 #[cfg(target_arch = "x86_64")]
-use super::poly1305::ifma::Stitch;
-use super::poly1305::{Aligned, Backend, Poly1305};
+use super::poly1305::x86_avx512_ifma::Stitch;
+use super::poly1305::{Aligned, Backend, OneTimeKey, Poly1305};
 use super::{AeadError, AeadLengthError, AeadTag, Nonce96, TagMismatch};
 #[cfg(target_arch = "x86_64")]
 use crate::cpu::{self, Avx512Ifma};
 use crate::kernels::Selection;
 use straumr_base::wipe::Zeroizing;
 
-/// Per-message Poly1305 key. In production only the AEAD key derivation
-/// constructs it. A bench build has [`ChaChaPoly1305Parts`] beside that.
-pub(super) struct OneTimeKey(pub(super) Zeroizing<[u8; 32]>);
-
-crate::secret_type!(OneTimeKey, 0);
 crate::secret_type!(ChaCha20Poly1305, cipher);
 #[cfg(straumr_bench)]
 crate::secret_type!(ChaChaPoly1305Parts, 0);
-impl OneTimeKey {
-    pub(super) fn bytes(&self) -> &[u8; 32] {
-        &self.0
-    }
-
-    #[cfg(test)]
-    pub(super) fn from_test_vector(key: &[u8; 32]) -> Self {
-        Self(Zeroizing::new(*key))
-    }
-}
-
 /// A ChaCha20-Poly1305 AEAD context keyed with a 256-bit key.
 ///
 /// The 256-bit key is wiped on drop: the only key material this type holds is
@@ -375,6 +359,12 @@ only one tip for the future, sunscreen would be it.",
         assert_eq!(tag.0, from_hex::<16>("1ae10b594f09e26a7e902ecbd0600691"));
     }
 
+    crate::cpu::observed::kernel_suite! {
+        fn matches_two_pass_reference => against_two_pass;
+        "x86_64" {
+            CHACHA20POLY1305_STITCHED_LOOP: IFMA_WITHOUT_VL;
+        }
+    }
     /// The AEAD (stitched loop where available, two passes otherwise) must
     /// match an independent composition of the ChaCha20 and Poly1305
     /// primitives - keystream from counter 1, MAC over the padded AAD,
@@ -386,19 +376,11 @@ only one tip for the future, sunscreen would be it.",
     ///
     /// Runs at every capability level, so each pair of ChaCha20 and Poly1305
     /// kernels a CPU can have is composed at least once.
-    #[test]
-    fn matches_two_pass_reference() {
-        let ran = crate::cpu::observed::at_every_level("chacha20poly1305", || {
+    fn against_two_pass() -> crate::cpu::observed::Coverage {
+        crate::cpu::observed::at_every_level("chacha20poly1305", || {
             rfc8439_seal();
             compare_with_two_pass_reference();
-        });
-        #[cfg(target_arch = "x86_64")]
-        ran.expect(
-            crate::cpu::levels::Level::IFMA_WITHOUT_VL,
-            crate::cpu::observed::Kernel::CHACHA20POLY1305_STITCHED_LOOP,
-        );
-        #[cfg(not(target_arch = "x86_64"))]
-        let _ = ran;
+        })
     }
 
     fn compare_with_two_pass_reference() {
@@ -503,13 +485,13 @@ only one tip for the future, sunscreen would be it.",
             assert!(unwound.is_err() && reached.get());
             assert!(buffer == ciphertext);
         });
-        #[cfg(target_arch = "x86_64")]
-        ran.expect(
-            crate::cpu::levels::Level::IFMA_WITHOUT_VL,
-            crate::cpu::observed::Kernel::CHACHA20POLY1305_STITCHED_LOOP,
-        );
-        #[cfg(not(target_arch = "x86_64"))]
-        let _ = ran;
+        ran.expect_all(&[
+            #[cfg(target_arch = "x86_64")]
+            (
+                crate::cpu::levels::Level::IFMA_WITHOUT_VL,
+                crate::cpu::observed::Kernel::CHACHA20POLY1305_STITCHED_LOOP,
+            ),
+        ]);
     }
 
     /// The shared length guard accepts exactly `MAX_PLAINTEXT_LEN`. One

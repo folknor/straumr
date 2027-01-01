@@ -8,7 +8,7 @@
 
 use super::config::ConfigError;
 use super::crypto::{SuiteParams, default_suites};
-use super::groups::NamedGroup;
+use super::groups::{Group12, NamedGroup};
 use super::policy::groups;
 use super::{ProtocolVersion, SupportedCipherSuite};
 use crate::signature_registry::{
@@ -206,11 +206,7 @@ impl Offer {
             |s: &SignatureScheme| [&new, &old_rsa, &old_ecdsa].iter().any(|l| l.contains(s));
         Ok(Self {
             versions,
-            groups: if versions == Versions::Tls12 {
-                groups::in_tls12(wanted.groups)
-            } else {
-                wanted.groups.to_vec()
-            },
+            groups: Groups::new(wanted.groups, versions),
             first_shares: if versions == Versions::Tls12 {
                 Vec::new()
             } else {
@@ -227,12 +223,41 @@ impl Offer {
     }
 }
 
+/// The single ordered advertisement and the exchanges available if TLS 1.2 wins.
+/// Only the final version set accounts for restrictions on signatures as well as suites.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Groups {
+    offered: Vec<NamedGroup>,
+    legacy: Vec<Group12>,
+}
+impl Groups {
+    pub(crate) fn new(wanted: &[NamedGroup], versions: Versions) -> Self {
+        let legacy: Vec<_> = if versions == Versions::Tls13 {
+            Vec::new()
+        } else {
+            wanted.iter().filter_map(|g| g.tls12()).collect()
+        };
+        let offered = if versions == Versions::Tls12 {
+            legacy.iter().copied().map(Group12::name).collect()
+        } else {
+            wanted.to_vec()
+        };
+        Self { offered, legacy }
+    }
+    pub(crate) fn offered(&self) -> &[NamedGroup] {
+        &self.offered
+    }
+    pub(crate) fn tls12(&self) -> &[Group12] {
+        &self.legacy
+    }
+}
+
 /// What a server serves.
 #[derive(Clone, Debug)]
 pub(crate) struct ServerPlan {
     pub versions: Versions,
     /// Best first.
-    pub groups: Vec<NamedGroup>,
+    pub groups: Groups,
     /// Those of TLS 1.2 are of the kind that the server's key needs.
     pub suites: Vec<SuiteParams>,
 }
@@ -249,11 +274,7 @@ impl ServerPlan {
         suites.retain(|s| versions.each().contains(&s.version()));
         Ok(Self {
             versions,
-            groups: if versions == Versions::Tls12 {
-                groups::in_tls12(wanted.groups)
-            } else {
-                wanted.groups.to_vec()
-            },
+            groups: Groups::new(wanted.groups, versions),
             suites,
         })
     }
@@ -462,7 +483,7 @@ mod tests {
         let plan = plan(Versions::Both, PUBLIC, None, &policy).unwrap();
         let expected = (Versions::Tls13, false, false, alloc::vec![P384]);
         assert_eq!(offer(&plan), expected);
-        assert_eq!(plan.groups, PUBLIC);
+        assert_eq!(plan.groups(), PUBLIC);
         assert_eq!(plan.cipher_suites.len(), 3);
         assert_eq!(
             super::tests::plan(Versions::Tls12, PUBLIC, None, &policy),
@@ -570,9 +591,20 @@ mod tests {
                 Versions::Tls12
             };
             plan(range, &groups, Some(&suites), &policy).map(|plan| {
+                let expected =
+                    self.groups.iter().copied().filter(|g| {
+                        plan.versions != Versions::Tls13 && !matches!(g, 0x11ec | 0x11ed)
+                    });
+                assert!(
+                    plan.groups
+                        .tls12()
+                        .iter()
+                        .map(|g| g.name().codepoint())
+                        .eq(expected)
+                );
                 (
                     plan.versions,
-                    plan.groups.iter().map(|g| g.codepoint()).collect(),
+                    plan.groups().iter().map(|g| g.codepoint()).collect(),
                     plan.cipher_suites.iter().map(|s| s.codepoint()).collect(),
                     plan.signature_schemes
                         .iter()

@@ -7,15 +7,12 @@
 
 use super::{
     BodyToken, CloseReason, Persistence, RequestHead, ResponseSource, Version,
-    encoder::Encoder,
+    encoder::StreamFraming,
     lines::{CLOSE, push_framing, write_status_line},
 };
 use crate::{
-    BodyLength, HandOff, InvalidState, OutgoingBody, Output, UsageError,
-    field_line::write_field,
-    message::{Announced, ResponseRules},
-    method::Kind,
-    status::ResponseKind,
+    HandOff, InvalidState, OutgoingBody, Output, UsageError, field_line::write_field,
+    message::ResponseRules, method::Kind, status::ResponseKind,
 };
 
 /// What a response answers.
@@ -74,19 +71,22 @@ pub(super) struct HeadPlan {
 }
 
 #[derive(Clone, Copy)]
+// Receiving framing cannot describe this: a HEAD can declare a nonzero
+// length and send nothing. Raw data owns its one length, while a stream
+// acquires a counter only after its head has been written.
 pub(super) enum Delivery {
     /// The head is all there is, with the framing that it declares.
-    Suppressed(Option<Encoder>),
+    Suppressed(Option<StreamFraming>),
     Raw(u64),
-    Stream(BodyToken, Encoder),
+    Stream(BodyToken, StreamFraming),
 }
 
 impl Delivery {
-    fn framing(self) -> Option<Encoder> {
+    fn framing(self) -> Option<StreamFraming> {
         match self {
             Self::Suppressed(meta) => meta,
-            Self::Raw(n) => Some(Encoder::Length(BodyLength::new(n))),
-            Self::Stream(_, encoder) => Some(encoder),
+            Self::Raw(n) => Some(StreamFraming::Length(n)),
+            Self::Stream(_, framing) => Some(framing),
         }
     }
 }
@@ -105,20 +105,11 @@ impl HeadPlan {
         let kind = rules.kind;
         let announced = rules.announce(body)?;
         let mut persistence = to.persistence(kind, response)?;
-        let framing = match announced {
-            Announced::Nothing => None,
-            Announced::Length(n) => Some(Encoder::Length(BodyLength::new(n))),
-            Announced::Unmeasured if to.version == Version::Http10 => {
-                // HEAD ends at the blank line even without a known length.
-                // Whatever else ends the connection, the driver has to know
-                // that its end is still part of this reply.
-                if kind == ResponseKind::Body {
-                    persistence = Persistence::CloseAfter(CloseReason::UntilClose);
-                }
-                Some(Encoder::CloseDelimited)
-            }
-            Announced::Unmeasured => Some(Encoder::Chunked),
-        };
+        let framing = StreamFraming::resolve(announced, to.version);
+        // A HEAD declaration never needs an actual closing delimiter.
+        if framing == Some(StreamFraming::UntilClose) && kind == ResponseKind::Body {
+            persistence = Persistence::CloseAfter(CloseReason::UntilClose);
+        }
 
         // The engine alone decides whether content follows the head. An
         // answer without content (HEAD, 1xx, 204, 304, a tunnel) keeps the
@@ -151,9 +142,7 @@ impl HeadPlan {
         out: &mut (impl Output + ?Sized),
     ) {
         write_status_line(out, response.status.as_status());
-        if let Some(encoder) = self.delivery.framing() {
-            push_framing(out, encoder);
-        }
+        push_framing(out, self.delivery.framing());
         match self.persistence {
             Persistence::CloseAfter(_) => out.put(CLOSE),
             Persistence::KeepAlive if self.version == Version::Http10 => {

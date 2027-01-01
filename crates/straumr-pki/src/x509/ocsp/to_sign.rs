@@ -134,7 +134,7 @@ pub(crate) fn encode_response(mut bocsp: Vec<u8>, certs: &[Vec<u8>]) -> Vec<u8> 
     let response_bytes = encode_sequence(&rb);
 
     // OCSPResponse ::= SEQUENCE { responseStatus, [0] responseBytes }.
-    let status = encode_enumerated(SmallCode::new(SUCCESSFUL).expect("small status"));
+    let status = encode_enumerated(const { SmallCode::new(SUCCESSFUL).expect("small status") });
     let mut out = Vec::new();
     out.extend_from_slice(&status);
     out.extend_from_slice(&encode_context::<0>(&response_bytes));

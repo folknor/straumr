@@ -2,6 +2,7 @@
 //! released, and nothing about the plaintext.
 use super::*;
 use crate::cpu::observed::at_every_level;
+use crate::cpu::{levels::Level, observed::Kernel};
 use crate::memcheck::{all_hidden, check, hidden, hide, reveal};
 use alloc::vec;
 
@@ -30,7 +31,9 @@ fn authenticated() {
                 for len in LENGTHS {
                     let mut sealed = vec![7; len];
                     hide(&mut sealed[..]);
-                    let mut tag = aead.seal(nonce, b"header", &mut sealed).unwrap();
+                    let mut tag = aead
+                        .seal_with_nonce(crate::cipher::SealNonce(nonce.0), b"header", &mut sealed)
+                        .unwrap();
                     assert_eq!(hidden(&sealed), len);
                     assert!(all_hidden(&tag.0));
                     // Both go to the peer.
@@ -52,42 +55,29 @@ fn authenticated() {
                 }
             }
         })
-        .expect(
-            crate::cpu::levels::Level::WESTMERE,
-            crate::cpu::observed::Kernel::GCM_XMM_SEAL,
-        )
-        .expect(
-            crate::cpu::levels::Level::WESTMERE,
-            crate::cpu::observed::Kernel::GCM_XMM_OPEN,
-        )
-        .expect(
-            crate::cpu::levels::Level::WESTMERE,
-            crate::cpu::observed::Kernel::AES_ENCRYPT_BLOCKS,
-        )
-        .expect(
-            crate::cpu::levels::Level::WESTMERE,
-            crate::cpu::observed::Kernel::CHACHA_XMM_APPLY_SSSE3,
-        )
-        .expect(
-            crate::cpu::levels::Level::SANDYBRIDGE,
-            crate::cpu::observed::Kernel::CHACHA_XMM_APPLY_AVX,
-        )
-        .expect(
-            crate::cpu::levels::Level::HASWELL,
-            crate::cpu::observed::Kernel::CHACHA_SIMD_APPLY_KEYSTREAM,
-        )
-        .expect(
-            crate::cpu::levels::Level::HASWELL,
-            crate::cpu::observed::Kernel::POLY_SIMD_BLOCKS,
-        );
+        .expect_all(&[
+            (Level::WESTMERE, Kernel::GCM_XMM_SEAL),
+            (Level::WESTMERE, Kernel::GCM_XMM_OPEN),
+            (Level::WESTMERE, Kernel::AES_ENCRYPT_BLOCKS),
+            (Level::WESTMERE, Kernel::CHACHA_XMM_APPLY_SSSE3),
+            (Level::SANDYBRIDGE, Kernel::CHACHA_XMM_APPLY_AVX),
+            (Level::HASWELL, Kernel::CHACHA_SIMD_APPLY_KEYSTREAM),
+            (Level::HASWELL, Kernel::POLY_SIMD_BLOCKS),
+        ]);
     });
 }
 
-/// CBC, and the padding that `ct` strips from what it decrypts.
+/// CBC, and the padding that CBC strips from what it decrypts.
 #[test]
 #[ignore = "requires Valgrind Memcheck and a release build"]
 fn chained_blocks() {
     check("cipher::memcheck::chained_blocks", || {
+        for (pad, end) in [(1, Some(31)), (16, Some(16)), (0, None), (17, None)] {
+            let mut bytes = [pad; 32];
+            hide(&mut bytes);
+            assert_eq!(cbc::pkcs7_unpad(&bytes), end);
+            assert_eq!(hidden(&bytes), 32);
+        }
         at_every_level("CBC", || {
             let mut key = straumr_base::wipe::Zeroizing::new([0x42; 32]);
             hide(&mut key[..]);
@@ -101,16 +91,12 @@ fn chained_blocks() {
                 cbc().decrypt(&mut data).unwrap();
                 assert!(all_hidden(&data));
                 let end = (1..=16).contains(&pad).then(|| len - usize::from(pad));
-                assert_eq!(crate::cipher::pkcs7_unpad(&data), end);
+                assert_eq!(cbc::pkcs7_unpad(&data), end);
             }
         })
-        .expect(
-            crate::cpu::levels::Level::WESTMERE,
-            crate::cpu::observed::Kernel::AES_ENCRYPT_BLOCK,
-        )
-        .expect(
-            crate::cpu::levels::Level::WESTMERE,
-            crate::cpu::observed::Kernel::AES_DECRYPT_BLOCKS,
-        );
+        .expect_all(&[
+            (Level::WESTMERE, Kernel::AES_ENCRYPT_BLOCK),
+            (Level::WESTMERE, Kernel::AES_DECRYPT_BLOCKS),
+        ]);
     });
 }

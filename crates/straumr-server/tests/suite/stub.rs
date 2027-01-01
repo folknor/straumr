@@ -282,7 +282,11 @@ fn stub_uses_driver_expectation_policy_and_date() {
             rules,
             Config {
                 exchange: straumr_server::ExchangeConfig {
-                    route_unknown_expectations: route,
+                    unknown_expectations: if route {
+                        straumr_server::UnknownExpectations::Route
+                    } else {
+                        straumr_server::UnknownExpectations::Refuse
+                    },
                     ..Default::default()
                 },
                 transport: straumr_server::TransportConfig {

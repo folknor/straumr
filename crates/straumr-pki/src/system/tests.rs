@@ -70,7 +70,9 @@ fn root_with(name: &str, key: &EcdsaPrivateKey, extensions: &[Extension]) -> Cer
 /// The trust of a machine whose verifier is `verifier`, with these extra roots.
 fn trusting(verifier: impl PathVerifier + 'static, extras: Vec<Extra>) -> SystemTrust {
     let machine = Machine::new(verifier, extras);
-    SystemTrust(super::Backend::Platform(alloc::sync::Arc::new(machine)))
+    SystemTrust(super::SystemVerifier::Platform(alloc::sync::Arc::new(
+        machine,
+    )))
 }
 
 #[test]
@@ -144,7 +146,7 @@ fn system_extra_roots_are_what_a_store_takes() {
     use crate::{StoreError, x509::KeyUsageBit};
     use straumr_crypto::mldsa;
     let ec = key();
-    let ml = mldsa::PrivateKey::from_seed(mldsa::ParameterSet::MlDsa44, &[4; 32]);
+    let ml = mldsa::MlDsaPrivateKey::from_seed(mldsa::ParameterSet::MlDsa44, &[4; 32]);
     let (ec, ml) = (CertSigner::Ecdsa(&ec), CertSigner::MlDsa(&ml));
     let critical = |id: Oid<'_>, value: &[u8]| Extension {
         oid: id.into(),
@@ -375,7 +377,9 @@ impl Pki {
         let (ca_name, issuer_name) = names();
         let usage = key_usage(Ku::KEY_CERT_SIGN | Ku::CRL_SIGN).unwrap();
         let mut extensions = vec![
-            basic_constraints(crate::x509::DeclaredRole::Ca { path_len }),
+            basic_constraints(crate::x509::DeclaredRole::Ca {
+                path_len: path_len.map(crate::x509::CertificateCount),
+            }),
             usage,
         ];
         extensions.extend(limit);
@@ -554,7 +558,7 @@ fn ask_under(
     {
         let ders = extras.iter().map(|c| c.to_der().to_vec());
         let trust = test_trust(ders);
-        let crate::system::SystemVerifier::Installed(roots) = trust.verifier() else {
+        let crate::system::SystemVerifier::Installed { roots, .. } = trust.verifier() else {
             panic!("expected installed roots")
         };
         let policy = crate::CertificatePolicy::new(roots)
@@ -810,7 +814,7 @@ fn limits() -> Vec<Limit> {
             None,
             Some(
                 policy_constraints(crate::x509::extension::PolicyCounters {
-                    require_explicit: Some(0),
+                    require_explicit: Some(crate::x509::CertificateCount(0)),
                     inhibit_mapping: None,
                 })
                 .unwrap(),
@@ -976,6 +980,11 @@ fn skipped_total_survives_sampling() {
     std::fs::write(&file, good + &bad.repeat(65)).unwrap();
     let plan = crate::RootPlan::with_overrides(Some(&file), Some(&[]));
     let trust = SystemTrust::built_in(Vec::new(), &plan).unwrap();
+    assert!(!trust.blocks());
+    assert!(matches!(
+        trust.verifier(),
+        super::SystemVerifier::Installed { .. }
+    ));
     let report = trust.installed_report().unwrap();
     assert_eq!((report.skipped().len(), report.skipped_count()), (64, 65));
 }

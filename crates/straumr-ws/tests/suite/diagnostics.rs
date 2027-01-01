@@ -8,7 +8,7 @@ use straumr_test_support::observed;
 use straumr_ws::model::WsFailure;
 use straumr_ws::telemetry::Event;
 use straumr_ws::{
-    AcceptPolicy, CloseCode, Connection, ConnectionOptions, Keepalive, Limits, Millis,
+    AcceptPolicy, CloseCode, Connection, ConnectionOptions, Keepalive, Limits, Moment,
     PolicyRefusal, RequestRefusal, Role, ServerHandshake, WsError,
 };
 
@@ -193,15 +193,18 @@ fn a_time_that_runs_out_is_told_by_its_name() {
             let mut conn = ConnectionOptions::new()
                 .with_keepalive(Keepalive::new().with_idle_timeout(Duration::from_secs(1)))
                 .server();
-            conn.on_time(Millis(0)).unwrap();
-            assert_eq!(conn.on_time(Millis(1000)), Err(WsError::IdleTimeout));
+            conn.on_time(Moment::ZERO).unwrap();
+            assert_eq!(
+                conn.on_time(Moment::from_millis(1000)),
+                Err(WsError::IdleTimeout)
+            );
             conn
         },
         |conn| failed(conn, Role::Server, WsFailure::IdleTimeout),
     );
     let connection = conn.id();
     tells(
-        || conn.on_time(Millis(6000)).unwrap(),
+        || conn.on_time(Moment::from_millis(6000)).unwrap(),
         |_| vec![Event::WsCloseTimeout { connection }],
     );
 
@@ -210,8 +213,11 @@ fn a_time_that_runs_out_is_told_by_its_name() {
             let mut conn = Connection::server();
             conn.feed_all(&common::client_frame(2, false, b"partial"));
             assert!(matches!(conn.poll(), Ok(straumr_ws::Event::NeedInput)));
-            conn.on_time(Millis(0)).unwrap();
-            assert_eq!(conn.on_time(Millis(60_000)), Err(WsError::MessageTimeout));
+            conn.on_time(Moment::ZERO).unwrap();
+            assert_eq!(
+                conn.on_time(Moment::from_millis(60_000)),
+                Err(WsError::MessageTimeout)
+            );
             conn
         },
         |conn| failed(conn, Role::Server, WsFailure::MessageTimeout),

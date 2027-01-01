@@ -1,6 +1,11 @@
-//! What the integration tests of straumr-ws and its fuzz targets share. The unit tests of
-//! straumr-ws have other types than this crate, which stands on the finished library.
+//! Shared WebSocket test peers, frames and connection drivers. Unit tests
+//! can use the stream and wire helpers directly. The connection helpers
+//! use the types of the separately built library, as do the integration
+//! tests and fuzz targets.
 #![forbid(unsafe_code)]
+
+pub mod frames;
+pub mod line;
 
 use std::sync::atomic::{AtomicU32, Ordering};
 

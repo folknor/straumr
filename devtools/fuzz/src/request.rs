@@ -294,7 +294,7 @@ fn json(data: &[u8], marks: &mut Marks) {
         };
         assert_eq!(
             (position.line, position.column),
-            (line, before.len() - begin + 1)
+            (line, std::num::NonZeroUsize::new(before.len() - begin + 1))
         );
     }
 }

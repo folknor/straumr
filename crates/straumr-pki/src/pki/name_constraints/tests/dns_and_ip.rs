@@ -347,7 +347,9 @@ fn build_chain_with_nc(
         Certificate::fixture_self(&root_signer, &root_name, &validity(), 1, &root_exts).unwrap();
 
     let int_exts: alloc::vec::Vec<Extension> = alloc::vec![
-        basic_constraints(crate::x509::DeclaredRole::Ca { path_len: Some(0) }),
+        basic_constraints(crate::x509::DeclaredRole::Ca {
+            path_len: Some(crate::x509::CertificateCount(0))
+        }),
         key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN).unwrap(),
         nc_ext,
     ];

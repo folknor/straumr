@@ -6,6 +6,8 @@
 //! at the runtime cipher-suite boundary.
 
 mod aead;
+mod record_key;
+pub(crate) use record_key::{Opener, Sealer};
 pub(crate) mod aead12;
 mod hash;
 pub(crate) mod kex;

@@ -26,29 +26,12 @@ cpu::entry! { AesNi => @AES_DECRYPT_BLOCKS
     /// Inverse permutation over the independent blocks of `blocks`.
     pub(super) fn decrypt_blocks{S: Schedule}[S](round_keys: &S, blocks: &mut [[u8; 16]]) = decrypt_many;
 }
-#[cfg(test)]
-cpu::entry! { AesNi => @AES_AES_ROUND
-    /// One bare AES round.
-    pub(super) fn aes_round(state: [u8; 16], rk: [u8; 16]) -> [u8; 16] = aes_round_kernel;
-}
 
 /// Loads round key `i` (one complete block) into a 128-bit register.
 #[inline]
 #[target_feature(enable = "sse2")]
 fn rk(rk: &impl Schedule, i: usize) -> __m128i {
     cpu::from_array(&rk.keys()[i])
-}
-
-/// One bare AES round (AESENC): `MixColumns(ShiftRows(SubBytes(state))) ⊕ rk`.
-#[target_feature(enable = "aes,sse2")]
-#[cfg(test)]
-fn aes_round_kernel(state: [u8; 16], rk: [u8; 16]) -> [u8; 16] {
-    let s = cpu::from_array(&state);
-    let k = cpu::from_array(&rk);
-    let r = _mm_aesenc_si128(s, k);
-    let mut out = [0u8; 16];
-    cpu::to_array(&mut out, r);
-    out
 }
 
 /// SubWord for the key schedule: `AESKEYGENASSIST` with a zero round constant
@@ -250,8 +233,10 @@ mod tests {
             Level::ALDERLAKE,
             Level::ICELAKE,
         ] {
-            ran.expect(level, Kernel::AES_ENCRYPT_BLOCKS)
-                .expect(level, Kernel::AES_DECRYPT_BLOCKS);
+            ran.expect_all(&[
+                (level, Kernel::AES_ENCRYPT_BLOCKS),
+                (level, Kernel::AES_DECRYPT_BLOCKS),
+            ]);
         }
     }
 
@@ -302,8 +287,10 @@ mod tests {
             Level::ALDERLAKE,
             Level::ICELAKE,
         ] {
-            ran.expect(level, Kernel::AES_ENCRYPT_BLOCK)
-                .expect(level, Kernel::AES_DECRYPT_BLOCKS);
+            ran.expect_all(&[
+                (level, Kernel::AES_ENCRYPT_BLOCK),
+                (level, Kernel::AES_DECRYPT_BLOCKS),
+            ]);
         }
     }
 }

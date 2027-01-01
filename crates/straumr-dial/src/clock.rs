@@ -3,40 +3,58 @@ use crate::Driver;
 use std::sync::Arc;
 use straumr_base::time::Clock;
 
-impl Driver {
-    /// The driver's own clock: [`SystemClock`](straumr_host::SystemClock), or that of the Tokio
-    /// runtime this is called in.
-    ///
-    /// # Panics
-    ///
-    /// With the Tokio driver outside a live runtime with timers.
-    #[must_use]
-    pub fn clock(self) -> Arc<dyn Clock> {
-        self.try_clock().expect("the Tokio driver needs a runtime")
+/// The driver could not obtain its default clock.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum ClockError {
+    #[cfg(feature = "tokio")]
+    Tokio(straumr_host::TokioUnavailable),
+}
+impl std::fmt::Display for ClockError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the driver clock is unavailable")
     }
-
-    /// None without a live Tokio timer driver. Socket registration also requires I/O.
-    pub fn try_clock(self) -> Option<Arc<dyn Clock>> {
-        Some(match self {
-            #[cfg(feature = "blocking")]
-            Self::Blocking => Arc::clone(straumr_host::SystemClock::shared()),
+}
+impl std::error::Error for ClockError
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match *self {
             #[cfg(feature = "tokio")]
-            Self::Tokio => runtime_clock(&tokio::runtime::Handle::try_current().ok()?)?,
-        })
+            Self::Tokio(ref cause) => Some(cause),
+        }
     }
 }
 
-#[cfg(feature = "tokio")]
-pub fn runtime_clock(runtime: &tokio::runtime::Handle) -> Option<Arc<dyn Clock>> {
-    Some(Arc::new(
-        straumr_host::TokioClock::try_new(runtime.clone()).ok()?,
-    ))
+impl straumr_base::QuotesNobody for ClockError {}
+
+impl Driver {
+    /// The system clock for blocking calls, or the clock of the current
+    /// Tokio runtime. Tokio needs live timers. Socket registration also
+    /// needs I/O. With aborting panics enable both before use.
+    pub fn try_clock(self) -> Result<Arc<dyn Clock>, ClockError> {
+        Ok(match self {
+            #[cfg(feature = "blocking")]
+            Self::Blocking => Arc::clone(straumr_host::SystemClock::shared()),
+            #[cfg(feature = "tokio")]
+            Self::Tokio => {
+                Arc::new(straumr_host::TokioClock::try_current().map_err(ClockError::Tokio)?)
+            }
+        })
+    }
 }
 
 #[cfg(all(test, feature = "tokio"))]
 #[test]
 fn pausable_runtime_clocks_keep_distinct_identities() {
-    assert!(Driver::Tokio.try_clock().is_none());
+    assert!(matches!(
+        Driver::Tokio.try_clock(),
+        Err(ClockError::Tokio(
+            straumr_host::TokioUnavailable::NoRuntime(_)
+        ))
+    ));
     let runtime = || {
         tokio::runtime::Builder::new_current_thread()
             .enable_time()
@@ -45,11 +63,11 @@ fn pausable_runtime_clocks_keep_distinct_identities() {
             .unwrap()
     };
     let (one, two) = (runtime(), runtime());
-    let first = one.block_on(async { Driver::Tokio.clock() });
-    let second = two.block_on(async { Driver::Tokio.clock() });
+    let first = one.block_on(async { Driver::Tokio.try_clock().unwrap() });
+    let second = two.block_on(async { Driver::Tokio.try_clock().unwrap() });
     assert!(!straumr_base::time::same_time(&first, &second));
     assert!(straumr_base::time::same_time(
         &first,
-        &runtime_clock(one.handle()).unwrap()
+        &one.block_on(async { Driver::Tokio.try_clock().unwrap() })
     ));
 }

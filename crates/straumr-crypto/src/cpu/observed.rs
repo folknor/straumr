@@ -45,6 +45,8 @@ pub(super) use compiled_in;
 /// Declares the identity of the entry `$name`.
 macro_rules! declare {
     ($Token:ident $id:ident $name:ident) => {
+        #[cfg(test)]
+        const _: () = $crate::cpu::observed::Expected::$id;
         impl $crate::cpu::observed::Kernel {
             pub(crate) const $id: Self = Self {
                 path: concat!(module_path!(), "::", stringify!($name)),

@@ -433,3 +433,7 @@ fn ntlm_without_random_numbers_sends_no_answer() {
     assert_eq!(second.len(), 3, "{second:?}");
     assert!(second[2].contains(AUTHENTICATE));
 }
+
+mod tunnel;
+
+mod parked;

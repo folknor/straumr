@@ -1,5 +1,4 @@
 use super::*;
-use straumr_base::time::Remaining;
 
 /// A client that asks for something and whose end the test decides on.
 struct Leaver<'a> {
@@ -10,7 +9,19 @@ struct Leaver<'a> {
     finish: &'a dyn Fn(Duration) -> io::Result<()>,
 }
 impl Stream for Leaver<'_> {
-    fn read_within(&mut self, buf: &mut [u8], _: Duration, left: Remaining) -> io::Result<usize> {
+    fn write_policy(&self) -> crate::blocking::WritePolicy {
+        crate::blocking::WritePolicy::Whole
+    }
+    fn has_left(&self) -> bool {
+        true
+    }
+    fn read_within(
+        &mut self,
+        buf: &mut [u8],
+        _: Duration,
+        left: crate::blocking::Bounds<'_>,
+    ) -> io::Result<usize> {
+        let left = left.left();
         match self.then {
             Some(kind) if self.input.is_empty() => {
                 if kind == io::ErrorKind::WouldBlock {
@@ -21,13 +32,14 @@ impl Stream for Leaver<'_> {
             _ => self.input.read(buf),
         }
     }
-    fn write_within(&mut self, data: &[u8], _: Remaining) -> io::Result<usize> {
+    fn write_within(&mut self, data: &[u8], _: crate::blocking::Bounds<'_>) -> io::Result<usize> {
         Ok(data.len())
     }
-    fn flush_within(&mut self, _: Remaining) -> io::Result<()> {
+    fn flush_within(&mut self, _: crate::blocking::Bounds<'_>) -> io::Result<()> {
         Ok(())
     }
-    fn finish_writing(&mut self, left: Remaining) -> io::Result<()> {
+    fn finish_writing(&mut self, left: crate::blocking::Bounds<'_>) -> io::Result<()> {
+        let left = left.left();
         (self.finish)(left.capped(straumr_base::time::MAX_WAIT))
     }
 }
@@ -114,17 +126,32 @@ fn only_its_own_time_ends_a_connection_that_discards() {
     }
     struct Reads(std::sync::Arc<Later>, fn() -> io::Error);
     impl Stream for Reads {
-        fn read_within(&mut self, _: &mut [u8], _: Duration, _: Remaining) -> io::Result<usize> {
+        fn write_policy(&self) -> crate::blocking::WritePolicy {
+            crate::blocking::WritePolicy::Whole
+        }
+        fn has_left(&self) -> bool {
+            true
+        }
+        fn read_within(
+            &mut self,
+            _: &mut [u8],
+            _: Duration,
+            _: crate::blocking::Bounds<'_>,
+        ) -> io::Result<usize> {
             self.0.0.store(1, std::sync::atomic::Ordering::Relaxed);
             Err((self.1)())
         }
-        fn write_within(&mut self, data: &[u8], _: Remaining) -> io::Result<usize> {
+        fn write_within(
+            &mut self,
+            data: &[u8],
+            _: crate::blocking::Bounds<'_>,
+        ) -> io::Result<usize> {
             Ok(data.len())
         }
-        fn flush_within(&mut self, _: Remaining) -> io::Result<()> {
+        fn flush_within(&mut self, _: crate::blocking::Bounds<'_>) -> io::Result<()> {
             Ok(())
         }
-        fn finish_writing(&mut self, _: Remaining) -> io::Result<()> {
+        fn finish_writing(&mut self, _: crate::blocking::Bounds<'_>) -> io::Result<()> {
             Ok(())
         }
     }
@@ -173,7 +200,11 @@ fn a_stop_excuses_what_goes_wrong_behind_the_goodbye() {
         let inbound = source::Inbound::Plain(endpoint::Endpoint::Tcp(socket));
         let (tx, events) = mpsc::sync_channel(4);
         let sink = EventSink::new(tx);
-        let mut slot = Slot::register(&inbound, true, hand::clock());
+        let mut slot = Slot::register(
+            &inbound,
+            crate::blocking::listener::Registration::Head,
+            hand::clock(),
+        );
         slot.whose.events = sink.weak();
         let slot = Arc::new(slot);
         hand::reset();

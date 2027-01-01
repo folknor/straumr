@@ -57,8 +57,13 @@ impl ClientHandshake {
     where
         I: IntoIterator<Item = (&'h str, &'h [u8])>,
     {
-        let head = OwnedResponseHead::build(Method::GET, status, headers, &Limits::ceilings())
-            .map_err(crate::opening::head::response_error)?;
+        let head = OwnedResponseHead::build(
+            straumr_http_core::h1::ResponseContext::origin(Method::GET),
+            status,
+            headers,
+            &Limits::ceilings(),
+        )
+        .map_err(crate::opening::head::response_error)?;
         self.verify_http(&head.view())
     }
 

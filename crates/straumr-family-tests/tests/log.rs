@@ -78,11 +78,10 @@ fn each_event_level_can_enable_diagnostics() {
     let drained = |survivors| {
         Event::new(straumr_server::telemetry::Event::ServerDrained {
             server,
-            survivors,
-            reason: if survivors == 0 {
-                straumr_server::model::DrainReason::Clean
+            report: if survivors == 0 {
+                straumr_server::DrainReport::Clean
             } else {
-                straumr_server::model::DrainReason::Expired
+                straumr_server::DrainReport::Expired { survivors }
             },
         })
     };

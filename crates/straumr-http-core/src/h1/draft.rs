@@ -3,7 +3,7 @@
 //! [`UpgradeRequest`](super::UpgradeRequest) write theirs through it.
 
 use super::{
-    encoder::Encoder,
+    encoder::StreamFraming,
     lines::{CLOSE, push_framing, write_request_line, write_upgrade},
 };
 use crate::{HeaderField, Output, field_line::write_field, grammar::WebAuthority};
@@ -19,7 +19,7 @@ pub(super) struct Draft<'a, O> {
     /// The protocols that are offered, each with the place among `lines` that it has.
     pub(super) offers: O,
     pub(super) fields: &'a [HeaderField<'a>],
-    pub(super) encoder: Encoder,
+    pub(super) framing: Option<StreamFraming>,
     pub(super) close: bool,
     pub(super) generated: &'a [HeaderField<'a>],
 }
@@ -63,7 +63,7 @@ impl<'a, O: Iterator<Item = (usize, &'a str)> + Clone> Draft<'a, O> {
         for field in self.fields {
             write_field(out, field.name, field.value);
         }
-        push_framing(out, self.encoder);
+        push_framing(out, self.framing);
         if self.close {
             out.put(CLOSE);
         }

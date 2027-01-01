@@ -13,7 +13,10 @@ fn target(url: &str) -> Target {
         preferred_protocol: HttpProtocol::Http1,
         context: DialContext::new(DialOptions::default()),
         driver: Driver::Blocking,
-        deadline: Cutoff::after(Driver::Blocking.clock(), straumr_test_support::patience()),
+        deadline: Cutoff::after(
+            Driver::Blocking.try_clock().unwrap(),
+            straumr_test_support::patience(),
+        ),
         requirement: RouteRequirement::Any,
     }
 }

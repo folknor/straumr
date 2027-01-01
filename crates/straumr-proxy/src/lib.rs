@@ -69,7 +69,8 @@ mod work;
 
 pub use crate::auth::LoginVerdict;
 pub use crate::auth::{
-    Exchange, LoginError, LoginOutput, LoginPolicy, LoginProvider, LoginScheme, Ntlm, Proof,
+    Disclosure, Exchange, InvalidLoginHost, LoginError, LoginOutput, LoginPolicy, LoginProvider,
+    LoginScheme, Ntlm, Proof,
 };
 #[cfg(windows)]
 pub use crate::auth::{Sspi, SspiFailure, SspiOperation};
@@ -77,15 +78,15 @@ pub use crate::bypass::{Bypass, BypassProblem, Dialect, SkippedBypass};
 pub use crate::connector::{BlockingTunnel, ConnectorSettings, ProxyConnector, Tunnel};
 pub use crate::credentials::{Credentials, LoginIdentity};
 pub use crate::drive::{Progress, Suspended, drive};
+pub use crate::environment::proxy_variables;
 pub use crate::error::{
     ConnectError, ConnectFailure, ConnectStep, DesktopIssue, DesktopRoot, DialFailure, DialStep,
     DialTarget, FailedRoute, FileFailure, HandshakeError, HandshakeInput, HandshakeResult,
     HostFile, HttpViolation, Incompatibility, InvalidInput, Invariant, LookupError, LookupResult,
     Misuse, NativeErrorDomain, NativePacFailure, NativeSettingsFailure, NtlmViolation,
-    PacDiscovery, PacFailureCause, PacFetchFailure, PacUnreachable, ProxyTlsFault, ProxyViolation,
-    RouteError, RouteStep, RouteTaken, ScriptFailure, ScriptPosition, SettingsHelper,
-    SettingsProgramFailure, SocksViolation, TimeLimit, UnsupportedFeature, WorkerFailure,
-    WpadCandidate, WpadFailure,
+    PacDiscovery, PacFailureCause, PacFetchFailure, PacUnreachable, ProxyViolation, RouteError,
+    RouteStep, RouteTaken, ScriptFailure, ScriptPosition, SettingsHelper, SettingsProgramFailure,
+    SocksViolation, TimeLimit, UnsupportedFeature, WorkerFailure, WpadCandidate, WpadFailure,
 };
 pub use crate::handshake::{Handshake, HandshakeBudget, Limits, Observation, Reply, Step};
 #[cfg(feature = "http-connector")]

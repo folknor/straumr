@@ -11,7 +11,7 @@
 --   async     in a handler that awaits; the blocking server has no thread for it
 --   sync      in a synchronous handler, in ContextInfo::wait_stop, or on the
 --             callback server in blocking::Context::wait: a thread each
---   watched   the same on a callback server with cancel_on_disconnect, which
+--   watched   the same on a callback server with Monitoring::Disconnect, which
 --             waits for the client to leave too
 --   session   parked in Reply::session, as a WebSocket is, on the blocking server
 --   stalled   in the middle of a streamed reply of a MiB, on a Unix socket, to a

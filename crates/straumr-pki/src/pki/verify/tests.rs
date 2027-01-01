@@ -235,7 +235,7 @@ fn platform_and_builtin_leaf_profiles_agree() {
             .unwrap(),
             false,
         ),
-        (inhibit_any_policy(1), false),
+        (inhibit_any_policy(crate::x509::CertificateCount(1)), false),
     ] {
         let leaf = Certificate::fixture(
             &signer,
@@ -776,7 +776,9 @@ fn build_chain_with_int_eku(
     .unwrap();
 
     let mut int_exts: alloc::vec::Vec<Extension> = alloc::vec![
-        basic_constraints(crate::x509::DeclaredRole::Ca { path_len: Some(0) }),
+        basic_constraints(crate::x509::DeclaredRole::Ca {
+            path_len: Some(crate::x509::CertificateCount(0))
+        }),
         key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN).unwrap(),
     ];
     if !int_ekus.is_empty() {

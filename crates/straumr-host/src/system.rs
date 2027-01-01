@@ -8,7 +8,10 @@ use std::{
     future::Future,
     io,
     pin::Pin,
-    sync::{Arc, LazyLock},
+    sync::{
+        Arc, LazyLock,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
     task::{Context, Poll, Waker},
     thread,
     time::{Instant, SystemTime},
@@ -23,7 +26,8 @@ use straumr_base::{
 ///
 /// One thread of the process keeps the time for all sleeps, started with the first of them,
 /// so they end for every thread and executor. If the system has no thread to give, whoever
-/// polls a sleep waits for it a millisecond at a time until there is one.
+/// polls a sleep may wait up to a millisecond and requests another poll.
+/// Sleeps already pending share that pause until the thread is available.
 ///
 /// A waker that a sleep is polled with runs on that thread, so it must return promptly.
 /// A blocking callback delays all other timers.
@@ -126,10 +130,11 @@ impl Service {
         Self(Arc::new(Timers {
             state: TimersLock::new(State {
                 due: BTreeMap::new(),
-                ids: 0,
                 keeper: Keeper::None,
                 fallback: None,
             }),
+            ids: straumr_base::ids::Numbers::new(),
+            steps: AtomicU64::new(0),
             changed: Signal::new(),
             spawn: Box::new(spawn),
         }))
@@ -151,6 +156,8 @@ thread_local! {
 /// the code of an executor.
 struct Timers {
     state: TimersLock<State>,
+    ids: straumr_base::ids::Numbers,
+    steps: AtomicU64,
     changed: Signal,
     spawn: Spawn,
 }
@@ -165,7 +172,6 @@ type Spawn = Box<dyn Fn(&Arc<Timers>, Box<dyn FnOnce() + Send>) -> io::Result<()
 
 struct State {
     due: BTreeMap<(Instant, u64), Waker>,
-    ids: u64,
     keeper: Keeper,
     fallback: Option<Instant>,
 }
@@ -187,19 +193,57 @@ enum Keeper {
 }
 
 impl Timers {
-    /// Whether the thread sees to it.
-    fn enter(&self, sleep: &mut Option<(Instant, u64)>, at: Instant, waker: Waker) -> bool {
+    /// A callback can register even during startup. A refusal wakes it.
+    fn enter(
+        self: &Arc<Self>,
+        sleep: &mut Option<(Instant, u64)>,
+        at: Instant,
+        waker: Waker,
+    ) -> bool {
+        self.insert(sleep, at, waker, None)
+    }
+
+    fn registered(&self, key: (Instant, u64), waker: &Waker) -> bool {
+        let state = self.state.lock();
+        state.keeper == Keeper::Running
+            && state.due.get(&key).is_some_and(|old| old.will_wake(waker))
+    }
+
+    fn insert(
+        self: &Arc<Self>,
+        sleep: &mut Option<(Instant, u64)>,
+        at: Instant,
+        waker: Waker,
+        poll: Option<Instant>,
+    ) -> bool {
+        // Startup can unwind. Even then the executor's drop runs
+        // outside the lock and its panic stays there.
+        let mut waker = straumr_base::panics::Contained::new(Some(waker));
         let mut state = self.state.lock();
-        if !matches!(state.keeper, Keeper::Running | Keeper::Starting) {
+        // The first poll normally takes just this lock. Never wait for
+        // startup from a poll, which can itself be part of reporting a refusal.
+        if state.keeper != Keeper::Running
+            && let Some(now) = poll
+        {
             drop(state);
-            straumr_base::panics::discard(waker);
+            if !self.start(now) {
+                return false;
+            }
+            state = self.state.lock();
+        }
+        if !(state.keeper == Keeper::Running || poll.is_none() && state.keeper == Keeper::Starting)
+        {
             return false;
         }
         let key = *sleep.get_or_insert_with(|| {
-            state.ids += 1;
-            (at, state.ids)
+            // A panic hook could itself need the timer lock.
+            let id = self
+                .ids
+                .try_issue()
+                .unwrap_or_else(|| std::process::abort());
+            (at, id.get())
         });
-        let old = state.due.insert(key, waker);
+        let old = state.due.insert(key, waker.take().unwrap());
         let first = state.due.first_key_value().is_some_and(|(k, _)| *k == key);
         drop(state);
         if first && old.is_none() {
@@ -344,6 +388,7 @@ pub(crate) struct SystemSleep {
     at: Instant,
     /// Its entry, once it has been waited for.
     key: Option<(Instant, u64)>,
+    step: u64,
 }
 
 impl SystemSleep {
@@ -352,6 +397,7 @@ impl SystemSleep {
             timers: Arc::clone(timers),
             at,
             key: None,
+            step: timers.steps.load(Relaxed),
         }
     }
     /// What [`SystemClock`] gives, but by its own type, which is `Sync`.
@@ -364,7 +410,12 @@ impl Future for SystemSleep {
     type Output = ();
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        let Self { timers, at, key } = &mut *self;
+        let Self {
+            timers,
+            at,
+            key,
+            step,
+        } = &mut *self;
         // real-time: this sleeps by the system's.
         let now = Instant::now();
         let left = at.saturating_duration_since(now);
@@ -374,14 +425,25 @@ impl Future for SystemSleep {
             }
             return Poll::Ready(());
         }
-        if !KEEPER.get() && timers.start(now) && timers.enter(key, *at, waker_of(cx)) {
+        if !KEEPER.get()
+            && (key.is_some_and(|k| timers.registered(k, cx.waker()))
+                || timers.insert(key, *at, waker_of(cx), Some(now)))
+        {
             return Poll::Pending;
         }
         if let Some(key) = key.take() {
             timers.leave(key);
         }
-        // real-time: as above.
-        thread::sleep(left.min(STEP));
+        // Only a completed pause counts. A stalled executor cannot
+        // delay another. Wrap can cost at most one redundant pause.
+        let paid = timers.steps.load(Relaxed);
+        *step = if paid == *step {
+            // real-time: pace the next poll until a keeper is available.
+            thread::sleep(left.min(STEP));
+            timers.steps.fetch_add(1, Relaxed).wrapping_add(1)
+        } else {
+            paid
+        };
         straumr_base::time::repoll(cx.waker());
         Poll::Pending
     }
@@ -635,6 +697,43 @@ mod tests {
     }
 
     #[test]
+    fn pending_sleeps_share_each_fallback_pause() {
+        let timers = Private::started(|_, _| Err(io::ErrorKind::WouldBlock.into()));
+        let mut sleeps = [(); 32].map(|()| SystemSleep::on(&timers, Instant::now() + BEYOND));
+        let mut cx = Context::from_waker(Waker::noop());
+        for round in 1..=3 {
+            for sleep in &mut sleeps {
+                assert!(Pin::new(sleep).poll(&mut cx).is_pending());
+            }
+            assert_eq!(timers.steps.load(Relaxed), round);
+        }
+    }
+
+    #[test]
+    fn only_the_registered_task_can_reuse_a_timer() {
+        let timers = Private::started(|_, _| unreachable!());
+        timers.state.lock().keeper = Keeper::Running;
+        let mut sleep = Box::pin(SystemSleep::on(&timers, Instant::now() + BEYOND));
+        let (bell, _heard) = Bell::new();
+        let waker = Waker::from(bell);
+        let (other, _receiver) = Bell::new();
+        let replacement = Waker::from(other);
+        for task in [&waker, &waker, &replacement] {
+            assert!(
+                sleep
+                    .as_mut()
+                    .poll(&mut Context::from_waker(task))
+                    .is_pending()
+            );
+            assert!(timers.registered(sleep.key.unwrap(), task));
+        }
+        let key = sleep.key.unwrap();
+        assert!(!timers.registered(key, &waker));
+        timers.leave(key);
+        assert!(!timers.registered(key, &replacement));
+    }
+
+    #[test]
     fn fallback_and_completion_release_registrations() {
         let timers = &Private::started(|_, _| Err(io::ErrorKind::WouldBlock.into()));
         let mut sleep = Box::pin(SystemSleep::on(timers, Instant::now() + BEYOND));
@@ -700,6 +799,18 @@ mod tests {
         assert_eq!(timers.state.lock().keeper, Keeper::Running);
         assert_eq!(asked.load(Ordering::Relaxed), 2);
         assert!(timers.state.lock().fallback.is_none());
+    }
+
+    #[test]
+    fn startup_unwind_contains_the_waker_drop() {
+        let timers = Private::started(|_, _| panic!("startup"));
+        let (waker, counts) = straumr_test_wait::hostile::waker();
+        let now = Instant::now();
+        let failed = catch_unwind(AssertUnwindSafe(|| {
+            timers.insert(&mut None, now + BEYOND, waker, Some(now))
+        }));
+        assert!(failed.is_err());
+        assert_eq!(counts.counts(), (0, 1));
     }
 
     /// It is told of the refusal before anybody else is, and may panic over it.

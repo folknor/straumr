@@ -8,7 +8,7 @@ use straumr_crypto::{
 #[derive(Clone)]
 pub(crate) struct FixtureDrbg<D: Digest>(HmacDrbg<D>);
 impl<D: Digest> FixtureDrbg<D> {
-    pub(crate) fn new(seed: &[u8], nonce: &[u8]) -> Result<Self, RngError> {
+    pub(crate) fn new(seed: &[u8], nonce: &[u8]) -> Result<Self, straumr_crypto::rng::EmptySeed> {
         HmacDrbg::new(DrbgInput {
             seed,
             nonce,

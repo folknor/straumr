@@ -87,16 +87,21 @@ mod reentry {
         use straumr_proxy::{LookupError as Error, PacScript, PacScriptTuning, ScriptFailure};
         let (release, hold) = std::sync::mpsc::channel::<()>();
         let hold = Mutex::new(hold);
-        let script = PacScript::with_date_sources(
+        let script = PacScript::with_runtime(
             "function FindProxyForURL() { Date.now(); return 'DIRECT'; }",
             straumr_base::time::Timeout::After(Duration::from_secs(1)),
             Arc::new(straumr_http::SystemClock),
-            PacScriptTuning::default(),
-            move || {
-                let _released = hold.lock().unwrap().recv();
-                0
+            {
+                let mut tuning = PacScriptTuning::default();
+                tuning.inputs = straumr_proxy::PacInputs::default().dates(
+                    move || {
+                        let _released = hold.lock().unwrap().recv();
+                        0
+                    },
+                    |_| 0,
+                );
+                tuning
             },
-            |_| 0,
         );
         let script = Arc::new(script.unwrap());
         *SCRIPT.lock().unwrap() = Some(Arc::clone(&script));

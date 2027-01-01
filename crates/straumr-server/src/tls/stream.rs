@@ -175,8 +175,7 @@ impl Wire {
         {
             match slot.read_with(|buf| (&*self.socket).read(buf)) {
                 Ok(()) => {}
-                Err(error)
-                    if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
+                Err(error) if crate::time::retryable(error.kind()).is_some() => {}
                 Err(error) => return Err(error),
             }
         }
@@ -343,8 +342,6 @@ pub(crate) struct Channel {
     tls: TlsStream<Wire>,
     socket: Arc<TcpStream>,
     info: Arc<Info>,
-    /// That of the next operation of a driver, whose durations it bounds.
-    end: Deadline,
     /// The goodbye is said, and this has come of the end of the socket behind it: the code of
     /// the system if that failed, which every later call says again.
     ended: Option<Result<(), i32>>,
@@ -487,7 +484,6 @@ impl Channel {
             tls,
             socket,
             info,
-            end: Deadline::Never,
             ended: None,
         })
     }
@@ -496,7 +492,7 @@ impl Channel {
         &self.info
     }
 
-    fn finish(&mut self, left: straumr_base::time::Remaining) -> io::Result<()> {
+    fn finish(&mut self, left: blocking::Bounds<'_>) -> io::Result<()> {
         if let Some(ended) = self.outcome() {
             return ended;
         }
@@ -593,10 +589,19 @@ impl Channel {
         Ok(self.tls.output_owed() && self.flush_at_once()?.is_none())
     }
 
-    fn start(&mut self, read: straumr_base::time::Remaining, write: straumr_base::time::Remaining) {
+    fn start(&mut self, read: straumr_base::time::Remaining, bounds: blocking::Bounds<'_>) {
         let wire = self.tls.get_mut();
+        let end = if let Some((clock, end)) = bounds.driver() {
+            if !straumr_base::time::same_time(clock, &wire.clock) {
+                wire.clock = Arc::clone(clock);
+            }
+            end
+        } else {
+            Deadline::Never
+        };
+        let write = bounds.left();
         let now = straumr_base::time::now(wire.clock.as_ref());
-        let end = std::mem::replace(&mut self.end, Deadline::Never);
+
         wire.read_end = Deadline::after(now, read.timeout())
             .earlier(end)
             .expect("one connection clock");
@@ -614,7 +619,7 @@ impl Channel {
     pub(crate) fn try_read(
         &mut self,
         buf: &mut [u8],
-        left: straumr_base::time::Remaining,
+        left: blocking::Bounds<'_>,
         reads: &mut usize,
     ) -> io::Result<Option<usize>> {
         self.start(straumr_base::time::Remaining::For(Duration::ZERO), left);
@@ -680,37 +685,39 @@ impl blocking::Stream for Stream {
         &mut self,
         buf: &mut [u8],
         wait: Duration,
-        left: straumr_base::time::Remaining,
+        left: crate::blocking::Bounds<'_>,
     ) -> io::Result<usize> {
         self.channel.read_within(buf, wait, left)
     }
     fn write_within(
         &mut self,
         data: &[u8],
-        left: straumr_base::time::Remaining,
+        left: crate::blocking::Bounds<'_>,
     ) -> io::Result<usize> {
         self.channel.write_within(data, left)
     }
-    fn flush_within(&mut self, left: straumr_base::time::Remaining) -> io::Result<()> {
+    fn flush_within(&mut self, left: crate::blocking::Bounds<'_>) -> io::Result<()> {
         self.channel.flush_within(left)
     }
-    fn finish_writing(&mut self, left: straumr_base::time::Remaining) -> io::Result<()> {
+    fn finish_writing(&mut self, left: crate::blocking::Bounds<'_>) -> io::Result<()> {
         self.channel.finish_writing(left)
     }
     fn tls(&self) -> Option<&Arc<Info>> {
         Some(self.info())
     }
-    fn end_at(&mut self, clock: &Arc<dyn Clock>, end: Deadline) {
-        self.channel.end_at(clock, end);
-    }
     fn has_left(&self) -> bool {
         self.channel.has_left()
     }
-    fn paces(&self) -> bool {
-        self.channel.paces()
+    fn write_policy(&self) -> blocking::WritePolicy {
+        self.channel.write_policy()
     }
-    fn write_paced(&mut self, data: &[u8], pace: &mut Paced) -> io::Result<usize> {
-        self.channel.write_paced(data, pace)
+    fn write_paced(
+        &mut self,
+        data: &[u8],
+        bounds: blocking::Bounds<'_>,
+        pace: &mut Paced,
+    ) -> io::Result<usize> {
+        self.channel.write_paced(data, bounds, pace)
     }
 }
 
@@ -719,9 +726,9 @@ impl blocking::Stream for Channel {
         &mut self,
         buf: &mut [u8],
         wait: Duration,
-        left: straumr_base::time::Remaining,
+        left: crate::blocking::Bounds<'_>,
     ) -> io::Result<usize> {
-        self.start(left, left);
+        self.start(left.left(), left);
         // real-time: it bounds the wait, and no budget.
         self.tls.get_mut().slice = Some(Instant::now() + straumr_base::time::wait_step(wait));
         self.tls.read(buf)
@@ -729,7 +736,7 @@ impl blocking::Stream for Channel {
     fn write_within(
         &mut self,
         data: &[u8],
-        left: straumr_base::time::Remaining,
+        left: crate::blocking::Bounds<'_>,
     ) -> io::Result<usize> {
         self.start(straumr_base::time::Remaining::For(Duration::ZERO), left);
         self.tls.write(data)
@@ -738,17 +745,20 @@ impl blocking::Stream for Channel {
         let sent = || endpoint::has_left(&*self.socket);
         !self.tls.output_owed() && self.outlet().has_left(sent)
     }
-    fn paces(&self) -> bool {
-        true
+    // Slicing could strand a partial TLS record. Only the wire counts its bytes.
+    fn write_policy(&self) -> blocking::WritePolicy {
+        blocking::WritePolicy::Paced
     }
-    fn write_paced(&mut self, data: &[u8], pace: &mut Paced) -> io::Result<usize> {
-        let end = self.end;
-        self.start(
-            straumr_base::time::Remaining::For(Duration::ZERO),
-            straumr_base::time::Remaining::Unlimited,
-        );
+    fn write_paced(
+        &mut self,
+        data: &[u8],
+        bounds: blocking::Bounds<'_>,
+        pace: &mut Paced,
+    ) -> io::Result<usize> {
+        self.start(straumr_base::time::Remaining::For(Duration::ZERO), bounds);
         let own = std::mem::replace(&mut pace.0, Pace::new(straumr_base::time::Timeout::Off));
         let wire = self.tls.get_mut();
+        let end = wire.write_end;
         wire.write_end = own.end().earlier(end).expect("one connection clock");
         wire.pace = Some((own, end));
         let wrote = self.tls.write(data);
@@ -757,19 +767,12 @@ impl blocking::Stream for Channel {
         }
         wrote
     }
-    fn flush_within(&mut self, left: straumr_base::time::Remaining) -> io::Result<()> {
+    fn flush_within(&mut self, left: crate::blocking::Bounds<'_>) -> io::Result<()> {
         self.start(straumr_base::time::Remaining::For(Duration::ZERO), left);
         self.tls.flush()
     }
-    fn finish_writing(&mut self, left: straumr_base::time::Remaining) -> io::Result<()> {
+    fn finish_writing(&mut self, left: crate::blocking::Bounds<'_>) -> io::Result<()> {
         self.finish(left)
-    }
-    fn end_at(&mut self, clock: &Arc<dyn Clock>, end: Deadline) {
-        let own = &mut self.tls.get_mut().clock;
-        if !straumr_base::time::same_time(clock, own) {
-            *own = Arc::clone(clock);
-        }
-        self.end = end;
     }
 }
 

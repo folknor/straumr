@@ -7,7 +7,7 @@ cpu::entry! { ArmAes => @PMULL_ARM_GHASH_TABLE
     pub(in crate::cipher::gcm) fn ghash_table(h: u128) -> HTable = ghash_table_kernel;
 }
 cpu::entry! { ArmAes => @PMULL_ARM_GF_MUL
-    /// GCM-convention GF(2¹²⁸) product matching `super::soft::gf_mul`.
+    /// GCM-convention GF(2¹²⁸) product matching `the bitwise test oracle`.
     pub(in crate::cipher::gcm) fn gf_mul(x: u128, y: u128) -> u128 = gf_mul_kernel;
 }
 cpu::entry! { ArmAes => @PMULL_ARM_GHASH_BLOCKS
@@ -141,7 +141,7 @@ fn gfmul(a: uint8x16_t, b: uint8x16_t) -> uint8x16_t {
     reduce(lo, hi)
 }
 
-/// GCM-convention GF(2¹²⁸) product matching `super::soft::gf_mul`.
+/// GCM-convention GF(2¹²⁸) product matching `the bitwise test oracle`.
 /// `vld1q_u8(x.to_le_bytes())` yields the byte-swapped representation
 /// directly (the x86 path achieves the same with an explicit `bswap`).
 #[target_feature(enable = "aes,neon")]

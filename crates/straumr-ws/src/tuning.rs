@@ -54,14 +54,3 @@ pub(crate) const DIAL_TIMEOUT: std::time::Duration = std::time::Duration::from_s
 pub(crate) const DEFAULT_CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 pub(crate) const DEFAULT_MESSAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 pub(crate) const OPENING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-
-#[test]
-fn settings_guide() {
-    let guide = include_str!("../../../docs/timeouts-and-errors.md");
-    assert!(guide.contains(&format!("from {HEAD_MIN} B to {} MiB", HEAD_MOST >> 20)));
-    assert!(guide.contains(&format!(
-        "Input buffer ({MIN_INPUT_BUFFER} B to {} MiB)",
-        MAX_INPUT_BUFFER >> 20
-    )));
-    assert!(guide.contains(&format!("at least {} KiB per read", SEARCH_READ >> 10)));
-}

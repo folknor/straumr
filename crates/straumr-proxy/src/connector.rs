@@ -1,6 +1,6 @@
 //! Takes a target through its routes to an open stream.
 use crate::auth::LoginProvider;
-use crate::error::{ConnectError, TimeLimit};
+use crate::error::{ConnectError, ConnectFailure, TimeLimit};
 use crate::handshake::Limits;
 use crate::network::{Means, Network};
 use crate::proxy::Proxy;
@@ -74,6 +74,12 @@ type Connected<T> = std::result::Result<T, ConnectError>;
 /// passed over for that one, because it had not answered before, still gets its turn then.
 #[derive(Clone)]
 pub struct ProxyConnector {
+    // Route jobs may be polled by another caller. Each owns one snapshot.
+    pub(crate) config: Arc<Config>,
+}
+
+#[derive(Clone)]
+pub(crate) struct Config {
     pub(crate) entropy: Arc<dyn straumr_base::entropy::EntropySource>,
     /// Of the connections opened here. An HTTP client brings its own.
     clock: Option<Arc<dyn Clock>>,
@@ -100,17 +106,17 @@ impl ProxyConnector {
     ///
     /// This is for every clone, and with [`Self::shared`] for the whole process.
     pub fn clear_refusals(&self) {
-        self.memory.logins.clear();
+        self.config.memory.logins.clear();
     }
     /// How many logins are blocked by refusal or exhausted Digest renewal.
     /// A live count across clones. Active or delayed logins can also pin slots.
     pub fn refusal_count(&self) -> usize {
-        self.memory.logins.refusal_count()
+        self.config.memory.logins.refusal_count()
     }
     /// Forget only this blocked address and credential pair across all clones.
     /// This permits Basic again. Attempts holding the old entry keep it.
     pub fn clear_refusal(&self, proxy: &Proxy) -> bool {
-        self.memory.logins.clear_refusal(proxy)
+        self.config.memory.logins.clear_refusal(proxy)
     }
 
     /// Open a stream to the target on async-io sockets. It works under any
@@ -134,16 +140,29 @@ impl ProxyConnector {
         driver: Driver,
         stream_kind: crate::network::StreamKind,
     ) -> Connected<Tunnel> {
-        let clock = self.clock.clone().unwrap_or_else(|| driver.clock());
+        let clock = match self
+            .config
+            .clock
+            .clone()
+            .map_or_else(|| driver.try_clock(), Ok)
+        {
+            Ok(clock) => clock,
+            Err(error) => {
+                return self.report(
+                    target,
+                    Err(ConnectError::before(ConnectFailure::Clock(error))),
+                );
+            }
+        };
         let plan = RoutePlan {
-            end: Cutoff::after(clock, self.timeout),
+            end: Cutoff::after(clock, self.config.timeout),
             limit: TimeLimit::Connector,
             mode: Mode::Tunnel,
         };
         let means = Means {
             driver,
             context: DialContext::new(DialOptions {
-                keepalive: self.keepalive,
+                keepalive: self.config.keepalive,
                 ..DialOptions::default()
             }),
             stream_kind,
@@ -169,8 +188,17 @@ impl ProxyConnector {
         &self,
         target: &Target,
     ) -> std::result::Result<BlockingTunnel, ConnectError> {
-        let own = self.clock.as_deref().map(crate::work::check_blocking);
-        if let Err(error) = self.resolver.check_blocking().and(own.unwrap_or(Ok(()))) {
+        let own = self
+            .config
+            .clock
+            .as_deref()
+            .map(crate::work::check_blocking);
+        if let Err(error) = self
+            .config
+            .resolver
+            .check_blocking()
+            .and(own.unwrap_or(Ok(())))
+        {
             let error = SelectionFailure::Lookup(error).report(None);
             return self.report(target, Err(error));
         }
@@ -190,9 +218,20 @@ impl ProxyConnector {
 
     /// Tells the observer of a failure.
     pub(crate) fn report<T>(&self, target: &Target, result: Connected<T>) -> Connected<T> {
-        if let (Err(e), Some(observer)) = (&result, &self.observer) {
+        if let (Err(e), Some(observer)) = (&result, &self.config.observer) {
             observer(target, e);
         }
         result
+    }
+}
+
+impl From<crate::error::ConnectError> for crate::auth::LoginError {
+    fn from(error: crate::error::ConnectError) -> Self {
+        Self::other(error)
+    }
+}
+impl From<crate::error::RouteError> for crate::auth::LoginError {
+    fn from(error: crate::error::RouteError) -> Self {
+        Self::other(error)
     }
 }

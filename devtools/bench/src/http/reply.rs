@@ -240,7 +240,7 @@ impl Running {
             .join()
             .map_err(|_| "the server panicked".to_owned())?
             .map_err(|e| format!("the server: {e}"))
-            .and_then(|report| match report.survivors {
+            .and_then(|report| match report.survivors() {
                 0 => Ok(()),
                 n => Err(format!("{n} server connections survived shutdown")),
             })

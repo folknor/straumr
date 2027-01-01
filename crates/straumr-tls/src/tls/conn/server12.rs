@@ -85,7 +85,7 @@ impl ServerConfig12 {
             supports_tls13: plan.versions != crate::tls::Versions::Tls12,
 
             cipher_suites: plan.suites12(),
-            groups: plan.groups.iter().filter_map(|g| g.tls12()).collect(),
+            groups: plan.groups.tls12().to_vec(),
         }
     }
 
@@ -161,8 +161,6 @@ impl<R: CryptoRng> ServerConnection12<R> {
 impl<R: CryptoRng> Side for Server12<R> {
     type Records = Records12;
     type State = ServerState12;
-    #[cfg(feature = "ureq")]
-    const ROLE: Role = Role::Server;
 
     fn input<'a>(&self, state: &'a ServerState12) -> Input<'a> {
         use ServerState12::*;

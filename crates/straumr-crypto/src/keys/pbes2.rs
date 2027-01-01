@@ -39,13 +39,16 @@ use crate::algorithm_oid;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::cipher::{Aead, AeadKey, AeadTag, Aes256, Cbc, Nonce96};
+use crate::cipher::{
+    Aead, AeadKey, AeadTag, Aes256, CBC_BLOCK_LEN, Nonce96, cbc_decrypt_unpad, cbc_pad_encrypt,
+    valid_cbc_ciphertext_len,
+};
 use crate::der::{
     AlgorithmIdentifier, PemLabel, Reader, algorithm_identifier, encode_integer,
     encode_octet_string, encode_sequence, pem_decode_secret, pem_encode,
 };
 use crate::hash::{Sha256, Sha512};
-use crate::kdf::{Salt, pbkdf2_array};
+use crate::kdf::{Password, Salt, pbkdf2_array};
 use crate::rng::{CryptoRng, RngError};
 use crate::secret::SecretBytes;
 use core::num::NonZeroU32;
@@ -63,7 +66,7 @@ macro_rules! prfs {
             fn parse(oid: crate::der::Oid<'_>) -> Result<Self,Error> {
                 match oid { $(algorithm_oid::$oid => Ok(Self::$hash),)+ _ => Err(Error::UnsupportedPrf) }
             }
-            fn derive(self, password: &[u8], salt: &[u8], count: NonZeroU32, out: &mut [u8; KEY_LEN]) {
+            fn derive(self, password: Password<'_>, salt: &[u8], count: NonZeroU32, out: &mut [u8; KEY_LEN]) {
                 match self { $(Self::$hash => pbkdf2_array::<$hash, KEY_LEN>(password, Salt(salt), count, out),)+ }
             }
         }
@@ -94,7 +97,7 @@ pub enum CipherChoice {
 }
 
 mod limits;
-pub use limits::{Pbes2Limits, Pbes2Params};
+pub use limits::{CipherPolicy, Pbes2Limits, Pbes2Params};
 /// Invalid reader bounds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InvalidLimits;
@@ -305,16 +308,6 @@ impl From<Capacity> for EncryptError {
 #[derive(Clone, Copy)]
 pub struct Plaintext<'a>(pub &'a [u8]);
 
-/// Password bytes, never printed.
-#[derive(Clone, Copy)]
-pub struct Password<'a>(pub &'a [u8]);
-
-impl core::fmt::Debug for Password<'_> {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str("Password([redacted])")
-    }
-}
-
 // ---- Public API ---------------------------------------------------------
 
 /// Encrypts `pkcs8_der` with `password`. Generates random salt + IV.
@@ -325,7 +318,7 @@ impl core::fmt::Debug for Password<'_> {
 /// [`Pbes2Limits::DEFAULT`] lets [`decrypt`] read.
 pub fn encrypt(
     Plaintext(pkcs8_der): Plaintext<'_>,
-    Password(password): Password<'_>,
+    password: Password<'_>,
     params: &Pbes2Params,
     rng: &mut impl CryptoRng,
 ) -> Result<Vec<u8>, EncryptError> {
@@ -345,25 +338,18 @@ pub fn encrypt(
     let cipher_algid = cipher.encode();
     let ciphertext = match cipher {
         CipherParams::Aes256Gcm { nonce } => {
-            let gcm = Aead::new(&AeadKey::aes_256_gcm(key));
+            let gcm = AeadKey::aes_256_gcm(key);
             let mut buf = payload(pkcs8_der, AeadTag::LEN)?;
             let tag = gcm
-                .seal(nonce, &[], &mut buf)
+                .seal_once(crate::cipher::SealNonce(nonce.0), &[], &mut buf)
                 .map_err(EncryptError::Encryption)?;
             buf.extend_from_slice(&tag.0);
             buf
         }
         CipherParams::Aes256Cbc { iv } => {
-            let pad_len = Cbc::BLOCK_LEN - (pkcs8_der.len() % Cbc::BLOCK_LEN);
-            let mut buf = payload(pkcs8_der, pad_len)?;
-            // Between 1 and 16, so this does not fail.
-            let pad = u8::try_from(pad_len).map_err(|_cause| EncryptError::Encoding)?;
-            buf.extend(core::iter::repeat_n(pad, pad_len));
-            let mut cbc = Cbc::new(Aes256::new(&key), &iv);
+            let aes = Aes256::new(&key);
             drop(key);
-            cbc.encrypt(&mut buf)
-                .map_err(|_cause| EncryptError::Encoding)?;
-            buf
+            cbc_pad_encrypt(aes, &iv, pkcs8_der).map_err(|_allocation| EncryptError::Capacity)?
         }
     };
 
@@ -403,7 +389,7 @@ pub fn decrypt(encrypted_pkcs8_der: &[u8], password: Password<'_>) -> Result<Sec
 /// `Ok` can come with a wrong password and other octets than were encrypted.
 pub fn decrypt_with_limits(
     encrypted_pkcs8_der: &[u8],
-    Password(password): Password<'_>,
+    password: Password<'_>,
     limits: &Pbes2Limits,
 ) -> Result<SecretBytes, Error> {
     open_envelope(encrypted_pkcs8_der, password, limits).map(|(plain, _)| plain)
@@ -411,7 +397,7 @@ pub fn decrypt_with_limits(
 
 fn open_envelope(
     encrypted_pkcs8_der: &[u8],
-    password: &[u8],
+    password: Password<'_>,
     limits: &Pbes2Limits,
 ) -> Result<(SecretBytes, CipherChoice), Error> {
     // ---- EncryptedPrivateKeyInfo ----
@@ -431,7 +417,7 @@ fn open_envelope(
 
     let (kdf, salt) = parse_kdf(&kdf, limits)?;
     let cipher = CipherParams::parse(&cipher)?;
-    if matches!(cipher, CipherParams::Aes256Cbc { .. }) && !limits.allow_cbc {
+    if matches!(cipher, CipherParams::Aes256Cbc { .. }) && !limits.allow_cbc() {
         return Err(Error::CbcDisabled);
     }
 
@@ -458,19 +444,15 @@ fn open_envelope(
             Ok((SecretBytes::new(buf), CipherChoice::Aes256Gcm))
         }
         CipherParams::Aes256Cbc { iv } => {
-            if ciphertext.is_empty() || !ciphertext.len().is_multiple_of(Cbc::BLOCK_LEN) {
+            if !valid_cbc_ciphertext_len(ciphertext.len()) {
                 return Err(Error::Decryption);
             }
-            let mut buf = payload(ciphertext, 0)?;
+            let buf = payload(ciphertext, 0)?;
             let mut key = Zeroizing::new([0u8; KEY_LEN]);
             derive_key(password, salt, &kdf, &mut key);
-            let mut cbc = Cbc::new(Aes256::new(&key), &iv);
+            let aes = Aes256::new(&key);
             drop(key);
-            cbc.decrypt(&mut buf).map_err(|_| Error::Decryption)?;
-            // Constant-time PKCS#7 padding validation, then strip the padding.
-            let len = crate::cipher::pkcs7_unpad(&buf).ok_or(Error::Decryption)?;
-            straumr_base::wipe::Zeroize::zeroize(&mut buf[len..]);
-            buf.truncate(len);
+            let buf = cbc_decrypt_unpad(aes, &iv, buf).ok_or(Error::Decryption)?;
             Ok((SecretBytes::new(buf), CipherChoice::Aes256Cbc))
         }
     }
@@ -485,7 +467,7 @@ fn open_envelope(
 )]
 pub(super) fn decrypt_private_key<T>(
     encrypted_pkcs8_der: &[u8],
-    password: &[u8],
+    password: Password<'_>,
     limits: &Pbes2Limits,
     import: impl FnOnce(&super::pkcs8::PrivateKeyInfo<'_>, CipherChoice) -> T,
 ) -> Result<T, Error> {
@@ -538,7 +520,7 @@ use wire::*;
 /// An out-parameter rather than a returned array so the caller's buffer is
 /// the only copy: returning `[u8; KEY_LEN]` by value would leave a second,
 /// unwiped copy of the key wherever the compiler spilled the return slot.
-fn derive_key(password: &[u8], salt: &[u8], kdf: &ValidatedKdf, out: &mut [u8; KEY_LEN]) {
+fn derive_key(password: Password<'_>, salt: &[u8], kdf: &ValidatedKdf, out: &mut [u8; KEY_LEN]) {
     kdf.prf.derive(password, salt, kdf.iterations, out);
 }
 

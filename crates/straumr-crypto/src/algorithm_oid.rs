@@ -86,3 +86,34 @@ pub const ID_MGF1: Oid<'static> = crate::oid!(1, 2, 840, 113549, 1, 1, 8);
 
 /// `pkcs-1` (1.2.840.113549.1.1), the arc of the RSA signatures.
 pub const PKCS1_ARC: Oid<'static> = crate::oid!(1, 2, 840, 113549, 1, 1);
+
+use crate::hash::HashId;
+
+impl HashId {
+    /// The digest's object identifier.
+    pub const fn oid(self) -> Oid<'static> {
+        match self {
+            Self::Sha256 => ID_SHA256,
+            Self::Sha384 => ID_SHA384,
+            Self::Sha512 => ID_SHA512,
+        }
+    }
+    /// Look up a registered digest by object identifier.
+    pub fn from_oid(oid: Oid<'_>) -> Option<Self> {
+        Self::ALL.iter().copied().find(|hash| hash.oid() == oid)
+    }
+}
+
+#[test]
+fn registered_sha2_identifiers() {
+    use crate::hash::{IdentifiedDigest, Sha256, Sha384, Sha512};
+    use crate::with_digest;
+    let expected = [(Sha256::ID, 1), (Sha384::ID, 2), (Sha512::ID, 3)];
+    assert_eq!(expected.len(), HashId::ALL.len());
+    for (id, arc) in expected {
+        assert_eq!(id.oid().body(), &[96, 134, 72, 1, 101, 3, 4, 2, arc]);
+        assert_eq!(HashId::from_oid(id.oid()), Some(id));
+        assert_eq!(with_digest!(id, D => D::ID), id);
+    }
+    assert_eq!(HashId::from_oid(crate::algorithm_oid::ID_SHA1), None);
+}

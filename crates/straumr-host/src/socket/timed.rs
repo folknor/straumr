@@ -2,9 +2,10 @@
 use super::timespec;
 #[cfg(any(unix, test))]
 use super::waiting::poll_failure;
-use super::{READABLE, Stage, first, no_linger, wait, write_failed};
+use super::{READABLE, first, no_linger, wait, write_failed};
 #[cfg(unix)]
 use crate::SAMPLE;
+use crate::failure::SocketOperation;
 use crate::{
     SystemClock,
     stream::{
@@ -60,7 +61,7 @@ pub struct Prepared<S>(S);
 impl<S: Socket> Prepared<S> {
     pub fn new(socket: S) -> io::Result<Self> {
         socket.prepare()?;
-        Stage::Nonblocking.check(socket.set_nonblocking(true))?;
+        SocketOperation::Nonblocking.check(socket.set_nonblocking(true))?;
         Ok(Self(socket))
     }
     pub fn get_ref(&self) -> &S {
@@ -71,7 +72,7 @@ impl<S: Socket> Prepared<S> {
     }
     /// The socket, blocking again. If the system refuses that, this comes back as it was.
     pub fn into_inner(self) -> Result<S, NotRestored<Self>> {
-        match Stage::Blocking.check(self.0.set_nonblocking(false)) {
+        match SocketOperation::Blocking.check(self.0.set_nonblocking(false)) {
             Ok(()) => Ok(self.0),
             Err(error) => Err(NotRestored { kept: self, error }),
         }
@@ -135,8 +136,8 @@ macro_rules! family {
             }
             fn timeouts(&self) -> io::Result<[Option<Duration>; 2]> {
                 Ok([
-                    Stage::ReadTimeout.check(self.read_timeout())?,
-                    Stage::WriteTimeout.check(self.write_timeout())?,
+                    SocketOperation::ReadTimeout.check(self.read_timeout())?,
+                    SocketOperation::WriteTimeout.check(self.write_timeout())?,
                 ])
             }
             fn read(&self, buf: &mut [u8]) -> io::Result<usize> {

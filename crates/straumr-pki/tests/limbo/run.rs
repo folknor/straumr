@@ -108,7 +108,7 @@ fn prepare(case: &Case, roots: RootCertStore) -> Result<Request<'_>, Vec<Failure
     let intermediates = case.intermediates.iter().enumerate();
     let intermediates = intermediates.map(|(index, pem)| (Input::Intermediate(index), pem));
     for (input, pem) in [(Input::Peer, &case.peer)].into_iter().chain(intermediates) {
-        match pem_decode(pem, "CERTIFICATE") {
+        match pem_decode(pem, straumr_crypto::der::PemLabel::Certificate) {
             Ok(der) => chain.push(der),
             Err(error) => fail(input, Cause::Pem(error)),
         }
@@ -189,7 +189,59 @@ pub fn is_no_answer(reason: &CertificateReason) -> bool {
         | CertificateReason::Missing
         | CertificateReason::Verifier { .. } => true,
         CertificateReason::RejectedIssuerCandidate(reason) => is_no_answer(reason),
-        _ => false,
+        CertificateReason::Malformed(Some(error)) => {
+            use straumr_pki::x509::Error as E;
+            match error {
+                E::Der(_)
+                | E::RsaKey(_)
+                | E::EcKey(_)
+                | E::MlDsaKey(_)
+                | E::Rsa(_)
+                | E::EcSignature(_)
+                | E::Ec(_)
+                | E::MlDsa(_)
+                | E::RsaSigning(_)
+                | E::RsaGeneration(_)
+                | E::MlDsaSigning(_)
+                | E::Entropy(_)
+                | E::UnsupportedAlgorithm
+                | E::UnsupportedPssParameters
+                | E::NotSigningKey
+                | E::BlankNamePart(_)
+                | E::ScalarExhausted
+                | E::KeyMismatch
+                | E::DisallowedAlgorithm
+                | E::DisallowedKey
+                | E::Malformed(_) => false,
+                _ => panic!("unclassified certificate decoding error {error:?}"),
+            }
+        }
+        CertificateReason::InvalidSerial
+        | CertificateReason::DisallowedKey
+        | CertificateReason::P256Issuer
+        | CertificateReason::NotCa
+        | CertificateReason::MissingKeyUsage(_)
+        | CertificateReason::ForbiddenKeyUsage(_)
+        | CertificateReason::Purpose
+        | CertificateReason::CaExtensionOnLeaf
+        | CertificateReason::ExactAnchorRequired
+        | CertificateReason::PathLen
+        | CertificateReason::NameConstraint(_)
+        | CertificateReason::Policy
+        | CertificateReason::Distrusted
+        | CertificateReason::RevocationUndetermined
+        | CertificateReason::UnsupportedAlgorithm
+        | CertificateReason::DisallowedAlgorithm
+        | CertificateReason::InvalidSignature(_)
+        | CertificateReason::OutsideValidity
+        | CertificateReason::NotYetValid
+        | CertificateReason::Expired
+        | CertificateReason::Revoked
+        | CertificateReason::UnknownIssuer
+        | CertificateReason::SelfSigned
+        | CertificateReason::NameMismatch
+        | CertificateReason::UnsupportedCritical(_) => false,
+        _ => panic!("unclassified certificate reason {reason:?}"),
     }
 }
 

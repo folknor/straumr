@@ -49,7 +49,9 @@ fn an_oversized_request_is_the_callers_to_answer_and_the_connection_goes_on() {
 
 #[test]
 fn refusal_sends_the_status_of_the_limit_that_was_crossed() {
-    let limits = Limits::new().try_with_max_start_line(64).unwrap();
+    let limits = Limits::new()
+        .try_with_max_start_line(crate::ByteCount(64))
+        .unwrap();
     let config = Config::new()
         .message_limits(limits)
         .try_max_header_list_size(250)
@@ -184,10 +186,10 @@ fn an_answered_431_keeps_the_tables_in_step() {
 #[test]
 fn a_request_over_a_limit_of_http1_has_the_error_that_it_has_there() {
     let limits = Limits::new()
-        .try_with_max_start_line(64)
-        .and_then(|l| l.try_with_max_header_bytes(400))
-        .and_then(|l| l.try_with_max_headers(4))
-        .and_then(|l| l.try_with_max_field_line(200))
+        .try_with_max_start_line(crate::ByteCount(64))
+        .and_then(|l| l.try_with_max_header_bytes(crate::ByteCount(400)))
+        .and_then(|l| l.try_with_max_headers(crate::FieldCount(4)))
+        .and_then(|l| l.try_with_max_field_line(crate::ByteCount(200)))
         .unwrap();
     let config = Config::new().message_limits(limits);
     let long = |n| format!("/{}", "p".repeat(n));
@@ -273,7 +275,9 @@ fn a_request_over_a_limit_of_http1_has_the_error_that_it_has_there() {
 #[test]
 fn the_target_of_an_oversized_connect_is_known() {
     const LINE: usize = 64;
-    let limits = Limits::new().try_with_max_start_line(LINE).unwrap();
+    let limits = Limits::new()
+        .try_with_max_start_line(crate::ByteCount(LINE))
+        .unwrap();
     let line = (Rejection::OverLimit(limits.over_start_line()), 414);
     let list = |n| (Rejection::OverLimit(OverLimit::header_list(n)), 431);
     let plain = LINE - "CONNECT  HTTP/1.1\r\n".len();
@@ -372,10 +376,10 @@ fn a_request_that_fits_the_limits_of_http1_fits_the_list() {
         let sent = host.map_or(0, |h| format!("host: {h}\r\n").len());
         let longest = lines.iter().copied().max().unwrap().max(sent);
         let limits = Limits::new()
-            .try_with_max_start_line(line)
-            .and_then(|l| l.try_with_max_header_bytes(section))
-            .and_then(|l| l.try_with_max_headers(lines.len().max(cookies)))
-            .and_then(|l| l.try_with_max_field_line(longest))
+            .try_with_max_start_line(crate::ByteCount(line))
+            .and_then(|l| l.try_with_max_header_bytes(crate::ByteCount(section)))
+            .and_then(|l| l.try_with_max_headers(crate::FieldCount(lines.len().max(cookies))))
+            .and_then(|l| l.try_with_max_field_line(crate::ByteCount(longest)))
             .unwrap();
         let ask = |limits: Limits| {
             let config = Config::new().message_limits(limits).connect_protocol(true);
@@ -388,8 +392,8 @@ fn a_request_that_fits_the_limits_of_http1_fits_the_list() {
             matches!(taken[..], [Ev::Request { stream: 1, .. }]),
             "{case:?}: {taken:?}"
         );
-        let head: Set = |l, n| l.try_with_max_head_bytes(n);
-        let bytes: Set = |l, n| l.try_with_max_header_bytes(n);
+        let head: Set = |l, n| l.try_with_max_head_bytes(crate::ByteCount(n));
+        let bytes: Set = |l, n| l.try_with_max_header_bytes(crate::ByteCount(n));
         for (set, n, over) in [
             (head, line + section - 1, crate::LimitKind::HeadBytes),
             (bytes, section - 1, crate::LimitKind::HeaderBytes),

@@ -137,12 +137,12 @@ pub(crate) enum Staple {
     Promised,
 }
 impl Ephemerals {
-    /// Groups that TLS 1.2 does not have get none.
+    /// One key for each exchange in the TLS 1.2 projection.
     pub(super) fn try_generate<R: CryptoRng>(
         rng: &mut R,
-        groups: &[crate::tls::NamedGroup],
+        groups: &[Group12],
     ) -> Result<Self, Error> {
-        let curves = groups.iter().filter_map(|g| g.tls12());
+        let curves = groups.iter().copied();
         curves
             .map(|group| Ok((group, EcdheKey::generate(group.curve(), rng)?)))
             .collect::<Result<_, _>>()
@@ -166,7 +166,7 @@ impl ClientConnection12 {
         server_name: Option<ReferenceName>,
         rng: &mut R,
     ) -> Result<(Client12, super::opening::Flight<Ephemerals>, Vec<u8>), Error> {
-        let ephemerals = Ephemerals::try_generate(rng, &config.plan.groups)?;
+        let ephemerals = Ephemerals::try_generate(rng, config.plan.groups.tls12())?;
         let mut random = ClientRandom([0; 32]);
         rng.try_fill_bytes(&mut random.0).map_err(Error::Entropy)?;
         let (hello, offer) = Proposal {
@@ -221,8 +221,6 @@ impl ClientConnection12 {
 impl Side for Client12 {
     type Records = Records12;
     type State = ClientState12;
-    #[cfg(feature = "ureq")]
-    const ROLE: Role = Role::Client;
 
     fn input<'a>(&self, state: &'a ClientState12) -> Input<'a> {
         use ClientState12::*;
@@ -357,8 +355,11 @@ fn on_server_hello(
     {
         // Configuration checked this before sending. A discrepancy in our
         // actual offer is a local error, even if the peer chose h2.
-        alpn::check_http2_baseline(offer.groups.iter().copied(), offer.suites.iter().copied())
-            .map_err(|_| InternalFault::HandshakeState)?;
+        alpn::check_http2_baseline(
+            offer.groups.offered().iter().copied(),
+            offer.suites.iter().copied(),
+        )
+        .map_err(|_| InternalFault::HandshakeState)?;
     }
     // Optional record_size_limit echo (RFC 8449): the server's value
     // bounds what we send; the value we offered now binds what the server
@@ -445,7 +446,7 @@ fn on_server_key_exchange(
     let (server, exchange) = certificates.prove12(
         &cx.side.common,
         cx.side.server_name.as_ref(),
-        (&offer.groups, &offer.schemes),
+        (offer.groups.tls12(), &offer.schemes),
         &hello,
         &mut transcript,
         message,

@@ -1,0 +1,18 @@
+[package]
+name = "straumr-autobahn"
+version = "0.0.0"
+edition.workspace = true
+publish = false
+license.workspace = true
+
+[[bin]]
+name = "autobahn"
+path = "src/main.rs"
+
+[dependencies]
+straumr-host = { workspace = true, features = ["stream"] }
+straumr-ws = { workspace = true, features = ["tokio"] }
+tokio = { workspace = true, features = ["net", "rt-multi-thread"] }
+
+[lints]
+workspace = true

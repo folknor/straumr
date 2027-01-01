@@ -278,6 +278,13 @@ fn a_tls_failure_is_named_by_its_owner() {
     for (cause, refused) in [
         (TlsError::Certificate(Reason::Expired.into()), true),
         (TlsError::AlertReceived(Alert::UnknownCa), false),
+        (TlsError::Truncated, false),
+        (
+            TlsError::VerifierUnavailable(VerifierUnavailable::new(io::Error::other(
+                straumr_tls::VerifierLimit::AtOnce,
+            ))),
+            false,
+        ),
         (
             TlsError::VerifierUnavailable(VerifierUnavailable::new("no clock")),
             false,
@@ -309,6 +316,48 @@ fn a_tls_failure_is_named_by_its_owner() {
     // The connection under it, and what TLS under the TLS said.
     let error = Error::from_tls(Origin, io::Error::from(io::ErrorKind::BrokenPipe));
     assert_eq!((error.kind(), error.tls()), (ErrorKind::OriginTls, None));
+}
+
+#[test]
+fn tls_workers_belong_to_this_host_on_every_route() {
+    use straumr_tls::{
+        TlsWorkerFault::{Capacity, Failure},
+        VerifierLimit,
+        model::TlsWorkerFailure as Worker,
+    };
+    let limit = |why| TlsError::VerifierUnavailable(VerifierUnavailable::new(why));
+    for (cause, fault) in [
+        (
+            TlsError::Worker(Worker::Start {
+                kind: io::ErrorKind::Other,
+                code: None,
+            }),
+            Failure,
+        ),
+        (TlsError::Worker(Worker::Lost), Failure),
+        (TlsError::Worker(Worker::AlreadyTaken), Failure),
+        (TlsError::Worker(Worker::MissingDeadline), Failure),
+        (TlsError::Worker(Worker::SignerWaits), Capacity),
+        (limit(VerifierLimit::AtOnce), Capacity),
+        (limit(VerifierLimit::Abandoned), Capacity),
+    ] {
+        for peer in [TlsPeer::Origin, TlsPeer::Proxy, TlsPeer::PacServer] {
+            let connection = ConnectError::from_tls(peer, cause.clone().into_io());
+            let diagnostic = tls_event(peer, TlsCause::Tls(cause.diagnostic()));
+            assert_eq!(HttpFailure::from(connection.diagnostic()), diagnostic);
+            for error in [
+                Error::from(connection),
+                Error::from_tls(peer, cause.clone().into_io()),
+            ] {
+                assert_eq!(error.kind(), ErrorKind::Local(LocalKind::TlsWorker(fault)));
+                assert_eq!(error.kind().party(), Party::Host);
+                assert_eq!(error.kind().connection_loss(), None);
+                assert_eq!(error.tls(), Some((peer, &cause)));
+                assert_eq!(error.diagnostic(), diagnostic);
+                assert_eq!(io::Error::from(error).kind(), fault.io_kind());
+            }
+        }
+    }
 }
 
 #[test]

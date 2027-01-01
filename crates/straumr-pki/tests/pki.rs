@@ -5,13 +5,7 @@ use std::fs;
 #[path = "../../straumr-crypto/src/fixture_drbg.rs"]
 mod fixture_drbg;
 use fixture_drbg::FixtureDrbg;
-use straumr_crypto::rsa::{Mgf1Scheme, PssSalt, PssSpec};
-use straumr_crypto::{
-    ec::{CurveId, EcdsaPrivateKey},
-    hash::HashId,
-    jose::{Ps256Signer, Ps256Verifier},
-    keys::AnyPublicKey,
-};
+use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
 use straumr_pki::issue::{Issuer, Profile};
 use straumr_pki::{
     CertificatePolicy, CertificateReason, NameForm, ReferenceName, RootCertStore, x509::CertSigner,
@@ -37,132 +31,14 @@ fn key(label: &[u8]) -> EcdsaPrivateKey {
     EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng(label)).unwrap()
 }
 
-#[test]
-fn pki_ps256_and_thumbprints() {
-    use straumr_crypto::{
-        hash::{Sha256, sha1, sha256},
-        rsa::RsaPrivateKey,
-    };
-    let pem = straumr_test_support::pem::RSA_2048;
-    let rsa = straumr_crypto::keys::PrivateKeyReadOptions::new()
-        .pem_format(straumr_crypto::keys::PrivateFormat::Pkcs1)
-        .read_pem_as::<RsaPrivateKey>(pem)
-        .unwrap();
-    for signer in [
-        Ps256Signer::from_pem(pem),
-        Ps256Signer::from_pem(&rsa.to_pkcs8_pem()),
-        Ps256Signer::from_pkcs8_der(&rsa.to_pkcs8_der()),
-    ] {
-        let sig = signer
-            .unwrap()
-            .sign_with_rng(b"header.assertion", &mut rng(b"assertion"))
-            .unwrap();
-        PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest)
-            .verify(
-                rsa.public_key(),
-                b"header.assertion",
-                straumr_crypto::signature::Signature(&sig),
-            )
-            .unwrap();
-        assert!(
-            PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest)
-                .verify(
-                    rsa.public_key(),
-                    b"other",
-                    straumr_crypto::signature::Signature(&sig)
-                )
-                .is_err()
-        );
-    }
-    // A JWT client assertion: the key has to be the certificate's, and what it
-    // signed has to verify under that certificate.
-    let signer = Ps256Signer::new(rsa).unwrap();
-    let certify = |key: &CertSigner<'_>| {
-        let name = Name::common_name("client");
-        Issuer::self_signed(
-            *key,
-            Profile::new(
-                &name,
-                &key.public_key(),
-                &validity(),
-                1,
-                straumr_pki::x509::DeclaredRole::EndEntity,
-            ),
-        )
-        .unwrap()
-    };
-    let public = AnyPublicKey::Rsa(signer.public_key());
-    let (own, own_pss) = (
-        certify(&CertSigner::Rsa(
-            &straumr_crypto::keys::PrivateKeyReadOptions::new()
-                .pem_format(straumr_crypto::keys::PrivateFormat::Pkcs1)
-                .read_pem_as::<RsaPrivateKey>(pem)
-                .unwrap(),
-        )),
-        certify(&CertSigner::RsaPss(
-            &straumr_crypto::keys::PrivateKeyReadOptions::new()
-                .pem_format(straumr_crypto::keys::PrivateFormat::Pkcs1)
-                .read_pem_as::<RsaPrivateKey>(pem)
-                .unwrap(),
-            HashId::Sha256,
-        )),
-    );
-    let signature = signer
-        .sign_with_rng(b"header.assertion", &mut rng(b"assertion"))
-        .unwrap();
-    for cert in [own, own_pss] {
-        assert!(cert.subject_public_key_matches(&public));
-        let verifier = Ps256Verifier::new(cert.decoded_key().clone()).unwrap();
-        verifier
-            .verify(
-                b"header.assertion",
-                straumr_crypto::signature::Signature(&signature),
-            )
-            .unwrap();
-        assert!(
-            verifier
-                .verify(b"other", straumr_crypto::signature::Signature(&signature))
-                .is_err()
-        );
-    }
-    let (cert, _) = Certificate::loopback_server(&validity(), &[]).unwrap();
-    assert!(!cert.subject_public_key_matches(&public));
-    assert!(Ps256Verifier::new(cert.decoded_key().clone()).is_err());
-    let parsed = Certificate::from_der((cert.to_der()).to_vec()).unwrap();
-    assert_eq!(parsed.sha1_thumbprint().as_bytes(), &sha1(cert.to_der()));
-    assert_eq!(*parsed.fingerprint().as_bytes(), sha256(cert.to_der()));
-    assert!(Certificate::from_der([0x30, 0].to_vec()).is_err());
-}
+#[cfg(any(feature = "native-roots", feature = "system-trust"))]
+#[path = "pki/installed.rs"]
+mod installed;
+#[path = "pki/signing.rs"]
+mod signing;
 
-/// OpenSSL tests the primes and every component of the keys we generate, the CRT
-/// values included, which our own reader computes anew.
-#[test]
-fn pki_openssl_accepts_generated_rsa_keys() {
-    let openssl = straumr_test_support::test_peer(straumr_test_support::HostTool::OpenSsl);
-    use straumr_crypto::rsa::RsaPrivateKey;
-    let scratch = straumr_test_support::Scratch::new("rsa-keygen");
-    for bits in [2048, 2049, 3072] {
-        let key = RsaPrivateKey::try_generate(bits, &mut rng(&bits.to_le_bytes())).unwrap();
-        assert_eq!(key.public_key().modulus_bits(), bits);
-        let Some(openssl) = &openssl else {
-            continue;
-        };
-        fs::write(scratch.path().join("key.pem"), key.to_pkcs8_pem()).unwrap();
-        let output = openssl
-            .command()
-            .current_dir(scratch.path())
-            .args(["rsa", "-in", "key.pem", "-check", "-noout"])
-            .output()
-            .unwrap();
-        let said = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            output.status.success() && said.contains("RSA key ok"),
-            "{bits}: {said}{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-}
-
+// This graph varies the encoding of the intermediate for an OpenSSL comparison.
+// A builder limited to issuable certificates cannot express the invalid rows.
 struct Graph {
     root: Certificate,
     issuer: EcdsaPrivateKey,
@@ -181,7 +57,9 @@ impl Graph {
                 &validity(),
                 1,
                 &[
-                    basic_constraints(straumr_pki::x509::DeclaredRole::Ca { path_len: Some(1) }),
+                    basic_constraints(straumr_pki::x509::DeclaredRole::Ca {
+                        path_len: Some(straumr_pki::x509::CertificateCount(1)),
+                    }),
                     key_usage(Ku::KEY_CERT_SIGN | Ku::CRL_SIGN).unwrap(),
                 ],
             ),
@@ -546,85 +424,4 @@ fn pki_alternate_paths_and_mutations() {
         assert!(Certificate::from_der(leaf[..index].to_vec()).is_err());
         drop(Certificate::from_der(random[..n % random.len()].to_vec()));
     }
-}
-
-#[cfg(any(feature = "native-roots", feature = "system-trust"))]
-#[test]
-fn installed_roots_that_cannot_be_read_are_told_with_their_number() {
-    let scratch = straumr_test_support::Scratch::new("skipped-roots");
-    let bundle = scratch.path().join("bundle.pem");
-    let bad = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
-    std::fs::write(&bundle, bad.repeat(2)).unwrap();
-    let (count, told) = straumr_test_support::observed(|| {
-        let mut roots = straumr_pki::RootCertStore::new();
-        let plan = straumr_pki::RootPlan::with_overrides(Some(&bundle), Some(&[]));
-        plan.load(&mut roots).unwrap_err().report().skipped().len()
-    });
-    assert_eq!(count, 2);
-    assert_eq!(
-        told,
-        [straumr_pki::telemetry::Event::PkiInstalledRootsSkipped {
-            load: straumr_pki::model::PkiRootLoad {
-                refused: 2,
-                ..Default::default()
-            },
-            aborted: false
-        }]
-    );
-}
-
-#[cfg(any(feature = "native-roots", feature = "system-trust"))]
-#[test]
-fn installed_roots_report_duplicates_and_rollback() {
-    let scratch = straumr_test_support::Scratch::new("installed-roots");
-    let bundle = scratch.path().join("bundle.pem");
-    let pem = straumr_pki::x509::Certificate::loopback_server(&validity(), &[])
-        .unwrap()
-        .0
-        .to_pem();
-    let mut store = straumr_pki::RootCertStore::new();
-    store.add_pem(&pem).unwrap();
-    std::fs::write(&bundle, "").unwrap();
-    assert!(
-        straumr_pki::RootPlan::with_overrides(Some(&bundle), Some(&[]))
-            .load(&mut store)
-            .is_err()
-    );
-    std::fs::write(&bundle, &pem).unwrap();
-    let plan = straumr_pki::RootPlan::with_overrides(Some(&bundle), Some(&[]));
-    let duplicate = plan.load(&mut store).unwrap();
-    assert_eq!((duplicate.report().usable(), duplicate.loaded()), (1, 0));
-    std::fs::write(
-        &bundle,
-        format!("{pem}-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n"),
-    )
-    .unwrap();
-    let mixed = plan.load(&mut store).unwrap();
-    let report = mixed.report();
-    assert_eq!(
-        (report.usable(), report.skipped().len(), mixed.loaded()),
-        (1, 1, 0)
-    );
-    // The store keeps what it had and gets nothing of what the failed load found.
-    let other = straumr_pki::x509::Certificate::loopback_server(&validity(), &[])
-        .unwrap()
-        .0
-        .to_pem();
-    std::fs::write(&bundle, format!("{pem}{other}")).unwrap();
-    let failed = straumr_pki::RootPlan::with_overrides(
-        Some(&bundle),
-        Some(&[scratch.path().join("missing")]),
-    )
-    .load(&mut store)
-    .unwrap_err();
-    assert_eq!((failed.report().usable(), store.len()), (2, 1));
-    use straumr_pki::Admission;
-    assert!(matches!(
-        store.add_pem(&pem).unwrap(),
-        Admission::AlreadyGranted
-    ));
-    assert!(matches!(
-        store.add_pem(&other).unwrap(),
-        Admission::Inserted
-    ));
 }

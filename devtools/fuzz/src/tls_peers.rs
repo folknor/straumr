@@ -8,7 +8,7 @@ use std::sync::{Arc, LazyLock};
 use straumr_base::entropy::{EntropyError, EntropySource};
 use straumr_crypto::{
     hash::Sha256,
-    mldsa::{ParameterSet, PrivateKey as MlDsaKey},
+    mldsa::{MlDsaPrivateKey as MlDsaKey, ParameterSet},
     rsa::RsaPrivateKey,
 };
 use straumr_pki::{

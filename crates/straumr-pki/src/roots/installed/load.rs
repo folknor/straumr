@@ -10,7 +10,7 @@ use crate::roots::limits::{
     HASHED_ROOT_BYTES, ROOT_BUNDLE_BYTES, ROOT_LOAD_BYTES, ROOT_LOAD_CERTIFICATES,
     ROOT_LOAD_ENTRIES,
 };
-use crate::roots::pem::Certificates;
+use crate::x509::bundle::Candidates;
 use alloc::{borrow::Cow, sync::Arc, vec::Vec};
 use std::{
     io::ErrorKind,
@@ -320,15 +320,16 @@ pub(super) fn decode(
         return add(recorder, None, Ok(bytes));
     }
     let text = alloc::string::String::from_utf8_lossy(bytes);
-    let mut blocks = Certificates::new(&text);
-    for (index, der) in blocks.by_ref() {
+    let mut blocks = Candidates::certificates(&text);
+    for (index, block) in blocks.by_ref() {
+        let der = block.decode_as(straumr_crypto::der::PemLabel::Certificate);
         add(
             recorder,
             Some(index),
             der.as_deref().map_err(|err| SkipReason::Pem(*err)),
         )?;
     }
-    if blocks.no_certificate().is_some() {
+    if blocks.absence().is_some() {
         recorder.skip(
             path,
             None,

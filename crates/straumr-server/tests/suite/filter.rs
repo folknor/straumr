@@ -20,7 +20,6 @@ use straumr_server::{
 };
 use straumr_test_support::{AskedClock, Peer, eventually, patience};
 
-#[path = "../filter/sent_on.rs"]
 mod sent_on;
 
 fn unanswered() -> Response {

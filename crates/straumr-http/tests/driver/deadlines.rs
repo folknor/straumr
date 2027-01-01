@@ -11,7 +11,7 @@ struct Recorder {
 impl Recorder {
     fn new(driver: Driver) -> Arc<Self> {
         Arc::new(Self {
-            clock: driver.clock(),
+            clock: driver.try_clock().unwrap(),
             offset: straumr_base::time::TimeSource::new(AtomicU32::new(0)),
             armed: std::sync::Mutex::default(),
         })

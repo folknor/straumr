@@ -1,79 +1,83 @@
 //! Keepalive and timeouts without a clock: the caller passes its monotonic
-//! time in milliseconds to [`Connection::on_time`](crate::Connection::on_time)
+//! time to [`Connection::on_time`](crate::Connection::on_time)
 //! and asks [`Connection::next_deadline`](crate::Connection::next_deadline)
 //! when to call again, so an idle connection costs no CPU.
 
 use core::{ops::Add, time::Duration};
 use straumr_base::time::Timeout;
 
-/// A point on the caller's monotonic clock, in milliseconds. Only
-/// differences matter; the origin is the caller's. Arithmetic saturates. Adding a duration rounds it up to whole milliseconds.
+/// A point on a connection's monotonic clock. Choose one origin per connection.
+/// Nanoseconds and arithmetic saturate at [`Moment::MAX`] (over 584 years).
 ///
 /// # Examples
 ///
 /// ```
 /// use core::time::Duration;
-/// use straumr_ws::Millis;
-///
-/// let t = Millis(1_000) + Duration::from_secs(30);
-/// assert_eq!(t, Millis(31_000));
-/// assert_eq!(Millis(u64::MAX) + Duration::from_secs(1), Millis(u64::MAX));
-/// assert_eq!(Millis::from_duration(Duration::from_millis(1500)).as_u64(), 1500);
+/// use straumr_ws::Moment;
+/// assert_eq!(Moment::ZERO + Duration::from_secs(1), Moment::from_millis(1000));
 /// ```
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
-pub struct Millis(pub u64);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Moment(core::num::NonZeroU64);
 
-impl From<Millis> for Duration {
-    fn from(at: Millis) -> Self {
-        Duration::from_millis(at.0)
+impl Moment {
+    /// The origin.
+    pub const ZERO: Self = Self(core::num::NonZeroU64::MIN);
+    /// Last representable point.
+    pub const MAX: Self = Self(core::num::NonZeroU64::MAX);
+
+    // RFC 6455 leaves Ping contents to us. Preserve the whole-millisecond payload.
+    pub(super) const fn ping_bytes(self) -> [u8; 8] {
+        ((self.0.get() - 1) / 1_000_000).to_be_bytes()
+    }
+
+    /// Sample a clock relative to its origin.
+    ///
+    /// # Examples
+    ///
+    /// See [`Moment`].
+    #[must_use]
+    pub const fn since_origin(elapsed: Duration) -> Self {
+        Self(nanos(elapsed))
+    }
+
+    /// Sample a clock counting whole milliseconds.
+    ///
+    /// # Examples
+    ///
+    /// See [`Moment`].
+    #[must_use]
+    pub const fn from_millis(ms: u64) -> Self {
+        Self::since_origin(Duration::from_millis(ms))
+    }
+
+    /// Elapsed time, or zero if the clock moved backwards.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use straumr_ws::Moment;
+    /// assert_eq!(Moment::from_millis(1).since(Moment::ZERO).as_nanos(), 1_000_000);
+    /// ```
+    #[must_use]
+    pub const fn since(self, earlier: Self) -> Duration {
+        Duration::from_nanos(self.0.get().saturating_sub(earlier.0.get()))
     }
 }
 
-impl Millis {
-    /// A time from a duration since the caller's origin (for example
-    /// `Instant::now() - start`), saturating at `u64::MAX` milliseconds.
-    ///
-    /// # Examples
-    ///
-    /// See [`Millis`].
-    #[must_use]
-    pub fn from_duration(since_origin: Duration) -> Self {
-        Self(u64::try_from(since_origin.as_millis()).unwrap_or(u64::MAX))
-    }
-
-    /// Round a wait's start or a finite delay up, so rounding cannot shorten it.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use core::time::Duration;
-    /// use straumr_ws::Millis;
-    /// assert_eq!(Millis::ceiling(Duration::from_micros(1)), Millis(1));
-    /// ```
-    #[must_use]
-    pub fn ceiling(duration: Duration) -> Self {
-        Self(u64::try_from(duration.as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX))
-    }
-
-    /// The milliseconds.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// assert_eq!(straumr_ws::Millis(7).as_u64(), 7);
-    /// ```
-    #[must_use]
-    pub const fn as_u64(self) -> u64 {
-        self.0
+// Leave zero for an absent timer. Every finite wait, even zero, stays distinct from Off.
+pub(super) const fn nanos(time: Duration) -> core::num::NonZeroU64 {
+    if time.as_nanos() >= u64::MAX as u128 {
+        core::num::NonZeroU64::MAX
+    } else {
+        #[allow(clippy::cast_possible_truncation)] // bounded above
+        core::num::NonZeroU64::new(time.as_nanos() as u64 + 1).unwrap()
     }
 }
 
-impl Add<Duration> for Millis {
+impl Add<Duration> for Moment {
     type Output = Self;
-
-    fn add(self, d: Duration) -> Self {
-        let ms = Self::ceiling(d).0;
-        Self(self.0.saturating_add(ms))
+    fn add(self, delay: Duration) -> Self {
+        Self::since_origin(self.since(Self::ZERO).saturating_add(delay))
     }
 }
 
@@ -90,9 +94,7 @@ impl Add<Duration> for Millis {
 /// is: see [`ConnectionOptions::with_write_timeout`](crate::ConnectionOptions::with_write_timeout).
 ///
 /// Pass [`straumr_base::time::Timeout::Off`] to turn a timer off.
-/// The engine rounds configured delays up to whole milliseconds. Drivers
-/// round timer starts up and observations down, so a fractional millisecond
-/// cannot shorten the wait.
+/// Samples and finite waits retain nanosecond precision up to [`Moment::MAX`].
 ///
 /// [`Connection::at`](crate::Connection::at) supplies the time for input,
 /// sends and failures. Check [`Connection::on_time`](crate::Connection::on_time)

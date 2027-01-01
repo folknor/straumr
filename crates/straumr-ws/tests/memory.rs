@@ -6,7 +6,7 @@
 //! run one after another in one child process.
 
 use straumr_ws::{
-    CloseCode, Connection, ConnectionOptions, Event, Keepalive, Limits, Millis, PreparedMessage,
+    CloseCode, Connection, ConnectionOptions, Event, Keepalive, Limits, Moment, PreparedMessage,
     SendRefusal, ServerHandshake, Tick, WsError,
 };
 
@@ -15,11 +15,7 @@ use straumr_test_support::Heap;
 #[global_allocator]
 static GLOBAL: Heap = Heap::new();
 
-#[expect(
-    dead_code,
-    reason = "isolated binary uses part of the fixtures checked in suite"
-)]
-mod common;
+use straumr_test_ws::frames as common;
 
 fn frame_into(out: &mut Vec<u8>, b0: u8, payload: &[u8]) {
     common::raw_into(out, b0, true, payload);
@@ -207,7 +203,7 @@ fn run_test_memory_per_connection_matches_formula() {
             straumr_ws::NonZeroDuration::new(core::time::Duration::from_secs(60)).unwrap(),
         ))
         .server();
-    assert_eq!(conn.on_time(Millis(0)), Ok(Tick::Nothing));
+    assert_eq!(conn.on_time(Moment::ZERO), Ok(Tick::Nothing));
     drive(&mut conn, &fragments, 200, "fragments and pings");
     for _ in 0..100 {
         conn.send_prepared(&prepared).unwrap();
@@ -217,7 +213,7 @@ fn run_test_memory_per_connection_matches_formula() {
     let before = GLOBAL.allocations();
     for round in 0..10 {
         drive(&mut conn, &fragments, 200, "fragments and pings");
-        assert_eq!(conn.on_time(Millis(round)), Ok(Tick::Nothing));
+        assert_eq!(conn.on_time(Moment::from_millis(round)), Ok(Tick::Nothing));
         for _ in 0..100 {
             conn.send_prepared(&prepared).unwrap();
         }
@@ -285,7 +281,7 @@ fn run_test_memory_per_connection_matches_formula() {
     let previous = sender.output().to_vec();
     GLOBAL.fail_above(512 * 1024);
     let refused = sender.send_binary(&big);
-    let refused_fragment = sender.send_binary_fragment(&big, true);
+    let refused_fragment = sender.send_binary_fragment(&big, straumr_ws::frame::Finality::Last);
     assert_eq!(FAILURES.load(Relaxed), 0);
     let mut buffered = Connection::server();
     buffered.feed_all(&big);
@@ -408,9 +404,9 @@ fn run_test_memory_per_connection_matches_formula() {
             straumr_ws::NonZeroDuration::new(std::time::Duration::from_millis(1)).unwrap(),
         ))
         .server();
-    conn.on_time(Millis(0)).unwrap();
+    conn.on_time(Moment::ZERO).unwrap();
     GLOBAL.fail_above(0);
-    let tick = conn.on_time(Millis(1));
+    let tick = conn.on_time(Moment::from_millis(1));
     GLOBAL.fail_above(usize::MAX);
     assert_eq!(tick, Ok(Tick::PingFailed(SendRefusal::AllocationFailed)));
     assert_eq!(PING_FAILURES.load(Relaxed), 1);

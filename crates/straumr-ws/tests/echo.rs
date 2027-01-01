@@ -179,9 +179,11 @@ fn test_echo_localhost_socket_round_trip() {
     flush(&mut conn, &mut stream);
     assert_eq!(next(&mut conn, &mut stream), Got::Binary(big));
 
-    conn.send_text_fragment("frag", false).unwrap();
+    conn.send_text_fragment("frag", straumr_ws::frame::Finality::More)
+        .unwrap();
     conn.send_ping(b"between").unwrap();
-    conn.send_text_fragment("mented \u{2713}", true).unwrap();
+    conn.send_text_fragment("mented \u{2713}", straumr_ws::frame::Finality::Last)
+        .unwrap();
     flush(&mut conn, &mut stream);
     assert_eq!(next(&mut conn, &mut stream), Got::Pong(b"between".to_vec()));
     assert_eq!(

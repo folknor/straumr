@@ -117,7 +117,7 @@ changelog = [
   { version = 1, date = 2026-12-25, note = "First version" },
 ]
 params.server = { choices = ["blocking", "tokio-current", "callback"], default = "blocking", help = "blocking: web::blocking::Server; tokio-current: web::runtime::Server on a current-thread runtime; callback: blocking::Server" }
-params.state = { choices = ["idle", "async", "sync", "watched", "session", "stalled"], default = "idle", help = "idle: between requests; async, sync: in a handler that waits; watched: sync on the callback server with cancel_on_disconnect; session: parked in Reply::session; stalled: sending to a Unix socket nobody reads" }
+params.state = { choices = ["idle", "async", "sync", "watched", "session", "stalled"], default = "idle", help = "idle: between requests; async, sync: in a handler that waits; watched: sync on the callback server with Monitoring::Disconnect; session: parked in Reply::session; stalled: sending to a Unix socket nobody reads" }
 params.protocol = { choices = ["h1", "h2"], default = "h1", help = "h1: HTTP/1.1; h2: HTTP/2 with prior knowledge over cleartext, for idle, async and sync on the web servers" }
 params.connections = { integer = "u32", min = 1, max = 10000, default = "1000", help = "loopback connections, held by another process. At most 4096 where each has a thread, 1000 for watched and stalled" }
 params.seconds = { integer = "u32", min = 1, max = 600, default = "30", help = "the observation, in seconds" }

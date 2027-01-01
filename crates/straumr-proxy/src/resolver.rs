@@ -107,6 +107,10 @@ impl Resolver {
         self.0.engine.as_ref()
     }
 
+    /// The application decides which notifications matter. Even a change on an
+    /// unrelated interface would otherwise evict scripts and remembered routes
+    /// for every clone, and the OS cannot observe a custom settings reader.
+    ///
     /// Say that the network is another one, as when a VPN goes up or a laptop has moved. Nothing
     /// here watches for that, so without this call what was found out holds until it is too old,
     /// and for good where a lifetime is [`Timeout::Off`](straumr_base::time::Timeout::Off).
@@ -271,10 +275,14 @@ impl Resolver {
     ///
     /// The fixed script plan is consulted before constructing a target.
     #[cfg(feature = "http-connector")]
-    pub(crate) fn path_dependent(&self, url: &url::Url) -> bool {
-        Target::would_show_path(url)
-            && self.0.plan.runs()
-            && Target::of_origin(url).is_ok_and(|target| self.0.plan.for_target(&target).is_some())
+    pub(crate) fn path_dependent(
+        &self,
+        origin: impl FnOnce() -> crate::error::LookupResult<Target>,
+    ) -> bool {
+        self.0.plan.runs()
+            && origin().is_ok_and(|target| {
+                target.shows_path() && self.0.plan.for_target(&target).is_some()
+            })
     }
 
     /// Whether a proxy with TLS is configured here. One that the system's settings or a

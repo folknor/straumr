@@ -23,9 +23,14 @@ enum Route {
     Connect,
 }
 impl ResponseContext {
-    /// Context for an absolute-form request through a proxy.
+    /// Origin-form or asterisk-form. CONNECT always selects the tunnel route.
     #[must_use]
-    pub fn proxy(method: Method) -> Self {
+    pub fn origin(method: Method) -> Self {
+        Self::new(method.into(), false)
+    }
+    /// Absolute-form through a proxy. CONNECT always selects the tunnel route.
+    #[must_use]
+    pub fn absolute(method: Method) -> Self {
         Self::new(method.into(), true)
     }
     pub(crate) fn new(method: crate::method::Kind, proxy: bool) -> Self {
@@ -40,11 +45,6 @@ impl ResponseContext {
     }
     pub(crate) fn via_proxy(self) -> bool {
         self.route != Route::Direct
-    }
-}
-impl From<Method> for ResponseContext {
-    fn from(method: Method) -> Self {
-        Self::new(method.into(), false)
     }
 }
 
@@ -231,7 +231,7 @@ impl OwnedResponseHead {
     /// that another HTTP layer has read, from its parts: what
     /// [`OwnedRequestHead::build`](crate::OwnedRequestHead::build) is for a
     /// request. The rules and `limits` are those of [`crate::h1::parse_response_head`], with
-    /// `request_method` for how the body is framed. A name or value that would end
+    /// `context` for how the body is framed. A name or value that would end
     /// its line early is refused, and so is whitespace around a value.
     ///
     /// Nothing is added, and the reason phrase is empty. `fields` is asked for no
@@ -249,21 +249,21 @@ impl OwnedResponseHead {
     ///
     /// let build = |value: &[u8]| {
     ///     let fields = [("content-length", value)];
-    ///     OwnedResponseHead::build(Method::GET, status::OK, fields, &Limits::new())
+    ///     OwnedResponseHead::build(straumr_http_core::h1::ResponseContext::origin(Method::GET), status::OK, fields, &Limits::new())
     /// };
     /// assert_eq!(build(b"2")?.view().framing(), BodyFraming::Length(std::num::NonZeroU64::new(2).unwrap()));
     /// assert_eq!(build(b" 2").unwrap_err(), HttpRule::InvalidHeaderValue);
     /// # Ok::<(), std::io::Error>(())
     /// ```
     pub fn build<'f>(
-        request_method: impl Into<ResponseContext>,
+        context: ResponseContext,
         status: crate::Status,
         fields: impl IntoIterator<Item = (&'f str, &'f [u8])>,
         limits: &Limits,
     ) -> Result<Self, HttpRule> {
         let line = format!("HTTP/1.1 {status} ");
         let scanned = parts::build(&[line.as_bytes()], fields, limits)?;
-        let info = interpret_response(scanned.view(), limits, request_method.into())?;
+        let info = interpret_response(scanned.view(), limits, context)?;
         Ok(Self {
             block: scanned.block,
             info,

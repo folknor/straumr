@@ -74,7 +74,7 @@ This example and the next one take `OsRng` from `straumr-base`: depend on that c
 
 ```rust
 use straumr_base::entropy::OsRng;
-use straumr_crypto::cipher::{Aead, AeadAlgorithm, AeadError, Nonce96};
+use straumr_crypto::cipher::{Aead, AeadAlgorithm, AeadError, Nonce96, SealNonce};
 use straumr_crypto::rng::RngCore;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -83,7 +83,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut message = *b"attack at dawn";
     // Never seal two messages with one nonce under one key.
-    let tag = aead.seal(Nonce96([0; 12]), b"header", &mut message)?;
+    let tag = key.seal_once(SealNonce([0; 12]), b"header", &mut message)?;
     aead.open(Nonce96([0; 12]), b"header", &mut message, &tag)?;
     assert_eq!(&message, b"attack at dawn");
     // A message that is refused comes back as it was given.
@@ -115,7 +115,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 Use `read_pem_as::<EcdsaPrivateKey>` or `read_der_as::<EcdsaPrivateKey>` when
 you know the key type. The same readers support RSA, X25519 and ML-DSA.
-`PrivateKeyReadOptions::authenticated(password)` requires authenticated
+`PrivateKeyReadOptions::authenticated(kdf::Password(bytes))` requires authenticated
 encryption. The reader checks any embedded public key against the private
 key and rejects inconsistent RSA CRT values.
 

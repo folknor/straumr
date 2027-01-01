@@ -222,7 +222,10 @@ fn a_configuration_can_be_shared_under_another_alpn_list() {
         for bad in [Vec::new(), alloc::vec![b'a'; 256]] {
             let length = bad.len();
             let refused = server.with_alpn(alloc::vec![bad]).err();
-            assert_eq!(refused, Some(ConfigError::AlpnName { index: 0, length }));
+            assert_eq!(
+                refused,
+                Some(crate::tls::InvalidAlpnName { index: 0, length })
+            );
         }
     }
 }

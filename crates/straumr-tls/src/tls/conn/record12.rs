@@ -17,27 +17,28 @@ use crate::tls::codec::{
 };
 use crate::tls::crypto::aead12::RecordCrypter12;
 use crate::tls::crypto::aead12::Slot;
+use crate::tls::crypto::{Opener, Sealer};
 use crate::tls::{
     Alert, AlertDescription, AlertLevel, ContentType, Error, ProtocolFault, ProtocolVersion,
     RecordRule, Role,
 };
 use alloc::boxed::Box;
 use core::ops::Range;
-use straumr_crypto::cipher::{Aead, AeadLengthError, AeadTag, Nonce96};
+use straumr_crypto::cipher::{Aead, AeadLengthError, AeadTag, SealNonce};
 
 /// What opens the peer's records, and so what those records may be.
 enum ReadEpoch12 {
     Plaintext,
     /// Its `ChangeCipherSpec` is due, which puts this key in use.
-    ChangeDue(Box<RecordCrypter12>),
+    ChangeDue(Box<RecordCrypter12<Opener>>),
     /// The key is in use, and its Finished is due under it.
-    Finishing(Box<RecordCrypter12>),
+    Finishing(Box<RecordCrypter12<Opener>>),
     /// The handshake is complete: application data may come, and no `ChangeCipherSpec`.
-    Application(Box<RecordCrypter12>),
+    Application(Box<RecordCrypter12<Opener>>),
 }
 
 impl ReadEpoch12 {
-    fn crypter_mut(&mut self) -> Option<&mut RecordCrypter12> {
+    fn crypter_mut(&mut self) -> Option<&mut RecordCrypter12<Opener>> {
         match self {
             Self::Plaintext | Self::ChangeDue(_) => None,
             Self::Finishing(key) | Self::Application(key) => Some(key),
@@ -54,7 +55,7 @@ pub(crate) struct Records12 {
     role: Role,
     pub(super) io: RecordBuffers,
     /// Our protection, once our own `ChangeCipherSpec` is out.
-    write: Option<Box<RecordCrypter12>>,
+    write: Option<Box<RecordCrypter12<Sealer>>>,
     read: ReadEpoch12,
     /// The first byte of a two-byte alert split across records.
     alert_level: Option<AlertLevel>,
@@ -97,7 +98,7 @@ impl Records12 {
         if !matches!(self.read, ReadEpoch12::Plaintext) {
             return Err(Error::Internal(InternalFault::RecordEpoch));
         }
-        self.read = ReadEpoch12::ChangeDue(key);
+        self.read = ReadEpoch12::ChangeDue(Box::new(key.into_direction()));
         Ok(())
     }
 
@@ -130,7 +131,7 @@ impl Records12 {
             return Err(Error::Internal(InternalFault::RecordEpoch));
         }
         self.io.output.plain(ContentType::ChangeCipherSpec, &[1])?;
-        self.write = Some(write);
+        self.write = Some(Box::new(write.into_direction()));
         Ok(())
     }
 
@@ -149,17 +150,17 @@ impl Records12 {
         self.protect(ct, payload, Slot::Ordinary)
     }
     fn protect(&mut self, ct: ContentType, payload: &[u8], slot: Slot) -> Result<(), Error> {
-        self.protect_with(ct, payload, slot, Aead::seal)
+        self.protect_with(ct, payload, slot, Aead::seal_with_nonce)
     }
 
-    /// [`Self::protect`] with `seal` in the place of [`Aead::seal`], see
+    /// [`Self::protect`] with `seal` in the place of [`Aead::seal_with_nonce`], see
     /// [`RecordCrypter12::encrypt_with`].
     fn protect_with(
         &mut self,
         ct: ContentType,
         payload: &[u8],
         slot: Slot,
-        seal: impl FnOnce(&Aead, Nonce96, &[u8], &mut [u8]) -> Result<AeadTag, AeadLengthError>,
+        seal: impl FnOnce(&Aead, SealNonce, &[u8], &mut [u8]) -> Result<AeadTag, AeadLengthError>,
     ) -> Result<(), Error> {
         self.check_write_error()?;
         let crypter = self.write.as_mut().ok_or(InternalFault::RecordEpoch)?;
@@ -447,6 +448,30 @@ mod tests {
         RecordCrypter12::new(AeadKey::aes_128_gcm([0; 16].into()), &[0; 4]).into()
     }
 
+    #[test]
+    fn an_unwinding_seal_keeps_only_finished_records() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let mut records = Records12::new(Role::Client, RecordBuffers::default());
+        records.write = Some(Box::new(key().into_direction()));
+        let data = ContentType::ApplicationData;
+        records.emit_encrypted(data, b"earlier").unwrap();
+        let earlier = records.io.output.buffer().clone();
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            records.protect_with(data, b"secret", Slot::Ordinary, |_, _, _, body| {
+                body[0] ^= 1;
+                panic!("interrupted seal")
+            })
+        }));
+        assert!(result.is_err());
+        assert_eq!(records.write.as_ref().unwrap().seq().0, 2);
+        assert_eq!(
+            records.emit_encrypted(data, b"later"),
+            Err(Error::Internal(InternalFault::RecordEpoch))
+        );
+        assert_eq!(records.io.write_tls(), earlier);
+    }
+
     /// A failed write is returned to whoever asked for it, and what fails without anybody to
     /// ask is kept. The first of those is not replaced.
     #[test]
@@ -460,15 +485,19 @@ mod tests {
         let most = crate::tls::limits::write_records_per_key(AeadAlgorithm::Aes128Gcm).max();
         for flight in [false, true] {
             let mut records = Records12::new(Role::Client, RecordBuffers::default());
-            records.write = Some(key());
+            records.write = Some(Box::new(key().into_direction()));
             assert_eq!(records.emit_encrypted(data, &long), length);
             let failed = records.protect_with(data, b"x", Slot::Ordinary, fails);
             assert_eq!(failed, seal);
-            records.check_write_error().unwrap();
-            // Neither has used a number or left anything in the queue.
-            assert_eq!(records.write.as_ref().unwrap().seq().0, 0);
+            assert_eq!(records.check_write_error(), seal);
+            assert_eq!(records.write.as_ref().unwrap().seq().0, 1);
+            assert!(records.io.write_tls().is_empty());
+            records.write = Some(Box::new(key().into_direction()));
+            assert_eq!(records.emit_encrypted(data, b"later"), seal);
             assert!(records.io.write_tls().is_empty());
 
+            let mut records = Records12::new(Role::Client, RecordBuffers::default());
+            records.write = Some(Box::new(key().into_direction()));
             records.write.as_mut().unwrap().set_seq_for_test(most);
             let spent = Err(Error::Limit(TlsLimit::WriteKeyRecords(23_726_565)));
             if flight {
@@ -485,7 +514,7 @@ mod tests {
         }
 
         let mut records = Records12::new(Role::Client, RecordBuffers::default());
-        records.write = Some(key());
+        records.write = Some(Box::new(key().into_direction()));
         let full = crate::tls::limits::MAX_PENDING_OUTPUT;
         records.io.output.buffer().resize(full, 0);
         assert_eq!(
@@ -496,7 +525,7 @@ mod tests {
         write.set_seq_for_test(
             crate::tls::limits::write_records_per_key(AeadAlgorithm::Aes128Gcm).max(),
         );
-        records.write = Some(write);
+        records.write = Some(Box::new(write.into_direction()));
         assert_eq!(
             records.send_application_data(b"x"),
             Err(Error::WriteRefused(WriteLimit::Records(23_726_565)))
@@ -519,7 +548,7 @@ mod tests {
             let mut write = key();
             write.set_seq_for_test(cap - 1);
             let mut records = Records12::new(Role::Client, RecordBuffers::default());
-            records.write = Some(write);
+            records.write = Some(Box::new(write.into_direction()));
             let result = records.emit_alert(alert);
             if closing {
                 result.unwrap();
@@ -540,7 +569,7 @@ mod tests {
             crate::tls::limits::write_records_per_key(AeadAlgorithm::Aes128Gcm).max(),
         );
         let mut records = Records12::new(Role::Client, RecordBuffers::default());
-        records.write = Some(write);
+        records.write = Some(Box::new(write.into_direction()));
 
         let full = Err(Error::Limit(crate::tls::TlsLimit::WriteKeyRecords(
             23_726_565,
@@ -578,21 +607,27 @@ mod tests {
 
         for (read, wrong, right) in [
             (ReadEpoch12::Plaintext, Content, Turn),
-            (ReadEpoch12::Application(key()), Turn, Turn),
+            (
+                ReadEpoch12::Application(Box::new(key().into_direction())),
+                Turn,
+                Turn,
+            ),
         ] {
             let again = match &read {
-                ReadEpoch12::Application(_) => ReadEpoch12::Application(key()),
+                ReadEpoch12::Application(_) => {
+                    ReadEpoch12::Application(Box::new(key().into_direction()))
+                }
                 ReadEpoch12::Plaintext => ReadEpoch12::Plaintext,
                 _ => panic!("not one of the two above"),
             };
             assert_eq!(outcome(read, &[], 2), (refused(wrong), false));
             assert_eq!(outcome(again, &[], 1), (refused(right), false));
         }
-        let finishing = || ReadEpoch12::Finishing(key());
+        let finishing = || ReadEpoch12::Finishing(Box::new(key().into_direction()));
         assert_eq!(outcome(finishing(), &[], 2), (refused(Content), true));
         assert_eq!(outcome(finishing(), &[], 1), (refused(Twice), true));
 
-        let due = || ReadEpoch12::ChangeDue(key());
+        let due = || ReadEpoch12::ChangeDue(Box::new(key().into_direction()));
         assert_eq!(outcome(due(), &[], 2), (refused(Content), false));
         assert_eq!(outcome(due(), &[], 1), (Ok(()), true));
         let half = [22, 3, 3, 0, 1, 20];
@@ -604,7 +639,7 @@ mod tests {
     #[test]
     fn an_alert_does_not_span_the_change_of_keys() {
         let mut records = Records12::new(Role::Client, RecordBuffers::default());
-        records.read = ReadEpoch12::ChangeDue(key());
+        records.read = ReadEpoch12::ChangeDue(Box::new(key().into_direction()));
         records.io.feed(&[21, 3, 3, 0, 1, 1, 20, 3, 3, 0, 1, 1]);
         let at = Inbound {
             certificate: None,

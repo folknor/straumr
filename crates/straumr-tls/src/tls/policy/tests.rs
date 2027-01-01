@@ -33,7 +33,7 @@ type Numbers = (
 fn in_numbers(offer: &Offer) -> Numbers {
     (
         numbers(offer.versions(), ProtocolVersion::as_u16),
-        numbers(&offer.groups, NamedGroup::codepoint),
+        numbers(offer.groups(), NamedGroup::codepoint),
         numbers(&offer.first_shares, NamedGroup::codepoint),
         numbers(&offer.cipher_suites, Suite::codepoint),
         numbers(&offer.signature_schemes, SignatureScheme::codepoint),

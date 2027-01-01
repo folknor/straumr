@@ -572,7 +572,7 @@ fn a_path_that_is_rewritten_into_none_is_a_500() {
 fn a_rewrite_that_exceeds_the_line_ceiling_keeps_the_refusal() {
     let mut app = App::default();
     app.rewrite_path(|_| {
-        "/".repeat(straumr_server::Limits::ceilings().max_start_line())
+        "/".repeat(straumr_server::Limits::ceilings().max_start_line().0)
             .into()
     });
     let reply = ask(&app, "GET /a", "");

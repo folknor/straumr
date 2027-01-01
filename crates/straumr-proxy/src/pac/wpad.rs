@@ -159,26 +159,6 @@ fn open_host<T>(
     opened(open(file.path()))
 }
 
-#[test]
-fn system_paths_are_independent_of_error_wording() {
-    for (file, expected) in [
-        (HostFile::KernelHostname, "/proc/sys/kernel/hostname"),
-        (HostFile::EtcHostname, "/etc/hostname"),
-        (HostFile::ResolvConf, "/etc/resolv.conf"),
-    ] {
-        let read = |kind: io::ErrorKind| {
-            open_host::<()>(file, |path| {
-                assert_eq!(path, std::path::Path::new(expected));
-                Err(kind.into())
-            })
-        };
-        assert!(read(io::ErrorKind::NotFound).unwrap().is_none());
-        assert!(matches!(
-            read(io::ErrorKind::PermissionDenied),
-            Err(FileFailure::Open(_))
-        ));
-    }
-}
 fn opened<T>(file: io::Result<T>) -> Result<Option<T>, FileFailure> {
     match file {
         Ok(file) => Ok(Some(file)),
@@ -372,6 +352,27 @@ fn in_order(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn system_paths_are_independent_of_error_wording() {
+        for (file, expected) in [
+            (HostFile::KernelHostname, "/proc/sys/kernel/hostname"),
+            (HostFile::EtcHostname, "/etc/hostname"),
+            (HostFile::ResolvConf, "/etc/resolv.conf"),
+        ] {
+            let read = |kind: io::ErrorKind| {
+                open_host::<()>(file, |path| {
+                    assert_eq!(path, std::path::Path::new(expected));
+                    Err(kind.into())
+                })
+            };
+            assert!(read(io::ErrorKind::NotFound).unwrap().is_none());
+            assert!(matches!(
+                read(io::ErrorKind::PermissionDenied),
+                Err(FileFailure::Open(_))
+            ));
+        }
+    }
+
     use super::*;
     use crate::SettingsProgramFailure;
     #[test]

@@ -20,224 +20,69 @@ entry with several accounts was reported from several scopes. `BUG`, `CON` and `
 are in `bugs.md`, `consolidations.md` and `structural.md`. The raw report of a scope is
 `git show 8c91961c:notes/hunt-SCOPE.md`.
 
-## CON-005 - Who knows the rule of PKCS#7 padding?
+## CON-022 - Bound RFC 6979 retries and distinguish them from entropy failures
 
-*Hunter `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
+In `crates/straumr-crypto/src/rng/hmac_drbg.rs`, `rfc6979` only stops a permanently
+refusing callback at the DRBG reseed interval. Give signing its own attempt limit
+and report exhaustion separately from a failed draw. Test the always-refused case
+alongside the existing zero-component retry test.
 
-Three places know the rule. `cipher::cbc::pkcs7::pkcs7_unpad` checks it, `keys::pbes2::encrypt` applies it
-inline (`BLOCK_LEN - len % BLOCK_LEN`, `repeat_n`), and `wycheproof/mac_kdf.rs` does both for itself (BUG-002).
-The envelope also checks for "nonempty and a multiple of 16" before `Cbc` and `pkcs7_unpad` check the same.
+## CON-030 - Distinguish damaged CRL boundaries in crypto
 
-`cipher` should offer `cbc_pad_encrypt(key, iv, Zeroizing<Vec<u8>>)` and `cbc_decrypt_unpad(..)`. Then
-`Cbc`, `InvalidLength` and `pkcs7_unpad` are private to `cipher`, `pbes2` has two symmetric arms for GCM
-and CBC, and the vectors run through what ships. The one deliberate exception, checking the length before
-paying for PBKDF2, stays in `pbes2`.
+In `straumr-crypto/src/der/pem/blocks.rs`, give the private two-family classifier a CRL family
+and let consumers distinguish a relevant boundary, a definitely unrelated block and damage that
+cannot be attributed. Check both labels on a mismatch and include unsupported CRL labels in
+refusals. In `straumr-pki/src/x509/bundle.rs`, count the first and third kinds as CRL candidates.
+Keep reporting uncertain damage until it can be ruled out. Omitting a list can leave an issuer
+unchecked. Test a broken key, an unreadable label and both orders of a mismatched key and CRL.
 
-## CON-009 - Smaller decisions of the symmetric code with two owners
+## CON-032 - Structural equality for public keys
 
-*Hunter `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
+In `straumr-crypto`, give `RsaPublicKey`, `EcPublicKey` and `AnyPublicKey` value
+equality and replace DER comparisons where that is what callers need. Include
+the restriction in equality of PSS keys. The relation in
+`straumr-pki/src/x509/cert.rs::certifies` accepts a plain RSA key against
+either of two mutually incompatible PSS restrictions, so it cannot itself be equality.
+Keep this compatibility rule separate from distrust of the underlying key material.
 
-- **SHA padding** is written out by hand in the tests of `sha1.rs`, `sha256.rs` and `sha512.rs`. As oracles
-  they are fine. I mention it only so that nobody merges them with `MdBuffer::pad`.
-- **CPU levels in scripts.** `scripts/check_workspace.py` reads `levels.rs` with a regular expression to
-  check the names in the bench configuration. It works because the file is formatted as it is. A test
-  that prints the table for the script to compare would survive a reformat.
-- **Non-x86 levels** repeat five x86 names as empty rows in a second `profiles!`. Adding a level that
-  the benches use means editing both, and only the script notices.
+## CON-033 - Expose OCSP response admission to the signature budget
 
-## CON-022 - What is it called when a bounded search runs out?
+Give `straumr-pki/src/x509/ocsp/response.rs` an internal `admit_signature` like that
+of CRLs. In `pki/ocsp.rs::authenticate`, use the admitted response for the
+verification after charging. The response currently owns its signed envelope
+privately, so the policy check before charging is repeated inside
+`verify_signature_with_policy`. Preserve the distinction between a mismatched key
+and an unchecked algorithm.
 
-*Hunter `crypto-public-key`; paths relative to `crates/straumr-crypto/src/`, and `tls:` is `crates/straumr-tls/src/`.*
+## CON-044 - One signature admission rule for platform and built-in links
 
-| Search | Outcome |
-|---|---|
-| EC scalar generation (`ec/values.rs`) | `RngError::RetryLimitExceeded` |
-| Miller-Rabin base (`rsa/keygen.rs`) | `rsa::Error::Search(Witness)` |
-| Prime, pair, blinder | `rsa::Error::Search(..)` |
-| ML-DSA candidate, challenge | `mldsa::Error::Search(..)` |
-| RFC 6979 nonce (`rng/hmac_drbg.rs::rfc6979`) | no limit of its own; ends at the reseed interval |
+In `straumr-pki/src/signature_registry/mod.rs`, retire `check_verified_link` in
+favour of `check_chain_signature` after settling its additional explicit-parameters
+requirement. The SHAKE identifiers fix their parameters, and the crypto layer
+already excludes restricted PSS keys. TLS system trust requires the public chain
+profile, which does not enable SHAKE. The difference under an opt-in policy is
+tested in `system/path.rs`. Update that test and the matrix in
+`signature_registry/resolve.rs` together. Keep the partial platform reader's
+refusal of unreadable issuer keys.
 
-The first two start from the same `DrawError::Exhausted` of the same sampler and end in different
-places. The drift is visible one crate up: `tls:x509/signer.rs` documents that if "a key of any kind
-exhausts its retries, it is `Error::Entropy`". For RSA, `From<rsa::Error>` in `tls:x509/mod.rs` turns
-only `Entropy` into that, so `Search` becomes `Error::Rsa`. For ML-DSA it becomes `Error::MlDsa`. The
-sentence is true for ECDSA only. **This is a documentation bug today.**
+## CON-046 - Centralize exact extra-root matches on native paths
 
-`rsa::Search` and `mldsa::Search` are two public enums of the same name.
+In `straumr-pki/src/system`, let one collection own extra roots and their digest
+index. Share the exact DER match and path-ending lookup between `machine.rs`
+and both native decision modules. Keep digest hits subject to DER equality,
+and keep the distinction between a leaf pin and authority to issue in
+`TrustAnchor::grant`. A supplied path already binds both endpoints and excludes
+repeats before the path judge treats a single entry as an exact match.
 
-The RFC 6979 loop is worth its own bound. `ecdsa::sign` says that `r` and `s` can be refused when "the
-computation went wrong. Then another nonce is tried, too". If that fault is permanent, signing does
-not return for a very long time.
+## CON-049 - Carry the platform path size proof across the binding boundary
 
-Owner: `rng`, with one `Exhausted` that says which search it was.
-
-## CON-023 - How is ML-KEM key generation randomness drawn?
-
-*Hunter `crypto-public-key`; paths relative to `crates/straumr-crypto/src/`, and `tls:` is `crates/straumr-tls/src/`.*
-
-`KeySeeds::reserve` fills both seeds with one request, for TLS. `KeySeeds::try_generate` makes two.
-Both are correct, and their documentation says that they differ. The result is that the number of draws
-of "generate an ML-KEM key" depends on the entry point. Keep one.
-
-## CON-030 - Which blocks of a PEM bundle count?
-
-*Hunter `crypto-keys`; paths relative to `crates/`, or the crate's `src/` where no crate is named.*
-
-- `straumr-pki/src/roots/pem.rs::Certificates`: the family `is_certificate`, numbered among themselves.
-- `straumr-server/src/tls.rs::Identity::from_pem`: the same filter and numbering, written again.
-- `straumr-pki/src/pki/crls.rs::add_all_pem`: `label().is_some() && known() != X509Crl`, numbered among *all* blocks. Every
-  damaged boundary counts, also one of a private key.
-
-`SkippedPem.index` and the index in `PemCrls.skipped` therefore mean different things. `PemBlock` has the notion
-(`Family`), private, with two members. Add the CRL family and give `der::pem` one
-`blocks_of(text, family) -> impl Iterator<Item = (Index, Result<..>)>`.
-
-*Hunter `tls-trust`; paths relative to `crates/straumr-pki/src/`.*
-
-The loops of `RootCertStore::add_all_pem`, over `Certificates`, and of
-`CrlStore::add_all_pem`, over `pem_blocks`, are apart. The numbers in the reports mean different things:
-
-- `SkippedPem::index` and `Skipped::index` count *certificate blocks*.
-- `PemCrls::skipped` counts *all blocks in the input*.
-
-In a file with a certificate, a CRL and a broken CRL, "2" is the right number for the CRL store, and the same file
-read for roots numbers differently. Blocks whose label cannot be read are an entry of the report for CRLs, and for
-roots only the reason of a text with no certificate at all.
-
-*Owner:* one iterator in `straumr-crypto`'s `der` (or `x509`), generic over the wanted label, that yields a typed
-`BlockIndex`, with one report type.
-
-## CON-032 - Are two public keys the same key?
-
-*Hunter `crypto-keys`; paths relative to `crates/`, or the crate's `src/` where no crate is named.*
-
-**"Same key" has two answers, and the one for distrust is the weaker.** `subject_public_key_matches`
-(`straumr-pki/src/x509/cert/owned.rs`) says that an RSA key as `rsaEncryption` and as `id-RSASSA-PSS` is one key. `DistrustList::check_parts`
-compares exact SPKI bytes for RSA, so distrusting a compromised RSA key by its `rsaEncryption` pin
-does not cover a certificate for the same modulus as `id-RSASSA-PSS`. For EC the code goes out of its
-way to cover both point encodings. This is documented behaviour, but it is the case where the caller means
-the key.
-
-*Hunter `crypto-public-key`; paths relative to `crates/straumr-crypto/src/`, and `pki:` is `crates/straumr-pki/src/`.*
-
-**Whether two public keys are the same** is answered in `pki:x509/cert/owned.rs::subject_public_key_matches` and in
-tests by comparing DER encodings, because `RsaPublicKey`, `EcPublicKey` and `AnyPublicKey` have no
-`PartialEq`, while `X25519PublicKey`, `mldsa::PublicKey` and the ML-KEM keys do. Equality of values
-belongs on the types. The question whether a PSS restriction counts should stay where it is.
-
-## CON-033 - What does a signature check cost, for certificates and for CRLs?
-
-*Hunter `crypto-keys`; paths relative to `crates/`, or the crate's `src/` where no crate is named.*
-
-**What costs a signature check is decided differently for certificates and CRLs.** `Work::signature`
-(`pki/search.rs`) charges the budget before the policy is asked, so a refused or mismatched edge costs one.
-`SignatureWork::check_crl` takes an `AdmittedCrl` and charges only for real work. It fails closed, but
-`Limit` has the highest severity, so free refusals can mask the real reason. `Admitted` is the type that
-makes the CRL order right, and `verify_cert_against_issuer` hides it inside.
-
-## CON-040 - "Is this signature too weak?"
-
-*Hunter `tls-x509`; paths relative to `crates/`.*
-
-`uses_broken_hash` in `straumr-pki/src/x509/sigalg.rs` is a list of arcs. `SignaturePolicy` has `Pkcs1Sha1` as an operation
-that a caller can permit. `Identity::checked` (`straumr-tls/src/tls/identity.rs`, through `straumr-pki/src/local.rs`)
-uses the first and does not ask the policy, so an endpoint whose policy permits SHA-1 cannot
-present a chain that it would accept from a peer. The documentation of `Identity` says that it "is held to what the
-policy permits the *peer*". Possibly wanted, but then the exception should be stated there.
-
-## CON-044 - "Does this link between two certificates count?"
-
-*Hunter `tls-trust`; paths relative to `crates/straumr-pki/src/`.*
-
-Two answers in `signature_registry/mod.rs`: `check_chain_signature` for links that we verify, and
-`check_verified_link` for links that a platform verified. A test in `system/path.rs`
-(`shake_signatures_count_under_a_plain_rsa_key_alone`) asserts that they *disagree* about SHAKE signatures under a
-PSS-only key.
-
-The outcome is translated to a reason twice as well: in `Verifier::check_edge` (`search.rs`) and in
-`refused_signature` (`system/path.rs`). These differ in whom they blame:
-
-- `check_edge` lays `DisallowedKey` to the *issuer*.
-- `refused_path` hands every reason from `refused_signature` to the *child* (`about(server, reason, der)`).
-
-I see no way to reach this today: it takes an admitted key whose modulus has no room for the signature, and a
-platform verifier requires the public profile with its 2048 bits. Only that distant condition keeps the two in step.
-A difference that can be reached: an issuer key that cannot be parsed is `Malformed` or `RejectedIssuerCandidate`
-in one and `DisallowedKey` in the other. The documentation of `CertificateReason::DisallowedKey` admits that.
-
-*Proposal.* On a machine path, verify the links. All certificates are there, their number is bounded, and
-`verify_chosen` already does it for supplied roots. A link we cannot verify is refused today anyway, as
-`UnsupportedAlgorithm`. Then `check_verified_link` and `refused_signature` go, and one function answers
-"admit and verify this edge" with the position included. If the cost is not wanted, make "can this key make this
-signature" a step of its own that both callers share.
-
-## CON-046 - "Is this certificate one of ours, exactly?"
-
-*Hunter `tls-trust`; paths relative to `crates/straumr-pki/src/`.*
-
-"The leaf is the pinned anchor" is computed as:
-
-- a closure `exact` in `search_anchors` (`child.id == leaf.id` and equal fingerprints),
-- again in `try_anchor`,
-- `path.len() == 1` in `verify_chosen`,
-- `Machine::is_extra_leaf` (digest map, then DER),
-- `report.length == 1` in `windows::decision::verdict`,
-- `extra.der == leaf` in `macos::decision::anchors`.
-
-"The path ends at this extra root" is a DER comparison in both `decision.rs` files and a digest comparison in
-`Presentation::supplied`.
-
-They agree, since each works on the same bytes. The owner should be an `Extras` collection in `system/extra.rs`
-that has the list and its digest index (now a parallel `BTreeMap` in `Machine`) and offers `exact(der)` and
-`ending(path) -> Option<&Extra>`. For the search it is `TrustAnchor::grant`.
-
-## CON-047 - "Is an unknown issuer really a self-signed server?"
-
-*Hunter `tls-trust`; paths relative to `crates/`.*
-
-The built-in path search and the diagnosis of a refusal by somebody else decide this apart. The search goes by
-`CertificateReason::can_explain_as_self_signed` (severity below `SelfSigned`) at the end of `search_anchors`
-(`straumr-pki/src/pki/search.rs`). A delegated verifier (`explained` in `straumr-tls/src/tls/conn/peer/evaluate.rs`) and
-a system verifier (`Prepared::verify` in `straumr-pki/src/system/machine.rs`) go by `explains_unknown_issuer`
-(`straumr-pki/src/pki/check.rs`), which takes `UnknownIssuer` at the leaf or `Verifier { code: None }`.
-
-They differ in the reasons they start from, which is partly forced. A visible gap: on macOS `errSecNotTrusted` without a
-readable exception record gives `Verifier { code: Some(..) }` (`straumr-pki/src/system/macos/decision.rs`), which
-`explains_unknown_issuer` does not take, so a self-signed server is reported as an opaque code there and as `SelfSigned`
-elsewhere. Several faults share that code, a denylisted key among them, so whatever closes the gap must not let one of
-those read as self-signed.
-
-## CON-048 - "How grave, whose fault, which alert, what name?" for a `CertificateReason`
-
-*Hunter `tls-trust`; paths relative to `crates/straumr-pki/src/`, and `tests/` is that of that crate.*
-
-Five exhaustive tables over the same 33 or so variants: `severity`, `concerns_one_certificate`, `Display`,
-`diagnostic` (all `pki/error.rs`) and the alert (`straumr-tls/src/tls/refusal.rs`), plus `source`. A sixth is in the limbo harness
-(`is_no_answer`: is this a verdict on the certificate, or did the verifier give up?), and that one has a wildcard.
-
-The compiler forces an answer in the five, so this is not a hidden drift. But the class of a reason
-("no issuer", "rejected candidate", "path fault", "evidence", "revoked", "gave up") is the real decision, and it is
-encoded as a `u8` whose order is compared. A `ReasonClass` enum with the order derived from it, and `gave_up()` as
-public API, would carry most of the tables. Callers want the last one: "retry with a larger limit" and
-"refused" are different actions.
-
-The order is also decided separately in `system/path.rs`: revocation, then key, then signature, then P-256 issuer,
-by control flow. And `StapleRejection` is a second, finer vocabulary for bad staples than the one the built-in
-verification has: a stale response is `NotCurrent` when a machine path passes over it, and only `OcspCheck` when the
-built-in verification *refuses the server* for it. The more serious event says less.
-
-## CON-049 - "Is the pool of certificates within limits?"
-
-*Hunter `tls-trust`; paths relative to `crates/straumr-pki/src/`.*
-
-`Collection` is the shared meter, which is good. The loop around it is written in `check_chain_size`,
-`Presentation::supplied`, `check_path_size` (`system/path.rs`), `Path::certificates` (Windows), `evaluated`
-(macOS) and `CertificateList::decode` of `straumr-tls`. Within one platform verification a path is metered when it is copied, again
-in `MachinePath::new` or `supplied`, and for supplied roots again in `verify_chosen`.
-
-These are re-checks of one answer and not a defect. They are there because the result is a `Vec<Vec<u8>>` that
-forgets it was checked. Let `Collection` *build* the list (`push(der)` and `finish() -> BoundedPath`). The bindings
-then return `BoundedPath`, and the later loops go.
+In `straumr-pki/src/system`, the Windows and macOS bindings meter before
+copying but return vectors that forget the result. Have them build bounded
+paths that `MachinePath` and `Presentation::supplied` can consume without
+metering again. Windows needs one aggregate bound across all simple chains.
+Keep the count check before byte checks for known lists, preserve peer
+positions and check untrusted paths from other sources. The peer pool
+and the platform-selected path have separate allowances.
 
 ## CON-050 - Where does the registry's part of a domain end, and who owns that?
 
@@ -257,54 +102,6 @@ implicit answer is worth. See also this entry.
 `registry_suffix` is public API of `straumr-pki`, included with `#[path]` by `pki/identity.rs`, and used by
 `straumr-proxy` for WPAD. It takes a `DnsName` and knows nothing of TLS. It and `ident.rs` belong together, in a
 small crate or in a `names` module of `straumr-pki`. The MPL-licensed table would then also be isolated in one place.
-
-## CON-062 - Use TLS error classification in the ureq connector
-
-TLS owns Error::class and uses it for conversion to io::Error. In
-crates/straumr-tls/src/connector/failure.rs the ureq projection still reads
-tls.diagnostic().class(). Switch that caller to tls.class() and verify the
-peer, local and transport cases in its projection tests.
-
-## CON-064 - Which groups count as better, and which does TLS 1.2 have?
-
-*Hunter `tls-surface`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-Whether TLS 1.2 has a group is asked by one method, but applied many times: `Offer::new` and
-`ServerPlan::new` filter with the same `if versions == Versions::Tls12` block, `ServerConfig12::new`
-filters again with `wire12`, `Ephemerals` filters by `Curve::of`, and `prove12` checks again. The
-check on the peer's choice in `prove12` is right to stay. The others disappear if the plan has a list
-per version.
-
-## CON-065 - The framing of a certificate entry is added by hand
-
-*Paths relative to `crates/straumr-tls/src/tls/`.*
-
-`Identity::checked` (`identity.rs`) adds 5 bytes for each certificate, which is what TLS 1.3 puts around one: its
-length and that of its extensions. The encoder is `CertificateList::encode` in `codec/certificate.rs`, whose
-`with_len_u24` **panics** if a body does not fit. A change of framing without a change of this sum would turn a
-configuration into a panic in a handshake. The staples have this already: the codec gives their length
-(`leaf_staples_len`, `certificate_status_len`) beside the encoder, and a test holds the two to each other.
-Have `codec/certificate.rs` give the length of an entry in the same way.
-
-## CON-070 - Automatic signing before stream construction
-
-HTTP and server configurations check automatic signing up front.
-A direct TlsStream caller can still discover SigningKey::External during
-the handshake as ManualSignatureRequired. Consider a configuration or
-connection type that guarantees automatic signing before any I/O.
-
-## CON-072 - Default signer waits and peer readiness
-
-The asynchronous TLS constructors new_async_awaiting and new_futures_awaiting
-let the caller supply a descriptor wait alongside peer input. The default
-descriptor wait still uses a worker. Investigate selecting a reactor when
-it is available, including runtimes built without I/O support.
-
-The generic blocking constructor cannot poll an arbitrary Read + Write.
-The server uses new_awaiting to poll its socket alongside the signer.
-Consider a shared socket wait in straumr-host for the server and blocking
-clients with a TimedSocket. SignerInput still records the count in a slot
-beside Awaited. Consider returning both in one value.
 
 ## CON-082 - Is this an upgrade, and to what?
 
@@ -391,48 +188,6 @@ applications all use.
 type and number parser. Client and server each decide what a range means. A `ContentRange` and a
 `ByteRange` in `straumr-http-core` would own it, next to `EntityTag`, which both sides share.
 
-## CON-112 - Forward proxy write observation for third-party drivers
-
-straumr-http now derives the forward request head's dispatch from the session's
-WriteSpan. The proxy's Watched stream remains an independent observation for
-third-party drivers and for exchanges dropped during a write. If the proxy API
-changes, check whether a guard provided by ForwardExchange can also cover those
-two cases before removing registration in straumr-proxy/src/forward.rs.
-
-## CON-113 - What is owed to a stream that opened but nobody took?
-
-*Hunter `http-transport`; paths relative to `crates/straumr-http/src/`.*
-
-- `straumr-proxy/src/unclaimed.rs::Unclaimed`: one attempt at `close_notify`, contained, not while unwinding
-- `straumr-ws/src/dial/guard.rs::DialIo`: one attempt at `poll_close`, only if nothing of the request is stuck, with a report
-- `transport.rs::held_to`: a transport that comes too late is dropped without a word. That includes one from the proxy connector, whose `Claim` was settled just before
-- `client/gate.rs` and `client/pool.rs`: a finished dial nobody takes over is discarded, also without a word
-
-Two crates decided that a peer should hear that the end was meant. The crate that owns `Transport` did not. Owner: `Transport` itself, as a guard until `into_parts`.
-
-## CON-114 - Smaller decisions of the HTTP transport with two owners
-
-*Hunter `http-transport`; paths relative to `crates/straumr-http/src/`.*
-
-**No Tokio runtime.** `Home::current`, `client/call.rs::send_until` and `straumr-ws/src/dial.rs::prepare` each turn that into `InvalidRequest::Runtime`. `Driver::try_clock` should return the typed failure.
-
-**Host and port of an origin.** `OriginHost` has them parsed. `straumr-proxy`'s `Target::from_url(request.origin.url())` derives scheme, host and default port again from the URL.
-
-## CON-115 - Is a failure of the system's wait permanent?
-
-A failed system poll leaves each driver with a different way to keep working.
-In straumr-server the listener in blocking/listener.rs retries EINTR immediately.
-Of the other errors, retryable_wait admits OutOfMemory and WouldBlock for a
-delayed retry. The rest are fatal. Beside::rest in blocking/rest.rs falls back
-to sampling after an error other than EINTR. The watcher in blocking/park.rs keeps
-retrying so it can still serve deadlines. In straumr-host, socket/waiting.rs::poll_failure
-wraps WouldBlock to distinguish a failed poll from a socket that needs a wait.
-
-Check which errors can indicate temporary resource pressure on each platform
-and whether one classification can serve those callers. Keep the recovery
-decision local to each caller. In particular, a listener that has lost its
-wake channel can no longer rely on a blocking poll to be stopped.
-
 ## CON-121 - Sharing the HTTP/1.1 upload steps
 
 In `crates/straumr-server/src`, `exchange::UploadTime` covers both decoding
@@ -450,23 +205,6 @@ No difference on the wire has been demonstrated.
 Consider moving that bookkeeping into the pump while keeping the mechanics
 of lending and delivering in the drivers. A synchronous handler can hold
 the only thread on the blocking server.
-
-## CON-122 - Smaller decisions of the server with two owners
-
-*Hunter `server-core`; paths relative to `crates/straumr-server/src/`.*
-
-- "A failed operation that can be made again": `matches!(kind, WouldBlock | Interrupted)` is written
-  out in `note` (`blocking/transport.rs`) and `await_signer` (`tls/stream.rs`). `straumr_host::stream::lasting` is its complement.
-  Export `is_transient` beside it. These are raw non-blocking sockets and the contract of `blocking::Stream`, where a
-  `TimedOut` is final, so `after_read` and `after_write` are not what they ask.
-- `method_name` in `stub.rs` lists the registered methods by hand. `straumr-http-core/src/method.rs`
-  owns that list, in a macro that says it also determines `Allow`. Offer `Method`'s registered name
-  from there. A new method would otherwise show as "extension" only in the stub.
-- `NO_CAPACITY` is the named owner of 503, and `Reply::late` in `streaming/reply.rs` writes
-  `SERVICE_UNAVAILABLE` directly. That may be a different fact, a request out of time, but then it
-  deserves its own name.
-- `BodyFormat { Json, Form, Multipart }` and `Format { Json, Form, Multipart, Query, Path }` in
-  `failure.rs` are two enums for "what it was read as", the first a subset of the second.
 
 ## CON-127 - "What may be done to bytes that something describes?"
 
@@ -570,63 +308,6 @@ The result of the negotiation has six shapes: `Selection { span, token }`, `Nego
 restatement would be a deliberate independent expectation. Three in one crate is a copy. Put one in
 `line.rs`, either derived or deliberately literal.
 
-## CON-155 - Nobody watches for a change of the network or of the settings
-
-*Hunter `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`, and `tests/` is that of the crate.*
-
-`Resolver::network_changed` is the one place that is told of a change, and everything that the
-resolver keeps goes by it, and so do the routes that the HTTP client remembers by path.
-Only the application can call it. Discovery polls by age: GSettings, System
-Configuration and the KDE files are never subscribed to, nor are changes of addresses or
-routes (netlink, `NotifyIpInterfaceChange`, `SCDynamicStore` with a callback). So a program
-that does not watch for itself goes by settings that are up to a minute old, and by a script
-and by proxies held to be down for up to five. A watcher would call `network_changed`. Whether
-one belongs in this crate, with its thread and the unsafe code that it needs on Windows and
-macOS, is open.
-
-## CON-157 - Limits and settings of proxy discovery that are stated twice
-
-*Hunter `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`, and `tests/` is that of the crate.*
-
-- `tuning.rs` claims the fixed limits, yet `work.rs` has 256 callers for a resolver,
-  4096 for the process and 120 seconds of waiting as literals in code and tests. The
-  test `guide_proxy_resource_limits` cannot see them.
-- `ConfigError::fmt` maps `Fallback` to `"all"`, which `RouteSlot::explicit` already
-  returns.
-- `PacScript::with_date_sources` and `PacInputs::dates` are two ways to give the same
-  thing, and `Runtime` stores `dates` and `resolver` beside the `tuning.inputs` they
-  came from. `probe` is read from the tuning instead.
-
-## CON-179 - Which step of setting up a socket failed?
-
-*Hunter `foundation`; paths relative to `crates/`.*
-
-`straumr_host::socket::{Stage, OptionName, SetupError}` and
-`straumr_dial::SocketOperation` with the `Step` of `straumr-dial/src/socket/failure.rs` are two vocabularies for one
-question. They overlap in `Nonblocking`, `NoDelay`, `Keepalive`. Only the second reaches an
-operator or a caller: `DialError::socket_failure()` is typed. `SetupError` is read by nobody outside
-its own crate's tests, so an accepted connection whose option was refused is a bare `ErrorKind` in
-`ServerFailed`.
-
-There is a trap as well: `SetupError` hides `raw_os_error()`, and `straumr_host::failure::exhausted` and
-`no_family` go by that. An `ENOBUFS` from a wrapped setter is not "exhausted". The client
-classifies before it wraps, so this is latent. `straumr-dial` had to write its own
-`raw_os_error` that looks through `Step`. One `SocketFailure { operation, cause }` in the socket
-crate, with `raw_os_error`, `is_exhausted` and `is_no_family` as methods that look through it.
-
-*Hunter `http-transport`; paths relative to `crates/`.*
-
-**Which socket setup step failed?** `straumr_host::socket::{Stage, OptionName, SetupError}` (server) and `straumr-dial/src/socket/failure.rs::Step` with `SocketOperation` (client) are two vocabularies for one thing.
-
-## CON-182 - Smaller decisions of the foundation with two owners
-
-*Hunter `foundation`; paths relative to `crates/`.*
-
-- **Unique numbers.** `ids::allocate` and the numbering of locks in `lock.rs` (both `straumr-base`), `BodyIdentities`
-  in `straumr-http-core/src/h1/encoder.rs` and `Sequence::issue` in `straumr-http/src/scheduler/order.rs` each decide
-  what happens when 64 bits run out: panic, abort, panic, panic.
-- **How a poll cadence grows.** Settled: the process reaper and the waits for a child use `Backoff` of `straumr_base::time` too.
-
 ## CON-183 - Remaining settings inventories and guide generation
 
 The HTTP client inventory and the rustdoc reader in client/defaults.rs still
@@ -637,40 +318,6 @@ still have cross-crate checks in family-tests/tests/settings.rs.
 The two HTTP core tables now have a single check in straumr-http-core/tests.
 Server, HTTP, proxy, SFTP and signer checks use their owners' values and
 share the test kit's table and unit rendering.
-
-## CON-187 - "How is a child process bounded, reaped and heard?"
-
-*Hunter `test-kit`; paths relative to `crates/`.*
-
-- `test-wait/src/child.rs`, `supervise`: `patience()`, keeps the last 128 KiB, drains to the end.
-- `straumr-server/tests/tls/interop.rs`, `RunningPeer` and `exchange`: refuses above 1 MiB, counts
-  the pipe readers in the deadline.
-- `family-tests/tests/signals.rs`, `Reap` and `Reader::said`: 8 KiB, reads only after the exit. It
-  also starts a hidden `#[ignore]` test with a command line of its own instead of `child::command`,
-  so a rename of `the_child_reads` shows as "test peer did not connect".
-- `devtools/bench/src/process.rs`, `Process`: kills on drop, records of 16 KiB.
-- `devtools/fuzz-engine/src/watchdog.rs`: has its own reason, a checkpoint per input.
-
-What is missing in the kit is a long-lived child with stdin, bounded output and a certain reap.
-`supervise` only offers run-to-the-end, and its `steps` are a special case of a conversation. A
-`child::Running` with `say`, `line`, `signal` and `finish` would serve signals, node and OpenSSL
-peers and the bench, with one policy for caps and kills. If a descendant keeps a pipe open,
-`supervise` currently fails with "waited for the end of child stdout". It should name the descendant
-as the likely cause.
-
-## CON-191 - Which variables of the environment name a proxy?
-
-*Hunter `test-kit`; paths relative to `crates/`.*
-
-**`PROXY_VARIABLES`** repeats `RouteSlot::variable()` and is held equal by a test in
-`straumr-proxy/src/target.rs`. `proxy_child` is used by the proxy and family tests alone, so it can
-live above `straumr-proxy` and ask it.
-
-*Hunter `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`, and `tests/` is that of the crate.*
-
-`straumr_test_support::PROXY_VARIABLES` repeats the names of `slots!`, `NO_PROXY` and
-`REQUEST_METHOD`. `isolated_tests_clear_every_route_variable` compares them. The
-crate edge forces a copy, but the proxy crate could export the list for tests.
 
 ## CON-192 - Who reads the patience of the tests, and which times follow it?
 

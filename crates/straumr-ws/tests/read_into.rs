@@ -45,11 +45,20 @@ fn frames(rounds: usize) -> Vec<u8> {
         client
             .send_text(std::str::from_utf8(&small).unwrap())
             .unwrap();
-        client.send_binary_fragment(&half, false).unwrap();
-        client.send_binary_fragment(&half, true).unwrap();
-        client.send_text_fragment("bbbb", false).unwrap();
         client
-            .send_text_fragment(std::str::from_utf8(&half).unwrap(), true)
+            .send_binary_fragment(&half, straumr_ws::frame::Finality::More)
+            .unwrap();
+        client
+            .send_binary_fragment(&half, straumr_ws::frame::Finality::Last)
+            .unwrap();
+        client
+            .send_text_fragment("bbbb", straumr_ws::frame::Finality::More)
+            .unwrap();
+        client
+            .send_text_fragment(
+                std::str::from_utf8(&half).unwrap(),
+                straumr_ws::frame::Finality::Last,
+            )
             .unwrap();
         let n = client.output().len();
         wire.extend_from_slice(client.output());

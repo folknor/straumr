@@ -100,6 +100,7 @@ pub struct Server {
     pub app: Arc<App>,
     pub config: Config,
     pub admission: crate::Admission,
+    pub retries: crate::blocking::HostRetries,
     /// First listener number, as in [`ContextInfo::connection`](super::ContextInfo::connection). Listeners are numbered in the order they were
     /// added.
     pub listener: crate::ListenerId,
@@ -133,6 +134,7 @@ impl Server {
             app: Arc::new(app),
             config: Config::default(),
             admission: crate::Admission::default(),
+            retries: Default::default(),
             listener: crate::ListenerId::default(),
             worker_idle_timeout: straumr_base::time::Timeout::After(
                 crate::tuning::streaming::DEFAULT_WORKER_IDLE_TIMEOUT,
@@ -241,6 +243,7 @@ impl Server {
             app: self.app,
             config: self.config,
             admission: self.admission,
+            retries: self.retries,
             listener: self.listener,
             worker_idle_timeout: self.worker_idle_timeout,
             poll_retry: self.poll_retry,
@@ -263,6 +266,7 @@ fn every_setting_of_the_server_is_known() {
         app: _,
         config: _,
         admission: _,
+        retries: _,
         listener,
         worker_idle_timeout,
         poll_retry,

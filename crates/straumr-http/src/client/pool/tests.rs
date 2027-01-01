@@ -1,5 +1,5 @@
 use super::*;
-use crate::limits::EXCESS_TIME;
+use crate::tuning::pool::EXCESS_TIME;
 use RoutePartition::{Chosen, Shared};
 use futures_lite::future::poll_once;
 use std::time::Instant;
@@ -27,7 +27,7 @@ async fn granted(checkout: impl Future<Output = Result<Checkout>>) -> Result<Che
     Ok(checkout)
 }
 fn deadline() -> Cutoff {
-    Cutoff::after(Driver::Tokio.clock(), Duration::from_secs(1))
+    Cutoff::after(Driver::Tokio.try_clock().unwrap(), Duration::from_secs(1))
 }
 
 mod eviction;

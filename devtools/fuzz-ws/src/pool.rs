@@ -404,7 +404,7 @@ fn pool(data: &[u8], marks: &mut Marks) {
         answers,
         ..World::default()
     }));
-    let clock = Virtual::new(false);
+    let clock = Virtual::new(false, straumr_fuzz_engine::turn);
     let config = Config {
         clock: Some(Arc::<Virtual>::clone(&clock)),
         connector: Arc::new(Dialer(Arc::clone(&world))),

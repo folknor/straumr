@@ -97,6 +97,17 @@ impl std::fmt::Display for Foreign {
 }
 impl StdError for Foreign {}
 
+// No foreign payload can enter a replacement refusal.
+#[test]
+fn the_server_names_the_refused_configuration() {
+    use straumr_server::tls::{AcceptorError, ReplaceError};
+    let error = ReplaceError::Invalid(AcceptorError::Setting(
+        straumr_server::InvalidSetting::Http11Missing,
+    ));
+    reads_well(&error);
+    assert!(format!("{error:?}").contains("Http11Missing"));
+}
+
 /// The `Debug` of the errors that anybody can put an I/O error into, in both forms, for one that
 /// holds this. And what an error shows that holds them in turn, for which the type has to have said
 /// that it quotes nobody.
@@ -113,7 +124,7 @@ fn debugs(make: &dyn Fn() -> io::Error) -> Vec<(&'static str, String)> {
         ),
         (
             "setup",
-            straumr_host::socket::Stage::Nonblocking
+            straumr_host::failure::SocketOperation::Nonblocking
                 .check::<()>(Err(make()))
                 .unwrap_err()
                 .into_inner()
@@ -201,10 +212,6 @@ fn debugs(make: &dyn Fn() -> io::Error) -> Vec<(&'static str, String)> {
         (
             "server place",
             Box::new(straumr_server::web::NoPlace::NoThread(shared())),
-        ),
-        (
-            "server configuration",
-            Box::new(straumr_server::tls::ReplaceError::Invalid(make())),
         ),
         (
             "signer",

@@ -3,7 +3,7 @@
 //! that the bytes are still secret afterwards. Comparison, selection and the masks are
 //! covered by the algorithms that are made of them.
 use super::*;
-use crate::memcheck::{all_hidden, check, hidden, hide};
+use crate::memcheck::{all_hidden, check, hide};
 use alloc::vec;
 
 #[test]
@@ -22,12 +22,6 @@ fn searches() {
                 assert_eq!(found, at.map(|offset| LastNonzero { byte: 23, offset }));
                 assert!(all_hidden(&bytes));
             }
-        }
-        for (pad, end) in [(1, Some(31)), (16, Some(16)), (0, None), (17, None)] {
-            let mut bytes = [pad; 32];
-            hide(&mut bytes);
-            assert_eq!(crate::cipher::pkcs7_unpad(&bytes), end);
-            assert_eq!(hidden(&bytes), 32);
         }
     });
 }

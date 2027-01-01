@@ -156,7 +156,7 @@ fn test_streamed_response_after_the_body_still_reports_the_request_end() {
         b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nT: 1\r\n\r\n",
     ] {
         let mut conn = ServerConn::new();
-        conn.set_report_trailers(true);
+        conn.set_trailers(crate::h1::Trailers::Report);
         let _taken = conn.feed(wire);
         while !matches!(&conn.state, RequestPhase::Active(exchange) if exchange.read()) {
             let _ = conn.poll().unwrap();
@@ -361,36 +361,38 @@ fn test_need_input_always_has_room() {
         long_trailers.extend_from_slice(b"\r\n");
     }
     let tiny = Limits::new()
-        .try_with_max_start_line(16)
+        .try_with_max_start_line(crate::ByteCount(16))
         .unwrap()
-        .try_with_max_header_bytes(26)
+        .try_with_max_header_bytes(crate::ByteCount(26))
         .unwrap();
     let cases = [
         (&minimal[..], tiny, (2_000, 0)),
         (
             &minimal[..],
-            Limits::new().try_with_max_head_bytes(42).unwrap(),
+            Limits::new()
+                .try_with_max_head_bytes(crate::ByteCount(42))
+                .unwrap(),
             (2_000, 0),
         ),
         (
             long_target.as_bytes(),
             Limits::new()
-                .try_with_max_start_line(1 << 20)
+                .try_with_max_start_line(crate::ByteCount(1 << 20))
                 .unwrap()
-                .try_with_max_header_bytes(26)
+                .try_with_max_header_bytes(crate::ByteCount(26))
                 .unwrap()
-                .try_with_max_trailer_bytes(2)
+                .try_with_max_trailer_bytes(crate::ByteCount(2))
                 .unwrap(),
             (5, 0),
         ),
         (
             &long_trailers[..],
             Limits::new()
-                .try_with_max_start_line(32)
+                .try_with_max_start_line(crate::ByteCount(32))
                 .unwrap()
-                .try_with_max_header_bytes(64)
+                .try_with_max_header_bytes(crate::ByteCount(64))
                 .unwrap()
-                .try_with_max_trailer_bytes(32 * 1024)
+                .try_with_max_trailer_bytes(crate::ByteCount(32 * 1024))
                 .unwrap(),
             (20, 60),
         ),
@@ -557,7 +559,7 @@ fn test_rewritten_upgrade_requires_both_fields_and_can_be_retried() {
     let response = Response::new(crate::FinalStatus::NO_CONTENT)
         .header("Date", "old")
         .without_header("date");
-    let date = HttpDate::at(UnixSecond::new(0));
+    let date = HttpDate::clamped(UnixSecond::new(0));
     let plan = conn
         .prepare_response(&response)
         .unwrap()
@@ -790,7 +792,7 @@ fn a_head_that_is_given_up_on_is_answered_once() {
                     continue;
                 }
                 let mut conn = ServerConn::new();
-                conn.set_report_trailers(true);
+                conn.set_trailers(crate::h1::Trailers::Report);
                 let wire = format!("{before}{begun}");
                 assert_eq!(conn.feed(wire.as_bytes()), wire.len());
                 if !before.is_empty() {

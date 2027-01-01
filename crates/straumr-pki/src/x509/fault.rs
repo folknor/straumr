@@ -155,8 +155,8 @@ described! {
 }
 
 described! {
-    /// A rule for names. The last two are for whoever writes or signs one, and a reader lets
-    /// such a name pass.
+    /// A rule for names. A reader accepts a blank name. Signing checks it even when
+    /// the name came from a request.
     NameRule {
         Empty = "is empty",
         EmptyRdn = "has an empty relative distinguished name",
@@ -164,7 +164,6 @@ described! {
         BitString = "has an x500UniqueIdentifier that is not a canonical BIT STRING",
         Encoding = "has a string with something that its type cannot hold",
         Control = "has a control character",
-        BlankPart = "has a part that is blank",
         Blank = "has attributes, and all of them are blank",
     }
 }

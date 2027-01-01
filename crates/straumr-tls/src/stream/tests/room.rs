@@ -6,7 +6,7 @@ use straumr_host::stream::{Bound, Exchanged, Look, Operation, Step, exchange, wi
 fn deferred_calls_leave_both_directions_open() {
     let mut stream = open(TLS13);
     stream.get_mut().say(b"answer");
-    stream.get_mut().cues(READ, [(1, Cue::Deferred)]);
+    stream.get_mut().cues(Direction::Read, [(1, Cue::Deferred)]);
     let mut buf = [0; 6];
     let error = stream.read(&mut buf).unwrap_err();
     assert!(matches!(
@@ -19,7 +19,9 @@ fn deferred_calls_leave_both_directions_open() {
     stream.get_mut().room = 0;
     assert_eq!(stream.write(b"once").unwrap(), 4);
     stream.get_mut().room = usize::MAX;
-    stream.get_mut().cues(WRITE, [(1, Cue::Deferred)]);
+    stream
+        .get_mut()
+        .cues(Direction::Write, [(1, Cue::Deferred)]);
     assert!(matches!(
         straumr_host::stream::after_write(&stream.flush().unwrap_err()),
         straumr_host::stream::AfterWrite::Deferred
@@ -40,7 +42,7 @@ fn a_recall_after_lost_output_ends_no_input() {
     s.get_mut().say(b"answer");
     hang_up(&mut s);
     assert_eq!(s.write(b"x").unwrap(), 1);
-    s.get_mut().cues(READ, [(1, Cue::Recalled)]);
+    s.get_mut().cues(Direction::Read, [(1, Cue::Recalled)]);
     let mut out = [0; 8];
     assert!(recalled(&s.try_read_past_output(&mut out)));
     assert_eq!(s.read_past_output(&mut out).unwrap(), 6);
@@ -60,7 +62,7 @@ fn a_recall_comes_before_output_that_is_owed() {
             s.get_mut().room = usize::MAX;
         }
         s.get_mut().say(b"answer");
-        s.get_mut().cues(READ, [(1, Cue::Recalled)]);
+        s.get_mut().cues(Direction::Read, [(1, Cue::Recalled)]);
         let mut out = [0; 8];
         assert!(recalled(&s.read_immediate(&mut out)));
         assert!(s.output_owed());
@@ -118,7 +120,8 @@ fn a_deferral_of_output_that_was_stuck_ends_the_read() {
     s.get_mut().piece = s.get_ref().inbox.len();
     s.get_mut().say(b"theirs");
     let refused = s.get_ref().refusals;
-    s.get_mut().cues(WRITE, [(1, Cue::Go), (1, Cue::Deferred)]);
+    s.get_mut()
+        .cues(Direction::Write, [(1, Cue::Go), (1, Cue::Deferred)]);
     let mut out = [0; 8];
     let read = s.try_read(&mut out);
     let Attempt::Later { needs, reason } = read else {
@@ -411,7 +414,9 @@ fn want_of_room_is_told_in_the_words_of_a_transport_that_only_waits() {
         let reads = stream.get_ref().reads;
         let mut out = [0; 8];
         for refusal in [2, 3] {
-            stream.get_mut().cues(WRITE, [(2, Cue::Interrupted)]);
+            stream
+                .get_mut()
+                .cues(Direction::Write, [(2, Cue::Interrupted)]);
             let error = stream.read(&mut out).unwrap_err();
             assert_eq!(error.kind(), ErrorKind::WouldBlock);
             let payload = error.get_ref().unwrap().downcast_ref::<Refusal>();
@@ -461,7 +466,7 @@ fn typed_reads_distinguish_room_input_retry_data_end_and_truncation() {
         }
     ));
     s.get_mut().room = usize::MAX;
-    s.get_mut().cues(WRITE, [(1, Cue::Deferred)]);
+    s.get_mut().cues(Direction::Write, [(1, Cue::Deferred)]);
     assert!(matches!(
         s.read_immediate(&mut []),
         Attempt::Done(Received::EmptyBuffer)

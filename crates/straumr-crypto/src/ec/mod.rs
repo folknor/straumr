@@ -14,7 +14,7 @@ mod curve25519;
 mod curves;
 #[cfg(test)]
 #[path = "tests/ecdh.rs"]
-mod ecdh;
+mod ecdh_tests;
 mod ecdsa;
 mod key;
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]

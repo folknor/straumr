@@ -82,6 +82,7 @@ pub(crate) struct Engine {
     pub app: Arc<dyn Service>,
     pub config: Config,
     pub admission: crate::Admission,
+    pub retries: crate::blocking::HostRetries,
     pub listener: crate::ListenerId,
     pub worker_idle_timeout: straumr_base::time::Timeout,
     pub poll_retry: crate::NonZeroDuration,
@@ -112,6 +113,7 @@ impl Engine {
             events: self.events,
             transport: self.config.transport.clone(),
             admission: self.admission,
+            retries: self.retries,
         }
         .ready()?;
         // Dropped however this ends, once the listener has cut off whoever is left.
@@ -1512,7 +1514,7 @@ impl Stream {
         outbox: &Outbox,
         mut op: impl FnMut(
             &mut &Transport,
-            straumr_base::time::Remaining,
+            crate::blocking::Bounds<'_>,
         ) -> Transfer<crate::time::Attempt<T>>,
     ) -> io::Result<T> {
         let end = self.pace.end();
@@ -1525,8 +1527,11 @@ impl Stream {
         };
         crate::time::retry(left, |left| {
             let mut stream = &self.link.stream;
-            stream.end_at(io.clock(), until.get());
-            op(&mut stream, left).map_err(|error| io.resolve(error))
+            op(
+                &mut stream,
+                crate::blocking::Bounds::new(io.clock(), until.get(), left),
+            )
+            .map_err(|error| io.resolve(error))
         })
         .map_err(|error| over(outbox, error))
     }

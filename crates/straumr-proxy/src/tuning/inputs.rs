@@ -30,7 +30,12 @@ impl std::fmt::Debug for PacInputs {
     }
 }
 impl PacInputs {
-    /// Unix milliseconds and offset east of UTC in seconds at Unix seconds.
+    /// JavaScript Date and the PAC date functions use these sources on load,
+    /// on each call and on restart. They do not affect deadlines. By default
+    /// Boa uses system time and zone, falling back to UTC for an unknown offset.
+    /// Supply Unix milliseconds and offset east of UTC in seconds at Unix seconds.
+    /// Boa also asks for offsets at local civil timestamps, so constructors and
+    /// setters can disagree with getters at daylight saving transitions.
     pub fn dates(
         mut self,
         millis: impl Fn() -> i64 + Send + Sync + 'static,

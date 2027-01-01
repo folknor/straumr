@@ -1,6 +1,4 @@
 //! One shared load per source with separate lifetimes for scripts and failures.
-#[cfg(test)]
-use super::load::discovery as fetch;
 use super::load::{Judged, Loaded, load_source};
 
 use super::Runtime;
@@ -212,8 +210,4 @@ impl Cache {
     }
 }
 #[cfg(test)]
-pub(super) mod tests;
-#[cfg(test)]
-use crate::error::Says;
-#[cfg(test)]
-use crate::work::Budget;
+mod tests;

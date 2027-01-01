@@ -20,9 +20,12 @@ fn extension_debug_omits_identifier_and_contents() {
 
 #[test]
 fn certificate_counts_saturate_only_after_der_validation() {
-    assert_eq!(certificate_count(&[1, 0, 0, 0, 0]), Ok(u32::MAX));
-    assert!(certificate_count(&[0, 1, 0, 0, 0, 0]).is_err());
-    assert!(certificate_count(&[0xff, 0, 0, 0, 0]).is_err());
+    assert_eq!(
+        CertificateCount::read(&[1, 0, 0, 0, 0]),
+        Ok(CertificateCount(u32::MAX))
+    );
+    assert!(CertificateCount::read(&[0, 1, 0, 0, 0, 0]).is_err());
+    assert!(CertificateCount::read(&[0xff, 0, 0, 0, 0]).is_err());
 }
 
 #[test]
@@ -42,7 +45,7 @@ fn builders_refuse_missing_or_conflicting_fields() {
     let any = &PolicyOid::ANY;
     for (result, fault) in [
         (
-            basic::declared_role(false, Some(0))
+            basic::declared_role(false, Some(CertificateCount(0)))
                 .map(|_| basic_constraints(crate::x509::DeclaredRole::EndEntity)),
             Fault::PathLengthWithoutCa,
         ),
@@ -197,7 +200,9 @@ fn basic_constraints_ca_false() {
 
 #[test]
 fn basic_constraints_ca_with_path_len() {
-    let ext = basic_constraints(crate::x509::DeclaredRole::Ca { path_len: Some(2) });
+    let ext = basic_constraints(crate::x509::DeclaredRole::Ca {
+        path_len: Some(crate::x509::CertificateCount(2)),
+    });
     assert!(ext.critical);
     // Parse: SEQUENCE { BOOLEAN TRUE, INTEGER 2 }
     let mut r = Reader::new(&ext.value);
@@ -212,7 +217,7 @@ fn basic_constraints_ca_with_path_len() {
 fn basic_constraints_ca_path_len_high_bit() {
     // 0xff requires the encode_integer leading-zero padding.
     let ext = basic_constraints(crate::x509::DeclaredRole::Ca {
-        path_len: Some(0xff),
+        path_len: Some(crate::x509::CertificateCount(0xff)),
     });
     let mut r = Reader::new(&ext.value);
     let mut seq = r.read_sequence().unwrap();
@@ -543,12 +548,18 @@ fn policy_and_name_builders_round_trip() {
         (Some(u32::MAX), Some(1)),
     ] {
         let limits = policy_constraints(crate::x509::extension::PolicyCounters {
-            require_explicit: fields.0,
-            inhibit_mapping: fields.1,
+            require_explicit: fields.0.map(CertificateCount),
+            inhibit_mapping: fields.1.map(CertificateCount),
         })
         .unwrap();
         let read = parse_policy_constraints(&limits.value).unwrap().counters();
-        assert_eq!((read.require_explicit, read.inhibit_mapping), fields);
+        assert_eq!(
+            (
+                read.require_explicit.map(|n| n.0),
+                read.inhibit_mapping.map(|n| n.0)
+            ),
+            fields
+        );
     }
 
     let names = name_constraints(crate::x509::ConstraintSet {

@@ -5,9 +5,7 @@
 use crate::common;
 use straumr_base::time::Timeout;
 
-#[path = "../blocking_driver/backpressure.rs"]
 mod backpressure;
-#[path = "../blocking_driver/socket_timers.rs"]
 mod socket_timers;
 
 use std::{
@@ -25,7 +23,7 @@ use straumr_test_support::{HandClock, Peer};
 use straumr_ws::frame::ControlPayload;
 use straumr_ws::{
     ClientHandshake, CloseCode, Connection, ConnectionOptions, Error, Keepalive, Limits, Message,
-    OwnedCloseFrame, WsError, WsUrl,
+    WsError, WsUrl,
     blocking::{self, WebSocket},
 };
 
@@ -39,7 +37,9 @@ fn unlimited() -> (TimedSocket, TcpStream) {
     )
 }
 
-/// A stream that plays a script of reads and takes writes as told.
+/// The caller can replace the next result between blocking calls and
+/// inspect the unread pieces after failure. A WouldBlock here must return
+/// control to the caller, unlike a scripted virtual wait on Line.
 #[derive(Default)]
 struct Script {
     reads: VecDeque<io::Result<Vec<u8>>>,
@@ -102,57 +102,40 @@ fn server(stream: Script) -> WebSocket<Script> {
 
 #[test]
 fn test_blocking_every_cut_of_a_transcript() {
-    let wire = [
-        client_frame(0x1, true, "κόσμε".as_bytes()),
-        client_frame(0x9, true, b"ping"),
-        client_frame(0x2, false, &[1, 2, 3]),
-        client_frame(0x0, true, &[4]),
-        client_frame(0x8, true, &close_payload(1000, "bye")),
-    ]
-    .concat();
-    for cut in 0..=wire.len() {
-        for timeouts in [false, true] {
-            let mut script = Script::default();
-            for piece in [&wire[..cut], &wire[cut..]] {
-                if !piece.is_empty() {
-                    script.reads.push_back(Ok(piece.to_vec()));
+    for (wire, expected) in super::transcript::cases(client_frame) {
+        for cut in 0..=wire.len() {
+            for timeouts in [false, true] {
+                let mut script = Script::default();
+                for piece in [&wire[..cut], &wire[cut..]] {
+                    if !piece.is_empty() {
+                        script.reads.push_back(Ok(piece.to_vec()));
+                    }
+                    if timeouts {
+                        script
+                            .reads
+                            .push_back(Err(io::ErrorKind::WouldBlock.into()));
+                    }
                 }
-                if timeouts {
-                    script
-                        .reads
-                        .push_back(Err(io::ErrorKind::WouldBlock.into()));
+                let mut ws = server(script);
+                let mut got = Vec::new();
+                loop {
+                    match ws.read() {
+                        Ok(m) => got.push(m),
+                        Err(e) if e.is_timeout() => {}
+                        Err(Error::Closed) => break,
+                        Err(e) => panic!("cut {cut}: {e}"),
+                    }
                 }
+                assert_eq!(got, expected, "cut {cut}");
+                assert_eq!(
+                    ws.get_ref().written,
+                    [
+                        server_frame(0xA, true, b"ping"),
+                        server_frame(0x8, true, &close_payload(1000, ""))
+                    ]
+                    .concat()
+                );
             }
-            let mut ws = server(script);
-            let mut got = Vec::new();
-            loop {
-                match ws.read() {
-                    Ok(m) => got.push(m),
-                    Err(e) if e.is_timeout() => {}
-                    Err(Error::Closed) => break,
-                    Err(e) => panic!("cut {cut}: {e}"),
-                }
-            }
-            assert_eq!(
-                got,
-                [
-                    Message::text("κόσμε"),
-                    Message::Ping(ControlPayload::new(b"ping").unwrap()),
-                    Message::Binary(vec![1, 2, 3, 4]),
-                    Message::Close(Some(
-                        OwnedCloseFrame::new(CloseCode::NORMAL, "bye").unwrap()
-                    )),
-                ],
-                "cut {cut}"
-            );
-            assert_eq!(
-                ws.get_ref().written,
-                [
-                    server_frame(0xA, true, b"ping"),
-                    server_frame(0x8, true, &close_payload(1000, ""))
-                ]
-                .concat()
-            );
         }
     }
 }

@@ -92,7 +92,7 @@ pub fn split<'a>(input: &'a [u8], cuts: &[usize]) -> Vec<&'a [u8]> {
 /// The first protocol a request's `Upgrade` offers that a `101` can name.
 pub fn first_offered(r: &straumr_http_core::h1::RequestHead<'_>) -> Option<String> {
     r.upgrade_protocols()
-        .find(|p| straumr_http_core::grammar::is_protocol(p))
+        .next()
         .and_then(|p| std::str::from_utf8(p).ok())
         .map(str::to_string)
 }
@@ -107,20 +107,44 @@ pub fn drive_server(pieces: &[&[u8]], limits: Limits) -> Vec<Ev> {
 /// of an idle connection must not change what it reads, so input in pieces is
 /// run both ways.
 pub fn drive_server_opts(pieces: &[&[u8]], limits: Limits, opts: Opts) -> Vec<Ev> {
-    let events = run_server(pieces, limits, opts, false);
+    let trace = run_server(pieces, limits, opts, Feed::Pieces);
     if pieces.len() > 1 {
-        assert_eq!(run_server(pieces, limits, opts, true), events, "shrinking");
+        assert_eq!(
+            run_server(pieces, limits, opts, Feed::Shrink),
+            trace,
+            "shrinking"
+        );
     }
-    events
+    trace.events
 }
 
-fn run_server(pieces: &[&[u8]], limits: Limits, opts: Opts, shrink: bool) -> Vec<Ev> {
+#[derive(Clone, Copy)]
+enum Feed {
+    Pieces,
+    Shrink,
+    Whole,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Trace {
+    events: Vec<Ev>,
+    heads: Vec<std::ops::Range<usize>>,
+    ends: Vec<usize>,
+    handoff: Option<Stop>,
+}
+
+fn run_server(pieces: &[&[u8]], limits: Limits, opts: Opts, feed: Feed) -> Trace {
     let input = pieces.concat();
     let mut fed = 0;
     let mut conn = ServerConn::with_limits(limits);
-    conn.set_report_trailers(opts.report_trailers);
+    conn.set_trailers(if opts.report_trailers {
+        straumr_http_core::h1::Trailers::Report
+    } else {
+        straumr_http_core::h1::Trailers::Discard
+    });
     let mut out = Vec::new();
-    let mut events = Vec::new();
+    let mut trace = Trace::default();
+    let events = &mut trace.events;
     let mut next = 0;
     let mut pending: &[u8] = &[];
     let mut eof = false;
@@ -131,7 +155,7 @@ fn run_server(pieces: &[&[u8]], limits: Limits, opts: Opts, shrink: bool) -> Vec
         match conn.poll() {
             Ok(ServerEvent::Request(r)) => {
                 let raw = r.raw();
-                assert_eq!(raw.start_line().start, 0);
+                assert_eq!(raw.start_line().start(), 0);
                 assert!(raw.bytes().starts_with(r.method_str().as_bytes()));
                 let raw = raw.bytes().to_vec();
                 upgrade_to = r.is_upgrade().then(|| first_offered(&r)).flatten();
@@ -148,11 +172,13 @@ fn run_server(pieces: &[&[u8]], limits: Limits, opts: Opts, shrink: bool) -> Vec
                     upgrade: r.is_upgrade(),
                 });
                 let end = fed - conn.remaining_input().len();
+                trace.heads.push(end - raw.len()..end);
                 assert_eq!(raw, input[end - raw.len()..end], "the head's own bytes");
             }
-            Ok(ServerEvent::Body(b)) => push_body(&mut events, b),
+            Ok(ServerEvent::Body(b)) => push_body(events, b),
             Ok(ServerEvent::Trailers(t)) => events.push(Ev::Trailers(fields_of(t))),
             Ok(ServerEvent::RequestEnd) => {
+                trace.ends.push(fed - conn.remaining_input().len());
                 events.push(Ev::End);
                 let response = match &upgrade_to {
                     Some(protocol) => Response::switching_protocols(protocol).into_wire(),
@@ -162,7 +188,7 @@ fn run_server(pieces: &[&[u8]], limits: Limits, opts: Opts, shrink: bool) -> Vec
             }
             Ok(ServerEvent::NeedInput) => {
                 assert!(!eof, "NeedInput after EOF");
-                if shrink {
+                if matches!(feed, Feed::Shrink) {
                     let _freed = conn.shrink_idle();
                 }
                 while pending.is_empty() && next < pieces.len() {
@@ -174,6 +200,9 @@ fn run_server(pieces: &[&[u8]], limits: Limits, opts: Opts, shrink: bool) -> Vec
                     eof = true;
                 } else {
                     let n = conn.feed(pending);
+                    if matches!(feed, Feed::Whole) {
+                        assert_eq!(n, input.len(), "one read");
+                    }
                     assert!(n > 0, "buffer full while the parser waits for input");
                     fed += n;
                     pending = &pending[n..];
@@ -181,21 +210,33 @@ fn run_server(pieces: &[&[u8]], limits: Limits, opts: Opts, shrink: bool) -> Vec
             }
             Ok(ServerEvent::AwaitingResponse) => panic!("driver always responds"),
             Ok(ServerEvent::Upgraded) => {
+                assert_eq!(
+                    trace.ends.last().copied(),
+                    Some(fed - conn.remaining_input().len()),
+                    "nothing more is read"
+                );
+                trace.handoff = Some(match (conn.persistence().hand_off(), upgrade_to) {
+                    (Some(HandOff::Upgrade), Some(protocol)) => {
+                        Stop::Upgraded(protocol.into_bytes())
+                    }
+                    (Some(HandOff::Tunnel), None) => Stop::Tunnel,
+                    other => panic!("handed over as {other:?}"),
+                });
                 let mut rest = conn.remaining_input().to_vec();
                 rest.extend_from_slice(pending);
                 for p in &pieces[next..] {
                     rest.extend_from_slice(p);
                 }
                 events.push(Ev::Upgraded(rest));
-                return events;
+                return trace;
             }
             Ok(ServerEvent::Closed) => {
                 events.push(Ev::Closed);
-                return events;
+                return trace;
             }
             Err(e) => {
                 events.push(Ev::Err(e));
-                return events;
+                return trace;
             }
         }
     }
@@ -213,82 +254,56 @@ pub fn observe_server(input: &[u8]) -> Vec<Seen> {
             .map(|(n, v)| (n.into_bytes(), v))
             .collect()
     };
-    let mut conn = ServerConn::new();
-    conn.set_report_trailers(true);
-    assert_eq!(conn.feed(input), input.len(), "one read");
-    let mut seen = Vec::new();
-    let mut offer = None;
-    let mut eof = false;
-    let stop = loop {
-        match conn.poll() {
-            Ok(ServerEvent::Request(r)) => {
-                offer = first_offered(&r);
-                let raw = r.raw().bytes().to_vec();
-                let mut head = Seen::Head {
-                    method: r.method_str().as_bytes().to_vec(),
-                    target: r.target().as_bytes().to_vec(),
-                    http11: r.version() == Version::Http11,
-                    fields: bytes(fields_of(r.headers())),
-                    framing: match r.framing() {
+    let opts = Opts {
+        report_trailers: true,
+        ..Opts::default()
+    };
+    let trace = run_server(&[input], Limits::new(), opts, Feed::Whole);
+    let mut heads = trace.heads.into_iter();
+    let mut ends = trace.ends.into_iter();
+    let mut handoff = trace.handoff;
+    let seen = trace
+        .events
+        .into_iter()
+        .map(|event| match event {
+            Ev::Head {
+                method,
+                target,
+                version,
+                headers,
+                framing,
+                keep_alive,
+                upgrade,
+            } => {
+                let range = heads.next().expect("head range");
+                Seen::Head {
+                    method: method.into_bytes(),
+                    target: target.into_bytes(),
+                    http11: version == Version::Http11,
+                    fields: bytes(headers),
+                    framing: match framing {
                         BodyFraming::None => Framing::Length(0),
                         BodyFraming::Length(n) => Framing::Length(n.get()),
                         BodyFraming::Chunked => Framing::Chunked,
-                        // Nothing runs until close, and no length is zero.
-                        other @ BodyFraming::UntilClose => {
-                            panic!("a request framed as {other:?}")
-                        }
+                        BodyFraming::UntilClose => panic!("close-delimited request"),
                     },
-                    keep_alive: r.persistence().is_keep_alive(),
-                    upgrade: r.is_upgrade(),
-                    start: 0,
-                    end: 0,
-                };
-                if let Seen::Head { start, end, .. } = &mut head {
-                    *end = input.len() - conn.remaining_input().len();
-                    *start = *end - raw.len();
-                    assert_eq!(raw, input[*start..*end], "the head's own bytes");
-                }
-                seen.push(head);
-            }
-            Ok(ServerEvent::Body(b)) => {
-                if let Some(Seen::Body(body)) = seen.last_mut() {
-                    body.extend_from_slice(b);
-                } else {
-                    seen.push(Seen::Body(b.to_vec()));
+                    keep_alive,
+                    upgrade,
+                    start: range.start,
+                    end: range.end,
                 }
             }
-            Ok(ServerEvent::Trailers(t)) => seen.push(Seen::Trailers(bytes(fields_of(t)))),
-            Ok(ServerEvent::RequestEnd) => {
-                seen.push(Seen::End(input.len() - conn.remaining_input().len()));
-                let response = match &offer {
-                    Some(protocol) => Response::switching_protocols(protocol).into_wire(),
-                    None => Response::new(straumr_http_core::FinalStatus::OK).into_wire(),
-                };
-                conn.respond(&response, &mut Vec::new()).expect("respond");
-            }
-            Ok(ServerEvent::NeedInput) => {
-                assert!(!eof, "NeedInput after EOF");
-                conn.feed_eof();
-                eof = true;
-            }
-            Ok(ServerEvent::Upgraded) => {
-                let end = input.len() - conn.remaining_input().len();
-                assert_eq!(seen.last(), Some(&Seen::End(end)), "nothing more is read");
-                break match (conn.persistence().hand_off(), offer) {
-                    (Some(HandOff::Upgrade), Some(protocol)) => {
-                        Stop::Upgraded(protocol.into_bytes())
-                    }
-                    (Some(HandOff::Tunnel), None) => Stop::Tunnel,
-                    other => panic!("handed over as {other:?}"),
-                };
-            }
-            Ok(ServerEvent::Closed) => break Stop::Closed,
-            Ok(ServerEvent::AwaitingResponse) => panic!("unexpected wait for response"),
-            Err(HttpRule::UnexpectedEof) => break Stop::Incomplete,
-            Err(_) => break Stop::Refused,
-        }
-    };
-    seen.push(Seen::Stop(stop));
+            Ev::Body(body) => Seen::Body(body),
+            Ev::Trailers(fields) => Seen::Trailers(bytes(fields)),
+            Ev::End => Seen::End(ends.next().expect("request end")),
+            Ev::Upgraded(_) => Seen::Stop(handoff.take().expect("hand-off")),
+            Ev::Closed => Seen::Stop(Stop::Closed),
+            Ev::Err(HttpRule::UnexpectedEof) => Seen::Stop(Stop::Incomplete),
+            Ev::Err(_) => Seen::Stop(Stop::Refused),
+            Ev::Status { .. } | Ev::Informational { .. } | Ev::Continue => panic!("client event"),
+        })
+        .collect();
+    assert!(heads.next().is_none() && ends.next().is_none() && handoff.is_none());
     seen
 }
 
@@ -317,8 +332,16 @@ pub fn drive_client_heads(
     mut head: impl FnMut(&ResponseHead<'_>),
 ) -> Vec<Ev> {
     let mut conn = ClientConn::with_limits(limits);
-    conn.set_report_trailers(opts.report_trailers);
-    conn.set_report_informational(opts.report_informational);
+    conn.set_trailers(if opts.report_trailers {
+        straumr_http_core::h1::Trailers::Report
+    } else {
+        straumr_http_core::h1::Trailers::Discard
+    });
+    conn.set_informational(if opts.report_informational {
+        straumr_http_core::h1::Informational::Report
+    } else {
+        straumr_http_core::h1::Informational::Discard
+    });
     conn.send_request(request, &mut Vec::new()).expect("send");
     let mut events = Vec::new();
     let mut next = 0;
@@ -421,7 +444,9 @@ impl Ev {
 
 /// The refusal of a start line that has all of `max` bytes and no end.
 pub fn over_start_line(max: usize) -> HttpRule {
-    let limits = Limits::new().try_with_max_start_line(max).unwrap();
+    let limits = Limits::new()
+        .try_with_max_start_line(straumr_http_core::ByteCount(max))
+        .unwrap();
     let mut conn = ServerConn::with_limits(limits);
     assert_eq!(conn.feed(&vec![b'M'; max]), max);
     let error = conn.poll().unwrap_err();
@@ -451,16 +476,16 @@ pub fn reference_input(data: &[u8]) -> &[u8] {
 
 const _: () = {
     let limits = Limits::new();
-    assert!(REFERENCE_BYTES < limits.max_head_bytes());
-    assert!(REFERENCE_BYTES < limits.max_start_line());
-    assert!(REFERENCE_BYTES < limits.max_field_line());
-    assert!(REFERENCE_BYTES < limits.max_header_bytes());
-    assert!(REFERENCE_BYTES < limits.max_trailer_bytes());
-    assert!(REFERENCE_BYTES < limits.max_chunk_line());
-    assert!(REFERENCE_BYTES < limits.max_chunk_extension_bytes());
+    assert!(REFERENCE_BYTES < limits.max_head_bytes().0);
+    assert!(REFERENCE_BYTES < limits.max_start_line().0);
+    assert!(REFERENCE_BYTES < limits.max_field_line().0);
+    assert!(REFERENCE_BYTES < limits.max_header_bytes().0);
+    assert!(REFERENCE_BYTES < limits.max_trailer_bytes().0);
+    assert!(REFERENCE_BYTES < limits.max_chunk_line().0);
+    assert!(REFERENCE_BYTES < limits.max_chunk_extension_bytes().0);
     assert!(limits.max_body().0 == reference::MAX_BODY as u64);
-    assert!(limits.max_headers() == reference::MAX_FIELDS);
-    assert!(limits.max_trailer_fields() == reference::MAX_FIELDS);
+    assert!(limits.max_headers().0 == reference::MAX_FIELDS);
+    assert!(limits.max_trailer_fields().0 == reference::MAX_FIELDS);
 };
 
 #[test]

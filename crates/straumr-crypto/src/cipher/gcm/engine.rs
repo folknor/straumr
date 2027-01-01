@@ -75,7 +75,7 @@ pub(super) struct Engine {
 // `Engine::new`.
 #[derive(Clone)]
 enum Hash {
-    Portable(u128),
+    Portable(soft::Key),
     #[cfg(target_arch = "x86_64")]
     Clmul {
         h: u128,
@@ -96,7 +96,7 @@ impl Engine {
         let h = Zeroizing::new(u128::from_be_bytes(block));
         block.zeroize();
         let hash = match accelerator(aes.backend()) {
-            None => Hash::Portable(*h),
+            None => Hash::Portable(soft::Key::new(*h)),
             #[cfg(target_arch = "x86_64")]
             Some(tier) => Hash::Clmul {
                 h: *h,
@@ -156,9 +156,7 @@ impl Engine {
         }
         let x = acc.0;
         Accumulator(match &self.hash {
-            Hash::Portable(h) => blocks
-                .iter()
-                .fold(x, |x, b| soft::gf_mul(x ^ load_block(b), *h)),
+            Hash::Portable(h) => blocks.iter().fold(x, |x, b| h.multiply(x ^ load_block(b))),
             #[cfg(target_arch = "x86_64")]
             Hash::Clmul { tier, table, .. } => hw::hash_blocks(*tier, table, x, blocks),
             #[cfg(target_arch = "aarch64")]
@@ -169,7 +167,7 @@ impl Engine {
     #[inline]
     pub(super) fn mul_h(&self, x: u128) -> u128 {
         match &self.hash {
-            Hash::Portable(h) => soft::gf_mul(x, *h),
+            Hash::Portable(h) => h.multiply(x),
             #[cfg(target_arch = "x86_64")]
             Hash::Clmul { h, tier, .. } => gf_mul_x86::gf_mul(tier.xmm(), x, *h),
             #[cfg(target_arch = "aarch64")]

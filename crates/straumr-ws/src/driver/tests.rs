@@ -15,12 +15,13 @@ fn test_ending_search_is_bounded_in_bytes_and_reads() {
 }
 
 const CLOSE: &[u8] = &[0x88, 0x80, 0, 0, 0, 0];
-const NOW: Duration = Duration::ZERO;
-const LATE: Duration = Duration::from_secs(5);
+use core::time::Duration;
+const NOW: Moment = Moment::ZERO;
+const LATE: Moment = Moment::from_millis(5000);
 
 fn receive<const B: bool>(
     driver: &mut Session,
-    now: Duration,
+    now: Moment,
     turn: &mut Attempts<B>,
 ) -> Suspension<Message> {
     driver.message(now, turn)
@@ -49,7 +50,7 @@ fn closing(allowance: usize, leftover: &[u8]) -> Session {
 #[test]
 fn starting_the_driver_does_not_tick_before_the_first_read() {
     let conn = crate::engine::ConnectionOptions::new()
-        .with_keepalive(crate::engine::Keepalive::new().with_idle_timeout(NOW))
+        .with_keepalive(crate::engine::Keepalive::new().with_idle_timeout(Duration::ZERO))
         .server();
     let mut d = Session::new(conn, &[0x81, 0x80, 0, 0, 0, 0]);
     let t = &mut Attempts::blocking(false);
@@ -88,7 +89,7 @@ fn an_interrupted_blocking_read_needs_a_conclusive_look() {
         .server();
     let mut d = Session::new(conn, &[]);
     let interrupted = || ReadFeedback::Interrupted;
-    let later = |millis: u64| Duration::from_millis(3_600_000 + millis);
+    let later = |millis: u64| Moment::from_millis(3_600_000 + millis);
 
     let t = &mut Attempts::blocking(false);
     assert!(matches!(receive(&mut d, NOW, t), Err(Request::Read(_, _))));
@@ -266,10 +267,7 @@ fn sender_cannot_take_the_receivers_outcome_or_flush_abandoned_bytes() {
         Err(Request::Output(OutputOp::Flush, _))
     ));
     d.output(NOW, send, NOW, OutputOp::Flush, Output::Pending);
-    assert!(matches!(
-        d.drain(NOW, send),
-        Err(Request::Wait(Some(Millis(5000))))
-    ));
+    assert!(matches!(d.drain(NOW, send), Err(Request::Wait(Some(LATE)))));
     assert!(matches!(
         d.drain(LATE, send),
         Ok(Err(Error::Protocol(WsError::CloseTimeout)))
@@ -309,14 +307,14 @@ fn gone(step: &Suspension<Message>) -> bool {
     matches!(step, Ok(Err(Error::Io(e))) if e.kind() == io::ErrorKind::BrokenPipe)
 }
 /// The close timeout is five seconds from the failure.
-const ANSWER: Duration = LAST_ANSWER_TIME;
+const ANSWER: Moment = Moment::since_origin(LAST_ANSWER_TIME);
 const MS: Duration = Duration::from_millis(1);
 
 #[test]
 fn only_quiescence_ends_pollable_input_after_a_write_failure() {
     let mut d = broken();
     // The time runs from the first look, and not from the failure.
-    let start = MS * 700;
+    let start = NOW + MS * 700;
     let look = |d: &mut Session, now, feedback| {
         let t = &mut Attempts::polled();
         assert!(matches!(receive(d, now, t), Err(Request::Read(_, _))));
@@ -329,13 +327,18 @@ fn only_quiescence_ends_pollable_input_after_a_write_failure() {
             Err(Request::Wait(None))
         ));
     }
-    let end = start + ANSWER;
+    let end = start + LAST_ANSWER_TIME;
     // Nothing that comes puts the end off, nor does another call.
     assert_eq!(d.phase.conn.feed(&[0x81]), 1);
     let bytes = look(&mut d, start + MS * 500, ReadFeedback::Bytes(1));
     assert!(matches!(bytes, Err(Request::Read(_, _))));
-    let wait = look(&mut d, end - MS, ReadFeedback::Pending);
-    assert!(matches!(wait, Err(Request::Wait(Some(Millis(1700))))));
+    const LAST_LOOK: Moment = Moment::from_millis(1700);
+    let wait = look(
+        &mut d,
+        start + (LAST_ANSWER_TIME - MS),
+        ReadFeedback::Pending,
+    );
+    assert!(matches!(wait, Err(Request::Wait(Some(LAST_LOOK)))));
     // What is there at the end is still read.
     for feedback in [ReadFeedback::Yielded, ReadFeedback::NoRoom] {
         let step = look(&mut d, end, feedback);
@@ -424,32 +427,34 @@ fn a_blocking_read_waits_for_an_answer_only_if_it_ends_in_time() {
     assert_eq!(
         d.limit(NOW, Way::Read, true),
         Some(Limit {
-            at: Millis(1000),
+            at: ANSWER,
             write: WritePolicy::FinalAttempt
         })
     );
     let nothing = || io::Error::from(io::ErrorKind::WouldBlock);
     // Too early, by another clock.
     d.read(
-        ANSWER - MS,
+        NOW + (LAST_ANSWER_TIME - MS),
         t,
         ReadPlan::Frame,
         ReadFeedback::Due(nothing()),
     );
     assert!(matches!(
-        receive(&mut d, ANSWER - MS, t),
+        receive(&mut d, NOW + (LAST_ANSWER_TIME - MS), t),
         Err(Request::Read(_, _))
     ));
     // The stream's own timeout is the caller's.
     d.read(
-        ANSWER - MS,
+        NOW + (LAST_ANSWER_TIME - MS),
         t,
         ReadPlan::Frame,
         ReadFeedback::Timeout(nothing()),
     );
-    assert!(matches!(receive(&mut d, ANSWER - MS, t), Ok(Err(e)) if e.is_timeout()));
+    assert!(
+        matches!(receive(&mut d, NOW + (LAST_ANSWER_TIME - MS), t), Ok(Err(e)) if e.is_timeout())
+    );
     assert!(matches!(
-        receive(&mut d, ANSWER - MS, t),
+        receive(&mut d, NOW + (LAST_ANSWER_TIME - MS), t),
         Err(Request::Read(_, _))
     ));
     d.read(ANSWER, t, ReadPlan::Frame, ReadFeedback::Due(nothing()));
@@ -605,7 +610,7 @@ fn protocol_failure_survives_an_expired_flush() {
     d.output(NOW, t, NOW, OutputOp::Flush, Output::Pending);
     assert!(matches!(
         receive(&mut d, NOW, t),
-        Err(Request::Wait(Some(Millis(5000))))
+        Err(Request::Wait(Some(LATE)))
     ));
     assert!(matches!(
         receive(&mut d, LATE, t),
@@ -665,21 +670,21 @@ fn close_starts_one_deadline_without_ticking_idle_time() {
                 .with_close_timeout(Duration::from_millis(100)),
         )
         .server();
-    let start = Duration::from_micros(1500);
-    let deadline = Duration::from_millis(102);
+    let start = NOW + Duration::from_micros(1500);
+    let deadline = start + Duration::from_millis(100);
     let mut d = Session::new(conn, &[]);
     let t = &mut Attempts::blocking(false);
     assert!(matches!(
         d.close(start, t, CloseCode::NORMAL.into()),
         Err(Request::Output(OutputOp::Write, _))
     ));
-    assert_eq!(d.phase.conn.close_deadline(), Some(Millis(102)));
+    assert_eq!(d.phase.conn.close_deadline(), Some(deadline));
     assert_eq!(d.phase.conn.feed(CLOSE), CLOSE.len());
     assert!(matches!(
-        receive(&mut d, deadline - Duration::from_millis(1), t),
+        receive(&mut d, start + Duration::from_millis(99), t),
         Err(Request::Output(OutputOp::Write, _))
     ));
-    assert_eq!(d.phase.conn.close_deadline(), Some(Millis(102)));
+    assert_eq!(d.phase.conn.close_deadline(), Some(deadline));
     assert_eq!(
         receive(&mut d, deadline, t).unwrap().unwrap(),
         Message::Close(None)
@@ -905,10 +910,7 @@ fn finish_discards_until_eof_or_expiry_then_shuts_down() {
             NOW
         } else {
             d.read(NOW, t, ReadPlan::Frame, ReadFeedback::Pending);
-            assert!(matches!(
-                d.finish(NOW, t),
-                Err(Request::Wait(Some(Millis(5000))))
-            ));
+            assert!(matches!(d.finish(NOW, t), Err(Request::Wait(Some(LATE)))));
             LATE
         };
         assert!(matches!(d.finish(now, t), Err(Request::Shutdown(..))));
@@ -1317,6 +1319,7 @@ fn at_the_deadline_the_goodbye_has_one_attempt() {
     }
 }
 
+const WRITE_END: Moment = Moment::since_origin(WRITE_TIME);
 const WRITE_TIME: Duration = Duration::from_secs(2);
 
 #[test]
@@ -1337,15 +1340,15 @@ fn a_read_resumes_a_blocked_explicit_flush_with_an_empty_queue() {
 
     let t = &mut Attempts::blocking(false);
     assert!(matches!(
-        receive(&mut d, WRITE_TIME, t),
+        receive(&mut d, WRITE_END, t),
         Err(Request::Output(OutputOp::Flush, _))
     ));
-    d.flushed(WRITE_TIME, t, Ok(()));
+    d.flushed(WRITE_END, t, Ok(()));
     assert!(matches!(
-        receive(&mut d, WRITE_TIME, t),
+        receive(&mut d, WRITE_END, t),
         Err(Request::Read(_, _))
     ));
-    assert_eq!(d.limit(WRITE_TIME, Way::Read, true), None);
+    assert_eq!(d.limit(WRITE_END, Way::Read, true), None);
 }
 
 #[test]
@@ -1366,7 +1369,7 @@ fn interrupted_writes_and_flushes_keep_the_write_deadline() {
                 let n = d.phase.conn.output().len();
                 d.wrote(NOW, &mut t, Ok(n));
             }
-            for now in [NOW, WRITE_TIME / 2, WRITE_TIME] {
+            for now in [NOW, NOW + WRITE_TIME / 2, WRITE_END] {
                 let request = d.drain(now, &mut t).unwrap_err();
 
                 let e = io::ErrorKind::Interrupted.into();
@@ -1379,7 +1382,7 @@ fn interrupted_writes_and_flushes_keep_the_write_deadline() {
                 }
             }
             assert!(matches!(
-                d.drain(WRITE_TIME, &mut t),
+                d.drain(WRITE_END, &mut t),
                 Ok(Err(Error::Protocol(WsError::WriteTimeout)))
             ));
         }
@@ -1387,7 +1390,7 @@ fn interrupted_writes_and_flushes_keep_the_write_deadline() {
 }
 
 /// An attempt begun at `now` finds no room, by the time of a timer if `cut`.
-fn blocked(d: &mut Session, now: Duration, t: &mut Attempts<true>, flush: bool, cut: bool) {
+fn blocked(d: &mut Session, now: Moment, t: &mut Attempts<true>, flush: bool, cut: bool) {
     let op = if flush {
         OutputOp::Flush
     } else {
@@ -1417,18 +1420,18 @@ fn a_stalled_echo_follows_the_peer_close_once() {
             .server();
         let mut d = Session::new(conn, input);
         let t = &mut Attempts::blocking(false);
-        for now in [NOW, WRITE_TIME] {
+        for now in [NOW, WRITE_END] {
             assert!(matches!(
                 receive(&mut d, now, t),
                 Err(Request::Output(OutputOp::Write, _))
             ));
             blocked(&mut d, now, t, false, true);
         }
-        let first = receive(&mut d, WRITE_TIME, t).unwrap();
+        let first = receive(&mut d, WRITE_END, t).unwrap();
         if close {
             assert_eq!(first.unwrap(), Message::Close(None));
             assert!(matches!(
-                receive(&mut d, WRITE_TIME, t),
+                receive(&mut d, WRITE_END, t),
                 Ok(Err(Error::Protocol(WsError::WriteTimeout)))
             ));
         } else {
@@ -1438,11 +1441,11 @@ fn a_stalled_echo_follows_the_peer_close_once() {
             ));
         }
         assert!(matches!(
-            receive(&mut d, WRITE_TIME, t),
+            receive(&mut d, WRITE_END, t),
             Ok(Err(Error::Closed))
         ));
         assert!(matches!(
-            d.drain(WRITE_TIME, t),
+            d.drain(WRITE_END, t),
             Ok(Err(Error::Protocol(WsError::WriteTimeout)))
         ));
     }
@@ -1468,7 +1471,7 @@ fn a_withdrawn_pong_does_not_start_the_write_timeout_over() {
         Err(Request::Output(OutputOp::Flush, _))
     ));
     blocked(&mut d, NOW, t, true, false);
-    assert_eq!(d.phase.conn.output_deadline(), Some(Millis(2000)));
+    assert_eq!(d.phase.conn.output_deadline(), Some(WRITE_END));
     assert_eq!(d.phase.conn.feed(&[0x89, 0x80, 0, 0, 0, 0]), 6);
     assert!(matches!(
         d.phase.conn.poll(),
@@ -1481,12 +1484,12 @@ fn a_withdrawn_pong_does_not_start_the_write_timeout_over() {
     ));
     let t = &mut Attempts::blocking(false);
     assert!(matches!(
-        d.drain(WRITE_TIME, t),
+        d.drain(WRITE_END, t),
         Err(Request::Output(OutputOp::Flush, _))
     ));
-    blocked(&mut d, WRITE_TIME, t, true, false);
+    blocked(&mut d, WRITE_END, t, true, false);
     assert!(matches!(
-        d.drain(WRITE_TIME, t),
+        d.drain(WRITE_END, t),
         Ok(Err(Error::Protocol(WsError::WriteTimeout)))
     ));
 }
@@ -1546,27 +1549,27 @@ fn a_due_timer_goes_on_reading() {
     assert_eq!(
         d.limit(NOW, Way::Read, true),
         Some(Limit {
-            at: Millis(2000),
+            at: WRITE_END,
             write: WritePolicy::FinalAttempt
         })
     );
-    d.read(WRITE_TIME, t, ReadPlan::Frame, due());
+    d.read(WRITE_END, t, ReadPlan::Frame, due());
     assert!(matches!(
-        receive(&mut d, WRITE_TIME, t),
+        receive(&mut d, WRITE_END, t),
         Err(Request::Output(OutputOp::Write, _))
     ));
     let n = d.phase.conn.output().len();
-    d.wrote(WRITE_TIME, t, Ok(n));
+    d.wrote(WRITE_END, t, Ok(n));
     assert!(matches!(
-        receive(&mut d, WRITE_TIME, t),
+        receive(&mut d, WRITE_END, t),
         Err(Request::Output(OutputOp::Flush, _))
     ));
-    d.flushed(WRITE_TIME, t, Ok(()));
+    d.flushed(WRITE_END, t, Ok(()));
     assert!(matches!(
-        receive(&mut d, WRITE_TIME, t),
+        receive(&mut d, WRITE_END, t),
         Err(Request::Read(_, _))
     ));
-    assert_eq!(d.limit(WRITE_TIME, Way::Read, true), None);
+    assert_eq!(d.limit(WRITE_END, Way::Read, true), None);
 
     let mut d = closing(4096, &[]);
     let t = &mut Attempts::blocking(false);
@@ -1574,7 +1577,7 @@ fn a_due_timer_goes_on_reading() {
     assert_eq!(
         d.limit(NOW, Way::Write, true),
         Some(Limit {
-            at: Millis(5000),
+            at: LATE,
             write: WritePolicy::HardStop
         })
     );
@@ -1590,7 +1593,7 @@ fn test_driver_adopts_time_and_requires_flush_evidence() {
     let mut conn = crate::engine::ConnectionOptions::new()
         .with_keepalive(crate::engine::Keepalive::new().with_idle_timeout(Duration::from_secs(5)))
         .server();
-    conn.on_time(Millis(60_000)).unwrap();
+    conn.on_time(Moment::from_millis(60_000)).unwrap();
     conn.send_text("x").unwrap();
     let len = conn.output().len();
     conn.advance_output(len).unwrap();
@@ -1600,10 +1603,10 @@ fn test_driver_adopts_time_and_requires_flush_evidence() {
     assert!(driver.phase.conn.unflushed());
     let due = driver.phase.conn.next_deadline().unwrap();
     assert_eq!(
-        epoch.deadline(Duration::from_millis(due.as_u64())),
+        epoch.deadline(due),
         straumr_base::time::Deadline::At(start + Duration::from_secs(5))
     );
-    assert_eq!(epoch.elapsed(start), Duration::from_secs(60));
+    assert_eq!(epoch.elapsed(start), NOW + Duration::from_secs(60));
 }
 
 #[test]
@@ -1724,10 +1727,10 @@ fn close_after_a_failed_first_write_preserves_the_failure() {
 
 // Scripted completions go through the same classifier as a real port.
 impl Session {
-    fn wrote<const B: bool>(&mut self, now: Duration, t: &mut Attempts<B>, r: io::Result<usize>) {
+    fn wrote<const B: bool>(&mut self, now: Moment, t: &mut Attempts<B>, r: io::Result<usize>) {
         self.output(now, t, now, OutputOp::Write, Output::polled(r));
     }
-    fn flushed<const B: bool>(&mut self, now: Duration, t: &mut Attempts<B>, r: io::Result<()>) {
+    fn flushed<const B: bool>(&mut self, now: Moment, t: &mut Attempts<B>, r: io::Result<()>) {
         self.output(now, t, now, OutputOp::Flush, Output::polled(r.map(|()| 0)));
     }
 }

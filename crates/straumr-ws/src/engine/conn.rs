@@ -399,9 +399,9 @@ impl Connection {
     /// ```
     /// let mut conn = straumr_ws::Connection::server();
     /// assert!(conn.can_send());
-    /// conn.send_text_fragment("part", false).unwrap();
+    /// conn.send_text_fragment("part", straumr_ws::frame::Finality::More).unwrap();
     /// assert!(!conn.can_send()); // finish the fragmented message first
-    /// conn.send_text_fragment("", true).unwrap();
+    /// conn.send_text_fragment("", straumr_ws::frame::Finality::Last).unwrap();
     /// assert!(conn.can_send());
     /// ```
     #[must_use]

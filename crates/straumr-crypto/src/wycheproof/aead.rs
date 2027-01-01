@@ -1,5 +1,5 @@
 use super::common::{Fields, Outcome, check_at_every_level, check_eq};
-use crate::cipher::{AeadTag, Aes128, Aes256, ChaCha20Poly1305, Gcm, Nonce96};
+use crate::cipher::{AeadTag, Aes128, Aes256, ChaCha20Poly1305, Gcm, Nonce96, VariableNonce};
 use std::prelude::rust_2021::*;
 /// Runs one `AeadTest` case through an AEAD given closures for encrypt /
 /// decrypt. `enc` returns the tag (`None` when the mode refuses the
@@ -101,35 +101,38 @@ fn gcm_case(group: &Fields, case: &Fields) -> Outcome {
 #[test]
 fn aes_gcm() {
     let ran = check_at_every_level("aes_gcm", gcm_case);
-    #[cfg(target_arch = "x86_64")]
-    {
-        ran.expect(
+    ran.expect_all(&[
+        #[cfg(target_arch = "x86_64")]
+        (
             crate::cpu::levels::Level::WESTMERE,
             crate::cpu::observed::Kernel::GCM_XMM_SEAL,
-        )
-        .expect(
+        ),
+        #[cfg(target_arch = "x86_64")]
+        (
             crate::cpu::levels::Level::WESTMERE,
             crate::cpu::observed::Kernel::GCM_XMM_OPEN,
-        )
-        .expect(
+        ),
+        #[cfg(target_arch = "x86_64")]
+        (
             crate::cpu::levels::Level::ALDERLAKE,
             crate::cpu::observed::Kernel::GCM_YMM_SEAL,
-        )
-        .expect(
+        ),
+        #[cfg(target_arch = "x86_64")]
+        (
             crate::cpu::levels::Level::ALDERLAKE,
             crate::cpu::observed::Kernel::GCM_YMM_OPEN,
-        )
-        .expect(
+        ),
+        #[cfg(target_arch = "x86_64")]
+        (
             crate::cpu::levels::Level::ICELAKE,
             crate::cpu::observed::Kernel::GCM_ZMM_SEAL,
-        )
-        .expect(
+        ),
+        #[cfg(target_arch = "x86_64")]
+        (
             crate::cpu::levels::Level::ICELAKE,
             crate::cpu::observed::Kernel::GCM_ZMM_OPEN,
-        );
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = ran;
+        ),
+    ]);
 }
 
 #[test]

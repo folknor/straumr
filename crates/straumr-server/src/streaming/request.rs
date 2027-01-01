@@ -52,7 +52,7 @@ impl Connection<'_> {
             head,
             info: self.info.clone(),
             threads: self.threads.clone(),
-            route_unknown_expectations: self.cfg.exchange.route_unknown_expectations,
+            unknown_expectations: self.cfg.exchange.unknown_expectations,
             context: DispatchContext {
                 scheme,
                 blocking,
@@ -70,7 +70,7 @@ pub(crate) struct Pending {
     pub head: OwnedRequestHead,
     pub threads: Threads,
     pub(crate) info: ContextInfo,
-    pub(crate) route_unknown_expectations: bool,
+    pub(crate) unknown_expectations: crate::UnknownExpectations,
     pub(crate) context: DispatchContext,
 }
 impl Pending {

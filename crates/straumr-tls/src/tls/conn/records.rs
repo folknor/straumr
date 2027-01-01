@@ -243,7 +243,17 @@ impl Output {
     ) -> Result<(), Error> {
         self.check()?;
         self.writable()?;
-        write(&mut self.bytes)
+        // An unwind during a write invalidates the current epoch. Keep
+        // the latch armed unless the writer returns normally.
+        self.first = Some(Error::Internal(crate::tls::InternalFault::RecordEpoch));
+        let result = write(&mut self.bytes);
+        self.first = match &result {
+            Err(error @ Error::Internal(crate::tls::InternalFault::RecordSeal(_))) => {
+                Some(error.clone())
+            }
+            _ => None,
+        };
+        result
     }
 
     /// Whether the write side is still open. A previous write error
@@ -259,7 +269,6 @@ impl Output {
 impl RecordBuffers {
     /// Even a partial record belongs to the current exchange for a transport
     /// that requires an empty connection before reuse.
-    #[cfg(feature = "ureq")]
     pub(crate) fn input_drained(&self) -> bool {
         self.in_off == self.inbuf.len() && self.hs_pending.is_empty() && self.app_in.is_empty()
     }

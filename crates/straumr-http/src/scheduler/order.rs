@@ -1,23 +1,17 @@
 //! A pool spans runtimes whose clocks need not agree. All its events use
 //! one sequence, including retirements recorded under the capacity lock.
-use std::{
-    num::NonZeroU64,
-    sync::atomic::{AtomicU64, Ordering::SeqCst},
-};
+use std::num::NonZeroU64;
+use straumr_base::ids::Numbers;
 
 #[derive(Default)]
-pub(crate) struct Sequence(AtomicU64);
+pub(crate) struct Sequence(Numbers);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Stamp(NonZeroU64);
 
 impl Sequence {
     pub(crate) fn issue(&self) -> Stamp {
-        let previous = self
-            .0
-            .try_update(SeqCst, SeqCst, |n| n.checked_add(1))
-            .expect("HTTP pool sequence exhausted");
-        Stamp(NonZeroU64::new(previous + 1).unwrap())
+        Stamp(self.0.issue("HTTP pool sequence exhausted"))
     }
 }
 
@@ -46,6 +40,6 @@ mod tests {
     #[test]
     #[should_panic(expected = "HTTP pool sequence exhausted")]
     fn exhaustion_never_reuses_an_earlier_stamp() {
-        Sequence(AtomicU64::new(u64::MAX)).issue();
+        Sequence(Numbers::after(u64::MAX)).issue();
     }
 }

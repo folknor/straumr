@@ -169,8 +169,8 @@ impl fmt::Debug for ParsedResponse<'_> {
 /// it answers (a response to `HEAD` has no body; a 2xx to `CONNECT` is a
 /// tunnel). For an informational head parse the next head after `len`,
 /// except when [`ResponseHead::persistence`] indicates a protocol switch.
-/// With a method alone only CONNECT implies a proxy. Pass
-/// [`ResponseContext::proxy`] for absolute-form requests so Proxy-Connection
+/// Pass
+/// [`ResponseContext::absolute`] for absolute-form requests so Proxy-Connection
 /// affects persistence just as it does on the connection.
 /// Allocates nothing.
 ///
@@ -187,7 +187,7 @@ impl fmt::Debug for ParsedResponse<'_> {
 ///
 /// let input = b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n";
 /// let mut fields = [FieldSpan::default(); 8];
-/// let Parsed::Complete { head, .. } = parse_response_head(input, &Limits::new(), Method::HEAD, &mut fields)? else {
+/// let Parsed::Complete { head, .. } = parse_response_head(input, &Limits::new(), straumr_http_core::h1::ResponseContext::origin(Method::HEAD), &mut fields)? else {
 ///     panic!("incomplete");
 /// };
 /// // A response to HEAD has no body, whatever its fields say.
@@ -198,13 +198,13 @@ impl fmt::Debug for ParsedResponse<'_> {
 pub fn parse_response_head<'a>(
     input: &'a [u8],
     limits: &Limits,
-    request_method: impl Into<ResponseContext>,
+    context: ResponseContext,
     fields: &'a mut [FieldSpan],
 ) -> Result<Parsed<ParsedResponse<'a>>, ParseError> {
     let Some(scan) = LineScan::new().read_into(input, limits, fields)? else {
         return Ok(Parsed::Partial);
     };
-    let head = ParsedResponse::interpret(scan, limits, request_method)?;
+    let head = ParsedResponse::interpret(scan, limits, context)?;
     Ok(Parsed::Complete {
         head,
         len: scan.bytes().len(),
@@ -215,9 +215,9 @@ impl<'a> ParsedResponse<'a> {
     pub(crate) fn interpret(
         scan: ScannedHead<'a>,
         limits: &Limits,
-        request_method: impl Into<ResponseContext>,
+        context: ResponseContext,
     ) -> Result<Self, HttpRule> {
-        let info = interpret_response(scan, limits, request_method.into())?;
+        let info = interpret_response(scan, limits, context)?;
         Ok(Self {
             bytes: scan.bytes(),
             fields: scan.fields(),
@@ -242,9 +242,13 @@ mod tests {
     #[test]
     fn opaque_reason_bytes_are_preserved() {
         let wire = b"HTTP/1.1 204 \xff\x80\r\n\r\n";
-        let Parsed::Complete { head, .. } =
-            parse_response_head(wire, &Limits::new(), Method::GET, &mut []).unwrap()
-        else {
+        let Parsed::Complete { head, .. } = parse_response_head(
+            wire,
+            &Limits::new(),
+            ResponseContext::origin(Method::GET),
+            &mut [],
+        )
+        .unwrap() else {
             panic!()
         };
         assert_eq!(head.view().reason(), b"\xff\x80");
@@ -255,8 +259,8 @@ mod tests {
     fn absolute_form_context_observes_proxy_close() {
         let wire = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nProxy-Connection: close\r\n\r\n";
         for (context, persistent) in [
-            (Method::GET.into(), true),
-            (ResponseContext::proxy(Method::GET), false),
+            (ResponseContext::origin(Method::GET), true),
+            (ResponseContext::absolute(Method::GET), false),
         ] {
             let mut slots = [FieldSpan::default(); 2];
             let Parsed::Complete { head, .. } =
@@ -281,7 +285,7 @@ mod tests {
         interpret_response(
             lines.finished(&msg, &fields),
             &Limits::new(),
-            Method::GET.into(),
+            ResponseContext::origin(Method::GET),
         )
     }
 
@@ -290,19 +294,33 @@ mod tests {
         let mut fields = [FieldSpan::default(); 4];
         let limits = Limits::new();
         let tunnel = b"HTTP/1.1 200 OK\r\nContent-Length: invalid\r\nContent-Length: 1\r\nTransfer-Encoding: invalid;\r\n\r\ntunnel";
-        let Ok(Parsed::Complete { head, len }) =
-            parse_response_head(tunnel, &limits, Method::CONNECT, &mut fields)
-        else {
+        let Ok(Parsed::Complete { head, len }) = parse_response_head(
+            tunnel,
+            &limits,
+            ResponseContext::origin(Method::CONNECT),
+            &mut fields,
+        ) else {
             panic!("successful CONNECT ignores framing fields");
         };
         assert_eq!(head.view().content_length(), None);
         assert_eq!(&tunnel[len..], b"tunnel");
-        assert!(parse_response_head(tunnel, &limits, Method::GET, &mut fields).is_err());
+        assert!(
+            parse_response_head(
+                tunnel,
+                &limits,
+                ResponseContext::origin(Method::GET),
+                &mut fields
+            )
+            .is_err()
+        );
 
         let response = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: , chunked, ,\r\n\r\n";
-        let Ok(Parsed::Complete { head, .. }) =
-            parse_response_head(response, &limits, Method::GET, &mut fields)
-        else {
+        let Ok(Parsed::Complete { head, .. }) = parse_response_head(
+            response,
+            &limits,
+            ResponseContext::origin(Method::GET),
+            &mut fields,
+        ) else {
             panic!("responses tolerate a bounded number of empty codings");
         };
         assert_eq!(head.view().framing(), BodyFraming::Chunked);
@@ -311,7 +329,13 @@ mod tests {
             crate::OverLimit::EMPTY_CODINGS,
         )));
         assert_eq!(
-            parse_response_head(excessive, &limits, Method::GET, &mut fields).err(),
+            parse_response_head(
+                excessive,
+                &limits,
+                ResponseContext::origin(Method::GET),
+                &mut fields
+            )
+            .err(),
             over
         );
         for n in [8, 9] {
@@ -320,7 +344,13 @@ mod tests {
                 ",".repeat(n)
             );
             assert_eq!(
-                parse_response_head(wire.as_bytes(), &limits, Method::GET, &mut fields).err(),
+                parse_response_head(
+                    wire.as_bytes(),
+                    &limits,
+                    ResponseContext::origin(Method::GET),
+                    &mut fields
+                )
+                .err(),
                 if n == 8 { None } else { over }
             );
         }
@@ -339,7 +369,7 @@ mod tests {
                 let result = parse_response_head(
                     wire.as_bytes(),
                     &Limits::new(),
-                    method.clone(),
+                    ResponseContext::origin(method.clone()),
                     &mut fields,
                 );
                 if codings == "gzip, chunked" {
@@ -366,19 +396,35 @@ mod tests {
                 "HTTP/1.1 {status}\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n"
             );
             assert_eq!(
-                parse_response_head(msg.as_bytes(), &limits, method, &mut fields).err(),
+                parse_response_head(
+                    msg.as_bytes(),
+                    &limits,
+                    ResponseContext::origin(method),
+                    &mut fields
+                )
+                .err(),
                 Some(ParseError::Peer(HttpRule::ConflictingFraming))
             );
         }
         let msg = b"HTTP/1.1 204 Empty\r\nTransfer-Encoding: chunked\r\n\r\n";
         assert_eq!(
-            parse_response_head(msg, &limits, Method::GET, &mut fields).err(),
+            parse_response_head(
+                msg,
+                &limits,
+                ResponseContext::origin(Method::GET),
+                &mut fields
+            )
+            .err(),
             Some(ParseError::Peer(HttpRule::InvalidTransferEncoding))
         );
         let msg = b"HTTP/1.1 204 Empty\r\nContent-Length: 9\r\n\r\nnext";
-        let Parsed::Complete { head, len } =
-            parse_response_head(msg, &limits, Method::GET, &mut fields).unwrap()
-        else {
+        let Parsed::Complete { head, len } = parse_response_head(
+            msg,
+            &limits,
+            ResponseContext::origin(Method::GET),
+            &mut fields,
+        )
+        .unwrap() else {
             panic!()
         };
         assert_eq!(head.view().framing(), BodyFraming::None);
@@ -416,11 +462,11 @@ mod tests {
     #[test]
     fn a_built_head_is_the_one_the_wire_gives() {
         let small = Limits::new()
-            .try_with_max_start_line(16)
-            .and_then(|l| l.try_with_max_header_bytes(40))
-            .and_then(|l| l.try_with_max_field_line(30))
-            .and_then(|l| l.try_with_max_headers(3))
-            .and_then(|l| l.try_with_max_head_bytes(24))
+            .try_with_max_start_line(crate::ByteCount(16))
+            .and_then(|l| l.try_with_max_header_bytes(crate::ByteCount(40)))
+            .and_then(|l| l.try_with_max_field_line(crate::ByteCount(30)))
+            .and_then(|l| l.try_with_max_headers(crate::FieldCount(3)))
+            .and_then(|l| l.try_with_max_head_bytes(crate::ByteCount(24)))
             .unwrap();
         let long = [b'v'; 40];
         for limits in [Limits::new(), small] {
@@ -444,10 +490,14 @@ mod tests {
                                 }
                                 wire.extend_from_slice(b"\r\n");
                                 let mut slots = [FieldSpan::default(); 8];
-                                let parsed =
-                                    parse_response_head(&wire, &limits, method.clone(), &mut slots);
+                                let parsed = parse_response_head(
+                                    &wire,
+                                    &limits,
+                                    ResponseContext::origin(method.clone()),
+                                    &mut slots,
+                                );
                                 let built = OwnedResponseHead::build(
-                                    method.clone(),
+                                    ResponseContext::origin(method.clone()),
                                     status,
                                     fields,
                                     &limits,
@@ -478,8 +528,13 @@ mod tests {
     fn no_part_of_a_built_head_can_become_another() {
         let build = |name: &str, value: &[u8]| {
             let fields = [(name, value)];
-            OwnedResponseHead::build(Method::GET, crate::status::OK, fields, &Limits::new())
-                .map(|head| assert_eq!(head.view().headers().len(), 1))
+            OwnedResponseHead::build(
+                ResponseContext::origin(Method::GET),
+                crate::status::OK,
+                fields,
+                &Limits::new(),
+            )
+            .map(|head| assert_eq!(head.view().headers().len(), 1))
         };
         assert_eq!(build("a", b"1\r\nb: 2"), Err(HttpRule::BareCr));
         assert_eq!(build("a: 1\r\nb", b"2"), Err(HttpRule::InvalidHeaderName));
@@ -488,8 +543,12 @@ mod tests {
         }
         // What yields fields without end is stopped.
         let endless = std::iter::repeat(("a", &b"1"[..]));
-        let built =
-            OwnedResponseHead::build(Method::GET, crate::status::OK, endless, &Limits::ceilings());
+        let built = OwnedResponseHead::build(
+            ResponseContext::origin(Method::GET),
+            crate::status::OK,
+            endless,
+            &Limits::ceilings(),
+        );
         assert_eq!(built.unwrap_err(), Limits::ceilings().over_headers().into());
     }
 
@@ -497,9 +556,12 @@ mod tests {
     fn test_stateless_response_parse_follows_what_was_asked() {
         let mut fields = [FieldSpan::default(); 4];
         let input = b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc";
-        let Ok(Parsed::Complete { head, len }) =
-            parse_response_head(input, &Limits::new(), Method::GET, &mut fields)
-        else {
+        let Ok(Parsed::Complete { head, len }) = parse_response_head(
+            input,
+            &Limits::new(),
+            ResponseContext::origin(Method::GET),
+            &mut fields,
+        ) else {
             panic!()
         };
         assert_eq!(
@@ -515,9 +577,12 @@ mod tests {
             Some(&b"200"[..])
         );
         let mut fields = [FieldSpan::default(); 4];
-        let Ok(Parsed::Complete { head, .. }) =
-            parse_response_head(input, &Limits::new(), Method::CONNECT, &mut fields)
-        else {
+        let Ok(Parsed::Complete { head, .. }) = parse_response_head(
+            input,
+            &Limits::new(),
+            ResponseContext::origin(Method::CONNECT),
+            &mut fields,
+        ) else {
             panic!()
         };
         assert_eq!(head.view().framing(), crate::h1::BodyFraming::None);
@@ -526,7 +591,7 @@ mod tests {
             parse_response_head(
                 b"\r\nHTTP/1.1 200 OK\r\n\r\n",
                 &Limits::new(),
-                Method::GET,
+                ResponseContext::origin(Method::GET),
                 &mut fields
             )
             .err(),
@@ -534,13 +599,18 @@ mod tests {
         );
         let mut fields = [FieldSpan::default(); 4];
         assert!(matches!(
-            parse_response_head(b"HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\n", &Limits::new(), Method::GET, &mut fields),
+            parse_response_head(b"HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\n", &Limits::new(), ResponseContext::origin(Method::GET), &mut fields),
             Ok(Parsed::Complete { head, .. }) if head.view().is_informational()
         ));
         let v = vec![b'x'; 3];
         let mut fields = [FieldSpan::default(); 4];
         assert!(matches!(
-            parse_response_head(&v, &Limits::new(), Method::GET, &mut fields),
+            parse_response_head(
+                &v,
+                &Limits::new(),
+                ResponseContext::origin(Method::GET),
+                &mut fields
+            ),
             Ok(Parsed::Partial)
         ));
     }
@@ -589,7 +659,9 @@ mod tests {
             .err(),
             Some(ParseError::FewSlots)
         );
-        let limits = Limits::new().try_with_max_headers(1).unwrap();
+        let limits = Limits::new()
+            .try_with_max_headers(crate::FieldCount(1))
+            .unwrap();
         let input = b"GET / HTTP/1.1\r\nHost: a\r\nX: 1\r\n\r\n";
         assert_eq!(
             parse_request_head(input, &limits, &mut one).err(),
@@ -599,7 +671,9 @@ mod tests {
         // not in it. Which budget a head breaks first does not change.
         let input = b"\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n";
         let over = |whole| {
-            let limits = Limits::new().try_with_max_head_bytes(whole).unwrap();
+            let limits = Limits::new()
+                .try_with_max_head_bytes(crate::ByteCount(whole))
+                .unwrap();
             Some(ParseError::Peer(limits.over_head().into()))
         };
         for (whole, slots, error) in [
@@ -610,7 +684,9 @@ mod tests {
             (28, 1, over(28)),
             (29, 1, None),
         ] {
-            let limits = Limits::new().try_with_max_head_bytes(whole).unwrap();
+            let limits = Limits::new()
+                .try_with_max_head_bytes(crate::ByteCount(whole))
+                .unwrap();
             match parse_request_head(input, &limits, &mut one[..slots]) {
                 Ok(Parsed::Complete { head, len }) => {
                     assert_eq!((len, error), (input.len(), None));

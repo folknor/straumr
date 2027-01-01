@@ -405,7 +405,7 @@ fn answered_by(method: &str, wire: &str) -> (ClientConn, Vec<u8>) {
         request = request.upgrade("x");
     }
     let mut upstream = ClientConn::new();
-    upstream.set_report_informational(true);
+    upstream.set_informational(straumr_http_core::h1::Informational::Report);
     let mut asked = Vec::new();
     upstream.send_request(&request, &mut asked).unwrap();
     assert_eq!(upstream.feed(wire.as_bytes()), wire.len());

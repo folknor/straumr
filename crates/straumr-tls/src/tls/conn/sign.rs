@@ -101,13 +101,9 @@ fn sign_client_certificate_verify(
             context.extend_from_slice(&scheme.codepoint().to_be_bytes());
             Some(
                 straumr_crypto::rng::SecureDrbg::<Sha256>::from_trusted_seed(
-                    straumr_crypto::rng::TrustedSeed {
-                        entropy: &seed,
-                        nonce: &[],
-                        personalization: &context,
-                    },
-                )
-                .map_err(Error::Entropy)?,
+                    straumr_crypto::rng::TrustedSeed::assert_fresh_secret(&seed)
+                        .personalization(&context),
+                ),
             )
         }
     };
@@ -160,7 +156,7 @@ fn verify_fitted<'a>(
     if policy.check(Use::Proof, pair).is_err() {
         return Err(Error::DisallowedSignature {
             scheme,
-            algorithm: AlgorithmId::fitted(pair),
+            algorithm: AlgorithmId::fitted(pair).unwrap_or(algorithm),
         });
     }
     pair.verify(message, signature)

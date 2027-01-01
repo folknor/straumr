@@ -229,7 +229,8 @@ fn a_response_is_judged_in_unix_time() {
         (SPAN, good),
         (SPAN - 1, Err(OcspCheckError::MaxAgeExceeded)),
     ] {
-        let options = OcspCheckOptions::new(&policy, &last).with_max_age(max_age);
+        let options = OcspCheckOptions::new(&policy, &last)
+            .with_max_age(core::time::Duration::from_secs(max_age));
         let status = response
             .check_for_cert_with_options(&leaf, &issuer, &options)
             .map(crate::VerifiedStaple::into_status);
@@ -478,7 +479,8 @@ fn missing_next_update_bounded_by_max_age() {
     ));
 
     // 7-day ceiling: still fresh.
-    let generous = OcspCheckOptions::new(&policy, &later).with_max_age(7 * 86_400);
+    let generous = OcspCheckOptions::new(&policy, &later)
+        .with_max_age(core::time::Duration::from_secs(7 * 86_400));
     assert_eq!(
         resp.check_for_cert_with_options(&leaf, &issuer, &generous)
             .map(crate::VerifiedStaple::into_status)
@@ -686,6 +688,20 @@ fn check_for_cert_rejects_staple_signature_outside_policy() {
             .map(crate::VerifiedStaple::into_status),
         Err(OcspCheckError::SignaturePolicy)
     ));
+    let opts = OcspCheckOptions::new(&none, &now);
+    let pair = Pair::of(
+        &leaf,
+        issuer.subject_der(),
+        issuer.spki_der(),
+        &opts,
+        Some(&issuer),
+        issuer.key_usage(),
+    )
+    .unwrap();
+    assert_eq!(
+        resp.check_pair(&pair, &opts, || Err(OcspCheckError::SignatureLimit)),
+        Err(OcspCheckError::SignaturePolicy)
+    );
     // The direct policy-aware verifier rejects it for the same reason...
     assert!(matches!(
         resp.verify_signature_with_policy(&issuer.decoded_key().clone(), &none)

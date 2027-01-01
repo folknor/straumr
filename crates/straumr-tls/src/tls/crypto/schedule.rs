@@ -28,7 +28,6 @@
 //! suite beside a secret, and no length is left to check at run time but those that an
 //! application gives an exporter.
 
-use super::aead::RecordCrypter;
 use super::suite::Suite13;
 use crate::tls::error::{Error, ExporterFault};
 use alloc::vec::Vec;
@@ -316,11 +315,6 @@ impl TrafficSecret {
 
     pub(crate) fn aead(&self) -> AeadAlgorithm {
         self.aead
-    }
-
-    /// The record protection under this secret, from its first record.
-    pub(crate) fn crypter(&self) -> RecordCrypter {
-        RecordCrypter::new(self)
     }
 
     /// `application_traffic_secret_{N+1}` from the one before it (RFC 8446 §7.2):

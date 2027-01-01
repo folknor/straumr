@@ -560,6 +560,18 @@ impl Engine for Last {
     fn poll<'a>(&'a mut self, _: bool, _: Reading, _: &mut dyn FnMut(())) -> Result<Step<'a, ()>> {
         Ok(Step::NeedInput)
     }
+    fn feed_eof(&mut self) -> Result<()> {
+        Err(Error::new(crate::Reason::Truncated))
+    }
+    fn transmission(&self, _: Self::Key, body: bool) -> Transmission {
+        let head = self.output().len();
+        Transmission::Serial {
+            head,
+            tail: head,
+            started: false,
+            last: !body,
+        }
+    }
     fn output(&self) -> &[u8] {
         &[]
     }

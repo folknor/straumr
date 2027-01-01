@@ -230,7 +230,7 @@ impl Connection {
     }
 
     /// Observe the deadline while allowing a final bounded search for Close.
-    pub fn watch(&mut self, now: core::time::Duration) -> bool {
+    pub fn watch(&mut self, now: crate::engine::Moment) -> bool {
         self.at(now);
         if !self.ending_expired(now) {
             return false;

@@ -1,26 +1,15 @@
-use crate::engine::frame::{FrameHeader, Opcode, apply_mask};
-use crate::engine::{CloseCode, Keepalive, MessageKind, Millis, SendRefusal, Tick, WsError};
+//! Keep the capacity, mask failure and diagnostics checks beside the
+//! private state. The public delivery, closing and timer cases run in suite.
+use crate::engine::frame::{FrameHeader, Opcode};
+use crate::engine::{CloseCode, Keepalive, MessageKind, Moment, SendRefusal, Tick, WsError};
 use core::time::Duration;
 use std::vec;
 use straumr_base::entropy::{EntropyError, entropy_source};
 
 use super::*;
 
-fn masked(opcode: u8, fin: bool, payload: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    let opcode = Opcode::from_u8(opcode).unwrap();
-    FrameHeader::new(opcode, fin, payload.len() as u64)
-        .with_mask([1, 2, 3, 4])
-        .encode(&mut out)
-        .unwrap();
-    let start = out.len();
-    out.extend_from_slice(payload);
-    apply_mask(&mut out[start..], [1, 2, 3, 4], 0);
-    out
-}
+use straumr_test_ws::frames::client_frame as masked;
 
-mod delivery;
-mod ending;
 mod output;
 mod storage;
 mod timing;

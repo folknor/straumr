@@ -62,51 +62,55 @@ impl Generation {
     }
 }
 
-#[test]
-fn native_notices_follow_the_snapshot_and_stage() {
-    let why = crate::error::PacUnreachable::WinHttp(12029);
-    let automatic = DiscoveryStage::Automatic;
-    let named = DiscoveryStage::Named;
-    assert_eq!(why.diagnostic(), DiscoveryCause::WinHttp);
-    let first = Generation::default();
-    let script = Generation::default();
-    let (_, events) = straumr_diagnostics::gather(|| {
-        for (notice, stage) in [(&first, automatic), (&script, named), (&first, automatic)] {
-            notice.for_failure(&why, &Generation::default()).tell(
-                None,
-                stage,
-                None,
-                why.diagnostic(),
-                DiscoveryAction::UseManualSettings,
-            );
-        }
-    });
-    assert_eq!(events.len(), 2);
-    assert_eq!(events[0].level(), straumr_diagnostics::Level::Warn);
-    assert_eq!(events[1].level(), straumr_diagnostics::Level::Warn);
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn native_notices_follow_the_snapshot_and_stage() {
+        let why = crate::error::PacUnreachable::WinHttp(12029);
+        let automatic = DiscoveryStage::Automatic;
+        let named = DiscoveryStage::Named;
+        assert_eq!(why.diagnostic(), DiscoveryCause::WinHttp);
+        let first = Generation::default();
+        let script = Generation::default();
+        let (_, events) = straumr_diagnostics::gather(|| {
+            for (notice, stage) in [(&first, automatic), (&script, named), (&first, automatic)] {
+                notice.for_failure(&why, &Generation::default()).tell(
+                    None,
+                    stage,
+                    None,
+                    why.diagnostic(),
+                    DiscoveryAction::UseManualSettings,
+                );
+            }
+        });
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].level(), straumr_diagnostics::Level::Warn);
+        assert_eq!(events[1].level(), straumr_diagnostics::Level::Warn);
+    }
 
-#[test]
-fn a_cached_search_reports_once_and_a_fresh_one_again() {
-    use straumr_diagnostics::{Level, gather};
-    let first = Generation::default();
-    let (_, events) = gather(|| {
-        for (generation, why) in [
-            (first.clone(), DiscoveryCause::Empty),
-            (first, DiscoveryCause::Empty),
-            (Generation::default(), DiscoveryCause::MissingEngine),
-        ] {
-            generation.tell(
-                Some(ProxySettingsOrigin::Application),
-                DiscoveryStage::Automatic,
-                None,
-                why,
-                DiscoveryAction::UseManualSettings,
-            );
-        }
-    });
-    let events = events.to_vec();
-    assert_eq!(events.len(), 2);
-    assert_eq!(events[0].level(), Level::Debug);
-    assert_eq!(events[1].level(), Level::Warn);
+    #[test]
+    fn a_cached_search_reports_once_and_a_fresh_one_again() {
+        use straumr_diagnostics::{Level, gather};
+        let first = Generation::default();
+        let (_, events) = gather(|| {
+            for (generation, why) in [
+                (first.clone(), DiscoveryCause::Empty),
+                (first, DiscoveryCause::Empty),
+                (Generation::default(), DiscoveryCause::MissingEngine),
+            ] {
+                generation.tell(
+                    Some(ProxySettingsOrigin::Application),
+                    DiscoveryStage::Automatic,
+                    None,
+                    why,
+                    DiscoveryAction::UseManualSettings,
+                );
+            }
+        });
+        let events = events.to_vec();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].level(), Level::Debug);
+        assert_eq!(events[1].level(), Level::Warn);
+    }
 }

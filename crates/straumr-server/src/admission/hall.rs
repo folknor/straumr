@@ -4,7 +4,7 @@
 //! waits, see [`Reaches`].
 use super::{ConnectionKey, Demand, Places, Stage};
 use crate::{
-    Admission, Cancelled, DrainReason, EventSink, ListenerEvent, ListensOn, StopSource,
+    Admission, Cancelled, DrainReport, EventSink, ListenerEvent, ListensOn, StopKind, StopSource,
     events::Counts, locks::RegistryLock, time::Deadline,
 };
 use std::sync::Arc;
@@ -74,9 +74,20 @@ pub(crate) struct Registry<W> {
 /// anywhere, and the server may have ended before that thread gets to run again. So it only leaves
 /// word here, and the run tells all of it, in order.
 #[derive(Clone, Copy, Default)]
-struct News {
-    stopping: bool,
-    forced: bool,
+enum News {
+    #[default]
+    None,
+    Graceful,
+    Forced,
+    GracefulThenForced,
+}
+
+/// The read and its interruption are observed under the same registry lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HeadRead {
+    NotInterruptible,
+    Waiting,
+    CalledBack,
 }
 
 #[derive(Clone, Copy)]
@@ -128,12 +139,11 @@ impl Pending {
     /// How the registry of such a server begins. Nobody can come in after a stop, so the end of
     /// it is there already.
     fn begins(self) -> (Stop, News) {
-        let (stop, stopping, forced) = match self {
-            Self::Running => (Stop::No, false, false),
-            Self::Stopped => (Stop::Clean, true, false),
-            Self::Aborted => (Stop::Cut(Cutoff::Forced), false, true),
-        };
-        (stop, News { stopping, forced })
+        match self {
+            Self::Running => (Stop::No, News::None),
+            Self::Stopped => (Stop::Clean, News::Graceful),
+            Self::Aborted => (Stop::Cut(Cutoff::Forced), News::Forced),
+        }
     }
 }
 
@@ -251,7 +261,7 @@ impl<D: Reaches> Hall<D> {
             return;
         }
         state.stop = Stop::Draining(now);
-        state.news.stopping = true;
+        state.news = News::Graceful;
         self.tell(state, Why::Stop);
     }
 
@@ -279,7 +289,10 @@ impl<D: Reaches> Hall<D> {
             Stop::No | Stop::Draining(_) => reason,
         };
         state.stop = Stop::Cut(reason);
-        state.news.forced = true;
+        state.news = match state.news {
+            News::Graceful | News::GracefulThenForced => News::GracefulThenForced,
+            News::None | News::Forced => News::Forced,
+        };
         self.tell(state, Why::Cut);
     }
 
@@ -299,11 +312,16 @@ impl<D: Reaches> Hall<D> {
     /// The next thing there is to tell of a stop, once each. Only the [`Term`] does.
     fn news(&self) -> Option<ListenerEvent> {
         let mut state = self.lock();
-        let News { stopping, forced } = &mut state.news;
-        if std::mem::take(stopping) {
-            return Some(ListenerEvent::Stopping { forced: false });
-        }
-        std::mem::take(forced).then_some(ListenerEvent::Stopping { forced: true })
+        let kind = match std::mem::take(&mut state.news) {
+            News::None => return None,
+            News::Graceful => StopKind::Graceful,
+            News::Forced => StopKind::Forced,
+            News::GracefulThenForced => {
+                state.news = News::Forced;
+                StopKind::Graceful
+            }
+        };
+        Some(ListenerEvent::Stopping { kind })
     }
 
     /// How many more could come, which is nobody after a stop.
@@ -417,21 +435,20 @@ impl<D: Reaches> Hall<D> {
         {
             return Drain::Wait { until, count };
         }
-        let reason = match state.stop {
-            Stop::ExpiryPending | Stop::Cut(Cutoff::Expired) => DrainReason::Expired,
-            Stop::Cut(Cutoff::Forced) => DrainReason::Forced,
+        let report = match state.stop {
+            Stop::ExpiryPending | Stop::Cut(Cutoff::Expired) => {
+                DrainReport::Expired { survivors: count }
+            }
+            Stop::Cut(Cutoff::Forced) => DrainReport::Forced { survivors: count },
             Stop::Draining(_) | Stop::Clean | Stop::No => {
                 state.stop = Stop::Clean;
-                DrainReason::Clean
+                DrainReport::Clean
             }
         };
         if matches!(state.stop, Stop::ExpiryPending) {
             self.cut(state, Cutoff::Expired);
         }
-        Drain::Over(DrainReport {
-            survivors: count,
-            reason,
-        })
+        Drain::Over(report)
     }
 }
 
@@ -483,11 +500,17 @@ impl<D: Reaches> Seat<D> {
             ),
         )
     }
-    pub fn reading(&self, interruptible: impl FnOnce(&D::Holder) -> bool) -> (bool, bool) {
+    pub fn reading(&self, interruptible: impl FnOnce(&D::Holder) -> bool) -> HeadRead {
         let state = self.hall.lock();
         let reads = state.places.reading(self.key.id)
             && state.places.holder(self.key.id).is_some_and(interruptible);
-        (reads, reads && state.woken(self.key.id))
+        if !reads {
+            HeadRead::NotInterruptible
+        } else if state.woken(self.key.id) {
+            HeadRead::CalledBack
+        } else {
+            HeadRead::Waiting
+        }
     }
     #[cfg(any(
         feature = "tls",
@@ -546,13 +569,6 @@ impl<D: Reaches> Drop for Seat<D> {
     }
 }
 
-/// How a server finished. The count is taken when the drain ends, before
-/// lingering work can leave or be cancelled by the runtime.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DrainReport {
-    pub reason: DrainReason,
-    pub survivors: usize,
-}
 /// How a drain goes.
 pub(crate) enum Drain {
     /// For this many connections. Ask again then, or when there is a [`Change`].
@@ -600,10 +616,7 @@ impl<D: Reaches> Term<D> {
         let sink = self.sink.clone();
         // With the clock, whose drop may panic as well. There is no news any more.
         drop(self);
-        sink.emit(ListenerEvent::Drained {
-            survivors: report.survivors,
-            reason: report.reason,
-        });
+        sink.emit(ListenerEvent::Drained { report });
         match admission {
             Ok(()) => Ok(report),
             Err(error) => {

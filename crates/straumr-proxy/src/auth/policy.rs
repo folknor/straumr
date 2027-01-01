@@ -1,7 +1,22 @@
-use crate::error::{InvalidInput, LookupError as Error, LookupResult as Result};
 use crate::host::Loopback;
 use crate::matching::HostPattern;
 use crate::proxy::Proxy;
+
+/// A login policy entry is neither a host nor a wildcard domain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvalidLoginHost;
+impl std::fmt::Display for InvalidLoginHost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("invalid host in a proxy login policy")
+    }
+}
+impl std::error::Error for InvalidLoginHost
+where
+    Self: Send + Sync + 'static,
+{
+    straumr_base::quotes_nobody!();
+}
+impl straumr_base::QuotesNobody for InvalidLoginHost {}
 
 /// Which proxies may be logged in to with a system identity. Empty by
 /// default: a token for the user's own account goes only where it is told to.
@@ -19,21 +34,6 @@ impl std::fmt::Debug for LoginPolicy {
     }
 }
 
-#[test]
-fn endpoint_debug_is_private() {
-    let marker = "private.example";
-    let p = Proxy::parse("https://private.example:29491").unwrap();
-    let target = crate::target::Target::new("https", marker, 29491).unwrap();
-    let policy = LoginPolicy::new([marker, "*.private.example"]).unwrap();
-    let address = p.address().clone();
-    let route = crate::proxy::Route::Proxy(p);
-    let shown = format!(
-        "{policy:?}{policy:#?}{target:?}{target:#?}{address:?}{address:#?}{route:?}{route:#?}"
-    );
-    assert!(!shown.contains(marker) && !shown.contains("29491"));
-    assert_eq!(address.host(), marker);
-}
-
 impl LoginPolicy {
     /// Hosts, or `*.suffix` for every host below a domain. A host is a name or an
     /// address, with no port, and is read as that of a proxy's URL is: `B\u{fc}cher.example`,
@@ -41,9 +41,11 @@ impl LoginPolicy {
     ///
     /// # Errors
     ///
-    /// [`InvalidInput::LoginHost`] if an entry is neither. It could never match, and a
+    /// [`InvalidLoginHost`] if an entry is neither. It could never match, and a
     /// proxy that is not listed can be sent the password as Basic instead.
-    pub fn new<S: AsRef<str>>(hosts: impl IntoIterator<Item = S>) -> Result<Self> {
+    pub fn new<S: AsRef<str>>(
+        hosts: impl IntoIterator<Item = S>,
+    ) -> Result<Self, InvalidLoginHost> {
         let pattern = |entry: S| {
             let entry = entry.as_ref();
             // A wildcard grants access to subdomains only. List the apex separately.
@@ -51,10 +53,10 @@ impl LoginPolicy {
                 Some(suffix) => HostPattern::below(suffix, false),
                 None => HostPattern::exact(entry),
             };
-            pattern.ok_or(Error::Invalid(InvalidInput::LoginHost))
+            pattern.ok_or(InvalidLoginHost)
         };
         Ok(Self {
-            hosts: hosts.into_iter().map(pattern).collect::<Result<_>>()?,
+            hosts: hosts.into_iter().map(pattern).collect::<Result<_, _>>()?,
             plain: false,
         })
     }
@@ -80,6 +82,21 @@ impl LoginPolicy {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn endpoint_debug_is_private() {
+        let marker = "private.example";
+        let p = Proxy::parse("https://private.example:29491").unwrap();
+        let target = crate::target::Target::new("https", marker, 29491).unwrap();
+        let policy = LoginPolicy::new([marker, "*.private.example"]).unwrap();
+        let address = p.address().clone();
+        let route = crate::proxy::Route::Proxy(p);
+        let shown = format!(
+            "{policy:?}{policy:#?}{target:?}{target:#?}{address:?}{address:#?}{route:?}{route:#?}"
+        );
+        assert!(!shown.contains(marker) && !shown.contains("29491"));
+        assert_eq!(address.host(), marker);
+    }
+
     use super::*;
     #[test]
     fn policy_is_closed_by_default() {
@@ -144,10 +161,7 @@ mod tests {
             "p..corp",
         ] {
             let policy = LoginPolicy::new(["p.corp", entry]);
-            assert!(
-                matches!(policy, Err(Error::Invalid(InvalidInput::LoginHost))),
-                "{entry}"
-            );
+            assert!(matches!(policy, Err(InvalidLoginHost)), "{entry}");
         }
     }
 }

@@ -33,10 +33,7 @@ impl Judgement {
         }
     }
 }
-#[cfg(all(
-    feature = "system-trust",
-    any(windows, target_os = "macos", test, feature = "test-support")
-))]
+#[cfg(feature = "system-trust")]
 impl Judgement {
     /// What the system had said about a peer that is refused.
     pub(crate) fn system(self, verdict: crate::model::PkiSystemVerdict) {
@@ -93,10 +90,7 @@ pub(super) struct Trail {
     told: Vec<Event>,
 }
 
-#[cfg(all(
-    feature = "system-trust",
-    any(windows, target_os = "macos", test, feature = "test-support")
-))]
+#[cfg(feature = "system-trust")]
 impl Trail {
     pub(super) fn staple_skipped(
         &mut self,

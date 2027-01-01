@@ -209,6 +209,10 @@ impl WindowGrowth {
     }
 }
 #[derive(Debug)]
+// Local settings have no single activation point. The decoded list budget
+// applies from construction, the decoder table limit changes on SETTINGS
+// acknowledgement, and adaptive receive windows can grow again thereafter.
+// SettingValues describes the peer, not any one of these local states.
 struct Windows {
     stream_window: WindowSize,
     connection_window: WindowSize,

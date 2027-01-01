@@ -1,6 +1,6 @@
 //! Who this end is: a certificate chain and what signs for its leaf.
 
-use super::config::ConfigError;
+pub(crate) mod staples;
 use super::signer::HandshakeSigner;
 use super::{CertChain, ProtocolVersion};
 use crate::signature_registry::{
@@ -10,6 +10,7 @@ use crate::signature_registry::{
 use crate::x509::Certificate;
 #[cfg(test)]
 use crate::x509::Fault;
+pub use staples::StapleError;
 #[cfg(test)]
 use straumr_base::time::UnixSecond;
 use straumr_pki::IdentityIndex;
@@ -45,7 +46,7 @@ pub enum SigningKey {
     /// ECDSA key; the scheme is chosen from the curve at sign time.
     Ecdsa(EcdsaPrivateKey),
     /// Pure ML-DSA in TLS 1.3, with the parameter set of the leaf.
-    MlDsa(straumr_crypto::mldsa::PrivateKey),
+    MlDsa(straumr_crypto::mldsa::MlDsaPrivateKey),
     /// An **external** signing key: no key material is held in-process. When the
     /// handshake needs the `CertificateVerify` signature it suspends; the caller fetches the bytes via
     /// [`Connection::signature_request`](crate::tls::Connection::signature_request),
@@ -366,7 +367,7 @@ impl Identity {
     ///   shows it.
     ///
     /// Whether the policy permits the issuers in the chain is for `build` to say, see
-    /// [`ConfigError::IdentityIssuerNotPermitted`]. A signature by an algorithm that this crate
+    /// [`super::ConfigError::IdentityIssuerNotPermitted`]. A signature by an algorithm that this crate
     /// does not know is no fault.
     ///
     /// TLS 1.2 is disabled if a certificate uses an ML-DSA key or signature,
@@ -426,8 +427,14 @@ impl Identity {
                 straumr_crypto::der::Error::Truncated.into(),
             ));
         }
-        // Each has three bytes of length, and two for its extensions in TLS 1.3.
-        let size = chain.iter().map(|der| der.len().saturating_add(5));
+        // The larger framing applies before a version is chosen. Even a full
+        // leaf extension block must fit in the handshake body's 24 bits.
+        const FORMAT: super::codec::CertificateFormat =
+            super::codec::CertificateFormat::Tls13(super::Role::Server);
+        const _: () = assert!(
+            super::limits::MAX_OWN_CHAIN + FORMAT.list_prefix() + (u16::MAX as usize) < 1 << 24
+        );
+        let size = chain.iter().map(|der| FORMAT.entry_len(der.len()));
         let size = size.fold(0, usize::saturating_add);
         let maximum = super::limits::MAX_OWN_CHAIN;
         if size > maximum {
@@ -550,10 +557,10 @@ impl Identity {
 /// which keeps the other. What [`identity`](Self::identity) gives has neither.
 ///
 /// ```no_run
-/// use straumr_tls::tls::{ConfigError, ServerConfig};
-/// fn renew(server: &ServerConfig, response: Vec<u8>) -> Result<ServerConfig, ConfigError> {
+/// use straumr_tls::tls::ServerConfig;
+/// fn renew(server: &ServerConfig, response: Vec<u8>) -> Result<ServerConfig, Box<dyn std::error::Error>> {
 ///     let own = server.identity().clone().stapled_ocsp_response(response)?;
-///     server.to_builder().identity(own).build()
+///     Ok(server.to_builder().identity(own).build()?)
 /// }
 /// ```
 #[derive(Clone)]
@@ -583,16 +590,16 @@ impl ServerIdentity {
     /// the leaf cert (RFC 6066 §8). The server only emits it when the
     /// client opted in by sending `status_request` in its ClientHello.
     ///
-    /// One that is too large for any version of TLS is [`ConfigError::StatusTooLarge`],
+    /// One that is too large for any version of TLS is [`StapleError::StatusTooLarge`],
     /// whatever it says. A responder error or any other failure of
     /// [`straumr_pki::x509::OcspResponse::from_der`] or [`straumr_pki::x509::OcspResponse::check_extensions`] gives
-    /// [`ConfigError::StapledOcsp`]. The client still checks
+    /// [`StapleError::Ocsp`]. The client still checks
     /// the signature, dates and status for the leaf. TLS 1.3 has less room, which is for the
     /// `build` of the server to say.
-    pub fn stapled_ocsp_response(mut self, der: Vec<u8>) -> Result<Self, ConfigError> {
+    pub fn stapled_ocsp_response(mut self, der: Vec<u8>) -> Result<Self, StapleError> {
         // Size first: it bounds what is parsed.
-        super::config::staples::check_status(&der)?;
-        let der = straumr_pki::local::ocsp_staple(der).map_err(ConfigError::StapledOcsp)?;
+        staples::check_status(&der)?;
+        let der = straumr_pki::local::ocsp_staple(der).map_err(StapleError::Ocsp)?;
         self.ocsp_response = Some(der.into());
         Ok(self)
     }
@@ -607,10 +614,13 @@ impl ServerIdentity {
     /// issuer, its dates, its signature) is not checked. A client that
     /// cannot, and has no other usable CRL of that issuer, refuses the
     /// certificates the issuer signed.
-    pub fn stapled_crl(mut self, der: Vec<u8>) -> Result<Self, ConfigError> {
+    pub fn stapled_crl(mut self, der: Vec<u8>) -> Result<Self, StapleError> {
         // Size first: it bounds what is parsed.
-        super::config::staples::check_staples(None, Some(&der))?;
-        StapledCrl::check_for_server(&der)?;
+        staples::check_staples(None, Some(&der)).map_err(|e| StapleError::ExtensionsTooLarge {
+            size: e.size,
+            maximum: e.maximum,
+        })?;
+        StapledCrl::check_for_server(&der).map_err(StapleError::Crl)?;
         self.crl = Some(der.into());
         Ok(self)
     }
@@ -680,7 +690,7 @@ impl ServerIdentity {
     // Exercise the message length limits independently of the OCSP encoding.
     pub(super) fn with_ocsp_size(mut self, size: usize) -> Self {
         let der = alloc::vec![0; size];
-        super::config::staples::check_status(&der).unwrap();
+        staples::check_status(&der).unwrap();
         self.ocsp_response = Some(der.into());
         self
     }
@@ -734,8 +744,8 @@ mod tests {
     #[test]
     fn an_external_device_cannot_enable_mldsa() {
         use crate::tls::{ServerConfig, ServerPolicy};
-        use straumr_crypto::mldsa::{ParameterSet, PrivateKey};
-        let key = PrivateKey::from_seed(ParameterSet::MlDsa44, &[6; 32]);
+        use straumr_crypto::mldsa::{MlDsaPrivateKey, ParameterSet};
+        let key = MlDsaPrivateKey::from_seed(ParameterSet::MlDsa44, &[6; 32]);
         let leaf = leaf_of(&CertSigner::MlDsa(&key));
         let device = Identity::new(
             vec![leaf],
@@ -756,7 +766,7 @@ mod tests {
             let server = ServerConfig::builder(policy, device.clone());
             assert_eq!(
                 server.build().err(),
-                Some(ConfigError::IdentityNotPermitted(if old {
+                Some(crate::tls::ConfigError::IdentityNotPermitted(if old {
                     crate::tls::IdentityRefusal::Both {
                         tls12: IdentityExclusion::SigningMode,
                         tls13: IdentityExclusion::NoScheme,
@@ -803,6 +813,19 @@ mod tests {
                 })
             );
         }
+        let maximum = crate::tls::limits::MAX_OWN_CHAIN;
+        let room = maximum - leaf.len() - 10;
+        assert!(matches!(
+            of(vec![leaf.clone(), vec![0; room]], &right),
+            Some(IdentityError::Certificate { .. })
+        ));
+        assert_eq!(
+            of(vec![leaf.clone(), vec![0; room + 1]], &right),
+            Some(IdentityError::ChainTooLarge {
+                size: maximum + 1,
+                maximum
+            })
+        );
         assert_eq!(
             of(vec![leaf.clone(), vec![0; 1 << 24]], &right),
             Some(IdentityError::ChainTooLarge {

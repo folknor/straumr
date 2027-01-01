@@ -62,12 +62,20 @@ fn check(primitive: Primitive, (entries, rivals): (&[Kernel], &[Kernel]), work: 
     );
 }
 
+crate::cpu::observed::kernel_suite! {
+    fn the_report_names_the_kernel_that_runs => report;
+    "x86_64" {
+        CURVE25519_IFMA_LADDER: ICELAKE;
+        CURVE25519_IFMA_MUL_BASE: ICELAKE;
+        BIGNUM_IFMA_POW_PUBLIC: IFMA_WITHOUT_VL;
+        BIGNUM_IFMA_LADDER: IFMA_WITHOUT_VL;
+    }
+}
 /// What is told is what runs, for every primitive at every level. That each level gets the
 /// kernel it should have is for the tests of the primitives.
-#[test]
-fn the_report_names_the_kernel_that_runs() {
+fn report() -> crate::cpu::observed::Coverage {
     use crate::bignum::{BoxedMontModulus, BoxedUint, PublicExponent};
-    use crate::cipher::{Aead, AeadAlgorithm, Aes128, AesKey, Nonce96};
+    use crate::cipher::{Aead, AeadAlgorithm, Aes128, AesKey};
     use crate::ec::X25519PrivateKey;
     use crate::hash::{Digest, Sha1, Sha256, Sha384, Sha512, Shake128, batches::fill_each};
     use straumr_base::wipe::Zeroizing;
@@ -94,7 +102,11 @@ fn the_report_names_the_kernel_that_runs() {
             .unwrap();
         move || {
             Aead::new(&key)
-                .seal(Nonce96([2; 12]), b"header", &mut alloc::vec![3; len])
+                .seal_with_nonce(
+                    crate::cipher::SealNonce([2; 12]),
+                    b"header",
+                    &mut alloc::vec![3; len],
+                )
                 .unwrap();
         }
     };
@@ -230,5 +242,11 @@ fn the_report_names_the_kernel_that_runs() {
                 }
             }
         }
-    });
+    })
+}
+
+// Only test entries, invoked directly with their instruction tokens.
+#[cfg(target_arch = "x86_64")]
+impl crate::cpu::observed::Expected {
+    pub(crate) const BIGNUM_IFMA_NORMALIZED: () = ();
 }

@@ -66,8 +66,8 @@ reasons! { BuildError {
     }
 }
 reasons! { ContextError {
-        /// A Tokio client was polled outside a runtime.
-        Runtime => "the client requires a current Tokio runtime",
+        /// A Tokio client could not find its runtime or use its timers.
+        Runtime => "the client requires a current Tokio runtime with timers",
         /// The configured clock requires the executor that the caller would block.
         BlockingClock => "a blocking client needs an independent clock",
         /// See `Client::send_within`.

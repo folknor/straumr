@@ -71,7 +71,7 @@ pub struct ClientOptions {
 impl Options for ClientOptions {
     const STREAM_LIMIT: Option<u32> = None;
     const DEFAULT: Self = Self {
-        max_interim: Limits::new().max_interim(),
+        max_interim: Limits::new().max_interim().0,
     };
 }
 pub type ClientConfig = Config<ClientOptions>;
@@ -658,7 +658,7 @@ fn derived_header_list_limits_round_trip() {
     for limits in [
         Limits::new(),
         Limits::new()
-            .try_with_max_trailer_bytes(crate::tuning::HARD_CAP)
+            .try_with_max_trailer_bytes(crate::ByteCount(crate::tuning::HARD_CAP))
             .unwrap(),
         Limits::ceilings(),
     ] {
@@ -676,7 +676,7 @@ fn derived_header_list_limits_round_trip() {
 #[cfg(test)]
 #[test]
 fn server_message_limits_preserve_the_client_interim_cap() {
-    let limits = Limits::new().with_max_interim(7);
+    let limits = Limits::new().with_max_interim(crate::InterimCount(7));
     let config = ClientConfig::new().max_interim(1).message_limits(limits);
     assert_eq!(config.get_max_interim(), 1);
     assert_eq!(config.get_message_limits(), limits);
@@ -695,7 +695,7 @@ fn documented_config_defaults() {
     assert_eq!(config.get_max_header_list_size(), 39_424);
     assert_eq!(
         ClientConfig::new().get_max_interim(),
-        crate::Limits::new().max_interim()
+        crate::Limits::new().max_interim().0
     );
     assert_eq!(config.get_max_header_block(), 64 * 1024);
     assert_eq!(config.get_max_continuations(), 36);

@@ -8,7 +8,7 @@ use crate::x509::{
 use crate::{CertificatePolicy, CertificateReason, RootCertStore, StoreError};
 use straumr_base::time::UnixSecond;
 use straumr_crypto::keys::AnyPublicKey;
-use straumr_crypto::mldsa::{ParameterSet, PrivateKey};
+use straumr_crypto::mldsa::{MlDsaPrivateKey, ParameterSet};
 
 fn validity() -> Validity {
     Validity::new(
@@ -22,7 +22,7 @@ fn validity() -> Validity {
 fn a_signature_bit_cannot_excuse_a_forbidden_bit() {
     use KeyUsageBit::*;
     use KeyUsageBits as Ku;
-    let key = PrivateKey::from_seed(ParameterSet::MlDsa44, &[4; 32]);
+    let key = MlDsaPrivateKey::from_seed(ParameterSet::MlDsa44, &[4; 32]);
     let issuer = CertSigner::MlDsa(&key);
     let name = DistinguishedName::common_name("issuer");
     let extensions = |usage| {
@@ -95,7 +95,7 @@ fn a_signature_bit_cannot_excuse_a_forbidden_bit() {
 fn an_unreadable_key_usage_is_a_fault_of_mldsa_issuers_only() {
     use crate::local::{LocalChain, LocalError as IdentityError};
     let ec = crate::test_util::p384_key(b"usage");
-    let ml = PrivateKey::from_seed(ParameterSet::MlDsa44, &[5; 32]);
+    let ml = MlDsaPrivateKey::from_seed(ParameterSet::MlDsa44, &[5; 32]);
     let leaf_key = crate::test_util::p384_key(b"usage leaf");
     let ca = DistinguishedName::common_name("authority");
     let ee = DistinguishedName::common_name("host.test");

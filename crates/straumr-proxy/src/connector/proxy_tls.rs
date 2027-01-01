@@ -14,23 +14,13 @@ pub(super) enum Stage {
     Opening,
     Established,
 }
-fn fault(e: &io::Error) -> crate::error::ProxyTlsFault {
-    use crate::error::ProxyTlsFault::*;
-    use straumr_tls::StreamFailure;
-    match StreamFailure::of(e) {
-        failure if failure.transport_loss() => Transport,
-        StreamFailure::Tls(tls) if tls.certificate().is_some() => Certificate,
-        _ => Handshake,
-    }
-}
-
 pub(super) fn failure(source: io::Error, stage: Stage) -> crate::error::RouteError {
-    let fault = fault(&source);
+    use straumr_dial::TlsFault;
     // After opening, an end of the transport interrupts the proxy protocol.
-    if matches!(stage, Stage::Established) && fault == crate::error::ProxyTlsFault::Transport {
+    if matches!(stage, Stage::Established) && TlsFault::of(&source) == TlsFault::Transport {
         crate::error::HandshakeError::Io(source).into()
     } else {
-        crate::error::RouteError::ProxyTls { source, fault }
+        crate::error::RouteError::ProxyTls(source)
     }
 }
 
@@ -132,8 +122,8 @@ mod tests {
     /// A bare connection reset is insufficient evidence.
     #[test]
     fn transport_faults_need_evidence() {
-        use crate::ProxyTlsFault::*;
         use io::ErrorKind::*;
+        use straumr_dial::TlsFault::{self, *};
         let truncated = io::Error::new(UnexpectedEof, straumr_tls::tls::Error::Truncated);
         let bad = io::Error::new(
             InvalidData,
@@ -147,7 +137,7 @@ mod tests {
             (io::Error::other("failed to spawn a thread"), Handshake),
             (bad, Handshake),
         ] {
-            assert_eq!(fault(&error), expected, "{error:?}");
+            assert_eq!(TlsFault::of(&error), expected, "{error:?}");
         }
     }
 
@@ -182,17 +172,17 @@ mod tests {
             let policy = TlsPolicy::with_trust(
                 straumr_tls::tls::Trust::dangerously_accept_invalid_certificates(),
             );
-            let session = policy.client("proxy.example", &[]).await.unwrap();
+            let session = policy
+                .client(policy.target("proxy.example", &[]).unwrap())
+                .await
+                .unwrap();
             session.open(Late(kind)).await.unwrap_err()
         })
     }
     #[test]
     fn a_write_that_times_out_in_the_handshake_is_the_transports() {
         let source = opening_error(io::ErrorKind::TimedOut);
-        let error = Error::ProxyTls {
-            fault: fault(&source),
-            source,
-        };
+        let error = Error::ProxyTls(source);
         let standing = at(Reach::Dialing, WaitPhase::Network);
         assert_eq!(standing.evidence(&error), Evidence::Failed);
         assert!(standing.leaves_next(&error));

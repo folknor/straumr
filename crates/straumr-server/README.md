@@ -84,16 +84,22 @@ fn main() -> std::io::Result<()> {
 ```
 
 `Config` groups transport settings (`transport`), HTTP policy
-(`exchange`), listener limits (`admission`), and body collection limits
-(`collection_limit` and `body_timeout`). With `serve_with_context` a handler can
+(`exchange`), listener limits (`admission`), host retries (`retries`), and body collection limits
+(`collection_limit` and `body_timeout`). With `serve_with_context(monitoring, handler)` a handler can
 give its work to other threads and wait for the answer, with `reply_channel` and
-`Context::wait`. If you enable `cancel_on_disconnect`, for one exchange per
-connection, that wait also ends when the client leaves.
+`Context::wait`. Pass `Monitoring::Off` or, with `exchange.keep_alive` off,
+`Monitoring::Disconnect(Disconnect::default())` to end that wait when the client
+leaves. Check the choice before binding with `Config::validate_context(monitoring)`.
 Listeners share `Admission` (256 active
 connections and 16 queued by default). Call `shutdown_handle()` before serving
 to stop a blocking listener from another thread. Throughout this crate, a
 timeout of `Timeout::Off` disables that limit. To drive a connection of your
 own, use `blocking::serve_connection` or `web::serve_connection`.
+
+When wrapping a `blocking::Stream`, forward the operation's `Bounds` intact.
+Use `capped` for a shorter wait that keeps the driver's clock and deadline.
+Forward `has_left` and `write_policy` too. A `WritePolicy::Paced` stream needs
+`write_paced` so the transport counts bytes on the wire once per write.
 
 ## Web application on threads
 
@@ -424,6 +430,9 @@ with a stapled response too. To renew a staple, or the CRLs and roots for client
 certificates, take an `acceptor.snapshot()` first and hand the changed
 configuration to `acceptor.replace`, which refuses it if somebody else has
 changed the acceptor meanwhile. Without such a replacement,
+Construction and replacement report `AcceptorError` for invalid settings, TLS
+configuration errors and manual signing errors.
+
 `Acceptor::private` restricts connections to TLS 1.3 with `SecP384r1MLKEM1024`
 and P-384 certificates (matching `straumr_tls::tls::ClientPolicy::private()`, and
 public clients can connect after a retry),
@@ -488,8 +497,8 @@ stream is reset and the client gets no trailers. A reply that is known to have
 no body ends with its headers and drops its trailers. If a call fails before its
 first message, answer without a body and put `grpc-status` among the headers.
 
-On success, the blocking and Tokio servers return a `DrainReport`. Its `reason` tells
-why the drain ended. Its `survivors` counts the connections still present
+On success, the blocking and Tokio servers return a `DrainReport`. Its `reason()` tells
+why the drain ended. Its `survivors()` counts the connections still present
 at that instant, before the runtime can cancel lingering work.
 
 A server whose last listener has failed drains its connections too, and then returns that error.
@@ -502,9 +511,9 @@ use straumr_server::{WithCauses, web::blocking::{ServeFailure, Server}};
 
 # fn run(server: Server) {
 match server.serve() {
-    Ok(drain) => println!("{:?}, {} left", drain.reason, drain.survivors),
+    Ok(drain) => println!("{:?}, {} left", drain.reason(), drain.survivors()),
     Err(error) => match ServeFailure::of(&error) {
-        Some(failure) => eprintln!("{}, {} left", WithCauses(&failure.error), failure.drain.survivors),
+        Some(failure) => eprintln!("{}, {} left", WithCauses(&failure.error), failure.drain.survivors()),
         None => eprintln!("{}", WithCauses(&error)),
     },
 }

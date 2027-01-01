@@ -1,7 +1,7 @@
 //! A poll may run out of one kind of work and still owe another.
 //! Only handshake counters cross a future boundary.
 use super::{AtomicUsize, Ordering, PhantomData};
-use crate::tls::limits::scheduling;
+use crate::stream::limits as scheduling;
 
 pub(in crate::stream) trait Work {
     fn limit() -> usize;

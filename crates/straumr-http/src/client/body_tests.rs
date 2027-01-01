@@ -15,12 +15,12 @@ fn the_limits_of_a_response_head_hold_for_all_that_goes_by_them() {
             .response_fields(crate::ResponseFields(fields))
             .unwrap();
         let h1 = Settings::new(config).unwrap().limits.http1();
-        assert_eq!(h1.max_header_bytes(), bytes);
-        assert_eq!(h1.max_trailer_bytes(), bytes);
-        assert_eq!(h1.max_chunk_extension_bytes(), bytes);
-        assert_eq!(h1.max_interim_bytes(), bytes);
-        assert_eq!(h1.max_headers(), fields);
-        assert_eq!(h1.max_trailer_fields(), fields);
+        assert_eq!(h1.max_header_bytes().0, bytes);
+        assert_eq!(h1.max_trailer_bytes().0, bytes);
+        assert_eq!(h1.max_chunk_extension_bytes().0, bytes);
+        assert_eq!(h1.max_interim_bytes().0, bytes);
+        assert_eq!(h1.max_headers().0, fields);
+        assert_eq!(h1.max_trailer_fields().0, fields);
     }
 }
 
@@ -32,7 +32,10 @@ fn a_reported_failure_keeps_its_progress() {
         ClientPurpose::Application,
     )));
     let url = Url::parse("http://a.test/").unwrap();
-    let cutoff = Cutoff::after(Driver::Blocking.clock(), straumr_base::time::Timeout::Off);
+    let cutoff = Cutoff::after(
+        Driver::Blocking.try_clock().unwrap(),
+        straumr_base::time::Timeout::Off,
+    );
     let limit = crate::BufferedBytes(1);
     let mut response = Response {
         coding: BodyCoding::Identity,

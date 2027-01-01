@@ -52,9 +52,6 @@ pub(crate) trait Side: Sized {
     type Records: RecordLayer;
     /// Where the handshake is, with what it needs from there on.
     type State;
-    /// A client's connection can go back into a pool.
-    #[cfg(feature = "ureq")]
-    const ROLE: crate::tls::Role;
 
     fn peer_alert(_state: &Self::State, alert: AlertDescription) -> Error {
         Error::AlertReceived(alert)

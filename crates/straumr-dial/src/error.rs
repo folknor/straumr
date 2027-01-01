@@ -13,6 +13,8 @@ use crate::{
 /// What failed on this host, whatever the peer and the network did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LocalKind {
+    /// No worker was free for TLS or the driver could not get its result.
+    TlsWorker(straumr_tls::TlsWorkerFault),
     /// The system gave no random numbers.
     Random,
     /// A socket or a name lookup, as the [`DialError`] has it that is the source, or that of the
@@ -108,6 +110,7 @@ impl fmt::Display for ErrorKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Invalid => "the route or connection settings cannot be used",
+            Self::Local(LocalKind::TlsWorker(why)) => return why.fmt(f),
             Self::Local(LocalKind::Random) => "the system gave no random numbers",
             Self::Local(LocalKind::Socket) => "this host could not set up a connection",
             Self::Local(LocalKind::LoginProvider) => "what makes the logins for the proxy failed",
@@ -145,6 +148,38 @@ fn tls_event(peer: TlsPeer, cause: TlsCause) -> ConnectFailure {
         TlsPeer::PacServer => ConnectFailure::PacTls(cause),
     }
 }
+/// What failed on a TLS stream, before naming the peer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TlsFault {
+    /// The socket failed or the stream ended without an authenticated close.
+    Transport,
+    /// The certificate of the peer was refused.
+    Certificate,
+    /// This host could not supply a worker or its result.
+    Worker(straumr_tls::TlsWorkerFault),
+    /// Any other handshake or record failure, including an unmarked error.
+    Handshake,
+}
+
+impl TlsFault {
+    /// Pass only errors from the stream itself. A bare I/O kind says nothing
+    /// about the transport under TLS.
+    pub fn of(error: &io::Error) -> Self {
+        Self::classify(&straumr_tls::StreamFailure::of(error))
+    }
+
+    fn classify(failure: &straumr_tls::StreamFailure<'_>) -> Self {
+        if failure.transport_loss() {
+            return Self::Transport;
+        }
+        match failure.tls() {
+            Some(e) if e.certificate().is_some() => Self::Certificate,
+            Some(e) => straumr_tls::TlsWorkerFault::of(e).map_or(Self::Handshake, Self::Worker),
+            None => Self::Handshake,
+        }
+    }
+}
+
 /// The classification of a failure reported by a particular TLS stream.
 pub struct TlsFailure {
     kind: ErrorKind,
@@ -154,17 +189,17 @@ pub struct TlsFailure {
 impl TlsFailure {
     /// Capture both classification and diagnostic before wrapping the stream error.
     pub fn new(peer: TlsPeer, error: &io::Error) -> Self {
-        let tls = straumr_tls::StreamFailure::of(error).tls();
-        let certificate = tls.is_some_and(|e| e.certificate().is_some());
-        let kind = match (peer, certificate) {
-            (TlsPeer::Origin, true) => ErrorKind::OriginCertificate,
-            (TlsPeer::Origin, false) => ErrorKind::OriginTls,
-            (TlsPeer::Proxy, true) => ErrorKind::ProxyCertificate,
-            (TlsPeer::Proxy, false) => ErrorKind::ProxyTls,
+        let failure = straumr_tls::StreamFailure::of(error);
+        let kind = match (peer, TlsFault::classify(&failure)) {
+            (_, TlsFault::Worker(why)) => ErrorKind::Local(LocalKind::TlsWorker(why)),
+            (TlsPeer::Origin, TlsFault::Certificate) => ErrorKind::OriginCertificate,
+            (TlsPeer::Proxy, TlsFault::Certificate) => ErrorKind::ProxyCertificate,
+            (TlsPeer::Origin, TlsFault::Transport | TlsFault::Handshake) => ErrorKind::OriginTls,
+            (TlsPeer::Proxy, TlsFault::Transport | TlsFault::Handshake) => ErrorKind::ProxyTls,
             // To find a proxy is a part of using one.
             (TlsPeer::PacServer, _) => ErrorKind::Proxy,
         };
-        let detail = match tls {
+        let detail = match failure.tls() {
             Some(error) => Known::Tls(peer, error.clone()),
             None => Known::Told(tls_event(peer, straumr_tls::failure_cause(error))),
         };
@@ -584,7 +619,7 @@ mod tests {
     #[test]
     fn socket_setup_shows_an_error_of_the_crates_above() {
         let cause = io::Error::other(crate::InvalidOrigin::Credentials);
-        let error = straumr_host::socket::Stage::Nonblocking
+        let error = straumr_host::failure::SocketOperation::Nonblocking
             .check::<()>(Err(cause))
             .unwrap_err();
         let text = format!("{:?}", Shown::new(&error));

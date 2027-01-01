@@ -81,51 +81,6 @@ impl Submission<'_> {
     }
 }
 
-fn prepare(request: &Request, facts: RequestFacts) -> Result<(RequestPlan, Encoder), UsageError> {
-    let form = request.form.ok_or(UsageError::InvalidTarget)?;
-    let context = ResponseContext::new(request.method().into(), form == TargetForm::Absolute);
-    let complete = request.body.bytes().is_some();
-    if !facts.has_host {
-        return Err(UsageError::MissingHost);
-    }
-    if facts.expect == Continue::Wait && complete {
-        return Err(UsageError::InvalidState(
-            crate::InvalidState::ExpectNeedsStream,
-        ));
-    }
-    let method = context.method;
-    use crate::message::Announced;
-    let encoder = match request
-        .body
-        .outgoing()
-        .announce_request(method, facts.expect != Continue::Absent)?
-    {
-        Announced::Nothing => Encoder::Discard,
-        Announced::Length(n) => Encoder::Length(BodyLength::new(n)),
-        Announced::Unmeasured => Encoder::Chunked,
-    };
-    let upload = if complete {
-        ReqWrite::Sent
-    } else {
-        ReqWrite::Streaming(
-            BodyToken::issue(),
-            encoder,
-            ContinueState::new(facts.expect == Continue::Wait),
-        )
-    };
-    let plan = RequestPlan {
-        context,
-        persistence: if request.close {
-            Persistence::CloseAfter(CloseReason::Connection)
-        } else {
-            Persistence::KeepAlive
-        },
-        offer: UpgradeOffer::from_request(request),
-        upload,
-    };
-    Ok((plan, encoder))
-}
-
 impl ClientConn {
     pub(super) fn write_request(
         &self,
@@ -135,7 +90,24 @@ impl ClientConn {
         let facts = input.check()?;
         self.admit()?;
         let request = input.request;
-        let (plan, encoder) = prepare(request, facts)?;
+        let form = request.form.ok_or(UsageError::InvalidTarget)?;
+        let context = ResponseContext::new(request.method().into(), form == TargetForm::Absolute);
+        let buffered = request.body.bytes();
+        if !facts.has_host {
+            return Err(UsageError::MissingHost);
+        }
+        if facts.expect == Continue::Wait && buffered.is_some() {
+            return Err(UsageError::InvalidState(
+                crate::InvalidState::ExpectNeedsStream,
+            ));
+        }
+        let method = context.method;
+        let announced = request
+            .body
+            .outgoing()
+            .announce_request(method, facts.expect != Continue::Absent)?;
+        let framing =
+            crate::h1::encoder::StreamFraming::resolve(announced, crate::h1::Version::Http11);
         let draft = Draft {
             method: request.method().as_str(),
             target: request.target(),
@@ -143,15 +115,12 @@ impl ClientConn {
             lines: request.fields(),
             offers: request.offers.iter().map(|(at, offer)| (*at, offer.text())),
             fields: input.fields,
-            encoder,
+            framing,
             close: request.close,
             generated: input.generated,
         };
         // A buffered request is measured from the very slice that is written.
-        let body = match &request.body {
-            OutBody::Full(body) => &body[..],
-            OutBody::Unbuffered(_) => &[],
-        };
+        let body = buffered.unwrap_or_default();
         // Even an output with exactly enough space can accept the message
         // without growing while a borrowed credential is in its storage.
         let total = draft
@@ -162,6 +131,26 @@ impl ClientConn {
         out.reserve(total);
         draft.write(out);
         out.put(body);
-        Ok(plan)
+        let upload = if buffered.is_some() {
+            ReqWrite::Sent
+        } else {
+            ReqWrite::Streaming(
+                BodyToken::issue(),
+                framing
+                    .expect("a streaming request declares framing")
+                    .start(),
+                ContinueState::new(facts.expect == Continue::Wait),
+            )
+        };
+        Ok(RequestPlan {
+            context,
+            persistence: if request.close {
+                Persistence::CloseAfter(CloseReason::Connection)
+            } else {
+                Persistence::KeepAlive
+            },
+            offer: UpgradeOffer::from_request(request),
+            upload,
+        })
     }
 }

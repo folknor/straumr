@@ -44,6 +44,7 @@ fn map_error(error: ConnectError, end: Option<Deadline>) -> ConnectionError {
     };
     let kind = match error.error() {
         Failure::EmptyPlan => Reason::Invariant,
+        Failure::Clock(_) => Reason::InvalidSettings,
         Failure::LookupTimeout(limit)
         | Failure::BeforeNextRoute(limit)
         | Failure::OriginSetupTimeout(limit)
@@ -73,7 +74,7 @@ fn map_error(error: ConnectError, end: Option<Deadline>) -> ConnectionError {
             RouteError::BlockingStream => Reason::InvalidSettings,
             RouteError::Dial { source, .. } => Reason::dial(source.error(), ConnectLimit::Share),
             RouteError::ProxyTlsSetup(e) => Reason::Setup(Arc::clone(e)),
-            RouteError::ProxyTls { source, .. } => {
+            RouteError::ProxyTls(source) => {
                 Reason::Tls(straumr_dial::TlsFailure::new(TlsPeer::Proxy, source))
             }
             RouteError::Timeout { limit, waiting, .. } => timeout(*limit, *waiting),
@@ -117,6 +118,40 @@ mod tests {
             route: crate::RouteTaken::Direct,
             error: error.into(),
         }))
+    }
+
+    #[test]
+    fn a_tls_worker_failure_keeps_its_owner_and_cause_through_the_connector() {
+        use std::io::ErrorKind::{Other, QuotaExceeded};
+        use straumr_tls::{
+            TlsWorkerFault::{Capacity, Failure as Failed},
+            model::TlsWorkerFailure as Worker,
+            tls::Error as Tls,
+        };
+        for (worker, why, io) in [
+            (Worker::Lost, Failed, Other),
+            (Worker::SignerWaits, Capacity, QuotaExceeded),
+        ] {
+            let cause = Tls::Worker(worker);
+            for (peer, error) in [
+                (
+                    TlsPeer::Proxy,
+                    failed(RouteError::ProxyTls(cause.clone().into_io())),
+                ),
+                (
+                    TlsPeer::Origin,
+                    ConnectError::before(Failure::OriginTls {
+                        route: crate::RouteTaken::Direct,
+                        source: cause.clone().into_io(),
+                    }),
+                ),
+            ] {
+                assert_eq!(error.error().io_kind(), io);
+                let failure = unstaged_error(error);
+                assert_eq!(failure.kind(), ErrorKind::Local(LocalKind::TlsWorker(why)));
+                assert_eq!(failure.tls(), Some((peer, &cause)));
+            }
+        }
     }
 
     #[test]
@@ -382,8 +417,8 @@ mod tests {
             assert_eq!(error.stage(), stage);
         }
         for reply in [
-            SocksReply::V4(crate::Socks4Reply::decode(91).unwrap_err()),
-            SocksReply::V5(crate::Socks5Reply::decode(5).unwrap_err()),
+            SocksReply::V4(crate::Socks4Reply::REJECTED),
+            SocksReply::V5(crate::Socks5Reply::CONNECTION_REFUSED),
         ] {
             let error = failed(Error::Socks(reply));
             let error = connector_error(error, Deadline::Never);

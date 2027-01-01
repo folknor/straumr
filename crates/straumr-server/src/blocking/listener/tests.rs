@@ -16,9 +16,15 @@ fn a_listener_changes_mode_only_when_ready() {
 
 #[test]
 fn wait_resource_pressure_and_listener_context() {
-    assert!(retryable_wait(&io::ErrorKind::OutOfMemory.into()));
-    assert!(retryable_wait(&io::ErrorKind::WouldBlock.into()));
-    assert!(!retryable_wait(&io::ErrorKind::InvalidInput.into()));
+    assert!(straumr_host::failure::poll_shortage(
+        &io::ErrorKind::OutOfMemory.into()
+    ));
+    assert!(straumr_host::failure::poll_shortage(
+        &io::ErrorKind::WouldBlock.into()
+    ));
+    assert!(!straumr_host::failure::poll_shortage(
+        &io::ErrorKind::InvalidInput.into()
+    ));
     let system = || io::Error::from_raw_os_error(13);
     let error = ListenerError::wrap(
         crate::ListenerId(3),
@@ -110,7 +116,7 @@ fn everybody_hears_the_first_reason() {
     };
     assert_eq!(stop.check(aborted), Err(Cancelled::Forced));
     assert_eq!(
-        stop.drained(&term(&stop)).reason,
+        stop.drained(&term(&stop)).reason(),
         crate::DrainReason::Forced
     );
 
@@ -148,7 +154,7 @@ fn a_listener_that_sleeps_hears_that_the_drain_time_has_ended() {
             false
         });
         let over = listener.drained(&term(&listener));
-        tx.send(Some(over.survivors)).unwrap();
+        tx.send(Some(over.survivors())).unwrap();
     });
     assert_eq!(told.recv_timeout(patience()), Ok(None));
     let late = Reading::system() + Duration::from_secs(3600);
@@ -166,7 +172,7 @@ fn a_worker_that_left_after_expiry_is_not_counted() {
     assert_eq!(stop.check(|| late), Err(Cancelled::DrainExpired));
     assert_eq!(stop.left(), 1);
     drop(seat);
-    assert_eq!(stop.drained(&term(&stop)).survivors, 0);
+    assert_eq!(stop.drained(&term(&stop)).survivors(), 0);
 }
 
 #[test]
@@ -179,10 +185,7 @@ fn nobody_is_cut_off_after_a_clean_drain() {
     stop.abort();
     assert_eq!(
         term.finish(Ok(()), over).unwrap(),
-        crate::DrainReport {
-            reason: crate::DrainReason::Clean,
-            survivors: 0
-        }
+        crate::DrainReport::Clean
     );
     let told: Vec<_> = events.try_iter().collect();
     assert!(
@@ -190,7 +193,9 @@ fn nobody_is_cut_off_after_a_clean_drain() {
             told[..],
             [
                 ListenerEvent::Listening { .. },
-                ListenerEvent::Stopping { forced: false },
+                ListenerEvent::Stopping {
+                    kind: crate::StopKind::Graceful
+                },
                 ListenerEvent::Drained { .. }
             ]
         ),
@@ -271,16 +276,16 @@ fn told(events: &mpsc::Receiver<ListenerEvent>, report: crate::DrainReport, forc
     } else {
         crate::DrainReason::Clean
     };
-    assert_eq!((report.reason, report.survivors), (reason, 0));
+    assert_eq!((report.reason(), report.survivors()), (reason, 0));
     let told: Vec<_> = events.try_iter().collect();
     assert!(
         matches!(
             told[..],
             [
                 ListenerEvent::Listening { .. },
-                ListenerEvent::Stopping { forced: f },
-                ListenerEvent::Drained { survivors: 0, reason: r }
-            ] if f == forced && r == reason
+                ListenerEvent::Stopping { kind: f },
+                ListenerEvent::Drained { report: r }
+            ] if (f == crate::StopKind::Forced) == forced && r == report
         ),
         "{told:?}"
     );
@@ -435,23 +440,31 @@ fn graceful_wake_follows_head_idle_resume_and_claim() {
             assert!(seat.begin_head());
         }
         stop.shutdown();
-        assert_eq!(seat.reading(Entry::direct), (step != 3, step != 3));
-        assert_eq!(seat.update(|entry| entry.shut), step != 3);
+        assert_eq!(
+            seat.reading(Entry::direct),
+            if step != 3 {
+                crate::admission::HeadRead::CalledBack
+            } else {
+                crate::admission::HeadRead::NotInterruptible
+            }
+        );
+        assert_eq!(seat.update(|entry| entry.shut) == Shut::Both, step != 3);
         stop.abort();
-        assert!(seat.update(|entry| entry.shut));
+        assert_eq!(seat.update(|entry| entry.shut), Shut::Both);
         seat.close(|_| ());
-        assert_eq!(seat.reading(Entry::direct), (false, false));
+        assert_eq!(
+            seat.reading(Entry::direct),
+            crate::admission::HeadRead::NotInterruptible
+        );
     }
 }
 
 #[test]
 fn every_exit_before_listening_wakes_the_stop_waiter() {
+    type Completion = fn(Result<Vec<u8>, BodyError>, &Context<'_>) -> Result<Response, Cancelled>;
     for exit in ["server", "validation", "listen", "bell", "ready"] {
-        let mut config = Config {
-            cancel_on_disconnect: true,
-            ..Config::default()
-        };
-        config.exchange.keep_alive = false;
+        let mut config = Config::default();
+        config.exchange.keep_alive = true;
         let (tx, rx) = std::sync::mpsc::sync_channel(4);
         let server = Server::bind("127.0.0.1:0", config).unwrap().with_events(tx);
         let handle = server.shutdown_handle();
@@ -468,10 +481,13 @@ fn every_exit_before_listening_wakes_the_stop_waiter() {
                     }
                 }
                 let waiting = Waiting(handle.token());
-                let result = server.serve(move |_| -> Decision {
-                    let _held = &waiting;
-                    panic!("invalid configuration")
-                });
+                let result = server.serve_with_context(
+                    Monitoring::Disconnect(Disconnect::default()),
+                    move |_, _| -> Decision<Completion> {
+                        let _held = &waiting;
+                        panic!("invalid configuration")
+                    },
+                );
                 assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
             }
             "listen" => drop(server.into_listener()),

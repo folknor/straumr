@@ -116,10 +116,8 @@ impl OriginHost {
     pub fn routing_origin(&self) -> RouteOrigin<'_> {
         RouteOrigin(self)
     }
-    pub fn route_path(&self) -> RoutePath {
-        let mut url = self.url().clone();
-        url.set_query(None);
-        RoutePath(url)
+    pub fn route_path(&self) -> RoutePath<'_> {
+        RoutePath(self)
     }
 
     /// `http` or `https`, as [`Self::from_url`] admits no other.
@@ -211,7 +209,17 @@ impl WeakRouteId {
 /// Only the scheme, host and port can determine whether routing applies.
 #[derive(Clone, Copy)]
 pub struct RouteOrigin<'a>(&'a OriginHost);
-impl RouteOrigin<'_> {
+impl<'a> RouteOrigin<'a> {
+    pub fn scheme(self) -> Scheme {
+        self.0.scheme()
+    }
+    /// Includes brackets for IPv6.
+    pub fn host_str(self) -> &'a str {
+        self.0.host_str()
+    }
+    pub fn port(self) -> u16 {
+        self.0.port()
+    }
     pub fn url(self) -> Url {
         let mut url = self.0.url().clone();
         url.set_query(None);
@@ -221,16 +229,25 @@ impl RouteOrigin<'_> {
 }
 
 /// The exact lookup view retained by the pool, without a query or fragment.
-pub struct RoutePath(Url);
-impl RoutePath {
-    pub fn url(&self) -> &Url {
-        &self.0
+#[derive(Clone, Copy)]
+pub struct RoutePath<'a>(&'a OriginHost);
+impl<'a> RoutePath<'a> {
+    pub fn origin(self) -> RouteOrigin<'a> {
+        self.0.routing_origin()
+    }
+    pub fn path(self) -> &'a str {
+        self.0.url().path()
+    }
+    pub fn url(self) -> Url {
+        let mut url = self.0.url().clone();
+        url.set_query(None);
+        url
     }
 }
 
 /// Resolve an uncached path to a dial bound to its route identity.
 pub trait Router: Send + Sync {
-    fn route<'a>(&'a self, path: &'a RoutePath, deadline: &'a Cutoff) -> Routing<'a>;
+    fn route<'a>(&'a self, path: RoutePath<'a>, deadline: &'a Cutoff) -> Routing<'a>;
 }
 
 /// Counts the times at which the network became another one, or all that a [`Router`] has answered
@@ -384,6 +401,100 @@ impl Routed {
 #[cfg(test)]
 mod target_tests {
     use super::*;
+    #[test]
+    fn origin_parts_keep_the_authority_separate_from_the_target() {
+        use straumr_http_core::{Scheme, grammar::WebAuthority};
+        let of = |authority, target| {
+            let authority = WebAuthority::parse(authority).unwrap();
+            OriginHost::from_parts(Scheme::Https, authority, target)
+        };
+        for (authority, target) in [
+            ("host", "*"),
+            ("host", "/#fragment"),
+            ("host", "/%xy"),
+            ("xn--a", "/"),
+        ] {
+            assert!(of(authority, target).is_err());
+        }
+        let origin = of("A.test:8443", "//b.test/?q").unwrap();
+        assert_eq!(origin.url().as_str(), "https://a.test:8443//b.test/?q");
+    }
+
+    #[test]
+    fn route_inputs_are_exactly_the_remembered_scope() {
+        let host = |url: &str| OriginHost::from_url(Url::parse(url).unwrap());
+        assert!(matches!(
+            host("https://u:p@example.test/"),
+            Err(InvalidOrigin::Credentials)
+        ));
+        let a = host("https://example.test/a?one#fragment").unwrap();
+        let b = host("https://example.test/a?two").unwrap();
+        let c = host("https://example.test/b").unwrap();
+        assert_eq!(a.url().as_str(), "https://example.test/a?one");
+        assert_eq!(a.route_path().url(), b.route_path().url());
+        assert_ne!(a.route_path().url(), c.route_path().url());
+        assert_eq!(a.routing_origin().url(), c.routing_origin().url());
+    }
+
+    #[test]
+    fn origin_ports_agree_across_url_and_authority_parsing() {
+        use straumr_http_core::{Scheme, grammar::WebAuthority};
+        for (scheme, default) in [(Scheme::Http, 80), (Scheme::Https, 443)] {
+            for host in ["example.test", "[::1]"] {
+                let zero = format!("{host}:0");
+                assert_eq!(WebAuthority::parse(&zero), None);
+                let url = Url::parse(&format!("{}://{zero}/", scheme.as_str())).unwrap();
+                assert!(OriginHost::from_url(url).is_err());
+                for port in [None, Some(default), Some(4444)] {
+                    let authority = port.map_or_else(|| host.to_owned(), |p| format!("{host}:{p}"));
+                    let url = Url::parse(&format!("{}://{authority}/", scheme.as_str())).unwrap();
+                    assert_eq!(url.port_or_known_default(), Some(port.unwrap_or(default)));
+                    for origin in [
+                        OriginHost::from_parts(
+                            scheme,
+                            WebAuthority::parse(&authority).unwrap(),
+                            "/",
+                        ),
+                        OriginHost::from_url(url),
+                    ] {
+                        let origin = origin.unwrap();
+                        assert_eq!(origin.port(), port.unwrap_or(default));
+                        assert_eq!(
+                            origin.authority().as_str(),
+                            if port == Some(4444) { &authority } else { host }
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn origin_views_keep_wire_and_dial_identity() {
+        for url in [
+            "ftp://example.test:80/",
+            "ws://example.test/",
+            "wss://example.test/",
+        ] {
+            assert!(OriginHost::from_url(Url::parse(url).unwrap()).is_err());
+        }
+        assert!(OriginHost::from_url(Url::parse("https://example.test../").unwrap()).is_err());
+        for (url, authority, dial, tls) in [
+            (
+                "https://A.Example.:8443/",
+                "a.example.:8443",
+                "a.example.",
+                "a.example",
+            ),
+            ("https://[::1]:444/", "[::1]:444", "::1", "::1"),
+            ("http://127.1/", "127.0.0.1", "127.0.0.1", "127.0.0.1"),
+        ] {
+            let host = OriginHost::from_url(Url::parse(url).unwrap()).unwrap();
+            assert_eq!(host.authority().as_str(), authority);
+            assert_eq!(host.dial_host(), dial);
+            assert_eq!(host.tls_name(), tls);
+        }
+    }
 
     #[test]
     fn an_epoch_covers_its_own_and_earlier_ones_of_the_same_changes() {
@@ -402,7 +513,7 @@ mod target_tests {
     fn a_source_has_a_router_around_another_one_alone() {
         struct Nowhere(u8);
         impl Router for Nowhere {
-            fn route<'a>(&'a self, _: &'a RoutePath, _: &'a Cutoff) -> Routing<'a> {
+            fn route<'a>(&'a self, _: RoutePath<'a>, _: &'a Cutoff) -> Routing<'a> {
                 unreachable!("nobody asks")
             }
         }

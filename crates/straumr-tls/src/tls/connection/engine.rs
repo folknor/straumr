@@ -143,9 +143,8 @@ pub(super) trait Observed: Send {
 /// application either.
 pub(super) trait SessionEngine: Observed {
     fn send(&mut self, app: &[u8]) -> Result<(), Error>;
-    /// Only a client past version selection can go back into a client pool.
-    #[cfg(feature = "ureq")]
-    fn client_input_drained(&self) -> bool {
+    /// An opening handshake is never ready for reuse.
+    fn input_drained(&self) -> bool {
         false
     }
     /// Queues close_notify; nothing more is sent afterwards.
@@ -235,9 +234,8 @@ where
     fn send(&mut self, app: &[u8]) -> Result<(), Error> {
         self.send_application_data(app)
     }
-    #[cfg(feature = "ureq")]
-    fn client_input_drained(&self) -> bool {
-        S::ROLE == crate::tls::Role::Client && self.records().io().input_drained()
+    fn input_drained(&self) -> bool {
+        self.records().io().input_drained()
     }
     fn close_notify(&mut self) -> Result<(), Error> {
         self.send_close_notify()
