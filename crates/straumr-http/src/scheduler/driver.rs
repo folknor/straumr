@@ -552,7 +552,7 @@ mod tests {
             Arc::clone(&self.waiting).join(None)
         }
         fn open(&self) -> (Entry, Reservation, Line) {
-            let opened = Entry::open(connection(), Protocol::Http1, 1, None, None);
+            let opened = Entry::open(connection(), HttpProtocol::Http1, 1, None, None);
             let waiting = Arc::clone(&self.waiting);
             opened.0.join(self.room.clone(), waiting, &self.count);
             opened

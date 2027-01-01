@@ -13,7 +13,7 @@ use std::{
     time::Duration,
 };
 use straumr_dial::{
-    Connector, Cutoff, Driver, ErrorKind, OriginHost, Protocol, Transport, TransportRoute,
+    Connector, Cutoff, Driver, ErrorKind, HttpProtocol, OriginHost, Transport, TransportRoute,
 };
 use straumr_proxy::{
     ConnectError, Dial, Dialling, Found, HttpConnector, Looking, Lookup, Network, NetworkStream,
@@ -355,7 +355,7 @@ fn forwarding<'a>(connector: &'a HttpConnector, clock: &Arc<HandClock>) -> Forwa
     Task::new(connector.connect(straumr_dial::Target {
         origin: OriginHost::from_url("http://o.test/".parse().unwrap()).unwrap(),
         address: None,
-        preferred_protocol: Protocol::Http1,
+        preferred_protocol: HttpProtocol::Http1,
         context: straumr_dial::DialContext::new(Default::default()),
         driver: Driver::Blocking,
         deadline: Cutoff::after(clock.handle(), straumr_base::time::Timeout::Off),

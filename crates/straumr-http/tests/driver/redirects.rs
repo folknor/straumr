@@ -661,7 +661,7 @@ fn driver_redirect_forward_failure_depends_on_bytes_written() {
             if target.origin.url().host_str() != Some("other.invalid") {
                 return Tcp.connect(target);
             }
-            let mut transport = Transport::origin(OneByte(*self), Protocol::Http1);
+            let mut transport = Transport::origin(OneByte(*self), HttpProtocol::Http1);
             transport = Transport::forward(transport.into_parts().io, Box::new(*self), Hop::Plain);
             Box::pin(async move { Ok(transport) })
         }

@@ -10,7 +10,7 @@ impl Connector for Wrong {
         self.0.lock().unwrap().insert(asked, target.requirement);
         Box::pin(async move {
             let transport = straumr_dial::Tcp.connect(target).await?;
-            let transport = Transport::origin(transport.into_parts().io, Protocol::Http2);
+            let transport = Transport::origin(transport.into_parts().io, HttpProtocol::Http2);
             Ok::<Transport, _>(transport)
         })
     }

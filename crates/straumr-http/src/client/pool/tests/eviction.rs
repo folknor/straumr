@@ -20,12 +20,12 @@ async fn checkout_observes_idle_expiry_before_the_pump_runs() {
     let home = home();
     let clock = straumr_test_support::HandClock::new();
     let end = Cutoff::after(clock.handle(), Timeout::Off);
-    let checkout = || pool.test_checkout(&a, Protocol::Http1, Shared, &home, None, &end);
+    let checkout = || pool.test_checkout(&a, HttpProtocol::Http1, Shared, &home, None, &end);
     let Checkout::Dial(ticket) = checkout().await.unwrap() else {
         panic!()
     };
     let (io, _peer) = tokio::io::duplex(4096);
-    let transport = Transport::origin(io.compat(), Protocol::Http1);
+    let transport = Transport::origin(io.compat(), HttpProtocol::Http1);
     drop(
         ticket
             .connected(transport, &settings(&cfg), end.clock())
@@ -55,12 +55,12 @@ async fn an_idle_connection_arms_no_new_timer() {
     let home = home();
     let clock = straumr_test_support::HandClock::new();
     let end = Cutoff::after(clock.handle(), Timeout::Off);
-    let checkout = || pool.test_checkout(&a, Protocol::Http1, Shared, &home, None, &end);
+    let checkout = || pool.test_checkout(&a, HttpProtocol::Http1, Shared, &home, None, &end);
     let Checkout::Dial(ticket) = checkout().await.unwrap() else {
         panic!()
     };
     let (io, _peer) = tokio::io::duplex(4096);
-    let transport = Transport::origin(io.compat(), Protocol::Http1);
+    let transport = Transport::origin(io.compat(), HttpProtocol::Http1);
     let used = ticket.connected(transport, &settings(&cfg), end.clock());
     drop(used.unwrap());
     let settle = async || {
@@ -99,14 +99,14 @@ async fn idle_limit_retires_excess_without_another_checkout() {
     let mut connections = Vec::new();
     for route in two_ways().map(Chosen) {
         let Checkout::Dial(ticket) = pool
-            .test_checkout(&a, Protocol::Http1, route, &home, None, &end)
+            .test_checkout(&a, HttpProtocol::Http1, route, &home, None, &end)
             .await
             .unwrap()
         else {
             panic!()
         };
         let (io, peer) = tokio::io::duplex(4096);
-        let transport = Transport::origin(io.compat(), Protocol::Http1);
+        let transport = Transport::origin(io.compat(), HttpProtocol::Http1);
         let held = ticket
             .connected(transport, &settings(&cfg), end.clock())
             .unwrap();
@@ -140,15 +140,15 @@ async fn origin_limit_evicts_only_the_oldest_eligible_origin() {
     let home = home();
     let end = deadline();
     let first = pool
-        .test_checkout(&a, Protocol::Http1, Shared, &home, None, &end)
+        .test_checkout(&a, HttpProtocol::Http1, Shared, &home, None, &end)
         .await
         .unwrap();
     let second = pool
-        .test_checkout(&b, Protocol::Http1, Shared, &home, None, &end)
+        .test_checkout(&b, HttpProtocol::Http1, Shared, &home, None, &end)
         .await
         .unwrap();
     assert_eq!(
-        pool.test_checkout(&c, Protocol::Http1, Shared, &home, None, &end)
+        pool.test_checkout(&c, HttpProtocol::Http1, Shared, &home, None, &end)
             .await
             .err()
             .unwrap()
@@ -157,12 +157,12 @@ async fn origin_limit_evicts_only_the_oldest_eligible_origin() {
     );
     drop((first, second));
     drop(
-        pool.test_checkout(&a, Protocol::Http1, Shared, &home, None, &end)
+        pool.test_checkout(&a, HttpProtocol::Http1, Shared, &home, None, &end)
             .await
             .unwrap(),
     );
     drop(
-        pool.test_checkout(&c, Protocol::Http1, Shared, &home, None, &end)
+        pool.test_checkout(&c, HttpProtocol::Http1, Shared, &home, None, &end)
             .await
             .unwrap(),
     );
@@ -200,7 +200,7 @@ async fn a_connection_over_the_idle_limit_is_there_for_callers_that_wait() {
         let checkout = |way: &RouteId| {
             Box::pin(pool.test_checkout(
                 &a,
-                Protocol::Http2,
+                HttpProtocol::Http2,
                 Chosen(way.clone()),
                 &home,
                 None,
@@ -216,7 +216,7 @@ async fn a_connection_over_the_idle_limit_is_there_for_callers_that_wait() {
             let (io, peer) = tokio::io::duplex(4096);
             let transport = Transport::origin(
                 tokio_util::compat::TokioAsyncReadCompatExt::compat(io),
-                Protocol::Http2,
+                HttpProtocol::Http2,
             );
             held.push(
                 ticket
@@ -298,12 +298,13 @@ async fn an_excess_connection_is_the_first_to_give_way() {
             let mut held = Vec::new();
             for _ in 0..=usize::from(excess) {
                 let route = Chosen(RouteId::new());
-                let checkout = pool.test_checkout(host, Protocol::Http1, route, &home, None, &end);
+                let checkout =
+                    pool.test_checkout(host, HttpProtocol::Http1, route, &home, None, &end);
                 let Checkout::Dial(ticket) = checkout.await.unwrap() else {
                     panic!()
                 };
                 let io = futures_lite::io::Cursor::new(Vec::new());
-                let transport = Transport::origin(io, Protocol::Http1);
+                let transport = Transport::origin(io, HttpProtocol::Http1);
                 held.push(ticket.connected(transport, &settings(&cfg), end.clock()));
             }
             // The first keeps its place, or the second does.
@@ -320,7 +321,8 @@ async fn an_excess_connection_is_the_first_to_give_way() {
         let mut dials = Vec::new();
         for _ in 0..if same_host { 1 } else { 2 } {
             let route = Chosen(RouteId::new());
-            let checkout = pool.test_checkout(wanted, Protocol::Http1, route, &home, None, &end);
+            let checkout =
+                pool.test_checkout(wanted, HttpProtocol::Http1, route, &home, None, &end);
             dials.push(checkout.await.unwrap());
         }
         assert_eq!(left(&pool), [1, 1, if same_host { 2 } else { 1 }, 1]);
@@ -355,14 +357,23 @@ async fn a_new_connection_over_the_idle_limit_is_there_for_who_waits() {
     let end = deadline();
     let [idle, way] = two_ways();
     let checkout = |way: &RouteId| {
-        Box::pin(pool.test_checkout(&a, Protocol::Http2, Chosen(way.clone()), &home, None, &end))
+        Box::pin(pool.test_checkout(
+            &a,
+            HttpProtocol::Http2,
+            Chosen(way.clone()),
+            &home,
+            None,
+            &end,
+        ))
     };
     let connected = |dial| {
         let Checkout::Dial(ticket) = dial else {
             panic!()
         };
-        let transport =
-            Transport::origin(futures_lite::io::Cursor::new(Vec::new()), Protocol::Http2);
+        let transport = Transport::origin(
+            futures_lite::io::Cursor::new(Vec::new()),
+            HttpProtocol::Http2,
+        );
         ticket
             .connected(transport, &settings(&cfg), end.clock())
             .unwrap()
@@ -396,20 +407,22 @@ async fn checkin_reuses_only_matching_partitions_and_releases_idle_capacity() {
         let [way, _] = two_ways();
         let path = || Chosen(way.clone());
         let Checkout::Dial(ticket) = pool
-            .test_checkout(&a, Protocol::Http1, path(), &home, None, &end)
+            .test_checkout(&a, HttpProtocol::Http1, path(), &home, None, &end)
             .await
             .unwrap()
         else {
             panic!()
         };
-        let transport =
-            Transport::origin(futures_lite::io::Cursor::new(Vec::new()), Protocol::Http1);
+        let transport = Transport::origin(
+            futures_lite::io::Cursor::new(Vec::new()),
+            HttpProtocol::Http1,
+        );
         let reservation = ticket
             .connected(transport, &settings(&cfg), end.clock())
             .unwrap();
         let other = if same_host { &a } else { &b };
         let err = pool
-            .test_checkout(other, Protocol::Http1, Shared, &home, None, &end)
+            .test_checkout(other, HttpProtocol::Http1, Shared, &home, None, &end)
             .await
             .err()
             .unwrap();
@@ -425,7 +438,7 @@ async fn checkin_reuses_only_matching_partitions_and_releases_idle_capacity() {
         );
         drop(reservation);
         let Checkout::Reused(reused) = pool
-            .test_checkout(&a, Protocol::Http1, path(), &home, None, &end)
+            .test_checkout(&a, HttpProtocol::Http1, path(), &home, None, &end)
             .await
             .unwrap()
         else {
@@ -433,7 +446,7 @@ async fn checkin_reuses_only_matching_partitions_and_releases_idle_capacity() {
         };
         drop(reused);
         assert!(matches!(
-            pool.test_checkout(other, Protocol::Http1, Shared, &home, None, &end)
+            pool.test_checkout(other, HttpProtocol::Http1, Shared, &home, None, &end)
                 .await,
             Ok(Checkout::Dial(..))
         ));

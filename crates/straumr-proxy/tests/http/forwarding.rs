@@ -47,7 +47,7 @@ fn forward_absolute_form_and_redirect_isolation() {
 #[test]
 fn only_prior_knowledge_keeps_plain_http_in_a_tunnel() {
     use std::io::Write;
-    use straumr_dial::Protocol;
+    use straumr_dial::HttpProtocol;
     use straumr_http::ProtocolPolicy;
     let forwarded = &["GET http://o.test/a HTTP/1.1"][..];
     // In the tunnel, HTTP/2 begins with what looks like a head.
@@ -84,7 +84,7 @@ fn only_prior_knowledge_keeps_plain_http_in_a_tunnel() {
         if policy == ProtocolPolicy::Http2PriorKnowledgeOnHttp {
             assert!(response.is_err());
         } else {
-            assert_eq!(response.unwrap().protocol, Protocol::Http1);
+            assert_eq!(response.unwrap().protocol, HttpProtocol::Http1);
         }
         let heads = log.lock().unwrap();
         let lines = heads

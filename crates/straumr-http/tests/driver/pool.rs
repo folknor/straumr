@@ -218,7 +218,7 @@ fn driver_waits_for_the_slot_of_a_connection_that_is_closing() {
                 go: Arc::clone(&self.1),
                 open: Arc::clone(&self.2),
             };
-            Box::pin(async { Ok(Transport::origin(io, Protocol::Http1)) })
+            Box::pin(async { Ok(Transport::origin(io, HttpProtocol::Http1)) })
         }
     }
     let (dropping, closing) = mpsc::channel();

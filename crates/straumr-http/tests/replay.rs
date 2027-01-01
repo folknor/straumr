@@ -83,7 +83,10 @@ impl Connector for EndsOnReuse {
     fn connect(&self, target: Target) -> Connect<'_> {
         Box::pin(async move {
             let io = self.0.connect(target).await?.into_parts().io;
-            Ok(Transport::origin(Once(io, false, false), Protocol::Http1))
+            Ok(Transport::origin(
+                Once(io, false, false),
+                HttpProtocol::Http1,
+            ))
         })
     }
 }

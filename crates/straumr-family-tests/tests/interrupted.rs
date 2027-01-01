@@ -416,7 +416,7 @@ async fn proxies_go_on() {
 }
 
 struct Connector(
-    straumr_dial::Protocol,
+    straumr_dial::HttpProtocol,
     Arc<dyn Fn() -> Cut<DuplexStream> + Send + Sync>,
 );
 impl straumr_dial::Connector for Connector {
@@ -430,14 +430,14 @@ impl straumr_dial::Connector for Connector {
 /// that another one gets any.
 #[tokio::test]
 async fn http_goes_on() {
-    use straumr_dial::Protocol;
+    use straumr_dial::HttpProtocol;
     use straumr_http::{Client, Config, ErrorKind, ProtocolPolicy, Request};
     let client = |protocol, clock: &Arc<HandClock>, open| {
         Client::try_tokio(Config {
             clock: Some(clock.handle()),
             protocol: match protocol {
-                Protocol::Http1 => ProtocolPolicy::Http1,
-                Protocol::Http2 => ProtocolPolicy::Http2PriorKnowledgeOnHttp,
+                HttpProtocol::Http1 => ProtocolPolicy::Http1,
+                HttpProtocol::Http2 => ProtocolPolicy::Http2PriorKnowledgeOnHttp,
                 _ => unreachable!("{protocol:?}"),
             },
             connector: Arc::new(Connector(protocol, open)),
@@ -445,7 +445,7 @@ async fn http_goes_on() {
         })
         .unwrap()
     };
-    for protocol in [Protocol::Http1, Protocol::Http2] {
+    for protocol in [HttpProtocol::Http1, HttpProtocol::Http2] {
         let clock = HandClock::new();
         let calls = Arc::<Calls>::default();
         calls.all.store(true, SeqCst);
@@ -484,7 +484,7 @@ async fn http_goes_on() {
             }));
             Cut::new(near).0
         });
-        let client = client(Protocol::Http1, &HandClock::new(), open);
+        let client = client(HttpProtocol::Http1, &HandClock::new(), open);
         for _ in 0..2 {
             let request = Request::get("http://o.test/").unwrap();
             let response = client.send(request).await.unwrap();
@@ -581,7 +581,7 @@ impl straumr_dial::Connector for Layered {
                 .start(answers_twice(far, self.stray.lock().unwrap().take()));
             Ok(straumr_dial::Transport::origin(
                 near,
-                straumr_dial::Protocol::Http1,
+                straumr_dial::HttpProtocol::Http1,
             ))
         })
     }

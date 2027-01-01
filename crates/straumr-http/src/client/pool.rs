@@ -89,7 +89,7 @@ struct RouteKey(RoutePartition, session::HomeId);
 struct Wanted {
     key: RouteKey,
     /// What a dial asks for. A connection is used whatever it speaks.
-    preferred: Protocol,
+    preferred: HttpProtocol,
     /// Only those that came into the pool after this. None admits any age.
     after: Option<Stamp>,
 }
@@ -128,7 +128,7 @@ impl Pooled for Entry {
 
 struct Connection {
     route: RouteKey,
-    protocol: Protocol,
+    protocol: HttpProtocol,
     /// When it came into the pool.
     opened: Stamp,
     entry: Box<dyn Pooled>,
@@ -180,7 +180,7 @@ impl Origin {
         waiting
     }
 
-    fn live(&self, route: &Wanted) -> impl Iterator<Item = Protocol> {
+    fn live(&self, route: &Wanted) -> impl Iterator<Item = HttpProtocol> {
         self.of(route)
             .filter(|c| !c.entry.leaving())
             .map(|c| c.protocol)
@@ -269,7 +269,7 @@ pub(crate) struct DialLease<S = Granted> {
     pool: Arc<Pool>,
     key: Arc<url::Origin>,
     route: RouteKey,
-    preferred: Protocol,
+    preferred: HttpProtocol,
     home: Home,
     pending: PendingDial,
     slot: S,
@@ -405,7 +405,7 @@ impl DialTicket<Granted> {
         // the rest as there are places have to see the new connection as well.
         let released = spot
             .as_ref()
-            .filter(|_| protocol == Protocol::Http1)
+            .filter(|_| protocol == HttpProtocol::Http1)
             .map(|spot| spot.fallback(opened))
             .unwrap_or_default();
         drop(origins);
@@ -691,7 +691,7 @@ impl Pool {
     /// that have been idle since before then and can be as dead. None takes any.
     pub async fn checkout(
         self: &Arc<Self>,
-        preferred: Protocol,
+        preferred: HttpProtocol,
         way: Way,
         after: Option<Stamp>,
         deadline: &Cutoff,

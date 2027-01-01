@@ -339,7 +339,7 @@ impl H1Engine {
 impl Engine for H1Engine {
     type Key = ();
     type Upload = h1::BodyToken;
-    const PROTOCOL: Protocol = Protocol::Http1;
+    const PROTOCOL: HttpProtocol = HttpProtocol::Http1;
     const RESET: Option<Retirement> = Some(Retirement::Http1Reset);
 
     fn limit(&self) -> usize {

@@ -48,7 +48,7 @@ use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 use straumr_bench::figure::field;
 use straumr_crypto::keys::{AnyPrivateKey, PrivateKeyReadOptions};
-use straumr_dial::{Connect, Connector, Direct, Duplex, Protocol, Target, TlsPolicy};
+use straumr_dial::{Connect, Connector, Direct, Duplex, HttpProtocol, Target, TlsPolicy};
 use straumr_http::{
     BlockingClient, BlockingResponse, Client, Config, ProtocolPolicy, Request, Response, StatusCode,
 };
@@ -332,11 +332,11 @@ impl Wire {
         }
     }
 
-    fn protocol(self) -> Protocol {
+    fn protocol(self) -> HttpProtocol {
         if self.h2 {
-            Protocol::Http2
+            HttpProtocol::Http2
         } else {
-            Protocol::Http1
+            HttpProtocol::Http1
         }
     }
 

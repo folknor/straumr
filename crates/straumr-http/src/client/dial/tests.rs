@@ -108,7 +108,7 @@ impl Connector for Steps {
                 inner: io.compat(),
                 closing: self.closing.lock().take(),
             };
-            let mut transport = Transport::origin(io, Protocol::Http2);
+            let mut transport = Transport::origin(io, HttpProtocol::Http2);
             if matches!(ends, Ends::Forwards) {
                 transport = Transport::forward(
                     transport.into_parts().io,
@@ -252,7 +252,7 @@ fn a_wake_during_the_last_poll_is_heard() {
         let end = Cutoff::after(home.clock().unwrap(), Timeout::Off);
         let checkout = || {
             pool.checkout(
-                Protocol::Http2,
+                HttpProtocol::Http2,
                 Way::Recorded(Arc::clone(&key), home.clone(), RoutePartition::Shared),
                 None,
                 &end,
@@ -281,7 +281,7 @@ fn a_wake_during_the_last_poll_is_heard() {
                 return Poll::Pending;
             }
             let io = futures_lite::io::Cursor::new(Vec::new());
-            Poll::Ready(Ok(Transport::origin(io, Protocol::Http2)))
+            Poll::Ready(Ok(Transport::origin(io, HttpProtocol::Http2)))
         });
         let mut dialing = Dialing::new(ticket, &end, work);
         let mut dial = || block_on(poll_once(std::future::poll_fn(|cx| dialing.poll(cx))));
@@ -611,7 +611,7 @@ fn a_runtime_that_is_gone_strands_nobody() {
     let checkout = || {
         let shared = RoutePartition::Shared;
         Box::pin(pool.checkout(
-            Protocol::Http2,
+            HttpProtocol::Http2,
             Way::Recorded(Arc::clone(&key), home.clone(), shared),
             None,
             &end,

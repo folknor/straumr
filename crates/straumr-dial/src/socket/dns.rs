@@ -368,8 +368,8 @@ mod tests {
     #[cfg(feature = "blocking")]
     fn queued_lookup_timeout_has_a_local_cause() {
         use crate::{
-            ClientPurpose, Connect, Connector, ConnectorStage, Driver, ErrorKind, OriginHost,
-            Protocol, RouteRequirement, Target, Tcp, Url,
+            ClientPurpose, Connect, Connector, ConnectorStage, Driver, ErrorKind, HttpProtocol,
+            OriginHost, RouteRequirement, Target, Tcp, Url,
         };
         use straumr_test_support::{HandClock, Wait};
 
@@ -398,7 +398,7 @@ mod tests {
         let target = Target {
             origin: OriginHost::from_url(Url::parse("http://example.invalid/").unwrap()).unwrap(),
             address: None,
-            preferred_protocol: Protocol::Http1,
+            preferred_protocol: HttpProtocol::Http1,
             context: DialContext::of(ClientConnection::next(ClientPurpose::Application), options),
             driver: Driver::Blocking,
             deadline: Cutoff::after(clock.handle(), LIMIT),

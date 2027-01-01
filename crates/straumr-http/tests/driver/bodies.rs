@@ -332,13 +332,13 @@ fn driver_wire_limit_and_no_content_framing() {
 fn early_success_preserves_status_and_reports_unsent_upload() {
     for &protocol in PROTOCOLS {
         let (url, t) = match protocol {
-            Protocol::Http1 => server(|mut s| {
+            HttpProtocol::Http1 => server(|mut s| {
                 head(&mut s);
                 s.write_all(b"HTTP/1.1 204 Empty\r\n\r\n").unwrap();
                 until_closed(&mut s);
             }),
             #[cfg(feature = "h2")]
-            Protocol::Http2 => h2_peer(|s| {
+            HttpProtocol::Http2 => h2_peer(|s| {
                 drop(s.write_all(&[frame(1, 5, 1, &[0x89]), frame(3, 0, 1, &[0; 4])].concat()));
                 until_closed(s);
             }),

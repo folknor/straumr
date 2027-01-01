@@ -279,8 +279,8 @@ impl ReqWrite {
 ///
 /// Absolute-form targets and CONNECT identify a proxy hop. Only their
 /// responses honor the legacy Proxy-Connection close and keep-alive
-/// options. The high-level forward-proxy driver also requests close and
-/// retires the connection independently of these response fields.
+/// options. The high-level forward-proxy driver can reuse a persistent
+/// connection for successive requests.
 ///
 /// # Examples
 ///

@@ -262,7 +262,7 @@ fn http2_is_negotiated_with_the_origin() {
     .unwrap();
     let url = format!("https://localhost:{}/", https.port());
     match c.send(Request::get(&url).unwrap()) {
-        Ok(r) => assert_eq!(r.protocol, straumr_dial::Protocol::Http1),
+        Ok(r) => assert_eq!(r.protocol, straumr_dial::HttpProtocol::Http1),
         Err(e) => panic!("{e}"),
     }
     let _ = straumr_tls::tls::ProtocolVersion::TLSv1_3;
@@ -446,7 +446,7 @@ fn one_connection_serves_every_path_without_a_script() {
 #[test]
 #[ignore = "requires public Internet and trusted roots"]
 fn public_https_through_local_tunnels() {
-    use straumr_dial::Protocol;
+    use straumr_dial::HttpProtocol;
     use straumr_http::ProtocolPolicy;
     let (addr, log) = proxy(Rules::default());
     for scheme in ["http", "socks5h"] {
@@ -454,12 +454,12 @@ fn public_https_through_local_tunnels() {
             (
                 "https://example.com/",
                 ProtocolPolicy::Http1,
-                Protocol::Http1,
+                HttpProtocol::Http1,
             ),
             (
                 "https://www.cloudflare.com/",
                 ProtocolPolicy::NegotiateHttp2OverTls,
-                Protocol::Http2,
+                HttpProtocol::Http2,
             ),
         ] {
             let connector =

@@ -55,7 +55,7 @@ pub struct Response {
     pub(super) hop: History,
     pub status: StatusCode,
     pub url: Url,
-    pub protocol: Protocol,
+    pub protocol: HttpProtocol,
     /// What the TLS handshake with the origin settled, on the connection that this
     /// response came over: the version, the cipher suite, the group of the key
     /// exchange and more. `None` for `http`, or if a custom connector does not say.

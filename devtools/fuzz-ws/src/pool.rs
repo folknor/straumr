@@ -22,7 +22,7 @@ use std::{
 };
 
 use futures_lite::{AsyncRead, AsyncWrite, future};
-use straumr_dial::{Connect, Connector, Protocol, Target, Transport};
+use straumr_dial::{Connect, Connector, HttpProtocol, Target, Transport};
 use straumr_fuzz_engine::{
     Marks, Seed, Target as Fuzzed,
     wire::{Answer, End, Wire},
@@ -319,7 +319,7 @@ impl Connector for Dialer {
             world: Arc::clone(&self.0),
             at,
         };
-        Box::pin(async move { Ok(Transport::origin(line, Protocol::Http1)) })
+        Box::pin(async move { Ok(Transport::origin(line, HttpProtocol::Http1)) })
     }
 }
 

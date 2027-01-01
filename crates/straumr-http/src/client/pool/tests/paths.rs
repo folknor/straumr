@@ -25,7 +25,7 @@ impl Ways {
         let (key, home, end) = (&self.key, &self.home, &self.end);
         let recalled = self
             .pool
-            .recall(key, Protocol::Http1, path.into(), home, after, end);
+            .recall(key, HttpProtocol::Http1, path.into(), home, after, end);
         recalled.unwrap()
     }
     fn ask(&self, path: &str) -> Asked {
@@ -48,7 +48,7 @@ impl Ways {
         let route = Chosen(way.clone());
         let checkout = self.pool.test_checkout(
             &self.key,
-            Protocol::Http1,
+            HttpProtocol::Http1,
             route,
             &self.home,
             None,
@@ -58,7 +58,7 @@ impl Ways {
             panic!()
         };
         let io = futures_lite::io::Cursor::new(Vec::new());
-        let transport = Transport::origin(io, Protocol::Http1);
+        let transport = Transport::origin(io, HttpProtocol::Http1);
         let settings = settings(&self.cfg);
         drop(ticket.connected(transport, &settings, self.end.clock()));
     }
@@ -91,7 +91,7 @@ async fn a_departed_http1_fallback_allows_a_shared_dial() {
         ways.pool
             .recall(
                 &ways.key,
-                Protocol::Http2,
+                HttpProtocol::Http2,
                 "/a".into(),
                 &ways.home,
                 None,
@@ -103,7 +103,7 @@ async fn a_departed_http1_fallback_allows_a_shared_dial() {
     let checkout = || {
         ways.pool.test_checkout(
             &ways.key,
-            Protocol::Http2,
+            HttpProtocol::Http2,
             Chosen(way.clone()),
             &ways.home,
             None,
@@ -185,7 +185,7 @@ async fn an_answer_counts_without_a_connection_for_it() {
     let checkout = async |ways: &Ways, asked, way: &RouteId| {
         let way = Way::Answer(asked, way.clone());
         let end = &ways.end;
-        let checkout = ways.pool.checkout(Protocol::Http1, way, None, end);
+        let checkout = ways.pool.checkout(HttpProtocol::Http1, way, None, end);
         checkout.await.err().map(|e| e.kind())
     };
     let [one, two] = two_ways();
@@ -210,7 +210,7 @@ async fn an_answer_counts_without_a_connection_for_it() {
     let last = ways.ask("/a");
     let way = Way::Answer(last, one.clone());
     let late = ways.end.within(Duration::ZERO);
-    let late = ways.pool.checkout(Protocol::Http1, way, None, &late);
+    let late = ways.pool.checkout(HttpProtocol::Http1, way, None, &late);
     assert_eq!(late.await.err().unwrap().kind(), ErrorKind::ConnectTimeout);
     assert!(ways.known_way("/a") == Some(one.clone()));
 
@@ -219,9 +219,14 @@ async fn an_answer_counts_without_a_connection_for_it() {
     cfg.limits.origins = crate::OriginCount::new(1).unwrap();
     let ways = Ways::new(cfg);
     let other = key("b.test");
-    let dial =
-        ways.pool
-            .test_checkout(&other, Protocol::Http1, Shared, &ways.home, None, &ways.end);
+    let dial = ways.pool.test_checkout(
+        &other,
+        HttpProtocol::Http1,
+        Shared,
+        &ways.home,
+        None,
+        &ways.end,
+    );
     let dial = dial.await.unwrap();
     let (old, new) = (ways.ask("/a"), ways.ask("/a"));
     let full = Some(ErrorKind::PoolFull(PoolLimit::Origins));
@@ -247,7 +252,7 @@ async fn an_answer_that_is_older_than_what_was_forgotten_is_not_kept() {
             let other = key("b.test");
             let dial = ways.pool.test_checkout(
                 &other,
-                Protocol::Http1,
+                HttpProtocol::Http1,
                 Shared,
                 &ways.home,
                 None,

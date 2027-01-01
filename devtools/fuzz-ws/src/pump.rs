@@ -17,7 +17,7 @@ use std::{
 
 use futures_lite::future;
 use straumr_base::time::{Clock, Sleep};
-use straumr_dial::{Connect, Connector, Protocol, Target, Transport};
+use straumr_dial::{Connect, Connector, HttpProtocol, Target, Transport};
 use straumr_fuzz_engine::{Marks, Seed, wire::Way, wire::Wire};
 use straumr_http::{
     Body, Client, ClientLimits, Config, ErrorKind, Method, ProtocolPolicy, Request,
@@ -562,7 +562,7 @@ impl Watch {
 /// The lines of a client, one for each connection.
 struct Lines {
     lines: Mutex<VecDeque<Line>>,
-    protocol: Protocol,
+    protocol: HttpProtocol,
 }
 impl Connector for Lines {
     fn connect(&self, _: Target) -> Connect<'_> {
@@ -763,9 +763,12 @@ fn pump(data: &[u8], marks: &mut Marks) {
 
     let other = clean(shared());
     let (protocol, policy) = if plan.h2 {
-        (Protocol::Http2, ProtocolPolicy::Http2PriorKnowledgeOnHttp)
+        (
+            HttpProtocol::Http2,
+            ProtocolPolicy::Http2PriorKnowledgeOnHttp,
+        )
     } else {
-        (Protocol::Http1, ProtocolPolicy::Http1)
+        (HttpProtocol::Http1, ProtocolPolicy::Http1)
     };
     let mut limits = ClientLimits::default();
     if plan.slow {

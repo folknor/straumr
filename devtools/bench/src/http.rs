@@ -35,7 +35,7 @@ use std::io::Read as _;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use straumr_dial::{Connect, Connector, Protocol, Target, Tcp};
+use straumr_dial::{Connect, Connector, HttpProtocol, Target, Tcp};
 use straumr_http::{BlockingResponse, Config, ProtocolPolicy, StatusCode};
 
 #[path = "generated/http.rs"]
@@ -86,10 +86,10 @@ impl Wire {
         }
     }
 
-    fn protocol(self) -> Protocol {
+    fn protocol(self) -> HttpProtocol {
         match self {
-            Self::H1 => Protocol::Http1,
-            Self::H2 => Protocol::Http2,
+            Self::H1 => HttpProtocol::Http1,
+            Self::H2 => HttpProtocol::Http2,
         }
     }
 }

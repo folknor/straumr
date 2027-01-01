@@ -226,7 +226,7 @@ fn a_proxy_that_does_not_answer_for_a_target_goes_behind_for_it() {
 /// nothing by being there.
 #[test]
 fn a_tunnel_is_one_also_where_others_forward() {
-    use straumr_dial::{Connector, Driver, OriginHost, Protocol};
+    use straumr_dial::{Connector, Driver, HttpProtocol, OriginHost};
     use straumr_http::Cutoff;
     let tunnels = |url: &str| {
         let proxy = Proxy::parse(url).unwrap();
@@ -270,7 +270,7 @@ fn a_tunnel_is_one_also_where_others_forward() {
             connector.connect(straumr_dial::Target {
                 origin: OriginHost::from_url("http://o.test/".parse().unwrap()).unwrap(),
                 address: None,
-                preferred_protocol: Protocol::Http1,
+                preferred_protocol: HttpProtocol::Http1,
                 context: straumr_dial::DialContext::new(Default::default()),
                 driver: Driver::Blocking,
                 deadline: Cutoff::after(two.clock.handle(), Duration::from_secs(8)),

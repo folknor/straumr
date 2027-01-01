@@ -207,7 +207,7 @@ mod tests {
 
     #[test]
     fn an_invalid_request_target_is_never_reported_against_the_connection() {
-        use straumr_dial::{Connector, DialContext, Driver, Protocol, RouteRequirement};
+        use straumr_dial::{Connector, DialContext, Driver, HttpProtocol, RouteRequirement};
 
         let routes = ProxyConnector::new(crate::Resolver::direct())
             .on_failure(|_, _| panic!("no target to report"));
@@ -236,7 +236,7 @@ mod tests {
         let fresh = futures_lite::future::block_on(connector.connect(straumr_dial::Target {
             origin: origin.clone(),
             address: None,
-            preferred_protocol: Protocol::Http1,
+            preferred_protocol: HttpProtocol::Http1,
             context: DialContext::new(Default::default()),
             driver: Driver::Blocking,
             deadline: deadline.clone(),

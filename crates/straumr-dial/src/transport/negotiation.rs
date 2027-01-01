@@ -2,18 +2,21 @@
 use super::*;
 
 /// What the origin has settled on. TLS holds the answer to the exact offer, and this to that of HTTP.
-pub(super) fn settled(preferred: Protocol, selection: Option<&[u8]>) -> io::Result<Protocol> {
-    Protocol::negotiated(preferred.offer(), selection)
+pub(super) fn settled(
+    preferred: HttpProtocol,
+    selection: Option<&[u8]>,
+) -> io::Result<HttpProtocol> {
+    HttpProtocol::negotiated(preferred.offer(), selection)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, TransportFailure::UnexpectedAlpn))
 }
 
 pub enum OriginPlan {
-    Plain(Protocol),
+    Plain(HttpProtocol),
     Tls(TlsOffer),
 }
 pub struct TlsOffer {
     pub(super) origin: OriginHost,
-    pub(super) preferred: Protocol,
+    pub(super) preferred: HttpProtocol,
 }
 impl TlsOffer {
     /// Validate settings and construct the client before dialling.
@@ -30,12 +33,12 @@ impl TlsOffer {
     }
 }
 pub enum OriginSession {
-    Plain(Protocol),
+    Plain(HttpProtocol),
     Tls(Negotiation),
 }
 pub struct Negotiation {
     session: Box<TlsSession>,
-    preferred: Protocol,
+    preferred: HttpProtocol,
 }
 impl Negotiation {
     /// Run the origin handshake. The result owns the negotiated protocol and identity.

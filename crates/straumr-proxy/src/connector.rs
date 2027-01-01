@@ -1128,7 +1128,7 @@ mod tests {
     #[cfg(feature = "http-connector")]
     #[test]
     fn check_and_dial_agree_on_which_refusals_count() {
-        use straumr_dial::{OriginHost, Protocol, RouteRequirement};
+        use straumr_dial::{HttpProtocol, OriginHost, RouteRequirement};
         let clock = straumr_test_support::HandClock::new();
         let first = Proxy::parse("u:p@first.test").unwrap();
         let winner = Proxy::parse("u:p@winner.test").unwrap();
@@ -1147,7 +1147,7 @@ mod tests {
         let mut request = straumr_dial::Target {
             origin: OriginHost::from_url("http://o.example/".parse().unwrap()).unwrap(),
             address: None,
-            preferred_protocol: Protocol::Http1,
+            preferred_protocol: HttpProtocol::Http1,
             context: DialContext::new(Default::default()),
             driver: Driver::Blocking,
             deadline: Cutoff::after(clock.handle(), straumr_base::time::Timeout::Off),

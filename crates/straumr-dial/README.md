@@ -29,8 +29,8 @@ the same deadline whether the connector goes directly or through a proxy.
 
 ```rust
 use straumr_dial::{
-    ConnectResult, Connector, Cutoff, DialContext, Driver, OriginHost,
-    Protocol, RouteRequirement, Target, TunnelParts,
+    ConnectResult, Connector, Cutoff, DialContext, Driver, HttpProtocol,
+    OriginHost, RouteRequirement, Target, TunnelParts,
 };
 
 async fn open(
@@ -42,7 +42,7 @@ async fn open(
     let target = Target {
         origin,
         address: None,
-        preferred_protocol: Protocol::Http1,
+        preferred_protocol: HttpProtocol::Http1,
         context: DialContext::new(Default::default()),
         driver,
         deadline,

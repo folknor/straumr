@@ -13,7 +13,7 @@ use straumr_http::*;
 struct Peer {
     child: Child,
     base: String,
-    protocol: Protocol,
+    protocol: HttpProtocol,
 }
 impl Drop for Peer {
     fn drop(&mut self) {
@@ -22,11 +22,11 @@ impl Drop for Peer {
     }
 }
 impl Peer {
-    fn new(node: &straumr_test_support::HostProgram, protocol: Protocol) -> Self {
+    fn new(node: &straumr_test_support::HostProgram, protocol: HttpProtocol) -> Self {
         let mut child = node
             .command()
             .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/peer.js"))
-            .arg(if protocol == Protocol::Http2 {
+            .arg(if protocol == HttpProtocol::Http2 {
                 "h2"
             } else {
                 "h1"
@@ -51,8 +51,8 @@ impl Peer {
     fn config(&self) -> Config {
         Config {
             protocol: match self.protocol {
-                Protocol::Http1 => ProtocolPolicy::Http1,
-                Protocol::Http2 => ProtocolPolicy::Http2PriorKnowledgeOnHttp,
+                HttpProtocol::Http1 => ProtocolPolicy::Http1,
+                HttpProtocol::Http2 => ProtocolPolicy::Http2PriorKnowledgeOnHttp,
                 other => unreachable!("{other:?}"),
             },
             total_timeout: straumr_base::time::Timeout::After(Duration::from_secs(5)),
@@ -68,7 +68,7 @@ fn both(f: impl Fn(&Peer)) {
     let Some(node) = straumr_test_support::test_peer(straumr_test_support::HostTool::Node) else {
         return;
     };
-    for p in [Protocol::Http1, Protocol::Http2] {
+    for p in [HttpProtocol::Http1, HttpProtocol::Http2] {
         f(&Peer::new(&node, p));
     }
 }
@@ -192,7 +192,7 @@ fn interop_pool_race_keepalive() {
     let Some(node) = straumr_test_support::test_peer(straumr_test_support::HostTool::Node) else {
         return;
     };
-    let p = Peer::new(&node, Protocol::Http2);
+    let p = Peer::new(&node, HttpProtocol::Http2);
     let c = BlockingClient::try_new(Config {
         ping_interval: straumr_base::time::Timeout::After(
             NonZeroDuration::new(Duration::from_millis(30)).unwrap(),
@@ -288,12 +288,12 @@ fn interop_public_https() {
         (
             "https://example.com/",
             ProtocolPolicy::Http1,
-            Protocol::Http1,
+            HttpProtocol::Http1,
         ),
         (
             "https://www.cloudflare.com/",
             ProtocolPolicy::NegotiateHttp2OverTls,
-            Protocol::Http2,
+            HttpProtocol::Http2,
         ),
     ] {
         let cfg = Config {
@@ -348,10 +348,10 @@ fn interop_curl_and_node() {
         .split_whitespace()
         .any(|feature| feature == "HTTP2");
     for (protocol, option) in [
-        (Protocol::Http1, "--http1.1"),
-        (Protocol::Http2, "--http2-prior-knowledge"),
+        (HttpProtocol::Http1, "--http1.1"),
+        (HttpProtocol::Http2, "--http2-prior-knowledge"),
     ] {
-        if protocol == Protocol::Http2 && !curl_h2 {
+        if protocol == HttpProtocol::Http2 && !curl_h2 {
             straumr_test_support::lacking("curl has no HTTP/2 support");
             continue;
         }
@@ -388,7 +388,7 @@ fn interop_node_https() {
         return;
     };
     let own = straumr_test_tls::ServerCertificate::localhost();
-    for protocol in [Protocol::Http1, Protocol::Http2] {
+    for protocol in [HttpProtocol::Http1, HttpProtocol::Http2] {
         let mut child = node
             .command()
             .args([
@@ -409,7 +409,7 @@ lines.on("close",()=>process.exit(0))
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
-        writeln!(child.stdin.as_mut().unwrap(),"{}",serde_json::json!({"h2":protocol == Protocol::Http2, "key":own.key().to_pkcs8_pem().as_str(),"cert":own.certificate().to_pem()})).unwrap();
+        writeln!(child.stdin.as_mut().unwrap(),"{}",serde_json::json!({"h2":protocol == HttpProtocol::Http2, "key":own.key().to_pkcs8_pem().as_str(),"cert":own.certificate().to_pem()})).unwrap();
         let mut port = String::new();
         BufReader::new(child.stdout.take().unwrap())
             .read_line(&mut port)

@@ -812,7 +812,7 @@ mod tests {
             status: Status::new(status)
                 .ok_or_else(|| Error::new(Reason::Build(BuildError::HeaderValue)))?,
             headers: HeaderMap::new(),
-            protocol: Protocol::Http1,
+            protocol: HttpProtocol::Http1,
             handshake: None,
         };
         for value in locations {
@@ -843,7 +843,7 @@ mod tests {
         let mut head = session::Head {
             status: straumr_http_core::status::FOUND,
             headers: HeaderMap::from_iter([(LOCATION, HeaderValue::from_str(location).unwrap())]),
-            protocol: Protocol::Http1,
+            protocol: HttpProtocol::Http1,
             handshake: None,
         };
         match policy.next(
@@ -1051,9 +1051,9 @@ mod tests {
                 status: straumr_http_core::status::FOUND,
                 headers: HeaderMap::from_iter([(LOCATION, location)]),
                 #[cfg(feature = "h2")]
-                protocol: Protocol::Http2,
+                protocol: HttpProtocol::Http2,
                 #[cfg(not(feature = "h2"))]
-                protocol: Protocol::Http1,
+                protocol: HttpProtocol::Http1,
                 handshake: None,
             };
             let next = policy.next(

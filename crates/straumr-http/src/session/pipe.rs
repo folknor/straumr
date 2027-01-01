@@ -701,7 +701,7 @@ impl Entry {
     #[cfg(test)]
     pub(crate) fn open(
         connection: ClientConnection,
-        protocol: Protocol,
+        protocol: HttpProtocol,
         limit: usize,
         single: Option<Retirement>,
         abandoned: Option<Retirement>,
@@ -710,7 +710,7 @@ impl Entry {
     }
     pub(super) fn opened(
         connection: ClientConnection,
-        protocol: Protocol,
+        protocol: HttpProtocol,
         limit: usize,
         single: Option<Retirement>,
         abandoned: Option<Retirement>,
@@ -861,7 +861,7 @@ pub(crate) struct Line {
     /// A blocking spawn refusal drops the closure before returning the OS error.
     pub(super) starting_thread: bool,
     cap: Arc<Capacity>,
-    protocol: Protocol,
+    protocol: HttpProtocol,
     _last_word: Arc<LastWord>,
     bin: Arc<Bin>,
 }
@@ -879,9 +879,9 @@ impl Line {
         straumr_diagnostics::report!(crate::telemetry::Event::HttpConnectionRetired {
             connection: self.cap.connection,
             protocol: match (self.protocol, closed.code) {
-                (Protocol::Http1, _) => crate::model::HttpRetiredProtocol::Http1,
+                (HttpProtocol::Http1, _) => crate::model::HttpRetiredProtocol::Http1,
                 #[cfg(feature = "h2")]
-                (Protocol::Http2, code) => crate::model::HttpRetiredProtocol::Http2 {
+                (HttpProtocol::Http2, code) => crate::model::HttpRetiredProtocol::Http2 {
                     last_goaway: code.map(crate::model::H2ErrorCode),
                 },
                 _ => unreachable!("only supported protocols are launched"),
@@ -929,7 +929,7 @@ pub(crate) struct Reservation {
 pub(crate) struct Head {
     pub status: straumr_http_core::Status,
     pub headers: HeaderMap,
-    pub protocol: Protocol,
+    pub protocol: HttpProtocol,
     pub handshake: Option<straumr_tls::tls::HandshakeInfo>,
 }
 impl Reservation {

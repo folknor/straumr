@@ -10,7 +10,7 @@ pub use straumr_base::entropy;
 pub use straumr_http_core;
 /// What a connection speaks. A connector gives streams for either version, whoever asks and has to
 /// speak it: nothing here does.
-pub use straumr_http_core::HttpProtocol as Protocol;
+pub use straumr_http_core::HttpProtocol;
 /// The roots and names that a `TlsPolicy` takes, and why roots cannot be used.
 pub use straumr_pki;
 pub use straumr_tls;

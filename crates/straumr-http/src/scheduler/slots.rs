@@ -205,7 +205,7 @@ mod tests {
         );
         let held = slots.claim().unwrap();
         // Its connection takes no more requests.
-        let (entry, _, _line) = Entry::open(connection(), Protocol::Http1, 1, None, None);
+        let (entry, _, _line) = Entry::open(connection(), HttpProtocol::Http1, 1, None, None);
         let held = held.grant().unwrap().serve(entry.capacity());
         drop(entry);
         let next = slots.claim().unwrap();
@@ -228,7 +228,7 @@ mod tests {
             ClientPurpose::Application,
         );
         let held = slots.claim().unwrap().grant().unwrap();
-        let (entry, _, _line) = Entry::open(connection(), Protocol::Http1, 1, None, None);
+        let (entry, _, _line) = Entry::open(connection(), HttpProtocol::Http1, 1, None, None);
         let _held = held.serve(entry.capacity());
         drop(entry);
         let claim = slots.claim().unwrap();
@@ -255,7 +255,8 @@ mod tests {
         let dialing = slots.claim().unwrap();
         let slot = slots.claim().unwrap();
         assert!(slots.claim().is_none(), "nothing is on its way back");
-        let (entry, reservation, _line) = Entry::open(connection(), Protocol::Http1, 1, None, None);
+        let (entry, reservation, _line) =
+            Entry::open(connection(), HttpProtocol::Http1, 1, None, None);
         let slot = slot.grant().unwrap().serve(entry.capacity());
         assert!(slots.claim().is_none(), "the connection is in use");
         drop(reservation);
@@ -292,7 +293,7 @@ mod tests {
         );
         let leaving = [(); 2].map(|()| {
             let slot = slots.claim().unwrap();
-            let (entry, _, _line) = Entry::open(connection(), Protocol::Http1, 1, None, None);
+            let (entry, _, _line) = Entry::open(connection(), HttpProtocol::Http1, 1, None, None);
             slot.grant().unwrap().serve(entry.capacity())
         });
         let first = slots.claim().unwrap();

@@ -61,7 +61,7 @@ impl H2Engine {
 impl Engine for H2Engine {
     type Key = StreamId;
     type Upload = StreamId;
-    const PROTOCOL: Protocol = Protocol::Http2;
+    const PROTOCOL: HttpProtocol = HttpProtocol::Http2;
     const RESET: Option<Retirement> = None;
 
     fn limit(&self) -> usize {

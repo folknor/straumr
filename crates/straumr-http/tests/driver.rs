@@ -38,10 +38,10 @@ mod settings;
 #[path = "driver/unix.rs"]
 mod unix;
 
-const PROTOCOLS: &[Protocol] = &[
-    Protocol::Http1,
+const PROTOCOLS: &[HttpProtocol] = &[
+    HttpProtocol::Http1,
     #[cfg(feature = "h2")]
-    Protocol::Http2,
+    HttpProtocol::Http2,
 ];
 const T: Duration = Duration::from_millis(70);
 /// Later than every deadline here that is on a clock moved by hand.
@@ -177,11 +177,11 @@ fn driver_expect() {
     }
 }
 /// What makes a client speak this to the `http` servers here.
-fn spoken(protocol: Protocol) -> ProtocolPolicy {
+fn spoken(protocol: HttpProtocol) -> ProtocolPolicy {
     match protocol {
-        Protocol::Http1 => ProtocolPolicy::Http1,
+        HttpProtocol::Http1 => ProtocolPolicy::Http1,
         #[cfg(feature = "h2")]
-        Protocol::Http2 => ProtocolPolicy::Http2PriorKnowledgeOnHttp,
+        HttpProtocol::Http2 => ProtocolPolicy::Http2PriorKnowledgeOnHttp,
         _ => unreachable!("{protocol:?}"),
     }
 }

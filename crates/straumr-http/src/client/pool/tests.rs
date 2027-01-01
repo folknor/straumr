@@ -67,7 +67,7 @@ async fn a_dial_error_drops_with_the_gate_open_as_soon_as_nobody_waits() {
                 let home = home();
                 let route = Wanted {
                     key: RouteKey(Shared, home.id()),
-                    preferred: Protocol::Http2,
+                    preferred: HttpProtocol::Http2,
                     after: None,
                 };
                 let entered = self.pool.enter(
@@ -98,7 +98,7 @@ async fn a_dial_error_drops_with_the_gate_open_as_soon_as_nobody_waits() {
         let open = Arc::default();
         let next = if replaced { &a } else { &b };
         let Checkout::Dial(ticket) = pool
-            .test_checkout(&a, Protocol::Http2, Shared, &home, None, &end)
+            .test_checkout(&a, HttpProtocol::Http2, Shared, &home, None, &end)
             .await
             .unwrap()
         else {
@@ -109,7 +109,7 @@ async fn a_dial_error_drops_with_the_gate_open_as_soon_as_nobody_waits() {
                 .with_source(late(Arc::clone(&a), Arc::clone(&open))),
         );
         let mut waiter =
-            Box::pin(pool.test_checkout(&a, Protocol::Http2, Shared, &home, None, &end));
+            Box::pin(pool.test_checkout(&a, HttpProtocol::Http2, Shared, &home, None, &end));
         assert!(poll_once(&mut waiter).await.is_none());
         ticket.failed(error);
         assert!(open.get().is_none(), "the waiter still needs the error");
@@ -119,7 +119,7 @@ async fn a_dial_error_drops_with_the_gate_open_as_soon_as_nobody_waits() {
         // No subsequent failure or eviction should be needed to free it.
         assert_eq!(open.get(), Some(&true));
         let Checkout::Dial(ticket) = pool
-            .test_checkout(next, Protocol::Http2, Shared, &home, None, &end)
+            .test_checkout(next, HttpProtocol::Http2, Shared, &home, None, &end)
             .await
             .unwrap()
         else {
@@ -147,7 +147,7 @@ impl Pool {
     fn test_checkout<'a>(
         self: &'a Arc<Self>,
         key: &'a Arc<url::Origin>,
-        preferred: Protocol,
+        preferred: HttpProtocol,
         way: RoutePartition,
         home: &'a Home,
         after: Option<Stamp>,

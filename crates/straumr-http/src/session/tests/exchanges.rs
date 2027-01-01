@@ -4,7 +4,7 @@ use super::*;
 fn retirement_blocks_reservations_and_preserves_the_first_reason() {
     for reason in [Retirement::EvictedForHost, Retirement::ReuseDisabled] {
         let (entry, reservation, _line) =
-            Entry::open(connection(), Protocol::Http1, 3, Some(reason), None);
+            Entry::open(connection(), HttpProtocol::Http1, 3, Some(reason), None);
         let cap = entry.capacity();
         assert!(
             entry
@@ -29,7 +29,7 @@ fn retirement_blocks_reservations_and_preserves_the_first_reason() {
         assert_eq!(closed.end, Some(HttpConnectionEnd::Retired(reason.into())));
         assert!(cap.close(None).is_none());
     }
-    let (entry, reservation, _line) = Entry::open(connection(), Protocol::Http1, 2, None, None);
+    let (entry, reservation, _line) = Entry::open(connection(), HttpProtocol::Http1, 2, None, None);
     let cap = entry.capacity();
     assert!(
         entry
@@ -69,7 +69,7 @@ fn idle_room_follows_reuse_retirement_and_the_last_reader() {
     let mut call = w.sent(next, Body::empty());
     w.received(b"HTTP/1.1 204 No Content\r\n\r\n").unwrap();
     let (_, reader) = call.answer().unwrap();
-    let (other, held, _line) = Entry::open(connection(), Protocol::Http1, 1, None, None);
+    let (other, held, _line) = Entry::open(connection(), HttpProtocol::Http1, 1, None, None);
     other.join(room.clone(), Arc::default(), &Arc::default());
     drop(held);
     assert!(other.idle());
@@ -90,7 +90,7 @@ fn idle_room_follows_reuse_retirement_and_the_last_reader() {
 /// One that is idle beyond the limit of its origin.
 fn excess() -> (Entry, Line, Permits) {
     let room = Permits::default();
-    let (entry, held, line) = Entry::open(connection(), Protocol::Http1, 1, None, None);
+    let (entry, held, line) = Entry::open(connection(), HttpProtocol::Http1, 1, None, None);
     entry.join(room.clone(), Arc::default(), &Arc::default());
     drop(held);
     assert!(entry.eviction() == waiting::Eviction::Excess);

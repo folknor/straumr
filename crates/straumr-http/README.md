@@ -269,7 +269,7 @@ cfg.addresses.insert("localhost", "127.0.0.1:8080".parse()?)?;
   target on, and with it the context and the deadline.
   `Target::preferred_protocol` is what to ask for: over TLS the head of the ALPN
   offer, and on `http` what to speak.
-  Its `route` is a `TransportRoute`: `Origin` with the negotiated `Protocol` for a
+  Its `route` is a `TransportRoute`: `Origin` with the negotiated `HttpProtocol` for a
   stream that reaches the origin, or `Forward` with a `ForwardProxy` for a proxy that takes
   requests in absolute form. That one stays with the connection and gives a `ForwardRequest` (and its
   `ForwardExchange`) for each request.

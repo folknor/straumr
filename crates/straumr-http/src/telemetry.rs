@@ -6,7 +6,7 @@ use straumr_diagnostics::{
     Level::{Debug, Error},
     Metadata as Meta,
 };
-use straumr_dial::Protocol;
+use straumr_dial::HttpProtocol;
 #[test]
 fn task_termination_has_three_distinct_levels() {
     assert_eq!(HttpFailure::TaskCancelled.level(), Level::Debug);
@@ -69,9 +69,9 @@ straumr_diagnostics::events! {Event {
         /// What the client asked the connector for. With HTTP/2 here and HTTP/1.1 as the
         /// `protocol`, a server that was asked over TLS did not choose HTTP/2. A connector
         /// of the application's can have reasons of its own.
-        preferred: Protocol,
+        preferred: HttpProtocol,
         /// What is spoken on it.
-        protocol: Protocol,
+        protocol: HttpProtocol,
     } => Meta::client(Debug, connection),
     /// A connection of an HTTP client takes no more requests, and those that it had are over.
     ///

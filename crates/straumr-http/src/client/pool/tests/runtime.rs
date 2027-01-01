@@ -12,13 +12,14 @@ fn a_parked_runtime_cannot_hold_up_another_runtimes_dial() {
     });
     let (here, end) = one.block_on(async { (home(), deadline()) });
     let first = one
-        .block_on(pool.test_checkout(&a, Protocol::Http2, Shared, &here, None, &end))
+        .block_on(pool.test_checkout(&a, HttpProtocol::Http2, Shared, &here, None, &end))
         .unwrap();
     two.block_on(async {
         let there = home();
         let end = deadline();
         let other =
-            poll_once(pool.test_checkout(&a, Protocol::Http2, Shared, &there, None, &end)).await;
+            poll_once(pool.test_checkout(&a, HttpProtocol::Http2, Shared, &there, None, &end))
+                .await;
         assert!(matches!(other, Some(Ok(Checkout::Dial(_)))));
     });
     drop(first);
@@ -44,20 +45,22 @@ fn a_connection_is_not_shared_between_runtimes() {
     );
     one.block_on(async {
         let Checkout::Dial(ticket) = pool
-            .test_checkout(&a, Protocol::Http1, Shared, &here, None, &end)
+            .test_checkout(&a, HttpProtocol::Http1, Shared, &here, None, &end)
             .await
             .unwrap()
         else {
             panic!()
         };
-        let transport =
-            Transport::origin(futures_lite::io::Cursor::new(Vec::new()), Protocol::Http1);
+        let transport = Transport::origin(
+            futures_lite::io::Cursor::new(Vec::new()),
+            HttpProtocol::Http1,
+        );
         let connected = ticket.connected(transport, &settings(&cfg), end.clock());
         drop(connected.unwrap());
     });
     let mut other = std::pin::pin!(granted(pool.test_checkout(
         &a,
-        Protocol::Http1,
+        HttpProtocol::Http1,
         Shared,
         &there,
         None,

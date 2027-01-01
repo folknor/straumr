@@ -405,7 +405,8 @@ These have changed as well:
 | From 0.0.2 | Now in |
 |---|---|
 | The modules `straumr_http::socket` and `straumr_http::tls` | `straumr_dial::socket` and `straumr_dial::tls` |
-| `Connect`, `Connector`, `Direct`, `Tcp`, `Unix`, `Target`, `OriginHost`, `OriginSession`, `RouteRequirement`, `Transport`, `TransportRoute`, `Duplex`, `Protocol`, `ForwardProxy`, `ForwardExchange`, `PreparedForward` and `Dispatch` of `straumr_http` | `straumr_dial` |
+| `Connect`, `Connector`, `Direct`, `Tcp`, `Unix`, `Target`, `OriginHost`, `OriginSession`, `RouteRequirement`, `Transport`, `TransportRoute`, `Duplex`, `ForwardProxy`, `ForwardExchange`, `PreparedForward` and `Dispatch` of `straumr_http` | `straumr_dial` |
+| `straumr_http::Protocol` | `straumr_dial::HttpProtocol` |
 | `DialContext`, `DialOptions`, `Driver`, `Resolve`, `Resolver`, `TlsPeer`, `TlsPolicy`, `TlsSession` and `TlsStream` of `straumr_http` | `straumr_dial` |
 | `Driver`, `TlsPeer`, `TlsPolicy` and `TlsStream` of `straumr_proxy` | `straumr_dial` |
 | `SafeDebug(&error)` of `straumr_http` | `straumr_base::Shown::new(&error)` |
@@ -420,7 +421,7 @@ These have changed as well:
 - `with_plain_source` of the connector's error is gone. Use `with_source`, and if the `Debug` of the cause is to be shown, implement `straumr_base::QuotesNobody` for its type, with
   `straumr_base::quotes_nobody!()` in its `impl Error`.
 - The caller chooses the protocol for each connection, HTTP/2 included, without a feature. `RouteRequirement::Http1` is for a client that can speak
-  HTTP/1.1 alone. `Protocol` is `HttpProtocol` of straumr-http-core, which has both versions in every build.
+  HTTP/1.1 alone. straumr-dial re-exports `HttpProtocol` from straumr-http-core. It has both versions in every build and is `#[non_exhaustive]`.
 
 ### straumr-http
 
@@ -446,7 +447,7 @@ These have changed as well:
 | `ErrorKind::Socks(reply)` | `ErrorKind::Socks`. The reply is in `straumr_proxy::HandshakeError::Socks`, among the causes |
 | `high-level-client` among the features | Gone. `blocking` and `tokio` each bring the client. Remove it from your manifest |
 
-- `Protocol`, `ProtocolPolicy`, `Reason`, `WireFailure`, `Driver` and `Socket` are `#[non_exhaustive]`, since features add variants to them.
+- `ProtocolPolicy`, `Reason`, `WireFailure`, `Driver` and `Socket` are `#[non_exhaustive]`, since features add variants to them.
   A `match` needs an arm for the rest.
 - `Response::coding` says whether the body was decoded, and if not why. `Error::ran_out`, `connection_loss` and `ErrorKind::party` say more about a failure.
 - If the reader of a request body gets no place or no thread, or a login provider of a proxy fails, that is `ErrorKind::Local`, with the new `LocalKind::ReaderAdmission`, `ReaderThread`, `LoginProvider` and

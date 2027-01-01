@@ -4,7 +4,7 @@ use std::{
     thread,
     time::Instant,
 };
-use straumr_dial::{Protocol, TlsPolicy};
+use straumr_dial::{HttpProtocol, TlsPolicy};
 use straumr_http::{self as http, Body, Method, Request};
 use straumr_pki::RootCertStore;
 use straumr_server::{
@@ -215,7 +215,7 @@ fn family_blocking_http1_and_connect() {
         ))
         .unwrap();
         let response = client.send(Request::get(&url(address)).unwrap()).unwrap();
-        assert_eq!(response.protocol, Protocol::Http1);
+        assert_eq!(response.protocol, HttpProtocol::Http1);
         assert_eq!(response.status, 200);
         assert_eq!(response.text().unwrap(), "family");
         drop(client);
@@ -294,11 +294,11 @@ mod asynchronous {
         task::JoinHandle,
     };
 
-    async fn origin(protocol: Protocol) -> (SocketAddr, RootCertStore, JoinHandle<()>) {
+    async fn origin(protocol: HttpProtocol) -> (SocketAddr, RootCertStore, JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let OriginTls { both, http1, roots } = identities();
-        let acceptor = if protocol == Protocol::Http2 {
+        let acceptor = if protocol == HttpProtocol::Http2 {
             both
         } else {
             http1
@@ -335,10 +335,9 @@ mod asynchronous {
 
     #[tokio::test]
     async fn family_versions_and_connect() {
-        for (way, protocol) in Way::ALL
-            .into_iter()
-            .flat_map(|way| [Protocol::Http1, Protocol::Http2].map(|protocol| (way, protocol)))
-        {
+        for (way, protocol) in Way::ALL.into_iter().flat_map(|way| {
+            [HttpProtocol::Http1, HttpProtocol::Http2].map(|protocol| (way, protocol))
+        }) {
             let (address, roots, server) = origin(protocol).await;
             let proxy = way.tunnel(address, 1);
             let client = http::Client::try_tokio(newer(client_config(
@@ -363,7 +362,7 @@ mod asynchronous {
 
     #[tokio::test]
     async fn family_streaming() {
-        for protocol in [Protocol::Http1, Protocol::Http2] {
+        for protocol in [HttpProtocol::Http1, HttpProtocol::Http2] {
             let (address, roots, server) = origin(protocol).await;
             let client = http::Client::try_tokio(newer(client_config(roots, None))).unwrap();
             let request = Request::new(Method::POST, &format!("{}/echo", url(address)))
@@ -375,7 +374,7 @@ mod asynchronous {
                 (200, protocol)
             );
             let chunked = response.headers.contains_key("transfer-encoding");
-            assert_eq!(chunked, protocol == Protocol::Http1);
+            assert_eq!(chunked, protocol == HttpProtocol::Http1);
             let mut data = Vec::new();
             while let Some(chunk) = response.chunk().await.unwrap() {
                 data.extend(chunk);
@@ -389,7 +388,7 @@ mod asynchronous {
 
     #[tokio::test]
     async fn family_websocket_tls() {
-        let (address, roots, server) = origin(Protocol::Http1).await;
+        let (address, roots, server) = origin(HttpProtocol::Http1).await;
         woken_within(patience(), async {
             let socket = TcpStream::connect(address).await.unwrap();
             let stream =
@@ -449,7 +448,7 @@ mod asynchronous {
                 .unwrap();
             assert_eq!(
                 (response.status.as_u16(), response.protocol),
-                (200, Protocol::Http2)
+                (200, HttpProtocol::Http2)
             );
             assert_eq!(response.text().await.unwrap(), "family");
 
@@ -475,7 +474,7 @@ mod asynchronous {
 
     #[tokio::test]
     async fn family_ureq_to_tokio_server() {
-        let (address, roots, server) = origin(Protocol::Http1).await;
+        let (address, roots, server) = origin(HttpProtocol::Http1).await;
         tokio::task::spawn_blocking(move || {
             let agent = ureq_agent(roots);
             let mut response = agent.get(url(address)).call().unwrap();
@@ -604,7 +603,7 @@ fn family_http2_without_a_runtime() {
                         .body(Body::tokio(PAYLOAD, None))
                 };
                 let response = client.send(request).await.unwrap();
-                assert_eq!(response.protocol, Protocol::Http2);
+                assert_eq!(response.protocol, HttpProtocol::Http2);
                 let want = if n % 2 == 0 { b"family" } else { PAYLOAD };
                 assert_eq!(response.bytes().await.unwrap(), want);
             })

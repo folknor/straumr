@@ -115,7 +115,7 @@ impl straumr_dial::Connector for Connector {
             room.full.store(first, SeqCst);
             Ok(straumr_dial::Transport::origin(
                 near,
-                straumr_dial::Protocol::Http1,
+                straumr_dial::HttpProtocol::Http1,
             ))
         })
     }

@@ -14,7 +14,7 @@ use std::{
     time::Duration,
 };
 use straumr_base::time::Timeout;
-use straumr_dial::{Connect, Connector, Protocol, Target, Transport};
+use straumr_dial::{Connect, Connector, HttpProtocol, Target, Transport};
 use straumr_http::model::{
     HttpConnectionEnd as End, HttpFailure, HttpLimit, HttpRetiredProtocol,
     HttpRetirement as Retirement,
@@ -262,7 +262,7 @@ impl AsyncWrite for Wire {
 }
 impl Connector for Wire {
     fn connect(&self, _: Target) -> Connect<'_> {
-        Box::pin(async { Ok(Transport::origin(self.clone(), Protocol::Http2)) })
+        Box::pin(async { Ok(Transport::origin(self.clone(), HttpProtocol::Http2)) })
     }
 }
 

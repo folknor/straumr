@@ -39,9 +39,9 @@ impl Connector for Peers {
                 })),
             };
             let protocol = if way == 7 {
-                Protocol::Http1
+                HttpProtocol::Http1
             } else {
-                Protocol::Http2
+                HttpProtocol::Http2
             };
             Ok(Transport::origin(io, protocol))
         })

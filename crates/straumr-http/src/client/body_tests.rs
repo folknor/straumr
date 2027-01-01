@@ -44,7 +44,7 @@ fn a_reported_failure_keeps_its_progress() {
         },
         status: StatusCode::OK,
         url,
-        protocol: Protocol::Http1,
+        protocol: HttpProtocol::Http1,
         handshake: None,
         headers: HeaderMap::new(),
         redirect_refused: None,

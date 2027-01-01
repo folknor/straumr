@@ -29,7 +29,7 @@ use straumr_fuzz_engine::{
     Marks, Rng, Seed, Target, edit,
     wire::{Answer, End, Wire},
 };
-use straumr_http::straumr_dial::{Connect, Connector, Protocol, Transport};
+use straumr_http::straumr_dial::{Connect, Connector, HttpProtocol, Transport};
 use straumr_http::{
     Client, Clock, Config, DecodeError, DecodedBytes, Error, ErrorKind, LimitKind, Request, Sleep,
     WireBytes,
@@ -261,8 +261,8 @@ struct Single(Mutex<Option<Peer>>);
 impl Connector for Single {
     fn connect(&self, target: straumr_http::straumr_dial::Target) -> Connect<'_> {
         let peer = self.0.lock().unwrap().take().expect("one connection");
-        assert_eq!(target.preferred_protocol, Protocol::Http1);
-        Box::pin(async move { Ok(Transport::origin(peer, Protocol::Http1)) })
+        assert_eq!(target.preferred_protocol, HttpProtocol::Http1);
+        Box::pin(async move { Ok(Transport::origin(peer, HttpProtocol::Http1)) })
     }
 }
 

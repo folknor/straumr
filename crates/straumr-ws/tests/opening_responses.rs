@@ -1136,7 +1136,7 @@ async fn failed_opening_write_finds_a_reply_through_the_dialler() {
         pin::Pin,
         task::{Context, Poll, ready},
     };
-    use straumr_dial::{Connect, Connector, Protocol, Target, Transport};
+    use straumr_dial::{Connect, Connector, HttpProtocol, Target, Transport};
     use straumr_ws::{DialError, Dialer};
 
     struct Broken {
@@ -1177,7 +1177,7 @@ async fn failed_opening_write_finds_a_reply_through_the_dialler() {
             Box::pin(async {
                 let (socket, _server) = answered_unheard();
                 let broken = Broken { socket, _server };
-                Ok(Transport::origin(broken, Protocol::Http1))
+                Ok(Transport::origin(broken, HttpProtocol::Http1))
             })
         }
     }
@@ -1195,7 +1195,7 @@ async fn failed_opening_write_finds_a_reply_through_the_dialler() {
 #[test]
 fn failed_opening_write_preserves_the_diallers_tls_peer() {
     use std::io::{self, ErrorKind};
-    use straumr_dial::{Connect, Connector, Protocol, Target, TlsPeer, Transport};
+    use straumr_dial::{Connect, Connector, HttpProtocol, Target, TlsPeer, Transport};
     use straumr_tls::tls::{AlertDescription, Error as TlsError};
     use straumr_ws::{DialError, Dialer};
 
@@ -1220,7 +1220,7 @@ fn failed_opening_write_preserves_the_diallers_tls_peer() {
         fn connect(&self, _: Target) -> Connect<'_> {
             Box::pin(async {
                 let stream = futures_lite::io::AssertAsync::new(Rejecting);
-                Ok(Transport::origin_tls(stream, Protocol::Http1, None))
+                Ok(Transport::origin_tls(stream, HttpProtocol::Http1, None))
             })
         }
     }

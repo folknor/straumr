@@ -18,7 +18,7 @@ use straumr_base::entropy::{EntropySource, OsRng};
 use straumr_base::time::{Clock, Cutoff};
 use straumr_dial::{
     ConnectError, Connector, ConnectorStage, DialContext, DialOptions, Direct, Driver, Duplex,
-    Protocol, Resolver, Target, TlsPeer, TlsPolicy, TunnelParts,
+    HttpProtocol, Resolver, Target, TlsPeer, TlsPolicy, TunnelParts,
     socket::DnsPool,
     straumr_tls::tls::{Error as TlsError, HandshakeInfo},
 };
@@ -505,7 +505,7 @@ impl Dialer {
         let target = Target {
             origin,
             address: self.address,
-            preferred_protocol: Protocol::Http1,
+            preferred_protocol: HttpProtocol::Http1,
             context,
             driver,
             deadline,

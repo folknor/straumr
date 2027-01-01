@@ -12,7 +12,7 @@ async fn pending_dial_counts_against_host_and_global_limits_until_cancelled() {
     let home = home();
     let end = deadline();
     let dial = pool
-        .test_checkout(&a, Protocol::Http1, Shared, &home, None, &end)
+        .test_checkout(&a, HttpProtocol::Http1, Shared, &home, None, &end)
         .await
         .unwrap();
     for (k, limit) in [
@@ -20,7 +20,7 @@ async fn pending_dial_counts_against_host_and_global_limits_until_cancelled() {
         (&b, PoolLimit::Connections),
     ] {
         assert_eq!(
-            pool.test_checkout(k, Protocol::Http1, Shared, &home, None, &end)
+            pool.test_checkout(k, HttpProtocol::Http1, Shared, &home, None, &end)
                 .await
                 .err()
                 .unwrap()
@@ -30,7 +30,7 @@ async fn pending_dial_counts_against_host_and_global_limits_until_cancelled() {
     }
     drop(dial);
     assert!(matches!(
-        pool.test_checkout(&a, Protocol::Http1, Shared, &home, None, &end)
+        pool.test_checkout(&a, HttpProtocol::Http1, Shared, &home, None, &end)
             .await,
         Ok(Checkout::Dial(..))
     ));
@@ -45,8 +45,16 @@ async fn a_held_dial_has_bounded_waiters_and_cancellation_reclaims_admission() {
     let home = home();
     let end = deadline();
     let [way, _] = two_ways();
-    let checkout =
-        || pool.test_checkout(&a, Protocol::Http2, Chosen(way.clone()), &home, None, &end);
+    let checkout = || {
+        pool.test_checkout(
+            &a,
+            HttpProtocol::Http2,
+            Chosen(way.clone()),
+            &home,
+            None,
+            &end,
+        )
+    };
     let Checkout::Dial(ticket) = checkout().await.unwrap() else {
         panic!()
     };
@@ -77,18 +85,18 @@ async fn h2_waiters_share_only_overlapping_failures_in_their_partition() {
     let [way, other] = two_ways();
     let path = || Chosen(way.clone());
     let Checkout::Dial(ticket) = pool
-        .test_checkout(&a, Protocol::Http2, path(), &home, None, &end)
+        .test_checkout(&a, HttpProtocol::Http2, path(), &home, None, &end)
         .await
         .unwrap()
     else {
         panic!()
     };
     let mut waiter =
-        std::pin::pin!(pool.test_checkout(&a, Protocol::Http2, path(), &home, None, &end));
+        std::pin::pin!(pool.test_checkout(&a, HttpProtocol::Http2, path(), &home, None, &end));
     assert!(poll_once(&mut waiter).await.is_none());
     let expired = end.within(Duration::ZERO);
     assert_eq!(
-        pool.test_checkout(&a, Protocol::Http2, path(), &home, None, &expired)
+        pool.test_checkout(&a, HttpProtocol::Http2, path(), &home, None, &expired)
             .await
             .err()
             .unwrap()
@@ -100,12 +108,12 @@ async fn h2_waiters_share_only_overlapping_failures_in_their_partition() {
     )));
     assert_eq!(waiter.await.err().unwrap().kind(), ErrorKind::Connect);
     assert!(matches!(
-        pool.test_checkout(&a, Protocol::Http2, Chosen(other), &home, None, &end)
+        pool.test_checkout(&a, HttpProtocol::Http2, Chosen(other), &home, None, &end)
             .await,
         Ok(Checkout::Dial(..))
     ));
     assert!(matches!(
-        pool.test_checkout(&a, Protocol::Http2, path(), &home, None, &end)
+        pool.test_checkout(&a, HttpProtocol::Http2, path(), &home, None, &end)
             .await,
         Ok(Checkout::Dial(..))
     ));
@@ -119,7 +127,14 @@ async fn h2_waiters_keep_the_failure_of_their_own_dial() {
     let end = deadline();
     let [one, two] = two_ways();
     let checkout = |way: &RouteId| {
-        pool.test_checkout(&a, Protocol::Http2, Chosen(way.clone()), &home, None, &end)
+        pool.test_checkout(
+            &a,
+            HttpProtocol::Http2,
+            Chosen(way.clone()),
+            &home,
+            None,
+            &end,
+        )
     };
     let Checkout::Dial(first) = checkout(&one).await.unwrap() else {
         panic!()
@@ -152,12 +167,22 @@ async fn an_http1_fallback_does_not_split_a_dial_on_another_route() {
     let end = deadline();
     let [one, two] = two_ways();
     let checkout = |way: &RouteId| {
-        pool.test_checkout(&a, Protocol::Http2, Chosen(way.clone()), &home, None, &end)
+        pool.test_checkout(
+            &a,
+            HttpProtocol::Http2,
+            Chosen(way.clone()),
+            &home,
+            None,
+            &end,
+        )
     };
     let Checkout::Dial(first) = checkout(&one).await.unwrap() else {
         panic!()
     };
-    let transport = Transport::origin(futures_lite::io::Cursor::new(Vec::new()), Protocol::Http1);
+    let transport = Transport::origin(
+        futures_lite::io::Cursor::new(Vec::new()),
+        HttpProtocol::Http1,
+    );
     let held = first
         .connected(transport, &settings(&cfg), end.clock())
         .unwrap();
@@ -182,7 +207,8 @@ async fn after_an_http1_fallback_everybody_dials_at_once() {
     let a = key("a.test");
     let home = home();
     let end = deadline();
-    let checkout = || Box::pin(pool.test_checkout(&a, Protocol::Http2, Shared, &home, None, &end));
+    let checkout =
+        || Box::pin(pool.test_checkout(&a, HttpProtocol::Http2, Shared, &home, None, &end));
     let Checkout::Dial(first) = checkout().await.unwrap() else {
         panic!()
     };
@@ -190,7 +216,10 @@ async fn after_an_http1_fallback_everybody_dials_at_once() {
     for waiter in &mut waiters {
         assert!(poll_once(waiter).await.is_none());
     }
-    let transport = Transport::origin(futures_lite::io::Cursor::new(Vec::new()), Protocol::Http1);
+    let transport = Transport::origin(
+        futures_lite::io::Cursor::new(Vec::new()),
+        HttpProtocol::Http1,
+    );
     let held = first
         .connected(transport, &settings(&cfg), end.clock())
         .unwrap();
@@ -211,7 +240,8 @@ async fn after_an_http1_fallback_nobody_waits_for_a_turn() {
     let a = key("a.test");
     let home = home();
     let end = deadline();
-    let checkout = || Box::pin(pool.test_checkout(&a, Protocol::Http2, Shared, &home, None, &end));
+    let checkout =
+        || Box::pin(pool.test_checkout(&a, HttpProtocol::Http2, Shared, &home, None, &end));
     let Checkout::Dial(first) = checkout().await.unwrap() else {
         panic!()
     };
@@ -220,12 +250,15 @@ async fn after_an_http1_fallback_nobody_waits_for_a_turn() {
     let waiter = tokio::spawn({
         let (pool, a, home, end) = (Arc::clone(&pool), Arc::clone(&a), home.clone(), end.clone());
         async move {
-            pool.test_checkout(&a, Protocol::Http2, Shared, &home, None, &end)
+            pool.test_checkout(&a, HttpProtocol::Http2, Shared, &home, None, &end)
                 .await
         }
     });
     tokio::task::yield_now().await;
-    let transport = Transport::origin(futures_lite::io::Cursor::new(Vec::new()), Protocol::Http1);
+    let transport = Transport::origin(
+        futures_lite::io::Cursor::new(Vec::new()),
+        HttpProtocol::Http1,
+    );
     let begun = tokio::time::Instant::now();
     let _held = first
         .connected(transport, &settings(&cfg), end.clock())
@@ -244,11 +277,14 @@ async fn who_finds_a_place_at_once_never_waits() {
     let a = key("a.test");
     let home = home();
     let end = deadline();
-    let checkout = || pool.test_checkout(&a, Protocol::Http2, Shared, &home, None, &end);
+    let checkout = || pool.test_checkout(&a, HttpProtocol::Http2, Shared, &home, None, &end);
     let Checkout::Dial(first) = checkout().await.unwrap() else {
         panic!()
     };
-    let transport = Transport::origin(futures_lite::io::Cursor::new(Vec::new()), Protocol::Http2);
+    let transport = Transport::origin(
+        futures_lite::io::Cursor::new(Vec::new()),
+        HttpProtocol::Http2,
+    );
     let _held = first
         .connected(transport, &settings(&cfg), end.clock())
         .unwrap();
@@ -270,14 +306,15 @@ async fn a_place_that_comes_free_is_used_beside_a_dial() {
     let a = key("a.test");
     let home = home();
     let end = deadline();
-    let checkout = || Box::pin(pool.test_checkout(&a, Protocol::Http2, Shared, &home, None, &end));
+    let checkout =
+        || Box::pin(pool.test_checkout(&a, HttpProtocol::Http2, Shared, &home, None, &end));
     let Checkout::Dial(first) = checkout().await.unwrap() else {
         panic!()
     };
     let (io, _peer) = tokio::io::duplex(4096);
     let transport = Transport::origin(
         tokio_util::compat::TokioAsyncReadCompatExt::compat(io),
-        Protocol::Http2,
+        HttpProtocol::Http2,
     );
     let held = first
         .connected(transport, &settings(&cfg), end.clock())
@@ -319,7 +356,7 @@ async fn callers_that_come_back_take_turns_with_those_that_wait() {
         let home = home();
         let end = Cutoff::after(Driver::Tokio.clock(), straumr_base::time::Timeout::Off);
         let Checkout::Dial(first) = pool
-            .test_checkout(&a, Protocol::Http2, Shared, &home, None, &end)
+            .test_checkout(&a, HttpProtocol::Http2, Shared, &home, None, &end)
             .await
             .unwrap()
         else {
@@ -328,20 +365,20 @@ async fn callers_that_come_back_take_turns_with_those_that_wait() {
         let (io, _peer) = tokio::io::duplex(4096);
         let transport = Transport::origin(
             tokio_util::compat::TokioAsyncReadCompatExt::compat(io),
-            Protocol::Http2,
+            HttpProtocol::Http2,
         );
         let held = first
             .connected(transport, &settings(&cfg), end.clock())
             .unwrap();
         let Checkout::Reused(other) = pool
-            .test_checkout(&a, Protocol::Http2, Shared, &home, None, &end)
+            .test_checkout(&a, HttpProtocol::Http2, Shared, &home, None, &end)
             .await
             .unwrap()
         else {
             panic!()
         };
         let Checkout::Dial(stalled) = pool
-            .test_checkout(&a, Protocol::Http2, Shared, &home, None, &end)
+            .test_checkout(&a, HttpProtocol::Http2, Shared, &home, None, &end)
             .await
             .unwrap()
         else {
@@ -355,7 +392,7 @@ async fn callers_that_come_back_take_turns_with_those_that_wait() {
             callers.spawn(async move {
                 loop {
                     let place = pool
-                        .test_checkout(&a, Protocol::Http2, Shared, &home, None, &end)
+                        .test_checkout(&a, HttpProtocol::Http2, Shared, &home, None, &end)
                         .await;
                     let place = match place.unwrap() {
                         Checkout::Reused(place) => place,
@@ -410,7 +447,8 @@ async fn h2_waiters_wake_as_places_come_free_during_a_dial() {
     let a = key("a.test");
     let home = home();
     let end = deadline();
-    let checkout = || Box::pin(pool.test_checkout(&a, Protocol::Http2, Shared, &home, None, &end));
+    let checkout =
+        || Box::pin(pool.test_checkout(&a, HttpProtocol::Http2, Shared, &home, None, &end));
     let Checkout::Dial(first) = checkout().await.unwrap() else {
         panic!()
     };
@@ -422,7 +460,7 @@ async fn h2_waiters_wake_as_places_come_free_during_a_dial() {
     let (io, _peer) = tokio::io::duplex(4096);
     let transport = Transport::origin(
         tokio_util::compat::TokioAsyncReadCompatExt::compat(io),
-        Protocol::Http2,
+        HttpProtocol::Http2,
     );
     let held = first
         .connected(transport, &settings(&cfg), end.clock())
@@ -449,15 +487,16 @@ async fn h2_waiters_wake_as_places_come_free_during_a_dial() {
 /// from before are for the rest.
 #[tokio::test(start_paused = true)]
 async fn a_second_attempt_waits_only_for_connections_after_the_loss() {
-    for protocol in [Protocol::Http1, Protocol::Http2] {
+    for protocol in [HttpProtocol::Http1, HttpProtocol::Http2] {
         let mut cfg = Config::default();
         cfg.limits.h2_streams(crate::StreamCount(1)).unwrap();
         let pool = Pool::new(&cfg, ClientPurpose::Application);
         let a = key("a.test");
         let home = home();
         let end = deadline();
-        let checkout =
-            |after| Box::pin(pool.test_checkout(&a, Protocol::Http2, Shared, &home, after, &end));
+        let checkout = |after| {
+            Box::pin(pool.test_checkout(&a, HttpProtocol::Http2, Shared, &home, after, &end))
+        };
         let mut peers = Vec::new();
         let mut connected = |dial, protocol| {
             let Checkout::Dial(ticket) = dial else {
@@ -479,7 +518,7 @@ async fn a_second_attempt_waits_only_for_connections_after_the_loss() {
         let dial = poll_once(&mut first).await.expect("nothing to wait for");
         let mut second = checkout(Some(after));
         assert!(poll_once(&mut second).await.is_none());
-        let held = connected(dial.unwrap(), Protocol::Http2);
+        let held = connected(dial.unwrap(), HttpProtocol::Http2);
         // There is no place for it, so it dials, and that hangs.
         let stalled = second.await.unwrap();
         assert!(matches!(stalled, Checkout::Dial(_)));
@@ -516,16 +555,19 @@ async fn h2_waiter_uses_checked_in_capacity() {
     let home = home();
     let end = deadline();
     let Checkout::Dial(ticket) = pool
-        .test_checkout(&a, Protocol::Http2, Shared, &home, None, &end)
+        .test_checkout(&a, HttpProtocol::Http2, Shared, &home, None, &end)
         .await
         .unwrap()
     else {
         panic!()
     };
     let mut waiter =
-        std::pin::pin!(pool.test_checkout(&a, Protocol::Http2, Shared, &home, None, &end));
+        std::pin::pin!(pool.test_checkout(&a, HttpProtocol::Http2, Shared, &home, None, &end));
     assert!(poll_once(&mut waiter).await.is_none());
-    let transport = Transport::origin(futures_lite::io::Cursor::new(Vec::new()), Protocol::Http2);
+    let transport = Transport::origin(
+        futures_lite::io::Cursor::new(Vec::new()),
+        HttpProtocol::Http2,
+    );
     let reservation = ticket
         .connected(transport, &settings(&cfg), end.clock())
         .unwrap();
@@ -542,13 +584,17 @@ async fn an_unasked_h2_connection_is_shared_but_its_dial_is_not() {
     let a = key("a.test");
     let home = home();
     let end = deadline();
-    let checkout = || Box::pin(pool.test_checkout(&a, Protocol::Http1, Shared, &home, None, &end));
+    let checkout =
+        || Box::pin(pool.test_checkout(&a, HttpProtocol::Http1, Shared, &home, None, &end));
     let Checkout::Dial(first) = checkout().await.unwrap() else {
         panic!()
     };
     let second = poll_once(checkout()).await.expect("waits for a dial");
     assert!(matches!(second, Ok(Checkout::Dial(_))));
-    let transport = Transport::origin(futures_lite::io::Cursor::new(Vec::new()), Protocol::Http2);
+    let transport = Transport::origin(
+        futures_lite::io::Cursor::new(Vec::new()),
+        HttpProtocol::Http2,
+    );
     let held = first.connected(transport, &settings(&cfg), end.clock());
     let _held = held.unwrap();
     assert!(matches!(checkout().await, Ok(Checkout::Reused(_))));
@@ -567,13 +613,17 @@ async fn h2_requests_dial_at_once_when_reuse_is_disabled() {
     let a = key("a.test");
     let home = home();
     let end = deadline();
-    let checkout = || Box::pin(pool.test_checkout(&a, Protocol::Http2, Shared, &home, None, &end));
+    let checkout =
+        || Box::pin(pool.test_checkout(&a, HttpProtocol::Http2, Shared, &home, None, &end));
     let Checkout::Dial(first) = checkout().await.unwrap() else {
         panic!()
     };
     let second = poll_once(checkout()).await;
     assert!(matches!(second, Some(Ok(Checkout::Dial(_)))));
-    let transport = Transport::origin(futures_lite::io::Cursor::new(Vec::new()), Protocol::Http2);
+    let transport = Transport::origin(
+        futures_lite::io::Cursor::new(Vec::new()),
+        HttpProtocol::Http2,
+    );
     let held = first
         .connected(transport, &settings(&cfg), end.clock())
         .unwrap();
@@ -600,19 +650,21 @@ async fn a_slot_goes_to_the_caller_that_made_room_for_it() {
         let home = home();
         let end = deadline();
         let Checkout::Dial(ticket) = pool
-            .test_checkout(&a, Protocol::Http1, Shared, &home, None, &end)
+            .test_checkout(&a, HttpProtocol::Http1, Shared, &home, None, &end)
             .await
             .unwrap()
         else {
             panic!()
         };
-        let transport =
-            Transport::origin(futures_lite::io::Cursor::new(Vec::new()), Protocol::Http1);
+        let transport = Transport::origin(
+            futures_lite::io::Cursor::new(Vec::new()),
+            HttpProtocol::Http1,
+        );
         let connected = ticket.connected(transport, &settings(&cfg), end.clock());
         drop(connected.unwrap());
         let mut first = std::pin::pin!(granted(pool.test_checkout(
             &b,
-            Protocol::Http1,
+            HttpProtocol::Http1,
             Shared,
             &home,
             None,
@@ -625,7 +677,8 @@ async fn a_slot_goes_to_the_caller_that_made_room_for_it() {
                 tokio::task::yield_now().await;
             }
             let second =
-                poll_once(pool.test_checkout(c, Protocol::Http1, Shared, &home, None, &end)).await;
+                poll_once(pool.test_checkout(c, HttpProtocol::Http1, Shared, &home, None, &end))
+                    .await;
             let refused = second.expect("a wait nothing can end").err();
             assert_eq!(
                 refused.unwrap().kind(),
@@ -652,7 +705,14 @@ async fn parked_turns(turn: Duration) {
     let end = Cutoff::after(Driver::Tokio.clock(), Duration::from_secs(60));
     let [idle, way] = two_ways();
     let checkout = |way: &RouteId| {
-        Box::pin(pool.test_checkout(&a, Protocol::Http2, Chosen(way.clone()), &home, None, &end))
+        Box::pin(pool.test_checkout(
+            &a,
+            HttpProtocol::Http2,
+            Chosen(way.clone()),
+            &home,
+            None,
+            &end,
+        ))
     };
     let mut held = Vec::new();
     let mut peers = Vec::new();
@@ -662,7 +722,7 @@ async fn parked_turns(turn: Duration) {
         };
         let (io, peer) = tokio::io::duplex(4096);
         let io = tokio_util::compat::TokioAsyncReadCompatExt::compat(io);
-        let transport = Transport::origin(io, Protocol::Http2);
+        let transport = Transport::origin(io, HttpProtocol::Http2);
         let connected = ticket.connected(transport, &settings(&cfg), end.clock());
         held.push(connected.unwrap());
         peers.push(peer);

@@ -538,7 +538,7 @@ struct Last(bool);
 impl Engine for Last {
     type Key = ();
     type Upload = ();
-    const PROTOCOL: Protocol = Protocol::Http2;
+    const PROTOCOL: HttpProtocol = HttpProtocol::Http2;
     const RESET: Option<Retirement> = None;
     fn limit(&self) -> usize {
         2
@@ -574,7 +574,7 @@ fn idle_expiry_never_retires_a_reserved_connection() {
     let step = Duration::from_secs(1);
     let wire = http1::H1Engine::new(&cfg, None);
     let (entry, first, _line) =
-        Entry::open(connection(), Protocol::Http1, wire.limit(), None, None);
+        Entry::open(connection(), HttpProtocol::Http1, wire.limit(), None, None);
     let mut s = Session::new(wire, cfg, entry.capacity(), Security::Hop(Hop::Plain));
     // Nothing to expire while the first caller holds the connection. Its
     // reservation is dropped unused, and only then does the time run.

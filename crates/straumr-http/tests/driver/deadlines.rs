@@ -47,7 +47,7 @@ impl Clock for Recorder {
 }
 
 /// Every timeout off, or as long as a finite one can be.
-fn patient(protocol: Protocol, timeout: Timeout, clock: &Arc<Recorder>) -> Config {
+fn patient(protocol: HttpProtocol, timeout: Timeout, clock: &Arc<Recorder>) -> Config {
     let positive = match timeout {
         Timeout::Off => Timeout::Off,
         Timeout::After(t) => Timeout::After(NonZeroDuration::new(t).unwrap()),
@@ -115,8 +115,8 @@ fn late_h2_peer(clock: Arc<Recorder>) -> (String, thread::JoinHandle<()>) {
         drop(io::copy(s, &mut io::sink()));
     })
 }
-fn first_request(protocol: Protocol, url: &str) -> Request {
-    if protocol != Protocol::Http1 {
+fn first_request(protocol: HttpProtocol, url: &str) -> Request {
+    if protocol != HttpProtocol::Http1 {
         return Request::get(url).unwrap();
     }
     let mut request = Request::new(Method::POST, url)
@@ -131,9 +131,9 @@ fn driver_timeouts_can_be_off_or_huge() {
         for &protocol in PROTOCOLS {
             let clock = Recorder::new(Driver::Blocking);
             let (url, peer) = match protocol {
-                Protocol::Http1 => late_h1_peer(Arc::clone(&clock)),
+                HttpProtocol::Http1 => late_h1_peer(Arc::clone(&clock)),
                 #[cfg(feature = "h2")]
-                Protocol::Http2 => late_h2_peer(Arc::clone(&clock)),
+                HttpProtocol::Http2 => late_h2_peer(Arc::clone(&clock)),
                 _ => unreachable!("{protocol:?}"),
             };
             let client = BlockingClient::try_new(patient(protocol, timeout, &clock)).unwrap();
@@ -162,9 +162,9 @@ fn tokio_timeouts_can_be_off_or_huge() {
         for &protocol in PROTOCOLS {
             let clock = runtime.block_on(async { Recorder::new(Driver::Tokio) });
             let (url, peer) = match protocol {
-                Protocol::Http1 => late_h1_peer(Arc::clone(&clock)),
+                HttpProtocol::Http1 => late_h1_peer(Arc::clone(&clock)),
                 #[cfg(feature = "h2")]
-                Protocol::Http2 => late_h2_peer(Arc::clone(&clock)),
+                HttpProtocol::Http2 => late_h2_peer(Arc::clone(&clock)),
                 _ => unreachable!("{protocol:?}"),
             };
             runtime.block_on(async {
@@ -656,7 +656,7 @@ fn driver_deadline_reaches_connector_and_late_success_is_dropped() {
                 clock.advance(T * 2);
                 Ok(Transport::origin(
                     futures_lite::io::Cursor::new(Vec::new()),
-                    Protocol::Http1,
+                    HttpProtocol::Http1,
                 ))
             })
         }

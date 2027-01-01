@@ -511,13 +511,13 @@ impl Idle {
 /// Only a dial that can serve several callers is worth waiting for.
 /// Once the last HTTP/1 fallback leaves the route we can try sharing again.
 pub(crate) fn shares(
-    preferred: crate::Protocol,
-    live: impl Iterator<Item = crate::Protocol>,
+    preferred: crate::HttpProtocol,
+    live: impl Iterator<Item = crate::HttpProtocol>,
 ) -> bool {
-    preferred != crate::Protocol::Http1 && !fell_back(live)
+    preferred != crate::HttpProtocol::Http1 && !fell_back(live)
 }
-pub(crate) fn fell_back(mut live: impl Iterator<Item = crate::Protocol>) -> bool {
-    live.any(|p| p == crate::Protocol::Http1)
+pub(crate) fn fell_back(mut live: impl Iterator<Item = crate::HttpProtocol>) -> bool {
+    live.any(|p| p == crate::HttpProtocol::Http1)
 }
 
 /// Decide which entry to remove before admitting one more. All observations

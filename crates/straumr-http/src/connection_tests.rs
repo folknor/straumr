@@ -10,7 +10,7 @@ fn target(url: &str) -> Target {
     Target {
         origin: OriginHost::from_url(Url::parse(url).unwrap()).unwrap(),
         address: Some("127.0.0.1:1".parse().unwrap()),
-        preferred_protocol: Protocol::Http1,
+        preferred_protocol: HttpProtocol::Http1,
         context: DialContext::new(DialOptions::default()),
         driver: Driver::Blocking,
         deadline: Cutoff::after(Driver::Blocking.clock(), straumr_test_support::patience()),

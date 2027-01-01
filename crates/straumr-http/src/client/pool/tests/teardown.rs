@@ -19,18 +19,21 @@ async fn a_cancelled_dial_gives_up_its_slot_before_the_gate() {
     let home = home();
     let end = deadline();
     let Checkout::Dial(ticket) = pool
-        .test_checkout(&a, Protocol::Http2, Shared, &home, None, &end)
+        .test_checkout(&a, HttpProtocol::Http2, Shared, &home, None, &end)
         .await
         .unwrap()
     else {
         panic!()
     };
-    let transport = Transport::origin(futures_lite::io::Cursor::new(Vec::new()), Protocol::Http2);
+    let transport = Transport::origin(
+        futures_lite::io::Cursor::new(Vec::new()),
+        HttpProtocol::Http2,
+    );
     let connected = ticket.connected(transport, &settings(&cfg), end.clock());
     drop(connected.unwrap());
     let mut first = Box::pin(granted(pool.test_checkout(
         &b,
-        Protocol::Http2,
+        HttpProtocol::Http2,
         Shared,
         &home,
         None,
@@ -41,7 +44,8 @@ async fn a_cancelled_dial_gives_up_its_slot_before_the_gate() {
         slots: Arc::clone(&pool.slots),
         room: std::sync::OnceLock::new(),
     });
-    let mut second = Box::pin(pool.test_checkout(&b, Protocol::Http2, Shared, &home, None, &end));
+    let mut second =
+        Box::pin(pool.test_checkout(&b, HttpProtocol::Http2, Shared, &home, None, &end));
     let waker = Arc::clone(&behind).into();
     let polled = second.as_mut().poll(&mut Context::from_waker(&waker));
     assert!(polled.is_pending(), "waits for the gate");
@@ -62,7 +66,8 @@ async fn a_waker_that_panics_at_the_gate_keeps_nobody_out() {
     }
     let pool = Pool::new(&Config::default(), ClientPurpose::Application);
     let (a, home, end) = (key("a.test"), home(), deadline());
-    let checkout = || Box::pin(pool.test_checkout(&a, Protocol::Http2, Shared, &home, None, &end));
+    let checkout =
+        || Box::pin(pool.test_checkout(&a, HttpProtocol::Http2, Shared, &home, None, &end));
     let dial = checkout().await.unwrap();
     let (mut second, mut third) = (checkout(), checkout());
     let (waker, worst) = straumr_test_support::hostile::waker();
@@ -89,7 +94,7 @@ async fn a_panic_with_the_pool_costs_nobody_else_a_connection() {
     cfg.limits.connections = crate::ConnectionCount::new(1).unwrap();
     let pool = Pool::new(&cfg, ClientPurpose::Application);
     let (a, home, end) = (key("a.test"), home(), deadline());
-    let checkout = || pool.test_checkout(&a, Protocol::Http1, Shared, &home, None, &end);
+    let checkout = || pool.test_checkout(&a, HttpProtocol::Http1, Shared, &home, None, &end);
     let Checkout::Dial(ticket) = checkout().await.unwrap() else {
         panic!()
     };

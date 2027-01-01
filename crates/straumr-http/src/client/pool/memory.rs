@@ -36,7 +36,7 @@ impl Pool {
     pub fn recall(
         &self,
         key: &url::Origin,
-        preferred: Protocol,
+        preferred: HttpProtocol,
         path: Arc<str>,
         home: &Home,
         after: Option<Stamp>,

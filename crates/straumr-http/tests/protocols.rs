@@ -95,7 +95,7 @@ fn an_http_server_is_spoken_to_in_http1_unless_http2_is_known() {
             .unwrap();
             let request = Request::get(&format!("http://{address}/")).unwrap();
             let response = client.send(request).unwrap();
-            assert_eq!(response.protocol, Protocol::Http1);
+            assert_eq!(response.protocol, HttpProtocol::Http1);
             assert_eq!(response.text().unwrap(), "ok");
             straumr_test_support::joined("the peer", patience(), peer);
         }
@@ -113,7 +113,7 @@ fn an_http_server_is_spoken_to_in_http1_unless_http2_is_known() {
             })
             .unwrap();
             let request = Request::get(&format!("http://{address}/")).unwrap();
-            assert_eq!(client.send(request).unwrap().protocol, Protocol::Http2);
+            assert_eq!(client.send(request).unwrap().protocol, HttpProtocol::Http2);
             drop(client);
             straumr_test_support::joined("the peer", patience(), peer);
         }
@@ -123,9 +123,9 @@ fn an_http_server_is_spoken_to_in_http1_unless_http2_is_known() {
 #[test]
 fn an_https_server_selects_from_the_offer() {
     let h1 = &OFFER[1..];
-    let http1 = Protocol::Http1;
+    let http1 = HttpProtocol::Http1;
     #[cfg(feature = "h2")]
-    let http2 = Protocol::Http2;
+    let http2 = HttpProtocol::Http2;
     for (policy, offer, cases) in [
         (
             ProtocolPolicy::Http1,
@@ -153,8 +153,8 @@ fn an_https_server_selects_from_the_offer() {
                 let mut s = TlsStream::new(socket, Connection::server(&server)).unwrap();
                 match protocol {
                     #[cfg(feature = "h2")]
-                    Protocol::Http2 => answer_h2(&mut s, b"\x88"),
-                    Protocol::Http1 => {
+                    HttpProtocol::Http2 => answer_h2(&mut s, b"\x88"),
+                    HttpProtocol::Http1 => {
                         assert!(head(&mut s).unwrap().starts_with("GET / HTTP/1.1\r\n"));
                         s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
                             .unwrap();
@@ -194,7 +194,7 @@ fn an_https_server_selects_from_the_offer() {
 
 /// Every dial: where to, and what it was to ask for.
 #[cfg(feature = "h2")]
-struct Asked(Direct, Mutex<Vec<(String, Protocol)>>);
+struct Asked(Direct, Mutex<Vec<(String, HttpProtocol)>>);
 #[cfg(feature = "h2")]
 impl Connector for Asked {
     fn connect(&self, target: Target) -> Connect<'_> {
@@ -252,13 +252,13 @@ fn one_client_changes_the_version_with_the_scheme() {
     })
     .unwrap();
     let mut expected = vec![
-        ("first.test".to_owned(), Protocol::Http1),
-        ("secure.test".to_owned(), Protocol::Http2),
+        ("first.test".to_owned(), HttpProtocol::Http1),
+        ("secure.test".to_owned(), HttpProtocol::Http2),
     ];
     let response = client
         .send(Request::get("http://first.test/").unwrap())
         .unwrap();
-    assert_eq!(response.protocol, Protocol::Http2);
+    assert_eq!(response.protocol, HttpProtocol::Http2);
     assert_eq!(response.url.as_str(), "https://secure.test/up");
     assert_eq!(response.status, 302);
     assert_eq!(response.redirect_refused, Some(RedirectRefusal::Downgrade));
@@ -266,9 +266,9 @@ fn one_client_changes_the_version_with_the_scheme() {
 
     let next = response.headers["location"].to_str().unwrap();
     let response = client.send(Request::get(next).unwrap()).unwrap();
-    assert_eq!(response.protocol, Protocol::Http1);
+    assert_eq!(response.protocol, HttpProtocol::Http1);
     assert_eq!(response.status, 200);
-    expected.push(("last.test".to_owned(), Protocol::Http1));
+    expected.push(("last.test".to_owned(), HttpProtocol::Http1));
     assert_eq!(*asked.1.lock().unwrap(), expected);
     drop((response, client));
     assert_eq!(
@@ -321,7 +321,7 @@ fn requests_to_an_http_server_dial_at_once() {
         for _ in 0..2 {
             s.spawn(|| {
                 let response = client.send(Request::get(&url).unwrap()).unwrap();
-                assert_eq!(response.protocol, Protocol::Http1);
+                assert_eq!(response.protocol, HttpProtocol::Http1);
             });
         }
     });

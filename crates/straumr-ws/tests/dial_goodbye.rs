@@ -15,7 +15,8 @@ use std::{
 
 use futures_lite::io::{AsyncRead, AsyncWrite};
 use straumr_dial::{
-    Connect, Cutoff, Duplex, ForwardProxy, ForwardRequest, OriginHost, Protocol, Target, Transport,
+    Connect, Cutoff, Duplex, ForwardProxy, ForwardRequest, HttpProtocol, OriginHost, Target,
+    Transport,
 };
 use straumr_dial::{Connector, Direct, TlsPolicy};
 use straumr_proxy::{HttpConnector, Proxy, ProxyConnector, Resolver, Route};
@@ -54,7 +55,7 @@ impl Connector for Misled {
     fn connect(&self, target: Target) -> Connect<'_> {
         Box::pin(async move {
             let transport = self.0.connect(target).await?;
-            let transport = Transport::origin(transport.into_parts().io, Protocol::Http2);
+            let transport = Transport::origin(transport.into_parts().io, HttpProtocol::Http2);
             Ok(transport)
         })
     }

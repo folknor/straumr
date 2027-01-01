@@ -399,7 +399,7 @@ impl<Upload: Copy> Exchange<Upload> {
 
     fn head(
         &mut self,
-        protocol: Protocol,
+        protocol: HttpProtocol,
         status: straumr_http_core::Status,
         headers: HeaderMap,
         head_waits: bool,
@@ -547,7 +547,7 @@ enum Step<'a, K> {
 trait Engine: Send + 'static {
     type Key: Copy + Ord + Send;
     type Upload: Copy + Send;
-    const PROTOCOL: Protocol;
+    const PROTOCOL: HttpProtocol;
     /// Why a reset of one exchange retires the connection, if it does.
     const RESET: Option<Retirement>;
     fn limit(&self) -> usize;
@@ -1457,7 +1457,7 @@ impl<E: Engine> Drop for Session<E> {
 pub(super) fn spawn(
     slot: slots::Granted,
     transport: Transport,
-    preferred: Protocol,
+    preferred: HttpProtocol,
     handed_over: bool,
     cfg: Arc<SessionConfig>,
     home: &Home,
@@ -1473,7 +1473,7 @@ pub(super) fn spawn(
     };
     let forward = match transport.route {
         #[cfg(feature = "h2")]
-        TransportRoute::Origin(Protocol::Http2) => {
+        TransportRoute::Origin(HttpProtocol::Http2) => {
             let wire = http2::H2Engine::new(
                 &cfg,
                 slot.connection(),
@@ -1481,7 +1481,7 @@ pub(super) fn spawn(
             );
             return launch(slot, wire, laid, cfg, home, clock, single);
         }
-        TransportRoute::Origin(Protocol::Http1) => None,
+        TransportRoute::Origin(HttpProtocol::Http1) => None,
         TransportRoute::Forward(proxy) => Some(proxy),
         TransportRoute::Origin(_) => {
             return Err(ConnectError::new(ConnectReason::InvalidRoute).into());
@@ -1502,7 +1502,7 @@ struct Laid {
     io: Box<dyn Duplex>,
     security: Security,
     /// What it was asked for.
-    preferred: Protocol,
+    preferred: HttpProtocol,
     handed_over: bool,
 }
 

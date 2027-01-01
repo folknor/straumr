@@ -15,7 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use straumr_dial::{Connect, Protocol, Target, TlsPeer, Transport};
+use straumr_dial::{Connect, HttpProtocol, Target, TlsPeer, Transport};
 use straumr_dial::{Connector, TlsPolicy};
 use straumr_proxy::{HttpConnector, ProxyConfig, ProxyConnector, Resolver};
 use straumr_test_support::{ClosedPort, Peer, Server, patience, read_head};

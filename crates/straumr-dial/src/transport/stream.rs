@@ -146,7 +146,7 @@ pub enum BeforeWrite {
 /// Whom [Duplex] leads to, and what is spoken there.
 pub enum TransportRoute {
     /// To the origin itself, also through a tunnel.
-    Origin(Protocol),
+    Origin(HttpProtocol),
     /// To a proxy that forwards. The connection is for requests in absolute form, each
     /// prepared with this. Such a request is always HTTP/1.1.
     ///
@@ -159,10 +159,10 @@ pub enum TransportRoute {
     Forward(Box<dyn ForwardProxy>),
 }
 impl TransportRoute {
-    pub const fn protocol(&self) -> Protocol {
+    pub const fn protocol(&self) -> HttpProtocol {
         match self {
             Self::Origin(protocol) => *protocol,
-            Self::Forward(_) => Protocol::Http1,
+            Self::Forward(_) => HttpProtocol::Http1,
         }
     }
 }
@@ -229,7 +229,7 @@ impl Transport {
         &self,
         scheme: straumr_http_core::Scheme,
         requirement: RouteRequirement,
-        preferred: Protocol,
+        preferred: HttpProtocol,
     ) -> ConnectResult<()> {
         let http = scheme == straumr_http_core::Scheme::Http;
         // HTTP needs no origin authentication. A connector can still supply
@@ -242,7 +242,7 @@ impl Transport {
                 let protocol_ok = match requirement {
                     RouteRequirement::Any => true,
                     RouteRequirement::Tunnel => *protocol == preferred,
-                    RouteRequirement::Http1 => *protocol == Protocol::Http1,
+                    RouteRequirement::Http1 => *protocol == HttpProtocol::Http1,
                 };
                 let secure = matches!(
                     self.security,
@@ -276,11 +276,11 @@ impl Transport {
     }
 
     /// A plain origin stream. Custom streams must follow the [Duplex] contract.
-    pub fn origin(io: impl Duplex + 'static, protocol: Protocol) -> Self {
+    pub fn origin(io: impl Duplex + 'static, protocol: HttpProtocol) -> Self {
         Self::tunnel(io, protocol, Hop::Plain)
     }
     /// A fixed protocol over the indicated underlying stream.
-    pub fn tunnel(io: impl Duplex + 'static, protocol: Protocol, hop: Hop) -> Self {
+    pub fn tunnel(io: impl Duplex + 'static, protocol: HttpProtocol, hop: Hop) -> Self {
         Self {
             io: Box::new(io),
             route: TransportRoute::Origin(protocol),
@@ -290,7 +290,7 @@ impl Transport {
     /// An authenticated origin stream with its negotiated protocol.
     pub fn origin_tls(
         io: impl Duplex + 'static,
-        protocol: Protocol,
+        protocol: HttpProtocol,
         handshake: Option<HandshakeInfo>,
     ) -> Self {
         Self {
@@ -314,7 +314,7 @@ impl Transport {
             ..self
         }
     }
-    pub fn protocol(&self) -> Protocol {
+    pub fn protocol(&self) -> HttpProtocol {
         self.route.protocol()
     }
     pub fn tls_peer(&self) -> Option<TlsPeer> {

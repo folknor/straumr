@@ -59,7 +59,7 @@ pub struct Target {
     /// HTTP/2, and what the connection speaks is what the server selected: HTTP/1.1
     /// if it selected nothing. An `http` origin is asked nothing, so there this is what
     /// is spoken from the first byte, and HTTP/2 is prior knowledge.
-    pub preferred_protocol: Protocol,
+    pub preferred_protocol: HttpProtocol,
     /// For every lookup and every dial on the way to the origin, that of a proxy
     /// included. A connector that has another one do the work passes it on with the
     /// target.
@@ -219,7 +219,8 @@ impl Target {
     /// [`origin_handshake`](Transport::origin_handshake) here, so a connector around another one
     /// does not call this: see [`Connector`].
     pub async fn connect(self, connector: &dyn Connector) -> ConnectResult<Transport> {
-        if self.requirement == RouteRequirement::Http1 && self.preferred_protocol != Protocol::Http1
+        if self.requirement == RouteRequirement::Http1
+            && self.preferred_protocol != HttpProtocol::Http1
         {
             return Err(ConnectError::new(ConnectReason::InvalidRoute));
         }
@@ -481,8 +482,8 @@ mod policy_tests {
     #[test]
     fn alpn_selection_follows_the_protocol_offer() {
         use super::negotiation::settled;
-        for protocol in [Protocol::Http1, Protocol::Http2] {
-            assert_eq!(settled(protocol, None).unwrap(), Protocol::Http1);
+        for protocol in [HttpProtocol::Http1, HttpProtocol::Http2] {
+            assert_eq!(settled(protocol, None).unwrap(), HttpProtocol::Http1);
             for &offered in protocol.offer() {
                 assert_eq!(settled(protocol, Some(offered.alpn())).unwrap(), offered);
             }
@@ -494,14 +495,14 @@ mod policy_tests {
             );
             assert!(format!("{:?}", straumr_base::Shown::new(&e)).contains("UnexpectedAlpn"));
         }
-        assert!(settled(Protocol::Http1, Some(b"h2")).is_err());
+        assert!(settled(HttpProtocol::Http1, Some(b"h2")).is_err());
     }
 
     /// The core cannot use the crate of TLS, which needs these names itself.
     #[test]
     fn the_names_of_tls_are_those_of_http() {
-        assert_eq!(Protocol::Http1.alpn(), straumr_tls::ALPN_HTTP_11);
-        assert_eq!(Protocol::Http2.alpn(), straumr_tls::ALPN_H2);
+        assert_eq!(HttpProtocol::Http1.alpn(), straumr_tls::ALPN_HTTP_11);
+        assert_eq!(HttpProtocol::Http2.alpn(), straumr_tls::ALPN_H2);
     }
 }
 
@@ -528,7 +529,7 @@ mod tests {
         Target {
             origin: OriginHost::from_url(Url::parse(url).unwrap()).unwrap(),
             address: Some("127.0.0.1:1".parse().unwrap()),
-            preferred_protocol: Protocol::Http1,
+            preferred_protocol: HttpProtocol::Http1,
             context: DialContext::new(DialOptions::default()),
             driver: Driver::Blocking,
             deadline: Cutoff::after(Driver::Blocking.clock(), straumr_test_support::patience()),
@@ -542,9 +543,9 @@ mod tests {
         let plain = target("http://example.test/");
         assert!(matches!(
             future::block_on(plain.session(&policy)),
-            Ok(OriginSession::Plain(Protocol::Http1))
+            Ok(OriginSession::Plain(HttpProtocol::Http1))
         ));
-        for protocol in [Protocol::Http1, Protocol::Http2] {
+        for protocol in [HttpProtocol::Http1, HttpProtocol::Http2] {
             for hop in [Hop::Plain, Hop::Opaque, Hop::ProxyTls] {
                 let transport = Transport::tunnel(
                     futures_lite::io::Cursor::new(Vec::<u8>::new()),
@@ -590,12 +591,12 @@ mod tests {
 
         let http = target("http://example.test/");
         let https = target("https://example.test/");
-        let plain = Answer(|| Transport::origin(io(), Protocol::Http1));
-        let proxy = Answer(|| Transport::tunnel(io(), Protocol::Http1, Hop::ProxyTls));
-        let opaque = Answer(|| Transport::tunnel(io(), Protocol::Http1, Hop::Opaque));
-        let tls = Answer(|| Transport::origin_tls(io(), Protocol::Http1, None));
+        let plain = Answer(|| Transport::origin(io(), HttpProtocol::Http1));
+        let proxy = Answer(|| Transport::tunnel(io(), HttpProtocol::Http1, Hop::ProxyTls));
+        let opaque = Answer(|| Transport::tunnel(io(), HttpProtocol::Http1, Hop::Opaque));
+        let tls = Answer(|| Transport::origin_tls(io(), HttpProtocol::Http1, None));
         let forward = Answer(|| Transport::forward(io(), Box::new(Proxy), Hop::Opaque));
-        let h2 = Answer(|| Transport::origin_tls(io(), Protocol::Http2, None));
+        let h2 = Answer(|| Transport::origin_tls(io(), HttpProtocol::Http2, None));
 
         for answer in [&plain, &proxy, &opaque, &tls, &forward, &h2] {
             run(answer, http.clone()).unwrap();
@@ -614,7 +615,7 @@ mod tests {
             limited.requirement = RouteRequirement::Http1;
             rejected(run(&h2, limited.clone()));
             run(&forward, limited.clone()).unwrap();
-            limited.preferred_protocol = Protocol::Http2;
+            limited.preferred_protocol = HttpProtocol::Http2;
             rejected(run(&plain, limited));
         }
         rejected(run(&forward, upgrade));
