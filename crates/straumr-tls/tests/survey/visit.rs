@@ -162,7 +162,7 @@ impl Target {
             straumr_tls::TlsStream::new(socket, connection)
                 .map_err(straumr_tls::StreamError::into_io)
         });
-        straumr_test_support::joined(
+        straumr_test_wait::joined(
             "public handshake",
             end.saturating_duration_since(Reading::system())
                 .expect("one system clock"),
@@ -231,7 +231,7 @@ pub(super) fn groups(names: &str) -> Option<Vec<straumr_tls::tls::NamedGroup>> {
 #[test]
 fn survey_starttls() {
     use straumr_test_host::Peer;
-    use straumr_test_support::{joined, patience};
+    use straumr_test_wait::{joined, patience};
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let target = parse(&format!("{}/smtp", listener.local_addr().unwrap())).unwrap();
     let peer = std::thread::spawn(move || {

@@ -12,11 +12,20 @@ use std::time::{Duration, Instant};
 use straumr_sftp::{
     Error, RemotePath, SessionOptions, SessionTimeout, Sftp, TimeoutKind, tokio as driver,
 };
+use straumr_test_base::Scratch;
 use straumr_test_host::Peer;
-use straumr_test_support::{HandClock, Scratch, patience};
+use straumr_test_support::HandClock;
+use straumr_test_wait::patience;
 
 use straumr_family_tests::sftp_contract::*;
-use straumr_test_support::HEIR_PAUSE;
+
+/// Delay before the SFTP test descendant checks its inherited stderr.
+const HEIR_PAUSE: Duration = Duration::from_millis(500);
+
+#[test]
+fn sftp_peer_waits_longer_than_a_session_pauses() {
+    assert!(HEIR_PAUSE >= 4 * straumr_host::process::LIVE_POLL_MAX);
+}
 
 const LOG: &str = "log";
 
@@ -185,8 +194,8 @@ fn a_process_that_never_stops_writing_is_given_up_on_time() {
 }
 
 /// Real time ends the test if a session whose clock stands still never does.
-fn watched(test: impl FnOnce() + Send + 'static) {
-    straumr_test_support::watched(whole_test(), test);
+fn watch_session(test: impl FnOnce() + Send + 'static) {
+    straumr_test_wait::watched(whole_test(), test);
 }
 
 /// Both drivers, with the standard error of the process in the file `log`.
@@ -202,9 +211,9 @@ fn logged(
         (peer(), file, options.clone())
     };
     let (command, file, still) = start();
-    watched(move || check(Sftp::from_command_with_stderr(command, file, still)));
+    watch_session(move || check(Sftp::from_command_with_stderr(command, file, still)));
     let (command, file, options) = start();
-    watched(move || {
+    watch_session(move || {
         run(async move {
             let result = driver::Sftp::from_command_with_stderr(command, file, options).await;
             check_async(result).await;

@@ -66,12 +66,12 @@ pub(super) fn runtime() -> Result<Runtime, Failure> {
 pub(super) fn sftp_server(args: &mut Args) -> Result<PathBuf, Failure> {
     if let Some(path) = args.raw("sftp-server") {
         let path = std::path::absolute(path).map_err(say)?;
-        straumr_test_support::executable(&path).map_err(|e| {
+        straumr_test_base::executable(&path).map_err(|e| {
             crate::common::Class::Unavailable.error(format!("{}: {e}", path.display()))
         })?;
         return Ok(path);
     }
-    straumr_test_support::HostTool::SftpServer
+    straumr_test_base::HostTool::SftpServer
         .try_path()
         .map_err(|e| crate::common::Class::Unavailable.error(e))
 }
@@ -268,7 +268,7 @@ pub(super) fn put_live(opener: &Opener, report: &mut Report) -> Result<(), Failu
 pub(super) fn stubborn_command(server: &Path, address: &str) -> Result<Command, Failure> {
     let exe = crate::process::executable()?;
     let mut command = Command::new(
-        straumr_test_support::HostTool::Sh
+        straumr_test_base::HostTool::Sh
             .try_path()
             .map_err(|e| crate::common::Class::Unavailable.error(e))?,
     );

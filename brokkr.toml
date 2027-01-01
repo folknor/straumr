@@ -15,6 +15,8 @@ include = [
     "brokkr.d/benches-tls.toml",
 ]
 
+# The workspace inventory already derives membership for all four sweeps.
+# Moving the test crates to another directory would add no selection boundary.
 # The full sweep: every crate with every feature on, the shape the gate ran
 # before this entry existed (brokkr's no-`[[check]]` fallback is one
 # `--all-features` sweep). Every feature stays covered: the tokio drivers,
@@ -50,12 +52,16 @@ packages = [
     "straumr-proxy",
     "straumr-server",
     "straumr-sftp",
+    "straumr-test-base",
+    "straumr-test-compiler",
     "straumr-test-crypto",
+    "straumr-test-events",
     "straumr-test-host",
     "straumr-test-http1",
     "straumr-test-support",
     "straumr-test-tls",
     "straumr-test-wait",
+    "straumr-test-wire",
     "straumr-test-ws",
     "straumr-tls",
     "straumr-ws",
@@ -80,12 +86,11 @@ features = [
     "straumr-server/files", "straumr-server/form", "straumr-server/h2", "straumr-server/json",
     "straumr-server/multipart", "straumr-server/stub", "straumr-server/tls",
     "straumr-server/tokio", "straumr-server/web", "straumr-sftp/tokio",
-    "straumr-test-support/observer", "straumr-test-support/tokio", "straumr-test-wait/tokio",
-    "straumr-tls/futures-io", "straumr-tls/native-roots", "straumr-tls/public-suffix",
-    "straumr-tls/system-trust", "straumr-tls/tokio", "straumr-tls/ureq",
-    "straumr-tls/webpki-roots", "straumr-ws/dial", "straumr-ws/native-roots",
-    "straumr-ws/public-suffix", "straumr-ws/system-trust", "straumr-ws/tls", "straumr-ws/tokio",
-    "straumr-ws/webpki-roots",
+    "straumr-test-wait/tokio", "straumr-test-wire/codings", "straumr-tls/futures-io",
+    "straumr-tls/native-roots", "straumr-tls/public-suffix", "straumr-tls/system-trust",
+    "straumr-tls/tokio", "straumr-tls/ureq", "straumr-tls/webpki-roots", "straumr-ws/dial",
+    "straumr-ws/native-roots", "straumr-ws/public-suffix", "straumr-ws/system-trust",
+    "straumr-ws/tls", "straumr-ws/tokio", "straumr-ws/webpki-roots",
 ]
 parallel = { budget = 32 }
 # Explicit native flags for local builds. CI builds for the baseline CPU, where
@@ -117,12 +122,16 @@ packages = [
     "straumr-proxy",
     "straumr-server",
     "straumr-sftp",
+    "straumr-test-base",
+    "straumr-test-compiler",
     "straumr-test-crypto",
+    "straumr-test-events",
     "straumr-test-host",
     "straumr-test-http1",
     "straumr-test-support",
     "straumr-test-tls",
     "straumr-test-wait",
+    "straumr-test-wire",
     "straumr-test-ws",
     "straumr-tls",
     "straumr-ws",
@@ -147,12 +156,11 @@ features = [
     "straumr-server/files", "straumr-server/form", "straumr-server/h2", "straumr-server/json",
     "straumr-server/multipart", "straumr-server/stub", "straumr-server/tls",
     "straumr-server/tokio", "straumr-server/web", "straumr-sftp/tokio",
-    "straumr-test-support/observer", "straumr-test-support/tokio", "straumr-test-wait/tokio",
-    "straumr-tls/futures-io", "straumr-tls/native-roots", "straumr-tls/public-suffix",
-    "straumr-tls/system-trust", "straumr-tls/tokio", "straumr-tls/ureq",
-    "straumr-tls/webpki-roots", "straumr-ws/dial", "straumr-ws/native-roots",
-    "straumr-ws/public-suffix", "straumr-ws/system-trust", "straumr-ws/tls", "straumr-ws/tokio",
-    "straumr-ws/webpki-roots",
+    "straumr-test-wait/tokio", "straumr-test-wire/codings", "straumr-tls/futures-io",
+    "straumr-tls/native-roots", "straumr-tls/public-suffix", "straumr-tls/system-trust",
+    "straumr-tls/tokio", "straumr-tls/ureq", "straumr-tls/webpki-roots", "straumr-ws/dial",
+    "straumr-ws/native-roots", "straumr-ws/public-suffix", "straumr-ws/system-trust",
+    "straumr-ws/tls", "straumr-ws/tokio", "straumr-ws/webpki-roots",
 ]
 rustflags = ["-Ctarget-cpu=native"]
 env = { STRAUMR_NATIVE_BUILD = "1" }
@@ -909,13 +917,13 @@ message = "say it in every build, and name an item behind a feature as code with
 # Trust from an installed bundle would make a test depend on the machine that runs it.
 [[textlint]]
 name = "test-trust-owner"
-pattern = '\bSystemTrust::(?:new|with_extra_roots)\('
+pattern = '\bSystemTrust::(?:new|with_extra_roots)\b'
 require_live_paths = true
 paths = ["crates/**/*.rs"]
-exclude = ["crates/straumr-test-support/src/machine.rs"]
+exclude = ["crates/straumr-test-tls/src/lib.rs"]
 region = "code"
 allow_marker = "// machine trust"
-message = "take the trust from test_trust in crates/straumr-test-support/src/machine.rs, within straumr_test_support::on_test_machine"
+message = "take the trust from test_trust in straumr-test-tls, within straumr_test_support::on_test_machine"
 
 # Feature unification can make configured read the installed roots too.
 [[textlint]]
@@ -987,7 +995,14 @@ no_default_features = true
 
 # The workspace script also limits the family crates that HTTP core and PKI may use.
 # A host edit must leave the engines and their tests alone. The shared
-# fixtures use host events only in their own observer tests.
+# event observers need host events only in their own tests.
+[[dependency_rule]]
+name = "bench-without-test-events"
+sweep = "all"
+from = "straumr-bench"
+forbid = "straumr-test-events"
+kinds = ["normal", "build", "dev"]
+
 [[dependency_rule]]
 name = "test-support-without-host"
 sweep = "all"
@@ -1260,12 +1275,16 @@ packages = [
     "straumr-proxy",
     "straumr-server",
     "straumr-sftp",
+    "straumr-test-base",
+    "straumr-test-compiler",
     "straumr-test-crypto",
+    "straumr-test-events",
     "straumr-test-host",
     "straumr-test-http1",
     "straumr-test-support",
     "straumr-test-tls",
     "straumr-test-wait",
+    "straumr-test-wire",
     "straumr-test-ws",
     "straumr-tls",
     "straumr-ws",
@@ -1290,12 +1309,11 @@ features = [
     "straumr-server/files", "straumr-server/form", "straumr-server/h2", "straumr-server/json",
     "straumr-server/multipart", "straumr-server/stub", "straumr-server/tls",
     "straumr-server/tokio", "straumr-server/web", "straumr-sftp/tokio",
-    "straumr-test-support/observer", "straumr-test-support/tokio", "straumr-test-wait/tokio",
-    "straumr-tls/futures-io", "straumr-tls/native-roots", "straumr-tls/public-suffix",
-    "straumr-tls/system-trust", "straumr-tls/tokio", "straumr-tls/ureq",
-    "straumr-tls/webpki-roots", "straumr-ws/dial", "straumr-ws/native-roots",
-    "straumr-ws/public-suffix", "straumr-ws/system-trust", "straumr-ws/tls", "straumr-ws/tokio",
-    "straumr-ws/webpki-roots",
+    "straumr-test-wait/tokio", "straumr-test-wire/codings", "straumr-tls/futures-io",
+    "straumr-tls/native-roots", "straumr-tls/public-suffix", "straumr-tls/system-trust",
+    "straumr-tls/tokio", "straumr-tls/ureq", "straumr-tls/webpki-roots", "straumr-ws/dial",
+    "straumr-ws/native-roots", "straumr-ws/public-suffix", "straumr-ws/system-trust",
+    "straumr-ws/tls", "straumr-ws/tokio", "straumr-ws/webpki-roots",
 ]
 
 # macOS without its target installed: cargo builds the standard library from
@@ -1335,12 +1353,16 @@ packages = [
     "straumr-proxy",
     "straumr-server",
     "straumr-sftp",
+    "straumr-test-base",
+    "straumr-test-compiler",
     "straumr-test-crypto",
+    "straumr-test-events",
     "straumr-test-host",
     "straumr-test-http1",
     "straumr-test-support",
     "straumr-test-tls",
     "straumr-test-wait",
+    "straumr-test-wire",
     "straumr-test-ws",
     "straumr-tls",
     "straumr-ws",
@@ -1365,12 +1387,11 @@ features = [
     "straumr-server/files", "straumr-server/form", "straumr-server/h2", "straumr-server/json",
     "straumr-server/multipart", "straumr-server/stub", "straumr-server/tls",
     "straumr-server/tokio", "straumr-server/web", "straumr-sftp/tokio",
-    "straumr-test-support/observer", "straumr-test-support/tokio", "straumr-test-wait/tokio",
-    "straumr-tls/futures-io", "straumr-tls/native-roots", "straumr-tls/public-suffix",
-    "straumr-tls/system-trust", "straumr-tls/tokio", "straumr-tls/ureq",
-    "straumr-tls/webpki-roots", "straumr-ws/dial", "straumr-ws/native-roots",
-    "straumr-ws/public-suffix", "straumr-ws/system-trust", "straumr-ws/tls", "straumr-ws/tokio",
-    "straumr-ws/webpki-roots",
+    "straumr-test-wait/tokio", "straumr-test-wire/codings", "straumr-tls/futures-io",
+    "straumr-tls/native-roots", "straumr-tls/public-suffix", "straumr-tls/system-trust",
+    "straumr-tls/tokio", "straumr-tls/ureq", "straumr-tls/webpki-roots", "straumr-ws/dial",
+    "straumr-ws/native-roots", "straumr-ws/public-suffix", "straumr-ws/system-trust",
+    "straumr-ws/tls", "straumr-ws/tokio", "straumr-ws/webpki-roots",
 ]
 
 [[lint_sweep]]
@@ -1496,14 +1517,14 @@ name = "test-peer-resolution"
 pattern = 'Command\s*::\s*new\s*\(\s*r?#*"[A-Za-z0-9_.+-]+"'
 require_live_paths = true
 paths = ["crates/*/tests/**/*.rs", "crates/*/src/**/*.rs", "devtools/bench/src/**/*.rs"]
-message = "resolve host programs through straumr_test_support"
+message = "resolve host programs through straumr_test_base"
 
 [[textlint]]
 name = "test-environment-owners"
 pattern = '"STRAUMR_[A-Z0-9_]+"'
 require_live_paths = true
 paths = ["crates/**/*.rs"]
-exclude = ["crates/straumr-crypto/src/cpu/process.rs", "crates/straumr-crypto/src/cpu/process/machine.rs", "crates/straumr-test-support/src/lib.rs", "crates/straumr-test-support/src/machine.rs", "crates/straumr-test-wait/src/patience.rs", "crates/straumr-ws/tests/support/test_env.rs"]
+exclude = ["crates/straumr-crypto/src/cpu/process.rs", "crates/straumr-crypto/src/cpu/process/machine.rs", "crates/straumr-test-base/src/settings.rs", "crates/straumr-pki/tests/limbo/settings.rs", "crates/straumr-tls/tests/survey/settings.rs", "crates/straumr-test-support/src/machine.rs", "crates/straumr-test-wait/src/patience.rs", "crates/straumr-ws/tests/support/test_env.rs"]
 message = "declare the variable in its test environment owner and document it in docs/test-environment.md"
 
 # CI lists what a run has skipped, and goes by how such a line begins. One helper writes
@@ -1513,9 +1534,9 @@ name = "test-skip-owner"
 pattern = 'SKIPPED:|(?i:(?:^|[^\w{])skip(?:ped)?\s*:)'
 require_live_paths = true
 paths = ["crates/**/*.rs", "devtools/**/*.rs"]
-exclude = ["crates/straumr-test-support/src/lib.rs"]
+exclude = ["crates/straumr-test-base/src/lib.rs"]
 region = "string"
-message = "report it with straumr_test_support::skipped"
+message = "report it with straumr_test_base::skipped"
 
 [[textlint]]
 name = "server-stub-peer"
@@ -1702,7 +1723,7 @@ message = "show it with straumr_base::Shown"
 
 # A test moves a clock by hand, or waits for a count, a message or an answer. A sleep makes it slow, and
 # wrong on a machine that is slower still. On a runtime of Tokio whose time stands still it is `pass` of
-# straumr_test_support::paused, which checks that. What has to run in real time says why, on the line above.
+# straumr_test_wait::paused, which checks that. What has to run in real time says why, on the line above.
 # In straumr-sftp clippy bans both sleeps by their path, and an expectation at the place gives the reason.
 # `scripts/tests/test_checks.py` has examples for these rules and the next ones.
 [[textlint]]
@@ -1714,7 +1735,7 @@ exclude = ["crates/straumr-sftp/tests/**"]
 region = "code"
 allow_marker = "// real-time:"
 allow_marker_above = 1
-message = "wait for the event, take straumr_test_support::paused, or say why with // real-time: on the line above"
+message = "wait for the event, take straumr_test_wait::paused, or say why with // real-time: on the line above"
 
 # The same for unit tests. The code beside them sleeps for good reasons.
 [[textlint]]
@@ -1728,7 +1749,7 @@ region = "code"
 test_code = "only"
 allow_marker = "// real-time:"
 allow_marker_above = 1
-message = "wait for the event, take straumr_test_support::paused, or say why with // real-time: on the line above"
+message = "wait for the event, take straumr_test_wait::paused, or say why with // real-time: on the line above"
 
 # An expectation for a whole module would hide every sleep in it, and every open of a file.
 [[textlint]]
@@ -1758,7 +1779,7 @@ multiline = true
 test_code = "only"
 allow_marker = "// real-time:"
 allow_marker_above = 1
-message = "wait for patience(), take straumr_test_support::paused, or say why with // real-time: on the line above"
+message = "wait for patience(), take straumr_test_wait::paused, or say why with // real-time: on the line above"
 
 # Tokio's timeout polls the work once more as the time runs out, so the test passes, only late, though
 # nobody woke the work. That holds for every limit, a patience too. A method `timeout` is a setting, and
@@ -1774,7 +1795,7 @@ multiline = true
 test_code = "only"
 allow_marker = "// real-time:"
 allow_marker_above = 1
-message = "take woken_within of straumr_test_support, which does not hide a lost wake, or say why with // real-time: on the line above"
+message = "take woken_within of straumr_test_wait, which does not hide a lost wake, or say why with // real-time: on the line above"
 
 # In Tokio's join! a wake of one branch polls all of them, so one end hides that nobody wakes the other.
 [[textlint]]
@@ -1786,7 +1807,7 @@ region = "code"
 test_code = "only"
 allow_marker = "// shared wakes:"
 allow_marker_above = 1
-message = "take join_woken! of straumr_test_support, or say with // shared wakes: on the line above why one branch may poll the other"
+message = "take join_woken! of straumr_test_wait, or say with // shared wakes: on the line above why one branch may poll the other"
 
 # Clock callbacks belong behind the lock check. The other now methods belong to
 # drivers, transports, the server's Clocks, retry policies and Boa. The unix
@@ -1897,7 +1918,7 @@ require_live_paths = true
 paths = ["crates/*/src/**/*.rs", "crates/*/tests/**/*.rs"]
 region = "code"
 test_code = "only"
-message = "wait for patience() of straumr_test_support or straumr_test_wait, or name the time after what it is a setting of"
+message = "wait for patience() of straumr_test_wait, or name the time after what it is a setting of"
 
 # The same for the time that a test gives an agent of ureq for a whole request. In the file that is left
 # out the limit is under test: a transport of its own looks at what is left of it.
@@ -1910,7 +1931,7 @@ exclude = ["crates/straumr-tls/tests/drivers/http.rs"]
 region = "code"
 multiline = true
 test_code = "only"
-message = "give it patience() of straumr_test_support"
+message = "give it patience() of straumr_test_wait"
 
 # The other name that `tests-no-own-wait` lets pass.
 [[textlint]]
@@ -1930,10 +1951,10 @@ name = "test-hex-owner"
 pattern = '^\s*fn\s+(?:unhex|from_hex(?:_vec)?|hex\d*|be32)\s*\(\s*\w+\s*:\s*&str\s*\)\s*->\s*(?:Vec<u8>|\[u8;)|\bu8::from_str_radix\(\s*&\w+\[\w+\.\.\w+\s*\+\s*2\]\s*,\s*16\)'
 require_live_paths = true
 paths = ["crates/*/src/**/*.rs"]
-exclude = ["crates/straumr-test-support/src/hex.rs"]
+exclude = ["crates/straumr-test-base/src/hex.rs"]
 region = "code"
 test_code = "only"
-message = "decode fixture bytes directly with straumr_test_support::from_hex or from_hex_vec"
+message = "decode fixture bytes directly with straumr_test_base::from_hex or from_hex_vec"
 
 # The certificates of tests are valid for the same years, so that none of them is the first to run out.
 # The tests of the calendar itself have dates of their own.
@@ -1977,12 +1998,12 @@ message = "unwrap it or compare it, or say with // dropped: on the line above wh
 
 [[textlint]]
 name = "test-pem-owner"
-pattern = '\b(?:rsa2048_(?:test_[ab]|composite_factor)|rsa512_selfsigned_key|p256_pkcs8_openssl_default)\.pem\b'
+pattern = '\b(?:rsa2048_(?:test_[ab]|composite_factor)|rsa512_selfsigned_key|p256_pkcs8_openssl_default|ed25519_refusal_root)\.pem\b'
 require_live_paths = true
 paths = ["crates/**/*.rs", "devtools/**/*.rs"]
-exclude = ["crates/straumr-test-support/src/pem.rs"]
+exclude = ["crates/straumr-test-base/src/pem.rs"]
 region = "string"
-message = "take shared PEM from straumr_test_support::pem or parsed keys from straumr_test_crypto"
+message = "take shared PEM from straumr_test_base::pem or parsed keys from straumr_test_crypto"
 
 [[textlint]]
 name = "crypto-source-owner"
@@ -2022,7 +2043,7 @@ pattern = '\binclude!\('
 require_live_paths = true
 paths = ["crates/**/*.rs", "devtools/**/*.rs"]
 region = "code"
-message = "make it a module, or put it in straumr-test-support"
+message = "make it a module or put shared test code in the kit crate that owns its subject"
 
 # One alphabet of Base64 and one calendar for the family. Both rules go by what no other text has:
 # the alphabet in a row, and the days of 400 years. The grammar of a structured field in

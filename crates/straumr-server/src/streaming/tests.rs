@@ -7,7 +7,7 @@ use std::io;
 #[cfg(feature = "tokio")]
 use std::{sync::Arc, time::Duration};
 
-straumr_test_support::isolated_test!(
+straumr_test_wait::isolated_test!(
     web_diagnostics_reach_the_observer,
     run_web_diagnostics_reach_the_observer
 );
@@ -45,7 +45,7 @@ fn run_web_diagnostics_reach_the_observer() {
     #[cfg(unix)]
     {
         let error = io::Error::from(io::ErrorKind::WouldBlock);
-        let scratch = straumr_test_support::Scratch::new("unlocked");
+        let scratch = straumr_test_base::Scratch::new("unlocked");
         // It cannot be opened as a file.
         let lock = crate::local::lock_name(&scratch.path().join("s.sock")).unwrap();
         std::fs::create_dir(&lock).unwrap();

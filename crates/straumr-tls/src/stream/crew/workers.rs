@@ -105,7 +105,7 @@ mod tests {
     use super::super::Purpose;
     use super::*;
     use core::time::Duration;
-    use straumr_test_support::{eventually, patience};
+    use straumr_test_wait::{eventually, patience};
 
     #[test]
     fn a_reserved_thread_outlasts_its_time_and_an_idle_one_ends() {
@@ -147,7 +147,7 @@ mod tests {
                 drop((hand, busy));
             }
             assert_eq!(
-                straumr_test_support::joined("reserved worker", patience(), worker),
+                straumr_test_wait::joined("reserved worker", patience(), worker),
                 give
             );
             assert_eq!(crew.stats().busy, 0);

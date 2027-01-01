@@ -135,7 +135,7 @@ fn body_bomb() -> Body {
     }
     impl Drop for Bomb {
         fn drop(&mut self) {
-            std::panic::panic_any(straumr_test_support::hostile::Payload::depth(2));
+            std::panic::panic_any(straumr_test_wait::hostile::Payload::depth(2));
         }
     }
     Body::stream(Bomb, None)
@@ -339,7 +339,7 @@ impl Scripted {
         Err(if self.bombs {
             io::Error::new(
                 io::ErrorKind::Interrupted,
-                straumr_test_support::hostile::Payload::depth(2),
+                straumr_test_wait::hostile::Payload::depth(2),
             )
         } else {
             io::ErrorKind::Interrupted.into()

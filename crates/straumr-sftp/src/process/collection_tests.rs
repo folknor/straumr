@@ -7,7 +7,8 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering::Acquire},
 };
-use straumr_test_support::{HandClock, eventually_async, when_woken};
+use straumr_test_support::HandClock;
+use straumr_test_wait::{eventually_async, when_woken};
 
 thread_local! {
     pub(super) static NEXT: std::cell::Cell<Option<Arc<AtomicBool>>> = const { std::cell::Cell::new(None) };
@@ -25,7 +26,7 @@ fn run<T>(future: impl Future<Output = T>) -> T {
         .build()
         .unwrap()
         .block_on(async {
-            straumr_test_support::woken_within(straumr_test_support::patience(), future)
+            straumr_test_wait::woken_within(straumr_test_wait::patience(), future)
                 .await
                 .expect("the test hangs")
         })
@@ -46,7 +47,7 @@ fn a_timeout_has_what_was_said_by_then() {
             straumr_test_support::Wait::One(options.connect_timeout.get()),
             move || collected.load(Acquire),
         );
-        let mut command = straumr_test_support::HostTool::Sh.command();
+        let mut command = straumr_test_base::HostTool::Sh.command();
         command.args(["-c", "echo waiting for the token >&2; exec sleep 30 2>&-"]);
         let error = if blocking {
             crate::Sftp::from_command(command, options).unwrap_err()
@@ -76,9 +77,9 @@ fn last_words_that_nobody_waits_for_are_kept() {
             ..SessionOptions::default()
         };
         let limit = options.last_words_timeout.get();
-        let mut command = straumr_test_support::HostTool::Sh.command();
+        let mut command = straumr_test_base::HostTool::Sh.command();
         command.args(["-c", "dd bs=1 count=9 >/dev/null 2>&1; cat \"$1\"; echo no more space >&2; exec sleep 30 >&- 2>&-", "sh"]);
-        let dir = straumr_test_support::Scratch::new("sftp-collection");
+        let dir = straumr_test_base::Scratch::new("sftp-collection");
         let opening = dir.path().join("version");
         std::fs::write(&opening, crate::driver::VERSION).unwrap();
         command.arg(opening);

@@ -74,7 +74,7 @@ impl Local {
 #[cfg(all(test, unix))]
 #[tokio::test(flavor = "current_thread")]
 async fn a_locked_path_does_not_delay_the_stop() {
-    let scratch = straumr_test_support::Scratch::new("stop-before-cleanup");
+    let scratch = straumr_test_base::Scratch::new("stop-before-cleanup");
     let path = scratch.path().join("s.sock");
     let local = Local::bind(&path).await.unwrap();
     let name = crate::local::lock_name(&path).unwrap();

@@ -166,7 +166,7 @@ fn a_slow_client_gets_all_of_it_before_it_makes_room() {
         });
         read_slowly(&mut old, &large);
         old.dismissed();
-        straumr_test_support::joined("next", patience(), next);
+        straumr_test_wait::joined("next", patience(), next);
         server.finish();
     });
 }

@@ -1,6 +1,6 @@
 //! One arbitrary field section, read by every parser in every place a field
 //! section can be, against the reference reading of it
-//! ([`straumr_test_support::http1::field_section`]). Used by the property test in
+//! ([`straumr_test_wire::http1::field_section`]). Used by the property test in
 //! `tests/prop_reference.rs` of straumr-http-core and the `field_section` fuzz target.
 //!
 //! The parsers scan a head before they interpret it. A section the reference
@@ -19,7 +19,7 @@ use straumr_http_core::{
 };
 
 use crate::{Ev, Opts, drive_client_heads, drive_client_opts, drive_server_opts};
-use straumr_test_support::http1::{
+use straumr_test_wire::http1::{
     FieldRanges, Framing, NameValue, ResponseVerdict, Section, Then, field_section, framing,
     is_dropped_trailer, name_values, response_verdict,
 };

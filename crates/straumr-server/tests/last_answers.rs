@@ -10,7 +10,7 @@ use std::{
 };
 use straumr_host::stream::{LAST_ANSWER_TIME, read_until_loss};
 use straumr_server::tls::{Acceptor, Identity, Stream};
-use straumr_test_support::{eventually, patience, watched};
+use straumr_test_wait::{eventually, patience, watched};
 use straumr_tls::{
     TlsStream,
     tls::{ClientConfig, ClientPolicy, Connection as Session, Trust},
@@ -35,7 +35,7 @@ fn pair(
     let listener = TcpListener::loopback();
     let socket = TcpStream::connect_timeout(
         &listener.local_addr().unwrap(),
-        straumr_test_support::patience(),
+        straumr_test_wait::patience(),
     )
     .unwrap();
     let session = Session::client(&config).unwrap();
@@ -61,7 +61,7 @@ fn a_loss_is_told_beside_the_data_that_came_with_it() {
         tls.flush().unwrap();
     });
     go.send(()).unwrap();
-    let _open = straumr_test_support::joined("peer", patience(), peer);
+    let _open = straumr_test_wait::joined("peer", patience(), peer);
     // The system can hold the second record back until the first is acknowledged. Either has 22
     // bytes around what it says, and a KeyUpdate has five.
     let both = (5 + 22) + (4 + 22);
@@ -116,6 +116,6 @@ fn an_upgraded_stream_hears_a_late_close_after_a_loss() {
                 "{took:?}"
             );
         });
-        drop(straumr_test_support::joined("peer", patience(), peer));
+        drop(straumr_test_wait::joined("peer", patience(), peer));
     }
 }

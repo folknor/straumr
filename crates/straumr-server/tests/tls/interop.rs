@@ -4,10 +4,10 @@ use std::{
     process::Command,
 };
 
-use straumr_test_support::child::PeerOutput;
+use straumr_test_wait::child::PeerOutput;
 
 fn exchange(command: &mut Command, input: &[u8], limit: Duration) -> io::Result<PeerOutput> {
-    straumr_test_support::child::exchange(command, input, 1024 * 1024, limit)
+    straumr_test_wait::child::exchange(command, input, 1024 * 1024, limit)
 }
 
 fn openssl_pem(command: &mut Command) -> Result<String, String> {
@@ -41,13 +41,12 @@ fn check_console(out: &PeerOutput, required: &str, clean_close: bool) {
 
 #[test]
 fn openssl_s_client() {
-    let Some(openssl) = straumr_test_support::test_peer(straumr_test_support::HostTool::OpenSsl)
-    else {
+    let Some(openssl) = straumr_test_base::test_peer(straumr_test_base::HostTool::OpenSsl) else {
         return;
     };
     for &kind in Kind::ALL {
         let id = identity();
-        let scratch = straumr_test_support::Scratch::new("server-ca");
+        let scratch = straumr_test_base::Scratch::new("server-ca");
         let ca = pem_file(scratch.path(), &format!("s-client-{kind:?}"), &id);
         let server = start(kind, Acceptor::new(id).unwrap(), BEYOND, 8);
         let run = |version: &str, alpn: &str, input: &[u8]| {
@@ -97,7 +96,7 @@ fn openssl_s_client() {
 
 #[test]
 fn node_https() {
-    let Some(node) = straumr_test_support::test_peer(straumr_test_support::HostTool::Node) else {
+    let Some(node) = straumr_test_base::test_peer(straumr_test_base::HostTool::Node) else {
         return;
     };
     for &kind in Kind::ALL {
@@ -143,11 +142,10 @@ const get = () => new Promise((ok, fail) => https.get(
 
 #[test]
 fn identities_from_openssl() {
-    let Some(openssl) = straumr_test_support::test_peer(straumr_test_support::HostTool::OpenSsl)
-    else {
+    let Some(openssl) = straumr_test_base::test_peer(straumr_test_base::HostTool::OpenSsl) else {
         return;
     };
-    let scratch = straumr_test_support::Scratch::new("server-identity");
+    let scratch = straumr_test_base::Scratch::new("server-identity");
     let path = scratch.path().join("identity-key.pem");
     for kind in ["P-256", "rsa:2048"] {
         let mut req = openssl.command();
@@ -194,7 +192,7 @@ fn identities_from_openssl() {
 
 #[test]
 fn stalled_peer_is_stopped_and_reaped() {
-    let Some(node) = straumr_test_support::test_peer(straumr_test_support::HostTool::Node) else {
+    let Some(node) = straumr_test_base::test_peer(straumr_test_base::HostTool::Node) else {
         return;
     };
     // This peer never exits on its own. The deadline is under test here.
@@ -208,7 +206,7 @@ fn stalled_peer_is_stopped_and_reaped() {
 
 #[test]
 fn failed_pem_command_keeps_both_pipes_private() {
-    let Some(node) = straumr_test_support::test_peer(straumr_test_support::HostTool::Node) else {
+    let Some(node) = straumr_test_base::test_peer(straumr_test_base::HostTool::Node) else {
         return;
     };
     let script = r#"
@@ -227,11 +225,10 @@ process.exit(7);"#;
 fn openssl_reads_a_ca_under_a_non_utf8_directory() {
     use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
 
-    let Some(openssl) = straumr_test_support::test_peer(straumr_test_support::HostTool::OpenSsl)
-    else {
+    let Some(openssl) = straumr_test_base::test_peer(straumr_test_base::HostTool::OpenSsl) else {
         return;
     };
-    let scratch = straumr_test_support::Scratch::new("server-ca");
+    let scratch = straumr_test_base::Scratch::new("server-ca");
     let root = scratch.path().join(OsStr::from_bytes(b"ca-\xff"));
     std::fs::create_dir(&root).unwrap();
     let id = identity();

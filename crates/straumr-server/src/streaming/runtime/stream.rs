@@ -371,7 +371,7 @@ async fn a_tokio_takeover_counts_until_everything_has_left() {
 #[tokio::test]
 async fn a_client_that_is_behind_gets_no_new_time_for_each_small_write() {
     use std::{task::Waker, time::Duration};
-    use straumr_test_support::Connection;
+    use straumr_test_base::Connection;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let clock = straumr_test_support::HandClock::new();
     let second = Duration::from_secs(1);
@@ -427,7 +427,7 @@ async fn a_tls_client_that_has_taken_everything_has_the_time_anew() {
     use crate::tls::{Acceptor, AsyncStream, Identity};
     use std::{task::Waker, time::Duration};
     use straumr_pki::RootCertStore;
-    use straumr_test_support::Connection;
+    use straumr_test_base::Connection;
     use straumr_tls::tls::{ClientConfig, ClientPolicy, Trust};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let clock = straumr_test_support::HandClock::new();
@@ -450,7 +450,7 @@ async fn a_tls_client_that_has_taken_everything_has_the_time_anew() {
     let acceptor = Acceptor::new(identity).unwrap();
     let client = straumr_tls::tls::Connection::client(&client).unwrap();
     let opening = straumr_tls::TlsStream::new_async(far, client);
-    let (near, far) = straumr_test_support::join_woken!(acceptor.accept_async(near), opening);
+    let (near, far) = straumr_test_wait::join_woken!(acceptor.accept_async(near), opening);
     // What it reads from here on is not looked into.
     let mut far = far.unwrap().into_inner();
     let mut stream = Stream::new(near.unwrap().0).taken(&cfg, None);

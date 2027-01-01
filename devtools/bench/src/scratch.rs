@@ -43,7 +43,7 @@ pub fn write_new(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
 
 #[test]
 fn iteration_owns_only_its_child() {
-    let root = straumr_test_support::Scratch::new("iteration");
+    let root = straumr_test_base::Scratch::new("iteration");
     let keep = root.path().join("remote");
     write_new(&keep, b"original").unwrap();
     let partial = || -> crate::common::Outcome {

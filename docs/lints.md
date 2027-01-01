@@ -59,7 +59,9 @@ does not see an enum that a macro declares.
 Outside tests, `straumr-http-core` may use only `straumr-base` from the family, and base has
 no family dependencies. The dependency rules keep `straumr-host` out of `straumr-http-core`,
 `straumr-pki` and `straumr-crypto`, including their tests. All three can use the manual clock
-and fixtures of `straumr-test-support`. Only that helper's own observer tests need host events.
+and fixtures of `straumr-test-support`. Only the tests of `straumr-test-events` need host events.
+Bench instruments cannot depend on that observer crate. The compiler probes live in
+`straumr-test-compiler` so only the crypto tests need their build script.
 The socket peers and system timer helpers live in `straumr-test-host`.
 
 The `ws-without-proxy` rule keeps proxy connectors out of the WebSocket tests.
@@ -169,17 +171,17 @@ the system timer to test a skew or a callback. Elsewhere `test-clock-owner` find
 A test that sleeps to show that something does not happen passes by mistake on a slow machine, and one that
 sleeps so that something gets somewhere first can fail there. So a test moves its clock, or waits for a count,
 a message or an answer: a peer of its own can say what it has got and hold its answer back.
-`eventually` of `straumr-test-support` looks again and again, and so does `eventually_async` on a runtime.
+`eventually` of `straumr-test-wait` looks again and again, and so does `eventually_async` on a runtime.
 
 On a Tokio runtime whose time stands still, with everything in memory, time passes only once no task can go
-on. `paused` of `straumr-test-support` has what such a test needs: `pass` lets time pass, `within` limits work,
+on. `paused` of `straumr-test-wait` has what such a test needs: `pass` lets time pass, `within` limits work,
 `settle` returns when nobody can go on, and `run` makes the runtime and guards it from outside, in real time.
 The first three panic where the time runs. Tokio's own `sleep` and `timeout` in a test are therefore real
 ones. Measure with Tokio's `Instant` there: the system's does not go along when the time is moved.
 
 Tokio's `timeout` polls the work once more when the time is up. Work that was ready and that nobody woke passes
 then, so such a limit shows no wake that is lost. `within` does not do that, and nor does `woken_within`, which is
-the guard against a hang where the time of the runtime runs: both poll the work `when_woken`, which `straumr-test-support` also has by
+the guard against a hang where the time of the runtime runs: both poll the work `when_woken`, which `straumr-test-wait` also has by
 itself for any other runtime. `tests-no-bare-timeout` finds Tokio's own, whatever its time, and lets it pass with a
 `// real-time:` comment.
 
@@ -218,22 +220,23 @@ slow machine would test something else. `test-patience-owner` knows such waits b
 before, and `test-agent-patience` finds a time that is written out for a whole request of ureq. The tests of the
 server also have `PROMPT`, and `test-prompt-owner` keeps that name to them.
 
-What a panicking caller can do is in `hostile` of `straumr-test-support`: a waker that panics as it wakes and as it
+What a panicking caller can do is in `hostile` of `straumr-test-wait`: a waker that panics as it wakes and as it
 is dropped, with payloads that panic when they are dropped. A test of code that runs the wakers or the
 payloads of others uses these, since one that throws plain text does not find a payload that is let go carelessly.
 
 `patience`, the guards, `with_peers`, `hostile` and `paused` are in `straumr-test-wait`, which depends on no crate of the workspace.
 `check_workspace.py` holds it to that. The unit tests of `straumr-base` and `straumr-host` use it directly,
-as do the helpers in `straumr-test-host`. Tests that use `straumr-test-support` get the same waits there.
+as do the helpers in `straumr-test-host`. Every test imports waits directly from `straumr-test-wait`.
 
-A guard promises no more than it can do, since nothing in a process ends a thread that is stuck. `watched`
+`eventually` polls a condition whose probe always returns. `Progress` restarts its timer at each phase
+and aborts an isolated process on a stall. A guard promises no more than it can do, since nothing in a process ends a thread that is stuck. `watched`
 gives work on a thread of its own a time for all of it, up to the drop of its thread-local values. After that the
 test fails, and the thread stays behind until the process ends. `guarded` is for work that borrows. It interrupts
 the work, and if that does not help it aborts the process and says so, where the test would hang. `run_out` of
 `HandClock` fails whoever goes by the clock if no wait comes that it is there for. An operation that waits for something
 else needs one of the other two around it.
 
-For hex fixtures use `straumr_test_support::from_hex` for an array of known
+For hex fixtures use `straumr_test_base::from_hex` for an array of known
 width and `from_hex_vec` for variable lengths or ASCII whitespace. Calling
 them directly keeps length errors at the fixture. In unit tests under `src/`,
 `test-hex-owner` checks for private byte decoders under the usual names and
@@ -491,9 +494,9 @@ root's list, that the two fuzz packages build and run alike, that the table in
 feature (`all`, `doctests`, `windows-all`, `macos-all`, and any other that names all
 packages) list every package and feature.
 
-The `fixtures` script compares the test data of `straumr-crypto`, `straumr-pki` and `straumr-tls` with their
-lists of SHA-256 sums, and checks that some test of the same crate names each file.
-For shared PEM files the reader in crypto spells out `straumr_test_support::pem::NAME`.
+The `fixtures` script compares the test data of `straumr-test-base`, `straumr-crypto`, `straumr-pki` and `straumr-tls` with their
+lists of SHA-256 sums, and checks that each file has a Rust reference in its crate. The TLS refusal test reads the shared root.
+For shared PEM files the reader in crypto spells out `straumr_test_base::pem::NAME`.
 `test-pem-owner` keeps the paths in that module. The keys, deterministic streams and PSS
 fixtures that other crates use come from `straumr-test-crypto`. `crypto-source-owner`
 guards against compiling crypto source files again by path. Crypto unit tests keep their own

@@ -63,7 +63,7 @@ mod tests {
     use super::*;
     use crate::bignum::test_support::inverse_oracle::inv_mod_boxed;
     use alloc::vec::Vec;
-    use straumr_test_support::random::Stream;
+    use straumr_test_base::random::Stream;
 
     fn random(state: &mut Stream, limbs: usize) -> Vec<u64> {
         (0..limbs).map(|_| state.word()).collect()

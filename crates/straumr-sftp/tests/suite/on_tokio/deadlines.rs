@@ -73,7 +73,7 @@ async fn mute(peers: &Peers, options: SessionOptions) -> Sftp {
 
 /// Whatever the operation has to wait for, the clock wakes it at the end.
 pub(super) async fn is_woken<T>(operation: impl Future<Output = T>) -> T {
-    straumr_test_support::woken_within(straumr_test_support::patience(), operation)
+    straumr_test_wait::woken_within(straumr_test_wait::patience(), operation)
         .await
         .expect("woken by the clock")
 }
@@ -321,7 +321,7 @@ fn a_dropped_operation_leaves_no_sleep_and_its_time_is_spent() {
         let clock = HandClock::new();
         let mut sftp = mute(peers, on(&clock)).await;
         assert_eq!(clock.pending().len(), 0, "the connection is made");
-        let stat = straumr_test_support::when_woken(sftp.stat(common::remote("/a")));
+        let stat = straumr_test_wait::when_woken(sftp.stat(common::remote("/a")));
         let mut stat = Box::pin(stat);
         eventually_async("a sleep", async || {
             assert!(once(stat.as_mut()).await.is_pending());

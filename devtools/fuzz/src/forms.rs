@@ -32,7 +32,7 @@ use straumr_server::{
     },
 };
 use straumr_test_support::HandClock;
-use straumr_test_support::{
+use straumr_test_wire::{
     http1::is_token,
     multipart::{self as plain, End, Head},
 };

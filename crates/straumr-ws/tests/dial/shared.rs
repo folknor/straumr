@@ -8,8 +8,9 @@ use std::{
 use straumr_base::time::Timeout;
 use straumr_dial::{TlsPeer, TlsPolicy};
 use straumr_test_host::{Peer, Server, read_head};
-use straumr_test_support::{HandClock, patience};
+use straumr_test_support::HandClock;
 use straumr_test_tls::ServerCertificate;
+use straumr_test_wait::patience;
 use straumr_tls::{
     TlsStream,
     tls::{ClientPolicy, Connection, ServerConfig, ServerPolicy, Trust},
@@ -158,7 +159,7 @@ pub(super) fn works_tokio(url: &str, dialer: &Dialer) {
             recv.recv().await.unwrap().unwrap(),
             Message::text("/ws?v=1")
         );
-        let (sent, got) = straumr_test_support::join_woken!(send.send(large.as_str()), recv.recv());
+        let (sent, got) = straumr_test_wait::join_woken!(send.send(large.as_str()), recv.recv());
         sent.unwrap();
         assert_eq!(got.unwrap().unwrap(), Message::text(large.as_str()));
         recv.finish().await.unwrap();

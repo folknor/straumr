@@ -10,9 +10,6 @@
 //! Public dispatch consumes setup and succeeds only with a finished sample.
 //! Private peer commands never publish a measurement.
 
-// Under its own name, see Cargo.toml.
-extern crate straumr_test_support_unobserved as straumr_test_support;
-
 use straumr_bench::{common, manifest, plan, process, runtime};
 mod codec;
 mod crypto;

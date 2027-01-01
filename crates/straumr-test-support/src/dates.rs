@@ -14,29 +14,32 @@ pub const VALID_UNTIL: UnixSecond = UnixSecond::new(2_524_521_600);
 /// The first second at which such a certificate has expired.
 pub const EXPIRED: UnixSecond = FIXTURE.first_expired();
 
-pub const FIXTURE: UnixValidity = UnixValidity {
-    from: VALID_FROM,
-    until: VALID_UNTIL,
-};
+pub const FIXTURE: UnixValidity =
+    UnixValidity::new(VALID_FROM, UnixSecond::new(1_767_225_600), VALID_UNTIL)
+        .expect("2026 is in the fixture interval");
 
 /// Inclusive bounds. Always has a first expired second.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UnixValidity {
     from: UnixSecond,
+    at: UnixSecond,
     until: UnixSecond,
 }
 
 impl UnixValidity {
-    pub fn new(from: UnixSecond, until: UnixSecond) -> Option<Self> {
-        (from <= until && until < UnixSecond::MAX).then_some(Self { from, until })
+    const fn new(from: UnixSecond, at: UnixSecond, until: UnixSecond) -> Option<Self> {
+        if from.get() <= at.get() && at.get() <= until.get() && until.get() < UnixSecond::MAX.get()
+        {
+            Some(Self { from, at, until })
+        } else {
+            None
+        }
     }
-    /// Ordinary verification, the first second of 2026.
-    pub const CHECK_AT: UnixSecond = UnixSecond::new(1_767_225_600);
 
-    /// A minute before the single clock reading used for recent certificates.
-    pub fn recent_check() -> UnixSecond {
-        let yesterday = recent_validity().from();
-        yesterday.checked_add(DAY - 60).expect("a recent date")
+    /// Ordinary verification in 2026 for fixed fixtures, one minute
+    /// before the single clock reading for recent certificates.
+    pub const fn at(self) -> UnixSecond {
+        self.at
     }
 
     pub const fn from(self) -> UnixSecond {
@@ -53,11 +56,11 @@ impl UnixValidity {
 const DAY: u64 = 24 * 60 * 60;
 
 /// None if that would begin before 1970.
-pub fn recent_at(now: UnixSecond) -> Option<UnixValidity> {
+fn recent_at(now: UnixSecond) -> Option<UnixValidity> {
     let from = now
         .checked_sub(DAY)
         .filter(|&from| from >= UnixSecond::EPOCH)?;
-    UnixValidity::new(from, from.checked_add(DAY * 90)?)
+    UnixValidity::new(from, now.checked_sub(60)?, from.checked_add(DAY * 90)?)
 }
 
 /// From yesterday on, for 90 days. For certificates that the system judges: macOS refuses one
@@ -72,15 +75,18 @@ pub fn recent_validity() -> UnixValidity {
 
 #[test]
 fn recent_certificates_span_ninety_days() {
-    assert!((FIXTURE.from()..=FIXTURE.until()).contains(&UnixValidity::CHECK_AT));
+    assert!((FIXTURE.from()..=FIXTURE.until()).contains(&FIXTURE.at()));
     let recent = recent_validity();
-    assert!((recent.from()..=recent.until()).contains(&UnixValidity::recent_check()));
+    assert!((recent.from()..=recent.until()).contains(&recent.at()));
     let at = UnixSecond::new;
     assert_eq!(recent_at(at(86_399)), None);
     let dates = recent_at(at(86_400)).unwrap();
     assert_eq!(dates.from(), at(0));
+    assert_eq!(dates.at(), at(86_340));
+    assert!(UnixValidity::new(at(1), at(0), at(2)).is_none());
+    assert!(UnixValidity::new(at(1), at(3), at(2)).is_none());
     assert_eq!(dates.until(), at(90 * 86_400));
     assert_eq!(dates.first_expired(), at(90 * 86_400 + 1));
-    assert!(UnixValidity::new(at(1), at(0)).is_none());
-    assert!(UnixValidity::new(at(0), UnixSecond::MAX).is_none());
+    assert!(UnixValidity::new(at(1), at(1), at(0)).is_none());
+    assert!(UnixValidity::new(at(0), at(0), UnixSecond::MAX).is_none());
 }

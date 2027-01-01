@@ -19,7 +19,7 @@
 use crate::rng::{CryptoRng, RngCore, RngError};
 use core::cell::Cell;
 use std::string::String;
-use straumr_test_support::child;
+use straumr_test_wait::child;
 
 const RUNNING_ON_VALGRIND: usize = 0x1001;
 const MAKE_MEM_UNDEFINED: usize = 0x4d43_0001;
@@ -148,11 +148,12 @@ pub(crate) fn check_reports<F: Fn()>(test: &str, expected: &str, suite: F) {
 /// Runs the calling test again in a child process under Valgrind, and `suite` there.
 fn launch<F: Fn()>(test: &str, suite: F, expected: Option<&str>) {
     const REPORT: i32 = 97;
-    if child::enter(test, "memcheck") {
+    let case = child::Case::new(test, "memcheck");
+    if let Some(entered) = case.enter() {
         let running = request(RUNNING_ON_VALGRIND, 0, 0, 0);
         assert_ne!(running, 0, "expected Valgrind");
         suite();
-        child::complete(test, "memcheck");
+        entered.complete();
         return;
     }
     assert!(
@@ -165,7 +166,7 @@ fn launch<F: Fn()>(test: &str, suite: F, expected: Option<&str>) {
         beyond.is_empty(),
         "compiled with {beyond:?}: use --sweep crypto-baseline-cpu"
     );
-    let mut valgrind = straumr_test_support::HostTool::Valgrind.command();
+    let mut valgrind = straumr_test_base::HostTool::Valgrind.command();
     // Valgrind 3.27 reports SHA and VAES as the CPU has them, and stops at the first
     // such instruction. Up to this level it has all of them.
     crate::cpu::process::hold_child(&mut valgrind, crate::cpu::levels::Level::HASWELL);
@@ -175,16 +176,10 @@ fn launch<F: Fn()>(test: &str, suite: F, expected: Option<&str>) {
         .arg(std::env::current_exe().unwrap())
         .arg("--ignored")
         .env("LC_ALL", "C");
-    child::select(&mut valgrind, test, "memcheck");
+    let invocation = case.select(valgrind);
     // Software instrumentation can take many times a normal test's patience.
-    let limit = straumr_test_support::patience() * 12;
-    let output = child::observe(
-        &mut valgrind,
-        test,
-        "memcheck",
-        limit,
-        child::Ends::Completes,
-    );
+    let limit = straumr_test_wait::patience() * 12;
+    let output = invocation.observe(limit, child::Ends::Completes);
     let stderr = String::from_utf8_lossy(&output.stderr);
     // The levels that ran, and what Memcheck reported.
     std::eprintln!("{test}:\n{stderr}");

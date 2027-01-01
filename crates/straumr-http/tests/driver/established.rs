@@ -7,10 +7,10 @@ use straumr_dial::{Direct, TlsPolicy, TlsStream};
 use straumr_http::telemetry::Event;
 use straumr_http::{BlockingClient, Config, ProtocolPolicy, Request};
 use straumr_pki::RootCertStore;
+use straumr_test_events::process_events;
 use straumr_test_host::{Peer, read_head};
-use straumr_test_support::patience;
-use straumr_test_support::process_events;
 use straumr_test_tls::ServerCertificate;
+use straumr_test_wait::patience;
 use straumr_tls::tls::{
     Connection, NamedGroup, ProtocolVersion, ServerConfig, ServerPolicy, Trust,
 };
@@ -81,11 +81,11 @@ fn two_requests(policy: ServerPolicy, trusted: bool) {
         }
         assert!(response.unwrap().bytes().unwrap().is_empty());
     }
-    straumr_test_support::joined("the peer", patience(), peer);
+    straumr_test_wait::joined("the peer", patience(), peer);
 }
 
 // So whoever wants to know which servers still have TLS 1.2 only counts these.
-straumr_test_support::isolated_test!(
+straumr_test_wait::isolated_test!(
     a_connection_tells_once_what_its_tls_has_settled,
     run_a_connection_tells_once_what_its_tls_has_settled
 );

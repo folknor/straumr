@@ -8,27 +8,19 @@ use crate::support;
 use std::sync::Arc;
 use straumr_http::{BlockingClient, Config, Request};
 use straumr_proxy::{ConnectError, HttpConnector, ProxyConnector, Resolver, Target};
-use straumr_test_support::{child, child_with_environment};
+use straumr_test_wait::child;
 use support::*;
 
-fn is_application(test: &str) -> bool {
-    child::enter(test, "application")
-}
-
-fn run_application(test: &str, environment: &[(&str, &str)], changes: &[&dyn Fn()]) {
-    let mut run = child_with_environment(
-        test,
-        "application",
-        straumr_proxy::proxy_variables(),
-        environment,
-    );
+fn run_application(case: child::Case<'_>, environment: &[(&str, &str)], changes: &[&dyn Fn()]) {
+    let mut run = case.command();
+    run.environment(straumr_proxy::proxy_variables(), environment);
     if let Some((_, file)) = environment
         .iter()
         .find(|(name, _)| *name == "SSL_CERT_FILE")
     {
         straumr_test_support::bundle(&mut run, std::path::Path::new(file));
     }
-    child::run_steps(&mut run, test, "application", changes);
+    run.run_steps(changes);
 }
 
 #[cfg(all(feature = "system-trust", not(any(windows, target_os = "macos"))))]
@@ -37,20 +29,23 @@ use child::step as change_roots;
 #[cfg(all(feature = "system-trust", not(any(windows, target_os = "macos"))))]
 #[test]
 fn inherited_paths_are_untouched_by_root_changes() {
-    const TEST: &str = "shared::inherited_paths_are_untouched_by_root_changes";
-    if is_application(TEST) {
+    let case = child::Case::new(
+        "shared::inherited_paths_are_untouched_by_root_changes",
+        "application",
+    );
+    if let Some(entered) = case.enter() {
         change_roots();
         change_roots();
-        child::complete(TEST, "application");
+        entered.complete();
         return;
     }
-    let home = straumr_test_support::Scratch::new("shared-changes");
-    let unrelated = straumr_test_support::Scratch::new("shared-unrelated");
+    let home = straumr_test_base::Scratch::new("shared-changes");
+    let unrelated = straumr_test_base::Scratch::new("shared-unrelated");
     files::decoys(&unrelated);
     let path = unrelated.path().join("roots.pem");
     let later = unrelated.path().join("later.pem");
     run_application(
-        TEST,
+        case,
         &[
             ("SSL_CERT_FILE", path.to_str().unwrap()),
             ("SHARED_CONNECTOR_ROOTS", later.to_str().unwrap()),
@@ -81,14 +76,17 @@ fn remembered(error: &ConnectError) -> bool {
 
 #[test]
 fn a_refused_password_is_sent_once_by_the_whole_process() {
-    const TEST: &str = "shared::a_refused_password_is_sent_once_by_the_whole_process";
-    if !is_application(TEST) {
+    let case = child::Case::new(
+        "shared::a_refused_password_is_sent_once_by_the_whole_process",
+        "application",
+    );
+    let Some(entered) = case.enter() else {
         let (addr, log) = proxy(Rules {
             login: Some("another".into()),
             ..Rules::default()
         });
         run_application(
-            TEST,
+            case,
             &[("HTTP_PROXY", &format!("http://user:wrong@{addr}"))],
             &[],
         );
@@ -101,7 +99,7 @@ fn a_refused_password_is_sent_once_by_the_whole_process() {
         // had dealt with it.
         assert_eq!((logins.count(), log.len()), (3, 3));
         return;
-    }
+    };
     let known = |connector: HttpConnector| {
         let error = get(connector, "http://origin.test/").unwrap_err();
         let source = std::error::Error::source(&error).unwrap();
@@ -136,7 +134,7 @@ fn a_refused_password_is_sent_once_by_the_whole_process() {
     HttpConnector::shared().proxies().clear_refusals();
     assert!(!known(HttpConnector::shared_without_roots()));
     all_know();
-    child::complete(TEST, "application");
+    entered.complete();
 }
 
 /// The desktop names a script on a server that only this machine trusts. Each connector fetches
@@ -149,9 +147,12 @@ fn a_refused_password_is_sent_once_by_the_whole_process() {
 #[test]
 fn the_trust_of_the_machine_is_for_its_script_too() {
     use std::io::Write;
-    const TEST: &str = "shared::the_trust_of_the_machine_is_for_its_script_too";
-    if !is_application(TEST) {
-        let scratch = straumr_test_support::Scratch::new("shared-script");
+    let case = child::Case::new(
+        "shared::the_trust_of_the_machine_is_for_its_script_too",
+        "application",
+    );
+    let Some(entered) = case.enter() else {
+        let scratch = straumr_test_base::Scratch::new("shared-script");
         let home = scratch.path().to_str().unwrap();
         let (config, own) = certified(&[b"http/1.1"]);
         let roots = scratch.path().join("roots.pem");
@@ -177,7 +178,7 @@ fn the_trust_of_the_machine_is_for_its_script_too() {
         let settings = format!("[Proxy Settings]\nProxyType=2\nProxy Config Script={script}\n");
         files::settings(&scratch, &settings);
         run_application(
-            TEST,
+            case,
             &[
                 ("XDG_CURRENT_DESKTOP", "KDE"),
                 ("XDG_CONFIG_HOME", home),
@@ -188,7 +189,7 @@ fn the_trust_of_the_machine_is_for_its_script_too() {
         );
         assert_eq!(fetches.load(std::sync::atomic::Ordering::SeqCst), 1);
         return;
-    }
+    };
     let target = Target::parse("https://origin.test/").unwrap();
     let first = ProxyConnector::shared_system().unwrap(); // machine trust
     // It has read them. The default policy could too, with the feature `native-roots`, and
@@ -204,7 +205,7 @@ fn the_trust_of_the_machine_is_for_its_script_too() {
             "{routes:?}"
         );
     }
-    child::complete(TEST, "application");
+    entered.complete();
 }
 
 /// The roots are missing at first. What works without them, and what with them, once for the
@@ -213,11 +214,11 @@ fn the_trust_of_the_machine_is_for_its_script_too() {
 #[test]
 fn the_trust_of_the_machine_or_none() {
     use straumr_http::ErrorKind;
-    const TEST: &str = "shared::the_trust_of_the_machine_or_none";
+    let case = child::Case::new("shared::the_trust_of_the_machine_or_none", "application");
     /// The proxy decides about the HTTP slot alone, so HTTPS origins are reached directly.
     const ORIGINS: &str = "SHARED_CONNECTOR_ORIGINS";
-    if !is_application(TEST) {
-        let scratch = straumr_test_support::Scratch::new("shared-trust");
+    let Some(entered) = case.enter() else {
+        let scratch = straumr_test_base::Scratch::new("shared-trust");
         let path = |name: &str| scratch.path().join(name).to_str().unwrap().to_owned();
         let (config, own) = certified(&[b"http/1.1"]);
         let (plain, _) = http_origin();
@@ -229,7 +230,7 @@ fn the_trust_of_the_machine_or_none() {
             ..Rules::default()
         });
         run_application(
-            TEST,
+            case,
             &[
                 ("HTTP_PROXY", &format!("https://localhost:{}", addr.port())),
                 ("NO_PROXY", "<-loopback>"),
@@ -250,7 +251,7 @@ fn the_trust_of_the_machine_or_none() {
         );
         assert_eq!(tunnels.lock().unwrap().len(), 1);
         return;
-    }
+    };
     let origins = std::env::var(ORIGINS).unwrap();
     let (through_proxy, direct) = origins.split_once(' ').unwrap();
     // On this side, and before anybody is dialled.
@@ -284,5 +285,5 @@ fn the_trust_of_the_machine_or_none() {
     refused(HttpConnector::shared_without_roots);
     change_roots();
     trusted();
-    child::complete(TEST, "application");
+    entered.complete();
 }

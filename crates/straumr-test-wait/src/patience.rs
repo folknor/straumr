@@ -30,19 +30,25 @@ fn read(value: Result<String, VarError>) -> Result<Duration, String> {
 #[test]
 fn patience_is_a_positive_number_of_seconds() {
     let given = |value: &str| read(Ok(value.to_owned())).ok();
-    for (value, seconds) in [
-        ("1", 1),
-        ("30", 30),
-        ("+5", 5),
-        ("007", 7),
-        ("4294967295", u32::MAX),
-    ] {
-        let expected = Duration::from_secs(u64::from(seconds));
-        assert_eq!(given(value), Some(expected), "{value}");
+    for row in include_str!("../patience.txt").lines() {
+        let (seconds, raw) = row.split_once('|').unwrap();
+        let value = raw
+            .strip_prefix('"')
+            .unwrap()
+            .strip_suffix('"')
+            .unwrap()
+            .replace("\\n", "\n");
+        let expected = if seconds == "-" {
+            None
+        } else {
+            Some(Duration::from_secs(seconds.parse().unwrap()))
+        };
+        assert_eq!(given(&value), expected, "{value:?}");
     }
-    for value in ["", "0", "00", "-1", "1.5", " 1", "1s", "4294967296"] {
-        assert_eq!(given(value), None, "{value:?}");
-    }
+    assert_eq!(
+        given(&format!("{}1", "0".repeat(9999))),
+        Some(Duration::from_secs(1))
+    );
     assert_eq!(read(Err(VarError::NotPresent)), Ok(DEFAULT));
     assert!(read(Err(VarError::NotUnicode("x".into()))).is_err());
 }

@@ -10,8 +10,9 @@ use std::{
 use straumr_dial::*;
 use straumr_http::*;
 use straumr_test_host::{Peer, read_head};
-use straumr_test_support::{HandClock, eventually, patience};
+use straumr_test_support::HandClock;
 use straumr_test_tls::ServerCertificate;
+use straumr_test_wait::{eventually, patience};
 use straumr_tls::tls::{Connection, ProtocolVersion, ServerConfig, ServerPolicy};
 
 /// No other limit is as long.
@@ -99,7 +100,7 @@ fn an_expired_connection_says_goodbye_over_tls() {
             clock.waiting(straumr_test_support::Wait::One(IDLE))
         });
         clock.advance(IDLE);
-        let rest = straumr_test_support::joined("the peer", patience(), peer);
+        let rest = straumr_test_wait::joined("the peer", patience(), peer);
         // Over HTTP/2 the acknowledgement of the SETTINGS and no GOAWAY.
         let acknowledged: &[u8] = &[0, 0, 0, 4, 1, 0, 0, 0, 0];
         assert_eq!(rest, if http2 { acknowledged } else { b"" });

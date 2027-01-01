@@ -8,7 +8,7 @@ use straumr_base::entropy::{EntropySource, OsRng};
 use straumr_crypto::{rng::RngError, rsa::RsaPrivateKey};
 use straumr_pki::issue::{Issuer, Profile};
 use straumr_pki::x509::{CertSigner, DistinguishedName};
-use straumr_test_support::observed;
+use straumr_test_events::observed;
 use straumr_tls::model::TlsRole;
 use straumr_tls::telemetry::Event;
 use straumr_tls::{
@@ -71,7 +71,7 @@ impl HandshakeSigner for Signer {
 }
 
 fn key() -> RsaPrivateKey {
-    let pem = straumr_test_support::pem::RSA_2048;
+    let pem = straumr_test_base::pem::RSA_2048;
     straumr_crypto::keys::PrivateKeyReadOptions::new()
         .pem_format(straumr_crypto::keys::PrivateFormat::Pkcs1)
         .read_pem_as::<RsaPrivateKey>(pem)

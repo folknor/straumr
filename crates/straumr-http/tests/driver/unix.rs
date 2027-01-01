@@ -29,7 +29,7 @@ fn a_fixed_unix_socket_cannot_be_bypassed_by_loopback_tcp() {
 #[cfg(unix)]
 #[test]
 fn unix_socket_carries_host_and_keeps_deadlines() {
-    let scratch = straumr_test_support::Scratch::new("driver-unix");
+    let scratch = straumr_test_base::Scratch::new("driver-unix");
     let path = scratch.path().join("s.sock");
     let l = std::os::unix::net::UnixListener::bind(&path).unwrap();
     // The client's time passes only once its request is here.
@@ -72,7 +72,7 @@ fn unix_socket_carries_host_and_keeps_deadlines() {
         Some(ErrorKind::HeadTimeout)
     );
     drop(c);
-    let heads = straumr_test_support::joined("the server", patience(), serve);
+    let heads = straumr_test_wait::joined("the server", patience(), serve);
     assert!(
         heads[0].starts_with("get /localapi/v0/status http/1.1\r\n"),
         "{}",
@@ -128,7 +128,7 @@ fn an_unusable_unix_path_is_a_setting() {
 #[test]
 fn a_full_unix_listener_is_not_waited_for() {
     use socket2::{Domain, SockAddr, Socket, Type};
-    let scratch = straumr_test_support::Scratch::new("driver-unix-full");
+    let scratch = straumr_test_base::Scratch::new("driver-unix-full");
     let path = scratch.path().join("s.sock");
     let address = SockAddr::unix(&path).unwrap();
     let listener = Socket::new(Domain::UNIX, Type::STREAM, None).unwrap();
@@ -178,7 +178,7 @@ fn a_full_unix_listener_is_not_waited_for() {
 #[cfg(all(unix, feature = "tokio"))]
 #[test]
 fn unix_socket_on_tokio() {
-    let scratch = straumr_test_support::Scratch::new("driver-unix-tokio");
+    let scratch = straumr_test_base::Scratch::new("driver-unix-tokio");
     let path = scratch.path().join("s.sock");
     let l = std::os::unix::net::UnixListener::bind(&path).unwrap();
     let serve = thread::spawn(move || {
@@ -205,8 +205,7 @@ fn unix_socket_on_tokio() {
     });
     assert_eq!(body.unwrap(), b"hello");
     assert!(
-        straumr_test_support::joined("the server", patience(), serve)
-            .contains("\r\nhost: daemon\r\n")
+        straumr_test_wait::joined("the server", patience(), serve).contains("\r\nhost: daemon\r\n")
     );
 }
 
@@ -230,7 +229,7 @@ fn an_upload_ends_if_a_unix_server_reads_no_more() {
     }
     let drivers = if cfg!(feature = "tokio") { 2 } else { 1 };
     for on_tokio in [false, true].into_iter().take(drivers) {
-        let scratch = straumr_test_support::Scratch::new("driver-unix-room");
+        let scratch = straumr_test_base::Scratch::new("driver-unix-room");
         let path = scratch.path().join("s.sock");
         let l = std::os::unix::net::UnixListener::bind(&path).unwrap();
         let asked = Arc::new(AtomicUsize::new(0));
@@ -243,7 +242,7 @@ fn an_upload_ends_if_a_unix_server_reads_no_more() {
             // that is held up for as long looks the same, and then fails at once. The tests of
             // the two transports do not depend on that.
             let mut last = 0;
-            straumr_test_support::eventually("a full socket", || {
+            straumr_test_wait::eventually("a full socket", || {
                 // real-time: nothing tells that the client waits for room.
                 thread::sleep(T);
                 let now = reads.load(Ordering::Relaxed);
@@ -253,7 +252,7 @@ fn an_upload_ends_if_a_unix_server_reads_no_more() {
             // The socket stays.
             assert!(end.recv().is_err());
         });
-        let error = straumr_test_support::watched(straumr_test_support::patience(), move || {
+        let error = straumr_test_wait::watched(straumr_test_wait::patience(), move || {
             let config = Config {
                 connector: Arc::new(Unix::new(&path).unwrap()),
                 connect_timeout: Timeout::Off,
@@ -287,7 +286,7 @@ fn an_upload_ends_if_a_unix_server_reads_no_more() {
         let cause = cause.downcast_ref::<io::Error>().unwrap();
         assert_eq!(cause.kind(), io::ErrorKind::BrokenPipe);
         drop(done);
-        straumr_test_support::joined("the server", patience(), serve);
+        straumr_test_wait::joined("the server", patience(), serve);
     }
 }
 
@@ -298,7 +297,7 @@ fn an_upload_ends_if_a_unix_server_reads_no_more() {
 fn a_refusal_that_comes_after_a_failed_write_is_the_answer() {
     let drivers = if cfg!(feature = "tokio") { 2 } else { 1 };
     for on_tokio in [false, true].into_iter().take(drivers) {
-        let scratch = straumr_test_support::Scratch::new("driver-unix-late");
+        let scratch = straumr_test_base::Scratch::new("driver-unix-late");
         let path = scratch.path().join("s.sock");
         let l = std::os::unix::net::UnixListener::bind(&path).unwrap();
         let serve = thread::spawn(move || {
@@ -310,7 +309,7 @@ fn a_refusal_that_comes_after_a_failed_write_is_the_answer() {
             s.write_all(b"HTTP/1.1 413 No\r\nContent-Length: 2\r\n\r\nno")
                 .unwrap();
         });
-        let (status, body) = straumr_test_support::watched(patience(), move || {
+        let (status, body) = straumr_test_wait::watched(patience(), move || {
             let config = Config {
                 connector: Arc::new(Unix::new(&path).unwrap()),
                 // Its time stands still, so a slow machine changes nothing.
@@ -345,6 +344,6 @@ fn a_refusal_that_comes_after_a_failed_write_is_the_answer() {
         });
         assert_eq!(status, 413);
         assert_eq!(body, b"no");
-        straumr_test_support::joined("the server", patience(), serve);
+        straumr_test_wait::joined("the server", patience(), serve);
     }
 }

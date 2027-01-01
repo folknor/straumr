@@ -6,12 +6,12 @@
 //! nothing about that. So a test may write until there is no room, but over TCP it may not claim
 //! that the next byte finds none either. For that there is [`Connection::held`].
 
-use crate::patience;
 use std::{
     io::{ErrorKind, Write},
     net::{TcpListener, TcpStream},
     time::Instant,
 };
+use straumr_test_wait::patience;
 use straumr_test_wait::{look_until, until};
 
 /// The two ends of a connection, for a test of what happens without room. Both are blocking.

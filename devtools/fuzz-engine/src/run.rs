@@ -285,7 +285,7 @@ mod tests {
         thread_local! { static NOW: Cell<Instant> = Cell::new(Instant::now()); }
         let mut watch = Watch::default();
         watch.now = || NOW.get();
-        let scratch = straumr_test_support::Scratch::new("timed-replay");
+        let scratch = straumr_test_base::Scratch::new("timed-replay");
         let root = scratch.path();
         let target = Target {
             name: "timed",
@@ -338,7 +338,7 @@ mod tests {
 
     #[test]
     fn regression_marks_and_inventory_are_exact() {
-        let scratch = straumr_test_support::Scratch::new("regression-marks");
+        let scratch = straumr_test_base::Scratch::new("regression-marks");
         let root = scratch.path();
         let directory = root.join("regressions/one");
         std::fs::create_dir_all(&directory).unwrap();

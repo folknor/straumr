@@ -180,7 +180,7 @@ mod tests {
 
     #[test]
     fn a_name_has_one_meaning_under_every_base() {
-        let dir = straumr_test_support::Scratch::new("sftp-names");
+        let dir = straumr_test_base::Scratch::new("sftp-names");
         let (a, b) = (dir.path().join("a"), dir.path().join("b"));
         let name = Path::new("deep/file");
         let first = LocalPath::under(&a, name).unwrap();
@@ -199,7 +199,7 @@ mod tests {
 
     #[test]
     fn what_cannot_name_a_file_is_refused() {
-        let dir = straumr_test_support::Scratch::new("sftp-names");
+        let dir = straumr_test_base::Scratch::new("sftp-names");
         let base = dir.path();
         // Refused even where the file is there: `file/.` must not be opened as `file`.
         std::fs::write(base.join("file"), b"x").unwrap();

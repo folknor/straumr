@@ -13,7 +13,7 @@ use straumr_http_core::HttpRule;
 use straumr_pki::{CertificateReason, RootCertStore};
 use straumr_server::tls::{Acceptor, Identity};
 use straumr_test_host::{ClosedPort, read_head};
-use straumr_test_support::patience;
+use straumr_test_wait::patience;
 use straumr_tls::tls::{Error as TlsError, Trust};
 use straumr_ws as ws;
 
@@ -431,7 +431,7 @@ fn a_foreign_cause_is_shown_if_its_type_makes_the_promise() {
 #[test]
 fn errors_of_installed_roots_read_well() {
     use straumr_pki::{InstalledRootsReason, RootPlan, RootsError, SystemTrustError};
-    let scratch = straumr_test_support::Scratch::new("installed-errors");
+    let scratch = straumr_test_base::Scratch::new("installed-errors");
     let directory = scratch.path().join(SECRET);
     std::fs::create_dir(&directory).unwrap();
     let missing = directory.join("missing");
@@ -484,7 +484,7 @@ fn process_and_identity_errors_read_well() {
 fn an_unusable_private_key_keeps_its_cause() {
     use straumr_crypto::{algorithm_oid, der, keys::PrivateKeyError as KeyError};
     use straumr_tls::tls::IdentityError;
-    let encrypted = straumr_test_support::pem::P256_ENCRYPTED;
+    let encrypted = straumr_test_base::pem::P256_ENCRYPTED;
     let damaged = der::pem_encode(
         straumr_crypto::der::PemLabel::PrivateKey,
         &[0x30, 5, 2, 1, 0],

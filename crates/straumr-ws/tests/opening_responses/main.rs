@@ -250,12 +250,12 @@ fn a_server_reads_a_large_request_if_it_is_told_to() {
             .map(drop)
         });
         let stream = TimedSocket::new(listener.accept().unwrap().0).unwrap();
-        let end = cutoff(straumr_test_support::patience());
+        let end = cutoff(straumr_test_wait::patience());
         let accepted = blocking::accept_until(stream, opening, &AcceptPolicy::new(), &end)
             .map(|(_, request)| assert_eq!(request.connection(), id));
         (
             accepted,
-            straumr_test_support::joined("the client", straumr_test_support::patience(), client),
+            straumr_test_wait::joined("the client", straumr_test_wait::patience(), client),
         )
     };
     let raised = ServerOpening::try_new(ConnectionId::next(), 50_000).unwrap();

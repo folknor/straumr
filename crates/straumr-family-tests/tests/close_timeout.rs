@@ -5,8 +5,8 @@ use std::{
     pin::{Pin, pin},
     task::{Context, Poll, Waker},
 };
+use straumr_test_events::process_events;
 use straumr_test_support::HandClock;
-use straumr_test_support::process_events;
 use straumr_ws::telemetry::Event;
 use straumr_ws::{Connection, Keepalive, Moment, Role, State, blocking, tokio as asynchronous};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -153,7 +153,7 @@ fn tokio_driver(role: Role, room: Room) {
 
 // Output that nobody took, or of which nobody said that it is out, is given up with
 // one report. A peer that has everything and only leaves its end open is none.
-straumr_test_support::isolated_test!(
+straumr_test_wait::isolated_test!(
     a_close_timeout_is_reported_once_and_only_for_abandoned_output,
     run_a_close_timeout_is_reported_once_and_only_for_abandoned_output
 );

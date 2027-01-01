@@ -323,7 +323,7 @@ fn a_forwarded_request_without_random_numbers_is_not_sent() {
     assert_eq!(error.kind(), ErrorKind::ProxyAuthenticationRequired);
     assert_eq!(
         heads
-            .recv_timeout(straumr_test_support::patience())
+            .recv_timeout(straumr_test_wait::patience())
             .unwrap()
             .len(),
         1
@@ -346,9 +346,7 @@ fn a_forwarded_request_without_random_numbers_is_not_sent() {
     source.0.store(true, SeqCst);
     assert_eq!(send().unwrap().status, 200);
     drop(c);
-    let answer = heads
-        .recv_timeout(straumr_test_support::patience())
-        .unwrap();
+    let answer = heads.recv_timeout(straumr_test_wait::patience()).unwrap();
     assert_eq!(answer.len(), 1, "{answer:?}");
     assert!(answer[0].contains("nonce=\"n\", nc=00000001"));
 }
@@ -565,11 +563,7 @@ fn forwarded_requests_use_their_connection_again() {
     }
     assert_eq!(send("http://other.test/"), 200);
     drop(c);
-    let mut seen = [(); 2].map(|()| {
-        heads
-            .recv_timeout(straumr_test_support::patience())
-            .unwrap()
-    });
+    let mut seen = [(); 2].map(|()| heads.recv_timeout(straumr_test_wait::patience()).unwrap());
     seen.sort_by_key(|heads| std::cmp::Reverse(heads.len()));
     let [one, other] = seen;
     let lines = |heads: &[String]| -> Vec<String> {

@@ -223,7 +223,8 @@ mod tests {
     use super::*;
     use std::{thread, time::Duration};
     use straumr_host::SystemClock;
-    use straumr_test_support::{HandClock, eventually};
+    use straumr_test_support::HandClock;
+    use straumr_test_wait::eventually;
 
     #[test]
     fn reaper_capacity_is_distinct_from_thread_quota() {
@@ -243,7 +244,7 @@ mod tests {
     /// also where the helper has closed its output.
     #[test]
     fn the_cutoff_of_the_caller_ends_a_helper() {
-        let scratch = straumr_test_support::Scratch::new("helper-pid");
+        let scratch = straumr_test_base::Scratch::new("helper-pid");
         let long = Duration::from_secs(10);
         for (name, closes) in [("open", ""), ("closed", "exec >&-; ")] {
             let file = scratch.path().join(name);
@@ -277,14 +278,14 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn cancelling_a_helper_interrupts_the_descriptor_wait_without_polling() {
-        straumr_test_support::require_process_descriptors();
-        straumr_test_support::watched(straumr_test_support::patience(), || {
+        straumr_test_base::require_process_descriptors();
+        straumr_test_wait::watched(straumr_test_wait::patience(), || {
             let helper = HelperInvocation::new(ProxyHelperQuery::GnomeSettings);
             let (writer, cancel) = cancellation();
             let (child, _streams) = straumr_host::process::reaper()
                 .unwrap()
                 .spawn(
-                    straumr_test_support::HostTool::Cat
+                    straumr_test_base::HostTool::Cat
                         .command()
                         .stdin(Stdio::piped()),
                     owner(helper),
@@ -341,7 +342,7 @@ mod tests {
     #[cfg(not(target_os = "macos"))]
     #[test]
     fn a_pinned_environment_is_all_that_a_helper_gets() {
-        let scratch = straumr_test_support::Scratch::new("helper-path");
+        let scratch = straumr_test_base::Scratch::new("helper-path");
         // One name in two directories, and a third without it.
         for (dir, says) in [("one", "first"), ("two", "second"), ("none", "")] {
             let dir = scratch.path().join(dir);

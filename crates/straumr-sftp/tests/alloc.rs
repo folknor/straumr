@@ -4,7 +4,7 @@
 
 use straumr_sftp::proto::{Decoder, Message, Reply};
 
-use straumr_test_support::{Counting, allocations};
+use straumr_test_base::{Counting, allocations};
 
 #[global_allocator]
 static GLOBAL: Counting = Counting;

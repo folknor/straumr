@@ -57,7 +57,7 @@ fn the_process_is_killed_even_if_its_last_words_are_not_awaited() {
         };
         assert!(alive());
         tokio::select! {
-            result = straumr_test_support::when_woken(sftp.stat(common::remote("/"))) => panic!("{result:?}"),
+            result = straumr_test_wait::when_woken(sftp.stat(common::remote("/"))) => panic!("{result:?}"),
             () = eventually_async("the last words wait", async || clock.waiting(straumr_test_support::Wait::One(last))) => {}
         }
         eventually_async("the process to be killed and reaped", async || !alive()).await;
@@ -106,7 +106,7 @@ impl std::task::Wake for Inline {
 #[test]
 fn an_executor_that_polls_while_it_is_woken_gets_the_last_words() {
     // What this looks for can stop the thread of the runtime for good.
-    straumr_test_support::watched(straumr_test_support::patience(), || {
+    straumr_test_wait::watched(straumr_test_wait::patience(), || {
         run(last_words_inline());
     });
 }
@@ -138,7 +138,7 @@ async fn last_words_inline() {
     })
     .await;
     fs::write(&marker, "").unwrap();
-    let result = straumr_test_support::woken_within(straumr_test_support::patience(), result).await;
+    let result = straumr_test_wait::woken_within(straumr_test_wait::patience(), result).await;
     match result.expect("woken by the end of stderr").unwrap() {
         Err(Error::Closed(failure)) => {
             assert_eq!(

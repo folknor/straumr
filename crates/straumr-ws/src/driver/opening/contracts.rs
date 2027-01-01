@@ -50,7 +50,7 @@ mod refusals {
             let refused = RequestRefusal::AllocationFailed;
             server.refuse(refused);
             let whole = Deadline::Never;
-            let (result, events) = straumr_test_support::observed(|| {
+            let (result, events) = straumr_test_events::observed(|| {
                 assert!(matches!(
                     server.request(whole),
                     Request::Output(OutputOp::Write, Deadline::Never)

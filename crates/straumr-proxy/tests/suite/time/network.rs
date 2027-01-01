@@ -167,7 +167,7 @@ fn silence_until_the_clients_deadline_counts() {
             assert_eq!(fake.dialled(), order);
         }
         drop((c, fake));
-        straumr_test_support::joined("clock driver", straumr_test_support::patience(), ticker);
+        straumr_test_wait::joined("clock driver", straumr_test_wait::patience(), ticker);
     }
 }
 

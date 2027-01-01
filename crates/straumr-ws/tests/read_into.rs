@@ -7,7 +7,7 @@ use std::io::{self, Cursor, Read, Write};
 
 use straumr_ws::{Connection, MessageKind, Received, blocking::WebSocket};
 
-use straumr_test_support::{Counting, allocations};
+use straumr_test_base::{Counting, allocations};
 
 #[global_allocator]
 static GLOBAL: Counting = Counting;

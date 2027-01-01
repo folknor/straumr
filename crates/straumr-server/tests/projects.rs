@@ -129,7 +129,7 @@ async fn portal_over_unix() {
             reply
         }),
     );
-    let scratch = straumr_test_support::Scratch::new("portal-flow");
+    let scratch = straumr_test_base::Scratch::new("portal-flow");
     let path = scratch.path().join("s.sock");
     let listener = runtime::Local::bind(&path).await.unwrap();
     let (stop, rx) = oneshot::channel();
@@ -217,7 +217,7 @@ async fn gateway_upload_sizes() {
         peer.read_to_string(&mut replies).await.unwrap();
         assert_eq!(replies.matches("HTTP/1.1 204").count(), 2, "{replies}");
     };
-    let (result, ()) = straumr_test_support::join_woken!(
+    let (result, ()) = straumr_test_wait::join_woken!(
         runtime::serve_connection(
             runtime::Opening::new(Config::default()).cleartext(s),
             &app,

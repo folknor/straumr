@@ -444,7 +444,7 @@ mod tests {
             (&b"0000000000000005"[..], Some(5)),
             (b"00000000000000005", None),
         ] {
-            assert_eq!(straumr_test_support::http1::chunk_size(line), expected);
+            assert_eq!(straumr_test_wire::http1::chunk_size(line), expected);
             assert_eq!(chunk_size(line).ok().map(|(size, _)| size), expected);
         }
         for (line, size) in [

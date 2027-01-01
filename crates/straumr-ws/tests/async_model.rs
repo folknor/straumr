@@ -23,7 +23,7 @@ use straumr_ws::{
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use straumr_test_support::random::Stream as RandomStream;
+use straumr_test_base::random::Stream as RandomStream;
 
 #[derive(Default)]
 struct Pipe {

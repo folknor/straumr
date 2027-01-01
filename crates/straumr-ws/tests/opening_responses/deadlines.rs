@@ -167,9 +167,9 @@ fn an_opening_by_a_deadline_passes_over_the_timeouts() {
         ws.get_ref().write_timeout(),
         straumr_base::time::Timeout::After(Duration::ZERO)
     );
-    drop(straumr_test_support::joined(
+    drop(straumr_test_wait::joined(
         "the server",
-        straumr_test_support::patience(),
+        straumr_test_wait::patience(),
         server,
     ));
 }
@@ -233,7 +233,7 @@ fn test_opening_deadline_can_be_the_last_instant() {
             .await
             .unwrap();
         });
-    straumr_test_support::joined("the peer", straumr_test_support::patience(), peer);
+    straumr_test_wait::joined("the peer", straumr_test_wait::patience(), peer);
 }
 
 /// A deadline days away is waited for in steps, without starting over.
@@ -253,11 +253,11 @@ async fn test_tokio_opening_survives_the_steps_of_its_wait() {
     let send = async {
         use tokio::io::AsyncWriteExt;
         client.write_all(&request[..40]).await.unwrap();
-        straumr_test_support::paused::pass(straumr_base::time::MAX_WAIT * 2).await;
+        straumr_test_wait::paused::pass(straumr_base::time::MAX_WAIT * 2).await;
         client.write_all(&request[40..]).await.unwrap();
         client
     };
-    let (accepted, _client) = straumr_test_support::join_woken!(accept, send);
+    let (accepted, _client) = straumr_test_wait::join_woken!(accept, send);
     accepted.unwrap();
     assert!(!deadline.expired());
 }
@@ -313,7 +313,7 @@ fn an_opening_by_a_deadline_leaves_the_options_of_the_socket_alone() {
             assert_refused(error);
         }
         let (observer, _peer) =
-            straumr_test_support::joined("the peer", straumr_test_support::patience(), peer);
+            straumr_test_wait::joined("the peer", straumr_test_wait::patience(), peer);
         assert_eq!(observer.read_timeout().unwrap(), changed);
         assert_eq!(
             observer.write_timeout().unwrap(),

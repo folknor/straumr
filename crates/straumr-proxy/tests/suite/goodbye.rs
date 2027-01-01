@@ -29,8 +29,9 @@ use straumr_proxy::{
     },
 };
 use straumr_test_host::Peer;
-use straumr_test_support::{HandClock, patience};
+use straumr_test_support::HandClock;
 use straumr_test_tls::ServerCertificate;
+use straumr_test_wait::patience;
 use support::head_so_far;
 
 const CONNECT_TIME: Duration = Duration::from_secs(10);
@@ -233,7 +234,7 @@ fn a_tunnel_without_tls_is_closed_for_writing() {
     let mut late = Vec::new();
     tunnel.read_to_end(&mut late).unwrap();
     assert_eq!(late, b"late");
-    straumr_test_support::joined("proxy", patience(), proxy);
+    straumr_test_wait::joined("proxy", patience(), proxy);
     tunnel.close().unwrap();
 }
 

@@ -172,7 +172,7 @@ pub(super) mod tests {
                 return value;
             }
             wakes
-                .recv_timeout(straumr_test_support::patience())
+                .recv_timeout(straumr_test_wait::patience())
                 .expect("nobody wakes it");
         }
     }
@@ -192,7 +192,7 @@ pub(super) mod tests {
         fn drop(&mut self) {
             self.0.send(()).unwrap();
             if !std::thread::panicking() {
-                std::panic::panic_any(straumr_test_support::hostile::Payload::depth(2));
+                std::panic::panic_any(straumr_test_wait::hostile::Payload::depth(2));
             }
         }
     }
@@ -249,7 +249,7 @@ pub(super) mod tests {
     fn a_promise_is_kept_though_the_waker_panics_in_every_way() {
         let (kept, over) = promise(None);
         let mut wait = pin!(over.wait());
-        let (waker, seen) = straumr_test_support::hostile::waker();
+        let (waker, seen) = straumr_test_wait::hostile::waker();
         let polled = wait.as_mut().poll(&mut Context::from_waker(&waker));
         assert!(polled.is_pending());
         drop(waker);

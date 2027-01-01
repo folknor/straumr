@@ -189,7 +189,7 @@ mod tests {
     #[cfg(feature = "blocking")]
     fn a_dead_address_gives_way() {
         use std::net::TcpListener;
-        straumr_test_support::watched(straumr_test_support::patience(), || {
+        straumr_test_wait::watched(straumr_test_wait::patience(), || {
             let live = TcpListener::bind("127.0.0.1:0").unwrap();
             let closed = straumr_test_host::ClosedPort::new();
             let dead = closed.address();

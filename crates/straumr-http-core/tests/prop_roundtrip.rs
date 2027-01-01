@@ -539,7 +539,7 @@ proptest! {
 
 fn trailer_name() -> impl Strategy<Value = String> {
     token().prop_filter("not allowed in trailers", |n| {
-        !straumr_test_support::http1::is_dropped_trailer(n.as_bytes())
+        !straumr_test_wire::http1::is_dropped_trailer(n.as_bytes())
     })
 }
 

@@ -6,7 +6,7 @@
 //! are made for the test in a temporary directory.
 
 use crate::common;
-use straumr_test_support::process_events;
+use straumr_test_events::process_events;
 
 use std::fs;
 use std::io::ErrorKind;
@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-use straumr_test_support::child::Running;
+use straumr_test_wait::child::Running;
 
 use common::{Scratch, pattern, quick};
 use straumr_sftp::SessionEnd;
@@ -35,7 +35,7 @@ const HOST: &str = "Sftp.Test.Invalid";
 /// default SSH selection, which prefers the system installation.
 #[test]
 fn default_and_fixture_ssh_programs_accept_the_test_host() {
-    let fixture = straumr_test_support::HostTool::Ssh.path();
+    let fixture = straumr_test_base::HostTool::Ssh.path();
     let command = SshConfig::new(HOST)
         .unwrap()
         .command(quick().connect_timeout)
@@ -43,7 +43,7 @@ fn default_and_fixture_ssh_programs_accept_the_test_host() {
         .into_command();
     let selected = std::path::Path::new(command.get_program());
     let usual = std::path::Path::new("/usr/bin/ssh");
-    if straumr_test_support::executable(usual).is_ok() {
+    if straumr_test_base::executable(usual).is_ok() {
         assert_eq!(selected, usual);
     }
     let mut programs = vec![selected];
@@ -59,7 +59,7 @@ fn default_and_fixture_ssh_programs_accept_the_test_host() {
                 .trim()
                 .escape_default()
         );
-        straumr_test_support::child::checked(
+        straumr_test_wait::child::checked(
             Command::new(program).args(["-G", "-F", "/dev/null", HOST]),
             64 * 1024,
         );
@@ -68,7 +68,7 @@ fn default_and_fixture_ssh_programs_accept_the_test_host() {
 
 #[test]
 fn accepted_users_work_with_the_installed_ssh() {
-    let ssh = straumr_test_support::HostTool::Ssh.path();
+    let ssh = straumr_test_base::HostTool::Ssh.path();
     // NUL cannot be passed through argv.
     for byte in 1..=127u8 {
         let c = char::from(byte);
@@ -204,7 +204,7 @@ impl Drop for Loopback {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(accept) = self.accept.take() {
             accept.thread().unpark();
-            match straumr_test_support::end_of(accept, straumr_test_support::patience()) {
+            match straumr_test_wait::end_of(accept, straumr_test_wait::patience()) {
                 Ok(Ok(())) => (),
                 Ok(Err(payload)) if !thread::panicking() => std::panic::resume_unwind(payload),
                 Ok(Err(payload)) => {
@@ -299,8 +299,8 @@ fn shell_and_config_quote_paths_separately() {
 impl World {
     fn new() -> Self {
         let dir = Scratch::new();
-        let user = straumr_test_support::child::checked(
-            straumr_test_support::HostTool::Id.command().arg("-un"),
+        let user = straumr_test_wait::child::checked(
+            straumr_test_base::HostTool::Id.command().arg("-un"),
             4096,
         );
         let user = String::from_utf8(user).unwrap().trim().to_owned();
@@ -336,7 +336,7 @@ impl World {
         if NEEDS_ADDRESS {
             let (config, log) = (world.dir.path("sshd_config"), world.dir.path("sshd_log"));
             world.loopback = Some(Loopback::start(move || {
-                let mut sshd = straumr_test_support::HostTool::Sshd.command();
+                let mut sshd = straumr_test_base::HostTool::Sshd.command();
                 sshd.arg("-i").arg("-f").arg(&config).arg("-E").arg(&log);
                 sshd
             }));
@@ -356,7 +356,7 @@ impl World {
     }
 
     fn keygen(&self, name: &str, passphrase: &str) {
-        let status = straumr_test_support::HostTool::SshKeygen
+        let status = straumr_test_base::HostTool::SshKeygen
             .command()
             .args(["-q", "-t", "ed25519", "-C", "test", "-N", passphrase, "-f"])
             .arg(self.dir.path(name))
@@ -379,18 +379,18 @@ impl World {
     }
 
     fn proxy_script(&self) -> String {
-        let program = |tool: straumr_test_support::HostTool| word(&tool.path());
+        let program = |tool: straumr_test_base::HostTool| word(&tool.path());
         if let Some(Loopback { address, .. }) = &self.loopback {
             return format!(
                 "{} {} {}",
-                program(straumr_test_support::HostTool::Nc),
+                program(straumr_test_base::HostTool::Nc),
                 address.ip(),
                 address.port()
             );
         }
         format!(
             "{} -i -f {} -E {}",
-            program(straumr_test_support::HostTool::Sshd),
+            program(straumr_test_base::HostTool::Sshd),
             word(&self.dir.path("sshd_config")),
             word(&self.dir.path("sshd_log")),
         )
@@ -399,7 +399,7 @@ impl World {
     fn config(&self, auth: Auth) -> SshConfig {
         SshConfig::new(HOST)
             .unwrap()
-            .program(straumr_test_support::HostTool::Ssh.path())
+            .program(straumr_test_base::HostTool::Ssh.path())
             .user(&self.user)
             .unwrap()
             .known_hosts(self.dir.path("known"))
@@ -518,7 +518,7 @@ fn paths_with_every_special_character_are_taken_literally() {
     connect(&config).unwrap();
 }
 
-straumr_test_support::isolated_test!(
+straumr_test_wait::isolated_test!(
     unknown_and_changed_host_keys_are_refused,
     run_unknown_and_changed_host_keys_are_refused
 );
@@ -573,7 +573,7 @@ fn run_unknown_and_changed_host_keys_are_refused() {
     let accepted = |session| count(Event::SftpHostKeyAccepted { session });
     let first = connect(&config).unwrap();
     // Standard error is read beside the session.
-    straumr_test_support::eventually("the report of the new key", || {
+    straumr_test_wait::eventually("the report of the new key", || {
         accepted(first.session()) != 0
     });
     let mut sessions = vec![first.session()];
@@ -590,7 +590,7 @@ fn run_unknown_and_changed_host_keys_are_refused() {
 }
 
 // `ssh` warns if it chose the algorithms itself, and since 10.1.
-straumr_test_support::isolated_test!(
+straumr_test_wait::isolated_test!(
     a_key_exchange_that_ssh_warns_of_is_told,
     run_a_key_exchange_that_ssh_warns_of_is_told
 );
@@ -599,7 +599,7 @@ fn run_a_key_exchange_that_ssh_warns_of_is_told() {
     let _capture = process_events::listen();
     let world = World::new();
     world.serve("KexAlgorithms curve25519-sha256\n");
-    let settings = straumr_test_support::HostTool::Ssh
+    let settings = straumr_test_base::HostTool::Ssh
         .command()
         .args(["-G", "-F", "none", HOST])
         .output()
@@ -635,7 +635,7 @@ fn run_a_key_exchange_that_ssh_warns_of_is_told() {
     if warns {
         let sftp = connect(&world.config(world.key("key", None))).unwrap();
         let session = sftp.session();
-        straumr_test_support::eventually("the warning", || warned(session) != 0);
+        straumr_test_wait::eventually("the warning", || warned(session) != 0);
         assert_eq!(warned(session), 1);
     }
 }
@@ -694,7 +694,7 @@ fn a_port_without_a_host_key_goes_by_the_bare_host() {
 }
 
 fn ssh_version() -> (u32, u32) {
-    let output = straumr_test_support::HostTool::Ssh
+    let output = straumr_test_base::HostTool::Ssh
         .command()
         .arg("-V")
         .output();
@@ -724,7 +724,7 @@ fn a_host_certificate_counts_on_every_port() {
         directive(&world.dir.path("host-cert.pub"))
     ));
     for (principal, accepted) in [("sftp.test.invalid", true), ("other.invalid", false)] {
-        let signed = straumr_test_support::HostTool::SshKeygen
+        let signed = straumr_test_base::HostTool::SshKeygen
             .command()
             .args(["-q", "-h", "-I", "test", "-n", principal, "-s"])
             .arg(world.dir.path("ca"))
@@ -805,7 +805,7 @@ fn a_proxy_cannot_be_mistaken_for_ssh() {
             let proxy = word(&proxy).replace('%', "%%");
             SshConfig::new(HOST)
                 .unwrap()
-                .program(straumr_test_support::HostTool::Ssh.path())
+                .program(straumr_test_base::HostTool::Ssh.path())
                 .user(&world.user)
                 .unwrap()
                 .known_hosts(world.dir.path("known"))
@@ -884,7 +884,7 @@ fn the_remote_command_cannot_be_mistaken_for_ssh() {
 #[test]
 fn a_script_that_becomes_ssh_is_recognised() {
     let world = World::new();
-    let ssh = straumr_test_support::HostTool::Ssh.path();
+    let ssh = straumr_test_base::HostTool::Ssh.path();
     let ssh = word(&ssh);
     let config = world.config(world.key("stranger", None));
     let script = world.script("becomes", &format!("exec {ssh} \"$@\""));
@@ -915,7 +915,7 @@ fn the_password_is_given_for_the_question_ssh_asks() {
     };
     let address = SshConfig::new("0:0::0:1")
         .unwrap()
-        .program(straumr_test_support::HostTool::Ssh.path())
+        .program(straumr_test_base::HostTool::Ssh.path())
         .user(&world.user)
         .unwrap()
         .known_hosts(world.dir.path("known"))
@@ -1000,7 +1000,7 @@ fn a_hanging_connection_is_given_up_on_time() {
         config.clone().program(fake),
         SshConfig::new(HOST)
             .unwrap()
-            .program(straumr_test_support::HostTool::Ssh.path())
+            .program(straumr_test_base::HostTool::Ssh.path())
             .option("ProxyCommand", silent)
             .unwrap(),
     ] {
@@ -1019,7 +1019,7 @@ fn a_hanging_connection_is_given_up_on_time() {
 fn a_closed_connection_is_no_authentication_failure() {
     let config = SshConfig::new(HOST)
         .unwrap()
-        .program(straumr_test_support::HostTool::Ssh.path())
+        .program(straumr_test_base::HostTool::Ssh.path())
         .option("ProxyCommand", "false")
         .unwrap();
     let error = connect(&config).unwrap_err();
@@ -1058,7 +1058,7 @@ fn a_configuration_file_is_read_only_on_request() {
     .unwrap();
     let config = SshConfig::new(HOST)
         .unwrap()
-        .program(straumr_test_support::HostTool::Ssh.path())
+        .program(straumr_test_base::HostTool::Ssh.path())
         .user(&world.user)
         .unwrap()
         .known_hosts(world.dir.path("known"))
@@ -1087,7 +1087,7 @@ fn unusable_settings_fail_before_anything_runs() {
     let locked = |p: &str| world.key("locked", Some(p));
     let pipe = world.dir.path("pipe");
     assert!(
-        straumr_test_support::HostTool::Mkfifo
+        straumr_test_base::HostTool::Mkfifo
             .command()
             .arg(&pipe)
             .status()

@@ -16,7 +16,7 @@ use straumr_http::{Body, Multipart, Request};
 use straumr_pki::RootCertStore;
 use straumr_sftp::telemetry::Event;
 use straumr_sftp::{RemotePath, SessionOptions, Sftp, UploadOptions};
-use straumr_test_support::process_events;
+use straumr_test_events::process_events;
 use straumr_tls::tls::{ClientConfig, ClientPolicy, Connection, Trust};
 use straumr_ws::{ClientHandshake, ClientOpening};
 
@@ -101,7 +101,7 @@ fn config(source: &straumr_base::entropy::SharedEntropy) -> straumr_tls::tls::Cl
         .unwrap()
 }
 
-straumr_test_support::isolated_test!(
+straumr_test_wait::isolated_test!(
     one_source_serves_every_crate_and_each_failed_draw_is_told_once,
     exercise
 );

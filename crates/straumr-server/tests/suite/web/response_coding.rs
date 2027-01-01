@@ -78,8 +78,8 @@ fn compression_preserves_policy_and_existing_vary() {
 fn independent_codecs() {
     use std::{io::Write, process::Stdio};
     for (coding, tool) in [
-        ("gzip", straumr_test_support::HostTool::Gzip),
-        ("zstd", straumr_test_support::HostTool::Zstd),
+        ("gzip", straumr_test_base::HostTool::Gzip),
+        ("zstd", straumr_test_base::HostTool::Zstd),
     ] {
         let h = head(&format!("Accept-Encoding: {coding}\r\n"));
         let data = b"abcdefghijk".repeat(100000);
@@ -96,7 +96,7 @@ fn independent_codecs() {
         );
         block_on(reply.into_reader().unwrap().read_to_end(&mut out)).unwrap();
         assert!(out.len() < data.len() / 10);
-        if let Some(decoder) = straumr_test_support::test_peer(tool) {
+        if let Some(decoder) = straumr_test_base::test_peer(tool) {
             let mut cmd = decoder
                 .command()
                 .arg("-dc")
@@ -107,7 +107,7 @@ fn independent_codecs() {
             let mut stdin = cmd.stdin.take().unwrap();
             let sender = std::thread::spawn(move || stdin.write_all(&out).unwrap());
             let got = cmd.wait_with_output().unwrap();
-            straumr_test_support::joined("sender", straumr_test_support::patience(), sender);
+            straumr_test_wait::joined("sender", straumr_test_wait::patience(), sender);
             assert!(got.status.success());
             assert!(got.stdout == data);
         }
@@ -519,7 +519,7 @@ fn decodes(coding: &str, packed: &[u8], whole: &[u8]) -> bool {
     if coding == "gzip" {
         return gunzip(packed, whole.len() + 1) == whole;
     }
-    let Some(peer) = straumr_test_support::test_peer(straumr_test_support::HostTool::Zstd) else {
+    let Some(peer) = straumr_test_base::test_peer(straumr_test_base::HostTool::Zstd) else {
         return true;
     };
     let mut child = peer
@@ -542,7 +542,7 @@ fn a_compressed_stream_holds_nothing_back_while_its_source_waits() {
     use futures_lite::future::poll_once;
     use std::sync::{Mutex, mpsc};
     use straumr_server::{BLOCK, FinalStatus};
-    use straumr_test_support::patience;
+    use straumr_test_wait::patience;
     /// Gives a piece, and the next once somebody has seen it.
     struct Turns(mpsc::Receiver<()>, usize, Vec<u8>);
     impl std::io::Read for Turns {
@@ -790,7 +790,7 @@ fn only_a_single_valid_weak_tag_allows_compression() {
 #[cfg(feature = "compression")]
 #[test]
 fn compressed_replies_match_the_whole_body_reading() {
-    use straumr_test_support::codings::{Coding, Reading, Verdict};
+    use straumr_test_wire::codings::{Coding, Reading, Verdict};
     for (name, coding) in [("gzip", Coding::Gzip), ("zstd", Coding::Zstd)] {
         let h = head(&format!("Accept-Encoding: {name}, identity;q=0\r\n"));
         let data = b"independent reading".repeat(10000);

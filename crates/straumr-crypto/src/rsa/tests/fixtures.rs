@@ -11,7 +11,7 @@ use crate::rng::CryptoRng;
 use crate::telemetry::Event;
 use alloc::{vec, vec::Vec};
 use core::sync::atomic::Ordering;
-use straumr_test_support::observed;
+use straumr_test_events::observed;
 
 /// Whether `e` is a public exponent key generation can use for a `bits`-bit
 /// modulus: odd, `≥ 3`, below `2^256` (FIPS 186-5 §A.1.1), and below

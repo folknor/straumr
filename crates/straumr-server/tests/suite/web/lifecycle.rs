@@ -57,9 +57,7 @@ fn blocking_shutdown_counts_the_accepted_peer_waiting_for_admission() {
     let running = Running::start(server);
     let stats = running.stop.stats();
     let _active = running.send(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
-    ready
-        .recv_timeout(straumr_test_support::patience())
-        .unwrap();
+    ready.recv_timeout(straumr_test_wait::patience()).unwrap();
     let _queued = running.connect();
     let _extra = running.connect();
     let rejected = support::next(&received);

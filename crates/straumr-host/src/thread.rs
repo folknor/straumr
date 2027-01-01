@@ -201,25 +201,24 @@ mod tests {
         static LIVES: RefCell<Option<mpsc::Sender<()>>> = const { RefCell::new(None) };
     }
 
+    const CHILD: straumr_test_wait::child::Case<'static> =
+        straumr_test_wait::child::Case::new("thread::tests::the_child_joins_nobody", "");
+
     /// The process ends if one of these gets away, so this runs in one of its own. That it is
     /// still there at the end is the point.
     #[test]
     fn what_nobody_joins_a_thread_for_ends_no_process() {
-        use straumr_test_wait::child;
-        const NAME: &str = "thread::tests::the_child_joins_nobody";
-        let mut command = child::command(NAME, "");
-        command.arg("--ignored");
-        child::run(&mut command, NAME, "");
+        let mut command = CHILD.command();
+        command.ignored();
+        command.run();
     }
 
     #[test]
     #[ignore = "run in a process of its own by the test that wants to see it survive"]
     fn the_child_joins_nobody() {
-        use straumr_test_wait::child;
-        const NAME: &str = "thread::tests::the_child_joins_nobody";
-        if !child::enter(NAME, "") {
+        let Some(entered) = CHILD.enter() else {
             return;
-        }
+        };
         for panics in [false, true] {
             for handle_first in [false, true] {
                 let (dropped, drops) = mpsc::channel();
@@ -248,7 +247,7 @@ mod tests {
                 }
             }
         }
-        child::complete(NAME, "");
+        entered.complete();
     }
 
     /// Elsewhere the standard library may not take such a size for the system to refuse.

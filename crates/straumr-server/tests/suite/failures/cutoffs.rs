@@ -277,7 +277,7 @@ fn a_tokio_server_that_is_dropped_says_that_it_ends() {
             let mut first = Vec::new();
             if draining {
                 stop.send(()).unwrap();
-                straumr_test_support::eventually_async("word of the stop", async || {
+                straumr_test_wait::eventually_async("word of the stop", async || {
                     first.extend(events.try_iter());
                     matches!(first.last(), Some(ListenerEvent::Stopping { .. }))
                 })
@@ -539,7 +539,7 @@ fn an_upload_that_is_cut_off_names_what_was_waited_for() {
                 let serving = tokio::spawn(server.tcp_with(listener, stopped, accept));
                 let mut until = async |mark| {
                     let come = async { while seen.recv().await.unwrap() != mark {} };
-                    let come = straumr_test_support::woken_within(patience(), come).await;
+                    let come = straumr_test_wait::woken_within(patience(), come).await;
                     come.unwrap_or_else(|_| panic!("{at}: no {mark:?}"));
                 };
                 peer.write_all(head(path, field).as_bytes()).unwrap();
@@ -592,7 +592,7 @@ fn an_upload_that_is_cut_off_names_what_was_waited_for() {
         // A read that begins after the drain time fails like one that waits.
         assert_eq!(seen.blocking_recv(), Some(Mark::Begun));
         stop.shutdown();
-        straumr_test_support::joined("server", patience(), serving);
+        straumr_test_wait::joined("server", patience(), serving);
         let failed = failures(without_the_end(events));
         assert_eq!(failed.len(), 1, "{path}: {failed:?}");
         assert_eq!(failed[0].0, Phase::Body, "{path}");
@@ -707,7 +707,7 @@ fn a_blocking_server_says_why_it_has_cut_off_what_is_left() {
                 clock.advance(drain);
             }
         }
-        match straumr_test_support::end_of(serving, patience()).expect("server did not end") {
+        match straumr_test_wait::end_of(serving, patience()).expect("server did not end") {
             Ok(left) => assert!(
                 left.survivors() == 1 && cut != Cut::Unwound,
                 "{at}: {left:?}"

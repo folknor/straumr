@@ -119,7 +119,7 @@ fn expand_checked<D: Digest>(prk: &Prk<D>, info: &[u8], out: &mut [u8]) {
 mod tests {
     use super::*;
     use crate::hash::Sha256;
-    use straumr_test_support::from_hex;
+    use straumr_test_base::from_hex;
 
     #[test]
     fn oversized_expansion_preserves_output() {

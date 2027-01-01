@@ -202,7 +202,7 @@ fn test_a_dialled_read_sends_what_is_stuck() {
             done.send(()).unwrap();
         });
         end.recv_timeout(patience()).expect("the read hangs");
-        straumr_test_support::joined("the reader", straumr_test_support::patience(), reader);
-        straumr_test_support::joined("the peer", straumr_test_support::patience(), peer);
+        straumr_test_wait::joined("the reader", straumr_test_wait::patience(), reader);
+        straumr_test_wait::joined("the peer", straumr_test_wait::patience(), peer);
     }
 }

@@ -34,7 +34,8 @@ use straumr_server::{
     },
 };
 use straumr_test_host::{AskedClock, Peer};
-use straumr_test_support::{HandClock, eventually, patience};
+use straumr_test_support::HandClock;
+use straumr_test_wait::{eventually, patience};
 use straumr_tls::{
     TlsStream,
     tls::{ClientPolicy, Connection},
@@ -1380,7 +1381,7 @@ fn a_hook_cannot_swap_two_connections() {
 /// A client that shares no code with this server.
 #[test]
 fn node_speaks_with_both_servers() {
-    let Some(node) = straumr_test_support::test_peer(straumr_test_support::HostTool::Node) else {
+    let Some(node) = straumr_test_base::test_peer(straumr_test_base::HostTool::Node) else {
         return;
     };
     const SCRIPT: &str = r#"
@@ -1415,7 +1416,7 @@ setTimeout(() => fail('too slow'), 8000).unref();
         (Kind::TokioServer, true),
     ] {
         let server = start(at, app());
-        let scratch = straumr_test_support::Scratch::new("server-http2");
+        let scratch = straumr_test_base::Scratch::new("server-http2");
         let mut args = vec!["-e".to_owned(), SCRIPT.to_owned()];
         if let Some(identity) = &server.identity {
             let path = scratch.path().join("ca.pem");

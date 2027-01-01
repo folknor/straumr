@@ -41,7 +41,7 @@ macro_rules! crypto_data {
 /// Explicit parameters of P-256.
 pub const EXPLICIT_P256: &[u8] = include_bytes!(crypto_data!("ec-explicit/params-prime256v1.der"));
 /// What `openssl pkcs8 -topk8` writes: CBC and 2048 iterations.
-const OPENSSL_ENVELOPE: &str = straumr_test_support::pem::P256_ENCRYPTED;
+const OPENSSL_ENVELOPE: &str = straumr_test_base::pem::P256_ENCRYPTED;
 /// What `openssl pkcs8` reads out of it.
 const OPENSSL_PLAIN: &str = "-----BEGIN PRIVATE KEY-----
 MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgPWfLPOd/TFwWJTCr
@@ -83,7 +83,7 @@ pub static KEYS: LazyLock<Keys> = LazyLock::new(|| {
         [2, 3, 5, 7].map(|d| EcdsaPrivateKey::from_bytes(CurveId::P256, &[d]).unwrap());
     let AnyPrivateKey::Rsa(rsa512) = PrivateKeyReadOptions::new()
         .rsa_sizes(ModulusSizes::SUPPORTED)
-        .read_pem(straumr_test_support::pem::RSA_512)
+        .read_pem(straumr_test_base::pem::RSA_512)
         .map(|loaded| loaded.key)
         .unwrap()
     else {

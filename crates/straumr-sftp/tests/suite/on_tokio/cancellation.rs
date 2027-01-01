@@ -63,7 +63,7 @@ impl Wire {
         let (write, mut requests) = tokio::io::duplex(room);
         let (read, mut replies) = tokio::io::duplex(1000);
         replies.write_all(&version(&[])).await.unwrap();
-        let (sftp, opening) = straumr_test_support::join_woken!(
+        let (sftp, opening) = straumr_test_wait::join_woken!(
             Sftp::from_io(read, write, quick()),
             common::take_opening_async(&mut requests)
         );
@@ -141,7 +141,7 @@ fn a_file_whose_close_is_dropped_is_closed_by_the_next_operation() {
         paused::run(move || async move {
             let (mut sftp, mut wire) = Wire::connected(CLOSE_BYTES - 1).await;
             let (path, none) = (common::remote("/a"), AttrPatch::default());
-            let (file, ()) = straumr_test_support::join_woken!(
+            let (file, ()) = straumr_test_wait::join_woken!(
                 sftp.open(path, straumr_sftp::OpenOptions::read(), &none),
                 async {
                     let open = wire.next().await.unwrap();
@@ -192,7 +192,7 @@ fn a_file_whose_close_is_dropped_is_closed_by_the_next_operation() {
                     wire.answer(&request).await;
                 }
             };
-            straumr_test_support::join_woken!(client, server);
+            straumr_test_wait::join_woken!(client, server);
             assert_eq!(wire.came, [OPEN, STAT, CLOSE, STAT], "{came:?}");
         });
     }

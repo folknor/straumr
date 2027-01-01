@@ -13,15 +13,14 @@ use std::{
 };
 use straumr_base::SaidByPeer;
 use straumr_test_host::Peer;
-use straumr_test_support::patience;
+use straumr_test_wait::patience;
 use straumr_tls::{
     TlsStream,
     tls::{AlertDescription, Connection, Error as TlsError, SignerFailure, VerifierUnavailable},
 };
 use straumr_ws::{ClientHandshake, Error, blocking};
 
-#[path = "support/tls.rs"]
-mod tls;
+use straumr_test_tls::{Loopback, unverified_loopback};
 
 const REFUSAL: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\n\r\n";
 const SWITCH: &[u8] = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
@@ -169,7 +168,7 @@ mod polled {
         use straumr_pki::RootCertStore;
         use straumr_tls::tls::ClientAuth;
 
-        let (server, client) = tls::configs();
+        let Loopback { server, client } = unverified_loopback();
         // Every client needs a certificate, and this one has none.
         let mut roots = RootCertStore::new();
         let own = server.identity().identity().chain().leaf().to_vec();
@@ -187,7 +186,7 @@ mod polled {
         let near = TlsStream::new_async(near, Connection::client(&client).unwrap());
         let far = TlsStream::new_async(far, Connection::server(&strict));
         // The alert is there before anything breaks.
-        let (near, far) = straumr_test_support::join_woken!(near, far);
+        let (near, far) = straumr_test_wait::join_woken!(near, far);
         assert_eq!(
             TlsError::of(&far.unwrap_err()),
             Some(&TlsError::CertificateRequired)
@@ -282,7 +281,7 @@ fn invalid(error: TlsError) -> io::Error {
 
 /// A server that turns the first hello away with `handshake_failure`.
 fn refused_offer() -> TlsError {
-    let mut session = Connection::client(&tls::configs().1).unwrap();
+    let mut session = Connection::client(&unverified_loopback().client).unwrap();
     session.feed(&[21, 3, 3, 0, 2, 2, 40]).unwrap_err()
 }
 
@@ -302,7 +301,7 @@ fn alert_below() -> io::Error {
             Ok(())
         }
     }
-    let session = Connection::client(&tls::configs().1).unwrap();
+    let session = Connection::client(&unverified_loopback().client).unwrap();
     TlsStream::new(Below, session).unwrap_err().into_io()
 }
 
@@ -418,7 +417,7 @@ fn a_failure_of_tls_has_the_kind_of_no_broken_connection() {
             TlsError::AlertReceived(AlertDescription::BadRecordMac),
         ),
     ];
-    let (server, client) = tls::configs();
+    let Loopback { server, client } = unverified_loopback();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     for (broken, expected) in cases {
         let near = Peer::connect(listener.local_addr().unwrap(), patience()).into_timed();
@@ -426,7 +425,7 @@ fn a_failure_of_tls_has_the_kind_of_no_broken_connection() {
         let session = Connection::server(&server);
         let far = thread::spawn(move || TlsStream::new(far, session).unwrap());
         let mut near = TlsStream::new(near, Connection::client(&client).unwrap()).unwrap();
-        let mut far = straumr_test_support::joined("the far", patience(), far);
+        let mut far = straumr_test_wait::joined("the far", patience(), far);
         if expected.peer_alert().is_some() {
             near.get_mut().write_all(&FORGED).unwrap();
         }

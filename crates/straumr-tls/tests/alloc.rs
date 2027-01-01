@@ -21,7 +21,7 @@ use straumr_tls::{
 
 use straumr_tls::TlsStream;
 
-use straumr_test_support::{Counting, allocations, live_bytes, measure};
+use straumr_test_base::{Counting, allocations, live_bytes, measure};
 
 #[global_allocator]
 static GLOBAL: Counting = Counting;

@@ -5,7 +5,8 @@ use straumr_server::{
     stub::{Reply, Rule, Stub},
 };
 use straumr_test_host::{Peer, read_head};
-use straumr_test_support::{HandClock, eventually, patience};
+use straumr_test_support::HandClock;
+use straumr_test_wait::{eventually, patience};
 
 use crate::support;
 use support::connect;
@@ -432,7 +433,7 @@ fn web_contract_zero_cut_off_closes_even_without_a_payload() {
 fn a_stub_is_dropped_during_a_scripted_delay() {
     use std::time::Duration;
     use straumr_server::{Clocks, blocking::Config};
-    use straumr_test_support::watched;
+    use straumr_test_wait::watched;
     const HOUR: Duration = Duration::from_secs(3600);
     for stands_still in [false, true] {
         watched(patience(), move || {

@@ -1076,7 +1076,7 @@ fn test_conformance_table_is_not_trivial() {
 fn http_dates_match_the_calendar_reading() {
     use straumr_base::time::UnixSecond;
     use straumr_http_core::{HttpDate, RetryAfter};
-    use straumr_test_support::http_date::{DAY, Form, LAST, clock, date, delay, write};
+    use straumr_test_wire::http_date::{DAY, Form, LAST, clock, date, delay, write};
     for second in [0, 951_782_400, 4_107_542_400, LAST] {
         for form in [Form::Fixdate, Form::Asctime, Form::Rfc850] {
             let text = write(form, second / DAY, &clock(second % DAY));
@@ -1108,7 +1108,7 @@ fn hpack_matches_the_independent_reading() {
         HeaderField,
         h2::hpack::{Decoder, Encoder, HeaderList, TableSize, huffman},
     };
-    use straumr_test_support::hpack as reference;
+    use straumr_test_wire::hpack as reference;
 
     let alphabet: Vec<_> = (0..=255).collect();
     let mut coded = Vec::new();
@@ -1156,7 +1156,7 @@ fn hpack_matches_the_independent_reading() {
 #[cfg(feature = "h2")]
 fn http2_frame_layout_agrees_for_full_width_streams() {
     use straumr_http_core::h2::frame::{self, Frame, StreamId};
-    use straumr_test_support::http2 as wire;
+    use straumr_test_wire::http2 as wire;
     for stream in [1, 257, 0x7fff_ffff] {
         let data = Frame::Data {
             stream: StreamId::new(stream).unwrap(),
@@ -1178,7 +1178,7 @@ fn http2_frame_layout_agrees_for_full_width_streams() {
 
 #[test]
 fn answer_boundaries_include_interim_heads_and_trailers() {
-    use straumr_test_support::http1::{Stop, answer};
+    use straumr_test_wire::http1::{Stop, answer};
     let first = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\nx-t: 1\r\n\r\n";
     let second = b"HTTP/1.1 200 OK\r\nContent-Length: 123\r\n\r\n";
     let both = [&first[..], second].concat();
@@ -1223,7 +1223,7 @@ fn answer_boundaries_include_interim_heads_and_trailers() {
 
 #[test]
 fn field_sections_keep_the_flags_and_table_across_frames() {
-    use straumr_test_support::http2 as wire;
+    use straumr_test_wire::http2 as wire;
     let mut reader = wire::Sections::default();
     let head = wire::built(wire::HEADERS, wire::END_STREAM, 1, b"\x40\x01a");
     let tail = wire::built(wire::CONTINUATION, wire::END_HEADERS, 1, b"\x01b");

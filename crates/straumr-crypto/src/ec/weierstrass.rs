@@ -768,7 +768,7 @@ mod tests {
     use crate::ec::curves::{CurveId, for_each_engine};
     use alloc::vec;
     use alloc::vec::Vec;
-    use straumr_test_support::random::Stream;
+    use straumr_test_base::random::Stream;
 
     /// A random non-zero residue below `m`.
     fn rand_below(m: &BoxedUint, st: &mut Stream) -> BoxedUint {

@@ -1,7 +1,8 @@
 //! Many callers at once on several threads, which are parked and given up at any point. What the
 //! connector and the callers do comes from a fixed stream of numbers. How the threads meet does not.
 use super::*;
-use straumr_test_support::{random::Stream, woken_within};
+use straumr_test_base::random::Stream;
+use straumr_test_wait::woken_within;
 
 const CALLERS: u64 = 16;
 const ROUNDS: usize = 40;

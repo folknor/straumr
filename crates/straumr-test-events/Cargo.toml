@@ -1,0 +1,17 @@
+[package]
+name = "straumr-test-events"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+straumr-diagnostics = { workspace = true, features = ["observer"] }
+straumr-test-wait.workspace = true
+
+[dev-dependencies]
+straumr-host.workspace = true
+
+[lints]
+workspace = true

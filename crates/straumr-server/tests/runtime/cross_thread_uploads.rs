@@ -64,13 +64,13 @@ impl Moved {
     fn finish(self) {
         self.stop.shutdown();
         assert_eq!(
-            straumr_test_support::joined("server", patience(), self.serving)
+            straumr_test_wait::joined("server", patience(), self.serving)
                 .unwrap()
                 .survivors(),
             0
         );
         drop(self.driven);
-        straumr_test_support::joined("driver", patience(), self.driver);
+        straumr_test_wait::joined("driver", patience(), self.driver);
     }
 }
 /// `task`, and word of it once it waits for something for the first time.
@@ -552,7 +552,7 @@ fn a_connection_does_not_outlive_a_panic_in_a_read() {
     assert!(!ARMED.load(Ordering::SeqCst));
     stop.shutdown();
     assert_eq!(
-        straumr_test_support::joined("server", patience(), serving)
+        straumr_test_wait::joined("server", patience(), serving)
             .unwrap()
             .survivors(),
         0
@@ -613,7 +613,7 @@ async fn a_request_that_leaves_its_worker_takes_no_leave_to_block_along() {
     assert_ne!(ran_on.try_recv().unwrap(), executor);
     stop.shutdown();
     assert_eq!(
-        straumr_test_support::joined("task", patience(), task)
+        straumr_test_wait::joined("task", patience(), task)
             .unwrap()
             .survivors(),
         0

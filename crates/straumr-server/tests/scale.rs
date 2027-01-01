@@ -73,10 +73,9 @@ async fn scale_idle_tokio() {
         assert!(head(&mut s).await.starts_with("HTTP/1.1 204"));
         clients.push(s);
     }
-    straumr_test_support::eventually_async(
-        "the threads to go, for so many idle peers",
-        async || status("Threads:") < threads + clients.len() / 10,
-    )
+    straumr_test_wait::eventually_async("the threads to go, for so many idle peers", async || {
+        status("Threads:") < threads + clients.len() / 10
+    })
     .await;
     println!(
         "10000 idle, RSS KiB including loopback clients {start} -> {}",
@@ -94,7 +93,7 @@ async fn scale_idle_tokio() {
         .await
         .unwrap();
     assert!(
-        straumr_test_support::woken_within(straumr_test_support::patience(), head(&mut extra))
+        straumr_test_wait::woken_within(straumr_test_wait::patience(), head(&mut extra))
             .await
             .unwrap()
             .starts_with("HTTP/1.1 204")

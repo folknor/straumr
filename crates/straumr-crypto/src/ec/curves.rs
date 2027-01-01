@@ -307,7 +307,7 @@ pub(super) use for_each_engine;
 /// [`BoxedUint`].
 #[cfg(test)]
 pub(super) fn hex(s: &str) -> BoxedUint {
-    BoxedUint::from_be_bytes(&straumr_test_support::from_hex_vec(s))
+    BoxedUint::from_be_bytes(&straumr_test_base::from_hex_vec(s))
 }
 
 #[cfg(test)]
@@ -407,7 +407,7 @@ mod tests {
     }
     #[test]
     fn p256_known_multiples() {
-        use straumr_test_support::from_hex;
+        use straumr_test_base::from_hex;
 
         // Cross-check small multiples against the established P-256 values.
         let curve = &P256_ENGINE;

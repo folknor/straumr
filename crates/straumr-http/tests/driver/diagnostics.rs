@@ -8,9 +8,9 @@ use std::{
 use straumr_base::ids::ClientConnection;
 use straumr_http::{BlockingClient, BlockingResponse, Config, ErrorKind, LimitKind, Request};
 use straumr_http::{ContentCoding as Coding, DecodeError as Cause, telemetry::Event};
+use straumr_test_events::process_events;
 use straumr_test_host::{Peer, read_head};
-use straumr_test_support::patience;
-use straumr_test_support::process_events;
+use straumr_test_wait::patience;
 
 /// Serve one response with this content, and read it.
 fn fetch(coding: &str, content: &[u8]) -> Option<(ErrorKind, ClientConnection)> {
@@ -38,13 +38,13 @@ fn fetch(coding: &str, content: &[u8]) -> Option<(ErrorKind, ClientConnection)> 
         .send(Request::get(&url).build().unwrap())
         .and_then(BlockingResponse::bytes);
     drop(client);
-    straumr_test_support::joined("the server", patience(), server);
+    straumr_test_wait::joined("the server", patience(), server);
     read.err()
         .map(|error| (error.kind(), error.connection().unwrap()))
 }
 
 // Each refused body is told once, with its coding and the reason that the error has.
-straumr_test_support::isolated_test!(
+straumr_test_wait::isolated_test!(
     a_refused_coding_is_reported_once_with_its_reason,
     run_a_refused_coding_is_reported_once_with_its_reason
 );

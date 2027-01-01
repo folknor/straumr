@@ -19,7 +19,7 @@ use straumr_crypto::{
     der::Oid,
     ec::{CurveId, EcdsaPrivateKey},
 };
-use straumr_test_support::observed_as;
+use straumr_test_events::observed_as;
 
 mod issuers;
 mod stapling;
@@ -348,13 +348,13 @@ fn names() -> (alloc::string::String, alloc::string::String) {
 
 /// A minute ago, for clocks read in whole seconds.
 fn wall() -> Time {
-    Time::from_unix(straumr_test_support::UnixValidity::recent_check())
+    Time::from_unix(straumr_test_support::recent_validity().at())
 }
 
 /// The trust of a machine whose only installed root is one that nobody signs with here.
 #[cfg(not(any(windows, target_os = "macos")))]
 fn test_trust(roots: impl IntoIterator<Item = Vec<u8>>) -> SystemTrust {
-    let file = straumr_test_support::TEST_ROOT;
+    let file = straumr_test_base::pem::TEST_ROOT;
     let plan = crate::RootPlan::with_overrides(Some(file.as_ref()), Some(&[]));
     SystemTrust::built_in(super::collect_extras(roots).unwrap(), &plan).unwrap()
 }
@@ -992,7 +992,7 @@ fn omitted_intermediates_record_the_response_route() {
 #[cfg(not(any(windows, target_os = "macos")))]
 #[test]
 fn skipped_total_survives_sampling() {
-    let scratch = straumr_test_support::Scratch::new("system-sample");
+    let scratch = straumr_test_base::Scratch::new("system-sample");
     let file = scratch.path().join("roots.pem");
     let good = root("good", &key(), true, Ku::KEY_CERT_SIGN).to_pem();
     let bad = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
@@ -1013,7 +1013,7 @@ fn skipped_total_survives_sampling() {
 #[test]
 fn extra_roots_need_usable_installed_ones_beside_them() {
     use alloc::string::ToString;
-    let scratch = straumr_test_support::Scratch::new("system-extras");
+    let scratch = straumr_test_base::Scratch::new("system-extras");
     let file = scratch.path().join("roots.pem");
     let extra = root("extra", &key(), true, Ku::KEY_CERT_SIGN);
     let plan = crate::RootPlan::with_overrides(Some(&file), Some(&[]));

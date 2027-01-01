@@ -16,7 +16,7 @@ use straumr_crypto::{
         EncapsulationRandomness, KeySeeds, MlKem768DecapsKey, MlKem1024DecapsKey, SeedMaterial,
     },
 };
-use straumr_test_support::freed::{Freed, search};
+use straumr_test_base::freed::{Freed, search};
 use straumr_tls::tls::{
     ClientPolicy, Connection, KeyLog, KeyLogRecord, NamedGroup, ProtocolVersion, ServerPolicy,
     SupportedCipherSuite,
@@ -73,7 +73,7 @@ impl KeyLog for Log {
     }
 }
 
-straumr_test_support::isolated_test!(handshake_secrets_are_wiped_before_free, exercise);
+straumr_test_wait::isolated_test!(handshake_secrets_are_wiped_before_free, exercise);
 
 fn exercise() {
     use ProtocolVersion::{TLSv1_2, TLSv1_3};

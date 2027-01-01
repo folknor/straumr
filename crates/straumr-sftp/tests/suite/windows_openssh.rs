@@ -7,7 +7,7 @@ fn connect(proxy: &str, dir: &Scratch) -> Error {
     std::fs::write(&known, []).unwrap();
     let config = SshConfig::new("sftp.test.invalid")
         .unwrap()
-        .program(straumr_test_support::HostTool::Ssh.path())
+        .program(straumr_test_base::HostTool::Ssh.path())
         .known_hosts(known)
         .option("ProxyCommand", proxy)
         .unwrap();
@@ -24,7 +24,7 @@ fn closed_proxy_is_a_connection_failure() {
 fn unknown_host_key_is_refused() {
     let dir = Scratch::new();
     let key = dir.path("host");
-    let status = straumr_test_support::HostTool::SshKeygen
+    let status = straumr_test_base::HostTool::SshKeygen
         .command()
         .args(["-q", "-t", "ed25519", "-N", "", "-f"])
         .arg(&key)
@@ -35,7 +35,7 @@ fn unknown_host_key_is_refused() {
     std::fs::write(&config, "LogLevel ERROR\n").unwrap();
     let proxy = format!(
         r#""{}" -i -f "{}" -h "{}""#,
-        straumr_test_support::HostTool::Sshd.path().display(),
+        straumr_test_base::HostTool::Sshd.path().display(),
         config.display(),
         key.display(),
     );

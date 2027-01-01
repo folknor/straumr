@@ -13,7 +13,8 @@ use straumr_server::{
     Response, blocking::*,
 };
 use straumr_test_host::{AskedClock, Peer};
-use straumr_test_support::{HandClock, eventually, patience};
+use straumr_test_support::HandClock;
+use straumr_test_wait::{eventually, patience};
 
 use crate::support;
 
@@ -172,7 +173,7 @@ fn exercise(end: End, claim: bool) {
     drop(claimed);
     assert!(!held.load(Ordering::SeqCst));
     stop.shutdown();
-    straumr_test_support::joined("server", patience(), join);
+    straumr_test_wait::joined("server", patience(), join);
     assert_eq!(stop.wait(Timeout::After(patience())), 0);
     use std::io::ErrorKind;
     let expected = match end {
@@ -233,7 +234,7 @@ fn truncated_upload_is_a_body_error_even_when_monitoring() {
     assert!(out.starts_with(b"HTTP/1.1 400 "));
     stop.shutdown();
     assert_eq!(
-        straumr_test_support::joined("server", patience(), join).survivors(),
+        straumr_test_wait::joined("server", patience(), join).survivors(),
         0
     );
 }
@@ -270,7 +271,7 @@ fn swallowed_cancellation_cannot_send_a_response() {
     assert!(out.is_empty());
     stop.shutdown();
     assert_eq!(
-        straumr_test_support::joined("server", patience(), join).survivors(),
+        straumr_test_wait::joined("server", patience(), join).survivors(),
         0
     );
 }
@@ -303,7 +304,7 @@ fn wait_distinguishes_reply_expiry_and_worker_side_discard() {
     assert!(out.starts_with(b"HTTP/1.1 204 "));
     stop.shutdown();
     assert_eq!(
-        straumr_test_support::joined("server", patience(), join).survivors(),
+        straumr_test_wait::joined("server", patience(), join).survivors(),
         0
     );
 }
@@ -575,7 +576,7 @@ fn a_client_that_sends_on_keeps_no_answer_back() {
     peer.read_exact(&mut head).unwrap();
     assert_eq!(&head, b"HTTP/1.1 200");
     peer.shutdown(Shutdown::Both).unwrap();
-    straumr_test_support::joined("sending", patience(), sending);
+    straumr_test_wait::joined("sending", patience(), sending);
     waits.server.finish();
 }
 

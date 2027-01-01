@@ -188,7 +188,7 @@ fn waits_accumulate(
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let peer = straumr_test_host::Peer::connect(
         listener.local_addr().unwrap(),
-        straumr_test_support::patience(),
+        straumr_test_wait::patience(),
     );
     let accepted = listener.accept().unwrap().0;
     accepted.set_nonblocking(true).unwrap();
@@ -230,7 +230,7 @@ fn waits_accumulate(
             .unwrap();
         if round == 0 {
             peer.read_exact(&mut vec![0; sent]).unwrap();
-            straumr_test_support::eventually("all of it", || socket.has_left());
+            straumr_test_wait::eventually("all of it", || socket.has_left());
         }
     }
 }
@@ -340,7 +340,7 @@ fn lend(upload: Option<Upload>, state: Arc<UploadState>) -> Arc<Lent> {
 /// An upload of so many bytes, whose head has been read, with the one who sends it.
 fn uploading(length: u64, cfg: &Config) -> (Borrowed, straumr_test_host::Peer) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let limit = straumr_test_support::patience();
+    let limit = straumr_test_wait::patience();
     let peer = straumr_test_host::Peer::connect(listener.local_addr().unwrap(), limit);
     let (socket, _) = listener.accept().unwrap();
     socket.set_nonblocking(true).unwrap();
@@ -484,7 +484,7 @@ fn admitted() -> (Arc<Slot>, Heard, straumr_test_host::Peer) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     // A small window that stays so, or there may be room for all that somebody sends.
-    let limit = straumr_test_support::patience();
+    let limit = straumr_test_wait::patience();
     let peer = straumr_test_host::Peer::connect_with_buffer(addr, 1 << 16, limit);
     let (socket, _) = listener.accept().unwrap();
     socket.set_nonblocking(true).unwrap();
@@ -677,7 +677,7 @@ fn a_session_that_has_failed_says_so_whatever_ends_its_output() {
             // The pump can still be settling. Consume each poll's wait as the driver does.
             assert!(matches!(cell.take(), Some(Ask::Sent(..))));
             assert!(
-                start.elapsed() < straumr_test_support::patience(),
+                start.elapsed() < straumr_test_wait::patience(),
                 "it waits on"
             );
             thread::yield_now();
@@ -1033,7 +1033,7 @@ fn a_parked_session_can_read_again_after_finding_nothing() {
         ErrorKind::WouldBlock
     );
     peer.write_all(b"x").unwrap();
-    straumr_test_support::eventually("the next readable event", || match stream.read(&mut b) {
+    straumr_test_wait::eventually("the next readable event", || match stream.read(&mut b) {
         Ok(1) => true,
         Err(error) if error.kind() == ErrorKind::WouldBlock => false,
         other => panic!("the session lost the connection: {other:?}"),

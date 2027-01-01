@@ -301,7 +301,7 @@ impl X25519PublicKey {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use straumr_test_support::{from_hex, from_hex_vec};
+    use straumr_test_base::{from_hex, from_hex_vec};
 
     fn x25519(scalar: &X25519PrivateKey, point: &X25519PublicKey) -> [u8; 32] {
         // Every octet is written, whatever was there.
@@ -594,7 +594,7 @@ mod tests {
     /// set) and a deterministic random sweep.
     #[test]
     fn base_comb_matches_ladder() {
-        let mut st = straumr_test_support::random::Stream::seeded(0x25519);
+        let mut st = straumr_test_base::random::Stream::seeded(0x25519);
         let mut next = || st.word();
         let mut cases = [[0u8; 32]; 68];
         cases[1] = [0xff; 32];

@@ -5,7 +5,7 @@ use straumr_tls::tls::{AlertDescription as Alert, Error as TlsError, VerifierUna
 /// The payload of its panic can do the same, and stays here too.
 #[test]
 fn a_cause_that_panics_when_it_is_dropped_costs_nobody_anything() {
-    use straumr_test_support::hostile::Payload;
+    use straumr_test_wait::hostile::Payload;
     for panics in 0..4 {
         drop(ConnectError::new(ConnectReason::Other).with_source(Payload::depth(panics)));
         // The TLS error is there twice, or only beside the source.

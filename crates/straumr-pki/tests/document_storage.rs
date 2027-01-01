@@ -7,7 +7,7 @@ use straumr_pki::x509::{
     CertificateRevocationList, DistinguishedName, Error, Name, OcspCertStatus, OcspResponse,
     OcspSingleResponse, ParseBudget, RevocationReason, RevokedCertificate, SctList, Time, oid,
 };
-use straumr_test_support::{Counting, Measured, measure};
+use straumr_test_base::{Counting, Measured, measure};
 
 #[global_allocator]
 static GLOBAL: Counting = Counting;

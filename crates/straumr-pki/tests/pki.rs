@@ -20,7 +20,7 @@ fn validity() -> straumr_pki::x509::Validity {
     .unwrap()
 }
 fn now() -> Time {
-    Time::from_unix(straumr_test_support::UnixValidity::CHECK_AT)
+    Time::from_unix(straumr_test_support::FIXTURE.at())
 }
 fn rng(label: &[u8]) -> FixtureDrbg<straumr_crypto::hash::Sha256> {
     FixtureDrbg::new(label, b"pki").unwrap()
@@ -298,9 +298,9 @@ fn differential_rows(g: &Graph) -> Vec<Row> {
 fn pki_openssl_differential() {
     const ISSUER: &str = "issuer.pem";
     const LEAF: &str = "leaf.pem";
-    let openssl = straumr_test_support::test_peer(straumr_test_support::HostTool::OpenSsl);
+    let openssl = straumr_test_base::test_peer(straumr_test_base::HostTool::OpenSsl);
     let g = Graph::new();
-    let scratch = straumr_test_support::Scratch::new("verify");
+    let scratch = straumr_test_base::Scratch::new("verify");
     let dir = scratch.path();
     fs::write(dir.join("ca.pem"), g.root.to_pem()).unwrap();
     for row in differential_rows(&g) {
@@ -408,7 +408,7 @@ fn pki_alternate_paths_and_mutations() {
     // One random bit in a signed certificate. Any accepted mutation would
     // need the original signature to authenticate the changed encoding.
     let mut random = [0u8; 1024];
-    straumr_test_support::random::Stream::seeded(0x504b_4921).fill(&mut random);
+    straumr_test_base::random::Stream::seeded(0x504b_4921).fill(&mut random);
     for (case, bytes) in random.as_chunks::<4>().0.iter().enumerate() {
         let n = u32::from_le_bytes(*bytes) as usize;
         let index = n % leaf.len();

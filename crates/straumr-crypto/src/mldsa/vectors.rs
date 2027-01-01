@@ -2,7 +2,7 @@ use super::*;
 use crate::hash::sha256;
 use core::{fmt::Write, ops::Range};
 use std::{collections::BTreeSet, format, path::Path, string::String, sync::OnceLock};
-use straumr_test_support::{Scratch, fixtures, from_hex};
+use straumr_test_base::{Scratch, fixtures, from_hex};
 
 // The package excludes testdata, including SHA256SUMS. The fixtures gate
 // compares these pins with the checkout. An override supplies only bytes.

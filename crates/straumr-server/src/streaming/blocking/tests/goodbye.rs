@@ -6,7 +6,8 @@ use crate::tls::{Acceptor, Identity};
 use std::cell::Cell;
 use straumr_base::time::Timeout;
 use straumr_pki::RootCertStore;
-use straumr_test_support::{Connection as Ends, patience, watched};
+use straumr_test_base::Connection as Ends;
+use straumr_test_wait::{patience, watched};
 use straumr_tls::{
     TlsStream,
     tls::{ClientConfig, ClientPolicy, Connection as Tls, Trust},
@@ -150,7 +151,7 @@ fn without_room<S: straumr_host::stream::BoundedIo>(
         .unwrap();
     let acceptor = Acceptor::new(identity).unwrap();
     for Ends { near, far, room } in Ends::each() {
-        let held = room == straumr_test_support::Room::UntilRead;
+        let held = room == straumr_test_base::Room::UntilRead;
         let client = Tls::client(&client).unwrap();
         let connecting = thread::spawn(move || TlsStream::new(far, client).unwrap());
         let clock = HandClock::new();

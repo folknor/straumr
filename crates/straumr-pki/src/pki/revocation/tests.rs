@@ -141,7 +141,7 @@ fn a_crl_counts_by_its_number() {
     use straumr_crypto::der::{
         self, encode_bit_string, encode_context, encode_integer, encode_sequence, encode_tlv, tag,
     };
-    use straumr_test_support::observed_as;
+    use straumr_test_events::observed_as;
     let ca_key = rsa_test_key_a();
     let signer = CertSigner::Rsa(&ca_key);
     let ca_name = DistinguishedName::common_name("CRL Test CA");

@@ -24,7 +24,7 @@ mod support;
 #[path = "support/test_env.rs"]
 pub mod test_env;
 
-use straumr_test_support::Heap;
+use straumr_test_base::Heap;
 use support::{Progress, Seen, Soak, Trend};
 
 #[global_allocator]

@@ -25,7 +25,8 @@ use straumr_server::{
     web::{self, App, ContextInfo, Reply, runtime},
 };
 use straumr_test_host::Peer;
-use straumr_test_support::{HandClock, eventually, patience};
+use straumr_test_support::HandClock;
+use straumr_test_wait::{eventually, patience};
 use straumr_tls::{
     TlsStream,
     tls::ProtocolVersion::{TLSv1_2, TLSv1_3},
@@ -706,7 +707,7 @@ fn handshakes_hold_an_admission_slot() {
         });
         gone.store(true, Ordering::SeqCst);
         drop(stalled);
-        straumr_test_support::joined("asking", patience(), asking);
+        straumr_test_wait::joined("asking", patience(), asking);
         server.finish();
     }
 
@@ -755,7 +756,7 @@ fn handshakes_hold_an_admission_slot() {
     }
     stop.shutdown();
     assert_eq!(
-        straumr_test_support::joined("server", patience(), join)
+        straumr_test_wait::joined("server", patience(), join)
             .unwrap()
             .survivors(),
         0
@@ -764,13 +765,13 @@ fn handshakes_hold_an_admission_slot() {
 
 // The first peer has shaken hands and holds the only slot. The next one waits
 // for longer than its own handshake may take.
-straumr_test_support::isolated_test!(
+straumr_test_wait::isolated_test!(
     waiting_for_a_slot_costs_nothing_of_the_handshake,
     waiting_for_a_slot
 );
 
 fn waiting_for_a_slot() {
-    let _capture = straumr_test_support::process_events::listen();
+    let _capture = straumr_test_events::process_events::listen();
     let budget = Duration::from_millis(700);
     for &kind in Kind::ALL {
         let id = identity();
@@ -780,7 +781,7 @@ fn waiting_for_a_slot() {
         let holder = connect(server.addr, trust(&id)).unwrap();
         eventually("the server's end of the handshake", || {
             let id = stats.server().expect("a running server has an identity");
-            straumr_test_support::process_events::snapshot().iter().filter_map(straumr_diagnostics::Event::get::<straumr_server::telemetry::Event>).any(|event| matches!(event,
+            straumr_test_events::process_events::snapshot().iter().filter_map(straumr_diagnostics::Event::get::<straumr_server::telemetry::Event>).any(|event| matches!(event,
                 straumr_server::telemetry::Event::ServerTlsEstablished {connection, ..} if connection.server == Some(id)
             ))
         });
@@ -844,7 +845,7 @@ fn a_connection_budget_that_ends_a_handshake_is_named() {
         }
         stop.shutdown();
         assert_eq!(
-            straumr_test_support::joined("server", patience(), join)
+            straumr_test_wait::joined("server", patience(), join)
                 .unwrap()
                 .survivors(),
             0
@@ -976,7 +977,7 @@ fn truncated_upload_and_disconnects() {
     assert!(out.ends_with(b"\r\n\r\nabc"));
     stop.shutdown();
     assert_eq!(
-        straumr_test_support::joined("server", patience(), join)
+        straumr_test_wait::joined("server", patience(), join)
             .unwrap()
             .survivors(),
         0
@@ -1085,7 +1086,7 @@ async fn a_driver_offers_what_it_speaks() {
         let opening = runtime::Opening::new(config());
         assert_eq!(opening.offer().contains(&HttpProtocol::Http2), on);
         let accepting = opening.accept_tls(&acceptor, far);
-        let (client, accepted) = straumr_test_support::join_woken!(client, accepting);
+        let (client, accepted) = straumr_test_wait::join_woken!(client, accepting);
         let Some(chosen) = chosen else {
             assert!(accepted.is_err());
             let error = client.err().unwrap().into_io();

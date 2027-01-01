@@ -99,11 +99,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sftp_peer_waits_longer_than_a_session_pauses() {
-        assert!(straumr_test_support::HEIR_PAUSE >= 4 * straumr_host::process::LIVE_POLL_MAX);
-    }
-
-    #[test]
     fn the_window_grows_to_its_maximum() {
         let mut n = FIRST_READS;
         for expected in [1, 2, 4, 7, 7] {

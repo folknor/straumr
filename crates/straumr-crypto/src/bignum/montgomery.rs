@@ -540,7 +540,7 @@ impl<const LIMBS: usize, Domain> MontModulus<LIMBS, Domain> {
 mod tests {
     use super::*;
     use crate::ct::{ConstantTimeEq, ConstantTimeGreater};
-    use straumr_test_support::random::Stream;
+    use straumr_test_base::random::Stream;
 
     #[test]
     fn secret_products_mask_every_final_subtraction() {

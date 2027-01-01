@@ -15,7 +15,7 @@ fn target(url: &str) -> Target {
         driver: Driver::Blocking,
         deadline: Cutoff::after(
             Driver::Blocking.try_clock().unwrap(),
-            straumr_test_support::patience(),
+            straumr_test_wait::patience(),
         ),
         requirement: RouteRequirement::Any,
     }

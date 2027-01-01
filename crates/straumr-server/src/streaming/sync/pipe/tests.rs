@@ -2,7 +2,7 @@ use super::*;
 use crate::FinalStatus;
 use futures_lite::AsyncReadExt;
 use std::{sync::mpsc, time::Duration};
-use straumr_test_support::watched;
+use straumr_test_wait::watched;
 
 #[test]
 fn guide_worker_limits() {
@@ -85,9 +85,7 @@ fn small_pieces_gather_while_nobody_takes_them() {
     let reply = Reply::reader(FinalStatus::OK, None, Pieces(tx));
     let mut reader = reply.into_reader().unwrap();
     for _ in 0..=BLOCK / PIECE {
-        asked
-            .recv_timeout(straumr_test_support::patience())
-            .unwrap();
+        asked.recv_timeout(straumr_test_wait::patience()).unwrap();
     }
     // Nobody has taken it, so there is no room for the last one.
     // real-time: nothing tells that the worker waits for some.
@@ -149,9 +147,7 @@ fn a_worker_that_waits_for_room_hears_that_its_reader_is_gone() {
         // real-time: two orders of a race, both of them right.
         std::thread::sleep(Duration::from_millis(pause));
         drop(reader);
-        let ended = ended
-            .recv_timeout(straumr_test_support::patience())
-            .unwrap();
+        let ended = ended.recv_timeout(straumr_test_wait::patience()).unwrap();
         assert_eq!(ended, Err(io::ErrorKind::BrokenPipe));
     }
 }
@@ -192,7 +188,7 @@ fn a_pipe_keeps_every_byte_in_its_place() {
         let reply = Reply::reader(FinalStatus::OK, length, Count(0));
         let mut reader = reply.into_reader().unwrap();
         // It is a megabyte in small pieces, in a build that checks everything.
-        let out = watched(2 * straumr_test_support::patience(), move || {
+        let out = watched(2 * straumr_test_wait::patience(), move || {
             let mut out = Vec::new();
             block_on(reader.read_to_end(&mut out)).unwrap();
             out

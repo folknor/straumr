@@ -510,7 +510,7 @@ pub(crate) fn report(what: &str, isa: Isa, runs: bool) {
     if runs {
         std::eprintln!("{what}: RUNNING {isa}");
     } else {
-        straumr_test_support::skipped(format_args!("{what}: {isa} (not supported here)"));
+        straumr_test_base::skipped(format_args!("{what}: {isa} (not supported here)"));
     }
 }
 
@@ -537,7 +537,7 @@ mod tests {
     fn build_stays_within_sandy_bridge() {
         let native = process::settings().machine.native;
         if !native {
-            straumr_test_support::compiler::check_sandy_bridge();
+            straumr_test_compiler::check_sandy_bridge();
         }
         let beyond = observed::compiled_beyond_sandy_bridge();
         assert!(
@@ -636,7 +636,7 @@ mod tests {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[test]
     fn implied_features_match_the_compiler() {
-        use straumr_test_support::compiler;
+        use straumr_test_compiler as compiler;
         compiler::verify_identity();
         let control = if cfg!(target_arch = "x86_64") {
             "x86_64-unknown-linux-gnu"
@@ -652,10 +652,7 @@ mod tests {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     fn compare(target: &str) {
         let enabled = |extra: &str| {
-            straumr_test_support::compiler::features(
-                target,
-                &std::format!("-Ctarget-feature={extra}"),
-            )
+            straumr_test_compiler::features(target, &std::format!("-Ctarget-feature={extra}"))
         };
         let baseline = enabled("");
         for (name, _) in FEATURES {

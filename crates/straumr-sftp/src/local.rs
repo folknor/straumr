@@ -286,7 +286,7 @@ mod open_tests {
 
     #[test]
     fn exclusive_targets_never_reopen_existing_names() {
-        let dir = straumr_test_support::Scratch::new("sftp-exclusive");
+        let dir = straumr_test_base::Scratch::new("sftp-exclusive");
         let target = LocalPath::under(dir.path(), Path::new("target")).unwrap();
         target.create_new().unwrap().write_all(b"old").unwrap();
         assert_eq!(
@@ -342,7 +342,7 @@ mod open_tests {
     #[cfg(feature = "tokio")]
     #[test]
     fn hard_links_have_independent_path_gates() {
-        let dir = straumr_test_support::Scratch::new("sftp-alias");
+        let dir = straumr_test_base::Scratch::new("sftp-alias");
         let path = dir.path().join("file");
         let alias = dir.path().join("alias");
         std::fs::write(&path, b"x").unwrap();
@@ -371,7 +371,7 @@ mod open_tests {
 
     #[test]
     fn a_file_is_cut_only_if_it_is_too_long() {
-        let dir = straumr_test_support::Scratch::new("sftp-local");
+        let dir = straumr_test_base::Scratch::new("sftp-local");
         let path = dir.path().join("file");
         for (before, offset, cut, after) in [
             ("", 0, false, "new"),
@@ -432,7 +432,7 @@ mod tests {
 
     #[test]
     fn who_opens_a_file_waits_for_the_step_that_changes_it() {
-        let dir = straumr_test_support::Scratch::new("sftp-local");
+        let dir = straumr_test_base::Scratch::new("sftp-local");
         let path = LocalPath::under(dir.path(), "file").unwrap();
         std::fs::write(&path, "older").unwrap();
         let gate = Place::new(&path).gate;
@@ -452,9 +452,7 @@ mod tests {
                     file.file().unwrap().write_all(b"new").unwrap();
                 }
             });
-            waiting
-                .recv_timeout(straumr_test_support::patience())
-                .unwrap();
+            waiting.recv_timeout(straumr_test_wait::patience()).unwrap();
             assert!(!other.is_finished());
             if !upload {
                 assert_eq!(std::fs::read(&path).unwrap(), b"older");
@@ -495,7 +493,7 @@ mod tests {
 
     #[test]
     fn a_step_that_finds_the_gate_taken_gives_its_thread_back() {
-        let dir = straumr_test_support::Scratch::new("sftp-local");
+        let dir = straumr_test_base::Scratch::new("sftp-local");
         let path = LocalPath::under(dir.path(), "file").unwrap();
         let gate = Place::new(&path).gate;
         let runtime = runtime();

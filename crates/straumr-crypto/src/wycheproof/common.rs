@@ -83,7 +83,7 @@ impl Fields {
 
     /// Hex-decoded value of `key`; panics when absent or not hex.
     pub fn hex(&self, key: &str) -> Vec<u8> {
-        straumr_test_support::from_hex_vec(self.str(key))
+        straumr_test_base::from_hex_vec(self.str(key))
     }
 
     /// Hex value of `key` decoded into a fixed-size array; `None` when the
@@ -159,7 +159,7 @@ impl TestFile {
 
 /// Where the converted vectors live.
 pub fn vector_path(name: &str) -> PathBuf {
-    straumr_test_support::fixtures(env!("CARGO_MANIFEST_DIR"))
+    straumr_test_base::fixtures(env!("CARGO_MANIFEST_DIR"))
         .join("testdata")
         .join("wycheproof")
         .join(format!("{name}.txt"))

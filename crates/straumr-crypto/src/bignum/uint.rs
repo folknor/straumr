@@ -484,7 +484,7 @@ mod tests {
                 "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141",
             ),
         ];
-        let mut st = straumr_test_support::random::Stream::seeded(0x9e37_79b9_7f4a_7c15);
+        let mut st = straumr_test_base::random::Stream::seeded(0x9e37_79b9_7f4a_7c15);
         let mut next = || st.word();
         for n in &orders {
             let one = Uint::<4>::ONE;

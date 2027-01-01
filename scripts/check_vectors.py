@@ -28,19 +28,25 @@ def mldsa_pin_errors(source, expected):
             yield f"straumr-crypto: {name}: expected one matching SHA-256 pin in vectors.rs"
 
 
-def shared_pem_errors(source, declarations):
-    """Each shared key still needs a reader in the crate that owns its bytes."""
+def shared_pem_errors(source, declarations, tls):
+    """Every shared key still needs its crypto test, independent of file ownership."""
     keys = re.findall(
-        r'pub const (\w+): &str =\s*include_str!\("\.\./\.\./straumr-crypto/testdata/([^"/]+\.pem)"\);',
+        r'pub const (\w+): &str =\s*include_str!\("\.\./testdata/([^"/]+\.pem)"\);',
         declarations)
     if len(keys) != declarations.count("include_str!"):
         yield "pem.rs: unrecognised shared key declaration"
+    if ("ROOT_PEM", "ed25519_refusal_root.pem") not in keys:
+        yield "pem.rs: missing shared refusal root"
+    if not re.search(r"\bstraumr_test_base::pem::ROOT_PEM\b", tls):
+        yield "TLS refusal test must read the shared root"
     seen = set()
     for name, file in keys:
         if file in seen:
             yield f"pem.rs: duplicate key {file}"
         seen.add(file)
-        path = f"straumr_test_support::pem::{name}"
+        if name == "ROOT_PEM":
+            continue
+        path = f"straumr_test_base::pem::{name}"
         if not re.search(rf"\b{path}\b", source):
             yield f"straumr-crypto: {file}: reference it as {path}"
 
@@ -57,9 +63,9 @@ def inventory_errors(crate):
             yield f"{crate.name}: duplicate pin for {name}"
         expected[name] = digest
     if crate == crypto:
-        pem = (crates / "straumr-test-support/src/pem.rs").read_text(encoding="utf-8")
-        yield from shared_pem_errors(source, pem)
-        source += "\n" + pem
+        pem = (crates / "straumr-test-base/src/pem.rs").read_text(encoding="utf-8")
+        tls = (crates / "straumr-tls/src/tls/connection/tests/authentication.rs").read_text(encoding="utf-8")
+        yield from shared_pem_errors(source, pem, tls)
         yield from mldsa_pin_errors((crate / "src/mldsa/vectors.rs").read_text(), expected)
     for path in data.rglob("*"):
         if not path.is_file() or path == data / "SHA256SUMS":
@@ -90,7 +96,7 @@ def inventory_errors(crate):
 
 
 if __name__ == "__main__":
-    problems = [*notice_errors(), *inventory_errors(crypto), *inventory_errors(crates / "straumr-pki"), *inventory_errors(crates / "straumr-tls")]
+    problems = [*notice_errors(), *inventory_errors(crypto), *inventory_errors(crates / "straumr-test-base"), *inventory_errors(crates / "straumr-pki"), *inventory_errors(crates / "straumr-tls")]
     if problems:
         sys.exit("\n".join(problems))
     print("fixtures ok")

@@ -89,28 +89,6 @@ fn one_framing_only() {
     assert_eq!(status(b"HTTP/1.1 200 OK").unwrap(), 200);
     assert!(status(b"HTTP/1.1 2000").is_err());
 }
-pub mod h2 {
-    pub const DATA: u8 = 0;
-    pub const HEADERS: u8 = 1;
-    pub const RST_STREAM: u8 = 3;
-    pub const SETTINGS: u8 = 4;
-    pub const PING: u8 = 6;
-    pub const GOAWAY: u8 = 7;
-    pub const WINDOW_UPDATE: u8 = 8;
-    pub const CONTINUATION: u8 = 9;
-    pub const ACK: u8 = 1;
-    pub const END_STREAM: u8 = 1;
-    pub const END_HEADERS: u8 = 4;
-    pub const PADDED: u8 = 8;
-    pub const PRIORITY: u8 = 0x20;
-    pub fn header(out: &mut Vec<u8>, len: usize, kind: u8, flags: u8, stream: u32) {
-        let len = u32::try_from(len).unwrap_or(u32::MAX).to_be_bytes();
-        out.extend_from_slice(len.get(1..).unwrap_or_default());
-        out.extend_from_slice(&[kind, flags]);
-        out.extend_from_slice(&stream.to_be_bytes());
-    }
-}
-
 /// The public protocol name and the two settings it selects.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Version {

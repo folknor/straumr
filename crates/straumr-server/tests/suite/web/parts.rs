@@ -147,7 +147,7 @@ fn a_form_can_be_read_in_both_ways_by_turns() {
         sync::mpsc,
     };
     use straumr_test_host::AskedClock;
-    use straumr_test_support::patience;
+    use straumr_test_wait::patience;
 
     // Only a clock query inside next_blocking on the handler thread counts.
     // Each piece ends exactly at the end of the headers, so the upload pump
@@ -457,7 +457,7 @@ fn web_contract_multipart_debug_shows_only_lengths() {
 #[cfg(feature = "multipart")]
 #[test]
 fn multipart_matches_the_whole_body_reading() {
-    use straumr_test_support::multipart::{self as plain, End};
+    use straumr_test_wire::multipart::{self as plain, End};
     let limits = multipart::Limits::default();
     let bounds = plain::Limits {
         parts: limits.parts.0,

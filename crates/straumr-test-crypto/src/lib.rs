@@ -10,7 +10,6 @@ use straumr_crypto::{
     hash::Digest,
     rng::{CryptoRng, DrbgInput, HmacDrbg, RngCore, RngError},
 };
-use straumr_test_support_unobserved as straumr_test_support;
 
 #[derive(Clone)]
 pub struct FixtureDrbg<D: Digest>(HmacDrbg<D>);
@@ -52,18 +51,18 @@ fn rsa_key(pem: &str) -> RsaPrivateKey {
 
 /// A fixed 2048-bit RSA key, so that a test does not have to generate one.
 pub fn rsa_test_key_a() -> RsaPrivateKey {
-    rsa_key(straumr_test_support::pem::RSA_2048)
+    rsa_key(straumr_test_base::pem::RSA_2048)
 }
 
 /// A second one.
 pub fn rsa_test_key_b() -> RsaPrivateKey {
-    rsa_key(straumr_test_support::pem::RSA_2048_B)
+    rsa_key(straumr_test_base::pem::RSA_2048_B)
 }
 
 /// A key that can be read and signs nothing: one of its two factors is no
 /// prime, which no reader tests.
 pub fn rsa_key_with_a_composite_factor() -> RsaPrivateKey {
-    rsa_key(straumr_test_support::pem::RSA_COMPOSITE_FACTOR)
+    rsa_key(straumr_test_base::pem::RSA_COMPOSITE_FACTOR)
 }
 
 /// `2^(bits-1) + 1`. Admission reads only the width of a modulus, so it need not be that
@@ -117,7 +116,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             bytes,
-            straumr_test_support::from_hex::<32>(
+            straumr_test_base::from_hex::<32>(
                 "c48014f195ea16a664b2618a15b83b4cba3728c52c4601c279f74c111c375ab9"
             )
         );

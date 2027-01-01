@@ -4,10 +4,10 @@
 #![cfg(all(target_os = "linux", target_env = "gnu"))]
 use futures_lite::future::block_on;
 use straumr_dial::socket::{DialContext, DialError, DialOptions, DialWaitObserver};
-use straumr_test_support::limits::without_descriptors;
+use straumr_test_base::limits::without_descriptors;
 
 // glibc says that there is no such name, which would mark a proxy as down.
-straumr_test_support::isolated_test!(
+straumr_test_wait::isolated_test!(
     a_host_without_descriptors_does_not_say_that_a_name_is_missing,
     exercise
 );
@@ -27,7 +27,7 @@ fn exercise() {
 }
 
 #[cfg(any(feature = "native-roots", feature = "system-trust"))]
-straumr_test_support::isolated_test!(a_root_file_needs_a_descriptor_too, roots);
+straumr_test_wait::isolated_test!(a_root_file_needs_a_descriptor_too, roots);
 
 #[cfg(any(feature = "native-roots", feature = "system-trust"))]
 fn roots() {

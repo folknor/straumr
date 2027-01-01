@@ -218,7 +218,7 @@ async fn a_waker_that_panics_leaves_its_poll_and_the_other_half_alone() {
     let (recv, mut send) = WebSocket::from_upgraded(stream, &[], Connection::server())
         .unwrap()
         .split();
-    let (waker, first) = straumr_test_support::hostile::waker();
+    let (waker, first) = straumr_test_wait::hostile::waker();
     let polled = recv
         .access()
         .receive(&mut Context::from_waker(&waker), |_, _| Poll::<()>::Pending);
@@ -227,7 +227,7 @@ async fn a_waker_that_panics_leaves_its_poll_and_the_other_half_alone() {
     assert_eq!(first.counts(), (0, 0));
 
     let sender = Arc::new(Count(AtomicUsize::new(0)));
-    let (waker, second) = straumr_test_support::hostile::waker();
+    let (waker, second) = straumr_test_wait::hostile::waker();
     let polled = recv
         .access()
         .receive(&mut Context::from_waker(&waker), |_, _| {

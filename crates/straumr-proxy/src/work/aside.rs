@@ -217,7 +217,7 @@ mod tests {
             Err(Unanswered::Worker(WorkerFailure::Capacity))
         ));
         drop(release);
-        straumr_test_support::eventually("a free place", || slot().is_some());
+        straumr_test_wait::eventually("a free place", || slot().is_some());
         let end = Cutoff::after(Arc::new(SystemClock), BUDGET);
         let broken = aside(&end, &PLACES, |_slot| panic!("the work"));
         assert!(matches!(

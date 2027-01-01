@@ -629,7 +629,7 @@ fn signed_ladders_against_unsigned_oracle() {
         let g = c.generator();
         let max = Uint::from_limbs([u64::MAX; L]);
         let rem = max.wrapping_sub(&C::N);
-        let mut seed = straumr_test_support::random::Stream::seeded(0x384);
+        let mut seed = straumr_test_base::random::Stream::seeded(0x384);
         let mut inputs = alloc::vec::Vec::new();
         for k in [
             Uint::ZERO,

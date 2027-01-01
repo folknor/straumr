@@ -1,3 +1,4 @@
+//! These peers script proxy negotiation and relay faults. The family suite checks a fixed route and connection count independently.
 //! Real proxies and origins on loopback sockets, on threads.
 use std::{
     io::{self, Read, Write},
@@ -261,12 +262,12 @@ pub fn proxy(rules: Rules) -> (LoopbackProxy, Log) {
 fn dial(host: &str, port: u16) -> io::Result<Peer> {
     if host == "localhost" {
         let up = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))?;
-        return Ok(Peer::new(up, straumr_test_support::patience()));
+        return Ok(Peer::new(up, straumr_test_wait::patience()));
     }
     let mut last = io::ErrorKind::NotFound.into();
     for addr in (host, port).to_socket_addrs()? {
         match TcpStream::connect(addr) {
-            Ok(up) => return Ok(Peer::new(up, straumr_test_support::patience())),
+            Ok(up) => return Ok(Peer::new(up, straumr_test_wait::patience())),
             Err(e) => last = e,
         }
     }

@@ -12,7 +12,7 @@ use straumr_test_http1::{
     Ev, Opts, drive_client_opts, drive_server_opts, observe_server, reference_input, sections,
     split,
 };
-use straumr_test_support::http1::{Section, Seen, Stop, chunk_size, field_section, reference};
+use straumr_test_wire::http1::{Section, Seen, Stop, chunk_size, field_section, reference};
 
 /// One field section, everywhere one can be.
 fn everywhere(data: &[u8], marks: &mut Marks) {

@@ -33,7 +33,7 @@ fn a_text_of_roots_is_added_with_a_report() {
     assert_eq!(indices, [1, 2, 3].map(crate::PemIndex));
     #[cfg(any(feature = "native-roots", feature = "system-trust"))]
     {
-        let scratch = straumr_test_support::Scratch::new("mixed-pem");
+        let scratch = straumr_test_base::Scratch::new("mixed-pem");
         let file = scratch.path().join("bundle");
         std::fs::write(&file, &text).unwrap();
         let mut native = super::RootCertStore::new();
@@ -256,7 +256,7 @@ fn configured_uses_only_the_compiled_bundle() {
 #[cfg(feature = "native-roots")]
 #[test]
 fn configured_includes_the_named_bundle() {
-    let file = straumr_test_support::TEST_ROOT;
+    let file = straumr_test_base::pem::TEST_ROOT;
     let test = "roots::tests::configured_includes_the_named_bundle";
     straumr_test_support::with_bundle(test, file.as_ref(), || {
         let mut native = super::RootCertStore::new();

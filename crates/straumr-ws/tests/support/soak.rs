@@ -17,7 +17,7 @@ use straumr_ws::{
     WsError,
 };
 
-use straumr_test_support::random::Stream;
+use straumr_test_base::random::Stream;
 
 /// Heavy-tailed sizes, mostly small, sometimes up to MAX_MESSAGE.
 fn size(rng: &mut Stream) -> usize {

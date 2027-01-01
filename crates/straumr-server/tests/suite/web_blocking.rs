@@ -17,7 +17,8 @@ use straumr_server::{
     },
 };
 use straumr_test_host::{Peer as Client, read_head};
-use straumr_test_support::{HandClock, eventually, patience};
+use straumr_test_support::HandClock;
+use straumr_test_wait::{eventually, patience};
 use straumr_ws::{
     AcceptPolicy, CloseCode, Connection, Endpoint, Message, Transport, blocking::WebSocket,
 };
@@ -148,7 +149,7 @@ fn several_listeners_share_one_server() {
     let other = second.local_addr().unwrap();
     let server = Server::new(app).tcp(second);
     #[cfg(unix)]
-    let scratch = straumr_test_support::Scratch::new("threads");
+    let scratch = straumr_test_base::Scratch::new("threads");
     #[cfg(unix)]
     let path = scratch.path().join("s.sock");
     #[cfg(unix)]
@@ -185,7 +186,7 @@ fn several_listeners_share_one_server() {
     }
     assert!(ids[0] != 0 && ids.is_sorted_by(|a, b| a < b), "{ids:?}");
     server.finish();
-    assert!(TcpStream::connect_timeout(&first, straumr_test_support::patience()).is_err());
+    assert!(TcpStream::connect_timeout(&first, straumr_test_wait::patience()).is_err());
     #[cfg(unix)]
     assert!(!std::path::Path::new(&path).exists());
     assert!(Server::new(App::default()).serve().is_err());
@@ -210,7 +211,7 @@ fn a_socket_path_goes_with_its_listener_and_not_after_the_drain() {
             Response::text(straumr_server::FinalStatus::OK, "finished")
         }),
     );
-    let scratch = straumr_test_support::Scratch::new("drain-path");
+    let scratch = straumr_test_base::Scratch::new("drain-path");
     let path = scratch.path().join("s.sock");
     let mut server = Server::new(app).bind_unix(&path).unwrap();
     server.admission.drain_timeout = straumr_base::time::Timeout::After(BEYOND);
@@ -302,7 +303,7 @@ fn shutdown_with_requests_in_flight() {
     assert_eq!(server.ended(), 0);
     // And not with the drain time.
     assert!(stopped.elapsed() < PROMPT);
-    assert!(TcpStream::connect_timeout(&addr, straumr_test_support::patience()).is_err());
+    assert!(TcpStream::connect_timeout(&addr, straumr_test_wait::patience()).is_err());
 }
 
 /// Neither has a thread meanwhile, and the server wakes both.
@@ -461,7 +462,7 @@ fn slow_clients() {
         assert!(read_head(&mut peer).starts_with("HTTP/1.1 408"));
         assert!(clock.time() >= start + SHORT);
         drop(peer);
-        straumr_test_support::joined("drip", patience(), drip);
+        straumr_test_wait::joined("drip", patience(), drip);
     }
     assert_eq!(reads.recv().unwrap(), Some(ErrorKind::TimedOut));
 
@@ -740,7 +741,7 @@ fn a_body_does_not_outlive_its_handler() {
     assert!(reply.starts_with("HTTP/1.1 403") && reply.contains("connection: close"));
     assert!(start.elapsed() < PROMPT);
     assert!(
-        straumr_test_support::joined(
+        straumr_test_wait::joined(
             "body reader",
             patience(),
             reads.recv_timeout(patience()).unwrap()
@@ -900,7 +901,7 @@ fn compressed_writer_runs_on_the_thread_of_its_connection() {
         member.extend_from_slice(&rest[line + 2..][..size]);
         rest = &rest[line + 2 + size + 2..];
     }
-    if let Some(decoder) = straumr_test_support::test_peer(straumr_test_support::HostTool::Gzip) {
+    if let Some(decoder) = straumr_test_base::test_peer(straumr_test_base::HostTool::Gzip) {
         let mut gzip = decoder
             .command()
             .arg("-dc")
@@ -942,7 +943,7 @@ fn compressed_writer_silence_ends_a_connection_that_needs_a_worker() {
     let listener = TcpListener::loopback();
     let mut peer = TcpStream::connect_timeout(
         &listener.local_addr().unwrap(),
-        straumr_test_support::patience(),
+        straumr_test_wait::patience(),
     )
     .unwrap();
     peer.write_all(b"GET / HTTP/1.1\r\nHost: a\r\nAccept-Encoding: gzip\r\n\r\n")
@@ -1148,7 +1149,7 @@ fn a_silent_source_ends_with_its_budget_or_the_connection() {
         let listener = TcpListener::loopback();
         let mut peer = TcpStream::connect_timeout(
             &listener.local_addr().unwrap(),
-            straumr_test_support::patience(),
+            straumr_test_wait::patience(),
         )
         .unwrap();
         peer.write_all(&get("/")).unwrap();

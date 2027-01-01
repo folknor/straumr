@@ -7,7 +7,7 @@
 use straumr_base::time::UnixSecond;
 use straumr_fuzz_engine::{Marks, Rng, Seed, Target, edit};
 use straumr_http_core::{HttpDate, RetryAfter};
-use straumr_test_support::http_date::{
+use straumr_test_wire::http_date::{
     DAY, Form, LAST, civil, clock, date, days_before, delay, write,
 };
 

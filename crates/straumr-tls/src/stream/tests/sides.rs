@@ -7,7 +7,7 @@ use std::{
     task::Wake,
 };
 use straumr_base::panics::discard;
-use straumr_test_support::hostile;
+use straumr_test_wait::hostile;
 
 /// One waker per direction, as sockets and pipes have.
 enum Lone {}

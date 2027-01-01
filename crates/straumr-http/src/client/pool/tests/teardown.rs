@@ -70,7 +70,7 @@ async fn a_waker_that_panics_at_the_gate_keeps_nobody_out() {
         || Box::pin(pool.test_checkout(&a, HttpProtocol::Http2, Shared, &home, None, &end));
     let dial = checkout().await.unwrap();
     let (mut second, mut third) = (checkout(), checkout());
-    let (waker, worst) = straumr_test_support::hostile::waker();
+    let (waker, worst) = straumr_test_wait::hostile::waker();
     let polled = second.as_mut().poll(&mut Context::from_waker(&waker));
     assert!(polled.is_pending());
     straumr_base::panics::discard(waker);

@@ -9,7 +9,7 @@ use std::{
 };
 use straumr_server::{ListenerEvent, ServerStats, blocking::ShutdownHandle};
 use straumr_test_host::Peer;
-use straumr_test_support::{eventually, patience};
+use straumr_test_wait::{eventually, patience};
 
 /// For a setting that is not to end anything in a test, however patient that is.
 pub const BEYOND: Duration = Duration::from_secs(3600);
@@ -73,7 +73,7 @@ impl<S: Stop> Running<S> {
     /// the server is one of the test.
     #[track_caller]
     pub fn ended(self) -> usize {
-        straumr_test_support::joined("server", patience(), self.join)
+        straumr_test_wait::joined("server", patience(), self.join)
     }
 
     pub fn connect(&self) -> Peer {

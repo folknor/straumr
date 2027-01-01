@@ -1,10 +1,10 @@
 use super::*;
 
 /// Shuts the socket down if `work` waits too long.
-fn guarded(near: TimedSocket, work: impl FnOnce(TimedSocket)) {
+fn with_shutdown(near: TimedSocket, work: impl FnOnce(TimedSocket)) {
     let clone = near.get_ref().try_clone().unwrap();
     let shut = move || clone.shutdown(std::net::Shutdown::Both).unwrap();
-    straumr_test_support::guarded(shut, || work(near));
+    straumr_test_wait::guarded(shut, || work(near));
 }
 
 const TICK: Duration = Duration::from_millis(60);
@@ -22,7 +22,7 @@ fn test_blocking_keepalive_runs_while_a_read_waits() {
         far.read_to_end(&mut heard).unwrap();
         heard
     });
-    guarded(near, |near| {
+    with_shutdown(near, |near| {
         let conn = straumr_ws::ConnectionOptions::new()
             .with_keepalive(pings(TICK).with_idle_timeout(TICK * 3))
             .server();
@@ -37,8 +37,7 @@ fn test_blocking_keepalive_runs_while_a_read_waits() {
             .get_ref()
             .shutdown(std::net::Shutdown::Write)
             .unwrap();
-        let heard =
-            straumr_test_support::joined("the peer", straumr_test_support::patience(), peer);
+        let heard = straumr_test_wait::joined("the peer", straumr_test_wait::patience(), peer);
         assert_eq!(heard[..2], [0x89, 8], "a Ping");
         assert_eq!(heard[10..], server_frame(8, true, &close_payload(1001, "")));
     });
@@ -50,7 +49,7 @@ fn test_blocking_message_and_close_timeouts_need_no_read_timeout() {
     let (near, mut far) = unlimited();
     far.write_all(&client_frame(1, false, b"never finished"))
         .unwrap();
-    guarded(near, |near| {
+    with_shutdown(near, |near| {
         let conn = straumr_ws::ConnectionOptions::new()
             .with_keepalive(Keepalive::new().with_message_timeout(TICK))
             .server();
@@ -61,7 +60,7 @@ fn test_blocking_message_and_close_timeouts_need_no_read_timeout() {
         ));
     });
     let (near, _far) = unlimited();
-    guarded(near, |near| {
+    with_shutdown(near, |near| {
         let conn = straumr_ws::ConnectionOptions::new()
             .with_keepalive(Keepalive::new().with_close_timeout(TICK))
             .server();
@@ -78,7 +77,7 @@ fn test_blocking_message_and_close_timeouts_need_no_read_timeout() {
 fn test_blocking_read_timeout_is_kept_across_a_ping() {
     let (mut near, _far) = unlimited();
     near.set_read_timeout(straumr_base::time::Timeout::After(TICK * 3));
-    guarded(near, |near| {
+    with_shutdown(near, |near| {
         let conn = straumr_ws::ConnectionOptions::new()
             .with_keepalive(pings(TICK))
             .server();
@@ -121,7 +120,7 @@ fn test_blocking_keepalive_can_be_changed() {
 #[test]
 fn test_blocking_write_timeout_ends_a_send() {
     let (near, _far) = unlimited();
-    guarded(near, |near| {
+    with_shutdown(near, |near| {
         let conn = straumr_ws::ConnectionOptions::new()
             .with_write_timeout(TICK * 2)
             .server();
@@ -153,12 +152,11 @@ fn test_blocking_write_timeout_ends_a_send() {
 #[cfg(unix)]
 #[test]
 fn test_blocking_write_timeout_covers_what_a_read_sends() {
-    let straumr_test_support::Connection { near, mut far, .. } =
-        straumr_test_support::Connection::held();
+    let straumr_test_base::Connection { near, mut far, .. } = straumr_test_base::Connection::held();
     let near = TimedSocket::new(near).unwrap();
     far.write_all(&client_frame(9, true, &[1; 100])).unwrap();
-    straumr_test_support::fill(near.get_ref());
-    guarded(near, |near| {
+    straumr_test_base::fill(near.get_ref());
+    with_shutdown(near, |near| {
         let conn = straumr_ws::ConnectionOptions::new()
             .with_write_timeout(TICK * 2)
             .server();

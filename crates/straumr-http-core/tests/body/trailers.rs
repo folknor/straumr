@@ -15,7 +15,7 @@ use straumr_http_core::{
     },
 };
 use straumr_test_http1::{Ev, Opts, drive_server_opts, split};
-use straumr_test_support::http1::TRAILER_FORBIDDEN as FORBIDDEN;
+use straumr_test_wire::http1::TRAILER_FORBIDDEN as FORBIDDEN;
 
 const REPORT: Opts = Opts {
     report_trailers: true,

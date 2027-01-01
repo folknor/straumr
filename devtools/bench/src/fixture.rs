@@ -74,7 +74,7 @@ pub fn split_der(mut rest: &[u8], what: &str) -> Result<Vec<Vec<u8>>, Failure> {
 
 #[test]
 fn sizes_follow_the_kind() {
-    let dir = straumr_test_support::Scratch::new("fixture-size");
+    let dir = straumr_test_base::Scratch::new("fixture-size");
     let name = dir.path().join("crl.der");
     std::fs::write(&name, vec![0; (1 << 20) + 1]).unwrap();
     assert!(Fixture::Object.read(&name).is_err());
@@ -91,7 +91,7 @@ fn whole_sequences_only() {
 
 #[test]
 fn missing_input_is_a_fixture_failure() {
-    let scratch = straumr_test_support::Scratch::new("absent");
+    let scratch = straumr_test_base::Scratch::new("absent");
     let error = Fixture::Object
         .read(&scratch.path().join("missing"))
         .unwrap_err();

@@ -675,7 +675,7 @@ mod tests {
 
     #[test]
     fn reduce_and_divrem_match_oracle() {
-        let mut rng = straumr_test_support::random::Stream::seeded(0xD1B5_4A32_D192_ED03);
+        let mut rng = straumr_test_base::random::Stream::seeded(0xD1B5_4A32_D192_ED03);
         let mut cases: Vec<(BoxedUint, BoxedUint)> = Vec::new();
         for xl in 1..=12usize {
             for nl in 1..=8usize {

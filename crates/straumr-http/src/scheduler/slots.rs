@@ -209,7 +209,7 @@ mod tests {
         let held = held.grant().unwrap().serve(entry.capacity());
         drop(entry);
         let next = slots.claim().unwrap();
-        let (waker, counts) = straumr_test_support::hostile::waker();
+        let (waker, counts) = straumr_test_wait::hostile::waker();
         {
             let mut wait = std::pin::pin!(next.wait());
             let first = wait.as_mut().poll(&mut Context::from_waker(&waker));

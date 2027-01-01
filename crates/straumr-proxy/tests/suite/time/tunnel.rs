@@ -382,9 +382,9 @@ fn a_lookup_that_hangs_leaves_places_for_other_connectors() {
         with(Resolver::builder().settings(straumr_proxy::SettingsSource::reader(|_| Ok(None))));
     let (tx, found) = mpsc::channel();
     let lookup = thread::spawn(move || tx.send(block_on(other.check(&target))).unwrap());
-    let found = found.recv_timeout(straumr_test_support::patience());
+    let found = found.recv_timeout(straumr_test_wait::patience());
     release.send(()).unwrap();
-    straumr_test_support::joined("lookup", straumr_test_support::patience(), lookup);
+    straumr_test_wait::joined("lookup", straumr_test_wait::patience(), lookup);
     found.expect("no place for the lookup").unwrap();
 }
 /// With no limit, or the longest finite one, the peers are still waited for,

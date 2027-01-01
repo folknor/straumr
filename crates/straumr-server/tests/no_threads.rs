@@ -17,9 +17,9 @@ use straumr_server::{
     blocking::{self, Decision},
     web::{self, App},
 };
+use straumr_test_base::limits::Limit;
 use straumr_test_host::{Peer, read_head};
-use straumr_test_support::limits::Limit;
-use straumr_test_support::patience;
+use straumr_test_wait::patience;
 
 #[expect(
     dead_code,
@@ -61,7 +61,7 @@ fn refuses(events: &Receiver<ListenerEvent>, stats: &ServerStats, addr: SocketAd
     let listening = events.recv_timeout(patience()).unwrap();
     assert!(matches!(listening, ListenerEvent::Listening { .. }));
     let Some(limit) = Limit::no_threads() else {
-        straumr_test_support::skipped("the limit on threads does not hold for this user");
+        straumr_test_base::skipped("the limit on threads does not hold for this user");
         return;
     };
     *ASKED.lock().unwrap() = Some(stats.clone());
@@ -91,7 +91,7 @@ fn refuses(events: &Receiver<ListenerEvent>, stats: &ServerStats, addr: SocketAd
 }
 
 // Whoever sees the place come free finds the failure told by then.
-straumr_test_support::isolated_test!(
+straumr_test_wait::isolated_test!(
     a_connection_without_a_thread_is_told_of_while_it_has_its_place,
     run_a_connection_without_a_thread_is_told_of_while_it_has_its_place
 );

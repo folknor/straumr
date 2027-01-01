@@ -411,7 +411,7 @@ mod tests {
         let sink = Arc::new(crate::tls::WriterKeyLog::new(std::io::sink()));
         let config = trusting_a_stranger().key_log(sink).build().unwrap();
         let (connector, events) =
-            straumr_test_support::observed(|| TlsConnector::new(&config).unwrap());
+            straumr_test_events::observed(|| TlsConnector::new(&config).unwrap());
         assert!(events.is_empty());
         assert!(connector.config.logs_keys());
         assert!(config.alpn_protocols().is_empty());

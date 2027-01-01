@@ -206,7 +206,7 @@ fn a_bell_is_rung_until_it_is_drained() {
         if !cfg!(windows) {
             bell.ring();
         }
-        assert!(rung(straumr_test_support::patience()));
+        assert!(rung(straumr_test_wait::patience()));
         assert!(bell.drain() && bell.drain());
     }
     assert!(!rung(Duration::ZERO));

@@ -10,7 +10,7 @@ use std::{
 };
 
 use straumr_test_host::Peer;
-use straumr_test_support::patience;
+use straumr_test_wait::patience;
 use straumr_ws::{ClientHandshake, CloseCode, Connection, Event, ServerHandshake, WsError};
 
 /// Reads until `parse` reports a complete head (`Ok(Some)`) or refuses it;
@@ -198,7 +198,7 @@ fn test_echo_localhost_socket_round_trip() {
     let mut tail = [0u8; 8];
     assert_eq!(stream.read(&mut tail).unwrap(), 0);
     assert_eq!(
-        straumr_test_support::joined("the server", patience(), server),
+        straumr_test_wait::joined("the server", patience(), server),
         Some(Got::Close(Some(1000)))
     );
 }
@@ -214,7 +214,7 @@ fn test_echo_protocol_error_close_reaches_peer() {
     stream.write_all(&[0x81, 0x81, 0, 0, 0, 0, 0xFF]).unwrap();
     assert_eq!(next(&mut conn, &mut stream), Got::Close(Some(1007)));
     assert_eq!(
-        straumr_test_support::joined("the server", patience(), server),
+        straumr_test_wait::joined("the server", patience(), server),
         Some(Got::Failed(WsError::InvalidUtf8))
     );
 }
@@ -234,7 +234,7 @@ fn test_echo_localhost_refusal_written() {
     assert!(reply.starts_with("HTTP/1.1 426 Upgrade Required\r\n"));
     assert!(reply.contains("sec-websocket-version: 13"));
     assert_eq!(
-        straumr_test_support::joined("the server", patience(), server),
+        straumr_test_wait::joined("the server", patience(), server),
         None
     );
 }
@@ -258,7 +258,7 @@ fn test_echo_foreign_origin_refused_by_policy() {
     stream.read_to_string(&mut reply).unwrap();
     assert!(reply.starts_with("HTTP/1.1 403 Forbidden\r\n"));
     assert_eq!(
-        straumr_test_support::joined("the server", patience(), server),
+        straumr_test_wait::joined("the server", patience(), server),
         None
     );
 }

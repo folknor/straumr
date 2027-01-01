@@ -213,14 +213,14 @@ fn a_head_that_waits_goes_out_with_the_login_that_is_wanted_by_then() {
                 .map(|r| r.status)
         })
     };
-    let basic = waits.recv_timeout(straumr_test_support::patience());
+    let basic = waits.recv_timeout(straumr_test_wait::patience());
     assert!(basic.unwrap(), "nothing else is known yet");
     let error = c.send(get("http://o.test:81/")).err().unwrap();
     assert_eq!(error.kind(), ErrorKind::ProxyAuthenticationRequired);
     gate.open.store(true, SeqCst);
     let waker = gate.waker.lock().unwrap().take();
     waker.unwrap().wake();
-    let status = straumr_test_support::joined("request", straumr_test_support::patience(), sending);
+    let status = straumr_test_wait::joined("request", straumr_test_wait::patience(), sending);
     assert_eq!(status.unwrap(), 200);
     let heard = String::from_utf8(heard.lock().unwrap().clone()).unwrap();
     assert!(heard.starts_with("POST http://o.test/a?b HTTP/1.1\r\n"));
@@ -675,7 +675,7 @@ fn forwarded_digest_exhaustion_is_lifted_by_an_outstanding_success() {
         assert!(authorize(request(&mut b.route, &clock)).is_err());
         assert_eq!(challenge(&mut a.route).is_ok(), responses);
         let (result, events) =
-            straumr_test_support::observed_as::<Event, _>(|| challenge(&mut a.route));
+            straumr_test_events::observed_as::<Event, _>(|| challenge(&mut a.route));
         if responses {
             result.unwrap();
         } else {

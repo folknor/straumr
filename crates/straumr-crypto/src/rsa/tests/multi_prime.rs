@@ -2,7 +2,7 @@ use super::*;
 use crate::rsa::fixtures::ThreePrime;
 use crate::rsa::private_op::{Blinder, crt_for_test};
 use crate::telemetry::Event;
-use straumr_test_support::observed;
+use straumr_test_events::observed;
 
 // ---- Multi-prime (RFC 8017 §3.2) ----
 

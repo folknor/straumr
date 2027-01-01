@@ -342,7 +342,7 @@ mod tests {
                 ..stand_in(3, true)
             },
         ];
-        let (_, events) = straumr_test_support::observed_as::<crate::telemetry::Event, _>(|| {
+        let (_, events) = straumr_test_events::observed_as::<crate::telemetry::Event, _>(|| {
             let given = anchors(
                 &extras,
                 &[4],
@@ -691,7 +691,7 @@ mod tests {
             (Trusted, None, None),
         ] {
             let (number, events) =
-                straumr_test_support::observed_as::<crate::telemetry::Event, _>(|| {
+                straumr_test_events::observed_as::<crate::telemetry::Event, _>(|| {
                     let judgement = Judgement::begin();
                     let said = verdict(judgement, first, true, || Ok(second), || None);
                     let Err(VerifierError::Refused(refusal)) = said else {
@@ -796,7 +796,7 @@ mod tests {
     #[cfg(all(test, target_os = "macos"))]
     #[test]
     fn status_codes_match_security_headers() {
-        let sdk = straumr_test_support::HostTool::Xcrun
+        let sdk = straumr_test_base::HostTool::Xcrun
             .command()
             .args(["--sdk", "macosx", "--show-sdk-path"])
             .output()

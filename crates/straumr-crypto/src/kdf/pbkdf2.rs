@@ -140,7 +140,7 @@ fn derive_block<D: Digest>(
 mod tests {
     use super::*;
     use crate::hash::Sha256;
-    use straumr_test_support::from_hex;
+    use straumr_test_base::from_hex;
 
     /// The counter sequence covers exactly the 2^32 - 1 legal block indices
     /// and ends at u32::MAX without overflowing (the old per-block

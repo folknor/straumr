@@ -367,7 +367,7 @@ impl<'a> Cursor<'a> {
         matches!(self.0.first(), None | Some(b','))
     }
     fn name(&mut self) -> Option<&'a [u8]> {
-        Some(self.run(straumr_test_support::http1::is_tchar)).filter(|name| !name.is_empty())
+        Some(self.run(straumr_test_wire::http1::is_tchar)).filter(|name| !name.is_empty())
     }
     /// What follows the name of a parameter.
     fn value(&mut self) -> Option<String> {

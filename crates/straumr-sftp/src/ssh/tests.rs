@@ -615,7 +615,7 @@ fn secrets_ssh_would_garble_are_refused() {
 #[test]
 fn marks_come_first_and_only_where_the_program_can_have_them() {
     let timeout = SessionTimeout::new(Duration::from_secs(1)).unwrap();
-    let scratch = straumr_test_support::Scratch::new("sftp-marks");
+    let scratch = straumr_test_base::Scratch::new("sftp-marks");
     for (name, policy, marked) in [
         (
             "ordinary",
@@ -710,7 +710,7 @@ fn connect_timeout_rounds_up_for_openssh() {
 
 #[test]
 fn custom_askpass_checks_the_helper_without_predicting_the_prompt() {
-    let scratch = straumr_test_support::Scratch::new("sftp-askpass");
+    let scratch = straumr_test_base::Scratch::new("sftp-askpass");
     let dir = scratch.path();
     // Put é across byte 100 wherever the scratch directory leaves room.
     let padding = "x".repeat(98usize.saturating_sub(dir.as_os_str().len()));
@@ -748,7 +748,7 @@ fn path_search_skips_a_program_only_others_can_execute() {
     if rustix::process::geteuid().is_root() {
         return;
     }
-    let scratch = straumr_test_support::Scratch::new("sftp-search");
+    let scratch = straumr_test_base::Scratch::new("sftp-search");
     let own = std::env::current_exe().unwrap();
     let name = own.file_name().unwrap();
     let first = scratch.path().join(name);
@@ -768,7 +768,7 @@ fn path_search_skips_a_program_only_others_can_execute() {
 
 #[test]
 fn accepting_new_keys_checks_the_destination_without_creating_it() {
-    let scratch = straumr_test_support::Scratch::new("sftp-store");
+    let scratch = straumr_test_base::Scratch::new("sftp-store");
     let dir = scratch.path();
     let config = SshConfig::new("h")
         .unwrap()

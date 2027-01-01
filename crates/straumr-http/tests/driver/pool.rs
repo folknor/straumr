@@ -47,7 +47,7 @@ fn driver_pool_expiry_and_unread_drop() {
                 .unwrap(),
             "b"
         );
-        straumr_test_support::joined("the peer", patience(), t);
+        straumr_test_wait::joined("the peer", patience(), t);
     }
 }
 
@@ -79,7 +79,7 @@ fn driver_reuses_the_only_connection_as_soon_as_a_response_ends() {
         let r = c.send(Request::get(&url).build().unwrap()).unwrap();
         assert_eq!(r.text().unwrap(), "a");
     }
-    straumr_test_support::joined("the peer", patience(), t);
+    straumr_test_wait::joined("the peer", patience(), t);
 }
 
 /// After the short drain grace a stalled redirect must release its place.
@@ -114,7 +114,7 @@ fn driver_an_abandoned_response_makes_room_for_the_next_request() {
             let r = c.send(Request::get(&url).build().unwrap()).unwrap();
             assert_eq!(r.status, 204);
         }
-        straumr_test_support::joined("the peer", patience(), t);
+        straumr_test_wait::joined("the peer", patience(), t);
     }
 }
 
@@ -149,7 +149,7 @@ fn driver_an_abandoned_stream_makes_room_for_the_next_request() {
         assert_eq!(r.status, 204);
     }
     drop(c);
-    straumr_test_support::joined("the peer", patience(), t);
+    straumr_test_wait::joined("the peer", patience(), t);
 }
 
 /// A connection that has ended holds its slot until its socket is gone. A
@@ -270,7 +270,7 @@ fn driver_a_response_outlives_its_client() {
     let r = c.send(Request::get(&url).build().unwrap()).unwrap();
     drop(c);
     assert_eq!(r.bytes().unwrap().len(), LEN);
-    straumr_test_support::joined("the peer", patience(), t);
+    straumr_test_wait::joined("the peer", patience(), t);
 }
 
 /// Goes by the first part of the path.
@@ -428,7 +428,7 @@ fn a_late_redirect_body_returns_the_only_connection_at_eof() {
     })
     .unwrap();
     assert_eq!(client.get(&url).send().unwrap().status, 204);
-    straumr_test_support::joined("the peer", patience(), peer);
+    straumr_test_wait::joined("the peer", patience(), peer);
 }
 
 #[test]
@@ -467,7 +467,7 @@ fn a_redirect_does_not_depend_on_a_body_that_cannot_be_reused() {
         })
         .unwrap();
         assert_eq!(client.get(&url).send().unwrap().status, 204);
-        straumr_test_support::joined("the peer", patience(), peer);
+        straumr_test_wait::joined("the peer", patience(), peer);
     }
 }
 
@@ -508,5 +508,5 @@ fn a_blocking_dial_releases_the_only_slot_when_its_caller_times_out() {
     });
     assert_eq!(client.get(&url).send().unwrap().status, 204);
     assert_eq!(connector.0.load(Ordering::SeqCst), 2);
-    straumr_test_support::joined("the peer", patience(), peer);
+    straumr_test_wait::joined("the peer", patience(), peer);
 }

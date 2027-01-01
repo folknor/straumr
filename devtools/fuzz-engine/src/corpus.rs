@@ -78,6 +78,7 @@ fn publish(path: &Path, input: &[u8]) -> io::Result<()> {
         .parent()
         .and_then(Path::parent)
         .ok_or_else(|| io::Error::other("missing target directory"))?;
+    // Staging must be on the destination filesystem for the hard link.
     let staging = parent.join(format!(
         ".saving-{}-{}",
         std::process::id(),
@@ -213,7 +214,7 @@ mod tests {
 
     #[test]
     fn stored_inputs_are_bounded_and_never_replaced() {
-        let root = straumr_test_support::Scratch::new("corpus");
+        let root = straumr_test_base::Scratch::new("corpus");
         let dir = root.path().join("t");
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("one");

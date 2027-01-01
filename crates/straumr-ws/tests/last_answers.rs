@@ -11,15 +11,14 @@ use std::{
     time::Instant,
 };
 use straumr_host::stream::{BoundedIo, LAST_ANSWER_TIME};
-use straumr_test_support::{patience, watched};
+use straumr_test_wait::{patience, watched};
 use straumr_tls::{TlsStream, tls::Connection as Session};
 use straumr_ws::{
     ClientHandshake, CloseCode, Connection, Error, Message,
     blocking::{self, TimedSocket, WebSocket},
 };
 
-#[path = "support/tls.rs"]
-mod tls;
+use straumr_test_tls::{Loopback, unverified_loopback};
 
 const CLOSE: &[u8] = &[0x88, 2, 0x03, 0xF0];
 const REFUSAL: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\n\r\n";
@@ -109,7 +108,7 @@ where
         let end = Instant::now();
         assert!(matches!(ws.read(), Err(Error::Closed)));
         drop(ws);
-        let (loss, _open) = straumr_test_support::joined("the peer", patience(), peer);
+        let (loss, _open) = straumr_test_wait::joined("the peer", patience(), peer);
         if !answers {
             assert!(end.duration_since(loss.unwrap_or(start)) >= LAST_ANSWER_TIME);
         }
@@ -137,10 +136,10 @@ fn a_blocking_receive_hears_a_late_close_through_tls() {
                 allow_read: true,
                 bounded: true,
             };
-            let (server, client) = tls::configs();
+            let Loopback { server, client } = unverified_loopback();
             let far = thread::spawn(move || TlsStream::new(far, Session::server(&server)).unwrap());
             let near = TlsStream::new(near, Session::client(&client).unwrap()).unwrap();
-            let mut far = straumr_test_support::joined("the far", patience(), far);
+            let mut far = straumr_test_wait::joined("the far", patience(), far);
             mute(&near.get_ref().socket);
             if reading {
                 far.request_key_update().unwrap();
@@ -232,7 +231,7 @@ fn a_blocking_opening_hears_a_late_refusal() {
         let handshake = ClientHandshake::template();
         let (ws, _) = blocking::dial(&url, &handshake, &dialer).unwrap();
         let mut near = ws.into_inner();
-        let mut far = straumr_test_support::joined("the peer", patience(), peer);
+        let mut far = straumr_test_wait::joined("the peer", patience(), peer);
         near.shutdown(straumr_host::stream::Confirmation::Wait)
             .unwrap();
         let before = clock.mark();
@@ -259,6 +258,6 @@ fn a_blocking_opening_hears_a_late_refusal() {
             matches!(&error, Error::Refused(reply) if reply.status() == 503),
             "{error:?}"
         );
-        drop(straumr_test_support::joined("the peer", patience(), peer));
+        drop(straumr_test_wait::joined("the peer", patience(), peer));
     });
 }

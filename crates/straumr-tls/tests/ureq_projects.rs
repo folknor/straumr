@@ -12,7 +12,7 @@ use std::{
 };
 use straumr_pki::RootCertStore;
 use straumr_test_host::{ClosedPort, Peer, read_head};
-use straumr_test_support::patience;
+use straumr_test_wait::patience;
 use straumr_tls::{
     TlsConnector, TlsStream, UreqFailure,
     tls::{
@@ -186,7 +186,7 @@ fn ureq_bracketed_ipv6_verifies_ip_without_sni() {
         local,
     );
     assert_eq!(client.get("https://[::1]/").call().unwrap().status(), 200);
-    straumr_test_support::joined("the task", patience(), task);
+    straumr_test_wait::joined("the task", patience(), task);
     // The port of the URL, not the one the resolver led to.
     assert_eq!(
         *seen.lock().unwrap(),
@@ -227,7 +227,7 @@ fn ureq_projects_json_and_status() {
         serde_json::from_reader::<_, serde_json::Value>(response.body_mut().as_reader()).unwrap(),
         serde_json::json!({})
     );
-    straumr_test_support::joined("the task", patience(), task);
+    straumr_test_wait::joined("the task", patience(), task);
 }
 
 #[test]
@@ -282,7 +282,7 @@ fn ureq_projects_form_and_header_limit() {
         matches!(error, Error::LargeResponseHeader(actual, 512) if actual > 512),
         "{error:?}"
     );
-    straumr_test_support::joined("the task", patience(), task);
+    straumr_test_wait::joined("the task", patience(), task);
 }
 
 #[test]
@@ -366,7 +366,7 @@ fn ureq_projects_streams() {
         assert_eq!(part, CHUNK);
     }
     assert_eq!(download.read(&mut part).unwrap(), 0);
-    straumr_test_support::joined("the task", patience(), task);
+    straumr_test_wait::joined("the task", patience(), task);
 }
 
 /// The wait for a `100 Continue` ends with a timeout of a read, after which
@@ -389,7 +389,7 @@ fn ureq_projects_upload_without_a_100() {
         .send("body")
         .unwrap();
     assert_eq!(response.body_mut().read_to_string().unwrap(), "ok");
-    straumr_test_support::joined("the task", patience(), task);
+    straumr_test_wait::joined("the task", patience(), task);
 }
 
 /// How a transport fails to send, once told to.
@@ -502,7 +502,7 @@ fn ureq_projects_hear_of_a_record_that_was_not_sent() {
             (_, other) => panic!("{stuck:?}: {other:?}"),
         }
         drop(client);
-        straumr_test_support::joined("the task", patience(), task);
+        straumr_test_wait::joined("the task", patience(), task);
     }
 }
 
@@ -543,7 +543,7 @@ fn ureq_sends_no_body_over_a_stream_that_ended_in_the_wait_for_a_100() {
         "{error:?}"
     );
     drop(client);
-    straumr_test_support::joined("the task", patience(), task);
+    straumr_test_wait::joined("the task", patience(), task);
 }
 
 #[test]
@@ -587,7 +587,7 @@ fn ureq_projects_gzip() {
         GZIP
     };
     assert_eq!(bytes, expected);
-    straumr_test_support::joined("the task", patience(), task);
+    straumr_test_wait::joined("the task", patience(), task);
 }
 
 #[test]
@@ -623,7 +623,7 @@ fn ureq_projects_redirects_and_pooling() {
             }
             assert_eq!(response.status(), 200);
             assert_eq!(response.body_mut().read_to_string().unwrap(), "ok");
-            straumr_test_support::joined("the task", patience(), task);
+            straumr_test_wait::joined("the task", patience(), task);
             // One for each connection, however many requests it carried.
             assert_eq!(seen.lock().unwrap().len(), if reuse { 1 } else { 2 });
         }
@@ -648,7 +648,7 @@ fn ureq_does_not_pool_a_stream_with_unread_plaintext() {
         let mut response = client.get(&url).call().unwrap();
         assert_eq!(response.body_mut().read_to_string().unwrap(), "ok");
     }
-    straumr_test_support::joined("the task", patience(), task);
+    straumr_test_wait::joined("the task", patience(), task);
     assert_eq!(seen.lock().unwrap().len(), 2);
 }
 
@@ -728,7 +728,7 @@ fn ureq_does_not_take_a_cut_for_the_end_of_a_body() {
                 loopback::Loopback,
             );
             let body = client.get(&url).call().unwrap().body_mut().read_to_string();
-            straumr_test_support::joined("the task", patience(), task);
+            straumr_test_wait::joined("the task", patience(), task);
             let sized = answer.ends_with(b"9\r\n\r\npart");
             if closed {
                 assert_eq!(body.ok().as_deref(), (!sized).then_some("part"));
@@ -765,7 +765,7 @@ fn ureq_does_not_take_a_cut_behind_a_100_for_the_end_of_a_body() {
         .post(&url)
         .header("expect", "100-continue");
     let body = request.send("body").unwrap().body_mut().read_to_string();
-    straumr_test_support::joined("the task", patience(), task);
+    straumr_test_wait::joined("the task", patience(), task);
     let error = body.expect_err("a part was taken for the whole");
     assert!(was_cut(&error), "{error:?}");
 }
@@ -824,7 +824,7 @@ fn ureq_tells_a_cut_from_a_forgery_at_every_point() {
                     error.into()
                 }
             };
-            straumr_test_support::joined("the task", patience(), task);
+            straumr_test_wait::joined("the task", patience(), task);
             assert_eq!(forged(UreqFailure::of(&error)), forgery, "{error:?}");
             assert_eq!(was_cut(&error), !forgery, "{error:?}");
         }
@@ -855,7 +855,7 @@ fn ureq_failures_of_others_are_not_the_connections() {
         .post(&url)
         .send(SendBody::from_reader(&mut body))
         .unwrap_err();
-    straumr_test_support::joined("the task", patience(), task);
+    straumr_test_wait::joined("the task", patience(), task);
     assert!(
         matches!(UreqFailure::of(&error), Some(UreqFailure::Io(e)) if TlsError::of(e).is_some()),
         "{error:?}"
@@ -886,7 +886,7 @@ fn ureq_failures_of_others_are_not_the_connections() {
         let client = agent(config(), trusting(roots));
         let mut response = client.get(&url).call().unwrap();
         let body = response.body_mut().with_config().read_to_string();
-        straumr_test_support::joined("the task", patience(), task);
+        straumr_test_wait::joined("the task", patience(), task);
         let error = body.unwrap_err();
         let found = match UreqFailure::of(&error) {
             Some(UreqFailure::Io(error)) => Some(error.kind()),
@@ -911,7 +911,7 @@ fn ureq_reports_a_retry_on_another_port() {
     let (tls, seen) = observed(trusting(roots));
     let response = agent(config(), tls).get(&url).call().unwrap();
     assert_eq!(response.status(), 200);
-    straumr_test_support::joined("the task", patience(), task);
+    straumr_test_wait::joined("the task", patience(), task);
     assert_eq!(
         *seen.lock().unwrap(),
         [(
@@ -967,7 +967,7 @@ fn ureq_projects_errors_and_trust() {
         let error = agent(config(), connector).get(url).call().unwrap_err();
         let error = tls_error(&error).expect("a refusal");
         assert_eq!(error.certificate().unwrap().reason(), &expected);
-        straumr_test_support::joined("the task", patience(), task);
+        straumr_test_wait::joined("the task", patience(), task);
     }
 
     let (url, _, _, task) = peer(ok_peer);
@@ -986,7 +986,7 @@ fn ureq_projects_errors_and_trust() {
             .status(),
         200
     );
-    straumr_test_support::joined("the task", patience(), task);
+    straumr_test_wait::joined("the task", patience(), task);
 
     let closed = ClosedPort::new();
     let addr = closed.address();
@@ -1032,14 +1032,14 @@ fn ureq_projects_errors_and_trust() {
 #[cfg(all(feature = "system-trust", target_os = "linux"))]
 #[test]
 fn ureq_projects_linux_roots_with_extra() {
-    straumr_test_support::on_test_machine("ureq_projects_linux_roots_with_extra", || {
+    straumr_test_support::on_test_machine("ureq_projects_linux_roots_with_extra", |machine| {
         use straumr_pki::SystemTrust;
         let trusted = |system: &SystemTrust| {
             let config = ClientConfig::builder(ClientPolicy::public(), Trust::system(system));
             TlsConnector::new(&config.build().unwrap()).unwrap()
         };
         let (url, _, _, task) = peer(reject_peer);
-        let system = straumr_test_support::test_trust!([]);
+        let system = straumr_test_tls::test_trust!(machine, []);
         let error = agent(config(), trusted(&system))
             .get(url)
             .call()
@@ -1049,13 +1049,13 @@ fn ureq_projects_linux_roots_with_extra() {
             refusal.reason(),
             &straumr_pki::CertificateReason::SelfSigned
         );
-        straumr_test_support::joined("the task", patience(), task);
+        straumr_test_wait::joined("the task", patience(), task);
 
         let (url, _, der, task) = peer(ok_peer);
-        let system = straumr_test_support::test_trust!([der]);
+        let system = straumr_test_tls::test_trust!(machine, [der]);
         let mut response = agent(config(), trusted(&system)).get(url).call().unwrap();
         assert_eq!(response.body_mut().read_to_string().unwrap(), "ok");
-        straumr_test_support::joined("the task", patience(), task);
+        straumr_test_wait::joined("the task", patience(), task);
     });
 }
 
@@ -1171,7 +1171,7 @@ fn ureq_projects_transport_timeouts() {
                 }
             }
             drop(release);
-            straumr_test_support::joined("the task", patience(), task);
+            straumr_test_wait::joined("the task", patience(), task);
         }
     }
 }
@@ -1190,7 +1190,7 @@ fn ureq_observer_panic_reaches_the_request() {
         result.unwrap_err().downcast_ref::<&str>(),
         Some(&"observer stopped")
     );
-    straumr_test_support::joined("the task", patience(), task);
+    straumr_test_wait::joined("the task", patience(), task);
 }
 
 #[path = "ureq_projects/budget.rs"]

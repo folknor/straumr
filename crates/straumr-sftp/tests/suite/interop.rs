@@ -440,7 +440,7 @@ fn transfers_resume_after_the_server_is_killed() {
             if self.1 == 0
                 && let Some(pid) = self.2.take()
             {
-                let status = straumr_test_support::HostTool::Kill
+                let status = straumr_test_base::HostTool::Kill
                     .command()
                     .args(["-9", &pid.to_string()])
                     .status();
@@ -468,7 +468,7 @@ fn transfers_resume_after_the_server_is_killed() {
     // The shell prints its own process id as the server's, then becomes it.
     let start = || {
         let pid = dir.path("pid");
-        let mut command = straumr_test_support::HostTool::Sh.command();
+        let mut command = straumr_test_base::HostTool::Sh.command();
         command
             .args(["-c", "echo $$ > \"$1\"; exec \"$2\"", "sh"])
             .arg(&pid)
@@ -649,7 +649,7 @@ fn a_refused_download_leaves_the_local_file_alone() {
 fn processes_that_hang_fail_or_talk_are_handled() {
     let scratch = Scratch::new();
     let start = |script: &str, connect: u64| {
-        let mut command = straumr_test_support::HostTool::Sh.command();
+        let mut command = straumr_test_base::HostTool::Sh.command();
         command.args(["-c", script, "sh"]).arg(scratch.path(""));
         let options = SessionOptions {
             connect_timeout: straumr_sftp::SessionTimeout::new(Duration::from_millis(connect))

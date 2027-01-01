@@ -1,5 +1,5 @@
 use crate::ThreadRole;
-use straumr_test_support_unobserved::count_threads;
+use straumr_test_base::count_threads;
 
 pub fn current_thread_is(role: ThreadRole) -> bool {
     std::thread::current().name() == Some(role.thread_name().as_ref())

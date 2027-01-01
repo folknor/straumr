@@ -24,7 +24,7 @@ import xml.etree.ElementTree as ElementTree
 
 OUTPUT = {"system-out", "system-err"}
 
-CAPTURE = "straumr-test-support capture_skip_protocol"
+CAPTURE = "straumr-test-base capture_skip_protocol"
 SKIP_PREFIX = "SKIPPED:"
 
 EVERYWHERE = [
@@ -61,7 +61,7 @@ VERIFIERS = [
 
 # The one list of the programs that the tests run. The workflows install them and leave
 # it to this test to say what is missing. Windows has fewer.
-PEERS = ["straumr-test-support host_peers_are_installed"]
+PEERS = ["straumr-test-base tools::host_peers_are_installed"]
 
 # By `sys.platform`.
 REQUIRED = {

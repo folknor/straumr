@@ -14,12 +14,10 @@ use std::{
     time::Duration,
 };
 use straumr_base::time::Cutoff;
-use straumr_test_support::{HandClock, Supervised, with_peers};
-use straumr_test_tls::ServerCertificate;
-use straumr_tls::{
-    TlsStream,
-    tls::{ClientConfig, ClientPolicy, Connection, ServerConfig, ServerPolicy, Trust},
-};
+use straumr_test_support::HandClock;
+use straumr_test_tls::{Loopback, unverified_loopback};
+use straumr_test_wait::{Supervised, with_peers};
+use straumr_tls::{TlsStream, tls::Connection};
 use straumr_ws::{AcceptPolicy, ClientHandshake, Message, tokio as ws};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
 
@@ -163,17 +161,7 @@ fn goes_on_until_its_time_is_up<T>(what: &str, calls: &Calls, work: impl Future<
 }
 
 fn tls() -> (Connection, Connection) {
-    let client = ClientConfig::builder(
-        ClientPolicy::public(),
-        Trust::dangerously_accept_invalid_certificates(),
-    )
-    .server_name("localhost")
-    .build()
-    .unwrap();
-    let identity = ServerCertificate::loopback(&[]).identity();
-    let server = ServerConfig::builder(ServerPolicy::public(), identity)
-        .build()
-        .unwrap();
+    let Loopback { client, server } = unverified_loopback();
     (
         Connection::client(&client).unwrap(),
         Connection::server(&server),
@@ -190,14 +178,14 @@ async fn tls_goes_on() {
     let (near, far) = tokio::io::duplex(1024);
     let ((near, calls), (far, _)) = (Cut::new(near), Cut::new(far));
     let (client, server) = tls();
-    let (near, far) = straumr_test_support::join_woken!(
+    let (near, far) = straumr_test_wait::join_woken!(
         TlsStream::new_async(near, client),
         TlsStream::new_async(far, server)
     );
     let (mut near, mut far) = (near.unwrap(), far.unwrap());
     let mut heard = [0; 5000];
     for _ in 0..2 {
-        let (sent, read) = straumr_test_support::join_woken!(
+        let (sent, read) = straumr_test_wait::join_woken!(
             async {
                 near.write_all(&[7; 5000]).await?;
                 near.flush().await
@@ -219,7 +207,7 @@ async fn tls_goes_on() {
     goes_on_until_its_time_is_up("write", &calls, writing);
     goes_on_until_its_time_is_up("close", &calls, near.shutdown());
     calls.all.store(false, SeqCst);
-    let (closed, rest) = straumr_test_support::join_woken!(near.shutdown(), async {
+    let (closed, rest) = straumr_test_wait::join_woken!(near.shutdown(), async {
         let mut rest = Vec::new();
         far.read_to_end(&mut rest).await.map(|_| rest)
     });
@@ -252,7 +240,7 @@ async fn websockets_go_on() {
     let (near, far) = tokio::io::duplex(1024);
     let ((near, calls), (far, _)) = (Cut::new(near), Cut::new(far));
     let handshake = ClientHandshake::template();
-    let (near, far) = straumr_test_support::join_woken!(
+    let (near, far) = straumr_test_wait::join_woken!(
         ws::connect_until(
             near,
             straumr_ws::Destination::new("a.test", "/").unwrap(),
@@ -262,8 +250,7 @@ async fn websockets_go_on() {
         ws::accept_until(far, straumr_ws::ServerOpening::new(), &policy, &within)
     );
     let (mut near, mut far) = (near.unwrap().0, far.unwrap().0);
-    let (sent, heard) =
-        straumr_test_support::join_woken!(near.send(Message::text("one")), far.recv());
+    let (sent, heard) = straumr_test_wait::join_woken!(near.send(Message::text("one")), far.recv());
     sent.unwrap();
     assert_eq!(heard.unwrap().unwrap(), Message::text("one"));
 
@@ -272,7 +259,7 @@ async fn websockets_go_on() {
     goes_on_until_its_time_is_up("send", &calls, near.send(Message::text("two")));
     goes_on_until_its_time_is_up("finish", &calls, near.finish());
     calls.all.store(false, SeqCst);
-    let (closed, heard) = straumr_test_support::join_woken!(near.finish(), async {
+    let (closed, heard) = straumr_test_wait::join_woken!(near.finish(), async {
         let heard = far.recv().await.unwrap().unwrap();
         far.finish().await.unwrap();
         heard
@@ -481,7 +468,7 @@ async fn http_goes_on() {
             clock.advance(SECOND);
         };
         let (answer, ()) =
-            straumr_test_support::join_woken!(client.send_within(request, &within), others);
+            straumr_test_wait::join_woken!(client.send_within(request, &within), others);
         assert_eq!(answer.err().unwrap().kind(), ErrorKind::TotalTimeout);
     }
 
@@ -575,7 +562,7 @@ impl straumr_dial::Connector for Layered {
             let mut far: Box<dyn Both> = Box::new(far);
             for _ in 0..self.layers {
                 let (client, server) = tls();
-                let (inner, outer) = straumr_test_support::join_woken!(
+                let (inner, outer) = straumr_test_wait::join_woken!(
                     TlsStream::new_futures(near, client),
                     TlsStream::new_async(far, server)
                 );
@@ -678,8 +665,7 @@ async fn a_stray_response_behind_a_read_that_was_put_off_answers_nothing() {
                     }
                     hold.store(false, SeqCst);
                 };
-                let (second, ()) =
-                    straumr_test_support::join_woken!(client.send(request()), release);
+                let (second, ()) = straumr_test_wait::join_woken!(client.send(request()), release);
                 // It fails with the connection that it waited for.
                 let refused = match second {
                     Ok(response) => panic!("{layers} {bare}: {:?}", response.text().await),

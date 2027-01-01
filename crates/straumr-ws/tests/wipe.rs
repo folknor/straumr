@@ -12,7 +12,7 @@
 use straumr_test_ws::frames as common;
 
 use common::client_frame;
-use straumr_test_support::freed::{Freed, search};
+use straumr_test_base::freed::{Freed, search};
 use straumr_ws::{Connection, Event};
 
 const MARKER: &[u8] = b"SECRET-SESSION-TOKEN-7f3a";
@@ -56,7 +56,7 @@ fn receive(conn: &mut Connection, wire: &[u8]) -> usize {
     got
 }
 
-straumr_test_support::isolated_test!(test_freed_buffers_hold_no_message_bytes, exercise);
+straumr_test_wait::isolated_test!(test_freed_buffers_hold_no_message_bytes, exercise);
 
 fn exercise() {
     // Everything the test itself holds is built before the scan starts and

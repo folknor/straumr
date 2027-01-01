@@ -535,7 +535,7 @@ fn whoever_reads_a_body_hears_of_an_abort() {
     let serving = thread::spawn(move || server.serve().unwrap());
     let client = hold(addr, &begun);
     stop.abort();
-    straumr_test_support::joined("server", patience(), serving);
+    straumr_test_wait::joined("server", patience(), serving);
     assert_eq!(payload(&lost(&told)), forced);
     drop(client);
 
@@ -960,7 +960,7 @@ fn whoever_reads_a_body_hears_that_its_reply_was_given_up() {
         let cause = client.wait(both).reset.unwrap();
         assert!(matches!(cause, ResetCause::Peer(ErrorCode::CANCEL)));
         let reader = told.recv_timeout(patience()).unwrap();
-        let error = straumr_test_support::joined("body reader", patience(), reader);
+        let error = straumr_test_wait::joined("body reader", patience(), reader);
         let BodyError::Receive(straumr_server::ReceiveError::Io(error)) = error else {
             panic!("{error:?}")
         };

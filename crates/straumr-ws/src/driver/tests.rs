@@ -1615,7 +1615,7 @@ fn close_timeout_is_reported_once_for_each_stuck_operation() {
     for stuck in ["write", "flush", "shutdown"] {
         let mut d = Session::new(Connection::server(), CLOSE);
         let t = &mut Attempts::polled();
-        let ((), events) = straumr_test_support::observed(|| {
+        let ((), events) = straumr_test_events::observed(|| {
             assert!(matches!(
                 receive(&mut d, NOW, t),
                 Err(Request::Output(OutputOp::Write, _))
@@ -1671,7 +1671,7 @@ fn close_timeout_distinguishes_shutdown_from_waiting_for_eof() {
             let (mut d, _) = waiting_client();
             let mut turn = Attempts::<B>::new(!B, Call::Ordinary);
             let finish = Session::finish;
-            let ((), events) = straumr_test_support::observed(|| {
+            let ((), events) = straumr_test_events::observed(|| {
                 assert!(matches!(
                     finish(&mut d, LATE, &mut turn),
                     Err(Request::Shutdown(..))

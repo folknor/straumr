@@ -38,7 +38,8 @@ mod tests {
     use std::time::Duration;
     use straumr_base::time::Cutoff;
     use straumr_host::SystemClock;
-    use straumr_test_support::{HandClock, eventually, patience, watched};
+    use straumr_test_support::HandClock;
+    use straumr_test_wait::{eventually, patience, watched};
 
     /// Real time neither ends a wait nor holds one up: the clock is moved a while after the
     /// wait has begun, and its timers with it.

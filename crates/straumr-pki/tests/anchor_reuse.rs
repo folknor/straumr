@@ -13,7 +13,8 @@ use straumr_pki::issue::{Issuer, Profile};
 use straumr_pki::signature_registry::{AlgorithmId, SignaturePolicy};
 use straumr_pki::x509::{CertSigner, Certificate, DeclaredRole, DistinguishedName, Time, Validity};
 use straumr_pki::{Admission, CertificatePolicy, CertificateReason, RootCertStore};
-use straumr_test_support::{Counting, FIXTURE, Measured, UnixValidity, measure};
+use straumr_test_base::{Counting, Measured, measure};
+use straumr_test_support::FIXTURE;
 
 #[global_allocator]
 static GLOBAL: Counting = Counting;
@@ -36,7 +37,7 @@ fn root(key: &MlDsaPrivateKey) -> Certificate {
 
 /// Whether the path is good, and what the check allocated. What it returned is gone again.
 fn check(policy: &CertificatePolicy, leaf: &[u8]) -> (bool, Measured) {
-    let (chain, now) = ([leaf.to_vec()], Time::from_unix(UnixValidity::CHECK_AT));
+    let (chain, now) = ([leaf.to_vec()], Time::from_unix(FIXTURE.at()));
     measure(|| match policy.verify_server_path(&chain, &now) {
         Ok(_) => true,
         Err(refusal) => {

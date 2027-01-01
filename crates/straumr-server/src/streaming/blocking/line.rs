@@ -168,7 +168,7 @@ impl h2::Stay for Ashore<'_> {
 #[test]
 fn interrupted_operations_ask_for_time_without_socket_readiness() {
     use super::h2::{Link as _, Stay as _};
-    let pair = straumr_test_support::Connection::tcp();
+    let pair = straumr_test_base::Connection::tcp();
     let cell = ParkCell::default();
     let link = super::tests::link(pair.near, &super::Config::default());
     let mut line = Line::new(Direct { link, cell: &cell });

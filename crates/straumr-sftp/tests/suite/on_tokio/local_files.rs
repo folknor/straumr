@@ -4,7 +4,7 @@ use crate::common::{Scratch, sftp_server};
 use std::fs;
 use straumr_sftp::tokio::local_file_at_rest;
 use straumr_sftp::{DownloadCheckpoint, DownloadOptions, UploadCheckpoint};
-use straumr_test_support::{WhenWoken, patience, when_woken, woken_within};
+use straumr_test_wait::{WhenWoken, patience, when_woken, woken_within};
 
 #[test]
 fn named_transfer_preflight_precedes_io() {
@@ -284,7 +284,7 @@ fn named_transfers_refuse_a_fifo_without_a_peer() {
     let dir = Scratch::new();
     let path = dir.path("fifo");
     fs::write(dir.path("remote"), "content").unwrap();
-    let made = straumr_test_support::HostTool::Mkfifo
+    let made = straumr_test_base::HostTool::Mkfifo
         .command()
         .arg(&path)
         .status()

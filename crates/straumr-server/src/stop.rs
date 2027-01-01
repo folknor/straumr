@@ -311,7 +311,8 @@ mod tests {
         thread,
     };
     use straumr_test_host::AskedClock;
-    use straumr_test_support::{HandClock, patience, watched};
+    use straumr_test_support::HandClock;
+    use straumr_test_wait::{patience, watched};
 
     #[test]
     fn only_the_first_end_is_published() {

@@ -876,7 +876,7 @@ mod tests {
             assert_eq!(state.failure().io().unwrap().operation, PipeOp::ReadStderr);
             heard.borrow_mut().push(event);
         };
-        straumr_test_support::observe(observer, || {
+        straumr_test_events::observe(observer, || {
             assert_eq!(
                 record(&state, &[], Err(io::ErrorKind::InvalidData.into())),
                 CollectionStep::Stop
@@ -901,8 +901,8 @@ mod tests {
     fn a_process_failure_is_not_handed_out_before_its_observer_returns() {
         use std::sync::{Arc, mpsc};
         for op in [PipeOp::ReadStderr, PipeOp::Wait] {
-            let patience = straumr_test_support::patience();
-            straumr_test_support::watched(patience, move || {
+            let patience = straumr_test_wait::patience();
+            straumr_test_wait::watched(patience, move || {
                 let state = Arc::new(KnownLock::new(ProcessRecord::default()));
                 let session = state.lock().session;
                 let (called, call) = mpsc::channel();
@@ -913,7 +913,7 @@ mod tests {
                         called.send(()).unwrap();
                         wait.recv().unwrap();
                     };
-                    straumr_test_support::observe(observer, || {
+                    straumr_test_events::observe(observer, || {
                         if op == PipeOp::Wait {
                             let error = io::Error::from(io::ErrorKind::PermissionDenied);
                             drop(observe(&shared, || Some(End::Failed(error.into()))));
@@ -941,7 +941,7 @@ mod tests {
                 go.send(()).unwrap();
                 assert_eq!(told.recv(), Ok(Some(op)));
                 for thread in [worker, caller] {
-                    straumr_test_support::joined("failure report", patience, thread);
+                    straumr_test_wait::joined("failure report", patience, thread);
                 }
             });
         }
@@ -960,7 +960,7 @@ mod tests {
             let state = Arc::new(KnownLock::new(ProcessRecord::default()));
             let unlocked = Arc::new(AtomicBool::new(false));
             let (asked, found) = (Arc::clone(&state), Arc::clone(&unlocked));
-            let (waker, counts) = straumr_test_support::hostile::waker_that(move || {
+            let (waker, counts) = straumr_test_wait::hostile::waker_that(move || {
                 found.store(asked.try_lock().is_some(), Ordering::Relaxed);
             });
             state.lock().waker = Some(waker.into());
@@ -975,7 +975,7 @@ mod tests {
         assert_eq!(seen(), RELEASED);
 
         let (state, seen) = waited_for();
-        let panic = straumr_test_support::observe(
+        let panic = straumr_test_events::observe(
             |_| panic_any("wait observer"),
             || {
                 let wait = || {
@@ -997,7 +997,7 @@ mod tests {
         assert_eq!(seen(), RELEASED);
 
         let (state, seen) = waited_for();
-        let panic = straumr_test_support::observe(
+        let panic = straumr_test_events::observe(
             |_| panic_any("the observer"),
             || {
                 let read = || record(&state, &[], Err(io::ErrorKind::InvalidData.into()));
@@ -1021,7 +1021,7 @@ mod tests {
     fn a_process_that_somebody_else_has_reaped_is_left_alone() {
         let gone = || Some(End::Lost(io::Error::from(rustix::io::Errno::CHILD).into()));
         let state = KnownLock::new(ProcessRecord::default());
-        let ((), told) = straumr_test_support::observed(|| {
+        let ((), told) = straumr_test_events::observed(|| {
             assert!(observe(&state, gone).has_ended());
             retire(&state);
             assert!(observe(&state, || unreachable!()).has_ended());

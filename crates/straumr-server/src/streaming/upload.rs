@@ -677,7 +677,7 @@ mod tests {
             &crate::clock::system(),
         );
         let driver = Arc::new(Count::default());
-        let (hostile, seen) = straumr_test_support::hostile::waker();
+        let (hostile, seen) = straumr_test_wait::hostile::waker();
         for (who, waker) in [
             (Waiting::Reader, hostile),
             (Waiting::Driver, Waker::from(Arc::clone(&driver))),

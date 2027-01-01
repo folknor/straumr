@@ -543,7 +543,7 @@ impl TrafficSecret {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use straumr_test_support::from_hex;
+    use straumr_test_base::from_hex;
 
     #[test]
     fn finished_rejects_wrong_contents_and_length() {

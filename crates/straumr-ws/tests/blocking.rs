@@ -68,7 +68,7 @@ fn test_blocking_echo_round_trip_and_close() {
         Message::Close(Some(OwnedCloseFrame::new(CloseCode::NORMAL, "").unwrap()))
     );
     assert!(matches!(ws.read(), Err(Error::Closed)));
-    let seen = straumr_test_support::joined("the server", straumr_test_support::patience(), server);
+    let seen = straumr_test_wait::joined("the server", straumr_test_wait::patience(), server);
     assert!(seen.contains(&Message::Ping(ControlPayload::new(b"p").unwrap())));
     assert!(seen.contains(&Message::Close(Some(
         OwnedCloseFrame::new(CloseCode::NORMAL, "done").unwrap()
@@ -97,7 +97,7 @@ fn test_blocking_foreign_origin_refused_403() {
         "{e}"
     );
     assert!(matches!(
-        straumr_test_support::joined("the server", straumr_test_support::patience(), server),
+        straumr_test_wait::joined("the server", straumr_test_wait::patience(), server),
         Err(Error::Request(RequestRefusal::Policy(
             straumr_ws::PolicyRefusal::Origin
         )))
@@ -131,7 +131,7 @@ fn test_blocking_policy_selects_protocol() {
     .unwrap();
     assert_eq!(protocol.as_deref(), Some("rpc.v2"));
     assert_eq!(
-        straumr_test_support::joined("the server", straumr_test_support::patience(), server),
+        straumr_test_wait::joined("the server", straumr_test_wait::patience(), server),
         "/rpc?x=1"
     );
 }
@@ -163,7 +163,7 @@ fn test_blocking_idle_timeout_through_read_timeout() {
     let mut ws =
         blocking::connect(stream, straumr_ws::Destination::new(&addr, "/").unwrap()).unwrap();
     // Say nothing; the server gives up and sends 1001.
-    let got = straumr_test_support::joined("the server", straumr_test_support::patience(), server);
+    let got = straumr_test_wait::joined("the server", straumr_test_wait::patience(), server);
     assert!(
         matches!(got, Err(Error::Protocol(WsError::IdleTimeout))),
         "{got:?}"
@@ -203,7 +203,7 @@ fn quiet_read_releases_idle_buffers() {
     let (listener, address) = listener();
     let _peer = TcpStream::connect(address).unwrap();
     let mut socket =
-        straumr_test_host::Peer::accept_within(&listener, straumr_test_support::patience());
+        straumr_test_host::Peer::accept_within(&listener, straumr_test_wait::patience());
     socket.set_read_timeout(straumr_base::time::Timeout::After(Duration::from_millis(
         10,
     )));

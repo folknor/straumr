@@ -31,7 +31,8 @@ use straumr_server::{
     web::{self, App, BodyFilter, Config, ContextInfo, Reply, Request, multipart::Limits, runtime},
 };
 use straumr_test_host::{AskedClock, Peer};
-use straumr_test_support::{HandClock, eventually, patience};
+use straumr_test_support::HandClock;
+use straumr_test_wait::{eventually, patience};
 
 use crate::support;
 
@@ -606,7 +607,7 @@ fn a_producer_does_not_hide_that_the_client_left() {
             ));
             stop.shutdown();
             assert_eq!(
-                straumr_test_support::joined("server", patience(), serving).survivors(),
+                straumr_test_wait::joined("server", patience(), serving).survivors(),
                 0
             );
             assert!(without_the_end(events).is_empty());
@@ -745,7 +746,7 @@ fn a_late_panic_of_a_worker_still_reaches_the_channel() {
             );
             done.await.map(drop)
         });
-        straumr_test_support::eventually_async("the handler", async || running.try_recv().is_ok())
+        straumr_test_wait::eventually_async("the handler", async || running.try_recv().is_ok())
             .await;
         serving.abort();
         assert!(serving.await.unwrap_err().is_cancelled());
@@ -814,7 +815,7 @@ fn a_panic_of_an_upgrade_is_reported_wherever_its_stream_is() {
         drop(stream);
         stop.shutdown();
         assert_eq!(
-            straumr_test_support::joined("server", patience(), serving).survivors(),
+            straumr_test_wait::joined("server", patience(), serving).survivors(),
             0
         );
         assert!(without_the_end(events).is_empty(), "reported twice");
@@ -888,7 +889,7 @@ fn a_fatal_accept_error_is_told_before_the_drain_ends() {
         );
         assert!(!serving.is_finished());
         finish.send(()).unwrap();
-        let ended = straumr_test_support::joined("server", patience(), serving).unwrap_err();
+        let ended = straumr_test_wait::joined("server", patience(), serving).unwrap_err();
         assert_eq!(ended.kind(), ErrorKind::InvalidInput);
     }
 }
@@ -954,7 +955,7 @@ fn a_broken_listener_leaves_the_others_serving() {
                 "{event:?}"
             );
         }
-        let ended = straumr_test_support::joined("server", patience(), serving).unwrap_err();
+        let ended = straumr_test_wait::joined("server", patience(), serving).unwrap_err();
         let failure = straumr_server::blocking::ServeFailure::of(&ended).unwrap();
         assert_eq!(failure.error.kind(), ended.kind());
         assert_eq!(failure.drain.reason(), straumr_server::DrainReason::Clean);
@@ -1019,7 +1020,7 @@ fn what_ends_an_upload_names_its_phase() {
             let ended =
                 web::serve_connection(stream, &app, config, info, EventSink::new(tx).into());
             let ended = ended.err().unwrap();
-            straumr_test_support::joined("ends", patience(), ends);
+            straumr_test_wait::joined("ends", patience(), ends);
             (ended.phase, ended.cause)
         } else {
             let server = web::blocking::Server::new(app)
@@ -1032,7 +1033,7 @@ fn what_ends_an_upload_names_its_phase() {
             // real-time: nothing tells when it has.
             thread::sleep(SHORT);
             stop.abort();
-            straumr_test_support::joined("server", patience(), serving);
+            straumr_test_wait::joined("server", patience(), serving);
             let (failed, end) = split(events.iter());
             assert_eq!(end, [End::Forced, End::Drained]);
             let failed = failures(failed);
@@ -1298,7 +1299,7 @@ fn a_listener_that_panics_takes_no_parked_session_along() {
     // the connection is there, which is as good.
     let _another = std::net::TcpStream::connect_timeout(&address, patience());
     assert!(
-        straumr_test_support::end_of(serving, straumr_test_support::patience())
+        straumr_test_wait::end_of(serving, straumr_test_wait::patience())
             .unwrap()
             .is_err()
     );

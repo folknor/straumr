@@ -1,5 +1,4 @@
 //! Instrumentation and input formats shared with the fixture author.
-extern crate straumr_test_support_unobserved as straumr_test_support;
 
 pub mod alloc;
 pub mod clock;

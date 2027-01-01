@@ -10,7 +10,7 @@ use straumr_sftp::proto::kinds::REMOVE;
 use straumr_sftp::{
     AttrPatch, Error, OpenOptions, SessionOptions, StatusCode, UploadCheckpoint, UploadOptions,
 };
-use straumr_test_support::eventually;
+use straumr_test_wait::eventually;
 
 #[test]
 fn the_blocking_driver_tells_the_same() {
@@ -169,7 +169,7 @@ fn a_blocking_session_is_not_usable_behind_a_known_end() {
                 &common::version(&[]),
             )?;
             self.1
-                .recv_timeout(straumr_test_support::patience())
+                .recv_timeout(straumr_test_wait::patience())
                 .map_err(io::Error::other)?;
             Ok(buf.len())
         }
@@ -252,9 +252,7 @@ fn a_blocking_session_sends_nothing_behind_a_known_end() {
         fn sleep_until(&self, _: std::time::Instant) -> straumr_sftp::Sleep {
             if let Some((waits, ended)) = self.gate.lock().unwrap().take() {
                 waits.send(()).unwrap();
-                ended
-                    .recv_timeout(straumr_test_support::patience())
-                    .unwrap();
+                ended.recv_timeout(straumr_test_wait::patience()).unwrap();
             }
             Box::pin(std::future::pending())
         }
@@ -302,7 +300,7 @@ fn a_blocking_session_sends_nothing_behind_a_known_end() {
     assert!(matches!(*source, Error::Closed(_)), "{source}");
     assert!(!sftp.is_usable());
     finished
-        .recv_timeout(straumr_test_support::patience())
+        .recv_timeout(straumr_test_wait::patience())
         .unwrap();
     // The opening message, the open and the first part.
     assert_eq!(writes.load(Ordering::SeqCst), 3);

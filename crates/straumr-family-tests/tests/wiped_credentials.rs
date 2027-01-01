@@ -4,8 +4,8 @@
 //!
 //! The child sees every block freed in its process.
 use straumr_http::{BlockingClient, Config, ConnectStage, Request, http::HeaderValue};
+use straumr_test_base::freed::{Freed, search};
 use straumr_test_host::ClosedPort;
-use straumr_test_support::freed::{Freed, search};
 
 #[global_allocator]
 static ALLOCATOR: Freed = Freed;
@@ -23,18 +23,18 @@ fn value(request: &Request) -> &HeaderValue {
     value
 }
 
-straumr_test_support::isolated_test!(a_login_that_was_not_sent_is_never_freed_unwiped, exercise);
+straumr_test_wait::isolated_test!(a_login_that_was_not_sent_is_never_freed_unwiped, exercise);
 
 fn exercise() {
     let marker = || vec![TOKEN.as_bytes().to_vec()];
     assert!(
-        straumr_test_support::panic_text(|| {
+        straumr_test_wait::panic_text(|| {
             let _ = search(vec![], || ());
         })
         .contains("no markers")
     );
     assert!(
-        straumr_test_support::panic_text(|| {
+        straumr_test_wait::panic_text(|| {
             let _ = search(marker(), || {
                 let _ = search(marker(), || ());
             });
@@ -42,7 +42,7 @@ fn exercise() {
         .contains("overlapping")
     );
     assert_eq!(
-        straumr_test_support::panic_text(|| {
+        straumr_test_wait::panic_text(|| {
             let _ = search(marker(), || panic!("worker"));
         }),
         "worker"

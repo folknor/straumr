@@ -275,7 +275,7 @@ fn test_async_a_waker_that_panics_does_not_keep_the_other_half_asleep() {
     let stream = Eager::default();
     stream.set(|s| s.stuck_write = true);
     let (mut recv, mut send) = Brittle::new(false).split(&stream, Connection::server());
-    let (reader, stale) = straumr_test_support::hostile::waker();
+    let (reader, stale) = straumr_test_wait::hostile::waker();
     let waits = Arc::new(Count(AtomicUsize::new(0)));
     let writer = Waker::from(Arc::clone(&waits));
     let mut rx = Context::from_waker(&reader);
@@ -306,7 +306,7 @@ fn test_async_a_sleep_that_panics_as_it_goes_wakes_the_other_half() {
     assert!(pin!(recv.recv()).poll(&mut cx).is_pending());
     // Not through `set`, which would wake.
     stream.0.lock().unwrap().input = client_frame(0x1, true, b"hello");
-    let (waker, seen) = straumr_test_support::hostile::waker();
+    let (waker, seen) = straumr_test_wait::hostile::waker();
     assert!(
         pin!(send.send("x"))
             .poll(&mut Context::from_waker(&waker))

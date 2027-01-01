@@ -86,7 +86,7 @@ unsafe impl GlobalAlloc for Freed {
 /// What `work` borrows can have the markers in it, as it is freed only later.
 pub fn search(markers: Vec<Vec<u8>>, work: impl FnOnce()) -> Option<usize> {
     assert!(
-        crate::child::entered(),
+        straumr_test_wait::child::entered(),
         "a freed-memory search needs an isolated child"
     );
     assert!(!markers.is_empty(), "no markers to search for");

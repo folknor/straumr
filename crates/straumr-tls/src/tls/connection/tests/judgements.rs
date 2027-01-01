@@ -16,7 +16,7 @@ use crate::x509::CertSigner;
 use alloc::{sync::Arc, vec, vec::Vec};
 use straumr_pki::model::{CrlRejection, PkiCrl};
 use straumr_pki::telemetry::Event;
-use straumr_test_support::{observed, observed_as};
+use straumr_test_events::{observed, observed_as};
 
 const V12: ProtocolVersion = ProtocolVersion::TLSv1_2;
 const V13: ProtocolVersion = ProtocolVersion::TLSv1_3;

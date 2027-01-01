@@ -491,7 +491,7 @@ mod tests {
         },
         task::Wake,
     };
-    use straumr_test_support::{eventually, patience, watched};
+    use straumr_test_wait::{eventually, patience, watched};
 
     #[test]
     fn lost_sender_and_panicking_settler_finish_the_wait() {
@@ -715,7 +715,7 @@ mod tests {
     fn a_waker_that_panics_keeps_nobody_from_the_value() {
         let (sender, later) = shared::<u8>();
         let mut broken = Box::pin(later.wait());
-        let (waker, seen) = straumr_test_support::hostile::waker();
+        let (waker, seen) = straumr_test_wait::hostile::waker();
         let poll = broken.as_mut().poll(&mut Context::from_waker(&waker));
         assert!(poll.is_pending());
         let (tell, told) = mpsc::channel();
@@ -763,7 +763,7 @@ mod tests {
             let panic: Result<io::Result<()>, _> = caught;
             assert_eq!(panic.unwrap_err().downcast_ref(), Some(&"the work"));
             for late in [false, true] {
-                let (bomb, dropped) = straumr_test_support::hostile::Payload::counted();
+                let (bomb, dropped) = straumr_test_wait::hostile::Payload::counted();
                 let (release, hold) = mpsc::channel::<()>();
                 block_on(async {
                     let place = places.take().await.unwrap();

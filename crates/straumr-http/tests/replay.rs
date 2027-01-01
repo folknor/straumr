@@ -16,7 +16,8 @@ use straumr_dial::*;
 use straumr_http::ErrorKind;
 use straumr_http::*;
 use straumr_test_host::{Peer, read_head};
-use straumr_test_support::{HandClock, patience, watched};
+use straumr_test_support::HandClock;
+use straumr_test_wait::{patience, watched};
 
 /// Of one read and one write of a server here, and of a whole call.
 const OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
@@ -104,7 +105,7 @@ impl Origin {
                 .collect();
             drop(listener);
             for peer in peers {
-                straumr_test_support::joined("the peer", patience(), peer);
+                straumr_test_wait::joined("the peer", patience(), peer);
             }
         });
         Self {
@@ -133,7 +134,7 @@ impl Origin {
     /// Every script ran to its end, and there was a connection for each.
     fn done(self, client: BlockingClient, dials: usize) {
         drop(client);
-        straumr_test_support::joined("the peers", patience(), self.peers);
+        straumr_test_wait::joined("the peers", patience(), self.peers);
         assert_eq!(self.dials.load(SeqCst), dials);
     }
 }
@@ -629,7 +630,7 @@ fn a_probed_empty_reader_is_not_retried_on_a_stale_connection() {
         .build()
         .unwrap();
     let error = client.send(request).err().unwrap();
-    straumr_test_support::joined("the peer", patience(), peer);
+    straumr_test_wait::joined("the peer", patience(), peer);
     assert!(matches!(
         error.kind(),
         ErrorKind::Truncated | ErrorKind::Transport

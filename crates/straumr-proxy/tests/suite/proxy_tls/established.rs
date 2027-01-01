@@ -29,8 +29,10 @@ use straumr_proxy::{
         tls::{ClientAuth, ClientPolicy, Connection, ProtocolVersion, ServerConfig},
     },
 };
+use straumr_test_events::{observe, observed};
 use straumr_test_host::Peer;
-use straumr_test_support::{HandClock, observe, observed, patience};
+use straumr_test_support::HandClock;
+use straumr_test_wait::patience;
 use straumr_tls::tls::Negotiated;
 use support::*;
 

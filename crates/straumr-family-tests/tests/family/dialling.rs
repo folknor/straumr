@@ -19,7 +19,7 @@ use straumr_proxy::{HttpConnector, Proxy, ProxyConnector, Resolver, Route};
 use straumr_ws as ws;
 
 use super::routes::{Served, Way, serve, socks};
-use straumr_test_support::patience;
+use straumr_test_wait::patience;
 
 /// Longer than any other time there is here.
 const DELAY: Duration = Duration::from_secs(3 * 3600);
@@ -242,8 +242,8 @@ fn every_connector_asks_the_clients_resolver_and_keeps_its_delay() {
 #[test]
 fn lookups_and_roots_wait_for_no_pool_of_the_runtime() {
     // The system has to answer for a name that does not exist, which can take it a while.
-    let limit = straumr_test_support::patience() * 6;
-    straumr_test_support::watched(limit, || {
+    let limit = straumr_test_wait::patience() * 6;
+    straumr_test_wait::watched(limit, || {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .max_blocking_threads(1)
             .enable_all()
@@ -364,5 +364,5 @@ fn every_connector_waits_for_the_clients_pool() {
         );
     }
     drop(release);
-    straumr_test_support::joined("holder", patience(), holder);
+    straumr_test_wait::joined("holder", patience(), holder);
 }

@@ -1,7 +1,7 @@
 # TLS test inputs
 
-The vectors of the cryptography, and the RSA keys that its tests use as well, are in
-crates/straumr-crypto/testdata.
+The cryptographic vectors are in crates/straumr-crypto/testdata. Shared RSA keys
+and ed25519_refusal_root.pem are in crates/straumr-test-base/testdata.
 
 SHA256SUMS records every file here except itself. Review changes against the
 sources before refreshing it from this directory with GNU coreutils.

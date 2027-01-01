@@ -12,9 +12,9 @@ use straumr_proxy::{
     DialStep, DialTarget, HttpConnector, Proxy, ProxyConnector, Resolver, Route,
     RouteError as Error, Target,
 };
+use straumr_test_base::limits::without_descriptors;
 use straumr_test_host::Peer;
-use straumr_test_support::limits::without_descriptors;
-use straumr_test_support::patience;
+use straumr_test_wait::patience;
 use straumr_ws::{ClientHandshake, DialError, Dialer};
 
 /// Nobody is asked, so it does not matter that nobody listens there.
@@ -42,7 +42,7 @@ fn start_the_reactor() {
         .unwrap()
         .send(request);
     assert_eq!(response.unwrap().status, 204);
-    straumr_test_support::joined("served", patience(), served);
+    straumr_test_wait::joined("served", patience(), served);
 }
 
 fn is_local(error: &Error) -> bool {
@@ -56,7 +56,7 @@ fn is_local(error: &Error) -> bool {
     )
 }
 
-straumr_test_support::isolated_test!(a_host_without_descriptors_blames_itself, exercise);
+straumr_test_wait::isolated_test!(a_host_without_descriptors_blames_itself, exercise);
 
 fn exercise() {
     use rustix::process::{Resource, getrlimit};

@@ -8,7 +8,7 @@ use straumr_base::time::Timeout;
 use straumr_test_support::HandClock;
 #[test]
 fn file_size_is_checked_before_latin1_decoding() {
-    let scratch = straumr_test_support::Scratch::new("pac-latin1");
+    let scratch = straumr_test_base::Scratch::new("pac-latin1");
     let path = scratch.path().join("proxy.pac");
     let source = Source::Location(url::Url::from_file_path(&path).unwrap().as_str().into());
     let timeout = SCRIPT_TIME;
@@ -60,10 +60,10 @@ fn file_size_is_checked_before_latin1_decoding() {
 #[cfg(unix)]
 #[test]
 fn a_file_that_cannot_be_read_in_time_is_left_behind() {
-    let scratch = straumr_test_support::Scratch::new("pac-pipe");
+    let scratch = straumr_test_base::Scratch::new("pac-pipe");
     let path = scratch.path().join("proxy.pac");
     assert!(
-        straumr_test_support::HostTool::Mkfifo
+        straumr_test_base::HostTool::Mkfifo
             .command()
             .arg(&path)
             .status()

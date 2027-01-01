@@ -35,7 +35,7 @@ mod tests {
         let Some(isa) = crate::cpu::granted("gf_mul vs software", Isa::get()) else {
             return;
         };
-        let mut s = straumr_test_support::random::Stream::seeded(0x1234_5678_9abc_def0);
+        let mut s = straumr_test_base::random::Stream::seeded(0x1234_5678_9abc_def0);
         let mut next = || s.word();
         // Edge cases plus randomized coverage.
         let edges: [u128; 4] = [0, 1, u128::MAX, 1u128 << 127];

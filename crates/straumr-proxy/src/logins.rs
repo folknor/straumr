@@ -837,10 +837,10 @@ mod tests {
         let proxy = Proxy::parse("http://u:p@p:1").unwrap();
         let mut permit = block_on(logins.ask(&proxy)).unwrap().unwrap();
         send_byte(&mut permit);
-        let mut next = straumr_test_support::when_woken(logins.ask(&proxy));
+        let mut next = straumr_test_wait::when_woken(logins.ask(&proxy));
         assert!(block_on(poll_once(&mut next)).is_none());
         fail.store(true, SeqCst);
-        let (_, events) = straumr_test_support::observed(|| drop(permit));
+        let (_, events) = straumr_test_events::observed(|| drop(permit));
         use crate::telemetry::Event;
         assert!(
             events

@@ -1,0 +1,21 @@
+[package]
+name = "straumr-test-wire"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+codings = ["dep:crc32fast", "dep:twox-hash", "dep:mbrotli"]
+
+[dependencies]
+crc32fast = { workspace = true, optional = true }
+twox-hash = { workspace = true, optional = true }
+mbrotli = { workspace = true, optional = true }
+
+[dev-dependencies]
+zlib-rs.workspace = true
+
+[lints]
+workspace = true

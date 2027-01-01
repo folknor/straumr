@@ -188,8 +188,8 @@ mod tests {
     use crate::tls::error::TlsLimit;
     use straumr_base::wipe::Zeroizing;
     use straumr_crypto::cipher::AeadAlgorithm;
-    use straumr_test_support::from_hex;
-    use straumr_test_support::from_hex_vec;
+    use straumr_test_base::from_hex;
+    use straumr_test_base::from_hex_vec;
 
     const WRITE_FULL: Error = Error::Limit(TlsLimit::WriteKeyRecords(23_726_566));
     const READ_FULL: Error = Error::Limit(TlsLimit::ReadKeyRecords);

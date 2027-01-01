@@ -373,7 +373,7 @@ mod tests {
         thread,
         time::Duration,
     };
-    use straumr_test_support::Scratch;
+    use straumr_test_base::Scratch;
 
     fn prepare(path: &Path) -> io::Result<()> {
         let lock = PathLock::take(path, PATH_LOCK_PATIENCE)?;
@@ -420,7 +420,7 @@ mod tests {
 
     #[test]
     fn web_contract_socket_errors_preserve_the_cause_and_omit_the_path() {
-        let scratch = straumr_test_support::Scratch::new("socket-errors");
+        let scratch = straumr_test_base::Scratch::new("socket-errors");
         let file = scratch.path().join("private.sock");
         std::fs::write(&file, "data").unwrap();
         let meta = fs::symlink_metadata(&file).unwrap();
@@ -438,7 +438,7 @@ mod tests {
 
     #[test]
     fn bind_checks_parent_permissions_before_touching_the_path() {
-        let scratch = straumr_test_support::Scratch::new("socket-permissions");
+        let scratch = straumr_test_base::Scratch::new("socket-permissions");
         let directory = scratch.path().join("group-writable");
         std::fs::create_dir(&directory).unwrap();
         std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o770)).unwrap();
@@ -451,7 +451,7 @@ mod tests {
 
     #[test]
     fn a_stale_socket_is_removed() {
-        let scratch = straumr_test_support::Scratch::new("stale");
+        let scratch = straumr_test_base::Scratch::new("stale");
         let dir = scratch.path();
         let path = dir.join("s.sock");
         // std listeners leave their socket file behind.
@@ -501,14 +501,14 @@ mod tests {
 
     #[test]
     fn a_missing_path_is_fine() {
-        let scratch = straumr_test_support::Scratch::new("missing");
+        let scratch = straumr_test_base::Scratch::new("missing");
         let dir = scratch.path();
         prepare(&dir.join("none.sock")).unwrap();
     }
 
     #[test]
     fn a_live_listener_keeps_its_path() {
-        let scratch = straumr_test_support::Scratch::new("live");
+        let scratch = straumr_test_base::Scratch::new("live");
         let dir = scratch.path();
         let path = dir.join("live.sock");
         let live = UnixListener::bind(&path).unwrap();
@@ -542,7 +542,7 @@ mod tests {
 
     #[test]
     fn other_files_are_left_alone() {
-        let scratch = straumr_test_support::Scratch::new("other");
+        let scratch = straumr_test_base::Scratch::new("other");
         let dir = scratch.path();
         let file = dir.join("file.sock");
         std::fs::write(&file, "data").unwrap();
@@ -578,7 +578,7 @@ mod tests {
             super::CONTENDED.set(Some(tx));
             drop(file);
         });
-        rx.recv_timeout(straumr_test_support::patience()).unwrap();
+        rx.recv_timeout(straumr_test_wait::patience()).unwrap();
         assert!(!cleanup.is_finished());
         super::prepare(&path, &restart).unwrap();
         let replacement = UnixListener::bind(&path).unwrap();
@@ -630,7 +630,7 @@ mod tests {
         let path = scratch.path().join("s.sock");
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || tx.send(bind(path).map(drop)).unwrap());
-        rx.recv_timeout(straumr_test_support::patience())
+        rx.recv_timeout(straumr_test_wait::patience())
             .unwrap()
             .unwrap();
         assert!(only_lock(scratch.path()));

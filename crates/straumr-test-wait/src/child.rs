@@ -12,13 +12,11 @@ use std::{
 const PREFIX: &str = "@straumr-child=";
 const CAP: usize = 128 * 1024;
 
-fn marker(test: &str, case: &str) -> String {
-    format!("{PREFIX}{test}={case}")
-}
-
-pub fn case(test: &str) -> Option<String> {
-    let prefix = marker(test, "");
-    std::env::args_os().find_map(|arg| Some(arg.to_str()?.strip_prefix(&prefix)?.to_owned()))
+/// The exact harness filter and its second, case-specific marker.
+#[derive(Clone, Copy)]
+pub struct Case<'a> {
+    test: &'a str,
+    id: &'a str,
 }
 
 static ENTERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -27,49 +25,150 @@ pub fn entered() -> bool {
     ENTERED.load(std::sync::atomic::Ordering::Acquire)
 }
 
-pub fn enter(test: &str, case_id: &str) -> bool {
-    if case(test).as_deref() != Some(case_id) {
-        return false;
-    }
-    assert!(
-        !ENTERED.swap(true, std::sync::atomic::Ordering::AcqRel),
-        "child already entered"
-    );
-    record("start", test, case_id);
-    true
+fn selected(test: &str) -> Option<String> {
+    let prefix = format!("{PREFIX}{test}=");
+    std::env::args_os().find_map(|arg| Some(arg.to_str()?.strip_prefix(&prefix)?.to_owned()))
 }
 
-fn record(phase: &str, test: &str, case: &str) {
+/// A multi-case test dispatches on the id that it actually announced.
+pub fn enter_selected(test: &str) -> Option<Entered> {
+    let id = selected(test)?;
+    Some(Case::new(test, &id).announce())
+}
+
+impl<'a> Case<'a> {
+    pub const fn new(test: &'a str, id: &'a str) -> Self {
+        Self { test, id }
+    }
+
+    fn marker(self) -> String {
+        format!("{PREFIX}{}={}", self.test, self.id)
+    }
+
+    pub fn enter(self) -> Option<Entered> {
+        (selected(self.test).as_deref() == Some(self.id)).then(|| self.announce())
+    }
+
+    fn announce(self) -> Entered {
+        assert!(
+            !ENTERED.swap(true, std::sync::atomic::Ordering::AcqRel),
+            "child already entered"
+        );
+        let marker = self.marker();
+        record("start", &marker);
+        Entered {
+            marker,
+            id: self.id.to_owned(),
+        }
+    }
+
+    pub fn command(self) -> Invocation<'a> {
+        self.select(Command::new(std::env::current_exe().unwrap()))
+    }
+
+    /// Select this test under a wrapper such as Valgrind.
+    pub fn select(self, mut command: Command) -> Invocation<'a> {
+        command
+            .args(["--exact", self.test, "--nocapture", "--test-threads=1"])
+            .arg(self.marker());
+        Invocation {
+            command,
+            case: self,
+        }
+    }
+}
+
+/// Only an explicit completion counts. Death tests never send one.
+#[must_use]
+pub struct Entered {
+    marker: String,
+    id: String,
+}
+
+impl Entered {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn complete(self) {
+        assert!(
+            ENTERED.swap(false, std::sync::atomic::Ordering::AcqRel),
+            "child never entered"
+        );
+        record("done", &self.marker);
+    }
+}
+
+fn record(phase: &str, marker: &str) {
     let mut out = std::io::stdout().lock();
-    writeln!(out, "\n{phase} {}", marker(test, case)).unwrap();
+    writeln!(out, "\n{phase} {marker}").unwrap();
     out.flush().unwrap();
 }
 
-pub fn complete(test: &str, case: &str) {
-    assert_eq!(self::case(test).as_deref(), Some(case));
-    assert!(
-        ENTERED.swap(false, std::sync::atomic::Ordering::AcqRel),
-        "child never entered"
-    );
-    record("done", test, case);
+/// Keep the command and the records its parent expects inseparable.
+#[must_use = "run the selected test or pass it to Captured::test"]
+pub struct Invocation<'a> {
+    command: Command,
+    case: Case<'a>,
 }
 
-pub fn command(test: &str, case: &str) -> Command {
-    let mut cmd = Command::new(std::env::current_exe().unwrap());
-    select(&mut cmd, test, case);
-    cmd
-}
+impl Invocation<'_> {
+    pub fn ignored(&mut self) {
+        self.command.arg("--ignored");
+    }
 
-pub fn select(cmd: &mut Command, test: &str, case: &str) {
-    cmd.args(["--exact", test, "--nocapture", "--test-threads=1"])
-        .arg(marker(test, case));
+    pub fn env(&mut self, name: &str, value: impl AsRef<std::ffi::OsStr>) {
+        self.command.env(name, value);
+    }
+
+    /// Clear both common spellings before supplying the values of this case.
+    pub fn environment<'a>(
+        &mut self,
+        clear: impl IntoIterator<Item = &'a str>,
+        values: &[(&str, &str)],
+    ) {
+        for name in clear {
+            self.command
+                .env_remove(name)
+                .env_remove(name.to_ascii_lowercase());
+        }
+        self.command.envs(values.iter().copied());
+    }
+
+    pub fn run(self) {
+        self.run_steps(&[]);
+    }
+
+    pub fn run_steps(self, steps: &[&dyn Fn()]) {
+        let test = self.case.test;
+        let result = self.supervise(patience(), Ends::Completes, steps);
+        assert!(result.status.success(), "{test}: {result:?}");
+    }
+
+    pub fn observe(self, limit: Duration, ends: Ends) -> Output {
+        self.supervise(limit, ends, &[])
+    }
+
+    fn supervise(mut self, limit: Duration, ends: Ends, steps: &[&dyn Fn()]) -> Output {
+        let test = self.case.test;
+        let (result, seen) =
+            running::supervise(&mut self.command, Some(self.case.marker()), limit, steps)
+                .unwrap_or_else(|error| panic!("{test} ({limit:?}): {error}"));
+        let output = result.into_test_output();
+        assert_eq!(
+            seen,
+            [true, ends == Ends::Completes],
+            "{test}: expected start and end={ends:?}: {output:?}"
+        );
+        output
+    }
 }
 
 // Drain even after the diagnostic buffer fills. Keep the tail, including
 // completion. Start and completion records are tracked independently.
 fn drain(
     mut pipe: impl Read,
-    token: &str,
+    token: Option<&str>,
     signals: Option<(
         &std::sync::mpsc::SyncSender<()>,
         &std::sync::mpsc::SyncSender<()>,
@@ -77,7 +176,7 @@ fn drain(
     max: Option<usize>,
     overflow: &std::sync::atomic::AtomicBool,
 ) -> std::io::Result<(Vec<u8>, [bool; 2])> {
-    let records = [format!("start {token}"), format!("done {token}")];
+    let records = token.map(|token| [format!("start {token}"), format!("done {token}")]);
     let mut seen = [false; 2];
     let mut line = Vec::new();
     let mut tail = Vec::new();
@@ -94,7 +193,7 @@ fn drain(
             overflow.store(true, std::sync::atomic::Ordering::Relaxed);
             return Err(running::too_much());
         }
-        if !token.is_empty() {
+        if let Some(records) = &records {
             for &b in &buf[..n] {
                 if b == b'\n' {
                     for (record, found) in records.iter().zip(&mut seen) {
@@ -127,34 +226,20 @@ fn drain(
 
 /// Keep process-wide state separate even when a harness gains other tests.
 pub fn isolated(test: &str, limit: Duration, work: impl FnOnce()) {
-    if enter(test, "isolated") {
+    let case = Case::new(test, "isolated");
+    if let Some(entered) = case.enter() {
         work();
-        complete(test, "isolated");
+        entered.complete();
     } else {
-        let result = observe(
-            &mut command(test, "isolated"),
-            test,
-            "isolated",
-            limit,
-            Ends::Completes,
-        );
+        let result = case.command().observe(limit, Ends::Completes);
         assert!(result.status.success(), "{test}: {result:?}");
     }
-}
-
-pub fn run(cmd: &mut Command, test: &str, case: &str) {
-    let result = observe(cmd, test, case, patience(), Ends::Completes);
-    assert!(result.status.success(), "{test}: {result:?}");
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Ends {
     Completes,
     Dies,
-}
-
-pub fn observe(cmd: &mut Command, test: &str, case: &str, limit: Duration, ends: Ends) -> Output {
-    supervise(cmd, test, case, limit, Some(ends), &[]).into_test_output()
 }
 
 /// Synchronize one change of a fixture with a child blocked on stdin.
@@ -166,12 +251,6 @@ pub fn step() {
     let mut line = String::new();
     std::io::stdin().read_line(&mut line).unwrap();
     assert_eq!(line, "done\n");
-}
-
-pub fn run_steps(cmd: &mut Command, test: &str, case: &str, steps: &[&dyn Fn()]) {
-    let result =
-        supervise(cmd, test, case, patience(), Some(Ends::Completes), steps).into_test_output();
-    assert!(result.status.success(), "{test}: {result:?}");
 }
 
 // Never format a Command, Output or UTF-8 conversion error here. Even a failed
@@ -244,32 +323,14 @@ pub fn checked(cmd: &mut Command, max: usize) -> Vec<u8> {
     // A truncated tail always exceeds the caller's maximum.
     assert!(max < CAP);
     let program = cmd.get_program().to_string_lossy().into_owned();
-    let output = supervise(cmd, &program, "", patience(), None, &[]);
+    let limit = patience();
+    let (output, _) = running::supervise(cmd, None, limit, &[])
+        .unwrap_or_else(|error| panic!("{program} ({limit:?}): {error}"));
     assert!(
         output.status.success() && output.stdout.len() <= max,
         "{program}: {output:?} (stdout limit {max})"
     );
     output.into_stdout()
-}
-
-fn supervise(
-    cmd: &mut Command,
-    test: &str,
-    case: &str,
-    limit: Duration,
-    protocol: Option<Ends>,
-    steps: &[&dyn Fn()],
-) -> PeerOutput {
-    let token = protocol.map_or_else(String::new, |_| marker(test, case));
-    let (result, seen) = running::supervise(cmd, token, limit, steps)
-        .unwrap_or_else(|error| panic!("{test} ({limit:?}): {error}"));
-    if let Some(ends) = protocol
-        && seen != [true, ends == Ends::Completes]
-    {
-        let output = result.into_test_output();
-        panic!("{test}: expected start and end={ends:?}, saw {seen:?}: {output:?}");
-    }
-    result
 }
 
 #[cfg(test)]
@@ -279,9 +340,8 @@ mod tests {
 
     #[test]
     fn child_protocol() {
-        if let Some(id) = case(NAME) {
-            assert!(enter(NAME, &id));
-            match id.as_str() {
+        if let Some(entered) = enter_selected(NAME) {
+            match entered.id() {
                 "early" => return,
                 "excess" => {
                     std::io::stdout().write_all(&[b'x'; 4096]).unwrap();
@@ -303,54 +363,69 @@ mod tests {
                     std::io::stderr().write_all(&data).unwrap();
                 }
                 "failure" => {
-                    complete(NAME, &id);
+                    entered.complete();
                     println!("private stdout");
                     panic!("private stderr");
                 }
                 _ => unreachable!(),
             }
-            complete(NAME, &id);
+            entered.complete();
             return;
         }
         for (test, id) in [("absent", "missing"), (NAME, "early"), (NAME, "failure")] {
-            assert!(std::panic::catch_unwind(|| run(&mut command(test, id), test, id)).is_err());
+            assert!(std::panic::catch_unwind(|| Case::new(test, id).command().run()).is_err());
         }
         assert!(
-            std::panic::catch_unwind(|| run(&mut command(NAME, "loud"), NAME, "steps")).is_err()
+            std::panic::catch_unwind(|| Invocation {
+                command: Case::new(NAME, "loud").command().command,
+                case: Case::new(NAME, "steps")
+            }
+            .run())
+            .is_err()
         );
         for id in ["failure", "loud"] {
             let failure = std::panic::catch_unwind(|| {
-                checked(command(NAME, id).arg("private argument"), 1024)
+                checked(
+                    Case::new(NAME, id)
+                        .command()
+                        .command
+                        .arg("private argument"),
+                    1024,
+                )
             })
             .unwrap_err();
             let message = failure.downcast_ref::<String>().unwrap();
             assert!(message.contains("stdout") && message.contains("stderr"));
             assert!(!message.contains("private"));
         }
-        assert!(!checked(&mut command(NAME, "early"), 1024).is_empty());
-        let excess = exchange(&mut command(NAME, "excess"), &[], 1024, patience()).unwrap_err();
+        assert!(!checked(&mut Case::new(NAME, "early").command().command, 1024).is_empty());
+        let excess = exchange(
+            &mut Case::new(NAME, "excess").command().command,
+            &[],
+            1024,
+            patience(),
+        )
+        .unwrap_err();
         assert!(excess.to_string().contains("exceeded"));
-        let absent = Captured::test("absent", "missing", vec![], 8192, patience())
-            .err()
-            .unwrap();
+        let absent = Captured::test(
+            Case::new("absent", "missing").command(),
+            vec![],
+            8192,
+            patience(),
+        )
+        .err()
+        .unwrap();
         assert!(absent.to_string().contains("did not announce"));
         let calls = std::cell::Cell::new(0);
         let count = || calls.set(calls.get() + 1);
-        run_steps(
-            &mut command(NAME, "steps"),
-            NAME,
-            "steps",
-            &[&count, &count],
-        );
+        Case::new(NAME, "steps")
+            .command()
+            .run_steps(&[&count, &count]);
         assert_eq!(calls.get(), 2);
         let timeout = std::panic::catch_unwind(|| {
-            observe(
-                &mut command(NAME, "stall"),
-                NAME,
-                "stall",
-                Duration::from_millis(50),
-                Ends::Completes,
-            );
+            Case::new(NAME, "stall")
+                .command()
+                .observe(Duration::from_millis(50), Ends::Completes);
         })
         .unwrap_err();
         assert!(
@@ -359,13 +434,9 @@ mod tests {
                 .unwrap()
                 .contains("timed out")
         );
-        let result = observe(
-            &mut command(NAME, "loud"),
-            NAME,
-            "loud",
-            patience(),
-            Ends::Completes,
-        );
+        let result = Case::new(NAME, "loud")
+            .command()
+            .observe(patience(), Ends::Completes);
         assert!(result.status.success());
         assert_eq!(result.stdout.len(), CAP);
         assert_eq!(result.stderr.len(), CAP);

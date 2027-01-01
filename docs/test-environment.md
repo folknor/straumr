@@ -3,8 +3,8 @@
 The all-feature gate on Unix requires OpenSSL 3.6 or later, curl, Node.js,
 gzip, zstd, and OpenSSH's ssh, sshd, ssh-keygen and sftp-server. The curl has to speak
 HTTP/2, which its `Features:` line says. OpenSSL 3.6 is
-the first whose `s_server` staples for a whole chain (`-status_all`). The test support
-crate refuses an older one, or another project's `openssl`. Node.js has to
+the first whose `s_server` staples for a whole chain (`-status_all`). `straumr-test-base`
+refuses an older one, or another project's `openssl`. Node.js has to
 be 22.15 or later: `crates/straumr-ws/tests/node.rs` runs its built-in `WebSocket`, which
 is on by default since 22.0, and the HTTP tests its zstd. The CI workflows use the Node.js
 of the runner image and print its version with those of the other peers. The OpenSSH
@@ -12,19 +12,19 @@ tests also use the usual Unix utilities, /bin/sh and a UTF-8 scratch path on a
 filesystem that allows executable scripts. On Linux the SFTP notification tests
 require Linux 5.3 or later and permission to open process descriptors with
 `pidfd_open`. The host gate checks these prerequisites. The OpenSSH suite
-checks the peer selected by test support and the default SSH executable, which
+checks the peer selected by `straumr-test-base` and the default SSH executable, which
 prefers an executable `/usr/bin/ssh` on Unix. The checks of `straumr-crypto` for
 secret-dependent work, which are started by hand, require Valgrind, and the macOS
-SDK header test uses xcrun. Resolve host tools with `straumr_test_support` in unit tests, integration tests and benchmarks.
+SDK header test uses xcrun. Resolve host tools with `straumr_test_base` in unit tests, integration tests and benchmarks.
 The `test-peer-resolution` lint checks bare program literals in these trees. On Unix
-`host_peers_are_installed` in the test support crate looks for every peer in the full
+`host_peers_are_installed` in `straumr-test-base` looks for every peer in the full
 sweep, and the Linux and macOS workflows require that test. Its resolver searches PATH and the customary OpenSSH
 server directories. The SFTP tests need an ssh that marks messages with its
 process ID for login failure classification. See the version requirements in
-[straumr-sftp](../crates/straumr-sftp/README.md). Use `straumr_test_support::test_peer` for cross-platform
+[straumr-sftp](../crates/straumr-sftp/README.md). Use `straumr_test_base::test_peer` for cross-platform
 interop tests. A missing program fails even an individual test on Unix. On Windows
 the helper prints `SKIPPED` and returns `None`. A curl without HTTP/2, like the one that
-comes with Windows, is treated in the same way, by `straumr_test_support::lacking`: it fails
+comes with Windows, is treated in the same way, by `straumr_test_base::lacking`: it fails
 the test on Unix, and on Windows the HTTP/2 part is skipped. A program that is there and does
 not work fails the test everywhere. A test that goes without a program keeps the checks that
 do not need it. Nextest can hide the output of
@@ -37,8 +37,8 @@ loopback interface, and on Linux a TLS test needs `127.0.0.2`.
 
 Where trust comes from files, no test of the gate needs installed roots: those that take
 some `SystemTrust` bring the roots. Most run again in a process of their own, whose installed
-root is checked in. `straumr_test_support::on_test_machine` does that, and the trust is that of
-`straumr_test_support::test_trust!`. The unit tests of `straumr-pki` can also hand that
+root is checked in. `straumr_test_support::on_test_machine` gives its closure a borrowed
+`TestMachine`. Pass it to `straumr_test_tls::test_trust!` to check the bundle and load trust. The unit tests of `straumr-pki` can also hand that
 root to the verifier without a process, and the test of the shared proxy connector has a process
 whose bundle it makes, installs and removes. On Windows and macOS the tests of
 `SystemTrust` ask the system. The tests of `RootCertStore::configured` with
@@ -56,16 +56,16 @@ short: some tests put Unix sockets in there, and the system limits the whole pat
 socket to about 100 bytes, less on macOS than on Linux. The names of the scratch
 directories and sockets need up to about 50 of them, whatever the test is called.
 
-Test support reads each fixture and survey setting once per process when first
+Each suite reads its fixture and survey setting once per process when first
 needed. Paths can contain non-Unicode characters. Relative paths resolve against
 the working directory at first use. Each survey group must have a nonempty name.
 
 | Variable | Owner | Meaning |
 |---|---|---|
-| `STRAUMR_TEST_ROOT` | Test support fixtures resolver | Nonempty directory containing `testdata/wycheproof` and `testdata/mldsa`. Defaults to the directory of `straumr-crypto`. |
-| `STRAUMR_LIMBO_JSON` | Test support | Required path to the external x509-limbo JSON corpus for `compare_limbo`, `limbo_unpinned` and `limbo_live`. |
-| `STRAUMR_SURVEY_HOSTS` | Test support | Required path to the server list for the ignored public internet surveys. |
-| `STRAUMR_SURVEY_GROUPS` | Test support | Comma-separated UTF-8 group names for the custom survey. Unset uses the public policy. |
+| `STRAUMR_TEST_ROOT` | `straumr-test-base` | Nonempty directory containing `testdata/wycheproof` and `testdata/mldsa`. Defaults to the directory of `straumr-crypto`. |
+| `STRAUMR_LIMBO_JSON` | PKI limbo tests | Required path to the external x509-limbo JSON corpus for `compare_limbo`, `limbo_unpinned` and `limbo_live`. |
+| `STRAUMR_SURVEY_HOSTS` | TLS survey | Required path to the server list for the ignored public internet surveys. |
+| `STRAUMR_SURVEY_GROUPS` | TLS survey | Comma-separated UTF-8 group names for the custom survey. Unset uses the public policy. |
 | `STRAUMR_TEST_PATIENCE` | `straumr-test-wait` | Positive whole number of seconds that a test waits for what has to happen before it calls it stuck, default 10. Some wait a multiple of it. Raise it on a slow or busy machine. No limit that is itself under test depends on it. `brokkr check` refuses any other value before it runs a test. Otherwise the first test that needs the number fails. |
 | `STRAUMR_TEST_CPU` | CPU probes of `straumr-crypto` | Capability level for the unit tests of `straumr-crypto`, for builds that tests look into from outside (`--cfg straumr_probe`, the `tls-probe` lanes of `brokkr.toml` and the fuzzers, whose engine sets it for each worker) and for bench builds (`--cfg straumr_bench`, see `brokkr.d/benches.toml`). Unset uses the host. Use `host` or a name from `crates/straumr-crypto/src/cpu/levels/profiles.rs` to cap detected features. Unknown names fail, whatever asks for the CPU first, and so does an empty value. The Memcheck checks take `haswell` if it is unset and refuse a level that has more. The shared `crypto_mask` in `brokkr.d/benches-crypto.toml` offers a subset across architectures. Its `none` sets `host` explicitly so an inherited mask cannot cap the child. Outside x86-64 its x86 masks select portable paths. Other builds ignore it, those of the unit tests of `straumr-tls` included. The unit tests of `straumr-crypto` and the probe also walk levels by themselves, and never above this one. |
 | `STRAUMR_EXPECT_CPU` | CPU probes of `straumr-crypto` | For a run by hand on a real machine: the level, from the same `LEVELS`, that its CPU is. The unit tests of `straumr-crypto` and the builds with `--cfg straumr_probe` read it, bench builds do not. What it asks for is below. |

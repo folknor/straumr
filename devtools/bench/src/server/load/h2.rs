@@ -9,13 +9,13 @@ use std::pin::Pin;
 use std::sync::atomic::Ordering::Relaxed;
 use std::task::Poll;
 use std::time::Instant;
-use straumr_bench::wire::h2::{
-    ACK, DATA, END_HEADERS, END_STREAM, GOAWAY, HEADERS, PADDED, PING, PRIORITY, RST_STREAM,
-    SETTINGS, WINDOW_UPDATE, header,
-};
 use straumr_http_core::H2_PREFACE;
 use straumr_http_core::h2::frame::INITIAL_HEADER_TABLE_SIZE;
 use straumr_http_core::h2::hpack::{Decoder, HeaderList};
+use straumr_test_wire::http2::{
+    ACK, DATA, END_HEADERS, END_STREAM, GOAWAY, HEADERS, PADDED, PING, PRIORITY,
+    RESET as RST_STREAM, SETTINGS, WINDOW as WINDOW_UPDATE, header,
+};
 use tokio::io::{AsyncWriteExt as _, ReadBuf};
 
 /// What a connection has for the replies: of one stream, and of all together. As
@@ -135,7 +135,8 @@ impl H2 {
     }
 
     fn frame(&mut self, kind: u8, flags: u8, stream: u32, payload: &[u8]) {
-        header(&mut self.out, payload.len(), kind, flags, stream);
+        self.out
+            .extend_from_slice(&header(payload.len(), kind, flags, stream));
         self.out.extend_from_slice(payload);
     }
     fn grant(&mut self, stream: u32, n: usize) {

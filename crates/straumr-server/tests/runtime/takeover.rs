@@ -203,7 +203,7 @@ async fn a_route_says_who_takes_its_connection_on_every_listener() {
     #[cfg(not(unix))]
     let kinds = 0..3;
     #[cfg(unix)]
-    let scratch = straumr_test_support::Scratch::new("takeover");
+    let scratch = straumr_test_base::Scratch::new("takeover");
     for kind in kinds {
         let server = Server::new(app(kind));
         let listener = TcpListener::loopback();

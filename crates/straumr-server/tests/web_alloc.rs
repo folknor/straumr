@@ -11,7 +11,7 @@ mod bind;
 #[path = "support/dial.rs"]
 mod dial;
 use straumr_server::BLOCK;
-use straumr_test_support::{Counting, measure};
+use straumr_test_base::{Counting, measure};
 
 /// A block of an upload, as `a_packet_goes_back_to_be_filled_again` sends it.
 const PACKET: usize = 512;
@@ -105,7 +105,7 @@ mod drive {
             FinalStatus, Method,
             web::runtime::{Opening, serve_connection},
         };
-        use straumr_test_support::live_bytes as live;
+        use straumr_test_base::live_bytes as live;
         use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 
         let mut app = App::default();
@@ -247,7 +247,7 @@ mod drive {
             web::Http2,
             web::runtime::{Opening, serve_connection},
         };
-        use straumr_test_support::live_bytes as live;
+        use straumr_test_base::live_bytes as live;
         use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 
         let mut app = App::default();
@@ -350,7 +350,7 @@ mod drive {
             h2::conn::{ClientConn, Config as Engine, RequestMarks, RequestParts},
         };
         use straumr_server::{FinalStatus, Method, web::Http2, web::runtime::Server};
-        use straumr_test_support::live_bytes as live;
+        use straumr_test_base::live_bytes as live;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::{TcpListener, TcpStream};
 

@@ -3,9 +3,9 @@
 
 use super::{Entry, Fields, Got, Outcome, SETUP, UPGRADE};
 use straumr_fuzz_engine::Seed;
-pub use straumr_test_support::http1::MAX_BODY;
-use straumr_test_support::http1::{self as plain, ResponseBody};
-use straumr_test_support::http1::{Seen, Stop, reference};
+pub use straumr_test_wire::http1::MAX_BODY;
+use straumr_test_wire::http1::{self as plain, ResponseBody};
+use straumr_test_wire::http1::{Seen, Stop, reference};
 
 /// A request in the input.
 struct Asked {

@@ -444,7 +444,7 @@ mod tests {
         d.reseed(b"fresh-entropy", &[]).unwrap();
         assert_eq!(d.generate(&mut untouched, &[]), Ok(()));
     }
-    use straumr_test_support::from_hex;
+    use straumr_test_base::from_hex;
 
     #[test]
     fn nist_hmac_drbg_sha256() {
@@ -703,7 +703,7 @@ mod tests {
 
     #[test]
     fn matches_rekeying_reference() {
-        let mut x = straumr_test_support::random::Stream::seeded(0x0123_4567_89ab_cdef);
+        let mut x = straumr_test_base::random::Stream::seeded(0x0123_4567_89ab_cdef);
         let mut bytes = [0u8; 200];
         for (i, b) in bytes.iter_mut().enumerate() {
             *b = i.to_le_bytes()[0].wrapping_mul(37) ^ 0x5c;

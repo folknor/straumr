@@ -1,6 +1,6 @@
 use super::*;
 use crate::cipher::Aes128;
-use straumr_test_support::from_hex;
+use straumr_test_base::from_hex;
 
 mod engines;
 mod vectors;

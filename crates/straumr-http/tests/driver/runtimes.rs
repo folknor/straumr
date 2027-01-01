@@ -49,7 +49,7 @@ fn tokio_client_does_not_wait_for_a_runtime_that_stands_still() {
         let (done, wait) = async_channel::bounded::<()>(1);
         scope.spawn(move || {
             second.block_on(async {
-                straumr_test_support::woken_within(patience(), wait.recv())
+                straumr_test_wait::woken_within(patience(), wait.recv())
                     .await
                     .expect("waiting for the other runtime to read the response")
                     .expect_err("the reader closes the channel");
@@ -58,7 +58,7 @@ fn tokio_client_does_not_wait_for_a_runtime_that_stands_still() {
         text(first, response);
         drop(done);
     });
-    straumr_test_support::joined("the peer", patience(), peer);
+    straumr_test_wait::joined("the peer", patience(), peer);
 }
 /// The request is polled elsewhere for a while, on a runtime that serves no
 /// sockets. The connection is opened where the request began all the same.
@@ -103,7 +103,7 @@ fn tokio_socket_belongs_to_the_runtime_of_its_connection() {
     assert!(other.block_on(poll_once(&mut send)).is_none());
     let page = home.block_on(async { send.await.unwrap().text().await });
     assert_eq!(page.unwrap(), "ok");
-    straumr_test_support::joined("the peer", patience(), peer);
+    straumr_test_wait::joined("the peer", patience(), peer);
 }
 
 #[cfg(feature = "tokio")]
@@ -152,5 +152,5 @@ fn driver_cancellation_releases_dial_and_task_loss_wakes_body() {
             .kind(),
         ErrorKind::Local(LocalKind::Task)
     );
-    straumr_test_support::joined("the peer", patience(), t);
+    straumr_test_wait::joined("the peer", patience(), t);
 }

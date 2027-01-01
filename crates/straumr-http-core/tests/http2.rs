@@ -13,7 +13,7 @@ use straumr_http_core::{
     },
     status,
 };
-use straumr_test_support::http2 as wire;
+use straumr_test_wire::http2 as wire;
 
 fn id(n: u32) -> StreamId {
     StreamId::new(n).unwrap()

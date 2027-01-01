@@ -106,7 +106,7 @@ fn desktop_helpers_share_one_cutoff_and_classify_exits_before_decoding() {
             })
         ));
     }
-    let (result, events) = straumr_test_support::observed(|| {
+    let (result, events) = straumr_test_events::observed(|| {
         query(vec![
             (Gsettings, &gnome, exit(0, b"")),
             (Nmcli, &active, exit(10, b"partial")),
@@ -361,10 +361,10 @@ fn a_locked_kde_file_ends_the_reading() {
 fn a_kioslaverc_that_cannot_be_read_in_time_is_left_behind() {
     use crate::{FileFailure as Failure, LookupError as Error, Resolver};
     use std::time::Duration;
-    let scratch = straumr_test_support::Scratch::new("kde-pipe");
+    let scratch = straumr_test_base::Scratch::new("kde-pipe");
     let file = scratch.path().join("kioslaverc");
     assert!(
-        straumr_test_support::HostTool::Mkfifo
+        straumr_test_base::HostTool::Mkfifo
             .command()
             .arg(&file)
             .status()
@@ -406,7 +406,7 @@ fn a_kioslaverc_that_cannot_be_read_in_time_is_left_behind() {
 #[test]
 fn kde_files_share_one_limit() {
     use crate::{FileFailure as Failure, tuning::files};
-    let scratch = straumr_test_support::Scratch::new("kde-limit");
+    let scratch = straumr_test_base::Scratch::new("kde-limit");
     let dirs = ["a", "b", "missing"].map(|dir| scratch.path().join(dir));
     let end = straumr_base::time::Cutoff::after(
         std::sync::Arc::new(straumr_host::SystemClock),

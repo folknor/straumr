@@ -13,7 +13,7 @@ fn pki_ps256_and_thumbprints() {
         hash::{Sha256, sha1, sha256},
         rsa::RsaPrivateKey,
     };
-    let pem = straumr_test_support::pem::RSA_2048;
+    let pem = straumr_test_base::pem::RSA_2048;
     let rsa = straumr_crypto::keys::PrivateKeyReadOptions::new()
         .pem_format(straumr_crypto::keys::PrivateFormat::Pkcs1)
         .read_pem_as::<RsaPrivateKey>(pem)

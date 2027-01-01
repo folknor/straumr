@@ -1506,8 +1506,10 @@ dependencies = [
  "straumr-proxy",
  "straumr-server",
  "straumr-sftp",
+ "straumr-test-base",
  "straumr-test-crypto",
- "straumr-test-support",
+ "straumr-test-wait",
+ "straumr-test-wire",
  "straumr-tls",
  "straumr-ws",
  "tokio",
@@ -1520,7 +1522,10 @@ version = "0.0.2"
 dependencies = [
  "straumr-base",
  "straumr-diagnostics",
- "straumr-test-support",
+ "straumr-test-base",
+ "straumr-test-compiler",
+ "straumr-test-events",
+ "straumr-test-wait",
 ]
 
 [[package]]
@@ -1549,9 +1554,11 @@ dependencies = [
  "straumr-host",
  "straumr-http-core",
  "straumr-pki",
+ "straumr-test-base",
  "straumr-test-host",
  "straumr-test-support",
  "straumr-test-tls",
+ "straumr-test-wait",
  "straumr-tls",
  "tokio",
  "tokio-util",
@@ -1578,9 +1585,12 @@ dependencies = [
  "straumr-proxy",
  "straumr-server",
  "straumr-sftp",
+ "straumr-test-base",
+ "straumr-test-events",
  "straumr-test-host",
  "straumr-test-support",
  "straumr-test-tls",
+ "straumr-test-wait",
  "straumr-tls",
  "straumr-ws",
  "tokio",
@@ -1600,6 +1610,7 @@ dependencies = [
  "serde_json",
  "straumr-base",
  "straumr-crypto",
+ "straumr-diagnostics",
  "straumr-fuzz-engine",
  "straumr-host",
  "straumr-http",
@@ -1608,9 +1619,11 @@ dependencies = [
  "straumr-proxy",
  "straumr-server",
  "straumr-sftp",
+ "straumr-test-base",
  "straumr-test-crypto",
  "straumr-test-http1",
  "straumr-test-support",
+ "straumr-test-wire",
  "straumr-tls",
  "tokio",
  "zlib-rs",
@@ -1622,7 +1635,8 @@ version = "0.0.0"
 dependencies = [
  "straumr-base",
  "straumr-host",
- "straumr-test-support",
+ "straumr-test-base",
+ "straumr-test-wait",
  "syn 3.0.15",
 ]
 
@@ -1667,9 +1681,13 @@ dependencies = [
  "straumr-host",
  "straumr-http-core",
  "straumr-pki",
+ "straumr-test-base",
+ "straumr-test-events",
  "straumr-test-host",
  "straumr-test-support",
  "straumr-test-tls",
+ "straumr-test-wait",
+ "straumr-test-wire",
  "straumr-tls",
  "tokio",
  "tokio-util",
@@ -1686,8 +1704,10 @@ dependencies = [
  "httparse",
  "proptest",
  "straumr-base",
+ "straumr-test-base",
  "straumr-test-http1",
  "straumr-test-support",
+ "straumr-test-wire",
 ]
 
 [[package]]
@@ -1703,7 +1723,9 @@ dependencies = [
  "straumr-base",
  "straumr-crypto",
  "straumr-diagnostics",
+ "straumr-test-base",
  "straumr-test-crypto",
+ "straumr-test-events",
  "straumr-test-support",
  "webpki-root-certs",
  "webpki-roots",
@@ -1731,9 +1753,12 @@ dependencies = [
  "straumr-http",
  "straumr-http-core",
  "straumr-pki",
+ "straumr-test-base",
+ "straumr-test-events",
  "straumr-test-host",
  "straumr-test-support",
  "straumr-test-tls",
+ "straumr-test-wait",
  "straumr-tls",
  "tokio",
  "url",
@@ -1760,9 +1785,13 @@ dependencies = [
  "straumr-host",
  "straumr-http-core",
  "straumr-pki",
+ "straumr-test-base",
+ "straumr-test-events",
  "straumr-test-host",
  "straumr-test-support",
  "straumr-test-tls",
+ "straumr-test-wait",
+ "straumr-test-wire",
  "straumr-tls",
  "straumr-ws",
  "tokio",
@@ -1780,16 +1809,40 @@ dependencies = [
  "straumr-base",
  "straumr-diagnostics",
  "straumr-host",
+ "straumr-test-base",
+ "straumr-test-events",
  "straumr-test-support",
+ "straumr-test-wait",
  "tokio",
 ]
+
+[[package]]
+name = "straumr-test-base"
+version = "0.0.2"
+dependencies = [
+ "rustix",
+ "straumr-test-wait",
+]
+
+[[package]]
+name = "straumr-test-compiler"
+version = "0.0.2"
 
 [[package]]
 name = "straumr-test-crypto"
 version = "0.0.2"
 dependencies = [
  "straumr-crypto",
- "straumr-test-support",
+ "straumr-test-base",
+]
+
+[[package]]
+name = "straumr-test-events"
+version = "0.0.2"
+dependencies = [
+ "straumr-diagnostics",
+ "straumr-host",
+ "straumr-test-wait",
 ]
 
 [[package]]
@@ -1800,7 +1853,7 @@ dependencies = [
  "socket2",
  "straumr-base",
  "straumr-host",
- "straumr-test-support",
+ "straumr-test-base",
  "straumr-test-wait",
 ]
 
@@ -1809,22 +1862,17 @@ name = "straumr-test-http1"
 version = "0.0.2"
 dependencies = [
  "straumr-http-core",
- "straumr-test-support",
+ "straumr-test-wire",
 ]
 
 [[package]]
 name = "straumr-test-support"
 version = "0.0.2"
 dependencies = [
- "crc32fast",
- "mbrotli",
  "rustix",
  "straumr-base",
- "straumr-diagnostics",
- "straumr-host",
+ "straumr-test-base",
  "straumr-test-wait",
- "twox-hash",
- "zlib-rs",
 ]
 
 [[package]]
@@ -1834,6 +1882,7 @@ dependencies = [
  "straumr-base",
  "straumr-crypto",
  "straumr-pki",
+ "straumr-test-base",
  "straumr-test-support",
  "straumr-tls",
 ]
@@ -1843,6 +1892,16 @@ name = "straumr-test-wait"
 version = "0.0.2"
 dependencies = [
  "tokio",
+]
+
+[[package]]
+name = "straumr-test-wire"
+version = "0.0.2"
+dependencies = [
+ "crc32fast",
+ "mbrotli",
+ "twox-hash",
+ "zlib-rs",
 ]
 
 [[package]]
@@ -1869,10 +1928,13 @@ dependencies = [
  "straumr-diagnostics",
  "straumr-host",
  "straumr-pki",
+ "straumr-test-base",
  "straumr-test-crypto",
+ "straumr-test-events",
  "straumr-test-host",
  "straumr-test-support",
  "straumr-test-tls",
+ "straumr-test-wait",
  "tokio",
  "ureq",
  "windows-sys 0.101.0",
@@ -1895,9 +1957,12 @@ dependencies = [
  "straumr-host",
  "straumr-http-core",
  "straumr-pki",
+ "straumr-test-base",
+ "straumr-test-events",
  "straumr-test-host",
  "straumr-test-support",
  "straumr-test-tls",
+ "straumr-test-wait",
  "straumr-test-ws",
  "straumr-tls",
  "sync_wrapper",
@@ -1915,6 +1980,7 @@ dependencies = [
  "straumr-host",
  "straumr-http",
  "straumr-http-core",
+ "straumr-test-wire",
  "straumr-test-ws",
  "straumr-ws",
  "tokio",

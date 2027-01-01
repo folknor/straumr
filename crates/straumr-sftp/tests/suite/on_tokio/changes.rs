@@ -34,7 +34,7 @@ use straumr_sftp::{
     LocalOp, Mode, Mutation, Op, OpenOptions, Outcome, PathPair, Publication, RemoteFile, Result,
     SessionOptions, SymlinkTarget, UploadCheckpoint, UploadMode, UploadOptions, Violation,
 };
-use straumr_test_support::paused;
+use straumr_test_wait::paused;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{Notify, mpsc};
 
@@ -50,7 +50,7 @@ fn run<T>(future: impl Future<Output = T>) -> T {
         .build()
         .unwrap()
         .block_on(async {
-            straumr_test_support::woken_within(straumr_test_support::patience(), future)
+            straumr_test_wait::woken_within(straumr_test_wait::patience(), future)
                 .await
                 .expect("the test hangs")
         })

@@ -424,7 +424,7 @@ pub(crate) mod tests {
     /// The multipart/form-data encoding algorithm of the HTML standard.
     #[test]
     fn the_names_of_parts_are_written_as_browsers_do_it() {
-        use straumr_test_support::multipart as plain;
+        use straumr_test_wire::multipart as plain;
         for (name, sent, filename, file) in [
             ("a", "a", "b.txt", "b.txt"),
             ("a\"; filename=\"x", "a%22; filename=%22x", "\"\"", "%22%22"),
@@ -568,7 +568,7 @@ pub(crate) mod tests {
     /// gets away, wherever the bytes are by then.
     #[test]
     fn bytes_whose_owner_panics_cost_nobody_anything() {
-        use straumr_test_support::hostile::Payload;
+        use straumr_test_wait::hostile::Payload;
         struct Owner(
             Vec<u8>,
             #[expect(dead_code, reason = "panics as it is dropped")] Payload,
@@ -631,7 +631,7 @@ mod blocking_tests {
     use super::*;
     use futures_lite::future::{block_on, poll_once};
     use std::sync::mpsc;
-    use straumr_test_support::hostile::{Dropped, Payload};
+    use straumr_test_wait::hostile::{Dropped, Payload};
 
     #[test]
     fn a_blocking_upload_reuses_the_buffer_across_partial_reads() {
@@ -819,9 +819,7 @@ mod blocking_tests {
         let (held, reading, release, _) = Held::new(Ends::Reads);
         let mut first = Body::reader_on(service.clone(), held, None).open();
         assert!(block_on(poll_once(first.read(&mut [0]))).is_none());
-        reading
-            .recv_timeout(straumr_test_support::patience())
-            .unwrap();
+        reading.recv_timeout(straumr_test_wait::patience()).unwrap();
         drop(first);
         let another = || Body::reader_on(service.clone(), io::empty(), Some(0)).open();
         let mut queued = another();
@@ -849,39 +847,38 @@ mod blocking_tests {
         assert_eq!(block_on(next.read(&mut [0])).unwrap(), 0);
     }
 
+    const CHILD: straumr_test_wait::child::Case<'static> = straumr_test_wait::child::Case::new(
+        "body::blocking_tests::the_child_gives_up_its_reads",
+        "",
+    );
+
     /// The request is given up while a thread reads for it, and that drops the reader and what
     /// came of the read. The process would end if a panic got away, so it is one of its own.
     #[test]
     fn a_blocking_read_that_nobody_waits_for_ends_no_process() {
-        use straumr_test_support::child;
-        const NAME: &str = "body::blocking_tests::the_child_gives_up_its_reads";
-        let mut command = child::command(NAME, "");
-        command.arg("--ignored");
-        child::run(&mut command, NAME, "");
+        let mut command = CHILD.command();
+        command.ignored();
+        command.run();
     }
 
     #[test]
     #[ignore = "run in a process of its own by the test that wants to see it survive"]
     fn the_child_gives_up_its_reads() {
-        use straumr_test_support::child;
-        const NAME: &str = "body::blocking_tests::the_child_gives_up_its_reads";
-        if !child::enter(NAME, "") {
+        let Some(entered) = CHILD.enter() else {
             return;
-        }
+        };
         for (ends, drops) in [(Ends::Reads, 1), (Ends::Fails, 2), (Ends::Panics, 2)] {
             let (held, reading, release, dropped) = Held::new(ends);
             let mut reader = Body::reader(held, None).open();
             let first = block_on(poll_once(reader.read(&mut [0])));
             assert!(first.is_none());
-            reading
-                .recv_timeout(straumr_test_support::patience())
-                .unwrap();
+            reading.recv_timeout(straumr_test_wait::patience()).unwrap();
             drop(reader);
             release.send(()).unwrap();
-            straumr_test_support::eventually("cancelled reader drops", || dropped.count() == drops);
+            straumr_test_wait::eventually("cancelled reader drops", || dropped.count() == drops);
             assert_eq!(dropped.count(), drops, "{ends:?}");
         }
-        child::complete(NAME, "");
+        entered.complete();
     }
 
     /// The error is the reader's own, and so is what it panicked with.
@@ -918,14 +915,12 @@ mod blocking_tests {
     fn a_blocking_read_wakes_a_task_whose_waker_panics() {
         let (held, reading, release, dropped) = Held::new(Ends::Reads);
         let mut reader = Body::reader(held, None).open();
-        let (waker, worst) = straumr_test_support::hostile::waker();
+        let (waker, worst) = straumr_test_wait::hostile::waker();
         let polled = reader.poll_read(&mut Context::from_waker(&waker), &mut [0]);
         assert!(polled.is_pending());
-        reading
-            .recv_timeout(straumr_test_support::patience())
-            .unwrap();
+        reading.recv_timeout(straumr_test_wait::patience()).unwrap();
         release.send(()).unwrap();
-        straumr_test_support::eventually("the wake", || worst.counts().0 > 0);
+        straumr_test_wait::eventually("the wake", || worst.counts().0 > 0);
         assert_eq!(block_on(reader.read(&mut [0])).unwrap(), 0);
         drop(reader);
         straumr_base::panics::discard(waker);

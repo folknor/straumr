@@ -2,8 +2,10 @@ use super::*;
 use crate::clock::system;
 use std::{io::Write, net::TcpStream, thread};
 use straumr_base::time::Timeout;
+use straumr_test_base::{Connection, fill};
 use straumr_test_host::{AskedClock, Peer};
-use straumr_test_support::{Connection, HandClock, eventually, fill, patience};
+use straumr_test_support::HandClock;
+use straumr_test_wait::{eventually, patience};
 
 fn tcp(socket: &Endpoint) -> &TcpStream {
     match socket {
@@ -1028,7 +1030,7 @@ fn a_poller_on_a_clock_that_stands_still_looks_and_expires() {
     drop(watcher);
 }
 
-straumr_test_support::isolated_test!(
+straumr_test_wait::isolated_test!(
     poller_diagnostics_reach_the_observer,
     run_poller_diagnostics_reach_the_observer
 );

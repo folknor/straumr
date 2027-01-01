@@ -61,19 +61,33 @@ impl<'a> Frame<'a> {
     }
 }
 
+const fn length(size: usize) -> [u8; 3] {
+    assert!(size <= 0xff_ffff);
+    let bytes = size.to_be_bytes();
+    let last = bytes.len() - 1;
+    [bytes[last - 2], bytes[last - 1], bytes[last]]
+}
+
+/// Encode only the fixed header. Bench peers validate responses independently
+/// and the fuzzer assigns byte ownership partway through the header.
+#[inline]
+pub const fn header(size: usize, kind: u8, flags: u8, stream: u32) -> [u8; 9] {
+    let [a, b, c] = length(size);
+    let [s1, s2, s3, s4] = stream.to_be_bytes();
+    [a, b, c, kind, flags, s1, s2, s3, s4]
+}
+
 /// A frame with its header.
 pub fn built(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
-    let mut frame = vec![0, 0, 0, kind, flags];
-    frame.extend(stream.to_be_bytes());
-    resize(&mut frame, payload.len());
+    let head = header(payload.len(), kind, flags, stream);
+    let mut frame = Vec::with_capacity(head.len() + payload.len());
+    frame.extend(head);
     frame.extend_from_slice(payload);
     frame
 }
 
 pub fn resize(frame: &mut [u8], size: usize) {
-    assert!(size <= 0xff_ffff);
-    let size = u32::try_from(size).expect("a short frame").to_be_bytes();
-    frame[..3].copy_from_slice(&size[1..]);
+    frame[..3].copy_from_slice(&length(size));
 }
 
 /// The frames of an input, for whoever changes them. What is left at the end is one more, made
@@ -128,5 +142,20 @@ impl Sections {
         let (stream, flags, block) = self.open.take()?;
         let fields = self.decoder.read(&block, 1 << 24)?;
         Some(Some((stream, flags, fields)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn header_keeps_all_three_length_bytes_and_the_raw_stream() {
+        assert_eq!(
+            header(0x123456, HEADERS, END_HEADERS, 0x89abcdef),
+            [0x12, 0x34, 0x56, 1, 4, 0x89, 0xab, 0xcd, 0xef]
+        );
+        assert_eq!(&header(0xff_ffff, 0, 0, 0)[..3], &[255; 3]);
+        assert!(std::panic::catch_unwind(|| header(0x100_0000, 0, 0, 0)).is_err());
     }
 }

@@ -326,7 +326,7 @@ fn stitched_body<D: super::open_guard::Operation>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use straumr_test_support::from_hex;
+    use straumr_test_base::from_hex;
 
     // RFC 8439 §2.8.2.
     fn vector() -> ([u8; 32], [u8; 12], [u8; 12], [u8; 114]) {

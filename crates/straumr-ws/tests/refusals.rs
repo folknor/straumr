@@ -10,15 +10,14 @@ use std::{
     time::{Duration, Instant},
 };
 use straumr_test_host::Peer;
-use straumr_test_support::patience;
+use straumr_test_wait::patience;
 use straumr_ws::{
     AcceptPolicy, Error, RequestRefusal,
     blocking::{self, TimedSocket},
 };
 
 #[cfg(feature = "tls")]
-#[path = "support/tls.rs"]
-mod tls;
+use straumr_test_tls::{Loopback, unverified_loopback};
 
 const TOO_LARGE: &[u8] = b"HTTP/1.1 431 ";
 const FORBIDDEN: &[u8] = b"HTTP/1.1 403 ";
@@ -93,7 +92,7 @@ fn a_blocking_refusal_arrives_in_front_of_unread_input() {
         });
         read_refusal(&mut client, status);
         drop(client);
-        let error = straumr_test_support::joined("the server", patience(), server).unwrap_err();
+        let error = straumr_test_wait::joined("the server", patience(), server).unwrap_err();
         assert!(matches!(error, Error::Request(got) if got == refusal));
     }
 }
@@ -122,7 +121,10 @@ async fn an_async_refusal_arrives_in_front_of_unread_input() {
 fn a_refusal_over_tls_arrives_in_front_of_unread_input() {
     use straumr_tls::{TlsStream, tls::Connection};
 
-    let (server, client_config) = tls::configs();
+    let Loopback {
+        server,
+        client: client_config,
+    } = unverified_loopback();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     for (request, status, refusal) in requests() {
         let address = listener.local_addr().unwrap();
@@ -144,7 +146,7 @@ fn a_refusal_over_tls_arrives_in_front_of_unread_input() {
         let stream = TlsStream::new(socket.into_timed(), Connection::server(&server)).unwrap();
         let error = blocking::accept(stream).unwrap_err();
         assert!(matches!(error, Error::Request(got) if got == refusal));
-        straumr_test_support::joined("the client", patience(), client);
+        straumr_test_wait::joined("the client", patience(), client);
     }
 }
 

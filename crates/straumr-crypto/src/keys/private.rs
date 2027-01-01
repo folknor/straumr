@@ -1021,7 +1021,7 @@ x2dqVh/sT12MnE=\n\
             .key;
         // The same key as `openssl pkcs8 -topk8` writes it by itself: PBKDF2
         // with 2048 iterations, and CBC.
-        const DEFAULT: &str = straumr_test_support::pem::P256_ENCRYPTED;
+        const DEFAULT: &str = straumr_test_base::pem::P256_ENCRYPTED;
         let opts = || PrivateKeyReadOptions::new().password(crate::kdf::Password(b"swordfish"));
         let der = crate::der::pem_decode_secret(DEFAULT, crate::der::PemLabel::EncryptedPrivateKey)
             .unwrap();

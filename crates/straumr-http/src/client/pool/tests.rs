@@ -3,7 +3,7 @@ use crate::tuning::pool::EXCESS_TIME;
 use RoutePartition::{Chosen, Shared};
 use futures_lite::future::poll_once;
 use std::time::Instant;
-use straumr_test_support::paused;
+use straumr_test_wait::paused;
 
 fn key(host: &str) -> Arc<url::Origin> {
     Arc::new(Url::parse(&format!("https://{host}/")).unwrap().origin())

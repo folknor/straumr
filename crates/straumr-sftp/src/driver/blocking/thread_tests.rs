@@ -145,10 +145,10 @@ fn ends() -> Ends {
 #[test]
 fn the_interrupt_is_called_however_few_threads_there_are_left() {
     for refused in [READ_THREAD, WRITE_THREAD] {
-        watched(move || {
+        watch_driver(move || {
             faults::refuse(refused);
             let ends = ends();
-            let (result, events) = straumr_test_support::observed(|| {
+            let (result, events) = straumr_test_events::observed(|| {
                 Sftp::from_io(
                     ends.read,
                     ends.write,
@@ -178,7 +178,7 @@ fn the_interrupt_is_called_however_few_threads_there_are_left() {
         });
     }
     // Both threads are blocked when the session ends.
-    watched(|| {
+    watch_driver(|| {
         let ends = ends();
         let options = SessionOptions::default();
         let sftp = Sftp::from_io(ends.read, ends.write, Some(ends.interrupt), options).unwrap();
@@ -198,7 +198,7 @@ fn the_interrupt_is_called_however_few_threads_there_are_left() {
 
 #[test]
 fn nothing_is_used_if_the_interrupt_has_no_thread() {
-    watched(|| {
+    watch_driver(|| {
         faults::refuse(INTERRUPT_THREAD);
         let (sender, called) = mpsc::channel::<()>();
         let interrupt = Box::new(move || sender.send(()).unwrap());
@@ -220,7 +220,7 @@ fn nothing_is_used_if_the_interrupt_has_no_thread() {
 /// The interrupt can hang for ever, and only its own thread does.
 #[test]
 fn nobody_waits_for_the_interrupt() {
-    watched(|| {
+    watch_driver(|| {
         let (_open, never) = mpsc::channel::<()>();
         let (call, called) = mpsc::channel();
         let interrupt = Box::new(move || {
@@ -298,7 +298,7 @@ fn a_failed_write_is_known_before_its_observer_runs() {
     queue_request(&mut session, &shared);
     let seen = Rc::new(Cell::new(false));
     let (pipes, observed) = (Arc::clone(&shared), Rc::clone(&seen));
-    straumr_test_support::observe(
+    straumr_test_events::observe(
         move |_| {
             let state = pipes.state.try_lock().expect("observer runs unlocked");
             observed.set(state.is_broken() && state.failure().is_some());
@@ -313,13 +313,13 @@ fn a_failed_write_is_known_before_its_observer_runs() {
 #[test]
 fn a_failure_is_not_handed_out_before_its_observer_returns() {
     for panics in [false, true] {
-        watched(move || {
+        watch_driver(move || {
             let pipes = Pipes::new(Arc::new(SystemClock), log());
             let shared = Arc::clone(&pipes.shared);
             let (called, call) = mpsc::channel();
             let (go, wait) = mpsc::channel::<()>();
             let worker = std::thread::spawn(move || {
-                straumr_test_support::observe(
+                straumr_test_events::observe(
                     move |_| {
                         called.send(()).unwrap();
                         wait.recv().unwrap();
@@ -351,11 +351,7 @@ fn a_failure_is_not_handed_out_before_its_observer_returns() {
             go.send(()).unwrap();
             assert_eq!(tells.recv(), Ok(PipeOp::ReadOutput));
             for thread in [worker, caller] {
-                straumr_test_support::joined(
-                    "failure report",
-                    straumr_test_support::patience(),
-                    thread,
-                );
+                straumr_test_wait::joined("failure report", straumr_test_wait::patience(), thread);
             }
         });
     }
@@ -370,7 +366,7 @@ fn fill(shared: &Shared, count: usize) {
 
 #[test]
 fn a_full_receive_buffer_does_not_delay_the_end_of_input() {
-    watched(|| {
+    watch_driver(|| {
         let shared = shared();
         fill(&shared, RECEIVE_BUFFER);
         shared.read_loop(io::empty());
@@ -382,7 +378,7 @@ fn a_full_receive_buffer_does_not_delay_the_end_of_input() {
 /// A read that began with room is added whole.
 #[test]
 fn a_read_can_pass_the_threshold_once() {
-    watched(|| {
+    watch_driver(|| {
         let shared = shared();
         fill(&shared, RECEIVE_BUFFER - 1);
         shared.read_loop(&[2u8; 7][..]);
@@ -411,7 +407,7 @@ fn a_batch_under_way_leaves_room_for_the_next() {
             Ok(())
         }
     }
-    watched(|| {
+    watch_driver(|| {
         let (mut session, log) = opened();
         let shared = Shared {
             session: log.session(),

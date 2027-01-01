@@ -30,7 +30,7 @@ fn supplied() -> Vec<u8> {
     #[cfg(not(feature = "public-suffix"))]
     panic!("x509-limbo comparisons require the public-suffix feature");
     #[cfg(feature = "public-suffix")]
-    std::fs::read(straumr_test_support::limbo_json()).unwrap()
+    std::fs::read(settings::limbo_json()).unwrap()
 }
 
 fn pinned_instant() -> Time {
@@ -92,3 +92,6 @@ fn limbo_live() {
 
 #[path = "limbo/tests.rs"]
 mod tests;
+
+#[path = "limbo/settings.rs"]
+mod settings;

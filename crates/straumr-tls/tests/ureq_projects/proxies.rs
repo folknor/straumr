@@ -34,7 +34,7 @@ fn ureq_tells_what_failed_below_the_tunnel() {
             let proxy = ureq::Proxy::new(&url).unwrap();
             let client = make(config().proxy(Some(proxy)), trusting(roots));
             let error = client.get("https://localhost/").call().unwrap_err();
-            straumr_test_support::joined("the task", straumr_test_support::patience(), task);
+            straumr_test_wait::joined("the task", straumr_test_wait::patience(), task);
             assert_eq!(forged(UreqFailure::of(&error)), forgery, "{error:?}");
             assert_eq!(was_cut(&error), !forgery, "{error:?}");
         }
@@ -71,7 +71,7 @@ fn ureq_projects_proxy_connect() {
             request.call().unwrap().body_mut().read_to_string().unwrap(),
             "ok"
         );
-        straumr_test_support::joined("the task", straumr_test_support::patience(), task);
+        straumr_test_wait::joined("the task", straumr_test_wait::patience(), task);
         assert_eq!(
             *seen.lock().unwrap(),
             [(
@@ -137,7 +137,7 @@ fn ureq_goes_through_a_proxy_over_tls() {
         .unwrap();
     let response = client.get("https://localhost/tunnel").call().unwrap();
     assert_eq!(response.status(), 200);
-    straumr_test_support::joined("the task", straumr_test_support::patience(), task);
+    straumr_test_wait::joined("the task", straumr_test_wait::patience(), task);
     let group = NamedGroup::X25519MlKem768;
     assert_eq!(
         *seen.lock().unwrap(),
@@ -172,7 +172,7 @@ fn ureq_forwards_plain_requests_over_the_tls_of_the_proxy() {
             let mut response = client.get(url).call().unwrap();
             assert_eq!(response.body_mut().read_to_string().unwrap(), body);
         }
-        straumr_test_support::joined("the task", straumr_test_support::patience(), task);
+        straumr_test_wait::joined("the task", straumr_test_wait::patience(), task);
         let group = NamedGroup::X25519MlKem768;
         assert_eq!(
             *seen.lock().unwrap(),
@@ -193,7 +193,7 @@ fn ureq_forwards_nothing_to_a_proxy_that_is_not_trusted() {
         )
         .unwrap();
     let error = client.get("http://origin.test/").call().unwrap_err();
-    straumr_test_support::joined("the task", straumr_test_support::patience(), task);
+    straumr_test_wait::joined("the task", straumr_test_wait::patience(), task);
     let refusal = tls_error(&error).and_then(TlsError::certificate);
     assert_eq!(
         refusal.expect("a refusal").reason(),
@@ -223,7 +223,7 @@ fn ureq_tunnels_a_plain_request_where_it_is_told_to() {
         .unwrap();
     let mut response = client.get("http://origin.test/tunnel").call().unwrap();
     assert_eq!(response.body_mut().read_to_string().unwrap(), "ok");
-    straumr_test_support::joined("the task", straumr_test_support::patience(), task);
+    straumr_test_wait::joined("the task", straumr_test_wait::patience(), task);
     let group = NamedGroup::X25519MlKem768;
     assert_eq!(
         *seen.lock().unwrap(),
@@ -252,7 +252,7 @@ fn ureq_names_the_address_to_a_proxy_that_is_to_look_up_nothing() {
         .agent(straumr_tls::UreqRouting::Proxy(proxy), family)
         .unwrap();
     let error = client.get("https://localhost:8443/").call().unwrap_err();
-    straumr_test_support::joined("the task", straumr_test_support::patience(), task);
+    straumr_test_wait::joined("the task", straumr_test_wait::patience(), task);
     assert!(matches!(error, Error::ConnectProxyFailed(_)), "{error:?}");
 }
 
@@ -306,7 +306,7 @@ fn ureq_goes_through_a_socks_proxy() {
             .unwrap();
         let response = client.get("https://localhost/tunnel").call().unwrap();
         assert_eq!(response.status(), 200);
-        straumr_test_support::joined("the task", straumr_test_support::patience(), task);
+        straumr_test_wait::joined("the task", straumr_test_wait::patience(), task);
     }
 }
 
@@ -344,7 +344,7 @@ fn ureq_goes_past_the_proxy_where_it_is_told_to() {
             .agent(straumr_tls::UreqRouting::Proxy(proxy), config())
             .unwrap();
         assert_eq!(client.get(&url).call().unwrap().status(), 200);
-        straumr_test_support::joined("the task", straumr_test_support::patience(), task);
+        straumr_test_wait::joined("the task", straumr_test_wait::patience(), task);
         // And with the request as a server gets it, not a proxy.
         let (url, _, _, task) = peer(|listener, _| {
             let mut socket = accept(listener);
@@ -353,7 +353,7 @@ fn ureq_goes_past_the_proxy_where_it_is_told_to() {
         });
         let url = url.replace("https:", "http:");
         assert_eq!(client.get(&url).call().unwrap().status(), 200);
-        straumr_test_support::joined("the task", straumr_test_support::patience(), task);
+        straumr_test_wait::joined("the task", straumr_test_wait::patience(), task);
         assert_unvisited(&unused);
     }
 }
@@ -422,7 +422,7 @@ fn ureq_tells_what_a_proxy_answers_from_a_failure_of_the_connection() {
             )
             .unwrap();
         let error = client.get("https://localhost/").call().unwrap_err();
-        straumr_test_support::joined("the task", straumr_test_support::patience(), task);
+        straumr_test_wait::joined("the task", straumr_test_wait::patience(), task);
         assert!(UreqFailure::of(&error).is_none(), "{error:?}");
         assert_eq!(
             matches!(error, Error::ConnectProxyFailed(_)),
@@ -446,7 +446,7 @@ fn ureq_tells_what_a_proxy_answers_from_a_failure_of_the_connection() {
             )
             .unwrap();
         let error = client.get("https://localhost/").call().unwrap_err();
-        straumr_test_support::joined("the task", straumr_test_support::patience(), task);
+        straumr_test_wait::joined("the task", straumr_test_wait::patience(), task);
         assert!(
             matches!(UreqFailure::of(&error), Some(UreqFailure::Io(e)) if e.kind() == kind),
             "{error:?}"
@@ -466,7 +466,7 @@ fn ureq_tells_what_becomes_of_a_forwarded_request() {
             .agent(straumr_tls::UreqRouting::Proxy(proxy(scheme, &url)), config)
             .unwrap();
         let result = client.get("http://origin.test/").call();
-        straumr_test_support::joined("the task", straumr_test_support::patience(), task);
+        straumr_test_wait::joined("the task", straumr_test_wait::patience(), task);
         result
     };
     fn read_forwarded(stream: &mut impl Read) {
@@ -539,7 +539,7 @@ fn ureq_connect_times_out_inside_the_tunnel() {
         )
         .unwrap();
     let error = client.get("https://localhost/").call().unwrap_err();
-    straumr_test_support::joined("the task", straumr_test_support::patience(), task);
+    straumr_test_wait::joined("the task", straumr_test_wait::patience(), task);
     assert!(
         matches!(error, Error::Timeout(Timeout::Connect)),
         "{error:?}"
@@ -571,7 +571,7 @@ fn ureq_shutdown_ends_the_wait_for_a_proxy() {
         stopper.shutdown();
     });
     let error = client.get("https://localhost/").call().unwrap_err();
-    straumr_test_support::joined("the stop", straumr_test_support::patience(), stop);
-    straumr_test_support::joined("the task", straumr_test_support::patience(), task);
+    straumr_test_wait::joined("the stop", straumr_test_wait::patience(), stop);
+    straumr_test_wait::joined("the task", straumr_test_wait::patience(), task);
     assert!(!matches!(error, Error::Timeout(_)), "{error:?}");
 }

@@ -10,7 +10,8 @@ use straumr_pki::{
     x509::{Certificate, Time, Validity},
 };
 use straumr_test_host::Peer;
-use straumr_test_support::{on_test_machine, patience};
+use straumr_test_support::on_test_machine;
+use straumr_test_wait::patience;
 use straumr_tls::{
     TlsStream,
     tls::ProtocolVersion::*,
@@ -75,7 +76,7 @@ fn reason(e: &io::Error) -> &Error {
 
 #[test]
 fn system_handshakes() {
-    on_test_machine("system_handshakes", || {
+    on_test_machine("system_handshakes", |machine| {
         for version in [TLSv1_2, TLSv1_3] {
             for (known, name, exempt, refusal) in [
                 (true, "localhost", false, None),
@@ -95,8 +96,10 @@ fn system_handshakes() {
                 ),
             ] {
                 let (port, der, peer) = serve();
-                let mut trust =
-                    Trust::system(&straumr_test_support::test_trust!(known.then_some(der)));
+                let mut trust = Trust::system(&straumr_test_tls::test_trust!(
+                    machine,
+                    known.then_some(der)
+                ));
                 if exempt {
                     trust = trust.dangerously_accept_invalid_hostnames();
                 }
@@ -126,7 +129,7 @@ fn system_handshakes() {
                         assert_eq!(refused.position().map(|i| i.0), Some(0));
                     }
                 }
-                straumr_test_support::joined("the peer", patience(), peer);
+                straumr_test_wait::joined("the peer", patience(), peer);
             }
         }
     });
@@ -168,16 +171,16 @@ mod http {
 
     #[test]
     fn system_ureq() {
-        on_test_machine("http::system_ureq", || {
+        on_test_machine("http::system_ureq", |machine| {
             let (port, der, peer) = serve();
-            let trust = straumr_test_support::test_trust!([der]);
+            let trust = straumr_test_tls::test_trust!(machine, [der]);
             let url = format!("https://localhost:{port}/");
             let body = get(connector(trusting(&trust)), &url);
             assert_eq!(body.unwrap(), "hello");
-            straumr_test_support::joined("the peer", patience(), peer);
+            straumr_test_wait::joined("the peer", patience(), peer);
 
             let (port, _, peer) = serve();
-            let trust = straumr_test_support::test_trust!([]);
+            let trust = straumr_test_tls::test_trust!(machine, []);
             let url = format!("https://localhost:{port}/");
             let error = refusal(get(connector(trusting(&trust)), &url));
             assert_eq!(
@@ -186,7 +189,7 @@ mod http {
                     .map(straumr_tls::tls::CertificateError::alert),
                 Some(AlertDescription::UnknownCa)
             );
-            straumr_test_support::joined("the peer", patience(), peer);
+            straumr_test_wait::joined("the peer", patience(), peer);
         });
     }
 
@@ -195,12 +198,12 @@ mod http {
     #[cfg(target_os = "linux")]
     #[test]
     fn system_ureq_hostname_exemption() {
-        on_test_machine("http::system_ureq_hostname_exemption", || {
+        on_test_machine("http::system_ureq_hostname_exemption", |machine| {
             // The two keep their own answers, whichever is asked first.
             for lax_first in [true, false] {
                 let (port, der, peer) = serve_on("127.0.0.2");
                 let (second, der2, peer2) = serve_on("127.0.0.2");
-                let trust = straumr_test_support::test_trust!([der, der2]);
+                let trust = straumr_test_tls::test_trust!(machine, [der, der2]);
                 let strict = connector(trusting(&trust));
                 let lax = Trust::system(&trust).dangerously_accept_invalid_hostnames();
                 let lax = connector(trusting(&trust).trust(lax));
@@ -221,8 +224,8 @@ mod http {
                     refusal(refused).certificate().unwrap().reason(),
                     &CertificateReason::NameMismatch
                 );
-                straumr_test_support::joined("the peer", patience(), peer);
-                straumr_test_support::joined("the peer", patience(), peer2);
+                straumr_test_wait::joined("the peer", patience(), peer);
+                straumr_test_wait::joined("the peer", patience(), peer2);
             }
         });
     }
@@ -243,7 +246,7 @@ mod http {
         let error = refusal(get(broken, &url));
         assert!(matches!(error, Error::VerifierUnavailable(_)), "{error:?}");
         assert_eq!(error.certificate(), None);
-        straumr_test_support::joined("the peer", patience(), peer);
+        straumr_test_wait::joined("the peer", patience(), peer);
     }
 
     #[test]

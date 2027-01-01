@@ -415,7 +415,7 @@ fn lookups_do_not_pile_up_behind_readers_that_hang() {
     assert_eq!(begun.load(SeqCst), PLACES);
     // One place is enough for everybody.
     release.send(()).unwrap();
-    straumr_test_support::eventually("a free place", || READERS.reserve().is_ok());
+    straumr_test_wait::eventually("a free place", || READERS.reserve().is_ok());
     for resolver in &resolvers {
         assert_eq!(resolver.lookup(&target).unwrap(), [Route::Direct]);
     }

@@ -164,7 +164,7 @@ mod tests {
     use crate::cipher::{Aes128, Aes256, Cbc};
     use crate::cpu::observed::at_every_level;
     use std::vec::Vec;
-    use straumr_test_support::random::Stream;
+    use straumr_test_base::random::Stream;
 
     /// Every remainder of the eight-block pipeline and the CBC window, plus large buffers.
     fn block_counts() -> Vec<usize> {

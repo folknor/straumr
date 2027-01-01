@@ -181,7 +181,7 @@ fn stop_to_join(
 fn held_command(server: &Path, address: &str, hold: u64) -> Result<Command, Failure> {
     let exe = crate::process::executable()?;
     let mut command = Command::new(
-        straumr_test_support::HostTool::Sh
+        straumr_test_base::HostTool::Sh
             .try_path()
             .map_err(|e| crate::common::Class::Unavailable.error(e))?,
     );

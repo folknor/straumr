@@ -24,7 +24,7 @@ fn target(url: &str) -> Target {
         driver: Driver::Blocking,
         deadline: Cutoff::after(
             Driver::Blocking.try_clock().unwrap(),
-            straumr_test_support::patience(),
+            straumr_test_wait::patience(),
         ),
         requirement: RouteRequirement::Any,
     }
@@ -135,8 +135,7 @@ fn bracketed_ipv6_origin_checks_ip_san_without_sni() {
         .unwrap();
     let peer = std::thread::spawn(move || {
         let accept = || {
-            let socket =
-                straumr_test_host::Peer::accept(&listener, straumr_test_support::patience());
+            let socket = straumr_test_host::Peer::accept(&listener, straumr_test_wait::patience());
             TlsStream::new(socket, Connection::server(&server))
         };
         assert_eq!(accept().unwrap().connection().peer_server_name(), None);

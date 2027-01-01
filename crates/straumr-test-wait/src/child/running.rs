@@ -1,6 +1,6 @@
 //! One owner from the moment a process starts, including while its
 //! pipes are handed to readers and writers.
-use super::{PeerOutput, command, drain, marker};
+use super::{Invocation, PeerOutput, drain};
 use crate::{end_of, look_until, until};
 use std::{
     io::{self, Write},
@@ -125,7 +125,7 @@ pub(super) fn too_much() -> io::Error {
 impl Captured {
     fn start(
         cmd: &mut Command,
-        token: String,
+        token: Option<String>,
         limit: Duration,
         max: Option<usize>,
         pipe: bool,
@@ -147,8 +147,8 @@ impl Captured {
         let a = Arc::clone(&overflow);
         let b = Arc::clone(&overflow);
         let stdout = thread::Builder::new()
-            .spawn(move || drain(out, &token, Some((&ready, &begin)), max, &a))?;
-        let stderr = thread::Builder::new().spawn(move || drain(err, "", None, max, &b))?;
+            .spawn(move || drain(out, token.as_deref(), Some((&ready, &begin)), max, &a))?;
+        let stderr = thread::Builder::new().spawn(move || drain(err, None, None, max, &b))?;
         Ok(Self {
             process,
             stdout,
@@ -170,15 +170,15 @@ impl Captured {
     /// Start a selected test and confirm its identity before waiting
     /// for its network connection. A stale filter fails here.
     pub fn test(
-        test: &str,
-        case: &str,
+        mut invocation: Invocation<'_>,
         input: Vec<u8>,
         max: usize,
         limit: Duration,
     ) -> io::Result<Self> {
+        let test = invocation.case.test;
         let mut peer = Self::start(
-            &mut command(test, case),
-            marker(test, case),
+            &mut invocation.command,
+            Some(invocation.case.marker()),
             limit,
             Some(max),
             true,
@@ -268,14 +268,14 @@ pub fn exchange(
     max: usize,
     limit: Duration,
 ) -> io::Result<PeerOutput> {
-    let mut peer = Captured::start(cmd, String::new(), limit, Some(max), true)?;
+    let mut peer = Captured::start(cmd, None, limit, Some(max), true)?;
     peer.send(input.to_vec())?;
     peer.finish(&[]).map(|(output, _)| output)
 }
 
 pub(super) fn supervise(
     cmd: &mut Command,
-    token: String,
+    token: Option<String>,
     limit: Duration,
     steps: &[&dyn Fn()],
 ) -> io::Result<(PeerOutput, [bool; 2])> {

@@ -2,9 +2,8 @@
 //! the stream, over TLS with its goodbye. A clone of each socket is held, so that only a
 //! real shutdown ends it, and not the drop of the WebSocket.
 
+use straumr_test_tls::{Loopback, unverified_loopback};
 use straumr_test_ws::frames as common;
-#[path = "support/tls.rs"]
-mod tls;
 
 use std::{
     io::{self, Read, Write},
@@ -15,7 +14,7 @@ use std::{
 
 use common::{client_frame, close_payload, server_frame};
 use straumr_test_host::Peer;
-use straumr_test_support::patience;
+use straumr_test_wait::patience;
 use straumr_tls::{TlsStream, tls::Connection as Tls};
 use straumr_ws::{
     ClientHandshake, Connection, Error, Keepalive, Message, WsError,
@@ -37,13 +36,10 @@ fn secured(
     near: TimedSocket,
     far: TimedSocket,
 ) -> (TlsStream<TimedSocket>, TlsStream<TimedSocket>) {
-    let (server, client) = tls::configs();
+    let Loopback { server, client } = unverified_loopback();
     let far = thread::spawn(move || TlsStream::new(far, Tls::server(&server)).unwrap());
     let near = TlsStream::new(near, Tls::client(&client).unwrap()).unwrap();
-    (
-        near,
-        straumr_test_support::joined("the far", patience(), far),
-    )
+    (near, straumr_test_wait::joined("the far", patience(), far))
 }
 
 fn server() -> Connection {
@@ -82,7 +78,7 @@ where
     assert_eq!(heard, expected.concat());
     far.write_all(b"more that nobody wants").unwrap();
     end(&mut far);
-    straumr_test_support::joined("the ending", patience(), ending).unwrap();
+    straumr_test_wait::joined("the ending", patience(), ending).unwrap();
     // It has waited for the client's end, or these would still be there.
     drop(far);
     let mut left = Vec::new();
@@ -129,7 +125,7 @@ fn a_client_ends_its_stream_behind_the_server() {
     ws.finish().unwrap();
     ws.shutdown().unwrap();
     ws.shutdown().unwrap();
-    straumr_test_support::joined("the peer", patience(), peer);
+    straumr_test_wait::joined("the peer", patience(), peer);
 }
 
 /// The Close came through `read`, which has answered it.
@@ -146,7 +142,7 @@ fn a_server_ends_its_stream_after_it_has_read_the_close() {
         far
     });
     ws.shutdown().unwrap();
-    straumr_test_support::joined("the peer", patience(), peer);
+    straumr_test_wait::joined("the peer", patience(), peer);
 }
 
 /// It keeps the stream open for ever, in either role.
@@ -215,7 +211,7 @@ fn a_violation_is_told_to_both_ends() {
         ws.shutdown().unwrap();
         // Without a read before it, the normal Close was out first.
         let code = if read_first { 1002 } else { 1000 };
-        let (heard, _far) = straumr_test_support::joined("the peer", patience(), peer);
+        let (heard, _far) = straumr_test_wait::joined("the peer", patience(), peer);
         assert_eq!(heard, server_frame(8, true, &close_payload(code, "")));
     }
 }

@@ -1,7 +1,7 @@
 use super::*;
 use crate::rng::RngCore;
 mod interop;
-use straumr_test_support::{from_hex, from_hex_vec};
+use straumr_test_base::{from_hex, from_hex_vec};
 
 #[track_caller]
 fn equal(case: impl core::fmt::Display, field: &str, actual: &[u8], expected: &[u8]) {

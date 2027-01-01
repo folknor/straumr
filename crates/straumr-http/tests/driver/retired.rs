@@ -22,7 +22,7 @@ use straumr_http::{
     BlockingClient, BlockingResponse, Config, ErrorKind, NonZeroDuration, ProtocolPolicy, Request,
 };
 use straumr_test_host::{Peer, read_head};
-use straumr_test_support::patience;
+use straumr_test_wait::patience;
 
 static EVENTS: Mutex<Option<mpsc::Sender<Event>>> = Mutex::new(None);
 
@@ -37,7 +37,7 @@ fn failed(failure: HttpFailure) -> End {
 
 // A request is answered, and then the peer says this to a connection that nobody
 // uses. No error of any request has it.
-straumr_test_support::isolated_test!(
+straumr_test_wait::isolated_test!(
     a_connection_that_fails_while_idle_tells_why,
     run_a_connection_that_fails_while_idle_tells_why
 );
@@ -132,7 +132,7 @@ fn run_a_connection_that_fails_while_idle_tells_why() {
         };
         assert!(event == expected, "{event:?}, expected {expected:?}");
         drop(seen);
-        straumr_test_support::joined("the server", patience(), server);
+        straumr_test_wait::joined("the server", patience(), server);
     }
 
     // A head that is refused is told here too, and not only to its caller. This one
@@ -168,7 +168,7 @@ fn run_a_connection_that_fails_while_idle_tells_why() {
             end: failed(HttpFailure::Protocol),
         }
     );
-    straumr_test_support::joined("the server", patience(), server);
+    straumr_test_wait::joined("the server", patience(), server);
 
     a_failed_write_that_nobody_waits_for();
 }

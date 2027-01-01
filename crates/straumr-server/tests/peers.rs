@@ -73,7 +73,7 @@ fn echo_once() -> (thread::JoinHandle<()>, String) {
 }
 #[test]
 fn curl_posts() {
-    let Some(curl) = straumr_test_support::test_peer(straumr_test_support::HostTool::Curl) else {
+    let Some(curl) = straumr_test_base::test_peer(straumr_test_base::HostTool::Curl) else {
         return;
     };
     let (server, url) = echo_once();
@@ -97,11 +97,11 @@ fn curl_posts() {
         .unwrap();
     assert!(curl.status.success(), "{curl:?}");
     assert_eq!(curl.stdout, b"abc");
-    straumr_test_support::joined("server", straumr_test_support::patience(), server);
+    straumr_test_wait::joined("server", straumr_test_wait::patience(), server);
 }
 #[test]
 fn node_posts() {
-    let Some(node) = straumr_test_support::test_peer(straumr_test_support::HostTool::Node) else {
+    let Some(node) = straumr_test_base::test_peer(straumr_test_base::HostTool::Node) else {
         return;
     };
     let (server, url) = echo_once();
@@ -118,13 +118,13 @@ fn node_posts() {
         .unwrap();
     assert!(node.status.success(), "{node:?}");
     assert_eq!(node.stdout, b"onetwo");
-    straumr_test_support::joined("server", straumr_test_support::patience(), server);
+    straumr_test_wait::joined("server", straumr_test_wait::patience(), server);
 }
 #[test]
 fn websocket() {
     use straumr_ws::{Connection, ServerHandshake, blocking::WebSocket};
     let (l, a) = socket();
-    let mut peer = TcpStream::connect_timeout(&a, straumr_test_support::patience()).unwrap();
+    let mut peer = TcpStream::connect_timeout(&a, straumr_test_wait::patience()).unwrap();
     let mut server = App::default();
     server.routes.add(
         straumr_server::Method::GET,
@@ -269,7 +269,7 @@ fn tls_callback() {
     let task = thread::spawn(move || {
         let handshake = Deadline::after(
             straumr_base::time::Reading::system(),
-            straumr_test_support::patience(),
+            straumr_test_wait::patience(),
         );
         let socket = Bounded {
             socket: Socket::new(l.accept().unwrap().0).unwrap(),
@@ -291,7 +291,7 @@ fn tls_callback() {
         .build()
         .unwrap();
     let mut s = TlsStream::new(
-        TcpStream::connect_timeout(&a, straumr_test_support::patience()).unwrap(),
+        TcpStream::connect_timeout(&a, straumr_test_wait::patience()).unwrap(),
         Connection::client(&cfg).unwrap(),
     )
     .unwrap();
@@ -301,5 +301,5 @@ fn tls_callback() {
     let mut out = String::new();
     s.read_to_string(&mut out).unwrap();
     assert!(out.ends_with("done"));
-    straumr_test_support::joined("task", straumr_test_support::patience(), task);
+    straumr_test_wait::joined("task", straumr_test_wait::patience(), task);
 }

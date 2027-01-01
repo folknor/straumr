@@ -48,8 +48,8 @@ fn rsa_pss_spki_rejects_unsupported_and_damaged_parameters() {
 
 #[test]
 fn raw_fields_keep_absence_distinct_from_null_and_empty_sequences() {
+    use straumr_test_base::from_hex_vec;
     use straumr_test_crypto::pss::{Null, hash_field, identifier, mask_field};
-    use straumr_test_support_unobserved::from_hex_vec;
     let hash = algorithm_oid::ID_SHA256;
     assert_eq!(identifier(&[]), from_hex_vec("300b 06092a864886f70d01010a"));
     assert_eq!(

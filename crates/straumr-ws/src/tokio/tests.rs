@@ -82,7 +82,7 @@ fn observer_can_access_the_other_half_after_a_turn() {
         });
     }
 
-    straumr_test_support::observe(
+    straumr_test_events::observe(
         |e| observe(e.get().unwrap()),
         || {
             let runtime = ::tokio::runtime::Builder::new_current_thread()

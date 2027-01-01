@@ -15,6 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 use straumr_fuzz_engine::wire::{Cue, code};
+use straumr_test_wire::http2 as h2;
 
 use futures_lite::future;
 use straumr_base::time::{Clock, Sleep};
@@ -172,27 +173,32 @@ impl Script {
             exchanges: vec![Answer::default(); count],
             ..Self::default()
         };
-        let ping = [0, 0, 8, 6, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8];
+        let ping = h2::built(h2::PING, 0, 0, &[1, 2, 3, 4, 5, 6, 7, 8]);
         for x in 0..count {
             if plan.interim {
                 script.push(None, &ping);
-                script.frame(x, 1, 4, &[0x08, 3, b'1', b'0', b'3']);
+                script.frame(
+                    x,
+                    h2::HEADERS,
+                    h2::END_HEADERS,
+                    &[0x08, 3, b'1', b'0', b'3'],
+                );
             }
             let head: &[u8] = if plan.status(x) == 413 {
                 &[0x08, 3, b'4', b'1', b'3']
             } else {
                 &[0x88]
             };
-            script.frame(x, 1, 4, head);
+            script.frame(x, h2::HEADERS, h2::END_HEADERS, head);
             script.exchanges[x].head = ScriptBytes(script.bytes.len());
         }
         for (n, &size) in sizes.iter().enumerate() {
             for x in 0..count {
-                script.frame(x, 0, 0, &filled(x, n, size));
+                script.frame(x, h2::DATA, 0, &filled(x, n, size));
             }
         }
         for x in 0..count {
-            script.frame(x, 0, 1, &[]);
+            script.frame(x, h2::DATA, h2::END_STREAM, &[]);
             script.exchanges[x].complete = Some(ScriptBytes(script.bytes.len()));
         }
         script
@@ -200,11 +206,11 @@ impl Script {
 
     fn frame(&mut self, x: usize, kind: u8, flags: u8, payload: &[u8]) {
         let stream = u8::try_from(2 * x + 1).unwrap();
-        let len = u8::try_from(payload.len()).unwrap();
+        let header = h2::header(payload.len(), kind, flags, u32::from(stream));
         // It is known whose frame it is once all of its header is there.
-        self.push(None, &[0, 0, len, kind, flags, 0, 0, 0]);
-        self.push((kind == 0).then_some(x), &[stream]);
-        if kind == 0 {
+        self.push(None, &header[..8]);
+        self.push((kind == h2::DATA).then_some(x), &header[8..]);
+        if kind == h2::DATA {
             self.piece(x, payload);
         } else {
             self.push(Some(x), payload);
@@ -218,7 +224,7 @@ fn held(faults: &Faults) -> u64 {
 }
 
 /// What a server of HTTP/2 sends unasked.
-const SETTINGS: &[u8] = &[0, 0, 0, 4, 0, 0, 0, 0, 0];
+const SETTINGS: &[u8] = &h2::header(0, h2::SETTINGS, 0, 0);
 
 /// Whether there is a request, or as much of it as there will ever be.
 fn asked(output: &[u8], lost: bool) -> bool {
@@ -229,14 +235,13 @@ fn asked(output: &[u8], lost: bool) -> bool {
 fn streams(output: &[u8]) -> usize {
     let mut rest = output.get(24..).unwrap_or_default();
     let mut count = 0;
-    while let [a, b, c, kind, ..] = *rest {
+    while rest.len() >= 4 {
         straumr_fuzz_engine::turn();
-        let len = usize::from(a) << 16 | usize::from(b) << 8 | usize::from(c);
-        let Some(next) = rest.get(9 + len..) else {
+        let Some(frame) = h2::frame(rest) else {
             break;
         };
-        count += usize::from(kind == 1);
-        rest = next;
+        count += usize::from(frame.kind == h2::HEADERS);
+        rest = &rest[frame.len..];
     }
     count
 }

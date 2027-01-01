@@ -14,6 +14,47 @@ use straumr_pki::{
 use straumr_test_support::{FIXTURE, UnixValidity};
 use straumr_tls::tls::{Identity, SigningKey, Trust};
 
+// Only the calling test knows whether system-trust is enabled. Enabling
+// it on this fixture would change the feature sets under test.
+#[doc(hidden)]
+pub use straumr_pki as __pki;
+#[doc(hidden)]
+pub use straumr_test_support::TestMachine;
+
+/// Load system trust within on_test_machine, checking the bundle at use.
+#[macro_export]
+macro_rules! test_trust {
+    ($machine:expr, $roots:expr) => {{
+        $crate::TestMachine::check($machine);
+        $crate::__pki::SystemTrust::with_extra_roots($roots).unwrap()
+    }};
+}
+
+/// A localhost client with the caller's trust and the public policy.
+pub fn localhost_client(trust: Trust) -> straumr_tls::tls::ClientTarget {
+    use straumr_tls::tls::{ClientConfig, ClientPolicy};
+    ClientConfig::builder(ClientPolicy::public(), trust)
+        .server_name("localhost")
+        .build()
+        .unwrap()
+}
+
+pub struct Loopback {
+    pub client: straumr_tls::tls::ClientTarget,
+    pub server: straumr_tls::tls::ServerConfig,
+}
+
+/// For transport tests that deliberately bypass certificate verification.
+pub fn unverified_loopback() -> Loopback {
+    use straumr_tls::tls::{ServerConfig, ServerPolicy};
+    let client = localhost_client(Trust::dangerously_accept_invalid_certificates());
+    let identity = ServerCertificate::loopback(&[]).identity();
+    let server = ServerConfig::builder(ServerPolicy::public(), identity)
+        .build()
+        .unwrap();
+    Loopback { client, server }
+}
+
 /// For a certificate whose dates are not what a test is about.
 pub fn validity() -> Validity {
     between(FIXTURE)
@@ -65,7 +106,7 @@ pub fn identity(kind: KeyKind) -> (SigningKey, Certificate, String, RootCertStor
         KeyKind::Rsa | KeyKind::Pss(_) => SigningKey::Rsa(
             straumr_crypto::keys::PrivateKeyReadOptions::new()
                 .pem_format(straumr_crypto::keys::PrivateFormat::Pkcs1)
-                .read_pem_as::<RsaPrivateKey>(straumr_test_support::pem::RSA_2048)
+                .read_pem_as::<RsaPrivateKey>(straumr_test_base::pem::RSA_2048)
                 .unwrap(),
         ),
         KeyKind::Ec(curve) => {

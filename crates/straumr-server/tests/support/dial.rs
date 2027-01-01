@@ -5,7 +5,6 @@ pub trait Dial: Sized {
 }
 impl Dial for tokio::net::TcpStream {
     async fn dial(addr: SocketAddr) -> io::Result<Self> {
-        straumr_test_support::woken_within(straumr_test_support::patience(), Self::connect(addr))
-            .await?
+        straumr_test_wait::woken_within(straumr_test_wait::patience(), Self::connect(addr)).await?
     }
 }

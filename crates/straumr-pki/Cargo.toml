@@ -52,6 +52,8 @@ windows-sys = { workspace = true, features = ["Win32_Foundation"] }
 [dev-dependencies]
 straumr-test-crypto.workspace = true
 straumr-diagnostics = { workspace = true, features = ["observer"] }
+straumr-test-base.workspace = true
+straumr-test-events.workspace = true
 straumr-test-support.workspace = true
 # For the format of the x509-limbo corpus, whose objects are read without leeway.
 serde = { workspace = true, features = ["derive"] }

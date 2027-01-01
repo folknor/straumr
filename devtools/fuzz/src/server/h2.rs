@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::{Entry, Fields, Got, Outcome, UPGRADE};
 use straumr_fuzz_engine::Seed;
-use straumr_test_support::http2::{
+use straumr_test_wire::http2::{
     ACK, CONTINUATION, DATA, END_HEADERS, END_STREAM, Frame, GOAWAY, HEADERS, PING, RESET,
     SETTINGS, Sections, WINDOW, built, frame, number,
 };
@@ -19,7 +19,7 @@ const FRAME: usize = 16_384;
 const WINDOW_SIZE: u64 = 65_535;
 const REFUSED_STREAM: u32 = 7;
 
-fn named(fields: Vec<straumr_test_support::hpack::Field>) -> Fields {
+fn named(fields: Vec<straumr_test_wire::hpack::Field>) -> Fields {
     fields
         .into_iter()
         .map(|field| {

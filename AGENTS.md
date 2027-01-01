@@ -61,7 +61,11 @@ So do not be timid:
 | `crates/straumr-diagnostics` | Common view and delivery of each crate's own structured reports to an observer or the application logger |
 | `crates/straumr-host` | System and Tokio clocks, timers, waits, sockets and TCP options, DNS, named threads, process supervision and reaping |
 | `crates/straumr-test-crypto` | Unpublished deterministic fixture streams, keys and raw PSS fields for tests, fuzzers and bench instruments |
-| `crates/straumr-test-support` | Unpublished helpers for isolated filesystems, host dependencies, a manual clock, hang guards, the dates of test certificates, the diagnostics that one thread hears, allocation counts, a look at freed memory, hex and fixed streams of numbers in workspace tests |
+| `crates/straumr-test-base` | Unpublished host tools, scratch directories, test settings, shared PEM files, allocation probes, socket backpressure, hex and deterministic numbers |
+| `crates/straumr-test-compiler` | Unpublished compiler and target probes for the CPU tests of straumr-crypto |
+| `crates/straumr-test-events` | Unpublished observers for one thread or one process |
+| `crates/straumr-test-support` | Unpublished manual clock, test certificate dates, guide checks and isolated machine trust |
+| `crates/straumr-test-wire` | Unpublished HTTP wire references, including optional content codings |
 | `crates/straumr-test-host` | Unpublished test helpers built on straumr-host, including socket peers and servers, HTTP heads, closed ports, thread roles and clocks that use the system timer |
 | `crates/straumr-test-http1` | Unpublished drivers of HTTP/1.1 connections and the reference parser that they are held to, for the tests of straumr-http-core and the fuzzers |
 | `crates/straumr-test-ws` | Unpublished helpers for straumr-ws tests and fuzzers, including a client with repeatable masks, frame builders and connection drivers in `frames`, and a scripted stream in `line` |

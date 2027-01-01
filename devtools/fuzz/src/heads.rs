@@ -15,7 +15,7 @@ use straumr_http_core::{
     },
 };
 use straumr_test_http1::reference_input;
-use straumr_test_support::http1::{
+use straumr_test_wire::http1::{
     Framing, ResponseBody, ResponseVerdict, Section, Seen, Then, field_section, request_head,
     response_verdict, target_ok,
 };

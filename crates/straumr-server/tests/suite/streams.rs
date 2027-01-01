@@ -18,7 +18,7 @@ use straumr_server::{
     web::{self, App, BodyFilter, Config, ContextInfo, Reply, sse},
 };
 use straumr_test_host::Peer;
-use straumr_test_support::patience;
+use straumr_test_wait::patience;
 use support::BEYOND;
 #[cfg(feature = "tokio")]
 use tokio::io::AsyncWriteExt as _;
@@ -126,7 +126,7 @@ fn get_seen(
             served.err().map(|ended| (ended.cause, ended.error.kind()))
         });
         read(&mut peer);
-        straumr_test_support::joined("server", patience(), serving)
+        straumr_test_wait::joined("server", patience(), serving)
     };
     let (body, whole) = body(&out);
     (body, whole, ended)

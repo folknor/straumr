@@ -187,7 +187,7 @@ mod tests {
             check(words);
             check(words.map(|w: u64| !w));
         }
-        let mut s = straumr_test_support::random::Stream::seeded(0x0123_4567_89ab_cdef);
+        let mut s = straumr_test_base::random::Stream::seeded(0x0123_4567_89ab_cdef);
         for _ in 0..1000 {
             check(core::array::from_fn(|_| s.word()));
         }

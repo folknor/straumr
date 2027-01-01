@@ -31,7 +31,7 @@ use straumr_sftp::AttrPatch;
 use straumr_sftp::proto::kinds::{CLOSE, EXTENDED, FSTAT, OPEN, STAT, WRITE};
 use straumr_sftp::tokio::Sftp;
 use straumr_sftp::{Error, Publication, SessionOptions, UploadOptions};
-use straumr_test_support::{eventually_async, paused};
+use straumr_test_wait::{eventually_async, paused};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, DuplexStream, ReadBuf};
 use tokio::sync::Notify;
 
@@ -98,8 +98,7 @@ fn chunks_are_sent_while_the_source_waits() {
         })
         .await;
         let upload = sftp.upload(common::remote("/a"), InStep(arrived, 5));
-        let sent =
-            straumr_test_support::woken_within(straumr_test_support::patience(), upload).await;
+        let sent = straumr_test_wait::woken_within(straumr_test_wait::patience(), upload).await;
         assert_eq!(
             sent.unwrap().unwrap().end.get(),
             5 * sftp.transfer_limits().write_bytes.get() as u64
@@ -160,8 +159,7 @@ fn a_lost_connection_ends_an_upload_that_waits_for_its_source() {
         // One chunk and a bit, then silence. The server hangs up on the chunk.
         writer.write_all(&pattern(40_000)).await.unwrap();
         let upload = sftp.upload(common::remote("/a"), source);
-        let result =
-            straumr_test_support::woken_within(straumr_test_support::patience(), upload).await;
+        let result = straumr_test_wait::woken_within(straumr_test_wait::patience(), upload).await;
         assert!(matches!(result.unwrap(), Err(Error::Closed(_))));
     });
 }

@@ -224,7 +224,7 @@ pub type HmacSha256 = Hmac<super::Sha256>;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use straumr_test_support::from_hex;
+    use straumr_test_base::from_hex;
 
     /// Two chaining values, and beside each, in no more than its alignment, the kernel
     /// that goes on with it.

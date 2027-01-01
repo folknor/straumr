@@ -555,7 +555,7 @@ mod tests {
 
     #[test]
     fn digit_round_trip() {
-        let mut s = straumr_test_support::random::Stream::seeded(7);
+        let mut s = straumr_test_base::random::Stream::seeded(7);
         for l in [1usize, 2, 7, 16, 17, 32, 51] {
             let x: Vec<Limb> = (0..l).map(|_| s.word()).collect();
             let d = (64 * l).div_ceil(52);
@@ -593,7 +593,7 @@ mod tests {
         let Some(isa) = Avx512Ifma::get() else {
             return;
         };
-        let mut s = straumr_test_support::random::Stream::seeded(99);
+        let mut s = straumr_test_base::random::Stream::seeded(99);
         for round in 0..2000 {
             let mut lanes = [0u64; 24];
             for (j, x) in lanes.iter_mut().enumerate().take(23) {

@@ -80,7 +80,7 @@ fn the_readers_agree() {
             );
         }
     };
-    let mut x = straumr_test_support::random::Stream::seeded(0x9e37_79b9_7f4a_7c15u64);
+    let mut x = straumr_test_base::random::Stream::seeded(0x9e37_79b9_7f4a_7c15u64);
     let mut next = move || x.word();
     for der in &names {
         agree(der);

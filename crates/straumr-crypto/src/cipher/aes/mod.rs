@@ -291,7 +291,7 @@ fn key_expansion<const K: usize, const R: usize>(
 mod tests {
     use super::*;
     use soft::{aes_round_soft, inv_mix_columns, inv_shift_rows, sub_layer};
-    use straumr_test_support::from_hex;
+    use straumr_test_base::from_hex;
 
     #[cfg(target_arch = "x86_64")]
     #[test]
@@ -336,7 +336,7 @@ mod tests {
         assert_eq!(block, from_hex::<16>("00112233445566778899aabbccddeeff"));
     }
 
-    use straumr_test_support::random::Stream;
+    use straumr_test_base::random::Stream;
 
     crate::cpu::observed::kernel_suite! {
         fn known_answers_at_every_level => aes_vectors;

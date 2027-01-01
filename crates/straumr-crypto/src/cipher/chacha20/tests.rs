@@ -1,5 +1,5 @@
 use super::*;
-use straumr_test_support::from_hex;
+use straumr_test_base::from_hex;
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]

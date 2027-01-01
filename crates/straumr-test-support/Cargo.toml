@@ -6,34 +6,13 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
-[features]
-# On by default, since most tests that hear events need it. The benchmarks turn it
-# off: with an observer in the build, every crate gathers what it could tell.
-default = ["observer"]
-# What the diagnostics tell on one thread.
-observer = ["straumr-diagnostics/observer"]
-# Tests on a runtime of Tokio, with time that stands still or runs.
-tokio = ["straumr-test-wait/tokio"]
-
-[dev-dependencies]
-# Only the tests of the observers use events of the host.
-straumr-host.workspace = true
-zlib-rs.workspace = true
-
 [dependencies]
 straumr-base.workspace = true
-crc32fast.workspace = true
-twox-hash.workspace = true
-mbrotli.workspace = true
-straumr-diagnostics.workspace = true
-# How a test waits. It is apart for the crates that this one is built on.
+straumr-test-base.workspace = true
 straumr-test-wait.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["fs"] }
-
-[target.'cfg(target_os = "linux")'.dependencies]
-rustix = { workspace = true, features = ["process"] }
 
 [lints]
 workspace = true

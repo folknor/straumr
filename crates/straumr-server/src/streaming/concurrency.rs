@@ -843,9 +843,9 @@ mod tests {
     #[test]
     fn a_queue_with_no_room_or_no_time_is_none() {
         for (parallel, waiting, timeout) in [
-            (0, 5, straumr_test_support::patience().into()),
+            (0, 5, straumr_test_wait::patience().into()),
             (0, 5, Timeout::Off),
-            (1, 0, straumr_test_support::patience().into()),
+            (1, 0, straumr_test_wait::patience().into()),
             (1, 5, Duration::ZERO.into()),
         ] {
             let limit = Concurrency::new(parallel).queue(waiting, timeout);
@@ -893,7 +893,7 @@ mod tests {
         let limit = Concurrency::new(1).queue_clock(
             clock.clone(),
             5,
-            Timeout::After(straumr_test_support::patience()),
+            Timeout::After(straumr_test_wait::patience()),
         );
         let place = limit.acquire_blocking().unwrap();
         let error = now(&limit).unwrap().unwrap_err();
@@ -958,7 +958,7 @@ mod tests {
         let start = Instant::now();
         while good.rung() == 0 || bad.rung() == 0 {
             assert!(
-                start.elapsed() < straumr_test_support::patience(),
+                start.elapsed() < straumr_test_wait::patience(),
                 "nobody keeps the time"
             );
             thread::yield_now();
@@ -971,7 +971,7 @@ mod tests {
     /// the end every place is back.
     #[test]
     fn a_crowd_never_has_more_places_than_there_are() {
-        let limit = Concurrency::new(3).queue(64, Timeout::After(straumr_test_support::patience()));
+        let limit = Concurrency::new(3).queue(64, Timeout::After(straumr_test_wait::patience()));
         let (inside, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
         let (tx, served) = mpsc::channel();
         thread::scope(|scope| {

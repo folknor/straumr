@@ -47,8 +47,8 @@ fn driver_override_redirect() {
             .unwrap(),
         "ok"
     );
-    straumr_test_support::joined("the peer", patience(), t);
-    straumr_test_support::joined("the peer", patience(), peer);
+    straumr_test_wait::joined("the peer", patience(), t);
+    straumr_test_wait::joined("the peer", patience(), peer);
 }
 
 #[test]
@@ -110,7 +110,7 @@ fn driver_manual_redirect_and_cross_origin_secrets() {
         assert_eq!(r.status, 307);
         assert_eq!(r.redirect_refused, refusal);
         assert_eq!(r.text().unwrap(), "stay");
-        straumr_test_support::joined("the peer", patience(), t);
+        straumr_test_wait::joined("the peer", patience(), t);
     }
 }
 
@@ -149,7 +149,7 @@ fn driver_duplicate_locations_are_refused_only_for_followed_statuses() {
         })
         .unwrap();
         let result = client.send(Request::get(&url).build().unwrap());
-        straumr_test_support::joined("the peer", patience(), peer);
+        straumr_test_wait::joined("the peer", patience(), peer);
         let response = result.unwrap();
         assert_eq!(response.status, status);
         assert_eq!(
@@ -199,7 +199,7 @@ fn driver_a_redirect_that_cannot_be_followed_is_the_response() {
         };
         assert_eq!(response.redirect_refused, Some(reason), "{location}");
         assert_eq!(response.text().unwrap(), "stay");
-        straumr_test_support::joined("the peer", patience(), t);
+        straumr_test_wait::joined("the peer", patience(), t);
     }
     // Somebody appends what a download gives. No redirect gets that far.
     let (url, t) = server(|mut s| {
@@ -218,7 +218,7 @@ fn driver_a_redirect_that_cannot_be_followed_is_the_response() {
     assert_eq!(error.kind(), ErrorKind::Resume);
     assert_eq!(error.dispatch(), Some(Dispatch::Sent));
     assert!(!error.unprocessed());
-    straumr_test_support::joined("the peer", patience(), t);
+    straumr_test_wait::joined("the peer", patience(), t);
 }
 
 /// The POST was acted on. That the lookup after it sent nothing must not make
@@ -259,7 +259,7 @@ fn driver_a_failure_behind_a_redirect_is_about_the_whole_call() {
     assert_eq!(error.dispatch(), Some(Dispatch::Sent));
     assert!(error.redirected() && !error.unprocessed());
     assert_eq!(error.connection_reused(), None);
-    straumr_test_support::joined("the peer", patience(), t);
+    straumr_test_wait::joined("the peer", patience(), t);
 
     // The same failure of a first request.
     let error = c

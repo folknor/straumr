@@ -15,7 +15,7 @@ use straumr_http_core::{
         ResponseHeadRef, ServerConn, ServerEvent, parse_request_head, parse_response_head,
     },
 };
-use straumr_test_support::{Counting, Measured, measure};
+use straumr_test_base::{Counting, Measured, measure};
 
 #[global_allocator]
 static GLOBAL: Counting = Counting;

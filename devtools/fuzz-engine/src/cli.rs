@@ -330,10 +330,10 @@ mod tests {
             }
             "dead-input" | "dead-seed" | "idle" | "reported" => {
                 let parent = env::var_os(watchdog::WORKER).is_none();
-                let scratch = parent.then(|| straumr_test_support::Scratch::new("worker-exit"));
+                let scratch = parent.then(|| straumr_test_base::Scratch::new("worker-exit"));
                 let root = scratch
                     .as_ref()
-                    .map_or(Path::new("."), straumr_test_support::Scratch::path);
+                    .map_or(Path::new("."), straumr_test_base::Scratch::path);
                 let args = ["--exact", "cli::tests::runner_protocol", "--nocapture"];
                 let result = watchdog::supervise(
                     root,

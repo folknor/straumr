@@ -51,18 +51,15 @@ fn an_idle_thread_ends_with_its_pool() {
         let threads = Threads::new(idle);
         let (job, seen) = witness();
         assert!(threads.submit(job).is_ok());
-        assert_eq!(
-            seen.recv_timeout(straumr_test_support::patience()),
-            Ok("ran")
-        );
-        straumr_test_support::eventually("an idle worker", || threads.idle() > 0);
+        assert_eq!(seen.recv_timeout(straumr_test_wait::patience()), Ok("ran"));
+        straumr_test_wait::eventually("an idle worker", || threads.idle() > 0);
         drop(threads.reserve().unwrap());
         assert_eq!(threads.started(), 1);
         // real-time: a wait for so long that ends too early does so at once, most likely.
         assert!(seen.recv_timeout(Duration::from_millis(20)).is_err());
         drop(threads);
         assert_eq!(
-            seen.recv_timeout(straumr_test_support::patience()),
+            seen.recv_timeout(straumr_test_wait::patience()),
             Ok("ended")
         );
     }
@@ -102,7 +99,7 @@ fn a_reserved_thread_outlives_its_idle_time_and_then_ends() {
     reserved.run(job);
     for expected in ["ran", "ended"] {
         assert_eq!(
-            seen.recv_timeout(straumr_test_support::patience()),
+            seen.recv_timeout(straumr_test_wait::patience()),
             Ok(expected)
         );
     }
@@ -137,7 +134,7 @@ fn a_thread_reserved_in_vain_is_free_again_at_once() {
     let (tx, rx) = mpsc::channel();
     let again = threads.reserve().expect("the same thread");
     again.run(Box::new(move || tx.send(()).unwrap()));
-    rx.recv_timeout(straumr_test_support::patience()).unwrap();
+    rx.recv_timeout(straumr_test_wait::patience()).unwrap();
 }
 
 /// It takes an idle one only if there are more of them.

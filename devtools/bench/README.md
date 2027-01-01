@@ -74,6 +74,11 @@ real duration.
 
 ## Fixtures and comparisons
 
+The HTTP/2 client and server load peers append the nine-byte header from
+`straumr-test-wire` in one operation. Earlier versions appended three parts.
+The workload, legal frame bytes, validation and measurement window are unchanged,
+so the runs remain comparable. The cost of the append itself may differ.
+
 [layout.py](catalog/layout.py) expands the repeated TLS and PKI bindings
 and supplies the required staged files to the fixture author. Directory
 and seed tokens are stable inputs. A key's reported identity comes from

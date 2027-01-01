@@ -19,9 +19,9 @@ use straumr_proxy::model::{
 };
 use straumr_proxy::telemetry::Event;
 use straumr_proxy::{HttpConnector, Proxy, ProxyConnector, Resolver, Route, Target};
+use straumr_test_events::process_events;
 use straumr_test_host::Peer;
-use straumr_test_support::patience;
-use straumr_test_support::process_events;
+use straumr_test_wait::patience;
 use straumr_tls::model::{TlsCause, TlsFailure};
 use support::{head_so_far, serve};
 
@@ -31,7 +31,7 @@ use support::{head_so_far, serve};
 mod reentry {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-    use straumr_test_support::{patience, watched};
+    use straumr_test_wait::{patience, watched};
 
     static NEXT: Mutex<Option<Resolver>> = Mutex::new(None);
     static DIRECT: AtomicBool = AtomicBool::new(false);
@@ -136,7 +136,7 @@ mod reentry {
     }
 }
 
-straumr_test_support::isolated_test!(
+straumr_test_wait::isolated_test!(
     failures_before_and_after_route_attempts,
     run_failures_before_and_after_route_attempts
 );
@@ -296,7 +296,7 @@ fn run_failures_before_and_after_route_attempts() {
     ];
     assert_eq!(process_events::drain(), told);
     drop(c);
-    straumr_test_support::joined("server", patience(), server);
+    straumr_test_wait::joined("server", patience(), server);
     // What the dialler said gets through the connector's own error too.
     let gone = straumr_test_host::ClosedPort::new().address();
     let proxy = Proxy::parse(&format!("http://{gone}")).unwrap();
@@ -788,7 +788,7 @@ fn helpers_without_an_answer(target: &Target, events: impl Fn() -> Vec<Event>) {
     use std::os::unix::fs::PermissionsExt;
     use straumr_proxy::model::ProxyHelperQuery::{GnomeSettings, NetworkManagerSettings};
     let events = || normalize_helpers(events());
-    let scratch = straumr_test_support::Scratch::new("helpers");
+    let scratch = straumr_test_base::Scratch::new("helpers");
     let install = |name: &str, script: &str| {
         let program = scratch.path().join(name);
         std::fs::write(&program, format!("#!/bin/sh\n{script}\n")).unwrap();
@@ -872,15 +872,15 @@ fn helpers_without_an_answer(target: &Target, events: impl Fn() -> Vec<Event>) {
 }
 
 /// Runs the test again in a process of its own with these variables. True in that one.
-fn alone(test: &str, variables: &[(&str, &str)]) -> bool {
-    use straumr_test_support::child;
-    if child::enter(test, "alone") {
-        return true;
+fn alone(test: &str, variables: &[(&str, &str)]) -> Option<straumr_test_wait::child::Entered> {
+    let case = straumr_test_wait::child::Case::new(test, "alone");
+    if let Some(entered) = case.enter() {
+        return Some(entered);
     }
-    let mut cmd = child::command(test, "alone");
-    cmd.envs(variables.iter().copied());
-    child::run(&mut cmd, test, "alone");
-    false
+    let mut cmd = case.command();
+    cmd.environment([], variables);
+    cmd.run();
+    None
 }
 
 /// The system has no thread for what can hang, and a logger that is told of it asks for the
@@ -893,9 +893,9 @@ fn a_logger_can_ask_for_what_was_refused_a_thread() {
     const TEST: &str = "a_logger_can_ask_for_what_was_refused_a_thread";
     // No thread can have a stack of this size. That of a script has a size of its own.
     let stack = (1_u64 << 62).to_string();
-    if !alone(TEST, &[("RUST_MIN_STACK", &stack)]) {
+    let Some(entered) = alone(TEST, &[("RUST_MIN_STACK", &stack)]) else {
         return;
-    }
+    };
     let _capture = process_events::responding(
         |event| {
             // The one that keeps the time is refused as well, now and then.
@@ -970,7 +970,7 @@ fn a_logger_can_ask_for_what_was_refused_a_thread() {
         });
         assert!(warned);
     }
-    straumr_test_support::child::complete(TEST, "alone");
+    entered.complete();
 }
 
 /// `SystemSettings::read` tells its events itself, but not in the middle of a read that
@@ -982,11 +982,11 @@ fn a_reader_of_the_application_can_read_the_system() {
     use straumr_proxy::{SettingsSource, SystemSettings};
     const TEST: &str = "a_reader_of_the_application_can_read_the_system";
     // There is no helper in it.
-    let scratch = straumr_test_support::Scratch::new("reader");
+    let scratch = straumr_test_base::Scratch::new("reader");
     let path = scratch.path().to_str().unwrap();
-    if !alone(TEST, &[("PATH", path), ("XDG_CURRENT_DESKTOP", "GNOME")]) {
+    let Some(entered) = alone(TEST, &[("PATH", path), ("XDG_CURRENT_DESKTOP", "GNOME")]) else {
         return;
-    }
+    };
     let _capture = process_events::responding(|_| true, |e| reentry::observe(&e));
     let resolver = Resolver::builder()
         .environment([] as [(&str, &str); 0])
@@ -1017,7 +1017,7 @@ fn a_reader_of_the_application_can_read_the_system() {
         ),
         expected
     );
-    straumr_test_support::child::complete(TEST, "alone");
+    entered.complete();
 }
 
 /// The environment has an entry that cannot be read, and the logger that is told of it goes by the
@@ -1026,9 +1026,9 @@ fn a_reader_of_the_application_can_read_the_system() {
 fn a_logger_can_use_the_shared_connector_that_it_hears_of() {
     const TEST: &str = "a_logger_can_use_the_shared_connector_that_it_hears_of";
     const PROXY: &str = "http://proxy.test:3128";
-    if !alone(TEST, &[("HTTPS_PROXY", PROXY), ("NO_PROXY", "a.test,[bad")]) {
+    let Some(entered) = alone(TEST, &[("HTTPS_PROXY", PROXY), ("NO_PROXY", "a.test,[bad")]) else {
         return;
-    }
+    };
     let target = Target::parse("https://logger.test").unwrap();
     let (events, told) = std::sync::mpsc::channel();
     let asked = target.clone();
@@ -1047,7 +1047,7 @@ fn a_logger_can_use_the_shared_connector_that_it_hears_of() {
         index: straumr_proxy::model::BypassIndex::new(1),
     };
     assert_eq!(told.try_iter().collect::<Vec<_>>(), [(skipped, routes)]);
-    straumr_test_support::child::complete(TEST, "alone");
+    entered.complete();
 }
 
 /// The system reaps the children of such an application by itself. A helper has said all
@@ -1067,10 +1067,10 @@ fn a_helper_that_somebody_else_reaped_gives_no_settings() {
     unsafe extern "C" {
         fn signal(signal: std::ffi::c_int, handler: usize) -> usize;
     }
-    if !alone(TEST, &[]) {
+    let Some(entered) = alone(TEST, &[]) else {
         return;
-    }
-    let scratch = straumr_test_support::Scratch::new("reaped");
+    };
+    let scratch = straumr_test_base::Scratch::new("reaped");
     let program = scratch.path().join("gsettings");
     let says = "#!/bin/sh\necho \"org.gnome.system.proxy mode 'none'\"\n";
     std::fs::write(&program, says).unwrap();
@@ -1099,7 +1099,7 @@ fn a_helper_that_somebody_else_reaped_gives_no_settings() {
         }
     ));
     assert!(inner.to_string().contains("SIGCHLD"), "{inner}");
-    straumr_test_support::child::complete(TEST, "alone");
+    entered.complete();
 }
 
 /// All scripts of a program share the places for their threads, however each was made. In a
@@ -1111,9 +1111,9 @@ fn the_scripts_of_a_process_share_their_places() {
         LookupError as Error, PacScript, PacScriptTuning, ScriptFailure, WorkerFailure,
     };
     const TEST: &str = "the_scripts_of_a_process_share_their_places";
-    if !alone(TEST, &[]) {
+    let Some(entered) = alone(TEST, &[]) else {
         return;
-    }
+    };
     let text = "function FindProxyForURL() { return 'DIRECT'; }";
     let time = Duration::from_secs(20);
     let load = |n: usize| match n % 2 {
@@ -1138,7 +1138,7 @@ fn the_scripts_of_a_process_share_their_places() {
         ));
     }
     drop(scripts);
-    straumr_test_support::child::complete(TEST, "alone");
+    entered.complete();
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]

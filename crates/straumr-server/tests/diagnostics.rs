@@ -20,9 +20,10 @@ use straumr_server::{
     tls::{Acceptor, Identity, straumr_tls::tls::ServerConfig},
     web::{self, App, runtime},
 };
+use straumr_test_events::process_events;
 use straumr_test_host::Peer;
-use straumr_test_support::process_events;
-use straumr_test_support::{HandClock, patience};
+use straumr_test_support::HandClock;
+use straumr_test_wait::patience;
 use straumr_tls::tls::{ClientAuth, ClientAuthMode, ServerPolicy};
 
 fn seen<T>(of: impl Fn(Event) -> Option<T>) -> Vec<T> {
@@ -113,7 +114,7 @@ fn on_threads(
     let answers = vec![ask(addrs[0]), ask(addrs[0])];
     stop.shutdown();
     assert_eq!(
-        straumr_test_support::joined("server", patience(), serving).survivors(),
+        straumr_test_wait::joined("server", patience(), serving).survivors(),
         0
     );
     (stop.stats().server(), answers, addrs)
@@ -154,7 +155,7 @@ fn on_tokio(
 }
 
 // They have one application, and listeners of the same number unless somebody sees to that.
-straumr_test_support::isolated_test!(
+straumr_test_wait::isolated_test!(
     servers_that_share_an_app_can_be_told_apart,
     run_servers_that_share_an_app_can_be_told_apart
 );
@@ -224,7 +225,7 @@ fn run_servers_that_share_an_app_can_be_told_apart() {
 }
 
 // Its reader is told nothing it can miss, so somebody else has to say that there are gaps.
-straumr_test_support::isolated_test!(
+straumr_test_wait::isolated_test!(
     a_channel_that_is_full_is_told_to_the_diagnostics,
     run_a_channel_that_is_full_is_told_to_the_diagnostics
 );
@@ -267,7 +268,7 @@ fn run_a_channel_that_is_full_is_told_to_the_diagnostics() {
     });
     assert_eq!(panicked, [3; 5]);
     stop.shutdown();
-    straumr_test_support::joined("server", patience(), serving).unwrap();
+    straumr_test_wait::joined("server", patience(), serving).unwrap();
     drop(events);
 }
 
@@ -284,7 +285,7 @@ fn told(not_after: UnixSecond) -> Vec<Stage> {
     })
 }
 
-straumr_test_support::isolated_test!(
+straumr_test_wait::isolated_test!(
     an_acceptor_says_that_its_certificate_ages,
     run_an_acceptor_says_that_its_certificate_ages
 );
@@ -359,7 +360,7 @@ fn run_an_acceptor_says_that_its_certificate_ages() {
 }
 
 // Of all that an acceptor is given and does, only a new identity makes it build one.
-straumr_test_support::isolated_test!(
+straumr_test_wait::isolated_test!(
     an_acceptor_that_logs_keys_says_so_once_for_each_identity,
     run_an_acceptor_that_logs_keys_says_so_once_for_each_identity
 );
@@ -399,7 +400,7 @@ fn run_an_acceptor_that_logs_keys_says_so_once_for_each_identity() {
     }
 }
 
-straumr_test_support::isolated_test!(
+straumr_test_wait::isolated_test!(
     a_clock_that_fails_is_no_failure_of_the_acceptor,
     run_a_clock_that_fails_is_no_failure_of_the_acceptor
 );

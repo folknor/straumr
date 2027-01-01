@@ -1,3 +1,4 @@
+//! This peer records WebSocket tunnel requests for the family suite. It does not negotiate the proxy suite's fault scripts.
 //! WebSocket upgrades and TLS shutdown across CONNECT tunnels.
 #[path = "../../../straumr-ws/tests/dial/closing.rs"]
 mod closing;
@@ -13,7 +14,8 @@ use std::{
 use straumr_dial::{TlsPeer, TlsPolicy};
 use straumr_proxy::{HttpConnector, Proxy, ProxyConfig, ProxyConnector, Resolver, Route};
 use straumr_test_host::{ClosedPort, Peer, Server, read_head};
-use straumr_test_support::{HandClock, patience};
+use straumr_test_support::HandClock;
+use straumr_test_wait::patience;
 use straumr_tls::{
     TlsStream,
     tls::{Connection, ProtocolVersion},
@@ -208,7 +210,7 @@ fn both_ends_of_a_tunnel_hear_that_the_end_is_meant() {
         "{failure:?}"
     );
     assert_eq!(
-        straumr_test_support::joined("the peer", patience(), peer),
+        straumr_test_wait::joined("the peer", patience(), peer),
         [(true, true); 2]
     );
 }

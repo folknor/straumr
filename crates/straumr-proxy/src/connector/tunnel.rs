@@ -338,8 +338,9 @@ mod tests {
     #[test]
     fn a_blocking_close_without_room_goes_on_later() {
         use io::{Read as _, Write as _};
+        use straumr_test_base::Connection;
         use straumr_test_host::Peer;
-        use straumr_test_support::{Connection, patience};
+        use straumr_test_wait::patience;
         use straumr_tls::tls::{
             ClientConfig, ClientPolicy, Connection as Session, ProtocolVersion, ServerConfig,
             ServerPolicy, Trust,
@@ -347,7 +348,7 @@ mod tests {
         let versions = [ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_3];
         let cases = versions.map(|version| Connection::each().map(move |ends| (version, ends)));
         for (version, Connection { near, far, room }) in cases.into_iter().flatten() {
-            let held = room == straumr_test_support::Room::UntilRead;
+            let held = room == straumr_test_base::Room::UntilRead;
             let trust = Trust::dangerously_accept_invalid_certificates();
             let client = ClientConfig::builder(ClientPolicy::public(), trust);
             let client = client.server_name("localhost").build().unwrap();

@@ -250,7 +250,8 @@ mod tests {
     fn progress_stalls_only_while_armed() {
         use crate::child;
         const NAME: &str = "guard::tests::progress_stalls_only_while_armed";
-        if child::enter(NAME, "stall") {
+        let case = child::Case::new(NAME, "stall");
+        if let Some(_entered) = case.enter() {
             let guard = Progress::with_limit("start", SHORT);
             guard.at(7, "read");
             loop {
@@ -260,13 +261,7 @@ mod tests {
         let guard = Progress::start("start");
         guard.at(1, "write");
         guard.disarm();
-        let result = child::observe(
-            &mut child::command(NAME, "stall"),
-            NAME,
-            "stall",
-            patience(),
-            child::Ends::Dies,
-        );
+        let result = case.command().observe(patience(), child::Ends::Dies);
         assert!(!result.status.success());
         assert!(String::from_utf8_lossy(&result.stderr).contains("round 7 stalled in read"));
     }

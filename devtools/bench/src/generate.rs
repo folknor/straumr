@@ -1,5 +1,4 @@
 //! Maintainer-only fixture authoring. No workload dispatch or measurement.
-extern crate straumr_test_support_unobserved as straumr_test_support;
 
 use std::process::ExitCode;
 use straumr_bench::{common, manifest};

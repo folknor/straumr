@@ -1,7 +1,7 @@
 # Test inputs of the cryptography
 
-The tests of straumr-pki and straumr-tls read rsa2048_test_a.pem, rsa2048_test_b.pem,
-rsa2048_composite_factor.pem and rsa512_selfsigned_key.pem from here as well.
+The shared PEM keys described below live in crates/straumr-test-base/testdata.
+The generation commands here still describe their provenance.
 
 SHA256SUMS records every file here except itself. Review changes against the
 sources before refreshing it from this directory with GNU coreutils.

@@ -102,7 +102,7 @@ async fn a_departed_http1_fallback_allows_a_shared_dial() {
     ways.open(&way).await;
     ways.learn(asked, &way);
     // The empty cursor gives the idle pump EOF.
-    straumr_test_support::eventually_async("idle HTTP/1 EOF", async || {
+    straumr_test_wait::eventually_async("idle HTTP/1 EOF", async || {
         ways.pool.lock()[&ways.key].connections[0].entry.leaving()
     })
     .await;

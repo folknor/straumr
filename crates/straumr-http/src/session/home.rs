@@ -136,7 +136,7 @@ fn run_on(runtime: &tokio::runtime::Handle, task: impl Future<Output = ()> + Sen
 #[cfg(all(test, feature = "tokio"))]
 mod tests {
     use super::*;
-    use straumr_test_support::hostile::Payload;
+    use straumr_test_wait::hostile::Payload;
 
     /// Neither as it runs nor as it is taken down. Tokio would end the process over the second
     /// one, which the first throws when it is dropped.
@@ -174,14 +174,14 @@ mod tests {
         assert_eq!(
             dropped
                 .each_ref()
-                .map(straumr_test_support::hostile::Dropped::count),
+                .map(straumr_test_wait::hostile::Dropped::count),
             [1, 0]
         );
         drop(runtime);
         assert_eq!(
             dropped
                 .each_ref()
-                .map(straumr_test_support::hostile::Dropped::count),
+                .map(straumr_test_wait::hostile::Dropped::count),
             [1, 1]
         );
     }

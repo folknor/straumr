@@ -204,7 +204,7 @@ fn text() -> MediaType<'static> {
 #[test]
 fn disk_variants_and_traversal() {
     use files::*;
-    let scratch = straumr_test_support::Scratch::new("web");
+    let scratch = straumr_test_base::Scratch::new("web");
     let root = scratch.path().join("public");
     std::fs::create_dir(&root).unwrap();
     std::fs::write(scratch.path().join("Cargo.toml"), b"private").unwrap();
@@ -251,7 +251,7 @@ fn disk_variants_and_traversal() {
         .zip(["link/Cargo.toml", "a.gz"])
         .filter_map(|(made, path)| {
             if !made {
-                straumr_test_support::skipped(format!("no privilege to create symlink for {path}"));
+                straumr_test_base::skipped(format!("no privilege to create symlink for {path}"));
                 return None;
             }
             assert_eq!(std::fs::read(root.join(path)).unwrap(), b"private");
@@ -338,7 +338,7 @@ fn disk_variants_and_traversal() {
 #[test]
 fn disk_ranges_resume_only_the_selected_representation() {
     use files::Directory;
-    let root = straumr_test_support::Scratch::new("disk-resume");
+    let root = straumr_test_base::Scratch::new("disk-resume");
     std::fs::write(root.path().join("a"), b"original").unwrap();
     std::fs::write(root.path().join("a.br"), b"brotli").unwrap();
     let serve = |dir: &Directory, fields: &str| {
@@ -397,7 +397,7 @@ fn disk_ranges_resume_only_the_selected_representation() {
 #[cfg(all(feature = "files", unix))]
 #[test]
 fn replacement_leaves_an_open_range_on_the_bytes_that_were_hashed() {
-    let root = straumr_test_support::Scratch::new("disk-replace");
+    let root = straumr_test_base::Scratch::new("disk-replace");
     let path = root.path().join("a");
     let next = root.path().join("next");
     std::fs::write(&path, b"old bytes").unwrap();
@@ -424,7 +424,7 @@ fn replacement_leaves_an_open_range_on_the_bytes_that_were_hashed() {
 #[cfg(all(feature = "files", any(unix, windows)))]
 #[test]
 fn file_date_and_preconditions_follow_the_driver_clock() {
-    let root = straumr_test_support::Scratch::new("file-date");
+    let root = straumr_test_base::Scratch::new("file-date");
     std::fs::write(root.path().join("a"), b"original").unwrap();
     let dir = files::Directory::open(root.path()).unwrap();
     let serve = |s: &str| dir.serve(at(head(s).view(), NOW), RawPath::new("a"), text());
@@ -473,7 +473,7 @@ fn web_contract_file_method_precedes_negotiation() {
     );
     #[cfg(any(unix, windows))]
     {
-        let root = straumr_test_support::Scratch::new("file-method");
+        let root = straumr_test_base::Scratch::new("file-method");
         std::fs::write(root.path().join("item"), b"file").unwrap();
         let dir = files::Directory::open(root.path()).unwrap();
         check(dir.serve(req.conditions(), RawPath::new("item"), text()));
@@ -484,7 +484,7 @@ fn web_contract_file_method_precedes_negotiation() {
 #[cfg(all(feature = "files", any(unix, windows)))]
 #[test]
 fn short_names_and_what_is_no_file_are_not_found() {
-    let root = straumr_test_support::Scratch::new("short");
+    let root = straumr_test_base::Scratch::new("short");
     let dir = files::Directory::open(root.path()).unwrap();
     let status = |name: &str| {
         let reply = dir.serve(at(head("").view(), NOW), RawPath::new(name), text());
@@ -530,7 +530,7 @@ fn short_names_and_what_is_no_file_are_not_found() {
 #[cfg(all(feature = "files", any(unix, windows)))]
 #[test]
 fn no_other_spelling_opens_a_hidden_name() {
-    let root = straumr_test_support::Scratch::new("ignorable");
+    let root = straumr_test_base::Scratch::new("ignorable");
     let dir = files::Directory::open(root.path()).unwrap();
     for (name, encoded, expected) in [
         ("\u{200C}.git", "%E2%80%8C.git", 404),
@@ -562,7 +562,7 @@ fn no_other_spelling_opens_a_hidden_name() {
 #[cfg(all(feature = "files", unix))]
 #[test]
 fn web_contract_file_names_at_the_filesystem_limit() {
-    let root = straumr_test_support::Scratch::new("file-name");
+    let root = straumr_test_base::Scratch::new("file-name");
     // Probe a single component relative to the directory, as Directory does.
     // A full path could run into a different limit first.
     use rustix::fs::{Mode, OFlags, openat};

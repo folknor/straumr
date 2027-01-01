@@ -212,23 +212,26 @@ fn origin_certificates_and_address_overrides() {
 #[cfg(feature = "system-trust")]
 #[test]
 fn system_trust_refuses_a_private_origin() {
-    straumr_test_support::on_test_machine("http::system_trust_refuses_a_private_origin", || {
-        let (https, log, _) = https_origin();
-        let https = https.address();
-        let (addr, _) = proxy(Rules::default());
-        let trust = straumr_test_support::test_trust!([]);
-        let c = client(
-            ProxyConnector::new(explicit(&format!("http://{addr}"))).with_origin_tls(
-                TlsPolicy::with_trust(straumr_tls::tls::Trust::system(&trust)),
-            ),
-        );
-        let url = format!("https://localhost:{}/", https.port());
-        let Err(e) = c.send(Request::get(&url).build().unwrap()) else {
-            panic!("the private origin was accepted");
-        };
-        assert_eq!(e.kind(), straumr_http::ErrorKind::OriginCertificate);
-        assert!(log.lock().unwrap().is_empty());
-    });
+    straumr_test_support::on_test_machine(
+        "http::system_trust_refuses_a_private_origin",
+        |machine| {
+            let (https, log, _) = https_origin();
+            let https = https.address();
+            let (addr, _) = proxy(Rules::default());
+            let trust = straumr_test_tls::test_trust!(machine, []);
+            let c = client(
+                ProxyConnector::new(explicit(&format!("http://{addr}"))).with_origin_tls(
+                    TlsPolicy::with_trust(straumr_tls::tls::Trust::system(&trust)),
+                ),
+            );
+            let url = format!("https://localhost:{}/", https.port());
+            let Err(e) = c.send(Request::get(&url).build().unwrap()) else {
+                panic!("the private origin was accepted");
+            };
+            assert_eq!(e.kind(), straumr_http::ErrorKind::OriginCertificate);
+            assert!(log.lock().unwrap().is_empty());
+        },
+    );
 }
 #[test]
 fn http2_is_negotiated_with_the_origin() {
@@ -447,7 +450,7 @@ fn a_change_of_network_parts_the_dials_of_two_requests() {
     })
     .unwrap();
     let asked = || {
-        let mut peer = straumr_test_host::Peer::accept(&listener, straumr_test_support::patience());
+        let mut peer = straumr_test_host::Peer::accept(&listener, straumr_test_wait::patience());
         let head = head_so_far(&mut peer);
         assert!(head.starts_with(b"CONNECT far.test:443 "));
         peer
@@ -576,11 +579,11 @@ fn node_forward_and_curl_through_local_routes() {
         io::{BufRead, BufReader},
         process::Stdio,
     };
-    let Some(node) = straumr_test_support::test_peer(straumr_test_support::HostTool::Node) else {
+    let Some(node) = straumr_test_base::test_peer(straumr_test_base::HostTool::Node) else {
         return;
     };
     // Our client goes the same ways without it.
-    let curl = straumr_test_support::test_peer(straumr_test_support::HostTool::Curl);
+    let curl = straumr_test_base::test_peer(straumr_test_base::HostTool::Curl);
     let mut node = node
         .command()
         .args([

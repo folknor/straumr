@@ -8,11 +8,11 @@ use std::thread;
 /// one that ends late is reaped, whatever the system refuses by then.
 #[test]
 fn a_process_is_reaped_without_another_thread() {
-    watched(reaped_without_another_thread);
+    watch_driver(reaped_without_another_thread);
 }
 
 fn reaped_without_another_thread() {
-    let scratch = straumr_test_support::Scratch::new("sftp-reap");
+    let scratch = straumr_test_base::Scratch::new("sftp-reap");
     for name in [STDERR_THREAD, READ_THREAD, WRITE_THREAD] {
         faults::refuse(name);
         // This program is missing, which nobody finds out.
@@ -40,7 +40,7 @@ fn reaped_without_another_thread() {
         let mut pipes = Pipes::new(Arc::new(SystemClock), opened().1);
         let collector = piped.then(|| pipes.start_collector(&tail).unwrap());
         let file = (!piped).then(|| File::create(scratch.path().join("log")).unwrap());
-        let mut command = straumr_test_support::HostTool::Sleep.command();
+        let mut command = straumr_test_base::HostTool::Sleep.command();
         command.arg("30");
         crate::process::prepare_process(&mut command, file);
         let (child, _streams) = crate::process::reaper()
@@ -69,7 +69,7 @@ fn reaped_without_another_thread() {
         assert!(pipes.stop().is_none());
         assert_eq!(faults::asked(), [""; 0]);
         // A process that has ended can still be asked for until it is reaped.
-        straumr_test_support::eventually("the process to be reaped", || {
+        straumr_test_wait::eventually("the process to be reaped", || {
             rustix::process::test_kill_process(pid) == Err(rustix::io::Errno::SRCH)
         });
     }
@@ -121,7 +121,7 @@ fn pipes_of(
         let stderr = ChildPipe::new(stderr.into(), &Arc::new(wake.try_clone().unwrap())).unwrap();
         give(&pipes.start_collector(&tail).unwrap(), stderr).unwrap();
     }
-    let mut command = straumr_test_support::HostTool::Cat.command();
+    let mut command = straumr_test_base::HostTool::Cat.command();
     command.stdin(std::process::Stdio::piped());
     let (child, streams) = crate::process::reaper()
         .unwrap()
@@ -170,24 +170,24 @@ fn looks<T: Send + 'static>(pipes: &mut Pipes, held: T, enough: crate::process::
 /// The writer has nothing to write and goes on to wait for the end of the process.
 #[cfg(target_os = "linux")]
 fn end_of_input(pipes: &Pipes, wake: io::PipeReader) {
-    straumr_test_support::require_process_descriptors();
+    straumr_test_base::require_process_descriptors();
     let (_, writer) = pipes.start_io::<io::Empty, io::Sink>().unwrap();
     let process = pipes.process.as_ref().unwrap().child.id();
     let wake = Arc::new(wake);
     pipes.shared.lock().close(&mut opened().0.link());
     give(&writer, (io::sink(), Some(ProcessEnd { process, wake }))).unwrap();
-    straumr_test_support::eventually("the writer to wait", || pipes.shared.lock().end_is_told());
+    straumr_test_wait::eventually("the writer to wait", || pipes.shared.lock().end_is_told());
 }
 
 #[cfg(target_os = "linux")]
 fn gives_up(pipes: &Pipes) {
-    straumr_test_support::eventually("the writer to go", || !pipes.shared.lock().end_is_told());
+    straumr_test_wait::eventually("the writer to go", || !pipes.shared.lock().end_is_told());
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 fn an_end_that_is_told_is_not_asked_for() {
-    watched(|| {
+    watch_driver(|| {
         let (mut pipes, wake, input) = pipes_of(None);
         end_of_input(&pipes, wake);
 
@@ -201,7 +201,7 @@ fn an_end_that_is_told_is_not_asked_for() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_stop_ends_the_wait_for_a_process() {
-    watched(|| {
+    watch_driver(|| {
         let (mut pipes, wake, _input) = pipes_of(None);
         end_of_input(&pipes, wake);
         drop(pipes.wake.take());
@@ -213,9 +213,9 @@ fn a_stop_ends_the_wait_for_a_process() {
 #[cfg(target_os = "linux")]
 #[test]
 fn the_writer_of_a_session_goes_on_to_wait_for_the_process() {
-    straumr_test_support::require_process_descriptors();
-    watched(|| {
-        let mut command = straumr_test_support::HostTool::Sh.command();
+    straumr_test_base::require_process_descriptors();
+    watch_driver(|| {
+        let mut command = straumr_test_base::HostTool::Sh.command();
         // The version packet in answer to INIT, since one before that is refused, and nothing
         // else for as long as it takes.
         let version = r"dd bs=1 count=9 >/dev/null 2>&1
@@ -225,16 +225,16 @@ fn the_writer_of_a_session_goes_on_to_wait_for_the_process() {
         let shared = Arc::clone(&sftp.client.transport().shared);
         shared.lock().close(&mut opened().0.link());
         shared.changed.notify_all();
-        straumr_test_support::eventually("the writer to wait", || shared.lock().end_is_told());
+        straumr_test_wait::eventually("the writer to wait", || shared.lock().end_is_told());
         drop(sftp);
-        straumr_test_support::eventually("the writer to go", || !shared.lock().end_is_told());
+        straumr_test_wait::eventually("the writer to go", || !shared.lock().end_is_told());
     });
 }
 
 /// A descendant can keep standard error open. Nothing else is missing then, and its end is told.
 #[test]
 fn the_last_words_of_a_process_that_has_ended_are_not_asked_for() {
-    watched(|| {
+    watch_driver(|| {
         let (stderr, mut held) = io::pipe().unwrap();
         let (mut pipes, _wake, input) = pipes_of(Some(stderr.into()));
         drop(input);

@@ -8,7 +8,7 @@ use crate::ec::{EcdhPrivateKey, P256, P521};
 use crate::hash::{Sha256, Sha384, Sha512};
 use crate::rng::RngCore;
 use alloc::vec;
-use straumr_test_support::from_hex_vec;
+use straumr_test_base::from_hex_vec;
 
 #[test]
 fn key_generation_rejects_a_stuck_rng_at_draw_limit() {

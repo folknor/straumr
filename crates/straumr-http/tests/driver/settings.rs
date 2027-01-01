@@ -285,7 +285,7 @@ fn driver_smallest_response_heads_fit() {
             assert_eq!((over.limit(), over.max()), (Core::HeaderListSize, 42));
         }
         drop(client);
-        straumr_test_support::joined("the peer", patience(), peer);
+        straumr_test_wait::joined("the peer", patience(), peer);
     }
 }
 
@@ -409,7 +409,7 @@ fn documented_defaults_reach_the_peer_directly() {
     });
     let request = Request::get("http://example.test/here").build().unwrap();
     assert_eq!(client.send(request).unwrap().status, 204);
-    straumr_test_support::joined("the peer", patience(), peer);
+    straumr_test_wait::joined("the peer", patience(), peer);
 }
 
 #[test]

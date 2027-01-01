@@ -104,8 +104,8 @@ fn any_stream_will_do() {
 async fn drop_after<T>(times: usize, future: impl Future<Output = T>) -> Option<T> {
     let mut future = std::pin::pin!(future);
     let mut left = times;
-    straumr_test_support::woken_within(
-        straumr_test_support::patience(),
+    straumr_test_wait::woken_within(
+        straumr_test_wait::patience(),
         std::future::poll_fn(|cx| {
             if left == 0 {
                 return Poll::Ready(None);
@@ -236,7 +236,7 @@ fn time_limits_hold() {
             ..quick()
         };
         let started = Instant::now();
-        let mut command = straumr_test_support::HostTool::Sleep.command();
+        let mut command = straumr_test_base::HostTool::Sleep.command();
         command.arg("30");
         let error = Sftp::from_command(command, options).await.unwrap_err();
         assert!(matches!(error, Error::TimedOut { .. }), "{error}");
@@ -301,14 +301,14 @@ fn the_last_instant_of_the_clock_is_a_usable_deadline() {
             written
         };
         let upload = sftp.upload(dir.remote("f"), source);
-        let (sent, written) = straumr_test_support::join_woken!(upload, write);
+        let (sent, written) = straumr_test_wait::join_woken!(upload, write);
         written.unwrap();
         assert_eq!(sent.unwrap().end.get(), 1000);
 
         let (sink, mut reader) = tokio::io::duplex(10);
         let mut got = Vec::new();
         let (options, mut checkpoint) = (DownloadOptions::default(), DownloadCheckpoint::default());
-        let (received, read) = straumr_test_support::join_woken!(
+        let (received, read) = straumr_test_wait::join_woken!(
             sftp.download_with(dir.remote("f"), sink, &options, &mut checkpoint),
             reader.read_to_end(&mut got)
         );

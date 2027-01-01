@@ -1,3 +1,4 @@
+//! These peers require loopback addresses and an exact connection count. The proxy suite instead scripts faults and records a relay.
 //! Bounded loopback peers shared by the success and failure tests.
 
 use std::sync::Arc;
@@ -9,7 +10,7 @@ use std::{
 use straumr_dial::{Connector, Direct, TlsPolicy};
 use straumr_proxy::{HttpConnector, Proxy, ProxyConnector, Resolver, Route};
 use straumr_test_host::Peer;
-use straumr_test_support::patience;
+use straumr_test_wait::patience;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Way {

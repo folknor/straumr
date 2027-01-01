@@ -321,7 +321,7 @@ impl CaFixture {
 /// clientAuth, valid 2026-10-29..2046-10-24) and its PKCS#8 key.
 const RSA512_CERT_PEM: &str =
     include_str!("../../../../../straumr-pki/testdata/rsa512_selfsigned_cert.pem");
-const RSA512_KEY_PEM: &str = straumr_test_support::pem::RSA_512;
+const RSA512_KEY_PEM: &str = straumr_test_base::pem::RSA_512;
 
 /// End to end over TLS 1.2 (`ECDHE-RSA` with an `rsa_pkcs1_sha256`
 /// `ServerKeyExchange`): a 512-bit RSA server certificate is refused by

@@ -10,7 +10,7 @@ use straumr_ws::{
     SendRefusal, ServerHandshake, Tick, WsError,
 };
 
-use straumr_test_support::Heap;
+use straumr_test_base::Heap;
 
 #[global_allocator]
 static GLOBAL: Heap = Heap::new();
@@ -45,7 +45,7 @@ fn drive(conn: &mut Connection, mut rest: &[u8], expected: usize, phase: &str) {
     assert_eq!(events, expected, "{phase}");
 }
 
-straumr_test_support::isolated_test!(
+straumr_test_wait::isolated_test!(
     test_memory_per_connection_matches_formula,
     run_test_memory_per_connection_matches_formula
 );

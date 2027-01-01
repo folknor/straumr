@@ -27,7 +27,9 @@ straumr-base.workspace = true
 httparse.workspace = true
 proptest = { workspace = true, features = ["std"] }
 straumr-test-http1.workspace = true
+straumr-test-base.workspace = true
 straumr-test-support.workspace = true
+straumr-test-wire.workspace = true
 
 [[test]]
 name = "http2"

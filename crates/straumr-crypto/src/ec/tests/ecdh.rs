@@ -2,7 +2,7 @@ use crate::ec::{
     Curve, CurveId, CurveMismatch, EcPublicKey, EcdhPrivateKey, EcdhPublicKey, EcdsaPrivateKey,
     Error, P256, P384, P521, agreement::on_named_curve,
 };
-use straumr_test_support::from_hex;
+use straumr_test_base::from_hex;
 
 #[test]
 fn nist_kas_ecc_cdh_p256() {

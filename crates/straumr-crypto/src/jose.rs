@@ -223,7 +223,7 @@ mod tests {
     }
 
     fn small() -> RsaPrivateKey {
-        let pem = straumr_test_support::pem::RSA_512;
+        let pem = straumr_test_base::pem::RSA_512;
         crate::keys::PrivateKeyReadOptions::new()
             .rsa_sizes(ModulusSizes::SUPPORTED)
             .pem_format(crate::keys::PrivateFormat::Pkcs8)

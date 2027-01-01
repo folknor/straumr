@@ -26,8 +26,8 @@ use straumr_proxy::{
         tls::{ClientPolicy, Connection, ProtocolVersion, ServerConfig},
     },
 };
-use straumr_test_support::patience;
-use straumr_test_support::process_events;
+use straumr_test_events::process_events;
+use straumr_test_wait::patience;
 use support::*;
 
 const SCRIPT: &str = "function FindProxyForURL() { return 'DIRECT'; }";
@@ -90,7 +90,7 @@ fn is_about(event: &Event, connection: ClientConnection) {
     assert_eq!(event.subject(), Some(subject), "{event:?}");
 }
 
-straumr_test_support::isolated_test!(
+straumr_test_wait::isolated_test!(
     the_server_of_a_script_is_told_from_the_origins_of_the_application,
     run_the_server_of_a_script_is_told_from_the_origins_of_the_application
 );

@@ -372,7 +372,7 @@ mod tests {
         let key = straumr_crypto::keys::PrivateKeyReadOptions::new()
             .rsa_sizes(straumr_crypto::rsa::ModulusSizes::SUPPORTED)
             .pem_format(straumr_crypto::keys::PrivateFormat::Pkcs8)
-            .read_pem_as::<RsaPrivateKey>(straumr_test_support::pem::RSA_512)
+            .read_pem_as::<RsaPrivateKey>(straumr_test_base::pem::RSA_512)
             .unwrap();
         assert_eq!(
             CertSigner::RsaPss(&key, HashId::Sha256).sign(b"certificate"),

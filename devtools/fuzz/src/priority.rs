@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use straumr_fuzz_engine::{Marks, Seed, Target, turn};
 use straumr_http_core::h2::conn::PriorityParams;
-use straumr_test_support::http1::is_tchar;
+use straumr_test_wire::http1::is_tchar;
 
 #[derive(Debug, PartialEq)]
 enum Item {

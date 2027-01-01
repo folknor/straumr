@@ -566,7 +566,7 @@ mod tests {
         crate::bignum::Uint::from_be_hex_const(s)
     }
 
-    use straumr_test_support::random::Stream;
+    use straumr_test_base::random::Stream;
 
     fn sample_below(rng: &mut Stream, m: &Uint<4>) -> Uint<4> {
         // Uniform-enough draws, plus sparse / run-heavy shapes.
@@ -662,7 +662,7 @@ mod tests {
     }
 
     fn hex_wide<const L: usize>(s: &str) -> Uint<L> {
-        Uint::from_be_bytes(&straumr_test_support::from_hex_vec(s))
+        Uint::from_be_bytes(&straumr_test_base::from_hex_vec(s))
     }
 
     /// Wider moduli: the P-384 and P-521 field primes and group orders,

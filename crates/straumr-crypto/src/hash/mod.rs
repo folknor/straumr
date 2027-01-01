@@ -77,7 +77,7 @@ mod drop_tests {
     /// need a block more for the padding with blocks of 128 bytes, and 56 with those of 64.
     #[test]
     fn a_digest_replaces_all_that_its_destination_held() {
-        use straumr_test_support::from_hex_vec;
+        use straumr_test_base::from_hex_vec;
 
         const LONG: &[u8] = b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklm\
             ghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu";

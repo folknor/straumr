@@ -21,7 +21,8 @@ pub(crate) use straumr_proxy::{
     straumr_tls::tls::Trust,
 };
 pub(crate) use straumr_test_host::{ClosedPort, Peer};
-pub(crate) use straumr_test_support::{HandClock, eventually};
+pub(crate) use straumr_test_support::HandClock;
+pub(crate) use straumr_test_wait::eventually;
 pub(crate) use support::*;
 
 pub(crate) fn resolver(routes: &[&str]) -> Resolver {
@@ -34,10 +35,12 @@ pub(crate) fn resolver(routes: &[&str]) -> Resolver {
         .collect();
     Resolver::routes(routes)
 }
+/// A duration on the manual clock. System-clock guards follow test patience.
 pub(crate) const CONNECT_TIME: Duration = Duration::from_secs(10);
 pub(crate) fn through(routes: &[&str]) -> ProxyConnector {
-    ProxyConnector::new(resolver(routes))
-        .with_timeout(straumr_base::time::Timeout::After(CONNECT_TIME))
+    ProxyConnector::new(resolver(routes)).with_timeout(straumr_base::time::Timeout::After(
+        straumr_test_wait::patience(),
+    ))
 }
 pub(crate) fn through_on(clock: &Arc<HandClock>, routes: &[&str]) -> ProxyConnector {
     ProxyConnector::new_with_clock(resolver(routes), clock.handle())
@@ -270,7 +273,7 @@ fn bytes_after_the_reply_belong_to_the_tunnel() {
 #[should_panic(expected = "negotiate tunnel")]
 fn an_unexpected_peer_error_reaches_the_test_thread() {
     let (server, _) = proxy(Rules::default());
-    let mut client = Peer::connect(server.address(), straumr_test_support::patience());
+    let mut client = Peer::connect(server.address(), straumr_test_wait::patience());
     client.write_all(b"CONNECT \xff HTTP/1.1\r\n\r\n").unwrap();
     drop(client);
     drop(server);
@@ -315,7 +318,7 @@ fn the_key_update_peer_stops_if_the_client_leaves_before_hello() {
     let (server, _) = identity(&[]);
     let mut conn = straumr_proxy::straumr_tls::tls::Connection::server(&server);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let limit = straumr_test_support::patience();
+    let limit = straumr_test_wait::patience();
     let client = Peer::connect(listener.local_addr().unwrap(), limit);
     let mut peer = Peer::accept(&listener, limit);
     drop(client);

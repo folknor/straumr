@@ -20,10 +20,10 @@ use straumr_host::socket::TimedSocket;
 use straumr_pki::RootCertStore;
 use straumr_server::tls::Acceptor;
 use straumr_test_host::Peer;
-use straumr_test_support::{child, eventually, patience};
+use straumr_test_wait::{child, eventually, patience};
 use straumr_tls::{
     TlsStream,
-    tls::{ClientConfig, ClientPolicy, Connection, Trust},
+    tls::{Connection, Trust},
 };
 use straumr_ws::{ClientHandshake, Keepalive, NonZeroDuration, WsError, blocking};
 
@@ -61,7 +61,7 @@ fn under_signals<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -
         false
     });
     drop(release);
-    straumr_test_support::joined("worker", patience(), worker)
+    straumr_test_wait::joined("worker", patience(), worker)
 }
 
 /// Connected to a listener that never accepts.
@@ -101,13 +101,8 @@ fn a_bare_socket_starts_over_and_a_timed_one_does_not() {
 fn every_blocking_handshake_gets_its_timeout() {
     let (socket, _listener) = silent();
     let error = under_signals(move || {
-        let config = ClientConfig::builder(
-            ClientPolicy::public(),
-            Trust::dangerously_accept_invalid_certificates(),
-        )
-        .server_name("localhost")
-        .build()
-        .unwrap();
+        let config =
+            straumr_test_tls::localhost_client(Trust::dangerously_accept_invalid_certificates());
         let socket = TimedSocket::new(socket).unwrap();
         TlsStream::new(socket, Connection::client(&config).unwrap()).unwrap_err()
     });
@@ -165,26 +160,20 @@ fn the_keepalive_of_a_websocket_ticks_over_tls() {
     let (socket, listener) = silent();
     let server = thread::spawn(move || {
         let mut stream = acceptor
-            .accept(
-                listener.accept().unwrap().0,
-                straumr_test_support::patience(),
-            )
+            .accept(listener.accept().unwrap().0, straumr_test_wait::patience())
             .unwrap();
         // All it ever hears is a Ping and the Close.
         let mut heard = Vec::new();
         stream.set_read_timeout(straumr_base::time::Timeout::After(
-            straumr_test_support::patience(),
+            straumr_test_wait::patience(),
         ));
         let end = stream.read_to_end(&mut heard);
         (heard, end.map_err(|error| error.kind()))
     });
-    let config = ClientConfig::builder(ClientPolicy::public(), Trust::roots(roots).unwrap())
-        .server_name("localhost")
-        .build()
-        .unwrap();
+    let config = straumr_test_tls::localhost_client(Trust::roots(roots).unwrap());
     let mut socket = TimedSocket::new(socket).unwrap();
     socket.set_read_timeout(straumr_base::time::Timeout::After(
-        straumr_test_support::patience(),
+        straumr_test_wait::patience(),
     ));
     let mut tls = TlsStream::new(socket, Connection::client(&config).unwrap()).unwrap();
     let error = under_signals(move || {
@@ -205,7 +194,7 @@ fn the_keepalive_of_a_websocket_ticks_over_tls() {
         matches!(error, straumr_ws::Error::Protocol(WsError::IdleTimeout)),
         "{error:?}"
     );
-    let (heard, end) = straumr_test_support::joined("server", patience(), server);
+    let (heard, end) = straumr_test_wait::joined("server", patience(), server);
     end.unwrap();
     // A masked frame of eight bytes, and one of two or more.
     assert_eq!(heard[0], 0x89, "a Ping");
@@ -224,26 +213,20 @@ fn a_write_goes_on_after_its_timeout_without_loss_or_repetition() {
     let (go_on, wait) = mpsc::channel::<()>();
     let server = thread::spawn(move || {
         let mut stream = acceptor
-            .accept(
-                listener.accept().unwrap().0,
-                straumr_test_support::patience(),
-            )
+            .accept(listener.accept().unwrap().0, straumr_test_wait::patience())
             .unwrap();
         stream.set_read_timeout(straumr_base::time::Timeout::After(
-            straumr_test_support::patience(),
+            straumr_test_wait::patience(),
         ));
         wait.recv().unwrap();
         let mut heard = Vec::new();
         stream.read_to_end(&mut heard).unwrap();
         heard
     });
-    let config = ClientConfig::builder(ClientPolicy::public(), Trust::roots(roots).unwrap())
-        .server_name("localhost")
-        .build()
-        .unwrap();
+    let config = straumr_test_tls::localhost_client(Trust::roots(roots).unwrap());
     let mut socket = TimedSocket::new(socket).unwrap();
     socket.set_read_timeout(straumr_base::time::Timeout::After(
-        straumr_test_support::patience(),
+        straumr_test_wait::patience(),
     ));
     let mut tls = TlsStream::new(socket, Connection::client(&config).unwrap()).unwrap();
     let sent = under_signals(move || {
@@ -266,14 +249,14 @@ fn a_write_goes_on_after_its_timeout_without_loss_or_repetition() {
         go_on.send(()).unwrap();
         tls.get_mut()
             .set_write_timeout(straumr_base::time::Timeout::After(
-                straumr_test_support::patience(),
+                straumr_test_wait::patience(),
             ));
         let data = pattern(sent);
         tls.write_all(&data).unwrap();
         tls.close().unwrap();
         sent + data.len()
     });
-    let heard = straumr_test_support::joined("server", patience(), server);
+    let heard = straumr_test_wait::joined("server", patience(), server);
     assert_eq!(heard.len(), sent);
     assert!(
         heard
@@ -293,7 +276,7 @@ impl Reader {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let input = format!("{port} {}", timeout.as_millis()).into_bytes();
-        let child = child::Captured::test(READER, "read", input, 8192, patience()).unwrap();
+        let child = child::Captured::test(READER.command(), input, 8192, patience()).unwrap();
         let mut peer = Peer::accept_within(&listener, patience());
         let mut hello = [0];
         peer.read_exact(&mut hello).unwrap();
@@ -346,13 +329,13 @@ impl Reader {
     }
 }
 
-const READER: &str = "the_child_reads";
+const READER: child::Case<'static> = child::Case::new("the_child_reads", "read");
 
 #[test]
 fn the_child_reads() {
-    if !child::enter(READER, "read") {
+    let Some(entered) = READER.enter() else {
         return;
-    }
+    };
     let mut line = String::new();
     io::stdin().lock().read_line(&mut line).unwrap();
     let mut words = line.split_whitespace();
@@ -364,7 +347,7 @@ fn the_child_reads() {
     socket.write_all(b"!").unwrap();
     let read = socket.read(&mut [0]).map_err(|error| error.kind());
     println!("the read gave {read:?}");
-    child::complete(READER, "read");
+    entered.complete();
 }
 
 /// Job control or a debugger does it, and no handler is needed.
@@ -411,21 +394,15 @@ fn an_opening_over_tls_gets_its_deadline() {
         let (done, end) = mpsc::channel::<()>();
         let server = thread::spawn(move || {
             let stream = acceptor
-                .accept(
-                    listener.accept().unwrap().0,
-                    straumr_test_support::patience(),
-                )
+                .accept(listener.accept().unwrap().0, straumr_test_wait::patience())
                 .unwrap();
             end.recv().ok();
             drop(stream);
         });
-        let config = ClientConfig::builder(ClientPolicy::public(), Trust::roots(roots).unwrap())
-            .server_name("localhost")
-            .build()
-            .unwrap();
+        let config = straumr_test_tls::localhost_client(Trust::roots(roots).unwrap());
         let mut socket = TimedSocket::new(socket).unwrap();
         socket.set_read_timeout(straumr_base::time::Timeout::After(
-            straumr_test_support::patience(),
+            straumr_test_wait::patience(),
         ));
         let mut tls = TlsStream::new(socket, Connection::client(&config).unwrap()).unwrap();
         tls.get_mut()
@@ -447,6 +424,6 @@ fn an_opening_over_tls_gets_its_deadline() {
         assert!(error.is_timeout(), "{error:?}");
         assert!(took >= TIMEOUT, "{took:?}");
         drop(done);
-        straumr_test_support::joined("server", patience(), server);
+        straumr_test_wait::joined("server", patience(), server);
     }
 }

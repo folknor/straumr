@@ -19,6 +19,7 @@ straumr-http = { workspace = true, features = ["h2", "tokio"] }
 straumr-http-core.workspace = true
 straumr-fuzz-engine.workspace = true
 straumr-test-ws.workspace = true
+straumr-test-wire.workspace = true
 straumr-base.workspace = true
 straumr-host = { workspace = true, features = ["socket", "stream"] }
 straumr-ws = { workspace = true, features = ["dial", "tokio"] }

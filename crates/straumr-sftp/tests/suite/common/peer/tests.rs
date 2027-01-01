@@ -6,7 +6,7 @@ use super::served::play;
 use super::*;
 use crate::common::{attrs, fields, quick, remote};
 
-use straumr_test_support::panic_text;
+use straumr_test_wait::panic_text;
 
 #[track_caller]
 fn assert_says(said: &str, expected: &str) {
@@ -237,7 +237,7 @@ mod on_tokio {
         let said = panic_text(|| {
             with_peers_paused(async |peers| {
                 peers.start(async {
-                    straumr_test_support::paused::pass(DAY).await;
+                    straumr_test_wait::paused::pass(DAY).await;
                     panic!("a day later");
                 });
             });

@@ -1,11 +1,11 @@
 //! HTTP/2 without a stream under it: the blocks of HPACK, and either end of a connection. What
-//! those say and report is held to the readings of straumr-test-support, see [`observer`].
+//! those say and report is held to the readings of straumr-test-wire, see [`observer`].
 
 mod observer;
 
 use observer::{Direction, Heard};
 use std::time::Duration;
-use straumr_test_support::http2 as wire;
+use straumr_test_wire::http2 as wire;
 
 use straumr_fuzz_engine::{Marks, Seed, Target};
 use straumr_http_core::h2::{
@@ -24,10 +24,10 @@ fn hpack(data: &[u8], marks: &mut Marks) {
     const BUDGET: usize = 16 * 1024;
     let mut decoder = Decoder::new(straumr_http_core::h2::hpack::TableSize::INITIAL);
     let mut list = HeaderList::new(BUDGET);
-    let mut reader = straumr_test_support::hpack::Reader::default();
+    let mut reader = straumr_test_wire::hpack::Reader::default();
     let mut text = Vec::new();
     let coded = huffman::decode(data, &mut text).ok().map(|()| text);
-    assert_eq!(coded, straumr_test_support::hpack::huffman(data));
+    assert_eq!(coded, straumr_test_wire::hpack::huffman(data));
     if coded.is_some_and(|text| !text.is_empty()) {
         marks.reached("huffman");
     }

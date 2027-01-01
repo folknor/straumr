@@ -43,7 +43,7 @@ pub fn restart(cmd: &mut std::process::Command, outside: &str) -> crate::common:
 /// of this start is left.
 #[cfg(target_os = "linux")]
 pub fn own(report: &mut crate::common::Report) -> Outcome {
-    use straumr_test_support::HostTool;
+    use straumr_test_base::HostTool;
     let here = id()?;
     if let Some(left) = outside() {
         if left == here {

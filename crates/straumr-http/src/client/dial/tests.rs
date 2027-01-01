@@ -4,7 +4,7 @@ use crate::{OriginHost, tuning::pool::OFFER_TIME};
 use futures_lite::future::{block_on, poll_once};
 use std::sync::atomic::AtomicUsize;
 use straumr_base::time::Timeout;
-use straumr_test_support::{eventually, patience, paused, watched};
+use straumr_test_wait::{eventually, patience, paused, watched};
 use tokio::{io::DuplexStream, sync::Semaphore};
 use tokio_util::compat::TokioAsyncReadCompatExt;
 
@@ -105,7 +105,7 @@ impl Connector for Steps {
             match ends {
                 Ends::Fails => return Err(crate::ConnectError::new(crate::ConnectReason::Other)),
                 Ends::Panics => {
-                    std::panic::panic_any(straumr_test_support::hostile::Payload::depth(2))
+                    std::panic::panic_any(straumr_test_wait::hostile::Payload::depth(2))
                 }
                 Ends::Connects | Ends::Forwards => {}
             }

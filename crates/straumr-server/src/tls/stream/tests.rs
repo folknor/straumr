@@ -2,7 +2,7 @@ use super::*;
 use crate::{blocking::listener::Fate, clock::system};
 use std::net::TcpListener;
 use straumr_base::time::{Reading, Timeout};
-use straumr_test_support::Connection as Ends;
+use straumr_test_base::Connection as Ends;
 use straumr_tls::tls::Connection;
 
 const DRAIN: Duration = Duration::from_secs(60);
@@ -90,9 +90,9 @@ fn paced_channel_returns_the_remainder_of_the_wire_block() {
 /// can be room for the goodbye by then, and the rest has to hold all the same.
 #[test]
 fn a_goodbye_without_room_is_said_once_behind_all_that_was_taken() {
-    use straumr_test_support::{patience, watched};
+    use straumr_test_wait::{patience, watched};
     let said_once = |ends: Ends| {
-        let held = ends.room == straumr_test_support::Room::UntilRead;
+        let held = ends.room == straumr_test_base::Room::UntilRead;
         let version = straumr_tls::tls::ProtocolVersion::TLSv1_3;
         let (mut stream, mut client) = accepted_over(ends, version);
         stream.set_write_timeout(Timeout::After(Duration::ZERO));
@@ -286,7 +286,7 @@ fn only_the_wires_own_wait_expires_the_handshake() {
 #[test]
 fn a_peer_that_is_gone_is_reported_to_the_closer() {
     use straumr_test_host::Peer;
-    use straumr_test_support::{eventually, patience};
+    use straumr_test_wait::{eventually, patience};
     let (peer, mut wire) = wire_to(Registration::Claimed, |address| {
         Peer::connect_to_reset(address, patience())
     });
@@ -352,7 +352,7 @@ fn a_read_goes_on_after_its_time_but_a_record_does_not() {
 #[test]
 fn a_read_on_a_clock_that_stands_still_comes_back() {
     const HOUR: Duration = Duration::from_secs(3600);
-    straumr_test_support::watched(straumr_test_support::patience(), || {
+    straumr_test_wait::watched(straumr_test_wait::patience(), || {
         let (_peer, mut wire) = wire(Registration::Claimed);
         let clock = straumr_test_support::HandClock::new();
         wire.clock = clock.handle();
@@ -373,7 +373,7 @@ fn a_read_on_a_clock_that_stands_still_comes_back() {
             let reading = scope.spawn(|| wire.read(&mut [0]).unwrap_err());
             // Asked before each wait, so it is not the first one that ends it.
             let asked = clock.readings().count();
-            straumr_test_support::eventually("more waits", || clock.readings().count() > asked + 4);
+            straumr_test_wait::eventually("more waits", || clock.readings().count() > asked + 4);
             clock.slip(HOUR);
             reading.join().unwrap()
         });
@@ -435,7 +435,7 @@ fn a_look_does_not_wait_for_a_client_that_takes_nothing() {
     let versions = [ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_3];
     let cases = versions.map(|version| Ends::each().map(move |ends| (version, ends)));
     for (version, Ends { near, far, room }) in cases.into_iter().flatten() {
-        let held = room == straumr_test_support::Room::UntilRead;
+        let held = room == straumr_test_base::Room::UntilRead;
         let at = format!("{version:?} held={held}");
         let identity = crate::tls::Identity::self_signed_loopback(&["localhost"]).unwrap();
         let mut roots = RootCertStore::new();
@@ -469,13 +469,13 @@ fn a_look_does_not_wait_for_a_client_that_takes_nothing() {
             peer.flush().unwrap();
         }
         // There is something to answer once the look begins.
-        straumr_test_support::arrived("a record", &stream.socket, |data| match data {
+        straumr_test_base::arrived("a record", &stream.socket, |data| match data {
             [_, _, _, high, low, rest @ ..] => {
                 rest.len() >= usize::from(u16::from_be_bytes([*high, *low]))
             }
             _ => false,
         });
-        straumr_test_support::fill(&stream.socket);
+        straumr_test_base::fill(&stream.socket);
         peer.get_ref().set_nonblocking(true).unwrap();
         let start = Instant::now();
         let mut buf = [0; 9];
@@ -516,7 +516,8 @@ fn a_look_does_not_wait_for_a_client_that_takes_nothing() {
 #[test]
 fn a_stream_goes_by_the_clock_of_whoever_drives_it() {
     use straumr_pki::RootCertStore;
-    use straumr_test_support::{HandClock, eventually, patience, watched};
+    use straumr_test_support::HandClock;
+    use straumr_test_wait::{eventually, patience, watched};
     use straumr_tls::tls::{ClientConfig, ClientPolicy, Trust};
     const HOUR: Duration = Duration::from_secs(3600);
     const SHORT: Duration = Duration::from_millis(20);

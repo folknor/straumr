@@ -266,7 +266,7 @@ fn a_close_batch_straddles_the_last_byte_sent() {
                     replies.write_all(&handle(id, b"h")).await.unwrap();
                 };
                 let open = open_named(&mut sftp, path);
-                files.push(straumr_test_support::join_woken!(open, serve).0);
+                files.push(straumr_test_wait::join_woken!(open, serve).0);
             }
             drop(files);
             // Once the closes are in the pipe, as far as they fit.

@@ -600,9 +600,9 @@ mod tests {
     #[cfg(debug_assertions)]
     #[test]
     fn a_violation_ends_the_process_even_without_output() {
-        let command = &mut child::command(VIOLATION, "closed");
-        command.arg("--ignored");
-        let run = child::observe(command, VIOLATION, "closed", patience(), child::Ends::Dies);
+        let mut command = child::Case::new(VIOLATION, "closed").command();
+        command.ignored();
+        let run = command.observe(patience(), child::Ends::Dies);
         assert!(!run.status.success());
     }
 
@@ -611,9 +611,9 @@ mod tests {
     fn a_violation_ends_the_process() {
         for (at, (next, held, _)) in VIOLATIONS.iter().enumerate() {
             let case = at.to_string();
-            let command = &mut child::command(VIOLATION, &case);
-            command.arg("--ignored");
-            let run = child::observe(command, VIOLATION, &case, patience(), child::Ends::Dies);
+            let mut command = child::Case::new(VIOLATION, &case).command();
+            command.ignored();
+            let run = command.observe(patience(), child::Ends::Dies);
             let err = String::from_utf8_lossy(&run.stderr);
             assert!(
                 err.contains(&format!(
@@ -644,10 +644,10 @@ mod tests {
     #[test]
     #[ignore = "run in a process of its own by the test that wants to see it end"]
     fn the_child_violates_the_order() {
-        let Some(case) = child::case(VIOLATION) else {
+        let Some(entered) = child::enter_selected(VIOLATION) else {
             return;
         };
-        assert!(child::enter(VIOLATION, &case));
+        let case = entered.id();
         if case == "closed" {
             struct Closed;
             impl std::io::Write for Closed {

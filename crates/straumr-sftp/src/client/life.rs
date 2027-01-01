@@ -283,7 +283,7 @@ mod tests {
     #[test]
     fn cancellation_keeps_the_end_until_delivery() {
         let options = SessionOptions::default();
-        let ((), events) = straumr_test_support::observed(|| {
+        let ((), events) = straumr_test_events::observed(|| {
             let mut life = Attempt::new(Deadline::Never, options.connect_timeout);
             life.start(options.idle_timeout, Progress::default());
             life.wait(Deadline::Never);

@@ -1,3 +1,4 @@
+//! This peer speaks the SFTP crate's own test protocol. Family process tests instead need an executable and inherited descriptors.
 //! The server's end of a session, played by a test.
 //!
 //! Such a server belongs to its test, which cannot pass if it panics or returns an error,
@@ -11,7 +12,7 @@ use std::thread::{self, JoinHandle};
 
 use straumr_sftp::proto::{MAX_PACKET, kinds as kind};
 use straumr_sftp::{Result, SessionOptions};
-use straumr_test_support::{joined, patience};
+use straumr_test_wait::{joined, patience};
 
 #[cfg(feature = "tokio")]
 use super::quick;
@@ -228,7 +229,7 @@ fn answers(
 #[cfg(feature = "tokio")]
 mod on_tokio {
     use straumr_sftp::tokio::Sftp;
-    use straumr_test_support::{Supervised, paused, supervised};
+    use straumr_test_wait::{Supervised, paused, supervised};
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
 
     use super::{
@@ -253,7 +254,7 @@ mod on_tokio {
             .enable_all()
             .build()
             .unwrap()
-            .block_on(straumr_test_support::with_peers(test))
+            .block_on(straumr_test_wait::with_peers(test))
     }
 
     /// The same where the time of the runtime stands still.

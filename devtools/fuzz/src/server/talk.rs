@@ -11,7 +11,7 @@ use std::{collections::BTreeMap, time::Duration};
 use straumr_fuzz_engine::{Marks, Seed};
 use straumr_http_core::{H2_PREFACE, HeaderField, h2::hpack::Encoder};
 use straumr_server::FailureCause;
-use straumr_test_support::http2 as wire;
+use straumr_test_wire::http2 as wire;
 
 use super::{Act, Entry, Got, Mute, Outcome, Peer, Setup, UPGRADE, application::long, h1, h2, run};
 
@@ -369,7 +369,7 @@ fn wire2(wanted: &[Wanted], window: u32, leaves: bool) -> (Vec<u8>, Client2) {
     wire.extend(wire::built(wire::SETTINGS, 0, 0, &settings));
     // Keep the encoded conversation, including dynamic indexing and cuts.
     // Check it against the intended fields before either server reads it.
-    let mut reader = straumr_test_support::hpack::Reader::default();
+    let mut reader = straumr_test_wire::hpack::Reader::default();
     let mut encoder = Encoder::new(straumr_http_core::h2::hpack::TableSize::INITIAL);
     let mut client = Client2 {
         server: h2::Server::new(),

@@ -92,7 +92,7 @@ keccak_hash!(Sha3_512, sha3_512, 64, 72, "The SHA3-512 hash function.");
 #[cfg(test)]
 mod tests {
     use super::*;
-    use straumr_test_support::from_hex;
+    use straumr_test_base::from_hex;
 
     #[test]
     fn sha3_256_vectors() {

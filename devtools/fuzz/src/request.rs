@@ -23,7 +23,7 @@ use straumr_server::{
         multipart::{HeaderBytes, Limits, PartCount},
     },
 };
-use straumr_test_support::{
+use straumr_test_wire::{
     http_date::date,
     http1::{is_token, target_ok},
 };

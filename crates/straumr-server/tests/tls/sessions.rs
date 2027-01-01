@@ -139,7 +139,7 @@ fn a_parked_session_over_tls_leaves_its_output_to_the_server() {
     }
     stop.shutdown();
     assert_eq!(
-        straumr_test_support::joined("server", patience(), join)
+        straumr_test_wait::joined("server", patience(), join)
             .unwrap()
             .survivors(),
         0
@@ -209,7 +209,7 @@ fn a_record_that_is_not_sent_in_time_ends_a_parked_session() {
     drop(stream);
     stop.shutdown();
     assert_eq!(
-        straumr_test_support::joined("server", patience(), join)
+        straumr_test_wait::joined("server", patience(), join)
             .unwrap()
             .survivors(),
         0
@@ -274,7 +274,7 @@ fn a_parked_session_over_tls_passes_on_why_its_output_failed() {
     }
     stop.shutdown();
     assert_eq!(
-        straumr_test_support::joined("server", patience(), join)
+        straumr_test_wait::joined("server", patience(), join)
             .unwrap()
             .survivors(),
         0
@@ -349,6 +349,6 @@ fn websocket_over_a_blocking_stream() {
     assert_eq!(ws.read().unwrap().as_text(), Some("echo hello"));
     ws.close(straumr_ws::CloseCode::NORMAL).unwrap();
     assert!(matches!(ws.read().unwrap(), straumr_ws::Message::Close(_)));
-    straumr_test_support::joined("peer", patience(), peer);
+    straumr_test_wait::joined("peer", patience(), peer);
     assert_eq!(ws.get_mut().read(&mut [0; 8]).unwrap(), 0);
 }

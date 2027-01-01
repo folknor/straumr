@@ -186,7 +186,7 @@ fn runaway_scripts_are_left_behind() {
 }
 #[test]
 fn a_call_waits_for_its_turn_no_longer_than_its_time() {
-    use straumr_test_support::{eventually, patience, watched};
+    use straumr_test_wait::{eventually, patience, watched};
     watched(patience(), || {
         let target = Target::parse("http://a.x/").unwrap();
         let clock = HandClock::new();

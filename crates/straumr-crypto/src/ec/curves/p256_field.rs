@@ -362,7 +362,7 @@ mod tests {
     type Integer = Uint<4>;
     use crate::bignum::MontModulus;
 
-    use straumr_test_support::random::Stream;
+    use straumr_test_base::random::Stream;
 
     /// Generic-Montgomery differential oracle over the same prime.
     struct Oracle {

@@ -1,9 +1,9 @@
 //! Paired drivers and private invariants shared by both roles. The
 //! driver needs Connection and its borrowed events. Only independent
-//! wire operations belong in test-support, which has no engine dependency.
+//! wire operations belong in straumr-test-wire, which has no engine dependency.
 use super::*;
 use crate::h2::tests::{deliver, feed_all, sid};
-use straumr_test_support::http2 as wire;
+use straumr_test_wire::http2 as wire;
 
 pub(super) fn exchange(
     c: &mut ClientConn,

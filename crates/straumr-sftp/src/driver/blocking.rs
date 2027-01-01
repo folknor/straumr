@@ -1129,8 +1129,8 @@ mod faults {
 /// Run `test` on a thread of its own, for what [`faults`] keeps there, and so that
 /// it cannot hang the others.
 #[cfg(test)]
-fn watched(test: impl FnOnce() + Send + 'static) {
-    straumr_test_support::watched(straumr_test_support::patience(), test);
+fn watch_driver(test: impl FnOnce() + Send + 'static) {
+    straumr_test_wait::watched(straumr_test_wait::patience(), test);
 }
 
 #[cfg(test)]

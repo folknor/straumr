@@ -21,7 +21,7 @@ use std::{
 use straumr_dial::{Connect, HttpProtocol, Target, TlsPeer, Transport};
 use straumr_dial::{Connector, TlsPolicy};
 use straumr_test_host::{ClosedPort, Peer, Server, read_head};
-use straumr_test_support::patience;
+use straumr_test_wait::patience;
 use straumr_tls::{
     TlsStream,
     tls::{ClientConfig, ClientPolicy, Connection, Trust},
@@ -329,18 +329,21 @@ fn test_a_dialled_stream_says_whose_tls_it_runs() {
 #[cfg(feature = "system-trust")]
 #[test]
 fn test_system_trust_refuses_a_private_server() {
-    straumr_test_support::on_test_machine("test_system_trust_refuses_a_private_server", || {
-        let (server, _) = secure_echo();
-        let trust = straumr_test_support::test_trust!([]);
-        let dialer = Dialer::new().with_connector(Arc::new(straumr_dial::Direct(
-            TlsPolicy::with_trust(Trust::system(&trust)),
-        )));
-        let url = format!("wss://localhost:{}/", server.address().port());
-        fails(&url, &request(), &dialer, |e| {
-            let untrusted = matches!(e, DialError::Certificate(error) if error.stage()==straumr_dial::ConnectorStage::Tls);
-            assert!(untrusted, "{e:?}");
-        });
-    });
+    straumr_test_support::on_test_machine(
+        "test_system_trust_refuses_a_private_server",
+        |machine| {
+            let (server, _) = secure_echo();
+            let trust = straumr_test_tls::test_trust!(machine, []);
+            let dialer = Dialer::new().with_connector(Arc::new(straumr_dial::Direct(
+                TlsPolicy::with_trust(Trust::system(&trust)),
+            )));
+            let url = format!("wss://localhost:{}/", server.address().port());
+            fails(&url, &request(), &dialer, |e| {
+                let untrusted = matches!(e, DialError::Certificate(error) if error.stage()==straumr_dial::ConnectorStage::Tls);
+                assert!(untrusted, "{e:?}");
+            });
+        },
+    );
 }
 
 #[test]

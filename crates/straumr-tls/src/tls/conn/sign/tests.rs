@@ -6,7 +6,7 @@ use crate::x509::Certificate;
 use crate::x509::Error as X509Error;
 use straumr_crypto::ec::CurveId;
 use straumr_crypto::hash::{Digest, HashId, Sha256, Sha384};
-use straumr_test_support::from_hex_vec;
+use straumr_test_base::from_hex_vec;
 
 const TLS12: ProtocolVersion = ProtocolVersion::TLSv1_2;
 const TLS13: ProtocolVersion = ProtocolVersion::TLSv1_3;

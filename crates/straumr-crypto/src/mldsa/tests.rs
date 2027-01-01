@@ -4,8 +4,8 @@ use crate::hash::sha256;
 use crate::rng::RngCore;
 use crate::test_util::drbg;
 use std::fs;
-use straumr_test_support::Scratch;
-use straumr_test_support::from_hex;
+use straumr_test_base::Scratch;
+use straumr_test_base::from_hex;
 const SETS: &[ParameterSet] = ParameterSet::ALL;
 
 #[test]
@@ -136,7 +136,7 @@ fn unpack_hints(p: Params, sig: &[u8]) -> Option<Vec<[i32; N]>> {
 /// and the same encodings are refused.
 #[test]
 fn rows_of_hints_match_the_standard() {
-    let mut random = straumr_test_support::random::Stream::seeded(0x4849_4e54);
+    let mut random = straumr_test_base::random::Stream::seeded(0x4849_4e54);
     for &set in SETS {
         let p = set.params();
         let fields = p.signature();

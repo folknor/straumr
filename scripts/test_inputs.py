@@ -2,7 +2,7 @@
 
 import re
 
-SUPPORT = "crates/straumr-test-support/src/lib.rs"
+SUPPORT = "crates/straumr-test-base/src/settings.rs"
 MACHINE = "crates/straumr-test-support/src/machine.rs"
 CPU = "crates/straumr-crypto/src/cpu/process.rs"
 CPU_MACHINE = "crates/straumr-crypto/src/cpu/process/machine.rs"
@@ -11,9 +11,9 @@ WAIT = "crates/straumr-test-wait/src/patience.rs"
 
 INPUTS = {
     "STRAUMR_TEST_ROOT": (SUPPORT, "Nonempty directory"),
-    "STRAUMR_LIMBO_JSON": (SUPPORT, "Required path"),
-    "STRAUMR_SURVEY_HOSTS": (SUPPORT, "Required path"),
-    "STRAUMR_SURVEY_GROUPS": (SUPPORT, "Comma-separated UTF-8"),
+    "STRAUMR_LIMBO_JSON": ("crates/straumr-pki/tests/limbo/settings.rs", "Required path"),
+    "STRAUMR_SURVEY_HOSTS": ("crates/straumr-tls/tests/survey/settings.rs", "Required path"),
+    "STRAUMR_SURVEY_GROUPS": ("crates/straumr-tls/tests/survey/settings.rs", "Comma-separated UTF-8"),
     "STRAUMR_TEST_PATIENCE": (WAIT, "Positive whole number"),
     "STRAUMR_TEST_CPU": (CPU, "Capability level"),
     "STRAUMR_EXPECT_CPU": (CPU_MACHINE, "For a run by hand"),
@@ -27,8 +27,8 @@ INPUTS = {
 # Re-exec cases are passed as arguments by straumr-test-wait::child.
 PRIVATE = {
     "SSL_CERT_FILE": MACHINE, "SSL_CERT_DIR": MACHINE,
-    "PATH": SUPPORT, "CARGO_TARGET_DIR": SUPPORT,
-    "OUT_DIR": "crates/straumr-test-support/build.rs",
+    "PATH": "crates/straumr-test-base/src/tools.rs", "CARGO_TARGET_DIR": "crates/straumr-test-base/src/scratch.rs",
+    "OUT_DIR": "crates/straumr-test-compiler/build.rs",
     "GITHUB_ACTIONS": "crates/straumr-server/tests/suite/web/static_files.rs",
 }
 

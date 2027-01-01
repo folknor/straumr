@@ -348,7 +348,7 @@ mod tests {
             flush: error,
         };
         let limited = WriterKeyLog::bounded(Vec::<u8>::new(), 177);
-        let ((), events) = straumr_test_support::observed_as::<crate::telemetry::Event, _>(|| {
+        let ((), events) = straumr_test_events::observed_as::<crate::telemetry::Event, _>(|| {
             let log = |target: &dyn KeyLog| {
                 target.log(KeyLogRecord {
                     random: &[0; 32],
@@ -564,7 +564,7 @@ mod tests {
             }
         }
         let log = Arc::new_cyclic(|own| WriterKeyLog::new(Panics(alloc::sync::Weak::clone(own))));
-        let ((), events) = straumr_test_support::observed_as::<crate::telemetry::Event, _>(|| {
+        let ((), events) = straumr_test_events::observed_as::<crate::telemetry::Event, _>(|| {
             assert!(std::panic::catch_unwind(|| log_one(&*log)).is_err());
             log_one(&*log);
         });
@@ -595,7 +595,7 @@ mod tests {
 
         let log = Arc::new(WriterKeyLog::new(FlushFails));
         let observed = Arc::clone(&log);
-        let result = straumr_test_support::observe(
+        let result = straumr_test_events::observe(
             move |event| {
                 if let Some(crate::telemetry::Event::TlsKeyLogFailed { sink, failure }) =
                     event.get()
@@ -635,7 +635,7 @@ mod tests {
                 if let Some((begun, resume)) = self.0.take() {
                     begun.send(()).map_err(std::io::Error::other)?;
                     resume
-                        .recv_timeout(straumr_test_support::patience())
+                        .recv_timeout(straumr_test_wait::patience())
                         .map_err(std::io::Error::other)?;
                 }
                 Ok(bytes.len().min(3))
@@ -649,9 +649,7 @@ mod tests {
         let log = WriterKeyLog::new(Blocked(Some((begun, ready))));
         std::thread::scope(|scope| {
             scope.spawn(|| log_one(&log));
-            waiting
-                .recv_timeout(straumr_test_support::patience())
-                .unwrap();
+            waiting.recv_timeout(straumr_test_wait::patience()).unwrap();
             for _ in 0..65 {
                 log_one(&log);
             }
@@ -665,7 +663,7 @@ mod tests {
     #[test]
     fn file_keylog_has_one_writer_and_separates_an_unfinished_tail() {
         use std::io::Write;
-        let scratch = straumr_test_support::Scratch::new("keylog-tail");
+        let scratch = straumr_test_base::Scratch::new("keylog-tail");
         let path = scratch.path().join("keys");
         let log = file_keylog(&path, KeyLogMode::CreateNew, 4096).unwrap();
         assert!(file_keylog(&path, KeyLogMode::Append, 4096).is_err());
@@ -740,7 +738,7 @@ mod tests {
     #[test]
     fn file_keylog_refuses_symlinks_and_tightens_existing_files() {
         use std::os::unix::fs::PermissionsExt;
-        let scratch = straumr_test_support::Scratch::new("keylog");
+        let scratch = straumr_test_base::Scratch::new("keylog");
         let dir = scratch.path();
 
         // A pre-existing, group/world-readable file: opened and tightened.
@@ -817,7 +815,7 @@ mod tests {
     #[test]
     fn keylog_checks_the_mode_reported_by_the_open_file() {
         use std::os::unix::fs::PermissionsExt;
-        let scratch = straumr_test_support::Scratch::new("keylog");
+        let scratch = straumr_test_base::Scratch::new("keylog");
         let file = std::fs::File::create(scratch.path().join("keys.log")).unwrap();
         let uid = rustix::process::geteuid().as_raw();
         for mode in [0o644, 0o660, 0o400, 0o600] {
@@ -831,7 +829,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn same_entry_refuses_a_handle_reached_through_a_link() {
-        let scratch = straumr_test_support::Scratch::new("keylog");
+        let scratch = straumr_test_base::Scratch::new("keylog");
         let dir = scratch.path();
         let target = dir.join("target.log");
         std::fs::write(&target, b"").unwrap();
@@ -876,7 +874,7 @@ mod tests {
     #[test]
     fn file_keylog_refuses_fifo_without_a_reader() {
         use rustix::fs::{CWD, Mode, mkfifoat};
-        let scratch = straumr_test_support::Scratch::new("keylog");
+        let scratch = straumr_test_base::Scratch::new("keylog");
         let fifo = scratch.path().join("fifo");
         mkfifoat(CWD, &fifo, Mode::RUSR | Mode::WUSR).unwrap();
         assert!(file_keylog(&fifo, KeyLogMode::Append, 4096).is_err());
@@ -887,7 +885,7 @@ mod tests {
     fn o_nofollow_flag_refuses_links_by_itself() {
         use std::os::unix::fs::OpenOptionsExt;
         let flag = rustix::fs::OFlags::NOFOLLOW.bits().cast_signed();
-        let scratch = straumr_test_support::Scratch::new("keylog");
+        let scratch = straumr_test_base::Scratch::new("keylog");
         let dir = scratch.path();
         let target = dir.join("target.log");
         std::fs::write(&target, b"").unwrap();

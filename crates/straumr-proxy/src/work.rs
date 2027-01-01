@@ -773,7 +773,8 @@ mod tests {
         atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
         mpsc,
     };
-    use straumr_test_support::{HandClock, patience};
+    use straumr_test_support::HandClock;
+    use straumr_test_wait::patience;
 
     fn places(runner: &Runner) -> Places {
         let Runner::Apart(places) = runner else {
@@ -884,7 +885,7 @@ mod tests {
         let mut time = Allowance::new(HandClock::new().handle(), Timeout::Off);
         let mut other = time.clone();
         let mut waiting = std::pin::pin!(flight.join(&pool, &mut other, |_| 1));
-        let (waker, seen) = straumr_test_support::hostile::waker();
+        let (waker, seen) = straumr_test_wait::hostile::waker();
         let mut cx = std::task::Context::from_waker(&waker);
         assert!(waiting.as_mut().poll(&mut cx).is_pending());
 
@@ -1001,28 +1002,27 @@ mod tests {
         }
     }
 
+    const CHILD: straumr_test_wait::child::Case<'static> =
+        straumr_test_wait::child::Case::new("work::tests::the_child_gets_no_thread", "");
+
     /// The system refuses every thread that has no size of its own, so this has a process to
     /// itself.
     // The standard library may not take such a size elsewhere for the system to refuse.
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     #[test]
     fn a_refused_thread_is_the_error_of_one_caller() {
-        use straumr_test_support::child;
-        const NAME: &str = "work::tests::the_child_gets_no_thread";
-        let mut command = child::command(NAME, "");
-        command.arg("--ignored");
+        let mut command = CHILD.command();
+        command.ignored();
         command.env("RUST_MIN_STACK", (1_u64 << 62).to_string());
-        child::run(&mut command, NAME, "");
+        command.run();
     }
 
     #[test]
     #[ignore = "run in a process of its own by the test that wants it to have no thread"]
     fn the_child_gets_no_thread() {
-        use straumr_test_support::child;
-        const NAME: &str = "work::tests::the_child_gets_no_thread";
-        if !child::enter(NAME, "") {
+        let Some(entered) = CHILD.enter() else {
             return;
-        }
+        };
         let runner = Runner::with_places(1);
         let free = places(&runner);
         let clock = HandClock::new();
@@ -1059,7 +1059,7 @@ mod tests {
                 (Budget::Whole, Budget::Whole)
             );
         });
-        child::complete(NAME, "");
+        entered.complete();
     }
 
     /// The clock is the application's.
@@ -1183,7 +1183,7 @@ mod tests {
     #[test]
     fn work_that_asks_for_its_own_result_is_refused_at_once() {
         for apart in [false, true] {
-            straumr_test_support::watched(patience(), move || {
+            straumr_test_wait::watched(patience(), move || {
                 let runner = || {
                     if apart {
                         Runner::apart()

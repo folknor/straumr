@@ -93,7 +93,7 @@ struct Hand {
 }
 
 impl HandClock {
-    const DATE: UnixSecond = crate::UnixValidity::CHECK_AT;
+    const DATE: UnixSecond = crate::FIXTURE.at();
 
     fn made_of(now: Instant, unix: Option<UnixTime>, asked: Option<Asked>) -> Self {
         Self {
@@ -253,7 +253,7 @@ impl HandClock {
             None => 0,
         };
         let mut found = None;
-        crate::eventually(&format!("a pending sleep after #{than}"), || {
+        straumr_test_wait::eventually(&format!("a pending sleep after #{than}"), || {
             let hand = self.hand.lock().unwrap();
             let mut pending = hand.sleeps.keys().copied().filter(|id| *id > than);
             found = pending.next();
@@ -271,17 +271,17 @@ impl HandClock {
     /// Advance for the next matching sleep made after registration once
     /// `ready` holds. For `Each`, keep serving subsequent matches too.
     ///
-    /// There has to be one such wait at least. If none has come within [`patience`](crate::patience),
+    /// There has to be one such wait at least. If none has come within [`patience`](straumr_test_wait::patience),
     /// the clock fails: it wakes everybody who sleeps by it, and whoever asks it then for the time or
     /// polls a sleep panics. The caller owns the mover and verifies its
     /// result at the end of the operation, even if a driver retains the clock.
     ///
     /// Nobody can interrupt an operation that waits for something else than this clock, so bound it
-    /// with [`crate::watched`] or a timeout on its task. That also speaks up for a second wait that
+    /// with [`straumr_test_wait::watched`] or a timeout on its task. That also speaks up for a second wait that
     /// is missing. `ready` must return.
     #[track_caller]
     pub fn run_out(&self, wait: Wait, ready: impl Fn() -> bool + Send + 'static) -> Mover {
-        self.run_out_within(crate::patience(), wait, ready)
+        self.run_out_within(straumr_test_wait::patience(), wait, ready)
     }
 
     #[track_caller]
@@ -360,7 +360,7 @@ impl Drop for Mover {
     fn drop(&mut self) {
         let (stop, thread) = self.0.take().unwrap();
         drop(stop);
-        let outcome = crate::end_of(thread, crate::patience());
+        let outcome = straumr_test_wait::end_of(thread, straumr_test_wait::patience());
         if !thread::panicking() {
             match outcome {
                 Ok(Ok(Ok(_))) => (),
@@ -585,7 +585,7 @@ mod tests {
 
     #[test]
     fn a_mover_rejects_two_new_waits_with_the_same_deadline() {
-        crate::watched(crate::patience(), || {
+        straumr_test_wait::watched(straumr_test_wait::patience(), || {
             let clock = HandClock::new();
             let (send, ready) = mpsc::channel();
             let mover = clock.run_out(Wait::One(SECOND), move || ready.try_recv().is_ok());
@@ -612,7 +612,7 @@ mod tests {
 
     #[test]
     fn the_time_runs_out_for_every_wait_of_that_length() {
-        crate::watched(crate::patience(), || {
+        straumr_test_wait::watched(straumr_test_wait::patience(), || {
             let clock = HandClock::new();
             let start = clock.time();
             let _mover = clock.run_out(Wait::Each(SECOND), || true);
@@ -627,7 +627,7 @@ mod tests {
     /// poisoned by that.
     #[test]
     fn a_wait_that_never_comes_fails_whoever_goes_by_the_clock() {
-        let said = crate::watched(crate::patience(), || {
+        let said = straumr_test_wait::watched(straumr_test_wait::patience(), || {
             let clock = HandClock::new();
             let mover = clock.run_out_within(SHORT, Wait::One(SECOND), || true);
             let mut other =
@@ -661,7 +661,7 @@ mod tests {
 
     #[test]
     fn a_condition_that_panics_fails_the_clock() {
-        crate::watched(crate::patience(), || {
+        straumr_test_wait::watched(straumr_test_wait::patience(), || {
             let clock = HandClock::new();
             let mover = clock.run_out(Wait::One(SECOND), || panic!("the condition"));
             let mut sleep = clock.sleep_until((clock.time() + SECOND).on(clock.base()).unwrap());

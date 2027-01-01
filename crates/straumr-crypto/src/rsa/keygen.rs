@@ -191,9 +191,9 @@ mod tests {
     /// values included, which our own reader computes anew.
     #[test]
     fn openssl_accepts_generated_rsa_keys() {
-        let openssl = straumr_test_support::test_peer(straumr_test_support::HostTool::OpenSsl);
+        let openssl = straumr_test_base::test_peer(straumr_test_base::HostTool::OpenSsl);
         use std::{fs, string::String};
-        let scratch = straumr_test_support::Scratch::new("rsa-keygen");
+        let scratch = straumr_test_base::Scratch::new("rsa-keygen");
         for bits in [2048, 2049, 3072] {
             let key = RsaPrivateKey::try_generate(
                 bits,
@@ -370,7 +370,7 @@ mod tests {
     #[test]
     fn a_key_whose_crt_path_is_wrong_is_not_handed_out() {
         use crate::telemetry::Event;
-        use straumr_test_support::observed;
+        use straumr_test_events::observed;
 
         let mut key = crate::test_util::rsa_test_key_a();
         let mut rng = crate::test_util::drbg(b"keygen check", b"nonce");

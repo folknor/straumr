@@ -914,14 +914,14 @@ mod tests {
     #[test]
     fn a_slow_observer_does_not_stop_the_runtime() {
         use std::sync::{atomic::AtomicBool, mpsc};
-        use straumr_test_support::{eventually_async, patience, watched, when_woken};
+        use straumr_test_wait::{eventually_async, patience, watched, when_woken};
 
         async fn case(expires: bool, dropped: bool) {
             // The end comes with the first byte behind INIT.
             const SERVER: &str = r"dd bs=1 count=9 >/dev/null 2>&1
                 printf '\000\000\000\005\002\000\000\000\003'
                 dd bs=1 count=1 >/dev/null 2>&1";
-            let mut command = straumr_test_support::HostTool::Sh.command();
+            let mut command = straumr_test_base::HostTool::Sh.command();
             command.args(["-c", SERVER]);
             let options = SessionOptions::default();
             let (mut timer, deadline) = begin(&options).unwrap();
@@ -949,7 +949,7 @@ mod tests {
                     wait.recv().unwrap();
                     hears.store(true, Ordering::SeqCst);
                 };
-                straumr_test_support::observe(observer, || {
+                straumr_test_events::observe(observer, || {
                     let error = io::ErrorKind::InvalidData;
                     crate::process::record(&state, &[], Err(error.into()));
                 });
@@ -990,7 +990,7 @@ mod tests {
                 (other, _) => panic!("{other:?}"),
             };
             assert_eq!(failure.io().unwrap().operation, PipeOp::ReadStderr);
-            straumr_test_support::joined("the observer", patience(), teller);
+            straumr_test_wait::joined("the observer", patience(), teller);
         }
 
         for (expires, dropped) in [(false, false), (false, true), (true, false), (true, true)] {
@@ -1049,7 +1049,7 @@ mod tests {
                     }
                 };
                 let removal = sftp.remove_file(RemotePath::new("/a").unwrap());
-                let (result, ()) = straumr_test_support::join_woken!(removal, rest);
+                let (result, ()) = straumr_test_wait::join_woken!(removal, rest);
                 let violation = match result {
                     Err(Error::Unconfirmed { source, .. }) => match *source {
                         Error::Protocol { violation, .. } => violation,
@@ -1116,9 +1116,8 @@ mod tests {
                 server.write_all(&done).await.unwrap();
             }
         };
-        let (second, ()) = by_hand(async {
-            straumr_test_support::join_woken!(sftp.remove_file(path("/b")), serve)
-        });
+        let (second, ()) =
+            by_hand(async { straumr_test_wait::join_woken!(sftp.remove_file(path("/b")), serve) });
         second.unwrap();
         let changes = sftp.take_dropped_changes().changes;
         assert!(

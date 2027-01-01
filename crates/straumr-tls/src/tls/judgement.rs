@@ -51,7 +51,7 @@ impl Finalizer {
 mod tests {
     use super::*;
     use straumr_pki::CertificateRejection as Cause;
-    use straumr_test_support::observed_as;
+    use straumr_test_events::observed_as;
 
     /// The position of the certificate and that of the response are two things, and what is
     /// no refusal is not told.

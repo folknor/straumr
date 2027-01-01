@@ -7,7 +7,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
-straumr-test-support.workspace = true
+straumr-test-wire.workspace = true
 straumr-http-core.workspace = true
 
 [lints]

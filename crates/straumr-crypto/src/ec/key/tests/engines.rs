@@ -1,6 +1,6 @@
 use super::*;
 use crate::ec::values::Multiplier;
-use straumr_test_support::random::Stream;
+use straumr_test_base::random::Stream;
 
 fn rand_bytes(state: &mut Stream, len: usize) -> Vec<u8> {
     (0..len).map(|_| state.byte()).collect()

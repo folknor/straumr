@@ -5,7 +5,7 @@ use crate::session::{OutputLog, ReceiveError};
 use std::collections::VecDeque;
 use std::pin::pin;
 use std::task::Waker;
-use straumr_test_support::observed;
+use straumr_test_events::observed;
 
 const VERSION: &[u8] = &[0, 0, 0, 5, 2, 0, 0, 0, 3];
 

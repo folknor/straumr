@@ -1,5 +1,5 @@
 use super::*;
-use straumr_test_support::when_woken;
+use straumr_test_wait::when_woken;
 
 /// Takes nothing, ever, and says when it is asked.
 struct Full(Arc<Notify>);
@@ -415,7 +415,7 @@ fn interrupted_writes_flushes_and_shutdowns_are_retried() {
             peer.write_all(&common::version(&[])).await.unwrap();
         };
         let (_, result) =
-            straumr_test_support::join_woken!(answer, Sftp::from_io(read, writer, quick()));
+            straumr_test_wait::join_woken!(answer, Sftp::from_io(read, writer, quick()));
         result.unwrap().close().await.unwrap();
         assert_eq!(*attempts.lock().unwrap(), [2, 2, 2]);
     });

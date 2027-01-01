@@ -37,9 +37,13 @@ def scratch():
 
 class Checks(unittest.TestCase):
     def test_shared_keys_have_readers_in_crypto(self):
-        first = 'pub const RSA_2048: &str =\n    include_str!("../../straumr-crypto/testdata/a.pem");'
-        reader = "straumr_test_support::pem::RSA_2048"
-        self.assertEqual(list(shared_pem_errors(reader, first)), [])
+        first = 'pub const RSA_2048: &str =\n    include_str!("../testdata/a.pem");'
+        reader = "straumr_test_base::pem::RSA_2048"
+        root = 'pub const ROOT_PEM: &str = include_str!("../testdata/ed25519_refusal_root.pem");'
+        tls = "straumr_test_base::pem::ROOT_PEM"
+        self.assertEqual(list(shared_pem_errors(reader, first + root, tls)), [])
+        self.assertTrue(list(shared_pem_errors(reader, first, tls)))
+        self.assertTrue(list(shared_pem_errors(reader, first + root, tls + "_OTHER")))
         for source, declarations in [
             (reader + "_B", first),
             ("pem::RSA_2048", first),
@@ -48,7 +52,7 @@ class Checks(unittest.TestCase):
             (reader + " " + reader + "_B", first + "\n" + first.replace("2048", "2048_B")),
         ]:
             with self.subTest(source=source, declarations=declarations):
-                self.assertTrue(list(shared_pem_errors(source, declarations)))
+                self.assertTrue(list(shared_pem_errors(source, declarations + root, tls)))
 
     def test_mldsa_pins_are_bound_to_filenames(self):
         sample, full = "a" * 64, "b" * 64
@@ -122,6 +126,13 @@ class Checks(unittest.TestCase):
 
         crypto = "straumr-crypto"
         for name, crate, cases in [
+            ("bench-without-test-events", "straumr-bench", [
+                ([("straumr-test-events", "normal")], True),
+                ([("straumr-test-events", "dev")], True),
+                ([("straumr-test-crypto", "normal"), ("straumr-test-crypto", "straumr-test-events", "normal")], True),
+                ([("straumr-test-crypto", "normal"), ("straumr-test-crypto", "straumr-test-events", "dev")], False),
+                ([("straumr-test-base", "normal")], False),
+            ]),
             ("test-support-without-host", "straumr-test-support", [
                 ([("straumr-host", "normal")], True), ([("straumr-host", "dev")], False),
             ]),
@@ -273,7 +284,15 @@ class Checks(unittest.TestCase):
         inventory = {"straumr-test-wait": {"dependencies": [
             {"name": "tokio", "kind": None}, {"name": "straumr-base", "rename": "base", "kind": "dev"},
         ]}, "straumr-base": {}}
+        for name in ("wire", "compiler", "base", "support"):
+            inventory[f"straumr-test-{name}"] = {"dependencies": []}
         self.assertEqual(len(list(workspace.leaf_errors(inventory))), 1)
+        inventory["straumr-diagnostics"] = {}
+        for name in ("wire", "compiler", "base", "support"):
+            deps = inventory[f"straumr-test-{name}"]["dependencies"]
+            deps.append({"name": "straumr-diagnostics", "kind": "dev"})
+            self.assertEqual(len(list(workspace.leaf_errors(inventory))), 2)
+            deps.clear()
 
     def test_examples_of_pages_are_compiled(self):
         root = {Path("crates/a/src/lib.rs"): '#[doc = include_str!("../../../docs/a.md")]\nmod a {}\n'
@@ -300,12 +319,15 @@ class Checks(unittest.TestCase):
                              [f"{other}: use straumr_base::cf for CFNewBinding"])
 
     def test_patience_of_the_environment(self):
-        for value in (None, "1", "+5", "007", "4294967295", "0" * 9999 + "1"):
-            with self.subTest(value=value):
-                self.assertEqual(list(workspace.patience_errors(value)), [])
-        for value in ("", "0", "00", "-1", "1.5", " 1", "1\n", "1s", "4294967296", "\u0661", "\udcff"):
-            with self.subTest(value=value):
-                self.assertEqual(len(list(workspace.patience_errors(value))), 1)
+        import json
+        rows = release.ROOT / "crates/straumr-test-wait/patience.txt"
+        for row in rows.read_text(encoding="utf-8").splitlines():
+            seconds, raw = row.split("|")
+            with self.subTest(row=row):
+                self.assertEqual(bool(list(workspace.patience_errors(json.loads(raw)))), seconds == "-")
+        for value in (None, "0" * 9999 + "1"):
+            self.assertEqual(list(workspace.patience_errors(value)), [])
+        self.assertEqual(len(list(workspace.patience_errors("\udcff"))), 1)
 
     def test_environment_reader_locations(self):
         config = workspace.read(release.ROOT / "brokkr.toml")
@@ -317,7 +339,7 @@ class Checks(unittest.TestCase):
                 source = load(name)
                 if name.endswith("machine.rs"):
                     return source + '"STRAUMR_TEST_ROOT"'
-                if not duplicate and name.endswith("lib.rs"):
+                if not duplicate and name.endswith("settings.rs"):
                     return source.replace('"STRAUMR_TEST_ROOT"', '""')
                 return source
             self.assertTrue(list(workspace.owner_errors(config, moved)))
@@ -515,7 +537,7 @@ class Checks(unittest.TestCase):
                 self.assertEqual(required.main(), status)
 
     def test_capture_protocol(self):
-        case = '<testcase classname="straumr-test-support" name="capture_skip_protocol"><system-err>{}</system-err></testcase>'
+        case = '<testcase classname="straumr-test-base" name="capture_skip_protocol"><system-err>{}</system-err></testcase>'
         for output, code in [("", 1), ("capture-v1 SKIPPED:", 0), ("capture-v1 SKIPPED:\ncapture-v1 SKIPPED:", 1)]:
             xml = "<testsuite>" + case.format(output) + '<testcase classname="optional" name="other"><system-err>SKIPPED: private</system-err></testcase></testsuite>'
             with patch.dict(required.KINDS["workspace"], {("linux", "x86_64"): [required.CAPTURE]}), \
@@ -620,6 +642,23 @@ class Checks(unittest.TestCase):
             lanes = config["check"] + config["lint_sweep"]
             next(lane for lane in lanes if lane["name"] == label).pop(key)
             self.assertTrue(list(workspace.lane_errors(config)))
+
+    def test_standalone_fuzz_observer(self):
+        for mode in ("absent", "feature", "dev", "optional"):
+            def load(path):
+                config = workspace.read(path)
+                if path == fuzz.ROOT / "devtools/fuzz/Cargo.toml":
+                    name = "straumr-diagnostics"
+                    dep = config["dependencies"].pop(name)
+                    if mode == "feature":
+                        config["dependencies"][name] = {"workspace": True}
+                    if mode == "dev":
+                        config.setdefault("dev-dependencies", {})[name] = dep
+                    if mode == "optional":
+                        config["dependencies"][name] = dict(dep, optional=True)
+                return config
+            with self.subTest(mode=mode):
+                self.assertTrue(list(workspace.fuzz_errors(load)))
 
     def test_coverage_builds(self):
         self.assertEqual(list(workspace.fuzz_errors()), [])
@@ -728,10 +767,10 @@ class Checks(unittest.TestCase):
         ]
         waits = [
             ("rx.recv_timeout(MS)", 1), ("rx.recv_timeout(Duration::from_secs(5)).unwrap()", 1),
-            ("woken_within(second, work).await", 1), ("let x = straumr_test_support::woken_within(second, work);", 1),
+            ("woken_within(second, work).await", 1), ("let x = straumr_test_wait::woken_within(second, work);", 1),
             ("woken_within(\n    Duration::from_millis(5),\n    work,\n)", 1),
             ("thread::park_timeout(MS);", 1), ("woken_within(limit(), work)", 1),
-            ("rx.recv_timeout(patience())", 0), ("rx.recv_timeout(straumr_test_support::patience())", 0),
+            ("rx.recv_timeout(patience())", 0), ("rx.recv_timeout(straumr_test_wait::patience())", 0),
             ("woken_within(patience() * 2, work)", 0), ("woken_within(3 * patience(), work)", 0),
             ("woken_within(\n    patience(),\n    work,\n)", 0), ("rx.recv_timeout(support::PROMPT)", 0),
             ("rx.recv_timeout(PATIENCE)", 1), ("thread::park_timeout(PATIENCE)", 1),
@@ -888,7 +927,7 @@ class Checks(unittest.TestCase):
             (["no-module-wide-casts"], [("#![allow(clippy::cast_possible_truncation)]", 1)]),
             (["doc-examples-compile"], [("/// ~~~ignore", 1)]),
             (["conditional-doc-text"], [('#[cfg_attr(unix, doc = "Unix only")]', 1)]),
-            (["test-trust-owner"], [("SystemTrust::new()", 1)]),
+            (["test-trust-owner"], [("SystemTrust::new()", 1), ("SystemTrust::with_extra_roots", 1)]),
             (["test-trust-owner-roots"], [("RootPlan::from_env()", 1)]),
             (["test-trust-owner-connectors"], [("HttpConnector::shared_system()", 1)]),
             # This rule scans this file too.
@@ -919,7 +958,7 @@ class Checks(unittest.TestCase):
             (["clock-owner", "test-clock-owner"], [("impl Clock for LocalClock {", 1)]),
             (["test-hex-owner"], [("fn unhex(s: &str) -> Vec<u8> {", 1)]),
             (["test-validity-owner"], [("Validity::new(Time::utc(2024, 1, 1, 0, 0, 0), Time::utc(2030, 1, 1, 0, 0, 0))", 1)]),
-            (["test-pem-owner"], [('include_bytes!("rsa2048_test_a.pem")', 1),
+            (["test-pem-owner"], [('include_str!("ed25519_refusal_root.pem")', 1),('include_bytes!("rsa2048_test_a.pem")', 1),
                                   ('crypto_data!("rsa2048_composite_factor.pem")', 1),
                                   ('"rsa512_selfsigned_cert.pem"', 0)]),
             (["crypto-source-owner"], [('#[path = "../../straumr-crypto/src/test_util.rs"]', 1),

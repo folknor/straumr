@@ -13,7 +13,7 @@ use crate::memcheck::{HiddenRng, all_hidden, check, hidden, released};
 use crate::telemetry::Event;
 use alloc::vec::Vec;
 use straumr_base::wipe::Zeroizing;
-use straumr_test_support::observed;
+use straumr_test_events::observed;
 
 fn rng() -> HiddenRng<impl crate::rng::CryptoRng> {
     HiddenRng(crate::test_util::drbg(b"memcheck", b"rsa"))

@@ -29,7 +29,7 @@ fn mute(options: SessionOptions) -> Served {
 
 #[test]
 fn a_moved_clock_ends_every_blocking_wait_for_a_reply() {
-    straumr_test_support::watched(straumr_test_support::patience(), || {
+    straumr_test_wait::watched(straumr_test_wait::patience(), || {
         let started = Instant::now();
 
         let clock = HandClock::new();
@@ -112,7 +112,7 @@ fn a_clock_that_stands_still_ends_nothing() {
 /// Every deadline is then the last instant of the clock.
 #[test]
 fn a_session_can_begin_at_the_end_of_the_clock() {
-    straumr_test_support::watched(straumr_test_support::patience(), || {
+    straumr_test_wait::watched(straumr_test_wait::patience(), || {
         let nearly = Duration::MAX - Duration::from_nanos(1);
         let last =
             straumr_base::time::Deadline::after(straumr_base::time::Reading::system(), nearly)
@@ -321,7 +321,7 @@ impl Write for Stuck {
 
 #[test]
 fn a_moved_clock_ends_the_wait_for_a_writer_that_is_stuck() {
-    straumr_test_support::watched(straumr_test_support::patience(), || {
+    straumr_test_wait::watched(straumr_test_wait::patience(), || {
         let clock = HandClock::new();
         let (client_read, server_write) = io::pipe().unwrap();
         let (release, stuck) = mpsc::channel();
@@ -348,7 +348,7 @@ fn a_moved_clock_ends_the_wait_for_a_writer_that_is_stuck() {
 #[cfg(unix)]
 #[test]
 fn a_moved_clock_ends_the_wait_for_a_process() {
-    straumr_test_support::watched(straumr_test_support::patience(), || {
+    straumr_test_wait::watched(straumr_test_wait::patience(), || {
         let dir = common::Scratch::new();
         let marker = dir.path("marker");
         let started = Instant::now();

@@ -9,7 +9,7 @@ publish = false
 [dependencies]
 straumr-crypto.workspace = true
 # Bench instruments must also be able to use the fixtures without an observer.
-straumr-test-support-unobserved.workspace = true
+straumr-test-base.workspace = true
 
 [lints]
 workspace = true

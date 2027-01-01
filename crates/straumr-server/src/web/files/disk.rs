@@ -365,11 +365,11 @@ impl Directory {
 #[test]
 fn root_uses_directory_semantics_and_follows_trusted_links() {
     use rustix::fs::{CWD, Mode, mkfifoat};
-    let root = straumr_test_support::Scratch::new("directory-root");
+    let root = straumr_test_base::Scratch::new("directory-root");
     let fifo = root.path().join("fifo");
     mkfifoat(CWD, &fifo, Mode::RUSR | Mode::WUSR).unwrap();
     let rescue = fifo.clone();
-    straumr_test_support::guarded(
+    straumr_test_wait::guarded(
         move || {
             let _result = File::options().read(true).write(true).open(rescue);
         },

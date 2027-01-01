@@ -25,7 +25,8 @@ use tokio::{
     sync::broadcast,
 };
 
-use straumr_test_support::{Heap, paused};
+use straumr_test_base::Heap;
+use straumr_test_wait::paused;
 
 #[global_allocator]
 static GLOBAL: Heap = Heap::new();
@@ -78,10 +79,10 @@ async fn open_and_serve(
     }
 }
 
-straumr_test_support::isolated_test!(
+straumr_test_wait::isolated_test!(
     test_ten_thousand_idle_connections,
     measure,
-    3 * straumr_test_support::patience()
+    3 * straumr_test_wait::patience()
 );
 
 #[tokio::main(flavor = "current_thread", start_paused = true)]

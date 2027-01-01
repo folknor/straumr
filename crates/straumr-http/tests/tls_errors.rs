@@ -10,8 +10,8 @@ use straumr_http::ErrorKind;
 use straumr_http::*;
 use straumr_pki::RootCertStore;
 use straumr_test_host::{Peer, read_head};
-use straumr_test_support::patience;
 use straumr_test_tls::ServerCertificate;
+use straumr_test_wait::patience;
 use straumr_tls::tls::{
     ClientAuth, ClientConfig, ClientPolicy, Connection, Error as TlsError, Identity,
     ProtocolVersion, ServerConfig, ServerPolicy, Trust,
@@ -88,7 +88,7 @@ fn an_answer_cut_off_is_truncated_with_and_without_tls() {
             assert_eq!(error.kind(), ErrorKind::Truncated);
             let cause = secure.then_some((TlsPeer::Origin, &TlsError::Truncated));
             assert_eq!(error.tls(), cause);
-            straumr_test_support::joined("the peer", patience(), peer);
+            straumr_test_wait::joined("the peer", patience(), peer);
         }
     }
 }
@@ -145,7 +145,7 @@ fn a_refused_client_certificate_is_the_same_failure_in_both_versions() {
             assert_eq!(owner, TlsPeer::Origin);
             assert!(matches!(cause, TlsError::AlertReceived(_)), "{cause:?}");
             drop(client);
-            straumr_test_support::joined("the peer", patience(), peer);
+            straumr_test_wait::joined("the peer", patience(), peer);
         }
     }
 }
@@ -171,5 +171,5 @@ fn an_upload_brings_no_tls_error_of_another_connection() {
     assert_eq!(error.kind(), ErrorKind::RequestBody);
     assert_eq!(error.tls(), None);
     drop(client);
-    straumr_test_support::joined("the peer", patience(), peer);
+    straumr_test_wait::joined("the peer", patience(), peer);
 }

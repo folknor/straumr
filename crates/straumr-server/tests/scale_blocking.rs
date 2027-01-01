@@ -59,7 +59,7 @@ fn scale_idle_blocking() {
     // to be sent again.
     for _ in 0..N / 100 {
         let batch: Vec<_> = (0..100)
-            .map(|_| TcpStream::connect_timeout(&addr, straumr_test_support::patience()).unwrap())
+            .map(|_| TcpStream::connect_timeout(&addr, straumr_test_wait::patience()).unwrap())
             .collect();
         for mut s in batch {
             exchange(&mut s);
@@ -68,7 +68,7 @@ fn scale_idle_blocking() {
     }
     let opened = start.elapsed();
     let mut idle_threads = 0;
-    straumr_test_support::eventually("the threads to go, for so many idle peers", || {
+    straumr_test_wait::eventually("the threads to go, for so many idle peers", || {
         idle_threads = status("Threads:");
         idle_threads < threads + N / 10
     });
@@ -86,7 +86,7 @@ fn scale_idle_blocking() {
     exchange(&mut extra);
     stop.shutdown();
     assert_eq!(
-        straumr_test_support::joined("running", straumr_test_support::patience(), running)
+        straumr_test_wait::joined("running", straumr_test_wait::patience(), running)
             .unwrap()
             .survivors(),
         0

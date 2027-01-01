@@ -285,6 +285,8 @@ fn launch(
 ) -> io::Result<()> {
     let dir = root.join("artifacts");
     fs::create_dir_all(&dir)?;
+    // An exclusive checkpoint file in artifacts. Its name tells the worker
+    // which supervisor to follow. A test Scratch directory has neither role.
     let path = dir.join(format!(
         ".worker-{}-{}",
         std::process::id(),
@@ -416,7 +418,7 @@ mod tests {
     fn seed_checkpoint_write_error_is_a_harness_error() {
         use crate::{coverage::Counters, execution::RunError, run::fuzz};
 
-        let scratch = straumr_test_support::Scratch::new("read-only-checkpoint");
+        let scratch = straumr_test_base::Scratch::new("read-only-checkpoint");
         let path = scratch.path().join("checkpoint");
         fs::write(&path, [0; 8]).unwrap();
         let mut watch = Watch {
@@ -467,7 +469,7 @@ mod tests {
             assert!(done.is_ok(), "{done:?}");
             return;
         }
-        let root = straumr_test_support::Scratch::new("cpus");
+        let root = straumr_test_base::Scratch::new("cpus");
         let mut command = Command::new(env::current_exe().unwrap());
         command.args(["--exact", TEST]).env(ROOT, root.path());
         let failed = command.env_remove(CPU).status().unwrap();
@@ -482,7 +484,8 @@ mod tests {
 
     #[test]
     fn supervisor_death_releases_a_wedged_workers_lock() {
-        use straumr_test_support::{Scratch, eventually, patience};
+        use straumr_test_base::Scratch;
+        use straumr_test_wait::{eventually, patience};
 
         const ROOT: &str = "STRAUMR_ORPHAN_TEST_ROOT";
         const TEST: &str = "watchdog::tests::supervisor_death_releases_a_wedged_workers_lock";
@@ -553,7 +556,7 @@ mod tests {
             .unwrap();
             return;
         }
-        let root = straumr_test_support::Scratch::new("watchdog");
+        let root = straumr_test_base::Scratch::new("watchdog");
         let mut command = Command::new(env::current_exe().unwrap());
         command.args([
             "--exact",

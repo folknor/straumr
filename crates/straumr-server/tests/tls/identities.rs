@@ -169,7 +169,7 @@ fn a_device_signs_on_every_listener() {
                 let DeviceEvent::Writer(writer) = heard.recv_timeout(patience()).unwrap() else {
                     panic!("missing device writer");
                 };
-                straumr_test_support::joined("device writer", patience(), writer).unwrap();
+                straumr_test_wait::joined("device writer", patience(), writer).unwrap();
             }
             signed_once(&heard);
             server.finish();

@@ -16,7 +16,7 @@ fn finish<T>(shaking: impl Future<Output = T>, mut meanwhile: impl FnMut()) -> T
     let waker = Waker::from(Arc::new(Ready(send)));
     let mut cx = Context::from_waker(&waker);
     // real-time: a hang guard for the executor, independent of the device.
-    let end = std::time::Instant::now() + straumr_test_support::patience();
+    let end = std::time::Instant::now() + straumr_test_wait::patience();
     loop {
         if let Poll::Ready(result) = shaking.as_mut().poll(&mut cx) {
             return result;

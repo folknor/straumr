@@ -5,7 +5,8 @@ use std::{
 };
 use straumr_pki::RootCertStore;
 use straumr_test_host::Peer;
-use straumr_test_support::{EXPIRED, VALID_FROM, VALID_UNTIL, patience};
+use straumr_test_support::{EXPIRED, VALID_FROM, VALID_UNTIL};
+use straumr_test_wait::patience;
 use straumr_tls::{
     TlsStream,
     tls::ProtocolVersion::*,
@@ -77,7 +78,7 @@ fn drivers_close_and_truncation() {
             } else {
                 assert_eq!(result.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
             }
-            straumr_test_support::joined("the peer", patience(), peer);
+            straumr_test_wait::joined("the peer", patience(), peer);
         }
     }
 }
@@ -112,7 +113,7 @@ fn drivers_close_notify_mid_handshake_fails_the_constructor() {
     .expect_err("an injected close_notify must fail the handshake");
     assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err:?}");
     done.send(()).unwrap();
-    straumr_test_support::joined("the attacker", patience(), attacker);
+    straumr_test_wait::joined("the attacker", patience(), attacker);
 }
 #[test]
 fn drivers_untrusted_peer_gets_fatal_alert() {
@@ -150,7 +151,7 @@ fn drivers_untrusted_peer_gets_fatal_alert() {
                 .is_some_and(|e| e.certificate().is_some()),
             "{err:?}"
         );
-        straumr_test_support::joined("the peer", patience(), peer);
+        straumr_test_wait::joined("the peer", patience(), peer);
     }
 }
 
@@ -256,7 +257,7 @@ fn tokio_starttls_and_truncation() {
         .build()
         .unwrap();
     runtime.block_on(async {
-        straumr_test_support::woken_within(patience(), async {
+        straumr_test_wait::woken_within(patience(), async {
             for version in [TLSv1_2, TLSv1_3] {
                 for clean in [false, true] {
                     let (key, cert, _, roots) = straumr_test_tls::identity(
@@ -392,7 +393,7 @@ fn tokio_blocking_verifiers_on_both_ends_do_not_wait_for_each_other() {
                 let client = TlsStream::new_async(b, Connection::client(&client).unwrap()).await;
                 (peer.await.unwrap(), client)
             };
-            let (server, client) = straumr_test_support::woken_within(patience(), ends)
+            let (server, client) = straumr_test_wait::woken_within(patience(), ends)
                 .await
                 .unwrap();
             let served = server.unwrap();
@@ -459,13 +460,13 @@ fn tokio_a_verifiers_panic_ends_the_handshake_that_asked_it() {
             // The other end is there until the first one has ended.
             let peer = tokio::spawn(TlsStream::new_async(io.1, conn));
             let asked = tokio::spawn(TlsStream::new_async(io.0, asked));
-            let ended = straumr_test_support::woken_within(patience(), asked)
+            let ended = straumr_test_wait::woken_within(patience(), asked)
                 .await
                 .expect("the handshake waits for ever");
             let panic = ended.expect_err("it went on").into_panic();
             let asked_on = panic.downcast_ref::<thread::ThreadId>().unwrap();
             assert_eq!(*asked_on != thread::current().id(), blocks);
-            let peer = straumr_test_support::woken_within(patience(), peer).await;
+            let peer = straumr_test_wait::woken_within(patience(), peer).await;
             drop(peer.unwrap().unwrap());
         });
     }
@@ -537,7 +538,7 @@ fn tokio_blocking_verifier_leaves_the_executor_alone() {
                 waits.await.unwrap();
                 tx.send(()).unwrap();
             });
-            straumr_test_support::woken_within(patience(), TlsStream::new_async(b, client))
+            straumr_test_wait::woken_within(patience(), TlsStream::new_async(b, client))
                 .await
                 .unwrap()
                 .unwrap();
@@ -559,7 +560,7 @@ fn tokio_protocol_error_sends_the_alert() {
         .build()
         .unwrap();
     runtime.block_on(async {
-        straumr_test_support::woken_within(patience(), async {
+        straumr_test_wait::woken_within(patience(), async {
             for version in [TLSv1_2, TLSv1_3] {
                 let (key, cert, _, roots) = straumr_test_tls::identity(
                     straumr_test_tls::KeyKind::Ec(straumr_crypto::ec::CurveId::P384),
@@ -662,7 +663,7 @@ fn drivers_end_at_close_notify_when_the_peer_is_gone() {
             gone: Arc::clone(&gone),
         };
         let mut s = TlsStream::new(transport, Connection::client(&cfg).unwrap()).unwrap();
-        straumr_test_support::joined("the peer", patience(), peer);
+        straumr_test_wait::joined("the peer", patience(), peer);
         gone.store(true, Ordering::SeqCst);
         let mut out = Vec::new();
         assert_eq!(s.read_to_end(&mut out).unwrap(), 1000, "{version:?}");
@@ -687,7 +688,7 @@ fn drivers_end_at_close_notify_when_the_peer_is_gone() {
             .build()
             .unwrap();
         runtime.block_on(async {
-            straumr_test_support::woken_within(patience(), async {
+            straumr_test_wait::woken_within(patience(), async {
                 for version in [TLSv1_2, TLSv1_3] {
                     let (key, cert, _, roots) = straumr_test_tls::identity(
                         straumr_test_tls::KeyKind::Ec(straumr_crypto::ec::CurveId::P384),
@@ -805,7 +806,7 @@ fn drivers_count_accepted_bytes_when_the_flush_fails() {
     fail.store(true, std::sync::atomic::Ordering::SeqCst);
     assert_eq!(s.write(b"hello").unwrap(), 5);
     assert_eq!(
-        &straumr_test_support::joined("the peer", patience(), peer),
+        &straumr_test_wait::joined("the peer", patience(), peer),
         b"hello"
     );
     let again = s.write(b"more").unwrap_err();
@@ -865,7 +866,7 @@ fn tokio_counts_accepted_bytes_when_the_flush_fails() {
         .build()
         .unwrap();
     runtime.block_on(async {
-        straumr_test_support::woken_within(patience(), async {
+        straumr_test_wait::woken_within(patience(), async {
             let (key, cert, _, roots) = straumr_test_tls::identity(straumr_test_tls::KeyKind::Ec(
                 straumr_crypto::ec::CurveId::P384,
             ));

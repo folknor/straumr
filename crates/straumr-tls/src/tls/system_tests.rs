@@ -55,7 +55,7 @@ fn names() -> (alloc::string::String, alloc::string::String) {
 
 /// A minute ago, for clocks read in whole seconds.
 fn wall() -> Time {
-    Time::from_unix(straumr_test_support::UnixValidity::recent_check())
+    Time::from_unix(straumr_test_support::recent_validity().at())
 }
 
 /// The trust of the system takes the place of what was chosen before, on every platform,
@@ -78,7 +78,7 @@ fn system_trust_replaces_what_was_chosen_before() {
     let config = crate::tls::ClientConfig::builder(crate::tls::ClientPolicy::public(), roots)
         .server_name("server.example")
         .trust(crate::tls::Trust::system(&SystemTrust::fixture_installed(
-            straumr_test_support::TEST_ROOT.as_ref(),
+            straumr_test_base::pem::TEST_ROOT.as_ref(),
         )))
         .build()
         .unwrap();
@@ -207,7 +207,7 @@ fn a_fault_of_the_path_is_not_taken_for_a_self_signed_server() {
             .unwrap();
         let mut client = Connection::client(&client).unwrap();
         let mut server = Connection::server(&server);
-        let (out, events) = straumr_test_support::observed(|| {
+        let (out, events) = straumr_test_events::observed(|| {
             crate::tls::connection::tests::pair::run(&mut client, &mut server)
         });
         assert_eq!(
@@ -262,7 +262,7 @@ fn system_trust_applies_the_rule_in_a_handshake() {
                 let mut client = Connection::client(&client).unwrap();
                 let mut server = Connection::server(&server);
                 assert!(client.verifier_blocks());
-                let (out, events) = straumr_test_support::observed(|| {
+                let (out, events) = straumr_test_events::observed(|| {
                     crate::tls::connection::tests::pair::run(&mut client, &mut server)
                 });
                 assert_eq!(out.client, expected, "{version:?}");

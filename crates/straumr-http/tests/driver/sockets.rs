@@ -140,7 +140,7 @@ fn driver_loopback_is_direct_and_cannot_be_overridden_off_host() {
         c.send(Request::get(&url).build().unwrap()).unwrap().status,
         407
     );
-    straumr_test_support::joined("the peer", patience(), t);
+    straumr_test_wait::joined("the peer", patience(), t);
     assert_eq!(never.0.load(Ordering::SeqCst), 0);
 }
 

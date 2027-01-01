@@ -217,7 +217,7 @@ impl Judgement {
 mod tests {
     use super::*;
     use crate::CertificateRejection as Cause;
-    use straumr_test_support::observed_as;
+    use straumr_test_events::observed_as;
 
     #[test]
     fn distinct_issuers_survive_deduplication() {
@@ -306,7 +306,7 @@ mod tests {
 
     #[test]
     fn silent_search_does_not_report() {
-        let (_, events) = straumr_test_support::observed(|| {
+        let (_, events) = straumr_test_events::observed(|| {
             Trail::new(Judgement(None)).tell(SearchDetail::CertificateRejected {
                 index: crate::ChainIndex(0),
                 cause: CertificateRejection::Expired,

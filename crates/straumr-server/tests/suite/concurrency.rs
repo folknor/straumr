@@ -12,7 +12,8 @@ use straumr_server::{
     web::{App, Concurrency, NoPlace, Refusal, Request, blocking::Server},
 };
 use straumr_test_host::{Peer, read_head};
-use straumr_test_support::{HandClock, eventually, patience};
+use straumr_test_support::HandClock;
+use straumr_test_wait::{eventually, patience};
 
 use crate::support;
 use support::{BEYOND, Running};
@@ -70,7 +71,7 @@ fn is_full(limit: &Concurrency) -> bool {
 
 // They share the places of one limit, and have no thread while they wait. No
 // worker is there for them either: they go on where the connection is.
-straumr_test_support::isolated_test!(routes_share_a_limit_and_wait_without_a_thread, shared_limit);
+straumr_test_wait::isolated_test!(routes_share_a_limit_and_wait_without_a_thread, shared_limit);
 
 fn shared_limit() {
     const WAITING: usize = 24;
@@ -452,7 +453,7 @@ fn an_async_wait_goes_on_when_it_is_woken() {
     server.finish();
     // Joining inside the layer would block the poller under test.
     for worker in spawned.try_iter() {
-        straumr_test_support::joined("waker", patience(), worker);
+        straumr_test_wait::joined("waker", patience(), worker);
     }
 }
 /// A wait that another thread ends, at once or a little later.

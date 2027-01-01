@@ -5,7 +5,7 @@ use crate::target::Target;
 /// Maximum byte length produced by mutation.
 pub const MAX_INPUT: usize = 4096;
 
-/// SplitMix64, as in the `Stream` of straumr-test-support. That crate stays out of the
+/// SplitMix64, as in the `Stream` of straumr-test-base. That crate stays out of the
 /// fuzzers' instrumented builds unless a target needs it. No replay goes by these numbers:
 /// a corpus and the regressions are kept as bytes.
 pub struct Rng(u64);

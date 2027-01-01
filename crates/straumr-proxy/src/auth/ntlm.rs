@@ -509,7 +509,7 @@ mod tests {
 
     use super::*;
     use crate::util::hex;
-    use straumr_test_support::{from_hex, from_hex_vec};
+    use straumr_test_base::{from_hex, from_hex_vec};
 
     /// MS-NLMP section 4.2.4's CHALLENGE_MESSAGE.
     fn spec_challenge() -> Vec<u8> {

@@ -252,7 +252,7 @@ fn test_blocking_stream_deadline_ends_the_read() {
     ws.send_text("two").unwrap();
     assert_eq!(ws.read().unwrap(), Message::Text("r".repeat(300)));
     ws.finish().unwrap();
-    straumr_test_support::joined("the server", straumr_test_support::patience(), server);
+    straumr_test_wait::joined("the server", straumr_test_wait::patience(), server);
 }
 
 #[test]

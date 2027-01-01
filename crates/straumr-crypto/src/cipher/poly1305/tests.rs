@@ -1,5 +1,5 @@
 use super::*;
-use straumr_test_support::from_hex;
+use straumr_test_base::from_hex;
 
 #[test]
 fn final_reduction_uses_shared_mask() {
@@ -172,7 +172,7 @@ fn aligning_pads_a_begun_block_once() {
 
 fn lengths_match_reference() {
     use alloc::vec::Vec;
-    let mut state = straumr_test_support::random::Stream::seeded(0x243f_6a88_85a3_08d3);
+    let mut state = straumr_test_base::random::Stream::seeded(0x243f_6a88_85a3_08d3);
     let mut data = Vec::new();
     let lengths = (0usize..=1024).chain([1500, 4096 + 17]);
     #[cfg(target_arch = "x86_64")]
@@ -272,7 +272,7 @@ fn simd_matches_scalar() {
     let ifma = crate::cpu::granted("poly1305 vs scalar", Avx512Ifma::get());
     let avx2 = crate::cpu::granted("poly1305 vs scalar", Avx2::get());
 
-    let mut state = straumr_test_support::random::Stream::seeded(0x243f_6a88_85a3_08d3);
+    let mut state = straumr_test_base::random::Stream::seeded(0x243f_6a88_85a3_08d3);
     let mut fill = |buf: &mut [u8]| {
         for b in buf.iter_mut() {
             *b = state.byte();

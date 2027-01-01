@@ -10,7 +10,7 @@ use std::{
     sync::mpsc::{self, Receiver},
     time::{Duration, Instant},
 };
-use straumr_test_support::child::Running;
+use straumr_test_wait::child::Running;
 
 #[path = "generated/roles.rs"]
 mod roles;
@@ -56,7 +56,7 @@ pub enum Step {
 
 impl Step {
     pub fn limit(self) -> Duration {
-        straumr_test_support::patience()
+        straumr_test_wait::patience()
             * match self {
                 Self::Drain => 1,
                 Self::Reply => 3,
@@ -278,7 +278,7 @@ fn peer_control_records_are_complete_and_bounded() {
 fn peer_exit_status_and_abandonment() {
     use std::process::Stdio;
     fn start(script: &str) -> Process {
-        straumr_test_support::HostTool::Sh
+        straumr_test_base::HostTool::Sh
             .command()
             .args(["-c", script])
             .env("BROKKR_MARKER_FIFO", "parent")

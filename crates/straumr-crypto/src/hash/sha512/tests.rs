@@ -1,6 +1,6 @@
 use super::*;
 use crate::hash::Digest;
-use straumr_test_support::from_hex;
+use straumr_test_base::from_hex;
 
 /// The published digests of the message "abc".
 fn sha512_of_abc() -> [u8; 64] {
@@ -79,7 +79,7 @@ fn software_digest(iv: [u64; 8], data: &[u8], out_len: usize) -> alloc::vec::Vec
 
 /// Deterministic test bytes.
 fn test_bytes(len: usize, seed: u64) -> alloc::vec::Vec<u8> {
-    let mut s = straumr_test_support::random::Stream::seeded(seed);
+    let mut s = straumr_test_base::random::Stream::seeded(seed);
     (0..len).map(|_| s.byte()).collect()
 }
 
@@ -204,7 +204,7 @@ fn every_kernel_matches_the_textbook_loop() {
     );
     #[cfg(target_arch = "x86_64")]
     kernel!(Avx, x86_avx::compress_blocks_avx);
-    let mut s = straumr_test_support::random::Stream::seeded(0x0123_4567_89ab_cdef);
+    let mut s = straumr_test_base::random::Stream::seeded(0x0123_4567_89ab_cdef);
     let mut next = || s.word();
     for (name, kernel) in kernels {
         // FIPS 180-4's message "abc", padded by hand.

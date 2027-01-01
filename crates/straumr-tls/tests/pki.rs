@@ -7,7 +7,7 @@ use straumr_tls::tls::{Identity, ServerConfig, ServerPolicy};
 use straumr_test_tls::validity;
 
 fn now() -> Time {
-    Time::from_unix(straumr_test_support::UnixValidity::CHECK_AT)
+    Time::from_unix(straumr_test_support::FIXTURE.at())
 }
 #[test]
 fn pki_names_and_loopback() {

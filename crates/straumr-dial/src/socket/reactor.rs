@@ -146,7 +146,7 @@ mod tests {
     use super::*;
     use std::{io::Read, net::TcpListener, sync::mpsc, task::Wake};
     use straumr_test_host::Peer;
-    use straumr_test_support::patience;
+    use straumr_test_wait::patience;
 
     #[test]
     fn flushing_keeps_the_wake_for_a_pending_write() {

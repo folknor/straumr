@@ -253,7 +253,7 @@ mod tests {
     use super::*;
     use futures_lite::future::{block_on, poll_once};
     use std::sync::mpsc;
-    use straumr_test_support::{patience, watched};
+    use straumr_test_wait::{patience, watched};
 
     fn group_place(group: &RootPool) -> impl Future<Output = io::Result<Place>> {
         let mut admission = Admission::new(Places::new(1), Some(Arc::clone(&group.0)));
@@ -578,7 +578,7 @@ mod tests {
 
     // It has a client of its own with this policy, or with another one while no more loads than
     // this can run.
-    straumr_test_support::isolated_test!(
+    straumr_test_wait::isolated_test!(
         a_logger_can_need_the_roots_that_it_hears_of,
         run_a_logger_can_need_the_roots_that_it_hears_of
     );

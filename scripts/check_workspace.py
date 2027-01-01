@@ -171,9 +171,15 @@ def engine_errors(inventory):
 def leaf_errors(inventory):
     # What this crate depended on would be built twice for the unit tests of that crate, with types
     # and statics of its own each time. Metadata lists dependencies of every kind and target.
-    for dep in inventory["straumr-test-wait"]["dependencies"]:
-        if dep["name"] in inventory:
-            yield f"straumr-test-wait: must not depend on {dep['name']}, whose tests can use it"
+    for kit, allowed in {
+        "wait": set(), "compiler": set(), "wire": set(),
+        "base": {"straumr-test-wait"},
+        "support": {"straumr-test-base", "straumr-test-wait", "straumr-base"},
+    }.items():
+        name = f"straumr-test-{kit}"
+        for dep in inventory[name]["dependencies"]:
+            if dep["name"] in inventory and dep["name"] not in allowed:
+                yield f"{name}: must not depend on {dep['name']}, whose tests can use it"
 
 
 def patience_errors(value):
@@ -341,7 +347,12 @@ def fuzz_errors(load=read):
         yield "Cargo.toml: expected fuzz profile with assertions and overflow checks"
     for directory in fuzz_runner.packages(ROOT).values():
         base = ROOT / "devtools" / directory
-        package = load(base / "Cargo.toml")["package"]["name"]
+        manifest = load(base / "Cargo.toml")
+        package = manifest["package"]["name"]
+        if package == "straumr-fuzz":
+            diagnostics = manifest["dependencies"].get("straumr-diagnostics", {})
+            if diagnostics.get("optional") or "observer" not in diagnostics.get("features", []):
+                yield f"{package}: standalone coverage requires straumr-diagnostics/observer"
         if load(base / "brokkr.toml") != {"project": package, "bin": {"profile": "fuzz"}}:
             yield f"{directory}: expected project {package} and fuzz profile"
         expected = {"build": {"target": target, "target-dir": f"../../target/{directory}"},

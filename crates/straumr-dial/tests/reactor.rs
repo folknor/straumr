@@ -39,7 +39,7 @@ async fn waited<T>(operation: impl Future<Output = T>, go: &mpsc::Sender<()>) ->
 
 #[test]
 fn no_wait_for_a_socket_is_missed() {
-    let progress = straumr_test_support::Progress::start("listen");
+    let progress = straumr_test_wait::Progress::start("listen");
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     // Said once the client waits for it.
@@ -103,6 +103,6 @@ fn no_wait_for_a_socket_is_missed() {
         });
     }
     progress.at(ROUNDS, "peer drain");
-    straumr_test_support::joined("the peer", straumr_test_support::patience(), peer);
+    straumr_test_wait::joined("the peer", straumr_test_wait::patience(), peer);
     progress.disarm();
 }

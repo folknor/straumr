@@ -43,7 +43,7 @@ fn wait_resource_pressure_and_listener_context() {
 #[cfg(test)]
 use straumr_test_host::AskedClock;
 #[cfg(test)]
-use straumr_test_support::patience;
+use straumr_test_wait::patience;
 
 #[cfg(test)]
 #[test]

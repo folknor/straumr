@@ -1,7 +1,7 @@
 //! Exhaustive byte and boundary checks against the syntax rules.
 
 use super::*;
-use straumr_test_support::random::Stream;
+use straumr_test_base::random::Stream;
 
 fn expected_field(bytes: &[u8]) -> Result<(), FieldSyntax> {
     for &byte in bytes {

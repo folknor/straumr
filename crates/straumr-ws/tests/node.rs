@@ -5,13 +5,14 @@ use std::{
     time::Instant,
 };
 
+use straumr_test_base::test_peer;
 use straumr_test_host::{Peer, accept_until};
 #[cfg(feature = "tokio")]
-use straumr_test_support::woken_within;
-use straumr_test_support::{child::Running, patience, test_peer};
+use straumr_test_wait::woken_within;
+use straumr_test_wait::{child::Running, patience};
 
 fn client() -> Option<(Running, TcpStream)> {
-    let node = test_peer(straumr_test_support::HostTool::Node)?;
+    let node = test_peer(straumr_test_base::HostTool::Node)?;
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let child = Running::spawn(
         node.command()

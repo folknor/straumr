@@ -1,7 +1,7 @@
 //! What a client of straumr-http makes of a `gzip`, `br` or `zstd` body. A connector gives it a
 //! connection that answers with a head and a body, all in one piece and then cut up, and what the
 //! caller gets is held against the independent content decoders in
-//! [`straumr_test_support::codings`].
+//! [`straumr_test_wire::codings`].
 //!
 //! The two readings have to agree on what is sound, wherever the second one comes to a verdict:
 //! see [`Verdict`]. If they do not, that says that one of them is wrong, and not which: the RFC of
@@ -9,7 +9,7 @@
 //!
 //! An input is [`HEAD`] bytes of settings, the answers of the connection, and the coded content
 //! as it is. So a saved input stays the same whatever the encoders do, which only make new ones.
-use straumr_test_support::codings::{Coding, MAX_WINDOW, Reading, Verdict, inflate};
+use straumr_test_wire::codings::{Coding, MAX_WINDOW, Reading, Verdict, inflate};
 
 use std::{
     cell::Cell,
@@ -913,12 +913,12 @@ mod tests {
 
     #[test]
     fn both_readings_know_the_rules() {
-        straumr_test_support::codings::zstd::vectors::check_frames(compared);
+        straumr_test_wire::codings::zstd::vectors::check_frames(compared);
     }
 
     #[test]
     fn what_to_skip_has_a_limit() {
-        straumr_test_support::codings::zstd::vectors::check_skips(compared);
+        straumr_test_wire::codings::zstd::vectors::check_skips(compared);
     }
 
     /// Whether the target lets a client pass that made `bytes` and `end` of this.

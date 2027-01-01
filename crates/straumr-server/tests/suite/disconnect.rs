@@ -16,7 +16,8 @@ use straumr_server::{
     web::{self, App, Config, ContextInfo, OnDisconnect, Reply, Request, runtime},
 };
 use straumr_test_host::{Peer, read_head};
-use straumr_test_support::{HandClock, join_woken, patience, paused, woken_within};
+use straumr_test_support::HandClock;
+use straumr_test_wait::{join_woken, patience, paused, woken_within};
 use support::{AnyStop, BEYOND, Running};
 use tokio::{
     io::AsyncWriteExt as _,
@@ -234,8 +235,7 @@ impl Drop for Served {
         let running = self.running.take().unwrap();
         running.stop();
         if std::thread::panicking() {
-            let _done =
-                straumr_test_support::end_of(running.join, straumr_test_support::patience());
+            let _done = straumr_test_wait::end_of(running.join, straumr_test_wait::patience());
         } else {
             running.ended();
         }
@@ -413,7 +413,7 @@ fn elsewhere<F: Future<Output = web::Body> + Send + 'static>(
         });
         Box::new(move || {
             drop(release);
-            straumr_test_support::watched(patience(), move || {
+            straumr_test_wait::watched(patience(), move || {
                 futures_lite::future::block_on(task).unwrap();
             });
         })
@@ -425,7 +425,7 @@ fn elsewhere<F: Future<Output = web::Body> + Send + 'static>(
         });
         Box::new(move || {
             drop(release);
-            straumr_test_support::joined("body reader", patience(), thread);
+            straumr_test_wait::joined("body reader", patience(), thread);
         })
     };
     assert!(readers.send(finish).is_ok());
@@ -715,7 +715,7 @@ fn a_handler_that_waits_finds_its_body_and_the_next_request_after_it() {
         let mut back = vec![0; LEN];
         peer.read_exact(&mut back).unwrap();
         assert!(back == body, "{driver:?}: another body");
-        straumr_test_support::joined("sending", patience(), sending);
+        straumr_test_wait::joined("sending", patience(), sending);
         assert!(
             read_head(&mut peer).starts_with("HTTP/1.1 200"),
             "{driver:?}"
@@ -1006,7 +1006,7 @@ fn the_blocking_drivers_drop_a_quiet_source_as_well() {
             if let Some(stop) = stop {
                 stop.shutdown();
             }
-            straumr_test_support::joined("server", patience(), serving);
+            straumr_test_wait::joined("server", patience(), serving);
         }
     }
 }
@@ -1274,7 +1274,7 @@ fn a_client_that_leaves_tls_ends_its_request() {
             server.ended();
             if body == Body::Read {
                 let reader = spawned.recv_timeout(patience()).unwrap();
-                straumr_test_support::joined("TLS body reader", patience(), reader);
+                straumr_test_wait::joined("TLS body reader", patience(), reader);
             }
         }
     }

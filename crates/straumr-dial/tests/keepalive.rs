@@ -111,17 +111,17 @@ async fn check(driver: Driver) {
 #[cfg(feature = "blocking")]
 #[test]
 fn a_dialled_socket_has_the_keepalive_asked_for() {
-    guarded(Driver::Blocking);
+    check_driver(Driver::Blocking);
 }
 
 #[cfg(feature = "tokio")]
 #[test]
 fn a_dialled_socket_has_the_keepalive_asked_for_on_tokio() {
-    guarded(Driver::Tokio);
+    check_driver(Driver::Tokio);
 }
 
-fn guarded(driver: Driver) {
-    straumr_test_support::watched(straumr_test_support::patience(), move || match driver {
+fn check_driver(driver: Driver) {
+    straumr_test_wait::watched(straumr_test_wait::patience(), move || match driver {
         #[cfg(feature = "blocking")]
         Driver::Blocking => futures_lite::future::block_on(check(driver)),
         #[cfg(feature = "tokio")]

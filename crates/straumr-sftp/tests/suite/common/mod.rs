@@ -123,11 +123,11 @@ pub fn on(clock: &Arc<HandClock>) -> SessionOptions {
 }
 
 /// A temporary directory that goes away with this value.
-pub struct Scratch(straumr_test_support::Scratch);
+pub struct Scratch(straumr_test_base::Scratch);
 
 impl Scratch {
     pub fn new() -> Self {
-        Self(straumr_test_support::Scratch::new("sftp"))
+        Self(straumr_test_base::Scratch::new("sftp"))
     }
     pub fn path(&self, name: &str) -> PathBuf {
         self.0.path().join(name)

@@ -5,12 +5,12 @@ use straumr_server::{
     Method,
     web::{Request, headers},
 };
-use straumr_test_support::freed::{Freed, search};
+use straumr_test_base::freed::{Freed, search};
 
 #[global_allocator]
 static ALLOCATOR: Freed = Freed;
 
-straumr_test_support::isolated_test!(decoded_logins_are_wiped_on_success_and_failure, exercise);
+straumr_test_wait::isolated_test!(decoded_logins_are_wiped_on_success_and_failure, exercise);
 
 fn exercise() {
     let user = b"account-781923";

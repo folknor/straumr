@@ -3,7 +3,8 @@ use crate::http::*;
 use std::time::Duration;
 use straumr_http::{Clock, SystemClock};
 use straumr_proxy::{Proxy, Route};
-use straumr_test_support::{HandClock, patience};
+use straumr_test_support::HandClock;
+use straumr_test_wait::patience;
 
 /// An hour ahead, so on the system's clock its deadlines are far off.
 fn ahead() -> Arc<HandClock> {

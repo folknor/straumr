@@ -72,7 +72,7 @@ fn forwarding_checks_credentials_only_while_writing_the_head() {
     let r = c.send(req).unwrap();
     assert!(r.upload_complete());
     assert_eq!(r.text().unwrap(), "ok");
-    straumr_test_support::joined("the peer", patience(), t);
+    straumr_test_wait::joined("the peer", patience(), t);
 }
 
 #[test]
@@ -137,7 +137,7 @@ fn driver_redirect_proxy_setup_failure_reports_prior_dispatch() {
         if staged {
             assert!(std::error::Error::source(&error).unwrap().is::<io::Error>());
         }
-        straumr_test_support::joined("the peer", patience(), peer);
+        straumr_test_wait::joined("the peer", patience(), peer);
     }
 }
 
@@ -272,6 +272,6 @@ fn driver_redirect_forward_failure_depends_on_bytes_written() {
         assert_eq!(error.connect_stage(), None);
         assert!(error.redirected() && !error.unprocessed());
         assert_eq!(error.dispatch(), Some(Dispatch::Sent));
-        straumr_test_support::joined("the peer", patience(), peer);
+        straumr_test_wait::joined("the peer", patience(), peer);
     }
 }

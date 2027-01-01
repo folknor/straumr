@@ -1,5 +1,5 @@
 //! What an end of HTTP/2 may say and report, by a reading of the same bytes that knows nothing of
-//! its state. The frames and HPACK are those of straumr-test-support.
+//! its state. The frames and HPACK are those of straumr-test-wire.
 //!
 //! What the peer sent is read as far as it is sound. The rules of the connection only take
 //! something away from that, so every event has to be there. What the end has sent has to be
@@ -14,7 +14,7 @@ use straumr_http_core::{
         frame::StreamId,
     },
 };
-use straumr_test_support::{
+use straumr_test_wire::{
     hpack::Field,
     http2::{
         ACK, CONTINUATION, DATA, END_STREAM, GOAWAY, HEADERS, PING, RESET, SETTINGS, Sections,
@@ -330,7 +330,7 @@ impl Heard {
 
 #[test]
 fn a_reading_tells_what_does_not_fit() {
-    use straumr_test_support::http2::{END_HEADERS, built};
+    use straumr_test_wire::http2::{END_HEADERS, built};
     let settings = built(SETTINGS, 0, 0, &[]);
     let peer = Direction::read(&settings);
     let head = built(HEADERS, END_HEADERS, 1, &[0x88]);

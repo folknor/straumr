@@ -253,7 +253,7 @@ mod tests {
     /// Deterministic random sweep over lengths and sparsities.
     #[test]
     fn last_nonzero_matches_bytewise_random() {
-        let mut x = straumr_test_support::random::Stream::seeded(0x2545_f491_4f6c_dd1d);
+        let mut x = straumr_test_base::random::Stream::seeded(0x2545_f491_4f6c_dd1d);
         let mut next = move || x.word();
         for _ in 0..20_000 {
             let len = (next() % 300) as usize;

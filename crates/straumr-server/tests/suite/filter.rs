@@ -19,7 +19,7 @@ use straumr_server::{
     web::{self, App, BodyFilter, Config, ContextInfo, NoWorker, Reply, Request, blocking::Server},
 };
 use straumr_test_host::{AskedClock, Peer};
-use straumr_test_support::{eventually, patience};
+use straumr_test_wait::{eventually, patience};
 
 mod sent_on;
 
@@ -771,7 +771,7 @@ fn serve(app: App, server: bool, config: Config) -> (Peer, Box<dyn FnOnce()>) {
         ));
     });
     let finish = move || {
-        straumr_test_support::joined("task", patience(), task);
+        straumr_test_wait::joined("task", patience(), task);
     };
     (peer, Box::new(finish))
 }

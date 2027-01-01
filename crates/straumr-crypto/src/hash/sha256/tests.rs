@@ -1,6 +1,6 @@
 use super::*;
 use crate::hash::Digest;
-use straumr_test_support::from_hex;
+use straumr_test_base::from_hex;
 
 /// FIPS 180-4 section 6.2.2 as written: the whole schedule first, then 64
 /// rounds shifting all eight variables. The reference every compression
@@ -64,7 +64,7 @@ fn every_kernel_matches_the_textbook_loop() {
     kernel!(crate::cpu::Ssse3, x86_ssse3_avx::compress_blocks_ssse3);
     #[cfg(target_arch = "x86_64")]
     kernel!(crate::cpu::Avx, x86_ssse3_avx::compress_blocks_avx);
-    let mut s = straumr_test_support::random::Stream::seeded(0x9e37_79b9_7f4a_7c15);
+    let mut s = straumr_test_base::random::Stream::seeded(0x9e37_79b9_7f4a_7c15);
     let mut next = || s.word();
     for (name, kernel) in kernels {
         for round in 0..640 {

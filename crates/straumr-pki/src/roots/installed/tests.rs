@@ -52,9 +52,9 @@ fn stop(error: &InstalledRootsError) -> &LoadStop {
 #[test]
 fn aborted_load_reports_all_skips_once() {
     use crate::telemetry::Event::PkiInstalledRootsSkipped;
-    use straumr_test_support::observed;
+    use straumr_test_events::observed;
 
-    let scratch = straumr_test_support::Scratch::new("aborted-roots");
+    let scratch = straumr_test_base::Scratch::new("aborted-roots");
     let missing = scratch.path().join("missing");
     let mut store = RootCertStore::new();
     let (result, events) =
@@ -103,8 +103,8 @@ fn aborted_load_reports_all_skips_once() {
 #[test]
 fn an_event_tells_of_skips_and_of_stops() {
     use crate::telemetry::Event::PkiInstalledRootsSkipped;
-    use straumr_test_support::observed;
-    let scratch = straumr_test_support::Scratch::new("told-roots");
+    use straumr_test_events::observed;
+    let scratch = straumr_test_base::Scratch::new("told-roots");
     let bundle = scratch.path().join("bundle.pem");
     std::fs::write(&bundle, pem()).unwrap();
     let named = RootPlan::with_overrides(Some(&bundle), Some(&[]));
@@ -145,7 +145,7 @@ fn an_event_tells_of_skips_and_of_stops() {
 
 #[test]
 fn explicitly_named_directory_needs_hash_names() {
-    let scratch = straumr_test_support::Scratch::new("unhashed");
+    let scratch = straumr_test_base::Scratch::new("unhashed");
     let dir = scratch.path();
     let bundle = dir.join("corp-ca.pem");
     std::fs::write(&bundle, pem()).unwrap();
@@ -177,7 +177,7 @@ fn hashed_names() {
 /// bundle in the hashed directory is not read.
 #[test]
 fn skips_and_reports() {
-    let dir = straumr_test_support::Scratch::new("skips");
+    let dir = straumr_test_base::Scratch::new("skips");
     let dir = dir.path();
     let good = pem();
     let other = pem();
@@ -224,7 +224,7 @@ fn skips_and_reports() {
 #[cfg(feature = "webpki-roots")]
 #[test]
 fn an_installed_root_has_the_constraint_of_mozilla() {
-    let scratch = straumr_test_support::Scratch::new("imposed");
+    let scratch = straumr_test_base::Scratch::new("imposed");
     let bundle = scratch.path().join("bundle.pem");
     let roots = webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter();
     let pem: alloc::string::String = roots
@@ -253,7 +253,7 @@ fn an_installed_root_has_the_constraint_of_mozilla() {
 #[cfg(unix)]
 #[test]
 fn a_dangling_hash_link_reports_the_read_error() {
-    let scratch = straumr_test_support::Scratch::new("dangling");
+    let scratch = straumr_test_base::Scratch::new("dangling");
     let dir = scratch.path();
     let link = dir.join("00000001.0");
     std::os::unix::fs::symlink("missing.pem", &link).unwrap();
@@ -274,7 +274,7 @@ fn a_dangling_hash_link_reports_the_read_error() {
 
 #[test]
 fn an_installed_root_already_in_the_store_is_usable_once() {
-    let scratch = straumr_test_support::Scratch::new("overlap");
+    let scratch = straumr_test_base::Scratch::new("overlap");
     let bundle = scratch.path().join("bundle.pem");
     let root = pem();
     let mut store = RootCertStore::new();
@@ -455,7 +455,7 @@ fn environment_overrides_each_source_independently() {
 
 #[test]
 fn root_file_limits() {
-    let dir = straumr_test_support::Scratch::new("root-limits");
+    let dir = straumr_test_base::Scratch::new("root-limits");
     let path = dir.path().join("roots");
     std::fs::write(&path, b"abc").unwrap();
     assert_eq!(read_root_file(&path, 3).unwrap(), b"abc");
@@ -502,7 +502,7 @@ fn each_refused_root_is_reported_where_it_was_found() {
 
 #[test]
 fn named_directory_missing_rolls_back_bundle() {
-    let dir = straumr_test_support::Scratch::new("named-directory");
+    let dir = straumr_test_base::Scratch::new("named-directory");
     let bundle = dir.path().join("bundle.pem");
     std::fs::write(&bundle, pem()).unwrap();
     let missing = dir.path().join("missing");
@@ -537,7 +537,7 @@ fn named_directory_missing_rolls_back_bundle() {
 /// beside other roots, and changes nothing.
 #[test]
 fn native_roots_are_left_out_only_with_nowhere_to_look() {
-    let scratch = straumr_test_support::Scratch::new("expected");
+    let scratch = straumr_test_base::Scratch::new("expected");
     let dir = scratch.path();
     let (empty, bundle) = (dir.join("empty.pem"), dir.join("bundle.pem"));
     std::fs::write(&empty, "").unwrap();
@@ -615,7 +615,7 @@ fn a_named_file_is_all_that_is_trusted_on_every_system() {
             .0
     };
     let (known, stranger) = (server(), server());
-    let scratch = straumr_test_support::Scratch::new("named-alone");
+    let scratch = straumr_test_base::Scratch::new("named-alone");
     let file = scratch.path().join("roots.pem");
     std::fs::write(&file, known.to_pem()).unwrap();
     let mut roots = RootCertStore::new();
@@ -641,7 +641,7 @@ fn a_named_file_is_all_that_is_trusted_on_every_system() {
 /// A named file that is missing is reported, not silently passed.
 #[test]
 fn named_file_missing() {
-    let dir = straumr_test_support::Scratch::new("named");
+    let dir = straumr_test_base::Scratch::new("named");
     let sources = RootPlan {
         files: Selection::Supplied(dir.path().join("absent.pem")),
         dirs: Selection::Usual(alloc::vec![dir.path().to_path_buf()]),
@@ -659,7 +659,7 @@ fn named_file_missing() {
 /// the source comes from.
 #[test]
 fn an_unusable_named_file_says_why() {
-    let dir = straumr_test_support::Scratch::new("unreadable");
+    let dir = straumr_test_base::Scratch::new("unreadable");
     // A directory is no regular file. Unlike a file without permission it
     // also fails for root.
     for (env, expected) in [(true, RootSetting::EnvFile), (false, RootSetting::File)] {
@@ -692,7 +692,7 @@ fn an_unusable_named_file_says_why() {
 
 #[test]
 fn a_parse_error_does_not_hide_the_first_read_error() {
-    let dir = straumr_test_support::Scratch::new("mixed-errors");
+    let dir = straumr_test_base::Scratch::new("mixed-errors");
     let bundle = dir.path().join("bundle.pem");
     let sources = RootPlan {
         dirs: Selection::Usual(alloc::vec![bundle.clone()]),
@@ -749,7 +749,7 @@ fn the_first_of_two_read_errors_is_the_reason() {
 /// A usual place that is there and cannot be read is not a missing one.
 #[test]
 fn an_unreadable_usual_place_is_not_called_missing() {
-    let dir = straumr_test_support::Scratch::new("unreadable-usual");
+    let dir = straumr_test_base::Scratch::new("unreadable-usual");
     let sources = RootPlan {
         files: Selection::Usual(alloc::vec![
             dir.path().join("missing"),
@@ -769,7 +769,7 @@ fn an_unreadable_usual_place_is_not_called_missing() {
 #[test]
 fn nothing_from_a_file_is_quoted() {
     const MARKER: &str = "hunter2";
-    let dir = straumr_test_support::Scratch::new("marker");
+    let dir = straumr_test_base::Scratch::new("marker");
     let file = dir.path().join("roots.pem");
     let label = alloc::format!("{MARKER} CERTIFICATE");
     let body = alloc::format!("-----BEGIN {label}-----\nAA==\n-----END {label}-----\n");
@@ -796,7 +796,7 @@ fn nothing_from_a_file_is_quoted() {
 /// One that was named is told that it has no hash names.
 #[test]
 fn an_empty_directory_holds_no_usable_root() {
-    let dir = straumr_test_support::Scratch::new("empty-directory");
+    let dir = straumr_test_base::Scratch::new("empty-directory");
     for explicit_dirs in [false, true] {
         let sources = RootPlan {
             files: Selection::Disabled,
@@ -822,7 +822,7 @@ fn an_empty_directory_holds_no_usable_root() {
 #[test]
 fn a_substituted_fifo_is_refused_at_open() {
     use rustix::fs::{CWD, Mode, mkfifoat};
-    let dir = straumr_test_support::Scratch::new("root-fifo");
+    let dir = straumr_test_base::Scratch::new("root-fifo");
     let path = dir.path().join("root");
     std::fs::write(&path, b"regular").unwrap();
     let result = read_with(&path, HASHED_ROOT_BYTES, |file| {
@@ -835,7 +835,7 @@ fn a_substituted_fifo_is_refused_at_open() {
 
 #[test]
 fn installed_roots_plan_pins_relative_paths_and_can_disable_bundles() {
-    let scratch = straumr_test_support::Scratch::new("root-plan");
+    let scratch = straumr_test_base::Scratch::new("root-plan");
     let directory = scratch.path().join("certs");
     std::fs::create_dir(&directory).unwrap();
     std::fs::write(directory.join("aaaaaaaa.0"), pem()).unwrap();
@@ -882,7 +882,7 @@ fn installed_roots_search_order() {
 
 #[test]
 fn aggregate_limits_roll_back_after_a_good_bundle() {
-    let space = straumr_test_support::Scratch::new("installed-budget");
+    let space = straumr_test_base::Scratch::new("installed-budget");
     let dir = space.path();
     let bundle = dir.join("roots.pem");
     let text = pem();
@@ -939,8 +939,8 @@ fn aggregate_limits_roll_back_after_a_good_bundle() {
 #[test]
 fn named_sources_can_be_required_and_failure_samples_are_bounded() {
     use crate::telemetry::Event::PkiInstalledRootsSkipped;
-    use straumr_test_support::observed;
-    let space = straumr_test_support::Scratch::new("installed-required");
+    use straumr_test_events::observed;
+    let space = straumr_test_base::Scratch::new("installed-required");
     let dir = space.path();
     let bad = dir.join("bad");
     let good = dir.join("12345678.0");

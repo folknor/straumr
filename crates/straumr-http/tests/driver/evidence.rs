@@ -113,7 +113,7 @@ fn driver_an_error_of_another_request_brings_no_evidence() {
         assert_eq!(error.dispatch(), Some(dispatch));
         assert_eq!(error.unprocessed(), unprocessed);
         if let Some(t) = t {
-            straumr_test_support::joined("the peer", patience(), t);
+            straumr_test_wait::joined("the peer", patience(), t);
         }
     }
     // From where the answer is copied to.
@@ -147,7 +147,7 @@ fn driver_an_error_of_another_request_brings_no_evidence() {
         assert_eq!((error.kind(), error.dispatch()), (ErrorKind::Io, None));
         assert!(error.origin().is_none() && error.stream().is_none());
         assert!(!error.unprocessed());
-        straumr_test_support::joined("the peer", patience(), t);
+        straumr_test_wait::joined("the peer", patience(), t);
     }
     // As the reader of a body, once some of the request is out.
     let (url, t) = server(|mut s| drop(io::copy(&mut s, &mut io::sink())));
@@ -167,7 +167,7 @@ fn driver_an_error_of_another_request_brings_no_evidence() {
     assert_eq!(error.kind(), ErrorKind::RequestBody);
     assert_eq!(error.dispatch(), Some(Dispatch::MaybeSent));
     assert!(!error.unprocessed());
-    straumr_test_support::joined("the peer", patience(), t);
+    straumr_test_wait::joined("the peer", patience(), t);
 }
 
 /// The dial that a redirect led to is shared, and what came before it is not.
@@ -175,7 +175,7 @@ fn driver_an_error_of_another_request_brings_no_evidence() {
 #[test]
 #[cfg(feature = "h2")]
 fn tokio_a_shared_dial_failure_says_of_each_request_what_is_its_own() {
-    use straumr_test_support::{join_woken, when_woken};
+    use straumr_test_wait::{join_woken, when_woken};
     #[derive(Default)]
     struct Gate {
         dials: AtomicUsize,
@@ -241,5 +241,5 @@ fn tokio_a_shared_dial_failure_says_of_each_request_what_is_its_own() {
             assert_eq!(waiter.dispatch(), Some(Dispatch::NotSent));
             assert!(waiter.unprocessed() && !waiter.redirected());
         });
-    straumr_test_support::joined("the peer", patience(), peer);
+    straumr_test_wait::joined("the peer", patience(), peer);
 }

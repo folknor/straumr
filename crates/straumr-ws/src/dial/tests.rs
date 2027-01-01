@@ -213,7 +213,7 @@ fn a_refused_login_is_told_also_when_the_time_is_over() {
 
 #[test]
 fn upgrade_io_keeps_foreign_payloads_contained() {
-    use straumr_test_support::hostile::Payload;
+    use straumr_test_wait::hostile::Payload;
     for depth in 0..4 {
         let error = UpgradeIo::from_stream(None, io::Error::other(Payload::depth(depth)));
         let source = std::error::Error::source(&error)

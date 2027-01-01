@@ -113,7 +113,7 @@ newer half without weighing rarity, size or time.
    its slice in `src/main.rs`'s `targets()`. Pick a unique ASCII name using letters,
    digits and underscores. The binary supplies the runner's inventory.
 2. Compare with a second reading that uses nothing of the crate under test. The ones in
-   `straumr-test-support` are shared with the tests of the crates.
+   `straumr-test-wire` are shared with the tests of the crates.
 3. Begin every `loop`, `while` and open range with `straumr_fuzz_engine::turn()`, also what the
    code under test can call without an end. That is how an input without an end is found, and a
    test looks for loops that lack it. An input that is longer than the target takes is

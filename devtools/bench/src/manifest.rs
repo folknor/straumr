@@ -194,7 +194,7 @@ fn manifests_round_trip() {
         }
     }
     assert_eq!(count, 15);
-    let scratch = straumr_test_support::Scratch::new("manifest");
+    let scratch = straumr_test_base::Scratch::new("manifest");
     let path = scratch.path().join("manifest.json");
     for text in [
         r#""format":"roots-v1","roots":1"#,

@@ -8,7 +8,7 @@ use std::task::{Context, Poll};
 use straumr_sftp::SessionEnd;
 use straumr_sftp::telemetry::Event;
 use straumr_sftp::{Error, PipeOp, RemotePath, SessionOptions, Sftp, TimeoutKind};
-use straumr_test_support::process_events;
+use straumr_test_events::process_events;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 struct Broken(bool);
@@ -205,7 +205,7 @@ fn check_dead(error: Error) {
     assert!(events().contains(&told));
 }
 
-straumr_test_support::isolated_test!(
+straumr_test_wait::isolated_test!(
     both_drivers_report_session_and_pipe_events,
     run_both_drivers_report_session_and_pipe_events
 );
@@ -255,7 +255,7 @@ fn run_both_drivers_report_session_and_pipe_events() {
     assert!(process_events::drain().is_empty());
 
     // A resolved command whose spawn fails is already a transport attempt.
-    let scratch = straumr_test_support::Scratch::new("sftp-missing");
+    let scratch = straumr_test_base::Scratch::new("sftp-missing");
     let missing = || std::process::Command::new(scratch.path().join("missing"));
     let check_spawn = |error: Error| {
         assert!(matches!(error, Error::Spawn { .. }));
@@ -336,8 +336,8 @@ fn run_both_drivers_report_session_and_pipe_events() {
             let limit = options.shutdown_timeout.get();
             let sftp = straumr_sftp::tokio::Sftp::from_command(stays(), options).await.unwrap();
             tokio::select! {
-                result = straumr_test_support::when_woken(sftp.close()) => panic!("{result:?}"),
-                () = straumr_test_support::eventually_async("shutdown wait", async || clock.waiting(straumr_test_support::Wait::One(limit))) => {}
+                result = straumr_test_wait::when_woken(sftp.close()) => panic!("{result:?}"),
+                () = straumr_test_wait::eventually_async("shutdown wait", async || clock.waiting(straumr_test_support::Wait::One(limit))) => {}
             }
         });
         let mut ends = events();

@@ -2,7 +2,7 @@ use super::*;
 use crate::bignum::{MontModulus, Uint};
 use alloc::vec;
 use alloc::vec::Vec;
-use straumr_test_support::random::Stream;
+use straumr_test_base::random::Stream;
 
 /// The modulus is a secret whenever it is an RSA prime factor (the CRT
 /// path builds one context per prime), so `Debug` must not print the

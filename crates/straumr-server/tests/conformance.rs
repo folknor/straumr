@@ -39,7 +39,8 @@ use straumr_server::{
     web::{self, App, ContextInfo, Reply, runtime},
 };
 use straumr_test_host::{Peer, SkewedClock};
-use straumr_test_support::{HandClock, eventually, join_woken, patience, woken_within};
+use straumr_test_support::HandClock;
+use straumr_test_wait::{eventually, join_woken, patience, woken_within};
 
 /// Of every phase that a row does not limit itself. None of them is to run out.
 const UNUSED_BUDGET: Duration = Duration::from_secs(10);
@@ -1274,7 +1275,7 @@ impl tokio::io::AsyncWrite for ByByte {
 fn talk(addr: SocketAddr, segments: &[Vec<u8>], end: End, queued: bool) -> Vec<u8> {
     let connect = || {
         Peer::new(
-            TcpStream::connect_timeout(&addr, straumr_test_support::patience()).unwrap(),
+            TcpStream::connect_timeout(&addr, straumr_test_wait::patience()).unwrap(),
             UNUSED_BUDGET,
         )
     };
@@ -1303,7 +1304,7 @@ fn talk(addr: SocketAddr, segments: &[Vec<u8>], end: End, queued: bool) -> Vec<u
     if let Some(mut ahead) = ahead {
         // There is room for one to wait, so a third is turned away as soon
         // as this one does.
-        let _third = TcpStream::connect_timeout(&addr, straumr_test_support::patience()).unwrap();
+        let _third = TcpStream::connect_timeout(&addr, straumr_test_wait::patience()).unwrap();
         eventually("somebody to be turned away", || {
             REJECTED.swap(0, Ordering::SeqCst) != 0
         });
@@ -1470,7 +1471,7 @@ fn run(row: &Row, driver: Driver, delivery: Delivery, calls: &Calls) -> Outcome 
             let out = talk(addr, &segments, row.end, row.queued);
             stop.shutdown();
             assert_eq!(
-                straumr_test_support::joined("task", patience(), task)
+                straumr_test_wait::joined("task", patience(), task)
                     .unwrap()
                     .survivors(),
                 0
@@ -1494,7 +1495,7 @@ fn run(row: &Row, driver: Driver, delivery: Delivery, calls: &Calls) -> Outcome 
             let out = talk(addr, &segments, row.end, row.queued);
             stop.shutdown();
             assert_eq!(
-                straumr_test_support::joined("task", patience(), task)
+                straumr_test_wait::joined("task", patience(), task)
                     .unwrap()
                     .survivors(),
                 0
@@ -1635,11 +1636,11 @@ fn blamed((phase, kind): Failure, cause: FailureCause, row: &Row) -> bool {
     }
 }
 
-straumr_test_support::isolated_test!(
+straumr_test_wait::isolated_test!(
     every_driver_serves_the_same_exchange,
     run_every_driver_serves_the_same_exchange,
     // All rows on all drivers take most of one patience even when nothing is stuck.
-    5 * straumr_test_support::patience()
+    5 * straumr_test_wait::patience()
 );
 
 fn run_every_driver_serves_the_same_exchange() {

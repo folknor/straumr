@@ -7,7 +7,6 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering::SeqCst},
     },
-    time::Duration,
 };
 use straumr_base::entropy::{EntropyError, EntropySource};
 use straumr_proxy::{
@@ -15,13 +14,13 @@ use straumr_proxy::{
     straumr_crypto::hash::{Digest, Sha256},
 };
 use straumr_test_host::Peer;
-use straumr_test_support::patience;
+use straumr_test_wait::patience;
 use support::*;
 
 fn through(url: &str) -> ProxyConnector {
     let route = Route::Proxy(Proxy::parse(url).unwrap());
     ProxyConnector::new(Resolver::routes(vec![route]))
-        .with_timeout(straumr_base::time::Timeout::After(Duration::from_secs(10)))
+        .with_timeout(straumr_base::time::Timeout::After(patience()))
 }
 fn at(port: u16) -> Target {
     Target::new("smtp", "localhost", port).unwrap()
@@ -210,6 +209,9 @@ fn digest_on_forwarded_requests() {
     use straumr_proxy::HttpConnector;
     let client = |c: ProxyConnector| {
         BlockingClient::try_new(Config {
+            connect_timeout: straumr_base::time::Timeout::After(
+                straumr_http::NonZeroDuration::new(2 * patience()).unwrap(),
+            ),
             connector: Arc::new(HttpConnector::new(c).forward_http()),
             ..Config::default()
         })
@@ -274,6 +276,9 @@ fn forwarding_reports_a_login_basic_cannot_encode() {
     let addr = addr.address();
     let routes = through(&format!("http://u%3Av:pw@{addr}"));
     let client = BlockingClient::try_new(Config {
+        connect_timeout: straumr_base::time::Timeout::After(
+            straumr_http::NonZeroDuration::new(2 * patience()).unwrap(),
+        ),
         connector: Arc::new(HttpConnector::new(routes).forward_http()),
         ..Config::default()
     })
@@ -300,7 +305,7 @@ fn challenge() -> String {
                00000000000000002400240044000000060070170000000f53006500720076\
                006500720002000c0044006f006d00610069006e0001000c00530065007200\
                76006500720000000000";
-    STANDARD.encode(straumr_test_support::from_hex_vec(hex))
+    STANDARD.encode(straumr_test_base::from_hex_vec(hex))
 }
 
 #[test]

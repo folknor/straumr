@@ -18,8 +18,9 @@ use straumr_dial::TlsPolicy;
 use straumr_http::{Body, Client, Config, Method, ProtocolPolicy, Request};
 use straumr_proxy::{HttpConnector, Proxy, ProxyConnector, Resolver, Route};
 use straumr_test_host::{Peer, read_head};
-use straumr_test_support::{HandClock, eventually, patience, watched};
+use straumr_test_support::HandClock;
 use straumr_test_tls::ServerCertificate;
+use straumr_test_wait::{eventually, patience, watched};
 use straumr_tls::{
     TlsStream,
     tls::{Connection, ServerConfig, ServerPolicy, Trust},
@@ -271,7 +272,7 @@ fn a_client_waits_for_a_late_refusal_through_tls_and_not_for_ever() {
                 // It is what the write said, below one TLS or two.
                 assert!(format!("{error:?}").contains("BrokenPipe"), "{error:?}");
             }
-            straumr_test_support::joined("server", patience(), server);
+            straumr_test_wait::joined("server", patience(), server);
             told.unwrap();
         }
     }

@@ -10,6 +10,7 @@ publish = false
 straumr-pki.workspace = true
 straumr-base = { workspace = true, features = ["entropy"] }
 straumr-crypto.workspace = true
+straumr-test-base.workspace = true
 straumr-test-support.workspace = true
 straumr-tls.workspace = true
 

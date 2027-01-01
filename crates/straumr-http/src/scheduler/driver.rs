@@ -609,7 +609,7 @@ mod tests {
         let waiters = [(); 3].map(|()| route.join());
         let woken = Arc::new(Woken::default());
         let seen = [0, 1].map(|index| {
-            let (waker, counts) = straumr_test_support::hostile::waker();
+            let (waker, counts) = straumr_test_wait::hostile::waker();
             waiters[index].watch(&waker);
             counts
         });
@@ -626,7 +626,7 @@ mod tests {
         assert_eq!(seen.map(|counter| counter.counts()), [(1, 1); 2]);
 
         // One that takes no part any more panics as well, and is gone.
-        waiters[1].watch(&straumr_test_support::hostile::waker().0);
+        waiters[1].watch(&straumr_test_wait::hostile::waker().0);
         let [first, second, third] = waiters;
         let taken = [&second, &third].map(|w| look(&entry, w));
         assert!(taken.iter().all(Option::is_some));

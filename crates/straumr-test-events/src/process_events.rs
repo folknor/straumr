@@ -31,7 +31,7 @@ pub fn responding(
     respond: impl Fn(Event) + Send + Sync + 'static,
 ) -> Capture {
     assert!(
-        crate::child::entered(),
+        straumr_test_wait::child::entered(),
         "process observation needs a child test"
     );
     let mut slot = LOG.lock().unwrap();
@@ -109,19 +109,19 @@ pub fn take() -> Vec<Event> {
 mod tests {
     use super::*;
 
-    crate::isolated_test!(capture_rejects_missing_and_truncated_evidence, check);
+    straumr_test_wait::isolated_test!(capture_rejects_missing_and_truncated_evidence, check);
 
-    crate::isolated_test!(empty_snapshots_are_not_evidence, empty);
+    straumr_test_wait::isolated_test!(empty_snapshots_are_not_evidence, empty);
 
     fn empty() {
         let guard = listen();
         assert!(snapshot().is_empty());
-        assert!(crate::panic_text(|| drop(guard)).contains("no process event"));
+        assert!(straumr_test_wait::panic_text(|| drop(guard)).contains("no process event"));
     }
 
     fn check() {
         let guard = listen();
-        assert!(crate::panic_text(|| drop(take())).contains("expected process events"));
+        assert!(straumr_test_wait::panic_text(|| drop(take())).contains("expected process events"));
         std::thread::spawn(|| {
             straumr_diagnostics::emit(straumr_host::telemetry::Event::TimerFallback);
         })
@@ -131,7 +131,7 @@ mod tests {
         for _ in 0..=CAP {
             straumr_diagnostics::emit(straumr_host::telemetry::Event::TimerFallback);
         }
-        assert!(crate::panic_text(|| drop(snapshot())).contains("overflow"));
-        assert!(crate::panic_text(|| drop(guard)).contains("overflow"));
+        assert!(straumr_test_wait::panic_text(|| drop(snapshot())).contains("overflow"));
+        assert!(straumr_test_wait::panic_text(|| drop(guard)).contains("overflow"));
     }
 }

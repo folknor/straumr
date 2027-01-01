@@ -137,7 +137,7 @@ pub(super) mod tests {
     const RFC6979_UY: &str = "7903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299";
 
     fn priv_key() -> EcdsaPrivateKey {
-        let b = straumr_test_support::from_hex::<32>(RFC6979_X);
+        let b = straumr_test_base::from_hex::<32>(RFC6979_X);
         EcdsaPrivateKey::from_bytes(CURVE, &b).unwrap()
     }
 

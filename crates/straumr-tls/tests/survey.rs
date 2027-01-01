@@ -160,7 +160,7 @@ fn survey(
     use std::io;
     use straumr_tls::tls::Connection;
 
-    let file = fs::File::open(straumr_test_support::survey_hosts()).expect("survey file");
+    let file = fs::File::open(settings::survey_hosts()).expect("survey file");
     let targets = visit::list(file).expect("survey input");
     let cases = targets
         .into_iter()
@@ -220,7 +220,7 @@ fn survey_of_p256_issuers() {
 #[test]
 #[ignore = "requires public internet and a list of servers in STRAUMR_SURVEY_HOSTS"]
 fn survey_of_key_exchange() {
-    let policy = match straumr_test_support::survey_groups() {
+    let policy = match settings::survey_groups() {
         Some(names) => {
             let groups = visit::groups(&names).expect("unknown group in STRAUMR_SURVEY_GROUPS");
             ClientPolicy::public().key_exchange_groups(&groups)
@@ -232,3 +232,6 @@ fn survey_of_key_exchange() {
         config.require_extended_master_secret(false)
     });
 }
+
+#[path = "survey/settings.rs"]
+mod settings;

@@ -575,7 +575,7 @@ mod tests {
     /// construction that differs from RFC 7905 fails the tag check.
     #[test]
     fn openssl_chacha20_poly1305_capture() {
-        use straumr_test_support::{from_hex, from_hex_vec};
+        use straumr_test_base::{from_hex, from_hex_vec};
 
         let client_random =
             from_hex("05685d32ae4656d9bc57b316381384366ddc5ba7ff9d569bff061df32727a108");

@@ -6,7 +6,7 @@ use std::{io::Write, net::TcpListener, thread};
 use straumr_pki::RootCertStore;
 use straumr_proxy::{Resolver, Route, SettingsSource, Target};
 use straumr_test_host::{Peer, read_head};
-use straumr_test_support::{child, child_with_environment, patience};
+use straumr_test_wait::{child, patience};
 use straumr_tls::{
     TlsConnector,
     tls::{ClientConfig, ClientPolicy, Trust},
@@ -16,12 +16,10 @@ use ureq::http::Uri;
 const GUIDE: &str = include_str!("../../../docs/proxy-discovery.md");
 const HEADER: &str = "| Variables | Target | `straumr-proxy` | `ureq` |";
 
-fn run_again(test: &str, case: &str, variables: &[(&str, &str)]) {
-    child::run(
-        &mut child_with_environment(test, case, straumr_proxy::proxy_variables(), variables),
-        test,
-        case,
-    );
+fn run_again(case: child::Case<'_>, variables: &[(&str, &str)]) {
+    let mut command = case.command();
+    command.environment(straumr_proxy::proxy_variables(), variables);
+    command.run();
 }
 
 struct Row<'a> {
@@ -152,17 +150,17 @@ fn the_guide_says_what_each_reader_makes_of_the_variables() {
         });
     }
     const TEST: &str = "the_guide_says_what_each_reader_makes_of_the_variables";
-    if let Some(id) = child::case(TEST) {
-        assert!(child::enter(TEST, &id));
+    if let Some(entered) = child::enter_selected(TEST) {
+        let id = entered.id();
         let row = &rows[id.parse::<usize>().unwrap()];
         assert_eq!(ours(row.target), row.ours, "straumr-proxy");
         assert_eq!(by_ureq(row.target), row.ureq, "ureq");
-        child::complete(TEST, &id);
+        entered.complete();
         return;
     }
     assert!(!rows.is_empty());
     for (n, row) in rows.iter().enumerate() {
-        run_again(TEST, &n.to_string(), &row.variables);
+        run_again(child::Case::new(TEST, &n.to_string()), &row.variables);
     }
 }
 
@@ -170,7 +168,8 @@ fn the_guide_says_what_each_reader_makes_of_the_variables() {
 /// everything. ureq forwards a plain request, whose refusal is the answer to it, and asks for a
 /// tunnel to a server that speaks TLS.
 fn asks_the_proxy_of_the_environment(test: &str, name: &str, others: &[(&str, &str)]) {
-    if child::enter(test, "agent") {
+    let case = child::Case::new(test, "agent");
+    if let Some(entered) = case.enter() {
         let trust = Trust::roots(RootCertStore::mozilla()).unwrap();
         let tls = ClientConfig::builder(ClientPolicy::public(), trust)
             .build()
@@ -187,7 +186,7 @@ fn asks_the_proxy_of_the_environment(test: &str, name: &str, others: &[(&str, &s
             matches!(error, ureq::Error::ConnectProxyFailed(_)),
             "{error:?}"
         );
-        child::complete(test, "agent");
+        entered.complete();
         return;
     }
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -205,9 +204,9 @@ fn asks_the_proxy_of_the_environment(test: &str, name: &str, others: &[(&str, &s
     let mut variables = vec![(name, url.as_str())];
     variables.extend(others);
     // It fails here if the proxy was not asked, and nobody waits for the thread then.
-    run_again(test, "agent", &variables);
+    run_again(case, &variables);
     assert_eq!(
-        straumr_test_support::joined("proxy", patience(), proxy),
+        straumr_test_wait::joined("proxy", patience(), proxy),
         [
             "GET http://origin.test/ HTTP/1.1",
             "CONNECT origin.test:443 HTTP/1.1"

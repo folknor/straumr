@@ -27,7 +27,7 @@ fn test_reassembly_large_buffer_released_after_delivery() {
 }
 
 #[global_allocator]
-static COUNTING: straumr_test_support::Counting = straumr_test_support::Counting;
+static COUNTING: straumr_test_base::Counting = straumr_test_base::Counting;
 
 #[test]
 fn receive_growing_messages_reuse_both_buffers() {
@@ -50,7 +50,7 @@ fn receive_growing_messages_reuse_both_buffers() {
                 })
                 .collect();
             let _ = conn.read_buf();
-            let count = straumr_test_support::allocations(|| {
+            let count = straumr_test_base::allocations(|| {
                 for (i, wire) in frames.iter().enumerate() {
                     assert_eq!(conn.feed(wire), wire.len());
                     assert!(matches!(conn.poll_into(&mut into), Ok(Polled::Message(_))));

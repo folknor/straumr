@@ -134,7 +134,7 @@ mod tests {
     #[test]
     fn multi_way_permutations_match_scalar() {
         fn check<K: Permute<L>, const L: usize>(kernel: K) {
-            let mut seed = straumr_test_support::random::Stream::seeded(0x1234_5678_9abc_def0);
+            let mut seed = straumr_test_base::random::Stream::seeded(0x1234_5678_9abc_def0);
             for trial in 0..50 {
                 let mut scalar = [[0u64; 25]; L];
                 let mut interleaved = [0u64; MAX_STATE];

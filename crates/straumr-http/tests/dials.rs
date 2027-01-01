@@ -17,9 +17,10 @@ use straumr_http::model::{
 };
 use straumr_http::telemetry::Event;
 use straumr_http::{Client, Config, ConnectStage, ErrorKind, Request};
+use straumr_test_events::process_events;
 use straumr_test_host::ClosedPort;
-use straumr_test_support::process_events;
-use straumr_test_support::{HandClock, join_woken, patience, woken_within};
+use straumr_test_support::HandClock;
+use straumr_test_wait::{join_woken, patience, woken_within};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
@@ -46,7 +47,7 @@ fn get(url: &str) -> Request {
     Request::get(url).build().unwrap()
 }
 
-straumr_test_support::isolated_test!(a_dial_is_told_by_the_number_that_its_callers_get, exercise);
+straumr_test_wait::isolated_test!(a_dial_is_told_by_the_number_that_its_callers_get, exercise);
 
 #[tokio::main(flavor = "current_thread")]
 async fn exercise() {

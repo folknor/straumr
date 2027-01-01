@@ -58,7 +58,10 @@ serde_json.workspace = true
 straumr-pki = { workspace = true, features = ["test-support"] }
 straumr-diagnostics = { workspace = true, features = ["observer"] }
 straumr-test-tls.workspace = true
-straumr-test-support = { workspace = true, features = ["tokio"] }
+straumr-test-base.workspace = true
+straumr-test-events.workspace = true
+straumr-test-support.workspace = true
+straumr-test-wait = { workspace = true, features = ["tokio"] }
 # For the README.
 straumr-host = { workspace = true, features = ["socket"] }
 tokio = { workspace = true, features = ["io-util", "rt", "sync", "time"]}

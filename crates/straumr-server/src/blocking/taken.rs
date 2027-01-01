@@ -238,7 +238,8 @@ mod tests {
         sync::atomic::{AtomicUsize, Ordering},
         time::Instant,
     };
-    use straumr_test_support::{HandClock, eventually, patience, watched};
+    use straumr_test_support::HandClock;
+    use straumr_test_wait::{eventually, patience, watched};
 
     const HOUR: Duration = Duration::from_secs(3600);
 
@@ -442,11 +443,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn an_exchange_waits_at_the_socket() {
-        let straumr_test_support::Connection {
+        let straumr_test_base::Connection {
             near, far: _far, ..
-        } = straumr_test_support::Connection::held();
+        } = straumr_test_base::Connection::held();
         near.set_nonblocking(true).unwrap();
-        straumr_test_support::fill(&near);
+        straumr_test_base::fill(&near);
         let short = Duration::from_millis(5);
         let start = Instant::now();
         let watch = BothWays {

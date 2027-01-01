@@ -14,8 +14,8 @@ use straumr_dial::*;
 use straumr_http::*;
 use straumr_pki::RootCertStore;
 use straumr_test_host::{Peer, next_head as head};
-use straumr_test_support::patience;
 use straumr_test_tls::ServerCertificate;
+use straumr_test_wait::patience;
 use straumr_tls::tls::{Connection, ServerConfig, ServerPolicy, Trust};
 
 const OFFER: [&[u8]; 2] = [b"h2", b"http/1.1"];
@@ -83,7 +83,7 @@ fn an_http_server_is_spoken_to_in_http1_unless_http2_is_known() {
             let response = client.send(request).unwrap();
             assert_eq!(response.protocol, HttpProtocol::Http1);
             assert_eq!(response.text().unwrap(), "ok");
-            straumr_test_support::joined("the peer", patience(), peer);
+            straumr_test_wait::joined("the peer", patience(), peer);
         }
         #[cfg(feature = "h2")]
         {
@@ -101,7 +101,7 @@ fn an_http_server_is_spoken_to_in_http1_unless_http2_is_known() {
             let request = Request::get(&format!("http://{address}/")).build().unwrap();
             assert_eq!(client.send(request).unwrap().protocol, HttpProtocol::Http2);
             drop(client);
-            straumr_test_support::joined("the peer", patience(), peer);
+            straumr_test_wait::joined("the peer", patience(), peer);
         }
     }
 }
@@ -173,7 +173,7 @@ fn an_https_server_selects_from_the_offer() {
             assert_eq!(response.protocol, protocol, "{policy:?} {known:?}");
             assert_eq!(*offered.lock().unwrap(), [offer]);
             drop((response, client));
-            straumr_test_support::joined("the peer", patience(), peer);
+            straumr_test_wait::joined("the peer", patience(), peer);
         }
     }
 }
@@ -258,14 +258,14 @@ fn one_client_changes_the_version_with_the_scheme() {
     assert_eq!(*asked.1.lock().unwrap(), expected);
     drop((response, client));
     assert_eq!(
-        straumr_test_support::joined("the first server", patience(), first),
+        straumr_test_wait::joined("the first server", patience(), first),
         "GET / HTTP/1.1"
     );
     assert_eq!(
-        straumr_test_support::joined("the last server", patience(), last),
+        straumr_test_wait::joined("the last server", patience(), last),
         "GET /down HTTP/1.1"
     );
-    straumr_test_support::joined("the secure server", patience(), secure);
+    straumr_test_wait::joined("the secure server", patience(), secure);
 }
 
 /// Goes on once two dials are under way, which they never are if one waits for the other.
@@ -311,5 +311,5 @@ fn requests_to_an_http_server_dial_at_once() {
             });
         }
     });
-    straumr_test_support::joined("the peer", patience(), peer);
+    straumr_test_wait::joined("the peer", patience(), peer);
 }

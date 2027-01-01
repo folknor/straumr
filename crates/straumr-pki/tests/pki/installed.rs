@@ -1,11 +1,11 @@
 use super::validity;
 #[test]
 fn installed_roots_that_cannot_be_read_are_told_with_their_number() {
-    let scratch = straumr_test_support::Scratch::new("skipped-roots");
+    let scratch = straumr_test_base::Scratch::new("skipped-roots");
     let bundle = scratch.path().join("bundle.pem");
     let bad = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
     std::fs::write(&bundle, bad.repeat(2)).unwrap();
-    let (count, told) = straumr_test_support::observed(|| {
+    let (count, told) = straumr_test_events::observed(|| {
         let mut roots = straumr_pki::RootCertStore::new();
         let plan = straumr_pki::RootPlan::with_overrides(Some(&bundle), Some(&[]));
         plan.load(&mut roots).unwrap_err().report().skipped().len()
@@ -25,7 +25,7 @@ fn installed_roots_that_cannot_be_read_are_told_with_their_number() {
 
 #[test]
 fn installed_roots_report_duplicates_and_rollback() {
-    let scratch = straumr_test_support::Scratch::new("installed-roots");
+    let scratch = straumr_test_base::Scratch::new("installed-roots");
     let bundle = scratch.path().join("bundle.pem");
     let pem = straumr_pki::x509::Certificate::loopback_server(&validity(), &[])
         .unwrap()

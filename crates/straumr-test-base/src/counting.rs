@@ -229,7 +229,7 @@ unsafe impl GlobalAlloc for Heap {
 #[test]
 #[should_panic(expected = "install Counting as global allocator")]
 fn an_unobserved_allocation_is_not_a_zero_count() {
-    // The test-support unit test binary uses the system allocator directly.
+    // The test-base unit test binary uses the system allocator directly.
     allocations(|| {});
 }
 

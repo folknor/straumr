@@ -14,7 +14,8 @@ use straumr_http::{ErrorKind, LocalKind};
 #[cfg(feature = "h2")]
 use straumr_http_core::h2;
 use straumr_test_host::{Peer, read_head};
-use straumr_test_support::{HandClock, patience};
+use straumr_test_support::HandClock;
+use straumr_test_wait::patience;
 
 #[path = "driver/bodies.rs"]
 mod bodies;
@@ -111,7 +112,7 @@ fn exchange(cfg: Config, serve: impl FnOnce(&mut Peer) + Send + 'static) -> Resu
         .unwrap()
         .send(Request::get(&url).build().unwrap())
         .and_then(BlockingResponse::bytes);
-    straumr_test_support::joined("the peer", patience(), t);
+    straumr_test_wait::joined("the peer", patience(), t);
     result
 }
 
@@ -187,7 +188,7 @@ fn h2_result(data: Vec<u8>) -> Result<Vec<u8>> {
     .unwrap()
     .send(Request::get(&url).build().unwrap())
     .and_then(BlockingResponse::bytes);
-    straumr_test_support::joined("the peer", patience(), t);
+    straumr_test_wait::joined("the peer", patience(), t);
     if let Err(e) = &result {
         assert_eq!(e.dispatch(), Some(Dispatch::Sent));
         assert!(!e.redirected());

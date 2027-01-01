@@ -20,7 +20,7 @@ pub fn threads() -> Result<u64, Failure> {
 }
 
 fn count_threads(matches: impl Fn(&[u8]) -> bool) -> Result<u64, Failure> {
-    straumr_test_support_unobserved::count_threads(matches)
+    straumr_test_base::count_threads(matches)
         .map(|count| count as u64)
         .map_err(|error| crate::common::Class::Unavailable.error(error))
 }
@@ -192,7 +192,7 @@ pub fn thread_seconds() -> Result<std::collections::HashMap<Task, f64>, Failure>
 
 #[test]
 fn disappearance_requires_a_missing_task_directory() {
-    let dir = straumr_test_support::Scratch::new("task");
+    let dir = straumr_test_base::Scratch::new("task");
     assert_eq!(switches_at(&dir.path().join("gone")).unwrap(), None);
     assert!(switches_at(dir.path()).is_err());
     std::fs::write(

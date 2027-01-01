@@ -136,7 +136,6 @@ impl BodySource for Parts {
 mod tests {
     use super::Multipart;
     use straumr_base::entropy::{EntropyError, EntropySource, SharedEntropy};
-    use straumr_test_support::child;
 
     struct Hostile(bool);
     impl EntropySource for Hostile {
@@ -163,21 +162,22 @@ mod tests {
         );
     }
 
-    const NAME: &str = "body::multipart::tests::draw_unwinds";
+    const CHILD: straumr_test_wait::child::Case<'static> =
+        straumr_test_wait::child::Case::new("body::multipart::tests::draw_unwinds", "");
 
     #[test]
     fn dropping_the_source_during_unwind_survives() {
-        let mut command = child::command(NAME, "");
-        command.arg("--ignored");
-        child::run(&mut command, NAME, "");
+        let mut command = CHILD.command();
+        command.ignored();
+        command.run();
     }
 
     #[test]
     #[ignore = "double panic would abort the test process"]
     fn draw_unwinds() {
-        if !child::enter(NAME, "") {
+        let Some(entered) = CHILD.enter() else {
             return;
-        }
+        };
         let panic = std::panic::catch_unwind(|| {
             let _result = Multipart::new()
                 .with_entropy(SharedEntropy::new(Hostile(true)))
@@ -185,6 +185,6 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!(panic.downcast_ref::<&str>(), Some(&"draw"));
-        child::complete(NAME, "");
+        entered.complete();
     }
 }

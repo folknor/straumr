@@ -13,7 +13,7 @@ use straumr_server::{
     web::{self, App, Reply},
 };
 use straumr_test_host::Peer;
-use straumr_test_support::{patience, woken_within};
+use straumr_test_wait::{patience, woken_within};
 use straumr_tls::{TlsConnector, TlsStream, tls, tls::Connection};
 use straumr_ws as ws;
 
@@ -128,14 +128,8 @@ fn identities() -> OriginTls {
     }
 }
 
-fn client_tls(roots: RootCertStore) -> tls::ClientTarget {
-    tls::ClientConfig::builder(
-        tls::ClientPolicy::public(),
-        tls::Trust::roots(roots).unwrap(),
-    )
-    .server_name("localhost")
-    .build()
-    .unwrap()
+fn verified_client(roots: RootCertStore) -> tls::ClientTarget {
+    straumr_test_tls::localhost_client(tls::Trust::roots(roots).unwrap())
 }
 
 fn server_config() -> web::Config {
@@ -226,7 +220,7 @@ fn family_blocking_http1_and_connect() {
         assert_eq!(response.status, 200);
         assert_eq!(response.text().unwrap(), "family");
         drop(client);
-        straumr_test_support::joined("server", patience(), server);
+        straumr_test_wait::joined("server", patience(), server);
         if let Some((_, task)) = proxy {
             task.finish().expect("CONNECT tunnel failed");
         }
@@ -250,7 +244,7 @@ fn family_blocking_streaming() {
     }
     assert!(response.upload_complete());
     assert_eq!(data, PAYLOAD);
-    straumr_test_support::joined("server", patience(), server);
+    straumr_test_wait::joined("server", patience(), server);
 }
 
 /// The server gives the names as they were sent, by the rules of HTML, and none of them is more
@@ -275,14 +269,15 @@ fn family_form_names() {
         ("a%0D%0Ab", Some("%22%0D%0A")),
     ];
     assert_eq!(response.text().unwrap(), format!("{names:?}"));
-    straumr_test_support::joined("server", patience(), server);
+    straumr_test_wait::joined("server", patience(), server);
 }
 
 #[test]
 fn family_blocking_websocket_tls() {
     let (address, roots, server) = blocking_origin();
     let socket = Peer::connect(address, patience()).into_timed();
-    let stream = TlsStream::new(socket, Connection::client(&client_tls(roots)).unwrap()).unwrap();
+    let stream =
+        TlsStream::new(socket, Connection::client(&verified_client(roots)).unwrap()).unwrap();
     let mut ws = ws::blocking::connect(
         stream,
         straumr_ws::Destination::new(&format!("localhost:{}", address.port()), "/ws").unwrap(),
@@ -290,7 +285,7 @@ fn family_blocking_websocket_tls() {
     .unwrap();
     ws.send_text("family").unwrap();
     assert_eq!(ws.read().unwrap().as_text(), Some("family"));
-    straumr_test_support::joined("server", patience(), server);
+    straumr_test_wait::joined("server", patience(), server);
 }
 
 #[test]
@@ -299,7 +294,7 @@ fn family_ureq_tls() {
     let agent = ureq_agent(roots);
     let mut response = agent.get(url(address)).call().unwrap();
     assert_eq!(response.body_mut().read_to_string().unwrap(), "family");
-    straumr_test_support::joined("server", patience(), server);
+    straumr_test_wait::joined("server", patience(), server);
 }
 
 mod asynchronous {
@@ -408,7 +403,7 @@ mod asynchronous {
         woken_within(patience(), async {
             let socket = TcpStream::connect(address).await.unwrap();
             let stream =
-                TlsStream::new_async(socket, Connection::client(&client_tls(roots)).unwrap())
+                TlsStream::new_async(socket, Connection::client(&verified_client(roots)).unwrap())
                     .await
                     .unwrap();
             let mut ws = ws::tokio::connect(
@@ -480,7 +475,7 @@ mod asynchronous {
             assert_eq!(response.text().await.unwrap(), "family");
 
             let socket = TcpStream::connect(address).await.unwrap();
-            let connection = Connection::client(&client_tls(roots)).unwrap();
+            let connection = Connection::client(&verified_client(roots)).unwrap();
             let stream = TlsStream::new_async(socket, connection).await.unwrap();
             let mut socket = ws::tokio::connect(
                 stream,
@@ -605,7 +600,7 @@ fn client_consumes_server_framing() {
             }
             assert_eq!(response.bytes().unwrap(), b"payload");
         }
-        straumr_test_support::joined("peer", patience(), peer);
+        straumr_test_wait::joined("peer", patience(), peer);
     }
 }
 
@@ -652,7 +647,7 @@ fn family_http2_without_a_runtime() {
         // A client that nobody polls would keep the server until its `write_timeout`.
         stop.shutdown();
         let left = tokio::task::spawn_blocking(move || {
-            straumr_test_support::joined("task", patience(), task)
+            straumr_test_wait::joined("task", patience(), task)
         });
         assert_eq!(left.await.unwrap().survivors(), 0);
         drop(client);

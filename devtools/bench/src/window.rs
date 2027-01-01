@@ -192,7 +192,7 @@ fn abandoned_phases_leave_no_sample() {
 fn markers_require_a_fifo_and_a_reader() {
     use rustix::fs::{CWD, Mode, OFlags, mkfifoat, open};
     use std::io::Read as _;
-    let scratch = straumr_test_support::Scratch::new("marker");
+    let scratch = straumr_test_base::Scratch::new("marker");
     let path = scratch.path().join("markers");
     std::fs::write(&path, b"keep").unwrap();
     for target in [None, Some(PathBuf::new()), Some(path.clone())] {

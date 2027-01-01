@@ -7,7 +7,8 @@ use std::sync::{Mutex, atomic::AtomicBool, atomic::AtomicUsize, atomic::Ordering
 use std::time::Duration;
 use straumr_base::time::Timeout;
 use straumr_diagnostics::gather;
-use straumr_test_support::{HandClock, eventually};
+use straumr_test_support::HandClock;
+use straumr_test_wait::eventually;
 
 const SCRIPT_TIME: Duration = Duration::from_secs(60);
 const OFFICE: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 7));

@@ -15,8 +15,8 @@ use straumr_server::{
     ListenerEvent, ServerStats, Streak, blocking,
     web::{self, App, runtime},
 };
-use straumr_test_support::limits::without_descriptors;
-use straumr_test_support::patience;
+use straumr_test_base::limits::without_descriptors;
+use straumr_test_wait::patience;
 
 #[expect(
     dead_code,
@@ -75,7 +75,7 @@ fn recovers(
     assert!(more.is_err(), "{more:?}");
 }
 
-straumr_test_support::isolated_test!(
+straumr_test_wait::isolated_test!(
     a_server_says_that_it_accepts_again_and_nothing_if_it_never_did,
     exercise
 );
@@ -97,7 +97,7 @@ fn exercise() {
     let serving = thread::spawn(move || server.serve().unwrap());
     recovers(&events, &stop.stats(), addr, 4);
     stop.shutdown();
-    straumr_test_support::joined("server", patience(), serving);
+    straumr_test_wait::joined("server", patience(), serving);
 
     let (listener, addr) = bound();
     listener.set_nonblocking(true).unwrap();
@@ -181,7 +181,7 @@ fn a_handler_finds_that_its_client_has_left() {
         without_descriptors(|| {
             let reply = entered.recv_timeout(patience()).unwrap();
             // It has looked by then, and has no descriptor to wait with.
-            straumr_test_support::eventually("a wait", || {
+            straumr_test_wait::eventually("a wait", || {
                 clock.waiting(straumr_test_support::Wait::One(support::BEYOND))
             });
             if leaves {
@@ -201,7 +201,7 @@ fn a_handler_finds_that_its_client_has_left() {
     }
     stop.shutdown();
     assert_eq!(
-        straumr_test_support::joined("server", patience(), serving)
+        straumr_test_wait::joined("server", patience(), serving)
             .unwrap()
             .survivors(),
         0

@@ -15,7 +15,7 @@ use straumr_proxy::{
         legacy::{Md4, Md5},
     },
 };
-use straumr_test_support::freed::{Freed, search};
+use straumr_test_base::freed::{Freed, search};
 
 #[global_allocator]
 static ALLOCATOR: Freed = Freed;
@@ -390,7 +390,7 @@ fn discoveries() -> Vec<Discovery> {
     ]
 }
 
-straumr_test_support::isolated_test!(a_login_is_never_freed_unwiped, exercise);
+straumr_test_wait::isolated_test!(a_login_is_never_freed_unwiped, exercise);
 
 fn exercise() {
     let check = |name: &str, markers: &[(String, Vec<u8>)], work: &dyn Fn()| {

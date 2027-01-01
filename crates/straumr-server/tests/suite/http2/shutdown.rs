@@ -604,7 +604,7 @@ fn whoever_drives_a_stream_hears_why_it_ended() {
     };
     assert_eq!(error.code(), ErrorCode::PROTOCOL_ERROR);
     assert_eq!(
-        straumr_test_support::joined("client", straumr_test_support::patience(), client),
+        straumr_test_wait::joined("client", straumr_test_wait::patience(), client),
         Some(ErrorCode::PROTOCOL_ERROR)
     );
     assert_eq!(dropped.load(Ordering::SeqCst), 1);

@@ -1,5 +1,5 @@
 //! Only the parent changes trust files. All names are relative to its own scratch directory.
-use straumr_test_support::Scratch;
+use straumr_test_base::Scratch;
 
 pub(super) fn install(home: &Scratch, pem: &[u8]) {
     std::fs::write(home.path().join("roots.pem"), pem).unwrap();

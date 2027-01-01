@@ -1,6 +1,6 @@
 //! Differential test against a reference parser.
 //!
-//! The reference (`straumr_test_support::http1`, shared with the fuzz
+//! The reference (`straumr_test_wire::http1`, shared with the fuzz
 //! targets in `devtools/fuzz`) is written straight from the RFC 9112 / RFC 9110
 //! ABNF, independently of the crate's code: it takes everything a connection
 //! receives, splits it into lines, and checks each rule in the most obvious
@@ -17,7 +17,7 @@ use straumr_http_core::{
     h1::{Parsed, parse_request_head},
 };
 use straumr_test_http1::observe_server;
-use straumr_test_support::http1::{Seen, Stop, ip_literal_ok, reference};
+use straumr_test_wire::http1::{Seen, Stop, ip_literal_ok, reference};
 
 const SEEDS: &[&[u8]] = &[
     b"GET /index.html?x=1 HTTP/1.1\r\nHost: example.com\r\nAccept: */*\r\n\r\n",
@@ -243,7 +243,7 @@ const FOLDED_LINES: &[&[u8]] = &[
 /// What breaks a rule before it, or hides it, is what is refused instead.
 #[test]
 fn test_folds_are_refused_everywhere() {
-    use straumr_test_support::http1::{FieldError, Section, field_section};
+    use straumr_test_wire::http1::{FieldError, Section, field_section};
     for (data, expected) in [
         (&b"X: a\r\n b\r\n\r\n"[..], Some(FieldError::ObsFold)),
         (b"X: a\r\n\tb\r\n", Some(FieldError::ObsFold)),

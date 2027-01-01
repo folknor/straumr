@@ -4,7 +4,7 @@ use super::*;
 use crate::tls::TlsLimit;
 use crate::tls::codec::{ClientRandom, HRR_RANDOM, RawExtension};
 use straumr_crypto::ec::X25519PrivateKey;
-use straumr_test_support::from_hex_vec;
+use straumr_test_base::from_hex_vec;
 
 const AES: CipherSuite = CipherSuite::AES_128_GCM_SHA256;
 const RSA12: CipherSuite = CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256;

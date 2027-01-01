@@ -6,7 +6,8 @@ use std::{
 };
 use straumr_base::time::Timeout;
 use straumr_dial::{Clock, Sleep};
-use straumr_test_support::{HandClock, watched, when_woken, woken_within};
+use straumr_test_support::HandClock;
+use straumr_test_wait::{watched, when_woken, woken_within};
 use straumr_ws::Keepalive;
 
 /// Never finishes, like a lookup that hangs. Its time passes meanwhile.

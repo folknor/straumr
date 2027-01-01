@@ -18,8 +18,8 @@ use straumr_server::{
     tls::{Acceptor, Identity},
     web::{self, App, runtime},
 };
+use straumr_test_events::process_events;
 use straumr_test_host::{Peer, SkewedClock};
-use straumr_test_support::process_events;
 use straumr_tls::tls::Negotiated;
 use straumr_tls::{
     TlsStream,
@@ -200,7 +200,7 @@ fn exchange(stream: &mut (impl Read + Write)) -> io::Result<()> {
 }
 
 // So whoever wants to know which clients still agree on TLS 1.2 counts these.
-straumr_test_support::isolated_test!(
+straumr_test_wait::isolated_test!(
     a_server_tells_once_what_the_tls_of_a_connection_has_settled,
     run_a_server_tells_once_what_the_tls_of_a_connection_has_settled
 );
@@ -288,11 +288,11 @@ fn run_a_server_tells_once_what_the_tls_of_a_connection_has_settled() {
 // included, which comes after TLS has done its part. One that is turned down for that is a failure
 // and nothing else. Most looks come while TLS computes, and are all alike: of those only some are
 // tried, since each takes most of a handshake.
-straumr_test_support::isolated_test!(
+straumr_test_wait::isolated_test!(
     a_handshake_that_is_done_too_late_is_not_told,
     run_a_handshake_that_is_done_too_late_is_not_told,
     // Many handshakes on both drivers.
-    5 * straumr_test_support::patience()
+    5 * straumr_test_wait::patience()
 );
 
 fn run_a_handshake_that_is_done_too_late_is_not_told() {

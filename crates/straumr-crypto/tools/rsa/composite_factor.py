@@ -1,4 +1,4 @@
-"""Makes testdata/rsa2048_composite_factor.pem, an RSA key that signs nothing.
+"""Makes straumr-test-base/testdata/rsa2048_composite_factor.pem, an RSA key that signs nothing.
 
 Its "p" is the product of two primes. The exponents are right modulo p - 1 and
 q - 1, which is all that a reader of PKCS#1 can check without a primality test,
@@ -11,7 +11,7 @@ import hashlib
 from pathlib import Path
 import sys
 
-PEM = Path(__file__).resolve().parents[2] / "testdata/rsa2048_composite_factor.pem"
+PEM = Path(__file__).resolve().parents[3] / "straumr-test-base/testdata/rsa2048_composite_factor.pem"
 E = 65537
 
 

@@ -37,7 +37,7 @@ stHJrkevmapsUcI1zWxYKH/5C4VKRT7+Tk4P1cVTH8GmOuJQdXAMP6sCAwEAAQ==
 #[test]
 fn insecure_parsers_accept_512_bit_openssl_key() {
     use crate::keys::AnyPublicKey;
-    use straumr_test_support::from_hex_vec;
+    use straumr_test_base::from_hex_vec;
     let ossl_sig = from_hex_vec(
         "1ff21365a01c26137e0cc3c1299614ffa8a4aa1bbd77283e26f88be4cfae3764\
              81c57ea06e7009341eb603ea9d16abe59850fce9cdf1f8fa9d7087d82d92d86a",

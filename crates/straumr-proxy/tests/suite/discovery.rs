@@ -323,7 +323,7 @@ fn settings_are_shared_whoever_is_trusted() {
 #[test]
 fn a_pinned_environment_reaches_the_lease() {
     use std::os::unix::fs::PermissionsExt;
-    let scratch = straumr_test_support::Scratch::new("pinned-lease");
+    let scratch = straumr_test_base::Scratch::new("pinned-lease");
     let program = scratch.path().join("nmcli");
     std::fs::write(
         &program,
@@ -433,7 +433,7 @@ fn pac_connection_closed_before_the_response() {
 fn scripts_from_files_and_text() {
     let target = Target::parse("https://a.x/").unwrap();
     let text = "function FindProxyForURL(u, h) { return 'SOCKS5 s:1; DIRECT'; }";
-    let scratch = straumr_test_support::Scratch::new("pac");
+    let scratch = straumr_test_base::Scratch::new("pac");
     let path = scratch.path().join("proxy-test.pac");
     std::fs::write(&path, text).unwrap();
     for r in [

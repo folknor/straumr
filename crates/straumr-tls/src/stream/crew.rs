@@ -557,7 +557,8 @@ mod tests {
     use std::thread;
     use straumr_base::time::Clock;
     use straumr_host::SystemClock;
-    use straumr_test_support::{eventually, observed, patience, watched};
+    use straumr_test_events::observed;
+    use straumr_test_wait::{eventually, patience, watched};
 
     type Task = Pin<Box<dyn Future<Output = ()> + Send>>;
 
@@ -1146,7 +1147,7 @@ mod tests {
         let readiness = Readiness::new(device.into());
         // Also if it is over before the next poll: that has to have been told.
         let wait = wait_ready(readiness, Duration::from_millis(50));
-        let mut wait = pin!(straumr_test_support::when_woken(wait));
+        let mut wait = pin!(straumr_test_wait::when_woken(wait));
         let mut cx = Context::from_waker(Waker::noop());
         assert!(wait.as_mut().poll(&mut cx).is_pending());
         peer.write_all(b"x").unwrap();

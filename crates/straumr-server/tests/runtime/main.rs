@@ -24,7 +24,8 @@ use straumr_server::{
     },
 };
 use straumr_test_host::{Peer as Client, read_head};
-use straumr_test_support::{HandClock, eventually_async, patience, paused, woken_within};
+use straumr_test_support::HandClock;
+use straumr_test_wait::{eventually_async, patience, paused, woken_within};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -43,7 +44,7 @@ fn demo() -> Response<straumr_server::Handoff> {
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn slow_reader_silence_and_truncation() {
-    straumr_test_support::with_peers(async |peers| {
+    straumr_test_wait::with_peers(async |peers| {
         for kind in 0..4 {
             let (s, mut peer) = tokio::io::duplex(512);
             let mut app = App::default();
@@ -189,7 +190,7 @@ async fn shutdown_during_upload_and_upgrade() {
 }
 #[tokio::test(flavor = "current_thread")]
 async fn idle_and_handshake_do_not_block_drain() {
-    straumr_test_support::with_peers(async |peers| {
+    straumr_test_wait::with_peers(async |peers| {
         let mut app = App::default();
         app.routes.add(
             straumr_server::Method::GET,
@@ -326,7 +327,7 @@ async fn the_accept_hook_spends_the_handshake_budget() {
 #[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
 async fn unix_listener() {
-    let scratch = straumr_test_support::Scratch::new("portal");
+    let scratch = straumr_test_base::Scratch::new("portal");
     let path = scratch.path().join("s.sock");
     // A crashed predecessor leaves its socket file; the restart must not fail.
     drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
@@ -497,7 +498,7 @@ async fn separate_idle_timer() {
 }
 #[tokio::test(flavor = "current_thread")]
 async fn stalled_upload_never_fakes_eof() {
-    straumr_test_support::with_peers(async |peers| {
+    straumr_test_wait::with_peers(async |peers| {
         let mut app = App::default();
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
         app.routes.add(
@@ -544,7 +545,7 @@ async fn stalled_upload_never_fakes_eof() {
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn request_budget_covers_upload_and_handler_but_not_subscription() {
-    straumr_test_support::with_peers(async |peers| {
+    straumr_test_wait::with_peers(async |peers| {
         let mut app = App::default();
         app.routes.layer(|r, next| async move {
             let reply = next.run(r).await;
@@ -632,7 +633,7 @@ async fn request_budget_covers_upload_and_handler_but_not_subscription() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn admission_waiters_expire_together_and_idle_slots_are_reused() {
-    straumr_test_support::with_peers(async |peers| {
+    straumr_test_wait::with_peers(async |peers| {
         // How long somebody waits for a place. Nothing else here takes as long.
         const QUEUE: Duration = Duration::from_secs(1000);
         let clock = HandClock::new();
@@ -972,7 +973,7 @@ fn an_empty_line_does_not_save_an_idle_peer_from_eviction() {
     talk(addr, &stop.stats(), &clock);
     stop.shutdown();
     assert_eq!(
-        straumr_test_support::joined("server", patience(), serving)
+        straumr_test_wait::joined("server", patience(), serving)
             .unwrap()
             .survivors(),
         0
@@ -1001,7 +1002,7 @@ fn an_empty_line_does_not_save_an_idle_peer_from_eviction() {
 #[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
 async fn mixed_listeners_share_slots_and_shutdown() {
-    let scratch = straumr_test_support::Scratch::new("mixed");
+    let scratch = straumr_test_base::Scratch::new("mixed");
     let path = scratch.path().join("s.sock");
     let local = runtime::Local::bind(&path).await.unwrap();
     let listener = TcpListener::loopback();
@@ -1100,7 +1101,7 @@ fn both_entries_go_by_the_clock_of_their_runtime() {
         config
     };
     for listens in [false, true] {
-        straumr_test_support::watched(patience(), move || {
+        straumr_test_wait::watched(patience(), move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .start_paused(true)
@@ -1264,7 +1265,7 @@ async fn cancelling_the_listener_reports_queued_rejections() {
 #[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
 async fn local_listener_removes_its_path_while_it_drains() {
-    let scratch = straumr_test_support::Scratch::new("drain");
+    let scratch = straumr_test_base::Scratch::new("drain");
     let path = scratch.path().join("s.sock");
     let local = runtime::Local::bind(&path).await.unwrap();
     let mut app = App::default();
@@ -1286,7 +1287,7 @@ async fn local_listener_removes_its_path_while_it_drains() {
     stop.send(()).unwrap();
     woken_within(patience(), signal.stopped()).await.unwrap();
     // The stop does not wait for the path, whose lock another process can have.
-    straumr_test_support::eventually_async("the end of the path", async || {
+    straumr_test_wait::eventually_async("the end of the path", async || {
         !path.try_exists().unwrap()
     })
     .await;
@@ -1309,7 +1310,7 @@ async fn a_unix_client_that_reads_no_more_is_found_without_any_timeout() {
         \0\0\x04\x08\0\0\0\0\0\x7f\xff\0\0\
         \0\0\x0d\x01\x05\0\0\0\x01\x82\x86\x04\x06/large\x41\x01a";
     const LARGE: usize = 1 << 23;
-    let scratch = straumr_test_support::Scratch::new("no-room");
+    let scratch = straumr_test_base::Scratch::new("no-room");
     let upgrade = format!("{UPGRADE}\r\n");
     for (request, phase, cause) in [
         (PLAIN, Phase::Response, FailureCause::Transport),

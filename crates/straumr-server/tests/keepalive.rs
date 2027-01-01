@@ -109,8 +109,7 @@ async fn an_accepted_socket_has_the_keepalive_asked_for() {
                 ended = serving => panic!("{ended:?}"),
             }
         };
-        let accepting =
-            straumr_test_support::woken_within(straumr_test_support::patience(), accepting);
+        let accepting = straumr_test_wait::woken_within(straumr_test_wait::patience(), accepting);
         let socket = accepting.await.expect("nothing accepted");
         let on = socket2::SockRef::from(&socket).keepalive().unwrap();
         assert_eq!(on.then(|| idle(&socket)), expected, "{asked:?}");
@@ -202,7 +201,7 @@ async fn only_the_paused_reply_clears_the_kernel_timer() {
             () = check => {}
         }
     };
-    straumr_test_support::woken_within(straumr_test_support::patience(), run)
+    straumr_test_wait::woken_within(straumr_test_wait::patience(), run)
         .await
         .unwrap();
 }
@@ -329,7 +328,7 @@ async fn a_connection_has_one_descriptor() {
                 () = check => {}
             }
         };
-        straumr_test_support::woken_within(straumr_test_support::patience(), run)
+        straumr_test_wait::woken_within(straumr_test_wait::patience(), run)
             .await
             .unwrap();
     }
@@ -382,7 +381,7 @@ async fn the_end_of_a_paused_reply_keeps_the_kernel_timer_off() {
             () = check => {}
         }
     };
-    straumr_test_support::woken_within(straumr_test_support::patience(), run)
+    straumr_test_wait::woken_within(straumr_test_wait::patience(), run)
         .await
         .unwrap();
 }

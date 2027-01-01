@@ -7,8 +7,8 @@ use std::{
     time::{Duration, Instant},
 };
 use straumr_pki::CertificateRejection;
-use straumr_test_support::process_events;
-use straumr_test_support::{eventually_async, patience, watched};
+use straumr_test_events::process_events;
+use straumr_test_wait::{eventually_async, patience, watched};
 use straumr_tls::model::{TlsRole, TlsVerifierLimit};
 use straumr_tls::telemetry::Event;
 use straumr_tls::{
@@ -123,7 +123,7 @@ impl Ends {
             stream.read_exact(&mut [0]).await.map(drop)
         };
         let both = async { [client.await, server.await.unwrap()] };
-        straumr_test_support::woken_within(patience(), both)
+        straumr_test_wait::woken_within(patience(), both)
             .await
             .expect("they wait for ever")
     }
@@ -327,7 +327,7 @@ async fn both_limits_hold(versions: [Ends; 2]) {
     assert!(refused, "{told:?}");
 }
 
-straumr_test_support::isolated_test!(
+straumr_test_wait::isolated_test!(
     abandoned_checks_have_a_limit,
     run_abandoned_checks_have_a_limit,
     // Longer than the guard inside, which says more.

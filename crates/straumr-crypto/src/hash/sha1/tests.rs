@@ -1,6 +1,6 @@
 use super::*;
 use crate::hash::Digest;
-use straumr_test_support::from_hex;
+use straumr_test_base::from_hex;
 
 /// The hardware SHA-1 compression must produce identical state to the
 /// software path for every block, across all initial-state / message
@@ -10,7 +10,7 @@ use straumr_test_support::from_hex;
 fn sha1_hardware_matches_software() {
     let isa = crate::cpu::granted("sha1 vs software", super::ShaIsa::get());
     let Some(isa) = isa else { return };
-    let mut s = straumr_test_support::random::Stream::seeded(0x9e37_79b9_7f4a_7c15);
+    let mut s = straumr_test_base::random::Stream::seeded(0x9e37_79b9_7f4a_7c15);
     let mut next = || s.word();
     for _ in 0..2000 {
         let mut h_sw = IV;

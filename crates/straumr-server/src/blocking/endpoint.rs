@@ -495,7 +495,7 @@ mod tests {
         }
         assert!(!socket.has_left());
         peer.read_exact(&mut vec![0; sent]).unwrap();
-        straumr_test_support::eventually("all of it", || socket.has_left());
+        straumr_test_wait::eventually("all of it", || socket.has_left());
     }
 
     #[test]
@@ -556,7 +556,7 @@ mod tests {
         assert_eq!((&socket).read(&mut [0]).unwrap(), 0);
         socket.shutdown(Shutdown::Write).unwrap();
         let mut socket = Socket::new(socket).unwrap();
-        let limit = straumr_test_support::patience();
+        let limit = straumr_test_wait::patience();
         // Or macOS has refused nothing, and this shows nothing there.
         let lingers = socket2::SockRef::from(socket.get_ref()).linger().unwrap();
         assert_eq!(lingers.is_some(), cfg!(target_vendor = "apple"));
@@ -588,7 +588,7 @@ mod tests {
         let (peer, socket) = pair();
         let socket = Endpoint::Tcp(Arc::new(socket.0.release()));
         peer.shutdown(Shutdown::Write).unwrap();
-        let limit = straumr_test_support::patience();
+        let limit = straumr_test_wait::patience();
         let within = move || {
             let end = crate::time::Deadline::after(straumr_base::time::Reading::system(), limit);
             move || {
@@ -628,9 +628,7 @@ mod tests {
                 }
             }
         });
-        blocked
-            .recv_timeout(straumr_test_support::patience())
-            .unwrap();
+        blocked.recv_timeout(straumr_test_wait::patience()).unwrap();
         // It waits at the socket by then, and ends the same if not.
         // real-time: nothing tells when it does.
         std::thread::sleep(Duration::from_millis(50));

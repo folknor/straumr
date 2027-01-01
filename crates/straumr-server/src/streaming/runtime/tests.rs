@@ -263,11 +263,11 @@ async fn a_reply_that_waits_for_its_end_is_not_over() {
         let waits_for_its_end = async {
             tokio::select! {
                 biased;
-                _ = straumr_test_support::when_woken(serving) => panic!("it is over"),
+                _ = straumr_test_wait::when_woken(serving) => panic!("it is over"),
                 () = ends.notified() => {}
             }
         };
-        straumr_test_support::woken_within(straumr_test_support::patience(), waits_for_its_end)
+        straumr_test_wait::woken_within(straumr_test_wait::patience(), waits_for_its_end)
             .await
             .unwrap();
         let phase = life.current();
@@ -359,9 +359,9 @@ async fn a_source_that_is_gone_is_no_stop() {
             peer.read_to_end(&mut response).await.unwrap();
             response
         };
-        let both = async { straumr_test_support::join_woken!(served, client) };
+        let both = async { straumr_test_wait::join_woken!(served, client) };
         let (served, response) =
-            straumr_test_support::woken_within(straumr_test_support::patience(), both)
+            straumr_test_wait::woken_within(straumr_test_wait::patience(), both)
                 .await
                 .expect("it goes on");
         assert!(served.unwrap().is_none());
@@ -689,7 +689,7 @@ async fn web_driver_cancelling_the_listener_signals_its_workers() {
     peer.write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
         .await
         .unwrap();
-    let info = straumr_test_support::woken_within(straumr_test_support::patience(), rx.recv())
+    let info = straumr_test_wait::woken_within(straumr_test_wait::patience(), rx.recv())
         .await
         .unwrap()
         .unwrap();
@@ -1170,7 +1170,7 @@ async fn an_interruption_is_no_error_to_http2() {
         assert!(matches!(read, Ok(crate::time::Step::Done(1))));
     };
     // Whoever is interrupted is polled again without anybody else's doing.
-    straumr_test_support::woken_within(straumr_test_support::patience(), calls)
+    straumr_test_wait::woken_within(straumr_test_wait::patience(), calls)
         .await
         .unwrap();
 }
@@ -1361,7 +1361,7 @@ async fn a_server_says_that_it_has_drained_once_it_has_ended_everything() {
                 tokio::task::yield_now().await;
             }
         };
-        straumr_test_support::woken_within(straumr_test_support::patience(), run)
+        straumr_test_wait::woken_within(straumr_test_wait::patience(), run)
             .await
             .unwrap();
         drop(serving);
@@ -1375,7 +1375,7 @@ async fn a_server_says_that_it_has_drained_once_it_has_ended_everything() {
                 }
             }
         };
-        straumr_test_support::woken_within(straumr_test_support::patience(), rest)
+        straumr_test_wait::woken_within(straumr_test_wait::patience(), rest)
             .await
             .unwrap();
         let told: Vec<_> = told
@@ -1481,14 +1481,14 @@ async fn what_the_application_gave_a_server_is_dropped_in_time() {
             let _bomb = &bomb;
             async { Ok::<_, io::Error>(opening.cleartext(socket)) }
         }));
-        straumr_test_support::woken_within(straumr_test_support::patience(), is_ready)
+        straumr_test_wait::woken_within(straumr_test_wait::patience(), is_ready)
             .await
             .unwrap()
             .unwrap();
         if cancelled {
             serving.abort();
         }
-        let ended = straumr_test_support::woken_within(straumr_test_support::patience(), serving);
+        let ended = straumr_test_wait::woken_within(straumr_test_wait::patience(), serving);
         assert!(ended.await.unwrap().is_err());
         assert!(seen.load(Ordering::Relaxed) && hook_saw.load(Ordering::Relaxed));
         let told: Vec<_> = events.try_iter().collect();
@@ -1586,7 +1586,7 @@ fn only_a_provisional_excuse_can_be_revoked() {
 #[tokio::test(flavor = "current_thread")]
 async fn local_listener_retirement_leaves_the_runtime_free() {
     for cancelled in [false, true] {
-        let scratch = straumr_test_support::Scratch::new("local-owner");
+        let scratch = straumr_test_base::Scratch::new("local-owner");
         let path = scratch.path().join("s.sock");
         let local = Local::bind(&path).await.unwrap();
         let retired = local.retired.clone();
@@ -1629,7 +1629,7 @@ fn a_driver_with_no_runtime_can_only_use_a_configured_clock() {
 #[cfg(panic = "unwind")]
 #[test]
 fn binding_reports_a_missing_runtime_or_io_driver() {
-    let scratch = straumr_test_support::Scratch::new("no-driver");
+    let scratch = straumr_test_base::Scratch::new("no-driver");
     let path = scratch.path().join("s.sock");
     let bare = tokio::runtime::Builder::new_current_thread()
         .build()

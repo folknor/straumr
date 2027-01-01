@@ -1,7 +1,7 @@
 use super::*;
 use straumr_server::{ConnectionId, ListenerId};
 
-use straumr_test_support::process_events;
+use straumr_test_events::process_events;
 
 fn task_panics() -> usize {
     process_events::snapshot()
@@ -76,7 +76,7 @@ fn request(id: Option<ConnectionId>, listener: usize) -> Request {
     .unwrap()
 }
 
-straumr_test_support::isolated_test!(
+straumr_test_wait::isolated_test!(
     a_panic_is_reported_once_whenever_its_waiter_leaves,
     run_a_panic_is_reported_once_whenever_its_waiter_leaves
 );
@@ -137,7 +137,7 @@ fn run_a_panic_is_reported_once_whenever_its_waiter_leaves() {
             release.send(()).unwrap();
         }
         expected.push((id, ServerPhase::Handler));
-        straumr_test_support::eventually(&format!("the report of {id:?}"), || {
+        straumr_test_wait::eventually(&format!("the report of {id:?}"), || {
             panics(LISTENER).len() >= expected.len()
         });
         assert_eq!(panics(LISTENER), expected);
@@ -147,7 +147,7 @@ fn run_a_panic_is_reported_once_whenever_its_waiter_leaves() {
 // What something panicked with panics as well when it is dropped, and is not heard of outside
 // of the connection: a handler, and an error that a session returned and that nobody listens
 // for, which goes in the connection's task when all else is done.
-straumr_test_support::isolated_test!(
+straumr_test_wait::isolated_test!(
     a_panic_whose_payload_panics_ends_only_its_connection,
     run_a_panic_whose_payload_panics_ends_only_its_connection
 );
@@ -229,7 +229,7 @@ async fn run_a_panic_whose_payload_panics_ends_only_its_connection() {
 // The connection ends while a worker runs a body, one that should be empty or
 // one that has begun. The report names it, whatever request the reply was made
 // for.
-straumr_test_support::isolated_test!(
+straumr_test_wait::isolated_test!(
     a_late_panic_of_a_body_is_reported_for_its_connection,
     run_a_late_panic_of_a_body_is_reported_for_its_connection
 );
@@ -303,7 +303,7 @@ async fn late_panic(listener: usize, len: Option<u64>) {
     assert_eq!(panics(listener), [(id, response)]);
 }
 
-straumr_test_support::isolated_test!(
+straumr_test_wait::isolated_test!(
     handler_panic_reports_connection_identity,
     run_handler_panic_reports_connection_identity
 );

@@ -77,7 +77,7 @@ use straumr_test_crypto::FixtureDrbg;
 mod layout;
 pub mod web;
 
-use straumr_test_support::pem::{RSA_2048 as RSA_A, RSA_2048_B as RSA_B};
+use straumr_test_base::pem::{RSA_2048 as RSA_A, RSA_2048_B as RSA_B};
 
 /// The name every server leaf is for.
 const HOST: &str = "localhost";
@@ -823,7 +823,7 @@ fn stage(
 
 #[test]
 fn fixture_failure_preserves_originals() {
-    let root = straumr_test_support::Scratch::new("staging");
+    let root = straumr_test_base::Scratch::new("staging");
     let out = root.path().join("output");
     write(&out, "a", b"old").unwrap();
     let result = stage(&out, |dir, _| {
@@ -839,7 +839,7 @@ fn fixture_failure_preserves_originals() {
 
 #[test]
 fn fixture_usage_preserves_originals() {
-    let root = straumr_test_support::Scratch::new("fixture-usage");
+    let root = straumr_test_base::Scratch::new("fixture-usage");
     let file = root.path().join("existing");
     std::fs::write(&file, b"original").unwrap();
     let mut args = Args::parse(&[

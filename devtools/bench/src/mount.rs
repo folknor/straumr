@@ -18,7 +18,7 @@
 use crate::common::{Args, Failure, Outcome};
 use crate::network;
 use std::path::{Path, PathBuf};
-use straumr_test_support::HostTool;
+use straumr_test_base::HostTool;
 pub const HELPERS: &str = "helpers";
 
 const RESOLV: &str = "nameserver 127.0.0.1\noptions timeout:5 attempts:1\n";
@@ -97,7 +97,7 @@ fn isolated_root(args: &mut Args, path: &Path) -> Result<PathBuf, Failure> {
 
 #[test]
 fn isolation_rejects_redirected_scratch() {
-    let root = straumr_test_support::Scratch::new("isolation");
+    let root = straumr_test_base::Scratch::new("isolation");
     let link = root.path().join("link");
     std::os::unix::fs::symlink(root.path(), &link).unwrap();
     for path in [link.as_path(), Path::new("/run")] {

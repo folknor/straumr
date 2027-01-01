@@ -111,7 +111,7 @@ mod tests {
                 check(1 << i, 1 << j);
             }
         }
-        let mut stream = straumr_test_support::random::Stream::seeded(0x6789);
+        let mut stream = straumr_test_base::random::Stream::seeded(0x6789);
         let mut word = || (u128::from(stream.word()) << 64) | u128::from(stream.word());
         for _ in 0..20_000 {
             check(word(), word());

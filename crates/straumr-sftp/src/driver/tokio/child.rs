@@ -153,7 +153,7 @@ mod tests {
 
     /// One that has ended can still be asked for until it is reaped.
     fn is_reaped_soon(pid: Pid) {
-        straumr_test_support::eventually("the process to be reaped", || {
+        straumr_test_wait::eventually("the process to be reaped", || {
             test_kill_process(pid) == Err(Errno::SRCH)
         });
     }
@@ -166,7 +166,7 @@ mod tests {
         let _entered = handle.enter();
 
         let (reader, writer) = io::pipe().unwrap();
-        let mut command = straumr_test_support::HostTool::Sh.command();
+        let mut command = straumr_test_base::HostTool::Sh.command();
         // The end of its input means nothing to it.
         command.args(["-c", "echo $$ >&2; exec sleep 30"]);
         let pid = Rc::new(Cell::new(None));
@@ -183,7 +183,7 @@ mod tests {
             SessionOptions::default(),
         ));
         let mut result = Poll::Pending;
-        straumr_test_support::eventually("spawn before registration", || {
+        straumr_test_wait::eventually("spawn before registration", || {
             result = connecting
                 .as_mut()
                 .poll(&mut Context::from_waker(Waker::noop()));
@@ -210,7 +210,7 @@ mod tests {
         let pids: Vec<_> = runtime.block_on(async {
             (0..20)
                 .map(|_| {
-                    let mut command = straumr_test_support::HostTool::Sleep.command();
+                    let mut command = straumr_test_base::HostTool::Sleep.command();
                     command.arg("30");
                     let reaper = crate::process::reaper().unwrap();
                     let (_child, stdio) =
@@ -229,13 +229,13 @@ mod tests {
     #[test]
     fn a_failed_reap_is_told_once_whoever_finds_out() {
         use crate::process::failed_ops;
-        use straumr_test_support::observed;
+        use straumr_test_events::observed;
         let runtime = Builder::new_current_thread().enable_all().build().unwrap();
         let _entered = runtime.enter();
         let steal = || {
             let (child, stdio) = Child::spawn(
                 crate::process::reaper().unwrap(),
-                straumr_test_support::HostTool::True.command(),
+                straumr_test_base::HostTool::True.command(),
                 crate::session::next_id(),
             )
             .unwrap();
@@ -275,7 +275,7 @@ mod tests {
         let (process, streams) = crate::process::reaper()
             .unwrap()
             .spawn(
-                straumr_test_support::HostTool::Cat
+                straumr_test_base::HostTool::Cat
                     .command()
                     .stdin(std::process::Stdio::piped()),
                 straumr_host::process::ProcessOwner::SftpSession(crate::session::next_id()),
@@ -301,7 +301,7 @@ mod tests {
     fn an_end_is_noticed_while_time_is_paused() {
         noticed_while_time_is_paused(async |process| {
             #[cfg(target_os = "linux")]
-            straumr_test_support::require_process_descriptors();
+            straumr_test_base::require_process_descriptors();
             settled(pid(process), || status(process)).await
         });
         noticed_while_time_is_paused(async |process| asked(|| status(process)).await);
@@ -311,7 +311,7 @@ mod tests {
     fn noticed_while_time_is_paused(
         wait: impl AsyncFnOnce(&Owned) -> io::Result<ExitStatus> + Send + 'static,
     ) {
-        let exit = straumr_test_support::watched(straumr_test_support::patience(), || {
+        let exit = straumr_test_wait::watched(straumr_test_wait::patience(), || {
             let runtime = Builder::new_current_thread()
                 .enable_all()
                 .start_paused(true)
@@ -349,8 +349,8 @@ mod tests {
     #[test]
     fn an_end_is_told_to_one_alone() {
         use ::tokio::signal::unix::{SignalKind, signal};
-        straumr_test_support::require_process_descriptors();
-        straumr_test_support::watched(straumr_test_support::patience(), || {
+        straumr_test_base::require_process_descriptors();
+        straumr_test_wait::watched(straumr_test_wait::patience(), || {
             let runtime = Builder::new_current_thread().enable_all().build().unwrap();
             runtime.block_on(async {
                 let (ends, stays) = (cat(), cat());

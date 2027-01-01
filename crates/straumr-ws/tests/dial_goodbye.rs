@@ -20,7 +20,8 @@ use straumr_dial::{
 };
 use straumr_dial::{Connector, Direct};
 use straumr_test_host::{Peer, read_head};
-use straumr_test_support::{HandClock, patience};
+use straumr_test_support::HandClock;
+use straumr_test_wait::patience;
 use straumr_tls::{
     TlsStream,
     tls::{Connection, ProtocolVersion},
@@ -177,7 +178,7 @@ fn a_server_over_tls_hears_that_the_end_is_meant() {
             );
             assert!(expected, "{case}: {failure:?}");
             assert!(
-                straumr_test_support::joined("the peer", patience(), peer),
+                straumr_test_wait::joined("the peer", patience(), peer),
                 "{case}: cut off"
             );
         }

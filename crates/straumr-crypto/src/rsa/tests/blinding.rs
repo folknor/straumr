@@ -47,7 +47,7 @@ fn blinder_derivation_handles_non_multiple_of_32_modulus_length() {
     // an RSA modulus for the derivation itself.
     let k = 257;
     let mut nb = vec![0u8; k];
-    let mut x = straumr_test_support::random::Stream::seeded(0x9e37_79b9_7f4a_7c15);
+    let mut x = straumr_test_base::random::Stream::seeded(0x9e37_79b9_7f4a_7c15);
     for b in &mut nb {
         *b = x.byte();
     }

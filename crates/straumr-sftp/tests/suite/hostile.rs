@@ -124,7 +124,7 @@ fn a_protocol_error_during_startup_is_reported_as_such(driver: Driver) {
 }
 
 fn a_server_that_says_nothing_hits_the_connect_timeout(driver: Driver) {
-    straumr_test_support::watched(straumr_test_support::patience(), move || {
+    straumr_test_wait::watched(straumr_test_wait::patience(), move || {
         // By hand here and below: a bound on real time would fail on a busy machine.
         let clock = HandClock::new();
         let options = on(&clock);
@@ -215,7 +215,7 @@ fn the_deadline_holds_against_a_busy_server(driver: Driver) {
 }
 
 fn a_server_that_stops_reading_cannot_hold_an_upload(driver: Driver) {
-    straumr_test_support::watched(straumr_test_support::patience(), move || {
+    straumr_test_wait::watched(straumr_test_wait::patience(), move || {
         let clock = HandClock::new();
         let ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let release_wait = std::sync::Arc::clone(&ready);
@@ -406,7 +406,7 @@ fn text_in_an_error_is_made_safe_to_print(driver: Driver) {
 
 #[test]
 fn the_interrupt_is_called_when_the_session_ends() {
-    straumr_test_support::watched(straumr_test_support::patience(), || {
+    straumr_test_wait::watched(straumr_test_wait::patience(), || {
         let (server_read, client_write) = io::pipe().unwrap();
         let (client_read, _server_write) = io::pipe().unwrap();
         let (sender, called) = mpsc::channel();
@@ -420,9 +420,7 @@ fn the_interrupt_is_called_when_the_session_ends() {
         let result =
             straumr_sftp::Sftp::from_io(client_read, client_write, Some(interrupt), options);
         assert!(matches!(result, Err(Error::TimedOut { .. })));
-        called
-            .recv_timeout(straumr_test_support::patience())
-            .unwrap();
+        called.recv_timeout(straumr_test_wait::patience()).unwrap();
         drop(server_read);
     });
 }
@@ -449,7 +447,7 @@ fn a_blocking_session_respects_the_last_byte_offered_to_the_writer() {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
             self.counts.send(buf.len()).map_err(io::Error::other)?;
             if self.entered.send(()).is_ok() {
-                let _released = self.release.recv_timeout(straumr_test_support::patience());
+                let _released = self.release.recv_timeout(straumr_test_wait::patience());
             }
             Ok(buf.len())
         }

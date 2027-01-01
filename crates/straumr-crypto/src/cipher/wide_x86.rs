@@ -88,7 +88,7 @@ impl Tier {
 }
 
 #[cfg(test)]
-pub(super) use straumr_test_support::random::Stream;
+pub(super) use straumr_test_base::random::Stream;
 
 mod sealed {
     pub trait Sealed {}

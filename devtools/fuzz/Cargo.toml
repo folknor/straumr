@@ -13,6 +13,9 @@ publish = false
 license.workspace = true
 
 [dependencies]
+# Exercise event gathering in standalone runs even without a listener.
+# This feature selection is the sole use of the dependency.
+straumr-diagnostics = { workspace = true, features = ["observer"] }
 straumr-test-crypto.workspace = true
 straumr-pki.workspace = true
 straumr-base = { workspace = true, features = ["entropy"] }
@@ -26,7 +29,9 @@ straumr-proxy.workspace = true
 straumr-sftp.workspace = true
 straumr-server = { workspace = true, features = ["h2", "compression", "form", "json", "multipart", "tokio"] }
 straumr-test-http1.workspace = true
+straumr-test-base.workspace = true
 straumr-test-support.workspace = true
+straumr-test-wire = { workspace = true, features = ["codings"] }
 zlib-rs.workspace = true
 straumr-http = { workspace = true, features = ["h2", "tokio"] }
 tokio = { workspace = true, features = ["rt"] }

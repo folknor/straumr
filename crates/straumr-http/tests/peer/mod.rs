@@ -1,6 +1,6 @@
 //! Socket scripts for the first request and later streams.
 use std::io::Read;
-pub use straumr_test_support::http2::built as frame;
+pub use straumr_test_wire::http2::built as frame;
 pub fn preface(s: &mut impl Read) {
     let mut magic = [0; straumr_http_core::H2_PREFACE.len()];
     s.read_exact(&mut magic).unwrap();
@@ -15,7 +15,7 @@ pub fn read(s: &mut impl Read) -> (u8, u32, Vec<u8>) {
 }
 pub fn request(s: &mut impl Read) -> u32 {
     loop {
-        if let (straumr_test_support::http2::HEADERS, id, _) = read(s) {
+        if let (straumr_test_wire::http2::HEADERS, id, _) = read(s) {
             return id;
         }
     }

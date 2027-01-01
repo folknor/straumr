@@ -113,7 +113,7 @@ fn whoever_is_told_of_a_quarantine_can_ask_again() {
         question
     });
     clock.advance(SCRIPT_TIME);
-    let (place, answer) = told.recv_timeout(straumr_test_support::patience()).unwrap();
+    let (place, answer) = told.recv_timeout(straumr_test_wait::patience()).unwrap();
     assert!(place);
     assert!(matches!(
         answer,

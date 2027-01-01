@@ -24,7 +24,7 @@ fn driver_auth_and_form() {
             .json::<bool>()
             .unwrap()
     );
-    straumr_test_support::joined("the peer", patience(), t);
+    straumr_test_wait::joined("the peer", patience(), t);
 }
 
 /// A field that no list of credentials knows can hold one all the same, and so
@@ -49,7 +49,7 @@ fn debug_output_has_header_names_and_no_values() {
         .unwrap()
         .send(Request::get(&url).build().unwrap())
         .unwrap();
-    straumr_test_support::joined("the peer", patience(), t);
+    straumr_test_wait::joined("the peer", patience(), t);
     for shown in [
         format!("{request:?}"),
         format!("{request:#?}"),

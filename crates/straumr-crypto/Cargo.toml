@@ -22,7 +22,10 @@ straumr-base = { workspace = true, features = ["entropy"] }
 straumr-diagnostics.workspace = true
 
 [dev-dependencies]
-straumr-test-support.workspace = true
+straumr-test-base.workspace = true
+straumr-test-compiler.workspace = true
+straumr-test-events.workspace = true
+straumr-test-wait.workspace = true
 
 [lints]
 workspace = true

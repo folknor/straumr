@@ -42,13 +42,13 @@ async fn failed_opening_write_waits_a_second_for_the_answer() {
         let answer = async {
             for part in reply {
                 server.write_all(part).await.unwrap();
-                straumr_test_support::paused::pass(SECOND * 2 / 5).await;
+                straumr_test_wait::paused::pass(SECOND * 2 / 5).await;
             }
             std::future::pending::<()>().await;
         };
         let error = tokio::select! {
             // By its own wakes, and not by those of the answer.
-            opened = straumr_test_support::when_woken(opening) => opened.unwrap_err(),
+            opened = straumr_test_wait::when_woken(opening) => opened.unwrap_err(),
             () = answer => unreachable!(),
         };
         assert_eq!(start.elapsed(), took);

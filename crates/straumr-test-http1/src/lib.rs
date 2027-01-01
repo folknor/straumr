@@ -2,13 +2,13 @@
 //! fuzz targets: run a connection over input
 //! split into arbitrary pieces and record what it reports, with body runs
 //! merged so the record does not depend on where the input was split. Beside them is a reading of
-//! the same input that has nothing from the crate, in [`straumr_test_support::http1`], and in [`sections`] what holds
+//! the same input that has nothing from the crate, in [`straumr_test_wire::http1`], and in [`sections`] what holds
 //! every parser to it.
 //!
 //! This stands on the finished library. The unit tests of straumr-http-core have other types than it.
 #![forbid(unsafe_code)]
 
-use straumr_test_support::http1 as reference;
+use straumr_test_wire::http1 as reference;
 pub mod sections;
 
 use reference::{Framing, NameValue, Seen, Stop};

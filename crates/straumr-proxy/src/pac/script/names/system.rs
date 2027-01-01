@@ -21,7 +21,7 @@ mod tests {
     use super::*;
     #[test]
     fn the_resolver_of_the_system_knows_this_host() {
-        straumr_test_support::require_loopback_lookup();
+        straumr_test_base::require_loopback_lookup();
         let found = lookup("localhost").unwrap();
         assert!(found.iter().any(IpAddr::is_loopback), "{found:?}");
     }

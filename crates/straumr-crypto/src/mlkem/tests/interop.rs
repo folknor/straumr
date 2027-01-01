@@ -145,12 +145,11 @@ fn mlkem1024_openssl_answers() {
 
 #[test]
 fn mlkem1024_openssl_both_directions() {
-    let Some(openssl) = straumr_test_support::test_peer(straumr_test_support::HostTool::OpenSsl)
-    else {
+    let Some(openssl) = straumr_test_base::test_peer(straumr_test_base::HostTool::OpenSsl) else {
         return;
     };
     use std::fs;
-    let scratch = straumr_test_support::Scratch::new("mlkem");
+    let scratch = straumr_test_base::Scratch::new("mlkem");
     let dir = scratch.path();
     let run = |args: &[&str]| openssl.checked(dir, args, 0);
     let (d, z) = acvp_seed();

@@ -18,7 +18,8 @@ use straumr_server::{
         blocking::{Server, Stream},
     },
 };
-use straumr_test_support::{HandClock, eventually, patience};
+use straumr_test_support::HandClock;
+use straumr_test_wait::{eventually, patience};
 use straumr_ws::{
     AcceptPolicy, ClientHandshake, Connection, ConnectionOptions, Endpoint, Error, Keepalive,
     Message, NonZeroDuration, Transport, WsError,
@@ -472,7 +473,7 @@ fn a_websocket_over_an_accepted_tls_stream_keeps_its_timers() {
             "{case}: {error:?}"
         );
         drop(client);
-        straumr_test_support::joined("session", patience(), session);
+        straumr_test_wait::joined("session", patience(), session);
     }
 }
 

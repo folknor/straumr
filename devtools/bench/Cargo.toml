@@ -57,8 +57,9 @@ futures-lite.workspace = true
 # The roots compiled into straumr-pki, for the digest that roots-load checks.
 webpki-root-certs.workspace = true
 # Finds the installed peers the SFTP workloads run (sftp-server).
-# It is straumr-test-support without its defaults, which have an observer, see above.
-straumr-test-support-unobserved.workspace = true
+straumr-test-base.workspace = true
+straumr-test-wait.workspace = true
+straumr-test-wire.workspace = true
 # The evictions a server tells of, and how often an RSA key is in use already.
 straumr-diagnostics.workspace = true
 straumr-host = { workspace = true, features = ["stream"] }

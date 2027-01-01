@@ -13,8 +13,8 @@ use std::{
 };
 use straumr_dial::TlsPolicy;
 use straumr_http::{Client, Config, ProtocolPolicy, Request};
-use straumr_test_support::{Supervised, with_peers};
 use straumr_test_tls::ServerCertificate;
+use straumr_test_wait::{Supervised, with_peers};
 use straumr_tls::{
     TlsStream,
     tls::{Connection, ProtocolVersion, ServerConfig, ServerPolicy, Trust},
@@ -94,13 +94,13 @@ impl straumr_dial::Connector for Connector {
                 ..Room::default()
             });
             let near = Near(near, Arc::clone(&room));
-            let (near, far) = straumr_test_support::join_woken!(
+            let (near, far) = straumr_test_wait::join_woken!(
                 policy.connect(near, "localhost", &[]),
                 TlsStream::new_async(far, server())
             );
             let (near, far) = (near.unwrap(), far.unwrap());
             let near: Box<dyn straumr_dial::Duplex> = if self.proxied {
-                let (near, far) = straumr_test_support::join_woken!(
+                let (near, far) = straumr_test_wait::join_woken!(
                     policy.connect(near, "localhost", &[]),
                     TlsStream::new_async(far, server())
                 );

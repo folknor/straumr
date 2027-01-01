@@ -5,9 +5,9 @@ use super::peer::{Closes, Ends, Machine, Script, Shared};
 use super::stats::Counts;
 use crate::common::{Failure, Outcome};
 use std::collections::{BTreeMap, VecDeque};
-use straumr_bench::wire::h2::{
+use straumr_test_wire::http2::{
     ACK, CONTINUATION, DATA, END_HEADERS, END_STREAM, GOAWAY, HEADERS, PADDED, PING, PRIORITY,
-    RST_STREAM, SETTINGS, WINDOW_UPDATE, header,
+    RESET as RST_STREAM, SETTINGS, WINDOW as WINDOW_UPDATE, header,
 };
 
 /// Credit that both connection windows keep apart from the streams' own.
@@ -86,12 +86,12 @@ impl H2 {
     pub fn new(script: &Script) -> Self {
         let mut control = Vec::new();
         // MAX_CONCURRENT_STREAMS and INITIAL_WINDOW_SIZE.
-        header(&mut control, 12, SETTINGS, 0, 0);
+        control.extend_from_slice(&header(12, SETTINGS, 0, 0));
         control.extend_from_slice(&[0, 3]);
         control.extend_from_slice(&1000u32.to_be_bytes());
         control.extend_from_slice(&[0, 4]);
         control.extend_from_slice(&script.window.to_be_bytes());
-        header(&mut control, 4, WINDOW_UPDATE, 0, 0);
+        control.extend_from_slice(&header(4, WINDOW_UPDATE, 0, 0));
         control.extend_from_slice(&(CONNECTION_WINDOW - INITIAL_WINDOW).to_be_bytes());
         Self {
             input: Vec::new(),
@@ -159,7 +159,8 @@ impl H2 {
         } else if shared.script.send_continue {
             // Literal without indexing, static name 8 (:status), raw "100".
             let block = b"\x08\x03100";
-            header(&mut self.control, block.len(), HEADERS, END_HEADERS, id);
+            self.control
+                .extend_from_slice(&header(block.len(), HEADERS, END_HEADERS, id));
             self.control.extend_from_slice(block);
         }
         Ok(())
@@ -241,11 +242,11 @@ impl H2 {
                 if counts.stream_window == 0 {
                     counts.stream_window = u64::from(INITIAL_WINDOW);
                 }
-                header(&mut self.control, 0, SETTINGS, ACK, 0);
+                self.control.extend_from_slice(&header(0, SETTINGS, ACK, 0));
             }
             PING if flags & ACK == 0 => {
                 counts.pings += 1;
-                header(&mut self.control, 8, PING, ACK, 0);
+                self.control.extend_from_slice(&header(8, PING, ACK, 0));
                 self.control.extend_from_slice(payload);
             }
             PING => {
@@ -337,7 +338,7 @@ impl H2 {
                 return;
             }
             if late.window >= bytes && late.left > 0 {
-                header(out, PIECE.min(1024), DATA, 0, late.id);
+                out.extend_from_slice(&header(PIECE.min(1024), DATA, 0, late.id));
                 out.extend_from_slice(&[b'l'; 1024]);
                 self.credit -= bytes;
                 late.window -= bytes;
@@ -354,12 +355,12 @@ impl H2 {
 }
 
 fn update(out: &mut Vec<u8>, stream: u32, credit: u32) {
-    header(out, 4, WINDOW_UPDATE, 0, stream);
+    out.extend_from_slice(&header(4, WINDOW_UPDATE, 0, stream));
     out.extend_from_slice(&credit.to_be_bytes());
 }
 
 fn reset(out: &mut Vec<u8>, stream: u32) {
-    header(out, 4, RST_STREAM, 0, stream);
+    out.extend_from_slice(&header(4, RST_STREAM, 0, stream));
     // INTERNAL_ERROR
     out.extend_from_slice(&2u32.to_be_bytes());
 }
@@ -434,7 +435,7 @@ impl Machine for H2 {
                 if bare && kind == HEADERS {
                     flags |= END_STREAM;
                 }
-                header(out, part.len(), kind, flags, id);
+                out.extend_from_slice(&header(part.len(), kind, flags, id));
                 out.extend_from_slice(part);
                 kind = CONTINUATION;
             }
@@ -468,7 +469,7 @@ impl Machine for H2 {
             let last = n == answer.left;
             let whole = answer.ends == Ends::Whole;
             let flags = if last && whole { END_STREAM } else { 0 };
-            header(out, piece.len(), DATA, flags, id);
+            out.extend_from_slice(&header(piece.len(), DATA, flags, id));
             out.extend_from_slice(piece);
             let size = u32::try_from(piece.len()).unwrap_or(0);
             counts.sent += n;
@@ -516,7 +517,7 @@ impl Machine for H2 {
         }
         if n > self.fence {
             self.fence = n;
-            header(&mut self.control, 8, PING, 0, 0);
+            self.control.extend_from_slice(&header(8, PING, 0, 0));
             self.control.extend_from_slice(&n.to_be_bytes());
         }
         true

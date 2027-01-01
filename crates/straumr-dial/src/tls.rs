@@ -684,7 +684,7 @@ mod tests {
                 .try_send(reply)
                 .map_err(|_| VerifierError::unavailable("nobody asks"))?;
             noticed
-                .recv_timeout(straumr_test_support::patience())
+                .recv_timeout(straumr_test_wait::patience())
                 .map_err(VerifierError::unavailable)?;
             Ok(self.verdict?)
         }
@@ -732,15 +732,14 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let peer = thread::spawn(move || {
-            let socket =
-                straumr_test_host::Peer::accept(&listener, straumr_test_support::patience());
+            let socket = straumr_test_host::Peer::accept(&listener, straumr_test_wait::patience());
             straumr_tls::TlsStream::new(socket, Connection::server(&server))
                 .map(|_| ())
                 .map_err(straumr_tls::StreamError::into_io)
         });
         let client = futures_lite::future::block_on(futures_lite::future::or(
             // By its own wakes, and not by those of the other one.
-            straumr_test_support::when_woken(async {
+            straumr_test_wait::when_woken(async {
                 let io = dial(address).await;
                 policy.connect(io, "127.0.0.1", offer).await
             }),
@@ -1219,9 +1218,11 @@ mod tests {
         #[cfg(feature = "system-trust")]
         straumr_test_support::on_test_machine(
             "tls::tests::a_client_policy_goes_with_every_trust_but_a_factorys",
-            || {
-                let policy =
-                    TlsPolicy::with_trust(Trust::system(&straumr_test_support::test_trust!([])));
+            |machine| {
+                let policy = TlsPolicy::with_trust(Trust::system(&straumr_test_tls::test_trust!(
+                    machine,
+                    []
+                )));
                 assert_eq!(config(&policy).unwrap().offer().groups(), public.groups());
                 let narrow = policy
                     .with_client_policy(ClientPolicy::public().hybrid_only())
@@ -1269,8 +1270,8 @@ mod tests {
     fn system_trust_refuses_a_stranger() {
         straumr_test_support::on_test_machine(
             "tls::tests::system_trust_refuses_a_stranger",
-            || {
-                let trust = straumr_test_support::test_trust!([]);
+            |machine| {
+                let trust = straumr_test_tls::test_trust!(machine, []);
                 let (client, _) =
                     connect(&TlsPolicy::with_trust(Trust::system(&trust)), &[], async {});
                 let e = client.unwrap_err();
