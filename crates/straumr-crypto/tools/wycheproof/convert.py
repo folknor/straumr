@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Convert Wycheproof `testvectors_v1/*.json` into the line format read by
-`src/wycheproof/` (the files under `testdata/wycheproof/`).
+`src/tests/wycheproof/` (the files under `testdata/wycheproof/`).
 
 The unit tests read no JSON, so each applicable file
 is re-encoded into flat `key=value` lines that a few lines of Rust can parse:
@@ -28,7 +28,7 @@ Usage:
     python3 tools/wycheproof/convert.py <checkout> [--check]
 
 Run it from the crate root. Add a file to `INCLUDE` when the crate gains the
-primitive, then cover it in the matching `src/wycheproof/` module.
+primitive, then cover it in the matching `src/tests/wycheproof/` module.
 """
 import json
 from pathlib import Path

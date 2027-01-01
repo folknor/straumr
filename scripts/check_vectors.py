@@ -25,7 +25,7 @@ def mldsa_pin_errors(source, expected):
     for file in ("sample.bin", "full.bin"):
         name = f"mldsa/{file}"
         if [digest for path, digest in pins if path == file] != [expected.get(name)]:
-            yield f"straumr-crypto: {name}: expected one matching SHA-256 pin in vectors.rs"
+            yield f"straumr-crypto: {name}: expected one matching SHA-256 pin in vectors_tests.rs"
 
 
 def shared_pem_errors(source, declarations, tls):
@@ -66,7 +66,7 @@ def inventory_errors(crate):
         pem = (crates / "straumr-test-base/src/pem.rs").read_text(encoding="utf-8")
         tls = (crates / "straumr-tls/src/tls/connection/tests/authentication.rs").read_text(encoding="utf-8")
         yield from shared_pem_errors(source, pem, tls)
-        yield from mldsa_pin_errors((crate / "src/mldsa/vectors.rs").read_text(), expected)
+        yield from mldsa_pin_errors((crate / "src/mldsa/vectors_tests.rs").read_text(), expected)
     for path in data.rglob("*"):
         if not path.is_file() or path == data / "SHA256SUMS":
             continue

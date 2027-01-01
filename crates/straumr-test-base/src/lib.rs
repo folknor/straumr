@@ -8,12 +8,6 @@ pub use counting::{Counting, Heap, Measured, allocation_requests, live_bytes, me
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub mod freed;
 
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-#[test]
-fn freed_memory_evidence_unavailable() {
-    skipped("freed-memory inspection requires x86_64 or aarch64");
-}
-
 mod full;
 mod hex;
 #[cfg(target_os = "linux")]
@@ -30,12 +24,6 @@ pub use settings::{Setting, fixtures, required_path};
 pub use tools::{HostProgram, HostTool, executable, lacking, test_peer};
 
 const SKIP_PREFIX: &str = "SKIPPED:";
-
-#[test]
-fn capture_skip_protocol() {
-    use std::io::Write as _;
-    writeln!(std::io::stderr(), "capture-v1 {SKIP_PREFIX}").expect("record skip protocol");
-}
 
 /// Direct stderr bypasses libtest capture. Nextest can hide passing tests' output.
 pub fn skipped(reason: impl std::fmt::Display) {
@@ -81,3 +69,6 @@ pub fn count_threads(matches: impl Fn(&[u8]) -> bool) -> std::io::Result<usize> 
     }
     Ok(count)
 }
+
+#[cfg(test)]
+mod tests;

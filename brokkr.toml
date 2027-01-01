@@ -248,7 +248,7 @@ features = [
     "straumr-server/compression",
 ]
 required_tests = [
-    { binary = "straumr-server", test = "tls::only_http11_can_be_negotiated_without_h2" },
+    { binary = "straumr-server", test = "tls::tests::only_http11_can_be_negotiated_without_h2" },
 ]
 lib_tests = true
 tests = ["conformance", "diagnostics", "last_answers", "runtime", "suite", "tls"]
@@ -2697,9 +2697,9 @@ message = "a layer uses only those before it, by the module that owns the item: 
 # A test between production items is easily taken for one, and its imports are theirs.
 [[textlint]]
 name = "tests-in-modules"
-pattern = '^#\[(?:::tokio::)?test\]'
+pattern = '^#\[(?:(?:::)?tokio::)?test(?:\]|\()'
 require_live_paths = true
-paths = ["crates/straumr-http/src/**/*.rs", "crates/straumr-sftp/src/**/*.rs", "crates/straumr-pki/src/**/*.rs", "crates/straumr-proxy/src/**/*.rs", "crates/straumr-ws/src/engine/**/*.rs", "crates/straumr-ws/src/opening/**/*.rs"]
+paths = ["crates/*/src/**/*.rs"]
 exclude = ["crates/*/src/**/tests.rs", "crates/*/src/**/tests/**", "crates/*/src/**/*_tests.rs"]
 region = "code"
 message = "put it into `mod tests`, or into a file tests.rs or *_tests.rs"

@@ -142,28 +142,6 @@ impl AnswerStatus {
     }
 }
 
-#[test]
-fn disposition_and_content_cover_all_statuses() {
-    for code in 100..=599 {
-        let status = Status::new(code).unwrap();
-        let kind = status.response_to(&crate::Method::GET);
-        assert_eq!(kind.is_interim(), matches!(code, 100 | 102..=199));
-        assert_eq!(kind == ResponseKind::Continue, code == 100);
-        assert_eq!(FinalStatus::new(code).is_some(), code >= 200);
-        if let Some(f) = AnswerStatus::new(code) {
-            assert_eq!(f.switches_protocols(), code == 101);
-            assert_eq!(
-                f.handoff_candidate().is_some(),
-                matches!(code, 101 | 200..=299)
-            );
-            assert_eq!(
-                status.allows_content(),
-                !matches!(code, 101 | 204 | 205 | 304)
-            );
-        }
-    }
-}
-
 impl From<RefusalStatus> for FinalStatus {
     fn from(code: RefusalStatus) -> Self {
         Self(code.0)
@@ -482,5 +460,27 @@ mod tests {
             Some(StatusClass::ServerError)
         );
         assert_eq!(Status::new(0).map(Status::class), None);
+    }
+
+    #[test]
+    fn disposition_and_content_cover_all_statuses() {
+        for code in 100..=599 {
+            let status = Status::new(code).unwrap();
+            let kind = status.response_to(&crate::Method::GET);
+            assert_eq!(kind.is_interim(), matches!(code, 100 | 102..=199));
+            assert_eq!(kind == ResponseKind::Continue, code == 100);
+            assert_eq!(FinalStatus::new(code).is_some(), code >= 200);
+            if let Some(f) = AnswerStatus::new(code) {
+                assert_eq!(f.switches_protocols(), code == 101);
+                assert_eq!(
+                    f.handoff_candidate().is_some(),
+                    matches!(code, 101 | 200..=299)
+                );
+                assert_eq!(
+                    status.allows_content(),
+                    !matches!(code, 101 | 204 | 205 | 304)
+                );
+            }
+        }
     }
 }

@@ -166,19 +166,6 @@ pub(crate) fn wipe<V: Vector>(vectors: &mut [V]) {
     straumr_base::wipe::slice(bytes);
 }
 
-#[cfg(all(test, not(target_arch = "aarch64")))]
-#[test]
-fn vector_guards_cover_unwinding() {
-    let count = count_wiped(|| {
-        let result = std::panic::catch_unwind(|| {
-            let _guard = Wiped([[42u8; 16]; 3]);
-            panic!("leave the kernel");
-        });
-        assert!(result.is_err());
-    });
-    assert_eq!(count, 3);
-}
-
 #[cfg(test)]
 std::thread_local! {
     static WIPED: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
@@ -192,3 +179,6 @@ pub(crate) fn count_wiped(f: impl FnOnce()) -> usize {
     f();
     WIPED.get().wrapping_sub(before)
 }
+
+#[cfg(all(test, not(target_arch = "aarch64")))]
+mod tests;

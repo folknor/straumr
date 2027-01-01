@@ -18,6 +18,7 @@ mod ecdh_tests;
 mod ecdsa;
 mod key;
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+#[path = "memcheck_tests.rs"]
 mod memcheck;
 #[cfg(straumr_bench)]
 pub use weierstrass::bench::P256Work;

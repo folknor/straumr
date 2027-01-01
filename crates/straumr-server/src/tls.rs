@@ -129,17 +129,6 @@ fn restricted(configured: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, crate::InvalidSett
     Ok(names(HttpProtocol::Http1.offer()))
 }
 
-#[cfg(not(feature = "h2"))]
-#[test]
-fn only_http11_can_be_negotiated_without_h2() {
-    assert_eq!(SPOKEN.offer(), [HttpProtocol::Http1]);
-    let both = names(HttpProtocol::Http2.offer());
-    assert_eq!(
-        restricted(&both),
-        Err(crate::InvalidSetting::UnknownProtocol)
-    );
-}
-
 /// Our own side of the handshake has chosen a protocol that it did not offer. No peer can bring that
 /// about, nor a setting.
 #[derive(Debug)]
@@ -1018,5 +1007,16 @@ mod tests {
             }
             assert_eq!(free.try_recv(), Ok(true));
         }
+    }
+
+    #[cfg(not(feature = "h2"))]
+    #[test]
+    fn only_http11_can_be_negotiated_without_h2() {
+        assert_eq!(SPOKEN.offer(), [HttpProtocol::Http1]);
+        let both = names(HttpProtocol::Http2.offer());
+        assert_eq!(
+            restricted(&both),
+            Err(crate::InvalidSetting::UnknownProtocol)
+        );
     }
 }

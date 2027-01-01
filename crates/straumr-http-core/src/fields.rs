@@ -180,22 +180,6 @@ pub fn expects_continue(name: &[u8], value: &[u8]) -> bool {
     expectations.continue_requested
 }
 
-#[test]
-fn field_roles_ignore_case() {
-    for (name, role) in [
-        ("Content-Length", Role::Length),
-        ("Transfer-Encoding", Role::Transfer),
-        ("Connection", Role::Connection),
-        ("Proxy-Connection", Role::ProxyConnection),
-        ("Upgrade", Role::Upgrade),
-        ("Host", Role::Host),
-        ("Expect", Role::Expect),
-        ("ExpectS", Role::Other),
-    ] {
-        assert_eq!(Role::of(name.as_bytes()), role);
-    }
-}
-
 impl ReservedHeader {
     pub fn classify(name: &http::HeaderName) -> Option<Self> {
         Self::for_name(name.as_str())
@@ -376,31 +360,6 @@ pub fn validate_trailer(name: &str, value: &[u8]) -> Result<(), crate::FieldRule
     validate_field(name, value)
 }
 
-#[test]
-fn policies_are_unique() {
-    for (i, (name, _)) in POLICIES.iter().enumerate() {
-        assert!(
-            !POLICIES[..i]
-                .iter()
-                .any(|(other, _)| name.eq_ignore_ascii_case(other))
-        );
-    }
-}
-
-#[test]
-fn trailer_errors_follow_field_order_then_name_before_value() {
-    let bad = ("host", b"\r".as_slice());
-    let other = ("bad name", b"".as_slice());
-    assert_eq!(
-        check_trailers(&[bad, other]),
-        Err(crate::FieldRule::ForbiddenTrailer.at(crate::FieldSection::Trailers.field(0)))
-    );
-    assert_eq!(
-        check_trailers(&[other, bad]),
-        validate_field(other.0, other.1).map_err(|e| e.at(crate::FieldSection::Trailers.field(0)))
-    );
-}
-
 /// Check an individual HTTP field before adding it to a head.
 /// Protocol-specific restrictions on reserved names belong to the caller.
 ///
@@ -543,5 +502,47 @@ mod tests {
             let name = stretches.concat();
             prop_assert_eq!(credential_bytes(&name), by_definition(&name));
         }
+    }
+
+    #[test]
+    fn field_roles_ignore_case() {
+        for (name, role) in [
+            ("Content-Length", Role::Length),
+            ("Transfer-Encoding", Role::Transfer),
+            ("Connection", Role::Connection),
+            ("Proxy-Connection", Role::ProxyConnection),
+            ("Upgrade", Role::Upgrade),
+            ("Host", Role::Host),
+            ("Expect", Role::Expect),
+            ("ExpectS", Role::Other),
+        ] {
+            assert_eq!(Role::of(name.as_bytes()), role);
+        }
+    }
+
+    #[test]
+    fn policies_are_unique() {
+        for (i, (name, _)) in POLICIES.iter().enumerate() {
+            assert!(
+                !POLICIES[..i]
+                    .iter()
+                    .any(|(other, _)| name.eq_ignore_ascii_case(other))
+            );
+        }
+    }
+
+    #[test]
+    fn trailer_errors_follow_field_order_then_name_before_value() {
+        let bad = ("host", b"\r".as_slice());
+        let other = ("bad name", b"".as_slice());
+        assert_eq!(
+            check_trailers(&[bad, other]),
+            Err(crate::FieldRule::ForbiddenTrailer.at(crate::FieldSection::Trailers.field(0)))
+        );
+        assert_eq!(
+            check_trailers(&[other, bad]),
+            validate_field(other.0, other.1)
+                .map_err(|e| e.at(crate::FieldSection::Trailers.field(0)))
+        );
     }
 }

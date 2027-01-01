@@ -283,22 +283,5 @@ impl Local {
     }
 }
 
-/// Every field is named, so that a new one does not compile until somebody has decided whether
-/// `docs/timeouts-and-errors.md` lists it. `tuning::guide::guide_server` compares the numbers there.
-#[test]
-fn every_setting_of_the_server_is_known() {
-    let Server {
-        app: _,
-        config: _,
-        admission: _,
-        listener,
-        worker_idle_timeout,
-        counts: _,
-        events: _,
-    } = Server::new(App::default());
-    assert_eq!(listener, crate::ListenerId(0));
-    assert_eq!(
-        worker_idle_timeout,
-        straumr_base::time::Timeout::After(std::time::Duration::from_secs(10))
-    );
-}
+#[cfg(test)]
+mod tests;

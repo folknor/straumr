@@ -215,4 +215,5 @@ pub(crate) use runs::{Kernel, Runs, returned};
 pub(crate) use harness::*;
 
 #[cfg(test)]
+#[path = "observed/harness_tests.rs"]
 mod harness;

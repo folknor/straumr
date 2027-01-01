@@ -208,30 +208,6 @@ fn interrupt(how: Shut, mut shutdown: impl FnMut(Shutdown) -> io::Result<()>) ->
         Shut::Read => finish(Shutdown::Read).map(|_| Shut::Read),
     }
 }
-#[test]
-fn wake_keeps_unexpected_shutdown_errors() {
-    use io::ErrorKind::{NotConnected, PermissionDenied};
-    assert_eq!(
-        interrupt(Shut::Both, |_| Err(NotConnected.into())).unwrap(),
-        Shut::Both
-    );
-    for side in [Shutdown::Both, Shutdown::Write, Shutdown::Read] {
-        let how = if side == Shutdown::Read {
-            Shut::Read
-        } else {
-            Shut::Both
-        };
-        let result = interrupt(how, |at| {
-            Err(if at == side {
-                PermissionDenied
-            } else {
-                NotConnected
-            }
-            .into())
-        });
-        assert_eq!(result.unwrap_err().kind(), PermissionDenied);
-    }
-}
 
 /// A connected socket. Clones share one descriptor.
 #[derive(Clone)]
@@ -724,5 +700,30 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
         handle.shutdown(Shutdown::Both).unwrap();
         assert_eq!(waiting.join().unwrap().unwrap(), 0);
+    }
+
+    #[test]
+    fn wake_keeps_unexpected_shutdown_errors() {
+        use io::ErrorKind::{NotConnected, PermissionDenied};
+        assert_eq!(
+            interrupt(Shut::Both, |_| Err(NotConnected.into())).unwrap(),
+            Shut::Both
+        );
+        for side in [Shutdown::Both, Shutdown::Write, Shutdown::Read] {
+            let how = if side == Shutdown::Read {
+                Shut::Read
+            } else {
+                Shut::Both
+            };
+            let result = interrupt(how, |at| {
+                Err(if at == side {
+                    PermissionDenied
+                } else {
+                    NotConnected
+                }
+                .into())
+            });
+            assert_eq!(result.unwrap_err().kind(), PermissionDenied);
+        }
     }
 }

@@ -1026,16 +1026,16 @@ mod tests {
             Err(ProtocolFault::Extension(Message::CertificateRequest, other, twice).into())
         );
     }
-}
 
-#[test]
-fn debug_omits_payloads() {
-    let hello = ClientHello {
-        legacy_version: crate::version::ProtocolVersion::TLSv1_2.into(),
-        random: crate::tls::codec::ClientRandom([219; 32]),
-        session_id: SessionId::of(alloc::vec![219;32]),
-        cipher_suites: Vec::new(),
-        extensions: Vec::new(),
-    };
-    assert!(!alloc::format!("{hello:?} {hello:#?}").contains("219"));
+    #[test]
+    fn debug_omits_payloads() {
+        let hello = ClientHello {
+            legacy_version: crate::version::ProtocolVersion::TLSv1_2.into(),
+            random: crate::tls::codec::ClientRandom([219; 32]),
+            session_id: SessionId::of(alloc::vec![219;32]),
+            cipher_suites: Vec::new(),
+            extensions: Vec::new(),
+        };
+        assert!(!alloc::format!("{hello:?} {hello:#?}").contains("219"));
+    }
 }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::exchange::HeadFailure;
 use crate::{HeadErrors, UploadLimit};
 use std::io::Read;
 use straumr_base::time::Remaining;
@@ -1281,4 +1282,23 @@ fn one_reply_can_pause_without_changing_the_next_reply() {
             assert!(served.unwrap().is_none());
         }
     }
+}
+
+#[test]
+fn only_what_the_connection_said_is_a_failure_of_the_upload() {
+    use crate::UploadLimit;
+    let cut = cut_off;
+    let own = cut(Failed::internal(io::Error::other("no space"))).unwrap_err();
+    assert_eq!(own.cause, crate::FailureCause::Internal);
+    let gone = cut(Failed::wire(io::ErrorKind::ConnectionReset.into())).unwrap_err();
+    assert_eq!(gone.cause, crate::FailureCause::Transport);
+    let late = cut(Failed::from(crate::time::Halt::Budget(Budget::Body(
+        UploadLimit::Total,
+    ))));
+    assert!(matches!(
+        late,
+        Ok(ReceiveError::Timeout(UploadLimit::Total))
+    ));
+    let other = cut(Failed::wire(io::Error::other("the stream's own")));
+    assert!(matches!(other, Ok(ReceiveError::Io(_))));
 }

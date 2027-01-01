@@ -411,7 +411,7 @@ fn acceptable_requires_policy() {
 fn vector_inventory() {
     use std::collections::BTreeSet;
 
-    let converter = include_str!("../../tools/wycheproof/convert.py");
+    let converter = include_str!("../../../tools/wycheproof/convert.py");
     let (_, list) = converter.split_once("INCLUDE = [").unwrap();
     let (list, _) = list.split_once(']').unwrap();
     let included: BTreeSet<_> = list

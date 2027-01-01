@@ -318,8 +318,9 @@ preferred groups in `tls/policy/groups.rs` so they cannot slip through as consta
   in one import, parent globs and paths over two parents. `proxy-platform-owners` keeps OS selection
   for connections and routes in `pac/engine`, `pac_source` and `system`.
 
-`tests-in-modules` catches tests between production items in HTTP, SFTP, PKI, proxy and the
-WebSocket engine and opening modules.
+`tests-in-modules` catches top-level `#[test]` and Tokio tests throughout `crates/*/src/`.
+Put them in a test module. Files named `tests.rs` or `*_tests.rs` and files under a
+`tests/` directory can hold tests at the top level.
 
 ## Base64 and the calendar
 

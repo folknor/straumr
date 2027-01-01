@@ -93,8 +93,6 @@ where
 }
 impl straumr_base::QuotesNobody for BufferedFinalRequired {}
 
-#[cfg(test)]
-use crate::exchange::HeadFailure;
 use crate::{
     BodyFraming, BodyLimit, Cancelled, ConnectionError, EventSink, InvalidSetting, Phase,
     ReceiveError, RequestHead, Response, ServerConn,
@@ -801,25 +799,6 @@ fn cut_off(failed: Failed) -> Result<ReceiveError, Failed> {
         ReadFailure::Body(error) => Ok(error),
         ReadFailure::Wire(failed) | ReadFailure::Fault(failed) => Err(failed),
     }
-}
-
-#[test]
-fn only_what_the_connection_said_is_a_failure_of_the_upload() {
-    use crate::UploadLimit;
-    let cut = cut_off;
-    let own = cut(Failed::internal(io::Error::other("no space"))).unwrap_err();
-    assert_eq!(own.cause, crate::FailureCause::Internal);
-    let gone = cut(Failed::wire(io::ErrorKind::ConnectionReset.into())).unwrap_err();
-    assert_eq!(gone.cause, crate::FailureCause::Transport);
-    let late = cut(Failed::from(crate::time::Halt::Budget(Budget::Body(
-        UploadLimit::Total,
-    ))));
-    assert!(matches!(
-        late,
-        Ok(ReceiveError::Timeout(UploadLimit::Total))
-    ));
-    let other = cut(Failed::wire(io::Error::other("the stream's own")));
-    assert!(matches!(other, Ok(ReceiveError::Io(_))));
 }
 
 #[cfg(test)]

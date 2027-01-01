@@ -199,3 +199,13 @@ fn window_credit_is_bounded_even_after_useful_work() {
         check(s, stream);
     }
 }
+
+#[test]
+fn settings_partial_feed() {
+    let cfg = Config::new();
+    let cap = crate::h2::tuning::input_capacity(cfg.get_max_frame_size());
+    let mut conn = ClientConn::new(cfg);
+    assert_eq!(conn.feed(&vec![0; cap - 1]), cap - 1);
+    assert_eq!(conn.feed(&[1, 2]), 1);
+    assert_eq!(conn.feed(&[3]), 0);
+}

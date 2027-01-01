@@ -476,22 +476,22 @@ mod tests {
             );
         }
     }
-}
 
-#[cfg(all(test, feature = "tokio", panic = "unwind"))]
-#[test]
-fn tokio_registration_needs_an_io_driver() {
-    let register = || {
-        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        socket.set_nonblocking(true).unwrap();
-        straumr_host::TokioClock::register(|| tokio::net::UdpSocket::from_std(socket))
-    };
-    use straumr_host::TokioUnavailable;
-    assert!(matches!(register(), Err(TokioUnavailable::NoRuntime(_))));
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build()
-        .unwrap();
-    let _entered = runtime.enter();
-    assert!(matches!(register(), Err(TokioUnavailable::Panicked)));
+    #[cfg(all(feature = "tokio", panic = "unwind"))]
+    #[test]
+    fn tokio_registration_needs_an_io_driver() {
+        let register = || {
+            let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            socket.set_nonblocking(true).unwrap();
+            straumr_host::TokioClock::register(|| tokio::net::UdpSocket::from_std(socket))
+        };
+        use straumr_host::TokioUnavailable;
+        assert!(matches!(register(), Err(TokioUnavailable::NoRuntime(_))));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        assert!(matches!(register(), Err(TokioUnavailable::Panicked)));
+    }
 }

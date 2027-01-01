@@ -43,28 +43,6 @@ pub fn write_failed(error: io::Error) -> io::Error {
     }
 }
 
-#[cfg(test)]
-#[test]
-fn a_write_behind_the_end_of_the_output_is_a_broken_pipe() {
-    use std::{
-        io::Write,
-        net::{Shutdown, TcpListener, TcpStream},
-    };
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let mut near = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    let _far = listener.accept().unwrap();
-    near.shutdown(Shutdown::Write).unwrap();
-    let error = write_failed(near.write(b"x").unwrap_err());
-    assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
-    // One that has the right kind, or is about anything else, stays what it is.
-    #[cfg(unix)]
-    assert_eq!(error.raw_os_error(), Some(Errno::PIPE.raw_os_error()));
-    for code in [Errno::CONNRESET, Errno::CONNABORTED] {
-        let error = write_failed(code.into());
-        assert_eq!(error.raw_os_error(), Some(code.raw_os_error()));
-    }
-}
-
 /// A call of a non-blocking socket, for whoever waits and keeps the time around it. One that a
 /// signal has cut short says nothing, so it is made again. But not even signals without end may hold
 /// the caller up, so a full turn of interruptions returns [`crate::stream::deferred`].
@@ -77,28 +55,6 @@ pub fn at_once<T>(mut attempt: impl FnMut() -> io::Result<T>) -> io::Result<T> {
         }
     }
     Err(crate::stream::deferred())
-}
-
-#[cfg(test)]
-#[test]
-fn an_attempt_that_is_always_cut_short_ends() {
-    let after = |cuts: usize| {
-        let mut calls = 0;
-        at_once(|| {
-            calls += 1;
-            if calls > cuts {
-                Ok(calls)
-            } else {
-                Err(io::ErrorKind::Interrupted.into())
-            }
-        })
-    };
-    assert_eq!(after(0).unwrap(), 1);
-    assert_eq!(after(Budget::LIMIT - 1).unwrap(), Budget::LIMIT);
-    assert!(matches!(
-        crate::stream::after_read(&after(usize::MAX).unwrap_err()),
-        crate::stream::AfterRead::Deferred
-    ));
 }
 
 /// Input to read. Winsock counts urgent data in `POLLIN`, which no ordinary read takes,
@@ -186,3 +142,6 @@ pub fn wait<S: Socket>(socket: &S, flags: PollFlags, limit: Duration) -> io::Res
 std::thread_local! {
     pub(crate) static ON_WAIT: std::cell::Cell<Option<std::sync::mpsc::Sender<()>>> = const { std::cell::Cell::new(None) };
 }
+
+#[cfg(test)]
+mod tests;

@@ -965,21 +965,21 @@ mod tests {
         drop(closed);
         eventually("the reporter", || !DESK.mail.lock().telling);
     }
-}
 
-#[test]
-fn settings_process_docs() {
-    assert_eq!(PRODUCTION.warn, std::time::Duration::from_secs(5));
-    let telemetry = include_str!("../telemetry.rs");
-    let (telemetry, _) = telemetry.split_once("    ProcessOutlivesKill {").unwrap();
-    let (_, telemetry) = telemetry.rsplit_once("Meta::new").unwrap();
-    let guide = straumr_test_support::guide::paragraph_with(
-        include_str!("../../../../docs/timeouts-and-errors.md"),
-        "`ProcessOutlivesKill`, at `Warn`",
-    );
-    for text in [telemetry, guide] {
-        assert!(text.contains("five seconds"), "{text}");
-        let reports = format!("At most {} reports", PRODUCTION.capacity);
-        assert!(text.contains(&reports), "{text}");
+    #[test]
+    fn settings_process_docs() {
+        assert_eq!(PRODUCTION.warn, std::time::Duration::from_secs(5));
+        let telemetry = include_str!("../telemetry.rs");
+        let (telemetry, _) = telemetry.split_once("    ProcessOutlivesKill {").unwrap();
+        let (_, telemetry) = telemetry.rsplit_once("Meta::new").unwrap();
+        let guide = straumr_test_support::guide::paragraph_with(
+            include_str!("../../../../docs/timeouts-and-errors.md"),
+            "`ProcessOutlivesKill`, at `Warn`",
+        );
+        for text in [telemetry, guide] {
+            assert!(text.contains("five seconds"), "{text}");
+            let reports = format!("At most {} reports", PRODUCTION.capacity);
+            assert!(text.contains(&reports), "{text}");
+        }
     }
 }

@@ -146,31 +146,6 @@ impl From<TokioUnavailable> for io::Error {
     }
 }
 
-#[cfg(all(test, panic = "unwind"))]
-#[test]
-fn tokio_clock_refuses_missing_disabled_and_stopped_timers() {
-    assert!(matches!(
-        TokioClock::try_current(),
-        Err(TokioUnavailable::NoRuntime(_))
-    ));
-    let bare = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap();
-    let refused = TokioClock::try_new(bare.handle().clone());
-    assert!(matches!(refused, Err(TokioUnavailable::Panicked)));
-    let live = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build()
-        .unwrap();
-    let handle = live.handle().clone();
-    TokioClock::try_new(handle.clone()).unwrap();
-    drop(live);
-    assert!(matches!(
-        TokioClock::try_new(handle),
-        Err(TokioUnavailable::Panicked)
-    ));
-}
-
 // Tokio finds the time and the timer driver through the thread, so both are
 // asked for with the runtime entered.
 impl Clock for TokioClock {
@@ -295,5 +270,30 @@ mod tests {
             let end = Cutoff::after(Arc::new(TokioClock::try_current().unwrap()), huge);
             assert!(poll_once(end.wait()).await.is_none());
         });
+    }
+
+    #[cfg(panic = "unwind")]
+    #[test]
+    fn tokio_clock_refuses_missing_disabled_and_stopped_timers() {
+        assert!(matches!(
+            TokioClock::try_current(),
+            Err(TokioUnavailable::NoRuntime(_))
+        ));
+        let bare = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let refused = TokioClock::try_new(bare.handle().clone());
+        assert!(matches!(refused, Err(TokioUnavailable::Panicked)));
+        let live = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let handle = live.handle().clone();
+        TokioClock::try_new(handle.clone()).unwrap();
+        drop(live);
+        assert!(matches!(
+            TokioClock::try_new(handle),
+            Err(TokioUnavailable::Panicked)
+        ));
     }
 }

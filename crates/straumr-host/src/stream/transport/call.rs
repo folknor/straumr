@@ -336,4 +336,4 @@ fn complete<A: Attempts>(
 }
 
 #[cfg(test)]
-mod traces;
+mod traces_tests;

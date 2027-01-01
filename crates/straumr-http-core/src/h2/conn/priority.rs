@@ -27,17 +27,6 @@ impl Urgency {
     }
 }
 
-#[test]
-fn urgency_indexes_are_bounded() {
-    for value in 0..=255u8 {
-        let parsed = PriorityParams::parse(format!("u={value}").as_bytes());
-        assert_eq!(
-            parsed.urgency.index(),
-            if value < 8 { usize::from(value) } else { 3 }
-        );
-    }
-}
-
 /// A request's priority (RFC 9218 section 4): urgency `0` (highest) to `7`
 /// (lowest), default `3`, and whether the response can be delivered
 /// incrementally, default no.
@@ -182,6 +171,17 @@ mod tests {
             b"i, x=:Z:",
         ] {
             assert_eq!(PriorityParams::try_parse(bad), None);
+        }
+    }
+
+    #[test]
+    fn urgency_indexes_are_bounded() {
+        for value in 0..=255u8 {
+            let parsed = PriorityParams::parse(format!("u={value}").as_bytes());
+            assert_eq!(
+                parsed.urgency.index(),
+                if value < 8 { usize::from(value) } else { 3 }
+            );
         }
     }
 }

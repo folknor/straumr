@@ -10,12 +10,6 @@ pub(super) const fn release_roots(retained_bytes: usize) -> bool {
     retained_bytes == 0
 }
 
-#[test]
-fn idle_index_retention() {
-    assert!(release_roots(0));
-    assert!(!release_roots(usize::MAX));
-}
-
 pub(super) struct Ordered<T, K> {
     streams: BTreeMap<ClientId, (K, T)>,
     positions: BTreeSet<(K, ClientId)>,
@@ -74,3 +68,6 @@ impl<T, K: Copy + Ord> Ordered<T, K> {
         Some(id)
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -10,6 +10,7 @@
 //! that choice explicitly. Private DER export prefers the seed.
 
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+#[path = "memcheck_tests.rs"]
 mod memcheck;
 mod packed;
 mod poly;
@@ -18,7 +19,7 @@ mod sign;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-mod vectors;
+mod vectors_tests;
 
 use crate::secret::SecretArray;
 use crate::{

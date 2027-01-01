@@ -270,3 +270,13 @@ fn find_signature(flight: &[u8], msg_type: u8) -> Option<(usize, usize, usize)> 
     }
     None
 }
+
+#[test]
+fn debug_omits_payloads() {
+    let request = SignatureRequest {
+        scheme: SignatureScheme::ECDSA_SECP384R1_SHA384,
+        message: alloc::vec![219;4096],
+    };
+    let text = alloc::format!("{request:?} {request:#?}");
+    assert!(text.len() < 512 && !text.contains("219"));
+}

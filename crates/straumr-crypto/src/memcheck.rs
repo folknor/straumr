@@ -85,18 +85,6 @@ pub(crate) fn released<T>(operation: impl FnOnce() -> T) -> (T, usize, [usize; 2
     (result, count, lengths)
 }
 
-#[test]
-fn releases_belong_to_one_operation() {
-    let mut byte = 1u8;
-    let (_, count, _) = released(|| {
-        reveal(&mut byte);
-        reveal(&mut byte);
-    });
-    assert_eq!(count, 2);
-    assert_eq!(released(|| ()), ((), 0, [0, 0]));
-    assert_eq!(released(|| reveal(&mut byte)).1, 1);
-}
-
 /// How many of `bytes` have a bit that depends on a secret. None do outside Valgrind.
 pub(crate) fn hidden(bytes: &[u8]) -> usize {
     hidden_at(bytes.as_ptr(), bytes.len())
@@ -272,3 +260,6 @@ mod instrument {
         );
     }
 }
+
+#[cfg(test)]
+mod tests;

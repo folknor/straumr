@@ -9,6 +9,7 @@ pub(crate) mod fixtures;
 mod key;
 mod keygen;
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+#[path = "memcheck_tests.rs"]
 mod memcheck;
 mod pkcs1v15;
 pub(crate) mod private_op;

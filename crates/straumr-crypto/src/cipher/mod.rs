@@ -7,6 +7,7 @@ mod chacha20;
 mod chacha20poly1305;
 mod gcm;
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+#[path = "memcheck_tests.rs"]
 mod memcheck;
 mod open_guard;
 mod poly1305;

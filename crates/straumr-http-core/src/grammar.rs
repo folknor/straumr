@@ -699,48 +699,6 @@ pub(crate) fn is_upgrade_protocol(element: &[u8]) -> bool {
     Protocol::parse(element).is_ok()
 }
 
-#[test]
-fn upgrade_selection_direction() {
-    for (chosen, offers, send, receive) in [
-        ("websocket", "websocket", true, true),
-        ("WebSocket", "websocket", true, true),
-        ("websocket", "websocket/13", true, true),
-        ("WS/13", "ws", false, true),
-        ("foo/2", "FOO/2", true, true),
-        ("foo/2", "foo/3", false, false),
-        ("foo/2", "foo", false, true),
-        ("ws", "websocket", false, false),
-        ("foo/2", "ws,foo/2", true, true),
-        ("h2c", "h2c", false, false),
-        ("H2C", "h2c", false, false),
-    ] {
-        for (sending, expected) in [(true, send), (false, receive)] {
-            let matched = Protocol::parse(chosen.as_bytes()).is_ok_and(|token| {
-                offers
-                    .split(',')
-                    .filter_map(|o| Protocol::parse(o.as_bytes()).ok())
-                    .any(|offer| {
-                        token.answers(
-                            offer,
-                            if sending {
-                                Selection::Send
-                            } else {
-                                Selection::Receive
-                            },
-                        )
-                    })
-            });
-            assert_eq!(matched, expected, "{chosen} against {offers}");
-        }
-    }
-    assert!(is_h2c(b"h2c/1") && is_h2c(b"H2c") && !is_h2c(b"h2"));
-    assert_eq!(
-        Protocol::parse(b"h2c/1").err(),
-        Some(ProtocolRule::Deprecated)
-    );
-    assert_eq!(Protocol::parse(b"ws/").err(), Some(ProtocolRule::Invalid));
-}
-
 #[cfg(test)]
 mod tests {
 
@@ -922,7 +880,49 @@ mod tests {
         // A trailing backslash inside quotes cannot read past the end.
         assert_eq!(all(b"\"\\"), [&b"\"\\"[..]]);
     }
+
+    #[test]
+    fn upgrade_selection_direction() {
+        for (chosen, offers, send, receive) in [
+            ("websocket", "websocket", true, true),
+            ("WebSocket", "websocket", true, true),
+            ("websocket", "websocket/13", true, true),
+            ("WS/13", "ws", false, true),
+            ("foo/2", "FOO/2", true, true),
+            ("foo/2", "foo/3", false, false),
+            ("foo/2", "foo", false, true),
+            ("ws", "websocket", false, false),
+            ("foo/2", "ws,foo/2", true, true),
+            ("h2c", "h2c", false, false),
+            ("H2C", "h2c", false, false),
+        ] {
+            for (sending, expected) in [(true, send), (false, receive)] {
+                let matched = Protocol::parse(chosen.as_bytes()).is_ok_and(|token| {
+                    offers
+                        .split(',')
+                        .filter_map(|o| Protocol::parse(o.as_bytes()).ok())
+                        .any(|offer| {
+                            token.answers(
+                                offer,
+                                if sending {
+                                    Selection::Send
+                                } else {
+                                    Selection::Receive
+                                },
+                            )
+                        })
+                });
+                assert_eq!(matched, expected, "{chosen} against {offers}");
+            }
+        }
+        assert!(is_h2c(b"h2c/1") && is_h2c(b"H2c") && !is_h2c(b"h2"));
+        assert_eq!(
+            Protocol::parse(b"h2c/1").err(),
+            Some(ProtocolRule::Deprecated)
+        );
+        assert_eq!(Protocol::parse(b"ws/").err(), Some(ProtocolRule::Invalid));
+    }
 }
 
 #[cfg(test)]
-mod corpus;
+mod corpus_tests;

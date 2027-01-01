@@ -1,4 +1,4 @@
-// ML-DSA runs its Wycheproof cases alongside ACVP in mldsa/vectors.rs.
+// ML-DSA runs its Wycheproof cases alongside ACVP in mldsa/vectors_tests.rs.
 // Both suites use the same pinned binary records and per-set runner.
 use super::common::{Fields, Outcome, check_at_every_level, check_eq};
 use std::prelude::rust_2021::*;

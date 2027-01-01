@@ -525,4 +525,4 @@ impl OpeningPhase for Server {
 }
 
 #[cfg(test)]
-mod contracts;
+mod contracts_tests;

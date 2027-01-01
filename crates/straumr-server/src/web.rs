@@ -122,26 +122,6 @@ use decode::query;
 
 pub use request::Request;
 
-/// Also without a server, on whose clock nobody waits otherwise.
-#[cfg(test)]
-#[test]
-fn a_wait_for_the_stop_ends_by_the_clock_of_the_request() {
-    const HOUR: std::time::Duration = std::time::Duration::from_secs(3600);
-    straumr_test_wait::watched(straumr_test_wait::patience(), || {
-        let clock = straumr_test_support::HandClock::new();
-        let source = crate::StopSource::new();
-        let mut info = ContextInfo {
-            stop: source.token(),
-            ..ContextInfo::default()
-        };
-        info.clocks.monotonic = Some(clock.handle());
-        let _mover = clock.run_out(straumr_test_support::Wait::One(HOUR), || true);
-        assert!(!info.wait_stop(HOUR));
-        source.stop();
-        assert!(info.wait_stop(HOUR));
-    });
-}
-
 /// Drive one blocking stream of your own, such as a TLS adapter. For listeners
 /// use [`blocking::Server`]. Synchronous handlers run on another thread here, one of
 /// [`Resources::threads`]. An async one that still waits when `connection_timeout` is
@@ -191,3 +171,6 @@ fn test_head(method: &crate::Method, fields: &str) -> crate::OwnedRequestHead {
     )
     .unwrap()
 }
+
+#[cfg(test)]
+mod tests;

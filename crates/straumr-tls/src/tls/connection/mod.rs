@@ -833,16 +833,6 @@ fn feed_engine(engine: &mut engine::Running, wire_in: &[u8]) -> Result<(), Error
     }
 }
 
-#[test]
-fn debug_omits_payloads() {
-    let request = SignatureRequest {
-        scheme: SignatureScheme::ECDSA_SECP384R1_SHA384,
-        message: alloc::vec![219;4096],
-    };
-    let text = alloc::format!("{request:?} {request:#?}");
-    assert!(text.len() < 512 && !text.contains("219"));
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Pending {
     Deliver,

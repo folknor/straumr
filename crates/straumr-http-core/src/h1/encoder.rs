@@ -24,15 +24,6 @@ impl BodyToken {
     }
 }
 
-#[test]
-fn abandoned_body_identities_do_not_wrap() {
-    let ids = Numbers::after(u64::MAX - 2);
-    let abandoned = ids.try_issue().unwrap();
-    assert_ne!(abandoned, ids.try_issue().unwrap());
-    assert_eq!(ids.try_issue(), None);
-    assert_eq!(ids.try_issue(), None);
-}
-
 /// How an outgoing body is written.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Encoder {
@@ -146,5 +137,14 @@ mod tests {
         );
         e.write(b"c", &mut out).unwrap();
         assert_eq!(e.finish_with_trailers(&[], &mut out), Ok(()));
+    }
+
+    #[test]
+    fn abandoned_body_identities_do_not_wrap() {
+        let ids = Numbers::after(u64::MAX - 2);
+        let abandoned = ids.try_issue().unwrap();
+        assert_ne!(abandoned, ids.try_issue().unwrap());
+        assert_eq!(ids.try_issue(), None);
+        assert_eq!(ids.try_issue(), None);
     }
 }

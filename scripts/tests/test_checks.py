@@ -537,7 +537,7 @@ class Checks(unittest.TestCase):
                 self.assertEqual(required.main(), status)
 
     def test_capture_protocol(self):
-        case = '<testcase classname="straumr-test-base" name="capture_skip_protocol"><system-err>{}</system-err></testcase>'
+        case = '<testcase classname="straumr-test-base" name="tests::capture_skip_protocol"><system-err>{}</system-err></testcase>'
         for output, code in [("", 1), ("capture-v1 SKIPPED:", 0), ("capture-v1 SKIPPED:\ncapture-v1 SKIPPED:", 1)]:
             xml = "<testsuite>" + case.format(output) + '<testcase classname="optional" name="other"><system-err>SKIPPED: private</system-err></testcase></testsuite>'
             with patch.dict(required.KINDS["workspace"], {("linux", "x86_64"): [required.CAPTURE]}), \
@@ -1289,6 +1289,8 @@ class Checks(unittest.TestCase):
             (["tests-in-modules"], [
                 ("}\n\n#[test]\nfn a() {}", 1), ("#[::tokio::test]\nasync fn a() {}", 1),
                 ("mod tests {\n    #[test]\n    fn a() {}\n}", 0),
+                ("#[tokio::test]\nasync fn a() {}", 1),
+                ("#[::tokio::test(start_paused = true)]\nasync fn a() {}", 1),
             ]),
             (["ws-layer-shared"], [
                 ("use crate::engine::Connection;", 1), ("fn a(e: &crate::opening::ConfigError) {}", 1), ("use crate::Limits;", 1),

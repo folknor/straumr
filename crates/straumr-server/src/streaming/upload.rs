@@ -7,10 +7,6 @@ use crate::{
     reports::{Reports, UploadFailure},
     time::Deadline,
 };
-#[cfg(test)]
-use crate::{BodyFraming, HttpRule, time::Halt};
-#[cfg(test)]
-use std::io;
 use std::{
     sync::Arc,
     task::{Context, Poll},
@@ -352,6 +348,8 @@ impl UploadState {
 mod tests {
     use super::*;
     use crate::reports::{Reading, Writing};
+    use crate::{BodyFraming, HttpRule, time::Halt};
+    use std::io;
     use std::{
         sync::{
             Arc,
@@ -689,30 +687,30 @@ mod tests {
         assert_eq!(seen.counts(), (1, 1));
         assert_eq!(driver.0.load(Ordering::Relaxed), 1);
     }
-}
 
-#[test]
-fn keeping_the_reports_and_a_worker_does_not_keep_the_upload() {
-    let upload = Arc::new(UploadState::wire(
-        crate::BodyFraming::Chunked,
-        crate::Deadline::Never,
-        &crate::clock::system(),
-    ));
-    let weak = Arc::downgrade(&upload);
-    let reports = Arc::clone(&upload.reports);
-    let (reader, writer) = crate::reports::Reading::new(Some(Arc::clone(&reports)));
-    drop(upload.fail(BodyError::Receive(crate::ReceiveError::TooLarge)));
-    let loss = crate::Cancelled::DrainExpired;
-    upload.lose(&Halt::Over(loss));
-    drop(upload);
-    assert!(weak.upgrade().is_none());
-    assert!(reports.claim_refusal());
-    assert!(matches!(
-        reports.untold(),
-        Some(BodyError::Receive(crate::ReceiveError::TooLarge))
-    ));
-    assert!(!reports.claim_refusal());
-    assert!(reports.untold().is_none());
-    drop(reader);
-    assert_eq!(crate::time::cancelled(&writer.error()), Some(loss));
+    #[test]
+    fn keeping_the_reports_and_a_worker_does_not_keep_the_upload() {
+        let upload = Arc::new(UploadState::wire(
+            crate::BodyFraming::Chunked,
+            crate::Deadline::Never,
+            &crate::clock::system(),
+        ));
+        let weak = Arc::downgrade(&upload);
+        let reports = Arc::clone(&upload.reports);
+        let (reader, writer) = crate::reports::Reading::new(Some(Arc::clone(&reports)));
+        drop(upload.fail(BodyError::Receive(crate::ReceiveError::TooLarge)));
+        let loss = crate::Cancelled::DrainExpired;
+        upload.lose(&Halt::Over(loss));
+        drop(upload);
+        assert!(weak.upgrade().is_none());
+        assert!(reports.claim_refusal());
+        assert!(matches!(
+            reports.untold(),
+            Some(BodyError::Receive(crate::ReceiveError::TooLarge))
+        ));
+        assert!(!reports.claim_refusal());
+        assert!(reports.untold().is_none());
+        drop(reader);
+        assert_eq!(crate::time::cancelled(&writer.error()), Some(loss));
+    }
 }

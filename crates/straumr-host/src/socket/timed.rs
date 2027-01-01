@@ -19,8 +19,6 @@ use rustix::event::PollFlags;
 use rustix::event::poll;
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
-#[cfg(test)]
-use std::time::Instant;
 use std::{
     fmt,
     io::{self, ErrorKind, Read, Write},
@@ -473,17 +471,6 @@ impl<S: Socket, F: FnMut(&S) -> io::Result<usize>> Attempts for OnSocket<'_, S, 
     }
 }
 
-#[cfg(test)]
-#[test]
-fn only_the_system_can_say_that_the_connection_is_lost() {
-    let lost = said::<()>(Err(ErrorKind::TimedOut.into())).unwrap_err();
-    assert_eq!(lost.kind(), ErrorKind::ConnectionAborted);
-    let refused = poll_failure(ErrorKind::WouldBlock.into());
-    assert_eq!(refused.kind(), ErrorKind::Other);
-    let cause = refused.get_ref().unwrap().downcast_ref::<io::Error>();
-    assert_eq!(cause.unwrap().kind(), ErrorKind::WouldBlock);
-}
-
 const _: () = {
     const fn shared<T: Send + Sync + 'static>() {}
     const fn check<S: Send + Sync + 'static>() {
@@ -497,6 +484,7 @@ mod tests {
     use super::*;
     use ErrorKind::WouldBlock;
     use rustix::net::sockopt::{set_socket_linger, socket_linger};
+    use std::time::Instant;
     use std::{net::TcpListener, thread};
     use straumr_test_wait::{Guard, joined, patience};
 
@@ -944,5 +932,15 @@ mod tests {
             let error = joined("blocked write", patience(), waiting).unwrap_err();
             assert_eq!(error.kind(), ErrorKind::BrokenPipe);
         }
+    }
+
+    #[test]
+    fn only_the_system_can_say_that_the_connection_is_lost() {
+        let lost = said::<()>(Err(ErrorKind::TimedOut.into())).unwrap_err();
+        assert_eq!(lost.kind(), ErrorKind::ConnectionAborted);
+        let refused = poll_failure(ErrorKind::WouldBlock.into());
+        assert_eq!(refused.kind(), ErrorKind::Other);
+        let cause = refused.get_ref().unwrap().downcast_ref::<io::Error>();
+        assert_eq!(cause.unwrap().kind(), ErrorKind::WouldBlock);
     }
 }
