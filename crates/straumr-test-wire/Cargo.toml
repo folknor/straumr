@@ -7,10 +7,10 @@ license.workspace = true
 publish = false
 
 [features]
-codings = ["dep:crc32fast", "dep:twox-hash", "dep:mbrotli"]
+codings = ["dep:twox-hash", "dep:mbrotli"]
 
 [dependencies]
-crc32fast = { workspace = true, optional = true }
+crc32fast.workspace = true
 twox-hash = { workspace = true, optional = true }
 mbrotli = { workspace = true, optional = true }
 

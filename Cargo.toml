@@ -7,6 +7,7 @@ members = [
     "devtools/fuzz",
     "devtools/fuzz-engine",
     "devtools/fuzz-ws",
+    "devtools/live",
 ]
 
 # A requirement on a crate from the registry is the version in Cargo.lock, so the

@@ -1,0 +1,93 @@
+# Foreign peers
+
+Run from the checkout root. Only an explicit `record` writes a file.
+
+```
+brokkr run straumr-live -- list
+brokkr run straumr-live -- run wire.node
+brokkr run straumr-live -- record wire.node devtools/live/testdata/node.new
+brokkr run straumr-live -- audit
+brokkr run straumr-live -- all
+```
+
+`list` prints runnable IDs. `audit` compares those IDs with the independent
+release inventory in `src/required.rs`. `all` requires a clean audit before
+starting peers. A single case can run during migration. A missing program,
+bad version, failed check or absent case must fail the run. Keep the version
+output with the release results. Use a release machine with the selected
+versions installed on its trusted PATH. Never take a command from a recording.
+
+Each protocol owns its module under `devtools/live/src/` and the recordings
+in its consuming crate's `testdata/`. Register a slice of pairs of ID and
+function in the call to `registry` in `main.rs`. Each function runs the real
+peer directly with `Command`, bounds its lifetime and output, checks its
+version and asserts the protocol result. Return `Evidence` with every peer's
+actual version and either the completed recording or `None` for live-only
+work. See `wire.rs` for Node's HTTP server on pipes. Use separate processes
+where a case owns global state. Keep the original matrix inside each ID,
+including both protocols or drivers where applicable.
+
+## Recording and review
+
+Use public test credentials throughout. The entire argument vector and
+wire traffic will be published. Keep passwords, personal paths, private
+keys and ambient user configuration out of arguments and metadata. Use
+fixed fixture IDs and public seeds. Run only against isolated test peers.
+
+1. Define `straumr_test_wire::replay::Inputs` in terms of the actual test
+   configuration. Include the case, entropy generator and seed, initial
+   clock and advance schedule, signer fixture and nonce source. Use
+   `none` explicitly where appropriate. Include other deterministic
+   choices such as the cipher in the case ID. The driver installs these
+   inputs during capture and replay. The recorder never sets global
+   randomness or time.
+2. Give `straumr_live::Recorder::new` the final peer command and version.
+   Wrap the connected stream with `tap`, or report each committed slice
+   with `sent` and `received`. For split drivers serialize those events in
+   observed order. Record EOF only when actually observed. Check peer
+   status and the application result before accepting `finish()`.
+3. Run `record ID NEW_PATH`. The destination must be new. Inspect provenance,
+   bytes and credentials before replacing the fixture manually. Review any
+   change to the client bytes against the protocol. Run the consuming test
+   and the full gate. No test has a refresh switch.
+4. In the test, pass the crate's own fixture and independently constructed
+   inputs to `Replay::open`. Drive the same code over its `Read + Write`
+   stream. A read before our turn to send has completed returns
+   `WouldBlock`. Honor partial writes. Assert the protocol outcome and
+   always require `finish()` to succeed, even for an expected refusal.
+   An unconsumed suffix, unrecorded operation or different output fails.
+   A recorded peer EOF permits subsequent local writes. A recording can
+   also stop at a protocol milestone without implying EOF.
+
+Version 1 begins with ASCII `straumr-wire` and byte 1. Integers are big-endian
+u32. A field is a length followed by that many bytes. The four input fields
+in the order above, version, argument count and argument fields (including
+the executable) use UTF-8. Each `>` (local send) or `<` (peer send) carries
+one nonempty binary field. `!` marks peer EOF. A single `.` ends the exchange.
+A CRC-32 of everything through the dot detects accidental edits. Review
+establishes provenance.
+
+## What the release inventory covers
+
+IDs retain the old test names under their crate prefix where possible.
+Keep each independent live observation when replacing a gate test. Record
+the corresponding new gate test and what it proves at migration time.
+
+| IDs | Independent observation |
+|---|---|
+| crypto | OpenSSL imports and exports ML-DSA keys and signs and verifies in both directions, exchanges ML-KEM-1024 both ways and accepts freshly generated RSA keys. Stored ML-KEM-768 answers already run offline. |
+| pki | OpenSSL's path verdict and refusal reasons for each differential case. |
+| tls | The nine suite IDs retain all key, group, mutual and retry combinations. Other IDs cover public groups in each role, hybrid and malformed shares, ML-DSA, extended negotiation, chain staples, PSK fallback with early data and retry, certificate alerts and Ed25519 refusal. |
+| server | curl Expect and callback uploads, Node streaming POST and HTTP/2 against both servers, HTTPS with Node and OpenSSL, generated identities and non-UTF8 CA paths. Stalling and private error pipes exercise child handling alone. |
+| server coding cases | External gzip and zstd readers verify output, including progress before source completion and the blocking writer. Gate readers must check decoded prefixes separately from final completeness and reject missing members and inconclusive results. |
+| proxy | Node forwarding and curl over the local routes, with the same requests by our client. |
+| http | Node streams, payloads, compression, reuse races, Tokio and byte streams, curl comparison and HTTPS negotiation. The ignored public Internet survey is separate. |
+| ws | Node WebSocket echo for both drivers. |
+| sftp | Remote extensions, transfers and windows, files with unknown length, metadata and names, listings, rename and atomicity, interruption and resume, creation permissions, local files, cancellation and deadlines. Keep protocol outcomes when the transport changes. |
+| ssh | Host trust, certificates, authentication, encrypted keys and reconnect. On Linux with OpenSSH 10.7 exercise bare-host revocation on other ports and procfs with explicit allow-procfs. Force both AES-GCM sizes against OpenSSH and Go. |
+
+For SSH, independently check the hybrid exchange and hash against foreign
+fixtures. Capture RSA host authentication, GCM and P-384 through service
+acceptance, then complete OpenSSH and Go sessions and SFTP with both
+drivers. Check rekey counters in the core. Replaying a valid GCM stream
+cannot establish those counters or current peer acceptance.
