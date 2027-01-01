@@ -8,14 +8,12 @@
 //! Every test function is in this file, not in a module, and no name of a test
 //! is part of another: the probe's lanes and the workflows name them.
 
-#[path = "support/party.rs"]
-mod party;
-
-use party::{HOST, Party, asking, client, connect, server, validity};
 #[cfg(straumr_probe)]
 use straumr_crypto::probe;
 use straumr_crypto::{hash::HashId, keys::AnyPublicKey, rsa::RsaPrivateKey};
 use straumr_pki::x509::{CertSigner, DistinguishedName};
+use straumr_test_tls::party::{HOST, Party, asking, client, connect, server};
+use straumr_test_tls::validity;
 use straumr_tls::{
     signature_registry::SignatureScheme,
     tls::{

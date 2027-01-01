@@ -129,7 +129,9 @@ fn drivers_untrusted_peer_gets_fatal_alert() {
             assert!(
                 matches!(
                     err.get_ref().and_then(|e| e.downcast_ref::<Error>()),
-                    Some(Error::AlertReceived(_))
+                    Some(Error::AlertReceived(
+                        straumr_tls::tls::AlertDescription::UnknownCa
+                    ))
                 ),
                 "{err:?}"
             );
@@ -206,14 +208,10 @@ fn drivers_refuse_plain_text() {
 }
 
 #[cfg(feature = "tokio")]
-#[path = "drivers/abandoned_checks.rs"]
 mod abandoned_checks;
-#[path = "drivers/certificates.rs"]
 mod certificates;
 #[cfg(feature = "ureq")]
-#[path = "drivers/http.rs"]
 mod http;
-#[path = "drivers/records.rs"]
 mod records;
 
 #[cfg(feature = "webpki-roots")]

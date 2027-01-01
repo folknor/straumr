@@ -36,3 +36,14 @@ Preserve the verification time in the authentication test when replacing them.
     issue ca refusal_root p256 ca intermediate
     issue ed refusal_root p256 leaf leaf
     issue ec intermediate ed leaf issued_leaf
+
+## Chain stapling
+
+The successful TLS 1.3 handshake in staples.wire came from OpenSSL 4.0.3.
+The client, test chain and OCSP inputs are in straumr-test-tls::staples.
+To capture a new specimen run this from the repository root with a new path.
+
+    brokkr run straumr-live -- record tls.openssl_staples_for_the_whole_chain staples.new
+
+Review the arguments and traffic before replacing the file. The same command
+also requires the live client to reject a revoked leaf and a revoked issuer.

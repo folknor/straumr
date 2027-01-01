@@ -362,48 +362,43 @@ impl Drop for Descriptor {
 mod tests {
     use super::*;
     use crate::tls::{KeyLog, file_keylog};
-    use alloc::{format, string::String};
+    use alloc::format;
     use std::fs;
     use straumr_test_base::{Scratch, skipped};
 
     #[test]
     fn effective_token_matches_windows_sdk() {
-        let root = std::env::var_os("ProgramFiles(x86)")
-            .or_else(|| std::env::var_os("ProgramFiles"))
-            .unwrap();
-        let include = std::path::PathBuf::from(root).join("Windows Kits/10/Include");
-        let Ok(versions) = fs::read_dir(include) else {
-            skipped("Windows SDK is unavailable");
-            return;
+        use std::os::windows::io::OwnedHandle;
+        use windows_sys::Win32::{
+            Security::{TOKEN_QUERY, TOKEN_STATISTICS, TokenStatistics},
+            System::Threading::{GetCurrentProcess, OpenProcessToken},
         };
-        let mut checked = false;
-        for version in versions {
-            let path = version.unwrap().path().join("um/processthreadsapi.h");
-            if !path.is_file() {
-                continue;
-            }
-            let header = fs::read(&path).unwrap();
-            let dense: String = String::from_utf8_lossy(&header)
-                .split_ascii_whitespace()
-                .collect();
-            let Some((_, body)) = dense.split_once("GetCurrentThreadEffectiveToken(VOID){") else {
-                continue;
-            };
-            let number = body
-                .strip_prefix("return(HANDLE)(LONG_PTR)")
-                .and_then(|x| x.split_once(';'))
-                .unwrap()
-                .0;
-            assert_eq!(
-                number.parse::<isize>().unwrap(),
-                CURRENT_THREAD_EFFECTIVE_TOKEN,
-                "{path:?}"
-            );
-            checked = true;
+
+        // Check the SDK inline's result against a separately opened process token.
+        // The next test checks the case where the thread identity takes precedence.
+        fn id(token: HANDLE) -> (i32, u32) {
+            let mut info = TOKEN_STATISTICS::default();
+            let mut used = 0;
+            // SAFETY: the handle has query access and the buffer holds one statistics record.
+            done(unsafe {
+                GetTokenInformation(
+                    token,
+                    TokenStatistics,
+                    (&raw mut info).cast(),
+                    size::<TOKEN_STATISTICS>().unwrap(),
+                    &raw mut used,
+                )
+            })
+            .unwrap();
+            (info.TokenId.HighPart, info.TokenId.LowPart)
         }
-        if !checked {
-            skipped("no installed SDK declares GetCurrentThreadEffectiveToken");
-        }
+        let mut token = ptr::null_mut();
+        // SAFETY: the current process is live and token is writable.
+        done(unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut token) })
+            .unwrap();
+        // SAFETY: the successful call returned a new owned handle.
+        let process = unsafe { OwnedHandle::from_raw_handle(token) };
+        assert_eq!(id(effective_token()), id(process.as_raw_handle()));
     }
 
     #[test]
@@ -439,17 +434,69 @@ mod tests {
         assert_eq!(kind().unwrap(), TokenPrimary);
     }
 
+    // Install a protected list so the file case fails specifically on the
+    // extra grant, even though its owner and inheritance settings are right.
+    fn grant_everyone(path: &Path, directory: bool) {
+        use windows_sys::Win32::{
+            Security::{
+                AddAccessAllowedAceEx, Authorization::SetNamedSecurityInfoW, CONTAINER_INHERIT_ACE,
+                CreateWellKnownSid, OBJECT_INHERIT_ACE, PROTECTED_DACL_SECURITY_INFORMATION,
+                WinWorldSid,
+            },
+            Storage::FileSystem::FILE_GENERIC_READ,
+        };
+        let path = verbatim(path).unwrap();
+        let user = User::effective().unwrap();
+        let mut world = [0_u32; (SECURITY_MAX_SID_SIZE as usize).div_ceil(4)];
+        let mut len = SECURITY_MAX_SID_SIZE;
+        let sid = world.as_mut_ptr().cast();
+        let mut storage = [0_u32; (2 * ACL_SIZE).div_ceil(4)];
+        let bytes = u32::try_from(size_of_val(&storage)).unwrap();
+        let acl = storage.as_mut_ptr().cast();
+        let (flags, access) = if directory {
+            (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE, FILE_ALL_ACCESS)
+        } else {
+            (0, FILE_GENERIC_READ)
+        };
+        // SAFETY: the two DWORD-aligned buffers hold a maximum SID and a list
+        // with two such grants. Both SIDs, the list and the terminated name
+        // stay live until Windows has copied the list.
+        unsafe {
+            done(CreateWellKnownSid(
+                WinWorldSid,
+                ptr::null_mut(),
+                sid,
+                &raw mut len,
+            ))
+            .unwrap();
+            done(InitializeAcl(acl, bytes, ACL_REVISION)).unwrap();
+            done(AddAccessAllowedAce(
+                acl,
+                ACL_REVISION,
+                FILE_ALL_ACCESS,
+                user.sid(),
+            ))
+            .unwrap();
+            done(AddAccessAllowedAceEx(acl, ACL_REVISION, flags, access, sid)).unwrap();
+            assert_eq!(
+                SetNamedSecurityInfoW(
+                    path.0.as_ptr(),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    acl,
+                    ptr::null()
+                ),
+                ERROR_SUCCESS
+            );
+        }
+    }
+
     /// A directory whose new files anybody may read and change.
     fn open_directory() -> Scratch {
         let scratch = Scratch::new("keylog");
-        let given = straumr_test_base::HostTool::Icacls
-            .command()
-            .arg(scratch.path())
-            // Everybody, for files and directories below it too.
-            .args(["/grant", "*S-1-1-0:(OI)(CI)F"])
-            .output()
-            .unwrap();
-        assert!(given.status.success(), "{given:?}");
+        grant_everyone(scratch.path(), true);
         scratch
     }
 
@@ -536,15 +583,12 @@ mod tests {
         // Our own, until somebody else is let in.
         let path = dir.join("keys.log");
         log(&path);
-        let given = straumr_test_base::HostTool::Icacls
-            .command()
-            .arg(&path)
-            .args(["/grant", "*S-1-1-0:R"])
-            .output()
-            .unwrap();
-        assert!(given.status.success(), "{given:?}");
+        let before = fs::read(&path).unwrap();
+        grant_everyone(&path, false);
+        assert!(!private(&path));
         assert!(file_keylog(&path, KeyLogMode::Append, 4096).is_err());
 
+        assert_eq!(fs::read(&path).unwrap(), before);
         let linked = dir.join("linked.log");
         log(&linked);
         fs::hard_link(&linked, dir.join("second-name.log")).unwrap();

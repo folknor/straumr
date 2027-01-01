@@ -183,7 +183,7 @@ already runs in the gate.
 | X25519 arithmetic | `brokkr test -p straumr-crypto rfc7748_iterated_million`. |
 | Server concurrency or streaming | `brokkr test -p straumr-server FILTER` with `scale_idle_tokio`, `scale_idle_blocking` and `scale_stream` on a host with spare descriptors and loopback capacity. |
 | Desktop proxy discovery | `brokkr test -p straumr-proxy this_machine_can_be_read` in a desktop session. |
-| Public interoperability investigation only | Choose a public test by function name from HTTP `interop.rs`, proxy `http.rs` or TLS `drivers.rs`, `survey.rs` or `system.rs`. Run `brokkr test -p CRATE FILTER` with network access and the roots or `STRAUMR_SURVEY_HOSTS` it requests. External availability varies. |
+| Public interoperability investigation only | Choose a public test by function name from HTTP `interop.rs`, proxy `http.rs` or TLS `drivers/main.rs`, `survey/main.rs` or `system.rs`. Run `brokkr test -p CRATE FILTER` with network access and the roots or `STRAUMR_SURVEY_HOSTS` it requests. External availability varies. |
 
 ## When it stops halfway
 

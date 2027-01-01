@@ -1,6 +1,4 @@
-#[path = "ureq_projects/loopback.rs"]
 mod loopback;
-#[path = "ureq_projects/proxies.rs"]
 mod proxies;
 
 use std::{
@@ -1193,7 +1191,6 @@ fn ureq_observer_panic_reaches_the_request() {
     straumr_test_wait::joined("the task", patience(), task);
 }
 
-#[path = "ureq_projects/budget.rs"]
 mod budget;
 use budget::measured_connect;
 

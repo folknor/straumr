@@ -1,5 +1,4 @@
 //! Public host checks and opt-in surveys.
-#[path = "survey/visit.rs"]
 mod visit;
 use std::fs;
 use straumr_pki::{
@@ -233,5 +232,4 @@ fn survey_of_key_exchange() {
     });
 }
 
-#[path = "survey/settings.rs"]
 mod settings;

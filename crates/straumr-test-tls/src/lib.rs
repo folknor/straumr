@@ -1,6 +1,9 @@
 //! Certificates for loopback servers and TLS integration tests.
 #![forbid(unsafe_code)]
 
+pub mod party;
+pub mod staples;
+
 use straumr_base::entropy::OsRng;
 use straumr_crypto::{
     ec::{CurveId, EcdsaPrivateKey},
@@ -98,20 +101,24 @@ pub enum KeyKind {
 
 /// The certificate, private key and matching trust for an OpenSSL interop case.
 pub fn identity(kind: KeyKind) -> (SigningKey, Certificate, String, RootCertStore) {
+    identity_with(kind, &mut OsRng)
+}
+
+/// Give a scripted peer the same key on each run.
+pub fn identity_with(
+    kind: KeyKind,
+    rng: &mut impl CryptoRng,
+) -> (SigningKey, Certificate, String, RootCertStore) {
     use straumr_crypto::mldsa::MlDsaPrivateKey;
     let key = match kind {
-        KeyKind::MlDsa(set) => {
-            SigningKey::MlDsa(MlDsaPrivateKey::try_generate(set, &mut OsRng).unwrap())
-        }
+        KeyKind::MlDsa(set) => SigningKey::MlDsa(MlDsaPrivateKey::try_generate(set, rng).unwrap()),
         KeyKind::Rsa | KeyKind::Pss(_) => SigningKey::Rsa(
             straumr_crypto::keys::PrivateKeyReadOptions::new()
                 .pem_format(straumr_crypto::keys::PrivateFormat::Pkcs1)
                 .read_pem_as::<RsaPrivateKey>(straumr_test_base::pem::RSA_2048)
                 .unwrap(),
         ),
-        KeyKind::Ec(curve) => {
-            SigningKey::Ecdsa(EcdsaPrivateKey::try_generate(curve, &mut OsRng).unwrap())
-        }
+        KeyKind::Ec(curve) => SigningKey::Ecdsa(EcdsaPrivateKey::try_generate(curve, rng).unwrap()),
     };
     let (signer, pem) = match (&key, kind) {
         (SigningKey::Rsa(k), KeyKind::Pss(hash)) => {

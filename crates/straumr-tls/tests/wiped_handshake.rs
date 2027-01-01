@@ -1,11 +1,6 @@
 #![cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 //! Run in a child because the allocator sees every thread.
 
-#[expect(dead_code, reason = "tests/probe.rs uses all of it, and this a part")]
-#[path = "support/party.rs"]
-mod party;
-
-use party::{Party, client, connect, server};
 use std::sync::{Arc, Mutex};
 use straumr_base::entropy::{EntropyError, EntropySource};
 use straumr_crypto::{
@@ -17,6 +12,7 @@ use straumr_crypto::{
     },
 };
 use straumr_test_base::freed::{Freed, search};
+use straumr_test_tls::party::{Party, client, connect, server};
 use straumr_tls::tls::{
     ClientPolicy, Connection, KeyLog, KeyLogRecord, NamedGroup, ProtocolVersion, ServerPolicy,
     SupportedCipherSuite,

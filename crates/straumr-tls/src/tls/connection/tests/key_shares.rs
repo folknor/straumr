@@ -41,6 +41,15 @@ fn forgeries(group: GroupCode, from_client: bool) -> Vec<(&'static str, KeyShare
     let hybrid = [GroupCode::X25519MLKEM768, GroupCode::SECP384R1MLKEM1024].contains(&group);
     if weierstrass {
         all.push((
+            "x outside the field",
+            R::Point,
+            Box::new(move |share| {
+                let point = classical(group, share);
+                let width = (point.len() - 1) / 2;
+                point[1..=width].fill(0xff);
+            }),
+        ));
+        all.push((
             "off the curve",
             R::Point,
             Box::new(move |share| classical(group, share)[40] ^= 1),
@@ -157,7 +166,7 @@ impl Forger {
 
 /// Has one side send a bad share, and says how the other ends it: with which error
 /// and what it sends.
-fn meet(version: ProtocolVersion, group: GroupCode, from: End, forge: Forge) -> (Error, Vec<u8>) {
+fn meet(version: ProtocolVersion, group: GroupCode, from: End, forge: Forge) -> pair::Outcome {
     let suite = match version {
         V12 => CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
         _ => CipherSuite::AES_128_GCM_SHA256,
@@ -173,15 +182,10 @@ fn meet(version: ProtocolVersion, group: GroupCode, from: End, forge: Forge) -> 
     let out = pair::run_watched(&mut client, &mut server, |from, flight| {
         forger.watch(from, flight);
     });
-    let judge = match from {
-        End::Client => End::Server,
-        End::Server => End::Client,
-    };
-    let error = out.refused_by(judge, AlertDescription::IllegalParameter);
     assert_eq!(forger.sent, 1);
     // An end that was complete stays so, also behind a failure.
     assert!(!client.is_handshake_complete() && !server.is_handshake_complete());
-    (error, out.last_words)
+    out
 }
 
 /// `illegal_parameter`: the length and the form are wrong for the group that is named
@@ -200,12 +204,37 @@ fn a_bad_share_is_an_illegal_parameter_for_every_group_version_and_role() {
                 continue;
             }
             for (what, rule, forge) in forgeries(group.to_wire(), from == End::Client) {
-                let (error, alert) = meet(version, group.to_wire(), from, forge);
+                let out = meet(version, group.to_wire(), from, forge);
+                let judge = match from {
+                    End::Client => End::Server,
+                    End::Server => End::Client,
+                };
+                let error = out.refused_by(judge, AlertDescription::IllegalParameter);
+                let alert = out.last_words;
                 let case = alloc::format!("{group:?}, {version:?}, from the {from:?}: {what}");
                 let expected = ProtocolFault::KeyShare(message, rule);
                 assert_eq!(error, expected.into(), "{case}");
                 assert!(alert.ends_with(&ILLEGAL_PARAMETER), "{case}: {alert:?}");
             }
         }
+    }
+}
+
+/// A full-length ciphertext passes the share parser. Authentication of
+/// the next flight fails, and neither end may complete the handshake.
+#[test]
+fn a_changed_hybrid_ciphertext_fails_record_authentication() {
+    for (group, offset) in [
+        (GroupCode::SECP384R1MLKEM1024, 97),
+        (GroupCode::X25519MLKEM768, 0),
+    ] {
+        let out = meet(
+            V13,
+            group,
+            End::Server,
+            Box::new(move |share| share[offset] ^= 1),
+        );
+        assert_eq!(out.first, Some(End::Client));
+        assert_eq!(out.client, Err(Error::BadRecordMac));
     }
 }

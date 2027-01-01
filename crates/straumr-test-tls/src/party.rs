@@ -1,6 +1,9 @@
 //! Somebody with a name and a key that are the same in every run, the
 //! certificates they give each other, and an in-memory handshake.
-pub use straumr_test_tls::validity;
+use crate::validity;
+use std::sync::Mutex;
+use straumr_base::entropy::{EntropyError, EntropySource, SharedEntropy};
+use straumr_crypto::rng::RngCore;
 
 use straumr_crypto::{
     ec::{CurveId, EcdsaPrivateKey},
@@ -171,3 +174,20 @@ fn flight(from: &mut Connection, to: &mut Connection) -> Result<usize, Error> {
 }
 
 use straumr_pki::issue::{Issuer, Profile};
+
+struct Draws(Mutex<straumr_test_crypto::FixtureDrbg<Sha256>>);
+
+impl EntropySource for Draws {
+    fn try_fill(&self, dest: &mut [u8]) -> Result<(), EntropyError> {
+        self.0
+            .lock()
+            .map_err(|_| EntropyError::Unavailable)?
+            .try_fill_bytes(dest)
+            .map_err(|_| EntropyError::Unavailable)
+    }
+}
+
+/// Reproducible test draws. Give each role a different nonce.
+pub fn entropy(seed: &[u8], nonce: &[u8]) -> SharedEntropy {
+    SharedEntropy::new(Draws(Mutex::new(straumr_test_crypto::drbg(seed, nonce))))
+}

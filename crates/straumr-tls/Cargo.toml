@@ -51,7 +51,11 @@ rustix = { workspace = true, features = ["event", "fs", "process"] }
 # For the file of a key log.
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_SystemServices"]}
 
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { workspace = true, features = ["Win32_System_Threading"] }
+
 [dev-dependencies]
+straumr-test-wire.workspace = true
 straumr-test-crypto.workspace = true
 straumr-test-host.workspace = true
 serde_json.workspace = true
