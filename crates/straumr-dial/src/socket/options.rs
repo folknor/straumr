@@ -14,7 +14,7 @@ pub struct DialOptions {
     /// Default: none.
     pub resolver: Option<straumr_base::Shared<dyn Resolver>>,
     /// Whose permits a lookup by the system takes.
-    /// Default: the 16 that are shared.
+    /// Defaults to the shared pool. Use [DnsPool::new] for an independent budget.
     pub dns: DnsPool,
     /// Time between the starts of two attempts at different addresses.
     /// [`straumr_base::time::Timeout::Off`] waits for one to fail before the next.

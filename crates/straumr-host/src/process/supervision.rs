@@ -44,11 +44,12 @@ use straumr_base::{Capacity, Full, Lease};
 /// Why a child cannot be entrusted to the reaper.
 #[derive(Debug)]
 pub enum ReaperRefused {
+    /// All [child reservations](Reaper::CHILD_LIMIT) are taken. There is no wait queue.
     Full(Full),
     Thread(io::Error),
 }
 
-static CHILDREN: Capacity = Capacity::new(256);
+static CHILDREN: Capacity = Capacity::new(Reaper::CHILD_LIMIT);
 type Kept = (Lease, Option<Lease>);
 
 /// What happened to ownership after the request.
@@ -174,7 +175,7 @@ struct Waiting<P> {
     mark: Instant,
     outlives: bool,
     pending_kill: bool,
-    refused: Option<io::ErrorKind>,
+    refused: Option<straumr_base::IoCode>,
     reported: Option<io::ErrorKind>,
     pauses: Backoff,
     next: Instant,
@@ -209,7 +210,7 @@ impl<P> Desk<P> {
             arrival: Signal::new(),
             mail: MailLock::new(Mail {
                 refused: None,
-                untold: straumr_diagnostics::queue::Queue::new("process", policy.capacity),
+                untold: straumr_diagnostics::queue::Queue::new("process", policy.report_capacity),
                 telling: false,
                 again: None,
             }),
@@ -552,7 +553,10 @@ mod tests {
         assert!(matches!(
             look_at_all(PRODUCTION, &mut all, || now + PRODUCTION.warn).as_slice(),
             [Event::ProcessOutlivesKill {
-                refused: Some(io::ErrorKind::PermissionDenied),
+                refused: Some(straumr_base::IoCode {
+                    kind: io::ErrorKind::PermissionDenied,
+                    raw: None
+                }),
                 ..
             }]
         ));
@@ -684,7 +688,7 @@ mod tests {
             owner: session(),
             pid: PID,
             op: ProcessStopOp::Reap,
-            kind: io::ErrorKind::PermissionDenied,
+            kind: io::ErrorKind::PermissionDenied.into(),
         };
         assert_eq!(look_at_all(PRODUCTION, &mut all, || start), [lost]);
         assert_eq!(all.len(), 1);
@@ -713,7 +717,7 @@ mod tests {
     #[test]
     fn a_full_pool_and_a_system_quota_have_different_refusals() {
         static ONE: Capacity = Capacity::new(1);
-        let held = ONE.reserve().unwrap();
+        let held = reserve_reaper(&ONE, || Ok(())).unwrap();
         let (refused, events) =
             straumr_diagnostics::gather(|| reserve_reaper(&ONE, || panic!("no thread needed")));
         assert!(matches!(
@@ -729,7 +733,7 @@ mod tests {
             reserve_reaper(&ONE, || Err(io::ErrorKind::QuotaExceeded.into())),
             Err(ReaperRefused::Thread(e)) if e.kind() == io::ErrorKind::QuotaExceeded
         ));
-        drop(ONE.reserve().unwrap());
+        drop(reserve_reaper(&ONE, || Ok(())).unwrap());
     }
 
     #[test]
@@ -812,7 +816,7 @@ mod tests {
         let (again, immediate) = straumr_diagnostics::gather(post);
         assert!(immediate.is_empty());
         let mut again = again;
-        for _ in 0..PRODUCTION.capacity {
+        for _ in 0..PRODUCTION.report_capacity {
             again = DESK.post(Vec::new(), again.unwrap(), |_| Err(refused()));
         }
         let mut run = None;
@@ -824,7 +828,7 @@ mod tests {
         let ((), told) = straumr_diagnostics::gather(run.unwrap());
         let failure = Event::ThreadStartFailed {
             role: crate::ThreadRole::Report,
-            kind: io::ErrorKind::PermissionDenied,
+            kind: io::ErrorKind::PermissionDenied.into(),
         };
         assert_eq!(told.len(), 3);
         assert_eq!(told[0], event);
@@ -834,7 +838,7 @@ mod tests {
             straumr_diagnostics::ReportsOmitted {
                 source: "process",
                 debug: 0,
-                warnings: PRODUCTION.capacity,
+                warnings: PRODUCTION.report_capacity,
                 errors: 0,
             }
         );
@@ -844,7 +848,7 @@ mod tests {
     #[cfg(feature = "observer")]
     fn what_finds_no_thread_is_told_later_and_the_first_and_last_stay() {
         static DESK: Desk<Script> = Desk::new(Policy {
-            capacity: 4,
+            report_capacity: 4,
             reporter_retry: std::time::Duration::from_secs(2),
             ..PRODUCTION
         });
@@ -883,11 +887,11 @@ mod tests {
         );
         assert_eq!(turn, None);
         // One is at it already.
-        let many = (1..=DESK.policy.capacity + 1).map(late).collect();
+        let many = (1..=DESK.policy.report_capacity + 1).map(late).collect();
         assert_eq!(DESK.post(many, again, |_| unreachable!()), None);
         let ((), told) = straumr_diagnostics::gather(run.unwrap());
-        assert_eq!(told.len(), DESK.policy.capacity + 2);
-        assert_eq!(told[1], REPORTER.refusal(&refused()));
+        assert_eq!(told.len(), DESK.policy.report_capacity + 2);
+        assert_eq!(told[1], REPORTER.refusal((&refused()).into()));
         assert_eq!(
             told[2],
             straumr_diagnostics::ReportsOmitted {
@@ -906,7 +910,7 @@ mod tests {
         ));
         assert_eq!(
             told[3..],
-            [late(0), late(1), late(DESK.policy.capacity + 1)]
+            [late(0), late(1), late(DESK.policy.report_capacity + 1)]
         );
         assert!(!DESK.mail.lock().telling);
     }
@@ -969,6 +973,7 @@ mod tests {
     #[test]
     fn settings_process_warnings() {
         assert_eq!(PRODUCTION.warn, std::time::Duration::from_secs(5));
-        assert_eq!(PRODUCTION.capacity, 256);
+        assert_eq!(PRODUCTION.report_capacity, 256);
+        assert_eq!(CHILDREN.limit(), Reaper::CHILD_LIMIT);
     }
 }

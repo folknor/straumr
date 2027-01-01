@@ -91,8 +91,21 @@ pub(crate) const SHOWN: usize = 15;
 #[cfg(any(test, feature = "process"))]
 pub(crate) mod process {
     use super::Duration;
+    use crate::process::Reaper;
     use std::num::NonZeroU32;
     use straumr_base::time::Backoff;
+
+    impl Reaper {
+        /// Fixed process-wide reservations for children. A reservation starts before spawn
+        /// and follows the child through handoff until supervision ends.
+        pub const CHILD_LIMIT: usize = 256;
+        /// Fixed capacity of the reaper event queue. The last failure to start the reporter
+        /// and the counts of omitted reports are kept separately. Neither takes a child permit.
+        pub const REPORT_CAPACITY: usize = 256;
+        /// How long after a kill request a child still awaiting reaping warrants a warning.
+        pub const WARN_AFTER: Duration = Duration::from_secs(5);
+    }
+
     /// The longest pause between two looks at a child that somebody waits for.
     pub const LIVE_POLL_MAX: Duration = Duration::from_millis(50);
     #[derive(Clone, Copy)]
@@ -103,7 +116,7 @@ pub(crate) mod process {
         pub(crate) ceiling: Duration,
         pub(crate) reporter_retry: Duration,
         pub(crate) warn: Duration,
-        pub(crate) capacity: usize,
+        pub(crate) report_capacity: usize,
     }
     impl Policy {
         /// Between the looks at one child that nobody waits for any more.
@@ -117,10 +130,10 @@ pub(crate) mod process {
         part: NonZeroU32::MIN,
         ceiling: Duration::from_secs(1),
         reporter_retry: Duration::from_secs(1),
-        warn: Duration::from_secs(5),
-        capacity: 256,
+        warn: Reaper::WARN_AFTER,
+        report_capacity: Reaper::REPORT_CAPACITY,
     };
-    const _: () = assert!(PRODUCTION.capacity > 0);
+    const _: () = assert!(Reaper::CHILD_LIMIT > 0 && PRODUCTION.report_capacity > 0);
 }
 
 #[cfg(test)]

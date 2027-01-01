@@ -211,6 +211,8 @@ impl Refusals {
 static CREW: Crew = Crew::new(CREW_THREADS, GUARANTEED_THREADS, ABANDONED_VERIFIER_THREADS);
 
 /// Process-wide worker occupancy and cumulative saturating refusal counts.
+/// The limits are fixed for both asynchronous drivers together. Signer workers wait
+/// for readiness of a descriptor. They do not run the signing device's own work.
 /// Abandoned checks are included in `taken`. A thread counts for the check or the signer wait that
 /// it works for until it is idle again or exits, including time spent waking a task.
 ///
@@ -226,6 +228,10 @@ pub struct VerifierStats {
     pub busy: usize,
     /// The threads that there may be, busy or idle.
     pub thread_limit: usize,
+    /// Maximum workers kept idle for reuse, included in `thread_limit`.
+    pub idle_limit: usize,
+    /// How long a worker waits for reuse before retiring.
+    pub idle_timeout: Duration,
     /// The threads that checks and signer waits cannot take from each other.
     pub guaranteed: usize,
     /// The most that can be `busy`, which takes that no more than `guaranteed` threads wait
@@ -257,6 +263,8 @@ impl Crew {
             abandoned: load.abandoned,
             busy: load.checks.busy,
             thread_limit: self.threads,
+            idle_limit: self.retain,
+            idle_timeout: self.patience,
             guaranteed: self.guaranteed,
             at_once_limit: self.threads - self.guaranteed,
             abandoned_limit: self.abandoned,
@@ -1061,6 +1069,9 @@ mod tests {
                 assert_eq!(crew.load().live, 6);
                 let stats = crew.stats();
                 assert_eq!(stats.busy + stats.signer_busy, stats.thread_limit);
+                assert_eq!(stats.guaranteed, 2);
+                assert_eq!(stats.signer_limit, 4);
+                assert_eq!(stats.at_once_limit, 4);
             }
         });
     }

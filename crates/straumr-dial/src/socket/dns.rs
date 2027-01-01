@@ -6,11 +6,14 @@ use std::{
     num::NonZeroUsize,
     sync::{Arc, LazyLock},
 };
-use tuning::DEFAULT_LOOKUPS;
+
 /// An OS lookup concurrency budget. Clones share permits even across clients.
-/// By default all clients and standalone socket lookups share 16 permits.
+/// By default all clients and standalone socket lookups share [Self::DEFAULT_CAPACITY]
+/// permits. [Self::new] creates an independent pool with its own queue. When all permits
+/// and [Self::WAITER_LIMIT] waiting places are taken, another lookup fails locally with
+/// [io::ErrorKind::QuotaExceeded].
 ///
-/// It is the only limit there is. Each lookup runs on a thread of its own, with either
+/// Each lookup runs on a thread of its own, with either
 /// driver, and counts until the system has answered, also if nobody waits for it any more.
 #[derive(Clone)]
 pub struct DnsPool(pub(super) Arc<Places>);
@@ -38,7 +41,8 @@ impl DnsPool {
 
 impl Default for DnsPool {
     fn default() -> Self {
-        static SHARED: LazyLock<DnsPool> = LazyLock::new(|| DnsPool(Places::new(DEFAULT_LOOKUPS)));
+        static SHARED: LazyLock<DnsPool> =
+            LazyLock::new(|| DnsPool(Places::new(DnsPool::DEFAULT_CAPACITY)));
         SHARED.clone()
     }
 }
@@ -464,6 +468,38 @@ mod tests {
         gate.wait();
         let _place = block_on(pool.0.take()).unwrap();
         assert!(!called.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_full_dns_queue_refuses_locally_until_a_waiter_leaves() {
+        use futures_lite::future::{block_on, poll_once};
+        let shared = DialOptions::default().dns;
+        assert!(shared.shares_with(&DnsPool::default()));
+        assert_eq!(shared.capacity(), DnsPool::DEFAULT_CAPACITY);
+        let pool = DnsPool::new(NonZeroUsize::MIN);
+        assert!(!pool.shares_with(&shared));
+        // Hold the sole permit throughout. Even a newly admitted waiter cannot start DNS.
+        let _held = pool.0.try_take().unwrap();
+        let dial = DialContext::new(DialOptions {
+            dns: pool,
+            ..Default::default()
+        });
+        let observer = DialWaitObserver::default();
+        let lookup = || Box::pin(dial.resolve("example.invalid", 80, &observer));
+        let mut waiting = Vec::new();
+        for _ in 0..DnsPool::WAITER_LIMIT {
+            let mut request = lookup();
+            assert!(block_on(poll_once(&mut request)).is_none());
+            waiting.push(request);
+        }
+        let Some(Err(ResolutionError::Lookup(LookupError::Local(cause)))) =
+            block_on(poll_once(lookup()))
+        else {
+            panic!("expected a local refusal");
+        };
+        assert_eq!(cause.kind(), io::ErrorKind::QuotaExceeded);
+        drop(waiting.pop().unwrap());
+        assert!(block_on(poll_once(lookup())).is_none());
     }
 
     #[test]
