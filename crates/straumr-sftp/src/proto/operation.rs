@@ -17,11 +17,11 @@ macro_rules! operations {
             receipt CloseFile (path: &RemotePath) { path: path.clone() };
 
         /// Read a nonempty chunk. EOF yields `None`.
-        fn read<'a>(handle: &'a FileHandle, offset: crate::Offset, len: crate::ReadLength) -> Call<'a, Option<Vec<u8>>, Reads>;
+        fn read<'a>(handle: &'a FileHandle, offset: crate::model::Offset, len: crate::model::ReadLength) -> Call<'a, Option<Vec<u8>>, Reads>;
             Read { handle, offset, len } => Data, "read", Standard(READ);
 
         /// Build the write operation.
-        fn write<'a>(handle: &'a FileHandle, offset: crate::Offset, data: &'a [u8]) -> Call<'a, (), Writes>;
+        fn write<'a>(handle: &'a FileHandle, offset: crate::model::Offset, data: &'a [u8]) -> Call<'a, (), Writes>;
             Write { handle, offset, data } => Status, "write", Standard(WRITE);
             receipt Write () {};
 
@@ -140,12 +140,6 @@ macro_rules! describe {
             /// The operation reported when the server refuses this request.
             pub fn operation(&self)->Op {
                 match self { $(Self::$variant{..}=>Op::$variant,)* }
-            }
-        }
-        impl crate::Mutation {
-            /// Operation that issued this receipt.
-            pub fn operation(&self) -> Op {
-                match self { $( $(Self::$receipt { .. } => Op::$variant,)? )* }
             }
         }
         impl Op {

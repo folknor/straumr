@@ -8,7 +8,7 @@ mod files;
 mod paths;
 mod uploads;
 
-use straumr_sftp::proto::StatusCode;
+use straumr_sftp::StatusCode;
 use straumr_sftp::{Change, Extension, Limit, PathFault, PipeOp, RemoteName, RemotePath};
 
 use std::io::{self, Read, Write};
@@ -16,6 +16,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use common::on_both;
 use common::*;
 use straumr_sftp::proto::kinds::{
     self as kind, CLOSE, EXTENDED, FSTAT, MKDIR, OPEN, OPENDIR, READ, READDIR, REMOVE, STAT, WRITE,
@@ -24,6 +25,22 @@ use straumr_sftp::{
     AttrPatch, DownloadCheckpoint, DownloadOptions, Error, Leftover, Length, Publication,
     SessionOptions, UploadCheckpoint, UploadOptions,
 };
+
+on_both! {
+    a_protocol_error_during_startup_is_reported_as_such,
+    a_server_that_says_nothing_hits_the_connect_timeout,
+    a_reply_to_an_unknown_request_ends_the_session,
+    a_trickle_of_bytes_is_not_progress,
+    the_deadline_holds_against_a_busy_server,
+    a_server_that_stops_reading_cannot_hold_an_upload,
+    both_sides_writing_at_once_do_not_deadlock,
+    limits_preserve_the_reason_for_fallback,
+    packet_budget_counts_the_actual_handle_and_only_request_bodies,
+    transfer_limits_without_an_extension,
+    text_in_an_error_is_made_safe_to_print,
+    nothing_is_sent_once_the_deadline_has_passed,
+    reported_handle_limit_leaves_admission_to_the_server,
+}
 
 #[test]
 fn pipe_read_error_keeps_its_subject() {
@@ -87,8 +104,7 @@ fn file(content: Vec<u8>, chunk: usize) -> impl FnMut(&Seen) -> Option<Vec<u8>> 
     }
 }
 
-#[test]
-fn a_protocol_error_during_startup_is_reported_as_such() {
+fn a_protocol_error_during_startup_is_reported_as_such(driver: Driver) {
     for (reply, text) in [
         (vec![0, 0, 0, 0], "length"),
         (vec![255, 255, 255, 255], "length"),
@@ -99,7 +115,7 @@ fn a_protocol_error_during_startup_is_reported_as_such() {
         ),
         (status(0, StatusCode::Ok), "unknown request"),
     ] {
-        let error = scripted(quick(), move |_, write| write.write_all(&reply)).unwrap_err();
+        let error = scripted(driver, quick(), move |_, write| write.write_all(&reply)).unwrap_err();
         assert!(
             matches!(&error, Error::Protocol { violation, .. } if violation.to_string().contains(text)),
             "{error}"
@@ -107,9 +123,8 @@ fn a_protocol_error_during_startup_is_reported_as_such() {
     }
 }
 
-#[test]
-fn a_server_that_says_nothing_hits_the_connect_timeout() {
-    straumr_test_support::watched(straumr_test_support::patience(), || {
+fn a_server_that_says_nothing_hits_the_connect_timeout(driver: Driver) {
+    straumr_test_support::watched(straumr_test_support::patience(), move || {
         // By hand here and below: a bound on real time would fail on a busy machine.
         let clock = HandClock::new();
         let options = on(&clock);
@@ -117,7 +132,7 @@ fn a_server_that_says_nothing_hits_the_connect_timeout() {
             straumr_test_support::Wait::One(options.connect_timeout.get()),
             || true,
         );
-        let error = silent(options).unwrap_err();
+        let error = silent(driver, options).unwrap_err();
         assert!(
             matches!(
                 error,
@@ -131,9 +146,10 @@ fn a_server_that_says_nothing_hits_the_connect_timeout() {
     });
 }
 
-#[test]
-fn a_reply_to_an_unknown_request_ends_the_session() {
-    let mut sftp = answering(quick(), &[], |r| Some(status(r.id + 1, StatusCode::Ok)));
+fn a_reply_to_an_unknown_request_ends_the_session(driver: Driver) {
+    let mut sftp = answering(driver, quick(), &[], |r| {
+        Some(status(r.id + 1, StatusCode::Ok))
+    });
     assert!(matches!(
         sftp.stat(common::remote("/a")),
         Err(Error::Protocol { .. })
@@ -145,10 +161,9 @@ fn a_reply_to_an_unknown_request_ends_the_session() {
     ));
 }
 
-#[test]
-fn a_trickle_of_bytes_is_not_progress() {
+fn a_trickle_of_bytes_is_not_progress(driver: Driver) {
     let clock = HandClock::new();
-    let mut sftp = scripted(on(&clock), move |read, write| {
+    let mut sftp = scripted(driver, on(&clock), move |read, write| {
         write.write_all(&version(&[]))?;
         let request = expect_request(read)?;
         for byte in attrs(request.id, 1, 1) {
@@ -169,11 +184,10 @@ fn a_trickle_of_bytes_is_not_progress() {
     ));
 }
 
-#[test]
-fn the_deadline_holds_against_a_busy_server() {
+fn the_deadline_holds_against_a_busy_server(driver: Driver) {
     // Every reply is prompt and carries one byte of an endless file.
     let clock = HandClock::new();
-    let mut sftp = answering(on(&clock), &[], move |r| {
+    let mut sftp = answering(driver, on(&clock), &[], move |r| {
         Some(match r.kind {
             OPEN => handle(r.id, b"h"),
             FSTAT => status(r.id, StatusCode::OpUnsupported),
@@ -200,9 +214,8 @@ fn the_deadline_holds_against_a_busy_server() {
     );
 }
 
-#[test]
-fn a_server_that_stops_reading_cannot_hold_an_upload() {
-    straumr_test_support::watched(straumr_test_support::patience(), || {
+fn a_server_that_stops_reading_cannot_hold_an_upload(driver: Driver) {
+    straumr_test_support::watched(straumr_test_support::patience(), move || {
         let clock = HandClock::new();
         let ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let release_wait = std::sync::Arc::clone(&ready);
@@ -211,7 +224,7 @@ fn a_server_that_stops_reading_cannot_hold_an_upload() {
             move || ready.load(std::sync::atomic::Ordering::Acquire),
         );
         let (release, stopped) = mpsc::channel::<()>();
-        let mut sftp = scripted(on(&clock), move |read, write| {
+        let mut sftp = scripted(driver, on(&clock), move |read, write| {
             write.write_all(&version(&[]))?;
             let open = expect_request(read)?;
             write.write_all(&handle(open.id, b"h"))?;
@@ -230,8 +243,7 @@ fn a_server_that_stops_reading_cannot_hold_an_upload() {
     });
 }
 
-#[test]
-fn both_sides_writing_at_once_do_not_deadlock() {
+fn both_sides_writing_at_once_do_not_deadlock(driver: Driver) {
     // The server sends a reply as large as it can for every write it reads,
     // without reading ahead. The pipes hold far less than one window.
     let padded = |id| {
@@ -242,7 +254,7 @@ fn both_sides_writing_at_once_do_not_deadlock() {
             .bytes(b"")
             .message(straumr_sftp::proto::kinds::STATUS)
     };
-    let mut sftp = answering(quick(), &[], move |r| {
+    let mut sftp = answering(driver, quick(), &[], move |r| {
         Some(match r.kind {
             OPEN => handle(r.id, b"h"),
             FSTAT => status(r.id, StatusCode::OpUnsupported),
@@ -252,13 +264,13 @@ fn both_sides_writing_at_once_do_not_deadlock() {
     assert_eq!(
         sftp.upload(common::remote("/a"), io::repeat(1).take(5_000_000))
             .unwrap()
+            .end
             .get(),
         5_000_000
     );
 }
 
-#[test]
-fn limits_preserve_the_reason_for_fallback() {
+fn limits_preserve_the_reason_for_fallback(driver: Driver) {
     use straumr_sftp::LimitNegotiation as Outcome;
     const V1: &[Extension] = &[Extension::LIMITS];
     for (extensions, expected) in [
@@ -271,7 +283,7 @@ fn limits_preserve_the_reason_for_fallback() {
             Outcome::OtherVersion,
         ),
     ] {
-        let sftp = answering(quick(), extensions, |_| panic!("unexpected query"));
+        let sftp = answering(driver, quick(), extensions, |_| panic!("unexpected query"));
         assert_eq!(sftp.limit_negotiation(), &expected);
     }
     for code in [
@@ -279,11 +291,11 @@ fn limits_preserve_the_reason_for_fallback() {
         StatusCode::OpUnsupported,
         StatusCode::PermissionDenied,
     ] {
-        let sftp = answering(quick(), V1, move |r| Some(status(r.id, code)));
+        let sftp = answering(driver, quick(), V1, move |r| Some(status(r.id, code)));
         assert!(matches!(sftp.limit_negotiation(), Outcome::Declined(s) if s.code == code));
         assert_eq!(sftp.limits(), Default::default());
     }
-    let sftp = answering(quick(), V1, |r| {
+    let sftp = answering(driver, quick(), V1, |r| {
         Some(
             fields()
                 .u32(r.id)
@@ -298,7 +310,7 @@ fn limits_preserve_the_reason_for_fallback() {
         sftp.limit_negotiation(),
         &Outcome::Reported(Default::default())
     );
-    let broken = scripted(quick(), |read, write| {
+    let broken = scripted(driver, quick(), |read, write| {
         send(write, &version(V1))?;
         let request = read_request(read)?.unwrap();
         send(
@@ -313,11 +325,10 @@ fn limits_preserve_the_reason_for_fallback() {
     assert!(matches!(broken, Err(Error::Protocol { .. })));
 }
 
-#[test]
-fn packet_budget_counts_the_actual_handle_and_only_request_bodies() {
+fn packet_budget_counts_the_actual_handle_and_only_request_bodies(driver: Driver) {
     for (packet, len) in [(1024_usize, 1_usize), (1024, 128), (22, 1), (21, 1)] {
         let room = packet.saturating_sub(21 + len);
-        let mut sftp = answering(quick(), &[Extension::LIMITS], move |r| {
+        let mut sftp = answering(driver, quick(), &[Extension::LIMITS], move |r| {
             if r.kind != EXTENDED {
                 assert!(r.body.len() + 5 <= packet);
             }
@@ -363,13 +374,12 @@ fn packet_budget_counts_the_actual_handle_and_only_request_bodies() {
     }
 }
 
-#[test]
-fn transfer_limits_without_an_extension() {
+fn transfer_limits_without_an_extension(driver: Driver) {
     let options = SessionOptions {
         chunk_size: straumr_sftp::ChunkSize::new(128 * 1024).unwrap(),
         ..quick()
     };
-    let sftp = answering(options, &[], |r| panic!("request {}", r.kind));
+    let sftp = answering(driver, options, &[], |r| panic!("request {}", r.kind));
     let limits = sftp.transfer_limits();
     assert_eq!(
         (limits.read_bytes.get(), limits.write_bytes.get()),
@@ -378,9 +388,8 @@ fn transfer_limits_without_an_extension() {
     assert_eq!(limits.requests.get(), 64);
 }
 
-#[test]
-fn text_in_an_error_is_made_safe_to_print() {
-    let mut sftp = answering(quick(), &[], |r| {
+fn text_in_an_error_is_made_safe_to_print(driver: Driver) {
+    let mut sftp = answering(driver, quick(), &[], |r| {
         let body = fields()
             .u32(r.id)
             .u32(3)
@@ -418,9 +427,8 @@ fn the_interrupt_is_called_when_the_session_ends() {
     });
 }
 
-#[test]
-fn nothing_is_sent_once_the_deadline_has_passed() {
-    let mut sftp = answering(quick(), &[], |r| panic!("request {}", r.kind));
+fn nothing_is_sent_once_the_deadline_has_passed(driver: Driver) {
+    let mut sftp = answering(driver, quick(), &[], |r| panic!("request {}", r.kind));
     sftp.set_deadline(Duration::ZERO);
     assert!(matches!(
         sftp.upload(common::remote("/a"), &b"x"[..]),
@@ -482,9 +490,8 @@ fn a_blocking_session_respects_the_last_byte_offered_to_the_writer() {
     }
 }
 
-#[test]
-fn reported_handle_limit_leaves_admission_to_the_server() {
-    let mut sftp = answering(quick(), &[Extension::LIMITS], |r| {
+fn reported_handle_limit_leaves_admission_to_the_server(driver: Driver) {
+    let mut sftp = answering(driver, quick(), &[Extension::LIMITS], |r| {
         Some(match r.kind {
             EXTENDED => fields()
                 .u32(r.id)

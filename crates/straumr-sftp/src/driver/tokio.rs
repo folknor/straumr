@@ -1,9 +1,12 @@
 //! The Tokio driver, behind the `tokio` feature.
 //!
-//! The runtime must have its time driver enabled, and for processes its I/O
-//! driver. Unless [`SessionOptions::clock`] says otherwise, the limits of a
-//! session run on the time of the runtime in which connecting began, paused or
-//! not. That runtime has to be running for a limit to end a wait.
+//! Unless [`SessionOptions::clock`] says otherwise, the limits of a session run on the time
+//! of the runtime in which connecting began, paused or not. That runtime must have its time
+//! driver enabled, and has to be running for a limit to end a wait.
+//!
+//! A process needs the runtime as well, with its I/O driver, and so do local files.
+//! [`Sftp::from_io`] with a clock of your own needs no runtime at all: any executor can poll
+//! the futures of such a session, as far as its reader and writer allow that.
 //!
 //! A future can be dropped at any point. The session stays usable unless it was
 //! ending already. The next one that has something to ask of the server first
@@ -19,11 +22,10 @@ mod child;
 mod stderr;
 
 use crate::locks::KnownLock;
-use crate::{PipeStage, Stream};
+use crate::process::{PipeStage, Stream};
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::process::Command;
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 
@@ -35,22 +37,29 @@ use straumr_base::time::{Alarm, Deadline};
 pub use straumr_host::TokioClock;
 use straumr_host::poll_again;
 
-use super::{Launch, Prepared, connect_expired};
-use crate::api::shared_methods;
+use super::{Launch, Program, connect_expired};
+use crate::api::{shared_debug, shared_methods};
 use crate::client::Client;
-use crate::error::{Failure, PipeFailure, PipeOp, Result, StopFailure};
+use crate::client::Error;
+use crate::client::Opening;
+use crate::client::Result;
+use crate::client::{DownloadCheckpoint, DownloadOptions, UploadCheckpoint, UploadOptions};
+use crate::local::{LocalFault, Sink, Source};
 use crate::local::{TokioFile, open_tokio_upload};
-use crate::process::ProcessFailure;
-use crate::process::ProcessLink;
-use crate::session::Managed as Session;
-use crate::ssh::{SshConfig, ValidatedSshConfig};
-use crate::transport::{Sink, Source, StepError, Transport, TransportEnd};
-use crate::{DownloadCheckpoint, DownloadOptions, SessionOptions, UploadCheckpoint, UploadOptions};
+use crate::model::OutputBytes;
+use crate::model::PipeOp;
+use crate::process::ProcessRecord;
+use crate::process::{Failure, PipeFailure, StopFailure};
+use crate::process::{ProcessLink, Wait, WaitFor};
+use crate::session::{Arrival, Link, OutputLog, OutputPosition};
+use crate::settings::SessionOptions;
+use crate::ssh::SshConfig;
+use crate::transport::{StepError, Transport, TransportEnd};
 
 struct Process {
     /// Killed when this is dropped, unless it is gone.
     child: child::Child,
-    stderr: Arc<KnownLock<ProcessFailure>>,
+    stderr: Arc<KnownLock<ProcessRecord>>,
     /// Reads standard error, unless that goes to a file of the caller.
     stderr_task: Option<::tokio::task::JoinHandle<()>>,
 }
@@ -70,12 +79,7 @@ impl Process {
     }
 
     /// Wait until `enough` is known of the process.
-    fn poll_end(
-        &mut self,
-        cx: &mut Context<'_>,
-        wait: crate::process::WaitFor,
-        late: Poll<()>,
-    ) -> Poll<crate::transport::Close> {
+    fn poll_end(&mut self, cx: &mut Context<'_>, wait: WaitFor, late: Poll<()>) -> Poll<Wait> {
         // A waker is somebody else's code. It is cloned and dropped outside
         // the lock.
         let waker = CallerWaker::new(cx.waker());
@@ -111,14 +115,16 @@ struct Pipes {
     read: Option<Pin<Box<dyn AsyncRead + Send>>>,
     write: Writer,
     process: Option<Process>,
-    messages: Option<Arc<KnownLock<ProcessFailure>>>,
+    messages: Option<Arc<KnownLock<ProcessRecord>>>,
     buf: Vec<u8>,
-    /// So many bytes at the front of `buf` came before anybody had asked for them, and the session
-    /// has yet to get them.
-    unread: usize,
-    written: crate::session::OutputPosition,
-    /// What `written` was when `poll_step` last returned.
-    reported: crate::session::OutputPosition,
+    /// So many bytes at the front of `buf` are still to be given to the session, and came when
+    /// the writer had done this. They can have waited there since before the next request was
+    /// made, and are no answer to that then.
+    unread: Option<(usize, Arrival)>,
+    /// The account of the writer, which each write goes through.
+    log: OutputLog,
+    /// What was written when `poll_step` last returned.
+    reported: OutputPosition,
     failure: Option<PipeFailure>,
     /// The last words, while the observer still hears of what is in them. The process is gone
     /// by then, so nobody could ask for them again.
@@ -127,8 +133,8 @@ struct Pipes {
 
 impl Pipes {
     /// Reads once, if nothing is left of the last read. Whatever ends the input ends it for good.
-    fn poll_fill(&mut self, cx: &mut Context<'_>) -> Poll<std::result::Result<(), TransportEnd>> {
-        if self.unread > 0 {
+    fn poll_fill(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), TransportEnd>> {
+        if self.unread.is_some() {
             return Poll::Ready(Ok(()));
         }
         let Some(read) = &mut self.read else {
@@ -137,7 +143,7 @@ impl Pipes {
         let mut buf = ReadBuf::new(&mut self.buf);
         match ready!(poll_again(read.as_mut().poll_read(cx, &mut buf), cx)) {
             Ok(()) if !buf.filled().is_empty() => {
-                self.unread = buf.filled().len();
+                self.unread = Some((buf.filled().len(), self.log.arrival()));
                 return Poll::Ready(Ok(()));
             }
             Ok(()) => {}
@@ -152,23 +158,33 @@ impl Pipes {
         Poll::Ready(Err(TransportEnd::Ended))
     }
 
-    fn deliver(&mut self, session: &mut Session) -> std::result::Result<(), TransportEnd> {
-        let bytes = &self.buf[..std::mem::take(&mut self.unread)];
-        session.receive_input(bytes).map_err(Into::into)
+    fn deliver(&mut self, session: &mut Link<'_>) -> Result<(), TransportEnd> {
+        let Some((count, arrival)) = self.unread.take() else {
+            return Ok(());
+        };
+        // No write is under way between two polls, so all of it is used.
+        session.receive(&mut &self.buf[..count], &arrival)?;
+        Ok(())
     }
 
     fn poll_input(
         &mut self,
         cx: &mut Context<'_>,
-        session: &mut Session,
-    ) -> Poll<std::result::Result<(), TransportEnd>> {
+        session: &mut Link<'_>,
+    ) -> Poll<Result<(), TransportEnd>> {
         ready!(self.poll_fill(cx))?;
         Poll::Ready(self.deliver(session))
     }
 
+    /// Nothing more is written, so what the session says of its requests is final.
+    fn stop_writing(&mut self, session: &mut Link<'_>) {
+        self.write = Writer::Stopped;
+        session.end_output(&mut self.log);
+    }
+
     /// Try one write so the caller can check its deadline between short writes.
     /// Ready when all is written and flushed, or cannot be.
-    fn poll_output(&mut self, cx: &mut Context<'_>, session: &mut Session) -> Poll<()> {
+    fn poll_output(&mut self, cx: &mut Context<'_>, session: &mut Link<'_>) -> Poll<()> {
         if let Writer::Open {
             stream: write,
             dirty,
@@ -177,14 +193,26 @@ impl Pipes {
         {
             let output = session.output();
             let chunk = &output[..output.len().min(crate::limits::IO_BUFFER)];
-            let result = ready!(poll_again(write.as_mut().poll_write(cx, chunk), cx));
-            match result
-                .map_err(crate::LocalFault::transport)
-                .and_then(|n| crate::transport::checked_write(n, chunk.len()))
+            let offered = chunk.len();
+            self.log
+                .offer(OutputBytes::new(offered))
+                .expect("each write is settled in the poll that made it");
+            let result = poll_again(write.as_mut().poll_write(cx, chunk), cx);
+            // A writer that is not ready, or fails, has taken nothing: that is what
+            // `AsyncWrite` promises. Of one that claims the impossible nothing is known any more.
+            let taken = match &result {
+                Poll::Ready(Ok(taken)) => *taken,
+                Poll::Ready(Err(_)) | Poll::Pending => 0,
+            };
+            if self.log.settle(OutputBytes::new(taken)).is_err() {
+                self.log.lose();
+            }
+            match ready!(result)
+                .map_err(LocalFault::transport)
+                .and_then(|n| crate::local::checked_write(n, offered))
             {
                 Ok(count) => {
-                    session.advance_output(crate::model::OutputBytes::new(count));
-                    self.written = self.written.after(count);
+                    session.consume(count);
                     *dirty = true;
                     if !session.output().is_empty() {
                         // Neither a ready writer nor a pending local source has
@@ -199,11 +227,11 @@ impl Pipes {
                         &mut self.failure,
                         Some({
                             let failure = PipeFailure::from_fault(PipeOp::WriteInput, error);
-                            crate::reports::Report::begin(&failure, self.session).tell();
+                            crate::process::reports::Report::begin(&failure, self.session).tell();
                             failure
                         }),
                     ));
-                    self.write = Writer::Stopped;
+                    self.stop_writing(session);
                 }
             }
         }
@@ -218,7 +246,7 @@ impl Pipes {
                     &mut self.failure,
                     Some(PipeFailure::new(self.session, PipeOp::FlushInput, error)),
                 ));
-                self.write = Writer::Stopped;
+                self.stop_writing(session);
             } else {
                 *dirty = false;
             }
@@ -228,7 +256,7 @@ impl Pipes {
 }
 
 impl Transport for Pipes {
-    fn messages(&self) -> crate::ForeignText {
+    fn messages(&self) -> crate::text::ForeignText {
         self.messages
             .as_ref()
             .map(|tail| tail.lock().messages())
@@ -246,18 +274,19 @@ impl Transport for Pipes {
     fn poll_step(
         &mut self,
         cx: &mut Context<'_>,
-        session: &mut Session,
+        session: &mut Link<'_>,
         deadline: Deadline,
-    ) -> Poll<std::result::Result<(), StepError>> {
+    ) -> Poll<Result<(), StepError>> {
         if deadline.passed(self.now()).expect("one transport clock") {
             return Poll::Ready(Err(StepError::Deadline));
         }
         #[expect(
             clippy::let_underscore_must_use,
-            reason = "the write side's progress is read from `written`, not from this poll"
+            reason = "the write side's progress is read from the log, not from this poll"
         )]
         let _ = self.poll_output(cx, session);
-        let wrote = std::mem::replace(&mut self.reported, self.written) != self.written;
+        let written = self.log.confirmed();
+        let wrote = std::mem::replace(&mut self.reported, written) != written;
         if let Poll::Ready(result) = self.poll_input(cx, session) {
             return Poll::Ready(result.map_err(StepError::End));
         }
@@ -271,14 +300,10 @@ impl Transport for Pipes {
         Poll::Ready(Err(StepError::Deadline))
     }
 
-    fn pump(
-        &mut self,
-        cx: &mut Context<'_>,
-        session: &mut Session,
-    ) -> std::result::Result<(), TransportEnd> {
+    fn pump(&mut self, cx: &mut Context<'_>, session: &mut Link<'_>) -> Result<(), TransportEnd> {
         #[expect(
             clippy::let_underscore_must_use,
-            reason = "the write side's progress is read from `written`, not from this poll"
+            reason = "the write side's progress is read from the log, not from this poll"
         )]
         let _ = self.poll_output(cx, session);
         // Ends soon: there are only so many replies to wait for, and one too
@@ -296,21 +321,21 @@ impl Transport for Pipes {
         self.timer.poll_until(cx, deadline)
     }
 
-    fn stop_output(&mut self, _: &mut Session) {
-        self.write = Writer::Stopped;
+    fn stop_output(&mut self, session: &mut Link<'_>) {
+        self.stop_writing(session);
     }
 
     fn is_broken(&self) -> bool {
         self.read.is_none() || matches!(self.write, Writer::Stopped | Writer::Finished)
     }
 
-    fn take_end(&mut self, session: &mut Session) -> Option<TransportEnd> {
+    fn take_end(&mut self, session: &mut Link<'_>) -> Option<TransportEnd> {
         self.is_over(session).then_some(TransportEnd::Ended)
     }
 
     /// Nothing reads between two calls. A server can have closed its output and go on taking
     /// changes, which nobody would confirm.
-    fn look_ahead(&mut self, session: &mut Session) -> Option<TransportEnd> {
+    fn look_ahead(&mut self, session: &mut Link<'_>) -> Option<TransportEnd> {
         if let Some(end) = self.take_end(session) {
             return Some(end);
         }
@@ -330,8 +355,8 @@ impl Transport for Pipes {
         None
     }
 
-    fn bytes_written(&self) -> crate::session::OutputPosition {
-        self.written
+    fn bytes_written(&self) -> OutputPosition {
+        self.log.confirmed()
     }
 
     fn known_failure(&mut self) -> Failure {
@@ -339,15 +364,14 @@ impl Transport for Pipes {
     }
 
     fn poll_told(&mut self, cx: &mut Context<'_>) -> Poll<()> {
-        crate::reports::poll_told(self.session, cx)
+        crate::process::reports::poll_told(self.session, cx)
     }
 
     fn poll_failure(&mut self, cx: &mut Context<'_>, deadline: Deadline) -> Poll<Failure> {
         if self.untold.is_none() {
             let late = self.poll_deadline(cx, deadline);
             if let Some(process) = &mut self.process {
-                let _outcome =
-                    ready!(process.poll_end(cx, crate::process::WaitFor::Complete, late));
+                let _outcome = ready!(process.poll_end(cx, WaitFor::Complete, late));
             }
             self.untold = Some(self.last_words());
         }
@@ -358,9 +382,9 @@ impl Transport for Pipes {
     fn poll_close(
         &mut self,
         cx: &mut Context<'_>,
-        session: &mut Session,
+        session: &mut Link<'_>,
         deadline: Deadline,
-    ) -> Poll<std::result::Result<crate::transport::Close, TransportEnd>> {
+    ) -> Poll<Result<Wait, TransportEnd>> {
         let late = self.poll_deadline(cx, deadline);
         use crate::transport::Output as Status;
         let status = match self.write {
@@ -369,7 +393,7 @@ impl Transport for Pipes {
             Writer::Open { .. } | Writer::Closing(_) => Status::Pending,
         };
         if status.check(late)?.is_break() {
-            return Poll::Ready(Ok(crate::transport::Close::Expired));
+            return Poll::Ready(Ok(Wait::Expired));
         }
         ready!(self.poll_output(cx, session));
         self.write = match std::mem::replace(&mut self.write, Writer::Stopped) {
@@ -383,17 +407,15 @@ impl Transport for Pipes {
                     &mut self.failure,
                     Some(PipeFailure::new(self.session, PipeOp::ShutdownInput, error)),
                 ));
-                self.write = Writer::Stopped;
+                self.stop_writing(session);
                 return Poll::Ready(Err(TransportEnd::Ended));
             }
             self.write = Writer::Finished;
         }
         if let Some(process) = &mut self.process {
-            return process
-                .poll_end(cx, crate::process::WaitFor::Exit, late)
-                .map(Ok);
+            return process.poll_end(cx, WaitFor::Exit, late).map(Ok);
         }
-        Poll::Ready(Ok(crate::transport::Close::Finished))
+        Poll::Ready(Ok(Wait::Done))
     }
 
     fn abort(&mut self) {
@@ -403,14 +425,14 @@ impl Transport for Pipes {
 
 impl Pipes {
     /// Whether nothing can be sent any more and nothing is unanswered.
-    fn is_over(&self, session: &Session) -> bool {
+    fn is_over(&self, session: &Link<'_>) -> bool {
         // Output that `poll_close` has closed has not failed.
         matches!(self.write, Writer::Stopped) && !session.awaits_reply()
     }
 }
 
 impl ProcessLink for Pipes {
-    fn diagnostics(&self) -> Option<&KnownLock<ProcessFailure>> {
+    fn diagnostics(&self) -> Option<&KnownLock<ProcessRecord>> {
         self.process.as_ref().map(|process| process.stderr.as_ref())
     }
     fn snapshot(&mut self) -> Failure {
@@ -445,27 +467,30 @@ impl Drop for Pipes {
 
 /// Resolution and spawning share the same bound, including work left
 /// behind after cancellation. Only spawning belongs to a numbered attempt.
-async fn launch_step<T: Send + 'static>(
+async fn launch_step<T: Send + 'static, E: Into<Error> + Send + 'static>(
     timer: &mut Alarm,
     deadline: Deadline,
-    timeout: crate::SessionTimeout,
+    timeout: crate::settings::SessionTimeout,
     session: Option<crate::session::SessionId>,
-    work: impl FnOnce() -> Result<T> + Send + 'static,
+    work: impl FnOnce() -> Result<T, E> + Send + 'static,
 ) -> Result<T> {
-    static STARTS: ::tokio::sync::Semaphore = ::tokio::sync::Semaphore::const_new(32);
+    static STARTS: ::tokio::sync::Semaphore =
+        ::tokio::sync::Semaphore::const_new(crate::limits::STARTS);
     ::tokio::runtime::Handle::try_current()
         .map_err(|e| PipeStage::Launch.error(io::Error::other(e)))?;
     let start = async move {
+        let failed = |error| PipeStage::Launch.error(error);
         let permit = STARTS
             .acquire()
             .await
-            .map_err(|e| PipeStage::Launch.error(io::Error::other(e)))?;
+            .map_err(|e| failed(io::Error::other(e)))?;
         ::tokio::task::spawn_blocking(move || {
             let _permit = permit;
             work()
         })
         .await
-        .map_err(|e| PipeStage::Launch.error(io::Error::other(e)))?
+        .map_err(|e| failed(io::Error::other(e)))?
+        .map_err(Into::into)
     };
     let mut start = std::pin::pin!(start);
     let result = std::future::poll_fn(|cx| {
@@ -506,7 +531,7 @@ impl<T: AsyncRead + Unpin> Source for Async<T> {
             Pin::new(&mut self.0).poll_read(cx, &mut buf),
             cx
         ))
-        .map_err(crate::local::at(crate::LocalOp::ReadSource))?;
+        .map_err(crate::local::at(crate::local::LocalOp::ReadSource))?;
         Poll::Ready(Ok(buf.filled().len()))
     }
 }
@@ -518,12 +543,12 @@ impl<T: AsyncWrite + Unpin> Sink for Async<T> {
         buf: &[u8],
     ) -> Poll<crate::local::LocalResult<usize>> {
         poll_again(Pin::new(&mut self.0).poll_write(cx, buf), cx)
-            .map_err(crate::local::at(crate::LocalOp::WriteSink))
+            .map_err(crate::local::at(crate::local::LocalOp::WriteSink))
     }
 
     fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<crate::local::LocalResult<()>> {
         poll_again(Pin::new(&mut self.0).poll_flush(cx), cx)
-            .map_err(crate::local::at(crate::LocalOp::FlushSink))
+            .map_err(crate::local::at(crate::local::LocalOp::FlushSink))
     }
 }
 
@@ -556,7 +581,7 @@ macro_rules! wait {
 /// Nothing is said about whether the data is on the disk.
 ///
 /// There is no time limit: a step can hang if the file system does.
-pub async fn local_file_at_rest(path: &crate::LocalPath) {
+pub async fn local_file_at_rest(path: &crate::local::LocalPath) {
     crate::local::at_rest(path).await;
 }
 
@@ -569,76 +594,43 @@ pub struct Sftp {
 }
 
 impl Sftp {
-    /// Snapshot the bounded tail of process stderr collected so far. It may
-    /// contain server-controlled text. An external stderr file yields empty text.
-    pub fn messages(&self) -> crate::ForeignText {
-        self.client.messages()
+    shared_methods! {
+        run: wait,
+        adapter: Async,
+        file: TokioFile,
+        read: [AsyncRead + Unpin],
+        write: [AsyncWrite + Unpin],
+        async: [async],
+        await: [.await],
+        from_command: {},
+        download_file: {
+            ///
+            /// If the future is dropped, or this returns because time ran out, one step can
+            /// still be going on that changes the file. Calling this again with the same path is
+            /// fine, on any session. For anything else see [`local_file_at_rest`].
+        },
     }
 
-    /// Connect with `ssh` and the default options.
-    pub async fn connect(config: &SshConfig) -> Result<Self> {
-        Self::connect_with(config, SessionOptions::default()).await
-    }
-
-    /// Connect with `ssh`.
-    pub async fn connect_with(config: &SshConfig, options: SessionOptions) -> Result<Self> {
-        let (mut timer, deadline) = begin(&options)?;
+    async fn resolve(
+        config: &SshConfig,
+        timeout: crate::settings::SessionTimeout,
+        timer: &mut Alarm,
+        deadline: Deadline,
+    ) -> Result<Launch> {
         let config = config.clone();
-        let timeout = options.connect_timeout;
-        let launch = launch_step(&mut timer, deadline, timeout, None, move || {
+        launch_step(timer, deadline, timeout, None, move || {
             Launch::resolve(&config, timeout)
         })
-        .await?;
-        Self::from_process(launch, options, timer, deadline).await
-    }
-
-    /// Connect using settings resolved by [`SshConfig::validate`].
-    pub async fn connect_validated(
-        config: &ValidatedSshConfig,
-        options: SessionOptions,
-    ) -> Result<Self> {
-        let (timer, deadline) = begin(&options)?;
-        let command = config.command(options.connect_timeout);
-        Self::from_process(Launch::Ssh(command.launch()), options, timer, deadline).await
-    }
-
-    /// Run `command` and speak SFTP over its standard input and output, as
-    /// with a local `sftp-server`.
-    ///
-    /// When the session ends or does not come about, the process is killed, but not
-    /// what it has started.
-    pub async fn from_command(command: Command, options: SessionOptions) -> Result<Self> {
-        let (timer, deadline) = begin(&options)?;
-        Self::from_process(Launch::Custom(command, None), options, timer, deadline).await
-    }
-
-    /// As [`Sftp::from_command`], with the standard error of the process going to
-    /// `stderr`, such as a log of your own, and not to this session.
-    ///
-    /// For bounded collection, use Sftp::from_command and copy the retained
-    /// tail with Failure::write_diagnostics after failure or close_with_report.
-    /// Redirection instead transfers the handle directly to the child.
-    /// The process writes to the file itself. Nothing of that is held back, cut
-    /// off or kept here, so [`Failure::message`] is empty, and nobody reports a
-    /// write that fails. What the process has started can go on writing after the
-    /// session has ended. To read the file afterwards, open it again, or keep a
-    /// handle of your own, which shares its position with that of the process.
-    ///
-    /// If `stderr` is really a pipe, somebody has to read from it: a process that
-    /// blocks on it answers no more.
-    pub async fn from_command_with_stderr(
-        command: Command,
-        stderr: std::fs::File,
-        options: SessionOptions,
-    ) -> Result<Self> {
-        let (timer, deadline) = begin(&options)?;
-        Self::from_process(
-            Launch::Custom(command, Some(stderr)),
-            options,
-            timer,
-            deadline,
-        )
         .await
+    }
+
+    fn open_upload(
+        local: &crate::local::LocalPath,
+        offset: crate::model::Offset,
+    ) -> impl FnMut(&mut Context<'_>) -> Poll<crate::local::LocalResult<::tokio::fs::File>> + Send + use<>
+    {
+        let mut opening = Box::pin(open_tokio_upload(local.clone(), offset));
+        move |cx| opening.as_mut().poll(cx)
     }
 
     async fn from_process(
@@ -647,7 +639,7 @@ impl Sftp {
         timer: Alarm,
         deadline: Deadline,
     ) -> Result<Self> {
-        let attempt = super::Attempt::new(deadline, options.connect_timeout);
+        let (attempt, log) = Opening::new(deadline, options.connect_timeout);
         let session = attempt.id();
         let mut timer = timer;
         let setup = Self::prepare_process(
@@ -666,13 +658,14 @@ impl Sftp {
             options,
             timer,
             attempt,
+            log,
         )
         .await
     }
 
     async fn prepare_process(
         launch: Launch,
-        timeout: crate::SessionTimeout,
+        timeout: crate::settings::SessionTimeout,
         timer: &mut Alarm,
         deadline: Deadline,
         session: crate::session::SessionId,
@@ -681,7 +674,7 @@ impl Sftp {
         let interested = Arc::new(());
         let caller = Arc::downgrade(&interested);
         let spawn = move || {
-            let Prepared {
+            let Program {
                 command,
                 diagnostics,
                 program_choice,
@@ -732,7 +725,7 @@ impl Sftp {
             .transpose()
             .map_err(|e| PipeStage::Register(Stream::Stderr).error(e))?;
         crate::process::check_stderr(diagnostics.collects(), stderr.is_some())?;
-        let state = ProcessFailure::new(session, diagnostics.bind(stdio.pid));
+        let state = ProcessRecord::new(session, diagnostics.bind(stdio.pid));
         let tail = Arc::new(KnownLock::new(state));
         let stderr_task = stderr.map(|stderr| {
             let state = Arc::clone(&tail);
@@ -761,7 +754,7 @@ impl Sftp {
         options: SessionOptions,
     ) -> Result<Self> {
         let (timer, deadline) = begin(&options)?;
-        let attempt = super::Attempt::new(deadline, options.connect_timeout);
+        let (attempt, log) = Opening::new(deadline, options.connect_timeout);
         Self::start(
             Box::pin(read),
             Box::pin(write),
@@ -769,6 +762,7 @@ impl Sftp {
             options,
             timer,
             attempt,
+            log,
         )
         .await
     }
@@ -779,7 +773,8 @@ impl Sftp {
         process: Option<Process>,
         options: SessionOptions,
         timer: Alarm,
-        attempt: super::Attempt,
+        attempt: Opening,
+        log: OutputLog,
     ) -> Result<Self> {
         let session = attempt.id();
         let pipes = Pipes {
@@ -793,8 +788,8 @@ impl Sftp {
             messages: process.as_ref().map(|child| Arc::clone(&child.stderr)),
             process,
             buf: vec![0; crate::limits::IO_BUFFER],
-            unread: 0,
-            written: Default::default(),
+            unread: None,
+            log,
             reported: Default::default(),
             failure: None,
             untold: None,
@@ -810,7 +805,7 @@ impl Sftp {
     /// for writing, [`Sftp::take_dropped_changes`] says how that went.
     pub fn close_file(
         &mut self,
-        file: crate::RemoteFile,
+        file: crate::client::RemoteFile,
     ) -> impl Future<Output = Result<()>> + Send + use<'_> {
         let operation = self.client.begin();
         let id = operation.client.begin_close(file);
@@ -819,82 +814,27 @@ impl Sftp {
             operation.deliver(result)
         }
     }
-
-    /// Download into a regular local file, from the start or from `checkpoint`.
-    ///
-    /// A fresh checkpoint creates or empties the file. Otherwise the file is
-    /// cut back to the checkpoint and continued; it must be the one written
-    /// before. It is not touched until the remote file is open and has passed
-    /// the checks. The data is not synced to disk.
-    ///
-    /// If the future is dropped, or this returns because time ran out, one step can still be going
-    /// on that changes the file. Calling this again with the same path is fine, on
-    /// any session. For anything else see [`local_file_at_rest`].
-    pub async fn download_file(
-        &mut self,
-        path: impl std::borrow::Borrow<crate::RemotePath>,
-        local: &crate::LocalPath,
-        options: &DownloadOptions,
-        checkpoint: &mut DownloadCheckpoint,
-    ) -> Result<crate::ByteCount> {
-        let mut sink = TokioFile::new(local, checkpoint.offset());
-        wait!(
-            self.client,
-            download(path.borrow(), &mut sink, options, checkpoint)
-        )
-        .map_err(|error| error.with_local_path(local))
-    }
-
-    /// Upload a regular local file, from the start or from `checkpoint`.
-    pub async fn upload_file(
-        &mut self,
-        local: &crate::LocalPath,
-        path: impl std::borrow::Borrow<crate::RemotePath>,
-        options: &UploadOptions,
-        checkpoint: &mut UploadCheckpoint,
-    ) -> Result<crate::ByteCount> {
-        let mut opening = std::pin::pin!(open_tokio_upload(local.clone(), checkpoint.offset()));
-        let open = |cx: &mut Context<'_>| opening.as_mut().poll(cx);
-        wait!(
-            self.client,
-            upload_file(open, Async, path.borrow(), options, checkpoint)
-        )
-        .map_err(|error| error.with_local_path(local))
-    }
-
-    shared_methods!(
-        wait,
-        Async,
-        [AsyncRead + Unpin],
-        [AsyncWrite + Unpin],
-        async
-    );
 }
 
-impl std::fmt::Debug for Sftp {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Sftp")
-            .field("session", &self.session())
-            .field("usable", &self.is_usable())
-            .finish_non_exhaustive()
-    }
-}
+shared_debug!();
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Error, RemotePath};
+    use crate::client::Error;
+    use crate::driver::opened;
+    use crate::model::RemotePath;
     use ::tokio::io::AsyncWriteExt;
+    use std::process::Command;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use straumr_test_support::HandClock;
 
     #[::tokio::test]
     async fn shutdown_observations_at_the_deadline() {
-        use crate::transport::Close;
+        use Wait;
         let clock = HandClock::new();
         let deadline = Deadline::after(clock.time(), Duration::ZERO);
-        let mut session = Session::new();
-        session.take_output();
+        let (mut session, log) = opened();
         let mut pipes = Pipes {
             session: session.id(),
             timer: Alarm::off(clock.handle()),
@@ -906,25 +846,25 @@ mod tests {
             process: None,
             messages: None,
             buf: Vec::new(),
-            unread: 0,
-            written: Default::default(),
+            unread: None,
+            log,
             reported: Default::default(),
             failure: None,
             untold: None,
         };
         let mut cx = Context::from_waker(std::task::Waker::noop());
         assert!(matches!(
-            pipes.poll_close(&mut cx, &mut session, deadline),
-            Poll::Ready(Ok(Close::Expired))
+            pipes.poll_close(&mut cx, &mut session.link(), deadline),
+            Poll::Ready(Ok(Wait::Expired))
         ));
         pipes.write = Writer::Finished;
         assert!(matches!(
-            pipes.poll_close(&mut cx, &mut session, deadline),
-            Poll::Ready(Ok(Close::Finished))
+            pipes.poll_close(&mut cx, &mut session.link(), deadline),
+            Poll::Ready(Ok(Wait::Done))
         ));
         pipes.write = Writer::Stopped;
         assert!(matches!(
-            pipes.poll_close(&mut cx, &mut session, deadline),
+            pipes.poll_close(&mut cx, &mut session.link(), deadline),
             Poll::Ready(Err(TransportEnd::Ended))
         ));
     }
@@ -943,7 +883,7 @@ mod tests {
         let launch = launch_step(&mut timer, deadline, timeout, None, move || {
             assert_ne!(polling, std::thread::current().id());
             clock.advance(budget + Duration::from_secs(1));
-            Ok(Launch::Custom(Command::new(""), None))
+            Ok::<_, Error>(Launch::Custom(Command::new(""), None))
         })
         .await;
         let result = match launch {
@@ -954,7 +894,7 @@ mod tests {
             matches!(
                 result,
                 Err(Error::TimedOut {
-                    limit: crate::Expired::Connect(_),
+                    limit: crate::client::Expired::Connect(_),
                     ..
                 })
             ),
@@ -981,7 +921,7 @@ mod tests {
             let options = SessionOptions::default();
             let (mut timer, deadline) = begin(&options).unwrap();
             let timeout = options.connect_timeout;
-            let attempt = crate::driver::Attempt::new(deadline, timeout);
+            let (attempt, log) = Opening::new(deadline, timeout);
             let session = attempt.id();
             let launch = Launch::Custom(command, None);
             let (stdout, stdin, process) =
@@ -990,7 +930,7 @@ mod tests {
                     .unwrap();
             let state = Arc::clone(&process.stderr);
             let (stdout, stdin) = (Box::pin(stdout), Box::pin(stdin));
-            let mut sftp = Sftp::start(stdout, stdin, Some(process), options, timer, attempt)
+            let mut sftp = Sftp::start(stdout, stdin, Some(process), options, timer, attempt, log)
                 .await
                 .unwrap();
 
@@ -1018,7 +958,7 @@ mod tests {
             let result = {
                 let mut asked = Box::pin(sftp.stat(path.clone()));
                 let waits = eventually_async("the session to wait for the observer", async || {
-                    crate::reports::awaited(session)
+                    crate::process::reports::awaited(session)
                 });
                 ::tokio::select! {
                     result = when_woken(asked.as_mut()) => panic!("{result:?}"),
@@ -1078,6 +1018,127 @@ mod tests {
         assert_eq!(bytes.len(), 9); // INIT only
     }
 
+    /// What was read before a request went out is no answer to it, whenever it is looked at.
+    #[::tokio::test]
+    async fn an_answer_that_came_before_its_request_confirms_nothing() {
+        use crate::proto::Violation;
+        for code in [0, 4] {
+            // All of it, and its first byte with the rest behind the request.
+            for early in [21, 1] {
+                let (reader, mut server) = ::tokio::io::duplex(64);
+                let (writer, mut requests) = ::tokio::io::duplex(64);
+                server.write_all(crate::driver::VERSION).await.unwrap();
+                let mut sftp = Sftp::from_io(reader, writer, SessionOptions::default())
+                    .await
+                    .unwrap();
+                let mut status = [0; 21];
+                (status[3], status[4], status[12]) = (17, 101, code);
+                server.write_all(&status[..early]).await.unwrap();
+                let rest = async {
+                    // INIT and the REMOVE.
+                    let mut asked = [0; 9 + 15];
+                    let came = ::tokio::io::AsyncReadExt::read_exact(&mut requests, &mut asked);
+                    if early < status.len() {
+                        came.await.unwrap();
+                        server.write_all(&status[early..]).await.unwrap();
+                    }
+                };
+                let removal = sftp.remove_file(RemotePath::new("/a").unwrap());
+                let (result, ()) = straumr_test_support::join_woken!(removal, rest);
+                let violation = match result {
+                    Err(Error::Unconfirmed { source, .. }) => match *source {
+                        Error::Protocol { violation, .. } => violation,
+                        other => panic!("{other:?}"),
+                    },
+                    Err(Error::Protocol { violation, .. }) => violation,
+                    other => panic!("{other:?}"),
+                };
+                assert!(
+                    matches!(violation, Violation::EarlyReply(crate::proto::Op::Remove)),
+                    "{violation}"
+                );
+            }
+        }
+    }
+
+    /// With a clock of its own, and streams that want no runtime either.
+    #[test]
+    fn a_session_over_streams_needs_no_runtime() {
+        use ::tokio::io::AsyncReadExt;
+
+        /// An executor that only asks again.
+        fn by_hand<T>(future: impl Future<Output = T>) -> T {
+            assert!(::tokio::runtime::Handle::try_current().is_err());
+            let mut future = std::pin::pin!(future);
+            let mut cx = Context::from_waker(std::task::Waker::noop());
+            for _ in 0..10_000 {
+                if let Poll::Ready(value) = future.as_mut().poll(&mut cx) {
+                    return value;
+                }
+            }
+            panic!("it does not end");
+        }
+
+        let clock = HandClock::new();
+        let connect = || {
+            let (reader, mut server) = ::tokio::io::duplex(64);
+            let (writer, requests) = ::tokio::io::duplex(64);
+            let options = SessionOptions {
+                clock: Some(clock.handle()),
+                ..SessionOptions::default()
+            };
+            let sftp = by_hand(async {
+                server.write_all(crate::driver::VERSION).await.unwrap();
+                Sftp::from_io(reader, writer, options).await.unwrap()
+            });
+            (sftp, server, requests)
+        };
+        let path = |name| RemotePath::new(name).unwrap();
+        let dropped = |sftp: &mut Sftp, name| {
+            let removal = std::pin::pin!(sftp.remove_file(path(name)));
+            let mut cx = Context::from_waker(std::task::Waker::noop());
+            assert!(removal.poll(&mut cx).is_pending());
+        };
+
+        let (mut sftp, mut server, mut requests) = connect();
+        dropped(&mut sftp, "/a");
+        let serve = async {
+            requests.read_exact(&mut [0; 9]).await.unwrap();
+            for id in [0, 1] {
+                requests.read_exact(&mut [0; 15]).await.unwrap();
+                let mut done = [0; 21];
+                (done[3], done[4], done[8]) = (17, 101, id);
+                server.write_all(&done).await.unwrap();
+            }
+        };
+        let (second, ()) = by_hand(async {
+            straumr_test_support::join_woken!(sftp.remove_file(path("/b")), serve)
+        });
+        second.unwrap();
+        let changes = sftp.take_dropped_changes().changes;
+        assert!(
+            matches!(&changes[..], [change] if change.outcome() == &crate::client::Outcome::Done)
+        );
+        // A transfer that the server does not answer ends with its time.
+        sftp.set_deadline(Duration::from_secs(1));
+        let (source, _held) = ::tokio::io::duplex(1);
+        {
+            let mut upload = std::pin::pin!(sftp.upload(path("/c"), source));
+            let mut cx = Context::from_waker(std::task::Waker::noop());
+            assert!(upload.as_mut().poll(&mut cx).is_pending());
+            clock.advance(Duration::from_secs(1));
+            let result = by_hand(upload);
+            // The open of it would create the file.
+            let Err(Error::Unconfirmed { source, .. }) = result else {
+                panic!("{result:?}");
+            };
+            assert!(matches!(*source, Error::TimedOut { .. }), "{source:?}");
+        }
+
+        let (sftp, _server, _requests) = connect();
+        by_hand(sftp.close()).unwrap();
+    }
+
     /// The reply counts, and the end behind it is seen before the next change goes out.
     #[::tokio::test]
     async fn an_eof_behind_the_reply_to_a_dropped_call_prevents_the_next_change() {
@@ -1099,7 +1160,9 @@ mod tests {
         let result = sftp.remove_file(RemotePath::new("/b").unwrap()).await;
         assert!(matches!(result, Err(Error::Closed(_))), "{result:?}");
         let dropped = sftp.take_dropped_changes().changes;
-        assert!(matches!(&dropped[..], [change] if change.outcome() == &crate::Outcome::Done));
+        assert!(
+            matches!(&dropped[..], [change] if change.outcome() == &crate::client::Outcome::Done)
+        );
         drop(sftp);
         let mut bytes = Vec::new();
         ::tokio::io::AsyncReadExt::read_to_end(&mut requests, &mut bytes)
@@ -1157,7 +1220,7 @@ mod tests {
         assert!(matches!(
             result,
             Err(Error::TimedOut {
-                limit: crate::Expired::Deadline,
+                limit: crate::client::Expired::Deadline,
                 ..
             })
         ));

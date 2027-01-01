@@ -2,8 +2,8 @@
 
 use std::{fmt, sync::Arc};
 
+use super::PathFault;
 use crate::text::{Line, WholeLine};
-use crate::{Error, ForeignText, Result};
 
 /// A nonempty remote path without NULs. No text conversion or normalization
 /// takes place. Display escapes controls and replaces invalid UTF-8.
@@ -35,18 +35,18 @@ impl RemotePath {
     }
 
     /// Validate a path before starting an operation.
-    pub fn new(bytes: impl AsRef<[u8]>) -> Result<Self> {
+    pub fn new(bytes: impl AsRef<[u8]>) -> Result<Self, PathFault> {
         let bytes = bytes.as_ref();
         if bytes.is_empty() {
-            return Err(Error::InvalidPath(crate::PathFault::Empty));
+            return Err(PathFault::Empty);
         }
         if bytes.contains(&0) {
-            return Err(Error::InvalidPath(crate::PathFault::Nul));
+            return Err(PathFault::Nul);
         }
         Ok(Self::from_valid(bytes.into(), Origin::Local))
     }
 
-    pub(crate) fn from_server(bytes: impl AsRef<[u8]>) -> Result<Self> {
+    pub(crate) fn from_server(bytes: impl AsRef<[u8]>) -> Result<Self, PathFault> {
         let mut path = Self::new(bytes)?;
         path.origin = Origin::Peer;
         Ok(path)
@@ -108,23 +108,15 @@ impl RemotePath {
         bytes.extend_from_slice(name.as_bytes());
         Self::from_valid(bytes.into(), self.origin)
     }
+}
 
-    pub(crate) fn temporary(&self, entropy: impl FnOnce(&mut [u8]) -> Result<()>) -> Result<Self> {
-        let file = self
-            .file_name()
-            .ok_or(Error::InvalidPath(crate::PathFault::MissingFileName))?;
-        let mut random = [0; 16];
-        entropy(&mut random)?;
-        let width = random.len() * 2;
-        let tag = format!(".straumr-{:0width$x}.part", u128::from_be_bytes(random));
-        // Entropy that a caller supplies can hit the name itself, and that file
-        // is not to be touched before it is replaced.
-        if tag.as_bytes() == file {
-            return Err(Error::TemporaryNameCollision);
-        }
+impl RemotePath {
+    /// The same directory with another last name, for one that has a file name.
+    pub(crate) fn sibling(&self, name: &[u8]) -> Option<Self> {
+        let file = self.file_name()?;
         let mut bytes = self.as_bytes()[..self.end - file.len()].to_vec();
-        bytes.extend_from_slice(tag.as_bytes());
-        Ok(Self::from_valid(bytes.into(), self.origin))
+        bytes.extend_from_slice(name);
+        Some(Self::from_valid(bytes.into(), self.origin))
     }
 }
 
@@ -141,23 +133,6 @@ impl fmt::Display for RemotePath {
 impl fmt::Debug for RemotePath {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Debug::fmt(&Line(self.as_bytes()), f)
-    }
-}
-
-#[test]
-fn returned_path_keeps_bytes_and_bounds_display() {
-    let mut bytes = "dir/\u{202e}".as_bytes().to_vec();
-    bytes.extend(vec![b'x'; 16384]);
-    bytes.extend([255, b'/', b'a']);
-    let path = RemotePath::from_server(&bytes).unwrap();
-    assert_eq!(path.as_bytes(), bytes);
-    assert_eq!(path, RemotePath::new(&bytes).unwrap());
-    for text in [
-        path.to_string(),
-        format!("{path:#?}"),
-        path.parent().unwrap().to_string(),
-    ] {
-        assert!(text.contains("bytes omitted") && !text.contains('\u{202e}'));
     }
 }
 
@@ -180,7 +155,7 @@ impl SymlinkTarget {
     }
 
     /// Validate without resolving the target.
-    pub fn new(bytes: impl AsRef<[u8]>) -> Result<Self> {
+    pub fn new(bytes: impl AsRef<[u8]>) -> Result<Self, PathFault> {
         RemotePath::new(bytes).map(Self)
     }
 
@@ -205,29 +180,25 @@ impl fmt::Display for SymlinkTarget {
 pub struct RemoteName(Vec<u8>);
 
 impl RemoteName {
-    /// Build a name for [`RemotePath::join`]. Returns [`Error::InvalidPath`]
-    /// for an empty name, `.`, `..`, or a name containing slash or NUL.
+    /// Build a name for [`RemotePath::join`]. Refuses an empty name, `.`, `..`, or a name containing slash or NUL.
     /// Backslash and colon are ordinary remote bytes. Use [`Self::as_local`]
     /// before using the name locally.
-    pub fn new(name: impl AsRef<[u8]>) -> Result<Self> {
+    pub fn new(name: impl AsRef<[u8]>) -> Result<Self, PathFault> {
         let name = name.as_ref();
-        Self::validate(name).map_err(Error::InvalidPath)?;
+        Self::validate(name)?;
         Ok(Self(name.to_vec()))
     }
 
-    pub(crate) fn from_server(path: &RemotePath, name: Vec<u8>) -> Result<Self> {
-        if let Err(reason) = Self::validate(&name) {
-            return Err(Error::UnsafeName(
-                path.clone(),
-                ForeignText::new(name),
-                reason,
-            ));
+    /// As [`RemoteName::new`], for a name that came from the server. It comes back if it is
+    /// refused.
+    pub(crate) fn from_server(name: Vec<u8>) -> Result<Self, (PathFault, Vec<u8>)> {
+        match Self::validate(&name) {
+            Ok(()) => Ok(Self(name)),
+            Err(fault) => Err((fault, name)),
         }
-        Ok(Self(name))
     }
 
-    fn validate(name: &[u8]) -> std::result::Result<(), crate::PathFault> {
-        use crate::PathFault;
+    fn validate(name: &[u8]) -> Result<(), PathFault> {
         if name.is_empty() {
             return Err(PathFault::Empty);
         }
@@ -307,15 +278,24 @@ impl fmt::Debug for RemoteName {
     }
 }
 
-#[test]
-fn different_wire_names_can_alias_in_a_case_folding_directory() {
-    let target = RemotePath::new(format!("/.STRAUMR-{}.PART", "0".repeat(32))).unwrap();
-    let temporary = target
-        .temporary(|bytes| {
-            bytes.fill(0);
-            Ok(())
-        })
-        .unwrap();
-    assert_ne!(target, temporary);
-    assert!(target.as_bytes().eq_ignore_ascii_case(temporary.as_bytes()));
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn returned_path_keeps_bytes_and_bounds_display() {
+        let mut bytes = "dir/\u{202e}".as_bytes().to_vec();
+        bytes.extend(vec![b'x'; 16384]);
+        bytes.extend([255, b'/', b'a']);
+        let path = RemotePath::from_server(&bytes).unwrap();
+        assert_eq!(path.as_bytes(), bytes);
+        assert_eq!(path, RemotePath::new(&bytes).unwrap());
+        for text in [
+            path.to_string(),
+            format!("{path:#?}"),
+            path.parent().unwrap().to_string(),
+        ] {
+            assert!(text.contains("bytes omitted") && !text.contains('\u{202e}'));
+        }
+    }
 }

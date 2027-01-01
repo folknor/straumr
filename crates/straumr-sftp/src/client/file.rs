@@ -96,7 +96,7 @@ impl<T: Transport> Client<T> {
     }
 
     fn check_file(&self, file: &RemoteFile) -> Result<()> {
-        file.handle.check(self.id())
+        file.handle.check(self.id()).map_err(Error::of_session)
     }
 
     pub(crate) async fn file_attrs(&mut self, file: &RemoteFile) -> Res<Attrs> {
@@ -128,13 +128,13 @@ impl<T: Transport> Client<T> {
     /// Take over the close of a file, before there is a future that could be
     /// dropped. The next operation makes up for one that is. This begins the
     /// public call.
-    pub(crate) fn begin_close(&mut self, mut file: RemoteFile) -> Result<crate::ChangeId> {
+    pub(crate) fn begin_close(&mut self, mut file: RemoteFile) -> Result<crate::model::ChangeId> {
         self.check_file(&file)?;
         file.permit = None;
         Ok(self.changes.queue_close(&file, self.is_usable()))
     }
 
-    pub(crate) async fn finish_close(&mut self, id: Result<crate::ChangeId>) -> Res<()> {
+    pub(crate) async fn finish_close(&mut self, id: Result<crate::model::ChangeId>) -> Res<()> {
         self.settle_before(id.as_ref().ok().copied()).await?;
         self.check_deadline().await?;
         let id = id?;
@@ -147,7 +147,7 @@ impl<T: Transport> Client<T> {
     pub(crate) async fn read_at(
         &mut self,
         file: &RemoteFile,
-        offset: crate::Offset,
+        offset: crate::model::Offset,
         buf: &mut [u8],
     ) -> Res<crate::model::Delivered> {
         self.settle().await?;
@@ -163,13 +163,13 @@ impl<T: Transport> Client<T> {
                     .min(self.transfer.read_bytes.get());
                 let range = ReadRange::new(
                     next,
-                    crate::ReadLength::new(wanted),
-                    crate::ByteCount::new(u64::MAX),
+                    crate::model::ReadLength::new(wanted),
+                    crate::model::ByteCount::new(u64::MAX),
                 );
                 let request = calls::read(&file.handle, next, range.length());
                 match self.call(request).await? {
                     (_, Ok(Some(data))) => {
-                        next = next.advance(crate::ByteCount::new(data.len() as u64))?;
+                        next = advanced(next, data.len())?;
                         buf[filled..filled + data.len()].copy_from_slice(&data);
                         filled += data.len();
                         self.connection.session.recycle(data);
@@ -194,7 +194,7 @@ impl<T: Transport> Client<T> {
     pub(crate) async fn write_at(
         &mut self,
         file: &RemoteFile,
-        offset: crate::Offset,
+        offset: crate::model::Offset,
         data: &[u8],
     ) -> Res<()> {
         self.settle().await?;
@@ -202,18 +202,21 @@ impl<T: Transport> Client<T> {
         // Append leaves placement entirely to the server. Use a representable
         // range for chunk arithmetic even if the caller passed u64::MAX.
         let offset = if file.options.appends() {
-            crate::Offset::default()
+            crate::model::Offset::default()
         } else {
             offset
         };
-        offset.advance(crate::ByteCount::new(data.len() as u64))?;
+        advanced(offset, data.len())?;
         // One entry for the whole call. Between the answer to one chunk and the
         // request for the next nothing waits.
         if data.is_empty() {
             return Ok(());
         }
-        let mut write =
-            crate::change::Writing::new(file, offset, crate::ByteCount::new(data.len() as u64));
+        let mut write = crate::client::ledger::Writing::new(
+            file,
+            offset,
+            crate::model::ByteCount::new(data.len() as u64),
+        );
         for chunk in data.chunks(self.write_chunk(&file.handle)?.get()) {
             let confirmed = write.confirmed(&self.changes)?;
             let result: Res<()> = async {

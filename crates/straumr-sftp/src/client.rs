@@ -13,65 +13,57 @@
 //! [`Client::begin`] and [`Operation::deliver`], which is where a call hands over
 //! what it knows. One that is dropped never gets there.
 
+mod error;
+pub use error::{
+    Capability, Change, Error, ErrorKind, ErrorMetadata, Expired, InternalFault, Limit, Result,
+};
+pub(crate) use error::{Fault, Frame, Res};
 mod file;
 pub use file::RemoteFile;
+mod ledger;
+pub use ledger::{DroppedChange, DroppedChanges, Mutation, Outcome, Placement, WriteProgress};
 mod life;
-pub(crate) use life::Attempt;
+use life::Attempt;
+pub(crate) use life::Opening;
+#[doc(hidden)]
+pub use life::read_login;
 mod connection;
-use connection::Connection;
+use connection::{Connection, Entered};
 mod atomic;
+mod managed;
+use managed::Managed;
 mod paths;
+pub use paths::DirEntry;
 mod prepared;
-pub(crate) use prepared::Prepared;
-pub(crate) mod transfer;
+use prepared::Prepared;
+mod transfer;
+pub use transfer::{
+    ChangePolicy, DownloadCheckpoint, DownloadOptions, Durability, FileEvidence, InterruptedUpload,
+    Leftover, Length, Overwrite, Provenance, Publication, Snapshot, Transferred, UploadCheckpoint,
+    UploadMode, UploadOptions,
+};
 
-use crate::model::SftpEnd;
+use crate::local::{LocalOp, LocalResult, Sink, Source, Step};
+use crate::model::{AttrPatch, Attrs, Mode, Offset, OpenOptions, StatVfs};
+use crate::model::{ByteCount, SessionEnd, StatusCode};
+use crate::model::{Limits, PathFault, PathPair, RemoteName, RemotePath, SymlinkTarget};
+use crate::process::{Failure, Wait};
+use crate::proto::{Extension, Extensions, Op, Status};
+use crate::session::{
+    Answer, Call, FileHandle, LimitNegotiation, Link, MAX_OUTSTANDING, Ticket, calls,
+};
+use crate::settings::{SessionOptions, TransferLimits};
+use crate::ssh::login::Verdict;
 use crate::telemetry::Event;
+use crate::text::ForeignText;
+use crate::transport::{StepError, Transport, TransportEnd};
+use ledger::{Changes, CreationCell, Decision, DroppedFile, DroppedFiles};
+use std::convert::Infallible;
 use std::future::poll_fn;
 use std::task::{Context, Poll};
 use std::time::Duration;
-use straumr_diagnostics::report;
-
 use straumr_base::time::Deadline;
-
-use crate::FileHandle;
-use crate::change::{
-    Changes, CreationCell, Decision, DroppedChanges, DroppedFile, DroppedFiles, Mutation,
-};
-use crate::error::{
-    Capability, Change, Error, Expired, Failure, Fault, Frame, Limit, LocalOp, Op, Res, Result,
-};
-use crate::limits::MAX_OUTSTANDING;
-use crate::login::Verdict;
-use crate::model::{AttrPatch, Attrs, Limits, Mode, OpenOptions, StatVfs};
-use crate::proto::{Extension, Extensions, Status, StatusCode};
-use crate::session::{Answer, Call, Managed as Session, Ticket, calls};
-use crate::transport::{Sink, Source, StepError, Transport, TransportEnd};
-use crate::{
-    DirEntry, DownloadCheckpoint, DownloadOptions, InterruptedUpload, Length, Publication,
-    SessionOptions, UploadCheckpoint, UploadOptions,
-};
-use crate::{ForeignText, PathPair, RemoteName, RemotePath, SymlinkTarget};
-
-enum LocalWait<'a, 'b> {
-    BeforeSettlement,
-    Source(&'a mut transfer::upload::Writes<'b>),
-    FlushSink,
-    WriteSink,
-}
-
-impl LocalWait<'_, '_> {
-    fn absorb(&mut self, session: &mut Session) {
-        if let Self::Source(writes) = self {
-            writes.absorb(session);
-        }
-    }
-}
-
-enum LocalResult<R> {
-    Ready(R),
-    WriteRefused,
-}
+use straumr_diagnostics::report;
 
 struct Bound {
     until: Deadline,
@@ -82,23 +74,27 @@ struct Bound {
 /// even if the server returns a byte where only EOF can fit.
 #[derive(Clone, Copy)]
 enum ReadRange {
-    Data(crate::ReadLength),
+    Data(crate::model::ReadLength),
     Probe,
 }
 
 impl ReadRange {
-    fn new(offset: crate::Offset, wanted: crate::ReadLength, limit: crate::ByteCount) -> Self {
+    fn new(
+        offset: crate::model::Offset,
+        wanted: crate::model::ReadLength,
+        limit: crate::model::ByteCount,
+    ) -> Self {
         let room = u32::try_from(limit.get().saturating_sub(offset.get())).unwrap_or(u32::MAX);
         match wanted.get().min(room) {
             0 => Self::Probe,
-            len => Self::Data(crate::ReadLength::new(len)),
+            len => Self::Data(crate::model::ReadLength::new(len)),
         }
     }
 
-    fn length(self) -> crate::ReadLength {
+    fn length(self) -> crate::model::ReadLength {
         match self {
             Self::Data(len) => len,
-            Self::Probe => crate::ReadLength::new(1),
+            Self::Probe => crate::model::ReadLength::new(1),
         }
     }
 }
@@ -111,32 +107,14 @@ enum Reason {
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct Progress {
-    replies: crate::ReplyCount,
+    replies: crate::model::ReplyCount,
     written: crate::session::OutputPosition,
 }
 
-/// Evidence from the most recent optional FSTAT in a transfer.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum FileEvidence {
-    /// The server supplied attributes, possibly omitting either field.
-    Reported {
-        /// File size in bytes.
-        size: Option<crate::ByteCount>,
-        /// Last modification time in whole Unix seconds.
-        mtime: Option<crate::UnixSeconds>,
-    },
-    /// The server explicitly declined FSTAT.
-    Unsupported(Status),
-    /// The server returned a generic failure for FSTAT.
-    Failed(Status),
-}
-
 pub(crate) struct Client<T: Transport> {
-    evidence: Option<FileEvidence>,
     connection: Connection<T>,
     options: SessionOptions,
-    limits: crate::LimitNegotiation,
-    pub(crate) transfer: crate::TransferLimits,
+    pub(crate) transfer: crate::settings::TransferLimits,
     changes: Changes,
 }
 
@@ -172,11 +150,14 @@ impl<T: Transport> Client<T> {
     }
 
     pub(crate) fn limits(&self) -> Limits {
-        self.limits.reported()
+        self.limit_negotiation().reported()
     }
 
-    pub(crate) fn limit_negotiation(&self) -> &crate::LimitNegotiation {
-        &self.limits
+    pub(crate) fn limit_negotiation(&self) -> &crate::session::LimitNegotiation {
+        self.connection
+            .session
+            .limit_negotiation()
+            .expect("a client is given out once its session is ready")
     }
 
     pub(crate) fn set_deadline(&mut self, timeout: impl Into<straumr_base::time::Timeout>) {
@@ -193,10 +174,6 @@ impl<T: Transport> Client<T> {
 
     // The edge to the caller.
 
-    pub(crate) fn file_evidence(&self) -> Option<&FileEvidence> {
-        self.evidence.as_ref()
-    }
-
     /// A public call begins.
     pub(crate) fn begin(&mut self) -> Operation<'_, T> {
         // It can have ended since the last call.
@@ -212,9 +189,8 @@ impl<T: Transport> Client<T> {
 
     fn begin_after(
         &mut self,
-        notice: impl FnOnce(&mut T, &mut Session) -> Option<TransportEnd>,
+        notice: impl FnOnce(&mut T, &mut Link<'_>) -> Option<TransportEnd>,
     ) -> Operation<'_, T> {
-        self.evidence = None;
         // First, so that they are closed before what this call asks for.
         self.changes.adopt(self.is_usable());
         let receipts = self.changes.begin();
@@ -276,7 +252,7 @@ impl<T: Transport> Client<T> {
         &mut self,
         prepared: Prepared<'_>,
         cell: Option<CreationCell>,
-    ) -> Res<crate::ChangeId> {
+    ) -> Res<crate::model::ChangeId> {
         Ok(self
             .changes
             .ask(self.connection.active().await?, prepared, cell)?)
@@ -288,7 +264,7 @@ impl<T: Transport> Client<T> {
         self.accepted(id).await
     }
 
-    async fn accepted(&mut self, id: crate::ChangeId) -> Res<()> {
+    async fn accepted(&mut self, id: crate::model::ChangeId) -> Res<()> {
         loop {
             self.changes.apply(&mut self.connection.session);
             match self.changes.decision(id)? {
@@ -308,37 +284,6 @@ impl<T: Transport> Client<T> {
     }
 
     // Waiting for something local.
-
-    /// Wait for a local reader or writer, and keep the connection moving
-    /// meanwhile: the other end of it may be waiting for what was sent to
-    /// arrive, and the server for its replies to be read. A refused write ends the
-    /// wait for source data in the same poll and gives `None`.
-    async fn local<R>(
-        &mut self,
-        mode: LocalWait<'_, '_>,
-        poll: impl FnMut(&mut Context<'_>) -> Poll<crate::local::LocalResult<R>>,
-    ) -> Res<Option<R>> {
-        let LocalResult::Ready(result) = self
-            .connection
-            .guarded(&mut self.changes, mode, poll)
-            .await?
-        else {
-            return Ok(None);
-        };
-        result.map(Some).map_err(|step| step.error().into())
-    }
-
-    /// Wait for something local that comes before [`Client::settle`]. Nothing
-    /// is sent or received meanwhile: what a dropped operation left behind is
-    /// for `settle` to judge.
-    async fn before_settling<R>(
-        &mut self,
-        poll: impl FnMut(&mut Context<'_>) -> Poll<crate::local::LocalResult<R>>,
-    ) -> Res<R> {
-        self.local(LocalWait::BeforeSettlement, poll)
-            .await?
-            .ok_or_else(|| Error::Internal(crate::InternalFault::UnexpectedStop).into())
-    }
 
     /// Finish with whatever dropped operations left behind, before a new one
     /// begins or is found to be a mistake. A failure here is no fault of the new one, which has asked for
@@ -364,7 +309,7 @@ impl<T: Transport> Client<T> {
     ///
     /// This can itself be dropped and started again: the state is updated in
     /// the same poll that takes a reply.
-    async fn settle_before(&mut self, end: Option<crate::ChangeId>) -> Res<()> {
+    async fn settle_before(&mut self, end: Option<crate::model::ChangeId>) -> Res<()> {
         if !self.is_usable() {
             return Err(self.connection.ended().await);
         }
@@ -427,12 +372,12 @@ impl<T: Transport> Client<T> {
 
     // Transfers.
 
-    fn write_chunk(&self, handle: &FileHandle) -> Result<crate::WriteLength> {
-        let length = crate::WriteLength::new(
+    fn write_chunk(&self, handle: &FileHandle) -> Result<crate::model::WriteLength> {
+        let length = crate::model::WriteLength::new(
             self.transfer
                 .write_bytes
                 .get()
-                .min(self.connection.session.write_room(handle.as_bytes().len())),
+                .min(self.connection.session.write_room(handle)?.get()),
         );
         match length.get() {
             0 => Err(Error::LimitExceeded(Limit::NoWriteRoom {
@@ -443,22 +388,25 @@ impl<T: Transport> Client<T> {
         }
     }
 
-    /// Attributes of an open file, or none if the server cannot tell.
-    async fn fstat_if_possible(&mut self, handle: &FileHandle, path: &RemotePath) -> Res<Attrs> {
-        let evidence = match self.call(calls::fstat(handle)).await? {
+    /// What the server says of an open file, which can be that it cannot tell.
+    async fn observe(
+        &mut self,
+        handle: &FileHandle,
+        path: &RemotePath,
+    ) -> Res<(Attrs, FileEvidence)> {
+        match self.call(calls::fstat(handle)).await? {
             (_, Ok(attrs)) => {
-                self.evidence = Some(FileEvidence::Reported {
-                    size: attrs.size,
-                    mtime: attrs.mtime(),
-                });
-                return Ok(attrs);
+                let reported = Snapshot::reported(&attrs);
+                Ok((attrs, FileEvidence::Reported(reported)))
             }
-            (_, Err(s)) if s.code == StatusCode::Failure => FileEvidence::Failed(s),
-            (_, Err(s)) if s.code.means_unsupported() => FileEvidence::Unsupported(s),
-            (op, Err(status)) => return Err(refused(op, status, path)),
-        };
-        self.evidence = Some(evidence);
-        Ok(Attrs::default())
+            (_, Err(s)) if s.code == StatusCode::Failure => {
+                Ok((Attrs::default(), FileEvidence::Failed(s)))
+            }
+            (_, Err(s)) if s.code.means_unsupported() => {
+                Ok((Attrs::default(), FileEvidence::Unsupported(s)))
+            }
+            (op, Err(status)) => Err(refused(op, status, path)),
+        }
     }
 
     /// Write `data`, moving `offset` along in the same poll as the sink
@@ -468,23 +416,24 @@ impl<T: Transport> Client<T> {
         path: &RemotePath,
         sink: &mut S,
         mut data: &[u8],
-        offset: &mut crate::Offset,
+        offset: &mut Offset,
     ) -> Res<()> {
         let operation = LocalOp::WriteSink;
         while !data.is_empty() {
-            let LocalResult::Ready(result) = self
+            let count = self
                 .connection
-                .guarded(&mut self.changes, LocalWait::WriteSink, |cx| {
-                    sink.poll_write(cx, data)
-                })
+                .deliver_locally(&mut self.changes, |cx| sink.poll_write(cx, data))
                 .await?
-            else {
-                unreachable!("sink writes have no watch")
-            };
-            let count = result.map_err(|source| S::write_error(path, source))?;
-            let count = crate::transport::checked_write(count, data.len())
+                .map_err(|step| {
+                    if S::exhausted(&step) {
+                        Error::LimitExceeded(Limit::Collection(path.clone()))
+                    } else {
+                        local(step)
+                    }
+                })?;
+            let count = crate::local::checked_write(count, data.len())
                 .map_err(|source| Error::Local { operation, source })?;
-            *offset = offset.advance(crate::ByteCount::new(count as u64))?;
+            *offset = advanced(*offset, count)?;
             data = &data[count..];
         }
         Ok(())
@@ -493,9 +442,9 @@ impl<T: Transport> Client<T> {
     pub(crate) async fn read(
         &mut self,
         path: &RemotePath,
-        max_size: crate::ByteCount,
+        max_size: crate::model::ByteCount,
     ) -> Res<Vec<u8>> {
-        let mut sink = crate::transport::Collection::default();
+        let mut sink = crate::local::Collection::default();
         let options = DownloadOptions {
             max_size: Some(max_size),
             ..DownloadOptions::default()
@@ -516,7 +465,7 @@ impl<T: Transport> Client<T> {
         sink: &mut S,
         options: &DownloadOptions,
         checkpoint: &mut DownloadCheckpoint,
-    ) -> Res<crate::ByteCount> {
+    ) -> Res<Transferred> {
         self.settle().await?;
         let state = checkpoint.bind(path)?;
         let result = self.download_inner(path, sink, options, state).await;
@@ -527,7 +476,7 @@ impl<T: Transport> Client<T> {
     }
 
     fn check_sync(&self, options: &UploadOptions) -> Result<()> {
-        if options.durability == crate::Durability::Fsync {
+        if options.durability == crate::client::Durability::Fsync {
             self.connection
                 .session
                 .require_extension(Extension::FSYNC)?;
@@ -541,7 +490,7 @@ impl<T: Transport> Client<T> {
         source: &mut S,
         options: &UploadOptions,
         checkpoint: &mut UploadCheckpoint,
-    ) -> Res<crate::ByteCount> {
+    ) -> Res<Transferred> {
         self.settle().await?;
         self.check_upload(path, options, checkpoint)?;
         self.upload_ready(path, source, options, checkpoint).await
@@ -567,7 +516,7 @@ impl<T: Transport> Client<T> {
         source: &mut S,
         options: &UploadOptions,
         checkpoint: &mut UploadCheckpoint,
-    ) -> Res<crate::ByteCount> {
+    ) -> Res<Transferred> {
         let state = checkpoint.bind(path, options.overwrite)?;
         let result = self.upload_inner(path, source, options, state).await;
         if invalidates(&result) {
@@ -588,12 +537,16 @@ impl<T: Transport> Client<T> {
         path: &RemotePath,
         options: &UploadOptions,
         checkpoint: &mut UploadCheckpoint,
-    ) -> Res<crate::ByteCount> {
+    ) -> Res<Transferred> {
         if !self.is_usable() {
             return Err(self.connection.ended().await);
         }
         self.check_upload(path, options, checkpoint)?;
-        let file = self.before_settling(open).await?;
+        let file = self
+            .connection
+            .before_settling(&mut self.changes, open)
+            .await?
+            .map_err(local)?;
         self.settle().await?;
         self.upload_ready(path, &mut source(file), options, checkpoint)
             .await
@@ -634,6 +587,19 @@ fn invalidates<R>(result: &Res<R>) -> bool {
     matches!(result, Err(Fault::Call(error)) if error.invalidates_checkpoint())
 }
 
+fn local(step: Step) -> Error {
+    Error::Local {
+        operation: step.operation,
+        source: step.source,
+    }
+}
+
+fn advanced(offset: Offset, count: usize) -> Result<Offset> {
+    offset
+        .advance(ByteCount::new(count as u64))
+        .ok_or(Error::LimitExceeded(Limit::Offset))
+}
+
 fn refused(operation: Op, status: Status, path: &RemotePath) -> Fault {
     Error::Status {
         operands: None,
@@ -652,7 +618,7 @@ mod end_tests;
 /// without delivery leaves the receipts in the ledger.
 pub(crate) struct Operation<'a, T: Transport> {
     pub(crate) client: &'a mut Client<T>,
-    receipts: crate::change::Receipts,
+    receipts: crate::client::ledger::Receipts,
 }
 impl<T: Transport> Operation<'_, T> {
     /// A public call returns, in this very poll. The caller has its result, so

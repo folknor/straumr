@@ -131,9 +131,30 @@ fn escaped(text: &str, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     straumr_base::write_escaped(text, |piece| f.write_str(piece))
 }
 
+/// The length of something, in place of its bytes.
+pub(crate) struct Hidden(pub(crate) usize);
+
+impl std::fmt::Debug for Hidden {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "<{} bytes>", self.0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_excerpt() {
+        assert_eq!(
+            Line(b"abcdefghij").excerpt(9),
+            "abcd...[1 bytes omitted]...fghij"
+        );
+        assert_eq!(
+            Line("abc€€€def".as_bytes()).excerpt(9),
+            "abc...[9 bytes omitted]...def"
+        );
+    }
 
     #[test]
     fn long_messages_keep_both_ends_and_all_original_bytes() {
@@ -152,11 +173,11 @@ mod tests {
         // Four bytes each, so that neither cut at 60 bytes falls between characters.
         let raw = format!("{side}\u{1f600}middle\u{1f600}{side}");
         let text = ForeignText::new(raw.as_bytes());
-        let name = crate::RemoteName::new(&raw).unwrap();
-        let error = crate::Error::UnsafeName(
-            crate::RemotePath::new("/").unwrap(),
+        let name = crate::model::RemoteName::new(&raw).unwrap();
+        let error = crate::client::Error::UnsafeName(
+            crate::model::RemotePath::new("/").unwrap(),
             text.clone(),
-            crate::PathFault::InvalidComponent,
+            crate::model::PathFault::InvalidComponent,
         );
         let expected = format!(r#""{side}...[14 bytes omitted]...{side}""#);
         assert_eq!(format!("{name:?}"), expected);
@@ -195,16 +216,4 @@ mod tests {
         assert_eq!(ForeignText::new(b"\xffx".to_vec()).to_string(), "\u{fffd}x");
         assert_eq!(text.as_bytes()[1..3], *b"\r\n");
     }
-}
-
-#[test]
-fn settings_excerpt() {
-    assert_eq!(
-        Line(b"abcdefghij").excerpt(9),
-        "abcd...[1 bytes omitted]...fghij"
-    );
-    assert_eq!(
-        Line("abc€€€def".as_bytes()).excerpt(9),
-        "abc...[9 bytes omitted]...def"
-    );
 }

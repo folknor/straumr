@@ -1,12 +1,95 @@
 //! The methods both drivers have, written down once.
 
-/// `$run` waits for an operation in the way of the driver, between
-/// `Client::begin` and `Client::deliver`; `$async` is the `async` keyword, or
-/// nothing. A public method runs exactly one.
-// Both drivers expose the same operations. The supplied dispatch macro is
-// the boundary between awaiting in Tokio and polling once in the blocking API.
+/// What a driver gives to this: `run` waits for an operation in its way, between
+/// `Client::begin` and `Client::deliver`, and a public method runs exactly one. `adapter` makes
+/// a local stream of a reader or a writer, and `file` of a path. `async` and `await` are those
+/// words, or nothing. The documentation in braces is what holds for this driver only. It has
+/// the functions `begin`, `Self::resolve`, `Self::from_process` and `Self::open_upload` beside
+/// these methods.
+// The supplied dispatch macro is the boundary between awaiting in Tokio and polling once in the
+// blocking API.
 macro_rules! shared_methods {
-    ($run:ident, $adapter:ident, [$($read:tt)+], [$($write:tt)+] $(, $async:tt)?) => {
+    (
+        run: $run:ident,
+        adapter: $adapter:ident,
+        file: $file:ident,
+        read: [$($read:tt)+],
+        write: [$($write:tt)+],
+        async: [$($async:tt)?],
+        await: [$($await:tt)*],
+        from_command: { $(#[$from_command:meta])* },
+        download_file: { $(#[$download_file:meta])* },
+    ) => {
+        /// Connect with `ssh` and the default options.
+        pub $($async)? fn connect(config: &$crate::SshConfig) -> Result<Self> {
+            Self::connect_with(config, SessionOptions::default()) $($await)*
+        }
+
+        /// Connect with `ssh`.
+        pub $($async)? fn connect_with(
+            config: &$crate::SshConfig,
+            options: SessionOptions,
+        ) -> Result<Self> {
+            let (mut clock, deadline) = begin(&options)?;
+            let timeout = options.connect_timeout;
+            let launch = Self::resolve(config, timeout, &mut clock, deadline) $($await)*?;
+            Self::from_process(launch, options, clock, deadline) $($await)*
+        }
+
+        /// Connect using settings resolved by [`SshConfig::validate`]($crate::SshConfig::validate).
+        pub $($async)? fn connect_validated(
+            config: &$crate::ValidatedSshConfig,
+            options: SessionOptions,
+        ) -> Result<Self> {
+            let (clock, deadline) = begin(&options)?;
+            let launch = Launch::Ssh(config.command(options.connect_timeout).launch());
+            Self::from_process(launch, options, clock, deadline) $($await)*
+        }
+
+        /// Run `command` and speak SFTP over its standard input and output, as
+        /// with a local `sftp-server`.
+        ///
+        /// When the session ends or does not come about, the process is killed, but not
+        /// what it has started.
+        $(#[$from_command])*
+        pub $($async)? fn from_command(
+            command: std::process::Command,
+            options: SessionOptions,
+        ) -> Result<Self> {
+            let (clock, deadline) = begin(&options)?;
+            Self::from_process(Launch::Custom(command, None), options, clock, deadline) $($await)*
+        }
+
+        /// As [`Sftp::from_command`], with the standard error of the process going to
+        /// `stderr`, such as a log of your own, and not to this session.
+        ///
+        /// For bounded collection, use [`Sftp::from_command`] and copy the retained
+        /// tail with [`Failure::write_diagnostics`]($crate::Failure::write_diagnostics) after a
+        /// failure or [`Sftp::close_with_report`]. Redirection instead transfers the handle
+        /// directly to the child. The process writes to the file itself. Nothing of that is held
+        /// back, cut off or kept here, so [`Failure::message`]($crate::Failure::message) is empty,
+        /// and nobody reports a write that fails. What the process has started can go on writing
+        /// after the session has ended. To read the file afterwards, open it again, or keep a
+        /// handle of your own, which shares its position with that of the process.
+        ///
+        /// If `stderr` is really a pipe, somebody has to read from it: a process that
+        /// blocks on it answers no more.
+        pub $($async)? fn from_command_with_stderr(
+            command: std::process::Command,
+            stderr: std::fs::File,
+            options: SessionOptions,
+        ) -> Result<Self> {
+            let (clock, deadline) = begin(&options)?;
+            let launch = Launch::Custom(command, Some(stderr));
+            Self::from_process(launch, options, clock, deadline) $($await)*
+        }
+
+        /// Snapshot the bounded tail of process stderr collected so far. It may
+        /// contain server-controlled text. An external stderr file yields empty text.
+        pub fn messages(&self) -> $crate::ForeignText {
+            self.client.messages()
+        }
+
         /// The number of this session, which no other in the process has. The diagnostic
         /// events about it have the same, and so has [`Error::session`](crate::Error::session)
         /// of the error that ends it.
@@ -15,7 +98,7 @@ macro_rules! shared_methods {
         }
 
         /// The extensions the server listed, as name and data.
-        pub fn extensions(&self) -> &$crate::proto::Extensions {
+        pub fn extensions(&self) -> &$crate::Extensions {
             self.client.extensions()
         }
 
@@ -23,14 +106,6 @@ macro_rules! shared_methods {
         /// Every valid refusal permits fallback to the unstated limits.
         pub fn limit_negotiation(&self) -> &$crate::LimitNegotiation {
             self.client.limit_negotiation()
-        }
-
-        /// The last optional FSTAT of this call, cleared when the next operation begins.
-        /// A fresh download without size reads to EOF. A resumed upload needs size,
-        /// while a final upload check without size permits success without verifying
-        /// the length. Both Failure and OpUnsupported count as missing information.
-        pub fn file_evidence(&self) -> Option<&$crate::FileEvidence> {
-            self.client.file_evidence()
         }
 
         /// The server's limits, if it states any.
@@ -253,7 +328,7 @@ self.client.transfer
             file: &$crate::RemoteFile,
             offset: crate::Offset,
             buf: &mut [u8],
-        ) -> $crate::Result<$crate::model::Delivered> {
+        ) -> $crate::Result<$crate::Delivered> {
             $run!(self.client, read_at(file, offset, buf))
         }
 
@@ -277,7 +352,9 @@ self.client.transfer
             $run!(self.client, sync_file(file))
         }
 
-        /// Copy a remote file to `sink` and return its size. The sink is flushed.
+        /// Copy a remote file to `sink`, flush that, and return the
+        /// [size of the file](crate::Transferred::end). A server that does not tell the size is
+        /// asked for more until the file ends.
         ///
         /// On an error the sink has received part of the file. After that, and
         /// after a dropped Tokio future, it can still be writing: see
@@ -286,7 +363,7 @@ self.client.transfer
             &mut self,
             path: impl std::borrow::Borrow<$crate::RemotePath>,
             sink: impl $($write)+,
-        ) -> Result<crate::ByteCount> {
+        ) -> Result<$crate::Transferred> {
             let mut sink = $adapter(sink);
             let options = DownloadOptions::default();
             let mut checkpoint = DownloadCheckpoint::default();
@@ -295,8 +372,8 @@ self.client.transfer
 
         /// As [`Sftp::download`], with options, starting at `checkpoint` and
         /// keeping it up to date, including when a Tokio future is dropped. See
-        /// [`DownloadCheckpoint`] for how to resume. Returns the size of the file,
-        /// including what came before the resume.
+        /// [`DownloadCheckpoint`] for how to resume. The size that it returns
+        /// includes what came before the resume.
         ///
         /// What the sink still has under way when a Tokio future is dropped, or
         /// its time runs out, is between you and the sink. A `tokio::fs::File`
@@ -311,24 +388,28 @@ self.client.transfer
             sink: impl $($write)+,
             options: &DownloadOptions,
             checkpoint: &mut DownloadCheckpoint,
-        ) -> Result<crate::ByteCount> {
+        ) -> Result<$crate::Transferred> {
             let mut sink = $adapter(sink);
             $run!(self.client, download(path.borrow(), &mut sink, options, checkpoint))
         }
 
         /// Read a whole remote file of at most `max_size` bytes.
+        ///
+        /// Whether the server told the size beforehand is not said here. [`Sftp::download`] has
+        /// that in [`Transferred::evidence`](crate::Transferred::evidence).
         pub $($async)? fn read(&mut self, path: impl std::borrow::Borrow<$crate::RemotePath>, max_size: crate::ByteCount) -> Result<Vec<u8>> {
             $run!(self.client, read(path.borrow(), max_size))
         }
 
-        /// Copy `source` to a remote file, created or replaced, and return the
-        /// number of bytes. Readers can see the file grow; see
+        /// Copy `source` to a remote file, created or replaced, and return its
+        /// [size](crate::Transferred::end), and whether the server
+        /// [confirmed that](crate::Transferred::evidence). Readers can see the file grow; see
         /// [`Sftp::upload_atomic`].
         pub $($async)? fn upload(
             &mut self,
             path: impl std::borrow::Borrow<$crate::RemotePath>,
             source: impl $($read)+,
-        ) -> Result<crate::ByteCount> {
+        ) -> Result<$crate::Transferred> {
             let mut source = $adapter(source);
             let options = UploadOptions::default();
             let mut checkpoint = UploadCheckpoint::default();
@@ -338,15 +419,16 @@ self.client.transfer
         /// As [`Sftp::upload`], with options, starting at `checkpoint` and keeping
         /// it up to date, including when a Tokio future is dropped. See
         /// [`UploadCheckpoint`] for how to resume; the source will have been read
-        /// further than the checkpoint. Returns the size of the file, including
-        /// what came before the resume.
+        /// further than the checkpoint. The size that it returns includes
+        /// what came before the resume, for which the server has to tell the size
+        /// of the file: [`SizeUnknown`](crate::Error::SizeUnknown) if it does not.
         pub $($async)? fn upload_with(
             &mut self,
             path: impl std::borrow::Borrow<$crate::RemotePath>,
             source: impl $($read)+,
             options: &UploadOptions,
             checkpoint: &mut UploadCheckpoint,
-        ) -> Result<crate::ByteCount> {
+        ) -> Result<$crate::Transferred> {
             let mut source = $adapter(source);
             $run!(self.client, upload(path.borrow(), &mut source, options, checkpoint))
         }
@@ -390,9 +472,41 @@ self.client.transfer
             path: impl std::borrow::Borrow<$crate::RemotePath>,
             source: impl $($read)+,
             options: &UploadOptions,
-        ) -> Result<crate::ByteCount> {
+        ) -> Result<$crate::Transferred> {
             let mut source = $adapter(source);
             $run!(self.client, upload_atomic(path.borrow(), &mut source, options))
+        }
+
+        /// Download into a regular local file, from the start or from `checkpoint`.
+        ///
+        /// A fresh checkpoint creates or empties the file. Otherwise the file is
+        /// cut back to the checkpoint and continued; it must be the one written
+        /// before. It is not touched until the remote file is open and has passed
+        /// the checks. The data is not synced to disk.
+        $(#[$download_file])*
+        pub $($async)? fn download_file(
+            &mut self,
+            path: impl std::borrow::Borrow<$crate::RemotePath>,
+            local: &$crate::LocalPath,
+            options: &DownloadOptions,
+            checkpoint: &mut DownloadCheckpoint,
+        ) -> Result<$crate::Transferred> {
+            let mut sink = $file::new(local, checkpoint.offset());
+            $run!(self.client, download(path.borrow(), &mut sink, options, checkpoint))
+                .map_err(|error| error.with_local_path(local))
+        }
+
+        /// Upload a regular local file, from the start or from `checkpoint`.
+        pub $($async)? fn upload_file(
+            &mut self,
+            local: &$crate::LocalPath,
+            path: impl std::borrow::Borrow<$crate::RemotePath>,
+            options: &UploadOptions,
+            checkpoint: &mut UploadCheckpoint,
+        ) -> Result<$crate::Transferred> {
+            let open = Self::open_upload(local, checkpoint.offset());
+            $run!(self.client, upload_file(open, $adapter, path.borrow(), options, checkpoint))
+                .map_err(|error| error.with_local_path(local))
         }
 
         /// Wait until the server has answered everything, then close the
@@ -423,4 +537,19 @@ self.client.transfer
     };
 }
 
+/// What a session shows of itself, which is nothing of the server.
+macro_rules! shared_debug {
+    () => {
+        impl std::fmt::Debug for Sftp {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct("Sftp")
+                    .field("session", &self.session())
+                    .field("usable", &self.is_usable())
+                    .finish_non_exhaustive()
+            }
+        }
+    };
+}
+
+pub(crate) use shared_debug;
 pub(crate) use shared_methods;

@@ -1,4 +1,7 @@
 use super::*;
+use crate::driver::opened;
+use std::fs::File;
+use std::process::Command;
 use std::thread;
 
 /// Without the thread for it the process is not even started, and with it
@@ -26,7 +29,7 @@ fn reaped_without_another_thread() {
 
     // Collected, left to a file, and stopped before the pipe was handed over.
     for (piped, given) in [(true, true), (false, false), (true, false)] {
-        let tail = Arc::new(KnownLock::new(ProcessFailure::new(
+        let tail = Arc::new(KnownLock::new(ProcessRecord::new(
             crate::session::next_id(),
             if piped {
                 crate::process::Stderr::Collect(None)
@@ -34,7 +37,7 @@ fn reaped_without_another_thread() {
                 crate::process::Stderr::Redirected
             },
         )));
-        let mut pipes = Pipes::new(Arc::new(SystemClock), next_id());
+        let mut pipes = Pipes::new(Arc::new(SystemClock), opened().1);
         let collector = piped.then(|| pipes.start_collector(&tail).unwrap());
         let file = (!piped).then(|| File::create(scratch.path().join("log")).unwrap());
         let mut command = straumr_test_support::HostTool::Sleep.command();
@@ -103,7 +106,7 @@ fn a_stop_ends_every_wait_on_a_pipe_that_stays_open() {
 fn pipes_of(
     stderr: Option<std::os::fd::OwnedFd>,
 ) -> (Pipes, io::PipeReader, std::process::ChildStdin) {
-    let tail = Arc::new(KnownLock::new(ProcessFailure::new(
+    let tail = Arc::new(KnownLock::new(ProcessRecord::new(
         crate::session::next_id(),
         if stderr.is_some() {
             crate::process::Stderr::Collect(None)
@@ -111,7 +114,7 @@ fn pipes_of(
             crate::process::Stderr::Redirected
         },
     )));
-    let mut pipes = Pipes::new(Arc::new(SystemClock), next_id());
+    let mut pipes = Pipes::new(Arc::new(SystemClock), opened().1);
     let (wake, writer) = io::pipe().unwrap();
     pipes.wake = Some(writer);
     if let Some(stderr) = stderr {
@@ -159,7 +162,7 @@ fn looks<T: Send + 'static>(pipes: &mut Pipes, held: T, enough: crate::process::
             }
             enough
         }),
-        crate::transport::Close::Finished
+        Wait::Done
     ));
     looks.get()
 }
@@ -171,14 +174,14 @@ fn end_of_input(pipes: &Pipes, wake: io::PipeReader) {
     let (_, writer) = pipes.start_io::<io::Empty, io::Sink>().unwrap();
     let process = pipes.process.as_ref().unwrap().child.id();
     let wake = Arc::new(wake);
-    pipes.shared.lock().admission = Admission::Draining;
+    pipes.shared.lock().close(&mut opened().0.link());
     give(&writer, (io::sink(), Some(ProcessEnd { process, wake }))).unwrap();
-    straumr_test_support::eventually("the writer to wait", || pipes.shared.lock().end_is_told);
+    straumr_test_support::eventually("the writer to wait", || pipes.shared.lock().end_is_told());
 }
 
 #[cfg(target_os = "linux")]
 fn gives_up(pipes: &Pipes) {
-    straumr_test_support::eventually("the writer to go", || !pipes.shared.lock().end_is_told);
+    straumr_test_support::eventually("the writer to go", || !pipes.shared.lock().end_is_told());
 }
 
 #[cfg(target_os = "linux")]
@@ -220,11 +223,11 @@ fn the_writer_of_a_session_goes_on_to_wait_for_the_process() {
         command.args(["-c", version]);
         let sftp = Sftp::from_command(command, SessionOptions::default()).unwrap();
         let shared = Arc::clone(&sftp.client.transport().shared);
-        shared.lock().admission = Admission::Draining;
+        shared.lock().close(&mut opened().0.link());
         shared.changed.notify_all();
-        straumr_test_support::eventually("the writer to wait", || shared.lock().end_is_told);
+        straumr_test_support::eventually("the writer to wait", || shared.lock().end_is_told());
         drop(sftp);
-        straumr_test_support::eventually("the writer to go", || !shared.lock().end_is_told);
+        straumr_test_support::eventually("the writer to go", || !shared.lock().end_is_told());
     });
 }
 
@@ -237,7 +240,7 @@ fn the_last_words_of_a_process_that_has_ended_are_not_asked_for() {
         drop(input);
         assert!(matches!(
             pipes.wait_for_process(Deadline::Never, |_| crate::process::WaitFor::Exit),
-            crate::transport::Close::Finished
+            Wait::Done
         ));
         held.write_all(b"the end").unwrap();
         assert_eq!(
@@ -287,29 +290,41 @@ fn lost_workers_publish_failure_and_preserve_possible_bytes() {
             }
         }
     }
-    let read = Shared::default();
-    read.guarded(PipeOp::ReadOutput, || read.read_loop(Broken(false)));
-    assert!(read.lock().read_ended);
-    assert!(read.lock().news);
+    let pipes = || {
+        let (session, log) = opened();
+        (session, Pipes::new(Arc::new(SystemClock), log))
+    };
+    let (_, reading) = pipes();
+    let shared = &reading.shared;
+    shared.guarded(IoWorker::Reader, || shared.read_loop(Broken(false)));
+    assert!(shared.lock().is_broken() && shared.lock().has_news());
     for destructor in [false, true] {
-        let writer = Shared::default();
-        writer.lock().admission = Admission::Draining;
-        if !destructor {
-            writer.lock().outgoing.push(1);
-        }
-        writer.guarded(PipeOp::WriteInput, || {
-            writer.write_loop(Broken(destructor), None);
+        let (mut session, writing) = pipes();
+        let shared = &writing.shared;
+        let path = crate::model::RemotePath::new("p").unwrap();
+        let ticket = (!destructor).then(|| {
+            session
+                .request(crate::session::calls::remove(&path))
+                .unwrap()
         });
-        let state = writer.lock();
-        assert!(state.news && state.writer_gone && state.write_failed && state.failure.is_some());
-        assert_eq!(
-            state.position().confirmed,
-            crate::session::OutputPosition::default()
-        );
-        assert_eq!(
-            state.position().possible(),
-            crate::session::OutputPosition::default().after(usize::from(!destructor))
-        );
+        let before = shared.lock().written();
+        shared.lock().close(&mut session.link());
+        shared.guarded(IoWorker::Writer, || {
+            shared.write_loop(Broken(destructor), None);
+        });
+        let mut state = shared.lock();
+        assert!(state.has_news() && state.failure().is_some());
+        assert_eq!(state.flushed(&session.link()), Flushed::Failed);
+        assert_eq!(state.written(), before);
+        // Whoever panics in a write may have delivered it, and nobody waits for the answer.
+        assert!(state.has_ended(&mut session.link()));
+        drop(state);
+        if let Some(ticket) = ticket {
+            assert_eq!(
+                session.delivery(ticket),
+                Some(crate::session::Delivery::MaybeSent)
+            );
+        }
     }
     let (send, receive) = mpsc::sync_channel(1);
     drop(receive);

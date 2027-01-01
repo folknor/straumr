@@ -1,9 +1,21 @@
 use super::*;
 
-#[test]
-fn a_fresh_download_without_fstat_reads_to_eof() {
+on_both! {
+    a_fresh_download_without_fstat_reads_to_eof,
+    short_reads_are_completed,
+    replies_out_of_order_are_put_in_order,
+    the_size_limit_holds_for_every_kind_of_file,
+    a_file_without_a_meaningful_size_is_read_to_its_end_on_request,
+    a_file_that_shrinks_or_changes_is_reported,
+    a_failed_sink_leaves_an_exact_checkpoint_and_a_usable_session,
+    an_empty_file_that_grows_does_not_empty_the_local_one,
+    until_eof_respects_the_last_representable_offset,
+    the_last_deliverable_byte_is_separate_from_the_eof_probe,
+}
+
+fn a_fresh_download_without_fstat_reads_to_eof(driver: Driver) {
     let mut serve = file(b"content".to_vec(), 7);
-    let mut sftp = answering(quick(), &[], move |r| {
+    let mut sftp = answering(driver, quick(), &[], move |r| {
         if r.kind == FSTAT {
             return Some(status(r.id, StatusCode::OpUnsupported));
         }
@@ -11,15 +23,14 @@ fn a_fresh_download_without_fstat_reads_to_eof() {
     });
     let mut output = Vec::new();
     let count = sftp.download(common::remote("/a"), &mut output).unwrap();
-    assert_eq!(count.get(), 7);
+    assert_eq!(count.end.get(), 7);
     assert_eq!(output, b"content");
 }
 
-#[test]
-fn short_reads_are_completed() {
+fn short_reads_are_completed(driver: Driver) {
     let content = pattern(100_000);
     for chunk in [1000, 4097, 32_768] {
-        let mut sftp = answering(quick(), &[], file(content.clone(), chunk));
+        let mut sftp = answering(driver, quick(), &[], file(content.clone(), chunk));
         assert_eq!(
             sftp.read(common::remote("/a"), straumr_sftp::ByteCount::new(100_000))
                 .unwrap(),
@@ -29,15 +40,14 @@ fn short_reads_are_completed() {
     }
 }
 
-#[test]
-fn replies_out_of_order_are_put_in_order() {
+fn replies_out_of_order_are_put_in_order(driver: Driver) {
     // A full window in reverse order, including a short final request.
     for (chunk, window, size) in [(32_768, 16, 500_000), (997, 3, 2 * 997 + 11)] {
-        reverse_window(chunk, window, size);
+        reverse_window(driver, chunk, window, size);
     }
 }
 
-fn reverse_window(chunk: u32, window: usize, size: usize) {
+fn reverse_window(driver: Driver, chunk: u32, window: usize, size: usize) {
     let options = SessionOptions {
         chunk_size: straumr_sftp::ChunkSize::new(chunk).unwrap(),
         window: straumr_sftp::TransferWindow::new(window).unwrap(),
@@ -46,7 +56,7 @@ fn reverse_window(chunk: u32, window: usize, size: usize) {
     assert_eq!(size.div_ceil(chunk as usize), window);
     let content = pattern(size);
     let served = content.clone();
-    let mut sftp = scripted(options, move |read, write| {
+    let mut sftp = scripted(driver, options, move |read, write| {
         write.write_all(&version(&[]))?;
         let mut answer = file(served.clone(), usize::MAX);
         let mut held = Vec::new();
@@ -79,11 +89,10 @@ fn reverse_window(chunk: u32, window: usize, size: usize) {
     );
 }
 
-#[test]
-fn the_size_limit_holds_for_every_kind_of_file() {
+fn the_size_limit_holds_for_every_kind_of_file(driver: Driver) {
     for length in [Length::Stat, Length::UntilEof] {
         for (max, fits) in [(9_999, false), (10_000, true), (10_001, true)] {
-            let mut sftp = answering(quick(), &[], file(pattern(10_000), usize::MAX));
+            let mut sftp = answering(driver, quick(), &[], file(pattern(10_000), usize::MAX));
             let options = DownloadOptions {
                 length,
                 max_size: Some(straumr_sftp::ByteCount::new(max)),
@@ -98,9 +107,10 @@ fn the_size_limit_holds_for_every_kind_of_file() {
             );
             assert!(got.len() as u64 <= max);
             match result {
-                Ok(size) => assert!(fits && size.get() == 10_000),
-                Err(Error::LimitExceeded(Limit::MaxSize { limit })) => {
+                Ok(done) => assert!(fits && done.end.get() == 10_000),
+                Err(Error::LimitExceeded(Limit::MaxSize { limit, reported })) => {
                     assert!(!fits && max == limit.get());
+                    assert_eq!(reported.map(straumr_sftp::ByteCount::get), Some(10_000));
                 }
                 Err(error) => panic!("{error}"),
             }
@@ -109,13 +119,12 @@ fn the_size_limit_holds_for_every_kind_of_file() {
     }
 }
 
-#[test]
-fn a_file_without_a_meaningful_size_is_read_to_its_end_on_request() {
+fn a_file_without_a_meaningful_size_is_read_to_its_end_on_request(driver: Driver) {
     let content = pattern(10_000);
     let reads = Arc::new(Mutex::new(0));
     let count = Arc::clone(&reads);
     let mut inner = file(content.clone(), 997);
-    let mut sftp = answering(quick(), &[], move |r| match r.kind {
+    let mut sftp = answering(driver, quick(), &[], move |r| match r.kind {
         FSTAT => Some(attrs(r.id, 0, 1)),
         kind => {
             *count.lock().unwrap() += u32::from(kind == READ);
@@ -143,11 +152,10 @@ fn a_file_without_a_meaningful_size_is_read_to_its_end_on_request() {
     assert_eq!(download(Length::Stat), b"");
 }
 
-#[test]
-fn a_file_that_shrinks_or_changes_is_reported() {
+fn a_file_that_shrinks_or_changes_is_reported(driver: Driver) {
     // Says 5000 bytes, has 3000.
     let mut inner = file(pattern(3000), usize::MAX);
-    let mut sftp = answering(quick(), &[], move |r| match r.kind {
+    let mut sftp = answering(driver, quick(), &[], move |r| match r.kind {
         FSTAT => Some(attrs(r.id, 5000, 1)),
         _ => inner(r),
     });
@@ -166,7 +174,7 @@ fn a_file_that_shrinks_or_changes_is_reported() {
     let changing = || {
         let mut inner = file(pattern(3000), usize::MAX);
         let mut time = 0;
-        answering(quick(), &[], move |r| match r.kind {
+        answering(driver, quick(), &[], move |r| match r.kind {
             FSTAT => {
                 time += 1;
                 Some(attrs(r.id, 3000, time))
@@ -190,7 +198,7 @@ fn a_file_that_shrinks_or_changes_is_reported() {
             &mut DownloadCheckpoint::default(),
         )
         .unwrap();
-    assert_eq!(size.get(), 3000);
+    assert_eq!(size.end.get(), 3000);
 }
 
 /// Accepts a number of bytes, then fails.
@@ -210,10 +218,9 @@ impl Write for Full {
     }
 }
 
-#[test]
-fn a_failed_sink_leaves_an_exact_checkpoint_and_a_usable_session() {
+fn a_failed_sink_leaves_an_exact_checkpoint_and_a_usable_session(driver: Driver) {
     let content = pattern(300_000);
-    let mut sftp = answering(quick(), &[], file(content.clone(), usize::MAX));
+    let mut sftp = answering(driver, quick(), &[], file(content.clone(), usize::MAX));
     let mut sink = Full(Vec::new(), 123_456);
     let mut checkpoint = DownloadCheckpoint::default();
     let options = DownloadOptions::default();
@@ -230,17 +237,16 @@ fn a_failed_sink_leaves_an_exact_checkpoint_and_a_usable_session() {
     let size = sftp
         .download_with(common::remote("/a"), &mut sink, &options, &mut checkpoint)
         .unwrap();
-    assert_eq!(size.get(), 300_000);
+    assert_eq!(size.end.get(), 300_000);
     assert!(sink.0 == content);
 }
 
-#[test]
-fn an_empty_file_that_grows_does_not_empty_the_local_one() {
+fn an_empty_file_that_grows_does_not_empty_the_local_one(driver: Driver) {
     let dir = Scratch::new();
     let local = dir.path("local");
     std::fs::write(&local, "precious").unwrap();
     let mut size = 0;
-    let mut sftp = answering(quick(), &[], move |r| {
+    let mut sftp = answering(driver, quick(), &[], move |r| {
         Some(match r.kind {
             OPEN => handle(r.id, b"h"),
             FSTAT => {
@@ -263,10 +269,9 @@ fn an_empty_file_that_grows_does_not_empty_the_local_one() {
     assert_eq!(std::fs::read(&local).unwrap(), b"precious");
 }
 
-#[test]
-fn until_eof_respects_the_last_representable_offset() {
+fn until_eof_respects_the_last_representable_offset(driver: Driver) {
     for at_end in [true, false] {
-        let mut sftp = answering(quick(), &[], move |r| {
+        let mut sftp = answering(driver, quick(), &[], move |r| {
             Some(match r.kind {
                 OPEN => handle(r.id, b"h"),
                 FSTAT => attrs(r.id, 0, 1),
@@ -295,7 +300,7 @@ fn until_eof_respects_the_last_representable_offset() {
         let mut got = Vec::new();
         let result = sftp.download_with(remote("/a"), &mut got, &options, &mut checkpoint);
         if at_end {
-            assert_eq!(result.unwrap().get(), u64::MAX);
+            assert_eq!(result.unwrap().end.get(), u64::MAX);
         } else {
             assert!(matches!(result, Err(Error::LimitExceeded(Limit::Offset))));
         }
@@ -304,9 +309,8 @@ fn until_eof_respects_the_last_representable_offset() {
     }
 }
 
-#[test]
-fn the_last_deliverable_byte_is_separate_from_the_eof_probe() {
-    let mut sftp = answering(quick(), &[], |r| {
+fn the_last_deliverable_byte_is_separate_from_the_eof_probe(driver: Driver) {
+    let mut sftp = answering(driver, quick(), &[], |r| {
         Some(match r.kind {
             OPEN => handle(r.id, b"h"),
             FSTAT => attrs(r.id, 0, 1),

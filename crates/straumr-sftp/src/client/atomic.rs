@@ -5,7 +5,7 @@
 //! about one by one: this is their account, whichever call moves it on.
 use super::*;
 
-impl crate::Overwrite {
+impl crate::client::Overwrite {
     pub(crate) fn prepare(self, paths: PathPair<'_>) -> Prepared<'_> {
         match self {
             Self::Exclusive => Prepared::rename(paths),
@@ -20,7 +20,7 @@ impl<T: Transport> Client<T> {
         path: &RemotePath,
         source: &mut S,
         options: &UploadOptions,
-    ) -> Res<crate::ByteCount> {
+    ) -> Res<Transferred> {
         self.settle().await?;
         let publish = options.overwrite;
         // The selector depends only on the publication policy.
@@ -35,7 +35,7 @@ impl<T: Transport> Client<T> {
             self.connection.session.require_extension(extension)?;
         }
         self.check_sync(options)?;
-        let temporary = path.temporary(|dest| {
+        let temporary = temporary(path, |dest| {
             self.options
                 .entropy
                 .try_fill(dest)
@@ -56,7 +56,7 @@ impl<T: Transport> Client<T> {
             .await;
         let result = self.finish(result).await;
         match result {
-            Ok(sent) => Ok(sent),
+            Ok(done) => Ok(done),
             Err(fault)
                 if self.changes.interrupted().as_ref().is_some_and(|record| {
                     record.id == id && record.publication() == Publication::Unknown
@@ -70,23 +70,24 @@ impl<T: Transport> Client<T> {
 
     async fn upload_atomic_inner<S: Source>(
         &mut self,
-        id: crate::ChangeId,
+        id: crate::model::ChangeId,
         temporary: &RemotePath,
         source: &mut S,
         options: &UploadOptions,
-    ) -> Res<crate::ByteCount> {
+    ) -> Res<Transferred> {
         self.accepted(id).await?;
         let handle = self.changes.last_handle()?;
 
-        let mut sent = crate::Offset::default();
-        self.send_file(
-            crate::change::UploadTarget::Temporary(temporary),
-            &handle,
-            source,
-            options,
-            &mut sent,
-        )
-        .await?;
+        let mut sent = crate::model::Offset::default();
+        let evidence = self
+            .send_file(
+                super::ledger::UploadTarget::Temporary(temporary),
+                &handle,
+                source,
+                options,
+                &mut sent,
+            )
+            .await?;
 
         // The protocol's own rename is to refuse an existing target, and needs no
         // extension. OpenSSH can miss one where it cannot make a hard link. The
@@ -94,6 +95,46 @@ impl<T: Transport> Client<T> {
         // it would fail for good.
         let id = self.changes.commit(self.connection.active().await?)?;
         self.accepted(id).await?;
-        Ok(sent.prefix())
+        Ok(Transferred {
+            end: sent,
+            evidence,
+        })
+    }
+}
+
+/// A name next to `path` that nobody else uses.
+fn temporary(
+    path: &RemotePath,
+    entropy: impl FnOnce(&mut [u8]) -> Result<()>,
+) -> Result<RemotePath> {
+    let file = path.file_name().ok_or(PathFault::MissingFileName)?;
+    let mut random = [0; 16];
+    entropy(&mut random)?;
+    let width = random.len() * 2;
+    let tag = format!(".straumr-{:0width$x}.part", u128::from_be_bytes(random));
+    // Entropy that a caller supplies can hit the name itself, and that file
+    // is not to be touched before it is replaced.
+    if tag.as_bytes() == file {
+        return Err(Error::TemporaryNameCollision);
+    }
+    Ok(path
+        .sibling(tag.as_bytes())
+        .ok_or(PathFault::MissingFileName)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn different_wire_names_can_alias_in_a_case_folding_directory() {
+        let target = RemotePath::new(format!("/.STRAUMR-{}.PART", "0".repeat(32))).unwrap();
+        let made = temporary(&target, |bytes| {
+            bytes.fill(0);
+            Ok(())
+        })
+        .unwrap();
+        assert_ne!(target, made);
+        assert!(target.as_bytes().eq_ignore_ascii_case(made.as_bytes()));
     }
 }

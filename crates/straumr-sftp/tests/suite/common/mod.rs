@@ -61,7 +61,7 @@ pub fn version(extensions: &[straumr_sftp::Extension]) -> Vec<u8> {
     body.message(kind::VERSION)
 }
 
-pub fn status(id: u32, code: straumr_sftp::proto::StatusCode) -> Vec<u8> {
+pub fn status(id: u32, code: straumr_sftp::StatusCode) -> Vec<u8> {
     fields()
         .u32(id)
         .u32(code.as_raw())
@@ -151,4 +151,20 @@ pub fn local(path: impl AsRef<std::path::Path>) -> straumr_sftp::LocalPath {
 
 pub fn remote(path: &str) -> straumr_sftp::RemotePath {
     straumr_sftp::RemotePath::new(path).unwrap()
+}
+
+/// A message of no bytes, which ends every session.
+pub const BROKEN: [u8; 4] = [0; 4];
+
+/// Whether [`BROKEN`] is what ended the session.
+pub fn broken<T>(result: straumr_sftp::Result<T>) -> bool {
+    result.is_err_and(|error| {
+        matches!(
+            error,
+            straumr_sftp::Error::Protocol {
+                violation: straumr_sftp::Violation::MessageLength(n),
+                ..
+            } if n.get() == 0
+        )
+    })
 }

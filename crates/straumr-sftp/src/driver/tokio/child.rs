@@ -11,9 +11,9 @@ use ::tokio::runtime::Handle;
 use ::tokio::task::JoinHandle;
 use straumr_host::process::{End, Reaper, Streams, Supervised, settled};
 
-use crate::error::StopFailure;
 use crate::locks::{ChildLock, KnownLock};
-use crate::process::ProcessFailure;
+use crate::process::ProcessRecord;
+use crate::process::StopFailure;
 
 /// Shared with the task that waits for its end. Empty once it is being cleaned up, or left
 /// alone.
@@ -62,7 +62,7 @@ impl Child {
     /// From now on the end of the process is recorded in `state`, and wakes who waits
     /// there. Only a session that is ending asks for this: an idle one is to cost no
     /// wake-ups, and no descriptor.
-    pub(super) fn watch(&mut self, state: &Arc<KnownLock<ProcessFailure>>) {
+    pub(super) fn watch(&mut self, state: &Arc<KnownLock<ProcessRecord>>) {
         if self.watch.is_none() {
             let (process, state) = (Arc::clone(&self.process), Arc::clone(state));
             let guard = crate::process::Worker::Watcher(Arc::clone(&state));
@@ -147,8 +147,9 @@ mod tests {
     use rustix::process::{Pid, test_kill_process};
 
     use super::*;
+    use crate::client::Error;
     use crate::driver::tokio::Sftp;
-    use crate::{Error, SessionOptions};
+    use crate::settings::SessionOptions;
 
     /// One that has ended can still be asked for until it is reaped.
     fn is_reaped_soon(pid: Pid) {
@@ -193,7 +194,7 @@ mod tests {
                 result,
                 Poll::Ready(Err(Error::Pipes {
                     session: Some(_),
-                    stage: crate::PipeStage::Register(crate::Stream::Stdin),
+                    stage: crate::process::PipeStage::Register(crate::process::Stream::Stdin),
                     ..
                 }))
             ),
@@ -249,14 +250,17 @@ mod tests {
         assert_eq!(failed_ops(&told), (vec![], vec![crate::StopOp::Reap]));
 
         // The session looks, and so does the task that waits for the end.
-        let state = Arc::new(KnownLock::new(ProcessFailure::default()));
+        let state = Arc::new(KnownLock::new(ProcessRecord::default()));
         let mut child = steal();
         let ((), told) = observed(|| {
             child.watch(&state);
             runtime.block_on(child.watch.as_mut().unwrap()).unwrap();
             assert!(crate::process::observe(&state, || child.observe()).has_ended());
         });
-        assert_eq!(failed_ops(&told), (vec![crate::PipeOp::Wait], vec![]));
+        assert_eq!(
+            failed_ops(&told),
+            (vec![crate::model::PipeOp::Wait], vec![])
+        );
         let ((), told) = observed(|| {
             assert!(matches!(child.observe(), Some(End::Lost(_))));
             drop(child);

@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use straumr_sftp::{
-    Error, RemotePath, SessionOptions, SessionTimeout, Sftp, Timeout, tokio as driver,
+    Error, RemotePath, SessionOptions, SessionTimeout, Sftp, TimeoutKind, tokio as driver,
 };
 use straumr_test_support::{HandClock, Peer, Scratch, patience};
 
@@ -136,7 +136,7 @@ fn given_up(role: Role, time: Duration) -> [Error; 2] {
         };
         assert_eq!(
             (limit.kind(), limit.duration()),
-            (Timeout::Connect, Some(time))
+            (TimeoutKind::Connect, Some(time))
         );
         assert!(took < time + patience().min(DAY / 2), "{took:?}");
         error
@@ -150,9 +150,7 @@ fn a_process_that_fails_says_why() {
             panic!("{error}");
         };
         assert_eq!(failure.message(), FAILURE);
-        assert!(
-            failure.exit_code().map(straumr_sftp::model::ExitCode::get) == Some(i32::from(EXIT))
-        );
+        assert!(failure.exit_code().map(straumr_sftp::ExitCode::get) == Some(i32::from(EXIT)));
     }
 }
 
@@ -163,9 +161,7 @@ fn the_end_of_a_long_complaint_is_kept() {
             panic!("{error}");
         };
         assert_eq!(failure.message(), FINAL);
-        assert!(
-            failure.exit_code().map(straumr_sftp::model::ExitCode::get) == Some(i32::from(EXIT))
-        );
+        assert!(failure.exit_code().map(straumr_sftp::ExitCode::get) == Some(i32::from(EXIT)));
     }
 }
 
@@ -228,7 +224,7 @@ fn failed_without_words(error: &Error) {
     };
     assert!(failure.message().is_empty(), "{}", failure.message());
     assert_eq!(
-        failure.exit_code().map(straumr_sftp::model::ExitCode::get),
+        failure.exit_code().map(straumr_sftp::ExitCode::get),
         Some(i32::from(EXIT))
     );
 }
@@ -331,7 +327,7 @@ fn is_idle(error: &Error) {
     let Error::TimedOut { limit, .. } = error else {
         panic!("{error}");
     };
-    assert_eq!(limit.kind(), Timeout::Idle);
+    assert_eq!(limit.kind(), TimeoutKind::Idle);
 }
 
 #[test]

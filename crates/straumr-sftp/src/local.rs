@@ -18,7 +18,7 @@ use std::sync::Arc;
 pub(crate) fn open_regular(
     path: &Path,
     options: &mut OpenOptions,
-) -> io::Result<Option<(File, crate::ByteCount)>> {
+) -> io::Result<Option<(File, crate::model::ByteCount)>> {
     // The look at the open file does not make up for this one: opening a device or a pipe
     // can already do something to it or to its other end.
     match path.metadata() {
@@ -36,28 +36,22 @@ pub(crate) fn open_regular(
     let meta = file.metadata()?;
     Ok(meta
         .is_file()
-        .then_some((file, crate::ByteCount::new(meta.len()))))
+        .then_some((file, crate::model::ByteCount::new(meta.len()))))
 }
 
 /// Operation and cause travel together through the local adapters.
 #[derive(Debug)]
 pub(crate) struct Step {
-    pub(crate) operation: crate::LocalOp,
-    pub(crate) source: crate::LocalFault,
+    pub(crate) operation: crate::local::LocalOp,
+    pub(crate) source: crate::local::LocalFault,
 }
 pub(crate) type LocalResult<T> = Result<T, Step>;
 impl Step {
     pub(crate) fn kind(&self) -> io::ErrorKind {
         self.source.kind()
     }
-    pub(crate) fn error(self) -> crate::Error {
-        crate::Error::Local {
-            operation: self.operation,
-            source: self.source,
-        }
-    }
 }
-pub(crate) fn at(operation: crate::LocalOp) -> impl FnOnce(io::Error) -> Step {
+pub(crate) fn at(operation: crate::local::LocalOp) -> impl FnOnce(io::Error) -> Step {
     move |error| Step {
         operation,
         source: error.into(),
@@ -68,19 +62,19 @@ pub(crate) fn at(operation: crate::LocalOp) -> impl FnOnce(io::Error) -> Step {
 fn open_at(
     path: &Path,
     options: &mut OpenOptions,
-    offset: crate::Offset,
-    operation: crate::LocalOp,
-) -> LocalResult<(File, crate::ByteCount)> {
+    offset: crate::model::Offset,
+    operation: crate::local::LocalOp,
+) -> LocalResult<(File, crate::model::ByteCount)> {
     let (mut file, length) = open_regular(path, options)
         .map_err(at(operation))?
         .ok_or(Step {
             operation,
-            source: crate::LocalFault::NotRegular,
+            source: crate::local::LocalFault::NotRegular,
         })?;
     if length < offset.prefix() {
         return Err(Step {
             operation,
-            source: crate::LocalFault::ShortPrefix {
+            source: crate::local::LocalFault::ShortPrefix {
                 required: offset,
                 actual: length,
             },
@@ -88,28 +82,28 @@ fn open_at(
     }
     if offset.get() != 0 {
         file.seek(SeekFrom::Start(offset.get()))
-            .map_err(at(crate::LocalOp::Seek))?;
+            .map_err(at(crate::local::LocalOp::Seek))?;
     }
     Ok((file, length))
 }
 
-fn open_source(path: &Path, offset: crate::Offset) -> LocalResult<File> {
+fn open_source(path: &Path, offset: crate::model::Offset) -> LocalResult<File> {
     open_at(
         path,
         OpenOptions::new().read(true),
         offset,
-        crate::LocalOp::OpenSource,
+        crate::local::LocalOp::OpenSource,
     )
     .map(|(file, _)| file)
 }
 
-fn open_target(path: &Path, offset: crate::Offset) -> LocalResult<File> {
+fn open_target(path: &Path, offset: crate::model::Offset) -> LocalResult<File> {
     open_target_with(path, offset, File::set_len)
 }
 
 fn open_target_with(
     path: &Path,
-    offset: crate::Offset,
+    offset: crate::model::Offset,
     resize: impl FnOnce(&File, u64) -> io::Result<()>,
 ) -> LocalResult<File> {
     let options = &mut OpenOptions::new();
@@ -117,12 +111,12 @@ fn open_target_with(
         path,
         options.write(true).create(offset.get() == 0),
         offset,
-        crate::LocalOp::OpenTarget,
+        crate::local::LocalOp::OpenTarget,
     )?;
     // Only where there is something to cut off. ext4 as it is usually mounted writes a file out
     // as it is closed if it was cut to nothing, also one that had just been made.
     if length > offset.prefix() {
-        resize(&file, offset.get()).map_err(at(crate::LocalOp::Resize))?;
+        resize(&file, offset.get()).map_err(at(crate::local::LocalOp::Resize))?;
     }
     Ok(file)
 }
@@ -201,21 +195,21 @@ mod blocking {
     use std::io::{self, Write};
 
     use super::{LocalPath, LocalResult, Place, at};
-    use crate::LocalOp;
+    use crate::local::LocalOp;
 
-    pub(crate) fn open_upload(path: &LocalPath, offset: crate::Offset) -> LocalResult<File> {
+    pub(crate) fn open_upload(path: &LocalPath, offset: crate::model::Offset) -> LocalResult<File> {
         Place::new(path).let_pass_blocking();
         super::open_source(path.as_ref(), offset)
     }
 
     /// A local file that is opened by the first write or flush.
     pub(crate) enum BlockingFile {
-        Closed(Place, crate::Offset),
+        Closed(Place, crate::model::Offset),
         Open(File),
     }
 
     impl BlockingFile {
-        pub(crate) fn new(path: &LocalPath, offset: crate::Offset) -> Self {
+        pub(crate) fn new(path: &LocalPath, offset: crate::model::Offset) -> Self {
             Self::Closed(Place::new(path), offset)
         }
 
@@ -231,7 +225,7 @@ mod blocking {
         }
     }
 
-    impl crate::transport::Sink for BlockingFile {
+    impl crate::local::Sink for BlockingFile {
         fn poll_write(
             &mut self,
             _: &mut std::task::Context<'_>,
@@ -267,9 +261,16 @@ mod blocking {
 #[cfg(feature = "tokio")]
 mod gate;
 
+mod fault;
 mod path;
+mod stream;
 #[cfg(feature = "tokio")]
 mod tokio;
+
+pub use fault::{LocalFault, LocalOp, LocalPathFault};
+#[cfg(feature = "tokio")]
+pub(crate) use stream::retry;
+pub(crate) use stream::{Blocking, Collection, Sink, Source, checked_read, checked_write, reserve};
 
 pub use path::LocalPath;
 pub(crate) use path::{Anchor, bind};
@@ -328,7 +329,7 @@ mod open_tests {
         #[cfg(not(unix))]
         assert_eq!(
             LocalPath::create_new_in(
-                &open_source(target.as_ref(), crate::Offset::default()).unwrap(),
+                &open_source(target.as_ref(), crate::model::Offset::default()).unwrap(),
                 Path::new("new")
             )
             .unwrap_err()
@@ -383,7 +384,7 @@ mod open_tests {
             drop(file);
             let mut requested = None;
             drop(
-                open_target_with(&path, crate::Offset::new(offset), |file, size| {
+                open_target_with(&path, crate::model::Offset::new(offset), |file, size| {
                     requested = Some(size);
                     file.set_len(size)
                 })
@@ -394,14 +395,14 @@ mod open_tests {
             assert_eq!(meta.len(), offset);
 
             std::fs::write(&path, before).unwrap();
-            open_target(&path, crate::Offset::new(offset))
+            open_target(&path, crate::model::Offset::new(offset))
                 .unwrap()
                 .write_all(b"new")
                 .unwrap();
             assert_eq!(std::fs::read_to_string(&path).unwrap(), after);
         }
         let refused = |offset| {
-            open_target(&path, crate::Offset::new(offset))
+            open_target(&path, crate::model::Offset::new(offset))
                 .unwrap_err()
                 .kind()
         };
@@ -409,7 +410,7 @@ mod open_tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"new");
         std::fs::remove_file(&path).unwrap();
         assert_eq!(refused(1), io::ErrorKind::NotFound);
-        open_target(&path, crate::Offset::default()).unwrap();
+        open_target(&path, crate::model::Offset::default()).unwrap();
         assert!(path.exists());
     }
 }
@@ -417,7 +418,7 @@ mod open_tests {
 #[cfg(all(test, feature = "tokio"))]
 mod tests {
     use super::*;
-    use crate::transport::Sink;
+    use crate::local::Sink;
     use std::future::poll_fn;
     use std::io::Write;
     use std::task::Poll;
@@ -443,11 +444,11 @@ mod tests {
             let other = std::thread::spawn(move || {
                 gate::WAITING.set(Some(sender));
                 if upload {
-                    open_blocking_upload(&to, crate::Offset::default())
+                    open_blocking_upload(&to, crate::model::Offset::default())
                         .map(drop)
                         .unwrap();
                 } else {
-                    let mut file = BlockingFile::new(&to, crate::Offset::default());
+                    let mut file = BlockingFile::new(&to, crate::model::Offset::default());
                     file.file().unwrap().write_all(b"new").unwrap();
                 }
             });
@@ -465,9 +466,12 @@ mod tests {
 
         runtime().block_on(async {
             let held = gate.try_hold().unwrap();
-            let mut sink = TokioFile::new(&path, crate::Offset::default());
+            let mut sink = TokioFile::new(&path, crate::model::Offset::default());
             let mut rest = Box::pin(at_rest(&path));
-            let mut upload = Box::pin(open_tokio_upload(path.clone(), crate::Offset::default()));
+            let mut upload = Box::pin(open_tokio_upload(
+                path.clone(),
+                crate::model::Offset::default(),
+            ));
             // Whatever one of them had handed to a thread is done the second time.
             for _ in 0..2 {
                 poll_fn(|cx| {
@@ -497,7 +501,7 @@ mod tests {
         let runtime = runtime();
         let (go, wait) = std::sync::mpsc::channel::<()>();
         drop(runtime.spawn_blocking(move || wait.recv().is_err()));
-        let mut sink = TokioFile::new(&path, crate::Offset::default());
+        let mut sink = TokioFile::new(&path, crate::model::Offset::default());
         runtime.block_on(async {
             // Past the gate, and behind the other job for the only thread.
             let polled = poll_fn(|cx| Poll::Ready(sink.poll_write(cx, b"new"))).await;

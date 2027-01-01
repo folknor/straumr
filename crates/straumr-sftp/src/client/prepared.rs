@@ -44,48 +44,56 @@ impl<'a> Prepared<'a> {
 
     pub(crate) fn write(
         file: &'a RemoteFile,
-        offset: crate::Offset,
-        length: crate::ByteCount,
+        offset: crate::model::Offset,
+        length: crate::model::ByteCount,
         chunk: &'a [u8],
     ) -> Self {
         let placement = if file.options.appends() {
-            crate::Placement::Append
+            crate::client::Placement::Append
         } else {
-            crate::Placement::At(offset)
+            crate::client::Placement::At(offset)
         };
         Self {
             call: calls::write(&file.handle, offset, chunk).ledger().erase(),
             receipt: Mutation::Write {
                 path: file.path.clone(),
                 placement,
-                progress: crate::WriteProgress::first(
+                progress: crate::client::WriteProgress::first(
                     length,
-                    crate::Submitted::new(chunk.len() as u64),
+                    crate::model::Submitted::new(chunk.len() as u64),
                 ),
             },
         }
     }
 }
 
-#[test]
-fn copying_metadata_requires_an_explicit_resize() {
-    let path = RemotePath::new("x").unwrap();
-    let attrs = AttrPatch::from(Attrs {
-        file_type: Some(crate::FileType::Directory),
-        size: Some(crate::ByteCount::new(7)),
-        ..Attrs::default()
-    });
-    assert_eq!(attrs, AttrPatch::default());
-    let attrs = AttrPatch::with_size(crate::ByteCount::new(7));
-    for prepared in [
-        Prepared::open(&path, OpenOptions::write().truncate(), &attrs),
-        Prepared::set_stat(&path, &attrs),
-    ] {
-        match prepared.receipt() {
-            Mutation::Open { attrs, .. } | Mutation::SetAttrs { attrs, .. } => {
-                assert_eq!(*attrs, AttrPatch::with_size(crate::ByteCount::new(7)));
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copying_metadata_requires_an_explicit_resize() {
+        let path = RemotePath::new("x").unwrap();
+        let attrs = AttrPatch::from(Attrs {
+            file_type: Some(crate::model::FileType::Directory),
+            size: Some(crate::model::ByteCount::new(7)),
+            ..Attrs::default()
+        });
+        assert_eq!(attrs, AttrPatch::default());
+        let attrs = AttrPatch::with_size(crate::model::ByteCount::new(7));
+        for prepared in [
+            Prepared::open(&path, OpenOptions::write().truncate(), &attrs),
+            Prepared::set_stat(&path, &attrs),
+        ] {
+            match prepared.receipt() {
+                Mutation::Open { attrs, .. } | Mutation::SetAttrs { attrs, .. } => {
+                    assert_eq!(
+                        *attrs,
+                        AttrPatch::with_size(crate::model::ByteCount::new(7))
+                    );
+                }
+                other => panic!("{other:?}"),
             }
-            other => panic!("{other:?}"),
         }
     }
 }

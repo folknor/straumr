@@ -17,10 +17,10 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use straumr_bench::figure::field;
 
-use straumr_sftp::proto::{StatusCode, kinds};
 use straumr_sftp::{
     AttrPatch, DroppedChanges, Error, Mode, Mutation, OpenOptions, PathPair, RemotePath,
 };
+use straumr_sftp::{StatusCode, proto::kinds};
 
 use super::open::{Driver, Opener, Transport, put_live, runtime, say};
 use super::server::{Plan, Server, entry_name};

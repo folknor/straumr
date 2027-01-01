@@ -264,13 +264,13 @@ fn preparation_uses_only_the_supplied_environment() {
     );
     let missing = explicit.program(name);
     for err in [
-        missing.validate().unwrap_err(),
-        missing.command(timeout).unwrap_err(),
+        missing.validate().unwrap_err().into(),
+        missing.command(timeout).unwrap_err().into(),
         crate::Sftp::connect(&missing).unwrap_err(),
     ] {
         assert!(
-            matches!(err, Error::InvalidConfig(e) if e.setting() == Setting::Program
-            && e.fault() == SettingFault::ProgramNotFound)
+            matches!(&err, crate::Error::InvalidConfig(e) if e.setting() == Setting::Program
+                && e.fault() == SettingFault::ProgramNotFound)
         );
     }
 }
@@ -281,8 +281,7 @@ fn invalid_snapshots_are_rejected_without_printing_the_entry() {
         let config = SshConfig::new("h").unwrap().environment([entry]);
         let error = config.as_ref().unwrap_err();
         assert!(!format!("{config:?} {error:?} {error}").contains("sentinel"));
-        assert!(matches!(error, Error::InvalidConfig(e)
-            if e.fault() == SettingFault::InvalidEnvironment));
+        assert_eq!(error.fault(), SettingFault::InvalidEnvironment);
     }
 }
 
@@ -312,7 +311,7 @@ fn rooted_settings_keep_the_base_drive_or_share() {
 fn invalid_environment_names_are_rejected_before_lookup() {
     for name in ["", "1PATH", "A=B", "A\0B"] {
         let config = SshConfig::new("host").unwrap().inherit_env(name);
-        assert!(matches!(config, Err(Error::InvalidConfig(_))));
+        assert!(config.is_err());
     }
 }
 
@@ -374,7 +373,7 @@ fn refused_settings_are_named_and_never_quoted() {
             (Setting::Host, Fault::NotAHost),
         ),
         (
-            crate::Port::new(0).unwrap_err(),
+            crate::settings::Port::new(0).unwrap_err(),
             (Setting::Port, Fault::OutOfRange),
         ),
         (
@@ -398,7 +397,7 @@ fn refused_settings_are_named_and_never_quoted() {
             (
                 Setting::Password,
                 Fault::TooLong {
-                    max: crate::ByteCount::new(1023),
+                    max: crate::model::ByteCount::new(1023),
                 },
             ),
         ),
@@ -509,7 +508,7 @@ fn refused_settings_are_named_and_never_quoted() {
         let cut = format!("/{}é", "x".repeat(98));
         assert!(matches!(
             passphrase_prompts(Path::new(&cut)),
-            Err(Error::InvalidConfig(error)) if error.fault() == Fault::CutByPrompt
+            Err(error) if error.fault() == Fault::CutByPrompt
         ));
         cases.extend([
             (
@@ -549,36 +548,33 @@ fn refused_settings_are_named_and_never_quoted() {
             assert!(!shown.contains(marker), "{shown}");
         }
     };
-    let check = |error: Error| {
+    let check = |error: crate::client::Error| {
         quiet(format!("{error} {error:?} {error:#?}"));
         let error = std::io::Error::from(error);
         quiet(format!("{error} {error:?} {error:#?}"));
         error.kind()
     };
     for (error, expected) in cases {
-        let Error::InvalidConfig(invalid) = &error else {
-            panic!("{error:?}");
-        };
-        assert_eq!((invalid.setting(), invalid.fault()), expected);
+        assert_eq!((error.setting(), error.fault()), expected);
         let cause = std::error::Error::source(&error);
         if matches!(expected.1, Fault::Unresolved | Fault::Unreadable) {
             assert!(cause.unwrap().is::<std::io::Error>(), "{error}");
         } else {
             assert!(cause.is_none(), "{error}");
         }
-        assert_eq!(check(error), std::io::ErrorKind::InvalidInput);
+        assert_eq!(check(error.into()), std::io::ErrorKind::InvalidInput);
     }
     // Even a cause that quotes the text is only there for who asks for it.
     let quoting = std::io::Error::other(PASTED);
-    let error = Error::unreadable(Setting::PrivateKey, quoting);
+    let error = InvalidConfig::unreadable(Setting::PrivateKey, quoting);
     let cause = std::error::Error::source(&error).unwrap();
     assert_eq!(cause.to_string(), PASTED);
     assert!(format!("{error:?}").contains("Other"), "{error:?}");
-    check(error);
+    check(error.into());
     // Connecting runs the same checks as validation.
     let error = Sftp::connect(&config().program(PASTED)).unwrap_err();
     assert!(
-        matches!(&error, Error::InvalidConfig(e) if e.setting() == Setting::Program
+        matches!(&error, crate::client::Error::InvalidConfig(e) if e.setting() == Setting::Program
         && e.fault() == Fault::Unreadable),
         "{error}"
     );
@@ -652,12 +648,13 @@ fn marks_come_first_and_only_where_the_program_can_have_them() {
             .unwrap()
             .launch();
         assert_eq!(launch.login.marking == Marking::Enabled, marked.is_some());
+        assert_eq!(launch.login.log_verbose() == "none", marked.is_none());
         let first = launch
             .command
             .get_args()
             .find_map(|arg| arg.to_str()?.strip_prefix("LogVerbose="))
             .unwrap();
-        assert_eq!(first, marked.map_or("none".to_owned(), log_verbose));
+        assert_eq!(first, launch.login.log_verbose());
     }
 }
 
@@ -665,10 +662,8 @@ fn marks_come_first_and_only_where_the_program_can_have_them() {
 #[test]
 fn default_search_has_no_drive_relative_prefix() {
     let mut paths = Paths::new(None, None).unwrap();
-    assert!(
-        matches!(paths.resolve_program(None, None), Err(Error::InvalidConfig(error))
-        if error.fault() == SettingFault::ProgramNotFound)
-    );
+    assert!(matches!(paths.resolve_program(None, None), Err(error)
+        if error.fault() == SettingFault::ProgramNotFound));
 }
 
 #[test]
@@ -677,14 +672,14 @@ fn fixed_options_are_rejected_case_insensitively() {
     for name in ["port", "USER", "BatchMode", "ConnectTimeout", "LogVerbose"] {
         let error = SshConfig::new("example.invalid")
             .unwrap()
-            .port(crate::Port::new(2222).unwrap())
+            .port(crate::settings::Port::new(2222).unwrap())
             .user("alice")
             .unwrap()
             .option(name, "ignored")
             .unwrap()
             .command(timeout)
             .unwrap_err();
-        assert!(matches!(error, Error::InvalidConfig(e)
+        assert!(matches!(error, e
             if e.fault() == SettingFault::AlreadySet));
     }
     SshConfig::new("h")
@@ -739,7 +734,7 @@ fn custom_askpass_checks_the_helper_without_predicting_the_prompt() {
         (".", SettingFault::NotAFile),
     ] {
         let error = config(path.into()).validate().unwrap_err();
-        assert!(matches!(error, Error::InvalidConfig(e)
+        assert!(matches!(error, e
             if e.setting() == Setting::Askpass && e.fault() == fault));
     }
 }
@@ -765,7 +760,7 @@ fn path_search_skips_a_program_only_others_can_execute() {
         .environment([("PATH", search)])
         .unwrap();
     let error = config.clone().program(first).validate().unwrap_err();
-    assert!(matches!(error, Error::InvalidConfig(e)
+    assert!(matches!(error, e
         if e.setting() == Setting::Program && e.fault() == SettingFault::NotExecutable));
     let found = config.program(name).validate().unwrap();
     assert_eq!(found.0.program.0.as_ref(), own);
@@ -790,7 +785,7 @@ fn accepting_new_keys_checks_the_destination_without_creating_it() {
     // The parent is there, but `ssh` could never write a file of these names.
     for name in ["keys/", "keys/."] {
         let error = config.clone().known_hosts(dir.join(name)).validate();
-        assert!(matches!(error, Err(Error::InvalidConfig(e))
+        assert!(matches!(error, Err(e)
             if e.setting() == Setting::KnownHosts && e.fault() == SettingFault::NotAFile));
     }
     let file = dir.join("keys");
@@ -818,13 +813,10 @@ fn pinned_search_and_child_agree_and_report_the_failed_candidate() {
         .into_command();
     assert_eq!(command.get_current_dir(), Some(dir));
     assert_eq!(Path::new(command.get_program()), exe);
-    let Error::InvalidConfig(e) = config
+    let e = config
         .program("missing-ssh-fixture")
         .validate()
-        .unwrap_err()
-    else {
-        panic!()
-    };
+        .unwrap_err();
     let (index, cause) = e.candidate().unwrap();
     assert_eq!(index.get(), 0);
     assert_eq!(cause.fault(), SettingFault::Unreadable);
@@ -867,4 +859,14 @@ fn built_in_lookup_also_sees_unrelated_inherited_names() {
             .get_envs()
             .any(|(k, v)| k == "EXTRA" && v == Some(OsStr::new("visible")))
     );
+}
+
+#[test]
+fn standalone_settings_hide_paths() {
+    let key = Auth::Key {
+        path: "secret-path".into(),
+        passphrase: None,
+    };
+    let file = SshConfigFile::File("secret-path".into());
+    assert!(!format!("{key:?}{key:#?}{file:?}{file:#?}").contains("secret-path"));
 }

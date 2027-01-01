@@ -71,7 +71,7 @@ fn files_of_every_awkward_size_survive_the_round_trip() {
         let content = pattern(size);
         let path = dir.remote("file");
         assert_eq!(
-            sftp.upload(&path, content.as_slice()).unwrap().get(),
+            sftp.upload(&path, content.as_slice()).unwrap().end.get(),
             size as u64
         );
         assert!(fs::read(dir.path("file")).unwrap() == content, "{size}");
@@ -180,8 +180,8 @@ fn metadata_and_names() {
     sftp.set_permissions(&file, Mode::new(0o640)).unwrap();
     let times = AttrPatch {
         times: Some(Times {
-            accessed: straumr_sftp::model::UnixSeconds::new(1_000_000_000u32),
-            modified: straumr_sftp::model::UnixSeconds::new(1_100_000_000u32),
+            accessed: straumr_sftp::UnixSeconds::new(1_000_000_000u32),
+            modified: straumr_sftp::UnixSeconds::new(1_100_000_000u32),
         }),
         ..AttrPatch::default()
     };
@@ -211,8 +211,8 @@ fn metadata_and_names() {
         assert_eq!(
             owner,
             Some(Owner {
-                uid: straumr_sftp::model::UserId::new(uid),
-                gid: straumr_sftp::model::GroupId::new(gid)
+                uid: straumr_sftp::UserId::new(uid),
+                gid: straumr_sftp::GroupId::new(gid)
             }),
             "{path}"
         );
@@ -491,7 +491,7 @@ fn transfers_resume_after_the_server_is_killed() {
         )
         .unwrap_err();
     assert!(
-        matches!(&error, Error::Closed(f) if f.signal() == Some(straumr_sftp::model::SignalNumber::new(9))),
+        matches!(&error, Error::Closed(f) if f.signal() == Some(straumr_sftp::SignalNumber::new(9))),
         "{error}"
     );
     assert!(!sftp.is_usable());
@@ -506,7 +506,7 @@ fn transfers_resume_after_the_server_is_killed() {
             &mut down,
         )
         .unwrap();
-    assert_eq!(size.get(), 20_000_000);
+    assert_eq!(size.end.get(), 20_000_000);
     assert!(fs::read(dir.path("local")).unwrap() == content);
 
     let mut up = UploadCheckpoint::default();
@@ -533,7 +533,7 @@ fn transfers_resume_after_the_server_is_killed() {
             &mut up,
         )
         .unwrap();
-    assert_eq!(size.get(), 20_000_000);
+    assert_eq!(size.end.get(), 20_000_000);
     assert!(fs::read(dir.path("up")).unwrap() == content);
 }
 

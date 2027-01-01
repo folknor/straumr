@@ -1,7 +1,7 @@
 //! Attribute and extension payloads.
 use super::*;
 impl AttrPatch {
-    pub(super) fn encode(&self, out: &mut RequestBody<'_>) -> Result<()> {
+    pub(super) fn encode(&self, out: &mut RequestBody<'_>) -> Result<(), RequestTooLong> {
         let mut flags = 0;
         for (present, flag) in [
             (self.size.is_some(), ATTR_SIZE),
@@ -40,16 +40,16 @@ impl AttrPatch {
     }
 }
 impl Attrs {
-    pub(super) fn decode(r: &mut Reader<'_>) -> Result<Self> {
+    pub(super) fn decode(r: &mut Reader<'_>) -> Result<Self, Violation> {
         let flags = r.u32()?;
         if flags & !ATTR_KNOWN != 0 {
-            return Err(protocol(Violation::AttributeFlags(
+            return Err(Violation::AttributeFlags(
                 crate::model::AttributeFlags::new(flags),
-            )));
+            ));
         }
         let mut attrs = Self::default();
         if flags & ATTR_SIZE != 0 {
-            attrs.size = Some(crate::ByteCount::new(r.u64()?));
+            attrs.size = Some(crate::model::ByteCount::new(r.u64()?));
         }
         if flags & ATTR_UIDGID != 0 {
             attrs.owner = Some(Owner {
@@ -87,7 +87,7 @@ impl Attrs {
 
 impl Limits {
     /// Parse the payload of the reply to [`Request::Limits`].
-    pub fn decode(payload: &[u8]) -> Result<Self> {
+    pub fn decode(payload: &[u8]) -> Result<Self, Violation> {
         let mut r = Reader(payload);
         let mut next = || r.u64().map(std::num::NonZeroU64::new);
         let limits = Self {
@@ -103,7 +103,7 @@ impl Limits {
 
 impl StatVfs {
     /// Parse the payload of the reply to [`Request::StatVfs`].
-    pub fn decode(payload: &[u8]) -> Result<Self> {
+    pub fn decode(payload: &[u8]) -> Result<Self, Violation> {
         let mut r = Reader(payload);
         let vfs = Self {
             block_size: crate::model::ByteCount::new(r.u64()?),

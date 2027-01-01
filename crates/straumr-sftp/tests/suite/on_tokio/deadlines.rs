@@ -1,96 +1,5 @@
 use super::*;
 
-#[test]
-fn time_limits_hold() {
-    run(async {
-        let options = SessionOptions {
-            connect_timeout: straumr_sftp::SessionTimeout::new(Duration::from_millis(200)).unwrap(),
-            ..quick()
-        };
-        let started = Instant::now();
-        let mut command = straumr_test_support::HostTool::Sleep.command();
-        command.arg("30");
-        let error = Sftp::from_command(command, options).await.unwrap_err();
-        assert!(matches!(error, Error::TimedOut { .. }), "{error}");
-
-        let mut sftp = connect().await;
-        sftp.set_deadline(Duration::from_millis(200));
-        let error = sftp
-            .download_with(
-                common::remote("/dev/zero"),
-                tokio::io::sink(),
-                &DownloadOptions {
-                    length: straumr_sftp::Length::UntilEof,
-                    ..DownloadOptions::default()
-                },
-                &mut DownloadCheckpoint::default(),
-            )
-            .await
-            .unwrap_err();
-        assert!(matches!(error, Error::TimedOut { .. }), "{error}");
-        assert!(matches!(
-            sftp.stat(common::remote("/")).await,
-            Err(Error::Disconnected)
-        ));
-        assert!(started.elapsed() < Duration::from_secs(3));
-    });
-}
-
-#[test]
-fn the_deadline_wakes_an_upload_that_waits_for_its_source() {
-    run(async {
-        let mut sftp = connect().await;
-        let dir = Scratch::new();
-        let (source, _writer) = tokio::io::duplex(10);
-        sftp.set_deadline(Duration::from_millis(100));
-        let path = dir.remote("f");
-        let (sftp, result) = is_woken(async move {
-            let result = sftp.upload(path, source).await;
-            (sftp, result)
-        })
-        .await;
-        assert!(matches!(result, Err(Error::TimedOut { .. })));
-        assert!(!sftp.is_usable());
-    });
-}
-
-/// A deadline no timer can be set for is still only a distant one, for a source
-/// and a sink that both make the session wait: their pipes hold ten bytes of the
-/// thousand, and whoever has the other end runs only while the session waits.
-#[test]
-fn the_last_instant_of_the_clock_is_a_usable_deadline() {
-    run(async {
-        let mut sftp = connect().await;
-        let dir = Scratch::new();
-        sftp.set_deadline(Duration::MAX - Duration::from_nanos(1));
-        let content = pattern(1000);
-
-        let (source, mut writer) = tokio::io::duplex(10);
-        // The end of the source comes with the end of this.
-        let write = async {
-            let written = writer.write_all(&content).await;
-            drop(writer);
-            written
-        };
-        let upload = sftp.upload(dir.remote("f"), source);
-        let (sent, written) = straumr_test_support::join_woken!(upload, write);
-        written.unwrap();
-        assert_eq!(sent.unwrap().get(), 1000);
-
-        let (sink, mut reader) = tokio::io::duplex(10);
-        let mut got = Vec::new();
-        let (options, mut checkpoint) = (DownloadOptions::default(), DownloadCheckpoint::default());
-        let (received, read) = straumr_test_support::join_woken!(
-            sftp.download_with(dir.remote("f"), sink, &options, &mut checkpoint),
-            reader.read_to_end(&mut got)
-        );
-        received.unwrap();
-        read.unwrap();
-        assert!(got == content);
-        sftp.close().await.unwrap();
-    });
-}
-
 /// Never has anything, and notes when it is asked.
 struct Silent<'a>(&'a mut Vec<tokio::time::Instant>);
 
@@ -163,7 +72,7 @@ async fn mute(peers: &Peers, options: SessionOptions) -> Sftp {
 }
 
 /// Whatever the operation has to wait for, the clock wakes it at the end.
-async fn is_woken<T>(operation: impl Future<Output = T>) -> T {
+pub(super) async fn is_woken<T>(operation: impl Future<Output = T>) -> T {
     straumr_test_support::woken_within(straumr_test_support::patience(), operation)
         .await
         .expect("woken by the clock")
@@ -240,64 +149,6 @@ fn a_moved_clock_wakes_every_wait_for_the_server() {
             ),
             "{error}"
         );
-
-        let dir = Scratch::new();
-        let marker = dir.path("marker");
-        let clock = HandClock::new();
-        let command = common::process(common::STAYS, &marker);
-        let sftp = Sftp::from_command(command, on(&clock)).await.unwrap();
-        let begun = clock.time();
-        let input_ended = marker.clone();
-        let _mover = clock.run_out(
-            straumr_test_support::Wait::One(quick().shutdown_timeout.get()),
-            move || input_ended.exists(),
-        );
-        is_woken(sftp.close()).await.unwrap();
-        assert!(marker.exists());
-        assert_eq!(
-            (clock.time() - begun).unwrap(),
-            quick().shutdown_timeout.get()
-        );
-
-        let clock = HandClock::new();
-        let command = common::process(common::HANGS_UP, &marker);
-        let mut sftp = Sftp::from_command(command, on(&clock)).await.unwrap();
-        let begun = clock.time();
-        let _mover = clock.run_out(
-            straumr_test_support::Wait::One(quick().last_words_timeout.get()),
-            || true,
-        );
-        let error = is_woken(async move { sftp.stat(common::remote("/a")).await })
-            .await
-            .unwrap_err();
-        assert!(matches!(error, Error::Closed(_)), "{error}");
-        assert_eq!(
-            (clock.time() - begun).unwrap(),
-            quick().last_words_timeout.get()
-        );
-        assert_eq!(clock.pending().len(), 0);
-
-        // The same while connecting.
-        let clock = HandClock::new();
-        let begun = clock.time();
-        let _mover = clock.run_out(
-            straumr_test_support::Wait::One(quick().last_words_timeout.get()),
-            || true,
-        );
-        let command = common::shell(common::NEVER_SPEAKS, &marker);
-        let options = on(&clock);
-        let error = is_woken(async move { Sftp::from_command(command, options).await })
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(&error, Error::Connect(failure) if failure.exit_code().is_none()),
-            "{error}"
-        );
-        assert_eq!(
-            (clock.time() - begun).unwrap(),
-            quick().last_words_timeout.get()
-        );
-        assert_eq!(clock.pending().len(), 0);
     });
 }
 

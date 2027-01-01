@@ -15,6 +15,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &UploadOptions::default(),
         &mut UploadCheckpoint::default(),
     )?;
-    println!("Uploaded {sent} bytes");
+    println!("Uploaded {} bytes", sent.end);
     Ok(())
 }

@@ -2,6 +2,7 @@
 
 use straumr_sftp::proto::init as opening;
 
+use super::served::play;
 use super::*;
 use crate::common::{attrs, fields, quick, remote};
 
@@ -92,7 +93,7 @@ fn a_packet_is_a_request_and_nothing_more() {
 fn a_server_that_fails_after_its_last_answer_fails_the_test() {
     let last = |then: fn() -> io::Result<()>| {
         panic_text(move || {
-            let mut sftp = scripted(quick(), move |read, write| {
+            let mut sftp = scripted(Driver::Blocking, quick(), move |read, write| {
                 send(write, &version(&[]))?;
                 let request = expect_request(read)?;
                 send(write, &attrs(request.id, 1, 1))?;
@@ -112,7 +113,11 @@ fn a_server_that_fails_after_its_last_answer_fails_the_test() {
 /// The client only finds that there is no session.
 #[test]
 fn a_server_that_fails_while_a_client_connects_says_why() {
-    let said = panic_text(|| drop(scripted(quick(), |_, _| panic!("its own words"))));
+    let said = panic_text(|| {
+        drop(scripted(Driver::Blocking, quick(), |_, _| {
+            panic!("its own words")
+        }));
+    });
     assert_eq!(said, "its own words");
 }
 

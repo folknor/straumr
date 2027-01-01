@@ -13,10 +13,24 @@ use std::time::Duration;
 
 use straumr_base::wipe::Zeroizing;
 
-use crate::SessionTimeout;
-use crate::error::{Error, RequiredBy, Result, Setting, SettingFault};
 use crate::local::{Anchor, LocalPath, bind};
-use crate::login::{ConfigSource, Marking, Plan, log_verbose};
+use crate::settings::{InvalidConfig, RequiredBy, SessionTimeout, Setting, SettingFault};
+use login::{ConfigSource, Marking, Plan};
+pub use login::{LoginEvidence, LoginGap, LoginMarks};
+pub use rejected::RejectedOption;
+use rejected::TIMEOUT;
+
+pub(crate) mod login;
+mod rejected;
+
+/// Which program the driver tried to start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProgramChoice {
+    /// Default SSH command.
+    DefaultSsh,
+    /// Explicit program or custom command.
+    Configured,
+}
 
 /// A password or a passphrase. Its `Debug` output hides the value, and dropping it overwrites
 /// the value with zeros. That does not reach the copies in the environment that each `ssh` is
@@ -26,32 +40,32 @@ pub struct Secret(Zeroizing<String>);
 
 impl Secret {
     /// Check a password before storing it in a configuration.
-    pub fn password(value: impl Into<String>) -> Result<Self> {
+    pub fn password(value: impl Into<String>) -> Result<Self, InvalidConfig> {
         Self::checked(value, Setting::Password)
     }
 
     /// Check a private key passphrase before storing it in a configuration.
-    pub fn passphrase(value: impl Into<String>) -> Result<Self> {
+    pub fn passphrase(value: impl Into<String>) -> Result<Self, InvalidConfig> {
         Self::checked(value, Setting::Passphrase)
     }
 
     /// OpenSSH readpass.c ssh_askpass reads one line of at most 1023 bytes and drops the rest without
     /// a word, so anything longer would be sent wrong.
-    fn checked(value: impl Into<String>, setting: Setting) -> Result<Self> {
+    fn checked(value: impl Into<String>, setting: Setting) -> Result<Self, InvalidConfig> {
         let secret = Self(Zeroizing::new(value.into()));
         use crate::limits::SECRET_BYTES;
         let fault = if secret.0.is_empty() {
             SettingFault::Empty
         } else if secret.0.len() > SECRET_BYTES {
             SettingFault::TooLong {
-                max: crate::ByteCount::new(SECRET_BYTES as u64),
+                max: crate::model::ByteCount::new(SECRET_BYTES as u64),
             }
         } else if secret.0.contains(['\r', '\n', '\0']) {
             SettingFault::LineBreakOrNul
         } else {
             return Ok(secret);
         };
-        Err(Error::config(setting, fault))
+        Err(InvalidConfig::new(setting, fault))
     }
 }
 
@@ -171,18 +185,6 @@ impl std::fmt::Debug for SshConfigFile {
     }
 }
 
-#[test]
-fn standalone_settings_hide_paths() {
-    let key = Auth::Key {
-        path: "secret-path".into(),
-        passphrase: None,
-    };
-    let file = SshConfigFile::File("secret-path".into());
-    assert!(!format!("{key:?}{key:#?}{file:?}{file:#?}").contains("secret-path"));
-}
-
-use crate::options::{RejectedOption, TIMEOUT};
-
 /// How to reach a server with the system's `ssh`.
 ///
 /// `ssh` never asks the terminal for anything. Whatever it would ask for and
@@ -196,7 +198,7 @@ use crate::options::{RejectedOption, TIMEOUT};
 #[derive(Clone)]
 pub struct SshConfig {
     host: Host,
-    port: Option<crate::Port>,
+    port: Option<crate::settings::Port>,
     user: Option<User>,
     auth: Auth,
     known_hosts: Option<PathBuf>,
@@ -256,7 +258,7 @@ pub struct SshCommand {
 struct CommandTemplate {
     working_directory: Option<PathBuf>,
     program: ResolvedProgram,
-    program_choice: crate::ProgramChoice,
+    program_choice: crate::ssh::ProgramChoice,
     args: Vec<OsString>,
     environment: Variables,
     askpass: PromptPlan,
@@ -270,13 +272,13 @@ struct CommandTemplate {
 struct OptionName(String);
 impl OptionName {
     fn matches(&self, name: &str) -> bool {
-        crate::options::same(&self.0, name)
+        crate::ssh::rejected::same(&self.0, name)
     }
     fn leaks(&self) -> bool {
         self.matches("SendEnv") || self.matches("Include")
     }
     fn accumulates(name: &str) -> bool {
-        crate::options::same(name, "IdentityFile")
+        crate::ssh::rejected::same(name, "IdentityFile")
     }
 }
 #[derive(Clone, Copy)]
@@ -303,7 +305,7 @@ struct Inherited(String);
 pub struct User(String);
 impl User {
     /// Check the user name before selecting authentication.
-    pub fn new(user: impl AsRef<str>) -> Result<Self> {
+    pub fn new(user: impl AsRef<str>) -> Result<Self, InvalidConfig> {
         check_user(user.as_ref())
     }
 }
@@ -326,14 +328,16 @@ struct Variables(Vec<(OsString, OsString)>);
 struct ResolvedProgram(LocalPath);
 
 impl Variables {
-    fn checked(vars: impl IntoIterator<Item = (OsString, OsString)>) -> Result<Self> {
+    fn checked(
+        vars: impl IntoIterator<Item = (OsString, OsString)>,
+    ) -> Result<Self, InvalidConfig> {
         let mut unique = std::collections::BTreeMap::new();
         for (index, (key, value)) in vars.into_iter().enumerate() {
             if key.is_empty()
                 || key.as_encoded_bytes().iter().any(|b| matches!(b, 0 | b'='))
                 || value.as_encoded_bytes().contains(&0)
             {
-                return Err(Error::config(
+                return Err(InvalidConfig::new(
                     Setting::EnvironmentEntry(crate::model::EnvironmentIndex::new(index)),
                     SettingFault::InvalidEnvironment,
                 ));
@@ -387,7 +391,7 @@ impl SshCommand {
             .env("SSH_ASKPASS_REQUIRE", "force");
         self.template.askpass.render(&mut command);
         if log_verbose.is_none() {
-            crate::process::pipe_stdio(&mut command);
+            pipe_stdio(&mut command);
         }
         command
     }
@@ -415,11 +419,7 @@ impl SshCommand {
             marking,
             config: self.template.config,
         };
-        let marks = if marking == Marking::Enabled {
-            log_verbose(keys)
-        } else {
-            "none".to_owned()
-        };
+        let marks = login.log_verbose();
         SshLaunch {
             program_choice: self.template.program_choice,
             command: self.render(Some(&marks)),
@@ -428,9 +428,17 @@ impl SshCommand {
     }
 }
 
+/// The far ends of all three are what the drivers work with.
+pub(crate) fn pipe_stdio(command: &mut Command) {
+    command
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+}
+
 pub(crate) struct SshLaunch {
     pub(crate) command: Command,
-    pub(crate) program_choice: crate::ProgramChoice,
+    pub(crate) program_choice: crate::ssh::ProgramChoice,
     /// Even without marks the reader can collect option hints.
     pub(crate) login: Plan,
 }
@@ -438,7 +446,7 @@ pub(crate) struct SshLaunch {
 impl SshConfig {
     /// Connect to `host`: a DNS name, an address, or an alias from the
     /// configuration file.
-    pub fn new(host: impl AsRef<str>) -> Result<Self> {
+    pub fn new(host: impl AsRef<str>) -> Result<Self, InvalidConfig> {
         Ok(Self {
             host: check_host(host.as_ref())?,
             port: None,
@@ -457,18 +465,18 @@ impl SshConfig {
     }
 
     /// The port, instead of 22 or the configured one.
-    pub fn port(mut self, port: crate::Port) -> Self {
+    pub fn port(mut self, port: crate::settings::Port) -> Self {
         self.port = Some(port);
         self
     }
 
     /// The remote user name. An interior backslash, as in `DOMAIN\user`, works only
     /// with older clients: OpenSSH 10.6 and later refuse it on their command line, and the
-    /// connect fails with [`Error::Connect`]. With those, leave this unset and put
+    /// connect fails with [`Error::Connect`](crate::Error::Connect). With those, leave this unset and put
     /// the name as a literal `User` in an [`SshConfigFile`], with [`Auth::Default`]
     /// or [`Auth::Key`]. [`Auth::Password`] takes a checked name, so a password login
     /// under such a name is not possible with them.
-    pub fn user(mut self, user: impl AsRef<str>) -> Result<Self> {
+    pub fn user(mut self, user: impl AsRef<str>) -> Result<Self, InvalidConfig> {
         let user = User::new(user)?;
         match &mut self.auth {
             Auth::Password(name, _) => *name = user,
@@ -536,14 +544,14 @@ impl SshConfig {
     /// The `ssh` program to run. On Unix an executable `/usr/bin/ssh` takes
     /// precedence by default. Otherwise the default is the bare name `ssh`.
     /// Bare names are searched only in `PATH` at command preparation.
-    /// Missing programs fail with [`Error::InvalidConfig`]. Starting the
-    /// resolved executable can still fail with [`Error::Spawn`].
+    /// Missing programs fail with [`Error::InvalidConfig`](crate::Error::InvalidConfig). Starting the
+    /// resolved executable can still fail with [`Error::Spawn`](crate::Error::Spawn).
     ///
     /// With a shell script here, a password or passphrase needs
     /// [`AnswerSource::Helper`]: shells do not pass on the variable that carries
     /// it. Let it end in `exec ssh "$@"`: an `ssh` that is a child of the script is not
     /// recognised by what it says, and then a login that fails is
-    /// [`Error::Connect`]. So it is if the path has a `%`, or is so long that `ssh` cuts
+    /// [`Error::Connect`](crate::Error::Connect). So it is if the path has a `%`, or is so long that `ssh` cuts
     /// off the mark by which it is recognised. Since OpenSSH 10.0 the path is part of that
     /// mark, which has 127 bytes in all.
     pub fn program(mut self, path: impl Into<PathBuf>) -> Self {
@@ -558,30 +566,34 @@ impl SshConfig {
     ///
     /// Which names there are depends on the installed `ssh`. One that it does not know
     /// passes [`SshConfig::validate`] and fails the first connect with
-    /// [`Error::Connect`] and the message of `ssh`, before anything is sent.
+    /// [`Error::Connect`](crate::Error::Connect) and the message of `ssh`, before anything is sent.
     ///
     /// Options can run commands, which see the secret of the
     /// built-in askpass, so they must not come from an untrusted source.
     /// `SendEnv`, which could send that secret to the server, and `Include` are
     /// refused together with it. A `ProxyCommand` that does not end when its
     /// input does can outlive a killed `ssh`.
-    pub fn option(mut self, name: impl Into<String>, value: impl Into<String>) -> Result<Self> {
+    pub fn option(
+        mut self,
+        name: impl Into<String>,
+        value: impl Into<String>,
+    ) -> Result<Self, InvalidConfig> {
         let (name, value) = (name.into(), value.into());
         let index = crate::model::OptionIndex::new(self.options.len());
         if name.is_empty() {
-            return Err(Error::config(
+            return Err(InvalidConfig::new(
                 Setting::OptionName(index),
                 SettingFault::Empty,
             ));
         }
         if !name.bytes().all(|b| b.is_ascii_alphanumeric()) {
-            return Err(Error::config(
+            return Err(InvalidConfig::new(
                 Setting::OptionName(index),
                 SettingFault::NotAlphanumeric,
             ));
         }
         if value.contains(['\r', '\n', '\0']) {
-            return Err(Error::config(
+            return Err(InvalidConfig::new(
                 Setting::OptionValue(index),
                 SettingFault::LineBreakOrNul,
             ));
@@ -598,7 +610,7 @@ impl SshConfig {
     pub fn environment<K: Into<OsString>, V: Into<OsString>>(
         mut self,
         vars: impl IntoIterator<Item = (K, V)>,
-    ) -> Result<Self> {
+    ) -> Result<Self, InvalidConfig> {
         self.environment = Some(Variables::checked(
             vars.into_iter().map(|(k, v)| (k.into(), v.into())),
         )?);
@@ -623,7 +635,7 @@ impl SshConfig {
 
     /// Resolve local settings once for subsequent connections. Nothing is run for it, so
     /// the names given to [`SshConfig::option`] are not compared with those that `ssh` knows.
-    pub fn validate(&self) -> Result<ValidatedSshConfig> {
+    pub fn validate(&self) -> Result<ValidatedSshConfig, InvalidConfig> {
         // `ssh -G` would tell, but reads the configuration files like a connect does, and
         // runs every `Match exec` in them. Asked only where there are no such files, the
         // same mistake would be found here or there depending on a setting that has nothing
@@ -633,14 +645,14 @@ impl SshConfig {
 
     /// Check the settings and build the command. Its standard streams are
     /// pipes.
-    pub fn command(&self, connect_timeout: SessionTimeout) -> Result<SshCommand> {
+    pub fn command(&self, connect_timeout: SessionTimeout) -> Result<SshCommand, InvalidConfig> {
         Ok(SshCommand {
             template: self.template()?,
             connect_timeout,
         })
     }
 
-    fn template(&self) -> Result<CommandTemplate> {
+    fn template(&self) -> Result<CommandTemplate, InvalidConfig> {
         let host = &self.host;
         let options = Options(&self.options);
         let mut paths = Paths::new(self.base.as_deref(), self.working_directory.as_deref())?;
@@ -725,16 +737,16 @@ impl SshConfig {
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                         let parent = file
                             .parent()
-                            .ok_or_else(|| Error::config(setting, SettingFault::NotAFile))?;
+                            .ok_or_else(|| InvalidConfig::new(setting, SettingFault::NotAFile))?;
                         if !parent
                             .metadata()
-                            .map_err(|e| Error::unreadable(setting, e))?
+                            .map_err(|e| InvalidConfig::unreadable(setting, e))?
                             .is_dir()
                         {
-                            return Err(Error::config(setting, SettingFault::NotAFile));
+                            return Err(InvalidConfig::new(setting, SettingFault::NotAFile));
                         }
                     }
-                    Err(e) => return Err(Error::unreadable(setting, e)),
+                    Err(e) => return Err(InvalidConfig::unreadable(setting, e)),
                 }
             }
             set("UserKnownHostsFile", &word.0);
@@ -753,7 +765,7 @@ impl SshConfig {
         );
         for (index, (name, value)) in options.0.iter().enumerate() {
             if fixed.iter().any(|key| name.matches(key)) {
-                return Err(Error::config(
+                return Err(InvalidConfig::new(
                     Setting::OptionName(crate::model::OptionIndex::new(index)),
                     SettingFault::AlreadySet,
                 ));
@@ -776,9 +788,9 @@ impl SshConfig {
             working_directory: self.working_directory.clone(),
             program,
             program_choice: if self.program.is_none() {
-                crate::ProgramChoice::DefaultSsh
+                crate::ssh::ProgramChoice::DefaultSsh
             } else {
-                crate::ProgramChoice::Configured
+                crate::ssh::ProgramChoice::Configured
             },
             args,
             environment,
@@ -791,13 +803,13 @@ impl SshConfig {
     /// In isolated mode, also inherit this trusted parent variable when present.
     /// Validation snapshots its value. Variables can control program loading or
     /// expose credentials to subprocesses. Use portable ASCII identifiers.
-    pub fn inherit_env(mut self, name: impl Into<String>) -> Result<Self> {
+    pub fn inherit_env(mut self, name: impl Into<String>) -> Result<Self, InvalidConfig> {
         let name = name.into();
         if name.is_empty()
             || name.as_bytes()[0].is_ascii_digit()
             || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
         {
-            return Err(Error::config(
+            return Err(InvalidConfig::new(
                 Setting::EnvironmentName(crate::model::EnvironmentIndex::new(self.extra_env.len())),
                 SettingFault::InvalidIdentifier,
             ));
@@ -810,7 +822,7 @@ impl SshConfig {
         clippy::disallowed_methods,
         reason = "the process snapshot is the default input at preparation"
     )]
-    fn variables(&self) -> Result<Variables> {
+    fn variables(&self) -> Result<Variables, InvalidConfig> {
         match &self.environment {
             Some(vars) => Ok(vars.clone()),
             None => Variables::checked(std::env::vars_os()),
@@ -838,8 +850,8 @@ use authentication::{asked_host, passphrase_prompts};
 mod resolution;
 use resolution::*;
 
-fn required(setting: Setting, by: RequiredBy) -> Error {
-    Error::config(setting, SettingFault::Required(by))
+fn required(setting: Setting, by: RequiredBy) -> InvalidConfig {
+    InvalidConfig::new(setting, SettingFault::Required(by))
 }
 
 fn null_device() -> &'static str {
@@ -852,11 +864,11 @@ struct Host {
     raw: String,
     v6: Option<(Ipv6Addr, Option<String>)>,
 }
-fn check_host(host: &str) -> Result<Host> {
+fn check_host(host: &str) -> Result<Host, InvalidConfig> {
     if host.is_empty() {
-        return Err(Error::config(Setting::Host, SettingFault::Empty));
+        return Err(InvalidConfig::new(Setting::Host, SettingFault::Empty));
     }
-    let bad = || Error::config(Setting::Host, SettingFault::NotAHost);
+    let bad = || InvalidConfig::new(Setting::Host, SettingFault::NotAHost);
     if host.contains(':') {
         let (address, scope) = host
             .split_once('%')
@@ -889,18 +901,18 @@ fn check_host(host: &str) -> Result<Host> {
             v6: None,
         })
     } else {
-        Err(Error::config(Setting::Host, SettingFault::NotAHost))
+        Err(InvalidConfig::new(Setting::Host, SettingFault::NotAHost))
     }
 }
 
 /// Enforce the shell syntax restrictions even with older ssh clients.
-fn check_user(user: &str) -> Result<User> {
+fn check_user(user: &str) -> Result<User, InvalidConfig> {
     let bad = |c: char| c.is_control() || "'`\";&<>|(){}$*?[]".contains(c);
     if user.is_empty() {
-        return Err(Error::config(Setting::User, SettingFault::Empty));
+        return Err(InvalidConfig::new(Setting::User, SettingFault::Empty));
     }
     if user.starts_with('-') || user.ends_with('\\') || user.contains(bad) || user.contains(" -") {
-        return Err(Error::config(Setting::User, SettingFault::UnsafeText));
+        return Err(InvalidConfig::new(Setting::User, SettingFault::UnsafeText));
     }
     Ok(User(user.into()))
 }

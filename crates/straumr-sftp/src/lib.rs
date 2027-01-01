@@ -2,77 +2,65 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+// The layers, each of which uses only those before it: `limits`, `text`, `cause`, `model`,
+// `telemetry`, `proto`, `session`, `locks`, `local`, `settings`, `ssh`, `process`, `transport`,
+// `client`, and the drivers with `api`. Up to `transport` a textlint holds them to that, for which
+// a path names the module that owns the item, and never the root of the crate.
 mod api;
-mod change;
+mod cause;
 mod client;
 mod driver;
-mod error;
 mod limits;
 mod local;
 mod locks;
-mod login;
-pub mod model;
-mod options;
+mod model;
 mod process;
-mod reports;
-pub use process::{Capture, Collection, PipeStage, ProcessReport, Retention, Stream, Termination};
+pub mod proto;
 pub mod session;
-pub use options::RejectedOption;
-pub use session::{DirHandle, FileHandle};
+mod settings;
 mod ssh;
-/// Which program the driver tried to start.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProgramChoice {
-    /// Default SSH command.
-    DefaultSsh,
-    /// Explicit program or custom command.
-    Configured,
-}
+pub mod telemetry;
 mod text;
+mod transport;
+
+// Every item has one path. What the sessions of the drivers give and take is here, the messages
+// of the protocol are in `proto`, and the session without a driver is in `session`.
+pub use cause::IoCause;
+#[doc(hidden)]
+pub use client::read_login;
+pub use client::{
+    Capability, Change, ChangePolicy, DirEntry, DownloadCheckpoint, DownloadOptions, DroppedChange,
+    DroppedChanges, Durability, Error, ErrorKind, ErrorMetadata, Expired, FileEvidence,
+    InternalFault, InterruptedUpload, Leftover, Length, Limit, Mutation, Outcome, Overwrite,
+    Placement, Provenance, Publication, RemoteFile, Result, Snapshot, Transferred,
+    UploadCheckpoint, UploadMode, UploadOptions, WriteProgress,
+};
+pub use driver::blocking::Sftp;
 #[cfg(feature = "tokio")]
 pub use driver::tokio;
-pub mod proto;
-mod transport;
-mod types;
-
-pub use crate::model::{ChangeId, RequestId};
-pub use change::{DroppedChange, DroppedChanges, Mutation, Outcome, Placement, WriteProgress};
-pub use client::transfer::{
-    ChangePolicy, DownloadCheckpoint, DownloadOptions, Durability, InterruptedUpload, Leftover,
-    Length, Overwrite, Provenance, Publication, UploadCheckpoint, UploadMode, UploadOptions,
+pub use local::{LocalFault, LocalOp, LocalPath, LocalPathFault};
+pub use model::*;
+pub use process::{
+    Capture, Collection, Failure, PipeFailure, PipeStage, ProcessReport, Retention, StopFailure,
+    Stream, Termination,
 };
-pub use client::{FileEvidence, RemoteFile};
-pub use driver::blocking::Sftp;
-pub use error::{
-    Capability, Change, Error, ErrorKind, ErrorMetadata, Expired, Failure, InternalFault,
-    InvalidConfig, IoCause, Limit, LocalFault, LocalOp, LocalPathFault, Mismatch, Op, PathFault,
-    PipeFailure, PipeOp, RequiredBy, Result, Setting, SettingFault, StopFailure, StopOp, Timeout,
-    Violation,
+pub use proto::extension::{Extension, Extensions};
+pub use proto::operation::Op;
+pub use proto::status::Status;
+pub use proto::violation::{Mismatch, Violation};
+pub use session::opening::LimitNegotiation;
+pub use settings::{
+    ChunkSize, InvalidConfig, Port, RequiredBy, SessionOptions, SessionTimeout, Setting,
+    SettingFault, TransferLimits, TransferWindow,
 };
-pub use local::LocalPath;
-#[doc(hidden)]
-pub use login::read_login;
-pub use login::{LoginEvidence, LoginGap, LoginMarks};
-pub use model::{
-    AttrPatch, Attrs, ByteCount, Confirmed, EntryLimit, FileType, Forgotten, Limits, ListingBytes,
-    Mode, Offset, OpenOptions, Owner, Port, ReadLength, ReplyCount, StatVfs, Submitted, Times,
-    UnixSeconds, WriteLength,
-};
-pub use model::{PathPair, RemoteName, RemotePath, SymlinkTarget};
-pub use proto::{Extension, ExtensionRecord, Extensions};
 pub use ssh::{
-    AnswerSource, Auth, HostKeyPolicy, ISOLATED_ENVIRONMENT, Secret, SshCommand, SshConfig,
-    SshConfigFile, User, ValidatedSshConfig,
+    AnswerSource, Auth, HostKeyPolicy, ISOLATED_ENVIRONMENT, LoginEvidence, LoginGap, LoginMarks,
+    ProgramChoice, RejectedOption, Secret, SshCommand, SshConfig, SshConfigFile, User,
+    ValidatedSshConfig,
 };
 pub use straumr_base::WithCauses;
 /// For `entropy::EntropySource`, which [`SessionOptions::entropy`] takes.
 pub use straumr_base::entropy;
 pub use straumr_base::time::{Clock, Sleep};
-pub use straumr_host::ProcessId;
+pub use straumr_host::{ProcessId, ProcessStopOp as StopOp};
 pub use text::ForeignText;
-pub use types::{
-    ChunkSize, DirEntry, LimitNegotiation, SessionOptions, SessionTimeout, TransferLimits,
-    TransferWindow,
-};
-
-pub mod telemetry;

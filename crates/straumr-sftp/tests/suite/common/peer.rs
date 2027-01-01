@@ -6,11 +6,11 @@
 //! that goes without the opening message. An operation may be given up at any point, but a test
 //! that gives up the connection in the middle of a request brings pipes of its own.
 
-use std::io::{self, PipeReader, PipeWriter, Read, Write};
+use std::io::{self, Read, Write};
 use std::thread::{self, JoinHandle};
 
 use straumr_sftp::proto::{MAX_PACKET, kinds as kind};
-use straumr_sftp::{Result, SessionOptions, Sftp};
+use straumr_sftp::{Result, SessionOptions};
 use straumr_test_support::{joined, patience};
 
 #[cfg(feature = "tokio")]
@@ -20,7 +20,11 @@ use super::{split, version};
 #[cfg(feature = "tokio")]
 pub use on_tokio::*;
 
+mod served;
 mod tests;
+
+pub(crate) use served::on_both;
+pub use served::{Driver, Served};
 
 /// The kind of a request and its ID.
 const SHORTEST: usize = 1 + 4;
@@ -113,26 +117,26 @@ fn unless_gone(written: io::Result<()>) -> io::Result<bool> {
 }
 
 /// The next request, or nothing if the client has gone.
-pub fn read_request(from: &mut impl Read) -> io::Result<Option<Seen>> {
+pub fn read_request(from: &mut (impl Read + ?Sized)) -> io::Result<Option<Seen>> {
     let mut packet = Vec::new();
-    from.by_ref().take(4).read_to_end(&mut packet)?;
+    Read::take(&mut *from, 4).read_to_end(&mut packet)?;
     if packet.is_empty() {
         return Ok(None);
     }
     if let Some(length) = packet.first_chunk() {
         let length = body_length(*length)?;
-        from.by_ref().take(length as u64).read_to_end(&mut packet)?;
+        Read::take(&mut *from, length as u64).read_to_end(&mut packet)?;
     }
     Seen::parse(&packet).map(Some)
 }
 
 /// The next request, from a client that has to make one.
-pub fn expect_request(from: &mut impl Read) -> io::Result<Seen> {
+pub fn expect_request(from: &mut (impl Read + ?Sized)) -> io::Result<Seen> {
     read_request(from)?.ok_or_else(|| invalid("the client has gone without a request".to_owned()))
 }
 
 /// Whether the client still reads.
-pub fn send(to: &mut impl Write, bytes: &[u8]) -> io::Result<bool> {
+pub fn send(to: &mut (impl Write + ?Sized), bytes: &[u8]) -> io::Result<bool> {
     unless_gone(to.write_all(bytes))
 }
 
@@ -164,69 +168,13 @@ impl Drop for Peer {
     }
 }
 
-/// A session and the server that a test plays for it, which ends with it.
-pub struct Served {
-    // In this order: the server waits for the client to go.
-    client: Sftp,
-    _server: Peer,
-}
-
-impl Served {
-    pub fn close(self) -> Result<()> {
-        self.client.close()
-    }
-}
-
-impl std::ops::Deref for Served {
-    type Target = Sftp;
-
-    fn deref(&self) -> &Sftp {
-        &self.client
-    }
-}
-
-impl std::ops::DerefMut for Served {
-    fn deref_mut(&mut self) -> &mut Sftp {
-        &mut self.client
-    }
-}
-
-impl std::fmt::Debug for Served {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.client.fmt(f)
-    }
-}
-
-/// Who plays the server at one end of two pipes, and the other ends. Variables are dropped from
-/// the last to the first, so the server comes first: it waits for the others to go.
-fn play(
-    server: impl FnOnce(&mut PipeReader, &mut PipeWriter) -> io::Result<()> + Send + 'static,
-) -> (Peer, PipeReader, PipeWriter) {
-    let (mut server_read, client_write) = io::pipe().unwrap();
-    let (client_read, mut server_write) = io::pipe().unwrap();
-    let peer = Peer::start(move || server(&mut server_read, &mut server_write));
-    (peer, client_read, client_write)
-}
-
-fn connect(
-    options: SessionOptions,
-    server: impl FnOnce(&mut PipeReader, &mut PipeWriter) -> io::Result<()> + Send + 'static,
-) -> Result<Served> {
-    let (peer, read, write) = play(server);
-    // If no session comes about, the server is waited for here.
-    let client = Sftp::from_io(read, write, None, options)?;
-    Ok(Served {
-        client,
-        _server: peer,
-    })
-}
-
 /// Connect to a server that runs `script` after reading the opening message.
 pub fn scripted(
+    driver: Driver,
     options: SessionOptions,
-    script: impl FnOnce(&mut PipeReader, &mut PipeWriter) -> io::Result<()> + Send + 'static,
+    script: impl FnOnce(&mut dyn Read, &mut dyn Write) -> io::Result<()> + Send + 'static,
 ) -> Result<Served> {
-    connect(options, |read, write| {
+    Served::connect(driver, options, |read, write| {
         check_opening(read_request(read)?)?;
         script(read, write)
     })
@@ -234,8 +182,8 @@ pub fn scripted(
 
 /// Connect to a server that says nothing at all. The client may give up before it has said
 /// anything either.
-pub fn silent(options: SessionOptions) -> Result<Served> {
-    connect(options, |read, _| {
+pub fn silent(driver: Driver, options: SessionOptions) -> Result<Served> {
+    Served::connect(driver, options, |read, _| {
         let first = read_request(read)?;
         if first.is_some() {
             check_opening(first)?;
@@ -249,19 +197,20 @@ pub fn silent(options: SessionOptions) -> Result<Served> {
 /// `None`. An empty answer says nothing, and the next request is read. Those that the client had
 /// sent when it went are put to `answer` as well.
 pub fn answering(
+    driver: Driver,
     options: SessionOptions,
     extensions: &'static [straumr_sftp::Extension],
     answer: impl FnMut(&Seen) -> Option<Vec<u8>> + Send + 'static,
 ) -> Served {
-    scripted(options, move |read, write| {
+    scripted(driver, options, move |read, write| {
         answers(read, write, extensions, answer)
     })
     .unwrap()
 }
 
 fn answers(
-    read: &mut PipeReader,
-    write: &mut PipeWriter,
+    read: &mut dyn Read,
+    write: &mut dyn Write,
     extensions: &[straumr_sftp::Extension],
     mut answer: impl FnMut(&Seen) -> Option<Vec<u8>>,
 ) -> io::Result<()> {

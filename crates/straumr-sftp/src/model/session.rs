@@ -1,7 +1,9 @@
+//! What a session, its pipes and its server are said to have done.
+
 /// An operation on the local transport or subprocess.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum SftpPipeOp {
+pub enum PipeOp {
     /// Reading SFTP output.
     ReadOutput,
     /// Writing SFTP input.
@@ -18,7 +20,7 @@ pub enum SftpPipeOp {
     Wait,
 }
 
-impl SftpPipeOp {
+impl PipeOp {
     /// Whether failure ends the SFTP byte stream.
     pub const fn is_transport(self) -> bool {
         match self {
@@ -28,7 +30,7 @@ impl SftpPipeOp {
     }
 }
 
-impl std::fmt::Display for SftpPipeOp {
+impl std::fmt::Display for PipeOp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::ReadOutput => "reading SFTP output",
@@ -45,7 +47,7 @@ impl std::fmt::Display for SftpPipeOp {
 /// The deadline that expired.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum SftpTimeout {
+pub enum TimeoutKind {
     /// Connecting to the server.
     Connect,
     /// The deadline for the session has passed.
@@ -54,7 +56,7 @@ pub enum SftpTimeout {
     Idle,
 }
 
-impl std::fmt::Display for SftpTimeout {
+impl std::fmt::Display for TimeoutKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Connect => "connecting to the server",
@@ -67,7 +69,7 @@ impl std::fmt::Display for SftpTimeout {
 /// What ended an SFTP client session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum SftpEnd {
+pub enum SessionEnd {
     /// The transport ended during opening without a more specific verdict.
     Connect,
     /// SSH refused the host key.
@@ -75,7 +77,7 @@ pub enum SftpEnd {
     /// SSH reported a login refusal.
     Authentication,
     /// A session deadline expired.
-    TimedOut(SftpTimeout),
+    TimedOut(TimeoutKind),
     /// The transport ended after opening.
     Transport,
     /// The client rejected a protocol message.
@@ -90,16 +92,16 @@ pub enum SftpEnd {
 
 /// The outcome code in an SFTP status reply. Unknown codes retain their number.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub struct SftpStatusCode(u32);
+pub struct StatusCode(u32);
 
 macro_rules! codes {
     ($(#[$doc:meta] $name:ident = $number:literal,)*) => {
         #[allow(non_upper_case_globals)]
-        impl SftpStatusCode {
+        impl StatusCode {
             $(#[$doc] pub const $name: Self = Self($number);)*
         }
 
-        impl std::fmt::Debug for SftpStatusCode {
+        impl std::fmt::Debug for StatusCode {
             fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 match *self {
                     $(Self::$name => f.write_str(stringify!($name)),)*
@@ -131,7 +133,7 @@ codes! {
     OpUnsupported = 8,
 }
 
-impl SftpStatusCode {
+impl StatusCode {
     /// Decode a status code from its wire number.
     pub const fn from_raw(code: u32) -> Self {
         Self(code)
@@ -142,18 +144,15 @@ impl SftpStatusCode {
         self.0
     }
 
-    #[doc(hidden)]
-    pub const fn client_only(self) -> bool {
+    pub(crate) const fn client_only(self) -> bool {
         matches!(self, Self::NoConnection | Self::ConnectionLost)
     }
 
-    #[doc(hidden)]
-    pub const fn denied(self) -> bool {
+    pub(crate) const fn denied(self) -> bool {
         matches!(self, Self::PermissionDenied)
     }
 
-    #[doc(hidden)]
-    pub const fn io_kind(self) -> std::io::ErrorKind {
+    pub(crate) const fn io_kind(self) -> std::io::ErrorKind {
         use std::io::ErrorKind;
         if self.means_absent() {
             ErrorKind::NotFound

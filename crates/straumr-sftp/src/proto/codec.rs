@@ -7,12 +7,16 @@
 
 use super::kinds::{self as kind, *};
 use super::operation::Header;
-use super::{Extension, ExtensionRecord, Extensions, Status, StatusCode};
-use crate::error::{Error, Result, Violation, protocol};
-use crate::limits::SPARE_DATA;
+use super::{
+    DecodeError, Extension, ExtensionRecord, Extensions, Op, RequestTooLong, Status, StatusCode,
+    Violation,
+};
+use crate::limits::{self, SPARE_DATA};
 pub use crate::limits::{MAX_HANDLE, MAX_PACKET};
 use crate::model::{AttrPatch, Attrs, FileType, Limits, Mode, OpenOptions, Owner, StatVfs, Times};
-use crate::{ForeignText, Limit, PathPair, RemotePath, SymlinkTarget};
+use crate::model::{PathPair, RemotePath, SymlinkTarget};
+use crate::text::ForeignText;
+pub(crate) use crate::text::Hidden;
 use std::fmt;
 
 /// Opaque bytes decoded from a HANDLE reply. No session authority.
@@ -44,10 +48,25 @@ pub(crate) const fn frame_len(body: usize) -> usize {
 
 // Message type, request ID and length-prefixed handle.
 const HEADER: usize = 1 + size_of::<u32>();
-pub(crate) const MAX_CLOSE_FRAME: usize = frame_len(HEADER + frame_len(MAX_HANDLE));
+const MAX_CLOSE_FRAME: usize = frame_len(HEADER + frame_len(MAX_HANDLE));
 pub(crate) const fn write_header(handle_len: usize) -> usize {
     HEADER + frame_len(handle_len) + size_of::<u64>() + PREFIX
 }
+
+const WRITE_FRAMING: usize = frame_len(write_header(MAX_HANDLE));
+/// Compact the consumed prefix when another maximum-size frame would cross this threshold.
+/// Outstanding request slots and the per-frame encoder bound the queued bytes.
+pub(crate) const OUTPUT_COMPACT_AT: usize =
+    limits::MAX_OUTSTANDING * frame_len(MAX_PACKET) + limits::CLOSE_RESERVE * MAX_CLOSE_FRAME;
+const _: () = assert!(WRITE_FRAMING + limits::UNSTATED_LIMIT as usize <= 34_000);
+const _: () = assert!(MAX_PACKET <= u32::MAX as usize);
+const _: () = assert!(write_header(MAX_HANDLE) == limits::WRITE_HEADER as usize);
+const _: () = assert!(limits::CAPTURE >= PREFIX);
+// A full default window of framed writes fits in the blocking send buffer.
+const _: () = assert!(
+    limits::DEFAULT_WINDOW as u64 * (limits::DEFAULT_CHUNK as u64 + WRITE_FRAMING as u64)
+        <= limits::SEND_BUFFER as u64
+);
 
 mod metadata;
 mod wire;
@@ -70,12 +89,12 @@ pub enum Request<'a> {
     },
     Read {
         handle: &'a RawHandle,
-        offset: crate::Offset,
-        len: crate::ReadLength,
+        offset: crate::model::Offset,
+        len: crate::model::ReadLength,
     },
     Write {
         handle: &'a RawHandle,
-        offset: crate::Offset,
+        offset: crate::model::Offset,
         data: &'a [u8],
     },
     Lstat {
@@ -218,15 +237,6 @@ impl fmt::Debug for Request<'_> {
     }
 }
 
-/// The length of what is in a file, in place of that.
-pub(crate) struct Hidden(pub(crate) usize);
-
-impl fmt::Debug for Hidden {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "<{} bytes>", self.0)
-    }
-}
-
 impl Request<'_> {
     /// The extension the server must advertise before this request is queued.
     pub fn extension(&self) -> Option<Extension> {
@@ -239,17 +249,21 @@ impl Request<'_> {
     /// Append this request, tagged with `id` and with its length prefix.
     ///
     /// On an error `out` is as it was before.
-    pub fn encode(&self, id: crate::RequestId, out: &mut Vec<u8>) -> Result<()> {
+    pub fn encode(
+        &self,
+        id: crate::model::RequestId,
+        out: &mut Vec<u8>,
+    ) -> Result<(), RequestTooLong> {
         self.encode_bounded(id, out, MAX_PACKET)
     }
 
     /// The length field counts the body alone.
     pub(crate) fn encode_bounded(
         &self,
-        id: crate::RequestId,
+        id: crate::model::RequestId,
         out: &mut Vec<u8>,
         limit: usize,
-    ) -> Result<()> {
+    ) -> Result<(), RequestTooLong> {
         let start = out.len();
         put_u32(out, 0);
         let mut body = RequestBody {
@@ -274,7 +288,11 @@ impl Request<'_> {
         limit.saturating_sub(write_header(handle_len))
     }
 
-    fn encode_body(&self, id: crate::RequestId, out: &mut RequestBody<'_>) -> Result<()> {
+    fn encode_body(
+        &self,
+        id: crate::model::RequestId,
+        out: &mut RequestBody<'_>,
+    ) -> Result<(), RequestTooLong> {
         use Request as R;
         match self.operation().header() {
             Header::Standard(tag) => out.head(tag, id)?,
@@ -376,7 +394,7 @@ pub struct Name {
 impl std::fmt::Debug for Name {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Name")
-            .field("filename", &crate::proto::Hidden(self.filename.len()))
+            .field("filename", &Hidden(self.filename.len()))
             .field("attrs", &self.attrs)
             .finish()
     }
@@ -427,7 +445,7 @@ pub enum Message {
     /// The answer to the request with this id.
     Reply {
         /// The id of the request.
-        id: crate::RequestId,
+        id: crate::model::RequestId,
         /// What the server said.
         reply: Reply,
     },
@@ -435,11 +453,11 @@ pub enum Message {
 
 impl Message {
     /// Parse one message, given without its length prefix.
-    pub fn decode(packet: &[u8]) -> Result<Self> {
+    pub fn decode(packet: &[u8]) -> Result<Self, Violation> {
         if !(1..=MAX_PACKET).contains(&packet.len()) {
             let length = u32::try_from(packet.len()).unwrap_or(u32::MAX);
-            return Err(protocol(Violation::MessageLength(
-                crate::model::MessageLength::new(length),
+            return Err(Violation::MessageLength(crate::model::MessageLength::new(
+                length,
             )));
         }
         Self::decode_reusing(packet, &mut Vec::new())
@@ -447,7 +465,7 @@ impl Message {
 
     /// [`decode`](Self::decode), with the bytes of a `DATA` reply copied
     /// into a buffer taken from `spare` if it holds one.
-    fn decode_reusing(packet: &[u8], spare: &mut Vec<Vec<u8>>) -> Result<Self> {
+    fn decode_reusing(packet: &[u8], spare: &mut Vec<Vec<u8>>) -> Result<Self, Violation> {
         let mut r = Reader(packet);
         let kind = r.u8()?;
         if kind == kind::VERSION {
@@ -480,12 +498,10 @@ impl Message {
             kind::ATTRS => Tag::Attrs,
             kind::EXTENDED_REPLY => Tag::Extended,
             _ => {
-                return Err(protocol(Violation::MessageType(
-                    crate::model::MessageType::new(kind),
-                )));
+                return Err(Violation::MessageType(crate::model::MessageType::new(kind)));
             }
         };
-        let id = crate::RequestId::new(r.u32()?);
+        let id = crate::model::RequestId::new(r.u32()?);
         let reply = match tag {
             Tag::Status => {
                 let code = StatusCode::from_raw(r.u32()?);
@@ -502,7 +518,7 @@ impl Message {
             Tag::Handle => {
                 let handle = r.bytes()?;
                 if handle.len() > MAX_HANDLE {
-                    return Err(protocol(Violation::HandleTooLong));
+                    return Err(Violation::HandleTooLong);
                 }
                 Reply::Handle(RawHandle::raw(handle.to_vec()))
             }
@@ -573,17 +589,17 @@ impl Decoder {
     /// A bad length is reported as soon as the prefix is in. An error is
     /// final, since a peer that broke the protocol once is not to be believed
     /// about where its next message starts: what is left of `input` means
-    /// nothing, and every later call fails with [`Error::Disconnected`].
-    pub fn next_message(&mut self, input: &mut &[u8]) -> Result<Option<Message>> {
+    /// nothing. Every later call fails with [`DecodeError::Failed`] and takes none of it.
+    pub fn next_message(&mut self, input: &mut &[u8]) -> Result<Option<Message>, DecodeError> {
         if self.failed {
-            return Err(Error::Disconnected);
+            return Err(DecodeError::Failed);
         }
         let result = self.take_message(input);
         self.failed = result.is_err();
-        result
+        result.map_err(DecodeError::Violation)
     }
 
-    fn take_message(&mut self, input: &mut &[u8]) -> Result<Option<Message>> {
+    fn take_message(&mut self, input: &mut &[u8]) -> Result<Option<Message>, Violation> {
         if !self.fill(PREFIX, input) {
             return Ok(None);
         }
@@ -618,7 +634,7 @@ impl Decoder {
 }
 
 /// The length a prefix announces. `rest` is what followed it, for the error.
-fn message_length(prefix: [u8; PREFIX], rest: &[u8]) -> Result<usize> {
+fn message_length(prefix: [u8; PREFIX], rest: &[u8]) -> Result<usize, Violation> {
     let length = u32::from_be_bytes(prefix) as usize;
     if (1..=MAX_PACKET).contains(&length) {
         return Ok(length);
@@ -634,9 +650,28 @@ fn message_length(prefix: [u8; PREFIX], rest: &[u8]) -> Result<usize> {
             &rest[..rest.len().min(crate::limits::CAPTURE - PREFIX)],
         ]
         .concat();
-        return Err(protocol(Violation::NotSftp(ForeignText::new(text))));
+        return Err(Violation::NotSftp(ForeignText::new(text)));
     }
-    Err(protocol(Violation::MessageLength(
-        crate::model::MessageLength::new(u32::from_be_bytes(prefix)),
+    Err(Violation::MessageLength(crate::model::MessageLength::new(
+        u32::from_be_bytes(prefix),
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_largest_write_has_the_framing_it_is_sized_by() {
+        let mut out = Vec::new();
+        let data = vec![0; limits::MAX_CHUNK as usize];
+        Request::Write {
+            handle: &RawHandle::raw(vec![0; MAX_HANDLE]),
+            offset: crate::model::Offset::default(),
+            data: &data,
+        }
+        .encode(crate::model::RequestId::new(1), &mut out)
+        .unwrap();
+        assert_eq!(out.len(), WRITE_FRAMING + data.len());
+    }
 }

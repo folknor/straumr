@@ -3,10 +3,10 @@
 //! as SFTP packets, an extension payload and lines of ssh diagnostics.
 use straumr_fuzz_engine::{Marks, Seed, Target};
 use straumr_sftp::{
-    AttrPatch, Error, ErrorKind, Extension, Extensions, HostKeyPolicy, Limit, Limits, LoginMarks,
-    Offset, ReadLength, RemotePath, StatVfs, Violation,
-    proto::{Decoder, Message, Status},
-    session::{Answer, Session, calls},
+    AttrPatch, ErrorKind, Extension, Extensions, HostKeyPolicy, LimitNegotiation, Limits,
+    LoginMarks, Offset, ReadLength, RemotePath, StatVfs, Status, Violation,
+    proto::{DecodeError, Decoder, Message},
+    session::{Answer, Session, SessionError, SessionLimit, calls},
 };
 
 fn frame(tag: u8, body: &[u8]) -> Vec<u8> {
@@ -42,14 +42,17 @@ enum End {
     Protocol(Violation),
 }
 
-fn end(error: Error) -> End {
+fn violated(violation: Violation) -> End {
+    match violation {
+        Violation::NotSftp(_) => End::Banner,
+        other => End::Protocol(other),
+    }
+}
+
+fn end(error: SessionError) -> End {
     match error {
-        Error::Protocol {
-            violation: Violation::NotSftp(_),
-            ..
-        } => End::Banner,
-        Error::Protocol { violation, .. } => End::Protocol(violation),
-        Error::LimitExceeded(Limit::ReplyBytes(limit)) => End::ReplyBudget(limit),
+        SessionError::Protocol { violation, .. } => violated(violation),
+        SessionError::Limit(SessionLimit::ReplyBytes(limit)) => End::ReplyBudget(limit),
         other => panic!("unexpected receive error {other:?}"),
     }
 }
@@ -63,13 +66,11 @@ fn packets<'a>(pieces: impl Iterator<Item = &'a [u8]>) -> (Vec<Message>, Option<
             match decoder.next_message(&mut piece) {
                 Ok(Some(message)) => messages.push(message),
                 Ok(None) => assert!(piece.is_empty()),
-                Err(error) => {
-                    assert!(matches!(
-                        decoder.next_message(&mut &[][..]),
-                        Err(Error::Disconnected)
-                    ));
-                    return (messages, Some(end(error)));
+                Err(DecodeError::Violation(violation)) => {
+                    assert_eq!(decoder.next_message(&mut &[][..]), Err(DecodeError::Failed));
+                    return (messages, Some(violated(violation)));
                 }
+                Err(DecodeError::Failed) => panic!("a decoder that never failed says it did"),
             }
         }
     }
@@ -78,7 +79,9 @@ fn packets<'a>(pieces: impl Iterator<Item = &'a [u8]>) -> (Vec<Message>, Option<
 
 #[derive(Debug, PartialEq, Eq)]
 struct Received {
-    ready: bool,
+    /// Whether the version has come.
+    begun: bool,
+    limits: Option<LimitNegotiation>,
     extensions: Extensions,
     replies: Vec<Option<Result<Answer, Status>>>,
     error: Option<End>,
@@ -90,13 +93,18 @@ fn receive<'a>(opening: bool, mut pieces: impl Iterator<Item = &'a [u8]>) -> Rec
     let mut tickets = Vec::new();
     if !opening {
         session.receive(&version()).unwrap();
+        // The session asks for the limits by itself, with the first number.
+        session.take_output();
+        session
+            .receive(&reply(201, straumr_sftp::RequestId::new(0), &[0; 32]))
+            .unwrap();
         let path = RemotePath::new("p").unwrap();
         let file = session
             .request(calls::open_read(&path, &AttrPatch::default()))
             .unwrap();
         let dir = session.request(calls::open_dir(&path)).unwrap();
         session.take_output();
-        for id in [0, 1] {
+        for id in [1, 2] {
             session
                 .receive(&reply(
                     102,
@@ -134,7 +142,8 @@ fn receive<'a>(opening: bool, mut pieces: impl Iterator<Item = &'a [u8]>) -> Rec
         })
         .collect();
     Received {
-        ready: session.is_ready(),
+        begun: session.has_version(),
+        limits: session.limit_negotiation().cloned(),
         extensions: session.extensions().clone(),
         replies,
         error,
@@ -167,10 +176,10 @@ fn payload(data: &[u8], marks: &mut Marks) {
     assert_eq!(stat.is_ok(), data.len() == 88);
     if let Ok(v) = limits {
         let fields = [
-            v.packet.map(straumr_sftp::model::PacketLimit::get),
-            v.read.map(straumr_sftp::model::ReadLimit::get),
-            v.write.map(straumr_sftp::model::WriteLimit::get),
-            v.handles.map(straumr_sftp::model::HandleLimit::get),
+            v.packet.map(straumr_sftp::PacketLimit::get),
+            v.read.map(straumr_sftp::ReadLimit::get),
+            v.write.map(straumr_sftp::WriteLimit::get),
+            v.handles.map(straumr_sftp::HandleLimit::get),
         ];
         for (value, bytes) in fields
             .into_iter()
@@ -226,7 +235,7 @@ fn sftp(input: &[u8], marks: &mut Marks) {
     let session = receive(opening, whole.clone());
     assert_eq!(session, receive(opening, split.clone()));
     assert_eq!(session, receive(opening, small.clone()));
-    if opening && session.ready {
+    if opening && session.begun {
         marks.reached("version");
     }
     if session.replies.iter().any(Option::is_some) {
@@ -274,16 +283,16 @@ fn seeds() -> Vec<Seed> {
     let seed =
         |name: &str, body: &[u8], reaches| Seed::new(name, [&[0, 7], body].concat(), reaches);
     let replies = [
-        reply(103, straumr_sftp::RequestId::new(2), b"\0\0\0\x01x"),
-        reply(105, straumr_sftp::RequestId::new(4), &[0; 4]),
+        reply(103, straumr_sftp::RequestId::new(3), b"\0\0\0\x01x"),
+        reply(105, straumr_sftp::RequestId::new(5), &[0; 4]),
         reply(
             104,
-            straumr_sftp::RequestId::new(3),
+            straumr_sftp::RequestId::new(4),
             b"\0\0\0\x01\0\0\0\x01x\0\0\0\0\0\0\0\0",
         ),
-        reply(201, straumr_sftp::RequestId::new(7), &[0; 32]),
-        reply(201, straumr_sftp::RequestId::new(8), &[0; 88]),
-        reply(101, straumr_sftp::RequestId::new(5), &4_u32.to_be_bytes()),
+        reply(201, straumr_sftp::RequestId::new(8), &[0; 32]),
+        reply(201, straumr_sftp::RequestId::new(9), &[0; 88]),
+        reply(101, straumr_sftp::RequestId::new(6), &4_u32.to_be_bytes()),
     ]
     .concat();
     let host =

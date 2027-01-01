@@ -46,16 +46,8 @@ fn exchange() -> Result<()> {
   `Sftp::from_command`).
 - **Tokio (`tokio` feature):** adds `straumr_sftp::tokio::Sftp` with the same
   operations as async functions.
-- **Sans-I/O (`session::Session`):** build typed requests with `session::calls`,
-  queue them with `Session::request`, and collect responses with
-  `Session::take_reply(ticket)?`. This yields `None` while waiting or for foreign,
-  abandoned or already collected tickets. An answered ticket yields
-  `Some(Ok(value))` or `Some(Err(status))`. Use
-  `Session::remaining_capacity()` for free slots including the cost of
-  uncollected replies. Return read buffers with `Session::recycle` to avoid
-  per-reply allocation. `open` returns a `FileHandle` and `open_dir` a `DirHandle`.
-  Both support `close` and `fstat`. A `proto::RawHandle` carries only wire bytes.
-  Standalone sessions leave tracking changes to the caller.
+- **Sans-I/O (`session::Session`):** the protocol without I/O, for a driver of
+  your own. See [A driver of your own](#a-driver-of-your-own).
 
 ## Connecting and authentication
 
@@ -133,7 +125,9 @@ values can be returned too.
   any reported modification time again at the end. Early EOF or a difference
   gives `Error::Changed`. A required field disappearing gives
   `Error::Unsupported`. Without an initial size, or with `Length::UntilEof`,
-  the client reads to EOF and skips the final comparison. When resuming at a
+  the client reads to EOF and skips the final comparison. A transfer returns a
+  `Transferred`: `end` is the size of the file, and `evidence` what the server
+  said of it, so you can tell whether anybody has verified that. When resuming at a
   nonzero offset it checks the fields saved in `DownloadCheckpoint` before
   reading. Its `size()` and `mtime()` show the evidence available. Times have
   whole-second resolution, so edits of equal size within a second can pass.
@@ -167,7 +161,7 @@ server. Plain `upload` discards its private checkpoint.
 ```rust,no_run
 use straumr_sftp::{RemotePath, Result, Sftp, UploadCheckpoint, UploadOptions};
 
-fn send(sftp: &mut Sftp, path: &RemotePath, data: &[u8]) -> Result<straumr_sftp::ByteCount> {
+fn send(sftp: &mut Sftp, path: &RemotePath, data: &[u8]) -> Result<straumr_sftp::Transferred> {
     let mut checkpoint = UploadCheckpoint::default();
     let result = sftp.upload_with(path, data, &UploadOptions::default(), &mut checkpoint);
     eprintln!("Acknowledged {} bytes", checkpoint.offset());
@@ -200,6 +194,10 @@ for timeout, transfer, listing and clock defaults. Each `SessionTimeout` must be
 positive and at most one day. `set_deadline` bounds all subsequent work on a
 session.
 
+What can only fail in one way has an error of its own, which `?` turns into an
+`Error`: `RemotePath::new` a `PathFault`, `LocalPath::resolve` a `LocalPathFault`,
+and `SshConfig` and the settings an `InvalidConfig`.
+
 The client recognizes `Error::HostKey` and `Error::Authentication` from `ssh`
 stderr. Unclassified connection failures give `Error::Connect`.
 Inspect `Failure::login_marks` to see whether the reader saw a matching process
@@ -223,6 +221,71 @@ to inspect a local resume mismatch or `LocalFault::Io` for the underlying I/O er
 ```rust
 fn report(error: &straumr_sftp::Error) {
     eprintln!("{}", error.metadata());
+}
+```
+
+## A driver of your own
+
+Both drivers run over `session::Session`, which has no I/O and no clock, and you
+can write another. It takes the bytes of the server with `receive`, and has those
+for the server in `output`.
+
+- The session opens itself. It sends the opening message and, if the server has
+  the extension, asks for its limits. Requests are taken once `is_ready()`, and
+  then they keep to those limits. `write_room(&file)` says how much data fits
+  into one write, and `limit_negotiation()` what came of the question.
+- Build typed requests with `session::calls`, queue them with
+  `Session::request`, and collect the answers with `Session::take_reply(ticket)?`.
+  This yields `None` while waiting, and for foreign, abandoned or already
+  collected tickets. An answered ticket yields `Some(Ok(value))` or
+  `Some(Err(status))`. `Session::remaining_capacity()` counts the free slots,
+  and an answer that nobody has collected still takes one. Return read buffers
+  with `Session::recycle` to avoid an allocation per reply.
+- `open` returns a `FileHandle` and `open_dir` a `DirHandle`. Both support
+  `close` and `fstat`. A `proto::RawHandle` carries only wire bytes.
+- When nothing more can be written, call `end_output()`. Then `delivery(ticket)`
+  says whether the server can have the request: `NotSent` is certain, and
+  `MaybeSent` is not. Answers to what was sent can still come.
+- A driver that queues output, or writes on a thread of its own, takes the
+  session's one `OutputLog`. It offers each write there before it begins and says
+  how it ended, takes an `Arrival` for what was just read, and uses `receive_at`
+  and `end_logged_output` in place of the two above. The session can then tell an
+  answer from one that came before its request, whatever the threads did
+  meanwhile.
+
+A session does not keep track of changes, checkpoints or atomic uploads. Those,
+and the settlement of dropped calls, are in the client of the two drivers. Its
+methods fail with a `SessionError`, which says no more than a session can know.
+
+```rust
+use std::io::{Read, Write};
+use straumr_sftp::RemotePath;
+use straumr_sftp::session::{Session, calls};
+
+fn exists(
+    mut input: impl Read,
+    mut output: impl Write,
+    path: &RemotePath,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    let mut session = Session::new();
+    let mut buffer = vec![0; 64 * 1024];
+    let mut asked = None;
+    loop {
+        if session.is_ready() && asked.is_none() {
+            asked = Some(session.request(calls::stat(path))?);
+        }
+        output.write_all(&session.take_output())?;
+        if let Some(ticket) = asked
+            && let Some(answer) = session.take_reply(ticket)?
+        {
+            return Ok(answer.is_ok());
+        }
+        let count = input.read(&mut buffer)?;
+        if count == 0 {
+            return Err("the server has gone".into());
+        }
+        session.receive(&buffer[..count])?;
+    }
 }
 ```
 
@@ -259,6 +322,6 @@ subscribes to the process-wide child signal facility and polls with backoff.
 
 Dual-licensed under MIT OR Apache-2.0.
 
-The wire protocol codec and models in `src/proto/` and `src/model/` began from
+The wire protocol codec and models in `src/proto/`, `src/model.rs` and `src/model/` began from
 `plainwire` (`plainwire-sftp-proto`, MIT OR Apache-2.0). See the crate's
 `NOTICE` file and `LICENSES/` for details.

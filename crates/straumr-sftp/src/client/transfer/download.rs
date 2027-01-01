@@ -1,10 +1,9 @@
 //! Read window and in-order delivery.
 use super::super::*;
-use super::Snapshot;
 use std::collections::VecDeque;
 
 impl Snapshot {
-    fn reported(attrs: &Attrs) -> Self {
+    pub(in crate::client) fn reported(attrs: &Attrs) -> Self {
         Self {
             size: attrs.size,
             mtime: attrs.mtime(),
@@ -23,7 +22,7 @@ impl Snapshot {
 }
 
 struct Slot {
-    offset: crate::Offset,
+    offset: crate::model::Offset,
     range: ReadRange,
     id: Ticket<Option<Vec<u8>>>,
 }
@@ -32,16 +31,19 @@ struct Reads {
     // Keep slots in file order so early replies still count against the window.
     slots: VecDeque<Slot>,
     // None after the EOF probe at the last representable position.
-    next: Option<crate::Offset>,
-    end: Option<crate::ByteCount>,
+    next: Option<crate::model::Offset>,
+    end: Option<crate::model::ByteCount>,
     window: usize,
-    maximum_window: crate::TransferWindow,
-    chunk: crate::ReadLength,
+    maximum_window: crate::settings::TransferWindow,
+    chunk: crate::model::ReadLength,
 }
 
 impl Reads {
     /// The next part of the file to ask for, while there is room for it.
-    fn next_part(&self, limit: crate::ByteCount) -> Option<(crate::Offset, ReadRange)> {
+    fn next_part(
+        &self,
+        limit: crate::model::ByteCount,
+    ) -> Option<(crate::model::Offset, ReadRange)> {
         let offset = self.next?;
         if self.slots.len() >= self.window || offset.prefix() > limit {
             return None;
@@ -52,7 +54,7 @@ impl Reads {
             if left == 0 {
                 return None;
             }
-            wanted = wanted.min(crate::ReadLength::new(
+            wanted = wanted.min(crate::model::ReadLength::new(
                 u32::try_from(left).unwrap_or(u32::MAX),
             ));
         }
@@ -67,7 +69,7 @@ impl<T: Transport> Client<T> {
         sink: &mut S,
         options: &DownloadOptions,
         checkpoint: &mut super::DownloadState,
-    ) -> Res<crate::ByteCount> {
+    ) -> Res<Transferred> {
         let attrs = AttrPatch::default();
         let request = calls::open_read(path, &attrs);
         let handle = match self.call(request).await? {
@@ -75,27 +77,36 @@ impl<T: Transport> Client<T> {
             (op, Err(status)) => return Err(refused(op, status, path)),
         };
         self.changes.remember_download(handle.clone(), path.clone());
-        let resumed = checkpoint.offset.get() > 0 && options.changes == crate::ChangePolicy::Verify;
+        let resumed =
+            checkpoint.offset.get() > 0 && options.changes == crate::client::ChangePolicy::Verify;
         let known = checkpoint.snapshot;
-        let attrs = if resumed && known != Snapshot::default() {
-            self.compare(path, &handle, known, checkpoint, Change::CheckpointMismatch)
-                .await?
+        let (now, evidence) = if resumed && known != Snapshot::default() {
+            let now = self
+                .compare(path, &handle, known, checkpoint, Change::CheckpointMismatch)
+                .await?;
+            (now, FileEvidence::Reported(now))
         } else {
-            self.fstat_if_possible(&handle, path).await?
+            let (attrs, evidence) = self.observe(&handle, path).await?;
+            (Snapshot::reported(&attrs), evidence)
         };
-        let now = Snapshot::reported(&attrs);
         if checkpoint.offset.get() == 0 {
             checkpoint.snapshot = now;
         } else {
             checkpoint.snapshot.learn(now);
         }
         let end = match options.length {
-            Length::Stat => attrs.size,
+            Length::Stat => now.size,
             Length::UntilEof => None,
         };
-        let limit = options.max_size.unwrap_or(crate::ByteCount::new(u64::MAX));
+        let limit = options
+            .max_size
+            .unwrap_or(crate::model::ByteCount::new(u64::MAX));
         if end.unwrap_or(checkpoint.offset.prefix()) > limit {
-            return Err(Error::LimitExceeded(Limit::MaxSize { limit }).into());
+            return Err(Error::LimitExceeded(Limit::MaxSize {
+                limit,
+                reported: now.size,
+            })
+            .into());
         }
         if end.is_some_and(|end| checkpoint.offset.prefix() > end) {
             return Err(Error::Changed(path.clone(), Change::ShorterThanCheckpoint).into());
@@ -125,7 +136,7 @@ impl<T: Transport> Client<T> {
                 reads.next = offset
                     .get()
                     .checked_add(u64::from(len.get()))
-                    .map(crate::Offset::new);
+                    .map(crate::model::Offset::new);
             }
             let Some(slot) = reads.slots.pop_front() else {
                 if reads.next_part(limit).is_some() {
@@ -136,7 +147,7 @@ impl<T: Transport> Client<T> {
             let data = match self.wait(slot.id).await? {
                 (_, Ok(Some(data))) => data,
                 (_, Ok(None)) => {
-                    if end.is_some() && options.changes == crate::ChangePolicy::Verify {
+                    if end.is_some() && options.changes == crate::client::ChangePolicy::Verify {
                         return Err(Error::Changed(path.clone(), Change::EarlyEof).into());
                     }
                     break;
@@ -147,7 +158,10 @@ impl<T: Transport> Client<T> {
             // telling that it cannot be had.
             let ReadRange::Data(asked) = slot.range else {
                 let exceeded = match options.max_size {
-                    Some(limit) => Limit::MaxSize { limit },
+                    Some(limit) => Limit::MaxSize {
+                        limit,
+                        reported: now.size,
+                    },
                     None => Limit::Offset,
                 };
                 return Err(Error::LimitExceeded(exceeded).into());
@@ -157,9 +171,8 @@ impl<T: Transport> Client<T> {
             let gap = short && !self.is_usable();
             if short && !gap {
                 let (offset, len) = (
-                    slot.offset
-                        .advance(crate::ByteCount::new(u64::from(received)))?,
-                    crate::ReadLength::new(asked.get() - received),
+                    advanced(slot.offset, data.len())?,
+                    crate::model::ReadLength::new(asked.get() - received),
                 );
                 let id = self.admit(calls::read(&handle, offset, len)).await?;
                 reads.slots.push_front(Slot {
@@ -176,14 +189,19 @@ impl<T: Transport> Client<T> {
             self.connection.session.recycle(data);
             reads.window = crate::limits::ramp(reads.window, reads.maximum_window.get());
         }
-        if end.is_some() && options.changes == crate::ChangePolicy::Verify {
+        if end.is_some() && options.changes == crate::client::ChangePolicy::Verify {
             self.compare(path, &handle, now, checkpoint, Change::DuringTransfer)
                 .await?;
         }
         // Last, because for an empty file this is what creates the local one.
-        self.local(LocalWait::FlushSink, |cx| sink.poll_flush(cx))
-            .await?;
-        Ok(checkpoint.offset.prefix())
+        self.connection
+            .deliver_locally(&mut self.changes, |cx| sink.poll_flush(cx))
+            .await?
+            .map_err(local)?;
+        Ok(Transferred {
+            end: checkpoint.offset,
+            evidence,
+        })
     }
 
     /// Look whether the file still has this size and modification time, as far
@@ -196,7 +214,7 @@ impl<T: Transport> Client<T> {
         known: Snapshot,
         checkpoint: &mut super::DownloadState,
         change: Change,
-    ) -> Res<Attrs> {
+    ) -> Res<Snapshot> {
         let attrs = match self.call(calls::fstat(handle)).await? {
             (_, Ok(attrs)) => attrs,
             (op, Err(status)) => return Err(refused(op, status, path)),
@@ -213,6 +231,6 @@ impl<T: Transport> Client<T> {
         if known.mtime.is_some() && now.mtime.is_none() {
             return Err(Error::Unsupported(Capability::OpenFileTimes).into());
         }
-        Ok(attrs)
+        Ok(now)
     }
 }

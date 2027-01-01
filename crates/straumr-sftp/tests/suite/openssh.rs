@@ -21,11 +21,11 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use common::{Scratch, pattern, quick};
-use straumr_sftp::model::SftpEnd;
+use straumr_sftp::SessionEnd;
 use straumr_sftp::telemetry::Event;
 use straumr_sftp::{
-    Auth, Error, HostKeyPolicy, RequiredBy, SessionOptions, Setting, SettingFault as Fault, Sftp,
-    SshConfig, SshConfigFile,
+    Auth, Error, HostKeyPolicy, InvalidConfig, RequiredBy, SessionOptions, Setting,
+    SettingFault as Fault, Sftp, SshConfig, SshConfigFile,
 };
 
 const HOST: &str = "Sftp.Test.Invalid";
@@ -74,7 +74,7 @@ fn accepted_users_work_with_the_installed_ssh() {
         for user in [format!("{c}ab"), format!("a{c}b"), format!("ab{c}")] {
             let config = SshConfig::new(HOST).unwrap().program(&ssh).user(&user);
             match config.and_then(|config| config.validate()) {
-                Err(Error::InvalidConfig(error)) if error.setting() == Setting::User => continue,
+                Err(error) if error.setting() == Setting::User => continue,
                 Err(error) => panic!("{error}"),
                 Ok(_) if c == '\\' => continue,
                 Ok(_) => {}
@@ -433,11 +433,8 @@ fn connect(config: &SshConfig) -> straumr_sftp::Result<Sftp> {
     )
 }
 
-fn refused(error: &Error) -> (Setting, Fault) {
-    match error {
-        Error::InvalidConfig(invalid) => (invalid.setting(), invalid.fault()),
-        error => panic!("{error}"),
-    }
+fn refused(error: &InvalidConfig) -> (Setting, Fault) {
+    (error.setting(), error.fault())
 }
 
 #[test]
@@ -554,7 +551,7 @@ fn run_unknown_and_changed_host_keys_are_refused() {
                 .known_hosts(world.dir.path(known))
                 .host_key_policy(policy);
             let error = connect(&config).unwrap_err();
-            ended(&error, SftpEnd::HostKey);
+            ended(&error, SessionEnd::HostKey);
             match error {
                 Error::HostKey(failure) => {
                     assert!(
@@ -563,9 +560,7 @@ fn run_unknown_and_changed_host_keys_are_refused() {
                     );
                     let marked = failure.message().to_string_lossy().contains("():");
                     assert!(!marked, "{failure}");
-                    assert!(
-                        failure.exit_code().map(straumr_sftp::model::ExitCode::get) == Some(255)
-                    );
+                    assert!(failure.exit_code().map(straumr_sftp::ExitCode::get) == Some(255));
                 }
                 error => panic!("{known}: {error}"),
             }
@@ -574,7 +569,7 @@ fn run_unknown_and_changed_host_keys_are_refused() {
     let stranger = world.config(world.key("stranger", None));
     let error = connect(&stranger).unwrap_err();
     assert!(matches!(error, Error::Authentication(_)), "{error}");
-    ended(&error, SftpEnd::Authentication);
+    ended(&error, SessionEnd::Authentication);
     // Nothing was written by the refusals.
     assert_eq!(fs::read(world.dir.path("empty")).unwrap(), b"");
 
@@ -1085,7 +1080,10 @@ fn a_configuration_file_is_read_only_on_request() {
     )))
     .unwrap_err();
     let askpass = Fault::Required(RequiredBy::ConfigFile);
-    assert_eq!(refused(&error), (Setting::Askpass, askpass));
+    assert!(
+        matches!(&error, Error::InvalidConfig(error) if refused(error) == (Setting::Askpass, askpass)),
+        "{error}"
+    );
 }
 
 #[test]
@@ -1143,14 +1141,14 @@ fn unusable_settings_fail_before_anything_runs() {
         ),
         (
             (
-                Setting::OptionName(straumr_sftp::model::OptionIndex::new(1)),
+                Setting::OptionName(straumr_sftp::OptionIndex::new(1)),
                 Fault::NotAlphanumeric,
             ),
             config().option("-x", "y"),
         ),
         (
             (
-                Setting::OptionValue(straumr_sftp::model::OptionIndex::new(1)),
+                Setting::OptionValue(straumr_sftp::OptionIndex::new(1)),
                 Fault::LineBreakOrNul,
             ),
             config().option("LogLevel", "x\ny"),
@@ -1160,13 +1158,14 @@ fn unusable_settings_fail_before_anything_runs() {
             Ok(config().known_hosts(&pipe)),
         ),
         (
-            needs_askpass(RequiredBy::LeakingOption(
-                straumr_sftp::model::OptionIndex::new(1),
-            )),
+            needs_askpass(RequiredBy::LeakingOption(straumr_sftp::OptionIndex::new(1))),
             Ok(config().auth(locked("x")).option("sendenv", "*").unwrap()),
         ),
     ] {
-        let error = config.and_then(|cfg| connect(&cfg)).unwrap_err();
+        let error = match config.map(|config| connect(&config)) {
+            Err(error) | Ok(Err(Error::InvalidConfig(error))) => error,
+            Ok(other) => panic!("{other:?}"),
+        };
         assert_eq!(refused(&error), expected);
     }
     let plain = world.dir.path("key");
@@ -1182,7 +1181,7 @@ fn text_after_the_server_has_spoken_is_not_about_the_login() {
     // Says VERSION with the limits extension, then poses as ssh. The request for
     // the limits shows that the client has read VERSION, and the opening message
     // is taken first, or the client could find the process gone before either.
-    let limits = straumr_sftp::proto::Extension::LIMITS;
+    let limits = straumr_sftp::Extension::LIMITS;
     fs::write(world.dir.path("version"), common::version(&[limits])).unwrap();
     let body = format!(
         "{}\ntake 9 >/dev/null\ncat {}\ntake 1 >/dev/null\n\

@@ -1,13 +1,21 @@
 use super::*;
 
+on_both! {
+    a_failed_atomic_upload_removes_only_its_own_file,
+    a_temporary_file_that_stays_is_reported,
+    a_refused_rename_without_a_file_to_remove_is_an_unknown_outcome,
+    a_connection_lost_during_the_rename_is_an_unknown_outcome,
+}
+
 /// A server for atomic uploads: `fault` picks the status for a request or ends
 /// the connection.
 fn atomic(
+    driver: Driver,
     fault: impl Fn(&Seen) -> Option<StatusCode> + Send + 'static,
 ) -> (Served, Arc<Mutex<Vec<u8>>>) {
     let log = Arc::new(Mutex::new(Vec::new()));
     let kinds = Arc::clone(&log);
-    let sftp = answering(quick(), POSIX_RENAME, move |r| {
+    let sftp = answering(driver, quick(), POSIX_RENAME, move |r| {
         kinds.lock().unwrap().push(r.kind);
         Some(match fault(r)? {
             StatusCode::Ok if r.kind == OPEN => handle(r.id, b"h"),
@@ -18,8 +26,7 @@ fn atomic(
     (sftp, log)
 }
 
-#[test]
-fn a_failed_atomic_upload_removes_only_its_own_file() {
+fn a_failed_atomic_upload_removes_only_its_own_file(driver: Driver) {
     // Which request fails, and what must follow it.
     use straumr_sftp::Op;
     for (bad, expected, rest) in [
@@ -28,7 +35,7 @@ fn a_failed_atomic_upload_removes_only_its_own_file() {
         (CLOSE, Op::Close, &[REMOVE]),
         (EXTENDED, Op::PosixRename, &[REMOVE]),
     ] {
-        let (mut sftp, log) = atomic(move |r| {
+        let (mut sftp, log) = atomic(driver, move |r| {
             Some(if r.kind == bad {
                 StatusCode::Failure
             } else {
@@ -52,9 +59,8 @@ fn a_failed_atomic_upload_removes_only_its_own_file() {
     }
 }
 
-#[test]
-fn a_temporary_file_that_stays_is_reported() {
-    let (mut sftp, _) = atomic(|r| {
+fn a_temporary_file_that_stays_is_reported(driver: Driver) {
+    let (mut sftp, _) = atomic(driver, |r| {
         Some(if matches!(r.kind, EXTENDED | REMOVE) {
             StatusCode::PermissionDenied
         } else {
@@ -80,12 +86,11 @@ fn a_temporary_file_that_stays_is_reported() {
 }
 
 /// Over NFS a rename that is sent again after it was done finds its source gone.
-#[test]
-fn a_refused_rename_without_a_file_to_remove_is_an_unknown_outcome() {
+fn a_refused_rename_without_a_file_to_remove_is_an_unknown_outcome(driver: Driver) {
     let absent = StatusCode::NoSuchFile;
     for code in [absent, StatusCode::Failure] {
         for exclusive in [false, true] {
-            let (mut sftp, log) = atomic(move |r| {
+            let (mut sftp, log) = atomic(driver, move |r| {
                 Some(match r.kind {
                     EXTENDED | kind::RENAME => code,
                     REMOVE => absent,
@@ -127,7 +132,7 @@ fn a_refused_rename_without_a_file_to_remove_is_an_unknown_outcome() {
     }
 
     // Without a rename nothing contradicts anything.
-    let (mut sftp, _) = atomic(move |r| {
+    let (mut sftp, _) = atomic(driver, move |r| {
         Some(match r.kind {
             WRITE => StatusCode::Failure,
             REMOVE => absent,
@@ -143,9 +148,8 @@ fn a_refused_rename_without_a_file_to_remove_is_an_unknown_outcome() {
     assert_eq!(record.leftover(), Leftover::None);
 }
 
-#[test]
-fn a_connection_lost_during_the_rename_is_an_unknown_outcome() {
-    let (mut sftp, _) = atomic(|r| (r.kind != EXTENDED).then_some(StatusCode::Ok));
+fn a_connection_lost_during_the_rename_is_an_unknown_outcome(driver: Driver) {
+    let (mut sftp, _) = atomic(driver, |r| (r.kind != EXTENDED).then_some(StatusCode::Ok));
     let options = UploadOptions::default();
     let error = sftp
         .upload_atomic(common::remote("/a"), &b"x"[..], &options)
@@ -163,7 +167,7 @@ fn a_connection_lost_during_the_rename_is_an_unknown_outcome() {
     assert_eq!(record.leftover(), Leftover::Unknown);
 
     // Lost earlier, the target is certainly untouched.
-    let (mut sftp, _) = atomic(|r| (r.kind != WRITE).then_some(StatusCode::Ok));
+    let (mut sftp, _) = atomic(driver, |r| (r.kind != WRITE).then_some(StatusCode::Ok));
     let error = sftp
         .upload_atomic(common::remote("/a"), &b"x"[..], &options)
         .unwrap_err();

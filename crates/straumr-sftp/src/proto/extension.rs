@@ -1,3 +1,5 @@
+pub use crate::model::ExtensionRecord;
+
 /// An SFTP extension and the advertisement version this crate supports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Extension {
@@ -38,24 +40,6 @@ impl Extension {
 /// SFTP extension records in wire order. Repeated names are preserved.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Extensions(Vec<ExtensionRecord>);
-
-/// An extension name and its opaque wire data.
-#[derive(Clone, PartialEq, Eq)]
-pub struct ExtensionRecord {
-    /// The wire name.
-    pub name: Vec<u8>,
-    /// The wire data.
-    pub data: Vec<u8>,
-}
-
-impl std::fmt::Debug for ExtensionRecord {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ExtensionRecord")
-            .field("name", &crate::proto::Hidden(self.name.len()))
-            .field("data", &crate::proto::Hidden(self.data.len()))
-            .finish()
-    }
-}
 
 impl Extensions {
     /// An empty set of extension records.

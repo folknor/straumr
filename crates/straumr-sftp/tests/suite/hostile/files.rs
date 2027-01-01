@@ -1,9 +1,16 @@
 use super::*;
 
-#[test]
-fn read_at_accepts_only_eof_at_the_largest_file_size() {
+on_both! {
+    read_at_accepts_only_eof_at_the_largest_file_size,
+    write_at_checks_the_whole_range_before_sending_any_chunk,
+    a_dropped_file_is_closed_before_the_next_operation,
+    a_refused_close_of_a_dropped_file_is_told_if_it_was_open_for_writing,
+    a_file_from_another_session_is_refused,
+}
+
+fn read_at_accepts_only_eof_at_the_largest_file_size(driver: Driver) {
     for eof in [true, false] {
-        let mut sftp = answering(quick(), &[], move |r| {
+        let mut sftp = answering(driver, quick(), &[], move |r| {
             Some(match r.kind {
                 OPEN => handle(r.id, b"h"),
                 READ if r.range().0 == u64::MAX - 1 => data(r.id, b"a"),
@@ -40,9 +47,9 @@ fn read_at_accepts_only_eof_at_the_largest_file_size() {
     }
 }
 
-#[test]
-fn write_at_checks_the_whole_range_before_sending_any_chunk() {
+fn write_at_checks_the_whole_range_before_sending_any_chunk(driver: Driver) {
     let mut sftp = answering(
+        driver,
         SessionOptions {
             chunk_size: straumr_sftp::ChunkSize::new(1).unwrap(),
             ..quick()
@@ -77,10 +84,9 @@ fn write_at_checks_the_whole_range_before_sending_any_chunk() {
     sftp.close_file(file).unwrap();
 }
 
-#[test]
-fn a_dropped_file_is_closed_before_the_next_operation() {
+fn a_dropped_file_is_closed_before_the_next_operation(driver: Driver) {
     let mut closed = false;
-    let mut sftp = answering(quick(), &[], move |r| {
+    let mut sftp = answering(driver, quick(), &[], move |r| {
         Some(match r.kind {
             OPEN => handle(r.id, b"h"),
             CLOSE => {
@@ -109,8 +115,7 @@ fn a_dropped_file_is_closed_before_the_next_operation() {
 
 /// Some servers store the last of the data only at the close, and report a full
 /// disk there. A file opened only to read has nothing to lose.
-#[test]
-fn a_refused_close_of_a_dropped_file_is_told_if_it_was_open_for_writing() {
+fn a_refused_close_of_a_dropped_file_is_told_if_it_was_open_for_writing(driver: Driver) {
     use straumr_sftp::{Mutation, OpenOptions, Outcome};
     for options in [
         OpenOptions::read(),
@@ -118,7 +123,7 @@ fn a_refused_close_of_a_dropped_file_is_told_if_it_was_open_for_writing() {
         OpenOptions::read_write(),
         OpenOptions::write().append(),
     ] {
-        let mut sftp = answering(quick(), &[], |r| {
+        let mut sftp = answering(driver, quick(), &[], |r| {
             Some(match r.kind {
                 OPEN => handle(r.id, b"h"),
                 CLOSE => status(r.id, StatusCode::Failure),
@@ -145,9 +150,8 @@ fn a_refused_close_of_a_dropped_file_is_told_if_it_was_open_for_writing() {
     }
 }
 
-#[test]
-fn a_file_from_another_session_is_refused() {
-    let server = || answering(quick(), &[], file(pattern(10), 10));
+fn a_file_from_another_session_is_refused(driver: Driver) {
+    let server = || answering(driver, quick(), &[], file(pattern(10), 10));
     let (mut one, mut two) = (server(), server());
     let file = one
         .open(

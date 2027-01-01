@@ -38,7 +38,7 @@ impl<T: std::os::fd::AsFd> ChildPipe<T> {
             }
             // It would wake poll again at once: end instead of spinning.
             if broken {
-                return Err(crate::LocalFault::TerminalReadiness);
+                return Err(LocalFault::TerminalReadiness);
             }
             let mut fds = [
                 PollFd::new(&self.pipe, wanted),
@@ -78,6 +78,6 @@ impl<T: Write + std::os::fd::AsFd> PipeWrite for ChildPipe<T> {
     }
 
     fn flush_pipe(&mut self) -> PipeResult<()> {
-        self.pipe.flush().map_err(crate::LocalFault::transport)
+        self.pipe.flush().map_err(LocalFault::transport)
     }
 }

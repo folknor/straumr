@@ -1,8 +1,9 @@
 use super::*;
+use crate::common::Scratch;
+use std::fs;
 
 /// The process ID is there before anything is read, and the verdict when the process
 /// has ended.
-#[cfg(unix)]
 #[test]
 fn only_the_process_started_here_says_how_the_login_went() {
     run(async {
@@ -143,7 +144,7 @@ async fn last_words_inline() {
             assert_eq!(
                 (
                     &*failure.message().to_string_lossy(),
-                    failure.exit_code().map(straumr_sftp::model::ExitCode::get)
+                    failure.exit_code().map(straumr_sftp::ExitCode::get)
                 ),
                 ("bye", Some(7))
             );

@@ -1,4 +1,4 @@
-pub use crate::model::SftpStatusCode as StatusCode;
+pub use crate::model::StatusCode;
 
 /// The outcome the server gives for a request.
 #[derive(Clone, PartialEq, Eq)]
@@ -13,7 +13,7 @@ impl std::fmt::Debug for Status {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Status")
             .field("code", &self.code)
-            .field("message", &crate::proto::Hidden(self.message.len()))
+            .field("message", &crate::text::Hidden(self.message.len()))
             .finish()
     }
 }

@@ -1,5 +1,22 @@
 use super::*;
 
+/// One entry of a directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirEntry {
+    /// The entry's name.
+    pub name: RemoteName,
+    /// Its attributes, without following a symbolic link.
+    pub attrs: Attrs,
+}
+
+impl DirEntry {
+    /// Retained storage excluding spare capacity, allocator overhead and the decoded batch.
+    pub(crate) fn retained_bytes(&self) -> usize {
+        let Self { name, attrs } = self;
+        size_of::<Self>() + name.as_bytes().len() + attrs.extended_bytes()
+    }
+}
+
 enum Directory {
     Present,
     Missing,
@@ -184,7 +201,7 @@ impl<T: Transport> Client<T> {
         self.finish(Ok(())).await
     }
 
-    async fn open_directory(&mut self, path: &RemotePath) -> Res<crate::DirHandle> {
+    async fn open_directory(&mut self, path: &RemotePath) -> Res<crate::session::DirHandle> {
         let handle = match self.call(calls::open_dir(path)).await? {
             (_, Ok(handle)) => handle,
             (op, Err(status)) => return Err(refused(op, status, path)),
@@ -212,8 +229,8 @@ impl<T: Transport> Client<T> {
                     let Some(left) = dots.checked_sub(1) else {
                         return Err(Error::UnsafeName(
                             path.clone(),
-                            crate::ForeignText::new(name.filename),
-                            crate::PathFault::ExcessDotEntries,
+                            crate::text::ForeignText::new(name.filename),
+                            crate::model::PathFault::ExcessDotEntries,
                         )
                         .into());
                     };
@@ -221,7 +238,9 @@ impl<T: Transport> Client<T> {
                     continue;
                 }
                 let entry = DirEntry {
-                    name: RemoteName::from_server(path, name.filename)?,
+                    name: RemoteName::from_server(name.filename).map_err(|(fault, name)| {
+                        Error::UnsafeName(path.clone(), ForeignText::new(name), fault)
+                    })?,
                     attrs: name.attrs,
                 };
                 remaining =
@@ -234,7 +253,7 @@ impl<T: Transport> Client<T> {
                 if entries.len() >= self.options.max_entries.get() {
                     return Err(self.too_many_entries(path));
                 }
-                crate::transport::reserve(&mut entries, 1)
+                crate::local::reserve(&mut entries, 1)
                     .map_err(|_| Error::LimitExceeded(Limit::Collection(path.clone())))?;
                 entries.push(entry);
             }

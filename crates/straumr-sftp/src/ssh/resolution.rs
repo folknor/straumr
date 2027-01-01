@@ -13,11 +13,11 @@ pub(super) struct Paths {
 }
 
 impl Paths {
-    pub(super) fn new(base: Option<&Path>, cwd: Option<&Path>) -> Result<Self> {
+    pub(super) fn new(base: Option<&Path>, cwd: Option<&Path>) -> Result<Self, InvalidConfig> {
         let anchor = |path: Option<&Path>, setting| {
             path.map(Anchor::new)
                 .transpose()
-                .map_err(|fault| Error::misplaced(setting, fault))
+                .map_err(|fault| InvalidConfig::misplaced(setting, fault))
         };
         Ok(Self {
             base: anchor(base, Setting::BaseDirectory)?,
@@ -29,7 +29,7 @@ impl Paths {
         &mut self,
         program: Option<&Path>,
         search: Option<&OsStr>,
-    ) -> Result<ResolvedProgram> {
+    ) -> Result<ResolvedProgram, InvalidConfig> {
         let setting = Setting::Program;
         let program = if let Some(program) = program {
             program
@@ -46,7 +46,7 @@ impl Paths {
             Path::new("ssh")
         };
         if program.as_os_str().is_empty() {
-            return Err(Error::config(setting, SettingFault::Empty));
+            return Err(InvalidConfig::new(setting, SettingFault::Empty));
         }
         // Only a bare name is searched for, which `/`, `..` and `name/` are not.
         if program.file_name() != Some(program.as_os_str()) {
@@ -58,7 +58,7 @@ impl Paths {
         if cfg!(windows) && file.extension().is_none() {
             file.set_extension("exe");
         }
-        let mut failure = Error::config(setting, SettingFault::ProgramNotFound);
+        let mut failure = InvalidConfig::new(setting, SettingFault::ProgramNotFound);
         if let Some(search) = search {
             for (index, dir) in search_dirs(search).enumerate() {
                 let candidate = self
@@ -69,10 +69,9 @@ impl Paths {
                     });
                 match candidate {
                     Ok(found) => return Ok(found),
-                    Err(Error::InvalidConfig(reason)) => {
+                    Err(reason) => {
                         failure.record_candidate(crate::model::CandidateIndex::new(index), reason);
                     }
-                    Err(error) => return Err(error),
                 }
             }
         }
@@ -80,19 +79,19 @@ impl Paths {
     }
 }
 
-pub(super) fn executable(path: &LocalPath, setting: Setting) -> Result<()> {
+pub(super) fn executable(path: &LocalPath, setting: Setting) -> Result<(), InvalidConfig> {
     let path = path.as_ref();
     let metadata = path
         .metadata()
-        .map_err(|source| Error::unreadable(setting, source))?;
+        .map_err(|source| InvalidConfig::unreadable(setting, source))?;
     if !metadata.is_file() {
-        return Err(Error::config(setting, SettingFault::NotAFile));
+        return Err(InvalidConfig::new(setting, SettingFault::NotAFile));
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         if metadata.permissions().mode() & 0o111 == 0 {
-            return Err(Error::config(setting, SettingFault::NotExecutable));
+            return Err(InvalidConfig::new(setting, SettingFault::NotExecutable));
         }
         // An execute bit for somebody else does not make this a PATH hit.
         // Where the kernel lacks effective-ID checks, keep the mode check.
@@ -108,16 +107,16 @@ pub(super) fn executable(path: &LocalPath, setting: Setting) -> Result<()> {
             match accessat(CWD, path, Access::EXEC_OK, AtFlags::EACCESS) {
                 Ok(()) | Err(Errno::NOSYS | Errno::OPNOTSUPP) => {}
                 Err(Errno::ACCESS) => {
-                    return Err(Error::config(setting, SettingFault::NotExecutable));
+                    return Err(InvalidConfig::new(setting, SettingFault::NotExecutable));
                 }
-                Err(e) => return Err(Error::unreadable(setting, e.into())),
+                Err(e) => return Err(InvalidConfig::unreadable(setting, e.into())),
             }
         }
     }
     Ok(())
 }
 
-pub(super) fn printenv_program(paths: &mut Paths) -> Result<LocalPath> {
+pub(super) fn printenv_program(paths: &mut Paths) -> Result<LocalPath, InvalidConfig> {
     // The stock Windows OpenSSH installation has no printenv. Require a
     // caller-selected helper there instead of using an arbitrary PATH entry.
     let mut failure = required(Setting::Askpass, RequiredBy::NoBuiltInAskpass);
@@ -133,10 +132,9 @@ pub(super) fn printenv_program(paths: &mut Paths) -> Result<LocalPath> {
             });
             match found {
                 Ok(path) => return Ok(path),
-                Err(Error::InvalidConfig(reason)) => {
+                Err(reason) => {
                     failure.record_candidate(crate::model::CandidateIndex::new(index), reason);
                 }
-                Err(error) => return Err(error),
             }
         }
     }
@@ -145,12 +143,16 @@ pub(super) fn printenv_program(paths: &mut Paths) -> Result<LocalPath> {
 
 impl Paths {
     /// An absolute path cannot start with `-` or `~`, or be the word `none`.
-    pub(super) fn absolute(&mut self, path: &Path, setting: Setting) -> Result<LocalPath> {
+    pub(super) fn absolute(
+        &mut self,
+        path: &Path,
+        setting: Setting,
+    ) -> Result<LocalPath, InvalidConfig> {
         Self::place(path, setting, self.base.as_ref(), &mut self.cwd)
     }
 
     /// As [`Paths::absolute`], for an entry of `PATH`, which `base` does not reach.
-    fn in_child(&mut self, path: &Path, setting: Setting) -> Result<LocalPath> {
+    fn in_child(&mut self, path: &Path, setting: Setting) -> Result<LocalPath, InvalidConfig> {
         Self::place(path, setting, None, &mut self.cwd)
     }
 
@@ -159,28 +161,28 @@ impl Paths {
         setting: Setting,
         base: Option<&Anchor>,
         cwd: &mut Option<Anchor>,
-    ) -> Result<LocalPath> {
+    ) -> Result<LocalPath, InvalidConfig> {
         bind(path, move || match (base, cwd) {
             (Some(dir), _) => Ok(dir),
             (None, Some(dir)) => Ok(dir),
             (None, slot @ None) => Ok(slot.insert(Anchor::current()?)),
         })
-        .map_err(|fault| Error::misplaced(setting, fault))
+        .map_err(|fault| InvalidConfig::misplaced(setting, fault))
     }
 }
 
 /// Check now what `ssh` would only mention in passing.
-pub(super) fn readable(path: LocalPath, setting: Setting) -> Result<Readable> {
+pub(super) fn readable(path: LocalPath, setting: Setting) -> Result<Readable, InvalidConfig> {
     match crate::local::open_regular(path.as_ref(), std::fs::OpenOptions::new().read(true)) {
         Ok(Some(_)) => Ok(Readable(path)),
-        Ok(None) => Err(Error::config(setting, SettingFault::NotAFile)),
-        Err(source) => Err(Error::unreadable(setting, source)),
+        Ok(None) => Err(InvalidConfig::new(setting, SettingFault::NotAFile)),
+        Err(source) => Err(InvalidConfig::unreadable(setting, source)),
     }
 }
 
-pub(super) fn text(path: &Path, setting: Setting) -> Result<&str> {
+pub(super) fn text(path: &Path, setting: Setting) -> Result<&str, InvalidConfig> {
     path.to_str()
-        .ok_or_else(|| Error::config(setting, SettingFault::NotUtf8))
+        .ok_or_else(|| InvalidConfig::new(setting, SettingFault::NotUtf8))
 }
 
 // A preparation-time check. The child opens this path again.
@@ -188,10 +190,10 @@ pub(super) struct Readable(pub(super) LocalPath);
 pub(super) struct Word(pub(super) String);
 
 /// A path as one word for the option parser, safe from its expansions.
-pub(super) fn quote(path: &Path, setting: Setting) -> Result<Word> {
+pub(super) fn quote(path: &Path, setting: Setting) -> Result<Word, InvalidConfig> {
     let path = text(path, setting)?;
     if path.contains(|c: char| c.is_control()) || path.contains("${") {
-        return Err(Error::config(setting, SettingFault::UnquotablePath));
+        return Err(InvalidConfig::new(setting, SettingFault::UnquotablePath));
     }
     let mut quoted = String::from("\"");
     for c in path.chars() {

@@ -1,49 +1,48 @@
 //! Write window and in-order checkpoint accounting.
+use super::super::connection::Watch;
+use super::super::ledger::{UploadStep, UploadTarget};
 use super::super::*;
 use super::StartUpload;
-use crate::change::{UploadStep, UploadTarget};
 use std::collections::VecDeque;
 
 #[derive(Clone, Copy)]
 struct PendingWrite {
     ticket: Ticket<()>,
-    end: crate::Offset,
+    end: crate::model::Offset,
 }
 
 enum Stop {
     Running,
     LaterRefusal,
-    Refused(Status),
+    Refused(Op, Status),
     Projection(Error),
 }
 
 impl Stop {
     fn final_failure(&self) -> bool {
-        matches!(self, Self::Refused(_) | Self::Projection(_))
+        matches!(self, Self::Refused(..) | Self::Projection(_))
     }
 }
 
 /// The writes on their way. Their replies are taken in the poll that brought
 /// them, so that a dropped upload has them in its checkpoint too.
 pub(in crate::client) struct Writes<'a> {
-    window: crate::TransferWindow,
+    window: crate::settings::TransferWindow,
     pending: VecDeque<PendingWrite>,
-    next: crate::Offset,
+    next: crate::model::Offset,
     /// The source has no more.
     ended: bool,
-    acknowledged: &'a mut crate::Offset,
+    acknowledged: &'a mut crate::model::Offset,
     stop: Stop,
     /// Replies the session had completed at the last look.
-    seen: crate::ReplyCount,
+    seen: crate::model::ReplyCount,
 }
 
 /// Only this module can submit a write against a live upload window.
 pub(crate) struct CheckpointWrite(());
 impl Writes<'_> {
-    fn submit(&mut self, session: &mut Session, handle: &FileHandle, data: &[u8]) -> Result<()> {
-        let end = self
-            .next
-            .advance(crate::ByteCount::new(data.len() as u64))?;
+    fn submit(&mut self, session: &mut Managed, handle: &FileHandle, data: &[u8]) -> Result<()> {
+        let end = advanced(self.next, data.len())?;
         let ticket =
             session.checkpoint(CheckpointWrite(()), calls::write(handle, self.next, data))?;
         self.pending.push_back(PendingWrite { ticket, end });
@@ -55,12 +54,8 @@ impl Writes<'_> {
         !self.ended && matches!(self.stop, Stop::Running) && self.pending.len() < self.window.get()
     }
 
-    pub(in crate::client) fn stopped(&self) -> bool {
-        !matches!(self.stop, Stop::Running)
-    }
-
     /// Take in what has arrived, in order.
-    pub(in crate::client) fn absorb(&mut self, session: &mut Session) {
+    fn absorb(&mut self, session: &mut Managed) {
         let completed = session.completed();
         if self.stop.final_failure() || self.seen == completed {
             return;
@@ -79,7 +74,7 @@ impl Writes<'_> {
             match reply {
                 Ok(()) => *self.acknowledged = end,
                 Err(status) => {
-                    self.stop = Stop::Refused(status);
+                    self.stop = Stop::Refused(id.operation, status);
                     break;
                 }
             }
@@ -96,11 +91,11 @@ impl Writes<'_> {
 
     /// The first refusal there is, even with writes in front of it that will
     /// never be answered.
-    fn refusal(&mut self, session: &mut Session) -> Result<Option<Status>> {
+    fn refusal(&mut self, session: &mut Managed) -> Result<Option<(Op, Status)>> {
         self.absorb(session);
         match std::mem::replace(&mut self.stop, Stop::Running) {
             Stop::Projection(error) => return Err(error),
-            Stop::Refused(status) => return Ok(Some(status)),
+            Stop::Refused(operation, status) => return Ok(Some((operation, status))),
             Stop::Running => return Ok(None),
             Stop::LaterRefusal => {}
         }
@@ -113,7 +108,23 @@ impl Writes<'_> {
         };
         Ok(session
             .take_reply(write.ticket)?
-            .and_then(std::result::Result::err))
+            .and_then(std::result::Result::err)
+            .map(|status| (write.ticket.operation, status)))
+    }
+}
+
+/// A write was refused, so nobody needs more of the source.
+pub(crate) struct WriteRefused;
+
+/// While the source of an upload is read.
+impl Watch for Writes<'_> {
+    type Stop = WriteRefused;
+    const PUMPS: bool = true;
+    const NEEDS_SERVER: bool = true;
+
+    fn look(&mut self, session: &mut Managed) -> Option<WriteRefused> {
+        self.absorb(session);
+        (!matches!(self.stop, Stop::Running)).then_some(WriteRefused)
     }
 }
 
@@ -124,7 +135,7 @@ impl<T: Transport> Client<T> {
         source: &mut S,
         options: &UploadOptions,
         checkpoint: &mut super::UploadState,
-    ) -> Res<crate::ByteCount> {
+    ) -> Res<Transferred> {
         // Nothing may be acknowledged yet, but an exclusive open cannot be
         // repeated. This is asked after settling, which can bring the answer to
         // an open whose call was dropped. One without an answer counts for
@@ -148,15 +159,19 @@ impl<T: Transport> Client<T> {
             }
         }
         let handle = self.changes.last_handle()?;
-        self.send_file(
-            UploadTarget::Direct(path),
-            &handle,
-            source,
-            options,
-            &mut checkpoint.offset,
-        )
-        .await?;
-        Ok(checkpoint.offset.prefix())
+        let evidence = self
+            .send_file(
+                UploadTarget::Direct(path),
+                &handle,
+                source,
+                options,
+                &mut checkpoint.offset,
+            )
+            .await?;
+        Ok(Transferred {
+            end: checkpoint.offset,
+            evidence,
+        })
     }
 
     /// Writes past the checkpoint may have left gaps. Drop them.
@@ -164,14 +179,16 @@ impl<T: Transport> Client<T> {
         &mut self,
         path: &RemotePath,
         handle: &FileHandle,
-        offset: crate::Offset,
+        offset: crate::model::Offset,
     ) -> Res<()> {
-        let unsupported = Error::Unsupported(Capability::OpenFileSize);
-        let size = self
-            .fstat_if_possible(handle, path)
-            .await?
-            .size
-            .ok_or(unsupported)?;
+        let (attrs, evidence) = self.observe(handle, path).await?;
+        let Some(size) = attrs.size else {
+            return Err(Error::SizeUnknown {
+                path: path.clone(),
+                evidence,
+            }
+            .into());
+        };
         if size < offset.prefix() {
             return Err(Error::Changed(path.clone(), Change::ShorterThanCheckpoint).into());
         }
@@ -202,8 +219,8 @@ impl<T: Transport> Client<T> {
         handle: &FileHandle,
         source: &mut S,
         options: &UploadOptions,
-        acknowledged: &mut crate::Offset,
-    ) -> Res<()> {
+        acknowledged: &mut crate::model::Offset,
+    ) -> Res<FileEvidence> {
         let path = target.path();
         let mut writes = Writes {
             window: self.transfer.requests,
@@ -217,14 +234,14 @@ impl<T: Transport> Client<T> {
         let result = self.send_data(handle, source, &mut writes).await;
         match writes.refusal(&mut self.connection.session)? {
             // What ended the session is told by the next call.
-            Some(status) if result.is_ok() || ended(&result) => {
-                return Err(refused(Op::Write, status, path));
+            Some((operation, status)) if result.is_ok() || ended(&result) => {
+                return Err(refused(operation, status, path));
             }
             _ => result?,
         }
         let next = writes.next;
 
-        let after = self.fstat_if_possible(handle, path).await?;
+        let (after, evidence) = self.observe(handle, path).await?;
         if let Some(actual) = after.size
             && actual != next.prefix()
         {
@@ -241,11 +258,12 @@ impl<T: Transport> Client<T> {
             self.upload_step(target, handle, UploadStep::Attributes(&attrs))
                 .await?;
         }
-        if options.durability == crate::Durability::Fsync {
+        if options.durability == crate::client::Durability::Fsync {
             self.upload_step(target, handle, UploadStep::Sync).await?;
         }
         // Some servers report a full disk or quota only here.
-        self.upload_step(target, handle, UploadStep::Close).await
+        self.upload_step(target, handle, UploadStep::Close).await?;
+        Ok(evidence)
     }
 
     /// Send all of the source and wait for the answers, or up to a refusal and
@@ -295,11 +313,15 @@ impl<T: Transport> Client<T> {
             }
             let rest = &mut buf[filled..];
             let room = rest.len();
-            let read = self.local(LocalWait::Source(writes), |cx| source.poll_read(cx, rest));
-            let Some(count) = read.await? else {
-                return Ok(None);
+            let read = self
+                .connection
+                .guarded(&mut self.changes, writes, |cx| source.poll_read(cx, rest))
+                .await?;
+            let count = match read {
+                Entered::Ready(count) => count.map_err(local)?,
+                Entered::Stopped(WriteRefused) => return Ok(None),
             };
-            let count = crate::transport::checked_read(count, room)
+            let count = crate::local::checked_read(count, room)
                 .map_err(|source| Error::Local { operation, source })?;
             if count == 0 {
                 break;

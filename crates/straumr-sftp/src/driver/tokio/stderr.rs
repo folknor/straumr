@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use ::tokio::io::AsyncRead;
 
-use crate::process::ProcessFailure;
+use crate::process::ProcessRecord;
 
 /// Record what the process says until that ends.
 ///
@@ -15,7 +15,7 @@ use crate::process::ProcessFailure;
 /// read is followed by a turn for the others, for the limits of the session and for an
 /// abort of this task. Tokio's own budget would let many reads pass before that, and
 /// what is read can hold thousands of lines to look at.
-pub(super) async fn collect(stderr: impl AsyncRead + Unpin, tail: Arc<KnownLock<ProcessFailure>>) {
+pub(super) async fn collect(stderr: impl AsyncRead + Unpin, tail: Arc<KnownLock<ProcessRecord>>) {
     let mut buf = [0; crate::limits::STDERR_BUFFER];
     straumr_host::process::output::drain_async(stderr, &mut buf, |buf, read| {
         crate::process::record(&tail, buf, read.map_err(Into::into))
@@ -65,12 +65,12 @@ mod tests {
 
     const LINES: &[u8] = b"\n\n\n\nmore\n\n\n\n";
 
-    fn state() -> Arc<KnownLock<ProcessFailure>> {
+    fn state() -> Arc<KnownLock<ProcessRecord>> {
         let login = Some(
-            crate::login::Plan::marked(crate::HostKeyPolicy::AcceptNew)
+            crate::ssh::login::Plan::marked(crate::ssh::HostKeyPolicy::AcceptNew)
                 .bind(crate::process::ProcessId(7)),
         );
-        Arc::new(KnownLock::new(ProcessFailure::new(
+        Arc::new(KnownLock::new(ProcessRecord::new(
             crate::session::next_id(),
             crate::process::Stderr::Collect(login),
         )))

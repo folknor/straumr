@@ -8,16 +8,23 @@ use std::time::Duration;
 use straumr_base::wakers::{CallerWaker, wake_all};
 use straumr_base::{RankedGuard, panics::run_both};
 use straumr_host::process::output::CollectionStep;
-use straumr_host::process::{End, Reaper, ReaperRefused, Supervised};
+use straumr_host::process::{End, Supervised};
 
-use crate::ForeignText;
-use crate::error::{Failure, PipeFailure, PipeOp, StopFailure};
 use crate::limits::STDERR_TAIL;
 use crate::locks::KnownLock;
-use crate::login::Login;
+use crate::model::PipeOp;
+use crate::ssh::login::Login;
 #[cfg(test)]
-use crate::login::Verdict;
-use crate::reports::Report;
+use crate::ssh::login::Verdict;
+use crate::text::ForeignText;
+use reports::Report;
+
+mod failure;
+mod launch;
+pub(crate) mod reports;
+pub use failure::{Failure, PipeFailure, StopFailure};
+pub(crate) use launch::{LaunchError, check_stderr, prepare_process, reaper, spawn_error, streams};
+pub use launch::{PipeStage, Stream};
 
 pub(crate) use straumr_host::ProcessId;
 
@@ -26,7 +33,7 @@ pub(crate) use straumr_host::ProcessId;
 pub(crate) trait ProcessLink {
     fn snapshot(&mut self) -> Failure;
     fn pipe_failure(&self) -> Option<PipeFailure>;
-    fn diagnostics(&self) -> Option<&KnownLock<ProcessFailure>>;
+    fn diagnostics(&self) -> Option<&KnownLock<ProcessRecord>>;
     fn interrupt(&mut self);
     fn reap(&mut self) -> Option<StopFailure>;
 
@@ -51,25 +58,6 @@ pub(crate) trait ProcessLink {
         self.interrupt();
         self.reap()
     }
-}
-
-pub(crate) fn streams(
-    stdin: Option<std::process::ChildStdin>,
-    stdout: Option<std::process::ChildStdout>,
-) -> crate::Result<(std::process::ChildStdin, std::process::ChildStdout)> {
-    let missing = |stream| PipeStage::Missing(stream).error(io::Error::other("pipe missing"));
-    Ok((
-        stdin.ok_or_else(|| missing(Stream::Stdin))?,
-        stdout.ok_or_else(|| missing(Stream::Stdout))?,
-    ))
-}
-
-pub(crate) fn check_stderr(collect: bool, present: bool) -> crate::Result<()> {
-    if collect != present {
-        return Err(PipeStage::Missing(Stream::Stderr)
-            .error(io::Error::other("the stderr pipe is missing")));
-    }
-    Ok(())
 }
 
 /// What was observed of the child before observation stopped.
@@ -106,7 +94,7 @@ pub struct Capture {
     pub retention: Retention,
     /// The tail from its first whole line, with SSH marks removed. May contain server text.
     pub message: ForeignText,
-    pub(crate) login: Option<crate::login::LoginReport>,
+    pub(crate) login: Option<crate::ssh::login::LoginReport>,
 }
 
 /// State of a configured stderr reader when observation stopped.
@@ -148,7 +136,7 @@ pub(crate) enum Stderr<L> {
     Collect(Option<L>),
 }
 
-impl Stderr<crate::login::Plan> {
+impl Stderr<crate::ssh::login::Plan> {
     pub(crate) fn collects(&self) -> bool {
         matches!(self, Self::Collect(_))
     }
@@ -177,7 +165,7 @@ enum Phase {
 
 /// Process outcome and bounded stderr collected independently by the driver.
 /// No Debug, which would show the output.
-pub(crate) struct ProcessFailure {
+pub(crate) struct ProcessRecord {
     #[cfg(all(test, unix, feature = "tokio"))]
     collected: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// The number of the session.
@@ -245,9 +233,9 @@ impl Tail {
 /// precedes deliberate cancellation. A normal exit has already published EOF,
 /// an exit status or an error, and therefore has nothing left to do here.
 pub(crate) enum Worker {
-    Collector(std::sync::Arc<KnownLock<ProcessFailure>>),
+    Collector(std::sync::Arc<KnownLock<ProcessRecord>>),
     #[cfg(feature = "tokio")]
-    Watcher(std::sync::Arc<KnownLock<ProcessFailure>>),
+    Watcher(std::sync::Arc<KnownLock<ProcessRecord>>),
 }
 impl Drop for Worker {
     fn drop(&mut self) {
@@ -282,12 +270,19 @@ pub(crate) enum WaitFor {
     Complete,
 }
 
+/// How a wait with a deadline ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Wait {
+    Done,
+    Expired,
+}
+
 pub(crate) enum ObservationState {
     Ready,
     Pending,
 }
 impl WaitFor {
-    pub(crate) fn observed(self, state: &ProcessFailure) -> ObservationState {
+    pub(crate) fn observed(self, state: &ProcessRecord) -> ObservationState {
         let ready = match self {
             Self::Exit => state.has_ended(),
             Self::Complete => state.is_complete(),
@@ -300,12 +295,11 @@ impl WaitFor {
     }
 }
 impl ObservationState {
-    pub(crate) fn outcome(self, deadline: std::task::Poll<()>) -> Option<crate::transport::Close> {
-        use crate::transport::Close;
+    pub(crate) fn outcome(self, deadline: std::task::Poll<()>) -> Option<Wait> {
         if matches!(self, Self::Ready) {
-            Some(Close::Finished)
+            Some(Wait::Done)
         } else if deadline.is_ready() {
-            Some(Close::Expired)
+            Some(Wait::Expired)
         } else {
             None
         }
@@ -317,9 +311,9 @@ impl ObservationState {
 /// The observer and the waker are somebody else's code, which can ask here again.
 /// They are called without the lock.
 pub(crate) fn record(
-    state: &KnownLock<ProcessFailure>,
+    state: &KnownLock<ProcessRecord>,
     buf: &[u8],
-    result: Result<usize, crate::LocalFault>,
+    result: Result<usize, crate::local::LocalFault>,
 ) -> CollectionStep {
     let result = result.map_err(|error| PipeFailure::from_fault(PipeOp::ReadStderr, error));
     let failure = result.as_ref().err().cloned();
@@ -355,7 +349,7 @@ pub(crate) fn record(
                 failed.tell();
             }
             for event in events.into_iter().flatten() {
-                use crate::login::LoginEvent;
+                use crate::ssh::login::LoginEvent;
                 match event {
                     LoginEvent::NewHostKey => {
                         straumr_diagnostics::report!(
@@ -378,7 +372,7 @@ pub(crate) fn record(
 
 /// Wake whoever waits for the end of the process.
 #[cfg(feature = "tokio")]
-pub(crate) fn wake(state: &KnownLock<ProcessFailure>) {
+pub(crate) fn wake(state: &KnownLock<ProcessRecord>) {
     let mut state = state.lock();
     let waker = state.waker.take();
     // As in `record`.
@@ -393,9 +387,9 @@ pub(crate) fn wake(state: &KnownLock<ProcessFailure>) {
 /// that of two who ask at the same time only one does, and none after [`retire`].
 /// The observer is not, as in [`record`].
 pub(crate) fn observe(
-    state: &KnownLock<ProcessFailure>,
+    state: &KnownLock<ProcessRecord>,
     look: impl FnOnce() -> Option<End>,
-) -> RankedGuard<'_, ProcessFailure> {
+) -> RankedGuard<'_, ProcessRecord> {
     let mut known = state.lock();
     if known.has_ended() || known.phase != Phase::Running {
         return known;
@@ -409,7 +403,7 @@ pub(crate) fn observe(
         Some(End::Lost(error) | End::Failed(error)) => {
             let failure = PipeFailure::from_fault(
                 PipeOp::Wait,
-                crate::LocalFault::Io(crate::error::IoCause(error)),
+                crate::local::LocalFault::Io(crate::cause::IoCause::from(error)),
             );
             let failed = Report::begin(&failure, known.session);
             known.observation = Termination::Failed(failure);
@@ -429,18 +423,18 @@ pub(crate) fn observe(
     }
 }
 
-pub(crate) fn retire(state: &KnownLock<ProcessFailure>) {
+pub(crate) fn retire(state: &KnownLock<ProcessRecord>) {
     state.lock().phase = Phase::Retired;
 }
 
 #[cfg(test)]
-impl Default for ProcessFailure {
+impl Default for ProcessRecord {
     fn default() -> Self {
         Self::new(crate::session::next_id(), Stderr::Collect(None))
     }
 }
 
-impl ProcessFailure {
+impl ProcessRecord {
     /// Without a pipe there is no end of it to wait for.
     pub(crate) fn new(session: straumr_base::ids::SessionId, stderr: Stderr<Login>) -> Self {
         let collector = match stderr {
@@ -453,7 +447,7 @@ impl ProcessFailure {
         Self {
             session,
             #[cfg(all(test, unix, feature = "tokio"))]
-            collected: collection::NEXT.take(),
+            collected: collection_tests::NEXT.take(),
             collector,
             observation: Termination::Pending,
             phase: Default::default(),
@@ -558,24 +552,6 @@ impl ProcessFailure {
     }
 }
 
-/// There is a thread that waits for the end of a process that was killed. Asked before one is
-/// started, so that ending a session needs no thread.
-pub(crate) fn reaper() -> crate::Result<Reaper> {
-    straumr_host::process::reaper().map_err(reaper_failure)
-}
-
-fn reaper_failure(reason: ReaperRefused) -> crate::Error {
-    let role = straumr_host::ThreadRole::Reaper;
-    match reason {
-        ReaperRefused::Full(full) => crate::Error::worker_capacity(role, full),
-        ReaperRefused::Thread(source) => crate::Error::WorkerSpawn {
-            session: None,
-            role,
-            source: source.into(),
-        },
-    }
-}
-
 /// Kill the process unless it has ended, and have it reaped. Returns the first error.
 pub(crate) fn stop(
     child: Supervised,
@@ -597,69 +573,6 @@ pub(crate) fn stop(
         })
 }
 
-pub(crate) fn pipe_stdio(command: &mut std::process::Command) {
-    command
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-}
-
-/// Without a file, standard error is a pipe too.
-pub(crate) fn prepare_process(command: &mut std::process::Command, stderr: Option<std::fs::File>) {
-    pipe_stdio(command);
-    if let Some(stderr) = stderr {
-        command.stderr(stderr);
-    }
-}
-
-pub(crate) fn spawn_error(
-    source: std::io::Error,
-    program_choice: crate::ProgramChoice,
-) -> crate::Error {
-    crate::Error::Spawn {
-        session: None,
-        program_choice,
-        source: source.into(),
-    }
-}
-
-/// Child stream, named from the child's side.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Stream {
-    /// Child input.
-    Stdin,
-    /// Child output.
-    Stdout,
-    /// Child diagnostics.
-    Stderr,
-}
-/// The failed step of driver setup.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PipeStage {
-    /// Preparing the process on a blocking worker.
-    Launch,
-    /// Giving a worker its pipe.
-    Handoff,
-    /// Creating the cancellation pipe.
-    Wake,
-    /// Creating a child pipe.
-    Create(Stream),
-    /// Expected pipe absent or unexpected pipe present.
-    Missing(Stream),
-    /// Preparing nonblocking operations.
-    Nonblocking(Stream),
-    /// Registering a child stream with the runtime.
-    Register(Stream),
-}
-impl PipeStage {
-    pub(crate) fn error(self, source: std::io::Error) -> crate::Error {
-        crate::Error::Pipes {
-            session: None,
-            stage: self,
-            source: source.into(),
-        }
-    }
-}
 /// The operations on the pipes and those on the process that failed, of what a test was told.
 #[cfg(test)]
 pub(crate) fn failed_ops(
@@ -680,7 +593,7 @@ pub(crate) fn failed_ops(
 }
 
 #[cfg(all(test, unix, feature = "tokio"))]
-mod collection;
+mod collection_tests;
 
 #[cfg(test)]
 mod tests {
@@ -689,16 +602,20 @@ mod tests {
     #[test]
     fn a_full_reaper_identifies_the_attempt_without_a_thread_error() {
         use straumr_base::Full;
+        use straumr_host::process::ReaperRefused;
         let id = crate::session::next_id();
-        let error = reaper_failure(ReaperRefused::Full(Full { limit: 7 })).in_session(id);
+        let error = crate::client::Error::from(launch::reaper_failure(ReaperRefused::Full(Full {
+            limit: 7,
+        })))
+        .in_session(id);
         assert_eq!(error.session(), Some(id));
         assert_eq!(error.to_string(), "all 7 child process places in use");
         assert!(std::error::Error::source(&error).is_none());
         assert_eq!(io::Error::from(error).kind(), io::ErrorKind::QuotaExceeded);
         let quota = io::ErrorKind::QuotaExceeded;
         assert!(matches!(
-            reaper_failure(ReaperRefused::Thread(quota.into())),
-            crate::Error::WorkerSpawn { source, .. } if source.kind() == quota
+            launch::reaper_failure(ReaperRefused::Thread(quota.into())),
+            LaunchError::Thread { source, .. } if source.kind() == quota
         ));
     }
 
@@ -706,11 +623,12 @@ mod tests {
     fn a_full_worker_pool_is_not_a_child_limit() {
         use straumr_base::Full;
         use straumr_host::ThreadRole;
-        let error = crate::Error::worker_capacity(ThreadRole::Read, Full { limit: 3 });
+        let error =
+            crate::client::Error::from(LaunchError::capacity(ThreadRole::Read, Full { limit: 3 }));
         assert_eq!(error.to_string(), "all 3 blocking worker places in use");
         assert!(matches!(
             error,
-            crate::Error::WorkerCapacity {
+            crate::client::Error::WorkerCapacity {
                 role: ThreadRole::Read,
                 limit,
                 ..
@@ -721,7 +639,7 @@ mod tests {
     #[test]
     fn worker_loss_is_reported_only_while_observation_is_live() {
         for retired in [false, true] {
-            let state = std::sync::Arc::new(KnownLock::new(ProcessFailure::new(
+            let state = std::sync::Arc::new(KnownLock::new(ProcessRecord::new(
                 crate::session::next_id(),
                 crate::process::Stderr::Collect(None),
             )));
@@ -750,10 +668,10 @@ mod tests {
     /// kept too.
     #[test]
     fn a_verdict_outlives_the_text_it_was_read_from() {
-        let mut state = ProcessFailure::new(
+        let mut state = ProcessRecord::new(
             crate::session::next_id(),
             crate::process::Stderr::Collect(Some(
-                crate::login::Plan::marked(crate::HostKeyPolicy::AcceptNew)
+                crate::ssh::login::Plan::marked(crate::ssh::HostKeyPolicy::AcceptNew)
                     .bind(crate::process::ProcessId(7)),
             )),
         );
@@ -769,10 +687,10 @@ mod tests {
 
     #[test]
     fn an_option_hint_survives_the_stderr_tail() {
-        let mut state = ProcessFailure::new(
+        let mut state = ProcessRecord::new(
             crate::session::next_id(),
             crate::process::Stderr::Collect(Some(
-                crate::login::Plan::marked(crate::HostKeyPolicy::Strict)
+                crate::ssh::login::Plan::marked(crate::ssh::HostKeyPolicy::Strict)
                     .bind(crate::process::ProcessId(7)),
             )),
         );
@@ -781,10 +699,10 @@ mod tests {
         state.push(b"\nthe end");
         let failure = state.last_words();
         assert_eq!(failure.message(), "the end");
-        assert_eq!(failure.login_marks(), Some(crate::LoginMarks::Unseen));
+        assert_eq!(failure.login_marks(), Some(crate::ssh::LoginMarks::Unseen));
         assert_eq!(
             failure.rejected_option(),
-            Some(crate::RejectedOption::PermitRemoteOpen)
+            Some(crate::ssh::RejectedOption::PermitRemoteOpen)
         );
         assert_eq!(state.verdict(), None);
     }
@@ -792,10 +710,10 @@ mod tests {
     #[test]
     fn the_verdict_is_that_of_the_last_words() {
         let refusal = b"sshconnect2.c:verify_host_key_callback():1 (pid=7): no\r\n";
-        let mut state = ProcessFailure::new(
+        let mut state = ProcessRecord::new(
             crate::session::next_id(),
             crate::process::Stderr::Collect(Some(
-                crate::login::Plan::marked(crate::HostKeyPolicy::AcceptNew)
+                crate::ssh::login::Plan::marked(crate::ssh::HostKeyPolicy::AcceptNew)
                     .bind(crate::process::ProcessId(7)),
             )),
         );
@@ -828,10 +746,10 @@ mod tests {
     /// The tail is not longer for the line that is still held back.
     #[test]
     fn a_line_without_an_end_counts_for_the_limit() {
-        let mut state = ProcessFailure::new(
+        let mut state = ProcessRecord::new(
             crate::session::next_id(),
             crate::process::Stderr::Collect(Some(
-                crate::login::Plan::marked(crate::HostKeyPolicy::AcceptNew)
+                crate::ssh::login::Plan::marked(crate::ssh::HostKeyPolicy::AcceptNew)
                     .bind(crate::process::ProcessId(7)),
             )),
         );
@@ -848,35 +766,38 @@ mod tests {
 
     #[test]
     fn exit_and_interruption_on_the_deadline_wake() {
-        use crate::transport::Close;
         let clock = straumr_test_support::HandClock::new();
         let until = straumr_base::time::Deadline::after(clock.time(), Duration::from_secs(1));
-        let state = KnownLock::new(ProcessFailure::default());
+        let state = KnownLock::new(ProcessRecord::default());
         clock.advance(Duration::from_secs(1));
-        let late = crate::transport::deadline_poll(until, clock.time());
+        let late = if until.passed(clock.time()).unwrap() {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        };
         let waiting = observe(&state, || None);
         assert!(matches!(
             WaitFor::Exit.observed(&waiting).outcome(late),
-            Some(Close::Expired)
+            Some(Wait::Expired)
         ));
         drop(waiting);
         let exited = observe(&state, || Some(End::Exited(ExitStatus::default())));
         assert!(matches!(
             WaitFor::Exit.observed(&exited).outcome(late),
-            Some(Close::Finished)
+            Some(Wait::Done)
         ));
         assert!(matches!(
             WaitFor::Complete.observed(&exited).outcome(late),
-            Some(Close::Expired)
+            Some(Wait::Expired)
         ));
     }
 
     #[test]
     fn pending_observation_is_retried_until_retirement() {
-        let state = KnownLock::new(ProcessFailure::default());
+        let state = KnownLock::new(ProcessRecord::default());
         assert!(!observe(&state, || None).has_ended());
         assert!(observe(&state, || Some(End::Exited(ExitStatus::default()))).has_ended());
-        let state = KnownLock::new(ProcessFailure::default());
+        let state = KnownLock::new(ProcessRecord::default());
         assert!(!observe(&state, || None).has_ended());
         retire(&state);
         drop(observe(&state, || unreachable!()));
@@ -884,7 +805,7 @@ mod tests {
 
     #[test]
     fn wait_failure_and_stderr_end_are_both_required_for_completion() {
-        let state = KnownLock::new(ProcessFailure::default());
+        let state = KnownLock::new(ProcessRecord::default());
         let mut state = observe(&state, || {
             Some(End::Failed(
                 io::Error::from(io::ErrorKind::PermissionDenied).into(),
@@ -908,7 +829,7 @@ mod tests {
     #[test]
     fn a_whole_line_behind_a_cut_one_is_kept() {
         for end in ["", "\n"] {
-            let mut state = ProcessFailure::default();
+            let mut state = ProcessRecord::default();
             state.push(b"cut\n");
             state.push(&vec![b'x'; STDERR_TAIL - 1]);
             state.push(end.as_bytes());
@@ -919,7 +840,7 @@ mod tests {
     #[test]
     fn the_first_of_wait_and_stderr_failures_is_kept() {
         for first in [PipeOp::Wait, PipeOp::ReadStderr] {
-            let state = KnownLock::new(ProcessFailure::default());
+            let state = KnownLock::new(ProcessRecord::default());
             let wait = || {
                 let known = observe(&state, || {
                     Some(End::Failed(
@@ -947,7 +868,7 @@ mod tests {
     #[test]
     fn process_events_run_unlocked() {
         use std::{cell::RefCell, rc::Rc};
-        let state = Rc::new(KnownLock::new(ProcessFailure::default()));
+        let state = Rc::new(KnownLock::new(ProcessRecord::default()));
         let told = Rc::new(RefCell::new(Vec::new()));
         let (asked, heard) = (Rc::clone(&state), Rc::clone(&told));
         let observer = move |event| {
@@ -982,7 +903,7 @@ mod tests {
         for op in [PipeOp::ReadStderr, PipeOp::Wait] {
             let patience = straumr_test_support::patience();
             straumr_test_support::watched(patience, move || {
-                let state = Arc::new(KnownLock::new(ProcessFailure::default()));
+                let state = Arc::new(KnownLock::new(ProcessRecord::default()));
                 let session = state.lock().session;
                 let (called, call) = mpsc::channel();
                 let (go, wait) = mpsc::channel::<()>();
@@ -1008,11 +929,11 @@ mod tests {
                 call.recv().unwrap();
                 // Everybody can see it already, and another session has no part in this.
                 assert_eq!(state.lock().failure().io().unwrap().operation, op);
-                crate::reports::told(crate::session::next_id());
+                crate::process::reports::told(crate::session::next_id());
                 let (tells, told) = mpsc::channel();
                 let caller = std::thread::spawn(move || {
                     tells.send(None).unwrap();
-                    crate::reports::told(session);
+                    crate::process::reports::told(session);
                     tells.send(Some(op)).unwrap();
                 });
                 assert_eq!(told.recv(), Ok(None));
@@ -1036,7 +957,7 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
 
         let waited_for = || {
-            let state = Arc::new(KnownLock::new(ProcessFailure::default()));
+            let state = Arc::new(KnownLock::new(ProcessRecord::default()));
             let unlocked = Arc::new(AtomicBool::new(false));
             let (asked, found) = (Arc::clone(&state), Arc::clone(&unlocked));
             let (waker, counts) = straumr_test_support::hostile::waker_that(move || {
@@ -1089,7 +1010,7 @@ mod tests {
 
     #[test]
     fn nobody_looks_at_a_process_that_is_being_cleaned_up() {
-        let state = KnownLock::new(ProcessFailure::default());
+        let state = KnownLock::new(ProcessRecord::default());
         retire(&state);
         assert!(!observe(&state, || unreachable!()).has_ended());
     }
@@ -1099,7 +1020,7 @@ mod tests {
     #[test]
     fn a_process_that_somebody_else_has_reaped_is_left_alone() {
         let gone = || Some(End::Lost(io::Error::from(rustix::io::Errno::CHILD).into()));
-        let state = KnownLock::new(ProcessFailure::default());
+        let state = KnownLock::new(ProcessRecord::default());
         let ((), told) = straumr_test_support::observed(|| {
             assert!(observe(&state, gone).has_ended());
             retire(&state);

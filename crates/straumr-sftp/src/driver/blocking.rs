@@ -18,14 +18,12 @@
 //! Linux it then waits for the end of the process and tells the caller. Where that cannot be
 //! had, or while the writer is stuck, the caller asks again and again.
 
-use crate::PipeStage;
+use crate::process::PipeStage;
 #[cfg(unix)]
-use crate::Stream;
-use std::fs::File;
+use crate::process::Stream;
 use std::future::Future;
 use std::io::{self, Read, Write};
 use std::pin::pin;
-use std::process::Command;
 use std::sync::Arc;
 use std::sync::mpsc::{self, SyncSender};
 use std::task::{Context, Poll, Waker};
@@ -38,21 +36,23 @@ use straumr_base::time::{Clock, Deadline};
 use straumr_host::process::{Next, ProcessEnd, Supervised, blocking};
 use straumr_host::{Sleeper, SystemClock, Watched};
 
-use super::{Launch, Prepared, connect_expired};
-use crate::api::shared_methods;
+use super::{Launch, Program, connect_expired};
+use crate::api::{shared_debug, shared_methods};
 use crate::client::Client;
-use crate::error::{Error, Failure, PipeFailure, PipeOp, Res, Result, StopFailure};
-use crate::limits::{RECEIVE_BUFFER, SEND_BUFFER};
+use crate::client::Opening;
+use crate::client::{DownloadCheckpoint, DownloadOptions, UploadCheckpoint, UploadOptions};
+use crate::client::{Error, Res, Result};
+use crate::local::{Blocking, LocalFault, checked_read, checked_write};
 use crate::local::{BlockingFile, open_blocking_upload};
 use crate::locks::{KnownLock, PipesLock};
-use crate::process::ProcessFailure;
-use crate::process::ProcessLink;
-#[cfg(test)]
-use crate::session::next_id;
-use crate::session::{Arrival, Managed as Session};
-use crate::ssh::{SshConfig, ValidatedSshConfig};
-use crate::transport::{Blocking, StepError, Transport, TransportEnd, checked_read, checked_write};
-use crate::{DownloadCheckpoint, DownloadOptions, SessionOptions, UploadCheckpoint, UploadOptions};
+use crate::model::PipeOp;
+use crate::process::ProcessRecord;
+use crate::process::{Failure, LaunchError, PipeFailure, ProcessLink, StopFailure, Wait, WaitFor};
+use crate::session::{Link, OutputLog, OutputPosition};
+use crate::settings::{InvalidConfig, SessionOptions};
+use crate::ssh::SshConfig;
+use crate::text::ForeignText;
+use crate::transport::{Output, StepError, Transport, TransportEnd};
 
 use straumr_host::ThreadRole;
 // Names of a `NamedThread`. The sftp-idle bench counts the threads for stderr.
@@ -65,109 +65,15 @@ const STDERR_THREAD: &str = ThreadRole::Stderr.name();
 #[cfg(test)]
 const INTERRUPT_THREAD: &str = ThreadRole::Intr.name();
 
-#[derive(Default, Clone, Copy, PartialEq, Eq)]
-enum Admission {
-    #[default]
-    Accepting,
-    Draining,
-    Stopped,
-}
+mod state;
+use state::{Flushed, Inbox, Order, State};
 
 /// What the threads and the caller share. No I/O happens under the lock.
-#[derive(Default)]
-struct State {
-    received: Vec<u8>,
-    /// End offset and writer position of each run of received bytes.
-    spans: Vec<(usize, Arrival)>,
-    /// Allocated only when a read overlaps an unfinished write.
-    offer: Option<Arc<std::sync::OnceLock<crate::session::OutputPosition>>>,
-    /// Nothing more will be received. Bytes already received still count.
-    read_ended: bool,
-    failure: Option<PipeFailure>,
-    /// On its way to the writer.
-    outgoing: Vec<u8>,
-    written: crate::session::OutputPosition,
-    /// Offered in the one write whose result is still unknown.
-    writing: usize,
-    admission: Admission,
-    write_failed: bool,
-    writer_gone: bool,
-    /// Whoever waits for the end of the process need not ask. As long as this is set a thread
-    /// waits for it, and takes this back, which is news, when it does not any more, for
-    /// whatever reason.
-    end_is_told: bool,
-    /// Drop everything.
-    stop: bool,
-    /// Something changed for the caller since it last looked. Only the caller
-    /// clears this.
-    news: bool,
-}
-
-impl State {
-    fn ended(&self, session: &mut Session) -> bool {
-        if self.write_failed {
-            session.retract_sent(self.position());
-        }
-        self.read_ended || self.write_failed && !session.awaits_reply()
-    }
-
-    fn arrival(&mut self) -> Arrival {
-        Arrival {
-            position: self.position(),
-            offer: (self.writing != 0 && !self.write_failed)
-                .then(|| Arc::clone(self.offer.get_or_insert_with(Default::default))),
-        }
-    }
-
-    fn resolve(&mut self, count: usize) {
-        self.written = self.written.after(count);
-        self.writing = 0;
-        if let Some(offer) = self.offer.take() {
-            let _published = offer.set(self.written);
-        }
-    }
-
-    fn append(&mut self, bytes: &[u8], arrival: Arrival) {
-        if bytes.is_empty() {
-            return;
-        }
-        self.received.extend_from_slice(bytes);
-        let end = self.received.len();
-        if let Some((last, previous)) = self.spans.last_mut()
-            && previous.position.confirmed == arrival.position.confirmed
-            && match (&previous.offer, &arrival.offer) {
-                (None, None) => true,
-                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-                _ => false,
-            }
-        {
-            *last = end;
-        } else {
-            self.spans.push((end, arrival));
-        }
-    }
-
-    fn position(&self) -> crate::session::WriterPosition {
-        crate::session::WriterPosition::offering(self.written, self.writing)
-    }
-}
-
 struct Shared {
     /// The number of the session.
     session: straumr_base::ids::SessionId,
     state: PipesLock<State>,
     changed: Signal,
-}
-
-#[cfg(test)]
-impl Default for Shared {
-    fn default() -> Self {
-        Self {
-            session: next_id(),
-            state: Default::default(),
-            changed: Default::default(),
-        }
-    }
 }
 
 impl Watched for Shared {
@@ -196,7 +102,7 @@ impl Shared {
     fn tell(&self, change: impl FnOnce(&mut State)) {
         let mut state = self.lock();
         change(&mut state);
-        state.news = true;
+        state.add_news();
         drop(state);
         self.changed.notify_all();
     }
@@ -211,26 +117,14 @@ impl Shared {
         self.tell(|state| {
             report = failure
                 .as_ref()
-                .map(|failure| crate::reports::Report::begin(failure, self.session));
-            failure = PipeFailure::record(&mut state.failure, failure.take());
+                .map(|failure| crate::process::reports::Report::begin(failure, self.session));
+            failure = state.record(failure.take());
             end(state);
         });
         if let Some(report) = report {
             report.tell();
         }
         drop(failure);
-    }
-
-    fn hand_over(&self, state: &mut State, session: &mut Session) {
-        let room = SEND_BUFFER.saturating_sub(state.outgoing.len());
-        let count = room.min(session.output().len());
-        // Nor is anything sent that a server which has ended cannot answer.
-        if count != 0 && !state.write_failed && !state.read_ended {
-            // Copied, so the session's output keeps its allocation.
-            state.outgoing.extend_from_slice(&session.output()[..count]);
-            session.advance_output(crate::model::OutputBytes::new(count));
-            self.changed.notify_all();
-        }
     }
 
     /// Repeat a call as long as it is interrupted. `None` once it is `over`,
@@ -252,31 +146,32 @@ impl Shared {
 
     // A caller-supplied adapter can panic even when being dropped. End the wait
     // before discarding its panic payload, whose destructor can itself block.
-    fn guarded(&self, operation: PipeOp, run: impl FnOnce()) {
-        struct Exit<'a>(&'a Shared, PipeOp);
+    fn guarded(&self, worker: IoWorker, run: impl FnOnce()) {
+        struct Exit<'a>(&'a Shared, IoWorker);
         impl Drop for Exit<'_> {
             fn drop(&mut self) {
-                if !std::thread::panicking() || self.0.lock().stop {
+                if !std::thread::panicking() || self.0.lock().is_stopped() {
                     return;
                 }
-                let failure = PipeFailure::untold(self.1, io::Error::other("SFTP worker panicked"));
-                self.0.fail(Some(failure), |state| {
-                    state.read_ended = true;
-                    if self.1 == PipeOp::WriteInput {
+                let operation = match self.1 {
+                    IoWorker::Reader => PipeOp::ReadOutput,
+                    IoWorker::Writer => PipeOp::WriteInput,
+                };
+                let failure =
+                    PipeFailure::untold(operation, io::Error::other("SFTP worker panicked"));
+                self.0.fail(Some(failure), |state| match self.1 {
+                    IoWorker::Reader => state.end_input(),
+                    IoWorker::Writer => {
                         // A panicking write might already have delivered its slice.
-                        // Keep that uncertainty for teardown, without confirming a reply.
-                        if let Some(offer) = state.offer.take() {
-                            let _published = offer.set(state.written);
-                        }
-                        state.write_failed = true;
-                        state.writer_gone = true;
-                        state.end_is_told = false;
+                        state.lose_write();
+                        state.writer_has_failed();
+                        state.writer_has_gone(false);
                     }
                 });
             }
         }
         straumr_base::panics::contain(|| {
-            let _exit = Exit(self, operation);
+            let _exit = Exit(self, worker);
             run();
         });
     }
@@ -286,7 +181,7 @@ impl Shared {
         loop {
             let mut failure = None;
             let count = self
-                .attempt(|state| state.stop, || from.read_pipe(&mut buf))
+                .attempt(State::is_stopped, || from.read_pipe(&mut buf))
                 .unwrap_or(Ok(0))
                 .and_then(|count| checked_read(count, buf.len()))
                 .unwrap_or_else(|error| {
@@ -295,15 +190,17 @@ impl Shared {
                 });
             let mut state = self.lock();
             let arrival = state.arrival();
-            while count != 0 && state.received.len() >= RECEIVE_BUFFER && !state.stop {
+            while count != 0 && state.is_full() {
                 state = self.wait(state);
             }
-            let end = count == 0 || state.stop;
+            let end = count == 0 || state.is_stopped();
             drop(state);
             // Nobody else adds to it, so there is still room.
             self.fail(failure, |state| {
                 state.append(&buf[..count], arrival);
-                state.read_ended = end;
+                if end {
+                    state.end_input();
+                }
             });
             if end {
                 return;
@@ -318,29 +215,23 @@ impl Shared {
         let mut buffer = Vec::new();
         loop {
             let mut state = self.lock();
-            let more = loop {
-                if state.stop || state.admission == Admission::Stopped {
-                    break false;
+            let order = loop {
+                match state.next_output(&mut buffer) {
+                    Order::Wait => state = self.wait(state),
+                    order => break order,
                 }
-                if !state.outgoing.is_empty() {
-                    buffer.clear();
-                    std::mem::swap(&mut state.outgoing, &mut buffer);
-                    break true;
-                }
-                if state.admission == Admission::Draining {
-                    break false;
-                }
-                state = self.wait(state);
             };
             drop(state);
-            if !more {
+            if order == Order::Finish {
                 break;
             }
-            if let Err(failure) = self.write_batch(&mut to, &buffer) {
+            if let Err(Broken { failure, lost }) = self.write_batch(&mut to, &buffer) {
                 // Before the writer is dropped, which can take a while.
                 self.fail(Some(failure), |state| {
-                    state.resolve(0);
-                    state.write_failed = true;
+                    if lost {
+                        state.lose_write();
+                    }
+                    state.writer_has_failed();
                 });
                 break;
             }
@@ -351,70 +242,69 @@ impl Shared {
         // Opened before anybody hears of it, who then looks at the process once more. So it is
         // not missed if it has ended by now, and it is the right one if it has not.
         let end = end.and_then(ProcessEnd::open);
-        self.tell(|state| {
-            state.writer_gone = true;
-            state.end_is_told = end.is_some();
-        });
+        self.tell(|state| state.writer_has_gone(end.is_some()));
         if let Some(end) = end {
             let _wake = end.wait();
-            self.tell(|state| state.end_is_told = false);
+            self.tell(|state| state.writer_has_gone(false));
         }
     }
 
-    fn write_batch(
-        &self,
-        to: &mut impl PipeWrite,
-        mut rest: &[u8],
-    ) -> std::result::Result<(), PipeFailure> {
+    fn write_batch(&self, to: &mut impl PipeWrite, mut rest: &[u8]) -> Result<(), Broken> {
         while !rest.is_empty() {
-            let part = &rest[..rest.len().min(crate::limits::IO_BUFFER)];
-            // Claim one write under the same lock as stop_output. Nothing
-            // beyond this slice can be sent if the session ends meanwhile.
-            {
-                let mut state = self.lock();
-                if state.stop || state.admission == Admission::Stopped {
-                    return Ok(());
+            // Claimed under the same lock as the end of the output.
+            let Some(count) = self.lock().offer(rest.len()) else {
+                return Ok(());
+            };
+            let result = to.write_pipe(&rest[..count]);
+            let taken = match result {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => 0,
+                // A writer that fails has taken nothing, which is what `Write` promises.
+                Err(error) => {
+                    self.lock().settle(0);
+                    return Err(Broken::knowing(PipeOp::WriteInput, error));
                 }
-                state.writing = part.len();
-            }
-            let result = to.write_pipe(part);
-            if matches!(&result, Err(error) if error.kind() == io::ErrorKind::Interrupted) {
-                self.tell(|state| state.resolve(0));
-                continue;
-            }
-            let count = result
-                .and_then(|n| checked_write(n, part.len()))
-                .map_err(|error| PipeFailure::from_fault(PipeOp::WriteInput, error))?;
-            rest = &rest[count..];
-            self.tell(|state| state.resolve(count));
+                Ok(taken) => match checked_write(taken, count) {
+                    Ok(taken) => taken,
+                    Err(error) => {
+                        // One that takes nothing says so. Of one that claims the impossible
+                        // nothing is known any more.
+                        let lost = taken > count;
+                        if !lost {
+                            self.lock().settle(0);
+                        }
+                        return Err(Broken {
+                            failure: PipeFailure::from_fault(PipeOp::WriteInput, error),
+                            lost,
+                        });
+                    }
+                },
+            };
+            rest = &rest[taken..];
+            self.tell(|state| state.settle(taken));
         }
-        self.attempt(
-            |state| state.stop || state.admission == Admission::Stopped,
-            || to.flush_pipe(),
-        )
-        .unwrap_or(Ok(()))
-        .map_err(|error| PipeFailure::from_fault(PipeOp::FlushInput, error))
+        self.attempt(State::is_silent, || to.flush_pipe())
+            .unwrap_or(Ok(()))
+            .map_err(|error| Broken::knowing(PipeOp::FlushInput, error))
     }
 
     /// Collect the child's stderr into `tail` until it ends, which is news, or the session
     /// stops. A quiet session costs no wake-ups, however long a `ProxyCommand` descendant
     /// keeps stderr open, and one that goes on writing does not hold up the stop.
-    fn collect(&self, mut stderr: Stderr, tail: &KnownLock<ProcessFailure>) {
+    fn collect(&self, mut stderr: Stderr, tail: &KnownLock<ProcessRecord>) {
         use straumr_host::process::output::{CollectionStep, drain};
         #[cfg(unix)]
-        let read = |buf: &mut [u8]| self.attempt(|state| state.stop, || stderr.read_pipe(buf));
+        let read = |buf: &mut [u8]| self.attempt(State::is_stopped, || stderr.read_pipe(buf));
         // Windows anonymous pipes cannot be waited on beside a stop event.
         #[cfg(windows)]
         let mut backoff = straumr_host::process::output::PipePoll::default();
         #[cfg(windows)]
         let read = |buf: &mut [u8]| loop {
-            let read = self.attempt(|state| state.stop, || stderr.read(buf).map_err(Into::into))?;
-            let Some(delay) = backoff.delay(read.as_ref().err().map(crate::LocalFault::kind))
-            else {
+            let read = self.attempt(State::is_stopped, || stderr.read(buf).map_err(Into::into))?;
+            let Some(delay) = backoff.delay(read.as_ref().err().map(LocalFault::kind)) else {
                 return Some(read);
             };
             let state = self.lock();
-            if state.stop {
+            if state.is_stopped() {
                 return None;
             }
             // real-time: the pipe tells nobody that it has something.
@@ -431,11 +321,43 @@ impl Shared {
     }
 }
 
+/// The threads that move the bytes of the session.
+#[derive(Clone, Copy)]
+enum IoWorker {
+    Reader,
+    Writer,
+}
+
+impl IoWorker {
+    fn role(self) -> ThreadRole {
+        match self {
+            Self::Reader => ThreadRole::Read,
+            Self::Writer => ThreadRole::Write,
+        }
+    }
+}
+
+/// Why the writer can write no more.
+struct Broken {
+    failure: PipeFailure,
+    /// Whether nobody knows what the last write took. It is not settled then.
+    lost: bool,
+}
+
+impl Broken {
+    fn knowing(operation: PipeOp, error: LocalFault) -> Self {
+        Self {
+            failure: PipeFailure::from_fault(operation, error),
+            lost: false,
+        }
+    }
+}
+
 #[cfg(unix)]
 mod pipes;
 #[cfg(unix)]
 use pipes::ChildPipe;
-type PipeResult<T> = std::result::Result<T, crate::LocalFault>;
+type PipeResult<T> = Result<T, LocalFault>;
 trait PipeRead {
     fn read_pipe(&mut self, buf: &mut [u8]) -> PipeResult<usize>;
 }
@@ -445,15 +367,15 @@ trait PipeWrite {
 }
 impl<T: Read> PipeRead for T {
     fn read_pipe(&mut self, buf: &mut [u8]) -> PipeResult<usize> {
-        self.read(buf).map_err(crate::LocalFault::transport)
+        self.read(buf).map_err(LocalFault::transport)
     }
 }
 impl<T: Write> PipeWrite for T {
     fn write_pipe(&mut self, buf: &[u8]) -> PipeResult<usize> {
-        self.write(buf).map_err(crate::LocalFault::transport)
+        self.write(buf).map_err(LocalFault::transport)
     }
     fn flush_pipe(&mut self) -> PipeResult<()> {
-        self.flush().map_err(crate::LocalFault::transport)
+        self.flush().map_err(LocalFault::transport)
     }
 }
 
@@ -469,40 +391,13 @@ type Stderr = straumr_host::process::ProcessStderr;
 
 struct Process {
     child: Supervised,
-    stderr: Arc<KnownLock<ProcessFailure>>,
+    stderr: Arc<KnownLock<ProcessRecord>>,
 }
 
 impl Process {
     /// Look at the process and at what is known of it.
-    fn observe(&mut self) -> RankedGuard<'_, ProcessFailure> {
+    fn observe(&mut self) -> RankedGuard<'_, ProcessRecord> {
         crate::process::observe(&self.stderr, || self.child.observe())
-    }
-}
-
-#[derive(Default)]
-struct Batch {
-    bytes: Vec<u8>,
-    spans: Vec<(usize, Arrival)>,
-    offset: usize,
-    index: usize,
-}
-
-impl Batch {
-    fn deliver(&mut self, session: &mut Session) -> std::result::Result<(), TransportEnd> {
-        while let Some((end, arrival)) = self.spans.get(self.index) {
-            let mut part = &self.bytes[self.offset..*end];
-            session.receive_at(&mut part, arrival)?;
-            self.offset = *end - part.len();
-            if session.deferred() {
-                return Ok(());
-            }
-            self.index += 1;
-        }
-        self.bytes.clear();
-        self.spans.clear();
-        self.index = 0;
-        self.offset = 0;
-        Ok(())
     }
 }
 
@@ -514,16 +409,16 @@ enum Drive {
 }
 
 struct Pipes {
-    batch: Batch,
+    inbox: Inbox,
     /// The caller, who waits for `shared` or on the clock of the session.
     sleeper: Sleeper<Arc<Shared>>,
     shared: Arc<Shared>,
     process: Option<Process>,
-    messages: Option<Arc<KnownLock<ProcessFailure>>>,
+    messages: Option<Arc<KnownLock<ProcessRecord>>>,
     /// Tells the thread that has the caller's interrupt to call it.
     interrupt: Option<SyncSender<()>>,
-    /// What `State::written` was when `step` last returned.
-    written: crate::session::OutputPosition,
+    /// What the writer had written when `step` last returned.
+    written: OutputPosition,
     /// The only writer of the pipe behind [`ChildPipe::wake`]. Dropping it in
     /// `stop` ends every wait there.
     #[cfg(unix)]
@@ -532,14 +427,15 @@ struct Pipes {
 
 impl Pipes {
     /// Without threads or a process yet. Dropping it stops what was started.
-    fn new(clock: Arc<dyn Clock>, session: crate::session::SessionId) -> Self {
+    fn new(clock: Arc<dyn Clock>, log: OutputLog) -> Self {
+        let session = log.session();
         let shared = Arc::new(Shared {
             session,
-            state: Default::default(),
+            state: PipesLock::new(State::new(log)),
             changed: Default::default(),
         });
         Self {
-            batch: Batch::default(),
+            inbox: Inbox::default(),
             sleeper: Sleeper::new(
                 Arc::clone(&shared),
                 straumr_host::BlockingClock::require(clock),
@@ -558,20 +454,24 @@ impl Pipes {
     /// reader and the writer.
     fn start_io<R: PipeRead + Send + 'static, W: PipeWrite + Send + 'static>(
         &self,
-    ) -> Result<IoThreads<R, W>> {
+    ) -> Result<IoThreads<R, W>, LaunchError> {
         let (reader, writer) = (Arc::clone(&self.shared), Arc::clone(&self.shared));
+        let (read, write) = (IoWorker::Reader, IoWorker::Writer);
         Ok((
-            worker(ThreadRole::Read, move |read: R| {
-                reader.guarded(PipeOp::ReadOutput, || reader.read_loop(read));
+            worker(read.role(), move |from: R| {
+                reader.guarded(read, || reader.read_loop(from));
             })?,
-            worker(ThreadRole::Write, move |(write, end): (W, _)| {
-                writer.guarded(PipeOp::WriteInput, || writer.write_loop(write, end));
+            worker(write.role(), move |(to, end): (W, _)| {
+                writer.guarded(write, || writer.write_loop(to, end));
             })?,
         ))
     }
 
     /// Start the thread that collects standard error, and return where it expects that.
-    fn start_collector(&self, tail: &Arc<KnownLock<ProcessFailure>>) -> Result<SyncSender<Stderr>> {
+    fn start_collector(
+        &self,
+        tail: &Arc<KnownLock<ProcessRecord>>,
+    ) -> Result<SyncSender<Stderr>, LaunchError> {
         let (shared, tail) = (Arc::clone(&self.shared), Arc::clone(tail));
         worker(ThreadRole::Stderr, move |stderr| {
             struct Notify<'a>(&'a Shared);
@@ -591,26 +491,25 @@ impl Pipes {
     /// Decide under one lock whether to drain a batch, wait or end. Never
     /// deliver a session event under the lock. A batch paused at a racing
     /// write keeps its place ahead of everything the reader adds meanwhile.
-    fn drive(
-        &mut self,
-        session: &mut Session,
-        mode: Drive,
-    ) -> std::result::Result<Poll<()>, TransportEnd> {
+    fn drive(&mut self, session: &mut Link<'_>, mode: Drive) -> Result<Poll<()>, TransportEnd> {
         let mut state = self.shared.lock();
         let inspect = matches!(mode, Drive::Inspect);
-        let ended = state.ended(session);
+        let ended = state.has_ended(session);
         if inspect && !ended {
             return Ok(Poll::Pending);
         }
         let mut wrote = false;
         if !inspect {
             if matches!(mode, Drive::Step) {
-                state.news = false;
-                wrote = std::mem::replace(&mut self.written, state.written) != state.written;
+                state.take_news();
+                let written = state.written();
+                wrote = std::mem::replace(&mut self.written, written) != written;
             }
-            self.shared.hand_over(&mut state, session);
+            if state.hand_over(session) {
+                self.shared.changed.notify_all();
+            }
         }
-        if self.batch.bytes.is_empty() && state.received.is_empty() {
+        if self.inbox.is_empty() && state.is_empty() {
             return if ended {
                 Err(TransportEnd::Ended)
             } else {
@@ -624,15 +523,12 @@ impl Pipes {
         if inspect && session.awaits_reply() {
             return Ok(Poll::Pending);
         }
-        if self.batch.bytes.is_empty() {
-            std::mem::swap(&mut self.batch.bytes, &mut state.received);
-            std::mem::swap(&mut self.batch.spans, &mut state.spans);
-        }
+        self.inbox.fill(&mut state);
         drop(state);
         self.shared.changed.notify_all();
         let before = session.completed();
-        self.batch.deliver(session)?;
-        if session.deferred() {
+        self.inbox.deliver(session)?;
+        if session.is_deferred() {
             return Ok(if wrote || session.completed() != before {
                 Poll::Ready(())
             } else {
@@ -640,8 +536,8 @@ impl Pipes {
             });
         }
         if !matches!(mode, Drive::Step) {
-            let state = self.shared.lock();
-            if state.received.is_empty() && state.ended(session) {
+            let mut state = self.shared.lock();
+            if state.is_empty() && state.has_ended(session) {
                 return Err(TransportEnd::Ended);
             }
         }
@@ -664,15 +560,11 @@ impl Pipes {
         let _late = self
             .sleeper
             .sleep(deadline, cap.map(straumr_host::SystemWake::at), |state| {
-                !state.news
+                !state.has_news()
             });
     }
 
-    fn step(
-        &mut self,
-        session: &mut Session,
-        deadline: Deadline,
-    ) -> std::result::Result<(), StepError> {
+    fn step(&mut self, session: &mut Link<'_>, deadline: Deadline) -> Result<(), StepError> {
         loop {
             self.sleeper.begin();
             if deadline.passed(self.now()).expect("one transport clock") {
@@ -689,41 +581,30 @@ impl Pipes {
         }
     }
 
-    fn close(
-        &mut self,
-        session: &mut Session,
-        deadline: Deadline,
-    ) -> std::result::Result<crate::transport::Close, TransportEnd> {
+    fn close(&mut self, session: &mut Link<'_>, deadline: Deadline) -> Result<Wait, TransportEnd> {
         loop {
             self.sleeper.begin();
             let late = crate::transport::deadline_poll(deadline, self.now());
             let mut state = self.shared.lock();
-            state.news = false;
-            let failed = state.write_failed || state.read_ended && !session.output().is_empty();
-            use crate::transport::Output;
-            let output = if failed {
-                Output::Failed
-            } else if state.writer_gone {
-                Output::Finished
-            } else {
-                Output::Pending
+            state.take_news();
+            let flushed = state.flushed(session);
+            let output = match flushed {
+                Flushed::Failed => Output::Failed,
+                Flushed::Done => Output::Finished,
+                Flushed::Pending => Output::Pending,
             };
             if output.check(late)?.is_break() {
-                return Ok(crate::transport::Close::Expired);
+                return Ok(Wait::Expired);
             }
-            self.shared.hand_over(&mut state, session);
-            if session.output().is_empty() && state.admission == Admission::Accepting {
-                state.admission = Admission::Draining;
-            }
-            let gone = state.writer_gone;
+            state.close(session);
             drop(state);
             self.shared.changed.notify_all();
-            if gone {
+            if flushed == Flushed::Done {
                 break;
             }
             self.wait(deadline, straumr_base::time::Timeout::Off);
         }
-        Ok(self.wait_for_process(deadline, |_| crate::process::WaitFor::Exit))
+        Ok(self.wait_for_process(deadline, |_| WaitFor::Exit))
     }
 
     /// Wait until `enough` is known of the process or `deadline` has passed, and look at it once
@@ -733,19 +614,19 @@ impl Pipes {
     fn wait_for_process(
         &mut self,
         deadline: Deadline,
-        wait: impl Fn(&ProcessFailure) -> crate::process::WaitFor,
-    ) -> crate::transport::Close {
+        wait: impl Fn(&ProcessRecord) -> WaitFor,
+    ) -> Wait {
         blocking(
             self,
             |pipes| {
                 pipes.sleeper.begin();
                 let mut state = pipes.shared.lock();
-                state.news = false;
-                let told = state.end_is_told;
+                state.take_news();
+                let told = state.end_is_told();
                 drop(state);
                 // Behind that, so whatever this does not see yet is told.
                 let Some(process) = &mut pipes.process else {
-                    return Next::Done(crate::transport::Close::Finished);
+                    return Next::Done(Wait::Done);
                 };
                 let known = process.observe();
                 let observed = wait(&known).observed(&known);
@@ -779,7 +660,7 @@ impl Pipes {
 }
 
 impl ProcessLink for Pipes {
-    fn diagnostics(&self) -> Option<&KnownLock<ProcessFailure>> {
+    fn diagnostics(&self) -> Option<&KnownLock<ProcessRecord>> {
         self.process.as_ref().map(|process| process.stderr.as_ref())
     }
     fn snapshot(&mut self) -> Failure {
@@ -789,11 +670,11 @@ impl ProcessLink for Pipes {
         }
     }
     fn pipe_failure(&self) -> Option<PipeFailure> {
-        self.shared.lock().failure.clone()
+        self.shared.lock().failure().cloned()
     }
     fn interrupt(&mut self) {
         self.disarm();
-        self.shared.lock().stop = true;
+        self.shared.lock().stop();
         // Behind the flag, which is what those it wakes look at.
         #[cfg(unix)]
         drop(self.wake.take());
@@ -821,7 +702,7 @@ impl Drop for Pipes {
 }
 
 impl Transport for Pipes {
-    fn messages(&self) -> crate::ForeignText {
+    fn messages(&self) -> ForeignText {
         self.messages
             .as_ref()
             .map(|tail| tail.lock().messages())
@@ -839,17 +720,13 @@ impl Transport for Pipes {
     fn poll_step(
         &mut self,
         _: &mut Context<'_>,
-        session: &mut Session,
+        session: &mut Link<'_>,
         deadline: Deadline,
-    ) -> Poll<std::result::Result<(), StepError>> {
+    ) -> Poll<Result<(), StepError>> {
         Poll::Ready(self.step(session, deadline))
     }
 
-    fn pump(
-        &mut self,
-        _: &mut Context<'_>,
-        session: &mut Session,
-    ) -> std::result::Result<(), TransportEnd> {
+    fn pump(&mut self, _: &mut Context<'_>, session: &mut Link<'_>) -> Result<(), TransportEnd> {
         self.drive(session, Drive::Pump).map(drop)
     }
 
@@ -861,30 +738,26 @@ impl Transport for Pipes {
         }
     }
 
-    fn stop_output(&mut self, session: &mut Session) {
-        let mut state = self.shared.lock();
-        state.admission = Admission::Stopped;
-        session.retract_sent(state.position());
-        drop(state);
+    fn stop_output(&mut self, session: &mut Link<'_>) {
+        self.shared.lock().end_output(session);
         self.shared.changed.notify_all();
     }
 
     fn is_broken(&self) -> bool {
-        let state = self.shared.lock();
-        state.write_failed || state.read_ended
+        self.shared.lock().is_broken()
     }
 
-    fn take_end(&mut self, session: &mut Session) -> Option<TransportEnd> {
+    fn take_end(&mut self, session: &mut Link<'_>) -> Option<TransportEnd> {
         self.drive(session, Drive::Inspect).err()
     }
 
-    fn bytes_written(&self) -> crate::session::OutputPosition {
-        self.shared.lock().position().confirmed
+    fn bytes_written(&self) -> OutputPosition {
+        self.shared.lock().written()
     }
 
     fn known_failure(&mut self) -> Failure {
         let failure = self.last_words();
-        crate::reports::told(self.shared.session);
+        crate::process::reports::told(self.shared.session);
         failure
     }
 
@@ -894,16 +767,16 @@ impl Transport for Pipes {
     }
 
     fn poll_failure(&mut self, _: &mut Context<'_>, deadline: Deadline) -> Poll<Failure> {
-        let _complete = self.wait_for_process(deadline, |_| crate::process::WaitFor::Complete);
+        let _complete = self.wait_for_process(deadline, |_| WaitFor::Complete);
         Poll::Ready(self.known_failure())
     }
 
     fn poll_close(
         &mut self,
         _: &mut Context<'_>,
-        session: &mut Session,
+        session: &mut Link<'_>,
         deadline: Deadline,
-    ) -> Poll<std::result::Result<crate::transport::Close, TransportEnd>> {
+    ) -> Poll<Result<Wait, TransportEnd>> {
         Poll::Ready(self.close(session, deadline))
     }
 
@@ -918,10 +791,8 @@ fn begin(options: &SessionOptions) -> Result<(Arc<dyn Clock>, Deadline)> {
     let clock = options.clock.clone();
     let clock = clock.unwrap_or_else(|| Arc::new(SystemClock));
     if !straumr_host::BlockingClock::supports(clock.as_ref()) {
-        return Err(Error::config(
-            crate::Setting::Clock,
-            crate::SettingFault::BlockingClock,
-        ));
+        let fault = crate::settings::SettingFault::BlockingClock;
+        return Err(InvalidConfig::new(crate::settings::Setting::Clock, fault).into());
     }
     let deadline = Deadline::after(
         straumr_base::time::now(clock.as_ref()),
@@ -935,7 +806,7 @@ fn begin(options: &SessionOptions) -> Result<(Arc<dyn Clock>, Deadline)> {
 fn worker<T: Send + 'static>(
     role: ThreadRole,
     body: impl FnOnce(T) + Send + 'static,
-) -> Result<SyncSender<T>> {
+) -> Result<SyncSender<T>, LaunchError> {
     let (sender, receiver) = mpsc::sync_channel(1);
     spawn(role, move || {
         if let Ok(given) = receiver.recv() {
@@ -947,7 +818,7 @@ fn worker<T: Send + 'static>(
 
 /// Hand something to a thread that waits for it. There is room, and the thread is
 /// there until it has got all it is to have, or its sender is gone.
-fn give<T>(worker: &SyncSender<T>, given: T) -> Result<()> {
+fn give<T>(worker: &SyncSender<T>, given: T) -> Result<(), LaunchError> {
     worker.send(given).map_err(|lost| {
         straumr_base::panics::discard(lost.0);
         PipeStage::Handoff.error(io::Error::new(
@@ -957,7 +828,7 @@ fn give<T>(worker: &SyncSender<T>, given: T) -> Result<()> {
     })
 }
 
-fn spawn(role: ThreadRole, body: impl FnOnce() + Send + 'static) -> Result<()> {
+fn spawn(role: ThreadRole, body: impl FnOnce() + Send + 'static) -> Result<(), LaunchError> {
     #[cfg(test)]
     let name = role.name();
     #[cfg(test)]
@@ -970,17 +841,17 @@ fn spawn(role: ThreadRole, body: impl FnOnce() + Send + 'static) -> Result<()> {
         Err(io::ErrorKind::WouldBlock.into())
     } else {
         // Descendants and foreign readers can hold a pipe indefinitely.
-        static WORKERS: straumr_base::Capacity = straumr_base::Capacity::new(1024);
+        static WORKERS: straumr_base::Capacity =
+            straumr_base::Capacity::new(crate::limits::WORKERS);
         let place = WORKERS
             .take()
-            .map_err(|full| Error::worker_capacity(role, full))?;
+            .map_err(|full| LaunchError::capacity(role, full))?;
         straumr_host::NamedThread::new(role).spawn(move || {
             let _place = place;
             body();
         })
     };
-    started.map(drop).map_err(|error| Error::WorkerSpawn {
-        session: None,
+    started.map(drop).map_err(|error| LaunchError::Thread {
         role,
         source: error.into(),
     })
@@ -990,10 +861,12 @@ fn spawn(role: ThreadRole, body: impl FnOnce() + Send + 'static) -> Result<()> {
 // Only the shared client futures may reach this dispatcher. Every blocking
 // transport and local adapter poll completes synchronously, so no wakeup or
 // executor is required to run one operation.
-fn run<F: Future>(operation: F) -> std::result::Result<F::Output, Error> {
+fn run<F: Future>(operation: F) -> Result<F::Output, Error> {
     match pin!(operation).poll(&mut Context::from_waker(Waker::noop())) {
         Poll::Ready(result) => Ok(result),
-        Poll::Pending => Err(Error::Internal(crate::InternalFault::BlockingPending)),
+        Poll::Pending => Err(Error::Internal(
+            crate::client::InternalFault::BlockingPending,
+        )),
     }
 }
 
@@ -1016,68 +889,35 @@ pub struct Sftp {
 }
 
 impl Sftp {
-    /// Snapshot the bounded tail of process stderr collected so far. It may
-    /// contain server-controlled text. An external stderr file yields empty text.
-    pub fn messages(&self) -> crate::ForeignText {
-        self.client.messages()
+    shared_methods! {
+        run: block,
+        adapter: Blocking,
+        file: BlockingFile,
+        read: [Read],
+        write: [Write],
+        async: [],
+        await: [],
+        from_command: {
+            /// On Windows one of those that holds its standard input or output can also
+            /// keep a thread of this session for as long as it runs.
+        },
+        download_file: {},
     }
 
-    /// Connect with `ssh` and the default options.
-    pub fn connect(config: &SshConfig) -> Result<Self> {
-        Self::connect_with(config, SessionOptions::default())
+    fn resolve(
+        config: &SshConfig,
+        timeout: crate::settings::SessionTimeout,
+        _: &mut Arc<dyn Clock>,
+        _: Deadline,
+    ) -> Result<Launch> {
+        Launch::resolve(config, timeout)
     }
 
-    /// Connect with `ssh`.
-    pub fn connect_with(config: &SshConfig, options: SessionOptions) -> Result<Self> {
-        let (clock, deadline) = begin(&options)?;
-        let launch = Launch::resolve(config, options.connect_timeout)?;
-        Self::from_process(launch, options, clock, deadline)
-    }
-
-    /// Connect using settings resolved by [`SshConfig::validate`].
-    pub fn connect_validated(config: &ValidatedSshConfig, options: SessionOptions) -> Result<Self> {
-        let (clock, deadline) = begin(&options)?;
-        let launch = Launch::Ssh(config.command(options.connect_timeout).launch());
-        Self::from_process(launch, options, clock, deadline)
-    }
-
-    /// Run `command` and speak SFTP over its standard input and output, as
-    /// with a local `sftp-server`.
-    ///
-    /// When the session ends, the process is killed, but not what it has started.
-    /// On Windows one of those that holds its standard input or output can also
-    /// keep a thread of this session for as long as it runs.
-    pub fn from_command(command: Command, options: SessionOptions) -> Result<Self> {
-        let (clock, deadline) = begin(&options)?;
-        Self::from_process(Launch::Custom(command, None), options, clock, deadline)
-    }
-
-    /// As [`Sftp::from_command`], with the standard error of the process going to
-    /// `stderr`, such as a log of your own, and not to this session.
-    ///
-    /// For bounded collection, use Sftp::from_command and copy the retained
-    /// tail with Failure::write_diagnostics after failure or close_with_report.
-    /// Redirection instead transfers the handle directly to the child.
-    /// The process writes to the file itself. Nothing of that is held back, cut
-    /// off or kept here, so [`Failure::message`] is empty, and nobody reports a
-    /// write that fails. What the process has started can go on writing after the
-    /// session has ended. To read the file afterwards, open it again, or keep a
-    /// handle of your own, which shares its position with that of the process.
-    ///
-    /// If `stderr` is really a pipe, somebody has to read from it: a process that
-    /// blocks on it answers no more.
-    pub fn from_command_with_stderr(
-        command: Command,
-        stderr: File,
-        options: SessionOptions,
-    ) -> Result<Self> {
-        let (clock, deadline) = begin(&options)?;
-        Self::from_process(
-            Launch::Custom(command, Some(stderr)),
-            options,
-            clock,
-            deadline,
-        )
+    fn open_upload(
+        local: &crate::local::LocalPath,
+        offset: crate::model::Offset,
+    ) -> impl FnMut(&mut Context<'_>) -> Poll<crate::local::LocalResult<std::fs::File>> {
+        move |_| Poll::Ready(open_blocking_upload(local, offset))
     }
 
     fn from_process(
@@ -1086,9 +926,8 @@ impl Sftp {
         clock: Arc<dyn Clock>,
         deadline: Deadline,
     ) -> Result<Self> {
-        let attempt = super::Attempt::new(deadline, options.connect_timeout);
-        let session = attempt.id();
-        let setup = Self::prepare_process(launch, &options, clock, deadline, session);
+        let (attempt, log) = Opening::new(deadline, options.connect_timeout);
+        let setup = Self::prepare_process(launch, &options, clock, deadline, log);
         let (pipes, attempt) = attempt.ready(setup)?;
         Self::start(pipes, options, attempt)
     }
@@ -1098,18 +937,19 @@ impl Sftp {
         options: &SessionOptions,
         clock: Arc<dyn Clock>,
         deadline: Deadline,
-        session: crate::session::SessionId,
+        log: OutputLog,
     ) -> Result<Pipes> {
-        let Prepared {
+        let session = log.session();
+        let Program {
             mut command,
             diagnostics,
             program_choice,
         } = launch.prepare();
-        let tail = Arc::new(KnownLock::new(ProcessFailure::new(
+        let tail = Arc::new(KnownLock::new(ProcessRecord::new(
             session,
             diagnostics.before_spawn(),
         )));
-        let mut pipes = Pipes::new(clock, session);
+        let mut pipes = Pipes::new(clock, log);
         let reaper = crate::process::reaper()?;
         let collector = diagnostics
             .collects()
@@ -1200,10 +1040,10 @@ impl Sftp {
         options: SessionOptions,
     ) -> Result<Self> {
         let (clock, deadline) = begin(&options)?;
-        let attempt = super::Attempt::new(deadline, options.connect_timeout);
+        let (attempt, log) = Opening::new(deadline, options.connect_timeout);
         let session = attempt.id();
         let setup = || {
-            let mut pipes = Pipes::new(clock, session);
+            let mut pipes = Pipes::new(clock, log);
             if let Some(interrupt) = interrupt {
                 pipes.interrupt = Some(worker(ThreadRole::Intr, move |()| {
                     struct OnPanic(straumr_base::ids::SessionId);
@@ -1234,21 +1074,19 @@ impl Sftp {
             })?;
             give(&reader, read)?;
             give(&writer, (write, None))?;
-            Ok(pipes)
+            Ok::<_, LaunchError>(pipes)
         };
         let (pipes, attempt) = attempt.ready(setup())?;
         Self::start(pipes, options, attempt)
     }
 
-    fn start(pipes: Pipes, options: SessionOptions, attempt: super::Attempt) -> Result<Self> {
+    fn start(pipes: Pipes, options: SessionOptions, attempt: Opening) -> Result<Self> {
         run(Client::start(pipes, options, attempt))?.map(|client| Self { client })
     }
 
-    shared_methods!(block, Blocking, [Read], [Write]);
-
     /// Close an open file. For a file that was written, an error here can
     /// be the only sign that the data was not stored.
-    pub fn close_file(&mut self, file: crate::RemoteFile) -> Result<()> {
+    pub fn close_file(&mut self, file: crate::client::RemoteFile) -> Result<()> {
         let operation = self.client.begin();
         let id = operation.client.begin_close(file);
         let result: Res<()> = run(operation.client.finish_close(id))
@@ -1256,54 +1094,9 @@ impl Sftp {
             .and_then(|result| result);
         operation.deliver(result)
     }
-
-    /// Download into a regular local file, from the start or from `checkpoint`.
-    ///
-    /// A fresh checkpoint creates or empties the file. Otherwise the file is
-    /// cut back to the checkpoint and continued; it must be the one written
-    /// before. It is not touched until the remote file is open and has passed
-    /// the checks. The data is not synced to disk.
-    pub fn download_file(
-        &mut self,
-        path: impl std::borrow::Borrow<crate::RemotePath>,
-        local: &crate::LocalPath,
-        options: &DownloadOptions,
-        checkpoint: &mut DownloadCheckpoint,
-    ) -> Result<crate::ByteCount> {
-        let mut sink = BlockingFile::new(local, checkpoint.offset());
-        block!(
-            self.client,
-            download(path.borrow(), &mut sink, options, checkpoint)
-        )
-        .map_err(|error| error.with_local_path(local))
-    }
-
-    /// Upload a regular local file, from the start or from `checkpoint`.
-    pub fn upload_file(
-        &mut self,
-        local: &crate::LocalPath,
-        path: impl std::borrow::Borrow<crate::RemotePath>,
-        options: &UploadOptions,
-        checkpoint: &mut UploadCheckpoint,
-    ) -> Result<crate::ByteCount> {
-        let offset = checkpoint.offset();
-        let open = |_: &mut Context<'_>| Poll::Ready(open_blocking_upload(local, offset));
-        block!(
-            self.client,
-            upload_file(open, Blocking, path.borrow(), options, checkpoint)
-        )
-        .map_err(|error| error.with_local_path(local))
-    }
 }
 
-impl std::fmt::Debug for Sftp {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Sftp")
-            .field("session", &self.session())
-            .field("usable", &self.is_usable())
-            .finish_non_exhaustive()
-    }
-}
+shared_debug!();
 
 /// What the tests make the system refuse on their own thread.
 #[cfg(test)]

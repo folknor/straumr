@@ -9,7 +9,7 @@ use std::time::Duration;
 use std::{io, thread};
 
 use straumr_family_tests::sftp_contract::*;
-use straumr_sftp::proto::{StatusCode, kinds};
+use straumr_sftp::{StatusCode, proto::kinds};
 
 fn main() -> ExitCode {
     let Some(Invocation { role, life }) = Invocation::parse(std::env::args_os().skip(1)) else {

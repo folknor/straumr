@@ -7,9 +7,9 @@ mod shell;
 use std::io::{self, ErrorKind};
 use std::pin::Pin;
 use std::task::{Context, Poll};
-use straumr_sftp::model::SftpEnd;
+use straumr_sftp::SessionEnd;
 use straumr_sftp::telemetry::Event;
-use straumr_sftp::{Error, PipeOp, RemotePath, SessionOptions, Sftp, Timeout};
+use straumr_sftp::{Error, PipeOp, RemotePath, SessionOptions, Sftp, TimeoutKind};
 use straumr_test_support::process_events;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 
@@ -92,30 +92,30 @@ async fn session_events() {
     assert!(matches!(
         events().as_slice(),
         [Event::SftpEnded {
-            reason: SftpEnd::TimedOut(Timeout::Connect),
+            reason: SessionEnd::TimedOut(TimeoutKind::Connect),
             ..
         }]
     ));
 
     for reason in [
-        SftpEnd::Closed,
-        SftpEnd::Dropped,
-        SftpEnd::Transport,
-        SftpEnd::Protocol,
-        SftpEnd::TimedOut(Timeout::Idle),
-        SftpEnd::TimedOut(Timeout::Deadline),
+        SessionEnd::Closed,
+        SessionEnd::Dropped,
+        SessionEnd::Transport,
+        SessionEnd::Protocol,
+        SessionEnd::TimedOut(TimeoutKind::Idle),
+        SessionEnd::TimedOut(TimeoutKind::Deadline),
     ] {
         let (read, mut peer) = tokio::io::duplex(64);
         peer.write_all(VERSION).await.unwrap();
         let mut client = open(read).await.unwrap();
         match reason {
-            SftpEnd::Closed => client.close().await.unwrap(),
-            SftpEnd::Dropped => drop(client),
+            SessionEnd::Closed => client.close().await.unwrap(),
+            SessionEnd::Dropped => drop(client),
             _ => {
                 match reason {
-                    SftpEnd::Transport => drop(peer),
-                    SftpEnd::Protocol => peer.write_all(VERSION).await.unwrap(),
-                    SftpEnd::TimedOut(Timeout::Deadline) => {
+                    SessionEnd::Transport => drop(peer),
+                    SessionEnd::Protocol => peer.write_all(VERSION).await.unwrap(),
+                    SessionEnd::TimedOut(TimeoutKind::Deadline) => {
                         client.set_deadline(std::time::Duration::ZERO);
                     }
                     _ => {}
@@ -124,10 +124,10 @@ async fn session_events() {
                 let error = client.stat(&path).await.unwrap_err();
                 assert_eq!(error.session(), Some(client.session()));
                 match error {
-                    Error::Closed(_) => assert_eq!(reason, SftpEnd::Transport),
-                    Error::Protocol { .. } => assert_eq!(reason, SftpEnd::Protocol),
+                    Error::Closed(_) => assert_eq!(reason, SessionEnd::Transport),
+                    Error::Protocol { .. } => assert_eq!(reason, SessionEnd::Protocol),
                     Error::TimedOut { limit, .. } => {
-                        assert_eq!(reason, SftpEnd::TimedOut(limit.kind()));
+                        assert_eq!(reason, SessionEnd::TimedOut(limit.kind()));
                     }
                     other => panic!("{other:?}"),
                 }
@@ -230,7 +230,7 @@ fn run_both_drivers_report_session_and_pipe_events() {
                 },
                 Event::SftpEnded {
                     session: two,
-                    reason: SftpEnd::Connect,
+                    reason: SessionEnd::Connect,
                 }
             ] if one == two && error.session() == Some(*one)
         ));
@@ -266,7 +266,7 @@ fn run_both_drivers_report_session_and_pipe_events() {
             events(),
             [Event::SftpEnded {
                 session: id,
-                reason: SftpEnd::Local,
+                reason: SessionEnd::Local,
             }]
         );
     };
@@ -348,7 +348,7 @@ fn run_both_drivers_report_session_and_pipe_events() {
             matches!(
                 ends.as_slice(),
                 [Event::SftpEnded {
-                    reason: SftpEnd::Dropped,
+                    reason: SessionEnd::Dropped,
                     ..
                 }]
             ),

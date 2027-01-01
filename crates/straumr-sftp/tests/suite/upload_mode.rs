@@ -5,13 +5,22 @@ use crate::common;
 use std::io;
 use std::sync::{Arc, Mutex};
 
-use common::{Seen, Served, answering, attrs, handle, quick, remote, status};
+use common::{Driver, Seen, Served, answering, attrs, handle, on_both, quick, remote, status};
 use straumr_sftp::Extension;
-use straumr_sftp::proto::StatusCode;
+use straumr_sftp::StatusCode;
 use straumr_sftp::proto::kinds::{CLOSE, EXTENDED, FSETSTAT, FSTAT, OPEN, REMOVE, RENAME, WRITE};
 use straumr_sftp::{
     Error, Leftover, Mode, Mutation, Op, Publication, UploadCheckpoint, UploadMode, UploadOptions,
 };
+
+on_both! {
+    each_mode_asks_for_its_permissions_and_no_more,
+    a_file_of_the_wrong_size_does_not_get_its_final_mode,
+    a_mode_that_is_refused_fails_the_upload_after_all_of_its_data,
+    a_file_that_has_its_mode_can_still_fail_in_the_flush_the_close_or_the_answer,
+    a_temporary_file_that_gets_neither_its_mode_nor_its_removal_is_reported,
+    an_exclusive_atomic_upload_needs_no_extension,
+}
 
 const EXTENSIONS: &[Extension] = &[Extension::POSIX_RENAME, Extension::FSYNC];
 
@@ -107,9 +116,9 @@ impl Server {
         })
     }
 
-    fn connect(&self) -> Served {
+    fn connect(&self, driver: Driver) -> Served {
         let mut server = self.clone();
-        answering(quick(), EXTENSIONS, move |r| server.answer(r))
+        answering(driver, quick(), EXTENSIONS, move |r| server.answer(r))
     }
 
     /// What was asked for since the last look.
@@ -118,35 +127,9 @@ impl Server {
     }
 }
 
-/// The same upload with the other driver.
-#[cfg(feature = "tokio")]
-fn asked_by_tokio(
-    server: &Server,
-    options: &UploadOptions,
-    checkpoint: Option<UploadCheckpoint>,
-) -> Vec<String> {
-    let mut scripted = server.clone();
-    common::with_peers(async |peers| {
-        let mut sftp = common::scripted_async(peers, EXTENSIONS, move |r| {
-            let reply = scripted.answer(&r);
-            async move { reply }
-        })
-        .await;
-        let (path, source) = (remote("/a"), &b"x"[..]);
-        match checkpoint {
-            Some(mut checkpoint) => {
-                sftp.upload_with(path, source, options, &mut checkpoint)
-                    .await
-            }
-            None => sftp.upload_atomic(path, source, options).await,
-        }
-        .unwrap();
-    });
-    server.asked()
-}
-
 /// What comes before the permissions are set, and after.
 fn expect(
+    driver: Driver,
     server: &Server,
     options: &UploadOptions,
     checkpoint: Option<UploadCheckpoint>,
@@ -158,12 +141,7 @@ fn expect(
         UploadMode::ServerDefault | UploadMode::OnCreate(_) => &[],
     };
     let expected = [before, set, after].concat();
-    #[cfg(feature = "tokio")]
-    assert_eq!(
-        asked_by_tokio(server, options, checkpoint.clone()),
-        expected
-    );
-    let mut sftp = server.connect();
+    let mut sftp = server.connect(driver);
     let (path, source) = (remote("/a"), &b"x"[..]);
     match checkpoint {
         Some(mut checkpoint) => sftp.upload_with(path, source, options, &mut checkpoint),
@@ -173,8 +151,7 @@ fn expect(
     assert_eq!(server.asked(), expected);
 }
 
-#[test]
-fn each_mode_asks_for_its_permissions_and_no_more() {
+fn each_mode_asks_for_its_permissions_and_no_more(driver: Driver) {
     let path = remote("/a");
     for mode in MODES {
         let created = match mode {
@@ -203,16 +180,37 @@ fn each_mode_asks_for_its_permissions_and_no_more() {
         );
         for checkpoint in [UploadCheckpoint::default(), nowhere.clone()] {
             let before = [&open, "write", "fstat"];
-            expect(&fresh, &options(false), Some(checkpoint), &before, &finish);
+            expect(
+                driver,
+                &fresh,
+                &options(false),
+                Some(checkpoint),
+                &before,
+                &finish,
+            );
         }
         let open = format!("open 0x2a {created}");
         let before = [&open, "write", "fstat"];
         let checkpoint = UploadCheckpoint::default();
-        expect(&fresh, &options(true), Some(checkpoint), &before, &finish);
+        expect(
+            driver,
+            &fresh,
+            &options(true),
+            Some(checkpoint),
+            &before,
+            &finish,
+        );
 
         // Resumed, also at the first byte of a file that is known to be ours.
         let before = ["open 0x2 nothing", "fstat", "size 0", "write", "fstat"];
-        expect(&fresh, &options(true), Some(nowhere), &before, &finish);
+        expect(
+            driver,
+            &fresh,
+            &options(true),
+            Some(nowhere),
+            &before,
+            &finish,
+        );
         let before = ["open 0x2 nothing", "fstat", "size 3", "write", "fstat"];
         let begun = Server {
             size: 5,
@@ -230,13 +228,13 @@ fn each_mode_asks_for_its_permissions_and_no_more() {
                 },
             );
             let options = options(exclusive);
-            expect(&begun, &options, Some(checkpoint), &before, &finish);
+            expect(driver, &begun, &options, Some(checkpoint), &before, &finish);
         }
 
         let before = [&open, "write", "fstat"];
         for (exclusive, rename) in [(false, Extension::POSIX_RENAME.name), (true, "rename")] {
             let after = [finish[0], finish[1], rename];
-            expect(&fresh, &options(exclusive), None, &before, &after);
+            expect(driver, &fresh, &options(exclusive), None, &before, &after);
         }
     }
 }
@@ -250,13 +248,12 @@ fn exact() -> UploadOptions {
 }
 
 /// The final bits could keep the next attempt from opening the file.
-#[test]
-fn a_file_of_the_wrong_size_does_not_get_its_final_mode() {
+fn a_file_of_the_wrong_size_does_not_get_its_final_mode(driver: Driver) {
     let server = Server {
         loses_data: true,
         ..Server::default()
     };
-    let mut sftp = server.connect();
+    let mut sftp = server.connect(driver);
     let mut checkpoint = UploadCheckpoint::default();
     let error = sftp
         .upload_with(remote("/a"), &b"x"[..], &exact(), &mut checkpoint)
@@ -267,13 +264,12 @@ fn a_file_of_the_wrong_size_does_not_get_its_final_mode() {
     assert_eq!(server.asked(), expected);
 }
 
-#[test]
-fn a_mode_that_is_refused_fails_the_upload_after_all_of_its_data() {
+fn a_mode_that_is_refused_fails_the_upload_after_all_of_its_data(driver: Driver) {
     let server = Server {
         refuses: &["mode"],
         ..Server::default()
     };
-    let mut sftp = server.connect();
+    let mut sftp = server.connect(driver);
     let mut checkpoint = UploadCheckpoint::default();
     let refused = |error: Error| {
         assert!(
@@ -325,15 +321,14 @@ fn a_mode_that_is_refused_fails_the_upload_after_all_of_its_data() {
     assert_eq!(server.asked(), expected);
 }
 
-#[test]
-fn a_file_that_has_its_mode_can_still_fail_in_the_flush_the_close_or_the_answer() {
+fn a_file_that_has_its_mode_can_still_fail_in_the_flush_the_close_or_the_answer(driver: Driver) {
     let done = ["open 0x1a mode 600", "write", "fstat", "mode 1444"];
     for (refuses, operation) in [(&["fsync"], Op::Fsync), (&["close"], Op::Close)] {
         let server = Server {
             refuses,
             ..Server::default()
         };
-        let mut sftp = server.connect();
+        let mut sftp = server.connect(driver);
         let mut checkpoint = UploadCheckpoint::default();
         let result = sftp.upload_with(remote("/a"), &b"x"[..], &exact(), &mut checkpoint);
         match result.unwrap_err() {
@@ -350,7 +345,7 @@ fn a_file_that_has_its_mode_can_still_fail_in_the_flush_the_close_or_the_answer(
         vanishes: "mode",
         ..Server::default()
     };
-    let mut sftp = server.connect();
+    let mut sftp = server.connect(driver);
     let mut checkpoint = UploadCheckpoint::default();
     let result = sftp.upload_with(remote("/a"), &b"x"[..], &exact(), &mut checkpoint);
     let Err(Error::Unconfirmed { change, .. }) = result else {
@@ -362,13 +357,12 @@ fn a_file_that_has_its_mode_can_still_fail_in_the_flush_the_close_or_the_answer(
     assert_eq!(server.asked(), done);
 }
 
-#[test]
-fn a_temporary_file_that_gets_neither_its_mode_nor_its_removal_is_reported() {
+fn a_temporary_file_that_gets_neither_its_mode_nor_its_removal_is_reported(driver: Driver) {
     let server = Server {
         refuses: &["mode", "remove"],
         ..Server::default()
     };
-    let mut sftp = server.connect();
+    let mut sftp = server.connect(driver);
     let result = sftp.upload_atomic(remote("/a"), &b"x"[..], &exact());
     assert!(matches!(
         result,
@@ -383,12 +377,11 @@ fn a_temporary_file_that_gets_neither_its_mode_nor_its_removal_is_reported() {
     assert_eq!(server.asked().last().unwrap(), "remove");
 }
 
-#[test]
-fn an_exclusive_atomic_upload_needs_no_extension() {
+fn an_exclusive_atomic_upload_needs_no_extension(driver: Driver) {
     for mode in MODES {
         let server = Server::default();
         let mut scripted = server.clone();
-        let mut sftp = answering(quick(), &[], move |r| scripted.answer(r));
+        let mut sftp = answering(driver, quick(), &[], move |r| scripted.answer(r));
         let options = UploadOptions {
             mode,
             overwrite: straumr_sftp::Overwrite::Exclusive,
@@ -520,7 +513,7 @@ mod openssh {
             let file = fs::OpenOptions::new().write(true).open(dir.path(name));
             let result = sftp.upload_with(&path, &b"x"[..], &options, &mut checkpoint);
             if file.is_ok() {
-                assert_eq!(result.unwrap().get(), 1);
+                assert_eq!(result.unwrap().end.get(), 1);
             } else {
                 assert_eq!(between, 0o440);
                 refused_open(&result.unwrap_err());

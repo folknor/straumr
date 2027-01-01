@@ -43,7 +43,7 @@ impl SshConfig {
         paths: &mut Paths,
         config: ConfigSource,
         set: &mut impl FnMut(&'static str, &str),
-    ) -> Result<PromptPlan> {
+    ) -> Result<PromptPlan, InvalidConfig> {
         enum Prompt<'a> {
             Password(&'a User),
             Key(Readable),
@@ -115,10 +115,7 @@ impl SshConfig {
 /// This covers what is ordinary. What is known to depend on more, such as expansion, is
 /// refused, since the login could fail with a password that is right. This includes a family
 /// selection that could leave an IPv6 address in its original spelling.
-pub(super) fn asked_host(
-    host: &Host,
-    options: Options<'_>,
-) -> std::result::Result<String, RequiredBy> {
+pub(super) fn asked_host(host: &Host, options: Options<'_>) -> Result<String, RequiredBy> {
     // `ssh` keeps the first of several.
     let option = |wanted: &str| options.first(wanted);
     // The option parser takes such a value as it stands.
@@ -193,11 +190,11 @@ pub(super) fn asked_host(
 }
 
 /// Mirrors OpenSSH sshconnect2.c load_identity_file, including the older byte cut.
-pub(super) fn passphrase_prompts(path: &Path) -> Result<Vec<String>> {
+pub(super) fn passphrase_prompts(path: &Path) -> Result<Vec<String>, InvalidConfig> {
     let path = text(path, Setting::PrivateKey)?;
     let legacy = path
         .get(..path.len().min(crate::limits::PROMPT_BYTES))
-        .ok_or_else(|| Error::config(Setting::PrivateKey, SettingFault::CutByPrompt))?;
+        .ok_or_else(|| InvalidConfig::new(Setting::PrivateKey, SettingFault::CutByPrompt))?;
     let prompt = |name: &str| format!("Enter passphrase for key '{name}': ");
     let mut prompts = vec![prompt(legacy)];
     if legacy != path {

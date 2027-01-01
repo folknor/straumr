@@ -1,10 +1,23 @@
 use super::*;
 
-#[test]
-fn an_upload_checkpoint_stops_at_the_first_failed_write() {
+on_both! {
+    an_upload_checkpoint_stops_at_the_first_failed_write,
+    resume_requires_a_size_from_the_open_file,
+    an_upload_resumes_only_onto_a_long_enough_file,
+    a_failed_close_or_wrong_size_fails_the_upload,
+    upload_does_not_queue_an_overflowing_chunk_for_cleanup_to_send,
+    only_a_missing_fstat_is_forgiven,
+    an_exclusive_upload_continues_in_the_file_it_made,
+    a_lost_connection_is_noticed_before_the_source_is_read_again,
+    missing_file_evidence_survives_optional_checks,
+    source_failure_does_not_hide_a_refused_cleanup_close,
+    unsupported_sync_leaves_both_upload_sources_unbound,
+}
+
+fn an_upload_checkpoint_stops_at_the_first_failed_write(driver: Driver) {
     let (sender, handles) = mpsc::channel();
     let mut writes = 0;
-    let mut sftp = answering(quick(), &[], move |r| {
+    let mut sftp = answering(driver, quick(), &[], move |r| {
         Some(match r.kind {
             OPEN => handle(r.id, b"h"),
             // The fourth write fails, and those after it succeed.
@@ -43,10 +56,9 @@ fn an_upload_checkpoint_stops_at_the_first_failed_write() {
     assert!(sftp.is_usable());
 }
 
-#[test]
-fn resume_requires_a_size_from_the_open_file() {
+fn resume_requires_a_size_from_the_open_file(driver: Driver) {
     for code in [StatusCode::Failure, StatusCode::OpUnsupported] {
-        let mut sftp = answering(quick(), &[], move |r| {
+        let mut sftp = answering(driver, quick(), &[], move |r| {
             Some(match r.kind {
                 OPEN => handle(r.id, b"h"),
                 FSTAT => status(r.id, code),
@@ -63,16 +75,15 @@ fn resume_requires_a_size_from_the_open_file() {
         let error = sftp
             .upload_with(common::remote("/a"), io::empty(), &options, &mut checkpoint)
             .unwrap_err();
-        assert!(matches!(
-            error,
-            Error::Unsupported(straumr_sftp::Capability::OpenFileSize)
-        ));
+        assert!(
+            matches!(&error, Error::SizeUnknown { path, .. } if *path == remote("/a")),
+            "{error}"
+        );
     }
 }
 
-#[test]
-fn an_upload_resumes_only_onto_a_long_enough_file() {
-    let mut sftp = answering(quick(), &[], |r| {
+fn an_upload_resumes_only_onto_a_long_enough_file(driver: Driver) {
+    let mut sftp = answering(driver, quick(), &[], |r| {
         Some(match r.kind {
             OPEN => handle(r.id, b"h"),
             FSTAT => attrs(r.id, 10, 1),
@@ -96,11 +107,10 @@ fn an_upload_resumes_only_onto_a_long_enough_file() {
     assert_eq!(checkpoint, UploadCheckpoint::default());
 }
 
-#[test]
-fn a_failed_close_or_wrong_size_fails_the_upload() {
+fn a_failed_close_or_wrong_size_fails_the_upload(driver: Driver) {
     for (size, close) in [(5, StatusCode::Failure), (4, StatusCode::Ok)] {
         let mut closes = 0;
-        let mut sftp = answering(quick(), &[], move |r| {
+        let mut sftp = answering(driver, quick(), &[], move |r| {
             Some(match r.kind {
                 OPEN => handle(r.id, b"h"),
                 FSTAT => attrs(r.id, size, 1),
@@ -131,9 +141,8 @@ fn a_failed_close_or_wrong_size_fails_the_upload() {
     }
 }
 
-#[test]
-fn upload_does_not_queue_an_overflowing_chunk_for_cleanup_to_send() {
-    let mut sftp = answering(quick(), &[], |r| {
+fn upload_does_not_queue_an_overflowing_chunk_for_cleanup_to_send(driver: Driver) {
+    let mut sftp = answering(driver, quick(), &[], |r| {
         Some(match r.kind {
             OPEN => handle(r.id, b"h"),
             FSTAT => attrs(r.id, u64::MAX, 1),
@@ -158,15 +167,14 @@ fn upload_does_not_queue_an_overflowing_chunk_for_cleanup_to_send() {
     assert!(sftp.is_usable());
 }
 
-#[test]
-fn only_a_missing_fstat_is_forgiven() {
+fn only_a_missing_fstat_is_forgiven(driver: Driver) {
     for (code, fine) in [
         (StatusCode::OpUnsupported, true),
         (StatusCode::Failure, true),
         (StatusCode::PermissionDenied, false),
         (StatusCode::NoSuchFile, false),
     ] {
-        let mut sftp = answering(quick(), &[], move |r| {
+        let mut sftp = answering(driver, quick(), &[], move |r| {
             Some(match r.kind {
                 OPEN => handle(r.id, b"h"),
                 FSTAT => status(r.id, code),
@@ -181,11 +189,10 @@ fn only_a_missing_fstat_is_forgiven() {
     }
 }
 
-#[test]
-fn an_exclusive_upload_continues_in_the_file_it_made() {
+fn an_exclusive_upload_continues_in_the_file_it_made(driver: Driver) {
     let mut exists = false;
     let mut failed = false;
-    let mut sftp = answering(quick(), &[], move |r| {
+    let mut sftp = answering(driver, quick(), &[], move |r| {
         Some(match r.kind {
             OPEN => {
                 let exclusive = r.field().1[3] & 0x20 != 0;
@@ -240,7 +247,7 @@ fn an_exclusive_upload_continues_in_the_file_it_made() {
         .unwrap();
     assert_eq!(
         (
-            sent.get(),
+            sent.end.get(),
             known.provenance() == straumr_sftp::Provenance::MadeByThisUpload
         ),
         (0, true)
@@ -284,7 +291,7 @@ impl Read for InStep {
 #[test]
 fn chunks_are_sent_while_the_source_blocks() {
     let (sender, arrived) = mpsc::channel();
-    let mut sftp = answering(quick(), &[], move |r| {
+    let mut sftp = answering(Driver::Blocking, quick(), &[], move |r| {
         Some(match r.kind {
             OPEN => handle(r.id, b"h"),
             FSTAT => status(r.id, StatusCode::OpUnsupported),
@@ -299,13 +306,12 @@ fn chunks_are_sent_while_the_source_blocks() {
         .upload(common::remote("/a"), InStep(arrived, 20))
         .unwrap();
     assert_eq!(
-        sent.get(),
+        sent.end.get(),
         20 * sftp.transfer_limits().write_bytes.get() as u64
     );
 }
 
-#[test]
-fn a_lost_connection_is_noticed_before_the_source_is_read_again() {
+fn a_lost_connection_is_noticed_before_the_source_is_read_again(driver: Driver) {
     struct Source(bool);
     impl Read for Source {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
@@ -318,7 +324,7 @@ fn a_lost_connection_is_noticed_before_the_source_is_read_again() {
     }
     let mut options = quick();
     options.window = straumr_sftp::TransferWindow::new(1).unwrap();
-    let mut sftp = answering(options, &[], |r| match r.kind {
+    let mut sftp = answering(driver, options, &[], |r| match r.kind {
         OPEN => Some(handle(r.id, b"h")),
         WRITE => None,
         unexpected => panic!("unexpected request {unexpected}"),
@@ -329,15 +335,14 @@ fn a_lost_connection_is_noticed_before_the_source_is_read_again() {
     assert!(matches!(error, Error::Closed(_)), "{error}");
 }
 
-#[test]
-fn missing_file_evidence_survives_optional_checks() {
+fn missing_file_evidence_survives_optional_checks(driver: Driver) {
     use straumr_sftp::FileEvidence;
     for code in [
         StatusCode::Ok,
         StatusCode::Failure,
         StatusCode::OpUnsupported,
     ] {
-        let mut sftp = answering(quick(), &[], move |r| {
+        let mut sftp = answering(driver, quick(), &[], move |r| {
             Some(match r.kind {
                 OPEN => handle(r.id, b"h"),
                 FSTAT if code == StatusCode::Ok => fields().u32(r.id).u32(0).message(kind::ATTRS),
@@ -348,31 +353,27 @@ fn missing_file_evidence_survives_optional_checks() {
             })
         });
         let path = remote("/a");
-        for step in 0..3 {
-            match step {
-                0 => {
-                    sftp.download(&path, io::sink()).unwrap();
+        let mut checkpoint = UploadCheckpoint::resume(
+            path.clone(),
+            straumr_sftp::Offset::new(1),
+            straumr_sftp::Provenance::Unknown,
+        );
+        let options = UploadOptions::default();
+        let refused = sftp
+            .upload_with(&path, io::empty(), &options, &mut checkpoint)
+            .unwrap_err();
+        let Error::SizeUnknown { evidence, .. } = refused else {
+            panic!("{refused}");
+        };
+        for evidence in [
+            sftp.download(&path, io::sink()).unwrap().evidence,
+            sftp.upload(&path, io::empty()).unwrap().evidence,
+            evidence,
+        ] {
+            match evidence {
+                FileEvidence::Reported(of) if of.size.is_none() => {
+                    assert_eq!(code, StatusCode::Ok);
                 }
-                1 => {
-                    sftp.upload(&path, io::empty()).unwrap();
-                }
-                _ => {
-                    let mut checkpoint = UploadCheckpoint::resume(
-                        path.clone(),
-                        straumr_sftp::Offset::new(1),
-                        straumr_sftp::Provenance::Unknown,
-                    );
-                    let result = sftp.upload_with(
-                        &path,
-                        io::empty(),
-                        &UploadOptions::default(),
-                        &mut checkpoint,
-                    );
-                    assert!(matches!(result, Err(Error::Unsupported(_))));
-                }
-            }
-            match sftp.file_evidence().unwrap() {
-                FileEvidence::Reported { size: None, .. } => assert_eq!(code, StatusCode::Ok),
                 FileEvidence::Failed(s) => {
                     assert_eq!((code, s.code), (StatusCode::Failure, StatusCode::Failure));
                 }
@@ -388,15 +389,14 @@ fn missing_file_evidence_survives_optional_checks() {
     }
 }
 
-#[test]
-fn source_failure_does_not_hide_a_refused_cleanup_close() {
+fn source_failure_does_not_hide_a_refused_cleanup_close(driver: Driver) {
     struct Failed;
     impl std::io::Read for Failed {
         fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
             Err(std::io::Error::other("source"))
         }
     }
-    let mut sftp = answering(quick(), &[], |r| {
+    let mut sftp = answering(driver, quick(), &[], |r| {
         Some(match r.kind {
             OPEN => handle(r.id, b"h"),
             CLOSE => status(r.id, StatusCode::PermissionDenied),
@@ -425,9 +425,8 @@ fn source_failure_does_not_hide_a_refused_cleanup_close() {
     ));
 }
 
-#[test]
-fn unsupported_sync_leaves_both_upload_sources_unbound() {
-    let mut sftp = answering(quick(), &[], |_| panic!("unexpected request"));
+fn unsupported_sync_leaves_both_upload_sources_unbound(driver: Driver) {
+    let mut sftp = answering(driver, quick(), &[], |_| panic!("unexpected request"));
     let options = UploadOptions {
         durability: straumr_sftp::Durability::Fsync,
         ..UploadOptions::default()

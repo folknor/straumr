@@ -7,6 +7,7 @@
 
 use crate::common;
 
+mod queue;
 mod session;
 
 fn version(extensions: &[(&str, &str)]) -> Vec<u8> {
@@ -33,7 +34,7 @@ fn scripted_opening_and_status_match_the_wire() {
         version(&[("limits@openssh.com", "1")])
     );
     assert_eq!(
-        common::status(7, straumr_sftp::proto::StatusCode::Failure),
+        common::status(7, straumr_sftp::StatusCode::Failure),
         status(7, 4)
     );
 }
@@ -42,11 +43,15 @@ use std::collections::BTreeSet;
 
 use common::{Fields, attrs, data, fields, handle, names};
 use proptest::prelude::*;
-use straumr_sftp::proto::{Decoder, Extension, MAX_PACKET, Message, Reply, Request, init};
-use straumr_sftp::session::{Answer, Call, Session, calls};
+use straumr_sftp::proto::{
+    DecodeError, Decoder, MAX_PACKET, Message, Reply, Request, RequestTooLong, init,
+};
+use straumr_sftp::session::{
+    Answer, Call, DirHandle, FileHandle, Session, SessionError, SessionLimit, calls,
+};
 use straumr_sftp::{
-    AttrPatch, Attrs, Capability, Error, ExtensionRecord, Extensions, FileType, Limit, Limits,
-    Mode, OpenOptions, Owner, PathPair, RemotePath, StatVfs, SymlinkTarget, Times,
+    AttrPatch, Attrs, Extension, ExtensionRecord, Extensions, FileType, Limits, Mode, Op,
+    OpenOptions, Owner, PathFault, PathPair, RemotePath, StatVfs, SymlinkTarget, Times, Violation,
 };
 
 fn decoded(bytes: &[u8]) -> straumr_sftp::proto::RawHandle {
@@ -139,8 +144,8 @@ impl WireAttrs {
         Attrs {
             size: self.size.map(straumr_sftp::ByteCount::new),
             owner: self.owner.map(|(uid, gid)| Owner {
-                uid: straumr_sftp::model::UserId::new(uid),
-                gid: straumr_sftp::model::GroupId::new(gid),
+                uid: straumr_sftp::UserId::new(uid),
+                gid: straumr_sftp::GroupId::new(gid),
             }),
             permissions: self.mode.map(|mode| {
                 let typed = Mode::new(mode);
@@ -156,8 +161,8 @@ impl WireAttrs {
                 }
             }),
             times: self.times.map(|(accessed, modified)| Times {
-                accessed: straumr_sftp::model::UnixSeconds::new(accessed),
-                modified: straumr_sftp::model::UnixSeconds::new(modified),
+                accessed: straumr_sftp::UnixSeconds::new(accessed),
+                modified: straumr_sftp::UnixSeconds::new(modified),
             }),
             extended: records(self.extended.as_deref().unwrap_or_default())
                 .iter()
@@ -377,10 +382,8 @@ fn write_accepts_a_full_packet_and_rejects_one_extra_byte() {
     }
     .encode(straumr_sftp::RequestId::new(2), &mut out)
     .unwrap_err();
-    assert!(matches!(
-        error,
-        Error::LimitExceeded(Limit::RequestTooLong { .. })
-    ));
+    let (operation, limit) = (Op::Write, MAX_PACKET);
+    assert_eq!(error, RequestTooLong { operation, limit });
     assert_eq!(out, before);
 }
 
@@ -391,15 +394,14 @@ fn a_request_that_is_too_long_leaves_no_trace() {
     let error = Request::Stat { path: &path }
         .encode(straumr_sftp::RequestId::new(1), &mut out)
         .unwrap_err();
-    assert!(matches!(
-        error,
-        Error::LimitExceeded(Limit::RequestTooLong { .. })
-    ));
+    let (operation, limit) = (Op::Stat, MAX_PACKET);
+    assert_eq!(error, RequestTooLong { operation, limit });
     assert_eq!(out, b"before");
-    for path in [b"".as_slice(), b"a\0b"] {
-        let error = RemotePath::new(path).unwrap_err();
-        assert!(matches!(error, Error::InvalidPath(_)));
-        assert_eq!(out, b"before");
+    for (path, fault) in [
+        (b"".as_slice(), PathFault::Empty),
+        (b"a\0b", PathFault::Nul),
+    ] {
+        assert_eq!(RemotePath::new(path).unwrap_err(), fault);
     }
 }
 
@@ -411,8 +413,8 @@ fn messages() -> Vec<(Vec<u8>, Message, Vec<usize>)> {
         reply,
     };
     let status_of = |message: &[u8]| {
-        Reply::Status(straumr_sftp::proto::Status {
-            code: straumr_sftp::proto::StatusCode::Failure,
+        Reply::Status(straumr_sftp::Status {
+            code: straumr_sftp::StatusCode::Failure,
             message: message.to_vec(),
         })
     };
@@ -431,7 +433,7 @@ fn messages() -> Vec<(Vec<u8>, Message, Vec<usize>)> {
         (
             version(&[("a@b", "1"), ("c@d", "2")]),
             Message::Version {
-                version: straumr_sftp::model::ProtocolVersion::new(3),
+                version: straumr_sftp::ProtocolVersion::new(3),
                 extensions: extensions(&[(b"a@b", b"1"), (b"c@d", b"2")]),
             },
             vec![5, 17],
@@ -440,8 +442,8 @@ fn messages() -> Vec<(Vec<u8>, Message, Vec<usize>)> {
             status(1, u32::MAX),
             reply(
                 1,
-                Reply::Status(straumr_sftp::proto::Status {
-                    code: straumr_sftp::proto::StatusCode::from_raw(u32::MAX),
+                Reply::Status(straumr_sftp::Status {
+                    code: straumr_sftp::StatusCode::from_raw(u32::MAX),
                     message: b"text".to_vec(),
                 }),
             ),
@@ -559,7 +561,7 @@ fn every_truncated_or_extended_message_is_an_error() {
         let body = &bytes[4..];
         for length in 0..body.len() {
             match Message::decode(&body[..length]) {
-                Err(Error::Protocol { .. }) => assert!(
+                Err(_) => assert!(
                     !shorter.contains(&length),
                     "{expected:?} may be cut to {length}"
                 ),
@@ -587,7 +589,10 @@ fn bad_lengths_are_refused_from_the_prefix_alone() {
     for length in [0, most + 1, u32::MAX] {
         let mut decoder = Decoder::default();
         let error = decoder.next_message(&mut &length.to_be_bytes()[..]);
-        assert!(matches!(error, Err(Error::Protocol { .. })), "{length}");
+        assert!(
+            matches!(error, Err(DecodeError::Violation(Violation::MessageLength(n))) if n.get() == length),
+            "{length}"
+        );
     }
     for length in [1, most] {
         let mut decoder = Decoder::default();
@@ -611,13 +616,13 @@ fn a_decoder_that_failed_stays_failed() {
                 }
             });
             assert!(
-                matches!(error, Some(Err(Error::Protocol { .. }))),
+                matches!(error, Some(Err(DecodeError::Violation(_)))),
                 "{bad:?} cut at {cut}: {error:?}"
             );
             for mut later in [&good[..], &[], &good] {
                 assert!(matches!(
                     decoder.next_message(&mut later),
-                    Err(Error::Disconnected)
+                    Err(DecodeError::Failed)
                 ));
             }
         }
@@ -795,7 +800,7 @@ fn operands() -> impl Strategy<Value = Operands> {
 fn server_message() -> impl Strategy<Value = (Vec<u8>, Message)> {
     let status_code = prop_oneof![0_u32..=8, any::<u32>()];
     let status = (status_code, blob(), blob(), 0..3).prop_map(|(raw, text, language, strings)| {
-        use straumr_sftp::proto::{Status, StatusCode as S};
+        use straumr_sftp::{Status, StatusCode as S};
         let code = match raw {
             0 => S::Ok,
             1 => S::Eof,
@@ -862,7 +867,7 @@ fn server_message() -> impl Strategy<Value = (Vec<u8>, Message)> {
         (
             body.message(2),
             Message::Version {
-                version: straumr_sftp::model::ProtocolVersion::new(version),
+                version: straumr_sftp::ProtocolVersion::new(version),
                 extensions,
             },
         )
@@ -896,10 +901,10 @@ proptest! {
         prop_assert_eq!(
             Limits::decode(&payload).unwrap(),
             Limits {
-                packet: packet.map(straumr_sftp::model::PacketLimit::new),
-                read: read.map(straumr_sftp::model::ReadLimit::new),
-                write: write.map(straumr_sftp::model::WriteLimit::new),
-                handles: handles.map(straumr_sftp::model::HandleLimit::new),
+                packet: packet.map(straumr_sftp::PacketLimit::new),
+                read: read.map(straumr_sftp::ReadLimit::new),
+                write: write.map(straumr_sftp::WriteLimit::new),
+                handles: handles.map(straumr_sftp::HandleLimit::new),
             }
         );
         for length in 0..payload.len() {
@@ -911,17 +916,17 @@ proptest! {
         prop_assert_eq!(
             StatVfs::decode(&payload).unwrap(),
             StatVfs {
-                block_size: straumr_sftp::model::ByteCount::new(vfs[0]),
-                fragment_size: straumr_sftp::model::ByteCount::new(vfs[1]),
-                blocks: straumr_sftp::model::BlockCount::new(vfs[2]),
-                blocks_free: straumr_sftp::model::BlockCount::new(vfs[3]),
-                blocks_available: straumr_sftp::model::BlockCount::new(vfs[4]),
-                files: straumr_sftp::model::FileCount::new(vfs[5]),
-                files_free: straumr_sftp::model::FileCount::new(vfs[6]),
-                files_available: straumr_sftp::model::FileCount::new(vfs[7]),
-                filesystem_id: straumr_sftp::model::FilesystemId::new(vfs[8]),
-                flags: straumr_sftp::model::MountFlags::new(vfs[9]),
-                max_name_length: straumr_sftp::model::ByteCount::new(vfs[10]),
+                block_size: straumr_sftp::ByteCount::new(vfs[0]),
+                fragment_size: straumr_sftp::ByteCount::new(vfs[1]),
+                blocks: straumr_sftp::BlockCount::new(vfs[2]),
+                blocks_free: straumr_sftp::BlockCount::new(vfs[3]),
+                blocks_available: straumr_sftp::BlockCount::new(vfs[4]),
+                files: straumr_sftp::FileCount::new(vfs[5]),
+                files_free: straumr_sftp::FileCount::new(vfs[6]),
+                files_available: straumr_sftp::FileCount::new(vfs[7]),
+                filesystem_id: straumr_sftp::FilesystemId::new(vfs[8]),
+                flags: straumr_sftp::MountFlags::new(vfs[9]),
+                max_name_length: straumr_sftp::ByteCount::new(vfs[10]),
             }
         );
         for length in 0..payload.len() {
@@ -1000,9 +1005,6 @@ fn decoding_a_body_respects_the_same_packet_limit_as_the_stream() {
     let too_long = data(1, &vec![0; MAX_PACKET - 8]);
     assert!(matches!(
         Message::decode(&too_long[4..]),
-        Err(Error::Protocol {
-            violation: straumr_sftp::Violation::MessageLength(_),
-            ..
-        })
+        Err(Violation::MessageLength(_))
     ));
 }

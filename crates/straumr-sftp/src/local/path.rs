@@ -5,9 +5,9 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::{Error, LocalPathFault};
+use crate::local::LocalPathFault;
 
-type Bound<T> = std::result::Result<T, LocalPathFault>;
+type Bound<T> = Result<T, LocalPathFault>;
 
 /// A checked absolute path of a local file, which stays the same after a change of the working
 /// directory. Use the same value for retries, for both drivers and for
@@ -37,18 +37,15 @@ impl AsRef<Path> for LocalPath {
 impl LocalPath {
     /// Resolve a name relative to an absolute base without consulting the current directory.
     /// An absolute name overrides the base.
-    pub fn under(base: impl AsRef<Path>, name: impl AsRef<Path>) -> crate::Result<Self> {
-        Anchor::new(base.as_ref())
-            .and_then(|base| bind(name.as_ref(), || Ok(&base)))
-            .map_err(Error::InvalidLocalPath)
+    pub fn under(base: impl AsRef<Path>, name: impl AsRef<Path>) -> Result<Self, LocalPathFault> {
+        Anchor::new(base.as_ref()).and_then(|base| bind(name.as_ref(), || Ok(&base)))
     }
 
     /// Resolve the name now. Only a relative one asks for the current directory.
-    pub fn resolve(name: impl AsRef<Path>) -> crate::Result<Self> {
+    pub fn resolve(name: impl AsRef<Path>) -> Result<Self, LocalPathFault> {
         let mut here = None;
         let slot = &mut here;
         bind(name.as_ref(), move || Ok(slot.insert(Anchor::current()?)))
-            .map_err(Error::InvalidLocalPath)
     }
 }
 
@@ -174,10 +171,9 @@ mod windows {
 mod tests {
     use super::*;
 
-    fn fault(result: crate::Result<LocalPath>) -> LocalPathFault {
+    fn fault(result: Bound<LocalPath>) -> LocalPathFault {
         match result {
-            Err(Error::InvalidLocalPath(fault)) => fault,
-            Err(error) => panic!("{error}"),
+            Err(fault) => fault,
             Ok(path) => panic!("{}", path.as_ref().display()),
         }
     }

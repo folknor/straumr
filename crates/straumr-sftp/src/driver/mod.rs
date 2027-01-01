@@ -1,13 +1,28 @@
+//! What moves the bytes of a session, with threads or on a Tokio runtime.
+
+/// What the simplest server answers the opening message with.
 #[cfg(test)]
 pub(crate) const VERSION: &[u8] = &[0, 0, 0, 5, 2, 0, 0, 0, 3];
+
+/// A session that is ready, with the account of its writer.
+#[cfg(test)]
+fn opened() -> (crate::session::Session, crate::session::OutputLog) {
+    let mut session = crate::session::Session::new();
+    session.take_output();
+    let mut log = session.output_log().unwrap();
+    session.receive_at(&mut &*VERSION, &log.arrival()).unwrap();
+    assert!(session.is_ready());
+    (session, log)
+}
 
 pub(crate) mod blocking;
 #[cfg(feature = "tokio")]
 pub mod tokio;
 
-use crate::client::Attempt;
+use crate::client::{Error, Expired};
+use crate::process::Failure;
+use crate::settings::SessionTimeout;
 use crate::ssh::SshLaunch;
-use crate::{Error, Expired, Failure, SessionTimeout};
 use std::process::Command;
 
 enum Launch {
@@ -15,23 +30,27 @@ enum Launch {
     Custom(Command, Option<std::fs::File>),
 }
 
-struct Prepared {
+/// A command that can be started as it is.
+struct Program {
     command: Command,
-    diagnostics: crate::process::Stderr<crate::login::Plan>,
-    program_choice: crate::ProgramChoice,
+    diagnostics: crate::process::Stderr<crate::ssh::login::Plan>,
+    program_choice: crate::ssh::ProgramChoice,
 }
 
 impl Launch {
     /// Resolve settings before either driver begins a transport attempt.
-    fn resolve(config: &crate::SshConfig, timeout: SessionTimeout) -> crate::Result<Self> {
+    fn resolve(
+        config: &crate::ssh::SshConfig,
+        timeout: SessionTimeout,
+    ) -> crate::client::Result<Self> {
         Ok(Self::Ssh(config.command(timeout)?.launch()))
     }
 
-    fn prepare(self) -> Prepared {
+    fn prepare(self) -> Program {
         let (mut command, stderr, program_choice, login) = match self {
             Self::Ssh(plan) => (plan.command, None, plan.program_choice, Some(plan.login)),
             Self::Custom(command, stderr) => {
-                (command, stderr, crate::ProgramChoice::Configured, None)
+                (command, stderr, crate::ssh::ProgramChoice::Configured, None)
             }
         };
         let diagnostics = if stderr.is_none() {
@@ -40,7 +59,7 @@ impl Launch {
             crate::process::Stderr::Redirected
         };
         crate::process::prepare_process(&mut command, stderr);
-        Prepared {
+        Program {
             command,
             diagnostics,
             program_choice,

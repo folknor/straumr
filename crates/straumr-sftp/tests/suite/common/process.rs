@@ -63,7 +63,7 @@ pub fn check_failure(error: straumr_sftp::Error) {
     };
     assert_eq!(failure.message(), "went wrong");
     assert_eq!(
-        failure.exit_code().map(straumr_sftp::model::ExitCode::get),
+        failure.exit_code().map(straumr_sftp::ExitCode::get),
         Some(7)
     );
 }
@@ -90,7 +90,7 @@ pub fn inherited_stderr(
     let error = start(command, options);
     assert!(started.elapsed() < std::time::Duration::from_secs(1));
     assert!(
-        matches!(error, straumr_sftp::Error::Connect(failure) if failure.message() == "final" && failure.exit_code().map(straumr_sftp::model::ExitCode::get) == Some(7) && matches!(failure.capture().unwrap().state,straumr_sftp::Collection::Incomplete))
+        matches!(error, straumr_sftp::Error::Connect(failure) if failure.message() == "final" && failure.exit_code().map(straumr_sftp::ExitCode::get) == Some(7) && matches!(failure.capture().unwrap().state,straumr_sftp::Collection::Incomplete))
     );
     probe(&marker);
 }

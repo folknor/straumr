@@ -2,7 +2,7 @@
 use super::*;
 
 pub(super) struct Connection<T: Transport> {
-    pub(super) session: Session,
+    pub(super) session: Managed,
     transport: T,
     life: Attempt,
     /// The caller's hard limit also applies to local work after an end.
@@ -13,19 +13,17 @@ impl<T: Transport> Client<T> {
     pub(crate) async fn start(
         transport: T,
         options: SessionOptions,
-        life: Attempt,
+        Opening { life, session }: Opening,
     ) -> Result<Self> {
         let mut client = Self {
             connection: Connection {
-                session: Session::numbered(life.id()),
+                session,
                 transport,
                 life,
                 deadline: Deadline::Never,
                 patience: options.last_words_timeout.get(),
             },
-            limits: crate::LimitNegotiation::Absent,
-            transfer: crate::LimitNegotiation::Absent.effective(&options),
-            evidence: None,
+            transfer: TransferLimits::of(&LimitNegotiation::Absent, &options),
             changes: Changes::default(),
             options,
         };
@@ -49,27 +47,15 @@ impl<T: Transport> Client<T> {
         Ok(client)
     }
 
+    /// The session asks for the limits by itself.
     async fn handshake(&mut self) -> Res<()> {
-        while !self.connection.session.is_ready() {
+        loop {
+            if let Some(negotiated) = self.connection.session.limit_negotiation() {
+                self.transfer = TransferLimits::of(negotiated, &self.options);
+                return Ok(());
+            }
             self.step().await?;
         }
-        use crate::LimitNegotiation;
-        let extension = Extension::LIMITS;
-        self.limits = if self.extensions().supports(extension) {
-            // LIMITS is advisory. Any valid refusal permits fallback. Malformed
-            // replies and transport failures still end the opening.
-            match self.call(calls::limits()).await?.1 {
-                Ok(limits) => LimitNegotiation::Reported(limits),
-                Err(status) => LimitNegotiation::Declined(status),
-            }
-        } else if self.extensions().get(extension.name.as_bytes()).is_some() {
-            LimitNegotiation::OtherVersion
-        } else {
-            LimitNegotiation::Absent
-        };
-        self.connection.session.apply_limits(self.limits());
-        self.transfer = self.limits.effective(&self.options);
-        Ok(())
     }
 }
 
@@ -78,14 +64,14 @@ impl<T: Transport> Client<T> {
 ///
 /// If the session has ended and its process is still being waited for, dropping
 /// the future ends that: what is known by then is kept, and the process stopped.
-struct Wait<'a, T: Transport> {
+struct Waiting<'a, T: Transport> {
     client: &'a mut Connection<T>,
     since: Option<straumr_base::time::Reading>,
     /// Whether the wait came to its own end.
     over: bool,
 }
 
-impl<T: Transport> Drop for Wait<'_, T> {
+impl<T: Transport> Drop for Waiting<'_, T> {
     fn drop(&mut self) {
         self.client.transport.disarm();
         if let Some(since) = self.since {
@@ -99,6 +85,51 @@ impl<T: Transport> Drop for Wait<'_, T> {
         if !self.over {
             self.client.cut_words_short();
         }
+    }
+}
+
+/// What to do for the connection while something local is waited for.
+pub(super) trait Watch {
+    /// Why the wait ends before the local thing is ready. `Infallible` if nothing does that.
+    type Stop;
+    /// Whether the connection goes on meanwhile.
+    const PUMPS: bool;
+    /// Whether the local thing is of use only as long as the server can be sent something.
+    const NEEDS_SERVER: bool;
+
+    /// Look at what has arrived.
+    fn look(&mut self, session: &mut Managed) -> Option<Self::Stop>;
+}
+
+/// How a local wait came to its end, other than by an end of the session.
+pub(super) enum Entered<R, S> {
+    Ready(R),
+    Stopped(S),
+}
+
+/// Before the session is settled.
+struct Apart;
+
+impl Watch for Apart {
+    type Stop = Infallible;
+    const PUMPS: bool = false;
+    const NEEDS_SERVER: bool = false;
+
+    fn look(&mut self, _: &mut Managed) -> Option<Infallible> {
+        None
+    }
+}
+
+/// While a sink takes what has arrived.
+struct Delivery;
+
+impl Watch for Delivery {
+    type Stop = Infallible;
+    const PUMPS: bool = true;
+    const NEEDS_SERVER: bool = false;
+
+    fn look(&mut self, _: &mut Managed) -> Option<Infallible> {
+        None
     }
 }
 
@@ -126,7 +157,7 @@ impl<T: Transport> Connection<T> {
     }
     /// Requests can be admitted only while the session is live. The
     /// last replies can still be consumed after this stops succeeding.
-    pub(super) async fn active(&mut self) -> Res<&mut Session> {
+    pub(super) async fn active(&mut self) -> Res<&mut Managed> {
         if !self.live() {
             return Err(self.ended().await);
         }
@@ -154,7 +185,7 @@ impl<T: Transport> Connection<T> {
     pub(super) async fn step_watched(
         &mut self,
         changes: &mut Changes,
-        mut watch: impl FnMut(&mut Session),
+        mut watch: impl FnMut(&mut Managed),
     ) -> Res<()> {
         if !self.live() {
             return Err(self.ended().await);
@@ -166,7 +197,7 @@ impl<T: Transport> Connection<T> {
             winner,
         } = self.life.bound(started, self.deadline);
         let result = {
-            let mut wait = Wait {
+            let mut wait = Waiting {
                 client: self,
                 since: Some(started),
                 over: false,
@@ -175,7 +206,7 @@ impl<T: Transport> Connection<T> {
                 let client = &mut *wait.client;
                 client
                     .transport
-                    .poll_step(cx, &mut client.session, deadline)
+                    .poll_step(cx, &mut client.session.link(), deadline)
             })
             .await;
             wait.over = true;
@@ -190,18 +221,39 @@ impl<T: Transport> Connection<T> {
         Err(self.fail(changes, error).await)
     }
 
-    /// Poll something local until it is ready or the hard deadline has passed.
-    /// As with a reply, what is ready counts even if the time ran out while it
-    /// was asked.
-    ///
-    /// Data that has arrived is delivered even if the session has ended or ends
-    /// meanwhile. Nothing more is read for a session that has.
-    pub(super) async fn guarded<R>(
+    /// Wait for something local that comes before the session is settled. Nothing is sent or
+    /// received meanwhile: what a dropped operation left behind is not judged here.
+    pub(super) async fn before_settling<R>(
         &mut self,
         changes: &mut Changes,
-        mut mode: LocalWait<'_, '_>,
-        mut poll: impl FnMut(&mut Context<'_>) -> Poll<crate::local::LocalResult<R>>,
-    ) -> Res<LocalResult<crate::local::LocalResult<R>>> {
+        poll: impl FnMut(&mut Context<'_>) -> Poll<LocalResult<R>>,
+    ) -> Res<LocalResult<R>> {
+        let Entered::Ready(result) = self.guarded(changes, &mut Apart, poll).await?;
+        Ok(result)
+    }
+
+    /// Wait for the sink of a download. Data that has arrived is delivered even if the session
+    /// has ended or ends meanwhile. Nothing more is read for a session that has.
+    pub(super) async fn deliver_locally<R>(
+        &mut self,
+        changes: &mut Changes,
+        poll: impl FnMut(&mut Context<'_>) -> Poll<LocalResult<R>>,
+    ) -> Res<LocalResult<R>> {
+        let Entered::Ready(result) = self.guarded(changes, &mut Delivery, poll).await?;
+        Ok(result)
+    }
+
+    /// Poll something local until it is ready or the hard deadline has passed, and keep the
+    /// connection moving meanwhile as `watch` wants it: the other end of the local thing may be
+    /// waiting for what was sent to arrive, and the server for its replies to be read.
+    ///
+    /// As with a reply, what is ready counts even if the time ran out while it was asked.
+    pub(super) async fn guarded<R, W: Watch>(
+        &mut self,
+        changes: &mut Changes,
+        watch: &mut W,
+        mut poll: impl FnMut(&mut Context<'_>) -> Poll<LocalResult<R>>,
+    ) -> Res<Entered<LocalResult<R>, W::Stop>> {
         enum Over {
             Late,
             Ended,
@@ -211,7 +263,7 @@ impl<T: Transport> Connection<T> {
         let hard = self.deadline;
         let limited = hard != Deadline::Never;
         let result = {
-            let mut wait = Wait {
+            let mut wait = Waiting {
                 client: self,
                 since: None,
                 over: false,
@@ -226,19 +278,19 @@ impl<T: Transport> Connection<T> {
                     {
                         return Poll::Ready(Err(Over::Late));
                     }
-                    if !matches!(mode, LocalWait::BeforeSettlement) && client.live() {
-                        let result = client.transport.pump(cx, &mut client.session);
-                        mode.absorb(&mut client.session);
+                    if W::PUMPS && client.live() {
+                        let result = client.transport.pump(cx, &mut client.session.link());
+                        let stop = watch.look(&mut client.session);
                         if let Err(error) = result {
                             client.end_with(changes, Reason::Transport(error));
-                            if matches!(mode, LocalWait::Source(_)) {
+                            if W::NEEDS_SERVER {
                                 return Poll::Ready(Err(Over::Ended));
                             }
                         }
-                        if matches!(&mode, LocalWait::Source(writes) if writes.stopped()) {
-                            return Poll::Ready(Ok(LocalResult::WriteRefused));
+                        if let Some(stop) = stop {
+                            return Poll::Ready(Ok(Entered::Stopped(stop)));
                         }
-                        if matches!(mode, LocalWait::Source(_)) && client.transport.is_broken() {
+                        if W::NEEDS_SERVER && client.transport.is_broken() {
                             return Poll::Ready(Err(Over::Mute));
                         }
                     }
@@ -248,7 +300,7 @@ impl<T: Transport> Connection<T> {
                         if matches!(&local, Err(e) if e.kind() == std::io::ErrorKind::Interrupted) {
                             continue;
                         }
-                        return Poll::Ready(Ok(LocalResult::Ready(local)));
+                        return Poll::Ready(Ok(Entered::Ready(local)));
                     }
                     // Last, so that what is ready at once needs no timer. The process
                     // of a session that has ended is not left to itself, however long
@@ -280,7 +332,8 @@ impl<T: Transport> Connection<T> {
             // idle timeout.
             Err(Over::Mute) => loop {
                 self.step_watched(changes, |session| {
-                    mode.absorb(session);
+                    // What it would stop is over already.
+                    let _stop = watch.look(session);
                 })
                 .await?;
             },
@@ -290,10 +343,10 @@ impl<T: Transport> Connection<T> {
     pub(super) fn notice(
         &mut self,
         changes: &mut Changes,
-        look: impl FnOnce(&mut T, &mut Session) -> Option<TransportEnd>,
+        look: impl FnOnce(&mut T, &mut Link<'_>) -> Option<TransportEnd>,
     ) {
         if self.live()
-            && let Some(end) = look(&mut self.transport, &mut self.session)
+            && let Some(end) = look(&mut self.transport, &mut self.session.link())
         {
             self.end_with(changes, Reason::Transport(end));
         }
@@ -306,7 +359,7 @@ impl<T: Transport> Connection<T> {
 
     fn freeze(&mut self, changes: &mut Changes) {
         changes.apply(&mut self.session);
-        self.transport.stop_output(&mut self.session);
+        self.transport.stop_output(&mut self.session.link());
         changes.end(&self.session);
     }
 
@@ -332,7 +385,7 @@ impl<T: Transport> Connection<T> {
             }
             Reason::Transport(TransportEnd::Session(error)) => {
                 self.transport.abort();
-                error.into_error()
+                Error::of_session(error.into_error())
             }
             Reason::Local(error) => {
                 self.transport.abort();
@@ -346,7 +399,7 @@ impl<T: Transport> Connection<T> {
         if let Some(until) = self.life.waiting() {
             self.life.words(
                 std::task::ready!(self.transport.poll_failure(cx, until)),
-                self.session.is_ready(),
+                self.session.has_version(),
             );
         }
         Poll::Ready(())
@@ -354,12 +407,12 @@ impl<T: Transport> Connection<T> {
     pub(super) fn cut_words_short(&mut self) {
         if self.life.waiting().is_some() {
             self.life
-                .words(self.transport.known_failure(), self.session.is_ready());
+                .words(self.transport.known_failure(), self.session.has_version());
         }
     }
     pub(super) async fn ended(&mut self) -> Fault {
         if self.life.waiting().is_some() {
-            let mut wait = Wait {
+            let mut wait = Waiting {
                 client: self,
                 since: None,
                 over: false,
@@ -397,8 +450,8 @@ impl<T: Transport> Connection<T> {
             .earlier(self.deadline)
             .expect("one transport clock");
         let (transport, session) = (&mut self.transport, &mut self.session);
-        let closed = poll_fn(|cx| transport.poll_close(cx, session, until)).await;
-        let late = matches!(closed, Ok(crate::transport::Close::Expired));
+        let closed = poll_fn(|cx| transport.poll_close(cx, &mut session.link(), until)).await;
+        let late = matches!(closed, Ok(Wait::Expired));
         if let Err(error) = closed {
             return Err(self.fail(changes, Reason::Transport(error)).await);
         } else {

@@ -51,7 +51,8 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     phases.open_window();
     let size = sftp
         .download(&path, &mut sink)
-        .map_err(|e| format!("download: {e}"))?;
+        .map_err(|e| format!("download: {e}"))?
+        .end;
     let window = phases.close_window();
 
     if size.get() != bytes || sink.position() != bytes {

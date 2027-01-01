@@ -5,7 +5,7 @@ use straumr_host::{ProcessOwner, ProcessStopOp};
 use straumr_proxy::model::{ProxyHelperQuery as Query, ProxyPacShortage as Shortage};
 use straumr_server::FailureCause;
 use straumr_server::model::{ServerConnection, ServerPhase, ServerStreak};
-use straumr_sftp::model::SftpPipeOp;
+use straumr_sftp::PipeOp;
 use straumr_tls::model::{TlsFailure, TlsVerifierLimit};
 
 // Keep the process-wide logger separate from tests that install an observer.
@@ -103,11 +103,11 @@ fn each_event_level_can_enable_diagnostics() {
         })
     };
     for (level, event) in [
-        (log::Level::Debug, pipe(SftpPipeOp::ReadOutput)),
-        (log::Level::Debug, pipe(SftpPipeOp::WriteInput)),
-        (log::Level::Warn, pipe(SftpPipeOp::ReadStderr)),
-        (log::Level::Warn, pipe(SftpPipeOp::WriteDiagnostics)),
-        (log::Level::Warn, pipe(SftpPipeOp::Wait)),
+        (log::Level::Debug, pipe(PipeOp::ReadOutput)),
+        (log::Level::Debug, pipe(PipeOp::WriteInput)),
+        (log::Level::Warn, pipe(PipeOp::ReadStderr)),
+        (log::Level::Warn, pipe(PipeOp::WriteDiagnostics)),
+        (log::Level::Warn, pipe(PipeOp::Wait)),
         (
             log::Level::Warn,
             Event::new(straumr_host::telemetry::Event::ProcessOutlivesKill {
@@ -253,6 +253,6 @@ fn each_event_level_can_enable_diagnostics() {
     let before = ASKED.load(std::sync::atomic::Ordering::SeqCst);
     assert!(enabled_for(Level::Warn));
     assert_eq!(ASKED.load(std::sync::atomic::Ordering::SeqCst), before);
-    straumr_diagnostics::dispatch(&pipe(SftpPipeOp::ReadOutput));
+    straumr_diagnostics::dispatch(&pipe(PipeOp::ReadOutput));
     assert_eq!(LOGGER.0.lock().unwrap().take(), Some(log::Level::Debug));
 }

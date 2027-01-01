@@ -112,20 +112,25 @@ impl Drop for Gate {
     }
 }
 
-#[test]
-fn releasing_an_old_gate_preserves_its_replacement() {
-    let path = LocalPath::resolve("gate-replacement").unwrap();
-    let name = path.as_ref();
-    let old = Gate::of(&path);
-    GATES.lock().remove(name);
-    let new = Gate::of(&path);
-    drop(old);
-    assert!(Arc::ptr_eq(&new, &Gate::of(&path)));
-    drop(new);
-    assert!(!GATES.lock().contains_key(name));
-}
-
 /// Gates that somebody has. Two of them for one path cannot be: they are only
 /// looked up and made under this lock.
 static GATES: LazyLock<GatesLock<BTreeMap<PathBuf, Weak<Gate>>>> =
     LazyLock::new(GatesLock::default);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn releasing_an_old_gate_preserves_its_replacement() {
+        let path = LocalPath::resolve("gate-replacement").unwrap();
+        let name = path.as_ref();
+        let old = Gate::of(&path);
+        GATES.lock().remove(name);
+        let new = Gate::of(&path);
+        drop(old);
+        assert!(Arc::ptr_eq(&new, &Gate::of(&path)));
+        drop(new);
+        assert!(!GATES.lock().contains_key(name));
+    }
+}

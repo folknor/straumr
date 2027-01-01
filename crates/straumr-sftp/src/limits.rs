@@ -1,7 +1,5 @@
 //! Resource limits and defaults for SFTP sessions.
 
-use crate::proto;
-
 use std::time::Duration;
 
 pub(crate) const IO_BUFFER: usize = 64 * 1024;
@@ -19,10 +17,6 @@ pub(crate) const RECEIVE_BUFFER: usize = 1024 * 1024;
 pub(crate) const SEND_BUFFER: usize = 4 * 1024 * 1024;
 
 pub(crate) const STDERR_TAIL: usize = 16 * 1024;
-#[test]
-fn sftp_peer_waits_longer_than_a_session_pauses() {
-    assert!(straumr_test_support::HEIR_PAUSE >= 4 * straumr_host::process::LIVE_POLL_MAX);
-}
 /// The size of the buffer from which OpenSSH log.c do_log writes a line of its log, with
 /// everything in it escaped. So a longer line is none of those, and is not looked at.
 pub(crate) const LINE_MAX: usize = 4 * 1024 + 128;
@@ -44,48 +38,29 @@ pub const REPLY_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const HISTORY_BYTES: usize = 8 * 1024 * 1024;
 /// How many more may be outstanding to close handles during cleanup.
 pub(crate) const CLOSE_RESERVE: usize = 1024;
-/// Compact the consumed prefix when another maximum-size frame would cross this threshold.
-/// Outstanding request slots and the per-frame encoder bound the queued bytes.
-pub(crate) const OUTPUT_COMPACT_AT: usize =
-    MAX_OUTSTANDING * proto::frame_len(proto::MAX_PACKET) + CLOSE_RESERVE * proto::MAX_CLOSE_FRAME;
-
 /// The largest message accepted, excluding its four-byte length prefix.
 pub const MAX_PACKET: usize = MAX_PACKET_BYTES as usize;
-const MAX_PACKET_BYTES: u32 = 256 * 1024;
+pub(crate) const MAX_PACKET_BYTES: u32 = 256 * 1024;
 /// The longest handle the protocol allows.
 pub const MAX_HANDLE: usize = 256;
+/// What a write with the longest handle has besides its data: type, request number, handle,
+/// offset and length. The codec asserts it.
+pub(crate) const WRITE_HEADER: u32 = 1 + 4 + (4 + 256) + 8 + 4;
+/// The most data that any write can carry.
+pub(crate) const MAX_CHUNK: u32 = MAX_PACKET_BYTES - WRITE_HEADER;
 // Recycle a few large DATA buffers to avoid an allocation per read reply.
 pub(crate) const SPARE_DATA: usize = 4;
 
 pub(crate) const MAX_TIMEOUT: Duration = Duration::from_secs(86_400);
+pub(crate) const CONNECT: Duration = Duration::from_secs(30);
+pub(crate) const IDLE: Duration = Duration::from_secs(60);
+pub(crate) const SHUTDOWN: Duration = Duration::from_secs(5);
+pub(crate) const LAST_WORDS: Duration = Duration::from_secs(2);
 pub(crate) const DEFAULT_CHUNK: u32 = 32 * 1024;
 pub(crate) const DEFAULT_WINDOW: usize = 64;
 pub(crate) const DEFAULT_MAX_ENTRIES: usize = 1_000_000;
 
-// A full default window of framed writes fits in the blocking send buffer.
-const _: () = assert!(
-    DEFAULT_WINDOW as u64 * (DEFAULT_CHUNK as u64 + WRITE_FRAMING as u64) <= SEND_BUFFER as u64
-);
 pub(crate) const MAX_WINDOW: usize = MAX_OUTSTANDING / 2;
-const WRITE_FRAMING: usize = proto::frame_len(proto::write_header(MAX_HANDLE));
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "the maximum header fits in a v3 packet, asserted below"
-)]
-pub(crate) const MAX_CHUNK: u32 = MAX_PACKET_BYTES - proto::write_header(MAX_HANDLE) as u32;
-const _: () = assert!(WRITE_FRAMING + UNSTATED_LIMIT as usize <= 34_000);
-const _: () = assert!(MAX_PACKET <= u32::MAX as usize);
-
-use crate::types::{ChunkSize, SessionTimeout, TransferWindow};
-pub(crate) const CONNECT: SessionTimeout =
-    SessionTimeout::checked(Duration::from_secs(30)).unwrap();
-pub(crate) const IDLE: SessionTimeout = SessionTimeout::checked(Duration::from_secs(60)).unwrap();
-pub(crate) const SHUTDOWN: SessionTimeout =
-    SessionTimeout::checked(Duration::from_secs(5)).unwrap();
-pub(crate) const LAST_WORDS: SessionTimeout =
-    SessionTimeout::checked(Duration::from_secs(2)).unwrap();
-pub(crate) const CHUNK: ChunkSize = ChunkSize::new(DEFAULT_CHUNK).unwrap();
-pub(crate) const WINDOW: TransferWindow = TransferWindow::new(DEFAULT_WINDOW).unwrap();
 pub(crate) const LISTING_BYTES: usize = 256 * 1024 * 1024;
 
 // OpenSSH askpass line, legacy key prompt and DNS presentation bounds.
@@ -97,7 +72,7 @@ pub(crate) const HOST_BYTES: usize = 253;
 pub(crate) const CAPTURE: usize = 120;
 pub(crate) const QUOTED_TEXT: usize = 120;
 pub(crate) const EXAMPLES: usize = 3;
-const _: () = assert!(CAPTURE >= proto::PREFIX && QUOTED_TEXT >= 8);
+const _: () = assert!(QUOTED_TEXT >= 8);
 
 /// Probe unknown lengths with one request before growing the pipeline.
 pub(crate) const FIRST_READS: usize = 1;
@@ -105,51 +80,61 @@ pub(crate) fn ramp(current: usize, maximum: usize) -> usize {
     (current * 2).min(maximum)
 }
 
-#[test]
-fn settings_session() {
-    let mut n = FIRST_READS;
-    for expected in [1, 2, 4, 7, 7] {
-        assert_eq!(n, expected);
-        n = ramp(n, 7);
-    }
-    let mut out = Vec::new();
-    let data = vec![0; MAX_CHUNK as usize];
-    proto::Request::Write {
-        handle: &proto::RawHandle::raw(vec![0; MAX_HANDLE]),
-        offset: crate::Offset::default(),
-        data: &data,
-    }
-    .encode(crate::RequestId::new(1), &mut out)
-    .unwrap();
-    assert_eq!(out.len(), WRITE_FRAMING + data.len());
-}
-
 /// Bound the number and combined path length of missing directories in create_dir_all.
 pub(crate) const MISSING_DIRS: usize = 1024;
 pub(crate) const MISSING_DIR_BYTES: usize = 8 * 1024 * 1024;
 
-#[test]
-fn guide_sftp() {
-    use straumr_test_support::guide::{TIMEOUTS, tables, time};
-    let options = crate::SessionOptions::default();
-    macro_rules! field {
-        ($field:ident) => {
-            (
-                concat!("`", stringify!($field), "`"),
-                time(options.$field.get()),
-            )
-        };
+/// Threads of all blocking sessions. Descendants and foreign readers can hold a pipe, and its
+/// thread with it, indefinitely.
+pub(crate) const WORKERS: usize = 1024;
+/// Processes that are being prepared or started on blocking threads of a runtime.
+#[cfg(feature = "tokio")]
+pub(crate) const STARTS: usize = 32;
+/// Steps on local files on blocking threads of a runtime.
+#[cfg(feature = "tokio")]
+pub(crate) const LOCAL_JOBS: usize = 64;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sftp_peer_waits_longer_than_a_session_pauses() {
+        assert!(straumr_test_support::HEIR_PAUSE >= 4 * straumr_host::process::LIVE_POLL_MAX);
     }
-    tables(
-        "sftp",
-        &[(
-            TIMEOUTS,
-            &[
-                field!(connect_timeout),
-                field!(idle_timeout),
-                field!(shutdown_timeout),
-                field!(last_words_timeout),
-            ],
-        )],
-    );
+
+    #[test]
+    fn the_window_grows_to_its_maximum() {
+        let mut n = FIRST_READS;
+        for expected in [1, 2, 4, 7, 7] {
+            assert_eq!(n, expected);
+            n = ramp(n, 7);
+        }
+    }
+
+    #[test]
+    fn guide_sftp() {
+        use straumr_test_support::guide::{TIMEOUTS, tables, time};
+        let options = crate::settings::SessionOptions::default();
+        macro_rules! field {
+            ($field:ident) => {
+                (
+                    concat!("`", stringify!($field), "`"),
+                    time(options.$field.get()),
+                )
+            };
+        }
+        tables(
+            "sftp",
+            &[(
+                TIMEOUTS,
+                &[
+                    field!(connect_timeout),
+                    field!(idle_timeout),
+                    field!(shutdown_timeout),
+                    field!(last_words_timeout),
+                ],
+            )],
+        );
+    }
 }

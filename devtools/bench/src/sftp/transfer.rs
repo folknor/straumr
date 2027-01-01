@@ -410,7 +410,7 @@ macro_rules! transfers {
                             $($wait)*
                     }
                 };
-                let moved = moved.map_err(|e| format!("transfer {n}: {e}"))?;
+                let moved = moved.map_err(|e| format!("transfer {n}: {e}"))?.end;
                 if moved.get() != work.size {
                     return Err(format!("transfer {n} moved {moved} bytes"));
                 }

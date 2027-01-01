@@ -1,9 +1,36 @@
 //! One numbered attempt, from setup through delivery of the last error.
 use super::*;
-use crate::SessionTimeout;
-use crate::session::SessionId;
+use crate::session::{OutputLog, SessionId};
+use crate::settings::SessionTimeout;
 
-pub(crate) struct Attempt {
+/// An attempt whose transport is still to be set up, with the session that it is for.
+pub(crate) struct Opening {
+    pub(super) life: Attempt,
+    pub(super) session: Managed,
+}
+
+impl Opening {
+    /// The transport accounts for its writer in the log.
+    pub(crate) fn new(until: Deadline, timeout: SessionTimeout) -> (Self, OutputLog) {
+        let life = Attempt::new(until, timeout);
+        let mut session = Managed::numbered(life.id());
+        let log = session.link().output_log();
+        (Self { life, session }, log)
+    }
+
+    pub(crate) fn id(&self) -> SessionId {
+        self.life.id()
+    }
+
+    /// Whether the transport could be set up. If not, the attempt is over.
+    pub(crate) fn ready<T, E: Into<Error>>(self, setup: Result<T, E>) -> Result<(T, Self)> {
+        let Self { life, session } = self;
+        let (value, life) = life.ready(setup.map_err(Into::into))?;
+        Ok((value, Self { life, session }))
+    }
+}
+
+pub(super) struct Attempt {
     id: SessionId,
     state: Life,
 }
@@ -38,18 +65,18 @@ enum End {
 }
 
 impl Attempt {
-    pub(crate) fn new(until: Deadline, timeout: SessionTimeout) -> Self {
+    pub(super) fn new(until: Deadline, timeout: SessionTimeout) -> Self {
         Self {
             id: crate::session::next_id(),
             state: Life::Opening { until, timeout },
         }
     }
 
-    pub(crate) fn id(&self) -> SessionId {
+    pub(super) fn id(&self) -> SessionId {
         self.id
     }
 
-    pub(crate) fn ready<T>(mut self, setup: Result<T>) -> Result<(T, Self)> {
+    fn ready<T>(mut self, setup: Result<T>) -> Result<(T, Self)> {
         match setup {
             Ok(value) => Ok((value, self)),
             Err(error) => {
@@ -120,7 +147,7 @@ impl Attempt {
                     until: until.earlier(connect).expect("one transport clock"),
                 };
             }
-            Life::Running { .. } => self.finish(SftpEnd::Transport, End::Waiting(until)),
+            Life::Running { .. } => self.finish(SessionEnd::Transport, End::Waiting(until)),
             _ => {}
         }
     }
@@ -141,14 +168,15 @@ impl Attempt {
         }
     }
 
-    pub(super) fn words(&mut self, failure: Failure, ready: bool) {
+    /// `greeted` if the server had said its version, which it does only once the login is over.
+    pub(super) fn words(&mut self, failure: Failure, greeted: bool) {
         match self.state {
             Life::Login { .. } => {
                 let verdict = failure
                     .capture()
                     .and_then(|capture| capture.login.as_ref())
                     .and_then(|login| login.verdict);
-                self.fail(match (ready, verdict) {
+                self.fail(match (greeted, verdict) {
                     (false, Some(Verdict::HostKey)) => Error::HostKey(failure),
                     (false, Some(Verdict::Denied)) => Error::Authentication(failure),
                     _ => Error::Connect(failure),
@@ -167,10 +195,10 @@ impl Attempt {
     }
 
     pub(super) fn close(&mut self) {
-        self.finish(SftpEnd::Closed, End::Delivered);
+        self.finish(SessionEnd::Closed, End::Delivered);
     }
 
-    fn finish(&mut self, reason: SftpEnd, end: End) {
+    fn finish(&mut self, reason: SessionEnd, end: End) {
         if !matches!(self.state, Life::Over(_)) {
             self.state = Life::Over(end);
             report!(Event::SftpEnded {
@@ -203,35 +231,54 @@ impl Attempt {
 
 impl Drop for Attempt {
     fn drop(&mut self) {
-        self.finish(SftpEnd::Dropped, End::Delivered);
+        self.finish(SessionEnd::Dropped, End::Delivered);
     }
 }
 
-fn end_reason(error: &Error) -> SftpEnd {
+fn end_reason(error: &Error) -> SessionEnd {
     match error {
-        Error::Connect(_) => SftpEnd::Connect,
-        Error::HostKey(_) => SftpEnd::HostKey,
-        Error::Authentication(_) => SftpEnd::Authentication,
-        Error::TimedOut { limit, .. } => SftpEnd::TimedOut(limit.kind()),
-        Error::Closed(_) => SftpEnd::Transport,
-        Error::Protocol { .. } => SftpEnd::Protocol,
-        _ => SftpEnd::Local,
+        Error::Connect(_) => SessionEnd::Connect,
+        Error::HostKey(_) => SessionEnd::HostKey,
+        Error::Authentication(_) => SessionEnd::Authentication,
+        Error::TimedOut { limit, .. } => SessionEnd::TimedOut(limit.kind()),
+        Error::Closed(_) => SessionEnd::Transport,
+        Error::Protocol { .. } => SessionEnd::Protocol,
+        _ => SessionEnd::Local,
     }
 }
 
-#[test]
-fn exhausting_the_cleanup_reserve_is_a_local_end() {
-    assert_eq!(
-        end_reason(&Error::LimitExceeded(Limit::Cleanup(
-            crate::limits::CLOSE_RESERVE
-        ))),
-        SftpEnd::Local
-    );
+/// Replay marked stderr through the same reader as an isolated connection.
+/// Used by the workspace conformance tests.
+#[doc(hidden)]
+pub fn read_login<'a>(
+    pid: straumr_host::ProcessId,
+    keys: crate::ssh::HostKeyPolicy,
+    parts: impl IntoIterator<Item = &'a [u8]>,
+) -> (crate::ssh::LoginMarks, Option<ErrorKind>) {
+    let mut login = crate::ssh::login::Plan::marked(keys).bind(pid);
+    for part in parts {
+        drop(login.read(part));
+    }
+    let kind = login.verdict().map(|verdict| match verdict {
+        Verdict::HostKey => ErrorKind::HostKey,
+        Verdict::Denied => ErrorKind::Authentication,
+    });
+    (login.marks(), kind)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exhausting_the_cleanup_reserve_is_a_local_end() {
+        assert_eq!(
+            end_reason(&Error::LimitExceeded(Limit::Cleanup(
+                crate::limits::CLOSE_RESERVE
+            ))),
+            SessionEnd::Local
+        );
+    }
 
     #[test]
     fn cancellation_keeps_the_end_until_delivery() {
@@ -247,8 +294,8 @@ mod tests {
             );
             life.close();
             assert!(matches!(
-                life.deliver(Error::NotReady.into()),
-                Error::NotReady
+                life.deliver(Error::CheckpointMismatch.into()),
+                Error::CheckpointMismatch
             ));
             assert!(matches!(life.deliver(life.fault()), Error::Closed(_)));
             assert!(matches!(life.deliver(life.fault()), Error::Disconnected));
@@ -260,7 +307,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(ends, [SftpEnd::Transport]);
+        assert_eq!(ends, [SessionEnd::Transport]);
     }
 
     #[test]
@@ -290,7 +337,7 @@ mod tests {
         life.account(
             Duration::ZERO,
             Progress {
-                replies: crate::ReplyCount::new(1),
+                replies: crate::model::ReplyCount::new(1),
                 ..Progress::default()
             },
         );

@@ -3,34 +3,34 @@
 use crate::common;
 
 mod cancellation;
+mod changes;
 mod deadlines;
+#[cfg(unix)]
 mod local_files;
+#[cfg(unix)]
 mod process;
+#[cfg(unix)]
+mod server;
 
 use straumr_sftp::Extension;
-use straumr_sftp::proto::StatusCode;
+use straumr_sftp::StatusCode;
 
-use std::fs;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Context, Poll, Waker, ready};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use common::{
-    HandClock, Peers, Scratch, attrs, handle, on, pattern, quick, scripted_async as scripted,
-    scripted_async_with as scripted_with, sftp_server, status, version, with_peers,
-    with_peers_paused,
+    HandClock, Peers, attrs, handle, on, pattern, quick, scripted_async as scripted,
+    scripted_async_with as scripted_with, status, version, with_peers, with_peers_paused,
 };
 use straumr_sftp::AttrPatch;
 use straumr_sftp::proto::kinds::{CLOSE, EXTENDED, FSTAT, OPEN, STAT, WRITE};
-use straumr_sftp::tokio::{Sftp, local_file_at_rest};
-use straumr_sftp::{
-    DownloadCheckpoint, DownloadOptions, Error, Leftover, Publication, SessionOptions, SshConfig,
-    UploadCheckpoint, UploadOptions,
-};
+use straumr_sftp::tokio::Sftp;
+use straumr_sftp::{Error, Publication, SessionOptions, UploadOptions};
 use straumr_test_support::{eventually_async, paused};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, DuplexStream, ReadBuf};
 use tokio::sync::Notify;
@@ -47,90 +47,6 @@ pub(super) fn run<T>(future: impl Future<Output = T>) -> T {
         .build()
         .unwrap()
         .block_on(future)
-}
-
-async fn connect() -> Sftp {
-    Sftp::from_command(sftp_server(), quick()).await.unwrap()
-}
-
-#[test]
-fn futures_can_move_between_threads() {
-    fn check<T: Send>(value: T) -> T {
-        value
-    }
-    let config = SshConfig::new("h").unwrap();
-    drop(check(Sftp::connect(&config)));
-    run(async {
-        let mut sftp = check(connect().await);
-        drop(check(
-            sftp.read(common::remote("/a"), straumr_sftp::ByteCount::new(1)),
-        ));
-        drop(check(sftp.read_dir(common::remote("/a"))));
-        let options = UploadOptions::default();
-        drop(check(sftp.upload_atomic(
-            common::remote("/a"),
-            tokio::io::empty(),
-            &options,
-        )));
-    });
-}
-
-#[test]
-fn the_round_trip_works() {
-    run(async {
-        let dir = Scratch::new();
-        let mut sftp = connect().await;
-        let content = pattern(10_000_000);
-        for size in [0, 1, 32_768, 10_000_000] {
-            let content = &content[..size];
-            sftp.upload(dir.remote("f"), content).await.unwrap();
-            assert!(
-                sftp.read(dir.remote("f"), straumr_sftp::ByteCount::new(u64::MAX))
-                    .await
-                    .unwrap()
-                    == content
-            );
-        }
-        let options = UploadOptions::default();
-        sftp.upload_atomic(dir.remote("g"), &content[..], &options)
-            .await
-            .unwrap();
-        assert_eq!(sftp.read_dir(dir.remote("")).await.unwrap().len(), 2);
-        assert!(sftp.stat(dir.remote("x")).await.unwrap_err().is_not_found());
-        sftp.close().await.unwrap();
-    });
-}
-
-#[test]
-fn any_stream_will_do() {
-    with_peers(async |peers| {
-        let (client, mut server) = tokio::io::duplex(100);
-        let (read, write) = tokio::io::split(client);
-        let mut child = tokio::process::Command::from(sftp_server())
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut pipes = tokio::io::join(child.stdout.take().unwrap(), child.stdin.take().unwrap());
-        peers.start(async move {
-            let copied = tokio::io::copy_bidirectional(&mut server, &mut pipes).await;
-            copied.map(drop)
-        });
-        let mut sftp = Sftp::from_io(read, write, quick()).await.unwrap();
-        let dir = Scratch::new();
-        let content = pattern(300_000);
-        sftp.upload(dir.remote("f"), &content[..]).await.unwrap();
-        assert!(
-            sftp.read(dir.remote("f"), straumr_sftp::ByteCount::new(u64::MAX))
-                .await
-                .unwrap()
-                == content
-        );
-        sftp.close().await.unwrap();
-        // The relay cannot pass the end of the stream on: Tokio closes a
-        // child's input only when it is dropped.
-        child.kill().await.unwrap();
-    });
 }
 
 /// Is ready once for each time the server has received a chunk.
@@ -184,7 +100,7 @@ fn chunks_are_sent_while_the_source_waits() {
         let sent =
             straumr_test_support::woken_within(straumr_test_support::patience(), upload).await;
         assert_eq!(
-            sent.unwrap().unwrap().get(),
+            sent.unwrap().unwrap().end.get(),
             5 * sftp.transfer_limits().write_bytes.get() as u64
         );
     });

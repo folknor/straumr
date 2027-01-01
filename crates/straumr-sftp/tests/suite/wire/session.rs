@@ -1,13 +1,32 @@
 use super::*;
 
 fn ready() -> Session {
+    advertised(&[])
+}
+
+/// The answer to the query of the limits, which is the first request and has the number 0.
+/// Nothing is limited.
+fn no_limits() -> Vec<u8> {
+    (0..4)
+        .fold(fields().u32(0), |body, _| body.u64(0))
+        .message(201)
+}
+
+/// A session whose server has these extensions, once the opening is over.
+fn advertised(extensions: &[(&str, &str)]) -> Session {
     let mut session = Session::new();
     session.take_output();
-    session.receive(&version(&[])).unwrap();
+    session.receive(&version(extensions)).unwrap();
+    assert!(session.has_version());
+    if !session.is_ready() {
+        assert_eq!(header(&session.take_output()).0, 200);
+        session.receive(&no_limits()).unwrap();
+    }
+    assert!(session.is_ready() && session.output().is_empty());
     session
 }
 
-fn opened(session: &mut Session, bytes: &[u8]) -> straumr_sftp::FileHandle {
+fn opened(session: &mut Session, bytes: &[u8]) -> FileHandle {
     let p = common::remote("p");
     let ticket = session
         .request(calls::open_read(&p, &AttrPatch::default()))
@@ -18,7 +37,7 @@ fn opened(session: &mut Session, bytes: &[u8]) -> straumr_sftp::FileHandle {
     session.take_reply(ticket).unwrap().unwrap().unwrap()
 }
 
-fn directory(session: &mut Session, bytes: &[u8]) -> straumr_sftp::DirHandle {
+fn directory(session: &mut Session, bytes: &[u8]) -> DirHandle {
     let p = common::remote("p");
     let ticket = session.request(calls::open_dir(&p)).unwrap();
     let request = session.take_output();
@@ -35,15 +54,15 @@ fn foreign_handles_are_not_queued() {
     let dir = directory(&mut a, b"h");
     assert!(matches!(
         b.request(calls::close(&file)),
-        Err(Error::ForeignHandle)
+        Err(SessionError::ForeignHandle)
     ));
     assert!(matches!(
         b.close_abandoned(&file),
-        Err(Error::ForeignHandle)
+        Err(SessionError::ForeignHandle)
     ));
     assert!(matches!(
         b.request(calls::read_dir(&dir)),
-        Err(Error::ForeignHandle)
+        Err(SessionError::ForeignHandle)
     ));
     assert!(matches!(
         b.request(calls::read(
@@ -51,11 +70,11 @@ fn foreign_handles_are_not_queued() {
             straumr_sftp::Offset::new(0),
             straumr_sftp::ReadLength::new(1)
         )),
-        Err(Error::ForeignHandle)
+        Err(SessionError::ForeignHandle)
     ));
     assert!(matches!(
         b.request(calls::fstat(&dir)),
-        Err(Error::ForeignHandle)
+        Err(SessionError::ForeignHandle)
     ));
     assert!(a.output().is_empty() && b.output().is_empty());
 }
@@ -97,8 +116,8 @@ fn debug_shows_no_file_contents() {
         name: secret.to_vec(),
         data: secret.to_vec(),
     };
-    let status = straumr_sftp::proto::Status {
-        code: straumr_sftp::proto::StatusCode::from_raw(4),
+    let status = straumr_sftp::Status {
+        code: straumr_sftp::StatusCode::from_raw(4),
         message: secret.to_vec(),
     };
     for value in [&hidden as &dyn std::fmt::Debug, &name, &extension, &status] {
@@ -175,17 +194,13 @@ fn every_typed_call_takes_its_wire_reply() {
         session.take_reply(ticket).unwrap().unwrap().unwrap()
     }
     let mut seen = Headers::new();
-    let mut session = Session::new();
-    session.take_output();
-    session
-        .receive(&version(&[
-            ("posix-rename@openssh.com", "1"),
-            ("fsync@openssh.com", "1"),
-            ("hardlink@openssh.com", "1"),
-            ("statvfs@openssh.com", "2"),
-            ("limits@openssh.com", "1"),
-        ]))
-        .unwrap();
+    let mut session = advertised(&[
+        ("posix-rename@openssh.com", "1"),
+        ("fsync@openssh.com", "1"),
+        ("hardlink@openssh.com", "1"),
+        ("statvfs@openssh.com", "2"),
+        ("limits@openssh.com", "1"),
+    ]);
     let p = common::remote("a");
     let q = common::remote("b");
     let pair = PathPair { from: &p, to: &q };
@@ -326,7 +341,6 @@ fn every_typed_call_takes_its_wire_reply() {
 
 #[test]
 fn unfit_replies_end_the_session() {
-    use straumr_sftp::Op;
     let path = common::remote("p");
     for (operation, reply) in [
         (Op::Stat, status(2, 2)),
@@ -360,21 +374,21 @@ fn unfit_replies_end_the_session() {
         session.take_output();
         let error = session.receive(&reply).unwrap_err();
         assert!(
-            matches!(error, Error::Protocol { .. }),
+            matches!(error, SessionError::Protocol { .. }),
             "{operation:?}: {error}"
         );
         assert!(!error.to_string().contains("not yet sent"));
         assert!(!session.is_usable());
-        assert!(matches!(request(&mut session), Err(Error::Disconnected)));
+        assert!(matches!(request(&mut session), Err(SessionError::Ended)));
         assert!(matches!(
             session.close_abandoned(&file),
-            Err(Error::Disconnected)
+            Err(SessionError::Ended)
         ));
         assert!(session.output().is_empty());
         // A good reply comes too late.
         assert!(matches!(
             session.receive(&status(0, 4)),
-            Err(Error::Disconnected)
+            Err(SessionError::Ended)
         ));
     }
 }
@@ -387,7 +401,7 @@ fn opening_uses_the_first_fragment_of_version() {
         for split in 1..reply.len() {
             let mut session = Session::new();
             session
-                .consume_output(straumr_sftp::model::OutputBytes::new(count))
+                .consume_output(straumr_sftp::OutputBytes::new(count))
                 .unwrap();
             session.receive(&reply[..split]).unwrap();
             session.take_output();
@@ -398,8 +412,8 @@ fn opening_uses_the_first_fragment_of_version() {
             } else {
                 assert!(matches!(
                     result,
-                    Err(Error::Protocol {
-                        violation: straumr_sftp::Violation::EarlyVersion,
+                    Err(SessionError::Protocol {
+                        violation: Violation::EarlyVersion,
                         ..
                     })
                 ));
@@ -419,8 +433,8 @@ fn abandoned_path_replies_are_validated() {
     session.abandon_all().unwrap();
     assert!(matches!(
         session.receive(&names(0, &[b""])),
-        Err(Error::Protocol {
-            violation: straumr_sftp::Violation::BadPath(_),
+        Err(SessionError::Protocol {
+            violation: Violation::BadPath(_),
             ..
         })
     ));
@@ -432,7 +446,7 @@ fn only_version_three_will_do() {
         let mut session = Session::new();
         session.take_output();
         assert!(
-            matches!(session.receive(&fields().u32(other).message(2)), Err(Error::Protocol { violation: straumr_sftp::Violation::Version(n), .. }) if n.get() == other)
+            matches!(session.receive(&fields().u32(other).message(2)), Err(SessionError::Protocol { violation: Violation::Version(n), .. }) if n.get() == other)
         );
     }
     let mut session = Session::new();
@@ -477,7 +491,7 @@ fn outstanding_requests_are_bounded_but_cleanup_still_fits() {
     }
     assert!(matches!(
         session.request(calls::open_dir(&common::remote("p"))),
-        Err(Error::LimitExceeded(Limit::Outstanding(_)))
+        Err(SessionError::Limit(SessionLimit::Outstanding(_)))
     ));
     session.take_output();
     session.abandon_all().unwrap();
@@ -500,14 +514,14 @@ fn output_is_kept_until_it_is_consumed() {
     let whole = session.output().to_vec();
     assert!(
         session
-            .consume_output(straumr_sftp::model::OutputBytes::new(whole.len() + 1))
+            .consume_output(straumr_sftp::OutputBytes::new(whole.len() + 1))
             .is_err()
     );
     assert_eq!(session.output(), whole);
     for at in 0..whole.len() {
         assert_eq!(session.output(), &whole[at..]);
         session
-            .consume_output(straumr_sftp::model::OutputBytes::new(1))
+            .consume_output(straumr_sftp::OutputBytes::new(1))
             .unwrap();
     }
     assert!(session.output().is_empty());
@@ -515,7 +529,7 @@ fn output_is_kept_until_it_is_consumed() {
         .request(calls::stat(&RemotePath::new(b"/a").unwrap()))
         .unwrap();
     session
-        .consume_output(straumr_sftp::model::OutputBytes::new(3))
+        .consume_output(straumr_sftp::OutputBytes::new(3))
         .unwrap();
     assert_eq!(session.take_output()[..1], whole[3..4]);
 }
@@ -584,12 +598,12 @@ fn a_request_cannot_be_answered_before_it_is_sent() {
     let length = start().output().len() / 2;
     let mut session = start();
     session
-        .consume_output(straumr_sftp::model::OutputBytes::new(length - 1))
+        .consume_output(straumr_sftp::OutputBytes::new(length - 1))
         .unwrap();
     assert!(session.receive(&attrs(0, 1, 1)).is_err());
     let mut session = start();
     session
-        .consume_output(straumr_sftp::model::OutputBytes::new(length))
+        .consume_output(straumr_sftp::OutputBytes::new(length))
         .unwrap();
     session.receive(&attrs(0, 1, 1)).unwrap();
     assert!(session.receive(&attrs(1, 1, 1)).is_err());
@@ -599,13 +613,11 @@ fn a_request_cannot_be_answered_before_it_is_sent() {
 fn extension_requests_require_the_advertised_version() {
     let extension = Extension::LIMITS;
     for advertised in [&[][..], &[(extension.name, "2")][..]] {
-        let mut session = Session::new();
-        session.take_output();
-        session.receive(&version(advertised)).unwrap();
-        assert!(matches!(
-            session.request(calls::limits()),
-            Err(Error::Unsupported(Capability::Extension(required))) if required == extension
-        ));
+        let mut session = self::advertised(advertised);
+        assert_eq!(
+            session.request(calls::limits()).unwrap_err(),
+            SessionError::Unsupported(extension)
+        );
         assert!(session.output().is_empty());
         assert_eq!(session.outstanding().get(), 0);
     }
@@ -614,12 +626,8 @@ fn extension_requests_require_the_advertised_version() {
 #[test]
 fn duplicate_extensions_keep_wire_order_and_match_any_advertised_version() {
     let extension = Extension::LIMITS;
-    let mut session = Session::new();
-    assert!(!session.extensions().supports(extension));
-    session.take_output();
-    session
-        .receive(&version(&[(extension.name, "2"), (extension.name, "1")]))
-        .unwrap();
+    assert!(!Session::new().extensions().supports(extension));
+    let mut session = advertised(&[(extension.name, "2"), (extension.name, "1")]);
     assert_eq!(
         session.extensions().get(extension.name.as_bytes()),
         Some(b"2".as_slice())
@@ -631,19 +639,15 @@ fn duplicate_extensions_keep_wire_order_and_match_any_advertised_version() {
 
 #[test]
 fn abandoned_replies_are_checked_like_any_other() {
-    let short = fields().u32(0).u64(1).message(201);
     for request in [
         calls::stat_vfs(&RemotePath::new(b"p").unwrap()).erase(),
         calls::limits().erase(),
     ] {
         let extension = request.extension().unwrap();
         let version_data = std::str::from_utf8(extension.version).unwrap();
-        let mut session = Session::new();
-        session.take_output();
-        session
-            .receive(&version(&[(extension.name, version_data)]))
-            .unwrap();
-        session.request(request).unwrap();
+        let mut session = advertised(&[(extension.name, version_data)]);
+        let id = session.request(request).unwrap().request_id().1;
+        let short = fields().u32(id.get()).u64(1).message(201);
         session.take_output();
         session.abandon_all().unwrap();
         assert!(session.receive(&short).is_err());
@@ -704,8 +708,117 @@ fn cleanup_respects_slots_held_by_uncollected_handles() {
     }
     assert!(matches!(
         session.close_abandoned(&handle_to_close),
-        Err(Error::LimitExceeded(Limit::Cleanup(_)))
+        Err(SessionError::Limit(SessionLimit::Cleanup(_)))
     ));
     session.abandon_all().unwrap();
     assert_eq!(session.outstanding().get(), 2 * MAX_OUTSTANDING);
+}
+
+#[test]
+fn nothing_is_asked_before_the_limits_are_known() {
+    let limits = &[("limits@openssh.com", "1")];
+    let path = common::remote("p");
+    let mut session = Session::new();
+    let refused = |session: &mut Session| {
+        let result = session.request(calls::stat(&path));
+        matches!(result, Err(SessionError::NotReady))
+    };
+    assert!(refused(&mut session) && !session.has_version());
+    session.take_output();
+    session.receive(&version(limits)).unwrap();
+    assert!(session.has_version() && !session.is_ready());
+    assert_eq!(session.limit_negotiation(), None);
+    assert!(refused(&mut session));
+    // Giving up on all requests does not give up on this, which was nobody's.
+    session.abandon_all().unwrap();
+    session.take_output();
+    let body = fields().u32(0).u64(40).u64(0).u64(0).u64(0);
+    session.receive(&body.message(201)).unwrap();
+    let Some(straumr_sftp::LimitNegotiation::Reported(stated)) = session.limit_negotiation() else {
+        panic!("{session:?}");
+    };
+    assert_eq!(stated.packet.unwrap().get().get(), 40);
+    // They hold at once.
+    let long = RemotePath::new([b'p'; 32]).unwrap();
+    assert!(matches!(
+        session.request(calls::stat(&long)),
+        Err(SessionError::Limit(SessionLimit::Request(RequestTooLong {
+            limit: 40,
+            ..
+        })))
+    ));
+    let file = opened(&mut session, b"h");
+    assert_eq!(session.write_room(&file).unwrap().get(), 40 - 22);
+    assert!(matches!(
+        ready().write_room(&file),
+        Err(SessionError::ForeignHandle)
+    ));
+    // What they were outlasts the session.
+    assert!(session.receive(&[0; 4]).is_err());
+    assert!(session.limit_negotiation().is_some());
+}
+
+#[test]
+fn an_answer_to_the_query_of_the_limits_has_to_wait_for_it() {
+    let limits = &[("limits@openssh.com", "1")];
+    for (answer, early) in [
+        (no_limits(), true),
+        (status(0, 0), false),
+        (no_limits()[..36].to_vec(), false),
+    ] {
+        let mut session = Session::new();
+        session.take_output();
+        if early {
+            let both = [version(limits), answer].concat();
+            assert!(matches!(
+                session.receive(&both),
+                Err(SessionError::Protocol {
+                    violation: Violation::EarlyReply(Op::Limits),
+                    ..
+                })
+            ));
+        } else {
+            session.receive(&version(limits)).unwrap();
+            session.take_output();
+            let mut answer = answer;
+            let length = u32::try_from(answer.len() - 4).unwrap();
+            answer[..4].copy_from_slice(&length.to_be_bytes());
+            assert!(matches!(
+                session.receive(&answer),
+                Err(SessionError::Protocol {
+                    violation: Violation::UnfitReply(Op::Limits, _),
+                    ..
+                })
+            ));
+        }
+        assert!(!session.is_ready() && !session.is_usable());
+    }
+}
+
+/// One of them does not fit into a request that closes it, and the others are closed.
+#[test]
+fn every_abandoned_handle_is_tried() {
+    let mut session = Session::new();
+    session.take_output();
+    session
+        .receive(&version(&[("limits@openssh.com", "1")]))
+        .unwrap();
+    session.take_output();
+    let body = fields().u32(0).u64(40).u64(0).u64(0).u64(0);
+    session.receive(&body.message(201)).unwrap();
+    for _ in 0..3 {
+        session
+            .request(calls::open_dir(&common::remote("p")))
+            .unwrap();
+    }
+    session.take_output();
+    for (id, length) in [(1, 1), (2, 200), (3, 1)] {
+        session.receive(&handle(id, &vec![b'h'; length])).unwrap();
+    }
+    assert!(matches!(
+        session.abandon_all(),
+        Err(SessionError::Limit(SessionLimit::Request(_)))
+    ));
+    assert_eq!(session.outstanding().get(), 2);
+    assert!(session.is_usable());
 }

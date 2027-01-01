@@ -17,7 +17,7 @@ straumr_diagnostics::events! {Event {
         /// Wire request number.
         request: RequestId,
         /// Status returned by the server.
-        status: SftpStatusCode,
+        status: StatusCode,
         /// The caller had stopped waiting for the reply.
         abandoned: bool,
     } => Meta::new(Warn, Some(Subject::Session(session))),
@@ -57,7 +57,7 @@ straumr_diagnostics::events! {Event {
         /// Session that owns this operation.
         session: SessionId,
         /// Reason for the end.
-        reason: SftpEnd,
+        reason: SessionEnd,
     } => Meta::new(Debug, Some(Subject::Session(session))),
     /// The session asked the system to kill its process. A refusal is reported separately
     /// as [`ProcessStopFailed`](straumr_host::telemetry::Event::ProcessStopFailed). The process may still be running.
@@ -88,7 +88,7 @@ straumr_diagnostics::events! {Event {
         /// Session that owns this operation.
         session: SessionId,
         /// Operation that failed.
-        op: SftpPipeOp,
+        op: PipeOp,
         /// Operating system error category.
         kind: std::io::ErrorKind,
     } => Meta::new(

@@ -10,7 +10,7 @@ use ::tokio::task::{JoinError, spawn_blocking};
 
 // Bound jobs even when a runtime never gets around to polling its queue.
 // A permit travels with the job after its caller has gone away.
-static JOBS: Semaphore = Semaphore::const_new(64);
+static JOBS: Semaphore = Semaphore::const_new(crate::limits::LOCAL_JOBS);
 
 async fn submit<T: Send + 'static>(
     jobs: &'static Semaphore,
@@ -27,14 +27,14 @@ async fn submit<T: Send + 'static>(
 
 use super::{LocalPath, LocalResult, at};
 use super::{Place, open_source, open_target};
-use crate::LocalOp;
-use crate::transport::{Sink, retry};
+use super::{Sink, retry};
+use crate::local::LocalOp;
 
 /// The file and what is to be done with it. It goes to a blocking thread and
 /// comes back.
 struct Work {
     place: Place,
-    offset: crate::Offset,
+    offset: crate::model::Offset,
     file: Option<File>,
     /// To write. Without anything the file is only opened.
     data: Vec<u8>,
@@ -107,7 +107,7 @@ enum State {
 }
 
 impl TokioFile {
-    pub(crate) fn new(path: &LocalPath, offset: crate::Offset) -> Self {
+    pub(crate) fn new(path: &LocalPath, offset: crate::model::Offset) -> Self {
         let work = Work {
             place: Place::new(path),
             offset,
@@ -171,7 +171,7 @@ impl Sink for TokioFile {
 
 pub(crate) async fn open_upload(
     path: LocalPath,
-    offset: crate::Offset,
+    offset: crate::model::Offset,
 ) -> LocalResult<::tokio::fs::File> {
     let place = Place::new(&path);
     place.gate.pass().await;
@@ -192,31 +192,36 @@ pub(crate) async fn at_rest(path: &LocalPath) {
     Place::new(path).gate.pass().await;
 }
 
-#[test]
-fn cancelled_jobs_hold_their_permit_until_dispatch() {
-    use std::task::Waker;
-    static ONE: Semaphore = Semaphore::const_new(1);
-    let runtime = ::tokio::runtime::Builder::new_current_thread()
-        .max_blocking_threads(1)
-        .build()
-        .unwrap();
-    let (release, wait) = std::sync::mpsc::channel();
-    let occupied = runtime.spawn_blocking(move || wait.recv().unwrap());
-    runtime.block_on(async {
-        let mut cx = Context::from_waker(Waker::noop());
-        let mut first = Box::pin(submit(&ONE, || ()));
-        assert!(first.as_mut().poll(&mut cx).is_pending());
-        drop(first);
-        assert_eq!(ONE.available_permits(), 0);
-        for _ in 0..100 {
-            let mut next = std::pin::pin!(submit(&ONE, || -> () {
-                panic!("cancelled before admission")
-            }));
-            assert!(next.as_mut().poll(&mut cx).is_pending());
-        }
-        release.send(()).unwrap();
-        occupied.await.unwrap();
-        submit(&ONE, || ()).await.unwrap();
-        assert_eq!(ONE.available_permits(), 1);
-    });
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancelled_jobs_hold_their_permit_until_dispatch() {
+        use std::task::Waker;
+        static ONE: Semaphore = Semaphore::const_new(1);
+        let runtime = ::tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let (release, wait) = std::sync::mpsc::channel();
+        let occupied = runtime.spawn_blocking(move || wait.recv().unwrap());
+        runtime.block_on(async {
+            let mut cx = Context::from_waker(Waker::noop());
+            let mut first = Box::pin(submit(&ONE, || ()));
+            assert!(first.as_mut().poll(&mut cx).is_pending());
+            drop(first);
+            assert_eq!(ONE.available_permits(), 0);
+            for _ in 0..100 {
+                let mut next = std::pin::pin!(submit(&ONE, || -> () {
+                    panic!("cancelled before admission")
+                }));
+                assert!(next.as_mut().poll(&mut cx).is_pending());
+            }
+            release.send(()).unwrap();
+            occupied.await.unwrap();
+            submit(&ONE, || ()).await.unwrap();
+            assert_eq!(ONE.available_permits(), 1);
+        });
+    }
 }

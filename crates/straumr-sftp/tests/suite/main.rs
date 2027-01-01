@@ -1,16 +1,20 @@
 //! The tests of whole sessions. They are one binary, so that the compiler sees every use of
 //! what they share in `common` and reports what nobody uses any more. A file of its own beside
 //! this directory is for a test that needs a process to itself.
+//!
+//! What both drivers promise is tested on both: `hostile`, `upload_mode` and `delivery` against a
+//! server that the test plays, `process` against a child. `on_blocking` and `on_tokio` have what
+//! only one of them can do, `wire` the codec and the session without either, and `interop` and
+//! `openssh` the programs of OpenSSH.
 
 mod common;
 
-#[cfg(feature = "tokio")]
-mod changes;
-mod clock;
+mod delivery;
 mod hostile;
 #[cfg(unix)]
 mod interop;
-#[cfg(all(unix, feature = "tokio"))]
+mod on_blocking;
+#[cfg(feature = "tokio")]
 mod on_tokio;
 #[cfg(unix)]
 mod openssh;
