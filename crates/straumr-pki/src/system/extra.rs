@@ -77,6 +77,8 @@ pub struct ExtraRootError {
 pub enum ExtraRootFault {
     /// It is not a certificate that can be a trust anchor.
     Refused(StoreError),
+    /// The platform could not import the certificate.
+    Platform(super::PlatformError),
     /// Its subject and issuer differ, so it is not a root.
     NotSelfIssued,
     /// Too many entries, including duplicates.
@@ -109,6 +111,10 @@ impl core::fmt::Display for ExtraRootError {
             ExtraRootFault::Bytes => {
                 write!(f, "extra roots exceed the byte limit at index {index}")
             }
+            ExtraRootFault::Platform(_) => write!(
+                f,
+                "the system could not import the extra root at index {index}"
+            ),
             ExtraRootFault::Refused(_) => write!(f, "the extra root at index {index} is unusable"),
             ExtraRootFault::NotSelfIssued => {
                 write!(
@@ -127,6 +133,7 @@ where
     straumr_base::quotes_nobody!();
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match &self.fault {
+            ExtraRootFault::Platform(cause) => Some(cause),
             ExtraRootFault::Refused(cause) => Some(cause),
             ExtraRootFault::NotSelfIssued | ExtraRootFault::Bytes | ExtraRootFault::Count => None,
         }
@@ -155,6 +162,19 @@ impl From<StoreError> for ExtraRootFault {
 pub(super) fn collect_extras(
     roots: impl IntoIterator<Item = Vec<u8>>,
 ) -> Result<Extras, ExtraRootError> {
+    #[cfg(windows)]
+    let import = super::windows::binding::importer();
+    #[cfg(target_os = "macos")]
+    let import = super::macos::binding::import;
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let import = |_: &[u8]| Ok(());
+    collect_with(roots, import)
+}
+
+pub(super) fn collect_with(
+    roots: impl IntoIterator<Item = Vec<u8>>,
+    mut import: impl FnMut(&[u8]) -> Result<(), super::PlatformError>,
+) -> Result<Extras, ExtraRootError> {
     use crate::roots::limits::ROOT_BUNDLE_BYTES;
     use crate::system::limits::EXTRA_ROOTS;
     let mut left = ROOT_BUNDLE_BYTES;
@@ -172,6 +192,8 @@ pub(super) fn collect_extras(
         if !matches.iter().any(|&i| extras.roots[i].matches(&der)) {
             matches.push(extras.roots.len());
             let parsed = parse_extra(input).map_err(|error| ExtraRootError::input(index, error))?;
+            import(&der)
+                .map_err(|error| ExtraRootError::input(index, ExtraRootFault::Platform(error)))?;
             extras.roots.push(Extra::from_input(index, der, parsed));
         }
     }

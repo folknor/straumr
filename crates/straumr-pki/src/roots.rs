@@ -19,8 +19,8 @@ mod tests;
 pub use error::RootsError;
 #[cfg(any(feature = "native-roots", feature = "system-trust"))]
 pub use installed::{
-    InstalledRootsError, InstalledRootsReason, LoadStop, NativeRoots, RootLimit, RootLoadReport,
-    RootPlan, RootRequirement, RootSetting, RootSourceIndex, SkipReason, Skipped,
+    InstalledRootsError, InstalledRootsReason, LoadStop, NativeRoots, RootBase, RootLimit,
+    RootLoadReport, RootPlan, RootRequirement, RootSetting, RootSourceIndex, SkipReason, Skipped,
 };
 #[cfg(feature = "webpki-roots")]
 pub use mozilla::{SkippedRoot, WebpkiRoots};
@@ -46,11 +46,14 @@ impl RootCertStore {
     }
 
     /// Capture the sources of [Self::configured] now, without opening files.
-    /// Each call reads those locations anew, even after a previous failure.
+    /// Each call reads those locations anew, even after a previous read failure.
+    /// A failure to resolve relative paths is captured too and returned on every call.
     pub fn configured_loader() -> impl Fn() -> Result<Self, RootsError> + Send + Sync + 'static {
         #[cfg(feature = "native-roots")]
         let plan = RootPlan::from_env();
         move || {
+            #[cfg(feature = "native-roots")]
+            let plan = plan.as_ref().map_err(Clone::clone)?;
             #[cfg(feature = "webpki-roots")]
             #[allow(unused_mut)]
             let mut roots = Self::mozilla();

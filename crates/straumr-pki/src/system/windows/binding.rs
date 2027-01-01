@@ -70,10 +70,13 @@ fn failed(operation: PlatformCall) -> VerifierError {
 }
 
 /// The same, with the reason Windows left behind. Ask before the next call.
-fn last_error(operation: PlatformCall) -> VerifierError {
+fn last_error(operation: PlatformCall) -> PlatformError {
     // SAFETY: reads a thread-local value.
     let code = unsafe { error::GetLastError() };
-    PlatformError::failed(operation, Some(crate::PlatformCode::Windows(code)))
+    PlatformError::Call {
+        call: operation,
+        code: Some(crate::PlatformCode::Windows(code)),
+    }
 }
 
 pub(in crate::system) struct Verifier;
@@ -120,9 +123,7 @@ fn check<'a>(server: &Server<'_>, extras: &'a Extras) -> Result<PlatformPath<'a>
     }
     for extra in &extras.roots {
         // Lets the path reach this root. It does not make it trusted.
-        store
-            .add(&extra.der)?
-            .ok_or_else(|| failed(PlatformCall::CertAddEncodedCertificateToStoreExtraRoot))?;
+        store.add_extra(&extra.der)?;
     }
     let path = Path::build(&store, &leaf, &at)?;
     let report = path.report(path.policy(&mut name, Allowed::default())?)?;
@@ -162,17 +163,30 @@ fn size_u32<T>() -> u32 {
     u32::try_from(size_of::<T>()).expect("CryptoAPI structure size fits in a DWORD")
 }
 
-fn length(data: &[u8]) -> Result<u32, VerifierError> {
+fn length(data: &[u8]) -> Result<u32, PlatformError> {
     data.len()
         .try_into()
-        .map_err(|_| VerifierError::from(PlatformError::Input(crate::PlatformInput::Length)))
+        .map_err(|_| PlatformError::Input(crate::PlatformInput::Length))
 }
 
 /// A certificate store in memory.
 struct Store(NonNull<c_void>);
 
+/// One temporary memory store for construction. Never publish a mutable
+/// certificate context to a handshake or share one between handshakes.
+pub(in crate::system) fn importer() -> impl FnMut(&[u8]) -> Result<(), PlatformError> {
+    let mut store = None;
+    move |der| {
+        let store = match &store {
+            Some(store) => store,
+            None => store.insert(Store::new()?),
+        };
+        store.add_extra(der)
+    }
+}
+
 impl Store {
-    fn new() -> Result<Self, VerifierError> {
+    fn new() -> Result<Self, PlatformError> {
         // SAFETY: constant arguments that a memory store allows. The flag lets
         // certificates outlive the handle.
         let store = unsafe {
@@ -191,7 +205,22 @@ impl Store {
 
     /// `None` if the encoding is malformed.
     fn add(&self, der: &[u8]) -> Result<Option<Cert>, VerifierError> {
-        const CALL: PlatformCall = PlatformCall::CertAddEncodedCertificateToStore;
+        match self.insert(der, PlatformCall::CertAddEncodedCertificateToStore) {
+            Ok(cert) => Ok(Some(cert)),
+            Err(PlatformError::Call {
+                code: Some(crate::PlatformCode::Windows(code)),
+                ..
+            }) if decide::malformed(code) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn add_extra(&self, der: &[u8]) -> Result<(), PlatformError> {
+        self.insert(der, PlatformCall::CertAddEncodedCertificateToStoreExtraRoot)
+            .map(drop)
+    }
+
+    fn insert(&self, der: &[u8], call: PlatformCall) -> Result<Cert, PlatformError> {
         let len = length(der)?;
         let mut cert = ptr::null_mut();
         // SAFETY: the store is open, `der` is valid for `len` bytes and `cert`
@@ -207,21 +236,11 @@ impl Store {
             )
         };
         if ok == 0 {
-            // SAFETY: reads a thread-local value.
-            let code = unsafe { error::GetLastError() };
-            return if decide::malformed(code) {
-                Ok(None)
-            } else {
-                Err(PlatformError::failed(
-                    CALL,
-                    Some(crate::PlatformCode::Windows(code)),
-                ))
-            };
+            return Err(last_error(call));
         }
         NonNull::new(cert)
             .map(Cert)
-            .ok_or_else(|| failed(CALL))
-            .map(Some)
+            .ok_or(PlatformError::Call { call, code: None })
     }
 }
 
@@ -253,7 +272,7 @@ impl Cert {
             )
         };
         if ok == 0 {
-            Err(last_error(PlatformCall::CertSetCertificateContextProperty))
+            Err(last_error(PlatformCall::CertSetCertificateContextProperty).into())
         } else {
             Ok(())
         }
@@ -307,7 +326,7 @@ impl Path {
             )
         };
         if ok == 0 {
-            return Err(last_error(PlatformCall::CertGetCertificateChain));
+            return Err(last_error(PlatformCall::CertGetCertificateChain).into());
         }
         NonNull::new(path)
             .map(Self)

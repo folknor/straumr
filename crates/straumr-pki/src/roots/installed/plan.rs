@@ -1,5 +1,6 @@
 //! Where installed roots are looked for. Nothing here opens a file.
-use alloc::{borrow::Cow, vec::Vec};
+use super::InstalledRootsError;
+use alloc::vec::Vec;
 use std::{
     ffi::{OsStr, OsString},
     io::ErrorKind,
@@ -67,8 +68,8 @@ pub(super) enum Selection<T> {
 /// without opening a file. Loading the plan again reads the files again.
 #[derive(Clone)]
 pub struct RootPlan {
-    pub(super) files: Selection<PathBuf>,
-    pub(super) dirs: Selection<Vec<PathBuf>>,
+    files: Selection<PathBuf>,
+    dirs: Selection<Vec<PathBuf>>,
 }
 
 impl core::fmt::Debug for RootPlan {
@@ -130,41 +131,31 @@ impl RootPlan {
         self
     }
 
-    /// Freeze relative locations against a single absolute directory.
-    pub fn relative_to(mut self, base: &Path) -> std::io::Result<Self> {
+    /// Use an explicit absolute base instead of asking for the current directory.
+    pub fn relative_to(base: &Path) -> Result<RootBase<'_>, InstalledRootsError> {
         if !base.is_absolute() {
-            return Err(ErrorKind::InvalidInput.into());
+            return Err(InstalledRootsError::resolution(
+                ErrorKind::InvalidInput.into(),
+            ));
         }
-        let resolve = |path: &mut PathBuf| -> std::io::Result<()> {
-            if !path.is_absolute() {
-                *path = base.join(&*path);
-                if !path.is_absolute() {
-                    return Err(ErrorKind::InvalidInput.into());
-                }
-            }
-            Ok(())
-        };
-        if let Selection::Environment(path) | Selection::Supplied(path) = &mut self.files {
-            resolve(path)?;
-        }
-        if let Selection::Environment(dirs) | Selection::Supplied(dirs) = &mut self.dirs {
-            for dir in dirs {
-                resolve(dir)?;
-            }
-        }
-        Ok(self)
+        Ok(RootBase(Some(base)))
     }
 
-    /// The plan with absolute paths alone, by the current directory if one is relative.
-    pub(super) fn pinned(&self) -> std::io::Result<Cow<'_, Self>> {
-        let mut paths = self.files().iter().chain(self.directories());
-        if paths.all(|path| path.is_absolute()) {
-            return Ok(Cow::Borrowed(self));
-        }
-        let base = std::env::current_dir()?;
-        self.clone().relative_to(&base).map(Cow::Owned)
+    #[cfg(test)]
+    pub(super) fn fixture(files: Selection<PathBuf>, dirs: Selection<Vec<PathBuf>>) -> Self {
+        let plan = Self { files, dirs };
+        assert!(
+            plan.files()
+                .iter()
+                .chain(plan.directories())
+                .all(|p| p.is_absolute())
+        );
+        plan
     }
 }
+
+/// The absolute directory supplied to [RootPlan::relative_to].
+pub struct RootBase<'a>(Option<&'a Path>);
 
 /// The directories in a value of `SSL_CERT_DIR`. An empty entry, as before a
 /// variable that was not set, names none.
@@ -184,39 +175,87 @@ impl RootPlan {
     /// privileges (setuid) as well, where whoever starts it says with them whom
     /// it trusts. Such a program names its sources itself, with
     /// [`with_overrides`](Self::with_overrides).
-    pub fn from_env() -> Self {
-        Self::resolve(|name| std::env::var_os(name))
-    }
-
-    pub(super) fn resolve(lookup: impl Fn(&str) -> Option<OsString>) -> Self {
-        let var = |name| lookup(name).filter(|v| !v.is_empty());
-        let file = var(ENV_FILE).map(PathBuf::from);
-        let dirs = var(ENV_DIR).map(|dirs| listed_dirs(&dirs));
-        Self {
-            files: file.map_or_else(
-                || Selection::Usual(FILES.iter().map(PathBuf::from).collect()),
-                Selection::Environment,
-            ),
-            dirs: dirs.map_or_else(
-                || Selection::Usual(DIRS.iter().map(PathBuf::from).collect()),
-                Selection::Environment,
-            ),
-        }
+    /// Relative paths use the current directory at this call. Failure to
+    /// determine it fails capture. Absolute paths need no working directory.
+    pub fn from_env() -> Result<Self, InstalledRootsError> {
+        RootBase(None).from_env()
     }
 
     /// Choose explicit locations without consulting the environment.
     /// Each omitted override selects the platform defaults independently.
-    /// An empty slice of directories disables their loading.
-    pub fn with_overrides(file: Option<&Path>, dirs: Option<&[PathBuf]>) -> Self {
-        Self {
-            files: file.map_or_else(
-                || Selection::Usual(FILES.iter().map(PathBuf::from).collect()),
-                |file| Selection::Supplied(file.to_path_buf()),
-            ),
-            dirs: dirs.map_or_else(
-                || Selection::Usual(DIRS.iter().map(PathBuf::from).collect()),
-                |dirs| Selection::Supplied(dirs.to_vec()),
-            ),
+    /// An empty slice of directories disables their loading. Relative paths
+    /// use the current directory now, as in [Self::from_env].
+    pub fn with_overrides(
+        file: Option<&Path>,
+        dirs: Option<&[PathBuf]>,
+    ) -> Result<Self, InstalledRootsError> {
+        RootBase(None).with_overrides(file, dirs)
+    }
+}
+
+impl RootBase<'_> {
+    /// [RootPlan::from_env] with the specified base.
+    pub fn from_env(&self) -> Result<RootPlan, InstalledRootsError> {
+        self.resolve(|name| std::env::var_os(name))
+    }
+
+    pub(super) fn resolve(
+        &self,
+        lookup: impl Fn(&str) -> Option<OsString>,
+    ) -> Result<RootPlan, InstalledRootsError> {
+        let var = |name| lookup(name).filter(|v| !v.is_empty());
+        let file = var(ENV_FILE).map(PathBuf::from);
+        let dirs = var(ENV_DIR).map(|dirs| listed_dirs(&dirs));
+        self.capture(file, dirs, true)
+    }
+
+    /// [RootPlan::with_overrides] with the specified base.
+    pub fn with_overrides(
+        &self,
+        file: Option<&Path>,
+        dirs: Option<&[PathBuf]>,
+    ) -> Result<RootPlan, InstalledRootsError> {
+        self.capture(file.map(Path::to_path_buf), dirs.map(<[_]>::to_vec), false)
+    }
+
+    fn capture(
+        &self,
+        mut file: Option<PathBuf>,
+        mut dirs: Option<Vec<PathBuf>>,
+        environment: bool,
+    ) -> Result<RootPlan, InstalledRootsError> {
+        let mut base = self.0.map(Path::to_path_buf);
+        for path in file.iter_mut().chain(dirs.iter_mut().flatten()) {
+            if path.is_absolute() {
+                continue;
+            }
+            let directory = match &base {
+                Some(dir) => dir,
+                None => {
+                    base.insert(std::env::current_dir().map_err(InstalledRootsError::resolution)?)
+                }
+            };
+            *path = directory.join(&*path);
+            // A drive-relative Windows path can replace the base and stay relative.
+            if !path.is_absolute() {
+                return Err(InstalledRootsError::resolution(
+                    ErrorKind::InvalidInput.into(),
+                ));
+            }
+        }
+        Ok(RootPlan {
+            files: Selection::choose(file, environment, FILES),
+            dirs: Selection::choose(dirs, environment, DIRS),
+        })
+    }
+}
+
+impl<T> Selection<T> {
+    fn choose(value: Option<T>, environment: bool, usual: &[&str]) -> Self {
+        match value {
+            None => Self::Usual(usual.iter().map(PathBuf::from).collect()),
+            Some(value) if environment => Self::Environment(value),
+            Some(value) => Self::Supplied(value),
         }
     }
 }

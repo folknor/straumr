@@ -63,3 +63,10 @@ webpki-roots.workspace = true
 
 [lints]
 workspace = true
+
+# Mutating the environment requires a single-threaded process, including
+# the test runner itself.
+[[test]]
+name = "trust_capture"
+harness = false
+required-features = ["native-roots"]

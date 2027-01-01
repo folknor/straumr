@@ -37,7 +37,9 @@ fn a_text_of_roots_is_added_with_a_report() {
         let file = scratch.path().join("bundle");
         std::fs::write(&file, &text).unwrap();
         let mut native = super::RootCertStore::new();
-        let installed = super::RootPlan::with_overrides(Some(&file), Some(&[])).load(&mut native);
+        let installed = super::RootPlan::with_overrides(Some(&file), Some(&[]))
+            .unwrap()
+            .load(&mut native);
         let installed = installed.unwrap();
         assert_eq!((installed.report().usable(), installed.loaded()), (3, 2));
         assert!(
@@ -260,7 +262,7 @@ fn configured_includes_the_named_bundle() {
     let test = "roots::tests::configured_includes_the_named_bundle";
     straumr_test_support::with_bundle(test, file.as_ref(), || {
         let mut native = super::RootCertStore::new();
-        let plan = super::RootPlan::from_env(); // machine trust
+        let plan = super::RootPlan::from_env().unwrap(); // machine trust
         assert_eq!(plan.load(&mut native).unwrap().loaded(), 1);
         let mut union = super::RootCertStore::configured().unwrap(); // machine trust
         #[cfg(feature = "webpki-roots")]
@@ -310,7 +312,7 @@ fn configured_requires_the_named_bundle() {
 #[ignore = "reads the trusted roots of the host"]
 fn native_bundle() {
     let mut store = super::RootCertStore::new();
-    let plan = super::RootPlan::from_env(); // machine trust
+    let plan = super::RootPlan::from_env().unwrap(); // machine trust
     let loaded = plan.load(&mut store).unwrap().loaded();
     assert!(loaded > 0, "loaded {loaded} native certificates");
 }

@@ -545,7 +545,7 @@ fn errors_of_installed_roots_read_well() {
     let file = directory.join("roots.pem");
     std::fs::write(&file, "nothing").unwrap();
     for (path, reason) in [(&missing, "NotFound"), (&file, "NoCertificate")] {
-        let plan = RootPlan::with_overrides(Some(path), Some(&[]));
+        let plan = RootPlan::with_overrides(Some(path), Some(&[])).unwrap();
         let error = plan.load(&mut RootCertStore::new()).unwrap_err();
         let stopped = matches!(error.reason(), InstalledRootsReason::Stopped(_));
         assert_eq!(stopped, path == &missing);

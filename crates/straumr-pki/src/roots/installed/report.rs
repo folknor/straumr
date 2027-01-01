@@ -1,7 +1,7 @@
 //! What a load of installed roots did, and why it left out what it did.
 //!
 //! Both results of a load are here, with fields that nobody else can fill in: only
-//! `Recorder::finish` puts a reason and a report together.
+//! this module puts a reason and a report together.
 use super::error::{InstalledRootsReason, LoadStop};
 use crate::PemIndex;
 use crate::model::PkiRootLoad;
@@ -37,9 +37,9 @@ impl NativeRoots {
     }
 }
 
-/// A load of installed roots that failed. The store is as it was.
+/// A failed capture or load of installed roots. The store is as it was.
 ///
-/// Only a load makes one, so its reason and its report are of the same event. It says which
+/// A capture failure has an empty report. A load failure says which
 /// setting named a source that cannot be read, and in no case what a setting is or where
 /// anything lies. The paths that are known of are in the report.
 #[derive(Clone)]
@@ -51,6 +51,13 @@ struct Failed {
 }
 
 impl InstalledRootsError {
+    pub(super) fn before_load(stop: LoadStop) -> Self {
+        Self(Arc::new(Failed {
+            reason: InstalledRootsReason::Stopped(stop),
+            report: Recorder::new().report,
+        }))
+    }
+
     pub fn reason(&self) -> &InstalledRootsReason {
         &self.0.reason
     }

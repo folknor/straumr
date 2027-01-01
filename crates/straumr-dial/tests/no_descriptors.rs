@@ -39,11 +39,13 @@ fn roots() {
     let dir = file.parent().unwrap().to_path_buf();
     for (plan, setting) in [
         (
-            RootPlan::with_overrides(Some(&file), Some(&[])),
+            RootPlan::with_overrides(Some(&file), Some(&[])).unwrap(),
             RootSetting::File,
         ),
         (
-            RootPlan::with_overrides(None, Some(&[dir])).without_bundle(),
+            RootPlan::with_overrides(None, Some(&[dir]))
+                .unwrap()
+                .without_bundle(),
             RootSetting::Dirs,
         ),
     ] {
@@ -64,7 +66,7 @@ fn roots() {
             straumr_dial::ErrorKind::Local(straumr_dial::LocalKind::Tls)
         );
     }
-    let missing = RootPlan::with_overrides(Some(&file.join("missing")), Some(&[]));
+    let missing = RootPlan::with_overrides(Some(&file.join("missing")), Some(&[])).unwrap();
     let error = missing.load(&mut RootCertStore::new()).unwrap_err();
     assert_eq!(
         TlsSetupError::Roots(error.into()).fault(),

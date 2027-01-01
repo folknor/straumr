@@ -71,8 +71,7 @@ impl RootPlan {
         self.load_with(store, RootRequirement::Aggregate)
     }
 
-    /// Load this selection into a store as [`load`](Self::load) does. Resolve relative paths with
-    /// [Self::relative_to] first to keep them fixed across reloads.
+    /// Load this selection into a store as [`load`](Self::load) does.
     pub fn load_with(
         &self,
         store: &mut RootCertStore,
@@ -166,13 +165,25 @@ pub(super) fn run(
             matches!(error.reason(), InstalledRootsReason::Stopped(_)),
         ),
     };
+    notify(report, aborted);
+    result
+}
+
+fn notify(report: &super::RootLoadReport, aborted: bool) {
     if aborted || report.skipped_count() != 0 {
         straumr_diagnostics::report!(crate::telemetry::Event::PkiInstalledRootsSkipped {
             load: report.summary(),
             aborted
         });
     }
-    result
+}
+
+impl InstalledRootsError {
+    pub(super) fn resolution(error: std::io::Error) -> Self {
+        let failure = Self::before_load(resolve_error(error));
+        notify(failure.report(), true);
+        failure
+    }
 }
 
 /// Why a file or a directory gave nothing.
@@ -248,7 +259,6 @@ impl<F: FnMut(&Path) -> std::io::Result<std::fs::File>> Load<F> {
     fn sources(&mut self, plan: &RootPlan) -> Result<(), LoadStop> {
         self.left
             .take_entries(plan.files().len().saturating_add(plan.directories().len()))?;
-        let plan = plan.pinned().map_err(resolve_error)?;
         let named = plan.file_setting().map(|s| (s, RootSourceIndex(0)));
         for path in plan.files() {
             match read(path, ROOT_BUNDLE_BYTES, &mut self.left, &mut self.open) {

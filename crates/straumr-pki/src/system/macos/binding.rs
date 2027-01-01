@@ -93,13 +93,16 @@ fn succeeded(operation: PlatformCall, status: i32) -> Result<(), VerifierError> 
     }
 }
 
-fn data(bytes: &[u8]) -> Result<Retained<CFData>, VerifierError> {
+fn data(bytes: &[u8]) -> Result<Retained<CFData>, PlatformError> {
     // SAFETY: CF copies the bytes from the live slice, and the result is owned.
     unsafe {
         let len = bytes.len().cast_signed();
         Retained::adopt(CFDataCreate(ALLOCATOR, bytes.as_ptr(), len))
     }
-    .ok_or_else(|| failed(PlatformCall::CFDataCreate))
+    .ok_or(PlatformError::Call {
+        call: PlatformCall::CFDataCreate,
+        code: None,
+    })
 }
 
 fn string(text: &str) -> Result<Retained<CFString>, VerifierError> {
@@ -130,15 +133,24 @@ fn array<T>(items: &[Retained<T>]) -> Result<Retained<CFArray<T>>, VerifierError
 }
 
 /// `None` if Security.framework cannot read it.
-fn certificate(der: &[u8]) -> Result<Option<Retained<Cert>>, VerifierError> {
+fn certificate(der: &[u8]) -> Result<Option<Retained<Cert>>, PlatformError> {
     let data = data(der)?;
     // SAFETY: data is a live CFData, and the result is owned.
     Ok(unsafe { Retained::adopt(SecCertificateCreateWithData(ALLOCATOR, data.get())) })
 }
 
 /// A certificate the caller supplied, which was read when it was handed over.
-fn extra_certificate(der: &[u8]) -> Result<Retained<Cert>, VerifierError> {
-    certificate(der)?.ok_or_else(|| failed(PlatformCall::SecCertificateCreateWithDataExtraRoot))
+fn extra_certificate(der: &[u8]) -> Result<Retained<Cert>, PlatformError> {
+    certificate(der)?.ok_or(PlatformError::Call {
+        call: PlatformCall::SecCertificateCreateWithDataExtraRoot,
+        code: None,
+    })
+}
+
+/// The creation call returns null without an OSStatus. Drop the retained
+/// object on this thread and leave trust settings to each evaluation.
+pub(in crate::system) fn import(der: &[u8]) -> Result<(), PlatformError> {
+    extra_certificate(der).map(drop)
 }
 
 fn settings_status(cert: &Retained<Cert>, domain: u32) -> i32 {
@@ -367,7 +379,7 @@ impl PathVerifier for Verifier {
             certs.extend(server.import(
                 crate::ChainIndex(index),
                 crate::model::ResponseRoute::Separately,
-                certificate,
+                |der| certificate(der).map_err(Into::into),
             )?);
         }
         let certs = array(&certs)?;
@@ -377,7 +389,7 @@ impl PathVerifier for Verifier {
             &extras.roots,
             leaf,
             time.instant(),
-            extra_certificate,
+            |der| extra_certificate(der).map_err(Into::into),
             settings_status,
             server.judgement(),
         )?

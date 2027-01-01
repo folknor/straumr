@@ -7,7 +7,7 @@ fn installed_roots_that_cannot_be_read_are_told_with_their_number() {
     std::fs::write(&bundle, bad.repeat(2)).unwrap();
     let (count, told) = straumr_test_events::observed(|| {
         let mut roots = straumr_pki::RootCertStore::new();
-        let plan = straumr_pki::RootPlan::with_overrides(Some(&bundle), Some(&[]));
+        let plan = straumr_pki::RootPlan::with_overrides(Some(&bundle), Some(&[])).unwrap();
         plan.load(&mut roots).unwrap_err().report().skipped().len()
     });
     assert_eq!(count, 2);
@@ -36,11 +36,12 @@ fn installed_roots_report_duplicates_and_rollback() {
     std::fs::write(&bundle, "").unwrap();
     assert!(
         straumr_pki::RootPlan::with_overrides(Some(&bundle), Some(&[]))
+            .unwrap()
             .load(&mut store)
             .is_err()
     );
     std::fs::write(&bundle, &pem).unwrap();
-    let plan = straumr_pki::RootPlan::with_overrides(Some(&bundle), Some(&[]));
+    let plan = straumr_pki::RootPlan::with_overrides(Some(&bundle), Some(&[])).unwrap();
     let duplicate = plan.load(&mut store).unwrap();
     assert_eq!((duplicate.report().usable(), duplicate.loaded()), (1, 0));
     std::fs::write(
@@ -64,6 +65,7 @@ fn installed_roots_report_duplicates_and_rollback() {
         Some(&bundle),
         Some(&[scratch.path().join("missing")]),
     )
+    .unwrap()
     .load(&mut store)
     .unwrap_err();
     assert_eq!((failed.report().usable(), store.len()), (2, 1));

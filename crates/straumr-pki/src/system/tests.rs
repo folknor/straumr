@@ -355,7 +355,7 @@ fn wall() -> Time {
 #[cfg(not(any(windows, target_os = "macos")))]
 fn test_trust(roots: impl IntoIterator<Item = Vec<u8>>) -> SystemTrust {
     let file = straumr_test_base::pem::TEST_ROOT;
-    let plan = crate::RootPlan::with_overrides(Some(file.as_ref()), Some(&[]));
+    let plan = crate::RootPlan::with_overrides(Some(file.as_ref()), Some(&[])).unwrap();
     SystemTrust::built_in(super::collect_extras(roots).unwrap(), &plan).unwrap()
 }
 
@@ -997,7 +997,7 @@ fn skipped_total_survives_sampling() {
     let good = root("good", &key(), true, Ku::KEY_CERT_SIGN).to_pem();
     let bad = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
     std::fs::write(&file, good + &bad.repeat(65)).unwrap();
-    let plan = crate::RootPlan::with_overrides(Some(&file), Some(&[]));
+    let plan = crate::RootPlan::with_overrides(Some(&file), Some(&[])).unwrap();
     let trust = SystemTrust::built_in(super::Extras::default(), &plan).unwrap();
     assert!(!trust.blocks());
     assert!(matches!(
@@ -1016,7 +1016,7 @@ fn extra_roots_need_usable_installed_ones_beside_them() {
     let scratch = straumr_test_base::Scratch::new("system-extras");
     let file = scratch.path().join("roots.pem");
     let extra = root("extra", &key(), true, Ku::KEY_CERT_SIGN);
-    let plan = crate::RootPlan::with_overrides(Some(&file), Some(&[]));
+    let plan = crate::RootPlan::with_overrides(Some(&file), Some(&[])).unwrap();
     let load = || {
         let extras = super::collect_extras([extra.to_der().to_vec()]).unwrap();
         SystemTrust::built_in(extras, &plan)
@@ -1043,4 +1043,58 @@ fn a_digest_bucket_does_not_identify_a_root() {
     other.anchor.cert_sha256 = crate::CertSha256::of_der(&[1]);
     let extras = super::extra::Extras::new(vec![other]);
     assert!(extras.exact(&[1]).is_none());
+}
+
+#[test]
+fn native_extra_refusal_keeps_the_original_index_and_cause() {
+    use super::{ExtraRootFault, PlatformCall, PlatformError};
+    let first = root("first", &key(), true, Ku::KEY_CERT_SIGN)
+        .to_der()
+        .to_vec();
+    let second = root("second", &key(), true, Ku::KEY_CERT_SIGN)
+        .to_der()
+        .to_vec();
+    let refusal = PlatformError::Call {
+        call: PlatformCall::CertAddEncodedCertificateToStoreExtraRoot,
+        code: Some(crate::PlatformCode::Windows(code::ASN1)),
+    };
+    let mut calls = 0;
+    let result = super::extra::collect_with([first.clone(), first, second.clone()], |der| {
+        calls += 1;
+        if der == second { Err(refusal) } else { Ok(()) }
+    });
+    let error = result.err().unwrap();
+    assert_eq!(calls, 2);
+    assert_eq!(error.index(), crate::ExtraRootIndex(2));
+    assert_eq!(error.fault(), &ExtraRootFault::Platform(refusal));
+    assert_eq!(
+        core::error::Error::source(&error).unwrap().downcast_ref(),
+        Some(&refusal)
+    );
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+#[test]
+fn platform_import_failure_identifies_the_native_operation() {
+    use super::{PlatformCall, PlatformError};
+    #[cfg(windows)]
+    let failure = super::windows::binding::importer()(&[0x30, 0]).unwrap_err();
+    #[cfg(target_os = "macos")]
+    let failure = super::macos::binding::import(&[0x30, 0]).unwrap_err();
+    #[cfg(windows)]
+    assert!(matches!(
+        failure,
+        PlatformError::Call {
+            call: PlatformCall::CertAddEncodedCertificateToStoreExtraRoot,
+            code: Some(crate::PlatformCode::Windows(_)),
+        }
+    ));
+    #[cfg(target_os = "macos")]
+    assert_eq!(
+        failure,
+        PlatformError::Call {
+            call: PlatformCall::SecCertificateCreateWithDataExtraRoot,
+            code: None,
+        }
+    );
 }

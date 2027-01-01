@@ -72,7 +72,7 @@ last in `PemRoots::relaxed`.
 
 ### `native-roots`
 
-`RootPlan::from_env().load(&mut store)` adds roots from Unix bundle files
+`RootPlan::from_env()?.load(&mut store)?` adds roots from Unix bundle files
 and hash directories to a store:
 
 1. `SSL_CERT_FILE`, or else the first readable bundle file from the standard
@@ -82,11 +82,20 @@ and hash directories to a store:
    standard hashed directories, reading only `c_rehash`-named files
    (`5ad8a5d6.0`).
 
-`straumr_pki::RootPlan::from_env()` captures the locations, at startup for instance.
-Use `RootPlan::with_overrides(file, dirs)` to ignore the environment. Inspect
-`files()` and `directories()` before loading. Use `without_bundle()` for a
-directories-only installation or `without_directories()` for a bundle alone.
-Call `relative_to(base)` with an absolute directory to pin relative locations.
+`straumr_pki::RootPlan::from_env()?` captures the locations, at startup for instance.
+Use `RootPlan::with_overrides(file, dirs)?` to ignore the environment. Both
+constructors resolve relative paths against the current directory once, at capture.
+If every path is absolute, they never ask for the current directory. To choose
+the base yourself, use `RootPlan::relative_to(base)?.from_env()?` or
+`RootPlan::relative_to(base)?.with_overrides(file, dirs)?` with an absolute directory.
+Failure to resolve a path gives an `InstalledRootsError` with an empty report.
+
+Inspect the absolute paths with `files()` and `directories()`. Use `without_bundle()`
+for a directories-only installation or `without_directories()` for a bundle alone.
+`RootCertStore::configured_loader()` captures the same locations when created
+with `native-roots`. A capture error persists across calls. Create a new loader to
+try capture again. A read error can clear on the next call to the same loader.
+
 Each `plan.load(&mut store)` reads the files again and adds to the store.
 For a replacement, load a fresh store and switch with `with_roots` once that succeeded.
 
@@ -196,7 +205,13 @@ system trust. Every extra root must be self-issued (subject equals issuer); a
 non-issuing certificate only vouches for itself. `SystemTrust` does not accept a
 pin of a leaf whose issuer has another name. On every platform it refuses a root that
 `RootCertStore::add_der` refuses, and does so when it is constructed (see
-[below](#private-roots-pins-and-client-authentication)). Wherever an extra root provides the
+[below](#private-roots-pins-and-client-authentication)). Windows and macOS also
+import each distinct certificate during construction. If import fails,
+`SystemTrustError::Extra` identifies its first zero-based input index.
+`ExtraRootFault::Platform` carries the operation and any native error code.
+The OS still evaluates trust for each handshake.
+
+Wherever an extra root provides the
 trust in a server, its own name constraints, extended key usage, path length and policy limits
 are enforced, on every platform (see
 [Windows and macOS verifiers](#windows-and-macos-verifiers-systemtrust-and-platform_verifier)).

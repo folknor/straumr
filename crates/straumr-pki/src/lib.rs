@@ -100,8 +100,8 @@ pub use pki::{
 pub use refusal::{CertificateError, Classification};
 #[cfg(any(feature = "native-roots", feature = "system-trust"))]
 pub use roots::{
-    InstalledRootsError, InstalledRootsReason, LoadStop, NativeRoots, RootLimit, RootLoadReport,
-    RootPlan, RootRequirement, RootSetting, RootSourceIndex, SkipReason, Skipped,
+    InstalledRootsError, InstalledRootsReason, LoadStop, NativeRoots, RootBase, RootLimit,
+    RootLoadReport, RootPlan, RootRequirement, RootSetting, RootSourceIndex, SkipReason, Skipped,
 };
 pub use roots::{PemRoots, PemRootsError, RootsError};
 #[cfg(feature = "webpki-roots")]

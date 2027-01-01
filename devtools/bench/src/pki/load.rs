@@ -38,14 +38,17 @@ impl Source {
                 let skipped = store.add_webpki_roots().skipped.len();
                 return Ok((store, skipped));
             }
-            Self::Pem(file) => RootPlan::with_overrides(Some(file), Some(&[])).load(&mut store),
+            Self::Pem(file) => RootPlan::with_overrides(Some(file), Some(&[]))
+                .and_then(|plan| plan.load(&mut store)),
             Self::Again { file, held } => {
                 store = held.clone();
-                RootPlan::with_overrides(Some(file), Some(&[])).load(&mut store)
+                RootPlan::with_overrides(Some(file), Some(&[]))
+                    .and_then(|plan| plan.load(&mut store))
             }
             Self::Directory { first, directory } => {
                 let directories = std::slice::from_ref(directory);
-                RootPlan::with_overrides(Some(first), Some(directories)).load(&mut store)
+                RootPlan::with_overrides(Some(first), Some(directories))
+                    .and_then(|plan| plan.load(&mut store))
             }
         };
         let loaded = loaded.map_err(|e| format!("the roots were not read: {e}"))?;

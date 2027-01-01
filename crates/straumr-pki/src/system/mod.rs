@@ -95,7 +95,11 @@ impl SystemTrust {
     /// installed roots cannot be loaded or none of them is usable. A shortage
     /// of descriptors, buffers or memory stops even a partly successful load.
     pub fn new() -> Result<Self, InstalledRootsError> {
-        Self::from_extras(Extras::default())
+        Self::from_extras(
+            Extras::default(),
+            #[cfg(not(any(windows, target_os = "macos")))]
+            &crate::RootPlan::from_env()?,
+        )
     }
 
     /// Also trust these DER certificates, for a private CA or a self-signed
@@ -104,6 +108,10 @@ impl SystemTrust {
     /// certificates only vouches for itself. Anything else gives [SystemTrustError::Extra], as does
     /// what a [`crate::RootCertStore`] would not take, such as a root with a critical extension that
     /// is unknown here. That holds on every platform, also where the system knows more.
+    ///
+    /// On Windows and macOS the system must also be able to import each distinct
+    /// certificate now. A failure gives [ExtraRootFault::Platform] at the first
+    /// original index of that certificate. Trust settings are checked at verification.
     ///
     /// A server that is accepted because of an extra root has passed the built-in verifier
     /// too, by the same rules as below a root in a `RootCertStore`. The limits that the root
@@ -115,10 +123,21 @@ impl SystemTrust {
     pub fn with_extra_roots(
         roots: impl IntoIterator<Item = Vec<u8>>,
     ) -> Result<Self, SystemTrustError> {
-        Ok(Self::from_extras(collect_extras(roots)?)?)
+        // Capture before calling user iterator code. Keep input errors first.
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let plan = crate::RootPlan::from_env();
+        let extras = collect_extras(roots)?;
+        Ok(Self::from_extras(
+            extras,
+            #[cfg(not(any(windows, target_os = "macos")))]
+            &plan?,
+        )?)
     }
 
-    fn from_extras(extras: Extras) -> Result<Self, InstalledRootsError> {
+    fn from_extras(
+        extras: Extras,
+        #[cfg(not(any(windows, target_os = "macos")))] plan: &crate::RootPlan,
+    ) -> Result<Self, InstalledRootsError> {
         #[cfg(windows)]
         {
             let machine = Machine::new(windows::binding::Verifier, extras);
@@ -130,7 +149,7 @@ impl SystemTrust {
             Ok(Self(SystemVerifier::Platform(Arc::new(machine))))
         }
         #[cfg(not(any(windows, target_os = "macos")))]
-        Self::built_in(extras, &crate::RootPlan::from_env())
+        Self::built_in(extras, plan)
     }
 
     /// The built-in verifier over the roots of a plan.
@@ -292,7 +311,7 @@ impl SystemTrust {
         #[cfg(not(any(windows, target_os = "macos")))]
         return Self::built_in(
             Extras::default(),
-            &crate::RootPlan::with_overrides(Some(file), Some(&[])),
+            &crate::RootPlan::with_overrides(Some(file), Some(&[])).unwrap(),
         )
         .unwrap();
         #[cfg(any(windows, target_os = "macos"))]

@@ -58,8 +58,11 @@ fn aborted_load_reports_all_skips_once() {
     let scratch = straumr_test_base::Scratch::new("aborted-roots");
     let missing = scratch.path().join("missing");
     let mut store = RootCertStore::new();
-    let (result, events) =
-        observed(|| RootPlan::with_overrides(Some(&missing), Some(&[])).load(&mut store));
+    let (result, events) = observed(|| {
+        RootPlan::with_overrides(Some(&missing), Some(&[]))
+            .unwrap()
+            .load(&mut store)
+    });
     let error = result.unwrap_err();
     assert!(matches!(stop(&error), LoadStop::Unreadable { .. }));
     assert_eq!(error.report().skipped().len(), 1);
@@ -77,8 +80,11 @@ fn aborted_load_reports_all_skips_once() {
     let bundle = scratch.path().join("bundle.pem");
     let bad = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
     std::fs::write(&bundle, pem() + bad).unwrap();
-    let (result, events) =
-        observed(|| RootPlan::with_overrides(Some(&bundle), Some(&[missing])).load(&mut store));
+    let (result, events) = observed(|| {
+        RootPlan::with_overrides(Some(&bundle), Some(&[missing]))
+            .unwrap()
+            .load(&mut store)
+    });
     let error = result.unwrap_err();
     assert!(matches!(stop(&error), LoadStop::Unreadable { .. }));
     assert!(store.is_empty());
@@ -108,7 +114,7 @@ fn an_event_tells_of_skips_and_of_stops() {
     let scratch = straumr_test_base::Scratch::new("told-roots");
     let bundle = scratch.path().join("bundle.pem");
     std::fs::write(&bundle, pem()).unwrap();
-    let named = RootPlan::with_overrides(Some(&bundle), Some(&[]));
+    let named = RootPlan::with_overrides(Some(&bundle), Some(&[])).unwrap();
     let none = Budget {
         certificates: 0,
         ..Budget::default()
@@ -126,10 +132,7 @@ fn an_event_tells_of_skips_and_of_stops() {
 
     let empty = scratch.path().join("empty");
     std::fs::create_dir(&empty).unwrap();
-    let usual = |dirs| RootPlan {
-        files: Selection::Disabled,
-        dirs: Selection::Usual(dirs),
-    };
+    let usual = |dirs| RootPlan::fixture(Selection::Disabled, Selection::Usual(dirs));
     for (plan, found) in [
         (usual(alloc::vec![empty.clone()]), true),
         (usual(alloc::vec![empty.join("missing")]), false),
@@ -152,7 +155,7 @@ fn explicitly_named_directory_needs_hash_names() {
     let bundle = dir.join("corp-ca.pem");
     std::fs::write(&bundle, pem()).unwrap();
     let mut store = RootCertStore::new();
-    let plan = RootPlan::with_overrides(Some(&bundle), Some(&[dir.to_path_buf()]));
+    let plan = RootPlan::with_overrides(Some(&bundle), Some(&[dir.to_path_buf()])).unwrap();
     let roots = plan.load(&mut store).unwrap();
     let report = roots.report();
     assert_eq!(roots.loaded(), 1);
@@ -197,10 +200,10 @@ fn skips_and_reports() {
     std::fs::write(hashed_dir.join("00000000.0"), &good).unwrap();
     std::fs::write(hashed_dir.join("00000001.0"), "garbage").unwrap();
     std::fs::write(hashed_dir.join("ca-certificates.crt"), "garbage").unwrap();
-    let sources = RootPlan {
-        files: Selection::Usual(alloc::vec![dir.join("missing.pem"), bundle.clone()]),
-        dirs: Selection::Usual(alloc::vec![hashed_dir.clone(), dir.join("nowhere")]),
-    };
+    let sources = RootPlan::fixture(
+        Selection::Usual(alloc::vec![dir.join("missing.pem"), bundle.clone()]),
+        Selection::Usual(alloc::vec![hashed_dir.clone(), dir.join("nowhere")]),
+    );
     let mut store = RootCertStore::new();
     let roots = sources.load(&mut store).unwrap();
     let report = roots.report();
@@ -235,6 +238,7 @@ fn an_installed_root_has_the_constraint_of_mozilla() {
     std::fs::write(&bundle, pem).unwrap();
     let mut store = RootCertStore::new();
     RootPlan::with_overrides(Some(&bundle), Some(&[]))
+        .unwrap()
         .load(&mut store)
         .unwrap();
     let bundled = RootCertStore::mozilla();
@@ -262,7 +266,7 @@ fn a_dangling_hash_link_reports_the_read_error() {
     let bundle = dir.join("bundle.pem");
     std::fs::write(&bundle, pem()).unwrap();
     let mut store = RootCertStore::new();
-    let plan = RootPlan::with_overrides(Some(&bundle), Some(&[dir.to_path_buf()]));
+    let plan = RootPlan::with_overrides(Some(&bundle), Some(&[dir.to_path_buf()])).unwrap();
     let roots = plan.load(&mut store).unwrap();
     let report = roots.report();
     assert_eq!(roots.loaded(), 1);
@@ -282,7 +286,7 @@ fn an_installed_root_already_in_the_store_is_usable_once() {
     let mut store = RootCertStore::new();
     store.add_pem(&root).unwrap();
     std::fs::write(&bundle, &root).unwrap();
-    let plan = RootPlan::with_overrides(Some(&bundle), Some(&[]));
+    let plan = RootPlan::with_overrides(Some(&bundle), Some(&[])).unwrap();
     let roots = plan.load(&mut store).unwrap();
     assert!(roots.report().skipped().is_empty());
     assert_eq!((roots.loaded(), roots.report().usable()), (0, 1));
@@ -431,23 +435,32 @@ fn text_can_begin_with_the_digit_0_and_der_is_never_text() {
 
 #[test]
 fn environment_overrides_each_source_independently() {
+    let scratch = straumr_test_base::Scratch::new("environment");
+    let base = RootPlan::relative_to(scratch.path()).unwrap();
     let resolve = |file: &str, dirs: &str| {
-        RootPlan::resolve(|name| match name {
+        base.resolve(|name| match name {
             ENV_FILE => Some(file.into()),
             ENV_DIR => Some(dirs.into()),
             _ => panic!("unexpected variable {name}"),
         })
+        .unwrap()
     };
-    let defaults = RootPlan::resolve(|_| None);
+    let defaults = base.resolve(|_| None).unwrap();
     let empty = resolve("", "");
-    assert_eq!(empty.files, defaults.files);
-    assert_eq!(empty.dirs, defaults.dirs);
+    assert_eq!(empty.file_setting(), None);
+    assert_eq!(empty.directory_setting(), None);
+    assert_eq!(empty.files(), defaults.files());
+    assert_eq!(empty.directories(), defaults.directories());
     let file = resolve("bundle", "");
-    assert_eq!(file.files(), [PathBuf::from("bundle")]);
-    assert_eq!(file.dirs, defaults.dirs);
+    assert_eq!(file.file_setting(), Some(RootSetting::EnvFile));
+    assert_eq!(file.directory_setting(), None);
+    assert_eq!(file.files(), [scratch.path().join("bundle")]);
+    assert_eq!(file.directories(), defaults.directories());
     let dirs = resolve("", "certs");
-    assert_eq!(dirs.files, defaults.files);
-    assert_eq!(dirs.directories(), [PathBuf::from("certs")]);
+    assert_eq!(dirs.file_setting(), None);
+    assert_eq!(dirs.directory_setting(), Some(RootSetting::EnvDirs));
+    assert_eq!(dirs.files(), defaults.files());
+    assert_eq!(dirs.directories(), [scratch.path().join("certs")]);
     let separators = std::env::join_paths(["", ""]).unwrap();
     let none = resolve("", separators.to_str().unwrap());
     assert!(
@@ -471,7 +484,7 @@ fn root_file_limits() {
             Err(SkipReason::TooLarge {limit: cap, observed}) if cap == limit && observed == limit + 1
         ));
     }
-    let sources = RootPlan::with_overrides(Some(&path), Some(&[]));
+    let sources = RootPlan::with_overrides(Some(&path), Some(&[])).unwrap();
     let error = sources.load(&mut RootCertStore::new()).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::InvalidData);
 }
@@ -508,10 +521,10 @@ fn named_directory_missing_rolls_back_bundle() {
     let bundle = dir.path().join("bundle.pem");
     std::fs::write(&bundle, pem()).unwrap();
     let missing = dir.path().join("missing");
-    let sources = RootPlan {
-        files: Selection::Usual(alloc::vec![bundle]),
-        dirs: Selection::Supplied(alloc::vec![dir.path().to_path_buf(), missing.clone()]),
-    };
+    let sources = RootPlan::fixture(
+        Selection::Usual(alloc::vec![bundle]),
+        Selection::Supplied(alloc::vec![dir.path().to_path_buf(), missing.clone()]),
+    );
     let mut store = RootCertStore::new();
     let failure = sources.load(&mut store).unwrap_err();
     // The stop is the reason, though entries were skipped before and one root was usable.
@@ -545,19 +558,21 @@ fn native_roots_are_left_out_only_with_nowhere_to_look() {
     std::fs::write(&empty, "").unwrap();
     std::fs::write(&bundle, pem()).unwrap();
     let missing = dir.join("missing");
-    let sources = |files: &[&PathBuf], dirs: &[&PathBuf], named: bool| RootPlan {
-        files: if named {
-            files
-                .first()
-                .map_or(Selection::Disabled, |p| Selection::Supplied((*p).clone()))
-        } else {
-            Selection::Usual(files.iter().copied().cloned().collect())
-        },
-        dirs: if named {
-            Selection::Supplied(dirs.iter().copied().cloned().collect())
-        } else {
-            Selection::Usual(dirs.iter().copied().cloned().collect())
-        },
+    let sources = |files: &[&PathBuf], dirs: &[&PathBuf], named: bool| {
+        RootPlan::fixture(
+            if named {
+                files
+                    .first()
+                    .map_or(Selection::Disabled, |p| Selection::Supplied((*p).clone()))
+            } else {
+                Selection::Usual(files.iter().copied().cloned().collect())
+            },
+            if named {
+                Selection::Supplied(dirs.iter().copied().cloned().collect())
+            } else {
+                Selection::Usual(dirs.iter().copied().cloned().collect())
+            },
+        )
     };
     let nowhere = sources(&[], &[], false);
     for (sources, expected) in [
@@ -592,14 +607,14 @@ fn native_roots_are_left_out_only_with_nowhere_to_look() {
 /// which only Unix has any.
 #[test]
 fn known_locations_are_those_of_unix() {
-    let named = [PathBuf::from("named")];
-    let sources = RootPlan::with_overrides(None, None);
+    let named = [std::env::current_dir().unwrap().join("named")];
+    let sources = RootPlan::with_overrides(None, None).unwrap();
     assert_eq!(sources.files().is_empty(), !HAS_KNOWN_LOCATIONS);
     assert_eq!(sources.directories().is_empty(), !HAS_KNOWN_LOCATIONS);
-    let sources = RootPlan::with_overrides(Some(&named[0]), None);
+    let sources = RootPlan::with_overrides(Some(&named[0]), None).unwrap();
     assert_eq!(sources.files(), named);
     assert_eq!(sources.directories().is_empty(), !HAS_KNOWN_LOCATIONS);
-    let sources = RootPlan::with_overrides(None, Some(&named));
+    let sources = RootPlan::with_overrides(None, Some(&named)).unwrap();
     assert_eq!(sources.files().is_empty(), !HAS_KNOWN_LOCATIONS);
     assert_eq!(sources.directories(), named);
 }
@@ -621,7 +636,9 @@ fn a_named_file_is_all_that_is_trusted_on_every_system() {
     let file = scratch.path().join("roots.pem");
     std::fs::write(&file, known.to_pem()).unwrap();
     let mut roots = RootCertStore::new();
-    let loaded = RootPlan::with_overrides(Some(&file), Some(&[])).load(&mut roots);
+    let loaded = RootPlan::with_overrides(Some(&file), Some(&[]))
+        .unwrap()
+        .load(&mut roots);
     assert_eq!((loaded.unwrap().loaded(), roots.len()), (1, 1));
     let policy = crate::CertificatePolicy::new(roots);
     let now = Time::fixture();
@@ -634,7 +651,7 @@ fn a_named_file_is_all_that_is_trusted_on_every_system() {
 
     let absent = scratch.path().join("absent.pem");
     let mut roots = RootCertStore::new();
-    let plan = RootPlan::with_overrides(Some(&absent), Some(&[]));
+    let plan = RootPlan::with_overrides(Some(&absent), Some(&[])).unwrap();
     let error = plan.load(&mut roots).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::NotFound);
     assert!(roots.is_empty());
@@ -644,10 +661,10 @@ fn a_named_file_is_all_that_is_trusted_on_every_system() {
 #[test]
 fn named_file_missing() {
     let dir = straumr_test_base::Scratch::new("named");
-    let sources = RootPlan {
-        files: Selection::Supplied(dir.path().join("absent.pem")),
-        dirs: Selection::Usual(alloc::vec![dir.path().to_path_buf()]),
-    };
+    let sources = RootPlan::fixture(
+        Selection::Supplied(dir.path().join("absent.pem")),
+        Selection::Usual(alloc::vec![dir.path().to_path_buf()]),
+    );
     std::fs::write(dir.path().join("00000000.0"), pem()).unwrap();
     let mut store = RootCertStore::new();
     let e = sources.load(&mut store).unwrap_err();
@@ -665,14 +682,14 @@ fn an_unusable_named_file_says_why() {
     // A directory is no regular file. Unlike a file without permission it
     // also fails for root.
     for (env, expected) in [(true, RootSetting::EnvFile), (false, RootSetting::File)] {
-        let sources = RootPlan {
-            files: if env {
+        let sources = RootPlan::fixture(
+            if env {
                 Selection::Environment(dir.path().to_path_buf())
             } else {
                 Selection::Supplied(dir.path().to_path_buf())
             },
-            dirs: Selection::Disabled,
-        };
+            Selection::Disabled,
+        );
         let error = sources.load(&mut RootCertStore::new()).unwrap_err();
         assert!(matches!(
             error.report().skipped()[0].reason,
@@ -696,10 +713,10 @@ fn an_unusable_named_file_says_why() {
 fn a_parse_error_does_not_hide_the_first_read_error() {
     let dir = straumr_test_base::Scratch::new("mixed-errors");
     let bundle = dir.path().join("bundle.pem");
-    let sources = RootPlan {
-        dirs: Selection::Usual(alloc::vec![bundle.clone()]),
-        ..RootPlan::with_overrides(Some(&bundle), None)
-    };
+    let sources = RootPlan::fixture(
+        Selection::Supplied(bundle.clone()),
+        Selection::Usual(alloc::vec![bundle.clone()]),
+    );
     let sample = crate::roots::limits::ROOT_LOAD_DETAILS;
     let block = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
     // Also if the sample has no room for it.
@@ -752,13 +769,13 @@ fn the_first_of_two_read_errors_is_the_reason() {
 #[test]
 fn an_unreadable_usual_place_is_not_called_missing() {
     let dir = straumr_test_base::Scratch::new("unreadable-usual");
-    let sources = RootPlan {
-        files: Selection::Usual(alloc::vec![
+    let sources = RootPlan::fixture(
+        Selection::Usual(alloc::vec![
             dir.path().join("missing"),
             dir.path().to_path_buf()
         ]),
-        ..RootPlan::with_overrides(None, Some(&[]))
-    };
+        Selection::Supplied(Vec::new()),
+    );
     let error = sources.load(&mut RootCertStore::new()).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::InvalidData);
     assert!(matches!(
@@ -776,7 +793,7 @@ fn nothing_from_a_file_is_quoted() {
     let label = alloc::format!("{MARKER} CERTIFICATE");
     let body = alloc::format!("-----BEGIN {label}-----\nAA==\n-----END {label}-----\n");
     std::fs::write(&file, body).unwrap();
-    let sources = RootPlan::with_overrides(Some(&file), Some(&[]));
+    let sources = RootPlan::with_overrides(Some(&file), Some(&[])).unwrap();
     let error = sources.load(&mut RootCertStore::new()).unwrap_err();
     let skipped = &error.report().skipped()[0];
     let other = PemError::OtherLabel { found: None };
@@ -800,14 +817,14 @@ fn nothing_from_a_file_is_quoted() {
 fn an_empty_directory_holds_no_usable_root() {
     let dir = straumr_test_base::Scratch::new("empty-directory");
     for explicit_dirs in [false, true] {
-        let sources = RootPlan {
-            files: Selection::Disabled,
-            dirs: if explicit_dirs {
+        let sources = RootPlan::fixture(
+            Selection::Disabled,
+            if explicit_dirs {
                 Selection::Supplied(alloc::vec![dir.path().to_path_buf()])
             } else {
                 Selection::Usual(alloc::vec![dir.path().to_path_buf()])
             },
-        };
+        );
         let error = sources.load(&mut RootCertStore::new()).unwrap_err();
         let InstalledRootsReason::Unusable(reason) = error.reason() else {
             panic!("{error:?}");
@@ -841,10 +858,11 @@ fn installed_roots_plan_pins_relative_paths_and_can_disable_bundles() {
     let directory = scratch.path().join("certs");
     std::fs::create_dir(&directory).unwrap();
     std::fs::write(directory.join("aaaaaaaa.0"), pem()).unwrap();
-    let plan = RootPlan::with_overrides(None, Some(&[PathBuf::from("certs")]))
-        .without_bundle()
-        .relative_to(scratch.path())
-        .unwrap();
+    let plan = RootPlan::relative_to(scratch.path())
+        .unwrap()
+        .with_overrides(None, Some(&[PathBuf::from("certs")]))
+        .unwrap()
+        .without_bundle();
     assert!(plan.files().is_empty());
     assert_eq!(plan.directories(), [directory]);
     let roots = plan.load(&mut RootCertStore::new()).unwrap();
@@ -854,7 +872,7 @@ fn installed_roots_plan_pins_relative_paths_and_can_disable_bundles() {
 #[cfg(unix)]
 #[test]
 fn installed_roots_search_order() {
-    let plan = RootPlan::with_overrides(None, None);
+    let plan = RootPlan::with_overrides(None, None).unwrap();
     let paths = |items: &[&str]| items.iter().map(PathBuf::from).collect::<Vec<_>>();
     assert_eq!(
         plan.files(),
@@ -890,7 +908,7 @@ fn aggregate_limits_roll_back_after_a_good_bundle() {
     let text = pem();
     std::fs::write(&bundle, &text).unwrap();
     std::fs::write(dir.join("12345678.0"), &text).unwrap();
-    let plan = RootPlan::with_overrides(Some(&bundle), Some(&[dir.to_path_buf()]));
+    let plan = RootPlan::with_overrides(Some(&bundle), Some(&[dir.to_path_buf()])).unwrap();
     // Two selected locations and both directory entries, including the non-hash.
     let exact = Budget {
         bytes: 2 * text.len() as u64,
@@ -959,7 +977,7 @@ fn named_sources_can_be_required_and_failure_samples_are_bounded() {
     std::fs::write(&bad, block.repeat(count)).unwrap();
     std::fs::write(&good, pem()).unwrap();
     let mut store = RootCertStore::new();
-    let plan = RootPlan::with_overrides(Some(&bad), Some(&[dir.to_path_buf()]));
+    let plan = RootPlan::with_overrides(Some(&bad), Some(&[dir.to_path_buf()])).unwrap();
     let out = plan.load_with(&mut store, RootRequirement::EachNamed);
     assert!(matches!(stop(&out.unwrap_err()), LoadStop::Required { .. }));
     assert!(store.is_empty());
@@ -979,7 +997,7 @@ fn named_sources_can_be_required_and_failure_samples_are_bounded() {
             aborted: false
         }]
     );
-    let clean = RootPlan::with_overrides(Some(&good), Some(&[]));
+    let clean = RootPlan::with_overrides(Some(&good), Some(&[])).unwrap();
     let (_, events) = observed(|| clean.load(&mut RootCertStore::new()).unwrap());
     assert!(events.is_empty(), "{events:?}");
     assert_eq!(report.skipped_count(), count);
@@ -993,7 +1011,7 @@ fn named_sources_can_be_required_and_failure_samples_are_bounded() {
     // What one named source gave does not count for the next.
     let empty = dir.join("empty");
     std::fs::create_dir(&empty).unwrap();
-    let plan = RootPlan::with_overrides(Some(&good), Some(&[empty]));
+    let plan = RootPlan::with_overrides(Some(&good), Some(&[empty])).unwrap();
     let store = &mut RootCertStore::new();
     let error = plan
         .load_with(store, RootRequirement::EachNamed)
@@ -1008,10 +1026,10 @@ fn named_sources_can_be_required_and_failure_samples_are_bounded() {
     assert!(store.is_empty());
     assert_eq!(error.report().usable(), 1);
 
-    let usual = RootPlan {
-        files: Selection::Usual(alloc::vec![bad, good]),
-        dirs: Selection::Disabled,
-    };
+    let usual = RootPlan::fixture(
+        Selection::Usual(alloc::vec![bad, good]),
+        Selection::Disabled,
+    );
     let error = usual.load(&mut RootCertStore::new()).unwrap_err();
     assert_eq!(error.report().sources().len(), 1);
 }
@@ -1022,10 +1040,10 @@ fn a_shortage_ends_the_bundle_search_even_after_the_sample_is_full() {
     let bundle = scratch.path().join("bundle.pem");
     std::fs::write(&bundle, pem()).unwrap();
     let sample = crate::roots::limits::ROOT_LOAD_DETAILS;
-    let plan = RootPlan {
-        files: Selection::Usual(alloc::vec![bundle; sample + 2]),
-        dirs: Selection::Disabled,
-    };
+    let plan = RootPlan::fixture(
+        Selection::Usual(alloc::vec![bundle; sample + 2]),
+        Selection::Disabled,
+    );
     let mut calls = 0;
     let error = run(
         &mut RootCertStore::new(),
@@ -1083,10 +1101,7 @@ fn a_shortage_in_a_hash_directory_rolls_back_the_bundle() {
             Some((RootSetting::EnvDirs, RootSourceIndex(1))),
         ),
     ] {
-        let plan = RootPlan {
-            files: Selection::Supplied(bundle.clone()),
-            dirs: selection,
-        };
+        let plan = RootPlan::fixture(Selection::Supplied(bundle.clone()), selection);
         let mut store = RootCertStore::new();
         store.add_pem(&pem()).unwrap();
         let (result, events) = observed(|| {
