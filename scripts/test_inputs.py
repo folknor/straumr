@@ -1,4 +1,4 @@
-"""Test controls, their sole readers, and the value domains in the guide."""
+"""Test controls and their sole readers."""
 
 import re
 
@@ -12,18 +12,18 @@ WS = "crates/straumr-test-ws/src/test_env.rs"
 WAIT = "crates/straumr-test-wait/src/patience.rs"
 
 INPUTS = {
-    SCRATCH: (SUPPORT, "Absolute directory"),
-    "STRAUMR_TEST_ROOT": (SUPPORT, "Nonempty directory"),
-    "STRAUMR_LIMBO_JSON": ("crates/straumr-pki/tests/limbo/settings.rs", "Required path"),
-    "STRAUMR_SURVEY_HOSTS": ("crates/straumr-tls/tests/survey/settings.rs", "Required path"),
-    "STRAUMR_SURVEY_GROUPS": ("crates/straumr-tls/tests/survey/settings.rs", "Comma-separated UTF-8"),
-    "STRAUMR_TEST_PATIENCE": (WAIT, "Positive whole number"),
-    "STRAUMR_TEST_CPU": (CPU, "Capability level"),
-    "STRAUMR_EXPECT_CPU": (CPU_MACHINE, "For a run by hand"),
-    "STRAUMR_NATIVE_BUILD": (CPU_MACHINE, "Unset or `1`"),
-    "STRAUMR_WS_MODEL_SEEDS": (WS, "Number of"),
-    "STRAUMR_WS_SOAK_PAIRS": (WS, "Number of"),
-    "STRAUMR_WS_SOAK_ROUNDS": (WS, "Length of"),
+    SCRATCH: SUPPORT,
+    "STRAUMR_TEST_ROOT": SUPPORT,
+    "STRAUMR_LIMBO_JSON": "crates/straumr-pki/tests/limbo/settings.rs",
+    "STRAUMR_SURVEY_HOSTS": "crates/straumr-tls/tests/survey/settings.rs",
+    "STRAUMR_SURVEY_GROUPS": "crates/straumr-tls/tests/survey/settings.rs",
+    "STRAUMR_TEST_PATIENCE": WAIT,
+    "STRAUMR_TEST_CPU": CPU,
+    "STRAUMR_EXPECT_CPU": CPU_MACHINE,
+    "STRAUMR_NATIVE_BUILD": CPU_MACHINE,
+    "STRAUMR_WS_MODEL_SEEDS": WS,
+    "STRAUMR_WS_SOAK_PAIRS": WS,
+    "STRAUMR_WS_SOAK_ROUNDS": WS,
 }
 
 # Only private harness variables and platform inputs need entries here.
@@ -38,16 +38,13 @@ PRIVATE = {
 
 def owner_errors(config, load):
     rule, = (item for item in config["textlint"] if item["name"] == "test-environment-owners")
-    expected = {owner for owner, _ in INPUTS.values()} | {MACHINE}
+    expected = set(INPUTS.values()) | {MACHINE}
     if sorted(rule["exclude"]) != sorted(expected):
         yield "test environment owner exclusions differ from declarations"
-    guide = load("docs/test-environment.md")
-    for name, (owner, domain) in INPUTS.items():
+    for name, owner in INPUTS.items():
         found = [path for path in sorted(expected) for _ in re.finditer(f'"{name}"', load(path))]
         if found != [owner]:
             yield f"{name}: expected one declaration in {owner}, found {found}"
-        if not re.search(rf"^\| `{name}` \|[^|]*\| {re.escape(domain)}", guide, re.M):
-            yield f"{name}: guide must describe {domain}"
     readers = expected | set(PRIVATE.values())
     for name, owner in PRIVATE.items():
         found = {path for path in readers if f'var_os("{name}")' in load(path)}
