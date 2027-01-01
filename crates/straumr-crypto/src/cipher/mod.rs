@@ -2,13 +2,14 @@
 
 mod aead;
 mod aes;
+mod ctr;
+pub use ctr::aes256_ctr;
 mod cbc;
 mod chacha20;
 mod chacha20poly1305;
 mod gcm;
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
-#[path = "memcheck_tests.rs"]
-mod memcheck;
+mod memcheck_tests;
 mod open_guard;
 mod poly1305;
 #[cfg(target_arch = "x86_64")]

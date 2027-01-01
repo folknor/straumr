@@ -65,12 +65,16 @@ straumr-sftp = { version = "=0.0.2", path = "crates/straumr-sftp", default-featu
 # Not published, so without a version: cargo then leaves it out of the packages.
 straumr-test-crypto = { path = "crates/straumr-test-crypto" }
 straumr-test-support = { path = "crates/straumr-test-support" }
+straumr-ssh = { path = "crates/straumr-ssh" }
 straumr-test-base = { path = "crates/straumr-test-base" }
 straumr-test-compiler = { path = "crates/straumr-test-compiler" }
 straumr-test-events = { path = "crates/straumr-test-events" }
 straumr-test-wire = { path = "crates/straumr-test-wire" }
 straumr-test-host = { path = "crates/straumr-test-host" }
 straumr-test-http1 = { path = "crates/straumr-test-http1" }
+straumr-test-pki = { path = "crates/straumr-test-pki" }
+straumr-test-proxy = { path = "crates/straumr-test-proxy" }
+straumr-test-server = { path = "crates/straumr-test-server" }
 straumr-test-tls = { path = "crates/straumr-test-tls" }
 straumr-test-wait = { path = "crates/straumr-test-wait" }
 straumr-test-ws = { path = "crates/straumr-test-ws" }

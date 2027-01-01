@@ -69,6 +69,9 @@ So do not be timid:
 | `crates/straumr-test-host` | Unpublished test helpers built on straumr-host, including socket peers and servers, HTTP heads, closed ports, thread roles and clocks that use the system timer |
 | `crates/straumr-test-http1` | Unpublished drivers of HTTP/1.1 connections and the reference parser that they are held to, for the tests of straumr-http-core and the fuzzers |
 | `crates/straumr-test-ws` | Unpublished helpers for straumr-ws tests and fuzzers, including a client with repeatable masks, frame builders and connection drivers in `frames`, and a scripted stream in `line` |
+| `crates/straumr-test-pki` | Unpublished certificate chains and expected policy decisions for PKI tests and the live OpenSSL comparison |
+| `crates/straumr-test-proxy` | Unpublished loopback HTTP and SOCKS proxies, origins and relay fixtures for proxy tests and live comparisons |
+| `crates/straumr-test-server` | Unpublished listener and driver fixtures, scripted streams and compression checks for server tests and release peers |
 | `crates/straumr-test-tls` | Unpublished certificates of loopback servers, for the tests of the crates above straumr-tls |
 | `crates/straumr-test-wait` | Unpublished: how a test waits, with the one patience, guards against hanging, child processes, the peers of a Tokio test, wakes and Tokio time that stands still. Also wakers and payloads that panic in every way. It depends on no other crate here, so the tests of all of them can use it |
 | `devtools/` | Unpublished workspace members for working on the crates: the fuzzers `fuzz` and `fuzz-ws`, run from the root with `devtools/fuzz-runner/fuzz_runner.py`, their engine and their runner beside them, and `bench`, the instruments behind the script benches (`brokkr bench`; `brokkr.d/benches.toml` says how they measure) |

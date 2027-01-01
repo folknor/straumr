@@ -91,108 +91,14 @@ directory like this.
 `proxy/src/pac/script.rs:40` (`prelude.js`). JavaScript evaluated by the PAC engine. A Rust string
 literal would only lose highlighting and tooling. Packaged.
 
-#### A2.8 Source code read as text by tests - 22, tests, HACK
-
-| Site | What is asserted | Replacement |
-|---|---|---|
-| `http/src/client/defaults_tests.rs:108,109,152` | `Default:` lines of rustdoc in `config.rs`, `limits.rs` | delete, or generate both the rustdoc figure and the guide table from the constants |
-| same, `:112,130,258` | the same in `straumr-dial/src/socket/{options,dns}.rs` (another crate) | the assertion belongs in straumr-dial, then as above |
-| `proxy/src/tuning.rs:265,360,383` | rustdoc and message texts of `connector/settings.rs`, `error/worker.rs`, `error/script.rs` | assert on the produced message; delete doc checks |
-| `proxy/tests/suite/settings.rs:13,14` | rustdoc of `connector/settings.rs`, `resolver/builder.rs` | delete, or generate |
-| `server/src/tls/aging.rs:111` | `../model.rs` contains a sentence | delete |
-| `server/src/tuning/tests.rs:25,36` | texts of `blocking/listener.rs`, `blocking.rs` | delete, or test the behaviour they describe |
-| `tls/src/tls/limits/tests.rs:53,54,72,83,86,92,98,99` | figures written in eight source files' docs | delete, or generate |
-
-Why: to keep written figures equal to the constants ("The code is what counts, and the other two
-are held to it here", header of `defaults_tests.rs`). The intent is sound; the mechanism is not:
-it tests spelling, breaks on rewrapping, and reaches across crates. Without it nothing holds those
-comments to the code. The proposed replacements are directions; each assertion needs its own
-reading, which I did not do for all of them. Packaging: these are unit tests in `src/`
-(except proxy `tests/`); the ones that reach a sibling crate cannot compile from the
-package.
-
 #### A2.9 Docs and README read as text by tests - 16
 
 HACK (14), phrases of prose asserted:
 
 - `test-support/src/guide.rs:4,5` (`GUIDE`, `SECURITY`: the hub, used from many crates)
-- `http/src/client/defaults_tests.rs:155,163,212`, `http/src/decode.rs:526`
-- `proxy/src/down/tests.rs:504`, `proxy/src/tuning.rs:264,380`, `proxy/tests/suite/settings.rs:15`
-- `server/src/tuning/guide_tests.rs:297`
-- `tls/src/stream/limits/tests.rs:7`, `tls/src/tls/limits/tests.rs:9,16`
-
-UNSURE (2), tables compared with code: `crypto/src/keys/pbes2/tests.rs:113`,
-`http/src/client/defaults_tests.rs:15`. Some sites in the HACK list also compare tables through
-`guide::tables`; I did not split them one by one. What decides: whether docs are to be held to
-code at all. If yes, the better shape is one owner that renders the tables from the constants
-(a generator with a freshness check, as `devtools/bench` does), not string matching in each crate.
-
-The helpers in `straumr-test-support` (`contains_in`, `contains_once`, `paragraph_with`, `tables`)
-carry the same checks to files that include nothing themselves: for example
-`http-core/tests/settings.rs:22`,
-`server/src/tls/aging.rs:106-108`, `ws/tests/suite/settings.rs`.
-They go or stay with this decision.
 
 Packaging: a `docs/` path never ships, so each such unit test in a published `src/` fails to
 compile from the package. README and NOTICE paths inside the own crate are fine.
-
-#### A2.11 Other data files - 3
-
-| Site | Verdict | Reason |
-|---|---|---|
-| `proxy/tests/pac.rs:45` (`support/representative.pac`) | JUSTIFIED | a real PAC script as input |
-| `ws/tests/node.rs:19` (`node.mjs`, passed with `-e`) | JUSTIFIED | source of a foreign peer. `http/tests/interop.rs:26` passes a path instead; one way should win |
-| `pki/tests/limbo/ledger.rs:28` (`limbo-policy.txt`) | UNSURE | a data ledger; decides: whether it is better as a typed Rust table |
-
-### A3. `#[path]` (105 uses)
-
-#### A3.1 One file compiled into several targets - 38, tests, HACK
-
-- server `tests/` (28): `support/bind.rs` (conformance.rs:10, diagnostics.rs:2, keepalive.rs:6,
-  last_answers.rs:2, no_descriptors.rs:5, peers.rs:1, projects.rs:3, runtime/main.rs:1,
-  scale.rs:3, scale_blocking.rs:3, suite/main.rs:3, tls/main.rs:2, web_alloc.rs:8);
-  `support/dial.rs` (keepalive.rs:9, projects.rs:6, runtime/main.rs:4, scale.rs:6,
-  suite/main.rs:12, tls/main.rs:5, web_alloc.rs:11); `support/script.rs` (conformance.rs:12,
-  suite/main.rs:31); `support/drivers.rs` (conformance.rs:57, suite/main.rs:14, tls/main.rs:40);
-  `support/mod.rs` (runtime/main.rs:11, suite/main.rs:16, tls/main.rs:46)
-- ws `tests/` (5): `support/soak.rs` (soak.rs:22, soak_parts.rs:5), `support/test_env.rs`
-  (async_model.rs:418, soak.rs:24, soak_parts.rs:7)
-- tls `tests/` (2): `support/party.rs` (probe.rs:11, wiped_handshake.rs:5)
-- http-core `tests/` (2): `support/request_facts.rs` (head_only.rs:24, prop_stateless.rs:131)
-- proxy (1): `tests/suite/main.rs:4` takes `../support/mod.rs`
-
-The same sharing also happens without `#[path]`, through `mod support;` or `mod peer;` in several
-test roots (not in the counts): `proxy/tests/diagnostics.rs:6`, `purpose.rs:8`;
-`server/tests/established.rs:33`, `no_descriptors.rs:25`, `no_threads.rs:28`;
-`http/tests/driver.rs:157`, `protocols.rs:38`, `replay.rs:401`.
-
-Each copy is compiled and linted again, and unused items differ per target. Replacement: a kit
-crate per subject, as `straumr-test-ws` and `straumr-test-tls` already are, or merging targets
-into one suite. Whether any of this support code needs crate-private access or per-target
-features that a kit crate cannot give was not checked. Not packaged (`/tests` is excluded).
-
-#### A3.2 Layout only, one target - 60, HACK
-
-- crypto (11): `memcheck_tests.rs` renamed to `mod memcheck` (`cipher/mod.rs:10`, `ct/mod.rs:63`,
-  `ec/mod.rs:21`, `hash/mod.rs:14`, `mldsa/mod.rs:13`, `mlkem/mod.rs:19`, `rsa/mod.rs:12`);
-  `ec/mod.rs:16`, `rsa/mod.rs:7`, `lib.rs:116`, `cpu/observed.rs:218`
-- pki `src/ident/public_suffix.rs:20` (names the generated table `list`)
-- http `src/client/defaults_tests.rs:23`
-- test roots pulling in their own subdirectory:
-  http-core `head.rs:2,4,6,8`, `http1.rs:45,48,51,54,57`; http
-  `driver.rs:20,22,24,27,29,31,34,36,39,43,45,47,49,54,57,60`; pki `limbo.rs:4,6,8,10,93,96`,
-  `pki.rs:1,33,35`; proxy `suite/shared.rs:5`; tls `drivers.rs:209,211,214,216`,
-  `survey.rs:2,236`, `ureq_projects.rs:1,3,1196`; ws `dial.rs:3,5,7`
-
-Replacement: name the module after its file or the file after its module, and move each test root
-to `tests/NAME/main.rs` (same target name), where plain `mod x;` works. The attribute exists in
-the roots because `mod x;` in `tests/foo.rs` looks for `tests/x.rs`, which Cargo would also build
-as a target. Explicit `[[test]]` paths in manifests would need updating.
-
-#### A3.3 cfg alternatives under one module name - 3, shipped, UNSURE
-
-`crypto/src/cpu.rs:60,69`, `crypto/src/cpu/process.rs:20`. Decides: whether two differently named
-modules with a `use ... as` or a `cfg_if`-like facade reads better. There is no boundary evasion.
 
 ### A4. Run-time reads of the repository from Rust
 
@@ -200,7 +106,7 @@ modules with a `use ... as` or a `cfg_if`-like facade reads better. There is no 
 |---|---|---|
 | `crypto/src/tests/wycheproof/common.rs:162`, `mldsa/vectors_tests.rs:50` | large vectors, pinned; `STRAUMR_TEST_ROOT` overrides, so a packaged crate can be tested | JUSTIFIED |
 | `pki/src/roots/tests.rs:283`, `test-base/src/pem.rs:10` (`TEST_ROOT`) | OS and OpenSSL need a file path | JUSTIFIED |
-| `proxy/tests/kde.rs:8`, `http/tests/interop.rs:26` | a config directory, a peer script | JUSTIFIED |
+| `proxy/tests/kde.rs:8` | a config directory | JUSTIFIED |
 | `devtools/bench/src/manifest.rs:181`, `plan.rs:174` | bench fixtures | JUSTIFIED |
 | `test-base/src/scratch.rs:28`, `scratch/tests.rs:24` | refuses scratch inside the checkout; reads nothing | JUSTIFIED |
 
@@ -286,11 +192,11 @@ const PRELUDE: &str = include_str!("prelude.js");
 
 #### How many
 
-- Passing by form: 43 (13 README, 23 own testdata, 6 `pem.rs`, 1 `SHA256SUMS`).
-- Markers that are certain: 9 (`family-tests/src/lib.rs` 2, prelude 1, test-compiler 4,
-  `representative.pac` 1, `node.mjs` 1).
+- Passing by form: 44 (13 README, 24 own testdata, 6 `pem.rs`, 1 `SHA256SUMS`).
+- Markers that are certain: 8 (`family-tests/src/lib.rs` 2, prelude 1, test-compiler 4,
+  `node.mjs` 1).
 - Up to 9 more if the UNSURE sites of 2.10 and 2.11 stay: 18 in all.
-- `#[path]`: none needed if all are converted; up to 3 if 3.3 stays.
+- `#[path]`: three CPU module selections in crypto, each with its reason at the site.
 
 #### What the rules cannot see
 
@@ -314,7 +220,7 @@ const PRELUDE: &str = include_str!("prelude.js");
   that is the part that needs the owner's decision on docs checking, and it takes the
   `straumr-test-support` guide helpers and their callers with it.
 - `#[path]`: 104 HACK sites. The 65 layout ones are file moves and renames. The 39 shared ones
-  need kit crates (server above all) or merged test targets, which is real work.
+  need kit crates or merged test targets, which is real work.
 - The rules should land with the conversion, or with markers naming each remaining site, since
   the gate fails otherwise. Several agents were editing the affected crates during this audit.
 
@@ -348,7 +254,7 @@ Not findings: wpad test literals pin `HostFile::path` on purpose; the proxy help
 
 ### B2. Values nobody can find, change or trust
 
-What works: per-crate `tuning.rs`/`limits.rs` with textlint owners, and guide tests that hold docs tables to constants (server, proxy, http, host, family `settings.rs`).
+What works: per-crate `tuning.rs`/`limits.rs` with textlint owners, and guide tests that hold docs tables to constants (proxy, http, host, family `settings.rs`).
 
 #### B2.1 The process-wide child limit sits outside tuning
 - `crates/straumr-host/src/process/supervision.rs:51` `static CHILDREN: Capacity = Capacity::new(256)`. `tuning.rs:121` has another 256 (`Policy::capacity`, the report queue), which is a different thing and is held to docs by `supervision.rs:970-983`.
@@ -457,9 +363,6 @@ Searched: absolute path literals, `cfg!(unix|windows|target_os)` sites that pick
 - `crates/straumr-sftp/tests/suite/openssh.rs:45` repeats `/usr/bin/ssh`.
 - Shape: our own askpass answer mechanism (no external program), and let an explicit `environment` PATH beat the fixed path. Enforce: tests with a relocated layout; textlint on `"/usr/` in production with named owners.
 
-#### B11.3 Helper locale `C.UTF-8`
-- `crates/straumr-proxy/src/helpers/process.rs:78` `LC_ALL=C.UTF-8`. Where the libc has no such locale the helper falls back to C (inferred), and non-ASCII proxy settings can come out altered. Shape: state the requirement, or check the decoding failure names the locale. Not mechanically holdable.
-
 #### B11.4 PAC time zone
 - `crates/straumr-proxy/src/pac/script/program.rs:111-117` installs the crate's clock and offset only when `PacInputs::dates` was given; otherwise Boa's own default decides what `timeRange` and `weekdayRange` mean locally. docs/ says nothing of time zones (grep). Which zone Boa uses on each system I did not read.
 - Shape: always install our clock and an offset from straumr-host; document it. Enforce: a test with an injected zone, and no `None` branch.
@@ -488,7 +391,7 @@ No builds, tests, brokkr or cargo. `include_str!`, `#[path]` and repository-read
 
 Added by the orchestrator, from `git grep` at 4ee1f08c. `HostTool` in `crates/straumr-test-base/src/tools.rs`
 handles the lookups listed in C1. On Unix a missing program fails the test, on Windows the
-test says that it skipped. Nine programs are required for the gate: openssl, curl, node, gzip, zstd, ssh, sshd,
+test says that it skipped. The remaining peer cases use ssh, sshd,
 sftp-server and ssh-keygen.
 
 ### C1. Every use of `HostTool`
@@ -496,28 +399,20 @@ sftp-server and ssh-keygen.
 | Program | Uses | Sites |
 |---|---|---|
 | Sh | 10 | `sftp/src/driver/blocking/tests.rs:218`, `sftp/src/driver/tokio.rs:926`, `sftp/src/driver/tokio/child.rs:169`, `sftp/src/process/collection_tests.rs:50,80`, `sftp/tests/suite/common/process.rs:30,103,133`, `sftp/tests/suite/common/shell.rs:11`, `sftp/tests/suite/interop.rs` |
-| OpenSsl | 14 | `crypto/src/mldsa/tests/interop.rs:4`, `crypto/src/mlkem/tests/interop.rs:148`, `crypto/src/rsa/keygen.rs:194`, `pki/tests/pki.rs:301`, `server/tests/tls/interop.rs:44,145,228`, `tls/tests/openssl.rs:190,265,365,869,1065,1151,1193` |
 | Ssh | 12 | `sftp/tests/suite/openssh.rs:38,71,402,602,697,808,887,918,1003,1022,1061`, `sftp/tests/suite/windows_openssh.rs:10` |
-| Node | 11 | `http/tests/interop.rs:68,212,360,419`, `proxy/tests/suite/http.rs:584`, `server/tests/peers.rs:104`, `server/tests/suite/http2.rs:1384`, `server/tests/tls/interop.rs:99,195,209`, `ws/tests/node.rs:15` |
-| Curl | 4 | `http/tests/interop.rs:363`, `proxy/tests/suite/http.rs:588`, `server/tests/peers.rs:76`, `server/tests/suite/callback_server.rs:102` |
-| Mkfifo | 3 | `proxy/src/pac/script/load/tests.rs:66`, `proxy/src/system/posix/tests.rs:367`, `sftp/tests/suite/openssh.rs:1090` |
+| Mkfifo | 1 | `sftp/tests/suite/openssh.rs:1090` |
 | Sleep | 2 | `sftp/src/driver/blocking/tests.rs:43`, `sftp/src/driver/tokio/child.rs:213` |
 | Cat | 2 | `sftp/src/driver/blocking/tests.rs:124`, `sftp/src/driver/tokio/child.rs:278` |
 | SshKeygen | 3 | `sftp/tests/suite/openssh.rs:359,727`, `sftp/tests/suite/windows_openssh.rs:27` |
 | Sshd | 3 | `sftp/tests/suite/openssh.rs:339,393`, `sftp/tests/suite/windows_openssh.rs:38` |
-| Gzip | 2 | `server/tests/suite/web/response_coding.rs:81`, `server/tests/suite/web_blocking.rs:904` |
-| Icacls | 2 | `tls/src/tls/keylog/windows.rs:445,539` |
-| Zstd | 2 | `server/tests/suite/web/response_coding.rs:82,522` |
 | Id | 1 | `sftp/tests/suite/openssh.rs:303` |
 | Nc | 1 | `sftp/tests/suite/openssh.rs:386` |
 | True | 1 | `sftp/src/driver/tokio/child.rs:238` |
 | Valgrind | 1 | `crypto/src/memcheck.rs:157` |
-| Xcrun | 1 | `pki/src/system/macos/decision.rs:799` |
 
 ### C2. Shells and scripts
 
 `HostTool::Sh` above, and scripts that are written to disk or run by name:
-- proxy `tests/diagnostics.rs:794,1077`, `tests/suite/discovery.rs:330`
 - sftp `tests/suite/on_tokio/process.rs:17`, `tests/suite/openssh.rs:373`
 
 Use `straumr_test_base::program::install` with `Action` for product arguments and
@@ -525,24 +420,21 @@ Use `straumr_test_base::program::install` with `Action` for product arguments an
 
 ### C3. Real programs as the other side
 
-06-12 and SSH still have to migrate the cases in `devtools/live/src/required.rs`.
+Migrate the remaining unregistered cases in `devtools/live/src/required.rs`.
 Follow `devtools/live/README.md` for ownership, capture and commands. For each old test
 list the observation retained in the gate and the real peer case. Keep fresh key acceptance
-live. For gzip and zstd, 09 must check decoded prefixes and complete nonempty members
-separately with the independent readers in test-wire. For SFTP preserve the protocol
+live. For SFTP preserve the protocol
 outcomes over our own SSH client, including the OpenSSH 10.7 run of straumr#245.
 24 adds the live run against named versions to `reference/releasing.md`.
 
 ### C4. Tools
 
 - `crypto/src/memcheck.rs:157` starts Valgrind, by hand only. It is not in the gate and stays.
-- `pki/src/system/macos/decision.rs:799` starts `xcrun`, `tls/src/tls/keylog/windows.rs:445,539` `icacls`. Not
-  compiled here. The same rule holds for them.
 
 ## Part D. Per-agent tasks
 
 Give one numbered brief to one agent. The decisions at the top govern every brief, including the
-exceptions proposed in A7 and the peers called justified in A2.11. Start by finding the current
+exceptions proposed in A7. Start by finding the current
 callers, including indirect ones. The counts at 4ee1f08c are search aids. For each B finding,
 verify the behaviour before changing it. If it has gone away, report the evidence. Where a proposal
 would change a public policy, identify the choice and its consequences before treating it as settled.
@@ -555,11 +447,8 @@ says so here.
 | Ticket | Briefs | What it means for them |
 |---|---|---|
 | straumr#26 | all, 24 | All three CI workflows failed to build on 2026-12-31. Best fixed before the briefs move test targets, or old failures and new ones cannot be told apart. |
-| straumr#4, straumr#242 | 08 | The survey in tls `tests/survey.rs` is due in mid-January and early March. Keep it runnable, and correct the command in #4 if a name or target changes. |
-| straumr#24, straumr#224 | 06, 08, 09 | Lists of commands with test filters, for other machines. Correct them when a test moves. |
 | straumr#33 | none | Threads that stay behind on Windows while a descendant holds the pipes. Ends with straumr#251. |
-| straumr#95 | 09, 24 | What the next macOS run has to show of the server. It names tests and files. |
-| straumr#221 | 11 | A forwarding test failed once. Its helper `own` loses the error, so let it print the error before the suite is moved. |
+| straumr#95 | 24 | What the next macOS run has to show of the server. It names tests and files. |
 | straumr#227, straumr#228 | 17 | Extra roots on Windows and macOS. #228 changes the same constructor of `SystemTrust`. |
 | straumr#239 | 23 | The script cache hashes an inline script whole for each lookup. Another engine would change it. |
 | straumr#240 | none | Its second half, how the messages of `ssh` are collected, ends with straumr#251. |
@@ -579,7 +468,7 @@ From the review of both plans on 2027-01-01 (Codex, write-l4), attached to strau
 | B. Contracts | SSH 1 with 10 and 21. 19 agrees with the owner of #222 how errors are kept. 02 designs the recorder with SSH. 03, 04. 13-15 begin | Write and read accounting, waits, signer wake, test entry, recording format |
 | C. Parts | SSH 2. 06-12 as soon as their fixtures, CPU work and helpers are there. | SSH's work in crypto goes in turn with 06, in the fuzzers with 04. The new crate is in the gate from its first commit |
 | D. Transport | SSH 3, then 4. 18. 19 after #222. 23 after 11, on its own. 13-15 end | The recording with RSA and GCM. The clock changes of 21 |
-| E. Services | SSH 5. 17 after 18 and 07. 20 after 19 and 09. The rest of 21. 16 prepares | |
+| E. Services | SSH 5. 17 after 18 and 07. 20 after 19. The rest of 21. 16 prepares | |
 | F. Preparation | SSH 6. 10 ends. 13, 15 and 24 prepare what replaces the SFTP benches, family tests and CI rules | Both drivers and every behaviour that survives are shown to work |
 | G. Switch | SSH 7, with one owner for everything that it touches | Old constructors, process code, fixtures and required tests go together |
 | H. End | 16 ends against the final constants. 24 retires HostTool and ends. SSH 8 and 02 finish the live runs | |
@@ -592,11 +481,7 @@ From the same review. **They win over the briefs below**, so read the row of you
 
 | Brief | Correction |
 |---|---|
-| 11 | Use the built stand-in and FIFO helper in C2. |
 | 02 | Three things are kept apart: replay of bytes, decoding by an independent reader, and the behaviour of a running peer. A recording cannot show that OpenSSL accepts a key that we made just now. Such cases stay live. List what each replaced test showed |
-| 07 | If the suffix table moves, move its JSON origin record with it and update `check_vectors.py`, `check_release.py` and `reference/releasing.md` |
-| 09 | The readers for gzip and zstd take empty input as whole, and have verdicts that decide nothing. Check the decoded beginning and the whole end separately, or a test of unfinished streams is lost |
-| 12 | Three owners if it is split: http, http-core, ws. Headers with 19, clocks with 21 |
 | 13, 14, 24 | One writer for each file, `test_checks.py` and `check_workspace.py` above all |
 | 16 | 16 waits for the last SFTP constants |
 | 17 | Keep `relative_to`, and ask for no working directory where all paths are absolute. Two separate calls that see two environments are no fault by themselves |
@@ -648,13 +533,7 @@ a pass, skip or failure. Include direct commands and on-disk scripts in the sear
 
 | Agent | Scope | Particular work and proof |
 |---|---|---|
-| 06 | crypto | Register Wycheproof suites and files as data and demonstrate missing coverage is caught. Resolve CPU cfg modules, memcheck layout and PBES2 figures. Cover all OpenSSL cases in C1. Keep manual Valgrind outside the gate. |
-| 07 | pki | Update the suffix generator and module together. Verify the pinned compare_limbo run's eight differences in 9810 cases (negative serial, forbidden P-192 and DSA roots now give more specific errors, affecting the census too) before updating expectations. Resolve the Limbo ledger as data, retain policy cases and replace OpenSSL and macOS xcrun dependencies. Demonstrate isolated trust decisions without consulting installed tools. |
-| 08 | tls and test-tls | Share party support, preserve driver and survey targets, convert OpenSSL cases and replace Windows icacls with direct checks of the intended keylog permissions. Report platform checks actually run. |
-| 09 | server | Consolidate bind, dial, script, driver and suite support while keeping resource-exhaustion tests isolated. Cover OpenSSL, Node and curl peers. Verify independent gzip and zstd decoding in test-wire, including invalid output. Preserve the server and WS session limit relationship as a code check. |
 | 10 | sftp and the family SFTP peer, with SSH 6 | Exercise both drivers over the SSH adapter. Repeat the lost final write and early first byte cases of `suite/wire/queue.rs` at every tag split with control traffic, short writes, retries, cancellation and EOF. Preserve the blocking state tests. Use `--cfg straumr_sftp_peer` and `straumr_sftp::test_peer::{blocking,tokio}` for direct streams. Coordinate the caller and gate switch with SSH 7, which removes the public constructors, process code, process tests and family binary. Keep the ordinary build absence test. |
-| 11 | proxy | Replace remaining helper scripts, FIFO commands, Node and curl. Exercise non-ASCII output and decoding failure with controlled locale inputs (B11.3). Keep PAC input data. Take over the proxy variable comparisons in `crates/straumr-family-tests/tests/proxy_variables/cases.rs`, run by `proxy_variable_readers` in the adjacent `main.rs` with one process per row. |
-| 12 | http, http-core and ws | Consolidate peer, request and soak support. Preserve HTTP defaults and decoding behaviour. Convert Node and curl cases including the embedded WS script, and keep wire assertions independent of the implementation. |
 
 The live cases of 10 wait for our SSH client. Run all 34 `sftp.*` IDs in `devtools/live/src/required.rs`
 against OpenSSH through that client, including 10.7 (#245, procfs with `-O allow-procfs`, and test
@@ -681,7 +560,13 @@ surviving behaviours. Keep the stream checks in `entropy.rs`, `interrupted.rs` a
 
 **16. Guide cleanup and generation - test-support, table generator and affected guides
 (A2.9, B2.2).** Inventory indirect users before deletion and remove the entire unused guide
-API and dependencies. Decide each candidate including PBES2, proxy variables and HTTP defaults.
+API and dependencies. Decide each candidate including PBES2 and proxy variables. Generate the HTTP client defaults
+and timeout tables in `docs/timeouts-and-errors.md` from `straumr_http::Config::default()`
+with h2 enabled, including its ClientLimits getters and embedded DialOptions. The time and
+memory budgets affect deployment sizing.
+The portable proxy comparisons are `PORTABLE` in `crates/straumr-family-tests/tests/proxy_variables/cases.rs`.
+Keep the Unix-only simultaneous spellings separate. Proxy timeout and limit defaults come from
+`ProxyConnector::settings`, `ResolverBuilder::times` and `PacTuning::default` with PAC enabled.
 Generate consequential tables directly from owning constants, including the process limits
 from 18. Verify reproducible generation without parsing prose. Check published unit-test
 sources no longer require checkout-only docs, tools or sibling data. Report any packaging

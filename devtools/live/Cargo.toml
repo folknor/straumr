@@ -6,9 +6,28 @@ license.workspace = true
 publish = false
 
 [dependencies]
+straumr-test-server.workspace = true
+straumr-server = { workspace = true, features = ["compression", "h2", "tokio", "tls"] }
+straumr-test-support.workspace = true
+straumr-test-crypto.workspace = true
+straumr-ssh.workspace = true
+straumr-test-pki.workspace = true
+straumr-test-proxy.workspace = true
+straumr-proxy = { workspace = true, features = ["http-connector", "webpki-roots"] }
+straumr-http = { workspace = true, features = ["blocking", "tokio", "h2", "webpki-roots", "public-suffix"] }
+serde_json.workspace = true
+futures-lite.workspace = true
+tokio = { workspace = true, features = ["rt", "io-util"] }
+straumr-base.workspace = true
+straumr-crypto.workspace = true
+straumr-test-base.workspace = true
+straumr-test-host.workspace = true
+straumr-test-tls.workspace = true
+straumr-tls.workspace = true
 crc32fast.workspace = true
 straumr-test-wait.workspace = true
 straumr-test-wire.workspace = true
+straumr-test-ws = { workspace = true, features = ["dial"] }
 
 [lints]
 workspace = true

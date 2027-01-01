@@ -74,6 +74,12 @@ mod request;
 mod resume;
 mod server;
 mod sftp;
+mod ssh_clear;
+mod ssh_hosts;
+mod ssh_identification;
+mod ssh_key;
+mod ssh_key_file;
+mod ssh_wire;
 mod text;
 mod tls_handshake;
 mod tls_peers;
@@ -108,6 +114,12 @@ fn targets() -> Vec<Target> {
         gzip::TARGETS,
         server::TARGETS,
         sftp::TARGETS,
+        ssh_clear::TARGETS,
+        ssh_hosts::TARGETS,
+        ssh_identification::TARGETS,
+        ssh_key::TARGETS,
+        ssh_key_file::TARGETS,
+        ssh_wire::TARGETS,
         bodies::TARGETS,
         forms::TARGETS,
         date::TARGETS,

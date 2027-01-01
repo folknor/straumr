@@ -105,7 +105,7 @@ features = [
     "straumr-http/webpki-roots", "straumr-http/public-suffix",
 ]
 lib_tests = true
-tests = ["dials", "driver", "goodbye", "protocols", "replay", "tls_errors"]
+tests = ["dials", "driver", "goodbye", "tls_errors"]
 skip = ["body::", "decode::", "resume::", "scheduler::"]
 parallel = { budget = 32, overlap = true }
 
@@ -167,7 +167,10 @@ packages = [
     "straumr-test-events",
     "straumr-test-host",
     "straumr-test-http1",
+    "straumr-test-pki",
+    "straumr-test-proxy",
     "straumr-test-support",
+    "straumr-test-server",
     "straumr-test-tls",
     "straumr-test-wait",
     "straumr-test-wire",
@@ -369,7 +372,10 @@ packages = [
     "straumr-test-events",
     "straumr-test-host",
     "straumr-test-http1",
+    "straumr-test-pki",
+    "straumr-test-proxy",
     "straumr-test-support",
+    "straumr-test-server",
     "straumr-test-tls",
     "straumr-test-wait",
     "straumr-test-wire",
@@ -1303,7 +1309,10 @@ packages = [
     "straumr-test-events",
     "straumr-test-host",
     "straumr-test-http1",
+    "straumr-test-pki",
+    "straumr-test-proxy",
     "straumr-test-support",
+    "straumr-test-server",
     "straumr-test-tls",
     "straumr-test-wait",
     "straumr-test-wire",
@@ -1384,7 +1393,10 @@ packages = [
     "straumr-test-events",
     "straumr-test-host",
     "straumr-test-http1",
+    "straumr-test-pki",
+    "straumr-test-proxy",
     "straumr-test-support",
+    "straumr-test-server",
     "straumr-test-tls",
     "straumr-test-wait",
     "straumr-test-wire",
@@ -1550,7 +1562,7 @@ name = "test-environment-owners"
 pattern = '"STRAUMR_[A-Z0-9_]+"'
 require_live_paths = true
 paths = ["crates/**/*.rs"]
-exclude = ["crates/straumr-crypto/src/cpu/process.rs", "crates/straumr-crypto/src/cpu/process/machine.rs", "crates/straumr-test-base/src/settings.rs", "crates/straumr-pki/tests/limbo/settings.rs", "crates/straumr-tls/tests/survey/settings.rs", "crates/straumr-test-support/src/machine.rs", "crates/straumr-test-wait/src/patience.rs", "crates/straumr-ws/tests/support/test_env.rs"]
+exclude = ["crates/straumr-crypto/src/cpu/process.rs", "crates/straumr-crypto/src/cpu/process/machine.rs", "crates/straumr-test-base/src/settings.rs", "crates/straumr-pki/tests/limbo/settings.rs", "crates/straumr-tls/tests/survey/settings.rs", "crates/straumr-test-support/src/machine.rs", "crates/straumr-test-wait/src/patience.rs", "crates/straumr-test-ws/src/test_env.rs"]
 message = "declare the variable in its test environment owner and document it in docs/test-environment.md"
 
 # CI lists what a run has skipped, and goes by how such a line begins. One helper writes
@@ -1978,10 +1990,10 @@ name = "test-prompt-owner"
 pattern = '\b(?:const|static|let|as)\s+(?:mut\s+)?PROMPT\b'
 require_live_paths = true
 paths = ["crates/*/src/**/*.rs", "crates/*/tests/**/*.rs"]
-exclude = ["crates/straumr-server/tests/support/mod.rs"]
+exclude = ["crates/straumr-test-server/src/lib.rs"]
 region = "code"
 test_code = "only"
-message = "PROMPT is that of the server's tests/support, and no other time has its name"
+message = "PROMPT is that of the straumr-test-server kit, and no other time has its name"
 
 # Unit tests decode fixture bytes directly so a length error points at the fixture.
 # Match private byte helpers and the two-digit radix loop, leaving integer readers alone.
@@ -2058,9 +2070,8 @@ name = "server-test-harness-owner"
 pattern = '\bstruct\s+Running\b'
 require_live_paths = true
 paths = ["crates/straumr-server/tests/**/*.rs"]
-exclude = ["crates/straumr-server/tests/support/**"]
 region = "code"
-message = "use Running of tests/support"
+message = "use Running of straumr-test-server"
 
 # The web suites also use the harness for a single caller-owned stream.
 [[textlint]]
@@ -2069,7 +2080,7 @@ pattern = '\b(?:TcpListener\s*::\s*bind|TcpStream\s*::\s*connect|Peer\s*::\s*con
 require_live_paths = true
 paths = ["crates/straumr-server/tests/**/*.rs"]
 # The stub contract explicitly tests IPv6 and rejection of wildcard listeners.
-exclude = ["crates/straumr-server/tests/stub_listener.rs", "crates/straumr-server/tests/support/mod.rs"]
+exclude = ["crates/straumr-server/tests/stub_listener.rs"]
 region = "code"
 multiline = true
 message = "use the test loopback listener and bounded dial or Peer::loopback"
@@ -2756,7 +2767,7 @@ message = "change trust files through the parent's Scratch in shared/files.rs"
 name = "proxy-trust-paths"
 pattern = '\b(?:env|var_os|var)\b'
 require_live_paths = true
-paths = ["crates/straumr-proxy/tests/shared/files.rs"]
+paths = ["crates/straumr-proxy/tests/suite/shared/files.rs"]
 region = "code"
 message = "only the retained Scratch supplies paths for trust file changes"
 

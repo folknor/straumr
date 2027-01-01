@@ -5,8 +5,7 @@ gzip, zstd, and OpenSSH's ssh, sshd, ssh-keygen and sftp-server. The curl has to
 HTTP/2, which its `Features:` line says. OpenSSL 3.6 is
 the first whose `s_server` staples for a whole chain (`-status_all`). `straumr-test-base`
 refuses an older one, or another project's `openssl`. Node.js has to
-be 22.15 or later: `crates/straumr-ws/tests/node.rs` runs its built-in `WebSocket`, which
-is on by default since 22.0, and the HTTP tests its zstd. The CI workflows use the Node.js
+be 22.15 or later for the HTTP zstd cases and live WebSocket clients. The CI workflows use the Node.js
 of the runner image and print its version with those of the other peers. The OpenSSH
 tests also use the usual Unix utilities, /bin/sh and a UTF-8 scratch path on a
 filesystem that allows executable scripts. On Linux the SFTP notification tests
@@ -14,8 +13,8 @@ require Linux 5.3 or later and permission to open process descriptors with
 `pidfd_open`. The host gate checks these prerequisites. The OpenSSH suite
 checks the peer selected by `straumr-test-base` and the default SSH executable, which
 prefers an executable `/usr/bin/ssh` on Unix. The checks of `straumr-crypto` for
-secret-dependent work, which are started by hand, require Valgrind, and the macOS
-SDK header test uses xcrun. Resolve host tools with `straumr_test_base` in unit tests, integration tests and benchmarks.
+secret-dependent work, which are started by hand, require Valgrind.
+Resolve host tools with `straumr_test_base` in unit tests, integration tests and benchmarks.
 The `test-peer-resolution` lint checks bare program literals in these trees. On Unix
 `host_peers_are_installed` in `straumr-test-base` looks for every peer in the full
 sweep, and the Linux and macOS workflows require that test. Its resolver searches PATH and the customary OpenSSH
@@ -99,10 +98,23 @@ refused, as they say nothing. On a Sandy Bridge:
 A pass means that the 128-bit AES-GCM kernel ran on a CPU with those features. That it was
 that model, and no guest or other CPU with the same features, is for whoever ran it to say.
 
+## Crypto comparisons
+
+`brokkr test -p straumr-crypto` runs offline. For each independent check below, run
+`brokkr run straumr-live -- run ID` with OpenSSL 3.6 or later.
+
+| ID | Offline coverage | Live comparison |
+|---|---|---|
+| `crypto.mldsa.openssl` | `mldsa::vectors_tests`, `rfc9881_encodings`, `sizes_and_round_trips` and `a_signature_takes_one_draw` | Import and export keys, verify signatures both ways and compare exact signatures with controlled randomness for all three sets. |
+| `crypto.mlkem1024_openssl_both_directions` | `mlkem1024_openssl_answers` and ACVP vectors | Compare the public key and exchange secrets in both directions. |
+| `crypto.openssl_accepts_generated_rsa_keys` | `generated_keys_round_trip_through_pkcs8` | OpenSSL checks the primes and CRT fields of fresh 2048-, 2049- and 3072-bit keys. |
+
 ## TLS comparisons
 
-`brokkr test -p straumr-pki pki_` compares the certificate checks with those of OpenSSL
-and runs mutated chains. It also connects to public hosts, so it needs the Internet.
+`brokkr test -p straumr-pki pki_` checks local certificate chains and mutations offline.
+For the independent comparison run `brokkr run straumr-live -- run pki.pki_openssl_differential`.
+It checks the same nine chains as `pki_chain_policy` with OpenSSL 3.6 or later, using only
+the generated root. Both verifiers must identify the expected fault and certificate.
 
 All three x509-limbo comparisons require the default `public-suffix` feature to judge
 wildcards. `compare_limbo` checks the pinned corpus offline. Download
@@ -113,7 +125,7 @@ only bytes matching the SHA-256 in `crates/straumr-pki/testdata/limbo-pin.json`.
 It also has the instant at which the test judges the cases that leave the time to the clock, so the
 date of the run changes nothing.
 
-The test checks every outcome. `crates/straumr-pki/tests/limbo-policy.txt` has each divergence by
+The test checks every outcome. `crates/straumr-pki/testdata/limbo-policy.txt` has each divergence by
 ID, direction and reason, and `crates/straumr-pki/tests/limbo/ledger.rs` has the rest: the inputs that
 do not get to the verifier, such as a root that a store refuses or a name that is none, the cases
 with a request that the verifier has no option for, the cases that have to be refused for a
@@ -127,7 +139,7 @@ they print:
 - `limbo_unpinned` compares a file of any revision, to see what another one would change. It holds
   it to the ledgers of the pinned one, so new cases that are rightly refused show as other numbers
   of refusals, and any change in the text of a case that a ledger names shows as well. To
-  change over to it, read the cases it names, then update the ledgers, `limbo-pin.json`, its entry in
+  change over to it, read the cases it names, then update the ledgers, `limbo-pin.json`, the changed inputs in
   `SHA256SUMS`, the URL above and `crates/straumr-pki/NOTICE`.
 - `limbo_live` compares the pinned file and judges the cases that leave the time to the clock at the
   present time of the machine, read once for the run.
@@ -146,6 +158,8 @@ The harness accepts only the revision that `SUITE_REVISION` in
 The gate runs the unit tests of the harness itself,
 `devtools/autobahn/test_all.py`, which need neither the suite nor a peer.
 
-The gate also runs a client that is not ours: `crates/straumr-ws/tests/node.rs` starts
-Node.js, whose `WebSocket` sends messages of several sizes to an echo server on the
-blocking and on the Tokio driver, and closes.
+The gate runs `crates/straumr-ws/tests/driver_echo.rs` against the blocking and Tokio
+echo servers. It checks the opening, text and binary frames, Close and EOF on the wire.
+To exercise the same servers with Node.js and its built-in `WebSocket`, run
+`brokkr run straumr-live -- run ws.blocking_echo` and
+`brokkr run straumr-live -- run ws.tokio_echo` with Node.js 22.15 or later.

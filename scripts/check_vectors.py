@@ -103,6 +103,8 @@ if __name__ == "__main__":
         *limbo_errors(json.loads((pki / "testdata/limbo-pin.json").read_bytes())),
         *inventory_errors(crypto), *inventory_errors(shared), *inventory_errors(pki),
         *inventory_errors(crates / "straumr-tls"),
+        *inventory_errors(crates / "straumr-ssh"),
+        *inventory_errors(crates / "straumr-proxy"),
     ]
     if problems:
         sys.exit("\n".join(problems))

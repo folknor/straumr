@@ -1,8 +1,15 @@
 //! Release-only foreign peers. No test invokes the dispatcher.
 #![forbid(unsafe_code)]
 
+mod crypto;
+mod http;
+mod pki;
+mod proxy;
 mod required;
+mod server;
+mod tls;
 mod wire;
+mod ws;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Error, Write};
@@ -64,7 +71,16 @@ fn execute(cases: &Cases, name: &str, destination: Option<&str>) -> io::Result<(
 }
 
 fn main() -> io::Result<()> {
-    let cases = registry(&[&[(wire::INPUTS.case, wire::run)]])?;
+    let cases = registry(&[
+        crypto::CASES,
+        http::CASES,
+        pki::CASES,
+        proxy::CASES,
+        server::CASES,
+        tls::CASES,
+        ws::CASES,
+        &[(wire::INPUTS.case, wire::run)],
+    ])?;
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     match args.as_slice() {
         [op] if op == "list" => {
